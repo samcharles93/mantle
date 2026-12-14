@@ -19,7 +19,7 @@
 //! Without a CUDA device the tests print why they skipped.
 
 use mantle_cuda::{
-    Cuda, DType, DeviceBuffer, attention_inner_f16_cache_batch, attention_prefill_f16,
+    Cuda, DType, DeviceBuffer, PrefillBias, attention_inner_f16_cache_batch, attention_prefill_f16,
     attention_prefill_f16_supported, store_kv_f16_rows,
 };
 
@@ -178,6 +178,7 @@ fn compare_windows(
         scale,
         softcap,
         window,
+        PrefillBias::default(),
     )
     .expect("tiled prefill attention");
 

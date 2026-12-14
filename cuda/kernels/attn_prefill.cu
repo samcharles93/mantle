@@ -201,6 +201,18 @@ struct Q8CacheReader {
 #define PREFILL_WARPS 4
 #define PREFILL_KT 32                          // keys per tile, one per lane
 
+// The additive terms of a sink-and-relative-bias attention layer (Inkling).
+// table is [n, nHead, extent]: entry dist is the bias of the key dist positions
+// before the query, added to the scaled score before the softcap, and keys
+// further back get none. sinks is [n, nHead]: a logit that joins the softmax
+// denominator with no value. Either may be null; both are read only by the
+// BIASED kernels, so the plain kernels compile as before.
+struct PrefillBias {
+    const float* sinks;
+    const float* table;
+    int extent;
+};
+
 // One block per (tile of QV query vectors, kv head). A query vector is one
 // (row, head-in-group) pair, and the tile is QV consecutive such pairs, so a
 // group that does not divide QV only leaves the block's last row partial - the
@@ -217,7 +229,7 @@ struct Q8CacheReader {
 // directly from cache_k/cache_v.
 //
 // DPL is head_dim / 32; QPW is query vectors per warp (8 for HD<=256, 4 for HD=512).
-template <int DPL, int QPW, typename Cache>
+template <int DPL, int QPW, bool BIASED, typename Cache>
 __global__ void __launch_bounds__(PREFILL_WARPS * 32) attention_prefill_f16_kernel(
     const float* __restrict__ q,
     const float* __restrict__ k_new,
@@ -232,7 +244,8 @@ __global__ void __launch_bounds__(PREFILL_WARPS * 32) attention_prefill_f16_kern
     int cache_len,
     float scale,
     float softcap,
-    int window)
+    int window,
+    const PrefillBias bias)
 {
     constexpr int HD = DPL * 32;
     constexpr int QV = PREFILL_WARPS * QPW;
@@ -280,6 +293,12 @@ __global__ void __launch_bounds__(PREFILL_WARPS * 32) attention_prefill_f16_kern
         }
         m[i] = -INFINITY;
         l[i] = 0.0f;
+        if constexpr (BIASED) {
+            if (r < n && bias.sinks) {
+                m[i] = bias.sinks[(size_t)r * n_head + kvHead * group + (int)(flat % group)];
+                l[i] = 1.0f;
+            }
+        }
 #pragma unroll
         for (int k = 0; k < DPL; k++) acc[i][k] = 0.0f;
     }
@@ -326,6 +345,14 @@ __global__ void __launch_bounds__(PREFILL_WARPS * 32) attention_prefill_f16_kern
             if (vPos[i] < 0 || t0 > vPos[i] || t0 + PREFILL_KT <= vStart[i]) continue;
             const bool valid = t >= vStart[i] && t <= vPos[i];
             float sc = s[i] * scale;
+            if constexpr (BIASED) {
+                const int dist = vPos[i] - t;
+                if (bias.table && valid && dist < bias.extent) {
+                    const int64_t flat = flat0 + warp * QPW + i;
+                    const size_t rh = (size_t)(flat / group) * n_head + kvHead * group + (int)(flat % group);
+                    sc += bias.table[rh * bias.extent + dist];
+                }
+            }
             if (softcap > 0.0f) sc = tanhf(sc / softcap) * softcap;
             sc = valid ? sc : -INFINITY;
             float tmax = sc;
@@ -412,7 +439,7 @@ __device__ __forceinline__ unsigned att_pack_f16(float lo, float hi) {
 }
 #endif
 
-template <int HD, int WARP_ROWS, int BK, typename Cache>
+template <int HD, int WARP_ROWS, int BK, bool BIASED, typename Cache>
 __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kernel(
     const float* __restrict__ q,
     const float* __restrict__ k_new,
@@ -427,7 +454,8 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
     int cache_len,
     float scale,
     float softcap,
-    int window)
+    int window,
+    const PrefillBias bias)
 {
 #if __CUDA_ARCH__ >= 800
     constexpr int BQ = WARP_ROWS * 16;
@@ -542,6 +570,22 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
 
     float m[2] = {-INFINITY, -INFINITY};
     float l[2] = {0.f, 0.f};
+    // This thread's two rows of the bias table. A row's sum is spread over its
+    // four lanes, so only the first of them counts the sink's 1.
+    const float* biasRow[2] = {nullptr, nullptr};
+    if constexpr (BIASED) {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            if (vPos[i] < 0) continue;
+            const int64_t flat = flat0 + warpRow * 16 + g + i * 8;
+            const size_t rh = (size_t)(flat / group) * n_head + kvHead * group + (int)(flat % group);
+            if (bias.table) biasRow[i] = bias.table + rh * bias.extent;
+            if (bias.sinks) {
+                m[i] = bias.sinks[rh];
+                l[i] = t4 == 0 ? 1.0f : 0.0f;
+            }
+        }
+    }
     float o[NT_O][4];
 #pragma unroll
     for (int i = 0; i < NT_O; i++)
@@ -621,6 +665,10 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
                 const int i = e >> 1;
                 const int key = t0 + nt * 8 + t4 * 2 + (e & 1);
                 float sc = s[nt][e] * scale;
+                if constexpr (BIASED) {
+                    const int dist = vPos[i] - key;
+                    if (biasRow[i] && dist >= 0 && dist < bias.extent && key >= vStart[i]) sc += biasRow[i][dist];
+                }
                 if (softcap > 0.0f) sc = tanhf(sc / softcap) * softcap;
                 sc = (key >= vStart[i] && key <= vPos[i]) ? sc : -INFINITY;
                 s[nt][e] = sc;
@@ -728,19 +776,19 @@ static bool prefillMmaUsable(int headDim, int group) {
     return major >= 8 && prefillMmaSmemBytes(headDim) <= (size_t)optin;
 }
 
-template <int HD, int WARP_ROWS, int BK, typename Cache>
+template <int HD, int WARP_ROWS, int BK, bool BIASED, typename Cache>
 static int launchPrefillMma(const float* q, const float* kNew, const float* vNew, const Cache& cache, float* out,
                             int n, int startPos, int kvStride, int nHead, int group, int cacheLen, float scale,
-                            float softcap, int window, cudaStream_t stream) {
+                            float softcap, int window, const PrefillBias& bias, cudaStream_t stream) {
     const size_t smem = prefillMmaSmemBytes(HD);
-    cudaError_t e = cudaFuncSetAttribute(attention_prefill_mma_kernel<HD, WARP_ROWS, BK, Cache>,
+    cudaError_t e = cudaFuncSetAttribute(attention_prefill_mma_kernel<HD, WARP_ROWS, BK, BIASED, Cache>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
     if (e != cudaSuccess) return e;
     const int bq = WARP_ROWS * 16;
     const int blocks = (int)(((int64_t)n * group + bq - 1) / bq);
     dim3 grid(blocks, nHead / group);
-    attention_prefill_mma_kernel<HD, WARP_ROWS, BK, Cache><<<grid, MMA_ATT_WARPS * 32, smem, stream>>>(
-        q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window);
+    attention_prefill_mma_kernel<HD, WARP_ROWS, BK, BIASED, Cache><<<grid, MMA_ATT_WARPS * 32, smem, stream>>>(
+        q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, bias);
     return cudaGetLastError();
 }
 
@@ -766,57 +814,70 @@ static int prefillScalarQPW(int headDim, size_t optin) {
     return 8;
 }
 
-template <int DPL, int QPW, typename Cache>
+template <int DPL, int QPW, bool BIASED, typename Cache>
 static int launchPrefill(const float* q, const float* kNew, const float* vNew, const Cache& cache, float* out,
                          int n, int startPos, int kvStride, int nHead, int group, int cacheLen, float scale,
-                         float softcap, int window, cudaStream_t stream) {
+                         float softcap, int window, const PrefillBias& bias, cudaStream_t stream) {
     const size_t smem = prefillSmemBytesFor(DPL * 32, QPW);
-    cudaError_t e = cudaFuncSetAttribute(attention_prefill_f16_kernel<DPL, QPW, Cache>,
+    cudaError_t e = cudaFuncSetAttribute(attention_prefill_f16_kernel<DPL, QPW, BIASED, Cache>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
     if (e != cudaSuccess) return e;
     const int qv = PREFILL_WARPS * QPW;
     const int blocks = (int)(((int64_t)n * group + qv - 1) / qv);
     dim3 grid(blocks, nHead / group);
-    attention_prefill_f16_kernel<DPL, QPW, Cache><<<grid, PREFILL_WARPS * 32, smem, stream>>>(
-        q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window);
+    attention_prefill_f16_kernel<DPL, QPW, BIASED, Cache><<<grid, PREFILL_WARPS * 32, smem, stream>>>(
+        q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, bias);
     return cudaGetLastError();
 }
 
 // The tensor-core kernel where it fits, else the scalar kernel for headDim.
 // The caller has checked mantleCudaAttentionPrefillF16Supported.
-template <typename Cache>
-static int dispatchPrefill(const float* q, const float* kNew, const float* vNew, const Cache& cache, float* out,
-                           int n, int startPos, int kvStride, int headDim, int nHead, int group, int cacheLen,
-                           float scale, float softcap, int window, cudaStream_t stream) {
+template <bool BIASED, typename Cache>
+static int dispatchPrefillAs(const float* q, const float* kNew, const float* vNew, const Cache& cache, float* out,
+                             int n, int startPos, int kvStride, int headDim, int nHead, int group, int cacheLen,
+                             float scale, float softcap, int window, const PrefillBias& bias, cudaStream_t stream) {
     if (prefillMmaUsable(headDim, group)) {
         switch (headDim) {
         case 64:
-            return launchPrefillMma<64, 4, 64>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+            return launchPrefillMma<64, 4, 64, BIASED>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, bias, stream);
         case 128:
-            return launchPrefillMma<128, 4, 64>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+            return launchPrefillMma<128, 4, 64, BIASED>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, bias, stream);
         case 256:
-            return launchPrefillMma<256, 2, 32>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+            return launchPrefillMma<256, 2, 32, BIASED>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, bias, stream);
         default:
-            return launchPrefillMma<512, 1, 32>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+            return launchPrefillMma<512, 1, 32, BIASED>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, bias, stream);
         }
     }
     switch (headDim) {
     case 32:
-        return launchPrefill<1, 8>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+        return launchPrefill<1, 8, BIASED>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, bias, stream);
     case 64:
-        return launchPrefill<2, 8>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+        return launchPrefill<2, 8, BIASED>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, bias, stream);
     case 128:
-        return launchPrefill<4, 8>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+        return launchPrefill<4, 8, BIASED>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, bias, stream);
     case 256: {
         const int qpw = prefillScalarQPW(256, (size_t)deviceOptinSmem());
         if (qpw == 4) {
-            return launchPrefill<8, 4>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+            return launchPrefill<8, 4, BIASED>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, bias, stream);
         }
-        return launchPrefill<8, 8>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+        return launchPrefill<8, 8, BIASED>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, bias, stream);
     }
     default:
-        return launchPrefill<16, 4>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, stream);
+        return launchPrefill<16, 4, BIASED>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, bias, stream);
     }
+}
+
+// The plain kernels unless the layer has a sink or a relative bias.
+template <typename Cache>
+static int dispatchPrefill(const float* q, const float* kNew, const float* vNew, const Cache& cache, float* out,
+                           int n, int startPos, int kvStride, int headDim, int nHead, int group, int cacheLen,
+                           float scale, float softcap, int window, const PrefillBias& bias, cudaStream_t stream) {
+    if (bias.sinks || bias.table) {
+        return dispatchPrefillAs<true>(q, kNew, vNew, cache, out, n, startPos, kvStride, headDim, nHead, group,
+                                       cacheLen, scale, softcap, window, bias, stream);
+    }
+    return dispatchPrefillAs<false>(q, kNew, vNew, cache, out, n, startPos, kvStride, headDim, nHead, group,
+                                    cacheLen, scale, softcap, window, bias, stream);
 }
 
 // mantleCudaAttentionPrefillF16Supported reports whether
@@ -862,10 +923,13 @@ extern "C" __host__ int mantleCudaAttentionPrefillF16(
     float scale,
     float softcap,
     int window,
+    const float* sinks,
+    const float* relTable,
+    int relExtent,
     cudaStream_t stream)
 {
     if (!q || !cacheK || !cacheV || !out || ((kNew == nullptr) != (vNew == nullptr)) ||
-        n <= 0 || startPos < 0 || kvStride <= 0 || cacheLen <= 0 ||
+        n <= 0 || startPos < 0 || kvStride <= 0 || cacheLen <= 0 || (relTable && relExtent <= 0) ||
         !mantleCudaAttentionPrefillF16Supported(headDim, nHead, kvHeads)) {
         return cudaErrorInvalidValue;
     }
@@ -874,8 +938,9 @@ extern "C" __host__ int mantleCudaAttentionPrefillF16(
         return cudaErrorInvalidValue;
     }
     const F16CacheReader cache{cacheK, cacheV, kvStride};
+    const PrefillBias bias{sinks, relTable, relExtent};
     return dispatchPrefill(q, kNew, vNew, cache, out, n, startPos, kvStride, headDim, nHead, nHead / kvHeads,
-                           cacheLen, scale, softcap, window, stream);
+                           cacheLen, scale, softcap, window, bias, stream);
 }
 
 // mantleCudaAttentionPrefillQ8 is mantleCudaAttentionPrefillF16 over a q8 cache
@@ -908,17 +973,22 @@ extern "C" __host__ int mantleCudaAttentionPrefillQ8(
     float scale,
     float softcap,
     int window,
+    const float* sinks,
+    const float* relTable,
+    int relExtent,
     cudaStream_t stream)
 {
-    if (!q || !cacheK || !cacheV || !kScales || !vScales || !out || ((kNew == nullptr) != (vNew == nullptr)) ||
+    if ((relTable && relExtent <= 0) || !q || !cacheK || !cacheV || !kScales || !vScales || !out ||
+        ((kNew == nullptr) != (vNew == nullptr)) ||
         n <= 0 || startPos < 0 || kvStride <= 0 || cacheLen <= 0 || blocksPerRow <= 0 ||
         (int64_t)blocksPerRow * 32 < kvStride || (!kNew && (int64_t)startPos + n > cacheLen) ||
         startPos > INT32_MAX - n || !mantleCudaAttentionPrefillF16Supported(headDim, nHead, kvHeads)) {
         return cudaErrorInvalidValue;
     }
     const Q8CacheReader cache{cacheK, cacheV, kScales, vScales, kvStride, blocksPerRow};
+    const PrefillBias bias{sinks, relTable, relExtent};
     return dispatchPrefill(q, kNew, vNew, cache, out, n, startPos, kvStride, headDim, nHead, nHead / kvHeads,
-                           cacheLen, scale, softcap, window, stream);
+                           cacheLen, scale, softcap, window, bias, stream);
 }
 
 // One element per thread over [nRows, kvStride] for K (blockIdx.y 0) and V (1).
@@ -973,5 +1043,44 @@ extern "C" __host__ int mantleCudaDequantKVQ8Rows(
     dim3 grid((unsigned)blocks, 2);
     dequant_kv_q8_rows_kernel<<<grid, threads, 0, stream>>>(kq, kScales, vq, vScales, kOut, vOut, total, kvStride,
                                                             blocksPerRow);
+    return cudaGetLastError();
+}
+
+// One block per (row, head) pair: table[rh][dist] = states[rh] . proj[dist]
+// over d_rel, for every dist below extent.
+__global__ void rel_bias_table_kernel(
+    const float* __restrict__ states,
+    const float* __restrict__ proj,
+    float* __restrict__ table,
+    int extent,
+    int dRel)
+{
+    const size_t rh = blockIdx.x;
+    const float* st = states + rh * (size_t)dRel;
+    float* row = table + rh * (size_t)extent;
+    for (int dist = threadIdx.x; dist < extent; dist += blockDim.x) {
+        const float* p = proj + (size_t)dist * dRel;
+        float b = 0.0f;
+        for (int r = 0; r < dRel; r++) b = fmaf(__ldg(st + r), __ldg(p + r), b);
+        row[dist] = b;
+    }
+}
+
+// mantleCudaRelBiasTable fills the [rows, extent] table the BIASED prefill
+// kernels read, from states [rows, dRel] and proj [extent, dRel], where rows
+// is n * nHead.
+extern "C" __host__ int mantleCudaRelBiasTable(
+    const float* states,
+    const float* proj,
+    float* table,
+    int rows,
+    int dRel,
+    int extent,
+    cudaStream_t stream)
+{
+    if (!states || !proj || !table || rows <= 0 || dRel <= 0 || extent <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    rel_bias_table_kernel<<<rows, 256, 0, stream>>>(states, proj, table, extent, dRel);
     return cudaGetLastError();
 }

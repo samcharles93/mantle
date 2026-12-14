@@ -15,7 +15,7 @@
 //! Without a CUDA device the tests print why they skipped.
 
 use mantle_cuda::{
-    Cuda, DType, DeviceBuffer, Q8ChunkStaging, attention_inner_f16_cache_batch,
+    Cuda, DType, DeviceBuffer, PrefillBias, Q8ChunkStaging, attention_inner_f16_cache_batch,
     attention_inner_mixed_cache_batch, attention_prefill_f16_supported, attention_prefill_q8,
     attention_prefill_q8_ring, store_kv_f16_rows, store_kv_pairs_q8_row_broadcast,
     store_kv_q8_rows,
@@ -223,6 +223,7 @@ fn compare(
         scale,
         softcap,
         window,
+        PrefillBias::default(),
     )
     .expect("tiled q8 prefill attention");
     let tiled = download(cuda, &tiled, N * q_dim);
@@ -444,6 +445,7 @@ fn tiled_q8_refuses_a_chunk_that_wraps_the_ring() {
             0.0,
             // Even a window inside the ring cannot save a store-first chunk.
             8,
+            PrefillBias::default(),
         )
     };
     assert!(
@@ -548,6 +550,7 @@ fn ring_run(cuda: &Cuda, head_dim: usize, ring_len: usize, window: usize) -> Rin
         scale,
         0.0,
         window,
+        PrefillBias::default(),
     )
     .expect("q8 ring prefill attention");
 
@@ -576,8 +579,25 @@ fn ring_run(cuda: &Cuda, head_dim: usize, ring_len: usize, window: usize) -> Rin
     let flat_launch = |window: usize| {
         let mut out = alloc(cuda, DType::F32, RING_N * q_dim);
         attention_prefill_q8(
-            cuda, &q, &flat.0, &flat.2, &flat.1, &flat.3, &mut out, RING_N, RING_START, kv_stride,
-            head_dim, n_head, KV_HEADS, total, bpr, scale, 0.0, window,
+            cuda,
+            &q,
+            &flat.0,
+            &flat.2,
+            &flat.1,
+            &flat.3,
+            &mut out,
+            RING_N,
+            RING_START,
+            kv_stride,
+            head_dim,
+            n_head,
+            KV_HEADS,
+            total,
+            bpr,
+            scale,
+            0.0,
+            window,
+            PrefillBias::default(),
         )
         .expect("flat q8 prefill attention");
         download(cuda, &out, RING_N * q_dim)
@@ -701,6 +721,7 @@ fn tiled_q8_saturates_values_past_the_f16_range() {
             1.0 / (head_dim as f32).sqrt(),
             0.0,
             0,
+            PrefillBias::default(),
         )
         .expect("tiled q8 prefill attention");
         let out = download(&cuda, &out, N * q_dim);

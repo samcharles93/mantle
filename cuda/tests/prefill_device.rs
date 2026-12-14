@@ -8,7 +8,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use mantle_cuda::{Cuda, DeviceError, DeviceModel, DeviceOptions, Int8Decode, MmaTerms};
+use mantle_cuda::{
+    Cuda, DeviceError, DeviceKvType, DeviceModel, DeviceOptions, Int8Decode, MmaTerms,
+};
 use mantle_testkit::{argmax, max_abs_diff};
 
 const MODEL_DIR: &str = "/work/models/mcf";
@@ -382,4 +384,100 @@ fn single_term_prefill_stays_near_two_term() {
         "{model_file}: the shifted prompt ({wrong_rel:.3e}) must sit well above the single-term \
          residual ({rel:.3e}), or the gate cannot fail"
     );
+}
+
+/// Inkling's attention adds per-row sinks and a relative-position bias, and
+/// its looped prefill takes the tiled kernels for it (head_dim 128, 24 heads
+/// over 8 KV heads). The tiny Inkling fixture's head_dim of 16 is below every
+/// tiled kernel, so only the real container reaches this path.
+///
+/// Inkling's looped stack amplifies a reassociation far more than LFM3's: the
+/// per-row batch kernel and token-by-token decode already differ by about
+/// 1.3e-2 of max |logit|. So the tiled logits are held to that gap rather than
+/// to [`MAX_FALLBACK_REL_DELTA`]: no farther from decode than the per-row path
+/// is, with the same argmax, on both caches and over two chunks so the second
+/// reads the first from the cache. They must not be bit-identical to the
+/// per-row logits, which shows the tile ran, and a prompt one token shorter
+/// misses by far more.
+#[test]
+fn inkling_biased_attention_takes_the_tile_and_agrees_with_per_row() {
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let model_file = "Inkling-2-Mini.nvfp4-tq64-q8.mcf";
+    let path = model_path(model_file);
+    if !path.exists() {
+        mantle_testkit::skip!("skipping {model_file}: {} does not exist", path.display());
+        return;
+    }
+    // 300 tokens: a 256-row chunk, then 44 rows over it.
+    let prompt: Vec<u32> = (1000..1300).collect();
+    for kv_type in [DeviceKvType::F16, DeviceKvType::Q8] {
+        let Some(cuda) = device_or_skip() else { return };
+        let options = DeviceOptions {
+            max_context: 512,
+            kv_type,
+            host_routed_experts: true,
+            graph_replay: false,
+            ..DeviceOptions::default()
+        };
+        let mut model = match DeviceModel::load(cuda, &path, &options) {
+            Ok(model) => model,
+            Err(DeviceError::InsufficientVram { needed, free, .. }) => {
+                eprintln!(
+                    "{model_file}: DEFERRED, needs {} MiB and {} MiB are free",
+                    needed / 1048576,
+                    free / 1048576,
+                );
+                return;
+            }
+            Err(other) => panic!("load {model_file}: {other}"),
+        };
+        let tiled = model.prefill(&prompt).expect("tiled prefill");
+        assert_eq!(model.last_prefill().chunks, 2, "{kv_type:?}: two chunks");
+        model.reset().expect("reset");
+        let shorter = model
+            .prefill(&prompt[..prompt.len() - 1])
+            .expect("shorter prefill");
+        model.reset().expect("reset");
+        let mut decoded = Vec::new();
+        for &token in &prompt {
+            decoded = model.forward_token(token).expect("decode");
+        }
+        model.force_untiled_prefill_attention(true);
+        model.reset().expect("reset");
+        let untiled = model.prefill(&prompt).expect("untiled prefill");
+
+        let scale = decoded.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let tiled_gap = max_abs_diff(&tiled, &decoded) / scale;
+        let untiled_gap = max_abs_diff(&untiled, &decoded) / scale;
+        let wrong = max_abs_diff(&shorter, &decoded) / scale;
+        let (count, _) = bit_mismatches(&tiled, &untiled);
+        eprintln!(
+            "Inkling {kv_type:?}: from decode, tiled {tiled_gap:.3e} and per-row \
+             {untiled_gap:.3e} of max |logit| ({count} tiled/per-row bit mismatches); one \
+             token shorter {wrong:.3e}; argmax {} {} {}",
+            argmax(&tiled),
+            argmax(&untiled),
+            argmax(&decoded)
+        );
+        assert!(count > 0, "{kv_type:?}: the tiled path did not run");
+        assert_eq!(
+            argmax(&tiled),
+            argmax(&decoded),
+            "{kv_type:?}: tiled argmax"
+        );
+        assert_eq!(
+            argmax(&untiled),
+            argmax(&decoded),
+            "{kv_type:?}: per-row argmax"
+        );
+        assert!(
+            tiled_gap <= 1.25 * untiled_gap,
+            "{kv_type:?}: tiled {tiled_gap:.3e} from decode, per-row {untiled_gap:.3e}"
+        );
+        assert!(
+            wrong > 10.0 * untiled_gap,
+            "{kv_type:?}: a shorter prompt moved the logits only {wrong:.3e}"
+        );
+    }
 }

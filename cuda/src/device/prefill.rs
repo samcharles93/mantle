@@ -65,7 +65,7 @@
 //! synchronisation is the logits download.
 
 use crate::{
-    Blas, Cuda, CudaError, DeviceBuffer, GemmShape, Int8Decode, Q8ChunkStaging,
+    Blas, Cuda, CudaError, DeviceBuffer, GemmShape, Int8Decode, PrefillBias, Q8ChunkStaging,
     QsaCompressBatchArgs, QuantTarget, add_bias_rows, add_vectors, add_vectors_n, apply_rope_rows,
     attention_inner_f16_cache, attention_inner_f16_cache_batch, attention_inner_mixed_cache,
     attention_inner_mixed_cache_batch, attention_prefill_f16, attention_prefill_f16_supported,
@@ -3023,6 +3023,7 @@ fn run_attention_batch(
                         attention.scale,
                         softcap,
                         attention.window,
+                        PrefillBias::default(),
                     )?;
                     // The store must follow the launch: it reads the chunk's own
                     // positions from `k_normed`/`v`, older ones from the cache.
@@ -3072,6 +3073,7 @@ fn run_attention_batch(
                         attention.scale,
                         softcap,
                         attention.window,
+                        PrefillBias::default(),
                     )?;
                 }
                 DeviceKvStorage::Q8 {
@@ -3117,6 +3119,7 @@ fn run_attention_batch(
                         attention.scale,
                         softcap,
                         attention.window,
+                        PrefillBias::default(),
                     )?;
                 }
             },

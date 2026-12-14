@@ -827,6 +827,109 @@ fn check_prefill_ring(
     ))
 }
 
+/// The additive terms of a sink-and-relative-bias attention layer (Inkling)
+/// for the tiled prefill kernels. `Default` is a plain layer.
+#[derive(Clone, Copy, Default)]
+pub struct PrefillBias<'a> {
+    /// `[n, n_head]` f32: a logit per row and head that joins the softmax
+    /// denominator with no value.
+    pub sinks: Option<&'a DeviceBuffer>,
+    /// `(table, extent)`: `table` is `[n, n_head, extent]` f32 from
+    /// [`rel_bias_table`]. Entry `dist` is added to the scaled score of the key
+    /// `dist` positions before the query, before the softcap; keys further
+    /// back get none.
+    pub rel: Option<(&'a DeviceBuffer, usize)>,
+}
+
+impl PrefillBias<'_> {
+    fn pointers(
+        &self,
+        operation: &'static str,
+        n: usize,
+        n_head: usize,
+    ) -> Result<(*const f32, *const f32, i32), CudaError> {
+        let rows = n
+            .checked_mul(n_head)
+            .ok_or_else(|| CudaError::invalid(operation, "n * n_head overflows"))?;
+        let sinks = match self.sinks {
+            Some(sinks) => {
+                require_f32(operation, sinks, rows, "sinks")?;
+                sinks.f32_const(operation)?
+            }
+            None => std::ptr::null(),
+        };
+        let (table, extent) = match self.rel {
+            Some((table, extent)) => {
+                let need = rows
+                    .checked_mul(extent)
+                    .ok_or_else(|| CudaError::invalid(operation, "bias table shape overflows"))?;
+                require_f32(operation, table, need, "rel table")?;
+                (
+                    table.f32_const(operation)?,
+                    dim(operation, "rel_extent", extent)?,
+                )
+            }
+            None => (std::ptr::null(), 0),
+        };
+        Ok((sinks, table, extent))
+    }
+}
+
+/// Fills `table` (`[n, n_head, extent]` f32) with the relative bias of every
+/// key distance below `extent`: `states[row, head] . proj[dist]` over `d_rel`,
+/// from `states` `[n, n_head, d_rel]` and `proj` `[extent, d_rel]`. The tiled
+/// prefill kernels read it through [`PrefillBias::rel`].
+#[allow(clippy::too_many_arguments)]
+pub fn rel_bias_table(
+    cuda: &Cuda,
+    states: &DeviceBuffer,
+    proj: &DeviceBuffer,
+    table: &mut DeviceBuffer,
+    n: usize,
+    n_head: usize,
+    d_rel: usize,
+    extent: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaRelBiasTable";
+    let rows = n
+        .checked_mul(n_head)
+        .ok_or_else(|| CudaError::invalid(OP, "n * n_head overflows"))?;
+    let states_need = rows
+        .checked_mul(d_rel)
+        .ok_or_else(|| CudaError::invalid(OP, "states shape overflows"))?;
+    let proj_need = extent
+        .checked_mul(d_rel)
+        .ok_or_else(|| CudaError::invalid(OP, "proj shape overflows"))?;
+    let table_need = rows
+        .checked_mul(extent)
+        .ok_or_else(|| CudaError::invalid(OP, "table shape overflows"))?;
+    require_f32(OP, states, states_need, "states")?;
+    require_f32(OP, proj, proj_need, "proj")?;
+    require_f32(OP, table, table_need, "table")?;
+    let rows_cuda = dim(OP, "rows", rows)?;
+    let d_rel_cuda = dim(OP, "d_rel", d_rel)?;
+    let extent_cuda = dim(OP, "extent", extent)?;
+    let states_ptr = states.f32_const(OP)?;
+    let proj_ptr = proj.f32_const(OP)?;
+    let table_ptr = table.f32_ptr(OP)?;
+    // SAFETY: states, proj and table cover their checked shapes and the
+    // stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaRelBiasTable(
+                states_ptr,
+                proj_ptr,
+                table_ptr,
+                rows_cuda,
+                d_rel_cuda,
+                extent_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Prefill attention over an f16 KV cache.
 ///
 /// `k_new`/`v_new` are the chunk's own `[n, kv_stride]` rows, or `None` for
@@ -873,6 +976,7 @@ pub fn attention_prefill_f16(
     scale: f32,
     softcap: f32,
     window: usize,
+    bias: PrefillBias<'_>,
 ) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaAttentionPrefillF16";
     if k_new.is_some() != v_new.is_some() {
@@ -898,6 +1002,7 @@ pub fn attention_prefill_f16(
         ));
     }
     check_prefill_ring(OP, n, start_pos, cache_len, window)?;
+    let (sinks_ptr, rel_ptr, rel_extent) = bias.pointers(OP, n, n_head)?;
     let n_cuda = dim(OP, "n", n)?;
     let start_cuda = crate::count(OP, "start_pos", start_pos)?;
     let kv_stride_cuda = dim(OP, "kv_stride", kv_stride)?;
@@ -940,6 +1045,9 @@ pub fn attention_prefill_f16(
                 scale,
                 softcap,
                 window_cuda,
+                sinks_ptr,
+                rel_ptr,
+                rel_extent,
                 cuda.stream,
             )
         },
@@ -984,6 +1092,7 @@ pub fn attention_prefill_q8(
     scale: f32,
     softcap: f32,
     window: usize,
+    bias: PrefillBias<'_>,
 ) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaAttentionPrefillQ8";
     if start_pos.saturating_add(n) > cache_len {
@@ -1006,7 +1115,7 @@ pub fn attention_prefill_q8(
     };
     launch_prefill_q8(
         cuda, q, None, &cache, out, n, start_pos, kv_stride, head_dim, n_head, kv_heads, scale,
-        softcap, window,
+        softcap, window, bias,
     )
 }
 
@@ -1073,6 +1182,7 @@ pub fn attention_prefill_q8_ring(
     scale: f32,
     softcap: f32,
     window: usize,
+    bias: PrefillBias<'_>,
 ) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaDequantKVQ8Rows";
     check_prefill_ring(OP, n, start_pos, cache_len, window)?;
@@ -1148,6 +1258,7 @@ pub fn attention_prefill_q8_ring(
         scale,
         softcap,
         window,
+        bias,
     )?;
     // Rows the ring cannot hold are overwritten by later rows of the chunk.
     store_kv_q8_rows(
@@ -1195,6 +1306,7 @@ fn launch_prefill_q8(
     scale: f32,
     softcap: f32,
     window: usize,
+    bias: PrefillBias<'_>,
 ) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaAttentionPrefillQ8";
     let Q8CacheView {
@@ -1253,6 +1365,7 @@ fn launch_prefill_q8(
         }
         None => (std::ptr::null(), std::ptr::null()),
     };
+    let (sinks_ptr, rel_ptr, rel_extent) = bias.pointers(OP, n, n_head)?;
     let n_cuda = dim(OP, "n", n)?;
     let start_cuda = crate::count(OP, "start_pos", start_pos)?;
     let kv_stride_cuda = dim(OP, "kv_stride", kv_stride)?;
@@ -1294,6 +1407,9 @@ fn launch_prefill_q8(
                 scale,
                 softcap,
                 window_cuda,
+                sinks_ptr,
+                rel_ptr,
+                rel_extent,
                 cuda.stream,
             )
         },

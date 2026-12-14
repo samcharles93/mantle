@@ -1498,6 +1498,9 @@ unsafe extern "C" {
         scale: f32,
         softcap: f32,
         window: i32,
+        sinks: *const f32,
+        rel_table: *const f32,
+        rel_extent: i32,
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
@@ -1521,6 +1524,18 @@ unsafe extern "C" {
         scale: f32,
         softcap: f32,
         window: i32,
+        sinks: *const f32,
+        rel_table: *const f32,
+        rel_extent: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaRelBiasTable(
+        states: *const f32,
+        proj: *const f32,
+        table: *mut f32,
+        rows: i32,
+        d_rel: i32,
+        extent: i32,
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]

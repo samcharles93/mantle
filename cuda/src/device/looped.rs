@@ -32,18 +32,19 @@ use crate::moe::{
 use crate::profile::{Cost, Op, span};
 use crate::{
     AttentionBiasInputs, AttentionOutEpilogue, Blas, Cuda, CudaError, DeviceBuffer, GemmShape,
-    QuantTarget, ResidualRmsNorm, add_vectors_n, argmax_rows_into, attention_batch_mixed_biased,
-    attention_decode_mixed_biased, attention_decode_mixed_biased_dev,
-    attention_decode_mixed_biased_epilogue, block_residual_multi, block_residual_rmsnorm_quant,
-    causal_short_conv_dynamic_in_place, causal_short_conv_static_in_place,
-    causal_short_conv_static_residual, convert_f32_to_bf16_n, decode_chunks, decode_head_warps,
-    inkling_local_qkvr_prep_store_q8, l2_clip_headwise_in_place,
+    PrefillBias, Q8ChunkStaging, QuantTarget, ResidualRmsNorm, add_vectors_n, argmax_rows_into,
+    attention_batch_mixed_biased, attention_decode_mixed_biased, attention_decode_mixed_biased_dev,
+    attention_decode_mixed_biased_epilogue, attention_prefill_f16, attention_prefill_f16_supported,
+    attention_prefill_q8, attention_prefill_q8_ring, block_residual_multi,
+    block_residual_rmsnorm_quant, causal_short_conv_dynamic_in_place,
+    causal_short_conv_static_in_place, causal_short_conv_static_residual, convert_f32_to_bf16_n,
+    decode_chunks, decode_head_warps, inkling_local_qkvr_prep_store_q8, l2_clip_headwise_in_place,
     l2_clip_log_scale_headwise_in_place, l2_clip_log_scale_headwise_in_place_dev,
     log_scale_positions_in_place, logit_softcap, logit_softcap_n, message_gate_down,
     message_gate_down_batch3, message_gate_up_blend, message_gate_up_blend_batch3, mul_sigmoid,
-    mul_sigmoid_quant, rms0_concat_pair, rms0_headwise_in_place, rmsnorm, rmsnorm_rows,
-    scale_f32_in_place, scale_f32_in_place_n, small_bf16_matvec_f32, store_kv_f16_rows,
-    store_kv_pairs_f16, store_kv_pairs_f16_dev, store_kv_pairs_q8_row_broadcast,
+    mul_sigmoid_quant, rel_bias_table, rms0_concat_pair, rms0_headwise_in_place, rmsnorm,
+    rmsnorm_rows, scale_f32_in_place, scale_f32_in_place_n, small_bf16_matvec_f32,
+    store_kv_f16_rows, store_kv_pairs_f16, store_kv_pairs_f16_dev, store_kv_pairs_q8_row_broadcast,
     store_kv_pairs_q8_row_broadcast_dev, store_kv_q8_rows, supports_fused_out_gate_quant,
     tanh_gated_blend_in_place,
 };
@@ -3542,6 +3543,14 @@ struct LoopedBatch {
     gemm: GemmScratch,
     moe: MoeBatchScratch,
     max_rows: usize,
+    /// Attention takes the tiled kernels where they apply; off, it takes the
+    /// per-row batch kernel (`DeviceModel::force_untiled_prefill_attention`).
+    tiled: bool,
+    /// `[cap, heads, extent]` relative-bias table the tiled kernels read, for
+    /// models with a relative bias.
+    rel_table: Option<DeviceBuffer>,
+    /// Staging for a q8 chunk that wraps a sliding-window ring.
+    q8_ring: Option<Q8ChunkStaging>,
 }
 
 impl LoopedBatch {
@@ -3562,6 +3571,26 @@ impl LoopedBatch {
         let max_dynamic = looped.scratch.dynamic_row.len().max(1);
         let max_rank = looped.scratch.gate_rank.len().max(1);
         let max_rows = looped.scratch.max_rows;
+        let max_extent = model
+            .layers
+            .iter()
+            .filter_map(|layer| layer.block.as_ref()?.relative_bias.as_ref())
+            .map(|rb| rb.extent)
+            .max();
+        let rel_table = match max_extent {
+            Some(extent) => Some(cuda.alloc_f32(cap * max_heads * extent)?),
+            None => None,
+        };
+        let q8_ring = if model.kv_type() == DeviceKvType::Q8
+            && model
+                .layers
+                .iter()
+                .any(|layer| layer.attention.as_ref().is_some_and(|a| a.window > 0))
+        {
+            Some(Q8ChunkStaging::new(cuda, cap, max_kv_stride)?)
+        } else {
+            None
+        };
 
         let widest = dims.max_activation().max(2 * hidden);
         let blocks = widest.div_ceil(32);
@@ -3612,6 +3641,9 @@ impl LoopedBatch {
             gemm,
             moe: MoeBatchScratch::preallocate(cuda, model, cap)?,
             max_rows,
+            tiled: !model.untiled_prefill_attention,
+            rel_table,
+            q8_ring,
         };
         super::ensure_prefill_headroom(cuda)?;
         Ok(batch)
@@ -3743,6 +3775,7 @@ impl DeviceModel {
             Some(b) => b,
             None => Box::new(LoopedBatch::new(&self.cuda, self, max_verify)?),
         };
+        batch.tiled = !self.untiled_prefill_attention;
         let start = self.pos;
         let result = self.prefill_looped_chunk(tokens, &mut batch, logits_mode, true);
         if let Some(looped) = self.looped.as_deref_mut() {
@@ -4755,8 +4788,154 @@ fn prefill_looped_layer(
     };
     let last_pos = start_pos + n - 1;
     let fits_batch = !cache.ring || (last_pos - window_start < cache.cache_len);
+    // The tiled kernels attend the chunk from its own rows and store it after,
+    // so a chunk may wrap a sliding-window ring as long as the window fits.
+    let no_wrap = start_pos + n <= cache.cache_len;
+    let window_ring = attn.window > 0 && attn.window <= cache.cache_len;
+    let tiled = batch.tiled
+        && (no_wrap || window_ring)
+        && attention_prefill_f16_supported(cuda, head_dim, heads, kv_heads)?;
 
-    if fits_batch {
+    if tiled {
+        let rel = match (&blk.relative_bias, batch.rel_table.as_mut()) {
+            (Some(rb), Some(table)) => {
+                rel_bias_table(
+                    cuda, &batch.rel, &rb.proj, table, n, heads, d_rel, rb.extent,
+                )?;
+                Some((&*table, rb.extent))
+            }
+            (Some(_), None) => {
+                return Err(unsupported(format!(
+                    "layer {index}: relative bias without a bias table"
+                )));
+            }
+            (None, _) => None,
+        };
+        let bias = PrefillBias {
+            sinks: blk.attn_sink.as_ref().map(|_| &batch.sinks),
+            rel,
+        };
+        match &mut cache.storage {
+            DeviceKvStorage::F16 { k, v } => {
+                attention_prefill_f16(
+                    cuda,
+                    &batch.q,
+                    Some(&batch.k),
+                    Some(&batch.v),
+                    k,
+                    v,
+                    &mut batch.attn_out,
+                    n,
+                    start_pos,
+                    kv_dim,
+                    head_dim,
+                    heads,
+                    kv_heads,
+                    cache.cache_len,
+                    attn.scale,
+                    attn_logit_softcap,
+                    attn.window,
+                    bias,
+                )?;
+                // After the launch: it reads the chunk from `batch.k`/`batch.v`
+                // and only older positions from the ring, which the chunk may
+                // overwrite.
+                store_kv_f16_rows(
+                    cuda,
+                    k,
+                    v,
+                    &batch.k,
+                    &batch.v,
+                    start_pos,
+                    n.saturating_sub(cache.cache_len),
+                    n,
+                    kv_dim,
+                    cache.cache_len,
+                )?;
+            }
+            DeviceKvStorage::Q8 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+                blocks_per_row,
+            } if !no_wrap => {
+                let staging = batch.q8_ring.as_mut().ok_or_else(|| {
+                    unsupported(format!("layer {index}: missing q8 ring staging"))
+                })?;
+                attention_prefill_q8_ring(
+                    cuda,
+                    &batch.q,
+                    &batch.k,
+                    &batch.v,
+                    k,
+                    v,
+                    k_scales,
+                    v_scales,
+                    staging,
+                    &mut batch.attn_out,
+                    n,
+                    start_pos,
+                    kv_dim,
+                    head_dim,
+                    heads,
+                    kv_heads,
+                    cache.cache_len,
+                    *blocks_per_row,
+                    attn.scale,
+                    attn_logit_softcap,
+                    attn.window,
+                    bias,
+                )?;
+            }
+            DeviceKvStorage::Q8 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+                blocks_per_row,
+            } => {
+                // The store comes first: the launch reads the chunk back from
+                // the quantised cache, as decode will.
+                store_kv_q8_rows(
+                    cuda,
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                    &batch.k,
+                    &batch.v,
+                    start_pos,
+                    0,
+                    n,
+                    kv_dim,
+                    *blocks_per_row,
+                    cache.cache_len,
+                )?;
+                attention_prefill_q8(
+                    cuda,
+                    &batch.q,
+                    k,
+                    v,
+                    k_scales,
+                    v_scales,
+                    &mut batch.attn_out,
+                    n,
+                    start_pos,
+                    kv_dim,
+                    head_dim,
+                    heads,
+                    kv_heads,
+                    cache.cache_len,
+                    *blocks_per_row,
+                    attn.scale,
+                    attn_logit_softcap,
+                    attn.window,
+                    bias,
+                )?;
+            }
+        }
+    } else if fits_batch {
         let extras = AttentionBiasInputs {
             sinks: blk.attn_sink.as_ref().map(|_| &batch.sinks),
             rel_bias: blk
