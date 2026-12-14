@@ -3842,7 +3842,20 @@ fn moe_block_inner(
 
     match &block.experts {
         MoEExperts::Separate(expert_list) => {
-            for slot in 0..top_k.min(experts) {
+            let limit = top_k.min(experts);
+            if moe_separate_quant_batch(
+                out,
+                expert_list,
+                &scratch.indices[..limit],
+                &scratch.weights[..limit],
+                &x[..hidden],
+                block.activation,
+                quant_q16,
+                quant_scales,
+            )? {
+                return Ok(());
+            }
+            for slot in 0..limit {
                 let expert_id = scratch.indices[slot];
                 let weight = scratch.weights[slot];
                 if weight == 0.0 || expert_id >= experts {
@@ -5830,6 +5843,104 @@ fn prepare_stacked_quant<'a>(
     Ok((decoded, bpr, cols))
 }
 
+/// Runs a token's routed experts in one fused dispatch when every active one is
+/// a `Separate` expert whose three matrices decode in place (`nq4`, `tq`,
+/// `k6`) with one shape and dtype, returning `false` (touching nothing)
+/// otherwise.
+///
+/// Each expert on its own costs three pool dispatches and three activation
+/// quantisations, and at 16 experts per token those wake-ups, not the weight
+/// reads, set the host's decode time. A capture session needs every matvec
+/// recorded on its own, so it keeps the per-expert loop.
+#[allow(clippy::too_many_arguments)]
+fn moe_separate_quant_batch(
+    out: &mut [f32],
+    expert_list: &[crate::runtime::MoEExpert],
+    indices: &[usize],
+    weights: &[f32],
+    x: &[f32],
+    activation: MoEActivation,
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<bool, ForwardError> {
+    if crate::taps::is_active() {
+        return Ok(false);
+    }
+    let mut active: [(usize, f32); mantle_ops::MAX_TOP_K] = [(0, 0.0); mantle_ops::MAX_TOP_K];
+    let mut k = 0usize;
+    for (&expert, &weight) in indices.iter().zip(weights) {
+        if weight == 0.0 || expert >= expert_list.len() {
+            continue;
+        }
+        if k == active.len() {
+            return Ok(false);
+        }
+        active[k] = (expert, weight);
+        k += 1;
+    }
+    if k < 2 {
+        return Ok(false);
+    }
+    let active = &active[..k];
+    let first = &expert_list[active[0].0];
+    let (width, hidden) = (first.up.rows(), x.len());
+    let dtype = first.up.mat().dtype;
+    let raw = |w: &Weight, rows: usize, cols: usize| {
+        matches!(w, Weight::QuantRaw { mat, .. } if mat.dtype == dtype)
+            && decodes_in_matvec(dtype)
+            && w.rows() == rows
+            && w.cols() == cols
+    };
+    if out.len() != hidden
+        || !active.iter().all(|&(e, _)| {
+            let expert = &expert_list[e];
+            raw(&expert.gate, width, hidden)
+                && raw(&expert.up, width, hidden)
+                && raw(&expert.down, hidden, width)
+        })
+    {
+        return Ok(false);
+    }
+    let bpr = |w: &Weight| {
+        quant_layout(w.rows(), w.cols(), dtype, w.mat().raw().len())
+            .map(|layout| layout.blocks_per_row)
+            .map_err(|message| shape_error(w.name(), message))
+    };
+    let (gu_bpr, dn_bpr) = (bpr(&first.gate)?, bpr(&first.down)?);
+    if gu_bpr * BLOCK != hidden || dn_bpr * BLOCK != width {
+        return Ok(false);
+    }
+    let mut slots = Vec::with_capacity(k);
+    for &(e, _) in active {
+        let expert = &expert_list[e];
+        slots.push(parallel::FusedMoeSlotWeights {
+            gate_up: raw_decoded_weights(expert.gate.name(), expert.gate.mat())?,
+            up: Some(raw_decoded_weights(expert.up.name(), expert.up.mat())?),
+            down: raw_decoded_weights(expert.down.name(), expert.down.mat())?,
+        });
+    }
+    let geometry = FusedGeometry {
+        gu_bpr,
+        gu_cols: hidden,
+        dn_bpr,
+        dn_cols: width,
+        width,
+        hidden,
+        rows: StackedRows::Halves,
+    };
+    moe_fused_quant_slots(
+        out,
+        &slots,
+        active,
+        x,
+        &geometry,
+        activation,
+        quant_q16,
+        quant_scales,
+    )?;
+    Ok(true)
+}
+
 /// Evaluates `active.len()` stacked quantized experts (`nq4-*`, `tq-*`, `k6`)
 /// in a single pipelined parallel dispatch (`gate_up` -> per-expert activation
 /// and `down` input quantisation -> `down`) followed by deterministic
@@ -5864,15 +5975,83 @@ fn moe_stacked_quant_batch(
         prepare_stacked_quant(gate_up, gu_rows, x.len(), active, "moe gate/up")?;
     let (dn_decoded, dn_bpr, dn_cols) =
         prepare_stacked_quant(down, hidden, width, active, "moe down")?;
+    let mut slots = [parallel::FusedMoeSlotWeights {
+        gate_up: gu_decoded,
+        up: None,
+        down: dn_decoded,
+    }; mantle_ops::MAX_TOP_K];
+    for (slot, &(expert, _)) in active.iter().enumerate() {
+        slots[slot] = parallel::FusedMoeSlotWeights {
+            gate_up: gu_decoded.slice_rows(expert * gu_rows, gu_bpr),
+            up: None,
+            down: dn_decoded.slice_rows(expert * hidden, dn_bpr),
+        };
+    }
+    drop(prep_timer);
+    let geometry = FusedGeometry {
+        gu_bpr,
+        gu_cols,
+        dn_bpr,
+        dn_cols,
+        width,
+        hidden,
+        rows,
+    };
+    moe_fused_quant_slots(
+        out,
+        &slots[..k],
+        active,
+        x,
+        &geometry,
+        activation,
+        quant_q16,
+        quant_scales,
+    )
+}
 
+/// Shapes shared by every slot of one fused routed-expert dispatch.
+struct FusedGeometry {
+    gu_bpr: usize,
+    gu_cols: usize,
+    dn_bpr: usize,
+    dn_cols: usize,
+    width: usize,
+    hidden: usize,
+    rows: StackedRows,
+}
+
+/// Runs prepared expert slots through [`parallel::moe_fused_decoded_batch`]
+/// and accumulates them into `out` in slot order.
+#[allow(clippy::too_many_arguments)]
+fn moe_fused_quant_slots(
+    out: &mut [f32],
+    slots: &[parallel::FusedMoeSlotWeights<'_>],
+    active: &[(usize, f32)],
+    x: &[f32],
+    geometry: &FusedGeometry,
+    activation: MoEActivation,
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), ForwardError> {
+    let FusedGeometry {
+        gu_bpr,
+        gu_cols,
+        dn_bpr,
+        dn_cols,
+        width,
+        hidden,
+        rows,
+    } = *geometry;
+    let k = slots.len();
+    let gu_rows = 2 * width;
     let gu_qx = prepare_quant_vec("moe gate/up", gu_cols, gu_bpr, x, quant_q16, quant_scales)?;
     let dn_n16 = dn_bpr * BLOCK;
-    let gu_plane_bytes = if gu_decoded.wants_planes() {
+    let gu_plane_bytes = if slots[0].gate_up.wants_planes() {
         nq4_planes_bytes(gu_bpr)
     } else {
         0
     };
-    let dn_plane_bytes = if dn_decoded.wants_planes() {
+    let dn_plane_bytes = if slots[0].down.wants_planes() {
         nq4_planes_bytes(dn_bpr)
     } else {
         0
@@ -5916,16 +6095,6 @@ fn moe_stacked_quant_batch(
         } else {
             None
         };
-        let mut slots = [parallel::FusedMoeSlotWeights {
-            gate_up: gu_decoded,
-            down: dn_decoded,
-        }; mantle_ops::MAX_TOP_K];
-        for (slot, &(expert, _)) in active.iter().enumerate() {
-            slots[slot] = parallel::FusedMoeSlotWeights {
-                gate_up: gu_decoded.slice_rows(expert * gu_rows, gu_bpr),
-                down: dn_decoded.slice_rows(expert * hidden, dn_bpr),
-            };
-        }
         let spec = parallel::FusedMoeSpec {
             gu_rows,
             gu_bpr,
@@ -5938,12 +6107,11 @@ fn moe_stacked_quant_batch(
             dn_cols,
             dn_plane_bytes,
         };
-        drop(prep_timer);
         {
             let _fused = profile::host_moe::scope(profile::host_moe::Phase::FusedDispatch);
             parallel::moe_fused_decoded_batch(
                 &spec,
-                &slots[..k],
+                slots,
                 parallel::FusedMoeBuffers {
                     gate_up: &mut gu_buf[..k * gu_rows],
                     act: &mut act_buf[..k * width],

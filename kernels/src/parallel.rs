@@ -376,8 +376,39 @@ pub const MAX_FUSED_MOE_SLOTS: usize = 16;
 /// Per-slot decoded weight slices for [`moe_fused_decoded_batch`].
 #[derive(Clone, Copy, Debug)]
 pub struct FusedMoeSlotWeights<'a> {
+    /// The `gu_rows` gate/up rows, or only the `width` gate rows when `up` is
+    /// set.
     pub gate_up: DecodedWeights<'a>,
+    /// An expert stored as separate gate and up matrices: its `width` up rows,
+    /// which follow the gate rows as the second half of the gate/up output.
+    pub up: Option<DecodedWeights<'a>>,
     pub down: DecodedWeights<'a>,
+}
+
+impl FusedMoeSlotWeights<'_> {
+    /// Rows `r0..r0 + out.len()` of the slot's gate/up output, splitting a
+    /// chunk that crosses from the gate rows into separate up rows.
+    fn gate_up_rows(&self, out: &mut [f32], r0: usize, spec: &FusedMoeSpec<'_>) {
+        let run = |w: &DecodedWeights<'_>, row: usize, dst: &mut [f32]| {
+            if !dst.is_empty() {
+                w.slice_rows(row, spec.gu_bpr).matvec_prepared(
+                    dst,
+                    spec.gu_bpr,
+                    &spec.gu_qx,
+                    spec.gu_cols,
+                    spec.gu_planes,
+                );
+            }
+        };
+        let Some(up) = &self.up else {
+            run(&self.gate_up, r0, out);
+            return;
+        };
+        let split = spec.width.saturating_sub(r0).min(out.len());
+        let (gate, up_rows) = out.split_at_mut(split);
+        run(&self.gate_up, r0, gate);
+        run(up, (r0 + split).saturating_sub(spec.width), up_rows);
+    }
 }
 
 /// Layer geometry and prepared `gate_up` input for [`moe_fused_decoded_batch`].
@@ -471,13 +502,7 @@ pub fn moe_fused_decoded_batch<A>(
     if total_macs < MIN_WORK {
         for (s, slot) in slots.iter().enumerate() {
             let gu_s = &mut bufs.gate_up[s * spec.gu_rows..(s + 1) * spec.gu_rows];
-            slot.gate_up.matvec_prepared(
-                gu_s,
-                spec.gu_bpr,
-                &spec.gu_qx,
-                spec.gu_cols,
-                spec.gu_planes,
-            );
+            slot.gate_up_rows(gu_s, 0, spec);
             let act_s = &mut bufs.act[s * spec.width..(s + 1) * spec.width];
             activate_slot(act_s, gu_s);
             let q16_s = &mut bufs.down_q16[s * dn_n16..(s + 1) * dn_n16];
@@ -560,16 +585,7 @@ pub fn moe_fused_decoded_batch<A>(
             // SAFETY: each `(s, c)` ticket is claimed once and maps to a
             // disjoint `[s * gu_rows + r0 .. + len]` sub-slice inside `gate_up`.
             let gu_chunk = unsafe { gu_ptr.slice_mut(s * spec.gu_rows + r0, len) };
-            slots[s]
-                .gate_up
-                .slice_rows(r0, spec.gu_bpr)
-                .matvec_prepared(
-                    gu_chunk,
-                    spec.gu_bpr,
-                    &spec.gu_qx,
-                    spec.gu_cols,
-                    spec.gu_planes,
-                );
+            slots[s].gate_up_rows(gu_chunk, r0, spec);
 
             if gu_rem[s].fetch_sub(1, Ordering::AcqRel) == 1 {
                 // SAFETY: `AcqRel` synchronizes with all prior `gate_up` chunk
@@ -1132,6 +1148,131 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An expert stored as separate gate and up matrices gives the same bits
+    /// as the same rows stored as one gate/up matrix: chunk by chunk, including
+    /// chunks that cross from the gate rows into the up rows, and through the
+    /// whole fused dispatch.
+    #[test]
+    fn fused_moe_split_gate_up_matches_one_gate_up_matrix() {
+        use crate::gemm::layout::{grouped_regions, quant_layout};
+        use crate::quant::Nq4Weights;
+
+        let (experts, width, hidden) = (4usize, 96usize, 256usize);
+        let encode = |rows: usize, cols: usize, seed: usize| {
+            let vals: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 29 + seed * 7) % 199) as f32 / 99.0 - 1.0) * 0.4)
+                .collect();
+            mcf::encode_nq_tensor(&vals, rows, cols, 32).expect("encode nq4")
+        };
+        fn decoded(raw: &[u8], dtype: mcf::DType, rows: usize, cols: usize) -> DecodedWeights<'_> {
+            let layout = quant_layout(rows, cols, dtype, raw.len()).expect("layout");
+            let r = grouped_regions(raw, &layout, rows, (cols / BLOCK) * 16).expect("regions");
+            DecodedWeights::Nq4(Nq4Weights {
+                data: r.data,
+                scales: r.scales,
+                groups_per_row: r.groups_per_row,
+                blocks_per_group: r.blocks_per_group,
+            })
+        }
+        let (gu_dtype, gu_raw) = encode(experts * 2 * width, hidden, 1);
+        let (dn_dtype, dn_raw) = encode(experts * hidden, width, 2);
+        let gate_up = decoded(&gu_raw, gu_dtype, experts * 2 * width, hidden);
+        let down = decoded(&dn_raw, dn_dtype, experts * hidden, width);
+        let (gu_bpr, dn_bpr) = (hidden / BLOCK, width / BLOCK);
+
+        let x: Vec<f32> = (0..hidden)
+            .map(|i| ((i * 13 % 41) as f32 * 0.05 - 1.0).sin())
+            .collect();
+        let mut q16 = vec![0i16; hidden];
+        let mut scales = vec![0.0f32; gu_bpr];
+        quantize_activation_blocks(
+            &x,
+            gu_bpr,
+            &mut scales,
+            QuantOutputs {
+                q16: Some(&mut q16),
+                ..Default::default()
+            },
+        );
+        let spec = FusedMoeSpec {
+            gu_rows: 2 * width,
+            gu_bpr,
+            gu_cols: hidden,
+            gu_qx: QuantVec {
+                q16: &q16,
+                scales: &scales,
+            },
+            gu_planes: None,
+            width,
+            dn_rows: hidden,
+            dn_bpr,
+            dn_cols: width,
+            dn_plane_bytes: 0,
+        };
+        let one = |e: usize| FusedMoeSlotWeights {
+            gate_up: gate_up.slice_rows(e * 2 * width, gu_bpr),
+            up: None,
+            down: down.slice_rows(e * hidden, dn_bpr),
+        };
+        let split = |e: usize| FusedMoeSlotWeights {
+            up: Some(gate_up.slice_rows(e * 2 * width + width, gu_bpr)),
+            ..one(e)
+        };
+
+        // Chunks of 40 rows start at 0, 40 and 80; the last crosses row 96.
+        for e in 0..experts {
+            for r0 in (0..2 * width).step_by(40) {
+                let len = 40.min(2 * width - r0);
+                let (mut want, mut got) = (vec![0.0f32; len], vec![0.0f32; len]);
+                one(e).gate_up_rows(&mut want, r0, &spec);
+                split(e).gate_up_rows(&mut got, r0, &spec);
+                let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+                assert_eq!(
+                    bits(&got),
+                    bits(&want),
+                    "expert {e} rows {r0}..{}",
+                    r0 + len
+                );
+            }
+        }
+        // The up rows really differ from the gate rows, so a split that read
+        // the gate matrix twice would fail above.
+        let (mut gate, mut up) = (vec![0.0f32; width], vec![0.0f32; width]);
+        one(0).gate_up_rows(&mut gate, 0, &spec);
+        one(0).gate_up_rows(&mut up, width, &spec);
+        assert_ne!(gate, up);
+
+        let run = |slots: &[FusedMoeSlotWeights<'_>]| {
+            let k = slots.len();
+            let mut gu = vec![0.0f32; k * 2 * width];
+            let mut act = vec![0.0f32; k * width];
+            let mut dq = vec![0i16; k * dn_bpr * BLOCK];
+            let mut ds = vec![0.0f32; k * dn_bpr];
+            let mut out = vec![0.0f32; k * hidden];
+            moe_fused_decoded_batch(
+                &spec,
+                slots,
+                FusedMoeBuffers {
+                    gate_up: &mut gu,
+                    act: &mut act,
+                    down_q16: &mut dq,
+                    down_scales: &mut ds,
+                    dn_planes: &mut [],
+                    expert_out: &mut out,
+                },
+                |a: &mut [f32], g: &[f32]| {
+                    for (i, v) in a.iter_mut().enumerate() {
+                        *v = g[i] * (g[width + i] / (1.0 + (-g[width + i]).exp()));
+                    }
+                },
+            );
+            out.iter().map(|f| f.to_bits()).collect::<Vec<_>>()
+        };
+        let ones: Vec<_> = (0..experts).map(one).collect();
+        let splits: Vec<_> = (0..experts).map(split).collect();
+        assert_eq!(run(&splits), run(&ones));
     }
 }
 

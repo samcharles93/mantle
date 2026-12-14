@@ -2930,3 +2930,112 @@ fn gemma4_bf16_ffn_grouped_up_gate_matches_separate_matvecs() {
         assert_eq!(g_act.to_bits(), s_act.to_bits(), "act[{i}]");
     }
 }
+
+/// A token routed to several `Separate` experts whose matrices decode in place
+/// matches running each expert's three matvecs on their own, on both the pooled
+/// and the serial side of the work threshold.
+#[test]
+fn fused_separate_experts_match_the_per_expert_matvecs() {
+    use crate::runtime::{MoEExpert, MoEExperts};
+
+    for (hidden, width, experts, top_k) in [(512usize, 256usize, 12usize, 8usize), (64, 32, 4, 3)] {
+        let weight = |name: &str, rows: usize, cols: usize, seed: usize| {
+            let vals: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * (seed + 3) + seed * 7) % 97) as f32 / 48.0 - 1.0) * 0.35)
+                .collect();
+            let (dt, payload) = mcf::encode_nq_tensor(&vals, rows, cols, 32).expect("nq4");
+            Weight::QuantRaw {
+                name: name.to_string(),
+                mat: Mat::from_owned_raw(rows, cols, dt, payload).expect("nq4 mat"),
+            }
+        };
+        let expert_list: Vec<MoEExpert> = (0..experts)
+            .map(|e| MoEExpert {
+                up: weight(&format!("up_{e}"), width, hidden, 10 + e * 3),
+                gate: weight(&format!("gate_{e}"), width, hidden, 11 + e * 3),
+                down: weight(&format!("down_{e}"), hidden, width, 12 + e * 3),
+            })
+            .collect();
+        let x: Vec<f32> = (0..hidden)
+            .map(|c| ((c * 5 % 41) as f32 * 0.04 - 0.8).sin())
+            .collect();
+        // Distinct experts out of order (5 is coprime to both expert counts),
+        // with one zero weight the block skips.
+        let indices: Vec<usize> = (0..top_k).map(|s| (s * 5 + 3) % experts).collect();
+        let mut weights: Vec<f32> = (0..top_k).map(|s| 0.9 - 0.1 * s as f32).collect();
+        weights[1] = 0.0;
+
+        let reference = |weights: &[f32]| {
+            let (mut up, mut gate, mut act) =
+                (vec![0.0; width], vec![0.0; width], vec![0.0; width]);
+            let mut expert_out = vec![0.0f32; hidden];
+            let mut want = vec![0.0f32; hidden];
+            let (mut q16, mut scales) = (vec![0i16; hidden], vec![0.0f32; hidden / 32]);
+            for (&e, &w) in indices.iter().zip(weights) {
+                if w == 0.0 {
+                    continue;
+                }
+                let expert = &expert_list[e];
+                matvec(&mut up, &expert.up, &x, &mut q16, &mut scales).expect("up");
+                matvec(&mut gate, &expert.gate, &x, &mut q16, &mut scales).expect("gate");
+                for i in 0..width {
+                    act[i] = activated(gate[i], up[i], MoEActivation::Silu);
+                }
+                matvec(&mut expert_out, &expert.down, &act, &mut q16, &mut scales).expect("down");
+                for (v, &o) in want.iter_mut().zip(&expert_out) {
+                    *v += w * o;
+                }
+            }
+            want
+        };
+
+        let block = MoELayer {
+            router: weight("router", experts, hidden, 3),
+            expert_bias: LoadedVec {
+                name: "bias".to_string(),
+                dtype: DType::F32,
+                values: vec![0.0f32; experts],
+            },
+            shared: None,
+            experts: MoEExperts::Separate(expert_list.clone()),
+            activation: MoEActivation::Silu,
+            router_score: mantle_ops::routing::RouterScore::Softmax,
+            top_k,
+            route_scale: 1.0,
+            norm_eps: 0.0,
+        };
+        let (q16_len, scales_len) = moe_quant_scratch(&block).expect("quant scratch");
+        let (mut q16, mut scales) = (vec![0i16; q16_len], vec![0.0f32; scales_len]);
+        let (mut idx, mut wts) = (indices.clone(), weights.clone());
+        let mut out = vec![0.0f32; hidden];
+        let (mut gate_up, mut act) = (vec![0.0f32; 2 * width], vec![0.0f32; width]);
+        let mut expert_out = vec![0.0f32; hidden];
+        let (mut up, mut gate) = (vec![0.0f32; width], vec![0.0f32; width]);
+        let mut scratch = MoeScratch {
+            logits: &mut [],
+            indices: &mut idx,
+            weights: &mut wts,
+            out: &mut out,
+            gate_up: &mut gate_up,
+            act: &mut act,
+            expert_out: &mut expert_out,
+            up: &mut up,
+            gate: &mut gate,
+        };
+        moe_block_prerouted(&block, hidden, &x, &mut q16, &mut scales, &mut scratch)
+            .expect("moe block");
+
+        let want = reference(&weights);
+        let magnitude = want.iter().fold(1e-30f32, |acc, v| acc.max(v.abs()));
+        let rel = max_abs_diff(&out, &want) / magnitude;
+        let mut swapped = weights.clone();
+        swapped.swap(0, 2);
+        let wrong = max_abs_diff(&out, &reference(&swapped)) / magnitude;
+        println!("fused separate (hidden {hidden}): rel {rel:e}, other weighting {wrong:e}");
+        assert!(rel < 1e-6, "rel {rel:e}");
+        assert!(
+            wrong > 1e-2,
+            "the check can tell a wrong weighting: {wrong:e}"
+        );
+    }
+}
