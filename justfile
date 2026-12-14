@@ -148,9 +148,13 @@ check-dupes:
 check-todos:
     python3 scripts/check_todos.py
 
+# Architecture capability matrix completeness check
+check-arch:
+    python3 scripts/check_arch_matrix.py
+
 # The default gate: format, lint, architecture, duplication, placeholders, tests.
 # Run this before every commit; it is what CI runs.
-check: lint check-layering check-dupes check-todos test
+check: lint check-layering check-dupes check-todos check-arch test
 
 # The device tier, which needs a GPU and is never covered by `check`
 check-cuda:
