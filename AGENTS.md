@@ -182,8 +182,8 @@ If you change kernel or trace-affecting code, regenerate the relevant
   (`*-PLAN.md`), migration history or what comes next; cite an ADR in
   `DECISIONS.md` only where it constrains the code.
 
-Architecture work in progress has its own ground truth in `INKLING-PLAN.md`,
-`oracle/inkling/README.md`, and `DECISIONS.md`.
+Architecture work in progress has its own ground truth in
+`oracle/inkling/README.md` and `DECISIONS.md`.
 
 ## CLI naming
 

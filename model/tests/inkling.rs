@@ -1,9 +1,8 @@
 //! `inkling2_loop` detection and tensor-name mapping.
 //!
-//! The runtime is not ported yet (see `INKLING-PLAN.md`); these tests pin the
-//! recognition path and every name the current `ArchNames` shape can express,
-//! so the loader work in A1 starts from a checked mapping. The checkpoint test
-//! skips when the published config is absent.
+//! These tests pin the recognition path and every name the current `ArchNames`
+//! shape can express. The checkpoint test skips when the published config is
+//! absent.
 
 use std::path::PathBuf;
 

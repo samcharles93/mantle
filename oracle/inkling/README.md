@@ -3,9 +3,9 @@
 `tiny.json` is the reference forward for a random tiny `Inkling2LoopTextConfig`
 (12 layers, hidden 64, 4 experts, loop layers 3..8, attention-residual block
 size 3) on a 24-token prompt, produced by `gen_tiny.py` with transformers main
-in float32 on CPU. It is the gate for the Inkling single-pass and loop work in
-[INKLING-PLAN.md](../../INKLING-PLAN.md) (A1, A2): `passes = 1` is the plain
-12-layer model with no messages, `passes = 2` and `3` add the loop.
+in float32 on CPU. It is the gate for the Inkling single-pass and loop paths:
+`passes = 1` is the plain 12-layer model with no messages, and `passes = 2` and
+`3` add the loop.
 
 The checkpoint's learned constants are perturbed: every RMSNorm weight and L2
 clip scale becomes `1 + 0.1 * N(0, 1)` and every block-residual query becomes
