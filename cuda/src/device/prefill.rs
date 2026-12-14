@@ -57,20 +57,21 @@
 //! Everything is queued on the one stream. Attention follows the reference's
 //! three-way choice: the tiled prefill kernel (on an f16 cache followed by
 //! `store_kv_f16_rows`, which must follow it; on a q8 cache preceded by
-//! `store_kv_q8_rows`, and only when the chunk does not wrap the ring), the
+//! `store_kv_q8_rows`, or through `attention_prefill_q8_ring` when the chunk
+//! wraps a sliding-window ring), the
 //! per-row batch kernel after storing all chunk rows when the chunk does not
 //! wrap the ring (using the mixed-cache kernel for Q8), and a per-row
 //! store-and-attend loop when it wraps the ring. The only host
 //! synchronisation is the logits download.
 
 use crate::{
-    Blas, Cuda, CudaError, DeviceBuffer, GemmShape, Int8Decode, QsaCompressBatchArgs, QuantTarget,
-    add_bias_rows, add_vectors, add_vectors_n, apply_rope_rows, attention_inner_f16_cache,
-    attention_inner_f16_cache_batch, attention_inner_mixed_cache,
+    Blas, Cuda, CudaError, DeviceBuffer, GemmShape, Int8Decode, Q8ChunkStaging,
+    QsaCompressBatchArgs, QuantTarget, add_bias_rows, add_vectors, add_vectors_n, apply_rope_rows,
+    attention_inner_f16_cache, attention_inner_f16_cache_batch, attention_inner_mixed_cache,
     attention_inner_mixed_cache_batch, attention_prefill_f16, attention_prefill_f16_supported,
-    attention_prefill_q8, attn_gate_scale, convert_f32_to_bf16_n, copy_strided_rows,
-    deltanet_conv_silu_batch, deltanet_prefill_batch, deltanet_prefill_chunked, logit_softcap,
-    qsa_compress_blocks_batch, qsa_prep_queries_batch, qsa_update_tail_batch,
+    attention_prefill_q8, attention_prefill_q8_ring, attn_gate_scale, convert_f32_to_bf16_n,
+    copy_strided_rows, deltanet_conv_silu_batch, deltanet_prefill_batch, deltanet_prefill_chunked,
+    logit_softcap, qsa_compress_blocks_batch, qsa_prep_queries_batch, qsa_update_tail_batch,
     quant_batch_mma_supported, quant_matvec_cached_batch, quant_matvec_cached_batch_mma_hilo,
     quant_matvec_k4_batch, quant_matvec_k4_batch_mma_hilo, quant_matvec_q4_batch,
     quant_matvec_q4_batch_mma_hilo, quant_matvec_table_batch, quant_matvec_table_batch_mma_hilo,
@@ -88,10 +89,11 @@ use super::streams::{
 };
 use super::{
     DeviceAttention, DeviceDeltaNet, DeviceError, DeviceFfn, DeviceHeadInput, DeviceKv,
-    DeviceKvStorage, DeviceLayer, DeviceModel, DevicePerLayerInputs, DeviceSequenceState,
-    DeviceShortConv, MmaTerms, MoeBatchScratch, Resident, ResidentLayout, Scratch,
-    ShortConvRollback, SparseQsaArgs, apply_activation_mul, attend_sparse_qsa_row, branch_scale,
-    host_embedding_row, lm_head_quantised_width, matvec_selected_ready, shape, unsupported,
+    DeviceKvStorage, DeviceKvType, DeviceLayer, DeviceModel, DevicePerLayerInputs,
+    DeviceSequenceState, DeviceShortConv, MmaTerms, MoeBatchScratch, Resident, ResidentLayout,
+    Scratch, ShortConvRollback, SparseQsaArgs, apply_activation_mul, attend_sparse_qsa_row,
+    branch_scale, host_embedding_row, lm_head_quantised_width, matvec_selected_ready, shape,
+    unsupported,
 };
 use crate::nvtx::nvtx_range;
 use crate::profile::{Compute, Cost, Op, Stage, StageGuard, span};
@@ -1420,6 +1422,9 @@ struct Batch {
     ple: Option<PleBatchScratch>,
     streams: Option<StreamScratch>,
     qsa: Option<QsaBatchScratch>,
+    /// Present when a q8 cache has a sliding-window layer, whose ring a long
+    /// chunk can wrap.
+    q8_ring: Option<Q8ChunkStaging>,
     gemm: GemmScratch,
     moe: MoeBatchScratch,
 }
@@ -1533,6 +1538,16 @@ impl Batch {
         } else {
             None
         };
+        let q8_ring = if model.kv_type() == DeviceKvType::Q8
+            && model
+                .layers
+                .iter()
+                .any(|layer| layer.attention.as_ref().is_some_and(|a| a.window > 0))
+        {
+            Some(Q8ChunkStaging::new(cuda, n, dims.max_kv_stride)?)
+        } else {
+            None
+        };
         let batch = Self {
             n,
             x: cuda.alloc_f32(n * hidden)?,
@@ -1558,6 +1573,7 @@ impl Batch {
             ple,
             streams,
             qsa,
+            q8_ring,
             gemm: GemmScratch {
                 bf16,
                 xq: cuda.alloc_i8(n * blocks * 32)?,
@@ -2469,16 +2485,11 @@ fn choose_attention_path(
     untiled: bool,
 ) -> Result<AttentionPath, CudaError> {
     let no_wrap = start_pos + n <= cache.cache_len;
+    // A chunk attended from its own rows and stored afterwards (f16, or q8
+    // through `attention_prefill_q8_ring`) may wrap a sliding-window ring.
     let window_ring = attention.window > 0 && attention.window <= cache.cache_len;
-    // An f16 chunk is attended from its own rows and stored afterwards, so a
-    // sliding-window ring may wrap inside it. A q8 chunk is stored first and
-    // read back quantised, so it must not wrap.
-    let ring_ok = match cache.storage {
-        DeviceKvStorage::F16 { .. } => no_wrap || window_ring,
-        DeviceKvStorage::Q8 { .. } => no_wrap,
-    };
     let tiled_ok = !untiled
-        && ring_ok
+        && (no_wrap || window_ring)
         && attention_prefill_f16_supported(cuda, attention.head_dim, n_head, attention.kv_heads)?;
     Ok(if tiled_ok {
         AttentionPath::Tiled
@@ -2646,6 +2657,7 @@ fn run_attention_batch(
         v,
         v_normed,
         qsa: qsa_batch,
+        q8_ring,
         gemm: scratch,
         ..
     } = batch;
@@ -3022,6 +3034,40 @@ fn run_attention_batch(
                         n,
                         kv_stride,
                         cache.cache_len,
+                    )?;
+                }
+                DeviceKvStorage::Q8 {
+                    k: cache_k,
+                    k_scales,
+                    v: cache_v,
+                    v_scales,
+                    blocks_per_row,
+                } if start_pos + n > cache.cache_len => {
+                    let staging = q8_ring
+                        .as_mut()
+                        .ok_or_else(|| shape("prefill attention", "missing q8 ring staging"))?;
+                    attention_prefill_q8_ring(
+                        cuda,
+                        q_normed,
+                        k_normed,
+                        v,
+                        cache_k,
+                        cache_v,
+                        k_scales,
+                        v_scales,
+                        staging,
+                        attn,
+                        n,
+                        start_pos,
+                        kv_stride,
+                        attention.head_dim,
+                        n_head,
+                        attention.kv_heads,
+                        cache.cache_len,
+                        *blocks_per_row,
+                        attention.scale,
+                        softcap,
+                        attention.window,
                     )?;
                 }
                 DeviceKvStorage::Q8 {

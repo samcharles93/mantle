@@ -8,8 +8,9 @@
 //!   (`37 + 63`), 16 decode steps, prefill vs token-by-token consistency on Q8,
 //!   KV residency reduction against F16, and logit discrimination against a
 //!   device F16 run.
-//! - LFM3-1.7B K4: 328-token sliding-window ring wrap (`PerRow` on sliding
-//!   layers, `Tiled` on full layers, and `short_conv` on recurrent layers),
+//! - LFM3-1.7B K4: 328-token sliding-window ring wrap (`Tiled` on every
+//!   attention layer, the sliding ones through `attention_prefill_q8_ring`,
+//!   and `short_conv` on recurrent layers),
 //!   split prefill across the ring wrap (`180 + 148`), 16 hybrid decode steps,
 //!   prefill vs token-by-token consistency on Q8, KV residency reduction, and
 //!   non-zero device Q8 vs F16 logit separation.
@@ -74,9 +75,8 @@ const QWEN3_PROMPT: [u32; 100] = [
     34131, 11, 323, 264, 9255,
 ];
 
-/// 328-token LFM3 prompt: exceeds the 256-slot sliding-window ring so sliding
-/// attention layers run `PerRow` Q8 prefill while full attention layers run
-/// `Tiled` Q8 prefill.
+/// 328-token LFM3 prompt: exceeds the 256-slot sliding-window ring, so the
+/// sliding attention layers wrap their ring inside one prefill chunk.
 const LFM3_RING_PROMPT: [u32; 328] = [
     21101, 229, 25, 22, 440, 4104, 10299, 35886, 56085, 890, 278, 45698, 4448, 1657, 278, 4478,
     8252, 11597, 5097, 278, 19367, 23319, 20, 309, 267, 6206, 3347, 22331, 278, 19443, 302, 7624,
@@ -454,8 +454,7 @@ fn lfm3_k4_q8_kv_sliding_ring_wrap_and_hybrid_decode() {
         run_device_trace(&mut q8_model, &LFM3_RING_PROMPT, &cpu_q8.greedy_tokens);
 
     // Split prefill across the 256-slot sliding ring boundary (180 + 148 = 328):
-    // call 1 takes Tiled on all attention layers; call 2 wraps sliding layers
-    // into PerRow while full layers stay on Tiled.
+    // call 1 fits every ring; call 2 wraps the sliding layers' rings.
     q8_model.reset().expect("reset for split ring prefill");
     let _part1 = q8_model
         .prefill(&LFM3_RING_PROMPT[..180])

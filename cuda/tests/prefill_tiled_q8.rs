@@ -15,9 +15,10 @@
 //! Without a CUDA device the tests print why they skipped.
 
 use mantle_cuda::{
-    Cuda, DType, DeviceBuffer, attention_inner_f16_cache_batch, attention_inner_mixed_cache_batch,
-    attention_prefill_f16_supported, attention_prefill_q8, store_kv_f16_rows,
-    store_kv_pairs_q8_row_broadcast, store_kv_q8_rows,
+    Cuda, DType, DeviceBuffer, Q8ChunkStaging, attention_inner_f16_cache_batch,
+    attention_inner_mixed_cache_batch, attention_prefill_f16_supported, attention_prefill_q8,
+    attention_prefill_q8_ring, store_kv_f16_rows, store_kv_pairs_q8_row_broadcast,
+    store_kv_q8_rows,
 };
 
 const KV_HEADS: usize = 8;
@@ -453,6 +454,204 @@ fn tiled_q8_refuses_a_chunk_that_wraps_the_ring() {
         launch(CACHE_LEN - n + 1, &mut out).is_err(),
         "a chunk one past the ring's end must be refused"
     );
+}
+
+/// The output and the ring a wrapping chunk leaves behind, from
+/// `attention_prefill_q8_ring`, beside the store-first launch over a cache long
+/// enough not to wrap.
+struct RingRun {
+    ring_out: Vec<f32>,
+    flat_out: Vec<f32>,
+    /// The flat launch under another window, to show the comparison can fail.
+    wrong_window_out: Vec<f32>,
+    ring_cache: (Vec<i8>, Vec<f32>, Vec<i8>, Vec<f32>),
+    /// The flat cache's last `ring_len` positions, laid out at their ring slots.
+    flat_tail: (Vec<i8>, Vec<f32>, Vec<i8>, Vec<f32>),
+}
+
+fn ring_run(cuda: &Cuda, head_dim: usize, ring_len: usize, window: usize) -> RingRun {
+    const RING_START: usize = 100;
+    const RING_N: usize = 150;
+    let total = RING_START + RING_N;
+    let n_head = KV_HEADS * 2;
+    let kv_stride = KV_HEADS * head_dim;
+    let bpr = kv_stride.div_ceil(32);
+    let q_dim = n_head * head_dim;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let q = upload_f32(cuda, &fill(RING_N * q_dim, 11));
+    let older_k = upload_f32(cuda, &fill(RING_START * kv_stride, 12));
+    let older_v = upload_f32(cuda, &fill(RING_START * kv_stride, 13));
+    let chunk_k = upload_f32(cuda, &fill(RING_N * kv_stride, 14));
+    let chunk_v = upload_f32(cuda, &fill(RING_N * kv_stride, 15));
+    let caches = |len: usize| {
+        (
+            alloc(cuda, DType::I8, len * kv_stride),
+            alloc(cuda, DType::F32, len * bpr),
+            alloc(cuda, DType::I8, len * kv_stride),
+            alloc(cuda, DType::F32, len * bpr),
+        )
+    };
+    let fetch = |(k, ks, v, vs): &(DeviceBuffer, DeviceBuffer, DeviceBuffer, DeviceBuffer)| {
+        cuda.synchronize().expect("sync");
+        let mut out = (
+            vec![0i8; k.len()],
+            vec![0f32; ks.len()],
+            vec![0i8; v.len()],
+            vec![0f32; vs.len()],
+        );
+        k.download_i8(cuda, &mut out.0).expect("download k");
+        ks.download(cuda, &mut out.1).expect("download k scales");
+        v.download_i8(cuda, &mut out.2).expect("download v");
+        vs.download(cuda, &mut out.3).expect("download v scales");
+        out
+    };
+
+    // The ring holds the older positions the chunk's window can still reach.
+    let mut ring = caches(ring_len);
+    store_kv_q8_rows(
+        cuda,
+        &mut ring.0,
+        &mut ring.1,
+        &mut ring.2,
+        &mut ring.3,
+        &older_k,
+        &older_v,
+        0,
+        RING_START - ring_len,
+        RING_START,
+        kv_stride,
+        bpr,
+        ring_len,
+    )
+    .expect("store older rows into the ring");
+    let mut staging = Q8ChunkStaging::new(cuda, RING_N, kv_stride).expect("staging");
+    let mut ring_out = alloc(cuda, DType::F32, RING_N * q_dim);
+    attention_prefill_q8_ring(
+        cuda,
+        &q,
+        &chunk_k,
+        &chunk_v,
+        &mut ring.0,
+        &mut ring.2,
+        &mut ring.1,
+        &mut ring.3,
+        &mut staging,
+        &mut ring_out,
+        RING_N,
+        RING_START,
+        kv_stride,
+        head_dim,
+        n_head,
+        KV_HEADS,
+        ring_len,
+        bpr,
+        scale,
+        0.0,
+        window,
+    )
+    .expect("q8 ring prefill attention");
+
+    let mut flat = caches(total);
+    for (k, v, start, rows) in [
+        (&older_k, &older_v, 0, RING_START),
+        (&chunk_k, &chunk_v, RING_START, RING_N),
+    ] {
+        store_kv_q8_rows(
+            cuda,
+            &mut flat.0,
+            &mut flat.1,
+            &mut flat.2,
+            &mut flat.3,
+            k,
+            v,
+            start,
+            0,
+            rows,
+            kv_stride,
+            bpr,
+            total,
+        )
+        .expect("store flat rows");
+    }
+    let flat_launch = |window: usize| {
+        let mut out = alloc(cuda, DType::F32, RING_N * q_dim);
+        attention_prefill_q8(
+            cuda, &q, &flat.0, &flat.2, &flat.1, &flat.3, &mut out, RING_N, RING_START, kv_stride,
+            head_dim, n_head, KV_HEADS, total, bpr, scale, 0.0, window,
+        )
+        .expect("flat q8 prefill attention");
+        download(cuda, &out, RING_N * q_dim)
+    };
+
+    let flat_cache = fetch(&flat);
+    let mut flat_tail = (
+        vec![0i8; ring_len * kv_stride],
+        vec![0f32; ring_len * bpr],
+        vec![0i8; ring_len * kv_stride],
+        vec![0f32; ring_len * bpr],
+    );
+    for pos in total - ring_len..total {
+        let slot = pos % ring_len;
+        let (q_dst, s_dst) = (
+            slot * kv_stride..(slot + 1) * kv_stride,
+            slot * bpr..(slot + 1) * bpr,
+        );
+        let (q_src, s_src) = (
+            pos * kv_stride..(pos + 1) * kv_stride,
+            pos * bpr..(pos + 1) * bpr,
+        );
+        flat_tail.0[q_dst.clone()].copy_from_slice(&flat_cache.0[q_src.clone()]);
+        flat_tail.1[s_dst.clone()].copy_from_slice(&flat_cache.1[s_src.clone()]);
+        flat_tail.2[q_dst].copy_from_slice(&flat_cache.2[q_src]);
+        flat_tail.3[s_dst].copy_from_slice(&flat_cache.3[s_src]);
+    }
+    RingRun {
+        ring_out: download(cuda, &ring_out, RING_N * q_dim),
+        flat_out: flat_launch(window),
+        wrong_window_out: flat_launch(window - 1),
+        ring_cache: fetch(&ring),
+        flat_tail,
+    }
+}
+
+/// A chunk that wraps a sliding-window ring several times attends each row
+/// over exactly the keys, and the f16 values of them, that a store-first
+/// launch over an unwrapped cache reads, so the outputs are bit-identical; and
+/// the ring ends holding the bytes the unwrapped cache holds for the last
+/// `ring_len` positions. A window one shorter changes the output, so equality
+/// is not vacuous.
+#[test]
+fn a_chunk_that_wraps_a_q8_ring_matches_the_unwrapped_launch() {
+    let Some(cuda) = device_or_skip() else { return };
+    let _guard = mantle_testkit::gpu_lock();
+    // 32 takes the scalar kernel, 64 the tensor-core kernel; a window equal to
+    // the ring and one shorter than it.
+    for (head_dim, ring_len, window) in [(32usize, 64usize, 64usize), (64, 64, 48), (64, 40, 40)] {
+        let run = ring_run(&cuda, head_dim, ring_len, window);
+        let name = format!("head_dim {head_dim}, ring {ring_len}, window {window}");
+        let differing = run
+            .ring_out
+            .iter()
+            .zip(&run.flat_out)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        let wrong = check(&name, &run.flat_out, &run.wrong_window_out, false);
+        println!(
+            "{name}: {differing} outputs differ in bits; a window one shorter moves them {wrong:e}"
+        );
+        assert_eq!(
+            differing, 0,
+            "{name}: the ring launch must match the unwrapped launch bit for bit"
+        );
+        assert!(
+            wrong > ABS_TOL,
+            "{name}: a shorter window moved the output only {wrong:e}"
+        );
+        assert!(
+            run.ring_cache == run.flat_tail,
+            "{name}: the ring must hold the last {ring_len} positions' bytes"
+        );
+    }
 }
 
 /// A q8 block whose absmax lies past the f16 range dequantises to values the

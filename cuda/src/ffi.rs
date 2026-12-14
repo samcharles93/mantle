@@ -1481,6 +1481,8 @@ unsafe extern "C" {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaAttentionPrefillQ8(
         q: *const f32,
+        k_new: *const f32,
+        v_new: *const f32,
         cache_k: *const i8,
         cache_v: *const i8,
         k_scales: *const f32,
@@ -1497,6 +1499,19 @@ unsafe extern "C" {
         scale: f32,
         softcap: f32,
         window: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaDequantKVQ8Rows(
+        k_q8: *const i8,
+        k_scales: *const f32,
+        v_q8: *const i8,
+        v_scales: *const f32,
+        k_out: *mut f32,
+        v_out: *mut f32,
+        n_rows: i32,
+        kv_stride: i32,
+        blocks_per_row: i32,
         stream: CudaStream,
     ) -> i32;
 

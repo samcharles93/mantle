@@ -879,12 +879,19 @@ extern "C" __host__ int mantleCudaAttentionPrefillF16(
 }
 
 // mantleCudaAttentionPrefillQ8 is mantleCudaAttentionPrefillF16 over a q8 cache
-// (int8 rows, one f32 scale per 32 elements), with every position read from the
-// cache: the caller stores the chunk first, so the chunk's own rows are seen as
-// quantised, as decode will see them. That needs the whole chunk resident in
-// its own slots, so startPos + n must not pass cacheLen.
+// (int8 rows, one f32 scale per 32 elements). The chunk's own rows must be seen
+// as quantised, as decode will see them, which the caller arranges one of two
+// ways:
+//   - kNew == vNew == nullptr: the chunk is stored first and every position is
+//     read from the cache. That needs the whole chunk resident in its own
+//     slots, so startPos + n must not pass cacheLen.
+//   - kNew and vNew are the chunk's rows already rounded through q8
+//     (mantleCudaDequantKVQ8Rows). Older positions come from the cache and the
+//     chunk is stored afterwards, so a sliding-window ring may wrap inside it.
 extern "C" __host__ int mantleCudaAttentionPrefillQ8(
     const float* q,
+    const float* kNew,
+    const float* vNew,
     const int8_t* cacheK,
     const int8_t* cacheV,
     const float* kScales,
@@ -903,14 +910,68 @@ extern "C" __host__ int mantleCudaAttentionPrefillQ8(
     int window,
     cudaStream_t stream)
 {
-    if (!q || !cacheK || !cacheV || !kScales || !vScales || !out || n <= 0 || startPos < 0 ||
-        kvStride <= 0 || cacheLen <= 0 || blocksPerRow <= 0 || (int64_t)blocksPerRow * 32 < kvStride ||
-        (int64_t)startPos + n > cacheLen ||
-        !mantleCudaAttentionPrefillF16Supported(headDim, nHead, kvHeads)) {
+    if (!q || !cacheK || !cacheV || !kScales || !vScales || !out || ((kNew == nullptr) != (vNew == nullptr)) ||
+        n <= 0 || startPos < 0 || kvStride <= 0 || cacheLen <= 0 || blocksPerRow <= 0 ||
+        (int64_t)blocksPerRow * 32 < kvStride || (!kNew && (int64_t)startPos + n > cacheLen) ||
+        startPos > INT32_MAX - n || !mantleCudaAttentionPrefillF16Supported(headDim, nHead, kvHeads)) {
         return cudaErrorInvalidValue;
     }
     const Q8CacheReader cache{cacheK, cacheV, kScales, vScales, kvStride, blocksPerRow};
-    return dispatchPrefill(q, static_cast<const float*>(nullptr), static_cast<const float*>(nullptr), cache, out,
-                           n, startPos, kvStride, headDim, nHead, nHead / kvHeads, cacheLen, scale, softcap,
-                           window, stream);
+    return dispatchPrefill(q, kNew, vNew, cache, out, n, startPos, kvStride, headDim, nHead, nHead / kvHeads,
+                           cacheLen, scale, softcap, window, stream);
+}
+
+// One element per thread over [nRows, kvStride] for K (blockIdx.y 0) and V (1).
+// The value is Q8CacheReader's before its f16 rounding, which the prefill
+// kernel then applies to the chunk's rows, so a row read from here and the
+// same row read back from the cache stage identical f16 bits.
+__global__ void dequant_kv_q8_rows_kernel(
+    const int8_t* __restrict__ kq,
+    const float* __restrict__ kScales,
+    const int8_t* __restrict__ vq,
+    const float* __restrict__ vScales,
+    float* __restrict__ kOut,
+    float* __restrict__ vOut,
+    size_t total,
+    int kvStride,
+    int blocksPerRow)
+{
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const bool isV = blockIdx.y == 1;
+    const size_t row = i / (size_t)kvStride;
+    const int col = (int)(i % (size_t)kvStride);
+    const float s = (isV ? vScales : kScales)[row * (size_t)blocksPerRow + (col >> 5)];
+    const float x = static_cast<float>((isV ? vq : kq)[i]) * s;
+    (isV ? vOut : kOut)[i] = Q8CacheReader::saturate(x);
+}
+
+// mantleCudaDequantKVQ8Rows expands nRows contiguous q8 rows (as
+// mantleCudaStoreKVQ8Rows lays them out with modulo nRows from slot 0) into f32.
+extern "C" __host__ int mantleCudaDequantKVQ8Rows(
+    const int8_t* kq,
+    const float* kScales,
+    const int8_t* vq,
+    const float* vScales,
+    float* kOut,
+    float* vOut,
+    int nRows,
+    int kvStride,
+    int blocksPerRow,
+    cudaStream_t stream)
+{
+    if (!kq || !kScales || !vq || !vScales || !kOut || !vOut || nRows <= 0 || kvStride <= 0 ||
+        blocksPerRow <= 0 || (int64_t)blocksPerRow * 32 < kvStride) {
+        return cudaErrorInvalidValue;
+    }
+    const size_t total = (size_t)nRows * (size_t)kvStride;
+    const int threads = 256;
+    const size_t blocks = (total + threads - 1) / threads;
+    if (blocks > INT32_MAX) {
+        return cudaErrorInvalidValue;
+    }
+    dim3 grid((unsigned)blocks, 2);
+    dequant_kv_q8_rows_kernel<<<grid, threads, 0, stream>>>(kq, kScales, vq, vScales, kOut, vOut, total, kvStride,
+                                                            blocksPerRow);
+    return cudaGetLastError();
 }
