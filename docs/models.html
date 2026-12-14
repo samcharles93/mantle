@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Mantle — Model Cards</title>
+  <link rel="stylesheet" href="site.css" />
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>Mantle — Model Cards</h1>
+        <p class="subtitle">Measured speed, where the time goes, and what to try next, for the models Mantle aims to run best.</p>
+      </div>
+      <nav>
+        <a href="index.html">Architecture matrix</a>
+        <a href="model-cards.json">JSON</a>
+        <a href="profiling.md">Profiling</a>
+      </nav>
+    </header>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Model</th>
+            <th class="num">GPU decode</th>
+            <th class="num">GPU prefill</th>
+            <th class="num">GPU lookup (edit)</th>
+            <th class="num">CPU decode</th>
+            <th class="num">Open levers</th>
+            <th>Measured</th>
+          </tr>
+        </thead>
+        <tbody id="summary"></tbody>
+      </table>
+    </div>
+    <p class="meta" id="status"></p>
+
+    <div id="cards" style="margin-top: 1.5rem"></div>
+
+    <p class="method">
+      Speed is tokens per second with greedy decoding. Prefill reads a 764-token prompt; decode
+      generates 64 tokens after it. Lookup runs <code>--lookup 8</code> for 128 tokens on a
+      code-edit prompt (much of the answer copies the prompt) and on a prose prompt (little
+      does). Time shares come from <code>mantle run --profile</code>; "roof" is the share of the
+      GPU's bandwidth or compute limit the operation reached. Runs are added with
+      <code>scripts/model_cards.py record</code>; levers are edited by hand.
+    </p>
+  </main>
+
+  <script>
+    const REPO = "https://github.com/samcharles93/mantle";
+    let hosts = {};
+
+    function esc(s) {
+      return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+    function fmt(v) {
+      if (v == null) return '<span class="dim">–</span>';
+      return v >= 1000 ? Math.round(v).toLocaleString("en") : v.toFixed(1);
+    }
+    function get(run, path) {
+      return path.split(".").reduce((o, k) => (o == null ? undefined : o[k]), run);
+    }
+    function change(now, before) {
+      if (now == null || before == null || before === 0) return "";
+      const pct = (now / before - 1) * 100;
+      if (Math.abs(pct) < 2) return ' <span class="dim">±0%</span>';
+      const cls = pct > 0 ? "up" : "down";
+      return ` <span class="${cls}">${pct > 0 ? "+" : ""}${pct.toFixed(0)}%</span>`;
+    }
+    function cell(run, prev, path) {
+      return fmt(get(run, path)) + (prev ? change(get(run, path), get(prev, path)) : "");
+    }
+    function commit(hash) {
+      return `<a href="${REPO}/commit/${esc(hash)}"><code>${esc(hash)}</code></a>`;
+    }
+    function hostLabel(name) {
+      const h = hosts[name];
+      return h ? `${esc(name)} (${esc(h.gpu)}; ${esc(h.cpu)})` : esc(name);
+    }
+    // One measured figure: a speed, one prompt's lookup result, or one profile.
+    function units(run) {
+      const out = {};
+      for (const be of ["cuda", "cpu"]) {
+        for (const [kind, byKey] of Object.entries(run[be] || {})) {
+          for (const [key, value] of Object.entries(byKey)) out[`${be}.${kind}.${key}`] = value;
+        }
+      }
+      for (const [phase, value] of Object.entries(run.sinks || {})) out[`sinks.${phase}`] = value;
+      return out;
+    }
+    function setPath(obj, path, value) {
+      const keys = path.split(".");
+      let at = obj;
+      for (const k of keys.slice(0, -1)) at = at[k] ??= {};
+      at[keys[keys.length - 1]] = value;
+    }
+    // A run can measure only some figures (a CPU-only rerun after a CPU fix), so
+    // each figure comes from the newest run on the latest run's host that has it,
+    // and its change is against that figure's previous measurement there.
+    function latestPair(runs) {
+      const last = runs[runs.length - 1];
+      if (!last) return [null, null];
+      const run = { date: last.date, commit: last.commit, host: last.host };
+      const prev = {};
+      const seen = {};
+      for (const r of runs.filter(r => r.host === last.host).reverse()) {
+        for (const [path, value] of Object.entries(units(r))) {
+          const n = seen[path] || 0;
+          if (n === 0) setPath(run, path, value);
+          if (n === 1) setPath(prev, path, value);
+          seen[path] = n + 1;
+        }
+      }
+      return [run, Object.keys(prev).length ? prev : null];
+    }
+
+    function speedTable(run, prev) {
+      const rows = [
+        ["GPU, f16 KV", "cuda", "f16"],
+        ["GPU, q8 KV", "cuda", "q8"],
+        ["CPU, f16 KV", "cpu", "f16"],
+      ];
+      return `<table><thead><tr><th></th><th class="num">Prefill</th><th class="num">Decode</th></tr></thead><tbody>
+        ${rows.map(([label, be, kv]) => `<tr><td>${label}</td>
+          <td class="num">${cell(run, prev, `${be}.prefill.${kv}`)}</td>
+          <td class="num">${cell(run, prev, `${be}.decode.${kv}`)}</td></tr>`).join("")}
+      </tbody></table>`;
+    }
+
+    function lookupTable(run) {
+      const rows = [["GPU, edit", "cuda", "edit"], ["GPU, prose", "cuda", "prose"], ["CPU, edit", "cpu", "edit"]];
+      return `<table><thead><tr><th></th><th class="num">Off</th><th class="num">On</th><th class="num">Speed-up</th><th class="num">Draft kept</th></tr></thead><tbody>
+        ${rows.map(([label, be, p]) => {
+          const l = get(run, `${be}.lookup.${p}`) || {};
+          const up = l.on != null && l.off ? `${(l.on / l.off).toFixed(2)}x` : '<span class="dim">–</span>';
+          const kept = l.drafted ? `${Math.round(100 * l.accepted / l.drafted)}% of ${l.drafted}` : '<span class="dim">–</span>';
+          return `<tr><td>${label}</td><td class="num">${fmt(l.off)}</td><td class="num">${fmt(l.on)}</td><td class="num">${up}</td><td class="num">${kept}</td></tr>`;
+        }).join("")}
+      </tbody></table>`;
+    }
+
+    function sinkTable(phase, title) {
+      if (!phase) return "";
+      return `<div><h3>${title}</h3><table><thead><tr><th>Operation</th><th class="num">Share</th><th class="num">Roof</th></tr></thead><tbody>
+        ${phase.ops.map(o => `<tr><td>${esc(o.op)}</td><td class="num">${o.share.toFixed(1)}%</td>
+          <td class="num">${o.roof == null ? '<span class="dim">–</span>' : o.roof.toFixed(0) + "%"}</td></tr>`).join("")}
+        ${phase.untimed != null ? `<tr><td class="dim">untimed (host, launches)</td><td class="num dim">${phase.untimed.toFixed(1)}%</td><td></td></tr>` : ""}
+      </tbody></table></div>`;
+    }
+
+    function leverItem(l, shared) {
+      const cls = l.status.replace(" ", "-");
+      return `<li><span class="status ${cls}">${esc(l.status)}</span> <strong>${esc(l.title)}</strong>${shared ? ' <span class="chip">shared</span>' : ""}
+        <span class="why">${esc(l.expected)} <code>${esc(l.area)}</code></span>
+        ${l.result ? `<span class="got">Result: ${esc(l.result)}${l.commit ? " · " + commit(l.commit) : ""}</span>` : ""}</li>`;
+    }
+    const ORDER = { "in progress": 0, open: 1, landed: 2, rejected: 3 };
+    function leversFor(m, shared) {
+      const all = [...m.levers.map(l => [l, false]), ...shared.filter(l => l.models.includes(m.id)).map(l => [l, true])];
+      return all.sort((a, b) => ORDER[a[0].status] - ORDER[b[0].status]);
+    }
+
+    function history(runs) {
+      if (runs.length < 2) return "";
+      return `<details><summary>History (${runs.length} runs)</summary><table><thead><tr>
+        <th>Date</th><th>Commit</th><th>Host</th><th class="num">GPU decode</th><th class="num">GPU prefill</th><th class="num">GPU lookup (edit)</th><th class="num">CPU decode</th><th class="num">CPU prefill</th><th class="num">CPU lookup (edit)</th><th>Note</th></tr></thead><tbody>
+        ${[...runs].reverse().map(r => `<tr><td>${esc(r.date)}</td><td>${commit(r.commit)}</td><td>${esc(r.host)}</td>
+          <td class="num">${fmt(get(r, "cuda.decode.f16"))}</td><td class="num">${fmt(get(r, "cuda.prefill.f16"))}</td>
+          <td class="num">${fmt(get(r, "cuda.lookup.edit.on"))}</td><td class="num">${fmt(get(r, "cpu.decode.f16"))}</td>
+          <td class="num">${fmt(get(r, "cpu.prefill.f16"))}</td><td class="num">${fmt(get(r, "cpu.lookup.edit.on"))}</td>
+          <td class="dim">${esc(r.note)}</td></tr>`).join("")}
+      </tbody></table></details>`;
+    }
+
+    function card(m, shared) {
+      const [run, prev] = latestPair(m.runs);
+      const levers = leversFor(m, shared);
+      const measured = run
+        ? `Latest run ${esc(run.date)} at ${commit(run.commit)} on ${hostLabel(run.host)}. Each figure is from the newest run that measured it${prev ? ", and its change is against the run before that" : ""}.`
+        : "Not measured yet.";
+      return `<article class="card" id="${esc(m.id)}">
+        <h2>${esc(m.name)}</h2>
+        <p class="meta">${esc(m.family)} · <code>${esc(m.container)}</code> · ${esc(m.placement)}</p>
+        <p class="meta">${m.state.map(s => `<span class="chip">${esc(s)}</span>`).join("")}</p>
+        <p class="meta">${measured}</p>
+        ${run ? `<div class="grid"><div><h3>Speed (tok/s)</h3>${speedTable(run, prev)}</div><div><h3>Prompt lookup (tok/s)</h3>${lookupTable(run)}</div></div>
+          <div class="grid">${sinkTable(get(run, "sinks.decode"), "Where a decode step goes")}${sinkTable(get(run, "sinks.prefill"), "Where prefill goes")}</div>` : ""}
+        <h3>Levers</h3>
+        ${levers.length ? `<ul class="levers">${levers.map(([l, s]) => leverItem(l, s)).join("")}</ul>` : '<p class="meta">None recorded.</p>'}
+        ${history(m.runs)}
+      </article>`;
+    }
+
+    function summaryRow(m, shared) {
+      const [run, prev] = latestPair(m.runs);
+      const open = leversFor(m, shared).filter(([l]) => l.status === "open" || l.status === "in progress").length;
+      const c = path => (run ? cell(run, prev, path) : '<span class="dim">–</span>');
+      return `<tr><td><a href="#${esc(m.id)}">${esc(m.name)}</a></td>
+        <td class="num">${c("cuda.decode.f16")}</td><td class="num">${c("cuda.prefill.f16")}</td>
+        <td class="num">${c("cuda.lookup.edit.on")}</td><td class="num">${c("cpu.decode.f16")}</td>
+        <td class="num">${open}</td><td>${run ? esc(run.date) : '<span class="dim">–</span>'}</td></tr>`;
+    }
+
+    fetch("model-cards.json")
+      .then(r => r.json())
+      .then(data => {
+        hosts = data.hosts || {};
+        const shared = data.shared_levers || [];
+        document.getElementById("summary").innerHTML = data.models.map(m => summaryRow(m, shared)).join("");
+        document.getElementById("cards").innerHTML = data.models.map(m => card(m, shared)).join("");
+      })
+      .catch(err => {
+        document.getElementById("status").textContent = "Failed to load model-cards.json: " + err;
+      });
+  </script>
+</body>
+</html>

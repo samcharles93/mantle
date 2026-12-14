@@ -152,9 +152,13 @@ check-todos:
 check-arch:
     python3 scripts/check_arch_matrix.py
 
+# Model cards (docs/models.html) data shape and spec names
+check-cards:
+    python3 scripts/model_cards.py check
+
 # The default gate: format, lint, architecture, duplication, placeholders, tests.
 # Run this before every commit; it is what CI runs.
-check: lint check-layering check-dupes check-todos check-arch test
+check: lint check-layering check-dupes check-todos check-arch check-cards test
 
 # The device tier, which needs a GPU and is never covered by `check`
 check-cuda:

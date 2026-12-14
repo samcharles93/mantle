@@ -1,0 +1,1068 @@
+{
+  "hosts": {
+    "laptop": {
+      "gpu": "RTX 3050 Laptop, 4 GB",
+      "cpu": "i5-12500H, 12 threads",
+      "ram": "62 GB"
+    }
+  },
+  "models": [
+    {
+      "id": "lfm3-1.7b",
+      "name": "LFM3-1.7B",
+      "family": "LFM3",
+      "spec": "lfm3_spec",
+      "container": "LFM3-1.7B.k4.mcf",
+      "placement": "resident",
+      "state": [
+        "short-conv",
+        "ring KV (256)"
+      ],
+      "runs": [
+        {
+          "date": "2026-12-14",
+          "commit": "20c4ffd",
+          "host": "laptop",
+          "cuda": {
+            "prefill": {
+              "f16": 3806.0,
+              "q8": 3023.0
+            },
+            "decode": {
+              "f16": 154.7,
+              "q8": 154.5
+            },
+            "lookup": {
+              "edit": {
+                "off": 153.6,
+                "on": 353.5,
+                "drafted": 106,
+                "accepted": 98
+              },
+              "prose": {
+                "off": 154.4,
+                "on": 152.1,
+                "drafted": 8,
+                "accepted": 0
+              }
+            }
+          },
+          "cpu": {
+            "prefill": {
+              "f16": 143.1
+            },
+            "decode": {
+              "f16": 20.0
+            },
+            "lookup": {
+              "edit": {
+                "off": 20.8,
+                "on": 39.2,
+                "drafted": 134,
+                "accepted": 96
+              }
+            }
+          },
+          "sinks": {
+            "prefill": {
+              "ops": [
+                {
+                  "op": "gate/up proj",
+                  "share": 30.4,
+                  "bound": "compute",
+                  "roof": 37.2
+                },
+                {
+                  "op": "down proj",
+                  "share": 16.9,
+                  "bound": "compute",
+                  "roof": 33.3
+                },
+                {
+                  "op": "activation",
+                  "share": 13.2,
+                  "bound": "memory",
+                  "roof": 29.7
+                },
+                {
+                  "op": "recurrent proj",
+                  "share": 8.9,
+                  "bound": "compute",
+                  "roof": 36.7
+                },
+                {
+                  "op": "quantise activations",
+                  "share": 5.6,
+                  "bound": "memory",
+                  "roof": 73.0
+                }
+              ],
+              "untimed": 3.6
+            },
+            "decode": {
+              "ops": [
+                {
+                  "op": "gate/up proj",
+                  "share": 32.3,
+                  "bound": "memory",
+                  "roof": 91.3
+                },
+                {
+                  "op": "down proj",
+                  "share": 17.4,
+                  "bound": "memory",
+                  "roof": 84.5
+                },
+                {
+                  "op": "recurrent block",
+                  "share": 11.5,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "lm_head",
+                  "share": 10.7,
+                  "bound": "memory",
+                  "roof": 95.3
+                },
+                {
+                  "op": "residual add + rmsnorm",
+                  "share": 6.3,
+                  "bound": "memory",
+                  "roof": 4.6
+                }
+              ],
+              "untimed": 7.1
+            }
+          },
+          "note": "Phase 0 scorecard."
+        }
+      ],
+      "levers": [
+        {
+          "title": "Roll lookup verify blocks back on the device",
+          "status": "landed",
+          "area": "cuda/src/device/prefill.rs",
+          "expected": "Remove the 28 ms host restore and rerun per partial accept",
+          "result": "Edit-prompt lookup 222 to 295 tok/s (256 tokens)",
+          "commit": "20c4ffd"
+        },
+        {
+          "title": "Fuse the short-conv decode block",
+          "status": "open",
+          "area": "cuda/src/device/recurrent.rs",
+          "expected": "The block is 11.5% of a decode step at 64 us a call, for a tiny depthwise conv",
+          "result": ""
+        },
+        {
+          "title": "Prefill activation kernel",
+          "status": "open",
+          "area": "cuda/kernels",
+          "expected": "13% of prefill at 29% of the bandwidth roof",
+          "result": ""
+        },
+        {
+          "title": "Correct the architecture matrix row",
+          "status": "open",
+          "area": "engine/tests/arch_matrix.rs",
+          "expected": "The row says no CPU lookup, but CPU lookup runs (61 tok/s on the edit prompt)",
+          "result": ""
+        }
+      ]
+    },
+    {
+      "id": "qwen3.5-2b",
+      "name": "Qwen3.5-2B",
+      "family": "Qwen3.5 (and 3.6+ finetunes)",
+      "spec": "qwen35_spec",
+      "container": "Qwen3.5-2B.k4.mcf",
+      "placement": "resident",
+      "state": [
+        "DeltaNet",
+        "fused q gate"
+      ],
+      "runs": [
+        {
+          "date": "2026-12-14",
+          "commit": "20c4ffd",
+          "host": "laptop",
+          "cuda": {
+            "prefill": {
+              "f16": 3539.0,
+              "q8": 3518.0
+            },
+            "decode": {
+              "f16": 136.2,
+              "q8": 136.3
+            },
+            "lookup": {
+              "edit": {
+                "off": 134.9,
+                "on": 177.7,
+                "drafted": 124,
+                "accepted": 109
+              },
+              "prose": {
+                "off": 132.2,
+                "on": 133.3,
+                "drafted": 0,
+                "accepted": 0
+              }
+            }
+          },
+          "cpu": {
+            "prefill": {
+              "f16": 16.3
+            },
+            "decode": {
+              "f16": 13.8
+            },
+            "lookup": {
+              "edit": {
+                "off": 14.3,
+                "on": 13.3,
+                "drafted": 126,
+                "accepted": 111
+              }
+            }
+          },
+          "sinks": {
+            "prefill": {
+              "ops": [
+                {
+                  "op": "gate/up proj",
+                  "share": 23.2,
+                  "bound": "compute",
+                  "roof": 36.5
+                },
+                {
+                  "op": "recurrent proj",
+                  "share": 15.7,
+                  "bound": "compute",
+                  "roof": 34.8
+                },
+                {
+                  "op": "down proj",
+                  "share": 12.7,
+                  "bound": "compute",
+                  "roof": 33.4
+                },
+                {
+                  "op": "activation",
+                  "share": 12.0,
+                  "bound": "memory",
+                  "roof": 24.5
+                },
+                {
+                  "op": "recurrent block",
+                  "share": 10.3,
+                  "bound": null,
+                  "roof": null
+                }
+              ],
+              "untimed": 4.1
+            },
+            "decode": {
+              "ops": [
+                {
+                  "op": "gate/up proj",
+                  "share": 23.9,
+                  "bound": "memory",
+                  "roof": 88.5
+                },
+                {
+                  "op": "recurrent block",
+                  "share": 20.2,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "lm_head",
+                  "share": 18.7,
+                  "bound": "memory",
+                  "roof": 95.4
+                },
+                {
+                  "op": "down proj",
+                  "share": 13.0,
+                  "bound": "memory",
+                  "roof": 81.5
+                },
+                {
+                  "op": "residual add + rmsnorm",
+                  "share": 5.0,
+                  "bound": "memory",
+                  "roof": 3.7
+                }
+              ],
+              "untimed": 9.8
+            }
+          },
+          "note": "Phase 0 scorecard."
+        },
+        {
+          "date": "2026-12-14",
+          "commit": "86f536c",
+          "host": "laptop",
+          "cpu": {
+            "prefill": {
+              "f16": 31.4
+            },
+            "decode": {
+              "f16": 23.0
+            },
+            "lookup": {
+              "edit": {
+                "off": 21.8,
+                "on": 19.4,
+                "drafted": 126,
+                "accepted": 111
+              },
+              "prose": {
+                "off": 22.8,
+                "on": 23.2,
+                "drafted": 0,
+                "accepted": 0
+              }
+            }
+          },
+          "note": "Baseline for d5b3356, on the AVX2 activation-quantiser fix. Benchmark is the mean of two interleaved reruns."
+        },
+        {
+          "date": "2026-12-14",
+          "commit": "d5b3356",
+          "host": "laptop",
+          "cpu": {
+            "prefill": {
+              "f16": 83.7
+            },
+            "decode": {
+              "f16": 23.6
+            },
+            "lookup": {
+              "edit": {
+                "off": 23.4,
+                "on": 44.5,
+                "drafted": 126,
+                "accepted": 111
+              },
+              "prose": {
+                "off": 24.2,
+                "on": 24.2,
+                "drafted": 0,
+                "accepted": 0
+              }
+            }
+          },
+          "note": "CPU prefill batches through DeltaNet. Benchmark is the mean of two interleaved reruns."
+        }
+      ],
+      "levers": [
+        {
+          "title": "DeltaNet rollback on the device",
+          "status": "open",
+          "area": "cuda/src/device/prefill.rs",
+          "expected": "Drop the host state round trip and rerun on every partial accept",
+          "result": ""
+        },
+        {
+          "title": "CPU batched prefill",
+          "status": "landed",
+          "area": "engine/src/prefill.rs",
+          "expected": "The CPU path prefills token by token today",
+          "result": "CPU prefill 31.4 to 83.6 tok/s (interleaved reruns), greedy output identical",
+          "commit": "d5b3356"
+        },
+        {
+          "title": "CPU lookup is slower than plain decode",
+          "status": "landed",
+          "area": "engine/src/forward/mod.rs",
+          "expected": "13.3 against 14.3 tok/s with 88% of drafts kept: without batched CPU prefill a block costs its tokens one by one plus a rollback",
+          "result": "Edit-prompt lookup 19.4 to 44.5 tok/s, 1.9x over lookup off; it was below off",
+          "commit": "d5b3356"
+        },
+        {
+          "title": "Continuous batching in serve",
+          "status": "landed",
+          "area": "engine/src/batch_decode.rs",
+          "commit": "50f4115",
+          "expected": "Serve refused DeltaNet models: each sequence needs its own recurrent state",
+          "result": "Four concurrent sequences decode 46.3 tok/s in total on the CPU, against 23.3 for one"
+        }
+      ]
+    },
+    {
+      "id": "minicpm5-15b-a2.5b",
+      "name": "MiniCPM5-15B-A2.5B",
+      "family": "MiniCPM5",
+      "spec": "minicpm5_moe_spec",
+      "container": "MiniCPM5-15B-A2.5B.nq4-32-q8.mcf",
+      "placement": "host experts",
+      "state": [
+        "attention",
+        "routed MoE"
+      ],
+      "runs": [
+        {
+          "date": "2026-12-14",
+          "commit": "20c4ffd",
+          "host": "laptop",
+          "cuda": {
+            "prefill": {
+              "f16": 74.8,
+              "q8": 82.1
+            },
+            "decode": {
+              "f16": 9.48,
+              "q8": 11.8
+            },
+            "lookup": {
+              "edit": {
+                "off": 6.1,
+                "on": 5.8,
+                "drafted": 134,
+                "accepted": 88
+              },
+              "prose": {
+                "off": 4.8,
+                "on": 3.8,
+                "drafted": 8,
+                "accepted": 0
+              }
+            }
+          },
+          "cpu": {
+            "prefill": {
+              "f16": 6.55
+            },
+            "decode": {
+              "f16": 5.74
+            },
+            "lookup": {
+              "edit": {
+                "off": 6.2,
+                "on": 4.6,
+                "drafted": 136,
+                "accepted": 90
+              }
+            }
+          },
+          "sinks": {
+            "prefill": {
+              "ops": [
+                {
+                  "op": "routed ffn",
+                  "share": 97.1,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "attention",
+                  "share": 0.6,
+                  "bound": "compute",
+                  "roof": 34.4
+                },
+                {
+                  "op": "q/k/v proj",
+                  "share": 0.5,
+                  "bound": "compute",
+                  "roof": 40.7
+                },
+                {
+                  "op": "activation",
+                  "share": 0.4,
+                  "bound": "memory",
+                  "roof": 1.3
+                },
+                {
+                  "op": "o proj",
+                  "share": 0.2,
+                  "bound": "compute",
+                  "roof": 41.5
+                }
+              ],
+              "untimed": 0.3
+            },
+            "decode": {
+              "ops": [
+                {
+                  "op": "routed ffn",
+                  "share": 91.8,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "q/k/v proj",
+                  "share": 2.8,
+                  "bound": "memory",
+                  "roof": 91.5
+                },
+                {
+                  "op": "lm_head",
+                  "share": 1.4,
+                  "bound": "memory",
+                  "roof": 97.0
+                },
+                {
+                  "op": "o proj",
+                  "share": 1.4,
+                  "bound": "memory",
+                  "roof": 87.0
+                },
+                {
+                  "op": "attention",
+                  "share": 1.1,
+                  "bound": "memory",
+                  "roof": 9.4
+                }
+              ],
+              "untimed": 0.5
+            }
+          },
+          "note": "Phase 0 scorecard."
+        },
+        {
+          "date": "2026-12-14",
+          "commit": "1cc7f08",
+          "host": "laptop",
+          "cuda": {
+            "prefill": {
+              "q8": 123.0
+            },
+            "decode": {
+              "q8": 28.9
+            },
+            "lookup": {
+              "edit": {
+                "off": 27.9,
+                "on": 32.7,
+                "drafted": 134,
+                "accepted": 88
+              },
+              "prose": {
+                "off": 27.6,
+                "on": 27.2,
+                "drafted": 8,
+                "accepted": 0
+              }
+            }
+          },
+          "cpu": {
+            "prefill": {
+              "f16": 11.4
+            },
+            "decode": {
+              "f16": 9.19
+            },
+            "lookup": {
+              "edit": {
+                "off": 10.6,
+                "on": 7.8,
+                "drafted": 136,
+                "accepted": 90
+              }
+            }
+          },
+          "note": "Separate-expert host decode fused. The GPU benchmark ran with the host-MoE profiler on."
+        },
+        {
+          "date": "2026-12-14",
+          "commit": "b45ca67",
+          "host": "laptop",
+          "cpu": {
+            "prefill": {
+              "f16": 52.6
+            },
+            "decode": {
+              "f16": 9.35
+            },
+            "lookup": {
+              "edit": {
+                "off": 10.5,
+                "on": 15.2,
+                "drafted": 136,
+                "accepted": 90
+              }
+            }
+          },
+          "note": "CPU prefill batches through the fused q/gate projection."
+        }
+      ],
+      "levers": [
+        {
+          "title": "Fuse separate-expert host decode",
+          "status": "landed",
+          "area": "kernels/src/parallel.rs",
+          "commit": "1cc7f08",
+          "expected": "Host experts ran one dispatch per expert matrix, 4.6 ms per layer call at about 6 GB/s",
+          "result": "1.16 ms per layer call (about 24 GB/s). GPU decode 9.6 to 28.9 tok/s, prefill 75 to 123; CPU decode 5.7 to 9.2"
+        },
+        {
+          "title": "CPU batched prefill through the fused q gate",
+          "status": "landed",
+          "area": "engine/src/prefill.rs",
+          "commit": "b45ca67",
+          "expected": "The quantised checkpoint fuses the attention gate into q_proj, and the batched path refused it, so prompts and verify blocks ran one token at a time",
+          "result": "CPU prefill 11.4 to 52.6 tok/s; edit-prompt lookup 7.8 to 15.2 (it was slower than off)"
+        },
+        {
+          "title": "Continuous batching in serve",
+          "status": "landed",
+          "area": "engine/src/batch_decode.rs",
+          "commit": "4365238",
+          "expected": "Serve refused the fused q gate",
+          "result": "Fused q gate sequences batch; staggered parity holds to 3.6e-7 on the tiny fixture. Throughput not measured on the 15B"
+        }
+      ]
+    },
+    {
+      "id": "inkling-2-mini",
+      "name": "Inkling-2-Mini",
+      "family": "Inkling",
+      "spec": "inkling2_spec",
+      "container": "Inkling-2-Mini.nvfp4-tq64-q8.mcf",
+      "placement": "host experts",
+      "state": [
+        "looped",
+        "short-conv",
+        "routed MoE"
+      ],
+      "runs": [
+        {
+          "date": "2026-12-14",
+          "commit": "20c4ffd",
+          "host": "laptop",
+          "cuda": {
+            "prefill": {
+              "q8": 25.8,
+              "f16": 6.01
+            },
+            "decode": {
+              "q8": 5.51,
+              "f16": 5.93
+            },
+            "lookup": {
+              "edit": {
+                "off": 5.7,
+                "on": 5.6,
+                "drafted": 0,
+                "accepted": 0
+              },
+              "prose": {
+                "off": 5.8,
+                "on": 5.7,
+                "drafted": 0,
+                "accepted": 0
+              }
+            }
+          },
+          "cpu": {
+            "lookup": {
+              "edit": {
+                "off": 4.6,
+                "on": 4.6,
+                "drafted": 0,
+                "accepted": 0
+              }
+            },
+            "prefill": {
+              "f32": 10.2
+            },
+            "decode": {
+              "f32": 4.33
+            }
+          },
+          "sinks": {
+            "prefill": {
+              "ops": [
+                {
+                  "op": "routed ffn",
+                  "share": 79.9,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "attention",
+                  "share": 18.3,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "block residual",
+                  "share": 0.5,
+                  "bound": "memory",
+                  "roof": 5.9
+                },
+                {
+                  "op": "q/k/v proj",
+                  "share": 0.3,
+                  "bound": "memory",
+                  "roof": 48.5
+                },
+                {
+                  "op": "residual add",
+                  "share": 0.2,
+                  "bound": null,
+                  "roof": null
+                }
+              ],
+              "untimed": 0.4
+            },
+            "decode": {
+              "ops": [
+                {
+                  "op": "routed ffn",
+                  "share": 85.2,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "q/k/v proj",
+                  "share": 3.9,
+                  "bound": "memory",
+                  "roof": 78.3
+                },
+                {
+                  "op": "message gate",
+                  "share": 3.1,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "lm_head",
+                  "share": 1.5,
+                  "bound": "memory",
+                  "roof": 96.7
+                },
+                {
+                  "op": "attention",
+                  "share": 1.4,
+                  "bound": null,
+                  "roof": null
+                }
+              ],
+              "untimed": 0.9
+            }
+          },
+          "note": "Phase 0 scorecard."
+        }
+      ],
+      "levers": [
+        {
+          "title": "Prompt lookup on looped models",
+          "status": "open",
+          "area": "cuda/src/device/looped.rs, engine/src/inkling.rs",
+          "expected": "Lookup is refused today; the looped verify and rollback already exist on the device",
+          "result": ""
+        },
+        {
+          "title": "GPU prefill with an f16 KV cache",
+          "status": "open",
+          "area": "cuda/src/device/looped.rs",
+          "expected": "GPU prefill is 6.0 tok/s with an f16 cache against 25.8 with q8 (rerun confirmed), the reverse of every other model",
+          "result": ""
+        }
+      ]
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "name": "Qwen4-35B-A3B",
+      "family": "Qwen4",
+      "spec": "qwen4_moe_spec",
+      "container": "Qwen4-35B-A3B.nq4-32-q8-plenq4.mcf",
+      "placement": "host experts",
+      "state": [
+        "DeltaNet",
+        "QSA",
+        "engram",
+        "multi-stream head",
+        "routed MoE"
+      ],
+      "runs": [
+        {
+          "date": "2026-12-14",
+          "commit": "20c4ffd",
+          "host": "laptop",
+          "cuda": {
+            "prefill": {
+              "f16": 141.1,
+              "q8": 148.7
+            },
+            "decode": {
+              "f16": 19.1,
+              "q8": 17.2
+            },
+            "lookup": {
+              "edit": {
+                "off": 20.7,
+                "on": 21.6,
+                "drafted": 0,
+                "accepted": 0
+              },
+              "prose": {
+                "off": 17.5,
+                "on": 20.5,
+                "drafted": 0,
+                "accepted": 0
+              }
+            }
+          },
+          "cpu": {
+            "prefill": {
+              "f16": 5.36
+            },
+            "decode": {
+              "f16": 4.65
+            },
+            "lookup": {
+              "edit": {
+                "off": 4.3,
+                "on": 3.5,
+                "drafted": 136,
+                "accepted": 99
+              }
+            }
+          },
+          "sinks": {
+            "prefill": {
+              "ops": [
+                {
+                  "op": "routed ffn",
+                  "share": 89.8,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "recurrent proj",
+                  "share": 3.2,
+                  "bound": "memory",
+                  "roof": 20.2
+                },
+                {
+                  "op": "rmsnorm",
+                  "share": 3.1,
+                  "bound": "memory",
+                  "roof": 2.6
+                },
+                {
+                  "op": "recurrent block",
+                  "share": 1.3,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "attention",
+                  "share": 0.5,
+                  "bound": "compute",
+                  "roof": 19.6
+                }
+              ],
+              "untimed": 0.5
+            },
+            "decode": {
+              "ops": [
+                {
+                  "op": "routed ffn",
+                  "share": 52.5,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "recurrent block",
+                  "share": 13.7,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "stream mix",
+                  "share": 6.7,
+                  "bound": null,
+                  "roof": null
+                },
+                {
+                  "op": "lm_head",
+                  "share": 5.3,
+                  "bound": "memory",
+                  "roof": 97.2
+                },
+                {
+                  "op": "q/k/v proj",
+                  "share": 2.1,
+                  "bound": "memory",
+                  "roof": 93.4
+                }
+              ],
+              "untimed": 15.2
+            }
+          },
+          "note": "Phase 0 scorecard."
+        }
+      ],
+      "levers": [
+        {
+          "title": "Batched all-rows stream head",
+          "status": "open",
+          "area": "cuda/src/device/prefill.rs, cuda/src/device/streams.rs",
+          "expected": "Every verify block is declined on the GPU until the head can score all rows",
+          "result": ""
+        },
+        {
+          "title": "QSA and engram rollback on the device",
+          "status": "open",
+          "area": "cuda/src/device/prefill.rs",
+          "expected": "Needed once the head lands; DeltaNet rollback is shared with Qwen3.5",
+          "result": ""
+        },
+        {
+          "title": "Engram tiering with draft prefetch",
+          "status": "open",
+          "area": "research/qwen4-engram.md",
+          "expected": "SSD to RAM to VRAM, prefetching the rows the draft will need",
+          "result": ""
+        },
+        {
+          "title": "CPU batched prefill",
+          "status": "landed",
+          "area": "engine/src/prefill.rs",
+          "expected": "The CPU path prefills token by token today",
+          "result": "Streams, the n-gram block, QSA and DeltaNet batch; the tiny fixture matches the token path to 3e-7. Not yet measured on the 35B",
+          "commit": "d5b3356"
+        },
+        {
+          "title": "Continuous batching in serve",
+          "status": "landed",
+          "area": "engine/src/batch_decode.rs",
+          "commit": "50f4115",
+          "expected": "Serve refused stream, n-gram and QSA models: each sequence needs its own state, including its QSA blocks",
+          "result": "Staggered sequences match single-sequence runs on the tiny fixture. Not yet measured on the 35B"
+        }
+      ]
+    }
+  ],
+  "shared_levers": [
+    {
+      "title": "Graph-captured verify blocks",
+      "status": "open",
+      "area": "cuda/src/device/graphs.rs",
+      "expected": "A verify block is about 14 ms of uncaptured launches against 7 ms for a captured decode step",
+      "result": "",
+      "models": [
+        "lfm3-1.7b",
+        "qwen3.5-2b",
+        "minicpm5-15b-a2.5b",
+        "inkling-2-mini",
+        "qwen4-35b-a3b"
+      ]
+    },
+    {
+      "title": "Greedy verify on the device",
+      "status": "open",
+      "area": "cuda/src/device/prefill.rs",
+      "expected": "Download one token id per row instead of every row's logits (about 5 MB per block)",
+      "result": "",
+      "models": [
+        "lfm3-1.7b",
+        "qwen3.5-2b",
+        "minicpm5-15b-a2.5b",
+        "qwen4-35b-a3b"
+      ]
+    },
+    {
+      "title": "q8 KV cache prefill",
+      "status": "open",
+      "area": "cuda/kernels/attn_prefill.cu",
+      "expected": "A q8 cache costs 21 to 23% of GPU prefill on LFM3",
+      "result": "",
+      "models": [
+        "lfm3-1.7b",
+        "qwen3.5-2b",
+        "minicpm5-15b-a2.5b",
+        "inkling-2-mini",
+        "qwen4-35b-a3b"
+      ]
+    },
+    {
+      "title": "Stream each expert once per verify block",
+      "status": "open",
+      "area": "cuda/src/device/host_routed.rs",
+      "expected": "Rows that route to the same expert share one pass over its weights",
+      "result": "",
+      "models": [
+        "minicpm5-15b-a2.5b",
+        "inkling-2-mini",
+        "qwen4-35b-a3b"
+      ]
+    },
+    {
+      "title": "Cost-aware draft length",
+      "status": "open",
+      "area": "engine/src/lookup.rs",
+      "expected": "Stop drafting where a longer block costs more than it saves",
+      "result": "",
+      "models": [
+        "minicpm5-15b-a2.5b",
+        "inkling-2-mini",
+        "qwen4-35b-a3b"
+      ]
+    },
+    {
+      "title": "Stream experts to the GPU for prefill",
+      "status": "open",
+      "area": "cuda/src/device/host_routed.rs",
+      "expected": "Host experts compute every prefill token on the CPU (97% of MiniCPM5 prefill). Streaming a layer's experts over PCIe and running the batch on the GPU costs about 0.4 s for MiniCPM5's 5.3 GB, against 6.8 s now",
+      "result": "",
+      "models": [
+        "minicpm5-15b-a2.5b",
+        "inkling-2-mini",
+        "qwen4-35b-a3b"
+      ]
+    },
+    {
+      "title": "Route-aware expert cache",
+      "status": "open",
+      "area": "cuda/src/device/placement.rs",
+      "expected": "Residency is fixed at load, per whole layer, ranked by structure rather than traffic. Count routing per expert at runtime and keep the hottest experts from every layer in VRAM, moved on a copy stream",
+      "result": "",
+      "models": [
+        "minicpm5-15b-a2.5b",
+        "inkling-2-mini",
+        "qwen4-35b-a3b"
+      ]
+    },
+    {
+      "title": "Prefetch experts for known next tokens",
+      "status": "open",
+      "area": "cuda/src/device/host_routed.rs",
+      "expected": "Drafts and the prompt name upcoming tokens, and the next layer's routing can be predicted from the current hidden state; start moving those experts before they are needed",
+      "result": "",
+      "models": [
+        "minicpm5-15b-a2.5b",
+        "inkling-2-mini",
+        "qwen4-35b-a3b"
+      ]
+    },
+    {
+      "title": "Host expert decode at the RAM roof",
+      "status": "open",
+      "area": "kernels/src",
+      "expected": "Separate-expert decode was dispatch-bound at about 6 GB/s; 1cc7f08 fused it to about 24 GB/s, against the 35 GB/s streamed-matvec ceiling",
+      "result": "",
+      "models": [
+        "minicpm5-15b-a2.5b",
+        "inkling-2-mini",
+        "qwen4-35b-a3b"
+      ]
+    },
+    {
+      "title": "Continuous batching on CUDA for recurrent and stream models",
+      "status": "open",
+      "area": "cuda/src/device",
+      "expected": "CPU serve batches DeltaNet and stream models (50f4115); the device batcher still refuses them",
+      "result": "",
+      "models": [
+        "qwen3.5-2b",
+        "qwen4-35b-a3b"
+      ]
+    }
+  ]
+}
