@@ -27,4 +27,4 @@
 | `gemma3_conditional_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | `gemma3` text backbone + vision |
 | `gemma4_spec` | [ ] | [ ] | [ ] | [x] | [ ] | [x] | [ ] | `per_layer_input` + `parallel_moe` |
 | `gemma3n_spec` | [ ] | [ ] | [ ] | [x] | [ ] | [x] | [ ] | `per_layer_input` + `round_activations_bf16` |
-| `afmoe_spec` | [x] | [ ] | [x] | [x] | [ ] | [x] | [ ] | `fused_q_gate` + MoE |
+| `afmoe_spec` | [x] | [x] | [x] | [x] | [ ] | [x] | [ ] | `fused_q_gate` + MoE |

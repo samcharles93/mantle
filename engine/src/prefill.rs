@@ -2843,6 +2843,36 @@ mod tests {
         }
     }
 
+    /// Fuse each layer's dense query and gate rows per head into one
+    /// `[q_h, gate_h]` projection, the layout a quantised checkpoint keeps.
+    /// The tiny fixtures store them split, so this is how a test reaches the
+    /// fused path.
+    fn fuse_q_gate_rows(instance: &mut crate::runtime::Instance) {
+        use crate::model::{Mat, element_size};
+
+        for layer in &mut instance.layers {
+            let (Some(wq), Some(gate)) = (&layer.wq, &layer.attn_gate) else {
+                continue;
+            };
+            let (wq, gate) = (wq.mat(), gate.mat());
+            let head = layer.head_dim * wq.cols * element_size(wq.dtype).expect("dense");
+            let mut raw = Vec::with_capacity(2 * wq.raw().len());
+            for h in 0..wq.rows / layer.head_dim {
+                raw.extend_from_slice(&wq.raw()[h * head..(h + 1) * head]);
+                raw.extend_from_slice(&gate.raw()[h * head..(h + 1) * head]);
+            }
+            let fused =
+                Mat::from_owned_raw(2 * wq.rows, wq.cols, wq.dtype, raw).expect("fused q_proj");
+            layer.wq = Some(crate::runtime::Weight::Dense {
+                name: "fused_q_proj".into(),
+                mat: fused,
+            });
+            layer.attn_gate = None;
+            layer.fused_q_gate = true;
+        }
+        assert!(instance.layers.iter().any(|l| l.fused_q_gate));
+    }
+
     /// A fused q/gate projection is batched: each row's head pairs split into
     /// the query and the attention output gate exactly as the per-token path
     /// splits them. The fixture's dense payload loads split, so its query and
@@ -2857,34 +2887,13 @@ mod tests {
 
         use crate::forward::Model as ForwardModel;
         use crate::loader::{LoadOptions, load_model};
-        use crate::model::{Mat, element_size};
 
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../oracle/minicpm5_moe/tiny-model/tiny.mcf");
         let load = |fuse: bool| {
             let mut instance = load_model(&path, 0, &LoadOptions::default()).expect("load fixture");
             if fuse {
-                for layer in &mut instance.layers {
-                    let (Some(wq), Some(gate)) = (&layer.wq, &layer.attn_gate) else {
-                        continue;
-                    };
-                    let (wq, gate) = (wq.mat(), gate.mat());
-                    let head = layer.head_dim * wq.cols * element_size(wq.dtype).expect("dense");
-                    let mut raw = Vec::with_capacity(2 * wq.raw().len());
-                    for h in 0..wq.rows / layer.head_dim {
-                        raw.extend_from_slice(&wq.raw()[h * head..(h + 1) * head]);
-                        raw.extend_from_slice(&gate.raw()[h * head..(h + 1) * head]);
-                    }
-                    let fused = Mat::from_owned_raw(2 * wq.rows, wq.cols, wq.dtype, raw)
-                        .expect("fused q_proj");
-                    layer.wq = Some(crate::runtime::Weight::Dense {
-                        name: "fused_q_proj".into(),
-                        mat: fused,
-                    });
-                    layer.attn_gate = None;
-                    layer.fused_q_gate = true;
-                }
-                assert!(instance.layers.iter().any(|l| l.fused_q_gate));
+                fuse_q_gate_rows(&mut instance);
             }
             ForwardModel::new(instance).expect("forward runtime")
         };
@@ -2922,6 +2931,85 @@ mod tests {
         assert!(rel < 1e-4, "batched fused q gate rel {rel:e}");
         assert!(
             wrong > 100.0 * rel.max(1e-7),
+            "the bound can tell: {wrong:e}"
+        );
+    }
+
+    /// Continuous batching steps sequences at staggered positions through a
+    /// fused q/gate projection. Each step's logits are held to a separate split
+    /// model fed the same tokens one at a time, beside the gap a different
+    /// step token makes.
+    #[test]
+    fn fused_q_gate_continuous_batching_matches_single_sequences() {
+        use std::path::Path;
+
+        use crate::batch_decode::{ContinuousBatcher, SequenceState};
+        use crate::forward::Model as ForwardModel;
+        use crate::loader::{LoadOptions, load_model};
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../oracle/minicpm5_moe/tiny-model/tiny.mcf");
+        let load = |fuse: bool| {
+            let mut instance =
+                load_model(&path, 128, &LoadOptions::default()).expect("load fixture");
+            if fuse {
+                fuse_q_gate_rows(&mut instance);
+            }
+            ForwardModel::new(instance).expect("forward runtime")
+        };
+        let prompts: [&[i32]; 3] = [
+            &[2, 3, 4, 5, 6],
+            &[10, 11, 12, 13, 14, 15, 16, 17, 18],
+            &[20, 21, 22],
+        ];
+        let steps: [[i32; 3]; 4] = [[7, 19, 23], [8, 29, 31], [9, 37, 41], [40, 43, 47]];
+
+        let mut batcher = ContinuousBatcher::new(load(true)).expect("the batcher must accept it");
+        let mut seqs: Vec<SequenceState> = prompts
+            .iter()
+            .map(|_| SequenceState::new(batcher.model()))
+            .collect();
+        for (seq, prompt) in seqs.iter_mut().zip(prompts) {
+            batcher.prefill_sequence(seq, prompt).expect("prefill");
+        }
+        let mut refs: Vec<ForwardModel> = prompts
+            .iter()
+            .map(|prompt| {
+                let mut model = load(false);
+                for &tok in *prompt {
+                    model.forward_token(tok).expect("forward");
+                }
+                model
+            })
+            .collect();
+
+        let diff = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()))
+        };
+        let (mut worst, mut wrong) = (0.0f32, f32::INFINITY);
+        for step in steps {
+            let mut seq_refs: Vec<&mut SequenceState> = seqs.iter_mut().collect();
+            let got = batcher.step_batch(&mut seq_refs, &step).expect("step");
+            for (i, model) in refs.iter_mut().enumerate() {
+                let want = model.forward_token(step[i]).expect("forward");
+                let scale = want.iter().fold(1e-30f32, |m, v| m.max(v.abs()));
+                worst = worst.max(diff(&got[i], &want) / scale);
+                if step == steps[0] {
+                    let mut probe = load(false);
+                    for &tok in prompts[i] {
+                        probe.forward_token(tok).expect("forward");
+                    }
+                    let other = probe.forward_token(step[i] + 1).expect("forward");
+                    wrong = wrong.min(diff(&other, &want) / scale);
+                }
+            }
+        }
+        println!("fused q gate continuous batch: rel {worst:e}, other token {wrong:e}");
+        assert!(worst < 1e-4, "continuous batch rel {worst:e}");
+        assert!(
+            wrong > 100.0 * worst.max(1e-7),
             "the bound can tell: {wrong:e}"
         );
     }

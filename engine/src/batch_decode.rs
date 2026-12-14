@@ -90,7 +90,6 @@ impl ContinuousBatcher {
                 || l.per_layer_input.is_some()
                 || l.parallel_moe.is_some()
                 || l.round_activations_bf16
-                || l.fused_q_gate
                 || l.layer_scale != 1.0
                 || l.single_norms().is_none()
         })
