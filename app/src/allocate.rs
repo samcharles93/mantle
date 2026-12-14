@@ -15,9 +15,12 @@
 //! Summing per-tensor cost is an approximation; check the result with
 //! `mantle compare`.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use clap::Args;
+use mcf::{File, SectionType, TensorIndex};
+use rayon::prelude::*;
 
 /// Arguments for `mantle allocate`.
 #[derive(Args, Debug)]
@@ -70,6 +73,42 @@ pub struct AllocateArgs {
     /// Output file
     #[arg(long = "out")]
     pub out: Option<PathBuf>,
+
+    /// Optional Stage-2 joint-KL refinement: unquantised reference .mcf model
+    #[arg(long = "refine-model")]
+    pub refine_model: Option<PathBuf>,
+
+    /// Optional Stage-2 refinement text file(s) (repeatable or comma-separated)
+    #[arg(long = "refine-text", value_delimiter = ',')]
+    pub refine_text: Vec<PathBuf>,
+
+    /// Tokens to score during Stage-2 joint-KL refinement
+    #[arg(long = "refine-tokens", default_value_t = 64)]
+    pub refine_tokens: usize,
+
+    /// Maximum accepted upgrade/downgrade swap rounds in Stage-2 refinement
+    #[arg(long = "refine-steps", default_value_t = 16)]
+    pub refine_steps: usize,
+
+    /// Backend for Stage-2 joint-KL refinement (`cpu` or `cuda`)
+    #[arg(long = "refine-backend", default_value = "cpu", value_parser = ["cpu", "cuda"])]
+    pub refine_backend: String,
+
+    /// Optional importance file for Stage-2 candidate encoding
+    #[arg(long)]
+    pub importance: Option<PathBuf>,
+
+    /// Optional calibration file for Stage-2 GPTQ candidate encoding
+    #[arg(long)]
+    pub calibration: Option<PathBuf>,
+
+    /// With `--calibration`: GPTQ damping factor
+    #[arg(long, default_value_t = mcf::DEFAULT_DAMP)]
+    pub damp: f64,
+
+    /// With `--calibration`: GPTQ activation order
+    #[arg(long = "act-order")]
+    pub act_order: bool,
 }
 
 /// Upper bound on dynamic-programming cells for the budget axis.
@@ -342,8 +381,14 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
             )
             .into());
         }
-        // Cheapest first, so the DP's unit costs are monotone in method order.
-        options.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        // Cheapest first, then lowest error on equal size, then prune strictly
+        // dominated candidates so every remaining step buys real error drop.
+        options.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| a.2.total_cmp(&b.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        prune_dominated(&mut options);
         entries.push(Entry {
             name,
             members,
@@ -468,6 +513,22 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
             total -= before.saturating_sub(after);
         }
 
+        // Optional Stage-2 joint-KL refinement: swap upgrade/downgrade pairs
+        // within the exact byte budget while measuring whole-model KL.
+        if let Some(refine_model) = args.refine_model.as_deref() {
+            if args.refine_text.is_empty() {
+                return Err("allocate: --refine-model requires at least one --refine-text".into());
+            }
+            total = refine_joint_kl(
+                refine_model,
+                &args,
+                &entries,
+                &mut picks,
+                total,
+                args.budget_bytes,
+            )?;
+        }
+
         let mut chosen: Vec<(String, String, u64, f64)> = Vec::with_capacity(entries.len());
         for (entry, &pick) in entries.iter().zip(&picks) {
             let (method, bytes, cost) = &entry.options[pick as usize];
@@ -578,4 +639,428 @@ fn json_escape(value: &str) -> String {
         }
     }
     out
+}
+
+/// Drops any option that costs at least as many bytes AND at least as much
+/// error as an earlier (smaller) option. Expects `options` sorted by
+/// `(bytes asc, cost asc)`.
+fn prune_dominated(options: &mut Vec<(String, u64, f64)>) {
+    let mut best_cost = f64::INFINITY;
+    options.retain(|(_, _, cost)| {
+        if *cost < best_cost {
+            best_cost = *cost;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SwapMove {
+    Upgrade(usize),
+    Pair { up: usize, down: usize },
+}
+
+/// Generates budget-preserving candidate moves from `picks`, ranked by
+/// Stage-1 proxy cost reduction (highest first).
+fn propose_refinement_moves(
+    entries: &[Entry],
+    picks: &[u8],
+    total: u64,
+    budget_bytes: u64,
+    limit: usize,
+) -> Vec<(SwapMove, u64, f64)> {
+    let mut moves: Vec<(SwapMove, u64, f64)> = Vec::new();
+    let slack = budget_bytes.saturating_sub(total);
+
+    let mut upgradable: Vec<(usize, u64, f64)> = Vec::new();
+    let mut downgradable: Vec<(usize, u64, f64)> = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        let p = picks[i] as usize;
+        let (_, cur_b, cur_c) = entry.options[p];
+        if p + 1 < entry.options.len() {
+            let (_, hi_b, hi_c) = entry.options[p + 1];
+            let add = hi_b.saturating_sub(cur_b);
+            let gain = (cur_c - hi_c).max(0.0);
+            if add <= slack {
+                moves.push((SwapMove::Upgrade(i), total + add, gain));
+            }
+            upgradable.push((i, add, gain));
+        }
+        if p > 0 {
+            let (_, lo_b, lo_c) = entry.options[p - 1];
+            let saved = cur_b.saturating_sub(lo_b);
+            let loss = (lo_c - cur_c).max(0.0);
+            downgradable.push((i, saved, loss));
+        }
+    }
+
+    // Sort upgradables by highest gain per byte, downgradables by lowest loss per byte.
+    upgradable.sort_by(|a, b| {
+        let sa = a.2 / a.1.max(1) as f64;
+        let sb = b.2 / b.1.max(1) as f64;
+        sb.total_cmp(&sa)
+    });
+    downgradable.sort_by(|a, b| {
+        let sa = a.2 / a.1.max(1) as f64;
+        let sb = b.2 / b.1.max(1) as f64;
+        sa.total_cmp(&sb)
+    });
+
+    for &(u, add, gain) in upgradable.iter().take(16) {
+        for &(d, saved, loss) in downgradable.iter().take(16) {
+            if u == d {
+                continue;
+            }
+            let new_total = total.saturating_sub(saved).saturating_add(add);
+            if new_total <= budget_bytes {
+                moves.push((SwapMove::Pair { up: u, down: d }, new_total, gain - loss));
+            }
+        }
+    }
+    moves.sort_by(|a, b| b.2.total_cmp(&a.2));
+    moves.truncate(limit);
+    moves
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refine_joint_kl(
+    model_path: &Path,
+    args: &AllocateArgs,
+    entries: &[Entry],
+    picks: &mut [u8],
+    mut total: u64,
+    budget_bytes: u64,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    #[cfg(not(feature = "cuda"))]
+    if args.refine_backend == "cuda" {
+        return Err("allocate: --refine-backend cuda requires a CUDA build".into());
+    }
+
+    let importance: Option<HashMap<String, Vec<f32>>> = match args.importance.as_deref() {
+        Some(path) => {
+            Some(crate::importance::read(path).map_err(|e| -> Box<dyn std::error::Error> { e })?)
+        }
+        None => None,
+    };
+    let calibration = match args.calibration.as_deref() {
+        Some(path) => Some(
+            crate::importance::Calibration::open(path, args.damp, args.act_order)
+                .map_err(|e| -> Box<dyn std::error::Error> { e })?,
+        ),
+        None => None,
+    };
+
+    let (mut runner, tokenizer) = crate::compare::load_runner(model_path, args.refine_tokens + 1)?;
+    let windows =
+        crate::probe::load_token_windows(&args.refine_text, &tokenizer, args.refine_tokens)
+            .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+    let reference = crate::compare::score_reference_windows(&mut runner, &windows)?;
+
+    let file = File::open(model_path)?;
+    let index_section = file
+        .section(SectionType::TENSOR_INDEX)
+        .ok_or("allocate: missing tensor index section")?;
+    let index_bytes = file.read_section(index_section)?;
+    let index = TensorIndex::parse(&index_bytes)?;
+    let data_section = mcf::validate_tensor_store(&file, &index)?;
+
+    let mut tensor_infos: HashMap<String, crate::quantize::TensorInfo> = HashMap::new();
+    let mut sources: HashMap<String, Vec<f32>> = HashMap::new();
+    for entry in entries {
+        for name in &entry.members {
+            if !tensor_infos.contains_key(name) {
+                let info = crate::quantize::tensor_info(&index, name)?;
+                let vals =
+                    crate::quantize::read_tensor_f32(&file, &index, &info, name, &data_section)?;
+                tensor_infos.insert(name.clone(), info);
+                sources.insert(name.clone(), vals);
+            }
+        }
+    }
+
+    type MemberInfos = Vec<(String, crate::quantize::TensorInfo)>;
+    type EncodedEntry = (crate::quantize::QuantMethod, MemberInfos, Vec<Vec<u8>>);
+    type UndoEntry = (MemberInfos, Vec<Vec<mantle_engine::runtime::Weight>>);
+
+    let mut payload_cache: HashMap<(String, String), Vec<u8>> = HashMap::new();
+    let get_payloads = |entry: &Entry,
+                        method_name: &str,
+                        cache: &mut HashMap<(String, String), Vec<u8>>|
+     -> Result<EncodedEntry, Box<dyn std::error::Error>> {
+        let method = crate::quantize::parse_quant_method(method_name)?;
+        let members: Vec<(String, crate::quantize::TensorInfo)> = entry
+            .members
+            .iter()
+            .map(|n| (n.clone(), tensor_infos[n].clone()))
+            .collect();
+        let mut missing = Vec::new();
+        for (name, info) in &members {
+            if !cache.contains_key(&(name.clone(), method.name.clone())) {
+                missing.push((name.clone(), info.clone()));
+            }
+        }
+        if !missing.is_empty() && !method.keep {
+            let encoded: Vec<Result<(String, Vec<u8>), String>> = missing
+                .par_iter()
+                .map(|(name, info)| {
+                    let mut work = sources[name].clone();
+                    let factor = match &calibration {
+                        Some(cal) if matches!(method.family, 'n' | 't') => {
+                            cal.factor(name, info.shape[1]).map_err(|e| e.to_string())?
+                        }
+                        Some(cal) if method.family == 'c' => cal
+                            .factor_fwht64(name, info.shape[1])
+                            .map_err(|e| e.to_string())?,
+                        _ => None,
+                    };
+                    let diag_imp = factor
+                        .as_deref()
+                        .and_then(|f| crate::importance::normalised(f.diag()));
+                    let imp = importance
+                        .as_ref()
+                        .and_then(|map| map.get(name).map(Vec::as_slice))
+                        .or(diag_imp.as_deref());
+                    crate::quantize::quantize_tensor(
+                        name,
+                        &mut work,
+                        info.shape[0],
+                        info.shape[1],
+                        &method,
+                        None,
+                        None,
+                        None,
+                        imp,
+                        factor.as_deref(),
+                    )
+                    .map(|(p, _, _)| (name.clone(), p))
+                    .map_err(|e| e.to_string())
+                })
+                .collect();
+            for item in encoded {
+                let (name, payload) = item?;
+                cache.insert((name, method.name.clone()), payload);
+            }
+        }
+        let payloads = if method.keep {
+            Vec::new()
+        } else {
+            members
+                .iter()
+                .map(|(n, _)| cache[&(n.clone(), method.name.clone())].clone())
+                .collect()
+        };
+        Ok((method, members, payloads))
+    };
+
+    // Apply initial Stage-1 DP picks into the runner.
+    let mut cur_runner = runner;
+    for (entry, &pick) in entries.iter().zip(picks.iter()) {
+        let method_name = &entry.options[pick as usize].0;
+        let (method, members, payloads) = get_payloads(entry, method_name, &mut payload_cache)?;
+        if !method.keep {
+            let (next_runner, _) =
+                crate::probe_kl::swap_in(cur_runner, &members, payloads, &method)
+                    .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+            cur_runner = next_runner;
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    let cuda_mapped = if args.refine_backend == "cuda" {
+        let _probe = mantle_cuda::Cuda::new()?;
+        let mapped = File::map(model_path)?;
+        let label = model_path.display().to_string();
+        let dev_opts = mantle_cuda::DeviceOptions {
+            max_context: args.refine_tokens + 1,
+            kv_type: mantle_cuda::DeviceKvType::F16,
+            ..mantle_cuda::DeviceOptions::default()
+        };
+        Some((mapped, label, dev_opts))
+    } else {
+        None
+    };
+
+    let score_current = |r: &mut mantle_engine::runner::Runner,
+                         picks_now: &[u8],
+                         cache: &HashMap<(String, String), Vec<u8>>|
+     -> Result<f64, Box<dyn std::error::Error>> {
+        #[cfg(feature = "cuda")]
+        if let Some((mapped, label, dev_opts)) = &cuda_mapped {
+            let load_opts = mantle_engine::loader::LoadOptions {
+                build_quant_cache: false,
+                cache_q8: false,
+                cache_type: mantle_engine::kv::KvDtype::F16,
+                ..mantle_engine::loader::LoadOptions::default()
+            };
+            let mut dev_inst = mantle_engine::loader::load_model_from_file(
+                mapped,
+                label,
+                dev_opts.max_context,
+                &load_opts,
+            )?;
+            for (entry, &pick) in entries.iter().zip(picks_now.iter()) {
+                let method = crate::quantize::parse_quant_method(&entry.options[pick as usize].0)?;
+                if method.keep {
+                    continue;
+                }
+                for name in &entry.members {
+                    let info = &tensor_infos[name];
+                    let payload = cache[&(name.clone(), method.name.clone())].clone();
+                    for slot in dev_inst.weight_slots_named(name) {
+                        let mat = mantle_engine::model::Mat::from_owned_raw(
+                            info.shape[0],
+                            info.shape[1],
+                            method.dtype,
+                            payload.clone(),
+                        )?;
+                        *slot.weight = mantle_engine::loader::weight_from_mat(
+                            name,
+                            mat,
+                            slot.allow_repack,
+                            &load_opts,
+                        )?;
+                    }
+                }
+            }
+            let cuda = mantle_cuda::Cuda::new()?;
+            let mut device = mantle_cuda::DeviceModel::from_instance(cuda, dev_inst, dev_opts)?;
+            return Ok(
+                crate::compare::score_candidate_windows(&mut device, &windows, &reference)?
+                    .0
+                    .mean_kl,
+            );
+        }
+        let _ = (picks_now, cache);
+        Ok(
+            crate::compare::score_candidate_windows(r, &windows, &reference)?
+                .0
+                .mean_kl,
+        )
+    };
+    let mut current_kl = score_current(&mut cur_runner, picks, &payload_cache)?;
+    let initial_kl = current_kl;
+    let mut accepted = 0usize;
+
+    for step in 0..args.refine_steps {
+        let candidates = propose_refinement_moves(entries, picks, total, budget_bytes, 8);
+        let mut improved = false;
+        for (mv, new_total, _) in candidates {
+            let mut edits: Vec<(usize, u8)> = Vec::new();
+            match mv {
+                SwapMove::Upgrade(u) => edits.push((u, picks[u] + 1)),
+                SwapMove::Pair { up, down } => {
+                    edits.push((up, picks[up] + 1));
+                    edits.push((down, picks[down] - 1));
+                }
+            }
+            let mut undo: Vec<UndoEntry> = Vec::new();
+            let mut skipped_keep = false;
+            for &(idx, new_pick) in &edits {
+                let mname = &entries[idx].options[new_pick as usize].0;
+                let (method, members, payloads) =
+                    get_payloads(&entries[idx], mname, &mut payload_cache)?;
+                if method.keep {
+                    skipped_keep = true;
+                    break;
+                }
+                let (next_r, displaced) =
+                    crate::probe_kl::swap_in(cur_runner, &members, payloads, &method)
+                        .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+                cur_runner = next_r;
+                undo.push((members, displaced));
+            }
+            if skipped_keep {
+                for (members, displaced) in undo.into_iter().rev() {
+                    cur_runner = crate::probe_kl::restore(cur_runner, &members, displaced)
+                        .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+                }
+                continue;
+            }
+            let mut trial_picks = picks.to_vec();
+            for &(idx, new_pick) in &edits {
+                trial_picks[idx] = new_pick;
+            }
+            let kl = score_current(&mut cur_runner, &trial_picks, &payload_cache)?;
+            if kl + 1e-6 < current_kl {
+                for (idx, new_pick) in edits {
+                    picks[idx] = new_pick;
+                }
+                total = new_total;
+                current_kl = kl;
+                accepted += 1;
+                improved = true;
+                eprintln!(
+                    "allocate: refine step {} accepted {:?}: joint KL {:.6} -> {:.6}, bytes={total}",
+                    step + 1,
+                    mv,
+                    initial_kl,
+                    current_kl
+                );
+                break;
+            }
+            for (members, displaced) in undo.into_iter().rev() {
+                cur_runner = crate::probe_kl::restore(cur_runner, &members, displaced)
+                    .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+    eprintln!(
+        "allocate: Stage-2 refinement finished ({accepted} swap(s)): joint KL {initial_kl:.6} -> {current_kl:.6}"
+    );
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_dominated_keeps_strict_pareto_frontier() {
+        let mut opts: Vec<(String, u64, f64)> = vec![
+            ("tq-64".to_string(), 100, 0.50),
+            ("k2".to_string(), 120, 0.60), // dominated by tq-64 (bigger & worse)
+            ("tc2-64".to_string(), 120, 0.20), // keeps
+            ("k3".to_string(), 150, 0.25), // dominated by tc2-64
+            ("tc3-64".to_string(), 160, 0.08), // keeps
+            ("k4".to_string(), 200, 0.08), // dominated (same cost, more bytes)
+            ("q8".to_string(), 320, 0.01), // keeps
+        ];
+        opts.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
+        prune_dominated(&mut opts);
+        let names: Vec<&str> = opts.iter().map(|o| o.0.as_str()).collect();
+        assert_eq!(names, vec!["tq-64", "tc2-64", "tc3-64", "q8"]);
+    }
+
+    #[test]
+    fn propose_refinement_moves_respects_budget_and_ranks_by_gain() {
+        let entries = vec![
+            Entry {
+                name: "a".into(),
+                members: vec!["a".into()],
+                options: vec![
+                    ("tc2-64".into(), 100, 0.40),
+                    ("tc3-64".into(), 150, 0.05), // big gain (+50B -> -0.35 KL)
+                ],
+            },
+            Entry {
+                name: "b".into(),
+                members: vec!["b".into()],
+                options: vec![
+                    ("tc2-64".into(), 100, 0.12),
+                    ("tc3-64".into(), 150, 0.10), // tiny loss if downgraded (-50B -> +0.02 KL)
+                ],
+            },
+        ];
+        let picks = [0u8, 1u8];
+        let moves = propose_refinement_moves(&entries, &picks, 250, 250, 4);
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].0, SwapMove::Pair { up: 0, down: 1 });
+        assert_eq!(moves[0].1, 250);
+        assert!((moves[0].2 - 0.33).abs() < 1e-9);
+    }
 }

@@ -3438,4 +3438,56 @@ mod tests {
         assert!(stats.spec_rounds > 0);
         assert!(stats.spec_drafted > 0);
     }
+
+    #[test]
+    fn inkling_loop_calibration_captures_all_passes_for_q_k_v() {
+        let inst = load_tiny_instance(64);
+        let loop_start = inst.config.loop_layer_start;
+        let loop_end = inst.config.loop_layer_end;
+        let passes = inst.config.loop_passes_max.max(2);
+        assert!(loop_end > loop_start, "tiny inkling must have loop layers");
+
+        let mut names = Vec::new();
+        for layer in &inst.layers {
+            for w in [
+                layer.wq.as_ref(),
+                layer.wk.as_ref(),
+                layer.wv.as_ref(),
+                layer.wo.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                names.push(w.name().to_string());
+            }
+        }
+        let mut model = InklingModel::new(inst, passes).expect("inkling model");
+        let prompt = [3i32, 7, 11, 5, 2, 9, 4, 8];
+        let session = crate::taps::begin_with_moments(&names, 16);
+        model.prefill(&prompt).expect("prefill");
+        let captured = session.finish();
+
+        let pre_wq = &model.instance.layers[0].wq.as_ref().unwrap().name();
+        let pre_m = captured.moments(pre_wq).expect("pre-loop wq moment");
+        assert_eq!(pre_m.rows, prompt.len() as u64, "pre-loop runs once");
+
+        let loop_layer = &model.instance.layers[loop_start];
+        let want_loop_rows = (prompt.len() * passes) as u64;
+        for w in [
+            loop_layer.wq.as_ref().unwrap(),
+            loop_layer.wk.as_ref().unwrap(),
+            loop_layer.wv.as_ref().unwrap(),
+            loop_layer.wo.as_ref().unwrap(),
+        ] {
+            let m = captured
+                .moments(w.name())
+                .unwrap_or_else(|| panic!("loop layer {} lost its Hessian", w.name()));
+            assert_eq!(
+                m.rows,
+                want_loop_rows,
+                "loop layer {} must accumulate all {passes} passes",
+                w.name()
+            );
+        }
+    }
 }

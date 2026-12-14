@@ -917,6 +917,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
 // Tensor reading
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug)]
 pub(crate) struct TensorInfo {
     pub(crate) dtype: DType,
     pub(crate) shape: Vec<usize>,

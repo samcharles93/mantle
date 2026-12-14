@@ -384,15 +384,39 @@ impl SecondMoment {
         }
     }
 
+    /// Removes previously pushed rows `[n * cols]` from the running sum.
+    /// Used when an aliased tensor diverges from its owner after sharing
+    /// earlier rows, so the split keeps the exact shared prefix.
+    pub fn unpush_batch(&mut self, rows: &[f32]) {
+        if rows.is_empty() || self.cols == 0 {
+            return;
+        }
+        debug_assert!(rows.len().is_multiple_of(self.cols));
+        self.flush();
+        let n = rows.len() / self.cols;
+        self.rows = self.rows.saturating_sub(n as u64);
+        self.fold_rows(rows, -1.0);
+    }
+
     /// Folds the pending rows in: `sum[i][j] += sum_r x_r[i] x_r[j]`, with the
     /// rows transposed so every product runs over contiguous memory.
     fn flush(&mut self) {
-        let (cols, n) = (self.cols, self.pending.len() / self.cols.max(1));
+        if self.pending.is_empty() || self.cols == 0 {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending);
+        self.fold_rows(&pending, 1.0);
+        self.pending = pending;
+        self.pending.clear();
+    }
+
+    fn fold_rows(&mut self, rows: &[f32], sign: f64) {
+        let (cols, n) = (self.cols, rows.len() / self.cols.max(1));
         if n == 0 {
             return;
         }
         let mut t = vec![0f64; cols * n];
-        for (r, row) in self.pending.chunks_exact(cols).enumerate() {
+        for (r, row) in rows.chunks_exact(cols).enumerate() {
             for (c, &v) in row.iter().enumerate() {
                 t[c * n + r] = f64::from(v);
             }
@@ -411,18 +435,17 @@ impl SecondMoment {
                         &t[(j + 2) * n..(j + 3) * n],
                         &t[(j + 3) * n..(j + 4) * n],
                     );
-                    row[j] += d[0];
-                    row[j + 1] += d[1];
-                    row[j + 2] += d[2];
-                    row[j + 3] += d[3];
+                    row[j] += sign * d[0];
+                    row[j + 1] += sign * d[1];
+                    row[j + 2] += sign * d[2];
+                    row[j + 3] += sign * d[3];
                     j += 4;
                 }
                 while j <= i {
-                    row[j] += dot(ti, &t[j * n..(j + 1) * n]);
+                    row[j] += sign * dot(ti, &t[j * n..(j + 1) * n]);
                     j += 1;
                 }
             });
-        self.pending.clear();
     }
 
     /// `sum x x^T / rows`, full and symmetric, as f32. Dividing by the row

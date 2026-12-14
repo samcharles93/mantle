@@ -186,8 +186,25 @@ impl Recorder {
             MomentSlot::Broken => {}
             MomentSlot::Alias(r) => {
                 let r = *r;
-                if !matches!(&slots[r], MomentSlot::Own(m) if m.last_row() == x) {
-                    slots[index] = MomentSlot::Broken;
+                let diverged = match &slots[r] {
+                    MomentSlot::Own(m) => {
+                        if m.last_row() == x {
+                            None
+                        } else {
+                            let mut split = m.clone();
+                            let prev = m.last_row().to_vec();
+                            split.unpush_batch(&prev);
+                            split.push(x);
+                            Some(split)
+                        }
+                    }
+                    _ => {
+                        slots[index] = MomentSlot::Broken;
+                        None
+                    }
+                };
+                if let Some(split) = diverged {
+                    slots[index] = MomentSlot::Own(split);
                 }
             }
             MomentSlot::Unseen => {
@@ -267,7 +284,22 @@ impl Recorder {
             MomentSlot::Alias(r) => {
                 let r = *r;
                 if !(same_as_last_batch && self.last_batch_owner == Some(r)) {
-                    slots[index] = MomentSlot::Broken;
+                    let split = if self.last_batch_owner == Some(r)
+                        && let MomentSlot::Own(m) = &slots[r]
+                    {
+                        let mut cloned = m.clone();
+                        cloned.unpush_batch(&self.last_batch_buf);
+                        for row in batch.chunks_exact(cols) {
+                            cloned.push(row);
+                        }
+                        Some(cloned)
+                    } else {
+                        None
+                    };
+                    slots[index] = match split {
+                        Some(m) => MomentSlot::Own(m),
+                        None => MomentSlot::Broken,
+                    };
                 }
             }
             MomentSlot::Unseen => {
@@ -616,34 +648,44 @@ mod tests {
     }
 
     /// Tensors fed the same rows share one moment; a tensor that later sees a
-    /// different row loses it rather than reporting another input's.
+    /// different row splits cleanly from its alias and preserves its exact
+    /// second moment (as happens on Inkling's looped K/V projections).
     #[test]
-    fn shared_inputs_share_a_moment_and_a_divergent_one_is_dropped() {
+    fn shared_inputs_share_a_moment_and_a_divergent_one_splits_cleanly() {
         let names: Vec<String> = ["q", "k", "o", "drift"]
             .iter()
             .map(|s| s.to_string())
             .collect();
         let session = begin_with_moments(&names, 8);
+        let mut expected_drift = SecondMoment::new(2);
         for t in 0..10 {
             let x = [t as f32, 1.0];
+            let dx = if t < 5 { x } else { [9.0, 9.0] };
+            expected_drift.push(&dx);
             record("q", &x);
             record("k", &x);
-            record("drift", &if t < 5 { x } else { [9.0, 9.0] });
+            record("drift", &dx);
             record("o", &[2.0 * t as f32, -1.0]);
         }
         let captured = session.finish();
-        let (q, k, o) = (
+        let (q, k, o, drift) = (
             captured.moments("q").expect("q"),
             captured.moments("k").expect("k"),
             captured.moments("o").expect("o"),
+            captured.moments("drift").expect("drift recovered"),
         );
         assert!(Arc::ptr_eq(q, k), "q and k read one input");
         assert!(!Arc::ptr_eq(q, o), "o reads another");
-        assert!(
-            captured.moments("drift").is_none(),
-            "a diverged alias has no moment"
-        );
+        assert!(!Arc::ptr_eq(q, drift), "drift split into its own moment");
         assert_eq!(q.rows, 10);
+        assert_eq!(drift.rows, 10);
+        let want = expected_drift.mean();
+        for (got, want) in drift.h.iter().zip(&want) {
+            assert!(
+                (got - want).abs() < 1e-4,
+                "drift H mismatch: {got} vs {want}"
+            );
+        }
     }
 
     #[test]

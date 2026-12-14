@@ -26,7 +26,7 @@
 //! run thousands of passes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use mantle_engine::loader::weight_from_mat;
@@ -38,30 +38,29 @@ use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use crate::compare::{
-    PositionLogProbs, load_options, load_runner, score_candidate, score_reference,
+    PositionLogProbs, load_options, load_runner, score_candidate_windows, score_reference_windows,
 };
 use crate::importance::{Calibration, normalised};
-use crate::probe::{ProbeArgs, quantizable_targets};
+use crate::probe::{ProbeArgs, load_token_windows, quantizable_targets};
 use crate::quantize::{QuantMethod, TensorInfo, quantize_tensor, read_tensor_f32};
-use crate::text::encode;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// Runs the KL-scored probe and writes its table to `out`.
 pub(crate) fn run(
     model_path: &Path,
-    text_file: &Path,
+    text_files: &[PathBuf],
     methods: &[QuantMethod],
     args: &ProbeArgs,
     out: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    run_inner(model_path, text_file, methods, args, out)
+    run_inner(model_path, text_files, methods, args, out)
         .map_err(|err| -> Box<dyn std::error::Error> { err })
 }
 
 fn run_inner(
     model_path: &Path,
-    text_file: &Path,
+    text_files: &[PathBuf],
     methods: &[QuantMethod],
     args: &ProbeArgs,
     out: &Path,
@@ -88,12 +87,8 @@ fn run_inner(
     };
 
     let (runner, tokenizer) = load_runner(model_path, args.tokens + 1).map_err(to_send)?;
-    let text = std::fs::read_to_string(text_file)?;
-    let tokens = encode(&tokenizer, &text)?;
-    if tokens.len() < 2 {
-        return Err("probe: the text file has fewer than two tokens".into());
-    }
-    let window = &tokens[..tokens.len().min(args.tokens + 1)];
+    let windows = load_token_windows(text_files, &tokenizer, args.tokens)?;
+    let total_positions: usize = windows.iter().map(|w| w.len().saturating_sub(1)).sum();
 
     let file = File::open(model_path)?;
     let index_section = file
@@ -149,12 +144,12 @@ fn run_inner(
         let cuda = mantle_cuda::Cuda::new().map_err(|e| format!("probe: cuda init: {e}"))?;
         let mut device = mantle_cuda::DeviceModel::load_from_file(cuda, mapped, label, dev_opts)
             .map_err(|e| format!("probe: cuda reference load: {e}"))?;
-        score_reference(&mut device, window)?
+        score_reference_windows(&mut device, &windows)?
     } else {
-        score_reference(&mut runner, window)?
+        score_reference_windows(&mut runner, &windows)?
     };
     #[cfg(not(feature = "cuda"))]
-    let reference = score_reference(&mut runner, window)?;
+    let reference = score_reference_windows(&mut runner, &windows)?;
 
     let total = groups.len() * methods.len();
     let started = Instant::now();
@@ -235,17 +230,17 @@ fn run_inner(
                 let mut device =
                     mantle_cuda::DeviceModel::from_instance(cuda, dev_instance, dev_opts)
                         .map_err(|e| format!("probe: cuda candidate load: {e}"))?;
-                score_candidate(&mut device, window, &reference)?.0
+                score_candidate_windows(&mut device, &windows, &reference)?.0
             } else {
                 let (mut swapped, displaced) = swap_in(runner, members, payloads, method)?;
-                let scored = score_candidate(&mut swapped, window, &reference);
+                let scored = score_candidate_windows(&mut swapped, &windows, &reference);
                 runner = restore(swapped, members, displaced)?;
                 scored?.0
             };
             #[cfg(not(feature = "cuda"))]
             let stats = {
                 let (mut swapped, displaced) = swap_in(runner, members, payloads, method)?;
-                let scored = score_candidate(&mut swapped, window, &reference);
+                let scored = score_candidate_windows(&mut swapped, &windows, &reference);
                 runner = restore(swapped, members, displaced)?;
                 scored?.0
             };
@@ -284,12 +279,14 @@ fn run_inner(
         let cuda = mantle_cuda::Cuda::new().map_err(|e| format!("probe: cuda init: {e}"))?;
         let mut device = mantle_cuda::DeviceModel::load_from_file(cuda, mapped, label, dev_opts)
             .map_err(|e| format!("probe: cuda baseline load: {e}"))?;
-        score_candidate(&mut device, window, &reference)?.0.mean_kl
+        score_candidate_windows(&mut device, &windows, &reference)?
+            .0
+            .mean_kl
     } else {
-        untouched_kl(&mut runner, window, &reference)?
+        untouched_kl(&mut runner, &windows, &reference)?
     };
     #[cfg(not(feature = "cuda"))]
-    let baseline = untouched_kl(&mut runner, window, &reference)?;
+    let baseline = untouched_kl(&mut runner, &windows, &reference)?;
     if baseline != 0.0 {
         return Err(format!(
             "probe: the untouched model scored KL {baseline} after the candidates; a swap was not undone or the forward is not deterministic"
@@ -300,7 +297,7 @@ fn run_inner(
     let method_names: Vec<&str> = methods.iter().map(|m| m.name.as_str()).collect();
     let table = json!({
         "model": model_path.display().to_string(),
-        "tokens": window.len() - 1,
+        "tokens": total_positions,
         "methods": method_names,
         "score": "kl",
         "metric": "kl is the mean per-position KL(unquantised || candidate) with only this row's tensors quantised; top1 is argmax agreement",
@@ -315,7 +312,7 @@ fn run_inner(
         "probe: {} groups x {} methods over {} positions in {:.0} s, {} tensors not reachable",
         groups.len(),
         methods.len(),
-        window.len() - 1,
+        total_positions,
         started.elapsed().as_secs_f64(),
         unreachable.len()
     );
@@ -341,7 +338,7 @@ fn group_key(name: &str, per_expert: bool) -> String {
 /// it into every slot with that name (a tied head shares the embedding's), and
 /// loads a runner over the result, so scratch sized from the weights is
 /// rebuilt as a load builds it. Returns the displaced weights per member.
-fn swap_in(
+pub(crate) fn swap_in(
     runner: Runner,
     members: &[(String, TensorInfo)],
     payloads: Vec<Vec<u8>>,
@@ -368,7 +365,7 @@ fn swap_in(
 }
 
 /// Puts the displaced weights back and loads a runner over the original model.
-fn restore(
+pub(crate) fn restore(
     runner: Runner,
     members: &[(String, TensorInfo)],
     displaced: Vec<Vec<Weight>>,
@@ -388,10 +385,12 @@ fn restore(
 
 fn untouched_kl(
     runner: &mut Runner,
-    window: &[i32],
+    windows: &[Vec<i32>],
     reference: &[PositionLogProbs],
 ) -> Result<f64, Error> {
-    Ok(score_candidate(runner, window, reference)?.0.mean_kl)
+    Ok(score_candidate_windows(runner, windows, reference)?
+        .0
+        .mean_kl)
 }
 
 fn to_send(err: Box<dyn std::error::Error>) -> Error {

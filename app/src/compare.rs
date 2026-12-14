@@ -359,21 +359,90 @@ fn forward_positions(
     Ok(())
 }
 
+/// Runs the reference over multiple independent token windows (resetting state
+/// between windows), returning one concatenated position log-prob slice.
+pub(crate) fn score_reference_windows(
+    model: &mut dyn GenModel,
+    windows: &[Vec<i32>],
+) -> Result<Vec<PositionLogProbs>, String> {
+    let total: usize = windows.iter().map(|w| w.len().saturating_sub(1)).sum();
+    let mut out = Vec::with_capacity(total);
+    for tokens in windows {
+        if tokens.len() < 2 {
+            continue;
+        }
+        model.reset();
+        forward_positions(model, &tokens[..tokens.len() - 1], |_i, logits| {
+            let mut log_probs = vec![0.0f32; logits.len()];
+            let argmax = log_softmax_into(&mut log_probs, logits);
+            out.push(PositionLogProbs { log_probs, argmax });
+            Ok(())
+        })?;
+    }
+    Ok(out)
+}
+
 /// Runs the reference over the text, keeping each position's
 /// log-probabilities and argmax.
 pub(crate) fn score_reference(
     model: &mut dyn GenModel,
     tokens: &[i32],
 ) -> Result<Vec<PositionLogProbs>, String> {
-    model.reset();
-    let mut out = Vec::with_capacity(tokens.len() - 1);
-    forward_positions(model, &tokens[..tokens.len() - 1], |_i, logits| {
-        let mut log_probs = vec![0.0f32; logits.len()];
-        let argmax = log_softmax_into(&mut log_probs, logits);
-        out.push(PositionLogProbs { log_probs, argmax });
-        Ok(())
-    })?;
-    Ok(out)
+    score_reference_windows(model, &[tokens.to_vec()])
+}
+
+/// Scores the candidate against the reference across multiple independent token
+/// windows (resetting state between windows).
+pub(crate) fn score_candidate_windows(
+    model: &mut dyn GenModel,
+    windows: &[Vec<i32>],
+    reference: &[PositionLogProbs],
+) -> Result<(CompareStats, Vec<PositionRow>), String> {
+    let mut rows = Vec::with_capacity(reference.len());
+    let mut agree = 0usize;
+    let mut ref_nll = 0.0f64;
+    let mut model_nll = 0.0f64;
+    let mut global_pos = 0usize;
+    for tokens in windows {
+        if tokens.len() < 2 {
+            continue;
+        }
+        model.reset();
+        let base = global_pos;
+        forward_positions(model, &tokens[..tokens.len() - 1], |i, logits| {
+            let ref_row = &reference[base + i];
+            if logits.len() != ref_row.log_probs.len() {
+                return Err(format!(
+                    "vocab size {} differs from reference {}",
+                    logits.len(),
+                    ref_row.log_probs.len()
+                ));
+            }
+            let mut log_probs = vec![0.0f32; logits.len()];
+            let argmax = log_softmax_into(&mut log_probs, logits);
+            let agree_here = argmax == ref_row.argmax;
+            if agree_here {
+                agree += 1;
+            }
+            let next = tokens[i + 1] as usize;
+            let ref_here = -f64::from(ref_row.log_probs[next]);
+            let model_here = -f64::from(log_probs[next]);
+            ref_nll += ref_here;
+            model_nll += model_here;
+            rows.push(PositionRow {
+                position: base + i,
+                token: tokens[i + 1],
+                ref_nll: ref_here,
+                model_nll: model_here,
+                kl: kl_divergence(&ref_row.log_probs, &log_probs),
+                agree: agree_here,
+            });
+            Ok(())
+        })?;
+        global_pos += tokens.len() - 1;
+    }
+    let kls: Vec<f64> = rows.iter().map(|row| row.kl).collect();
+    Ok((summarize_compare(&kls, agree, ref_nll, model_nll), rows))
 }
 
 /// Scores the candidate against the reference at every position.
@@ -382,42 +451,7 @@ pub(crate) fn score_candidate(
     tokens: &[i32],
     reference: &[PositionLogProbs],
 ) -> Result<(CompareStats, Vec<PositionRow>), String> {
-    model.reset();
-    let mut rows = Vec::with_capacity(reference.len());
-    let mut agree = 0usize;
-    let mut ref_nll = 0.0f64;
-    let mut model_nll = 0.0f64;
-    forward_positions(model, &tokens[..tokens.len() - 1], |i, logits| {
-        if logits.len() != reference[i].log_probs.len() {
-            return Err(format!(
-                "vocab size {} differs from reference {}",
-                logits.len(),
-                reference[i].log_probs.len()
-            ));
-        }
-        let mut log_probs = vec![0.0f32; logits.len()];
-        let argmax = log_softmax_into(&mut log_probs, logits);
-        let agree_here = argmax == reference[i].argmax;
-        if agree_here {
-            agree += 1;
-        }
-        let next = tokens[i + 1] as usize;
-        let ref_here = -f64::from(reference[i].log_probs[next]);
-        let model_here = -f64::from(log_probs[next]);
-        ref_nll += ref_here;
-        model_nll += model_here;
-        rows.push(PositionRow {
-            position: i,
-            token: tokens[i + 1],
-            ref_nll: ref_here,
-            model_nll: model_here,
-            kl: kl_divergence(&reference[i].log_probs, &log_probs),
-            agree: agree_here,
-        });
-        Ok(())
-    })?;
-    let kls: Vec<f64> = rows.iter().map(|row| row.kl).collect();
-    Ok((summarize_compare(&kls, agree, ref_nll, model_nll), rows))
+    score_candidate_windows(model, &[tokens.to_vec()], reference)
 }
 
 /// Writes one JSON object per position, in input order.

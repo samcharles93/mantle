@@ -60,9 +60,9 @@ pub struct ProbeArgs {
     #[arg(index = 2, value_name = "TEXT_FILE")]
     pub text_file_pos: Option<PathBuf>,
 
-    /// Sample text file
-    #[arg(long = "text-file")]
-    pub text_file: Option<PathBuf>,
+    /// Sample text file (repeatable or comma-separated for multi-domain calibration mixes)
+    #[arg(long = "text-file", value_delimiter = ',')]
+    pub text_file: Vec<PathBuf>,
 
     /// Candidate methods, comma separated (`k4,gq4-128,q8`)
     #[arg(long = "methods", default_value = "k2,k3,k4,k6,q8")]
@@ -174,7 +174,11 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         .flatten(),
     );
     let model_path = free.require(args.model.take(), "MODEL", "--model")?;
-    let text_file = free.require(args.text_file.take(), "TEXT_FILE", "--text-file")?;
+    let text_files = if args.text_file.is_empty() {
+        vec![free.require(None, "TEXT_FILE", "--text-file")?]
+    } else {
+        std::mem::take(&mut args.text_file)
+    };
     let out = free.require(args.out.take(), "OUT", "--out")?;
     free.finish()?;
     if args.rows == 0 || args.tokens == 0 {
@@ -193,7 +197,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
     let method_names: Vec<String> = methods.iter().map(|m| m.name.clone()).collect();
     if args.score == "kl" {
-        return crate::probe_kl::run(&model_path, &text_file, &methods, &args, &out);
+        return crate::probe_kl::run(&model_path, &text_files, &methods, &args, &out);
     }
     if args.backend != "cpu" {
         return Err(
@@ -223,12 +227,8 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         },
         &load_opts,
     )?;
-    let text = std::fs::read_to_string(&text_file)?;
-    let tokens = encode(&prepared.tokenizer, &text)?;
-    if tokens.len() < 2 {
-        return Err("probe: the text file has fewer than two tokens".into());
-    }
-    let window = &tokens[..tokens.len().min(args.tokens + 1)];
+    let windows = load_token_windows(&text_files, &prepared.tokenizer, args.tokens)
+        .map_err(|err| -> Box<dyn std::error::Error> { err })?;
 
     // Shape and dtype come from the tensor index, so the model is not loaded
     // twice.
@@ -252,21 +252,24 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "cuda")]
         Engine::Cuda(_) => return Err("probe: requires the CPU backend".into()),
     };
-    model.reset();
     let session = if args.calibration_out.is_some() {
         taps::begin_with_moments(&wanted, args.rows)
     } else {
         taps::begin(&wanted, args.rows)
     };
-    let prompt = &window[..window.len() - 1];
-    let ran = prompt.len();
-    if args.chunk > 0 {
-        for chunk in prompt.chunks(args.chunk) {
+    let mut ran = 0usize;
+    for window in &windows {
+        let prompt = &window[..window.len() - 1];
+        ran += prompt.len();
+        if args.chunk > 0 {
+            for chunk in prompt.chunks(args.chunk) {
+                model.reset();
+                model.prefill(chunk)?;
+            }
+        } else {
             model.reset();
-            model.prefill(chunk)?;
+            model.prefill(prompt)?;
         }
-    } else {
-        model.prefill(prompt)?;
     }
     let captured = session.finish();
     if captured.is_empty() {
@@ -546,6 +549,39 @@ fn score(
         off_route: tensor.off_route,
         importance,
     })
+}
+
+/// Tokenises one or more calibration text files with equal per-file token
+/// quotas (`sum <= total_tokens`), returning one independent window per file
+/// (each with `quota + 1` tokens so the final token acts as the target for
+/// KL scoring).
+pub(crate) fn load_token_windows(
+    files: &[PathBuf],
+    tokenizer: &mantle_tokenizer::Tokenizer,
+    total_tokens: usize,
+) -> Result<Vec<Vec<i32>>, Box<dyn std::error::Error + Send + Sync>> {
+    if files.is_empty() {
+        return Err("probe: at least one text file is required".into());
+    }
+    let n = files.len();
+    let base = total_tokens / n;
+    let rem = total_tokens % n;
+    let mut windows = Vec::with_capacity(n);
+    for (idx, path) in files.iter().enumerate() {
+        let quota = (base + usize::from(idx < rem)).max(1);
+        let text = std::fs::read_to_string(path)?;
+        let tokens = encode(tokenizer, &text)
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
+        if tokens.len() < 2 {
+            return Err(format!(
+                "probe: text file {} has fewer than two tokens",
+                path.display()
+            )
+            .into());
+        }
+        windows.push(tokens[..tokens.len().min(quota + 1)].to_vec());
+    }
+    Ok(windows)
 }
 
 /// The 2-D float tensors `quantize` can act on, sorted by name, narrowed to
