@@ -351,6 +351,48 @@ struct CpuCheckpoint {
     ring_kv: Vec<(usize, AttnCache)>,
 }
 
+/// Copy a snapshot's recurrent and ring-KV state back into `layers` and
+/// return the position it was taken at.
+fn restore_layers(layers: &mut [Layer], ckpt: &CpuCheckpoint) -> usize {
+    let pos = ckpt.pos;
+
+    for (i, state) in &ckpt.short_conv {
+        if let Some(conv) = &mut layers[*i].short_conv {
+            conv.state.copy_from_slice(state);
+        }
+    }
+    for (i, conv_state, rec_state) in &ckpt.delta_net {
+        if let Some(delta) = &mut layers[*i].delta_net {
+            delta.conv_state.copy_from_slice(conv_state);
+            delta.recurrent_state.copy_from_slice(rec_state);
+        }
+    }
+    for (i, conv_state, ssm_state) in &ckpt.mamba {
+        if let Some(m) = &mut layers[*i].mamba {
+            m.conv_state.copy_from_slice(conv_state);
+            m.ssm_state.copy_from_slice(ssm_state);
+        }
+    }
+    for (i, history, conv_state) in &ckpt.ngram_embed {
+        if let Some(ngram) = &mut layers[*i].ngram_embed {
+            ngram.history.copy_from_slice(history);
+            ngram.conv_state.copy_from_slice(conv_state);
+        }
+    }
+    for (i, tail) in &ckpt.qsa_tail {
+        if let Some(indexer) = &mut layers[*i].qsa_indexer {
+            indexer.tail.copy_from_slice(tail);
+            let complete = pos / indexer.compress_ratio;
+            indexer.blocks.truncate(complete * indexer.head_dim);
+            indexer.selection.clear();
+        }
+    }
+    for (i, cache) in &ckpt.ring_kv {
+        layers[*i].attn_cache = cache.clone();
+    }
+    pos
+}
+
 /// A loaded dense decoder plus its reusable per-token state.
 pub struct Model {
     pub(crate) instance: Instance,
@@ -370,6 +412,18 @@ pub struct Model {
     pub(crate) lm_head_runs: u64,
     /// Opt-in hidden-tap capture for the current forward.
     pub(crate) hidden_taps: HiddenTaps,
+    /// The last [`Self::forward_block`], held until [`Self::commit_block`]
+    /// says how much of it to keep.
+    pending_block: Option<PendingBlock>,
+}
+
+/// What [`Model::commit_block`] needs to keep a prefix of a verify block.
+struct PendingBlock {
+    start: usize,
+    tokens: Vec<i32>,
+    /// Recurrent and ring-KV state before the block, taken only when moving
+    /// the position back would leave that state wrong.
+    before: Option<CpuCheckpoint>,
 }
 
 impl Model {
@@ -406,6 +460,7 @@ impl Model {
             prefill_fallbacks: 0,
             lm_head_runs: 0,
             hidden_taps: HiddenTaps::default(),
+            pending_block: None,
         })
     }
 
@@ -484,6 +539,7 @@ impl Model {
     pub fn reset(&mut self) {
         self.pos = 0;
         self.checkpoints.clear();
+        self.pending_block = None;
         for layer in &mut self.instance.layers {
             if let Some(conv) = &mut layer.short_conv {
                 conv.state.fill(0.0);
@@ -535,6 +591,17 @@ impl Model {
 
     /// Snapshot mutable recurrent and ring-KV state at the current position.
     pub fn checkpoint(&mut self) {
+        let ckpt = self.snapshot();
+        let pos = ckpt.pos;
+        self.checkpoints.retain(|c| c.pos < pos);
+        self.checkpoints.push(ckpt);
+        while self.checkpoints.len() > MAX_CPU_CHECKPOINTS {
+            self.checkpoints.remove(0);
+        }
+    }
+
+    /// Copy the recurrent and ring-KV state at the current position.
+    fn snapshot(&self) -> CpuCheckpoint {
         let mut short_conv = Vec::new();
         let mut delta_net = Vec::new();
         let mut mamba = Vec::new();
@@ -563,60 +630,19 @@ impl Model {
             }
         }
 
-        let pos = self.pos;
-        self.checkpoints.retain(|c| c.pos < pos);
-        self.checkpoints.push(CpuCheckpoint {
-            pos,
+        CpuCheckpoint {
+            pos: self.pos,
             short_conv,
             delta_net,
             mamba,
             ngram_embed,
             qsa_tail,
             ring_kv,
-        });
-        while self.checkpoints.len() > MAX_CPU_CHECKPOINTS {
-            self.checkpoints.remove(0);
         }
     }
 
     fn restore_checkpoint(&mut self, idx: usize) -> usize {
-        let ckpt = &self.checkpoints[idx];
-        let pos = ckpt.pos;
-        let layers = &mut self.instance.layers;
-        for (i, state) in &ckpt.short_conv {
-            if let Some(conv) = &mut layers[*i].short_conv {
-                conv.state.copy_from_slice(state);
-            }
-        }
-        for (i, conv_state, rec_state) in &ckpt.delta_net {
-            if let Some(delta) = &mut layers[*i].delta_net {
-                delta.conv_state.copy_from_slice(conv_state);
-                delta.recurrent_state.copy_from_slice(rec_state);
-            }
-        }
-        for (i, conv_state, ssm_state) in &ckpt.mamba {
-            if let Some(m) = &mut layers[*i].mamba {
-                m.conv_state.copy_from_slice(conv_state);
-                m.ssm_state.copy_from_slice(ssm_state);
-            }
-        }
-        for (i, history, conv_state) in &ckpt.ngram_embed {
-            if let Some(ngram) = &mut layers[*i].ngram_embed {
-                ngram.history.copy_from_slice(history);
-                ngram.conv_state.copy_from_slice(conv_state);
-            }
-        }
-        for (i, tail) in &ckpt.qsa_tail {
-            if let Some(indexer) = &mut layers[*i].qsa_indexer {
-                indexer.tail.copy_from_slice(tail);
-                let complete = pos / indexer.compress_ratio;
-                indexer.blocks.truncate(complete * indexer.head_dim);
-                indexer.selection.clear();
-            }
-        }
-        for (i, cache) in &ckpt.ring_kv {
-            layers[*i].attn_cache = cache.clone();
-        }
+        let pos = restore_layers(&mut self.instance.layers, &self.checkpoints[idx]);
         self.pos = pos;
         self.checkpoints.truncate(idx + 1);
         pos
@@ -652,6 +678,70 @@ impl Model {
             return true;
         }
         false
+    }
+
+    /// Run `tokens` from the current position and return every position's
+    /// logits, keeping what [`Self::commit_block`] needs to keep any prefix.
+    /// `None` when the block does not fit in the context.
+    pub fn forward_block(&mut self, tokens: &[i32]) -> Option<Result<Vec<Vec<f32>>, ForwardError>> {
+        if tokens.is_empty() || tokens.len() > self.max_context().saturating_sub(self.pos) {
+            return None;
+        }
+        self.pending_block = None;
+        // Moving the position back undoes KV writes, because later stores
+        // overwrite them. It cannot undo a recurrent update or a ring row
+        // overwritten inside the window, so those are copied first.
+        let before = self.needs_checkpoint().then(|| self.snapshot());
+        let start = self.pos;
+        let rows = match self.forward_tokens(tokens) {
+            Ok(rows) => rows,
+            Err(err) => return Some(Err(err)),
+        };
+        self.pending_block = Some(PendingBlock {
+            start,
+            tokens: tokens.to_vec(),
+            before,
+        });
+        Some(Ok(rows))
+    }
+
+    /// Keep the first `keep` tokens of the last [`Self::forward_block`], so
+    /// the next token runs at the block start plus `keep`.
+    ///
+    /// With recurrent or ring state the snapshot is restored and the kept
+    /// tokens run again, since the state after a prefix was never stored.
+    pub fn commit_block(&mut self, keep: usize) -> Result<(), ForwardError> {
+        let block = self
+            .pending_block
+            .take()
+            .ok_or_else(|| ForwardError::Unsupported {
+                tensor: "verify block".to_string(),
+                message: "commit without a pending block".to_string(),
+            })?;
+        if keep > block.tokens.len() || self.pos != block.start + block.tokens.len() {
+            return Err(ForwardError::Unsupported {
+                tensor: "verify block".to_string(),
+                message: format!(
+                    "keep {keep} of a {}-token block at {}, model now at {}",
+                    block.tokens.len(),
+                    block.start,
+                    self.pos
+                ),
+            });
+        }
+        if keep == block.tokens.len() {
+            return Ok(());
+        }
+        match &block.before {
+            None => self.pos = block.start + keep,
+            Some(before) => {
+                self.pos = restore_layers(&mut self.instance.layers, before);
+                if keep > 0 {
+                    self.prefill(&block.tokens[..keep])?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Run one autoregressive step and return the logits.
@@ -1403,6 +1493,14 @@ impl crate::generate::Model for Model {
 
     fn rewind(&mut self, pos: usize) -> bool {
         Model::rewind(self, pos)
+    }
+
+    fn forward_block(&mut self, ids: &[i32]) -> Option<Result<Vec<Vec<f32>>, String>> {
+        Model::forward_block(self, ids).map(|res| res.map_err(|err| err.to_string()))
+    }
+
+    fn commit_block(&mut self, keep: usize) -> Result<(), String> {
+        Model::commit_block(self, keep).map_err(|err| err.to_string())
     }
 
     fn needs_checkpoint(&self) -> bool {

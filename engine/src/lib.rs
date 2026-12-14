@@ -15,6 +15,7 @@ pub mod generate;
 pub mod inkling;
 pub mod kv;
 pub mod loader;
+pub mod lookup;
 pub mod model;
 pub mod multimodal;
 pub mod prefill;

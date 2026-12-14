@@ -167,6 +167,20 @@ impl Model for Runner {
         }
     }
 
+    fn forward_block(&mut self, ids: &[i32]) -> Option<Result<Vec<Vec<f32>>, String>> {
+        match self {
+            Self::Dense(model) => Model::forward_block(model.as_mut(), ids),
+            Self::Inkling(_) => None,
+        }
+    }
+
+    fn commit_block(&mut self, keep: usize) -> Result<(), String> {
+        match self {
+            Self::Dense(model) => Model::commit_block(model.as_mut(), keep),
+            Self::Inkling(_) => Err("inkling2_loop does not run verify blocks".to_string()),
+        }
+    }
+
     fn speculative_draft(&mut self) -> Option<&mut dyn SpeculativeDraft> {
         match self {
             Self::Dense(model) => model.speculative_draft(),

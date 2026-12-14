@@ -407,6 +407,11 @@ struct RunArgs {
     #[arg(long = "mtp-steps", env = "MANTLE_MTP_STEPS", help_heading = ADVANCED)]
     mtp_steps: Option<usize>,
 
+    /// Draft up to N tokens per step by copying from earlier in the context.
+    /// Faster when the reply repeats it, as code edits do. 0 turns it off
+    #[arg(long = "lookup", default_value_t = 0, help_heading = ADVANCED)]
+    lookup: usize,
+
     /// Integrity check on load: `auto` (fast metadata check), `fast`, `full` (all weights), or `off`
     #[arg(
         long = "verify",
@@ -1000,6 +1005,9 @@ pub(crate) fn render_conversation_with_tools(
 fn cpu_only(cli: &RunArgs) -> Option<&'static str> {
     if cli.draft_model.is_some() {
         return Some("--draft-model runs on the CPU backend only");
+    }
+    if cli.lookup > 0 {
+        return Some("--lookup runs on the CPU backend only");
     }
     if !cli.image.is_empty() || !cli.video.is_empty() || !cli.audio.is_empty() {
         return Some("media prompts run on the CPU backend only");

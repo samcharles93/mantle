@@ -17,6 +17,7 @@ use mantle_engine::dspark::{DSparkModel, load_dspark_for_target};
 use mantle_engine::generate::{Model as GenModel, Stats};
 use mantle_engine::inkling::InklingMtpModel;
 use mantle_engine::loader::LoadOptions;
+use mantle_engine::lookup::PromptLookup;
 use mantle_engine::multimodal::{MediaInput, expand_prompt};
 use mantle_engine::runner::Runner;
 use mantle_engine::runtime::Instance;
@@ -303,6 +304,7 @@ struct ModelLoadOpts {
     draft_model: Option<PathBuf>,
     draft_tokens: usize,
     draft_confidence: f64,
+    lookup: usize,
     tokenizer_paths: TokenizerPaths,
     verify: String,
     verify_key: Option<String>,
@@ -319,6 +321,9 @@ pub(crate) fn load(
 ) -> Result<Loaded, Box<dyn std::error::Error>> {
     if cli.mtp && cli.draft_model.is_some() {
         return Err("--mtp and --draft-model cannot be combined".into());
+    }
+    if cli.lookup > 0 && (cli.mtp || cli.draft_model.is_some()) {
+        return Err("--lookup cannot be combined with --mtp or --draft-model".into());
     }
     let mtp_steps = cli
         .mtp_steps
@@ -337,6 +342,7 @@ pub(crate) fn load(
         draft_model: cli.draft_model.clone(),
         draft_tokens: cli.draft_tokens,
         draft_confidence: cli.draft_confidence,
+        lookup: cli.lookup,
         tokenizer_paths: TokenizerPaths {
             tokenizer_json: cli.tokenizer_json.clone(),
             tokenizer_config: cli.tokenizer_config.clone(),
@@ -375,6 +381,7 @@ pub(crate) fn load_for_serve(
         draft_model: None,
         draft_tokens: 0,
         draft_confidence: 0.0,
+        lookup: 0,
         tokenizer_paths: TokenizerPaths::default(),
         verify: serve.verify.clone(),
         verify_key: serve.verify_key.clone(),
@@ -508,11 +515,16 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
                         .loops
                         .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
                     let mut model = Runner::load_with_passes(*instance, passes)?;
+                    if opts.lookup > 0 && model.dense_mut().is_none() {
+                        return Err("--lookup is not supported by the inkling2_loop driver".into());
+                    }
                     let lowered = budget.and_then(|b| fit::fit_runner(&mut model, b));
                     let context = model.instance().max_context;
                     let kv_bytes = model.kv_cache_bytes(context).unwrap_or(0);
                     cpu_notices(context, lowered, kv_bytes);
-                    boxed(Session::new(model, sampler, codec, stop), &tokenizer)
+                    let mut session = Session::new(model, sampler, codec, stop);
+                    session.set_lookup((opts.lookup > 0).then(|| PromptLookup::new(opts.lookup)));
+                    boxed(session, &tokenizer)
                 }
             }
         }

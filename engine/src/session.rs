@@ -15,6 +15,7 @@ use std::sync::atomic::AtomicBool;
 use mantle_decoding::sampler::Sampler;
 
 use crate::generate::{Decoder, Generator, Model, Stats};
+use crate::lookup::PromptLookup;
 
 /// Text encoder paired with [`Decoder`] for multi-turn [`Session`] runs.
 pub trait Encoder {
@@ -58,6 +59,11 @@ impl<M: Model, C: Encoder + Decoder> Session<M, C> {
 
     pub fn model_mut(&mut self) -> &mut M {
         self.generator.model_mut()
+    }
+
+    /// Draft by prompt lookup on later turns; `None` turns it off.
+    pub fn set_lookup(&mut self, lookup: Option<PromptLookup>) {
+        self.generator.set_lookup(lookup);
     }
 
     /// Replace sampling parameters for subsequent turns without dropping KV state.

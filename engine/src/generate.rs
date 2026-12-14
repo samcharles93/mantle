@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use mantle_decoding::sampler::{SampleDist, Sampler, SpeculativeDecision};
 
+use crate::lookup::PromptLookup;
+
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
@@ -88,6 +90,21 @@ pub trait Model {
         _embeds: &[Option<Vec<f32>>],
     ) -> Result<Vec<f32>, String> {
         Err("this model driver does not accept input embedding overrides".to_string())
+    }
+
+    /// Run `ids` from the current position and return every position's
+    /// logits, in order, keeping what [`Self::commit_block`] needs to keep
+    /// any prefix of them. `None` means the driver cannot run this block (the
+    /// default, or no room left in the context); the state is then untouched
+    /// and the loop takes a plain step instead.
+    fn forward_block(&mut self, _ids: &[i32]) -> Option<Result<Vec<Vec<f32>>, String>> {
+        None
+    }
+
+    /// Keep the first `keep` tokens of the last [`Self::forward_block`] and
+    /// drop the rest, so the next token runs at the block start plus `keep`.
+    fn commit_block(&mut self, _keep: usize) -> Result<(), String> {
+        Err("this model driver does not run verify blocks".to_string())
     }
 
     /// The draft half of a speculative pair. `None` (the default) runs the
@@ -231,6 +248,25 @@ pub trait SpeculativeDraft {
     }
 }
 
+/// Verify `drafted` against the target rows of a block that starts with its
+/// anchor: row `k` is the target's prediction for `drafted[k]`, and row
+/// `drafted.len()` is the bonus position. Returns how many drafted tokens
+/// were accepted and the continuation: the rejection replacement, or the
+/// bonus row when every token was accepted.
+pub fn accept_block(
+    mut rows: Vec<Vec<f32>>,
+    drafted: &[i32],
+    oracle: &mut dyn SpeculateOracle,
+) -> (usize, SpeculateNext) {
+    for (k, &tok) in drafted.iter().enumerate() {
+        if let VerifyAction::Reject(rep) = oracle.verify(k, &mut rows[k], tok, 0.0) {
+            return (k, SpeculateNext::Token(rep));
+        }
+    }
+    let bonus = rows.swap_remove(drafted.len());
+    (drafted.len(), SpeculateNext::Logits(bonus))
+}
+
 /// Token decoding for stream output.
 pub trait Decoder {
     fn decode(&self, ids: &[i32]) -> Result<String, String>;
@@ -320,6 +356,7 @@ pub struct Generator<M, D> {
     context: Vec<i32>,
     stop_ids: Vec<i32>,
     stop: StopSet,
+    lookup: Option<PromptLookup>,
 }
 
 impl<M: Model, D: Decoder> Generator<M, D> {
@@ -332,7 +369,15 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             context: Vec::new(),
             stop_ids: stop_tokens,
             stop,
+            lookup: None,
         }
+    }
+
+    /// Draft by prompt lookup when the model has no drafter of its own.
+    /// `None` turns it off. Output is unchanged for greedy sampling and keeps
+    /// its distribution for stochastic sampling; only speed differs.
+    pub fn set_lookup(&mut self, lookup: Option<PromptLookup>) {
+        self.lookup = lookup;
     }
 
     pub fn context(&self) -> &[i32] {
@@ -572,6 +617,8 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                 // this when the edge coincided with the step limit.
                 self.run_plain(next, limit, cancel, &mut stream, &mut stats)?;
             }
+        } else if let Some(lookup) = self.lookup {
+            self.run_lookup(lookup, logits, limit, cancel, &mut stream, &mut stats)?;
         } else {
             self.run_plain(logits, limit, cancel, &mut stream, &mut stats)?;
         }
@@ -619,6 +666,115 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             next = self
                 .sampler
                 .sample(&mut logits, &self.context, &self.stop_ids) as i32;
+        }
+        Ok(())
+    }
+
+    /// Plain loop with prompt-lookup drafting. Each step commits the anchor,
+    /// proposes a continuation from the context, and verifies anchor and
+    /// draft in one [`Model::forward_block`]. A step with no proposal, or one
+    /// the driver cannot run, is a plain step, so text that never repeats
+    /// costs what [`Self::run_plain`] costs. The end state matches
+    /// `run_plain`: every committed token has been forwarded and the next
+    /// anchor sampled.
+    fn run_lookup(
+        &mut self,
+        lookup: PromptLookup,
+        mut logits: Vec<f32>,
+        limit: usize,
+        cancel: Option<&AtomicBool>,
+        stream: &mut Option<&mut dyn FnMut(&str)>,
+        stats: &mut Stats,
+    ) -> Result<(), String> {
+        let mut next = self
+            .sampler
+            .sample(&mut logits, &self.context, &self.stop_ids) as i32;
+        let mut draft = Vec::with_capacity(lookup.max_draft);
+        let mut block = Vec::with_capacity(lookup.max_draft + 1);
+        while stats.tokens_generated < limit {
+            if is_cancelled(cancel) {
+                stats.cancelled = true;
+                break;
+            }
+            if self.stop.contains(next) {
+                break;
+            }
+            self.context.push(next);
+            stats.tokens_generated += 1;
+            Self::emit(stream, &self.decoder, next);
+            if is_cancelled(cancel) {
+                stats.cancelled = true;
+                break;
+            }
+
+            lookup.propose(&self.context, &mut draft);
+            // Drafted tokens past the step limit could never be committed.
+            draft.truncate(limit - stats.tokens_generated);
+            block.clear();
+            block.push(next);
+            block.extend_from_slice(&draft);
+            let verified = if draft.is_empty() {
+                None
+            } else {
+                self.model.forward_block(&block)
+            };
+            let rows = match verified {
+                Some(rows) => rows?,
+                None => {
+                    logits = self.model.forward_token(next)?;
+                    next = self
+                        .sampler
+                        .sample(&mut logits, &self.context, &self.stop_ids)
+                        as i32;
+                    continue;
+                }
+            };
+            if rows.len() != block.len() {
+                return Err(format!(
+                    "lookup: verify returned {} rows for {} tokens",
+                    rows.len(),
+                    block.len()
+                ));
+            }
+
+            // The draft is a point mass, so `RoundOracle` with no draft
+            // distributions applies exact rejection sampling.
+            let mut oracle = RoundOracle {
+                sampler: &mut self.sampler,
+                stop_ids: &self.stop_ids,
+                run_toks: self.context.clone(),
+                draft_toks: Vec::new(),
+                draft_dists: Vec::new(),
+                confidence: 0.0,
+            };
+            let (accepted, replacement) = accept_block(rows, &draft, &mut oracle);
+            stats.spec_rounds += 1;
+            stats.spec_drafted += draft.len();
+            stats.spec_accepted += accepted;
+
+            // A stop token ends the run uncommitted and unforwarded, as in
+            // `run_plain`, so the model keeps only the tokens before it.
+            let kept = draft[..accepted]
+                .iter()
+                .position(|&tok| self.stop.contains(tok))
+                .unwrap_or(accepted);
+            self.model.commit_block(1 + kept)?;
+            for &tok in &draft[..kept] {
+                self.context.push(tok);
+                stats.tokens_generated += 1;
+                Self::emit(stream, &self.decoder, tok);
+            }
+            if kept < accepted {
+                break;
+            }
+            next = match replacement {
+                SpeculateNext::Token(tok) => tok,
+                SpeculateNext::Logits(mut bonus) => {
+                    self.sampler
+                        .sample(&mut bonus, &self.context, &self.stop_ids)
+                        as i32
+                }
+            };
         }
         Ok(())
     }
@@ -1494,5 +1650,88 @@ mod tests {
     fn prefill_logits_rejects_empty_prompt() {
         let mut g = Generator::new(RewindModel::new(true), greedy(), FakeDecoder, vec![]);
         assert!(g.prefill_logits(&[]).is_err());
+    }
+
+    /// A model whose greedy next token is `(3 * last + 1) % 11`, so from 0
+    /// it cycles 0, 1, 4, 2, 7. `history` is every token forwarded and kept,
+    /// which after a run must equal the generator's context.
+    struct ChainModel {
+        history: Vec<i32>,
+        block_start: Option<usize>,
+    }
+
+    impl ChainModel {
+        fn new() -> Self {
+            Self {
+                history: Vec::new(),
+                block_start: None,
+            }
+        }
+
+        fn row(id: i32) -> Vec<f32> {
+            let mut row = vec![0.0; 11];
+            row[((3 * id + 1) % 11) as usize] = 1.0;
+            row
+        }
+    }
+
+    impl Model for ChainModel {
+        fn forward_token(&mut self, id: i32) -> Result<Vec<f32>, String> {
+            self.history.push(id);
+            Ok(Self::row(id))
+        }
+
+        fn reset(&mut self) {
+            self.history.clear();
+        }
+
+        fn forward_block(&mut self, ids: &[i32]) -> Option<Result<Vec<Vec<f32>>, String>> {
+            self.block_start = Some(self.history.len());
+            self.history.extend_from_slice(ids);
+            Some(Ok(ids.iter().map(|&id| Self::row(id)).collect()))
+        }
+
+        fn commit_block(&mut self, keep: usize) -> Result<(), String> {
+            let start = self.block_start.take().ok_or("no pending block")?;
+            self.history.truncate(start + keep);
+            Ok(())
+        }
+    }
+
+    fn chain_run(prompt: &[i32], steps: i64, stop: Vec<i32>, lookup: bool) -> (Vec<i32>, Stats) {
+        let mut g = Generator::new(ChainModel::new(), greedy(), FakeDecoder, stop);
+        g.set_lookup(lookup.then(|| PromptLookup::new(6)));
+        let (out, stats) = g.run(prompt, steps, None).unwrap();
+        // The plain loop forwards every committed token; lookup must too.
+        assert_eq!(g.model().history, out, "model state diverged from context");
+        (out, stats)
+    }
+
+    #[test]
+    fn lookup_matches_plain_through_rejections_and_acceptances() {
+        // After the first anchor (4) the context ends [1, 4], which earlier
+        // continued 9, 9: a wrong draft. Later rounds copy the cycle and hit.
+        let prompt = [1, 4, 9, 9, 0, 1];
+        for steps in [1, 2, 7, 23] {
+            let (want, _) = chain_run(&prompt, steps, vec![], false);
+            let (got, stats) = chain_run(&prompt, steps, vec![], true);
+            assert_eq!(got, want, "steps {steps}");
+            if steps == 23 {
+                assert!(stats.spec_accepted > 0, "nothing accepted");
+                assert!(stats.spec_accepted < stats.spec_drafted, "nothing rejected");
+            }
+        }
+    }
+
+    #[test]
+    fn lookup_stops_on_a_stop_token_inside_an_accepted_draft() {
+        // The cycle 0, 1, 4, 2, 7 is in the prompt, so 7 arrives inside an
+        // accepted draft and must end the run without being committed.
+        let prompt = [0, 1, 4, 2, 7, 0, 1];
+        let (want, _) = chain_run(&prompt, 20, vec![7], false);
+        let (got, stats) = chain_run(&prompt, 20, vec![7], true);
+        assert_eq!(got, want);
+        assert_eq!(got, vec![0, 1, 4, 2, 7, 0, 1, 4, 2]);
+        assert!(stats.spec_rounds > 0, "lookup never drafted");
     }
 }
