@@ -43,8 +43,8 @@ use crate::forward::streams::{MixRows, Sublayer, mix_read_rows};
 use crate::forward::{
     ForwardConfig, ForwardError, Model, STREAMS_REFUSED, Scratch, add_residual,
     apply_attn_output_gate, apply_rope_checked, build_attn_ctx, bytes_as_f32, embed_row,
-    finish_logits, head_norm, matvec, quant_mat_for_batch, residual_scale, restore_layers,
-    scale_embeddings, shape_error, split_fused_q_gate,
+    finish_logits, head_norm, matvec, quant_mat_for_batch, residual_scale, scale_embeddings,
+    shape_error, split_fused_q_gate,
 };
 use crate::kv::AttnCache;
 use crate::model::Mat;
@@ -845,32 +845,9 @@ pub(crate) fn decode_batch(
                 ),
             ));
         }
-        for (layer, seq_cache) in model
-            .instance
-            .layers
-            .iter_mut()
-            .zip(seqs[0].caches.iter_mut())
-        {
-            std::mem::swap(&mut layer.attn_cache, seq_cache);
-        }
-        restore_layers(&mut model.instance.layers, &seqs[0].recurrent);
-        let saved_pos = model.pos;
-        model.pos = seqs[0].pos;
-        let res = model.forward_token(tokens[0]);
-        let mut snap = model.snapshot();
-        snap.ring_kv.clear();
-        seqs[0].recurrent = snap;
-        seqs[0].pos = model.pos;
-        model.pos = saved_pos;
-        for (layer, seq_cache) in model
-            .instance
-            .layers
-            .iter_mut()
-            .zip(seqs[0].caches.iter_mut())
-        {
-            std::mem::swap(&mut layer.attn_cache, seq_cache);
-        }
-        return res.map(|logits| vec![logits]);
+        return seqs[0]
+            .run_alone(model, |model| model.forward_token(tokens[0]))
+            .map(|logits| vec![logits]);
     }
 
     if n > model.max_batch {
@@ -1309,7 +1286,24 @@ fn chunk_forward(
         if streams > 0 {
             if let Some(block) = instance.layers[index].ngram_embed.as_deref_mut() {
                 for (r, &token) in tokens.iter().enumerate() {
-                    crate::forward::streams::ngram_add(
+                    // A decode row reads and advances its own sequence's
+                    // history and conv state.
+                    let mut seq_state = match &mut target {
+                        BatchTarget::Decode { seqs } => {
+                            Some(seqs[r].recurrent.ngram_state_mut(index).ok_or_else(|| {
+                                shape_error(
+                                    &format!("layer {index}"),
+                                    "missing sequence n-gram state",
+                                )
+                            })?)
+                        }
+                        BatchTarget::Prefill { .. } => None,
+                    };
+                    if let Some((history, conv)) = &mut seq_state {
+                        std::mem::swap(&mut block.history, *history);
+                        std::mem::swap(&mut block.conv_state, *conv);
+                    }
+                    let result = crate::forward::streams::ngram_add(
                         block,
                         crate::forward::streams::NgramInput {
                             index,
@@ -1321,7 +1315,12 @@ fn chunk_forward(
                         &mut scratch.streams,
                         &mut scratch.quant_q16,
                         &mut scratch.quant_scales,
-                    )?;
+                    );
+                    if let Some((history, conv)) = &mut seq_state {
+                        std::mem::swap(&mut block.history, *history);
+                        std::mem::swap(&mut block.conv_state, *conv);
+                    }
+                    result?;
                 }
             }
             stream_read_rows(instance, scratch, batch, index, Sublayer::Attn, n)?;
@@ -2071,7 +2070,60 @@ fn attention_block(
     let softcap = config.attn_logit_softcap;
 
     let head_kv = instance.layers[index].head_kv;
+    let heads = HeadShape {
+        n_head,
+        head_kv,
+        head_dim,
+        window,
+        scale,
+        softcap,
+    };
     match target {
+        BatchTarget::Decode { seqs } if instance.layers[index].qsa_indexer.is_some() => {
+            // Each sequence's indexer state goes into the layer for its row:
+            // its tail through the checkpoint, its compressed blocks by swap.
+            for (r, seq) in seqs.iter_mut().enumerate() {
+                let SequenceState {
+                    pos,
+                    caches,
+                    recurrent,
+                    qsa_blocks,
+                } = &mut **seq;
+                let pos = *pos;
+                let cache = &mut caches[index];
+                store_cache_row(
+                    cache,
+                    pos,
+                    &k[r * kv_stride..(r + 1) * kv_stride],
+                    &v[r * kv_stride..(r + 1) * kv_stride],
+                );
+                let (tail, blocks) = seq_qsa_state(recurrent, qsa_blocks, index)?;
+                let mut indexer = instance.layers[index]
+                    .qsa_indexer
+                    .take()
+                    .expect("matched above");
+                std::mem::swap(&mut indexer.tail, tail);
+                std::mem::swap(&mut indexer.blocks, blocks);
+                let result = qsa_attend_row(
+                    &mut indexer,
+                    cache,
+                    instance.layers[index].rope(instance),
+                    eps,
+                    QsaRow {
+                        norm: &norm_s[r * hidden..(r + 1) * hidden],
+                        q: &q[r * q_dim..(r + 1) * q_dim],
+                        attn: &mut attn[r * q_dim..(r + 1) * q_dim],
+                        pos,
+                    },
+                    heads,
+                    scratch,
+                );
+                std::mem::swap(&mut indexer.tail, tail);
+                std::mem::swap(&mut indexer.blocks, blocks);
+                instance.layers[index].qsa_indexer = Some(indexer);
+                result?;
+            }
+        }
         BatchTarget::Decode { seqs } => {
             let score_cap = scratch.scores.len();
             if n >= 2 {
@@ -2131,46 +2183,22 @@ fn attention_block(
                         .take()
                         .expect("checked above");
                     let layer = &instance.layers[index];
-                    let selecting = crate::forward::qsa::select(
+                    let result = qsa_attend_row(
                         &mut indexer,
                         &layer.attn_cache,
-                        &norm_s[r * hidden..(r + 1) * hidden],
-                        pos,
-                        eps,
                         layer.rope(instance),
-                        &mut scratch.quant_q16,
-                        &mut scratch.quant_scales,
+                        eps,
+                        QsaRow {
+                            norm: &norm_s[r * hidden..(r + 1) * hidden],
+                            q: &q[r * q_dim..(r + 1) * q_dim],
+                            attn: &mut attn[r * q_dim..(r + 1) * q_dim],
+                            pos,
+                        },
+                        heads,
+                        scratch,
                     );
                     instance.layers[index].qsa_indexer = Some(indexer);
-                    let selecting = selecting?;
-                    let layer = &instance.layers[index];
-                    let q_row = &q[r * q_dim..(r + 1) * q_dim];
-                    let attn_row = &mut attn[r * q_dim..(r + 1) * q_dim];
-                    let chosen =
-                        layer
-                            .qsa_indexer
-                            .as_ref()
-                            .filter(|_| selecting)
-                            .and_then(|indexer| {
-                                Some((indexer.selected.as_ref()?, indexer.selection.len()))
-                            });
-                    let (cache, last, window) = match chosen {
-                        Some((selected, rows)) => (selected, rows - 1, 0),
-                        None => (&layer.attn_cache, pos, window),
-                    };
-                    attend_cache_row(
-                        cache,
-                        &mut scratch.scores,
-                        q_row,
-                        attn_row,
-                        last,
-                        n_head,
-                        head_kv,
-                        head_dim,
-                        window,
-                        scale,
-                        softcap,
-                    );
+                    result?;
                 }
             } else if non_causal {
                 for r in 0..n {
@@ -2289,6 +2317,89 @@ fn store_row(
         &k[r * kv_stride..(r + 1) * kv_stride],
         &v[r * kv_stride..(r + 1) * kv_stride],
     );
+}
+
+/// Attention head layout and scaling for one layer.
+#[derive(Clone, Copy)]
+struct HeadShape {
+    n_head: usize,
+    head_kv: usize,
+    head_dim: usize,
+    window: usize,
+    scale: f32,
+    softcap: f32,
+}
+
+/// One row of indexed attention: its attention input, query, output and
+/// position.
+struct QsaRow<'a> {
+    norm: &'a [f32],
+    q: &'a [f32],
+    attn: &'a mut [f32],
+    pos: usize,
+}
+
+/// Advance `indexer` by one row whose key is already in `cache`, then attend
+/// the rows it selects, or the window while it keeps them all. The token
+/// path's selection, run one position at a time.
+fn qsa_attend_row(
+    indexer: &mut crate::runtime::QsaIndexer,
+    cache: &AttnCache,
+    rope: (&[f64], f32),
+    eps: f32,
+    row: QsaRow<'_>,
+    heads: HeadShape,
+    scratch: &mut Scratch,
+) -> Result<(), ForwardError> {
+    let selecting = crate::forward::qsa::select(
+        indexer,
+        cache,
+        row.norm,
+        row.pos,
+        eps,
+        rope,
+        &mut scratch.quant_q16,
+        &mut scratch.quant_scales,
+    )?;
+    let chosen = indexer
+        .selected
+        .as_ref()
+        .filter(|_| selecting)
+        .map(|selected| (selected, indexer.selection.len()));
+    let (cache, last, window) = match chosen {
+        Some((selected, rows)) => (selected, rows - 1, 0),
+        None => (cache, row.pos, heads.window),
+    };
+    attend_cache_row(
+        cache,
+        &mut scratch.scores,
+        row.q,
+        row.attn,
+        last,
+        heads.n_head,
+        heads.head_kv,
+        heads.head_dim,
+        window,
+        heads.scale,
+        heads.softcap,
+    );
+    Ok(())
+}
+
+/// A sequence's QSA tail and compressed blocks for layer `index`.
+fn seq_qsa_state<'a>(
+    recurrent: &'a mut crate::forward::CpuCheckpoint,
+    qsa_blocks: &'a mut [(usize, Vec<f32>)],
+    index: usize,
+) -> Result<(&'a mut Vec<f32>, &'a mut Vec<f32>), ForwardError> {
+    let missing = || shape_error(&format!("layer {index}"), "missing sequence QSA state");
+    let tail = recurrent.qsa_tail_mut(index).ok_or_else(missing)?;
+    let blocks = qsa_blocks
+        .iter_mut()
+        .find(|(i, _)| *i == index)
+        .map(|(_, blocks)| blocks)
+        .ok_or_else(missing)?;
+    Ok((tail, blocks))
 }
 
 /// Attend every row of the chunk in tiles of consecutive positions.
@@ -2568,22 +2679,15 @@ fn deltanet_block(
     scratch: &mut Scratch,
     batch: &mut BatchScratch,
     index: usize,
-    target: BatchTarget<'_, '_>,
+    mut target: BatchTarget<'_, '_>,
     n: usize,
 ) -> Result<(), ForwardError> {
     let label = format!("layer {index} delta");
-    if !matches!(
-        target,
-        BatchTarget::Prefill {
-            non_causal: false,
-            ..
-        }
-    ) {
-        // Per-sequence recurrent state is not threaded through the decode
-        // batch, and a non-causal block has no causal recurrence to run.
+    if target.is_non_causal() {
+        // A non-causal block has no causal recurrence to run.
         return Err(ForwardError::Unsupported {
             tensor: label,
-            message: "gated deltanet batches only a causal prompt".into(),
+            message: "gated deltanet batches only causal rows".into(),
         });
     }
     let hidden = batch.hidden;
@@ -2622,7 +2726,22 @@ fn deltanet_block(
     project(scratch, &mut dn_z[..n * value_dim], &dl.z_proj, norm_s, n)?;
 
     for r in 0..n {
-        crate::forward::delta_net_mix(
+        // A decode row runs against its own sequence's state, swapped into
+        // the layer for the row and back out after it.
+        let mut seq_state = match &mut target {
+            BatchTarget::Decode { seqs } => Some(
+                seqs[r]
+                    .recurrent
+                    .delta_net_state_mut(index)
+                    .ok_or_else(|| shape_error(&label, "missing sequence deltanet state"))?,
+            ),
+            BatchTarget::Prefill { .. } => None,
+        };
+        if let Some((conv, recurrent)) = &mut seq_state {
+            std::mem::swap(&mut dl.conv_state, *conv);
+            std::mem::swap(&mut dl.recurrent_state, *recurrent);
+        }
+        let result = crate::forward::delta_net_mix(
             dl,
             eps,
             crate::forward::DeltaRow {
@@ -2634,8 +2753,12 @@ fn deltanet_block(
             &mut scratch.delta_conv,
             &mut scratch.delta_head,
             &mut dn_out[r * value_dim..(r + 1) * value_dim],
-        )
-        .map_err(|message| shape_error(&label, message))?;
+        );
+        if let Some((conv, recurrent)) = &mut seq_state {
+            std::mem::swap(&mut dl.conv_state, *conv);
+            std::mem::swap(&mut dl.recurrent_state, *recurrent);
+        }
+        result.map_err(|message| shape_error(&label, message))?;
     }
     project(
         scratch,

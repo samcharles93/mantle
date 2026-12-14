@@ -106,3 +106,16 @@ fn continuous_batching_staggered_sequences_match_single_sequence_runs() {
 fn continuous_batching_hybrid_shortconv_moe_matches_single_sequence_runs() {
     assert_staggered_batch_parity("../oracle/lfm2_moe/tiny-model/tiny.mcf");
 }
+
+#[test]
+fn continuous_batching_deltanet_hybrid_matches_single_sequence_runs() {
+    assert_staggered_batch_parity("../oracle/qwen3_5/tiny-model/tiny.mcf");
+}
+
+/// Residual streams, an n-gram block, indexed attention and DeltaNet layers,
+/// each sequence with its own state. The prompts and steps run past the
+/// indexer's budget, so later steps attend a per-sequence selection.
+#[test]
+fn continuous_batching_stream_model_matches_single_sequence_runs() {
+    assert_staggered_batch_parity("../oracle/qwen4_moe/tiny-model/tiny.mcf");
+}

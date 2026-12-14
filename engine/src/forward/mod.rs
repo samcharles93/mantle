@@ -339,7 +339,9 @@ pub(crate) struct CpuCheckpoint {
     pub(crate) short_conv: Vec<(usize, Vec<f32>)>,
     delta_net: Vec<(usize, Vec<f32>, Vec<f32>)>,
     mamba: Vec<(usize, Vec<f32>, Vec<f32>)>,
-    ngram_embed: Vec<(usize, Vec<i64>, Vec<f32>)>,
+    /// Layer, history, conv state, and the EOS a fresh history is filled
+    /// with.
+    ngram_embed: Vec<(usize, Vec<i64>, Vec<f32>, i64)>,
     qsa_tail: Vec<(usize, Vec<f32>)>,
     pub(crate) ring_kv: Vec<(usize, AttnCache)>,
 }
@@ -376,8 +378,9 @@ impl CpuCheckpoint {
             if let Some(ngram) = &layer.ngram_embed {
                 ngram_embed.push((
                     i,
-                    vec![0; ngram.history.len()],
+                    vec![ngram.eos_token; ngram.history.len()],
                     vec![0.0; ngram.conv_state.len()],
+                    ngram.eos_token,
                 ));
             }
             if let Some(indexer) = &layer.qsa_indexer {
@@ -409,14 +412,54 @@ impl CpuCheckpoint {
             conv.fill(0.0);
             ssm.fill(0.0);
         }
-        for (_, history, conv) in &mut self.ngram_embed {
-            history.fill(0);
+        for (_, history, conv, eos) in &mut self.ngram_embed {
+            history.fill(*eos);
             conv.fill(0.0);
         }
         for (_, tail) in &mut self.qsa_tail {
             tail.fill(0.0);
         }
         self.ring_kv.clear();
+    }
+
+    /// Whether any layer keeps state beyond its KV cache, so a position cannot
+    /// simply move back.
+    pub(crate) fn has_recurrent_state(&self) -> bool {
+        !(self.short_conv.is_empty()
+            && self.delta_net.is_empty()
+            && self.mamba.is_empty()
+            && self.ngram_embed.is_empty()
+            && self.qsa_tail.is_empty())
+    }
+
+    /// Layer `layer`'s DeltaNet conv and recurrent state.
+    pub(crate) fn delta_net_state_mut(
+        &mut self,
+        layer: usize,
+    ) -> Option<(&mut Vec<f32>, &mut Vec<f32>)> {
+        self.delta_net
+            .iter_mut()
+            .find(|(idx, ..)| *idx == layer)
+            .map(|(_, conv, recurrent)| (conv, recurrent))
+    }
+
+    /// Layer `layer`'s n-gram history and conv state.
+    pub(crate) fn ngram_state_mut(
+        &mut self,
+        layer: usize,
+    ) -> Option<(&mut Vec<i64>, &mut Vec<f32>)> {
+        self.ngram_embed
+            .iter_mut()
+            .find(|(idx, ..)| *idx == layer)
+            .map(|(_, history, conv, _)| (history, conv))
+    }
+
+    /// Layer `layer`'s QSA indexer tail.
+    pub(crate) fn qsa_tail_mut(&mut self, layer: usize) -> Option<&mut Vec<f32>> {
+        self.qsa_tail
+            .iter_mut()
+            .find(|(idx, _)| *idx == layer)
+            .map(|(_, tail)| tail)
     }
 
     pub(crate) fn short_conv_state_mut(&mut self, layer: usize) -> Option<&mut [f32]> {
@@ -449,7 +492,7 @@ pub(crate) fn restore_layers(layers: &mut [Layer], ckpt: &CpuCheckpoint) -> usiz
             m.ssm_state.copy_from_slice(ssm_state);
         }
     }
-    for (i, history, conv_state) in &ckpt.ngram_embed {
+    for (i, history, conv_state, _) in &ckpt.ngram_embed {
         if let Some(ngram) = &mut layers[*i].ngram_embed {
             ngram.history.copy_from_slice(history);
             ngram.conv_state.copy_from_slice(conv_state);
@@ -696,7 +739,12 @@ impl Model {
                 mamba.push((i, m.conv_state.clone(), m.ssm_state.clone()));
             }
             if let Some(ngram) = &layer.ngram_embed {
-                ngram_embed.push((i, ngram.history.clone(), ngram.conv_state.clone()));
+                ngram_embed.push((
+                    i,
+                    ngram.history.clone(),
+                    ngram.conv_state.clone(),
+                    ngram.eos_token,
+                ));
             }
             if let Some(indexer) = &layer.qsa_indexer {
                 qsa_tail.push((i, indexer.tail.clone()));

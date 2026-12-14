@@ -699,7 +699,7 @@ fn generated_arch_matrix_matches_docs_and_oracle_fixtures() {
         .expect("load qwen4"),
     )
     .expect("dense qwen4");
-    assert!(!ContinuousBatcher::supports(&qwen4));
+    assert!(ContinuousBatcher::supports(&qwen4));
 
     let _ = Runner::load(
         load_model(
