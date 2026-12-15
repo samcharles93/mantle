@@ -61,7 +61,11 @@ pub fn rotary_dim_for_config(cfg: &HFConfig) -> i64 {
 }
 
 /// Resolves `rope_scaling`/`rope_parameters` into a scaling profile.
-pub fn rope_scaling_for_config(cfg: &HFConfig) -> Option<RopeScaling> {
+///
+/// Fails on a declared scaling this runtime does not implement, so a model
+/// trained for long context never loads with unscaled frequencies.
+pub fn rope_scaling_for_config(cfg: &HFConfig) -> Result<Option<RopeScaling>, ModelError> {
+    reject_llama4_scaling_beta(cfg)?;
     if let Some(scaling) = &cfg.rope_scaling {
         let resolved = rope_scaling_from_values(
             cfg.max_position_embeddings,
@@ -77,13 +81,15 @@ pub fn rope_scaling_for_config(cfg: &HFConfig) -> Option<RopeScaling> {
             scaling.mscale,
             scaling.mscale_all_dim,
             scaling.truncate,
-        );
+        )?;
         if resolved.is_some() {
-            return resolved;
+            return Ok(resolved);
         }
     }
 
-    let params = cfg.rope_parameters.as_ref()?;
+    let Some(params) = cfg.rope_parameters.as_ref() else {
+        return Ok(None);
+    };
     rope_scaling_from_values(
         cfg.max_position_embeddings,
         &params.rope_type,
@@ -101,6 +107,27 @@ pub fn rope_scaling_for_config(cfg: &HFConfig) -> Option<RopeScaling> {
     )
 }
 
+/// Rejects a non-zero `llama_4_scaling_beta` in any RoPE profile.
+///
+/// The beta multiplies queries by `1 + beta * ln(1 + floor(pos / original_max))`.
+/// No attention path applies that position-dependent query scale, so a model
+/// that sets it would score keys wrongly past `original_max_position_embeddings`.
+fn reject_llama4_scaling_beta(cfg: &HFConfig) -> Result<(), ModelError> {
+    let legacy = cfg.rope_scaling.iter().map(|s| s.llama_4_scaling_beta);
+    let flat = cfg.rope_parameters.iter().map(|p| p.llama_4_scaling_beta);
+    let by_type = cfg
+        .rope_parameters_by_type
+        .iter()
+        .flat_map(|m| m.values().map(|p| p.llama_4_scaling_beta));
+    match legacy.chain(flat).chain(by_type).find(|beta| *beta != 0.0) {
+        Some(beta) => Err(ModelError::UnsupportedRopeField {
+            field: "llama_4_scaling_beta",
+            value: beta.to_string(),
+        }),
+        None => Ok(()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rope_scaling_from_values(
     max_position: i64,
@@ -116,7 +143,7 @@ fn rope_scaling_from_values(
     mscale: f64,
     mscale_all_dim: f64,
     truncate: Option<bool>,
-) -> Option<RopeScaling> {
+) -> Result<Option<RopeScaling>, ModelError> {
     let mut rope_type = rope_type_field.trim();
     if rope_type.is_empty() {
         rope_type = type_field.trim();
@@ -127,15 +154,18 @@ fn rope_scaling_from_values(
         if factor > 0.0 {
             "linear".to_string()
         } else {
-            return None;
+            return Ok(None);
         }
     } else {
         rope_type
     };
 
+    // `dynamic` rescales the base from the live sequence length and
+    // `longrope` needs per-dimension factor lists; the load-time tables can
+    // express neither, so they fail rather than run unscaled.
     match rope_type.as_str() {
         "linear" | "llama3" | "yarn" => {}
-        _ => return None,
+        _ => return Err(ModelError::UnsupportedRopeType(rope_type)),
     }
 
     let mut scaling = RopeScaling {
@@ -190,7 +220,7 @@ fn rope_scaling_from_values(
         scaling.attention_factor = 1.0;
     }
 
-    Some(scaling)
+    Ok(Some(scaling))
 }
 
 /// Applies a scaling profile to `inv_freq` in place and returns the attention
@@ -302,19 +332,29 @@ pub fn layer_rope_for_config(
     }
 
     match rope_type.as_str() {
+        // HF's default RoPE reads no `factor`, so a stray one stays unapplied.
         "" | "default" => {
             let rotary_dim = rotary_dim_for_head_dim(head_dim, partial_rotary_factor(cfg, params));
             Ok((make_default_inv_freq(base, rotary_dim), 1.0))
         }
-        "proportional" => Ok((
-            make_proportional_inv_freq(base, head_dim, partial_rotary_factor(cfg, params)),
-            1.0,
-        )),
+        // HF's proportional RoPE divides every frequency by `factor`
+        // (default 1), zero tail included.
+        "proportional" => {
+            let mut inv_freq =
+                make_proportional_inv_freq(base, head_dim, partial_rotary_factor(cfg, params));
+            let factor = params.map_or(0.0, |p| p.factor);
+            if factor > 0.0 && factor != 1.0 {
+                for value in inv_freq.iter_mut() {
+                    *value /= factor;
+                }
+            }
+            Ok((inv_freq, 1.0))
+        }
         _ => {
             let rotary_dim = rotary_dim_for_head_dim(head_dim, partial_rotary_factor(cfg, params));
             let mut inv_freq = make_default_inv_freq(base, rotary_dim);
             let mut attention_scale = 1.0_f32;
-            if let Some(scaling) = rope_scaling_for_layer_type(cfg, params) {
+            if let Some(scaling) = rope_scaling_for_layer_type(cfg, params)? {
                 attention_scale = apply_rope_scaling(
                     &mut inv_freq,
                     base,
@@ -363,7 +403,10 @@ fn rope_params_for_layer_type<'a>(cfg: &'a HFConfig, layer_type: &str) -> Option
     cfg.rope_parameters.as_ref()
 }
 
-fn rope_scaling_for_layer_type(cfg: &HFConfig, params: Option<&RopeParams>) -> Option<RopeScaling> {
+fn rope_scaling_for_layer_type(
+    cfg: &HFConfig,
+    params: Option<&RopeParams>,
+) -> Result<Option<RopeScaling>, ModelError> {
     let Some(params) = params else {
         return rope_scaling_for_config(cfg);
     };
