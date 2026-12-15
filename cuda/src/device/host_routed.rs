@@ -35,14 +35,34 @@ impl HostExpertPool {
         if cap == 0 || !supports_expert_pool(moe, hidden, shared_on_device) {
             return Ok(None);
         }
-        let (gate_up, down, layout) = stacked_table_mats(moe, hidden)?;
-        let MoEExperts::Stacked(stacked) = &moe.experts else {
-            return Ok(None);
+        let (table, experts, width) = match pool_table_mats(moe, hidden)? {
+            PoolTableMats::Stacked {
+                gate_up,
+                down,
+                experts,
+                width,
+                layout,
+            } => (
+                TableExpertPool::new_stacked(
+                    cuda, gate_up, down, experts, width, hidden, layout, cap,
+                )?,
+                experts,
+                width,
+            ),
+            PoolTableMats::Separate {
+                gates,
+                ups,
+                downs,
+                width,
+            } => {
+                let experts = gates.len();
+                (
+                    TableExpertPool::new_separate(cuda, &gates, &ups, &downs, width, hidden, cap)?,
+                    experts,
+                    width,
+                )
+            }
         };
-        let experts = stacked.experts;
-        let width = stacked.intermediate;
-        let table =
-            TableExpertPool::new_stacked(cuda, gate_up, down, experts, width, hidden, layout, cap)?;
         let (router, bias, bias_len) = upload_router_and_bias(cuda, moe, experts, hidden)?;
         let scratch = TableRoutedScratch::new(cuda, experts, moe.top_k, width, hidden)?;
         Ok(Some(Self {
@@ -57,7 +77,7 @@ impl HostExpertPool {
         }))
     }
 
-    fn byte_len(&self) -> usize {
+    pub(super) fn byte_len(&self) -> usize {
         self.table.byte_len()
             + self.router.byte_len()
             + self.bias.as_ref().map_or(0, DeviceBuffer::byte_len)
@@ -82,37 +102,115 @@ impl HostExpertPool {
     }
 }
 
-/// Pulls the stacked gate-up and down level-table matrices out of a host
+/// Extracted level-table expert matrices eligible for device pooling.
+enum PoolTableMats<'a> {
+    Stacked {
+        gate_up: &'a Mat,
+        down: &'a Mat,
+        experts: usize,
+        width: usize,
+        layout: TableGateUpLayout,
+    },
+    Separate {
+        gates: Vec<&'a Mat>,
+        ups: Vec<&'a Mat>,
+        downs: Vec<&'a Mat>,
+        width: usize,
+    },
+}
+
+/// Pulls the level-table expert matrices (stacked or separate) out of a host
 /// MoE layer, rejecting anything the device pool cannot stream.
-fn stacked_table_mats(
-    moe: &MoELayer,
-    hidden: usize,
-) -> Result<(&Mat, &Mat, TableGateUpLayout), DeviceError> {
-    let MoEExperts::Stacked(stacked) = &moe.experts else {
-        return Err(shape("expert pool", "requires stacked MoE experts"));
-    };
-    let (StackedMat::Quant(gate_up), StackedMat::Quant(down)) = (&stacked.gate_up, &stacked.down)
-    else {
-        return Err(shape("expert pool", "requires level-table experts"));
-    };
-    let experts = stacked.experts;
-    let width = stacked.intermediate;
-    if experts == 0
-        || width == 0
-        || gate_up.rows != experts * 2 * width
-        || gate_up.cols != hidden
-        || down.rows != experts * hidden
-        || down.cols != width
-        || table_mat_regions(gate_up).is_err()
-        || table_mat_regions(down).is_err()
-    {
-        return Err(shape("expert pool", "unexpected expert matrix shape"));
+fn pool_table_mats(moe: &MoELayer, hidden: usize) -> Result<PoolTableMats<'_>, DeviceError> {
+    if hidden == 0 {
+        return Err(shape("expert pool", "empty hidden dimension"));
     }
-    let layout = match stacked.rows {
-        StackedRows::Interleaved => TableGateUpLayout::Interleaved,
-        StackedRows::Halves => TableGateUpLayout::Halves,
-    };
-    Ok((gate_up, down, layout))
+    match &moe.experts {
+        MoEExperts::Stacked(stacked) => {
+            let (StackedMat::Quant(gate_up), StackedMat::Quant(down)) =
+                (&stacked.gate_up, &stacked.down)
+            else {
+                return Err(shape("expert pool", "requires level-table experts"));
+            };
+            let experts = stacked.experts;
+            let width = stacked.intermediate;
+            if experts == 0
+                || width == 0
+                || gate_up.rows != experts * 2 * width
+                || gate_up.cols != hidden
+                || down.rows != experts * hidden
+                || down.cols != width
+                || table_mat_regions(gate_up).is_err()
+                || table_mat_regions(down).is_err()
+            {
+                return Err(shape("expert pool", "unexpected expert matrix shape"));
+            }
+            let layout = match stacked.rows {
+                StackedRows::Interleaved => TableGateUpLayout::Interleaved,
+                StackedRows::Halves => TableGateUpLayout::Halves,
+            };
+            Ok(PoolTableMats::Stacked {
+                gate_up,
+                down,
+                experts,
+                width,
+                layout,
+            })
+        }
+        MoEExperts::Separate(list) => {
+            let experts = list.len();
+            if experts == 0 {
+                return Err(shape("expert pool", "empty separate expert list"));
+            }
+            let width = list[0].up.rows();
+            if width == 0 {
+                return Err(shape("expert pool", "empty separate expert width"));
+            }
+            let mut gates = Vec::with_capacity(experts);
+            let mut ups = Vec::with_capacity(experts);
+            let mut downs = Vec::with_capacity(experts);
+            let mut gu_rht64: Option<bool> = None;
+            let mut dn_rht64: Option<bool> = None;
+            for expert in list {
+                let gate = raw_table_mat(&expert.gate)?;
+                let up = raw_table_mat(&expert.up)?;
+                let down = raw_table_mat(&expert.down)?;
+                if gate.rows != width
+                    || gate.cols != hidden
+                    || up.rows != width
+                    || up.cols != hidden
+                    || down.rows != hidden
+                    || down.cols != width
+                {
+                    return Err(shape(
+                        "expert pool",
+                        "unexpected separate expert matrix shape",
+                    ));
+                }
+                let g_reg = table_mat_regions(gate)?;
+                let u_reg = table_mat_regions(up)?;
+                let d_reg = table_mat_regions(down)?;
+                if g_reg.format.wants_rht64() != u_reg.format.wants_rht64() {
+                    return Err(shape("expert pool", "gate and up RHT-64 basis mismatch"));
+                }
+                if *gu_rht64.get_or_insert(g_reg.format.wants_rht64()) != g_reg.format.wants_rht64()
+                    || *dn_rht64.get_or_insert(d_reg.format.wants_rht64())
+                        != d_reg.format.wants_rht64()
+                {
+                    return Err(shape("expert pool", "mixed RHT-64 and spatial experts"));
+                }
+                gates.push(gate);
+                ups.push(up);
+                downs.push(down);
+            }
+            Ok(PoolTableMats::Separate {
+                gates,
+                ups,
+                downs,
+                width,
+            })
+        }
+    }
 }
 
 /// Whether a host-routed layer can stream its experts through a device pool.
@@ -121,7 +219,7 @@ fn stacked_table_mats(
 pub(super) fn supports_expert_pool(moe: &MoELayer, hidden: usize, shared_on_device: bool) -> bool {
     (moe.shared.is_none() || shared_on_device)
         && supports_device_host_router(moe, hidden)
-        && stacked_table_mats(moe, hidden).is_ok()
+        && pool_table_mats(moe, hidden).is_ok()
 }
 
 /// Planned device bytes and tensor count of a pooled host-routed layer.
@@ -134,13 +232,34 @@ pub(super) fn planned_host_pool_bytes(
     if !supports_expert_pool(moe, hidden, shared_on_device) {
         return Ok((0, 0));
     }
-    let (gate_up, down, _) = stacked_table_mats(moe, hidden)?;
-    let MoEExperts::Stacked(stacked) = &moe.experts else {
-        return Ok((0, 0));
+    let (table, table_tensors, experts, width) = match pool_table_mats(moe, hidden)? {
+        PoolTableMats::Stacked {
+            gate_up,
+            down,
+            experts,
+            width,
+            ..
+        } => (
+            TableExpertPool::planned_bytes(gate_up, down, experts, width, hidden, cap)?,
+            6,
+            experts,
+            width,
+        ),
+        PoolTableMats::Separate {
+            gates,
+            ups,
+            downs,
+            width,
+        } => {
+            let experts = gates.len();
+            (
+                TableExpertPool::planned_separate_bytes(&gates, &ups, &downs, width, hidden, cap)?,
+                9,
+                experts,
+                width,
+            )
+        }
     };
-    let experts = stacked.experts;
-    let width = stacked.intermediate;
-    let table = TableExpertPool::planned_bytes(gate_up, down, experts, width, hidden, cap)?;
     let router = router_planned_bytes(moe, experts, hidden);
     let bias = if moe.expert_bias.is_empty() {
         0
@@ -148,7 +267,7 @@ pub(super) fn planned_host_pool_bytes(
         moe.expert_bias.len() * 4
     };
     let scratch = TableRoutedScratch::planned_bytes(experts, moe.top_k, width, hidden);
-    let tensors = 6 + 1 + usize::from(!moe.expert_bias.is_empty()) + 8;
+    let tensors = table_tensors + 1 + usize::from(!moe.expert_bias.is_empty()) + 8;
     Ok((table + router + bias + scratch, tensors))
 }
 
@@ -467,11 +586,20 @@ impl HostRoutedFfn {
         let pool = pool.as_mut().expect("pooled run requires a pool");
         let top_k = block.top_k;
         let experts = block.experts.len();
-        let (gate_up_mat, down_mat, _) = stacked_table_mats(block, hidden)?;
         if !pool.table.is_hot() {
             let hot = pool.select_hot(pool.table.cap());
             if !hot.is_empty() {
-                pool.table.upload_set(cuda, gate_up_mat, down_mat, &hot)?;
+                match pool_table_mats(block, hidden)? {
+                    PoolTableMats::Stacked { gate_up, down, .. } => {
+                        pool.table.upload_set(cuda, gate_up, down, &hot)?;
+                    }
+                    PoolTableMats::Separate {
+                        gates, ups, downs, ..
+                    } => {
+                        pool.table
+                            .upload_set_separate(cuda, &gates, &ups, &downs, &hot)?;
+                    }
+                }
             }
         }
         let d2h_enq = host_moe::scope(host_moe::Phase::D2hEnqueue);
@@ -530,6 +658,8 @@ impl HostRoutedFfn {
             if valid && run_gpu && pool.table.is_resident(expert) {
                 gpu_indices[slot] = expert as i32;
                 gpu_weights[slot] = weight;
+                indices[slot] = 0;
+                weights[slot] = 0.0;
                 any_gpu = true;
                 pool.gpu_slots += 1;
             } else {
@@ -623,7 +753,7 @@ impl HostRoutedFfn {
             ..
         } = self;
         let pool = pool.as_mut().expect("pool checked");
-        let (gate_up, down, _) = stacked_table_mats(block, hidden)?;
+        let mats = pool_table_mats(block, hidden)?;
         let accumulate = if let Some(shared) = gpu_shared {
             shared.run_batch(gemm, &mut moe_scratch.shared, norm, proj, n)?;
             true
@@ -638,6 +768,14 @@ impl HostRoutedFfn {
             counts,
             ..
         } = pool;
+        let mut upload = |table: &mut TableExpertPool, ids: &[usize]| match &mats {
+            PoolTableMats::Stacked { gate_up, down, .. } => {
+                table.upload_chunk(cuda, gate_up, down, ids)
+            }
+            PoolTableMats::Separate {
+                gates, ups, downs, ..
+            } => table.upload_chunk_separate(cuda, gates, ups, downs, ids),
+        };
         let counted = routed_table_ffn_batch_pooled(
             cuda,
             gemm.blas,
@@ -646,7 +784,7 @@ impl HostRoutedFfn {
             bias.as_ref(),
             *bias_len,
             table,
-            &mut |table, ids| table.upload_chunk(cuda, gate_up, down, ids),
+            &mut upload,
             block.top_k,
             block.route_scale,
             block.norm_eps,

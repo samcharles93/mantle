@@ -2255,6 +2255,530 @@ fn host_routed_expert_pool_placement_uses_leftover_budget() {
     );
 }
 
+fn synthetic_separate_table_moe(
+    hidden: usize,
+    width: usize,
+    experts: usize,
+    top_k: usize,
+    mixed_group: bool,
+) -> mantle_engine::runtime::MoELayer {
+    use mantle_engine::runtime::{MoEActivation, MoEExpert, MoEExperts, MoELayer};
+    let seeded = |len: usize, seed: u64, scale: f32| -> Vec<f32> {
+        let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let unit = ((state >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+                unit * scale
+            })
+            .collect()
+    };
+    let make_weight = |name: String, rows: usize, cols: usize, seed: u64, group: u32| -> Weight {
+        let vals = seeded(rows * cols, seed, 0.35);
+        let (dt, raw) = mcf::encode_nq_tensor(&vals, rows, cols, group).expect("encode nq4");
+        let mat = Mat::from_owned_raw(rows, cols, dt, raw).expect("nq4 mat");
+        Weight::QuantRaw { name, mat }
+    };
+    let list: Vec<MoEExpert> = (0..experts)
+        .map(|e| {
+            // Mix group sizes across experts when requested so slot-0 aliasing
+            // and per-expert descriptor fields are exercised.
+            let group = if mixed_group && e % 2 == 1 { 64 } else { 32 };
+            MoEExpert {
+                gate: make_weight(
+                    format!("exp.{e}.gate"),
+                    width,
+                    hidden,
+                    1100 + e as u64 * 17,
+                    group,
+                ),
+                up: make_weight(
+                    format!("exp.{e}.up"),
+                    width,
+                    hidden,
+                    2200 + e as u64 * 19,
+                    group,
+                ),
+                down: make_weight(
+                    format!("exp.{e}.down"),
+                    hidden,
+                    width,
+                    3300 + e as u64 * 23,
+                    group,
+                ),
+            }
+        })
+        .collect();
+    MoELayer {
+        router: seeded_f32_weight("router", experts, hidden, 947, 0.3),
+        expert_bias: LoadedVec {
+            name: String::new(),
+            dtype: ModelDType::F32,
+            values: vec![0.0; experts],
+        },
+        shared: None,
+        experts: MoEExperts::Separate(list),
+        activation: MoEActivation::Silu,
+        router_score: mantle_engine::RouterScore::Softmax,
+        top_k,
+        route_scale: 1.0,
+        norm_eps: 0.0,
+    }
+}
+
+#[test]
+fn host_routed_expert_pool_separate_matches_cpu_prefill_and_decode() {
+    let Ok(cuda) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let blas = super::Blas::new(&cuda).expect("blas");
+    let hidden = 64usize;
+    let width = 32usize;
+    let experts = 8usize;
+    let top_k = 2usize;
+    let pool_cap = 4usize;
+    let mut moe_no_shared = synthetic_separate_table_moe(hidden, width, experts, top_k, false);
+    assert!(super::supports_expert_pool(&moe_no_shared, hidden, false));
+
+    let shared_ffn = mantle_engine::runtime::MoEShared {
+        gate: seeded_f32_weight("shared.gate", width, hidden, 967, 0.2),
+        up: seeded_f32_weight("shared.up", width, hidden, 971, 0.2),
+        down: seeded_f32_weight("shared.down", hidden, width, 977, 0.2),
+        intermediate: width,
+        output_gate: None,
+    };
+    let mut moe_with_shared = moe_no_shared.clone();
+    moe_with_shared.shared = Some(shared_ffn);
+    assert!(!super::supports_expert_pool(
+        &moe_with_shared,
+        hidden,
+        false
+    ));
+    assert!(super::supports_expert_pool(&moe_with_shared, hidden, true));
+
+    for (with_shared, moe) in [(false, &mut moe_no_shared), (true, &mut moe_with_shared)] {
+        let (planned_pool_bytes, planned_pool_tensors) =
+            super::planned_host_pool_bytes(moe, hidden, with_shared, pool_cap)
+                .expect("planned separate pool bytes");
+        assert!(planned_pool_bytes > 0);
+        // 9 table buffers (gate/up/down * {q, scales, desc}) + router + bias + 8 scratch
+        assert_eq!(planned_pool_tensors, 19);
+
+        let mut cache = std::collections::HashMap::new();
+        let mut pooled = super::HostRoutedFfn::new(
+            &cuda,
+            moe.clone(),
+            hidden,
+            false,
+            with_shared,
+            pool_cap,
+            &mut cache,
+        )
+        .expect("pooled separate HostRoutedFfn");
+        let mut cpu =
+            super::HostRoutedFfn::new(&cuda, moe.clone(), hidden, false, false, 0, &mut cache)
+                .expect("cpu separate HostRoutedFfn");
+        let expected_shared_aux = moe.shared.as_ref().filter(|_| with_shared).map_or(0, |s| {
+            super::DeviceSharedFfn::planned_aux_bytes(s, hidden).0
+        });
+        let expected_aux = planned_pool_bytes + expected_shared_aux + hidden * 4;
+        assert_eq!(
+            pooled.aux_byte_len(),
+            expected_aux,
+            "planned vs actual aux byte mismatch (shared={with_shared})"
+        );
+        {
+            let pool = pooled.pool.as_ref().expect("separate expert pool");
+            assert_eq!(pool.byte_len(), planned_pool_bytes);
+            assert_eq!(pool.table.cap(), pool_cap);
+            assert_eq!(pool.table.experts(), experts);
+            assert!(!pool.table.is_hot());
+        }
+
+        let gemm = super::prefill::Gemm::new(&cuda, &blas, super::MmaTerms::One);
+        let mut pooled_scratch = super::MoeBatchScratch::default();
+        let mut cpu_scratch = super::MoeBatchScratch::default();
+        let n = 300usize;
+        let xs: Vec<f32> = (0..n * hidden)
+            .map(|i| ((i as f32) * 0.037 - 1.2).cos() * 0.6)
+            .collect();
+        let wrong_xs: Vec<f32> = xs.iter().map(|v| -v).collect();
+        let norm_batch = cuda.alloc_from(&xs).expect("norm_batch");
+        let wrong_batch = cuda.alloc_from(&wrong_xs).expect("wrong_batch");
+        let mut pooled_out = cuda.alloc_f32(n * hidden).expect("pooled out");
+        let mut cpu_out = cuda.alloc_f32(n * hidden).expect("cpu out");
+        let mut wrong_out = cuda.alloc_f32(n * hidden).expect("wrong out");
+        pooled
+            .run_batch_streamed(
+                &gemm,
+                &mut pooled_scratch,
+                &norm_batch,
+                &mut pooled_out,
+                n,
+                true,
+            )
+            .expect("pooled separate prefill");
+        cpu.run_batch_with_shared(&gemm, &mut cpu_scratch, &norm_batch, &mut cpu_out, n)
+            .expect("cpu separate prefill");
+        cpu.run_batch_with_shared(&gemm, &mut cpu_scratch, &wrong_batch, &mut wrong_out, n)
+            .expect("wrong separate prefill");
+        let mut got = vec![0.0f32; n * hidden];
+        let mut want = vec![0.0f32; n * hidden];
+        let mut wrong = vec![0.0f32; n * hidden];
+        pooled_out.download(&cuda, &mut got).expect("dl pooled");
+        cpu_out.download(&cuda, &mut want).expect("dl cpu");
+        wrong_out.download(&cuda, &mut wrong).expect("dl wrong");
+        let diff = mantle_testkit::max_abs_diff_checked(&got, &want, "separate pooled prefill");
+        let wrong_diff =
+            mantle_testkit::max_abs_diff_checked(&got, &wrong, "separate wrong prefill");
+        let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        eprintln!(
+            "separate pooled prefill (shared={with_shared}): diff={diff:.2e} wrong={wrong_diff:.2e} scale={scale:.2e}"
+        );
+        assert!(scale > 1e-3, "prefill output too small to discriminate");
+        assert!(
+            wrong_diff > 0.1 * scale,
+            "prefill wrong-input error {wrong_diff:.2e} too small against scale {scale:.2e}"
+        );
+        assert!(
+            diff < 2e-2 * scale,
+            "separate pooled prefill diff {diff:.2e} against scale {scale:.2e} (shared={with_shared})"
+        );
+        {
+            let pool = pooled.pool.as_ref().expect("pool");
+            assert_eq!(
+                pool.counts.iter().sum::<u64>(),
+                (n * top_k) as u64,
+                "prefill must count every route slot"
+            );
+            assert!(!pool.table.is_hot(), "prefill leaves descriptors aligned");
+        }
+
+        let norm_dev = cuda.alloc_f32(hidden).expect("norm_dev");
+        let mut pooled_proj = cuda.alloc_f32(hidden).expect("pooled proj");
+        let mut cpu_proj = cuda.alloc_f32(hidden).expect("cpu proj");
+        for step in 0..8usize {
+            let x: Vec<f32> = (0..hidden)
+                .map(|i| (((i + step * 13) as f32) * 0.11).sin() * 0.7)
+                .collect();
+            norm_dev.upload(&cuda, &x).expect("upload norm");
+            pooled
+                .run_with_shared(
+                    &cuda,
+                    &blas,
+                    super::Int8Decode::Fast,
+                    &norm_dev,
+                    &mut pooled_proj,
+                )
+                .expect("pooled separate decode");
+            cpu.run_with_shared(
+                &cuda,
+                &blas,
+                super::Int8Decode::Fast,
+                &norm_dev,
+                &mut cpu_proj,
+            )
+            .expect("cpu separate decode");
+            let mut got = vec![0.0f32; hidden];
+            let mut want = vec![0.0f32; hidden];
+            pooled_proj.download(&cuda, &mut got).expect("dl pooled");
+            cpu_proj.download(&cuda, &mut want).expect("dl cpu");
+            let diff = mantle_testkit::max_abs_diff_checked(&got, &want, "separate pooled decode");
+            let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            eprintln!(
+                "separate pooled decode (shared={with_shared}) step {step}: diff={diff:.2e} scale={scale:.2e}"
+            );
+            assert!(scale > 1e-3, "decode output too small to discriminate");
+            assert!(
+                diff < 2e-2 * scale,
+                "separate pooled decode diff {diff:.2e} against scale {scale:.2e} (shared={with_shared}, step {step})"
+            );
+        }
+        {
+            let pool = pooled.pool.as_ref().expect("pool");
+            assert!(pool.table.is_hot(), "decode must load the hot expert set");
+            assert!(
+                (0..experts).any(|e| pool.table.is_resident(e)),
+                "hot set must hold at least one expert"
+            );
+            assert!(
+                pool.gpu_slots > 0,
+                "decode must serve at least one route slot from the device pool"
+            );
+            assert!(
+                pool.cpu_slots > 0,
+                "decode must leave at least one route slot on the host"
+            );
+        }
+
+        // Exercise hot -> aligned -> hot transition (second turn prefill + decode).
+        let n2 = 24usize;
+        let xs2: Vec<f32> = (0..n2 * hidden)
+            .map(|i| ((i as f32) * 0.071 + 0.5).sin() * 0.55)
+            .collect();
+        let norm_batch2 = cuda.alloc_from(&xs2).expect("norm_batch2");
+        let mut pooled_out2 = cuda.alloc_f32(n2 * hidden).expect("pooled out2");
+        let mut cpu_out2 = cuda.alloc_f32(n2 * hidden).expect("cpu out2");
+        pooled
+            .run_batch_streamed(
+                &gemm,
+                &mut pooled_scratch,
+                &norm_batch2,
+                &mut pooled_out2,
+                n2,
+                true,
+            )
+            .expect("second-turn pooled prefill");
+        cpu.run_batch_with_shared(&gemm, &mut cpu_scratch, &norm_batch2, &mut cpu_out2, n2)
+            .expect("second-turn cpu prefill");
+        let mut got2 = vec![0.0f32; n2 * hidden];
+        let mut want2 = vec![0.0f32; n2 * hidden];
+        pooled_out2.download(&cuda, &mut got2).expect("dl pooled2");
+        cpu_out2.download(&cuda, &mut want2).expect("dl cpu2");
+        let diff2 = mantle_testkit::max_abs_diff_checked(&got2, &want2, "second-turn prefill");
+        let scale2 = want2.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(scale2 > 1e-3);
+        assert!(
+            diff2 < 2e-2 * scale2,
+            "second-turn prefill diff {diff2:.2e} vs scale {scale2:.2e} (shared={with_shared})"
+        );
+        assert!(
+            !pooled.pool.as_ref().expect("pool").table.is_hot(),
+            "second-turn prefill restores aligned descriptors"
+        );
+        norm_dev
+            .upload(&cuda, &xs2[..hidden])
+            .expect("upload norm2");
+        pooled
+            .run_with_shared(
+                &cuda,
+                &blas,
+                super::Int8Decode::Fast,
+                &norm_dev,
+                &mut pooled_proj,
+            )
+            .expect("second-turn decode");
+        cpu.run_with_shared(
+            &cuda,
+            &blas,
+            super::Int8Decode::Fast,
+            &norm_dev,
+            &mut cpu_proj,
+        )
+        .expect("second-turn cpu decode");
+        let mut got_d2 = vec![0.0f32; hidden];
+        let mut want_d2 = vec![0.0f32; hidden];
+        pooled_proj.download(&cuda, &mut got_d2).expect("dl d2");
+        cpu_proj.download(&cuda, &mut want_d2).expect("dl cpu d2");
+        let diff_d2 = mantle_testkit::max_abs_diff_checked(&got_d2, &want_d2, "second-turn decode");
+        let scale_d2 = want_d2.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(diff_d2 < 2e-2 * scale_d2);
+        assert!(pooled.pool.as_ref().expect("pool").table.is_hot());
+    }
+}
+
+#[test]
+fn host_routed_expert_pool_separate_mixed_formats_and_placement() {
+    let Ok(cuda) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let blas = super::Blas::new(&cuda).expect("blas");
+    let hidden = 64usize;
+    let width = 64usize;
+    let experts = 8usize;
+    let top_k = 2usize;
+    let pool_cap = 3usize;
+
+    // Mixed nq4-32 (even experts) and nq4-64 (odd experts). Bias strongly
+    // toward experts 1, 3, 5 during prefill so expert 0 (nq4-32) is NOT in the
+    // hot set and aliases slot 0 (which holds an nq4-64 expert).
+    let mut moe = synthetic_separate_table_moe(hidden, width, experts, top_k, true);
+    moe.expert_bias.values = vec![-2.0, 3.0, -2.0, 2.5, -2.0, 2.0, -2.0, -2.0];
+    assert!(super::supports_expert_pool(&moe, hidden, false));
+
+    let (planned_pool_bytes, _) =
+        super::planned_host_pool_bytes(&moe, hidden, false, pool_cap).expect("planned bytes");
+    let mut cache = std::collections::HashMap::new();
+    let mut pooled = super::HostRoutedFfn::new(
+        &cuda,
+        moe.clone(),
+        hidden,
+        false,
+        false,
+        pool_cap,
+        &mut cache,
+    )
+    .expect("mixed separate HostRoutedFfn");
+    let mut cpu =
+        super::HostRoutedFfn::new(&cuda, moe.clone(), hidden, false, false, 0, &mut cache)
+            .expect("mixed cpu HostRoutedFfn");
+    assert_eq!(
+        pooled.pool.as_ref().expect("pool").byte_len(),
+        planned_pool_bytes
+    );
+    assert_eq!(pooled.aux_byte_len(), planned_pool_bytes + hidden * 4);
+
+    let gemm = super::prefill::Gemm::new(&cuda, &blas, super::MmaTerms::One);
+    let mut pooled_scratch = super::MoeBatchScratch::default();
+    let mut cpu_scratch = super::MoeBatchScratch::default();
+    let n = 32usize;
+    let xs: Vec<f32> = (0..n * hidden)
+        .map(|i| ((i as f32) * 0.053).sin() * 0.5)
+        .collect();
+    let norm_batch = cuda.alloc_from(&xs).expect("norm_batch");
+    let mut pooled_out = cuda.alloc_f32(n * hidden).expect("pooled out");
+    let mut cpu_out = cuda.alloc_f32(n * hidden).expect("cpu out");
+    pooled
+        .run_batch_streamed(
+            &gemm,
+            &mut pooled_scratch,
+            &norm_batch,
+            &mut pooled_out,
+            n,
+            true,
+        )
+        .expect("mixed prefill");
+    cpu.run_batch_with_shared(&gemm, &mut cpu_scratch, &norm_batch, &mut cpu_out, n)
+        .expect("mixed cpu prefill");
+    let mut got = vec![0.0f32; n * hidden];
+    let mut want = vec![0.0f32; n * hidden];
+    pooled_out.download(&cuda, &mut got).expect("dl pooled");
+    cpu_out.download(&cuda, &mut want).expect("dl cpu");
+    let diff = mantle_testkit::max_abs_diff_checked(&got, &want, "mixed prefill");
+    let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(scale > 1e-3 && diff < 2e-2 * scale);
+
+    // Lower bias on expert 3 & 5 for decode so some decode slots route to a
+    // non-resident nq4-32 expert while slot 0 holds a resident nq4-64 expert.
+    let norm_dev = cuda.alloc_from(&xs[..hidden]).expect("norm_dev");
+    let mut pooled_proj = cuda.alloc_f32(hidden).expect("pooled proj");
+    let mut cpu_proj = cuda.alloc_f32(hidden).expect("cpu proj");
+    pooled
+        .run_with_shared(
+            &cuda,
+            &blas,
+            super::Int8Decode::Fast,
+            &norm_dev,
+            &mut pooled_proj,
+        )
+        .expect("mixed decode");
+    cpu.run_with_shared(
+        &cuda,
+        &blas,
+        super::Int8Decode::Fast,
+        &norm_dev,
+        &mut cpu_proj,
+    )
+    .expect("mixed cpu decode");
+    let mut got_d = vec![0.0f32; hidden];
+    let mut want_d = vec![0.0f32; hidden];
+    pooled_proj.download(&cuda, &mut got_d).expect("dl mixed");
+    cpu_proj.download(&cuda, &mut want_d).expect("dl cpu mixed");
+    let diff_d = mantle_testkit::max_abs_diff_checked(&got_d, &want_d, "mixed decode");
+    let scale_d = want_d.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(scale_d > 1e-3 && diff_d < 2e-2 * scale_d);
+    let pool = pooled.pool.as_ref().expect("pool");
+    assert!(pool.table.is_hot());
+    assert!(!pool.table.is_resident(0), "expert 0 must alias slot 0");
+    assert!(pool.table.is_resident(1), "biased expert 1 must be hot");
+
+    // Verify `plan_host_expert_pools` and `planned_aux_bytes_with` on an
+    // Instance whose MoE layers use `MoEExperts::Separate`.
+    let mut instance = load_tiny_inkling_nq4(64);
+    let inst_hidden = instance.config.embedding_length;
+    let sep_moe = synthetic_separate_table_moe(inst_hidden, 32, 8, 2, false);
+    for layer in &mut instance.layers {
+        if layer.moe.is_some() {
+            layer.moe = Some(sep_moe.clone());
+        }
+    }
+    let layers = instance.layers.len();
+    let all_host = vec![false; layers];
+    let no_shared = vec![false; layers];
+    let scratch = scratch_bytes(&dims_of(&instance).expect("dims")).expect("scratch");
+    let mut routers = vec![true; layers];
+    let base = super::host_placement_running_base(
+        &instance,
+        &all_host,
+        &no_shared,
+        &routers,
+        DeviceKvType::F16,
+        1,
+        scratch,
+        false,
+        true,
+        64,
+        64,
+    )
+    .expect("separate host base");
+    let planned = super::plan_host_expert_pools(
+        &instance,
+        &all_host,
+        &no_shared,
+        &mut routers,
+        DeviceKvType::F16,
+        1,
+        base.saturating_add(256 << 20),
+        scratch,
+        false,
+        true,
+        64,
+        64,
+    )
+    .expect("separate pool plan");
+    let mut pooled_layers = 0usize;
+    for (index, layer) in instance.layers.iter().enumerate() {
+        let Some(layer_moe) = &layer.moe else {
+            assert_eq!(planned[index], 0);
+            continue;
+        };
+        if planned[index] > 0 {
+            pooled_layers += 1;
+            assert!(super::supports_expert_pool(
+                layer_moe,
+                inst_hidden,
+                no_shared[index]
+            ));
+            assert!(planned[index] <= layer_moe.experts.len());
+            assert!(!routers[index], "pooled separate layer drops its router");
+        }
+    }
+    assert!(
+        pooled_layers > 0,
+        "leftover VRAM must pool separate-expert MoE layers"
+    );
+    let (aux_without_pools, _) = super::planned_aux_bytes_with(
+        &instance,
+        &all_host,
+        &no_shared,
+        &vec![false; layers],
+        &vec![0; layers],
+        1,
+    )
+    .expect("aux without pools");
+    let (aux_with_pools, _) =
+        super::planned_aux_bytes_with(&instance, &all_host, &no_shared, &routers, &planned, 1)
+            .expect("aux with pools");
+    let mut expected_delta = 0usize;
+    for (index, layer) in instance.layers.iter().enumerate() {
+        if planned[index] > 0
+            && let Some(layer_moe) = &layer.moe
+        {
+            let (pb, _) =
+                super::planned_host_pool_bytes(layer_moe, inst_hidden, false, planned[index])
+                    .expect("layer pool bytes");
+            expected_delta += pb + inst_hidden * 4;
+        }
+    }
+    assert_eq!(aux_with_pools - aux_without_pools, expected_delta);
+}
+
 #[test]
 fn host_shared_placement_respects_vram_budget_and_falls_back_cleanly() {
     let qwen4_path =
