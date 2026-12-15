@@ -267,6 +267,31 @@ fn unimplemented_rope_types_fail_by_name() {
 }
 
 #[test]
+fn default_rope_ignores_a_stray_factor() {
+    // HF's default rope never reads `factor`, so a config that carries one
+    // still rotates unscaled.
+    let legacy =
+        br#"{"model_type": "llama", "rope_scaling": {"rope_type": "default", "factor": 8.0}}"#;
+    let cfg = load_hf_config_bytes(legacy).expect("load");
+    assert_eq!(rope_scaling_for_config(&cfg), Ok(None));
+
+    let untyped = br#"{"model_type": "llama", "rope_scaling": {"type": "", "factor": 8.0}}"#;
+    let cfg = load_hf_config_bytes(untyped).expect("load");
+    assert_eq!(rope_scaling_for_config(&cfg), Ok(None));
+
+    let nested = br#"{
+        "model_type": "gemma4", "hidden_size": 128, "num_attention_heads": 2, "head_dim": 64,
+        "rope_parameters": {
+            "full_attention": {"rope_type": "default", "factor": 8.0, "rope_theta": 1e6}
+        }
+    }"#;
+    let cfg = load_hf_config_bytes(nested).expect("load");
+    let (inv, _) = layer_rope_for_config(&cfg, "full_attention", 64).expect("layer");
+    let unscaled = default_inv_freq(1e6, 64);
+    assert_eq!(inv, unscaled, "a default profile must not scale");
+}
+
+#[test]
 fn proportional_rope_divides_by_factor() {
     let profile = |factor: f64| RopeParams {
         rope_type: "proportional".to_string(),

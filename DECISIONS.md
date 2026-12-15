@@ -807,13 +807,16 @@ Decision:
 4. A non-zero `llama_4_scaling_beta` fails the load. It scales queries by
    `1 + beta * ln(1 + floor(pos / original_max_position_embeddings))` and no
    attention path applies a position-dependent query scale.
+5. A `default` (or untyped) profile carrying a `factor` rotates unscaled, as HF
+   does: its default RoPE reads no `factor`, so the key only draws a warning.
 
 Consequences: Gemma 3 4B and larger (linear factor 8) now rotate sliding layers
 at their own base. Loom-Swift-Mini-3's global layers move from base 10000 to
 1e6. Configs with an unimplemented scaling type, and Ministral 3 and
 Nemotron-Labs-Sigma (`llama_4_scaling_beta` 0.1), refuse to load until the
-mechanism exists. Gemma 3 270M and every other local model keep bit-identical
-frequencies.
+mechanism exists. A `default` profile that carried a `factor` now rotates
+unscaled instead of linearly. Gemma 3 270M and every other local model keep
+bit-identical frequencies.
 
 ## Notes
 

@@ -150,15 +150,11 @@ fn rope_scaling_from_values(
     }
     let rope_type = rope_type.to_lowercase();
 
-    let rope_type = if rope_type.is_empty() || rope_type == "default" {
-        if factor > 0.0 {
-            "linear".to_string()
-        } else {
-            return Ok(None);
-        }
-    } else {
-        rope_type
-    };
+    // HF's default RoPE reads no `factor`: the key draws a warning and stays
+    // unapplied, so a stray one never turns the profile linear.
+    if rope_type.is_empty() || rope_type == "default" {
+        return Ok(None);
+    }
 
     // `dynamic` rescales the base from the live sequence length and
     // `longrope` needs per-dimension factor lists; the load-time tables can
