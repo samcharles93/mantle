@@ -224,8 +224,11 @@ struct RunArgs {
     #[arg(short = 's', long)]
     system: Option<String>,
 
-    #[arg(help = "Continue the last saved conversation with this model (one model only)")]
-    #[arg(long = "continue", short = 'C')]
+    #[arg(
+        long = "continue",
+        short = 'C',
+        help = "Continue the last saved conversation with this model (one model only)"
+    )]
     continue_chat: bool,
 
     /// Maximum tokens to generate; -1 means until the model stops or the

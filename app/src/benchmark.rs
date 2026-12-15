@@ -97,11 +97,11 @@ pub struct BenchmarkArgs {
     #[arg(long = "cold")]
     pub cold: bool,
 
-    #[arg(help = "Tokens per sequence; 0 for prefill only, negative for unbounded single-sequence generation")]
     #[arg(
         short = 'n',
         long = "steps",
         default_value_t = 128,
+        help = "Tokens per sequence; 0 for prefill only, negative for unbounded single-sequence generation",
         allow_hyphen_values = true
     )]
     pub steps: i64,
@@ -126,8 +126,12 @@ pub struct BenchmarkArgs {
     #[arg(long = "mtp-steps", env = "MANTLE_MTP_STEPS")]
     pub mtp_steps: Option<usize>,
 
-    #[arg(help = "Concurrent greedy sequences (CPU or CUDA); batched conversations require --cold")]
-    #[arg(short = 'b', long = "batch", default_value_t = 1)]
+    #[arg(
+        short = 'b',
+        long = "batch",
+        default_value_t = 1,
+        help = "Concurrent greedy sequences (CPU or CUDA); batched conversations require --cold"
+    )]
     pub batch: usize,
 }
 
