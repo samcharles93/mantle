@@ -883,8 +883,156 @@ __device__ __forceinline__ float qd_table_row_dot(
   return sum;
 }
 
-// Each warp (or `W`-warp group) owns one row of one segment, so the format
-// branch is warp-uniform.
+// Multi-row full-warp level-table dot product: loads each 16-byte activation
+// half-block and its scale once in registers and accumulates into `acc[0..kRows)`
+// for consecutive rows sharing one format and scale geometry.
+template <typename Format, int kRows, bool kScaleByWeight>
+__device__ __forceinline__ void qd_table_rows_dot_core(
+    const uint8_t *__restrict__ wbase, const uint16_t *__restrict__ sbase,
+    int groups_per_row, int gshift, int row0, int rows,
+    const int8_t *__restrict__ xq, const float *__restrict__ xs,
+    int blocks_per_row, int cols, int lane, float weight, float acc[kRows]) {
+  const int full_blocks = min(blocks_per_row, cols >> 5);
+  const int half = lane & 1;
+  const int lane_blk = lane >> 1;
+  const size_t row_bytes = Format::row_bytes(blocks_per_row);
+
+  int b = 0;
+  for (; b + QD_BLOCKS_PER_STEP <= full_blocks; b += QD_BLOCKS_PER_STEP) {
+    const int blk = b + lane_blk;
+    const uint4 x = *reinterpret_cast<const uint4 *>(
+        xq + static_cast<size_t>(b) * QD_BLOCK + lane * 16);
+    const float xs_val =
+        kScaleByWeight ? (__ldg(xs + blk) * weight) : __ldg(xs + blk);
+    const int gidx = blk >> gshift;
+    Format::template accum_rows_half16<kRows>(
+        wbase, row_bytes, sbase, groups_per_row, row0, rows, blk, half, gidx, x,
+        xs_val, acc);
+  }
+  if (b < full_blocks) {
+    const int blk = b + lane_blk;
+    if (blk < full_blocks) {
+      const uint4 x = *reinterpret_cast<const uint4 *>(
+          xq + static_cast<size_t>(blk) * QD_BLOCK + half * 16);
+      const float xs_val =
+          kScaleByWeight ? (__ldg(xs + blk) * weight) : __ldg(xs + blk);
+      const int gidx = blk >> gshift;
+      Format::template accum_rows_half16<kRows>(
+          wbase, row_bytes, sbase, groups_per_row, row0, rows, blk, half, gidx,
+          x, xs_val, acc);
+    }
+  }
+  if (full_blocks < blocks_per_row) {
+    const int rem = cols - (full_blocks << 5);
+    if (rem > 0 && lane < rem) {
+      const int blk = full_blocks;
+      const float xs_val =
+          kScaleByWeight ? (__ldg(xs + blk) * weight) : __ldg(xs + blk);
+      const int gidx = blk >> gshift;
+      const int xv = __ldg(xq + static_cast<size_t>(blk) * QD_BLOCK + lane);
+#pragma unroll
+      for (int r = 0; r < kRows; r++) {
+        if (row0 + r >= rows)
+          break;
+        const uint8_t *wrow = wbase + static_cast<size_t>(r) * row_bytes;
+        const float sc =
+            table_bf16_to_f32(
+                __ldg(sbase + static_cast<size_t>(r) * groups_per_row + gidx)) *
+            xs_val;
+        const int qv = Format::weight1(wrow, blk, lane);
+        acc[r] =
+            fmaf(sc * static_cast<float>(qv), static_cast<float>(xv), acc[r]);
+      }
+    }
+  }
+}
+
+// Format-specialized multi-row decode kernel: keeps register pressure to a
+// single format (avoiding the 4-format switch bloat) and shares each loaded
+// activation half-block across `ROWS` consecutive output rows.
+template <typename Format, int ROWS>
+__global__ void quant_decode_table_dp4a_fmt_multi_kernel(
+    QuantDecodeTableSegArray sa, const int8_t *__restrict__ xq,
+    const float *__restrict__ xs, int cols, int blocks_per_row) {
+  const int lane = threadIdx.x & (QD_WARP - 1);
+  const int warp = threadIdx.x / QD_WARP;
+  const int warps_per_block = blockDim.x / QD_WARP;
+  const int grow0 = (blockIdx.x * warps_per_block + warp) * ROWS;
+  if (grow0 >= sa.totalRows)
+    return;
+  MANTLE_PDL_WAIT();
+
+  int seg = 0;
+  int lrow = grow0;
+  qd_seg_advance(sa, seg, lrow);
+
+  if (lrow + ROWS <= sa.seg[seg].rows) {
+    const QuantDecodeTableSeg &s = sa.seg[seg];
+    const size_t row_bytes = Format::row_bytes(blocks_per_row);
+    float sum[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; r++)
+      sum[r] = 0.0f;
+    qd_table_rows_dot_core<Format, ROWS, false>(
+        s.q + static_cast<size_t>(lrow) * row_bytes,
+        s.scales + static_cast<size_t>(lrow) * s.groupsPerRow, s.groupsPerRow,
+        s.gshift, lrow, s.rows, xq, xs, blocks_per_row, cols, lane, 1.0f, sum);
+#pragma unroll
+    for (int r = 0; r < ROWS; r++) {
+      const float total = qd_warp_reduce_sum(sum[r]);
+      if (lane == 0)
+        s.y[lrow + r] = total;
+    }
+    return;
+  }
+
+  for (int r = 0; r < ROWS; r++) {
+    const int grow = grow0 + r;
+    if (grow >= sa.totalRows)
+      break;
+    qd_seg_advance(sa, seg, lrow);
+    const QuantDecodeTableSeg &s = sa.seg[seg];
+    const size_t row_bytes = Format::row_bytes(blocks_per_row);
+    float sum1[1] = {0.0f};
+    qd_table_rows_dot_core<Format, 1, false>(
+        s.q + static_cast<size_t>(lrow) * row_bytes,
+        s.scales + static_cast<size_t>(lrow) * s.groupsPerRow, s.groupsPerRow,
+        s.gshift, lrow, s.rows, xq, xs, blocks_per_row, cols, lane, 1.0f, sum1);
+    const float total = qd_warp_reduce_sum(sum1[0]);
+    if (lane == 0)
+      s.y[lrow] = total;
+    lrow++;
+  }
+}
+
+// Format-specialized split-K decode kernel (1 row per `W` warps) without the
+// 4-format runtime switch, keeping register pressure minimal per format.
+template <typename Format, int W>
+__global__ void quant_decode_table_dp4a_fmt_split_kernel(
+    QuantDecodeTableSegArray sa, const int8_t *__restrict__ xq,
+    const float *__restrict__ xs, int cols, int blocksPerRow) {
+  const int lane = threadIdx.x & (QD_WARP - 1);
+  const int warp = threadIdx.x / QD_WARP;
+  const int warps_per_block = blockDim.x / QD_WARP;
+  const int rows_per_block = warps_per_block / W;
+  const int warp_in_row = warp % W;
+  const int grow = blockIdx.x * rows_per_block + warp / W;
+  int seg = 0;
+  int lrow = grow;
+  qd_seg_advance(sa, seg, lrow);
+  const bool active = grow < sa.totalRows && lrow < sa.seg[seg].rows;
+  MANTLE_PDL_WAIT();
+  float sum = 0.0f;
+  if (active) {
+    sum = qd_table_row_dot<Format>(sa.seg[seg], lrow, xq, xs, blocksPerRow,
+                                   cols, lane, warp_in_row, W);
+  }
+  const float total = qd_reduce_row_split<W>(sum, lane, warp);
+  if (active && warp_in_row == 0 && lane == 0)
+    sa.seg[seg].y[lrow] = total;
+}
+
+// Mixed-format fallback when a multi-segment call mixes table formats.
 template <int W>
 __global__ void quant_decode_table_dp4a_kernel(QuantDecodeTableSegArray sa,
                                                const int8_t *__restrict__ xq,
@@ -1217,6 +1365,73 @@ int mantleCudaQuantDecodeTableDp4a(const uint8_t *const *qs,
     return cudaErrorInvalidValue;
   sa.nSegs = nSegs;
   sa.totalRows = static_cast<int>(total);
+  bool uniform = true;
+  for (int i = 1; i < nSegs; i++) {
+    if (formats[i] != formats[0]) {
+      uniform = false;
+      break;
+    }
+  }
+  if (uniform) {
+    const int threads = QD_ROWS_PER_BLOCK * QD_WARP;
+    const size_t hi = (smCount > 0) ? (static_cast<size_t>(smCount) * 32) : 1024;
+    const size_t mid = (smCount > 0) ? (static_cast<size_t>(smCount) * 16) : 512;
+    auto launch_fmt = [&](auto fmt_tag) -> int {
+      using Fmt = decltype(fmt_tag);
+      if constexpr (Fmt::kIsNq4) {
+        if (total >= hi) {
+          constexpr int kRows = 4;
+          const int rpb = QD_ROWS_PER_BLOCK * kRows;
+          const unsigned grid = static_cast<unsigned>((total + rpb - 1) / rpb);
+          return static_cast<int>(mantle_launch_pdl(
+              stream, grid, threads, 0,
+              quant_decode_table_dp4a_fmt_multi_kernel<Fmt, kRows>, sa, xq, xs,
+              cols, blocksPerRow));
+        } else if (total >= mid) {
+          constexpr int kRows = 2;
+          const int rpb = QD_ROWS_PER_BLOCK * kRows;
+          const unsigned grid = static_cast<unsigned>((total + rpb - 1) / rpb);
+          return static_cast<int>(mantle_launch_pdl(
+              stream, grid, threads, 0,
+              quant_decode_table_dp4a_fmt_multi_kernel<Fmt, kRows>, sa, xq, xs,
+              cols, blocksPerRow));
+        }
+      }
+      const int w = qd_choose_warps_per_row(total, blocksPerRow, smCount);
+      auto launch_w = [&](auto w_tag) -> int {
+        constexpr int kW = decltype(w_tag)::value;
+        const int t = (kW >= 4) ? (kW * QD_WARP) : (QD_ROWS_PER_BLOCK * QD_WARP);
+        const unsigned g = (kW >= 4)
+                               ? static_cast<unsigned>(total)
+                               : static_cast<unsigned>(
+                                     (total + (QD_ROWS_PER_BLOCK / kW) - 1) /
+                                     (QD_ROWS_PER_BLOCK / kW));
+        return static_cast<int>(mantle_launch_pdl(
+            stream, g, t, 0, quant_decode_table_dp4a_fmt_split_kernel<Fmt, kW>,
+            sa, xq, xs, cols, blocksPerRow));
+      };
+      switch (w) {
+        case 8:
+          return launch_w(std::integral_constant<int, 8>{});
+        case 4:
+          return launch_w(std::integral_constant<int, 4>{});
+        case 2:
+          return launch_w(std::integral_constant<int, 2>{});
+        default:
+          return launch_w(std::integral_constant<int, 1>{});
+      }
+    };
+    switch (formats[0]) {
+      case TABLE_TQ:
+        return launch_fmt(TqFormat{});
+      case TABLE_TC2:
+        return launch_fmt(TcFormat<2>{});
+      case TABLE_TC3:
+        return launch_fmt(TcFormat<3>{});
+      default:
+        return launch_fmt(Nq4Format{});
+    }
+  }
   const int w = qd_choose_warps_per_row(total, blocksPerRow, smCount);
   QD_LAUNCH_SPLIT(w, total, stream, quant_decode_table_dp4a_kernel, sa, xq, xs,
                   cols, blocksPerRow);
@@ -1279,62 +1494,12 @@ __device__ __forceinline__ void qd_table_rows_dot_accum(
     const QuantTableExpertDesc &d, int row0, int rows,
     const int8_t *__restrict__ xq, const float *__restrict__ xs,
     int blocks_per_row, int cols, int lane, float weight, float acc[kRows]) {
-  const int full_blocks = min(blocks_per_row, cols >> 5);
-  const int half = lane & 1;
-  const int lane_blk = lane >> 1;
   const size_t row_bytes = Format::row_bytes(blocks_per_row);
-  const uint8_t *wbase = qBase + d.qOff + static_cast<size_t>(row0) * row_bytes;
-  const uint16_t *sbase =
-      scalesBase + d.scaleOff + static_cast<size_t>(row0) * d.groupsPerRow;
-
-  int b = 0;
-  for (; b + QD_BLOCKS_PER_STEP <= full_blocks; b += QD_BLOCKS_PER_STEP) {
-    const int blk = b + lane_blk;
-    const uint4 x = *reinterpret_cast<const uint4 *>(
-        xq + static_cast<size_t>(b) * QD_BLOCK + lane * 16);
-    const float xs_val =
-        kScaleByWeight ? (__ldg(xs + blk) * weight) : __ldg(xs + blk);
-    const int gidx = blk >> d.gshift;
-    Format::template accum_rows_half16<kRows>(
-        wbase, row_bytes, sbase, d.groupsPerRow, row0, rows, blk, half, gidx, x,
-        xs_val, acc);
-  }
-  if (b < full_blocks) {
-    const int blk = b + lane_blk;
-    if (blk < full_blocks) {
-      const uint4 x = *reinterpret_cast<const uint4 *>(
-          xq + static_cast<size_t>(blk) * QD_BLOCK + half * 16);
-      const float xs_val =
-          kScaleByWeight ? (__ldg(xs + blk) * weight) : __ldg(xs + blk);
-      const int gidx = blk >> d.gshift;
-      Format::template accum_rows_half16<kRows>(
-          wbase, row_bytes, sbase, d.groupsPerRow, row0, rows, blk, half, gidx,
-          x, xs_val, acc);
-    }
-  }
-  if (full_blocks < blocks_per_row) {
-    const int rem = cols - (full_blocks << 5);
-    if (rem > 0 && lane < rem) {
-      const int blk = full_blocks;
-      const float xs_val =
-          kScaleByWeight ? (__ldg(xs + blk) * weight) : __ldg(xs + blk);
-      const int gidx = blk >> d.gshift;
-      const int xv = __ldg(xq + static_cast<size_t>(blk) * QD_BLOCK + lane);
-#pragma unroll
-      for (int r = 0; r < kRows; r++) {
-        if (row0 + r >= rows)
-          break;
-        const uint8_t *wrow = wbase + static_cast<size_t>(r) * row_bytes;
-        const float sc =
-            table_bf16_to_f32(
-                __ldg(sbase + static_cast<size_t>(r) * d.groupsPerRow + gidx)) *
-            xs_val;
-        const int qv = Format::weight1(wrow, blk, lane);
-        acc[r] =
-            fmaf(sc * static_cast<float>(qv), static_cast<float>(xv), acc[r]);
-      }
-    }
-  }
+  qd_table_rows_dot_core<Format, kRows, kScaleByWeight>(
+      qBase + d.qOff + static_cast<size_t>(row0) * row_bytes,
+      scalesBase + d.scaleOff + static_cast<size_t>(row0) * d.groupsPerRow,
+      d.groupsPerRow, d.gshift, row0, rows, xq, xs, blocks_per_row, cols, lane,
+      weight, acc);
 }
 
 // 16-lane half-warp level-table dot product for `blocks_per_row <= 16`
