@@ -820,4 +820,5 @@ bit-identical frequencies.
 
 ## Notes
 
+- **2026-12-16 — Nested `hidden_activation` is read:** Gemma 3 4B and Gemma 4 declare `gelu_pytorch_tanh` under `text_config`, and `merge_text_config_missing` never copied it, so both ran the SiLU default. Against the HF reference the layer-0 FFN output of Gemma 3 4B was 3.6% off and the residual 25% off by layer 33; the merge now fills an empty top-level value.
 - **2026-12-12 — No THP weight repacking:** `perf stat` across dense (2G–15G BF16) and MoE (8.8G–33G) models on Linux 7.3 showed dTLB page walks cost <0.75% of P-core cycles (<0.4% E-core), so eager THP repacking of `mmap`'d weights is skipped.

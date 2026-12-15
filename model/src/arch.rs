@@ -1139,6 +1139,11 @@ fn merge_text_config_missing(cfg: &mut HFConfig, root: &Value) -> Result<(), Mod
 
     fill_positive_float!(attn_logit_softcapping);
     fill_positive_float!(final_logit_softcapping);
+    // Gemma 3 and Gemma 4 keep `hidden_activation` under `text_config`; missing
+    // the merge left them on the SiLU default instead of gelu_pytorch_tanh.
+    if cfg.hidden_activation.is_empty() && !text.hidden_activation.is_empty() {
+        cfg.hidden_activation = text.hidden_activation.clone();
+    }
 
     fill_int!(moe_intermediate_size);
     fill_int!(num_dense_layers);
