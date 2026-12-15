@@ -226,26 +226,16 @@ impl Session {
         Ok(Some(event))
     }
 
-    fn output(&mut self, event: Option<StreamEvent>) -> Option<Value> {
-        let (id, _) = self.active.as_ref()?;
-        match event {
-            Some(StreamEvent::TextDelta(delta)) => {
-                return Some(json!({
-                    "type":"response.output_text.delta","response_id":id,"output_index":0,"content_index":0,"delta":delta
-                }));
-            }
-            Some(StreamEvent::ReasoningDelta(_)) => return None,
-            _ => {}
-        }
-        let (id, _) = self.active.take()?;
+    fn finish(&mut self, event: Option<StreamEvent>) -> Value {
+        let (id, _) = self.active.take().expect("active response");
         let err = match event {
             Some(StreamEvent::Done(outcome)) => {
                 self.messages.push(assistant_message_from_outcome(&outcome));
-                return Some(json!({"type":"response.done","response":{
-                    "id":id,"status":"completed","output":[{"type":"message","role":"assistant",
+                return json!({"type":"response.done","response":{
+                    "id":id,"status":"completed","output":[{"type":"message","id":format!("msg_{id}"),"role":"assistant",
                     "content":[{"type":"output_text","text":outcome.text}]}],
                     "usage":{"input_tokens":outcome.input_tokens,"output_tokens":outcome.output_tokens}
-                }}));
+                }});
             }
             Some(StreamEvent::Error(err)) => err,
             Some(StreamEvent::ToolCalls(_)) => {
@@ -253,15 +243,22 @@ impl Session {
             }
             _ => ApiError::internal("generation stream closed before completion"),
         };
-        Some(
-            json!({"type":"response.done","response":{"id":id,"status":"failed",
-            "status_details":{"type":"failed","error":error_body(err)},"output":[]}}),
-        )
+        json!({"type":"response.done","response":{"id":id,"status":"failed",
+            "status_details":{"type":"failed","error":error_body(err)},"output":[]}})
     }
 }
 
 fn error_body(err: ApiError) -> Value {
     json!({"type":err.error_type,"code":err.code,"message":err.message})
+}
+
+async fn send(
+    socket: &mut WebSocket,
+    state: &ServeState,
+    mut payload: Value,
+) -> Result<(), axum::Error> {
+    payload["event_id"] = state.store.next_prefixed_id("event_").into();
+    socket.send(Frame::Text(payload.to_string().into())).await
 }
 
 async fn run(mut socket: WebSocket, state: ServeState, model: String) {
@@ -275,19 +272,14 @@ async fn run(mut socket: WebSocket, state: ServeState, model: String) {
         messages: Vec::new(),
         active: None,
     };
-    let mut event = Some(session.info("session.created"));
+    if send(&mut socket, &state, session.info("session.created"))
+        .await
+        .is_err()
+    {
+        return;
+    }
     loop {
-        if let Some(mut payload) = event.take() {
-            payload["event_id"] = state.store.next_prefixed_id("event_").into();
-            if socket
-                .send(Frame::Text(payload.to_string().into()))
-                .await
-                .is_err()
-            {
-                return;
-            }
-        }
-        tokio::select! {
+        let event = tokio::select! {
             frame = socket.recv() => {
                 let result = match frame {
                     Some(Ok(Frame::Text(text))) => serde_json::from_str(&text)
@@ -297,14 +289,38 @@ async fn run(mut socket: WebSocket, state: ServeState, model: String) {
                     Some(Ok(Frame::Ping(_) | Frame::Pong(_))) => continue,
                     _ => return,
                 };
-                event = result.unwrap_or_else(|err| Some(json!({"type":"error","error":error_body(err)})));
+                result.unwrap_or_else(|err| Some(json!({"type":"error","error":error_body(err)})))
             }
             output = async {
                 let (_, stream) = session.active.as_mut().expect("active response");
                 stream.next_event().await
             }, if session.active.is_some() => {
-                event = session.output(output);
+                let (id, _) = session.active.as_ref().expect("active response");
+                match output {
+                    Some(StreamEvent::ReasoningDelta(_)) => None,
+                    Some(StreamEvent::TextDelta(delta)) => Some(json!({
+                        "type":"response.output_text.delta","response_id":id,"item_id":format!("msg_{id}"),
+                        "output_index":0,"content_index":0,"delta":delta
+                    })),
+                    terminal => {
+                        if let Some(StreamEvent::Done(outcome)) = &terminal {
+                            let done = json!({
+                                "type":"response.output_text.done","response_id":id,"item_id":format!("msg_{id}"),
+                                "output_index":0,"content_index":0,"text":outcome.text
+                            });
+                            if send(&mut socket, &state, done).await.is_err() {
+                                return;
+                            }
+                        }
+                        Some(session.finish(terminal))
+                    }
+                }
             }
+        };
+        if let Some(payload) = event
+            && send(&mut socket, &state, payload).await.is_err()
+        {
+            return;
         }
     }
 }

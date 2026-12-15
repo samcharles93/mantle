@@ -583,7 +583,8 @@ impl SlotSession for LoadedSession {
             .inspect_err(|_| self.loaded.turns.reset())
             .map_err(ApiError::from_engine_error)?;
         let stats = ran.result.stats;
-        if stats.cancelled {
+        // Placeholder IDs alone cannot identify the audio behind a cached prefix.
+        if stats.cancelled || !job.media.is_empty() {
             self.loaded.turns.reset();
         }
         let reason = Stop::of(&stats, ran.steps, ran.capped).label();

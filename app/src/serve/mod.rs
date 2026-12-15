@@ -1192,9 +1192,15 @@ mod tests {
                         ws.send(Frame::Binary(vec![1,2].into())).unwrap();
                         send(&mut ws, json!({"type":"response.cancel","response_id":delta["response_id"]}));
                         gate.wait();
+                    } else {
+                        assert_eq!(receive(&mut ws, "response.output_text.done")["text"], "hello");
                     }
                     let done = receive(&mut ws, "response.done");
                     assert_eq!(done["response"]["status"], if cancel {"cancelled"} else {"completed"});
+                    if cancel {
+                        send(&mut ws, json!({"type":"input_audio_buffer.commit"}));
+                        receive(&mut ws, "input_audio_buffer.committed");
+                    }
                     send(&mut ws, json!({"type":"input_audio_buffer.clear"}));
                     receive(&mut ws, "input_audio_buffer.cleared");
                     ws.close(None).unwrap();
