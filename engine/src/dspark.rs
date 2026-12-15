@@ -767,9 +767,14 @@ impl SpeculativeDraft for DSparkModel {
     }
 
     fn room(&self) -> usize {
+        // The verification batch needs n+1 rows on the target, but the draft
+        // also holds the n drafted positions in its own cache, so the smaller
+        // of the two contexts bounds n.
+        let pos = self.target.position();
         self.target
             .max_context()
-            .saturating_sub(self.target.position())
+            .min(self.draft.decoder().max_context())
+            .saturating_sub(pos)
             .saturating_sub(1)
     }
 
@@ -1048,11 +1053,16 @@ fn check_target(config: &DSparkConfig, target: &Instance) -> Result<(), DSparkEr
         )));
     }
     // Speculative verification rolls the target's KV cache back; a recurrent
-    // layer keeps state outside the cache that a rollback cannot restore.
+    // or Mamba layer keeps state outside the cache that a rollback cannot
+    // restore.
     for (index, layer) in target.layers.iter().enumerate() {
-        if layer.is_recurrent || layer.delta_net.is_some() || layer.short_conv.is_some() {
+        if layer.is_recurrent
+            || layer.delta_net.is_some()
+            || layer.short_conv.is_some()
+            || layer.mamba.is_some()
+        {
             return Err(DSparkError::State(format!(
-                "dspark: target layer {index} is recurrent; speculative rollback is unsupported"
+                "dspark: target layer {index} keeps state outside the KV cache; speculative rollback is unsupported"
             )));
         }
     }
