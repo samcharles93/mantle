@@ -1,11 +1,6 @@
 //! `mantle trace`: trace one prompt's prefill to JSON, with a per-tensor
 //! summary file beside it.
 //!
-//! The JSON is written by hand because its exact bytes are fixed: fields in a
-//! set order, `<`, `>` and `&` escaped as `<`, `>` and `&`, and
-//! floats in shortest round-trip form (`f` notation unless the magnitude is
-//! below 1e-6 or at least 1e21).
-//!
 //! Gemma 4 per-layer input vectors are not captured, so the trace omits them
 //! and prints why.
 //!
@@ -14,6 +9,7 @@
 //! placement and caching can be judged against real traffic. `--generate`
 //! continues greedily after the prompt so the file covers decode as well.
 
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{ArgMatches, Args};
@@ -25,6 +21,7 @@ use mantle_tokenizer::from_mcf::TokenizerPaths;
 
 use crate::config;
 use crate::inspect::Exit;
+use crate::staged::StagedOutput;
 use crate::{BackendRequest, Engine, paths, prepare_model, render_prompt};
 
 /// Arguments for `mantle trace`.
@@ -235,15 +232,6 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
     };
     let mut trace = collect(model, &tokens, &plan)
         .map_err(|err| Exit(format!("error: trace prompt: {err}")))?;
-    trace.prompt = prompt.clone();
-    trace.rendered_prompt = prompt_text;
-    trace.tokens = token_ids
-        .iter()
-        .map(|&id| tokenizer.token_string(id).to_string())
-        .collect();
-    if let Ok(next) = tokenizer.decode(&[trace.next_token_id as u32]) {
-        trace.next_token = next;
-    }
 
     if let Some(path) = &args.routing_out {
         let routing = RoutingJson {
@@ -264,6 +252,17 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
     }
     if args.no_activations {
         return Ok(());
+    }
+
+    trace.prompt = prompt;
+    trace.rendered_prompt = prompt_text;
+    trace.token_ids = tokens;
+    trace.tokens = token_ids
+        .iter()
+        .map(|&id| tokenizer.token_string(id).to_string())
+        .collect();
+    if let Ok(next) = tokenizer.decode(&[trace.next_token_id as u32]) {
+        trace.next_token = next;
     }
 
     write_json(&args.out, &TraceJson::new(&trace))
@@ -372,6 +371,7 @@ struct PromptTrace {
 }
 
 /// One token's captures.
+#[derive(Default)]
 struct TokenCapture {
     activations: bool,
     /// Index `layer + 1`: `0` is the embedding output.
@@ -383,9 +383,9 @@ struct TokenCapture {
 }
 
 impl TokenCapture {
-    fn new(layers: usize, activations: bool) -> Self {
+    fn with_activations(layers: usize) -> Self {
         Self {
-            activations,
+            activations: true,
             hidden: vec![Vec::new(); layers + 1],
             attention: vec![Vec::new(); layers],
             ffn: vec![Vec::new(); layers],
@@ -445,16 +445,18 @@ fn collect(model: &mut DenseModel, tokens: &[i32], plan: &Collect) -> Result<Pro
         return Err("no tokens to trace".into());
     }
     let layers = model.instance().layers.len();
-    let mut hidden_states = vec![Vec::new(); layers + 1];
-    let mut attention_outputs = vec![Vec::new(); layers];
-    let mut ffn_outputs = vec![Vec::new(); layers];
-    let mut post_ffn_hidden_states = vec![Vec::new(); layers];
     let mut trace = PromptTrace::default();
+    let mut capture = TokenCapture::default();
+    if plan.activations {
+        capture = TokenCapture::with_activations(layers);
+        trace.hidden_states = vec![Vec::new(); layers + 1];
+        trace.attention_outputs = vec![Vec::new(); layers];
+        trace.ffn_outputs = vec![Vec::new(); layers];
+        trace.post_ffn_hidden_states = vec![Vec::new(); layers];
+    }
 
     model.reset();
-    let mut last = Vec::new();
     for (index, &token) in tokens.iter().enumerate() {
-        let mut capture = TokenCapture::new(layers, plan.activations);
         let logits = model
             .forward_token_with_trace(token, &mut capture)
             .map_err(|err| format!("trace token {index}: {err}"))?;
@@ -465,22 +467,22 @@ fn collect(model: &mut DenseModel, tokens: &[i32], plan: &Collect) -> Result<Pro
         });
         if index + 1 == tokens.len() {
             trace.next_token_id = argmax(&logits) as i32;
-            last = logits;
+            if plan.activations {
+                trace.last_token_logits = logits;
+            }
         }
         if !plan.activations {
             continue;
         }
-        for (state, row) in capture.hidden.into_iter().enumerate() {
-            hidden_states[state].push(row);
-        }
-        for (layer, row) in capture.attention.into_iter().enumerate() {
-            attention_outputs[layer].push(row);
-        }
-        for (layer, row) in capture.ffn.into_iter().enumerate() {
-            ffn_outputs[layer].push(row);
-        }
-        for (layer, row) in capture.post_ffn.into_iter().enumerate() {
-            post_ffn_hidden_states[layer].push(row);
+        for (layers, rows) in [
+            (&mut trace.hidden_states, &mut capture.hidden),
+            (&mut trace.attention_outputs, &mut capture.attention),
+            (&mut trace.ffn_outputs, &mut capture.ffn),
+            (&mut trace.post_ffn_hidden_states, &mut capture.post_ffn),
+        ] {
+            for (layer, row) in layers.iter_mut().zip(rows) {
+                layer.push(std::mem::take(row));
+            }
         }
     }
     let mut next = trace.next_token_id;
@@ -488,7 +490,7 @@ fn collect(model: &mut DenseModel, tokens: &[i32], plan: &Collect) -> Result<Pro
         if plan.stop.contains(&next) {
             break;
         }
-        let mut capture = TokenCapture::new(layers, false);
+        let mut capture = TokenCapture::default();
         let logits = model
             .forward_token_with_trace(next, &mut capture)
             .map_err(|err| format!("generated token {step}: {err}"))?;
@@ -499,12 +501,6 @@ fn collect(model: &mut DenseModel, tokens: &[i32], plan: &Collect) -> Result<Pro
         });
         next = argmax(&logits) as i32;
     }
-    trace.last_token_logits = last;
-    trace.token_ids = tokens.to_vec();
-    trace.hidden_states = hidden_states;
-    trace.attention_outputs = attention_outputs;
-    trace.ffn_outputs = ffn_outputs;
-    trace.post_ffn_hidden_states = post_ffn_hidden_states;
     Ok(trace)
 }
 
@@ -520,7 +516,7 @@ fn argmax(values: &[f32]) -> usize {
 }
 
 /// One tensor's summary statistics.
-#[derive(Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 struct TensorStats {
     shape: Vec<i64>,
     mean: f64,
@@ -533,17 +529,19 @@ struct TensorStats {
 /// Statistics over all rows, with a `[rows, columns]` shape.
 fn matrix_stats(rows: &[Vec<f32>]) -> TensorStats {
     let columns = rows.first().map_or(0, Vec::len);
-    let values: Vec<f32> = rows.iter().flatten().copied().collect();
-    flat_stats(&values, vec![rows.len() as i64, columns as i64])
+    tensor_stats(
+        rows.iter().map(Vec::as_slice),
+        vec![rows.len() as i64, columns as i64],
+    )
 }
 
 /// Statistics over a vector.
 fn vector_stats(values: &[f32]) -> TensorStats {
-    flat_stats(values, vec![values.len() as i64])
+    tensor_stats(std::iter::once(values), vec![values.len() as i64])
 }
 
 /// Three `f64` passes in a fixed order, so the sums always round the same way.
-fn flat_stats(values: &[f32], shape: Vec<i64>) -> TensorStats {
+fn tensor_stats<'a>(rows: impl Iterator<Item = &'a [f32]> + Clone, shape: Vec<i64>) -> TensorStats {
     let mut stats = TensorStats {
         shape,
         mean: 0.0,
@@ -552,29 +550,37 @@ fn flat_stats(values: &[f32], shape: Vec<i64>) -> TensorStats {
         max: 0.0,
         l2: 0.0,
     };
-    let Some((&first, _)) = values.split_first() else {
+    let Some(&first) = rows.clone().find_map(|row| row.first()) else {
         return stats;
     };
-    let count = values.len() as f64;
+    let mut count = 0usize;
     let mut sum = 0.0f64;
     let mut min_v = f64::from(first);
     let mut max_v = min_v;
-    for &value in values {
-        let value = f64::from(value);
-        sum += value;
-        min_v = min_v.min(value);
-        max_v = max_v.max(value);
+    for row in rows.clone() {
+        count += row.len();
+        for &value in row {
+            let value = f64::from(value);
+            sum += value;
+            min_v = min_v.min(value);
+            max_v = max_v.max(value);
+        }
     }
+    let count = count as f64;
     let mean = sum / count;
     let mut sum_sq = 0.0f64;
-    for &value in values {
-        let delta = f64::from(value) - mean;
-        sum_sq += delta * delta;
+    for row in rows.clone() {
+        for &value in row {
+            let delta = f64::from(value) - mean;
+            sum_sq += delta * delta;
+        }
     }
     let mut l2 = 0.0f64;
-    for &value in values {
-        let value = f64::from(value);
-        l2 += value * value;
+    for row in rows {
+        for &value in row {
+            let value = f64::from(value);
+            l2 += value * value;
+        }
     }
     stats.mean = mean;
     stats.std = (sum_sq / count).sqrt();
@@ -585,16 +591,24 @@ fn flat_stats(values: &[f32], shape: Vec<i64>) -> TensorStats {
 }
 
 /// Writes `value` as indented JSON with a trailing newline.
-fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<(), String> {
+fn write_json(
+    path: &Path,
+    value: &impl serde::Serialize,
+) -> Result<(), Box<dyn std::error::Error>> {
     if path.as_os_str().is_empty() {
         return Err("empty output path".into());
     }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        std::fs::create_dir_all(parent)?;
     }
-    let mut out = serde_json::to_vec_pretty(value).map_err(|err| err.to_string())?;
-    out.push(b'\n');
-    std::fs::write(path, out).map_err(|err| err.to_string())
+    let (staged, file) = StagedOutput::create(path)?;
+    let mut out = BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut out, value)?;
+    writeln!(out)?;
+    out.flush()?;
+    drop(out);
+    staged.commit()?;
+    Ok(())
 }
 
 /// The trace file. `inputs_embeds` is `hidden_states[0]`.
@@ -666,6 +680,7 @@ impl<'a> SummaryJson<'a> {
         let per_layer = |layers: &[Vec<Vec<f32>>]| -> Vec<TensorStats> {
             layers.iter().map(|rows| matrix_stats(rows)).collect()
         };
+        let hidden_states = per_layer(&trace.hidden_states);
         Self {
             model_path,
             prompt: &trace.prompt,
@@ -674,8 +689,11 @@ impl<'a> SummaryJson<'a> {
             tokens: &trace.tokens,
             next_token_id: trace.next_token_id,
             next_token: &trace.next_token,
-            inputs_embeds: matrix_stats(trace.hidden_states.first().map_or(&[], Vec::as_slice)),
-            hidden_states: per_layer(&trace.hidden_states),
+            inputs_embeds: hidden_states
+                .first()
+                .cloned()
+                .unwrap_or_else(|| matrix_stats(&[])),
+            hidden_states,
             attention_outputs: per_layer(&trace.attention_outputs),
             ffn_outputs: per_layer(&trace.ffn_outputs),
             post_ffn_hidden_states: per_layer(&trace.post_ffn_hidden_states),
@@ -747,7 +765,13 @@ mod tests {
             stop: &[],
         };
 
-        let routes = routes_of(&mut runner, &prompt, &routing_only);
+        let trace = collect(runner.dense_mut().unwrap(), &prompt, &routing_only).unwrap();
+        assert!(trace.hidden_states.is_empty());
+        assert!(trace.attention_outputs.is_empty());
+        assert!(trace.ffn_outputs.is_empty());
+        assert!(trace.post_ffn_hidden_states.is_empty());
+        assert!(trace.last_token_logits.is_empty());
+        let routes = trace.routes;
         assert_eq!(routes.len(), prompt.len() + 4);
         assert_eq!(routes.iter().filter(|r| r.decode).count(), 4);
         for token in &routes {
@@ -826,6 +850,34 @@ mod tests {
         assert_eq!(layer["min"], -0.25);
         assert_eq!(layer["max"], 5.0);
         assert_eq!(json["last_token_logits"]["shape"], serde_json::json!([2]));
+    }
+
+    #[test]
+    fn matrix_stats_follow_row_order_even_with_empty_rows() {
+        let matrix = matrix_stats(&[vec![], vec![1e20, 1.0], vec![], vec![-1e20, 0.25]]);
+        let vector = vector_stats(&[1e20, 1.0, -1e20, 0.25]);
+        assert_eq!(matrix.shape, [4, 0]);
+        assert_eq!(matrix.mean, 0.0625);
+        assert_eq!(matrix.std.to_bits(), vector.std.to_bits());
+        assert_eq!(matrix.l2.to_bits(), vector.l2.to_bits());
+        assert_eq!(matrix.min, vector.min);
+        assert_eq!(matrix.max, vector.max);
+        assert_eq!(matrix_stats(&[vec![]]).mean, 0.0);
+    }
+
+    #[test]
+    fn streamed_trace_preserves_pretty_bytes_and_survives_a_failed_rewrite() {
+        let (output, file) = StagedOutput::create(Path::new("trace-output.json")).unwrap();
+        drop(file);
+        let trace = small_trace();
+        let value = TraceJson::new(&trace);
+        let mut expected = serde_json::to_vec_pretty(&value).unwrap();
+        expected.push(b'\n');
+        write_json(output.path(), &value).unwrap();
+        assert_eq!(std::fs::read(output.path()).unwrap(), expected);
+        let invalid = std::collections::BTreeMap::from([(vec![1, 2], 3)]);
+        assert!(write_json(output.path(), &invalid).is_err());
+        assert_eq!(std::fs::read(output.path()).unwrap(), expected);
     }
 
     #[test]

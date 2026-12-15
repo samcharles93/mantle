@@ -1,9 +1,4 @@
 //! `mantle inspect`: read-only view of an MCF container.
-//!
-//! The output format is stable, including two quirks: the `tokenizer.json`
-//! summary is dropped entirely on any type mismatch, and the tensor dump offset
-//! is relative to the tensor data section. Output goes to stdout in one write;
-//! errors go to stderr as `error: ...` with exit status 1.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -301,7 +296,9 @@ pub fn run(mut args: InspectArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if opts.vocab {
-        print_vocab(&mut out, &tok_json, &vocab_json, opts.vocab_limit);
+        print_vocab(&mut out, tok.json.vocab, &vocab_json, opts.vocab_limit);
+    } else {
+        drop(tok);
     }
 
     let raws: [(bool, &str, &[u8]); 7] = [
@@ -573,12 +570,9 @@ fn print_parameters(out: &mut Out, cfg: &HfConfigSummary) {
 // ---------------------------------------------------------------------------
 // Tokenizer summary
 
+#[derive(Default)]
 struct TokenizerSummary {
-    tokenizer_type: String,
-    vocab_size: i64,
-    merge_count: i64,
-    added_tokens: i64,
-    special_tokens: i64,
+    json: TokJsonCounts,
     add_bos: bool,
     add_eos: bool,
     bos: String,
@@ -593,9 +587,10 @@ struct TokenizerSummary {
 }
 
 /// The `tokenizer.json` fields the summary reads.
+#[derive(Default)]
 struct TokJsonCounts {
     tokenizer_type: String,
-    vocab: BTreeMap<String, i64>,
+    vocab: Map<String, Value>,
     merges: usize,
     added: usize,
     special: usize,
@@ -603,33 +598,27 @@ struct TokJsonCounts {
 
 /// Returns `None` if any field has the wrong type.
 fn parse_tokenizer_json_strict(raw: &[u8]) -> Option<TokJsonCounts> {
-    let root = serde_json::from_slice::<Value>(raw).ok()?;
-    let mut out = TokJsonCounts {
-        tokenizer_type: String::new(),
-        vocab: BTreeMap::new(),
-        merges: 0,
-        added: 0,
-        special: 0,
-    };
-    let root = match root {
+    let mut out = TokJsonCounts::default();
+    let mut root = match serde_json::from_slice::<Value>(raw).ok()? {
         Value::Null => return Some(out),
         Value::Object(map) => map,
         _ => return None,
     };
-    match root.get("model") {
+    match root.remove("model") {
         None | Some(Value::Null) => {}
-        Some(Value::Object(model)) => {
-            match model.get("type") {
+        Some(Value::Object(mut model)) => {
+            match model.remove("type") {
                 None | Some(Value::Null) => {}
-                Some(Value::String(t)) => out.tokenizer_type = t.clone(),
+                Some(Value::String(t)) => out.tokenizer_type = t,
                 Some(_) => return None,
             }
-            match model.get("vocab") {
+            match model.remove("vocab") {
                 None | Some(Value::Null) => {}
                 Some(Value::Object(vocab)) => {
-                    for (tok, id) in vocab {
-                        out.vocab.insert(tok.clone(), id.as_i64()?);
+                    if !vocab.values().all(Value::is_i64) {
+                        return None;
                     }
+                    out.vocab = vocab;
                 }
                 Some(_) => return None,
             }
@@ -695,33 +684,9 @@ fn lenient_int(m: &Map<String, Value>, key: &str) -> i64 {
 }
 
 fn parse_tokenizer_summary(tok_json: &[u8], tok_cfg: &[u8]) -> TokenizerSummary {
-    let mut out = TokenizerSummary {
-        tokenizer_type: String::new(),
-        vocab_size: 0,
-        merge_count: 0,
-        added_tokens: 0,
-        special_tokens: 0,
-        add_bos: false,
-        add_eos: false,
-        bos: String::new(),
-        eos: String::new(),
-        unk: String::new(),
-        pad: String::new(),
-        bos_id: 0,
-        eos_id: 0,
-        unk_id: 0,
-        pad_id: 0,
-        chat_template: String::new(),
-    };
+    let mut out = TokenizerSummary::default();
     if tok_json.is_empty() {
         return out;
-    }
-    if let Some(tj) = parse_tokenizer_json_strict(tok_json) {
-        out.tokenizer_type = tj.tokenizer_type;
-        out.vocab_size = tj.vocab.len() as i64;
-        out.merge_count = tj.merges as i64;
-        out.added_tokens = tj.added as i64;
-        out.special_tokens = tj.special as i64;
     }
 
     if !tok_cfg.is_empty() {
@@ -760,6 +725,9 @@ fn parse_tokenizer_summary(tok_json: &[u8], tok_cfg: &[u8]) -> TokenizerSummary 
             out.chat_template = parsed.chat_template;
         }
     }
+    // The runtime resolves special IDs even for some tokenizers rejected by
+    // the strict summary. Drop its decoder before retaining the display vocab.
+    out.json = parse_tokenizer_json_strict(tok_json).unwrap_or_default();
     out
 }
 
@@ -774,11 +742,11 @@ fn format_token_info(tok: &str, id: i64) -> String {
 
 fn print_tokenizer_block(out: &mut Out, title: &str, s: &TokenizerSummary, with_template: bool) {
     out.section(title);
-    out.row("tokenizer_type", &s.tokenizer_type);
-    out.row_int("vocab_size", s.vocab_size);
-    out.row_int("merges", s.merge_count);
-    out.row_int("added_tokens", s.added_tokens);
-    out.row_int("special_tokens", s.special_tokens);
+    out.row("tokenizer_type", &s.json.tokenizer_type);
+    out.row_int("vocab_size", s.json.vocab.len() as i64);
+    out.row_int("merges", s.json.merges as i64);
+    out.row_int("added_tokens", s.json.added as i64);
+    out.row_int("special_tokens", s.json.special as i64);
     out.row("add_bos", &s.add_bos.to_string());
     out.row("add_eos", &s.add_eos.to_string());
     out.row("bos", &format_token_info(&s.bos, s.bos_id));
@@ -861,7 +829,8 @@ fn print_tensor_index(
     };
 
     let mut quant_map: BTreeMap<u32, QuantRecord> = BTreeMap::new();
-    if !quant_bytes.is_empty()
+    if show_quant
+        && !quant_bytes.is_empty()
         && let Ok(qi) = QuantInfo::parse(quant_bytes)
     {
         for i in 0..qi.count() {
@@ -943,27 +912,18 @@ fn print_tensor_dump(out: &mut Out, name: &str, index_bytes: &[u8], file: &File)
     out.line(&format!("Offset: {}", entry.data_off));
     out.line(&format!("Size: {}", entry.data_size));
 
-    // The entry offset is used as is, relative to the tensor data section.
-    let (data_off, data_len) = file
+    // The index stores absolute offsets. Check the entire tensor, not just
+    // the prefix being displayed.
+    if file
         .section(SectionType::TENSOR_DATA)
-        .map(|s| (s.offset, s.size))
-        .unwrap_or((0, 0));
-    let wanted_end = entry.data_off.wrapping_add(entry.data_size);
-    if data_len < wanted_end {
-        out.line(&format!(
-            "error: data section too small (len={data_len}) for offset+size={wanted_end}",
-        ));
-    }
-    if entry.data_off >= data_len {
+        .is_none_or(|section| {
+            mcf::validate_tensor_range(entry.data_off, entry.data_size, section).is_err()
+        })
+    {
         out.line("(data offset out of bounds)");
         return;
     }
-    let avail = entry.data_size.min(64).min(data_len - entry.data_off);
-    let Some(abs_start) = data_off.checked_add(entry.data_off) else {
-        out.line("(data offset out of bounds)");
-        return;
-    };
-    let raw = match file.read_range(abs_start, avail) {
+    let raw = match file.read_range(entry.data_off, entry.data_size.min(64)) {
         Ok(bytes) => bytes,
         Err(_) => {
             out.line("(data offset out of bounds)");
@@ -1002,46 +962,52 @@ fn print_tensor_dump(out: &mut Out, name: &str, index_bytes: &[u8], file: &File)
 // ---------------------------------------------------------------------------
 // Vocab
 
-fn print_vocab(out: &mut Out, tok_json: &[u8], vocab_json: &[u8], limit: i64) {
+fn print_vocab(out: &mut Out, tok_vocab: Map<String, Value>, vocab_json: &[u8], limit: i64) {
     out.section("Vocab");
-    let mut entries: BTreeMap<String, i64> = BTreeMap::new();
-    if !vocab_json.is_empty() {
-        // Skip values that are not integers.
-        if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(vocab_json) {
-            for (tok, id) in map {
-                if let Some(id) = id.as_i64() {
-                    entries.insert(tok, id);
-                }
-            }
+    let entries = if vocab_json.is_empty() {
+        tok_vocab
+    } else {
+        drop(tok_vocab);
+        serde_json::from_slice(vocab_json).unwrap_or_default()
+    };
+    // Only the smallest `limit` distinct ids can be displayed. A duplicate
+    // repeats the lexicographically last token once per occurrence.
+    let limit = usize::try_from(limit)
+        .ok()
+        .filter(|&n| n > 0)
+        .unwrap_or(usize::MAX);
+    let mut by_id: BTreeMap<i64, (&str, usize)> = BTreeMap::new();
+    let mut count = 0usize;
+    for (tok, id) in &entries {
+        let Some(id) = id.as_i64() else { continue };
+        count += 1;
+        if by_id.len() == limit && by_id.last_key_value().is_some_and(|(&max, _)| id > max) {
+            continue;
         }
-    } else if !tok_json.is_empty()
-        && let Some(tj) = parse_tokenizer_json_strict(tok_json)
-    {
-        entries = tj.vocab;
+        let (winner, copies) = by_id.entry(id).or_insert((tok.as_str(), 0));
+        *winner = (*winner).max(tok.as_str());
+        *copies += 1;
+        if by_id.len() > limit {
+            by_id.pop_last();
+        }
     }
-    if entries.is_empty() {
+    if count == 0 {
         out.line("(no vocab section)");
         return;
     }
-    let mut by_id: Vec<(i64, &str)> = entries.iter().map(|(t, &id)| (id, t.as_str())).collect();
-    by_id.sort_by_key(|&(id, _)| id);
-    // For duplicate ids, the last key wins.
-    let mut inverse: BTreeMap<i64, &str> = BTreeMap::new();
-    for &(id, tok) in &by_id {
-        inverse.insert(id, tok);
-    }
-    let count = by_id.len();
-    let mut shown = 0i64;
-    for &(id, _) in &by_id {
-        let tok = inverse.get(&id).copied().unwrap_or_default();
+    let mut shown = 0usize;
+    for (id, (tok, copies)) in by_id {
         let safe = crate::text::sanitize_terminal(tok, false);
-        out.line(&format!("{id:6}  {safe}"));
-        shown += 1;
-        if limit > 0 && shown >= limit {
+        let line = format!("{id:6}  {safe}");
+        for _ in 0..copies.min(limit - shown) {
+            out.line(&line);
+            shown += 1;
+        }
+        if shown == limit {
             break;
         }
     }
-    if limit > 0 && (shown as usize) < count {
+    if shown < count {
         out.line(&format!("... ({shown} shown of {count})"));
     }
 }
@@ -1134,4 +1100,74 @@ pub(crate) fn dtype_name(dt: u16) -> String {
         }
     };
     name.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tensor_dump_reads_the_absolute_prefix_only_after_checking_the_whole_range() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("mcf")
+            .join("fixtures")
+            .join("golden.mcf");
+        let file = File::open(path).unwrap();
+        let index = file
+            .read_metadata_section(SectionType::TENSOR_INDEX)
+            .unwrap()
+            .unwrap();
+        let mut out = Out::default();
+        print_tensor_dump(&mut out, "a_f32.weight", &index, &file);
+        let dump = String::from_utf8(out.0).unwrap();
+        assert!(dump.contains("Raw Bytes (first 64):\n00 00 40 c1 66 66 66 bf "));
+
+        let section = file.section(SectionType::TENSOR_DATA).unwrap();
+        for data_off in [0, section.offset + section.size - 64, u64::MAX] {
+            let index = mcf::encode_tensor_index_section(&[mcf::TensorIndexRecord {
+                name: "bad".into(),
+                dtype: DType::U8,
+                shape: vec![65],
+                data_off,
+                data_size: 65,
+            }])
+            .unwrap();
+            let mut out = Out::default();
+            print_tensor_dump(&mut out, "bad", &index, &file);
+            let dump = String::from_utf8(out.0).unwrap();
+            assert!(dump.contains("(data offset out of bounds)"), "{dump}");
+            assert!(!dump.contains("Raw Bytes"));
+        }
+    }
+
+    #[test]
+    fn limited_vocab_repeats_the_last_duplicate_and_counts_all_entries() {
+        let tok = parse_tokenizer_summary(
+            br#"{"model":{"type":"BPE","vocab":{"a":30,"b":20,"c":10,"d":2,"e":1,"f":2,"z":2}}}"#,
+            br#"{"bos_token":"e"}"#,
+        );
+        assert_eq!(tok.bos_id, 1);
+        let mut out = Out::default();
+        print_vocab(&mut out, tok.json.vocab, b"", 3);
+        let output = String::from_utf8(out.0).unwrap();
+        assert!(
+            output.ends_with("     1  e\n     2  z\n     2  z\n... (3 shown of 7)\n"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn strict_tokenizer_vocab_and_lenient_explicit_vocab_stay_distinct() {
+        let tok = parse_tokenizer_summary(
+            br#"{"model":{"type":"BPE","vocab":{"a":1},"merges":[["a","a"]]}}"#,
+            b"",
+        );
+        assert!(tok.json.vocab.is_empty());
+        assert!(tok.json.tokenizer_type.is_empty());
+        let mut out = Out::default();
+        print_vocab(&mut out, tok.json.vocab, br#"{"b":4,"c":"bad","z":-2}"#, 0);
+        let output = String::from_utf8(out.0).unwrap();
+        assert!(output.ends_with("    -2  z\n     4  b\n"), "{output}");
+    }
 }

@@ -241,6 +241,7 @@ pub fn run_verify(mut args: VerifyArgs) -> Result<(), Box<dyn std::error::Error>
 
     let mut sig_verified = None;
     let mut sig_key_id = None;
+    let mut computed_sha256 = None;
     if let Some(key_arg) = args.key.as_deref() {
         let root_digest = report
             .root_digest
@@ -251,13 +252,16 @@ pub fn run_verify(mut args: VerifyArgs) -> Result<(), Box<dyn std::error::Error>
         verify_signature_bundle(&bundle, &pk, root_digest, Some(&path))?;
         sig_verified = Some(true);
         sig_key_id = Some(key_id);
+        // With a path, verification has already compared the signed SHA-256
+        // (if present) to a fresh hash of the entire file.
+        if args.sha256 {
+            computed_sha256 = bundle.subject.file_sha256;
+        }
     }
 
-    let computed_sha256 = if args.sha256 {
-        Some(file_sha256(&path)?.0)
-    } else {
-        None
-    };
+    if args.sha256 && computed_sha256.is_none() {
+        computed_sha256 = Some(file_sha256(&path)?.0);
+    }
 
     let template_warnings = if args.audit_template {
         audit_chat_template(&file)

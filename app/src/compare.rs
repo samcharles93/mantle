@@ -16,8 +16,9 @@ use mantle_engine::loader::LoadOptions;
 use mantle_engine::runner::Runner;
 use mantle_tokenizer::Tokenizer;
 use mantle_tokenizer::from_mcf::TokenizerPaths;
-use mcf::{File as McfFile, SectionType, TensorIndex};
+use mcf::{File as McfFile, SectionType, TensorIndex, file_sha256, sha256_hex};
 
+use crate::staged::StagedOutput;
 use crate::text::encode;
 use crate::{BackendRequest, Engine, prepare_model};
 
@@ -122,7 +123,10 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
     if args.max_tokens < 2 {
         return Err("compare: --max-tokens must be at least 2".into());
     }
-    let max_tokens = args.max_tokens as usize;
+    let max_tokens = usize::try_from(args.max_tokens)
+        .ok()
+        .filter(|&n| n < usize::MAX)
+        .ok_or("compare: --max-tokens is too large")?;
     if args.positions.is_some() && args.model.len() > 1 {
         return Err("compare: --positions needs a single addressable model".into());
     }
@@ -133,13 +137,20 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
         tokenizer_config: args.tokenizer_config.clone(),
     };
     let cache_path = match &args.ref_cache {
-        Some(dir) => Some(ref_cache_path(dir, &reference, &text, max_tokens)?),
+        Some(dir) => Some(ref_cache_path(
+            dir,
+            &reference,
+            &text,
+            max_tokens,
+            &args.backend,
+            &tokenizer_paths,
+        )?),
         None => None,
     };
 
     let (tokens, reference) = if let Some(path) = cache_path.as_ref().filter(|p| p.exists()) {
         eprintln!("compare: loading cached reference {}", path.display());
-        read_ref_cache(path)?
+        read_ref_cache(path, max_tokens)?
     } else {
         eprintln!("compare: loading reference {}", reference.display());
         let (mut reference_model, reference_tokenizer) =
@@ -185,7 +196,11 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
             )
             .into());
         }
-        let (stats, positions) = score_candidate(model.as_mut(), &tokens, &reference)?;
+        let (stats, positions) = if args.positions.is_some() {
+            score_candidate(model.as_mut(), &tokens, &reference)?
+        } else {
+            score_candidate_windows(model.as_mut(), std::slice::from_ref(&tokens), &reference)?
+        };
         drop(model);
         drop(tokenizer);
         eprintln!(
@@ -343,6 +358,9 @@ fn forward_positions(
             && let Some(block_res) = model.forward_block(chunk)
         {
             let rows = block_res?;
+            if rows.len() != chunk.len() {
+                return Err("compare: block returned the wrong number of positions".into());
+            }
             model.commit_block(chunk.len())?;
             for (offset, logits) in rows.iter().enumerate() {
                 on_position(pos + offset, logits)?;
@@ -363,16 +381,23 @@ fn forward_positions(
 /// between windows), returning one concatenated position log-prob slice.
 pub(crate) fn score_reference_windows(
     model: &mut dyn GenModel,
-    windows: &[Vec<i32>],
+    windows: &[impl AsRef<[i32]>],
 ) -> Result<Vec<PositionLogProbs>, String> {
-    let total: usize = windows.iter().map(|w| w.len().saturating_sub(1)).sum();
+    let total: usize = windows
+        .iter()
+        .map(|w| w.as_ref().len().saturating_sub(1))
+        .sum();
     let mut out = Vec::with_capacity(total);
-    for tokens in windows {
+    for window in windows {
+        let tokens = window.as_ref();
         if tokens.len() < 2 {
             continue;
         }
         model.reset();
-        forward_positions(model, &tokens[..tokens.len() - 1], |_i, logits| {
+        forward_positions(model, &tokens[..tokens.len() - 1], |i, logits| {
+            if tokens[i + 1] as usize >= logits.len() {
+                return Err("compare: next token outside reference vocabulary".into());
+            }
             let mut log_probs = vec![0.0f32; logits.len()];
             let argmax = log_softmax_into(&mut log_probs, logits);
             out.push(PositionLogProbs { log_probs, argmax });
@@ -388,29 +413,48 @@ pub(crate) fn score_reference(
     model: &mut dyn GenModel,
     tokens: &[i32],
 ) -> Result<Vec<PositionLogProbs>, String> {
-    score_reference_windows(model, &[tokens.to_vec()])
+    score_reference_windows(model, &[tokens])
 }
 
-/// Scores the candidate against the reference across multiple independent token
-/// windows (resetting state between windows).
 pub(crate) fn score_candidate_windows(
     model: &mut dyn GenModel,
     windows: &[Vec<i32>],
     reference: &[PositionLogProbs],
 ) -> Result<(CompareStats, Vec<PositionRow>), String> {
-    let mut rows = Vec::with_capacity(reference.len());
+    score_windows(model, windows, reference, false)
+}
+
+pub(crate) fn score_candidate(
+    model: &mut dyn GenModel,
+    tokens: &[i32],
+    reference: &[PositionLogProbs],
+) -> Result<(CompareStats, Vec<PositionRow>), String> {
+    score_windows(model, &[tokens], reference, true)
+}
+
+fn score_windows(
+    model: &mut dyn GenModel,
+    windows: &[impl AsRef<[i32]>],
+    reference: &[PositionLogProbs],
+    keep_rows: bool,
+) -> Result<(CompareStats, Vec<PositionRow>), String> {
+    let mut rows = Vec::with_capacity(if keep_rows { reference.len() } else { 0 });
+    let mut kls = Vec::with_capacity(reference.len());
+    let mut log_probs = Vec::new();
     let mut agree = 0usize;
     let mut ref_nll = 0.0f64;
     let mut model_nll = 0.0f64;
-    let mut global_pos = 0usize;
-    for tokens in windows {
+    for window in windows {
+        let tokens = window.as_ref();
         if tokens.len() < 2 {
             continue;
         }
         model.reset();
-        let base = global_pos;
         forward_positions(model, &tokens[..tokens.len() - 1], |i, logits| {
-            let ref_row = &reference[base + i];
+            let position = kls.len();
+            let ref_row = reference
+                .get(position)
+                .ok_or("compare: too few reference positions")?;
             if logits.len() != ref_row.log_probs.len() {
                 return Err(format!(
                     "vocab size {} differs from reference {}",
@@ -418,40 +462,39 @@ pub(crate) fn score_candidate_windows(
                     ref_row.log_probs.len()
                 ));
             }
-            let mut log_probs = vec![0.0f32; logits.len()];
+            let next = tokens[i + 1] as usize;
+            if next >= logits.len() {
+                return Err("compare: next token outside candidate vocabulary".into());
+            }
+            log_probs.resize(logits.len(), 0.0f32);
             let argmax = log_softmax_into(&mut log_probs, logits);
             let agree_here = argmax == ref_row.argmax;
             if agree_here {
                 agree += 1;
             }
-            let next = tokens[i + 1] as usize;
             let ref_here = -f64::from(ref_row.log_probs[next]);
             let model_here = -f64::from(log_probs[next]);
             ref_nll += ref_here;
             model_nll += model_here;
-            rows.push(PositionRow {
-                position: base + i,
-                token: tokens[i + 1],
-                ref_nll: ref_here,
-                model_nll: model_here,
-                kl: kl_divergence(&ref_row.log_probs, &log_probs),
-                agree: agree_here,
-            });
+            let kl = kl_divergence(&ref_row.log_probs, &log_probs);
+            kls.push(kl);
+            if keep_rows {
+                rows.push(PositionRow {
+                    position,
+                    token: tokens[i + 1],
+                    ref_nll: ref_here,
+                    model_nll: model_here,
+                    kl,
+                    agree: agree_here,
+                });
+            }
             Ok(())
         })?;
-        global_pos += tokens.len() - 1;
     }
-    let kls: Vec<f64> = rows.iter().map(|row| row.kl).collect();
-    Ok((summarize_compare(&kls, agree, ref_nll, model_nll), rows))
-}
-
-/// Scores the candidate against the reference at every position.
-pub(crate) fn score_candidate(
-    model: &mut dyn GenModel,
-    tokens: &[i32],
-    reference: &[PositionLogProbs],
-) -> Result<(CompareStats, Vec<PositionRow>), String> {
-    score_candidate_windows(model, &[tokens.to_vec()], reference)
+    if kls.len() != reference.len() {
+        return Err("compare: too many reference positions".into());
+    }
+    Ok((summarize_compare(&mut kls, agree, ref_nll, model_nll), rows))
 }
 
 /// Writes one JSON object per position, in input order.
@@ -459,12 +502,15 @@ fn write_positions(path: &Path, rows: &[PositionRow]) -> Result<(), Box<dyn std:
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    let mut body = String::with_capacity(rows.len() * 96);
+    let (staged, file) = StagedOutput::create(path)?;
+    let mut out = BufWriter::new(file);
     for row in rows {
-        body.push_str(&serde_json::to_string(row).expect("position row serialises"));
-        body.push('\n');
+        serde_json::to_writer(&mut out, row)?;
+        writeln!(out)?;
     }
-    std::fs::write(path, body)?;
+    out.flush()?;
+    drop(out);
+    staged.commit()?;
     Ok(())
 }
 
@@ -493,6 +539,8 @@ fn log_softmax_into(dst: &mut [f32], logits: &[f32]) -> usize {
 fn kl_divergence(log_p: &[f32], log_q: &[f32]) -> f64 {
     let mut kl = 0.0f64;
     for (&lp, &lq) in log_p.iter().zip(log_q) {
+        // Caching these f64 probabilities would triple the reference's
+        // resident storage; narrowing them to f32 would change the KL.
         let p = f64::from(lp).exp();
         if p == 0.0 {
             continue;
@@ -502,25 +550,24 @@ fn kl_divergence(log_p: &[f32], log_q: &[f32]) -> f64 {
     kl.max(0.0)
 }
 
-fn summarize_compare(kls: &[f64], agree: usize, ref_nll: f64, model_nll: f64) -> CompareStats {
+fn summarize_compare(kls: &mut [f64], agree: usize, ref_nll: f64, model_nll: f64) -> CompareStats {
     let n = kls.len();
     if n == 0 {
         return CompareStats::default();
     }
-    let mut sorted = kls.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let sum: f64 = kls.iter().sum();
+    kls.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let pct = |p: f64| {
         // Nearest-rank percentile: sorted[min(n-1, ceil(p*n)-1)].
         let index = ((p * n as f64).ceil() as usize).clamp(1, n) - 1;
-        sorted[index.min(n - 1)]
+        kls[index]
     };
     CompareStats {
         positions: n,
         mean_kl: sum / n as f64,
         median_kl: pct(0.5),
         p99_kl: pct(0.99),
-        max_kl: sorted[n - 1],
+        max_kl: kls[n - 1],
         top1_agree: agree as f64 / n as f64,
         ref_ppl: (ref_nll / n as f64).exp(),
         model_ppl: (model_nll / n as f64).exp(),
@@ -582,40 +629,51 @@ fn container_size_and_bpw(path: &Path) -> Result<(u64, f64), Box<dyn std::error:
 
 const REF_CACHE_MAGIC: &[u8; 8] = b"MCREF001";
 
-fn fnv1a_hash_pair(parts: &[&[u8]]) -> (u64, u64) {
-    let mut h1 = 0xcbf29ce484222325u64;
-    let mut h2 = 0x9e3779b97f4a7c15u64;
-    for part in parts {
-        for &b in *part {
-            h1 ^= u64::from(b);
-            h1 = h1.wrapping_mul(0x100000001b3);
-            h2 ^= u64::from(b);
-            h2 = h2.wrapping_mul(0xbf58476d1ce4e5b9);
-        }
-        h1 ^= 0xff;
-        h1 = h1.wrapping_mul(0x100000001b3);
-        h2 ^= 0x55;
-        h2 = h2.wrapping_mul(0xbf58476d1ce4e5b9);
-    }
-    (h1, h2)
-}
-
 fn ref_cache_path(
     dir: &Path,
     reference: &Path,
     text: &str,
     max_tokens: usize,
+    backend: &str,
+    paths: &TokenizerPaths,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let meta = std::fs::metadata(reference)?;
-    let len_bytes = meta.len().to_le_bytes();
-    let max_bytes = (max_tokens as u64).to_le_bytes();
-    let file = McfFile::open(reference)?;
-    let index_bytes = match file.section(SectionType::TENSOR_INDEX) {
-        Some(sec) => file.read_section(sec)?,
-        None => Vec::new(),
-    };
-    let (h1, h2) = fnv1a_hash_pair(&[&len_bytes, &index_bytes, text.as_bytes(), &max_bytes]);
-    Ok(dir.join(format!("{h1:016x}{h2:016x}.mcref")))
+    let settings = [
+        "MANTLE_CPU_BATCHED_PREFILL",
+        "MANTLE_CPU_MAX_BATCH",
+        "MANTLE_PREFILL_TILE",
+        "MANTLE_ATTN_MIN_WINDOW",
+        "MANTLE_TILE_M",
+        "MANTLE_TILE_N",
+        "MANTLE_TILE_K",
+        "MANTLE_MOE_USE_RAYON",
+        "RAYON_NUM_THREADS",
+        "MANTLE_HOST_EXPERTS",
+        "MANTLE_CUDA_GRAPHS",
+        "MANTLE_CUDA_MMA",
+        "MANTLE_CUDA_MMA_TERMS",
+    ]
+    .map(|name| (name, std::env::var(name).ok()));
+    // Hash the actual bytes: a tensor index, or an unchecked integrity
+    // manifest left in place after a weight edit, cannot identify the model.
+    let key = serde_json::to_vec(&(
+        REF_CACHE_MAGIC,
+        env!("CARGO_PKG_VERSION"),
+        option_env!("MANTLE_COMMIT"),
+        std::env::consts::ARCH,
+        backend,
+        format!("{:?}", load_options()),
+        settings,
+        file_sha256(reference)?,
+        paths.tokenizer_json.as_ref().map(file_sha256).transpose()?,
+        paths
+            .tokenizer_config
+            .as_ref()
+            .map(file_sha256)
+            .transpose()?,
+        sha256_hex(text.as_bytes()),
+        max_tokens,
+    ))?;
+    Ok(dir.join(format!("{}.mcref", sha256_hex(&key))))
 }
 
 fn write_ref_cache(
@@ -626,10 +684,9 @@ fn write_ref_cache(
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("mcref.tmp");
+    let (staged, file) = StagedOutput::create(path)?;
     let vocab = reference.first().map_or(0, |p| p.log_probs.len());
     {
-        let file = std::fs::File::create(&tmp)?;
         let mut w = BufWriter::new(file);
         w.write_all(REF_CACHE_MAGIC)?;
         w.write_all(&(reference.len() as u64).to_le_bytes())?;
@@ -649,14 +706,16 @@ fn write_ref_cache(
         }
         w.flush()?;
     }
-    std::fs::rename(&tmp, path)?;
+    staged.commit()?;
     Ok(())
 }
 
 fn read_ref_cache(
     path: &Path,
+    max_tokens: usize,
 ) -> Result<(Vec<i32>, Vec<PositionLogProbs>), Box<dyn std::error::Error>> {
     let file = std::fs::File::open(path)?;
+    let file_len = usize::try_from(file.metadata()?.len())?;
     let mut r = BufReader::new(file);
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic)?;
@@ -672,14 +731,30 @@ fn read_ref_cache(
     let positions = read_u64(&mut r)?;
     let vocab = read_u64(&mut r)?;
     let token_len = read_u64(&mut r)?;
-    if positions == 0 || vocab == 0 || token_len < 2 {
-        return Err(format!("compare: {}: empty ref cache", path.display()).into());
+    // Three u64 dimensions, token IDs, then an argmax and f32s per row.
+    // Reject invalid dimensions before reserving any header-sized buffers.
+    let expected_len = vocab
+        .checked_mul(4)
+        .and_then(|bytes| bytes.checked_add(8))
+        .and_then(|row| row.checked_mul(positions))
+        .and_then(|rows| rows.checked_add(token_len.checked_mul(4)?))
+        .and_then(|payload| payload.checked_add(REF_CACHE_MAGIC.len() + 3 * 8));
+    if !(2..=max_tokens).contains(&token_len)
+        || positions != token_len - 1
+        || vocab == 0
+        || expected_len != Some(file_len)
+    {
+        return Err(format!("compare: {}: invalid ref cache dimensions", path.display()).into());
     }
     let mut tokens = Vec::with_capacity(token_len);
     for _ in 0..token_len {
         let mut buf = [0u8; 4];
         r.read_exact(&mut buf)?;
-        tokens.push(i32::from_le_bytes(buf));
+        let token = i32::from_le_bytes(buf);
+        if token as usize >= vocab {
+            return Err(format!("compare: {}: token out of bounds", path.display()).into());
+        }
+        tokens.push(token);
     }
     let mut reference = Vec::with_capacity(positions);
     for _ in 0..positions {
@@ -729,8 +804,8 @@ mod tests {
 
     #[test]
     fn summary_percentiles() {
-        let kls = [0.0, 0.1, 0.2, 0.3, 1.0];
-        let stats = summarize_compare(&kls, 4, 0.0, 0.0);
+        let mut kls = [0.0, 0.1, 0.2, 0.3, 1.0];
+        let stats = summarize_compare(&mut kls, 4, 0.0, 0.0);
         assert_eq!(stats.positions, 5);
         assert!((stats.mean_kl - 0.32).abs() < 1e-12);
         // ceil(0.5*5)-1 = 2, ceil(0.99*5)-1 = 4.
@@ -739,9 +814,36 @@ mod tests {
         assert_eq!(stats.max_kl, 1.0);
         assert_eq!(stats.top1_agree, 0.8);
         assert_eq!(stats.ref_ppl, 1.0);
-        let one = summarize_compare(&[0.5], 1, 0.0, 0.0);
+        let one = summarize_compare(&mut [0.5], 1, 0.0, 0.0);
         assert_eq!(one.median_kl, 0.5);
         assert_eq!(CompareStats::default().positions, 0);
+    }
+
+    #[test]
+    fn window_summaries_match_full_scoring_without_retaining_rows() {
+        struct FixedBias(f32);
+        impl GenModel for FixedBias {
+            fn forward_token(&mut self, id: i32) -> Result<Vec<f32>, String> {
+                Ok(vec![id as f32, self.0, -0.25])
+            }
+            fn reset(&mut self) {}
+        }
+
+        let tokens = [0, 2, 1, 0, 1];
+        let reference = score_reference(&mut FixedBias(1.0), &tokens).unwrap();
+        let mut model = FixedBias(-1.0);
+        let (full, rows) = score_candidate(&mut model, &tokens, &reference).unwrap();
+        let windows = [vec![0, 2, 1], vec![], vec![2], vec![1, 0, 1]];
+        let (summary, empty) = score_candidate_windows(&mut model, &windows, &reference).unwrap();
+        assert_eq!(stats_json(&summary), stats_json(&full));
+        assert!(summary.mean_kl > 0.0);
+        assert!(empty.is_empty());
+        assert_eq!(
+            rows.iter().map(|r| r.token).collect::<Vec<_>>(),
+            tokens[1..]
+        );
+        assert!(score_candidate_windows(&mut model, &windows, &reference[..2]).is_err());
+        assert!(score_candidate(&mut model, &[0, -1], &reference[..1]).is_err());
     }
 
     #[test]
@@ -758,13 +860,10 @@ mod tests {
                 agree: i == 0,
             })
             .collect();
-        let path = std::env::temp_dir().join(format!(
-            "mantle-compare-positions-{}.jsonl",
-            std::process::id()
-        ));
-        write_positions(&path, &rows).unwrap();
-        let body = std::fs::read_to_string(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
+        let (output, file) = StagedOutput::create(Path::new("compare-positions.jsonl")).unwrap();
+        drop(file);
+        write_positions(output.path(), &rows).unwrap();
+        let body = std::fs::read_to_string(output.path()).unwrap();
         let lines: Vec<&str> = body.lines().collect();
         assert_eq!(lines.len(), 2);
         let back: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
@@ -793,11 +892,63 @@ mod tests {
     }
 
     #[test]
+    fn ref_cache_key_tracks_payload_overrides_and_scoring_settings() {
+        let golden = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("mcf")
+            .join("fixtures")
+            .join("golden.mcf");
+        let mut bytes = std::fs::read(golden).unwrap();
+        let file = McfFile::from_bytes(bytes.clone()).unwrap();
+        let index = file
+            .read_metadata_section(SectionType::TENSOR_INDEX)
+            .unwrap()
+            .unwrap();
+        let offset = TensorIndex::parse(&index)
+            .unwrap()
+            .entry(0)
+            .unwrap()
+            .data_off;
+        let (model, mut output) = StagedOutput::create(Path::new("compare-key.mcf")).unwrap();
+        output.write_all(&bytes).unwrap();
+        drop(output);
+        let key = |text, n, backend, paths| {
+            ref_cache_path(Path::new("."), model.path(), text, n, backend, paths).unwrap()
+        };
+        let embedded = TokenizerPaths::default();
+        let base = key("abc", 4, "cpu", &embedded);
+        assert_ne!(base, key("abc", 4, "cuda", &embedded));
+        assert_ne!(base, key("xyz", 4, "cpu", &embedded));
+        assert_ne!(base, key("abc", 5, "cpu", &embedded));
+        bytes[offset as usize] ^= 1;
+        std::fs::write(model.path(), bytes).unwrap();
+        assert_ne!(base, key("abc", 4, "cpu", &embedded));
+
+        let (tokenizer, mut output) = StagedOutput::create(Path::new("compare-key.json")).unwrap();
+        output.write_all(br#"{"id":1}"#).unwrap();
+        drop(output);
+        let json = TokenizerPaths {
+            tokenizer_json: Some(tokenizer.path().to_owned()),
+            ..TokenizerPaths::default()
+        };
+        let config = TokenizerPaths {
+            tokenizer_config: Some(tokenizer.path().to_owned()),
+            ..TokenizerPaths::default()
+        };
+        let json_key = key("abc", 4, "cpu", &json);
+        let config_key = key("abc", 4, "cpu", &config);
+        assert_ne!(json_key, config_key);
+        std::fs::write(tokenizer.path(), br#"{"id":2}"#).unwrap();
+        assert_ne!(json_key, key("abc", 4, "cpu", &json));
+        assert_ne!(config_key, key("abc", 4, "cpu", &config));
+    }
+
+    #[test]
     fn ref_cache_round_trips_tokens_and_log_probs() {
-        let dir = std::env::temp_dir().join(format!("mantle-ref-cache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let cache = dir.join("test.mcref");
-        let tokens = vec![1i32, 42, 7];
+        let (output, file) = StagedOutput::create(Path::new("compare-round-trip.mcref")).unwrap();
+        drop(file);
+        let cache = output.path();
+        let tokens = vec![1i32, 2, 0];
         let reference = vec![
             PositionLogProbs {
                 log_probs: vec![-1.0, -0.5, -2.0],
@@ -808,8 +959,8 @@ mod tests {
                 argmax: 0,
             },
         ];
-        write_ref_cache(&cache, &tokens, &reference).expect("write cache");
-        let (got_tokens, got_ref) = read_ref_cache(&cache).expect("read cache");
+        write_ref_cache(cache, &tokens, &reference).expect("write cache");
+        let (got_tokens, got_ref) = read_ref_cache(cache, 3).expect("read cache");
         assert_eq!(got_tokens, tokens);
         assert_eq!(got_ref.len(), 2);
         assert_eq!(got_ref[0].argmax, 1);
@@ -817,10 +968,22 @@ mod tests {
         assert_eq!(got_ref[1].argmax, 0);
         assert_eq!(got_ref[1].log_probs, reference[1].log_probs);
 
-        let bad = dir.join("bad.mcref");
-        std::fs::write(&bad, b"BADMAGIC").expect("write bad");
-        assert!(read_ref_cache(&bad).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(read_ref_cache(cache, 2).is_err());
+        let valid = std::fs::read(cache).unwrap();
+        for (offset, value) in [(8, 1u64), (16, u64::MAX), (24, 0), (44, 3)] {
+            let mut bad = valid.clone();
+            bad[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            std::fs::write(cache, bad).unwrap();
+            assert!(read_ref_cache(cache, 3).is_err(), "field at byte {offset}");
+        }
+        let mut bad_token = valid.clone();
+        bad_token[32..36].copy_from_slice(&(-1i32).to_le_bytes());
+        std::fs::write(cache, bad_token).unwrap();
+        assert!(read_ref_cache(cache, 3).is_err());
+        std::fs::write(cache, &valid[..valid.len() - 1]).unwrap();
+        assert!(read_ref_cache(cache, 3).is_err());
+        std::fs::write(cache, b"BADMAGIC").unwrap();
+        assert!(read_ref_cache(cache, 3).is_err());
     }
 
     #[test]
