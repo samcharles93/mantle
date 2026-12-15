@@ -39,6 +39,13 @@ fn s(path: &Path) -> &str {
     path.to_str().expect("utf-8 path")
 }
 
+fn assert_missing(out: &str, path: &str) {
+    // File-not-found text varies by OS and locale.
+    let error = std::fs::metadata(path).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert!(out.contains(&format!("{path}: {error}")), "{out}");
+}
+
 #[test]
 fn compare_takes_a_trailing_model_after_flags() {
     let text = text_file();
@@ -52,7 +59,7 @@ fn compare_takes_a_trailing_model_after_flags() {
     ]);
     // Past argument handling: the reference is the flag's, and it is what
     // fails to load.
-    assert!(out.contains("/nonexistent/ref.mcf: No such file"), "{out}");
+    assert_missing(&out, "/nonexistent/ref.mcf");
 
     // With the model slot left empty, the positional goes to the text file.
     let out = stderr(&["compare", "--ref", "/nonexistent/ref.mcf", s(&text)]);
@@ -70,10 +77,7 @@ fn probe_fills_the_first_empty_slot_and_refuses_a_leftover() {
         "/nonexistent/probe.json",
         "/nonexistent/model.mcf",
     ]);
-    assert!(
-        out.contains("/nonexistent/model.mcf: No such file"),
-        "{out}"
-    );
+    assert_missing(&out, "/nonexistent/model.mcf");
 
     let out = stderr(&[
         "probe",
@@ -99,7 +103,7 @@ fn quantize_takes_its_input_after_an_output_flag() {
         "/nonexistent/out.mcf",
         "/nonexistent/in.mcf",
     ]);
-    assert!(out.contains("/nonexistent/in.mcf: No such file"), "{out}");
+    assert_missing(&out, "/nonexistent/in.mcf");
 }
 
 /// What clap used to refuse is refused at run time: a slot neither form fills,

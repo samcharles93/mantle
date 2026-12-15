@@ -78,12 +78,11 @@ pub(crate) fn preset_messages(name: &str) -> Result<Vec<Message>, String> {
 /// same history followed by a distinct sentinel user turn and taking their
 /// longest common token prefix.
 pub(crate) fn split_turn_boundary(full_tokens: &[i32], probe_tokens: &[i32]) -> usize {
-    let common = full_tokens
+    full_tokens
         .iter()
         .zip(probe_tokens)
         .take_while(|(a, b)| a == b)
-        .count();
-    common.min(full_tokens.len().saturating_sub(1)).max(1)
+        .count()
 }
 
 /// Builds a probe conversation keeping the entire history `messages[..len-1]`

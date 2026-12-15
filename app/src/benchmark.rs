@@ -2,11 +2,6 @@
 //!
 //! Loads the model once, runs `--warmup` discarded generations, then `--runs`
 //! measured ones. The prompt is one user turn through the chat template.
-//! Sampling uses the model's `generation_config.json` and seed 42. The output
-//! is not printed, and timings exclude terminal output.
-//!
-//! The memory lines report process RSS from `/proc/self/status` and, on the
-//! CUDA backend, device VRAM usage from `cudaMemGetInfo`.
 
 use std::time::{Duration, Instant};
 
@@ -14,7 +9,6 @@ use clap::Args;
 use mantle_decoding::gen_config::build_stop_tokens;
 use mantle_decoding::sampler::{Sampler, SamplerConfig};
 use mantle_engine::batch_decode::{ContinuousBatcher, SequenceState};
-use mantle_engine::forward::Model as DenseModel;
 use mantle_engine::generate::Stats;
 use mantle_engine::generate::{Decoder as GenDecoder, Generator, Model as GenModel};
 use mantle_engine::inkling::InklingMtpModel;
@@ -103,7 +97,7 @@ pub struct BenchmarkArgs {
     #[arg(long = "cold")]
     pub cold: bool,
 
-    /// Number of tokens to generate per run
+    #[arg(help = "Tokens per sequence; 0 for prefill only, negative for unbounded single-sequence generation")]
     #[arg(
         short = 'n',
         long = "steps",
@@ -132,9 +126,35 @@ pub struct BenchmarkArgs {
     #[arg(long = "mtp-steps", env = "MANTLE_MTP_STEPS")]
     pub mtp_steps: Option<usize>,
 
-    /// Number of concurrent sequences for continuous batching (CPU)
+    #[arg(help = "Concurrent greedy sequences (CPU or CUDA); batched conversations require --cold")]
     #[arg(short = 'b', long = "batch", default_value_t = 1)]
     pub batch: usize,
+}
+
+impl BenchmarkArgs {
+    fn batch_steps(&self) -> Result<Option<usize>, crate::paths::Usage> {
+        use crate::paths::Usage;
+        match self.batch {
+            0 => return Err(Usage("benchmark: --batch must be at least 1".into())),
+            1 => return Ok(None),
+            _ => {}
+        }
+        if !self.cold && (self.conversation.is_some() || self.preset.is_some()) {
+            return Err(Usage(
+                "benchmark: --batch > 1 cannot reuse a warm prefix; pass --cold or --batch 1"
+                    .into(),
+            ));
+        }
+        if self.mtp || self.mtp_steps.is_some() || self.loops.is_some() {
+            return Err(Usage(
+                "benchmark: --batch > 1 does not support --mtp, --mtp-steps or --loops".into(),
+            ));
+        }
+        let steps = usize::try_from(self.steps).map_err(|_| {
+            Usage("benchmark: --batch > 1 requires a non-negative --steps count".into())
+        })?;
+        Ok(Some(steps))
+    }
 }
 
 /// One measured run.
@@ -240,11 +260,34 @@ fn results_table(rows: &[RunResult]) -> String {
 }
 
 /// Resident set size in MiB, from `/proc/self/status` on Linux.
+#[cfg(target_os = "linux")]
 fn resident_mib() -> Option<f64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
     let kib: f64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kib / 1024.0)
+}
+
+#[cfg(windows)]
+fn resident_mib() -> Option<f64> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: size,
+        ..Default::default()
+    };
+    // SAFETY: the pseudo-handle needs no close; the output buffer is `size` bytes.
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+    (ok != 0).then_some(counters.WorkingSetSize as f64 / 1048576.0)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn resident_mib() -> Option<f64> {
+    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -292,6 +335,7 @@ fn vram_line(vram: &VramReport) -> String {
 
 /// Runs `mantle benchmark`.
 pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let batch_steps = args.batch_steps()?;
     args.prompt = args
         .prompt_pos
         .take()
@@ -397,11 +441,16 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
         .text;
         let probe_tokens = encode_prompt(&probe_text)?;
         let split = split_turn_boundary(&full_tokens, &probe_tokens);
-        let need = full_tokens.len() + usize::try_from(args.steps.max(0)).unwrap_or(0);
+        if full_tokens.is_empty() || (!args.cold && (split == 0 || split == full_tokens.len())) {
+            return Err("benchmark: no distinct conversation prefix and final turn; check the template or pass --cold".into());
+        }
+        let need = full_tokens
+            .len()
+            .saturating_add(usize::try_from(args.steps.max(0)).unwrap_or(usize::MAX));
         if effective_max_context > 0 && need > effective_max_context {
             return Err(format!(
                 "benchmark: conversation + steps needs {need} tokens, exceeding --max-context {effective_max_context} (pass `-c {}`)",
-                need.next_power_of_two()
+                need.checked_next_power_of_two().unwrap_or(need)
             )
             .into());
         }
@@ -442,9 +491,15 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let size = crate::human::bytes(stat.len());
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let backend = match &engine {
+        Engine::Cpu(_) => "cpu",
+        #[cfg(feature = "cuda")]
+        Engine::Cuda(_) => "cuda",
+    };
     println!("=== Mantle Benchmark ===");
     println!("Model:    {} ({size})", model.display());
-    println!("Backend:  {}", args.backend);
+    println!("Backend:  {backend}");
+    println!("Batch:    {}", args.batch);
     println!("CPUs:     {cpus}");
     println!(
         "Load:     {}",
@@ -493,41 +548,65 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
             let passes = args
                 .loops
                 .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
-            let (results, conv_meta) = if args.batch > 1 {
-                let mut batcher = ContinuousBatcher::new(DenseModel::new(*instance)?)?;
+            let (results, conv_meta, rss_mib) = if let Some(steps) = batch_steps {
+                let Runner::Dense(model) = Runner::load_with_passes(*instance, passes)? else {
+                    return Err("benchmark: this CPU model does not support --batch > 1".into());
+                };
+                let mut batcher = ContinuousBatcher::new(*model)?;
+                if args.batch > batcher.max_batch() {
+                    return Err(format!(
+                        "benchmark: --batch {} exceeds the CPU batch limit {}",
+                        args.batch,
+                        batcher.max_batch()
+                    )
+                    .into());
+                }
                 let results = bench_continuous_batch(
                     &mut batcher,
                     &tokens,
                     args.batch,
-                    args.steps.max(1) as usize,
+                    steps,
                     args.warmup,
                     args.runs,
                 )?;
-                (results, None)
+                (results, None, resident_mib())
             } else if args.mtp {
                 let model = InklingMtpModel::new(*instance, passes, args.mtp_steps)?;
                 let mut generator = Generator::new(model, sampler, decoder, stop);
-                bench_execute(&mut generator, &tokens, seed_len, &args, || {})?
+                let (results, meta) =
+                    bench_execute(&mut generator, &tokens, seed_len, &args, || {})?;
+                (results, meta, resident_mib())
             } else {
                 let model = Runner::load_with_passes(*instance, passes)?;
                 let mut generator = Generator::new(model, sampler, decoder, stop);
-                bench_execute(&mut generator, &tokens, seed_len, &args, || {})?
+                let (results, meta) =
+                    bench_execute(&mut generator, &tokens, seed_len, &args, || {})?;
+                (results, meta, resident_mib())
             };
-            let rss_mib = resident_mib();
             (results, conv_meta, rss_mib, None, None)
         }
         #[cfg(feature = "cuda")]
         Engine::Cuda(mut device) => {
             let handle = device.profile_handle();
-            let (results, conv_meta, rss_mib, vram) = if args.batch > 1 {
+            let after_warmup = || {
+                if let Some(handle) = &handle {
+                    handle.reset();
+                }
+                mantle_engine::profile::host_moe::reset();
+            };
+            let (results, conv_meta, rss_mib, vram) = if let Some(steps) = batch_steps {
+                if !device.supports_continuous_batch() {
+                    return Err("benchmark: this CUDA model does not support --batch > 1".into());
+                }
                 let u32_tokens: Vec<u32> = tokens.iter().map(|&t| t as u32).collect();
                 let results = bench_cuda_continuous_batch(
                     &mut device,
                     &u32_tokens,
                     args.batch,
-                    args.steps.max(1) as usize,
+                    steps,
                     args.warmup,
                     args.runs,
+                    after_warmup,
                 )?;
                 let rss_mib = resident_mib();
                 let residency = device.residency();
@@ -549,12 +628,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
                 let mut generator = Generator::new(*device, sampler, decoder, stop);
                 // The warm-up passes are not part of the table.
                 let (results, conv_meta) =
-                    bench_execute(&mut generator, &tokens, seed_len, &args, || {
-                        if let Some(handle) = &handle {
-                            handle.reset();
-                        }
-                        mantle_engine::profile::host_moe::reset();
-                    })?;
+                    bench_execute(&mut generator, &tokens, seed_len, &args, after_warmup)?;
                 let rss_mib = resident_mib();
                 let dev = generator.model();
                 let residency = dev.residency();
@@ -662,20 +736,25 @@ fn bench_cuda_continuous_batch(
     steps: usize,
     warmup: usize,
     runs: usize,
+    after_warmup: impl Fn(),
 ) -> Result<Vec<RunResult>, String> {
     let mut seqs: Vec<mantle_cuda::DeviceSequenceState> = (0..batch_size)
         .map(|_| mantle_cuda::DeviceSequenceState::new(device).map_err(|e| e.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
     let mut results = Vec::with_capacity(runs);
-    let total_iters = warmup + runs;
+    let mut seq_refs: Vec<_> = seqs.iter_mut().collect();
+    let mut next_toks = Vec::with_capacity(batch_size);
 
-    for iter in 0..total_iters {
-        for seq in &mut seqs {
+    for iter in 0..warmup + runs {
+        if iter == warmup {
+            after_warmup();
+        }
+        for seq in &mut seq_refs {
             seq.reset();
         }
+        next_toks.clear();
         let prompt_start = Instant::now();
-        let mut next_toks = Vec::with_capacity(batch_size);
-        for seq in &mut seqs {
+        for seq in &mut seq_refs {
             let logits = device
                 .prefill_sequence(seq, tokens)
                 .map_err(|e| e.to_string())?;
@@ -691,8 +770,6 @@ fn bench_cuda_continuous_batch(
 
         let gen_start = Instant::now();
         for _ in 0..steps {
-            let mut seq_refs: Vec<&mut mantle_cuda::DeviceSequenceState> =
-                seqs.iter_mut().collect();
             let logits_batch = device
                 .step_batch(&mut seq_refs, &next_toks)
                 .map_err(|e| e.to_string())?;
@@ -733,15 +810,16 @@ fn bench_continuous_batch(
         .map(|_| SequenceState::new(batcher.model()))
         .collect();
     let mut results = Vec::with_capacity(runs);
-    let total_iters = warmup + runs;
+    let mut seq_refs: Vec<_> = seqs.iter_mut().collect();
+    let mut next_toks = Vec::with_capacity(batch_size);
 
-    for iter in 0..total_iters {
-        for seq in &mut seqs {
+    for iter in 0..warmup + runs {
+        for seq in &mut seq_refs {
             seq.reset();
         }
+        next_toks.clear();
         let prompt_start = Instant::now();
-        let mut next_toks = Vec::with_capacity(batch_size);
-        for seq in &mut seqs {
+        for seq in &mut seq_refs {
             let logits = batcher
                 .prefill_sequence(seq, tokens)
                 .map_err(|e| e.to_string())?;
@@ -757,7 +835,6 @@ fn bench_continuous_batch(
 
         let gen_start = Instant::now();
         for _ in 0..steps {
-            let mut seq_refs: Vec<&mut SequenceState> = seqs.iter_mut().collect();
             let logits_batch = batcher
                 .step_batch(&mut seq_refs, &next_toks)
                 .map_err(|e| e.to_string())?;
@@ -1021,6 +1098,29 @@ mod tests {
     }
 
     #[test]
+    fn batches_require_cold_conversations_and_exact_step_counts() {
+        for source in [["--preset", "chat-2k"], ["--conversation", "chat.json"]] {
+            let mut args = parse(&source);
+            args.mtp = false;
+            args.mtp_steps = None;
+            assert_eq!(args.batch_steps().unwrap(), None);
+            args.batch = 2;
+            assert!(args.batch_steps().unwrap_err().0.contains("--cold"));
+            args.cold = true;
+            assert_eq!(args.batch_steps().unwrap(), Some(128));
+            args.mtp = true;
+            assert!(args.batch_steps().unwrap_err().0.contains("--mtp"));
+            args.mtp = false;
+            args.steps = 0;
+            assert_eq!(args.batch_steps().unwrap(), Some(0), "prefill only");
+            args.steps = -1;
+            assert!(args.batch_steps().unwrap_err().0.contains("--steps"));
+            args.batch = 0;
+            assert!(args.batch_steps().unwrap_err().0.contains("--batch"));
+        }
+    }
+
+    #[test]
     fn args_defaults() {
         let args = parse(&[]);
         assert_eq!(args.warmup, 1);
@@ -1093,6 +1193,8 @@ mod tests {
         let full = vec![10, 11, 12, 13, 50, 51, 52, 99];
         let probe = vec![10, 11, 12, 13, 70, 71, 99];
         assert_eq!(split_turn_boundary(&full, &probe), 4);
+        assert_eq!(split_turn_boundary(&full, &[99]), 0);
+        assert_eq!(split_turn_boundary(&full, &full), full.len());
     }
 
     struct CheckpointingMock {
