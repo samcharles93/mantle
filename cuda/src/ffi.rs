@@ -157,6 +157,12 @@ unsafe extern "C" {
         kind: i32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn cudaMemsetAsync(
+        dst: *mut c_void,
+        value: i32,
+        count: usize,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
 
     // cuBLAS. Dense projections use `cublasGemmEx`; the safe wrapper in
@@ -1824,6 +1830,20 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaShortConvDepthwiseDecodeBatch(
+        proj: *const f32,
+        conv_w: *const f32,
+        state_ptrs: *const *mut f32,
+        out: *mut f32,
+        xq: *mut i8,
+        xs: *mut f32,
+        n: i32,
+        embd: i32,
+        klen: i32,
+        exact: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaMambaDepthwiseConv(
         input: *const f32,
         conv_w: *const f32,
@@ -1956,6 +1976,60 @@ unsafe extern "C" {
         n_value_heads: i32,
         n_key_heads: i32,
         group_size: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaDeltaNetConvSiLUDecodeBatchF32(
+        input: *const f32,
+        conv_w: *const f32,
+        state_ptrs: *const *mut f32,
+        out: *mut f32,
+        n_seqs: i32,
+        channels: i32,
+        klen: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaDeltaNetDecodeBatchF32(
+        state_ptrs: *const *mut f32,
+        conv_out: *const f32,
+        a_log: *const f32,
+        delta_a: *const f32,
+        delta_b: *const f32,
+        dt_bias: *const f32,
+        out: *mut f32,
+        scale: f32,
+        n_seqs: i32,
+        head_key_dim: i32,
+        head_value_dim: i32,
+        n_value_heads: i32,
+        n_key_heads: i32,
+        group_size: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaDeltaNetStepGatedQuantBatchF32(
+        state_ptrs: *const *mut f32,
+        conv_out: *const f32,
+        a_log: *const f32,
+        delta_a: *const f32,
+        delta_b: *const f32,
+        dt_bias: *const f32,
+        z: *const f32,
+        norm_weight: *const f32,
+        out_f32: *mut f32,
+        xq: *mut i8,
+        xs: *mut f32,
+        scale: f32,
+        eps: f32,
+        n_seqs: i32,
+        head_key_dim: i32,
+        head_value_dim: i32,
+        n_value_heads: i32,
+        n_key_heads: i32,
+        group_size: i32,
+        norm_before_gate: i32,
+        sigmoid_gate: i32,
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]

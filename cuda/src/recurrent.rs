@@ -37,6 +37,56 @@ fn require_i32(
     require(operation, buffer, needed, name)
 }
 
+fn require_u64(
+    operation: &'static str,
+    buffer: &DeviceBuffer,
+    needed: usize,
+    name: &'static str,
+) -> Result<(), CudaError> {
+    if buffer.dtype() != crate::DType::U64 {
+        return Err(CudaError::invalid(
+            operation,
+            format!("{name} must be a u64 buffer, got {:?}", buffer.dtype()),
+        ));
+    }
+    require(operation, buffer, needed, name)
+}
+
+/// Asynchronously zeroes every byte of a device `f32` buffer on `cuda`'s stream.
+/// Unlike multiplying by `0.0`, `cudaMemsetAsync` clears uninitialized NaN bit
+/// patterns cleanly without touching host memory.
+pub(crate) fn zero_f32_async(cuda: &Cuda, buffer: &mut DeviceBuffer) -> Result<(), CudaError> {
+    const OP: &str = "cudaMemsetAsync";
+    let ptr = buffer.f32_ptr(OP)?;
+    let bytes = buffer.byte_len();
+    // SAFETY: `ptr` covers `bytes` writable device bytes and `cuda.stream` is live.
+    check(
+        unsafe { ffi::cudaMemsetAsync(ptr.cast(), 0, bytes, cuda.stream) },
+        OP,
+    )
+}
+
+/// Uploads a slice of device pointer addresses into a `DType::U64` table buffer
+/// starting at element offset `0`.
+pub(crate) fn upload_device_ptrs(
+    cuda: &Cuda,
+    dst: &DeviceBuffer,
+    addrs: &[u64],
+) -> Result<(), CudaError> {
+    const OP: &str = "upload_device_ptrs";
+    if addrs.is_empty() {
+        return Ok(());
+    }
+    require_u64(OP, dst, addrs.len(), "state_ptrs")?;
+    let bytes = addrs
+        .len()
+        .checked_mul(std::mem::size_of::<u64>())
+        .ok_or_else(|| CudaError::invalid(OP, "pointer table byte length overflows"))?;
+    // SAFETY: `addrs` holds `addrs.len()` initialized `u64` values (`bytes` bytes).
+    let raw = unsafe { std::slice::from_raw_parts(addrs.as_ptr().cast::<u8>(), bytes) };
+    dst.upload_bytes_at(cuda, 0, raw)
+}
+
 /// ShortConv depthwise convolution for one decode step.
 ///
 /// `proj` is `[b | c | xg]` (three `embd`-element blocks), `conv_w` is
@@ -247,6 +297,87 @@ pub fn shortconv_state_rotate(
                 n_cuda,
                 embd_cuda,
                 klen_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Batched single-step ShortConv depthwise convolution for `n` independent
+/// sequences whose per-sequence state buffers are listed in `state_ptrs`.
+///
+/// # Safety
+/// `state_ptrs` must hold `n` valid, distinct, writable device `*mut f32`
+/// pointers, each covering at least `embd * (klen - 1)` `f32` elements and
+/// remaining live until the stream finishes this launch.
+pub(crate) unsafe fn shortconv_depthwise_decode_batch_ptrs(
+    cuda: &Cuda,
+    proj: &DeviceBuffer,
+    conv_w: &DeviceBuffer,
+    state_ptrs: &DeviceBuffer,
+    out: Option<&mut DeviceBuffer>,
+    quant: Option<QuantTarget<'_>>,
+    n: usize,
+    embd: usize,
+    klen: usize,
+    exact: bool,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaShortConvDepthwiseDecodeBatch";
+    let proj_elems = n
+        .checked_mul(embd)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| CudaError::invalid(OP, "n * 3 * embd overflows"))?;
+    let weight_elems = embd
+        .checked_mul(klen)
+        .ok_or_else(|| CudaError::invalid(OP, "embd * klen overflows"))?;
+    let row_elems = n
+        .checked_mul(embd)
+        .ok_or_else(|| CudaError::invalid(OP, "n * embd overflows"))?;
+    require(OP, proj, proj_elems, "proj")?;
+    require(OP, conv_w, weight_elems, "conv_w")?;
+    require_u64(OP, state_ptrs, n, "state_ptrs")?;
+    let out_ptr = if let Some(buf) = out {
+        require(OP, buf, row_elems, "out")?;
+        buf.f32_ptr(OP)?
+    } else {
+        std::ptr::null_mut()
+    };
+    let has_quant = quant.is_some();
+    if has_quant && !embd.is_multiple_of(32) {
+        return Err(CudaError::invalid(
+            OP,
+            format!("fused quantization requires embd ({embd}) to be a multiple of 32"),
+        ));
+    }
+    let (xq_ptr, xs_ptr, _) = quant_target_ptrs(OP, quant, Some(row_elems))?;
+    if out_ptr.is_null() && !has_quant {
+        return Err(CudaError::invalid(
+            OP,
+            "either out or quant target must be provided",
+        ));
+    }
+    let n_cuda = dim(OP, "n", n)?;
+    let embd_cuda = dim(OP, "embd", embd)?;
+    let klen_cuda = dim(OP, "klen", klen)?;
+    let proj_ptr = proj.f32_const(OP)?;
+    let weight_ptr = conv_w.f32_const(OP)?;
+    let states_ptr = state_ptrs.u64_const(OP)?.cast::<*mut f32>();
+    // SAFETY: caller guarantees `state_ptrs` holds `n` valid per-sequence state
+    // pointers; all other buffers were validated above and `cuda.stream` is live.
+    check(
+        unsafe {
+            ffi::mantleCudaShortConvDepthwiseDecodeBatch(
+                proj_ptr,
+                weight_ptr,
+                states_ptr,
+                out_ptr,
+                xq_ptr,
+                xs_ptr,
+                n_cuda,
+                embd_cuda,
+                klen_cuda,
+                i32::from(exact),
                 cuda.stream,
             )
         },
@@ -906,6 +1037,288 @@ pub fn deltanet_step_gated_quant(
                 xs_ptr,
                 scale,
                 eps,
+                key_dim_cuda,
+                value_dim_cuda,
+                n_value_cuda,
+                n_key_cuda,
+                group_cuda,
+                i32::from(norm_before_gate),
+                i32::from(sigmoid_gate),
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Batched single-step causal 1D depthwise convolution + SiLU for `n`
+/// independent sequences whose per-sequence conv states are listed in `state_ptrs`.
+///
+/// # Safety
+/// `state_ptrs` must hold `n` valid, distinct, writable device `*mut f32`
+/// pointers, each covering at least `max(1, channels * (klen - 1))` elements
+/// and remaining live until the stream finishes this launch.
+pub(crate) unsafe fn deltanet_conv_silu_decode_batch_ptrs(
+    cuda: &Cuda,
+    input: &DeviceBuffer,
+    conv_w: &DeviceBuffer,
+    state_ptrs: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    n: usize,
+    channels: usize,
+    klen: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaDeltaNetConvSiLUDecodeBatchF32";
+    let io_elems = n
+        .checked_mul(channels)
+        .ok_or_else(|| CudaError::invalid(OP, "n * channels overflows"))?;
+    let weight_elems = channels
+        .checked_mul(klen)
+        .ok_or_else(|| CudaError::invalid(OP, "channels * klen overflows"))?;
+    require(OP, input, io_elems, "input")?;
+    require(OP, conv_w, weight_elems, "conv_w")?;
+    require_u64(OP, state_ptrs, n, "state_ptrs")?;
+    require(OP, out, io_elems, "out")?;
+    let n_cuda = dim(OP, "n", n)?;
+    let channels_cuda = dim(OP, "channels", channels)?;
+    let klen_cuda = dim(OP, "klen", klen)?;
+    let input_ptr = input.f32_const(OP)?;
+    let weight_ptr = conv_w.f32_const(OP)?;
+    let states_ptr = state_ptrs.u64_const(OP)?.cast::<*mut f32>();
+    let out_ptr = out.f32_ptr(OP)?;
+    // SAFETY: caller guarantees `state_ptrs` holds `n` valid per-sequence conv
+    // state pointers; all other buffers were validated above and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaDeltaNetConvSiLUDecodeBatchF32(
+                input_ptr,
+                weight_ptr,
+                states_ptr,
+                out_ptr,
+                n_cuda,
+                channels_cuda,
+                klen_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Batched single-step DeltaNet recurrence across `n` independent sequences for
+/// arbitrary `(head_key_dim, head_value_dim)`.
+///
+/// # Safety
+/// `state_ptrs` must hold `n` valid, distinct, writable device `*mut f32`
+/// pointers, each covering `n_value_heads * head_key_dim * head_value_dim`
+/// elements and remaining live until the stream finishes this launch.
+pub(crate) unsafe fn deltanet_decode_batch_ptrs(
+    cuda: &Cuda,
+    state_ptrs: &DeviceBuffer,
+    conv_out: &DeviceBuffer,
+    a_log: &DeviceBuffer,
+    delta_a: &DeviceBuffer,
+    delta_b: &DeviceBuffer,
+    dt_bias: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    scale: f32,
+    n: usize,
+    head_key_dim: usize,
+    head_value_dim: usize,
+    n_value_heads: usize,
+    n_key_heads: usize,
+    group_size: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaDeltaNetDecodeBatchF32";
+    if group_size == 0 {
+        return Err(CudaError::invalid(
+            OP,
+            "group_size must be greater than zero",
+        ));
+    }
+    let key_dim = n_key_heads
+        .checked_mul(head_key_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "key_dim overflows"))?;
+    let value_dim = n_value_heads
+        .checked_mul(head_value_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "value_dim overflows"))?;
+    let conv_dim = key_dim
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(value_dim))
+        .ok_or_else(|| CudaError::invalid(OP, "conv_dim overflows"))?;
+    let conv_elems = n
+        .checked_mul(conv_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "n * conv_dim overflows"))?;
+    let v_elems = n
+        .checked_mul(value_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "n * value_dim overflows"))?;
+    let gate_elems = n
+        .checked_mul(n_value_heads)
+        .ok_or_else(|| CudaError::invalid(OP, "n * n_value_heads overflows"))?;
+    require_u64(OP, state_ptrs, n, "state_ptrs")?;
+    require(OP, conv_out, conv_elems, "conv_out")?;
+    require(OP, a_log, n_value_heads, "a_log")?;
+    require(OP, dt_bias, n_value_heads, "dt_bias")?;
+    require(OP, delta_a, gate_elems, "delta_a")?;
+    require(OP, delta_b, gate_elems, "delta_b")?;
+    require(OP, out, v_elems, "out")?;
+    let n_cuda = dim(OP, "n", n)?;
+    let key_dim_cuda = dim(OP, "head_key_dim", head_key_dim)?;
+    let value_dim_cuda = dim(OP, "head_value_dim", head_value_dim)?;
+    let n_value_cuda = dim(OP, "n_value_heads", n_value_heads)?;
+    let n_key_cuda = dim(OP, "n_key_heads", n_key_heads)?;
+    let group_cuda = dim(OP, "group_size", group_size)?;
+    let states_ptr = state_ptrs.u64_const(OP)?.cast::<*mut f32>();
+    let conv_ptr = conv_out.f32_const(OP)?;
+    let a_ptr = a_log.f32_const(OP)?;
+    let da_ptr = delta_a.f32_const(OP)?;
+    let db_ptr = delta_b.f32_const(OP)?;
+    let dt_ptr = dt_bias.f32_const(OP)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    // SAFETY: caller guarantees `state_ptrs` holds `n` valid per-sequence state
+    // pointers; all other buffers were validated above and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaDeltaNetDecodeBatchF32(
+                states_ptr,
+                conv_ptr,
+                a_ptr,
+                da_ptr,
+                db_ptr,
+                dt_ptr,
+                out_ptr,
+                scale,
+                n_cuda,
+                key_dim_cuda,
+                value_dim_cuda,
+                n_value_cuda,
+                n_key_cuda,
+                group_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Fused batched single-step DeltaNet recurrence + per-head RMSNorm-gated +
+/// optional int8 block quantization across `n` independent sequences for
+/// `head_key_dim == 128` and `head_value_dim == 128`.
+///
+/// # Safety
+/// `state_ptrs` must hold `n` valid, distinct, writable device `*mut f32`
+/// pointers, each covering `n_value_heads * 128 * 128` elements and remaining
+/// live until the stream finishes this launch.
+pub(crate) unsafe fn deltanet_step_gated_quant_batch_ptrs(
+    cuda: &Cuda,
+    state_ptrs: &DeviceBuffer,
+    conv_out: &DeviceBuffer,
+    a_log: &DeviceBuffer,
+    delta_a: &DeviceBuffer,
+    delta_b: &DeviceBuffer,
+    dt_bias: &DeviceBuffer,
+    z: &DeviceBuffer,
+    norm_weight: &DeviceBuffer,
+    out_f32: Option<&mut DeviceBuffer>,
+    quant: Option<QuantTarget<'_>>,
+    scale: f32,
+    eps: f32,
+    n: usize,
+    head_key_dim: usize,
+    head_value_dim: usize,
+    n_value_heads: usize,
+    n_key_heads: usize,
+    group_size: usize,
+    norm_before_gate: bool,
+    sigmoid_gate: bool,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaDeltaNetStepGatedQuantBatchF32";
+    if head_key_dim != 128 || head_value_dim != 128 {
+        return Err(CudaError::invalid(
+            OP,
+            format!("specialized for 128x128 heads, got {head_key_dim}x{head_value_dim}"),
+        ));
+    }
+    if n == 0 || group_size == 0 || n_value_heads == 0 || n_key_heads == 0 {
+        return Err(CudaError::invalid(
+            OP,
+            "n, head counts and group_size must be greater than zero",
+        ));
+    }
+    let key_dim = n_key_heads
+        .checked_mul(head_key_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "key_dim overflows"))?;
+    let value_dim = n_value_heads
+        .checked_mul(head_value_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "value_dim overflows"))?;
+    let conv_dim = key_dim
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(value_dim))
+        .ok_or_else(|| CudaError::invalid(OP, "conv_dim overflows"))?;
+    let conv_elems = n
+        .checked_mul(conv_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "n * conv_dim overflows"))?;
+    let v_elems = n
+        .checked_mul(value_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "n * value_dim overflows"))?;
+    let gate_elems = n
+        .checked_mul(n_value_heads)
+        .ok_or_else(|| CudaError::invalid(OP, "n * n_value_heads overflows"))?;
+    require_u64(OP, state_ptrs, n, "state_ptrs")?;
+    require(OP, conv_out, conv_elems, "conv_out")?;
+    require(OP, a_log, n_value_heads, "a_log")?;
+    require(OP, dt_bias, n_value_heads, "dt_bias")?;
+    require(OP, delta_a, gate_elems, "delta_a")?;
+    require(OP, delta_b, gate_elems, "delta_b")?;
+    require(OP, z, v_elems, "z")?;
+    require(OP, norm_weight, head_value_dim, "norm_weight")?;
+    let out_ptr = if let Some(buf) = out_f32 {
+        require(OP, buf, v_elems, "out_f32")?;
+        buf.f32_ptr(OP)?
+    } else {
+        std::ptr::null_mut()
+    };
+    let has_quant = quant.is_some();
+    let (xq_ptr, xs_ptr, _) = quant_target_ptrs(OP, quant, Some(v_elems))?;
+    if out_ptr.is_null() && !has_quant {
+        return Err(CudaError::invalid(
+            OP,
+            "either out_f32 or quant target must be provided",
+        ));
+    }
+    let n_cuda = dim(OP, "n", n)?;
+    let key_dim_cuda = dim(OP, "head_key_dim", head_key_dim)?;
+    let value_dim_cuda = dim(OP, "head_value_dim", head_value_dim)?;
+    let n_value_cuda = dim(OP, "n_value_heads", n_value_heads)?;
+    let n_key_cuda = dim(OP, "n_key_heads", n_key_heads)?;
+    let group_cuda = dim(OP, "group_size", group_size)?;
+    let states_ptr = state_ptrs.u64_const(OP)?.cast::<*mut f32>();
+    let conv_ptr = conv_out.f32_const(OP)?;
+    let a_ptr = a_log.f32_const(OP)?;
+    let da_ptr = delta_a.f32_const(OP)?;
+    let db_ptr = delta_b.f32_const(OP)?;
+    let dt_ptr = dt_bias.f32_const(OP)?;
+    let z_ptr = z.f32_const(OP)?;
+    let nw_ptr = norm_weight.f32_const(OP)?;
+    // SAFETY: caller guarantees `state_ptrs` holds `n` valid per-sequence state
+    // pointers; all other buffers were validated above and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaDeltaNetStepGatedQuantBatchF32(
+                states_ptr,
+                conv_ptr,
+                a_ptr,
+                da_ptr,
+                db_ptr,
+                dt_ptr,
+                z_ptr,
+                nw_ptr,
+                out_ptr,
+                xq_ptr,
+                xs_ptr,
+                scale,
+                eps,
+                n_cuda,
                 key_dim_cuda,
                 value_dim_cuda,
                 n_value_cuda,
@@ -2238,6 +2651,442 @@ mod tests {
                 st_diff < 5e-4,
                 "n={n} heads=({n_key_heads},{n_value_heads}) state diff {st_diff}"
             );
+        }
+    }
+
+    #[test]
+    fn shortconv_depthwise_decode_batch_matches_single_seq() {
+        let _gpu = gpu_lock();
+        let cuda = match Cuda::new() {
+            Ok(c) => c,
+            Err(err) if err.is_unavailable() => return,
+            Err(err) => panic!("CUDA init failed: {err}"),
+        };
+        let n = 4usize;
+        let embd = 96usize;
+        for &(klen, exact) in &[(3usize, false), (3, true), (4, false)] {
+            let state_len = embd * (klen - 1);
+            let conv_w: Vec<f32> = (0..embd * klen)
+                .map(|i| (((i * 11 + 3) % 37) as f32 - 18.0) * 0.04)
+                .collect();
+            let proj: Vec<f32> = (0..n * 3 * embd)
+                .map(|i| (((i * 17 + 5) % 43) as f32 - 21.0) * 0.05)
+                .collect();
+            let init_states: Vec<Vec<f32>> = (0..n)
+                .map(|r| {
+                    (0..state_len)
+                        .map(|i| (((i * 13 + r * 29 + 7) % 31) as f32 - 15.0) * 0.03)
+                        .collect()
+                })
+                .collect();
+
+            let d_w = cuda.alloc_from(&conv_w).expect("w");
+            let d_proj = cuda.alloc_from(&proj).expect("proj");
+
+            // Reference: 4 independent single-sequence calls.
+            let mut ref_out = vec![0.0f32; n * embd];
+            let mut ref_states = Vec::with_capacity(n);
+            for r in 0..n {
+                let d_p = cuda
+                    .alloc_from(&proj[r * 3 * embd..(r + 1) * 3 * embd])
+                    .expect("p");
+                let mut d_s = cuda.alloc_from(&init_states[r]).expect("s");
+                let mut d_o = cuda.alloc_f32(embd).expect("o");
+                if exact {
+                    shortconv_depthwise_exact(&cuda, &d_p, &d_w, &mut d_s, &mut d_o, embd, klen)
+                        .expect("ref exact");
+                } else {
+                    shortconv_depthwise(&cuda, &d_p, &d_w, &mut d_s, &mut d_o, embd, klen)
+                        .expect("ref fma");
+                }
+                d_o.download(&cuda, &mut ref_out[r * embd..(r + 1) * embd])
+                    .expect("dl ref out");
+                let mut st = vec![0.0f32; state_len];
+                d_s.download(&cuda, &mut st).expect("dl ref st");
+                ref_states.push(st);
+            }
+
+            // Batched decode kernel with both f32 out and fused int8 quantization.
+            let d_states: Vec<DeviceBuffer> = init_states
+                .iter()
+                .map(|s| cuda.alloc_from(s).expect("seq st"))
+                .collect();
+            let addrs: Vec<u64> = d_states.iter().map(|b| b.address() as u64).collect();
+            let d_ptrs = cuda.alloc_u64(n).expect("ptrs");
+            upload_device_ptrs(&cuda, &d_ptrs, &addrs).expect("up ptrs");
+            let mut d_out = cuda.alloc_f32(n * embd).expect("batch out");
+            let mut d_xq = cuda.alloc_i8(n * embd).expect("xq");
+            let mut d_xs = cuda.alloc_f32(n * (embd / 32)).expect("xs");
+
+            // SAFETY: `d_ptrs` holds `n` distinct, live `state_len`-element buffers.
+            unsafe {
+                shortconv_depthwise_decode_batch_ptrs(
+                    &cuda,
+                    &d_proj,
+                    &d_w,
+                    &d_ptrs,
+                    Some(&mut d_out),
+                    Some(QuantTarget {
+                        xq: &mut d_xq,
+                        xs: &mut d_xs,
+                        cols: n * embd,
+                    }),
+                    n,
+                    embd,
+                    klen,
+                    exact,
+                )
+                .expect("batch decode");
+            }
+
+            let mut got_out = vec![0.0f32; n * embd];
+            d_out.download(&cuda, &mut got_out).expect("dl batch out");
+            let mut wrong = got_out.clone();
+            wrong.reverse();
+            assert!(
+                max_abs_diff(&wrong, &ref_out) > 1e-2,
+                "fixture output too flat"
+            );
+            assert!(
+                max_abs_diff(&got_out, &ref_out) < 1e-6,
+                "klen={klen} exact={exact}: out diff {}",
+                max_abs_diff(&got_out, &ref_out)
+            );
+            for r in 0..n {
+                let mut got_st = vec![0.0f32; state_len];
+                d_states[r].download(&cuda, &mut got_st).expect("dl st");
+                assert!(
+                    max_abs_diff(&got_st, &ref_states[r]) < 1e-6,
+                    "klen={klen} exact={exact} seq {r}: state diff {}",
+                    max_abs_diff(&got_st, &ref_states[r])
+                );
+            }
+
+            // Check fused int8 quantization matches block-32 dequantized output.
+            let mut got_xq = vec![0i8; n * embd];
+            let mut got_xs = vec![0.0f32; n * (embd / 32)];
+            d_xq.download_i8(&cuda, &mut got_xq).expect("dl xq");
+            d_xs.download(&cuda, &mut got_xs).expect("dl xs");
+            let deq: Vec<f32> = got_xq
+                .iter()
+                .enumerate()
+                .map(|(i, &q)| (q as f32) * got_xs[i / 32])
+                .collect();
+            let q_err = max_abs_diff(&deq, &ref_out);
+            let max_scale = got_xs.iter().copied().fold(0.0f32, f32::max);
+            assert!(
+                q_err <= max_scale * 0.51 + 1e-6,
+                "fused quant deq err {q_err} exceeded half-step {}",
+                max_scale * 0.51
+            );
+        }
+    }
+
+    #[test]
+    fn deltanet_decode_batch_kernels_match_single_seq() {
+        let _gpu = gpu_lock();
+        let cuda = match Cuda::new() {
+            Ok(c) => c,
+            Err(err) if err.is_unavailable() => return,
+            Err(err) => panic!("CUDA init failed: {err}"),
+        };
+        let n = 4usize;
+
+        // 1. Batched single-step conv + SiLU across klen=4 (float4 fast path) and klen=3.
+        for klen in [4usize, 3usize] {
+            let channels = 128usize;
+            let st_len = channels * (klen - 1);
+            let w: Vec<f32> = (0..channels * klen)
+                .map(|i| (((i * 19 + 7) % 37) as f32 - 18.0) * 0.03)
+                .collect();
+            let input: Vec<f32> = (0..n * channels)
+                .map(|i| (((i * 17 + 3) % 53) as f32 - 26.0) * 0.04)
+                .collect();
+            let init_states: Vec<Vec<f32>> = (0..n)
+                .map(|r| {
+                    (0..st_len)
+                        .map(|i| (((i * 13 + r * 31 + 5) % 41) as f32 - 20.0) * 0.05)
+                        .collect()
+                })
+                .collect();
+
+            let d_w = cuda.alloc_from(&w).expect("w");
+            let d_in = cuda.alloc_from(&input).expect("in");
+
+            let mut ref_out = vec![0.0f32; n * channels];
+            let mut ref_states = Vec::with_capacity(n);
+            for r in 0..n {
+                let d_x = cuda
+                    .alloc_from(&input[r * channels..(r + 1) * channels])
+                    .expect("x");
+                let mut d_s = cuda.alloc_from(&init_states[r]).expect("s");
+                let mut d_o = cuda.alloc_f32(channels).expect("o");
+                deltanet_conv_silu_batch(&cuda, &d_x, &d_w, &mut d_s, &mut d_o, 1, channels, klen)
+                    .expect("ref conv");
+                d_o.download(&cuda, &mut ref_out[r * channels..(r + 1) * channels])
+                    .expect("dl ref conv");
+                let mut st = vec![0.0f32; st_len];
+                d_s.download(&cuda, &mut st).expect("dl ref st");
+                ref_states.push(st);
+            }
+
+            let d_states: Vec<DeviceBuffer> = init_states
+                .iter()
+                .map(|s| cuda.alloc_from(s).expect("seq s"))
+                .collect();
+            let addrs: Vec<u64> = d_states.iter().map(|b| b.address() as u64).collect();
+            let d_ptrs = cuda.alloc_u64(n).expect("ptrs");
+            upload_device_ptrs(&cuda, &d_ptrs, &addrs).expect("up ptrs");
+            let mut d_out = cuda.alloc_f32(n * channels).expect("out");
+            // SAFETY: `d_ptrs` holds `n` distinct live buffers of `st_len` f32s.
+            unsafe {
+                deltanet_conv_silu_decode_batch_ptrs(
+                    &cuda, &d_in, &d_w, &d_ptrs, &mut d_out, n, channels, klen,
+                )
+                .expect("batch conv");
+            }
+            let mut got_out = vec![0.0f32; n * channels];
+            d_out.download(&cuda, &mut got_out).expect("dl batch conv");
+            assert!(max_abs_diff(&got_out, &ref_out) < 1e-6);
+            for r in 0..n {
+                let mut got_st = vec![0.0f32; st_len];
+                d_states[r].download(&cuda, &mut got_st).expect("dl st");
+                assert!(max_abs_diff(&got_st, &ref_states[r]) < 1e-6);
+            }
+        }
+
+        // 2. General batched single-step DeltaNet recurrence across non-128 shapes.
+        for &(hkd, hvd, n_vh, n_kh, group_size) in &[
+            (16usize, 32usize, 4usize, 2usize, 2usize),
+            (64, 64, 2, 2, 1),
+        ] {
+            let key_dim = n_kh * hkd;
+            let value_dim = n_vh * hvd;
+            let conv_dim = 2 * key_dim + value_dim;
+            let state_len = value_dim * hkd;
+            let scale = 1.0f32 / (hkd as f32).sqrt();
+
+            let conv_out = synth_vec(n * conv_dim, hkd + 7, 0.03);
+            let a_log: Vec<f32> = (0..n_vh).map(|h| -1.2 + 0.3 * (h as f32)).collect();
+            let dt_bias: Vec<f32> = (0..n_vh).map(|h| -0.2 + 0.15 * (h as f32)).collect();
+            let delta_a = synth_vec(n * n_vh, 5, 0.25);
+            let delta_b = synth_vec(n * n_vh, 9, 0.2);
+            let init_states: Vec<Vec<f32>> = (0..n)
+                .map(|r| synth_vec(state_len, r * 17 + hvd, 0.02))
+                .collect();
+
+            let d_conv = cuda.alloc_from(&conv_out).expect("conv");
+            let d_a = cuda.alloc_from(&a_log).expect("a");
+            let d_dt = cuda.alloc_from(&dt_bias).expect("dt");
+            let d_da = cuda.alloc_from(&delta_a).expect("da");
+            let d_db = cuda.alloc_from(&delta_b).expect("db");
+
+            let mut ref_out = vec![0.0f32; n * value_dim];
+            let mut ref_states = Vec::with_capacity(n);
+            for r in 0..n {
+                let mut d_s = cuda.alloc_from(&init_states[r]).expect("rs");
+                let d_c = cuda
+                    .alloc_from(&conv_out[r * conv_dim..(r + 1) * conv_dim])
+                    .expect("rc");
+                let d_ra = cuda
+                    .alloc_from(&delta_a[r * n_vh..(r + 1) * n_vh])
+                    .expect("ra");
+                let d_rb = cuda
+                    .alloc_from(&delta_b[r * n_vh..(r + 1) * n_vh])
+                    .expect("rb");
+                let mut d_o = cuda.alloc_f32(value_dim).expect("ro");
+                deltanet_prefill_batch(
+                    &cuda, &mut d_s, &d_c, &d_a, &d_ra, &d_rb, &d_dt, &mut d_o, scale, 1, hkd, hvd,
+                    n_vh, n_kh, group_size,
+                )
+                .expect("ref dn");
+                d_o.download(&cuda, &mut ref_out[r * value_dim..(r + 1) * value_dim])
+                    .expect("dl ro");
+                let mut st = vec![0.0f32; state_len];
+                d_s.download(&cuda, &mut st).expect("dl rs");
+                ref_states.push(st);
+            }
+
+            let d_states: Vec<DeviceBuffer> = init_states
+                .iter()
+                .map(|s| cuda.alloc_from(s).expect("bs"))
+                .collect();
+            let addrs: Vec<u64> = d_states.iter().map(|b| b.address() as u64).collect();
+            let d_ptrs = cuda.alloc_u64(n).expect("ptrs");
+            upload_device_ptrs(&cuda, &d_ptrs, &addrs).expect("up ptrs");
+            let mut d_out = cuda.alloc_f32(n * value_dim).expect("bo");
+            // SAFETY: `d_ptrs` holds `n` distinct live buffers of `state_len` f32s.
+            unsafe {
+                deltanet_decode_batch_ptrs(
+                    &cuda, &d_ptrs, &d_conv, &d_a, &d_da, &d_db, &d_dt, &mut d_out, scale, n, hkd,
+                    hvd, n_vh, n_kh, group_size,
+                )
+                .expect("batch dn");
+            }
+            let mut got_out = vec![0.0f32; n * value_dim];
+            d_out.download(&cuda, &mut got_out).expect("dl bo");
+            assert!(max_abs_diff(&got_out, &ref_out) < 1e-5);
+            for r in 0..n {
+                let mut got_st = vec![0.0f32; state_len];
+                d_states[r].download(&cuda, &mut got_st).expect("dl bs");
+                assert!(max_abs_diff(&got_st, &ref_states[r]) < 1e-5);
+            }
+        }
+
+        // 3. Fused 128x128 batched single-step + gated RMSNorm + int8 quant vs single-seq fused.
+        let (hkd, hvd, n_vh, n_kh, group_size) = (128usize, 128usize, 4usize, 2usize, 2usize);
+        let key_dim = n_kh * hkd;
+        let value_dim = n_vh * hvd;
+        let conv_dim = 2 * key_dim + value_dim;
+        let state_len = value_dim * hkd;
+        let scale = 1.0f32 / (hkd as f32).sqrt();
+        let eps = 1e-6f32;
+
+        let conv_out = synth_vec(n * conv_dim, 11, 0.03);
+        let z = synth_vec(n * value_dim, 23, 0.04);
+        let norm_w: Vec<f32> = (0..hvd).map(|i| 0.8 + 0.003 * (i as f32)).collect();
+        let a_log: Vec<f32> = (0..n_vh).map(|h| -1.0 + 0.2 * (h as f32)).collect();
+        let dt_bias: Vec<f32> = (0..n_vh).map(|h| -0.1 + 0.1 * (h as f32)).collect();
+        let delta_a = synth_vec(n * n_vh, 3, 0.2);
+        let delta_b = synth_vec(n * n_vh, 7, 0.2);
+        let init_states: Vec<Vec<f32>> = (0..n)
+            .map(|r| synth_vec(state_len, r * 19 + 5, 0.015))
+            .collect();
+
+        let d_conv = cuda.alloc_from(&conv_out).expect("conv");
+        let d_z = cuda.alloc_from(&z).expect("z");
+        let d_nw = cuda.alloc_from(&norm_w).expect("nw");
+        let d_a = cuda.alloc_from(&a_log).expect("a");
+        let d_dt = cuda.alloc_from(&dt_bias).expect("dt");
+        let d_da = cuda.alloc_from(&delta_a).expect("da");
+        let d_db = cuda.alloc_from(&delta_b).expect("db");
+
+        for sigmoid_gate in [false, true] {
+            let mut ref_out = vec![0.0f32; n * value_dim];
+            let mut ref_xq = vec![0i8; n * value_dim];
+            let mut ref_xs = vec![0.0f32; n * (value_dim / 32)];
+            let mut ref_states = Vec::with_capacity(n);
+            for r in 0..n {
+                let mut d_s = cuda.alloc_from(&init_states[r]).expect("rs");
+                let d_c = cuda
+                    .alloc_from(&conv_out[r * conv_dim..(r + 1) * conv_dim])
+                    .expect("rc");
+                let d_rz = cuda
+                    .alloc_from(&z[r * value_dim..(r + 1) * value_dim])
+                    .expect("rz");
+                let d_ra = cuda
+                    .alloc_from(&delta_a[r * n_vh..(r + 1) * n_vh])
+                    .expect("ra");
+                let d_rb = cuda
+                    .alloc_from(&delta_b[r * n_vh..(r + 1) * n_vh])
+                    .expect("rb");
+                let mut d_o = cuda.alloc_f32(value_dim).expect("ro");
+                let mut d_rxq = cuda.alloc_i8(value_dim).expect("rxq");
+                let mut d_rxs = cuda.alloc_f32(value_dim / 32).expect("rxs");
+                deltanet_step_gated_quant(
+                    &cuda,
+                    &mut d_s,
+                    &d_c,
+                    &d_a,
+                    &d_ra,
+                    &d_rb,
+                    &d_dt,
+                    &d_rz,
+                    &d_nw,
+                    Some(&mut d_o),
+                    Some(QuantTarget {
+                        xq: &mut d_rxq,
+                        xs: &mut d_rxs,
+                        cols: value_dim,
+                    }),
+                    scale,
+                    eps,
+                    hkd,
+                    hvd,
+                    n_vh,
+                    n_kh,
+                    group_size,
+                    true,
+                    sigmoid_gate,
+                )
+                .expect("ref fused");
+                d_o.download(&cuda, &mut ref_out[r * value_dim..(r + 1) * value_dim])
+                    .expect("dl ro");
+                d_rxq
+                    .download_i8(&cuda, &mut ref_xq[r * value_dim..(r + 1) * value_dim])
+                    .expect("dl rxq");
+                d_rxs
+                    .download(
+                        &cuda,
+                        &mut ref_xs[r * (value_dim / 32)..(r + 1) * (value_dim / 32)],
+                    )
+                    .expect("dl rxs");
+                let mut st = vec![0.0f32; state_len];
+                d_s.download(&cuda, &mut st).expect("dl rs");
+                ref_states.push(st);
+            }
+
+            let d_states: Vec<DeviceBuffer> = init_states
+                .iter()
+                .map(|s| cuda.alloc_from(s).expect("bs"))
+                .collect();
+            let addrs: Vec<u64> = d_states.iter().map(|b| b.address() as u64).collect();
+            let d_ptrs = cuda.alloc_u64(n).expect("ptrs");
+            upload_device_ptrs(&cuda, &d_ptrs, &addrs).expect("up ptrs");
+            let mut d_out = cuda.alloc_f32(n * value_dim).expect("bo");
+            let mut d_xq = cuda.alloc_i8(n * value_dim).expect("bxq");
+            let mut d_xs = cuda.alloc_f32(n * (value_dim / 32)).expect("bxs");
+            // SAFETY: `d_ptrs` holds `n` distinct live buffers of `state_len` f32s.
+            unsafe {
+                deltanet_step_gated_quant_batch_ptrs(
+                    &cuda,
+                    &d_ptrs,
+                    &d_conv,
+                    &d_a,
+                    &d_da,
+                    &d_db,
+                    &d_dt,
+                    &d_z,
+                    &d_nw,
+                    Some(&mut d_out),
+                    Some(QuantTarget {
+                        xq: &mut d_xq,
+                        xs: &mut d_xs,
+                        cols: n * value_dim,
+                    }),
+                    scale,
+                    eps,
+                    n,
+                    hkd,
+                    hvd,
+                    n_vh,
+                    n_kh,
+                    group_size,
+                    true,
+                    sigmoid_gate,
+                )
+                .expect("batch fused");
+            }
+            let mut got_out = vec![0.0f32; n * value_dim];
+            let mut got_xq = vec![0i8; n * value_dim];
+            let mut got_xs = vec![0.0f32; n * (value_dim / 32)];
+            d_out.download(&cuda, &mut got_out).expect("dl bo");
+            d_xq.download_i8(&cuda, &mut got_xq).expect("dl bxq");
+            d_xs.download(&cuda, &mut got_xs).expect("dl bxs");
+            assert_eq!(
+                got_out, ref_out,
+                "fused 128 batch f32 output must match bit-for-bit"
+            );
+            assert_eq!(got_xq, ref_xq, "fused 128 batch xq must match bit-for-bit");
+            assert_eq!(got_xs, ref_xs, "fused 128 batch xs must match bit-for-bit");
+            for r in 0..n {
+                let mut got_st = vec![0.0f32; state_len];
+                d_states[r].download(&cuda, &mut got_st).expect("dl bs");
+                assert_eq!(
+                    got_st, ref_states[r],
+                    "seq {r} fused state must match bit-for-bit"
+                );
+            }
         }
     }
 }

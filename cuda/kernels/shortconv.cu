@@ -35,6 +35,79 @@ struct InklingLocalQkvrArgs {
     float eps;
 };
 
+template <bool EXACT>
+__device__ __forceinline__ float shortconv_step_channel(
+    const float* __restrict__ prow,
+    const float* __restrict__ conv_w,
+    float* __restrict__ state,
+    size_t i,
+    int embd,
+    int klen
+) {
+    float b  = prow[i];
+    float c  = prow[(size_t)embd + i];
+    float xg = prow[(size_t)2 * embd + i];
+    float bx = EXACT ? __fmul_rn(b, xg) : (b * xg);
+
+    const float* kw = conv_w + i * klen;
+    float sum = 0.0f;
+    for (int k = 0; k < klen - 1; k++) {
+        float st = state[(size_t)k * embd + i];
+        sum = EXACT ? __fadd_rn(sum, __fmul_rn(kw[k], st)) : (sum + kw[k] * st);
+    }
+    sum = EXACT ? __fadd_rn(sum, __fmul_rn(kw[klen - 1], bx)) : (sum + kw[klen - 1] * bx);
+
+    for (int k = 0; k < klen - 2; k++) {
+        state[(size_t)k * embd + i] = state[(size_t)(k + 1) * embd + i];
+    }
+    if (klen > 1) {
+        state[(size_t)(klen - 2) * embd + i] = bx;
+    }
+
+    return EXACT ? __fmul_rn(c, sum) : (c * sum);
+}
+
+// Batched single-step depthwise short-conv for N independent sequences.
+// Each row r reads proj[r, 3*embd], updates state_ptrs[r] in place, and writes
+// out[r, embd] (when non-null) and/or int8 block-32 quantized (xq, xs) (when
+// xq is non-null and embd is a multiple of 32).
+template <bool EXACT>
+__global__ void shortconv_depthwise_decode_batch_kernel(
+    const float* __restrict__ proj,
+    const float* __restrict__ conv_w,
+    float* const* __restrict__ state_ptrs,
+    float* __restrict__ out,
+    int8_t* __restrict__ xq,
+    float* __restrict__ xs,
+    int N,
+    int embd,
+    int klen
+) {
+    const int r = (int)blockIdx.x;
+    const size_t i = (size_t)blockIdx.y * blockDim.x + threadIdx.x;
+    if (r >= N) return;
+
+    const bool valid = i < (size_t)embd;
+    float y = 0.0f;
+    if (valid) {
+        const float* prow = proj + (size_t)r * 3 * (size_t)embd;
+        float* state = state_ptrs[r];
+        y = shortconv_step_channel<EXACT>(prow, conv_w, state, i, embd, klen);
+        if (out != nullptr) {
+            out[(size_t)r * (size_t)embd + i] = y;
+        }
+    }
+    if (xq != nullptr) {
+        const int lane = threadIdx.x & 31;
+        const int blocks_per_row = embd >> 5;
+        const int blk_in_row = (int)(i >> 5);
+        if (blk_in_row < blocks_per_row) {
+            const int blk = r * blocks_per_row + blk_in_row;
+            mantle_quantize_block_32(y, 1, lane, xq, xs, blk);
+        }
+    }
+}
+
 extern "C" {
 
 // ShortConv depthwise convolution kernel.
@@ -55,30 +128,7 @@ __global__ void shortconv_depthwise_kernel(
 ) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)embd) return;
-
-    float b  = proj[i];
-    float c  = proj[(size_t)embd + i];
-    float xg = proj[(size_t)2 * embd + i];
-    float bx = b * xg;
-
-    // Depthwise 1D convolution
-    const float* kw = conv_w + i * klen;
-    float sum = 0.0f;
-    for (int k = 0; k < klen - 1; k++) {
-        sum += kw[k] * state[(size_t)k * embd + i];
-    }
-    sum += kw[klen - 1] * bx;
-
-    // State update: shift left, append bx
-    for (int k = 0; k < klen - 2; k++) {
-        state[(size_t)k * embd + i] = state[(size_t)(k + 1) * embd + i];
-    }
-    if (klen > 1) {
-        state[(size_t)(klen - 2) * embd + i] = bx;
-    }
-
-    // Output: c * convOut
-    out[i] = c * sum;
+    out[i] = shortconv_step_channel<false>(proj, conv_w, state, i, embd, klen);
 }
 
 __host__ int mantleCudaShortConvDepthwise(
@@ -116,24 +166,7 @@ __global__ void shortconv_depthwise_exact_kernel(
 ) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)embd) return;
-
-    float bx = __fmul_rn(proj[i], proj[(size_t)2 * embd + i]);
-
-    const float* kw = conv_w + i * klen;
-    float sum = 0.0f;
-    for (int k = 0; k < klen - 1; k++) {
-        sum = __fadd_rn(sum, __fmul_rn(kw[k], state[(size_t)k * embd + i]));
-    }
-    sum = __fadd_rn(sum, __fmul_rn(kw[klen - 1], bx));
-
-    for (int k = 0; k < klen - 2; k++) {
-        state[(size_t)k * embd + i] = state[(size_t)(k + 1) * embd + i];
-    }
-    if (klen > 1) {
-        state[(size_t)(klen - 2) * embd + i] = bx;
-    }
-
-    out[i] = __fmul_rn(proj[(size_t)embd + i], sum);
+    out[i] = shortconv_step_channel<true>(proj, conv_w, state, i, embd, klen);
 }
 
 __host__ int mantleCudaShortConvDepthwiseExact(
@@ -256,6 +289,39 @@ __host__ int mantleCudaShortConvStateRotate(
     if (gridSize > 0x7fffffffu) return cudaErrorInvalidValue;
     shortconv_state_rotate_kernel<<<(unsigned)gridSize, blockSize, 0, stream>>>(
         state, bxAll, newState, N, embd, klen);
+    return cudaGetLastError();
+}
+
+__host__ int mantleCudaShortConvDepthwiseDecodeBatch(
+    const float* proj,
+    const float* conv_w,
+    float* const* state_ptrs,
+    float* out,
+    int8_t* xq,
+    float* xs,
+    int N,
+    int embd,
+    int klen,
+    int exact,
+    cudaStream_t stream
+) {
+    if (!proj || !conv_w || !state_ptrs || N <= 0 || embd <= 0 || klen <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (!out && !xq) return cudaErrorInvalidValue;
+    if (xq && (!xs || (embd & 31) != 0)) return cudaErrorInvalidValue;
+    const int blockSize = 256;
+    const unsigned channelBlocks = (unsigned)(((size_t)embd + blockSize - 1) / blockSize);
+    if (channelBlocks > 65535) return cudaErrorInvalidValue;
+    dim3 block(blockSize);
+    dim3 grid((unsigned)N, channelBlocks);
+    if (exact) {
+        shortconv_depthwise_decode_batch_kernel<true><<<grid, block, 0, stream>>>(
+            proj, conv_w, state_ptrs, out, xq, xs, N, embd, klen);
+    } else {
+        shortconv_depthwise_decode_batch_kernel<false><<<grid, block, 0, stream>>>(
+            proj, conv_w, state_ptrs, out, xq, xs, N, embd, klen);
+    }
     return cudaGetLastError();
 }
 

@@ -135,6 +135,44 @@ __global__ void deltanet_recurrent_f32_kernel(
         head_value_dim);
 }
 
+__device__ __forceinline__ float deltanet_conv_silu_step_1_channel(
+    float xt,
+    const float* __restrict__ conv_w,
+    float* __restrict__ state,
+    size_t c,
+    size_t ch,
+    int klen
+) {
+    const float* kw = conv_w + c * (size_t)klen;
+    float sum;
+    if (klen == 4) {
+        const float h0 = state[c];
+        const float h1 = state[ch + c];
+        const float h2 = state[2 * ch + c];
+        if (((uintptr_t)conv_w & 15) == 0) {
+            const float4 w4 = reinterpret_cast<const float4*>(conv_w)[c];
+            sum = w4.w * xt + w4.x * h0 + w4.y * h1 + w4.z * h2;
+        } else {
+            sum = kw[3] * xt + kw[0] * h0 + kw[1] * h1 + kw[2] * h2;
+        }
+        state[c] = h1;
+        state[ch + c] = h2;
+        state[2 * ch + c] = xt;
+    } else {
+        sum = kw[klen - 1] * xt;
+        for (int k = 0; k < klen - 1; ++k) {
+            sum += kw[k] * state[(size_t)k * ch + c];
+        }
+        for (int k = 0; k < klen - 2; ++k) {
+            state[(size_t)k * ch + c] = state[(size_t)(k + 1) * ch + c];
+        }
+        if (klen > 1) {
+            state[(size_t)(klen - 2) * ch + c] = xt;
+        }
+    }
+    return sum / (1.0f + __expf(-sum));
+}
+
 __global__ void deltanet_conv_silu_batch_kernel(
     const float* __restrict__ in,
     const float* __restrict__ conv_w,
@@ -147,26 +185,11 @@ __global__ void deltanet_conv_silu_batch_kernel(
     size_t c = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= (size_t)channels) return;
 
-    const float* kw = conv_w + c * (size_t)klen;
-    if (n == 1 && klen == 4) {
-        const size_t ch = (size_t)channels;
-        const float xt = in[c];
-        const float h0 = state[c];
-        const float h1 = state[ch + c];
-        const float h2 = state[2 * ch + c];
-        float sum;
-        if (((uintptr_t)conv_w & 15) == 0) {
-            const float4 w4 = reinterpret_cast<const float4*>(conv_w)[c];
-            sum = w4.w * xt + w4.x * h0 + w4.y * h1 + w4.z * h2;
-        } else {
-            sum = kw[3] * xt + kw[0] * h0 + kw[1] * h1 + kw[2] * h2;
-        }
-        state[c] = h1;
-        state[ch + c] = h2;
-        state[2 * ch + c] = xt;
-        out[c] = sum / (1.0f + __expf(-sum));
+    if (n == 1) {
+        out[c] = deltanet_conv_silu_step_1_channel(in[c], conv_w, state, c, (size_t)channels, klen);
         return;
     }
+    const float* kw = conv_w + c * (size_t)klen;
     if (klen <= 16) {
         float w[16];
         float h[15];
@@ -210,6 +233,103 @@ __global__ void deltanet_conv_silu_batch_kernel(
     }
 }
 
+// Batched single-step causal depthwise conv + SiLU for N independent sequences.
+// Each sequence r updates its own state_ptrs[r] in place.
+__global__ void deltanet_conv_silu_decode_batch_kernel(
+    const float* __restrict__ in,
+    const float* __restrict__ conv_w,
+    float* const* __restrict__ state_ptrs,
+    float* __restrict__ out,
+    int N,
+    int channels,
+    int klen
+) {
+    const int r = (int)blockIdx.x;
+    const size_t c = (size_t)blockIdx.y * blockDim.x + threadIdx.x;
+    if (r >= N || c >= (size_t)channels) return;
+    const size_t ch = (size_t)channels;
+    const float xt = in[(size_t)r * ch + c];
+    out[(size_t)r * ch + c] =
+        deltanet_conv_silu_step_1_channel(xt, conv_w, state_ptrs[r], c, ch, klen);
+}
+
+__device__ __forceinline__ void deltanet_l2norm_and_step_device(
+    float* __restrict__ state_h,
+    const float* __restrict__ row,
+    float a,
+    float da_val,
+    float db_val,
+    float dt_b,
+    float* __restrict__ out_t,
+    float scale,
+    float* q_sh,
+    float* k_sh,
+    float* delta,
+    float* red_q,
+    float* red_k,
+    float* s_scalars,
+    int hk,
+    int hv,
+    int key_dim,
+    int head_key_dim,
+    int head_value_dim
+) {
+    const int tid = threadIdx.x;
+    const float* q_t = row + (size_t)hk * head_key_dim;
+    const float* k_t = row + (size_t)key_dim + (size_t)hk * head_key_dim;
+    const float* v_t = row + (size_t)(2 * key_dim) + (size_t)hv * head_value_dim;
+
+    float q_sq = 0.0f;
+    float k_sq = 0.0f;
+    for (int i = tid; i < head_key_dim; i += blockDim.x) {
+        float qv = q_t[i];
+        float kv = k_t[i];
+        q_sh[i] = qv;
+        k_sh[i] = kv;
+        q_sq += qv * qv;
+        k_sq += kv * kv;
+    }
+    red_q[tid] = q_sq;
+    red_k[tid] = k_sq;
+    __syncthreads();
+
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            red_q[tid] += red_q[tid + s];
+            red_k[tid] += red_k[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        s_scalars[2] = rsqrtf(red_q[0] + 1e-6f);
+        s_scalars[3] = rsqrtf(red_k[0] + 1e-6f);
+    }
+    __syncthreads();
+    const float qs = s_scalars[2];
+    const float ks = s_scalars[3];
+    for (int i = tid; i < head_key_dim; i += blockDim.x) {
+        q_sh[i] *= qs;
+        k_sh[i] *= ks;
+    }
+    __syncthreads();
+
+    deltanet_step_device(
+        state_h,
+        q_sh,
+        k_sh,
+        v_t,
+        a,
+        da_val,
+        db_val,
+        dt_b,
+        out_t,
+        scale,
+        delta,
+        s_scalars,
+        head_key_dim,
+        head_value_dim);
+}
+
 __global__ void deltanet_prefill_f32_kernel(
     float* __restrict__ state,
     const float* __restrict__ conv_out,
@@ -238,7 +358,6 @@ __global__ void deltanet_prefill_f32_kernel(
 
     const float a = a_log[hv];
     const float dt_b = dt_bias[hv];
-    const int tid = threadIdx.x;
 
     extern __shared__ float shmem[];
     float* q_sh = shmem;
@@ -250,63 +369,92 @@ __global__ void deltanet_prefill_f32_kernel(
 
     for (int t = 0; t < n; ++t) {
         const float* row = conv_out + (size_t)t * (size_t)conv_dim;
-        const float* q_t = row + (size_t)hk * head_key_dim;
-        const float* k_t = row + (size_t)key_dim + (size_t)hk * head_key_dim;
-        const float* v_t = row + (size_t)(2 * key_dim) + (size_t)hv * head_value_dim;
         float* out_t = out + (size_t)t * (size_t)value_dim + (size_t)hv * head_value_dim;
-
-        float q_sq = 0.0f;
-        float k_sq = 0.0f;
-        for (int i = tid; i < head_key_dim; i += blockDim.x) {
-            float qv = q_t[i];
-            float kv = k_t[i];
-            q_sh[i] = qv;
-            k_sh[i] = kv;
-            q_sq += qv * qv;
-            k_sq += kv * kv;
-        }
-        red_q[tid] = q_sq;
-        red_k[tid] = k_sq;
-        __syncthreads();
-
-        for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-            if (tid < s) {
-                red_q[tid] += red_q[tid + s];
-                red_k[tid] += red_k[tid + s];
-            }
-            __syncthreads();
-        }
-        if (tid == 0) {
-            s_scalars[2] = rsqrtf(red_q[0] + 1e-6f);
-            s_scalars[3] = rsqrtf(red_k[0] + 1e-6f);
-        }
-        __syncthreads();
-        const float qs = s_scalars[2];
-        const float ks = s_scalars[3];
-        for (int i = tid; i < head_key_dim; i += blockDim.x) {
-            q_sh[i] *= qs;
-            k_sh[i] *= ks;
-        }
-        __syncthreads();
-
         const size_t t_hv = (size_t)t * (size_t)n_value_heads + (size_t)hv;
-        deltanet_step_device(
+        deltanet_l2norm_and_step_device(
             state_h,
-            q_sh,
-            k_sh,
-            v_t,
+            row,
             a,
             delta_a[t_hv],
             delta_b[t_hv],
             dt_b,
             out_t,
             scale,
+            q_sh,
+            k_sh,
             delta,
+            red_q,
+            red_k,
             s_scalars,
+            hk,
+            hv,
+            key_dim,
             head_key_dim,
             head_value_dim);
         __syncthreads();
     }
+}
+
+// Batched single-step DeltaNet recurrence across N independent sequences for
+// arbitrary (head_key_dim, head_value_dim).
+__global__ void deltanet_decode_batch_f32_kernel(
+    float* const* __restrict__ state_ptrs,
+    const float* __restrict__ conv_out,
+    const float* __restrict__ a_log,
+    const float* __restrict__ delta_a,
+    const float* __restrict__ delta_b,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ out,
+    float scale,
+    int n_seqs,
+    int head_key_dim,
+    int head_value_dim,
+    int n_value_heads,
+    int n_key_heads,
+    int group_size
+) {
+    const int hv = (int)blockIdx.x;
+    const int r = (int)blockIdx.y;
+    if (hv >= n_value_heads || r >= n_seqs) return;
+    const int hk = (group_size > 1) ? (hv / group_size) : hv;
+
+    const int key_dim = n_key_heads * head_key_dim;
+    const int value_dim = n_value_heads * head_value_dim;
+    const int conv_dim = 2 * key_dim + value_dim;
+    const size_t kvSize = (size_t)head_key_dim * head_value_dim;
+    float* state_h = state_ptrs[r] + (size_t)hv * kvSize;
+
+    extern __shared__ float shmem[];
+    float* q_sh = shmem;
+    float* k_sh = q_sh + head_key_dim;
+    float* delta = k_sh + head_key_dim;
+    float* red_q = delta + head_value_dim;
+    float* red_k = red_q + blockDim.x;
+    float* s_scalars = red_k + blockDim.x;
+
+    const float* row = conv_out + (size_t)r * (size_t)conv_dim;
+    float* out_r = out + (size_t)r * (size_t)value_dim + (size_t)hv * head_value_dim;
+    const size_t r_hv = (size_t)r * (size_t)n_value_heads + (size_t)hv;
+    deltanet_l2norm_and_step_device(
+        state_h,
+        row,
+        a_log[hv],
+        delta_a[r_hv],
+        delta_b[r_hv],
+        dt_bias[hv],
+        out_r,
+        scale,
+        q_sh,
+        k_sh,
+        delta,
+        red_q,
+        red_k,
+        s_scalars,
+        hk,
+        hv,
+        key_dim,
+        head_key_dim,
+        head_value_dim);
 }
 
 template <int HKD, int WARPS>
@@ -606,7 +754,7 @@ __device__ __forceinline__ uint32_t deltanet_pack_q8_elem(float v, float inv_d) 
 // the entire state slice in registers for a single read+write pass, then warp 0
 // performs the per-head RMSNorm-gate and writes f32/q8 outputs directly.
 template <int HKD, int HVD, int WARPS>
-__global__ void deltanet_step_gated_quant_128_kernel(
+__device__ __forceinline__ void deltanet_step_gated_quant_128_impl(
     float* __restrict__ state,
     const float* __restrict__ conv_out,
     const float* __restrict__ a_log,
@@ -620,7 +768,7 @@ __global__ void deltanet_step_gated_quant_128_kernel(
     float* __restrict__ xs,
     float scale,
     float eps,
-    int n_value_heads,
+    int hv,
     int n_key_heads,
     int group_size,
     int norm_before_gate,
@@ -628,9 +776,6 @@ __global__ void deltanet_step_gated_quant_128_kernel(
 ) {
     static_assert(HKD == 128 && HVD == 128 && WARPS == 8, "specialized for 128x128 with 8 warps");
     constexpr int K_ROWS_PER_WARP = HKD / WARPS; // 16
-
-    const int hv = blockIdx.x;
-    if (hv >= n_value_heads) return;
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -820,6 +965,81 @@ __global__ void deltanet_step_gated_quant_128_kernel(
     }
 }
 
+template <int HKD, int HVD, int WARPS>
+__global__ void deltanet_step_gated_quant_128_kernel(
+    float* __restrict__ state,
+    const float* __restrict__ conv_out,
+    const float* __restrict__ a_log,
+    const float* __restrict__ delta_a,
+    const float* __restrict__ delta_b,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ z,
+    const float* __restrict__ norm_weight,
+    float* __restrict__ out_f32,
+    int8_t* __restrict__ xq,
+    float* __restrict__ xs,
+    float scale,
+    float eps,
+    int n_value_heads,
+    int n_key_heads,
+    int group_size,
+    int norm_before_gate,
+    int sigmoid_gate
+) {
+    const int hv = blockIdx.x;
+    if (hv >= n_value_heads) return;
+    deltanet_step_gated_quant_128_impl<HKD, HVD, WARPS>(
+        state, conv_out, a_log, delta_a, delta_b, dt_bias, z, norm_weight,
+        out_f32, xq, xs, scale, eps, hv, n_key_heads, group_size,
+        norm_before_gate, sigmoid_gate);
+}
+
+// Batched single-step fused DeltaNet recurrence + per-head RMSNorm-gated +
+// optional int8 quantization across N independent sequences (128x128 heads).
+template <int HKD, int HVD, int WARPS>
+__global__ void deltanet_step_gated_quant_128_batch_kernel(
+    float* const* __restrict__ state_ptrs,
+    const float* __restrict__ conv_out,
+    const float* __restrict__ a_log,
+    const float* __restrict__ delta_a,
+    const float* __restrict__ delta_b,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ z,
+    const float* __restrict__ norm_weight,
+    float* __restrict__ out_f32,
+    int8_t* __restrict__ xq,
+    float* __restrict__ xs,
+    float scale,
+    float eps,
+    int n_seqs,
+    int n_value_heads,
+    int n_key_heads,
+    int group_size,
+    int norm_before_gate,
+    int sigmoid_gate
+) {
+    const int hv = (int)blockIdx.x;
+    const int r = (int)blockIdx.y;
+    if (hv >= n_value_heads || r >= n_seqs) return;
+    const size_t key_dim = (size_t)n_key_heads * HKD;
+    const size_t value_dim = (size_t)n_value_heads * HVD;
+    const size_t conv_dim = 2 * key_dim + value_dim;
+    deltanet_step_gated_quant_128_impl<HKD, HVD, WARPS>(
+        state_ptrs[r],
+        conv_out + (size_t)r * conv_dim,
+        a_log,
+        delta_a + (size_t)r * (size_t)n_value_heads,
+        delta_b + (size_t)r * (size_t)n_value_heads,
+        dt_bias,
+        z + (size_t)r * value_dim,
+        norm_weight,
+        out_f32 ? (out_f32 + (size_t)r * value_dim) : nullptr,
+        xq ? (xq + (size_t)r * value_dim) : nullptr,
+        xs ? (xs + (size_t)r * (value_dim >> 5)) : nullptr,
+        scale, eps, hv, n_key_heads, group_size,
+        norm_before_gate, sigmoid_gate);
+}
+
 extern "C" {
 
 int mantleCudaDeltaNetRecurrentF32(
@@ -976,6 +1196,104 @@ int mantleCudaDeltaNetStepGatedQuantF32(
     deltanet_step_gated_quant_128_kernel<128, 128, 8><<<n_value_heads, 256, 0, stream>>>(
         state, conv_out, a_log, delta_a, delta_b, dt_bias, z, norm_weight, out_f32, xq, xs,
         scale, eps, n_value_heads, n_key_heads, group_size, norm_before_gate, sigmoid_gate);
+    return cudaGetLastError();
+}
+
+int mantleCudaDeltaNetConvSiLUDecodeBatchF32(
+    const float* in,
+    const float* conv_w,
+    float* const* state_ptrs,
+    float* out,
+    int n_seqs,
+    int channels,
+    int klen,
+    cudaStream_t stream
+) {
+    if (!in || !conv_w || !state_ptrs || !out || n_seqs <= 0 || channels <= 0 || klen <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    const int blockSize = 256;
+    const unsigned channelBlocks = (unsigned)(((size_t)channels + blockSize - 1) / blockSize);
+    if (channelBlocks > 65535) return cudaErrorInvalidValue;
+    dim3 grid((unsigned)n_seqs, channelBlocks);
+    deltanet_conv_silu_decode_batch_kernel<<<grid, blockSize, 0, stream>>>(
+        in, conv_w, state_ptrs, out, n_seqs, channels, klen);
+    return cudaGetLastError();
+}
+
+int mantleCudaDeltaNetDecodeBatchF32(
+    float* const* state_ptrs,
+    const float* conv_out,
+    const float* a_log,
+    const float* delta_a,
+    const float* delta_b,
+    const float* dt_bias,
+    float* out,
+    float scale,
+    int n_seqs,
+    int head_key_dim,
+    int head_value_dim,
+    int n_value_heads,
+    int n_key_heads,
+    int group_size,
+    cudaStream_t stream
+) {
+    if (!state_ptrs || !conv_out || !a_log || !delta_a || !delta_b || !dt_bias || !out) {
+        return cudaErrorInvalidValue;
+    }
+    if (n_seqs <= 0 || n_seqs > 65535 || head_key_dim <= 0 || head_value_dim <= 0
+        || n_value_heads <= 0 || n_key_heads <= 0 || group_size <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    int blockSize = 128;
+    if (head_value_dim >= 256 || head_key_dim >= 256) blockSize = 256;
+    size_t shmemBytes =
+        (size_t)(2 * head_key_dim + head_value_dim + 2 * blockSize + 4) * sizeof(float);
+    dim3 grid((unsigned)n_value_heads, (unsigned)n_seqs);
+    deltanet_decode_batch_f32_kernel<<<grid, blockSize, shmemBytes, stream>>>(
+        state_ptrs, conv_out, a_log, delta_a, delta_b, dt_bias, out, scale,
+        n_seqs, head_key_dim, head_value_dim, n_value_heads, n_key_heads, group_size);
+    return cudaGetLastError();
+}
+
+int mantleCudaDeltaNetStepGatedQuantBatchF32(
+    float* const* state_ptrs,
+    const float* conv_out,
+    const float* a_log,
+    const float* delta_a,
+    const float* delta_b,
+    const float* dt_bias,
+    const float* z,
+    const float* norm_weight,
+    float* out_f32,
+    int8_t* xq,
+    float* xs,
+    float scale,
+    float eps,
+    int n_seqs,
+    int head_key_dim,
+    int head_value_dim,
+    int n_value_heads,
+    int n_key_heads,
+    int group_size,
+    int norm_before_gate,
+    int sigmoid_gate,
+    cudaStream_t stream
+) {
+    if (!state_ptrs || !conv_out || !a_log || !delta_a || !delta_b || !dt_bias || !z
+        || !norm_weight) {
+        return cudaErrorInvalidValue;
+    }
+    if (!out_f32 && !xq) return cudaErrorInvalidValue;
+    if (xq && !xs) return cudaErrorInvalidValue;
+    if (n_seqs <= 0 || n_seqs > 65535 || head_key_dim != 128 || head_value_dim != 128
+        || n_value_heads <= 0 || n_key_heads <= 0 || group_size <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    dim3 grid((unsigned)n_value_heads, (unsigned)n_seqs);
+    deltanet_step_gated_quant_128_batch_kernel<128, 128, 8><<<grid, 256, 0, stream>>>(
+        state_ptrs, conv_out, a_log, delta_a, delta_b, dt_bias, z, norm_weight, out_f32, xq, xs,
+        scale, eps, n_seqs, n_value_heads, n_key_heads, group_size, norm_before_gate, sigmoid_gate);
     return cudaGetLastError();
 }
 

@@ -1,6 +1,7 @@
 //! Device KV cache storage, its allocation and its host snapshots.
 
 use super::*;
+use crate::zero_f32_async;
 
 /// Backing storage for one attention layer's device KV cache.
 pub(super) enum DeviceKvStorage {
@@ -163,14 +164,27 @@ pub(super) fn allocate_kv_storage(
     })
 }
 
-/// Per-sequence device KV cache and position state for GPU continuous batching.
+/// Per-layer DeltaNet recurrent buffers owned by a single [`DeviceSequenceState`].
+pub(super) struct DeviceDeltaNetState {
+    pub(super) conv_state: DeviceBuffer,
+    pub(super) recurrent_state: DeviceBuffer,
+}
+
+/// Per-sequence device KV cache, recurrent state, and position for GPU
+/// continuous batching.
 pub struct DeviceSequenceState {
     pub(super) pos: usize,
     pub(super) kv: Vec<Option<DeviceKv>>,
+    pub(super) short_conv: Vec<Option<DeviceBuffer>>,
+    pub(super) delta_net: Vec<Option<DeviceDeltaNetState>>,
+    /// Set by [`Self::reset`] so GPU recurrent buffers are zeroed before the
+    /// next prefill or decode step without requiring `&Cuda` in `reset()`.
+    pub(super) recurrent_dirty: bool,
 }
 
 impl DeviceSequenceState {
-    /// Allocate an empty device sequence state sized for `model`'s attention layers.
+    /// Allocate an empty device sequence state sized for `model`'s attention
+    /// and recurrent (short-conv / DeltaNet) layers.
     pub fn new(model: &DeviceModel) -> Result<Self, DeviceError> {
         let mut kv = Vec::with_capacity(model.kv.len());
         for slot in &model.kv {
@@ -192,7 +206,40 @@ impl DeviceSequenceState {
             };
             kv.push(entry);
         }
-        Ok(Self { pos: 0, kv })
+        let mut short_conv = Vec::with_capacity(model.layers.len());
+        let mut delta_net = Vec::with_capacity(model.layers.len());
+        for layer in &model.layers {
+            let sc = match &layer.short_conv {
+                Some(conv) => {
+                    let mut buf = model.cuda.alloc_f32(conv.state.len())?;
+                    zero_f32_async(&model.cuda, &mut buf)?;
+                    Some(buf)
+                }
+                None => None,
+            };
+            short_conv.push(sc);
+            let dn = match &layer.delta_net {
+                Some(dn) => {
+                    let mut conv_state = model.cuda.alloc_f32(dn.conv_state.len())?;
+                    zero_f32_async(&model.cuda, &mut conv_state)?;
+                    let mut recurrent_state = model.cuda.alloc_f32(dn.recurrent_state.len())?;
+                    zero_f32_async(&model.cuda, &mut recurrent_state)?;
+                    Some(DeviceDeltaNetState {
+                        conv_state,
+                        recurrent_state,
+                    })
+                }
+                None => None,
+            };
+            delta_net.push(dn);
+        }
+        Ok(Self {
+            pos: 0,
+            kv,
+            short_conv,
+            delta_net,
+            recurrent_dirty: false,
+        })
     }
 
     pub fn position(&self) -> usize {
@@ -201,5 +248,24 @@ impl DeviceSequenceState {
 
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.recurrent_dirty = self.short_conv.iter().any(Option::is_some)
+            || self.delta_net.iter().any(Option::is_some);
+    }
+
+    /// Zeroes recurrent state buffers on the GPU if [`Self::reset`] was called
+    /// since the last run.
+    pub(super) fn ensure_clean(&mut self, cuda: &Cuda) -> Result<(), DeviceError> {
+        if !self.recurrent_dirty {
+            return Ok(());
+        }
+        for buf in self.short_conv.iter_mut().flatten() {
+            zero_f32_async(cuda, buf)?;
+        }
+        for dn in self.delta_net.iter_mut().flatten() {
+            zero_f32_async(cuda, &mut dn.conv_state)?;
+            zero_f32_async(cuda, &mut dn.recurrent_state)?;
+        }
+        self.recurrent_dirty = false;
+        Ok(())
     }
 }

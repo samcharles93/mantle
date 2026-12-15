@@ -71,17 +71,20 @@ use crate::{
     attention_inner_f16_cache, attention_inner_f16_cache_batch, attention_inner_mixed_cache,
     attention_inner_mixed_cache_batch, attention_prefill_f16, attention_prefill_f16_supported,
     attention_prefill_q8, attention_prefill_q8_ring, attn_gate_scale, convert_f32_to_bf16_n,
-    copy_strided_rows, deltanet_conv_silu_batch, deltanet_prefill_batch, deltanet_prefill_chunked,
-    logit_softcap, qsa_compress_blocks_batch, qsa_prep_queries_batch, qsa_update_tail_batch,
-    quant_batch_mma_supported, quant_matvec_cached_batch, quant_matvec_cached_batch_mma_hilo,
-    quant_matvec_k4_batch, quant_matvec_k4_batch_mma_hilo, quant_matvec_k4_gate_up_act_batch_mma,
-    quant_matvec_q4_batch, quant_matvec_q4_batch_mma_hilo, quant_matvec_q4_gate_up_act_batch_mma,
+    copy_strided_rows, deltanet_conv_silu_batch, deltanet_conv_silu_decode_batch_ptrs,
+    deltanet_decode_batch_ptrs, deltanet_prefill_batch, deltanet_prefill_chunked,
+    deltanet_step_gated_quant_batch_ptrs, logit_softcap, qsa_compress_blocks_batch,
+    qsa_prep_queries_batch, qsa_update_tail_batch, quant_batch_mma_supported,
+    quant_matvec_cached_batch, quant_matvec_cached_batch_mma_hilo, quant_matvec_k4_batch,
+    quant_matvec_k4_batch_mma_hilo, quant_matvec_k4_gate_up_act_batch_mma, quant_matvec_q4_batch,
+    quant_matvec_q4_batch_mma_hilo, quant_matvec_q4_gate_up_act_batch_mma,
     quant_matvec_table_batch, quant_matvec_table_batch_mma_hilo,
     quant_matvec_table_gate_up_act_batch_mma, quant_reuse_next, repeat_streams_rows, rmsnorm,
     rmsnorm_gated_heads, rmsnorm_gated_heads_quant_opt, rmsnorm_rows, round_bf16_n, scale_add,
-    scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise_batch, shortconv_state_rotate,
-    split_fused_q_gate, store_kv_f16_row, store_kv_f16_rows, store_kv_pairs_q8_row_broadcast,
-    store_kv_q8_rows, stream_write_back_rows,
+    scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise_batch,
+    shortconv_depthwise_decode_batch_ptrs, shortconv_state_rotate, split_fused_q_gate,
+    store_kv_f16_row, store_kv_f16_rows, store_kv_pairs_q8_row_broadcast, store_kv_q8_rows,
+    stream_write_back_rows, upload_device_ptrs,
 };
 
 use super::cost;
@@ -232,7 +235,7 @@ impl DeviceModel {
             cap => n.min(cap),
         };
         let mut batch = loop {
-            match Batch::new(&self.cuda, self, rows) {
+            match Batch::new(&self.cuda, self, rows, false) {
                 Ok(batch) => break batch,
                 Err(_) if rows > QUANT_MMA_MIN_ROWS => rows = (rows / 2).max(QUANT_MMA_MIN_ROWS),
                 Err(error) => {
@@ -269,11 +272,10 @@ impl DeviceModel {
     }
 
     /// `true` when this device model supports GPU continuous batching
-    /// (`step_batch` across attention-only layers).
+    /// (`step_batch` across attention, short-conv, and DeltaNet single-stream layers).
     pub fn supports_continuous_batch(&self) -> bool {
         !self.layers.iter().any(|l| {
-            l.short_conv.is_some()
-                || l.delta_net.is_some()
+            l.ngram_embed.is_some()
                 || l.attention
                     .as_ref()
                     .is_some_and(|a| a.qsa_indexer.is_some())
@@ -284,27 +286,122 @@ impl DeviceModel {
             && self.prefill_gate(2).is_none()
     }
 
-    /// Prefill `tokens` into `seq`'s device KV cache, returning the final
-    /// token's logits.
+    fn validate_sequence_state(
+        &self,
+        op: &str,
+        seq: &DeviceSequenceState,
+    ) -> Result<(), DeviceError> {
+        if seq.kv.len() != self.kv.len() {
+            return Err(shape(
+                op,
+                format!("expected {} KV slots, got {}", self.kv.len(), seq.kv.len()),
+            ));
+        }
+        if seq.short_conv.len() != self.layers.len() || seq.delta_net.len() != self.layers.len() {
+            return Err(shape(
+                op,
+                format!(
+                    "expected {} recurrent slots, got {} short-conv and {} DeltaNet",
+                    self.layers.len(),
+                    seq.short_conv.len(),
+                    seq.delta_net.len()
+                ),
+            ));
+        }
+        for (i, layer) in self.layers.iter().enumerate() {
+            if let Some(conv) = &layer.short_conv {
+                let buf = seq.short_conv[i]
+                    .as_ref()
+                    .ok_or_else(|| shape(op, format!("layer {i}: missing short-conv state")))?;
+                if buf.len() < conv.state.len() {
+                    return Err(shape(
+                        op,
+                        format!(
+                            "layer {i}: short-conv state holds {} elements, expected {}",
+                            buf.len(),
+                            conv.state.len()
+                        ),
+                    ));
+                }
+            }
+            if let Some(dn) = &layer.delta_net {
+                let state = seq.delta_net[i]
+                    .as_ref()
+                    .ok_or_else(|| shape(op, format!("layer {i}: missing DeltaNet state")))?;
+                if state.conv_state.len() < dn.conv_state.len()
+                    || state.recurrent_state.len() < dn.recurrent_state.len()
+                {
+                    return Err(shape(
+                        op,
+                        format!("layer {i}: DeltaNet sequence state buffer too small"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn swap_sequence_state(&mut self, seq: &mut DeviceSequenceState) {
+        std::mem::swap(&mut self.kv, &mut seq.kv);
+        for (layer, (sc_slot, dn_slot)) in self
+            .layers
+            .iter_mut()
+            .zip(seq.short_conv.iter_mut().zip(seq.delta_net.iter_mut()))
+        {
+            if let (Some(conv), Some(seq_state)) = (&mut layer.short_conv, sc_slot) {
+                std::mem::swap(&mut conv.state, seq_state);
+            }
+            if let (Some(dn), Some(seq_dn)) = (&mut layer.delta_net, dn_slot) {
+                std::mem::swap(&mut dn.conv_state, &mut seq_dn.conv_state);
+                std::mem::swap(&mut dn.recurrent_state, &mut seq_dn.recurrent_state);
+            }
+        }
+    }
+
+    fn with_sequence_state<T>(
+        &mut self,
+        op: &str,
+        seq: &mut DeviceSequenceState,
+        f: impl FnOnce(&mut Self) -> Result<T, DeviceError>,
+    ) -> Result<T, DeviceError> {
+        self.validate_sequence_state(op, seq)?;
+        seq.ensure_clean(&self.cuda)?;
+        let saved_graphs = (
+            self.graphs.enabled,
+            self.graphs.token_enabled,
+            self.graphs.segment_enabled,
+        );
+        // Graphs capture fixed KV and recurrent buffer addresses; disable them
+        // while running against a swapped per-sequence state.
+        self.graphs.enabled = false;
+        self.graphs.token_enabled = false;
+        self.graphs.segment_enabled = false;
+        self.swap_sequence_state(seq);
+        let saved_pos = self.pos;
+        self.pos = seq.pos;
+        let res = f(self);
+        seq.pos = self.pos;
+        self.pos = saved_pos;
+        self.swap_sequence_state(seq);
+        (
+            self.graphs.enabled,
+            self.graphs.token_enabled,
+            self.graphs.segment_enabled,
+        ) = saved_graphs;
+        if res.is_err() {
+            let _ = self.cuda.synchronize();
+        }
+        res
+    }
+
+    /// Prefill `tokens` into `seq`'s device KV and recurrent state, returning
+    /// the final token's logits.
     pub fn prefill_sequence(
         &mut self,
         seq: &mut DeviceSequenceState,
         tokens: &[u32],
     ) -> Result<Vec<f32>, DeviceError> {
-        if seq.kv.len() != self.kv.len() {
-            return Err(shape(
-                "prefill_sequence",
-                format!("expected {} KV slots, got {}", self.kv.len(), seq.kv.len()),
-            ));
-        }
-        std::mem::swap(&mut self.kv, &mut seq.kv);
-        let saved_pos = self.pos;
-        self.pos = seq.pos;
-        let res = self.prefill(tokens);
-        seq.pos = self.pos;
-        self.pos = saved_pos;
-        std::mem::swap(&mut self.kv, &mut seq.kv);
-        res
+        self.with_sequence_state("prefill_sequence", seq, |model| model.prefill(tokens))
     }
 
     /// Advance `seqs` by one token each (`tokens[r]` at `seqs[r].pos`) in a
@@ -326,54 +423,37 @@ impl DeviceModel {
         }
         let n = tokens.len();
         if n == 1 {
-            if seqs[0].kv.len() != self.kv.len() {
-                return Err(shape(
-                    "step_batch",
-                    format!(
-                        "expected {} KV slots, got {}",
-                        self.kv.len(),
-                        seqs[0].kv.len()
-                    ),
-                ));
-            }
-            std::mem::swap(&mut self.kv, &mut seqs[0].kv);
-            let saved_pos = self.pos;
-            self.pos = seqs[0].pos;
-            let res = self.forward_token(tokens[0]);
-            seqs[0].pos = self.pos;
-            self.pos = saved_pos;
-            std::mem::swap(&mut self.kv, &mut seqs[0].kv);
-            return res.map(|logits| vec![logits]);
+            return self
+                .with_sequence_state("step_batch", seqs[0], |model| {
+                    model.forward_token(tokens[0])
+                })
+                .map(|logits| vec![logits]);
         }
 
         if !self.supports_continuous_batch() {
             return Err(unsupported(
-                "GPU continuous batching requires attention-only single-stream layers",
+                "GPU continuous batching requires single-stream attention, short-conv, or DeltaNet layers",
             ));
         }
         let vocab = self.embedding.rows();
         if let Some(&token) = tokens.iter().find(|&&token| token as usize >= vocab) {
             return Err(DeviceError::TokenOutOfRange { token, vocab });
         }
-        for seq in seqs.iter() {
-            if seq.kv.len() != self.kv.len() {
-                return Err(shape(
-                    "step_batch",
-                    format!("expected {} KV slots, got {}", self.kv.len(), seq.kv.len()),
-                ));
-            }
+        for seq in seqs.iter_mut() {
+            self.validate_sequence_state("step_batch", seq)?;
             if seq.pos >= self.dims.max_context {
                 return Err(DeviceError::ContextExceeded {
                     pos: seq.pos,
                     max: self.dims.max_context,
                 });
             }
+            seq.ensure_clean(&self.cuda)?;
         }
 
         let need_alloc = self.batch_decode.as_ref().is_none_or(|cache| cache.cap < n);
         if need_alloc {
             let cap = n.next_power_of_two().max(4);
-            let batch = Batch::new(&self.cuda, self, cap)?;
+            let batch = Batch::new(&self.cuda, self, cap, true)?;
             let logits = self.cuda.alloc_f32(cap * self.output.rows)?;
             self.batch_decode = Some(DecodeBatchCache { cap, batch, logits });
         }
@@ -383,6 +463,7 @@ impl DeviceModel {
             .take()
             .expect("decode batch cache allocated");
         decode_cache.batch.n = n;
+        let _stage = StageGuard::new(&self.cuda, Stage::Decode, n);
         let run_res = (|| -> Result<Vec<Vec<f32>>, DeviceError> {
             let owned_end = self.owned_layer_end();
             let mut target = CudaBatchTarget::Decode { seqs };
@@ -397,6 +478,9 @@ impl DeviceModel {
             self.decode_head_all(&mut decode_cache.batch, &mut decode_cache.logits)
         })();
         self.batch_decode = Some(decode_cache);
+        if run_res.is_err() {
+            let _ = self.cuda.synchronize();
+        }
         let logits_batch = run_res?;
         for seq in seqs.iter_mut() {
             seq.pos += 1;
@@ -451,7 +535,7 @@ impl DeviceModel {
         // the two, so a verify block allocates only when it first grows.
         if self.batch_decode.as_ref().is_none_or(|cache| cache.cap < n) {
             let cap = n.next_power_of_two().max(4);
-            let batch = Batch::new(&self.cuda, self, cap)?;
+            let batch = Batch::new(&self.cuda, self, cap, true)?;
             let logits = self.cuda.alloc_f32(cap * self.output.rows)?;
             self.batch_decode = Some(DecodeBatchCache { cap, batch, logits });
         }
@@ -976,6 +1060,54 @@ impl DeviceModel {
         }
         batch.x.upload_f32_at(cuda, 0, &host)?;
         drop(embed_range);
+        if let CudaBatchTarget::Decode { seqs } = &target {
+            if let Some(conv_scratch) = &batch.conv
+                && let Some(ptrs_buf) = &conv_scratch.state_ptrs
+            {
+                let mut addrs = Vec::with_capacity(ptrs_buf.len());
+                for (layer_idx, layer) in layers.iter().enumerate().take(owned_end) {
+                    if layer.short_conv.is_none() {
+                        continue;
+                    }
+                    for seq in seqs.iter() {
+                        let buf = seq.short_conv[layer_idx].as_ref().ok_or_else(|| {
+                            shape(
+                                "step_batch",
+                                format!("layer {layer_idx}: missing short-conv state"),
+                            )
+                        })?;
+                        addrs.push(buf.address() as u64);
+                    }
+                }
+                upload_device_ptrs(cuda, ptrs_buf, &addrs)?;
+            }
+            if let Some(delta_scratch) = &batch.delta
+                && let (Some(conv_ptrs_buf), Some(rec_ptrs_buf)) = (
+                    &delta_scratch.conv_state_ptrs,
+                    &delta_scratch.rec_state_ptrs,
+                )
+            {
+                let mut conv_addrs = Vec::with_capacity(conv_ptrs_buf.len());
+                let mut rec_addrs = Vec::with_capacity(rec_ptrs_buf.len());
+                for (layer_idx, layer) in layers.iter().enumerate().take(owned_end) {
+                    if layer.delta_net.is_none() {
+                        continue;
+                    }
+                    for seq in seqs.iter() {
+                        let st = seq.delta_net[layer_idx].as_ref().ok_or_else(|| {
+                            shape(
+                                "step_batch",
+                                format!("layer {layer_idx}: missing DeltaNet state"),
+                            )
+                        })?;
+                        conv_addrs.push(st.conv_state.address() as u64);
+                        rec_addrs.push(st.recurrent_state.address() as u64);
+                    }
+                }
+                upload_device_ptrs(cuda, conv_ptrs_buf, &conv_addrs)?;
+                upload_device_ptrs(cuda, rec_ptrs_buf, &rec_addrs)?;
+            }
+        }
         if let Some(bs) = &mut batch.streams {
             repeat_streams_rows(cuda, &mut bs.state, &batch.x, hidden, dims.streams, n)?;
         }
@@ -991,6 +1123,8 @@ impl DeviceModel {
 
         let mut pending_wb = false;
         let mut attn_norm_done = false;
+        let mut sc_slot = 0usize;
+        let mut dn_slot = 0usize;
         for index in 0..owned_end {
             let _layer = nvtx_range!("L{index} layer [{n} rows]");
             if !attn_norm_done {
@@ -1104,7 +1238,8 @@ impl DeviceModel {
                         Cost::traffic(0),
                         "L{index} shortconv [{n} rows]"
                     );
-                    run_shortconv_batch(&gemm, batch, conv)?;
+                    run_shortconv_batch(&gemm, batch, conv, sc_slot, target.reborrow())?;
+                    sc_slot += 1;
                 } else if let Some(dn) = &mut layer.delta_net {
                     let _range = span!(
                         cuda,
@@ -1112,7 +1247,8 @@ impl DeviceModel {
                         Cost::traffic(0),
                         "L{index} delta_net [{n} rows]"
                     );
-                    run_delta_net_batch(&gemm, batch, dn, eps)?;
+                    run_delta_net_batch(&gemm, batch, dn, dn_slot, eps, target.reborrow())?;
+                    dn_slot += 1;
                 } else {
                     let attention = layer.attention.as_ref().ok_or_else(|| {
                         shape("prefill", format!("layer {index}: no attention block"))
@@ -1579,6 +1715,8 @@ struct ConvScratch {
     bx: DeviceBuffer,
     out: DeviceBuffer,
     state: DeviceBuffer,
+    /// Per-layer device table of `n` sequence state pointers for `step_batch`.
+    state_ptrs: Option<DeviceBuffer>,
 }
 
 /// DeltaNet batched staging, present when the model has a DeltaNet layer.
@@ -1590,6 +1728,10 @@ struct DeltaBatchScratch {
     b: DeviceBuffer,
     z: DeviceBuffer,
     out: DeviceBuffer,
+    /// Per-layer device tables of `n` sequence conv/recurrent state pointers
+    /// for `step_batch`.
+    conv_state_ptrs: Option<DeviceBuffer>,
+    rec_state_ptrs: Option<DeviceBuffer>,
 }
 
 /// Gemma 4 per-layer input staging, present when the model has them.
@@ -1721,7 +1863,12 @@ struct Batch {
 }
 
 impl Batch {
-    fn new(cuda: &Cuda, model: &DeviceModel, n: usize) -> Result<Self, CudaError> {
+    fn new(
+        cuda: &Cuda,
+        model: &DeviceModel,
+        n: usize,
+        for_decode: bool,
+    ) -> Result<Self, CudaError> {
         if model.inject_batch_alloc_failure {
             // A request no device can satisfy. It fails the way an oversized
             // batch scratch does, including the runtime error it leaves behind
@@ -1756,6 +1903,11 @@ impl Batch {
             .into_iter()
             .map(|len| cuda.alloc_bf16(len))
             .collect::<Result<Vec<_>, _>>()?;
+        let sc_count = model
+            .layers
+            .iter()
+            .filter(|layer| layer.short_conv.is_some())
+            .count();
         let max_klen = model
             .layers
             .iter()
@@ -1768,6 +1920,11 @@ impl Batch {
                 bx: cuda.alloc_f32(n * hidden)?,
                 out: cuda.alloc_f32(n * hidden)?,
                 state: cuda.alloc_f32((klen.saturating_sub(1) * hidden).max(1))?,
+                state_ptrs: if for_decode && sc_count > 0 {
+                    Some(cuda.alloc_u64(n * sc_count)?)
+                } else {
+                    None
+                },
             }),
             None => None,
         };
@@ -1776,6 +1933,11 @@ impl Batch {
         } else {
             None
         };
+        let dn_count = model
+            .layers
+            .iter()
+            .filter(|layer| layer.delta_net.is_some())
+            .count();
         let delta = if dims.max_delta_conv_dim > 0 {
             Some(DeltaBatchScratch {
                 qkv: cuda.alloc_f32(n * dims.max_delta_conv_dim)?,
@@ -1785,6 +1947,16 @@ impl Batch {
                 b: cuda.alloc_f32(n * dims.max_delta_value_heads)?,
                 z: cuda.alloc_f32(n * dims.max_delta_value_dim)?,
                 out: cuda.alloc_f32(n * dims.max_delta_value_dim)?,
+                conv_state_ptrs: if for_decode && dn_count > 0 {
+                    Some(cuda.alloc_u64(n * dn_count)?)
+                } else {
+                    None
+                },
+                rec_state_ptrs: if for_decode && dn_count > 0 {
+                    Some(cuda.alloc_u64(n * dn_count)?)
+                } else {
+                    None
+                },
             })
         } else {
             None
@@ -2740,11 +2912,14 @@ fn finish_rounded_layer(
 }
 
 /// The short-conv block over the whole batch: in-projection, causal conv over
-/// the rows and the carried state, state rotation, out-projection into `proj`.
+/// the rows (prefill) or per-sequence single step (continuous decode), and
+/// out-projection into `proj`.
 fn run_shortconv_batch(
     gemm: &Gemm,
     batch: &mut Batch,
     conv: &mut DeviceShortConv,
+    sc_slot: usize,
+    target: CudaBatchTarget<'_, '_>,
 ) -> Result<(), DeviceError> {
     let n = batch.n;
     let Batch {
@@ -2758,7 +2933,10 @@ fn run_shortconv_batch(
         .as_mut()
         .ok_or_else(|| shape("prefill", "short-conv layer without conv scratch"))?;
     let (embd, klen) = (conv.embd, conv.klen);
-    let mut record = conv.rollback.as_mut().filter(|rb| rb.armed && klen > 1);
+    let is_decode = matches!(target, CudaBatchTarget::Decode { .. });
+    let mut record = (!is_decode)
+        .then(|| conv.rollback.as_mut().filter(|rb| rb.armed && klen > 1))
+        .flatten();
     if let Some(rb) = record.as_deref_mut() {
         if n > rb.cap {
             return Err(shape(
@@ -2776,6 +2954,76 @@ fn run_shortconv_batch(
         &mut staging.proj,
         n,
     )?;
+    if let CudaBatchTarget::Decode { seqs } = target {
+        let _ = seqs;
+        let ptrs_buf = staging.state_ptrs.as_ref().ok_or_else(|| {
+            shape(
+                "step_batch",
+                "short-conv decode without state pointer table",
+            )
+        })?;
+        let ptrs_view = ptrs_buf.view(sc_slot * n, n)?;
+        let can_fuse_quant = gemm.can_reuse_single_term(&conv.out_proj, scratch, n)
+            && embd.is_multiple_of(32)
+            && embd == conv.out_proj.cols;
+        if can_fuse_quant {
+            let total = n * embd;
+            // SAFETY: `ptrs_view` holds `n` distinct, validated device f32 state
+            // buffers owned by `seqs`, which remain mutably borrowed until
+            // `step_batch` synchronizes the stream.
+            unsafe {
+                shortconv_depthwise_decode_batch_ptrs(
+                    gemm.cuda,
+                    &staging.proj,
+                    &conv.kernel,
+                    &ptrs_view,
+                    None,
+                    Some(QuantTarget {
+                        xq: &mut scratch.xq,
+                        xs: &mut scratch.xsc,
+                        cols: total,
+                    }),
+                    n,
+                    embd,
+                    klen,
+                    conv.exact,
+                )?;
+            }
+            scratch.reuse.held = Some((staging.out.address(), n, embd, false));
+            return gemm.project_again(
+                Op::RecurrentProj,
+                scratch,
+                &conv.out_proj,
+                &staging.out,
+                proj,
+                n,
+            );
+        }
+        // SAFETY: `ptrs_view` holds `n` distinct, validated device f32 state
+        // buffers owned by `seqs`, mutably borrowed across this stream launch.
+        unsafe {
+            shortconv_depthwise_decode_batch_ptrs(
+                gemm.cuda,
+                &staging.proj,
+                &conv.kernel,
+                &ptrs_view,
+                Some(&mut staging.out),
+                None,
+                n,
+                embd,
+                klen,
+                conv.exact,
+            )?;
+        }
+        return gemm.project(
+            Op::RecurrentProj,
+            scratch,
+            &conv.out_proj,
+            &staging.out,
+            proj,
+            n,
+        );
+    }
     shortconv_depthwise_batch(
         gemm.cuda,
         &staging.proj,
@@ -2822,15 +3070,17 @@ fn run_shortconv_batch(
     )
 }
 
-/// Gated DeltaNet block over a prompt batch: batched input projections,
-/// causal conv + SiLU over `n` rows updating `conv_state`, fused L2-norm +
-/// recurrent scan updating `recurrent_state`, per-head gated RMSNorm, and
-/// batched `out_proj` into `proj`.
+/// Gated DeltaNet block over a prompt batch or continuous-decode batch:
+/// batched input projections, causal conv + SiLU, fused L2-norm + recurrent
+/// update (per-sequence in decode mode), per-head gated RMSNorm, and batched
+/// `out_proj` into `proj`.
 fn run_delta_net_batch(
     gemm: &Gemm,
     batch: &mut Batch,
     dn: &mut DeviceDeltaNet,
+    dn_slot: usize,
     eps: f32,
+    target: CudaBatchTarget<'_, '_>,
 ) -> Result<(), DeviceError> {
     let cuda = gemm.cuda;
     let n = batch.n;
@@ -2880,67 +3130,192 @@ fn run_delta_net_batch(
         n,
     )?;
 
-    deltanet_conv_silu_batch(
-        cuda,
-        &delta.qkv,
-        &dn.conv_kernel,
-        &mut dn.conv_state,
-        &mut delta.conv,
-        n,
-        dn.conv_dim,
-        dn.conv_klen,
-    )?;
-
     let scale = (1.0f64 / (dn.head_key_dim as f64).sqrt()) as f32;
     let group_size = if dn.num_key_heads > 0 && dn.num_value_heads > dn.num_key_heads {
         dn.num_value_heads / dn.num_key_heads
     } else {
         1
     };
-    if gemm.mma && n >= 16 && dn.head_key_dim == 128 && dn.head_value_dim == 128 {
-        deltanet_prefill_chunked(
-            cuda,
-            &mut dn.recurrent_state,
-            &delta.conv,
-            &dn.a_log,
-            &delta.a,
-            &delta.b,
-            &dn.dt_bias,
-            &mut delta.qkv,
-            &mut delta.v,
-            &mut delta.out,
-            scale,
-            n,
-            dn.head_key_dim,
-            dn.head_value_dim,
-            dn.num_value_heads,
-            dn.num_key_heads,
-            group_size,
-        )?;
-    } else {
-        deltanet_prefill_batch(
-            cuda,
-            &mut dn.recurrent_state,
-            &delta.conv,
-            &dn.a_log,
-            &delta.a,
-            &delta.b,
-            &dn.dt_bias,
-            &mut delta.out,
-            scale,
-            n,
-            dn.head_key_dim,
-            dn.head_value_dim,
-            dn.num_value_heads,
-            dn.num_key_heads,
-            group_size,
-        )?;
-    }
-
     let can_fuse_quant = gemm.can_reuse_single_term(&dn.out_proj, scratch, n)
         && (dn.num_value_heads == 1 || dn.head_value_dim.is_multiple_of(32))
         && dn.num_value_heads * dn.head_value_dim == dn.out_proj.cols;
     let sigmoid_gate = dn.output_gate == mantle_engine::runtime::GateActivation::Sigmoid;
+
+    if let CudaBatchTarget::Decode { seqs } = target {
+        let _ = seqs;
+        let conv_ptrs_buf = delta
+            .conv_state_ptrs
+            .as_ref()
+            .ok_or_else(|| shape("step_batch", "DeltaNet decode without conv pointer table"))?;
+        let rec_ptrs_buf = delta.rec_state_ptrs.as_ref().ok_or_else(|| {
+            shape(
+                "step_batch",
+                "DeltaNet decode without recurrent pointer table",
+            )
+        })?;
+        let conv_ptrs_view = conv_ptrs_buf.view(dn_slot * n, n)?;
+        let rec_ptrs_view = rec_ptrs_buf.view(dn_slot * n, n)?;
+        // SAFETY: `conv_ptrs_view` holds `n` distinct, validated device f32
+        // conv state buffers owned by `seqs`, mutably borrowed across this pass.
+        unsafe {
+            deltanet_conv_silu_decode_batch_ptrs(
+                cuda,
+                &delta.qkv,
+                &dn.conv_kernel,
+                &conv_ptrs_view,
+                &mut delta.conv,
+                n,
+                dn.conv_dim,
+                dn.conv_klen,
+            )?;
+        }
+        if dn.head_key_dim == 128 && dn.head_value_dim == 128 {
+            if can_fuse_quant {
+                let total = n * dn.out_proj.cols;
+                // SAFETY: `rec_ptrs_view` holds `n` distinct, validated device
+                // f32 recurrent state buffers owned by `seqs`.
+                unsafe {
+                    deltanet_step_gated_quant_batch_ptrs(
+                        cuda,
+                        &rec_ptrs_view,
+                        &delta.conv,
+                        &dn.a_log,
+                        &delta.a,
+                        &delta.b,
+                        &dn.dt_bias,
+                        &delta.z,
+                        &dn.norm,
+                        None,
+                        Some(QuantTarget {
+                            xq: &mut scratch.xq,
+                            xs: &mut scratch.xsc,
+                            cols: total,
+                        }),
+                        scale,
+                        eps,
+                        n,
+                        dn.head_key_dim,
+                        dn.head_value_dim,
+                        dn.num_value_heads,
+                        dn.num_key_heads,
+                        group_size,
+                        true,
+                        sigmoid_gate,
+                    )?;
+                }
+                scratch.reuse.held = Some((delta.v.address(), n, dn.out_proj.cols, false));
+                return gemm.project_again(
+                    Op::RecurrentProj,
+                    scratch,
+                    &dn.out_proj,
+                    &delta.v,
+                    proj,
+                    n,
+                );
+            }
+            // SAFETY: `rec_ptrs_view` holds `n` distinct, validated device f32
+            // recurrent state buffers owned by `seqs`.
+            unsafe {
+                deltanet_step_gated_quant_batch_ptrs(
+                    cuda,
+                    &rec_ptrs_view,
+                    &delta.conv,
+                    &dn.a_log,
+                    &delta.a,
+                    &delta.b,
+                    &dn.dt_bias,
+                    &delta.z,
+                    &dn.norm,
+                    Some(&mut delta.v),
+                    None,
+                    scale,
+                    eps,
+                    n,
+                    dn.head_key_dim,
+                    dn.head_value_dim,
+                    dn.num_value_heads,
+                    dn.num_key_heads,
+                    group_size,
+                    true,
+                    sigmoid_gate,
+                )?;
+            }
+            return gemm.project(Op::RecurrentProj, scratch, &dn.out_proj, &delta.v, proj, n);
+        }
+        // SAFETY: `rec_ptrs_view` holds `n` distinct, validated device f32
+        // recurrent state buffers owned by `seqs`.
+        unsafe {
+            deltanet_decode_batch_ptrs(
+                cuda,
+                &rec_ptrs_view,
+                &delta.conv,
+                &dn.a_log,
+                &delta.a,
+                &delta.b,
+                &dn.dt_bias,
+                &mut delta.out,
+                scale,
+                n,
+                dn.head_key_dim,
+                dn.head_value_dim,
+                dn.num_value_heads,
+                dn.num_key_heads,
+                group_size,
+            )?;
+        }
+    } else {
+        deltanet_conv_silu_batch(
+            cuda,
+            &delta.qkv,
+            &dn.conv_kernel,
+            &mut dn.conv_state,
+            &mut delta.conv,
+            n,
+            dn.conv_dim,
+            dn.conv_klen,
+        )?;
+
+        if gemm.mma && n >= 16 && dn.head_key_dim == 128 && dn.head_value_dim == 128 {
+            deltanet_prefill_chunked(
+                cuda,
+                &mut dn.recurrent_state,
+                &delta.conv,
+                &dn.a_log,
+                &delta.a,
+                &delta.b,
+                &dn.dt_bias,
+                &mut delta.qkv,
+                &mut delta.v,
+                &mut delta.out,
+                scale,
+                n,
+                dn.head_key_dim,
+                dn.head_value_dim,
+                dn.num_value_heads,
+                dn.num_key_heads,
+                group_size,
+            )?;
+        } else {
+            deltanet_prefill_batch(
+                cuda,
+                &mut dn.recurrent_state,
+                &delta.conv,
+                &dn.a_log,
+                &delta.a,
+                &delta.b,
+                &dn.dt_bias,
+                &mut delta.out,
+                scale,
+                n,
+                dn.head_key_dim,
+                dn.head_value_dim,
+                dn.num_value_heads,
+                dn.num_key_heads,
+                group_size,
+            )?;
+        }
+    }
+
     if can_fuse_quant {
         let total = n * dn.out_proj.cols;
         rmsnorm_gated_heads_quant_opt(
