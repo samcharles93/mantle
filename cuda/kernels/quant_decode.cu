@@ -1376,10 +1376,11 @@ int mantleCudaQuantDecodeTableDp4a(const uint8_t *const *qs,
     const int threads = QD_ROWS_PER_BLOCK * QD_WARP;
     const size_t hi = (smCount > 0) ? (static_cast<size_t>(smCount) * 32) : 1024;
     const size_t mid = (smCount > 0) ? (static_cast<size_t>(smCount) * 16) : 512;
+    const int w = qd_choose_warps_per_row(total, blocksPerRow, smCount);
     auto launch_fmt = [&](auto fmt_tag) -> int {
       using Fmt = decltype(fmt_tag);
       if constexpr (Fmt::kIsNq4) {
-        if (total >= hi) {
+        if (w == 1 && total >= hi) {
           constexpr int kRows = 4;
           const int rpb = QD_ROWS_PER_BLOCK * kRows;
           const unsigned grid = static_cast<unsigned>((total + rpb - 1) / rpb);
@@ -1387,7 +1388,7 @@ int mantleCudaQuantDecodeTableDp4a(const uint8_t *const *qs,
               stream, grid, threads, 0,
               quant_decode_table_dp4a_fmt_multi_kernel<Fmt, kRows>, sa, xq, xs,
               cols, blocksPerRow));
-        } else if (total >= mid) {
+        } else if (w == 1 && total >= mid) {
           constexpr int kRows = 2;
           const int rpb = QD_ROWS_PER_BLOCK * kRows;
           const unsigned grid = static_cast<unsigned>((total + rpb - 1) / rpb);
@@ -1397,7 +1398,6 @@ int mantleCudaQuantDecodeTableDp4a(const uint8_t *const *qs,
               cols, blocksPerRow));
         }
       }
-      const int w = qd_choose_warps_per_row(total, blocksPerRow, smCount);
       auto launch_w = [&](auto w_tag) -> int {
         constexpr int kW = decltype(w_tag)::value;
         const int t = (kW >= 4) ? (kW * QD_WARP) : (QD_ROWS_PER_BLOCK * QD_WARP);
