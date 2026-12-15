@@ -2,6 +2,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "mma_utils.h"
 #include "rope.h"
 
 // Kernels for the batched (prompt) attention block, replacing the per-row
@@ -132,6 +133,7 @@ extern "C" __host__ int mantleCudaStoreKVF16Rows(
 // everything after it is the same code for either cache. `slot` is the ring
 // slot and `col` the element within the row (kv head offset plus dim).
 struct F16CacheReader {
+    static constexpr bool kCanCpAsync = true;
     const uint16_t* k;
     const uint16_t* v;
     int kv_stride;
@@ -142,12 +144,19 @@ struct F16CacheReader {
         vOut = v[off];
     }
 
-    // Eight consecutive elements from a col that is a multiple of 8.
-    __device__ __forceinline__ void load8(size_t slot, int col, uint4& kOut, uint4& vOut) const {
+    template <bool IS_K>
+    __device__ __forceinline__ uint4 load8_one(size_t slot, int col) const {
         const size_t off = slot * (size_t)kv_stride + col;
-        kOut = *reinterpret_cast<const uint4*>(k + off);
-        vOut = *reinterpret_cast<const uint4*>(v + off);
+        return *reinterpret_cast<const uint4*>((IS_K ? k : v) + off);
     }
+
+#if __CUDA_ARCH__ >= 800
+    template <bool IS_K>
+    __device__ __forceinline__ void cp_async8_one(void* smemDst, size_t slot, int col, bool valid) const {
+        const size_t off = slot * (size_t)kv_stride + col;
+        mma_cp_async16(smemDst, (IS_K ? k : v) + off, valid);
+    }
+#endif
 };
 
 // A q8 cache row holds int8 values and one f32 scale per 32 elements. Each value
@@ -157,6 +166,7 @@ struct F16CacheReader {
 // saturates at the f16 limit, as the CPU f16 store does; rounding it unclamped
 // would give an infinity that softmax spreads as NaN.
 struct Q8CacheReader {
+    static constexpr bool kCanCpAsync = false;
     const int8_t* k;
     const int8_t* v;
     const float* kScales;
@@ -172,26 +182,39 @@ struct Q8CacheReader {
     }
 
     // A col that is a multiple of 8 keeps all eight in one 32-element block.
-    __device__ __forceinline__ void load8(size_t slot, int col, uint4& kOut, uint4& vOut) const {
+    template <bool IS_K>
+    __device__ __forceinline__ uint4 load8_one(size_t slot, int col) const {
         const size_t off = slot * (size_t)kv_stride + col;
         const size_t s = slot * (size_t)blocks_per_row + (col >> 5);
-        kOut = dequant8(*reinterpret_cast<const uint2*>(k + off), kScales[s]);
-        vOut = dequant8(*reinterpret_cast<const uint2*>(v + off), vScales[s]);
+        const int8_t* ptr = IS_K ? k : v;
+        const float* sc = IS_K ? kScales : vScales;
+        return dequant8(*reinterpret_cast<const uint2*>(ptr + off), sc[s]);
     }
+
+#if __CUDA_ARCH__ >= 800
+    template <bool IS_K>
+    __device__ __forceinline__ void cp_async8_one(void*, size_t, int, bool) const {}
+#endif
 
     static __device__ __forceinline__ float saturate(float x) {
         return fminf(fmaxf(x, -65504.0f), 65504.0f);
     }
 
     static __device__ __forceinline__ uint4 dequant8(uint2 raw, float scale) {
+        // |int8| <= 128, so |int8 * scale| <= 65504 whenever |scale| <= 511.75.
+        const bool needSat = fabsf(scale) > 511.75f;
         unsigned packed[4];
 #pragma unroll
         for (int i = 0; i < 4; i++) {
             const uint32_t word = i < 2 ? raw.x : raw.y;
             const int shift = 16 * (i & 1);
-            const float lo = static_cast<float>(static_cast<int8_t>((word >> shift) & 0xFFu)) * scale;
-            const float hi = static_cast<float>(static_cast<int8_t>((word >> (shift + 8)) & 0xFFu)) * scale;
-            const __half2 h = __floats2half2_rn(saturate(lo), saturate(hi));
+            float lo = static_cast<float>(static_cast<int8_t>((word >> shift) & 0xFFu)) * scale;
+            float hi = static_cast<float>(static_cast<int8_t>((word >> (shift + 8)) & 0xFFu)) * scale;
+            if (needSat) {
+                lo = saturate(lo);
+                hi = saturate(hi);
+            }
+            const __half2 h = __floats2half2_rn(lo, hi);
             packed[i] = *reinterpret_cast<const unsigned*>(&h);
         }
         return make_uint4(packed[0], packed[1], packed[2], packed[3]);
@@ -394,28 +417,31 @@ __global__ void __launch_bounds__(PREFILL_WARPS * 32) attention_prefill_f16_kern
 
 // Tensor-core variant of attention_prefill_f16 for head_dim 64, 128, 256 and
 // 512. One block owns BQ = WARP_ROWS * 16 consecutive (row, head-in-group)
-// pairs, with D_SPLITS = MMA_ATT_WARPS / WARP_ROWS warps splitting head_dim
-// across the output columns so each warp's accumulator stays within 128
-// columns. A KV group shares every staged K/V tile across its heads and the
-// block's key range is that of the rows the tile spans. Scores come from
-// m16n8k16 f16 mma with f32 accumulation, the online softmax runs on the
-// accumulator fragments, and the probabilities are rounded to f16 straight into
-// the A fragments of the P*V mma, so nothing but K/V (and Q for HD >= 256)
-// passes through shared memory. An f16 cache makes the K/V mma operands exact;
-// a q8 cache adds the f16 rounding of each dequantised value (see Q8CacheReader).
-// P is in [0, 1] and its f16 rounding is a relative 2^-11 on a weight, which
-// averages out over the keys. Q is split into two f16 terms because the score
-// error is absolute in the logit, and exp() turns that into a relative error on
-// every weight of the row.
-#define MMA_ATT_WARPS 4
-#define MMA_ATT_PAD 8
-
+// pairs, with D_SPLITS = WARPS / WARP_ROWS warps splitting head_dim across the
+// output columns so each warp's accumulator stays within 256 columns (128 for
+// HD <= 128, 256 for HD >= 256). A KV group shares every staged K/V tile across
+// its heads and blocks are scheduled in reverse causal order so long blocks
+// launch first while keeping per-kvHead L2 locality.
+//
+// Q, K, and V tiles are staged as f16 with a 16-byte XOR swizzle (stride == HD,
+// no padding) so ldmatrix and 16-byte stores/cp.async are bank-conflict-free.
+// For HD <= 128, Q is held in warp registers across the K/V loop and ks/vs
+// alias qf_smem after the prologue, fitting 3-4 blocks/SM. Scores come from a
+// single m16n8k16 f16 MMA pass with f32 accumulation; online softmax runs in
+// log2 units with ex2.approx.ftz.f32 and packs probabilities straight into f16
+// A-fragments (pFrag) before the V barrier, cutting live registers across
+// __syncthreads(). V[t] staging overlaps Q@K[t]^T + softmax and K[t+1] staging
+// overlaps P[t]@V[t] (asynchronously via cp.async for f16 cache reads). An f16
+// cache makes K/V operands exact; a q8 cache adds f16 rounding of each
+// dequantised value (see Q8CacheReader).
 #if __CUDA_ARCH__ >= 800
-__device__ __forceinline__ void att_ldmatrix_x4(unsigned (&r)[4], const void* smem) {
-    unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(smem));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(s));
+// XOR swizzle for 16-byte (8 x f16) chunks across 8-row tiles. Because
+// ((row & 7) << 3) leaves bits 0..2 and bits >= 6 untouched, both 4-element
+// (uint2) and 8-element (uint4 / cp.async16 / ldmatrix) accesses stay
+// contiguous and conflict-free with LD == HD (zero row padding), and adding
+// multiples of 64 elements (128 bytes) commutes with the swizzle.
+__device__ __forceinline__ int att_swizzle(int row, int col) {
+    return (col & ~63) + ((col & 63) ^ ((row & 7) << 3));
 }
 
 __device__ __forceinline__ void att_ldmatrix_x4_trans(unsigned (&r)[4], const void* smem) {
@@ -437,10 +463,118 @@ __device__ __forceinline__ unsigned att_pack_f16(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const unsigned*>(&h);
 }
+
+__device__ __forceinline__ void att_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+__device__ __forceinline__ void att_cp_async_wait_all() {
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+}
+
+__device__ __forceinline__ float att_ex2(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
+template <bool IS_K, int HD, int BK, int THREADS, typename Cache>
+__device__ __forceinline__ bool att_stage_kv_tile(
+    uint16_t* dst,
+    const float* kv_new,
+    const Cache& cache,
+    int t0,
+    int keyEnd,
+    int start_pos,
+    int kv_stride,
+    size_t headOff,
+    int cache_len,
+    int tid)
+{
+    constexpr int VEC_PER_ROW = HD / 8;
+    constexpr int TOTAL_VECS = BK * VEC_PER_ROW;
+    const bool allFromCache = (!kv_new) || (t0 + BK <= start_pos);
+    const bool allValid = (t0 + BK - 1 <= keyEnd);
+
+    if constexpr (Cache::kCanCpAsync) {
+        if (allFromCache) {
+            const bool noWrap = (t0 + BK <= cache_len);
+#pragma unroll 2
+            for (int idx = tid; idx < TOTAL_VECS; idx += THREADS) {
+                const int j = idx / VEC_PER_ROW;
+                const int d = (idx % VEC_PER_ROW) * 8;
+                const int t = t0 + j;
+                const bool valid = allValid || (t <= keyEnd);
+                const size_t slot = valid ? (noWrap ? (size_t)t : (size_t)(t % cache_len)) : 0;
+                cache.template cp_async8_one<IS_K>(dst + j * HD + att_swizzle(j, d), slot, (int)headOff + d, valid);
+            }
+            att_cp_async_commit();
+            return true;
+        }
+    }
+
+    if (kv_new && t0 >= start_pos) {
+        const float* base = kv_new + (size_t)(t0 - start_pos) * kv_stride + headOff;
+#pragma unroll 1
+        for (int idx = tid; idx < TOTAL_VECS; idx += THREADS) {
+            const int j = idx / VEC_PER_ROW;
+            const int d = (idx % VEC_PER_ROW) * 8;
+            uint4 packed = make_uint4(0, 0, 0, 0);
+            if (allValid || (t0 + j <= keyEnd)) {
+                const float* src = base + (size_t)j * kv_stride + d;
+                const float4 v0 = *reinterpret_cast<const float4*>(src);
+                const float4 v1 = *reinterpret_cast<const float4*>(src + 4);
+                packed = make_uint4(att_pack_f16(v0.x, v0.y), att_pack_f16(v0.z, v0.w),
+                                    att_pack_f16(v1.x, v1.y), att_pack_f16(v1.z, v1.w));
+            }
+            *reinterpret_cast<uint4*>(dst + j * HD + att_swizzle(j, d)) = packed;
+        }
+        return false;
+    }
+
+    if (allFromCache) {
+        const bool noWrap = (t0 + BK <= cache_len);
+#pragma unroll 1
+        for (int idx = tid; idx < TOTAL_VECS; idx += THREADS) {
+            const int j = idx / VEC_PER_ROW;
+            const int d = (idx % VEC_PER_ROW) * 8;
+            const int t = t0 + j;
+            uint4 packed = make_uint4(0, 0, 0, 0);
+            if (allValid || (t <= keyEnd)) {
+                const size_t slot = noWrap ? (size_t)t : (size_t)(t % cache_len);
+                packed = cache.template load8_one<IS_K>(slot, (int)headOff + d);
+            }
+            *reinterpret_cast<uint4*>(dst + j * HD + att_swizzle(j, d)) = packed;
+        }
+        return false;
+    }
+
+#pragma unroll 1
+    for (int idx = tid; idx < TOTAL_VECS; idx += THREADS) {
+        const int j = idx / VEC_PER_ROW;
+        const int d = (idx % VEC_PER_ROW) * 8;
+        const int t = t0 + j;
+        uint4 packed = make_uint4(0, 0, 0, 0);
+        if (allValid || (t <= keyEnd)) {
+            if (t < start_pos) {
+                const size_t slot = t < cache_len ? (size_t)t : (size_t)(t % cache_len);
+                packed = cache.template load8_one<IS_K>(slot, (int)headOff + d);
+            } else {
+                const float* src = kv_new + (size_t)(t - start_pos) * kv_stride + headOff + d;
+                const float4 v0 = *reinterpret_cast<const float4*>(src);
+                const float4 v1 = *reinterpret_cast<const float4*>(src + 4);
+                packed = make_uint4(att_pack_f16(v0.x, v0.y), att_pack_f16(v0.z, v0.w),
+                                    att_pack_f16(v1.x, v1.y), att_pack_f16(v1.z, v1.w));
+            }
+        }
+        *reinterpret_cast<uint4*>(dst + j * HD + att_swizzle(j, d)) = packed;
+    }
+    return false;
+}
 #endif
 
-template <int HD, int WARP_ROWS, int BK, bool BIASED, typename Cache>
-__global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kernel(
+template <int HD, int WARPS, int WARP_ROWS, int BK, int MIN_BLOCKS, bool BIASED, typename Cache>
+__global__ void __launch_bounds__(WARPS * 32, MIN_BLOCKS) attention_prefill_mma_kernel(
     const float* __restrict__ q,
     const float* __restrict__ k_new,
     const float* __restrict__ v_new,
@@ -458,19 +592,21 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
     const PrefillBias bias)
 {
 #if __CUDA_ARCH__ >= 800
+    constexpr int THREADS = WARPS * 32;
     constexpr int BQ = WARP_ROWS * 16;
-    constexpr int D_SPLITS = MMA_ATT_WARPS / WARP_ROWS;
+    constexpr int D_SPLITS = WARPS / WARP_ROWS;
     constexpr int HD_OUT = HD / D_SPLITS;
-    constexpr int LD = HD + MMA_ATT_PAD;
     constexpr int KSTEPS = HD / 16;
     constexpr int NT_S = BK / 8;
     constexpr int NT_O = HD_OUT / 8;
     constexpr bool Q_IN_REG = HD <= 128;
     extern __shared__ __align__(16) uint16_t att_smem[];
-    uint16_t* qf_smem = att_smem;                                 // [BQ][LD]
-    uint16_t* qlo_smem = Q_IN_REG ? qf_smem : qf_smem + BQ * LD;  // [BQ][LD] when !Q_IN_REG
-    uint16_t* ks = qlo_smem + BQ * LD;                            // [BK][LD]
-    uint16_t* vs = ks + BK * LD;                                  // [BK][LD]
+    // When Q stays in registers across the key loop, ks/vs alias qf_smem after
+    // the prologue load. With XOR swizzling (stride == HD, no row padding),
+    // HD=128 fits 3 blocks/SM (32 KiB each) and HD=256 fits 8 warps/block in 96 KiB.
+    uint16_t* qf_smem = att_smem;
+    uint16_t* ks = Q_IN_REG ? att_smem : (qf_smem + BQ * HD);
+    uint16_t* vs = ks + BK * HD;
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -481,65 +617,34 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
     const int t4 = lane & 3;
     const int kvHead = blockIdx.y;
     const size_t qStride = (size_t)n_head * HD;
-    const int64_t flat0 = (int64_t)blockIdx.x * BQ;
+    // Schedule longest causal blocks first so the tail wave runs 1-tile blocks
+    // while keeping consecutive blocks on the same kvHead for L2 reuse.
+    const int bx = gridDim.x - 1 - blockIdx.x;
+    const int64_t flat0 = (int64_t)bx * BQ;
     const int r0 = (int)(flat0 / group);
     const int64_t lastRow = (flat0 + BQ - 1) / group;
     const int rLast = lastRow < (int64_t)(n - 1) ? (int)lastRow : n - 1;
 
-    // Q is staged twice, as its f16 rounding and as the f16 rounding of what
-    // that dropped, so the scores see about 22 bits of Q rather than 11. The
-    // scores are scaled and exponentiated, so a rounding error of 2^-11 on a
-    // logit of 50 would otherwise move a probability by a few percent.
-    // For HD <= 128, both terms stay in registers across the key loop; for
-    // HD >= 256, they stay in shared memory to avoid register spilling.
-    unsigned qf[Q_IN_REG ? KSTEPS : 1][4], qlo[Q_IN_REG ? KSTEPS : 1][4];
+    unsigned qf[Q_IN_REG ? KSTEPS : 1][4];
+    for (int idx = tid; idx < BQ * (HD / 4); idx += THREADS) {
+        const int qv = idx / (HD / 4);
+        const int d = (idx % (HD / 4)) * 4;
+        const int64_t flat = flat0 + qv;
+        const int r = (int)(flat / group);
+        const int h = kvHead * group + (int)(flat % group);
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (r < n) v = *reinterpret_cast<const float4*>(q + (size_t)r * qStride + (size_t)h * HD + d);
+        *reinterpret_cast<uint2*>(qf_smem + qv * HD + att_swizzle(qv, d)) =
+            make_uint2(att_pack_f16(v.x, v.y), att_pack_f16(v.z, v.w));
+    }
+    __syncthreads();
     if constexpr (Q_IN_REG) {
 #pragma unroll
-        for (int part = 0; part < 2; part++) {
-            for (int idx = tid; idx < BQ * (HD / 4); idx += blockDim.x) {
-                const int qv = idx / (HD / 4);
-                const int d = (idx % (HD / 4)) * 4;
-                const int64_t flat = flat0 + qv;
-                const int r = (int)(flat / group);
-                const int h = kvHead * group + (int)(flat % group);
-                float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-                if (r < n) v = *reinterpret_cast<const float4*>(q + (size_t)r * qStride + (size_t)h * HD + d);
-                if (part == 1) {
-                    v.x -= __half2float(__float2half(v.x));
-                    v.y -= __half2float(__float2half(v.y));
-                    v.z -= __half2float(__float2half(v.z));
-                    v.w -= __half2float(__float2half(v.w));
-                }
-                uint2 packed = make_uint2(att_pack_f16(v.x, v.y), att_pack_f16(v.z, v.w));
-                *reinterpret_cast<uint2*>(qf_smem + qv * LD + d) = packed;
-            }
-            __syncthreads();
-#pragma unroll
-            for (int ks_i = 0; ks_i < KSTEPS; ks_i++) {
-                const int mi = lane >> 3;
-                const int row = warpRow * 16 + (lane & 7) + ((mi & 1) << 3);
-                const int col = ks_i * 16 + ((mi >> 1) << 3);
-                att_ldmatrix_x4(part == 0 ? qf[ks_i] : qlo[ks_i], qf_smem + row * LD + col);
-            }
-            __syncthreads();
-        }
-    } else {
-        for (int idx = tid; idx < BQ * (HD / 4); idx += blockDim.x) {
-            const int qv = idx / (HD / 4);
-            const int d = (idx % (HD / 4)) * 4;
-            const int64_t flat = flat0 + qv;
-            const int r = (int)(flat / group);
-            const int h = kvHead * group + (int)(flat % group);
-            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (r < n) v = *reinterpret_cast<const float4*>(q + (size_t)r * qStride + (size_t)h * HD + d);
-            *reinterpret_cast<uint2*>(qf_smem + qv * LD + d) =
-                make_uint2(att_pack_f16(v.x, v.y), att_pack_f16(v.z, v.w));
-            v.x -= __half2float(__float2half(v.x));
-            v.y -= __half2float(__float2half(v.y));
-            v.z -= __half2float(__float2half(v.z));
-            v.w -= __half2float(__float2half(v.w));
-            *reinterpret_cast<uint2*>(qlo_smem + qv * LD + d) =
-                make_uint2(att_pack_f16(v.x, v.y), att_pack_f16(v.z, v.w));
+        for (int ks_i = 0; ks_i < KSTEPS; ks_i++) {
+            const int mi = lane >> 3;
+            const int row = warpRow * 16 + (lane & 7) + ((mi & 1) << 3);
+            const int col = ks_i * 16 + ((mi >> 1) << 3);
+            qb_ldmatrix_x4(qf[ks_i], qf_smem + row * HD + att_swizzle(row, col));
         }
         __syncthreads();
     }
@@ -558,20 +663,28 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
             vStart[i] = 0;
         }
     }
-    // The warp's key range, for skipping tiles that are fully masked for it.
+    // Warp-wide causal bounds: [warpStartMin, warpPosMax] skips fully masked
+    // tiles; [warpStartMax, warpPosMin] identifies fully unmasked interior tiles.
     int warpPosMax = max(vPos[0], vPos[1]);
-    warpPosMax = max(warpPosMax, __shfl_xor_sync(0xffffffffu, warpPosMax, 4));
-    warpPosMax = max(warpPosMax, __shfl_xor_sync(0xffffffffu, warpPosMax, 8));
-    warpPosMax = max(warpPosMax, __shfl_xor_sync(0xffffffffu, warpPosMax, 16));
+    int warpPosMin = min(vPos[0], vPos[1]);
     int warpStartMin = min(vStart[0], vStart[1]);
-    warpStartMin = min(warpStartMin, __shfl_xor_sync(0xffffffffu, warpStartMin, 4));
-    warpStartMin = min(warpStartMin, __shfl_xor_sync(0xffffffffu, warpStartMin, 8));
-    warpStartMin = min(warpStartMin, __shfl_xor_sync(0xffffffffu, warpStartMin, 16));
+    int warpStartMax = max(vStart[0], vStart[1]);
+#pragma unroll
+    for (int o = 4; o <= 16; o <<= 1) {
+        warpPosMax = max(warpPosMax, __shfl_xor_sync(0xffffffffu, warpPosMax, o));
+        warpPosMin = min(warpPosMin, __shfl_xor_sync(0xffffffffu, warpPosMin, o));
+        warpStartMin = min(warpStartMin, __shfl_xor_sync(0xffffffffu, warpStartMin, o));
+        warpStartMax = max(warpStartMax, __shfl_xor_sync(0xffffffffu, warpStartMax, o));
+    }
 
+    constexpr float LOG2E = 1.4426950408889634f;
+    const float scaleLog2 = scale * LOG2E;
+    const bool simpleSoftmax = (!BIASED) && (softcap == 0.0f) && (scale > 0.0f);
+
+    // Running max m[2] is kept in log2-scaled units so inner softmax uses
+    // single-instruction ex2.approx.ftz.f32 without extra LOG2E multiplies.
     float m[2] = {-INFINITY, -INFINITY};
     float l[2] = {0.f, 0.f};
-    // This thread's two rows of the bias table. A row's sum is spread over its
-    // four lanes, so only the first of them counts the sink's 1.
     const float* biasRow[2] = {nullptr, nullptr};
     if constexpr (BIASED) {
 #pragma unroll
@@ -581,7 +694,7 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
             const size_t rh = (size_t)(flat / group) * n_head + kvHead * group + (int)(flat % group);
             if (bias.table) biasRow[i] = bias.table + rh * bias.extent;
             if (bias.sinks) {
-                m[i] = bias.sinks[rh];
+                m[i] = bias.sinks[rh] * LOG2E;
                 l[i] = t4 == 0 ? 1.0f : 0.0f;
             }
         }
@@ -596,133 +709,205 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
     const int keyBegin = window > 0 ? max(start_pos + r0 - window + 1, 0) : 0;
     const size_t headOff = (size_t)kvHead * HD;
 
+    // Prologue: stage K[keyBegin] into ks.
+    if (keyBegin <= keyEnd) {
+        if (att_stage_kv_tile<true, HD, BK, THREADS>(
+                ks, k_new, cache, keyBegin, keyEnd, start_pos, kv_stride, headOff, cache_len, tid)) {
+            att_cp_async_wait_all();
+        }
+        __syncthreads();
+    }
+
     for (int t0 = keyBegin; t0 <= keyEnd; t0 += BK) {
-        __syncthreads();
-        for (int idx = tid; idx < BK * (HD / 8); idx += blockDim.x) {
-            const int j = idx / (HD / 8);
-            const int d = (idx % (HD / 8)) * 8;
-            const int t = t0 + j;
-            uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
-            if (t <= keyEnd) {
-                if (!k_new || t < start_pos) {
-                    cache.load8((size_t)(t % cache_len), (int)headOff + d, kv, vv);
-                } else {
-                    const size_t off = (size_t)(t - start_pos) * kv_stride + headOff + d;
-                    const float4 k0 = *reinterpret_cast<const float4*>(k_new + off);
-                    const float4 k1 = *reinterpret_cast<const float4*>(k_new + off + 4);
-                    const float4 v0 = *reinterpret_cast<const float4*>(v_new + off);
-                    const float4 v1 = *reinterpret_cast<const float4*>(v_new + off + 4);
-                    kv = make_uint4(att_pack_f16(k0.x, k0.y), att_pack_f16(k0.z, k0.w),
-                                    att_pack_f16(k1.x, k1.y), att_pack_f16(k1.z, k1.w));
-                    vv = make_uint4(att_pack_f16(v0.x, v0.y), att_pack_f16(v0.z, v0.w),
-                                    att_pack_f16(v1.x, v1.y), att_pack_f16(v1.z, v1.w));
+        // Overlap V[t0] staging (cp.async for f16 cache) with Q@K[t0]^T + softmax.
+        const bool vAsync = att_stage_kv_tile<false, HD, BK, THREADS>(
+            vs, v_new, cache, t0, keyEnd, start_pos, kv_stride, headOff, cache_len, tid);
+
+        const bool active = (t0 <= warpPosMax) && (t0 + BK > warpStartMin);
+        unsigned pFrag[BK / 16][4];
+        if (active) {
+            float s[NT_S][4];
+#pragma unroll
+            for (int i = 0; i < NT_S; i++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) s[i][e] = 0.f;
+            if constexpr (Q_IN_REG) {
+#pragma unroll
+                for (int ks_i = 0; ks_i < KSTEPS; ks_i++) {
+#pragma unroll
+                    for (int nt = 0; nt < NT_S; nt += 2) {
+                        const int mi = lane >> 3;
+                        const int key = (nt + (mi >> 1)) * 8 + (lane & 7);
+                        const int col = ks_i * 16 + ((mi & 1) << 3);
+                        unsigned b[4];
+                        qb_ldmatrix_x4(b, ks + key * HD + att_swizzle(lane, col));
+                        att_mma_f16(s[nt], qf[ks_i], b[0], b[1]);
+                        att_mma_f16(s[nt + 1], qf[ks_i], b[2], b[3]);
+                    }
+                }
+            } else {
+#pragma unroll 4
+                for (int ks_i = 0; ks_i < KSTEPS; ks_i++) {
+                    unsigned qf_t[4];
+                    const int mi = lane >> 3;
+                    const int qrow = warpRow * 16 + (lane & 7) + ((mi & 1) << 3);
+                    const int qcol = ks_i * 16 + ((mi >> 1) << 3);
+                    qb_ldmatrix_x4(qf_t, qf_smem + qrow * HD + att_swizzle(lane, qcol));
+#pragma unroll
+                    for (int nt = 0; nt < NT_S; nt += 2) {
+                        const int key = (nt + (mi >> 1)) * 8 + (lane & 7);
+                        const int col = ks_i * 16 + ((mi & 1) << 3);
+                        unsigned b[4];
+                        qb_ldmatrix_x4(b, ks + key * HD + att_swizzle(lane, col));
+                        att_mma_f16(s[nt], qf_t, b[0], b[1]);
+                        att_mma_f16(s[nt + 1], qf_t, b[2], b[3]);
+                    }
                 }
             }
-            *reinterpret_cast<uint4*>(ks + j * LD + d) = kv;
-            *reinterpret_cast<uint4*>(vs + j * LD + d) = vv;
+
+            float alpha[2];
+            const bool fullTile = simpleSoftmax && (t0 >= warpStartMax) && (t0 + BK - 1 <= warpPosMin);
+            if (fullTile) {
+                float tmaxRaw[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+                for (int nt = 0; nt < NT_S; nt++) {
+                    tmaxRaw[0] = fmaxf(tmaxRaw[0], fmaxf(s[nt][0], s[nt][1]));
+                    tmaxRaw[1] = fmaxf(tmaxRaw[1], fmaxf(s[nt][2], s[nt][3]));
+                }
+                float negM[2];
+#pragma unroll
+                for (int i = 0; i < 2; i++) {
+                    tmaxRaw[i] = fmaxf(tmaxRaw[i], __shfl_xor_sync(0xffffffffu, tmaxRaw[i], 1));
+                    tmaxRaw[i] = fmaxf(tmaxRaw[i], __shfl_xor_sync(0xffffffffu, tmaxRaw[i], 2));
+                    const float mNew = fmaxf(m[i], tmaxRaw[i] * scaleLog2);
+                    alpha[i] = att_ex2(m[i] - mNew);
+                    m[i] = mNew;
+                    l[i] *= alpha[i];
+                    negM[i] = -mNew;
+                }
+#pragma unroll
+                for (int kk = 0; kk < BK / 16; kk++) {
+                    const float p00 = att_ex2(fmaf(s[2 * kk][0], scaleLog2, negM[0]));
+                    const float p01 = att_ex2(fmaf(s[2 * kk][1], scaleLog2, negM[0]));
+                    const float p02 = att_ex2(fmaf(s[2 * kk][2], scaleLog2, negM[1]));
+                    const float p03 = att_ex2(fmaf(s[2 * kk][3], scaleLog2, negM[1]));
+                    const float p10 = att_ex2(fmaf(s[2 * kk + 1][0], scaleLog2, negM[0]));
+                    const float p11 = att_ex2(fmaf(s[2 * kk + 1][1], scaleLog2, negM[0]));
+                    const float p12 = att_ex2(fmaf(s[2 * kk + 1][2], scaleLog2, negM[1]));
+                    const float p13 = att_ex2(fmaf(s[2 * kk + 1][3], scaleLog2, negM[1]));
+                    l[0] += p00;
+                    l[0] += p01;
+                    l[0] += p10;
+                    l[0] += p11;
+                    l[1] += p02;
+                    l[1] += p03;
+                    l[1] += p12;
+                    l[1] += p13;
+                    pFrag[kk][0] = att_pack_f16(p00, p01);
+                    pFrag[kk][1] = att_pack_f16(p02, p03);
+                    pFrag[kk][2] = att_pack_f16(p10, p11);
+                    pFrag[kk][3] = att_pack_f16(p12, p13);
+                }
+            } else {
+                float tmax[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+                for (int nt = 0; nt < NT_S; nt++) {
+#pragma unroll
+                    for (int e = 0; e < 4; e++) {
+                        const int i = e >> 1;
+                        const int key = t0 + nt * 8 + t4 * 2 + (e & 1);
+                        const bool valid = (key >= vStart[i]) && (key <= vPos[i]);
+                        float sc;
+                        if (simpleSoftmax) {
+                            sc = valid ? (s[nt][e] * scaleLog2) : -INFINITY;
+                        } else {
+                            sc = s[nt][e] * scale;
+                            if constexpr (BIASED) {
+                                const int dist = vPos[i] - key;
+                                if (biasRow[i] && valid && dist < bias.extent) sc += biasRow[i][dist];
+                            }
+                            if (softcap > 0.0f) sc = tanhf(sc / softcap) * softcap;
+                            sc = valid ? (sc * LOG2E) : -INFINITY;
+                        }
+                        s[nt][e] = sc;
+                        tmax[i] = fmaxf(tmax[i], sc);
+                    }
+                }
+                float negM[2];
+#pragma unroll
+                for (int i = 0; i < 2; i++) {
+                    tmax[i] = fmaxf(tmax[i], __shfl_xor_sync(0xffffffffu, tmax[i], 1));
+                    tmax[i] = fmaxf(tmax[i], __shfl_xor_sync(0xffffffffu, tmax[i], 2));
+                    const float mNew = fmaxf(m[i], tmax[i]);
+                    const float mUse = mNew == -INFINITY ? 0.0f : mNew;
+                    alpha[i] = att_ex2(m[i] - mUse);
+                    m[i] = mNew;
+                    l[i] *= alpha[i];
+                    negM[i] = -mUse;
+                }
+#pragma unroll
+                for (int kk = 0; kk < BK / 16; kk++) {
+                    const float p00 = att_ex2(s[2 * kk][0] + negM[0]);
+                    const float p01 = att_ex2(s[2 * kk][1] + negM[0]);
+                    const float p02 = att_ex2(s[2 * kk][2] + negM[1]);
+                    const float p03 = att_ex2(s[2 * kk][3] + negM[1]);
+                    const float p10 = att_ex2(s[2 * kk + 1][0] + negM[0]);
+                    const float p11 = att_ex2(s[2 * kk + 1][1] + negM[0]);
+                    const float p12 = att_ex2(s[2 * kk + 1][2] + negM[1]);
+                    const float p13 = att_ex2(s[2 * kk + 1][3] + negM[1]);
+                    l[0] += p00;
+                    l[0] += p01;
+                    l[0] += p10;
+                    l[0] += p11;
+                    l[1] += p02;
+                    l[1] += p03;
+                    l[1] += p12;
+                    l[1] += p13;
+                    pFrag[kk][0] = att_pack_f16(p00, p01);
+                    pFrag[kk][1] = att_pack_f16(p02, p03);
+                    pFrag[kk][2] = att_pack_f16(p10, p11);
+                    pFrag[kk][3] = att_pack_f16(p12, p13);
+                }
+            }
+#pragma unroll
+            for (int nt = 0; nt < NT_O; nt++) {
+                o[nt][0] *= alpha[0];
+                o[nt][1] *= alpha[0];
+                o[nt][2] *= alpha[1];
+                o[nt][3] *= alpha[1];
+            }
         }
+
+        if (vAsync) att_cp_async_wait_all();
         __syncthreads();
 
-        if (t0 > warpPosMax || t0 + BK <= warpStartMin) continue;
-
-        float s[NT_S][4];
-#pragma unroll
-        for (int i = 0; i < NT_S; i++)
-#pragma unroll
-            for (int e = 0; e < 4; e++) s[i][e] = 0.f;
-#pragma unroll
-        for (int ks_i = 0; ks_i < KSTEPS; ks_i++) {
-            unsigned qf_t[4], qlo_t[4];
-            if constexpr (!Q_IN_REG) {
-                const int mi = lane >> 3;
-                const int qrow = warpRow * 16 + (lane & 7) + ((mi & 1) << 3);
-                const int qcol = ks_i * 16 + ((mi >> 1) << 3);
-                att_ldmatrix_x4(qf_t, qf_smem + qrow * LD + qcol);
-                att_ldmatrix_x4(qlo_t, qlo_smem + qrow * LD + qcol);
-            }
-#pragma unroll
-            for (int nt = 0; nt < NT_S; nt += 2) {
-                const int mi = lane >> 3;
-                const int key = (nt + (mi >> 1)) * 8 + (lane & 7);
-                const int col = ks_i * 16 + ((mi & 1) << 3);
-                unsigned b[4];
-                att_ldmatrix_x4(b, ks + key * LD + col);
-                const unsigned (&qa)[4] = Q_IN_REG ? qf[Q_IN_REG ? ks_i : 0] : qf_t;
-                const unsigned (&qloa)[4] = Q_IN_REG ? qlo[Q_IN_REG ? ks_i : 0] : qlo_t;
-                att_mma_f16(s[nt], qa, b[0], b[1]);
-                att_mma_f16(s[nt + 1], qa, b[2], b[3]);
-                att_mma_f16(s[nt], qloa, b[0], b[1]);
-                att_mma_f16(s[nt + 1], qloa, b[2], b[3]);
-            }
+        // Overlap K[t0 + BK] staging with P[t0]@V[t0].
+        const bool hasNext = (t0 + BK <= keyEnd);
+        bool nextKAsync = false;
+        if (hasNext) {
+            nextKAsync = att_stage_kv_tile<true, HD, BK, THREADS>(
+                ks, k_new, cache, t0 + BK, keyEnd, start_pos, kv_stride, headOff, cache_len, tid);
         }
 
-        // Scores to masked, scaled logits; per-row running max.
-        float tmax[2] = {-INFINITY, -INFINITY};
+        if (active) {
 #pragma unroll
-        for (int nt = 0; nt < NT_S; nt++) {
+            for (int kk = 0; kk < BK / 16; kk++) {
 #pragma unroll
-            for (int e = 0; e < 4; e++) {
-                const int i = e >> 1;
-                const int key = t0 + nt * 8 + t4 * 2 + (e & 1);
-                float sc = s[nt][e] * scale;
-                if constexpr (BIASED) {
-                    const int dist = vPos[i] - key;
-                    if (biasRow[i] && dist >= 0 && dist < bias.extent && key >= vStart[i]) sc += biasRow[i][dist];
+                for (int dt = 0; dt < NT_O; dt += 2) {
+                    const int mi = lane >> 3;
+                    const int key = kk * 16 + ((mi & 1) << 3) + (lane & 7);
+                    const int d = dOut0 + (dt + (mi >> 1)) * 8;
+                    unsigned b[4];
+                    att_ldmatrix_x4_trans(b, vs + key * HD + att_swizzle(lane, d));
+                    att_mma_f16(o[dt], pFrag[kk], b[0], b[1]);
+                    att_mma_f16(o[dt + 1], pFrag[kk], b[2], b[3]);
                 }
-                if (softcap > 0.0f) sc = tanhf(sc / softcap) * softcap;
-                sc = (key >= vStart[i] && key <= vPos[i]) ? sc : -INFINITY;
-                s[nt][e] = sc;
-                tmax[i] = fmaxf(tmax[i], sc);
             }
-        }
-        float alpha[2];
-#pragma unroll
-        for (int i = 0; i < 2; i++) {
-            tmax[i] = fmaxf(tmax[i], __shfl_xor_sync(0xffffffffu, tmax[i], 1));
-            tmax[i] = fmaxf(tmax[i], __shfl_xor_sync(0xffffffffu, tmax[i], 2));
-            const float mNew = fmaxf(m[i], tmax[i]);
-            // A row with no valid key yet keeps m at -inf, so nothing is rescaled.
-            const float mUse = mNew == -INFINITY ? 0.0f : mNew;
-            alpha[i] = __expf(m[i] - mUse);
-            m[i] = mNew;
-            l[i] *= alpha[i];
-        }
-#pragma unroll
-        for (int nt = 0; nt < NT_S; nt++) {
-#pragma unroll
-            for (int e = 0; e < 4; e++) {
-                const int i = e >> 1;
-                const float mUse = m[i] == -INFINITY ? 0.0f : m[i];
-                const float p = __expf(s[nt][e] - mUse);
-                s[nt][e] = p;
-                l[i] += p;
-            }
-        }
-#pragma unroll
-        for (int nt = 0; nt < NT_O; nt++) {
-            o[nt][0] *= alpha[0];
-            o[nt][1] *= alpha[0];
-            o[nt][2] *= alpha[1];
-            o[nt][3] *= alpha[1];
         }
 
-#pragma unroll
-        for (int kk = 0; kk < BK / 16; kk++) {
-            unsigned a[4];
-            a[0] = att_pack_f16(s[2 * kk][0], s[2 * kk][1]);
-            a[1] = att_pack_f16(s[2 * kk][2], s[2 * kk][3]);
-            a[2] = att_pack_f16(s[2 * kk + 1][0], s[2 * kk + 1][1]);
-            a[3] = att_pack_f16(s[2 * kk + 1][2], s[2 * kk + 1][3]);
-#pragma unroll
-            for (int dt = 0; dt < NT_O; dt += 2) {
-                const int mi = lane >> 3;
-                const int key = kk * 16 + ((mi & 1) << 3) + (lane & 7);
-                const int d = dOut0 + (dt + (mi >> 1)) * 8;
-                unsigned b[4];
-                att_ldmatrix_x4_trans(b, vs + key * LD + d);
-                att_mma_f16(o[dt], a, b[0], b[1]);
-                att_mma_f16(o[dt + 1], a, b[2], b[3]);
-            }
+        if (hasNext) {
+            if (nextKAsync) att_cp_async_wait_all();
+            __syncthreads();
         }
     }
 
@@ -753,15 +938,15 @@ __global__ void __launch_bounds__(MMA_ATT_WARPS * 32) attention_prefill_mma_kern
 
 static int prefillMmaBQ(int headDim) {
     if (headDim <= 128) return 64;
-    if (headDim == 256) return 32;
-    return 16;
+    if (headDim == 256) return 128;
+    return 32;
 }
 
 static size_t prefillMmaSmemBytes(int headDim) {
     const int bq = prefillMmaBQ(headDim);
     const int bk = headDim <= 128 ? 64 : 32;
-    const int qCopies = headDim <= 128 ? 1 : 2;
-    return sizeof(uint16_t) * (size_t)(qCopies * bq + 2 * bk) * (size_t)(headDim + MMA_ATT_PAD);
+    const int rows = (headDim <= 128) ? (bq > 2 * bk ? bq : 2 * bk) : (bq + 2 * bk);
+    return sizeof(uint16_t) * (size_t)rows * (size_t)headDim;
 }
 
 // The tensor-core kernel takes head_dim 64, 128, 256 and 512 on sm_80+ when
@@ -776,19 +961,21 @@ static bool prefillMmaUsable(int headDim, int group) {
     return major >= 8 && prefillMmaSmemBytes(headDim) <= (size_t)optin;
 }
 
-template <int HD, int WARP_ROWS, int BK, bool BIASED, typename Cache>
+template <int HD, int WARPS, int WARP_ROWS, int BK, int MIN_BLOCKS, bool BIASED, typename Cache>
 static int launchPrefillMma(const float* q, const float* kNew, const float* vNew, const Cache& cache, float* out,
                             int n, int startPos, int kvStride, int nHead, int group, int cacheLen, float scale,
                             float softcap, int window, const PrefillBias& bias, cudaStream_t stream) {
     const size_t smem = prefillMmaSmemBytes(HD);
-    cudaError_t e = cudaFuncSetAttribute(attention_prefill_mma_kernel<HD, WARP_ROWS, BK, BIASED, Cache>,
-                                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+    cudaError_t e = cudaFuncSetAttribute(
+        attention_prefill_mma_kernel<HD, WARPS, WARP_ROWS, BK, MIN_BLOCKS, BIASED, Cache>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
     if (e != cudaSuccess) return e;
     const int bq = WARP_ROWS * 16;
     const int blocks = (int)(((int64_t)n * group + bq - 1) / bq);
     dim3 grid(blocks, nHead / group);
-    attention_prefill_mma_kernel<HD, WARP_ROWS, BK, BIASED, Cache><<<grid, MMA_ATT_WARPS * 32, smem, stream>>>(
-        q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, bias);
+    attention_prefill_mma_kernel<HD, WARPS, WARP_ROWS, BK, MIN_BLOCKS, BIASED, Cache>
+        <<<grid, WARPS * 32, smem, stream>>>(
+            q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, bias);
     return cudaGetLastError();
 }
 
@@ -839,13 +1026,13 @@ static int dispatchPrefillAs(const float* q, const float* kNew, const float* vNe
     if (prefillMmaUsable(headDim, group)) {
         switch (headDim) {
         case 64:
-            return launchPrefillMma<64, 4, 64, BIASED>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, bias, stream);
+            return launchPrefillMma<64, 4, 4, 64, 4, BIASED>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, bias, stream);
         case 128:
-            return launchPrefillMma<128, 4, 64, BIASED>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, bias, stream);
+            return launchPrefillMma<128, 4, 4, 64, 3, BIASED>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, bias, stream);
         case 256:
-            return launchPrefillMma<256, 2, 32, BIASED>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, bias, stream);
+            return launchPrefillMma<256, 8, 8, 32, 1, BIASED>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, bias, stream);
         default:
-            return launchPrefillMma<512, 1, 32, BIASED>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, bias, stream);
+            return launchPrefillMma<512, 4, 2, 32, 1, BIASED>(q, kNew, vNew, cache, out, n, startPos, kvStride, nHead, group, cacheLen, scale, softcap, window, bias, stream);
         }
     }
     switch (headDim) {

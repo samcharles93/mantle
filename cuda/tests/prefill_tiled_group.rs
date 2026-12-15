@@ -105,7 +105,7 @@ fn check(name: &str, got: &[f32], want: &[f32], enforce: bool) -> f32 {
 
 /// Runs both paths over the same cache and returns `max |tiled - row batch|`.
 fn compare(cuda: &Cuda, head_dim: usize, group: usize, window: usize) -> f32 {
-    compare_windows(cuda, head_dim, group, window, window, true)
+    compare_case(cuda, head_dim, group, window, window, 30.0, true)
 }
 
 /// As [`compare`], with the reference run under its own window and the
@@ -118,12 +118,23 @@ fn compare_windows(
     ref_window: usize,
     enforce: bool,
 ) -> f32 {
-    let name = format!("head_dim {head_dim}, group {group}, window {window}");
+    compare_case(cuda, head_dim, group, window, ref_window, 30.0, enforce)
+}
+
+fn compare_case(
+    cuda: &Cuda,
+    head_dim: usize,
+    group: usize,
+    window: usize,
+    ref_window: usize,
+    softcap: f32,
+    enforce: bool,
+) -> f32 {
+    let name = format!("head_dim {head_dim}, group {group}, window {window}, softcap {softcap}");
     let n_head = KV_HEADS * group;
     let kv_stride = KV_HEADS * head_dim;
     let q_dim = n_head * head_dim;
     let scale = 1.0 / (head_dim as f32).sqrt();
-    let softcap = 30.0;
     assert!(
         attention_prefill_f16_supported(cuda, head_dim, n_head, KV_HEADS)
             .expect("prefill supported"),
@@ -311,4 +322,29 @@ fn a_group_wider_than_the_tile_is_still_refused() {
         !attention_prefill_f16_supported(&cuda, 48, KV_HEADS * 2, KV_HEADS).expect("supported"),
         "head_dim 48 has no tiled kernel"
     );
+}
+
+/// Uncapped attention (`softcap = 0.0`) exercises the unmasked interior-tile
+/// fast path across every MMA head dimension and sliding-window boundary.
+#[test]
+fn uncapped_attention_matches_row_batch_across_head_dims() {
+    let Some(cuda) = device_or_skip() else { return };
+    let _guard = mantle_testkit::gpu_lock();
+    for (head_dim, group, window) in [
+        (64usize, 5usize, 0usize),
+        (64, 5, 19),
+        (128, 4, 0),
+        (128, 8, 45),
+        (256, 4, 0),
+        (256, 8, 45),
+        (512, 8, 0),
+    ] {
+        if head_dim == 512
+            && !attention_prefill_f16_supported(&cuda, head_dim, KV_HEADS * group, KV_HEADS)
+                .expect("supported")
+        {
+            continue;
+        }
+        compare_case(&cuda, head_dim, group, window, window, 0.0, true);
+    }
 }
