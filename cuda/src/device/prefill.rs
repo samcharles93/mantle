@@ -66,20 +66,22 @@
 
 use crate::{
     Blas, Cuda, CudaError, DeviceBuffer, GemmShape, Int8Decode, PrefillBias, Q8ChunkStaging,
-    QsaCompressBatchArgs, QuantTarget, add_bias_rows, add_vectors, add_vectors_n, apply_rope_rows,
+    QkPrep, QkSide, QsaCompressBatchArgs, QuantActivation, QuantTarget, ResidualRmsNorm,
+    TableFormat, add_bias_rows, add_vectors, add_vectors_n, apply_rope_rows,
     attention_inner_f16_cache, attention_inner_f16_cache_batch, attention_inner_mixed_cache,
     attention_inner_mixed_cache_batch, attention_prefill_f16, attention_prefill_f16_supported,
     attention_prefill_q8, attention_prefill_q8_ring, attn_gate_scale, convert_f32_to_bf16_n,
     copy_strided_rows, deltanet_conv_silu_batch, deltanet_prefill_batch, deltanet_prefill_chunked,
     logit_softcap, qsa_compress_blocks_batch, qsa_prep_queries_batch, qsa_update_tail_batch,
     quant_batch_mma_supported, quant_matvec_cached_batch, quant_matvec_cached_batch_mma_hilo,
-    quant_matvec_k4_batch, quant_matvec_k4_batch_mma_hilo, quant_matvec_q4_batch,
-    quant_matvec_q4_batch_mma_hilo, quant_matvec_table_batch, quant_matvec_table_batch_mma_hilo,
-    quant_reuse_next, repeat_streams_rows, rmsnorm, rmsnorm_gated_heads,
-    rmsnorm_gated_heads_quant_opt, rmsnorm_rows, round_bf16_n, scale_add, scale_f32_in_place,
-    scale_f32_in_place_n, shortconv_depthwise_batch, shortconv_state_rotate, split_fused_q_gate,
-    store_kv_f16_row, store_kv_f16_rows, store_kv_pairs_q8_row_broadcast, store_kv_q8_rows,
-    stream_write_back_rows,
+    quant_matvec_k4_batch, quant_matvec_k4_batch_mma_hilo, quant_matvec_k4_gate_up_act_batch_mma,
+    quant_matvec_q4_batch, quant_matvec_q4_batch_mma_hilo, quant_matvec_q4_gate_up_act_batch_mma,
+    quant_matvec_table_batch, quant_matvec_table_batch_mma_hilo,
+    quant_matvec_table_gate_up_act_batch_mma, quant_reuse_next, repeat_streams_rows, rmsnorm,
+    rmsnorm_gated_heads, rmsnorm_gated_heads_quant_opt, rmsnorm_rows, round_bf16_n, scale_add,
+    scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise_batch, shortconv_state_rotate,
+    split_fused_q_gate, store_kv_f16_row, store_kv_f16_rows, store_kv_pairs_q8_row_broadcast,
+    store_kv_q8_rows, stream_write_back_rows,
 };
 
 use super::cost;
@@ -111,6 +113,50 @@ pub struct PrefillStats {
     pub chunk_rows: usize,
     /// Why the batched path was refused; `None` when it ran.
     pub fallback_reason: Option<String>,
+}
+
+/// Largest hidden width handled by `df_residual_rmsnorm_kernel` (256 threads * K=64).
+const FUSED_NORM_MAX_WIDTH: usize = 16384;
+
+/// Whether the first batched projection consuming `normed` can skip its own
+/// quantise launch by consuming the int8 blocks written by `ResidualRmsNorm`.
+fn prefill_quant_ready(
+    gemm: &Gemm,
+    weight: &Resident,
+    scratch: &GemmScratch,
+    n: usize,
+    hidden: usize,
+) -> bool {
+    gemm.single_term_mma()
+        && n >= QUANT_MMA_MIN_ROWS
+        && hidden.is_multiple_of(32)
+        && weight.cols == hidden
+        && scratch.xq.len() >= n * hidden
+        && scratch.xsc.len() >= n * (hidden / 32)
+        && matches!(
+            weight.layout,
+            ResidentLayout::CachedInt8 { .. }
+                | ResidentLayout::RawK4 { .. }
+                | ResidentLayout::RawQ4 { .. }
+                | ResidentLayout::RawTable {
+                    format: TableFormat::Nq4 { .. } | TableFormat::Tq { .. },
+                    ..
+                }
+        )
+}
+
+fn first_attn_weight(layer: &DeviceLayer) -> Option<&Resident> {
+    if let Some(conv) = &layer.short_conv {
+        Some(&conv.in_proj)
+    } else if let Some(dn) = &layer.delta_net {
+        Some(&dn.qkv_proj)
+    } else {
+        layer.attention.as_ref().map(|a| &a.wq)
+    }
+}
+
+fn first_ffn_weight(layer: &DeviceLayer) -> Option<&Resident> {
+    layer.ffn.dense().map(|f| &f.up)
 }
 
 /// The smallest batch the tensor-core quant GEMM takes; below it the reference
@@ -940,172 +986,353 @@ impl DeviceModel {
         }
 
         let mut pending_wb = false;
-        for (index, layer) in layers.iter_mut().enumerate().take(owned_end) {
+        let mut attn_norm_done = false;
+        for index in 0..owned_end {
             let _layer = nvtx_range!("L{index} layer [{n} rows]");
-            let range = span!(
-                cuda,
-                Op::RmsNorm,
-                cost::rmsnorm(n, hidden),
-                "L{index} attn_norm [{n}x{hidden}]"
-            );
-            match &layer.residual {
-                DeviceResidual::Single { attn_norm, .. } => {
-                    rmsnorm_rows(cuda, &mut batch.normed, &batch.x, attn_norm, eps, hidden, n)?;
-                }
-                DeviceResidual::Streams { attn, .. } => {
-                    let bs = batch
-                        .streams
-                        .as_mut()
-                        .ok_or_else(|| shape("streams", "missing batch stream scratch"))?;
-                    if let Some(ngram) = &mut layer.ngram_embed {
-                        if std::mem::take(&mut pending_wb) {
-                            stream_write_back_rows(
+            if !attn_norm_done {
+                let layer = &mut layers[index];
+                match &layer.residual {
+                    DeviceResidual::Single { attn_norm, .. } => {
+                        let q_ready = hidden <= FUSED_NORM_MAX_WIDTH
+                            && first_attn_weight(layer).is_some_and(|w| {
+                                prefill_quant_ready(&gemm, w, &batch.gemm, n, hidden)
+                            });
+                        let _range = span!(
+                            cuda,
+                            Op::RmsNorm,
+                            if q_ready {
+                                cost::rmsnorm(n, hidden).plus(Cost::quantize_activations(n, hidden))
+                            } else {
+                                cost::rmsnorm(n, hidden)
+                            },
+                            "L{index} attn_norm [{n}x{hidden}]"
+                        );
+                        if hidden <= FUSED_NORM_MAX_WIDTH {
+                            ResidualRmsNorm {
+                                x: &mut batch.x,
+                                branch: None,
+                                post_weight: None,
+                                scale: 1.0,
+                                norm_weight: attn_norm,
+                                out: &mut batch.normed,
+                                quant: q_ready.then(|| QuantTarget {
+                                    xq: &mut batch.gemm.xq,
+                                    xs: &mut batch.gemm.xsc,
+                                    cols: hidden,
+                                }),
+                                eps,
+                                n: hidden,
+                                round_x: false,
+                                round_norm: false,
+                            }
+                            .run_rows(cuda, n)?;
+                            if q_ready {
+                                batch.gemm.reuse.held =
+                                    Some((batch.normed.address(), n, hidden, false));
+                                batch.gemm.reuse.requested = true;
+                            }
+                        } else {
+                            rmsnorm_rows(
                                 cuda,
-                                &mut bs.state,
-                                &batch.down,
-                                &bs.inject,
+                                &mut batch.normed,
+                                &batch.x,
+                                attn_norm,
+                                eps,
                                 hidden,
-                                dims.streams,
                                 n,
                             )?;
                         }
-                        run_ngram_embed_batch(
+                    }
+                    DeviceResidual::Streams { attn, .. } => {
+                        let _range = span!(
+                            cuda,
+                            Op::RmsNorm,
+                            cost::rmsnorm(n, hidden),
+                            "L{index} attn_norm [{n}x{hidden}]"
+                        );
+                        let bs = batch
+                            .streams
+                            .as_mut()
+                            .ok_or_else(|| shape("streams", "missing batch stream scratch"))?;
+                        if let Some(ngram) = &mut layer.ngram_embed {
+                            if std::mem::take(&mut pending_wb) {
+                                stream_write_back_rows(
+                                    cuda,
+                                    &mut bs.state,
+                                    &batch.down,
+                                    &bs.inject,
+                                    hidden,
+                                    dims.streams,
+                                    n,
+                                )?;
+                            }
+                            run_ngram_embed_batch(
+                                &gemm,
+                                &mut batch.gemm,
+                                ngram,
+                                bs,
+                                tokens,
+                                hidden,
+                                eps,
+                            )?;
+                        }
+                        mix_read_batch_maybe_wb(
                             &gemm,
                             &mut batch.gemm,
-                            ngram,
+                            attn,
                             bs,
-                            tokens,
+                            &mut batch.normed,
                             hidden,
                             eps,
+                            n,
+                            std::mem::take(&mut pending_wb).then_some(&batch.down),
                         )?;
                     }
-                    mix_read_batch_maybe_wb(
-                        &gemm,
-                        &mut batch.gemm,
-                        attn,
-                        bs,
-                        &mut batch.normed,
-                        hidden,
-                        eps,
-                        n,
-                        std::mem::take(&mut pending_wb).then_some(&batch.down),
-                    )?;
                 }
             }
-            drop(range);
-            if let Some(conv) = &mut layer.short_conv {
-                let _range = span!(
-                    cuda,
-                    Op::Recurrent,
-                    Cost::traffic(0),
-                    "L{index} shortconv [{n} rows]"
-                );
-                run_shortconv_batch(&gemm, batch, conv)?;
-            } else if let Some(dn) = &mut layer.delta_net {
-                let _range = span!(
-                    cuda,
-                    Op::Recurrent,
-                    Cost::traffic(0),
-                    "L{index} delta_net [{n} rows]"
-                );
-                run_delta_net_batch(&gemm, batch, dn, eps)?;
-            } else {
-                let attention = layer.attention.as_ref().ok_or_else(|| {
-                    shape("prefill", format!("layer {index}: no attention block"))
-                })?;
-                let cache = kv[index]
-                    .as_mut()
-                    .ok_or_else(|| shape("prefill", format!("layer {index}: no KV cache")))?;
-                run_attention_batch(
-                    &gemm,
-                    batch,
-                    scratch,
-                    attention,
-                    cache,
-                    target.reborrow(),
-                    AttentionArgs {
-                        layer: index,
-                        start_pos,
-                        eps,
-                        softcap: *attn_logit_softcap,
-                        n_head: attention.head_count,
-                        untiled: *untiled_prefill_attention,
-                    },
-                )?;
-            }
-
-            let range = span!(
-                cuda,
-                Op::Residual,
-                cost::residual(n * hidden, layer.post_attn_norm.is_some()),
-                "L{index} attn_residual [{n}x{hidden}]"
-            );
-            match &layer.residual {
-                DeviceResidual::Single { .. } => {
-                    if let Some(post) = &layer.post_attn_norm {
-                        rmsnorm_rows(cuda, &mut batch.branch, &batch.proj, post, eps, hidden, n)?;
-                        residual_add(cuda, &mut batch.x, &batch.branch, *residual_scale)?;
-                    } else {
-                        residual_add(cuda, &mut batch.x, &batch.proj, *residual_scale)?;
-                    }
-                    if layer.round_bf16 {
-                        round_bf16_n(cuda, &mut batch.x, n * hidden)?;
-                    }
-                }
-                DeviceResidual::Streams { .. } => {
-                    pending_wb = true;
-                }
-            }
-            drop(range);
-
-            let range = span!(
-                cuda,
-                Op::RmsNorm,
-                cost::rmsnorm(n, hidden),
-                "L{index} ffn_norm [{n}x{hidden}]"
-            );
-            match &layer.residual {
-                DeviceResidual::Single { ffn_norm, .. } => {
-                    rmsnorm_rows(cuda, &mut batch.normed, &batch.x, ffn_norm, eps, hidden, n)?;
-                    if layer.round_bf16 {
-                        round_bf16_n(cuda, &mut batch.normed, n * hidden)?;
-                    }
-                }
-                DeviceResidual::Streams { ffn, .. } => {
-                    let bs = batch
-                        .streams
+            attn_norm_done = false;
+            {
+                let layer = &mut layers[index];
+                if let Some(conv) = &mut layer.short_conv {
+                    let _range = span!(
+                        cuda,
+                        Op::Recurrent,
+                        Cost::traffic(0),
+                        "L{index} shortconv [{n} rows]"
+                    );
+                    run_shortconv_batch(&gemm, batch, conv)?;
+                } else if let Some(dn) = &mut layer.delta_net {
+                    let _range = span!(
+                        cuda,
+                        Op::Recurrent,
+                        Cost::traffic(0),
+                        "L{index} delta_net [{n} rows]"
+                    );
+                    run_delta_net_batch(&gemm, batch, dn, eps)?;
+                } else {
+                    let attention = layer.attention.as_ref().ok_or_else(|| {
+                        shape("prefill", format!("layer {index}: no attention block"))
+                    })?;
+                    let cache = kv[index]
                         .as_mut()
-                        .ok_or_else(|| shape("streams", "missing batch stream scratch"))?;
-                    mix_read_batch_maybe_wb(
+                        .ok_or_else(|| shape("prefill", format!("layer {index}: no KV cache")))?;
+                    run_attention_batch(
                         &gemm,
-                        &mut batch.gemm,
-                        ffn,
-                        bs,
-                        &mut batch.normed,
-                        hidden,
-                        eps,
-                        n,
-                        std::mem::take(&mut pending_wb).then_some(&batch.proj),
+                        batch,
+                        scratch,
+                        attention,
+                        cache,
+                        target.reborrow(),
+                        AttentionArgs {
+                            layer: index,
+                            start_pos,
+                            eps,
+                            softcap: *attn_logit_softcap,
+                            n_head: attention.head_count,
+                            untiled: *untiled_prefill_attention,
+                        },
                     )?;
                 }
             }
-            drop(range);
-            run_ffn_batch(&gemm, batch, scratch, layer, index, hidden, *int8_decode)?;
-            let _range = span!(
-                cuda,
-                Op::Residual,
-                cost::residual(n * hidden, layer.post_ffn_norm.is_some()),
-                "L{index} ffn_residual [{n}x{hidden}]"
-            );
+
+            {
+                let layer = &layers[index];
+                match &layer.residual {
+                    DeviceResidual::Single { ffn_norm, .. } if hidden <= FUSED_NORM_MAX_WIDTH => {
+                        let q_ready = first_ffn_weight(layer)
+                            .is_some_and(|w| prefill_quant_ready(&gemm, w, &batch.gemm, n, hidden));
+                        let _range = span!(
+                            cuda,
+                            Op::ResidualNorm,
+                            cost::residual_norm_rows(
+                                n,
+                                hidden,
+                                layer.post_attn_norm.is_some(),
+                                q_ready.then_some(hidden)
+                            ),
+                            "L{index} attn_res+ffn_norm [{n}x{hidden}]"
+                        );
+                        ResidualRmsNorm {
+                            x: &mut batch.x,
+                            branch: Some(&batch.proj),
+                            post_weight: layer.post_attn_norm.as_ref(),
+                            scale: *residual_scale,
+                            norm_weight: ffn_norm,
+                            out: &mut batch.normed,
+                            quant: q_ready.then(|| QuantTarget {
+                                xq: &mut batch.gemm.xq,
+                                xs: &mut batch.gemm.xsc,
+                                cols: hidden,
+                            }),
+                            eps,
+                            n: hidden,
+                            round_x: layer.round_bf16,
+                            round_norm: layer.round_bf16,
+                        }
+                        .run_rows(cuda, n)?;
+                        if q_ready {
+                            batch.gemm.reuse.held =
+                                Some((batch.normed.address(), n, hidden, false));
+                            batch.gemm.reuse.requested = true;
+                        }
+                    }
+                    DeviceResidual::Single { ffn_norm, .. } => {
+                        let range = span!(
+                            cuda,
+                            Op::Residual,
+                            cost::residual(n * hidden, layer.post_attn_norm.is_some()),
+                            "L{index} attn_residual [{n}x{hidden}]"
+                        );
+                        if let Some(post) = &layer.post_attn_norm {
+                            rmsnorm_rows(
+                                cuda,
+                                &mut batch.branch,
+                                &batch.proj,
+                                post,
+                                eps,
+                                hidden,
+                                n,
+                            )?;
+                            residual_add(cuda, &mut batch.x, &batch.branch, *residual_scale)?;
+                        } else {
+                            residual_add(cuda, &mut batch.x, &batch.proj, *residual_scale)?;
+                        }
+                        if layer.round_bf16 {
+                            round_bf16_n(cuda, &mut batch.x, n * hidden)?;
+                        }
+                        drop(range);
+
+                        let _range = span!(
+                            cuda,
+                            Op::RmsNorm,
+                            cost::rmsnorm(n, hidden),
+                            "L{index} ffn_norm [{n}x{hidden}]"
+                        );
+                        rmsnorm_rows(cuda, &mut batch.normed, &batch.x, ffn_norm, eps, hidden, n)?;
+                        if layer.round_bf16 {
+                            round_bf16_n(cuda, &mut batch.normed, n * hidden)?;
+                        }
+                    }
+                    DeviceResidual::Streams { ffn, .. } => {
+                        pending_wb = true;
+                        let _range = span!(
+                            cuda,
+                            Op::RmsNorm,
+                            cost::rmsnorm(n, hidden),
+                            "L{index} ffn_norm [{n}x{hidden}]"
+                        );
+                        let bs = batch
+                            .streams
+                            .as_mut()
+                            .ok_or_else(|| shape("streams", "missing batch stream scratch"))?;
+                        mix_read_batch_maybe_wb(
+                            &gemm,
+                            &mut batch.gemm,
+                            ffn,
+                            bs,
+                            &mut batch.normed,
+                            hidden,
+                            eps,
+                            n,
+                            std::mem::take(&mut pending_wb).then_some(&batch.proj),
+                        )?;
+                    }
+                }
+            }
+            run_ffn_batch(
+                &gemm,
+                batch,
+                scratch,
+                &mut layers[index],
+                index,
+                hidden,
+                *int8_decode,
+            )?;
+            let next_single = if index + 1 < owned_end {
+                match &layers[index + 1].residual {
+                    DeviceResidual::Single { attn_norm, .. } => {
+                        Some((attn_norm, &layers[index + 1]))
+                    }
+                    DeviceResidual::Streams { .. } => None,
+                }
+            } else {
+                None
+            };
+            let layer = &layers[index];
             match &layer.residual {
                 DeviceResidual::Single { .. } => {
-                    if layer.round_bf16 {
-                        finish_rounded_layer(&gemm, batch, layer, per_layer.as_ref(), index, eps)?;
-                    } else if let Some(post) = &layer.post_ffn_norm {
-                        rmsnorm_rows(cuda, &mut batch.branch, &batch.down, post, eps, hidden, n)?;
-                        residual_add(cuda, &mut batch.x, &batch.branch, *residual_scale)?;
+                    if !layer.round_bf16
+                        && hidden <= FUSED_NORM_MAX_WIDTH
+                        && let Some((next_attn_norm, next_layer)) = next_single
+                    {
+                        let q_ready = first_attn_weight(next_layer)
+                            .is_some_and(|w| prefill_quant_ready(&gemm, w, &batch.gemm, n, hidden));
+                        let _range = span!(
+                            cuda,
+                            Op::ResidualNorm,
+                            cost::residual_norm_rows(
+                                n,
+                                hidden,
+                                layer.post_ffn_norm.is_some(),
+                                q_ready.then_some(hidden)
+                            ),
+                            "L{index} ffn_res+L{} attn_norm [{n}x{hidden}]",
+                            index + 1
+                        );
+                        ResidualRmsNorm {
+                            x: &mut batch.x,
+                            branch: Some(&batch.down),
+                            post_weight: layer.post_ffn_norm.as_ref(),
+                            scale: *residual_scale,
+                            norm_weight: next_attn_norm,
+                            out: &mut batch.normed,
+                            quant: q_ready.then(|| QuantTarget {
+                                xq: &mut batch.gemm.xq,
+                                xs: &mut batch.gemm.xsc,
+                                cols: hidden,
+                            }),
+                            eps,
+                            n: hidden,
+                            round_x: false,
+                            round_norm: false,
+                        }
+                        .run_rows(cuda, n)?;
+                        if q_ready {
+                            batch.gemm.reuse.held =
+                                Some((batch.normed.address(), n, hidden, false));
+                            batch.gemm.reuse.requested = true;
+                        }
+                        attn_norm_done = true;
                     } else {
-                        residual_add(cuda, &mut batch.x, &batch.down, *residual_scale)?;
+                        let _range = span!(
+                            cuda,
+                            Op::Residual,
+                            cost::residual(n * hidden, layer.post_ffn_norm.is_some()),
+                            "L{index} ffn_residual [{n}x{hidden}]"
+                        );
+                        if layer.round_bf16 {
+                            finish_rounded_layer(
+                                &gemm,
+                                batch,
+                                layer,
+                                per_layer.as_ref(),
+                                index,
+                                eps,
+                            )?;
+                        } else if let Some(post) = &layer.post_ffn_norm {
+                            rmsnorm_rows(
+                                cuda,
+                                &mut batch.branch,
+                                &batch.down,
+                                post,
+                                eps,
+                                hidden,
+                                n,
+                            )?;
+                            residual_add(cuda, &mut batch.x, &batch.branch, *residual_scale)?;
+                        } else {
+                            residual_add(cuda, &mut batch.x, &batch.down, *residual_scale)?;
+                        }
                     }
                 }
                 DeviceResidual::Streams { .. } => {
@@ -1960,6 +2187,220 @@ impl<'a> Gemm<'a> {
         Ok(())
     }
 
+    /// Fused `out = act(x @ gate^T) * (x @ up^T)` for single-term packed 4-bit
+    /// tensor-core weights (`K4`, `Q4`, `Nq4`). When `quant_out` is set and
+    /// `rows` is a multiple of 32, quantizes the activated epilogue into
+    /// `(xq2, xsc2)` and swaps it into `(xq, xsc)` with reuse armed so the
+    /// following `down` projection skips `quantize_x_flat_kernel`. Returns
+    /// `Ok(false)` when the shape, layout, or precision falls back to separate
+    /// projections.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_project_gate_up_act(
+        &self,
+        scratch: &mut GemmScratch,
+        gate: &Resident,
+        up: &Resident,
+        x: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+        n: usize,
+        activation: super::FfnActivation,
+        quant_out: bool,
+    ) -> Result<bool, DeviceError> {
+        if !self.single_term_mma()
+            || n < QUANT_MMA_MIN_ROWS
+            || gate.rows != up.rows
+            || gate.cols != up.cols
+        {
+            return Ok(false);
+        }
+        let (rows, cols) = (gate.rows, gate.cols);
+        if x.len() < n * cols || out.len() < n * rows {
+            return Ok(false);
+        }
+        let act = match activation {
+            super::FfnActivation::Silu => QuantActivation::Silu,
+            super::FfnActivation::Gelu => QuantActivation::Gelu,
+        };
+        let GemmScratch {
+            xq,
+            xsc,
+            xq2,
+            xsc2,
+            reuse,
+            ..
+        } = scratch;
+        let emit_quant = quant_out
+            && rows.is_multiple_of(32)
+            && xq2.address().is_multiple_of(16)
+            && xq2.len() >= n * rows
+            && xsc2.len() >= n * (rows / 32);
+        let aligned = |bpr: usize, ptrs: &[usize]| -> bool {
+            self.hilo(
+                gate,
+                bpr,
+                n,
+                [gate.buffers.primary.address(), xq.address(), xq2.address()],
+            ) && self.hilo(
+                up,
+                bpr,
+                n,
+                [up.buffers.primary.address(), xq.address(), xq2.address()],
+            ) && ptrs.iter().all(|&p| p.is_multiple_of(4))
+        };
+        let begin = |reuse: &mut QuantReuse| {
+            let key = (x.address(), n, cols, false);
+            let skip_quantise = std::mem::take(&mut reuse.requested) && reuse.held == Some(key);
+            reuse.held = Some(key);
+            let range = span!(
+                self.cuda,
+                Op::GateUp,
+                cost::project(gate, n, Compute::TensorI8).plus(cost::project(
+                    up,
+                    n,
+                    Compute::TensorI8
+                )),
+                "{}+up+act [{n}x{cols}->{rows}]",
+                range_name(&gate.name)
+            );
+            range.split_quantize(|| Cost::quantize_activations(n, cols));
+            if skip_quantise {
+                quant_reuse_next();
+            }
+            range
+        };
+        let dispatched = match (gate.layout, up.layout) {
+            (
+                ResidentLayout::RawK4 {
+                    blocks_per_row: bpr_g,
+                },
+                ResidentLayout::RawK4 {
+                    blocks_per_row: bpr_u,
+                },
+            ) if bpr_g == bpr_u => {
+                let (sup_g, sup_u) = (scales_of(gate)?, scales_of(up)?);
+                let (Some(sub_g), Some(sub_u)) = (
+                    gate.buffers.sub_scales.as_deref(),
+                    up.buffers.sub_scales.as_deref(),
+                ) else {
+                    return Ok(false);
+                };
+                if !aligned(
+                    bpr_g,
+                    &[
+                        sup_g.address(),
+                        sub_g.address(),
+                        sup_u.address(),
+                        sub_u.address(),
+                    ],
+                ) || (rows * bpr_g) >= (1 << 30)
+                {
+                    return Ok(false);
+                }
+                let _range = begin(reuse);
+                let out_q = emit_quant.then_some((&mut *xq2, &mut *xsc2));
+                quant_matvec_k4_gate_up_act_batch_mma(
+                    self.cuda,
+                    &gate.buffers.primary,
+                    sup_g,
+                    sub_g,
+                    &up.buffers.primary,
+                    sup_u,
+                    sub_u,
+                    x,
+                    xq,
+                    xsc,
+                    out,
+                    out_q,
+                    rows,
+                    n,
+                    cols,
+                    bpr_g,
+                    act,
+                )?;
+                true
+            }
+            (
+                ResidentLayout::RawQ4 {
+                    blocks_per_row: bpr_g,
+                },
+                ResidentLayout::RawQ4 {
+                    blocks_per_row: bpr_u,
+                },
+            ) if bpr_g == bpr_u => {
+                let (sc_g, sc_u) = (scales_of(gate)?, scales_of(up)?);
+                if !aligned(bpr_g, &[sc_g.address(), sc_u.address()]) || (rows * bpr_g) >= (1 << 30)
+                {
+                    return Ok(false);
+                }
+                let _range = begin(reuse);
+                let out_q = emit_quant.then_some((&mut *xq2, &mut *xsc2));
+                quant_matvec_q4_gate_up_act_batch_mma(
+                    self.cuda,
+                    &gate.buffers.primary,
+                    sc_g,
+                    &up.buffers.primary,
+                    sc_u,
+                    x,
+                    xq,
+                    xsc,
+                    out,
+                    out_q,
+                    rows,
+                    n,
+                    cols,
+                    bpr_g,
+                    act,
+                )?;
+                true
+            }
+            (
+                ResidentLayout::RawTable {
+                    blocks_per_row: bpr_g,
+                    format: fmt_g @ TableFormat::Nq4 { group },
+                },
+                ResidentLayout::RawTable {
+                    blocks_per_row: bpr_u,
+                    format: fmt_u,
+                },
+            ) if bpr_g == bpr_u && fmt_g == fmt_u => {
+                let (sc_g, sc_u) = (scales_of(gate)?, scales_of(up)?);
+                let gpr = cols.div_ceil(group);
+                if !aligned(bpr_g, &[sc_g.address(), sc_u.address()]) || (rows * gpr) >= (1 << 30) {
+                    return Ok(false);
+                }
+                let _range = begin(reuse);
+                let out_q = emit_quant.then_some((&mut *xq2, &mut *xsc2));
+                quant_matvec_table_gate_up_act_batch_mma(
+                    self.cuda,
+                    &gate.buffers.primary,
+                    sc_g,
+                    &up.buffers.primary,
+                    sc_u,
+                    fmt_g,
+                    x,
+                    xq,
+                    xsc,
+                    out,
+                    out_q,
+                    rows,
+                    n,
+                    cols,
+                    bpr_g,
+                    act,
+                )?;
+                true
+            }
+            _ => false,
+        };
+        if dispatched && emit_quant {
+            std::mem::swap(xq, xq2);
+            std::mem::swap(xsc, xsc2);
+            reuse.held = Some((out.address(), n, rows, false));
+            reuse.requested = true;
+        }
+        Ok(dispatched)
+    }
+
     /// `project` for the same unchanged input as the call just before it: the
     /// activations are not quantised again when that call left them in the
     /// scratch buffers. A caller must not write `x` or run another projection
@@ -2099,24 +2540,38 @@ fn run_ffn_batch(
         ..
     } = batch;
     let wide = n * ffn.width;
-    gemm.project(Op::GateUp, scratch, &ffn.up, normed, up, n)?;
-    gemm.project_again(Op::GateUp, scratch, &ffn.gate, normed, ffn_gate, n)?;
-    let range = span!(
-        cuda,
-        Op::Activation,
-        cost::elementwise(wide, 3),
-        "L{index} ffn_activation [{n}x{}]",
-        ffn.width
-    );
-    if layer.round_bf16 {
-        round_bf16_n(cuda, up, wide)?;
-        round_bf16_n(cuda, ffn_gate, wide)?;
+    let quant_down = prefill_quant_ready(gemm, &ffn.down, scratch, n, ffn.width);
+    let fused = !layer.round_bf16
+        && gemm.try_project_gate_up_act(
+            scratch,
+            &ffn.gate,
+            &ffn.up,
+            normed,
+            act,
+            n,
+            layer.ffn_activation,
+            quant_down,
+        )?;
+    if !fused {
+        gemm.project(Op::GateUp, scratch, &ffn.up, normed, up, n)?;
+        gemm.project_again(Op::GateUp, scratch, &ffn.gate, normed, ffn_gate, n)?;
+        let range = span!(
+            cuda,
+            Op::Activation,
+            cost::elementwise(wide, 3),
+            "L{index} ffn_activation [{n}x{}]",
+            ffn.width
+        );
+        if layer.round_bf16 {
+            round_bf16_n(cuda, up, wide)?;
+            round_bf16_n(cuda, ffn_gate, wide)?;
+        }
+        apply_activation_mul(cuda, layer.ffn_activation, act, ffn_gate, up, wide)?;
+        if layer.round_bf16 {
+            round_bf16_n(cuda, act, wide)?;
+        }
+        drop(range);
     }
-    apply_activation_mul(cuda, layer.ffn_activation, act, ffn_gate, up, wide)?;
-    if layer.round_bf16 {
-        round_bf16_n(cuda, act, wide)?;
-    }
-    drop(range);
     gemm.project(Op::Down, scratch, &ffn.down, act, down, n)?;
     if layer.round_bf16 {
         round_bf16_n(cuda, down, n * ffn.down.rows)?;
@@ -2804,87 +3259,104 @@ fn run_attention_batch(
             qsa.compress_ratio,
         )?;
     }
-    let has_bias =
-        attention.q_bias.is_some() || attention.k_bias.is_some() || attention.v_bias.is_some();
-    let bias_range = has_bias.then(|| {
-        span!(
+    if let Some(bias) = &attention.v_bias {
+        let _bias_range = span!(
             cuda,
             Op::QkNormRope,
-            cost::read_write(n, q_dim + 2 * kv_stride),
-            "L{layer} qkv_bias [{n} rows]"
-        )
-    });
-    if let Some(bias) = &attention.q_bias {
-        add_bias_rows(cuda, q, bias, n, q_dim)?;
-    }
-    if let Some(bias) = &attention.k_bias {
-        add_bias_rows(cuda, k, bias, n, kv_stride)?;
-    }
-    if let Some(bias) = &attention.v_bias {
+            cost::read_write(n, kv_stride),
+            "L{layer} v_bias [{n} rows]"
+        );
         add_bias_rows(cuda, v, bias, n, kv_stride)?;
     }
-    drop(bias_range);
 
-    // Per-head norms into the *_normed buffers; a layer without one copies its
-    // projection through so RoPE and the store have a single source.
-    let norm_range = span!(
-        cuda,
-        Op::QkNormRope,
-        cost::read_write(n, q_dim + kv_stride),
-        "L{layer} qk_norm [{n}x{}]",
-        n_head + attention.kv_heads
-    );
-    match &attention.q_norm {
-        Some(norm) => rmsnorm_rows(cuda, q_normed, q, norm, eps, attention.head_dim, n * n_head)?,
-        None => q.copy_device_range(cuda, q_normed, 0, q, 0, n * q_dim)?,
-    }
-    match &attention.k_norm {
-        Some(norm) => rmsnorm_rows(
-            cuda,
-            k_normed,
-            k,
-            norm,
-            eps,
-            attention.head_dim,
-            n * attention.kv_heads,
-        )?,
-        None => k.copy_device_range(cuda, k_normed, 0, k, 0, n * kv_stride)?,
-    }
-    drop(norm_range);
-    let rope_range = span!(
-        cuda,
-        Op::QkNormRope,
-        cost::read_write(n, q_dim + kv_stride),
-        "L{layer} rope [{n}x{}]",
-        n_head + attention.kv_heads
-    );
-    if attention.apply_rope && attention.rope_half > 0 {
-        match &target {
-            CudaBatchTarget::Prefill { .. } => {
-                apply_rope_rows(
+    match &target {
+        CudaBatchTarget::Prefill { .. } => {
+            let _prep_range = span!(
+                cuda,
+                Op::QkNormRope,
+                cost::qk_prep(attention, n, n_head),
+                "L{layer} qk_prep [{n}x{}]",
+                n_head + attention.kv_heads
+            );
+            QkPrep {
+                q: QkSide {
+                    input: q,
+                    output: q_normed,
+                    bias: attention.q_bias.as_ref(),
+                    norm_weight: attention.q_norm.as_ref(),
+                    heads: n_head,
+                },
+                k: Some(QkSide {
+                    input: k,
+                    output: k_normed,
+                    bias: attention.k_bias.as_ref(),
+                    norm_weight: attention.k_norm.as_ref(),
+                    heads: attention.kv_heads,
+                }),
+                head_dim: attention.head_dim,
+                rope_half: if attention.apply_rope {
+                    attention.rope_half
+                } else {
+                    0
+                },
+                inv_freq: &attention.rope_inv_freq,
+                pos: start_pos,
+                rope_scale: attention.rope_scale,
+                eps,
+            }
+            .run_rows(cuda, n)?;
+        }
+        CudaBatchTarget::Decode { seqs } => {
+            let has_bias = attention.q_bias.is_some() || attention.k_bias.is_some();
+            let bias_range = has_bias.then(|| {
+                span!(
                     cuda,
-                    q_normed,
-                    &attention.rope_inv_freq,
-                    start_pos as i32,
-                    attention.rope_scale,
-                    attention.head_dim,
-                    attention.rope_half,
-                    n_head,
-                    n,
-                )?;
-                apply_rope_rows(
+                    Op::QkNormRope,
+                    cost::read_write(n, q_dim + kv_stride),
+                    "L{layer} qk_bias [{n} rows]"
+                )
+            });
+            if let Some(bias) = &attention.q_bias {
+                add_bias_rows(cuda, q, bias, n, q_dim)?;
+            }
+            if let Some(bias) = &attention.k_bias {
+                add_bias_rows(cuda, k, bias, n, kv_stride)?;
+            }
+            drop(bias_range);
+            let norm_range = span!(
+                cuda,
+                Op::QkNormRope,
+                cost::read_write(n, q_dim + kv_stride),
+                "L{layer} qk_norm [{n}x{}]",
+                n_head + attention.kv_heads
+            );
+            match &attention.q_norm {
+                Some(norm) => {
+                    rmsnorm_rows(cuda, q_normed, q, norm, eps, attention.head_dim, n * n_head)?
+                }
+                None => q.copy_device_range(cuda, q_normed, 0, q, 0, n * q_dim)?,
+            }
+            match &attention.k_norm {
+                Some(norm) => rmsnorm_rows(
                     cuda,
                     k_normed,
-                    &attention.rope_inv_freq,
-                    start_pos as i32,
-                    attention.rope_scale,
+                    k,
+                    norm,
+                    eps,
                     attention.head_dim,
-                    attention.rope_half,
-                    attention.kv_heads,
-                    n,
-                )?;
+                    n * attention.kv_heads,
+                )?,
+                None => k.copy_device_range(cuda, k_normed, 0, k, 0, n * kv_stride)?,
             }
-            CudaBatchTarget::Decode { seqs } => {
+            drop(norm_range);
+            let _rope_range = span!(
+                cuda,
+                Op::QkNormRope,
+                cost::read_write(n, q_dim + kv_stride),
+                "L{layer} rope [{n}x{}]",
+                n_head + attention.kv_heads
+            );
+            if attention.apply_rope && attention.rope_half > 0 {
                 for (row, seq) in seqs.iter().enumerate() {
                     let mut q_view = q_normed.view(row * q_dim, q_dim)?;
                     let mut k_view = k_normed.view(row * kv_stride, kv_stride)?;
@@ -2914,7 +3386,6 @@ fn run_attention_batch(
             }
         }
     }
-    drop(rope_range);
 
     // The weightless V head norm runs through the per-head kernel with a vector
     // of ones; the cache stores its output.

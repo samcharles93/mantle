@@ -2413,6 +2413,195 @@ pub fn quant_matvec_table_batch(
     )
 }
 
+fn check_out_quant(
+    op: &'static str,
+    rows: usize,
+    n: usize,
+    out_quant: Option<(&mut DeviceBuffer, &mut DeviceBuffer)>,
+) -> Result<(*mut i8, *mut f32), CudaError> {
+    let Some((oxq, oxsc)) = out_quant else {
+        return Ok((std::ptr::null_mut(), std::ptr::null_mut()));
+    };
+    if !rows.is_multiple_of(32) {
+        return Err(CudaError::invalid(
+            op,
+            "epilogue quantization requires rows to be a multiple of 32",
+        ));
+    }
+    require(op, oxq, n * rows, "out_xq")?;
+    require(op, oxsc, n * (rows / 32), "out_xsc")?;
+    Ok((oxq.i8_ptr(op)?, oxsc.f32_ptr(op)?))
+}
+
+/// Fused single-term tensor-core batch `y = act(x @ W_gate^T) * (x @ W_up^T)`
+/// for raw K4 weights, optionally quantizing the activated epilogue into
+/// `out_quant` for the following projection.
+#[allow(clippy::too_many_arguments)]
+pub fn quant_matvec_k4_gate_up_act_batch_mma(
+    cuda: &Cuda,
+    q_gate: &DeviceBuffer,
+    super_gate: &DeviceBuffer,
+    sub_gate: &DeviceBuffer,
+    q_up: &DeviceBuffer,
+    super_up: &DeviceBuffer,
+    sub_up: &DeviceBuffer,
+    x: &DeviceBuffer,
+    xq: &mut DeviceBuffer,
+    xsc: &mut DeviceBuffer,
+    y: &mut DeviceBuffer,
+    out_quant: Option<(&mut DeviceBuffer, &mut DeviceBuffer)>,
+    rows: usize,
+    n: usize,
+    cols: usize,
+    blocks_per_row: usize,
+    act: QuantActivation,
+) -> Result<(), CudaError> {
+    let op = "mantleCudaQuantMatVecK4GateUpActBatchMMA";
+    let shape = check_batch_shape(op, rows, n, cols, blocks_per_row)?;
+    check_k4_layout(op, q_gate, super_gate, sub_gate, rows, cols, blocks_per_row)?;
+    check_k4_layout(op, q_up, super_up, sub_up, rows, cols, blocks_per_row)?;
+    shape.validate(op, x, y, BatchEngine::MmaHilo)?;
+    check_scratch(op, &shape, xq, xsc, None, None)?;
+    let (out_xq_ptr, out_xsc_ptr) = check_out_quant(op, rows, n, out_quant)?;
+    // SAFETY: both K4 layouts, activations, and scratch lengths are checked above.
+    check(
+        unsafe {
+            ffi::mantleCudaQuantMatVecK4GateUpActBatchMMA(
+                q_gate.u8_const(op)?,
+                super_gate.u16_const(op)?,
+                sub_gate.u8_const(op)?,
+                q_up.u8_const(op)?,
+                super_up.u16_const(op)?,
+                sub_up.u8_const(op)?,
+                x.f32_const(op)?,
+                xq.i8_ptr(op)?,
+                xsc.f32_ptr(op)?,
+                y.f32_ptr(op)?,
+                out_xq_ptr,
+                out_xsc_ptr,
+                dim(op, "rows", rows)?,
+                dim(op, "n", n)?,
+                dim(op, "cols", cols)?,
+                dim(op, "blocks_per_row", blocks_per_row)?,
+                act.code(),
+                cuda.stream,
+            )
+        },
+        op,
+    )
+}
+
+/// Fused single-term tensor-core batch `y = act(x @ W_gate^T) * (x @ W_up^T)`
+/// for raw Q4 weights, optionally quantizing the activated epilogue into
+/// `out_quant`.
+#[allow(clippy::too_many_arguments)]
+pub fn quant_matvec_q4_gate_up_act_batch_mma(
+    cuda: &Cuda,
+    q_gate: &DeviceBuffer,
+    scales_gate: &DeviceBuffer,
+    q_up: &DeviceBuffer,
+    scales_up: &DeviceBuffer,
+    x: &DeviceBuffer,
+    xq: &mut DeviceBuffer,
+    xsc: &mut DeviceBuffer,
+    y: &mut DeviceBuffer,
+    out_quant: Option<(&mut DeviceBuffer, &mut DeviceBuffer)>,
+    rows: usize,
+    n: usize,
+    cols: usize,
+    blocks_per_row: usize,
+    act: QuantActivation,
+) -> Result<(), CudaError> {
+    let op = "mantleCudaQuantMatVecQ4GateUpActBatchMMA";
+    let shape = check_batch_shape(op, rows, n, cols, blocks_per_row)?;
+    check_q4_layout(op, q_gate, scales_gate, rows, cols, blocks_per_row)?;
+    check_q4_layout(op, q_up, scales_up, rows, cols, blocks_per_row)?;
+    shape.validate(op, x, y, BatchEngine::MmaHilo)?;
+    check_scratch(op, &shape, xq, xsc, None, None)?;
+    let (out_xq_ptr, out_xsc_ptr) = check_out_quant(op, rows, n, out_quant)?;
+    // SAFETY: both Q4 layouts, activations, and scratch lengths are checked above.
+    check(
+        unsafe {
+            ffi::mantleCudaQuantMatVecQ4GateUpActBatchMMA(
+                q_gate.u8_const(op)?,
+                scales_gate.u16_const(op)?,
+                q_up.u8_const(op)?,
+                scales_up.u16_const(op)?,
+                x.f32_const(op)?,
+                xq.i8_ptr(op)?,
+                xsc.f32_ptr(op)?,
+                y.f32_ptr(op)?,
+                out_xq_ptr,
+                out_xsc_ptr,
+                dim(op, "rows", rows)?,
+                dim(op, "n", n)?,
+                dim(op, "cols", cols)?,
+                dim(op, "blocks_per_row", blocks_per_row)?,
+                act.code(),
+                cuda.stream,
+            )
+        },
+        op,
+    )
+}
+
+/// Fused single-term tensor-core batch `y = act(x @ W_gate^T) * (x @ W_up^T)`
+/// for raw NQ4 level-table weights, optionally quantizing the activated
+/// epilogue into `out_quant`.
+#[allow(clippy::too_many_arguments)]
+pub fn quant_matvec_table_gate_up_act_batch_mma(
+    cuda: &Cuda,
+    q_gate: &DeviceBuffer,
+    scales_gate: &DeviceBuffer,
+    q_up: &DeviceBuffer,
+    scales_up: &DeviceBuffer,
+    format: TableFormat,
+    x: &DeviceBuffer,
+    xq: &mut DeviceBuffer,
+    xsc: &mut DeviceBuffer,
+    y: &mut DeviceBuffer,
+    out_quant: Option<(&mut DeviceBuffer, &mut DeviceBuffer)>,
+    rows: usize,
+    n: usize,
+    cols: usize,
+    blocks_per_row: usize,
+    act: QuantActivation,
+) -> Result<(), CudaError> {
+    let op = "mantleCudaQuantMatVecTableGateUpActBatchMMA";
+    let shape = check_batch_shape(op, rows, n, cols, blocks_per_row)?;
+    check_table_layout(op, q_gate, scales_gate, format, rows, cols, blocks_per_row)?;
+    check_table_layout(op, q_up, scales_up, format, rows, cols, blocks_per_row)?;
+    shape.validate(op, x, y, BatchEngine::MmaHilo)?;
+    check_scratch(op, &shape, xq, xsc, None, None)?;
+    let (out_xq_ptr, out_xsc_ptr) = check_out_quant(op, rows, n, out_quant)?;
+    // SAFETY: both table layouts, activations, and scratch lengths are checked above.
+    check(
+        unsafe {
+            ffi::mantleCudaQuantMatVecTableGateUpActBatchMMA(
+                q_gate.u8_const(op)?,
+                scales_gate.u16_const(op)?,
+                q_up.u8_const(op)?,
+                scales_up.u16_const(op)?,
+                format.code(),
+                dim(op, "group", format.group())?,
+                x.f32_const(op)?,
+                xq.i8_ptr(op)?,
+                xsc.f32_ptr(op)?,
+                y.f32_ptr(op)?,
+                out_xq_ptr,
+                out_xsc_ptr,
+                dim(op, "rows", rows)?,
+                dim(op, "n", n)?,
+                dim(op, "cols", cols)?,
+                dim(op, "blocks_per_row", blocks_per_row)?,
+                act.code(),
+                cuda.stream,
+            )
+        },
+        op,
+    )
+}
+
 /// Raw level-table two-term (14-bit; no residual buffers selects the single Q8 term) tensor-core batch, bit-identical to the
 /// cached-int8 [`quant_matvec_cached_batch_mma_hilo`].
 pub fn quant_matvec_table_batch_mma_hilo(
@@ -4391,6 +4580,410 @@ mod tests {
                     assert!(wrong_mma > 0.5);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn fused_gate_up_act_batch_mma_matches_unfused_bit_for_bit() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        if !quant_batch_mma_supported(&cuda) {
+            return;
+        }
+        let upload_f16 = |data: &[u16]| -> DeviceBuffer {
+            let buf = cuda.alloc_f16(data.len()).expect("alloc f16");
+            buf.upload_u16(&cuda, data).expect("upload u16");
+            buf
+        };
+        let make_bytes = |len: usize, seed: usize| -> Vec<u8> {
+            (0..len).map(|i| ((i * 53 + seed) & 0xFF) as u8).collect()
+        };
+        let make_f16_scales = |len: usize, seed: usize| -> Vec<u16> {
+            // Valid positive normal f16 values in [0.0625 .. 0.484].
+            (0..len)
+                .map(|i| 0x2C00u16 + (((i * 17 + seed) % 23) as u16) * 0x0080u16)
+                .collect()
+        };
+        for &(rows, cols, n) in &[(70usize, 576usize, 17usize), (134, 512, 72)] {
+            let bpr = cols / 32;
+            let sb = bpr.div_ceil(8);
+            let x_host: Vec<f32> = (0..n * cols)
+                .map(|i| (((i * 29 + 7) % 199) as f32 - 99.0) * 0.025)
+                .collect();
+            let d_x = cuda.alloc_from(&x_host).expect("upload x");
+            let mut d_xq = cuda.alloc_i8(n * cols).expect("xq");
+            let mut d_xsc = cuda.alloc_f32(n * bpr).expect("xsc");
+            let mut d_gate_out = cuda.alloc_f32(n * rows).expect("gate out");
+            let mut d_up_out = cuda.alloc_f32(n * rows).expect("up out");
+            let mut d_ref = cuda.alloc_f32(n * rows).expect("ref out");
+            let mut d_fused = cuda.alloc_f32(n * rows).expect("fused out");
+
+            // 1. K4 (tests FewFormat<K4RawWeights> standalone AND fused few/tile).
+            let qg = upload_u8(&cuda, &make_bytes(rows * bpr * 16, 11));
+            let sg = upload_f16(&make_f16_scales(rows * sb, 3));
+            let subg = upload_u8(
+                &cuda,
+                &(0..rows * bpr)
+                    .map(|i| ((i * 13 + 5) % 64) as u8)
+                    .collect::<Vec<_>>(),
+            );
+            let qu = upload_u8(&cuda, &make_bytes(rows * bpr * 16, 97));
+            let su = upload_f16(&make_f16_scales(rows * sb, 19));
+            let subu = upload_u8(
+                &cuda,
+                &(0..rows * bpr)
+                    .map(|i| ((i * 19 + 9) % 64) as u8)
+                    .collect::<Vec<_>>(),
+            );
+            quant_matvec_k4_batch_mma_hilo(
+                &cuda,
+                &qg,
+                &sg,
+                &subg,
+                &d_x,
+                &mut d_xq,
+                &mut d_xsc,
+                None,
+                None,
+                &mut d_gate_out,
+                rows,
+                n,
+                cols,
+                bpr,
+            )
+            .expect("k4 gate");
+            quant_matvec_k4_batch_mma_hilo(
+                &cuda,
+                &qu,
+                &su,
+                &subu,
+                &d_x,
+                &mut d_xq,
+                &mut d_xsc,
+                None,
+                None,
+                &mut d_up_out,
+                rows,
+                n,
+                cols,
+                bpr,
+            )
+            .expect("k4 up");
+            for act in [QuantActivation::Silu, QuantActivation::Gelu] {
+                match act {
+                    QuantActivation::Silu => {
+                        crate::silu_mul_n(&cuda, &mut d_ref, &d_gate_out, &d_up_out, n * rows)
+                            .expect("silu")
+                    }
+                    QuantActivation::Gelu => {
+                        crate::gelu_mul_n(&cuda, &mut d_ref, &d_gate_out, &d_up_out, n * rows)
+                            .expect("gelu")
+                    }
+                    QuantActivation::None => unreachable!(),
+                }
+                quant_matvec_k4_gate_up_act_batch_mma(
+                    &cuda,
+                    &qg,
+                    &sg,
+                    &subg,
+                    &qu,
+                    &su,
+                    &subu,
+                    &d_x,
+                    &mut d_xq,
+                    &mut d_xsc,
+                    &mut d_fused,
+                    None,
+                    rows,
+                    n,
+                    cols,
+                    bpr,
+                    act,
+                )
+                .expect("k4 fused");
+                let got = download(&cuda, &d_fused, n * rows);
+                let want = download(&cuda, &d_ref, n * rows);
+                let diff = max_abs_diff(&got, &want);
+                let wrong = max_abs_diff(&got, &download(&cuda, &d_up_out, n * rows));
+                println!("k4 fused {act:?} ({rows}x{n}x{cols}): diff={diff:.3e} wrong={wrong:.3e}");
+                assert_eq!(diff, 0.0, "k4 fused {act:?} ({rows}x{n}x{cols})");
+                assert!(wrong > 1.0, "k4 discrimination {wrong}");
+            }
+
+            // 2. Q4
+            let q4_sg = upload_f16(&make_f16_scales(rows * bpr, 7));
+            let q4_su = upload_f16(&make_f16_scales(rows * bpr, 23));
+            quant_matvec_q4_batch_mma_hilo(
+                &cuda,
+                &qg,
+                &q4_sg,
+                &d_x,
+                &mut d_xq,
+                &mut d_xsc,
+                None,
+                None,
+                &mut d_gate_out,
+                rows,
+                n,
+                cols,
+                bpr,
+            )
+            .expect("q4 gate");
+            quant_matvec_q4_batch_mma_hilo(
+                &cuda,
+                &qu,
+                &q4_su,
+                &d_x,
+                &mut d_xq,
+                &mut d_xsc,
+                None,
+                None,
+                &mut d_up_out,
+                rows,
+                n,
+                cols,
+                bpr,
+            )
+            .expect("q4 up");
+            for act in [QuantActivation::Silu, QuantActivation::Gelu] {
+                match act {
+                    QuantActivation::Silu => {
+                        crate::silu_mul_n(&cuda, &mut d_ref, &d_gate_out, &d_up_out, n * rows)
+                            .expect("silu")
+                    }
+                    QuantActivation::Gelu => {
+                        crate::gelu_mul_n(&cuda, &mut d_ref, &d_gate_out, &d_up_out, n * rows)
+                            .expect("gelu")
+                    }
+                    QuantActivation::None => unreachable!(),
+                }
+                quant_matvec_q4_gate_up_act_batch_mma(
+                    &cuda,
+                    &qg,
+                    &q4_sg,
+                    &qu,
+                    &q4_su,
+                    &d_x,
+                    &mut d_xq,
+                    &mut d_xsc,
+                    &mut d_fused,
+                    None,
+                    rows,
+                    n,
+                    cols,
+                    bpr,
+                    act,
+                )
+                .expect("q4 fused");
+                let got = download(&cuda, &d_fused, n * rows);
+                let want = download(&cuda, &d_ref, n * rows);
+                let diff = max_abs_diff(&got, &want);
+                let wrong = max_abs_diff(&got, &download(&cuda, &d_up_out, n * rows));
+                println!("q4 fused {act:?} ({rows}x{n}x{cols}): diff={diff:.3e} wrong={wrong:.3e}");
+                assert_eq!(diff, 0.0, "q4 fused {act:?} ({rows}x{n}x{cols})");
+                assert!(wrong > 1.0, "q4 discrimination {wrong}");
+            }
+
+            // 3. Nq4 (group 32 and group 64)
+            for group in [32usize, 64] {
+                let fmt = nq4(group);
+                let gpr = cols.div_ceil(group);
+                let bf16 = |len: usize, seed: usize| -> Vec<u16> {
+                    (0..len)
+                        .map(|i| {
+                            let v = 0.02f32 + (((i * 11 + seed) % 19) as f32) * 0.005;
+                            (v.to_bits() >> 16) as u16
+                        })
+                        .collect()
+                };
+                let nq_sg = upload_f16(&bf16(rows * gpr, 5));
+                let nq_su = upload_f16(&bf16(rows * gpr, 29));
+                quant_matvec_table_batch_mma_hilo(
+                    &cuda,
+                    &qg,
+                    &nq_sg,
+                    fmt,
+                    &d_x,
+                    &mut d_xq,
+                    &mut d_xsc,
+                    None,
+                    None,
+                    &mut d_gate_out,
+                    rows,
+                    n,
+                    cols,
+                    bpr,
+                )
+                .expect("nq4 gate");
+                quant_matvec_table_batch_mma_hilo(
+                    &cuda,
+                    &qu,
+                    &nq_su,
+                    fmt,
+                    &d_x,
+                    &mut d_xq,
+                    &mut d_xsc,
+                    None,
+                    None,
+                    &mut d_up_out,
+                    rows,
+                    n,
+                    cols,
+                    bpr,
+                )
+                .expect("nq4 up");
+                for act in [QuantActivation::Silu, QuantActivation::Gelu] {
+                    match act {
+                        QuantActivation::Silu => {
+                            crate::silu_mul_n(&cuda, &mut d_ref, &d_gate_out, &d_up_out, n * rows)
+                                .expect("silu")
+                        }
+                        QuantActivation::Gelu => {
+                            crate::gelu_mul_n(&cuda, &mut d_ref, &d_gate_out, &d_up_out, n * rows)
+                                .expect("gelu")
+                        }
+                        QuantActivation::None => unreachable!(),
+                    }
+                    quant_matvec_table_gate_up_act_batch_mma(
+                        &cuda,
+                        &qg,
+                        &nq_sg,
+                        &qu,
+                        &nq_su,
+                        fmt,
+                        &d_x,
+                        &mut d_xq,
+                        &mut d_xsc,
+                        &mut d_fused,
+                        None,
+                        rows,
+                        n,
+                        cols,
+                        bpr,
+                        act,
+                    )
+                    .expect("nq4 fused");
+                    let got = download(&cuda, &d_fused, n * rows);
+                    let want = download(&cuda, &d_ref, n * rows);
+                    let diff = max_abs_diff(&got, &want);
+                    let wrong = max_abs_diff(&got, &download(&cuda, &d_up_out, n * rows));
+                    println!(
+                        "nq4-{group} fused {act:?} ({rows}x{n}x{cols}): diff={diff:.3e} wrong={wrong:.3e}"
+                    );
+                    assert_eq!(diff, 0.0, "nq4-{group} fused {act:?} ({rows}x{n}x{cols})");
+                    assert!(wrong > 1.0, "nq4-{group} discrimination {wrong}");
+                }
+            }
+        }
+
+        // Epilogue int8 quantization: both `few` (n=17) and `tile` (n=72) paths
+        // with rows=160 (5 blocks/row, partial 32-row tail in the 3rd 64-row tile)
+        // must match the standalone f32 output quantized per 32-element block.
+        for &(rows, n, cols) in &[(160usize, 17usize, 512usize), (160, 72, 512)] {
+            let bpr = cols / 32;
+            let sb = bpr.div_ceil(8);
+            let x: Vec<f32> = (0..n * cols)
+                .map(|i| (((i * 29 + 11) % 61) as f32 - 30.0) * 0.03)
+                .collect();
+            let d_x = cuda.alloc_from(&x).expect("upload x");
+            let mut d_xq = cuda.alloc_i8(n * cols).expect("xq");
+            let mut d_xsc = cuda.alloc_f32(n * bpr).expect("xsc");
+            let mut d_f32 = cuda.alloc_f32(n * rows).expect("f32");
+            let mut d_oxq = cuda.alloc_i8(n * rows).expect("oxq");
+            let mut d_oxsc = cuda.alloc_f32(n * (rows / 32)).expect("oxsc");
+            let qg = upload_u8(&cuda, &make_bytes(rows * bpr * 16, 13));
+            let sg = upload_f16(&make_f16_scales(rows * sb, 7));
+            let subg = upload_u8(
+                &cuda,
+                &(0..rows * bpr)
+                    .map(|i| ((i * 17 + 3) % 64) as u8)
+                    .collect::<Vec<_>>(),
+            );
+            let qu = upload_u8(&cuda, &make_bytes(rows * bpr * 16, 71));
+            let su = upload_f16(&make_f16_scales(rows * sb, 29));
+            let subu = upload_u8(
+                &cuda,
+                &(0..rows * bpr)
+                    .map(|i| ((i * 23 + 11) % 64) as u8)
+                    .collect::<Vec<_>>(),
+            );
+            quant_matvec_k4_gate_up_act_batch_mma(
+                &cuda,
+                &qg,
+                &sg,
+                &subg,
+                &qu,
+                &su,
+                &subu,
+                &d_x,
+                &mut d_xq,
+                &mut d_xsc,
+                &mut d_f32,
+                None,
+                rows,
+                n,
+                cols,
+                bpr,
+                QuantActivation::Silu,
+            )
+            .expect("k4 fused f32 ref");
+            let ref_f32 = download(&cuda, &d_f32, n * rows);
+            quant_matvec_k4_gate_up_act_batch_mma(
+                &cuda,
+                &qg,
+                &sg,
+                &subg,
+                &qu,
+                &su,
+                &subu,
+                &d_x,
+                &mut d_xq,
+                &mut d_xsc,
+                &mut d_f32,
+                Some((&mut d_oxq, &mut d_oxsc)),
+                rows,
+                n,
+                cols,
+                bpr,
+                QuantActivation::Silu,
+            )
+            .expect("k4 fused epilogue quant");
+            let mut got_xq = vec![0i8; n * rows];
+            let mut got_xsc = vec![0f32; n * (rows / 32)];
+            d_oxq.download_i8(&cuda, &mut got_xq).expect("dl oxq");
+            d_oxsc.download(&cuda, &mut got_xsc).expect("dl oxsc");
+            let mut max_sc_diff = 0.0f32;
+            let mut max_q_diff = 0i32;
+            let mut non_zero_q = 0usize;
+            for blk in 0..n * (rows / 32) {
+                let slice = &ref_f32[blk * 32..(blk + 1) * 32];
+                let amax = slice.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+                let sc = amax / 127.0;
+                max_sc_diff = max_sc_diff.max((got_xsc[blk] - sc).abs());
+                for (lane, &v) in slice.iter().enumerate() {
+                    let qf = if sc > 0.0 {
+                        (v / sc).clamp(-127.0, 127.0)
+                    } else {
+                        0.0
+                    };
+                    let want_q = qf.round_ties_even() as i8;
+                    let got_q = got_xq[blk * 32 + lane];
+                    if got_q != 0 {
+                        non_zero_q += 1;
+                    }
+                    max_q_diff = max_q_diff.max((got_q as i32 - want_q as i32).abs());
+                }
+            }
+            println!(
+                "k4 epilogue quant ({rows}x{n}x{cols}): sc_diff={max_sc_diff:.3e} q_diff={max_q_diff} nz={non_zero_q}"
+            );
+            assert_eq!(max_sc_diff, 0.0, "scale mismatch ({rows}x{n}x{cols})");
+            assert_eq!(max_q_diff, 0, "code mismatch ({rows}x{n}x{cols})");
+            assert!(
+                non_zero_q > n * rows / 4,
+                "discrimination: too few non-zeros"
+            );
         }
     }
 }

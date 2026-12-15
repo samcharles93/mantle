@@ -1419,11 +1419,13 @@ __host__ int mantleCudaQuantBatchMMASupported(void) {
 template <typename W>
 struct FewFormat {
     static constexpr bool kOk = false;
+    static constexpr bool kIsK4 = false;
 };
 
 template <>
 struct FewFormat<Nq4RawWeights> {
     static constexpr bool kOk = true;
+    static constexpr bool kIsK4 = false;
     __host__ __device__ static const uint8_t* q(const Nq4RawWeights& w) { return w.q; }
     __host__ __device__ static const uint16_t* scales(const Nq4RawWeights& w) { return w.scalesBf16; }
     __host__ __device__ static int scalesPerRow(const Nq4RawWeights& w, int) { return w.groupsPerRow; }
@@ -1435,6 +1437,7 @@ struct FewFormat<Nq4RawWeights> {
 template <>
 struct FewFormat<Q4RawWeights> {
     static constexpr bool kOk = true;
+    static constexpr bool kIsK4 = false;
     __host__ __device__ static const uint8_t* q(const Q4RawWeights& w) { return w.q; }
     __host__ __device__ static const uint16_t* scales(const Q4RawWeights& w) { return w.scalesF16; }
     __host__ __device__ static int scalesPerRow(const Q4RawWeights&, int blocksPerRow) { return blocksPerRow; }
@@ -1443,8 +1446,125 @@ struct FewFormat<Q4RawWeights> {
     __device__ static void decode(uint32_t word, uint32_t& first4, uint32_t& last4) { qb_unpack_s4x8_to_s8x8(word, first4, last4); }
 };
 
+// K4 shares the 16-byte 4-bit block layout with Q4 and packs one 4-byte
+// super-scale word + two 4-byte sub-scale words into the same FEW_SWORDS (12B)
+// per-row stage slot, since all four blocks of a stage lie inside one 8-block
+// super-block (`gb0 >> 3` is constant across j = 0..3).
+template <>
+struct FewFormat<K4RawWeights> {
+    static constexpr bool kOk = true;
+    static constexpr bool kIsK4 = true;
+    __host__ __device__ static const uint8_t* q(const K4RawWeights& w) { return w.q; }
+    __host__ __device__ static const uint16_t* scales(const K4RawWeights& w) { return w.superScales; }
+    __host__ __device__ static int scalesPerRow(const K4RawWeights& w, int) { return w.superBlocksPerRow; }
+    __host__ __device__ static int groupShift(const K4RawWeights&) { return 3; }
+    __device__ static float scale(uint16_t raw) { return qb_f16_to_f32(raw); }
+    __device__ static void decode(uint32_t word, uint32_t& first4, uint32_t& last4) { qb_unpack_s4x8_to_s8x8(word, first4, last4); }
+};
+
+// Gated activation for fused gate+up MMA epilogues: 1 = SiLU, 2 = GELU (tanh
+// approximation matching gelu_mul_f32_kernel and df_act_mul_quant_kernel).
+template <int FusedAct>
+__device__ __forceinline__ float qb_apply_glu(float g, float u) {
+    if constexpr (FusedAct == 1) {
+        return (g * (1.0f / (1.0f + __expf(-g)))) * u;
+    } else {
+        const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+        const float act = 0.5f * g * (1.0f + static_cast<float>(tanh(static_cast<double>(inner))));
+        return act * u;
+    }
+}
+
+template <typename WType>
+__host__ static bool fewScalePtrsAligned(const WType& W, int rows, int blocksPerRow, int& scaleCount, int& subCount) {
+    using F = FewFormat<WType>;
+    if constexpr (F::kIsK4) {
+        const long long supC = (long long)rows * W.superBlocksPerRow;
+        const long long subC = (long long)rows * blocksPerRow;
+        if (supC >= (1LL << 30) || subC >= (1LL << 30) ||
+            (reinterpret_cast<uintptr_t>(W.superScales) & 3) != 0 ||
+            (reinterpret_cast<uintptr_t>(W.subScales) & 3) != 0) {
+            return false;
+        }
+        scaleCount = static_cast<int>(supC);
+        subCount = static_cast<int>(subC);
+        return true;
+    } else {
+        const long long sc = (long long)rows * F::scalesPerRow(W, blocksPerRow);
+        if (sc >= (1LL << 30) || (reinterpret_cast<uintptr_t>(F::scales(W)) & 3) != 0) {
+            return false;
+        }
+        scaleCount = static_cast<int>(sc);
+        subCount = 0;
+        return true;
+    }
+}
+
 __device__ __forceinline__ void few_cp_async4(unsigned dst, const void* src, int bytes) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(dst), "l"(src), "r"(bytes));
+}
+
+template <typename WType, int FusedAct = 0>
+__device__ __forceinline__ void few_issue_scale_word(
+    unsigned dst,
+    const WType& W,
+    const WType& W_up,
+    bool isUp,
+    int gr,
+    int sw,
+    int gb0,
+    int spr,
+    int gs,
+    int blocksPerRow,
+    int scaleCount,
+    int subCount
+) {
+    using F = FewFormat<WType>;
+    if constexpr (F::kIsK4) {
+        if (sw == 0) {
+            const uint16_t* sup = (FusedAct != 0 && isUp) ? W_up.superScales : W.superScales;
+            const int e = (gr * spr + (gb0 >> 3)) & ~1;
+            const int bytes = e + 2 <= scaleCount ? 4 : (e < scaleCount ? 2 : 0);
+            few_cp_async4(dst, sup + (bytes ? e : 0), bytes);
+        } else {
+            const uint8_t* sub = (FusedAct != 0 && isUp) ? W_up.subScales : W.subScales;
+            const int b = ((gr * blocksPerRow + gb0) & ~3) + (sw - 1) * 4;
+            const int rem = subCount - b;
+            const int bytes = rem >= 4 ? 4 : (rem > 0 ? rem : 0);
+            few_cp_async4(dst, sub + (bytes ? b : 0), bytes);
+        }
+    } else {
+        (void)blocksPerRow;
+        (void)subCount;
+        const uint16_t* sc = (FusedAct != 0 && isUp) ? F::scales(W_up) : F::scales(W);
+        const int e = (((gr * spr + (gb0 >> gs)) >> 1) + sw) * 2;
+        const int bytes = e + 2 <= scaleCount ? 4 : (e < scaleCount ? 2 : 0);
+        few_cp_async4(dst, sc + (bytes ? e : 0), bytes);
+    }
+}
+
+template <typename WType>
+__device__ __forceinline__ float few_read_scale(
+    const uint16_t* sc,
+    int slot,
+    int odd,
+    int subOff,
+    int gq0,
+    int sj,
+    int j
+) {
+    using F = FewFormat<WType>;
+    if constexpr (F::kIsK4) {
+        (void)sj;
+        const float sup = qb_f16_to_f32(sc[slot + ((odd + gq0) & 1)]);
+        const uint8_t* sub = reinterpret_cast<const uint8_t*>(sc + slot) + 4;
+        const uint8_t u6 = sub[subOff + j] & 0x3Fu;
+        return sup * (static_cast<float>(u6) * (1.0f / 32.0f));
+    } else {
+        (void)subOff;
+        (void)j;
+        return F::scale(sc[slot + ((odd + gq0) & 1) + sj]);
+    }
 }
 
 // Ring position of 16-byte chunk `j` of tile row `r`. The eight rows a
@@ -1473,9 +1593,10 @@ __host__ __device__ constexpr int few_smem_bytes() {
     return ring > reduce ? ring : reduce;
 }
 
-template <typename WType, int NCG, int NMT>
+template <typename WType, int NCG, int NMT, int FusedAct = 0>
 __global__ void __launch_bounds__(FEW_WARPS * 32, NCG * NMT > 6 ? 2 : 3) quant_matmul_few_kernel(
     WType W,
+    WType W_up,
     const int8_t* __restrict__ xq,
     const float* __restrict__ xsc,
     float* __restrict__ y,
@@ -1483,11 +1604,14 @@ __global__ void __launch_bounds__(FEW_WARPS * 32, NCG * NMT > 6 ? 2 : 3) quant_m
     int n,
     int cols,
     int blocksPerRow,
-    int scaleCount
+    int scaleCount,
+    int subCount
 ) {
 #if __CUDA_ARCH__ >= 800
+    static_assert(FusedAct == 0 || NMT == 2, "fused gate+up pairs m=0 (gate) with m=1 (up)");
     using F = FewFormat<WType>;
     constexpr int MR = FEW_ROWS * NMT;
+    constexpr int OUT_MR = FusedAct ? FEW_ROWS : MR;
     constexpr int W_BYTES = MR * FEW_WROW;
     constexpr int STAGE_BYTES = few_stage_bytes<NMT>();
     constexpr int W_ITEMS = MR * FEW_UNIT / 32;
@@ -1498,10 +1622,9 @@ __global__ void __launch_bounds__(FEW_WARPS * 32, NCG * NMT > 6 ? 2 : 3) quant_m
     const int warp = threadIdx.x >> 5;
     const int g = lane >> 2;
     const int t = lane & 3;
-    const int mBase = blockIdx.x * MR;
+    const int mBase = blockIdx.x * OUT_MR;
     uint8_t* ring = few_smem + warp * FEW_STAGES * STAGE_BYTES;
     const unsigned ringS = static_cast<unsigned>(__cvta_generic_to_shared(ring));
-    const uint16_t* wsg = F::scales(W);
     const int spr = F::scalesPerRow(W, blocksPerRow);
     const int gs = F::groupShift(W);
 
@@ -1516,14 +1639,20 @@ __global__ void __launch_bounds__(FEW_WARPS * 32, NCG * NMT > 6 ? 2 : 3) quant_m
 #pragma unroll
     for (int i = 0; i < W_ITEMS; i++) {
         const int c = lane + i * 32;
-        const int row = min(mBase + c / FEW_UNIT, rows - 1);
-        wSrc[i] = F::q(W) + ((size_t)row * blocksPerRow + c % FEW_UNIT) * 16;
+        const int tr = c / FEW_UNIT;
+        const bool isUp = FusedAct != 0 && (tr >= FEW_ROWS);
+        const int outRow = FusedAct ? (tr & (FEW_ROWS - 1)) : tr;
+        const int row = min(mBase + outRow, rows - 1);
+        const uint8_t* qBase = isUp ? F::q(W_up) : F::q(W);
+        wSrc[i] = qBase + ((size_t)row * blocksPerRow + c % FEW_UNIT) * 16;
     }
-    int sRowBase[S_ITEMS];
+    int sRow[S_ITEMS];
 #pragma unroll
     for (int i = 0; i < S_ITEMS; i++) {
         const int c = lane + i * 32;
-        sRowBase[i] = min(mBase + min(c, MR * FEW_SWORDS - 1) / FEW_SWORDS, rows - 1) * spr;
+        const int tr = min(c, MR * FEW_SWORDS - 1) / FEW_SWORDS;
+        const int outRow = FusedAct ? (tr & (FEW_ROWS - 1)) : tr;
+        sRow[i] = min(mBase + outRow, rows - 1);
     }
 
     auto issue = [&](int stage, int u) {
@@ -1540,9 +1669,11 @@ __global__ void __launch_bounds__(FEW_WARPS * 32, NCG * NMT > 6 ? 2 : 3) quant_m
         for (int i = 0; i < S_ITEMS; i++) {
             const int c = lane + i * 32;
             if (c < MR * FEW_SWORDS) {
-                const int e = (((sRowBase[i] + (gb0 >> gs)) >> 1) + c % FEW_SWORDS) * 2;
-                const int bytes = e + 2 <= scaleCount ? 4 : (e < scaleCount ? 2 : 0);
-                few_cp_async4(base + W_BYTES + c * 4, wsg + (bytes ? e : 0), bytes);
+                const int tr = c / FEW_SWORDS;
+                const bool isUp = FusedAct != 0 && (tr >= FEW_ROWS);
+                few_issue_scale_word<WType, FusedAct>(
+                    base + W_BYTES + c * 4, W, W_up, isUp, sRow[i], c % FEW_SWORDS,
+                    gb0, spr, gs, blocksPerRow, scaleCount, subCount);
             }
         }
     };
@@ -1596,13 +1727,17 @@ __global__ void __launch_bounds__(FEW_WARPS * 32, NCG * NMT > 6 ? 2 : 3) quant_m
     // of its rows, before the per-block parts are added.
     int sSlot[NMT][2];
     int sOdd[NMT][2];
+    int sSubOff[NMT][2];
 #pragma unroll
     for (int m = 0; m < NMT; m++) {
 #pragma unroll
         for (int h = 0; h < 2; h++) {
             const int r = m * 16 + g + h * 8;
+            const int outRow = FusedAct ? (g + h * 8) : r;
+            const int gr = min(mBase + outRow, rows - 1);
             sSlot[m][h] = r * FEW_SWORDS * 2;
-            sOdd[m][h] = (min(mBase + r, rows - 1) * spr) & 1;
+            sOdd[m][h] = (gr * spr) & 1;
+            sSubOff[m][h] = F::kIsK4 ? ((gr * blocksPerRow) & 3) : 0;
         }
     }
 
@@ -1632,7 +1767,7 @@ __global__ void __launch_bounds__(FEW_WARPS * 32, NCG * NMT > 6 ? 2 : 3) quant_m
                 for (int h = 0; h < 2; h++) {
                     const uint32_t word = *reinterpret_cast<const uint32_t*>(st + few_chunk(m * 16 + g + h * 8, j));
                     F::decode(word, a[m][h], a[m][h + 2]);
-                    wsv[m][h] = F::scale(sc[sSlot[m][h] + ((sOdd[m][h] + gq0) & 1) + sj]);
+                    wsv[m][h] = few_read_scale<WType>(sc, sSlot[m][h], sOdd[m][h], sSubOff[m][h], gq0, sj, j);
                 }
             }
 #pragma unroll
@@ -1692,15 +1827,29 @@ __global__ void __launch_bounds__(FEW_WARPS * 32, NCG * NMT > 6 ? 2 : 3) quant_m
 #pragma unroll
         for (int i = 0; i < NSUM; i++) flat[i] += red[(w * NSUM + i) * 32 + lane];
 
+    if constexpr (FusedAct == 0) {
 #pragma unroll
-    for (int m = 0; m < NMT; m++) {
+        for (int m = 0; m < NMT; m++) {
+#pragma unroll
+            for (int c = 0; c < NCG; c++) {
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    const int row = mBase + m * 16 + g + (e >> 1) * 8;
+                    const int col = c * 8 + 2 * t + (e & 1);
+                    if (row < rows && col < n) y[(size_t)col * rows + row] = acc[m][c][e];
+                }
+            }
+        }
+    } else {
 #pragma unroll
         for (int c = 0; c < NCG; c++) {
 #pragma unroll
             for (int e = 0; e < 4; e++) {
-                const int row = mBase + m * 16 + g + (e >> 1) * 8;
+                const int row = mBase + g + (e >> 1) * 8;
                 const int col = c * 8 + 2 * t + (e & 1);
-                if (row < rows && col < n) y[(size_t)col * rows + row] = acc[m][c][e];
+                if (row < rows && col < n) {
+                    y[(size_t)col * rows + row] = qb_apply_glu<FusedAct>(acc[0][c][e], acc[1][c][e]);
+                }
             }
         }
     }
@@ -1711,26 +1860,35 @@ __global__ void __launch_bounds__(FEW_WARPS * 32, NCG * NMT > 6 ? 2 : 3) quant_m
 
 // The few-row kernel for `W` when its format, the batch and the scale
 // alignment allow it; cudaErrorNotSupported leaves the caller on the tile path.
-template <typename WType>
-static int launchBatchFew(WType W, const int8_t* xq, const float* xsc, float* y, int rows, int n, int cols, int blocksPerRow, cudaStream_t stream) {
+template <typename WType, int FusedAct = 0>
+static int launchBatchFew(WType W, WType W_up, const int8_t* xq, const float* xsc, float* y, int rows, int n, int cols, int blocksPerRow, cudaStream_t stream) {
     if constexpr (!FewFormat<WType>::kOk) {
         return cudaErrorNotSupported;
     } else {
-        using F = FewFormat<WType>;
-        if (n < 1 || (reinterpret_cast<uintptr_t>(F::scales(W)) & 3) != 0) return cudaErrorNotSupported;
-        const long long scaleCount = (long long)rows * F::scalesPerRow(W, blocksPerRow);
-        if (scaleCount >= (1LL << 30)) return cudaErrorNotSupported;
+        int scaleCount = 0;
+        int subCount = 0;
+        if (n < 1 || !fewScalePtrsAligned(W, rows, blocksPerRow, scaleCount, subCount)) {
+            return cudaErrorNotSupported;
+        }
+        if constexpr (FusedAct != 0) {
+            int upScaleCount = 0;
+            int upSubCount = 0;
+            if (!fewScalePtrsAligned(W_up, rows, blocksPerRow, upScaleCount, upSubCount)) {
+                return cudaErrorNotSupported;
+            }
+        }
         auto run = [&](auto ncg, auto nmt) {
             constexpr int NCG = decltype(ncg)::value;
             constexpr int NMT = decltype(nmt)::value;
+            constexpr int OUT_MR = FusedAct ? FEW_ROWS : (FEW_ROWS * NMT);
             constexpr int smem = few_smem_bytes<NCG, NMT>();
             static_assert(smem <= 48 * 1024, "the few-row ring must fit the default dynamic shared limit");
             // Wider batches run as one launch per 32 activation rows.
-            const unsigned grid = static_cast<unsigned>((rows + FEW_ROWS * NMT - 1) / (FEW_ROWS * NMT));
+            const unsigned grid = static_cast<unsigned>((rows + OUT_MR - 1) / OUT_MR);
             for (int c0 = 0; c0 < n; c0 += 32) {
-                quant_matmul_few_kernel<WType, NCG, NMT><<<grid, FEW_WARPS * 32, smem, stream>>>(
-                    W, xq + (size_t)c0 * cols, xsc + (size_t)c0 * blocksPerRow, y + (size_t)c0 * rows, rows,
-                    min(32, n - c0), cols, blocksPerRow, static_cast<int>(scaleCount));
+                quant_matmul_few_kernel<WType, NCG, NMT, FusedAct><<<grid, FEW_WARPS * 32, smem, stream>>>(
+                    W, W_up, xq + (size_t)c0 * cols, xsc + (size_t)c0 * blocksPerRow, y + (size_t)c0 * rows, rows,
+                    min(32, n - c0), cols, blocksPerRow, scaleCount, subCount);
                 const cudaError_t e = cudaGetLastError();
                 if (e != cudaSuccess) return static_cast<int>(e);
             }
@@ -1785,23 +1943,28 @@ __device__ __forceinline__ int tl_xchunk(int col, int c) {
     return col * TL_XROW + ((c ^ ((col & 3) << 1)) & 7) * 16;
 }
 
-template <typename WType, int BN>
+template <typename WType, int BN, int FusedAct = 0>
 __global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
     WType W,
+    WType W_up,
     const int8_t* __restrict__ xq,
     const float* __restrict__ xsc,
     float* __restrict__ y,
+    int8_t* __restrict__ outXq,
+    float* __restrict__ outXsc,
     int rows,
     int n,
     int cols,
     int blocksPerRow,
-    int scaleCount
+    int scaleCount,
+    int subCount
 ) {
 #if __CUDA_ARCH__ >= 800
     using F = FewFormat<WType>;
     using L = TlLayout<BN>;
     constexpr int THREADS = TL_WARPS * 32;
     constexpr int NI = BN / 16;            // 8-column MMA tiles per warp
+    constexpr int OUT_BM = FusedAct ? (TL_BM / 2) : TL_BM;
     extern __shared__ __align__(16) uint8_t tl_smem[];
 
     const int tid = threadIdx.x;
@@ -1814,9 +1977,8 @@ __global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
     // Column tiles vary fastest, so CTAs sharing a band of weight rows run
     // together and all but the first read it from L2.
     const int nBase = blockIdx.x * BN;
-    const int mBase = blockIdx.y * TL_BM;
+    const int mBase = blockIdx.y * OUT_BM;
     const unsigned ringS = static_cast<unsigned>(__cvta_generic_to_shared(tl_smem));
-    const uint16_t* wsg = F::scales(W);
     const int spr = F::scalesPerRow(W, blocksPerRow);
     const int gs = F::groupShift(W);
     const int nTiles = (blocksPerRow + TL_UNIT - 1) / TL_UNIT;
@@ -1832,13 +1994,19 @@ __global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
 #pragma unroll
     for (int i = 0; i < W_ITEMS; i++) {
         const int c = tid + i * THREADS;
-        wSrc[i] = F::q(W) + ((size_t)min(mBase + c / TL_UNIT, rows - 1) * blocksPerRow + c % TL_UNIT) * 16;
+        const int tr = c / TL_UNIT;
+        const bool isUp = FusedAct != 0 && (((tr >> 4) & 1) != 0);
+        const int outRow = FusedAct ? (((tr >> 5) << 4) | (tr & 15)) : tr;
+        const uint8_t* qBase = isUp ? F::q(W_up) : F::q(W);
+        wSrc[i] = qBase + ((size_t)min(mBase + outRow, rows - 1) * blocksPerRow + c % TL_UNIT) * 16;
     }
-    int sRowBase[S_ITEMS];
+    int sRow[S_ITEMS];
 #pragma unroll
     for (int i = 0; i < S_ITEMS; i++) {
         const int c = min(tid + i * THREADS, TL_BM * FEW_SWORDS - 1);
-        sRowBase[i] = min(mBase + c / FEW_SWORDS, rows - 1) * spr;
+        const int tr = c / FEW_SWORDS;
+        const int outRow = FusedAct ? (((tr >> 5) << 4) | (tr & 15)) : tr;
+        sRow[i] = min(mBase + outRow, rows - 1);
     }
     const int8_t* xSrc[X_ITEMS];
 #pragma unroll
@@ -1869,9 +2037,11 @@ __global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
         for (int i = 0; i < S_ITEMS; i++) {
             const int c = tid + i * THREADS;
             if (c < TL_BM * FEW_SWORDS) {
-                const int e = (((sRowBase[i] + (gb0 >> gs)) >> 1) + c % FEW_SWORDS) * 2;
-                const int bytes = e + 2 <= scaleCount ? 4 : (e < scaleCount ? 2 : 0);
-                few_cp_async4(base + L::W + c * 4, wsg + (bytes ? e : 0), bytes);
+                const int tr = c / FEW_SWORDS;
+                const bool isUp = FusedAct != 0 && (((tr >> 4) & 1) != 0);
+                few_issue_scale_word<WType, FusedAct>(
+                    base + L::W + c * 4, W, W_up, isUp, sRow[i], c % FEW_SWORDS,
+                    gb0, spr, gs, blocksPerRow, scaleCount, subCount);
             }
         }
 #pragma unroll
@@ -1892,13 +2062,17 @@ __global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
 
     int sSlot[2][2];
     int sOdd[2][2];
+    int sSubOff[2][2];
 #pragma unroll
     for (int mi = 0; mi < 2; mi++) {
 #pragma unroll
         for (int h = 0; h < 2; h++) {
             const int r = warpM + mi * 16 + g + h * 8;
+            const int outRow = FusedAct ? ((warpM >> 1) + g + h * 8) : r;
+            const int gr = min(mBase + outRow, rows - 1);
             sSlot[mi][h] = r * FEW_SWORDS * 2;
-            sOdd[mi][h] = (min(mBase + r, rows - 1) * spr) & 1;
+            sOdd[mi][h] = (gr * spr) & 1;
+            sSubOff[mi][h] = F::kIsK4 ? ((gr * blocksPerRow) & 3) : 0;
         }
     }
 
@@ -1930,7 +2104,7 @@ __global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
                     const uint32_t word = *reinterpret_cast<const uint32_t*>(
                         st + r * TL_WROW + ((j ^ (r >> 1)) & (TL_UNIT - 1)) * 16 + t * 4);
                     F::decode(word, a[mi][h], a[mi][h + 2]);
-                    wsv[mi][h] = F::scale(sc[sSlot[mi][h] + ((sOdd[mi][h] + gq0) & 1) + sj]);
+                    wsv[mi][h] = few_read_scale<WType>(sc, sSlot[mi][h], sOdd[mi][h], sSubOff[mi][h], gq0, sj, j);
                 }
             }
 #pragma unroll
@@ -1968,15 +2142,68 @@ __global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
     }
     asm volatile("cp.async.wait_all;\n" ::);
 
+    if constexpr (FusedAct == 0) {
 #pragma unroll
-    for (int mi = 0; mi < 2; mi++) {
+        for (int mi = 0; mi < 2; mi++) {
 #pragma unroll
-        for (int ni = 0; ni < NI; ni++) {
+            for (int ni = 0; ni < NI; ni++) {
 #pragma unroll
-            for (int e = 0; e < 4; e++) {
-                const int row = mBase + warpM + mi * 16 + g + (e >> 1) * 8;
-                const int col = nBase + warpN + ni * 8 + 2 * t + (e & 1);
-                if (row < rows && col < n) y[(size_t)col * rows + row] = acc[mi][ni][e];
+                for (int e = 0; e < 4; e++) {
+                    const int row = mBase + warpM + mi * 16 + g + (e >> 1) * 8;
+                    const int col = nBase + warpN + ni * 8 + 2 * t + (e & 1);
+                    if (row < rows && col < n) y[(size_t)col * rows + row] = acc[mi][ni][e];
+                }
+            }
+        }
+    } else {
+        if (outXq != nullptr) {
+            // Stage activated outputs in idle tile smem ([BN][OUT_BM + 1]) and
+            // quantize each 32-row block per token directly into (outXq, outXsc),
+            // matching `quantize_x_flat_kernel` bit for bit while skipping the
+            // intermediate f32 `act` write and read.
+            constexpr int EP_STRIDE = OUT_BM + 1;
+            static_assert(BN * EP_STRIDE * static_cast<int>(sizeof(float)) <= L::BYTES,
+                          "epilogue staging fits in tile smem");
+            __syncthreads();
+            float* ep = reinterpret_cast<float*>(tl_smem);
+#pragma unroll
+            for (int ni = 0; ni < NI; ni++) {
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    const int localRow = (warpM >> 1) + g + (e >> 1) * 8;
+                    const int localCol = warpN + ni * 8 + 2 * t + (e & 1);
+                    ep[localCol * EP_STRIDE + localRow] =
+                        qb_apply_glu<FusedAct>(acc[0][ni][e], acc[1][ni][e]);
+                }
+            }
+            __syncthreads();
+            const int outBlocksPerRow = rows >> 5;
+            for (int job = warp; job < BN * 2; job += TL_WARPS) {
+                const int localCol = job >> 1;
+                const int b = job & 1;
+                const int col = nBase + localCol;
+                const int bRow = mBase + b * 32;
+                if (col >= n || bRow >= rows) continue;
+                const float v = ep[localCol * EP_STRIDE + b * 32 + lane];
+                const float maxAbs = qb_warp_max_abs(fabsf(v));
+                const float scale = maxAbs / 127.0f;
+                const size_t blk = static_cast<size_t>(col) * outBlocksPerRow + (bRow >> 5);
+                if (lane == 0) outXsc[blk] = scale;
+                float qf = (scale > 0.0f) ? (v / scale) : 0.0f;
+                qf = fminf(fmaxf(qf, -127.0f), 127.0f);
+                outXq[blk * 32 + lane] = static_cast<int8_t>(__float2int_rn(qf));
+            }
+        } else {
+#pragma unroll
+            for (int ni = 0; ni < NI; ni++) {
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    const int row = mBase + (warpM >> 1) + g + (e >> 1) * 8;
+                    const int col = nBase + warpN + ni * 8 + 2 * t + (e & 1);
+                    if (row < rows && col < n) {
+                        y[(size_t)col * rows + row] = qb_apply_glu<FusedAct>(acc[0][ni][e], acc[1][ni][e]);
+                    }
+                }
             }
         }
     }
@@ -1985,29 +2212,37 @@ __global__ void __launch_bounds__(TL_WARPS * 32, 1) quant_matmul_tile_kernel(
 #endif
 }
 
-template <typename WType>
-static int launchBatchTile(WType W, int bn, const int8_t* xq, const float* xsc, float* y, int rows, int n, int cols, int blocksPerRow, cudaStream_t stream) {
+template <typename WType, int FusedAct = 0>
+static int launchBatchTile(WType W, WType W_up, int bn, const int8_t* xq, const float* xsc, float* y, int8_t* outXq, float* outXsc, int rows, int n, int cols, int blocksPerRow, cudaStream_t stream) {
     if constexpr (!FewFormat<WType>::kOk) {
         return cudaErrorNotSupported;
     } else {
-        using F = FewFormat<WType>;
-        const long long scaleCount = (long long)rows * F::scalesPerRow(W, blocksPerRow);
-        if (n < 1 || scaleCount >= (1LL << 30) || (reinterpret_cast<uintptr_t>(F::scales(W)) & 3) != 0) {
+        int scaleCount = 0;
+        int subCount = 0;
+        if (n < 1 || !fewScalePtrsAligned(W, rows, blocksPerRow, scaleCount, subCount)) {
             return cudaErrorNotSupported;
         }
+        if constexpr (FusedAct != 0) {
+            int upScaleCount = 0;
+            int upSubCount = 0;
+            if (!fewScalePtrsAligned(W_up, rows, blocksPerRow, upScaleCount, upSubCount)) {
+                return cudaErrorNotSupported;
+            }
+        }
+        constexpr int OUT_BM = FusedAct ? (TL_BM / 2) : TL_BM;
         auto run = [&](auto bn) {
             constexpr int BN = decltype(bn)::value;
             constexpr int smem = TlLayout<BN>::BYTES;
             static bool attributed = false;
             if (!attributed) {
-                (void)cudaFuncSetAttribute(reinterpret_cast<const void*>(quant_matmul_tile_kernel<WType, BN>),
+                (void)cudaFuncSetAttribute(reinterpret_cast<const void*>(quant_matmul_tile_kernel<WType, BN, FusedAct>),
                                            cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
                 attributed = true;
             }
             const dim3 grid(static_cast<unsigned>((n + BN - 1) / BN),
-                            static_cast<unsigned>((rows + TL_BM - 1) / TL_BM));
-            quant_matmul_tile_kernel<WType, BN><<<grid, TL_WARPS * 32, smem, stream>>>(
-                W, xq, xsc, y, rows, n, cols, blocksPerRow, static_cast<int>(scaleCount));
+                            static_cast<unsigned>((rows + OUT_BM - 1) / OUT_BM));
+            quant_matmul_tile_kernel<WType, BN, FusedAct><<<grid, TL_WARPS * 32, smem, stream>>>(
+                W, W_up, xq, xsc, y, outXq, outXsc, rows, n, cols, blocksPerRow, scaleCount, subCount);
             return static_cast<int>(cudaGetLastError());
         };
         switch (bn) {
@@ -2123,21 +2358,13 @@ static int launchBatchMMA(WType W, const void* wPtr, const float* x, int8_t* xq,
 }
 
 template <typename WType>
-static int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, int8_t* xq, float* xsc, int8_t* xq2, float* xsc2, float* y, int rows, int n, int cols, int blocksPerRow, cudaStream_t stream) {
-    const bool reuse = g_reuseQuantised != 0;
-    g_reuseQuantised = 0;
-    if (static_cast<size_t>(cols) != static_cast<size_t>(blocksPerRow) * 32 ||
-        ((reinterpret_cast<uintptr_t>(wPtr) | reinterpret_cast<uintptr_t>(xq) | reinterpret_cast<uintptr_t>(xq2)) & 15) != 0 ||
-        !mantleCudaQuantBatchMMASupported()) {
-        return cudaErrorNotSupported;
+static int launchBatchQuantizeX(const float* x, int8_t* xq, float* xsc, int8_t* xq2, float* xsc2, int n, int cols, int blocksPerRow, bool reuse, bool lo, cudaStream_t stream) {
+    if (reuse) {
+        return cudaSuccess;
     }
     int qThreads = 0;
     const dim3 qGrid = makeQuantizeGrid(n, blocksPerRow, qThreads);
-    // Without a residual buffer the activations stay a single Q8 term.
-    const bool lo = xq2 != nullptr;
-    if (reuse) {
-        // Nothing to quantise: the buffers already hold this input.
-    } else if constexpr (kWantsRht64<WType>) {
+    if constexpr (kWantsRht64<WType>) {
         int qThreads64 = 0;
         const dim3 qGrid64 = makeQuantizeGrid(n, (blocksPerRow + 1) >> 1, qThreads64);
         quantize_x_blocks_rht64_kernel<<<qGrid64, qThreads64, 0, stream>>>(
@@ -2155,7 +2382,21 @@ static int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, int8_t*
         const size_t ctas = (warps * 32 + kThreads - 1) / kThreads;
         quantize_x_flat_kernel<<<static_cast<unsigned>(ctas), kThreads, 0, stream>>>(x, xq, xsc, nBlocks);
     }
-    cudaError_t qe = cudaGetLastError();
+    return cudaGetLastError();
+}
+
+template <typename WType>
+static int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, int8_t* xq, float* xsc, int8_t* xq2, float* xsc2, float* y, int rows, int n, int cols, int blocksPerRow, cudaStream_t stream) {
+    const bool reuse = g_reuseQuantised != 0;
+    g_reuseQuantised = 0;
+    if (static_cast<size_t>(cols) != static_cast<size_t>(blocksPerRow) * 32 ||
+        ((reinterpret_cast<uintptr_t>(wPtr) | reinterpret_cast<uintptr_t>(xq) | reinterpret_cast<uintptr_t>(xq2)) & 15) != 0 ||
+        !mantleCudaQuantBatchMMASupported()) {
+        return cudaErrorNotSupported;
+    }
+    // Without a residual buffer the activations stay a single Q8 term.
+    const bool lo = xq2 != nullptr;
+    const int qe = launchBatchQuantizeX<WType>(x, xq, xsc, xq2, xsc2, n, cols, blocksPerRow, reuse, lo, stream);
     if (qe != cudaSuccess) return qe;
     recordProfileSplit(stream);
 
@@ -2163,13 +2404,13 @@ static int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, int8_t*
         if constexpr (FewFormat<WType>::kOk) {
             int fe = cudaErrorNotSupported;
             if (n <= 32) {
-                fe = launchBatchFew(W, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
+                fe = launchBatchFew(W, W, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
             } else {
                 const WideChoice choice = chooseWide<WType>(rows, n, cols, tiledSingleBn(n));
                 if (choice.kind == WideChoice::kWide) {
-                    fe = launchBatchTile(W, choice.bn, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
+                    fe = launchBatchTile(W, W, choice.bn, xq, xsc, y, nullptr, nullptr, rows, n, cols, blocksPerRow, stream);
                 } else if (choice.kind == WideChoice::kFew) {
-                    fe = launchBatchFew(W, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
+                    fe = launchBatchFew(W, W, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
                 }
             }
             if (fe != cudaErrorNotSupported) return fe;
@@ -2219,6 +2460,80 @@ static int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, int8_t*
             W, xq, xsc, xq2, xsc2, y, rows, n, cols, blocksPerRow);
     }
     return cudaGetLastError();
+}
+
+// Single-term fused `y = act(x @ W_gate^T) * (x @ W_up^T)` over packed 4-bit
+// weights (K4, Q4, Nq4). act: 1 = SiLU, 2 = GELU. When `outXq` is non-null
+// (and `rows` is a multiple of 32), the tile path quantizes the activated
+// epilogue straight into `(outXq, outXsc)` without writing `y`; the few-row
+// path writes `y` and quantizes it into `(outXq, outXsc)`.
+template <typename WType>
+static int launchBatchGateUpActMMA(
+    WType W_gate,
+    WType W_up,
+    const void* wGatePtr,
+    const void* wUpPtr,
+    const float* x,
+    int8_t* xq,
+    float* xsc,
+    float* y,
+    int8_t* outXq,
+    float* outXsc,
+    int rows,
+    int n,
+    int cols,
+    int blocksPerRow,
+    int act,
+    cudaStream_t stream
+) {
+    const bool reuse = g_reuseQuantised != 0;
+    g_reuseQuantised = 0;
+    if constexpr (!FewFormat<WType>::kOk) {
+        return cudaErrorNotSupported;
+    } else {
+        if ((act != 1 && act != 2) ||
+            (outXq == nullptr) != (outXsc == nullptr) ||
+            (outXq != nullptr && ((rows & 31) != 0 || (reinterpret_cast<uintptr_t>(outXq) & 15) != 0)) ||
+            static_cast<size_t>(cols) != static_cast<size_t>(blocksPerRow) * 32 ||
+            ((reinterpret_cast<uintptr_t>(wGatePtr) | reinterpret_cast<uintptr_t>(wUpPtr) |
+              reinterpret_cast<uintptr_t>(xq)) & 15) != 0 ||
+            !mantleCudaQuantBatchMMASupported()) {
+            return cudaErrorNotSupported;
+        }
+        int scG = 0, subG = 0, scU = 0, subU = 0;
+        if (!fewScalePtrsAligned(W_gate, rows, blocksPerRow, scG, subG) ||
+            !fewScalePtrsAligned(W_up, rows, blocksPerRow, scU, subU)) {
+            return cudaErrorNotSupported;
+        }
+        const int qe = launchBatchQuantizeX<WType>(x, xq, xsc, nullptr, nullptr, n, cols, blocksPerRow, reuse, false, stream);
+        if (qe != cudaSuccess) return qe;
+        recordProfileSplit(stream);
+
+        auto dispatch = [&](auto act_tag) -> int {
+            constexpr int kAct = decltype(act_tag)::value;
+            auto runFewAndQuant = [&]() -> int {
+                const int e = launchBatchFew<WType, kAct>(W_gate, W_up, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
+                if (e != cudaSuccess || outXq == nullptr) return e;
+                return launchBatchQuantizeX<Q4RawWeights>(y, outXq, outXsc, nullptr, nullptr, n, rows, rows >> 5, false, false, stream);
+            };
+            if (n <= 32) {
+                return runFewAndQuant();
+            }
+            const WideChoice choice = chooseWide<WType>(rows * 2, n, cols, tiledSingleBn(n));
+            if (choice.kind == WideChoice::kFew) {
+                return runFewAndQuant();
+            }
+            const int bn = (choice.kind == WideChoice::kWide)
+                               ? choice.bn
+                               : (n <= 64 ? 64 : (n <= 96 ? 96 : 128));
+            return launchBatchTile<WType, kAct>(
+                W_gate, W_up, bn, xq, xsc, y, outXq, outXsc, rows, n, cols, blocksPerRow, stream);
+        };
+        if (act == 1) {
+            return dispatch(std::integral_constant<int, 1>{});
+        }
+        return dispatch(std::integral_constant<int, 2>{});
+    }
 }
 
 extern "C" {
@@ -2546,6 +2861,99 @@ __host__ int mantleCudaQuantMatVecTableBatchMMAHilo(
     return withTableWeights(qData, scalesBf16, format, group, cols, blocksPerRow, [&](auto W) {
         return launchBatchMMAHilo(W, qData, x, xq, xsc, xq2, xsc2, y, rows, n, cols, blocksPerRow, stream);
     });
+}
+
+__host__ int mantleCudaQuantMatVecK4GateUpActBatchMMA(
+    const uint8_t* qGate,
+    const uint16_t* superGate,
+    const uint8_t* subGate,
+    const uint8_t* qUp,
+    const uint16_t* superUp,
+    const uint8_t* subUp,
+    const float* x,
+    int8_t* xq,
+    float* xsc,
+    float* y,
+    int8_t* outXq,
+    float* outXsc,
+    int rows,
+    int n,
+    int cols,
+    int blocksPerRow,
+    int act,
+    cudaStream_t stream
+) {
+    if (!qGate || !superGate || !subGate || !qUp || !superUp || !subUp || !x || !xq || !xsc || !y ||
+        (outXq == nullptr) != (outXsc == nullptr) ||
+        rows <= 0 || n <= 0 || cols <= 0 || blocksPerRow <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    const int sb = (blocksPerRow + 7) / 8;
+    const K4RawWeights Wg{qGate, superGate, subGate, sb};
+    const K4RawWeights Wu{qUp, superUp, subUp, sb};
+    return launchBatchGateUpActMMA(Wg, Wu, qGate, qUp, x, xq, xsc, y, outXq, outXsc, rows, n, cols, blocksPerRow, act, stream);
+}
+
+__host__ int mantleCudaQuantMatVecQ4GateUpActBatchMMA(
+    const uint8_t* qGate,
+    const uint16_t* scalesGate,
+    const uint8_t* qUp,
+    const uint16_t* scalesUp,
+    const float* x,
+    int8_t* xq,
+    float* xsc,
+    float* y,
+    int8_t* outXq,
+    float* outXsc,
+    int rows,
+    int n,
+    int cols,
+    int blocksPerRow,
+    int act,
+    cudaStream_t stream
+) {
+    if (!qGate || !scalesGate || !qUp || !scalesUp || !x || !xq || !xsc || !y ||
+        (outXq == nullptr) != (outXsc == nullptr) ||
+        rows <= 0 || n <= 0 || cols <= 0 || blocksPerRow <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    return launchBatchGateUpActMMA(Q4RawWeights{qGate, scalesGate}, Q4RawWeights{qUp, scalesUp},
+                                   qGate, qUp, x, xq, xsc, y, outXq, outXsc, rows, n, cols, blocksPerRow, act, stream);
+}
+
+__host__ int mantleCudaQuantMatVecTableGateUpActBatchMMA(
+    const uint8_t* qGate,
+    const uint16_t* scalesGate,
+    const uint8_t* qUp,
+    const uint16_t* scalesUp,
+    int format,
+    int group,
+    const float* x,
+    int8_t* xq,
+    float* xsc,
+    float* y,
+    int8_t* outXq,
+    float* outXsc,
+    int rows,
+    int n,
+    int cols,
+    int blocksPerRow,
+    int act,
+    cudaStream_t stream
+) {
+    if (format != TABLE_NQ4) {
+        return cudaErrorNotSupported;
+    }
+    if (!x || !xq || !xsc || !y || (outXq == nullptr) != (outXsc == nullptr) ||
+        !tableBatchArgsValid(qGate, scalesGate, format, group, rows, n, cols, blocksPerRow) ||
+        !tableBatchArgsValid(qUp, scalesUp, format, group, rows, n, cols, blocksPerRow)) {
+        return cudaErrorInvalidValue;
+    }
+    const int groupsPerRow = (cols + group - 1) / group;
+    const int groupShift = __builtin_ctz(group >> 5);
+    return launchBatchGateUpActMMA(Nq4RawWeights{qGate, scalesGate, groupsPerRow, groupShift},
+                                   Nq4RawWeights{qUp, scalesUp, groupsPerRow, groupShift},
+                                   qGate, qUp, x, xq, xsc, y, outXq, outXsc, rows, n, cols, blocksPerRow, act, stream);
 }
 
 } // extern "C"

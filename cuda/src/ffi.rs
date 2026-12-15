@@ -887,6 +887,27 @@ unsafe extern "C" {
         blocks_per_row: i32,
         stream: CudaStream,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantMatVecTableGateUpActBatchMMA(
+        q_gate: *const u8,
+        scales_gate: *const u16,
+        q_up: *const u8,
+        scales_up: *const u16,
+        format: i32,
+        group: i32,
+        x: *const f32,
+        xq: *mut i8,
+        xsc: *mut f32,
+        y: *mut f32,
+        out_xq: *mut i8,
+        out_xsc: *mut f32,
+        rows: i32,
+        n: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        act: i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaQuantMatVecQ4F32(
         q_data: *const u8,
         scales_f16: *const u16,
@@ -1279,6 +1300,27 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantMatVecK4GateUpActBatchMMA(
+        q_gate: *const u8,
+        super_gate: *const u16,
+        sub_gate: *const u8,
+        q_up: *const u8,
+        super_up: *const u16,
+        sub_up: *const u8,
+        x: *const f32,
+        xq: *mut i8,
+        xsc: *mut f32,
+        y: *mut f32,
+        out_xq: *mut i8,
+        out_xsc: *mut f32,
+        rows: i32,
+        n: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        act: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaQuantMatVecQ4Batch(
         q_data: *const u8,
         scales_f16: *const u16,
@@ -1332,6 +1374,25 @@ unsafe extern "C" {
         n: i32,
         cols: i32,
         blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantMatVecQ4GateUpActBatchMMA(
+        q_gate: *const u8,
+        scales_gate: *const u16,
+        q_up: *const u8,
+        scales_up: *const u16,
+        x: *const f32,
+        xq: *mut i8,
+        xsc: *mut f32,
+        y: *mut f32,
+        out_xq: *mut i8,
+        out_xsc: *mut f32,
+        rows: i32,
+        n: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        act: i32,
         stream: CudaStream,
     ) -> i32;
 
