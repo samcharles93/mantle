@@ -130,9 +130,35 @@ impl DeviceModel {
     /// pass the cache length (all checked before any state changes), or a
     /// CUDA failure.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DeviceError> {
+        self.prefill_rows(tokens, None)
+    }
+
+    pub(super) fn prefill_rows(
+        &mut self,
+        tokens: &[u32],
+        embeds: Option<&[Option<Vec<f32>>]>,
+    ) -> Result<Vec<f32>, DeviceError> {
         let n = tokens.len();
         if n == 0 {
             return Err(shape("prefill", "no tokens to prefill"));
+        }
+        if let Some(rows) = embeds {
+            if rows.len() != n
+                || rows
+                    .iter()
+                    .flatten()
+                    .any(|row| row.len() != self.dims.hidden)
+            {
+                return Err(shape(
+                    "input embed",
+                    format!("expected {n} rows of width {}", self.dims.hidden),
+                ));
+            }
+            if self.looped.is_some() && rows.iter().any(Option::is_some) {
+                return Err(unsupported(
+                    "looped decoder does not support input embeddings",
+                ));
+            }
         }
         if self.pos + n > self.dims.max_context {
             return Err(DeviceError::ContextExceeded {
@@ -149,7 +175,7 @@ impl DeviceModel {
             return self.prefill_looped(tokens);
         }
         if let Some(reason) = self.prefill_gate(n) {
-            return self.prefill_token_by_token(tokens, reason);
+            return self.prefill_serial(tokens, embeds, reason);
         }
         // One batch for the whole prompt when its scratch allocates, else the
         // largest chunk that does. The scratch is linear in rows, so halving
@@ -169,7 +195,7 @@ impl DeviceModel {
                     // cleared the CUDA error it raised, so the per-token path
                     // reports its own failures; `error` is the smallest attempt's.
                     let reason = format!("batch scratch for {n} rows did not allocate: {error}");
-                    return self.prefill_token_by_token(tokens, reason);
+                    return self.prefill_serial(tokens, embeds, reason);
                 }
             }
         };
@@ -180,7 +206,10 @@ impl DeviceModel {
         for (index, chunk) in tokens.chunks(rows).enumerate() {
             // The scratch is allocated for `rows`; `n` is what this pass runs.
             batch.n = chunk.len();
-            logits = self.prefill_batched(chunk, &mut batch, index + 1 == chunk_count)?;
+            let start = index * rows;
+            let overrides = embeds.map(|input| &input[start..start + chunk.len()]);
+            logits =
+                self.prefill_batched(chunk, overrides, &mut batch, index + 1 == chunk_count)?;
             chunks += 1;
         }
         self.prefill_stats = PrefillStats {
@@ -313,6 +342,7 @@ impl DeviceModel {
             let mut target = CudaBatchTarget::Decode { seqs };
             self.prefill_owned_layers_target(
                 tokens,
+                None,
                 &mut decode_cache.batch,
                 owned_end,
                 target.reborrow(),
@@ -388,6 +418,7 @@ impl DeviceModel {
             let owned_end = self.owned_layer_end();
             self.prefill_owned_layers_target(
                 tokens,
+                None,
                 &mut cache.batch,
                 owned_end,
                 CudaBatchTarget::Prefill { start_pos: start },
@@ -732,18 +763,39 @@ impl DeviceModel {
         tokens: &[u32],
         reason: String,
     ) -> Result<Vec<f32>, DeviceError> {
+        self.prefill_serial(tokens, None, reason)
+    }
+
+    fn prefill_serial(
+        &mut self,
+        tokens: &[u32],
+        embeds: Option<&[Option<Vec<f32>>]>,
+        reason: String,
+    ) -> Result<Vec<f32>, DeviceError> {
         let (last, head) = tokens
             .split_last()
             .ok_or_else(|| shape("prefill", "no tokens to prefill"))?;
         // Intermediate positions skip the logits download, like the reference's
         // device-greedy stepping. Each still feeds its taps to an active
         // drafter, which accepts positions only in order.
-        for &token in head {
+        for (index, &token) in head.iter().enumerate() {
             let start_pos = self.pos;
-            self.run_core(token, None)?;
+            if let Some(row) = embeds.and_then(|rows| rows[index].as_deref()) {
+                self.run_embedded_token(token, row)?;
+            } else {
+                self.run_core(token, None)?;
+            }
             self.inject_mtp_taps_if_active(start_pos, 1)?;
         }
-        let logits = self.forward_token(*last)?;
+        let logits = if let Some(row) = embeds.and_then(|rows| rows[head.len()].as_deref()) {
+            self.run_embedded_token(*last, row)?;
+            self.scratch
+                .logits
+                .download(&self.cuda, &mut self.scratch.host_logits)?;
+            self.scratch.host_logits[..self.output_vocab_len()].to_vec()
+        } else {
+            self.forward_token(*last)?
+        };
         self.prefill_stats = PrefillStats {
             batched: false,
             prompt_tokens: tokens.len(),
@@ -768,6 +820,7 @@ impl DeviceModel {
     fn prefill_batched(
         &mut self,
         tokens: &[u32],
+        embeds: Option<&[Option<Vec<f32>>]>,
         batch: &mut Batch,
         last: bool,
     ) -> Result<Vec<f32>, DeviceError> {
@@ -776,6 +829,7 @@ impl DeviceModel {
         let start_pos = self.pos;
         self.prefill_owned_layers_target(
             tokens,
+            embeds,
             batch,
             owned_end,
             CudaBatchTarget::Prefill { start_pos },
@@ -813,6 +867,7 @@ impl DeviceModel {
     fn prefill_owned_layers_target(
         &mut self,
         tokens: &[u32],
+        embeds: Option<&[Option<Vec<f32>>]>,
         batch: &mut Batch,
         owned_end: usize,
         mut target: CudaBatchTarget<'_, '_>,
@@ -852,7 +907,11 @@ impl DeviceModel {
         let mut host = vec![0.0f32; n * hidden];
         let mut row = Vec::new();
         for (index, &token) in tokens.iter().enumerate() {
-            host_embedding_row(embedding, token, &mut row)?;
+            if let Some(input) = embeds.and_then(|rows| rows[index].as_ref()) {
+                row.clone_from(input);
+            } else {
+                host_embedding_row(embedding, token, &mut row)?;
+            }
             if *embedding_multiplier != 0.0 && *embedding_multiplier != 1.0 {
                 for value in &mut row {
                     *value *= *embedding_multiplier;

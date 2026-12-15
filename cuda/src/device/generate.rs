@@ -145,6 +145,21 @@ impl Model for DeviceModel {
         DeviceModel::prefill(self, &tokens).map_err(|e: DeviceError| e.to_string())
     }
 
+    fn prefill_embeds(
+        &mut self,
+        ids: &[i32],
+        embeds: &[Option<Vec<f32>>],
+    ) -> Result<Vec<f32>, String> {
+        self.take_reset_error()?;
+        let tokens = ids
+            .iter()
+            .copied()
+            .map(token_id)
+            .collect::<Result<Vec<_>, _>>()?;
+        self.prefill_rows(&tokens, Some(embeds))
+            .map_err(|e| e.to_string())
+    }
+
     fn prefill_fallback(&self) -> Option<String> {
         self.last_prefill().fallback_reason.clone()
     }

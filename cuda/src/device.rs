@@ -1140,6 +1140,13 @@ impl DeviceModel {
         self.run_decoder_layers(token, 0, taps)
     }
 
+    fn run_embedded_token(&mut self, token: u32, row: &[f32]) -> Result<(), DeviceError> {
+        self.scratch.x.upload_f32_at(&self.cuda, 0, row)?;
+        self.scale_embedding(branch_scale(self.embedding_multiplier))?;
+        self.load_per_layer_inputs(token)?;
+        self.run_decoder_layers(token, 0, None)
+    }
+
     /// Loads `token`'s scaled embedding into the residual stream.
     fn embed_token(&mut self, token: u32) -> Result<(), DeviceError> {
         // `0` and `1` both mean "unscaled" for the embedding multiplier.
@@ -1166,6 +1173,10 @@ impl DeviceModel {
             );
         }
         self.load_embedding_row(token)?;
+        self.scale_embedding(embedding_multiplier)
+    }
+
+    fn scale_embedding(&mut self, embedding_multiplier: f32) -> Result<(), DeviceError> {
         if embedding_multiplier != 1.0 {
             scale_f32_in_place(&self.cuda, &mut self.scratch.x, embedding_multiplier)?;
         }

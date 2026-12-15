@@ -1677,6 +1677,52 @@ fn auto_placement_reserves_working_context_when_fitting() {
     assert!(explicit[loop_start]);
 }
 
+#[test]
+fn prefill_splices_rows_across_chunks_and_on_single_token_fallback() {
+    use mantle_engine::generate::Model;
+    let _guard = mantle_testkit::gpu_lock();
+    let cuda = match Cuda::new() {
+        Ok(cuda) => cuda,
+        Err(e) if e.is_unavailable() => {
+            mantle_testkit::skip!("no CUDA device: {e}");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    let mut instance = supported_instance_with_heads(2, 2, 32);
+    let width = instance.embeddings.cols();
+    let vocab = instance.embeddings.rows();
+    instance.embeddings = seeded_f32_weight("embed", vocab, width, 17, 0.5);
+    instance.output = seeded_f32_weight("output", vocab, width, 31, 0.25);
+    let mut row = Vec::new();
+    host_embedding_row(&instance.embeddings, 3, &mut row).unwrap();
+    let mut model = DeviceModel::from_instance(cuda, instance, &DeviceOptions::default()).unwrap();
+    assert!(model.prefill_embeds(&[1], &[]).is_err());
+    assert!(
+        model
+            .prefill_embeds(&[1], &[Some(vec![0.; width - 1])])
+            .is_err()
+    );
+    assert_eq!(model.position(), 0);
+    model.cap_prefill_batch_rows(2);
+    for n in [1, 5] {
+        let mut ids = vec![1; n];
+        let mut rows = vec![None; n];
+        rows[n - 1] = Some(row.clone());
+        model.reset().unwrap();
+        let got = model.prefill_embeds(&ids, &rows).unwrap();
+        model.reset().unwrap();
+        let wrong = Model::prefill(&mut model, &ids).unwrap();
+        ids[n - 1] = 3;
+        model.reset().unwrap();
+        let want = Model::prefill(&mut model, &ids).unwrap();
+        let diff = mantle_testkit::max_abs_diff(&got, &want);
+        let miss = mantle_testkit::max_abs_diff(&wrong, &want);
+        eprintln!("{n} rows: max diff {diff}, without override {miss}");
+        assert!(diff < 1e-5 && miss > 1e-2);
+    }
+}
+
 fn seeded_f32_weight(name: &str, rows: usize, cols: usize, seed: u64, scale: f32) -> Weight {
     let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut bytes = Vec::with_capacity(rows * cols * 4);
