@@ -603,6 +603,9 @@ impl InklingModel {
         token: usize,
         mut capture: Option<&mut Vec<LayerCapture>>,
     ) -> Result<Vec<f32>, String> {
+        if self.position >= self.instance.max_context {
+            return Err(context_exceeded(self.position, self.instance.max_context));
+        }
         let _token = profile::scope(Phase::Token);
         let hidden = self.instance.config.embedding_length;
         {
@@ -1681,6 +1684,13 @@ impl InklingModel {
             return Ok(Vec::new());
         }
         let start = self.position;
+        let max = self.instance.max_context;
+        if n > max.saturating_sub(start) {
+            return Err(format!(
+                "context length exceeded: prompt of {n} at position {start} reaches {} > {max}",
+                start.saturating_add(n)
+            ));
+        }
         self.taps.ensure_capacity(n);
         self.taps.reset_rows();
         let layers = self.instance.layers.len();
@@ -2526,6 +2536,12 @@ fn extract_rows(
         .iter()
         .map(|row| row[..positions * hidden].to_vec())
         .collect()
+}
+
+/// The shared decoder's wording, so a caller maps the refusal the same way
+/// (`ApiError::from_engine_error` keys on "context length exceeded").
+fn context_exceeded(pos: usize, max: usize) -> String {
+    format!("context length exceeded: {pos} >= {max}")
 }
 
 impl generate::Model for InklingModel {
