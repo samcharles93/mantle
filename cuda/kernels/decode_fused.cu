@@ -70,7 +70,7 @@ __device__ __forceinline__ void df_quantize_block(float value, int valid,
 // i = tid + k * blockDim, so for a fixed k one warp owns 32 consecutive
 // elements, which is exactly one int8 block: the quantise needs only warp
 // shuffles.
-template <int K>
+template <int K, bool MultiRow>
 __global__ void df_residual_rmsnorm_kernel(
     float *__restrict__ x, const float *__restrict__ branch,
     const float *__restrict__ post_w, const float *__restrict__ norm_w,
@@ -79,6 +79,8 @@ __global__ void df_residual_rmsnorm_kernel(
     int round_norm) {
   __shared__ float red_post[256];
   __shared__ float red_norm[256];
+  const size_t row = MultiRow ? static_cast<size_t>(blockIdx.x) : 0;
+  const size_t row_off = MultiRow ? row * static_cast<size_t>(n) : 0;
   const int tid = threadIdx.x;
   const int lane = tid & (DF_WARP - 1);
   const int warp = tid / DF_WARP;
@@ -88,7 +90,7 @@ __global__ void df_residual_rmsnorm_kernel(
 #pragma unroll
   for (int k = 0; k < K; ++k) {
     const int i = tid + k * blockDim.x;
-    v[k] = i < n ? x[i] : 0.0f;
+    v[k] = i < n ? x[row_off + i] : 0.0f;
   }
 
   if (branch) {
@@ -96,7 +98,7 @@ __global__ void df_residual_rmsnorm_kernel(
 #pragma unroll
     for (int k = 0; k < K; ++k) {
       const int i = tid + k * blockDim.x;
-      b[k] = i < n ? branch[i] : 0.0f;
+      b[k] = i < n ? branch[row_off + i] : 0.0f;
     }
     if (post_w) {
       float sum_sq = 0.0f;
@@ -123,7 +125,7 @@ __global__ void df_residual_rmsnorm_kernel(
         if (round_x)
           t = df_round_bf16(t);
         v[k] = t;
-        x[i] = t;
+        x[row_off + i] = t;
       }
     }
   }
@@ -135,6 +137,14 @@ __global__ void df_residual_rmsnorm_kernel(
   const float total = df_block_sum(sum_sq, red_norm);
   const float scale = rsqrtf(total / float(n) + eps);
 
+  int8_t *xq_row =
+      (MultiRow && xq) ? (xq + row * static_cast<size_t>(quant_cols)) : xq;
+  float *xs_row =
+      (MultiRow && xq)
+          ? (xs + row * ((static_cast<size_t>(quant_cols) + DF_QBLOCK - 1) /
+                         DF_QBLOCK))
+          : xs;
+
 #pragma unroll
   for (int k = 0; k < K; ++k) {
     const int i = tid + k * blockDim.x;
@@ -143,12 +153,12 @@ __global__ void df_residual_rmsnorm_kernel(
       o = v[k] * scale * norm_w[i];
       if (round_norm)
         o = df_round_bf16(o);
-      out[i] = o;
+      out[row_off + i] = o;
     }
-    if (xq) {
+    if (xq_row) {
       const int blk = warp + k * warps;
       if (blk * DF_QBLOCK < quant_cols)
-        df_quantize_block(o, i < quant_cols, lane, xq, xs, blk);
+        df_quantize_block(o, i < quant_cols, lane, xq_row, xs_row, blk);
     }
   }
   MANTLE_PDL_TRIGGER();
@@ -230,31 +240,46 @@ __global__ void df_qk_prep_kernel(
     const float *__restrict__ q_bias, const float *__restrict__ k_bias,
     const float *__restrict__ q_w, const float *__restrict__ k_w,
     const double *__restrict__ inv_freq, const int *pos_ptr, int pos,
-    float rope_scale, int head_dim, int half, int n_heads_q, float eps) {
+    float rope_scale, int head_dim, int half, int n_heads_q, int n_heads_k,
+    float eps) {
   __shared__ float red[256];
-  const int head = blockIdx.x;
+  __shared__ float head_buf[256];
+  const int row = blockIdx.x;
+  const int head = blockIdx.y;
   const float *src;
   float *dst;
   const float *bias;
   const float *w;
   int h;
+  size_t row_off;
   if (head < n_heads_q) {
     src = q_in;
     dst = q_out;
     bias = q_bias;
     w = q_w;
     h = head;
+    row_off = static_cast<size_t>(row) * n_heads_q * head_dim;
   } else {
     src = k_in;
     dst = k_out;
     bias = k_bias;
     w = k_w;
     h = head - n_heads_q;
+    row_off = static_cast<size_t>(row) * n_heads_k * head_dim;
   }
-  const size_t base = static_cast<size_t>(h) * head_dim;
-  const int pos_val = pos_ptr ? *pos_ptr : pos;
-  df_prep_head(src + base, bias ? bias + base : nullptr, w, inv_freq,
-               dst + base, red, pos_val, rope_scale, head_dim, half, eps);
+  const size_t head_off = static_cast<size_t>(h) * head_dim;
+  const size_t base = row_off + head_off;
+  const int pos_val = pos_ptr ? *pos_ptr : (pos + row);
+  if (head_dim <= 256) {
+    df_prep_head(src + base, bias ? bias + head_off : nullptr, w, inv_freq,
+                 head_buf, red, pos_val, rope_scale, head_dim, half, eps);
+    __syncthreads();
+    for (int i = threadIdx.x; i < head_dim; i += blockDim.x)
+      dst[base + i] = head_buf[i];
+  } else {
+    df_prep_head(src + base, bias ? bias + head_off : nullptr, w, inv_freq,
+                 dst + base, red, pos_val, rope_scale, head_dim, half, eps);
+  }
 }
 
 // Fused Q/K norm+RoPE + V optional bias/norm + Q8 K/V cache quantization/store.
@@ -396,18 +421,20 @@ static int launch_decode_qk_prep(
     const float *q_bias, const float *k_bias, const float *q_w,
     const float *k_w, const double *inv_freq, const int *pos_ptr, int pos,
     float rope_scale, int head_dim, int half, int n_heads_q, int n_heads_k,
-    float eps, cudaStream_t stream) {
+    int n_rows, float eps, cudaStream_t stream) {
   if (!q_in || !q_out || head_dim <= 0 || n_heads_q <= 0 || n_heads_k < 0 ||
-      half < 0 || half * 2 > head_dim || (half > 0 && !inv_freq) ||
-      (n_heads_k > 0 && (!k_in || !k_out)))
+      n_rows <= 0 || half < 0 || half * 2 > head_dim || (half > 0 && !inv_freq) ||
+      (n_heads_k > 0 && (!k_in || !k_out)) ||
+      static_cast<size_t>(n_heads_q) + static_cast<size_t>(n_heads_k) > 65535)
     return cudaErrorInvalidValue;
   if (rope_scale == 0.0f)
     rope_scale = 1.0f;
   const int threads = df_norm_threads(head_dim);
-  df_qk_prep_kernel<<<static_cast<unsigned>(n_heads_q + n_heads_k), threads, 0,
-                      stream>>>(q_in, k_in, q_out, k_out, q_bias, k_bias, q_w,
-                                k_w, inv_freq, pos_ptr, pos, rope_scale,
-                                head_dim, half, n_heads_q, eps);
+  const dim3 grid(static_cast<unsigned>(n_rows),
+                  static_cast<unsigned>(n_heads_q + n_heads_k));
+  df_qk_prep_kernel<<<grid, threads, 0, stream>>>(
+      q_in, k_in, q_out, k_out, q_bias, k_bias, q_w, k_w, inv_freq, pos_ptr,
+      pos, rope_scale, head_dim, half, n_heads_q, n_heads_k, eps);
   return static_cast<int>(cudaGetLastError());
 }
 
@@ -426,19 +453,28 @@ static int launch_decode_embed_gather(
 
 extern "C" {
 
-int mantleCudaDecodeResidualRmsNorm(
+int mantleCudaDecodeResidualRmsNormRows(
     float *x, const float *branch, const float *post_w, const float *norm_w,
-    float *out, int8_t *xq, float *xs, int n, int quant_cols, float eps,
-    float res_scale, int round_x, int round_norm, cudaStream_t stream) {
-  if (!x || !norm_w || !out || n <= 0 || (xq && (!xs || quant_cols <= 0 ||
-                                                 quant_cols > n)))
+    float *out, int8_t *xq, float *xs, int n, int n_rows, int quant_cols,
+    float eps, float res_scale, int round_x, int round_norm,
+    cudaStream_t stream) {
+  if (!x || !norm_w || !out || n <= 0 || n_rows <= 0 ||
+      (xq && (!xs || quant_cols <= 0 || quant_cols > n)))
     return cudaErrorInvalidValue;
   const int threads = df_norm_threads(n);
   const int per_thread = (n + threads - 1) / threads;
+  const unsigned grid = static_cast<unsigned>(n_rows);
 #define DF_LAUNCH(K)                                                          \
-  df_residual_rmsnorm_kernel<K><<<1, threads, 0, stream>>>(                   \
-      x, branch, post_w, norm_w, out, xq, xs, n, quant_cols, eps, res_scale,  \
-      round_x, round_norm)
+  do {                                                                        \
+    if (n_rows == 1)                                                          \
+      df_residual_rmsnorm_kernel<K, false><<<1, threads, 0, stream>>>(        \
+          x, branch, post_w, norm_w, out, xq, xs, n, quant_cols, eps,         \
+          res_scale, round_x, round_norm);                                    \
+    else                                                                      \
+      df_residual_rmsnorm_kernel<K, true><<<grid, threads, 0, stream>>>(      \
+          x, branch, post_w, norm_w, out, xq, xs, n, quant_cols, eps,         \
+          res_scale, round_x, round_norm);                                    \
+  } while (0)
   if (per_thread <= 1)
     DF_LAUNCH(1);
   else if (per_thread <= 2)
@@ -459,6 +495,28 @@ int mantleCudaDecodeResidualRmsNorm(
   return static_cast<int>(cudaGetLastError());
 }
 
+int mantleCudaDecodeResidualRmsNorm(
+    float *x, const float *branch, const float *post_w, const float *norm_w,
+    float *out, int8_t *xq, float *xs, int n, int quant_cols, float eps,
+    float res_scale, int round_x, int round_norm, cudaStream_t stream) {
+  return mantleCudaDecodeResidualRmsNormRows(
+      x, branch, post_w, norm_w, out, xq, xs, n, 1, quant_cols, eps, res_scale,
+      round_x, round_norm, stream);
+}
+
+int mantleCudaDecodeQkPrepRows(const float *q_in, const float *k_in,
+                               float *q_out, float *k_out, const float *q_bias,
+                               const float *k_bias, const float *q_w,
+                               const float *k_w, const double *inv_freq,
+                               int start_pos, float rope_scale, int head_dim,
+                               int half, int n_heads_q, int n_heads_k,
+                               int n_rows, float eps, cudaStream_t stream) {
+  return launch_decode_qk_prep(q_in, k_in, q_out, k_out, q_bias, k_bias, q_w,
+                               k_w, inv_freq, nullptr, start_pos, rope_scale,
+                               head_dim, half, n_heads_q, n_heads_k, n_rows,
+                               eps, stream);
+}
+
 int mantleCudaDecodeQkPrep(const float *q_in, const float *k_in, float *q_out,
                            float *k_out, const float *q_bias,
                            const float *k_bias, const float *q_w,
@@ -468,7 +526,7 @@ int mantleCudaDecodeQkPrep(const float *q_in, const float *k_in, float *q_out,
                            cudaStream_t stream) {
   return launch_decode_qk_prep(q_in, k_in, q_out, k_out, q_bias, k_bias, q_w,
                                k_w, inv_freq, nullptr, pos, rope_scale,
-                               head_dim, half, n_heads_q, n_heads_k, eps,
+                               head_dim, half, n_heads_q, n_heads_k, 1, eps,
                                stream);
 }
 
@@ -483,7 +541,7 @@ int mantleCudaDecodeQkPrepDev(const float *q_in, const float *k_in,
     return cudaErrorInvalidValue;
   return launch_decode_qk_prep(q_in, k_in, q_out, k_out, q_bias, k_bias, q_w,
                                k_w, inv_freq, pos_ptr, 0, rope_scale, head_dim,
-                               half, n_heads_q, n_heads_k, eps, stream);
+                               half, n_heads_q, n_heads_k, 1, eps, stream);
 }
 
 int mantleCudaDecodeQkPrepStoreKvQ8(const DecodeQkPrepStoreQ8Args *args,

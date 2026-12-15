@@ -81,11 +81,26 @@ pub(super) fn norm(elements: usize, quant: Option<usize>) -> Cost {
     }
 }
 
+/// The residual add and the norm after it over `rows` vectors of `width` in
+/// one launch, plus the activation quantise when `quant` is set.
+pub(super) fn residual_norm_rows(
+    rows: usize,
+    width: usize,
+    post_norm: bool,
+    quant: Option<usize>,
+) -> Cost {
+    let base = residual(rows * width, post_norm).plus(rmsnorm(rows, width));
+    match quant {
+        Some(cols) => base.plus(Cost::quantize_activations(rows, cols)),
+        None => base,
+    }
+}
+
 /// The residual add and the norm after it in one launch, plus the activation
 /// quantise when `quant` is set. The norm reads the vector the add just wrote,
 /// so the fused launch moves less than the two costs summed.
 pub(super) fn residual_norm(elements: usize, post_norm: bool, quant: Option<usize>) -> Cost {
-    residual(elements, post_norm).plus(norm(elements, quant))
+    residual_norm_rows(1, elements, post_norm, quant)
 }
 
 /// A residual add over `elements` values, preceded by the layer's post-norm

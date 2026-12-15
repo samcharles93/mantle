@@ -41,7 +41,7 @@ struct DecodeQkPrepStoreQ8ArgsC {
 
 unsafe extern "C" {
     #[allow(clippy::too_many_arguments)]
-    fn mantleCudaDecodeResidualRmsNorm(
+    fn mantleCudaDecodeResidualRmsNormRows(
         x: *mut f32,
         branch: *const f32,
         post_w: *const f32,
@@ -50,6 +50,7 @@ unsafe extern "C" {
         xq: *mut i8,
         xs: *mut f32,
         n: i32,
+        n_rows: i32,
         quant_cols: i32,
         eps: f32,
         res_scale: f32,
@@ -58,7 +59,7 @@ unsafe extern "C" {
         stream: ffi::CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
-    fn mantleCudaDecodeQkPrep(
+    fn mantleCudaDecodeQkPrepRows(
         q_in: *const f32,
         k_in: *const f32,
         q_out: *mut f32,
@@ -68,12 +69,13 @@ unsafe extern "C" {
         q_w: *const f32,
         k_w: *const f32,
         inv_freq: *const f64,
-        pos: i32,
+        start_pos: i32,
         rope_scale: f32,
         head_dim: i32,
         half: i32,
         n_heads_q: i32,
         n_heads_k: i32,
+        n_rows: i32,
         eps: f32,
         stream: ffi::CudaStream,
     ) -> i32;
@@ -151,11 +153,12 @@ pub struct QuantTarget<'a> {
     pub cols: usize,
 }
 
-/// Validates an optional [`QuantTarget`] and returns `(xq, xs, quant_cols)`.
-pub(crate) fn quant_target_ptrs(
+/// Validates an optional [`QuantTarget`] for `rows` rows and returns `(xq, xs, quant_cols)`.
+pub(crate) fn quant_target_ptrs_rows(
     op: &'static str,
     quant: Option<QuantTarget<'_>>,
     expected_cols: Option<usize>,
+    rows: usize,
 ) -> Result<(*mut i8, *mut f32, i32), CudaError> {
     match quant {
         Some(target) => {
@@ -169,12 +172,22 @@ pub(crate) fn quant_target_ptrs(
             }
             let cols = dim(op, "quant_cols", target.cols)?;
             let blocks = target.cols.div_ceil(32);
-            target.xq.require_len(blocks * 32, op)?;
-            target.xs.require_len(blocks, op)?;
+            let xq_row = if rows > 1 { target.cols } else { blocks * 32 };
+            target.xq.require_len(rows * xq_row, op)?;
+            target.xs.require_len(rows * blocks, op)?;
             Ok((target.xq.i8_ptr(op)?, target.xs.f32_ptr(op)?, cols))
         }
         None => Ok((std::ptr::null_mut(), std::ptr::null_mut(), 0)),
     }
+}
+
+/// Validates an optional [`QuantTarget`] and returns `(xq, xs, quant_cols)`.
+pub(crate) fn quant_target_ptrs(
+    op: &'static str,
+    quant: Option<QuantTarget<'_>>,
+    expected_cols: Option<usize>,
+) -> Result<(*mut i8, *mut f32, i32), CudaError> {
+    quant_target_ptrs_rows(op, quant, expected_cols, 1)
 }
 
 /// `x += scale * postnorm(branch)`, then `out = rmsnorm(x) * norm_weight`, then
@@ -200,15 +213,25 @@ pub struct ResidualRmsNorm<'a> {
 
 impl ResidualRmsNorm<'_> {
     pub fn run(self, cuda: &Cuda) -> Result<(), CudaError> {
-        const OP: &str = "mantleCudaDecodeResidualRmsNorm";
+        self.run_rows(cuda, 1)
+    }
+
+    /// Runs the fused residual-add + RMSNorm (+ optional activation quantize)
+    /// over `rows` contiguous rows of width `self.n`.
+    pub fn run_rows(self, cuda: &Cuda, rows: usize) -> Result<(), CudaError> {
+        const OP: &str = "mantleCudaDecodeResidualRmsNormRows";
         let n = self.n;
         let n_cuda = dim(OP, "n", n)?;
-        self.x.require_len(n, OP)?;
-        self.out.require_len(n, OP)?;
+        let rows_cuda = dim(OP, "rows", rows)?;
+        let total = rows
+            .checked_mul(n)
+            .ok_or_else(|| CudaError::invalid(OP, "rows * n overflow"))?;
+        self.x.require_len(total, OP)?;
+        self.out.require_len(total, OP)?;
         self.norm_weight.require_len(n, OP)?;
         let branch = match self.branch {
             Some(branch) => {
-                branch.require_len(n, OP)?;
+                branch.require_len(total, OP)?;
                 branch.f32_const(OP)?
             }
             None => std::ptr::null(),
@@ -220,13 +243,13 @@ impl ResidualRmsNorm<'_> {
             }
             None => std::ptr::null(),
         };
-        let (xq, xs, quant_cols) = quant_target_ptrs(OP, self.quant, None)?;
-        // SAFETY: every buffer covers `n` elements (or the quantized block
-        // count), the optional pointers are null or valid, and the stream is
-        // live.
+        let (xq, xs, quant_cols) = quant_target_ptrs_rows(OP, self.quant, None, rows)?;
+        // SAFETY: every buffer covers `rows * n` elements (or `n` for weights
+        // and the quantized block count for `rows`), optional pointers are null
+        // or valid, and the stream is live.
         check(
             unsafe {
-                mantleCudaDecodeResidualRmsNorm(
+                mantleCudaDecodeResidualRmsNormRows(
                     self.x.f32_ptr(OP)?,
                     branch,
                     post,
@@ -235,6 +258,7 @@ impl ResidualRmsNorm<'_> {
                     xq,
                     xs,
                     n_cuda,
+                    rows_cuda,
                     quant_cols,
                     self.eps,
                     self.scale,
@@ -273,19 +297,30 @@ pub struct QkPrep<'a> {
 
 impl QkPrep<'_> {
     pub fn run(self, cuda: &Cuda) -> Result<(), CudaError> {
-        self.run_inner(cuda, None)
+        self.run_inner(cuda, None, 1)
+    }
+
+    /// Runs [`QkPrep`] over `rows` consecutive positions starting at `self.pos`.
+    pub fn run_rows(self, cuda: &Cuda, rows: usize) -> Result<(), CudaError> {
+        self.run_inner(cuda, None, rows)
     }
 
     /// Runs [`QkPrep`] reading `pos` from `step_meta[1]` on the device so a
     /// captured graph advances position across steps.
     pub fn run_with_dev_pos(self, cuda: &Cuda, step_meta: &DeviceBuffer) -> Result<(), CudaError> {
-        self.run_inner(cuda, Some(step_meta))
+        self.run_inner(cuda, Some(step_meta), 1)
     }
 
-    fn run_inner(self, cuda: &Cuda, step_meta: Option<&DeviceBuffer>) -> Result<(), CudaError> {
-        const OP: &str = "mantleCudaDecodeQkPrep";
+    fn run_inner(
+        self,
+        cuda: &Cuda,
+        step_meta: Option<&DeviceBuffer>,
+        rows: usize,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "mantleCudaDecodeQkPrepRows";
         let head_dim = self.head_dim;
         let head_dim_cuda = dim(OP, "head_dim", head_dim)?;
+        let rows_cuda = dim(OP, "rows", rows)?;
         let half = i32::try_from(self.rope_half)
             .map_err(|_| CudaError::invalid(OP, "rope_half does not fit"))?;
         let inv_freq = if self.rope_half > 0 {
@@ -305,9 +340,9 @@ impl QkPrep<'_> {
                 .map_err(|_| CudaError::invalid(OP, format!("pos {} does not fit", self.pos)))?
         };
         let QkPrep { q, k, .. } = self;
-        let q_total = q.heads * head_dim;
-        q.input.require_len(q_total, OP)?;
-        q.output.require_len(q_total, OP)?;
+        let q_row = q.heads * head_dim;
+        q.input.require_len(rows * q_row, OP)?;
+        q.output.require_len(rows * q_row, OP)?;
         let side = |bias: Option<&DeviceBuffer>, total: usize| match bias {
             Some(bias) => bias
                 .require_len(total, OP)
@@ -320,20 +355,20 @@ impl QkPrep<'_> {
                 .and_then(|()| weight.f32_const(OP)),
             None => Ok(std::ptr::null()),
         };
-        let q_bias = side(q.bias, q_total)?;
+        let q_bias = side(q.bias, q_row)?;
         let q_w = weight(q.norm_weight)?;
         let q_in = q.input.f32_const(OP)?;
         let q_out = q.output.f32_ptr(OP)?;
         let n_heads_q = dim(OP, "n_heads_q", q.heads)?;
         let (k_in, k_out, k_bias, k_w, n_heads_k) = match k {
             Some(k) => {
-                let total = k.heads * head_dim;
-                k.input.require_len(total, OP)?;
-                k.output.require_len(total, OP)?;
+                let k_row = k.heads * head_dim;
+                k.input.require_len(rows * k_row, OP)?;
+                k.output.require_len(rows * k_row, OP)?;
                 (
                     k.input.f32_const(OP)?,
                     k.output.f32_ptr(OP)?,
-                    side(k.bias, total)?,
+                    side(k.bias, k_row)?,
                     weight(k.norm_weight)?,
                     dim(OP, "n_heads_k", k.heads)?,
                 )
@@ -346,8 +381,8 @@ impl QkPrep<'_> {
                 0,
             ),
         };
-        // SAFETY: the Q and K buffers cover their head-major lengths, the
-        // weights cover `head_dim`, the biases their side's length, the
+        // SAFETY: the Q and K buffers cover `rows` head-major rows, the
+        // weights cover `head_dim`, the biases their side's width, the
         // frequency table `rope_half`, `pos_ptr` (when present) points into a
         // live `step_meta` buffer, and the stream is live.
         let status = unsafe {
@@ -371,7 +406,7 @@ impl QkPrep<'_> {
                     self.eps,
                     cuda.stream,
                 ),
-                None => mantleCudaDecodeQkPrep(
+                None => mantleCudaDecodeQkPrepRows(
                     q_in,
                     k_in,
                     q_out,
@@ -387,6 +422,7 @@ impl QkPrep<'_> {
                     half,
                     n_heads_q,
                     n_heads_k,
+                    rows_cuda,
                     self.eps,
                     cuda.stream,
                 ),
@@ -1358,5 +1394,204 @@ pub(crate) mod tests {
         .run_with_dev_pos(&cuda, &step_meta)
         .unwrap();
         assert_ne!(read(&cuda, &q_wrong), read(&cuda, &q_scalar));
+    }
+
+    #[test]
+    fn batched_residual_rmsnorm_and_qk_prep_match_single_row_bit_for_bit() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let rows = 7usize;
+        let width = 512usize;
+        let blocks = width / 32;
+        let eps = 1e-5f32;
+        let x_init: Vec<f32> = (0..rows * width)
+            .map(|i| (((i * 31 + 11) % 97) as f32 - 48.0) * 0.03)
+            .collect();
+        let branch: Vec<f32> = (0..rows * width)
+            .map(|i| (((i * 19 + 3) % 83) as f32 - 41.0) * 0.02)
+            .collect();
+        let post_w: Vec<f32> = (0..width).map(|i| 0.8 + ((i % 17) as f32) * 0.02).collect();
+        let norm_w: Vec<f32> = (0..width).map(|i| 0.9 + ((i % 13) as f32) * 0.03).collect();
+
+        let mut d_x_batch = cuda.alloc_from(&x_init).unwrap();
+        let d_branch = cuda.alloc_from(&branch).unwrap();
+        let d_post = cuda.alloc_from(&post_w).unwrap();
+        let d_norm = cuda.alloc_from(&norm_w).unwrap();
+        let mut d_out_batch = cuda.alloc_f32(rows * width).unwrap();
+        let mut d_xq_batch = cuda.alloc_i8(rows * width).unwrap();
+        let mut d_xs_batch = cuda.alloc_f32(rows * blocks).unwrap();
+        ResidualRmsNorm {
+            x: &mut d_x_batch,
+            branch: Some(&d_branch),
+            post_weight: Some(&d_post),
+            scale: 0.75,
+            norm_weight: &d_norm,
+            out: &mut d_out_batch,
+            quant: Some(QuantTarget {
+                xq: &mut d_xq_batch,
+                xs: &mut d_xs_batch,
+                cols: width,
+            }),
+            eps,
+            n: width,
+            round_x: true,
+            round_norm: true,
+        }
+        .run_rows(&cuda, rows)
+        .unwrap();
+
+        let got_x = read(&cuda, &d_x_batch);
+        let got_out = read(&cuda, &d_out_batch);
+        let got_xs = read(&cuda, &d_xs_batch);
+        let mut got_xq = vec![0i8; rows * width];
+        d_xq_batch.download_i8(&cuda, &mut got_xq).unwrap();
+
+        for r in 0..rows {
+            let mut rx = cuda
+                .alloc_from(&x_init[r * width..(r + 1) * width])
+                .unwrap();
+            let rb = cuda
+                .alloc_from(&branch[r * width..(r + 1) * width])
+                .unwrap();
+            let mut rout = cuda.alloc_f32(width).unwrap();
+            let mut rxq = cuda.alloc_i8(width).unwrap();
+            let mut rxs = cuda.alloc_f32(blocks).unwrap();
+            ResidualRmsNorm {
+                x: &mut rx,
+                branch: Some(&rb),
+                post_weight: Some(&d_post),
+                scale: 0.75,
+                norm_weight: &d_norm,
+                out: &mut rout,
+                quant: Some(QuantTarget {
+                    xq: &mut rxq,
+                    xs: &mut rxs,
+                    cols: width,
+                }),
+                eps,
+                n: width,
+                round_x: true,
+                round_norm: true,
+            }
+            .run(&cuda)
+            .unwrap();
+            assert_eq!(got_x[r * width..(r + 1) * width], read(&cuda, &rx));
+            assert_eq!(got_out[r * width..(r + 1) * width], read(&cuda, &rout));
+            assert_eq!(got_xs[r * blocks..(r + 1) * blocks], read(&cuda, &rxs));
+            let mut want_xq = vec![0i8; width];
+            rxq.download_i8(&cuda, &mut want_xq).unwrap();
+            assert_eq!(got_xq[r * width..(r + 1) * width], want_xq);
+        }
+
+        // Batched QkPrep against row-by-row QkPrep (both head_dim=128 staged and 512 direct).
+        for head_dim in [128usize, 512] {
+            let hq = 4usize;
+            let hk = 2usize;
+            let half = head_dim / 2;
+            let start_pos = 17usize;
+            let q_in: Vec<f32> = (0..rows * hq * head_dim)
+                .map(|i| (((i * 23 + 5) % 89) as f32 - 44.0) * 0.02)
+                .collect();
+            let k_in: Vec<f32> = (0..rows * hk * head_dim)
+                .map(|i| (((i * 17 + 7) % 79) as f32 - 39.0) * 0.02)
+                .collect();
+            let q_bias: Vec<f32> = (0..hq * head_dim)
+                .map(|i| ((i % 19) as f32 - 9.0) * 0.01)
+                .collect();
+            let k_bias: Vec<f32> = (0..hk * head_dim)
+                .map(|i| ((i % 15) as f32 - 7.0) * 0.01)
+                .collect();
+            let q_w: Vec<f32> = (0..head_dim)
+                .map(|i| 0.8 + (i % 11) as f32 * 0.03)
+                .collect();
+            let k_w: Vec<f32> = (0..head_dim)
+                .map(|i| 0.7 + (i % 13) as f32 * 0.02)
+                .collect();
+            let inv_freq: Vec<f64> = (0..half)
+                .map(|i| 10000.0f64.powf(-(2.0 * i as f64) / head_dim as f64))
+                .collect();
+
+            let d_qin = cuda.alloc_from(&q_in).unwrap();
+            let d_kin = cuda.alloc_from(&k_in).unwrap();
+            let d_qbias = cuda.alloc_from(&q_bias).unwrap();
+            let d_kbias = cuda.alloc_from(&k_bias).unwrap();
+            let d_qw = cuda.alloc_from(&q_w).unwrap();
+            let d_kw = cuda.alloc_from(&k_w).unwrap();
+            let d_inv = cuda.alloc_from_f64(&inv_freq).unwrap();
+            let mut d_qout = cuda.alloc_f32(rows * hq * head_dim).unwrap();
+            let mut d_kout = cuda.alloc_f32(rows * hk * head_dim).unwrap();
+            QkPrep {
+                q: QkSide {
+                    input: &d_qin,
+                    output: &mut d_qout,
+                    bias: Some(&d_qbias),
+                    norm_weight: Some(&d_qw),
+                    heads: hq,
+                },
+                k: Some(QkSide {
+                    input: &d_kin,
+                    output: &mut d_kout,
+                    bias: Some(&d_kbias),
+                    norm_weight: Some(&d_kw),
+                    heads: hk,
+                }),
+                head_dim,
+                rope_half: half,
+                inv_freq: &d_inv,
+                pos: start_pos,
+                rope_scale: 1.0,
+                eps,
+            }
+            .run_rows(&cuda, rows)
+            .unwrap();
+            let got_q = read(&cuda, &d_qout);
+            let got_k = read(&cuda, &d_kout);
+            let q_stride = hq * head_dim;
+            let k_stride = hk * head_dim;
+            for r in 0..rows {
+                let rq_in = cuda
+                    .alloc_from(&q_in[r * q_stride..(r + 1) * q_stride])
+                    .unwrap();
+                let rk_in = cuda
+                    .alloc_from(&k_in[r * k_stride..(r + 1) * k_stride])
+                    .unwrap();
+                let mut rq_out = cuda.alloc_f32(q_stride).unwrap();
+                let mut rk_out = cuda.alloc_f32(k_stride).unwrap();
+                QkPrep {
+                    q: QkSide {
+                        input: &rq_in,
+                        output: &mut rq_out,
+                        bias: Some(&d_qbias),
+                        norm_weight: Some(&d_qw),
+                        heads: hq,
+                    },
+                    k: Some(QkSide {
+                        input: &rk_in,
+                        output: &mut rk_out,
+                        bias: Some(&d_kbias),
+                        norm_weight: Some(&d_kw),
+                        heads: hk,
+                    }),
+                    head_dim,
+                    rope_half: half,
+                    inv_freq: &d_inv,
+                    pos: start_pos + r,
+                    rope_scale: 1.0,
+                    eps,
+                }
+                .run(&cuda)
+                .unwrap();
+                assert_eq!(
+                    got_q[r * q_stride..(r + 1) * q_stride],
+                    read(&cuda, &rq_out)
+                );
+                assert_eq!(
+                    got_k[r * k_stride..(r + 1) * k_stride],
+                    read(&cuda, &rk_out)
+                );
+            }
+            assert_ne!(got_q[..q_stride], got_q[q_stride..2 * q_stride]);
+        }
     }
 }
