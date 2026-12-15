@@ -157,6 +157,22 @@
             }
           },
           "note": "q8 prefill tiles through the sliding-window ring. Benchmark is the mean of two interleaved reruns."
+        },
+        {
+          "date": "2026-12-16",
+          "commit": "8eb3095",
+          "host": "laptop",
+          "cuda": {
+            "prefill": {
+              "f16": 4496.0,
+              "q8": 4394.0
+            },
+            "decode": {
+              "f16": 151.3,
+              "q8": 151.0
+            }
+          },
+          "note": "K4 3-stage cp.async tile MMA, fused gate+up+SiLU/GELU+int8 epilogue quantize, batched ResidualRmsNorm and QkPrep (chat-2k --cold, median of 3 interleaved rounds; pp770 warm prefill 4691 tok/s vs llama-bench 4553, decode 157.2 vs 117.6; nq4-32 decode 123.7 -> 152.6 tok/s)."
         }
       ],
       "levers": [
@@ -177,10 +193,11 @@
         },
         {
           "title": "Prefill activation kernel",
-          "status": "open",
+          "status": "landed",
           "area": "cuda/kernels",
           "expected": "13% of prefill at 29% of the bandwidth roof",
-          "result": ""
+          "result": "Fused gate+up+SiLU/GELU+int8 epilogue quantization into K4/Q4/Nq4 tile MMA plus batched ResidualRmsNorm/QkPrep; activation 13.2% -> 0%, LFM3 k4 chat-2k prefill 3734 -> 4496 tok/s (+20.4%), pp770 3759 -> 4691 tok/s (+24.8%)",
+          "commit": "8eb3095"
         },
         {
           "title": "Correct the architecture matrix row",
