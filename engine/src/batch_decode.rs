@@ -58,6 +58,18 @@ impl SequenceState {
         }
     }
 
+    // Detach a running sequence when another request joins it. Swap the
+    // caches out before taking the recurrent snapshot to avoid copying rings.
+    pub fn take_from(model: &mut DenseModel) -> Self {
+        let mut seq = Self::new(model);
+        seq.swap_with(model);
+        seq.pos = model.pos;
+        seq.recurrent = model.snapshot();
+        seq.recurrent.ring_kv.clear();
+        model.reset();
+        seq
+    }
+
     /// Exchange this sequence's KV caches and QSA blocks with the model's.
     /// Called once to enter and once to leave, so both directions are the
     /// same pointer swaps.

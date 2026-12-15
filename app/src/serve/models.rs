@@ -45,23 +45,29 @@ impl ModelCatalog {
         id
     }
 
-    /// Discovers every `.mcf` file in `models_dir` plus any explicitly
-    /// registered startup models, sorted deterministically by name.
-    pub(crate) fn list(&self) -> Vec<ModelInfo> {
-        let mut by_key: BTreeMap<String, ModelInfo> = BTreeMap::new();
+    // Keep discovery live without opening every container for every request.
+    fn paths(&self) -> BTreeMap<String, PathBuf> {
+        let mut by_key = BTreeMap::new();
         if let Some(dir) = &self.models_dir
             && let Ok(files) = paths::discover_mcf_models(dir)
         {
             for path in files {
-                let info = catalog::describe(&path);
-                by_key.insert(info.name.to_ascii_lowercase(), info);
+                by_key.insert(catalog::model_name(&path).to_ascii_lowercase(), path);
             }
         }
-        for path in self.explicit.values() {
-            let info = catalog::describe(path);
-            by_key.entry(info.name.to_ascii_lowercase()).or_insert(info);
+        for (id, path) in &self.explicit {
+            by_key
+                .entry(id.to_ascii_lowercase())
+                .or_insert_with(|| path.clone());
         }
-        by_key.into_values().collect()
+        by_key
+    }
+
+    pub(crate) fn list(&self) -> Vec<ModelInfo> {
+        self.paths()
+            .into_values()
+            .map(|path| catalog::describe(&path))
+            .collect()
     }
 
     /// Resolves an HTTP-supplied model ID strictly against discovered `.mcf`
@@ -69,24 +75,24 @@ impl ModelCatalog {
     /// with `400` so HTTP clients cannot read arbitrary host files.
     pub(crate) fn resolve(&self, requested: &str) -> Result<ResolvedModel, ApiError> {
         let clean = validate_model_id(requested)?;
-        let stripped = clean
-            .len()
-            .checked_sub(4)
-            .filter(|&cut| clean[cut..].eq_ignore_ascii_case(".mcf"))
-            .map(|cut| &clean[..cut])
-            .unwrap_or(clean);
-        for info in self.list() {
-            if info.name.eq_ignore_ascii_case(stripped) {
-                return Ok(ResolvedModel {
-                    id: info.name,
-                    path: info.path,
-                });
-            }
+        let key = model_stem(clean).to_ascii_lowercase();
+        if let Some(path) = self.paths().remove(&key) {
+            return Ok(ResolvedModel {
+                id: catalog::model_name(&path),
+                path,
+            });
         }
         Err(ApiError::not_found(
             "model_not_found",
             format!("model not found: {clean}"),
         ))
+    }
+}
+
+pub(super) fn model_stem(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("mcf") => stem,
+        _ => name,
     }
 }
 
@@ -257,6 +263,10 @@ mod tests {
         let missing = catalog.resolve("nonexistent").expect_err("404");
         assert_eq!(missing.status, StatusCode::NOT_FOUND);
         assert_eq!(missing.code, "model_not_found");
+        assert_eq!(
+            catalog.resolve("éabc").unwrap_err().status,
+            StatusCode::NOT_FOUND
+        );
 
         let traversal = catalog.resolve("../gemma-3-270m-it.k4").expect_err("400");
         assert_eq!(traversal.status, StatusCode::BAD_REQUEST);

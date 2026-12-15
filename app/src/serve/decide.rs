@@ -109,11 +109,12 @@ pub(crate) async fn create_decision(
     let items: Vec<DecideItem> = req
         .questions
         .iter()
-        .map(|q| build_decide_item(&evidence, q))
+        .map(build_decide_item)
         .collect::<Result<Vec<_>, _>>()?;
 
     let job = DecideJob {
         model: normalize_optional_model(req.model),
+        evidence,
         items,
     };
 
@@ -352,14 +353,8 @@ fn display_choice_value(value: &serde_json::Value) -> String {
     }
 }
 
-fn build_decide_item(evidence: &str, question: &DecideQuestion) -> Result<DecideItem, ApiError> {
-    // Keep the prefix `Evidence:\n{evidence}\n\nQuestion:\n` identical across
-    // every question in the request so `Session::prefill_logits` reuses the KV
-    // prefix for questions 2..N.
-    let mut prompt = format!(
-        "Evidence:\n{evidence}\n\nQuestion:\n{}\n",
-        question.instructions
-    );
+fn build_decide_item(question: &DecideQuestion) -> Result<DecideItem, ApiError> {
+    let mut prompt = format!("{}\n", question.instructions);
     let candidate_groups = match question.kind.as_str() {
         "predicate" => {
             prompt.push_str("Respond with Yes or No.");
@@ -412,22 +407,29 @@ fn build_decide_item(evidence: &str, question: &DecideQuestion) -> Result<Decide
         }
     };
 
-    let messages = vec![
-        Message {
-            role: "system".to_string(),
-            content: Some(Value::String(SYSTEM_FRAMING.to_string())),
-            ..Message::default()
-        },
-        Message {
-            role: "user".to_string(),
-            content: Some(Value::String(prompt)),
-            ..Message::default()
-        },
-    ];
     Ok(DecideItem {
-        messages,
+        question: prompt,
         candidate_groups,
     })
+}
+
+impl DecideItem {
+    // Only the question being scored needs a copy of the shared KV prefix.
+    pub(super) fn messages(&self, evidence: &str) -> [Message; 2] {
+        let prompt = format!("Evidence:\n{evidence}\n\nQuestion:\n{}", self.question);
+        [
+            Message {
+                role: "system".to_string(),
+                content: Some(Value::String(SYSTEM_FRAMING.to_string())),
+                ..Message::default()
+            },
+            Message {
+                role: "user".to_string(),
+                content: Some(Value::String(prompt)),
+                ..Message::default()
+            },
+        ]
+    }
 }
 
 /// Computes stable `(probability, logprob)` pairs via `f64` log-sum-exp.

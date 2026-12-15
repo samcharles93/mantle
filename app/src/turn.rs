@@ -188,6 +188,9 @@ pub(crate) trait Turns {
     /// Prefills `tokens` (reusing any matching KV prefix) and returns the final
     /// position's raw logits plus the count of newly prefilled tokens.
     fn prefill_logits(&mut self, tokens: &[i32]) -> Result<(Vec<f32>, usize), String>;
+    fn advance(&mut self, _token: i32) -> Result<Vec<f32>, String> {
+        Err("session does not support externally sampled tokens".into())
+    }
     /// Drops the KV cache, after an error or when the conversation changes.
     fn reset(&mut self);
     fn context_limit(&self) -> usize;
@@ -309,6 +312,10 @@ impl<M: Backend> Turns for Live<M> {
             ));
         }
         self.session.prefill_logits(tokens)
+    }
+
+    fn advance(&mut self, token: i32) -> Result<Vec<f32>, String> {
+        self.session.advance(token)
     }
 
     fn reset(&mut self) {

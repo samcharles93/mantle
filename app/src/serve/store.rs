@@ -2,8 +2,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mantle_app::template::Message;
@@ -18,13 +18,13 @@ pub(crate) struct ResponseRecord {
     pub created_at: i64,
     #[allow(dead_code)]
     pub model: String,
-    pub messages: Vec<Message>,
+    pub messages: Vec<Arc<Message>>,
     pub response: serde_json::Value,
 }
 
 #[derive(Default)]
 struct Inner {
-    entries: HashMap<String, ResponseRecord>,
+    entries: HashMap<String, Arc<ResponseRecord>>,
     order: VecDeque<String>,
 }
 
@@ -71,7 +71,6 @@ impl ResponseStore {
         self.next_prefixed_id("resp_")
     }
 
-    #[cfg(test)]
     pub(crate) fn capacity(&self) -> usize {
         self.capacity
     }
@@ -103,11 +102,10 @@ impl ResponseStore {
             }
         }
         guard.order.push_back(id.clone());
-        guard.entries.insert(id, record);
+        guard.entries.insert(id, Arc::new(record));
     }
 
-    /// Returns a cloned record by ID if present.
-    pub(crate) fn get(&self, id: &str) -> Option<ResponseRecord> {
+    pub(crate) fn get(&self, id: &str) -> Option<Arc<ResponseRecord>> {
         let guard = self.inner.read().ok()?;
         guard.entries.get(id).cloned()
     }

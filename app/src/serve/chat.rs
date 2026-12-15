@@ -214,6 +214,7 @@ pub(crate) async fn create_chat_completion(
         .is_some_and(|opts| opts.include_usage);
 
     let job = GenerateJob {
+        final_only: !req.stream,
         model: normalize_optional_model(req.model),
         messages,
         tools,
@@ -262,18 +263,20 @@ pub(crate) async fn create_chat_completion(
 
     let outcome = collect_outcome(&mut stream).await?;
     let finish_reason = finish_reason_for(&outcome);
+    let usage = chat_usage(&outcome);
+    let mantle = MantleRunMeta::from(&outcome);
     let wire_tool_calls = format_wire_tool_calls(&outcome.tool_calls);
     let content = if outcome.text.is_empty() && !wire_tool_calls.is_empty() {
         None
     } else {
-        Some(outcome.text.clone())
+        Some(outcome.text)
     };
-    let reasoning_content = (!outcome.reasoning.is_empty()).then(|| outcome.reasoning.clone());
+    let reasoning_content = (!outcome.reasoning.is_empty()).then_some(outcome.reasoning);
     let response = ChatCompletionResponse {
         id,
         object: "chat.completion",
         created,
-        model: outcome.model.clone(),
+        model: outcome.model,
         choices: vec![WireChoice {
             index: 0,
             message: WireAssistantMessage {
@@ -284,8 +287,8 @@ pub(crate) async fn create_chat_completion(
             },
             finish_reason,
         }],
-        usage: chat_usage(&outcome),
-        mantle: MantleRunMeta::from(&outcome),
+        usage,
+        mantle,
     };
     Ok(Json(response).into_response())
 }

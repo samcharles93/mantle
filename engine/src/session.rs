@@ -64,6 +64,10 @@ impl<M: Model, C: Encoder + Decoder> Session<M, C> {
         self.generator.prefill_logits(tokens)
     }
 
+    pub fn advance(&mut self, token: i32) -> Result<Vec<f32>, String> {
+        self.generator.advance(token)
+    }
+
     pub fn encode_prompt(&self, prompt: &str) -> Result<Vec<i32>, String> {
         self.generator.decoder().encode(prompt)
     }

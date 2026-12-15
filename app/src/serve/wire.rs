@@ -450,9 +450,12 @@ pub(crate) fn make_tool_call(id: String, name: String, arguments: Option<Value>)
 }
 
 /// Looks up the function name for a `tool_call_id` by scanning prior messages.
-pub(crate) fn resolve_tool_name(messages: &[Message], call_id: &str) -> String {
+pub(crate) fn resolve_tool_name(
+    messages: &[impl std::borrow::Borrow<Message>],
+    call_id: &str,
+) -> String {
     for message in messages.iter().rev() {
-        for call in &message.tool_calls {
+        for call in &message.borrow().tool_calls {
             if call.id == call_id {
                 return call.function.name.clone();
             }
@@ -509,7 +512,10 @@ pub(crate) async fn collect_outcome(stream: &mut EventStream) -> Result<Generate
 }
 
 /// Replaces or prepends the leading `system` message with `instructions`.
-pub(crate) fn apply_instructions(messages: &mut Vec<Message>, instructions: Option<&str>) {
+pub(crate) fn apply_instructions(
+    messages: &mut Vec<std::sync::Arc<Message>>,
+    instructions: Option<&str>,
+) {
     let Some(inst) = instructions.map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
@@ -522,8 +528,8 @@ pub(crate) fn apply_instructions(messages: &mut Vec<Message>, instructions: Opti
         .first()
         .is_some_and(|m| m.role == "system" || m.role == "developer")
     {
-        messages[0] = sys;
+        messages[0] = sys.into();
     } else {
-        messages.insert(0, sys);
+        messages.insert(0, sys.into());
     }
 }

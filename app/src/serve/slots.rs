@@ -9,6 +9,7 @@
 //! - Decide Slot (optional): loads one pinned model at startup before any Main
 //!   Slot preload and never evicts it.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -19,23 +20,26 @@ use std::task::{Context, Poll};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use arrayvec::ArrayVec;
 use futures_core::Stream;
 use mantle_app::template::{Message, ToolCall, Value};
 use mantle_app::tools::parse::{ToolStreamFilter, parse_tool_calls};
 use mantle_decoding::reasoning::{DeltaKind, Splitter, ThinkTags};
 use mantle_decoding::sampler::Sampler;
 use mantle_engine::batch_decode::{ContinuousBatcher, SequenceState};
-use mantle_engine::generate::Decoder as GenDecoder;
+use mantle_engine::generate::TokenStream;
 use mantle_engine::multimodal::MediaInput;
 use serde::Serialize;
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
-use crate::style::{flush_framing, push_framing, strip_framing_tokens};
+use crate::style::{filter_framing, flush_framing, push_framing, strip_framing_tokens};
 use crate::turn::{self, BatchDriver, Loaded, ServeLoadOpts, Stop, prompt_starts_inside_thinking};
 use crate::{SamplerOverrides, build_sampler_config, render_messages_prompt};
 
 use super::error::ApiError;
 use super::models::{ModelCatalog, ResolvedModel};
+
+const MAX_BATCH: usize = 16;
 
 /// RAII cancellation guard: dropping the stream flips the shared flag so
 /// `Generator::run_cancellable` exits at the next token boundary.
@@ -89,6 +93,7 @@ impl Stream for EventStream {
 /// endpoints.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct GenerateJob {
+    pub final_only: bool,
     pub model: Option<String>,
     pub messages: Vec<Message>,
     pub tools: Vec<Value>,
@@ -130,7 +135,7 @@ pub(crate) struct GenerateOutcome {
 /// One scored question inside a [`DecideJob`].
 #[derive(Clone, Debug)]
 pub(crate) struct DecideItem {
-    pub messages: Vec<Message>,
+    pub question: String,
     /// Candidate token groups tried in order; the first group whose entries
     /// all encode to a single vocabulary token is scored.
     pub candidate_groups: Vec<Vec<String>>,
@@ -140,6 +145,7 @@ pub(crate) struct DecideItem {
 #[derive(Clone, Debug)]
 pub(crate) struct DecideJob {
     pub model: Option<String>,
+    pub evidence: String,
     pub items: Vec<DecideItem>,
 }
 
@@ -193,13 +199,37 @@ pub(crate) struct BatchGenerateRequest {
     pub tx: tokio_mpsc::Sender<StreamEvent>,
 }
 
+struct BatchOutput {
+    tx: tokio_mpsc::Sender<StreamEvent>,
+    pending: VecDeque<StreamEvent>,
+}
+
+impl BatchOutput {
+    fn drain(&mut self) -> bool {
+        while let Some(event) = self.pending.pop_front() {
+            match self.tx.try_send(event) {
+                Ok(()) => {}
+                Err(tokio_mpsc::error::TrySendError::Full(event)) => {
+                    self.pending.push_front(event);
+                    return false;
+                }
+                Err(tokio_mpsc::error::TrySendError::Closed(_)) => {
+                    self.pending.clear();
+                    break;
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Backend session owned by a worker thread (`!Send` allowed).
 pub(crate) trait SlotSession {
     fn model_id(&self) -> &str;
     fn backend_name(&self) -> &'static str;
     fn context_limit(&self) -> usize;
-    fn supports_continuous_batch(&self) -> bool {
-        false
+    fn batch_capacity(&mut self) -> usize {
+        0
     }
     fn execute_generate(
         &mut self,
@@ -210,6 +240,7 @@ pub(crate) trait SlotSession {
     fn execute_generate_batch(
         &mut self,
         initial: Vec<BatchGenerateRequest>,
+        _max_batch: usize,
         _admit: &mut dyn FnMut(usize) -> Option<BatchGenerateRequest>,
     ) {
         for req in initial {
@@ -219,7 +250,7 @@ pub(crate) trait SlotSession {
             let cancel = &req.cancel;
             let tx = &req.tx;
             let mut emit = |event: StreamEvent| {
-                if tx.blocking_send(event).is_err() {
+                if !req.job.final_only && tx.blocking_send(event).is_err() {
                     cancel.store(true, Ordering::Relaxed);
                 }
             };
@@ -270,6 +301,235 @@ struct LoadedSession {
     loaded: Loaded,
 }
 
+fn render_job(loaded: &Loaded, job: &GenerateJob) -> Result<crate::RenderedPrompt, ApiError> {
+    let fallback = job
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role.eq_ignore_ascii_case("user"))
+        .and_then(|m| m.text())
+        .unwrap_or("");
+    render_messages_prompt(
+        &job.messages,
+        &job.tools,
+        fallback,
+        &loaded.tokenizer,
+        &loaded.tok_cfg,
+        &loaded.hf_cfg,
+        &loaded.arch,
+        None,
+        job.reasoning_effort.as_deref(),
+        job.disable_thinking,
+    )
+    .map_err(|err| ApiError::internal(format!("render prompt: {err}")))
+}
+
+struct StreamAcc {
+    splitter: Splitter,
+    tool_filter: Option<ToolStreamFilter>,
+    stop_matcher: StopMatcher,
+    framing: Vec<String>,
+    reasoning_framing_pending: String,
+    content_framing_pending: String,
+    raw_answer: String,
+    emitted_text: String,
+    reasoning: String,
+    reasoning_tokens: usize,
+    hit_stop_sequence: bool,
+    answered: bool,
+    final_only: bool,
+}
+
+impl StreamAcc {
+    fn new(job: &GenerateJob, rendered: &mut crate::RenderedPrompt, loaded: &Loaded) -> Self {
+        let tags = match (
+            &rendered.display.thinking_open,
+            &rendered.display.thinking_close,
+        ) {
+            (Some(open), Some(close)) => ThinkTags::new(open, close),
+            _ => ThinkTags::for_arch(&loaded.arch),
+        };
+        let thinking = prompt_starts_inside_thinking(&rendered.text, &tags);
+        let mut splitter = Splitter::with_tags(tags);
+        if thinking {
+            splitter.start_inside_thinking();
+        }
+        if job.reasoning_budget >= 0 {
+            splitter.set_reasoning_budget(job.reasoning_budget);
+        }
+        let has_tools = !job.tools.is_empty();
+        Self {
+            splitter,
+            tool_filter: has_tools.then(ToolStreamFilter::new),
+            stop_matcher: StopMatcher::new(&job.stop),
+            framing: std::mem::take(&mut rendered.display.framing),
+            reasoning_framing_pending: String::new(),
+            content_framing_pending: String::new(),
+            raw_answer: String::new(),
+            emitted_text: String::new(),
+            reasoning: String::new(),
+            reasoning_tokens: 0,
+            hit_stop_sequence: false,
+            answered: false,
+            final_only: job.final_only,
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &str, cancel: &AtomicBool, emit: &mut dyn FnMut(StreamEvent)) {
+        for delta in self.splitter.push(chunk) {
+            self.handle_delta(delta.kind, &delta.text, cancel, emit);
+        }
+    }
+
+    fn handle_delta(
+        &mut self,
+        kind: DeltaKind,
+        text: &str,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(StreamEvent),
+    ) {
+        if self.hit_stop_sequence || text.is_empty() {
+            return;
+        }
+        match kind {
+            DeltaKind::Reasoning => {
+                self.reasoning_tokens += 1;
+                let cleaned =
+                    push_framing(&self.framing, &mut self.reasoning_framing_pending, text);
+                if !cleaned.is_empty() {
+                    self.reasoning.push_str(&cleaned);
+                    if !self.final_only {
+                        emit(StreamEvent::ReasoningDelta(cleaned));
+                    }
+                }
+            }
+            DeltaKind::Content => {
+                let filtered = match self.tool_filter.as_mut() {
+                    Some(filter) => {
+                        self.raw_answer.push_str(text);
+                        Cow::Owned(filter.push(text))
+                    }
+                    None => Cow::Borrowed(text),
+                };
+                let cleaned =
+                    filter_framing(&self.framing, &mut self.content_framing_pending, &filtered);
+                let (ready, matched) = self.stop_matcher.push(&cleaned);
+                self.emit_prose(&ready, emit);
+                if matched {
+                    self.hit_stop_sequence = true;
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    fn emit_prose(&mut self, text: &str, emit: &mut dyn FnMut(StreamEvent)) {
+        let slice = if self.answered {
+            text
+        } else {
+            text.trim_start_matches(['\n', '\r'])
+        };
+        if !slice.is_empty() {
+            self.answered = true;
+            self.emitted_text.push_str(slice);
+            if !self.final_only {
+                emit(StreamEvent::TextDelta(slice.to_string()));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        mut self,
+        model_id: &str,
+        backend: &str,
+        prompt_len: usize,
+        prefilled: usize,
+        generated: usize,
+        prompt_dur: Duration,
+        gen_dur: Duration,
+        stop_reason: &'static str,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(StreamEvent),
+    ) -> GenerateOutcome {
+        for delta in self.splitter.flush() {
+            self.handle_delta(delta.kind, &delta.text, cancel, emit);
+        }
+        let reasoning_tail = flush_framing(&self.framing, &mut self.reasoning_framing_pending);
+        if !reasoning_tail.is_empty() {
+            self.reasoning.push_str(&reasoning_tail);
+            if !self.final_only {
+                emit(StreamEvent::ReasoningDelta(reasoning_tail));
+            }
+        }
+        if let Some(filter) = self.tool_filter.as_mut() {
+            let tail = filter.flush();
+            let cleaned = push_framing(&self.framing, &mut self.content_framing_pending, &tail);
+            if !self.hit_stop_sequence {
+                let (ready, matched) = self.stop_matcher.push(&cleaned);
+                self.emit_prose(&ready, emit);
+                if matched {
+                    self.hit_stop_sequence = true;
+                }
+            }
+        }
+        let framing_tail = flush_framing(&self.framing, &mut self.content_framing_pending);
+        if !self.hit_stop_sequence {
+            let (ready, matched) = self.stop_matcher.push(&framing_tail);
+            self.emit_prose(&ready, emit);
+            if matched {
+                self.hit_stop_sequence = true;
+            } else {
+                let final_tail = self.stop_matcher.flush();
+                self.emit_prose(&final_tail, emit);
+            }
+        }
+        let mut tool_calls = Vec::new();
+        if self.tool_filter.is_some() {
+            let mut next_call_id = 1usize;
+            let unframed_raw = strip_framing_tokens(&self.framing, &self.raw_answer);
+            let parsed = parse_tool_calls(&unframed_raw, &mut next_call_id);
+            if !parsed.calls.is_empty() {
+                if let Some(filter) = self.tool_filter.as_mut() {
+                    filter.clear_suppressed();
+                }
+                tool_calls = parsed.calls;
+                if !self.final_only {
+                    emit(StreamEvent::ToolCalls(tool_calls.clone()));
+                }
+                self.emitted_text = parsed.text;
+            } else if let Some(filter) = self.tool_filter.as_mut() {
+                let suppressed = filter.take_suppressed();
+                if !suppressed.is_empty() && !self.hit_stop_sequence {
+                    let cleaned = strip_framing_tokens(&self.framing, &suppressed);
+                    self.emit_prose(&cleaned, emit);
+                }
+            }
+        }
+        let final_reason = if !tool_calls.is_empty() {
+            "tool_calls"
+        } else if self.hit_stop_sequence {
+            "stop"
+        } else {
+            stop_reason
+        };
+        GenerateOutcome {
+            model: model_id.to_string(),
+            backend: backend.to_string(),
+            text: self.emitted_text,
+            reasoning: self.reasoning,
+            tool_calls,
+            stop_reason: final_reason,
+            input_tokens: prompt_len,
+            cached_tokens: prompt_len.saturating_sub(prefilled),
+            output_tokens: generated,
+            reasoning_tokens: self.reasoning_tokens,
+            prompt_tps: rate(prefilled, prompt_dur.as_secs_f64()),
+            gen_tps: rate(generated, gen_dur.as_secs_f64()),
+        }
+    }
+}
+
 impl SlotSession for LoadedSession {
     fn model_id(&self) -> &str {
         &self.model_id
@@ -283,10 +543,15 @@ impl SlotSession for LoadedSession {
         self.loaded.turns.context_limit()
     }
 
-    fn supports_continuous_batch(&self) -> bool {
-        !self.loaded.arch.eq_ignore_ascii_case("inkling2_loop")
-            && (self.loaded.backend == "cpu"
-                || (cfg!(feature = "cuda") && self.loaded.backend == "cuda"))
+    fn batch_capacity(&mut self) -> usize {
+        match self.loaded.turns.batch_driver_mut() {
+            Some(BatchDriver::Cpu(m)) if ContinuousBatcher::supports(m) => {
+                m.max_batch().min(MAX_BATCH)
+            }
+            #[cfg(feature = "cuda")]
+            Some(BatchDriver::Cuda(dev)) if dev.supports_continuous_batch() => MAX_BATCH,
+            _ => 0,
+        }
     }
 
     fn execute_generate(
@@ -295,27 +560,7 @@ impl SlotSession for LoadedSession {
         cancel: &AtomicBool,
         emit: &mut dyn FnMut(StreamEvent),
     ) -> Result<GenerateOutcome, ApiError> {
-        let fallback = job
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.role.eq_ignore_ascii_case("user"))
-            .and_then(|m| m.text())
-            .unwrap_or("");
-        let rendered = render_messages_prompt(
-            &job.messages,
-            &job.tools,
-            fallback,
-            &self.loaded.tokenizer,
-            &self.loaded.tok_cfg,
-            &self.loaded.hf_cfg,
-            &self.loaded.arch,
-            None,
-            job.reasoning_effort.as_deref(),
-            job.disable_thinking,
-        )
-        .map_err(|err| ApiError::internal(format!("render prompt: {err}")))?;
-
+        let mut rendered = render_job(&self.loaded, job)?;
         let default_seed = crate::random_seed();
         let sampler = Sampler::new(build_sampler_config(
             job.sampling,
@@ -324,372 +569,58 @@ impl SlotSession for LoadedSession {
         ));
         self.loaded.turns.set_sampler(sampler);
 
-        let tags = match (
-            &rendered.display.thinking_open,
-            &rendered.display.thinking_close,
-        ) {
-            (Some(open), Some(close)) => ThinkTags::new(open.clone(), close.clone()),
-            _ => ThinkTags::for_arch(&self.loaded.arch),
-        };
-        let mut splitter = Splitter::with_tags(tags.clone());
-        if prompt_starts_inside_thinking(&rendered.text, &tags) {
-            splitter.start_inside_thinking();
-        }
-        if job.reasoning_budget >= 0 {
-            splitter.set_reasoning_budget(job.reasoning_budget);
-        }
-
-        let framing = rendered.display.framing;
-        let has_tools = !job.tools.is_empty();
-        let mut tool_filter = has_tools.then(ToolStreamFilter::new);
-        let mut stop_matcher = StopMatcher::new(&job.stop);
-        let mut content_framing_pending = String::new();
-        let mut reasoning_framing_pending = String::new();
-        let mut raw_answer = String::new();
-        let mut emitted_text = String::new();
-        let mut reasoning = String::new();
-        let mut reasoning_tokens = 0usize;
-        let mut hit_stop_sequence = false;
-        let mut answered = false;
-
-        let steps = job.max_output_tokens.map(|n| n as i64).unwrap_or(-1);
-        let media = MediaInput::default();
-
-        let ran = {
-            let mut handle_delta = |kind: DeltaKind, text: &str| {
-                if hit_stop_sequence || text.is_empty() {
-                    return;
-                }
-                match kind {
-                    DeltaKind::Reasoning => {
-                        reasoning_tokens += 1;
-                        let cleaned = push_framing(&framing, &mut reasoning_framing_pending, text);
-                        if !cleaned.is_empty() {
-                            reasoning.push_str(&cleaned);
-                            emit(StreamEvent::ReasoningDelta(cleaned));
-                        }
-                    }
-                    DeltaKind::Content => {
-                        raw_answer.push_str(text);
-                        let filtered = match tool_filter.as_mut() {
-                            Some(filter) => filter.push(text),
-                            None => text.to_string(),
-                        };
-                        let cleaned =
-                            push_framing(&framing, &mut content_framing_pending, &filtered);
-                        let (ready, matched) = stop_matcher.push(&cleaned);
-                        emit_prose(&ready, &mut answered, &mut emitted_text, emit);
-                        if matched {
-                            hit_stop_sequence = true;
-                            cancel.store(true, Ordering::Relaxed);
-                        }
-                    }
-                }
-            };
-
-            let mut on_chunk = |chunk: &str| {
-                for delta in splitter.push(chunk) {
-                    handle_delta(delta.kind, &delta.text);
-                }
-            };
-
-            let ran = self
-                .loaded
-                .turns
-                .turn(&rendered.text, &media, steps, cancel, &mut on_chunk);
-
-            for delta in splitter.flush() {
-                handle_delta(delta.kind, &delta.text);
-            }
-            ran.map_err(ApiError::from_engine_error)?
-        };
-
-        let reasoning_tail = flush_framing(&framing, &mut reasoning_framing_pending);
-        if !reasoning_tail.is_empty() {
-            reasoning.push_str(&reasoning_tail);
-            emit(StreamEvent::ReasoningDelta(reasoning_tail));
-        }
-
-        if let Some(filter) = tool_filter.as_mut() {
-            let tail = filter.flush();
-            let cleaned = push_framing(&framing, &mut content_framing_pending, &tail);
-            if !hit_stop_sequence {
-                let (ready, matched) = stop_matcher.push(&cleaned);
-                emit_prose(&ready, &mut answered, &mut emitted_text, emit);
-                if matched {
-                    hit_stop_sequence = true;
-                }
-            }
-        }
-        let framing_tail = flush_framing(&framing, &mut content_framing_pending);
-        if !hit_stop_sequence {
-            let (ready, matched) = stop_matcher.push(&framing_tail);
-            emit_prose(&ready, &mut answered, &mut emitted_text, emit);
-            if matched {
-                hit_stop_sequence = true;
-            } else {
-                let final_tail = stop_matcher.flush();
-                emit_prose(&final_tail, &mut answered, &mut emitted_text, emit);
-            }
-        }
-
-        let mut tool_calls = Vec::new();
-        if has_tools {
-            let mut next_call_id = 1usize;
-            let unframed_raw = strip_framing_tokens(&framing, &raw_answer);
-            let parsed = parse_tool_calls(&unframed_raw, &mut next_call_id);
-            if !parsed.calls.is_empty() {
-                if let Some(filter) = tool_filter.as_mut() {
-                    filter.clear_suppressed();
-                }
-                tool_calls = parsed.calls;
-                emit(StreamEvent::ToolCalls(tool_calls.clone()));
-                emitted_text = parsed.text;
-            } else if let Some(filter) = tool_filter.as_mut() {
-                let suppressed = filter.take_suppressed();
-                if !suppressed.is_empty() && !hit_stop_sequence {
-                    let cleaned = strip_framing_tokens(&framing, &suppressed);
-                    emit_prose(&cleaned, &mut answered, &mut emitted_text, emit);
-                }
-            }
-        }
-
+        let mut acc = StreamAcc::new(job, &mut rendered, &self.loaded);
+        let steps = job
+            .max_output_tokens
+            .map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
+        let ran = self
+            .loaded
+            .turns
+            .turn(
+                &rendered.text,
+                &MediaInput::default(),
+                steps,
+                cancel,
+                &mut |chunk| acc.push_chunk(chunk, cancel, emit),
+            )
+            .inspect_err(|_| self.loaded.turns.reset())
+            .map_err(ApiError::from_engine_error)?;
         let stats = ran.result.stats;
-        let cached_tokens = ran.prompt_len.saturating_sub(stats.prompt_tokens);
-        let stop_reason = if !tool_calls.is_empty() {
-            "tool_calls"
-        } else if hit_stop_sequence {
-            "stop"
-        } else {
-            Stop::of(&stats, ran.steps, ran.capped).label()
-        };
-        let prompt_secs = stats.prompt_duration.as_secs_f64();
-        let gen_secs = stats.generation_duration.as_secs_f64();
-
-        Ok(GenerateOutcome {
-            model: self.model_id.clone(),
-            backend: self.loaded.backend.to_string(),
-            text: emitted_text,
-            reasoning,
-            tool_calls,
-            stop_reason,
-            input_tokens: ran.prompt_len,
-            cached_tokens,
-            output_tokens: stats.tokens_generated,
-            reasoning_tokens,
-            prompt_tps: rate(stats.prompt_tokens, prompt_secs),
-            gen_tps: rate(stats.tokens_generated, gen_secs),
-        })
+        if stats.cancelled {
+            self.loaded.turns.reset();
+        }
+        let reason = Stop::of(&stats, ran.steps, ran.capped).label();
+        Ok(acc.finish(
+            &self.model_id,
+            self.loaded.backend,
+            ran.prompt_len,
+            stats.prompt_tokens,
+            stats.tokens_generated,
+            stats.prompt_duration,
+            stats.generation_duration,
+            reason,
+            cancel,
+            emit,
+        ))
     }
 
     fn execute_generate_batch(
         &mut self,
         initial: Vec<BatchGenerateRequest>,
+        max_batch: usize,
         admit: &mut dyn FnMut(usize) -> Option<BatchGenerateRequest>,
     ) {
-        let can_batch = match self.loaded.turns.batch_driver_mut() {
-            Some(BatchDriver::Cpu(dense)) => ContinuousBatcher::supports(dense),
-            #[cfg(feature = "cuda")]
-            Some(BatchDriver::Cuda(dev)) => dev.supports_continuous_batch(),
-            None => false,
-        };
-        if !can_batch {
-            for req in initial {
-                if req.cancel.load(Ordering::Relaxed) {
-                    continue;
-                }
-                let cancel = &req.cancel;
-                let tx = &req.tx;
-                let mut emit = |event: StreamEvent| {
-                    if tx.blocking_send(event).is_err() {
-                        cancel.store(true, Ordering::Relaxed);
-                    }
-                };
-                match self.execute_generate(&req.job, cancel, &mut emit) {
-                    Ok(outcome) => {
-                        let _ = tx.blocking_send(StreamEvent::Done(outcome));
-                    }
-                    Err(err) => {
-                        let _ = tx.blocking_send(StreamEvent::Error(err));
-                    }
-                }
-            }
-            return;
-        }
-
         enum BatchSeq {
-            Cpu(SequenceState),
+            Session,
+            Cpu(Box<SequenceState>),
             #[cfg(feature = "cuda")]
-            Cuda(mantle_cuda::DeviceSequenceState),
-        }
-
-        struct StreamAcc {
-            splitter: Splitter,
-            tool_filter: Option<ToolStreamFilter>,
-            stop_matcher: StopMatcher,
-            framing: Vec<String>,
-            reasoning_framing_pending: String,
-            content_framing_pending: String,
-            raw_answer: String,
-            emitted_text: String,
-            reasoning: String,
-            reasoning_tokens: usize,
-            hit_stop_sequence: bool,
-            answered: bool,
-            has_tools: bool,
-        }
-
-        impl StreamAcc {
-            fn push_chunk(
-                &mut self,
-                chunk: &str,
-                cancel: &AtomicBool,
-                emit: &mut dyn FnMut(StreamEvent),
-            ) {
-                let deltas: Vec<_> = self.splitter.push(chunk).into_iter().collect();
-                for delta in deltas {
-                    self.handle_delta(delta.kind, &delta.text, cancel, emit);
-                }
-            }
-
-            fn handle_delta(
-                &mut self,
-                kind: DeltaKind,
-                text: &str,
-                cancel: &AtomicBool,
-                emit: &mut dyn FnMut(StreamEvent),
-            ) {
-                if self.hit_stop_sequence || text.is_empty() {
-                    return;
-                }
-                match kind {
-                    DeltaKind::Reasoning => {
-                        self.reasoning_tokens += 1;
-                        let cleaned =
-                            push_framing(&self.framing, &mut self.reasoning_framing_pending, text);
-                        if !cleaned.is_empty() {
-                            self.reasoning.push_str(&cleaned);
-                            emit(StreamEvent::ReasoningDelta(cleaned));
-                        }
-                    }
-                    DeltaKind::Content => {
-                        self.raw_answer.push_str(text);
-                        let filtered = match self.tool_filter.as_mut() {
-                            Some(filter) => filter.push(text),
-                            None => text.to_string(),
-                        };
-                        let cleaned = push_framing(
-                            &self.framing,
-                            &mut self.content_framing_pending,
-                            &filtered,
-                        );
-                        let (ready, matched) = self.stop_matcher.push(&cleaned);
-                        emit_prose(&ready, &mut self.answered, &mut self.emitted_text, emit);
-                        if matched {
-                            self.hit_stop_sequence = true;
-                            cancel.store(true, Ordering::Relaxed);
-                        }
-                    }
-                }
-            }
-
-            #[allow(clippy::too_many_arguments)]
-            fn finish(
-                mut self,
-                model_id: &str,
-                backend: &str,
-                prompt_len: usize,
-                generated: usize,
-                prompt_dur: Duration,
-                gen_dur: Duration,
-                stop_reason: &'static str,
-                cancel: &AtomicBool,
-                emit: &mut dyn FnMut(StreamEvent),
-            ) -> GenerateOutcome {
-                let flushed: Vec<_> = self.splitter.flush().into_iter().collect();
-                for delta in flushed {
-                    self.handle_delta(delta.kind, &delta.text, cancel, emit);
-                }
-                let reasoning_tail =
-                    flush_framing(&self.framing, &mut self.reasoning_framing_pending);
-                if !reasoning_tail.is_empty() {
-                    self.reasoning.push_str(&reasoning_tail);
-                    emit(StreamEvent::ReasoningDelta(reasoning_tail));
-                }
-                if let Some(filter) = self.tool_filter.as_mut() {
-                    let tail = filter.flush();
-                    let cleaned =
-                        push_framing(&self.framing, &mut self.content_framing_pending, &tail);
-                    if !self.hit_stop_sequence {
-                        let (ready, matched) = self.stop_matcher.push(&cleaned);
-                        emit_prose(&ready, &mut self.answered, &mut self.emitted_text, emit);
-                        if matched {
-                            self.hit_stop_sequence = true;
-                        }
-                    }
-                }
-                let framing_tail = flush_framing(&self.framing, &mut self.content_framing_pending);
-                if !self.hit_stop_sequence {
-                    let (ready, matched) = self.stop_matcher.push(&framing_tail);
-                    emit_prose(&ready, &mut self.answered, &mut self.emitted_text, emit);
-                    if matched {
-                        self.hit_stop_sequence = true;
-                    } else {
-                        let final_tail = self.stop_matcher.flush();
-                        emit_prose(
-                            &final_tail,
-                            &mut self.answered,
-                            &mut self.emitted_text,
-                            emit,
-                        );
-                    }
-                }
-                let mut tool_calls = Vec::new();
-                if self.has_tools {
-                    let mut next_call_id = 1usize;
-                    let unframed_raw = strip_framing_tokens(&self.framing, &self.raw_answer);
-                    let parsed = parse_tool_calls(&unframed_raw, &mut next_call_id);
-                    if !parsed.calls.is_empty() {
-                        if let Some(filter) = self.tool_filter.as_mut() {
-                            filter.clear_suppressed();
-                        }
-                        tool_calls = parsed.calls;
-                        emit(StreamEvent::ToolCalls(tool_calls.clone()));
-                        self.emitted_text = parsed.text;
-                    } else if let Some(filter) = self.tool_filter.as_mut() {
-                        let suppressed = filter.take_suppressed();
-                        if !suppressed.is_empty() && !self.hit_stop_sequence {
-                            let cleaned = strip_framing_tokens(&self.framing, &suppressed);
-                            emit_prose(&cleaned, &mut self.answered, &mut self.emitted_text, emit);
-                        }
-                    }
-                }
-                let final_reason = if !tool_calls.is_empty() {
-                    "tool_calls"
-                } else if self.hit_stop_sequence {
-                    "stop"
-                } else {
-                    stop_reason
-                };
-                GenerateOutcome {
-                    model: model_id.to_string(),
-                    backend: backend.to_string(),
-                    text: self.emitted_text,
-                    reasoning: self.reasoning,
-                    tool_calls,
-                    stop_reason: final_reason,
-                    input_tokens: prompt_len,
-                    cached_tokens: 0,
-                    output_tokens: generated,
-                    reasoning_tokens: self.reasoning_tokens,
-                    prompt_tps: rate(prompt_len, prompt_dur.as_secs_f64()),
-                    gen_tps: rate(generated, gen_dur.as_secs_f64()),
-                }
-            }
+            Cuda(Box<mantle_cuda::DeviceSequenceState>),
         }
 
         struct ActiveSeq {
-            req: BatchGenerateRequest,
+            output: BatchOutput,
+            cancel: Arc<AtomicBool>,
+            text: TokenStream,
             seq: BatchSeq,
             sampler: Sampler,
             context: Vec<i32>,
@@ -697,6 +628,7 @@ impl SlotSession for LoadedSession {
             limit: usize,
             capped: bool,
             prompt_len: usize,
+            prefilled: usize,
             prompt_dur: Duration,
             gen_start: Instant,
             generated: usize,
@@ -705,40 +637,18 @@ impl SlotSession for LoadedSession {
 
         let stop_ids = self.loaded.stop_tokens.clone();
         let codec = crate::TokenizerDecoder(Arc::clone(&self.loaded.tokenizer));
-        let max_batch = match self.loaded.turns.batch_driver_mut() {
-            Some(BatchDriver::Cpu(m)) => m.max_batch().min(16),
-            #[cfg(feature = "cuda")]
-            Some(BatchDriver::Cuda(_)) => 16,
-            None => 1,
-        };
+        let mut isolated = initial.len() != 1 || self.loaded.backend != "cpu";
+        if isolated && self.loaded.backend == "cpu" {
+            self.loaded.turns.reset();
+        }
 
         let admit_one = |loaded: &mut Loaded,
-                         req: BatchGenerateRequest|
+                         req: BatchGenerateRequest,
+                         isolated: bool|
          -> Result<ActiveSeq, (tokio_mpsc::Sender<StreamEvent>, ApiError)> {
-            let fallback = req
-                .job
-                .messages
-                .iter()
-                .rev()
-                .find(|m| m.role.eq_ignore_ascii_case("user"))
-                .and_then(|m| m.text())
-                .unwrap_or("");
-            let rendered = match render_messages_prompt(
-                &req.job.messages,
-                &req.job.tools,
-                fallback,
-                &loaded.tokenizer,
-                &loaded.tok_cfg,
-                &loaded.hf_cfg,
-                &loaded.arch,
-                None,
-                req.job.reasoning_effort.as_deref(),
-                req.job.disable_thinking,
-            ) {
+            let mut rendered = match render_job(loaded, &req.job) {
                 Ok(r) => r,
-                Err(err) => {
-                    return Err((req.tx, ApiError::internal(format!("render prompt: {err}"))));
-                }
+                Err(err) => return Err((req.tx, err)),
             };
             let ids: Vec<i32> = match loaded.tokenizer.encode(&rendered.text) {
                 Ok(v) => v.into_iter().map(|id| id as i32).collect(),
@@ -769,34 +679,44 @@ impl SlotSession for LoadedSession {
             };
 
             let prompt_start = Instant::now();
-            let (seq, mut logits) = match loaded.turns.batch_driver_mut() {
-                Some(BatchDriver::Cpu(dense)) => {
-                    let mut seq = SequenceState::new(dense);
-                    match ContinuousBatcher::prefill_on(dense, &mut seq, &ids) {
-                        Ok(l) => (BatchSeq::Cpu(seq), l),
-                        Err(err) => {
-                            return Err((req.tx, ApiError::from_engine_error(err.to_string())));
-                        }
+            let (seq, mut logits, prefilled) = if !isolated {
+                match loaded.turns.prefill_logits(&ids) {
+                    Ok((logits, n)) => (BatchSeq::Session, logits, n),
+                    Err(err) => {
+                        loaded.turns.reset();
+                        return Err((req.tx, ApiError::from_engine_error(err)));
                     }
                 }
-                #[cfg(feature = "cuda")]
-                Some(BatchDriver::Cuda(dev)) => {
-                    let mut seq = match mantle_cuda::DeviceSequenceState::new(dev) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            return Err((req.tx, ApiError::from_engine_error(err.to_string())));
-                        }
-                    };
-                    let u32_ids: Vec<u32> = ids.iter().map(|&t| t as u32).collect();
-                    match dev.prefill_sequence(&mut seq, &u32_ids) {
-                        Ok(l) => (BatchSeq::Cuda(seq), l),
-                        Err(err) => {
-                            return Err((req.tx, ApiError::from_engine_error(err.to_string())));
+            } else {
+                match loaded.turns.batch_driver_mut() {
+                    Some(BatchDriver::Cpu(dense)) => {
+                        let mut seq = SequenceState::new(dense);
+                        match ContinuousBatcher::prefill_on(dense, &mut seq, &ids) {
+                            Ok(l) => (BatchSeq::Cpu(Box::new(seq)), l, prompt_len),
+                            Err(err) => {
+                                return Err((req.tx, ApiError::from_engine_error(err.to_string())));
+                            }
                         }
                     }
-                }
-                None => {
-                    return Err((req.tx, ApiError::internal("batch driver unavailable")));
+                    #[cfg(feature = "cuda")]
+                    Some(BatchDriver::Cuda(dev)) => {
+                        let mut seq = match mantle_cuda::DeviceSequenceState::new(dev) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                return Err((req.tx, ApiError::from_engine_error(err.to_string())));
+                            }
+                        };
+                        let u32_ids: Vec<u32> = ids.iter().map(|&t| t as u32).collect();
+                        match dev.prefill_sequence(&mut seq, &u32_ids) {
+                            Ok(l) => (BatchSeq::Cuda(Box::new(seq)), l, prompt_len),
+                            Err(err) => {
+                                return Err((req.tx, ApiError::from_engine_error(err.to_string())));
+                            }
+                        }
+                    }
+                    None => {
+                        return Err((req.tx, ApiError::internal("batch driver unavailable")));
+                    }
                 }
             };
             let prompt_dur = prompt_start.elapsed();
@@ -809,38 +729,14 @@ impl SlotSession for LoadedSession {
             ));
             let next_tok = sampler.sample(&mut logits, &ids, &stop_ids) as i32;
 
-            let tags = match (
-                &rendered.display.thinking_open,
-                &rendered.display.thinking_close,
-            ) {
-                (Some(open), Some(close)) => ThinkTags::new(open.clone(), close.clone()),
-                _ => ThinkTags::for_arch(&loaded.arch),
-            };
-            let mut splitter = Splitter::with_tags(tags.clone());
-            if prompt_starts_inside_thinking(&rendered.text, &tags) {
-                splitter.start_inside_thinking();
-            }
-            if req.job.reasoning_budget >= 0 {
-                splitter.set_reasoning_budget(req.job.reasoning_budget);
-            }
-            let has_tools = !req.job.tools.is_empty();
-            let acc = StreamAcc {
-                splitter,
-                tool_filter: has_tools.then(ToolStreamFilter::new),
-                stop_matcher: StopMatcher::new(&req.job.stop),
-                framing: rendered.display.framing,
-                reasoning_framing_pending: String::new(),
-                content_framing_pending: String::new(),
-                raw_answer: String::new(),
-                emitted_text: String::new(),
-                reasoning: String::new(),
-                reasoning_tokens: 0,
-                hit_stop_sequence: false,
-                answered: false,
-                has_tools,
-            };
+            let acc = StreamAcc::new(&req.job, &mut rendered, loaded);
             Ok(ActiveSeq {
-                req,
+                output: BatchOutput {
+                    tx: req.tx,
+                    pending: VecDeque::new(),
+                },
+                cancel: req.cancel,
+                text: TokenStream::default(),
                 seq,
                 sampler,
                 context: ids,
@@ -848,6 +744,7 @@ impl SlotSession for LoadedSession {
                 limit,
                 capped,
                 prompt_len,
+                prefilled,
                 prompt_dur,
                 gen_start: Instant::now(),
                 generated: 0,
@@ -855,12 +752,12 @@ impl SlotSession for LoadedSession {
             })
         };
 
-        let mut active: Vec<ActiveSeq> = Vec::with_capacity(initial.len());
+        let mut active: Vec<ActiveSeq> = Vec::with_capacity(max_batch);
         for req in initial {
             if req.cancel.load(Ordering::Relaxed) {
                 continue;
             }
-            match admit_one(&mut self.loaded, req) {
+            match admit_one(&mut self.loaded, req, isolated) {
                 Ok(s) => active.push(s),
                 Err((tx, err)) => {
                     let _ = tx.blocking_send(StreamEvent::Error(err));
@@ -868,11 +765,49 @@ impl SlotSession for LoadedSession {
             }
         }
 
-        while !active.is_empty() {
+        let mut finishing = Vec::<BatchOutput>::new();
+        let mut step_toks = Vec::with_capacity(max_batch);
+        while !active.is_empty() || !finishing.is_empty() {
+            finishing.retain_mut(|output| !output.drain());
+            while active.len() + finishing.len() < max_batch {
+                let Some(req) = admit(max_batch - active.len() - finishing.len()) else {
+                    break;
+                };
+                if req.cancel.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if !isolated && !active.is_empty() {
+                    // Another request joined mid-generation. Transfer the live
+                    // sequence before prefill touches any shared scratch/state.
+                    let Some(BatchDriver::Cpu(dense)) = self.loaded.turns.batch_driver_mut() else {
+                        unreachable!("only a CPU session can join a running batch")
+                    };
+                    active[0].seq = BatchSeq::Cpu(Box::new(SequenceState::take_from(dense)));
+                    self.loaded.turns.reset();
+                    isolated = true;
+                }
+                match admit_one(&mut self.loaded, req, isolated) {
+                    Ok(s) => active.push(s),
+                    Err((tx, err)) => {
+                        let _ = tx.try_send(StreamEvent::Error(err));
+                    }
+                }
+            }
+
+            step_toks.clear();
             let mut idx = 0;
+            let mut ready = 0;
             while idx < active.len() {
-                let s = &active[idx];
-                let reason = if s.req.cancel.load(Ordering::Relaxed) {
+                let s = &mut active[idx];
+                if s.output.tx.is_closed() {
+                    active.swap_remove(idx);
+                    continue;
+                }
+                if !s.output.drain() || s.output.tx.capacity() == 0 {
+                    idx += 1;
+                    continue;
+                }
+                let reason = if s.cancel.load(Ordering::Relaxed) {
                     Some("cancelled")
                 } else if s.generated >= s.limit {
                     Some(if s.capped { "context" } else { "length" })
@@ -882,109 +817,121 @@ impl SlotSession for LoadedSession {
                     None
                 };
                 if let Some(reason) = reason {
-                    let s = active.swap_remove(idx);
-                    let tx = s.req.tx.clone();
-                    let mut emit = |event: StreamEvent| {
-                        let _ = tx.blocking_send(event);
-                    };
+                    let mut s = active.swap_remove(idx);
+                    let mut emit = |event| s.output.pending.push_back(event);
+                    s.text
+                        .finish(&mut |chunk| s.acc.push_chunk(chunk, &s.cancel, &mut emit));
                     let outcome = s.acc.finish(
                         &self.model_id,
                         self.loaded.backend,
                         s.prompt_len,
+                        s.prefilled,
                         s.generated,
                         s.prompt_dur,
                         s.gen_start.elapsed(),
                         reason,
-                        &s.req.cancel,
+                        &s.cancel,
                         &mut emit,
                     );
-                    let _ = tx.blocking_send(StreamEvent::Done(outcome));
-                } else {
-                    idx += 1;
-                }
-            }
-            if active.is_empty() {
-                break;
-            }
-
-            while active.len() < max_batch {
-                let Some(req) = admit(max_batch - active.len()) else {
-                    break;
-                };
-                if req.cancel.load(Ordering::Relaxed) {
+                    emit(StreamEvent::Done(outcome));
+                    if !s.output.drain() {
+                        finishing.push(s.output);
+                    }
                     continue;
                 }
-                match admit_one(&mut self.loaded, req) {
-                    Ok(s) => active.push(s),
-                    Err((tx, err)) => {
-                        let _ = tx.blocking_send(StreamEvent::Error(err));
-                    }
-                }
-            }
-
-            let mut step_toks = Vec::with_capacity(active.len());
-            for s in &mut active {
                 let tok = s.next_tok;
+                if let Err(err) = s.text.push(&codec, tok, &mut |chunk| {
+                    s.acc.push_chunk(chunk, &s.cancel, &mut |event| {
+                        s.output.pending.push_back(event)
+                    });
+                }) {
+                    let _ = s
+                        .output
+                        .tx
+                        .try_send(StreamEvent::Error(ApiError::from_engine_error(err)));
+                    active.swap_remove(idx);
+                    continue;
+                }
                 s.context.push(tok);
                 s.generated += 1;
                 step_toks.push(tok);
-                if let Ok(chunk) = codec.decode(&[tok])
-                    && !chunk.is_empty()
-                {
-                    let tx = &s.req.tx;
-                    let cancel = &s.req.cancel;
-                    let mut emit = |event: StreamEvent| {
-                        if tx.blocking_send(event).is_err() {
-                            cancel.store(true, Ordering::Relaxed);
-                        }
-                    };
-                    s.acc.push_chunk(&chunk, cancel, &mut emit);
+                s.output.drain();
+                active.swap(ready, idx);
+                ready += 1;
+                idx += 1;
+            }
+            if ready == 0 {
+                if !active.is_empty() || !finishing.is_empty() {
+                    // All consumers are behind. Recheck both capacity and new
+                    // arrivals without busy-spinning or waiting on one peer.
+                    std::thread::park_timeout(Duration::from_millis(2));
                 }
+                continue;
             }
 
-            let logits_res = match self.loaded.turns.batch_driver_mut() {
-                Some(BatchDriver::Cpu(dense)) => {
-                    let mut seq_refs: Vec<&mut SequenceState> = active
-                        .iter_mut()
-                        .map(|s| match &mut s.seq {
-                            BatchSeq::Cpu(seq) => seq,
-                            #[cfg(feature = "cuda")]
-                            BatchSeq::Cuda(_) => unreachable!(),
-                        })
-                        .collect();
-                    ContinuousBatcher::step_on(dense, &mut seq_refs, &step_toks)
-                        .map_err(|e| e.to_string())
+            let running = &mut active[..ready];
+            let logits_res = if !isolated {
+                self.loaded
+                    .turns
+                    .advance(step_toks[0])
+                    .map(|logits| vec![logits])
+            } else {
+                match self.loaded.turns.batch_driver_mut() {
+                    Some(BatchDriver::Cpu(dense)) => {
+                        let mut seq_refs: ArrayVec<&mut SequenceState, MAX_BATCH> = running
+                            .iter_mut()
+                            .map(|s| match &mut s.seq {
+                                BatchSeq::Cpu(seq) => seq.as_mut(),
+                                BatchSeq::Session => unreachable!(),
+                                #[cfg(feature = "cuda")]
+                                BatchSeq::Cuda(_) => unreachable!(),
+                            })
+                            .collect();
+                        ContinuousBatcher::step_on(dense, &mut seq_refs, &step_toks)
+                            .map_err(|e| e.to_string())
+                    }
+                    #[cfg(feature = "cuda")]
+                    Some(BatchDriver::Cuda(dev)) => {
+                        let mut seq_refs: ArrayVec<
+                            &mut mantle_cuda::DeviceSequenceState,
+                            MAX_BATCH,
+                        > = running
+                            .iter_mut()
+                            .map(|s| match &mut s.seq {
+                                BatchSeq::Cuda(seq) => seq.as_mut(),
+                                BatchSeq::Cpu(_) | BatchSeq::Session => unreachable!(),
+                            })
+                            .collect();
+                        let u32_toks: ArrayVec<u32, MAX_BATCH> =
+                            step_toks.iter().map(|&t| t as u32).collect();
+                        dev.step_batch(&mut seq_refs, &u32_toks)
+                            .map_err(|e| e.to_string())
+                    }
+                    None => Err("batch driver unavailable".to_string()),
                 }
-                #[cfg(feature = "cuda")]
-                Some(BatchDriver::Cuda(dev)) => {
-                    let mut seq_refs: Vec<&mut mantle_cuda::DeviceSequenceState> = active
-                        .iter_mut()
-                        .map(|s| match &mut s.seq {
-                            BatchSeq::Cuda(seq) => seq,
-                            BatchSeq::Cpu(_) => unreachable!(),
-                        })
-                        .collect();
-                    let u32_toks: Vec<u32> = step_toks.iter().map(|&t| t as u32).collect();
-                    dev.step_batch(&mut seq_refs, &u32_toks)
-                        .map_err(|e| e.to_string())
-                }
-                None => Err("batch driver unavailable".to_string()),
             };
 
             let mut logits_batch = match logits_res {
                 Ok(b) => b,
                 Err(err) => {
                     let msg = ApiError::from_engine_error(err);
-                    for s in active.drain(..) {
-                        let _ = s.req.tx.blocking_send(StreamEvent::Error(msg.clone()));
+                    self.loaded.turns.reset();
+                    for mut s in active.drain(..) {
+                        s.output.pending.push_back(StreamEvent::Error(msg.clone()));
+                        if !s.output.drain() {
+                            finishing.push(s.output);
+                        }
                     }
-                    break;
+                    continue;
                 }
             };
 
-            for (s, logits) in active.iter_mut().zip(logits_batch.iter_mut()) {
+            for (s, logits) in running.iter_mut().zip(logits_batch.iter_mut()) {
                 s.next_tok = s.sampler.sample(logits, &s.context, &stop_ids) as i32;
             }
+        }
+        if isolated && self.loaded.backend == "cpu" {
+            self.loaded.turns.reset();
         }
     }
 
@@ -997,15 +944,10 @@ impl SlotSession for LoadedSession {
         for item in &job.items {
             let (group_index, candidate_ids) =
                 resolve_candidate_tokens(&self.loaded.tokenizer, &item.candidate_groups)?;
-            let fallback = item
-                .messages
-                .iter()
-                .rev()
-                .find(|m| m.role.eq_ignore_ascii_case("user"))
-                .and_then(|m| m.text())
-                .unwrap_or("");
+            let messages = item.messages(&job.evidence);
+            let fallback = messages[1].text().expect("decision prompt is text");
             let rendered = render_messages_prompt(
-                &item.messages,
+                &messages,
                 &[],
                 fallback,
                 &self.loaded.tokenizer,
@@ -1073,25 +1015,6 @@ fn rate(tokens: usize, secs: f64) -> f64 {
     }
 }
 
-fn emit_prose(
-    text: &str,
-    answered: &mut bool,
-    emitted_text: &mut String,
-    emit: &mut dyn FnMut(StreamEvent),
-) {
-    let slice = if *answered {
-        text
-    } else {
-        text.trim_start_matches(['\n', '\r'])
-    };
-    if slice.is_empty() {
-        return;
-    }
-    *answered = true;
-    emitted_text.push_str(slice);
-    emit(StreamEvent::TextDelta(slice.to_string()));
-}
-
 /// Validates candidate option labels against the active tokenizer, selecting
 /// the first group where every candidate maps to exactly one vocabulary token.
 fn resolve_candidate_tokens(
@@ -1147,9 +1070,9 @@ impl StopMatcher {
         }
     }
 
-    fn push(&mut self, chunk: &str) -> (String, bool) {
+    fn push<'a>(&mut self, chunk: &'a str) -> (Cow<'a, str>, bool) {
         if self.stops.is_empty() {
-            return (chunk.to_string(), false);
+            return (Cow::Borrowed(chunk), false);
         }
         if !chunk.is_empty() {
             self.pending.push_str(chunk);
@@ -1162,11 +1085,11 @@ impl StopMatcher {
         if let Some(pos) = earliest {
             let out = self.pending[..pos].to_string();
             self.pending.clear();
-            return (out, true);
+            return (Cow::Owned(out), true);
         }
         let hold = self.max_len.saturating_sub(1);
         if self.pending.len() <= hold {
-            return (String::new(), false);
+            return (Cow::Borrowed(""), false);
         }
         let mut emit_len = self.pending.len() - hold;
         while emit_len > 0 && !self.pending.is_char_boundary(emit_len) {
@@ -1174,7 +1097,7 @@ impl StopMatcher {
         }
         let out = self.pending[..emit_len].to_string();
         self.pending.drain(..emit_len);
-        (out, false)
+        (Cow::Owned(out), false)
     }
 
     fn flush(&mut self) -> String {
@@ -1329,7 +1252,8 @@ impl SlotPool {
         let target = self.resolve_main_target(job.model.as_deref())?;
         let model_id = target.id.clone();
         let cancel = Arc::new(AtomicBool::new(false));
-        let (event_tx, event_rx) = tokio_mpsc::channel::<StreamEvent>(64);
+        let (event_tx, event_rx) =
+            tokio_mpsc::channel::<StreamEvent>(if job.final_only { 1 } else { 64 });
         let cmd = WorkerCommand::Generate {
             target,
             job,
@@ -1352,12 +1276,7 @@ impl SlotPool {
         let use_decide_slot = match (&self.decide_model, normalized) {
             (Some(_), None) => true,
             (Some(pinned), Some(requested)) => {
-                let stripped = requested
-                    .len()
-                    .checked_sub(4)
-                    .filter(|&cut| requested[cut..].eq_ignore_ascii_case(".mcf"))
-                    .map(|cut| &requested[..cut])
-                    .unwrap_or(requested);
+                let stripped = super::models::model_stem(requested);
                 requested.eq_ignore_ascii_case("default")
                     || stripped.eq_ignore_ascii_case(&pinned.id)
             }
@@ -1576,30 +1495,16 @@ fn run_main_worker(
                     continue;
                 }
                 let session = active.as_deref_mut().expect("active session loaded");
-                if session.supports_continuous_batch() {
+                // Prompt lookup requires the session generator, not independent
+                // one-token steps. Never enqueue more than this driver can run.
+                let capacity = if opts.lookup == 0 {
+                    session.batch_capacity()
+                } else {
+                    0
+                };
+                if capacity > 0 {
                     let target_id = target.id;
                     let mut initial = vec![BatchGenerateRequest { job, cancel, tx }];
-                    while initial.len() < 16 {
-                        match rx.try_recv() {
-                            Ok(WorkerCommand::Generate {
-                                target: next_target,
-                                job: next_job,
-                                cancel: next_cancel,
-                                tx: next_tx,
-                            }) if next_target.id == target_id => {
-                                initial.push(BatchGenerateRequest {
-                                    job: next_job,
-                                    cancel: next_cancel,
-                                    tx: next_tx,
-                                });
-                            }
-                            Ok(other) => {
-                                pending.push_back(other);
-                                break;
-                            }
-                            Err(_) => break,
-                        }
-                    }
                     let mut admit = |_room: usize| -> Option<BatchGenerateRequest> {
                         if !pending.is_empty() {
                             return None;
@@ -1622,10 +1527,16 @@ fn run_main_worker(
                             Err(_) => None,
                         }
                     };
-                    session.execute_generate_batch(initial, &mut admit);
+                    while initial.len() < capacity {
+                        let Some(next) = admit(capacity - initial.len()) else {
+                            break;
+                        };
+                        initial.push(next);
+                    }
+                    session.execute_generate_batch(initial, capacity, &mut admit);
                 } else {
                     let mut emit = |event: StreamEvent| {
-                        if tx.blocking_send(event).is_err() {
+                        if !job.final_only && tx.blocking_send(event).is_err() {
                             cancel.store(true, Ordering::Relaxed);
                         }
                     };
@@ -2064,8 +1975,9 @@ pub(crate) mod tests {
             let decision = pool
                 .decide(DecideJob {
                     model: None,
+                    evidence: String::new(),
                     items: vec![DecideItem {
-                        messages: Vec::new(),
+                        question: String::new(),
                         candidate_groups: vec![vec!["Yes".to_string(), "No".to_string()]],
                     }],
                 })
@@ -2080,8 +1992,9 @@ pub(crate) mod tests {
             let main_decision = pool
                 .decide(DecideJob {
                     model: Some("big-main".to_string()),
+                    evidence: String::new(),
                     items: vec![DecideItem {
-                        messages: Vec::new(),
+                        question: String::new(),
                         candidate_groups: vec![vec!["A".to_string(), "B".to_string()]],
                     }],
                 })
@@ -2284,60 +2197,95 @@ pub(crate) mod tests {
         assert_eq!(ids, vec![10, 11]);
     }
 
+    fn tiny_path() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../oracle/minicpm5_moe/tiny-model/tiny.mcf")
+    }
+
+    struct TinyFixtureLoader;
+    impl SlotLoader for TinyFixtureLoader {
+        fn load(
+            &self,
+            model_id: &str,
+            path: &Path,
+            _opts: &ServeLoadOpts,
+        ) -> Result<Box<dyn SlotSession>, ApiError> {
+            let instance = mantle_engine::loader::load_model(
+                path,
+                128,
+                &mantle_engine::loader::LoadOptions::default(),
+            )
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+            let mut config = mantle_engine::forward::ForwardConfig::from_instance(&instance);
+            config.prefill_max_batch = 2;
+            let model = mantle_engine::forward::Model::with_config(instance, config)
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            let runner = mantle_engine::runner::Runner::Dense(Box::new(model));
+            let mut vocab = serde_json::json!({"<unk>":0,"<eos>":1,"a":2,"b":3});
+            for id in 4..runner.instance().config.vocab_size {
+                vocab[format!("t{id}")] = id.into();
+            }
+            let tok_json = serde_json::to_vec(&serde_json::json!({
+                "version":"1.0","model":{"type":"BPE","vocab":vocab,"merges":[]},
+                "added_tokens":[{"id":1,"content":"<eos>","special":true}]
+            }))
+            .unwrap();
+            let tok_cfg = br#"{"eos_token":"<eos>","chat_template":"{{ messages[0].content }}"}"#;
+            let tokenizer = Arc::new(
+                mantle_tokenizer::Tokenizer::from_slices(&tok_json, tok_cfg).expect("tokenizer"),
+            );
+            let stop = vec![1i32];
+            let loaded = Loaded {
+                turns: Box::new(turn::Live::new_for_test(
+                    runner,
+                    Sampler::new(mantle_decoding::sampler::SamplerConfig::default()),
+                    crate::TokenizerDecoder(Arc::clone(&tokenizer)),
+                    stop.clone(),
+                    Arc::clone(&tokenizer),
+                )),
+                profile: None,
+                tokenizer,
+                gen_defaults: mantle_decoding::gen_config::GenDefaults::default(),
+                tok_cfg: tok_cfg.to_vec(),
+                hf_cfg: Vec::new(),
+                arch: "minicpm".to_string(),
+                path: path.to_path_buf(),
+                name: "tiny".to_string(),
+                backend: "cpu",
+                stop_tokens: stop,
+            };
+            Ok(Box::new(LoadedSession {
+                model_id: model_id.to_string(),
+                loaded,
+            }))
+        }
+    }
+
+    fn make_job(text: &str) -> GenerateJob {
+        GenerateJob {
+            final_only: false,
+            model: Some("tiny".to_string()),
+            messages: vec![Message {
+                role: "user".to_string(),
+                content: Some(Value::from(serde_json::Value::String(text.to_string()))),
+                ..Message::default()
+            }],
+            tools: Vec::new(),
+            sampling: crate::SamplerOverrides {
+                temperature: Some(0.0),
+                seed: Some(42),
+                ..crate::SamplerOverrides::default()
+            },
+            stop: Vec::new(),
+            max_output_tokens: Some(6),
+            reasoning_effort: None,
+            disable_thinking: false,
+            reasoning_budget: -1,
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn slot_pool_batches_concurrent_generate_requests_on_real_fixture() {
-        let model_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../oracle/minicpm5_moe/tiny-model/tiny.mcf");
-
-        struct TinyFixtureLoader;
-        impl SlotLoader for TinyFixtureLoader {
-            fn load(
-                &self,
-                model_id: &str,
-                path: &Path,
-                _opts: &ServeLoadOpts,
-            ) -> Result<Box<dyn SlotSession>, ApiError> {
-                let instance = mantle_engine::loader::load_model(
-                    path,
-                    128,
-                    &mantle_engine::loader::LoadOptions::default(),
-                )
-                .map_err(|e| ApiError::internal(e.to_string()))?;
-                let runner = mantle_engine::runner::Runner::load(instance)
-                    .map_err(|e| ApiError::internal(e.to_string()))?;
-                let tok_json = br#"{"version":"1.0","model":{"type":"BPE","vocab":{"<unk>":0,"<eos>":1,"a":2,"b":3},"merges":[]},"added_tokens":[{"id":1,"content":"<eos>","special":true}]}"#;
-                let tok_cfg =
-                    br#"{"eos_token":"<eos>","chat_template":"{{ messages[0].content }}"}"#;
-                let tokenizer = Arc::new(
-                    mantle_tokenizer::Tokenizer::from_slices(tok_json, tok_cfg).expect("tokenizer"),
-                );
-                let stop = vec![1i32];
-                let loaded = Loaded {
-                    turns: Box::new(turn::Live::new_for_test(
-                        runner,
-                        Sampler::new(mantle_decoding::sampler::SamplerConfig::default()),
-                        crate::TokenizerDecoder(Arc::clone(&tokenizer)),
-                        stop.clone(),
-                        Arc::clone(&tokenizer),
-                    )),
-                    profile: None,
-                    tokenizer,
-                    gen_defaults: mantle_decoding::gen_config::GenDefaults::default(),
-                    tok_cfg: tok_cfg.to_vec(),
-                    hf_cfg: Vec::new(),
-                    arch: "minicpm".to_string(),
-                    path: path.to_path_buf(),
-                    name: "tiny".to_string(),
-                    backend: "cpu",
-                    stop_tokens: stop,
-                };
-                Ok(Box::new(LoadedSession {
-                    model_id: model_id.to_string(),
-                    loaded,
-                }))
-            }
-        }
-
+        let model_path = tiny_path();
         let catalog = Arc::new(ModelCatalog::new(
             model_path.parent().map(Path::to_path_buf),
         ));
@@ -2357,26 +2305,6 @@ pub(crate) mod tests {
             Arc::new(TinyFixtureLoader),
         )
         .expect("slot pool starts");
-
-        let make_job = |text: &str| GenerateJob {
-            model: Some("tiny".to_string()),
-            messages: vec![Message {
-                role: "user".to_string(),
-                content: Some(Value::from(serde_json::Value::String(text.to_string()))),
-                ..Message::default()
-            }],
-            tools: Vec::new(),
-            sampling: crate::SamplerOverrides {
-                temperature: Some(0.0),
-                seed: Some(42),
-                ..crate::SamplerOverrides::default()
-            },
-            stop: Vec::new(),
-            max_output_tokens: Some(6),
-            reasoning_effort: None,
-            disable_thinking: false,
-            reasoning_budget: -1,
-        };
 
         let s1 = pool.generate(make_job("aa")).expect("submit 1");
         let s2 = pool.generate(make_job("bbb")).expect("submit 2");
@@ -2398,5 +2326,117 @@ pub(crate) mod tests {
         assert!(o2.output_tokens > 0);
         assert_eq!(o1.backend, "cpu");
         assert_eq!(o2.backend, "cpu");
+        let mut single = make_job("aaaa");
+        single.final_only = true;
+        let mut first = pool.generate(single.clone()).unwrap();
+        let Some(StreamEvent::Done(cold)) = first.next_event().await else {
+            panic!("a non-streaming request must return only its final outcome");
+        };
+        let warm = collect(pool.generate(single).unwrap()).await;
+        assert_eq!(cold.text, warm.text);
+        assert_eq!(warm.cached_tokens, warm.input_tokens - 1);
+    }
+
+    #[test]
+    fn queued_requests_over_the_driver_limit_are_admitted_in_waves() {
+        let (tx, rx) = mpsc::sync_channel(3);
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let mut replies = Vec::new();
+        for text in ["aa", "bbb", "aab"] {
+            let (events, reply) = tokio_mpsc::channel(1);
+            let mut job = make_job(text);
+            job.final_only = true;
+            tx.send(WorkerCommand::Generate {
+                target: ResolvedModel {
+                    id: "tiny".into(),
+                    path: tiny_path(),
+                },
+                job,
+                cancel: Arc::new(AtomicBool::new(false)),
+                tx: events,
+            })
+            .unwrap();
+            replies.push(reply);
+        }
+        drop(tx);
+        run_main_worker(
+            stub_opts(),
+            None,
+            None,
+            Arc::new(TinyFixtureLoader),
+            Arc::default(),
+            rx,
+            ready_tx,
+        );
+        ready_rx.recv().unwrap().unwrap();
+        for mut reply in replies {
+            assert!(matches!(reply.try_recv(), Ok(StreamEvent::Done(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_stream_pauses_only_its_sequence_and_delivers_every_delta() {
+        if std::env::var_os("MANTLE_CPU_BATCHED_PREFILL").is_some() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env_remove("MANTLE_CPU_BATCHED_PREFILL")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let request = |text, capacity| {
+            let (tx, rx) = tokio_mpsc::channel(capacity);
+            let req = BatchGenerateRequest {
+                job: make_job(text),
+                cancel: Arc::new(AtomicBool::new(false)),
+                tx,
+            };
+            (req, rx)
+        };
+        let (slow, mut slow_rx) = request("aa", 1);
+        let (fast, mut fast_rx) = request("bbb", 16);
+        let worker = std::thread::spawn(move || {
+            let mut session = TinyFixtureLoader
+                .load("tiny", &tiny_path(), &stub_opts())
+                .unwrap();
+            let capacity = session.batch_capacity();
+            assert_eq!(capacity, 2);
+            let mut next = Some(fast);
+            let slow_tx = slow.tx.clone();
+            session.execute_generate_batch(vec![slow], capacity, &mut |_| {
+                if slow_tx.capacity() == 0 {
+                    next.take()
+                } else {
+                    None
+                }
+            });
+            session
+                .execute_generate(&make_job("aa"), &AtomicBool::new(false), &mut |_| {})
+                .unwrap()
+        });
+        async fn collect(rx: &mut tokio_mpsc::Receiver<StreamEvent>) -> String {
+            let mut text = String::new();
+            while let Some(event) = rx.recv().await {
+                match event {
+                    StreamEvent::TextDelta(chunk) => text.push_str(&chunk),
+                    StreamEvent::Done(out) => {
+                        assert_eq!(text, out.text);
+                        return text;
+                    }
+                    other => panic!("unexpected event: {other:?}"),
+                }
+            }
+            panic!("stream closed before Done");
+        }
+        let timeout = Duration::from_secs(20);
+        let fast_text = tokio::time::timeout(timeout, collect(&mut fast_rx))
+            .await
+            .unwrap();
+        assert!(!fast_text.is_empty());
+        let slow_text = tokio::time::timeout(timeout, collect(&mut slow_rx))
+            .await
+            .unwrap();
+        assert_eq!(slow_text, worker.join().unwrap().text);
     }
 }

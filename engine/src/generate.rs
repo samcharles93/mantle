@@ -549,6 +549,12 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         Ok((logits, prompt_tokens))
     }
 
+    pub(crate) fn advance(&mut self, token: i32) -> Result<Vec<f32>, String> {
+        let logits = self.model.forward_token(token)?;
+        self.context.push(token);
+        Ok(logits)
+    }
+
     fn prefill_slice(
         &mut self,
         tokens: &[i32],
@@ -577,8 +583,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                     if is_cancelled(cancel) {
                         return Ok((last, prompt_tokens, true));
                     }
-                    last = self.model.forward_token(id)?;
-                    self.context.push(id);
+                    last = self.advance(id)?;
                     prompt_tokens += 1;
                 }
                 last

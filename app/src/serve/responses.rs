@@ -125,7 +125,7 @@ pub(crate) async fn create_response(
                     format!("previous response not found: {prev_id}"),
                 )
             })?;
-            parent.messages
+            parent.messages.clone()
         }
         None => Vec::new(),
     };
@@ -147,9 +147,13 @@ pub(crate) async fn create_response(
     let (reasoning_effort, disable_thinking) =
         parse_reasoning_effort(req.reasoning.as_ref().and_then(|r| r.effort.as_deref()));
 
+    // Only the renderer needs a contiguous slice. Retained turns share their
+    // message bodies even when a child replaces instructions or adds a call.
+    let history = (req.store && state.store.capacity() > 0).then(|| messages.clone());
     let job = GenerateJob {
+        final_only: !req.stream,
         model: normalize_optional_model(req.model),
-        messages: messages.clone(),
+        messages: messages.into_iter().map(Arc::unwrap_or_clone).collect(),
         tools,
         max_output_tokens: req.max_output_tokens,
         sampling,
@@ -185,8 +189,7 @@ pub(crate) async fn create_response(
                 id: response_id,
                 created_at,
                 previous_response_id,
-                messages,
-                store: req.store,
+                history,
                 response_store: Arc::clone(&state.store),
             },
             next_index: 0,
@@ -206,34 +209,33 @@ pub(crate) async fn create_response(
         previous_response_id.clone(),
         &outcome,
     );
+    let Some(mut stored_messages) = history else {
+        return Ok(Json(payload).into_response());
+    };
     let payload_value = serde_json::to_value(&payload)
         .map_err(|err| ApiError::internal(format!("serialize response: {err}")))?;
-
-    if req.store {
-        let mut stored_messages = messages;
-        stored_messages.push(assistant_message_from_outcome(&outcome));
-        state.store.insert(ResponseRecord {
-            id: response_id,
-            previous_response_id,
-            created_at,
-            model: outcome.model,
-            messages: stored_messages,
-            response: payload_value.clone(),
-        });
-    }
-
-    Ok(Json(payload_value).into_response())
+    let response = Json(&payload_value).into_response();
+    stored_messages.push(Arc::new(assistant_message_from_outcome(&outcome)));
+    state.store.insert(ResponseRecord {
+        id: response_id,
+        previous_response_id,
+        created_at,
+        model: outcome.model,
+        messages: stored_messages,
+        response: payload_value,
+    });
+    Ok(response)
 }
 
 /// `GET /v1/responses/{id}` handler.
 pub(crate) async fn get_response(
     State(state): State<ServeState>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let record = state.store.get(&id).ok_or_else(|| {
         ApiError::not_found("response_not_found", format!("response not found: {id}"))
     })?;
-    Ok(Json(record.response))
+    Ok(Json(&record.response).into_response())
 }
 
 /// `DELETE /v1/responses/{id}` handler.
@@ -255,17 +257,17 @@ pub(crate) async fn delete_response(
 }
 
 fn append_input_messages(
-    messages: &mut Vec<Message>,
+    messages: &mut Vec<Arc<Message>>,
     input: ResponsesInput,
 ) -> Result<(), ApiError> {
     match input {
         ResponsesInput::Text(text) => {
             if !text.is_empty() {
-                messages.push(Message {
+                messages.push(Arc::new(Message {
                     role: "user".to_string(),
                     content: Some(Value::String(text)),
                     ..Message::default()
-                });
+                }));
             }
             Ok(())
         }
@@ -343,13 +345,13 @@ fn append_input_messages(
                             Some(other) => other.to_string(),
                         };
                         let name = resolve_tool_name(messages, call_id);
-                        messages.push(Message {
+                        messages.push(Arc::new(Message {
                             role: "tool".to_string(),
                             content: Some(Value::String(output_text)),
                             tool_call_id: call_id.to_string(),
                             name,
                             ..Message::default()
-                        });
+                        }));
                     }
                     Some("message") | None => {
                         let role_raw = obj
@@ -368,19 +370,19 @@ fn append_input_messages(
                         };
                         if role == "assistant" {
                             let reasoning_content = pending_reasoning.take();
-                            messages.push(Message {
+                            messages.push(Arc::new(Message {
                                 role: "assistant".to_string(),
                                 content: Some(Value::String(text)),
                                 reasoning_content,
                                 ..Message::default()
-                            });
+                            }));
                         } else {
                             flush_pending_reasoning(messages, &mut pending_reasoning);
-                            messages.push(Message {
+                            messages.push(Arc::new(Message {
                                 role: role.to_string(),
                                 content: Some(Value::String(text)),
                                 ..Message::default()
-                            });
+                            }));
                         }
                     }
                     Some(other) => {
@@ -412,13 +414,14 @@ fn extract_reasoning_text(
 }
 
 fn attach_assistant_tool_call(
-    messages: &mut Vec<Message>,
+    messages: &mut Vec<Arc<Message>>,
     pending_reasoning: &mut Option<String>,
     call: ToolCall,
 ) {
     if let Some(last) = messages.last_mut()
         && last.role == "assistant"
     {
+        let last = Arc::make_mut(last);
         if let Some(reasoning) = pending_reasoning.take() {
             match last.reasoning_content.as_mut() {
                 Some(existing) => existing.push_str(&reasoning),
@@ -428,23 +431,26 @@ fn attach_assistant_tool_call(
         last.tool_calls.push(call);
         return;
     }
-    messages.push(Message {
+    messages.push(Arc::new(Message {
         role: "assistant".to_string(),
         content: None,
         reasoning_content: pending_reasoning.take(),
         tool_calls: vec![call],
         ..Message::default()
-    });
+    }));
 }
 
-fn flush_pending_reasoning(messages: &mut Vec<Message>, pending_reasoning: &mut Option<String>) {
+fn flush_pending_reasoning(
+    messages: &mut Vec<Arc<Message>>,
+    pending_reasoning: &mut Option<String>,
+) {
     if let Some(reasoning) = pending_reasoning.take() {
-        messages.push(Message {
+        messages.push(Arc::new(Message {
             role: "assistant".to_string(),
             content: None,
             reasoning_content: Some(reasoning),
             ..Message::default()
-        });
+        }));
     }
 }
 
@@ -560,8 +566,7 @@ struct ResponsesStreamMeta {
     id: String,
     created_at: i64,
     previous_response_id: Option<String>,
-    messages: Vec<Message>,
-    store: bool,
+    history: Option<Vec<Arc<Message>>>,
     response_store: Arc<ResponseStore>,
 }
 
@@ -737,26 +742,35 @@ impl StreamEncoder for ResponsesEncoder {
                     self.meta.previous_response_id.clone(),
                     &outcome,
                 );
-                let payload_value = serde_json::to_value(&payload).unwrap_or_else(|_| json!({}));
-                if self.meta.store {
-                    let mut stored_messages = self.meta.messages.clone();
-                    stored_messages.push(assistant_message_from_outcome(&outcome));
+                let payload_value = match serde_json::to_value(&payload) {
+                    Ok(value) => value,
+                    Err(err) => {
+                        return self.on_event(
+                            StreamEvent::Error(ApiError::internal(format!(
+                                "serialize response: {err}"
+                            ))),
+                            out,
+                        );
+                    }
+                };
+                out.push_back(sse_event(
+                    "response.completed",
+                    json!({
+                        "type": "response.completed",
+                        "response": &payload_value,
+                    }),
+                ));
+                if let Some(mut stored_messages) = self.meta.history.take() {
+                    stored_messages.push(Arc::new(assistant_message_from_outcome(&outcome)));
                     self.meta.response_store.insert(ResponseRecord {
                         id: self.meta.id.clone(),
                         previous_response_id: self.meta.previous_response_id.clone(),
                         created_at: self.meta.created_at,
                         model: outcome.model,
                         messages: stored_messages,
-                        response: payload_value.clone(),
+                        response: payload_value,
                     });
                 }
-                out.push_back(sse_event(
-                    "response.completed",
-                    json!({
-                        "type": "response.completed",
-                        "response": payload_value,
-                    }),
-                ));
                 true
             }
             StreamEvent::Error(err) => {

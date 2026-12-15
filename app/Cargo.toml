@@ -35,6 +35,7 @@ ctrlc = "3"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "sync", "signal", "time"] }
 futures-core = "0.3"
+arrayvec = "0.7"
 
 # Terminal mode and poll for Esc stopping a reply and prompt editing.
 [target.'cfg(unix)'.dependencies]
