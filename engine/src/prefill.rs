@@ -785,6 +785,7 @@ pub(crate) fn prefill(
             hidden_taps,
             Input::Tokens { tokens, embeds },
             start_pos,
+            0,
             Emit::Last,
             false,
             false,
@@ -864,6 +865,7 @@ pub(crate) fn forward_tokens(
                     embeds: None,
                 },
                 start_pos,
+                0,
                 Emit::All,
                 false,
                 false,
@@ -1083,6 +1085,7 @@ pub(crate) fn block_non_causal(
                 embeds: None,
             },
             start_pos,
+            0,
             Emit::All,
             true,
             true,
@@ -1132,9 +1135,10 @@ pub fn block_bidirectional(model: &mut Model, rows: &[f32]) -> Result<Vec<f32>, 
 /// A reference that has no cache at all (the unconditional guidance branch, an
 /// encoder over a fresh sequence) wants exactly this. Mantle has one cache per
 /// layer and it holds the committed prefix, so this swaps in empty caches for the
-/// call and restores them afterwards. Positions run `0..rows` rather than
-/// `Pos..Pos+rows`; RoPE angles are relative, so the offset cancels and only the
-/// last bits move.
+/// call and restores them afterwards. The rows keep their absolute positions for
+/// RoPE and the llama 4 query scale, because that scale is position-dependent and
+/// does not cancel the way relative RoPE angles do; the fresh caches simply
+/// address the span from slot 0.
 pub fn block_without_prefix(model: &mut Model, rows: &[f32]) -> Result<Vec<f32>, ForwardError> {
     block_rows(model, rows, true)
 }
@@ -1199,6 +1203,7 @@ pub(crate) fn encode_clean(model: &mut Model, tokens: &[i32]) -> Result<Vec<f32>
                 embeds: None,
             },
             start_pos,
+            0,
             Emit::None,
             false,
             true,
@@ -1250,15 +1255,16 @@ fn block_rows(
         });
     }
 
-    // Positions written by this pass, and the caches it writes them into.
-    let (start_pos, caches) = if without_prefix {
+    // Cache slots written by this pass, the model position of the first row,
+    // and the caches swapped in for a prefix-free span.
+    let (start_pos, position_offset, caches) = if without_prefix {
         let mut saved = Vec::with_capacity(model.instance.layers.len());
         for layer in &mut model.instance.layers {
             let cache = &layer.attn_cache;
             let fresh = AttnCache::new(cache.dtype(), cache.kv_stride(), n);
             saved.push(std::mem::replace(&mut layer.attn_cache, fresh));
         }
-        (0, Some(saved))
+        (0, model.pos, Some(saved))
     } else {
         // A block stores every row before any row attends, which is only valid
         // while it does not wrap the ring cache.
@@ -1274,7 +1280,7 @@ fn block_rows(
                 ));
             }
         }
-        (model.pos, None)
+        (model.pos, 0, None)
     };
 
     preflight_caches(&mut model.instance, start_pos, n);
@@ -1305,6 +1311,7 @@ fn block_rows(
             hidden_taps,
             Input::Rows { data: rows, hidden },
             start_pos,
+            position_offset,
             Emit::None,
             true,
             true,
@@ -1417,6 +1424,7 @@ fn run_chunks(
     taps: &mut HiddenTaps,
     input: Input<'_>,
     start_pos: usize,
+    position_offset: usize,
     emit: Emit,
     non_causal: bool,
     capture_hidden: bool,
@@ -1445,6 +1453,7 @@ fn run_chunks(
             input.slice(start, count),
             BatchTarget::Prefill {
                 start_pos: start_pos + start,
+                position_offset,
                 non_causal,
             },
             chunk_emit,
@@ -1478,7 +1487,12 @@ fn batch_head_rows(weight: &Weight, n: usize) -> bool {
 
 enum BatchTarget<'a, 'b> {
     Prefill {
+        /// Cache position of the first row.
         start_pos: usize,
+        /// Added to `start_pos` for the model position (RoPE and the llama 4
+        /// query scale): a prefix-free block stores at cache position 0 while
+        /// keeping the absolute positions it stands in for.
+        position_offset: usize,
         non_causal: bool,
     },
     Decode {
@@ -1491,9 +1505,11 @@ impl<'b> BatchTarget<'_, 'b> {
         match self {
             Self::Prefill {
                 start_pos,
+                position_offset,
                 non_causal,
             } => BatchTarget::Prefill {
                 start_pos: *start_pos,
+                position_offset: *position_offset,
                 non_causal: *non_causal,
             },
             Self::Decode { seqs } => BatchTarget::Decode { seqs },
@@ -2365,7 +2381,11 @@ fn attention_block(
             if !inv_freq.is_empty() {
                 for r in 0..n {
                     let pos = match &target {
-                        BatchTarget::Prefill { start_pos, .. } => start_pos + r,
+                        BatchTarget::Prefill {
+                            start_pos,
+                            position_offset,
+                            ..
+                        } => start_pos + position_offset + r,
                         BatchTarget::Decode { seqs } => seqs[r].pos,
                     };
                     apply_rope_checked(
@@ -2393,7 +2413,11 @@ fn attention_block(
         if let Some(query_scale) = layer.llama4_query_scale {
             for r in 0..n {
                 let pos = match &target {
-                    BatchTarget::Prefill { start_pos, .. } => start_pos + r,
+                    BatchTarget::Prefill {
+                        start_pos,
+                        position_offset,
+                        ..
+                    } => start_pos + position_offset + r,
                     BatchTarget::Decode { seqs } => seqs[r].pos,
                 };
                 let factor = query_scale.at(pos);
@@ -2511,8 +2535,10 @@ fn attention_block(
         }
         BatchTarget::Prefill {
             start_pos,
+            position_offset,
             non_causal,
         } => {
+            let _ = position_offset;
             if instance.layers[index].qsa_indexer.is_some() {
                 // Indexed attention advances its indexer one position at a
                 // time, so each row stores its key, selects, and attends in

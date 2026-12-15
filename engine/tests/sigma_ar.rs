@@ -5,7 +5,7 @@
 //! self-speculative decoding must reproduce (S3). The expected ids come from
 //! the HF reference in f32 (`modeling_nemotron_labs_sigma.py`: `encoder` plus
 //! `ar_head`, argmax, 16 tokens per prompt), which is also the numeric contract
-//! the diffusion sampler is built against. `rust/oracle/sigma/ar.py` regenerates
+//! the diffusion sampler is built against. `oracle/sigma/ar.py` regenerates
 //! the fixture. Skips when the container is absent.
 //!
 //! Gated behind `full-parity`: it loads an 8.5 GB container and takes about 15 s
@@ -59,7 +59,7 @@ fn greedy_ar_tokens_match_the_reference() {
     let path = model_path();
     if !path.exists() {
         eprintln!(
-            "skip: {} absent; pack it with the Go packer or see oracle/sigma/ar.py",
+            "skip: {} absent; pack it from the checkpoint or see oracle/sigma/README.md",
             path.display()
         );
         return;

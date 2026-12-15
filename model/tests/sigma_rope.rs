@@ -275,6 +275,53 @@ fn sigma_declares_the_llama4_query_scale() {
     assert!(scale.at(16384) > 1.0);
 }
 
+/// A config that carries the beta only in the legacy `rope_scaling` object is
+/// scaled too: the field is read from both rope profiles.
+#[test]
+fn legacy_rope_scaling_carries_the_llama4_scale() {
+    let legacy_only = r#"{
+      "architectures": ["NemotronLabsSigmaModel"],
+      "model_type": "nemotron_labs_sigma",
+      "vocab_size": 64,
+      "hidden_size": 64,
+      "intermediate_size": 128,
+      "num_hidden_layers": 2,
+      "num_attention_heads": 4,
+      "num_key_value_heads": 2,
+      "head_dim": 16,
+      "max_position_embeddings": 4096,
+      "rope_scaling": {
+        "rope_type": "yarn",
+        "type": "yarn",
+        "factor": 16.0,
+        "original_max_position_embeddings": 16384,
+        "beta_fast": 32.0,
+        "beta_slow": 1.0,
+        "mscale": 1.0,
+        "mscale_all_dim": 1.0,
+        "llama_4_scaling_beta": 0.1
+      }
+    }"#;
+    let (cfg, _) = sigma_config(legacy_only);
+    let scale = mantle_model::llama4_query_scale_for_config(&cfg, "full_attention")
+        .expect("beta in rope_scaling is read");
+    assert_eq!(scale.beta, 0.1);
+    assert_eq!(scale.original_max, 16384);
+    assert_eq!(scale.at(16384), (1.0 + 0.1 * 2.0f64.ln()) as f32);
+    // The same beta in either spelling yields the same scale.
+    let (full_cfg, _) = sigma_config(CONFIG_4096);
+    assert_eq!(
+        mantle_model::llama4_query_scale_for_config(&full_cfg, "full_attention"),
+        Some(scale)
+    );
+
+    // No beta anywhere leaves the scale unset rather than defaulting it.
+    let no_beta = legacy_only.replace(",\n        \"llama_4_scaling_beta\": 0.1", "");
+    assert!(!no_beta.contains("llama_4_scaling_beta"));
+    let (plain, _) = sigma_config(&no_beta);
+    assert!(mantle_model::llama4_query_scale_for_config(&plain, "full_attention").is_none());
+}
+
 #[test]
 fn distill_spec_geometry_uses_the_context_ratio() {
     check_inv_freq(CONFIG_4096, &INV_FREQ_4096, 0.25);

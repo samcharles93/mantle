@@ -32,31 +32,40 @@ use serde::Deserialize;
 pub const GAMMA_EMBED: usize = 64;
 
 /// The diffusion keys a `nemotron_labs_sigma` config carries in section 0x0100.
-/// Missing keys take the reference's defaults.
+/// Missing keys take the reference's defaults, and an explicit `null` is
+/// treated as missing as the HF config class writes it for unset values.
 #[derive(Clone, Debug, Deserialize)]
 pub struct SigmaConfig {
-    #[serde(default = "default_embed_dim")]
+    #[serde(default = "default_embed_dim", deserialize_with = "null_or")]
     pub embed_dim: usize,
-    #[serde(default = "default_block_size")]
+    #[serde(default = "default_block_size", deserialize_with = "null_or")]
     pub block_size: usize,
-    #[serde(default = "yes")]
+    #[serde(default = "yes", deserialize_with = "null_or")]
     pub replaid_selfcond: bool,
-    #[serde(default = "yes")]
+    #[serde(default = "yes", deserialize_with = "null_or")]
     pub replaid_clean_ar_embedding: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_or")]
     pub replaid_disable_output_prior: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_or")]
     pub replaid_disable_time_conditioning: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_or")]
     pub include_ar_head: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_or")]
     pub native_family: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_or")]
     pub native_nfe: usize,
-    #[serde(default = "legacy")]
+    #[serde(default = "legacy", deserialize_with = "null_or")]
     pub schedule_parameterization: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_or")]
     pub schedule_degree: usize,
+}
+
+fn null_or<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 fn default_embed_dim() -> usize {
@@ -105,6 +114,9 @@ impl SigmaConfig {
         }
         if cfg.block_size == 0 {
             cfg.block_size = default_block_size();
+        }
+        if cfg.schedule_parameterization.is_empty() {
+            cfg.schedule_parameterization = legacy();
         }
         Ok(cfg)
     }
@@ -1514,10 +1526,12 @@ impl Sigma {
         let resolved = config.clone();
         let native = self.config.native_family == "phased_dmd";
         if native {
+            // The reference defaults `steps` to `native_nfe` and refuses any
+            // other value; `steps + 1` denoiser calls then run per block.
             let nfe = self.config.native_nfe;
-            if nfe > 0 && resolved.steps + 1 != nfe {
+            if nfe > 0 && resolved.steps != nfe {
                 return Err(unsupported(&format!(
-                    "this Phased DMD checkpoint is trained for exactly NFE={nfe}; \
+                    "this Phased DMD checkpoint is trained for exactly steps={nfe}; \
                      steps={} would evaluate an untrained phase endpoint",
                     resolved.steps
                 )));

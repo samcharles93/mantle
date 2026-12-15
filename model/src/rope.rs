@@ -410,21 +410,29 @@ impl Llama4QueryScale {
 
 /// The `llama_4_scaling_beta` query scale of a layer's rope profile, when one
 /// is set. `original_max_position_embeddings` comes from the same profile, as
-/// the reference reads both from `rope_parameters`.
+/// the reference reads both from `rope_parameters`; the legacy `rope_scaling`
+/// object is read too, so a config that carries the beta only there is scaled
+/// rather than silently left alone.
 pub fn llama4_query_scale_for_config(cfg: &HFConfig, layer_type: &str) -> Option<Llama4QueryScale> {
-    let params = rope_params_for_layer_type(cfg, layer_type)?;
-    if params.llama_4_scaling_beta == 0.0 {
-        return None;
-    }
-    let original_max = if params.original_max_position_embeddings > 0 {
-        params.original_max_position_embeddings
+    let from_params = rope_params_for_layer_type(cfg, layer_type).and_then(|params| {
+        (params.llama_4_scaling_beta != 0.0).then_some((
+            params.llama_4_scaling_beta,
+            params.original_max_position_embeddings,
+        ))
+    });
+    let from_scaling = cfg.rope_scaling.as_ref().and_then(|scaling| {
+        (scaling.llama_4_scaling_beta != 0.0).then_some((
+            scaling.llama_4_scaling_beta,
+            scaling.original_max_position_embeddings,
+        ))
+    });
+    let (beta, original_max) = from_params.or(from_scaling)?;
+    let original_max = if original_max > 0 {
+        original_max
     } else {
         cfg.max_position_embeddings
     };
-    (original_max > 0).then_some(Llama4QueryScale {
-        beta: params.llama_4_scaling_beta,
-        original_max,
-    })
+    (original_max > 0).then_some(Llama4QueryScale { beta, original_max })
 }
 
 fn rope_params_for_layer_type<'a>(cfg: &'a HFConfig, layer_type: &str) -> Option<&'a RopeParams> {

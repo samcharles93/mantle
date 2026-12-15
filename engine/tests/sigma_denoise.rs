@@ -115,7 +115,7 @@ fn one_denoise_step_matches_the_reference() {
     };
     if !model.exists() {
         eprintln!(
-            "skip: {} absent; pack it with the Go packer",
+            "skip: {} absent; pack it from the checkpoint or see oracle/sigma/README.md",
             model.display()
         );
         return;

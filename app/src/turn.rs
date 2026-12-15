@@ -153,7 +153,11 @@ impl Stop {
 
 /// The steps that fit after a prompt of `prompt_len` tokens, and whether the
 /// context limit, not `--steps`, set them.
-fn cap_steps(steps: i64, prompt_len: usize, limit: usize) -> Result<(i64, bool), String> {
+pub(crate) fn cap_steps(
+    steps: i64,
+    prompt_len: usize,
+    limit: usize,
+) -> Result<(i64, bool), String> {
     if limit == 0 {
         return Ok((steps, false));
     }
@@ -407,6 +411,7 @@ struct ModelLoadOpts {
     verify_key: Option<String>,
     sampling: SamplerOverrides,
     seed: i64,
+    sigma: crate::sigma::Request,
 }
 
 /// Loads `path` with the run flags, ready to take turns.
@@ -455,6 +460,7 @@ pub(crate) fn load(
             seed: Some(seed),
         },
         seed,
+        sigma: crate::sigma::Request::from_args(cli)?,
     };
     load_model(path, &opts)
 }
@@ -484,6 +490,12 @@ pub(crate) fn load_for_serve(
         verify_key: serve.verify_key.clone(),
         sampling: SamplerOverrides::default(),
         seed: 0,
+        // Serve runs the dense token loop, so a diffusion-only checkpoint is
+        // refused there instead of served with the wrong head.
+        sigma: crate::sigma::Request {
+            mode: "ar".to_string(),
+            ..crate::sigma::Request::default()
+        },
     };
     load_model(path, &opts)
 }
@@ -497,6 +509,17 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
         load_mtp: opts.mtp,
     };
     let verify_policy = verify::VerifyPolicy::parse(&opts.verify)?;
+    if let Some(loaded) = crate::sigma::try_load(
+        path,
+        &opts.sigma,
+        opts.max_context,
+        verify_policy,
+        opts.verify_key.as_deref(),
+        &opts.tokenizer_paths,
+        opts.seed,
+    )? {
+        return Ok(loaded);
+    }
     let Prepared {
         engine,
         tokenizer,
@@ -649,7 +672,7 @@ fn boxed<M: Backend + 'static>(
     })
 }
 
-fn stop_tokens(tokenizer: &Tokenizer, gen_defaults: &GenDefaults) -> Vec<i32> {
+pub(crate) fn stop_tokens(tokenizer: &Tokenizer, gen_defaults: &GenDefaults) -> Vec<i32> {
     build_stop_tokens(
         tokenizer.eos_id().map(|id| id as i32).unwrap_or(-1),
         &gen_defaults.eos_token_ids,
