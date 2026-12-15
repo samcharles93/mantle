@@ -369,16 +369,16 @@ fn decode_codepoint(
 
 /// Multi-line editing buffer with history navigation.
 #[derive(Debug)]
-pub(crate) struct Buffer {
+pub(crate) struct Buffer<'a> {
     text: String,
     cursor: usize,
-    history: Vec<String>,
+    history: &'a [String],
     history_idx: Option<usize>,
     draft: String,
 }
 
-impl Buffer {
-    pub(crate) fn new(history: Vec<String>, initial: &str) -> Self {
+impl<'a> Buffer<'a> {
+    pub(crate) fn new(history: &'a [String], initial: &str) -> Self {
         Self {
             text: initial.to_string(),
             cursor: initial.len(),
@@ -658,7 +658,7 @@ fn char_width(ch: char) -> usize {
 #[cfg(unix)]
 pub(crate) fn render_frame(
     prompt: &str,
-    buf: &Buffer,
+    buf: &Buffer<'_>,
     cols: usize,
     prev_cursor_row: usize,
 ) -> (String, Layout) {
@@ -938,7 +938,7 @@ mod imp {
         let Ok(guard) = RawModeGuard::enter(in_fd, out) else {
             return Input::End;
         };
-        let mut buf = Buffer::new(history.to_vec(), initial);
+        let mut buf = Buffer::new(history, initial);
         let mut parser = KeyParser::new();
         let mut keys = Vec::new();
         let mut byte_buf = [0u8; 256];
@@ -949,7 +949,7 @@ mod imp {
         };
         let mut drawn = false;
 
-        let redraw = |out: &mut W, buf: &Buffer, layout: &mut Layout, drawn: &mut bool| {
+        let redraw = |out: &mut W, buf: &Buffer<'_>, layout: &mut Layout, drawn: &mut bool| {
             let prev_row = if *drawn { layout.cursor_row } else { 0 };
             let cols = terminal_cols(out_fd);
             let (frame, next) = render_frame(prompt, buf, cols, prev_row);
@@ -1091,7 +1091,8 @@ mod tests {
 
     #[test]
     fn buffer_edits_multiline_text_and_navigates_lines_then_history() {
-        let mut buf = Buffer::new(vec!["older".into(), "newer".into()], "");
+        let history = ["older".into(), "newer".into()];
+        let mut buf = Buffer::new(&history, "");
         for ch in "hello".chars() {
             buf.apply(Key::Char(ch));
         }

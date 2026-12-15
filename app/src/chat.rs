@@ -60,13 +60,10 @@ pub fn interruptible<T>(f: impl FnOnce(&AtomicBool) -> T) -> T {
 
 /// `$XDG_STATE_HOME/mantle`, else `~/.local/state/mantle`.
 fn state_dir() -> Option<PathBuf> {
-    let xdg = std::env::var("XDG_STATE_HOME")
-        .ok()
-        .filter(|dir| Path::new(dir).is_absolute());
-    let base = match xdg {
-        Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(std::env::var("HOME").ok()?).join(".local/state"),
-    };
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| paths::home_dir().map(|home| home.join(".local").join("state")))?;
     Some(base.join("mantle"))
 }
 
@@ -257,10 +254,14 @@ const HELP_COMMANDS: &[(&str, Option<&str>, &str)] = &[
 ];
 
 const HELP_KEYS: &[(&str, &str)] = &[
+    #[cfg(any(unix, windows))]
     ("Esc or Ctrl-C", "stop the response"),
+    #[cfg(not(any(unix, windows)))]
+    ("Ctrl-C", "stop the response"),
     ("Enter", "send a message"),
+    #[cfg(unix)]
     ("Shift-Enter", "multi-line messages"),
-    ("Ctrl-D / Ctrl-C", "exit"),
+    ("Ctrl-D / Ctrl-C x2", "exit"),
 ];
 
 fn render_help(colour: bool) -> String {
@@ -857,19 +858,27 @@ mod tests {
     fn help_renders_plain_and_styled_with_aligned_columns() {
         let plain = render_help(false);
         assert!(!plain.contains('\x1b'));
-        let expected_plain = "\
+        let commands = "\
 /model [name]       load a different model
 /retry              retry the last agent response
 /system [text]      set the system message
 /tools [list]       built-in tools (`on`, `off`, or `read, grep, find, ls`)
 /clear              start a new conversation
-/save [file]        save the conversation to a file
-
-Esc or Ctrl-C       stop the response
-Enter               send a message
-Shift-Enter         multi-line messages
-Ctrl-D / Ctrl-C     exit";
-        assert_eq!(plain, expected_plain);
+/save [file]        save the conversation to a file";
+        let stop = if cfg!(any(unix, windows)) {
+            "Esc or Ctrl-C       stop the response"
+        } else {
+            "Ctrl-C              stop the response"
+        };
+        let multiline = if cfg!(unix) {
+            "Shift-Enter         multi-line messages\n"
+        } else {
+            ""
+        };
+        assert_eq!(
+            plain,
+            format!("{commands}\n\n{stop}\nEnter               send a message\n{multiline}Ctrl-D / Ctrl-C x2  exit")
+        );
 
         let styled = render_help(true);
         let styled_lines: Vec<&str> = styled.lines().collect();

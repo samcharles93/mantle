@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use mcf::{File, QuantInfo, SectionType};
 
-use crate::inspect::{dtype_name, parse_hf_config};
+use crate::inspect::{HfConfigSummary, dtype_name, parse_hf_config};
 
 /// One model file and what its headers say about it.
 #[derive(Clone, Debug, Default)]
@@ -106,24 +106,36 @@ fn template_thinks(template: &str) -> bool {
             .is_some()
 }
 
-/// Reads one model's headers. A file that does not open still gets a row,
-/// with only its name and size.
-pub fn describe(path: &Path) -> ModelInfo {
+fn file_info(path: &Path, size: u64) -> ModelInfo {
     let name = model_name(path);
-    let mut info = ModelInfo {
+    ModelInfo {
         path: path.to_path_buf(),
         family: family_of(&name).to_string(),
-        size: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+        quant: quant_suffix(&name).unwrap_or("full").to_string(),
+        size,
         name,
         ..ModelInfo::default()
-    };
-    info.quant = quant_suffix(&info.name).unwrap_or("full").to_string();
+    }
+}
+
+pub fn describe(path: &Path) -> ModelInfo {
     let Ok(file) = File::open(path) else {
-        return info;
+        return file_info(path, std::fs::metadata(path).map(|m| m.len()).unwrap_or(0));
     };
     let hf_bytes = read_section(&file, SectionType::HF_CONFIG_JSON);
-    let hf = parse_hf_config(&hf_bytes);
-    let raw: serde_json::Value = serde_json::from_slice(&hf_bytes).unwrap_or_default();
+    let (mut info, _) = describe_open(path, &file, &hf_bytes);
+    if quant_suffix(&info.name).is_none()
+        && let Some(method) = quant_method(&file)
+    {
+        info.quant = method;
+    }
+    info
+}
+
+pub fn describe_open(path: &Path, file: &File, hf_bytes: &[u8]) -> (ModelInfo, HfConfigSummary) {
+    let mut info = file_info(path, file.len());
+    let hf = parse_hf_config(hf_bytes);
+    let raw: serde_json::Value = serde_json::from_slice(hf_bytes).unwrap_or_default();
     info.arch = crate::text::sanitize_terminal(&hf.model_type, false).into_owned();
     info.vision = raw.get("vision_config").is_some_and(|v| !v.is_null());
     info.audio = raw.get("audio_config").is_some_and(|v| !v.is_null())
@@ -139,19 +151,14 @@ pub fn describe(path: &Path) -> ModelInfo {
         .and_then(|v| v.checked_mul(u64::try_from(head_dim).ok()?))
         .and_then(|v| v.checked_mul(8))
         .unwrap_or(0);
-    if quant_suffix(&info.name).is_none()
-        && let Some(method) = quant_method(&file)
-    {
-        info.quant = method;
-    }
     let tok_cfg: serde_json::Value =
-        serde_json::from_slice(&read_section(&file, SectionType::TOKENIZER_CONFIG_JSON))
+        serde_json::from_slice(&read_section(file, SectionType::TOKENIZER_CONFIG_JSON))
             .unwrap_or_default();
     info.thinks = tok_cfg
         .get("chat_template")
         .and_then(serde_json::Value::as_str)
         .is_some_and(template_thinks);
-    info
+    (info, hf)
 }
 
 /// Short capability labels, for example `thinks · vision`.
@@ -180,8 +187,18 @@ pub fn available_memory() -> Option<u64> {
     Some(kib * 1024)
 }
 
-/// Memory the OS can hand out now; unknown off Linux.
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub fn available_memory() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the buffer has the advertised size; only use it on success.
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.ullAvailPhys)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn available_memory() -> Option<u64> {
     None
 }
@@ -201,14 +218,10 @@ pub fn fit_label(info: &ModelInfo, context: usize, available: Option<u64>) -> St
 
 /// The models grouped by family, families and variants sorted by name
 /// without regard to case.
-pub fn families(models: &[ModelInfo]) -> Vec<Vec<ModelInfo>> {
-    let mut sorted = models.to_vec();
-    sorted.sort_by(|a, b| {
-        (a.family.to_lowercase(), a.name.to_lowercase())
-            .cmp(&(b.family.to_lowercase(), b.name.to_lowercase()))
-    });
+pub fn families(mut models: Vec<ModelInfo>) -> Vec<Vec<ModelInfo>> {
+    models.sort_by_cached_key(|model| (model.family.to_lowercase(), model.name.to_lowercase()));
     let mut groups: Vec<Vec<ModelInfo>> = Vec::new();
-    for info in sorted {
+    for info in models {
         match groups.last_mut() {
             Some(group) if group[0].family == info.family => group.push(info),
             _ => groups.push(vec![info]),
@@ -393,7 +406,7 @@ mod tests {
             info("zeta", 2),
             info("beta.q8", 4),
         ];
-        let names: Vec<Vec<String>> = families(&models)
+        let names: Vec<Vec<String>> = families(models.into())
             .iter()
             .map(|g| g.iter().map(|m| m.name.clone()).collect())
             .collect();

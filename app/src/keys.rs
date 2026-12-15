@@ -8,10 +8,6 @@
 //! whatever is still unsent comes back at the next prompt. A lone Esc stops the
 //! reply. Signals stay on, so Ctrl-C keeps working.
 //!
-//! Arrow and function keys also begin with Esc. A byte that follows within
-//! [`SEQUENCE_GAP_MS`] marks one of those sequences, not a press, and the
-//! sequence is dropped.
-//!
 //! Only a terminal on stdin is read, and the bar needs stdout and stderr on a
 //! terminal too; piped input and output are untouched.
 
@@ -189,8 +185,26 @@ impl LineEditor {
             }
             Escape::None => {}
         }
+        if c == '\x1b' {
+            self.escape = Escape::Started;
+        } else {
+            self.edit(c);
+        }
+    }
+
+    fn esc_pending(&self) -> bool {
+        self.escape == Escape::Started
+    }
+
+    fn esc_handled(&mut self) {
+        self.escape = Escape::None;
+    }
+}
+
+#[cfg(any(unix, windows, test))]
+impl LineEditor {
+    fn edit(&mut self, c: char) {
         match c {
-            '\x1b' => self.escape = Escape::Started,
             '\r' | '\n' => {
                 let line = self.draft.trim();
                 if !line.is_empty() {
@@ -208,20 +222,23 @@ impl LineEditor {
         }
     }
 
-    /// The last byte read was an Esc that no sequence has followed yet.
-    fn esc_pending(&self) -> bool {
-        self.escape == Escape::Started
-    }
-
-    /// The pending Esc was a press; the reader takes it as handled.
-    fn esc_handled(&mut self) {
-        self.escape = Escape::None;
+    #[cfg(any(windows, test))]
+    fn edit_utf16(&mut self, lead: &mut Option<u16>, unit: u16, repeat: u16) {
+        if (0xd800..=0xdbff).contains(&unit) {
+            *lead = Some(unit);
+            return;
+        }
+        for c in char::decode_utf16(lead.take().into_iter().chain([unit])).flatten() {
+            for _ in 0..repeat {
+                self.edit(c);
+            }
+        }
     }
 }
 
 /// The bar's two rows, `cols` wide at most: a rule that says what the keys
 /// do, and the line being typed (its end, when it is wider than the screen).
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 fn bar_rows(cols: usize, editor: &LineEditor, styled: bool) -> (String, String) {
     let label = match editor.queued.len() {
         0 => " Enter queues a message · Esc stops the reply ".to_string(),
@@ -252,6 +269,67 @@ fn bar_rows(cols: usize, editor: &LineEditor, styled: bool) -> (String, String) 
     }
 }
 
+#[cfg(any(unix, windows))]
+struct Bar {
+    out: imp::Output,
+    rows: u16,
+    cols: u16,
+    styled: bool,
+}
+
+#[cfg(any(unix, windows))]
+impl Bar {
+    fn open(out: imp::Output) -> Option<Self> {
+        let (rows, cols) = imp::size(out)?;
+        if rows < 6 || cols < 20 {
+            return None;
+        }
+        // Two index moves scroll when the cursor is on the bottom rows so
+        // the last line stays above the bar. Setting the region homes the
+        // cursor, hence the save and restore.
+        imp::write(
+            out,
+            &format!("\x1bD\x1bD\x1b[2A\x1b7\x1b[1;{}r\x1b8", rows - 2),
+        );
+        Some(Self {
+            out,
+            rows,
+            cols,
+            styled: crate::style::stderr_styled(),
+        })
+    }
+
+    fn draw(&self, editor: &LineEditor) {
+        let (rule, line) = bar_rows(self.cols as usize, editor, self.styled);
+        imp::write(
+            self.out,
+            &format!(
+                "\x1b7\x1b[{};1H\x1b[2K{rule}\x1b[{};1H\x1b[2K{line}\x1b8",
+                self.rows - 1,
+                self.rows
+            ),
+        );
+    }
+
+    fn resized(&self) -> bool {
+        imp::size(self.out).is_some_and(|now| now != (self.rows, self.cols))
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for Bar {
+    fn drop(&mut self) {
+        imp::write(
+            self.out,
+            &format!(
+                "\x1b7\x1b[r\x1b[{};1H\x1b[2K\x1b[{};1H\x1b[2K\x1b8",
+                self.rows - 1,
+                self.rows
+            ),
+        );
+    }
+}
+
 #[cfg(unix)]
 mod imp {
     use std::mem::MaybeUninit;
@@ -260,13 +338,12 @@ mod imp {
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
 
-    use super::{LineEditor, SEQUENCE_GAP_MS, bar_rows, lock};
+    use super::{Bar, LineEditor, SEQUENCE_GAP_MS, lock};
+
+    pub(super) type Output = RawFd;
 
     /// How often the thread looks at its stop flag and the screen size.
     const POLL_MS: i32 = 50;
-    /// Fewer rows than this leave no room for a reply above the bar.
-    const MIN_ROWS: u16 = 6;
-    const MIN_COLS: u16 = 20;
 
     pub struct Watcher {
         fd: RawFd,
@@ -388,16 +465,7 @@ mod imp {
         }
     }
 
-    /// The input bar on the bottom two rows, with the reply's scroll region
-    /// above it.
-    struct Bar {
-        out: RawFd,
-        rows: u16,
-        cols: u16,
-        styled: bool,
-    }
-
-    fn size(fd: RawFd) -> Option<(u16, u16)> {
+    pub(super) fn size(fd: RawFd) -> Option<(u16, u16)> {
         let mut ws = MaybeUninit::<libc::winsize>::zeroed();
         // SAFETY: TIOCGWINSZ fills a winsize on success, checked before it is
         // read.
@@ -409,66 +477,19 @@ mod imp {
         Some((ws.ws_row, ws.ws_col))
     }
 
-    impl Bar {
-        /// `None` when the screen is too small to share.
-        fn open(out: RawFd) -> Option<Self> {
-            let (rows, cols) = size(out)?;
-            if rows < MIN_ROWS || cols < MIN_COLS {
-                return None;
-            }
-            let bar = Self {
-                out,
-                rows,
-                cols,
-                styled: crate::style::stderr_styled(),
-            };
-            // Two index moves keep the cursor's column and scroll when it is on
-            // the bottom rows, so the reply's last line stays above the bar.
-            // Setting the region homes the cursor, hence the save and restore.
-            bar.write(&format!("\x1bD\x1bD\x1b[2A\x1b7\x1b[1;{}r\x1b8", rows - 2));
-            Some(bar)
-        }
-
-        fn draw(&self, editor: &LineEditor) {
-            let (rule, line) = bar_rows(self.cols as usize, editor, self.styled);
-            self.write(&format!(
-                "\x1b7\x1b[{};1H\x1b[2K{rule}\x1b[{};1H\x1b[2K{line}\x1b8",
-                self.rows - 1,
-                self.rows
-            ));
-        }
-
-        /// Gives the whole screen back to the reply and blanks the bar rows.
-        fn close(&self) {
-            self.write(&format!(
-                "\x1b7\x1b[r\x1b[{};1H\x1b[2K\x1b[{};1H\x1b[2K\x1b8",
-                self.rows - 1,
-                self.rows
-            ));
-        }
-
-        fn resized(&self) -> bool {
-            size(self.out).is_some_and(|now| now != (self.rows, self.cols))
-        }
-
-        /// Writes with the process's stdout and stderr held, so the bar never
-        /// lands in the middle of a piece of the reply; buffered reply text is
-        /// flushed first so it is drawn where the cursor is saved.
-        fn write(&self, text: &str) {
-            use std::io::Write;
-            let mut stdout = std::io::stdout().lock();
-            let _stderr = std::io::stderr().lock();
-            let _ = stdout.flush();
-            let mut bytes = text.as_bytes();
-            while !bytes.is_empty() {
-                // SAFETY: `bytes` is valid for its length.
-                let n = unsafe { libc::write(self.out, bytes.as_ptr().cast(), bytes.len()) };
-                match usize::try_from(n) {
-                    Ok(n) if n > 0 => bytes = &bytes[n..],
-                    _ if std::io::Error::last_os_error().kind()
-                        == std::io::ErrorKind::Interrupted => {}
-                    _ => return,
-                }
+    pub(super) fn write(out: Output, text: &str) {
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        let _stderr = std::io::stderr().lock();
+        let _ = stdout.flush();
+        let mut bytes = text.as_bytes();
+        while !bytes.is_empty() {
+            // SAFETY: `bytes` is valid for its length.
+            let n = unsafe { libc::write(out, bytes.as_ptr().cast(), bytes.len()) };
+            match usize::try_from(n) {
+                Ok(n) if n > 0 => bytes = &bytes[n..],
+                _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+                _ => return,
             }
         }
     }
@@ -487,9 +508,7 @@ mod imp {
         let mut buf = [0u8; 256];
         while !stop.load(Ordering::SeqCst) {
             if bar.as_ref().is_some_and(Bar::resized) {
-                if let Some(old) = bar.take() {
-                    old.close();
-                }
+                drop(bar.take());
                 bar = out.and_then(Bar::open);
                 if let Some(bar) = &bar {
                     bar.draw(&lock(typed));
@@ -519,20 +538,21 @@ mod imp {
                 bar.draw(&lock(typed));
             }
         }
-        if let Some(bar) = &bar {
-            bar.close();
-        }
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as imp;
+
+#[cfg(not(any(unix, windows)))]
 mod imp {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
 
     use super::LineEditor;
 
-    /// No watcher off Unix: Ctrl-C alone stops a reply.
     pub enum Watcher {}
 
     impl Watcher {
@@ -564,6 +584,29 @@ mod tests {
             editor.feed(chunk);
         }
         editor
+    }
+
+    #[test]
+    fn split_console_characters_and_repeats_edit_the_same_draft() {
+        let mut editor = LineEditor::new();
+        let mut lead = None;
+        for (unit, repeat) in [
+            (0xd83d, 1),
+            (0xde00, 2),
+            (8, 1),
+            (13, 1),
+            (0xd800, 1),
+            (97, 3),
+        ] {
+            editor.edit_utf16(&mut lead, unit, repeat);
+        }
+        assert_eq!(
+            editor.take(),
+            Typed {
+                queued: vec!["😀".into()],
+                draft: "aaa".into(),
+            }
+        );
     }
 
     #[test]

@@ -26,6 +26,21 @@ impl std::fmt::Display for Usage {
 
 impl std::error::Error for Usage {}
 
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    home_from(std::env::var_os)
+}
+
+fn home_from(get: impl Fn(&'static str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let vars: &[_] = if cfg!(windows) {
+        &["HOME", "USERPROFILE"]
+    } else {
+        &["HOME"]
+    };
+    vars.iter()
+        .find_map(|name| get(name).filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+}
+
 /// The models directory from a flag, else the environment, else the config
 /// file's `models_dir`.
 pub fn models_dir(flag: Option<&str>, config: &str) -> Option<PathBuf> {
@@ -42,21 +57,20 @@ pub fn models_dir(flag: Option<&str>, config: &str) -> Option<PathBuf> {
                 .and_then(non_empty)
         })
         .or_else(|| non_empty(config))?;
-    Some(expand_home(&dir, std::env::var("HOME").ok().as_deref()))
+    Some(expand_home(&dir, home_dir().as_deref()))
 }
 
-/// Expands a leading `~/`, which the shell does not do for config values.
-fn expand_home(path: &str, home: Option<&str>) -> PathBuf {
-    match (path.strip_prefix("~/"), home) {
-        (Some(rest), Some(home)) => Path::new(home).join(rest),
+fn expand_home(path: &str, home: Option<&Path>) -> PathBuf {
+    match (Path::new(path).strip_prefix("~"), home) {
+        (Ok(rest), Some(home)) => home.join(rest),
         _ => PathBuf::from(path),
     }
 }
 
 /// Removes `.` components from a path; an empty result becomes `.`.
-fn clean(path: &str) -> PathBuf {
+fn clean(path: impl AsRef<Path>) -> PathBuf {
     let mut out = PathBuf::new();
-    for component in Path::new(path).components() {
+    for component in path.as_ref().components() {
         match component {
             Component::CurDir => {}
             other => out.push(other.as_os_str()),
@@ -144,7 +158,7 @@ pub fn resolve_models(
     let Some(name) = name else {
         return resolve_unnamed(lookup, chooser);
     };
-    let direct = clean(name);
+    let direct = clean(expand_home(name, home_dir().as_deref()));
     if direct.is_file() {
         return Ok(vec![direct]);
     }
@@ -152,7 +166,7 @@ pub fn resolve_models(
         return Err(Usage(format!("{name} is a directory, not an .mcf file")).into());
     }
     // A path is taken literally: matching it loosely could load the wrong file.
-    if name.contains('/') || Path::new(name).is_absolute() {
+    if name.contains(std::path::is_separator) || direct.is_absolute() {
         return Err(Usage(format!("no model file at {name}")).into());
     }
     let Some(dir) = &lookup.dir else {
@@ -198,7 +212,7 @@ pub fn resolve_models(
         _ => {
             let mut variants: Vec<ModelInfo> =
                 matches.iter().map(|path| catalog::describe(path)).collect();
-            variants.sort_by_key(|v| v.name.to_lowercase());
+            variants.sort_by_cached_key(|v| v.name.to_lowercase());
             pick_variant(&variants, lookup, chooser, name)
         }
     }
@@ -278,7 +292,7 @@ fn resolve_unnamed(
         return Err(Usage(format!("no .mcf models in {}", dir.display())).into());
     }
     let infos: Vec<ModelInfo> = files.iter().map(|path| catalog::describe(path)).collect();
-    let groups = catalog::families(&infos);
+    let groups = catalog::families(infos);
     let family_names: Vec<String> = groups.iter().map(|g| g[0].family.clone()).collect();
     let default_family = lookup.default_model.and_then(|wanted| {
         groups
@@ -539,13 +553,32 @@ mod tests {
     }
 
     #[test]
-    fn a_leading_tilde_expands_to_home() {
+    fn home_precedes_the_windows_profile_even_when_both_are_set() {
         assert_eq!(
-            expand_home("~/models", Some("/home/u")),
+            home_from(|name| Some(name.into())),
+            Some(PathBuf::from("HOME"))
+        );
+        let fallback = home_from(|name| Some(if name == "HOME" { "" } else { name }.into()));
+        assert_eq!(
+            fallback,
+            cfg!(windows).then(|| PathBuf::from("USERPROFILE"))
+        );
+        assert_eq!(home_from(|_| None), None);
+    }
+
+    #[test]
+    fn a_leading_tilde_expands_to_home() {
+        let home = Path::new("/home/u");
+        assert_eq!(
+            expand_home("~/models", Some(home)),
             PathBuf::from("/home/u/models")
         );
+        assert_eq!(expand_home("~", Some(home)), home);
+        assert_eq!(expand_home("~other", Some(home)), PathBuf::from("~other"));
         assert_eq!(expand_home("~/models", None), PathBuf::from("~/models"));
-        assert_eq!(expand_home("/abs", Some("/home/u")), PathBuf::from("/abs"));
+        assert_eq!(expand_home("/abs", Some(home)), PathBuf::from("/abs"));
+        #[cfg(windows)]
+        assert_eq!(expand_home(r"~\models", Some(home)), home.join("models"));
     }
 
     #[test]

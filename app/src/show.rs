@@ -7,7 +7,7 @@ use clap::Args;
 use mcf::{File, SectionType};
 
 use crate::catalog;
-use crate::inspect::{Exit, parse_hf_config};
+use crate::inspect::Exit;
 use crate::paths::{Usage, discover_mcf_models, format_model_size, models_dir, resolve_model_arg};
 
 /// Arguments for `mantle show`.
@@ -45,7 +45,10 @@ pub fn run_show(mut args: ShowArgs) -> Result<(), Box<dyn std::error::Error>> {
     args.model = crate::either(args.model_pos.take(), args.model.take());
     let path = resolve_model_arg(args.model.as_deref(), args.models_path.as_deref())?;
     let file = File::open(&path).map_err(|e| Exit(format!("error: open mcf: {e}")))?;
-    let info = catalog::describe(&path);
+    let cfg_bytes = file
+        .read_metadata_section(SectionType::HF_CONFIG_JSON)?
+        .unwrap_or_default();
+    let (info, cfg) = catalog::describe_open(&path, &file, &cfg_bytes);
 
     println!(
         "Model: {}",
@@ -61,11 +64,7 @@ pub fn run_show(mut args: ShowArgs) -> Result<(), Box<dyn std::error::Error>> {
         println!("Can:   {caps}");
     }
 
-    let cfg_bytes = file
-        .read_metadata_section(SectionType::HF_CONFIG_JSON)?
-        .unwrap_or_default();
     if !cfg_bytes.is_empty() {
-        let cfg = parse_hf_config(&cfg_bytes);
         println!("\nArchitecture");
         println!(
             "  Type:         {}",
@@ -118,10 +117,11 @@ pub fn run_list_models(mut args: ListModelsArgs) -> Result<(), Box<dyn std::erro
         .and_then(|value| usize::try_from(value).ok())
         .unwrap_or(4096);
     let infos: Vec<catalog::ModelInfo> = files.iter().map(|p| catalog::describe(p)).collect();
+    let groups = catalog::families(infos);
     print!(
         "{}",
         render_families(
-            &catalog::families(&infos),
+            &groups,
             context,
             catalog::available_memory(),
             cfg.default_model.as_deref()
@@ -129,8 +129,8 @@ pub fn run_list_models(mut args: ListModelsArgs) -> Result<(), Box<dyn std::erro
     );
     println!(
         "\n{} models in {} families in {}",
-        infos.len(),
-        catalog::families(&infos).len(),
+        files.len(),
+        groups.len(),
         dir.display()
     );
     Ok(())
@@ -210,7 +210,7 @@ mod tests {
     fn the_listing_groups_variants_under_their_family_and_marks_the_default() {
         let models = [variant("g", 3 << 30), variant("g.k4", 1 << 30)];
         let text = render_families(
-            &catalog::families(&models),
+            &catalog::families(models.into()),
             4096,
             Some(2 << 30),
             Some("g.k4"),

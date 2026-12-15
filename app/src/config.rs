@@ -1,8 +1,4 @@
 //! `mantle config` and the config file `run` reads.
-//!
-//! The file is `$XDG_CONFIG_HOME/mantle/config.yaml`, else
-//! `$HOME/.config/mantle/config.yaml`. Saving writes every key, with unset
-//! values as `null`. A missing or invalid file loads as the empty config.
 
 use std::path::{Path, PathBuf};
 
@@ -47,22 +43,19 @@ impl Config {
     }
 }
 
-fn non_empty_env(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|value| !value.is_empty())
-}
-
-/// `$XDG_CONFIG_HOME` if it is absolute, else `$HOME/.config`.
-fn user_config_dir(xdg: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+fn user_config_dir(xdg: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = xdg {
-        return Path::new(dir).is_absolute().then(|| PathBuf::from(dir));
+        return dir.is_absolute().then(|| dir.to_path_buf());
     }
-    home.map(|home| Path::new(home).join(".config"))
+    home.map(|home| home.join(".config"))
 }
 
 /// The config file path, or `None` when no config directory resolves.
 pub fn config_path() -> Option<PathBuf> {
-    let xdg = non_empty_env("XDG_CONFIG_HOME");
-    let home = non_empty_env("HOME");
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let home = crate::paths::home_dir();
     user_config_dir(xdg.as_deref(), home.as_deref())
         .map(|dir| dir.join("mantle").join("config.yaml"))
 }
@@ -256,15 +249,17 @@ mod tests {
 
     #[test]
     fn config_dir_needs_an_absolute_xdg_or_a_home() {
+        let xdg = Path::new(if cfg!(windows) { r"C:\xdg" } else { "/xdg" });
+        let home = Path::new("/home/user");
+        assert_eq!(user_config_dir(Some(xdg), Some(home)), Some(xdg.to_owned()));
         assert_eq!(
-            user_config_dir(Some("/xdg"), Some("/home/user")),
-            Some(PathBuf::from("/xdg"))
+            user_config_dir(None, Some(home)),
+            Some(home.join(".config"))
         );
         assert_eq!(
-            user_config_dir(None, Some("/home/user")),
-            Some(PathBuf::from("/home/user/.config"))
+            user_config_dir(Some(Path::new("relative")), Some(home)),
+            None
         );
-        assert_eq!(user_config_dir(Some("relative"), Some("/home/user")), None);
         assert_eq!(user_config_dir(None, None), None);
     }
 
