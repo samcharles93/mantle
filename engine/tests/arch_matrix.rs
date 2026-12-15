@@ -574,7 +574,7 @@ fn evaluate_all() -> Vec<Row> {
             let cuda_graphs = (is_decoder && !matches!(entry.profile, Profile::Mamba))
                 || matches!(entry.profile, Profile::InklingLooped);
             let mtp = spec.prediction.is_some()
-                || spec.name == "inkling2"
+                || spec.name == "inkling2_loop"
                 || spec.blocks == BlockSource::Prediction;
 
             Row {
