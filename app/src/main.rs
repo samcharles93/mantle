@@ -210,7 +210,7 @@ struct RunArgs {
     #[arg(index = 1, value_name = "MODEL")]
     model_pos: Option<String>,
 
-    /// What to ask
+    /// What to ask, or `-` to read from stdin
     #[arg(index = 2, value_name = "PROMPT")]
     prompt_pos: Option<String>,
 
@@ -218,7 +218,7 @@ struct RunArgs {
     #[arg(short = 'm', long = "model", value_name = "MODEL")]
     model: Vec<String>,
 
-    /// What to ask
+    /// What to ask, or `-` to read from stdin
     #[arg(short = 'p', long, default_value = "", hide_default_value = true)]
     prompt: String,
 
@@ -738,6 +738,7 @@ fn coalesce_run(cli: &mut RunArgs) -> Vec<String> {
     if let Some(word) = positional {
         let reads_as_prompt = cli.prompt.is_empty()
             && (!names.is_empty()
+                || word == "-"
                 || (word.contains(char::is_whitespace) && !Path::new(&word).exists()));
         if reads_as_prompt {
             cli.prompt = word;
@@ -757,31 +758,47 @@ enum Mode {
     Chat,
 }
 
-/// Decides the mode: a prompt in the arguments, then `--messages-json`, then
-/// piped stdin, then a conversation when stdin and stdout are terminals.
+fn read_prompt_stdin(stdin: &mut dyn Read) -> Result<Mode, paths::Usage> {
+    let mut text = String::new();
+    stdin
+        .read_to_string(&mut text)
+        .map_err(|err| paths::Usage(format!("read the prompt from stdin: {err}")))?;
+    if text.trim().is_empty() {
+        return Err(paths::Usage(
+            "no prompt: stdin was empty; pass one as an argument or with -p".to_string(),
+        ));
+    }
+    Ok(Mode::Once(text))
+}
+
+/// Decides the mode: a prompt in the arguments (with `-` reading piped stdin),
+/// then `--messages-json`, then piped stdin, then a conversation when stdin and
+/// stdout are terminals.
 fn prompt_mode(
     cli: &mut RunArgs,
     stdin_tty: bool,
     stdout_tty: bool,
     stdin: &mut dyn Read,
 ) -> Result<Mode, paths::Usage> {
-    if !cli.prompt.trim().is_empty() {
+    let trimmed = cli.prompt.trim();
+    if trimmed == "-" {
+        cli.prompt.clear();
+        if stdin_tty {
+            return Err(paths::Usage(
+                "'-' reads the prompt from stdin, which is a terminal; pipe input or omit '-' to start a conversation"
+                    .to_string(),
+            ));
+        }
+        return read_prompt_stdin(stdin);
+    }
+    if !trimmed.is_empty() {
         return Ok(Mode::Once(std::mem::take(&mut cli.prompt)));
     }
     if cli.messages_json.is_some() && !(stdin_tty && stdout_tty && cli.continue_chat) {
         return Ok(Mode::Once(String::new()));
     }
     if !stdin_tty {
-        let mut text = String::new();
-        stdin
-            .read_to_string(&mut text)
-            .map_err(|err| paths::Usage(format!("read the prompt from stdin: {err}")))?;
-        if text.trim().is_empty() {
-            return Err(paths::Usage(
-                "no prompt: stdin was empty; pass one as an argument or with -p".to_string(),
-            ));
-        }
-        return Ok(Mode::Once(text));
+        return read_prompt_stdin(stdin);
     }
     if stdout_tty {
         return Ok(Mode::Chat);
@@ -1636,6 +1653,32 @@ mod tests {
             .unwrap(),
             Mode::Chat
         );
+        assert_eq!(
+            mode(&["m", "-"], false, true, "from dash\n").unwrap(),
+            Mode::Once("from dash\n".into())
+        );
+        assert_eq!(
+            mode(&["-m", "m", "-"], false, true, "from flag model dash\n").unwrap(),
+            Mode::Once("from flag model dash\n".into())
+        );
+        assert_eq!(
+            mode(&["-m", "m", "-p", "-"], false, true, "from -p dash\n").unwrap(),
+            Mode::Once("from -p dash\n".into())
+        );
+        let mut lone_dash = parse_run(&["-"]);
+        assert!(coalesce_run(&mut lone_dash).is_empty());
+        assert_eq!(lone_dash.prompt, "-");
+        assert_eq!(
+            mode(&["-"], false, true, "default model dash\n").unwrap(),
+            Mode::Once("default model dash\n".into())
+        );
+        let dash_tty = mode(&["-m", "m", "-"], true, true, "").expect_err("dash on tty");
+        assert!(
+            dash_tty.0.contains("reads the prompt from stdin"),
+            "{dash_tty}"
+        );
+        let dash_empty = mode(&["-m", "m", "-"], false, true, "  \n").expect_err("empty dash");
+        assert!(dash_empty.0.contains("stdin was empty"), "{dash_empty}");
     }
 
     #[test]
