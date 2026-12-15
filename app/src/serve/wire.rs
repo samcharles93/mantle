@@ -3,12 +3,16 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::response::sse::{Event, KeepAlive};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_core::Stream;
 use mantle_app::template::{self, Message, ToolCall, ToolCallFunction, Value};
+use mantle_engine::audio::{SAMPLE_RATE, decode_wav};
+use mantle_engine::multimodal::MediaInput;
 use serde::{Deserialize, Serialize};
 
 use crate::SamplerOverrides;
@@ -192,7 +196,74 @@ pub(crate) fn normalize_role(role: &str) -> Result<&'static str, ApiError> {
     }
 }
 
-/// Checks whether a content part or item type represents unsupported media.
+pub(crate) fn append_audio(media: &mut Arc<MediaInput>, wav: Vec<u8>) -> Result<(), ApiError> {
+    let bytes = media.audio.iter().map(Vec::len).sum::<usize>();
+    if wav.len() > super::MAX_REQUEST_BODY_BYTES.saturating_sub(bytes) {
+        return Err(ApiError::invalid_request(
+            "audio_too_large",
+            "audio history exceeds 2 MiB",
+        ));
+    }
+    Arc::make_mut(media).audio.push(wav);
+    Ok(())
+}
+
+pub(crate) fn message_content(
+    role: &str,
+    content: Option<&serde_json::Value>,
+    media: &mut Arc<MediaInput>,
+) -> Result<Value, ApiError> {
+    let Some(content) = content else {
+        return Ok(Value::String(String::new()));
+    };
+    let audio = |part: &serde_json::Value| part["type"] == "input_audio";
+    let Some(parts) = content
+        .as_array()
+        .filter(|parts| role == "user" && parts.iter().any(audio))
+    else {
+        return extract_text_from_content(content).map(Value::String);
+    };
+    let mut blocks = Vec::with_capacity(parts.len());
+    for part in parts {
+        if audio(part) {
+            let input = &part["input_audio"];
+            if input["format"] != "wav" {
+                return Err(ApiError::invalid_request(
+                    "unsupported_media",
+                    "input_audio.format must be wav",
+                ));
+            }
+            let data = input["data"].as_str().ok_or_else(|| {
+                ApiError::invalid_request(
+                    "invalid_audio",
+                    "input_audio.data must be a base64 string",
+                )
+            })?;
+            let wav = STANDARD.decode(data).map_err(|e| {
+                ApiError::invalid_request("invalid_audio", format!("invalid base64: {e}"))
+            })?;
+            let (samples, rate) = decode_wav(&wav)
+                .map_err(|e| ApiError::invalid_request("invalid_audio", e.to_string()))?;
+            if rate != SAMPLE_RATE || samples.is_empty() || samples.iter().any(|s| !s.is_finite()) {
+                return Err(ApiError::invalid_request(
+                    "invalid_audio",
+                    format!("expected non-empty {SAMPLE_RATE} Hz WAV with finite samples"),
+                ));
+            }
+            append_audio(media, wav)?;
+            blocks.push(json_to_template_value(
+                &serde_json::json!({"type": "audio"}),
+            )?);
+        } else {
+            let text = extract_text_parts(std::slice::from_ref(part))?;
+            blocks.push(json_to_template_value(
+                &serde_json::json!({"type": "text", "text": text}),
+            )?);
+        }
+    }
+    Ok(Value::Array(blocks))
+}
+
 pub(crate) fn is_unsupported_media_type(ty: &str) -> bool {
     matches!(
         ty,
@@ -206,53 +277,55 @@ pub(crate) fn extract_text_from_content(content: &serde_json::Value) -> Result<S
     match content {
         serde_json::Value::Null => Ok(String::new()),
         serde_json::Value::String(s) => Ok(s.clone()),
-        serde_json::Value::Array(parts) => {
-            let mut out = String::new();
-            for part in parts {
-                let Some(obj) = part.as_object() else {
-                    return Err(ApiError::invalid_request(
-                        "invalid_content_part",
-                        "content part must be a JSON object",
-                    ));
-                };
-                let Some(ty) = obj.get("type").and_then(serde_json::Value::as_str) else {
-                    return Err(ApiError::invalid_request(
-                        "invalid_content_part",
-                        "content part is missing `type`",
-                    ));
-                };
-                if is_unsupported_media_type(ty) {
-                    return Err(ApiError::invalid_request(
-                        "unsupported_media",
-                        format!("media content part `{ty}` is not supported"),
-                    ));
-                }
-                match ty {
-                    "text" | "input_text" | "output_text" | "summary_text" | "reasoning_text" => {
-                        if let Some(text) = obj.get("text").and_then(serde_json::Value::as_str) {
-                            out.push_str(text);
-                        }
-                    }
-                    "refusal" => {
-                        if let Some(text) = obj.get("refusal").and_then(serde_json::Value::as_str) {
-                            out.push_str(text);
-                        }
-                    }
-                    other => {
-                        return Err(ApiError::invalid_request(
-                            "invalid_content_part",
-                            format!("unsupported content part type `{other}`"),
-                        ));
-                    }
-                }
-            }
-            Ok(out)
-        }
+        serde_json::Value::Array(parts) => extract_text_parts(parts),
         _ => Err(ApiError::invalid_request(
             "invalid_content",
             "message content must be a string or array of content parts",
         )),
     }
+}
+
+fn extract_text_parts(parts: &[serde_json::Value]) -> Result<String, ApiError> {
+    let mut out = String::new();
+    for part in parts {
+        let Some(obj) = part.as_object() else {
+            return Err(ApiError::invalid_request(
+                "invalid_content_part",
+                "content part must be a JSON object",
+            ));
+        };
+        let Some(ty) = obj.get("type").and_then(serde_json::Value::as_str) else {
+            return Err(ApiError::invalid_request(
+                "invalid_content_part",
+                "content part is missing `type`",
+            ));
+        };
+        if is_unsupported_media_type(ty) {
+            return Err(ApiError::invalid_request(
+                "unsupported_media",
+                format!("media content part `{ty}` is not supported"),
+            ));
+        }
+        match ty {
+            "text" | "input_text" | "output_text" | "summary_text" | "reasoning_text" => {
+                if let Some(text) = obj.get("text").and_then(serde_json::Value::as_str) {
+                    out.push_str(text);
+                }
+            }
+            "refusal" => {
+                if let Some(text) = obj.get("refusal").and_then(serde_json::Value::as_str) {
+                    out.push_str(text);
+                }
+            }
+            other => {
+                return Err(ApiError::invalid_request(
+                    "invalid_content_part",
+                    format!("unsupported content part type `{other}`"),
+                ));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Converts a `serde_json::Value` into a template [`Value`].

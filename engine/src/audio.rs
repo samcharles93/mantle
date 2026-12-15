@@ -20,6 +20,7 @@
 use std::fmt;
 
 use mantle_audio::FeatureExtractorConfig;
+pub use mantle_audio::{SAMPLE_RATE, decode_wav};
 use mantle_model::{HFConfig, ProcessorConfig};
 use mantle_ops::activations::exact_silu;
 use mantle_ops::attention::{

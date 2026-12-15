@@ -11,6 +11,7 @@ use axum::extract::{Path, State};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use mantle_app::template::{Message, ToolCall, Value};
+use mantle_engine::multimodal::MediaInput;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -21,9 +22,10 @@ use super::store::{ResponseRecord, ResponseStore};
 use super::wire::{
     MantleRunMeta, MappedSseStream, StopInput, StreamEncoder, apply_instructions,
     apply_tool_choice, assistant_message_from_outcome, collect_outcome, extract_text_from_content,
-    is_unsupported_media_type, make_tool_call, normalize_optional_model, normalize_role,
-    normalize_tools, parse_reasoning_effort, parse_tool_arguments, resolve_tool_name,
-    sse_keepalive, tool_call_arguments_json, unix_timestamp_secs, validate_sampling,
+    is_unsupported_media_type, make_tool_call, message_content, normalize_optional_model,
+    normalize_role, normalize_tools, parse_reasoning_effort, parse_tool_arguments,
+    resolve_tool_name, sse_keepalive, tool_call_arguments_json, unix_timestamp_secs,
+    validate_sampling,
 };
 
 #[derive(Debug, Deserialize)]
@@ -117,7 +119,7 @@ pub(crate) async fn create_response(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let mut messages = match previous_response_id.as_deref() {
+    let (mut messages, mut media) = match previous_response_id.as_deref() {
         Some(prev_id) => {
             let parent = state.store.get(prev_id).ok_or_else(|| {
                 ApiError::not_found(
@@ -125,14 +127,14 @@ pub(crate) async fn create_response(
                     format!("previous response not found: {prev_id}"),
                 )
             })?;
-            parent.messages.clone()
+            (parent.messages.clone(), Arc::clone(&parent.media))
         }
-        None => Vec::new(),
+        None => (Vec::new(), Arc::default()),
     };
 
     apply_instructions(&mut messages, req.instructions.as_deref());
     if let Some(input) = req.input {
-        append_input_messages(&mut messages, input)?;
+        append_input_messages(&mut messages, &mut media, input)?;
     }
     if messages.is_empty() {
         return Err(ApiError::invalid_request(
@@ -154,6 +156,7 @@ pub(crate) async fn create_response(
         final_only: !req.stream,
         model: normalize_optional_model(req.model),
         messages: messages.into_iter().map(Arc::unwrap_or_clone).collect(),
+        media: Arc::clone(&media),
         tools,
         max_output_tokens: req.max_output_tokens,
         sampling,
@@ -190,6 +193,7 @@ pub(crate) async fn create_response(
                 created_at,
                 previous_response_id,
                 history,
+                media,
                 response_store: Arc::clone(&state.store),
             },
             next_index: 0,
@@ -222,6 +226,7 @@ pub(crate) async fn create_response(
         created_at,
         model: outcome.model,
         messages: stored_messages,
+        media,
         response: payload_value,
     });
     Ok(response)
@@ -258,6 +263,7 @@ pub(crate) async fn delete_response(
 
 fn append_input_messages(
     messages: &mut Vec<Arc<Message>>,
+    media: &mut Arc<MediaInput>,
     input: ResponsesInput,
 ) -> Result<(), ApiError> {
     match input {
@@ -364,15 +370,12 @@ fn append_input_messages(
                                 )
                             })?;
                         let role = normalize_role(role_raw)?;
-                        let text = match obj.get("content") {
-                            Some(content) => extract_text_from_content(content)?,
-                            None => String::new(),
-                        };
+                        let content = message_content(role, obj.get("content"), media)?;
                         if role == "assistant" {
                             let reasoning_content = pending_reasoning.take();
                             messages.push(Arc::new(Message {
                                 role: "assistant".to_string(),
-                                content: Some(Value::String(text)),
+                                content: Some(content),
                                 reasoning_content,
                                 ..Message::default()
                             }));
@@ -380,7 +383,7 @@ fn append_input_messages(
                             flush_pending_reasoning(messages, &mut pending_reasoning);
                             messages.push(Arc::new(Message {
                                 role: role.to_string(),
-                                content: Some(Value::String(text)),
+                                content: Some(content),
                                 ..Message::default()
                             }));
                         }
@@ -567,6 +570,7 @@ struct ResponsesStreamMeta {
     created_at: i64,
     previous_response_id: Option<String>,
     history: Option<Vec<Arc<Message>>>,
+    media: Arc<MediaInput>,
     response_store: Arc<ResponseStore>,
 }
 
@@ -768,6 +772,7 @@ impl StreamEncoder for ResponsesEncoder {
                         created_at: self.meta.created_at,
                         model: outcome.model,
                         messages: stored_messages,
+                        media: Arc::clone(&self.meta.media),
                         response: payload_value,
                     });
                 }

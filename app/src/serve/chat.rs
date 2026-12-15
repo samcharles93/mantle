@@ -2,12 +2,14 @@
 //! Main Slot generation pipeline with `/v1/responses`.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use mantle_app::template::{Message, ToolCall, Value};
+use mantle_engine::multimodal::MediaInput;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -16,10 +18,9 @@ use super::error::ApiError;
 use super::slots::{GenerateJob, GenerateOutcome, StreamEvent};
 use super::wire::{
     MantleRunMeta, MappedSseStream, StopInput, StreamEncoder, apply_tool_choice, collect_outcome,
-    extract_text_from_content, finish_reason_for, make_tool_call, normalize_optional_model,
-    normalize_role, normalize_tools, parse_reasoning_effort, parse_tool_arguments,
-    resolve_tool_name, sse_keepalive, tool_call_arguments_json, unix_timestamp_secs,
-    validate_sampling,
+    finish_reason_for, make_tool_call, message_content, normalize_optional_model, normalize_role,
+    normalize_tools, parse_reasoning_effort, parse_tool_arguments, resolve_tool_name,
+    sse_keepalive, tool_call_arguments_json, unix_timestamp_secs, validate_sampling,
 };
 
 #[derive(Debug, Deserialize)]
@@ -201,7 +202,8 @@ pub(crate) async fn create_chat_completion(
         ));
     }
 
-    let messages = convert_messages(&req.messages)?;
+    let mut media = Arc::default();
+    let messages = convert_messages(&req.messages, &mut media)?;
     let normalized_tools = normalize_tools(&req.tools)?;
     let tools = apply_tool_choice(normalized_tools, req.tool_choice.as_ref())?;
     let sampling = validate_sampling(req.temperature, req.top_p)?;
@@ -217,6 +219,7 @@ pub(crate) async fn create_chat_completion(
         final_only: !req.stream,
         model: normalize_optional_model(req.model),
         messages,
+        media,
         tools,
         max_output_tokens,
         sampling,
@@ -293,14 +296,14 @@ pub(crate) async fn create_chat_completion(
     Ok(Json(response).into_response())
 }
 
-fn convert_messages(inputs: &[ChatMessageInput]) -> Result<Vec<Message>, ApiError> {
+fn convert_messages(
+    inputs: &[ChatMessageInput],
+    media: &mut Arc<MediaInput>,
+) -> Result<Vec<Message>, ApiError> {
     let mut messages = Vec::with_capacity(inputs.len());
     for (idx, input) in inputs.iter().enumerate() {
         let role = normalize_role(&input.role)?;
-        let content_text = match input.content.as_ref() {
-            Some(raw) => extract_text_from_content(raw)?,
-            None => String::new(),
-        };
+        let content = message_content(role, input.content.as_ref(), media)?;
         let mut tool_calls = Vec::new();
         if role == "assistant" {
             for (call_idx, call) in input.tool_calls.iter().enumerate() {
@@ -354,10 +357,13 @@ fn convert_messages(inputs: &[ChatMessageInput]) -> Result<Vec<Message>, ApiErro
             None
         };
 
-        let content = if role == "assistant" && content_text.is_empty() && !tool_calls.is_empty() {
+        let content = if role == "assistant"
+            && matches!(&content, Value::String(s) if s.is_empty())
+            && !tool_calls.is_empty()
+        {
             None
         } else {
-            Some(Value::String(content_text))
+            Some(content)
         };
 
         messages.push(Message {

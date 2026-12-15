@@ -914,6 +914,80 @@ mod tests {
     }
 
     #[test]
+    fn audio_blocks_reach_the_slot_in_order_and_survive_response_chaining() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        run_async(async {
+            let loader = Arc::new(MockLoader::new());
+            let server = TestServer::start("audio", loader.clone(), 4).await;
+            let wav = include_bytes!("../../../testdata/audio/lfm3omni_test.wav");
+            let clip = json!({"type":"input_audio","input_audio":{"format":"wav","data":STANDARD.encode(wav)}});
+            let user = json!({"role":"user","content":[
+                {"type":"text","text":"before"}, clip, {"type":"input_text","text":"after"}
+            ]});
+            let (status, _, reply) = req_json(
+                server.addr,
+                "POST",
+                "/v1/chat/completions".into(),
+                Some(json!({"messages":[user]})),
+            )
+            .await;
+            assert_eq!(status, 200, "{reply}");
+            for stream in [false, true] {
+                let response = req_raw(
+                    server.addr,
+                    "POST",
+                    "/v1/responses".into(),
+                    Some(json!({"input":[user],"stream":stream})),
+                )
+                .await;
+                assert_eq!(response.status, 200, "{}", response.body);
+                let payload: serde_json::Value = if stream {
+                    let frames = parse_sse_frames(&response.body);
+                    let last: serde_json::Value =
+                        serde_json::from_str(&frames.last().unwrap().1).unwrap();
+                    last["response"].clone()
+                } else {
+                    serde_json::from_str(&response.body).unwrap()
+                };
+                let (status, _, child) = req_json(
+                    server.addr,
+                    "POST",
+                    "/v1/responses".into(),
+                    Some(json!({"input":"again","previous_response_id":payload["id"]})),
+                )
+                .await;
+                assert_eq!(status, 200, "{child}");
+            }
+            {
+                let jobs = loader.recorded_jobs.lock().unwrap();
+                assert_eq!(jobs.len(), 5);
+                for job in jobs.iter() {
+                    assert_eq!(job.media.audio.len(), 1);
+                    assert_eq!(job.media.audio[0], wav.as_slice());
+                    assert_eq!(
+                        serde_json::to_value(&job.messages[0].content).unwrap(),
+                        json!([
+                            {"type":"text","text":"before"}, {"type":"audio"}, {"type":"text","text":"after"}
+                        ])
+                    );
+                }
+            }
+            for (format, data, code) in [
+                ("wav", "!", "invalid_audio"),
+                ("wav", "YWJj", "invalid_audio"),
+                ("mp3", "YWJj", "unsupported_media"),
+            ] {
+                let (status, _, err) = req_json(server.addr, "POST", "/v1/chat/completions".into(),
+                    Some(json!({"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"format":format,"data":data}}]}]}))).await;
+                assert_eq!(status, 400);
+                assert_eq!(err["error"]["code"], code);
+            }
+            assert_eq!(loader.recorded_jobs.lock().unwrap().len(), 5);
+            server.shutdown().await;
+        });
+    }
+
+    #[test]
     fn chat_completions_non_streaming_and_streaming_wire_contract() {
         run_async(async {
             let loader = Arc::new(MockLoader::new());

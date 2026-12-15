@@ -7,6 +7,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mantle_app::template::Message;
+use mantle_engine::multimodal::MediaInput;
 
 /// One stored response turn and the canonical conversation history through it.
 #[derive(Clone, Debug)]
@@ -19,6 +20,7 @@ pub(crate) struct ResponseRecord {
     #[allow(dead_code)]
     pub model: String,
     pub messages: Vec<Arc<Message>>,
+    pub media: Arc<MediaInput>,
     pub response: serde_json::Value,
 }
 
@@ -142,6 +144,7 @@ mod tests {
             created_at: 1_700_000_000,
             model: "test-model".to_string(),
             messages: Vec::new(),
+            media: Arc::default(),
             response: serde_json::json!({"id": id}),
         }
     }

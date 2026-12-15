@@ -96,6 +96,7 @@ pub(crate) struct GenerateJob {
     pub final_only: bool,
     pub model: Option<String>,
     pub messages: Vec<Message>,
+    pub media: Arc<MediaInput>,
     pub tools: Vec<Value>,
     pub max_output_tokens: Option<usize>,
     pub sampling: SamplerOverrides,
@@ -576,13 +577,9 @@ impl SlotSession for LoadedSession {
         let ran = self
             .loaded
             .turns
-            .turn(
-                &rendered.text,
-                &MediaInput::default(),
-                steps,
-                cancel,
-                &mut |chunk| acc.push_chunk(chunk, cancel, emit),
-            )
+            .turn(&rendered.text, &job.media, steps, cancel, &mut |chunk| {
+                acc.push_chunk(chunk, cancel, emit)
+            })
             .inspect_err(|_| self.loaded.turns.reset())
             .map_err(ApiError::from_engine_error)?;
         let stats = ran.result.stats;
@@ -1497,7 +1494,7 @@ fn run_main_worker(
                 let session = active.as_deref_mut().expect("active session loaded");
                 // Prompt lookup requires the session generator, not independent
                 // one-token steps. Never enqueue more than this driver can run.
-                let capacity = if opts.lookup == 0 {
+                let capacity = if opts.lookup == 0 && job.media.is_empty() {
                     session.batch_capacity()
                 } else {
                     0
@@ -1515,11 +1512,13 @@ fn run_main_worker(
                                 job: next_job,
                                 cancel: next_cancel,
                                 tx: next_tx,
-                            }) if next_target.id == target_id => Some(BatchGenerateRequest {
-                                job: next_job,
-                                cancel: next_cancel,
-                                tx: next_tx,
-                            }),
+                            }) if next_target.id == target_id && next_job.media.is_empty() => {
+                                Some(BatchGenerateRequest {
+                                    job: next_job,
+                                    cancel: next_cancel,
+                                    tx: next_tx,
+                                })
+                            }
                             Ok(other) => {
                                 pending.push_back(other);
                                 None
@@ -2264,6 +2263,7 @@ pub(crate) mod tests {
         GenerateJob {
             final_only: false,
             model: Some("tiny".to_string()),
+            media: Arc::default(),
             messages: vec![Message {
                 role: "user".to_string(),
                 content: Some(Value::from(serde_json::Value::String(text.to_string()))),

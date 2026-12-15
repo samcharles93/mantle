@@ -96,6 +96,13 @@ impl ApiError {
         let lower = message.to_ascii_lowercase();
         if lower.contains("context full") || lower.contains("context length exceeded") {
             Self::context_length_exceeded(message)
+        } else if lower.contains("no audio tower")
+            || lower.contains("audio tower declared")
+            || lower.contains("cannot take images, video or audio")
+        {
+            Self::invalid_request("unsupported_media", message)
+        } else if lower.starts_with("audio clip ") || lower.contains("audio placeholder(s)") {
+            Self::invalid_request("invalid_audio", message)
         } else {
             Self::internal(message)
         }
