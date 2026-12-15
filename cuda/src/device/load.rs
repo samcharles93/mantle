@@ -147,18 +147,19 @@ impl DeviceModel {
             })
             .and_then(|v| v.checked_add(mtp_verify_scratch))
             .ok_or_else(|| shape("residency", "scratch size overflows usize"))?;
-        let (moe_on_device, shared_on_device, router_on_device) = plan_all_moe_residency(
-            &instance,
-            placement,
-            options.kv_type,
-            loop_passes,
-            budget,
-            scratch_bytes,
-            options.fit_context.is_some(),
-            options.vram_budget.is_some(),
-            floor_context,
-            requested,
-        )?;
+        let (moe_on_device, shared_on_device, router_on_device, pool_experts) =
+            plan_all_moe_residency(
+                &instance,
+                placement,
+                options.kv_type,
+                loop_passes,
+                budget,
+                scratch_bytes,
+                options.fit_context.is_some(),
+                options.vram_budget.is_some(),
+                floor_context,
+                requested,
+            )?;
         let planned_matrices =
             planned_weight_bytes_with(&instance, false, &moe_on_device, &shared_on_device)?;
         let (aux_bytes, aux_tensors) = planned_aux_bytes_with(
@@ -166,6 +167,7 @@ impl DeviceModel {
             &moe_on_device,
             &shared_on_device,
             &router_on_device,
+            &pool_experts,
             loop_passes,
         )?;
         let planned_weights = planned_matrices
@@ -304,6 +306,7 @@ impl DeviceModel {
                 moe_on_device[index],
                 router_on_device[index],
                 shared_on_device[index],
+                pool_experts[index],
                 &mut cache,
                 &mut v_ones_cache,
             )?);
@@ -619,6 +622,7 @@ pub(super) fn upload_layer(
     moe_on_device: bool,
     router_on_device: bool,
     shared_on_device: bool,
+    pool_experts: usize,
     cache: &mut WeightCache,
     v_ones_cache: &mut HashMap<usize, Rc<DeviceBuffer>>,
 ) -> Result<DeviceLayer, DeviceError> {
@@ -640,6 +644,7 @@ pub(super) fn upload_layer(
             instance.config.embedding_length,
             router_on_device,
             shared_on_device,
+            pool_experts,
             cache,
         )?)),
         Some(block) => DeviceFfn::DeviceRouted(Box::new(DeviceRoutedFfn::from_moe(

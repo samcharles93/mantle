@@ -320,6 +320,7 @@ pub(super) fn host_placement_running_base(
         moe_on_device,
         shared_on_device,
         router_on_device,
+        &[],
         loop_passes,
     )?;
     let kv_reserve = moe_kv_reserve(
@@ -496,8 +497,169 @@ pub(super) fn plan_host_shared_placement_with_routers(
     Ok(shared_on_device)
 }
 
-/// `(moe_on_device, shared_on_device, router_on_device)`, one entry per layer.
-pub(super) type LayerResidency = (Vec<bool>, Vec<bool>, Vec<bool>);
+/// Device VRAM kept free beyond the plan so batched prefill scratch and the
+/// driver's own allocations still fit after expert pools take the leftover.
+const EXPERT_POOL_HEADROOM: usize = 64 << 20;
+
+/// Planned device bytes of a host-routed layer's expert pool at `cap`
+/// experts, including the host-routed output buffer it needs to add a CPU
+/// partial result onto a GPU one.
+fn host_expert_pool_cost(
+    moe: &MoELayer,
+    hidden: usize,
+    shared_on_device: bool,
+    cap: usize,
+) -> Result<usize, DeviceError> {
+    if cap == 0 {
+        return Ok(0);
+    }
+    let (pool, _) = planned_host_pool_bytes(moe, hidden, shared_on_device, cap)?;
+    Ok(pool + if shared_on_device { 0 } else { hidden * 4 })
+}
+
+/// Gives the leftover VRAM budget to the host-routed layers that can stream
+/// experts through a device pool, as many experts per layer as fit. Layers
+/// that receive a pool drop their planned device host router, which the pool's
+/// own router replaces.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_host_expert_pools(
+    instance: &Instance,
+    moe_on_device: &[bool],
+    shared_on_device: &[bool],
+    router_on_device: &mut [bool],
+    kv_type: DeviceKvType,
+    loop_passes: usize,
+    budget: usize,
+    scratch_bytes: usize,
+    has_fit_context: bool,
+    custom_budget: bool,
+    floor_context: usize,
+    requested: usize,
+) -> Result<Vec<usize>, DeviceError> {
+    struct PoolCandidate {
+        index: usize,
+        experts: usize,
+        expert_bytes: usize,
+        fixed: usize,
+        saved_router: usize,
+        cap: usize,
+    }
+    let n = instance.layers.len();
+    let mut pools = vec![0usize; n];
+    let hidden = instance.config.embedding_length;
+    let mut plans: Vec<PoolCandidate> = Vec::new();
+    for (index, layer) in instance.layers.iter().enumerate() {
+        if moe_on_device[index] {
+            continue;
+        }
+        let Some(moe) = &layer.moe else { continue };
+        if !supports_expert_pool(moe, hidden, shared_on_device[index]) {
+            continue;
+        }
+        let experts = moe.experts.len();
+        if experts < 2 {
+            continue;
+        }
+        let shared = shared_on_device[index];
+        let (one, _) = planned_host_pool_bytes(moe, hidden, shared, 1)?;
+        let (two, _) = planned_host_pool_bytes(moe, hidden, shared, 2)?;
+        let expert_bytes = two.saturating_sub(one);
+        if expert_bytes == 0 {
+            continue;
+        }
+        let fixed = host_expert_pool_cost(moe, hidden, shared, 1)?.saturating_sub(expert_bytes);
+        let saved_router = if router_on_device[index] {
+            DeviceHostRouter::planned_aux_bytes(moe, hidden).0
+        } else {
+            0
+        };
+        plans.push(PoolCandidate {
+            index,
+            experts,
+            expert_bytes,
+            fixed,
+            saved_router,
+            cap: 0,
+        });
+    }
+    if plans.is_empty() {
+        return Ok(pools);
+    }
+    let running = host_placement_running_base(
+        instance,
+        moe_on_device,
+        shared_on_device,
+        router_on_device,
+        kv_type,
+        loop_passes,
+        scratch_bytes,
+        has_fit_context,
+        custom_budget,
+        floor_context,
+        requested,
+    )?;
+    let usable = budget
+        .saturating_sub(running)
+        .saturating_sub(EXPERT_POOL_HEADROOM) as i128;
+    if usable <= 0 {
+        return Ok(pools);
+    }
+    let delta = |p: &PoolCandidate| -> i128 {
+        if p.cap == 0 {
+            0
+        } else {
+            (p.fixed + p.cap * p.expert_bytes) as i128 - p.saved_router as i128
+        }
+    };
+    let share = usable / plans.len() as i128;
+    let mut total: i128 = 0;
+    for p in plans.iter_mut() {
+        let allow = share + p.saved_router as i128;
+        if allow > p.fixed as i128 {
+            let cap = ((allow - p.fixed as i128) / p.expert_bytes as i128) as usize;
+            p.cap = cap.min(p.experts);
+        }
+        total += delta(p);
+    }
+    while total > usable {
+        let Some(p) = plans.iter_mut().filter(|p| p.cap > 0).max_by_key(|p| p.cap) else {
+            break;
+        };
+        p.cap -= 1;
+        total = plans.iter().map(delta).sum();
+    }
+    loop {
+        let mut grew = false;
+        for p in plans.iter_mut() {
+            if p.cap >= p.experts {
+                continue;
+            }
+            let before = delta(p);
+            p.cap += 1;
+            let increase = delta(p) - before;
+            if total + increase > usable {
+                p.cap -= 1;
+                continue;
+            }
+            total += increase;
+            grew = true;
+        }
+        if !grew {
+            break;
+        }
+    }
+    for p in &plans {
+        if p.cap > 0 {
+            pools[p.index] = p.cap;
+            router_on_device[p.index] = false;
+        }
+    }
+    Ok(pools)
+}
+
+/// `(moe_on_device, shared_on_device, router_on_device, pool_experts)`, one
+/// entry per layer.
+pub(super) type LayerResidency = (Vec<bool>, Vec<bool>, Vec<bool>, Vec<usize>);
 
 /// Plans `(moe_on_device, shared_on_device, router_on_device)` across all
 /// layers in descending heat-density order (always-on routers first, always-on
@@ -519,7 +681,7 @@ pub(super) fn plan_all_moe_residency(
     match placement {
         MoePlacement::DeviceOnly => {
             let moe_on_device = instance.layers.iter().map(|l| l.moe.is_some()).collect();
-            Ok((moe_on_device, vec![false; n], vec![false; n]))
+            Ok((moe_on_device, vec![false; n], vec![false; n], vec![0; n]))
         }
         MoePlacement::HostOnly => {
             let moe_on_device = vec![false; n];
@@ -550,7 +712,12 @@ pub(super) fn plan_all_moe_residency(
                 floor_context,
                 requested,
             )?;
-            Ok((moe_on_device, shared_on_device, router_on_device))
+            Ok((
+                moe_on_device,
+                shared_on_device,
+                router_on_device,
+                vec![0; n],
+            ))
         }
         MoePlacement::Auto => {
             let mut moe_on_device = vec![false; n];
@@ -660,7 +827,21 @@ pub(super) fn plan_all_moe_residency(
                     running = upgraded;
                 }
             }
-            Ok((moe_on_device, shared_on_device, router_on_device))
+            let pools = plan_host_expert_pools(
+                instance,
+                &moe_on_device,
+                &shared_on_device,
+                &mut router_on_device,
+                kv_type,
+                loop_passes,
+                budget,
+                scratch_bytes,
+                has_fit_context,
+                custom_budget,
+                floor_context,
+                requested,
+            )?;
+            Ok((moe_on_device, shared_on_device, router_on_device, pools))
         }
     }
 }

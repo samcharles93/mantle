@@ -3422,7 +3422,7 @@ fn run_looped_layer(
                 Cost::traffic(0),
                 "L{index} routed_ffn [1 row]"
             );
-            host.run(cuda, &ls.mlp_normed, &mut scratch.proj)?;
+            host.run_with_shared(cuda, blas, mode, &ls.mlp_normed, &mut scratch.proj)?;
             ran_routed = true;
         }
         DeviceFfn::DeviceRouted(routed) => {
@@ -5227,7 +5227,14 @@ fn prefill_looped_layer(
                 Cost::traffic(0),
                 "L{index} routed_ffn [{n} rows]"
             );
-            host.run_batch(cuda, &batch.mlp_normed, &mut batch.proj, n)?;
+            host.run_batch_streamed(
+                gemm,
+                &mut batch.moe,
+                &batch.mlp_normed,
+                &mut batch.proj,
+                n,
+                !record_rollback,
+            )?;
             ran_routed = true;
         }
         DeviceFfn::DeviceRouted(routed) => {

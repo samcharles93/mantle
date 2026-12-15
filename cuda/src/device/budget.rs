@@ -302,6 +302,7 @@ pub(super) fn planned_aux_bytes(
         moe_on_device,
         shared_on_device,
         &no_routers,
+        &[],
         loop_passes,
     )
 }
@@ -311,6 +312,7 @@ pub(super) fn planned_aux_bytes_with(
     moe_on_device: &[bool],
     shared_on_device: &[bool],
     router_on_device: &[bool],
+    pool_experts: &[usize],
     loop_passes: usize,
 ) -> Result<(usize, usize), DeviceError> {
     let mut bytes = 0usize;
@@ -365,13 +367,30 @@ pub(super) fn planned_aux_bytes_with(
                     .ok_or_else(|| shape("residency", "device MoE size overflows usize"))?;
                 count += moe_tensors;
             } else {
-                if router_on_device[index] {
+                let pool_cap = pool_experts.get(index).copied().unwrap_or(0);
+                if router_on_device[index] && pool_cap == 0 {
                     let (router_bytes, router_tensors) =
                         DeviceHostRouter::planned_aux_bytes(moe, hidden);
                     bytes = bytes.checked_add(router_bytes).ok_or_else(|| {
                         shape("residency", "device host router size overflows usize")
                     })?;
                     count += router_tensors;
+                }
+                if pool_cap > 0 {
+                    let (pool_bytes, pool_tensors) =
+                        planned_host_pool_bytes(moe, hidden, shared_on_device[index], pool_cap)?;
+                    let routed_out_bytes = if shared_on_device[index] {
+                        0
+                    } else {
+                        hidden.checked_mul(4).ok_or_else(|| {
+                            shape("residency", "host routed output size overflows usize")
+                        })?
+                    };
+                    bytes = bytes
+                        .checked_add(pool_bytes)
+                        .and_then(|v| v.checked_add(routed_out_bytes))
+                        .ok_or_else(|| shape("residency", "expert pool size overflows usize"))?;
+                    count += pool_tensors + usize::from(!shared_on_device[index]);
                 }
                 if shared_on_device[index]
                     && let Some(shared) = &moe.shared

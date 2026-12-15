@@ -1310,6 +1310,400 @@ impl TableExpertLayout {
     }
 }
 
+/// Geometry of one stacked level-table matrix when its experts are split
+/// across fixed-size slots of a device pool.
+struct StackedPoolGeometry {
+    expert_q_bytes: usize,
+    expert_scale_elems: usize,
+    groups_per_row: usize,
+    gshift: i32,
+    format: TableFormat,
+    cols: usize,
+}
+
+fn stacked_pool_geometry(
+    mat: &Mat,
+    experts: usize,
+    rows_per_expert: usize,
+) -> Result<StackedPoolGeometry, CudaError> {
+    const OP: &str = "stacked_pool_geometry";
+    let reg = table_mat_regions(mat)?;
+    if experts == 0 || rows_per_expert == 0 || mat.rows != experts * rows_per_expert {
+        return Err(CudaError::invalid(OP, "stacked expert shape mismatch"));
+    }
+    let expert_q_bytes = reg
+        .format
+        .data_bytes(rows_per_expert, reg.blocks_per_row)
+        .ok_or_else(|| CudaError::invalid(OP, "expert data size overflows"))?;
+    Ok(StackedPoolGeometry {
+        expert_q_bytes,
+        expert_scale_elems: rows_per_expert * reg.groups_per_row,
+        groups_per_row: reg.groups_per_row,
+        gshift: (reg.format.group() >> 5).trailing_zeros() as i32,
+        format: reg.format,
+        cols: reg.cols,
+    })
+}
+
+fn pool_expert_desc(geo: &StackedPoolGeometry, slot: usize) -> ffi::QuantTableExpertDesc {
+    ffi::QuantTableExpertDesc {
+        q_off: (slot * geo.expert_q_bytes) as u64,
+        scale_off: (slot * geo.expert_scale_elems) as u64,
+        groups_per_row: geo.groups_per_row as i32,
+        gshift: geo.gshift,
+        format: geo.format.code(),
+        pad: 0,
+    }
+}
+
+impl TableExpertMatrix {
+    fn pool_stacked(
+        cuda: &Cuda,
+        mat: &Mat,
+        experts: usize,
+        rows_per_expert: usize,
+        cap: usize,
+    ) -> Result<(Self, StackedPoolGeometry), CudaError> {
+        const OP: &str = "TableExpertMatrix::pool_stacked";
+        if cap == 0 || cap > experts {
+            return Err(CudaError::invalid(
+                OP,
+                format!("pool caps at {cap} of {experts} experts"),
+            ));
+        }
+        let geo = stacked_pool_geometry(mat, experts, rows_per_expert)?;
+        let descs: Vec<ffi::QuantTableExpertDesc> = (0..experts)
+            .map(|e| pool_expert_desc(&geo, e % cap))
+            .collect();
+        let desc_bytes = encode_descs(&descs);
+        let q = cuda.alloc_u8(
+            cap.checked_mul(geo.expert_q_bytes)
+                .ok_or_else(|| CudaError::invalid(OP, "expert pool overflows"))?,
+        )?;
+        let scales = cuda.alloc_f16(
+            cap.checked_mul(geo.expert_scale_elems)
+                .ok_or_else(|| CudaError::invalid(OP, "expert scale pool overflows"))?,
+        )?;
+        let desc = cuda.alloc_u8(desc_bytes.len())?;
+        desc.upload_bytes(cuda, &desc_bytes)?;
+        Ok((
+            Self {
+                q,
+                scales,
+                desc,
+                experts,
+                rows: rows_per_expert,
+                cols: geo.cols,
+                uniform_format: Some(geo.format),
+                wants_rht64: geo.format.wants_rht64(),
+            },
+            geo,
+        ))
+    }
+
+    /// Copies each `(expert, slot)` pair out of a stacked matrix into this
+    /// pool's buffers. Copies are queued on the stream.
+    fn pool_load(
+        &self,
+        cuda: &Cuda,
+        mat: &Mat,
+        geo: &StackedPoolGeometry,
+        pairs: &[(usize, usize)],
+    ) -> Result<(), CudaError> {
+        const OP: &str = "TableExpertMatrix::pool_load";
+        let reg = table_mat_regions(mat)?;
+        let scale_bytes = geo
+            .expert_scale_elems
+            .checked_mul(2)
+            .ok_or_else(|| CudaError::invalid(OP, "expert scale size overflows"))?;
+        for &(expert, slot) in pairs {
+            let q_start = expert
+                .checked_mul(geo.expert_q_bytes)
+                .ok_or_else(|| CudaError::invalid(OP, "expert data offset overflows"))?;
+            let s_start = expert
+                .checked_mul(scale_bytes)
+                .ok_or_else(|| CudaError::invalid(OP, "expert scale offset overflows"))?;
+            let q_end = q_start
+                .checked_add(geo.expert_q_bytes)
+                .ok_or_else(|| CudaError::invalid(OP, "expert data end overflows"))?;
+            let s_end = s_start
+                .checked_add(scale_bytes)
+                .ok_or_else(|| CudaError::invalid(OP, "expert scale end overflows"))?;
+            let q_slice = reg
+                .data
+                .get(q_start..q_end)
+                .ok_or_else(|| CudaError::invalid(OP, "expert data outside the matrix"))?;
+            let s_slice = reg
+                .scales
+                .get(s_start..s_end)
+                .ok_or_else(|| CudaError::invalid(OP, "expert scales outside the matrix"))?;
+            self.q
+                .upload_bytes_at(cuda, slot * geo.expert_q_bytes, q_slice)?;
+            self.scales
+                .upload_bytes_at(cuda, slot * geo.expert_scale_elems, s_slice)?;
+        }
+        Ok(())
+    }
+
+    fn pool_rewrite_descs(
+        &self,
+        cuda: &Cuda,
+        descs: &[ffi::QuantTableExpertDesc],
+    ) -> Result<(), CudaError> {
+        let bytes = encode_descs(descs);
+        if bytes.len() != self.desc.byte_len() {
+            return Err(CudaError::invalid(
+                "TableExpertMatrix::pool_rewrite_descs",
+                "descriptor count does not match the pool",
+            ));
+        }
+        self.desc.upload_bytes(cuda, &bytes)
+    }
+}
+
+/// Bounded device pool over a stacked level-table MoE layer's experts.
+///
+/// Holds at most `cap` experts in one quantised-data/scale buffer pair while
+/// the descriptor table still covers every expert id, so the grouped batch and
+/// direct single-token kernels run unchanged over the experts loaded at the
+/// moment:
+///
+/// - chunk streaming maps expert `e` to slot `e % cap` and streams aligned
+///   expert ranges through the pool once per prefill chunk;
+/// - a hot set maps each resident expert to its own slot and remaps every
+///   other descriptor onto slot 0 (a valid weight slice whose route weight is
+///   zeroed by the caller).
+pub struct TableExpertPool {
+    layout: TableExpertLayout,
+    gu_geo: StackedPoolGeometry,
+    dn_geo: StackedPoolGeometry,
+    experts: usize,
+    intermediate: usize,
+    hidden: usize,
+    cap: usize,
+    aligned: bool,
+    resident: Vec<usize>,
+}
+
+impl TableExpertPool {
+    /// Builds a pool for a stacked `nq4`/`tq` MoE layer whose experts fit
+    /// `cap` at a time.
+    pub fn new_stacked(
+        cuda: &Cuda,
+        gate_up: &Mat,
+        down: &Mat,
+        experts: usize,
+        intermediate: usize,
+        hidden: usize,
+        layout: TableGateUpLayout,
+        cap: usize,
+    ) -> Result<Self, CudaError> {
+        const OP: &str = "TableExpertPool::new_stacked";
+        if experts == 0 || intermediate == 0 || hidden == 0 || cap == 0 || cap > experts {
+            return Err(CudaError::invalid(OP, "invalid expert pool shape"));
+        }
+        let (gate_up_matrix, gu_geo) =
+            TableExpertMatrix::pool_stacked(cuda, gate_up, experts, 2 * intermediate, cap)?;
+        let (down_matrix, dn_geo) =
+            TableExpertMatrix::pool_stacked(cuda, down, experts, hidden, cap)?;
+        if down_matrix.cols() != intermediate {
+            return Err(CudaError::invalid(OP, "down matrix width mismatch"));
+        }
+        Ok(Self {
+            layout: TableExpertLayout::Stacked {
+                gate_up: gate_up_matrix,
+                down: down_matrix,
+                layout,
+            },
+            gu_geo,
+            dn_geo,
+            experts,
+            intermediate,
+            hidden,
+            cap,
+            aligned: true,
+            resident: vec![usize::MAX; cap],
+        })
+    }
+
+    /// Device bytes the pool allocates, for the residency plan.
+    pub fn planned_bytes(
+        gate_up: &Mat,
+        down: &Mat,
+        experts: usize,
+        intermediate: usize,
+        hidden: usize,
+        cap: usize,
+    ) -> Result<usize, CudaError> {
+        if cap > experts {
+            return Err(CudaError::invalid(
+                "TableExpertPool::planned_bytes",
+                "pool capacity exceeds expert count",
+            ));
+        }
+        let gu = stacked_pool_geometry(gate_up, experts, 2 * intermediate)?;
+        let dn = stacked_pool_geometry(down, experts, hidden)?;
+        let desc = experts * std::mem::size_of::<ffi::QuantTableExpertDesc>();
+        Ok(cap * gu.expert_q_bytes
+            + cap * gu.expert_scale_elems * 2
+            + desc
+            + cap * dn.expert_q_bytes
+            + cap * dn.expert_scale_elems * 2
+            + desc)
+    }
+
+    pub fn experts(&self) -> usize {
+        self.experts
+    }
+
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    pub fn intermediate(&self) -> usize {
+        self.intermediate
+    }
+
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    pub fn layout(&self) -> &TableExpertLayout {
+        &self.layout
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.layout.byte_len()
+    }
+
+    /// True when the pool holds an arbitrary resident set (a decode hot set)
+    /// rather than aligned streaming chunks.
+    pub fn is_hot(&self) -> bool {
+        !self.aligned
+    }
+
+    pub fn is_resident(&self, expert: usize) -> bool {
+        self.resident.contains(&expert)
+    }
+
+    /// Streams `ids` into aligned slots `e % cap`. Every id must share the
+    /// same residue range or the slots collide and the call fails.
+    pub fn upload_chunk(
+        &mut self,
+        cuda: &Cuda,
+        gate_up: &Mat,
+        down: &Mat,
+        ids: &[usize],
+    ) -> Result<(), CudaError> {
+        const OP: &str = "TableExpertPool::upload_chunk";
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut used = vec![false; self.cap];
+        for &expert in ids {
+            if expert >= self.experts {
+                return Err(CudaError::invalid(
+                    OP,
+                    format!("expert {expert} outside 0..{}", self.experts),
+                ));
+            }
+            let slot = expert % self.cap;
+            if used[slot] {
+                return Err(CudaError::invalid(
+                    OP,
+                    "chunk experts collide in one pool slot",
+                ));
+            }
+            used[slot] = true;
+        }
+        if !self.aligned {
+            let gu: Vec<_> = (0..self.experts)
+                .map(|e| pool_expert_desc(&self.gu_geo, e % self.cap))
+                .collect();
+            let dn: Vec<_> = (0..self.experts)
+                .map(|e| pool_expert_desc(&self.dn_geo, e % self.cap))
+                .collect();
+            let TableExpertLayout::Stacked {
+                gate_up: gu_mat,
+                down: dn_mat,
+                ..
+            } = &self.layout
+            else {
+                return Err(CudaError::invalid(OP, "pool layout is not stacked"));
+            };
+            gu_mat.pool_rewrite_descs(cuda, &gu)?;
+            dn_mat.pool_rewrite_descs(cuda, &dn)?;
+            self.aligned = true;
+        }
+        self.resident.fill(usize::MAX);
+        let pairs: Vec<(usize, usize)> = ids.iter().map(|&e| (e, e % self.cap)).collect();
+        for &(expert, slot) in &pairs {
+            self.resident[slot] = expert;
+        }
+        let TableExpertLayout::Stacked {
+            gate_up: gu_mat,
+            down: dn_mat,
+            ..
+        } = &self.layout
+        else {
+            return Err(CudaError::invalid(OP, "pool layout is not stacked"));
+        };
+        gu_mat.pool_load(cuda, gate_up, &self.gu_geo, &pairs)?;
+        dn_mat.pool_load(cuda, down, &self.dn_geo, &pairs)
+    }
+
+    /// Loads an arbitrary resident set, slot `i` holding `ids[i]`. Every
+    /// other expert's descriptor aliases slot 0 so a masked slot still reads a
+    /// valid weight slice.
+    pub fn upload_set(
+        &mut self,
+        cuda: &Cuda,
+        gate_up: &Mat,
+        down: &Mat,
+        ids: &[usize],
+    ) -> Result<(), CudaError> {
+        const OP: &str = "TableExpertPool::upload_set";
+        if ids.is_empty() || ids.len() > self.cap {
+            return Err(CudaError::invalid(OP, "resident set does not fit the pool"));
+        }
+        for (i, &expert) in ids.iter().enumerate() {
+            if expert >= self.experts || ids[..i].contains(&expert) {
+                return Err(CudaError::invalid(
+                    OP,
+                    "resident set has an out-of-range or repeated expert",
+                ));
+            }
+        }
+        let slot_of = |e: usize| ids.iter().position(|&id| id == e).unwrap_or(0);
+        let gu: Vec<_> = (0..self.experts)
+            .map(|e| pool_expert_desc(&self.gu_geo, slot_of(e)))
+            .collect();
+        let dn: Vec<_> = (0..self.experts)
+            .map(|e| pool_expert_desc(&self.dn_geo, slot_of(e)))
+            .collect();
+        let pairs: Vec<(usize, usize)> =
+            ids.iter().enumerate().map(|(slot, &e)| (e, slot)).collect();
+        let TableExpertLayout::Stacked {
+            gate_up: gu_mat,
+            down: dn_mat,
+            ..
+        } = &self.layout
+        else {
+            return Err(CudaError::invalid(OP, "pool layout is not stacked"));
+        };
+        gu_mat.pool_load(cuda, gate_up, &self.gu_geo, &pairs)?;
+        dn_mat.pool_load(cuda, down, &self.dn_geo, &pairs)?;
+        gu_mat.pool_rewrite_descs(cuda, &gu)?;
+        dn_mat.pool_rewrite_descs(cuda, &dn)?;
+        self.resident.fill(usize::MAX);
+        for (slot, &expert) in ids.iter().enumerate() {
+            self.resident[slot] = expert;
+        }
+        self.aligned = false;
+        Ok(())
+    }
+}
+
 /// Reusable device buffers for [`routed_table_ffn`] (zero host copies).
 pub struct TableRoutedScratch {
     logits: DeviceBuffer,
@@ -1405,6 +1799,32 @@ impl TableRoutedScratch {
             hidden,
             hidden.div_ceil(32),
         )
+    }
+
+    /// Replaces the routing buffers with host-selected expert ids and weights.
+    pub fn upload_routing(
+        &self,
+        cuda: &Cuda,
+        indices: &[i32],
+        weights: &[f32],
+    ) -> Result<(), CudaError> {
+        const OP: &str = "TableRoutedScratch::upload_routing";
+        self.indices.require_len(indices.len(), OP)?;
+        self.weights.require_len(weights.len(), OP)?;
+        // SAFETY: both host slices are initialised, and a pageable H2D copy
+        // staged by cudaMemcpyAsync has consumed them before the call returns.
+        let idx_bytes =
+            unsafe { std::slice::from_raw_parts(indices.as_ptr().cast::<u8>(), indices.len() * 4) };
+        let weight_bytes =
+            unsafe { std::slice::from_raw_parts(weights.as_ptr().cast::<u8>(), weights.len() * 4) };
+        self.indices.upload_bytes_at(cuda, 0, idx_bytes)?;
+        self.weights.upload_bytes_at(cuda, 0, weight_bytes)
+    }
+
+    pub(crate) fn routing_buffers(
+        &mut self,
+    ) -> (&mut DeviceBuffer, &mut DeviceBuffer, &mut DeviceBuffer) {
+        (&mut self.logits, &mut self.indices, &mut self.weights)
     }
 
     pub(crate) fn x_quant_buffers(&self) -> (&DeviceBuffer, &DeviceBuffer) {
@@ -1671,6 +2091,61 @@ pub(crate) fn routed_table_ffn_inner(
         activation,
         accumulate,
         pending_join,
+    )
+}
+
+/// Runs one token through a level-table FFN with the routing already in
+/// `scratch.indices`/`scratch.weights` (see
+/// [`TableRoutedScratch::upload_routing`]), writing `weight * expert(x)`
+/// summed over the slots into `out`.
+pub fn routed_table_ffn_prerouted(
+    cuda: &Cuda,
+    x: &DeviceBuffer,
+    layout: &TableExpertLayout,
+    top_k: usize,
+    activation: RoutedActivation,
+    scratch: &mut TableRoutedScratch,
+    out: &mut DeviceBuffer,
+    accumulate: bool,
+) -> Result<(), CudaError> {
+    const OP: &str = "routed_table_ffn_prerouted";
+    let hidden = layout.hidden();
+    if hidden == 0 || x.dtype() != DType::F32 || x.len() < hidden {
+        return Err(CudaError::invalid(
+            OP,
+            format!("x must hold at least {hidden} f32 values"),
+        ));
+    }
+    let x_bpr = hidden.div_ceil(32);
+    if layout.gate_up_wants_rht64() {
+        quant_decode_quantize_x_rht64(
+            cuda,
+            &mut scratch.x_xq,
+            &mut scratch.x_xs,
+            x,
+            hidden,
+            x_bpr,
+        )?;
+    } else {
+        quant_decode_quantize_x(cuda, &mut scratch.x_xq, &mut scratch.x_xs, x, hidden, x_bpr)?;
+    }
+    routed_table_direct_steps(
+        cuda,
+        OP,
+        layout,
+        &scratch.indices,
+        &scratch.weights,
+        scratch.x_xq.i8_const(OP)?,
+        scratch.x_xs.f32_const(OP)?,
+        &mut scratch.gate_up,
+        &mut scratch.act_xq,
+        &mut scratch.act_xs,
+        out,
+        1,
+        top_k,
+        activation,
+        accumulate,
+        None,
     )
 }
 
@@ -2892,6 +3367,436 @@ pub fn routed_table_ffn_batch(
     bufs.chunk_in = Some(chunk_in);
     bufs.chunk_out = Some(chunk_out);
     result
+}
+
+/// Plan pointers for the tile range `tile_offset .. tile_offset + tile_count`
+/// of a full grouped plan uploaded by `build_expert_groups`. Tile offsets stay
+/// in global sorted-row coordinates so the chunk kernels write into the same
+/// slot rows a single-kernel run would.
+fn pooled_plan_ptrs(
+    plan: &DeviceBuffer,
+    num_tiles: usize,
+    total_active: usize,
+    tile_offset: usize,
+    tile_count: usize,
+    op: &'static str,
+) -> Result<PlanPtrs, CudaError> {
+    let need = 3 * num_tiles + 2 * total_active;
+    plan.require_len(need, op)?;
+    let end = tile_offset
+        .checked_add(tile_count)
+        .ok_or_else(|| CudaError::invalid(op, "tile range overflows"))?;
+    if tile_count == 0 || end > num_tiles {
+        return Err(CudaError::invalid(op, "tile range outside the plan"));
+    }
+    let base = plan.i32_const(op)?;
+    // SAFETY: `plan` holds `3 * num_tiles + 2 * total_active` i32 values and the
+    // checked tile range keeps every pointer inside its own sub-slice.
+    unsafe {
+        Ok(PlanPtrs {
+            tile_expert: base.add(tile_offset),
+            tile_offset: base.add(num_tiles + tile_offset),
+            tile_len: base.add(2 * num_tiles + tile_offset),
+            sorted_tokens: base.add(3 * num_tiles),
+            sorted_slots: base.add(3 * num_tiles + total_active),
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn routed_table_pooled_chunk(
+    cuda: &Cuda,
+    blas: &Blas,
+    x: &DeviceBuffer,
+    router: &DeviceBuffer,
+    bias: Option<&DeviceBuffer>,
+    bias_len: usize,
+    pool: &mut TableExpertPool,
+    upload: &mut impl FnMut(&mut TableExpertPool, &[usize]) -> Result<(), CudaError>,
+    top_k: usize,
+    route_scale: f32,
+    norm_eps: f32,
+    router_score: RouterScore,
+    activation: RoutedActivation,
+    bufs: &mut TableBatchBufs,
+    host: &mut HostGroupScratch,
+    out: &mut DeviceBuffer,
+    n: usize,
+    accumulate: bool,
+    counts: &mut [u64],
+) -> Result<(), CudaError> {
+    const OP: &str = "routed_table_ffn_batch_pooled";
+    let hidden = pool.hidden();
+    let experts = pool.experts();
+    let width = pool.intermediate();
+    let x_bpr = hidden.div_ceil(32);
+    let act_bpr = width.div_ceil(32);
+    project_router_batch(
+        cuda,
+        blas,
+        &mut bufs.logits,
+        router,
+        x,
+        &mut bufs.x_bf16,
+        n,
+        experts,
+        hidden,
+    )?;
+    moe_router_batch(
+        cuda,
+        &mut bufs.logits,
+        bias,
+        bias_len,
+        top_k,
+        route_scale,
+        norm_eps,
+        score_mode(router_score),
+        experts,
+        n,
+        &mut bufs.indices,
+        &mut bufs.weights,
+    )?;
+
+    host.indices.resize(n * top_k, 0);
+    bufs.indices.download_i32_prefix(cuda, &mut host.indices)?;
+    let grouped = build_expert_groups(host, n, top_k, experts);
+    for (total, &c) in counts.iter_mut().zip(&host.counts) {
+        *total += c as u64;
+    }
+    if grouped.num_tiles == 0 {
+        return weighted_reduce_batch(
+            cuda,
+            out,
+            &bufs.expert_out,
+            Some(&bufs.indices),
+            &bufs.weights,
+            n,
+            top_k,
+            experts,
+            hidden,
+            accumulate,
+        );
+    }
+    bufs.plan.upload_i32_prefix(cuda, &host.plan)?;
+    if pool.layout().gate_up_wants_rht64() {
+        quant_decode_quantize_x_rht64_batch(
+            cuda,
+            &mut bufs.x_xq,
+            &mut bufs.x_xs,
+            x,
+            n,
+            hidden,
+            x_bpr,
+        )?;
+    } else {
+        quant_decode_quantize_x_batch(cuda, &mut bufs.x_xq, &mut bufs.x_xs, x, n, hidden, x_bpr)?;
+    }
+
+    let num_tiles = grouped.num_tiles;
+    let cap = pool.cap();
+    let experts_c = dim(OP, "experts", experts)?;
+    let hidden_c = dim(OP, "hidden", hidden)?;
+    let width_c = dim(OP, "width", width)?;
+    let x_bpr_c = dim(OP, "x_bpr", x_bpr)?;
+    let act_bpr_c = dim(OP, "act_bpr", act_bpr)?;
+    let (gate_cap, up_cap) = activation.caps();
+    let xq = bufs.x_xq.i8_const(OP)?;
+    let xs = bufs.x_xs.f32_const(OP)?;
+    let mut tile0 = 0usize;
+    let mut row0 = 0usize;
+    let mut ids: Vec<usize> = Vec::with_capacity(cap);
+    for base in (0..experts).step_by(cap) {
+        let end = (base + cap).min(experts);
+        ids.clear();
+        let mut tiles = 0usize;
+        let mut rows = 0usize;
+        for (e, &c) in host.counts.iter().enumerate().take(end).skip(base) {
+            if c > 0 {
+                ids.push(e);
+                rows += c;
+                tiles += c.div_ceil(MOE_BATCH_TILE_M);
+            }
+        }
+        let (tile_off, row_off) = (tile0, row0);
+        tile0 += tiles;
+        row0 += rows;
+        if tiles == 0 {
+            continue;
+        }
+        upload(pool, &ids)?;
+        let ptrs = pooled_plan_ptrs(
+            &bufs.plan,
+            num_tiles,
+            grouped.total_active,
+            tile_off,
+            tiles,
+            OP,
+        )?;
+        let layout = pool.layout();
+        let TableExpertLayout::Stacked {
+            gate_up,
+            down,
+            layout: gu_layout,
+        } = layout
+        else {
+            return Err(CudaError::invalid(
+                OP,
+                "expert pool requires stacked experts",
+            ));
+        };
+        let num_tiles_c = dim(OP, "num_tiles", tiles)?;
+        let gu_rows_c = dim(OP, "gate_up_rows", 2 * width)?;
+        let gate_out = bufs.gate_up.f32_ptr(OP)?;
+        // SAFETY: the pool's descriptors cover every expert id, every tile in
+        // the range names an expert in `ids`, and `gate_up` holds
+        // `n * top_k * 2 * width` floats.
+        check(
+            unsafe {
+                ffi::mantleCudaMoeTableGroupedDp4a(
+                    gate_up.q.u8_const(OP)?,
+                    gate_up.scales.u16_const(OP)?,
+                    gate_up
+                        .desc
+                        .u8_const(OP)?
+                        .cast::<ffi::QuantTableExpertDesc>(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    ptrs.tile_expert,
+                    ptrs.tile_offset,
+                    ptrs.tile_len,
+                    ptrs.sorted_tokens,
+                    std::ptr::null(),
+                    xq,
+                    xs,
+                    gate_out,
+                    gu_rows_c,
+                    num_tiles_c,
+                    experts_c,
+                    hidden_c,
+                    x_bpr_c,
+                    cuda.stream,
+                )
+            },
+            OP,
+        )?;
+        let act_xq = bufs.act_xq.i8_ptr(OP)?;
+        let act_xs = bufs.act_xs.f32_ptr(OP)?;
+        let rows_c = dim(OP, "active_rows", rows)?;
+        // SAFETY: the advanced pointers stay inside the `n * top_k` slot
+        // buffers because `row_off + rows <= n * top_k`, and the activation
+        // kernel only touches those `rows` rows.
+        check(
+            unsafe {
+                if down.wants_rht64() {
+                    ffi::mantleCudaMoeActQuantizeRht64(
+                        gate_out.add(row_off * 2 * width),
+                        act_xq.add(row_off * act_bpr * 32),
+                        act_xs.add(row_off * act_bpr),
+                        width_c,
+                        act_bpr_c,
+                        rows_c,
+                        *gu_layout as i32,
+                        activation.code(),
+                        gate_cap,
+                        up_cap,
+                        cuda.stream,
+                    )
+                } else {
+                    ffi::mantleCudaMoeActQuantize(
+                        gate_out.add(row_off * 2 * width),
+                        act_xq.add(row_off * act_bpr * 32),
+                        act_xs.add(row_off * act_bpr),
+                        width_c,
+                        act_bpr_c,
+                        rows_c,
+                        *gu_layout as i32,
+                        activation.code(),
+                        gate_cap,
+                        up_cap,
+                        cuda.stream,
+                    )
+                }
+            },
+            OP,
+        )?;
+        // SAFETY: `down` covers `[experts, hidden, width]`, the quantised
+        // activations for this chunk's rows are in `act_xq`/`act_xs` at their
+        // global sorted rows, and `expert_out` holds `n * top_k * hidden`.
+        check(
+            unsafe {
+                ffi::mantleCudaMoeTableGroupedDp4a(
+                    down.q.u8_const(OP)?,
+                    down.scales.u16_const(OP)?,
+                    down.desc.u8_const(OP)?.cast::<ffi::QuantTableExpertDesc>(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    ptrs.tile_expert,
+                    ptrs.tile_offset,
+                    ptrs.tile_len,
+                    std::ptr::null(),
+                    ptrs.sorted_slots,
+                    act_xq,
+                    act_xs,
+                    bufs.expert_out.f32_ptr(OP)?,
+                    hidden_c,
+                    num_tiles_c,
+                    experts_c,
+                    width_c,
+                    act_bpr_c,
+                    cuda.stream,
+                )
+            },
+            OP,
+        )?;
+    }
+    weighted_reduce_batch(
+        cuda,
+        out,
+        &bufs.expert_out,
+        Some(&bufs.indices),
+        &bufs.weights,
+        n,
+        top_k,
+        experts,
+        hidden,
+        accumulate,
+    )
+}
+
+/// Runs `n` tokens through a stacked level-table MoE layer whose experts live
+/// in a bounded device [`TableExpertPool`], streaming each aligned expert
+/// range through the pool once. `upload` loads that range's experts into the
+/// pool; the returned vector holds how many route slots each expert served.
+#[allow(clippy::too_many_arguments)]
+pub fn routed_table_ffn_batch_pooled(
+    cuda: &Cuda,
+    blas: &Blas,
+    x: &DeviceBuffer,
+    router: &DeviceBuffer,
+    bias: Option<&DeviceBuffer>,
+    bias_len: usize,
+    pool: &mut TableExpertPool,
+    upload: &mut impl FnMut(&mut TableExpertPool, &[usize]) -> Result<(), CudaError>,
+    top_k: usize,
+    route_scale: f32,
+    norm_eps: f32,
+    router_score: RouterScore,
+    activation: RoutedActivation,
+    scratch: &mut TableRoutedBatchScratch,
+    out: &mut DeviceBuffer,
+    n: usize,
+    accumulate: bool,
+) -> Result<Vec<u64>, CudaError> {
+    const OP: &str = "routed_table_ffn_batch_pooled";
+    let hidden = pool.hidden();
+    let experts = pool.experts();
+    let width = pool.intermediate();
+    let mut counts = vec![0u64; experts];
+    if n == 0 {
+        return Ok(counts);
+    }
+    if hidden == 0 || top_k == 0 || top_k > experts {
+        return Err(CudaError::invalid(
+            OP,
+            format!("invalid routed shape: hidden {hidden}, top_k {top_k}, experts {experts}"),
+        ));
+    }
+    let io_need = n
+        .checked_mul(hidden)
+        .ok_or_else(|| CudaError::invalid(OP, "n * hidden overflows usize"))?;
+    if x.dtype() != DType::F32 || x.len() < io_need {
+        return Err(CudaError::invalid(
+            OP,
+            format!("x must hold at least {io_need} f32 values"),
+        ));
+    }
+    if out.dtype() != DType::F32 || out.len() < io_need {
+        return Err(CudaError::invalid(
+            OP,
+            format!("out must hold at least {io_need} f32 values"),
+        ));
+    }
+    check_router_buffer(OP, router, experts, hidden)?;
+    if bias_len > experts {
+        return Err(CudaError::invalid(
+            OP,
+            format!("bias_len {bias_len} exceeds {experts} experts"),
+        ));
+    }
+    let cap = scratch
+        .ensure(cuda, n, experts, top_k, width, hidden)?
+        .cap_tokens;
+    let bufs = scratch.bufs.as_mut().expect("table batch bufs allocated");
+    let host = &mut scratch.host;
+    if n <= cap {
+        return routed_table_pooled_chunk(
+            cuda,
+            blas,
+            x,
+            router,
+            bias,
+            bias_len,
+            pool,
+            upload,
+            top_k,
+            route_scale,
+            norm_eps,
+            router_score,
+            activation,
+            bufs,
+            host,
+            out,
+            n,
+            accumulate,
+            &mut counts,
+        )
+        .map(|()| counts);
+    }
+
+    let chunk_in = bufs.chunk_in.take().expect("chunk_in allocated");
+    let mut chunk_out = bufs.chunk_out.take().expect("chunk_out allocated");
+    let mut result = Ok(());
+    for start in (0..n).step_by(cap) {
+        let cur = (n - start).min(cap);
+        let elems = cur * hidden;
+        let step = (|| -> Result<(), CudaError> {
+            chunk_in.copy_device_range(cuda, &chunk_in, 0, x, start * hidden, elems)?;
+            if accumulate {
+                chunk_out.copy_device_range(cuda, &chunk_out, 0, out, start * hidden, elems)?;
+            }
+            routed_table_pooled_chunk(
+                cuda,
+                blas,
+                &chunk_in,
+                router,
+                bias,
+                bias_len,
+                pool,
+                upload,
+                top_k,
+                route_scale,
+                norm_eps,
+                router_score,
+                activation,
+                bufs,
+                host,
+                &mut chunk_out,
+                cur,
+                accumulate,
+                &mut counts,
+            )?;
+            out.copy_device_range(cuda, out, start * hidden, &chunk_out, 0, elems)
+        })();
+        if let Err(err) = step {
+            result = Err(err);
+            break;
+        }
+    }
+    bufs.chunk_in = Some(chunk_in);
+    bufs.chunk_out = Some(chunk_out);
+    result.map(|()| counts)
 }
 
 struct NativeBatchBufs {

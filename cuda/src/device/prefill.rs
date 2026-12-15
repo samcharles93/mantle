@@ -392,6 +392,7 @@ impl DeviceModel {
                 &mut decode_cache.batch,
                 owned_end,
                 target.reborrow(),
+                false,
             )?;
             self.decode_head_all(&mut decode_cache.batch, &mut decode_cache.logits)
         })();
@@ -468,6 +469,7 @@ impl DeviceModel {
                 &mut cache.batch,
                 owned_end,
                 CudaBatchTarget::Prefill { start_pos: start },
+                false,
             )?;
             self.decode_head_all(&mut cache.batch, &mut cache.logits)
         })();
@@ -879,6 +881,7 @@ impl DeviceModel {
             batch,
             owned_end,
             CudaBatchTarget::Prefill { start_pos },
+            true,
         )?;
         if !last {
             self.pos += n;
@@ -917,6 +920,7 @@ impl DeviceModel {
         batch: &mut Batch,
         owned_end: usize,
         mut target: CudaBatchTarget<'_, '_>,
+        stream_experts: bool,
     ) -> Result<(), DeviceError> {
         let n = tokens.len();
         let DeviceModel {
@@ -1015,7 +1019,7 @@ impl DeviceModel {
                                 scale: 1.0,
                                 norm_weight: attn_norm,
                                 out: &mut batch.normed,
-                                quant: q_ready.then(|| QuantTarget {
+                                quant: q_ready.then_some(QuantTarget {
                                     xq: &mut batch.gemm.xq,
                                     xs: &mut batch.gemm.xsc,
                                     cols: hidden,
@@ -1159,7 +1163,7 @@ impl DeviceModel {
                             scale: *residual_scale,
                             norm_weight: ffn_norm,
                             out: &mut batch.normed,
-                            quant: q_ready.then(|| QuantTarget {
+                            quant: q_ready.then_some(QuantTarget {
                                 xq: &mut batch.gemm.xq,
                                 xs: &mut batch.gemm.xsc,
                                 cols: hidden,
@@ -1247,6 +1251,7 @@ impl DeviceModel {
                 index,
                 hidden,
                 *int8_decode,
+                stream_experts,
             )?;
             let next_single = if index + 1 < owned_end {
                 match &layers[index + 1].residual {
@@ -1286,7 +1291,7 @@ impl DeviceModel {
                             scale: *residual_scale,
                             norm_weight: next_attn_norm,
                             out: &mut batch.normed,
-                            quant: q_ready.then(|| QuantTarget {
+                            quant: q_ready.then_some(QuantTarget {
                                 xq: &mut batch.gemm.xq,
                                 xs: &mut batch.gemm.xsc,
                                 cols: hidden,
@@ -2477,6 +2482,7 @@ fn scales_of(weight: &Resident) -> Result<&DeviceBuffer, DeviceError> {
 /// The FFN half of a layer over the whole batch: up, gate, gated activation,
 /// down. A Gemma 4 layer rounds to BF16 after each stage, as the per-token path
 /// does.
+#[allow(clippy::too_many_arguments)]
 fn run_ffn_batch(
     gemm: &Gemm,
     batch: &mut Batch,
@@ -2485,6 +2491,7 @@ fn run_ffn_batch(
     index: usize,
     hidden: usize,
     mode: Int8Decode,
+    stream_experts: bool,
 ) -> Result<(), DeviceError> {
     let n = batch.n;
     let cuda = gemm.cuda;
@@ -2497,12 +2504,13 @@ fn run_ffn_batch(
                 Cost::traffic(0),
                 "L{index} routed_ffn [{n} rows]"
             );
-            return host.run_batch_with_shared(
+            return host.run_batch_streamed(
                 gemm,
                 &mut batch.moe,
                 &batch.normed,
                 &mut batch.down,
                 n,
+                stream_experts,
             );
         }
         DeviceFfn::DeviceRouted(routed) => {

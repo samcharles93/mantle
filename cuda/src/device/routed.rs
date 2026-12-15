@@ -430,6 +430,17 @@ impl MoeBatchScratch {
                         host_routed_hidden =
                             Some(host_routed_hidden.map_or(host.hidden, |h| h.max(host.hidden)));
                     }
+                    if let Some(pool) = &host.pool {
+                        record_moe(
+                            &mut table_shape,
+                            (
+                                pool.table.experts(),
+                                host.block.top_k,
+                                pool.table.intermediate(),
+                                pool.table.hidden(),
+                            ),
+                        );
+                    }
                 }
                 DeviceFfn::DeviceRouted(routed) => match routed.as_ref() {
                     DeviceRoutedFfn::Table(table) => {

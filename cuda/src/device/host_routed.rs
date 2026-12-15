@@ -1,6 +1,156 @@
 //! Routed MoE FFNs whose experts run on the host, overlapped with device work.
 
 use super::*;
+use crate::moe::{
+    TableExpertPool, TableGateUpLayout, TableRoutedScratch, route_single_token,
+    routed_table_ffn_batch_pooled, routed_table_ffn_prerouted, table_mat_regions,
+};
+use mantle_engine::runtime::{MoEExperts, StackedMat, StackedRows};
+
+/// Device-resident expert pool for a host-routed level-table MoE layer: the
+/// router plus a bounded slice of the layer's experts, so prefill streams
+/// expert chunks through the pool and decode serves the hottest experts on the
+/// GPU.
+pub(super) struct HostExpertPool {
+    pub(super) table: TableExpertPool,
+    pub(super) router: DeviceBuffer,
+    pub(super) bias: Option<DeviceBuffer>,
+    pub(super) bias_len: usize,
+    pub(super) scratch: TableRoutedScratch,
+    /// Route slots served per expert so far, the input to the decode hot set.
+    pub(super) counts: Vec<u64>,
+    /// Decode route slots served on the device and on the host.
+    pub(super) gpu_slots: usize,
+    pub(super) cpu_slots: usize,
+}
+
+impl HostExpertPool {
+    fn new(
+        cuda: &Cuda,
+        moe: &MoELayer,
+        hidden: usize,
+        shared_on_device: bool,
+        cap: usize,
+    ) -> Result<Option<Self>, DeviceError> {
+        if cap == 0 || !supports_expert_pool(moe, hidden, shared_on_device) {
+            return Ok(None);
+        }
+        let (gate_up, down, layout) = stacked_table_mats(moe, hidden)?;
+        let MoEExperts::Stacked(stacked) = &moe.experts else {
+            return Ok(None);
+        };
+        let experts = stacked.experts;
+        let width = stacked.intermediate;
+        let table =
+            TableExpertPool::new_stacked(cuda, gate_up, down, experts, width, hidden, layout, cap)?;
+        let (router, bias, bias_len) = upload_router_and_bias(cuda, moe, experts, hidden)?;
+        let scratch = TableRoutedScratch::new(cuda, experts, moe.top_k, width, hidden)?;
+        Ok(Some(Self {
+            table,
+            router,
+            bias,
+            bias_len,
+            scratch,
+            counts: vec![0; experts],
+            gpu_slots: 0,
+            cpu_slots: 0,
+        }))
+    }
+
+    fn byte_len(&self) -> usize {
+        self.table.byte_len()
+            + self.router.byte_len()
+            + self.bias.as_ref().map_or(0, DeviceBuffer::byte_len)
+            + self.scratch.byte_len()
+    }
+
+    /// The `cap` most-routed experts, ties broken by lower expert id.
+    fn select_hot(&self, cap: usize) -> Vec<usize> {
+        let mut ranked: Vec<(u64, usize)> = self
+            .counts
+            .iter()
+            .enumerate()
+            .filter(|&(_, &count)| count > 0)
+            .map(|(expert, &count)| (count, expert))
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        ranked
+            .into_iter()
+            .take(cap)
+            .map(|(_, expert)| expert)
+            .collect()
+    }
+}
+
+/// Pulls the stacked gate-up and down level-table matrices out of a host
+/// MoE layer, rejecting anything the device pool cannot stream.
+fn stacked_table_mats(
+    moe: &MoELayer,
+    hidden: usize,
+) -> Result<(&Mat, &Mat, TableGateUpLayout), DeviceError> {
+    let MoEExperts::Stacked(stacked) = &moe.experts else {
+        return Err(shape("expert pool", "requires stacked MoE experts"));
+    };
+    let (StackedMat::Quant(gate_up), StackedMat::Quant(down)) = (&stacked.gate_up, &stacked.down)
+    else {
+        return Err(shape("expert pool", "requires level-table experts"));
+    };
+    let experts = stacked.experts;
+    let width = stacked.intermediate;
+    if experts == 0
+        || width == 0
+        || gate_up.rows != experts * 2 * width
+        || gate_up.cols != hidden
+        || down.rows != experts * hidden
+        || down.cols != width
+        || table_mat_regions(gate_up).is_err()
+        || table_mat_regions(down).is_err()
+    {
+        return Err(shape("expert pool", "unexpected expert matrix shape"));
+    }
+    let layout = match stacked.rows {
+        StackedRows::Interleaved => TableGateUpLayout::Interleaved,
+        StackedRows::Halves => TableGateUpLayout::Halves,
+    };
+    Ok((gate_up, down, layout))
+}
+
+/// Whether a host-routed layer can stream its experts through a device pool.
+/// Layers with a shared expert are eligible once the shared expert is resident
+/// on the device so the GPU stream can accumulate routed outputs onto it.
+pub(super) fn supports_expert_pool(moe: &MoELayer, hidden: usize, shared_on_device: bool) -> bool {
+    (moe.shared.is_none() || shared_on_device)
+        && supports_device_host_router(moe, hidden)
+        && stacked_table_mats(moe, hidden).is_ok()
+}
+
+/// Planned device bytes and tensor count of a pooled host-routed layer.
+pub(super) fn planned_host_pool_bytes(
+    moe: &MoELayer,
+    hidden: usize,
+    shared_on_device: bool,
+    cap: usize,
+) -> Result<(usize, usize), DeviceError> {
+    if !supports_expert_pool(moe, hidden, shared_on_device) {
+        return Ok((0, 0));
+    }
+    let (gate_up, down, _) = stacked_table_mats(moe, hidden)?;
+    let MoEExperts::Stacked(stacked) = &moe.experts else {
+        return Ok((0, 0));
+    };
+    let experts = stacked.experts;
+    let width = stacked.intermediate;
+    let table = TableExpertPool::planned_bytes(gate_up, down, experts, width, hidden, cap)?;
+    let router = router_planned_bytes(moe, experts, hidden);
+    let bias = if moe.expert_bias.is_empty() {
+        0
+    } else {
+        moe.expert_bias.len() * 4
+    };
+    let scratch = TableRoutedScratch::planned_bytes(experts, moe.top_k, width, hidden);
+    let tensors = 6 + 1 + usize::from(!moe.expert_bias.is_empty()) + 8;
+    Ok((table + router + bias + scratch, tensors))
+}
 
 pub(super) fn ensure_pinned_batch_buffers(
     cuda: &Cuda,
@@ -39,6 +189,7 @@ pub(super) struct HostRoutedFfn {
     pub(super) hidden: usize,
     pub(super) gpu_router: Option<DeviceHostRouter>,
     pub(super) gpu_shared: Option<DeviceSharedFfn>,
+    pub(super) pool: Option<HostExpertPool>,
     pub(super) routed_out: Option<DeviceBuffer>,
     pub(super) pinned_in: PinnedBuffer,
     pub(super) pinned_out: PinnedBuffer,
@@ -75,26 +226,30 @@ impl HostRoutedFfn {
         hidden: usize,
         router_on_device: bool,
         shared_on_device: bool,
+        pool_experts: usize,
         cache: &mut WeightCache,
     ) -> Result<Self, DeviceError> {
-        let gpu_router = if router_on_device {
+        let pool = HostExpertPool::new(cuda, &block, hidden, shared_on_device, pool_experts)?;
+        let gpu_router = if router_on_device && pool.is_none() {
             Some(DeviceHostRouter::from_moe(cuda, &block, hidden)?)
         } else {
             None
         };
-        let (gpu_shared, routed_out) = if shared_on_device {
+        let gpu_shared = if shared_on_device {
             let shared = block.shared.take().ok_or_else(|| {
                 shape(
                     "host routed FFN",
                     "shared expert requested on device but absent from layer",
                 )
             })?;
-            (
-                Some(DeviceSharedFfn::from_shared(cuda, &shared, hidden, cache)?),
-                Some(cuda.alloc_f32(hidden)?),
-            )
+            Some(DeviceSharedFfn::from_shared(cuda, &shared, hidden, cache)?)
         } else {
-            (None, None)
+            None
+        };
+        let routed_out = if shared_on_device || pool.is_some() {
+            Some(cuda.alloc_f32(hidden)?)
+        } else {
+            None
         };
         let (intermediate, gate_up_len) = moe_scratch_widths(&block);
         // Every matrix the block reads has `hidden` or `intermediate` columns,
@@ -102,7 +257,7 @@ impl HostRoutedFfn {
         let quant_blocks = hidden.max(intermediate).div_ceil(32).max(1);
         let experts = block.experts.len();
         let top_k = block.top_k;
-        let pinned_in_words = if gpu_router.is_some() {
+        let pinned_in_words = if gpu_router.is_some() || pool.is_some() {
             hidden + 2 * top_k
         } else {
             hidden
@@ -111,6 +266,7 @@ impl HostRoutedFfn {
             hidden,
             gpu_router,
             gpu_shared,
+            pool,
             routed_out,
             pinned_in: cuda.alloc_pinned_f32(pinned_in_words)?,
             pinned_out: cuda.alloc_pinned_f32(hidden)?,
@@ -141,18 +297,8 @@ impl HostRoutedFfn {
                 .gpu_shared
                 .as_ref()
                 .map_or(0, DeviceSharedFfn::aux_byte_len)
+            + self.pool.as_ref().map_or(0, HostExpertPool::byte_len)
             + self.routed_out.as_ref().map_or(0, DeviceBuffer::byte_len)
-    }
-
-    /// Runs the block on `norm` (the layer's normed input, on the device) and
-    /// writes its output into `proj` (host-only shared expert path).
-    pub(super) fn run(
-        &mut self,
-        cuda: &Cuda,
-        norm: &DeviceBuffer,
-        proj: &mut DeviceBuffer,
-    ) -> Result<(), DeviceError> {
-        self.run_inner(cuda, None, norm, proj)
     }
 
     /// Runs the block on `norm` and writes its output into `proj`, overlapping
@@ -175,6 +321,9 @@ impl HostRoutedFfn {
         norm: &DeviceBuffer,
         proj: &mut DeviceBuffer,
     ) -> Result<(), DeviceError> {
+        if self.pool.is_some() {
+            return self.run_pooled(cuda, shared_ctx, norm, proj);
+        }
         use mantle_engine::profile::host_moe;
         let d2h_enq = host_moe::scope(host_moe::Phase::D2hEnqueue);
         norm.download_f32_into_pinned(cuda, &mut self.pinned_in, self.hidden)?;
@@ -281,16 +430,237 @@ impl HostRoutedFfn {
         Ok(())
     }
 
-    /// Runs the routed block across `n` contiguous hidden rows on the CPU using
-    /// expert-grouped [`moe_block_seq`] and uploads the result back to `proj`.
-    pub(super) fn run_batch(
+    /// Runs one token with the expert pool: route on the device, run the
+    /// resident hot experts there, run the rest on the CPU, and add the two
+    /// partial results.
+    fn run_pooled(
         &mut self,
         cuda: &Cuda,
+        shared_ctx: Option<(&Blas, Int8Decode)>,
+        norm: &DeviceBuffer,
+        proj: &mut DeviceBuffer,
+    ) -> Result<(), DeviceError> {
+        use mantle_engine::profile::host_moe;
+        let hidden = self.hidden;
+        let Self {
+            block,
+            gpu_shared,
+            pool,
+            pinned_in,
+            pinned_out,
+            d2h_event,
+            h2d_event,
+            h2d_pending,
+            routed_out,
+            logits,
+            indices,
+            weights,
+            gate_up,
+            act,
+            expert_out,
+            up,
+            gate,
+            quant_q16,
+            quant_scales,
+            ..
+        } = self;
+        let pool = pool.as_mut().expect("pooled run requires a pool");
+        let top_k = block.top_k;
+        let experts = block.experts.len();
+        let (gate_up_mat, down_mat, _) = stacked_table_mats(block, hidden)?;
+        if !pool.table.is_hot() {
+            let hot = pool.select_hot(pool.table.cap());
+            if !hot.is_empty() {
+                pool.table.upload_set(cuda, gate_up_mat, down_mat, &hot)?;
+            }
+        }
+        let d2h_enq = host_moe::scope(host_moe::Phase::D2hEnqueue);
+        norm.download_f32_into_pinned(cuda, pinned_in, hidden)?;
+        let blas_opt = shared_ctx.map(|(blas, _)| blas);
+        let (scratch_logits, scratch_indices, scratch_weights) = pool.scratch.routing_buffers();
+        route_single_token(
+            cuda,
+            blas_opt,
+            norm,
+            &pool.router,
+            pool.bias.as_ref(),
+            pool.bias_len,
+            experts,
+            hidden,
+            top_k,
+            block.route_scale,
+            block.norm_eps,
+            block.router_score,
+            scratch_logits,
+            scratch_indices,
+            scratch_weights,
+        )?;
+        scratch_weights.download_words_into_pinned_at(cuda, pinned_in, hidden, top_k)?;
+        scratch_indices.download_words_into_pinned_at(cuda, pinned_in, hidden + top_k, top_k)?;
+        d2h_event.record(cuda)?;
+        let has_gpu_shared = if let Some(shared) = gpu_shared {
+            let (blas, mode) = shared_ctx.ok_or_else(|| {
+                shape(
+                    "host routed FFN",
+                    "GPU shared expert requires cuBLAS context",
+                )
+            })?;
+            shared.run(cuda, blas, mode, norm, proj, None)?;
+            true
+        } else {
+            false
+        };
+        drop(d2h_enq);
+        {
+            let _wait = host_moe::scope(host_moe::Phase::D2hWait);
+            d2h_event.synchronize()?;
+        }
+        let _host_total = host_moe::scope(host_moe::Phase::HostTotal);
+        let staged = pinned_in.as_slice();
+        let run_gpu = pool.table.is_hot();
+        let mut gpu_indices = vec![0i32; top_k];
+        let mut gpu_weights = vec![0.0f32; top_k];
+        let mut any_gpu = false;
+        let mut any_cpu = false;
+        for slot in 0..top_k {
+            let raw_idx = staged[hidden + top_k + slot].to_bits() as i32;
+            let weight = staged[hidden + slot];
+            let valid = raw_idx >= 0 && (raw_idx as usize) < experts && weight != 0.0;
+            let expert = usize::try_from(raw_idx).unwrap_or(0);
+            if valid && run_gpu && pool.table.is_resident(expert) {
+                gpu_indices[slot] = expert as i32;
+                gpu_weights[slot] = weight;
+                any_gpu = true;
+                pool.gpu_slots += 1;
+            } else {
+                indices[slot] = if valid { expert } else { 0 };
+                weights[slot] = if valid { weight } else { 0.0 };
+                any_cpu |= valid;
+                if valid {
+                    pool.cpu_slots += 1;
+                }
+            }
+        }
+        if any_gpu {
+            pool.scratch
+                .upload_routing(cuda, &gpu_indices, &gpu_weights)?;
+            routed_table_ffn_prerouted(
+                cuda,
+                norm,
+                pool.table.layout(),
+                top_k,
+                routed_activation(block.activation),
+                &mut pool.scratch,
+                proj,
+                has_gpu_shared,
+            )?;
+        }
+        let has_gpu_partial = any_gpu || has_gpu_shared;
+        let run_cpu = !has_gpu_partial || any_cpu;
+        if run_cpu {
+            let mut scratch = MoeScratch {
+                logits,
+                indices,
+                weights,
+                out: pinned_out.as_mut_slice(),
+                gate_up,
+                act,
+                expert_out,
+                up,
+                gate,
+            };
+            moe_block_prerouted(
+                block,
+                hidden,
+                &staged[..hidden],
+                quant_q16,
+                quant_scales,
+                &mut scratch,
+            )
+            .map_err(|error| DeviceError::Shape {
+                tensor: "host routed FFN".to_string(),
+                message: error.to_string(),
+            })?;
+        }
+        let _h2d = host_moe::scope(host_moe::Phase::H2dEnqueue);
+        if has_gpu_partial && any_cpu {
+            let routed_out = routed_out
+                .as_ref()
+                .ok_or_else(|| shape("host routed FFN", "missing device routed_out buffer"))?;
+            routed_out.upload_f32_from_pinned(cuda, pinned_out, hidden)?;
+            h2d_event.record(cuda)?;
+            *h2d_pending = true;
+            add_vectors_n(cuda, proj, routed_out, hidden)?;
+        } else if !has_gpu_partial {
+            proj.upload_f32_from_pinned(cuda, pinned_out, hidden)?;
+            h2d_event.record(cuda)?;
+            *h2d_pending = true;
+        }
+        Ok(())
+    }
+
+    /// Runs the routed block across `n` rows, streaming experts through the
+    /// device pool when `stream` is set and a pool exists; otherwise the CPU
+    /// path.
+    pub(super) fn run_batch_streamed(
+        &mut self,
+        gemm: &prefill::Gemm,
+        moe_scratch: &mut MoeBatchScratch,
         norm: &DeviceBuffer,
         proj: &mut DeviceBuffer,
         n: usize,
+        stream: bool,
     ) -> Result<(), DeviceError> {
-        self.run_batch_inner(cuda, None, norm, proj, n)
+        if !stream || self.pool.is_none() || n == 0 {
+            return self.run_batch_with_shared(gemm, moe_scratch, norm, proj, n);
+        }
+        let hidden = self.hidden;
+        let cuda = gemm.cuda;
+        let Self {
+            block,
+            gpu_shared,
+            pool,
+            ..
+        } = self;
+        let pool = pool.as_mut().expect("pool checked");
+        let (gate_up, down, _) = stacked_table_mats(block, hidden)?;
+        let accumulate = if let Some(shared) = gpu_shared {
+            shared.run_batch(gemm, &mut moe_scratch.shared, norm, proj, n)?;
+            true
+        } else {
+            false
+        };
+        let HostExpertPool {
+            table,
+            router,
+            bias,
+            bias_len,
+            counts,
+            ..
+        } = pool;
+        let counted = routed_table_ffn_batch_pooled(
+            cuda,
+            gemm.blas,
+            norm,
+            router,
+            bias.as_ref(),
+            *bias_len,
+            table,
+            &mut |table, ids| table.upload_chunk(cuda, gate_up, down, ids),
+            block.top_k,
+            block.route_scale,
+            block.norm_eps,
+            block.router_score,
+            routed_activation(block.activation),
+            &mut moe_scratch.table,
+            proj,
+            n,
+            accumulate,
+        )?;
+        for (total, &served) in counts.iter_mut().zip(&counted) {
+            *total += served;
+        }
+        Ok(())
     }
 
     /// Runs the routed block across `n` rows, overlapping the batched GPU
