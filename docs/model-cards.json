@@ -172,7 +172,7 @@
           "title": "Fuse the short-conv decode block",
           "status": "open",
           "area": "cuda/src/device/recurrent.rs",
-          "expected": "The block is 11.5% of a decode step at 64 us a call, for a tiny depthwise conv",
+          "expected": "The recurrent span is 11.5% of a decode step at 64 us a call, but shortconv_depthwise_kernel is only 4.1 us (0.7%): about 57 us is the in_proj and out_proj k4 matvecs (11% of the model's weights). Fusing shortconv_depthwise with the activation quantise saves about 30 to 40 us per token (0.5%), not 11%",
           "result": ""
         },
         {
@@ -1225,7 +1225,7 @@
       "title": "Stream experts to the GPU for prefill",
       "status": "open",
       "area": "cuda/src/device/host_routed.rs",
-      "expected": "Host experts compute every prefill token on the CPU (97% of MiniCPM5 prefill). Streaming a layer's experts over PCIe and running the batch on the GPU costs about 0.4 s for MiniCPM5's 5.3 GB, against 6.8 s now",
+      "expected": "Host experts compute every prefill token on the CPU: routed ffn is 64 to 97% of prefill across MiniCPM5, Inkling-2-Mini and Qwen4-35B-A3B. Streaming each layer's experts over PCIe once per prefill chunk and running the batch as batched MMA on the GPU costs about 0.4 s for MiniCPM5's 5.3 GB against 6.8 s now; this is by far the largest lever for these models",
       "result": "",
       "models": [
         "minicpm5-15b-a2.5b",
