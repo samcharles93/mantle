@@ -50,7 +50,7 @@ mod text;
 mod trace;
 mod turn;
 mod verify;
-use mantle_app::template::resolve::resolve_chat_template;
+use mantle_app::template::resolve::prompt_template;
 use mantle_app::template::{
     Engine as TemplateEngine, Message, RenderOptions as TemplateOptions, Value, effort_note,
     load_messages_json, load_tools_json,
@@ -224,7 +224,7 @@ struct RunArgs {
     #[arg(short = 's', long)]
     system: Option<String>,
 
-    /// Continue the last saved conversation with this model
+    #[arg(help = "Continue the last saved conversation with this model (one model only)")]
     #[arg(long = "continue", short = 'C')]
     continue_chat: bool,
 
@@ -432,6 +432,13 @@ struct RunArgs {
 pub(crate) struct TokenizerDecoder<T>(pub(crate) T);
 
 impl<T: Borrow<Tokenizer>> GenDecoder for TokenizerDecoder<T> {
+    fn decode_token_bytes(&self, id: i32) -> Result<Vec<u8>, String> {
+        self.0
+            .borrow()
+            .decode_bytes(&[id as u32])
+            .map_err(|err| err.to_string())
+    }
+
     fn decode(&self, ids: &[i32]) -> Result<String, String> {
         let ids: Vec<u32> = ids.iter().map(|&id| id as u32).collect();
         self.0.borrow().decode(&ids).map_err(|err| err.to_string())
@@ -705,13 +712,13 @@ enum Mode {
 /// Decides the mode: a prompt in the arguments, then `--messages-json`, then
 /// piped stdin, then a conversation when stdin and stdout are terminals.
 fn prompt_mode(
-    cli: &RunArgs,
+    cli: &mut RunArgs,
     stdin_tty: bool,
     stdout_tty: bool,
     stdin: &mut dyn Read,
 ) -> Result<Mode, paths::Usage> {
     if !cli.prompt.trim().is_empty() {
-        return Ok(Mode::Once(cli.prompt.clone()));
+        return Ok(Mode::Once(std::mem::take(&mut cli.prompt)));
     }
     if cli.messages_json.is_some() && !(stdin_tty && stdout_tty && cli.continue_chat) {
         return Ok(Mode::Once(String::new()));
@@ -766,11 +773,17 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
     let names = coalesce_run(&mut cli);
     let stdin_tty = std::io::stdin().is_terminal();
     let stdout_tty = std::io::stdout().is_terminal();
-    let mode = prompt_mode(&cli, stdin_tty, stdout_tty, &mut std::io::stdin())?;
+    let mode = prompt_mode(&mut cli, stdin_tty, stdout_tty, &mut std::io::stdin())?;
     let seed = cli.seed.unwrap_or_else(random_seed);
 
     let models = resolve_run_models(&cli, &cfg, &names, matches!(mode, Mode::Once(_)))?;
     let media = load_media(&cli)?;
+    if cli.no_template && !media.is_empty() {
+        return Err(paths::Usage(
+            "media inputs require a chat template; remove --no-template".into(),
+        )
+        .into());
+    }
     let agent_cfg = resolve_agent_config(&cli)?;
     if cli.profile && !(matches!(mode, Mode::Once(_)) && models.len() == 1) {
         return Err(paths::Usage(
@@ -804,7 +817,7 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
                 )
                 .into());
             }
-            chat::side_by_side(&models, &cli, &cfg, seed, &prompt)
+            chat::side_by_side(&models, &cli, &cfg, seed, &prompt, &media)
         }
         Mode::Once(prompt) => once(&models[0], &cli, &cfg, seed, &prompt, &media, &agent_cfg),
     }
@@ -893,25 +906,12 @@ fn once(
     media: &MediaInput,
     agent_cfg: &agent::AgentConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let saved = match cli.continue_chat {
-        true => chat::latest(model)?,
-        false => None,
+    let (path, history) = match cli.continue_chat {
+        true => chat::latest(model)?.unzip(),
+        false => (None, None),
     };
+    let mut messages = prompt_messages(cli, prompt, media, history)?;
     let mut loaded = turn::load(model, cli, cfg, seed)?;
-    let mut messages = match &saved {
-        Some((_, messages)) => messages.clone(),
-        None => match &cli.messages_json {
-            Some(path) => load_messages_json(path)?,
-            None => Vec::new(),
-        },
-    };
-    add_system(&mut messages, cli.system.as_deref());
-    if !prompt.trim().is_empty() || !media.is_empty() {
-        messages.push(user_message(prompt, media));
-    }
-    if !messages.iter().any(|m| m.role.eq_ignore_ascii_case("user")) {
-        return Err(paths::Usage("no prompt: the messages have no user turn".to_string()).into());
-    }
     let outcome = agent::run_turn(
         &mut loaded,
         &mut messages,
@@ -932,10 +932,33 @@ fn once(
     if cli.profile {
         print_profile(loaded.profile.as_deref());
     }
-    if let Some((path, _)) = saved {
+    if let Some(path) = path
+        && outcome.summary.stop != turn::Stop::Cancelled.label()
+    {
         chat::save(&path, &loaded.name, &messages)?;
     }
     Ok(())
+}
+
+fn prompt_messages(
+    cli: &RunArgs,
+    prompt: &str,
+    media: &MediaInput,
+    history: Option<Vec<Message>>,
+) -> Result<Vec<Message>, Box<dyn std::error::Error>> {
+    let mut messages = match (history, &cli.messages_json) {
+        (Some(messages), _) => messages,
+        (None, Some(path)) => load_messages_json(path)?,
+        (None, None) => Vec::new(),
+    };
+    add_system(&mut messages, cli.system.as_deref());
+    if !prompt.trim().is_empty() || !media.is_empty() {
+        messages.push(user_message(prompt, media));
+    }
+    if !messages.iter().any(|m| m.role.eq_ignore_ascii_case("user")) {
+        return Err(paths::Usage("no prompt: the messages have no user turn".to_string()).into());
+    }
+    Ok(messages)
 }
 
 /// Prints the `--profile` table, or says why there is none.
@@ -978,7 +1001,7 @@ pub(crate) fn render_conversation_with_tools(
 ) -> Result<RenderedPrompt, Box<dyn std::error::Error>> {
     if cli.no_template {
         return Ok(RenderedPrompt {
-            text: last_user_text(messages)?,
+            text: last_user_text(messages)?.to_owned(),
             warning: None,
             display: Default::default(),
         });
@@ -986,7 +1009,7 @@ pub(crate) fn render_conversation_with_tools(
     let rendered = render_messages_prompt(
         messages,
         tools,
-        &last_user_text(messages).unwrap_or_default(),
+        last_user_text(messages).unwrap_or_default(),
         &loaded.tokenizer,
         &loaded.tok_cfg,
         &loaded.hf_cfg,
@@ -1325,23 +1348,23 @@ fn user_message(prompt: &str, media: &MediaInput) -> Message {
 }
 
 /// An assistant turn.
-fn assistant_message(text: &str) -> Message {
+fn assistant_message(text: impl Into<String>) -> Message {
     Message {
         role: "assistant".to_string(),
-        content: Some(Value::String(text.to_string())),
+        content: Some(Value::String(text.into())),
         ..Default::default()
     }
 }
 
-fn last_user_text(messages: &[Message]) -> Result<String, String> {
+fn last_user_text(messages: &[Message]) -> Result<&str, &'static str> {
     for msg in messages.iter().rev() {
         if msg.role.eq_ignore_ascii_case("user")
             && let Some(text) = msg.text()
         {
-            return Ok(text.to_string());
+            return Ok(text);
         }
     }
-    Err("no user text message found for --no-template".to_string())
+    Err("no user text message found for --no-template")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1397,26 +1420,15 @@ pub(crate) fn render_messages_prompt(
     effort: Option<&str>,
     no_thinking: bool,
 ) -> Result<RenderedPrompt, Box<dyn std::error::Error>> {
-    // A missing or non-string `chat_template` means no template.
-    let cfg_value: serde_json::Value = serde_json::from_slice(tok_cfg).unwrap_or_default();
-    let tokenizer_template = cfg_value
-        .get("chat_template")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let resolved = resolve_chat_template(
-        template_override.unwrap_or(""),
-        tokenizer_template,
-        arch,
-        hf_cfg,
-    );
+    let resolved = prompt_template(template_override, tok_cfg, hf_cfg, arch);
 
     let bos = tokenizer
         .bos_id()
-        .map(|id| tokenizer.token_string(id).to_string())
+        .map(|id| tokenizer.token_string(id))
         .unwrap_or_default();
     let eos = tokenizer
         .eos_id()
-        .map(|id| tokenizer.token_string(id).to_string())
+        .map(|id| tokenizer.token_string(id))
         .unwrap_or_default();
 
     // Convert the effort to the form the template expects.
@@ -1430,8 +1442,8 @@ pub(crate) fn render_messages_prompt(
     let rendered = mantle_app::template::render(&TemplateOptions {
         template: &resolved.template,
         arch,
-        bos_token: &bos,
-        eos_token: &eos,
+        bos_token: bos,
+        eos_token: eos,
         add_bos: tokenizer.add_bos(),
         add_generation_prompt: true,
         disable_thinking: no_thinking,
@@ -1439,21 +1451,29 @@ pub(crate) fn render_messages_prompt(
         tools,
         today: None,
         reasoning_effort: effort_value,
-        engine: TemplateEngine::Auto,
-    });
-    let text = match rendered {
-        Ok(r) if r.matched => r.output,
-        _ => fallback_prompt.to_string(),
+        // A caller-supplied template must not silently become an architecture
+        // default. Embedded templates retain the engine's compatibility fallback.
+        engine: if template_override.is_some_and(|s| !s.trim().is_empty()) {
+            TemplateEngine::Jinja
+        } else {
+            TemplateEngine::Auto
+        },
+    })?;
+    let text = if rendered.matched {
+        rendered.output
+    } else {
+        fallback_prompt.to_owned()
     };
     Ok(RenderedPrompt {
         text,
         warning: effort_warning,
         // From the template, not the architecture name.
-        display: mantle_app::template::display_tags(&resolved.template),
+        display: resolved.display.clone(),
     })
 }
 
 /// A rendered prompt and the tags used to display the reply.
+#[derive(Debug)]
 pub(crate) struct RenderedPrompt {
     pub(crate) text: String,
     pub(crate) warning: Option<String>,
@@ -1539,7 +1559,7 @@ mod tests {
         let mode = |argv: &[&str], stdin_tty: bool, stdout_tty: bool, piped: &str| {
             let mut cli = parse_run(argv);
             coalesce_run(&mut cli);
-            prompt_mode(&cli, stdin_tty, stdout_tty, &mut piped.as_bytes())
+            prompt_mode(&mut cli, stdin_tty, stdout_tty, &mut piped.as_bytes())
         };
         assert_eq!(
             mode(&["m", "hi"], false, false, "ignored").unwrap(),
@@ -1587,6 +1607,30 @@ mod tests {
             .map(|m| (m.role.as_str(), m.text()))
             .collect();
         assert_eq!(roles, [("system", Some("two")), ("user", Some("hi"))]);
+    }
+
+    #[test]
+    fn raw_prompt_fallback_is_only_for_unmatched_renderers() {
+        let (mut loaded, _) = agent::tests::mock_loaded_steps(Vec::new());
+        let mut cli = run_args(&[]);
+        let media = MediaInput::default();
+        let mut messages = vec![user_message("question", &media)];
+        loaded.arch = "unmatched".into();
+        assert_eq!(
+            render_conversation(&loaded, &messages, &cli).unwrap().text,
+            "question"
+        );
+
+        loaded.arch = "qwen3".into();
+        cli.chat_template = Some("{{ raise_exception('bad request') }}".into());
+        let error = render_conversation(&loaded, &messages, &cli).expect_err("Jinja error");
+        assert!(error.to_string().contains("bad request"), "{error}");
+
+        cli.chat_template = None;
+        loaded.arch = "mistral3".into();
+        messages.push(user_message("second user", &media));
+        let error = render_conversation(&loaded, &messages, &cli).expect_err("invalid roles");
+        assert!(error.to_string().contains("must alternate"), "{error}");
     }
 
     #[test]
@@ -2178,9 +2222,18 @@ mod tests {
         assert_eq!(args.messages_json.as_deref(), Some(msgs_path.as_path()));
         assert_eq!(args.tools_json.as_deref(), Some(tools_path.as_path()));
 
-        let messages = load_messages_json(&msgs_path).expect("messages");
+        let messages = prompt_messages(&args, "", &MediaInput::default(), None).expect("messages");
         assert_eq!(messages.len(), 3);
         assert_eq!(last_user_text(&messages).expect("last user"), "second");
+
+        let media = MediaInput {
+            images: vec![vec![1]],
+            ..Default::default()
+        };
+        let messages = prompt_messages(&args, "describe", &media, None).expect("messages + media");
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[2].text(), Some("second"));
+        assert_eq!(messages[3].content, Some(media_content("describe", &media)));
 
         let tools = load_tools_json(&tools_path).expect("tools");
         assert_eq!(tools.len(), 1);

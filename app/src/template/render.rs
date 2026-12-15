@@ -22,7 +22,7 @@ pub fn render(opts: &RenderOptions<'_>) -> Result<Rendered, RenderError> {
         });
     }
     Ok(Rendered {
-        output: ensure_leading_bos(&out, opts),
+        output: ensure_leading_bos(out, opts),
         matched: true,
     })
 }
@@ -98,23 +98,21 @@ fn render_by_template_signature(opts: &RenderOptions<'_>) -> RenderResult {
 ///
 /// Example: MiniCPM5's template starts with `{{- bos_token }}` and mentions
 /// `<tools>`, so it gets the Qwen3 renderer, which does not emit BOS.
-fn ensure_leading_bos(out: &str, opts: &RenderOptions<'_>) -> String {
+fn ensure_leading_bos(mut out: String, opts: &RenderOptions<'_>) -> String {
     if opts.bos_token.is_empty() {
-        return out.to_string();
+        return out;
     }
     // The prompt must open with exactly one BOS. When the tokenizer adds it,
     // a template that writes `bos_token` itself would make two, which HF's
     // `apply_chat_template` avoids by encoding without special tokens.
     if opts.add_bos {
-        return out.strip_prefix(opts.bos_token).unwrap_or(out).to_string();
+        if out.starts_with(opts.bos_token) {
+            out.drain(..opts.bos_token.len());
+        }
+    } else if template_wants_leading_bos(opts.template) && !out.starts_with(opts.bos_token) {
+        out.insert_str(0, opts.bos_token);
     }
-    if !template_wants_leading_bos(opts.template) || out.starts_with(opts.bos_token) {
-        return out.to_string();
-    }
-    let mut result = String::with_capacity(opts.bos_token.len() + out.len());
-    result.push_str(opts.bos_token);
-    result.push_str(out);
-    result
+    out
 }
 
 /// Reports whether the template's first emitted content is its `bos_token`,

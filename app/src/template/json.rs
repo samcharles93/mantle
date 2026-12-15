@@ -4,6 +4,8 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
+use serde::{Serialize, Serializer};
+
 use crate::template::types::Message;
 use crate::template::value::Value;
 
@@ -129,6 +131,21 @@ impl From<serde_json::Value> for Value {
                     .map(|(key, value)| (key, Self::from(value)))
                     .collect(),
             ),
+        }
+    }
+}
+
+impl Serialize for Value {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Null => serializer.serialize_none(),
+            Self::Bool(b) => serializer.serialize_bool(*b),
+            // Reuse the JSON number policy (integral floats as integers,
+            // non-finite values as null) without converting whole subtrees.
+            Self::Number(_) => serde_json::Value::from(self).serialize(serializer),
+            Self::String(s) => serializer.serialize_str(s),
+            Self::Array(items) => items.serialize(serializer),
+            Self::Object(map) => map.serialize(serializer),
         }
     }
 }

@@ -4,8 +4,6 @@ use std::fmt;
 
 use crate::template::value::JsonError;
 
-/// A failed render. Rendering only fails on malformed message or tool data;
-/// the template source is never parsed, so no template can cause a failure.
 #[derive(Debug)]
 pub enum RenderError {
     ChatMl(ChatMlError),

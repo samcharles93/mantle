@@ -6,16 +6,20 @@
 //! `--messages-json` format, so `--continue` and `--messages-json` can pick it
 //! up again.
 
+use std::fmt;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mantle_app::template::{Message, Value, load_messages_json};
+use mantle_app::template::{Message, ToolCall, Value, load_messages_json};
 use mantle_app::tools::ToolSet;
 use mantle_engine::multimodal::MediaInput;
+use serde::ser::{Serialize, SerializeMap, Serializer};
 
 use crate::agent::{self, AgentConfig};
 use crate::keys;
+use crate::staged::StagedOutput;
 use crate::style::{self, Output, Stats};
 use crate::turn::{self, Loaded};
 use crate::{RunArgs, add_system, config, paths, render_conversation, stats_form, user_message};
@@ -116,16 +120,96 @@ pub fn latest(model: &Path) -> Result<Option<Saved>, Box<dyn std::error::Error>>
     Ok(Some((path, messages)))
 }
 
-/// The text of a message, from a string or the text blocks of a block list.
-fn message_text(message: &Message) -> String {
-    match &message.content {
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Array(blocks)) => blocks
+struct TextBlocks<'a>(&'a [Value]);
+
+impl fmt::Display for TextBlocks<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut separator = "";
+        for text in self
+            .0
             .iter()
-            .filter_map(|block| block.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
+            .filter_map(|block| block.get("text")?.as_str())
+        {
+            f.write_str(separator)?;
+            f.write_str(text)?;
+            separator = "\n";
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for TextBlocks<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+struct SavedCalls<'a>(&'a [ToolCall]);
+
+impl Serialize for SavedCalls<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        struct Function<'a> {
+            arguments: &'a Value,
+            name: &'a str,
+        }
+        #[derive(serde::Serialize)]
+        struct Call<'a> {
+            function: Function<'a>,
+            id: &'a str,
+            r#type: &'a str,
+        }
+        let empty = Value::Object(Default::default());
+        serializer.collect_seq(self.0.iter().map(|call| Call {
+            function: Function {
+                arguments: call.function.arguments.as_ref().unwrap_or(&empty),
+                name: &call.function.name,
+            },
+            id: &call.id,
+            r#type: if call.call_type.is_empty() {
+                "function"
+            } else {
+                &call.call_type
+            },
+        }))
+    }
+}
+
+struct SavedMessage<'a>(&'a Message);
+
+impl Serialize for SavedMessage<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let m = self.0;
+        let mut obj = serializer.serialize_map(None)?;
+        match &m.content {
+            None if m.tool_calls.is_empty() => obj.serialize_entry("content", "")?,
+            Some(Value::Array(blocks)) => obj.serialize_entry("content", &TextBlocks(blocks))?,
+            other => obj.serialize_entry("content", other)?,
+        }
+        if !m.name.is_empty() {
+            obj.serialize_entry("name", &m.name)?;
+        }
+        if let Some(reasoning) = &m.reasoning_content
+            && !reasoning.is_empty()
+        {
+            obj.serialize_entry("reasoning_content", reasoning)?;
+        }
+        obj.serialize_entry("role", &m.role)?;
+        if !m.tool_call_id.is_empty() {
+            obj.serialize_entry("tool_call_id", &m.tool_call_id)?;
+        }
+        if !m.tool_calls.is_empty() {
+            obj.serialize_entry("tool_calls", &SavedCalls(&m.tool_calls))?;
+        }
+        obj.end()
+    }
+}
+
+struct SavedMessages<'a>(&'a [Message]);
+
+impl Serialize for SavedMessages<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(SavedMessage))
     }
 }
 
@@ -133,75 +217,27 @@ fn message_text(message: &Message) -> String {
 /// only their text, since the files they came from are not recorded; tool calls
 /// and tool results round-trip intact.
 pub fn save(path: &Path, model: &str, messages: &[Message]) -> Result<(), String> {
-    let messages: Vec<serde_json::Value> = messages
-        .iter()
-        .map(|m| {
-            let mut obj = serde_json::Map::new();
-            obj.insert(
-                "role".to_string(),
-                serde_json::Value::String(m.role.clone()),
-            );
-            let content = match &m.content {
-                None if !m.tool_calls.is_empty() => serde_json::Value::Null,
-                None => serde_json::Value::String(String::new()),
-                Some(Value::Null) => serde_json::Value::Null,
-                Some(Value::String(text)) => serde_json::Value::String(text.clone()),
-                Some(Value::Array(_)) => serde_json::Value::String(message_text(m)),
-                Some(other) => serde_json::Value::from(other),
-            };
-            obj.insert("content".to_string(), content);
-            if let Some(reasoning) = &m.reasoning_content
-                && !reasoning.is_empty()
-            {
-                obj.insert(
-                    "reasoning_content".to_string(),
-                    serde_json::Value::String(reasoning.clone()),
-                );
-            }
-            if !m.tool_calls.is_empty() {
-                let calls = m
-                    .tool_calls
-                    .iter()
-                    .map(|c| {
-                        let args = c
-                            .function
-                            .arguments
-                            .as_ref()
-                            .map(serde_json::Value::from)
-                            .unwrap_or_else(|| serde_json::json!({}));
-                        serde_json::json!({
-                            "id": c.id,
-                            "type": if c.call_type.is_empty() { "function" } else { &c.call_type },
-                            "function": {
-                                "name": c.function.name,
-                                "arguments": args,
-                            }
-                        })
-                    })
-                    .collect();
-                obj.insert("tool_calls".to_string(), serde_json::Value::Array(calls));
-            }
-            if !m.name.is_empty() {
-                obj.insert(
-                    "name".to_string(),
-                    serde_json::Value::String(m.name.clone()),
-                );
-            }
-            if !m.tool_call_id.is_empty() {
-                obj.insert(
-                    "tool_call_id".to_string(),
-                    serde_json::Value::String(m.tool_call_id.clone()),
-                );
-            }
-            serde_json::Value::Object(obj)
-        })
-        .collect();
-    let body = serde_json::json!({ "model": model, "messages": messages });
+    #[derive(serde::Serialize)]
+    struct Conversation<'a> {
+        messages: SavedMessages<'a>,
+        model: &'a str,
+    }
+    let body = Conversation {
+        messages: SavedMessages(messages),
+        model,
+    };
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
     }
-    let text = serde_json::to_string_pretty(&body).map_err(|err| err.to_string())?;
-    std::fs::write(path, text + "\n").map_err(|err| format!("{}: {err}", path.display()))
+    let error = |err: std::io::Error| format!("{}: {err}", path.display());
+    let (staged, file) = StagedOutput::create(path).map_err(error)?;
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut writer, &body)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    writer.write_all(b"\n").map_err(error)?;
+    writer.flush().map_err(error)?;
+    drop(writer);
+    staged.commit().map_err(error)
 }
 
 /// What a line typed in a conversation asks for.
@@ -608,8 +644,7 @@ fn converse_loaded(
         }
         interrupted = None;
         lines.remember(&line);
-        let mut retry = false;
-        let mut saved_snapshot: Option<(Vec<Message>, bool)> = None;
+        let mut retry = None;
         if let Some(command) = parse_command(&line) {
             match command {
                 Command::Help => style::styled_notice(&render_help(true), &render_help(false)),
@@ -702,11 +737,8 @@ fn converse_loaded(
                     }
                 }
                 Command::Retry => {
-                    if let Some(target_len) = retry_target_len(&messages) {
-                        saved_snapshot = Some((messages.clone(), first_media));
-                        messages.truncate(target_len);
-                        retry = true;
-                    } else {
+                    retry = retry_target_len(&messages);
+                    if retry.is_none() {
                         style::warning("nothing to answer again");
                     }
                 }
@@ -714,26 +746,27 @@ fn converse_loaded(
                     style::warning(&format!("no command /{word}; /help lists them"))
                 }
             }
-            if !retry {
+            if retry.is_none() {
                 continue;
             }
         }
-        let (saved_messages, saved_first_media) =
-            saved_snapshot.unwrap_or_else(|| (messages.clone(), first_media));
-        if !retry {
+        let Some(active) = loaded.as_mut() else {
+            style::warning("no model loaded; /model to pick one");
+            continue;
+        };
+        // Turns append only. A retry also displaces the previous answer and
+        // its tool rounds, but never needs a copy of the unchanged prefix.
+        let checkpoint = retry.unwrap_or(messages.len());
+        let displaced = if retry.is_some() {
+            messages.split_off(checkpoint)
+        } else {
             let attach = if first_media {
                 &media
             } else {
                 &MediaInput::default()
             };
             messages.push(user_message(&line, attach));
-            first_media = false;
-        }
-        let Some(active) = loaded.as_mut() else {
-            messages = saved_messages;
-            first_media = saved_first_media;
-            style::warning("no model loaded; /model to pick one");
-            continue;
+            Vec::new()
         };
         show_header = true;
         match agent::run_turn(
@@ -748,28 +781,23 @@ fn converse_loaded(
         ) {
             Ok(outcome) => {
                 last = Some(LastReply::from(&outcome.summary));
-                if messages
-                    .last()
-                    .is_some_and(|m| m.role.eq_ignore_ascii_case("user"))
+                if outcome.summary.stop != turn::Stop::Cancelled.label()
+                    && messages
+                        .last()
+                        .is_some_and(|m| m.role.eq_ignore_ascii_case("assistant"))
                 {
-                    // Cancelled before any output or empty round-0 reply: roll
-                    // back so an unanswered user turn neither breaks strict
-                    // alternation on subsequent turns nor wipes a prior reply
-                    // on `/retry`.
-                    active.turns.reset();
-                    messages = saved_messages;
-                    first_media = saved_first_media;
-                } else if let Some(path) = &file
-                    && let Err(err) = save(path, &active.name, &messages)
-                {
-                    style::warning(&format!("could not save the conversation: {err}"));
+                    if retry.is_none() {
+                        first_media = false;
+                    }
+                    if let Some(path) = &file
+                        && let Err(err) = save(path, &active.name, &messages)
+                    {
+                        style::warning(&format!("could not save the conversation: {err}"));
+                    }
+                    continue;
                 }
             }
             Err(err) => {
-                // The KV cache may hold part of a turn that did not finish.
-                active.turns.reset();
-                messages = saved_messages;
-                first_media = saved_first_media;
                 let text = err.to_string();
                 let hint = match text.starts_with("context full") {
                     true => "; /clear to start over, or raise -c",
@@ -778,6 +806,10 @@ fn converse_loaded(
                 style::warning(&format!("{text}{hint}"));
             }
         }
+        // A failed, cancelled or unanswered turn must not break alternation.
+        active.turns.reset();
+        messages.truncate(checkpoint);
+        messages.extend(displaced);
     }
     Ok(())
 }
@@ -789,40 +821,56 @@ pub fn side_by_side(
     cfg: &config::Config,
     seed: i64,
     prompt: &str,
+    media: &MediaInput,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut messages = Vec::new();
-    add_system(&mut messages, cli.system.as_deref());
-    messages.push(user_message(prompt, &MediaInput::default()));
-    let mut rows = Vec::new();
+    if cli.continue_chat {
+        return Err(paths::Usage("--continue takes one model at a time".into()).into());
+    }
+    let messages = crate::prompt_messages(cli, prompt, media, None)?;
+    let mut table = (cli.stats != "json" && !cli.quiet).then(|| {
+        paths::Table::new(&[
+            "MODEL", "SIZE", "GENERATE", "PREFILL", "TOKENS", "THOUGHT", "TIME", "STOP",
+        ])
+    });
     for model in models {
         let name = crate::catalog::model_name(model);
         println!("=== {name} ===");
-        let size = std::fs::metadata(model).map(|m| m.len()).unwrap_or(0);
+        let size = || crate::human::bytes(std::fs::metadata(model).map(|m| m.len()).unwrap_or(0));
         let loaded = turn::load(model, cli, cfg, seed);
         let mut loaded = match loaded {
             Ok(loaded) => loaded,
             Err(err) => {
                 style::warning(&format!("{name}: {err}"));
-                rows.push(vec![name, crate::human::bytes(size), "failed".into()]);
+                if let Some(table) = &mut table {
+                    table.add_row(vec![name, size(), "failed".into()]);
+                }
                 continue;
             }
         };
         let rendered = render_conversation(&loaded, &messages, cli)?;
         let mut output = Output::detect()
-            .with_framing(rendered.display.framing.clone())
+            .with_framing(&rendered.display.framing)
             .with_stats(stats_form(cli, Stats::Off));
-        let media = MediaInput::default();
         let outcome = interruptible(|cancel| {
-            turn::stream_turn(&mut loaded, &rendered, &media, cli, &mut output, cancel)
+            turn::stream_turn(
+                &mut loaded,
+                &rendered,
+                media,
+                cli,
+                cli.steps,
+                &mut output,
+                cancel,
+            )
         });
         println!("\n");
         match outcome {
             Ok(outcome) => {
                 output.summary(&outcome.summary, &loaded.name, seed);
+                let Some(table) = &mut table else { continue };
                 let s = &outcome.summary;
-                rows.push(vec![
+                table.add_row(vec![
                     name,
-                    crate::human::bytes(size),
+                    size(),
                     crate::human::rate(s.gen_tps),
                     crate::human::rate(s.prompt_tps),
                     crate::human::count(s.gen_tokens),
@@ -833,17 +881,13 @@ pub fn side_by_side(
             }
             Err(err) => {
                 style::warning(&format!("{name}: {err}"));
-                rows.push(vec![name, crate::human::bytes(size), "failed".into()]);
+                if let Some(table) = &mut table {
+                    table.add_row(vec![name, size(), "failed".into()]);
+                }
             }
         }
     }
-    if cli.stats != "json" && !cli.quiet {
-        let mut table = paths::Table::new(&[
-            "MODEL", "SIZE", "GENERATE", "PREFILL", "TOKENS", "THOUGHT", "TIME", "STOP",
-        ]);
-        for row in rows {
-            table.add_row(row);
-        }
+    if let Some(table) = table {
         eprint!("{}", table.render());
         style::notice(&format!("seed {seed}; repeat with --seed {seed}"));
     }
@@ -877,7 +921,9 @@ mod tests {
         };
         assert_eq!(
             plain,
-            format!("{commands}\n\n{stop}\nEnter               send a message\n{multiline}Ctrl-D / Ctrl-C x2  exit")
+            format!(
+                "{commands}\n\n{stop}\nEnter               send a message\n{multiline}Ctrl-D / Ctrl-C x2  exit"
+            )
         );
 
         let styled = render_help(true);
@@ -1043,6 +1089,51 @@ mod tests {
     }
 
     #[test]
+    fn comparison_rejects_continuing_distinct_conversations() {
+        let cli = crate::turn::tests::run_args(&["--continue"]);
+        let err = side_by_side(
+            &[PathBuf::from("one.mcf"), PathBuf::from("two.mcf")],
+            &cli,
+            &config::Config::default(),
+            1,
+            "new prompt",
+            &MediaInput::default(),
+        )
+        .expect_err("cannot share a continuation across models");
+        assert!(err.to_string().contains("--continue"), "{err}");
+    }
+
+    #[test]
+    fn saved_messages_flatten_text_and_keep_tool_defaults() {
+        let messages = [
+            Message {
+                role: "user".into(),
+                content: Some(Value::from(serde_json::json!([
+                    {"text": "one \"quoted\""},
+                    {"type": "image"},
+                    {"text": "two\nlines"}
+                ]))),
+                ..Default::default()
+            },
+            Message {
+                role: "assistant".into(),
+                tool_calls: vec![ToolCall::default()],
+                ..Default::default()
+            },
+        ];
+        let saved = serde_json::to_string(&SavedMessages(&messages)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&saved).unwrap(),
+            serde_json::json!([
+                {"role": "user", "content": "one \"quoted\"\ntwo\nlines"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "", "type": "function", "function": {"name": "", "arguments": {}}}
+                ]}
+            ])
+        );
+    }
+
+    #[test]
     fn a_saved_conversation_loads_back_as_messages() {
         let dir = std::env::temp_dir().join(format!("mantle-save-{}", std::process::id()));
         let path = dir.join("c.json");
@@ -1061,7 +1152,7 @@ mod tests {
         let loaded = load_messages_json(&path).expect("load");
         let pairs: Vec<(String, String)> = loaded
             .iter()
-            .map(|m| (m.role.clone(), message_text(m)))
+            .map(|m| (m.role.clone(), m.text().unwrap().to_owned()))
             .collect();
         assert_eq!(
             pairs,
@@ -1255,8 +1346,12 @@ mod tests {
         let (loaded, _) = mock_loaded_steps(vec![
             ScriptedStep::ok("valid reply"),
             ScriptedStep::err("context full: limit reached"),
+            ScriptedStep {
+                cancelled: true,
+                ..ScriptedStep::ok("partial retry")
+            },
         ]);
-        let mut script = Script(vec!["hello", "/retry", "/save", "/exit"]);
+        let mut script = Script(vec!["hello", "/retry", "/retry", "/save", "/exit"]);
         converse_loaded(
             &mut script,
             loaded,
@@ -1463,8 +1558,8 @@ mod tests {
         let saved = load_messages_json(&file).expect("saved conversation");
         let roles: Vec<&str> = saved.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, ["system", "user", "assistant", "user", "assistant"]);
-        assert_eq!(message_text(&saved[0]), "Be brief.");
-        assert_eq!(message_text(&saved[3]), "Tell me a fact.");
+        assert_eq!(saved[0].text(), Some("Be brief."));
+        assert_eq!(saved[3].text(), Some("Tell me a fact."));
         std::fs::remove_file(&file).ok();
     }
 }

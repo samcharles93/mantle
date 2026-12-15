@@ -69,13 +69,12 @@ pub(crate) fn run_turn(
     })
 }
 
-fn steps_for_round(cli: &RunArgs, used_gen_tokens: usize) -> RunArgs {
-    let mut round_cli = cli.clone();
-    if cli.steps > 0 {
-        let remaining = (cli.steps as usize).saturating_sub(used_gen_tokens);
-        round_cli.steps = remaining as i64;
+fn steps_for_round(steps: i64, used_gen_tokens: usize) -> i64 {
+    if steps > 0 {
+        (steps as u64).saturating_sub(used_gen_tokens as u64) as i64
+    } else {
+        steps
     }
-    round_cli
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -95,16 +94,25 @@ fn run_turn_with_hooks(
     if !agent.enabled() {
         let rendered = crate::render_conversation(loaded, messages, cli)?;
         let mut output = Output::detect()
-            .with_framing(rendered.display.framing.clone())
+            .with_framing(&rendered.display.framing)
             .with_stats(stats_mode);
-        let mut outcome = turn::stream_turn(loaded, &rendered, media, cli, &mut output, cancel)?;
+        let mut outcome = turn::stream_turn(
+            loaded,
+            &rendered,
+            media,
+            cli,
+            cli.steps,
+            &mut output,
+            cancel,
+        )?;
+        let answer = output.unframed(outcome.raw_answer);
         outcome.summary.total_secs = turn_started.elapsed().as_secs_f64();
         if output.has_answered() || outcome.stopped != Stop::Cancelled {
             println!();
         }
         output.summary(&outcome.summary, &loaded.name, seed);
-        if outcome.stopped != Stop::Cancelled || !outcome.answer.trim().is_empty() {
-            messages.push(assistant_message(&outcome.answer));
+        if outcome.stopped != Stop::Cancelled || !answer.trim().is_empty() {
+            messages.push(assistant_message(answer));
         }
         return Ok(AgentOutcome {
             summary: outcome.summary,
@@ -120,24 +128,19 @@ fn run_turn_with_hooks(
 
     loop {
         let used_gen_tokens = total.as_ref().map_or(0, |s| s.gen_tokens);
-        let round_cli = steps_for_round(cli, used_gen_tokens);
-        let prompt_messages = with_tool_guidance(messages, &guidance);
-        let rendered = render_conversation_with_tools(
-            loaded,
-            &prompt_messages,
-            &tool_defs,
-            &round_cli,
-            !warned,
-        )?;
+        let steps = steps_for_round(cli.steps, used_gen_tokens);
+        let rendered = with_tool_guidance(messages, &guidance, |messages| {
+            render_conversation_with_tools(loaded, messages, &tool_defs, cli, !warned)
+        })?;
         if rendered.warning.is_some() {
             warned = true;
         }
         let mut output = Output::detect()
-            .with_framing(rendered.display.framing.clone())
+            .with_framing(&rendered.display.framing)
             .with_stats(stats_mode)
             .with_tool_filter(true);
         // Pass `media` on every round so multimodal embeddings survive re-prefill.
-        let outcome = turn::stream_turn(loaded, &rendered, media, &round_cli, &mut output, cancel)?;
+        let outcome = turn::stream_turn(loaded, &rendered, media, cli, steps, &mut output, cancel)?;
         let mut summary = merge_summary(total.take(), outcome.summary);
 
         if outcome.stopped == Stop::Cancelled {
@@ -147,25 +150,25 @@ fn run_turn_with_hooks(
             }
             summary.total_secs = turn_started.elapsed().as_secs_f64();
             output.summary(&summary, &loaded.name, seed);
-            if !outcome.answer.trim().is_empty() {
-                messages.push(assistant_message(&outcome.answer));
+            let answer = output.unframed(outcome.raw_answer);
+            if !answer.trim().is_empty() {
+                messages.push(assistant_message(answer));
             } else if messages.last().is_some_and(|m| m.role == "tool") {
                 messages.push(assistant_message("(cancelled)"));
             }
             return Ok(AgentOutcome { summary });
         }
 
-        let parsed = parse_tool_calls(&outcome.raw_answer, &mut next_id);
-        let budget_exhausted = cli.steps >= 0 && summary.gen_tokens >= cli.steps as usize;
-
-        if parsed.calls.is_empty()
-            || outcome.stopped == Stop::Context
-            || outcome.stopped == Stop::Length
-            || budget_exhausted
-        {
+        let can_call =
+            outcome.stopped == Stop::Eos && steps_for_round(cli.steps, summary.gen_tokens) != 0;
+        let parsed = can_call
+            .then(|| parse_tool_calls(&outcome.raw_answer, &mut next_id))
+            .filter(|parsed| !parsed.calls.is_empty());
+        let Some(parsed) = parsed else {
+            let answer = output.unframed(outcome.raw_answer);
             output.flush_suppressed();
-            let printed = if !output.has_answered() && !outcome.answer.trim().is_empty() {
-                print!("{}", outcome.answer.trim_start_matches(['\n', '\r']));
+            let printed = if !output.has_answered() && !answer.trim().is_empty() {
+                print!("{}", answer.trim_start_matches(['\n', '\r']));
                 true
             } else {
                 output.has_answered()
@@ -175,8 +178,8 @@ fn run_turn_with_hooks(
             }
             summary.total_secs = turn_started.elapsed().as_secs_f64();
             output.summary(&summary, &loaded.name, seed);
-            if !outcome.answer.trim().is_empty() {
-                messages.push(assistant_message(&outcome.answer));
+            if !answer.trim().is_empty() {
+                messages.push(assistant_message(answer));
             } else if messages.last().is_some_and(|m| m.role == "tool") {
                 let fallback = match outcome.stopped {
                     Stop::Context => "(stopped: context limit reached)",
@@ -186,7 +189,7 @@ fn run_turn_with_hooks(
                 messages.push(assistant_message(fallback));
             }
             return Ok(AgentOutcome { summary });
-        }
+        };
 
         if output.has_answered() {
             println!();
@@ -198,16 +201,14 @@ fn run_turn_with_hooks(
 
         // Preserve leading prose and reasoning alongside structured calls; keep
         // content as `None` when empty so templates do not emit stray newlines.
-        let clean_prose = output.unframed(&parsed.text);
+        let clean_prose = output.unframed(parsed.text);
         let clean_prose = clean_prose.trim();
-        let clean_reasoning = output.unframed(&outcome.reasoning);
-        let reasoning_content =
-            (!clean_reasoning.trim().is_empty()).then(|| clean_reasoning.into_owned());
+        let clean_reasoning = output.unframed(outcome.reasoning);
+        let reasoning_content = (!clean_reasoning.trim().is_empty()).then_some(clean_reasoning);
         messages.push(Message {
             role: "assistant".to_string(),
             content: (!clean_prose.is_empty()).then(|| Value::String(clean_prose.to_string())),
             reasoning_content,
-            tool_calls: parsed.calls.clone(),
             ..Default::default()
         });
 
@@ -269,12 +270,11 @@ fn run_turn_with_hooks(
             }
             summary.stop = Stop::Cancelled.label();
             summary.total_secs = turn_started.elapsed().as_secs_f64();
-            Output::detect()
-                .with_stats(stats_mode)
-                .summary(&summary, &loaded.name, seed);
+            output.summary(&summary, &loaded.name, seed);
             return Ok(AgentOutcome { summary });
         }
 
+        messages[round_checkpoint].tool_calls = parsed.calls;
         tool_rounds += 1;
         total = Some(summary);
 
@@ -284,23 +284,24 @@ fn run_turn_with_hooks(
                 agent.max_turns
             ));
             let used_gen_tokens = total.as_ref().map_or(0, |s| s.gen_tokens);
-            let wrap_cli = steps_for_round(cli, used_gen_tokens);
-            let wrap_messages = with_tool_guidance(messages, WRAP_UP_GUIDANCE);
-            let rendered =
-                render_conversation_with_tools(loaded, &wrap_messages, &[], &wrap_cli, !warned)?;
+            let steps = steps_for_round(cli.steps, used_gen_tokens);
+            let rendered = with_tool_guidance(messages, WRAP_UP_GUIDANCE, |messages| {
+                render_conversation_with_tools(loaded, messages, &[], cli, !warned)
+            })?;
             let mut output = Output::detect()
-                .with_framing(rendered.display.framing.clone())
+                .with_framing(&rendered.display.framing)
                 .with_stats(stats_mode);
             let outcome =
-                turn::stream_turn(loaded, &rendered, media, &wrap_cli, &mut output, cancel)?;
+                turn::stream_turn(loaded, &rendered, media, cli, steps, &mut output, cancel)?;
+            let answer = output.unframed(outcome.raw_answer);
             let mut final_summary = merge_summary(total.take(), outcome.summary);
             final_summary.total_secs = turn_started.elapsed().as_secs_f64();
             if output.has_answered() {
                 println!();
             }
             output.summary(&final_summary, &loaded.name, seed);
-            if !outcome.answer.trim().is_empty() {
-                messages.push(assistant_message(&outcome.answer));
+            if !answer.trim().is_empty() {
+                messages.push(assistant_message(answer));
             } else if outcome.stopped == Stop::Cancelled {
                 messages.push(assistant_message("(cancelled)"));
             } else {
@@ -328,33 +329,40 @@ fn next_tool_call_id(messages: &[Message]) -> usize {
     max_seen + 1
 }
 
-/// Returns a copy of `messages` with `guidance` appended to the system message
-/// (or inserted as one) without mutating the saved conversation.
-pub(crate) fn with_tool_guidance(messages: &[Message], guidance: &str) -> Vec<Message> {
-    let mut out = messages.to_vec();
+fn with_tool_guidance<T>(
+    messages: &mut Vec<Message>,
+    guidance: &str,
+    render: impl FnOnce(&[Message]) -> T,
+) -> T {
     if guidance.is_empty() {
-        return out;
+        return render(messages);
     }
-    if let Some(first) = out.first_mut()
+    if let Some(first) = messages.first_mut()
         && first.role.eq_ignore_ascii_case("system")
     {
-        match &mut first.content {
-            Some(Value::String(existing)) => {
-                if !existing.contains(guidance) {
-                    if !existing.is_empty() {
-                        existing.push_str("\n\n");
-                    }
-                    existing.push_str(guidance);
+        return match &mut first.content {
+            Some(Value::String(existing)) if !existing.contains(guidance) => {
+                let len = existing.len();
+                if len != 0 {
+                    existing.push_str("\n\n");
                 }
+                existing.push_str(guidance);
+                let result = render(messages);
+                if let Some(Value::String(text)) = &mut messages[0].content {
+                    text.truncate(len);
+                }
+                result
             }
             None | Some(Value::Null) => {
-                first.content = Some(Value::String(guidance.to_string()));
+                let previous = first.content.replace(Value::String(guidance.to_string()));
+                let result = render(messages);
+                messages[0].content = previous;
+                result
             }
-            _ => {}
-        }
-        return out;
+            _ => render(messages),
+        };
     }
-    out.insert(
+    messages.insert(
         0,
         Message {
             role: "system".to_string(),
@@ -362,7 +370,9 @@ pub(crate) fn with_tool_guidance(messages: &[Message], guidance: &str) -> Vec<Me
             ..Default::default()
         },
     );
-    out
+    let result = render(messages);
+    messages.remove(0);
+    result
 }
 
 fn merge_summary(prev: Option<RunSummary>, next: RunSummary) -> RunSummary {
@@ -553,6 +563,29 @@ pub(crate) mod tests {
             max_turns,
             confirm,
         }
+    }
+
+    #[test]
+    fn guidance_is_transient_even_on_render_error() {
+        let mut messages = vec![crate::user_message("hi", &MediaInput::default())];
+        let error: Result<(), &str> = with_tool_guidance(&mut messages, "tools", |input| {
+            assert_eq!(input[0].text(), Some("tools"));
+            Err("failed")
+        });
+        assert!(error.is_err());
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].text(), Some("hi"));
+
+        crate::add_system(&mut messages, Some("original"));
+        with_tool_guidance(&mut messages, "tools", |input| {
+            assert_eq!(input[0].text(), Some("original\n\ntools"));
+        });
+        assert_eq!(messages[0].text(), Some("original"));
+        messages[0].content = Some(Value::Null);
+        with_tool_guidance(&mut messages, "tools", |input| {
+            assert_eq!(input[0].text(), Some("tools"));
+        });
+        assert_eq!(messages[0].content, Some(Value::Null));
     }
 
     #[test]

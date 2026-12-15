@@ -16,6 +16,7 @@
 //! names and others require a number, so [`effort_note`] reads the template
 //! and converts the value when needed.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, Write};
@@ -345,16 +346,17 @@ fn strip_generation_tags(source: &str) -> String {
     out
 }
 
-/// Renders `opts.template` with the engine, or returns why it could not.
-pub(crate) fn render(opts: &RenderOptions<'_>) -> Result<String, RenderError> {
-    if opts.template.len() > MAX_TEMPLATE_BYTES {
-        return Err(RenderError::Template(format!(
-            "chat template is {} bytes, exceeding {} byte limit",
-            opts.template.len(),
-            MAX_TEMPLATE_BYTES
-        )));
-    }
-    let source = strip_generation_tags(opts.template);
+struct Compiled {
+    source: String,
+    today: String,
+    env: Environment<'static>,
+}
+
+thread_local! {
+    static COMPILED: RefCell<Option<Compiled>> = const { RefCell::new(None) };
+}
+
+fn compile(source: &str, today: &str) -> Result<Compiled, RenderError> {
     let mut env = Environment::new();
     env.set_fuel(Some(MAX_TEMPLATE_FUEL));
     env.set_recursion_limit(MAX_TEMPLATE_RECURSION);
@@ -373,9 +375,9 @@ pub(crate) fn render(opts: &RenderOptions<'_>) -> Result<String, RenderError> {
         },
     );
     // Owned, because a registered function outlives this scope.
-    let today = opts.today.unwrap_or("1970-01-01").to_string();
+    let date = today.to_owned();
     env.add_function("strftime_now", move |_format: String| -> String {
-        today.clone()
+        date.clone()
     });
     env.add_filter(
         "tojson",
@@ -398,23 +400,42 @@ pub(crate) fn render(opts: &RenderOptions<'_>) -> Result<String, RenderError> {
         },
     );
     env.set_unknown_method_callback(unknown_method);
+    env.add_template_owned("<string>", strip_generation_tags(source))
+        .map_err(|err| RenderError::Template(err.to_string()))?;
+    Ok(Compiled {
+        source: source.to_owned(),
+        today: today.to_owned(),
+        env,
+    })
+}
 
+pub(crate) fn render(opts: &RenderOptions<'_>) -> Result<String, RenderError> {
+    if opts.template.len() > MAX_TEMPLATE_BYTES {
+        return Err(RenderError::Template(format!(
+            "chat template is {} bytes, exceeding {} byte limit",
+            opts.template.len(),
+            MAX_TEMPLATE_BYTES
+        )));
+    }
+    let today = opts.today.unwrap_or("1970-01-01");
+    COMPILED.with_borrow_mut(|slot| {
+        let compiled = match slot {
+            Some(c) if c.source == opts.template && c.today == today => c,
+            _ => slot.insert(compile(opts.template, today)?),
+        };
+        evaluate(&compiled.env, opts)
+    })
+}
+
+fn evaluate(env: &Environment<'_>, opts: &RenderOptions<'_>) -> Result<String, RenderError> {
     let template = env
-        .template_from_str(&source)
-        .map_err(|err| RenderError::Template(err.to_string()))?
-        .clone();
-
+        .get_template("<string>")
+        .map_err(|err| RenderError::Template(err.to_string()))?;
     let mut context: BTreeMap<String, MjValue> = BTreeMap::new();
     context.insert("messages".to_string(), messages(opts.messages));
     context.insert("tools".to_string(), tools(opts.tools));
-    context.insert(
-        "bos_token".to_string(),
-        MjValue::from(opts.bos_token.to_string()),
-    );
-    context.insert(
-        "eos_token".to_string(),
-        MjValue::from(opts.eos_token.to_string()),
-    );
+    context.insert("bos_token".to_string(), MjValue::from(opts.bos_token));
+    context.insert("eos_token".to_string(), MjValue::from(opts.eos_token));
     context.insert("add_bos".to_string(), MjValue::from(opts.add_bos));
     context.insert(
         "add_generation_prompt".to_string(),
@@ -429,8 +450,8 @@ pub(crate) fn render(opts: &RenderOptions<'_>) -> Result<String, RenderError> {
         "disable_thinking".to_string(),
         MjValue::from(opts.disable_thinking),
     );
-    if let Some(effort) = opts.reasoning_effort.clone() {
-        let (value, _) = effort_note(opts.template, &effort);
+    if let Some(effort) = &opts.reasoning_effort {
+        let (value, _) = effort_note(opts.template, effort);
         context.insert("reasoning_effort".to_string(), effort_value(&value));
         context.insert("reasoning_strength".to_string(), effort_value(&value));
     }
@@ -1228,6 +1249,27 @@ mod tests {
         options.reasoning_effort = Some("low".to_string());
         let error = render(&options).expect_err("must fail");
         assert!(format!("{error}").contains("bad effort"), "{error:?}");
+    }
+
+    #[test]
+    fn repeated_renders_do_not_share_errors_inputs_or_the_wrong_date() {
+        let mut options = opts(
+            "{% if not enable_thinking %}{{ raise_exception('disabled') }}{% endif %}{{ strftime_now('%Y-%m-%d') }} {{ bos_token }}",
+        );
+        options.bos_token = "a";
+        assert_eq!(render(&options).unwrap(), "2026-12-03 a");
+        options.disable_thinking = true;
+        assert!(
+            render(&options)
+                .unwrap_err()
+                .to_string()
+                .contains("disabled")
+        );
+        options.disable_thinking = false;
+        options.bos_token = "b";
+        assert_eq!(render(&options).unwrap(), "2026-12-03 b");
+        options.today = Some("2026-12-04");
+        assert_eq!(render(&options).unwrap(), "2026-12-04 b");
     }
 
     #[test]

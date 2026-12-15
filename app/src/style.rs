@@ -15,6 +15,7 @@
 //! No Markdown rendering, wrapping or alternate screen: the terminal shows the
 //! same bytes as a redirect.
 
+use std::borrow::Cow;
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -49,13 +50,13 @@ pub enum Stats {
 }
 
 /// Formats and routes everything `run` prints.
-pub struct Output {
+pub struct Output<'a> {
     colour: bool,
     stats: Stats,
     /// Thinking goes unprinted; only the answer shows.
     hide_thinking: bool,
     /// Framing tokens to strip, for example: `<|message_model|>`.
-    framing: Vec<String>,
+    framing: &'a [String],
     /// Trailing partial framing prefix held across answer chunks.
     content_framing_pending: String,
     /// Trailing partial framing prefix held across reasoning chunks.
@@ -73,13 +74,13 @@ pub struct Output {
     tool_filter: Option<mantle_app::tools::parse::ToolStreamFilter>,
 }
 
-impl Output {
+impl<'a> Output<'a> {
     pub fn detect() -> Self {
         Self {
             colour: stderr_styled(),
             stats: Stats::Full,
             hide_thinking: quiet(),
-            framing: Vec::new(),
+            framing: &[],
             content_framing_pending: String::new(),
             reasoning_framing_pending: String::new(),
             thinking: None,
@@ -96,13 +97,17 @@ impl Output {
         self
     }
 
+    pub fn filters_tools(&self) -> bool {
+        self.tool_filter.is_some()
+    }
+
     /// True if any answer text was written to stdout during this turn.
     pub fn has_answered(&self) -> bool {
         self.answered
     }
 
     /// Sets the framing tokens to strip from the answer.
-    pub fn with_framing(mut self, framing: Vec<String>) -> Self {
+    pub fn with_framing(mut self, framing: &'a [String]) -> Self {
         self.framing = framing;
         self
     }
@@ -114,20 +119,20 @@ impl Output {
     }
 
     /// `text` with every framing token removed.
-    pub fn unframed<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
-        strip_framing_tokens(&self.framing, text)
+    pub fn unframed(&self, text: String) -> String {
+        strip_owned(self.framing, text)
     }
 
     /// Writes answer text to stdout, minus framing tokens. The first call
     /// closes the thinking block.
     pub fn content(&mut self, text: &str) {
         self.end_thinking();
-        let safe = if let Some(filter) = self.tool_filter.as_mut() {
-            filter.push(text)
-        } else {
-            text.to_string()
-        };
-        let cleaned = push_framing(&self.framing, &mut self.content_framing_pending, &safe);
+        let filtered = self.tool_filter.as_mut().map(|filter| filter.push(text));
+        let cleaned = filter_framing(
+            self.framing,
+            &mut self.content_framing_pending,
+            filtered.as_deref().unwrap_or(text),
+        );
         let _ = self.write_answer(&cleaned);
     }
 
@@ -136,10 +141,10 @@ impl Output {
     pub fn finish_content(&mut self) {
         if let Some(filter) = self.tool_filter.as_mut() {
             let tail = filter.flush();
-            let cleaned = push_framing(&self.framing, &mut self.content_framing_pending, &tail);
+            let cleaned = filter_framing(self.framing, &mut self.content_framing_pending, &tail);
             let _ = self.write_answer(&cleaned);
         }
-        let framing_tail = flush_framing(&self.framing, &mut self.content_framing_pending);
+        let framing_tail = flush_framing(self.framing, &mut self.content_framing_pending);
         let _ = self.write_answer(&framing_tail);
     }
 
@@ -154,13 +159,10 @@ impl Output {
         if suppressed.is_empty() {
             return false;
         }
-        let mut cleaned = push_framing(
-            &self.framing,
-            &mut self.content_framing_pending,
-            &suppressed,
-        );
+        let mut cleaned =
+            push_framing(self.framing, &mut self.content_framing_pending, &suppressed);
         cleaned.push_str(&flush_framing(
-            &self.framing,
+            self.framing,
             &mut self.content_framing_pending,
         ));
         self.write_answer(&cleaned)
@@ -190,13 +192,13 @@ impl Output {
 
     /// Writes reasoning text to stderr.
     pub fn reasoning(&mut self, text: &str) {
-        self.thinking.get_or_insert_with(Instant::now);
-        self.thinking_tokens += 1;
         self.thought_total += 1;
         if self.hide_thinking {
             return;
         }
-        let text = push_framing(&self.framing, &mut self.reasoning_framing_pending, text);
+        self.thinking.get_or_insert_with(Instant::now);
+        self.thinking_tokens += 1;
+        let text = filter_framing(self.framing, &mut self.reasoning_framing_pending, text);
         self.write_reasoning(&text);
     }
 
@@ -218,7 +220,7 @@ impl Output {
             return;
         };
         let tokens = std::mem::take(&mut self.thinking_tokens);
-        let tail = flush_framing(&self.framing, &mut self.reasoning_framing_pending);
+        let tail = flush_framing(self.framing, &mut self.reasoning_framing_pending);
         if self.hide_thinking {
             return;
         }
@@ -253,23 +255,13 @@ impl Output {
 }
 
 /// Strips all non-empty framing tokens from `text`.
-pub(crate) fn strip_framing_tokens<'a>(
-    framing: &[String],
-    text: &'a str,
-) -> std::borrow::Cow<'a, str> {
-    if framing.is_empty()
-        || !framing
-            .iter()
-            .any(|token| !token.is_empty() && text.contains(token.as_str()))
-    {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    let mut cleaned = text.to_string();
+pub(crate) fn strip_framing_tokens<'a>(framing: &[String], text: &'a str) -> Cow<'a, str> {
+    let mut cleaned = Cow::Borrowed(text);
     loop {
         let mut changed = false;
         for token in framing {
             if !token.is_empty() && cleaned.contains(token.as_str()) {
-                cleaned = cleaned.replace(token.as_str(), "");
+                cleaned = Cow::Owned(cleaned.replace(token.as_str(), ""));
                 changed = true;
             }
         }
@@ -277,38 +269,62 @@ pub(crate) fn strip_framing_tokens<'a>(
             break;
         }
     }
-    std::borrow::Cow::Owned(cleaned)
+    cleaned
+}
+
+fn strip_owned(framing: &[String], text: String) -> String {
+    match strip_framing_tokens(framing, &text) {
+        Cow::Borrowed(_) => text,
+        Cow::Owned(cleaned) => cleaned,
+    }
 }
 
 /// Stateful chunk framing filter: strips complete framing tokens and holds back
 /// any trailing proper prefix of a framing token until the next chunk arrives.
 pub(crate) fn push_framing(framing: &[String], pending: &mut String, chunk: &str) -> String {
-    if framing.is_empty() {
-        return chunk.to_string();
-    }
-    if chunk.is_empty() {
-        return String::new();
+    filter_framing(framing, pending, chunk).into_owned()
+}
+
+pub(crate) fn filter_framing<'a>(
+    framing: &[String],
+    pending: &mut String,
+    chunk: &'a str,
+) -> Cow<'a, str> {
+    // No marker (or partial marker) can begin without its first byte.
+    if framing.is_empty()
+        || chunk.is_empty()
+        || (pending.is_empty()
+            && !framing.iter().any(|token| {
+                token
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| chunk.as_bytes().contains(b))
+            }))
+    {
+        return Cow::Borrowed(chunk);
     }
     pending.push_str(chunk);
-    if let std::borrow::Cow::Owned(cleaned) = strip_framing_tokens(framing, pending) {
+    if let Cow::Owned(cleaned) = strip_framing_tokens(framing, pending) {
         *pending = cleaned;
     }
     let hold = trailing_framing_prefix_len(pending, framing);
+    if hold == 0 {
+        return Cow::Owned(std::mem::take(pending));
+    }
     let emit_len = pending.len() - hold;
     if emit_len == 0 {
-        return String::new();
+        return Cow::Borrowed("");
     }
     let out = pending[..emit_len].to_string();
     pending.drain(..emit_len);
-    out
+    Cow::Owned(out)
 }
 
 pub(crate) fn flush_framing(framing: &[String], pending: &mut String) -> String {
     if pending.is_empty() {
         return String::new();
     }
-    let tail = std::mem::take(pending);
-    strip_framing_tokens(framing, &tail).into_owned()
+    strip_owned(framing, std::mem::take(pending))
 }
 
 fn trailing_framing_prefix_len(s: &str, framing: &[String]) -> usize {
@@ -342,8 +358,9 @@ fn thought_block(tokens: usize, secs: f64) -> Option<String> {
 }
 
 /// Prints a non-answer line to stderr.
-pub fn diagnostic(text: &str) {
-    eprintln!("{text}");
+pub fn input_tokens(ids: &[i32]) {
+    let mut stderr = std::io::BufWriter::new(std::io::stderr().lock());
+    let _ = writeln!(stderr, "Input tokens ({}): {ids:?}", ids.len());
 }
 
 /// Prints `styled` on a terminal, `plain` otherwise, unless `--quiet`.
@@ -818,9 +835,23 @@ mod tests {
     }
 
     #[test]
+    fn plain_chunks_are_borrowed_but_held_markers_still_finish() {
+        let framing = ["<end>".to_string()];
+        let mut pending = String::new();
+        assert!(matches!(
+            filter_framing(&framing, &mut pending, "hello"),
+            Cow::Borrowed("hello")
+        ));
+        assert_eq!(filter_framing(&framing, &mut pending, " 👋<e"), " 👋");
+        assert_eq!(filter_framing(&framing, &mut pending, "nd>!"), "!");
+        assert!(pending.is_empty());
+    }
+
+    #[test]
     fn suppressed_buffer_can_be_flushed_or_cleared() {
+        let framing = ["<|message_model|>".to_string()];
         let mut out = Output::detect()
-            .with_framing(vec!["<|message_model|>".to_string()])
+            .with_framing(&framing)
             .with_tool_filter(true);
         out.content("<tool_call>not a valid call</tool_call>");
         out.finish_content();

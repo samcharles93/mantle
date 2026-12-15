@@ -168,6 +168,21 @@ pub(crate) trait Turns {
         cancel: &AtomicBool,
         stream: &mut dyn FnMut(&str),
     ) -> Result<Ran, String>;
+    fn turn_with_input(
+        &mut self,
+        prompt: &str,
+        media: &MediaInput,
+        steps: i64,
+        cancel: &AtomicBool,
+        input: &mut dyn FnMut(&[i32]),
+        stream: &mut dyn FnMut(&str),
+    ) -> Result<Ran, String> {
+        let ran = self.turn(prompt, media, steps, cancel, stream)?;
+        if let Some(ids) = ran.result.tokens.get(..ran.prompt_len) {
+            input(ids);
+        }
+        Ok(ran)
+    }
     /// Replaces sampling parameters without clearing the KV cache.
     fn set_sampler(&mut self, sampler: Sampler);
     /// Prefills `tokens` (reusing any matching KV prefix) and returns the final
@@ -216,9 +231,22 @@ impl<M: Backend> Turns for Live<M> {
         cancel: &AtomicBool,
         stream: &mut dyn FnMut(&str),
     ) -> Result<Ran, String> {
+        self.turn_with_input(prompt, media, steps, cancel, &mut |_| {}, stream)
+    }
+
+    fn turn_with_input(
+        &mut self,
+        prompt: &str,
+        media: &MediaInput,
+        steps: i64,
+        cancel: &AtomicBool,
+        input: &mut dyn FnMut(&[i32]),
+        stream: &mut dyn FnMut(&str),
+    ) -> Result<Ran, String> {
         let limit = self.session.model().context_limit();
         if media.is_empty() {
             let ids = self.session.encode_prompt(prompt)?;
+            input(&ids);
             let prompt_len = ids.len();
             let (steps, capped) = cap_steps(steps, prompt_len, limit)?;
             let result =
@@ -248,6 +276,7 @@ impl<M: Backend> Turns for Live<M> {
         let mut encode_text = encode;
         let expanded =
             expand_prompt(instance, media, &ids, &mut encode_text).map_err(|e| e.to_string())?;
+        input(&expanded.tokens);
         let prompt_len = expanded.tokens.len();
         let (steps, capped) = cap_steps(steps, prompt_len, limit)?;
         self.session.reset();
@@ -605,11 +634,8 @@ fn stop_tokens(tokenizer: &Tokenizer, gen_defaults: &GenDefaults) -> Vec<i32> {
 
 /// One finished turn.
 pub(crate) struct Outcome {
-    /// The reply without its thinking, as it goes back into the conversation.
-    pub answer: String,
     /// The reply content before framing tokens were stripped, for tool-call parsing.
     pub raw_answer: String,
-    /// The reasoning text accumulated during this turn.
     pub reasoning: String,
     /// Why generation stopped.
     pub stopped: Stop,
@@ -617,8 +643,11 @@ pub(crate) struct Outcome {
 }
 
 pub(crate) fn prompt_starts_inside_thinking(prompt: &str, tags: &ThinkTags) -> bool {
-    let open = tags.open.to_ascii_lowercase();
-    !open.is_empty() && prompt.trim_end().to_ascii_lowercase().ends_with(&open)
+    let prompt = prompt.trim_end().as_bytes();
+    let open = tags.open.as_bytes();
+    !open.is_empty()
+        && prompt.len() >= open.len()
+        && prompt[prompt.len() - open.len()..].eq_ignore_ascii_case(open)
 }
 
 /// Runs one turn and streams it through `output`: thinking dim on stderr,
@@ -628,44 +657,52 @@ pub(crate) fn stream_turn(
     rendered: &RenderedPrompt,
     media: &MediaInput,
     cli: &RunArgs,
-    output: &mut Output,
+    steps: i64,
+    output: &mut Output<'_>,
     cancel: &AtomicBool,
 ) -> Result<Outcome, String> {
     let started = Instant::now();
-    if cli.show_tokens {
-        let ids = loaded
-            .tokenizer
-            .encode(&rendered.text)
-            .map_err(|err| err.to_string())?;
-        crate::style::diagnostic(&format!("Input tokens ({}): {ids:?}", ids.len()));
-    }
-    let reasoning = !cli.reasoning_format.eq_ignore_ascii_case("none");
-    let tags = match (
-        &rendered.display.thinking_open,
-        &rendered.display.thinking_close,
-    ) {
-        (Some(open), Some(close)) => ThinkTags::new(open.clone(), close.clone()),
-        _ => ThinkTags::for_arch(&loaded.arch),
+    let mut run = |stream: &mut dyn FnMut(&str)| {
+        loaded.turns.turn_with_input(
+            &rendered.text,
+            media,
+            steps,
+            cancel,
+            &mut |ids| {
+                if cli.show_tokens {
+                    style::input_tokens(ids);
+                }
+            },
+            stream,
+        )
     };
-    let starts_inside = prompt_starts_inside_thinking(&rendered.text, &tags);
-    let mut splitter = Splitter::with_tags(tags);
-    // A template with a thinking switch ends the prompt with the open tag, so
-    // generation starts inside the thinking block.
-    if starts_inside {
-        splitter.start_inside_thinking();
-    }
-    if reasoning && cli.reasoning_budget >= 0 {
-        splitter.set_reasoning_budget(cli.reasoning_budget);
-    }
     let mut answer = String::new();
     let mut reasoning_text = String::new();
-    let ran = {
-        let mut route = |kind: DeltaKind,
-                         text: &str,
-                         answer: &mut String,
-                         reasoning_out: &mut String| match kind {
+    let ran = if cli.reasoning_format.eq_ignore_ascii_case("none") {
+        let mut ran = run(&mut |text| output.content(text))?;
+        answer = std::mem::take(&mut ran.result.generated_text);
+        ran
+    } else {
+        let tags = match (
+            &rendered.display.thinking_open,
+            &rendered.display.thinking_close,
+        ) {
+            (Some(open), Some(close)) => ThinkTags::new(open, close),
+            _ => ThinkTags::for_arch(&loaded.arch),
+        };
+        let starts_inside = prompt_starts_inside_thinking(&rendered.text, &tags);
+        let mut splitter = Splitter::with_tags(tags);
+        if starts_inside {
+            splitter.start_inside_thinking();
+        }
+        if cli.reasoning_budget >= 0 {
+            splitter.set_reasoning_budget(cli.reasoning_budget);
+        }
+        let mut route = |kind: DeltaKind, text: &str| match kind {
             DeltaKind::Reasoning => {
-                reasoning_out.push_str(text);
+                if output.filters_tools() {
+                    reasoning_text.push_str(text);
+                }
                 output.reasoning(text);
             }
             DeltaKind::Content => {
@@ -673,22 +710,13 @@ pub(crate) fn stream_turn(
                 output.content(text);
             }
         };
-        let mut stream = |text: &str| {
-            if reasoning {
-                for delta in splitter.push(text) {
-                    route(delta.kind, &delta.text, &mut answer, &mut reasoning_text);
-                }
-            } else {
-                route(DeltaKind::Content, text, &mut answer, &mut reasoning_text);
+        let ran = run(&mut |text| {
+            for delta in splitter.push(text) {
+                route(delta.kind, &delta.text);
             }
-        };
-        let ran = loaded
-            .turns
-            .turn(&rendered.text, media, cli.steps, cancel, &mut stream);
-        if reasoning {
-            for delta in splitter.flush() {
-                route(delta.kind, &delta.text, &mut answer, &mut reasoning_text);
-            }
+        });
+        for delta in splitter.flush() {
+            route(delta.kind, &delta.text);
         }
         ran?
     };
@@ -706,7 +734,6 @@ pub(crate) fn stream_turn(
     let prompt_secs = stats.prompt_duration.as_secs_f64();
     let stopped = Stop::of(&stats, ran.steps, ran.capped);
     Ok(Outcome {
-        answer: output.unframed(&answer).into_owned(),
         raw_answer: answer,
         reasoning: reasoning_text,
         stopped,
@@ -766,6 +793,12 @@ pub(crate) mod tests {
         assert!(prompt_starts_inside_thinking(
             "<|im_start|>assistant\n<THINK>  ",
             &chatml
+        ));
+        assert!(!prompt_starts_inside_thinking("🙂abcde", &chatml));
+        assert!(!prompt_starts_inside_thinking("short", &chatml));
+        assert!(!prompt_starts_inside_thinking(
+            "answer",
+            &ThinkTags::new("", "end")
         ));
     }
 
@@ -830,18 +863,31 @@ pub(crate) mod tests {
         let mut messages = vec![crate::user_message("Say hello.", &media)];
         let mut output = Output::detect().with_stats(crate::style::Stats::Off);
         let rendered = crate::render_conversation(&loaded, &messages, &cli).expect("render");
-        let first = stream_turn(&mut loaded, &rendered, &media, &cli, &mut output, &cancel)
-            .expect("turn one");
-        messages.push(crate::assistant_message(&first.answer));
+        let first = stream_turn(
+            &mut loaded,
+            &rendered,
+            &media,
+            &cli,
+            cli.steps,
+            &mut output,
+            &cancel,
+        )
+        .expect("turn one");
+        messages.push(crate::assistant_message(output.unframed(first.raw_answer)));
         messages.push(crate::user_message("And goodbye.", &media));
         let rendered = crate::render_conversation(&loaded, &messages, &cli).expect("render");
-        let full = loaded
-            .tokenizer
-            .encode(&rendered.text)
-            .expect("encode")
-            .len();
-        let second = stream_turn(&mut loaded, &rendered, &media, &cli, &mut output, &cancel)
-            .expect("turn two");
+        let expected = loaded.tokenizer.encode(&rendered.text).expect("encode");
+        let full = expected.len();
+        let second = stream_turn(
+            &mut loaded,
+            &rendered,
+            &media,
+            &cli,
+            cli.steps,
+            &mut output,
+            &cancel,
+        )
+        .expect("turn two");
         assert!(
             second.summary.prompt_tokens < full - first.summary.prompt_tokens + 2,
             "turn two prefilled {} of {full} prompt tokens; turn one alone was {}",
@@ -866,6 +912,7 @@ pub(crate) mod tests {
             &rendered_edit,
             &media,
             &cli,
+            cli.steps,
             &mut output,
             &cancel,
         )
@@ -879,8 +926,19 @@ pub(crate) mod tests {
 
         // After a reset nothing is reused: the whole prompt is prefilled.
         loaded.turns.reset();
-        let again = stream_turn(&mut loaded, &rendered, &media, &cli, &mut output, &cancel)
+        let mut reported = Vec::new();
+        let again = loaded
+            .turns
+            .turn_with_input(
+                &rendered.text,
+                &media,
+                cli.steps,
+                &cancel,
+                &mut |ids| reported.extend(ids.iter().map(|&id| id as u32)),
+                &mut |_| {},
+            )
             .expect("after reset");
-        assert_eq!(again.summary.prompt_tokens, full);
+        assert_eq!(again.result.stats.prompt_tokens, full);
+        assert_eq!(reported, expected, "diagnostics exclude generated tokens");
     }
 }
