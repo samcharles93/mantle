@@ -75,10 +75,8 @@ pub struct Output {
 
 impl Output {
     pub fn detect() -> Self {
-        // Styled output goes to stderr, so check stderr.
-        let stderr_tty = std::io::stderr().is_terminal();
         Self {
-            colour: colour_allowed(stderr_tty, no_color(), term_dumb()),
+            colour: stderr_styled(),
             stats: Stats::Full,
             hide_thinking: quiet(),
             framing: Vec::new(),
@@ -354,7 +352,7 @@ fn emit(styled: &str, plain: &str) {
         return;
     }
     let mut stderr = std::io::stderr();
-    let line = match colour_allowed(stderr.is_terminal(), no_color(), term_dumb()) {
+    let line = match stderr_styled() {
         true => styled,
         false => plain,
     };

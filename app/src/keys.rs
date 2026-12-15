@@ -28,7 +28,7 @@ static BAR: AtomicBool = AtomicBool::new(false);
 
 /// Arrow-key sequences arrive in one read on a local terminal; this is the
 /// wait for the rest of one that a slow link split.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg(unix)]
 const SEQUENCE_GAP_MS: i32 = 50;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -91,6 +91,7 @@ pub fn released<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// Where the reader is inside an escape sequence.
+#[cfg(any(unix, test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Escape {
     None,
@@ -107,8 +108,10 @@ enum Escape {
 pub struct LineEditor {
     draft: String,
     queued: Vec<String>,
+    #[cfg(any(unix, test))]
     escape: Escape,
     /// The start of a UTF-8 character whose other bytes have not arrived.
+    #[cfg(any(unix, test))]
     partial: Vec<u8>,
 }
 
@@ -117,11 +120,23 @@ impl LineEditor {
         Self {
             draft: String::new(),
             queued: Vec::new(),
+            #[cfg(any(unix, test))]
             escape: Escape::None,
+            #[cfg(any(unix, test))]
             partial: Vec::new(),
         }
     }
 
+    fn take(&mut self) -> Typed {
+        Typed {
+            queued: std::mem::take(&mut self.queued),
+            draft: std::mem::take(&mut self.draft),
+        }
+    }
+}
+
+#[cfg(any(unix, test))]
+impl LineEditor {
     /// Applies bytes read from the terminal. Invalid UTF-8 is dropped.
     fn feed(&mut self, bytes: &[u8]) {
         self.partial.extend_from_slice(bytes);
@@ -202,17 +217,11 @@ impl LineEditor {
     fn esc_handled(&mut self) {
         self.escape = Escape::None;
     }
-
-    fn take(&mut self) -> Typed {
-        Typed {
-            queued: std::mem::take(&mut self.queued),
-            draft: std::mem::take(&mut self.draft),
-        }
-    }
 }
 
 /// The bar's two rows, `cols` wide at most: a rule that says what the keys
 /// do, and the line being typed (its end, when it is wider than the screen).
+#[cfg(any(unix, test))]
 fn bar_rows(cols: usize, editor: &LineEditor, styled: bool) -> (String, String) {
     let label = match editor.queued.len() {
         0 => " Enter queues a message · Esc stops the reply ".to_string(),

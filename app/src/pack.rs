@@ -1720,11 +1720,7 @@ mod tests {
         );
         // Read the first expert's 16 values from the mapping.
         let mut row = [0u8; 32];
-        {
-            use std::os::unix::fs::FileExt;
-            let f = std::fs::File::open(&output).unwrap();
-            f.read_exact_at(&mut row, entry.data_off).unwrap();
-        }
+        mapped.read_range_into(entry.data_off, &mut row).unwrap();
         let v = |i: usize| {
             f32::from_bits(u32::from(u16::from_le_bytes([row[i * 2], row[i * 2 + 1]])) << 16)
         };
@@ -1931,12 +1927,7 @@ mod tests {
         assert_eq!(index.shape(id).expect("shape"), vec![1, 1, 16]);
         assert!(index.find(&format!("{base}_scale")).is_none());
 
-        let mut payload = vec![0u8; entry.data_size as usize];
-        {
-            use std::os::unix::fs::FileExt;
-            let handle = std::fs::File::open(&output).unwrap();
-            handle.read_exact_at(&mut payload, entry.data_off).unwrap();
-        }
+        let payload = mapped.read_range(entry.data_off, entry.data_size).unwrap();
         let layout =
             mcf::native_experts_layout(mcf::ExpertFormat::NvFp4, &[1, 1, 16], payload.len())
                 .expect("layout");

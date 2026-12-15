@@ -65,11 +65,13 @@ impl KeyParser {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn esc_pending(&self) -> bool {
         self.state == ParseState::Esc
     }
 
     /// Aborts a lone `Esc` wait once the inter-byte timeout expires.
+    #[cfg(unix)]
     pub(crate) fn finish_esc(&mut self) {
         if self.state == ParseState::Esc {
             self.state = ParseState::Normal;
@@ -390,6 +392,7 @@ impl Buffer {
         &self.text
     }
 
+    #[cfg(unix)]
     pub(crate) fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
@@ -652,6 +655,7 @@ fn char_width(ch: char) -> usize {
 
 /// Formats one render frame that replaces the previous render (whose cursor
 /// was on `prev_cursor_row`) and leaves the cursor at the buffer's cursor.
+#[cfg(unix)]
 pub(crate) fn render_frame(
     prompt: &str,
     buf: &Buffer,
@@ -686,6 +690,7 @@ pub(crate) fn render_frame(
 
 /// Formats the escape sequence that finishes the current prompt line cleanly,
 /// moving past the bottom row of a multi-line buffer before printing a newline.
+#[cfg(unix)]
 pub(crate) fn finish_frame(layout: Layout) -> String {
     let mut out = String::new();
     if layout.end_row > layout.cursor_row {
@@ -1027,50 +1032,7 @@ mod imp {
     }
 }
 
-#[cfg(not(unix))]
-mod imp {
-    use std::path::PathBuf;
-
-    use crate::chat::Input;
-
-    pub(crate) struct PromptEditor {
-        editor: rustyline::DefaultEditor,
-        history_path: Option<PathBuf>,
-    }
-
-    impl PromptEditor {
-        pub(crate) fn new(history_path: Option<PathBuf>) -> Result<Self, String> {
-            let mut editor = rustyline::DefaultEditor::new().map_err(|err| err.to_string())?;
-            if let Some(path) = &history_path {
-                let _ = editor.load_history(path);
-            }
-            Ok(Self {
-                editor,
-                history_path,
-            })
-        }
-
-        pub(crate) fn read(&mut self, prompt: &str, initial: &str) -> Input {
-            use rustyline::error::ReadlineError;
-            match self.editor.readline_with_initial(prompt, (initial, "")) {
-                Ok(line) => Input::Line(line),
-                Err(ReadlineError::Interrupted) => Input::Interrupted { had_text: false },
-                Err(_) => Input::End,
-            }
-        }
-
-        pub(crate) fn remember(&mut self, line: &str) {
-            let _ = self.editor.add_history_entry(line);
-            if let Some(path) = &self.history_path {
-                if let Some(dir) = path.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                let _ = self.editor.save_history(path);
-            }
-        }
-    }
-}
-
+#[cfg(unix)]
 pub(crate) use imp::PromptEditor;
 
 #[cfg(test)]
