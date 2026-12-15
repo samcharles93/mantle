@@ -173,6 +173,22 @@
             }
           },
           "note": "K4 3-stage cp.async tile MMA, fused gate+up+SiLU/GELU+int8 epilogue quantize, batched ResidualRmsNorm and QkPrep (chat-2k --cold, median of 3 interleaved rounds; pp770 warm prefill 4691 tok/s vs llama-bench 4553, decode 157.2 vs 117.6; nq4-32 decode 123.7 -> 152.6 tok/s)."
+        },
+        {
+          "date": "2026-12-16",
+          "commit": "5a647f9",
+          "host": "laptop",
+          "cuda": {
+            "prefill": {
+              "f16": 4839.0,
+              "q8": 4756.0
+            },
+            "decode": {
+              "f16": 154.2,
+              "q8": 155.2
+            }
+          },
+          "note": "v1.3.0 merged: single-pass f16 Q prefill attention MMA (2.10x attn), pipelined GQA decode, and GPU continuous batching (B=1/4/8/16 decode: 161.6 / 448.6 / 761.1 / 1131 tok/s at 1.10 GiB VRAM; chat-2k --cold prefill 4839 vs llama-bench pp2048 4314)."
         }
       ],
       "levers": [
@@ -393,6 +409,22 @@
             }
           },
           "note": "CPU prefill batches through DeltaNet. Benchmark is the mean of two interleaved reruns."
+        },
+        {
+          "date": "2026-12-16",
+          "commit": "5a647f9",
+          "host": "laptop",
+          "cuda": {
+            "prefill": {
+              "f16": 4365.0,
+              "q8": 4343.0
+            },
+            "decode": {
+              "f16": 136.8,
+              "q8": 137.1
+            }
+          },
+          "note": "v1.3.0 merged: K4 tile MMA + fused gate+up+act+quant, 3.07x prefill attention MMA (HD=256), and GPU continuous batching for DeltaNet (B=1/4/8/16 decode: 142.8 / 373.8 / 583.2 / 815.0 tok/s at 1.16 GiB VRAM; chat-2k --cold prefill +40.1% vs v1.2.1)."
         }
       ],
       "levers": [
@@ -624,6 +656,20 @@
             }
           },
           "note": "CPU prefill batches through the fused q/gate projection."
+        },
+        {
+          "date": "2026-12-16",
+          "commit": "5a647f9",
+          "host": "laptop",
+          "cuda": {
+            "prefill": {
+              "q8": 182.0
+            },
+            "decode": {
+              "q8": 36.7
+            }
+          },
+          "note": "v1.3.0 merged: separate-expert MoE pooling (7/27 GPU + 20/27 pooled in 3.31 GiB VRAM) on chat-2k --cold (prefill 73.7 -> 182.0 tok/s, decode 28.9 -> 36.7 tok/s). On Carina (RTX 3060 12 GB, 27/27 resident in 9.02 GiB): 660.4 prefill / 111.3 decode."
         }
       ],
       "levers": [
@@ -959,6 +1005,20 @@
             }
           },
           "note": "RTX 3060, 22 of 24 MoE layers on device, 840-token prompt; tiled biased prefill attention"
+        },
+        {
+          "date": "2026-12-16",
+          "commit": "5a647f9",
+          "host": "carina",
+          "cuda": {
+            "prefill": {
+              "q8": 132.6
+            },
+            "decode": {
+              "q8": 37.9
+            }
+          },
+          "note": "v1.3.0 merged: async write-combined pinned double-buffered MoE expert pool + granule-accurate headroom (22/24 MoE on device, 2/24 pooled in 11.23/11.65 GiB VRAM; 840-tok 132.6/37.9 tok/s, chat-2k --cold 128.8/38.6 tok/s)."
         }
       ],
       "levers": [
@@ -1132,6 +1192,20 @@
             }
           },
           "note": "RTX 3060, 20 of 40 MoE layers on device, default short benchmark prompt, mean of two interleaved runs; a 2026-12-12 build gave 13.8 decode"
+        },
+        {
+          "date": "2026-12-16",
+          "commit": "5a647f9",
+          "host": "carina",
+          "cuda": {
+            "prefill": {
+              "q8": 272.4
+            },
+            "decode": {
+              "q8": 31.7
+            }
+          },
+          "note": "v1.3.0 merged: async write-combined pinned double-buffered MoE expert pool with GPU-resident shared experts (20/40 MoE on device, 20/40 pooled in 11.26/11.65 GiB VRAM; chat-2k --cold 3,536-tok prefill 170.7 -> 272.4 tok/s, +59.6% vs v1.2.2 / +81.0% vs pre-pool; 751-tok prefill 277.4, decode 35.1)."
         }
       ],
       "levers": [
@@ -1240,27 +1314,29 @@
     },
     {
       "title": "Stream experts to the GPU for prefill",
-      "status": "open",
+      "status": "landed",
       "area": "cuda/src/device/host_routed.rs",
       "expected": "Host experts compute every prefill token on the CPU: routed ffn is 64 to 97% of prefill across MiniCPM5, Inkling-2-Mini and Qwen4-35B-A3B. Streaming each layer's experts over PCIe once per prefill chunk and running the batch as batched MMA on the GPU costs about 0.4 s for MiniCPM5's 5.3 GB against 6.8 s now; this is by far the largest lever for these models",
-      "result": "",
+      "result": "Async write-combined pinned double-buffered TableExpertPool across stacked and separate MoE layouts: Qwen4-35B-A3B Carina prefill 150.5 -> 272.4 tok/s (chat-2k) / 277.4 (751-tok), Inkling-2-Mini tq64 80.1 -> 132.6 tok/s, MiniCPM5 laptop chat-2k 73.7 -> 182.0 tok/s",
       "models": [
         "minicpm5-15b-a2.5b",
         "inkling-2-mini",
         "qwen4-35b-a3b"
-      ]
+      ],
+      "commit": "d0a0b10"
     },
     {
       "title": "Route-aware expert cache",
-      "status": "open",
+      "status": "landed",
       "area": "cuda/src/device/placement.rs",
       "expected": "Residency is fixed at load, per whole layer, ranked by structure rather than traffic. Count routing per expert at runtime and keep the hottest experts from every layer in VRAM, moved on a copy stream",
-      "result": "",
+      "result": "Prefill-seeded hot-expert VRAM cache in HostExpertPool across stacked and separate MoE layers (with and without GPU shared experts): Inkling laptop decode 3.33-3.76 -> 4.26-6.74 tok/s, MiniCPM5 laptop decode 28.9 -> 36.7 tok/s, Inkling Carina chat-2k decode 38.6 tok/s",
       "models": [
         "minicpm5-15b-a2.5b",
         "inkling-2-mini",
         "qwen4-35b-a3b"
-      ]
+      ],
+      "commit": "d0a0b10"
     },
     {
       "title": "Prefetch experts for known next tokens",
