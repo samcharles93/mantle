@@ -3,8 +3,11 @@
 //! Output is deterministic (sorted entries/paths) and bounded in both item count
 //! and byte size so tool responses cannot overwhelm a model's context window.
 
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -13,7 +16,6 @@ use crate::tools::ToolResult;
 
 /// Byte cap on a single tool response (50 KiB, matching Pi).
 pub const MAX_OUTPUT_BYTES: usize = 50 * 1024;
-/// Maximum file bytes read into memory by `read` (16 MiB).
 const MAX_FILE_READ_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum stderr bytes retained from `rg` (16 KiB).
 const MAX_RG_STDERR_BYTES: u64 = 16 * 1024;
@@ -25,6 +27,7 @@ pub const DEFAULT_READ_LIMIT: usize = 2000;
 pub const DEFAULT_GREP_LIMIT: usize = 100;
 /// Maximum characters kept on a single `grep` output line.
 pub const MAX_GREP_LINE_CHARS: usize = 500;
+const GREP_TEXT_PREFIX: usize = 4 * MAX_GREP_LINE_CHARS;
 /// Default result cap for `find`.
 pub const DEFAULT_FIND_LIMIT: usize = 1000;
 /// Default entry cap for `ls`.
@@ -98,9 +101,8 @@ fn read_with_cap(workdir: &Path, args: Option<&Value>, max_file_bytes: u64) -> T
         }
     }
 
-    let text = String::from_utf8_lossy(&raw);
-    let lines: Vec<&str> = text.lines().collect();
-    let total = lines.len();
+    let lines = raw.split_inclusive(|&b| b == b'\n');
+    let total = lines.clone().count();
     if total == 0 {
         return ToolResult::ok("(empty file)".to_string(), "empty file");
     }
@@ -116,20 +118,20 @@ fn read_with_cap(workdir: &Path, args: Option<&Value>, max_file_bytes: u64) -> T
     }
 
     let start_idx = offset - 1;
-    let end_cap = start_idx.saturating_add(limit).min(total);
     let mut out = String::new();
     let mut shown = 0usize;
     let mut truncated_by_bytes = false;
-    let mut truncated_single_line = false;
+    let mut truncated_line_len = None;
 
-    for &line in &lines[start_idx..end_cap] {
+    for bytes in lines.skip(start_idx).take(limit) {
+        let line = String::from_utf8_lossy(line_body(bytes));
         let sep = usize::from(!out.is_empty());
         if out.len() + sep + line.len() > MAX_OUTPUT_BYTES {
             if shown == 0 {
-                let cut = floor_char_boundary(line, MAX_OUTPUT_BYTES);
+                let cut = floor_char_boundary(&line, MAX_OUTPUT_BYTES);
                 out.push_str(&line[..cut]);
                 shown = 1;
-                truncated_single_line = true;
+                truncated_line_len = Some(line.len());
             }
             truncated_by_bytes = true;
             break;
@@ -137,13 +139,13 @@ fn read_with_cap(workdir: &Path, args: Option<&Value>, max_file_bytes: u64) -> T
         if sep > 0 {
             out.push('\n');
         }
-        out.push_str(line);
+        out.push_str(&line);
         shown += 1;
     }
 
     let last_line = start_idx + shown;
     let has_more = last_line < total || capped_read;
-    if truncated_single_line {
+    if let Some(line_len) = truncated_line_len {
         let cont = if offset < total {
             format!(" Use offset={} to continue.", offset + 1)
         } else if capped_read {
@@ -152,9 +154,8 @@ fn read_with_cap(workdir: &Path, args: Option<&Value>, max_file_bytes: u64) -> T
             String::new()
         };
         out.push_str(&format!(
-            "\n\n[Line {offset} truncated to {} KiB ({} total bytes on line).{cont}]",
-            MAX_OUTPUT_BYTES / 1024,
-            lines[start_idx].len()
+            "\n\n[Line {offset} truncated to {} KiB ({line_len} total bytes on line).{cont}]",
+            MAX_OUTPUT_BYTES / 1024
         ));
     } else if last_line < total {
         let next = last_line + 1;
@@ -182,6 +183,13 @@ fn read_with_cap(workdir: &Path, args: Option<&Value>, max_file_bytes: u64) -> T
         format!("{shown} lines")
     };
     ToolResult::ok(out, brief)
+}
+
+fn line_body(bytes: &[u8]) -> &[u8] {
+    match bytes {
+        [body @ .., b'\r', b'\n'] | [body @ .., b'\n'] => body,
+        _ => bytes,
+    }
 }
 
 /// Drops an incomplete multi-byte UTF-8 sequence split at the end of a capped read.
@@ -328,15 +336,19 @@ pub fn find(workdir: &Path, args: Option<&Value>) -> ToolResult {
 
     let mut results = Vec::new();
     let mut hit_limit = false;
-    let ctx = FindContext {
+    let mut ctx = FindContext {
         workdir,
         root: &root,
         pattern: norm_pattern,
+        matcher: GlobMatcher::new(norm_pattern),
         dirs_only,
         limit,
     };
-    walk_find(&ctx, &root, &mut results, &mut hit_limit);
-    results.sort();
+    walk_find(&mut ctx, &root, &mut results, &mut hit_limit);
+    // Display normalization can reorder otherwise sorted names (e.g. Unix `\`).
+    if !results.is_sorted() {
+        results.sort();
+    }
 
     if results.is_empty() {
         return ToolResult::ok("No files found matching pattern.".to_string(), "0 matches");
@@ -369,6 +381,7 @@ struct FindContext<'a> {
     workdir: &'a Path,
     root: &'a Path,
     pattern: &'a str,
+    matcher: GlobMatcher,
     dirs_only: bool,
     limit: usize,
 }
@@ -382,7 +395,7 @@ fn should_skip_dir(dir_name: &str, norm_pattern: &str, root: &Path) -> bool {
     !(mentioned_in_pattern || mentioned_in_root)
 }
 
-fn walk_find(ctx: &FindContext<'_>, dir: &Path, out: &mut Vec<String>, hit_limit: &mut bool) {
+fn walk_find(ctx: &mut FindContext<'_>, dir: &Path, out: &mut Vec<String>, hit_limit: &mut bool) {
     if *hit_limit {
         return;
     }
@@ -414,12 +427,11 @@ fn walk_find(ctx: &FindContext<'_>, dir: &Path, out: &mut Vec<String>, hit_limit
         if is_dir && should_skip_dir(&name, ctx.pattern, ctx.root) {
             continue;
         }
-        let rel_to_root = path
-            .strip_prefix(ctx.root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        if (!ctx.dirs_only || is_dir) && glob_matches_path(ctx.pattern, &rel_to_root, &name) {
+        if (!ctx.dirs_only || is_dir)
+            && ctx
+                .matcher
+                .matches_path(path.strip_prefix(ctx.root).unwrap_or(&path), &name)
+        {
             if out.len() >= ctx.limit {
                 *hit_limit = true;
                 return;
@@ -534,6 +546,7 @@ impl GrepOutput {
             return false;
         }
         let sep = if is_match { ':' } else { '-' };
+        let text = &text[..floor_char_boundary(text, GREP_TEXT_PREFIX)];
         let formatted = format!("{file}{sep}{line_num}{sep}{text}");
         let (clipped, clipped_flag) = clip_line(&formatted, MAX_GREP_LINE_CHARS);
         if !self.push_raw(clipped) {
@@ -799,112 +812,31 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
 /// Pure-Rust fallback when `rg` is unavailable (matches substring literally).
 fn grep_fallback(opts: &GrepOptions<'_>) -> ToolResult {
     let needle = if opts.ignore_case {
-        opts.pattern.to_ascii_lowercase()
+        Cow::Owned(opts.pattern.to_ascii_lowercase())
     } else {
-        opts.pattern.to_string()
+        Cow::Borrowed(opts.pattern)
     };
 
-    let mut files = Vec::new();
-    if opts.target.is_file() {
-        if let Err(err) = File::open(opts.target) {
-            return ToolResult::err(format!("{}: {err}", display_rel(opts.workdir, opts.target)));
-        }
-        files.push(opts.target.to_path_buf());
-    } else {
-        if let Err(err) = fs::read_dir(opts.target) {
-            return ToolResult::err(format!("{}: {err}", display_rel(opts.workdir, opts.target)));
-        }
-        collect_searchable_files(
-            opts.workdir,
-            opts.target,
-            opts.target,
-            opts.glob,
-            &mut files,
-        );
-    }
-
     let mut out = GrepOutput::new(opts.context);
-    let mut truncated_limit = false;
-
-    'outer: for file_path in files {
-        let Ok(file) = File::open(&file_path) else {
-            continue;
+    let mut visit = |path: &Path, file: File| grep_file(opts, &needle, path, file, &mut out);
+    let open_error =
+        |err| ToolResult::err(format!("{}: {err}", display_rel(opts.workdir, opts.target)));
+    let status = if opts.target.is_file() {
+        match File::open(opts.target) {
+            Ok(file) => visit(opts.target, file),
+            Err(err) => return open_error(err),
+        }
+    } else {
+        let dir = match fs::read_dir(opts.target) {
+            Ok(dir) => dir,
+            Err(err) => return open_error(err),
         };
-        let mut raw = Vec::new();
-        if file
-            .take(MAX_FILE_READ_BYTES)
-            .read_to_end(&mut raw)
-            .is_err()
-        {
-            continue;
-        }
-        if raw[..raw.len().min(BINARY_PROBE_BYTES)].contains(&0) {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&raw);
-        let file_lines: Vec<&str> = text.lines().collect();
-        let display_path = display_rel(opts.workdir, &file_path);
-
-        let mut is_match = vec![false; file_lines.len()];
-        let mut matched_indices = Vec::new();
-        for (idx, &line) in file_lines.iter().enumerate() {
-            let hit = if opts.ignore_case {
-                line.to_ascii_lowercase().contains(&needle)
-            } else {
-                line.contains(&needle)
-            };
-            if hit {
-                is_match[idx] = true;
-                matched_indices.push(idx);
-            }
-        }
-        if matched_indices.is_empty() {
-            continue;
-        }
-        if out.match_count >= opts.limit {
-            truncated_limit = true;
-            break 'outer;
-        }
-
-        let remaining = opts.limit - out.match_count;
-        let take = matched_indices.len().min(remaining);
-        let hit_limit_in_file = matched_indices.len() > take;
-        let stop_before = if hit_limit_in_file {
-            Some(matched_indices[take])
-        } else {
-            None
-        };
-
-        let mut include = vec![false; file_lines.len()];
-        for &idx in &matched_indices[..take] {
-            let lo = idx.saturating_sub(opts.context);
-            let mut hi = idx.saturating_add(opts.context).min(file_lines.len() - 1);
-            if let Some(stop) = stop_before {
-                hi = hi.min(stop.saturating_sub(1));
-            }
-            for slot in &mut include[lo..=hi] {
-                *slot = true;
-            }
-        }
-
-        for (line_idx, &line_text) in file_lines.iter().enumerate() {
-            if !include[line_idx] {
-                continue;
-            }
-            if !out.emit(
-                &display_path,
-                (line_idx + 1) as u64,
-                is_match[line_idx],
-                line_text,
-            ) {
-                break 'outer;
-            }
-        }
-        if hit_limit_in_file {
-            truncated_limit = true;
-            break 'outer;
-        }
-    }
+        let mut glob = opts
+            .glob
+            .map(|g| GlobMatcher::new(g.trim().trim_start_matches("./")));
+        walk_grep(opts, dir, &mut glob, &mut visit)
+    };
+    let truncated_limit = status.is_break() && !out.truncated_bytes;
 
     if out.lines.is_empty() {
         return ToolResult::ok("No matches found.".to_string(), "0 matches");
@@ -918,6 +850,140 @@ fn grep_fallback(opts: &GrepOptions<'_>) -> ToolResult {
         out.truncated_bytes,
         out.any_line_truncated,
     )
+}
+
+fn grep_file(
+    opts: &GrepOptions<'_>,
+    needle: &str,
+    path: &Path,
+    file: File,
+    out: &mut GrepOutput,
+) -> ControlFlow<()> {
+    // A read error skips the whole file. Stage the counters without copying
+    // previously emitted lines, so a late failure can discard just this file.
+    let start = out.lines.len();
+    let mut next = GrepOutput {
+        lines: std::mem::take(&mut out.lines),
+        last_emitted: out.last_emitted.clone(),
+        ..*out
+    };
+    let name = display_rel(opts.workdir, path);
+    match grep_reader(
+        opts,
+        needle,
+        &name,
+        file.take(MAX_FILE_READ_BYTES),
+        &mut next,
+    ) {
+        Ok(status) => {
+            *out = next;
+            status
+        }
+        Err(_) => {
+            next.lines.truncate(start);
+            out.lines = next.lines;
+            ControlFlow::Continue(())
+        }
+    }
+}
+
+fn grep_reader(
+    opts: &GrepOptions<'_>,
+    needle: &str,
+    name: &str,
+    mut input: impl Read,
+    out: &mut GrepOutput,
+) -> std::io::Result<ControlFlow<()>> {
+    // Probe before emitting even the first match, then replay without seeking.
+    let mut probe = Vec::with_capacity(BINARY_PROBE_BYTES);
+    input
+        .by_ref()
+        .take(BINARY_PROBE_BYTES as u64)
+        .read_to_end(&mut probe)?;
+    if probe.contains(&0) {
+        return Ok(ControlFlow::Continue(()));
+    }
+    let mut reader = probe.as_slice().chain(BufReader::new(input));
+    let mut bytes = Vec::new();
+    let mut folded = String::new();
+    let mut before = BeforeContext::default();
+    let mut after = 0;
+    let mut number = 0;
+    loop {
+        bytes.clear();
+        if reader.read_until(b'\n', &mut bytes)? == 0 {
+            return Ok(ControlFlow::Continue(()));
+        }
+        number += 1;
+        let body = line_body(&bytes);
+        let line = String::from_utf8_lossy(body);
+        let hit = if opts.ignore_case {
+            folded.clear();
+            folded.push_str(&line);
+            folded.make_ascii_lowercase();
+            folded.contains(needle)
+        } else {
+            line.contains(needle)
+        };
+        if hit {
+            // An excess match ends even the previous hit's trailing context.
+            if out.match_count >= opts.limit || !before.emit(out, name, number) {
+                return Ok(ControlFlow::Break(()));
+            }
+            after = opts.context;
+        } else if after > 0 {
+            after -= 1;
+        } else {
+            if opts.context > 0 && out.match_count < opts.limit {
+                before.push(body, opts.context);
+            }
+            continue;
+        }
+        if !out.emit(name, number as u64, hit, &line) {
+            return Ok(ControlFlow::Break(()));
+        }
+    }
+}
+
+#[derive(Default)]
+struct BeforeContext {
+    bytes: VecDeque<u8>,
+    count: usize,
+}
+
+impl BeforeContext {
+    fn push(&mut self, body: &[u8], limit: usize) {
+        if self.count == limit {
+            let end = self
+                .bytes
+                .iter()
+                .position(|&b| b == b'\n')
+                .expect("stored delimiter");
+            self.bytes.drain(..=end);
+        } else {
+            self.count += 1;
+        }
+        self.bytes.extend(&body[..body.len().min(GREP_TEXT_PREFIX)]);
+        self.bytes.push_back(b'\n');
+    }
+
+    fn emit(&mut self, out: &mut GrepOutput, name: &str, next: usize) -> bool {
+        let first = next - self.count;
+        for (i, bytes) in self
+            .bytes
+            .make_contiguous()
+            .split_inclusive(|&b| b == b'\n')
+            .enumerate()
+        {
+            let text = String::from_utf8_lossy(&bytes[..bytes.len() - 1]);
+            if !out.emit(name, (first + i) as u64, false, &text) {
+                return false;
+            }
+        }
+        self.bytes.clear();
+        self.count = 0;
+        true
+    }
 }
 
 fn finalize_grep(
@@ -958,18 +1024,14 @@ fn finalize_grep(
     ToolResult::ok(out, brief)
 }
 
-fn collect_searchable_files(
-    workdir: &Path,
-    target: &Path,
-    dir: &Path,
-    glob: Option<&str>,
-    out: &mut Vec<PathBuf>,
-) {
-    let Ok(read_dir) = fs::read_dir(dir) else {
-        return;
-    };
+fn walk_grep(
+    opts: &GrepOptions<'_>,
+    read_dir: fs::ReadDir,
+    glob: &mut Option<GlobMatcher>,
+    visit: &mut impl FnMut(&Path, File) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     let mut entries: Vec<_> = read_dir.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
+    entries.sort_by_cached_key(|e| e.file_name());
     for entry in entries {
         let Ok(ft) = entry.file_type() else {
             continue;
@@ -980,23 +1042,25 @@ fn collect_searchable_files(
             if SKIP_DIRS.contains(&name.as_str()) || ft.is_symlink() {
                 continue;
             }
-            collect_searchable_files(workdir, target, &path, glob, out);
+            if let Ok(child) = fs::read_dir(&path) {
+                walk_grep(opts, child, glob, visit)?;
+            }
         } else if ft.is_file() {
-            if let Some(pattern) = glob {
-                let norm_pat = pattern.trim().trim_start_matches("./");
+            if let Some(matcher) = glob {
                 let rel = path
-                    .strip_prefix(workdir)
-                    .or_else(|_| path.strip_prefix(target))
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                if !glob_matches_path(norm_pat, &rel, &name) {
+                    .strip_prefix(opts.workdir)
+                    .or_else(|_| path.strip_prefix(opts.target))
+                    .unwrap_or(&path);
+                if !matcher.matches_path(rel, &name) {
                     continue;
                 }
             }
-            out.push(path);
+            if let Ok(file) = File::open(&path) {
+                visit(&path, file)?;
+            }
         }
     }
+    ControlFlow::Continue(())
 }
 
 fn clip_line(line: &str, max_chars: usize) -> (String, bool) {
@@ -1089,17 +1153,12 @@ fn arg_bool(args: Option<&Value>, key: &str) -> Option<bool> {
     }
 }
 
-/// Matches a glob pattern against a relative path or basename.
-///
-/// Patterns without `/` or `**` match against the entry's basename (so `*.rs`
-/// matches `src/main.rs`). Patterns with `/` or `**` match against the full
-/// relative path.
-pub(crate) fn glob_matches_path(pattern: &str, rel_path: &str, file_name: &str) -> bool {
-    if pattern.contains('/') || pattern.contains("**") {
-        glob_match(pattern, rel_path)
-    } else {
-        glob_match(pattern, file_name)
-    }
+struct GlobMatcher {
+    full_path: bool,
+    tokens: Vec<GlobToken>,
+    text: Vec<char>,
+    prev: Vec<bool>,
+    curr: Vec<bool>,
 }
 
 #[derive(Debug)]
@@ -1284,18 +1343,52 @@ fn class_matches(negated: bool, items: &[ClassItem], ch: char) -> bool {
     if negated { !hit } else { hit }
 }
 
+impl GlobMatcher {
+    fn new(pattern: &str) -> Self {
+        Self {
+            full_path: pattern.contains('/') || pattern.contains("**"),
+            tokens: parse_glob_tokens(pattern),
+            text: Vec::new(),
+            prev: Vec::new(),
+            curr: Vec::new(),
+        }
+    }
+
+    fn matches_path(&mut self, relative: &Path, name: &str) -> bool {
+        if self.full_path {
+            self.matches(
+                relative
+                    .to_string_lossy()
+                    .chars()
+                    .map(|c| if c == '\\' { '/' } else { c }),
+            )
+        } else {
+            self.matches(name.chars())
+        }
+    }
+
+    fn matches(&mut self, chars: impl Iterator<Item = char>) -> bool {
+        self.text.clear();
+        self.text.extend(chars);
+        match_glob_tokens(&self.tokens, &self.text, &mut self.prev, &mut self.curr)
+    }
+}
+
 /// O(P * T) glob matcher supporting `*` (non-`/`), `**` (any path segments),
 /// `?` (single non-`/` char), `\` escapes, and `[abc]` / `[a-z]` character classes.
-pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
-    let tokens = parse_glob_tokens(pattern);
-    let t: Vec<char> = text.chars().collect();
+fn match_glob_tokens(
+    tokens: &[GlobToken],
+    t: &[char],
+    prev: &mut Vec<bool>,
+    curr: &mut Vec<bool>,
+) -> bool {
     let t_len = t.len();
-
-    let mut prev = vec![false; t_len + 1];
-    let mut curr = vec![false; t_len + 1];
+    prev.clear();
+    prev.resize(t_len + 1, false);
+    curr.resize(t_len + 1, false);
     prev[0] = true;
 
-    for tok in &tokens {
+    for tok in tokens {
         curr.fill(false);
         match tok {
             GlobToken::Literal(c) => {
@@ -1357,7 +1450,7 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
                 }
             }
         }
-        std::mem::swap(&mut prev, &mut curr);
+        std::mem::swap(prev, curr);
     }
 
     prev[t_len]
@@ -1368,6 +1461,10 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    fn glob_match(pattern: &str, text: &str) -> bool {
+        GlobMatcher::new(pattern).matches(text.chars())
+    }
 
     fn obj(pairs: &[(&str, Value)]) -> Value {
         Value::Object(
@@ -1436,6 +1533,41 @@ mod tests {
         assert!(is_dir.is_error);
         assert!(is_dir.output.contains("directory"), "{}", is_dir.output);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_counts_blank_lines_and_decodes_the_requested_window() {
+        let dir = temp_workspace("read-window");
+        let mut bytes = b"\r\n".repeat(5000);
+        bytes.extend_from_slice(b"a\xff\r\n\r\nlast\r");
+        fs::write(dir.join("mixed"), bytes).expect("write");
+        let window = |offset, limit| {
+            read(
+                &dir,
+                Some(&obj(&[
+                    ("path", Value::String("mixed".into())),
+                    ("offset", Value::Number(offset)),
+                    ("limit", Value::Number(limit)),
+                ])),
+            )
+        };
+        let result = window(5001.0, 2.0);
+        assert_eq!(result.brief, "lines 5001-5002 of 5003");
+        assert_eq!(
+            result.output,
+            "a�\n\n\n[Showing lines 5001-5002 of 5003. Use offset=5003 to continue.]"
+        );
+        assert_eq!(window(5003.0, 1.0).output, "last\r");
+
+        let prefix = "x".repeat(MAX_OUTPUT_BYTES - 1);
+        fs::write(dir.join("mixed"), format!("first\n{prefix}€\r\nend\n")).expect("write");
+        assert_eq!(
+            window(2.0, 1.0).output,
+            format!(
+                "{prefix}\n\n[Line 2 truncated to 50 KiB (51202 total bytes on line). Use offset=3 to continue.]"
+            )
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1693,9 +1825,14 @@ mod tests {
     #[test]
     fn grep_rg_handles_timestamps_colons_non_utf8_relative_workdir_and_context_limit() {
         let dir = temp_workspace("grep-rg-edge");
-        // Colon in filename + timestamps in context lines + multiple hunks.
+        // Colons are legal in Unix filenames but not in Windows filenames.
+        let filename = if cfg!(windows) {
+            "log-12-34.txt"
+        } else {
+            "log:12:34.txt"
+        };
         fs::write(
-            dir.join("log:12:34.txt"),
+            dir.join(filename),
             "12:34:56 before1\n\
              12:34:57 NEEDLE one\n\
              12:34:58 after1\n\
@@ -1720,16 +1857,25 @@ mod tests {
             &dir,
             Some(&obj(&[
                 ("pattern", Value::String("NEEDLE".into())),
-                ("path", Value::String("log:12:34.txt".into())),
+                ("path", Value::String(filename.into())),
                 ("context", Value::Number(1.0)),
                 ("limit", Value::Number(2.0)),
             ])),
         );
         assert!(!res.is_error, "{}", res.output);
-        assert!(res.output.contains("log:12:34.txt:2:12:34:57 NEEDLE one"));
-        assert!(res.output.contains("log:12:34.txt-1-12:34:56 before1"));
+        assert!(
+            res.output
+                .contains(&format!("{filename}:2:12:34:57 NEEDLE one"))
+        );
+        assert!(
+            res.output
+                .contains(&format!("{filename}-1-12:34:56 before1"))
+        );
         assert!(res.output.contains("\n--\n"), "{}", res.output);
-        assert!(res.output.contains("log:12:34.txt:7:12:35:01 NEEDLE two"));
+        assert!(
+            res.output
+                .contains(&format!("{filename}:7:12:35:01 NEEDLE two"))
+        );
         assert!(
             !res.output.contains("before3_must_not_leak"),
             "leaked pre-context: {}",
@@ -1848,6 +1994,97 @@ mod tests {
     }
 
     #[test]
+    fn grep_fallback_probes_before_emitting_and_stops_on_the_first_excess_match() {
+        let dir = temp_workspace("grep-stream");
+        let mut binary = b"hit\n".to_vec();
+        binary.resize(BINARY_PROBE_BYTES - 1, b'x');
+        binary.push(0);
+        fs::write(dir.join("0.txt"), binary).expect("write");
+        fs::create_dir(dir.join("a")).expect("mkdir");
+        fs::write(dir.join("a/nested.txt"), b"old\nbefore\xff\r\nhit\npost\n").expect("write");
+        fs::write(dir.join("a.txt"), "start\nHiT two\r\nlast\r").expect("write");
+        let opts = GrepOptions {
+            pattern: "hit",
+            target: &dir,
+            workdir: &dir,
+            glob: Some(" ./**/*.txt "),
+            ignore_case: true,
+            literal: true,
+            context: 1,
+            limit: 2,
+        };
+        let expected = "a/nested.txt-2-before�\na/nested.txt:3:hit\na/nested.txt-4-post\n--\na.txt-1-start\na.txt:2:HiT two\na.txt-3-last\r";
+        let exact = grep_fallback(&opts);
+        assert_eq!(exact.output, expected);
+        assert_eq!(exact.brief, "2 matches");
+
+        fs::write(dir.join("z.txt"), "hidden\nhit extra\n").expect("write");
+        let excess = grep_fallback(&opts);
+        assert_eq!(
+            excess.output,
+            format!("{expected}\n\n[2 matches limit reached]")
+        );
+        assert_eq!(excess.brief, "2+ matches");
+
+        fs::write(
+            dir.join("a.txt"),
+            "first\nhit one\nbetween\nhit two\npost\nhit three\n",
+        )
+        .expect("write");
+        let overlap = grep_fallback(&GrepOptions {
+            target: &dir.join("a.txt"),
+            context: 2,
+            ..opts
+        });
+        assert_eq!(
+            overlap.output,
+            "a.txt-1-first\na.txt:2:hit one\na.txt-3-between\na.txt:4:hit two\na.txt-5-post\n\n[2 matches limit reached]"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grep_fallback_replays_split_utf8_and_keeps_earliest_huge_context() {
+        let dir = temp_workspace("grep-huge");
+        let path = dir.join("many");
+        let opts = GrepOptions {
+            pattern: "hit",
+            target: &path,
+            workdir: &dir,
+            glob: None,
+            ignore_case: false,
+            literal: true,
+            context: 0,
+            limit: 1,
+        };
+        let mut bytes = vec![b'\n'; BINARY_PROBE_BYTES - 1];
+        bytes.extend_from_slice("€hit".as_bytes());
+        fs::write(&path, bytes).expect("write");
+        assert_eq!(
+            grep_fallback(&opts).output,
+            format!("many:{BINARY_PROBE_BYTES}:€hit")
+        );
+
+        fs::write(
+            &path,
+            format!("first\n{}hit", "\n".repeat(MAX_OUTPUT_BYTES)),
+        )
+        .expect("write");
+        let huge = grep_fallback(&GrepOptions {
+            context: usize::MAX,
+            ..opts
+        });
+        let body = huge
+            .output
+            .strip_suffix("\n\n[50 KiB output limit reached]")
+            .expect("byte limit");
+        assert!(body.starts_with("many-1-first\nmany-2-\n"));
+        assert!(body.len() <= MAX_OUTPUT_BYTES);
+        assert_eq!(huge.brief, "0+ matches");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn find_handles_trailing_slash_skip_dirs_lexicographic_sort_and_workdir_rel() {
         let dir = temp_workspace("find-edge");
         fs::create_dir_all(dir.join("target")).expect("mkdir target");
@@ -1915,6 +2152,17 @@ mod tests {
         );
         assert!(!sub.is_error, "{}", sub.output);
         assert_eq!(sub.output, "src/lib.rs\nsrc/main.rs");
+
+        #[cfg(unix)]
+        {
+            fs::write(dir.join("aa0"), "").expect("write");
+            fs::write(dir.join(r"aa\z"), "").expect("write");
+            let normalized = find(
+                &dir,
+                Some(&obj(&[("pattern", Value::String("aa*".into()))])),
+            );
+            assert_eq!(normalized.output, "aa/z\naa0");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
