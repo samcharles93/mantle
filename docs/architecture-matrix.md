@@ -19,7 +19,7 @@
 | `lfm3_spec` | [ ] | [ ] | [ ] | [x] | [ ] | [x] | [ ] | `short_conv` + zero-tail RoPE (CPU CB supported; CUDA CB pending) |
 | `lfm3_vl_spec` | [ ] | [ ] | [ ] | [x] | [ ] | [x] | [ ] | `lfm3` text backbone + vision tower |
 | `lfm3_omni_spec` | [ ] | [ ] | [ ] | [x] | [ ] | [x] | [ ] | `lfm3` text backbone + audio/vision |
-| `inkling2_spec` | [ ] | [ ] | [ ] | [x] | [ ] | [x] | [ ] | Looped driver (`inkling2_loop`) + `InklingMtpModel` |
+| `inkling2_spec` | [ ] | [ ] | [ ] | [x] | [ ] | [x] | [x] | Looped driver (`inkling2_loop`) + `InklingMtpModel` |
 | `granite_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Dense attention-only |
 | `granite_moe_hybrid_spec` | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | `mamba` + MoE |
 | `gemma_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Dense attention-only |

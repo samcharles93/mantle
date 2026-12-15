@@ -14,7 +14,7 @@
   {"spec":"lfm3_spec","arch":"lfm3","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":true,"cuda_cb":false,"cuda_graphs":true,"mtp":false,"notes":"`short_conv` + zero-tail RoPE (CPU CB supported; CUDA CB pending)"},
   {"spec":"lfm3_vl_spec","arch":"lfm3_vl","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":true,"cuda_cb":false,"cuda_graphs":true,"mtp":false,"notes":"`lfm3` text backbone + vision tower"},
   {"spec":"lfm3_omni_spec","arch":"lfm3_omni","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":true,"cuda_cb":false,"cuda_graphs":true,"mtp":false,"notes":"`lfm3` text backbone + audio/vision"},
-  {"spec":"inkling2_spec","arch":"inkling2_loop","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":true,"cuda_cb":false,"cuda_graphs":true,"mtp":false,"notes":"Looped driver (`inkling2_loop`) + `InklingMtpModel`"},
+  {"spec":"inkling2_spec","arch":"inkling2_loop","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":true,"cuda_cb":false,"cuda_graphs":true,"mtp":true,"notes":"Looped driver (`inkling2_loop`) + `InklingMtpModel`"},
   {"spec":"granite_spec","arch":"granite","cpu_prefill":true,"cpu_cb":true,"cpu_lookup":true,"cuda_prefill":true,"cuda_cb":true,"cuda_graphs":true,"mtp":false,"notes":"Dense attention-only"},
   {"spec":"granite_moe_hybrid_spec","arch":"granitemoehybrid","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":false,"cuda_cb":false,"cuda_graphs":false,"mtp":false,"notes":"`mamba` + MoE"},
   {"spec":"gemma_spec","arch":"gemma","cpu_prefill":true,"cpu_cb":true,"cpu_lookup":true,"cuda_prefill":true,"cuda_cb":true,"cuda_graphs":true,"mtp":false,"notes":"Dense attention-only"},
