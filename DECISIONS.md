@@ -780,6 +780,45 @@ Decision: Add a versioned **MCF v1.5** (`min_minor = 5`) trellis family (`0x00B0
 
 Consequences: Containers without `tc*` tensors stay byte-identical to v1.4. `model-container-file.md` documents the v1.5 layout in the same change.
 
+## ADR-029: RoPE scaling follows the HF definition or refuses to load
+
+Status: accepted (2026-12-15)
+
+Context: Unsupported scaling was dropped silently. Gemma 3's legacy
+`rope_scaling` was applied to its local base too, so a linear factor of 8 also
+stretched the 1024-token sliding layers. Unknown `rope_type`s (`dynamic`,
+`longrope`, `su`, `ntk`) loaded unscaled, `proportional` ignored `factor`, and
+`llama_4_scaling_beta` was parsed and never used. Gemma 3 configs written with
+per-type `rope_parameters` and no top-level `rope_theta` also rotated their
+global layers at 10000 instead of the declared 1e6.
+
+Decision:
+
+1. A config that declares a RoPE profile for a layer's attention type rotates
+   that layer with the profile (`layer_rope_for_config`), as HF does. Gemma 3
+   gets those profiles from HF's `Gemma3Config` rule: legacy `rope_scaling`
+   merges into `full_attention` only, `rope_theta` and `rope_local_base_freq`
+   fill each profile's base. The instance-level local vector is never scaled.
+2. A `rope_type` outside `default`, `linear`, `llama3`, `yarn` and
+   `proportional` fails the load with an error naming the type. `dynamic`
+   rescales from the live sequence length and `longrope` needs per-dimension
+   factor lists; the load-time tables express neither.
+3. `proportional` divides by `factor`, as HF does.
+4. A non-zero `llama_4_scaling_beta` fails the load. It scales queries by
+   `1 + beta * ln(1 + floor(pos / original_max_position_embeddings))` and no
+   attention path applies a position-dependent query scale.
+5. A `default` (or untyped) profile carrying a `factor` rotates unscaled, as HF
+   does: its default RoPE reads no `factor`, so the key only draws a warning.
+
+Consequences: Gemma 3 4B and larger (linear factor 8) now rotate sliding layers
+at their own base. Loom-Swift-Mini-3's global layers move from base 10000 to
+1e6. Configs with an unimplemented scaling type, and Ministral 3 and
+Nemotron-Labs-Sigma (`llama_4_scaling_beta` 0.1), refuse to load until the
+mechanism exists. A `default` profile that carried a `factor` now rotates
+unscaled instead of linearly. Gemma 3 270M and every other local model keep
+bit-identical frequencies.
+
 ## Notes
 
+- **2026-12-16 — Nested `hidden_activation` is read:** Gemma 3 4B and Gemma 4 declare `gelu_pytorch_tanh` under `text_config`, and `merge_text_config_missing` never copied it, so both ran the SiLU default. Against the HF reference the layer-0 FFN output of Gemma 3 4B was 3.6% off and the residual 25% off by layer 33; the merge now fills an empty top-level value.
 - **2026-12-12 — No THP weight repacking:** `perf stat` across dense (2G–15G BF16) and MoE (8.8G–33G) models on Linux 7.3 showed dTLB page walks cost <0.75% of P-core cycles (<0.4% E-core), so eager THP repacking of `mmap`'d weights is skipped.

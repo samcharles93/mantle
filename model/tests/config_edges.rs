@@ -33,6 +33,30 @@ fn unknown_fields_ignored_and_nulls_default() {
 }
 
 #[test]
+fn nested_text_config_carries_hidden_activation() {
+    // Gemma 3 4B keeps its activation under `text_config`; reading only the
+    // top level left it on the SiLU default.
+    let raw = br#"{
+        "model_type": "gemma3",
+        "text_config": {
+            "model_type": "gemma3_text", "hidden_size": 2560, "num_attention_heads": 8,
+            "head_dim": 256, "num_hidden_layers": 34,
+            "hidden_activation": "gelu_pytorch_tanh"
+        }
+    }"#;
+    let cfg = load_hf_config_bytes(raw).expect("load");
+    assert_eq!(cfg.hidden_activation, "gelu_pytorch_tanh");
+
+    // A top-level activation still wins over the nested one.
+    let raw = br#"{
+        "model_type": "gemma3", "hidden_activation": "silu",
+        "text_config": {"hidden_activation": "gelu_pytorch_tanh"}
+    }"#;
+    let cfg = load_hf_config_bytes(raw).expect("load");
+    assert_eq!(cfg.hidden_activation, "silu");
+}
+
+#[test]
 fn flex_int_takes_the_max_of_an_array() {
     let raw = br#"{"intermediate_size": [1024, 4096, 2048]}"#;
     let cfg = load_hf_config_bytes(raw).expect("load");

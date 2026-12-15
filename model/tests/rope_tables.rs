@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 use mantle_model::{
-    HFConfig, RopeParams, RopeScaling, RopeScalingConfig, apply_rope_scaling,
+    HFConfig, ModelError, RopeParams, RopeScaling, RopeScalingConfig, apply_rope_scaling,
     layer_rope_for_config, layer_zero_tail_rope_for_config, load_hf_config_bytes,
     rope_scaling_for_config, rotary_dim_for_config,
 };
@@ -54,7 +54,9 @@ fn rope_scaling_linear() {
         }),
         ..HFConfig::default()
     };
-    let scaling = rope_scaling_for_config(&config).expect("rope scaling");
+    let scaling = rope_scaling_for_config(&config)
+        .expect("supported type")
+        .expect("rope scaling");
     assert_eq!(scaling.type_field, "linear");
 
     let mut inv = vec![1.0, 0.5, 0.25];
@@ -178,4 +180,158 @@ fn rope_tables_update_recomputes_in_place() {
     assert_eq!(tables.row(1).expect("row 1").0, cos.as_slice());
     assert_eq!(tables.row(1).expect("row 1").1, sin.as_slice());
     assert_ne!(first, cos);
+}
+
+fn default_inv_freq(base: f64, dim: usize) -> Vec<f64> {
+    (0..dim / 2)
+        .map(|i| 1.0 / base.powf((2 * i) as f64 / dim as f64))
+        .collect()
+}
+
+/// Gemma 3 4B's legacy shape: `rope_scaling` beside `rope_local_base_freq`.
+const GEMMA3_LEGACY: &[u8] = br#"{
+    "model_type": "gemma3",
+    "architectures": ["Gemma3ForConditionalGeneration"],
+    "text_config": {
+        "model_type": "gemma3_text", "hidden_size": 2560, "num_attention_heads": 8,
+        "head_dim": 256, "max_position_embeddings": 131072,
+        "rope_theta": 1000000.0, "rope_local_base_freq": 10000.0,
+        "rope_scaling": {"factor": 8.0, "rope_type": "linear"}
+    }
+}"#;
+
+#[test]
+fn gemma3_rope_scaling_applies_to_global_layers_only() {
+    let cfg = load_hf_config_bytes(GEMMA3_LEGACY).expect("load");
+    let (full, full_scale) = layer_rope_for_config(&cfg, "full_attention", 256).expect("full");
+    let (sliding, sliding_scale) =
+        layer_rope_for_config(&cfg, "sliding_attention", 256).expect("sliding");
+    let want_full: Vec<f64> = default_inv_freq(1e6, 256).iter().map(|f| f / 8.0).collect();
+    assert_eq!(full, want_full, "global layers rotate at 1e6 / 8");
+    assert_eq!(
+        sliding,
+        default_inv_freq(1e4, 256),
+        "sliding layers rotate at 1e4, unscaled"
+    );
+    // The discriminating case: the old behaviour scaled the local base too.
+    let scaled_local: Vec<f64> = default_inv_freq(1e4, 256).iter().map(|f| f / 8.0).collect();
+    assert_ne!(sliding, scaled_local);
+    assert_eq!((full_scale, sliding_scale), (1.0, 1.0));
+}
+
+#[test]
+fn gemma3_nested_profiles_without_top_level_theta() {
+    let raw = br#"{
+        "model_type": "gemma3_text", "hidden_size": 640, "num_attention_heads": 4, "head_dim": 256,
+        "rope_parameters": {
+            "full_attention": {"rope_theta": 1000000.0, "rope_type": "default"},
+            "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"}
+        }
+    }"#;
+    let cfg = load_hf_config_bytes(raw).expect("load");
+    let (full, _) = layer_rope_for_config(&cfg, "full_attention", 256).expect("full");
+    assert_eq!(full, default_inv_freq(1e6, 256));
+    assert_eq!(rope_scaling_for_config(&cfg), Ok(None));
+}
+
+#[test]
+fn unimplemented_rope_types_fail_by_name() {
+    for name in ["dynamic", "longrope", "su", "ntk"] {
+        let legacy = format!(
+            r#"{{"model_type": "llama", "rope_scaling": {{"rope_type": "{name}", "factor": 4.0}}}}"#
+        );
+        let cfg = load_hf_config_bytes(legacy.as_bytes()).expect("load");
+        let err = rope_scaling_for_config(&cfg).expect_err("legacy must fail");
+        assert_eq!(err, ModelError::UnsupportedRopeType(name.to_string()));
+        assert!(err.to_string().contains(name), "{err}");
+
+        let flat = format!(
+            r#"{{"model_type": "llama", "rope_parameters": {{"type": "{name}", "factor": 4.0, "rope_theta": 1e6}}}}"#
+        );
+        let cfg = load_hf_config_bytes(flat.as_bytes()).expect("load");
+        assert_eq!(
+            rope_scaling_for_config(&cfg),
+            Err(ModelError::UnsupportedRopeType(name.to_string()))
+        );
+
+        let by_type = format!(
+            r#"{{"model_type": "gemma4", "rope_parameters": {{
+                "full_attention": {{"rope_type": "{name}", "factor": 4.0, "rope_theta": 1e6}}}}}}"#
+        );
+        let cfg = load_hf_config_bytes(by_type.as_bytes()).expect("load");
+        assert_eq!(
+            layer_rope_for_config(&cfg, "full_attention", 128),
+            Err(ModelError::UnsupportedRopeType(name.to_string()))
+        );
+    }
+}
+
+#[test]
+fn default_rope_ignores_a_stray_factor() {
+    // HF's default rope never reads `factor`, so a config that carries one
+    // still rotates unscaled.
+    let legacy =
+        br#"{"model_type": "llama", "rope_scaling": {"rope_type": "default", "factor": 8.0}}"#;
+    let cfg = load_hf_config_bytes(legacy).expect("load");
+    assert_eq!(rope_scaling_for_config(&cfg), Ok(None));
+
+    let untyped = br#"{"model_type": "llama", "rope_scaling": {"type": "", "factor": 8.0}}"#;
+    let cfg = load_hf_config_bytes(untyped).expect("load");
+    assert_eq!(rope_scaling_for_config(&cfg), Ok(None));
+
+    let nested = br#"{
+        "model_type": "gemma4", "hidden_size": 128, "num_attention_heads": 2, "head_dim": 64,
+        "rope_parameters": {
+            "full_attention": {"rope_type": "default", "factor": 8.0, "rope_theta": 1e6}
+        }
+    }"#;
+    let cfg = load_hf_config_bytes(nested).expect("load");
+    let (inv, _) = layer_rope_for_config(&cfg, "full_attention", 64).expect("layer");
+    let unscaled = default_inv_freq(1e6, 64);
+    assert_eq!(inv, unscaled, "a default profile must not scale");
+}
+
+#[test]
+fn proportional_rope_divides_by_factor() {
+    let profile = |factor: f64| RopeParams {
+        rope_type: "proportional".to_string(),
+        rope_theta: 1e6,
+        partial_rotary_factor: 0.25,
+        factor,
+        ..RopeParams::default()
+    };
+    let cfg_for = |factor: f64| HFConfig {
+        rope_parameters_by_type: Some(BTreeMap::from([(
+            "full_attention".to_string(),
+            profile(factor),
+        )])),
+        ..HFConfig::default()
+    };
+    let (unscaled, _) = layer_rope_for_config(&cfg_for(0.0), "full_attention", 512).expect("1");
+    let (scaled, _) = layer_rope_for_config(&cfg_for(4.0), "full_attention", 512).expect("4");
+    let want: Vec<f64> = unscaled.iter().map(|f| f / 4.0).collect();
+    assert_eq!(scaled, want);
+    assert_ne!(scaled, unscaled);
+}
+
+#[test]
+fn llama4_scaling_beta_is_rejected_unless_zero() {
+    let with_beta = |beta: f64| {
+        format!(
+            r#"{{"model_type": "mistral3", "text_config": {{"rope_parameters": {{
+                "rope_type": "yarn", "factor": 16.0, "rope_theta": 1e6,
+                "original_max_position_embeddings": 16384, "llama_4_scaling_beta": {beta}}}}}}}"#
+        )
+    };
+    let cfg = load_hf_config_bytes(with_beta(0.1).as_bytes()).expect("load");
+    let err = rope_scaling_for_config(&cfg).expect_err("beta 0.1 must fail");
+    assert!(err.to_string().contains("llama_4_scaling_beta"), "{err}");
+
+    let cfg = load_hf_config_bytes(with_beta(0.0).as_bytes()).expect("load");
+    let scaling = rope_scaling_for_config(&cfg).expect("beta 0 loads");
+    assert_eq!(scaling.expect("yarn").type_field, "yarn");
+
+    let legacy = br#"{"model_type": "llama", "rope_scaling": {"rope_type": "yarn", "factor": 4.0, "llama_4_scaling_beta": 0.1}}"#;
+    let cfg = load_hf_config_bytes(legacy).expect("load");
+    assert!(rope_scaling_for_config(&cfg).is_err());
 }

@@ -172,6 +172,8 @@ pub struct RopeScalingConfig {
     pub mscale_all_dim: f64,
     #[serde(default)]
     pub truncate: Option<bool>,
+    #[serde(default, deserialize_with = "null_or")]
+    pub llama_4_scaling_beta: f64,
 }
 
 /// One `rope_parameters` profile.
@@ -758,6 +760,7 @@ pub fn load_hf_config_bytes(raw: &[u8]) -> Result<HFConfig, ModelError> {
     merge_text_config_missing(&mut cfg, &root)?;
     parse_rope_parameters(&mut cfg, &root)?;
     synthesize_gemma3n_rope_parameters(&mut cfg);
+    synthesize_gemma3_rope_parameters(&mut cfg);
 
     if cfg.global_attn_every_n_layers == 0 && cfg.sliding_window_pattern.every_n > 0 {
         cfg.global_attn_every_n_layers = cfg.sliding_window_pattern.every_n;
@@ -1136,6 +1139,11 @@ fn merge_text_config_missing(cfg: &mut HFConfig, root: &Value) -> Result<(), Mod
 
     fill_positive_float!(attn_logit_softcapping);
     fill_positive_float!(final_logit_softcapping);
+    // Gemma 3 and Gemma 4 keep `hidden_activation` under `text_config`; missing
+    // the merge left them on the SiLU default instead of gelu_pytorch_tanh.
+    if cfg.hidden_activation.is_empty() && !text.hidden_activation.is_empty() {
+        cfg.hidden_activation = text.hidden_activation.clone();
+    }
 
     fill_int!(moe_intermediate_size);
     fill_int!(num_dense_layers);
@@ -1335,6 +1343,103 @@ fn synthesize_gemma3n_rope_parameters(cfg: &mut HFConfig) {
             rope_theta: max_nan_propagating(fallback_local, 10_000.0),
             ..RopeParams::default()
         });
+}
+
+/// Fills Gemma 3's per-layer-type rope profiles the way HF's `Gemma3Config`
+/// does: a legacy `rope_scaling` merges into `full_attention` only, and each
+/// profile without a `rope_theta` takes the global or local base. Sliding
+/// layers therefore never inherit the long-context scaling.
+fn synthesize_gemma3_rope_parameters(cfg: &mut HFConfig) {
+    if !is_gemma3_config(cfg) {
+        return;
+    }
+    let global_theta = if cfg.rope_theta > 0.0 {
+        cfg.rope_theta
+    } else {
+        1_000_000.0
+    };
+    let local_theta = if cfg.rope_local_base_freq > 0.0 {
+        cfg.rope_local_base_freq
+    } else {
+        10_000.0
+    };
+    let legacy = cfg.rope_scaling.clone();
+    let by_type = cfg
+        .rope_parameters_by_type
+        .get_or_insert_with(BTreeMap::new);
+    let full = by_type
+        .entry("full_attention".to_string())
+        .or_insert_with(|| RopeParams {
+            rope_type: "default".to_string(),
+            ..RopeParams::default()
+        });
+    if let Some(legacy) = &legacy {
+        merge_legacy_rope_scaling(full, legacy);
+    }
+    if full.rope_theta <= 0.0 {
+        full.rope_theta = global_theta;
+    }
+    let sliding = by_type
+        .entry("sliding_attention".to_string())
+        .or_insert_with(|| RopeParams {
+            rope_type: "default".to_string(),
+            ..RopeParams::default()
+        });
+    if sliding.rope_theta <= 0.0 {
+        sliding.rope_theta = local_theta;
+    }
+}
+
+/// Overwrites each field `legacy` sets, as a Python `dict.update` would.
+fn merge_legacy_rope_scaling(params: &mut RopeParams, legacy: &RopeScalingConfig) {
+    fn set_str(dst: &mut String, src: &str) {
+        if !src.is_empty() {
+            *dst = src.to_string();
+        }
+    }
+    fn set_f64(dst: &mut f64, src: f64) {
+        if src != 0.0 {
+            *dst = src;
+        }
+    }
+    set_str(&mut params.type_field, &legacy.type_field);
+    set_str(&mut params.rope_type, &legacy.rope_type);
+    set_f64(&mut params.factor, legacy.factor);
+    if legacy.original_max_position_embeddings != 0 {
+        params.original_max_position_embeddings = legacy.original_max_position_embeddings;
+    }
+    set_f64(
+        &mut params.partial_rotary_factor,
+        legacy.partial_rotary_factor,
+    );
+    set_f64(&mut params.low_freq_factor, legacy.low_freq_factor);
+    set_f64(&mut params.high_freq_factor, legacy.high_freq_factor);
+    set_f64(&mut params.attention_factor, legacy.attention_factor);
+    set_f64(&mut params.beta_fast, legacy.beta_fast);
+    set_f64(&mut params.beta_slow, legacy.beta_slow);
+    set_f64(&mut params.mscale, legacy.mscale);
+    set_f64(&mut params.mscale_all_dim, legacy.mscale_all_dim);
+    if legacy.truncate.is_some() {
+        params.truncate = legacy.truncate;
+    }
+    set_f64(
+        &mut params.llama_4_scaling_beta,
+        legacy.llama_4_scaling_beta,
+    );
+}
+
+/// Gemma 3 (text or multimodal), excluding Gemma 3n.
+fn is_gemma3_config(cfg: &HFConfig) -> bool {
+    if is_gemma3n_config(cfg) {
+        return false;
+    }
+    let model_type = cfg.model_type.trim().to_lowercase();
+    if model_type == "gemma3" || model_type == "gemma3_text" {
+        return true;
+    }
+    cfg.architectures
+        .iter()
+        .any(|arch| arch.trim().to_lowercase().starts_with("gemma3for"))
 }
 
 /// Maximum of two `f64` values, propagating NaN.

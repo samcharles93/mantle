@@ -680,14 +680,26 @@ fn load_model_with_spec(
     {
         rope_freq_base = params.rope_theta;
     }
+    let by_type_theta = |layer_type: &str| {
+        cfg.rope_parameters_by_type
+            .as_ref()
+            .and_then(|by_type| by_type.get(layer_type))
+            .map_or(0.0, |params| params.rope_theta)
+    };
     if rope_freq_base == 0.0 {
+        rope_freq_base = by_type_theta("full_attention");
+    }
+    if rope_freq_base <= 0.0 {
         rope_freq_base = 10_000.0;
     }
     let mut rope_freq_base_local = cfg.rope_local_base_freq;
     if rope_freq_base_local == 0.0 {
+        rope_freq_base_local = by_type_theta("sliding_attention");
+    }
+    if rope_freq_base_local <= 0.0 {
         rope_freq_base_local = rope_freq_base;
     }
-    let rope_scaling = rope_scaling_for_config(&cfg);
+    let rope_scaling = rope_scaling_for_config(&cfg)?;
     let rotary_dim = to_usize(
         (max_rotary_dim as i64).max(rotary_dim_for_config(&cfg)),
         "rotary_dim",
@@ -1677,8 +1689,9 @@ fn build_layer_load_configs(
             continue;
         }
         // Gemma attention features (per-layer rope, v-norms, shared KV) apply
-        // to gemma4 and gemma3n_text only; gemma3_text keeps the instance rope
-        // vectors and its 1/sqrt(head_dim) score scale.
+        // to gemma4 and gemma3n_text only; gemma3_text keeps its
+        // 1/sqrt(head_dim) score scale and takes its rope from the per-type
+        // profiles below.
         apply_gemma_attention_config(&mut lc, cfg, &spec.name, index)?;
         if spec.zero_tail_partial_rope {
             let (inv_freq, attn_scale) =
@@ -1688,6 +1701,25 @@ fn build_layer_load_configs(
                         message: err.to_string(),
                     },
                 )?;
+            lc.rope_inv_freq = Some(inv_freq);
+            lc.rope_attn_scale = attn_scale;
+        }
+        // A config that declares a rope profile for this attention type
+        // rotates the layer with that profile, as HF does, rather than with
+        // the instance vectors: Gemma 3 scales its global layers only.
+        if lc.rope_inv_freq.is_none()
+            && cfg
+                .rope_parameters_by_type
+                .as_ref()
+                .is_some_and(|by_type| by_type.contains_key(&lc.attn_type))
+        {
+            let (inv_freq, attn_scale) =
+                layer_rope_for_config(cfg, &lc.attn_type, lc.head_dim as i64).map_err(|err| {
+                    LoadError::Shape {
+                        name: format!("layer {index} rope"),
+                        message: err.to_string(),
+                    }
+                })?;
             lc.rope_inv_freq = Some(inv_freq);
             lc.rope_attn_scale = attn_scale;
         }
@@ -4462,7 +4494,9 @@ fn instance_rope(cfg: &ModelConfig) -> (Vec<f64>, f32, Option<Vec<f64>>, f32) {
         rotary_dim = head_dim;
     }
 
-    let calc = |base: f64| -> (Vec<f64>, f32) {
+    // `rope_scaling` stretches the global base only; the local base keeps
+    // its own frequencies, as Gemma 3's sliding layers do in HF.
+    let calc = |base: f64, scaling: Option<&mantle_model::RopeScaling>| -> (Vec<f64>, f32) {
         let base = if base <= 0.0 { 10_000.0 } else { base };
         let mut inv_freq = vec![0.0; rotary_dim / 2];
         for (i, slot) in inv_freq.iter_mut().enumerate() {
@@ -4470,7 +4504,7 @@ fn instance_rope(cfg: &ModelConfig) -> (Vec<f64>, f32, Option<Vec<f64>>, f32) {
             *slot = 1.0 / base.powf(power);
         }
         let mut attn_scale = 1.0f64;
-        if let Some(scaling) = &cfg.rope_scaling {
+        if let Some(scaling) = scaling {
             attn_scale = mantle_model::apply_rope_scaling(
                 &mut inv_freq,
                 base,
@@ -4481,11 +4515,13 @@ fn instance_rope(cfg: &ModelConfig) -> (Vec<f64>, f32, Option<Vec<f64>>, f32) {
         (inv_freq, attn_scale as f32)
     };
 
-    let (inv_freq, attn_scale) = calc(cfg.rope_freq_base);
+    let (inv_freq, attn_scale) = calc(cfg.rope_freq_base, cfg.rope_scaling.as_ref());
+    // A local base equal to the global one means the config declared none,
+    // and then sliding layers share the global (scaled) vector, as in HF.
     if cfg.rope_freq_base_local == 0.0 || cfg.rope_freq_base_local == cfg.rope_freq_base {
         (inv_freq, attn_scale, None, attn_scale)
     } else {
-        let (local_freq, local_scale) = calc(cfg.rope_freq_base_local);
+        let (local_freq, local_scale) = calc(cfg.rope_freq_base_local, None);
         (inv_freq, attn_scale, Some(local_freq), local_scale)
     }
 }
@@ -4771,9 +4807,8 @@ mod tests {
         assert!(!is_non_attention_layer_type("sliding_attention"));
     }
 
-    #[test]
-    fn instance_rope_matches_one_over_sqrt_scale_and_known_frequencies() {
-        let config = ModelConfig {
+    fn test_model_config() -> ModelConfig {
+        ModelConfig {
             arch: "test".to_string(),
             block_count: 2,
             embedding_length: 1024,
@@ -4825,7 +4860,12 @@ mod tests {
             mamba_conv_channels: 0,
             mamba_conv_kernel: 0,
             mtp_config: None,
-        };
+        }
+    }
+
+    #[test]
+    fn instance_rope_matches_one_over_sqrt_scale_and_known_frequencies() {
+        let config = test_model_config();
         let (inv, scale, local, local_scale) = instance_rope(&config);
         assert_eq!(inv.len(), 64);
         assert_eq!(scale.to_bits(), 1.0f32.to_bits());
@@ -4835,6 +4875,32 @@ mod tests {
         assert_eq!(bits64(inv[0]), "0x3ff0000000000000");
         let expected_last = 1.0 / 1_000_000f64.powf(126.0 / 128.0);
         assert_eq!(inv[63].to_bits(), expected_last.to_bits());
+    }
+
+    /// `rope_scaling` stretches the global vector and leaves the local one at
+    /// its own base.
+    #[test]
+    fn instance_rope_scales_the_global_base_only() {
+        let mut config = test_model_config();
+        config.rope_freq_base_local = 10_000.0;
+        config.rope_scaling = Some(mantle_model::RopeScaling {
+            type_field: "linear".to_string(),
+            factor: 8.0,
+            attention_factor: 1.0,
+            ..mantle_model::RopeScaling::default()
+        });
+        let (inv, _, local, local_scale) = instance_rope(&config);
+        let local = local.expect("distinct local base");
+        let base = |theta: f64, i: usize| 1.0 / theta.powf((2 * i) as f64 / 128.0);
+        for i in 0..64 {
+            assert_eq!(
+                inv[i].to_bits(),
+                (base(1e6, i) / 8.0).to_bits(),
+                "global[{i}]"
+            );
+            assert_eq!(local[i].to_bits(), base(1e4, i).to_bits(), "local[{i}]");
+        }
+        assert_eq!(local_scale.to_bits(), 1.0f32.to_bits());
     }
 
     /// The tiny Inkling container loads through the shared loader and lands
