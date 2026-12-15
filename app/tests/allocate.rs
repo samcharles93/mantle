@@ -123,6 +123,36 @@ fn auto_metric_prefers_rel_mse_to_avoid_mup_down_proj_collapse() {
 }
 
 #[test]
+fn tied_picks_and_rounded_budget_repair_keep_input_order() {
+    let dir = TempDir::new("mantle-alloc-tie");
+    let input = dir.path().join("probe.json");
+    let output = dir.path().join("assign.json");
+    let candidates = serde_json::json!({
+        "k4": {"bytes": 100001, "kl": 0.5},
+        "q8": {"bytes": 150001, "kl": 0.125}
+    });
+    let table = serde_json::json!({
+        "score": "kl",
+        "tensors": [
+            {"name": "z", "candidates": candidates},
+            {"name": "a", "candidates": candidates}
+        ]
+    });
+    std::fs::write(&input, table.to_string()).unwrap();
+    // One affordable upgrade goes to the first row. At the larger budget,
+    // both fit in scaled units but repair must downgrade the first tied row.
+    for (budget, first, second) in [("250002", "q8", "k4"), ("300001", "k4", "q8")] {
+        let assignment = mantle_ok(&["allocate", "--budget-bytes", budget], &[&input, &output]);
+        assert_eq!(
+            assignment["tensors"],
+            serde_json::json!({"z": first, "a": second})
+        );
+        assert_eq!(assignment["budget_bytes"], 250002);
+        assert_eq!(assignment["allocate"]["summed_kl"], 0.625);
+    }
+}
+
+#[test]
 fn floor_keep_and_pin_constrain_assignments() {
     let dir = TempDir::new("mantle-alloc-rules");
     let table = serde_json::json!({

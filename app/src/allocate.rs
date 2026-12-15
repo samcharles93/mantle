@@ -20,7 +20,6 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 use mcf::{File, SectionType, TensorIndex};
-use rayon::prelude::*;
 
 /// Arguments for `mantle allocate`.
 #[derive(Args, Debug)]
@@ -120,6 +119,39 @@ struct Entry {
     members: Vec<String>,
     /// `(method, bytes, cost)` per candidate, cheapest first.
     options: Vec<(String, u64, f64)>,
+}
+
+// One backtracking row. Each cell holds a candidate or an all-ones hole;
+// rounding to 1, 2, 4 or 8 bits keeps a cell inside one byte.
+struct ChoiceRow {
+    data: Vec<u8>,
+    bits: usize,
+    mask: u8,
+}
+
+impl ChoiceRow {
+    fn new(cells: usize, options: usize) -> Self {
+        debug_assert!((1..=u8::MAX as usize).contains(&options));
+        let bits = (options.ilog2() as usize + 1).next_power_of_two();
+        Self {
+            data: vec![u8::MAX; (cells * bits).div_ceil(8)],
+            bits,
+            mask: u8::MAX >> (8 - bits),
+        }
+    }
+
+    fn set(&mut self, cell: usize, option: u8) {
+        let bit = cell * self.bits;
+        let byte = &mut self.data[bit / 8];
+        let shift = bit % 8;
+        *byte = (*byte & !(self.mask << shift)) | (option << shift);
+    }
+
+    fn get(&self, cell: usize) -> Option<u8> {
+        let bit = cell * self.bits;
+        let option = (self.data[bit / 8] >> (bit % 8)) & self.mask;
+        (option != self.mask).then_some(option)
+    }
 }
 
 struct PatternRule {
@@ -429,9 +461,10 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
         let mut dp = vec![f64::INFINITY; units + 1];
         dp[0] = 0.0;
         // choice[i][j] = the option index picked for tensor i at budget j.
-        let mut choice = vec![vec![u8::MAX; units + 1]; entries.len()];
+        let mut choice = Vec::with_capacity(entries.len());
         let mut next = vec![f64::INFINITY; units + 1];
-        for (i, entry) in entries.iter().enumerate() {
+        for entry in &entries {
+            let mut row = ChoiceRow::new(units + 1, entry.options.len());
             next.fill(f64::INFINITY);
             for (option_index, (_, bytes, entry_cost)) in entry.options.iter().enumerate() {
                 // Round down so the cheapest assignment always fits; the repair
@@ -448,10 +481,11 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
                     let candidate = previous + entry_cost;
                     if candidate < next[j] {
                         next[j] = candidate;
-                        choice[i][j] = option_index as u8;
+                        row.set(j, option_index as u8);
                     }
                 }
             }
+            choice.push(row);
             std::mem::swap(&mut dp, &mut next);
         }
 
@@ -466,10 +500,9 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
         let mut picks: Vec<u8> = vec![0; entries.len()];
         let mut j = best;
         for i in (0..entries.len()).rev() {
-            let option_index = choice[i][j];
-            if option_index == u8::MAX {
-                return Err("allocate: the dynamic program left a hole".into());
-            }
+            let option_index = choice[i]
+                .get(j)
+                .ok_or("allocate: the dynamic program left a hole")?;
             picks[i] = option_index;
             let bytes = entries[i].options[option_index as usize].1;
             let cost = (bytes / unit) as usize;
@@ -478,6 +511,7 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
             }
             j -= cost;
         }
+        drop((choice, dp, next));
 
         // Exact repair: scaled costs can exceed the real budget, so downgrade the
         // tensor with the smallest error penalty per byte saved until it fits.
@@ -767,15 +801,11 @@ fn refine_joint_kl(
     let data_section = mcf::validate_tensor_store(&file, &index)?;
 
     let mut tensor_infos: HashMap<String, crate::quantize::TensorInfo> = HashMap::new();
-    let mut sources: HashMap<String, Vec<f32>> = HashMap::new();
     for entry in entries {
         for name in &entry.members {
             if !tensor_infos.contains_key(name) {
                 let info = crate::quantize::tensor_info(&index, name)?;
-                let vals =
-                    crate::quantize::read_tensor_f32(&file, &index, &info, name, &data_section)?;
                 tensor_infos.insert(name.clone(), info);
-                sources.insert(name.clone(), vals);
             }
         }
     }
@@ -784,73 +814,46 @@ fn refine_joint_kl(
     type EncodedEntry = (crate::quantize::QuantMethod, MemberInfos, Vec<Vec<u8>>);
     type UndoEntry = (MemberInfos, Vec<Vec<mantle_engine::runtime::Weight>>);
 
-    let mut payload_cache: HashMap<(String, String), Vec<u8>> = HashMap::new();
+    type PayloadCache = HashMap<(String, String), Vec<u8>>;
+    let mut payload_cache = PayloadCache::new();
     let get_payloads = |entry: &Entry,
                         method_name: &str,
-                        cache: &mut HashMap<(String, String), Vec<u8>>|
+                        mut cache: Option<&mut PayloadCache>|
      -> Result<EncodedEntry, Box<dyn std::error::Error>> {
         let method = crate::quantize::parse_quant_method(method_name)?;
+        if method.keep {
+            return Ok((method, Vec::new(), Vec::new()));
+        }
         let members: Vec<(String, crate::quantize::TensorInfo)> = entry
             .members
             .iter()
             .map(|n| (n.clone(), tensor_infos[n].clone()))
             .collect();
-        let mut missing = Vec::new();
+        // Expand only one cache miss at a time, even for a large expert group.
+        // The encoder itself parallelises over the matrix.
+        let mut payloads = Vec::with_capacity(members.len());
         for (name, info) in &members {
-            if !cache.contains_key(&(name.clone(), method.name.clone())) {
-                missing.push((name.clone(), info.clone()));
+            let key = (name.clone(), method.name.clone());
+            if let Some(hit) = cache.as_ref().and_then(|cache| cache.get(&key)) {
+                payloads.push(hit.clone());
+                continue;
             }
-        }
-        if !missing.is_empty() && !method.keep {
-            let encoded: Vec<Result<(String, Vec<u8>), String>> = missing
-                .par_iter()
-                .map(|(name, info)| {
-                    let mut work = sources[name].clone();
-                    let factor = match &calibration {
-                        Some(cal) if matches!(method.family, 'n' | 't') => {
-                            cal.factor(name, info.shape[1]).map_err(|e| e.to_string())?
-                        }
-                        Some(cal) if method.family == 'c' => cal
-                            .factor_fwht64(name, info.shape[1])
-                            .map_err(|e| e.to_string())?,
-                        _ => None,
-                    };
-                    let diag_imp = factor
-                        .as_deref()
-                        .and_then(|f| crate::importance::normalised(f.diag()));
-                    let imp = importance
-                        .as_ref()
-                        .and_then(|map| map.get(name).map(Vec::as_slice))
-                        .or(diag_imp.as_deref());
-                    crate::quantize::quantize_tensor(
-                        name,
-                        &mut work,
-                        info.shape[0],
-                        info.shape[1],
-                        &method,
-                        None,
-                        None,
-                        None,
-                        imp,
-                        factor.as_deref(),
-                    )
-                    .map(|(p, _, _)| (name.clone(), p))
-                    .map_err(|e| e.to_string())
-                })
-                .collect();
-            for item in encoded {
-                let (name, payload) = item?;
-                cache.insert((name, method.name.clone()), payload);
+            let source = crate::quantize::read_tensor_f32(&file, info, name, &data_section)?;
+            let payload = crate::probe_kl::encode_candidate(
+                name,
+                info,
+                &source,
+                &method,
+                calibration.as_ref(),
+                importance.as_ref(),
+            )
+            .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+            drop(source);
+            if let Some(cache) = &mut cache {
+                cache.insert(key, payload.clone());
             }
+            payloads.push(payload);
         }
-        let payloads = if method.keep {
-            Vec::new()
-        } else {
-            members
-                .iter()
-                .map(|(n, _)| cache[&(n.clone(), method.name.clone())].clone())
-                .collect()
-        };
         Ok((method, members, payloads))
     };
 
@@ -858,7 +861,10 @@ fn refine_joint_kl(
     let mut cur_runner = runner;
     for (entry, &pick) in entries.iter().zip(picks.iter()) {
         let method_name = &entry.options[pick as usize].0;
-        let (method, members, payloads) = get_payloads(entry, method_name, &mut payload_cache)?;
+        // CUDA reconstructs the entire candidate from the cache at each score.
+        // CPU takes ownership of the initial payloads and only caches trials.
+        let cache = (args.refine_backend == "cuda").then_some(&mut payload_cache);
+        let (method, members, payloads) = get_payloads(entry, method_name, cache)?;
         if !method.keep {
             let (next_runner, _) =
                 crate::probe_kl::swap_in(cur_runner, &members, payloads, &method)
@@ -884,7 +890,7 @@ fn refine_joint_kl(
 
     let score_current = |r: &mut mantle_engine::runner::Runner,
                          picks_now: &[u8],
-                         cache: &HashMap<(String, String), Vec<u8>>|
+                         cache: &PayloadCache|
      -> Result<f64, Box<dyn std::error::Error>> {
         #[cfg(feature = "cuda")]
         if let Some((mapped, label, dev_opts)) = &cuda_mapped {
@@ -907,7 +913,7 @@ fn refine_joint_kl(
                 }
                 for name in &entry.members {
                     let info = &tensor_infos[name];
-                    let payload = cache[&(name.clone(), method.name.clone())].clone();
+                    let payload = &cache[&(name.clone(), method.name.clone())];
                     for slot in dev_inst.weight_slots_named(name) {
                         let mat = mantle_engine::model::Mat::from_owned_raw(
                             info.shape[0],
@@ -960,7 +966,7 @@ fn refine_joint_kl(
             for &(idx, new_pick) in &edits {
                 let mname = &entries[idx].options[new_pick as usize].0;
                 let (method, members, payloads) =
-                    get_payloads(&entries[idx], mname, &mut payload_cache)?;
+                    get_payloads(&entries[idx], mname, Some(&mut payload_cache))?;
                 if method.keep {
                     skipped_keep = true;
                     break;
@@ -1018,6 +1024,30 @@ fn refine_joint_kl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_choices_preserve_neighbours_holes_and_replacements() {
+        for options in [1usize, 2, 3, 4, 15, 16, 255] {
+            let mut row = ChoiceRow::new(19, options);
+            for i in 0..19 {
+                row.set(i, (options - 1) as u8);
+                if i < 18 {
+                    assert_eq!(row.get(i + 1), None);
+                }
+            }
+            for i in (0..19).step_by(2) {
+                row.set(i, 0);
+            }
+            for i in 0usize..19 {
+                let want = if i.is_multiple_of(2) {
+                    0
+                } else {
+                    (options - 1) as u8
+                };
+                assert_eq!(row.get(i), Some(want));
+            }
+        }
+    }
 
     #[test]
     fn prune_dominated_keeps_strict_pareto_frontier() {

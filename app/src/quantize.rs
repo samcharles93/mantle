@@ -5,6 +5,7 @@
 //! `--codebooks` supplies `uq*` super-block codebooks; tensors without one use
 //! the encoder's deterministic k-means.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -307,14 +308,10 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
     };
 
     let calibration = match args.calibration.as_deref() {
-        Some(path) => {
-            let calibration = crate::importance::Calibration::open(path, args.damp, args.act_order)
-                .map_err(|err| QuantizeError::invalid(format!("quantize: {err}")))?;
-            calibration
-                .prepare()
-                .map_err(|err| QuantizeError::invalid(format!("quantize: {err}")))?;
-            Some(calibration)
-        }
+        Some(path) => Some(
+            crate::importance::Calibration::open(path, args.damp, args.act_order)
+                .map_err(|err| QuantizeError::invalid(format!("quantize: {err}")))?,
+        ),
         None => None,
     };
 
@@ -579,14 +576,17 @@ fn upgraded_method(base: &QuantMethod) -> Option<QuantMethod> {
 }
 
 /// Returns the tensors the mixed recipe upgrades, mapped to the upgraded method.
-fn plan_mixed_recipe(names: &[String], base: &QuantMethod) -> HashMap<String, QuantMethod> {
+fn plan_mixed_recipe<'a>(
+    names: impl Iterator<Item = &'a str> + Clone,
+    base: &QuantMethod,
+) -> HashMap<String, QuantMethod> {
     let Some(upgraded) = upgraded_method(base) else {
         return HashMap::new();
     };
     let mut plan: HashMap<String, QuantMethod> = HashMap::new();
 
     let mut layer_count: HashMap<&str, usize> = HashMap::new();
-    for name in names {
+    for name in names.clone() {
         if let Some((prefix, index)) = layer_of(name) {
             let count = layer_count.entry(prefix).or_insert(0);
             *count = (*count).max(index + 1);
@@ -594,16 +594,16 @@ fn plan_mixed_recipe(names: &[String], base: &QuantMethod) -> HashMap<String, Qu
     }
 
     let mut has_head = false;
-    for name in names {
+    for name in names.clone() {
         if name == "lm_head.weight" || name.ends_with(".lm_head.weight") {
-            plan.insert(name.clone(), upgraded.clone());
+            plan.insert(name.to_owned(), upgraded.clone());
             has_head = true;
         }
     }
 
     for name in names {
         if !has_head && name.ends_with(".embed_tokens.weight") {
-            plan.insert(name.clone(), upgraded.clone());
+            plan.insert(name.to_owned(), upgraded.clone());
             continue;
         }
         if !is_value_or_down_projection(name) {
@@ -612,7 +612,7 @@ fn plan_mixed_recipe(names: &[String], base: &QuantMethod) -> HashMap<String, Qu
         if let Some((prefix, index)) = layer_of(name)
             && use_more_bits(index, *layer_count.get(prefix).unwrap_or(&0))
         {
-            plan.insert(name.clone(), upgraded.clone());
+            plan.insert(name.to_owned(), upgraded.clone());
         }
     }
     plan
@@ -925,7 +925,23 @@ pub(crate) struct TensorInfo {
     pub(crate) data_size: u64,
 }
 
-fn tensor_info_at(index: &TensorIndex<'_>, position: usize) -> Result<TensorInfo, QuantizeError> {
+pub(crate) fn sorted_tensors<'a>(
+    index: &TensorIndex<'a>,
+) -> Result<Vec<(&'a str, usize)>, QuantizeError> {
+    let mut names = Vec::with_capacity(index.count());
+    for position in 0..index.count() {
+        names.push((index.name(position)?, position));
+    }
+    if !index.is_sorted_by_name() {
+        names.sort_unstable();
+    }
+    Ok(names)
+}
+
+pub(crate) fn tensor_info_at(
+    index: &TensorIndex<'_>,
+    position: usize,
+) -> Result<TensorInfo, QuantizeError> {
     let entry = index.entry(position)?;
     let shape_u64 = index.shape(position)?;
     let mut shape = Vec::with_capacity(shape_u64.len());
@@ -976,19 +992,7 @@ fn num_elements_usize(shape: &[usize]) -> Result<usize, QuantizeError> {
     Ok(count)
 }
 
-fn read_tensor_raw(
-    file: &File,
-    index: &TensorIndex<'_>,
-    info: &TensorInfo,
-    name: &str,
-    data: &Section,
-) -> Result<Vec<u8>, QuantizeError> {
-    let position = index
-        .find(name)
-        .ok_or_else(|| QuantizeError::invalid("mcfstore: tensor not found"))?;
-    let raw = index
-        .read_tensor_data(file, position)
-        .map_err(|source| QuantizeError::tensor_mcf(name, source))?;
+fn validate_payload(info: &TensorInfo, name: &str, data: &Section) -> Result<(), QuantizeError> {
     validate_tensor_range(info.data_off, info.data_size, data)
         .map_err(|source| QuantizeError::tensor_mcf(name, source))?;
 
@@ -1003,27 +1007,19 @@ fn read_tensor_raw(
             ),
         ));
     }
-    if raw.len() as u64 != info.data_size {
-        return Err(QuantizeError::tensor(
-            name,
-            format!(
-                "tensor {name}: raw length mismatch (want {}, have {})",
-                info.data_size,
-                raw.len()
-            ),
-        ));
-    }
-    Ok(raw)
+    Ok(())
 }
 
 pub(crate) fn read_tensor_f32(
     file: &File,
-    index: &TensorIndex<'_>,
     info: &TensorInfo,
     name: &str,
     data: &Section,
 ) -> Result<Vec<f32>, QuantizeError> {
-    let raw = read_tensor_raw(file, index, info, name, data)?;
+    validate_payload(info, name, data)?;
+    let raw = file
+        .read_range(info.data_off, info.data_size)
+        .map_err(|source| QuantizeError::tensor_mcf(name, source))?;
     let elements = num_elements_usize(&info.shape)
         .map_err(|err| QuantizeError::tensor(name, format!("tensor {name}: {err}")))?;
 
@@ -1103,9 +1099,9 @@ fn clamp_value(value: f32, minimum: f32, maximum: f32) -> f32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn quantize_tensor(
+pub(crate) fn quantize_tensor<'a>(
     name: &str,
-    source: &mut [f32],
+    source: impl Into<Cow<'a, [f32]>>,
     rows: usize,
     cols: usize,
     method: &QuantMethod,
@@ -1121,11 +1117,12 @@ pub(crate) fn quantize_tensor(
     let expected = rows
         .checked_mul(cols)
         .ok_or_else(|| QuantizeError::invalid("tensor too large"))?;
+    let mut source = source.into();
     if source.len() != expected {
         return Err(QuantizeError::invalid("tensor size mismatch"));
     }
 
-    let (minimum, maximum) = min_max_finite(source)?;
+    let (minimum, maximum) = min_max_finite(&source)?;
     let mut min_clip = minimum;
     let mut max_clip = maximum;
     if let (Some(minimum), Some(maximum)) = (min_override, max_override) {
@@ -1144,12 +1141,15 @@ pub(crate) fn quantize_tensor(
         let largest = minimum.abs().max(maximum.abs());
         min_clip = -largest;
         max_clip = largest;
-    } else {
-        for value in source.iter_mut() {
+    } else if minimum < min_clip || maximum > max_clip {
+        // The converter owns its input and clips in place. Probes share a
+        // borrowed source across candidates and normally never need a copy.
+        for value in source.to_mut() {
             *value = clamp_value(*value, min_clip, max_clip);
         }
     }
 
+    let source = source.as_ref();
     match method.family {
         'q' => {
             let payload = encode_q_tensor(source, rows, cols, method.bits)
@@ -1267,15 +1267,11 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
     let index = TensorIndex::parse(&index_bytes)?;
     let data_section = validate_tensor_store(&file, &index)?;
 
-    let mut names = Vec::with_capacity(index.count());
-    for position in 0..index.count() {
-        names.push(index.name(position)?.to_string());
-    }
-    names.sort();
+    let names = sorted_tensors(&index)?;
 
     if opts.require_assignment_match
         && let Some(assignments) = &opts.assignments
-        && !names.iter().any(|name| assignments.matches_any(name))
+        && !names.iter().any(|&(name, _)| assignments.matches_any(name))
     {
         return Err(QuantizeError::invalid(
             "quantize: --only pattern(s) matched no tensors",
@@ -1283,7 +1279,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
     }
 
     let recipe_plan = if opts.recipe == Recipe::Mixed {
-        let plan = plan_mixed_recipe(&names, &opts.method);
+        let plan = plan_mixed_recipe(names.iter().map(|&(name, _)| name), &opts.method);
         eprintln!("mixed recipe upgraded_tensors={}", plan.len());
         plan
     } else {
@@ -1311,6 +1307,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
 
     let prior_provenance = read_integrity_metadata(&file).ok().and_then(|(_, p)| p);
     let mut chat_template_sha256 = extract_chat_template_sha256(&file);
+    let mut scratch = Vec::new();
 
     for section in file.sections() {
         match section.ty {
@@ -1329,10 +1326,15 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
                 continue;
             }
             _ => {
-                let data = file.read_section(section).map_err(|_| {
-                    QuantizeError::invalid("quantize: failed to read section payload")
-                })?;
-                writer.write_section(section.ty, section.version, &data)?;
+                let mut dst = writer.begin_section(section.ty, section.version)?;
+                crate::pack::copy_payload(
+                    &mut dst,
+                    section.offset,
+                    section.size,
+                    &mut scratch,
+                    |at, buf| file.read_range_into(at, buf),
+                )?;
+                dst.end()?;
             }
         }
     }
@@ -1362,7 +1364,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
         let mut tensor_data =
             writer.begin_section(SectionType::TENSOR_DATA, QUANT_TENSOR_DATA_VERSION)?;
 
-        for (position, name) in names.iter().enumerate() {
+        for (position, &(name, source_position)) in names.iter().enumerate() {
             if opts.progress > 0 && position % opts.progress == 0 {
                 eprintln!(
                     "quantizing tensor progress={}/{} name={name}",
@@ -1371,7 +1373,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
                 );
             }
 
-            let info = tensor_info(&index, name)?;
+            let info = tensor_info_at(&index, source_position)?;
             let shape = shape_as_u64(&info.shape);
 
             let mut method = opts.method.clone();
@@ -1395,10 +1397,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
                         ),
                     ));
                 }
-                let position = index
-                    .find(name)
-                    .ok_or_else(|| QuantizeError::tensor(name, "not in the tensor index"))?;
-                Some(prior_quant.get(&position).copied().ok_or_else(|| {
+                Some(prior_quant.get(&source_position).copied().ok_or_else(|| {
                     QuantizeError::tensor(name, "quantized without a QuantInfo record")
                 })?)
             } else {
@@ -1409,8 +1408,10 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
                 && is_quantizable_dtype(info.dtype)
                 && !method.keep;
 
-            let (payload, out_dtype, min_clip, max_clip) = if should_quantize {
-                let mut values = read_tensor_f32(&file, &index, &info, name, &data_section)?;
+            tensor_data.align(64)?;
+            let offset = tensor_data.current_abs_offset()?;
+            let (data_size, out_dtype, min_clip, max_clip) = if should_quantize {
+                let values = read_tensor_f32(&file, &info, name, &data_section)?;
                 let (rows, cols) = if info.shape.len() == 3 {
                     let rows = info.shape[0]
                         .checked_mul(info.shape[1])
@@ -1460,7 +1461,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
                 };
                 let (payload, min_clip, max_clip) = quantize_tensor(
                     name,
-                    &mut values,
+                    values,
                     rows,
                     cols,
                     &method,
@@ -1474,7 +1475,10 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
                     QuantizeError::Invalid(message) => QuantizeError::tensor(name, message),
                     other => other,
                 })?;
-                quantized_bytes += payload.len() as u64;
+                let size = payload.len() as u64;
+                quantized_bytes = quantized_bytes.checked_add(size).ok_or_else(|| {
+                    QuantizeError::tensor(name, "quantized payload size overflow")
+                })?;
                 if let Some(budget) = opts.effective_budget()
                     && quantized_bytes > budget
                 {
@@ -1482,28 +1486,33 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
                         "quantize: quantized payloads total {quantized_bytes} bytes after {name}, exceeding budget {budget} bytes"
                     )));
                 }
-                (payload, method.dtype, min_clip, max_clip)
+                tensor_data.write_all(&payload)?;
+                (size, method.dtype, min_clip, max_clip)
             } else {
-                let payload = read_tensor_raw(&file, &index, &info, name, &data_section)?;
-                (payload, info.dtype, 0.0, 0.0)
+                validate_payload(&info, name, &data_section)?;
+                crate::pack::copy_payload(
+                    &mut tensor_data,
+                    info.data_off,
+                    info.data_size,
+                    &mut scratch,
+                    |at, buf| file.read_range_into(at, buf),
+                )
+                .map_err(|source| QuantizeError::tensor_mcf(name, source))?;
+                carried_aligned64 |= info.dtype.requires_aligned64();
+                (info.data_size, info.dtype, 0.0, 0.0)
             };
-
-            tensor_data.align(64)?;
-            let offset = tensor_data.current_abs_offset()?;
-            tensor_data.write_all(&payload)?;
 
             required_minor = required_minor.max(out_dtype.min_minor());
             let tensor_index = records.len() as u32;
             records.push(TensorIndexRecord {
-                name: name.clone(),
+                name: name.to_owned(),
                 dtype: out_dtype,
-                shape: shape.clone(),
+                shape,
                 data_off: offset,
-                data_size: payload.len() as u64,
+                data_size,
             });
 
             if let Some(record) = carried {
-                carried_aligned64 = true;
                 quant_records.push(QuantRecord {
                     tensor_index,
                     ..record
@@ -1723,7 +1732,7 @@ mod tests {
             }
         }
         let base = parse_quant_method("k4").expect("k4");
-        let plan = plan_mixed_recipe(&names, &base);
+        let plan = plan_mixed_recipe(names.iter().map(String::as_str), &base);
         assert_eq!(
             plan.get("lm_head.weight").map(|m| m.name.as_str()),
             Some("k6")
@@ -1752,7 +1761,7 @@ mod tests {
             ));
         }
         let base = parse_quant_method("k4").expect("k4");
-        let plan = plan_mixed_recipe(&names, &base);
+        let plan = plan_mixed_recipe(names.iter().map(String::as_str), &base);
         assert!(plan.contains_key("model.language_model.embed_tokens.weight"));
         for layer in [0, 3, 6, 7] {
             assert!(plan.contains_key(&format!(
@@ -1841,7 +1850,7 @@ mod tests {
         values[17] = 2.25;
         let (payload, min_clip, max_clip) = quantize_tensor(
             "t",
-            &mut values,
+            values.as_slice(),
             2,
             70,
             &method,
@@ -1864,9 +1873,9 @@ mod tests {
         let mut values = sample_values(1, 70);
         values[0] = 9.0;
         values[1] = -9.0;
-        let (_, min_clip, max_clip) = quantize_tensor(
+        let (payload, min_clip, max_clip) = quantize_tensor(
             "t",
-            &mut values,
+            values.as_slice(),
             1,
             70,
             &method,
@@ -1879,8 +1888,13 @@ mod tests {
         .expect("quantize");
         assert_eq!(min_clip, -2.0);
         assert_eq!(max_clip, 2.0);
-        assert_eq!(values[0], 2.0);
-        assert_eq!(values[1], -2.0);
+        assert_eq!(&values[..2], &[9.0, -9.0], "borrowed inputs stay intact");
+        values[0] = 2.0;
+        values[1] = -2.0;
+        assert_eq!(
+            payload,
+            encode_q_tensor(&values, 1, 70, method.bits).unwrap()
+        );
     }
 
     #[test]
@@ -1888,19 +1902,15 @@ mod tests {
         let method = parse_quant_method("k4").expect("k4");
         let mut nan = vec![0.0f32; 4];
         nan[2] = f32::NAN;
-        assert!(
-            quantize_tensor("t", &mut nan, 2, 2, &method, None, None, None, None, None).is_err()
-        );
+        assert!(quantize_tensor("t", nan, 2, 2, &method, None, None, None, None, None).is_err());
 
-        let mut short = vec![0.0f32; 3];
-        assert!(
-            quantize_tensor("t", &mut short, 2, 2, &method, None, None, None, None, None).is_err()
-        );
+        let short = vec![0.0f32; 3];
+        assert!(quantize_tensor("t", short, 2, 2, &method, None, None, None, None, None).is_err());
 
-        let mut values = sample_values(1, 70);
+        let values = sample_values(1, 70);
         let error = quantize_tensor(
             "t",
-            &mut values,
+            values,
             1,
             70,
             &method,
@@ -1989,6 +1999,20 @@ mod tests {
             .expect("write idx");
         writer.finalise().expect("finish src");
 
+        let kept = dir.join("kept.mcf");
+        quantize_with(&src, &kept, "keep", None).expect("keep native experts");
+        {
+            let file = File::map(&kept).unwrap();
+            let index = TensorIndex::parse(
+                file.section_data(file.section(SectionType::TENSOR_INDEX).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            validate_tensor_store(&file, &index).expect("native alignment and flag preserved");
+            assert_eq!(index.tensor_data(&file, 0).unwrap(), nv_payload);
+            assert_eq!(index.tensor_data(&file, 1).unwrap(), mx_payload);
+        }
+
         run(QuantizeArgs {
             input_pos: None,
             input: Some(src.clone()),
@@ -2050,9 +2074,9 @@ mod tests {
         let proj_bytes: Vec<u8> = (0..(4 * 32))
             .flat_map(|i| (0x3c00u16.wrapping_add(i as u16)).to_le_bytes())
             .collect();
-        let conv_shape = [8u64, 1u64, 7u64];
-        let conv_bytes: Vec<u8> = (0..(8 * 7))
-            .flat_map(|i| (0x3f80u16.wrapping_add(i as u16)).to_le_bytes())
+        let conv_shape = [75_001u64, 1, 7];
+        let conv_bytes: Vec<u8> = (0..conv_shape.iter().product::<u64>())
+            .flat_map(|i| (0x3f80u16 + (i % 251) as u16).to_le_bytes())
             .collect();
 
         let mut writer =
@@ -2107,7 +2131,7 @@ mod tests {
             calibration: None,
             damp: mcf::DEFAULT_DAMP,
             act_order: false,
-            budget_bytes: None,
+            budget_bytes: Some(mcf::quant_payload_size(&proj_shape, DType::Q8).unwrap()),
             no_integrity: false,
             tokenizer_dir: None,
             only: Vec::new(),
@@ -2130,6 +2154,7 @@ mod tests {
             .expect("conv");
         let conv_entry = out_idx.entry(conv_pos).expect("conv entry");
         assert_eq!(conv_entry.dtype, DType::BF16);
+        assert_eq!(conv_entry.data_off % 64, 0);
         assert_eq!(out_idx.shape(conv_pos).expect("conv shape"), conv_shape);
         let conv_start = (conv_entry.data_off - data_sec.offset) as usize;
         assert_eq!(
@@ -2225,17 +2250,47 @@ mod tests {
         let shared = moments_of(cols);
         let mut set = std::collections::BTreeMap::new();
         set.insert(name.to_string(), std::sync::Arc::clone(&shared));
-        set.insert("model.layers.0.mlp.gate_proj.weight".to_string(), shared);
+        let alias = "model.layers.0.mlp.gate_proj.weight";
+        set.insert(alias.to_string(), shared);
+        // A square matrix that cannot be factored must not spoil other tensors.
+        set.insert(
+            "unused".into(),
+            std::sync::Arc::new(mantle_engine::taps::CapturedMoments {
+                cols: 1,
+                rows: 1,
+                h: vec![0.0],
+            }),
+        );
         crate::importance::write_calibration(&calib, &set).expect("write calibration");
         let raw = mcf::SafetensorsFile::open(&calib).expect("open calibration");
-        assert_eq!(raw.tensors.len(), 1, "a shared input is stored once");
+        assert_eq!(raw.tensors.len(), 2, "a shared input is stored once");
         let read = crate::importance::Calibration::open(&calib, mcf::DEFAULT_DAMP, false)
             .expect("read calibration");
-        assert!(
-            read.factor("model.layers.0.mlp.gate_proj.weight", cols)
-                .expect("alias")
-                .is_some()
-        );
+        assert!(read.factor("unused", 1).is_err());
+        let build = |fwht: bool| {
+            let start = std::sync::Barrier::new(2);
+            let get = |n: &str| {
+                start.wait();
+                if fwht {
+                    read.factor_fwht64(n, cols)
+                } else {
+                    read.factor(n, cols)
+                }
+                .unwrap()
+                .unwrap()
+            };
+            std::thread::scope(|s| {
+                let other = s.spawn(|| get(alias));
+                let own = get(name);
+                assert!(std::sync::Arc::ptr_eq(&own, &other.join().unwrap()));
+                own
+            })
+        };
+        let original = build(false);
+        let rotated = build(true);
+        assert!(!std::sync::Arc::ptr_eq(&original, &rotated));
+        assert!(read.factor(alias, cols - 1).is_err());
+        assert!(read.factor_fwht64(alias, cols - 1).unwrap().is_none());
         let narrow_calib = dir.join("narrow-calib.safetensors");
         let mut set = std::collections::BTreeMap::new();
         set.insert(name.to_string(), moments_of(cols - 1));
@@ -2636,16 +2691,37 @@ mod tests {
             damp: mcf::DEFAULT_DAMP,
             act_order: false,
             budget_bytes: None,
-            no_integrity: false,
+            no_integrity: true,
             tokenizer_dir: None,
             only: vec!["*.mlp.*".to_string()],
         })
         .expect("pass 1");
 
+        // An unsorted source is legal. QuantInfo points to the coded tensor's
+        // original position (1), not its alphabetical output position (0).
+        let unsorted = dir.join("unsorted.mcf");
+        {
+            let file = File::open(&pass1).unwrap();
+            let mut bytes = std::fs::read(&pass1).unwrap();
+            let index = file.section(SectionType::TENSOR_INDEX).unwrap().offset as usize;
+            bytes[index + 4..index + 8]
+                .copy_from_slice(&mcf::TENSOR_INDEX_FLAG_NAMES_UTF8.to_le_bytes());
+            let first = index + mcf::TENSOR_INDEX_HEADER_SIZE;
+            bytes[first..first + 2 * mcf::TENSOR_INDEX_ENTRY_SIZE]
+                .rotate_left(mcf::TENSOR_INDEX_ENTRY_SIZE);
+            let section = file.section(SectionType::QUANT_INFO).unwrap();
+            let start = section.offset as usize;
+            let quant = &mut bytes[start..start + section.size as usize];
+            let mut record = mcf::QuantInfo::parse(quant).unwrap().record(0).unwrap();
+            record.tensor_index = 1;
+            quant.copy_from_slice(&encode_quant_info_section(&[record]).unwrap());
+            std::fs::write(&unsorted, bytes).unwrap();
+        }
+
         let pass2 = dir.join("pass2.mcf");
         run(QuantizeArgs {
             input_pos: None,
-            input: Some(pass1.clone()),
+            input: Some(unsorted),
             output_pos: None,
             output: Some(pass2.clone()),
             method: "q8".to_string(),
@@ -2683,6 +2759,7 @@ mod tests {
             .read_section(map2.section(SectionType::TENSOR_INDEX).expect("idx"))
             .expect("bytes");
         let idx2 = TensorIndex::parse(&idx2_bytes).expect("parse");
+        validate_tensor_store(&map2, &idx2).expect("quant records follow output order");
         let e2_mlp = idx2.entry(0).expect("e0");
         let e2_ple = idx2.entry(1).expect("e1");
         assert_eq!(e2_mlp.dtype, DType::K4);

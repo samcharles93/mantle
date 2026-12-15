@@ -40,7 +40,7 @@ use rayon::prelude::*;
 use crate::importance::{column_mean_squares, normalised};
 use crate::quantize::{
     QuantMethod, TensorInfo, is_quantizable_dtype, parse_quant_method, quantize_tensor,
-    read_tensor_f32, tensor_info,
+    read_tensor_f32, sorted_tensors, tensor_info_at,
 };
 use crate::text::encode;
 use crate::{BackendRequest, Engine, prepare_model};
@@ -272,6 +272,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let captured = session.finish();
+    drop(model);
     if captured.is_empty() {
         return Err(
             "probe: no activations were captured; the model path is not instrumented".into(),
@@ -297,26 +298,26 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         },
     };
 
-    // Tensors score independently, so they run in parallel. `collect` keeps
-    // target order, and the fold below is sequential, so the table and the
-    // first error reported are the same as a serial run's.
-    let scored: Vec<Result<Scored, ProbeError>> = targets
-        .par_iter()
-        .map(|(name, info)| {
-            score(
-                name,
-                info,
-                &captured,
-                &methods,
-                &statistics,
-                &Store {
-                    file: &file,
-                    index: &index,
-                    data_section: &data_section,
-                },
-            )
-        })
-        .collect();
+    // Keep target order through the parallel pass so the table and first
+    // error reported are the same as a serial run's.
+    let calibration = statistics
+        .calibration
+        .as_ref()
+        .filter(|_| methods.iter().any(|m| matches!(m.family, 'n' | 't' | 'c')));
+    let scored = crate::importance::map_by_source(&targets, calibration, |_, name, info| {
+        score(
+            name,
+            info,
+            &captured,
+            &methods,
+            &statistics,
+            &Store {
+                file: &file,
+                data_section: &data_section,
+            },
+        )
+    });
+    drop(statistics);
 
     let mut rows_out: Vec<Row> = Vec::new();
     let mut importance_out: BTreeMap<String, Vec<f32>> = BTreeMap::new();
@@ -412,7 +413,6 @@ struct Statistics {
 #[derive(Clone, Copy)]
 struct Store<'a> {
     file: &'a File,
-    index: &'a TensorIndex<'a>,
     data_section: &'a mcf::Section,
 }
 
@@ -439,11 +439,7 @@ fn score(
     statistics: &Statistics,
     store: &Store<'_>,
 ) -> Result<Scored, ProbeError> {
-    let Store {
-        file,
-        index,
-        data_section,
-    } = *store;
+    let Store { file, data_section } = *store;
     let Some(tensor) = captured.get(name) else {
         return Ok(Scored::Unseen);
     };
@@ -455,13 +451,38 @@ fn score(
             tensor.cols
         )));
     }
-    let source = read_tensor_f32(file, index, info, name, data_section)?;
+    let source = read_tensor_f32(file, info, name, data_section)?;
     if source.len() != tensor_rows * cols {
         return Ok(Scored::Skipped(format!(
             "{name}: source has the wrong element count"
         )));
     }
-    // What `quantize --importance` would hand the encoders for this tensor.
+    let supplied = statistics
+        .importance
+        .as_ref()
+        .and_then(|vectors| vectors.get(name));
+    if let Some(vector) = supplied
+        && vector.len() != cols
+    {
+        return Err(format!(
+            "{name}: importance has {} columns, the tensor {cols}",
+            vector.len()
+        )
+        .into());
+    }
+    // The full-precision output of this tensor over the captured rows.
+    let reference = matvec_rows(&source, tensor_rows, cols, &tensor.values, tensor.rows);
+    let denominator: f64 = reference
+        .iter()
+        .map(|v| f64::from(*v) * f64::from(*v))
+        .sum();
+    if denominator == 0.0 {
+        return Ok(Scored::Skipped(format!(
+            "{name}: the reference output is all zeros"
+        )));
+    }
+
+    // Build only the bases the encoders will use, after ruling out skipped rows.
     let importance = column_mean_squares(&tensor.values, tensor.rows, cols);
     let factor = match &statistics.calibration {
         Some(calibration) if methods.iter().any(|m| matches!(m.family, 'n' | 't')) => {
@@ -475,36 +496,14 @@ fn score(
         }
         _ => None,
     };
-    let weighting = match (&statistics.importance, &factor) {
-        (Some(vectors), _) => match vectors.get(name) {
-            Some(vector) if vector.len() == cols => Some(vector.clone()),
-            Some(vector) => {
-                return Err(format!(
-                    "{name}: importance has {} columns, the tensor {cols}",
-                    vector.len()
-                )
-                .into());
-            }
-            None => None,
-        },
+    let derived = match (&statistics.importance, &factor) {
+        (Some(_), _) => None,
         (None, Some(factor)) => normalised(factor.diag()),
         (None, None) => normalised(&importance),
     };
-    // The full-precision output of this tensor over the captured rows.
-    let reference = matvec_rows(&source, tensor_rows, cols, &tensor.values, tensor.rows);
-    let denominator: f64 = reference
-        .iter()
-        .map(|v| f64::from(*v) * f64::from(*v))
-        .sum();
-    if denominator == 0.0 {
-        return Ok(Scored::Skipped(format!(
-            "{name}: the reference output is all zeros"
-        )));
-    }
-
+    let weighting = supplied.map(Vec::as_slice).or(derived.as_deref());
     let mut candidates = Vec::with_capacity(methods.len());
     for method in methods {
-        let mut candidate_source = source.clone();
         let method_factor = if method.family == 'c' {
             factor_tc.as_deref()
         } else {
@@ -512,17 +511,19 @@ fn score(
         };
         let (payload, _min_clip, _max_clip) = quantize_tensor(
             name,
-            &mut candidate_source,
+            source.as_slice(),
             tensor_rows,
             cols,
             method,
             None,
             None,
             None,
-            weighting.as_deref(),
+            weighting,
             method_factor,
         )?;
+        let bytes = payload.len() as u64;
         let decoded = decode_payload(&payload, method, tensor_rows, cols)?;
+        drop(payload);
         let output = matvec_rows(&decoded, tensor_rows, cols, &tensor.values, tensor.rows);
         let mut error = 0.0f64;
         for (got, want) in output.iter().zip(reference.iter()) {
@@ -533,7 +534,7 @@ fn score(
         candidates.push((
             method.name.clone(),
             Candidate {
-                bytes: payload.len() as u64,
+                bytes,
                 abs_mse: error / elements,
                 rel_mse: error / denominator,
             },
@@ -604,17 +605,11 @@ pub(crate) fn quantizable_targets(
             })
         })
     };
-    let mut names: Vec<String> = Vec::with_capacity(index.count());
-    for position in 0..index.count() {
-        names.push(index.name(position)?.to_string());
-    }
-    names.sort();
-
     let mut targets: Vec<(String, TensorInfo)> = Vec::new();
-    for name in &names {
-        let info = tensor_info(index, name)?;
+    for (name, position) in sorted_tensors(index)? {
+        let info = tensor_info_at(index, position)?;
         if info.shape.len() == 2 && is_quantizable_dtype(info.dtype) && keep(name) {
-            targets.push((name.clone(), info));
+            targets.push((name.to_owned(), info));
         }
     }
     if targets.is_empty() {

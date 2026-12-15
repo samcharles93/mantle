@@ -158,44 +158,25 @@ fn run_inner(
     for (key, members) in &groups {
         let sources: Vec<Vec<f32>> = members
             .par_iter()
-            .map(|(name, info)| read_tensor_f32(&file, &index, info, name, &data_section))
+            .map(|(name, info)| read_tensor_f32(&file, info, name, &data_section))
             .collect::<Result<_, _>>()?;
         let mut candidates = serde_json::Map::new();
         for method in methods {
-            let payloads: Vec<Vec<u8>> = members
-                .par_iter()
-                .zip(sources.par_iter())
-                .map(|((name, info), source)| -> Result<Vec<u8>, Error> {
-                    let mut work = source.clone();
-                    let factor = match &calibration {
-                        Some(cal) if matches!(method.family, 'n' | 't') => {
-                            cal.factor(name, info.shape[1])?
-                        }
-                        Some(cal) if method.family == 'c' => {
-                            cal.factor_fwht64(name, info.shape[1])?
-                        }
-                        _ => None,
-                    };
-                    let diag_imp = factor.as_deref().and_then(|f| normalised(f.diag()));
-                    let imp = importance
-                        .as_ref()
-                        .and_then(|map| map.get(name).map(Vec::as_slice))
-                        .or(diag_imp.as_deref());
-                    quantize_tensor(
+            let calibration = calibration
+                .as_ref()
+                .filter(|_| matches!(method.family, 'n' | 't' | 'c'));
+            let payloads: Vec<Vec<u8>> =
+                crate::importance::map_by_source(members, calibration, |i, name, info| {
+                    encode_candidate(
                         name,
-                        &mut work,
-                        info.shape[0],
-                        info.shape[1],
+                        info,
+                        &sources[i],
                         method,
-                        None,
-                        None,
-                        None,
-                        imp,
-                        factor.as_deref(),
+                        calibration,
+                        importance.as_ref(),
                     )
-                    .map(|(payload, _, _)| payload)
-                    .map_err(|err| err.to_string().into())
                 })
+                .into_iter()
                 .collect::<Result<_, _>>()?;
             let bytes: u64 = payloads.iter().map(|p| p.len() as u64).sum();
 
@@ -214,12 +195,14 @@ fn run_inner(
                     &load_opts,
                 )?;
                 for ((name, info), payload) in members.iter().zip(payloads) {
-                    for slot in dev_instance.weight_slots_named(name) {
+                    let slots = dev_instance.weight_slots_named(name);
+                    let copies = std::iter::repeat_n(payload, slots.len());
+                    for (slot, payload) in slots.into_iter().zip(copies) {
                         let mat = Mat::from_owned_raw(
                             info.shape[0],
                             info.shape[1],
                             method.dtype,
-                            payload.clone(),
+                            payload,
                         )?;
                         let weight = weight_from_mat(name, mat, false, &load_opts)?;
                         *slot.weight = weight;
@@ -320,6 +303,42 @@ fn run_inner(
     Ok(())
 }
 
+pub(crate) fn encode_candidate(
+    name: &str,
+    info: &TensorInfo,
+    source: &[f32],
+    method: &QuantMethod,
+    calibration: Option<&Calibration>,
+    importance: Option<&HashMap<String, Vec<f32>>>,
+) -> Result<Vec<u8>, Error> {
+    let &[rows, cols] = info.shape.as_slice() else {
+        return Err(format!("{name}: expected a 2-D weight matrix").into());
+    };
+    let factor = match calibration {
+        Some(cal) if matches!(method.family, 'n' | 't') => cal.factor(name, cols)?,
+        Some(cal) if method.family == 'c' => cal.factor_fwht64(name, cols)?,
+        _ => None,
+    };
+    let supplied = importance.and_then(|map| map.get(name).map(Vec::as_slice));
+    let derived = match (supplied, &factor) {
+        (None, Some(factor)) => normalised(factor.diag()),
+        _ => None,
+    };
+    let (payload, _, _) = quantize_tensor(
+        name,
+        source,
+        rows,
+        cols,
+        method,
+        None,
+        None,
+        None,
+        supplied.or(derived.as_deref()),
+        factor.as_deref(),
+    )?;
+    Ok(payload)
+}
+
 /// The group a tensor is scored in: itself, or with `--per-expert` unset, all
 /// `experts.<n>.` tensors of one layer and role as `experts.*.`.
 fn group_key(name: &str, per_expert: bool) -> String {
@@ -353,9 +372,10 @@ pub(crate) fn swap_in(
             return Err(format!("probe: {name} is not a weight the forward reads").into());
         }
         let mut old = Vec::with_capacity(slots.len());
-        for slot in slots {
-            let mat =
-                Mat::from_owned_raw(info.shape[0], info.shape[1], method.dtype, payload.clone())?;
+        // repeat_n moves the original into the final (usually only) slot.
+        let copies = std::iter::repeat_n(payload, slots.len());
+        for (slot, payload) in slots.into_iter().zip(copies) {
+            let mat = Mat::from_owned_raw(info.shape[0], info.shape[1], method.dtype, payload)?;
             let weight = weight_from_mat(name, mat, slot.allow_repack, &opts)?;
             old.push(std::mem::replace(slot.weight, weight));
         }

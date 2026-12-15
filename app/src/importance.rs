@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use mcf::{HessianFactor, SafetensorsFile};
 use rayon::prelude::*;
@@ -186,6 +186,14 @@ pub(crate) fn write_calibration(
     )
 }
 
+type FactorCell = OnceLock<Result<Arc<HessianFactor>, String>>;
+
+#[derive(Default)]
+struct Factors {
+    original: FactorCell,
+    fwht64: FactorCell,
+}
+
 /// A calibration file from `probe --calibration-out`, with the damping and
 /// column order its factors are built with.
 pub(crate) struct Calibration {
@@ -193,10 +201,8 @@ pub(crate) struct Calibration {
     path: std::path::PathBuf,
     damp: f64,
     act_order: bool,
-    /// Built factors, by stored tensor name.
-    cache: std::sync::Mutex<HashMap<String, Arc<HessianFactor>>>,
-    /// Built factors in the block-64 RHT basis (`tc*`), by stored tensor name.
-    cache_fwht64: std::sync::Mutex<HashMap<String, Arc<HessianFactor>>>,
+    // Aliases share one initialization per stored input and basis.
+    factors: HashMap<String, Factors>,
 }
 
 impl Calibration {
@@ -222,13 +228,17 @@ impl Calibration {
                 .into());
             }
         }
+        let factors = file
+            .tensors
+            .keys()
+            .map(|name| (name.clone(), Factors::default()))
+            .collect();
         Ok(Self {
             file,
             path: path.to_path_buf(),
             damp,
             act_order,
-            cache: std::sync::Mutex::new(HashMap::new()),
-            cache_fwht64: std::sync::Mutex::new(HashMap::new()),
+            factors,
         })
     }
 
@@ -241,25 +251,6 @@ impl Calibration {
             .metadata
             .get(&format!("{ALIAS}{name}"))
             .map(String::as_str)
-    }
-
-    /// Builds every stored factor at once, one per thread, so the encoders
-    /// that follow find them ready.
-    pub(crate) fn prepare(&self) -> Result<(), Error> {
-        let names: Vec<&String> = self.file.tensors.keys().collect();
-        let built: Vec<Result<(String, Arc<HessianFactor>), Error>> = names
-            .par_iter()
-            .map(|name| Ok(((*name).clone(), Arc::new(self.build(name)?))))
-            .collect();
-        let mut cache = self
-            .cache
-            .lock()
-            .map_err(|_| "calibration cache poisoned")?;
-        for entry in built {
-            let (name, factor) = entry?;
-            cache.insert(name, factor);
-        }
-        Ok(())
     }
 
     fn read_hessian(&self, source: &str) -> Result<(Vec<f32>, usize), Error> {
@@ -286,6 +277,7 @@ impl Calibration {
         let (h, cols) = self.read_hessian(source)?;
         let h_rht = mcf::transform_hessian_fwht64(&h, cols)
             .map_err(|err| format!("calibration {}: {source}: {err}", self.path.display()))?;
+        drop(h);
         // Block-64 RHT cannot permute columns across 64-blocks, so `act_order` is off.
         HessianFactor::from_hessian(&h_rht, cols, self.damp, false)
             .map_err(|err| format!("calibration {}: {source}: {err}", self.path.display()).into())
@@ -297,7 +289,7 @@ impl Calibration {
         name: &str,
         cols: usize,
     ) -> Result<Option<Arc<HessianFactor>>, Error> {
-        self.factor_cached(name, cols, &self.cache, |source| self.build(source))
+        self.factor_cached(name, cols, |f| &f.original, |source| self.build(source))
     }
 
     /// The block-64 RHT-transformed factor for `name` (used by `tc2`/`tc3`),
@@ -310,16 +302,19 @@ impl Calibration {
         if !cols.is_multiple_of(mcf::TC_BLOCK_SIZE) {
             return Ok(None);
         }
-        self.factor_cached(name, cols, &self.cache_fwht64, |source| {
-            self.build_fwht64(source)
-        })
+        self.factor_cached(
+            name,
+            cols,
+            |f| &f.fwht64,
+            |source| self.build_fwht64(source),
+        )
     }
 
     fn factor_cached(
         &self,
         name: &str,
         cols: usize,
-        cache: &std::sync::Mutex<HashMap<String, Arc<HessianFactor>>>,
+        cell: impl FnOnce(&Factors) -> &FactorCell,
         build: impl FnOnce(&str) -> Result<HessianFactor, Error>,
     ) -> Result<Option<Arc<HessianFactor>>, Error> {
         let Some(source) = self.source(name) else {
@@ -333,20 +328,43 @@ impl Calibration {
             )
             .into());
         }
-        if let Some(factor) = cache
-            .lock()
-            .map_err(|_| "calibration cache poisoned")?
-            .get(source)
-        {
-            return Ok(Some(Arc::clone(factor)));
-        }
-        let factor = Arc::new(build(source)?);
-        cache
-            .lock()
-            .map_err(|_| "calibration cache poisoned")?
-            .insert(source.to_string(), Arc::clone(&factor));
-        Ok(Some(factor))
+        cell(&self.factors[source])
+            .get_or_init(|| build(source).map(Arc::new).map_err(|e| e.to_string()))
+            .as_ref()
+            .map(|factor| Some(Arc::clone(factor)))
+            .map_err(|err| err.clone().into())
     }
+}
+
+// Factorization itself uses Rayon. Keep aliases in one outer job so a
+// worker stealing more work during a build cannot wait on its own OnceLock.
+// Different inputs still run concurrently and results stay in tensor order.
+pub(crate) fn map_by_source<T: Sync, R: Send>(
+    tensors: &[(String, T)],
+    calibration: Option<&Calibration>,
+    apply: impl Fn(usize, &str, &T) -> R + Sync,
+) -> Vec<R> {
+    let Some(cal) = calibration else {
+        return tensors
+            .par_iter()
+            .enumerate()
+            .map(|(i, (name, info))| apply(i, name, info))
+            .collect();
+    };
+    let mut results: Vec<Option<R>> = (0..tensors.len()).map(|_| None).collect();
+    let mut groups = BTreeMap::<&str, Vec<_>>::new();
+    for (i, ((name, info), slot)) in tensors.iter().zip(&mut results).enumerate() {
+        groups
+            .entry(cal.source(name).unwrap_or(name))
+            .or_default()
+            .push((i, name, info, slot));
+    }
+    groups.into_par_iter().for_each(|(_, group)| {
+        for (i, name, info, slot) in group {
+            *slot = Some(apply(i, name, info));
+        }
+    });
+    results.into_iter().map(Option::unwrap).collect()
 }
 
 #[cfg(test)]

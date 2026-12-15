@@ -1270,6 +1270,28 @@ fn parse_named_path(raw: &str) -> Result<(String, PathBuf), String> {
     Ok((name.to_string(), PathBuf::from(path)))
 }
 
+pub(crate) fn copy_payload(
+    dst: &mut SectionWriter<'_, fs::File>,
+    mut offset: u64,
+    size: u64,
+    scratch: &mut Vec<u8>,
+    mut read_at: impl FnMut(u64, &mut [u8]) -> mcf::Result<()>,
+) -> mcf::Result<()> {
+    let end = offset
+        .checked_add(size)
+        .ok_or(mcf::McfError::Corrupt("payload range overflow"))?;
+    if scratch.is_empty() {
+        scratch.resize(CHUNK, 0);
+    }
+    while offset < end {
+        let n = (end - offset).min(scratch.len() as u64) as usize;
+        read_at(offset, &mut scratch[..n])?;
+        dst.write_all(&scratch[..n])?;
+        offset += n as u64;
+    }
+    Ok(())
+}
+
 /// Copies an extra weights file's tensors under `prefix.` (ADR-013).
 fn write_extra_tensors(
     td: &mut SectionWriter<'_, fs::File>,
@@ -1280,6 +1302,7 @@ fn write_extra_tensors(
 ) -> Result<(), PackError> {
     let model = SafetensorsModel::open(path)?;
     let names = model.sorted_names();
+    let mut scratch = Vec::new();
     for name in &names {
         let tensor = model
             .tensor(name)
@@ -1296,14 +1319,15 @@ fn write_extra_tensors(
             td.align(align)?;
         }
         let offset = td.current_abs_offset()?;
-        let bytes = tensor.read_all()?;
-        td.write_all(&bytes)?;
+        copy_payload(td, info.start, info.size(), &mut scratch, |at, buf| {
+            tensor.file.read_at(at, buf)
+        })?;
         records.push(TensorIndexRecord {
             name: format!("{prefix}.{name}"),
             dtype,
             shape,
             data_off: offset,
-            data_size: bytes.len() as u64,
+            data_size: info.size(),
         });
     }
     eprintln!(
@@ -1803,9 +1827,13 @@ mod tests {
             &dir.join("model.safetensors"),
             &[("w", "BF16", vec![2], vec![0, 63, 0, 64])],
         );
+        let extra: Vec<u8> = (0..CHUNK + 6).map(|i| (i % 251) as u8).collect();
         write_st(
             &dir.join("extra.safetensors"),
-            &[("x", "BF16", vec![2], vec![0, 63, 0, 63])],
+            &[
+                ("x", "BF16", vec![2], vec![0, 63, 0, 63]),
+                ("y", "U16", vec![(extra.len() / 2) as u64], extra.clone()),
+            ],
         );
         let output = dir.join("out.mcf");
         let options = PackOptions {
@@ -1814,7 +1842,7 @@ mod tests {
             output: output.clone(),
             dedup: false,
             align: 64,
-            cast: Cast::Keep,
+            cast: Cast::F16,
             include_resources: true,
             dequant_experts: false,
             // Relative to `input_dir`.
@@ -1838,6 +1866,11 @@ mod tests {
         assert_eq!(index.entry(id).expect("entry").dtype, mcf::DType::BF16);
         assert_eq!(index.shape(id).expect("shape"), vec![2]);
         assert!(index.find("x").is_none());
+        let y = index.find("mtp.y").expect("multi-chunk tensor");
+        let entry = index.entry(y).unwrap();
+        assert_eq!(entry.dtype, DType::U16);
+        assert_eq!(entry.data_off % 64, 0);
+        assert_eq!(index.tensor_data(&mapped, y).unwrap(), extra);
         std::fs::remove_dir_all(&dir).ok();
     }
 
