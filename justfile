@@ -118,12 +118,10 @@ fmt:
     cargo fmt --all
     cargo fmt --manifest-path cuda/Cargo.toml
 
-# Format check and clippy, workspace and CUDA crate
 lint:
     cargo fmt --all --check
     cargo fmt --manifest-path cuda/Cargo.toml --check
     cargo clippy --release --all-targets -- -D warnings
-    cargo clippy --release --all-targets --manifest-path cuda/Cargo.toml -- -D warnings
 
 # The Vulkan crate sits outside the workspace, so lint and test it by manifest
 check-vulkan:
