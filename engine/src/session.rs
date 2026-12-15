@@ -1,15 +1,3 @@
-//! Multi-turn generation session with BPE-safe incremental prompt encoding.
-//!
-//! Wraps [`Generator`] so a multi-turn conversation (interactive chat, server,
-//! or library caller) reuses the model's KV cache across turns without
-//! re-encoding previously generated text. On a follow-up turn whose rendered
-//! prompt starts with `last_prompt + last_gen_text`, only the new suffix is
-//! encoded and appended to the cached context; if a full re-encode disagrees
-//! with the cached token prefix (for example, a BPE merge crossing the
-//! boundary between generated text and template markup), the session falls
-//! back to the full tokenization. The generator then keeps the cache up to the
-//! first token that differs, when the model can rewind, and prefills the rest.
-
 use std::sync::atomic::AtomicBool;
 
 use mantle_decoding::sampler::Sampler;
@@ -36,16 +24,12 @@ pub struct TurnResult {
 /// Reusable multi-turn generation session over a [`Model`] and codec.
 pub struct Session<M, C> {
     generator: Generator<M, C>,
-    last_prompt: String,
-    last_gen_text: String,
 }
 
 impl<M: Model, C: Encoder + Decoder> Session<M, C> {
     pub fn new(model: M, sampler: Sampler, codec: C, stop_tokens: Vec<i32>) -> Self {
         Self {
             generator: Generator::new(model, sampler, codec, stop_tokens),
-            last_prompt: String::new(),
-            last_gen_text: String::new(),
         }
     }
 
@@ -74,51 +58,13 @@ impl<M: Model, C: Encoder + Decoder> Session<M, C> {
     /// Clear model KV state and tracked conversation prefix.
     pub fn reset(&mut self) {
         self.generator.reset();
-        self.last_prompt.clear();
-        self.last_gen_text.clear();
     }
 
-    /// Prefill `tokens` (reusing any matching KV prefix via `rewind`) and
-    /// return the final position's raw logits plus the count of newly prefilled
-    /// tokens. Clears tracked text prefix so subsequent text turns re-encode
-    /// safely against the updated token context.
     pub fn prefill_logits(&mut self, tokens: &[i32]) -> Result<(Vec<f32>, usize), String> {
-        self.last_prompt.clear();
-        self.last_gen_text.clear();
         self.generator.prefill_logits(tokens)
     }
 
-    /// Encode `prompt`, reusing cached context tokens when `prompt` extends
-    /// `last_prompt + last_gen_text` without altering the token prefix.
     pub fn encode_prompt(&self, prompt: &str) -> Result<Vec<i32>, String> {
-        let cached = self.generator.context();
-        let mut incremental = None;
-        if !self.last_prompt.is_empty()
-            && let Some(after_prompt) = prompt.strip_prefix(self.last_prompt.as_str())
-            && let Some(new_content) = after_prompt.strip_prefix(self.last_gen_text.as_str())
-        {
-            if new_content.is_empty() {
-                incremental = Some(cached.to_vec());
-            } else if let Ok(new_ids) = self.generator.decoder().encode(new_content) {
-                let mut combined = Vec::with_capacity(cached.len() + new_ids.len());
-                combined.extend_from_slice(cached);
-                combined.extend_from_slice(&new_ids);
-                incremental = Some(combined);
-            }
-        }
-
-        if let Some(ids) = incremental
-            && ids.len() >= cached.len()
-        {
-            if let Ok(full_ids) = self.generator.decoder().encode(prompt)
-                && full_ids.len() >= cached.len()
-                && !full_ids.starts_with(cached)
-            {
-                return Ok(full_ids);
-            }
-            return Ok(ids);
-        }
-
         self.generator.decoder().encode(prompt)
     }
 
@@ -131,7 +77,7 @@ impl<M: Model, C: Encoder + Decoder> Session<M, C> {
         stream: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnResult, String> {
         let ids = self.encode_prompt(prompt)?;
-        self.run_encoded(prompt, &ids, None, steps, cancel, stream)
+        self.run_encoded(&ids, None, steps, cancel, stream)
     }
 
     /// Run one text turn from tokens the caller already encoded with
@@ -139,32 +85,31 @@ impl<M: Model, C: Encoder + Decoder> Session<M, C> {
     /// limit before any work starts.
     pub fn generate_tokens(
         &mut self,
-        prompt: &str,
+        _prompt: &str,
         tokens: &[i32],
         steps: i64,
         cancel: Option<&AtomicBool>,
         stream: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnResult, String> {
-        self.run_encoded(prompt, tokens, None, steps, cancel, stream)
+        self.run_encoded(tokens, None, steps, cancel, stream)
     }
 
     /// Run one turn with pre-expanded tokens and optional per-position media
     /// embedding overrides.
     pub fn generate_with_embeds(
         &mut self,
-        prompt: &str,
+        _prompt: &str,
         tokens: &[i32],
         embeds: &[Option<Vec<f32>>],
         steps: i64,
         cancel: Option<&AtomicBool>,
         stream: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnResult, String> {
-        self.run_encoded(prompt, tokens, Some(embeds), steps, cancel, stream)
+        self.run_encoded(tokens, Some(embeds), steps, cancel, stream)
     }
 
     fn run_encoded(
         &mut self,
-        prompt: &str,
         tokens: &[i32],
         embeds: Option<&[Option<Vec<f32>>]>,
         steps: i64,
@@ -182,12 +127,6 @@ impl<M: Model, C: Encoder + Decoder> Session<M, C> {
             self.generator
                 .run_cancellable(tokens, embeds, steps, cancel, Some(&mut capture))?
         };
-        if !stats.cancelled || stats.prompt_tokens > 0 || stats.tokens_generated > 0 {
-            self.last_prompt.clear();
-            self.last_prompt.push_str(prompt);
-            self.last_gen_text.clear();
-            self.last_gen_text.push_str(&generated_text);
-        }
         Ok(TurnResult {
             tokens: all_tokens,
             generated_text,
@@ -294,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_turn_reuses_kv_cache_and_encodes_only_new_suffix() {
+    fn multi_turn_reuses_kv_cache_and_prefills_only_new_suffix() {
         // Turn 1 prompt: "hi" (2 tokens) -> generates "a", then stop '!'
         // Turn 2 prompt: "hi" + "a" + "yo" -> only "yo" (2 tokens) should prefill.
         let outputs = vec![
@@ -321,6 +260,29 @@ mod tests {
         assert_eq!(t2.generated_text, "z");
         assert_eq!(t2.stats.prompt_tokens, 2);
         assert_eq!(session.model().resets, 0);
+    }
+
+    #[test]
+    fn continuation_does_not_add_an_extra_bos() {
+        struct WithBos;
+        impl Encoder for WithBos {
+            fn encode(&self, text: &str) -> Result<Vec<i32>, String> {
+                Ok(std::iter::once(1)
+                    .chain(text.bytes().map(i32::from))
+                    .collect())
+            }
+        }
+        impl Decoder for WithBos {
+            fn decode(&self, ids: &[i32]) -> Result<String, String> {
+                MockCodec { merge_ab: false }.decode(ids)
+            }
+        }
+        let mut session =
+            Session::new(ScriptedModel::new(vec![0, 0, 0]), greedy(), WithBos, vec![]);
+        session.generate("a", 0, None, None).unwrap();
+        let next = session.generate("ab", 0, None, None).unwrap();
+        assert_eq!(next.tokens, [1, 97, 98]);
+        assert_eq!(next.stats.prompt_tokens, 1);
     }
 
     #[test]

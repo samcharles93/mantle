@@ -1,14 +1,9 @@
 //! Token generation loop.
 //!
-//! Two details are deliberately preserved:
-//!
 //! - After the last committed token the loop still runs one forward pass and
 //!   one sample before the loop condition fails. That advances the model state
 //!   and consumes one RNG draw, so a following `run` continues from the same
 //!   place.
-//! - Streaming is emitted per token here rather than batched by count, decoded
-//!   length, and latency; concatenated output is identical, only chunk
-//!   boundaries differ.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -285,10 +280,80 @@ pub fn accept_block(
 /// Token decoding for stream output.
 pub trait Decoder {
     fn decode(&self, ids: &[i32]) -> Result<String, String>;
+    fn decode_token_bytes(&self, id: i32) -> Result<Vec<u8>, String> {
+        self.decode(&[id]).map(String::into_bytes)
+    }
     /// Vocabulary size when the tokenizer exposes one; used to size the
     /// stop-token bitmap when available.
     fn vocab_size(&self) -> Option<usize> {
         None
+    }
+}
+
+#[derive(Default)]
+pub struct TokenStream {
+    pending: Vec<u8>,
+}
+
+impl TokenStream {
+    pub fn push(
+        &mut self,
+        decoder: &impl Decoder,
+        id: i32,
+        emit: &mut dyn FnMut(&str),
+    ) -> Result<(), String> {
+        let bytes = decoder.decode_token_bytes(id)?;
+        let mut rest = if self.pending.is_empty() {
+            bytes.as_slice()
+        } else {
+            self.pending.extend_from_slice(&bytes);
+            self.pending.as_slice()
+        };
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(text) => {
+                    if !text.is_empty() {
+                        emit(text);
+                    }
+                    self.pending.clear();
+                    return Ok(());
+                }
+                Err(error) => {
+                    let (valid, tail) = rest.split_at(error.valid_up_to());
+                    if !valid.is_empty() {
+                        emit(std::str::from_utf8(valid).expect("validated UTF-8 prefix"));
+                    }
+                    if let Some(len) = error.error_len() {
+                        emit("\u{fffd}");
+                        rest = &tail[len..];
+                    } else {
+                        self.pending = tail.to_vec();
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn finish(&mut self, emit: &mut dyn FnMut(&str)) {
+        if !self.pending.is_empty() {
+            emit("\u{fffd}");
+            self.pending.clear();
+        }
+    }
+}
+
+struct OutputStream<'a> {
+    callback: Option<&'a mut dyn FnMut(&str)>,
+    text: TokenStream,
+}
+
+impl OutputStream<'_> {
+    fn emit(&mut self, decoder: &impl Decoder, tok: i32) -> Result<(), String> {
+        if let Some(callback) = self.callback.as_mut() {
+            self.text.push(decoder, tok, callback)?;
+        }
+        Ok(())
     }
 }
 
@@ -592,7 +657,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         embeds: Option<&[Option<Vec<f32>>]>,
         steps: i64,
         cancel: Option<&AtomicBool>,
-        mut stream: Option<&mut dyn FnMut(&str)>,
+        stream: Option<&mut dyn FnMut(&str)>,
     ) -> Result<(Vec<i32>, Stats), String> {
         if let Some(embeds) = embeds
             && embeds.len() != all_tokens.len()
@@ -624,6 +689,10 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         }
 
         let generation_started = std::time::Instant::now();
+        let mut stream = OutputStream {
+            callback: stream,
+            text: TokenStream::default(),
+        };
         if self.model.speculative_draft().is_some() {
             if let Some(next) =
                 self.run_speculative(logits, limit, cancel, &mut stream, &mut stats)?
@@ -643,6 +712,9 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             self.run_plain(logits, limit, cancel, &mut stream, &mut stats)?;
         }
 
+        if let Some(callback) = stream.callback {
+            stream.text.finish(callback);
+        }
         stats.generation_duration = generation_started.elapsed();
         Ok((self.context.clone(), stats))
     }
@@ -656,7 +728,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         mut logits: Vec<f32>,
         limit: usize,
         cancel: Option<&AtomicBool>,
-        stream: &mut Option<&mut dyn FnMut(&str)>,
+        stream: &mut OutputStream<'_>,
         stats: &mut Stats,
     ) -> Result<(), String> {
         let can_device_greedy = self.sampler.can_use_device_greedy();
@@ -673,7 +745,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             }
             self.context.push(next);
             stats.tokens_generated += 1;
-            Self::emit(stream, &self.decoder, next);
+            stream.emit(&self.decoder, next)?;
             if is_cancelled(cancel) {
                 stats.cancelled = true;
                 break;
@@ -703,7 +775,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         mut logits: Vec<f32>,
         limit: usize,
         cancel: Option<&AtomicBool>,
-        stream: &mut Option<&mut dyn FnMut(&str)>,
+        stream: &mut OutputStream<'_>,
         stats: &mut Stats,
     ) -> Result<(), String> {
         let can_device_greedy = self.sampler.can_use_device_greedy();
@@ -724,7 +796,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             }
             self.context.push(next);
             stats.tokens_generated += 1;
-            Self::emit(stream, &self.decoder, next);
+            stream.emit(&self.decoder, next)?;
             if is_cancelled(cancel) {
                 stats.cancelled = true;
                 break;
@@ -790,7 +862,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             for &tok in &draft[..kept] {
                 self.context.push(tok);
                 stats.tokens_generated += 1;
-                Self::emit(stream, &self.decoder, tok);
+                stream.emit(&self.decoder, tok)?;
             }
             if kept < accepted {
                 break;
@@ -815,7 +887,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         q: Vec<f32>,
         limit: usize,
         cancel: Option<&AtomicBool>,
-        stream: &mut Option<&mut dyn FnMut(&str)>,
+        stream: &mut OutputStream<'_>,
         stats: &mut Stats,
     ) -> Result<Option<Vec<f32>>, String> {
         let mut next_anchor = SpeculateNext::Logits(q);
@@ -837,7 +909,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             }
             self.context.push(anchor);
             stats.tokens_generated += 1;
-            Self::emit(stream, &self.decoder, anchor);
+            stream.emit(&self.decoder, anchor)?;
             if is_cancelled(cancel) {
                 stats.cancelled = true;
                 return Ok(None);
@@ -911,7 +983,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                 }
                 self.context.push(tok);
                 stats.tokens_generated += 1;
-                Self::emit(stream, &self.decoder, tok);
+                stream.emit(&self.decoder, tok)?;
                 if is_cancelled(cancel) {
                     stats.cancelled = true;
                     return Ok(None);
@@ -922,15 +994,6 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             }
         }
         Ok(None)
-    }
-
-    fn emit(stream: &mut Option<&mut dyn FnMut(&str)>, decoder: &D, tok: i32) {
-        if let Some(callback) = stream.as_mut()
-            && let Ok(text) = decoder.decode(&[tok])
-            && !text.is_empty()
-        {
-            (**callback)(&text);
-        }
     }
 }
 
@@ -1245,6 +1308,29 @@ mod tests {
             .run(&[0], 10, Some(&mut |s: &str| text.push_str(s)))
             .unwrap();
         assert_eq!(text, "<3><4>");
+    }
+
+    #[test]
+    fn streaming_preserves_split_characters_and_flushes_truncated_utf8_once() {
+        struct Bytes;
+        impl Decoder for Bytes {
+            fn decode(&self, _: &[i32]) -> Result<String, String> {
+                unreachable!()
+            }
+            fn decode_token_bytes(&self, id: i32) -> Result<Vec<u8>, String> {
+                match id {
+                    1 => Ok(b"hi\xe2".to_vec()),
+                    2 => Ok(vec![0x86]),
+                    3 => Ok(b"\x92!\xffx\xc3".to_vec()),
+                    _ => Err("unexpected token".into()),
+                }
+            }
+        }
+        let model = FakeModel::new(logits(&[1, 2, 3, 4]));
+        let mut g = Generator::new(model, greedy(), Bytes, vec![4]);
+        let mut text = String::new();
+        g.run(&[0], 8, Some(&mut |s| text.push_str(s))).unwrap();
+        assert_eq!(text, "hi\u{2192}!\u{fffd}x\u{fffd}");
     }
 
     #[test]
