@@ -1044,6 +1044,38 @@ pub fn inkling2_spec() -> ArchSpec {
     }
 }
 
+// ---- Nemotron-Labs-Sigma ----
+
+/// Nemotron-Labs-Sigma: a pre-norm decoder named `encoder.*`, plus a diffusion
+/// head. `ar_head.weight` (distill-spec only) is the autoregressive output
+/// projection; `diffusion_head.weight` is the fallback so the base and instruct
+/// containers load, and the diffusion path reads the head by name regardless.
+pub fn nemotron_labs_sigma_spec() -> ArchSpec {
+    ArchSpec {
+        name: "nemotron_labs_sigma".to_string(),
+        names: ArchNames {
+            embedding: "encoder.embed_tokens.weight".to_string(),
+            output_norm: "encoder.norm.weight".to_string(),
+            output_candidates: outputs(&["ar_head.weight", "diffusion_head.weight"]),
+            attn_norm: n("encoder.layers.%d.input_layernorm.weight"),
+            ffn_norm: n("encoder.layers.%d.post_attention_layernorm.weight"),
+            attn_norm_candidates: nl("encoder.layers.%d.input_layernorm.weight"),
+            ffn_norm_candidates: nl("encoder.layers.%d.post_attention_layernorm.weight"),
+            q_norm_candidates: empty_list(),
+            k_norm_candidates: empty_list(),
+            wq: n("encoder.layers.%d.self_attn.q_proj.weight"),
+            wk: n("encoder.layers.%d.self_attn.k_proj.weight"),
+            wv: n("encoder.layers.%d.self_attn.v_proj.weight"),
+            wo: n("encoder.layers.%d.self_attn.o_proj.weight"),
+            ffn_up: n("encoder.layers.%d.mlp.up_proj.weight"),
+            ffn_gate: n("encoder.layers.%d.mlp.gate_proj.weight"),
+            ffn_down: n("encoder.layers.%d.mlp.down_proj.weight"),
+            ..ArchNames::default()
+        },
+        ..ArchSpec::default()
+    }
+}
+
 // ---- Granite ----
 
 /// GraniteMoeHybrid: attention layers with a shared fused gate+up MLP.

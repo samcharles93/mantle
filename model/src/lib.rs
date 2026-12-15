@@ -32,7 +32,7 @@ pub use processor::{
     VideoProcessorConfig, load_processor_config_bytes,
 };
 pub use rope::{
-    RopeScaling, RopeTables, apply_rope_scaling, layer_rope_for_config,
-    layer_zero_tail_rope_for_config, precompute_rope_tables, rope_scaling_for_config,
-    rope_table_row, rotary_dim_for_config,
+    Llama4QueryScale, RopeScaling, RopeTables, apply_rope_scaling, layer_rope_for_config,
+    layer_zero_tail_rope_for_config, llama4_query_scale_for_config, precompute_rope_tables,
+    rope_scaling_for_config, rope_table_row, rotary_dim_for_config,
 };

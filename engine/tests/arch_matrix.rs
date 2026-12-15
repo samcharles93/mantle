@@ -24,8 +24,8 @@ use mantle_model::modelspec::{
     ArchSpec, BlockSource, afmoe_spec, falcon_h1_spec, gemma_spec, gemma3_conditional_spec,
     gemma3_spec, gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec, granite_spec, inkling2_spec,
     lfm2_moe_spec, lfm2_spec, lfm3_omni_spec, lfm3_spec, lfm3_vl_spec, llama_spec,
-    minicpm5_moe_spec, mistral_spec, mistral3_spec, qwen3_spec, qwen4_moe_spec, qwen4_mtp_spec,
-    qwen35_spec, smol_lm3_spec,
+    minicpm5_moe_spec, mistral_spec, mistral3_spec, nemotron_labs_sigma_spec, qwen3_spec,
+    qwen4_moe_spec, qwen4_mtp_spec, qwen35_spec, smol_lm3_spec,
 };
 use mcf::DType;
 
@@ -197,6 +197,12 @@ fn entries() -> Vec<Entry> {
             profile: Profile::FusedQGate,
             notes: "`fused_q_gate` + MoE",
         },
+        Entry {
+            spec_fn: "nemotron_labs_sigma_spec",
+            spec: nemotron_labs_sigma_spec,
+            profile: Profile::Dense,
+            notes: "Dense `encoder.*` backbone + diffusion head (block sampler in `diffusion`)",
+        },
     ]
 }
 
@@ -256,6 +262,7 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
         store_full_kv: false,
         rope_inv_freq: None,
         rope_attn_scale: 1.0,
+        llama4_query_scale: None,
         layer_scale: 1.0,
         layer_scalar: None,
         ffn_activation: String::new(),

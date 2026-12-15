@@ -28,3 +28,4 @@
 | `gemma4_spec` | [ ] | [ ] | [ ] | [x] | [ ] | [x] | [ ] | `per_layer_input` + `parallel_moe` |
 | `gemma3n_spec` | [ ] | [ ] | [ ] | [x] | [ ] | [x] | [ ] | `per_layer_input` + `round_activations_bf16` |
 | `afmoe_spec` | [x] | [x] | [x] | [x] | [ ] | [x] | [ ] | `fused_q_gate` + MoE |
+| `nemotron_labs_sigma_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Dense `encoder.*` backbone + diffusion head (block sampler in `diffusion`) |

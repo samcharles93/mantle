@@ -389,6 +389,44 @@ pub fn layer_zero_tail_rope_for_config(
     ))
 }
 
+/// llama 4's long-context query scale:
+/// `q *= 1 + beta * ln(1 + floor(pos / original_max))`.
+///
+/// The factor is exactly 1 while `pos < original_max`, so it only moves
+/// scores past the context the model was originally trained on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Llama4QueryScale {
+    pub beta: f64,
+    pub original_max: i64,
+}
+
+impl Llama4QueryScale {
+    /// The factor a query at `pos` is multiplied by, in the reference's f32.
+    pub fn at(&self, pos: usize) -> f32 {
+        let blocks = (pos as f64 / self.original_max as f64).floor();
+        (1.0 + self.beta * (1.0 + blocks).ln()) as f32
+    }
+}
+
+/// The `llama_4_scaling_beta` query scale of a layer's rope profile, when one
+/// is set. `original_max_position_embeddings` comes from the same profile, as
+/// the reference reads both from `rope_parameters`.
+pub fn llama4_query_scale_for_config(cfg: &HFConfig, layer_type: &str) -> Option<Llama4QueryScale> {
+    let params = rope_params_for_layer_type(cfg, layer_type)?;
+    if params.llama_4_scaling_beta == 0.0 {
+        return None;
+    }
+    let original_max = if params.original_max_position_embeddings > 0 {
+        params.original_max_position_embeddings
+    } else {
+        cfg.max_position_embeddings
+    };
+    (original_max > 0).then_some(Llama4QueryScale {
+        beta: params.llama_4_scaling_beta,
+        original_max,
+    })
+}
+
 fn rope_params_for_layer_type<'a>(cfg: &'a HFConfig, layer_type: &str) -> Option<&'a RopeParams> {
     if let Some(by_type) = &cfg.rope_parameters_by_type
         && !by_type.is_empty()

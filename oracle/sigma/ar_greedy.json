@@ -1,0 +1,25 @@
+{
+  "source": "HF f32 reference, modeling_nemotron_labs_sigma.py encoder + ar_head, argmax, 16 tokens",
+  "model": "Nemotron-Labs-Sigma-distill-spec-3B",
+  "nfe_per_block": 2,
+  "cases": [
+    {
+      "prompt": "The capital of France is",
+      "prompt_ids": [1, 1784, 8961, 1307, 5498, 1395],
+      "expected_ids": [6993, 1046, 1531, 8961, 1307, 10787, 1395, 10874, 1046, 1531, 8961, 1307, 16507, 1395, 15512, 1046],
+      "expected_text": " Paris. The capital of Germany is Berlin. The capital of Italy is Rome."
+    },
+    {
+      "prompt": "In one sentence, explain why the sky is blue:",
+      "prompt_ids": [1, 1785, 1925, 19286, 1044, 12163, 5782, 1278, 21283, 1395, 10991, 1058],
+      "expected_ids": [1531, 21283, 1395, 10991, 3147, 1307, 1278, 35805, 1307, 59093, 1536, 1278, 15248, 1681, 24233, 1044],
+      "expected_text": " The sky is blue because of the scattering of sunlight by the Earth's atmosphere,"
+    },
+    {
+      "prompt": "def fibonacci(n):",
+      "prompt_ids": [1, 3149, 9111, 87539, 4990, 4244],
+      "expected_ids": [1693, 1308, 9120, 1032, 1049, 1058, 1850, 1308, 2849, 1058, 1850, 9111, 87539, 4990, 1045, 1049],
+      "expected_text": " if n <= 1: return n else: return fibonacci(n-1"
+    }
+  ]
+}

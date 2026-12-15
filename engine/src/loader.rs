@@ -1482,9 +1482,25 @@ fn lm_head_multiplier(cfg: &HFConfig) -> f64 {
 /// other family is rejected rather than loaded with guessed names.
 fn ensure_supported_arch(spec: &ArchSpec) -> Result<(), LoadError> {
     match spec.name.as_str() {
-        "llama" | "qwen3" | "mistral" | "smollm3" | "lfm2" | "lfm2_moe" | "lfm3" | "lfm3_vl"
-        | "lfm3_omni" | "gemma3_text" | "gemma4" | "qwen3_5" | "granite" | "granitemoehybrid"
-        | "falcon_h1" | "inkling2_loop" | "minicpm5_moe" | "qwen4_moe" => Ok(()),
+        "llama"
+        | "qwen3"
+        | "mistral"
+        | "smollm3"
+        | "lfm2"
+        | "lfm2_moe"
+        | "lfm3"
+        | "lfm3_vl"
+        | "lfm3_omni"
+        | "gemma3_text"
+        | "gemma4"
+        | "qwen3_5"
+        | "granite"
+        | "granitemoehybrid"
+        | "falcon_h1"
+        | "inkling2_loop"
+        | "minicpm5_moe"
+        | "qwen4_moe"
+        | "nemotron_labs_sigma" => Ok(()),
         other => Err(LoadError::Unsupported(format!(
             "architecture {other} is outside the implemented text slice"
         ))),
@@ -1607,6 +1623,7 @@ pub struct LayerLoadConfig {
     store_full_kv: bool,
     rope_inv_freq: Option<Vec<f64>>,
     rope_attn_scale: f32,
+    llama4_query_scale: Option<mantle_model::Llama4QueryScale>,
 }
 
 impl LayerLoadConfig {
@@ -1663,6 +1680,7 @@ fn build_layer_load_configs(
             store_full_kv: false,
             rope_inv_freq: None,
             rope_attn_scale: 0.0,
+            llama4_query_scale: None,
         };
         if layer_types.len() == block_count
             && let Some(layer_type) = layer_types.get(index)
@@ -1693,6 +1711,7 @@ fn build_layer_load_configs(
         // 1/sqrt(head_dim) score scale and takes its rope from the per-type
         // profiles below.
         apply_gemma_attention_config(&mut lc, cfg, &spec.name, index)?;
+        lc.llama4_query_scale = mantle_model::llama4_query_scale_for_config(cfg, &lc.attn_type);
         if spec.zero_tail_partial_rope {
             let (inv_freq, attn_scale) =
                 layer_zero_tail_rope_for_config(cfg, &lc.attn_type, lc.head_dim as i64).map_err(
@@ -2758,6 +2777,7 @@ fn load_layer(
     layer.store_full_kv = lc.store_full_kv;
     layer.rope_inv_freq = lc.rope_inv_freq.clone();
     layer.rope_attn_scale = lc.rope_attn_scale;
+    layer.llama4_query_scale = lc.llama4_query_scale;
     layer.layer_scale = layer_scale;
     layer.layer_scalar = layer_scalar;
     layer.round_activations_bf16 = round_activations_bf16;
@@ -2821,6 +2841,7 @@ fn blank_layer(
         store_full_kv: false,
         rope_inv_freq: None,
         rope_attn_scale: 0.0,
+        llama4_query_scale: None,
         layer_scale: 1.0,
         layer_scalar: None,
         ffn_activation: cfg.hidden_activation.clone(),
@@ -5048,6 +5069,57 @@ mod tests {
         assert_eq!(
             error,
             "config: layer 0: softcapped SwiGLU needs finite non-zero caps, got 0 and 25"
+        );
+    }
+
+    /// `llama_4_scaling_beta` reaches every layer from the config's rope
+    /// profile, with `original_max_position_embeddings` beside it; a config
+    /// without the key leaves the scale unset.
+    #[test]
+    fn sigma_config_carries_the_llama4_query_scale_to_every_layer() {
+        let raw = br#"{
+            "model_type": "nemotron_labs_sigma",
+            "hidden_size": 64, "intermediate_size": 128, "num_hidden_layers": 2,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+            "max_position_embeddings": 4096, "vocab_size": 64,
+            "rope_parameters": {
+                "rope_type": "yarn", "factor": 16.0,
+                "original_max_position_embeddings": 16384,
+                "beta_fast": 32.0, "beta_slow": 1.0,
+                "mscale": 1.0, "mscale_all_dim": 1.0,
+                "llama_4_scaling_beta": 0.1
+            }
+        }"#;
+        let mut cfg = load_hf_config_bytes(raw).expect("config");
+        let spec = detect_arch(&mut cfg).expect("architecture");
+        assert_eq!(spec.name, "nemotron_labs_sigma");
+        let configs = resolve_layer_configs(&cfg, &spec).expect("layer configs");
+        assert_eq!(configs.len(), 2);
+        for config in &configs {
+            let scale = config.llama4_query_scale.expect("the beta applies");
+            assert_eq!(scale.beta, 0.1);
+            assert_eq!(scale.original_max, 16384);
+        }
+
+        let plain = br#"{
+            "model_type": "nemotron_labs_sigma",
+            "hidden_size": 64, "intermediate_size": 128, "num_hidden_layers": 2,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+            "max_position_embeddings": 4096, "vocab_size": 64,
+            "rope_parameters": {
+                "rope_type": "yarn", "factor": 16.0,
+                "original_max_position_embeddings": 16384,
+                "beta_fast": 32.0, "beta_slow": 1.0,
+                "mscale": 1.0, "mscale_all_dim": 1.0
+            }
+        }"#;
+        let mut cfg = load_hf_config_bytes(plain).expect("config");
+        let spec = detect_arch(&mut cfg).expect("architecture");
+        let configs = resolve_layer_configs(&cfg, &spec).expect("layer configs");
+        assert!(
+            configs
+                .iter()
+                .all(|config| config.llama4_query_scale.is_none())
         );
     }
 
