@@ -119,6 +119,8 @@ fmt:
     cargo fmt --all
     cargo fmt --manifest-path cuda/Cargo.toml
 
+# Format check on the workspace and the CUDA crate; clippy on the workspace
+# only, the CUDA crate's clippy is in the check-cuda device tier
 lint:
     cargo fmt --all --check
     cargo fmt --manifest-path cuda/Cargo.toml --check

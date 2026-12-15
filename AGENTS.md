@@ -114,7 +114,7 @@ One command, and it is what "done" means on merge:
 
 | command                  | covers                                                                                                                                                   | needs          |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
-| `just check`             | rustfmt (workspace + cuda crate), clippy `-D warnings` on both, the crate-layering check, the duplicate check, the TODO check, and the default test tier | nothing        |
+| `just check`             | rustfmt (workspace + cuda crate), clippy `-D warnings` on the workspace, the crate-layering check, the duplicate check, the TODO check, and the default test tier | nothing        |
 | `just check-cuda`        | the device tier: `cuda/` tests and clippy                                                                                                                | a GPU          |
 | `just test-full`         | the model-corpus tier (`mantle-engine` `--features full-parity`)                                                                                         | `/work/models` |
 | `just wt-check [crate…]` | fmt, clippy and tests for only the crates changed since `main`                                                                                           | nothing        |
