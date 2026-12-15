@@ -433,7 +433,13 @@ fn evaluate(env: &Environment<'_>, opts: &RenderOptions<'_>) -> Result<String, R
         .map_err(|err| RenderError::Template(err.to_string()))?;
     let mut context: BTreeMap<String, MjValue> = BTreeMap::new();
     context.insert("messages".to_string(), messages(opts.messages));
-    context.insert("tools".to_string(), tools(opts.tools));
+    // No tools leaves `tools` undefined, so each template's own
+    // `if not tools is defined` default applies: Granite sets `[]` and takes
+    // `| length`, Llama 3.2 sets `none` and emits its tool preamble only for a
+    // real list. An empty list here would switch that preamble on.
+    if !opts.tools.is_empty() {
+        context.insert("tools".to_string(), tools(opts.tools));
+    }
     context.insert("bos_token".to_string(), MjValue::from(opts.bos_token));
     context.insert("eos_token".to_string(), MjValue::from(opts.eos_token));
     context.insert("add_bos".to_string(), MjValue::from(opts.add_bos));
@@ -523,8 +529,6 @@ fn message_value(message: &Message) -> MjValue {
 }
 
 fn tools(tools: &[Value]) -> MjValue {
-    // An empty sequence, not `none`: templates check `is defined` and then
-    // take `| length`.
     MjValue::from_iter(tools.iter().map(from_value))
 }
 
@@ -1230,6 +1234,30 @@ mod tests {
         let out = render(&options).expect("render");
         assert!(out.contains("<|im_start|>user\nhello<|im_end|>"), "{out:?}");
         assert!(out.ends_with("<|im_start|>assistant\n"), "{out:?}");
+    }
+
+    /// Both tool guards seen in the corpus: Llama 3.2 defaults a missing
+    /// `tools` to `none` and gates its preamble on `is not none`; Granite
+    /// defaults it to `[]` and takes `| length`.
+    #[test]
+    fn templates_see_no_tools_as_undefined() {
+        let llama = "{%- if not tools is defined %}{%- set tools = none %}{%- endif %}\
+                     {%- if tools is not none %}PREAMBLE{%- endif %}";
+        let granite = "{%- if not tools is defined %}{%- set tools = [] %}{%- endif %}\
+                       {%- if tools is iterable and tools | length > 0 %}TOOLS{%- endif %}ok";
+        assert_eq!(render(&opts(llama)).expect("llama"), "");
+        assert_eq!(render(&opts(granite)).expect("granite"), "ok");
+
+        let listed = [Value::Object(BTreeMap::from([(
+            "type".to_string(),
+            Value::String("function".to_string()),
+        )]))];
+        let mut options = opts(llama);
+        options.tools = &listed;
+        assert_eq!(render(&options).expect("llama with tools"), "PREAMBLE");
+        let mut options = opts(granite);
+        options.tools = &listed;
+        assert_eq!(render(&options).expect("granite with tools"), "TOOLSok");
     }
 
     #[test]
