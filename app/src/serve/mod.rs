@@ -4,6 +4,7 @@ pub(crate) mod chat;
 pub(crate) mod decide;
 pub(crate) mod error;
 pub(crate) mod models;
+mod realtime;
 pub(crate) mod responses;
 pub(crate) mod slots;
 pub(crate) mod store;
@@ -147,6 +148,7 @@ pub(crate) fn router(state: ServeState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/models", get(models::list_models))
+        .route("/v1/realtime", get(realtime::upgrade))
         .route("/v1/responses", post(responses::create_response))
         .route(
             "/v1/responses/{id}",
@@ -1144,6 +1146,69 @@ mod tests {
 
             server.shutdown().await;
         });
+    }
+
+    #[test]
+    fn realtime_commits_pcm_streams_text_and_cancels_without_closing_the_socket() {
+        use tungstenite::{Message as Frame, WebSocket};
+        fn receive(ws: &mut WebSocket<TcpStream>, kind: &str) -> serde_json::Value {
+            let event: serde_json::Value =
+                serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(event["type"], kind, "{event}");
+            event
+        }
+        fn send(ws: &mut WebSocket<TcpStream>, event: serde_json::Value) {
+            ws.send(Frame::Text(event.to_string().into())).unwrap();
+        }
+        for cancel in [false, true] {
+            run_async(async {
+                let gate = cancel.then(|| Arc::new(Barrier::new(2)));
+                let loader = Arc::new(MockLoader {
+                    gate: gate.clone(),
+                    ..MockLoader::new()
+                });
+                let server = TestServer::start("realtime", loader.clone(), 4).await;
+                let addr = server.addr;
+                tokio::task::spawn_blocking(move || {
+                    let tcp = TcpStream::connect(addr).unwrap();
+                    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let (mut ws, _) = tungstenite::client(format!("ws://{addr}/v1/realtime?model=granite-4.2-3b.k4"), tcp).unwrap();
+                    let session = receive(&mut ws, "session.created");
+                    assert_eq!(session["session"]["input_audio_sample_rate"], 16000);
+                    send(&mut ws, json!({"type":"session.update","session":{"instructions":"Transcribe","modalities":["text"]}}));
+                    receive(&mut ws, "session.updated");
+                    send(&mut ws, json!({"type":"input_audio_buffer.commit"}));
+                    assert_eq!(receive(&mut ws, "error")["error"]["code"], "invalid_audio");
+                    send(&mut ws, json!({"type":"input_audio_buffer.append","audio":"AAA="}));
+                    ws.send(Frame::Binary(vec![0,64].into())).unwrap();
+                    send(&mut ws, json!({"type":"input_audio_buffer.commit"}));
+                    receive(&mut ws, "input_audio_buffer.committed");
+                    send(&mut ws, json!({"type":"response.create"}));
+                    let created = receive(&mut ws, "response.created");
+                    let delta = receive(&mut ws, "response.output_text.delta");
+                    assert_eq!(delta["delta"], "hello");
+                    assert_eq!(delta["response_id"], created["response"]["id"]);
+                    if let Some(gate) = gate {
+                        ws.send(Frame::Binary(vec![1,2].into())).unwrap();
+                        send(&mut ws, json!({"type":"response.cancel","response_id":delta["response_id"]}));
+                        gate.wait();
+                    }
+                    let done = receive(&mut ws, "response.done");
+                    assert_eq!(done["response"]["status"], if cancel {"cancelled"} else {"completed"});
+                    send(&mut ws, json!({"type":"input_audio_buffer.clear"}));
+                    receive(&mut ws, "input_audio_buffer.cleared");
+                    ws.close(None).unwrap();
+                }).await.unwrap();
+                server.shutdown().await;
+                assert_eq!(loader.saw_cancel.load(Ordering::Relaxed), cancel);
+                let jobs = loader.recorded_jobs.lock().unwrap();
+                assert_eq!(jobs.len(), 1);
+                assert_eq!(jobs[0].messages[0].text(), Some("Transcribe"));
+                let (samples, rate) =
+                    mantle_engine::audio::decode_wav(&jobs[0].media.audio[0]).unwrap();
+                assert_eq!((samples, rate), (vec![0.0, 0.5], 16000));
+            });
+        }
     }
 
     #[test]

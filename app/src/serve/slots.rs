@@ -1323,7 +1323,10 @@ impl SlotPool {
         }
     }
 
-    fn resolve_main_target(&self, requested: Option<&str>) -> Result<ResolvedModel, ApiError> {
+    pub(super) fn resolve_main_target(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<ResolvedModel, ApiError> {
         match requested {
             Some(name) => self.catalog.resolve(name),
             None => {
