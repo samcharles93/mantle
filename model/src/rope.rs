@@ -65,7 +65,6 @@ pub fn rotary_dim_for_config(cfg: &HFConfig) -> i64 {
 /// Fails on a declared scaling this runtime does not implement, so a model
 /// trained for long context never loads with unscaled frequencies.
 pub fn rope_scaling_for_config(cfg: &HFConfig) -> Result<Option<RopeScaling>, ModelError> {
-    reject_llama4_scaling_beta(cfg)?;
     if let Some(scaling) = &cfg.rope_scaling {
         let resolved = rope_scaling_from_values(
             cfg.max_position_embeddings,
@@ -105,27 +104,6 @@ pub fn rope_scaling_for_config(cfg: &HFConfig) -> Result<Option<RopeScaling>, Mo
         params.mscale_all_dim,
         params.truncate,
     )
-}
-
-/// Rejects a non-zero `llama_4_scaling_beta` in any RoPE profile.
-///
-/// The beta multiplies queries by `1 + beta * ln(1 + floor(pos / original_max))`.
-/// No attention path applies that position-dependent query scale, so a model
-/// that sets it would score keys wrongly past `original_max_position_embeddings`.
-fn reject_llama4_scaling_beta(cfg: &HFConfig) -> Result<(), ModelError> {
-    let legacy = cfg.rope_scaling.iter().map(|s| s.llama_4_scaling_beta);
-    let flat = cfg.rope_parameters.iter().map(|p| p.llama_4_scaling_beta);
-    let by_type = cfg
-        .rope_parameters_by_type
-        .iter()
-        .flat_map(|m| m.values().map(|p| p.llama_4_scaling_beta));
-    match legacy.chain(flat).chain(by_type).find(|beta| *beta != 0.0) {
-        Some(beta) => Err(ModelError::UnsupportedRopeField {
-            field: "llama_4_scaling_beta",
-            value: beta.to_string(),
-        }),
-        None => Ok(()),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

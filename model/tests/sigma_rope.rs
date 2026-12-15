@@ -240,7 +240,9 @@ fn check_inv_freq(json: &str, expected: &[f64; 64], factor: f64) {
     assert_eq!(outputs[0], "ar_head.weight");
     assert_eq!(outputs[1], "diffusion_head.weight");
 
-    let scaling = rope_scaling_for_config(&cfg).expect("yarn scaling");
+    let scaling = rope_scaling_for_config(&cfg)
+        .expect("supported type")
+        .expect("yarn scaling");
     assert!(
         (scaling.factor - factor).abs() < 1e-12,
         "{}",

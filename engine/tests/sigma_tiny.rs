@@ -244,7 +244,9 @@ fn the_container_carries_the_config_and_the_rope_overrides() {
     );
     assert_eq!(opened.config.head_dim, 16);
     // The YaRN factor is the context ratio (64/8 = 8), never the nominal 4.
-    let scaling = mantle_model::rope_scaling_for_config(&opened.config).expect("yarn scaling");
+    let scaling = mantle_model::rope_scaling_for_config(&opened.config)
+        .expect("supported type")
+        .expect("yarn scaling");
     let ratio = fixture.config.max_position_embeddings as f64
         / fixture.config.original_max_position_embeddings as f64;
     assert!(
