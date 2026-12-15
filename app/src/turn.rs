@@ -18,7 +18,7 @@ use mantle_engine::generate::{Model as GenModel, Stats};
 use mantle_engine::inkling::InklingMtpModel;
 use mantle_engine::loader::LoadOptions;
 use mantle_engine::lookup::PromptLookup;
-use mantle_engine::multimodal::{MediaInput, expand_prompt};
+use mantle_engine::multimodal::{ExpandedPrompt, MediaInput, expand_prompt};
 use mantle_engine::runner::Runner;
 use mantle_engine::runtime::Instance;
 use mantle_engine::session::{Session, TurnResult};
@@ -45,6 +45,17 @@ pub(crate) trait Backend: GenModel {
     /// The CPU instance whose encoders expand media, if this driver has one.
     fn media_instance(&self) -> Option<&Instance> {
         None
+    }
+    fn expand_media(
+        &self,
+        media: &MediaInput,
+        tokens: &[i32],
+        encode: &mut dyn FnMut(&str) -> Result<Vec<i32>, String>,
+    ) -> Result<ExpandedPrompt, String> {
+        let instance = self
+            .media_instance()
+            .ok_or("this backend cannot take images, video or audio")?;
+        expand_prompt(instance, media, tokens, encode).map_err(|e| e.to_string())
     }
     /// The underlying driver when this backend supports continuous batching.
     fn batch_driver_mut(&mut self) -> Option<BatchDriver<'_>> {
@@ -90,6 +101,15 @@ impl Backend for InklingMtpModel {
 impl Backend for mantle_cuda::DeviceModel {
     fn context_limit(&self) -> usize {
         mantle_cuda::DeviceModel::max_context(self)
+    }
+
+    fn expand_media(
+        &self,
+        media: &MediaInput,
+        tokens: &[i32],
+        _encode: &mut dyn FnMut(&str) -> Result<Vec<i32>, String>,
+    ) -> Result<ExpandedPrompt, String> {
+        self.expand_audio_prompt(media, tokens)
     }
 
     fn batch_driver_mut(&mut self) -> Option<BatchDriver<'_>> {
@@ -264,11 +284,6 @@ impl<M: Backend> Turns for Live<M> {
         }
         // Media rows replace placeholder tokens, so the whole prompt is
         // expanded and prefilled again each turn.
-        let instance = self
-            .session
-            .model()
-            .media_instance()
-            .ok_or("this backend cannot take images, video or audio")?;
         let encode = |text: &str| {
             self.tokenizer
                 .encode(text)
@@ -277,8 +292,10 @@ impl<M: Backend> Turns for Live<M> {
         };
         let ids = encode(prompt)?;
         let mut encode_text = encode;
-        let expanded =
-            expand_prompt(instance, media, &ids, &mut encode_text).map_err(|e| e.to_string())?;
+        let expanded = self
+            .session
+            .model()
+            .expand_media(media, &ids, &mut encode_text)?;
         input(&expanded.tokens);
         let prompt_len = expanded.tokens.len();
         let (steps, capped) = cap_steps(steps, prompt_len, limit)?;

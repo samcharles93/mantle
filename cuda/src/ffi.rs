@@ -1998,6 +1998,25 @@ unsafe extern "C" {
         merge: i32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn mantleCudaAudioStride2(
+        input: *const f32,
+        weight: *const f32,
+        bias: *const f32,
+        out: *mut f32,
+        height: i32,
+        width: i32,
+        channels: i32,
+        first: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaAudioFlatten(
+        input: *const f32,
+        out: *mut f32,
+        height: i32,
+        width: i32,
+        channels: i32,
+        stream: CudaStream,
+    ) -> i32;
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaLayerNormRowsF32(
         out: *mut f32,

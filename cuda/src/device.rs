@@ -75,6 +75,7 @@
 //! text decoder lies inside this subset still load for text-only decoding.
 
 mod attention;
+mod audio;
 mod budget;
 mod cost;
 mod decode;
@@ -550,6 +551,7 @@ pub struct DeviceModel {
     graphs: GraphCache,
     blas: Blas,
     cuda: Cuda,
+    audio: Option<Box<audio::DeviceAudio>>,
     layers: Vec<DeviceLayer>,
     /// `None` for short-conv layers and shared-KV consumer layers.
     kv: Vec<Option<DeviceKv>>,

@@ -40,7 +40,7 @@ use crate::runtime::{ConvKernel, LoadedVec, Weight};
 
 /// `nn.LayerNorm`'s default epsilon, which the audio projector uses. It is not
 /// the `projector_layer_norm_eps` the Omni config also carries.
-const PROJECTOR_LAYER_NORM_EPS: f32 = 1e-5;
+pub const PROJECTOR_LAYER_NORM_EPS: f32 = 1e-5;
 
 /// Why an audio encode stopped.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -303,66 +303,66 @@ fn silu_in_place(x: &mut [f32]) {
 ///
 /// `[out_channels][in_channels / groups][3][3]` has no matrix view, so the taps
 /// are copied rather than borrowed.
-struct ConvTaps {
-    weight: Vec<f32>,
-    bias: Vec<f32>,
+pub struct ConvTaps {
+    pub weight: Vec<f32>,
+    pub bias: Vec<f32>,
 }
 
 /// The stride-8 downsample: three stride-2 3x3 convolutions interleaved with
 /// 1x1 projections over the (mel bin, frame) plane, then a 1x1 projection of
 /// the flattened plane onto the tower hidden size. Mel bins and frames both
 /// halve, so 8 mel bins and 8 frames become one tower token.
-struct Downsampler {
-    conv_in: ConvTaps,
-    conv_mid: ConvTaps,
-    conv_end: ConvTaps,
-    lin_mid: Weight,
-    lin_mid_bias: LoadedVec,
-    lin_end: Weight,
-    lin_end_bias: LoadedVec,
-    lin_out: Weight,
-    lin_out_bias: LoadedVec,
+pub struct Downsampler {
+    pub conv_in: ConvTaps,
+    pub conv_mid: ConvTaps,
+    pub conv_end: ConvTaps,
+    pub lin_mid: Weight,
+    pub lin_mid_bias: LoadedVec,
+    pub lin_end: Weight,
+    pub lin_end_bias: LoadedVec,
+    pub lin_out: Weight,
+    pub lin_out_bias: LoadedVec,
 }
 
 /// One short-conv block: the depthwise causal convolution over the gated
 /// `in_proj` chunks.
-struct ShortConvBlock {
-    in_proj: Weight,
-    out_proj: Weight,
-    kernel: ConvKernel,
+pub struct ShortConvBlock {
+    pub in_proj: Weight,
+    pub out_proj: Weight,
+    pub kernel: ConvKernel,
 }
 
 /// One attention block's projections and their per-head-dim norms.
-struct AttentionBlock {
-    q: Weight,
-    k: Weight,
-    v: Weight,
-    o: Weight,
-    q_norm: LoadedVec,
-    k_norm: LoadedVec,
+pub struct AttentionBlock {
+    pub q: Weight,
+    pub k: Weight,
+    pub v: Weight,
+    pub o: Weight,
+    pub q_norm: LoadedVec,
+    pub k_norm: LoadedVec,
 }
 
 /// One tower layer: a pre-norm operator (attention or short conv) plus a
 /// pre-norm SwiGLU feed-forward.
-struct TowerLayer {
-    operator_norm: LoadedVec,
-    ffn_norm: LoadedVec,
-    attention: Option<AttentionBlock>,
-    short_conv: Option<ShortConvBlock>,
-    w1: Weight,
-    w2: Weight,
-    w3: Weight,
+pub struct TowerLayer {
+    pub operator_norm: LoadedVec,
+    pub ffn_norm: LoadedVec,
+    pub attention: Option<AttentionBlock>,
+    pub short_conv: Option<ShortConvBlock>,
+    pub w1: Weight,
+    pub w2: Weight,
+    pub w3: Weight,
 }
 
 /// The audio projector: LayerNorm, a linear onto the projector width, exact
 /// GELU, and a linear onto the decoder hidden size.
-struct Projector {
-    norm_w: LoadedVec,
-    norm_b: LoadedVec,
-    linear1: Weight,
-    linear1_bias: LoadedVec,
-    linear2: Weight,
-    linear2_bias: LoadedVec,
+pub struct Projector {
+    pub norm_w: LoadedVec,
+    pub norm_b: LoadedVec,
+    pub linear1: Weight,
+    pub linear1_bias: LoadedVec,
+    pub linear2: Weight,
+    pub linear2_bias: LoadedVec,
 }
 
 /// The audio tower: downsampler, layer stack and projector.
@@ -643,6 +643,26 @@ pub fn load_audio_tower(
 impl AudioTower {
     pub fn config(&self) -> &AudioConfig {
         &self.cfg
+    }
+
+    pub fn downsampler(&self) -> &Downsampler {
+        &self.downsampler
+    }
+
+    pub fn layers(&self) -> &[TowerLayer] {
+        &self.layers
+    }
+
+    pub fn projector(&self) -> &Projector {
+        &self.projector
+    }
+
+    pub fn embedding_norm(&self) -> &[f32] {
+        &self.embedding_norm.values
+    }
+
+    pub fn inv_freq(&self) -> &[f64] {
+        &self.inv_freq
     }
 
     /// Runs the tower over one log-mel matrix per clip and returns, per clip,

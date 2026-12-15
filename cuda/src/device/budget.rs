@@ -134,6 +134,9 @@ pub(super) fn planned_weight_bytes_inner(
     let mut seen: HashMap<(usize, usize, u8), usize> = HashMap::new();
     let mut total = 0usize;
     account_weight(&instance.output, &mut seen, &mut total)?;
+    if let Some(tower) = &instance.audio {
+        audio::account(tower, &mut seen, &mut total)?;
+    }
     if resident_embedding {
         account_weight(&instance.embeddings, &mut seen, &mut total)?;
     }

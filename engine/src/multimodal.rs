@@ -17,7 +17,7 @@ use mantle_ops::vision::{process_images, process_video_frames};
 use crate::forward::{ForwardError, MatvecScratch, linear};
 use crate::loader::LoadError;
 use crate::runtime::{Instance, Tower, Weight};
-use crate::vision::VisionConfig;
+use crate::vision::{VisionConfig, VisionTower};
 
 /// The media a request carries, in the order the caller read it.
 #[derive(Clone, Debug, Default)]
@@ -103,14 +103,44 @@ pub fn expand_prompt(
     if !media.audio.is_empty() {
         instance.require_tower(Tower::Audio)?;
     }
-    let vision_config = instance.vision.as_ref().map(|tower| tower.config());
-    let audio_config = instance.audio.as_ref().map(|tower| tower.config());
+    expand_with_towers(
+        instance.vision.as_ref(),
+        instance.audio.as_ref().map(|tower| tower.config()),
+        media,
+        tokens,
+        encode_text,
+        |mels| {
+            instance
+                .audio
+                .as_ref()
+                .expect("configured audio tower")
+                .encode(mels)
+                .map_err(|err| err.to_string())
+        },
+    )
+}
+
+pub fn expand_with_towers(
+    vision: Option<&VisionTower>,
+    audio_config: Option<&crate::audio::AudioConfig>,
+    media: &MediaInput,
+    tokens: &[i32],
+    encode_text: &mut dyn FnMut(&str) -> Result<Vec<i32>, String>,
+    encode_audio: impl FnOnce(&[Vec<Vec<f64>>]) -> Result<Vec<Vec<Vec<f32>>>, String>,
+) -> Result<ExpandedPrompt, MultimodalError> {
+    let vision_config = vision.map(|tower| tower.config());
+    if vision.is_none() && (!media.images.is_empty() || !media.videos.is_empty()) {
+        return Err(media_error("media", "no vision tower"));
+    }
+    if audio_config.is_none() && !media.audio.is_empty() {
+        return Err(media_error("media", "no audio tower"));
+    }
 
     // Vision payload: every image, then every video, as one patch payload whose
     // grids are in the same order.
     let mut grids: Vec<[usize; 3]> = Vec::new();
     let mut vision_rows: Vec<Vec<Vec<f32>>> = Vec::new();
-    if let (Some(tower), Some(config)) = (instance.vision.as_ref(), vision_config) {
+    if let (Some(tower), Some(config)) = (vision, vision_config) {
         if config.image_token_id <= 0 {
             return Err(media_error(
                 "vision tower",
@@ -156,7 +186,7 @@ pub fn expand_prompt(
 
     // Audio payload: each clip's WAV, through the front end and then the tower.
     let mut audio_rows: Vec<Vec<Vec<f32>>> = Vec::new();
-    if let (Some(tower), Some(config)) = (instance.audio.as_ref(), audio_config) {
+    if let Some(config) = audio_config {
         if config.audio_token_id <= 0 {
             return Err(media_error(
                 "audio tower",
@@ -186,9 +216,7 @@ pub fn expand_prompt(
             mels.push(mel);
         }
         if !mels.is_empty() {
-            audio_rows = tower
-                .encode(&mels)
-                .map_err(|error| media_error("audio tower", error.to_string()))?;
+            audio_rows = encode_audio(&mels).map_err(|error| media_error("audio tower", error))?;
             if audio_rows.len() != media.audio.len() {
                 return Err(media_error(
                     "audio tower",

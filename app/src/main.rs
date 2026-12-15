@@ -1027,13 +1027,12 @@ pub(crate) fn render_conversation_with_tools(
     Ok(rendered)
 }
 
-/// Returns why this run cannot use CUDA. The media encoders are CPU-only.
 fn cpu_only(cli: &RunArgs) -> Option<&'static str> {
     if cli.draft_model.is_some() {
         return Some("--draft-model runs on the CPU backend only");
     }
-    if !cli.image.is_empty() || !cli.video.is_empty() || !cli.audio.is_empty() {
-        return Some("media prompts run on the CPU backend only");
+    if !cli.image.is_empty() || !cli.video.is_empty() {
+        return Some("image and video prompts run on the CPU backend only");
     }
     None
 }
@@ -1982,7 +1981,9 @@ mod tests {
     }
 
     #[test]
-    fn media_refuses_an_explicit_cuda_backend() {
+    fn only_visual_media_requires_the_cpu_backend() {
+        let audio = run_args(&["--backend", "cuda", "--audio", "a.wav"]);
+        assert_eq!(cpu_only(&audio), None);
         let args = run_args(&["--backend", "cuda", "--image", "a.png"]);
         let container = dummy_container();
         let error = load_engine(
@@ -1995,7 +1996,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("media prompts run on the CPU backend only"),
+                .contains("image and video prompts run on the CPU backend only"),
             "{error}"
         );
     }

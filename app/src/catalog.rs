@@ -138,7 +138,10 @@ pub fn describe_open(path: &Path, file: &File, hf_bytes: &[u8]) -> (ModelInfo, H
     let raw: serde_json::Value = serde_json::from_slice(hf_bytes).unwrap_or_default();
     info.arch = crate::text::sanitize_terminal(&hf.model_type, false).into_owned();
     info.vision = raw.get("vision_config").is_some_and(|v| !v.is_null());
-    info.audio = raw.get("audio_config").is_some_and(|v| !v.is_null())
+    info.audio = raw
+        .get("audio_encoder_config")
+        .is_some_and(|v| !v.is_null())
+        || raw.get("audio_config").is_some_and(|v| !v.is_null())
         || file.section(SectionType::AUDIO_TOKENIZER).is_some();
     info.max_context = u64::try_from(hf.max_position).unwrap_or(0);
     let head_dim = match hf.head_dim {

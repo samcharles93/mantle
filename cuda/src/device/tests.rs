@@ -1695,7 +1695,7 @@ fn prefill_splices_rows_across_chunks_and_on_single_token_fallback() {
     instance.embeddings = seeded_f32_weight("embed", vocab, width, 17, 0.5);
     instance.output = seeded_f32_weight("output", vocab, width, 31, 0.25);
     let mut row = Vec::new();
-    host_embedding_row(&instance.embeddings, 3, &mut row).unwrap();
+    super::host_embedding_row(&instance.embeddings, 3, &mut row).unwrap();
     let mut model = DeviceModel::from_instance(cuda, instance, &DeviceOptions::default()).unwrap();
     assert!(model.prefill_embeds(&[1], &[]).is_err());
     assert!(

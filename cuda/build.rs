@@ -37,6 +37,7 @@ const KERNELS: &[&str] = &[
     "native_experts",
     "attn_prefill",
     "vision",
+    "audio",
     "block_residual",
     "decode_fused",
     "streams",
