@@ -1098,10 +1098,10 @@ fn resolve_path(workdir: &Path, raw: Option<&str>) -> PathBuf {
     if cleaned.is_empty() {
         return workdir.to_path_buf();
     }
-    if let Some(rest) = cleaned.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
+    if let Ok(rest) = Path::new(cleaned).strip_prefix("~")
+        && let Some(home) = crate::home_dir()
     {
-        return PathBuf::from(home).join(rest);
+        return home.join(rest);
     }
     let p = Path::new(cleaned);
     if p.is_absolute() {

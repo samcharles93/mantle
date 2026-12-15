@@ -26,20 +26,7 @@ impl std::fmt::Display for Usage {
 
 impl std::error::Error for Usage {}
 
-pub(crate) fn home_dir() -> Option<PathBuf> {
-    home_from(std::env::var_os)
-}
-
-fn home_from(get: impl Fn(&'static str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
-    let vars: &[_] = if cfg!(windows) {
-        &["HOME", "USERPROFILE"]
-    } else {
-        &["HOME"]
-    };
-    vars.iter()
-        .find_map(|name| get(name).filter(|value| !value.is_empty()))
-        .map(PathBuf::from)
-}
+pub(crate) use mantle_app::home_dir;
 
 /// The models directory from a flag, else the environment, else the config
 /// file's `models_dir`.
@@ -550,20 +537,6 @@ mod tests {
         );
         assert_eq!(second.1.len(), 1);
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn home_precedes_the_windows_profile_even_when_both_are_set() {
-        assert_eq!(
-            home_from(|name| Some(name.into())),
-            Some(PathBuf::from("HOME"))
-        );
-        let fallback = home_from(|name| Some(if name == "HOME" { "" } else { name }.into()));
-        assert_eq!(
-            fallback,
-            cfg!(windows).then(|| PathBuf::from("USERPROFILE"))
-        );
-        assert_eq!(home_from(|_| None), None);
     }
 
     #[test]

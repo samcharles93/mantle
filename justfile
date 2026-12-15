@@ -1,6 +1,7 @@
 set dotenv-load
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
+python := if os() == "windows" { "python" } else { "python3" }
 mcf_dir := env("MCF_DIR", "/work/models/mcf")
 bin := "target/release/mantle"
 # The CUDA build lands on its own path: `build` writes `bin` without the feature,
@@ -130,7 +131,7 @@ check-vulkan:
 
 # Crate dependency direction, from `cargo metadata`
 check-layering:
-    python3 scripts/check_layering.py
+    {{ python }} scripts/check_layering.py
 
 # Duplicated function bodies across the Rust and CUDA sources (the `dupl` gate).
 # The self-test runs first: it plants a copy and a short function and checks the
@@ -139,20 +140,20 @@ check-layering:
 #
 # Duplicate scan, with its self-test first
 check-dupes:
-    python3 scripts/dupcheck.py --self-test
-    python3 scripts/dupcheck.py
+    {{ python }} scripts/dupcheck.py --self-test
+    {{ python }} scripts/dupcheck.py
 
 # TODO/FIXME/HACK markers in source, allowlist in scripts/todo-allow.txt
 check-todos:
-    python3 scripts/check_todos.py
+    {{ python }} scripts/check_todos.py
 
 # Architecture capability matrix completeness check
 check-arch:
-    python3 scripts/check_arch_matrix.py
+    {{ python }} scripts/check_arch_matrix.py
 
 # Model cards (docs/models.html) data shape and spec names
 check-cards:
-    python3 scripts/model_cards.py check
+    {{ python }} scripts/model_cards.py check
 
 # The default gate: format, lint, architecture, duplication, placeholders, tests.
 # Run this before every commit; it is what CI runs.
