@@ -74,3 +74,42 @@ The depth-zero loss repeated in every pair and matches the longer profiled atten
 The retained tests cover f16 and q8 split decode for GQA groups 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 33 and 128, non-dividing head counts, dimensions 64 and 128, additional 256 and 512 shapes, windows, ring wrap, softcap and multiple chunks. The split-versus-unsplit comparison covers 324 f16 and 208 q8 cases. The largest f16 residual was `1.79e-7` with a `3.77e-2` wrong-position distance; the largest q8 residual was `1.64e-7` with a `1.88e-2` wrong-position distance.
 
 Compute Sanitizer found 28 invalid global reads in the existing relative-bias path when a warp's last head group was partial. Inactive head slots could read beyond the relative-state allocation. Guarding those slots removed the errors: the scoped memcheck rerun reported zero. This fix doesn't change the decode split or KV layout.
+
+## Cooperative pipelined decode and vectorized reduction
+
+Profiling the `v1.2.2` (`917b9e1`) wide-warp kernel on the same RTX 3050 Laptop (sm_86) with Nsight Compute at depth 16,384 exposed three bottlenecks holding Granite 4.2 3B to 134.6 GB/s (70.2% of the 192 GB/s DRAM roof) and causing the depth-0 regression:
+
+- **Occupancy and grid starvation.** `attention_decode_split_kernel<8, 1, 5>` used 204 registers per thread, capping residency at 2 blocks (8 warps) per SM (16.7% theoretical occupancy, 2.0 active warps per scheduler, 62.1% no-eligible cycles). Launching 16 chunks × 8 head warps = 128 total warps left 16 SMs with only one resident wave.
+- **Unpipelined loop and monolithic code size.** Runtime branches for `kq8`/`vq8`, ring wrap, `selected_pos`, `rel_states`, and `softcap` (with `tanhf` inlined 20 times) inflated `<8, 1, 5>` to 10,400 SASS instructions (~166 KB, exceeding L0/L1 instruction caches), stalled between K/V loads and compute, and rescaled `acc *= alpha` on every iteration even when the running max did not change.
+- **Serial chunk reduction.** `attention_decode_reduce_kernel` walked `0..n_chunks` serially per head dimension with scalar loads and two `__expf` calls per chunk, taking 8.13 µs per layer (24.2 GB/s, 91.9% no-eligible cycles).
+
+The updated kernels in `cuda/kernels/softmax.cu` address all three generically across f16/q8 KV caches, head dimensions 64–1024, and all GQA group sizes:
+
+- **Cooperative multi-warp blocks.** Each 4-warp (128-thread) block owns one `(chunk, head_group)` pair (`grid = (n_chunks, head_groups)` = 128 blocks / 512 warps at long context, 8 blocks at depth 0), interleaving positions across `4 * SLOTS` so warps stream consecutive KV rows and merge once in bank-conflict-free shared memory when `span > SLOTS`.
+- **Specialized software-pipelined fast paths.** `DECODE_MODE_F16_FAST` and `DECODE_MODE_Q8_FAST` separate linear plain scans from the general path (`ring`, `selected_pos`, `rel_states`, `softcap`, mixed K/V). The full-warp main loop pre-scales Q into base-2 log space (`scale * k_field * log2(e)`) with `ex2.approx.ftz.f32`, skips `acc *= alpha` whenever `dot <= m[g]`, uses constant `0xFFFFFFFFu` shuffle masks, pointer-steps K/V, overlaps `V_curr` loads with K dots and `K_next` loads with V FMAs, and keeps up to 3–4 heads of Q in registers with overflow heads in bank-conflict-free shared memory (`Q_REG_HEADS`). All 18 F16 fast shapes (including `<8, 1, 5, 0>` at 128 regs) compile with 0 bytes of register spill; `<8, 1, 5, 0>` runs at 4 blocks/SM (32.7% achieved / 33.3% theoretical occupancy, two exact waves).
+- **Two-phase vectorized `attention_decode_reduce_kernel`.** Computes global `m_max`, chunk weights, and `inv_l` in parallel across 128 threads, then reduces `part_acc` in 2D across `(chunks, head_dim / 4)` using `float4` loads and fused Q8 output quantization.
+
+Under Nsight Compute at depth 16,384 on `granite-4.2-3b.nq4-32.mcf` (f16 KV):
+
+- `attention_decode_split_kernel<8, 1, 5, 0>`: **254.53 µs → 199.46 µs**, **134.59 GB/s → 172.19 GB/s** (**70.2% → 89.85% DRAM**), 11.07M → 8.89M executed instructions, 0 bytes local/shared spill.
+- `attention_decode_reduce_kernel`: **8.13 µs → 4.61 µs** (24.2 → 48.3 GB/s, **1.76× faster**).
+
+Three-round interleaved unprofiled A/B on RTX 3050 Laptop (`v1.2.2` `917b9e1` vs cooperative pipelined, `-n 64 --temp 0 -c 16512`, median tok/s with 3-run range in parentheses):
+
+| Model / KV | Depth | `v1.2.2` | Cooperative | vs `v1.2.2` | `llama-bench` | vs `llama-bench` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Granite 4.2 3B (f16) | 0 | 77.65 (77.55–77.96) | 80.70 (80.68–80.95) | +3.9% | 69.77 (69.75–69.95) | +15.7% |
+| Granite 4.2 3B (f16) | 2,048 | 69.45 (69.03–69.63) | 72.06 (72.02–72.22) | +3.8% | 65.37 (65.21–65.45) | +10.2% |
+| Granite 4.2 3B (f16) | 8,192 | 52.97 (52.48–54.79) | 58.67 (56.48–59.35) | +10.8% | 53.88 (53.11–54.17) | +8.9% |
+| Granite 4.2 3B (f16) | 16,384 | 36.96 (36.20–40.74) | 44.29 (43.70–47.17) | +19.8% | 42.86 (42.85–45.21) | +3.3% |
+| Granite 4.2 3B (q8) | 16,384 | 38.74 (37.20–38.84) | 44.95 (44.65–45.37) | +16.0% | — | — |
+| Qwen3-0.6B (f16) | 0 | 325.80 (321.20–327.18) | 334.54 (328.82–337.66) | +2.7% | — | — |
+| Qwen3-0.6B (f16) | 16,384 | 64.78 (58.65–64.89) | 69.62 (68.63–69.99) | +7.5% | — | — |
+| LFM3-1.7B (f16) | 0 | 156.73 (155.45–156.78) | 158.44 (154.11–158.61) | +1.1% | — | — |
+| LFM3-1.7B (f16) | 8,192 | 132.19 (130.85–133.21) | 138.23 (137.37–139.77) | +4.6% | — | — |
+
+Correctness on the final tree:
+
+- `cuda/tests/decode_split.rs` (6/6), `cuda/tests/long_context_numerics.rs` (8/8, including bit-identical wrapped vs unwrapped ring scans via unified base-2 log scaling), and `cuda/src/attn.rs` / `elementwise.rs` unit tests (2/2) all pass.
+- Single-layer Granite 16,384 split-vs-unsplit residual (`hd=64, n_head=40, kv_heads=8, pos=16,384, n_chunks=16`): `1.14e-7` (wrong-position distance `1.01e-4`).
+- `compute-sanitizer --tool memcheck` (all 324 f16 split cases + sinks, relative bias, epilogue, dev-meta) and `--tool synccheck`: 0 errors.
