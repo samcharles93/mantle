@@ -22,5 +22,6 @@
   {"spec":"gemma3_conditional_spec","arch":"gemma3_text","cpu_prefill":true,"cpu_cb":true,"cpu_lookup":true,"cuda_prefill":true,"cuda_cb":true,"cuda_graphs":true,"mtp":false,"notes":"`gemma3` text backbone + vision"},
   {"spec":"gemma4_spec","arch":"gemma4","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":true,"cuda_cb":false,"cuda_graphs":true,"mtp":false,"notes":"`per_layer_input` + `parallel_moe`"},
   {"spec":"gemma3n_spec","arch":"gemma3n_text","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":true,"cuda_cb":false,"cuda_graphs":true,"mtp":false,"notes":"`per_layer_input` + `round_activations_bf16`"},
-  {"spec":"afmoe_spec","arch":"afmoe","cpu_prefill":true,"cpu_cb":true,"cpu_lookup":true,"cuda_prefill":true,"cuda_cb":false,"cuda_graphs":true,"mtp":false,"notes":"`fused_q_gate` + MoE"}
+  {"spec":"afmoe_spec","arch":"afmoe","cpu_prefill":true,"cpu_cb":true,"cpu_lookup":true,"cuda_prefill":true,"cuda_cb":false,"cuda_graphs":true,"mtp":false,"notes":"`fused_q_gate` + MoE"},
+  {"spec":"nemotron_labs_sigma_spec","arch":"nemotron_labs_sigma","cpu_prefill":true,"cpu_cb":true,"cpu_lookup":true,"cuda_prefill":true,"cuda_cb":true,"cuda_graphs":true,"mtp":false,"notes":"Dense `encoder.*` backbone + diffusion head (block sampler in `diffusion`)"}
 ]

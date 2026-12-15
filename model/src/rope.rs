@@ -65,7 +65,6 @@ pub fn rotary_dim_for_config(cfg: &HFConfig) -> i64 {
 /// Fails on a declared scaling this runtime does not implement, so a model
 /// trained for long context never loads with unscaled frequencies.
 pub fn rope_scaling_for_config(cfg: &HFConfig) -> Result<Option<RopeScaling>, ModelError> {
-    reject_llama4_scaling_beta(cfg)?;
     if let Some(scaling) = &cfg.rope_scaling {
         let resolved = rope_scaling_from_values(
             cfg.max_position_embeddings,
@@ -105,27 +104,6 @@ pub fn rope_scaling_for_config(cfg: &HFConfig) -> Result<Option<RopeScaling>, Mo
         params.mscale_all_dim,
         params.truncate,
     )
-}
-
-/// Rejects a non-zero `llama_4_scaling_beta` in any RoPE profile.
-///
-/// The beta multiplies queries by `1 + beta * ln(1 + floor(pos / original_max))`.
-/// No attention path applies that position-dependent query scale, so a model
-/// that sets it would score keys wrongly past `original_max_position_embeddings`.
-fn reject_llama4_scaling_beta(cfg: &HFConfig) -> Result<(), ModelError> {
-    let legacy = cfg.rope_scaling.iter().map(|s| s.llama_4_scaling_beta);
-    let flat = cfg.rope_parameters.iter().map(|p| p.llama_4_scaling_beta);
-    let by_type = cfg
-        .rope_parameters_by_type
-        .iter()
-        .flat_map(|m| m.values().map(|p| p.llama_4_scaling_beta));
-    match legacy.chain(flat).chain(by_type).find(|beta| *beta != 0.0) {
-        Some(beta) => Err(ModelError::UnsupportedRopeField {
-            field: "llama_4_scaling_beta",
-            value: beta.to_string(),
-        }),
-        None => Ok(()),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -387,6 +365,52 @@ pub fn layer_zero_tail_rope_for_config(
         make_proportional_inv_freq(base, head_dim, partial_rotary_factor(cfg, params)),
         1.0,
     ))
+}
+
+/// llama 4's long-context query scale:
+/// `q *= 1 + beta * ln(1 + floor(pos / original_max))`.
+///
+/// The factor is exactly 1 while `pos < original_max`, so it only moves
+/// scores past the context the model was originally trained on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Llama4QueryScale {
+    pub beta: f64,
+    pub original_max: i64,
+}
+
+impl Llama4QueryScale {
+    /// The factor a query at `pos` is multiplied by, in the reference's f32.
+    pub fn at(&self, pos: usize) -> f32 {
+        let blocks = (pos as f64 / self.original_max as f64).floor();
+        (1.0 + self.beta * (1.0 + blocks).ln()) as f32
+    }
+}
+
+/// The `llama_4_scaling_beta` query scale of a layer's rope profile, when one
+/// is set. `original_max_position_embeddings` comes from the same profile, as
+/// the reference reads both from `rope_parameters`; the legacy `rope_scaling`
+/// object is read too, so a config that carries the beta only there is scaled
+/// rather than silently left alone.
+pub fn llama4_query_scale_for_config(cfg: &HFConfig, layer_type: &str) -> Option<Llama4QueryScale> {
+    let from_params = rope_params_for_layer_type(cfg, layer_type).and_then(|params| {
+        (params.llama_4_scaling_beta != 0.0).then_some((
+            params.llama_4_scaling_beta,
+            params.original_max_position_embeddings,
+        ))
+    });
+    let from_scaling = cfg.rope_scaling.as_ref().and_then(|scaling| {
+        (scaling.llama_4_scaling_beta != 0.0).then_some((
+            scaling.llama_4_scaling_beta,
+            scaling.original_max_position_embeddings,
+        ))
+    });
+    let (beta, original_max) = from_params.or(from_scaling)?;
+    let original_max = if original_max > 0 {
+        original_max
+    } else {
+        cfg.max_position_embeddings
+    };
+    (original_max > 0).then_some(Llama4QueryScale { beta, original_max })
 }
 
 fn rope_params_for_layer_type<'a>(cfg: &'a HFConfig, layer_type: &str) -> Option<&'a RopeParams> {

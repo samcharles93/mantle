@@ -804,16 +804,17 @@ Decision:
    rescales from the live sequence length and `longrope` needs per-dimension
    factor lists; the load-time tables express neither.
 3. `proportional` divides by `factor`, as HF does.
-4. A non-zero `llama_4_scaling_beta` fails the load. It scales queries by
-   `1 + beta * ln(1 + floor(pos / original_max_position_embeddings))` and no
-   attention path applies a position-dependent query scale.
+4. A non-zero `llama_4_scaling_beta` is applied as a per-position query
+   scale, `1 + beta * ln(1 + floor(pos / original_max_position_embeddings))`,
+   read from the layer's profile or the legacy `rope_scaling` object. The CUDA
+   layer upload refuses the scale past `original_max_position_embeddings`
+   because the device kernels do not apply it.
 5. A `default` (or untyped) profile carrying a `factor` rotates unscaled, as HF
    does: its default RoPE reads no `factor`, so the key only draws a warning.
 
 Consequences: Gemma 3 4B and larger (linear factor 8) now rotate sliding layers
 at their own base. Loom-Swift-Mini-3's global layers move from base 10000 to
-1e6. Configs with an unimplemented scaling type, and Ministral 3 and
-Nemotron-Labs-Sigma (`llama_4_scaling_beta` 0.1), refuse to load until the
+1e6. Configs with an unimplemented scaling type refuse to load until the
 mechanism exists. A `default` profile that carried a `factor` now rotates
 unscaled instead of linearly. Gemma 3 270M and every other local model keep
 bit-identical frequencies.

@@ -3,8 +3,8 @@ use std::f64::consts::PI;
 
 use mantle_model::{
     HFConfig, ModelError, RopeParams, RopeScaling, RopeScalingConfig, apply_rope_scaling,
-    layer_rope_for_config, layer_zero_tail_rope_for_config, load_hf_config_bytes,
-    rope_scaling_for_config, rotary_dim_for_config,
+    layer_rope_for_config, layer_zero_tail_rope_for_config, llama4_query_scale_for_config,
+    load_hf_config_bytes, rope_scaling_for_config, rotary_dim_for_config,
 };
 
 #[test]
@@ -315,7 +315,7 @@ fn proportional_rope_divides_by_factor() {
 }
 
 #[test]
-fn llama4_scaling_beta_is_rejected_unless_zero() {
+fn llama4_scaling_beta_is_read_from_both_profiles() {
     let with_beta = |beta: f64| {
         format!(
             r#"{{"model_type": "mistral3", "text_config": {{"rope_parameters": {{
@@ -324,14 +324,28 @@ fn llama4_scaling_beta_is_rejected_unless_zero() {
         )
     };
     let cfg = load_hf_config_bytes(with_beta(0.1).as_bytes()).expect("load");
-    let err = rope_scaling_for_config(&cfg).expect_err("beta 0.1 must fail");
-    assert!(err.to_string().contains("llama_4_scaling_beta"), "{err}");
+    let scale = llama4_query_scale_for_config(&cfg, "full_attention").expect("beta is set");
+    assert_eq!(scale.beta, 0.1);
+    assert_eq!(scale.original_max, 16384);
+    assert_eq!(scale.at(16383), 1.0);
+    assert_eq!(scale.at(16384), (1.0 + 0.1 * 2.0f64.ln()) as f32);
+    assert_eq!(
+        rope_scaling_for_config(&cfg)
+            .expect("supported type")
+            .expect("yarn")
+            .type_field,
+        "yarn"
+    );
 
     let cfg = load_hf_config_bytes(with_beta(0.0).as_bytes()).expect("load");
+    assert!(llama4_query_scale_for_config(&cfg, "full_attention").is_none());
     let scaling = rope_scaling_for_config(&cfg).expect("beta 0 loads");
     assert_eq!(scaling.expect("yarn").type_field, "yarn");
 
-    let legacy = br#"{"model_type": "llama", "rope_scaling": {"rope_type": "yarn", "factor": 4.0, "llama_4_scaling_beta": 0.1}}"#;
+    let legacy = br#"{"model_type": "llama", "rope_scaling": {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 16384, "llama_4_scaling_beta": 0.1}}"#;
     let cfg = load_hf_config_bytes(legacy).expect("load");
-    assert!(rope_scaling_for_config(&cfg).is_err());
+    let scale = llama4_query_scale_for_config(&cfg, "full_attention").expect("legacy beta");
+    assert_eq!(scale.beta, 0.1);
+    assert_eq!(scale.original_max, 16384);
+    assert_eq!(scale.at(16384), (1.0 + 0.1 * 2.0f64.ln()) as f32);
 }

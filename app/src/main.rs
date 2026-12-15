@@ -44,6 +44,7 @@ mod prompt;
 mod quantize;
 mod serve;
 mod show;
+mod sigma;
 mod staged;
 mod style;
 mod text;
@@ -195,6 +196,7 @@ enum Commands {
 }
 
 const SAMPLING: &str = "Sampling";
+const DIFFUSION: &str = "Diffusion";
 const REASONING: &str = "Reasoning";
 const TOOLS: &str = "Tools";
 const MEDIA: &str = "Media";
@@ -232,7 +234,7 @@ struct RunArgs {
     continue_chat: bool,
 
     /// Maximum tokens to generate; -1 means until the model stops or the
-    /// context is full
+    /// context is full, and 128 on a diffusion checkpoint
     #[arg(short = 'n', long = "steps", default_value_t = -1, allow_negative_numbers = true)]
     steps: i64,
 
@@ -266,6 +268,49 @@ struct RunArgs {
     /// repeated
     #[arg(long, help_heading = SAMPLING)]
     seed: Option<i64>,
+
+    /// Decoder: `auto` runs the checkpoint's own sampler on a diffusion model
+    /// and the token loop otherwise; `ar` forces the token loop through
+    /// `ar_head`, `diffusion` the block sampler, `spec` self-speculation
+    #[arg(long = "mode", default_value = "auto", value_name = "MODE", help_heading = DIFFUSION)]
+    mode: String,
+
+    /// Denoising steps per block (NFE per block is steps + 1, doubled with CFG);
+    /// in `spec` mode the denoiser calls per round
+    #[arg(long = "denoise-steps", value_name = "N", help_heading = DIFFUSION)]
+    denoise_steps: Option<usize>,
+
+    /// Tokens decoded per block; in `spec` mode the draft width
+    #[arg(long = "block-length", value_name = "N", help_heading = DIFFUSION)]
+    block_length: Option<usize>,
+
+    /// Diffusion transition: `ddpm`, `ddim` or `fresh_x0`
+    #[arg(long = "sampler", value_name = "SAMPLER", help_heading = DIFFUSION)]
+    sampler: Option<String>,
+
+    /// Gamma grid: `log_snr` or `edm_sigma`
+    #[arg(long = "time-schedule", value_name = "GRID", help_heading = DIFFUSION)]
+    time_schedule: Option<String>,
+
+    /// Classifier-free guidance weight; 1 disables the second pass
+    #[arg(long = "cfg", value_name = "W", help_heading = DIFFUSION)]
+    cfg: Option<f64>,
+
+    /// Score temperature: divides epsilon; 1 is off
+    #[arg(long = "score-temp", value_name = "T", help_heading = DIFFUSION)]
+    score_temp: Option<f64>,
+
+    /// Final readout of a diffusion block: `argmax` or `softmax`
+    #[arg(long = "last-step", value_name = "READOUT", help_heading = DIFFUSION)]
+    last_step: Option<String>,
+
+    /// Gamma endpoints: `checkpoint` (the stored values) or `legacy` (-3, 6)
+    #[arg(long = "gamma-bounds", value_name = "BOUNDS", help_heading = DIFFUSION)]
+    gamma_bounds: Option<String>,
+
+    /// Stop once the decoded text contains this string; repeatable
+    #[arg(long = "stop-string", value_name = "TEXT", help_heading = DIFFUSION)]
+    stop_string: Vec<String>,
 
     /// Turn thinking off, if the model can
     #[arg(long = "no-thinking", alias = "no-reasoning", help_heading = REASONING)]

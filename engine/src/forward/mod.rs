@@ -2756,6 +2756,14 @@ fn attention(
                 }
             }
         }
+        // llama 4's long-context query scale, after RoPE at this position's
+        // own angle, matching the reference. Identity below original_max.
+        if let Some(query_scale) = layer.llama4_query_scale {
+            let factor = query_scale.at(pos);
+            for value in &mut q[..q_dim] {
+                *value *= factor;
+            }
+        }
 
         drop(qk_timer);
         if !params.fused

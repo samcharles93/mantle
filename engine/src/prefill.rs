@@ -536,6 +536,9 @@ fn batch_deltanet_ineligible(
 
 /// `batchIneligibleReason`: the first failed gate condition, or `None` when the
 /// whole prompt can run batched. Pure: it never touches state.
+/// `min_rows` is the smallest batch worth running: a prompt wants 2 (one row is
+/// the per-token path), while [`encode_clean`] legitimately encodes a single row
+/// such as a speculative bonus token.
 pub(crate) fn ineligible_reason(
     instance: &Instance,
     tokens: &[i32],
@@ -543,6 +546,7 @@ pub(crate) fn ineligible_reason(
     max_context: usize,
     scores_len: usize,
     max_batch: usize,
+    min_rows: usize,
 ) -> Option<String> {
     let cfg = &instance.config;
     let hidden = cfg.embedding_length;
@@ -554,8 +558,10 @@ pub(crate) fn ineligible_reason(
     if instance.per_layer_inputs.is_some() {
         return Some("per-layer input model runs the exact token-by-token path".into());
     }
-    if n < 2 {
-        return Some(format!("prompt has {n} token(s); a batch needs at least 2"));
+    if n < min_rows {
+        return Some(format!(
+            "a batch of {n} row(s) is below the {min_rows}-row minimum"
+        ));
     }
     if hidden == 0 || cfg.vocab_size == 0 {
         return Some("config is missing embedding length or vocab size".into());
@@ -634,6 +640,53 @@ enum Emit {
     All,
 }
 
+/// The input rows of one batched pass: token ids to embed, or continuous
+/// `[rows, hidden]` activations. A diffusion block is the second form: the
+/// denoiser builds its rows from a projection of the noise state, not from the
+/// embedding table.
+#[derive(Clone, Copy)]
+pub(crate) enum Input<'a> {
+    Tokens {
+        tokens: &'a [i32],
+        embeds: Option<&'a [Option<Vec<f32>>]>,
+    },
+    /// Continuous rows, `[rows, hidden]`, `hidden` being the model width.
+    Rows { data: &'a [f32], hidden: usize },
+}
+
+impl Input<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Tokens { tokens, .. } => tokens.len(),
+            Self::Rows { data, hidden } => data.len() / (*hidden).max(1),
+        }
+    }
+
+    /// The `[offset, offset+count)` rows of this input.
+    fn slice(&self, offset: usize, count: usize) -> Self {
+        match self {
+            Self::Tokens { tokens, embeds } => Self::Tokens {
+                tokens: &tokens[offset..offset + count],
+                embeds: embeds.map(|embeds| &embeds[offset..offset + count]),
+            },
+            Self::Rows { data, hidden } => Self::Rows {
+                data: &data[offset * hidden..(offset + count) * hidden],
+                hidden: *hidden,
+            },
+        }
+    }
+
+    /// Token ids for the rows, or an empty slice for continuous rows. Only a
+    /// token input can reach a token-dependent block (`block_rows` refuses
+    /// n-gram streams before it runs).
+    fn tokens(&self) -> &[i32] {
+        match self {
+            Self::Tokens { tokens, .. } => tokens,
+            Self::Rows { .. } => &[],
+        }
+    }
+}
+
 /// What one chunk produced.
 struct ChunkResult {
     /// Selected rows' logits, in row order.
@@ -674,6 +727,7 @@ pub(crate) fn prefill(
             model.max_context(),
             model.scratch.scores.len(),
             model.max_batch,
+            2,
         )
     };
 
@@ -729,11 +783,12 @@ pub(crate) fn prefill(
             batch,
             config,
             hidden_taps,
-            tokens,
+            Input::Tokens { tokens, embeds },
             start_pos,
+            0,
             Emit::Last,
             false,
-            embeds,
+            false,
         )
     };
 
@@ -766,6 +821,7 @@ pub fn can_batch(model: &Model, n: usize) -> bool {
         model.max_context(),
         model.scratch.scores.len(),
         model.max_batch,
+        2,
     )
     .is_none()
 }
@@ -804,11 +860,15 @@ pub(crate) fn forward_tokens(
                 batch,
                 config,
                 hidden_taps,
-                tokens,
+                Input::Tokens {
+                    tokens,
+                    embeds: None,
+                },
                 start_pos,
+                0,
                 Emit::All,
                 false,
-                None,
+                false,
             )
         }?;
         model.pos += tokens.len();
@@ -895,6 +955,7 @@ pub(crate) fn decode_batch(
         max_ctx,
         model.scratch.scores.len(),
         model.max_batch,
+        2,
     ) {
         return Err(ForwardError::Unsupported {
             tensor: "decode_batch".to_string(),
@@ -919,10 +980,12 @@ pub(crate) fn decode_batch(
             batch,
             config,
             hidden_taps,
-            tokens,
+            Input::Tokens {
+                tokens,
+                embeds: None,
+            },
             target.reborrow(),
             Emit::All,
-            None,
             None,
         )?
     };
@@ -961,6 +1024,7 @@ pub(crate) fn block_non_causal(
         model.max_context(),
         model.scratch.scores.len(),
         model.max_batch,
+        2,
     ) {
         return Err(ForwardError::Unsupported {
             tensor: "non-causal block".to_string(),
@@ -1016,11 +1080,15 @@ pub(crate) fn block_non_causal(
             batch,
             config,
             hidden_taps,
-            tokens,
+            Input::Tokens {
+                tokens,
+                embeds: None,
+            },
             start_pos,
+            0,
             Emit::All,
             true,
-            None,
+            true,
         )?
     };
     let hidden = result
@@ -1039,6 +1107,226 @@ pub(crate) fn block_non_causal(
     Ok(rows)
 }
 
+/// A bidirectional span of continuous rows that also reads the committed prefix.
+///
+/// The whole span is stored before any row attends, so every row attends to the
+/// cached prefix and to every row of the span. `Pos` is left unchanged, so the
+/// next commit pass writes over the span's slots: the cache behaves as
+/// read-only for the caller even though the K/V rows land in it. Returns each
+/// row's final residual, `[rows, hidden]`, before the output norm.
+///
+/// Architecture-neutral by construction: the caller supplies rows and gets rows,
+/// so a diffusion block, a bidirectional text encoder over token embeddings and
+/// a prefix-free encoder pass are the same op with different inputs. Two things
+/// a full encoder would still need, neither of them part of this op:
+///
+/// - spans longer than one batched chunk. Mutual visibility needs every K/V row
+///   written before any row attends, so `rows` is capped at [`Model::max_batch`]
+///   here. A longer span wants a two-pass variant: one projection-only pass that
+///   stores every K/V, then the existing tiled attention over the full span;
+/// - a non-causal short convolution. [`non_causal_ineligible`] refuses recurrent
+///   layers rather than running a causal filter over a bidirectional span.
+pub fn block_bidirectional(model: &mut Model, rows: &[f32]) -> Result<Vec<f32>, ForwardError> {
+    block_rows(model, rows, false)
+}
+
+/// The same bidirectional span with no prefix: the row group sees only itself.
+///
+/// A reference that has no cache at all (the unconditional guidance branch, an
+/// encoder over a fresh sequence) wants exactly this. Mantle has one cache per
+/// layer and it holds the committed prefix, so this swaps in empty caches for the
+/// call and restores them afterwards. The rows keep their absolute positions for
+/// RoPE and the llama 4 query scale, because that scale is position-dependent and
+/// does not cancel the way relative RoPE angles do; the fresh caches simply
+/// address the span from slot 0.
+pub fn block_without_prefix(model: &mut Model, rows: &[f32]) -> Result<Vec<f32>, ForwardError> {
+    block_rows(model, rows, true)
+}
+
+/// Causal encode of `tokens` at their own positions: K/V written, `Pos`
+/// advanced, hidden rows returned, no logits. The diffusion commit pass and the
+/// speculative verify pass both need this shape, and so does any caller that
+/// wants hidden states without a vocabulary projection.
+pub(crate) fn encode_clean(model: &mut Model, tokens: &[i32]) -> Result<Vec<f32>, ForwardError> {
+    if tokens.is_empty() {
+        return Err(shape_error("encode", "no tokens to encode"));
+    }
+    if tokens.len() > model.max_context().saturating_sub(model.pos) {
+        return Err(ForwardError::ContextExceeded {
+            pos: model.pos,
+            max: model.max_context(),
+        });
+    }
+    if let Some(reason) = ineligible_reason(
+        &model.instance,
+        tokens,
+        model.pos,
+        model.max_context(),
+        model.scratch.scores.len(),
+        model.max_batch,
+        1,
+    ) {
+        return Err(ForwardError::Unsupported {
+            tensor: "clean encode".to_string(),
+            message: reason,
+        });
+    }
+    let start_pos = model.pos;
+    preflight_caches(&mut model.instance, start_pos, tokens.len());
+    let mut local;
+    let result = {
+        let Model {
+            instance,
+            scratch,
+            batch,
+            config,
+            hidden_taps,
+            ..
+        } = model;
+        let batch = match batch.as_mut() {
+            Some(batch) => batch,
+            None => {
+                local = BatchScratch::new(instance, tokens.len()).ok_or_else(|| {
+                    shape_error("clean encode", "cannot allocate a batch scratch")
+                })?;
+                &mut local
+            }
+        };
+        run_chunks(
+            instance,
+            scratch,
+            batch,
+            config,
+            hidden_taps,
+            Input::Tokens {
+                tokens,
+                embeds: None,
+            },
+            start_pos,
+            0,
+            Emit::None,
+            false,
+            true,
+        )
+    }?;
+    model.pos += tokens.len();
+    result
+        .hidden
+        .ok_or_else(|| shape_error("clean encode", "hidden rows were not captured"))
+}
+
+fn block_rows(
+    model: &mut Model,
+    rows: &[f32],
+    without_prefix: bool,
+) -> Result<Vec<f32>, ForwardError> {
+    let hidden = model.dims.hidden;
+    if hidden == 0 || !rows.len().is_multiple_of(hidden) {
+        return Err(shape_error(
+            "continuous block",
+            format!("{} values are not whole rows of {hidden}", rows.len()),
+        ));
+    }
+    let n = rows.len() / hidden;
+    if !(2..=model.max_batch).contains(&n) {
+        return Err(shape_error(
+            "continuous block",
+            format!("{n} rows outside [2,{}]", model.max_batch),
+        ));
+    }
+    if let Some(reason) = ineligible_reason(
+        &model.instance,
+        &vec![0i32; n],
+        model.pos,
+        model.max_context(),
+        model.scratch.scores.len(),
+        model.max_batch,
+        2,
+    ) {
+        return Err(ForwardError::Unsupported {
+            tensor: "continuous block".to_string(),
+            message: reason,
+        });
+    }
+    if let Some(reason) = non_causal_ineligible(&model.instance) {
+        return Err(ForwardError::Unsupported {
+            tensor: "continuous block".to_string(),
+            message: reason,
+        });
+    }
+
+    // Cache slots written by this pass, the model position of the first row,
+    // and the caches swapped in for a prefix-free span.
+    let (start_pos, position_offset, caches) = if without_prefix {
+        let mut saved = Vec::with_capacity(model.instance.layers.len());
+        for layer in &mut model.instance.layers {
+            let cache = &layer.attn_cache;
+            let fresh = AttnCache::new(cache.dtype(), cache.kv_stride(), n);
+            saved.push(std::mem::replace(&mut layer.attn_cache, fresh));
+        }
+        (0, model.pos, Some(saved))
+    } else {
+        // A block stores every row before any row attends, which is only valid
+        // while it does not wrap the ring cache.
+        for (index, layer) in model.instance.layers.iter().enumerate() {
+            let cache_len = layer.attn_cache.cache_len();
+            if cache_len > 0 && model.pos + n > cache_len {
+                return Err(shape_error(
+                    "continuous block",
+                    format!(
+                        "layer {index} cache of {cache_len} cannot hold positions up to {}",
+                        model.pos + n
+                    ),
+                ));
+            }
+        }
+        (model.pos, 0, None)
+    };
+
+    preflight_caches(&mut model.instance, start_pos, n);
+    let mut local;
+    let result = {
+        let Model {
+            instance,
+            scratch,
+            batch,
+            config,
+            hidden_taps,
+            ..
+        } = model;
+        let batch = match batch.as_mut() {
+            Some(batch) => batch,
+            None => {
+                local = BatchScratch::new(instance, n).ok_or_else(|| {
+                    shape_error("continuous block", "cannot allocate a batch scratch")
+                })?;
+                &mut local
+            }
+        };
+        run_chunks(
+            instance,
+            scratch,
+            batch,
+            config,
+            hidden_taps,
+            Input::Rows { data: rows, hidden },
+            start_pos,
+            position_offset,
+            Emit::None,
+            true,
+            true,
+        )
+    };
+    if let Some(saved) = caches {
+        for (layer, cache) in model.instance.layers.iter_mut().zip(saved) {
+            layer.attn_cache = cache;
+        }
+    }
+    result?
+        .hidden
+        .ok_or_else(|| shape_error("continuous block", "hidden rows were not captured"))
+}
+
 /// Why a non-causal block of `n` tokens cannot run. Used at draft load time.
 pub(crate) fn block_non_causal_ineligible(model: &Model, n: usize) -> Option<String> {
     if n < 2 || n > model.max_batch {
@@ -1055,6 +1343,7 @@ pub(crate) fn block_non_causal_ineligible(model: &Model, n: usize) -> Option<Str
         model.max_context(),
         model.scratch.scores.len(),
         model.max_batch,
+        2,
     ) {
         return Some(reason);
     }
@@ -1133,22 +1422,25 @@ fn run_chunks(
     batch: &mut BatchScratch,
     config: &ForwardConfig,
     taps: &mut HiddenTaps,
-    tokens: &[i32],
+    input: Input<'_>,
     start_pos: usize,
+    position_offset: usize,
     emit: Emit,
     non_causal: bool,
-    embeds: Option<&[Option<Vec<f32>>]>,
+    capture_hidden: bool,
 ) -> Result<ChunkResult, ForwardError> {
     let max_batch = batch.max_batch;
+    let total = input.len();
     let mut rows = Vec::new();
     let mut all_hidden = Vec::new();
     let mut captured = false;
     let mut start = 0usize;
-    while start < tokens.len() {
-        let end = (start + max_batch).min(tokens.len());
+    while start < total {
+        let end = (start + max_batch).min(total);
+        let count = end - start;
         let chunk_emit = match emit {
             Emit::All => Emit::All,
-            Emit::Last if end == tokens.len() => Emit::Last,
+            Emit::Last if end == total => Emit::Last,
             _ => Emit::None,
         };
         let mut hidden_rows = Vec::new();
@@ -1158,21 +1450,21 @@ fn run_chunks(
             batch,
             config,
             taps,
-            &tokens[start..end],
+            input.slice(start, count),
             BatchTarget::Prefill {
                 start_pos: start_pos + start,
+                position_offset,
                 non_causal,
             },
             chunk_emit,
-            if non_causal {
+            if capture_hidden {
                 Some(&mut hidden_rows)
             } else {
                 None
             },
-            embeds.map(|embeds| &embeds[start..end]),
         )?;
         rows.extend(result);
-        if non_causal {
+        if capture_hidden {
             all_hidden.extend_from_slice(&hidden_rows);
             captured = true;
         }
@@ -1195,7 +1487,12 @@ fn batch_head_rows(weight: &Weight, n: usize) -> bool {
 
 enum BatchTarget<'a, 'b> {
     Prefill {
+        /// Cache position of the first row.
         start_pos: usize,
+        /// Added to `start_pos` for the model position (RoPE and the llama 4
+        /// query scale): a prefix-free block stores at cache position 0 while
+        /// keeping the absolute positions it stands in for.
+        position_offset: usize,
         non_causal: bool,
     },
     Decode {
@@ -1208,9 +1505,11 @@ impl<'b> BatchTarget<'_, 'b> {
         match self {
             Self::Prefill {
                 start_pos,
+                position_offset,
                 non_causal,
             } => BatchTarget::Prefill {
                 start_pos: *start_pos,
+                position_offset: *position_offset,
                 non_causal: *non_causal,
             },
             Self::Decode { seqs } => BatchTarget::Decode { seqs },
@@ -1236,14 +1535,13 @@ fn chunk_forward(
     batch: &mut BatchScratch,
     config: &ForwardConfig,
     taps: &mut HiddenTaps,
-    tokens: &[i32],
+    input: Input<'_>,
     mut target: BatchTarget<'_, '_>,
     emit: Emit,
     hidden_out: Option<&mut Vec<f32>>,
-    embeds: Option<&[Option<Vec<f32>>]>,
 ) -> Result<Vec<Vec<f32>>, ForwardError> {
     let _non_causal = target.is_non_causal();
-    let n = tokens.len();
+    let n = input.len();
     let hidden = batch.hidden;
     let eps = instance.rms_epsilon;
     let use_gelu = instance.config.hidden_act.contains("gelu");
@@ -1252,22 +1550,37 @@ fn chunk_forward(
     // per chunk.
     taps.reset_rows();
 
-    for (r, &tok) in tokens.iter().enumerate() {
-        let row = &mut batch.x[r * hidden..(r + 1) * hidden];
-        match embeds.and_then(|embeds| embeds[r].as_deref()) {
-            Some(override_row) => {
-                if override_row.len() != hidden {
-                    return Err(shape_error(
-                        "input embed",
-                        format!("row {r} is {} wide, want {hidden}", override_row.len()),
-                    ));
+    match input {
+        Input::Tokens { tokens, embeds } => {
+            for (r, &tok) in tokens.iter().enumerate() {
+                let row = &mut batch.x[r * hidden..(r + 1) * hidden];
+                match embeds.and_then(|embeds| embeds[r].as_deref()) {
+                    Some(override_row) => {
+                        if override_row.len() != hidden {
+                            return Err(shape_error(
+                                "input embed",
+                                format!("row {r} is {} wide, want {hidden}", override_row.len()),
+                            ));
+                        }
+                        row.copy_from_slice(override_row);
+                    }
+                    None => embed_row(&instance.embeddings, tok as usize, row)?,
                 }
-                row.copy_from_slice(override_row);
             }
-            None => embed_row(&instance.embeddings, tok as usize, row)?,
+            scale_embeddings(&mut batch.x[..n * hidden], config, instance.mu_p_scale);
+        }
+        // Continuous rows are already model-space activations: the embedding
+        // multiplier and muP scale apply to embedded tokens only.
+        Input::Rows { data, .. } => {
+            if data.len() < n * hidden {
+                return Err(shape_error(
+                    "continuous rows",
+                    format!("{} values for {n} rows of {hidden}", data.len()),
+                ));
+            }
+            batch.x[..n * hidden].copy_from_slice(&data[..n * hidden]);
         }
     }
-    scale_embeddings(&mut batch.x[..n * hidden], config, instance.mu_p_scale);
     let streams = match &instance.head_input {
         crate::runtime::HeadInput::Streams(head) => head.streams,
         _ => 0,
@@ -1290,7 +1603,7 @@ fn chunk_forward(
     for index in 0..instance.layers.len() {
         if streams > 0 {
             if let Some(block) = instance.layers[index].ngram_embed.as_deref_mut() {
-                for (r, &token) in tokens.iter().enumerate() {
+                for (r, &token) in input.tokens().iter().enumerate() {
                     // A decode row reads and advances its own sequence's
                     // history and conv state.
                     let mut seq_state = match &mut target {
@@ -2068,7 +2381,11 @@ fn attention_block(
             if !inv_freq.is_empty() {
                 for r in 0..n {
                     let pos = match &target {
-                        BatchTarget::Prefill { start_pos, .. } => start_pos + r,
+                        BatchTarget::Prefill {
+                            start_pos,
+                            position_offset,
+                            ..
+                        } => start_pos + position_offset + r,
                         BatchTarget::Decode { seqs } => seqs[r].pos,
                     };
                     apply_rope_checked(
@@ -2087,6 +2404,25 @@ fn attention_block(
                         inv_freq,
                         rope_scale,
                     )?;
+                }
+            }
+        }
+
+        // llama 4's long-context query scale, applied after RoPE at each
+        // row's own position like the reference. Identity below original_max.
+        if let Some(query_scale) = layer.llama4_query_scale {
+            for r in 0..n {
+                let pos = match &target {
+                    BatchTarget::Prefill {
+                        start_pos,
+                        position_offset,
+                        ..
+                    } => start_pos + position_offset + r,
+                    BatchTarget::Decode { seqs } => seqs[r].pos,
+                };
+                let factor = query_scale.at(pos);
+                for value in &mut q[r * q_dim..(r + 1) * q_dim] {
+                    *value *= factor;
                 }
             }
         }
@@ -2199,8 +2535,10 @@ fn attention_block(
         }
         BatchTarget::Prefill {
             start_pos,
+            position_offset,
             non_causal,
         } => {
+            let _ = position_offset;
             if instance.layers[index].qsa_indexer.is_some() {
                 // Indexed attention advances its indexer one position at a
                 // time, so each row stores its key, selects, and attends in
@@ -3729,6 +4067,7 @@ mod tests {
             store_full_kv: false,
             rope_inv_freq: None,
             rope_attn_scale: 1.0,
+            llama4_query_scale: None,
             layer_scale: 1.0,
             layer_scalar: None,
             ffn_activation: String::new(),

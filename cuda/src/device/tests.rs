@@ -147,6 +147,7 @@ fn supported_instance_with_heads(head_count: usize, head_kv: usize, head_dim: us
         store_full_kv: false,
         rope_inv_freq: None,
         rope_attn_scale: 1.0,
+        llama4_query_scale: None,
         layer_scale: 1.0,
         layer_scalar: None,
         ffn_activation: "silu".to_string(),

@@ -1107,6 +1107,8 @@ pub struct Layer {
     pub store_full_kv: bool,
     pub rope_inv_freq: Option<Vec<f64>>,
     pub rope_attn_scale: f32,
+    /// llama 4's per-position query scale (`llama_4_scaling_beta`), when set.
+    pub llama4_query_scale: Option<mantle_model::Llama4QueryScale>,
     pub layer_scale: f32,
     /// The raw `layer_scalar` tensor behind [`Layer::layer_scale`], when the
     /// architecture stores one; kept for the loader manifest.
