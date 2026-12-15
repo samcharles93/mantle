@@ -761,21 +761,27 @@ impl GenerateModel for DSparkModel {
     }
 }
 
+/// Speculative rounds that fit both caches: the verification batch needs
+/// `n + 1` rows on the target, and the draft holds the `n` drafted positions
+/// in its own cache, so the smaller of the two contexts bounds `n`.
+fn draft_room(target_context: usize, draft_context: usize, pos: usize) -> usize {
+    target_context
+        .min(draft_context)
+        .saturating_sub(pos)
+        .saturating_sub(1)
+}
+
 impl SpeculativeDraft for DSparkModel {
     fn speculator(&self) -> Speculator {
         self.speculator
     }
 
     fn room(&self) -> usize {
-        // The verification batch needs n+1 rows on the target, but the draft
-        // also holds the n drafted positions in its own cache, so the smaller
-        // of the two contexts bounds n.
-        let pos = self.target.position();
-        self.target
-            .max_context()
-            .min(self.draft.decoder().max_context())
-            .saturating_sub(pos)
-            .saturating_sub(1)
+        draft_room(
+            self.target.max_context(),
+            self.draft.decoder().max_context(),
+            self.target.position(),
+        )
     }
 
     fn truncate(&mut self, pos: usize) {
@@ -1174,6 +1180,14 @@ pub fn load_dspark_model(
 mod tests {
     use super::*;
 
+    use std::path::PathBuf;
+
+    use mcf::DType;
+
+    use crate::loader::load_model;
+    use crate::model::Mat;
+    use crate::runtime::{ConvKernel, MambaLayer};
+
     const TEST_CONFIG: &str = r#"{
       "architectures": ["Qwen3DSparkModel"],
       "hidden_size": 2048, "intermediate_size": 6144, "num_hidden_layers": 5,
@@ -1249,6 +1263,15 @@ mod tests {
     }
 
     #[test]
+    fn draft_room_is_bounded_by_the_smaller_context() {
+        assert_eq!(draft_room(4096, 512, 0), 511);
+        assert_eq!(draft_room(512, 4096, 100), 411);
+        assert_eq!(draft_room(512, 512, 510), 1);
+        assert_eq!(draft_room(512, 512, 511), 0);
+        assert_eq!(draft_room(512, 512, 600), 0);
+    }
+
+    #[test]
     fn defaults_fill_missing_epsilon_and_theta() {
         let raw = TEST_CONFIG
             .replace(r#""rms_norm_eps": 1e-6, "#, "")
@@ -1259,5 +1282,98 @@ mod tests {
         let c = parse_dspark_config(raw.as_bytes()).expect("parse");
         assert_eq!(c.rms_norm_eps, 1e-6);
         assert_eq!(c.rope_parameters.rope_theta, 10_000.0);
+    }
+
+    fn tiny_path(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../oracle")
+            .join(name)
+            .join("tiny-model")
+            .join("tiny.mcf")
+    }
+
+    /// A draft config whose dimensions match `target`, with the target layer
+    /// count left unchecked so the fixture's own depth does not decide the run.
+    fn config_for(target: &Instance) -> DSparkConfig {
+        let mut config = parse_dspark_config(TEST_CONFIG.as_bytes()).expect("parse");
+        config.hidden_size = target.config.embedding_length as i64;
+        config.vocab_size = target.config.vocab_size as i64;
+        config.num_target_layers = 0;
+        config
+    }
+
+    fn dense_weight(name: &str, rows: usize, cols: usize) -> Weight {
+        Weight::Dense {
+            name: name.to_string(),
+            mat: Mat::from_owned_raw(rows, cols, DType::BF16, vec![0u8; rows * cols * 2])
+                .expect("bf16 mat"),
+        }
+    }
+
+    fn f32_vec(name: &str, len: usize) -> LoadedVec {
+        LoadedVec {
+            name: name.to_string(),
+            dtype: DType::F32,
+            values: vec![0.0; len],
+        }
+    }
+
+    /// A Mamba block sized for a `hidden`-wide target. Only the presence of the
+    /// block matters to `check_target`, never its weights.
+    fn mamba_block(hidden: usize) -> MambaLayer {
+        let head_dim = 8;
+        let d_state = 4;
+        MambaLayer {
+            in_proj: dense_weight("mamba_in", 2 * hidden, hidden),
+            out_proj: dense_weight("mamba_out", hidden, hidden),
+            conv: ConvKernel {
+                name: "mamba_conv".into(),
+                dtype: DType::F32,
+                rows: hidden,
+                cols: 4,
+                data: vec![0.0; hidden * 4],
+            },
+            conv_bias: None,
+            a_log: f32_vec("mamba_a_log", 2),
+            d: f32_vec("mamba_d", 2),
+            dt_bias: f32_vec("mamba_dt_bias", 2),
+            norm: None,
+            inner: hidden,
+            head_count: 1,
+            head_dim,
+            d_state,
+            groups: 1,
+            group_size: 1,
+            conv_kernel: 4,
+            conv_channels: hidden,
+            conv_state: vec![0.0; 3 * hidden],
+            ssm_state: vec![0.0; head_dim * d_state],
+        }
+    }
+
+    #[test]
+    fn rejects_a_target_that_keeps_state_outside_the_kv_cache() {
+        let opts = LoadOptions::default();
+        let recurrent = load_model(tiny_path("lfm2_moe"), 64, &opts).expect("load lfm2 tiny");
+        let config = config_for(&recurrent);
+        let err = check_target(&config, &recurrent).expect_err("recurrent target is rejected");
+        assert!(
+            err.to_string().contains("state outside the KV cache"),
+            "{err}"
+        );
+
+        // A Falcon-H1 hybrid Mamba block loads with is_recurrent false, so the
+        // block itself has to be named for the target to be refused.
+        let mut target =
+            load_model(tiny_path("minicpm5_moe"), 64, &opts).expect("load minicpm5 tiny");
+        let config = config_for(&target);
+        check_target(&config, &target).expect("attention-only target is accepted");
+        let hidden = target.config.embedding_length;
+        target.layers[0].mamba = Some(mamba_block(hidden));
+        let err = check_target(&config, &target).expect_err("mamba target is rejected");
+        assert!(
+            err.to_string().contains("state outside the KV cache"),
+            "{err}"
+        );
     }
 }
