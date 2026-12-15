@@ -1310,6 +1310,342 @@ impl TableExpertLayout {
     }
 }
 
+/// `cudaHostAllocWriteCombined`: bypasses CPU cache on H2D-only staging writes,
+/// eliminating read-for-ownership traffic on host RAM during expert streaming.
+const CUDA_HOST_ALLOC_WRITE_COMBINED: u32 = 0x04;
+
+unsafe extern "C" {
+    fn cudaHostAlloc(ptr: *mut *mut std::ffi::c_void, size: usize, flags: u32) -> i32;
+}
+
+/// Page-locked write-combined host byte buffer for asynchronous H2D expert transfers.
+struct PinnedByteBuffer {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl PinnedByteBuffer {
+    fn alloc(bytes: usize) -> Result<Self, CudaError> {
+        const OP: &str = "cudaHostAlloc (expert stage)";
+        if bytes == 0 {
+            return Err(CudaError::invalid(OP, "staging size must be non-zero"));
+        }
+        let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: `raw` is a valid out-parameter and `bytes > 0`.
+        let mut code = unsafe { cudaHostAlloc(&mut raw, bytes, CUDA_HOST_ALLOC_WRITE_COMBINED) };
+        if code != ffi::CUDA_SUCCESS {
+            // SAFETY: clears sticky thread-local error slot before fallback.
+            let _ = unsafe { ffi::cudaGetLastError() };
+            raw = std::ptr::null_mut();
+            // SAFETY: fallback to default page-locked host allocation.
+            code = unsafe { ffi::cudaMallocHost(&mut raw, bytes) };
+            if code != ffi::CUDA_SUCCESS {
+                // SAFETY: clears sticky thread-local error slot on failure.
+                let _ = unsafe { ffi::cudaGetLastError() };
+            }
+        }
+        check(code, OP)?;
+        if raw.is_null() {
+            return Err(CudaError::invalid(OP, "runtime returned a null pointer"));
+        }
+        Ok(Self {
+            ptr: raw.cast::<u8>(),
+            len: bytes,
+        })
+    }
+
+    fn as_ptr(&self) -> *const u8 {
+        self.ptr.cast_const()
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `self.ptr` was allocated for `self.len` bytes by `cudaMallocHost`
+        // and is uniquely borrowed via `&mut self`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for PinnedByteBuffer {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` came from `cudaMallocHost` and is freed once here.
+            unsafe {
+                ffi::cudaFreeHost(self.ptr.cast());
+            }
+        }
+    }
+}
+
+/// Non-blocking CUDA stream dedicated to host-to-device expert DMA transfers.
+struct CopyStream {
+    raw: ffi::CudaStream,
+}
+
+impl CopyStream {
+    fn new() -> Result<Self, CudaError> {
+        const OP: &str = "cudaStreamCreateWithFlags";
+        let mut raw: ffi::CudaStream = std::ptr::null_mut();
+        // SAFETY: `raw` is a valid out-parameter.
+        let code =
+            unsafe { ffi::cudaStreamCreateWithFlags(&mut raw, ffi::CUDA_STREAM_NON_BLOCKING) };
+        if code != ffi::CUDA_SUCCESS {
+            // SAFETY: clears sticky thread-local error slot.
+            let _ = unsafe { ffi::cudaGetLastError() };
+        }
+        check(code, OP)?;
+        if raw.is_null() {
+            return Err(CudaError::invalid(OP, "runtime returned a null stream"));
+        }
+        Ok(Self { raw })
+    }
+
+    fn upload_u8_at(
+        &self,
+        dst: &DeviceBuffer,
+        byte_offset: usize,
+        src: *const u8,
+        bytes: usize,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "cudaMemcpyAsync (H2D expert pool)";
+        if bytes == 0 {
+            return Ok(());
+        }
+        let end = byte_offset
+            .checked_add(bytes)
+            .ok_or_else(|| CudaError::invalid(OP, "destination range overflows"))?;
+        if end > dst.byte_len() {
+            return Err(CudaError::invalid(OP, "destination range outside buffer"));
+        }
+        let base = dst.u8_ptr(OP)?;
+        // SAFETY: `byte_offset + bytes <= dst.byte_len()` was validated above,
+        // `src` points into a live pinned staging buffer, and `self.raw` is live.
+        let code = unsafe {
+            ffi::cudaMemcpyAsync(
+                base.add(byte_offset).cast(),
+                src.cast(),
+                bytes,
+                ffi::CUDA_MEMCPY_HOST_TO_DEVICE,
+                self.raw,
+            )
+        };
+        check(code, OP)
+    }
+
+    fn upload_u16_at(
+        &self,
+        dst: &DeviceBuffer,
+        elem_offset: usize,
+        src: *const u8,
+        bytes: usize,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "cudaMemcpyAsync (H2D expert scales)";
+        if bytes == 0 {
+            return Ok(());
+        }
+        if !bytes.is_multiple_of(2) {
+            return Err(CudaError::invalid(OP, "scale byte length must be even"));
+        }
+        let byte_offset = elem_offset
+            .checked_mul(2)
+            .ok_or_else(|| CudaError::invalid(OP, "scale offset overflows"))?;
+        let end = byte_offset
+            .checked_add(bytes)
+            .ok_or_else(|| CudaError::invalid(OP, "scale destination range overflows"))?;
+        if end > dst.byte_len() {
+            return Err(CudaError::invalid(OP, "scale range outside buffer"));
+        }
+        let base = dst.u16_ptr(OP)?;
+        // SAFETY: `elem_offset * 2 + bytes <= dst.byte_len()` was validated above,
+        // `src` points into a live pinned staging buffer, and `self.raw` is live.
+        let code = unsafe {
+            ffi::cudaMemcpyAsync(
+                base.add(elem_offset).cast(),
+                src.cast(),
+                bytes,
+                ffi::CUDA_MEMCPY_HOST_TO_DEVICE,
+                self.raw,
+            )
+        };
+        check(code, OP)
+    }
+}
+
+impl Drop for CopyStream {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: `self.raw` came from `cudaStreamCreateWithFlags` and is freed once.
+            unsafe {
+                ffi::cudaStreamDestroy(self.raw);
+            }
+        }
+    }
+}
+
+/// Non-timing CUDA event coordinating the H2D copy stream and compute stream.
+struct AsyncEvent {
+    raw: ffi::CudaEvent,
+}
+
+impl AsyncEvent {
+    fn new() -> Result<Self, CudaError> {
+        const OP: &str = "cudaEventCreateWithFlags (moe stream)";
+        let mut raw: ffi::CudaEvent = std::ptr::null_mut();
+        // SAFETY: `raw` is a valid out-parameter.
+        let code =
+            unsafe { ffi::cudaEventCreateWithFlags(&mut raw, ffi::CUDA_EVENT_DISABLE_TIMING) };
+        if code != ffi::CUDA_SUCCESS {
+            // SAFETY: clears sticky thread-local error slot.
+            let _ = unsafe { ffi::cudaGetLastError() };
+        }
+        check(code, OP)?;
+        if raw.is_null() {
+            return Err(CudaError::invalid(OP, "runtime returned a null event"));
+        }
+        Ok(Self { raw })
+    }
+
+    fn record(&self, stream: ffi::CudaStream) -> Result<(), CudaError> {
+        // SAFETY: `self.raw` and `stream` are live CUDA handles.
+        check(
+            unsafe { ffi::cudaEventRecord(self.raw, stream) },
+            "cudaEventRecord",
+        )
+    }
+
+    fn wait_on(&self, stream: ffi::CudaStream) -> Result<(), CudaError> {
+        // SAFETY: `self.raw` and `stream` are live CUDA handles.
+        check(
+            unsafe { ffi::cudaStreamWaitEvent(stream, self.raw, 0) },
+            "cudaStreamWaitEvent",
+        )
+    }
+
+    fn synchronize(&self) -> Result<(), CudaError> {
+        // SAFETY: `self.raw` is a live CUDA event handle.
+        check(
+            unsafe { ffi::cudaEventSynchronize(self.raw) },
+            "cudaEventSynchronize",
+        )
+    }
+}
+
+impl Drop for AsyncEvent {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: `self.raw` came from `cudaEventCreateWithFlags` and is destroyed once.
+            unsafe {
+                ffi::cudaEventDestroy(self.raw);
+            }
+        }
+    }
+}
+
+/// Shared two-bank pinned staging and copy stream for overlapped MoE prefill
+/// expert streaming. Owned by [`TableRoutedBatchScratch`] so one pair of
+/// pinned staging buffers serves every host-routed layer in the model.
+struct StreamTransfer {
+    stream: CopyStream,
+    stages: [Option<PinnedByteBuffer>; 2],
+    h2d_done: [AsyncEvent; 2],
+    h2d_pending: [bool; 2],
+    compute_done: [AsyncEvent; 2],
+    compute_pending: [bool; 2],
+    gu_q_ops: Vec<(usize, usize, usize)>,
+    gu_s_ops: Vec<(usize, usize, usize)>,
+    dn_q_ops: Vec<(usize, usize, usize)>,
+    dn_s_ops: Vec<(usize, usize, usize)>,
+}
+
+impl StreamTransfer {
+    fn new() -> Result<Self, CudaError> {
+        Ok(Self {
+            stream: CopyStream::new()?,
+            stages: [None, None],
+            h2d_done: [AsyncEvent::new()?, AsyncEvent::new()?],
+            h2d_pending: [false, false],
+            compute_done: [AsyncEvent::new()?, AsyncEvent::new()?],
+            compute_pending: [false, false],
+            gu_q_ops: Vec::new(),
+            gu_s_ops: Vec::new(),
+            dn_q_ops: Vec::new(),
+            dn_s_ops: Vec::new(),
+        })
+    }
+
+    fn record_compute_done(
+        &mut self,
+        bank: usize,
+        compute_stream: ffi::CudaStream,
+    ) -> Result<(), CudaError> {
+        self.compute_done[bank].record(compute_stream)?;
+        self.compute_pending[bank] = true;
+        Ok(())
+    }
+
+    fn wait_compute_on_h2d(&self, bank: usize) -> Result<(), CudaError> {
+        if self.compute_pending[bank] {
+            self.compute_done[bank].wait_on(self.stream.raw)?;
+        }
+        Ok(())
+    }
+
+    fn record_h2d_done(&mut self, bank: usize) -> Result<(), CudaError> {
+        self.h2d_done[bank].record(self.stream.raw)?;
+        self.h2d_pending[bank] = true;
+        Ok(())
+    }
+
+    fn wait_h2d_on_compute(
+        &self,
+        bank: usize,
+        compute_stream: ffi::CudaStream,
+    ) -> Result<(), CudaError> {
+        if self.h2d_pending[bank] {
+            self.h2d_done[bank].wait_on(compute_stream)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StreamTransfer {
+    fn drop(&mut self) {
+        // Ensure no asynchronous DMA still reads `stages` before they are freed.
+        for bank in 0..2 {
+            if self.h2d_pending[bank] {
+                let _ = self.h2d_done[bank].synchronize();
+                self.h2d_pending[bank] = false;
+            }
+        }
+    }
+}
+
+/// Active transfer context temporarily attached to [`TableExpertPool`] during
+/// one `upload` callback in [`routed_table_pooled_chunk`].
+struct ActiveTransfer {
+    transfer: StreamTransfer,
+    bank: usize,
+    did_async: bool,
+}
+
+/// Groups `(expert, slot)` pairs into maximal contiguous runs `(e0, s0, count)`
+/// where both expert id and pool slot advance by +1, coalescing per-expert H2D
+/// transfers into single slab copies.
+fn contiguous_runs(pairs: &[(usize, usize)]) -> Vec<(usize, usize, usize)> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < pairs.len() {
+        let (e0, s0) = pairs[i];
+        let mut len = 1;
+        while i + len < pairs.len() && pairs[i + len].0 == e0 + len && pairs[i + len].1 == s0 + len
+        {
+            len += 1;
+        }
+        runs.push((e0, s0, len));
+        i += len;
+    }
+    runs
+}
+
 /// Geometry of one stacked level-table matrix when its experts are split
 /// across fixed-size slots of a device pool.
 struct StackedPoolGeometry {
@@ -1402,7 +1738,8 @@ impl TableExpertMatrix {
     }
 
     /// Copies each `(expert, slot)` pair out of a stacked matrix into this
-    /// pool's buffers. Copies are queued on the stream.
+    /// pool's buffers, coalescing contiguous `(expert, slot)` runs into single
+    /// slab transfers on `cuda.stream`.
     fn pool_load(
         &self,
         cuda: &Cuda,
@@ -1416,18 +1753,24 @@ impl TableExpertMatrix {
             .expert_scale_elems
             .checked_mul(2)
             .ok_or_else(|| CudaError::invalid(OP, "expert scale size overflows"))?;
-        for &(expert, slot) in pairs {
-            let q_start = expert
+        for (e0, s0, count) in contiguous_runs(pairs) {
+            let q_len = count
+                .checked_mul(geo.expert_q_bytes)
+                .ok_or_else(|| CudaError::invalid(OP, "expert run data size overflows"))?;
+            let s_len = count
+                .checked_mul(scale_bytes)
+                .ok_or_else(|| CudaError::invalid(OP, "expert run scale size overflows"))?;
+            let q_start = e0
                 .checked_mul(geo.expert_q_bytes)
                 .ok_or_else(|| CudaError::invalid(OP, "expert data offset overflows"))?;
-            let s_start = expert
+            let s_start = e0
                 .checked_mul(scale_bytes)
                 .ok_or_else(|| CudaError::invalid(OP, "expert scale offset overflows"))?;
             let q_end = q_start
-                .checked_add(geo.expert_q_bytes)
+                .checked_add(q_len)
                 .ok_or_else(|| CudaError::invalid(OP, "expert data end overflows"))?;
             let s_end = s_start
-                .checked_add(scale_bytes)
+                .checked_add(s_len)
                 .ok_or_else(|| CudaError::invalid(OP, "expert scale end overflows"))?;
             let q_slice = reg
                 .data
@@ -1438,9 +1781,74 @@ impl TableExpertMatrix {
                 .get(s_start..s_end)
                 .ok_or_else(|| CudaError::invalid(OP, "expert scales outside the matrix"))?;
             self.q
-                .upload_bytes_at(cuda, slot * geo.expert_q_bytes, q_slice)?;
+                .upload_bytes_at(cuda, s0 * geo.expert_q_bytes, q_slice)?;
             self.scales
-                .upload_bytes_at(cuda, slot * geo.expert_scale_elems, s_slice)?;
+                .upload_bytes_at(cuda, s0 * geo.expert_scale_elems, s_slice)?;
+        }
+        Ok(())
+    }
+
+    /// Packs `runs` of `(expert_start, slot_start, count)` from `mat` into
+    /// `stage_slice` starting at `*cursor`, appending `(dst_off, stage_off, len)`
+    /// records for `q` (byte offsets) and `scales` (u16 element offsets).
+    fn pack_runs_into_stage(
+        mat: &Mat,
+        geo: &StackedPoolGeometry,
+        runs: &[(usize, usize, usize)],
+        stage_slice: &mut [u8],
+        cursor: &mut usize,
+        q_ops: &mut Vec<(usize, usize, usize)>,
+        s_ops: &mut Vec<(usize, usize, usize)>,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "TableExpertMatrix::pack_runs_into_stage";
+        let reg = table_mat_regions(mat)?;
+        let scale_bytes = geo
+            .expert_scale_elems
+            .checked_mul(2)
+            .ok_or_else(|| CudaError::invalid(OP, "expert scale size overflows"))?;
+        for &(e0, s0, count) in runs {
+            let q_len = count
+                .checked_mul(geo.expert_q_bytes)
+                .ok_or_else(|| CudaError::invalid(OP, "expert run data size overflows"))?;
+            let s_len = count
+                .checked_mul(scale_bytes)
+                .ok_or_else(|| CudaError::invalid(OP, "expert run scale size overflows"))?;
+            let q_start = e0
+                .checked_mul(geo.expert_q_bytes)
+                .ok_or_else(|| CudaError::invalid(OP, "expert data offset overflows"))?;
+            let s_start = e0
+                .checked_mul(scale_bytes)
+                .ok_or_else(|| CudaError::invalid(OP, "expert scale offset overflows"))?;
+            let q_end = q_start
+                .checked_add(q_len)
+                .ok_or_else(|| CudaError::invalid(OP, "expert data end overflows"))?;
+            let s_end = s_start
+                .checked_add(s_len)
+                .ok_or_else(|| CudaError::invalid(OP, "expert scale end overflows"))?;
+            let q_slice = reg
+                .data
+                .get(q_start..q_end)
+                .ok_or_else(|| CudaError::invalid(OP, "expert data outside the matrix"))?;
+            let s_slice = reg
+                .scales
+                .get(s_start..s_end)
+                .ok_or_else(|| CudaError::invalid(OP, "expert scales outside the matrix"))?;
+
+            let q_stage_off = *cursor;
+            let q_stage_end = q_stage_off
+                .checked_add(q_len)
+                .ok_or_else(|| CudaError::invalid(OP, "staging cursor overflows"))?;
+            stage_slice[q_stage_off..q_stage_end].copy_from_slice(q_slice);
+            *cursor = q_stage_end;
+            q_ops.push((s0 * geo.expert_q_bytes, q_stage_off, q_len));
+
+            let s_stage_off = *cursor;
+            let s_stage_end = s_stage_off
+                .checked_add(s_len)
+                .ok_or_else(|| CudaError::invalid(OP, "staging cursor overflows"))?;
+            stage_slice[s_stage_off..s_stage_end].copy_from_slice(s_slice);
+            *cursor = s_stage_end;
+            s_ops.push((s0 * geo.expert_scale_elems, s_stage_off, s_len));
         }
         Ok(())
     }
@@ -1483,6 +1891,7 @@ pub struct TableExpertPool {
     cap: usize,
     aligned: bool,
     resident: Vec<usize>,
+    active_transfer: Option<ActiveTransfer>,
 }
 
 impl TableExpertPool {
@@ -1523,7 +1932,38 @@ impl TableExpertPool {
             cap,
             aligned: true,
             resident: vec![usize::MAX; cap],
+            active_transfer: None,
         })
+    }
+
+    /// Individual device buffer byte sizes `[gu.q, gu.scales, gu.desc, dn.q, dn.scales, dn.desc]`
+    /// allocated for a stacked pool of `cap` experts, used both for exact
+    /// planned bytes and allocator-granule-rounded VRAM footprints.
+    pub(crate) fn planned_buffer_sizes(
+        gate_up: &Mat,
+        down: &Mat,
+        experts: usize,
+        intermediate: usize,
+        hidden: usize,
+        cap: usize,
+    ) -> Result<[usize; 6], CudaError> {
+        if cap > experts {
+            return Err(CudaError::invalid(
+                "TableExpertPool::planned_bytes",
+                "pool capacity exceeds expert count",
+            ));
+        }
+        let gu = stacked_pool_geometry(gate_up, experts, 2 * intermediate)?;
+        let dn = stacked_pool_geometry(down, experts, hidden)?;
+        let desc = experts * std::mem::size_of::<ffi::QuantTableExpertDesc>();
+        Ok([
+            cap * gu.expert_q_bytes,
+            cap * gu.expert_scale_elems * 2,
+            desc,
+            cap * dn.expert_q_bytes,
+            cap * dn.expert_scale_elems * 2,
+            desc,
+        ])
     }
 
     /// Device bytes the pool allocates, for the residency plan.
@@ -1535,21 +1975,11 @@ impl TableExpertPool {
         hidden: usize,
         cap: usize,
     ) -> Result<usize, CudaError> {
-        if cap > experts {
-            return Err(CudaError::invalid(
-                "TableExpertPool::planned_bytes",
-                "pool capacity exceeds expert count",
-            ));
-        }
-        let gu = stacked_pool_geometry(gate_up, experts, 2 * intermediate)?;
-        let dn = stacked_pool_geometry(down, experts, hidden)?;
-        let desc = experts * std::mem::size_of::<ffi::QuantTableExpertDesc>();
-        Ok(cap * gu.expert_q_bytes
-            + cap * gu.expert_scale_elems * 2
-            + desc
-            + cap * dn.expert_q_bytes
-            + cap * dn.expert_scale_elems * 2
-            + desc)
+        Ok(
+            Self::planned_buffer_sizes(gate_up, down, experts, intermediate, hidden, cap)?
+                .into_iter()
+                .sum(),
+        )
     }
 
     pub fn experts(&self) -> usize {
@@ -1586,8 +2016,38 @@ impl TableExpertPool {
         self.resident.contains(&expert)
     }
 
+    /// True when this pool can split its `cap` VRAM slots into two disjoint
+    /// `cap / 2` banks (`e % cap` maps even half-chunks to `0..cap/2` and odd
+    /// half-chunks to `cap/2..cap`) to overlap H2D DMA with compute.
+    fn can_double_buffer(&self) -> bool {
+        matches!(self.layout, TableExpertLayout::Stacked { .. })
+            && self.cap >= 2
+            && self.cap.is_multiple_of(2)
+            && self.experts > self.cap
+    }
+
+    fn attach_transfer(&mut self, transfer: StreamTransfer, bank: usize) {
+        self.active_transfer = Some(ActiveTransfer {
+            transfer,
+            bank,
+            did_async: false,
+        });
+    }
+
+    fn detach_transfer(&mut self) -> (StreamTransfer, bool) {
+        let active = self
+            .active_transfer
+            .take()
+            .expect("active transfer attached");
+        (active.transfer, active.did_async)
+    }
+
     /// Streams `ids` into aligned slots `e % cap`. Every id must share the
     /// same residue range or the slots collide and the call fails.
+    ///
+    /// When invoked from [`routed_table_ffn_batch_pooled`], stages contiguous
+    /// runs through page-locked host memory and issues asynchronous DMA on a
+    /// dedicated copy stream overlapped with compute on the opposite bank.
     pub fn upload_chunk(
         &mut self,
         cuda: &Cuda,
@@ -1633,12 +2093,19 @@ impl TableExpertPool {
             };
             gu_mat.pool_rewrite_descs(cuda, &gu)?;
             dn_mat.pool_rewrite_descs(cuda, &dn)?;
+            self.resident.fill(usize::MAX);
             self.aligned = true;
         }
-        self.resident.fill(usize::MAX);
-        let pairs: Vec<(usize, usize)> = ids.iter().map(|&e| (e, e % self.cap)).collect();
-        for &(expert, slot) in &pairs {
-            self.resident[slot] = expert;
+        // Only copy slots whose resident expert actually changed.
+        let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(ids.len());
+        for &expert in ids {
+            let slot = expert % self.cap;
+            if self.resident[slot] != expert {
+                pairs.push((expert, slot));
+            }
+        }
+        if pairs.is_empty() {
+            return Ok(());
         }
         let TableExpertLayout::Stacked {
             gate_up: gu_mat,
@@ -1648,8 +2115,95 @@ impl TableExpertPool {
         else {
             return Err(CudaError::invalid(OP, "pool layout is not stacked"));
         };
-        gu_mat.pool_load(cuda, gate_up, &self.gu_geo, &pairs)?;
-        dn_mat.pool_load(cuda, down, &self.dn_geo, &pairs)
+        if let Some(active) = self.active_transfer.as_mut() {
+            let runs = contiguous_runs(&pairs);
+            let gu_expert_bytes = self.gu_geo.expert_q_bytes + self.gu_geo.expert_scale_elems * 2;
+            let dn_expert_bytes = self.dn_geo.expert_q_bytes + self.dn_geo.expert_scale_elems * 2;
+            let total_bytes = pairs
+                .len()
+                .checked_mul(gu_expert_bytes + dn_expert_bytes)
+                .ok_or_else(|| CudaError::invalid(OP, "staging size overflows"))?;
+            let bank = active.bank;
+            let transfer = &mut active.transfer;
+            let mut cursor = 0usize;
+            transfer.gu_q_ops.clear();
+            transfer.gu_s_ops.clear();
+            transfer.dn_q_ops.clear();
+            transfer.dn_s_ops.clear();
+            {
+                if transfer.h2d_pending[bank] {
+                    transfer.h2d_done[bank].synchronize()?;
+                    transfer.h2d_pending[bank] = false;
+                }
+                let need_alloc = transfer.stages[bank]
+                    .as_ref()
+                    .is_none_or(|b| b.len < total_bytes);
+                if need_alloc {
+                    transfer.stages[bank] = None;
+                    transfer.stages[bank] = Some(PinnedByteBuffer::alloc(total_bytes)?);
+                }
+                let stage_slice = transfer.stages[bank]
+                    .as_mut()
+                    .expect("pinned stage allocated")
+                    .as_mut_slice();
+                TableExpertMatrix::pack_runs_into_stage(
+                    gate_up,
+                    &self.gu_geo,
+                    &runs,
+                    stage_slice,
+                    &mut cursor,
+                    &mut transfer.gu_q_ops,
+                    &mut transfer.gu_s_ops,
+                )?;
+                TableExpertMatrix::pack_runs_into_stage(
+                    down,
+                    &self.dn_geo,
+                    &runs,
+                    stage_slice,
+                    &mut cursor,
+                    &mut transfer.dn_q_ops,
+                    &mut transfer.dn_s_ops,
+                )?;
+            }
+            let stage_ptr = transfer.stages[bank]
+                .as_ref()
+                .expect("pinned stage allocated")
+                .as_ptr();
+            transfer.wait_compute_on_h2d(bank)?;
+            for &(dst_off, src_off, len) in &transfer.gu_q_ops {
+                // SAFETY: `src_off + len <= cursor <= stage.len` and `stage` is pinned.
+                let src = unsafe { stage_ptr.add(src_off) };
+                transfer.stream.upload_u8_at(&gu_mat.q, dst_off, src, len)?;
+            }
+            for &(dst_off, src_off, len) in &transfer.gu_s_ops {
+                // SAFETY: `src_off + len <= cursor <= stage.len` and `stage` is pinned.
+                let src = unsafe { stage_ptr.add(src_off) };
+                transfer
+                    .stream
+                    .upload_u16_at(&gu_mat.scales, dst_off, src, len)?;
+            }
+            for &(dst_off, src_off, len) in &transfer.dn_q_ops {
+                // SAFETY: `src_off + len <= cursor <= stage.len` and `stage` is pinned.
+                let src = unsafe { stage_ptr.add(src_off) };
+                transfer.stream.upload_u8_at(&dn_mat.q, dst_off, src, len)?;
+            }
+            for &(dst_off, src_off, len) in &transfer.dn_s_ops {
+                // SAFETY: `src_off + len <= cursor <= stage.len` and `stage` is pinned.
+                let src = unsafe { stage_ptr.add(src_off) };
+                transfer
+                    .stream
+                    .upload_u16_at(&dn_mat.scales, dst_off, src, len)?;
+            }
+            transfer.record_h2d_done(bank)?;
+            active.did_async = true;
+        } else {
+            gu_mat.pool_load(cuda, gate_up, &self.gu_geo, &pairs)?;
+            dn_mat.pool_load(cuda, down, &self.dn_geo, &pairs)?;
+        }
+        for &(expert, slot) in &pairs {
+            self.resident[slot] = expert;
+        }
+        Ok(())
     }
 
     /// Loads an arbitrary resident set, slot `i` holding `ids[i]`. Every
@@ -2642,12 +3196,30 @@ const SMALL_BATCH_DIRECT_MAX: usize = 8;
 /// Target cap on temporary MoE prefill batch scratch (bytes).
 const MOE_BATCH_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 
-/// Maximum tokens grouped in one MoE batch chunk.
+/// Maximum tokens grouped in one non-pooled MoE batch chunk.
 const MOE_BATCH_MAX_CHUNK: usize = 256;
+
+/// Target cap on temporary pooled MoE prefill batch scratch (bytes).
+/// Pooled streaming re-transfers host experts over PCIe on every token chunk,
+/// so keeping the whole prefill batch in one chunk amortises PCIe bandwidth.
+const POOLED_MOE_BATCH_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum tokens grouped in one pooled MoE batch chunk.
+const POOLED_MOE_BATCH_MAX_CHUNK: usize = 1024;
+
+/// Free VRAM floor preserved when sizing temporary pooled MoE batch scratch
+/// so cuBLAS workspaces still allocate cleanly.
+const POOLED_MOE_SCRATCH_HEADROOM: usize = 64 << 20;
 
 fn choose_chunk_cap(n: usize, per_token_bytes: usize) -> usize {
     (MOE_BATCH_BUDGET_BYTES / per_token_bytes.max(1))
         .clamp(1, MOE_BATCH_MAX_CHUNK)
+        .min(n.max(1))
+}
+
+fn choose_pooled_chunk_cap(n: usize, per_token_bytes: usize) -> usize {
+    (POOLED_MOE_BATCH_BUDGET_BYTES / per_token_bytes.max(1))
+        .clamp(1, POOLED_MOE_BATCH_MAX_CHUNK)
         .min(n.max(1))
 }
 
@@ -2779,6 +3351,7 @@ fn plan_ptrs(
 
 struct TableBatchBufs {
     cap_tokens: usize,
+    gate_up_rows: usize,
     logits: DeviceBuffer,
     indices: DeviceBuffer,
     weights: DeviceBuffer,
@@ -2798,6 +3371,7 @@ impl TableBatchBufs {
     fn alloc(
         cuda: &Cuda,
         cap_tokens: usize,
+        gate_up_rows: usize,
         experts: usize,
         top_k: usize,
         width: usize,
@@ -2805,6 +3379,7 @@ impl TableBatchBufs {
         need_chunk_io: bool,
     ) -> Result<Self, CudaError> {
         let slots = cap_tokens * top_k;
+        let gu_rows = gate_up_rows.max(1);
         let x_bpr = hidden.div_ceil(32);
         let act_bpr = width.div_ceil(32);
         let chunk_in = if need_chunk_io {
@@ -2819,6 +3394,7 @@ impl TableBatchBufs {
         };
         Ok(Self {
             cap_tokens,
+            gate_up_rows: gu_rows,
             logits: cuda.alloc_f32(cap_tokens * experts)?,
             indices: cuda.alloc_i32(slots)?,
             weights: cuda.alloc_f32(slots)?,
@@ -2826,17 +3402,46 @@ impl TableBatchBufs {
             x_xq: cuda.alloc_i8(cap_tokens * x_bpr * 32)?,
             x_xs: cuda.alloc_f32(cap_tokens * x_bpr)?,
             x_bf16: None,
-            gate_up: cuda.alloc_f32(slots * 2 * width)?,
-            act_xq: cuda.alloc_i8(slots * act_bpr * 32)?,
-            act_xs: cuda.alloc_f32(slots * act_bpr)?,
+            gate_up: cuda.alloc_f32(gu_rows * 2 * width)?,
+            act_xq: cuda.alloc_i8(gu_rows * act_bpr * 32)?,
+            act_xs: cuda.alloc_f32(gu_rows * act_bpr)?,
             expert_out: cuda.alloc_f32(slots * hidden)?,
             chunk_in,
             chunk_out,
         })
     }
 
+    fn non_pooled_cap(&self, top_k: usize) -> usize {
+        self.cap_tokens.min(self.gate_up_rows / top_k.max(1))
+    }
+
+    fn ensure_gate_up_rows(
+        &mut self,
+        cuda: &Cuda,
+        need_rows: usize,
+        width: usize,
+    ) -> Result<(), CudaError> {
+        let act_bpr = width.div_ceil(32);
+        if self.gate_up_rows >= need_rows
+            && self.gate_up.len() >= need_rows * 2 * width
+            && self.act_xq.len() >= need_rows * act_bpr * 32
+            && self.act_xs.len() >= need_rows * act_bpr
+        {
+            return Ok(());
+        }
+        let rows = need_rows.max(1);
+        self.gate_up = cuda.alloc_f32(rows * 2 * width)?;
+        self.act_xq = cuda.alloc_i8(rows * act_bpr * 32)?;
+        self.act_xs = cuda.alloc_f32(rows * act_bpr)?;
+        self.gate_up_rows = rows;
+        Ok(())
+    }
+
     fn covers(&self, n: usize, experts: usize, top_k: usize, width: usize, hidden: usize) -> bool {
-        let cap = self.cap_tokens;
+        let cap = self.non_pooled_cap(top_k);
+        if cap == 0 {
+            return false;
+        }
         let slots = cap * top_k;
         let x_bpr = hidden.div_ceil(32);
         let act_bpr = width.div_ceil(32);
@@ -2861,17 +3466,53 @@ impl TableBatchBufs {
             && self.expert_out.len() >= slots * hidden
             && io_ok
     }
+
+    fn covers_pooled(
+        &self,
+        n: usize,
+        experts: usize,
+        top_k: usize,
+        width: usize,
+        hidden: usize,
+    ) -> bool {
+        let cap = self.cap_tokens;
+        let slots = cap * top_k;
+        let x_bpr = hidden.div_ceil(32);
+        let act_bpr = width.div_ceil(32);
+        let io_ok = n <= cap
+            || (self
+                .chunk_in
+                .as_ref()
+                .is_some_and(|b| b.len() >= cap * hidden)
+                && self
+                    .chunk_out
+                    .as_ref()
+                    .is_some_and(|b| b.len() >= cap * hidden));
+        self.logits.len() >= cap * experts
+            && self.indices.len() >= slots
+            && self.weights.len() >= slots
+            && self.plan.len() >= 5 * slots
+            && self.x_xq.len() >= cap * x_bpr * 32
+            && self.x_xs.len() >= cap * x_bpr
+            && self.gate_up.len() >= self.gate_up_rows * 2 * width
+            && self.act_xq.len() >= self.gate_up_rows * act_bpr * 32
+            && self.act_xs.len() >= self.gate_up_rows * act_bpr
+            && self.expert_out.len() >= slots * hidden
+            && io_ok
+    }
 }
 
-/// Reusable prefill-scoped scratch for [`routed_table_ffn_batch`].
+/// Reusable prefill-scoped scratch for [`routed_table_ffn_batch`] and
+/// [`routed_table_ffn_batch_pooled`].
 ///
 /// Allocates lazily on first use with a bounded temporary VRAM budget and
-/// releases all device memory when dropped, leaving load-time residency
-/// budgets untouched.
+/// releases all device memory and pinned staging buffers when dropped, leaving
+/// load-time residency budgets untouched.
 #[derive(Default)]
 pub struct TableRoutedBatchScratch {
     bufs: Option<TableBatchBufs>,
     host: HostGroupScratch,
+    transfer: Option<StreamTransfer>,
 }
 
 impl TableRoutedBatchScratch {
@@ -2889,18 +3530,82 @@ impl TableRoutedBatchScratch {
         let per_tok =
             experts * 4 + top_k * (28 + 2 * width * 4 + act_bpr * 36 + hidden * 4) + x_bpr * 36;
         let target = choose_chunk_cap(n, per_tok);
-        let reuse = self
-            .bufs
-            .as_ref()
-            .is_some_and(|b| b.cap_tokens >= target && b.covers(n, experts, top_k, width, hidden));
+        let reuse = self.bufs.as_ref().is_some_and(|b| {
+            b.non_pooled_cap(top_k) >= target && b.covers(n, experts, top_k, width, hidden)
+        });
         if !reuse {
             self.bufs = None;
             let mut cap = target;
             loop {
-                match TableBatchBufs::alloc(cuda, cap, experts, top_k, width, hidden, n > cap) {
+                match TableBatchBufs::alloc(
+                    cuda,
+                    cap,
+                    cap * top_k,
+                    experts,
+                    top_k,
+                    width,
+                    hidden,
+                    n > cap,
+                ) {
                     Ok(bufs) => {
                         self.bufs = Some(bufs);
                         break;
+                    }
+                    Err(_) if cap > 1 => cap = (cap / 2).max(1),
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Ok(self.bufs.as_mut().expect("table batch bufs allocated"))
+    }
+
+    /// Allocates or reuses scratch for pooled streaming, decoupling
+    /// `gate_up`/`act` rows (only needed for one expert chunk at a time) from
+    /// `cap_tokens` so larger prompt batches stream host experts in one pass.
+    fn ensure_pooled(
+        &mut self,
+        cuda: &Cuda,
+        n: usize,
+        experts: usize,
+        top_k: usize,
+        width: usize,
+        hidden: usize,
+        pool_step: usize,
+    ) -> Result<&mut TableBatchBufs, CudaError> {
+        let x_bpr = hidden.div_ceil(32);
+        let per_tok = experts * 4 + top_k * (28 + hidden * 4) + x_bpr * 36;
+        let target = choose_pooled_chunk_cap(n, per_tok);
+        let reuse = self.bufs.as_ref().is_some_and(|b| {
+            b.cap_tokens >= target && b.covers_pooled(n, experts, top_k, width, hidden)
+        });
+        if !reuse {
+            // Preserve existing `gate_up_rows` when non-pooled device layers
+            // share this scratch so they do not reallocate on the next pass.
+            let preserve_gu = self.bufs.as_ref().map_or(0, |b| b.gate_up_rows);
+            let need_non_pooled_io = preserve_gu > 0 && n > (preserve_gu / top_k.max(1));
+            self.bufs = None;
+            let mut cap = target;
+            loop {
+                let est_chunk_rows = (cap * top_k * pool_step.max(1))
+                    .div_ceil(experts.max(1))
+                    .saturating_mul(2)
+                    .clamp(top_k * 8, cap * top_k);
+                let gu_rows = est_chunk_rows.max(preserve_gu).min(cap * top_k);
+                let need_io = n > cap || need_non_pooled_io;
+                match TableBatchBufs::alloc(
+                    cuda, cap, gu_rows, experts, top_k, width, hidden, need_io,
+                ) {
+                    Ok(bufs) => {
+                        let headroom_ok = cap == 1
+                            || cuda
+                                .mem_info()
+                                .is_ok_and(|(free, _)| free >= POOLED_MOE_SCRATCH_HEADROOM);
+                        if headroom_ok {
+                            self.bufs = Some(bufs);
+                            break;
+                        }
+                        drop(bufs);
+                        cap = (cap / 2).max(1);
                     }
                     Err(_) if cap > 1 => cap = (cap / 2).max(1),
                     Err(err) => return Err(err),
@@ -3302,7 +4007,7 @@ pub fn routed_table_ffn_batch(
 
     let cap = scratch
         .ensure(cuda, n, experts, top_k, width, hidden)?
-        .cap_tokens;
+        .non_pooled_cap(top_k);
     let bufs = scratch.bufs.as_mut().expect("table batch bufs allocated");
     let host = &mut scratch.host;
     if n <= cap {
@@ -3370,15 +4075,19 @@ pub fn routed_table_ffn_batch(
 }
 
 /// Plan pointers for the tile range `tile_offset .. tile_offset + tile_count`
-/// of a full grouped plan uploaded by `build_expert_groups`. Tile offsets stay
-/// in global sorted-row coordinates so the chunk kernels write into the same
-/// slot rows a single-kernel run would.
+/// of a full grouped plan uploaded by `build_expert_groups`. Tile offsets are
+/// rebased to `0..rows` per expert chunk so intermediate `gate_up` and
+/// `act_xq`/`act_xs` buffers only need one chunk's rows at a time, while
+/// `sorted_tokens` and `sorted_slots` advance by `row_offset` into the global
+/// sorted-row tables.
 fn pooled_plan_ptrs(
     plan: &DeviceBuffer,
     num_tiles: usize,
     total_active: usize,
     tile_offset: usize,
     tile_count: usize,
+    row_offset: usize,
+    row_count: usize,
     op: &'static str,
 ) -> Result<PlanPtrs, CudaError> {
     let need = 3 * num_tiles + 2 * total_active;
@@ -3389,18 +4098,48 @@ fn pooled_plan_ptrs(
     if tile_count == 0 || end > num_tiles {
         return Err(CudaError::invalid(op, "tile range outside the plan"));
     }
+    let row_end = row_offset
+        .checked_add(row_count)
+        .ok_or_else(|| CudaError::invalid(op, "row range overflows"))?;
+    if row_count == 0 || row_end > total_active {
+        return Err(CudaError::invalid(op, "row range outside the plan"));
+    }
     let base = plan.i32_const(op)?;
     // SAFETY: `plan` holds `3 * num_tiles + 2 * total_active` i32 values and the
-    // checked tile range keeps every pointer inside its own sub-slice.
+    // checked tile/row ranges keep every pointer inside its own sub-slice.
     unsafe {
         Ok(PlanPtrs {
             tile_expert: base.add(tile_offset),
             tile_offset: base.add(num_tiles + tile_offset),
             tile_len: base.add(2 * num_tiles + tile_offset),
-            sorted_tokens: base.add(3 * num_tiles),
-            sorted_slots: base.add(3 * num_tiles + total_active),
+            sorted_tokens: base.add(3 * num_tiles + row_offset),
+            sorted_slots: base.add(3 * num_tiles + total_active + row_offset),
         })
     }
+}
+
+struct PooledChunkWork {
+    ids: Vec<usize>,
+    tile_off: usize,
+    tiles: usize,
+    row_off: usize,
+    rows: usize,
+    bank: usize,
+}
+
+fn enqueue_pooled_chunk(
+    pool: &mut TableExpertPool,
+    upload: &mut impl FnMut(&mut TableExpertPool, &[usize]) -> Result<(), CudaError>,
+    transfer_slot: &mut Option<StreamTransfer>,
+    chunk: &PooledChunkWork,
+) -> Result<bool, CudaError> {
+    let transfer = transfer_slot.take().expect("stream transfer initialised");
+    pool.attach_transfer(transfer, chunk.bank);
+    let res = upload(pool, &chunk.ids);
+    let (transfer, did_async) = pool.detach_transfer();
+    *transfer_slot = Some(transfer);
+    res?;
+    Ok(did_async)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3420,6 +4159,7 @@ fn routed_table_pooled_chunk(
     activation: RoutedActivation,
     bufs: &mut TableBatchBufs,
     host: &mut HostGroupScratch,
+    transfer_slot: &mut Option<StreamTransfer>,
     out: &mut DeviceBuffer,
     n: usize,
     accumulate: bool,
@@ -3477,37 +4217,21 @@ fn routed_table_pooled_chunk(
             accumulate,
         );
     }
-    bufs.plan.upload_i32_prefix(cuda, &host.plan)?;
-    if pool.layout().gate_up_wants_rht64() {
-        quant_decode_quantize_x_rht64_batch(
-            cuda,
-            &mut bufs.x_xq,
-            &mut bufs.x_xs,
-            x,
-            n,
-            hidden,
-            x_bpr,
-        )?;
-    } else {
-        quant_decode_quantize_x_batch(cuda, &mut bufs.x_xq, &mut bufs.x_xs, x, n, hidden, x_bpr)?;
-    }
 
     let num_tiles = grouped.num_tiles;
-    let cap = pool.cap();
-    let experts_c = dim(OP, "experts", experts)?;
-    let hidden_c = dim(OP, "hidden", hidden)?;
-    let width_c = dim(OP, "width", width)?;
-    let x_bpr_c = dim(OP, "x_bpr", x_bpr)?;
-    let act_bpr_c = dim(OP, "act_bpr", act_bpr)?;
-    let (gate_cap, up_cap) = activation.caps();
-    let xq = bufs.x_xq.i8_const(OP)?;
-    let xs = bufs.x_xs.f32_const(OP)?;
+    let double_buffer = pool.can_double_buffer();
+    let step = if double_buffer {
+        pool.cap() / 2
+    } else {
+        pool.cap()
+    };
+    let mut chunks: Vec<PooledChunkWork> = Vec::new();
     let mut tile0 = 0usize;
     let mut row0 = 0usize;
-    let mut ids: Vec<usize> = Vec::with_capacity(cap);
-    for base in (0..experts).step_by(cap) {
-        let end = (base + cap).min(experts);
-        ids.clear();
+    let mut max_chunk_rows = 0usize;
+    for (chunk_idx, base) in (0..experts).step_by(step).enumerate() {
+        let end = (base + step).min(experts);
+        let mut ids = Vec::with_capacity(end - base);
         let mut tiles = 0usize;
         let mut rows = 0usize;
         for (e, &c) in host.counts.iter().enumerate().take(end).skip(base) {
@@ -3523,13 +4247,75 @@ fn routed_table_pooled_chunk(
         if tiles == 0 {
             continue;
         }
-        upload(pool, &ids)?;
+        // Rebase this chunk's tile offsets to `0..rows` so `gate_up`, `act_xq`,
+        // and `act_xs` only hold one chunk's rows at a time.
+        let row_off_i32 = i32::try_from(row_off)
+            .map_err(|_| CudaError::invalid(OP, "chunk row offset overflows i32"))?;
+        for t in tile_off..tile_off + tiles {
+            host.plan[num_tiles + t] -= row_off_i32;
+        }
+        max_chunk_rows = max_chunk_rows.max(rows);
+        chunks.push(PooledChunkWork {
+            ids,
+            tile_off,
+            tiles,
+            row_off,
+            rows,
+            bank: if double_buffer { chunk_idx & 1 } else { 0 },
+        });
+    }
+    bufs.ensure_gate_up_rows(cuda, max_chunk_rows, width)?;
+    if transfer_slot.is_none() {
+        *transfer_slot = Some(StreamTransfer::new()?);
+    }
+    // Guard both VRAM banks against any prior work still queued on `cuda.stream`
+    // before launching activation quantisation so chunk 0's H2D overlaps with it.
+    if let Some(transfer) = transfer_slot.as_mut() {
+        transfer.record_compute_done(0, cuda.stream)?;
+        if double_buffer {
+            transfer.record_compute_done(1, cuda.stream)?;
+        }
+    }
+    bufs.plan.upload_i32_prefix(cuda, &host.plan)?;
+    // Prime chunk 0 so its H2D DMA overlaps with `quant_decode_quantize_x_*`.
+    let mut chunk_async = enqueue_pooled_chunk(pool, upload, transfer_slot, &chunks[0])?;
+
+    if pool.layout().gate_up_wants_rht64() {
+        quant_decode_quantize_x_rht64_batch(
+            cuda,
+            &mut bufs.x_xq,
+            &mut bufs.x_xs,
+            x,
+            n,
+            hidden,
+            x_bpr,
+        )?;
+    } else {
+        quant_decode_quantize_x_batch(cuda, &mut bufs.x_xq, &mut bufs.x_xs, x, n, hidden, x_bpr)?;
+    }
+
+    let experts_c = dim(OP, "experts", experts)?;
+    let hidden_c = dim(OP, "hidden", hidden)?;
+    let width_c = dim(OP, "width", width)?;
+    let x_bpr_c = dim(OP, "x_bpr", x_bpr)?;
+    let act_bpr_c = dim(OP, "act_bpr", act_bpr)?;
+    let (gate_cap, up_cap) = activation.caps();
+    let xq = bufs.x_xq.i8_const(OP)?;
+    let xs = bufs.x_xs.f32_const(OP)?;
+
+    for idx in 0..chunks.len() {
+        let chunk = &chunks[idx];
+        if chunk_async && let Some(transfer) = transfer_slot.as_ref() {
+            transfer.wait_h2d_on_compute(chunk.bank, cuda.stream)?;
+        }
         let ptrs = pooled_plan_ptrs(
             &bufs.plan,
             num_tiles,
             grouped.total_active,
-            tile_off,
-            tiles,
+            chunk.tile_off,
+            chunk.tiles,
+            chunk.row_off,
+            chunk.rows,
             OP,
         )?;
         let layout = pool.layout();
@@ -3544,12 +4330,12 @@ fn routed_table_pooled_chunk(
                 "expert pool requires stacked experts",
             ));
         };
-        let num_tiles_c = dim(OP, "num_tiles", tiles)?;
+        let num_tiles_c = dim(OP, "num_tiles", chunk.tiles)?;
         let gu_rows_c = dim(OP, "gate_up_rows", 2 * width)?;
         let gate_out = bufs.gate_up.f32_ptr(OP)?;
         // SAFETY: the pool's descriptors cover every expert id, every tile in
-        // the range names an expert in `ids`, and `gate_up` holds
-        // `n * top_k * 2 * width` floats.
+        // the range names an expert in `chunk.ids`, tile offsets are local to
+        // `0..chunk.rows`, and `gate_up` holds at least `chunk.rows * 2 * width`.
         check(
             unsafe {
                 ffi::mantleCudaMoeTableGroupedDp4a(
@@ -3582,17 +4368,16 @@ fn routed_table_pooled_chunk(
         )?;
         let act_xq = bufs.act_xq.i8_ptr(OP)?;
         let act_xs = bufs.act_xs.f32_ptr(OP)?;
-        let rows_c = dim(OP, "active_rows", rows)?;
-        // SAFETY: the advanced pointers stay inside the `n * top_k` slot
-        // buffers because `row_off + rows <= n * top_k`, and the activation
-        // kernel only touches those `rows` rows.
+        let rows_c = dim(OP, "active_rows", chunk.rows)?;
+        // SAFETY: `gate_out`, `act_xq`, and `act_xs` were ensured to hold at
+        // least `chunk.rows` rows in chunk-local `0..chunk.rows` coordinates.
         check(
             unsafe {
                 if down.wants_rht64() {
                     ffi::mantleCudaMoeActQuantizeRht64(
-                        gate_out.add(row_off * 2 * width),
-                        act_xq.add(row_off * act_bpr * 32),
-                        act_xs.add(row_off * act_bpr),
+                        gate_out,
+                        act_xq,
+                        act_xs,
                         width_c,
                         act_bpr_c,
                         rows_c,
@@ -3604,9 +4389,9 @@ fn routed_table_pooled_chunk(
                     )
                 } else {
                     ffi::mantleCudaMoeActQuantize(
-                        gate_out.add(row_off * 2 * width),
-                        act_xq.add(row_off * act_bpr * 32),
-                        act_xs.add(row_off * act_bpr),
+                        gate_out,
+                        act_xq,
+                        act_xs,
                         width_c,
                         act_bpr_c,
                         rows_c,
@@ -3621,8 +4406,8 @@ fn routed_table_pooled_chunk(
             OP,
         )?;
         // SAFETY: `down` covers `[experts, hidden, width]`, the quantised
-        // activations for this chunk's rows are in `act_xq`/`act_xs` at their
-        // global sorted rows, and `expert_out` holds `n * top_k * hidden`.
+        // activations sit at `0..chunk.rows`, and `sorted_slots` scatters into
+        // `expert_out` (`n * top_k * hidden`).
         check(
             unsafe {
                 ffi::mantleCudaMoeTableGroupedDp4a(
@@ -3650,6 +4435,14 @@ fn routed_table_pooled_chunk(
             },
             OP,
         )?;
+        if let Some(transfer) = transfer_slot.as_mut() {
+            transfer.record_compute_done(chunk.bank, cuda.stream)?;
+        }
+        // While `cuda.stream` executes `chunk` on `chunk.bank`, stage and DMA
+        // the next chunk into the opposite bank on `h2d_stream`.
+        if idx + 1 < chunks.len() {
+            chunk_async = enqueue_pooled_chunk(pool, upload, transfer_slot, &chunks[idx + 1])?;
+        }
     }
     weighted_reduce_batch(
         cuda,
@@ -3725,11 +4518,17 @@ pub fn routed_table_ffn_batch_pooled(
             format!("bias_len {bias_len} exceeds {experts} experts"),
         ));
     }
+    let pool_step = if pool.can_double_buffer() {
+        pool.cap() / 2
+    } else {
+        pool.cap()
+    };
     let cap = scratch
-        .ensure(cuda, n, experts, top_k, width, hidden)?
+        .ensure_pooled(cuda, n, experts, top_k, width, hidden, pool_step)?
         .cap_tokens;
     let bufs = scratch.bufs.as_mut().expect("table batch bufs allocated");
     let host = &mut scratch.host;
+    let transfer = &mut scratch.transfer;
     if n <= cap {
         return routed_table_pooled_chunk(
             cuda,
@@ -3747,6 +4546,7 @@ pub fn routed_table_ffn_batch_pooled(
             activation,
             bufs,
             host,
+            transfer,
             out,
             n,
             accumulate,
@@ -3782,6 +4582,7 @@ pub fn routed_table_ffn_batch_pooled(
                 activation,
                 bufs,
                 host,
+                transfer,
                 &mut chunk_out,
                 cur,
                 accumulate,

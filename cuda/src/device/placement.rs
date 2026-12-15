@@ -497,9 +497,18 @@ pub(super) fn plan_host_shared_placement_with_routers(
     Ok(shared_on_device)
 }
 
-/// Device VRAM kept free beyond the plan so batched prefill scratch and the
-/// driver's own allocations still fit after expert pools take the leftover.
-const EXPERT_POOL_HEADROOM: usize = 64 << 20;
+/// Minimum free VRAM kept beyond the plan (on top of `AUTO_MOE_DRIVER_OVERHEAD`
+/// and granule-rounded resident footprints) so batched prefill scratch still
+/// allocates even after every eligible host MoE layer gets a minimal streaming
+/// pool (`cap = 2` for double-buffered async H2D).
+const EXPERT_POOL_MIN_HEADROOM: usize = 64 << 20;
+
+/// Free VRAM target preserved beyond the plan (on top of
+/// `AUTO_MOE_DRIVER_OVERHEAD` and granule-rounded resident footprints) before
+/// growing host expert pools above the minimal streaming capacity into larger
+/// decode hot-expert caches, so multi-hundred-token prefill chunks fit without
+/// splitting and re-streaming.
+const EXPERT_POOL_HEADROOM: usize = 224 << 20;
 
 /// Planned device bytes of a host-routed layer's expert pool at `cap`
 /// experts, including the host-routed output buffer it needs to add a CPU
@@ -517,10 +526,129 @@ fn host_expert_pool_cost(
     Ok(pool + if shared_on_device { 0 } else { hidden * 4 })
 }
 
+/// Allocator-granule-rounded device VRAM footprint of a host-routed layer's
+/// expert pool at `cap` experts, matching how `cudaMalloc` rounds each
+/// allocation >= [`ALLOC_GRANULE`].
+fn host_expert_pool_footprint(
+    moe: &MoELayer,
+    hidden: usize,
+    shared_on_device: bool,
+    cap: usize,
+) -> Result<usize, DeviceError> {
+    if cap == 0 {
+        return Ok(0);
+    }
+    let MoEExperts::Stacked(stacked) = &moe.experts else {
+        return host_expert_pool_cost(moe, hidden, shared_on_device, cap);
+    };
+    let (StackedMat::Quant(gate_up), StackedMat::Quant(down)) = (&stacked.gate_up, &stacked.down)
+    else {
+        return host_expert_pool_cost(moe, hidden, shared_on_device, cap);
+    };
+    let experts = stacked.experts;
+    let width = stacked.intermediate;
+    let bufs = crate::moe::TableExpertPool::planned_buffer_sizes(
+        gate_up, down, experts, width, hidden, cap,
+    )?;
+    let table: usize = bufs.into_iter().map(granule_round).sum();
+    let router = granule_round(router_planned_bytes(moe, experts, hidden));
+    let bias = if moe.expert_bias.is_empty() {
+        0
+    } else {
+        moe.expert_bias.len() * 4
+    };
+    let scratch = TableRoutedScratch::planned_bytes(experts, moe.top_k, width, hidden);
+    let routed_out = if shared_on_device { 0 } else { hidden * 4 };
+    Ok(table
+        .saturating_add(router)
+        .saturating_add(bias)
+        .saturating_add(scratch)
+        .saturating_add(routed_out))
+}
+
+/// Running VRAM footprint of the base model, KV reserve, and already-placed
+/// on-device MoE layers, shared experts, and routers. Matches the granule-rounded
+/// accounting used by [`plan_all_moe_residency`] when planning against real
+/// device VRAM (`!custom_budget`), and exact planned bytes under an explicit
+/// `custom_budget`.
+#[allow(clippy::too_many_arguments)]
+fn host_pool_running_base(
+    instance: &Instance,
+    moe_on_device: &[bool],
+    shared_on_device: &[bool],
+    router_on_device: &[bool],
+    kv_type: DeviceKvType,
+    loop_passes: usize,
+    scratch_bytes: usize,
+    has_fit_context: bool,
+    custom_budget: bool,
+    floor_context: usize,
+    requested: usize,
+) -> Result<usize, DeviceError> {
+    if custom_budget {
+        return host_placement_running_base(
+            instance,
+            moe_on_device,
+            shared_on_device,
+            router_on_device,
+            kv_type,
+            loop_passes,
+            scratch_bytes,
+            has_fit_context,
+            custom_budget,
+            floor_context,
+            requested,
+        );
+    }
+    let n = instance.layers.len();
+    let all_host = vec![false; n];
+    let hidden = instance.config.embedding_length;
+    let base_matrices = planned_weight_bytes_with(instance, false, &all_host, &all_host)?;
+    let (base_aux, _) = planned_aux_bytes(instance, &all_host, &all_host, loop_passes)?;
+    let kv_reserve = moe_kv_reserve(
+        instance,
+        kv_type,
+        loop_passes,
+        has_fit_context,
+        custom_budget,
+        floor_context,
+        requested,
+    )?;
+    let mut running = base_matrices
+        .saturating_add(base_aux)
+        .saturating_add(scratch_bytes)
+        .saturating_add(kv_reserve);
+    for (index, layer) in instance.layers.iter().enumerate() {
+        let Some(moe) = &layer.moe else {
+            continue;
+        };
+        if moe_on_device[index] {
+            running = running.saturating_add(planned_device_moe_footprint(moe, hidden)?);
+        } else {
+            if router_on_device[index] {
+                running = running.saturating_add(DeviceHostRouter::planned_footprint(moe, hidden));
+            }
+            if shared_on_device[index]
+                && let Some(shared) = &moe.shared
+            {
+                running = running.saturating_add(planned_host_shared_footprint(shared, hidden)?);
+            }
+        }
+    }
+    Ok(running)
+}
+
 /// Gives the leftover VRAM budget to the host-routed layers that can stream
-/// experts through a device pool, as many experts per layer as fit. Layers
-/// that receive a pool drop their planned device host router, which the pool's
-/// own router replaces.
+/// experts through a device pool, sizing in two tiers:
+/// 1. First give each eligible layer a minimal streaming pool (`cap = 2` for
+///    double-buffered async H2D, falling back to `1`) above
+///    [`EXPERT_POOL_MIN_HEADROOM`] so prefill avoids CPU fallback.
+/// 2. Then grow pools in even steps (keeping double-buffered halves aligned and
+///    avoiding odd-granule waste) only from VRAM above [`EXPERT_POOL_HEADROOM`],
+///    so multi-hundred-token prefill scratch still allocates cleanly.
+///
+/// Layers that receive a pool drop their planned device host router, which the
+/// pool's own router replaces.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_host_expert_pools(
     instance: &Instance,
@@ -539,8 +667,7 @@ pub(super) fn plan_host_expert_pools(
     struct PoolCandidate {
         index: usize,
         experts: usize,
-        expert_bytes: usize,
-        fixed: usize,
+        shared: bool,
         saved_router: usize,
         cap: usize,
     }
@@ -563,21 +690,22 @@ pub(super) fn plan_host_expert_pools(
         let shared = shared_on_device[index];
         let (one, _) = planned_host_pool_bytes(moe, hidden, shared, 1)?;
         let (two, _) = planned_host_pool_bytes(moe, hidden, shared, 2)?;
-        let expert_bytes = two.saturating_sub(one);
-        if expert_bytes == 0 {
+        if two.saturating_sub(one) == 0 {
             continue;
         }
-        let fixed = host_expert_pool_cost(moe, hidden, shared, 1)?.saturating_sub(expert_bytes);
         let saved_router = if router_on_device[index] {
-            DeviceHostRouter::planned_aux_bytes(moe, hidden).0
+            if custom_budget {
+                DeviceHostRouter::planned_aux_bytes(moe, hidden).0
+            } else {
+                DeviceHostRouter::planned_footprint(moe, hidden)
+            }
         } else {
             0
         };
         plans.push(PoolCandidate {
             index,
             experts,
-            expert_bytes,
-            fixed,
+            shared,
             saved_router,
             cap: 0,
         });
@@ -585,7 +713,7 @@ pub(super) fn plan_host_expert_pools(
     if plans.is_empty() {
         return Ok(pools);
     }
-    let running = host_placement_running_base(
+    let running = host_pool_running_base(
         instance,
         moe_on_device,
         shared_on_device,
@@ -598,56 +726,100 @@ pub(super) fn plan_host_expert_pools(
         floor_context,
         requested,
     )?;
-    let usable = budget
-        .saturating_sub(running)
-        .saturating_sub(EXPERT_POOL_HEADROOM) as i128;
-    if usable <= 0 {
+    // `moe_kv_reserve` already carries `FIT_HEADROOM` (256 MiB) when
+    // `has_fit_context` is set, and `64 MiB` otherwise (for `!custom_budget`).
+    // Subtract only the remaining delta to reach our target free-VRAM floor.
+    let kv_built_in_headroom = if custom_budget {
+        0
+    } else if has_fit_context {
+        FIT_HEADROOM
+    } else {
+        64 << 20
+    };
+    let min_extra = if custom_budget {
+        64 << 20
+    } else {
+        EXPERT_POOL_MIN_HEADROOM.saturating_sub(kv_built_in_headroom)
+    };
+    let growth_extra = if custom_budget {
+        64 << 20
+    } else {
+        EXPERT_POOL_HEADROOM.saturating_sub(kv_built_in_headroom)
+    };
+    let usable_min = budget.saturating_sub(running).saturating_sub(min_extra) as i128;
+    if usable_min <= 0 {
         return Ok(pools);
     }
-    let delta = |p: &PoolCandidate| -> i128 {
-        if p.cap == 0 {
-            0
+    let usable_growth = budget.saturating_sub(running).saturating_sub(growth_extra) as i128;
+
+    let cost_at = |p: &PoolCandidate, cap: usize| -> Result<i128, DeviceError> {
+        if cap == 0 {
+            return Ok(0);
+        }
+        let moe = instance.layers[p.index]
+            .moe
+            .as_ref()
+            .expect("pool candidate moe");
+        let bytes = if custom_budget {
+            host_expert_pool_cost(moe, hidden, p.shared, cap)?
         } else {
-            (p.fixed + p.cap * p.expert_bytes) as i128 - p.saved_router as i128
-        }
-    };
-    let share = usable / plans.len() as i128;
-    let mut total: i128 = 0;
-    for p in plans.iter_mut() {
-        let allow = share + p.saved_router as i128;
-        if allow > p.fixed as i128 {
-            let cap = ((allow - p.fixed as i128) / p.expert_bytes as i128) as usize;
-            p.cap = cap.min(p.experts);
-        }
-        total += delta(p);
-    }
-    while total > usable {
-        let Some(p) = plans.iter_mut().filter(|p| p.cap > 0).max_by_key(|p| p.cap) else {
-            break;
+            host_expert_pool_footprint(moe, hidden, p.shared, cap)?
         };
-        p.cap -= 1;
-        total = plans.iter().map(delta).sum();
-    }
-    loop {
-        let mut grew = false;
+        Ok(bytes as i128 - p.saved_router as i128)
+    };
+
+    // Tier 1: give every layer a minimal streaming pool (cap = 2 for double-
+    // buffered async H2D, falling back to 1 when tight) within `usable_min`.
+    let mut total: i128 = 0;
+    for target in [1usize, 2usize] {
         for p in plans.iter_mut() {
-            if p.cap >= p.experts {
+            if p.cap >= target || target > p.experts {
                 continue;
             }
-            let before = delta(p);
-            p.cap += 1;
-            let increase = delta(p) - before;
-            if total + increase > usable {
-                p.cap -= 1;
-                continue;
+            let before = cost_at(p, p.cap)?;
+            let after = cost_at(p, target)?;
+            let increase = after - before;
+            if total + increase <= usable_min {
+                p.cap = target;
+                total += increase;
             }
-            total += increase;
-            grew = true;
-        }
-        if !grew {
-            break;
         }
     }
+
+    // Tier 2: grow pools in even steps from VRAM beyond `EXPERT_POOL_HEADROOM`.
+    if usable_growth > total {
+        loop {
+            let mut grew = false;
+            for p in plans.iter_mut() {
+                if p.cap >= p.experts {
+                    continue;
+                }
+                let next_cap = if p.cap + 2 <= p.experts {
+                    // Keep `cap` even while below `experts` so double-buffering
+                    // splits slots evenly without odd-granule padding.
+                    if p.cap.is_multiple_of(2) {
+                        p.cap + 2
+                    } else {
+                        p.cap + 1
+                    }
+                } else {
+                    p.experts
+                };
+                let before = cost_at(p, p.cap)?;
+                let after = cost_at(p, next_cap)?;
+                let increase = after - before;
+                if total + increase <= usable_growth {
+                    p.cap = next_cap;
+                    total += increase;
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+    }
+
     for p in &plans {
         if p.cap > 0 {
             pools[p.index] = p.cap;

@@ -3499,11 +3499,11 @@ fn run_looped_layer(
     Ok(())
 }
 
-/// Default prompt chunk size for looped block-residual batched prefill.
-/// Matches the non-looped path so a prompt fits in one chunk when scratch
-/// allocates, streaming host-resident experts once per chunk rather than once per
-/// 64 tokens.
-const LOOPED_PREFILL_CHUNK: usize = 256;
+/// Default prompt chunk size cap for looped block-residual batched prefill.
+/// Sized so a typical prompt fits in one or two balanced chunks when scratch
+/// allocates, streaming host-resident experts far fewer times than 256-row
+/// chunks while still stepping down gracefully under tight VRAM.
+const LOOPED_PREFILL_CHUNK: usize = 1024;
 
 /// Reusable device scratch for batched prefill of up to `cap` tokens.
 struct LoopedBatch {
@@ -3678,17 +3678,31 @@ impl DeviceModel {
             .as_deref()
             .and_then(|l| l.taps.as_ref())
             .map(|t| t.cap);
-        let mut cap = match self.prefill_batch_rows_cap {
+        let max_cap = match self.prefill_batch_rows_cap {
             0 => n.min(LOOPED_PREFILL_CHUNK),
             limit => n.min(limit),
         };
-        if let Some(tcap) = tap_cap_limit {
-            cap = cap.min(tcap);
-        }
+        let max_cap = match tap_cap_limit {
+            Some(tcap) => max_cap.min(tcap),
+            None => max_cap,
+        };
+        // Step down by balanced chunk counts (`ceil(n / chunks)`) before
+        // halving, so an 840-token prompt tries 420 -> 280 -> 210 rather than
+        // dropping straight from 256 to 128 and doubling host-expert passes.
+        let mut chunks_try = n.div_ceil(max_cap.max(1)).max(1);
+        let mut cap = max_cap;
         let mut batch = loop {
             match LoopedBatch::new(&self.cuda, self, cap) {
                 Ok(b) => break b,
-                Err(_) if cap > 2 => cap = (cap / 2).max(2),
+                Err(_) if cap > 2 => {
+                    chunks_try += 1;
+                    let balanced = n.div_ceil(chunks_try).min(max_cap);
+                    cap = if balanced < cap {
+                        balanced.max(2)
+                    } else {
+                        (cap / 2).max(2)
+                    };
+                }
                 Err(error) => {
                     let reason =
                         format!("looped batch scratch for {n} rows did not allocate: {error}");
