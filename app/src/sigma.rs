@@ -132,17 +132,39 @@ impl Request {
     }
 }
 
+/// Refuses a backend or KV type the diffusion sampler cannot run with. It runs
+/// on CPU with an f32 KV cache only, so `auto` resolves to CPU and anything
+/// else, including `cuda` from `MANTLE_BACKEND` or the config file, is an error.
+fn check_device(backend: &str, cache_type: &str) -> Result<(), paths::Usage> {
+    if !matches!(backend, "auto" | "cpu") {
+        return Err(paths::Usage(format!(
+            "the diffusion sampler runs on CPU only, not {backend}; \
+             use --backend cpu or --backend auto"
+        )));
+    }
+    if cache_type != "f32" {
+        return Err(paths::Usage(format!(
+            "the diffusion sampler keeps an f32 KV cache, not {cache_type}; \
+             drop --cache-type or set it to f32"
+        )));
+    }
+    Ok(())
+}
+
 /// Loads a `nemotron_labs_sigma` checkpoint for `mantle run`.
 ///
 /// Returns `None` when the ordinary loader should handle the model: any other
 /// architecture, or a Sigma checkpoint run in autoregressive mode (which is the
 /// shared dense path plus `ar_head.weight`). Refuses `--mode diffusion` and
-/// `--mode spec` on anything else, and diffusion flags on an autoregressive
-/// run, because silently ignoring either would be a wrong answer.
+/// `--mode spec` on anything else, diffusion flags on an autoregressive run,
+/// and a backend or KV type the diffusion sampler cannot honour, because
+/// silently ignoring any of them would be a wrong answer.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_load(
     path: &Path,
     request: &Request,
+    backend: &str,
+    cache_type: &str,
     max_context: Option<usize>,
     policy: verify::VerifyPolicy,
     verify_key: Option<&str>,
@@ -209,6 +231,7 @@ pub(crate) fn try_load(
         }
         return Ok(None);
     }
+    check_device(backend, cache_type)?;
 
     let (tok_json, tok_cfg) = load_tokenizer_bytes(&container, tokenizer_paths)?;
     let tokenizer = Arc::new(Tokenizer::from_slices(&tok_json, &tok_cfg)?);
@@ -541,5 +564,62 @@ impl SigmaDriver {
             steps,
             capped,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../oracle/sigma/tiny-model/tiny.mcf")
+    }
+
+    fn load(mode: &str, backend: &str, cache_type: &str) -> Result<bool, String> {
+        let request = Request {
+            mode: mode.to_string(),
+            ..Request::default()
+        };
+        try_load(
+            &tiny(),
+            &request,
+            backend,
+            cache_type,
+            None,
+            verify::VerifyPolicy::default(),
+            None,
+            &TokenizerPaths::default(),
+            0,
+        )
+        .map(|loaded| loaded.is_some())
+        .map_err(|err| err.to_string())
+    }
+
+    #[test]
+    fn diffusion_refuses_a_backend_or_kv_type_it_cannot_honour() {
+        for mode in ["auto", "diffusion", "spec"] {
+            let err = load(mode, "cuda", "f32").expect_err("cuda must be refused");
+            assert!(err.contains("CPU only, not cuda"), "{mode}: {err}");
+            for kv in ["f16", "q8"] {
+                let err = load(mode, "auto", kv).expect_err("non-f32 KV must be refused");
+                assert!(
+                    err.contains(&format!("f32 KV cache, not {kv}")),
+                    "{mode}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diffusion_accepts_cpu_and_auto_with_f32_kv() {
+        for backend in ["auto", "cpu"] {
+            assert_eq!(check_device(backend, "f32").map_err(|e| e.0), Ok(()));
+        }
+    }
+
+    #[test]
+    fn ar_mode_leaves_backend_and_kv_to_the_dense_loader() {
+        // The dense path reads both flags itself, so `--mode ar` must not refuse them.
+        assert_eq!(load("ar", "cuda", "q8"), Ok(false));
     }
 }

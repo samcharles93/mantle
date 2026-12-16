@@ -512,6 +512,8 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
     if let Some(loaded) = crate::sigma::try_load(
         path,
         &opts.sigma,
+        &opts.backend,
+        &opts.cache_type,
         opts.max_context,
         verify_policy,
         opts.verify_key.as_deref(),
