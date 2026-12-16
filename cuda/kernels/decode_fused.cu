@@ -20,9 +20,30 @@
 // rounding boundary). `shmem` holds one float per thread, at most 256, and must
 // not be reused by another call.
 __device__ __forceinline__ float df_block_sum(float v, float *shmem) {
-  // Each warp folds its 32 values with shuffles, warp 0 folds the per-warp
-  // sums, and every thread reads the total: two barriers whatever the block
-  // size, where a tree over shared memory takes one per halving.
+  const int tid = threadIdx.x;
+  shmem[tid] = v;
+  __syncthreads();
+  for (int s = blockDim.x / 2; s >= DF_WARP; s >>= 1) {
+    if (tid < s)
+      shmem[tid] += shmem[tid + s];
+    __syncthreads();
+  }
+  // The last five levels pair lane l with lane l + s inside one warp, which
+  // is what a shuffle down does, without a barrier per level. Every warp
+  // repeats it so each thread has the total.
+  float total = shmem[tid & (DF_WARP - 1)];
+#pragma unroll
+  for (int s = DF_WARP / 2; s > 0; s >>= 1)
+    total += __shfl_down_sync(0xffffffffu, total, s);
+  return __shfl_sync(0xffffffffu, total, 0);
+}
+
+// The wide single-row block's sum: each warp folds its 32 values with
+// shuffles, warp 0 folds the per-warp sums, and every thread reads the total.
+// Two barriers at any block size, where the tree above takes one per halving.
+// It sums in a different order from the standalone RMSNorm kernels, so it is
+// used only where the result is not held to theirs bit for bit.
+__device__ __forceinline__ float df_block_sum_wide(float v, float *shmem) {
   const int tid = threadIdx.x;
   const int lane = tid & (DF_WARP - 1);
   const int warp = tid / DF_WARP;
@@ -90,15 +111,17 @@ __device__ __forceinline__ void df_quantize_block(float value, int valid,
 // i = tid + k * blockDim, so for a fixed k one warp owns 32 consecutive
 // elements, which is exactly one int8 block: the quantise needs only warp
 // shuffles.
-template <int K, bool MultiRow>
+template <int K, bool MultiRow, bool Wide>
 __global__ void df_residual_rmsnorm_kernel(
     float *__restrict__ x, const float *__restrict__ branch,
     const float *__restrict__ post_w, const float *__restrict__ norm_w,
     float *__restrict__ out, int8_t *__restrict__ xq, float *__restrict__ xs,
     int n, int quant_cols, float eps, float res_scale, int round_x,
     int round_norm) {
-  __shared__ float red_post[DF_WARP + 1];
-  __shared__ float red_norm[DF_WARP + 1];
+  // The tree sum stages every thread (at most 256 here); the wide sum one
+  // slot per warp and the total.
+  __shared__ float red_post[Wide ? DF_WARP + 1 : 256];
+  __shared__ float red_norm[Wide ? DF_WARP + 1 : 256];
   const size_t row = MultiRow ? static_cast<size_t>(blockIdx.x) : 0;
   const size_t row_off = MultiRow ? row * static_cast<size_t>(n) : 0;
   const int tid = threadIdx.x;
@@ -125,7 +148,8 @@ __global__ void df_residual_rmsnorm_kernel(
 #pragma unroll
       for (int k = 0; k < K; ++k)
         sum_sq += b[k] * b[k];
-      const float total = df_block_sum(sum_sq, red_post);
+      const float total = Wide ? df_block_sum_wide(sum_sq, red_post)
+                               : df_block_sum(sum_sq, red_post);
       const float branch_scale = rsqrtf(total / float(n) + eps);
 #pragma unroll
       for (int k = 0; k < K; ++k) {
@@ -154,7 +178,8 @@ __global__ void df_residual_rmsnorm_kernel(
 #pragma unroll
   for (int k = 0; k < K; ++k)
     sum_sq += v[k] * v[k];
-  const float total = df_block_sum(sum_sq, red_norm);
+  const float total = Wide ? df_block_sum_wide(sum_sq, red_norm)
+                           : df_block_sum(sum_sq, red_norm);
   const float scale = rsqrtf(total / float(n) + eps);
 
   int8_t *xq_row =
@@ -481,18 +506,27 @@ int mantleCudaDecodeResidualRmsNormRows(
   if (!x || !norm_w || !out || n <= 0 || n_rows <= 0 ||
       (xq && (!xs || quant_cols <= 0 || quant_cols > n)))
     return cudaErrorInvalidValue;
-  // Only the quantise has per-element serial work worth more threads.
-  const int threads = n_rows == 1 && xq ? df_row_threads(n) : df_norm_threads(n);
+  // One quantised row with no BF16 rounding takes the wide block: only the
+  // quantise has per-element serial work worth more threads, and only without
+  // rounding may the sum order differ from the standalone RMSNorm kernels.
+  const bool wide = n_rows == 1 && xq && !round_x && !round_norm &&
+                    n <= 16 * DF_ROW_THREADS_MAX;
+  const int threads = wide ? df_row_threads(n) : df_norm_threads(n);
   const int per_thread = (n + threads - 1) / threads;
   const unsigned grid = static_cast<unsigned>(n_rows);
 #define DF_LAUNCH(K)                                                          \
   do {                                                                        \
-    if (n_rows == 1)                                                          \
-      df_residual_rmsnorm_kernel<K, false><<<1, threads, 0, stream>>>(        \
+    if (wide)                                                                 \
+      df_residual_rmsnorm_kernel<(K > 16 ? 16 : K), false, true>              \
+          <<<1, threads, 0, stream>>>(x, branch, post_w, norm_w, out, xq, xs, \
+                                      n, quant_cols, eps, res_scale, round_x, \
+                                      round_norm);                            \
+    else if (n_rows == 1)                                                     \
+      df_residual_rmsnorm_kernel<K, false, false><<<1, threads, 0, stream>>>( \
           x, branch, post_w, norm_w, out, xq, xs, n, quant_cols, eps,         \
           res_scale, round_x, round_norm);                                    \
     else                                                                      \
-      df_residual_rmsnorm_kernel<K, true><<<grid, threads, 0, stream>>>(      \
+      df_residual_rmsnorm_kernel<K, true, false><<<grid, threads, 0, stream>>>( \
           x, branch, post_w, norm_w, out, xq, xs, n, quant_cols, eps,         \
           res_scale, round_x, round_norm);                                    \
   } while (0)
