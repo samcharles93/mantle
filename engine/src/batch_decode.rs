@@ -169,11 +169,10 @@ impl PrefixCache {
 
     /// True when this model's attention caches can be cut to a prefix.
     fn shareable(model: &DenseModel) -> bool {
-        !CpuCheckpoint::zeroed_for(&model.instance).has_recurrent_state()
-            && model.instance.layers.iter().all(|l| l.attn_window == 0)
+        !model.needs_checkpoint() && model.instance.layers.iter().all(|l| l.attn_window == 0)
     }
 
-    /// Number of tokens in the cached prefix, for status reporting and tests.
+    /// Number of tokens in the cached prefix.
     pub fn cached_tokens(&self) -> usize {
         self.entry.as_ref().map_or(0, |entry| entry.tokens.len())
     }

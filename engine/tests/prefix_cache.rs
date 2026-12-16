@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use mantle_engine::batch_decode::{ContinuousBatcher, PrefixCache, SequenceState};
 use mantle_engine::forward::Model as DenseModel;
+use mantle_engine::kv::{AttnCache, KvDtype};
 use mantle_engine::loader::{LoadOptions, load_model};
 
 fn fixture(name: &str) -> PathBuf {
@@ -15,9 +16,16 @@ fn fixture(name: &str) -> PathBuf {
         .join("tiny-model/tiny.mcf")
 }
 
+fn load_with(name: &str, cache_type: KvDtype) -> DenseModel {
+    let options = LoadOptions {
+        cache_type,
+        ..LoadOptions::default()
+    };
+    DenseModel::new(load_model(fixture(name), 128, &options).expect("load")).expect("dense")
+}
+
 fn load(name: &str) -> DenseModel {
-    DenseModel::new(load_model(fixture(name), 128, &LoadOptions::default()).expect("load"))
-        .expect("dense")
+    load_with(name, KvDtype::F32)
 }
 
 fn relative(got: &[f32], want: &[f32]) -> f32 {
@@ -25,19 +33,19 @@ fn relative(got: &[f32], want: &[f32]) -> f32 {
     mantle_testkit::max_abs_diff_checked(got, want, "logits") / scale
 }
 
-#[test]
-fn a_seeded_sequence_matches_a_fresh_full_prefill() {
+fn check_seeded_parity(cache_type: KvDtype) {
     let prefix: Vec<i32> = vec![2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
     let suffix: Vec<i32> = vec![20, 21, 22, 23];
     let whole: Vec<i32> = [prefix.as_slice(), suffix.as_slice()].concat();
 
-    let mut reference = load("minicpm5_moe");
+    let mut reference = load_with("minicpm5_moe", cache_type);
     let want = reference.prefill(&whole).expect("ref prefill");
 
-    let mut control = load("minicpm5_moe");
+    let mut control = load_with("minicpm5_moe", cache_type);
     let without_prefix = control.prefill(&suffix).expect("control prefill");
 
-    let mut batcher = ContinuousBatcher::new(load("minicpm5_moe")).expect("batcher");
+    let mut batcher =
+        ContinuousBatcher::new(load_with("minicpm5_moe", cache_type)).expect("batcher");
     let mut probe = SequenceState::new(batcher.model());
     batcher
         .prefill_sequence(&mut probe, &prefix)
@@ -57,12 +65,78 @@ fn a_seeded_sequence_matches_a_fresh_full_prefill() {
 
     let residual = relative(&got, &want);
     let control_diff = relative(&got, &without_prefix);
-    eprintln!("seeded residual {residual:.2e}, control {control_diff:.2e}");
+    eprintln!("{cache_type:?}: seeded residual {residual:.2e}, control {control_diff:.2e}");
     assert!(
         control_diff > 1e-2,
         "control without the prefix is too close: {control_diff:.2e}"
     );
     assert!(residual < 1e-4, "seeded residual {residual:.2e}");
+}
+
+#[test]
+fn a_seeded_sequence_matches_a_fresh_full_prefill() {
+    check_seeded_parity(KvDtype::F32);
+    check_seeded_parity(KvDtype::F16);
+}
+
+#[test]
+fn a_live_solo_prefill_seeds_the_same_prefix() {
+    let prefix: Vec<i32> = vec![2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    let suffix: Vec<i32> = vec![20, 21, 22, 23];
+    let whole: Vec<i32> = [prefix.as_slice(), suffix.as_slice()].concat();
+
+    let mut reference = load("minicpm5_moe");
+    let want = reference.prefill(&whole).expect("ref prefill");
+
+    let mut live = load("minicpm5_moe");
+    live.prefill(&prefix).expect("live prefix prefill");
+    let mut cache = PrefixCache::new(64);
+    cache.observe_live(&live, &prefix, 0);
+    assert_eq!(cache.cached_tokens(), prefix.len());
+
+    let mut batcher = ContinuousBatcher::new(live).expect("batcher");
+    let (mut seeded, matched) = cache
+        .seed(batcher.model(), &whole)
+        .expect("prefix hits the live cache");
+    assert_eq!(matched, prefix.len());
+    let got = batcher
+        .prefill_sequence(&mut seeded, &whole[matched..])
+        .expect("suffix prefill");
+    let residual = relative(&got, &want);
+    eprintln!("live seeded residual {residual:.2e}");
+    assert!(residual < 1e-4, "live seeded residual {residual:.2e}");
+}
+
+#[test]
+fn a_miss_replaces_the_cached_prefix_and_a_hit_keeps_it() {
+    let first: Vec<i32> = vec![2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    let second: Vec<i32> = vec![30, 31, 32, 33, 34, 35, 36, 37, 38, 39];
+    let mut batcher = ContinuousBatcher::new(load("minicpm5_moe")).expect("batcher");
+    let mut cache = PrefixCache::new(64);
+
+    let mut probe = SequenceState::new(batcher.model());
+    batcher
+        .prefill_sequence(&mut probe, &first)
+        .expect("first prefill");
+    cache.observe(batcher.model(), &probe, &first, 0);
+    assert_eq!(cache.cached_tokens(), first.len());
+
+    let mut probe2 = SequenceState::new(batcher.model());
+    batcher
+        .prefill_sequence(&mut probe2, &second)
+        .expect("second prefill");
+    // A hit with no miss keeps the existing entry even when its prompt is
+    // longer than the cached prefix.
+    cache.observe(batcher.model(), &probe2, &second, 16);
+    assert_eq!(cache.cached_tokens(), first.len());
+    assert!(cache.seed(batcher.model(), &second).is_none());
+
+    // A miss replaces the entry so the next tenant gets cache hits.
+    cache.observe(batcher.model(), &probe2, &second, 0);
+    assert_eq!(cache.cached_tokens(), second.len());
+    assert!(cache.seed(batcher.model(), &first).is_none());
+    let (_, matched) = cache.seed(batcher.model(), &second).expect("second seeds");
+    assert_eq!(matched, second.len() - 1);
 }
 
 #[test]
@@ -106,4 +180,27 @@ fn recurrent_and_indexed_models_stay_uncached() {
         assert_eq!(cache.cached_tokens(), 0, "{name} must not be cached");
         assert!(cache.seed(batcher.model(), &prefix).is_none());
     }
+}
+
+#[test]
+fn a_sliding_window_model_stays_uncached() {
+    let prefix: Vec<i32> = vec![2, 3, 4, 5, 6, 7];
+    let mut instance =
+        load_model(fixture("minicpm5_moe"), 128, &LoadOptions::default()).expect("load instance");
+    let dtype = instance.config.cache_type;
+    for layer in &mut instance.layers {
+        layer.attn_type = "sliding_attention".to_string();
+        layer.attn_window = 8;
+        layer.attn_cache = AttnCache::new(dtype, layer.kv_stride(), 8);
+    }
+    let model = DenseModel::new(instance).expect("windowed dense");
+    let mut batcher = ContinuousBatcher::new(model).expect("windowed batcher");
+    let mut probe = SequenceState::new(batcher.model());
+    batcher
+        .prefill_sequence(&mut probe, &prefix)
+        .expect("prefix prefill");
+    let mut cache = PrefixCache::new(64);
+    cache.observe(batcher.model(), &probe, &prefix, 0);
+    assert_eq!(cache.cached_tokens(), 0);
+    assert!(cache.seed(batcher.model(), &prefix).is_none());
 }

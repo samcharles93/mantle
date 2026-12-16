@@ -791,11 +791,20 @@ pub(crate) mod tests {
             .map(|(i, name)| make_call(&format!("call_{}", i + 1), name))
             .collect();
         let starts = Mutex::new(Vec::new());
+        let finished = Mutex::new(Vec::new());
         let cancel = AtomicBool::new(false);
+        // Descending durations make completion order the reverse of call order,
+        // so a scheduler that returned completion order would fail the check.
+        let durations = [400u64, 300, 200, 100];
         let started = Instant::now();
         let results = run_tool_round(&calls, &cancel, 4, |call| {
+            let idx = call.function.name.as_bytes()[0] as usize - b'a' as usize;
             starts.lock().expect("lock").push(Instant::now());
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(durations[idx]));
+            finished
+                .lock()
+                .expect("lock")
+                .push(call.function.name.clone());
             ToolResult::ok(call.function.name.clone(), "ok")
         })
         .expect("round completes");
@@ -804,9 +813,43 @@ pub(crate) mod tests {
         let order: Vec<&str> = results.iter().map(|r| r.output.as_str()).collect();
         assert_eq!(order, ["a", "b", "c", "d"]);
         assert_eq!(starts.lock().expect("lock").len(), 4);
+        let finish_order = finished.lock().expect("lock").clone();
+        assert_eq!(
+            finish_order,
+            ["d", "c", "b", "a"],
+            "calls should overlap and finish out of call order"
+        );
         assert!(
-            elapsed < Duration::from_millis(300),
-            "4 x 100ms calls should overlap (serial >= 400ms), took {elapsed:?}"
+            elapsed < Duration::from_millis(800),
+            "calls summing to 1000ms should overlap, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn tool_round_stays_within_its_worker_bound() {
+        let calls: Vec<ToolCall> = (1..=6)
+            .map(|i| make_call(&format!("call_{i}"), "ls"))
+            .collect();
+        let cancel = AtomicBool::new(false);
+        let in_flight = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let started = Instant::now();
+        let results = run_tool_round(&calls, &cancel, 2, |call| {
+            let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(70));
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            ToolResult::ok(call.function.name.clone(), "ok")
+        })
+        .expect("round completes");
+        assert_eq!(results.len(), 6);
+        assert!(
+            peak.load(Ordering::SeqCst) <= 2,
+            "pool exceeded its worker bound"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(380),
+            "6 x 70ms over 2 workers should overlap (serial 420ms)"
         );
     }
 

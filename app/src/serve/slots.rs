@@ -2463,6 +2463,24 @@ pub(crate) mod tests {
         assert_eq!(slow_text, worker.join().unwrap().text);
     }
 
+    /// Re-runs this test in a child with the batch env scrubbed when the
+    /// caller's shell disables CPU batched prefill.
+    fn reexec_without_batch_env() -> bool {
+        if std::env::var_os("MANTLE_CPU_BATCHED_PREFILL").is_none()
+            && std::env::var_os("MANTLE_CPU_MAX_BATCH").is_none()
+        {
+            return false;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env_remove("MANTLE_CPU_BATCHED_PREFILL")
+            .env_remove("MANTLE_CPU_MAX_BATCH")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        true
+    }
+
     fn run_batch_jobs(opts: ServeLoadOpts, jobs: Vec<GenerateJob>) -> Vec<GenerateOutcome> {
         let mut session = TinyFixtureLoader
             .load("tiny", &tiny_path(), &opts)
@@ -2498,6 +2516,9 @@ pub(crate) mod tests {
 
     #[test]
     fn concurrent_requests_reuse_the_shared_prefix() {
+        if reexec_without_batch_env() {
+            return;
+        }
         let shared = "a".repeat(20);
         let mut jobs = vec![make_job(&shared), make_job(&format!("{shared}b"))];
 
@@ -2522,8 +2543,7 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn a_joining_request_reuses_the_solo_requests_prefix() {
+    fn run_join_round(opts: ServeLoadOpts) -> (GenerateOutcome, GenerateOutcome) {
         let shared = "a".repeat(20);
         let (slow_tx, mut slow_rx) = tokio_mpsc::channel(1024);
         let (fast_tx, mut fast_rx) = tokio_mpsc::channel(1024);
@@ -2538,7 +2558,7 @@ pub(crate) mod tests {
             tx: fast_tx,
         };
         let mut session = TinyFixtureLoader
-            .load("tiny", &tiny_path(), &stub_opts())
+            .load("tiny", &tiny_path(), &opts)
             .expect("load tiny");
         let capacity = session.batch_capacity();
         assert_eq!(capacity, 2);
@@ -2555,13 +2575,31 @@ pub(crate) mod tests {
             }
             out.expect("missing Done")
         };
-        let slow_out = done(&mut slow_rx);
-        let fast_out = done(&mut fast_rx);
+        (done(&mut slow_rx), done(&mut fast_rx))
+    }
+
+    #[test]
+    fn a_joining_request_reuses_the_solo_requests_prefix() {
+        if reexec_without_batch_env() {
+            return;
+        }
+        let mut off_opts = stub_opts();
+        off_opts.prefix_cache_tokens = 0;
+        let (cold_slow, cold_fast) = run_join_round(off_opts);
+
+        let mut on_opts = stub_opts();
+        on_opts.prefix_cache_tokens = 1024;
+        let (slow_out, fast_out) = run_join_round(on_opts);
+
         assert!(slow_out.output_tokens > 0);
+        assert_eq!(cold_fast.cached_tokens, 0);
         assert!(
             fast_out.cached_tokens >= 16,
             "joiner should reuse the solo prompt prefix, cached {}",
             fast_out.cached_tokens
         );
+        assert_eq!(slow_out.text, cold_slow.text, "slow text differs");
+        assert_eq!(fast_out.text, cold_fast.text, "joiner text differs");
+        assert_eq!(fast_out.output_tokens, cold_fast.output_tokens);
     }
 }
