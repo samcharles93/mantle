@@ -1,9 +1,10 @@
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use mantle_decoding::sampler::Sampler;
 
 use crate::generate::{Decoder, Generator, Model, Stats};
-use crate::lookup::PromptLookup;
+use crate::lookup::{LookupIndex, PromptLookup};
 
 /// Text encoder paired with [`Decoder`] for multi-turn [`Session`] runs.
 pub trait Encoder {
@@ -48,6 +49,12 @@ impl<M: Model, C: Encoder + Decoder> Session<M, C> {
     /// Draft by prompt lookup on later turns; `None` turns it off.
     pub fn set_lookup(&mut self, lookup: Option<PromptLookup>) {
         self.generator.set_lookup(lookup);
+    }
+
+    /// Attach a workspace token index to the prompt-lookup drafter. Does
+    /// nothing when lookup drafting is disabled.
+    pub fn set_lookup_index(&mut self, index: Option<Arc<LookupIndex>>) {
+        self.generator.set_lookup_index(index);
     }
 
     /// Replace sampling parameters for subsequent turns without dropping KV state.

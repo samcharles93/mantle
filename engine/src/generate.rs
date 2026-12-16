@@ -6,11 +6,12 @@
 //!   place.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mantle_decoding::sampler::{SampleDist, Sampler, SpeculativeDecision};
 
-use crate::lookup::{LookupDrafter, PromptLookup};
+use crate::lookup::{LookupDrafter, LookupIndex, PromptLookup};
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
@@ -463,6 +464,14 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         self.lookup = lookup.map(LookupDrafter::new);
     }
 
+    /// Attach a workspace token index to the prompt-lookup drafter. Does
+    /// nothing when lookup drafting is disabled.
+    pub fn set_lookup_index(&mut self, index: Option<Arc<LookupIndex>>) {
+        if let Some(drafter) = self.lookup.as_mut() {
+            drafter.set_index(index);
+        }
+    }
+
     pub fn context(&self) -> &[i32] {
         &self.context
     }
@@ -709,7 +718,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                 // this when the edge coincided with the step limit.
                 self.run_plain(next, limit, cancel, &mut stream, &mut stats)?;
             }
-        } else if let Some(mut drafter) = self.lookup {
+        } else if let Some(mut drafter) = self.lookup.take() {
             let run = self.run_lookup(&mut drafter, logits, limit, cancel, &mut stream, &mut stats);
             self.lookup = Some(drafter);
             run?;
@@ -1852,5 +1861,35 @@ mod tests {
         assert_eq!(got, want);
         assert_eq!(got, vec![0, 1, 4, 2, 7, 0, 1, 4, 2]);
         assert!(stats.spec_rounds > 0, "lookup never drafted");
+    }
+
+    #[test]
+    fn lookup_index_drafts_a_known_document_and_plain_run_matches_without_it() {
+        fn run(with_index: bool) -> (Vec<i32>, Stats, String) {
+            let mut g = Generator::new(ChainModel::new(), greedy(), FakeDecoder, vec![]);
+            g.set_lookup(Some(PromptLookup::new(4)));
+            if with_index {
+                let mut index = LookupIndex::new();
+                index.add_tokens(&[8, 3, 10, 9, 6]);
+                g.set_lookup_index(Some(Arc::new(index)));
+            }
+            let mut text = String::new();
+            let (out, stats) = g
+                .run(&[8], 4, Some(&mut |chunk| text.push_str(chunk)))
+                .unwrap();
+            assert_eq!(g.model().history, out, "model state diverged from context");
+            (out, stats, text)
+        }
+
+        let (plain, plain_stats, plain_text) = run(false);
+        let (indexed, indexed_stats, indexed_text) = run(true);
+        assert_eq!(indexed, vec![8, 3, 10, 9, 6]);
+        assert_eq!(indexed, plain);
+        assert_eq!(indexed_text, "<3><10><9><6>");
+        assert_eq!(indexed_text, plain_text);
+        assert_eq!(plain_stats.spec_rounds, 0);
+        assert_eq!(plain_stats.spec_accepted, 0);
+        assert_eq!(indexed_stats.spec_rounds, 1);
+        assert_eq!(indexed_stats.spec_accepted, 3);
     }
 }

@@ -407,6 +407,7 @@ struct ModelLoadOpts {
     draft_tokens: usize,
     draft_confidence: f64,
     lookup: usize,
+    lookup_index: Option<PathBuf>,
     tokenizer_paths: TokenizerPaths,
     verify: String,
     verify_key: Option<String>,
@@ -428,6 +429,9 @@ pub(crate) fn load(
     if cli.lookup > 0 && (cli.mtp || cli.draft_model.is_some()) {
         return Err("--lookup cannot be combined with --mtp or --draft-model".into());
     }
+    if cli.lookup == 0 && cli.lookup_index.is_some() {
+        return Err("--lookup-index requires --lookup".into());
+    }
     let mtp_steps = cli
         .mtp_steps
         .or((cli.draft_tokens > 0).then_some(cli.draft_tokens));
@@ -446,6 +450,7 @@ pub(crate) fn load(
         draft_tokens: cli.draft_tokens,
         draft_confidence: cli.draft_confidence,
         lookup: cli.lookup,
+        lookup_index: cli.lookup_index.clone(),
         tokenizer_paths: TokenizerPaths {
             tokenizer_json: cli.tokenizer_json.clone(),
             tokenizer_config: cli.tokenizer_config.clone(),
@@ -486,6 +491,7 @@ pub(crate) fn load_for_serve(
         draft_tokens: 0,
         draft_confidence: 0.0,
         lookup: serve.lookup,
+        lookup_index: None,
         tokenizer_paths: TokenizerPaths::default(),
         verify: serve.verify.clone(),
         verify_key: serve.verify_key.clone(),
@@ -547,6 +553,10 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
         opts.verify_key.as_deref(),
     )?;
     let tokenizer = Arc::new(tokenizer);
+    let lookup_index = match (opts.lookup_index.as_deref(), opts.lookup) {
+        (Some(dir), n) if n > 0 => Some(Arc::new(crate::lookup_index::build(dir, &tokenizer)?)),
+        _ => None,
+    };
     let sampler = Sampler::new(build_sampler_config(
         opts.sampling,
         &gen_defaults,
@@ -586,6 +596,7 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
                 .map(|handle| Box::new(move || handle.report()) as ProfileReport);
             let mut session = Session::new(*device, sampler, codec, stop);
             session.set_lookup((opts.lookup > 0).then(|| PromptLookup::new(opts.lookup)));
+            session.set_lookup_index(lookup_index);
             return Ok(live(boxed(session, &tokenizer), profile, "cuda"));
         }
         Engine::Cpu(mut instance) => {
@@ -657,6 +668,7 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
                     cpu_notices(context, lowered, kv_bytes);
                     let mut session = Session::new(model, sampler, codec, stop);
                     session.set_lookup(lookup);
+                    session.set_lookup_index(lookup_index);
                     boxed(session, &tokenizer)
                 }
             }
@@ -809,6 +821,20 @@ pub(crate) fn stream_turn(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn lookup_index_requires_lookup() {
+        let cli = run_args(&["--lookup-index", "workspace"]);
+        let err = load(
+            Path::new("missing.mcf"),
+            &cli,
+            &config::Config::default(),
+            1,
+        )
+        .err()
+        .expect("must refuse");
+        assert!(err.to_string().contains("--lookup"), "{err}");
+    }
 
     #[test]
     fn steps_are_capped_to_the_room_left_in_the_context() {

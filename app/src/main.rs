@@ -36,6 +36,7 @@ mod human;
 mod importance;
 mod inspect;
 mod keys;
+mod lookup_index;
 mod pack;
 mod paths;
 mod probe;
@@ -459,6 +460,10 @@ struct RunArgs {
     /// Faster when the reply repeats it, as code edits do. 0 turns it off
     #[arg(long = "lookup", default_value_t = 0, help_heading = ADVANCED)]
     lookup: usize,
+
+    /// Directory of workspace files to index for prompt-lookup drafting
+    #[arg(long = "lookup-index", value_name = "DIR", help_heading = ADVANCED)]
+    lookup_index: Option<PathBuf>,
 
     /// Integrity check on load: `auto` (fast metadata check), `fast`, `full` (all weights), or `off`
     #[arg(
@@ -1989,6 +1994,17 @@ mod tests {
                 "{flag}"
             );
         }
+    }
+
+    #[test]
+    fn lookup_index_is_an_optional_run_directory() {
+        let args = run_args(&["--lookup", "4", "--lookup-index", "/tmp/workspace"]);
+        assert_eq!(args.lookup, 4);
+        assert_eq!(
+            args.lookup_index.as_deref(),
+            Some(Path::new("/tmp/workspace"))
+        );
+        assert!(run_args(&[]).lookup_index.is_none());
     }
 
     #[test]

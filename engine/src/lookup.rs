@@ -7,6 +7,96 @@
 //! [`LookupDrafter`] shortens drafts and demands longer matches while they
 //! miss, and relaxes again once they hit.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
+const DEFAULT_MAX_TOKENS: usize = 512 * 1024;
+const INDEX_MAX_NGRAM: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct NgramKey {
+    len: u8,
+    tokens: [i32; INDEX_MAX_NGRAM],
+}
+
+impl NgramKey {
+    fn from_slice(tokens: &[i32]) -> Self {
+        let mut padded = [0; INDEX_MAX_NGRAM];
+        padded[..tokens.len()].copy_from_slice(tokens);
+        Self {
+            len: tokens.len() as u8,
+            tokens: padded,
+        }
+    }
+}
+
+/// A bounded, pre-tokenized corpus of documents for prompt-lookup drafting.
+///
+/// Each document is indexed separately so a proposal never crosses from one
+/// document into the next, and a later document overwrites an earlier one for
+/// the same n-gram.
+#[derive(Debug)]
+pub struct LookupIndex {
+    max_tokens: usize,
+    tokens_len: usize,
+    docs: Vec<Vec<i32>>,
+    grams: HashMap<NgramKey, (usize, usize)>,
+}
+
+impl Default for LookupIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LookupIndex {
+    /// An empty index holding up to 512K tokens.
+    pub fn new() -> Self {
+        Self::with_max_tokens(DEFAULT_MAX_TOKENS)
+    }
+
+    /// An empty index that refuses tokens once it holds `max_tokens`.
+    pub fn with_max_tokens(max_tokens: usize) -> Self {
+        Self {
+            max_tokens,
+            tokens_len: 0,
+            docs: Vec::new(),
+            grams: HashMap::new(),
+        }
+    }
+
+    /// Add one document, returning how many of its tokens fit.
+    pub fn add_tokens(&mut self, tokens: &[i32]) -> usize {
+        let take = tokens
+            .len()
+            .min(self.max_tokens.saturating_sub(self.tokens_len));
+        if take == 0 {
+            return 0;
+        }
+        let doc = tokens[..take].to_vec();
+        let doc_index = self.docs.len();
+        for n in 2..=INDEX_MAX_NGRAM.min(doc.len()) {
+            // `pos` is the position after the n-gram, so only positions with
+            // at least one continuation token are indexed.
+            for pos in n..doc.len() {
+                self.grams
+                    .insert(NgramKey::from_slice(&doc[pos - n..pos]), (doc_index, pos));
+            }
+        }
+        self.tokens_len += take;
+        self.docs.push(doc);
+        take
+    }
+
+    pub fn tokens_len(&self) -> usize {
+        self.tokens_len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tokens_len == 0
+    }
+}
+
 /// Lookup settings. `max_draft` is the longest proposal; the n-gram bounds
 /// set how much of the context's tail must match before copying.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,12 +125,13 @@ impl PromptLookup {
 /// the length, up to `max_draft`, and lowers the floor back to `min_ngram`.
 /// A partial acceptance leaves both alone: the source was right for a while,
 /// so neither signal is clear.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct LookupDrafter {
     lookup: PromptLookup,
     len: usize,
     floor: usize,
     min_len: usize,
+    index: Option<Arc<LookupIndex>>,
 }
 
 impl LookupDrafter {
@@ -52,7 +143,21 @@ impl LookupDrafter {
             len: lookup.max_draft,
             floor: lookup.min_ngram,
             min_len: 1,
+            index: None,
         }
+    }
+
+    /// Start with an optional workspace index to consult when the context
+    /// itself has no match.
+    pub fn with_index(lookup: PromptLookup, index: Option<Arc<LookupIndex>>) -> Self {
+        Self {
+            index,
+            ..Self::new(lookup)
+        }
+    }
+
+    pub fn set_index(&mut self, index: Option<Arc<LookupIndex>>) {
+        self.index = index;
     }
 
     /// Never shrink a draft below `min_len` tokens (nor past `max_draft`),
@@ -95,6 +200,22 @@ impl LookupDrafter {
                     };
                     out.push(tok);
                 }
+                return;
+            }
+        }
+        let Some(index) = &self.index else {
+            return;
+        };
+        let max_ngram = self.lookup.max_ngram.min(INDEX_MAX_NGRAM);
+        for n in (self.floor..=max_ngram).rev() {
+            if ctx.len() < n {
+                continue;
+            }
+            let suffix = &ctx[ctx.len() - n..];
+            if let Some(&(doc_index, pos)) = index.grams.get(&NgramKey::from_slice(suffix)) {
+                let doc = &index.docs[doc_index];
+                let end = pos.saturating_add(self.len).min(doc.len());
+                out.extend_from_slice(&doc[pos..end]);
                 return;
             }
         }
@@ -231,5 +352,100 @@ mod tests {
         let mut short = LookupDrafter::new(PromptLookup::new(2));
         short.set_min_len(3);
         assert_eq!(short.len, 2, "clamped to max_draft");
+    }
+
+    fn with_docs(lookup: PromptLookup, docs: &[&[i32]]) -> LookupDrafter {
+        let mut index = LookupIndex::new();
+        for doc in docs {
+            index.add_tokens(doc);
+        }
+        LookupDrafter::with_index(lookup, Some(Arc::new(index)))
+    }
+
+    #[test]
+    fn index_proposes_when_the_context_has_no_match() {
+        let drafter = with_docs(PromptLookup::new(2), &[&[8, 3, 10, 9, 6]]);
+        assert_eq!(propose_with(&drafter, &[8, 3]), vec![10, 9]);
+    }
+
+    #[test]
+    fn context_match_wins_over_an_index_match() {
+        let lookup = PromptLookup {
+            min_ngram: 2,
+            max_ngram: 2,
+            max_draft: 1,
+        };
+        let drafter = with_docs(lookup, &[&[2, 3, 20]]);
+        let ctx = [2, 3, 10, 2, 3];
+        assert_eq!(propose_with(&drafter, &ctx), vec![10]);
+    }
+
+    #[test]
+    fn index_proposals_stop_at_the_document_boundary() {
+        let drafter = with_docs(PromptLookup::new(4), &[&[1, 2, 3, 4], &[5, 6, 7, 8]]);
+        assert_eq!(propose_with(&drafter, &[1, 2]), vec![3, 4]);
+    }
+
+    #[test]
+    fn later_documents_overwrite_earlier_ones() {
+        let drafter = with_docs(PromptLookup::new(4), &[&[1, 2, 3, 4], &[9, 9, 1, 2, 7, 8]]);
+        assert_eq!(propose_with(&drafter, &[1, 2]), vec![7, 8]);
+    }
+
+    #[test]
+    fn corpus_cap_refuses_further_tokens() {
+        let mut index = LookupIndex::with_max_tokens(4);
+        assert!(index.is_empty());
+        assert_eq!(index.add_tokens(&[1, 2, 3]), 3);
+        assert_eq!(index.tokens_len(), 3);
+        assert!(!index.is_empty());
+        assert_eq!(index.add_tokens(&[4, 5, 6]), 1);
+        assert_eq!(index.tokens_len(), 4);
+        assert_eq!(index.add_tokens(&[7, 8]), 0);
+        assert_eq!(index.tokens_len(), 4);
+
+        let drafter = LookupDrafter::with_index(PromptLookup::new(4), Some(Arc::new(index)));
+        assert_eq!(propose_with(&drafter, &[1, 2]), vec![3]);
+        assert_eq!(propose_with(&drafter, &[3, 4]), Vec::<i32>::new());
+
+        let mut empty = LookupIndex::with_max_tokens(0);
+        assert!(empty.is_empty());
+        assert_eq!(empty.add_tokens(&[1, 2, 3]), 0);
+    }
+
+    #[test]
+    fn drafter_adapts_on_index_hits_and_misses() {
+        let mut drafter = with_docs(
+            PromptLookup::new(8),
+            &[&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]],
+        );
+        assert_eq!(propose_with(&drafter, &[1, 2]).len(), 8);
+
+        drafter.record(8, 0);
+        assert_eq!((drafter.len, drafter.floor), (4, 3));
+        assert_eq!(propose_with(&drafter, &[1, 2]), Vec::<i32>::new());
+        assert_eq!(propose_with(&drafter, &[1, 2, 3]), vec![4, 5, 6, 7]);
+
+        drafter.record(4, 4);
+        assert_eq!((drafter.len, drafter.floor), (8, 2));
+        assert_eq!(propose_with(&drafter, &[1, 2]).len(), 8);
+    }
+
+    #[test]
+    fn empty_and_disabled_indexes_propose_nothing() {
+        let empty =
+            LookupDrafter::with_index(PromptLookup::new(4), Some(Arc::new(LookupIndex::new())));
+        assert_eq!(propose_with(&empty, &[1, 2]), Vec::<i32>::new());
+
+        let short = with_docs(PromptLookup::new(4), &[&[1, 2]]);
+        assert_eq!(propose_with(&short, &[1, 2]), Vec::<i32>::new());
+
+        let off = with_docs(PromptLookup::new(0), &[&[1, 2, 3, 4]]);
+        assert_eq!(propose_with(&off, &[1, 2]), Vec::<i32>::new());
+
+        let mut cleared = with_docs(PromptLookup::new(4), &[&[1, 2, 3, 4]]);
+        assert_eq!(propose_with(&cleared, &[1, 2]), vec![3, 4]);
+        cleared.set_index(None);
+        assert_eq!(propose_with(&cleared, &[1, 2]), Vec::<i32>::new());
     }
 }
