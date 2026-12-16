@@ -18,6 +18,10 @@ just build-cuda     # + CUDA      -> target/release/mantle (and target/release/m
 just install        # install CPU binary to ~/.local/bin/mantle
 just install-cuda   # install CUDA binary to ~/.local/bin/mantle
 
+# Without `just`:
+cargo build --release -p mantle-app                  # CPU-only
+cargo build --release -p mantle-app --features cuda  # + CUDA (MANTLE_CUDA_ARCH=all for portable fatbins)
+
 mantle config init   # then set models_dir in the file it prints
 mantle ls            # the models, grouped by family
 ```
@@ -29,6 +33,7 @@ CPU-only and CUDA builds are selected at compile time (`--features cuda`). Passi
 ```sh
 mantle                                  # pick a model from a menu, then talk to it
 mantle run granite                      # pick one of granite's variants, then talk
+mantle run --models-path ./LFM3-1.7B-MCF  # pick from a directory of .mcf files
 mantle run granite-4.2-3b.k4            # talk to that model
 mantle run granite-4.2-3b.k4 "Hello"    # one answer, then exit (also -p "Hello")
 echo "Hello" | mantle run granite-4.2-3b.k4
@@ -36,7 +41,7 @@ mantle run granite-4.2-3b.k4 --continue "And then?"   # carry on the last conver
 mantle run -m LFM3-1.7B -m LFM3-1.7B.k4 "Explain KV caches"   # same prompt, both models, a table
 ```
 
-A model is named by its file name without `.mcf`, the start of one, or a path.
+A model is named by its file name without `.mcf`, the start of one, or a path. Pass `--models-path <dir>` to override `models_dir` for one command, and `--cache-type q8` (`-ct q8`) for half-size 8-bit KV cache on CUDA.
 When a name matches several files, a terminal shows a menu with each file's
 size, quantisation and whether it fits in memory; a script gets exit status 2
 and the list. `default_model` in the config file is used when no model is given
@@ -109,7 +114,7 @@ Endpoints:
 - `POST /v1/chat/completions` — Chat Completions (SSE streaming, `stream_options.include_usage`)
 - `POST /v1/decisions` — zero-decode logit scoring for `predicate`, `choice`, and `score` questions
 
-Requests run in a dynamic Main Slot (unloaded before loading a replacement, with optional `--idle-unload <seconds>`). Pass `--decide-model` to pin a separate model for `/v1/decisions` without evicting the Main Slot. Use `--host`, `--port` (default `127.0.0.1:8080`), `--backend`, `--max-context`, `--queue-limit`, and `--max-responses` to configure serving limits.
+Requests run in a dynamic Main Slot (unloaded before loading a replacement, with optional `--idle-unload <seconds>`) with continuous batching up to 16 concurrent sequences on CPU and CUDA (attention, `short_conv`, and `delta_net` architectures). Pass `--decide-model` to pin a separate model for `/v1/decisions` without evicting the Main Slot. Use `--host`, `--port` (default `127.0.0.1:8080`), `--backend`, `--max-context`, `--queue-limit`, and `--max-responses` to configure serving limits.
 
 ## Pack & quantise containers
 
@@ -122,10 +127,20 @@ mantle quantize --input "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" \
     --output /tmp/LFM3-1.7B.k4.mcf \
     --method k4
 
-# Mixed-precision allocation pipeline
-mantle probe -m "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" --text-file prose.txt --tokens 128 --out /tmp/probe.json
-mantle allocate --probe /tmp/probe.json --budget-bytes 900000000 --out /tmp/alloc.json
-mantle quantize --input "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" --output /tmp/LFM3.mixed.mcf --assignments /tmp/alloc.json
+# Mixed-precision + GPTQ Hessian calibration pipeline
+mantle probe -m "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" \
+    --text-file cal.txt --tokens 4096 --chunk 256 --rows 128 \
+    --methods nq4-32,q8 \
+    --calibration-out /tmp/cal.safetensors \
+    --out /tmp/probe.json
+mantle allocate --probe /tmp/probe.json --budget-bytes 1153433600 \
+    --allow nq4-32,q8 \
+    --pin "model.embed_tokens.weight=q8" \
+    --out /tmp/alloc.json
+mantle quantize --input "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" \
+    --output /tmp/LFM3-1.7B.nq4-32-q8.mcf \
+    --assignments /tmp/alloc.json \
+    --calibration /tmp/cal.safetensors --damp 0.3 --act-order
 ```
 
 `probe` runs the sample text through the model on the CPU and scores every 2-D weight under each method on the inputs it actually received. `--rows` sets how many inputs each weight keeps, sampled evenly across the whole text, so a longer sample helps every weight and not just the rarely picked experts. In a mixture-of-experts model, an expert the router never picks on the sample is scored on *off-route* inputs instead, meaning the inputs it would have received had it been picked, and the table lists those tensors under `off_route`. A tensor the forward pass never reaches at all is left out of the table, and `allocate` gives it `--default`.
@@ -170,17 +185,25 @@ mantle trace -m "$MANTLE_MODELS_DIR/LFM3-1.7B.k4.mcf" \
     --out /tmp/trace.json \
     --summary-out /tmp/summary.json
 
-# Benchmark throughput
+# Benchmark throughput (single-sequence, realistic multi-turn preset, continuous batching, per-op GPU profile)
 mantle benchmark -m "$MANTLE_MODELS_DIR/LFM3-1.7B.k4.mcf" -n 128 --runs 3 --warmup 1
+mantle benchmark -m "$MANTLE_MODELS_DIR/LFM3-1.7B.k4.mcf" --backend cuda --preset chat-2k --cold
+mantle benchmark -m "$MANTLE_MODELS_DIR/LFM3-1.7B.k4.mcf" --backend cuda -b 16 -n 128
+mantle benchmark -m "$MANTLE_MODELS_DIR/granite-4.2-3b.k4.mcf" --backend cuda --cache-type q8 --profile
 
 # Container inspection
 mantle inspect -m "$MANTLE_MODELS_DIR/Inkling-2-Mini.mcf" | head -20
 mantle show -m "$MANTLE_MODELS_DIR/Inkling-2-Mini.mcf"
 ```
 
-## Profiling
+## Documentation & models
 
-See [docs/profiling.md](docs/profiling.md) for `nsys` and `ncu` on the CUDA path and for comparing against llama.cpp.
+- [Architecture capability matrix](docs/architecture-matrix.md) — supported specs across CPU/CUDA prefill, continuous batching, CUDA graphs, and MTP
+- [Model Container Format (`model-container-file.md`)](model-container-file.md) — binary layout, sections, alignment, and security invariants
+- [Profiling (`docs/profiling.md`)](docs/profiling.md) — `--profile`, `nsys`, `ncu`, and llama.cpp comparisons
+- [Long-context decode (`docs/long-context-decode.md`)](docs/long-context-decode.md) & [Decode GQA investigation (`docs/decode-gqa-investigation.md`)](docs/decode-gqa-investigation.md)
+- [Security & hosting (`docs/security-hosting.md`)](docs/security-hosting.md) — BLAKE3 manifests, Ed25519 signing, and registry verification
+- Pre-packed `.mcf` models on Hugging Face: [`huggingface.co/models?other=mantle`](https://huggingface.co/models?other=mantle)
 
 ## Checks & tests
 

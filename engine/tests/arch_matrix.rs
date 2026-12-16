@@ -117,19 +117,19 @@ fn entries() -> Vec<Entry> {
             spec_fn: "lfm2_spec",
             spec: lfm2_spec,
             profile: Profile::ShortConv,
-            notes: "`short_conv` (CPU CB supported; CUDA CB pending)",
+            notes: "`short_conv` (CPU & CUDA CB supported)",
         },
         Entry {
             spec_fn: "lfm2_moe_spec",
             spec: lfm2_moe_spec,
             profile: Profile::ShortConv,
-            notes: "`short_conv` + MoE (CPU CB supported; CUDA CB pending)",
+            notes: "`short_conv` + MoE (CPU & CUDA CB supported)",
         },
         Entry {
             spec_fn: "lfm3_spec",
             spec: lfm3_spec,
             profile: Profile::ShortConv,
-            notes: "`short_conv` + zero-tail RoPE (CPU CB supported; CUDA CB pending)",
+            notes: "`short_conv` + zero-tail RoPE (CPU & CUDA CB supported)",
         },
         Entry {
             spec_fn: "lfm3_vl_spec",
@@ -327,6 +327,11 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
     match profile {
         Profile::ShortConv => {
             layer.is_recurrent = true;
+            layer.head_kv = 0;
+            layer.wq = None;
+            layer.wk = None;
+            layer.wv = None;
+            layer.wo = None;
             layer.short_conv = Some(ShortConvLayer {
                 kernel: ConvKernel {
                     name: "sc_k".into(),
@@ -570,7 +575,14 @@ fn evaluate_all() -> Vec<Row> {
 
             let cuda_prefill = (is_decoder && !matches!(entry.profile, Profile::Mamba))
                 || matches!(entry.profile, Profile::InklingLooped);
-            let cuda_cb = matches!(entry.profile, Profile::Dense | Profile::RingKv);
+            let cuda_cb = matches!(
+                entry.profile,
+                Profile::Dense
+                    | Profile::RingKv
+                    | Profile::ShortConv
+                    | Profile::DeltaNet
+                    | Profile::FusedQGate
+            );
             let cuda_graphs = (is_decoder && !matches!(entry.profile, Profile::Mamba))
                 || matches!(entry.profile, Profile::InklingLooped);
             let mtp = spec.prediction.is_some()

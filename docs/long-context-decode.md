@@ -28,7 +28,7 @@ At this commit the split decode kernel grouped up to four query heads per warp. 
 
 ## Follow-up
 
-Experiments 1 and 2 of the original list (profiling the 16k scan, and sharing KV reads across a five-head group) are recorded in [Decode GQA investigation](decode-gqa-investigation.md). Comparing q8 and f16 KV at depth hasn't been measured. Any speed change should be gated as that document describes: logits against the f16 baseline across depths and GQA shapes, a measured error bound, and a wrong-input residual beside it.
+Experiments 1 and 2 of the original list (profiling the 16k scan, and sharing KV reads across a five-head group) are recorded in [Decode GQA investigation](decode-gqa-investigation.md). As of `v1.3.0`, the cooperative pipelined GQA decode kernel in that document reaches 172.19 GB/s (89.85% of DRAM peak) and beats `llama-bench` at all four depths (`80.70 / 72.06 / 58.67 / 44.29 tok/s` vs `69.77 / 65.37 / 53.88 / 42.86`), with `q8` KV measured at `44.95 tok/s` at 16k. Any further speed change should keep the same gate: logits against the f16 baseline across depths and GQA shapes, a measured error bound, and a wrong-input residual beside it.
 
 ## Reproduce
 
