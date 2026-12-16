@@ -17,7 +17,8 @@ use mantle_engine::runner::Runner;
 use mantle_tokenizer::from_mcf::TokenizerPaths;
 
 use crate::benchmark_conv::{
-    load_conversation_file, preset_messages, split_turn_boundary, turn_split_probe_messages,
+    load_conversation_file, preset_messages, preset_tools, split_turn_boundary,
+    turn_split_probe_messages,
 };
 use crate::turn::ProfileReport;
 use crate::{
@@ -85,10 +86,11 @@ pub struct BenchmarkArgs {
     #[arg(long = "conversation", value_name = "PATH", conflicts_with = "preset")]
     pub conversation: Option<std::path::PathBuf>,
 
-    /// Built-in realistic multi-turn conversation preset
+    /// Built-in conversation preset (`chat-2k`, `chat-4k`, or the read-only
+    /// tool-calling loop `agent-2k`)
     #[arg(
         long = "preset",
-        value_parser = ["chat-2k", "chat-4k"],
+        value_parser = ["chat-2k", "chat-4k", "agent-2k"],
         conflicts_with = "conversation"
     )]
     pub preset: Option<String>,
@@ -357,10 +359,10 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
     if stat.is_dir() || !is_mcf {
         return Err("benchmark only supports .mcf files".into());
     }
-    let conv_messages = match (&args.conversation, &args.preset) {
-        (Some(path), _) => Some(load_conversation_file(path)?),
-        (_, Some(preset)) => Some(preset_messages(preset)?),
-        (None, None) => None,
+    let (conv_messages, conv_tools) = match (&args.conversation, &args.preset) {
+        (Some(path), _) => (Some(load_conversation_file(path)?), Vec::new()),
+        (_, Some(preset)) => (Some(preset_messages(preset)?), preset_tools(preset)),
+        (None, None) => (None, Vec::new()),
     };
     let effective_max_context =
         if args.preset.as_deref() == Some("chat-4k") && args.max_context == 4096 {
@@ -417,7 +419,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or(&args.prompt);
         let full_text = render_messages_prompt(
             messages,
-            &[],
+            &conv_tools,
             fallback,
             &tokenizer,
             &tok_cfg,
@@ -432,7 +434,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
         let probe_msgs = turn_split_probe_messages(messages);
         let probe_text = render_messages_prompt(
             &probe_msgs,
-            &[],
+            &conv_tools,
             fallback,
             &tokenizer,
             &tok_cfg,
@@ -971,8 +973,10 @@ mod tests {
     use std::path::Path;
 
     use clap::Parser;
+    use mantle_app::template::{Engine, RenderOptions, render};
 
     use super::*;
+    use crate::benchmark_conv::roundtripped_tool_calls;
 
     fn sample(prompt_tps: f64, gen_tps: f64, total_tps: f64, ms: u64, tokens: usize) -> RunResult {
         RunResult {
@@ -1103,7 +1107,11 @@ mod tests {
 
     #[test]
     fn batches_require_cold_conversations_and_exact_step_counts() {
-        for source in [["--preset", "chat-2k"], ["--conversation", "chat.json"]] {
+        for source in [
+            ["--preset", "chat-2k"],
+            ["--preset", "agent-2k"],
+            ["--conversation", "chat.json"],
+        ] {
             let mut args = parse(&source);
             args.mtp = false;
             args.mtp_steps = None;
@@ -1144,6 +1152,10 @@ mod tests {
         let conv_args = parse(&["--preset", "chat-2k", "--cold"]);
         assert_eq!(conv_args.preset.as_deref(), Some("chat-2k"));
         assert!(conv_args.cold);
+        assert_eq!(
+            parse(&["--preset", "agent-2k"]).preset.as_deref(),
+            Some("agent-2k")
+        );
 
         let file_args = parse(&["--conversation", "chat.json"]);
         assert_eq!(
@@ -1187,9 +1199,115 @@ mod tests {
 
         let p2 = preset_messages("chat-2k").unwrap();
         let p4 = preset_messages("chat-4k").unwrap();
+        let agent = preset_messages("agent-2k").unwrap();
         assert!(p4.len() > p2.len());
         assert_eq!(p2.last().unwrap().role, "user");
         assert_eq!(p4.last().unwrap().role, "user");
+        assert_eq!(agent.first().unwrap().role, "system");
+        assert_eq!(agent.last().unwrap().role, "user");
+        assert!(preset_tools("chat-2k").is_empty());
+        assert!(preset_tools("chat-4k").is_empty());
+        assert_eq!(
+            preset_tools("agent-2k").len(),
+            mantle_app::tools::ToolSet::read_only().names().len()
+        );
+
+        let mut call_ids = Vec::new();
+        let mut result_ids = Vec::new();
+        let mut assistant_tool_turns = 0;
+        for (i, m) in agent.iter().enumerate() {
+            match m.role.as_str() {
+                "system" | "user" => assert!(m.tool_calls.is_empty(), "message {i}"),
+                "assistant" => {
+                    assert!(!m.tool_calls.is_empty(), "message {i} makes no calls");
+                    if i + 1 < agent.len() {
+                        assert_eq!(
+                            agent[i + 1].role,
+                            "tool",
+                            "message {i} is not followed by tool results"
+                        );
+                    }
+                    assistant_tool_turns += 1;
+                }
+                "tool" => {
+                    assert!(
+                        matches!(agent[i - 1].role.as_str(), "assistant" | "tool"),
+                        "tool result {i} does not follow an assistant turn"
+                    );
+                    result_ids.push(m.tool_call_id.clone());
+                }
+                other => panic!("unexpected role {other:?}"),
+            }
+            for call in &m.tool_calls {
+                assert!(
+                    matches!(call.function.name.as_str(), "read" | "grep" | "find" | "ls"),
+                    "unexpected tool {}",
+                    call.function.name
+                );
+                assert!(call.function.arguments.is_some(), "no arguments");
+                assert!(!call.id.is_empty());
+                call_ids.push(call.id.clone());
+            }
+        }
+        assert!((2..=4).contains(&assistant_tool_turns));
+        assert_eq!(call_ids, result_ids, "every call has one matching result");
+    }
+
+    fn render_preset(name: &str, arch: &str) -> String {
+        let messages = preset_messages(name).unwrap();
+        let tools = preset_tools(name);
+        let rendered = render(&RenderOptions {
+            arch,
+            engine: Engine::Ported,
+            messages: &messages,
+            tools: &tools,
+            add_generation_prompt: true,
+            ..RenderOptions::default()
+        })
+        .expect("render preset");
+        assert!(rendered.matched, "no renderer matched {name}");
+        rendered.output
+    }
+
+    #[test]
+    fn agent_preset_renders_tool_calls_round_trip_and_matches_chat_2k_size() {
+        let agent = preset_messages("agent-2k").unwrap();
+        let tools = preset_tools("agent-2k");
+        let declared: usize = agent.iter().map(|m| m.tool_calls.len()).sum();
+
+        for arch in ["qwen3", "lfm2"] {
+            let rendered = render_preset("agent-2k", arch);
+            for tool in &tools {
+                let name = tool
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|v| v.as_str())
+                    .expect("tool name");
+                assert!(rendered.contains(name), "rendered prompt lacks tool {name}");
+            }
+            assert_eq!(
+                roundtripped_tool_calls(&rendered, &agent),
+                declared,
+                "every preset tool call should round-trip through {arch}"
+            );
+            let mut wrong = agent.clone();
+            wrong[2].tool_calls[0].function.name = "delete".to_string();
+            assert!(
+                roundtripped_tool_calls(&rendered, &wrong) < declared,
+                "a changed call must not count as a round-trip through {arch}"
+            );
+        }
+
+        let agent_prompt = render_preset("agent-2k", "qwen3");
+        assert!(agent_prompt.contains("<tools>") && agent_prompt.contains("</tools>"));
+        assert!(agent_prompt.contains("<tool_response>"));
+        let chat2k = render_preset("chat-2k", "qwen3");
+        let ratio = agent_prompt.chars().count() as f64 / chat2k.chars().count() as f64;
+        assert!(
+            (0.7..=1.4).contains(&ratio),
+            "agent-2k is {:.2}x the size of chat-2k",
+            ratio
+        );
     }
 
     #[test]

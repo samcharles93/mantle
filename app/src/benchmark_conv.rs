@@ -3,7 +3,10 @@
 
 use std::path::Path;
 
-use mantle_app::template::{Message, Value};
+use mantle_app::template::{Message, ToolCall, ToolCallFunction, Value};
+use mantle_app::tools::ToolSet;
+#[cfg(test)]
+use mantle_app::tools::parse::parse_tool_calls;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -17,6 +20,36 @@ fn msg(role: &str, content: &str) -> Message {
     Message {
         role: role.to_string(),
         content: Some(Value::String(content.to_string())),
+        ..Default::default()
+    }
+}
+
+fn tool_call(id: &str, name: &str, arguments: impl Into<Value>) -> ToolCall {
+    ToolCall {
+        id: id.to_string(),
+        call_type: "function".to_string(),
+        function: ToolCallFunction {
+            name: name.to_string(),
+            arguments: Some(arguments.into()),
+        },
+    }
+}
+
+fn assistant_tool_turn(content: Option<&str>, calls: Vec<ToolCall>) -> Message {
+    Message {
+        role: "assistant".to_string(),
+        content: content.map(|s| Value::String(s.to_string())),
+        tool_calls: calls,
+        ..Default::default()
+    }
+}
+
+fn tool_result(call_id: &str, name: &str, output: &str) -> Message {
+    Message {
+        role: "tool".to_string(),
+        content: Some(Value::String(output.to_string())),
+        name: name.to_string(),
+        tool_call_id: call_id.to_string(),
         ..Default::default()
     }
 }
@@ -57,8 +90,13 @@ fn validate_messages(messages: &[Message]) -> Result<(), String> {
 
 /// Builds the built-in multi-turn engineering conversation preset (`chat-2k` or
 /// `chat-4k`), sized so `chat-2k` crosses sliding-window and QSA thresholds
-/// (~2.2k-2.7k history tokens) and `chat-4k` reaches ~4.2k-4.8k history tokens.
+/// (~2.2k-2.7k history tokens) and `chat-4k` reaches ~4.2k-4.8k history tokens,
+/// or the `agent-2k` read-only tool-calling loop preset, sized close to
+/// `chat-2k`.
 pub(crate) fn preset_messages(name: &str) -> Result<Vec<Message>, String> {
+    if name == "agent-2k" {
+        return Ok(agent_preset_messages());
+    }
     let turns = match name {
         "chat-2k" => &SEED_TURNS[..8],
         "chat-4k" => SEED_TURNS,
@@ -73,6 +111,262 @@ pub(crate) fn preset_messages(name: &str) -> Result<Vec<Message>, String> {
     out.push(msg("user", FINAL_USER_TURN));
     Ok(out)
 }
+
+/// Tool schemas rendered alongside a preset (`agent-2k` carries the built-in
+/// read-only workspace tools; conversational presets carry none).
+pub(crate) fn preset_tools(name: &str) -> Vec<Value> {
+    if name == "agent-2k" {
+        ToolSet::read_only().definitions()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Counts tool calls in `messages` whose name and arguments appear unchanged
+/// in `rendered` when parsed back with the model-output parser. A template that
+/// drops or rewrites a call scores below the declared call count.
+#[cfg(test)]
+pub(crate) fn roundtripped_tool_calls(rendered: &str, messages: &[Message]) -> usize {
+    let expected: Vec<&ToolCall> = messages.iter().flat_map(|m| m.tool_calls.iter()).collect();
+    let mut next_id = 0;
+    let parsed = parse_tool_calls(rendered, &mut next_id);
+    parsed
+        .calls
+        .iter()
+        .zip(expected)
+        .filter(|(got, want)| {
+            got.function.name == want.function.name
+                && got.function.arguments == want.function.arguments
+        })
+        .count()
+}
+
+fn agent_preset_messages() -> Vec<Message> {
+    let guidance = ToolSet::read_only().system_guidance(Path::new("/workspace"));
+    let system = format!("{AGENT_SYSTEM_PROMPT}\n\n{guidance}");
+    let mut out = vec![msg("system", &system)];
+    out.push(msg("user", AGENT_USER_TASK));
+    out.push(assistant_tool_turn(
+        Some("I'll start by locating the benchmark module and the preset definitions."),
+        vec![
+            tool_call(
+                "call_1",
+                "grep",
+                serde_json::json!({"pattern": "preset_messages|SEED_TURNS", "path": "app/src"}),
+            ),
+            tool_call(
+                "call_2",
+                "find",
+                serde_json::json!({"pattern": "*.rs", "path": "app/src"}),
+            ),
+        ],
+    ));
+    out.push(tool_result("call_1", "grep", AGENT_GREP_RESULT));
+    out.push(tool_result("call_2", "find", AGENT_FIND_RESULT));
+    out.push(assistant_tool_turn(
+        None,
+        vec![tool_call(
+            "call_3",
+            "read",
+            serde_json::json!({
+                "path": "app/src/benchmark_conv.rs",
+                "offset": 1,
+                "limit": 95
+            }),
+        )],
+    ));
+    out.push(tool_result("call_3", "read", AGENT_READ_RESULT));
+    out.push(assistant_tool_turn(
+        Some("The preset lives in `benchmark_conv.rs`; next I'll inspect the renderer call site."),
+        vec![tool_call(
+            "call_4",
+            "read",
+            serde_json::json!({
+                "path": "app/src/benchmark.rs",
+                "offset": 410,
+                "limit": 55
+            }),
+        )],
+    ));
+    out.push(tool_result("call_4", "read", AGENT_BENCH_RESULT));
+    out.push(assistant_tool_turn(
+        None,
+        vec![
+            tool_call(
+                "call_5",
+                "grep",
+                serde_json::json!({
+                    "pattern": "render_messages_prompt\\(",
+                    "path": "app/src",
+                    "glob": "*.rs"
+                }),
+            ),
+            tool_call(
+                "call_6",
+                "ls",
+                serde_json::json!({"path": "app/src/template"}),
+            ),
+        ],
+    ));
+    out.push(tool_result("call_5", "grep", AGENT_GREP_RENDER_RESULT));
+    out.push(tool_result("call_6", "ls", AGENT_LS_TEMPLATE_RESULT));
+    out.push(msg("user", AGENT_FINAL_USER_TURN));
+    out
+}
+
+const AGENT_SYSTEM_PROMPT: &str = r#"You are an autonomous coding agent investigating a read-only checkout of a Rust workspace at `/workspace`. Never guess file contents, symbol names, or line numbers: search first, then open the file to confirm the exact text. Prefer one targeted search over broad sweeps, cite paths relative to the workspace root, and keep tool batches small enough that every result is used. Each tool call's JSON arguments must match the tool's schema, and the matching `tool` result repeats the same `id`. If a search returns no matches, say so and try a shorter pattern or a different directory.
+
+Tool notes: `grep` matches a regular expression over file contents and prints `path:line: text` (pass `glob` to narrow by extension); `find` locates files by glob pattern; `ls` lists a directory with a trailing `/` on subdirectories; `read` prints a numbered slice of one file, so use `offset` and `limit` for files longer than a screen. Do not edit files or run shell commands: only these four read-only tools are available."#;
+
+const AGENT_USER_TASK: &str = "Investigate the benchmark conversation presets here. How does `mantle benchmark --preset` select a conversation, where does the preset data live, and how is the final user turn separated from the seeded history for warm runs? Check the benchmark and template code and report the key functions and files.";
+
+const AGENT_GREP_RESULT: &str = r#"app/src/benchmark.rs:20:    load_conversation_file, preset_messages, split_turn_boundary, turn_split_probe_messages,
+app/src/benchmark.rs:362:        (_, Some(preset)) => Some(preset_messages(preset)?),
+app/src/benchmark.rs:1188:        let p2 = preset_messages("chat-2k").unwrap();
+app/src/benchmark.rs:1189:        let p4 = preset_messages("chat-4k").unwrap();
+app/src/benchmark_conv.rs:61:pub(crate) fn preset_messages(name: &str) -> Result<Vec<Message>, String> {
+app/src/benchmark_conv.rs:63:        "chat-2k" => &SEED_TURNS[..8],
+app/src/benchmark_conv.rs:64:        "chat-4k" => SEED_TURNS,
+app/src/benchmark_conv.rs:103:const SEED_TURNS: &[(&str, &str)] = &["#;
+
+const AGENT_FIND_RESULT: &str = r#"app/src/agent.rs
+app/src/allocate.rs
+app/src/benchmark.rs
+app/src/benchmark_conv.rs
+app/src/catalog.rs
+app/src/chat.rs
+app/src/compare.rs
+app/src/config.rs
+app/src/fit.rs
+app/src/human.rs
+app/src/importance.rs
+app/src/inspect.rs
+app/src/keys.rs
+app/src/lib.rs
+app/src/lookup_index.rs
+app/src/main.rs
+app/src/pack.rs
+app/src/paths.rs
+app/src/probe.rs
+app/src/probe_kl.rs
+app/src/prompt.rs
+app/src/quantize.rs
+app/src/show.rs
+app/src/sigma.rs
+app/src/staged.rs
+app/src/style.rs
+app/src/text.rs
+app/src/trace.rs
+app/src/turn.rs
+app/src/verify.rs"#;
+
+const AGENT_READ_RESULT: &str = r#"     1	//! Conversation corpus loading, presets, and turn-boundary splitting for
+     2	//! `mantle benchmark`.
+     3	
+     4	use std::path::Path;
+     5	
+     6	use mantle_app::template::{Message, Value};
+     7	use serde::Deserialize;
+     8	
+     9	#[derive(Deserialize)]
+    10	#[serde(untagged)]
+    11	enum ConversationFile {
+    12	    Array(Vec<Message>),
+    13	    Object { messages: Vec<Message> },
+    14	}
+    15	
+    16	fn msg(role: &str, content: &str) -> Message {
+    17	    Message {
+    18	        role: role.to_string(),
+    19	        content: Some(Value::String(content.to_string())),
+    20	        ..Default::default()
+    21	    }
+    22	}
+    23	
+    24	/// Validates and returns a multi-turn conversation ending in a `user` message.
+    25	pub(crate) fn parse_conversation_json(raw: &str) -> Result<Vec<Message>, String> {
+    26	    let parsed: ConversationFile =
+    27	        serde_json::from_str(raw).map_err(|e| format!("invalid conversation JSON: {e}"))?;
+    28	    let messages = match parsed {
+    29	        ConversationFile::Array(list) | ConversationFile::Object { messages: list } => list,
+    30	    };
+    31	    validate_messages(&messages)?;
+    32	    Ok(messages)
+    33	}
+    34	
+    35	/// Loads a conversation JSON file from `path`.
+    36	pub(crate) fn load_conversation_file(path: &Path) -> Result<Vec<Message>, String> {
+    37	    let raw = std::fs::read_to_string(path)
+    38	        .map_err(|e| format!("benchmark: read conversation {:?}: {e}", path.display()))?;
+    39	    parse_conversation_json(&raw)
+    40	}
+    41	
+    42	fn validate_messages(messages: &[Message]) -> Result<(), String> {
+    43	    if messages.len() < 2 {
+    44	        return Err(
+    45	            "benchmark: conversation must contain at least one history message and a final user turn"
+    46	                .to_string(),
+    47	        );
+    48	    }
+    49	    let last_role = messages.last().map(|m| m.role.as_str()).unwrap_or_default();
+    50	    if !last_role.eq_ignore_ascii_case("user") {
+    51	        return Err(format!(
+    52	            "benchmark: conversation must end with a 'user' message, got '{last_role}'"
+    53	        ));
+    54	    }
+    55	    Ok(())
+    56	}"#;
+
+const AGENT_BENCH_RESULT: &str = r#"   410	        let probe_msgs = turn_split_probe_messages(messages);
+   411	        let probe_text = render_messages_prompt(
+   412	            &probe_msgs,
+   415	            fallback,
+   422	        )?
+   423	        .text;
+   424	        let probe_tokens = encode_prompt(&probe_text)?;
+   425	        let split = split_turn_boundary(&full_tokens, &probe_tokens);
+   426	        if full_tokens.is_empty() || (!args.cold && (split == 0 || split == full_tokens.len())) {
+   427	            return Err("benchmark: no distinct conversation prefix and final turn; check the template or pass --cold".into());
+   428	        }
+   429	        let need = full_tokens
+   430	            .len()
+   431	            .saturating_add(usize::try_from(args.steps.max(0)).unwrap_or(usize::MAX));
+   432	        if effective_max_context > 0 && need > effective_max_context {
+   433	            return Err(format!(
+   434	                "benchmark: conversation + steps needs {need} tokens, exceeding --max-context {effective_max_context} (pass `-c {}`)",
+   435	                need.checked_next_power_of_two().unwrap_or(need)
+   436	            )
+   437	            .into());
+   438	        }
+   439	        (full_tokens, Some(split))
+   440	    } else {"#;
+
+const AGENT_GREP_RENDER_RESULT: &str = r#"app/src/benchmark.rs:24:    BackendRequest, Engine, TokenizerDecoder, prepare_model, render_messages_prompt, render_prompt,
+app/src/benchmark.rs:418:        let full_text = render_messages_prompt(
+app/src/benchmark.rs:433:        let probe_text = render_messages_prompt(
+app/src/main.rs:1079:    let rendered = render_messages_prompt(
+app/src/main.rs:1465:    render_messages_prompt(
+app/src/main.rs:1480:pub(crate) fn render_messages_prompt(
+app/src/serve/slots.rs:37:use crate::{SamplerOverrides, build_sampler_config, render_messages_prompt};
+app/src/serve/slots.rs:310:    render_messages_prompt(
+app/src/serve/slots.rs:974:            let rendered = render_messages_prompt(
+"#;
+
+const AGENT_LS_TEMPLATE_RESULT: &str = r#"display.rs
+error.rs
+jinja.rs
+json.rs
+mod.rs
+render.rs
+render_chatml.rs
+render_gemma.rs
+render_mistral3.rs
+render_qwen3.rs
+resolve.rs
+types.rs
+value.rs"#;
+
+const AGENT_FINAL_USER_TURN: &str = "Based on those findings, summarise how a new preset should be wired into `mantle benchmark`, name the functions and files involved, and state the one invariant a preset must satisfy for warm runs to split the final turn correctly.";
 
 /// Splits `full_tokens` at the start of the final user turn by rendering the
 /// same history followed by a distinct sentinel user turn and taking their
