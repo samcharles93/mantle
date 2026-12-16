@@ -992,13 +992,26 @@ impl NgramEmbedding {
     /// back, or `eos_token` once an EOS lies between it and the current token
     /// so a segment never hashes across a document boundary.
     pub fn hash_rows(&self, token: i64, rows: &mut Vec<i64>) {
+        self.hash_rows_with_history(&self.history, token, rows);
+    }
+
+    /// Hash `token` against an explicit `history` window (oldest first, length
+    /// `ngram_size - 1`) without reading or mutating `self.history`.
+    pub fn hash_rows_with_history(&self, history: &[i64], token: i64, rows: &mut Vec<i64>) {
         let n = self.ngram_size;
-        let mut context = Vec::with_capacity(n);
-        context.push(token);
+        let mut stack_ctx = [0i64; 8];
+        let mut heap_ctx = Vec::new();
+        let context: &mut [i64] = if n <= stack_ctx.len() {
+            &mut stack_ctx[..n]
+        } else {
+            heap_ctx.resize(n, 0);
+            &mut heap_ctx
+        };
+        context[0] = token;
         let mut cut = false;
         for back in 1..n {
-            let previous = self.history[n - 1 - back];
-            context.push(if cut { self.eos_token } else { previous });
+            let previous = history[n - 1 - back];
+            context[back] = if cut { self.eos_token } else { previous };
             cut |= previous == self.eos_token;
         }
         rows.clear();
@@ -1010,6 +1023,49 @@ impl NgramEmbedding {
             let first = (ngram - 2) * self.heads_per_ngram;
             for head in first..first + self.heads_per_ngram {
                 rows.push(mixed.rem_euclid(self.head_sizes[head]) + self.head_offsets[head]);
+            }
+        }
+    }
+
+    /// Append every table row index that `tokens` will read in sequence,
+    /// advancing a local copy of `history` so `self.history` is untouched.
+    pub fn collect_batch_rows(&self, history: &[i64], tokens: &[i32], out: &mut Vec<usize>) {
+        let mut row_buf = Vec::with_capacity(self.head_sizes.len());
+        self.collect_batch_rows_with_buf(history, tokens, &mut row_buf, out);
+    }
+
+    /// Same as [`Self::collect_batch_rows`], reusing caller-owned scratch
+    /// `row_buf` so single-token decode lookahead does not allocate.
+    pub(crate) fn collect_batch_rows_with_buf(
+        &self,
+        history: &[i64],
+        tokens: &[i32],
+        row_buf: &mut Vec<i64>,
+        out: &mut Vec<usize>,
+    ) {
+        if let [only] = tokens {
+            self.hash_rows_with_history(history, i64::from(*only), row_buf);
+            for &row in row_buf.iter() {
+                if let Ok(r) = usize::try_from(row) {
+                    out.push(r);
+                }
+            }
+            return;
+        }
+        let mut local_history = history.to_vec();
+        for &tok in tokens {
+            let tok = i64::from(tok);
+            self.hash_rows_with_history(&local_history, tok, row_buf);
+            for &row in row_buf.iter() {
+                if let Ok(r) = usize::try_from(row) {
+                    out.push(r);
+                }
+            }
+            if !local_history.is_empty() {
+                local_history.rotate_left(1);
+                if let Some(newest) = local_history.last_mut() {
+                    *newest = tok;
+                }
             }
         }
     }

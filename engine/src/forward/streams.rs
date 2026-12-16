@@ -9,17 +9,25 @@
 //! A hashed n-gram embedding block, when a layer has one, adds into the
 //! streams before the layer reads them.
 
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::OnceLock;
+
 use mantle_ops::activations::{exact_sigmoid, exact_silu};
 use mantle_ops::conv::causal_conv_step;
 use mantle_ops::norm::rms_norm_grouped;
 use mantle_ops::streams::{
     stream_inject_weights, stream_mix_activation, stream_mix_reduce, stream_write_back,
 };
+#[cfg(unix)]
+use memmap2::Advice;
+use memmap2::Mmap;
 
 use super::{
     ForwardError, Model, Scratch, check_mat, check_vec, embed_row, matvec, quant_blocks_of,
     shape_error,
 };
+use crate::batch_decode::SequenceState;
 use crate::prefill::project_rows;
 use crate::runtime::{HeadInput, Instance, NgramEmbedding, Residual, StreamMixer};
 
@@ -59,6 +67,11 @@ pub(crate) struct StreamScratch {
     ngram_gated: Vec<f32>,
     ngram_normed: Vec<f32>,
     ngram_conv: Vec<f32>,
+    /// Reusable lookahead prefetch scratch: hashed table rows, temporary
+    /// per-step row buffer, and `(mapping_idx, page_start, page_end)` ranges.
+    prefetch_rows: Vec<usize>,
+    prefetch_row_tmp: Vec<i64>,
+    prefetch_ranges: Vec<(usize, usize, usize)>,
 }
 
 impl StreamScratch {
@@ -86,6 +99,9 @@ impl StreamScratch {
             ngram_gated: ngram(width),
             ngram_normed: ngram(width),
             ngram_conv: ngram(width),
+            prefetch_rows: Vec::new(),
+            prefetch_row_tmp: Vec::new(),
+            prefetch_ranges: Vec::new(),
         }
     }
 }
@@ -578,15 +594,7 @@ pub(crate) fn ngram_add(
 
     let mut rows = Vec::with_capacity(heads);
     block.hash_rows(token, &mut rows);
-    for (head, &row) in rows.iter().enumerate() {
-        let row = usize::try_from(row).map_err(|_| shape_error(&what, "negative row"))?;
-        let shard = block
-            .shards
-            .get(row / block.shard_rows)
-            .ok_or_else(|| shape_error(&what, format!("row {row} is past the table")))?;
-        let dst = &mut rows_out[head * block.head_dim..(head + 1) * block.head_dim];
-        embed_row(shard, row % block.shard_rows, dst)?;
-    }
+    gather_engram_rows(block, &rows, rows_out, &what)?;
 
     let emb = &rows_out[..embed];
     matvec(
@@ -660,6 +668,325 @@ pub(crate) fn ngram_add(
 
     block.advance_history(token);
     Ok(())
+}
+
+const ENGRAM_PREFETCH_ENV: &str = "MANTLE_ENGRAM_PREFETCH";
+
+/// Enabled by default; `"0"`, `"f"`, `"false"`, `"off"`, `"no"`, or `"n"`
+/// disables lookahead engram prefetching.
+pub(crate) fn env_engram_prefetch() -> bool {
+    crate::prefill::env_flag_enabled(ENGRAM_PREFETCH_ENV)
+}
+
+/// Gather the sharded table rows named by `rows` into `out`, packing `head_dim`
+/// floats per row in order.
+fn gather_engram_rows(
+    block: &NgramEmbedding,
+    rows: &[i64],
+    out: &mut [f32],
+    what: &str,
+) -> Result<(), ForwardError> {
+    let needed = rows.len().saturating_mul(block.head_dim);
+    if out.len() < needed {
+        return Err(shape_error(what, "n-gram row output buffer is too short"));
+    }
+    for (head, &row) in rows.iter().enumerate() {
+        let row = usize::try_from(row).map_err(|_| shape_error(what, "negative row"))?;
+        let shard = block
+            .shards
+            .get(row / block.shard_rows)
+            .ok_or_else(|| shape_error(what, format!("row {row} is past the table")))?;
+        let dst = &mut out[head * block.head_dim..(head + 1) * block.head_dim];
+        embed_row(shard, row % block.shard_rows, dst)?;
+    }
+    Ok(())
+}
+
+/// Summary of one lookahead engram prefetch call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EngramPrefetchStats {
+    /// Decoder layers carrying an [`NgramEmbedding`] block visited.
+    pub layers: usize,
+    /// Table rows hashed across all visited layers and tokens.
+    pub rows: usize,
+    /// Raw page-aligned byte ranges before coalescing.
+    pub raw_ranges: usize,
+    /// Coalesced page-aligned ranges advised via `madvise(MADV_WILLNEED)`.
+    pub merged_ranges: usize,
+    /// Total page-aligned bytes advised.
+    pub advised_bytes: usize,
+}
+
+#[cfg(unix)]
+fn os_page_size() -> usize {
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        unsafe extern "C" {
+            fn getpagesize() -> std::ffi::c_int;
+        }
+        // SAFETY: `getpagesize` takes no arguments and returns the positive OS page size.
+        let sz = unsafe { getpagesize() };
+        usize::try_from(sz)
+            .ok()
+            .filter(|&n| n.is_power_of_two())
+            .unwrap_or(4096)
+    })
+}
+
+#[cfg(not(unix))]
+fn os_page_size() -> usize {
+    4096
+}
+
+/// Advise the OS on the access pattern of every mapped [`NgramEmbedding`] table
+/// shard in `instance`. Passing `random = true` sets `MADV_RANDOM` so cold
+/// lookups do not trigger wasteful sequential readahead; `random = false`
+/// restores `MADV_NORMAL`. Returns the number of mapped shards advised.
+#[cfg(unix)]
+pub(crate) fn advise_engram_tables(instance: &Instance, random: bool) -> usize {
+    let advice = if random {
+        Advice::Random
+    } else {
+        Advice::Normal
+    };
+    let mut advised = 0usize;
+    for layer in &instance.layers {
+        let Some(block) = layer.ngram_embed.as_deref() else {
+            continue;
+        };
+        for shard in &block.shards {
+            if shard.mat().mapped_range().is_some() && shard.mat().advise(advice).is_ok() {
+                advised += 1;
+            }
+        }
+    }
+    advised
+}
+
+#[cfg(not(unix))]
+pub(crate) fn advise_engram_tables(_instance: &Instance, _random: bool) -> usize {
+    0
+}
+
+/// Distinct memory mappings seen in one prefetch pass. Keeps the common
+/// single-file `.mcf` case stack-allocated without heap traffic per decode step.
+struct MappingSet<'a> {
+    inline: [Option<&'a Arc<Mmap>>; 4],
+    inline_len: usize,
+    extra: Vec<&'a Arc<Mmap>>,
+}
+
+impl<'a> MappingSet<'a> {
+    fn new() -> Self {
+        Self {
+            inline: [None; 4],
+            inline_len: 0,
+            extra: Vec::new(),
+        }
+    }
+
+    fn slot(&mut self, mapping: &'a Arc<Mmap>) -> usize {
+        let ptr = Arc::as_ptr(mapping);
+        for (i, slot) in self.inline[..self.inline_len].iter().enumerate() {
+            if let Some(m) = slot
+                && Arc::as_ptr(m) == ptr
+            {
+                return i;
+            }
+        }
+        if let Some(off) = self.extra.iter().position(|m| Arc::as_ptr(m) == ptr) {
+            return self.inline.len() + off;
+        }
+        if self.inline_len < self.inline.len() {
+            let idx = self.inline_len;
+            self.inline[idx] = Some(mapping);
+            self.inline_len += 1;
+            idx
+        } else {
+            let idx = self.inline.len() + self.extra.len();
+            self.extra.push(mapping);
+            idx
+        }
+    }
+
+    fn get(&self, idx: usize) -> &'a Arc<Mmap> {
+        if idx < self.inline.len() {
+            self.inline[idx].expect("valid inline mapping index")
+        } else {
+            self.extra[idx - self.inline.len()]
+        }
+    }
+}
+
+fn append_block_page_ranges<'a>(
+    block: &'a NgramEmbedding,
+    rows: &[usize],
+    page_size: usize,
+    mappings: &mut MappingSet<'a>,
+    ranges: &mut Vec<(usize, usize, usize)>,
+) {
+    if rows.is_empty() || block.shard_rows == 0 || block.shards.is_empty() {
+        return;
+    }
+    let first_mat = block.shards[0].mat();
+    let first_key = (
+        first_mat.rows,
+        first_mat.cols,
+        first_mat.dtype,
+        first_mat.raw().len(),
+    );
+    let first_layout = first_mat.row_byte_layout();
+    let page_mask = page_size - 1;
+
+    for &row in rows {
+        let shard_idx = row / block.shard_rows;
+        let local_row = row % block.shard_rows;
+        let Some(shard) = block.shards.get(shard_idx) else {
+            continue;
+        };
+        let mat = shard.mat();
+        let Some((mapping, payload_range)) = mat.mapped_range() else {
+            continue;
+        };
+        let layout = if (mat.rows, mat.cols, mat.dtype, mat.raw().len()) == first_key {
+            first_layout
+        } else {
+            mat.row_byte_layout()
+        };
+        let Some(layout) = layout else {
+            continue;
+        };
+        let map_idx = mappings.slot(mapping);
+        let map_len = mapping.len();
+        for plane in layout.planes() {
+            let Some(byte_range) = plane.mapped_row_range(&payload_range, local_row) else {
+                continue;
+            };
+            let start = byte_range.start & !page_mask;
+            let end = (byte_range.end.saturating_add(page_mask) & !page_mask).min(map_len);
+            if start < end {
+                ranges.push((map_idx, start, end));
+            }
+        }
+    }
+}
+
+/// Sort and coalesce overlapping or adjacent page ranges per mapping in place.
+fn coalesce_page_ranges(ranges: &mut Vec<(usize, usize, usize)>) {
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable();
+    let mut write = 0usize;
+    for read in 1..ranges.len() {
+        let (m, s, e) = ranges[read];
+        let (cm, _cs, ce) = &mut ranges[write];
+        if m == *cm && s <= *ce {
+            *ce = (*ce).max(e);
+        } else {
+            write += 1;
+            ranges[write] = (m, s, e);
+        }
+    }
+    ranges.truncate(write + 1);
+}
+
+fn issue_willneed(mappings: &MappingSet<'_>, ranges: &[(usize, usize, usize)]) -> usize {
+    #[cfg(unix)]
+    {
+        let mut bytes = 0usize;
+        for &(map_idx, start, end) in ranges {
+            let len = end - start;
+            if mappings
+                .get(map_idx)
+                .advise_range(Advice::WillNeed, start, len)
+                .is_ok()
+            {
+                bytes += len;
+            }
+        }
+        bytes
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (mappings, ranges);
+        0
+    }
+}
+
+fn prefetch_engram_with<F>(
+    instance: &Instance,
+    scratch: &mut StreamScratch,
+    mut collect_layer: F,
+) -> EngramPrefetchStats
+where
+    F: FnMut(usize, &NgramEmbedding, &mut Vec<i64>, &mut Vec<usize>),
+{
+    let page_size = os_page_size();
+    let mut mappings = MappingSet::new();
+    let rows_buf = &mut scratch.prefetch_rows;
+    let row_tmp = &mut scratch.prefetch_row_tmp;
+    let ranges_buf = &mut scratch.prefetch_ranges;
+    ranges_buf.clear();
+    let mut layers = 0usize;
+    let mut total_rows = 0usize;
+    for (layer_idx, layer) in instance.layers.iter().enumerate() {
+        let Some(block) = layer.ngram_embed.as_deref() else {
+            continue;
+        };
+        layers += 1;
+        rows_buf.clear();
+        collect_layer(layer_idx, block, row_tmp, rows_buf);
+        total_rows += rows_buf.len();
+        append_block_page_ranges(block, rows_buf, page_size, &mut mappings, ranges_buf);
+    }
+    let raw_ranges = ranges_buf.len();
+    coalesce_page_ranges(ranges_buf);
+    let advised_bytes = issue_willneed(&mappings, ranges_buf);
+    EngramPrefetchStats {
+        layers,
+        rows: total_rows,
+        raw_ranges,
+        merged_ranges: ranges_buf.len(),
+        advised_bytes,
+    }
+}
+
+/// Compute every [`NgramEmbedding`] table row that `tokens` will read across
+/// all layers of `instance` and issue page-coalesced `madvise(MADV_WILLNEED)`
+/// ahead of layer 0 so SSD page reads overlap with earlier-layer compute.
+pub(crate) fn prefetch_engram_rows_with_buf(
+    instance: &Instance,
+    tokens: &[i32],
+    scratch: &mut StreamScratch,
+) -> EngramPrefetchStats {
+    if tokens.is_empty() {
+        return EngramPrefetchStats::default();
+    }
+    prefetch_engram_with(instance, scratch, |_layer_idx, block, row_tmp, rows_buf| {
+        block.collect_batch_rows_with_buf(&block.history, tokens, row_tmp, rows_buf);
+    })
+}
+
+/// Lookahead prefetch for batched multi-sequence decode, where row `r` hashes
+/// `tokens[r]` against `seqs[r]`'s own n-gram history.
+pub(crate) fn prefetch_engram_rows_for_sequences(
+    instance: &Instance,
+    seqs: &[&mut SequenceState],
+    tokens: &[i32],
+    scratch: &mut StreamScratch,
+) -> EngramPrefetchStats {
+    if tokens.is_empty() || seqs.len() != tokens.len() {
+        return EngramPrefetchStats::default();
+    }
+    prefetch_engram_with(instance, scratch, |layer_idx, block, row_tmp, rows_buf| {
+        for (seq, &tok) in seqs.iter().zip(tokens.iter()) {
+            let Some(history) = seq.recurrent.ngram_history(layer_idx) else {
+                continue;
+            };
+            block.collect_batch_rows_with_buf(history, &[tok], row_tmp, rows_buf);
+        }
+    })
 }
 
 #[cfg(test)]
@@ -743,5 +1070,98 @@ mod tests {
         assert_eq!(rows, expected([9, 20, 1]));
         // Ignoring the cut would hash the stale token.
         assert_ne!(expected([9, 1, 40]), expected([9, 1, 1]));
+    }
+
+    #[test]
+    fn collect_batch_rows_matches_sequential_hash_and_leaves_history_intact() {
+        let mut sequential = block(&[40, 20]);
+        let readonly = block(&[40, 20]);
+        let tokens = [9, 15, 1, 22, 33, 1, 1, 7];
+
+        let mut want = Vec::new();
+        let mut step_rows = Vec::new();
+        for &tok in &tokens {
+            sequential.hash_rows(i64::from(tok), &mut step_rows);
+            want.extend(step_rows.iter().map(|&r| usize::try_from(r).unwrap()));
+            sequential.advance_history(i64::from(tok));
+        }
+
+        let mut got = Vec::new();
+        readonly.collect_batch_rows(&readonly.history, &tokens, &mut got);
+        assert_eq!(got, want);
+        assert_eq!(readonly.history, vec![40, 20]);
+    }
+
+    #[test]
+    fn coalesce_page_ranges_merges_overlapping_and_adjacent_per_mapping() {
+        let mut ranges = vec![
+            (0, 8192, 12288),
+            (0, 4096, 8192),
+            (1, 0, 4096),
+            (0, 4096, 8192),
+            (0, 20480, 24576),
+            (1, 4096, 8192),
+        ];
+        coalesce_page_ranges(&mut ranges);
+        assert_eq!(
+            ranges,
+            vec![(0, 4096, 12288), (0, 20480, 24576), (1, 0, 8192)]
+        );
+    }
+
+    #[test]
+    fn tiny_qwen4_engram_prefetch_is_bit_exact() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../oracle/qwen4_moe/tiny-model/tiny.mcf");
+        let opts = crate::loader::LoadOptions::default();
+        let tokens = [5, 12, 1, 7, 19, 23, 3, 11];
+
+        let inst_off = crate::loader::load_model(&path, 64, &opts).expect("load off");
+        let mut cfg_off = crate::forward::ForwardConfig::from_instance(&inst_off);
+        cfg_off.engram_prefetch = false;
+        let mut model_off = Model::with_config(inst_off, cfg_off).expect("model off");
+
+        let inst_on = crate::loader::load_model(&path, 64, &opts).expect("load on");
+        let mut scratch = StreamScratch::default();
+        let stats = prefetch_engram_rows_with_buf(&inst_on, &tokens, &mut scratch);
+        assert!(stats.layers > 0);
+        assert!(stats.rows > 0);
+        assert!(stats.raw_ranges >= stats.merged_ranges && stats.merged_ranges > 0);
+        #[cfg(unix)]
+        assert!(stats.advised_bytes > 0);
+
+        let mut cfg_on = crate::forward::ForwardConfig::from_instance(&inst_on);
+        cfg_on.engram_prefetch = true;
+        let mut model_on = Model::with_config(inst_on, cfg_on).expect("model on");
+        model_on.set_engram_prefetch(true);
+        model_off.set_engram_prefetch(false);
+
+        let prefill_off = model_off.prefill(&tokens).expect("prefill off");
+        let prefill_on = model_on.prefill(&tokens).expect("prefill on");
+        assert_eq!(prefill_off.len(), prefill_on.len());
+        for (a, b) in prefill_off.iter().zip(&prefill_on) {
+            assert_eq!(a.to_bits(), b.to_bits(), "prefill logits must be bit-exact");
+        }
+
+        let step_off = model_off.forward_token(14).expect("tok off");
+        let step_on = model_on.forward_token(14).expect("tok on");
+        for (a, b) in step_off.iter().zip(&step_on) {
+            assert_eq!(a.to_bits(), b.to_bits(), "decode logits must be bit-exact");
+        }
+
+        let blk_off = model_off
+            .forward_block(&[6, 8, 10])
+            .expect("fits")
+            .expect("blk off");
+        let blk_on = model_on
+            .forward_block(&[6, 8, 10])
+            .expect("fits")
+            .expect("blk on");
+        assert_eq!(blk_off.len(), blk_on.len());
+        for (r_off, r_on) in blk_off.iter().zip(&blk_on) {
+            for (a, b) in r_off.iter().zip(r_on) {
+                assert_eq!(a.to_bits(), b.to_bits(), "block logits must be bit-exact");
+            }
+        }
     }
 }

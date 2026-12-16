@@ -757,23 +757,31 @@ pub(crate) fn prefill(
             fallback_reason: Some(reason),
         };
         let mut last = Vec::new();
+        let lookahead_window = 64usize;
+        let window_prefetch =
+            model.config.engram_prefetch && model.dims.streams.ngram_embed > 0 && tokens.len() > 1;
         for (index, &tok) in tokens.iter().enumerate() {
+            if window_prefetch && index.is_multiple_of(lookahead_window) {
+                let end = (index + lookahead_window).min(tokens.len());
+                crate::forward::streams::prefetch_engram_rows_with_buf(
+                    &model.instance,
+                    &tokens[index..end],
+                    &mut model.scratch.streams,
+                );
+            }
             let row = embeds.and_then(|embeds| embeds[index].as_deref());
             if index + 1 < tokens.len() {
                 // The caller keeps only the final position's logits, so every
                 // earlier position skips the output norm and the vocabulary
                 // projection instead of computing and discarding them — unless
                 // activation capture is tracking the output head's input.
-                model.forward_token_no_logits(tok, row)?;
+                model.forward_token_no_logits(tok, row, !window_prefetch)?;
                 if crate::taps::is_wanted(model.instance.output.name()) {
                     model.record_output_head_tap()?;
                 }
                 continue;
             }
-            last = match row {
-                Some(row) => model.forward_token_with_embed(tok, row)?,
-                None => model.forward_token(tok)?,
-            };
+            last = model.forward_token_for_prefill(tok, row, !window_prefetch)?;
         }
         return Ok(last);
     }
@@ -1662,6 +1670,28 @@ fn chunk_forward(
     // Taps describe the forward just performed, so the row counter restarts
     // per chunk.
     taps.reset_rows();
+
+    if config.engram_prefetch
+        && let Input::Tokens { tokens, .. } = input
+    {
+        match &target {
+            BatchTarget::Prefill { .. } => {
+                crate::forward::streams::prefetch_engram_rows_with_buf(
+                    instance,
+                    tokens,
+                    &mut scratch.streams,
+                );
+            }
+            BatchTarget::Decode { seqs } => {
+                crate::forward::streams::prefetch_engram_rows_for_sequences(
+                    instance,
+                    seqs,
+                    tokens,
+                    &mut scratch.streams,
+                );
+            }
+        }
+    }
 
     match input {
         Input::Tokens { tokens, embeds } => {

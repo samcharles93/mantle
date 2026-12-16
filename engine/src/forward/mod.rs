@@ -96,6 +96,14 @@ pub struct ForwardConfig {
     /// disables it globally; this field also lets tests and benchmarks toggle
     /// it without mutating the process environment.
     pub prefill_kv_split: bool,
+    /// Lookahead page-cache prefetching for mmap'd [`NgramEmbedding`] tables.
+    ///
+    /// Enabled by default; `MANTLE_ENGRAM_PREFETCH=0` disables it. On Unix,
+    /// [`Model`] advises `MADV_RANDOM` on the table shards to disable
+    /// sequential readahead and issues page-coalesced `madvise(MADV_WILLNEED)`
+    /// for the upcoming token or batch across all engram layers before layer 0
+    /// runs.
+    pub engram_prefetch: bool,
 }
 
 impl ForwardConfig {
@@ -126,6 +134,7 @@ impl Default for ForwardConfig {
             prefill_enabled: true,
             prefill_max_batch: 0,
             prefill_kv_split: true,
+            engram_prefetch: true,
         }
     }
 }
@@ -449,6 +458,14 @@ impl CpuCheckpoint {
             .map(|(_, conv, recurrent)| (conv, recurrent))
     }
 
+    /// Layer `layer`'s n-gram history, read-only.
+    pub(crate) fn ngram_history(&self, layer: usize) -> Option<&[i64]> {
+        self.ngram_embed
+            .iter()
+            .find(|(idx, ..)| *idx == layer)
+            .map(|(_, history, ..)| history.as_slice())
+    }
+
     /// Layer `layer`'s n-gram history and conv state.
     pub(crate) fn ngram_state_mut(
         &mut self,
@@ -576,6 +593,10 @@ impl Model {
             None
         };
         config.prefill_kv_split = config.prefill_kv_split && crate::prefill::env_prefill_kv_split();
+        config.engram_prefetch = config.engram_prefetch && streams::env_engram_prefetch();
+        if config.engram_prefetch && dims.streams.ngram_embed > 0 {
+            streams::advise_engram_tables(&instance, true);
+        }
         Ok(Self {
             instance,
             config,
@@ -727,6 +748,14 @@ impl Model {
         &self.config
     }
 
+    /// Toggle lookahead `madvise` prefetching for mmap'd n-gram tables and
+    /// update the shard `MADV_RANDOM` / `MADV_NORMAL` advice accordingly.
+    pub fn set_engram_prefetch(&mut self, enabled: bool) {
+        self.config.engram_prefetch = enabled;
+        if self.dims.streams.ngram_embed > 0 {
+            streams::advise_engram_tables(&self.instance, enabled);
+        }
+    }
     pub fn position(&self) -> usize {
         self.pos
     }
@@ -994,9 +1023,22 @@ impl Model {
         &mut self,
         tok: i32,
         input: Option<&[f32]>,
+        prefetch_engram: bool,
     ) -> Result<(), ForwardError> {
-        self.run_token_inner::<dyn TraceSink>(tok, None, input, false)?;
+        self.run_token_inner::<dyn TraceSink>(tok, None, input, false, prefetch_engram)?;
         Ok(())
+    }
+
+    /// One autoregressive step with optional pre-prefetched engram lookahead,
+    /// used by the sequential `prefill` fallback on its final prompt token so
+    /// a 64-token lookahead window does not re-issue a 1-token prefetch.
+    pub(crate) fn forward_token_for_prefill(
+        &mut self,
+        tok: i32,
+        input: Option<&[f32]>,
+        prefetch_engram: bool,
+    ) -> Result<Vec<f32>, ForwardError> {
+        self.run_token_inner::<dyn TraceSink>(tok, None, input, true, prefetch_engram)
     }
 
     /// Advance the model through a prompt and return the logits of the final
@@ -1117,7 +1159,7 @@ impl Model {
         trace: Option<&mut T>,
         input: Option<&[f32]>,
     ) -> Result<Vec<f32>, ForwardError> {
-        self.run_token_inner(tok, trace, input, true)
+        self.run_token_inner(tok, trace, input, true, true)
     }
 
     /// The token loop. `trace` is the only capture switch: `None` costs one
@@ -1129,6 +1171,7 @@ impl Model {
         mut trace: Option<&mut T>,
         input: Option<&[f32]>,
         want_logits: bool,
+        prefetch_engram: bool,
     ) -> Result<Vec<f32>, ForwardError> {
         if tok < 0 || tok as usize >= self.dims.vocab {
             return Err(ForwardError::TokenOutOfRange {
@@ -1145,6 +1188,13 @@ impl Model {
         }
 
         let _token = profile::scope(Phase::Token);
+        if prefetch_engram && self.config.engram_prefetch && self.dims.streams.ngram_embed > 0 {
+            streams::prefetch_engram_rows_with_buf(
+                &self.instance,
+                &[tok],
+                &mut self.scratch.streams,
+            );
+        }
         self.hidden_taps.reset_rows();
         {
             let _embed = profile::scope(Phase::Embed);

@@ -10,7 +10,10 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use mcf::{DType, File, Section, SectionType, TensorIndex};
+use mantle_kernels::gemm::layout::{Family, quant_layout};
+use mcf::{DType, File, Section, SectionType, TQ_SUPER_BYTES, TensorIndex, tc_block_bytes};
+#[cfg(unix)]
+use memmap2::Advice;
 use memmap2::Mmap;
 
 /// Errors from opening or reading a model.
@@ -426,6 +429,219 @@ impl Mat {
 
     pub fn raw(&self) -> &[u8] {
         &self.backing.bytes()[self.range.clone()]
+    }
+
+    /// The underlying memory mapping and payload byte range when this matrix is
+    /// backed by a mapped container, or `None` for an owned copy.
+    pub fn mapped_range(&self) -> Option<(&Arc<Mmap>, Range<usize>)> {
+        match &self.backing {
+            MatBacking::Mapped(mapping) => Some((mapping, self.range.clone())),
+            MatBacking::Owned(_) => None,
+        }
+    }
+
+    /// Payload-relative byte planes touched by each row of this matrix, or
+    /// `None` if the dtype has no supported row-gather layout.
+    pub fn row_byte_layout(&self) -> Option<RowByteLayout> {
+        RowByteLayout::for_mat(self)
+    }
+
+    /// Advise the OS about access patterns over this matrix's mapped payload.
+    /// Owned matrices and empty ranges are no-ops.
+    #[cfg(unix)]
+    pub fn advise(&self, advice: Advice) -> std::io::Result<()> {
+        let Some((mapping, range)) = self.mapped_range() else {
+            return Ok(());
+        };
+        if range.is_empty() {
+            return Ok(());
+        }
+        mapping.advise_range(advice, range.start, range.len())
+    }
+}
+
+/// One contiguous payload-relative byte plane touched when reading a matrix row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowPlane {
+    /// Byte offset of row 0 in this plane, relative to the matrix payload start.
+    pub base: usize,
+    /// Distance in bytes between consecutive rows in this plane.
+    pub stride: usize,
+    /// Bytes read for a single row in this plane.
+    pub len: usize,
+}
+
+impl RowPlane {
+    /// Mapping-relative byte range for `row` inside a matrix whose payload
+    /// occupies `payload_range`, or `None` on overflow or out-of-bounds.
+    pub fn mapped_row_range(
+        &self,
+        payload_range: &Range<usize>,
+        row: usize,
+    ) -> Option<Range<usize>> {
+        let rel_start = self.base.checked_add(row.checked_mul(self.stride)?)?;
+        let start = payload_range.start.checked_add(rel_start)?;
+        let end = start.checked_add(self.len)?;
+        (end <= payload_range.end).then_some(start..end)
+    }
+}
+
+/// Up to three payload-relative byte planes per row of a [`Mat`].
+///
+/// Dense matrices touch one contiguous slice per row; block-quantised payloads
+/// are structure-of-arrays and touch two (scales + codes) or three
+/// (super-scales + sub-scales + codes) disjoint slices per row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowByteLayout {
+    planes: [RowPlane; 3],
+    count: usize,
+}
+
+impl RowByteLayout {
+    /// Derive the per-row byte planes of `mat`, matching `embed_row` and
+    /// `dequantize_row`.
+    pub fn for_mat(mat: &Mat) -> Option<Self> {
+        let zero = RowPlane {
+            base: 0,
+            stride: 0,
+            len: 0,
+        };
+        if let Some(elem) = element_size(mat.dtype) {
+            let stride = mat.stride.checked_mul(elem)?;
+            let len = mat.cols.checked_mul(elem)?;
+            return Some(Self {
+                planes: [
+                    RowPlane {
+                        base: 0,
+                        stride,
+                        len,
+                    },
+                    zero,
+                    zero,
+                ],
+                count: 1,
+            });
+        }
+        let layout = quant_layout(mat.rows, mat.cols, mat.dtype, mat.raw().len()).ok()?;
+        let bpr = layout.blocks_per_row;
+        match layout.family {
+            Family::Q => {
+                let scale_len = bpr.checked_mul(2)?;
+                let data_len = bpr.checked_mul(layout.block_data_bytes)?;
+                Some(Self {
+                    planes: [
+                        RowPlane {
+                            base: layout.scale_off,
+                            stride: scale_len,
+                            len: scale_len,
+                        },
+                        RowPlane {
+                            base: layout.data_off,
+                            stride: data_len,
+                            len: data_len,
+                        },
+                        zero,
+                    ],
+                    count: 2,
+                })
+            }
+            Family::K => {
+                let super_len = bpr.div_ceil(8).checked_mul(2)?;
+                let sub_len = bpr;
+                let data_len = bpr.checked_mul(layout.block_data_bytes)?;
+                Some(Self {
+                    planes: [
+                        RowPlane {
+                            base: layout.scale_off,
+                            stride: super_len,
+                            len: super_len,
+                        },
+                        RowPlane {
+                            base: layout.sub_scale_off,
+                            stride: sub_len,
+                            len: sub_len,
+                        },
+                        RowPlane {
+                            base: layout.data_off,
+                            stride: data_len,
+                            len: data_len,
+                        },
+                    ],
+                    count: 3,
+                })
+            }
+            Family::G | Family::N => {
+                let scale_len = layout.groups_per_row.checked_mul(2)?;
+                let block_bytes = if layout.family == Family::N {
+                    16
+                } else {
+                    layout.block_data_bytes
+                };
+                let data_len = bpr.checked_mul(block_bytes)?;
+                Some(Self {
+                    planes: [
+                        RowPlane {
+                            base: layout.scale_off,
+                            stride: scale_len,
+                            len: scale_len,
+                        },
+                        RowPlane {
+                            base: layout.data_off,
+                            stride: data_len,
+                            len: data_len,
+                        },
+                        zero,
+                    ],
+                    count: 2,
+                })
+            }
+            Family::T => {
+                let scale_len = layout.groups_per_row.checked_mul(2)?;
+                let data_len = bpr.div_ceil(8).checked_mul(TQ_SUPER_BYTES)?;
+                Some(Self {
+                    planes: [
+                        RowPlane {
+                            base: layout.scale_off,
+                            stride: scale_len,
+                            len: scale_len,
+                        },
+                        RowPlane {
+                            base: layout.data_off,
+                            stride: data_len,
+                            len: data_len,
+                        },
+                        zero,
+                    ],
+                    count: 2,
+                })
+            }
+            Family::C => {
+                let scale_len = layout.groups_per_row.checked_mul(2)?;
+                let data_len = bpr
+                    .div_ceil(2)
+                    .checked_mul(tc_block_bytes(layout.bits as u32))?;
+                Some(Self {
+                    planes: [
+                        RowPlane {
+                            base: layout.scale_off,
+                            stride: scale_len,
+                            len: scale_len,
+                        },
+                        RowPlane {
+                            base: layout.data_off,
+                            stride: data_len,
+                            len: data_len,
+                        },
+                        zero,
+                    ],
+                    count: 2,
+                })
+            }
+        }
+    }
+
+    pub fn planes(&self) -> &[RowPlane] {
+        &self.planes[..self.count]
     }
 }
 
@@ -963,5 +1179,45 @@ mod tests {
         let err = ModelFile::map(&path).err().expect("mismatched dense size");
         assert!(err.to_string().contains("size mismatch"), "{err}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn row_byte_layout_covers_dense_and_quant_families() {
+        let dense = Mat::from_owned(4, 128, DType::BF16, vec![0; 4 * 128 * 2]).expect("bf16");
+        let layout = dense.row_byte_layout().expect("dense layout");
+        assert_eq!(layout.planes().len(), 1);
+        assert_eq!(
+            layout.planes()[0],
+            RowPlane {
+                base: 0,
+                stride: 256,
+                len: 256,
+            }
+        );
+
+        let nq4_dtype = mcf::nq_dtype(32).expect("nq4-32");
+        let nq4_len = mcf::expected_tensor_size(&[4, 128], nq4_dtype).expect("nq4") as usize;
+        let nq4 = Mat::from_owned_raw(4, 128, nq4_dtype, vec![0; nq4_len]).expect("nq4 mat");
+        let nq_layout = nq4.row_byte_layout().expect("nq4 layout");
+        assert_eq!(nq_layout.planes().len(), 2);
+        // 4 groups of 32 per row * 2 bytes bf16 scale = 8 bytes; 4 blocks * 16 bytes = 64 bytes.
+        assert_eq!(nq_layout.planes()[0].len, 8);
+        assert_eq!(nq_layout.planes()[1].len, 64);
+        assert_eq!(
+            nq_layout.planes()[0].mapped_row_range(&(1000..1000 + nq4_len), 3),
+            Some(1024..1032)
+        );
+        assert_eq!(
+            nq_layout.planes()[1].mapped_row_range(&(1000..1000 + nq4_len), 4),
+            None
+        );
+
+        let k4_len = mcf::expected_tensor_size(&[4, 128], DType::K4).expect("k4") as usize;
+        let k4 = Mat::from_owned_raw(4, 128, DType::K4, vec![0; k4_len]).expect("k4 mat");
+        let k4_layout = k4.row_byte_layout().expect("k4 layout");
+        assert_eq!(k4_layout.planes().len(), 3);
+        assert_eq!(k4_layout.planes()[0].len, 2);
+        assert_eq!(k4_layout.planes()[1].len, 4);
+        assert_eq!(k4_layout.planes()[2].len, 64);
     }
 }
