@@ -193,7 +193,7 @@ Status: accepted (2026-11-30)
 
 Context: ADR-003 gates on bit-identical output against the frozen Go
 implementation, which does not exist for the architectures in
-`rust/research/looped-and-diffusion.md`. Sigma (continuous diffusion), Dory,
+`research/looped-and-diffusion.md`. Sigma (continuous diffusion), Dory,
 SenseNova-Loop and Inkling-2-Mini have upstream Python references and no Go
 counterpart, so there is nothing to be bit-exact with. The reference is also
 mixed precision by design: it keeps the diffusion state, schedule and prior term
@@ -220,9 +220,7 @@ with f64 accumulators, exact `exp` in the attention softmax until `fast_exp` is
 measured against the oracle (ADR-006), and deterministic reduction order.
 
 Consequences: no Go-equivalence tests exist for these architectures, and their
-fixtures are generated from the reference instead (`rust/oracle/sigma/` on
-branch `park/sigma`, where the Sigma implementation is parked). A
-change that touches the diffusion path is gated on committed-token equality in
+fixtures are generated from the reference instead (`oracle/sigma/`). A change that touches the diffusion path is gated on committed-token equality in
 f32 mode plus the recorded per-NFE tolerances, not on bit identity.
 
 ## ADR-012: NVFP4 (0x80) and MXFP8 (0x81) as MCF dtypes
