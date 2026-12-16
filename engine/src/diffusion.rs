@@ -17,6 +17,7 @@
 //! (`_denoise_block` for one NFE, `generate` for the sampler). Parity is against
 //! that code, not against Go: see ADR-011.
 
+use rayon::prelude::*;
 use std::path::Path;
 
 use crate::forward::{ForwardError, Model as ForwardModel, Scratch};
@@ -607,19 +608,31 @@ pub fn add_prior(
     debug_assert_eq!(logits.len(), rows * vocab);
     debug_assert_eq!(z.len(), rows * embed_dim);
     debug_assert_eq!(e.len(), vocab * embed_dim);
-    for r in 0..rows {
-        let zr = &z[r * embed_dim..(r + 1) * embed_dim];
-        let row = &mut logits[r * vocab..(r + 1) * vocab];
-        for (v, value) in row.iter_mut().enumerate() {
-            let er = &e[v * embed_dim..(v + 1) * embed_dim];
-            let mut prior = 0.0f64;
-            for i in 0..embed_dim {
-                prior += zr[i] * f64::from(er[i]);
+    // Every logit is its own dot product, so any split gives the same bits;
+    // fixed chunks of the flat `[rows, vocab]` array keep the threads even
+    // whatever the row count.
+    logits
+        .par_chunks_mut(PRIOR_CHUNK)
+        .enumerate()
+        .for_each(|(chunk, values)| {
+            let first = chunk * PRIOR_CHUNK;
+            for (offset, value) in values.iter_mut().enumerate() {
+                let (r, v) = ((first + offset) / vocab, (first + offset) % vocab);
+                let zr = &z[r * embed_dim..(r + 1) * embed_dim];
+                let er = &e[v * embed_dim..(v + 1) * embed_dim];
+                let mut prior = 0.0f64;
+                for i in 0..embed_dim {
+                    prior += zr[i] * f64::from(er[i]);
+                }
+                *value += (coef * prior) as f32;
             }
-            *value += (coef * prior) as f32;
-        }
-    }
+        });
 }
+
+/// Logits per `add_prior` task: large enough that scheduling is noise next to
+/// 4096 sixteen-wide f64 dot products, small enough to spread one block over
+/// every thread.
+const PRIOR_CHUNK: usize = 4096;
 
 /// `softmax(logits) @ E` for every row, the reference's `F.softmax(logits) @ E`.
 ///
@@ -636,50 +649,56 @@ pub fn softmax_e(
     debug_assert_eq!(logits.len(), rows * vocab);
     debug_assert_eq!(e.len(), vocab * embed_dim);
     let mut out = vec![0.0f64; rows * embed_dim];
-    for r in 0..rows {
-        let row = &logits[r * vocab..(r + 1) * vocab];
-        let mut max = f32::NEG_INFINITY;
-        for &value in row {
-            if value > max {
-                max = value;
-            }
+    // Rows run in parallel; each row's reduction stays on one thread in vocab
+    // order, so the sums, and the bits, do not depend on the thread count.
+    out.par_chunks_mut(embed_dim)
+        .zip(logits.par_chunks(vocab))
+        .for_each(|(dst, row)| softmax_e_row(row, e, embed_dim, dst));
+    out
+}
+
+/// `softmax(row) @ E` for one row of logits into `dst`, f64 accumulators in
+/// vocab order.
+fn softmax_e_row(row: &[f32], e: &[f32], embed_dim: usize, dst: &mut [f64]) {
+    let mut max = f32::NEG_INFINITY;
+    for &value in row {
+        if value > max {
+            max = value;
         }
-        let mut sum = 0.0f64;
-        let dst = &mut out[r * embed_dim..(r + 1) * embed_dim];
-        if embed_dim == 16 {
-            // The shipped table width: two eight-lane accumulators, so the sum
-            // order is fixed and does not depend on the table layout.
-            let mut acc0 = [0.0f64; 8];
-            let mut acc1 = [0.0f64; 8];
-            for (v, &logit) in row.iter().enumerate() {
-                let w = f64::from((f64::from(logit) - f64::from(max)).exp() as f32);
-                sum += w;
-                let row_e = &e[v * embed_dim..(v + 1) * embed_dim];
-                for i in 0..8 {
-                    acc0[i] += w * f64::from(row_e[i]);
-                    acc1[i] += w * f64::from(row_e[i + 8]);
-                }
-            }
-            for i in 0..8 {
-                dst[i] = acc0[i] / sum;
-                dst[i + 8] = acc1[i] / sum;
-            }
-            continue;
-        }
-        let mut acc = vec![0.0f64; embed_dim];
+    }
+    let mut sum = 0.0f64;
+    if embed_dim == 16 {
+        // The shipped table width: two eight-lane accumulators, so the sum
+        // order is fixed and does not depend on the table layout.
+        let mut acc0 = [0.0f64; 8];
+        let mut acc1 = [0.0f64; 8];
         for (v, &logit) in row.iter().enumerate() {
             let w = f64::from((f64::from(logit) - f64::from(max)).exp() as f32);
             sum += w;
             let row_e = &e[v * embed_dim..(v + 1) * embed_dim];
-            for i in 0..embed_dim {
-                acc[i] += w * f64::from(row_e[i]);
+            for i in 0..8 {
+                acc0[i] += w * f64::from(row_e[i]);
+                acc1[i] += w * f64::from(row_e[i + 8]);
             }
         }
+        for i in 0..8 {
+            dst[i] = acc0[i] / sum;
+            dst[i + 8] = acc1[i] / sum;
+        }
+        return;
+    }
+    let mut acc = vec![0.0f64; embed_dim];
+    for (v, &logit) in row.iter().enumerate() {
+        let w = f64::from((f64::from(logit) - f64::from(max)).exp() as f32);
+        sum += w;
+        let row_e = &e[v * embed_dim..(v + 1) * embed_dim];
         for i in 0..embed_dim {
-            dst[i] = acc[i] / sum;
+            acc[i] += w * f64::from(row_e[i]);
         }
     }
-    out
+    for i in 0..embed_dim {
+        dst[i] = acc[i] / sum;
+    }
 }
 
 #[cfg(test)]
@@ -1026,6 +1045,72 @@ mod tests {
         // A later mismatch keeps only the leading run, not a longer agreeing
         // tail: draft[2] == ar_pred[1] but draft[1] != ar_pred[0].
         assert_eq!(acceptance(&draft, 10, &[99, 12, 13, 14]), (1, 99));
+    }
+
+    #[test]
+    fn prior_and_mean_are_exact_on_any_thread_count() {
+        // ADR-011 wants a deterministic reduction order: the same inputs must
+        // give the same bits on one thread or many. The vocab is not a multiple
+        // of the prior's chunk, so chunks straddle rows; both table widths are
+        // covered, the shipped 16 and the generic path.
+        for embed_dim in [16usize, 5] {
+            let (rows, vocab) = (3usize, 2 * PRIOR_CHUNK + 777);
+            let mut state = 0x9e37_79b9_7f4a_7c15u64;
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+            };
+            let logits: Vec<f32> = (0..rows * vocab).map(|_| (next() * 8.0) as f32).collect();
+            let z: Vec<f64> = (0..rows * embed_dim).map(|_| next()).collect();
+            let e: Vec<f32> = (0..vocab * embed_dim).map(|_| next() as f32).collect();
+            let run = |threads: usize| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .expect("pool")
+                    .install(|| {
+                        let mut l = logits.clone();
+                        add_prior(&mut l, &z, rows, vocab, embed_dim, 37.5, &e);
+                        let x = softmax_e(&l, &e, rows, vocab, embed_dim);
+                        (l, x)
+                    })
+            };
+            let (one_l, one_x) = run(1);
+            let (many_l, many_x) = run(5);
+            assert!(
+                one_l
+                    .iter()
+                    .zip(&many_l)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "add_prior differs between 1 and 5 threads at width {embed_dim}"
+            );
+            assert!(
+                one_x
+                    .iter()
+                    .zip(&many_x)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "softmax_e differs between 1 and 5 threads at width {embed_dim}"
+            );
+            // Each logit gets its own row's z against its own token's table row,
+            // including where a chunk straddles two rows (the tiny fixture's
+            // vocab fits in one chunk and never reaches that case).
+            for r in 0..rows {
+                for v in 0..vocab {
+                    let mut prior = 0.0f64;
+                    for i in 0..embed_dim {
+                        prior += z[r * embed_dim + i] * f64::from(e[v * embed_dim + i]);
+                    }
+                    let want = logits[r * vocab + v] + (37.5 * prior) as f32;
+                    assert_eq!(
+                        one_l[r * vocab + v].to_bits(),
+                        want.to_bits(),
+                        "prior at row {r}, token {v}, width {embed_dim}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
