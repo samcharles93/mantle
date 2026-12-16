@@ -26,6 +26,8 @@ mod nvtx;
 mod profile;
 mod qsa;
 mod recurrent;
+#[cfg(test)]
+mod residual_timing;
 mod streams;
 mod vision;
 

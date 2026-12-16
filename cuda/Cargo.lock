@@ -320,6 +320,7 @@ dependencies = [
  "mantle-decoding",
  "mantle-engine",
  "mantle-kernels",
+ "mantle-model",
  "mantle-ops",
  "mantle-testkit",
  "mcf",

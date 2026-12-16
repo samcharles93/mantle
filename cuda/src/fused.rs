@@ -834,27 +834,28 @@ pub(crate) mod tests {
             .fold(0.0, f32::max)
     }
 
-    /// The int8 blocks and scales agree exactly.
+    /// Scales within `scale_tol` relative and codes at most `steps` apart.
+    /// Zero for both demands the same bytes.
     fn assert_quant_close(
         cuda: &Cuda,
         got: (&DeviceBuffer, &DeviceBuffer),
         want: (&DeviceBuffer, &DeviceBuffer),
         cols: usize,
+        scale_tol: f32,
+        steps: i32,
     ) {
         let (gq, wq) = (read_i8(cuda, got.0), read_i8(cuda, want.0));
         let blocks = cols.div_ceil(32);
         let (gs, ws) = (read(cuda, got.1), read(cuda, want.1));
-        assert!(
-            max_rel(&gs[..blocks], &ws[..blocks]) == 0.0,
-            "scales differ"
-        );
+        let scale_err = max_rel(&gs[..blocks], &ws[..blocks]);
+        assert!(scale_err <= scale_tol, "scales differ by {scale_err}");
         let worst = gq[..cols]
             .iter()
             .zip(&wq[..cols])
             .map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs())
             .max()
             .unwrap_or(0);
-        assert!(worst == 0, "int8 codes differ by {worst}");
+        assert!(worst <= steps, "int8 codes differ by {worst}");
     }
 
     struct Case {
@@ -942,16 +943,36 @@ pub(crate) mod tests {
 
         let x_err = max_rel(&read(cuda, &x), &read(cuda, &x_ref));
         let n_err = max_rel(&read(cuda, &norm), &read(cuda, &norm_ref));
-        // The norm reduces in the order of the standalone kernel, so the
-        // fused result is the unfused one bit for bit; BF16 rounding would turn
-        // any other order into a visible step.
+        // A quantised row without BF16 rounding takes the wide block, which
+        // sums in its own order; everything else reduces in the order of the
+        // standalone kernel, so the fused result is the unfused one bit for
+        // bit. BF16 rounding would turn any other order into a visible step,
+        // which is why the rounding cases never go wide.
+        let wide = case.quant && !case.round_x && !case.round_norm;
+        if !wide {
+            assert!(
+                x_err == 0.0 && n_err == 0.0,
+                "n={n}: x {x_err}, norm {n_err}"
+            );
+            if case.quant {
+                assert_quant_close(cuda, (&xq, &xs), (&xq_ref, &xs_ref), cols, 0.0, 0);
+            }
+            return;
+        }
+        // The un-normed residual stands in for a wrong answer, so the bound
+        // is shown to separate a reordered sum from a wrong one.
+        let wrong = max_rel(&read(cuda, &norm), &read(cuda, &x_ref));
+        eprintln!("n={n} wide: x {x_err:.3e}, norm {n_err:.3e}, un-normed {wrong:.3e}");
+        // max_rel floors the divisor at 1e-3, so one ulp on an element near
+        // zero reads as about 1e-5.
         assert!(
-            x_err == 0.0 && n_err == 0.0,
+            x_err < 3e-5 && n_err < 3e-5,
             "n={n}: x {x_err}, norm {n_err}"
         );
-        if case.quant {
-            assert_quant_close(cuda, (&xq, &xs), (&xq_ref, &xs_ref), cols);
-        }
+        assert!(wrong > 1e-2, "n={n}: un-normed residual scored {wrong}");
+        // A value at a rounding tie lands either side when its input differs
+        // in the last bit.
+        assert_quant_close(cuda, (&xq, &xs), (&xq_ref, &xs_ref), cols, 1e-6, 1);
     }
 
     #[test]

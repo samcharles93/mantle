@@ -965,6 +965,17 @@ pub fn argmax_into(
     argmax_into_n(cuda, x, x.len, out_idx)
 }
 
+/// Where [`block_residual_multi`] and [`block_residual_multi_into`] write.
+enum BlockResidualTarget<'a, 'b> {
+    /// Query `q` at `outs[q * query_stride..]`.
+    Strided {
+        outs: &'a mut DeviceBuffer,
+        query_stride: usize,
+    },
+    /// Destination `d` receives query `d % n_queries`.
+    Fan(&'a mut [&'b mut DeviceBuffer]),
+}
+
 /// Block-attention residual over `[stack; cur]` for `n_tokens` positions.
 ///
 /// `stack` holds `rows - 1` boundary states of `[n_tokens, hidden]` with stride
@@ -972,6 +983,7 @@ pub fn argmax_into(
 /// `cur` holds `[n_tokens, hidden]`, `queries` holds `[n_queries, hidden]`,
 /// and `outs` receives `[n_queries, n_tokens, hidden]` with `out_query_stride`
 /// elements between query outputs.
+#[allow(clippy::too_many_arguments)]
 pub fn block_residual_multi(
     cuda: &Cuda,
     stack: Option<&DeviceBuffer>,
@@ -985,6 +997,71 @@ pub fn block_residual_multi(
     hidden: usize,
     stack_row_stride: usize,
     out_query_stride: usize,
+) -> Result<(), CudaError> {
+    launch_block_residual_multi(
+        cuda,
+        stack,
+        cur,
+        queries,
+        BlockResidualTarget::Strided {
+            outs,
+            query_stride: out_query_stride,
+        },
+        eps,
+        rows,
+        n_queries,
+        n_tokens,
+        hidden,
+        stack_row_stride,
+    )
+}
+
+/// [`block_residual_multi`] writing each output straight into its consumer:
+/// destination `d` of `dsts` (one to three, each `[n_tokens, hidden]`)
+/// receives query `d % n_queries`. One query can so feed the Q, K and V
+/// inputs, or three queries one each, without a copy per consumer.
+#[allow(clippy::too_many_arguments)]
+pub fn block_residual_multi_into(
+    cuda: &Cuda,
+    stack: Option<&DeviceBuffer>,
+    cur: &DeviceBuffer,
+    queries: &DeviceBuffer,
+    dsts: &mut [&mut DeviceBuffer],
+    eps: f32,
+    rows: usize,
+    n_queries: usize,
+    n_tokens: usize,
+    hidden: usize,
+    stack_row_stride: usize,
+) -> Result<(), CudaError> {
+    launch_block_residual_multi(
+        cuda,
+        stack,
+        cur,
+        queries,
+        BlockResidualTarget::Fan(dsts),
+        eps,
+        rows,
+        n_queries,
+        n_tokens,
+        hidden,
+        stack_row_stride,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_block_residual_multi(
+    cuda: &Cuda,
+    stack: Option<&DeviceBuffer>,
+    cur: &DeviceBuffer,
+    queries: &DeviceBuffer,
+    target: BlockResidualTarget<'_, '_>,
+    eps: f32,
+    rows: usize,
+    n_queries: usize,
+    n_tokens: usize,
+    hidden: usize,
+    stack_row_stride: usize,
 ) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaBlockResidualMultiF32";
     if rows == 0 || rows > 16 {
@@ -1004,13 +1081,36 @@ pub fn block_residual_multi(
         .ok_or_else(|| CudaError::invalid(OP, "n_tokens * hidden overflows"))?;
     cur.require_len(tok_elems, OP)?;
     queries.require_len(n_queries * hidden, OP)?;
-    let min_out = (n_queries - 1) * out_query_stride + tok_elems;
-    outs.require_len(min_out, OP)?;
-    if out_query_stride < tok_elems {
-        return Err(CudaError::invalid(
-            OP,
-            "out_query_stride < n_tokens * hidden",
-        ));
+
+    let mut outs_ptr = std::ptr::null_mut();
+    let mut out_query_stride = 0usize;
+    let mut dst_ptrs = [std::ptr::null_mut(); 3];
+    let mut dst_count = 0usize;
+    match target {
+        BlockResidualTarget::Strided { outs, query_stride } => {
+            if query_stride < tok_elems {
+                return Err(CudaError::invalid(
+                    OP,
+                    "out_query_stride < n_tokens * hidden",
+                ));
+            }
+            outs.require_len((n_queries - 1) * query_stride + tok_elems, OP)?;
+            outs_ptr = outs.f32_ptr(OP)?;
+            out_query_stride = query_stride;
+        }
+        BlockResidualTarget::Fan(dsts) => {
+            if dsts.is_empty() || dsts.len() > 3 {
+                return Err(CudaError::invalid(
+                    OP,
+                    format!("{} destinations, must be 1..=3", dsts.len()),
+                ));
+            }
+            for (slot, dst) in dst_ptrs.iter_mut().zip(dsts.iter_mut()) {
+                dst.require_len(tok_elems, OP)?;
+                *slot = dst.f32_ptr(OP)?;
+            }
+            dst_count = dsts.len();
+        }
     }
 
     let stack_ptr = if rows > 1 {
@@ -1033,16 +1133,20 @@ pub fn block_residual_multi(
     let hidden_c = dim(OP, "hidden", hidden)?;
     let cur_ptr = cur.f32_const(OP)?;
     let q_ptr = queries.f32_const(OP)?;
-    let out_ptr = outs.f32_ptr(OP)?;
 
-    // SAFETY: all buffer lengths and strides are validated above.
+    // SAFETY: all buffer lengths and strides are validated above; unused
+    // output pointers are null and the kernel reads only `dst_count` of them.
     check(
         unsafe {
             ffi::mantleCudaBlockResidualMultiF32(
                 stack_ptr,
                 cur_ptr,
                 q_ptr,
-                out_ptr,
+                outs_ptr,
+                dst_ptrs[0],
+                dst_ptrs[1],
+                dst_ptrs[2],
+                dst_count as i32,
                 eps,
                 rows_c,
                 n_queries_c,
@@ -1080,6 +1184,14 @@ pub fn block_residual_rmsnorm_quant(
         return Err(CudaError::invalid(
             OP,
             format!("rows {rows} must be in 1..=16"),
+        ));
+    }
+    // The kernel holds the row in registers, at most 16 elements per thread
+    // of a 1024-thread block.
+    if hidden > 16 * 1024 {
+        return Err(CudaError::invalid(
+            OP,
+            format!("hidden {hidden} exceeds the single-block limit of 16384"),
         ));
     }
     cur.require_len(hidden, OP)?;

@@ -24,6 +24,9 @@ mcf = { path = "../mcf" }
 [dev-dependencies]
 mantle-testkit = { path = "../testkit" }
 mantle-decoding = { path = "../decoding" }
+# The kernel timing tests read model shapes from a container's HF config
+# section without loading or validating its weights.
+mantle-model = { path = "../model" }
 # The CPU kernels are the reference the device numerics are held to, so the
 # device tests call them directly rather than re-implementing them.
 mantle-ops = { path = "../ops" }
