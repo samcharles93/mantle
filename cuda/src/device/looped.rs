@@ -35,7 +35,7 @@ use crate::{
     PrefillBias, Q8ChunkStaging, QuantTarget, ResidualRmsNorm, add_vectors_n, argmax_rows_into,
     attention_batch_mixed_biased, attention_decode_mixed_biased, attention_decode_mixed_biased_dev,
     attention_decode_mixed_biased_epilogue, attention_prefill_f16, attention_prefill_f16_supported,
-    attention_prefill_q8, attention_prefill_q8_ring, block_residual_multi,
+    attention_prefill_q8, attention_prefill_q8_ring, block_residual_multi, block_residual_multi_into,
     block_residual_rmsnorm_quant, causal_short_conv_dynamic_in_place,
     causal_short_conv_static_in_place, causal_short_conv_static_residual, convert_f32_to_bf16_n,
     decode_chunks, decode_head_warps, inkling_local_qkvr_prep_store_q8, l2_clip_headwise_in_place,
@@ -581,7 +581,6 @@ pub(super) struct LoopedScratch {
     sinks: DeviceBuffer,
     dynamic_row: DeviceBuffer,
     block_rows: DeviceBuffer,
-    block_outs: DeviceBuffer,
     pre_hidden: DeviceBuffer,
     previous_rows: DeviceBuffer,
     previous_hidden: DeviceBuffer,
@@ -659,7 +658,6 @@ impl LoopedScratch {
             + s.max_heads // sinks
             + s.max_dynamic // dynamic_row
             + s.max_rows * s.hidden // block_rows
-            + 4 * s.hidden // block_outs
             + s.hidden // pre_hidden
             + s.max_rows * s.hidden // previous_rows
             + s.hidden // previous_hidden
@@ -688,7 +686,6 @@ impl LoopedScratch {
             sinks: cuda.alloc_f32(s.max_heads)?,
             dynamic_row: cuda.alloc_f32(s.max_dynamic)?,
             block_rows: cuda.alloc_f32(s.max_rows * s.hidden)?,
-            block_outs: cuda.alloc_f32(4 * s.hidden)?,
             pre_hidden: cuda.alloc_f32(s.hidden)?,
             previous_rows: cuda.alloc_f32(s.max_rows * s.hidden)?,
             previous_hidden: cuda.alloc_f32(s.hidden)?,
@@ -716,7 +713,6 @@ impl LoopedScratch {
             + self.sinks.byte_len()
             + self.dynamic_row.byte_len()
             + self.block_rows.byte_len()
-            + self.block_outs.byte_len()
             + self.pre_hidden.byte_len()
             + self.previous_rows.byte_len()
             + self.previous_hidden.byte_len()
@@ -2602,7 +2598,8 @@ fn run_looped_layer(
             }
             Some(attn_q) => {
                 let rows = *block_count + 1;
-                block_residual_multi(
+                // One query feeds Q, K and V alike; three feed one each.
+                block_residual_multi_into(
                     cuda,
                     if *block_count > 0 {
                         Some(&ls.block_rows)
@@ -2611,24 +2608,14 @@ fn run_looped_layer(
                     },
                     &ls.layer_input,
                     attn_q,
-                    &mut ls.block_outs,
+                    &mut [&mut ls.q_input, &mut ls.k_input, &mut ls.v_input],
                     BLOCK_RESIDUAL_EPS,
                     rows,
                     queries.attn_rows,
                     1,
                     hidden,
                     hidden,
-                    hidden,
                 )?;
-                if queries.attn_rows == 1 {
-                    copy_d2d(cuda, &ls.q_input, 0, &ls.block_outs, 0, hidden)?;
-                    copy_d2d(cuda, &ls.k_input, 0, &ls.block_outs, 0, hidden)?;
-                    copy_d2d(cuda, &ls.v_input, 0, &ls.block_outs, 0, hidden)?;
-                } else {
-                    copy_d2d(cuda, &ls.q_input, 0, &ls.block_outs, 0, hidden)?;
-                    copy_d2d(cuda, &ls.k_input, 0, &ls.block_outs, hidden, hidden)?;
-                    copy_d2d(cuda, &ls.v_input, 0, &ls.block_outs, 2 * hidden, hidden)?;
-                }
             }
         }
         drop(section);
@@ -4247,7 +4234,7 @@ impl DeviceModel {
                 Cost::traffic(0),
                 "output_block_residual [1x{hidden}]"
             );
-            block_residual_multi(
+            block_residual_multi_into(
                 cuda,
                 if block_count > 0 {
                     Some(&looped.scratch.block_rows)
@@ -4256,21 +4243,12 @@ impl DeviceModel {
                 },
                 &scratch.x,
                 &looped.output_residual_query,
-                &mut looped.scratch.block_outs,
+                &mut [&mut looped.scratch.mlp_input],
                 BLOCK_RESIDUAL_EPS,
                 final_rows,
                 1,
                 1,
                 hidden,
-                hidden,
-                hidden,
-            )?;
-            copy_d2d(
-                cuda,
-                &looped.scratch.mlp_input,
-                0,
-                &looped.scratch.block_outs,
-                0,
                 hidden,
             )?;
             rmsnorm(
@@ -4506,7 +4484,8 @@ fn prefill_looped_layer(
         }
         Some(attn_q) => {
             let rows = *block_count + 1;
-            block_residual_multi(
+            // One query feeds Q, K and V alike; three feed one each.
+            block_residual_multi_into(
                 cuda,
                 if *block_count > 0 {
                     Some(&batch.block_rows)
@@ -4515,38 +4494,14 @@ fn prefill_looped_layer(
                 },
                 &batch.layer_input,
                 attn_q,
-                &mut batch.block_outs,
+                &mut [&mut batch.q_input, &mut batch.k_input, &mut batch.v_input],
                 BLOCK_RESIDUAL_EPS,
                 rows,
                 queries.attn_rows,
                 n,
                 hidden,
                 row_stride,
-                row_stride,
             )?;
-            if queries.attn_rows == 1 {
-                copy_d2d(cuda, &batch.q_input, 0, &batch.block_outs, 0, tok_elems)?;
-                copy_d2d(cuda, &batch.k_input, 0, &batch.block_outs, 0, tok_elems)?;
-                copy_d2d(cuda, &batch.v_input, 0, &batch.block_outs, 0, tok_elems)?;
-            } else {
-                copy_d2d(cuda, &batch.q_input, 0, &batch.block_outs, 0, tok_elems)?;
-                copy_d2d(
-                    cuda,
-                    &batch.k_input,
-                    0,
-                    &batch.block_outs,
-                    row_stride,
-                    tok_elems,
-                )?;
-                copy_d2d(
-                    cuda,
-                    &batch.v_input,
-                    0,
-                    &batch.block_outs,
-                    2 * row_stride,
-                    tok_elems,
-                )?;
-            }
         }
     }
 
@@ -5171,7 +5126,7 @@ fn prefill_looped_layer(
     );
     // 10. MLP input block residual, optional message gate, FFN norm, FFN, post-FFN conv.
     let mlp_rows = *block_count + 1;
-    block_residual_multi(
+    block_residual_multi_into(
         cuda,
         if *block_count > 0 {
             Some(&batch.block_rows)
@@ -5180,16 +5135,14 @@ fn prefill_looped_layer(
         },
         &batch.residual,
         &queries.ffn,
-        &mut batch.block_outs,
+        &mut [&mut batch.mlp_input],
         BLOCK_RESIDUAL_EPS,
         mlp_rows,
         1,
         n,
         hidden,
         row_stride,
-        row_stride,
     )?;
-    copy_d2d(cuda, &batch.mlp_input, 0, &batch.block_outs, 0, tok_elems)?;
     if has_messages {
         let ctrl = blk
             .controllers

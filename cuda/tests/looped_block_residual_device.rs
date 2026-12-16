@@ -11,6 +11,7 @@ use mantle_cuda::{
     AttentionBiasInputs, AttentionSplits, Blas, Cuda, DeviceModel, DeviceOptions, MoePlacement,
     NativeExpertWeights, NativeRoutedBatchScratch, RoutedActivation, RoutedScratch,
     attention_batch_mixed_biased, attention_decode_mixed_biased, block_residual_multi,
+    block_residual_multi_into,
     causal_short_conv_dynamic, causal_short_conv_static, l2_clip_headwise, log_scale_positions,
     mul_sigmoid, rms0_concat_pair, rms0_headwise, routed_ffn, routed_ffn_batch, store_kv_pairs_f16,
     store_kv_q8_rows, tanh_gated_blend, tanh_gated_blend_in_place,
@@ -49,6 +50,157 @@ fn det_vec(len: usize, seed: usize) -> Vec<f32> {
 fn relative(got: &[f32], want: &[f32]) -> f32 {
     let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-30);
     mantle_testkit::max_abs_diff_checked(got, want, "values") / scale
+}
+
+/// CPU block residual for each of `n_tokens` positions: `stack` rows are
+/// `[n_tokens, hidden]` at `stack_stride`, `cur` is `[n_tokens, hidden]`.
+/// Returns `[n_queries][n_tokens * hidden]`.
+#[allow(clippy::too_many_arguments)]
+fn cpu_block_residual(
+    stack: &[f32],
+    cur: &[f32],
+    queries: &[f32],
+    rows: usize,
+    n_queries: usize,
+    n_tokens: usize,
+    hidden: usize,
+    stack_stride: usize,
+) -> Vec<Vec<f32>> {
+    let q_views: Vec<&[f32]> = (0..n_queries)
+        .map(|q| &queries[q * hidden..(q + 1) * hidden])
+        .collect();
+    let mut outs = vec![vec![0.0f32; n_tokens * hidden]; n_queries];
+    for t in 0..n_tokens {
+        let mut flat = Vec::with_capacity(rows * hidden);
+        for r in 0..rows - 1 {
+            let at = r * stack_stride + t * hidden;
+            flat.extend_from_slice(&stack[at..at + hidden]);
+        }
+        flat.extend_from_slice(&cur[t * hidden..(t + 1) * hidden]);
+        let mut normed = vec![0.0f32; rows * hidden];
+        let mut token_outs = vec![vec![0.0f32; hidden]; n_queries];
+        {
+            let mut views: Vec<&mut [f32]> =
+                token_outs.iter_mut().map(Vec::as_mut_slice).collect();
+            block_attention_residual_multi(&flat, rows, &q_views, 1e-6, &mut normed, &mut views)
+                .expect("cpu block residual");
+        }
+        for (q, out) in token_outs.iter().enumerate() {
+            outs[q][t * hidden..(t + 1) * hidden].copy_from_slice(out);
+        }
+    }
+    outs
+}
+
+/// Every query count (each is its own kernel instantiation), the strided and
+/// the fan-out stores, the float4 path (Inkling's 2304 width) and the scalar
+/// one (an odd width), against the CPU op. Destination `d` must hold query
+/// `d % n_queries`; the check also scores each destination against a query it
+/// must not hold, so the bound is shown to tell them apart.
+#[test]
+fn block_residual_fan_out_matches_cpu_for_every_query_count() {
+    let Ok(cuda) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let mut worst = 0.0f32;
+    let mut wrong_best = f32::MAX;
+    for hidden in [2304usize, 66] {
+        for n_tokens in [1usize, 3] {
+            for rows in [1usize, 2, 5, 8] {
+                let stack_stride = n_tokens * hidden + 8;
+                let stack = det_vec((rows.max(2) - 1) * stack_stride, rows + 3);
+                let cur = det_vec(n_tokens * hidden, hidden + rows);
+                let queries = det_vec(4 * hidden, 7 + n_tokens);
+                let d_stack = cuda.alloc_from(&stack).expect("stack");
+                let d_cur = cuda.alloc_from(&cur).expect("cur");
+                let d_queries = cuda.alloc_from(&queries).expect("queries");
+                for n_queries in 1..=4usize {
+                    let want = cpu_block_residual(
+                        &stack,
+                        &cur,
+                        &queries,
+                        rows,
+                        n_queries,
+                        n_tokens,
+                        hidden,
+                        stack_stride,
+                    );
+                    let tok = n_tokens * hidden;
+
+                    let query_stride = tok + 4;
+                    let mut d_outs = cuda
+                        .alloc_f32((n_queries - 1) * query_stride + tok)
+                        .expect("outs");
+                    block_residual_multi(
+                        &cuda,
+                        (rows > 1).then_some(&d_stack),
+                        &d_cur,
+                        &d_queries,
+                        &mut d_outs,
+                        1e-6,
+                        rows,
+                        n_queries,
+                        n_tokens,
+                        hidden,
+                        stack_stride,
+                        query_stride,
+                    )
+                    .expect("strided");
+                    let mut got = vec![0.0f32; d_outs.len()];
+                    d_outs.download(&cuda, &mut got).expect("download");
+                    for (q, want_q) in want.iter().enumerate() {
+                        let at = q * query_stride;
+                        worst = worst.max(relative(&got[at..at + tok], want_q));
+                    }
+
+                    if n_queries == 2 || n_queries == 4 {
+                        continue;
+                    }
+                    for count in 1..=3usize {
+                        let mut bufs: Vec<_> = (0..count)
+                            .map(|_| cuda.alloc_f32(tok).expect("dst"))
+                            .collect();
+                        {
+                            let mut dsts: Vec<&mut _> = bufs.iter_mut().collect();
+                            block_residual_multi_into(
+                                &cuda,
+                                (rows > 1).then_some(&d_stack),
+                                &d_cur,
+                                &d_queries,
+                                &mut dsts,
+                                1e-6,
+                                rows,
+                                n_queries,
+                                n_tokens,
+                                hidden,
+                                stack_stride,
+                            )
+                            .expect("fan-out");
+                        }
+                        for (d, buf) in bufs.iter().enumerate() {
+                            let mut got = vec![0.0f32; tok];
+                            buf.download(&cuda, &mut got).expect("download");
+                            worst = worst.max(relative(&got, &want[d % n_queries]));
+                            // One row softmaxes to weight 1 whatever the query.
+                            if n_queries > 1 && rows > 1 {
+                                let other = &want[(d + 1) % n_queries];
+                                wrong_best = wrong_best.min(relative(&got, other));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("block residual: worst rel {worst:.3e}, nearest wrong query {wrong_best:.3e}");
+    // f32 sums over 2304 elements in a different order from the CPU op.
+    assert!(worst < 3e-5, "worst rel {worst:.3e}");
+    assert!(
+        wrong_best > 100.0 * worst,
+        "a wrong query scored {wrong_best:.3e} against {worst:.3e}"
+    );
 }
 
 #[test]

@@ -43,16 +43,6 @@ int head_block_size(int head_dim) {
     return b;
 }
 
-// Block-attention residual over [stack; cur] for up to MAX_ROWS rows and
-// MAX_QUERIES queries. Each row is unweighted-RMS-normalised with `eps`,
-// each query scores the normalised rows at 1/sqrt(hidden), softmaxes over
-// rows, and mixes the normalised rows into its output.
-//
-// Two-pass design:
-//   Pass 1 reads each stack row once to accumulate its sum-of-squares and its
-//   unnormalised dot products with all `n_queries` queries simultaneously,
-//   exploiting `dot(row * inv_rms, q) = inv_rms * dot(row, q)`.
-//   Pass 2 reads each stack row once to accumulate all `n_queries` outputs.
 template <bool IsBf16>
 __device__ __forceinline__ float mg_read_w(const void* w, size_t idx) {
     if constexpr (IsBf16) {
@@ -63,14 +53,24 @@ __device__ __forceinline__ float mg_read_w(const void* w, size_t idx) {
     }
 }
 
-template <int MAX_ROWS, int MAX_QUERIES>
+// Block-attention residual over [stack; cur] for up to MAX_ROWS rows and
+// exactly NQ queries. Each row is unweighted-RMS-normalised with `eps`,
+// each query scores the normalised rows at 1/sqrt(hidden), softmaxes over
+// rows, and mixes the normalised rows into its output. The query count is a
+// template argument so the per-query accumulators stay in registers.
+//
+// Two-pass design:
+//   Pass 1 reads each stack row once to accumulate its sum-of-squares and its
+//   unnormalised dot products with all NQ queries simultaneously,
+//   exploiting `dot(row * inv_rms, q) = inv_rms * dot(row, q)`.
+//   Pass 2 reads each stack row once to accumulate all NQ outputs.
+template <int MAX_ROWS, int NQ>
 __device__ __forceinline__ void block_residual_compute_weights(
     const float* __restrict__ stack,
     const float* __restrict__ cur_t,
     const float* __restrict__ queries,
     float eps,
     int rows,
-    int n_queries,
     int hidden,
     int64_t stack_row_stride,
     int t,
@@ -82,7 +82,7 @@ __device__ __forceinline__ void block_residual_compute_weights(
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    __shared__ float warp_buf[NUM_WARPS][MAX_QUERIES + 1];
+    __shared__ float warp_buf[NUM_WARPS][NQ + 1];
     const float scale = rsqrtf((float)hidden);
 
     // Pass 1: assign at least one warp per boundary row so all rows run concurrently.
@@ -94,9 +94,9 @@ __device__ __forceinline__ void block_residual_compute_weights(
             ? (stack + (int64_t)r * stack_row_stride + (int64_t)t * hidden)
             : cur_t;
         float sum_sq = 0.0f;
-        float dots[MAX_QUERIES];
+        float dots[NQ];
 #pragma unroll
-        for (int q = 0; q < MAX_QUERIES; ++q) {
+        for (int q = 0; q < NQ; ++q) {
             dots[q] = 0.0f;
         }
         if (vec4_p1) {
@@ -105,7 +105,8 @@ __device__ __forceinline__ void block_residual_compute_weights(
             for (int i4 = w_in_row * 32 + lane; i4 < hidden4; i4 += warps_per_row * 32) {
                 float4 v = row4[i4];
                 sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-                for (int q = 0; q < n_queries; ++q) {
+                #pragma unroll
+                for (int q = 0; q < NQ; ++q) {
                     const float4 qv = reinterpret_cast<const float4*>(
                         queries + (int64_t)q * hidden)[i4];
                     dots[q] = fmaf(
@@ -116,7 +117,8 @@ __device__ __forceinline__ void block_residual_compute_weights(
             for (int i = w_in_row * 32 + lane; i < hidden; i += warps_per_row * 32) {
                 float v = row_ptr[i];
                 sum_sq += v * v;
-                for (int q = 0; q < n_queries; ++q) {
+#pragma unroll
+                for (int q = 0; q < NQ; ++q) {
                     dots[q] = fmaf(v, queries[(int64_t)q * hidden + i], dots[q]);
                 }
             }
@@ -125,7 +127,8 @@ __device__ __forceinline__ void block_residual_compute_weights(
         if (lane == 0) {
             warp_buf[warp][0] = sum_sq;
         }
-        for (int q = 0; q < n_queries; ++q) {
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
             float d = warp_reduce_sum(dots[q]);
             if (lane == 0) {
                 warp_buf[warp][q + 1] = d;
@@ -138,24 +141,24 @@ __device__ __forceinline__ void block_residual_compute_weights(
     if (tid == 0) {
         for (int row = 0; row < rows; ++row) {
             float total_sq = 0.0f;
-            float total_dot[MAX_QUERIES];
-            for (int q = 0; q < n_queries; ++q) {
+            float total_dot[NQ];
+            for (int q = 0; q < NQ; ++q) {
                 total_dot[q] = 0.0f;
             }
             const int w0 = row * warps_per_row;
             for (int w = 0; w < warps_per_row; ++w) {
                 total_sq += warp_buf[w0 + w][0];
-                for (int q = 0; q < n_queries; ++q) {
+                for (int q = 0; q < NQ; ++q) {
                     total_dot[q] += warp_buf[w0 + w][q + 1];
                 }
             }
             float ir = rsqrtf(total_sq / (float)hidden + eps);
             inv_rms[row] = ir;
-            for (int q = 0; q < n_queries; ++q) {
+            for (int q = 0; q < NQ; ++q) {
                 weights[q][row] = total_dot[q] * ir * scale;
             }
         }
-        for (int q = 0; q < n_queries; ++q) {
+        for (int q = 0; q < NQ; ++q) {
             float mx = weights[q][0];
             for (int row = 1; row < rows; ++row) {
                 mx = fmaxf(mx, weights[q][row]);
@@ -175,43 +178,96 @@ __device__ __forceinline__ void block_residual_compute_weights(
     __syncthreads();
 }
 
-template <int MAX_ROWS, int MAX_QUERIES>
+// Where the mixed rows go. With `count == 0` query q writes `outs` at
+// `q * out_query_stride`; otherwise destination d receives query `d % NQ`,
+// which lets one query feed several consumers (Q, K and V inputs) without a
+// copy per consumer. Every destination is `[n_tokens, hidden]`.
+struct BlockResidualDsts {
+    float* outs;
+    int64_t out_query_stride;
+    float* dst[3];
+    int count;
+};
+
+template <int NQ>
+__device__ __forceinline__ void block_residual_store4(
+    const BlockResidualDsts& d, const float4 (&acc)[NQ], int64_t at4
+) {
+    if (d.count == 0) {
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            reinterpret_cast<float4*>(d.outs + (int64_t)q * d.out_query_stride)[at4] = acc[q];
+        }
+        return;
+    }
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        if (k < d.count) {
+            reinterpret_cast<float4*>(d.dst[k])[at4] = acc[k % NQ];
+        }
+    }
+}
+
+template <int NQ>
+__device__ __forceinline__ void block_residual_store1(
+    const BlockResidualDsts& d, const float (&acc)[NQ], int64_t at
+) {
+    if (d.count == 0) {
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            d.outs[(int64_t)q * d.out_query_stride + at] = acc[q];
+        }
+        return;
+    }
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        if (k < d.count) {
+            d.dst[k][at] = acc[k % NQ];
+        }
+    }
+}
+
+template <int MAX_ROWS, int NQ>
 __global__ void block_residual_multi_f32_kernel(
     const float* __restrict__ stack,
     const float* __restrict__ cur,
     const float* __restrict__ queries,
-    float* __restrict__ outs,
+    BlockResidualDsts dsts,
     float eps,
     int rows,
-    int n_queries,
     int hidden,
-    int64_t stack_row_stride,
-    int64_t out_query_stride
+    int64_t stack_row_stride
 ) {
     int t = blockIdx.x;
     int tid = threadIdx.x;
 
     __shared__ float inv_rms[MAX_ROWS];
-    __shared__ float weights[MAX_QUERIES][MAX_ROWS];
+    __shared__ float weights[NQ][MAX_ROWS];
 
     const float* cur_t = cur + (int64_t)t * hidden;
     const bool vec4_p1 = ((hidden & 3) == 0) && ((stack_row_stride & 3) == 0)
         && (((uintptr_t)cur & 15) == 0) && (((uintptr_t)queries & 15) == 0)
         && (rows <= 1 || (((uintptr_t)stack & 15) == 0));
-    const bool vec4_p2 = vec4_p1 && ((out_query_stride & 3) == 0)
-        && (((uintptr_t)outs & 15) == 0);
+    bool dst_aligned = dsts.count == 0
+        ? ((dsts.out_query_stride & 3) == 0) && (((uintptr_t)dsts.outs & 15) == 0)
+        : true;
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        dst_aligned = dst_aligned && (k >= dsts.count || (((uintptr_t)dsts.dst[k] & 15) == 0));
+    }
+    const bool vec4_p2 = vec4_p1 && dst_aligned;
 
-    block_residual_compute_weights<MAX_ROWS, MAX_QUERIES>(
-        stack, cur_t, queries, eps, rows, n_queries, hidden, stack_row_stride, t, vec4_p1, weights,
-        inv_rms);
+    block_residual_compute_weights<MAX_ROWS, NQ>(
+        stack, cur_t, queries, eps, rows, hidden, stack_row_stride, t, vec4_p1, weights, inv_rms);
 
-    // Pass 2: one read of each row accumulates all n_queries outputs.
+    // Pass 2: one read of each row accumulates all NQ outputs.
     if (vec4_p2) {
         const int hidden4 = hidden >> 2;
+        const int64_t base4 = (int64_t)t * hidden4;
         for (int i4 = tid; i4 < hidden4; i4 += blockDim.x) {
-            float4 acc[MAX_QUERIES];
+            float4 acc[NQ];
 #pragma unroll
-            for (int q = 0; q < MAX_QUERIES; ++q) {
+            for (int q = 0; q < NQ; ++q) {
                 acc[q] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
             for (int row = 0; row < rows; ++row) {
@@ -219,7 +275,8 @@ __global__ void block_residual_multi_f32_kernel(
                     ? (stack + (int64_t)row * stack_row_stride + (int64_t)t * hidden)
                     : cur_t;
                 float4 v = reinterpret_cast<const float4*>(row_ptr)[i4];
-                for (int q = 0; q < n_queries; ++q) {
+#pragma unroll
+                for (int q = 0; q < NQ; ++q) {
                     float w = weights[q][row];
                     acc[q].x = fmaf(w, v.x, acc[q].x);
                     acc[q].y = fmaf(w, v.y, acc[q].y);
@@ -227,16 +284,13 @@ __global__ void block_residual_multi_f32_kernel(
                     acc[q].w = fmaf(w, v.w, acc[q].w);
                 }
             }
-            for (int q = 0; q < n_queries; ++q) {
-                float* out_ptr = outs + (int64_t)q * out_query_stride + (int64_t)t * hidden;
-                reinterpret_cast<float4*>(out_ptr)[i4] = acc[q];
-            }
+            block_residual_store4<NQ>(dsts, acc, base4 + i4);
         }
     } else {
         for (int i = tid; i < hidden; i += blockDim.x) {
-            float acc[MAX_QUERIES];
+            float acc[NQ];
 #pragma unroll
-            for (int q = 0; q < MAX_QUERIES; ++q) {
+            for (int q = 0; q < NQ; ++q) {
                 acc[q] = 0.0f;
             }
             for (int row = 0; row < rows; ++row) {
@@ -244,13 +298,12 @@ __global__ void block_residual_multi_f32_kernel(
                     ? (stack + (int64_t)row * stack_row_stride + (int64_t)t * hidden)
                     : cur_t;
                 float v = row_ptr[i];
-                for (int q = 0; q < n_queries; ++q) {
+#pragma unroll
+                for (int q = 0; q < NQ; ++q) {
                     acc[q] = fmaf(weights[q][row], v, acc[q]);
                 }
             }
-            for (int q = 0; q < n_queries; ++q) {
-                outs[(int64_t)q * out_query_stride + (int64_t)t * hidden + i] = acc[q];
-            }
+            block_residual_store1<NQ>(dsts, acc, (int64_t)t * hidden + i);
         }
     }
 }
@@ -281,8 +334,7 @@ __global__ void block_residual_rmsnorm_quant_f32_kernel(
         && (rows <= 1 || (((uintptr_t)stack & 15) == 0));
 
     block_residual_compute_weights<MAX_ROWS, 1>(
-        stack, cur, query, res_eps, rows, 1, hidden, stack_row_stride, 0, vec4_p1, weights,
-        inv_rms);
+        stack, cur, query, res_eps, rows, hidden, stack_row_stride, 0, vec4_p1, weights, inv_rms);
 
     float sum_sq = 0.0f;
     if (vec4_p1 && (((uintptr_t)normed_out & 15) == 0)
@@ -778,6 +830,10 @@ int mantleCudaBlockResidualMultiF32(
     const float* cur,
     const float* queries,
     float* outs,
+    float* dst0,
+    float* dst1,
+    float* dst2,
+    int dst_count,
     float eps,
     int rows,
     int n_queries,
@@ -787,15 +843,35 @@ int mantleCudaBlockResidualMultiF32(
     int64_t out_query_stride,
     cudaStream_t stream
 ) {
-    if (!cur || !queries || !outs || rows <= 0 || rows > 16 || n_queries <= 0 || n_queries > 4 ||
-        n_tokens <= 0 || hidden <= 0) {
+    if (!cur || !queries || rows <= 0 || rows > 16 || n_queries <= 0 || n_queries > 4 ||
+        n_tokens <= 0 || hidden <= 0 || dst_count < 0 || dst_count > 3) {
         return cudaErrorInvalidValue;
     }
     if (rows > 1 && !stack) {
         return cudaErrorInvalidValue;
     }
-    block_residual_multi_f32_kernel<16, 4><<<n_tokens, 512, 0, stream>>>(
-        stack, cur, queries, outs, eps, rows, n_queries, hidden, stack_row_stride, out_query_stride);
+    BlockResidualDsts dsts{outs, out_query_stride, {dst0, dst1, dst2}, dst_count};
+    if (dst_count == 0 ? !outs : (!dst0 || (dst_count > 1 && !dst1) || (dst_count > 2 && !dst2))) {
+        return cudaErrorInvalidValue;
+    }
+    switch (n_queries) {
+    case 1:
+        block_residual_multi_f32_kernel<16, 1><<<n_tokens, 512, 0, stream>>>(
+            stack, cur, queries, dsts, eps, rows, hidden, stack_row_stride);
+        break;
+    case 2:
+        block_residual_multi_f32_kernel<16, 2><<<n_tokens, 512, 0, stream>>>(
+            stack, cur, queries, dsts, eps, rows, hidden, stack_row_stride);
+        break;
+    case 3:
+        block_residual_multi_f32_kernel<16, 3><<<n_tokens, 512, 0, stream>>>(
+            stack, cur, queries, dsts, eps, rows, hidden, stack_row_stride);
+        break;
+    default:
+        block_residual_multi_f32_kernel<16, 4><<<n_tokens, 512, 0, stream>>>(
+            stack, cur, queries, dsts, eps, rows, hidden, stack_row_stride);
+        break;
+    }
     return cudaGetLastError();
 }
 
