@@ -91,6 +91,11 @@ pub struct ForwardConfig {
     /// Chunk size for batched prefill. 0 reads `MANTLE_CPU_MAX_BATCH` and then
     /// falls back to 64; any positive value is clamped to `[1, 4096]`.
     pub prefill_max_batch: usize,
+    /// Whether tiled prefill attention splits across KV heads when row tiles
+    /// alone do not saturate the worker pool. `MANTLE_PREFILL_KV_SPLIT=0`
+    /// disables it globally; this field also lets tests and benchmarks toggle
+    /// it without mutating the process environment.
+    pub prefill_kv_split: bool,
 }
 
 impl ForwardConfig {
@@ -120,6 +125,7 @@ impl Default for ForwardConfig {
             residual_scale: 0.0,
             prefill_enabled: true,
             prefill_max_batch: 0,
+            prefill_kv_split: true,
         }
     }
 }
@@ -553,7 +559,10 @@ impl Model {
         Self::with_config(instance, config)
     }
 
-    pub fn with_config(instance: Instance, config: ForwardConfig) -> Result<Self, ForwardError> {
+    pub fn with_config(
+        instance: Instance,
+        mut config: ForwardConfig,
+    ) -> Result<Self, ForwardError> {
         let dims = validate(&instance)?;
         let scratch = Scratch::new(dims);
         let max_batch = if config.prefill_max_batch > 0 {
@@ -566,6 +575,7 @@ impl Model {
         } else {
             None
         };
+        config.prefill_kv_split = config.prefill_kv_split && crate::prefill::env_prefill_kv_split();
         Ok(Self {
             instance,
             config,

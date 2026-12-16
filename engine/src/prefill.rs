@@ -23,13 +23,15 @@
 //! the sequential path uses, because a later row's store can overwrite a slot an
 //! earlier row still reads.
 
+use std::cell::RefCell;
+
 use mantle_kernels::cpu;
 use mantle_kernels::gemm::bf16::{Bf16Mat, SMALL_BATCH_MAX_ROWS, matmat_bf16, matmat_bf16_serial};
 use mantle_kernels::gemm::gemm::{
     MatMut, MatRef, WeightRef, gemm_par_wt, gemm_wt_serial, select_gemm_config,
 };
 use mantle_kernels::gemm::quant::{can_batch_quant, matmat_quant, matmat_quant_serial};
-use mantle_ops::attn::prefill::run_attn_prefill;
+use mantle_ops::attn::prefill::{MAX_TILE_ROWS, run_attn_prefill, run_attn_prefill_slice};
 use mantle_ops::attn::{AttnContext, run_attn_heads};
 use mantle_ops::elementwise::add;
 use mantle_ops::fastmath::{gelu_vec, silu_vec};
@@ -64,9 +66,11 @@ const DEFAULT_MAX_BATCH: usize = 256;
 const MAX_BATCH_LIMIT: usize = 4096;
 const MAX_BATCH_ENV: &str = "MANTLE_CPU_MAX_BATCH";
 const ENABLED_ENV: &str = "MANTLE_CPU_BATCHED_PREFILL";
+/// Disables KV-head parallel splitting inside [`attend_rows`] when set to `"0"`/`"false"`.
+const PREFILL_KV_SPLIT_ENV: &str = "MANTLE_PREFILL_KV_SPLIT";
 /// Rows one prefill attention tile covers; overriding shrinks it, never grows it.
 const PREFILL_TILE_ENV: &str = "MANTLE_PREFILL_TILE";
-const DEFAULT_PREFILL_TILE: usize = mantle_ops::attn::prefill::MAX_TILE_ROWS;
+const DEFAULT_PREFILL_TILE: usize = MAX_TILE_ROWS;
 /// Score floats one worker may spend on a tile. A tile needs
 /// `rows * group * window`, so a long window lowers the row count instead of
 /// growing the buffer.
@@ -106,14 +110,25 @@ pub(crate) fn env_max_batch() -> usize {
 
 /// Enabled by default; `"0"`, `"f"`, `"false"`, `"off"`, `"no"`, or `"n"`
 /// disables it.
-pub(crate) fn env_enabled() -> bool {
-    match std::env::var(ENABLED_ENV) {
+pub(crate) fn env_flag_enabled(name: &str) -> bool {
+    match std::env::var(name) {
         Ok(value) => !matches!(
             value.trim().to_ascii_lowercase().as_str(),
             "0" | "f" | "false" | "off" | "no" | "n"
         ),
         Err(_) => true,
     }
+}
+
+/// Enabled by default; `"0"`, `"f"`, `"false"`, `"off"`, `"no"`, or `"n"`
+/// disables it.
+pub(crate) fn env_enabled() -> bool {
+    env_flag_enabled(ENABLED_ENV)
+}
+
+/// Process-wide override for KV-head splitting in [`attend_rows`].
+pub(crate) fn env_prefill_kv_split() -> bool {
+    env_flag_enabled(PREFILL_KV_SPLIT_ENV)
 }
 
 /// `MANTLE_PREFILL_TILE`: rows per prefill attention tile, clamped to
@@ -3049,6 +3064,7 @@ fn attention_block(
     } = batch;
     let norm_s = &norm[..n * hidden];
     let softcap = config.attn_logit_softcap;
+    let kv_split = config.prefill_kv_split;
 
     let head_kv = instance.layers[index].head_kv;
     let heads = HeadShape {
@@ -3174,6 +3190,7 @@ fn attention_block(
                 attend_rows(
                     instance,
                     softcap,
+                    kv_split,
                     index,
                     start_pos,
                     half,
@@ -3199,6 +3216,7 @@ fn attention_block(
                 attend_rows(
                     instance,
                     softcap,
+                    kv_split,
                     index,
                     0,
                     half,
@@ -3247,6 +3265,7 @@ fn attention_block(
                 attend_rows(
                     instance,
                     softcap,
+                    kv_split,
                     index,
                     start_pos,
                     n,
@@ -3284,6 +3303,7 @@ fn attention_block(
                 attend_rows(
                     instance,
                     softcap,
+                    kv_split,
                     index,
                     start_pos,
                     n,
@@ -3405,18 +3425,79 @@ fn seq_qsa_state<'a>(
     Ok((tail, blocks))
 }
 
+/// Inclusive `(pos, start)` window for row `r` inside an `n`-row block at `start_pos`.
+#[inline]
+fn row_window(
+    start_pos: usize,
+    n: usize,
+    r: usize,
+    window: usize,
+    non_causal: bool,
+) -> (usize, usize) {
+    // A non-causal block's rows all read the whole block from position zero
+    // through its last row.
+    if non_causal {
+        (start_pos + n - 1, 0)
+    } else {
+        let pos = start_pos + r;
+        let start = if window > 0 {
+            pos.saturating_sub(window - 1)
+        } else {
+            0
+        };
+        (pos, start)
+    }
+}
+
+/// Reuse per-thread prefill tile scratch (`scores`, `tile_out`) so tiled
+/// attention does not allocate and zero up to 256 KiB per worker on every layer.
+fn with_tile_scratch<R>(
+    scores_len: usize,
+    out_len: usize,
+    f: impl FnOnce(&mut [f32], &mut [f32]) -> R,
+) -> R {
+    thread_local! {
+        static TILE_SCRATCH: RefCell<(Vec<f32>, Vec<f32>)> =
+            const { RefCell::new((Vec::new(), Vec::new())) };
+    }
+    TILE_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (scores, tile_out) = &mut *guard;
+        if scores.len() < scores_len {
+            scores.resize(scores_len, 0.0);
+        }
+        if tile_out.len() < out_len {
+            tile_out.resize(out_len, 0.0);
+        }
+        f(&mut scores[..scores_len], &mut tile_out[..out_len])
+    })
+}
+
+/// One `(head_chunk, row_tile)` unit of work for KV-head-split tiled attention.
+struct HeadTile<'a> {
+    first_row: usize,
+    row_count: usize,
+    head_base: usize,
+    heads: usize,
+    out_rows: [&'a mut [f32]; MAX_TILE_ROWS],
+}
+
 /// Attend every row of the chunk in tiles of consecutive positions.
 ///
 /// Caller contract: the chunk does not wrap the attention ring, so every store
 /// is already in the cache and rows write disjoint output rows while reading
 /// only the cache. A tile shares one K-row conversion and one V-row read across
 /// its rows ([`run_attn_prefill`]); tiles are independent, so they run in
-/// parallel. Each worker keeps its own score and output scratch, so nothing is
-/// shared but the cache and the read-only query rows.
+/// parallel. When a small chunk (such as a speculative verification block) has
+/// fewer row tiles than worker threads, tiles are also split along whole KV
+/// heads ([`run_attn_prefill_slice`]) in head-major order so every worker
+/// stays busy while reusing the same KV heads across row tiles and preserving
+/// bit-identical floating-point reduction order.
 #[allow(clippy::too_many_arguments)]
 fn attend_rows(
     instance: &Instance,
     softcap: f32,
+    kv_split: bool,
     index: usize,
     start_pos: usize,
     n: usize,
@@ -3425,23 +3506,53 @@ fn attend_rows(
     non_causal: bool,
 ) {
     let layer = &instance.layers[index];
-    let cache_len = layer.attn_cache.cache_len();
+    let mut scale = layer.attn_scale;
+    if scale == 0.0 {
+        scale = (1.0 / (instance.head_dim as f64).sqrt()) as f32;
+    }
+    attend_cache_rows(
+        &layer.attn_cache,
+        instance.head_count,
+        layer.head_kv,
+        instance.head_dim,
+        layer.attn_window,
+        scale,
+        softcap,
+        kv_split,
+        start_pos,
+        n,
+        q,
+        attn,
+        non_causal,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attend_cache_rows(
+    cache: &AttnCache,
+    n_head: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    window: usize,
+    scale: f32,
+    softcap: f32,
+    kv_split: bool,
+    start_pos: usize,
+    n: usize,
+    q: &[f32],
+    attn: &mut [f32],
+    non_causal: bool,
+) {
+    let cache_len = cache.cache_len();
     if n == 0 || cache_len == 0 {
         return;
     }
-    let n_head = instance.head_count;
-    let head_dim = instance.head_dim;
-    let kv_heads = layer.head_kv;
-    let window = layer.attn_window;
-    let mut scale = layer.attn_scale;
-    if scale == 0.0 {
-        scale = (1.0 / (head_dim as f64).sqrt()) as f32;
-    }
-    let cache: &AttnCache = &layer.attn_cache;
     let q_dim = n_head * head_dim;
     // Widest grouping one pass can hold: heads that share a KV head are grouped
     // up to MAX_GROUP, so this bounds the score buffer from above.
-    let group = n_head.min(mantle_ops::attn::simd::MAX_GROUP);
+    let group = n_head
+        .div_ceil(kv_heads.max(1))
+        .min(mantle_ops::attn::simd::MAX_GROUP);
     // Widest window any row of the chunk reads.
     let widest = if window > 0 {
         window.min(start_pos + n)
@@ -3449,33 +3560,100 @@ fn attend_rows(
         start_pos + n
     };
     let want = env_prefill_tile();
-    let rows = (TILE_SCORE_BUDGET / (group * widest.max(1))).clamp(1, want);
+    let rows = (TILE_SCORE_BUDGET / (group * widest.max(1)))
+        .clamp(1, want)
+        .min(n);
     let scores_len = mantle_ops::attn::prefill::tile_scores_len(rows, group, widest);
     let out_len = mantle_ops::attn::prefill::tile_out_len(head_dim);
+
+    mantle_kernels::parallel::init();
+    let threads = rayon::current_num_threads().max(1);
+    let row_tiles = n.div_ceil(rows);
+    let per_unit = if kv_heads > 1 && n_head.is_multiple_of(kv_heads) {
+        n_head / kv_heads
+    } else {
+        0
+    };
+    let use_kv_split = kv_split
+        && per_unit > 0
+        && threads > 1
+        && widest >= crate::forward::attention_min_window()
+        && (row_tiles < threads || (row_tiles < 2 * threads && !n.is_multiple_of(rows)));
+
+    if use_kv_split {
+        // Group whole KV heads into enough chunks to saturate all workers with
+        // headroom for dynamic stealing across heterogeneous P/E cores.
+        let kv_per_chunk = (kv_heads / (threads * 2)).max(1);
+        let head_chunks = kv_heads.div_ceil(kv_per_chunk);
+        let chunk_heads = kv_per_chunk * per_unit;
+        let chunk_elems = chunk_heads * head_dim;
+
+        // Lay out `(head_chunk, row_tile)` work items in head-major order so
+        // each worker processes consecutive row tiles for the same KV heads.
+        let mut work: Vec<HeadTile<'_>> = Vec::with_capacity(head_chunks * row_tiles);
+        for c in 0..head_chunks {
+            let head_base = c * chunk_heads;
+            let heads = chunk_heads.min(n_head - head_base);
+            for tile in 0..row_tiles {
+                let first_row = tile * rows;
+                let row_count = (n - first_row).min(rows);
+                work.push(HeadTile {
+                    first_row,
+                    row_count,
+                    head_base,
+                    heads,
+                    out_rows: Default::default(),
+                });
+            }
+        }
+        for (tile, tile_rows) in attn[..n * q_dim].chunks_mut(rows * q_dim).enumerate() {
+            for (local, out_row) in tile_rows.chunks_exact_mut(q_dim).enumerate() {
+                for (c, head_slice) in out_row.chunks_mut(chunk_elems).enumerate() {
+                    work[c * row_tiles + tile].out_rows[local] = head_slice;
+                }
+            }
+        }
+
+        work.into_par_iter().for_each(|item| {
+            with_tile_scratch(scores_len, out_len, |scores, tile_out| {
+                let head_base = item.head_base;
+                let heads = item.heads;
+                let q_off = head_base * head_dim;
+                let q_span = heads * head_dim;
+                let mut ctxs: Vec<AttnContext<'_, '_>> = Vec::with_capacity(item.row_count);
+                for (local, out_slice) in item.out_rows.into_iter().take(item.row_count).enumerate()
+                {
+                    let r = item.first_row + local;
+                    let (pos, start) = row_window(start_pos, n, r, window, non_causal);
+                    ctxs.push(build_attn_ctx(
+                        cache,
+                        &q[r * q_dim + q_off..r * q_dim + q_off + q_span],
+                        out_slice,
+                        pos,
+                        start,
+                        head_dim,
+                        n_head,
+                        kv_heads,
+                        scale,
+                        softcap,
+                    ));
+                }
+                run_attn_prefill_slice(&mut ctxs, scores, tile_out, head_base, heads);
+            });
+        });
+        return;
+    }
 
     attn[..n * q_dim]
         .par_chunks_mut(rows * q_dim)
         .enumerate()
-        .for_each_init(
-            || (vec![0.0f32; scores_len], vec![0.0f32; out_len]),
-            |(scores, tile_out), (tile, rows_out)| {
+        .for_each(|(tile, rows_out)| {
+            with_tile_scratch(scores_len, out_len, |scores, tile_out| {
                 let first = tile * rows;
                 let mut ctxs: Vec<AttnContext<'_, '_>> = Vec::with_capacity(rows);
                 for (local, out_row) in rows_out.chunks_mut(q_dim).enumerate() {
                     let r = first + local;
-                    // A non-causal block's rows all read the whole block from
-                    // position zero through its last row.
-                    let (pos, start) = if non_causal {
-                        (start_pos + n - 1, 0)
-                    } else {
-                        let pos = start_pos + r;
-                        let start = if window > 0 {
-                            pos.saturating_sub(window - 1)
-                        } else {
-                            0
-                        };
-                        (pos, start)
-                    };
+                    let (pos, start) = row_window(start_pos, n, r, window, non_causal);
                     ctxs.push(build_attn_ctx(
                         cache,
                         &q[r * q_dim..(r + 1) * q_dim],
@@ -3490,8 +3668,8 @@ fn attend_rows(
                     ));
                 }
                 run_attn_prefill(&mut ctxs, scores, tile_out);
-            },
-        );
+            });
+        });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4913,5 +5091,138 @@ mod tests {
             .zip(b)
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn attend_rows_kv_split_bit_identical_to_serial() {
+        use super::{attend_cache_row, attend_cache_rows};
+        use crate::kv::{AttnCache, KvDtype};
+
+        let ns = [1usize, 4, 5, 8, 9, 16];
+        let positions = [128usize, 1400, 4096];
+        let shapes = [(40usize, 8usize), (16usize, 8usize)];
+        let dtypes = [KvDtype::F32, KvDtype::F16, KvDtype::Q8];
+
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next_f32 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as f32 / (1u64 << 31) as f32) - 1.0
+        };
+
+        let mut check_matrix = |head_dim: usize, pos_list: &[usize], n_list: &[usize]| {
+            let max_n = *n_list.iter().max().unwrap();
+            let max_pos = *pos_list.iter().max().unwrap();
+            let cache_len = max_pos + max_n;
+            let scale = (1.0 / (head_dim as f64).sqrt()) as f32;
+
+            for &(n_head, kv_heads) in &shapes {
+                let kv_stride = kv_heads * head_dim;
+                let q_dim = n_head * head_dim;
+                let q_all: Vec<f32> = (0..max_n * q_dim).map(|_| next_f32()).collect();
+                let k_rows: Vec<f32> = (0..cache_len * kv_stride).map(|_| next_f32()).collect();
+                let v_rows: Vec<f32> = (0..cache_len * kv_stride).map(|_| next_f32()).collect();
+
+                for &dtype in &dtypes {
+                    let mut cache = AttnCache::new(dtype, kv_stride, cache_len);
+                    for pos in 0..cache_len {
+                        cache.ensure_pos(pos);
+                        cache.store(
+                            pos,
+                            &k_rows[pos * kv_stride..(pos + 1) * kv_stride],
+                            &v_rows[pos * kv_stride..(pos + 1) * kv_stride],
+                        );
+                    }
+
+                    let mut serial_scores = vec![0.0f32; n_head * cache_len];
+                    for &start_pos in pos_list {
+                        let mut serial = vec![0.0f32; max_n * q_dim];
+                        for r in 0..max_n {
+                            attend_cache_row(
+                                &cache,
+                                &mut serial_scores,
+                                &q_all[r * q_dim..(r + 1) * q_dim],
+                                &mut serial[r * q_dim..(r + 1) * q_dim],
+                                start_pos + r,
+                                n_head,
+                                kv_heads,
+                                head_dim,
+                                0,
+                                scale,
+                                0.0,
+                            );
+                        }
+                        for &n in n_list {
+                            let q = &q_all[..n * q_dim];
+                            let mut split = vec![0.0f32; n * q_dim];
+                            attend_cache_rows(
+                                &cache, n_head, kv_heads, head_dim, 0, scale, 0.0, true, start_pos,
+                                n, q, &mut split, false,
+                            );
+
+                            for (i, (&s, &p)) in
+                                serial[..n * q_dim].iter().zip(split.iter()).enumerate()
+                            {
+                                assert_eq!(
+                                    p.to_bits(),
+                                    s.to_bits(),
+                                    "kv_split vs serial mismatch at gqa={n_head}/{kv_heads} head_dim={head_dim} dtype={dtype:?} pos={start_pos} n={n} row={} head={} lane={}: split={p:?} serial={s:?}",
+                                    i / q_dim,
+                                    (i % q_dim) / head_dim,
+                                    i % head_dim,
+                                );
+                            }
+                        }
+                    }
+
+                    // Non-causal + softcap + unsplit parity at a verify block (`n=5`).
+                    let n = 5usize.min(max_n);
+                    let start_pos = pos_list[0];
+                    let q = &q_all[..n * q_dim];
+                    let mut unsplit = vec![0.0f32; n * q_dim];
+                    let mut split = vec![0.0f32; n * q_dim];
+                    attend_cache_rows(
+                        &cache,
+                        n_head,
+                        kv_heads,
+                        head_dim,
+                        0,
+                        scale,
+                        30.0,
+                        false,
+                        start_pos,
+                        n,
+                        q,
+                        &mut unsplit,
+                        true,
+                    );
+                    attend_cache_rows(
+                        &cache, n_head, kv_heads, head_dim, 0, scale, 30.0, true, start_pos, n, q,
+                        &mut split, true,
+                    );
+                    for (i, (&u, &p)) in unsplit.iter().zip(split.iter()).enumerate() {
+                        assert_eq!(
+                            p.to_bits(),
+                            u.to_bits(),
+                            "non-causal softcap mismatch at gqa={n_head}/{kv_heads} head_dim={head_dim} dtype={dtype:?} idx={i}",
+                        );
+                    }
+                    // Discrimination check: distinct KV groups must produce distinct outputs.
+                    let head0 = &split[..head_dim];
+                    let head_last = &split[(n_head - 1) * head_dim..n_head * head_dim];
+                    assert!(
+                        max_diff(head0, head_last) > 1e-2,
+                        "distinct KV groups produced nearly identical outputs"
+                    );
+                }
+            }
+        };
+
+        // Full `(pos, n, gqa, dtype)` matrix at one AVX2 vector width so `cargo test`
+        // stays fast in debug builds while exercising every `TILE_SCORE_BUDGET` regime.
+        check_matrix(8, &positions, &ns);
+        // Multi-block Q8 (`head_dim = 64` spans two 32-element scale blocks per KV head).
+        check_matrix(64, &[128], &[1, 5, 9]);
     }
 }

@@ -237,6 +237,38 @@ pub fn run_attn_prefill(
     if ctxs.is_empty() {
         return;
     }
+    let n_head = ctxs[0].n_head;
+    run_attn_prefill_with_base(ctxs, scores, tile_out, 0, n_head);
+}
+
+/// [`run_attn_prefill`] for a caller that owns one slice of the query heads,
+/// so several threads can each run their own KV heads over a shared cache.
+///
+/// `head_base` is the absolute index of head 0 of every row's `ctx.q` and
+/// `ctx.attn_out`; `heads` is the number of heads in each row's slice. The
+/// KV-head mapping uses the absolute index `(head_base + h) * kv_heads / n_head`,
+/// keeping every dot, softmax, and value reduction in the exact same order as
+/// [`run_attn_prefill`].
+pub fn run_attn_prefill_slice(
+    ctxs: &mut [AttnContext<'_, '_>],
+    scores: &mut [f32],
+    tile_out: &mut [f32],
+    head_base: usize,
+    heads: usize,
+) {
+    run_attn_prefill_with_base(ctxs, scores, tile_out, head_base, heads);
+}
+
+fn run_attn_prefill_with_base(
+    ctxs: &mut [AttnContext<'_, '_>],
+    scores: &mut [f32],
+    tile_out: &mut [f32],
+    head_base: usize,
+    heads: usize,
+) {
+    if ctxs.is_empty() || heads == 0 {
+        return;
+    }
     assert!(
         ctxs.len() <= MAX_TILE_ROWS,
         "a tile holds at most {MAX_TILE_ROWS} rows"
@@ -247,10 +279,18 @@ pub fn run_attn_prefill(
         _ => Cache::F32,
     };
     let tile = Tile::new(ctxs, cache);
-    let group = tile.n_head / tile.kv_heads.max(1);
-    let qv_max = tile.rows * group.min(simd::MAX_GROUP);
     assert!(
-        scores.len() >= tile_scores_len(tile.rows, group.min(simd::MAX_GROUP), tile.win_max),
+        head_base + heads <= tile.n_head,
+        "prefill head slice {head_base}..{} out of bounds for {} heads",
+        head_base + heads,
+        tile.n_head
+    );
+    let group = (tile.n_head / tile.kv_heads.max(1))
+        .min(simd::MAX_GROUP)
+        .min(heads);
+    let qv_max = tile.rows * group;
+    assert!(
+        scores.len() >= tile_scores_len(tile.rows, group, tile.win_max),
         "prefill scores buffer too small"
     );
     assert!(
@@ -259,12 +299,12 @@ pub fn run_attn_prefill(
     );
 
     let mut h = 0usize;
-    while h < tile.n_head {
-        let kv_head = kv_head_of(h, tile.kv_heads, tile.n_head);
+    while h < heads {
+        let kv_head = kv_head_of(head_base + h, tile.kv_heads, tile.n_head);
         let mut end = h + 1;
-        while end < tile.n_head
+        while end < heads
             && end - h < simd::MAX_GROUP
-            && kv_head_of(end, tile.kv_heads, tile.n_head) == kv_head
+            && kv_head_of(head_base + end, tile.kv_heads, tile.n_head) == kv_head
         {
             end += 1;
         }
@@ -680,6 +720,65 @@ mod tests {
                 (i % q_dim) / case.head_dim,
                 i % case.head_dim
             );
+        }
+
+        // Sliced tiled kernel split across whole KV heads must also match bit-for-bit.
+        if case.kv_heads > 1 && case.n_head.is_multiple_of(case.kv_heads) {
+            let per_unit = case.n_head / case.kv_heads;
+            let mut sliced = vec![0.0f32; case.rows * q_dim];
+            for kv in 0..case.kv_heads {
+                let head_base = kv * per_unit;
+                let base_off = head_base * case.head_dim;
+                let span = per_unit * case.head_dim;
+                let mut slice_ctxs: Vec<AttnContext<'_, '_>> = Vec::with_capacity(case.rows);
+                for (r, out_row) in sliced.chunks_mut(q_dim).enumerate() {
+                    let pos = case.start_pos + r;
+                    let start = if case.window > 0 {
+                        pos.saturating_sub(case.window - 1)
+                    } else {
+                        0
+                    };
+                    slice_ctxs.push(AttnContext {
+                        q: &q[r * q_dim + base_off..r * q_dim + base_off + span],
+                        cache_k: (cache == Cache::F32).then_some(&kf[..]),
+                        cache_v: (cache == Cache::F32).then_some(&vf[..]),
+                        cache_k16: (cache == Cache::F16).then_some(&k16[..]),
+                        cache_v16: (cache == Cache::F16).then_some(&v16[..]),
+                        cache_kq8: (cache == Cache::Q8).then_some(&k8[..]),
+                        cache_vq8: (cache == Cache::Q8).then_some(&v8[..]),
+                        cache_kq8s: (cache == Cache::Q8).then_some(&k8s[..]),
+                        cache_vq8s: (cache == Cache::Q8).then_some(&v8s[..]),
+                        attn_out: &mut out_row[base_off..base_off + span],
+                        ops: None,
+                        pos,
+                        start,
+                        kv_stride,
+                        head_dim: case.head_dim,
+                        n_head: case.n_head,
+                        kv_heads: case.kv_heads,
+                        scale,
+                        softcap: case.softcap,
+                        cache_len: case.cache_len,
+                    });
+                }
+                run_attn_prefill_slice(
+                    &mut slice_ctxs,
+                    &mut scores,
+                    &mut tile_out,
+                    head_base,
+                    per_unit,
+                );
+            }
+            for (i, (a, b)) in sliced.iter().zip(want.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "row {} head {} lane {}: sliced {a:?} != per-row {b:?}",
+                    i / q_dim,
+                    (i % q_dim) / case.head_dim,
+                    i % case.head_dim
+                );
+            }
         }
     }
 
