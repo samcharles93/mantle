@@ -125,6 +125,10 @@ Never report a gate result you did not produce on that exact tree. Run the full
 gate on the merged tree even after a green `wt-check`, because a crate's own
 tests do not cover the crates that call it.
 
+Build and gate in `/work/worktrees/<name>`. In a checkout nested inside the main
+repo (such as `.claude/worktrees/*`), cargo's workspace search finds the outer
+`Cargo.toml` and refuses to build the `cuda/` crate.
+
 Three checks in it are structural, not stylistic:
 
 - **`scripts/check_layering.py`** reads `cargo metadata` and holds the crate
@@ -152,8 +156,9 @@ If you change anything about MCF structure, section semantics, alignment, or
 compatibility rules, update `model-container-file.md` (and any relevant docs) in
 the same change.
 
-If you change kernel or trace-affecting code, regenerate the relevant
-`mantle trace` outputs before declaring done.
+If you change kernel code on a decode or prefill path, run `mantle trace` (or
+`mantle bench`) on a model that reaches it, at the parent commit and at yours,
+and report both. `scripts/compare_cuda_traces.sh` diffs two runs.
 
 ## Engineering rules
 
