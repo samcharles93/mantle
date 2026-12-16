@@ -1748,19 +1748,23 @@ impl Sigma {
             stats.accepted += k.min(take);
             stats.rounds += 1;
 
-            // 4. Cache: the verify pass wrote rows past the accepted prefix;
-            //    leave them unreachable, then give the bonus token its own keys,
-            //    which differ from the draft's at that position.
-            self.model.set_position(base + k.min(take));
-            if take == k + 1 {
-                let bonus_hidden = crate::prefill::encode_clean(&mut self.model, &[bonus])?;
-                next_ar = self.ar_argmax(&bonus_hidden, 1)?[0];
-            } else if k > 0 {
-                next_ar = ar_pred[take - 1];
-            }
-
             if !on_block(&new_ids) || committed.len() >= max_new {
                 break;
+            }
+
+            // 4. Cache: the verify pass wrote rows past the accepted prefix;
+            //    leave them unreachable, then give the bonus token its own keys,
+            //    which differ from the draft's at that position. The next draft
+            //    attends to it, so it cannot wait for the next verify pass; it
+            //    is skipped only when no round follows.
+            self.model.set_position(base + k.min(take));
+            if take == k + 1 {
+                let started = std::time::Instant::now();
+                let bonus_hidden = crate::prefill::encode_clean(&mut self.model, &[bonus])?;
+                next_ar = self.ar_argmax(&bonus_hidden, 1)?[0];
+                stats.verify += started.elapsed();
+            } else if k > 0 {
+                next_ar = ar_pred[take - 1];
             }
         }
         stats.committed = committed.len();

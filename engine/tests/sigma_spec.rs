@@ -85,10 +85,16 @@ fn speculative_output_equals_greedy_ar() {
         accepted_total += stats.accepted;
         rounds_total += stats.rounds;
     }
-    println!(
-        "mean accepted length over {} rounds: {:.2}",
-        rounds_total,
-        accepted_total as f64 / rounds_total.max(1) as f64
+    let mean_accepted = accepted_total as f64 / rounds_total.max(1) as f64;
+    println!("mean accepted length over {rounds_total} rounds: {mean_accepted:.2}");
+    // Equal ids alone cannot see a broken draft: acceptance repairs any draft
+    // into the greedy output, only with more rounds. Measured with these seeds:
+    // 3.25 over 12 rounds; drafts conditioned on a prefix one token stale gave
+    // 0.26 over 38.
+    assert!(
+        mean_accepted >= 2.0,
+        "mean accepted length {mean_accepted:.2} over {rounds_total} rounds: \
+         the drafts no longer track the prefix"
     );
 
     // The acceptance invariant on its own: whatever the drafts are, the output
