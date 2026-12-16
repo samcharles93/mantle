@@ -9,6 +9,7 @@
 *_probe.rs
 
 bin/*
+dist/*
 work/*
 
 .claude/

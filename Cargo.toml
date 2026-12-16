@@ -14,5 +14,10 @@ codegen-units = 1
 lto = "thin"
 debug = true
 
+[profile.dist]
+inherits = "release"
+debug = false
+strip = "symbols"
+
 [profile.bench]
 inherits = "release"

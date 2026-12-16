@@ -8,6 +8,10 @@ There are two halves to this repository:
 
 ## Setup
 
+Prebuilt binaries for Linux x86_64 (CPU and CUDA, with bundled CUDA runtime libraries) and Windows x86_64 (CPU) are attached to [GitHub Releases](https://github.com/samcharles93/mantle/releases). Extract the archive and run `mantle` directly (for the CUDA archive, keep the `lib/` directory alongside the `mantle` binary).
+
+To build from source:
+
 ```sh
 just build          # CPU binary  -> target/release/mantle
 just build-cuda     # + CUDA      -> target/release/mantle (and target/release/mantle-cuda)

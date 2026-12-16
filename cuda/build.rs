@@ -2,14 +2,21 @@
 //! links the CUDA runtime.
 //!
 //! Uses `-O3 -lineinfo`,
-//! a single `sm_<cap>` gencode for the installed GPU (plus PTX when the toolkit
-//! cannot emit native SASS for it), and the same host-GCC fallback because nvcc
+//! a single `sm_<cap>` gencode for the installed GPU by default (or a
+//! multi-architecture fatbin via `MANTLE_CUDA_ARCH`, such as `all` or
+//! `75,80,86,89,90,100,120+ptx`), and the same host-GCC fallback because nvcc
 //! rejects a `g++` newer than the maximum in `crt/host_config.h`.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Compute capabilities compiled into portable release fatbins when
+/// `MANTLE_CUDA_ARCH=all` (filtered to what the active `nvcc` supports, plus
+/// PTX for the highest selected capability for forward JIT).
+const PORTABLE_CUDA_ARCHES: &[u32] = &[75, 80, 86, 89, 90, 100, 120];
 
 /// The kernel set compiled from `kernels/`. All sources live in `kernels/`
 /// and are built directly into the crate.
@@ -59,6 +66,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/q8_dot.h");
     println!("cargo:rerun-if-changed=kernels/rope.h");
     println!("cargo:rerun-if-changed=kernels/pdl.h");
+    println!("cargo:rerun-if-changed=kernels/mma_utils.h");
     println!("cargo:rerun-if-env-changed=MANTLE_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=MANTLE_CUDA_HOST_COMPILER");
     println!("cargo:rerun-if-env-changed=NVCC");
@@ -186,31 +194,88 @@ fn cuda_lib_dir(nvcc: &Path) -> PathBuf {
 }
 
 fn arch_flags(nvcc: &Path) -> Vec<String> {
-    let detected = env::var("MANTLE_CUDA_ARCH")
-        .ok()
-        .and_then(|value| normalize_cap(&value))
-        .or_else(detected_cap)
-        .unwrap_or(86);
-
     let supported = supported_caps(nvcc);
-    let target = supported
-        .iter()
-        .copied()
-        .filter(|cap| *cap <= detected)
-        .max()
-        .or_else(|| supported.iter().copied().min())
-        .unwrap_or(detected);
+    let mut sass_caps = BTreeSet::new();
+    let mut ptx_caps = BTreeSet::new();
+    let mut want_top_ptx = false;
 
-    let mut flags = vec![
-        "-gencode".to_owned(),
-        format!("arch=compute_{target},code=sm_{target}"),
-    ];
-    if target < detected {
-        // nvcc lacks native SASS for the installed GPU; ship PTX for forward JIT.
+    if let Ok(spec) = env::var("MANTLE_CUDA_ARCH")
+        && !spec.trim().is_empty()
+    {
+        for raw in spec
+            .split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace())
+            .filter(|token| !token.is_empty())
+        {
+            if raw.eq_ignore_ascii_case("all") {
+                for &cap in PORTABLE_CUDA_ARCHES {
+                    if supported.is_empty() || supported.contains(&cap) {
+                        sass_caps.insert(cap);
+                    }
+                }
+                want_top_ptx = true;
+                continue;
+            }
+            if raw.eq_ignore_ascii_case("ptx") {
+                want_top_ptx = true;
+                continue;
+            }
+            let (token, with_ptx) = strip_ptx_suffix(raw);
+            let requested = normalize_cap(token)
+                .unwrap_or_else(|| panic!("invalid MANTLE_CUDA_ARCH entry {raw:?} in {spec:?}"));
+            let target = clamp_cap(requested, &supported);
+            sass_caps.insert(target);
+            if with_ptx || target < requested {
+                ptx_caps.insert(target);
+            }
+        }
+        assert!(
+            !sass_caps.is_empty(),
+            "MANTLE_CUDA_ARCH={spec:?} matched no compute capabilities supported by {}",
+            nvcc.display()
+        );
+    } else {
+        let detected = detected_cap().unwrap_or(86);
+        let target = clamp_cap(detected, &supported);
+        sass_caps.insert(target);
+        if target < detected {
+            // nvcc lacks native SASS for the installed GPU; ship PTX for forward JIT.
+            ptx_caps.insert(target);
+        }
+    }
+
+    if want_top_ptx && let Some(&top) = sass_caps.iter().next_back() {
+        ptx_caps.insert(top);
+    }
+
+    let mut flags = Vec::with_capacity((sass_caps.len() + ptx_caps.len()) * 2);
+    for cap in sass_caps {
         flags.push("-gencode".to_owned());
-        flags.push(format!("arch=compute_{target},code=compute_{target}"));
+        flags.push(format!("arch=compute_{cap},code=sm_{cap}"));
+    }
+    for cap in ptx_caps {
+        flags.push("-gencode".to_owned());
+        flags.push(format!("arch=compute_{cap},code=compute_{cap}"));
     }
     flags
+}
+
+fn strip_ptx_suffix(token: &str) -> (&str, bool) {
+    if let Some((prefix, suffix)) = token.rsplit_once('+')
+        && suffix.eq_ignore_ascii_case("ptx")
+    {
+        return (prefix, true);
+    }
+    (token, false)
+}
+
+fn clamp_cap(requested: u32, supported: &[u32]) -> u32 {
+    supported
+        .iter()
+        .copied()
+        .filter(|cap| *cap <= requested)
+        .max()
+        .or_else(|| supported.iter().copied().min())
+        .unwrap_or(requested)
 }
 
 fn normalize_cap(value: &str) -> Option<u32> {
