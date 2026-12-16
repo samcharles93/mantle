@@ -7,10 +7,10 @@
 //! `--max-tool-turns`.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use mantle_app::template::{Message, Value};
+use mantle_app::template::{Message, ToolCall, Value};
 use mantle_app::tools::parse::parse_tool_calls;
 use mantle_app::tools::{self, ToolResult, ToolSet};
 use mantle_engine::multimodal::MediaInput;
@@ -213,20 +213,22 @@ fn run_turn_with_hooks(
         });
 
         let mut cancelled_mid_tools = false;
-        for call in &parsed.calls {
-            if cancel.load(Ordering::SeqCst) {
-                cancelled_mid_tools = true;
-                break;
-            }
-            let call_summary =
-                tools::format_call_summary(&call.function.name, call.function.arguments.as_ref());
-            let result = if agent.confirm {
+        if agent.confirm {
+            for call in &parsed.calls {
+                if cancel.load(Ordering::SeqCst) {
+                    cancelled_mid_tools = true;
+                    break;
+                }
+                let call_summary = tools::format_call_summary(
+                    &call.function.name,
+                    call.function.arguments.as_ref(),
+                );
                 let decision = confirm(&call_summary);
                 if cancel.load(Ordering::SeqCst) {
                     cancelled_mid_tools = true;
                     break;
                 }
-                match decision {
+                let result = match decision {
                     ConfirmOutcome::Yes => tools::execute(
                         &agent.tools,
                         &agent.workdir,
@@ -239,28 +241,56 @@ fn run_turn_with_hooks(
                         style::warning("confirmation input closed (EOF); stopping tool loop");
                         return Err("confirmation input closed (EOF)".into());
                     }
+                };
+                if cancel.load(Ordering::SeqCst) {
+                    cancelled_mid_tools = true;
+                    break;
                 }
-            } else {
+                style::tool_result(&call.function.name, &result.brief, result.is_error);
+                messages.push(Message {
+                    role: "tool".to_string(),
+                    content: Some(Value::String(result.output)),
+                    name: call.function.name.clone(),
+                    tool_call_id: call.id.clone(),
+                    ..Default::default()
+                });
+            }
+        } else if cancel.load(Ordering::SeqCst) {
+            cancelled_mid_tools = true;
+        } else {
+            for call in &parsed.calls {
+                let call_summary = tools::format_call_summary(
+                    &call.function.name,
+                    call.function.arguments.as_ref(),
+                );
                 style::tool_call(&call_summary);
+            }
+            let results = run_tool_round(&parsed.calls, cancel, tool_round_concurrency(), |call| {
                 tools::execute(
                     &agent.tools,
                     &agent.workdir,
                     &call.function.name,
                     call.function.arguments.as_ref(),
                 )
-            };
-            if cancel.load(Ordering::SeqCst) {
-                cancelled_mid_tools = true;
-                break;
-            }
-            style::tool_result(&call.function.name, &result.brief, result.is_error);
-            messages.push(Message {
-                role: "tool".to_string(),
-                content: Some(Value::String(result.output)),
-                name: call.function.name.clone(),
-                tool_call_id: call.id.clone(),
-                ..Default::default()
             });
+            if let Some(results) = results {
+                for (call, result) in parsed.calls.iter().zip(results) {
+                    if cancel.load(Ordering::SeqCst) {
+                        cancelled_mid_tools = true;
+                        break;
+                    }
+                    style::tool_result(&call.function.name, &result.brief, result.is_error);
+                    messages.push(Message {
+                        role: "tool".to_string(),
+                        content: Some(Value::String(result.output)),
+                        name: call.function.name.clone(),
+                        tool_call_id: call.id.clone(),
+                        ..Default::default()
+                    });
+                }
+            } else {
+                cancelled_mid_tools = true;
+            }
         }
 
         if cancelled_mid_tools {
@@ -312,6 +342,65 @@ fn run_turn_with_hooks(
             });
         }
     }
+}
+
+/// Bounded worker count for a parallel tool round.
+fn tool_round_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 4)
+}
+
+/// Runs one parallel tool round through a bounded pool and returns results in
+/// call order; `None` means cancellation was observed and the round must be
+/// rolled back.
+fn run_tool_round(
+    calls: &[ToolCall],
+    cancel: &AtomicBool,
+    concurrency: usize,
+    execute: impl Fn(&ToolCall) -> ToolResult + Sync,
+) -> Option<Vec<ToolResult>> {
+    if cancel.load(Ordering::SeqCst) {
+        return None;
+    }
+    if calls.is_empty() {
+        return Some(Vec::new());
+    }
+    let workers = concurrency.clamp(1, calls.len());
+    let next = AtomicUsize::new(0);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let sender = sender.clone();
+            let next = &next;
+            let execute = &execute;
+            scope.spawn(move || {
+                loop {
+                    if cancel.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let index = next.fetch_add(1, Ordering::SeqCst);
+                    if index >= calls.len() {
+                        break;
+                    }
+                    let result = execute(&calls[index]);
+                    if sender.send((index, result)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    drop(sender);
+    let mut results: Vec<Option<ToolResult>> = vec![None; calls.len()];
+    for (index, result) in receiver {
+        results[index] = Some(result);
+    }
+    if cancel.load(Ordering::SeqCst) || results.iter().any(Option::is_none) {
+        return None;
+    }
+    results.into_iter().collect()
 }
 
 /// Returns the next monotonic `call_<N>` number not yet used in `messages`.
@@ -414,6 +503,7 @@ pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use mantle_app::template::ToolCallFunction;
     use mantle_engine::generate::Stats as GenStats;
     use mantle_engine::session::TurnResult;
     use mantle_tokenizer::Tokenizer;
@@ -627,6 +717,169 @@ pub(crate) mod tests {
         );
         assert_eq!(outcome.summary.gen_tokens, 10);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_call(id: &str, name: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            call_type: "function".to_string(),
+            function: ToolCallFunction {
+                name: name.to_string(),
+                arguments: None,
+            },
+        }
+    }
+
+    #[test]
+    fn multiple_tool_calls_in_one_round_execute_in_order() {
+        let dir = temp_workspace("multi");
+        std::fs::write(dir.join("a.txt"), "alpha\n").expect("write");
+        std::fs::write(dir.join("b.txt"), "beta\n").expect("write");
+        std::fs::write(dir.join("c.txt"), "gamma\n").expect("write");
+
+        let reply = concat!(
+            "<tool_call>\n",
+            "{\"name\": \"read\", \"arguments\": {\"path\": \"a.txt\"}}\n",
+            "{\"name\": \"read\", \"arguments\": {\"path\": \"b.txt\"}}\n",
+            "{\"name\": \"read\", \"arguments\": {\"path\": \"c.txt\"}}\n",
+            "</tool_call>"
+        );
+        let (mut loaded, _) = mock_loaded(vec![reply, "All three files read."]);
+        let cli = crate::turn::tests::run_args(&["-q"]);
+        let agent = read_only_agent(dir.clone(), 4, false);
+        let cancel = AtomicBool::new(false);
+        let mut messages = vec![crate::user_message(
+            "Read all files",
+            &MediaInput::default(),
+        )];
+        run_turn_with_hooks(
+            &mut loaded,
+            &mut messages,
+            &MediaInput::default(),
+            &cli,
+            1,
+            &agent,
+            Stats::Off,
+            &cancel,
+            |_| ConfirmOutcome::Yes,
+        )
+        .expect("agent turn");
+
+        let roles: Vec<&str> = messages.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(
+            roles,
+            ["user", "assistant", "tool", "tool", "tool", "assistant"]
+        );
+        assert_eq!(messages[1].tool_calls.len(), 3);
+        let expected = [("call_1", "alpha"), ("call_2", "beta"), ("call_3", "gamma")];
+        for (idx, (id, content)) in expected.into_iter().enumerate() {
+            let tool = &messages[2 + idx];
+            assert_eq!(tool.name, "read");
+            assert_eq!(tool.tool_call_id, id);
+            assert_eq!(tool.text(), Some(content));
+        }
+        assert_eq!(messages[5].text(), Some("All three files read."));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_round_runs_independent_calls_concurrently_and_returns_call_order() {
+        let calls: Vec<ToolCall> = ["a", "b", "c", "d"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| make_call(&format!("call_{}", i + 1), name))
+            .collect();
+        let starts = Mutex::new(Vec::new());
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let results = run_tool_round(&calls, &cancel, 4, |call| {
+            starts.lock().expect("lock").push(Instant::now());
+            std::thread::sleep(Duration::from_millis(100));
+            ToolResult::ok(call.function.name.clone(), "ok")
+        })
+        .expect("round completes");
+        let elapsed = started.elapsed();
+
+        let order: Vec<&str> = results.iter().map(|r| r.output.as_str()).collect();
+        assert_eq!(order, ["a", "b", "c", "d"]);
+        assert_eq!(starts.lock().expect("lock").len(), 4);
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "4 x 100ms calls should overlap (serial >= 400ms), took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn tool_round_honours_cancellation() {
+        let calls: Vec<ToolCall> = (1..=4)
+            .map(|i| make_call(&format!("call_{i}"), "ls"))
+            .collect();
+
+        let cancelled_before = AtomicBool::new(true);
+        let results = run_tool_round(&calls, &cancelled_before, 4, |_| {
+            panic!("cancelled round must not execute calls")
+        });
+        assert!(results.is_none());
+
+        let cancel = AtomicBool::new(false);
+        let ran = AtomicUsize::new(0);
+        let results = run_tool_round(&calls, &cancel, 2, |call| {
+            ran.fetch_add(1, Ordering::SeqCst);
+            cancel.store(true, Ordering::SeqCst);
+            ToolResult::ok(call.function.name.clone(), "ok")
+        });
+        assert!(results.is_none());
+        let ran = ran.load(Ordering::SeqCst);
+        assert!(ran >= 1, "expected at least one in-flight call to finish");
+        assert!(ran < calls.len(), "cancel should stop further dispatch");
+    }
+
+    #[test]
+    fn confirm_mode_prompts_for_each_call_in_order() {
+        let dir = temp_workspace("confirm-order");
+        std::fs::write(dir.join("a.txt"), "alpha\n").expect("write");
+        std::fs::write(dir.join("b.txt"), "beta\n").expect("write");
+
+        let reply = concat!(
+            "<tool_call>\n",
+            "{\"name\": \"read\", \"arguments\": {\"path\": \"a.txt\"}}\n",
+            "{\"name\": \"read\", \"arguments\": {\"path\": \"b.txt\"}}\n",
+            "</tool_call>"
+        );
+        let (mut loaded, _) = mock_loaded(vec![reply, "Done."]);
+        let cli = crate::turn::tests::run_args(&["-q"]);
+        let agent = read_only_agent(dir.clone(), 4, true);
+        let cancel = AtomicBool::new(false);
+        let mut prompts = Vec::new();
+        let mut messages = vec![crate::user_message("Read both", &MediaInput::default())];
+        run_turn_with_hooks(
+            &mut loaded,
+            &mut messages,
+            &MediaInput::default(),
+            &cli,
+            1,
+            &agent,
+            Stats::Off,
+            &cancel,
+            |summary| {
+                prompts.push(summary.to_string());
+                ConfirmOutcome::Yes
+            },
+        )
+        .expect("agent turn");
+
+        assert_eq!(prompts, ["read a.txt", "read b.txt"]);
+        let roles: Vec<&str> = messages.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "tool", "assistant"]);
+        assert_eq!(messages[1].tool_calls.len(), 2);
+        assert_eq!(messages[2].name, "read");
+        assert_eq!(messages[2].tool_call_id, "call_1");
+        assert_eq!(messages[2].text(), Some("alpha"));
+        assert_eq!(messages[3].name, "read");
+        assert_eq!(messages[3].tool_call_id, "call_2");
+        assert_eq!(messages[3].text(), Some("beta"));
+        assert_eq!(messages[4].text(), Some("Done."));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
