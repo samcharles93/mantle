@@ -1214,7 +1214,7 @@ fn run_stream_layer_range(
             let _m = span!(
                 cuda,
                 Op::StreamMix,
-                Cost::traffic(0),
+                super::cost::stream_mix(attn_mixer, hidden, pending_wb),
                 "L{index} stream_mix_attn"
             );
             let ss = scratch
@@ -1285,7 +1285,7 @@ fn run_stream_layer_range(
             let _m = span!(
                 cuda,
                 Op::StreamMix,
-                Cost::traffic(0),
+                super::cost::stream_mix(ffn_mixer, hidden, true),
                 "L{index} stream_mix_ffn"
             );
             let ffn_quant_cols = ffn_quantised_width(layer, int8_decode);
@@ -1552,7 +1552,12 @@ pub(super) fn run_stream_decoder_layers_inner(
     }
 
     let lm_ready = {
-        let _m = span!(cuda, Op::StreamMix, Cost::traffic(0), "head_stream_mix");
+        let _m = span!(
+            cuda,
+            Op::StreamMix,
+            super::cost::stream_mix(head_mixer, hidden, defer_tail_wb),
+            "head_stream_mix"
+        );
         let ss = scratch
             .streams
             .as_mut()

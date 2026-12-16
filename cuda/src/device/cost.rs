@@ -184,3 +184,23 @@ pub(super) fn embed_gather(table: &Resident) -> Cost {
     };
     Cost::traffic(row + f32_bytes(table.cols))
 }
+
+/// One decode stream-mixer read (grouped norm, optional write-back, down/up
+/// projections, and optional inject projection).
+pub(super) fn stream_mix(
+    mixer: &super::streams::DeviceStreamMixer,
+    hidden: usize,
+    write_back: bool,
+) -> Cost {
+    let width = mixer.streams * hidden;
+    let norm = rmsnorm(1, width).plus(if write_back {
+        Cost::traffic(f32_bytes(width + hidden))
+    } else {
+        Cost::traffic(0)
+    });
+    let base = norm.plus(matvec(&mixer.down)).plus(matvec(&mixer.up));
+    match &mixer.inject {
+        Some(inj) => base.plus(matvec(inj)),
+        None => base,
+    }
+}

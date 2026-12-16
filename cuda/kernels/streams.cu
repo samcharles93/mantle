@@ -7,6 +7,90 @@
 #include "q8_dot.h"
 #include "quant_act.h"
 
+template <bool WRITE_BACK, int K>
+__global__ void rmsnorm_grouped_reg_f32_kernel(
+    float* __restrict__ out,
+    float* __restrict__ x,
+    const float* __restrict__ wb_out,
+    const float* __restrict__ wb_inject,
+    const float* __restrict__ weight,
+    int8_t* __restrict__ xq,
+    float* __restrict__ act_xs,
+    float eps,
+    int hidden,
+    int streams) {
+    const int block_idx = blockIdx.x;
+    const int row = block_idx / streams;
+    const int k = block_idx % streams;
+    const size_t x_offset = ((size_t)row * (size_t)streams + (size_t)k) * (size_t)hidden;
+    const size_t w_offset = (size_t)k * (size_t)hidden;
+    float* xs = x + x_offset;
+    const float* ws = weight + w_offset;
+    float* os = out + x_offset;
+    const float* wb_row = WRITE_BACK ? (wb_out + (size_t)row * (size_t)hidden) : nullptr;
+
+    __shared__ float shmem[8];
+    __shared__ float scale;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    MANTLE_PDL_WAIT();
+    const float inj_s =
+        WRITE_BACK ? wb_inject[(size_t)row * (size_t)streams + (size_t)k] : 0.0f;
+
+    float v[K];
+    float sum_sq = 0.0f;
+#pragma unroll
+    for (int j = 0; j < K; ++j) {
+        const int i = tid + j * blockDim.x;
+        float val = 0.0f;
+        if (i < hidden) {
+            val = xs[i];
+            if constexpr (WRITE_BACK) {
+                val += wb_row[i] * inj_s;
+                xs[i] = val;
+            }
+        }
+        v[j] = val;
+        sum_sq += val * val;
+    }
+    const float wsum = qd_warp_reduce_sum(sum_sq);
+    if (lane == 0) shmem[warp] = wsum;
+    __syncthreads();
+    if (warp == 0) {
+        const int nwarps = blockDim.x >> 5;
+        float total = (lane < nwarps) ? shmem[lane] : 0.0f;
+        total = qd_warp_reduce_sum(total);
+        if (lane == 0) {
+            scale = rsqrtf(total / float(hidden) + eps);
+        }
+    }
+    __syncthreads();
+
+    const float sc = scale;
+#pragma unroll
+    for (int j = 0; j < K; ++j) {
+        const int base = j * blockDim.x;
+        const int i = base + tid;
+        const int valid = i < hidden;
+        float val = 0.0f;
+        if (valid) {
+            val = v[j] * sc * ws[i];
+            os[i] = val;
+        }
+        if (xq != nullptr) {
+            const int warp_base = base + (tid & ~31);
+            if (warp_base < hidden) {
+                mantle_quantize_block_32(
+                    val, valid, lane, xq, act_xs,
+                    (int)((x_offset + (size_t)warp_base) >> 5));
+            }
+        }
+    }
+    MANTLE_PDL_TRIGGER();
+}
+
 template <bool WRITE_BACK>
 __global__ void rmsnorm_grouped_f32_kernel(
     float* __restrict__ out,
@@ -31,8 +115,6 @@ __global__ void rmsnorm_grouped_f32_kernel(
     float* xs = x + x_offset;
     const float* ws = weight + w_offset;
     float* os = out + x_offset;
-    const float inj_s =
-        WRITE_BACK ? wb_inject[(size_t)row * (size_t)streams + (size_t)k] : 0.0f;
     const float* wb_row = WRITE_BACK ? (wb_out + (size_t)row * (size_t)hidden) : nullptr;
 
     __shared__ float shmem[32];
@@ -40,6 +122,10 @@ __global__ void rmsnorm_grouped_f32_kernel(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
+
+    MANTLE_PDL_WAIT();
+    const float inj_s =
+        WRITE_BACK ? wb_inject[(size_t)row * (size_t)streams + (size_t)k] : 0.0f;
 
     float sum_sq = 0.0f;
     for (int i = tid; i < hidden; i += blockDim.x) {
@@ -71,10 +157,15 @@ __global__ void rmsnorm_grouped_f32_kernel(
             val = xs[i] * scale * ws[i];
             os[i] = val;
             if (fuse_inj) {
-                for (int s = 0; s < streams; ++s) {
-                    const uint16_t* iw = inject_bf16 + static_cast<size_t>(s) * width + w_offset;
-                    inj_acc[s] = fmaf(
-                        __int_as_float(static_cast<int>(__ldg(iw + i)) << 16), val, inj_acc[s]);
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    if (s < streams) {
+                        const uint16_t* iw =
+                            inject_bf16 + static_cast<size_t>(s) * width + w_offset;
+                        inj_acc[s] = fmaf(
+                            __int_as_float(static_cast<int>(__ldg(iw + i)) << 16), val,
+                            inj_acc[s]);
+                    }
                 }
             }
         }
@@ -89,9 +180,12 @@ __global__ void rmsnorm_grouped_f32_kernel(
     }
     if (fuse_inj) {
         const int nwarps = blockDim.x >> 5;
-        for (int s = 0; s < streams; ++s) {
-            const float wi = qd_warp_reduce_sum(inj_acc[s]);
-            if (lane == 0) shmem[s * 8 + warp] = wi;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            if (s < streams) {
+                const float wi = qd_warp_reduce_sum(inj_acc[s]);
+                if (lane == 0) shmem[s * 8 + warp] = wi;
+            }
         }
         __syncthreads();
         if (tid < streams) {
@@ -155,12 +249,52 @@ static int launch_rmsnorm_grouped(
     if (hidden < 256) block = 128;
     if (hidden < 128) block = 64;
     int grid = n_rows * streams;
-    rmsnorm_grouped_f32_kernel<WRITE_BACK><<<grid, block, 0, stream>>>(
-        out, x, wb_out, wb_inject, weight, xq, xs, inject_bf16, partial_inj, eps, hidden, streams,
-        n_rows);
-    return cudaGetLastError();
+    if (inject_bf16 == nullptr) {
+        const int per_thread = (hidden + block - 1) / block;
+        if (per_thread <= 1) {
+            return static_cast<int>(mantle_launch_pdl(
+                stream, dim3(grid), dim3(block), 0, rmsnorm_grouped_reg_f32_kernel<WRITE_BACK, 1>,
+                out, x, wb_out, wb_inject, weight, xq, xs, eps, hidden, streams));
+        } else if (per_thread <= 2) {
+            return static_cast<int>(mantle_launch_pdl(
+                stream, dim3(grid), dim3(block), 0, rmsnorm_grouped_reg_f32_kernel<WRITE_BACK, 2>,
+                out, x, wb_out, wb_inject, weight, xq, xs, eps, hidden, streams));
+        } else if (per_thread <= 4) {
+            return static_cast<int>(mantle_launch_pdl(
+                stream, dim3(grid), dim3(block), 0, rmsnorm_grouped_reg_f32_kernel<WRITE_BACK, 4>,
+                out, x, wb_out, wb_inject, weight, xq, xs, eps, hidden, streams));
+        } else if (per_thread <= 8) {
+            return static_cast<int>(mantle_launch_pdl(
+                stream, dim3(grid), dim3(block), 0, rmsnorm_grouped_reg_f32_kernel<WRITE_BACK, 8>,
+                out, x, wb_out, wb_inject, weight, xq, xs, eps, hidden, streams));
+        } else if (per_thread <= 16) {
+            return static_cast<int>(mantle_launch_pdl(
+                stream, dim3(grid), dim3(block), 0, rmsnorm_grouped_reg_f32_kernel<WRITE_BACK, 16>,
+                out, x, wb_out, wb_inject, weight, xq, xs, eps, hidden, streams));
+        }
+    }
+    return static_cast<int>(mantle_launch_pdl(
+        stream, dim3(grid), dim3(block), 0, rmsnorm_grouped_f32_kernel<WRITE_BACK>, out, x, wb_out,
+        wb_inject, weight, xq, xs, inject_bf16, partial_inj, eps, hidden, streams, n_rows));
 }
 
+inline int stream_mix_sm_count() {
+    static int cached = -1;
+    if (cached < 0) {
+        int dev = 0;
+        int sms = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+            sms > 0) {
+            cached = sms;
+        } else {
+            cached = 1;
+        }
+    }
+    return cached;
+}
+
+template <int WARPS_PER_ROW>
 __global__ void stream_mix_down_inject_dp4a_kernel(
     float* __restrict__ down_out,
     float* __restrict__ inject_out,
@@ -178,10 +312,13 @@ __global__ void stream_mix_down_inject_dp4a_kernel(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    constexpr int BLOCK_WARPS = (WARPS_PER_ROW == 8) ? 8 : 4;
+    constexpr int BLOCK_THREADS = BLOCK_WARPS * 32;
 
     if (static_cast<int>(blockIdx.x) < inj_blocks) {
         const int s = static_cast<int>(blockIdx.x);
         const uint16_t* wrow = inject_bf16 + static_cast<size_t>(s) * width;
+        MANTLE_PDL_WAIT();
         float partial = 0.0f;
         if ((width & 7) == 0 &&
             (((reinterpret_cast<uintptr_t>(wrow) | reinterpret_cast<uintptr_t>(normed)) & 15u) ==
@@ -189,7 +326,7 @@ __global__ void stream_mix_down_inject_dp4a_kernel(
             const uint4* wv = reinterpret_cast<const uint4*>(wrow);
             const float4* xv = reinterpret_cast<const float4*>(normed);
             const int n8 = width >> 3;
-            for (int i8 = tid; i8 < n8; i8 += 128) {
+            for (int i8 = tid; i8 < n8; i8 += BLOCK_THREADS) {
                 const uint4 wb = __ldg(wv + i8);
                 const float4 x0 = __ldg(xv + i8 * 2);
                 const float4 x1 = __ldg(xv + i8 * 2 + 1);
@@ -207,35 +344,63 @@ __global__ void stream_mix_down_inject_dp4a_kernel(
                 partial = fmaf(__int_as_float(static_cast<int>(wb.w & 0xffff0000u)), x1.w, partial);
             }
         } else {
-            for (int i = tid; i < width; i += 128) {
+            for (int i = tid; i < width; i += BLOCK_THREADS) {
                 float w = __int_as_float(static_cast<int>(__ldg(wrow + i)) << 16);
                 partial = fmaf(w, __ldg(normed + i), partial);
             }
         }
-        __shared__ float smem[4];
+        __shared__ float smem[BLOCK_WARPS];
         const float wsum = qd_warp_reduce_sum(partial);
         if (lane == 0) smem[warp] = wsum;
         __syncthreads();
         if (warp == 0 && lane == 0) {
-            float total = smem[0] + smem[1] + smem[2] + smem[3];
+            float total = 0.0f;
+#pragma unroll
+            for (int w = 0; w < BLOCK_WARPS; ++w) total += smem[w];
             float v = total / static_cast<float>(streams);
             inject_out[s] = 2.0f / (1.0f + expf(-v));
         }
+        MANTLE_PDL_TRIGGER();
         return;
     }
 
-    const int row = (static_cast<int>(blockIdx.x) - inj_blocks) * 4 + warp;
-    if (row >= rank) return;
-    const int full_blocks = min(down_bpr, width >> 5);
-    float partial = qd_row_dot(
-        down_q, down_s, normed_xq, normed_xs,
-        static_cast<size_t>(row) * down_bpr,
-        full_blocks, down_bpr, width, lane, 0, 1);
-    const float total = qd_warp_reduce_sum(partial);
-    if (lane == 0) {
-        const float v = total / static_cast<float>(streams);
-        down_out[row] = v / (1.0f + expf(-v));
+    const int down_block = static_cast<int>(blockIdx.x) - inj_blocks;
+    if constexpr (WARPS_PER_ROW > 1) {
+        const int row = down_block;
+        if (row >= rank) return;
+        const int full_blocks = min(down_bpr, width >> 5);
+        MANTLE_PDL_WAIT();
+        float partial = qd_row_dot(
+            down_q, down_s, normed_xq, normed_xs,
+            static_cast<size_t>(row) * down_bpr,
+            full_blocks, down_bpr, width, lane, warp, WARPS_PER_ROW);
+        __shared__ float smem[WARPS_PER_ROW];
+        const float wsum = qd_warp_reduce_sum(partial);
+        if (lane == 0) smem[warp] = wsum;
+        __syncthreads();
+        if (warp == 0 && lane == 0) {
+            float total = 0.0f;
+#pragma unroll
+            for (int w = 0; w < WARPS_PER_ROW; ++w) total += smem[w];
+            const float v = total / static_cast<float>(streams);
+            down_out[row] = v / (1.0f + expf(-v));
+        }
+    } else {
+        const int row = down_block * 4 + warp;
+        if (row >= rank) return;
+        const int full_blocks = min(down_bpr, width >> 5);
+        MANTLE_PDL_WAIT();
+        float partial = qd_row_dot(
+            down_q, down_s, normed_xq, normed_xs,
+            static_cast<size_t>(row) * down_bpr,
+            full_blocks, down_bpr, width, lane, 0, 1);
+        const float total = qd_warp_reduce_sum(partial);
+        if (lane == 0) {
+            const float v = total / static_cast<float>(streams);
+            down_out[row] = v / (1.0f + expf(-v));
+        }
     }
+    MANTLE_PDL_TRIGGER();
 }
 
 __global__ void stream_mix_up_reduce_quant_dp4a_kernel(
@@ -260,6 +425,7 @@ __global__ void stream_mix_up_reduce_quant_dp4a_kernel(
     __shared__ float s_low_s[16];
     __shared__ float s_out[32];
 
+    MANTLE_PDL_WAIT();
     for (int b = warp; b < n_blk; b += 8) {
         float v = __ldg(low + b * 32 + lane);
         mantle_quantize_block_32(v, true, lane, s_low_q, s_low_s, b);
@@ -338,7 +504,11 @@ __global__ void stream_mix_up_reduce_quant_dp4a_kernel(
 }
 
 // Coalesced 16-lane/row decode kernel for rank=256, streams<=4.
-__global__ void __launch_bounds__(256) stream_mix_up_reduce_quant_dp4a_256_kernel(
+// 512 threads (32 half-warps) cover all 32 output columns in one pass. For
+// STREAMS == 4, swizzling the stream index by `warp` spreads accesses across
+// the 512 KiB power-of-two stream stride while keeping register count <= 32.
+template <int STREAMS>
+__global__ void __launch_bounds__(512, 3) stream_mix_up_reduce_quant_dp4a_256_kernel(
     float* __restrict__ mixed,
     int8_t* __restrict__ out_xq,
     float* __restrict__ out_xs,
@@ -350,8 +520,8 @@ __global__ void __launch_bounds__(256) stream_mix_up_reduce_quant_dp4a_256_kerne
     int rank,
     int up_bpr,
     int streams) {
-    __shared__ alignas(16) int8_t s_low_q[512];
-    __shared__ float s_low_s[16];
+    __shared__ alignas(16) int8_t s_low_q[256];
+    __shared__ float s_low_s[8];
     __shared__ float s_out[32];
 
     const int tid = threadIdx.x;
@@ -359,10 +529,11 @@ __global__ void __launch_bounds__(256) stream_mix_up_reduce_quant_dp4a_256_kerne
     const int lane = tid & 31;
     const int col_base = static_cast<int>(blockIdx.x) * 32;
 
-    if (tid < rank) {
-        const int b = tid >> 5;
-        const int l = tid & 31;
-        mantle_quantize_block_32(__ldg(low + tid), true, l, s_low_q, s_low_s, b);
+    MANTLE_PDL_WAIT();
+    if (tid < 256) {
+        const int lb = tid >> 5;
+        const int ll = tid & 31;
+        mantle_quantize_block_32(__ldg(low + tid), true, ll, s_low_q, s_low_s, lb);
     }
     __syncthreads();
 
@@ -372,17 +543,37 @@ __global__ void __launch_bounds__(256) stream_mix_up_reduce_quant_dp4a_256_kerne
     const uint4 xq4 = *reinterpret_cast<const uint4*>(s_low_q + sub_lane * 16);
     const float xsc = s_low_s[b];
 
+    const int c = warp * 2 + pair;
+    const int col = col_base + c;
+    float acc = 0.0f;
+    if constexpr (STREAMS == 4) {
 #pragma unroll
-    for (int iter = 0; iter < 2; ++iter) {
-        const int c = warp * 4 + iter * 2 + pair;
-        const int col = col_base + c;
-        float acc = 0.0f;
+        for (int idx = 0; idx < 4; ++idx) {
+            const int s = (idx + warp) & 3;
+            const size_t row = static_cast<size_t>(s) * hidden + col;
+            const uint4 wq4 = *reinterpret_cast<const uint4*>(up_q + row * 256 + sub_lane * 16);
+            const float wsc = __ldg(up_s + row * up_bpr + b);
+            const int d = qd_dot16(wq4, xq4);
+            float p = (wsc * xsc) * static_cast<float>(d);
+            p += __shfl_xor_sync(0xffffffffu, p, 8);
+            p += __shfl_xor_sync(0xffffffffu, p, 4);
+            p += __shfl_xor_sync(0xffffffffu, p, 2);
+            p += __shfl_xor_sync(0xffffffffu, p, 1);
+            if (sub_lane == 0) {
+                const float gate = 1.0f / (1.0f + expf(-p));
+                acc += gate * __ldg(normed + row);
+            }
+        }
+        if (sub_lane == 0) {
+            s_out[c] = acc * 0.25f;
+        }
+    } else {
         for (int s = 0; s < streams; ++s) {
             const size_t row = static_cast<size_t>(s) * hidden + col;
             const uint4 wq4 = *reinterpret_cast<const uint4*>(up_q + row * rank + sub_lane * 16);
-            const float ws = __ldg(up_s + row * up_bpr + b);
+            const float wsc = __ldg(up_s + row * up_bpr + b);
             const int d = qd_dot16(wq4, xq4);
-            float p = (ws * xsc) * static_cast<float>(d);
+            float p = (wsc * xsc) * static_cast<float>(d);
             p += __shfl_xor_sync(0xffffffffu, p, 8);
             p += __shfl_xor_sync(0xffffffffu, p, 4);
             p += __shfl_xor_sync(0xffffffffu, p, 2);
@@ -1250,12 +1441,26 @@ int mantleCudaStreamMixDownInjectDp4aF32(
         return cudaErrorInvalidValue;
     }
     int inj_blocks = inject_bf16 ? streams : 0;
-    int down_blocks = (rank + 3) / 4;
-    int grid = inj_blocks + down_blocks;
-    stream_mix_down_inject_dp4a_kernel<<<grid, 128, 0, stream>>>(
-        down_out, inject_out, down_q, down_s, inject_bf16, normed, normed_xq, normed_xs, rank,
-        width, down_bpr, streams, inj_blocks);
-    return cudaGetLastError();
+    const int sms = stream_mix_sm_count();
+    const int down_blocks_w1 = (rank + 3) / 4;
+    if (down_bpr >= 64 && down_blocks_w1 < sms * 4) {
+        int grid = inj_blocks + rank;
+        if (down_bpr >= 128 && rank <= sms * 2) {
+            return static_cast<int>(mantle_launch_pdl(
+                stream, dim3(grid), dim3(256), 0, stream_mix_down_inject_dp4a_kernel<8>, down_out,
+                inject_out, down_q, down_s, inject_bf16, normed, normed_xq, normed_xs, rank, width,
+                down_bpr, streams, inj_blocks));
+        }
+        return static_cast<int>(mantle_launch_pdl(
+            stream, dim3(grid), dim3(128), 0, stream_mix_down_inject_dp4a_kernel<4>, down_out,
+            inject_out, down_q, down_s, inject_bf16, normed, normed_xq, normed_xs, rank, width,
+            down_bpr, streams, inj_blocks));
+    }
+    int grid = inj_blocks + down_blocks_w1;
+    return static_cast<int>(mantle_launch_pdl(
+        stream, dim3(grid), dim3(128), 0, stream_mix_down_inject_dp4a_kernel<1>, down_out,
+        inject_out, down_q, down_s, inject_bf16, normed, normed_xq, normed_xs, rank, width,
+        down_bpr, streams, inj_blocks));
 }
 
 int mantleCudaStreamMixUpReduceQuantDp4aF32(
@@ -1280,14 +1485,18 @@ int mantleCudaStreamMixUpReduceQuantDp4aF32(
         return cudaErrorInvalidValue;
     }
     int grid = hidden / 32;
-    if (rank == 256 && streams <= 4) {
-        stream_mix_up_reduce_quant_dp4a_256_kernel<<<grid, 256, 0, stream>>>(
-            mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, rank, up_bpr, streams);
-    } else {
-        stream_mix_up_reduce_quant_dp4a_kernel<<<grid, 256, 0, stream>>>(
-            mixed, out_xq, out_xs, low, normed, up_q, up_s, hidden, rank, up_bpr, streams);
+    if (rank == 256 && streams == 4) {
+        return static_cast<int>(mantle_launch_pdl(
+            stream, dim3(grid), dim3(512), 0, stream_mix_up_reduce_quant_dp4a_256_kernel<4>, mixed,
+            out_xq, out_xs, low, normed, up_q, up_s, hidden, rank, up_bpr, streams));
+    } else if (rank == 256 && streams <= 4) {
+        return static_cast<int>(mantle_launch_pdl(
+            stream, dim3(grid), dim3(512), 0, stream_mix_up_reduce_quant_dp4a_256_kernel<0>, mixed,
+            out_xq, out_xs, low, normed, up_q, up_s, hidden, rank, up_bpr, streams));
     }
-    return cudaGetLastError();
+    return static_cast<int>(mantle_launch_pdl(
+        stream, dim3(grid), dim3(256), 0, stream_mix_up_reduce_quant_dp4a_kernel, mixed, out_xq,
+        out_xs, low, normed, up_q, up_s, hidden, rank, up_bpr, streams));
 }
 
 int mantleCudaStreamMixDownInjectBatchMmaF32(

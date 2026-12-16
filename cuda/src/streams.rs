@@ -1500,10 +1500,19 @@ mod tests {
         let Ok(cuda) = Cuda::new() else {
             return;
         };
-        let hidden = 128usize;
-        let streams = 4usize;
-        let width = hidden * streams;
-        for rank in [64usize, 256usize] {
+        // Covers: small W=1 (128x4 r64/256), W=4 split (512x4 r64), W=8 split
+        // (1024x4 r32), non-4-stream rank=256 (256x3 r256), and Qwen4 decode
+        // shape (2048x4 r256, K=8 reg rmsnorm + 4-stream prefetched up+reduce).
+        let cases = [
+            (128usize, 4usize, 64usize),
+            (128, 4, 256),
+            (512, 4, 64),
+            (1024, 4, 32),
+            (256, 3, 256),
+            (2048, 4, 256),
+        ];
+        for (hidden, streams, rank) in cases {
+            let width = hidden * streams;
             let up_bpr = rank / 32;
 
             let down_bpr = width / 32;
@@ -1513,7 +1522,7 @@ mod tests {
             let wb_out: Vec<f32> = (0..hidden)
                 .map(|i| (((i * 11 + 5) % 31) as f32 - 15.0) * 0.03)
                 .collect();
-            let wb_inj: Vec<f32> = vec![0.4, -0.7, 1.1, 0.25];
+            let wb_inj: Vec<f32> = [0.4f32, -0.7, 1.1, 0.25][..streams].to_vec();
             let weight: Vec<f32> = (0..width)
                 .map(|i| 0.5 + (((i * 7 + 2) % 29) as f32) * 0.02)
                 .collect();
@@ -2131,6 +2140,310 @@ mod tests {
             max_diff(&got_pf_low, &want_low) < 5e-3,
             "prefused low diff {}",
             max_diff(&got_pf_low, &want_low)
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn stream_mix_decode_timing() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        // Qwen4-35B-A3B stream mixer shape: hidden=2048, streams=4, rank=256.
+        // Rotate over 16 weight sets (~69 MiB) so weights stream cold from DRAM
+        // rather than hitting L2, matching 81 distinct mixers per token.
+        let hidden = 2048usize;
+        let streams = 4usize;
+        let width = hidden * streams;
+        let rank = 256usize;
+        let down_bpr = width / 32;
+        let up_bpr = rank / 32;
+        let blocks_h = hidden / 32;
+        let slots = 16usize;
+
+        let mut d_state = cuda.alloc_from(&vec![0.1f32; width]).expect("state");
+        let d_wb_out = cuda.alloc_from(&vec![0.02f32; hidden]).expect("wb_out");
+        let d_wb_inj = cuda.alloc_from(&[0.5f32; 4]).expect("wb_inj");
+        let d_weight = cuda.alloc_from(&vec![1.0f32; width]).expect("weight");
+        let mut d_normed = cuda.alloc_f32(width).expect("normed");
+        let mut d_nxq = cuda.alloc_i8(down_bpr * 32).expect("nxq");
+        let mut d_nxs = cuda.alloc_f32(down_bpr).expect("nxs");
+        let mut d_low = cuda.alloc_f32(rank).expect("low");
+        let mut d_inj_out = cuda.alloc_f32(streams).expect("inj_out");
+        let mut d_mixed = cuda.alloc_f32(hidden).expect("mixed");
+        let mut d_mxq = cuda.alloc_i8(blocks_h * 32).expect("mxq");
+        let mut d_mxs = cuda.alloc_f32(blocks_h).expect("mxs");
+
+        let mut down_qs = Vec::with_capacity(slots);
+        let mut down_ss = Vec::with_capacity(slots);
+        let mut up_qs = Vec::with_capacity(slots);
+        let mut up_ss = Vec::with_capacity(slots);
+        let mut inj_ws = Vec::with_capacity(slots);
+        for _ in 0..slots {
+            down_qs.push(cuda.alloc_i8(rank * down_bpr * 32).expect("down_q"));
+            down_ss.push(cuda.alloc_f32(rank * down_bpr).expect("down_s"));
+            up_qs.push(cuda.alloc_i8(width * up_bpr * 32).expect("up_q"));
+            up_ss.push(cuda.alloc_f32(width * up_bpr).expect("up_s"));
+            inj_ws.push(cuda.alloc_bf16(streams * width).expect("inj_w"));
+        }
+
+        fn measure_us(cuda: &Cuda, slots: usize, iters: usize, mut body: impl FnMut(usize)) -> f64 {
+            let mut start: ffi::CudaEvent = std::ptr::null_mut();
+            let mut stop: ffi::CudaEvent = std::ptr::null_mut();
+            // SAFETY: valid event out-pointers on live CUDA context.
+            unsafe {
+                assert_eq!(ffi::cudaEventCreate(&mut start), ffi::CUDA_SUCCESS);
+                assert_eq!(ffi::cudaEventCreate(&mut stop), ffi::CUDA_SUCCESS);
+            }
+            for i in 0..16 {
+                body(i % slots);
+            }
+            cuda.synchronize().expect("warmup sync");
+            // SAFETY: events and stream are live.
+            unsafe {
+                assert_eq!(ffi::cudaEventRecord(start, cuda.stream), ffi::CUDA_SUCCESS);
+            }
+            for i in 0..iters {
+                body(i % slots);
+            }
+            // SAFETY: events and stream are live.
+            unsafe {
+                assert_eq!(ffi::cudaEventRecord(stop, cuda.stream), ffi::CUDA_SUCCESS);
+            }
+            cuda.synchronize().expect("measure sync");
+            let mut ms = 0.0f32;
+            // SAFETY: both events completed.
+            unsafe {
+                assert_eq!(
+                    ffi::cudaEventElapsedTime(&mut ms, start, stop),
+                    ffi::CUDA_SUCCESS
+                );
+                ffi::cudaEventDestroy(start);
+                ffi::cudaEventDestroy(stop);
+            }
+            f64::from(ms) * 1e3 / iters as f64
+        }
+
+        // Wake GPU out of idle P8 clocks before sampling (~50 ms).
+        for i in 0..3000 {
+            let s = i % slots;
+            stream_mix_up_reduce_quant_dp4a(
+                &cuda,
+                &mut d_mixed,
+                &d_low,
+                &d_normed,
+                &up_qs[s],
+                &up_ss[s],
+                hidden,
+                rank,
+                up_bpr,
+                streams,
+                Some(QuantTarget {
+                    xq: &mut d_mxq,
+                    xs: &mut d_mxs,
+                    cols: hidden,
+                }),
+            )
+            .expect("warmup");
+        }
+        cuda.synchronize().expect("clock warmup");
+
+        let iters = 256usize;
+        let mut samples_norm = Vec::new();
+        let mut samples_down = Vec::new();
+        let mut samples_up = Vec::new();
+        let mut samples_all = Vec::new();
+        for _ in 0..5 {
+            samples_norm.push(measure_us(&cuda, slots, iters, |_| {
+                stream_write_back_rmsnorm_grouped_rows_quant(
+                    &cuda,
+                    &mut d_normed,
+                    &mut d_state,
+                    &d_wb_out,
+                    &d_wb_inj,
+                    &d_weight,
+                    1e-6,
+                    hidden,
+                    streams,
+                    1,
+                    Some(QuantTarget {
+                        xq: &mut d_nxq,
+                        xs: &mut d_nxs,
+                        cols: width,
+                    }),
+                )
+                .expect("norm");
+            }));
+            samples_down.push(measure_us(&cuda, slots, iters, |s| {
+                stream_mix_down_inject_dp4a(
+                    &cuda,
+                    &mut d_low,
+                    Some((&inj_ws[s], &mut d_inj_out)),
+                    &down_qs[s],
+                    &down_ss[s],
+                    &d_normed,
+                    &d_nxq,
+                    &d_nxs,
+                    rank,
+                    hidden,
+                    streams,
+                    down_bpr,
+                )
+                .expect("down");
+            }));
+            samples_up.push(measure_us(&cuda, slots, iters, |s| {
+                stream_mix_up_reduce_quant_dp4a(
+                    &cuda,
+                    &mut d_mixed,
+                    &d_low,
+                    &d_normed,
+                    &up_qs[s],
+                    &up_ss[s],
+                    hidden,
+                    rank,
+                    up_bpr,
+                    streams,
+                    Some(QuantTarget {
+                        xq: &mut d_mxq,
+                        xs: &mut d_mxs,
+                        cols: hidden,
+                    }),
+                )
+                .expect("up");
+            }));
+            samples_all.push(measure_us(&cuda, slots, iters, |s| {
+                stream_write_back_rmsnorm_grouped_rows_quant(
+                    &cuda,
+                    &mut d_normed,
+                    &mut d_state,
+                    &d_wb_out,
+                    &d_wb_inj,
+                    &d_weight,
+                    1e-6,
+                    hidden,
+                    streams,
+                    1,
+                    Some(QuantTarget {
+                        xq: &mut d_nxq,
+                        xs: &mut d_nxs,
+                        cols: width,
+                    }),
+                )
+                .expect("norm");
+                stream_mix_down_inject_dp4a(
+                    &cuda,
+                    &mut d_low,
+                    Some((&inj_ws[s], &mut d_inj_out)),
+                    &down_qs[s],
+                    &down_ss[s],
+                    &d_normed,
+                    &d_nxq,
+                    &d_nxs,
+                    rank,
+                    hidden,
+                    streams,
+                    down_bpr,
+                )
+                .expect("down");
+                stream_mix_up_reduce_quant_dp4a(
+                    &cuda,
+                    &mut d_mixed,
+                    &d_low,
+                    &d_normed,
+                    &up_qs[s],
+                    &up_ss[s],
+                    hidden,
+                    rank,
+                    up_bpr,
+                    streams,
+                    Some(QuantTarget {
+                        xq: &mut d_mxq,
+                        xs: &mut d_mxs,
+                        cols: hidden,
+                    }),
+                )
+                .expect("up");
+            }));
+        }
+
+        // Captured graph of 16 rotating slots (16 full stream_mix calls per replay).
+        let graph = crate::graph::capture_graph_no_warmup(&cuda, &mut |c| {
+            for s in 0..slots {
+                stream_write_back_rmsnorm_grouped_rows_quant(
+                    c,
+                    &mut d_normed,
+                    &mut d_state,
+                    &d_wb_out,
+                    &d_wb_inj,
+                    &d_weight,
+                    1e-6,
+                    hidden,
+                    streams,
+                    1,
+                    Some(QuantTarget {
+                        xq: &mut d_nxq,
+                        xs: &mut d_nxs,
+                        cols: width,
+                    }),
+                )?;
+                stream_mix_down_inject_dp4a(
+                    c,
+                    &mut d_low,
+                    Some((&inj_ws[s], &mut d_inj_out)),
+                    &down_qs[s],
+                    &down_ss[s],
+                    &d_normed,
+                    &d_nxq,
+                    &d_nxs,
+                    rank,
+                    hidden,
+                    streams,
+                    down_bpr,
+                )?;
+                stream_mix_up_reduce_quant_dp4a(
+                    c,
+                    &mut d_mixed,
+                    &d_low,
+                    &d_normed,
+                    &up_qs[s],
+                    &up_ss[s],
+                    hidden,
+                    rank,
+                    up_bpr,
+                    streams,
+                    Some(QuantTarget {
+                        xq: &mut d_mxq,
+                        xs: &mut d_mxs,
+                        cols: hidden,
+                    }),
+                )?;
+            }
+            Ok::<(), CudaError>(())
+        })
+        .expect("capture graph");
+
+        let mut samples_graph = Vec::new();
+        for _ in 0..5 {
+            let per_replay = measure_us(&cuda, slots, 16, |_| {
+                graph.launch(&cuda).expect("replay");
+            });
+            samples_graph.push(per_replay / slots as f64);
+        }
+
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        let norm_us = median(&mut samples_norm);
+        let down_us = median(&mut samples_down);
+        let up_us = median(&mut samples_up);
+        let all_us = median(&mut samples_all);
+        let graph_us = median(&mut samples_graph);
+        let total_bytes = (rank * down_bpr * 36 + width * up_bpr * 36 + streams * width * 2) as f64;
+        eprintln!(
+            "stream_mix (2048x4 r256): wb+norm={norm_us:.2}us  down+inj={down_us:.2}us  up+red={up_us:.2}us  host_all={all_us:.2}us ({:.1} GB/s)  graph_all={graph_us:.2}us ({:.1} GB/s)",
+            total_bytes / (all_us * 1e3),
+            total_bytes / (graph_us * 1e3),
         );
     }
 }
