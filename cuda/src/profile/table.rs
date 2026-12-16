@@ -216,7 +216,7 @@ fn rates(major: i32, minor: i32) -> Option<Rates> {
             tensor_f16: 2048.0,
             tensor_i8: Some(4096.0),
         },
-        (8, 6) | (8, 9) => Rates {
+        (8, 6) | (8, 9) | (12, 0) | (12, 1) => Rates {
             fp32: 256.0,
             dp4a: 512.0,
             tensor_f16: 512.0,
@@ -615,13 +615,31 @@ mod tests {
     }
 
     #[test]
+    fn blackwell_sm120_peaks_match_published_rates() {
+        // RTX 5090 (GB202, sm_120): 170 SMs at 2407 MHz, 14001 MHz memory on 512 bits.
+        let limits = DeviceLimits::from_attributes(Attributes {
+            sm_count: 170,
+            sm_clock_khz: 2_407_000,
+            memory_clock_khz: 14_001_000,
+            bus_width_bits: 512,
+            major: 12,
+            minor: 0,
+        });
+        let sm_clocks = 170.0 * 2.407e9;
+        assert!((limits.fp32.unwrap() - sm_clocks * 256.0).abs() < 1.0);
+        assert!((limits.dp4a.unwrap() - sm_clocks * 512.0).abs() < 1.0);
+        assert!((limits.tensor_f16.unwrap() - sm_clocks * 512.0).abs() < 1.0);
+        assert!((limits.tensor_i8.unwrap() - sm_clocks * 2048.0).abs() < 1.0);
+    }
+
+    #[test]
     fn unknown_architecture_has_no_compute_roof() {
         let limits = DeviceLimits::from_attributes(Attributes {
             sm_count: 16,
             sm_clock_khz: 2_000_000,
             memory_clock_khz: 5_000_000,
             bus_width_bits: 128,
-            major: 12,
+            major: 99,
             minor: 0,
         });
         assert!(limits.bandwidth > 0.0);
