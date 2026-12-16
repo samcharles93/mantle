@@ -429,7 +429,7 @@ pub struct InklingModel {
 
 /// One layer's input and output for the current token, in execution order.
 // Read by the layer-diff test; the production path only fills the entries.
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct LayerCapture {
     pub(crate) layer: usize,
     pub(crate) input: Vec<f32>,

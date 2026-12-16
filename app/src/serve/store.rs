@@ -13,12 +13,6 @@ use mantle_engine::multimodal::MediaInput;
 #[derive(Clone, Debug)]
 pub(crate) struct ResponseRecord {
     pub id: String,
-    #[allow(dead_code)]
-    pub previous_response_id: Option<String>,
-    #[allow(dead_code)]
-    pub created_at: i64,
-    #[allow(dead_code)]
-    pub model: String,
     pub messages: Vec<Arc<Message>>,
     pub media: Arc<MediaInput>,
     pub response: serde_json::Value,
@@ -140,9 +134,6 @@ mod tests {
     fn record(id: &str) -> ResponseRecord {
         ResponseRecord {
             id: id.to_string(),
-            previous_response_id: None,
-            created_at: 1_700_000_000,
-            model: "test-model".to_string(),
             messages: Vec::new(),
             media: Arc::default(),
             response: serde_json::json!({"id": id}),

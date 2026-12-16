@@ -150,16 +150,10 @@ pub(crate) struct DecideJob {
     pub items: Vec<DecideItem>,
 }
 
-/// Raw candidate logits and token accounting for one [`DecideItem`].
+/// Raw candidate logits for one [`DecideItem`].
 #[derive(Clone, Debug)]
 pub(crate) struct DecideItemResult {
-    #[allow(dead_code)]
-    pub group_index: usize,
     pub candidate_logits: Vec<f32>,
-    #[allow(dead_code)]
-    pub input_tokens: usize,
-    #[allow(dead_code)]
-    pub prefilled_tokens: usize,
 }
 
 /// Aggregate result of a [`DecideJob`].
@@ -940,7 +934,7 @@ impl SlotSession for LoadedSession {
         let mut total_prefilled_tokens = 0usize;
 
         for item in &job.items {
-            let (group_index, candidate_ids) =
+            let (_, candidate_ids) =
                 resolve_candidate_tokens(&self.loaded.tokenizer, &item.candidate_groups)?;
             let messages = item.messages(&job.evidence);
             let fallback = messages[1].text().expect("decision prompt is text");
@@ -985,12 +979,7 @@ impl SlotSession for LoadedSession {
 
             total_input_tokens += input_tokens;
             total_prefilled_tokens += prefilled_tokens;
-            results.push(DecideItemResult {
-                group_index,
-                candidate_logits,
-                input_tokens,
-                prefilled_tokens,
-            });
+            results.push(DecideItemResult { candidate_logits });
         }
 
         Ok(DecideOutcome {
@@ -1798,12 +1787,7 @@ pub(crate) mod tests {
                         .unwrap_or_else(|| {
                             vec![2.0, 0.5].into_iter().cycle().take(count).collect()
                         });
-                    DecideItemResult {
-                        group_index: 0,
-                        candidate_logits,
-                        input_tokens: 16,
-                        prefilled_tokens: if i == 0 { 16 } else { 4 },
-                    }
+                    DecideItemResult { candidate_logits }
                 })
                 .collect();
             Ok(DecideOutcome {

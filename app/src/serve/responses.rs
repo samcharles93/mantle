@@ -210,7 +210,7 @@ pub(crate) async fn create_response(
     let payload = build_response_object(
         response_id.clone(),
         created_at,
-        previous_response_id.clone(),
+        previous_response_id,
         &outcome,
     );
     let Some(mut stored_messages) = history else {
@@ -222,9 +222,6 @@ pub(crate) async fn create_response(
     stored_messages.push(Arc::new(assistant_message_from_outcome(&outcome)));
     state.store.insert(ResponseRecord {
         id: response_id,
-        previous_response_id,
-        created_at,
-        model: outcome.model,
         messages: stored_messages,
         media,
         response: payload_value,
@@ -768,9 +765,6 @@ impl StreamEncoder for ResponsesEncoder {
                     stored_messages.push(Arc::new(assistant_message_from_outcome(&outcome)));
                     self.meta.response_store.insert(ResponseRecord {
                         id: self.meta.id.clone(),
-                        previous_response_id: self.meta.previous_response_id.clone(),
-                        created_at: self.meta.created_at,
-                        model: outcome.model,
                         messages: stored_messages,
                         media: Arc::clone(&self.meta.media),
                         response: payload_value,
