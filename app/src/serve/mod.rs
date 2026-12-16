@@ -11,6 +11,7 @@ pub(crate) mod store;
 pub(crate) mod wire;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -99,6 +100,11 @@ pub(crate) struct ServeArgs {
     /// it off
     #[arg(long = "lookup", default_value_t = 0)]
     pub lookup: usize,
+
+    /// Directory of workspace files to index for prompt-lookup drafting
+    /// (requires --lookup)
+    #[arg(long = "lookup-index", value_name = "DIR")]
+    pub lookup_index: Option<PathBuf>,
 
     /// Shared prefix KV cache for concurrent CPU batch requests, in tokens;
     /// 0 disables. Lets requests sharing a system prompt skip its prefill
@@ -211,6 +217,16 @@ fn bind_listener(
     ))
 }
 
+fn validate_args(args: &ServeArgs) -> Result<(), String> {
+    if args.queue_limit == 0 {
+        return Err("--queue-limit must be at least 1".to_string());
+    }
+    if args.lookup_index.is_some() && args.lookup == 0 {
+        return Err("--lookup-index requires --lookup".to_string());
+    }
+    Ok(())
+}
+
 /// Entrypoint for `mantle serve`.
 pub(crate) fn run(
     mut args: ServeArgs,
@@ -223,9 +239,7 @@ pub(crate) fn run(
     if !cfg.backend.is_empty() && !config::was_set(matches, "backend") {
         args.backend = cfg.backend.clone();
     }
-    if args.queue_limit == 0 {
-        return Err(paths::Usage("--queue-limit must be at least 1".to_string()).into());
-    }
+    validate_args(&args).map_err(paths::Usage)?;
     verify::VerifyPolicy::parse(&args.verify).map_err(paths::Usage)?;
 
     let addr: SocketAddr = format!("{}:{}", args.host, args.port)
@@ -268,6 +282,7 @@ pub(crate) fn run(
         verify: args.verify.clone(),
         verify_key: args.verify_key.clone(),
         lookup: args.lookup,
+        lookup_index: args.lookup_index.clone(),
         prefix_cache_tokens: args.prefix_cache_tokens,
     };
     let decide_opts = decide_model.as_ref().map(|_| ServeLoadOpts {
@@ -278,6 +293,7 @@ pub(crate) fn run(
         verify_key: args.verify_key,
         // Decide replies are a few tokens; a draft has nothing to copy.
         lookup: 0,
+        lookup_index: None,
         prefix_cache_tokens: 0,
     });
     let idle_unload = (args.idle_unload > 0).then(|| Duration::from_secs(args.idle_unload));
@@ -357,7 +373,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpStream;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Barrier;
     use std::sync::atomic::Ordering;
 
@@ -391,6 +407,7 @@ mod tests {
                 verify: "off".to_string(),
                 verify_key: None,
                 lookup: 0,
+                lookup_index: None,
                 prefix_cache_tokens: 0,
             };
             let slots = Arc::new(
@@ -1558,6 +1575,10 @@ mod tests {
             "1024",
             "--idle-unload",
             "300",
+            "--lookup",
+            "4",
+            "--lookup-index",
+            "/tmp/workspace",
             "--max-responses",
             "128",
             "--queue-limit",
@@ -1582,10 +1603,25 @@ mod tests {
         assert_eq!(args.decide_backend, "cpu");
         assert_eq!(args.decide_context, 1024);
         assert_eq!(args.idle_unload, 300);
+        assert_eq!(args.lookup, 4);
+        assert_eq!(
+            args.lookup_index.as_deref(),
+            Some(Path::new("/tmp/workspace"))
+        );
+        validate_args(&args).expect("lookup index with lookup is valid");
         assert_eq!(args.max_responses, 128);
         assert_eq!(args.queue_limit, 8);
         assert_eq!(args.verify, "full");
         assert_eq!(args.verify_key.as_deref(), Some("deadbeef"));
+
+        let parsed =
+            crate::Cli::try_parse_from(["mantle", "serve", "--lookup-index", "/tmp/workspace"])
+                .expect("parse serve args");
+        let Some(crate::Commands::Serve(args)) = parsed.command else {
+            panic!("expected serve command");
+        };
+        let err = validate_args(&args).expect_err("index requires lookup");
+        assert!(err.contains("--lookup"), "{err}");
     }
 
     #[test]

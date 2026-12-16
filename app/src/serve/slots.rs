@@ -1889,6 +1889,7 @@ pub(crate) mod tests {
             verify: "off".to_string(),
             verify_key: None,
             lookup: 0,
+            lookup_index: None,
             prefix_cache_tokens: 1024,
         }
     }

@@ -388,6 +388,7 @@ pub(crate) struct ServeLoadOpts {
     pub verify: String,
     pub verify_key: Option<String>,
     pub lookup: usize,
+    pub lookup_index: Option<PathBuf>,
     pub prefix_cache_tokens: usize,
 }
 
@@ -491,7 +492,7 @@ pub(crate) fn load_for_serve(
         draft_tokens: 0,
         draft_confidence: 0.0,
         lookup: serve.lookup,
-        lookup_index: None,
+        lookup_index: serve.lookup_index.clone(),
         tokenizer_paths: TokenizerPaths::default(),
         verify: serve.verify.clone(),
         verify_key: serve.verify_key.clone(),
