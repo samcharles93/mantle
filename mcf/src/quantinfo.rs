@@ -57,8 +57,13 @@ pub struct QuantInfo<'a> {
 }
 
 impl<'a> QuantInfo<'a> {
-    /// Validates the header and every record (reserved bytes, domain, method
-    /// geometry).
+    /// Validates the header and every record (reserved bytes, unique tensor
+    /// index, domain, finite clip bounds, and geometry for every known method).
+    ///
+    /// Unrecognised future method IDs are tolerated on read so containers from
+    /// newer minor versions can be opened and validated until a tensor with
+    /// that dtype must be materialised; known non-quantized dtypes (`0x00`–`0x0C`)
+    /// are still rejected.
     pub fn parse(section: &'a [u8]) -> Result<Self> {
         if section.len() < QUANT_INFO_HEADER_SIZE {
             return Err(McfError::Corrupt("quantinfo header truncated"));
@@ -98,7 +103,7 @@ impl<'a> QuantInfo<'a> {
             if !record.min_clip.is_finite() || !record.max_clip.is_finite() {
                 return Err(McfError::Corrupt("quantinfo clip bound is not finite"));
             }
-            validate_quant_record(&record)?;
+            let _ = check_quant_record(&record)?;
         }
         Ok(info)
     }
@@ -180,10 +185,17 @@ fn validate_reserved(section: &[u8], index: u32) -> Result<()> {
     Ok(())
 }
 
-/// Validates the method geometry of one record against the registry.
-pub fn validate_quant_record(record: &QuantRecord) -> Result<()> {
+enum RecordCheck {
+    Valid,
+    UnknownMethod,
+}
+
+fn check_quant_record(record: &QuantRecord) -> Result<RecordCheck> {
     let method = DType(u16::from(record.method));
     let weights = QuantDomain::Weights as u8;
+    if method == DType::UNKNOWN || method.element_size().is_some() {
+        return Err(McfError::Corrupt("non-quantized dtype in quant record"));
+    }
     match method {
         DType::Q8 | DType::Q4 => {
             if record.domain != weights
@@ -216,7 +228,10 @@ pub fn validate_quant_record(record: &QuantRecord) -> Result<()> {
             }
         }
         DType::INT8 | DType::INT4 => {
-            if record.block_size != 0 || record.super_size != 0 {
+            if QuantDomain::from_u8(record.domain).is_none()
+                || record.block_size != 0
+                || record.super_size != 0
+            {
                 return Err(McfError::Corrupt("invalid int* quant record"));
             }
         }
@@ -259,7 +274,7 @@ pub fn validate_quant_record(record: &QuantRecord) -> Result<()> {
         }
         _ => {
             let Some((_, group)) = crate::gq::gq_params(method) else {
-                return Err(McfError::Corrupt("unknown quant method"));
+                return Ok(RecordCheck::UnknownMethod);
             };
             if record.domain != weights
                 || record.block_size != group as u16
@@ -269,7 +284,18 @@ pub fn validate_quant_record(record: &QuantRecord) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(RecordCheck::Valid)
+}
+
+/// Validates the method geometry of one record against the registry.
+///
+/// Rejects unknown method IDs so writers and strict validators only accept
+/// methods defined by this reader/writer version.
+pub fn validate_quant_record(record: &QuantRecord) -> Result<()> {
+    match check_quant_record(record)? {
+        RecordCheck::Valid => Ok(()),
+        RecordCheck::UnknownMethod => Err(McfError::Corrupt("unknown quant method")),
+    }
 }
 
 /// Builds a QuantInfo payload (v1).
@@ -314,4 +340,42 @@ pub fn encode_quant_info_section(records: &[QuantRecord]) -> Result<Vec<u8>> {
         offset += QUANT_RECORD_SIZE;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_quant_record_distinguishes_known_non_quant_and_future_methods() {
+        let mut rec = QuantRecord {
+            tensor_index: 0,
+            method: DType::INT8.0 as u8,
+            domain: QuantDomain::Activations as u8,
+            block_size: 0,
+            super_size: 0,
+            min_clip: -1.0,
+            max_clip: 1.0,
+        };
+        assert!(matches!(check_quant_record(&rec), Ok(RecordCheck::Valid)));
+
+        rec.domain = 2;
+        assert!(validate_quant_record(&rec).is_err());
+
+        rec.domain = QuantDomain::Weights as u8;
+        rec.method = DType::F32.0 as u8;
+        assert!(check_quant_record(&rec).is_err());
+
+        rec.method = DType::UNKNOWN.0 as u8;
+        assert!(check_quant_record(&rec).is_err());
+
+        rec.method = 0xE0;
+        rec.block_size = 64;
+        rec.super_size = 256;
+        assert!(matches!(
+            check_quant_record(&rec),
+            Ok(RecordCheck::UnknownMethod)
+        ));
+        assert!(validate_quant_record(&rec).is_err());
+    }
 }

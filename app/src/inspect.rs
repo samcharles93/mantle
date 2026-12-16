@@ -7,10 +7,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 use mantle_tokenizer::TokenizerConfig;
-use mcf::{
-    DType, File, QuantInfo, QuantRecord, SectionType, TensorIndex, gq_name, nq_name, tc_name,
-    tq_name,
-};
+use mcf::{DType, File, QuantInfo, QuantRecord, SectionType, TensorIndex};
 use serde_json::{Map, Value};
 
 #[derive(Args, Debug)]
@@ -800,10 +797,11 @@ fn print_tensor_summary(out: &mut Out, index_bytes: &[u8], quant_bytes: &[u8]) {
             &format!("{n} ({})", format_bytes(*bytes)),
         );
     }
-    if !quant_bytes.is_empty()
-        && let Ok(qi) = QuantInfo::parse(quant_bytes)
-    {
-        out.row_int("quant_records", qi.count() as i64);
+    if !quant_bytes.is_empty() {
+        match QuantInfo::parse(quant_bytes) {
+            Ok(qi) => out.row_int("quant_records", qi.count() as i64),
+            Err(err) => out.line(&format!("(quant info parse error: {err})")),
+        }
     }
 }
 
@@ -829,13 +827,17 @@ fn print_tensor_index(
     };
 
     let mut quant_map: BTreeMap<u32, QuantRecord> = BTreeMap::new();
-    if show_quant
-        && !quant_bytes.is_empty()
-        && let Ok(qi) = QuantInfo::parse(quant_bytes)
-    {
-        for i in 0..qi.count() {
-            if let Ok(r) = qi.record(i) {
-                quant_map.insert(r.tensor_index, r);
+    if show_quant && !quant_bytes.is_empty() {
+        match QuantInfo::parse(quant_bytes) {
+            Ok(qi) => {
+                for i in 0..qi.count() {
+                    if let Ok(r) = qi.record(i) {
+                        quant_map.insert(r.tensor_index, r);
+                    }
+                }
+            }
+            Err(err) => {
+                out.line(&format!("(quant info parse error: {err})"));
             }
         }
     }
@@ -1049,57 +1051,14 @@ fn format_bytes(b: u64) -> String {
 }
 
 fn section_type_name(t: SectionType) -> String {
-    let name = match t {
-        SectionType::MODEL_INFO => "ModelInfo",
-        SectionType::QUANT_INFO => "QuantInfo",
-        SectionType::TENSOR_INDEX => "TensorIndex",
-        SectionType::TENSOR_DATA => "TensorData",
-        SectionType::HF_CONFIG_JSON => "HFConfigJSON",
-        SectionType::HF_GENERATION_CONFIG_JSON => "HFGenerationConfigJSON",
-        SectionType::TOKENIZER_JSON => "TokenizerJSON",
-        SectionType::TOKENIZER_CONFIG_JSON => "TokenizerConfigJSON",
-        SectionType::VOCAB_JSON => "VocabJSON",
-        SectionType::MERGES_TXT => "MergesTXT",
-        SectionType::AUX_DATA => "AuxData",
-        // Later section types print as raw hex.
-        _ => return format!("Section0x{:04x}", t.0),
-    };
-    name.to_owned()
+    match t.known_name() {
+        Some(name) => name.to_owned(),
+        None => format!("Section0x{:04x}", t.0),
+    }
 }
 
 pub(crate) fn dtype_name(dt: u16) -> String {
-    let name = match DType(dt) {
-        DType::NVFP4 => "nvfp4",
-        DType::MXFP8 => "mxfp8",
-        DType::F32 => "f32",
-        DType::F16 => "f16",
-        DType::BF16 => "bf16",
-        DType::F64 => "f64",
-        DType::I8 => "i8",
-        DType::U8 => "u8",
-        DType::I16 => "i16",
-        DType::U16 => "u16",
-        DType::I32 => "i32",
-        DType::U32 => "u32",
-        DType::I64 => "i64",
-        DType::U64 => "u64",
-        DType::INT8 => "int8",
-        DType::INT4 => "int4",
-        DType::Q8 => "q8",
-        DType::Q4 => "q4",
-        DType::K6 => "k6",
-        DType::K4 => "k4",
-        DType::K3 => "k3",
-        DType::K2 => "k2",
-        other => {
-            return gq_name(other)
-                .or_else(|| nq_name(other))
-                .or_else(|| tq_name(other))
-                .or_else(|| tc_name(other))
-                .unwrap_or_else(|| format!("dtype_{dt}"));
-        }
-    };
-    name.to_owned()
+    DType(dt).to_string()
 }
 
 #[cfg(test)]
@@ -1169,5 +1128,60 @@ mod tests {
         print_vocab(&mut out, tok.json.vocab, br#"{"b":4,"c":"bad","z":-2}"#, 0);
         let output = String::from_utf8(out.0).unwrap();
         assert!(output.ends_with("    -2  z\n     4  b\n"), "{output}");
+    }
+
+    #[test]
+    fn dtype_and_section_names_cover_uq_and_multimodal_sections() {
+        for (dt, want) in [
+            (DType::UQ2, "uq2"),
+            (DType::UQ3, "uq3"),
+            (DType::UQ4, "uq4"),
+            (DType::UQ5, "uq5"),
+            (DType::UQ6, "uq6"),
+            (DType::UQ7, "uq7"),
+            (DType::UQ8, "uq8"),
+            (DType::NVFP4, "nvfp4"),
+            (DType::MXFP8, "mxfp8"),
+        ] {
+            assert_eq!(dtype_name(dt.0), want);
+        }
+        assert_eq!(
+            section_type_name(SectionType::PROCESSOR_CONFIG_JSON),
+            "ProcessorConfigJSON"
+        );
+        assert_eq!(
+            section_type_name(SectionType::AUDIO_TOKENIZER),
+            "AudioTokenizer"
+        );
+        assert_eq!(section_type_name(SectionType(0x0200)), "Section0x0200");
+    }
+
+    #[test]
+    fn quant_info_parse_errors_are_surfaced_in_summary_and_index() {
+        let index_bytes = mcf::encode_tensor_index_section(&[mcf::TensorIndexRecord {
+            name: "w".into(),
+            dtype: DType::F32,
+            shape: vec![4],
+            data_off: 64,
+            data_size: 16,
+        }])
+        .unwrap();
+        let bad_quant = [0xFFu8; 4];
+
+        let mut summary = Out::default();
+        print_tensor_summary(&mut summary, &index_bytes, &bad_quant);
+        let summary_text = String::from_utf8(summary.0).unwrap();
+        assert!(
+            summary_text.contains("(quant info parse error:"),
+            "{summary_text}"
+        );
+
+        let mut listing = Out::default();
+        print_tensor_index(&mut listing, &index_bytes, &bad_quant, "", 50, true);
+        let listing_text = String::from_utf8(listing.0).unwrap();
+        assert!(
+            listing_text.contains("(quant info parse error:"),
+            "{listing_text}"
+        );
     }
 }

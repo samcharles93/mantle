@@ -106,7 +106,9 @@ impl DType {
     pub fn requires_aligned64(self) -> bool {
         matches!(
             self,
-            Self::Q8
+            Self::INT8
+                | Self::INT4
+                | Self::Q8
                 | Self::Q4
                 | Self::K6
                 | Self::K4

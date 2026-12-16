@@ -115,8 +115,7 @@ pub fn encode_uq_payload(
     indices: &[u8],
 ) -> Result<Vec<u8>> {
     let layout = uq_payload_layout_for(shape, dtype)?;
-    let rows = shape[0];
-    let cols = shape[1];
+    let (rows, cols) = crate::quant_payload::quant_rows_cols(shape)?;
     let codebook_count = checked_mul(layout.super_count, layout.codebook_elems)
         .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?;
     if codebooks.len() as u64 != codebook_count {
@@ -174,43 +173,40 @@ pub fn encode_uq_payload(
             }
         });
 
-    // Indices pack into one continuous LSB-first bit stream. Split it only on
-    // byte boundaries so every chunk owns whole bytes: `group` indices fill
-    // `group * bits / 8` bytes exactly. Chunk starts then have a local bit
-    // position of zero, which keeps the writes disjoint.
-    let bits = layout.bits as usize;
-    let group = 8 / gcd(bits, 8);
-    let per = parallel::chunk_len(indices.len()).next_multiple_of(group);
-    let chunk_bytes = per * bits / 8;
-    data.par_chunks_mut(chunk_bytes)
-        .zip(indices.par_chunks(per))
-        .try_for_each(|(dst, chunk)| -> Result<()> {
-            let mut bit_pos = 0usize;
-            for &value in chunk {
-                if u64::from(value) >= layout.codebook_elems {
-                    return Err(McfError::InvalidInput("mcf: uq index out of range"));
-                }
-                for bit in 0..layout.bits {
-                    if value & (1u8 << bit) != 0 {
-                        dst[bit_pos >> 3] |= 1u8 << (bit_pos & 7);
+    // Each row packs into `blocks_per_row` 32-element blocks (`4 * bits` bytes
+    // per block), zero-padding any trailing slots past `cols` so each row's
+    // blocks start on the byte boundary expected by `decode_uq_row`.
+    let rows_usize = to_usize(rows)?;
+    let cols_usize = to_usize(cols)?;
+    let blocks_per_row = to_usize(layout.blocks_per_row)?;
+    let block_bytes = to_usize(QUANT_BLOCK_SIZE * u64::from(layout.bits) / 8)?;
+    let row_bytes = blocks_per_row
+        .checked_mul(block_bytes)
+        .ok_or(McfError::InvalidInput("mcf: uq payload too large"))?;
+    let rows_per_chunk = parallel::chunk_len(rows_usize);
+    data.par_chunks_mut(rows_per_chunk * row_bytes)
+        .zip(indices.par_chunks(rows_per_chunk * cols_usize))
+        .try_for_each(|(dst_chunk, src_chunk)| -> Result<()> {
+            for (row_dst, row_src) in dst_chunk
+                .chunks_exact_mut(row_bytes)
+                .zip(src_chunk.chunks_exact(cols_usize))
+            {
+                let mut bit_pos = 0usize;
+                for &value in row_src {
+                    if u64::from(value) >= layout.codebook_elems {
+                        return Err(McfError::InvalidInput("mcf: uq index out of range"));
                     }
-                    bit_pos += 1;
+                    for bit in 0..layout.bits {
+                        if value & (1u8 << bit) != 0 {
+                            row_dst[bit_pos >> 3] |= 1u8 << (bit_pos & 7);
+                        }
+                        bit_pos += 1;
+                    }
                 }
             }
             Ok(())
         })?;
     Ok(out)
-}
-
-fn gcd(a: usize, b: usize) -> usize {
-    let mut a = a;
-    let mut b = b;
-    while b != 0 {
-        let next = a % b;
-        a = b;
-        b = next;
-    }
-    a
 }
 
 /// Decodes one row of a uq* payload into `dst` (length at least `cols`).
@@ -221,8 +217,8 @@ pub fn decode_uq_row(
     cols: usize,
     dst: &mut [f32],
 ) -> Result<()> {
-    if (payload.len() as u64) < layout.total_bytes {
-        return Err(McfError::Corrupt("mcf: uq payload truncated"));
+    if payload.len() as u64 != layout.total_bytes {
+        return Err(McfError::Corrupt("mcf: uq payload size mismatch"));
     }
     if dst.len() < cols {
         return Err(McfError::InvalidInput("mcf: uq destination too small"));
@@ -230,8 +226,15 @@ pub fn decode_uq_row(
     if layout.blocks_per_row == 0 || layout.super_blocks_per_row == 0 {
         return Err(McfError::Corrupt("mcf: uq layout has no blocks"));
     }
-    if layout.bits > 8 {
+    if layout.bits == 0 || layout.bits > 8 {
         return Err(McfError::Corrupt("mcf: invalid uq bit width"));
+    }
+    let max_cols = layout
+        .blocks_per_row
+        .checked_mul(QUANT_BLOCK_SIZE)
+        .ok_or(McfError::Corrupt("mcf: uq layout overflow"))?;
+    if (cols as u64) > max_cols {
+        return Err(McfError::Corrupt("mcf: uq cols out of range"));
     }
     let row = u64::try_from(row).map_err(|_| McfError::Corrupt("mcf: uq row out of range"))?;
     let rows = layout.total_blocks / layout.blocks_per_row;
@@ -566,4 +569,96 @@ fn f16_le(buf: &[u8], offset: u64) -> Result<f32> {
     le::u16_at(buf, index)
         .map(fp16_to_f32)
         .ok_or(McfError::Corrupt("mcf: uq payload truncated"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uq_encode_decode_round_trips_unaligned_cols_across_multiple_rows() {
+        let (rows, cols) = (3usize, 45usize);
+        let shape = [rows as u64, cols as u64];
+        for bits in [2u32, 3, 4] {
+            let dtype = uq_dtype_for_bits(bits).expect("dtype");
+            let layout = uq_payload_layout_for(&shape, dtype).expect("layout");
+            let levels = layout.codebook_elems as usize;
+            let codebooks: Vec<f32> = (0..layout.super_count as usize * levels)
+                .map(|i| (i % levels) as f32 * 0.25 - 1.5)
+                .collect();
+            let scales: Vec<f32> = (0..layout.total_blocks as usize)
+                .map(|i| 0.05 * (i + 1) as f32)
+                .collect();
+            let indices: Vec<u8> = (0..rows * cols)
+                .map(|i| ((i * 5 + 1) % levels) as u8)
+                .collect();
+
+            let payload =
+                encode_uq_payload(&shape, dtype, &codebooks, &scales, &indices).expect("encode");
+            assert_eq!(payload.len() as u64, layout.total_bytes);
+
+            let mut dst = vec![0.0f32; cols];
+            for r in 0..rows {
+                decode_uq_row(&payload, &layout, r, cols, &mut dst).expect("decode");
+                for (c, &got) in dst.iter().enumerate() {
+                    let block = r * layout.blocks_per_row as usize + c / 32;
+                    let sb = r * layout.super_blocks_per_row as usize + (c / 32) / 8;
+                    let idx = indices[r * cols + c] as usize;
+                    let want = fp16_to_f32(float32_to_fp16(scales[block]))
+                        * fp16_to_f32(float32_to_fp16(codebooks[sb * levels + idx]));
+                    assert!(
+                        (got - want).abs() <= 1e-6,
+                        "uq{bits} row={r} col={c}: got {got}, want {want}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn uq_encode_decode_supports_rank3_and_rejects_bad_decode_inputs() {
+        let shape = [2u64, 3, 45];
+        let dtype = DType::UQ3;
+        let layout = uq_payload_layout_for(&shape, dtype).expect("layout");
+        let levels = layout.codebook_elems as usize;
+        let total_rows = 6usize;
+        let cols = 45usize;
+        let codebooks: Vec<f32> = (0..layout.super_count as usize * levels)
+            .map(|i| (i % levels) as f32 * 0.5 - 2.0)
+            .collect();
+        let scales: Vec<f32> = (0..layout.total_blocks as usize)
+            .map(|i| 0.1 * (i + 1) as f32)
+            .collect();
+        let indices: Vec<u8> = (0..total_rows * cols)
+            .map(|i| ((i * 3 + 2) % levels) as u8)
+            .collect();
+
+        let payload =
+            encode_uq_payload(&shape, dtype, &codebooks, &scales, &indices).expect("encode");
+        let mut dst = vec![0.0f32; cols];
+        for r in 0..total_rows {
+            decode_uq_row(&payload, &layout, r, cols, &mut dst).expect("decode");
+            for (c, &got) in dst.iter().enumerate() {
+                let block = r * layout.blocks_per_row as usize + c / 32;
+                let sb = r * layout.super_blocks_per_row as usize + (c / 32) / 8;
+                let idx = indices[r * cols + c] as usize;
+                let want = fp16_to_f32(float32_to_fp16(scales[block]))
+                    * fp16_to_f32(float32_to_fp16(codebooks[sb * levels + idx]));
+                assert!((got - want).abs() <= 1e-6, "row={r} col={c}");
+            }
+        }
+
+        // Exact payload length is required (trailing bytes rejected).
+        let mut extra = payload.clone();
+        extra.push(0);
+        assert!(decode_uq_row(&extra, &layout, 0, cols, &mut dst).is_err());
+
+        // Oversized cols past blocks_per_row * 32 is rejected.
+        let mut wide = vec![0.0f32; layout.blocks_per_row as usize * 32 + 1];
+        assert!(decode_uq_row(&payload, &layout, 0, wide.len(), &mut wide).is_err());
+
+        // Zero bit width on a hand-built layout is rejected.
+        let bad_bits = UQPayloadLayout { bits: 0, ..layout };
+        assert!(decode_uq_row(&payload, &bad_bits, 0, cols, &mut dst).is_err());
+    }
 }

@@ -152,6 +152,11 @@ impl<W: WriteTarget> Writer<W> {
         if self.open {
             return Err(McfError::InvalidInput("mcf: section write in progress"));
         }
+        if self.sections.is_empty() {
+            return Err(McfError::InvalidInput(
+                "mcf: cannot finalise with no sections",
+            ));
+        }
         self.closed = true;
 
         self.sections.sort_by_key(|section| section.ty.0);
@@ -334,5 +339,25 @@ impl<W: WriteTarget> SectionWriter<'_, W> {
             return Err(McfError::InvalidInput("mcf: section writer not active"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finalise_rejects_zero_section_container() {
+        let mut writer = Writer::new(Cursor::new(Vec::new())).expect("writer");
+        let err = writer.finalise().expect_err("0-section finalise must fail");
+        assert!(err.to_string().contains("no sections"), "{err}");
+
+        // Writer remains usable after the rejected finalise call.
+        writer
+            .write_section(SectionType::HF_CONFIG_JSON, 1, b"{}")
+            .expect("write section");
+        writer.finalise().expect("finalise with one section");
+        let parsed = crate::File::from_bytes(writer.into_inner().into_inner()).expect("valid mcf");
+        assert_eq!(parsed.sections().len(), 1);
     }
 }

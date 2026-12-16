@@ -124,7 +124,7 @@ while continuing to read the rest of the container.
 ## Header Flags
 
 - FlagTensorDataAligned64 (bit 0): indicates quantized tensor payloads follow the 64-byte internal sub-region alignment
-  rules defined in this spec. Files that contain DTypeQ*, DTypeK*, DTypeUQ*, DTypeGQ*, DTypeNQ4, DTypeTQ or DTypeTC tensors MUST set this flag.
+  rules defined in this spec. Files that contain DTypeInt*, DTypeQ*, DTypeK*, DTypeUQ*, DTypeGQ*, DTypeNVFP4, DTypeMXFP8, DTypeNQ4, DTypeTQ or DTypeTC tensors MUST set this flag.
 
 All other bits are undefined, and v1 readers ignore them. A reader therefore cannot tell an advisory flag from one
 that changes how bytes are laid out. A future flag that changes layout or meaning MUST come with a major version
@@ -267,6 +267,14 @@ QuantRecord layout (byte offsets):
 20 : f32 MaxClip
 ```
 
+Forward compatibility: readers MUST validate the header (`Version == 1`, no trailing bytes), all structural record fields
+(reserved bytes `10..16` zero, unique `TensorIndex`, `Domain` in `{0, 1}`, finite `MinClip`/`MaxClip`, `TensorIndex` in
+range, and `TensorIndexEntry.DType == QuantRecord.Method`), and full method geometry (`Domain`, `BlockSize`, `SuperSize`)
+for every known quantization method. Readers MUST reject known non-quantized dtypes (`0x00`–`0x0C`) in `Method`. Readers
+MUST NOT reject `QuantInfo` for an unrecognised future `Method` ID (from a newer minor version); they validate all
+structural fields and defer rejection until a tensor with that unknown `TensorDType` must be materialised. Writers MUST
+only emit known quantization methods with valid geometry.
+
 ### 4) Payload Layouts (Structure of Arrays)
 
 Global alignment rule: every sub-region within a quantized tensor payload MUST start on a 64-byte boundary. Writers must
@@ -287,15 +295,23 @@ Padding applies per row: values beyond cols in the final block of each row are t
 
 #### Family int* (Raw)
 
-Used for activations or generic integer storage.
+Used for activations or generic integer storage. `QuantRecord.BlockSize` is `0` and `SuperSize` is `0`.
 
 ```
-[ Region 1: Scale ] (float32, 1 value)
--> align64
-[ Region 2: Zero ] (float32, 1 value) present only if Domain=Activations
--> align64
-[ Region 3: Data ] (int8/int4 array, packed)
+[ Region 1: Scale ] (float32, 1 value, offset 0)
+-> align64 (offset 64)
+[ Region 2: Zero ] (float32, 1 value, offset 64) present only if Domain=Activations
+-> align64 (offset 128 if Domain=Activations, offset 64 if Domain=Weights)
+[ Region 3: Data ] (int8/int4 array, tightly packed across all elements)
 ```
+
+Because `int*` is unblocked (`BlockSize = 0`), `Data` has no 32-element row padding: for `elements = product(shape)`,
+`Data` is `elements` bytes for `DTypeInt8` and `ceil(elements / 2)` bytes for `DTypeInt4` (low nibble = even element,
+high nibble = odd element; when `elements` is odd, the high nibble of the last byte is zero). Files containing
+`DTypeInt*` tensors MUST align each payload to 64 bytes and set `FlagTensorDataAligned64`. When `QuantInfo` contains a
+record for an `int*` tensor, readers validate the exact payload size for that record's `Domain` (`64 + data_bytes` for
+`DomainWeights`, `128 + data_bytes` for `DomainActivations`); when no `QuantInfo` record is present for the tensor,
+readers accept either valid domain size.
 
 #### Family q* (Block)
 

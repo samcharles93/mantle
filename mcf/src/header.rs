@@ -16,7 +16,8 @@ pub const CURRENT_MAJOR: u16 = 1;
 pub const CURRENT_MINOR: u16 = 2;
 
 /// Bit 0: quantized tensor payloads follow the 64-byte internal sub-region
-/// alignment rules. Required for files containing q*, k*, uq* and gq* tensors.
+/// alignment rules. Required for files containing `q*`, `k*`, `uq*`, `gq*`,
+/// `nvfp4`, `mxfp8`, `nq4`, `tq`, `tc*`, or `int*` tensors.
 pub const FLAG_TENSOR_DATA_ALIGNED64: u64 = 1 << 0;
 
 /// Parsed fixed file header.

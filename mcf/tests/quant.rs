@@ -1,11 +1,14 @@
 //! Quantization payload, codec and metadata tests.
 
 use mcf::{
-    DType, GQPayloadLayout, McfError, QUANT_BLOCK_SIZE, QUANT_SUPER_SIZE, QuantDomain, QuantRecord,
-    bf16_from_f32, bf16_to_f32, decode_gq_row, decode_uq_row, encode_gq_payload, encode_gq_tensor,
-    encode_k_tensor, encode_q_tensor, encode_uq_payload, encode_uq_tensor, float32_to_fp16,
-    fp16_to_f32, gq_dtype, gq_name, gq_params, gq_payload_layout_for, is_gq_dtype, is_uq_dtype,
-    quant_payload_size, uq_bits, uq_dtype_for_bits, uq_payload_layout_for, validate_quant_record,
+    DType, FLAG_TENSOR_DATA_ALIGNED64, File, GQPayloadLayout, McfError, QUANT_BLOCK_SIZE,
+    QUANT_INFO_VERSION, QUANT_SUPER_SIZE, QuantDomain, QuantInfo, QuantRecord, SectionType,
+    TENSOR_INDEX_VERSION, TensorIndex, TensorIndexRecord, Writer, bf16_from_f32, bf16_to_f32,
+    decode_gq_row, decode_uq_row, encode_gq_payload, encode_gq_tensor, encode_k_tensor,
+    encode_q_tensor, encode_quant_info_section, encode_tensor_index_section, encode_uq_payload,
+    encode_uq_tensor, expected_tensor_size, float32_to_fp16, fp16_to_f32, gq_dtype, gq_name,
+    gq_params, gq_payload_layout_for, is_gq_dtype, is_uq_dtype, quant_payload_size, uq_bits,
+    uq_dtype_for_bits, uq_payload_layout_for, validate_quant_record, validate_tensor_store,
 };
 
 fn splitmix(state: &mut u64) -> u64 {
@@ -506,6 +509,31 @@ fn quant_payload_sizes() {
     );
     assert!(quant_payload_size(&[1, 1, 64, 4], DType::Q4).is_err());
     assert!(quant_payload_size(&[0, 64], DType::Q4).is_err());
+
+    assert!(DType::INT8.requires_aligned64());
+    assert!(DType::INT4.requires_aligned64());
+    assert_eq!(
+        quant_payload_size(&[2, 64], DType::INT8).expect("int8"),
+        64 + 128
+    );
+    assert_eq!(
+        quant_payload_size(&[100], DType::INT8).expect("1d int8"),
+        64 + 100
+    );
+    assert_eq!(
+        quant_payload_size(&[2, 64], DType::INT4).expect("int4"),
+        64 + 64
+    );
+    assert_eq!(
+        quant_payload_size(&[3, 5], DType::INT4).expect("odd int4"),
+        64 + 8
+    );
+    assert_eq!(
+        expected_tensor_size(&[3, 5], DType::INT4).expect("expected odd int4"),
+        64 + 8
+    );
+    assert!(quant_payload_size(&[0, 64], DType::INT8).is_err());
+    assert!(quant_payload_size(&[u64::MAX, 2], DType::INT8).is_err());
 }
 
 // ---------------------------------------------------------------- QuantInfo
@@ -579,16 +607,360 @@ fn quant_info_rejects_corrupt_input() {
         Err(McfError::UnsupportedMinor(2))
     ));
 
-    let mut unknown_method = good.clone();
-    unknown_method[12] = 0x99;
-    assert!(mcf::QuantInfo::parse(&unknown_method).is_err());
+    let mut non_quant_unknown = good.clone();
+    non_quant_unknown[12] = DType::UNKNOWN.0 as u8;
+    assert!(matches!(
+        QuantInfo::parse(&non_quant_unknown),
+        Err(McfError::Corrupt(_))
+    ));
 
-    assert!(mcf::QuantInfo::parse(&good[..7]).is_err());
-    assert!(mcf::QuantInfo::parse(&good[..good.len() - 1]).is_err());
+    let mut non_quant_f32 = good.clone();
+    non_quant_f32[12] = DType::F32.0 as u8;
+    assert!(matches!(
+        QuantInfo::parse(&non_quant_f32),
+        Err(McfError::Corrupt(_))
+    ));
+
+    // Invalid geometry for a known method is still rejected on read.
+    let mut bad_q4_block = good.clone();
+    bad_q4_block[14..16].copy_from_slice(&64u16.to_le_bytes());
+    assert!(matches!(
+        QuantInfo::parse(&bad_q4_block),
+        Err(McfError::Corrupt(_))
+    ));
+
+    assert!(QuantInfo::parse(&good[..7]).is_err());
+    assert!(QuantInfo::parse(&good[..good.len() - 1]).is_err());
 
     let mut count_overflow = good.clone();
     count_overflow[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert!(mcf::QuantInfo::parse(&count_overflow).is_err());
+    assert!(QuantInfo::parse(&count_overflow).is_err());
+}
+
+fn raw_quant_info_bytes(records: &[QuantRecord]) -> Vec<u8> {
+    let mut out = vec![0u8; 8 + records.len() * 24];
+    out[0..4].copy_from_slice(&QUANT_INFO_VERSION.to_le_bytes());
+    out[4..8].copy_from_slice(&(records.len() as u32).to_le_bytes());
+    for (i, rec) in records.iter().enumerate() {
+        let base = 8 + i * 24;
+        out[base..base + 4].copy_from_slice(&rec.tensor_index.to_le_bytes());
+        out[base + 4] = rec.method;
+        out[base + 5] = rec.domain;
+        out[base + 6..base + 8].copy_from_slice(&rec.block_size.to_le_bytes());
+        out[base + 8..base + 10].copy_from_slice(&rec.super_size.to_le_bytes());
+        out[base + 16..base + 20].copy_from_slice(&rec.min_clip.to_le_bytes());
+        out[base + 20..base + 24].copy_from_slice(&rec.max_clip.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn quant_info_tolerates_unknown_future_method_on_read_but_rejects_on_write() {
+    let future_rec = QuantRecord {
+        tensor_index: 0,
+        method: 0xC5,
+        domain: QuantDomain::Weights as u8,
+        block_size: 128,
+        super_size: 512,
+        min_clip: -2.0,
+        max_clip: 2.0,
+    };
+
+    // Writers and strict record validation still reject unknown methods.
+    assert!(validate_quant_record(&future_rec).is_err());
+    assert!(encode_quant_info_section(&[future_rec]).is_err());
+
+    // Readers tolerate unknown future methods when structural checks pass.
+    let raw = raw_quant_info_bytes(&[future_rec]);
+    let parsed = QuantInfo::parse(&raw).expect("unknown future method tolerated on read");
+    assert_eq!(parsed.count(), 1);
+    assert_eq!(parsed.record(0).expect("record"), future_rec);
+
+    // Structural invariants still hold for unknown methods.
+    let mut bad_reserved = raw.clone();
+    bad_reserved[8 + 10] = 0x01;
+    assert!(matches!(
+        QuantInfo::parse(&bad_reserved),
+        Err(McfError::Corrupt(_))
+    ));
+
+    let dup = raw_quant_info_bytes(&[future_rec, future_rec]);
+    assert!(matches!(QuantInfo::parse(&dup), Err(McfError::Corrupt(_))));
+
+    let mut bad_domain = future_rec;
+    bad_domain.domain = 2;
+    assert!(matches!(
+        QuantInfo::parse(&raw_quant_info_bytes(&[bad_domain])),
+        Err(McfError::Corrupt(_))
+    ));
+
+    let mut non_finite = future_rec;
+    non_finite.max_clip = f32::INFINITY;
+    assert!(matches!(
+        QuantInfo::parse(&raw_quant_info_bytes(&[non_finite])),
+        Err(McfError::Corrupt(_))
+    ));
+
+    let mut trailing = raw.clone();
+    trailing.push(0);
+    assert!(matches!(
+        QuantInfo::parse(&trailing),
+        Err(McfError::Corrupt(_))
+    ));
+
+    // Full container validation accepts a future-dtype tensor with matching
+    // QuantInfo method and rejects a dtype/method mismatch.
+    let build_future_container = |tensor_dtype: DType| -> File {
+        let mut writer = Writer::new(std::io::Cursor::new(Vec::new())).expect("writer");
+        let mut td = writer
+            .begin_section(SectionType::TENSOR_DATA, 1)
+            .expect("begin data");
+        td.align(64).expect("align");
+        let off = td.current_abs_offset().expect("off");
+        td.write_all(&[0u8; 96]).expect("write");
+        td.end().expect("end");
+        let idx = encode_tensor_index_section(&[TensorIndexRecord {
+            name: "future.weight".to_string(),
+            dtype: tensor_dtype,
+            shape: vec![4, 32],
+            data_off: off,
+            data_size: 96,
+        }])
+        .expect("encode index");
+        writer
+            .write_section(SectionType::TENSOR_INDEX, TENSOR_INDEX_VERSION, &idx)
+            .expect("write index");
+        writer
+            .write_section(SectionType::QUANT_INFO, QUANT_INFO_VERSION, &raw)
+            .expect("write quant");
+        writer.finalise().expect("finalise");
+        File::from_bytes(writer.into_inner().into_inner()).expect("open")
+    };
+
+    let matching = build_future_container(DType(0x00C5));
+    let idx_bytes = matching
+        .section_data(matching.section(SectionType::TENSOR_INDEX).unwrap())
+        .unwrap();
+    let idx = TensorIndex::parse(idx_bytes).unwrap();
+    validate_tensor_store(&matching, &idx).expect("matching future method validates");
+
+    let mismatched = build_future_container(DType(0x00C6));
+    let idx_bytes = mismatched
+        .section_data(mismatched.section(SectionType::TENSOR_INDEX).unwrap())
+        .unwrap();
+    let idx = TensorIndex::parse(idx_bytes).unwrap();
+    let err = validate_tensor_store(&mismatched, &idx).expect_err("mismatched method rejected");
+    assert!(err.to_string().contains("does not match"), "{err}");
+}
+
+fn build_int_container(
+    dtype: DType,
+    shape: Vec<u64>,
+    payload_size: u64,
+    flags: u64,
+    align_payload: bool,
+    domain: Option<QuantDomain>,
+) -> File {
+    let mut writer = Writer::new(std::io::Cursor::new(Vec::new())).expect("writer");
+    if flags != 0 {
+        writer.add_flags(flags).expect("flags");
+    }
+    let mut td = writer
+        .begin_section(SectionType::TENSOR_DATA, 1)
+        .expect("begin data");
+    td.align(64).expect("align64");
+    if !align_payload {
+        td.write_all(&[0u8; 8]).expect("misalign");
+    }
+    let off = td.current_abs_offset().expect("off");
+    td.write_all(&vec![0u8; payload_size as usize])
+        .expect("write payload");
+    td.end().expect("end data");
+
+    let idx = encode_tensor_index_section(&[TensorIndexRecord {
+        name: "act".to_string(),
+        dtype,
+        shape,
+        data_off: off,
+        data_size: payload_size,
+    }])
+    .expect("encode index");
+    writer
+        .write_section(SectionType::TENSOR_INDEX, TENSOR_INDEX_VERSION, &idx)
+        .expect("write index");
+    if let Some(domain) = domain {
+        let qbytes = encode_quant_info_section(&[QuantRecord {
+            tensor_index: 0,
+            method: dtype.0 as u8,
+            domain: domain as u8,
+            block_size: 0,
+            super_size: 0,
+            min_clip: -1.0,
+            max_clip: 1.0,
+        }])
+        .expect("encode quant");
+        writer
+            .write_section(SectionType::QUANT_INFO, QUANT_INFO_VERSION, &qbytes)
+            .expect("write quant");
+    }
+    writer.finalise().expect("finalise");
+    File::from_bytes(writer.into_inner().into_inner()).expect("open")
+}
+
+#[test]
+fn validate_tensor_store_enforces_int8_and_int4_layout_and_alignment() {
+    let cases = [
+        (DType::INT8, vec![2u64, 37], 74u64),
+        (DType::INT8, vec![19u64], 19u64),
+        (DType::INT4, vec![2u64, 37], 37u64),
+        (DType::INT4, vec![3u64, 5], 8u64),
+    ];
+
+    for (dtype, shape, data_bytes) in cases {
+        let weights_size = 64 + data_bytes;
+        let act_size = 128 + data_bytes;
+
+        // DomainWeights with matching QuantInfo passes; Activations size rejected.
+        let file = build_int_container(
+            dtype,
+            shape.clone(),
+            weights_size,
+            FLAG_TENSOR_DATA_ALIGNED64,
+            true,
+            Some(QuantDomain::Weights),
+        );
+        let idx = TensorIndex::parse(
+            file.section_data(file.section(SectionType::TENSOR_INDEX).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        validate_tensor_store(&file, &idx).expect("weights int* valid");
+
+        let wrong_for_weights = build_int_container(
+            dtype,
+            shape.clone(),
+            act_size,
+            FLAG_TENSOR_DATA_ALIGNED64,
+            true,
+            Some(QuantDomain::Weights),
+        );
+        let idx = TensorIndex::parse(
+            wrong_for_weights
+                .section_data(
+                    wrong_for_weights
+                        .section(SectionType::TENSOR_INDEX)
+                        .unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let err = validate_tensor_store(&wrong_for_weights, &idx)
+            .expect_err("activations size must fail under DomainWeights");
+        assert!(err.to_string().contains("size mismatch"), "{err}");
+
+        // DomainActivations with matching QuantInfo passes; Weights size rejected.
+        let file = build_int_container(
+            dtype,
+            shape.clone(),
+            act_size,
+            FLAG_TENSOR_DATA_ALIGNED64,
+            true,
+            Some(QuantDomain::Activations),
+        );
+        let idx = TensorIndex::parse(
+            file.section_data(file.section(SectionType::TENSOR_INDEX).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        validate_tensor_store(&file, &idx).expect("activations int* valid");
+
+        let wrong_for_act = build_int_container(
+            dtype,
+            shape.clone(),
+            weights_size,
+            FLAG_TENSOR_DATA_ALIGNED64,
+            true,
+            Some(QuantDomain::Activations),
+        );
+        let idx = TensorIndex::parse(
+            wrong_for_act
+                .section_data(wrong_for_act.section(SectionType::TENSOR_INDEX).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let err = validate_tensor_store(&wrong_for_act, &idx)
+            .expect_err("weights size must fail under DomainActivations");
+        assert!(err.to_string().contains("size mismatch"), "{err}");
+
+        // Without QuantInfo, either valid domain size passes, other sizes fail.
+        for valid_size in [weights_size, act_size] {
+            let file = build_int_container(
+                dtype,
+                shape.clone(),
+                valid_size,
+                FLAG_TENSOR_DATA_ALIGNED64,
+                true,
+                None,
+            );
+            let idx = TensorIndex::parse(
+                file.section_data(file.section(SectionType::TENSOR_INDEX).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            validate_tensor_store(&file, &idx).expect("int* without quantinfo valid");
+        }
+        let bad_size = build_int_container(
+            dtype,
+            shape.clone(),
+            weights_size + 1,
+            FLAG_TENSOR_DATA_ALIGNED64,
+            true,
+            None,
+        );
+        let idx = TensorIndex::parse(
+            bad_size
+                .section_data(bad_size.section(SectionType::TENSOR_INDEX).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(validate_tensor_store(&bad_size, &idx).is_err());
+
+        // Missing FLAG_TENSOR_DATA_ALIGNED64 is rejected.
+        let missing_flag = build_int_container(
+            dtype,
+            shape.clone(),
+            act_size,
+            0,
+            true,
+            Some(QuantDomain::Activations),
+        );
+        let idx = TensorIndex::parse(
+            missing_flag
+                .section_data(missing_flag.section(SectionType::TENSOR_INDEX).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let err = validate_tensor_store(&missing_flag, &idx).expect_err("missing flag rejected");
+        assert!(err.to_string().contains("FlagTensorDataAligned64"), "{err}");
+
+        // Misaligned payload offset is rejected.
+        let misaligned = build_int_container(
+            dtype,
+            shape,
+            act_size,
+            FLAG_TENSOR_DATA_ALIGNED64,
+            false,
+            Some(QuantDomain::Activations),
+        );
+        let idx = TensorIndex::parse(
+            misaligned
+                .section_data(misaligned.section(SectionType::TENSOR_INDEX).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let err = validate_tensor_store(&misaligned, &idx).expect_err("misaligned rejected");
+        assert!(err.to_string().contains("64-byte aligned"), "{err}");
+    }
 }
 
 // ---------------------------------------------------------------- audio tokenizer

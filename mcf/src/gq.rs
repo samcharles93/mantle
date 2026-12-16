@@ -128,12 +128,13 @@ pub fn encode_gq_payload(
     codes: &[i8],
 ) -> Result<Vec<u8>> {
     let layout = gq_payload_layout_for(shape, dtype)?;
-    let rows = to_usize(shape[0])?;
-    let cols = to_usize(shape[1])?;
+    let (rows_u64, cols_u64) = crate::quant_payload::quant_rows_cols(shape)?;
+    let rows = to_usize(rows_u64)?;
+    let cols = to_usize(cols_u64)?;
     if scales.len() as u64 != layout.scale_bytes / 2 {
         return Err(McfError::InvalidInput("mcf: gq* scale length mismatch"));
     }
-    let values = checked_mul(shape[0], shape[1])
+    let values = checked_mul(rows_u64, cols_u64)
         .ok_or(McfError::InvalidInput("mcf: quant tensor too large"))?;
     if codes.len() as u64 != values {
         return Err(McfError::InvalidInput("mcf: gq* code length mismatch"));
@@ -237,6 +238,17 @@ pub fn decode_gq_row(
     }
     if dst.len() < cols {
         return Err(McfError::InvalidInput("mcf: gq* destination too small"));
+    }
+    let max_cols = layout
+        .blocks_per_row
+        .checked_mul(QUANT_BLOCK_SIZE)
+        .ok_or(McfError::Corrupt("mcf: gq* layout overflow"))?;
+    let max_group_cols = layout
+        .groups_per_row
+        .checked_mul(u64::from(layout.group))
+        .ok_or(McfError::Corrupt("mcf: gq* layout overflow"))?;
+    if (cols as u64) > max_cols || (cols as u64) > max_group_cols {
+        return Err(McfError::Corrupt("mcf: gq* cols out of range"));
     }
 
     let block_bytes = to_usize(layout.block_data_bytes)?;
@@ -376,4 +388,42 @@ pub fn encode_gq_tensor(
             Ok(())
         })?;
     Ok((dtype, payload))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fp::bf16_from_f32;
+
+    #[test]
+    fn gq_encode_decode_supports_rank3_and_rejects_oversized_cols() {
+        let shape = [2u64, 3, 45];
+        let dtype = gq_dtype(4, 32).expect("dtype");
+        let layout = gq_payload_layout_for(&shape, dtype).expect("layout");
+        let total_rows = 6usize;
+        let cols = 45usize;
+        let scales: Vec<u16> = (0..(layout.scale_bytes / 2) as usize)
+            .map(|i| bf16_from_f32(0.05 * (i + 1) as f32))
+            .collect();
+        let codes: Vec<i8> = (0..total_rows * cols)
+            .map(|i| ((i % 16) as i32 - 8) as i8)
+            .collect();
+
+        let payload = encode_gq_payload(&shape, dtype, &scales, &codes).expect("encode rank3");
+        let mut dst = vec![0.0f32; cols];
+        for r in 0..total_rows {
+            decode_gq_row(&payload, &layout, r, cols, &mut dst).expect("decode");
+            for (c, &got) in dst.iter().enumerate() {
+                let g = r * layout.groups_per_row as usize + c / 32;
+                let want = bf16_to_f32(scales[g]) * f32::from(codes[r * cols + c]);
+                assert!((got - want).abs() <= 1e-6, "row={r} col={c}");
+            }
+        }
+
+        // Oversized cols past blocks_per_row * 32 must be rejected so row 0
+        // cannot read into row 1's blocks or scales.
+        let oversized = layout.blocks_per_row as usize * 32 + 1;
+        let mut wide = vec![0.0f32; oversized];
+        assert!(decode_gq_row(&payload, &layout, 0, oversized, &mut wide).is_err());
+    }
 }

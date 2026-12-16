@@ -75,6 +75,9 @@ pub struct ModelInfo {
 
 /// Encodes a ModelInfo payload (v1).
 pub fn encode_model_info(info: &ModelInfo) -> Result<Vec<u8>> {
+    if !info.rope_freq_base.is_finite() || !info.rope_scale.is_finite() {
+        return Err(McfError::InvalidInput("modelinfo: invalid float32"));
+    }
     // Fixed header (8) + fixed record (80). Reserved struct padding fields
     // are written as zeros.
     const HEADER_SIZE: usize = 8;
@@ -255,5 +258,37 @@ impl BlobBuilder {
 
     fn into_inner(self) -> Vec<u8> {
         self.buf
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_model_info_rejects_non_finite_rope_fields() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let info = ModelInfo {
+                arch: Arch::LLAMA,
+                rope_freq_base: bad,
+                ..ModelInfo::default()
+            };
+            assert!(encode_model_info(&info).is_err());
+
+            let info = ModelInfo {
+                arch: Arch::LLAMA,
+                rope_scale: bad,
+                ..ModelInfo::default()
+            };
+            assert!(encode_model_info(&info).is_err());
+        }
+
+        let valid = ModelInfo {
+            arch: Arch::LLAMA,
+            rope_freq_base: 10_000.0,
+            rope_scale: 1.0,
+            ..ModelInfo::default()
+        };
+        assert!(encode_model_info(&valid).is_ok());
     }
 }

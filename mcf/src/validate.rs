@@ -6,11 +6,13 @@
 //! agreement with the tensor index, per-tensor bounds within `TensorData`,
 //! and exact expected payload byte sizes.
 
+use std::collections::HashMap;
+
 use crate::dtype::DType;
 use crate::error::{McfError, Result};
 use crate::header::FLAG_TENSOR_DATA_ALIGNED64;
-use crate::quant_payload::quant_payload_size;
-use crate::quantinfo::QuantInfo;
+use crate::quant_payload::{int_payload_size, quant_payload_size};
+use crate::quantinfo::{QuantDomain, QuantInfo};
 use crate::reader::File;
 use crate::section::{Section, SectionType};
 use crate::tensor_index::TensorIndex;
@@ -20,37 +22,18 @@ use crate::tensor_index::TensorIndex;
 ///
 /// Every tensor whose dtype requires 64-byte alignment must start on a 64-byte
 /// file offset, carry the exact quantized payload byte count for its shape,
-/// and have [`FLAG_TENSOR_DATA_ALIGNED64`] set in `header_flags`. Every record
-/// in `quant`, if present, must reference an in-range tensor whose dtype
-/// matches the record's quantization method.
+/// and have [`FLAG_TENSOR_DATA_ALIGNED64`] set in `header_flags`. For
+/// `DType::INT8` and `DType::INT4`, the payload size is validated against the
+/// record's [`QuantDomain`] when `QuantInfo` carries a record for that tensor,
+/// and against either `DomainWeights` or `DomainActivations` when no record is
+/// present. Every record in `quant`, if present, must reference an in-range
+/// tensor whose dtype matches the record's quantization method.
 pub fn validate_quant_index(
     header_flags: u64,
     index: &TensorIndex<'_>,
     quant: Option<&QuantInfo<'_>>,
 ) -> Result<()> {
-    let mut needs_aligned = false;
-    for position in 0..index.count() {
-        let entry = index.entry(position)?;
-        if entry.dtype.requires_aligned64() {
-            let shape = index.shape(position)?;
-            let wanted = quant_payload_size(&shape, entry.dtype)?;
-            if entry.data_off % 64 != 0 {
-                return Err(McfError::Corrupt(
-                    "quant tensor payload is not 64-byte aligned",
-                ));
-            }
-            if entry.data_size != wanted {
-                return Err(McfError::Corrupt("quant tensor payload size mismatch"));
-            }
-            needs_aligned = true;
-        }
-    }
-    if needs_aligned && header_flags & FLAG_TENSOR_DATA_ALIGNED64 == 0 {
-        return Err(McfError::Corrupt(
-            "missing FlagTensorDataAligned64 for quantized tensors",
-        ));
-    }
-
+    let mut int_domains: HashMap<usize, QuantDomain> = HashMap::new();
     if let Some(quant) = quant {
         for record in quant.records() {
             let record = record?;
@@ -64,8 +47,70 @@ pub fn validate_quant_index(
                     "quant record method does not match tensor dtype",
                 ));
             }
+            if matches!(entry.dtype, DType::INT8 | DType::INT4) {
+                let domain = QuantDomain::from_u8(record.domain)
+                    .ok_or(McfError::Corrupt("quantinfo record domain invalid"))?;
+                if int_domains.insert(position, domain).is_some() {
+                    return Err(McfError::Corrupt("duplicate quantinfo record for tensor"));
+                }
+            }
         }
     }
+
+    let mut needs_aligned = false;
+    for position in 0..index.count() {
+        let entry = index.entry(position)?;
+        if entry.dtype.requires_aligned64() {
+            let shape = index.shape(position)?;
+            if matches!(entry.dtype, DType::INT8 | DType::INT4) {
+                let size_ok = match int_domains.get(&position).copied() {
+                    Some(domain) => {
+                        let wanted = int_payload_size(&shape, entry.dtype, domain)
+                            .map_err(|_| McfError::Corrupt("invalid quant tensor shape or size"))?;
+                        entry.data_size == wanted
+                    }
+                    None => {
+                        let weights = int_payload_size(&shape, entry.dtype, QuantDomain::Weights)
+                            .map_err(|_| {
+                            McfError::Corrupt("invalid quant tensor shape or size")
+                        })?;
+                        let activations =
+                            int_payload_size(&shape, entry.dtype, QuantDomain::Activations)
+                                .map_err(|_| {
+                                    McfError::Corrupt("invalid quant tensor shape or size")
+                                })?;
+                        entry.data_size == weights || entry.data_size == activations
+                    }
+                };
+                if entry.data_off % 64 != 0 {
+                    return Err(McfError::Corrupt(
+                        "quant tensor payload is not 64-byte aligned",
+                    ));
+                }
+                if !size_ok {
+                    return Err(McfError::Corrupt("quant tensor payload size mismatch"));
+                }
+            } else {
+                let wanted = quant_payload_size(&shape, entry.dtype)
+                    .map_err(|_| McfError::Corrupt("invalid quant tensor shape or size"))?;
+                if entry.data_off % 64 != 0 {
+                    return Err(McfError::Corrupt(
+                        "quant tensor payload is not 64-byte aligned",
+                    ));
+                }
+                if entry.data_size != wanted {
+                    return Err(McfError::Corrupt("quant tensor payload size mismatch"));
+                }
+            }
+            needs_aligned = true;
+        }
+    }
+    if needs_aligned && header_flags & FLAG_TENSOR_DATA_ALIGNED64 == 0 {
+        return Err(McfError::Corrupt(
+            "missing FlagTensorDataAligned64 for quantized tensors",
+        ));
+    }
+
     Ok(())
 }
 
@@ -85,7 +130,7 @@ pub fn validate_tensor_store(file: &File, index: &TensorIndex<'_>) -> Result<Sec
     for position in 0..index.count() {
         let entry = index.entry(position)?;
         validate_tensor_range(entry.data_off, entry.data_size, &data_section)?;
-        if entry.dtype.requires_aligned64() || entry.dtype.element_size().is_some() {
+        if entry.dtype.element_size().is_some() {
             let shape = index.shape(position)?;
             let wanted = expected_tensor_size(&shape, entry.dtype)
                 .map_err(|_| McfError::Corrupt("invalid tensor shape or size"))?;
@@ -453,8 +498,41 @@ mod tests {
         assert_eq!(expected_tensor_size(&[4, 8], DType::BF16).unwrap(), 64);
         assert_eq!(expected_tensor_size(&[2, 64], DType::Q8).unwrap(), 192);
         assert_eq!(expected_tensor_size(&[2, 64], DType::K4).unwrap(), 192);
+        assert_eq!(expected_tensor_size(&[2, 64], DType::INT8).unwrap(), 192);
+        assert_eq!(expected_tensor_size(&[3, 5], DType::INT4).unwrap(), 72);
         assert!(expected_tensor_size(&[0, 8], DType::F32).is_err());
         assert!(expected_tensor_size(&[u64::MAX, 2], DType::F32).is_err());
         assert!(expected_tensor_size(&[4], DType::UNKNOWN).is_err());
+    }
+
+    #[test]
+    fn int_payload_size_handles_both_domains_and_edges() {
+        assert_eq!(
+            int_payload_size(&[2, 37], DType::INT8, QuantDomain::Weights).unwrap(),
+            64 + 74
+        );
+        assert_eq!(
+            int_payload_size(&[2, 37], DType::INT8, QuantDomain::Activations).unwrap(),
+            128 + 74
+        );
+        assert_eq!(
+            int_payload_size(&[3, 5], DType::INT4, QuantDomain::Weights).unwrap(),
+            64 + 8
+        );
+        assert_eq!(
+            int_payload_size(&[3, 5], DType::INT4, QuantDomain::Activations).unwrap(),
+            128 + 8
+        );
+        assert_eq!(
+            int_payload_size(&[], DType::INT8, QuantDomain::Weights).unwrap(),
+            65
+        );
+        assert_eq!(
+            int_payload_size(&[], DType::INT4, QuantDomain::Activations).unwrap(),
+            129
+        );
+        assert!(int_payload_size(&[0, 4], DType::INT8, QuantDomain::Weights).is_err());
+        assert!(int_payload_size(&[u64::MAX, 2], DType::INT4, QuantDomain::Activations).is_err());
+        assert!(int_payload_size(&[4], DType::Q8, QuantDomain::Weights).is_err());
     }
 }

@@ -291,6 +291,65 @@ fn file_backed_reader_matches_memory_reader() {
 }
 
 #[test]
+fn unaligned_section_dir_offset_is_rejected_for_bytes_and_file() {
+    // 72-byte container: header 0..40, section payload 40..44, and a 24-byte
+    // directory placed at offset 44..68 (in-bounds and non-overlapping, but not
+    // 8-byte aligned).
+    let mut unaligned = vec![0u8; 72];
+    unaligned[0..4].copy_from_slice(b"MCF\0");
+    put_u16(&mut unaligned, 4, 1);
+    put_u16(&mut unaligned, 6, 2);
+    put_u32(&mut unaligned, 8, 40);
+    put_u32(&mut unaligned, 12, 1);
+    put_u64(&mut unaligned, 16, 44);
+    put_u64(&mut unaligned, 24, 72);
+    put_u64(&mut unaligned, 32, 0);
+    unaligned[40..44].copy_from_slice(b"abcd");
+    put_u32(&mut unaligned, 44, SectionType::HF_CONFIG_JSON.0);
+    put_u32(&mut unaligned, 48, 1);
+    put_u64(&mut unaligned, 52, 40);
+    put_u64(&mut unaligned, 60, 4);
+
+    let err = File::from_bytes(unaligned.clone())
+        .err()
+        .expect("unaligned directory rejected by from_bytes");
+    assert!(
+        matches!(err, McfError::Corrupt(msg) if msg.contains("aligned")),
+        "{err}"
+    );
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "mcf-unaligned-dir-{}-{}.mcf",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&path, &unaligned).expect("write unaligned");
+    let std_file = std::fs::File::open(&path).expect("open");
+    let err = File::from_std_file(std_file)
+        .err()
+        .expect("unaligned directory rejected by from_std_file");
+    assert!(
+        matches!(err, McfError::Corrupt(msg) if msg.contains("aligned")),
+        "{err}"
+    );
+    let err = File::map(&path)
+        .err()
+        .expect("unaligned directory rejected by map");
+    assert!(
+        matches!(err, McfError::Corrupt(msg) if msg.contains("aligned")),
+        "{err}"
+    );
+
+    // Discrimination: the same layout with the directory aligned at offset 48
+    // opens cleanly through both paths.
+    std::fs::write(&path, minimal_container()).expect("write aligned");
+    let std_file = std::fs::File::open(&path).expect("open aligned");
+    assert!(File::from_std_file(std_file).is_ok());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn section_data_checks_bounds() {
     let file = File::from_bytes(minimal_container()).expect("parses");
     let bogus = Section {
@@ -301,6 +360,16 @@ fn section_data_checks_bounds() {
     };
     assert!(file.section_data(&bogus).is_err());
     assert!(file.read_section(&bogus).is_err());
+    let huge = Section {
+        ty: SectionType::VOCAB_JSON,
+        version: 1,
+        offset: 40,
+        size: u64::MAX / 2,
+    };
+    assert!(matches!(
+        file.read_section(&huge),
+        Err(McfError::Corrupt(_))
+    ));
     assert!(file.read_range(u64::MAX, 1).is_err());
     assert!(file.read_range(70, 10).is_err());
 }

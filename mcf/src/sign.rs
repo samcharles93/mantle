@@ -298,6 +298,13 @@ pub fn verify_signature_bundle(
                 "signed file size does not match container file".to_string(),
             ));
         }
+    } else if let (Some(want_size), Some(path)) = (bundle.subject.file_size, mcf_path) {
+        let got_size = fs::metadata(path)?.len();
+        if got_size != want_size {
+            return Err(McfError::Signature(
+                "signed file size does not match container file".to_string(),
+            ));
+        }
     }
     Ok(())
 }

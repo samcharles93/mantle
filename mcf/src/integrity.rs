@@ -284,10 +284,17 @@ pub fn read_integrity_metadata(
         None => None,
     };
     let provenance = match aux.get(PROVENANCE_ENTRY_NAME) {
-        Some(entry) if entry.kind == AuxKind::Json => {
-            serde_json::from_slice::<Provenance>(entry.payload).ok()
+        Some(entry) => {
+            if entry.kind != AuxKind::Json {
+                return Err(McfError::Integrity(
+                    "provenance.v1 entry must have JSON kind".to_string(),
+                ));
+            }
+            let parsed: Provenance = serde_json::from_slice(entry.payload)
+                .map_err(|err| McfError::Integrity(format!("parse provenance.v1: {err}")))?;
+            Some(parsed)
         }
-        _ => None,
+        None => None,
     };
     Ok((manifest, provenance))
 }
@@ -670,7 +677,7 @@ fn verify_tensor_chunks(file: &File, section: &Section, td: &ChunkedDigest) -> R
             .enumerate()
             .find_map_first(|(idx, want)| {
                 let start = idx * step;
-                let end = (start + step).min(bytes.len());
+                let end = start.saturating_add(step).min(bytes.len());
                 let got = blake3::hash(&bytes[start..end]).to_hex();
                 (got.as_str() != want.as_str()).then_some(idx)
             });

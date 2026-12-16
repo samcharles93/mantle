@@ -4,7 +4,8 @@
 //! reads section payloads on demand. Opening a file does **not** load tensor
 //! data into memory, so multi-gigabyte containers can be inspected cheaply.
 //! `File::from_bytes` keeps the whole container in memory and can hand out
-//! borrowed section slices; `File::open` is file-backed and copies each
+//! borrowed section slices; `File::map` and `File::map_file` borrow directly
+//! from a read-only memory map; `File::open` is file-backed and copies each
 //! requested section.
 
 use std::collections::HashSet;
@@ -178,7 +179,9 @@ impl File {
         self.sections.iter().find(|section| section.ty == ty)
     }
 
-    /// Borrowed container bytes, available only for `from_bytes` files.
+    /// Borrowed container bytes, available for `from_bytes`, `map`, and
+    /// `map_file` containers (`None` for file-backed containers opened with
+    /// `open` or `from_std_file`).
     pub fn data(&self) -> Option<&[u8]> {
         match &self.backing {
             Backing::Memory(data) => Some(data),
@@ -188,8 +191,9 @@ impl File {
     }
 
     /// The shared read-only mapping, when this container was opened with
-    /// [`File::map`]. Cloning the `Arc` keeps the mapping alive independently of
-    /// the `File`, which is what lets weight views outlive the reader.
+    /// [`File::map`] or [`File::map_file`]. Cloning the `Arc` keeps the mapping
+    /// alive independently of the `File`, which is what lets weight views
+    /// outlive the reader.
     pub fn mapped(&self) -> Option<Arc<Mmap>> {
         match &self.backing {
             Backing::Mmap(map) => Some(Arc::clone(map)),
@@ -227,6 +231,7 @@ impl File {
 
     /// Reads a section payload, copying it out of the container.
     pub fn read_section(&self, section: &Section) -> Result<Vec<u8>> {
+        self.check_section_bounds(section)?;
         let size = usize::try_from(section.size)
             .map_err(|_| McfError::Corrupt("section too large for this platform"))?;
         let mut out = vec![0u8; size];
@@ -248,7 +253,6 @@ impl File {
                 Ok(out)
             }
             Backing::Handle(file) => {
-                let _ = self.section_range(section)?;
                 read_exact_at_file(file, section.offset, &mut out)?;
                 Ok(out)
             }
@@ -350,7 +354,7 @@ impl File {
         Ok(Some(decoded.to_owned_payload()))
     }
 
-    fn section_range(&self, section: &Section) -> Result<(usize, usize)> {
+    fn check_section_bounds(&self, section: &Section) -> Result<u64> {
         let end = section
             .offset
             .checked_add(section.size)
@@ -358,6 +362,11 @@ impl File {
         if end > self.len {
             return Err(McfError::Corrupt("section out of bounds"));
         }
+        Ok(end)
+    }
+
+    fn section_range(&self, section: &Section) -> Result<(usize, usize)> {
+        let end = self.check_section_bounds(section)?;
         let start = usize::try_from(section.offset)
             .map_err(|_| McfError::Corrupt("section out of bounds"))?;
         let end = usize::try_from(end).map_err(|_| McfError::Corrupt("section out of bounds"))?;
@@ -432,6 +441,11 @@ fn directory_range(header: &Header, file_len: u64) -> Result<(u64, u64)> {
         .ok_or(McfError::Corrupt("section directory offset overflow"))?;
     if dir_end > file_len {
         return Err(McfError::Corrupt("section directory out of bounds"));
+    }
+    if !dir_start.is_multiple_of(SECTION_ALIGN) {
+        return Err(McfError::Corrupt(
+            "section directory offset is not 8-byte aligned",
+        ));
     }
     Ok((dir_start, dir_end))
 }

@@ -307,10 +307,12 @@ fn safetensors_index_blocks_path_traversal_and_symlink_escape() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// Writes a small container with an `integrity.v1` manifest (plus `extra` aux
-/// entries) to `path`; returns the manifest and the weights' file offset.
-fn write_integrity_container(
+/// Writes a small container with an `integrity.v1` manifest (plus optional
+/// `provenance.v1` and `extra` aux entries) to `path`; returns the manifest
+/// and the weights' file offset.
+fn write_integrity_container_with_provenance(
     path: &std::path::Path,
+    provenance: Option<&mcf::Provenance>,
     extra: &[mcf::AuxEntryRecord],
 ) -> (mcf::IntegrityManifest, u64) {
     let mut writer = Writer::new(fs::File::create(path).expect("create")).expect("writer");
@@ -351,13 +353,22 @@ fn write_integrity_container(
         writer.sections(),
     )
     .expect("build integrity");
-    let aux = mcf::encode_integrity_aux_section(&manifest, None, extra).expect("aux");
+    let aux = mcf::encode_integrity_aux_section(&manifest, provenance, extra).expect("aux");
     writer
         .write_section(SectionType::AUX_DATA, mcf::AUX_DATA_VERSION, &aux)
         .expect("write aux");
     writer.finalise().expect("finalise");
 
     (manifest, off)
+}
+
+/// Writes a small container with an `integrity.v1` manifest (plus `extra` aux
+/// entries) to `path`; returns the manifest and the weights' file offset.
+fn write_integrity_container(
+    path: &std::path::Path,
+    extra: &[mcf::AuxEntryRecord],
+) -> (mcf::IntegrityManifest, u64) {
+    write_integrity_container_with_provenance(path, None, extra)
 }
 
 #[test]
@@ -437,15 +448,29 @@ fn integrity_manifest_detects_metadata_header_and_weight_tampering() {
 fn integrity_verifies_with_an_aux_entry_of_unknown_kind() {
     let dir = temp_dir("integrity-unknown-kind");
     let path = dir.join("model.mcf");
-    let extra = [mcf::AuxEntryRecord {
-        name: "zz.future".to_string(),
-        kind: mcf::AuxKind::Bytes,
-        payload: vec![1, 2, 3],
-    }];
-    let (manifest, _) = write_integrity_container(&path, &extra);
+    let provenance = mcf::Provenance {
+        source_repo: Some("example/model".to_string()),
+        tool: Some("mantle-test".to_string()),
+        operation: Some("pack".to_string()),
+        ..Default::default()
+    };
+    let extra = [
+        mcf::AuxEntryRecord {
+            name: "custom.note".to_string(),
+            kind: mcf::AuxKind::Bytes,
+            payload: b"opaque-metadata".to_vec(),
+        },
+        mcf::AuxEntryRecord {
+            name: "zz.future".to_string(),
+            kind: mcf::AuxKind::Bytes,
+            payload: vec![1, 2, 3],
+        },
+    ];
+    let (manifest, _) = write_integrity_container_with_provenance(&path, Some(&provenance), &extra);
 
-    // Rewrite the entry's kind byte to one this reader does not define, as a
-    // newer writer would. The kind byte sits 12 bytes before the name.
+    // Rewrite the second unknown entry's kind byte to one this reader does not
+    // define, as a newer writer would. The kind byte sits 12 bytes before the
+    // name.
     let mut bytes = fs::read(&path).expect("read");
     let name_at = bytes
         .windows(9)
@@ -455,12 +480,94 @@ fn integrity_verifies_with_an_aux_entry_of_unknown_kind() {
     bytes[name_at - 12] = 0x77;
 
     let f = File::from_bytes(bytes).expect("open");
+    let (parsed_manifest, parsed_prov) =
+        mcf::read_integrity_metadata(&f).expect("read integrity + provenance");
+    assert_eq!(parsed_manifest.as_ref(), Some(&manifest));
+    assert_eq!(parsed_prov.as_ref(), Some(&provenance));
+
     let report = mcf::verify_container(&f, mcf::VerifyMode::Full).expect("verify");
     assert_eq!(report.status, mcf::IntegrityStatus::VerifiedFull);
     assert_eq!(
         report.root_digest.as_deref(),
         Some(manifest.root_digest.as_str())
     );
+    assert_eq!(report.provenance.as_ref(), Some(&provenance));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn provenance_wrong_kind_and_malformed_json_are_rejected() {
+    let dir = temp_dir("provenance-errors");
+
+    // 1) provenance.v1 with non-JSON kind (AuxKind::Bytes) must error.
+    let bytes_path = dir.join("prov-bytes.mcf");
+    let bad_kind = [mcf::AuxEntryRecord {
+        name: mcf::PROVENANCE_ENTRY_NAME.to_string(),
+        kind: mcf::AuxKind::Bytes,
+        payload: br#"{"tool":"mantle"}"#.to_vec(),
+    }];
+    write_integrity_container(&bytes_path, &bad_kind);
+    let bytes_raw = fs::read(&bytes_path).expect("read");
+    let f = File::from_bytes(bytes_raw.clone()).expect("open");
+    let err = mcf::read_integrity_metadata(&f).expect_err("non-JSON provenance must fail");
+    assert!(
+        matches!(err, McfError::Integrity(ref msg) if msg.contains("provenance.v1") && msg.contains("JSON kind")),
+        "{err}"
+    );
+    let err = mcf::verify_container(&f, mcf::VerifyMode::Fast)
+        .expect_err("verify_container must reject non-JSON provenance");
+    assert!(matches!(err, McfError::Integrity(_)), "{err}");
+
+    // 2) provenance.v1 with an unknown kind byte must also error (standard
+    //    entry kind mismatch, not silently skipped).
+    let mut unknown_kind = bytes_raw;
+    let name_bytes = mcf::PROVENANCE_ENTRY_NAME.as_bytes();
+    let name_at = unknown_kind
+        .windows(name_bytes.len())
+        .position(|w| w == name_bytes)
+        .expect("provenance.v1 name");
+    assert_eq!(unknown_kind[name_at - 12], mcf::AuxKind::Bytes.to_u8());
+    unknown_kind[name_at - 12] = 0x77;
+    let f = File::from_bytes(unknown_kind).expect("open");
+    let err = mcf::read_integrity_metadata(&f).expect_err("unknown-kind provenance must fail");
+    assert!(
+        matches!(err, McfError::Integrity(ref msg) if msg.contains("provenance.v1") && msg.contains("JSON kind")),
+        "{err}"
+    );
+
+    // 3) provenance.v1 with AuxKind::Json but malformed JSON must error.
+    let bad_json_path = dir.join("prov-bad-json.mcf");
+    let bad_json = [mcf::AuxEntryRecord {
+        name: mcf::PROVENANCE_ENTRY_NAME.to_string(),
+        kind: mcf::AuxKind::Json,
+        payload: b"{not valid json".to_vec(),
+    }];
+    write_integrity_container(&bad_json_path, &bad_json);
+    let f = File::open(&bad_json_path).expect("open");
+    let err = mcf::read_integrity_metadata(&f).expect_err("malformed provenance JSON must fail");
+    assert!(
+        matches!(err, McfError::Integrity(ref msg) if msg.contains("parse provenance.v1")),
+        "{err}"
+    );
+    let err = mcf::verify_container(&f, mcf::VerifyMode::Fast)
+        .expect_err("verify_container must reject malformed provenance JSON");
+    assert!(matches!(err, McfError::Integrity(_)), "{err}");
+
+    // 4) provenance.v1 with valid JSON of wrong field type must also error.
+    let wrong_type_path = dir.join("prov-wrong-type.mcf");
+    let wrong_type = [mcf::AuxEntryRecord {
+        name: mcf::PROVENANCE_ENTRY_NAME.to_string(),
+        kind: mcf::AuxKind::Json,
+        payload: br#"{"source_repo":123}"#.to_vec(),
+    }];
+    write_integrity_container(&wrong_type_path, &wrong_type);
+    let f = File::open(&wrong_type_path).expect("open");
+    let err = mcf::read_integrity_metadata(&f).expect_err("wrong-schema provenance JSON must fail");
+    assert!(
+        matches!(err, McfError::Integrity(ref msg) if msg.contains("parse provenance.v1")),
+        "{err}"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 

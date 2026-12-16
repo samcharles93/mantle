@@ -383,12 +383,22 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
         &encode_model_info(&info)?,
     )?;
 
+    let align64_ok = opts.align >= 64 && opts.align.is_multiple_of(64);
     let scheme = match read_if_exists(&resolve_resource(&res.config_json, "config.json")?)? {
         Some(bytes) => parse_compressed_tensors_scheme(&bytes)?,
         None => None,
     };
-    if scheme.is_some() && opts.align != 64 {
+    if scheme.is_some() && !align64_ok {
         return fail("mcf: pack: compressed-tensors import needs 64-byte tensor alignment");
+    }
+    if !opts.dequant_experts
+        && !align64_ok
+        && st
+            .sorted_names()
+            .iter()
+            .any(|name| expert_import(&st, name).is_some())
+    {
+        return fail("mcf: pack: native NVFP4/MXFP8 experts need 64-byte tensor alignment");
     }
     if let Some(scheme) = &scheme {
         eprintln!(
@@ -396,7 +406,7 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
             scheme.bits
         );
     }
-    if opts.align == 64 {
+    if align64_ok {
         w.add_flags(FLAG_TENSOR_DATA_ALIGNED64)?;
     }
 
@@ -420,12 +430,15 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
         write_extra_tensors(&mut td, prefix, &resolved, opts.align, &mut records)?;
     }
     td.end()?;
-    if records
-        .iter()
-        .any(|r| r.dtype == mcf::NVFP4 || r.dtype == mcf::MXFP8)
-    {
-        w.require_minor(3)?;
+    if records.iter().any(|r| r.dtype.requires_aligned64()) {
+        w.add_flags(FLAG_TENSOR_DATA_ALIGNED64)?;
     }
+    let required_minor = records
+        .iter()
+        .map(|r| r.dtype.min_minor())
+        .max()
+        .unwrap_or(0);
+    w.require_minor(required_minor)?;
 
     w.write_section(
         SectionType::TENSOR_INDEX,
@@ -514,7 +527,7 @@ fn write_tensors(
             }
             let (dtype, payload, rows, cols) = transcode_module(st, module, scheme)
                 .map_err(|e| PackError(format!("mcf: pack: {module}: {e}")))?;
-            td.align(64)?;
+            td.align(opts.align.max(64))?;
             let offset = td.current_abs_offset()?;
             td.write_all(&payload)?;
             records.push(TensorIndexRecord {
@@ -554,8 +567,13 @@ fn write_tensors(
                 experts.native += 1;
                 pack_expert_native(&import)?
             };
-            if opts.align != 0 {
-                td.align(opts.align)?;
+            let align = if dtype.requires_aligned64() {
+                opts.align.max(64)
+            } else {
+                opts.align
+            };
+            if align != 0 {
+                td.align(align)?;
             }
             let offset = td.current_abs_offset()?;
             td.write_all(&payload)?;
@@ -2076,5 +2094,96 @@ mod tests {
         let skipped = resource_warnings(false, &FoundResources::default());
         assert_eq!(skipped.len(), 1);
         assert!(skipped[0].contains("--no-resources"));
+    }
+
+    #[test]
+    fn native_experts_enforce_64_byte_alignment_and_allow_multiples() {
+        let dir =
+            std::env::temp_dir().join(format!("mantle-pack-expert-align-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let nv_base = "model.layers.0.mlp.experts.w2_weight";
+        let mx_base = "model.layers.1.mlp.experts.w2_weight";
+        write_st(
+            &dir.join("model.safetensors"),
+            &[
+                (nv_base, "U8", vec![1, 1, 8], vec![0u8; 8]),
+                (
+                    &format!("{nv_base}_scale"),
+                    "F8_E4M3",
+                    vec![1, 1, 1],
+                    vec![0x38],
+                ),
+                (
+                    &format!("{nv_base}_amax"),
+                    "F32",
+                    vec![1],
+                    1.0f32.to_le_bytes().to_vec(),
+                ),
+                (
+                    &format!("{nv_base}_outer_scale_denominator"),
+                    "F32",
+                    vec![1],
+                    1.0f32.to_le_bytes().to_vec(),
+                ),
+                (mx_base, "F8_E4M3", vec![1, 1, 32], vec![0x38u8; 32]),
+                (
+                    &format!("{mx_base}_scale"),
+                    "U8",
+                    vec![1, 1, 1],
+                    vec![127u8],
+                ),
+            ],
+        );
+
+        let make_opts = |align: u64, out_name: &str| PackOptions {
+            input_dir: dir.clone(),
+            model_path: dir.clone(),
+            output: dir.join(out_name),
+            dedup: false,
+            align,
+            cast: Cast::Keep,
+            include_resources: false,
+            dequant_experts: false,
+            extra_weights: Vec::new(),
+            progress_every: 50,
+            resources: Resources::default(),
+            audio_tokenizer_dir: None,
+            include_integrity: true,
+            source_repo: None,
+            source_rev: None,
+            model_name: None,
+        };
+
+        // Unaligned values (8, 0 / --tensor-align 1, 96) must be rejected.
+        for bad_align in [0u64, 8, 96] {
+            let err = pack(&make_opts(bad_align, &format!("bad-{bad_align}.mcf")))
+                .expect_err("misaligned native expert pack must fail");
+            assert!(
+                err.to_string().contains("64-byte"),
+                "align={bad_align}: {err}"
+            );
+        }
+
+        // 128-byte alignment is a valid multiple of 64: succeeds, sets
+        // FLAG_TENSOR_DATA_ALIGNED64, raises minor to 3, and passes validation.
+        let out_128 = dir.join("ok-128.mcf");
+        pack(&make_opts(128, "ok-128.mcf")).expect("pack with align=128");
+        let mapped = mcf::File::map(&out_128).expect("map");
+        assert_eq!(mapped.header().minor, 3);
+        assert_ne!(mapped.header().flags & FLAG_TENSOR_DATA_ALIGNED64, 0);
+        let idx_sec = mapped
+            .section(SectionType::TENSOR_INDEX)
+            .expect("index section");
+        let idx = mcf::TensorIndex::parse(mapped.section_data(idx_sec).expect("index bytes"))
+            .expect("parse index");
+        mcf::validate_tensor_store(&mapped, &idx).expect("validate_tensor_store passes");
+        for name in [nv_base, mx_base] {
+            let id = idx.find(name).expect("expert tensor");
+            let entry = idx.entry(id).expect("entry");
+            assert_eq!(entry.data_off % 128, 0, "{name} aligned to 128");
+        }
+        fs::remove_dir_all(&dir).ok();
     }
 }

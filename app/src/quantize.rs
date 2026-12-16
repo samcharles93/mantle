@@ -289,6 +289,7 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
             None => None,
         }
     };
+    let provenance_method = method.name.clone();
     let effective_method = if only_mode {
         parse_quant_method("keep")?
     } else {
@@ -319,6 +320,7 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
         input,
         output: out_path,
         method: effective_method,
+        provenance_method,
         recipe,
         assignments,
         require_assignment_match: only_mode,
@@ -1230,6 +1232,7 @@ struct QuantizeOptions {
     input: PathBuf,
     output: PathBuf,
     method: QuantMethod,
+    provenance_method: String,
     recipe: Recipe,
     assignments: Option<QuantAssignments>,
     require_assignment_match: bool,
@@ -1260,7 +1263,8 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
     let index_section = file
         .section(SectionType::TENSOR_INDEX)
         .ok_or_else(|| QuantizeError::invalid("mcf: missing tensor index section"))?;
-    let index_bytes = file.read_section(index_section)?;
+    let index_limit = mcf::section_size_limit(SectionType::TENSOR_INDEX).unwrap_or(256 << 20);
+    let index_bytes = file.read_section_bounded(index_section, index_limit)?;
     if index_bytes.is_empty() {
         return Err(QuantizeError::invalid("mcf: empty tensor index section"));
     }
@@ -1351,7 +1355,8 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
     // position, so a kept tensor keeps its block geometry and clip range.
     let mut prior_quant: HashMap<usize, QuantRecord> = HashMap::new();
     if let Some(section) = file.section(SectionType::QUANT_INFO) {
-        let bytes = file.read_section(section)?;
+        let quant_limit = mcf::section_size_limit(SectionType::QUANT_INFO).unwrap_or(64 << 20);
+        let bytes = file.read_section_bounded(section, quant_limit)?;
         for record in mcf::QuantInfo::parse(&bytes)?.records() {
             let record = record?;
             prior_quant.insert(record.tensor_index as usize, record);
@@ -1383,8 +1388,14 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
             if let Some(upgraded) = recipe_plan.get(name) {
                 method = upgraded.clone();
             }
+            // `keep` copies the payload unchanged, for leave-one-out tests.
+            let should_quantize = is_quantizable_shape(&info.shape)
+                && is_quantizable_dtype(info.dtype)
+                && !method.keep;
             // A coded tensor can only be carried over: coding it again would
-            // round the already-rounded values a second time.
+            // round the already-rounded values a second time. Native NVFP4 and
+            // MXFP8 experts may be re-quantized, or carried over with any
+            // existing QuantInfo record preserved.
             let carried = if info.dtype.requires_aligned64()
                 && !matches!(info.dtype, DType::NVFP4 | DType::MXFP8)
             {
@@ -1400,13 +1411,11 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
                 Some(prior_quant.get(&source_position).copied().ok_or_else(|| {
                     QuantizeError::tensor(name, "quantized without a QuantInfo record")
                 })?)
+            } else if matches!(info.dtype, DType::NVFP4 | DType::MXFP8) && !should_quantize {
+                prior_quant.get(&source_position).copied()
             } else {
                 None
             };
-            // `keep` copies the payload unchanged, for leave-one-out tests.
-            let should_quantize = is_quantizable_shape(&info.shape)
-                && is_quantizable_dtype(info.dtype)
-                && !method.keep;
 
             tensor_data.align(64)?;
             let offset = tensor_data.current_abs_offset()?;
@@ -1575,7 +1584,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
                 .and_then(|p| p.source_revision.clone()),
             tool: Some(format!("mantle {}", env!("CARGO_PKG_VERSION"))),
             operation: Some("quantize".to_string()),
-            quant_method: Some(opts.method.name.clone()),
+            quant_method: Some(opts.provenance_method.clone()),
             chat_template_sha256,
         };
         let aux = encode_integrity_aux_section(&manifest, Some(&provenance), &[])?;
@@ -2772,6 +2781,12 @@ mod tests {
             a_payload_pass1, a_payload_pass2,
             "k4 payload carried verbatim"
         );
+        let (_, prov) = read_integrity_metadata(&map2).expect("integrity metadata");
+        assert_eq!(
+            prov.and_then(|p| p.quant_method).as_deref(),
+            Some("q8"),
+            "--only provenance records the requested method, not keep"
+        );
 
         // Unmatched --only rejects cleanly before creating output.
         let unmatched = dir.join("unmatched.mcf");
@@ -2826,6 +2841,118 @@ mod tests {
             "{bad_recipe}"
         );
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn keep_preserves_existing_quant_records_on_native_experts() {
+        let dir = std::env::temp_dir().join(format!("mantle-q-native-qrec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let src = dir.join("src.mcf");
+        let dst = dir.join("dst.mcf");
+
+        let shape = [1u64, 2, 32];
+        let nv_payload = mcf::encode_native_experts(
+            mcf::ExpertFormat::NvFp4,
+            &shape,
+            &[0x31u8; 32],
+            &[0x38u8; 4],
+            Some(&[1.0f32]),
+        )
+        .expect("encode nvfp4");
+        let mx_payload = mcf::encode_native_experts(
+            mcf::ExpertFormat::MxFp8,
+            &shape,
+            &[0x40u8; 64],
+            &[127u8; 2],
+            None,
+        )
+        .expect("encode mxfp8");
+
+        let mut writer =
+            mcf::Writer::new(std::fs::File::create(&src).expect("create src")).expect("writer");
+        writer.add_flags(FLAG_TENSOR_DATA_ALIGNED64).expect("flags");
+        writer.require_minor(3).expect("minor");
+        let mut data = writer
+            .begin_section(SectionType::TENSOR_DATA, 1)
+            .expect("begin");
+        data.align(64).expect("align");
+        let nv_off = data.current_abs_offset().expect("off");
+        data.write_all(&nv_payload).expect("write nv");
+        data.align(64).expect("align");
+        let mx_off = data.current_abs_offset().expect("off");
+        data.write_all(&mx_payload).expect("write mx");
+        data.end().expect("end");
+
+        let records = vec![
+            TensorIndexRecord {
+                name: "layers.0.mlp.experts.gate_up_proj".to_string(),
+                dtype: DType::NVFP4,
+                shape: shape.to_vec(),
+                data_off: nv_off,
+                data_size: nv_payload.len() as u64,
+            },
+            TensorIndexRecord {
+                name: "layers.1.mlp.experts.down_proj".to_string(),
+                dtype: DType::MXFP8,
+                shape: shape.to_vec(),
+                data_off: mx_off,
+                data_size: mx_payload.len() as u64,
+            },
+        ];
+        writer
+            .write_section(
+                SectionType::TENSOR_INDEX,
+                TENSOR_INDEX_VERSION,
+                &encode_tensor_index_section(&records).expect("encode idx"),
+            )
+            .expect("write idx");
+        let want_qrecs = vec![
+            QuantRecord {
+                tensor_index: 0,
+                method: DType::NVFP4.0 as u8,
+                domain: QuantDomain::Weights as u8,
+                block_size: 16,
+                super_size: 0,
+                min_clip: -6.0,
+                max_clip: 6.0,
+            },
+            QuantRecord {
+                tensor_index: 1,
+                method: DType::MXFP8.0 as u8,
+                domain: QuantDomain::Weights as u8,
+                block_size: 32,
+                super_size: 0,
+                min_clip: -4.0,
+                max_clip: 4.0,
+            },
+        ];
+        writer
+            .write_section(
+                SectionType::QUANT_INFO,
+                QUANT_INFO_VERSION,
+                &encode_quant_info_section(&want_qrecs).expect("encode quant"),
+            )
+            .expect("write quant");
+        writer.finalise().expect("finalise");
+
+        quantize_with(&src, &dst, "keep", None).expect("keep pass");
+        let out = File::map(&dst).expect("map dst");
+        let idx = TensorIndex::parse(
+            out.section_data(out.section(SectionType::TENSOR_INDEX).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        validate_tensor_store(&out, &idx).expect("validate_tensor_store");
+        let qi = mcf::QuantInfo::parse(
+            out.section_data(out.section(SectionType::QUANT_INFO).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(qi.count(), 2);
+        assert_eq!(qi.record(0).unwrap(), want_qrecs[0]);
+        assert_eq!(qi.record(1).unwrap(), want_qrecs[1]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
