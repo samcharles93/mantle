@@ -367,10 +367,28 @@ fn run_tool_round(
     if calls.is_empty() {
         return Some(Vec::new());
     }
-    let workers = concurrency.clamp(1, calls.len());
+    // Identical read-only calls in one round cannot observe different state,
+    // so run the first and reuse its result for the repeats.
+    let mut canonical = vec![0usize; calls.len()];
+    let mut unique: Vec<usize> = Vec::with_capacity(calls.len());
+    for (index, call) in calls.iter().enumerate() {
+        match calls[..index].iter().position(|other| {
+            other.function.name == call.function.name
+                && other.function.arguments == call.function.arguments
+        }) {
+            Some(first) => canonical[index] = canonical[first],
+            None => {
+                canonical[index] = unique.len();
+                unique.push(index);
+            }
+        }
+    }
+
+    let workers = concurrency.clamp(1, unique.len());
     let next = AtomicUsize::new(0);
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
+        let unique = &unique;
         for _ in 0..workers {
             let sender = sender.clone();
             let next = &next;
@@ -380,12 +398,12 @@ fn run_tool_round(
                     if cancel.load(Ordering::SeqCst) {
                         break;
                     }
-                    let index = next.fetch_add(1, Ordering::SeqCst);
-                    if index >= calls.len() {
+                    let slot = next.fetch_add(1, Ordering::SeqCst);
+                    if slot >= unique.len() {
                         break;
                     }
-                    let result = execute(&calls[index]);
-                    if sender.send((index, result)).is_err() {
+                    let result = execute(&calls[unique[slot]]);
+                    if sender.send((slot, result)).is_err() {
                         break;
                     }
                 }
@@ -393,14 +411,23 @@ fn run_tool_round(
         }
     });
     drop(sender);
-    let mut results: Vec<Option<ToolResult>> = vec![None; calls.len()];
-    for (index, result) in receiver {
-        results[index] = Some(result);
+    let mut results: Vec<Option<ToolResult>> = vec![None; unique.len()];
+    for (slot, result) in receiver {
+        results[slot] = Some(result);
     }
     if cancel.load(Ordering::SeqCst) || results.iter().any(Option::is_none) {
         return None;
     }
-    results.into_iter().collect()
+    let results: Vec<ToolResult> = results
+        .into_iter()
+        .map(|r| r.expect("checked above"))
+        .collect();
+    Some(
+        canonical
+            .into_iter()
+            .map(|slot| results[slot].clone())
+            .collect(),
+    )
 }
 
 /// Returns the next monotonic `call_<N>` number not yet used in `messages`.
@@ -851,6 +878,24 @@ pub(crate) mod tests {
             started.elapsed() < Duration::from_millis(380),
             "6 x 70ms over 2 workers should overlap (serial 420ms)"
         );
+    }
+
+    #[test]
+    fn tool_round_executes_identical_calls_once_and_reuses_the_result() {
+        let calls: Vec<ToolCall> = ["a", "a", "b"]
+            .into_iter()
+            .map(|name| make_call("call_x", name))
+            .collect();
+        let cancel = AtomicBool::new(false);
+        let ran = AtomicUsize::new(0);
+        let results = run_tool_round(&calls, &cancel, 4, |call| {
+            ran.fetch_add(1, Ordering::SeqCst);
+            ToolResult::ok(format!("out-{}", call.function.name), "ok")
+        })
+        .expect("round completes");
+        assert_eq!(ran.load(Ordering::SeqCst), 2, "duplicate ran twice");
+        let outputs: Vec<&str> = results.iter().map(|r| r.output.as_str()).collect();
+        assert_eq!(outputs, ["out-a", "out-a", "out-b"]);
     }
 
     #[test]
