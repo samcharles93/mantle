@@ -1133,6 +1133,22 @@ fn outside_error(workdir: &Path, requested: &str) -> ToolResult {
     ))
 }
 
+fn escapes_existing(workdir: &Path, candidate: &Path) -> bool {
+    let mut ancestor = candidate;
+    loop {
+        if let Ok(canonical) = fs::canonicalize(ancestor) {
+            return !canonical.starts_with(workdir);
+        }
+        let Some(parent) = ancestor.parent() else {
+            return false;
+        };
+        if parent == ancestor {
+            return false;
+        }
+        ancestor = parent;
+    }
+}
+
 fn confine_existing(
     workdir: &Path,
     candidate: &Path,
@@ -1141,10 +1157,15 @@ fn confine_existing(
     match fs::canonicalize(candidate) {
         Ok(canonical) if canonical.starts_with(workdir) => Ok(canonical),
         Ok(_) => Err(outside_error(workdir, requested)),
-        Err(err) => Err(ToolResult::err(format!(
-            "{}: {err}",
-            display_rel(workdir, candidate)
-        ))),
+        Err(err) => {
+            if escapes_existing(workdir, candidate) {
+                return Err(outside_error(workdir, requested));
+            }
+            Err(ToolResult::err(format!(
+                "{}: {err}",
+                display_rel(workdir, candidate)
+            )))
+        }
     }
 }
 

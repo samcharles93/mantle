@@ -221,8 +221,16 @@ fn validate_args(args: &ServeArgs) -> Result<(), String> {
     if args.queue_limit == 0 {
         return Err("--queue-limit must be at least 1".to_string());
     }
-    if args.lookup_index.is_some() && args.lookup == 0 {
-        return Err("--lookup-index requires --lookup".to_string());
+    if let Some(dir) = &args.lookup_index {
+        if args.lookup == 0 {
+            return Err("--lookup-index requires --lookup".to_string());
+        }
+        if !dir.is_dir() {
+            return Err(format!(
+                "--lookup-index {} is not an existing directory",
+                dir.display()
+            ));
+        }
     }
     Ok(())
 }
@@ -1550,6 +1558,7 @@ mod tests {
         use clap::Parser;
         // Pass explicit CLI flags for every env-backed option so ambient
         // `MANTLE_*` variables cannot affect the parsed values.
+        let workspace = std::env::temp_dir().to_string_lossy().into_owned();
         let parsed = crate::Cli::try_parse_from([
             "mantle",
             "serve",
@@ -1578,7 +1587,7 @@ mod tests {
             "--lookup",
             "4",
             "--lookup-index",
-            "/tmp/workspace",
+            workspace.as_str(),
             "--max-responses",
             "128",
             "--queue-limit",
@@ -1604,10 +1613,7 @@ mod tests {
         assert_eq!(args.decide_context, 1024);
         assert_eq!(args.idle_unload, 300);
         assert_eq!(args.lookup, 4);
-        assert_eq!(
-            args.lookup_index.as_deref(),
-            Some(Path::new("/tmp/workspace"))
-        );
+        assert_eq!(args.lookup_index.as_deref(), Some(Path::new(&workspace)));
         validate_args(&args).expect("lookup index with lookup is valid");
         assert_eq!(args.max_responses, 128);
         assert_eq!(args.queue_limit, 8);
@@ -1622,6 +1628,21 @@ mod tests {
         };
         let err = validate_args(&args).expect_err("index requires lookup");
         assert!(err.contains("--lookup"), "{err}");
+
+        let parsed = crate::Cli::try_parse_from([
+            "mantle",
+            "serve",
+            "--lookup",
+            "4",
+            "--lookup-index",
+            "/definitely/missing/mantle-lookup-index",
+        ])
+        .expect("parse serve args");
+        let Some(crate::Commands::Serve(args)) = parsed.command else {
+            panic!("expected serve command");
+        };
+        let err = validate_args(&args).expect_err("missing directory");
+        assert!(err.contains("not an existing directory"), "{err}");
     }
 
     #[test]

@@ -17,7 +17,7 @@ pub fn schema_for(tool: ToolName) -> Value {
                     "path",
                     prop(
                         "string",
-                        "Path to the file to read (relative to the working directory or absolute).",
+                        "Path to the file to read (relative to the working directory or absolute inside it; paths outside the working directory are rejected).",
                     ),
                 ),
                 (
@@ -148,7 +148,7 @@ pub fn system_guidance(set: &ToolSet, workdir: &Path) -> String {
         return String::new();
     }
     format!(
-        "You have read-only workspace tools ({}) rooted at {}.\n\
+        "You have read-only workspace tools ({}) rooted at {}. Paths outside that root are rejected.\n\
          Use these tools to inspect files and search the workspace before answering questions about it. \
          Do not guess file contents or paths you have not checked.",
         set.summary(),

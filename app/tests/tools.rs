@@ -976,7 +976,15 @@ fn tools_reject_paths_outside_workdir() {
     assert!(missing.output.contains("nope.txt"), "{}", missing.output);
 
     let missing_escape = exec::read(&root, Some(&path_arg("../nope-outside.txt")));
-    assert!(missing_escape.is_error, "{}", missing_escape.output);
+    assert_outside_workdir(missing_escape, &canonical_root, "read missing escape");
+
+    let missing_abs_outside = outside_dir.join("nope.txt").to_string_lossy().into_owned();
+    let res = exec::read(&root, Some(&path_arg(&missing_abs_outside)));
+    assert_outside_workdir(
+        res,
+        &canonical_root,
+        &format!("read missing {missing_abs_outside}"),
+    );
 
     let _ = fs::remove_dir_all(&base);
 }
@@ -1027,6 +1035,12 @@ fn tools_allow_paths_inside_workdir() {
     assert!(!at_abs.is_error, "{}", at_abs.output);
     assert_eq!(at_abs.output, relative.output);
 
+    let root_name = root.file_name().expect("root name").to_string_lossy();
+    let roundtrip = format!("../{root_name}/src/main.rs");
+    let escaped_and_back = exec::read(&root, Some(&path_arg(&roundtrip)));
+    assert!(!escaped_and_back.is_error, "{}", escaped_and_back.output);
+    assert_eq!(escaped_and_back.output, relative.output);
+
     let ls_rel = exec::ls(&root, Some(&path_arg("src")));
     let ls_abs = exec::ls(&root, Some(&path_arg(&abs_src.to_string_lossy())));
     assert!(!ls_rel.is_error, "{}", ls_rel.output);
@@ -1069,6 +1083,30 @@ fn tools_allow_paths_inside_workdir() {
         grep_abs.output
     );
 
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn tools_accept_relative_paths_under_a_symlinked_workdir() {
+    use std::os::unix::fs::symlink;
+
+    let base = temp_tool_root("workdir-link");
+    let root = base.join("root");
+    let link = base.join("root-link");
+    symlink(&root, &link).expect("workdir symlink");
+    let canonical_root = fs::canonicalize(&root).expect("canonical root");
+
+    let inside = exec::read(&link, Some(&path_arg("src/main.rs")));
+    assert!(!inside.is_error, "{}", inside.output);
+    assert!(
+        inside.output.contains("println!(\"hello world\")"),
+        "{}",
+        inside.output
+    );
+
+    let escape = exec::read(&link, Some(&path_arg("../outside/secret.txt")));
+    assert_outside_workdir(escape, &canonical_root, "escape through symlinked workdir");
     let _ = fs::remove_dir_all(&base);
 }
 
