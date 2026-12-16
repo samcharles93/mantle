@@ -53,7 +53,7 @@ you can type your next message while it streams, and Enter sends it when the
 reply ends. `/exit`, Ctrl-D or Ctrl-C twice leaves. Conversations save
 themselves under `~/.local/state/mantle/chats/` in the `--messages-json` format.
 
-Pass `--agent` (or `--tools read,grep,find,ls`) to give the model read-only workspace tools and run a tool-calling loop in either one-shot or interactive mode. Tools run automatically by default; pass `--confirm` to prompt before each call, `--workdir` to set the root directory, or `--max-tool-turns` to cap rounds.
+Pass `--agent` (or `--tools read,grep,find,ls`) to give the model read-only workspace tools and run a tool-calling loop in either one-shot or interactive mode. Tools run automatically by default; pass `--confirm` to prompt before each call, `--workdir` to set the root directory, or `--max-tool-turns` to cap rounds. Pass `--lookup <n>` to draft tokens from earlier in the context, and `--lookup-index <dir>` with it to also draft from the tokenized text files in a workspace directory.
 
 For scripts: the answer is the only thing on stdout. `-q` drops thinking, stats
 and notices; `--stats json` prints one JSON line on stderr; `--seed` repeats a
