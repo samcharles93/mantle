@@ -133,6 +133,151 @@ impl SequenceState {
     }
 }
 
+/// Shortest shared token prefix worth copying KV rows for.
+const PREFIX_CACHE_MIN_TOKENS: usize = 8;
+
+/// One cached KV prefix plus the tokens it covers.
+struct PrefixEntry {
+    tokens: Vec<i32>,
+    caches: Vec<AttnCache>,
+}
+
+/// Caches the KV state of a recent prompt prefix so concurrent batch
+/// sequences that share a system prompt and tool schema copy rows instead of
+/// prefilling them again.
+///
+/// Only attention-only models without sliding windows are cached: a recurrent
+/// layer's state cannot be cut at an arbitrary prefix, and a wrapped ring cache
+/// no longer holds the rows an earlier prefix wrote. Everything else falls back
+/// to a full prefill.
+///
+/// shortcut: CPU batch path only; add device-side copies and recurrent or ring
+/// snapshots when CUDA batching and hybrid models need shared prefixes.
+pub struct PrefixCache {
+    max_tokens: usize,
+    entry: Option<PrefixEntry>,
+}
+
+impl PrefixCache {
+    /// A cache holding at most `max_tokens` prefix positions. Zero disables it.
+    pub fn new(max_tokens: usize) -> Self {
+        Self {
+            max_tokens,
+            entry: None,
+        }
+    }
+
+    /// True when this model's attention caches can be cut to a prefix.
+    fn shareable(model: &DenseModel) -> bool {
+        !CpuCheckpoint::zeroed_for(&model.instance).has_recurrent_state()
+            && model.instance.layers.iter().all(|l| l.attn_window == 0)
+    }
+
+    /// Number of tokens in the cached prefix, for status reporting and tests.
+    pub fn cached_tokens(&self) -> usize {
+        self.entry.as_ref().map_or(0, |entry| entry.tokens.len())
+    }
+
+    /// A fresh sequence seeded with the longest shared prefix of `ids`, and
+    /// the number of tokens that prefix covers. Returns `None` when the model
+    /// cannot share state or the shared prefix is too short to be worth a copy.
+    pub fn seed(&self, model: &DenseModel, ids: &[i32]) -> Option<(SequenceState, usize)> {
+        if self.max_tokens == 0 || !Self::shareable(model) {
+            return None;
+        }
+        let entry = self.entry.as_ref()?;
+        let common = entry
+            .tokens
+            .iter()
+            .zip(ids)
+            .take_while(|(a, b)| a == b)
+            .count();
+        // At least one prompt token must still run, because its logits are the
+        // first sample.
+        let len = common.min(ids.len().saturating_sub(1));
+        if len < PREFIX_CACHE_MIN_TOKENS {
+            return None;
+        }
+        let mut seq = SequenceState::new(model);
+        let positions: Vec<usize> = (0..len).collect();
+        for (dst, src) in seq.caches.iter_mut().zip(entry.caches.iter()) {
+            if src.cache_len() == 0 {
+                continue;
+            }
+            src.gather(&positions, dst).ok()?;
+        }
+        seq.pos = len;
+        seq.recurrent.pos = len;
+        Some((seq, len))
+    }
+
+    fn wants_capture(&self, reused: usize, want: usize) -> bool {
+        match &self.entry {
+            None => true,
+            Some(entry) => reused < PREFIX_CACHE_MIN_TOKENS || want > entry.tokens.len(),
+        }
+    }
+
+    fn build_entry(&self, caches: &[&AttnCache], ids: &[i32], want: usize) -> Option<PrefixEntry> {
+        let positions: Vec<usize> = (0..want).collect();
+        let mut out = Vec::with_capacity(caches.len());
+        for src in caches {
+            let mut dst = AttnCache::new(
+                src.dtype(),
+                src.kv_stride(),
+                src.cache_len().min(self.max_tokens),
+            );
+            if src.cache_len() > 0 && src.gather(&positions, &mut dst).is_err() {
+                return None;
+            }
+            out.push(dst);
+        }
+        Some(PrefixEntry {
+            tokens: ids[..want].to_vec(),
+            caches: out,
+        })
+    }
+
+    /// Capture this prompt's prefix from a batch sequence, after it has been
+    /// prefilled into `seq`. Keeps the first entry until a request misses the
+    /// cache or brings a longer prefix, so a warm swarm does not pay a copy per
+    /// request.
+    pub fn observe(&mut self, model: &DenseModel, seq: &SequenceState, ids: &[i32], reused: usize) {
+        if self.max_tokens == 0 || !Self::shareable(model) {
+            return;
+        }
+        let want = ids.len().min(self.max_tokens);
+        if want < PREFIX_CACHE_MIN_TOKENS || !self.wants_capture(reused, want) {
+            return;
+        }
+        let caches: Vec<&AttnCache> = seq.caches.iter().collect();
+        if let Some(entry) = self.build_entry(&caches, ids, want) {
+            self.entry = Some(entry);
+        }
+    }
+
+    /// Capture this prompt's prefix from the live model after a solo prefill,
+    /// so a request that joined mid-generation reuses the same prefix.
+    pub fn observe_live(&mut self, model: &DenseModel, ids: &[i32], reused: usize) {
+        if self.max_tokens == 0 || !Self::shareable(model) {
+            return;
+        }
+        let want = ids.len().min(self.max_tokens);
+        if want < PREFIX_CACHE_MIN_TOKENS || !self.wants_capture(reused, want) {
+            return;
+        }
+        let caches: Vec<&AttnCache> = model
+            .instance
+            .layers
+            .iter()
+            .map(|layer| &layer.attn_cache)
+            .collect();
+        if let Some(entry) = self.build_entry(&caches, ids, want) {
+            self.entry = Some(entry);
+        }
+    }
+}
+
 /// Drives `B` concurrent sequences through one shared dense model instance.
 pub struct ContinuousBatcher {
     model: DenseModel,

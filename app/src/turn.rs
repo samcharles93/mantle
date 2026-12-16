@@ -388,6 +388,7 @@ pub(crate) struct ServeLoadOpts {
     pub verify: String,
     pub verify_key: Option<String>,
     pub lookup: usize,
+    pub prefix_cache_tokens: usize,
 }
 
 /// Shared model-loading parameters used by both `run` and `serve`.

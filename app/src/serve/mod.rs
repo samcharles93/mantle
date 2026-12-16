@@ -100,6 +100,11 @@ pub(crate) struct ServeArgs {
     #[arg(long = "lookup", default_value_t = 0)]
     pub lookup: usize,
 
+    /// Shared prefix KV cache for concurrent CPU batch requests, in tokens;
+    /// 0 disables. Lets requests sharing a system prompt skip its prefill
+    #[arg(long = "prefix-cache-tokens", default_value_t = 1024)]
+    pub prefix_cache_tokens: usize,
+
     /// Max stored responses in memory
     #[arg(long = "max-responses", default_value_t = 256)]
     pub max_responses: usize,
@@ -263,6 +268,7 @@ pub(crate) fn run(
         verify: args.verify.clone(),
         verify_key: args.verify_key.clone(),
         lookup: args.lookup,
+        prefix_cache_tokens: args.prefix_cache_tokens,
     };
     let decide_opts = decide_model.as_ref().map(|_| ServeLoadOpts {
         backend: args.decide_backend,
@@ -272,6 +278,7 @@ pub(crate) fn run(
         verify_key: args.verify_key,
         // Decide replies are a few tokens; a draft has nothing to copy.
         lookup: 0,
+        prefix_cache_tokens: 0,
     });
     let idle_unload = (args.idle_unload > 0).then(|| Duration::from_secs(args.idle_unload));
 
@@ -384,6 +391,7 @@ mod tests {
                 verify: "off".to_string(),
                 verify_key: None,
                 lookup: 0,
+                prefix_cache_tokens: 0,
             };
             let slots = Arc::new(
                 SlotPool::start(

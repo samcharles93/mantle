@@ -26,7 +26,7 @@ use mantle_app::template::{Message, ToolCall, Value};
 use mantle_app::tools::parse::{ToolStreamFilter, parse_tool_calls};
 use mantle_decoding::reasoning::{DeltaKind, Splitter, ThinkTags};
 use mantle_decoding::sampler::Sampler;
-use mantle_engine::batch_decode::{ContinuousBatcher, SequenceState};
+use mantle_engine::batch_decode::{ContinuousBatcher, PrefixCache, SequenceState};
 use mantle_engine::generate::TokenStream;
 use mantle_engine::multimodal::MediaInput;
 use serde::Serialize;
@@ -287,6 +287,7 @@ impl SlotLoader for ProductionLoader {
         Ok(Box::new(LoadedSession {
             model_id: model_id.to_string(),
             loaded,
+            prefix_cache: PrefixCache::new(opts.prefix_cache_tokens),
         }))
     }
 }
@@ -294,6 +295,8 @@ impl SlotLoader for ProductionLoader {
 struct LoadedSession {
     model_id: String,
     loaded: Loaded,
+    /// Shared prefix KV for concurrent CPU batch sequences.
+    prefix_cache: PrefixCache,
 }
 
 fn render_job(loaded: &Loaded, job: &GenerateJob) -> Result<crate::RenderedPrompt, ApiError> {
@@ -635,6 +638,7 @@ impl SlotSession for LoadedSession {
         }
 
         let admit_one = |loaded: &mut Loaded,
+                         prefix_cache: &mut PrefixCache,
                          req: BatchGenerateRequest,
                          isolated: bool|
          -> Result<ActiveSeq, (tokio_mpsc::Sender<StreamEvent>, ApiError)> {
@@ -673,7 +677,12 @@ impl SlotSession for LoadedSession {
             let prompt_start = Instant::now();
             let (seq, mut logits, prefilled) = if !isolated {
                 match loaded.turns.prefill_logits(&ids) {
-                    Ok((logits, n)) => (BatchSeq::Session, logits, n),
+                    Ok((logits, n)) => {
+                        if let Some(BatchDriver::Cpu(dense)) = loaded.turns.batch_driver_mut() {
+                            prefix_cache.observe_live(dense, &ids, prompt_len - n);
+                        }
+                        (BatchSeq::Session, logits, n)
+                    }
                     Err(err) => {
                         loaded.turns.reset();
                         return Err((req.tx, ApiError::from_engine_error(err)));
@@ -682,9 +691,15 @@ impl SlotSession for LoadedSession {
             } else {
                 match loaded.turns.batch_driver_mut() {
                     Some(BatchDriver::Cpu(dense)) => {
-                        let mut seq = SequenceState::new(dense);
-                        match ContinuousBatcher::prefill_on(dense, &mut seq, &ids) {
-                            Ok(l) => (BatchSeq::Cpu(Box::new(seq)), l, prompt_len),
+                        let (mut seq, reused) = match prefix_cache.seed(dense, &ids) {
+                            Some((seq, reused)) => (seq, reused),
+                            None => (SequenceState::new(dense), 0),
+                        };
+                        match ContinuousBatcher::prefill_on(dense, &mut seq, &ids[reused..]) {
+                            Ok(l) => {
+                                prefix_cache.observe(dense, &seq, &ids, reused);
+                                (BatchSeq::Cpu(Box::new(seq)), l, prompt_len - reused)
+                            }
                             Err(err) => {
                                 return Err((req.tx, ApiError::from_engine_error(err.to_string())));
                             }
@@ -749,7 +764,7 @@ impl SlotSession for LoadedSession {
             if req.cancel.load(Ordering::Relaxed) {
                 continue;
             }
-            match admit_one(&mut self.loaded, req, isolated) {
+            match admit_one(&mut self.loaded, &mut self.prefix_cache, req, isolated) {
                 Ok(s) => active.push(s),
                 Err((tx, err)) => {
                     let _ = tx.blocking_send(StreamEvent::Error(err));
@@ -796,7 +811,7 @@ impl SlotSession for LoadedSession {
                         }
                     }
                 }
-                match admit_one(&mut self.loaded, req, isolated) {
+                match admit_one(&mut self.loaded, &mut self.prefix_cache, req, isolated) {
                     Ok(s) => active.push(s),
                     Err((tx, err)) => {
                         let _ = tx.try_send(StreamEvent::Error(err));
@@ -1874,6 +1889,7 @@ pub(crate) mod tests {
             verify: "off".to_string(),
             verify_key: None,
             lookup: 0,
+            prefix_cache_tokens: 1024,
         }
     }
 
@@ -2212,7 +2228,7 @@ pub(crate) mod tests {
             &self,
             model_id: &str,
             path: &Path,
-            _opts: &ServeLoadOpts,
+            opts: &ServeLoadOpts,
         ) -> Result<Box<dyn SlotSession>, ApiError> {
             let instance = mantle_engine::loader::load_model(
                 path,
@@ -2261,6 +2277,7 @@ pub(crate) mod tests {
             Ok(Box::new(LoadedSession {
                 model_id: model_id.to_string(),
                 loaded,
+                prefix_cache: PrefixCache::new(opts.prefix_cache_tokens),
             }))
         }
     }
@@ -2444,5 +2461,107 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(slow_text, worker.join().unwrap().text);
+    }
+
+    fn run_batch_jobs(opts: ServeLoadOpts, jobs: Vec<GenerateJob>) -> Vec<GenerateOutcome> {
+        let mut session = TinyFixtureLoader
+            .load("tiny", &tiny_path(), &opts)
+            .expect("load tiny");
+        let capacity = session.batch_capacity();
+        assert!(capacity >= jobs.len());
+        let mut reqs = Vec::new();
+        let mut rxs = Vec::new();
+        for job in jobs {
+            let (tx, rx) = tokio_mpsc::channel(1024);
+            reqs.push(BatchGenerateRequest {
+                job,
+                cancel: Arc::new(AtomicBool::new(false)),
+                tx,
+            });
+            rxs.push(rx);
+        }
+        session.execute_generate_batch(reqs, capacity, &mut |_| None);
+        rxs.into_iter()
+            .map(|mut rx| {
+                let mut done = None;
+                while let Ok(event) = rx.try_recv() {
+                    match event {
+                        StreamEvent::Done(out) => done = Some(out),
+                        StreamEvent::Error(err) => panic!("stream error: {err:?}"),
+                        _ => {}
+                    }
+                }
+                done.expect("batch finished without Done")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn concurrent_requests_reuse_the_shared_prefix() {
+        let shared = "a".repeat(20);
+        let mut jobs = vec![make_job(&shared), make_job(&format!("{shared}b"))];
+
+        let mut off_opts = stub_opts();
+        off_opts.prefix_cache_tokens = 0;
+        let cold = run_batch_jobs(off_opts, jobs.clone());
+
+        let mut on_opts = stub_opts();
+        on_opts.prefix_cache_tokens = 1024;
+        let warm = run_batch_jobs(on_opts, std::mem::take(&mut jobs));
+
+        assert_eq!(cold[0].cached_tokens, 0);
+        assert_eq!(cold[1].cached_tokens, 0);
+        assert!(
+            warm[1].cached_tokens >= 16,
+            "second request should reuse the shared prefix, cached {}",
+            warm[1].cached_tokens
+        );
+        for i in 0..2 {
+            assert_eq!(warm[i].text, cold[i].text, "job {i} text differs");
+            assert_eq!(warm[i].output_tokens, cold[i].output_tokens);
+        }
+    }
+
+    #[test]
+    fn a_joining_request_reuses_the_solo_requests_prefix() {
+        let shared = "a".repeat(20);
+        let (slow_tx, mut slow_rx) = tokio_mpsc::channel(1024);
+        let (fast_tx, mut fast_rx) = tokio_mpsc::channel(1024);
+        let slow = BatchGenerateRequest {
+            job: make_job(&shared),
+            cancel: Arc::new(AtomicBool::new(false)),
+            tx: slow_tx,
+        };
+        let fast = BatchGenerateRequest {
+            job: make_job(&format!("{shared}b")),
+            cancel: Arc::new(AtomicBool::new(false)),
+            tx: fast_tx,
+        };
+        let mut session = TinyFixtureLoader
+            .load("tiny", &tiny_path(), &stub_opts())
+            .expect("load tiny");
+        let capacity = session.batch_capacity();
+        assert_eq!(capacity, 2);
+        let mut next = Some(fast);
+        session.execute_generate_batch(vec![slow], capacity, &mut |_| next.take());
+        let done = |rx: &mut tokio_mpsc::Receiver<StreamEvent>| {
+            let mut out = None;
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    StreamEvent::Done(o) => out = Some(o),
+                    StreamEvent::Error(err) => panic!("stream error: {err:?}"),
+                    _ => {}
+                }
+            }
+            out.expect("missing Done")
+        };
+        let slow_out = done(&mut slow_rx);
+        let fast_out = done(&mut fast_rx);
+        assert!(slow_out.output_tokens > 0);
+        assert!(
+            fast_out.cached_tokens >= 16,
+            "joiner should reuse the solo prompt prefix, cached {}",
+            fast_out.cached_tokens
+        );
     }
 }
