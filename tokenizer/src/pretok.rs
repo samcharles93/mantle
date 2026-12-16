@@ -256,15 +256,16 @@ fn build_bounded(
             Ok(None)
         }
         "Punctuation" => {
-            // HF `Punctuation`: runs of Unicode punctuation (`P*`) and symbols
-            // (`S*`) become pieces, everything between them stays a piece.
-            // `behavior: Contiguous` groups adjacent punctuation; anything else
-            // splits one character at a time.
+            // HF `Punctuation`: runs of Unicode punctuation (`\p{P}`) plus the
+            // ASCII punctuation characters that Unicode classifies as symbols
+            // (`$+<=>^`|~`), matching `char::is_ascii_punctuation || is_punctuation`.
+            // Non-ASCII symbols (emojis, degree sign, math operators) stay
+            // outside this class.
             let contiguous = spec.behavior.eq_ignore_ascii_case("contiguous");
             let pattern = if contiguous {
-                r"[\p{P}\p{S}]+"
+                r"[\p{P}$+<=>^`|~]+"
             } else {
-                r"[\p{P}\p{S}]"
+                r"[\p{P}$+<=>^`|~]"
             };
             let regex = Regex::new(pattern).map_err(|err| Error::Regex {
                 pattern: pattern.to_string(),
@@ -430,5 +431,26 @@ mod tests {
             .map(|p| String::from_utf8(p).expect("UTF-8"))
             .collect();
         assert_eq!(parts, vec!["abc"]);
+    }
+
+    #[test]
+    fn punctuation_splits_ascii_punct_but_keeps_non_ascii_symbols() {
+        let spec: PreTokenizerSpec =
+            serde_json::from_str(r#"{"type":"Punctuation","behavior":"Contiguous"}"#)
+                .expect("spec");
+        let pretok = build(&spec).expect("build").expect("pretokenizer");
+        let split_str = |s: &str| -> Vec<String> {
+            pretok
+                .split(s.as_bytes())
+                .into_iter()
+                .map(|p| String::from_utf8(p).expect("UTF-8"))
+                .collect()
+        };
+        // ASCII symbols (`+`, `=`) are punctuation in HF's `Punctuation`.
+        assert_eq!(split_str("a+b=c"), vec!["a", "+", "b", "=", "c"]);
+        // Non-ASCII symbols (`°`, `×`, emojis) stay attached to surrounding text.
+        assert_eq!(split_str("20°C"), vec!["20°C"]);
+        assert_eq!(split_str("3 × 4"), vec!["3 × 4"]);
+        assert_eq!(split_str("👋🏽 hello"), vec!["👋🏽 hello"]);
     }
 }

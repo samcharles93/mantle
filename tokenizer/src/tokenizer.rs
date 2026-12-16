@@ -1,6 +1,6 @@
 //! Loader, encoder and decoder (`LoadHFTokenizerBytes`, `Encode`, `Decode`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use regex::Regex;
 use serde::Deserialize;
@@ -33,7 +33,9 @@ pub struct Tokenizer {
     eos_id: Option<u32>,
     unk_id: Option<u32>,
     ignore_merges: bool,
-    special_trie: SpecialTrie,
+    unnormalized_added: SpecialTrie,
+    normalized_added: SpecialTrie,
+    added_ids: HashSet<u32>,
 }
 
 impl Tokenizer {
@@ -91,8 +93,8 @@ impl Tokenizer {
             .filter(|token| !token.is_empty())
             .and_then(|token| encoder.get(token).copied());
 
-        let specials = build_specials(&decoder, &tj.added_tokens, &cfg);
-        let special_trie = SpecialTrie::new(&specials);
+        let (unnormalized_added, normalized_added, added_ids) =
+            build_added_tries(&encoder, &tj.added_tokens, &cfg, normalizer.as_ref())?;
 
         Ok(Self {
             encoder,
@@ -111,7 +113,9 @@ impl Tokenizer {
             eos_id,
             unk_id,
             ignore_merges: tj.model.ignore_merges,
-            special_trie,
+            unnormalized_added,
+            normalized_added,
+            added_ids,
         })
     }
 
@@ -144,12 +148,8 @@ impl Tokenizer {
     /// `Encode` over arbitrary bytes without automatically adding BOS/EOS.
     pub fn encode_bytes_raw(&self, text: &[u8]) -> Result<Vec<u32>, Error> {
         let mut ids = Vec::new();
-        for part in special::split_specials(text, &self.special_trie) {
-            if part.is_special {
-                let token = std::str::from_utf8(part.text).unwrap_or("\u{FFFD}");
-                let Some(&id) = self.encoder.get(token) else {
-                    return Err(Error::UnknownSpecialToken(token.to_string()));
-                };
+        for part in special::split_specials(text, &self.unnormalized_added) {
+            if let Some(id) = part.token_id {
                 ids.push(id);
                 continue;
             }
@@ -159,56 +159,65 @@ impl Tokenizer {
                 None => part.text.to_vec(),
             };
 
-            let pieces = match &self.pre_tokenizer {
-                Some(pretok) => pretok.split(&normalized),
-                None => match &self.pattern {
-                    Some(pattern) => {
-                        let mut pieces = Vec::new();
-                        for (start, end) in regex_compat::find_spans(pattern, &normalized) {
-                            if let Some(piece) = normalized.get(start..end) {
-                                pieces.push(piece.to_vec());
-                            }
-                        }
-                        pieces
-                    }
-                    None => vec![normalized.clone()],
-                },
-            };
-
-            for piece in pieces {
-                if piece.is_empty() {
+            for sub in special::split_specials(&normalized, &self.normalized_added) {
+                if let Some(id) = sub.token_id {
+                    ids.push(id);
                     continue;
                 }
-                let bpe_input = if self.byte_fallback {
-                    // `splitRunes` ranges over the raw string: invalid bytes
-                    // become U+FFFD before vocabulary lookup.
-                    lossy_string(&piece)
-                } else {
-                    self.byte_maps.byte_encode(&piece)
-                };
-                let known = self.ignore_merges && self.encoder.contains_key(&bpe_input);
-                let word = self.bpe.encode(&bpe_input, known);
-                for bpe_token in word.iter() {
-                    match self.encoder.get(bpe_token.as_str()) {
-                        Some(&id) => ids.push(id),
-                        None if self.byte_fallback => {
-                            for &byte in bpe_token.as_bytes() {
-                                let fallback = format!("<0x{byte:02X}>");
-                                match self.encoder.get(&fallback) {
-                                    Some(&id) => ids.push(id),
-                                    None => match self.unk_id {
-                                        Some(unk) => ids.push(unk),
-                                        None => {
-                                            return Err(Error::UnknownByteFallbackToken(fallback));
-                                        }
-                                    },
+
+                let pieces = match &self.pre_tokenizer {
+                    Some(pretok) => pretok.split(sub.text),
+                    None => match &self.pattern {
+                        Some(pattern) => {
+                            let mut pieces = Vec::new();
+                            for (start, end) in regex_compat::find_spans(pattern, sub.text) {
+                                if let Some(piece) = sub.text.get(start..end) {
+                                    pieces.push(piece.to_vec());
                                 }
                             }
+                            pieces
                         }
-                        None => match self.unk_id {
-                            Some(unk) => ids.push(unk),
-                            None => return Err(Error::UnknownToken(bpe_token.clone())),
-                        },
+                        None => vec![sub.text.to_vec()],
+                    },
+                };
+
+                for piece in pieces {
+                    if piece.is_empty() {
+                        continue;
+                    }
+                    let bpe_input = if self.byte_fallback {
+                        // `splitRunes` ranges over the raw string: invalid bytes
+                        // become U+FFFD before vocabulary lookup.
+                        lossy_string(&piece)
+                    } else {
+                        self.byte_maps.byte_encode(&piece)
+                    };
+                    let known = self.ignore_merges && self.encoder.contains_key(&bpe_input);
+                    let word = self.bpe.encode(&bpe_input, known);
+                    for bpe_token in word.iter() {
+                        match self.encoder.get(bpe_token.as_str()) {
+                            Some(&id) => ids.push(id),
+                            None if self.byte_fallback => {
+                                for &byte in bpe_token.as_bytes() {
+                                    let fallback = format!("<0x{byte:02X}>");
+                                    match self.encoder.get(&fallback) {
+                                        Some(&id) => ids.push(id),
+                                        None => match self.unk_id {
+                                            Some(unk) => ids.push(unk),
+                                            None => {
+                                                return Err(Error::UnknownByteFallbackToken(
+                                                    fallback,
+                                                ));
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+                            None => match self.unk_id {
+                                Some(unk) => ids.push(unk),
+                                None => return Err(Error::UnknownToken(bpe_token.clone())),
+                            },
+                        }
                     }
                 }
             }
@@ -236,21 +245,17 @@ impl Tokenizer {
             let token_bytes = token.as_bytes();
 
             // A `<0xNN>` token is a byte, not text: HF's ByteFallback decoder
-            // emits the raw byte, so it is checked before the special-shaped
-            // literal path.
+            // emits the raw byte. Added tokens (special or non-special) emit
+            // their literal bytes without byte-level decoding.
             if self.decoder_byte_fallback {
                 if let Some(byte) = decode_byte_fallback(token) {
                     out.push(byte);
                     continue;
                 }
-                if special::is_special_shape(token_bytes) {
-                    out.extend_from_slice(token_bytes);
-                    continue;
-                }
                 out.extend_from_slice(token_bytes);
                 continue;
             }
-            if special::is_special_shape(token_bytes) {
+            if self.added_ids.contains(&id) {
                 out.extend_from_slice(token_bytes);
                 continue;
             }
@@ -533,38 +538,70 @@ fn bos_id_from_template_processing(processor: Option<&PostProcessorSpec>) -> Opt
     u32::try_from(first).ok()
 }
 
-fn build_specials(decoder: &[String], added: &[AddedToken], cfg: &RawConfig) -> Vec<Vec<u8>> {
-    let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
-    let mut add = |token: &str| {
-        if !token.is_empty() {
-            seen.insert(token.as_bytes().to_vec());
+fn build_added_tries(
+    encoder: &HashMap<String, u32>,
+    added: &[AddedToken],
+    cfg: &RawConfig,
+    normalizer: Option<&Normalizer>,
+) -> Result<(SpecialTrie, SpecialTrie, HashSet<u32>), Error> {
+    let mut unnormalized: BTreeMap<Vec<u8>, u32> = BTreeMap::new();
+    let mut normalized: BTreeMap<Vec<u8>, u32> = BTreeMap::new();
+    let mut added_ids: HashSet<u32> = HashSet::new();
+
+    for token in added {
+        if token.content.is_empty() {
+            continue;
+        }
+        let id = u32::try_from(token.id)
+            .ok()
+            .or_else(|| encoder.get(&token.content).copied());
+        let Some(id) = id else {
+            continue;
+        };
+        added_ids.insert(id);
+        let use_normalized = token.normalized.unwrap_or(!token.special);
+        if use_normalized {
+            let key = match normalizer {
+                Some(norm) => norm.apply(token.content.as_bytes())?,
+                None => token.content.as_bytes().to_vec(),
+            };
+            if !key.is_empty() {
+                normalized.entry(key).or_insert(id);
+            }
+        } else {
+            unnormalized
+                .entry(token.content.as_bytes().to_vec())
+                .or_insert(id);
+        }
+    }
+
+    let mut add_cfg_special = |token: &str| {
+        if token.is_empty() {
+            return;
+        }
+        if let Some(&id) = encoder.get(token) {
+            let key = token.as_bytes().to_vec();
+            if !unnormalized.contains_key(&key) && !normalized.contains_key(&key) {
+                added_ids.insert(id);
+                unnormalized.insert(key, id);
+            }
         }
     };
-
-    for token in decoder {
-        if special::is_special_shape(token.as_bytes()) {
-            add(token);
-        }
-    }
-    for token in added {
-        if token.special {
-            add(&token.content);
-        }
-    }
-    add(cfg.bos_token.as_deref().unwrap_or(""));
-    add(cfg.eos_token.as_deref().unwrap_or(""));
-    add(cfg.pad_token.as_deref().unwrap_or(""));
-    add(cfg.unk_token.as_deref().unwrap_or(""));
+    add_cfg_special(cfg.bos_token.as_deref().unwrap_or(""));
+    add_cfg_special(cfg.eos_token.as_deref().unwrap_or(""));
+    add_cfg_special(cfg.pad_token.as_deref().unwrap_or(""));
+    add_cfg_special(cfg.unk_token.as_deref().unwrap_or(""));
     for token in cfg.additional_special_tokens.iter().flatten() {
-        add(token);
+        add_cfg_special(token);
     }
 
-    let mut specials: Vec<Vec<u8>> = seen.into_iter().collect();
-    // Longest match first, exactly like the reference's insertion sort. Ties
-    // are broken by bytes for determinism; equal-length distinct specials can
-    // never both match at one position, so tie order cannot change output.
-    specials.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    specials
+    let unnorm_entries: Vec<(Vec<u8>, u32)> = unnormalized.into_iter().collect();
+    let norm_entries: Vec<(Vec<u8>, u32)> = normalized.into_iter().collect();
+    Ok((
+        SpecialTrie::from_entries(&unnorm_entries),
+        SpecialTrie::from_entries(&norm_entries),
+        added_ids,
+    ))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -607,6 +644,8 @@ struct AddedToken {
     content: String,
     #[serde(default)]
     special: bool,
+    #[serde(default)]
+    normalized: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -650,9 +689,11 @@ struct SpecialTokensSpec {
 /// Deserialises `model.merges`, accepting both shapes in the wild:
 /// `"a b"` strings (Qwen3.5) and `["a", "b"]` arrays (everything else).
 ///
-/// Mirrors the reference's normalisation: stringify, `TrimSpace`, skip empty
-/// and `#`-prefixed lines, then `strings.Split(line, " ")` must yield exactly
-/// two parts.
+/// Array entries are preserved verbatim: tokens made of whitespace (`"\n"`,
+/// `"\t"`, `" "`) and `#`-prefixed tokens (`"#"`) are valid BPE merges and
+/// must not be trimmed or stripped. String entries follow HF `tokenizers`:
+/// skip `#version` headers (e.g. `#version: 0.2`) and split on a single ASCII
+/// space without trimming, preserving both whitespace and `#`-prefixed tokens.
 fn deserialize_merges<'de, D>(deserializer: D) -> Result<Vec<(String, String)>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -688,24 +729,29 @@ where
 }
 
 fn parse_merge_value(raw: &serde_json::Value) -> Option<(String, String)> {
-    let line = match raw {
-        serde_json::Value::String(text) => text.clone(),
+    match raw {
         serde_json::Value::Array(items) if items.len() == 2 => {
             let first = items[0].as_str()?;
             let second = items[1].as_str()?;
-            format!("{first} {second}")
+            if first.is_empty() || second.is_empty() {
+                return None;
+            }
+            Some((first.to_string(), second.to_string()))
         }
-        _ => return None,
-    };
-    let line = line.trim();
-    if line.is_empty() || line.starts_with('#') {
+        serde_json::Value::String(text) => parse_merge_string(text),
+        _ => None,
+    }
+}
+
+fn parse_merge_string(text: &str) -> Option<(String, String)> {
+    if text.is_empty() || text.starts_with("#version") {
         return None;
     }
-    let parts: Vec<&str> = line.split(' ').collect();
-    if parts.len() != 2 {
+    let (first, second) = text.split_once(' ')?;
+    if first.is_empty() || second.is_empty() || second.contains(' ') {
         return None;
     }
-    Some((parts[0].to_string(), parts[1].to_string()))
+    Some((first.to_string(), second.to_string()))
 }
 
 #[cfg(test)]
@@ -906,6 +952,90 @@ mod tests {
     }
 
     #[test]
+    fn merges_array_preserves_whitespace_and_hash_tokens() {
+        let json = r###"{
+            "model":{
+                "type":"BPE",
+                "byte_fallback":true,
+                "vocab":{
+                    "\n":0,"\n\n":1,
+                    "\t":2,"\t\t":3,
+                    " ":4,"  ":5,
+                    "#":6,"[":7,"#[":8,"##":9
+                },
+                "merges":[
+                    ["\n","\n"],
+                    ["\t","\t"],
+                    [" "," "],
+                    ["#","["],
+                    ["#","#"]
+                ]
+            }
+        }"###;
+        let tok = tokenizer(json);
+        assert_eq!(tok.encode("\n\n").expect("newlines"), vec![1]);
+        assert_eq!(tok.encode("\t\t").expect("tabs"), vec![3]);
+        assert_eq!(tok.encode("  ").expect("spaces"), vec![5]);
+        assert_eq!(tok.encode("#[").expect("hash bracket"), vec![8]);
+        assert_eq!(tok.encode("##").expect("double hash"), vec![9]);
+    }
+
+    #[test]
+    fn merges_string_preserves_hash_and_whitespace_but_skips_version_header() {
+        let json = r###"{
+            "model":{
+                "type":"BPE",
+                "byte_fallback":true,
+                "vocab":{
+                    "\n":0,"\n\n":1,
+                    "\t":2,"\t\t":3,
+                    "#":4,"[":5,"#[":6,"##":7,
+                    "#version:":8,"0.2":9,"#version:0.2":10
+                },
+                "merges":[
+                    "#version: 0.2",
+                    "\n \n",
+                    "\t \t",
+                    "# #",
+                    "# ["
+                ]
+            }
+        }"###;
+        let tok = tokenizer(json);
+        assert_eq!(tok.encode("\n\n").expect("newlines"), vec![1]);
+        assert_eq!(tok.encode("\t\t").expect("tabs"), vec![3]);
+        assert_eq!(tok.encode("##").expect("double hash"), vec![7]);
+        assert_eq!(tok.encode("#[").expect("hash bracket"), vec![6]);
+
+        assert_eq!(
+            parse_merge_value(&serde_json::json!("#version: 0.2")),
+            None,
+            "version header string must be skipped"
+        );
+        assert_eq!(
+            parse_merge_value(&serde_json::json!("# #")),
+            Some(("#".to_string(), "#".to_string()))
+        );
+        assert_eq!(
+            parse_merge_value(&serde_json::json!("# [")),
+            Some(("#".to_string(), "[".to_string()))
+        );
+        assert_eq!(
+            parse_merge_value(&serde_json::json!("\n \n")),
+            Some(("\n".to_string(), "\n".to_string()))
+        );
+        assert_eq!(
+            parse_merge_value(&serde_json::json!("\t \t")),
+            Some(("\t".to_string(), "\t".to_string()))
+        );
+        assert_eq!(
+            parse_merge_value(&serde_json::json!("   ")),
+            None,
+            "ambiguous multi-space string merge is rejected"
+        );
+    }
+
+    #[test]
     fn decoder_replacements_apply_after_decode() {
         let json = r#"{
             "model":{"type":"BPE","vocab":{"▁a":0},"merges":[]},
@@ -972,5 +1102,34 @@ mod tests {
         assert_eq!(tok.encode("Yes").expect("encode"), vec![1, 3, 2]);
         assert_eq!(tok.encode_raw("Yes").expect("encode_raw"), vec![3]);
         assert_eq!(tok.encode_raw("No").expect("encode_raw"), vec![4]);
+    }
+
+    #[test]
+    fn non_special_added_tokens_respect_normalized_flag() {
+        let json = r#"{
+            "model":{"type":"BPE","vocab":{"a":0,"b":1,"▁":2,"\n":3,"\n\n":4,"a▁b":5},"merges":[],"byte_fallback":true},
+            "normalizer":{"type":"Replace","pattern":{"String":" "},"content":"▁"},
+            "added_tokens":[
+                {"id":3,"content":"\n","special":false,"normalized":false},
+                {"id":4,"content":"\n\n","special":false,"normalized":false},
+                {"id":5,"content":"a b","special":false,"normalized":true}
+            ]
+        }"#;
+        let tok = tokenizer(json);
+        assert_eq!(tok.encode("\n\n").expect("unnormalized"), vec![4]);
+        assert_eq!(tok.encode("a b").expect("normalized"), vec![5]);
+        assert_eq!(tok.encode("a▁b").expect("pre-normalized"), vec![5]);
+    }
+
+    #[test]
+    fn regular_angle_bracket_vocab_tokens_do_not_bypass_bpe() {
+        // Regular vocab entries shaped like `<...>` must not be treated as
+        // special tokens unless declared in `added_tokens` or config.
+        let json = r#"{
+            "model":{"type":"BPE","vocab":{"<":0,"a":1,">":2,"<a>":3},"merges":[],"byte_fallback":true},
+            "added_tokens":[]
+        }"#;
+        let tok = tokenizer(json);
+        assert_eq!(tok.encode("<a>").expect("encode"), vec![0, 1, 2]);
     }
 }

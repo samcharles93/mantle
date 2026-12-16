@@ -65,52 +65,10 @@ struct CaseEntry {
     error: Option<String>,
 }
 
-/// Cases where Mantle's tokeniser still differs from HF.
-///
-/// The fixture ids are produced by `tools/gen_hf_fixtures.py` against HF.
-/// These cases remain after the first alignment pass: they turn on
-/// emoji sequences (ZWJ, skin-tone, variation selectors), combining marks,
-/// backslash and symbol-run splitting, and Gemma's newline/tab handling in its
-/// Split pattern. Each entry is a working list, not an accepted behaviour; the
-/// test fails on any mismatch that is not listed, so new work cannot silently
-/// regress.
-const HF_GAPS: &[(&str, &str)] = &[
-    ("Falcon-H1-Tiny-90M-Instruct", "ascii_punct"),
-    ("Falcon-H1-Tiny-90M-Instruct", "backslash_path"),
-    ("Falcon-H1-Tiny-90M-Instruct", "degrees"),
-    ("Falcon-H1-Tiny-90M-Instruct", "emoji_skin"),
-    ("Falcon-H1-Tiny-90M-Instruct", "emoji_text"),
-    ("Falcon-H1-Tiny-90M-Instruct", "math"),
-    ("Falcon-H1-Tiny-90M-Instruct", "mixed_all"),
-    ("Falcon-H1-Tiny-90M-Instruct", "variation_selector"),
-    ("functiongemma-270m-it", "ascii_punct"),
-    ("functiongemma-270m-it", "markdown"),
-    ("functiongemma-270m-it", "newlines"),
-    ("functiongemma-270m-it", "paragraph"),
-    ("functiongemma-270m-it", "tabs"),
-    ("gemma-3-270m-it", "ascii_punct"),
-    ("gemma-3-270m-it", "markdown"),
-    ("gemma-3-270m-it", "newlines"),
-    ("gemma-3-270m-it", "paragraph"),
-    ("gemma-3-270m-it", "tabs"),
-    ("gemma-4-E2B-it", "angle_short"),
-    ("gemma-4-E2B-it", "ascii_punct"),
-    ("gemma-4-E2B-it", "empty_angle_run"),
-    ("gemma-4-E2B-it", "markdown"),
-    ("gemma-4-E2B-it", "newlines"),
-    ("gemma-4-E2B-it", "paragraph"),
-    ("gemma-4-E2B-it", "special_unused"),
-    ("gemma-4-E2B-it", "tabs"),
-    ("granite-4.0-350M", "ascii_punct"),
-    ("LFM3-1.7B", "url"),
-    ("LFM3-Omni-2B", "url"),
-    ("LFM3-VL-2B", "url"),
-    ("Qwen3-0.6B", "ascii_punct"),
-    ("Qwen3-0.6B", "combining"),
-    ("Qwen3-0.6B", "special_gemma_tokens"),
-    ("Qwen3.5-0.8B", "ascii_punct"),
-    ("Qwen3.5-0.8B", "combining"),
-];
+/// Cases where Mantle's tokeniser still differs from HF (currently empty:
+/// 100% parity across all fixture models and strings). Any unlisted mismatch
+/// or stale entry fails the test so parity can only tighten.
+const HF_GAPS: &[(&str, &str)] = &[];
 
 #[test]
 fn id_and_byte_parity_with_fixtures() {
@@ -128,6 +86,8 @@ fn id_and_byte_parity_with_fixtures() {
 
     let mut total = 0usize;
     let mut gaps = 0usize;
+    let mut active_gaps: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
     let mut mismatches: Vec<String> = Vec::new();
     for model in &fixtures.models {
         let tokenizer_json = read_mcf_section(&model.path, SECTION_TOKENIZER_JSON);
@@ -181,6 +141,7 @@ fn id_and_byte_parity_with_fixtures() {
                     .any(|(m, c)| *m == model.model && *c == case.name)
                 {
                     gaps += 1;
+                    active_gaps.insert((model.model.clone(), case.name.clone()));
                     continue;
                 }
                 mismatches.push(format!(
@@ -215,11 +176,51 @@ fn id_and_byte_parity_with_fixtures() {
         total >= 60 * fixtures.models.len(),
         "fixture coverage too small"
     );
+    let resolved_gaps: Vec<_> = HF_GAPS
+        .iter()
+        .filter(|(m, c)| {
+            fixtures.models.iter().any(|fm| fm.model == *m)
+                && !active_gaps.contains(&((*m).to_string(), (*c).to_string()))
+        })
+        .collect();
+    if !resolved_gaps.is_empty() {
+        panic!("stale HF_GAPS entries that now pass: {resolved_gaps:#?}");
+    }
     eprintln!(
         "tokenizer parity: {} models, {} strings, {gaps} tracked HF gaps",
         fixtures.models.len(),
         total
     );
+}
+
+#[test]
+fn gemma3_and_llama32_whitespace_and_hash_merges_match_hf() {
+    let mcf_dir = std::env::var_os("MANTLE_MCF_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/work/models/mcf"));
+
+    let gemma3_path = mcf_dir.join("gemma-3-270m-it.mcf");
+    if gemma3_path.exists() {
+        let path = gemma3_path.to_str().expect("utf-8 path");
+        let tok_json = read_mcf_section(path, SECTION_TOKENIZER_JSON);
+        let tok_cfg = read_mcf_section(path, SECTION_TOKENIZER_CONFIG_JSON);
+        let tok = Tokenizer::from_slices(&tok_json, &tok_cfg).expect("load gemma-3 tokenizer");
+        assert_eq!(tok.encode_raw("\n\n").expect("encode \\n\\n"), vec![108]);
+        assert_eq!(
+            tok.encode_raw("\t\t").expect("encode \\t\\t"),
+            vec![255_969]
+        );
+    }
+
+    let llama32_path = mcf_dir.join("Llama-3.2-1B-Instruct.mcf");
+    if llama32_path.exists() {
+        let path = llama32_path.to_str().expect("utf-8 path");
+        let tok_json = read_mcf_section(path, SECTION_TOKENIZER_JSON);
+        let tok_cfg = read_mcf_section(path, SECTION_TOKENIZER_CONFIG_JSON);
+        let tok = Tokenizer::from_slices(&tok_json, &tok_cfg).expect("load llama-3.2 tokenizer");
+        assert_eq!(tok.encode_raw("#[").expect("encode #["), vec![13_657]);
+        assert_eq!(tok.encode_raw("##").expect("encode ##"), vec![567]);
+    }
 }
 
 fn decode_hex(hex: &str) -> Vec<u8> {

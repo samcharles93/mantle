@@ -14,8 +14,9 @@ use regex::Regex;
 use crate::bytes::RuneText;
 use crate::error::Error;
 
-/// Default GPT-2-style pre-tokenizer pattern (`buildHFPattern` fallback).
-pub const GPT2_PATTERN: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+";
+/// Default GPT-2-style pre-tokenizer pattern (`ByteLevel { use_regex: true }`).
+pub const GPT2_PATTERN: &str =
+    r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 
 /// llama.cpp-compatible pattern substituted for PCRE-style patterns that lack
 /// RE2 support.
@@ -363,5 +364,21 @@ mod tests {
         let re = translated(r"\bfoo\b");
         assert_eq!(find_spans(&re, b"a foo b"), vec![(2, 5)]);
         assert_eq!(find_spans(&re, "αfooβ".as_bytes()), vec![(2, 5)]);
+    }
+
+    #[test]
+    fn gpt2_pattern_splits_trailing_newline_before_word() {
+        let re = translated(GPT2_PATTERN);
+        let pieces = |text: &[u8]| -> Vec<Vec<u8>> {
+            find_spans(&re, text)
+                .into_iter()
+                .map(|(s, e)| text[s..e].to_vec())
+                .collect()
+        };
+        assert_eq!(
+            pieces(b"a\n\nb"),
+            vec![b"a".to_vec(), b"\n".to_vec(), b"\n".to_vec(), b"b".to_vec()]
+        );
+        assert_eq!(pieces(b"a\n\n"), vec![b"a".to_vec(), b"\n\n".to_vec()]);
     }
 }

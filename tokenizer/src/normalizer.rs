@@ -1,10 +1,10 @@
 //! Normalizers.
 //!
-//! Only `Replace` (literal or regex pattern) and `Sequence` are implemented.
-//! Anything else, notably `NFC`, is ignored (`None`), so Qwen's `NFC`
-//! normalizer has no effect.
+//! `Replace` (literal or regex pattern), `NFC`, and `Sequence` are
+//! implemented. Unsupported normalizer types return `None`.
 
 use regex::Regex;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::bytes::replace_all_bytes_bounded;
 use crate::error::Error;
@@ -24,6 +24,7 @@ pub(crate) fn expansion_cap(input_len: usize) -> usize {
 pub enum Normalizer {
     ReplaceBytes { from: Vec<u8>, to: Vec<u8> },
     ReplaceRegex { regex: Regex, to: Vec<u8> },
+    Nfc,
     Chain(Vec<Normalizer>),
 }
 
@@ -39,6 +40,7 @@ impl Normalizer {
             Self::ReplaceRegex { regex, to } => {
                 regex_compat::replace_spans_bounded(regex, text, to, max_bytes)
             }
+            Self::Nfc => nfc_bounded(text, max_bytes),
             Self::Chain(steps) => {
                 let mut out = text.to_vec();
                 for step in steps {
@@ -48,6 +50,51 @@ impl Normalizer {
             }
         }
     }
+}
+
+fn nfc_bounded(text: &[u8], max_bytes: usize) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::with_capacity(text.len().min(max_bytes));
+    let mut rest = text;
+    let mut buf = [0u8; 4];
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                for ch in valid.nfc() {
+                    let encoded = ch.encode_utf8(&mut buf).as_bytes();
+                    if out.len().saturating_add(encoded.len()) > max_bytes {
+                        return Err(Error::LimitExceeded(
+                            "NFC normalization output exceeded safety cap",
+                        ));
+                    }
+                    out.extend_from_slice(encoded);
+                }
+                break;
+            }
+            Err(err) => {
+                let valid = std::str::from_utf8(&rest[..err.valid_up_to()])
+                    .expect("prefix before valid_up_to is valid UTF-8");
+                for ch in valid.nfc() {
+                    let encoded = ch.encode_utf8(&mut buf).as_bytes();
+                    if out.len().saturating_add(encoded.len()) > max_bytes {
+                        return Err(Error::LimitExceeded(
+                            "NFC normalization output exceeded safety cap",
+                        ));
+                    }
+                    out.extend_from_slice(encoded);
+                }
+                let invalid_len = err.error_len().unwrap_or(rest.len() - err.valid_up_to());
+                let invalid = &rest[err.valid_up_to()..err.valid_up_to() + invalid_len];
+                if out.len().saturating_add(invalid.len()) > max_bytes {
+                    return Err(Error::LimitExceeded(
+                        "NFC normalization output exceeded safety cap",
+                    ));
+                }
+                out.extend_from_slice(invalid);
+                rest = &rest[err.valid_up_to() + invalid_len..];
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The JSON normalizer node, shared with the loader.
@@ -110,6 +157,7 @@ fn build_bounded(
                 Ok(None)
             }
         }
+        "NFC" => Ok(Some(Normalizer::Nfc)),
         "Sequence" => {
             if spec.normalizers.is_empty() {
                 return Ok(None);
@@ -166,7 +214,7 @@ mod tests {
         let n = build(&spec(
             r#"{"type":"Sequence","normalizers":[
                 {"type":"Replace","pattern":{"String":"a"},"content":"b"},
-                {"type":"NFC"},
+                {"type":"Strip"},
                 {"type":"Replace","pattern":{"String":"b"},"content":"c"}
             ]}"#,
         ))
@@ -174,14 +222,37 @@ mod tests {
         .expect("normalizer");
         assert_eq!(n.apply(b"a").expect("apply"), b"c");
 
-        assert!(build(&spec(r#"{"type":"NFC"}"#)).expect("build").is_none());
+        assert!(
+            build(&spec(r#"{"type":"Strip"}"#))
+                .expect("build")
+                .is_none()
+        );
         assert!(
             build(&spec(
-                r#"{"type":"Sequence","normalizers":[{"type":"NFC"}]}"#
+                r#"{"type":"Sequence","normalizers":[{"type":"Strip"}]}"#
             ))
             .expect("build")
             .is_none()
         );
+    }
+
+    #[test]
+    fn nfc_composes_combining_marks_and_preserves_invalid_bytes() {
+        let n = build(&spec(r#"{"type":"NFC"}"#))
+            .expect("build")
+            .expect("normalizer");
+        assert_eq!(
+            n.apply("e\u{0301}a\u{0308}o\u{0302}u\u{0308}".as_bytes())
+                .expect("apply"),
+            "éäôü".as_bytes()
+        );
+        let mut mixed = "e\u{0301}".as_bytes().to_vec();
+        mixed.push(0xFF);
+        mixed.extend_from_slice("a\u{0308}".as_bytes());
+        let mut want = "é".as_bytes().to_vec();
+        want.push(0xFF);
+        want.extend_from_slice("ä".as_bytes());
+        assert_eq!(n.apply(&mixed).expect("apply"), want);
     }
 
     #[test]
