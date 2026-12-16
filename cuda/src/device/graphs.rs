@@ -203,6 +203,18 @@ impl GraphCache {
         }
     }
 
+    /// Drops decode, segment and DeltaNet graphs after a sequence-state
+    /// swap changes the KV and recurrent buffer addresses they captured. FFN
+    /// graphs only reference weights and scratch, so they stay valid.
+    pub(super) fn invalidate_state_graphs(&mut self) {
+        self.token_warmed = false;
+        self.token_execs.clear();
+        self.segment_warmed.clear();
+        self.segment_execs = BoundedGraphs::new(SEGMENT_GRAPH_CAP);
+        self.deltanet_warmed.clear();
+        self.deltanet_execs = BoundedGraphs::new(DELTANET_GRAPH_CAP);
+    }
+
     pub(super) fn run_delta_net<F>(
         &mut self,
         cuda: &Cuda,

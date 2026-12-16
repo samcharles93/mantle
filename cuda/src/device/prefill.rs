@@ -166,6 +166,32 @@ fn first_ffn_weight(layer: &DeviceLayer) -> Option<&Resident> {
 /// stays on the f32-activation kernel.
 pub(super) const QUANT_MMA_MIN_ROWS: usize = 4;
 
+impl DeviceSequenceState {
+    /// Move the live single-sequence state out of `model` into a fresh
+    /// sequence state, leaving `model` at position 0 with fresh buffers.
+    ///
+    /// This is the device counterpart of the CPU batcher's
+    /// `SequenceState::take_from`: the session keeps prefix reuse and graph
+    /// replay while a request runs alone, and hands its state to a batch the
+    /// moment a second request joins. State a swap cannot carry (anything
+    /// [`DeviceModel::supports_continuous_batch`] excludes, or a loaded MTP
+    /// drafter) is refused before any allocation or swap, so `model` is
+    /// untouched on error.
+    pub fn take_from(model: &mut DeviceModel) -> Result<Self, DeviceError> {
+        if !model.supports_continuous_batch() || model.mtp.is_some() {
+            return Err(unsupported(
+                "this model's state cannot move into continuous batching",
+            ));
+        }
+        let mut seq = Self::new(model)?;
+        model.swap_sequence_state(&mut seq);
+        seq.pos = model.pos;
+        model.graphs.invalidate_state_graphs();
+        model.reset()?;
+        Ok(seq)
+    }
+}
+
 impl DeviceModel {
     /// Runs `tokens` as one batched prefill and returns the logits of the last
     /// position.

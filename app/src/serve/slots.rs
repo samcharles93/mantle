@@ -629,8 +629,8 @@ impl SlotSession for LoadedSession {
 
         let stop_ids = self.loaded.stop_tokens.clone();
         let codec = crate::TokenizerDecoder(Arc::clone(&self.loaded.tokenizer));
-        let mut isolated = initial.len() != 1 || self.loaded.backend != "cpu";
-        if isolated && self.loaded.backend == "cpu" {
+        let mut isolated = initial.len() != 1;
+        if isolated {
             self.loaded.turns.reset();
         }
 
@@ -771,12 +771,30 @@ impl SlotSession for LoadedSession {
                 if !isolated && !active.is_empty() {
                     // Another request joined mid-generation. Transfer the live
                     // sequence before prefill touches any shared scratch/state.
-                    let Some(BatchDriver::Cpu(dense)) = self.loaded.turns.batch_driver_mut() else {
-                        unreachable!("only a CPU session can join a running batch")
+                    let transfer = match self.loaded.turns.batch_driver_mut() {
+                        Some(BatchDriver::Cpu(dense)) => {
+                            active[0].seq =
+                                BatchSeq::Cpu(Box::new(SequenceState::take_from(dense)));
+                            Ok(())
+                        }
+                        #[cfg(feature = "cuda")]
+                        Some(BatchDriver::Cuda(dev)) => {
+                            mantle_cuda::DeviceSequenceState::take_from(dev)
+                                .map(|seq| active[0].seq = BatchSeq::Cuda(Box::new(seq)))
+                                .map_err(|err| ApiError::from_engine_error(err.to_string()))
+                        }
+                        None => Err(ApiError::internal("batch driver unavailable")),
                     };
-                    active[0].seq = BatchSeq::Cpu(Box::new(SequenceState::take_from(dense)));
-                    self.loaded.turns.reset();
-                    isolated = true;
+                    match transfer {
+                        Ok(()) => {
+                            self.loaded.turns.reset();
+                            isolated = true;
+                        }
+                        Err(err) => {
+                            let _ = req.tx.try_send(StreamEvent::Error(err));
+                            continue;
+                        }
+                    }
                 }
                 match admit_one(&mut self.loaded, req, isolated) {
                     Ok(s) => active.push(s),
@@ -922,7 +940,7 @@ impl SlotSession for LoadedSession {
                 s.next_tok = s.sampler.sample(logits, &s.context, &stop_ids) as i32;
             }
         }
-        if isolated && self.loaded.backend == "cpu" {
+        if isolated {
             self.loaded.turns.reset();
         }
     }
