@@ -2,12 +2,15 @@
 //! and render -> parse round-trips across model families.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use mantle_app::template::{
     Engine, Message, RenderOptions, ToolCall, ToolCallFunction, Value, display_tags, render,
 };
+use mantle_app::tools::exec;
 use mantle_app::tools::parse::parse_tool_calls;
-use mantle_app::tools::{ToolName, ToolSet};
+use mantle_app::tools::{ToolName, ToolResult, ToolSet};
 
 fn sample_messages() -> Vec<Message> {
     let args = Value::Object(BTreeMap::from([
@@ -860,4 +863,264 @@ fn lfm3_template_renders_tool_message_with_none_content() {
         "expected empty tool_response body: {:?}",
         rendered.output
     );
+}
+
+fn tool_obj(pairs: &[(&str, Value)]) -> Value {
+    Value::Object(
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect(),
+    )
+}
+
+fn temp_tool_root(label: &str) -> PathBuf {
+    let base = std::env::temp_dir().join(format!(
+        "mantle-tools-it-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join("root/src")).expect("mkdir root/src");
+    fs::create_dir_all(base.join("outside")).expect("mkdir outside");
+    fs::write(base.join("root/Cargo.toml"), "[package]\nname = \"demo\"\n").expect("write");
+    fs::write(
+        base.join("root/src/main.rs"),
+        "fn main() {\n    println!(\"hello world\");\n}\n",
+    )
+    .expect("write main.rs");
+    fs::write(
+        base.join("root/src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+    )
+    .expect("write lib.rs");
+    fs::write(base.join("outside/secret.txt"), "TOP_SECRET_OUTSIDE\n").expect("write secret");
+    base
+}
+
+fn assert_outside_workdir(res: ToolResult, canonical_workdir: &Path, what: &str) {
+    assert!(res.is_error, "{what}: expected error, got {}", res.output);
+    assert!(
+        res.output.contains("outside the working directory"),
+        "{what}: {}",
+        res.output
+    );
+    assert!(
+        res.output
+            .contains(&canonical_workdir.display().to_string()),
+        "{what}: {}",
+        res.output
+    );
+    assert!(
+        !res.output.contains("TOP_SECRET_OUTSIDE"),
+        "{what}: {}",
+        res.output
+    );
+}
+
+fn path_arg(path: &str) -> Value {
+    tool_obj(&[("path", Value::String(path.to_string()))])
+}
+
+fn grep_path_arg(pattern: &str, path: &str) -> Value {
+    tool_obj(&[
+        ("pattern", Value::String(pattern.to_string())),
+        ("path", Value::String(path.to_string())),
+    ])
+}
+
+#[test]
+fn tools_reject_paths_outside_workdir() {
+    let base = temp_tool_root("outside");
+    let root = base.join("root");
+    let outside_dir = base.join("outside");
+    let outside_file = outside_dir.join("secret.txt");
+    let canonical_root = fs::canonicalize(&root).expect("canonical root");
+    let abs_file = outside_file.to_string_lossy().into_owned();
+    let abs_dir = outside_dir.to_string_lossy().into_owned();
+
+    for path in [
+        abs_file.clone(),
+        "../outside/secret.txt".to_string(),
+        format!("@{abs_file}"),
+    ] {
+        let res = exec::read(&root, Some(&path_arg(&path)));
+        assert_outside_workdir(res, &canonical_root, &format!("read {path}"));
+    }
+    for path in [abs_dir.clone(), "../outside".to_string()] {
+        let res = exec::ls(&root, Some(&path_arg(&path)));
+        assert_outside_workdir(res, &canonical_root, &format!("ls {path}"));
+    }
+    for path in [abs_dir.clone(), "../outside".to_string()] {
+        let args = tool_obj(&[
+            ("pattern", Value::String("*".into())),
+            ("path", Value::String(path.clone())),
+        ]);
+        let res = exec::find(&root, Some(&args));
+        assert_outside_workdir(res, &canonical_root, &format!("find {path}"));
+    }
+    for path in [
+        abs_file.clone(),
+        abs_dir.clone(),
+        "../outside/secret.txt".to_string(),
+    ] {
+        let res = exec::grep(&root, Some(&grep_path_arg("TOP_SECRET_OUTSIDE", &path)));
+        assert_outside_workdir(res, &canonical_root, &format!("grep {path}"));
+    }
+
+    let missing = exec::read(&root, Some(&path_arg("nope.txt")));
+    assert!(missing.is_error, "{}", missing.output);
+    assert!(missing.output.contains("nope.txt"), "{}", missing.output);
+
+    let missing_escape = exec::read(&root, Some(&path_arg("../nope-outside.txt")));
+    assert!(missing_escape.is_error, "{}", missing_escape.output);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn tools_allow_paths_inside_workdir() {
+    let base = temp_tool_root("inside");
+    let root = base.join("root");
+    let abs_main = root.join("src/main.rs");
+    let abs_src = root.join("src");
+    let abs_main_arg = abs_main.to_string_lossy().into_owned();
+
+    let relative = exec::read(&root, Some(&path_arg("src/main.rs")));
+    assert!(!relative.is_error, "{}", relative.output);
+    assert!(
+        relative.output.contains("println!(\"hello world\")"),
+        "{}",
+        relative.output
+    );
+
+    let absolute = exec::read(&root, Some(&path_arg(&abs_main_arg)));
+    assert!(!absolute.is_error, "{}", absolute.output);
+    assert_eq!(absolute.output, relative.output);
+
+    let at_offset = exec::read(
+        &root,
+        Some(&tool_obj(&[
+            ("path", Value::String("@src/main.rs".into())),
+            ("offset", Value::Number(2.0)),
+            ("limit", Value::Number(1.0)),
+        ])),
+    );
+    assert!(!at_offset.is_error, "{}", at_offset.output);
+    assert!(
+        at_offset
+            .output
+            .starts_with("    println!(\"hello world\");"),
+        "{}",
+        at_offset.output
+    );
+    assert!(
+        at_offset.output.contains("Showing lines 2-2 of 3"),
+        "{}",
+        at_offset.output
+    );
+
+    let at_abs = exec::read(&root, Some(&path_arg(&format!("@{abs_main_arg}"))));
+    assert!(!at_abs.is_error, "{}", at_abs.output);
+    assert_eq!(at_abs.output, relative.output);
+
+    let ls_rel = exec::ls(&root, Some(&path_arg("src")));
+    let ls_abs = exec::ls(&root, Some(&path_arg(&abs_src.to_string_lossy())));
+    assert!(!ls_rel.is_error, "{}", ls_rel.output);
+    assert_eq!(ls_rel.output, ls_abs.output);
+    assert!(ls_rel.output.contains("main.rs"), "{}", ls_rel.output);
+
+    let find_rel = exec::find(
+        &root,
+        Some(&tool_obj(&[
+            ("pattern", Value::String("*.rs".into())),
+            ("path", Value::String("src".into())),
+        ])),
+    );
+    let find_abs = exec::find(
+        &root,
+        Some(&tool_obj(&[
+            ("pattern", Value::String("*.rs".into())),
+            (
+                "path",
+                Value::String(abs_src.to_string_lossy().into_owned()),
+            ),
+        ])),
+    );
+    assert!(!find_rel.is_error, "{}", find_rel.output);
+    assert_eq!(find_rel.output, "src/lib.rs\nsrc/main.rs");
+    assert_eq!(find_abs.output, find_rel.output);
+
+    let grep_rel = exec::grep(&root, Some(&grep_path_arg("println", "src")));
+    let grep_abs = exec::grep(&root, Some(&grep_path_arg("println", &abs_main_arg)));
+    assert!(!grep_rel.is_error, "{}", grep_rel.output);
+    assert!(
+        grep_rel.output.contains("src/main.rs:2:"),
+        "{}",
+        grep_rel.output
+    );
+    assert!(!grep_abs.is_error, "{}", grep_abs.output);
+    assert!(
+        grep_abs.output.contains("src/main.rs:2:"),
+        "{}",
+        grep_abs.output
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn tools_reject_symlinks_escaping_workdir() {
+    use std::os::unix::fs::symlink;
+
+    let base = temp_tool_root("symlink");
+    let root = base.join("root");
+    let outside_dir = base.join("outside");
+    let outside_file = outside_dir.join("secret.txt");
+    let canonical_root = fs::canonicalize(&root).expect("canonical root");
+
+    symlink(&outside_file, root.join("secret-link.txt")).expect("symlink file");
+    symlink(&outside_dir, root.join("escape-dir")).expect("symlink dir");
+
+    for path in ["secret-link.txt", "escape-dir/secret.txt"] {
+        let res = exec::read(&root, Some(&path_arg(path)));
+        assert_outside_workdir(res, &canonical_root, &format!("read {path}"));
+    }
+    let res = exec::ls(&root, Some(&path_arg("escape-dir")));
+    assert_outside_workdir(res, &canonical_root, "ls escape-dir");
+
+    let res = exec::find(
+        &root,
+        Some(&tool_obj(&[
+            ("pattern", Value::String("*".into())),
+            ("path", Value::String("escape-dir".into())),
+        ])),
+    );
+    assert_outside_workdir(res, &canonical_root, "find escape-dir");
+
+    for path in ["secret-link.txt", "escape-dir", "escape-dir/secret.txt"] {
+        let res = exec::grep(&root, Some(&grep_path_arg("TOP_SECRET_OUTSIDE", path)));
+        assert_outside_workdir(res, &canonical_root, &format!("grep {path}"));
+    }
+
+    let walk = exec::grep(&root, Some(&grep_path_arg("TOP_SECRET_OUTSIDE", ".")));
+    assert!(!walk.is_error, "{}", walk.output);
+    assert_eq!(walk.output, "No matches found.", "{}", walk.output);
+
+    let listed = exec::find(
+        &root,
+        Some(&tool_obj(&[("pattern", Value::String("*".into()))])),
+    );
+    assert!(!listed.is_error, "{}", listed.output);
+    assert!(
+        !listed.output.contains("escape-dir/secret.txt"),
+        "{}",
+        listed.output
+    );
+
+    let _ = fs::remove_dir_all(&base);
 }

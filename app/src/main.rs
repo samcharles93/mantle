@@ -346,7 +346,7 @@ struct RunArgs {
     #[arg(long = "max-tool-turns", default_value_t = 16, help_heading = TOOLS)]
     max_tool_turns: usize,
 
-    /// Working directory for built-in tools (defaults to the current directory)
+    /// Root directory for built-in tools; paths outside it are rejected (defaults to the current directory)
     #[arg(long = "workdir", value_name = "DIR", help_heading = TOOLS)]
     workdir: Option<PathBuf>,
 

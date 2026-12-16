@@ -52,35 +52,42 @@ fn read_with_cap(workdir: &Path, args: Option<&Value>, max_file_bytes: u64) -> T
     let limit = arg_usize(args, "limit")
         .unwrap_or(DEFAULT_READ_LIMIT)
         .max(1);
-    let path = resolve_path(workdir, Some(raw_path));
+    let workdir = match canonical_workdir(workdir) {
+        Ok(dir) => dir,
+        Err(err) => return err,
+    };
+    let path = match resolve_confined(&workdir, Some(raw_path)) {
+        Ok(path) => path,
+        Err(err) => return err,
+    };
 
     let meta = match fs::metadata(&path) {
         Ok(m) => m,
-        Err(err) => return ToolResult::err(format!("{}: {err}", display_rel(workdir, &path))),
+        Err(err) => return ToolResult::err(format!("{}: {err}", display_rel(&workdir, &path))),
     };
     if meta.is_dir() {
         return ToolResult::err(format!(
             "{} is a directory; use `ls` to list its entries",
-            display_rel(workdir, &path)
+            display_rel(&workdir, &path)
         ));
     }
     if !meta.is_file() {
         return ToolResult::err(format!(
             "{} is not a regular file",
-            display_rel(workdir, &path)
+            display_rel(&workdir, &path)
         ));
     }
 
     let file = match File::open(&path) {
         Ok(f) => f,
-        Err(err) => return ToolResult::err(format!("{}: {err}", display_rel(workdir, &path))),
+        Err(err) => return ToolResult::err(format!("{}: {err}", display_rel(&workdir, &path))),
     };
     let mut raw = Vec::new();
     if let Err(err) = file
         .take(max_file_bytes.saturating_add(1))
         .read_to_end(&mut raw)
     {
-        return ToolResult::err(format!("{}: {err}", display_rel(workdir, &path)));
+        return ToolResult::err(format!("{}: {err}", display_rel(&workdir, &path)));
     }
     let capped_read = (raw.len() as u64) > max_file_bytes;
     if capped_read {
@@ -90,7 +97,7 @@ fn read_with_cap(workdir: &Path, args: Option<&Value>, max_file_bytes: u64) -> T
     if probe.contains(&0) {
         return ToolResult::err(format!(
             "{} appears to be a binary file",
-            display_rel(workdir, &path)
+            display_rel(&workdir, &path)
         ));
     }
     if capped_read {
@@ -225,22 +232,29 @@ fn trim_incomplete_utf8_tail(raw: &mut Vec<u8>) {
 pub fn ls(workdir: &Path, args: Option<&Value>) -> ToolResult {
     let raw_path = arg_str(args, "path");
     let limit = arg_usize(args, "limit").unwrap_or(DEFAULT_LS_LIMIT).max(1);
-    let path = resolve_path(workdir, raw_path);
+    let workdir = match canonical_workdir(workdir) {
+        Ok(dir) => dir,
+        Err(err) => return err,
+    };
+    let path = match resolve_confined(&workdir, raw_path) {
+        Ok(path) => path,
+        Err(err) => return err,
+    };
 
     let meta = match fs::metadata(&path) {
         Ok(m) => m,
-        Err(err) => return ToolResult::err(format!("{}: {err}", display_rel(workdir, &path))),
+        Err(err) => return ToolResult::err(format!("{}: {err}", display_rel(&workdir, &path))),
     };
     if !meta.is_dir() {
         return ToolResult::err(format!(
             "{} is not a directory; use `read` to inspect a file",
-            display_rel(workdir, &path)
+            display_rel(&workdir, &path)
         ));
     }
 
     let dir = match fs::read_dir(&path) {
         Ok(d) => d,
-        Err(err) => return ToolResult::err(format!("{}: {err}", display_rel(workdir, &path))),
+        Err(err) => return ToolResult::err(format!("{}: {err}", display_rel(&workdir, &path))),
     };
 
     let mut raw_entries = Vec::new();
@@ -318,26 +332,33 @@ pub fn find(workdir: &Path, args: Option<&Value>) -> ToolResult {
     let limit = arg_usize(args, "limit")
         .unwrap_or(DEFAULT_FIND_LIMIT)
         .max(1);
-    let root = resolve_path(workdir, raw_path);
+    let workdir = match canonical_workdir(workdir) {
+        Ok(dir) => dir,
+        Err(err) => return err,
+    };
+    let root = match resolve_confined(&workdir, raw_path) {
+        Ok(root) => root,
+        Err(err) => return err,
+    };
 
     let meta = match fs::metadata(&root) {
         Ok(m) => m,
-        Err(err) => return ToolResult::err(format!("{}: {err}", display_rel(workdir, &root))),
+        Err(err) => return ToolResult::err(format!("{}: {err}", display_rel(&workdir, &root))),
     };
     if !meta.is_dir() {
         return ToolResult::err(format!(
             "{} is not a directory",
-            display_rel(workdir, &root)
+            display_rel(&workdir, &root)
         ));
     }
     if let Err(err) = fs::read_dir(&root) {
-        return ToolResult::err(format!("{}: {err}", display_rel(workdir, &root)));
+        return ToolResult::err(format!("{}: {err}", display_rel(&workdir, &root)));
     }
 
     let mut results = Vec::new();
     let mut hit_limit = false;
     let mut ctx = FindContext {
-        workdir,
+        workdir: &workdir,
         root: &root,
         pattern: norm_pattern,
         matcher: GlobMatcher::new(norm_pattern),
@@ -461,23 +482,30 @@ pub fn grep(workdir: &Path, args: Option<&Value>) -> ToolResult {
     let limit = arg_usize(args, "limit")
         .unwrap_or(DEFAULT_GREP_LIMIT)
         .max(1);
-    let target = resolve_path(workdir, raw_path);
+    let workdir = match canonical_workdir(workdir) {
+        Ok(dir) => dir,
+        Err(err) => return err,
+    };
+    let target = match resolve_confined(&workdir, raw_path) {
+        Ok(target) => target,
+        Err(err) => return err,
+    };
 
     let meta = match fs::metadata(&target) {
         Ok(m) => m,
-        Err(err) => return ToolResult::err(format!("{}: {err}", display_rel(workdir, &target))),
+        Err(err) => return ToolResult::err(format!("{}: {err}", display_rel(&workdir, &target))),
     };
     if !meta.is_file() && !meta.is_dir() {
         return ToolResult::err(format!(
             "{} is not a regular file or directory",
-            display_rel(workdir, &target)
+            display_rel(&workdir, &target)
         ));
     }
 
     let opts = GrepOptions {
         pattern,
         target: &target,
-        workdir,
+        workdir: &workdir,
         glob,
         ignore_case,
         literal,
@@ -579,7 +607,7 @@ fn grep_with_rg(opts: &GrepOptions<'_>) -> Option<ToolResult> {
     };
 
     let mut cmd = Command::new("rg");
-    cmd.arg("--json").arg("--sort=path");
+    cmd.arg("--json").arg("--sort=path").arg("--no-follow");
     if opts.ignore_case {
         cmd.arg("-i");
     }
@@ -811,6 +839,9 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
 
 /// Pure-Rust fallback when `rg` is unavailable (matches substring literally).
 fn grep_fallback(opts: &GrepOptions<'_>) -> ToolResult {
+    if let Err(err) = verify_confined(opts.workdir, opts.target) {
+        return err;
+    }
     let needle = if opts.ignore_case {
         Cow::Owned(opts.pattern.to_ascii_lowercase())
     } else {
@@ -1090,25 +1121,64 @@ fn join_bounded(items: &[String], limit: usize, max_bytes: usize) -> (String, us
     (out, shown, by_bytes)
 }
 
-fn resolve_path(workdir: &Path, raw: Option<&str>) -> PathBuf {
+fn canonical_workdir(workdir: &Path) -> Result<PathBuf, ToolResult> {
+    fs::canonicalize(workdir)
+        .map_err(|err| ToolResult::err(format!("working directory {}: {err}", workdir.display())))
+}
+
+fn outside_error(workdir: &Path, requested: &str) -> ToolResult {
+    ToolResult::err(format!(
+        "path `{requested}` is outside the working directory {}",
+        workdir.display()
+    ))
+}
+
+fn confine_existing(
+    workdir: &Path,
+    candidate: &Path,
+    requested: &str,
+) -> Result<PathBuf, ToolResult> {
+    match fs::canonicalize(candidate) {
+        Ok(canonical) if canonical.starts_with(workdir) => Ok(canonical),
+        Ok(_) => Err(outside_error(workdir, requested)),
+        Err(err) => Err(ToolResult::err(format!(
+            "{}: {err}",
+            display_rel(workdir, candidate)
+        ))),
+    }
+}
+
+fn resolve_confined(workdir: &Path, raw: Option<&str>) -> Result<PathBuf, ToolResult> {
+    let (candidate, requested) = candidate_path(workdir, raw);
+    confine_existing(workdir, &candidate, &requested)
+}
+
+fn verify_confined(workdir: &Path, target: &Path) -> Result<(), ToolResult> {
+    let workdir = canonical_workdir(workdir)?;
+    let requested = display_rel(&workdir, target);
+    confine_existing(&workdir, target, &requested).map(|_| ())
+}
+
+fn candidate_path(workdir: &Path, raw: Option<&str>) -> (PathBuf, String) {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return workdir.to_path_buf();
+        return (workdir.to_path_buf(), ".".to_string());
     };
     let cleaned = raw.strip_prefix('@').unwrap_or(raw).trim();
     if cleaned.is_empty() {
-        return workdir.to_path_buf();
+        return (workdir.to_path_buf(), ".".to_string());
     }
     if let Ok(rest) = Path::new(cleaned).strip_prefix("~")
         && let Some(home) = crate::home_dir()
     {
-        return home.join(rest);
+        return (home.join(rest), cleaned.to_string());
     }
     let p = Path::new(cleaned);
-    if p.is_absolute() {
+    let candidate = if p.is_absolute() {
         p.to_path_buf()
     } else {
         workdir.join(p)
-    }
+    };
+    (candidate, cleaned.to_string())
 }
 
 fn display_rel(workdir: &Path, path: &Path) -> String {
@@ -2213,6 +2283,54 @@ mod tests {
             big_res.output
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grep_fallback_rejects_targets_outside_workdir() {
+        let dir = temp_workspace("grep-fb-confine");
+        let outside = temp_workspace("grep-fb-confine-outside");
+        fs::write(outside.join("secret.txt"), "TOP_SECRET_OUTSIDE\n").expect("write");
+
+        let opts = GrepOptions {
+            pattern: "TOP_SECRET_OUTSIDE",
+            target: &outside,
+            workdir: &dir,
+            glob: None,
+            ignore_case: false,
+            literal: true,
+            context: 0,
+            limit: 10,
+        };
+        let res = grep_fallback(&opts);
+        assert!(res.is_error, "{}", res.output);
+        assert!(
+            res.output.contains("outside the working directory"),
+            "{}",
+            res.output
+        );
+        assert!(!res.output.contains("TOP_SECRET_OUTSIDE"), "{}", res.output);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = dir.join("escape-link.txt");
+            symlink(outside.join("secret.txt"), &link).expect("symlink");
+            let link_opts = GrepOptions {
+                target: &link,
+                ..opts
+            };
+            let res = grep_fallback(&link_opts);
+            assert!(res.is_error, "{}", res.output);
+            assert!(
+                res.output.contains("outside the working directory"),
+                "{}",
+                res.output
+            );
+            assert!(!res.output.contains("TOP_SECRET_OUTSIDE"), "{}", res.output);
+        }
+
+        let _ = fs::remove_dir_all(&outside);
         let _ = fs::remove_dir_all(&dir);
     }
 
