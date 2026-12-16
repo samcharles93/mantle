@@ -8,7 +8,10 @@
 //! the row were split over eight SMs). A no-op-sized add gives the launch floor
 //! each figure should be read against.
 //!
-//! Ignored: they need the model corpus and print numbers rather than assert.
+//! Ignored: they need a GPU and print numbers rather than assert. Shapes come
+//! from each container's HF config section; where the container is too large
+//! to copy to the GPU host, `<prefix>.config.json` in the model directory
+//! (that section's bytes, extracted) stands in for it.
 //!
 //! ```sh
 //! cargo test --release --manifest-path cuda/Cargo.toml residual_timing -- --ignored --nocapture --test-threads=1
@@ -17,7 +20,8 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use mantle_engine::loader::open_container;
+use mantle_model::arch::load_hf_config_bytes;
+use mcf::SectionType;
 
 use crate::graph::capture_graph;
 use crate::{
@@ -40,12 +44,13 @@ struct Shape {
     eps: f32,
 }
 
-/// The smallest container in the model directory whose name starts with
-/// `prefix`. Quantisations of one model share a config, so any will do.
-fn container(prefix: &str) -> Option<PathBuf> {
+/// The HF config of the model named by `prefix`, and where it came from: the
+/// smallest container whose name starts with `prefix` (quantisations of one
+/// model share a config), else `<prefix>.config.json`.
+fn config(prefix: &str) -> Option<(String, Vec<u8>)> {
     let dir = mantle_testkit::model_dir();
-    let entries = std::fs::read_dir(&dir).ok()?;
-    entries
+    let smallest = std::fs::read_dir(&dir)
+        .ok()?
         .filter_map(Result::ok)
         .filter(|e| {
             let name = e.file_name();
@@ -54,20 +59,34 @@ fn container(prefix: &str) -> Option<PathBuf> {
         })
         .filter_map(|e| Some((e.metadata().ok()?.len(), e.path())))
         .min()
-        .map(|(_, path)| path)
+        .map(|(_, path)| path);
+    if let Some(path) = smallest {
+        let file = mcf::File::map(&path).expect("map container");
+        let section = file
+            .section(SectionType::HF_CONFIG_JSON)
+            .expect("HF config section");
+        let limit = mcf::section_size_limit(SectionType::HF_CONFIG_JSON).unwrap_or(16 << 20);
+        let bytes = file
+            .section_data_bounded(section, limit)
+            .expect("config bytes")
+            .to_vec();
+        return Some((path.file_name()?.to_string_lossy().into_owned(), bytes));
+    }
+    let extracted: PathBuf = dir.join(format!("{prefix}.config.json"));
+    let bytes = std::fs::read(&extracted).ok()?;
+    Some((extracted.file_name()?.to_string_lossy().into_owned(), bytes))
 }
 
 fn shape(prefix: &str) -> Option<Shape> {
-    let Some(path) = container(prefix) else {
-        mantle_testkit::skip!("skipping {prefix} timing: no container in model dir");
+    let Some((name, bytes)) = config(prefix) else {
+        mantle_testkit::skip!("skipping {prefix} timing: no container or config in model dir");
         return None;
     };
-    let opened = open_container(&path).expect("open container");
-    let cfg = &opened.config;
+    let cfg = load_hf_config_bytes(&bytes).expect("parse config");
     let layers = usize::try_from(cfg.num_hidden_layers).expect("layers");
     let block = usize::try_from(cfg.n_layers_per_attn_res_block.max(1)).expect("block");
     Some(Shape {
-        name: path.file_name()?.to_string_lossy().into_owned(),
+        name,
         hidden: usize::try_from(cfg.hidden_size).expect("hidden"),
         max_rows: layers.div_ceil(block) + 1,
         eps: cfg.rms_norm_eps as f32,
