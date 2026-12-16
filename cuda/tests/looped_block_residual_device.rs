@@ -11,10 +11,10 @@ use mantle_cuda::{
     AttentionBiasInputs, AttentionSplits, Blas, Cuda, DeviceModel, DeviceOptions, MoePlacement,
     NativeExpertWeights, NativeRoutedBatchScratch, RoutedActivation, RoutedScratch,
     attention_batch_mixed_biased, attention_decode_mixed_biased, block_residual_multi,
-    block_residual_multi_into,
-    causal_short_conv_dynamic, causal_short_conv_static, l2_clip_headwise, log_scale_positions,
-    mul_sigmoid, rms0_concat_pair, rms0_headwise, routed_ffn, routed_ffn_batch, store_kv_pairs_f16,
-    store_kv_q8_rows, tanh_gated_blend, tanh_gated_blend_in_place,
+    block_residual_multi_into, causal_short_conv_dynamic, causal_short_conv_static,
+    l2_clip_headwise, log_scale_positions, mul_sigmoid, rms0_concat_pair, rms0_headwise,
+    routed_ffn, routed_ffn_batch, store_kv_pairs_f16, store_kv_q8_rows, tanh_gated_blend,
+    tanh_gated_blend_in_place,
 };
 use mantle_engine::RouterScore;
 use mantle_engine::generate::Model as _;
@@ -80,8 +80,7 @@ fn cpu_block_residual(
         let mut normed = vec![0.0f32; rows * hidden];
         let mut token_outs = vec![vec![0.0f32; hidden]; n_queries];
         {
-            let mut views: Vec<&mut [f32]> =
-                token_outs.iter_mut().map(Vec::as_mut_slice).collect();
+            let mut views: Vec<&mut [f32]> = token_outs.iter_mut().map(Vec::as_mut_slice).collect();
             block_attention_residual_multi(&flat, rows, &q_views, 1e-6, &mut normed, &mut views)
                 .expect("cpu block residual");
         }
