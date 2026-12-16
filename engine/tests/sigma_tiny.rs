@@ -554,6 +554,54 @@ impl StepObserver for Recorder {
 }
 
 #[test]
+fn one_guided_pass_equals_the_two_branch_passes() {
+    // The batched pass shares projections between the branches, but each row's
+    // arithmetic is its own: the conditional half must match a prefix block and
+    // the unconditional half a prefix-free block, bit for bit, or the halves
+    // are leaking into each other or sitting at the wrong positions.
+    let fixture = fixture();
+    let case = &fixture.denoise;
+    let mut sigma = Sigma::load(tiny_path(), 0).expect("load sigma");
+    sigma.model.reset();
+    let _ = sigma.model.prefill(&case.prefix_ids).expect("prefix");
+    let h = flatten3(&case.h);
+    let h_uncond = flatten3(&case.h_uncond);
+    let cond = sigma.block_cond(&h).expect("prefix block");
+    let uncond = sigma.block_isolated(&h_uncond).expect("prefix-free block");
+
+    let mut both = h.clone();
+    both.extend_from_slice(&h_uncond);
+    let guided =
+        mantle_engine::prefill::block_guided(&mut sigma.model, &both).expect("guided block");
+    assert_eq!(guided.len(), cond.len() + uncond.len());
+    let (got_cond, got_uncond) = guided.split_at(cond.len());
+    assert_eq!(
+        max_abs(got_cond, &cond),
+        0.0,
+        "conditional half differs from the prefix block"
+    );
+    assert_eq!(
+        max_abs(got_uncond, &uncond),
+        0.0,
+        "unconditional half differs from the prefix-free block"
+    );
+    // The two branches really differ here, so equality above is not two
+    // copies of one answer.
+    assert!(
+        max_abs(&cond, &uncond) > 1e-3,
+        "the branches did not differ"
+    );
+    // The unconditional half must not write into the layer caches: a prefix
+    // block run after the guided pass still sees the committed prefix.
+    let again = sigma.block_cond(&h).expect("prefix block after");
+    assert_eq!(
+        max_abs(&again, &cond),
+        0.0,
+        "the guided pass overwrote the committed prefix"
+    );
+}
+
+#[test]
 fn the_ddim_run_replays_the_reference_from_its_noise() {
     let fixture = fixture();
     let run = &fixture.ddim;

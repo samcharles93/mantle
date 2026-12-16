@@ -1127,7 +1127,7 @@ pub(crate) fn block_non_causal(
 /// - a non-causal short convolution. [`non_causal_ineligible`] refuses recurrent
 ///   layers rather than running a causal filter over a bidirectional span.
 pub fn block_bidirectional(model: &mut Model, rows: &[f32]) -> Result<Vec<f32>, ForwardError> {
-    block_rows(model, rows, false)
+    block_rows(model, rows, BlockPrefix::Cached)
 }
 
 /// The same bidirectional span with no prefix: the row group sees only itself.
@@ -1140,7 +1140,16 @@ pub fn block_bidirectional(model: &mut Model, rows: &[f32]) -> Result<Vec<f32>, 
 /// does not cancel the way relative RoPE angles do; the fresh caches simply
 /// address the span from slot 0.
 pub fn block_without_prefix(model: &mut Model, rows: &[f32]) -> Result<Vec<f32>, ForwardError> {
-    block_rows(model, rows, true)
+    block_rows(model, rows, BlockPrefix::Without)
+}
+
+/// Both guidance branches of a block in one pass. `rows` is the conditional
+/// block followed by the unconditional one, the same number of rows each and
+/// at the same positions: the first half is [`block_bidirectional`] and the
+/// second [`block_without_prefix`], with every projection run once over both.
+/// Returns the hidden rows in the same order.
+pub fn block_guided(model: &mut Model, rows: &[f32]) -> Result<Vec<f32>, ForwardError> {
+    block_rows(model, rows, BlockPrefix::Guided)
 }
 
 /// Causal encode of `tokens` at their own positions: K/V written, `Pos`
@@ -1215,10 +1224,22 @@ pub(crate) fn encode_clean(model: &mut Model, tokens: &[i32]) -> Result<Vec<f32>
         .ok_or_else(|| shape_error("clean encode", "hidden rows were not captured"))
 }
 
+/// What a continuous block attends besides itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockPrefix {
+    /// The committed prefix in the layer caches.
+    Cached,
+    /// Nothing: the rows see only each other.
+    Without,
+    /// Two halves at the same positions, the first `Cached` and the second
+    /// `Without`, sharing every projection in one pass.
+    Guided,
+}
+
 fn block_rows(
     model: &mut Model,
     rows: &[f32],
-    without_prefix: bool,
+    prefix: BlockPrefix,
 ) -> Result<Vec<f32>, ForwardError> {
     let hidden = model.dims.hidden;
     if hidden == 0 || !rows.len().is_multiple_of(hidden) {
@@ -1227,16 +1248,22 @@ fn block_rows(
             format!("{} values are not whole rows of {hidden}", rows.len()),
         ));
     }
-    let n = rows.len() / hidden;
-    if !(2..=model.max_batch).contains(&n) {
+    let total = rows.len() / hidden;
+    let (n, min_rows) = match prefix {
+        BlockPrefix::Guided => (total / 2, 4),
+        _ => (total, 2),
+    };
+    if !(min_rows..=model.max_batch).contains(&total)
+        || (prefix == BlockPrefix::Guided && !total.is_multiple_of(2))
+    {
         return Err(shape_error(
             "continuous block",
-            format!("{n} rows outside [2,{}]", model.max_batch),
+            format!("{total} rows outside [{min_rows},{}]", model.max_batch),
         ));
     }
     if let Some(reason) = ineligible_reason(
         &model.instance,
-        &vec![0i32; n],
+        &vec![0i32; total],
         model.pos,
         model.max_context(),
         model.scratch.scores.len(),
@@ -1255,14 +1282,24 @@ fn block_rows(
         });
     }
 
+    // Empty caches addressed from slot 0, for a prefix-free span.
+    let fresh = |model: &Model| -> Vec<AttnCache> {
+        model
+            .instance
+            .layers
+            .iter()
+            .map(|layer| {
+                let cache = &layer.attn_cache;
+                AttnCache::new(cache.dtype(), cache.kv_stride(), n)
+            })
+            .collect()
+    };
     // Cache slots written by this pass, the model position of the first row,
     // and the caches swapped in for a prefix-free span.
-    let (start_pos, position_offset, caches) = if without_prefix {
-        let mut saved = Vec::with_capacity(model.instance.layers.len());
-        for layer in &mut model.instance.layers {
-            let cache = &layer.attn_cache;
-            let fresh = AttnCache::new(cache.dtype(), cache.kv_stride(), n);
-            saved.push(std::mem::replace(&mut layer.attn_cache, fresh));
+    let (start_pos, position_offset, caches) = if prefix == BlockPrefix::Without {
+        let mut saved = fresh(model);
+        for (layer, cache) in model.instance.layers.iter_mut().zip(saved.iter_mut()) {
+            std::mem::swap(&mut layer.attn_cache, cache);
         }
         (0, model.pos, Some(saved))
     } else {
@@ -1282,6 +1319,10 @@ fn block_rows(
         }
         (model.pos, 0, None)
     };
+    let mut isolated = match prefix {
+        BlockPrefix::Guided => Some(fresh(model)),
+        _ => None,
+    };
 
     preflight_caches(&mut model.instance, start_pos, n);
     let mut local;
@@ -1297,25 +1338,51 @@ fn block_rows(
         let batch = match batch.as_mut() {
             Some(batch) => batch,
             None => {
-                local = BatchScratch::new(instance, n).ok_or_else(|| {
+                local = BatchScratch::new(instance, total).ok_or_else(|| {
                     shape_error("continuous block", "cannot allocate a batch scratch")
                 })?;
                 &mut local
             }
         };
-        run_chunks(
-            instance,
-            scratch,
-            batch,
-            config,
-            hidden_taps,
-            Input::Rows { data: rows, hidden },
-            start_pos,
-            position_offset,
-            Emit::None,
-            true,
-            true,
-        )
+        match isolated.as_deref_mut() {
+            Some(isolated) => {
+                // One chunk: `total` is within `max_batch`, checked above.
+                let mut hidden_rows = Vec::new();
+                chunk_forward(
+                    instance,
+                    scratch,
+                    batch,
+                    config,
+                    hidden_taps,
+                    Input::Rows { data: rows, hidden },
+                    BatchTarget::Prefill {
+                        start_pos,
+                        position_offset,
+                        non_causal: true,
+                        isolated: Some(isolated),
+                    },
+                    Emit::None,
+                    Some(&mut hidden_rows),
+                )
+                .map(|_| ChunkResult {
+                    rows: Vec::new(),
+                    hidden: Some(hidden_rows),
+                })
+            }
+            None => run_chunks(
+                instance,
+                scratch,
+                batch,
+                config,
+                hidden_taps,
+                Input::Rows { data: rows, hidden },
+                start_pos,
+                position_offset,
+                Emit::None,
+                true,
+                true,
+            ),
+        }
     };
     if let Some(saved) = caches {
         for (layer, cache) in model.instance.layers.iter_mut().zip(saved) {
@@ -1455,6 +1522,7 @@ fn run_chunks(
                 start_pos: start_pos + start,
                 position_offset,
                 non_causal,
+                isolated: None,
             },
             chunk_emit,
             if capture_hidden {
@@ -1494,6 +1562,12 @@ enum BatchTarget<'a, 'b> {
         /// keeping the absolute positions it stands in for.
         position_offset: usize,
         non_causal: bool,
+        /// One empty cache per layer when the batch is two halves at the same
+        /// positions: the first attends the prefix and stores into the layer
+        /// caches, the second sees only itself through these. Guidance runs
+        /// its conditional and unconditional branches this way, so both share
+        /// every projection. Only valid with `non_causal`.
+        isolated: Option<&'a mut [AttnCache]>,
     },
     Decode {
         seqs: &'a mut [&'b mut SequenceState],
@@ -1507,12 +1581,34 @@ impl<'b> BatchTarget<'_, 'b> {
                 start_pos,
                 position_offset,
                 non_causal,
+                isolated,
             } => BatchTarget::Prefill {
                 start_pos: *start_pos,
                 position_offset: *position_offset,
                 non_causal: *non_causal,
+                isolated: isolated.as_deref_mut(),
             },
             Self::Decode { seqs } => BatchTarget::Decode { seqs },
+        }
+    }
+
+    /// Model position of row `r`, for RoPE and the llama 4 query scale. The
+    /// isolated half repeats the first half's positions.
+    fn row_pos(&self, r: usize, n: usize) -> usize {
+        match self {
+            Self::Prefill {
+                start_pos,
+                position_offset,
+                isolated,
+                ..
+            } => {
+                let r = match isolated {
+                    Some(_) if r >= n / 2 => r - n / 2,
+                    _ => r,
+                };
+                start_pos + position_offset + r
+            }
+            Self::Decode { seqs } => seqs[r].pos,
         }
     }
 
@@ -2380,14 +2476,7 @@ fn attention_block(
             let (inv_freq, rope_scale) = layer.rope(instance);
             if !inv_freq.is_empty() {
                 for r in 0..n {
-                    let pos = match &target {
-                        BatchTarget::Prefill {
-                            start_pos,
-                            position_offset,
-                            ..
-                        } => start_pos + position_offset + r,
-                        BatchTarget::Decode { seqs } => seqs[r].pos,
-                    };
+                    let pos = target.row_pos(r, n);
                     apply_rope_checked(
                         &mut q[r * q_dim..(r + 1) * q_dim],
                         n_head,
@@ -2412,15 +2501,7 @@ fn attention_block(
         // row's own position like the reference. Identity below original_max.
         if let Some(query_scale) = layer.llama4_query_scale {
             for r in 0..n {
-                let pos = match &target {
-                    BatchTarget::Prefill {
-                        start_pos,
-                        position_offset,
-                        ..
-                    } => start_pos + position_offset + r,
-                    BatchTarget::Decode { seqs } => seqs[r].pos,
-                };
-                let factor = query_scale.at(pos);
+                let factor = query_scale.at(target.row_pos(r, n));
                 for value in &mut q[r * q_dim..(r + 1) * q_dim] {
                     *value *= factor;
                 }
@@ -2537,9 +2618,62 @@ fn attention_block(
             start_pos,
             position_offset,
             non_causal,
+            isolated,
         } => {
             let _ = position_offset;
-            if instance.layers[index].qsa_indexer.is_some() {
+            if let Some(caches) = isolated {
+                if !non_causal
+                    || instance.layers[index].qsa_indexer.is_some()
+                    || !n.is_multiple_of(2)
+                {
+                    return Err(shape_error(
+                        &format!("layer {index}"),
+                        "an isolated half needs an even, non-causal batch without indexed attention",
+                    ));
+                }
+                let half = n / 2;
+                for r in 0..half {
+                    store_row(instance, index, start_pos, r, kv_stride, &k[..], &v[..]);
+                }
+                let last = (start_pos + half - 1) % cache_len;
+                instance.layers[index].attn_cache.ensure_pos(last);
+                attend_rows(
+                    instance,
+                    softcap,
+                    index,
+                    start_pos,
+                    half,
+                    &q[..],
+                    &mut attn[..],
+                    true,
+                );
+                // The second half addresses its own cache from slot 0, exactly
+                // as a prefix-free block does with its caches swapped in.
+                std::mem::swap(&mut instance.layers[index].attn_cache, &mut caches[index]);
+                for r in 0..half {
+                    store_row(
+                        instance,
+                        index,
+                        0,
+                        r,
+                        kv_stride,
+                        &k[half * kv_stride..],
+                        &v[half * kv_stride..],
+                    );
+                }
+                instance.layers[index].attn_cache.ensure_pos(half - 1);
+                attend_rows(
+                    instance,
+                    softcap,
+                    index,
+                    0,
+                    half,
+                    &q[half * q_dim..],
+                    &mut attn[half * q_dim..],
+                    true,
+                );
+                std::mem::swap(&mut instance.layers[index].attn_cache, &mut caches[index]);
+            } else if instance.layers[index].qsa_indexer.is_some() {
                 // Indexed attention advances its indexer one position at a
                 // time, so each row stores its key, selects, and attends in
                 // the token path's order.

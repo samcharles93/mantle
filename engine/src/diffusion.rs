@@ -22,7 +22,7 @@ use std::path::Path;
 use crate::forward::{ForwardError, Model as ForwardModel, Scratch};
 use crate::loader::{LoadError, LoadOptions, load_mat, load_model_with_config};
 use crate::model::ModelFile;
-use crate::prefill::{block_bidirectional, block_without_prefix, project_rows};
+use crate::prefill::{block_bidirectional, block_guided, block_without_prefix, project_rows};
 use crate::runtime::Weight;
 use mantle_model::load_hf_config_bytes;
 use mcf::SectionType;
@@ -396,38 +396,39 @@ impl Sigma {
         if self.capture {
             out.h = h.clone();
         }
-        self.evaluate_block(&h, rows, z, alpha, sigma_sq, &mut out)?;
-        out.nfe = 1;
-        if guidance != 1.0 {
-            let mut uncond = Denoise::default();
-            let hidden_u = block_without_prefix(&mut self.model, &h_uncond)?;
-            self.finish_block(&hidden_u, rows, z, alpha, sigma_sq, &mut uncond)?;
-            out.nfe = 2;
-            out.x_guided = uncond
-                .x_cond
-                .iter()
-                .zip(&out.x_cond)
-                .map(|(u, c)| u + guidance * (c - u))
-                .collect();
-        } else {
+        if guidance == 1.0 {
+            let hidden_rows = block_bidirectional(&mut self.model, &h)?;
+            self.finish_block(&hidden_rows, rows, z, alpha, sigma_sq, &mut out)?;
+            out.nfe = 1;
             out.x_guided = out.x_cond.clone();
+            return Ok(out);
         }
-        Ok(out)
-    }
 
-    /// Conditional branch: the block with the clean prefix, head, prior and
-    /// embedding reduction.
-    fn evaluate_block(
-        &mut self,
-        h: &[f32],
-        rows: usize,
-        z: &[f64],
-        alpha: f64,
-        sigma_sq: f64,
-        out: &mut Denoise,
-    ) -> Result<(), ForwardError> {
-        let hidden = block_bidirectional(&mut self.model, h)?;
-        self.finish_block(&hidden, rows, z, alpha, sigma_sq, out)
+        // Both branches in one pass: the conditional block over the prefix and
+        // the unconditional one with none, at the same positions, so every
+        // weight is read once per step instead of twice.
+        let mut both = h;
+        both.extend_from_slice(&h_uncond);
+        let hidden_rows = block_guided(&mut self.model, &both)?;
+        let (normed, logits) = self.head_logits(&hidden_rows, 2 * rows)?;
+        let split = rows * self.vocab;
+        let (logits, logits_u) = logits.split_at(split);
+        let x_uncond = self
+            .mean_estimate(logits_u.to_vec(), rows, z, alpha, sigma_sq)
+            .1;
+        let (logits, x_cond) = self.mean_estimate(logits.to_vec(), rows, z, alpha, sigma_sq);
+        if self.capture {
+            out.hidden = normed[..rows * self.hidden].to_vec();
+        }
+        out.nfe = 2;
+        out.x_guided = x_uncond
+            .iter()
+            .zip(&x_cond)
+            .map(|(u, c)| u + guidance * (c - u))
+            .collect();
+        out.x_cond = x_cond;
+        out.logits = logits;
+        Ok(out)
     }
 
     /// Head and prior on block rows, then `softmax @ E`.
@@ -440,9 +441,27 @@ impl Sigma {
         sigma_sq: f64,
         out: &mut Denoise,
     ) -> Result<(), ForwardError> {
+        let (normed, logits) = self.head_logits(hidden_rows, rows)?;
+        // The encoder's output is the final norm applied to the residual stream;
+        // the head reads that, not the raw rows.
+        if self.capture {
+            out.hidden = normed;
+        }
+        let (logits, x_cond) = self.mean_estimate(logits, rows, z, alpha, sigma_sq);
+        out.x_cond = x_cond;
+        out.logits = logits;
+        Ok(())
+    }
+
+    /// The final norm and the head over `rows` encoder rows: the normed rows
+    /// and their `[rows, vocab]` logits.
+    fn head_logits(
+        &mut self,
+        hidden_rows: &[f32],
+        rows: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>), ForwardError> {
         let width = self.hidden;
         let vocab = self.vocab;
-        let ed = self.config.embed_dim;
         let instance = self.model.instance();
         let norm = instance
             .head_input
@@ -465,13 +484,6 @@ impl Sigma {
                 eps,
             );
         }
-
-        // The encoder's output is the final norm applied to the residual stream;
-        // the head reads that, not the raw rows.
-        if self.capture {
-            out.hidden = normed.clone();
-        }
-
         // The head is a plain [vocab, hidden] projection of the normed rows.
         let mut logits = vec![0.0f32; rows * vocab];
         project(
@@ -481,14 +493,25 @@ impl Sigma {
             &normed,
             rows,
         )?;
+        Ok((normed, logits))
+    }
 
+    /// The output prior added to one branch's logits, then `softmax @ E`: the
+    /// logits as the readout sees them and the branch's mean estimate.
+    fn mean_estimate(
+        &self,
+        mut logits: Vec<f32>,
+        rows: usize,
+        z: &[f64],
+        alpha: f64,
+        sigma_sq: f64,
+    ) -> (Vec<f32>, Vec<f64>) {
+        let (vocab, ed) = (self.vocab, self.config.embed_dim);
         if !self.config.replaid_disable_output_prior {
             add_prior(&mut logits, z, rows, vocab, ed, alpha / sigma_sq, &self.e);
         }
-
-        out.x_cond = softmax_e(&logits, &self.e, rows, vocab, ed);
-        out.logits = logits;
-        Ok(())
+        let x = softmax_e(&logits, &self.e, rows, vocab, ed);
+        (logits, x)
     }
 }
 
