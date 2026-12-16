@@ -20,22 +20,42 @@
 // rounding boundary). `shmem` holds one float per thread, at most 256, and must
 // not be reused by another call.
 __device__ __forceinline__ float df_block_sum(float v, float *shmem) {
+  // Each warp folds its 32 values with shuffles, warp 0 folds the per-warp
+  // sums, and every thread reads the total: two barriers whatever the block
+  // size, where a tree over shared memory takes one per halving.
   const int tid = threadIdx.x;
-  shmem[tid] = v;
-  __syncthreads();
-  for (int s = blockDim.x / 2; s >= DF_WARP; s >>= 1) {
-    if (tid < s)
-      shmem[tid] += shmem[tid + s];
-    __syncthreads();
-  }
-  // The last five levels pair lane l with lane l + s inside one warp, which
-  // is what a shuffle down does, without a barrier per level. Every warp
-  // repeats it so each thread has the total.
-  float total = shmem[tid & (DF_WARP - 1)];
+  const int lane = tid & (DF_WARP - 1);
+  const int warp = tid / DF_WARP;
+  const int warps = blockDim.x / DF_WARP;
 #pragma unroll
   for (int s = DF_WARP / 2; s > 0; s >>= 1)
-    total += __shfl_down_sync(0xffffffffu, total, s);
-  return __shfl_sync(0xffffffffu, total, 0);
+    v += __shfl_down_sync(0xffffffffu, v, s);
+  if (lane == 0)
+    shmem[warp] = v;
+  __syncthreads();
+  if (warp == 0) {
+    float total = lane < warps ? shmem[lane] : 0.0f;
+#pragma unroll
+    for (int s = DF_WARP / 2; s > 0; s >>= 1)
+      total += __shfl_down_sync(0xffffffffu, total, s);
+    if (lane == 0)
+      shmem[DF_WARP] = total;
+  }
+  __syncthreads();
+  return shmem[DF_WARP];
+}
+
+// The most threads the fused residual + RMSNorm kernel launches with.
+#define DF_ROW_THREADS_MAX 1024
+
+// The block size for a single decode row of `n`. One block does the row, so
+// each thread's share of the quantise (one warp-wide block of 32 per element
+// it holds) runs serially; up to 1024 threads keep that share at two.
+static __host__ int df_row_threads(int n) {
+  int threads = 256;
+  while (threads < DF_ROW_THREADS_MAX && (n + threads - 1) / threads > 2)
+    threads *= 2;
+  return threads;
 }
 
 // The block size the standalone RMSNorm kernels pick for a vector of `n`.
@@ -77,8 +97,8 @@ __global__ void df_residual_rmsnorm_kernel(
     float *__restrict__ out, int8_t *__restrict__ xq, float *__restrict__ xs,
     int n, int quant_cols, float eps, float res_scale, int round_x,
     int round_norm) {
-  __shared__ float red_post[256];
-  __shared__ float red_norm[256];
+  __shared__ float red_post[DF_WARP + 1];
+  __shared__ float red_norm[DF_WARP + 1];
   const size_t row = MultiRow ? static_cast<size_t>(blockIdx.x) : 0;
   const size_t row_off = MultiRow ? row * static_cast<size_t>(n) : 0;
   const int tid = threadIdx.x;
@@ -461,7 +481,8 @@ int mantleCudaDecodeResidualRmsNormRows(
   if (!x || !norm_w || !out || n <= 0 || n_rows <= 0 ||
       (xq && (!xs || quant_cols <= 0 || quant_cols > n)))
     return cudaErrorInvalidValue;
-  const int threads = df_norm_threads(n);
+  // Only the quantise has per-element serial work worth more threads.
+  const int threads = n_rows == 1 && xq ? df_row_threads(n) : df_norm_threads(n);
   const int per_thread = (n + threads - 1) / threads;
   const unsigned grid = static_cast<unsigned>(n_rows);
 #define DF_LAUNCH(K)                                                          \

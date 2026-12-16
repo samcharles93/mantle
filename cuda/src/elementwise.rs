@@ -1186,6 +1186,14 @@ pub fn block_residual_rmsnorm_quant(
             format!("rows {rows} must be in 1..=16"),
         ));
     }
+    // The kernel holds the row in registers, at most 16 elements per thread
+    // of a 1024-thread block.
+    if hidden > 16 * 1024 {
+        return Err(CudaError::invalid(
+            OP,
+            format!("hidden {hidden} exceeds the single-block limit of 16384"),
+        ));
+    }
     cur.require_len(hidden, OP)?;
     query.require_len(hidden, OP)?;
     normed_out.require_len(hidden, OP)?;

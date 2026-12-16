@@ -78,15 +78,16 @@ __device__ __forceinline__ void block_residual_compute_weights(
     float (*weights)[MAX_ROWS],
     float* inv_rms
 ) {
-    constexpr int NUM_WARPS = 16;
+    // Up to 32 warps (1024 threads); the block size decides how many there are.
+    const int num_warps = blockDim.x >> 5;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    __shared__ float warp_buf[NUM_WARPS][NQ + 1];
+    __shared__ float warp_buf[32][NQ + 1];
     const float scale = rsqrtf((float)hidden);
 
     // Pass 1: assign at least one warp per boundary row so all rows run concurrently.
-    const int warps_per_row = NUM_WARPS / rows;
+    const int warps_per_row = num_warps / rows;
     const int r = warp / warps_per_row;
     const int w_in_row = warp - r * warps_per_row;
     if (r < rows) {
@@ -308,7 +309,10 @@ __global__ void block_residual_multi_f32_kernel(
     }
 }
 
-template <int MAX_ROWS>
+// One block per decode row. Element i = tid + k * blockDim stays in a
+// register from the mix through the norm, so the row is never read back, and
+// for a fixed k one warp owns 32 consecutive elements: exactly one int8 block.
+template <int MAX_ROWS, int K>
 __global__ void block_residual_rmsnorm_quant_f32_kernel(
     const float* __restrict__ stack,
     const float* __restrict__ cur,
@@ -327,7 +331,7 @@ __global__ void block_residual_rmsnorm_quant_f32_kernel(
     const int tid = threadIdx.x;
     __shared__ float inv_rms[MAX_ROWS];
     __shared__ float weights[1][MAX_ROWS];
-    __shared__ float red_buf[16];
+    __shared__ float red_buf[32];
 
     const bool vec4_p1 = ((hidden & 3) == 0) && ((stack_row_stride & 3) == 0)
         && (((uintptr_t)cur & 15) == 0) && (((uintptr_t)query & 15) == 0)
@@ -336,54 +340,45 @@ __global__ void block_residual_rmsnorm_quant_f32_kernel(
     block_residual_compute_weights<MAX_ROWS, 1>(
         stack, cur, query, res_eps, rows, hidden, stack_row_stride, 0, vec4_p1, weights, inv_rms);
 
+    float acc[K];
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+        acc[k] = 0.0f;
+    }
+    for (int row = 0; row < rows; ++row) {
+        const float* row_ptr = (row < rows - 1) ? (stack + (int64_t)row * stack_row_stride) : cur;
+        const float w = weights[0][row];
+#pragma unroll
+        for (int k = 0; k < K; ++k) {
+            const int i = tid + k * blockDim.x;
+            if (i < hidden) {
+                acc[k] = fmaf(w, row_ptr[i], acc[k]);
+            }
+        }
+    }
     float sum_sq = 0.0f;
-    if (vec4_p1 && (((uintptr_t)normed_out & 15) == 0)
-        && (!raw_out || (((uintptr_t)raw_out & 15) == 0))) {
-        const int hidden4 = hidden >> 2;
-        for (int i4 = tid; i4 < hidden4; i4 += blockDim.x) {
-            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            for (int row = 0; row < rows; ++row) {
-                const float* row_ptr = (row < rows - 1) ? (stack + (int64_t)row * stack_row_stride) : cur;
-                const float4 v = reinterpret_cast<const float4*>(row_ptr)[i4];
-                const float w = weights[0][row];
-                acc.x = fmaf(w, v.x, acc.x);
-                acc.y = fmaf(w, v.y, acc.y);
-                acc.z = fmaf(w, v.z, acc.z);
-                acc.w = fmaf(w, v.w, acc.w);
-            }
-            reinterpret_cast<float4*>(normed_out)[i4] = acc;
-            if (raw_out != nullptr) {
-                reinterpret_cast<float4*>(raw_out)[i4] = acc;
-            }
-            sum_sq += acc.x * acc.x + acc.y * acc.y + acc.z * acc.z + acc.w * acc.w;
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+        const int i = tid + k * blockDim.x;
+        if (i < hidden && raw_out != nullptr) {
+            raw_out[i] = acc[k];
         }
-    } else {
-        for (int i = tid; i < hidden; i += blockDim.x) {
-            float acc = 0.0f;
-            for (int row = 0; row < rows; ++row) {
-                const float* row_ptr = (row < rows - 1) ? (stack + (int64_t)row * stack_row_stride) : cur;
-                acc = fmaf(weights[0][row], row_ptr[i], acc);
-            }
-            normed_out[i] = acc;
-            if (raw_out != nullptr) {
-                raw_out[i] = acc;
-            }
-            sum_sq += acc * acc;
-        }
+        sum_sq += acc[k] * acc[k];
     }
     const float total_sq = block_reduce_sum(sum_sq, red_buf);
     const float norm_scale = rsqrtf(total_sq / (float)hidden + norm_eps);
 
-    for (int base = 0; base < hidden; base += blockDim.x) {
-        const int i = base + tid;
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+        const int i = tid + k * blockDim.x;
         const int valid = i < hidden;
         float val = 0.0f;
         if (valid) {
-            val = normed_out[i] * norm_scale * norm_weight[i];
+            val = acc[k] * norm_scale * norm_weight[i];
             normed_out[i] = val;
         }
         if (xq != nullptr) {
-            const int warp_base = base + (tid & ~31);
+            const int warp_base = k * blockDim.x + (tid & ~31);
             if (warp_base < hidden) {
                 mantle_quantize_block_32(val, valid, tid & 31, xq, xs, warp_base >> 5);
             }
@@ -1198,9 +1193,32 @@ int mantleCudaBlockResidualRmsNormQuantF32(
     if (xq && !xs) {
         return cudaErrorInvalidValue;
     }
-    block_residual_rmsnorm_quant_f32_kernel<16><<<1, 512, 0, stream>>>(
-        stack, cur, query, normed_out, raw_out, norm_weight, xq, xs, res_eps, norm_eps, rows,
-        hidden, stack_row_stride);
+    // At least 256 threads, doubling to 1024 until each holds at most two
+    // elements: the quantise runs one warp-wide block per element a thread
+    // holds, serially.
+    int threads = 256;
+    while (threads < 1024 && (hidden + threads - 1) / threads > 2) {
+        threads *= 2;
+    }
+    const int per_thread = (hidden + threads - 1) / threads;
+#define BR_LAUNCH(K)                                                                            \
+    block_residual_rmsnorm_quant_f32_kernel<16, K><<<1, threads, 0, stream>>>(                  \
+        stack, cur, query, normed_out, raw_out, norm_weight, xq, xs, res_eps, norm_eps, rows,   \
+        hidden, stack_row_stride)
+    if (per_thread <= 1) {
+        BR_LAUNCH(1);
+    } else if (per_thread <= 2) {
+        BR_LAUNCH(2);
+    } else if (per_thread <= 4) {
+        BR_LAUNCH(4);
+    } else if (per_thread <= 8) {
+        BR_LAUNCH(8);
+    } else if (per_thread <= 16) {
+        BR_LAUNCH(16);
+    } else {
+        return cudaErrorInvalidValue;
+    }
+#undef BR_LAUNCH
     return cudaGetLastError();
 }
 
