@@ -635,6 +635,9 @@ pub struct Model {
     /// The last [`Self::forward_block`], held until [`Self::commit_block`]
     /// says how much of it to keep.
     pending_block: Option<PendingBlock>,
+    /// Optional SpeCache 1-bit/2-bit key proxy + sparse exact-KV controller.
+    /// `None` on the standard dense path.
+    pub(crate) specache: Option<crate::specache::SpecacheState>,
 }
 
 /// What [`Model::commit_block`] needs to keep a prefix of a verify block.
@@ -689,6 +692,7 @@ impl Model {
             lm_head_runs: 0,
             hidden_taps: HiddenTaps::default(),
             pending_block: None,
+            specache: None,
         })
     }
 
@@ -721,6 +725,69 @@ impl Model {
         self.hidden_taps = HiddenTaps::default();
     }
 
+    /// Enable or reconfigure SpeCache proxy-guided sparse attention on this
+    /// model, preserving already-encoded prefix proxies up to the current
+    /// position when compatible.
+    pub fn enable_specache(&mut self, config: crate::specache::SpecacheConfig) {
+        let pos = self.pos;
+        if let Some(sc) = &mut self.specache {
+            sc.reconfigure(pos, config);
+        } else {
+            let dims: Vec<(usize, usize)> = self
+                .instance
+                .layers
+                .iter()
+                .map(|l| (l.head_kv, l.attn_cache.kv_stride()))
+                .collect();
+            self.specache = Some(crate::specache::SpecacheState::for_layers(&dims, config));
+        }
+    }
+
+    /// Disable SpeCache and return to standard dense attention.
+    pub fn disable_specache(&mut self) {
+        self.specache = None;
+    }
+
+    /// Accumulated SpeCache statistics since the last enable/reconfigure/rewind.
+    pub fn specache_stats(&self) -> Option<&crate::specache::SpecacheStats> {
+        self.specache.as_ref().map(|s| s.stats())
+    }
+
+    /// Rewind both the model position and any attached SpeCache proxy/prefetch
+    /// state back to `pos`.
+    pub fn rewind_with_specache(&mut self, pos: usize) -> bool {
+        let ok = self.rewind(pos);
+        if ok && let Some(sc) = &mut self.specache {
+            sc.rewind(pos);
+        }
+        ok
+    }
+
+    /// Run a causal 1-token speculative probe for `draft_tok` at `self.pos` to
+    /// populate each layer's drafted Top-K prefetch selection, then rewind the
+    /// probe slot without advancing `self.pos` or polluting SpeCache metrics.
+    pub fn specache_probe_draft(&mut self, draft_tok: i32) -> Result<(), ForwardError> {
+        let saved_pos = self.pos;
+        if let Some(sc) = &mut self.specache {
+            sc.set_draft_probe(true);
+        }
+        let res = self.forward_token_no_logits(draft_tok, None, false);
+        if let Some(sc) = &mut self.specache {
+            sc.set_draft_probe(false);
+            sc.rewind_probe_slot(saved_pos);
+        }
+        self.pos = saved_pos;
+        res
+    }
+
+    /// Clear any pending drafted prefetch selection so the upcoming step falls
+    /// back to previous-query (`q_{t-1}`) lookahead.
+    pub fn specache_clear_draft(&mut self) {
+        if let Some(sc) = &mut self.specache {
+            sc.clear_drafted_prefetch();
+        }
+    }
+
     /// Move the position counter without touching the caches (used when a
     /// verification block is rolled back).
     pub fn set_position(&mut self, pos: usize) {
@@ -729,7 +796,7 @@ impl Model {
 
     /// True when mid-history KV excision is supported on this model's caches.
     pub fn can_excise_kv(&self) -> bool {
-        !self.needs_checkpoint()
+        !self.needs_checkpoint() && self.specache.is_none()
     }
 
     /// Excise KV rows `[cut_start, cut_end)` from every KV-owning attention layer
@@ -861,6 +928,9 @@ impl Model {
         self.pos = 0;
         self.checkpoints.clear();
         self.pending_block = None;
+        if let Some(sc) = &mut self.specache {
+            sc.rewind(0);
+        }
         for layer in &mut self.instance.layers {
             if let Some(conv) = &mut layer.short_conv {
                 conv.state.fill(0.0);
@@ -980,6 +1050,9 @@ impl Model {
         let pos = restore_layers(&mut self.instance.layers, &self.checkpoints[idx]);
         self.pos = pos;
         self.checkpoints.truncate(idx + 1);
+        if let Some(sc) = &mut self.specache {
+            sc.rewind(pos);
+        }
         pos
     }
 
@@ -991,6 +1064,9 @@ impl Model {
         }
         if !self.has_non_kv_state() && !self.has_wrapped_cache() {
             self.pos = pos;
+            if let Some(sc) = &mut self.specache {
+                sc.rewind(pos);
+            }
             return Some(pos);
         }
         let idx = self.checkpoints.iter().rposition(|c| c.pos <= pos)?;
@@ -1006,6 +1082,9 @@ impl Model {
         }
         if !self.has_non_kv_state() && !self.has_wrapped_cache() {
             self.pos = pos;
+            if let Some(sc) = &mut self.specache {
+                sc.rewind(pos);
+            }
             return true;
         }
         if let Some(idx) = self.checkpoints.iter().rposition(|c| c.pos == pos) {
@@ -1549,6 +1628,7 @@ impl Model {
                 &mut self.instance,
                 &mut self.scratch,
                 &self.config,
+                self.specache.as_mut(),
                 index,
                 pos,
                 trace.as_deref_mut(),
@@ -1562,6 +1642,7 @@ impl Model {
                 &mut self.instance,
                 &mut self.scratch,
                 &self.config,
+                self.specache.as_mut(),
                 index,
                 pos,
                 trace.as_deref_mut(),
@@ -2962,6 +3043,7 @@ fn attention<T: TraceSink + ?Sized>(
     instance: &mut Instance,
     scratch: &mut Scratch,
     config: &ForwardConfig,
+    specache: Option<&mut crate::specache::SpecacheState>,
     index: usize,
     pos: usize,
     mut trace: Option<&mut T>,
@@ -3244,26 +3326,47 @@ fn attention<T: TraceSink + ?Sized>(
         Some((selected, rows)) => (selected, rows - 1, 0),
         None => (&instance.layers[params.kv_idx].attn_cache, pos, start),
     };
-    let mut mean_weights = trace
-        .as_deref()
-        .is_some_and(TraceSink::wants_attention_weights)
-        .then(Vec::new);
-    run_attention(
-        cache,
-        &q[..q_dim],
-        &mut attn_out[..q_dim],
-        scores,
-        last,
-        start,
-        params.head_dim,
-        n_head,
-        params.kv_heads,
-        scale,
-        config.attn_logit_softcap,
-        mean_weights.as_mut(),
-    )?;
-    if let (Some(trace), Some(weights)) = (trace, mean_weights.as_deref()) {
-        trace.attention_weights(index, start, weights);
+    if let Some(sc) = specache
+        && selection.is_none()
+        && params.kv_idx == index
+    {
+        sc.run_layer(
+            index,
+            cache,
+            &q[..q_dim],
+            &k[..kv_stride],
+            &v[..kv_stride],
+            &mut attn_out[..q_dim],
+            last,
+            start,
+            params.head_dim,
+            n_head,
+            params.kv_heads,
+            scale,
+            config.attn_logit_softcap,
+        );
+    } else {
+        let mut mean_weights = trace
+            .as_deref()
+            .is_some_and(TraceSink::wants_attention_weights)
+            .then(Vec::new);
+        run_attention(
+            cache,
+            &q[..q_dim],
+            &mut attn_out[..q_dim],
+            scores,
+            last,
+            start,
+            params.head_dim,
+            n_head,
+            params.kv_heads,
+            scale,
+            config.attn_logit_softcap,
+            mean_weights.as_mut(),
+        )?;
+        if let (Some(trace), Some(weights)) = (trace, mean_weights.as_deref()) {
+            trace.attention_weights(index, start, weights);
+        }
     }
 
     if params.gate_rows > 0 {
