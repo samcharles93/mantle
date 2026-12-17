@@ -618,6 +618,91 @@ impl Model {
         self.pos = pos;
     }
 
+    /// True when mid-history KV excision is supported on this model's caches.
+    pub fn can_excise_kv(&self) -> bool {
+        !self.needs_checkpoint()
+    }
+
+    /// Excise KV rows `[cut_start, cut_end)` from every KV-owning attention layer
+    /// without re-prefilling the surviving tail `[cut_end, self.pos)`.
+    ///
+    /// Preserves at least [`crate::kv::MIN_EXCISE_SINK_TOKENS`] leading sink
+    /// tokens and rotates surviving tail keys by `R(-(cut_end - cut_start))`
+    /// across layers in parallel. Refuses recurrent, QSA, or sliding-window
+    /// ring caches so callers fall back to checkpoint rewind and re-prefill.
+    pub fn excise_kv(&mut self, cut_start: usize, cut_end: usize) -> Result<usize, ForwardError> {
+        use rayon::prelude::*;
+
+        if !self.can_excise_kv() {
+            return Err(shape_error(
+                "excise_kv",
+                "excision requires unwrapped full-attention caches without recurrent state",
+            ));
+        }
+        if cut_start < crate::kv::MIN_EXCISE_SINK_TOKENS {
+            return Err(shape_error(
+                "excise_kv",
+                format!(
+                    "cut_start ({cut_start}) must preserve at least {} attention-sink tokens",
+                    crate::kv::MIN_EXCISE_SINK_TOKENS
+                ),
+            ));
+        }
+        if cut_start >= cut_end || cut_end > self.pos {
+            return Err(shape_error(
+                "excise_kv",
+                format!(
+                    "invalid range [{cut_start}, {cut_end}) for pos {}",
+                    self.pos
+                ),
+            ));
+        }
+        let delta = cut_end - cut_start;
+        let cur_len = self.pos;
+        let plans: Vec<Option<(usize, usize, Vec<f64>)>> = (0..self.instance.layers.len())
+            .map(|index| {
+                let params = attn_params(&self.instance, index);
+                if params.kv_idx != index {
+                    return None;
+                }
+                let inv_freq = if params.apply_rope {
+                    self.instance.layers[index].rope(&self.instance).0.to_vec()
+                } else {
+                    Vec::new()
+                };
+                Some((params.kv_heads, params.head_dim, inv_freq))
+            })
+            .collect();
+
+        let err: Result<(), String> = self
+            .instance
+            .layers
+            .par_iter_mut()
+            .zip(plans.par_iter())
+            .try_for_each(|(layer, plan)| {
+                let Some((kv_heads, head_dim, inv_freq)) = plan else {
+                    return Ok(());
+                };
+                let shift = if inv_freq.is_empty() {
+                    None
+                } else {
+                    Some(crate::kv::RopeShift {
+                        kv_heads: *kv_heads,
+                        head_dim: *head_dim,
+                        inv_freq,
+                        delta: -(delta as isize),
+                    })
+                };
+                layer.attn_cache.excise(cut_start, cut_end, cur_len, shift)
+            });
+        err.map_err(|msg| shape_error("excise_kv", msg))?;
+
+        self.pos -= delta;
+        self.checkpoints.clear();
+        self.pending_block = None;
+        Ok(delta)
+    }
+
     pub fn instance(&self) -> &Instance {
         &self.instance
     }
@@ -1653,6 +1738,10 @@ impl crate::generate::Model for Model {
 
     fn rewind_to(&mut self, pos: usize) -> Option<usize> {
         Model::rewind_to(self, pos)
+    }
+
+    fn excise_kv(&mut self, cut_start: usize, cut_end: usize) -> bool {
+        Model::excise_kv(self, cut_start, cut_end).is_ok()
     }
 }
 

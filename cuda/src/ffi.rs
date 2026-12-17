@@ -1542,6 +1542,35 @@ unsafe extern "C" {
         modulo_len: i32,
         stream: CudaStream,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaExciseKVF16(
+        k_cache: *mut u16,
+        v_cache: *mut u16,
+        inv_freq: *const f64,
+        cut_start: i32,
+        cut_end: i32,
+        cur_len: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        half: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaExciseKVQ8(
+        k_q: *mut i8,
+        k_scales: *mut f32,
+        v_q: *mut i8,
+        v_scales: *mut f32,
+        inv_freq: *const f64,
+        cut_start: i32,
+        cut_end: i32,
+        cur_len: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        half: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaAttentionPrefillF16Supported(
         head_dim: i32,
         n_head: i32,

@@ -134,6 +134,13 @@ impl Model for Runner {
         }
     }
 
+    fn excise_kv(&mut self, cut_start: usize, cut_end: usize) -> bool {
+        match self {
+            Self::Dense(model) => model.excise_kv(cut_start, cut_end).is_ok(),
+            Self::Inkling(_) => false,
+        }
+    }
+
     fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
         match self {
             Self::Dense(model) => model.prefill(ids).map_err(|err| err.to_string()),

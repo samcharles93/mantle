@@ -20,6 +20,9 @@ use crate::turn::{self, Loaded, Stop};
 use crate::{RunArgs, assistant_message, chat, render_conversation_with_tools};
 
 const WRAP_UP_GUIDANCE: &str = "You have reached the tool-call turn limit. Do not call any more tools; provide your final answer now using the tool results already gathered.";
+const MAX_COMPACTIONS_PER_TURN: usize = 4;
+const COMPACT_MIN_CHARS: usize = 128;
+const COMPACT_KEEP_HEAD_CHARS: usize = 80;
 
 /// Runtime settings for the built-in tool loop.
 #[derive(Clone, Debug)]
@@ -123,17 +126,33 @@ fn run_turn_with_hooks(
     let guidance = agent.tools.system_guidance(&agent.workdir);
     let mut next_id = next_tool_call_id(messages);
     let mut tool_rounds = 0usize;
+    let mut compactions = 0usize;
     let mut total: Option<RunSummary> = None;
     let mut warned = false;
 
     loop {
         let used_gen_tokens = total.as_ref().map_or(0, |s| s.gen_tokens);
         let steps = steps_for_round(cli.steps, used_gen_tokens);
-        let rendered = with_tool_guidance(messages, &guidance, |messages| {
+        let mut rendered = with_tool_guidance(messages, &guidance, |messages| {
             render_conversation_with_tools(loaded, messages, &tool_defs, cli, !warned)
         })?;
         if rendered.warning.is_some() {
             warned = true;
+        }
+        if media.is_empty()
+            && let Some(compacted) = compact_if_needed(
+                loaded,
+                messages,
+                &tool_defs,
+                &guidance,
+                cli,
+                &mut warned,
+                &rendered,
+                &mut compactions,
+                false,
+            )?
+        {
+            rendered = compacted;
         }
         let mut output = Output::detect()
             .with_framing(&rendered.display.framing)
@@ -157,6 +176,27 @@ fn run_turn_with_hooks(
                 messages.push(assistant_message("(cancelled)"));
             }
             return Ok(AgentOutcome { summary });
+        }
+
+        if outcome.stopped == Stop::Context
+            && media.is_empty()
+            && compactions < MAX_COMPACTIONS_PER_TURN
+            && compact_if_needed(
+                loaded,
+                messages,
+                &tool_defs,
+                &guidance,
+                cli,
+                &mut warned,
+                &rendered,
+                &mut compactions,
+                true,
+            )?
+            .is_some()
+        {
+            output.clear_suppressed();
+            total = Some(summary);
+            continue;
         }
 
         let can_call =
@@ -522,6 +562,153 @@ fn merge_summary(prev: Option<RunSummary>, next: RunSummary) -> RunSummary {
         spec_drafted: prev.spec_drafted + next.spec_drafted,
         spec_accepted: prev.spec_accepted + next.spec_accepted,
     }
+}
+
+/// Returns a strict opening-line prefix of a bulky tool output so trimming its
+/// body yields a pure token deletion eligible for RoPE-shifted KV splicing.
+fn compact_tool_output_prefix(text: &str) -> Option<String> {
+    if text.len() <= COMPACT_MIN_CHARS {
+        return None;
+    }
+    let limit = text.floor_char_boundary(COMPACT_KEEP_HEAD_CHARS.min(text.len()));
+    let kept = match text[..limit].find('\n') {
+        Some(nl) => &text[..=nl],
+        None => "",
+    };
+    (kept.len() < text.len()).then(|| kept.to_string())
+}
+
+/// Returns `(cut_start, cut_end)` when `after` is obtained by deleting a single
+/// contiguous token span `[cut_start, cut_end)` from `before`.
+fn find_pure_deletion(before: &[i32], after: &[i32]) -> Option<(usize, usize)> {
+    if after.len() >= before.len() {
+        return None;
+    }
+    let cut_start = before
+        .iter()
+        .zip(after.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let suffix = before[cut_start..]
+        .iter()
+        .rev()
+        .zip(after[cut_start..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if cut_start + suffix != after.len() {
+        return None;
+    }
+    let cut_end = before.len() - suffix;
+    (cut_start < cut_end).then_some((cut_start, cut_end))
+}
+
+fn can_splice_cached(cached: &[i32], before: &[i32], cut_start: usize, cut_end: usize) -> bool {
+    if cut_start < mantle_engine::kv::MIN_EXCISE_SINK_TOKENS || cut_start >= cut_end {
+        return false;
+    }
+    let match_len = cached
+        .iter()
+        .zip(before.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    // Only splice when `cut_end` sits strictly before the shared cached prefix
+    // end so there is a real surviving tail `[cut_end, match_len)` to preserve;
+    // otherwise plain rewind to `cut_start` already avoids tail recomputation.
+    cut_end < match_len
+}
+
+/// Finds the oldest digested `tool` message (strictly before the most recent
+/// assistant turn) that still has a bulky body worth excising.
+fn next_compaction_candidate(messages: &[Message]) -> Option<(usize, String)> {
+    let last_assistant = messages.iter().rposition(|m| m.role == "assistant")?;
+    for (idx, msg) in messages[..last_assistant].iter().enumerate() {
+        if msg.role != "tool" {
+            continue;
+        }
+        let Some(Value::String(text)) = &msg.content else {
+            continue;
+        };
+        if let Some(kept) = compact_tool_output_prefix(text) {
+            return Some((idx, kept));
+        }
+    }
+    None
+}
+
+/// Compacts already-digested bulky tool outputs when the rendered conversation
+/// approaches the context limit (or after `Stop::Context` when `force` is set).
+///
+/// Uses zero-recompute RoPE-shifted KV splicing (`Turns::excise_range`) when
+/// the edit is a pure token deletion inside the live KV cache, falling back
+/// cleanly to standard checkpoint rewind + tail re-prefill otherwise.
+#[allow(clippy::too_many_arguments)]
+fn compact_if_needed(
+    loaded: &mut Loaded,
+    messages: &mut Vec<Message>,
+    tool_defs: &[Value],
+    guidance: &str,
+    cli: &RunArgs,
+    warned: &mut bool,
+    initial_rendered: &crate::RenderedPrompt,
+    compactions: &mut usize,
+    force: bool,
+) -> Result<Option<crate::RenderedPrompt>, Box<dyn std::error::Error>> {
+    let limit = loaded.turns.context_limit();
+    if limit == 0 || *compactions >= MAX_COMPACTIONS_PER_TURN {
+        return Ok(None);
+    }
+    let Ok(mut cur_tokens) = loaded.turns.encode_prompt(&initial_rendered.text) else {
+        return Ok(None);
+    };
+    let reserve = (limit / 8).clamp(64, 512).min(limit / 2);
+    if !force && cur_tokens.len() + reserve <= limit {
+        return Ok(None);
+    }
+
+    let mut latest_rendered: Option<crate::RenderedPrompt> = None;
+    let mut forced_once = false;
+    while *compactions < MAX_COMPACTIONS_PER_TURN
+        && (cur_tokens.len() + reserve > limit || (force && !forced_once))
+    {
+        let Some((idx, kept)) = next_compaction_candidate(messages) else {
+            break;
+        };
+        let prev_content = messages[idx].content.replace(Value::String(kept));
+        let next_rendered = with_tool_guidance(messages, guidance, |messages| {
+            render_conversation_with_tools(loaded, messages, tool_defs, cli, !*warned)
+        })?;
+        if next_rendered.warning.is_some() {
+            *warned = true;
+        }
+        let Ok(next_tokens) = loaded.turns.encode_prompt(&next_rendered.text) else {
+            messages[idx].content = prev_content;
+            break;
+        };
+        if next_tokens.len() >= cur_tokens.len() {
+            messages[idx].content = prev_content;
+            break;
+        }
+        let freed = cur_tokens.len() - next_tokens.len();
+        let spliced = find_pure_deletion(&cur_tokens, &next_tokens)
+            .filter(|&(cs, ce)| {
+                can_splice_cached(loaded.turns.context_tokens(), &cur_tokens, cs, ce)
+            })
+            .is_some_and(|(cs, ce)| loaded.turns.excise_range(cs, ce));
+        if spliced {
+            style::notice(&format!(
+                "compacted tool output: excised {freed} tokens via RoPE-shifted KV splice"
+            ));
+        } else {
+            style::notice(&format!(
+                "compacted tool output: freed {freed} tokens (re-prefilling compacted tail)"
+            ));
+        }
+        cur_tokens = next_tokens;
+        latest_rendered = Some(next_rendered);
+        *compactions += 1;
+        forced_once = true;
+    }
+    Ok(latest_rendered)
 }
 
 #[cfg(test)]
@@ -1438,5 +1625,259 @@ pub(crate) mod tests {
 
         assert_eq!(log.lock().expect("lock").media_images, [1, 1]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct CompactionTurns {
+        steps_queue: VecDeque<ScriptedStep>,
+        limit: usize,
+        context: Vec<i32>,
+        allow_excise: bool,
+        excisions: Arc<Mutex<Vec<(usize, usize)>>>,
+        log: Arc<Mutex<TurnLog>>,
+    }
+
+    impl CompactionTurns {
+        fn encode_bytes(text: &str) -> Vec<i32> {
+            text.bytes().map(i32::from).collect()
+        }
+    }
+
+    impl Turns for CompactionTurns {
+        fn turn(
+            &mut self,
+            prompt: &str,
+            media: &MediaInput,
+            steps: i64,
+            cancel: &AtomicBool,
+            stream: &mut dyn FnMut(&str),
+        ) -> Result<Ran, String> {
+            {
+                let mut log = self.log.lock().expect("lock");
+                log.prompts.push(prompt.to_string());
+                log.steps.push(steps);
+                log.media_images.push(media.images.len());
+            }
+            let prompt_ids = Self::encode_bytes(prompt);
+            let step = self
+                .steps_queue
+                .pop_front()
+                .ok_or_else(|| "no more scripted replies".to_string())?;
+            let reply = step.reply?;
+            stream(&reply);
+            let mut all = prompt_ids.clone();
+            all.extend(Self::encode_bytes(&reply));
+            self.context = all.clone();
+            let cancelled = step.cancelled || cancel.load(Ordering::SeqCst);
+            let reported_steps = if step.capped {
+                step.tokens_generated as i64
+            } else {
+                steps
+            };
+            Ok(Ran {
+                result: TurnResult {
+                    generated_text: reply,
+                    tokens: all,
+                    stats: GenStats {
+                        prompt_tokens: prompt_ids.len(),
+                        tokens_generated: step.tokens_generated,
+                        prompt_duration: Duration::from_millis(10),
+                        generation_duration: Duration::from_millis(20),
+                        cancelled,
+                        spec_rounds: 0,
+                        spec_drafted: 0,
+                        spec_accepted: 0,
+                    },
+                },
+                prompt_len: prompt_ids.len(),
+                steps: reported_steps,
+                capped: step.capped,
+            })
+        }
+
+        fn set_sampler(&mut self, _sampler: mantle_decoding::sampler::Sampler) {}
+        fn prefill_logits(&mut self, _tokens: &[i32]) -> Result<(Vec<f32>, usize), String> {
+            Ok((vec![0.0; 16], 0))
+        }
+        fn reset(&mut self) {
+            self.context.clear();
+        }
+        fn context_limit(&self) -> usize {
+            self.limit
+        }
+        fn context_tokens(&self) -> &[i32] {
+            &self.context
+        }
+        fn encode_prompt(&self, prompt: &str) -> Result<Vec<i32>, String> {
+            Ok(Self::encode_bytes(prompt))
+        }
+        fn excise_range(&mut self, cut_start: usize, cut_end: usize) -> bool {
+            if !self.allow_excise
+                || cut_start < 4
+                || cut_start >= cut_end
+                || cut_end > self.context.len()
+            {
+                return false;
+            }
+            self.excisions
+                .lock()
+                .expect("lock")
+                .push((cut_start, cut_end));
+            self.context.drain(cut_start..cut_end);
+            true
+        }
+        fn prefill_fallback(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn agent_compacts_digested_tool_output_using_rope_kv_splice() {
+        let dir = temp_workspace("compact-splice");
+        let big_body = (0..25)
+            .map(|i| format!("line {i:02}: verbose diagnostic payload for compaction test"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.join("big.txt"), &big_body).expect("write big.txt");
+        std::fs::write(dir.join("small.txt"), "ok\n").expect("write small.txt");
+
+        let log = Arc::new(Mutex::new(TurnLog::default()));
+        let excisions = Arc::new(Mutex::new(Vec::new()));
+        // Tight byte-token limit that fits Round 1 + Round 2, then triggers
+        // compaction right before Round 3 (after Round 2 has digested big.txt).
+        let turns = CompactionTurns {
+            steps_queue: VecDeque::from(vec![
+                ScriptedStep::ok(
+                    "<tool_call>\n{\"name\": \"read\", \"arguments\": {\"path\": \"big.txt\"}}\n</tool_call>",
+                ),
+                ScriptedStep::ok(
+                    "<tool_call>\n{\"name\": \"read\", \"arguments\": {\"path\": \"small.txt\"}}\n</tool_call>",
+                ),
+                ScriptedStep::ok("Finished after compacting big.txt."),
+            ]),
+            limit: 2600,
+            context: Vec::new(),
+            allow_excise: true,
+            excisions: Arc::clone(&excisions),
+            log: Arc::clone(&log),
+        };
+        let (mut loaded, _) = mock_loaded_steps(Vec::new());
+        loaded.turns = Box::new(turns);
+        let cli = crate::turn::tests::run_args(&["-q"]);
+        let agent = read_only_agent(dir.clone(), 4, false);
+        let cancel = AtomicBool::new(false);
+        let mut messages = vec![crate::user_message(
+            "Read big.txt then small.txt",
+            &MediaInput::default(),
+        )];
+        run_turn_with_hooks(
+            &mut loaded,
+            &mut messages,
+            &MediaInput::default(),
+            &cli,
+            1,
+            &agent,
+            Stats::Off,
+            &cancel,
+            |_| ConfirmOutcome::Yes,
+        )
+        .expect("compacted run");
+
+        let ex = excisions.lock().expect("lock").clone();
+        assert_eq!(ex.len(), 1, "expected exactly one RoPE KV excision: {ex:?}");
+        assert!(ex[0].0 >= mantle_engine::kv::MIN_EXCISE_SINK_TOKENS);
+        assert!(
+            ex[0].1 - ex[0].0 > 500,
+            "expected bulky body excised: {ex:?}"
+        );
+
+        // The first tool message was trimmed to its opening line while the second remains intact.
+        let tool_msgs: Vec<&str> = messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .filter_map(|m| match &m.content {
+                Some(Value::String(s)) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_msgs.len(), 2);
+        assert!(tool_msgs[0].len() <= COMPACT_KEEP_HEAD_CHARS + 1);
+        assert!(tool_msgs[1].contains("ok"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_compaction_falls_back_cleanly_when_driver_refuses_excise() {
+        let dir = temp_workspace("compact-fallback");
+        let big_body = (0..25)
+            .map(|i| format!("line {i:02}: fallback compaction payload for hybrid model"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.join("big.txt"), &big_body).expect("write big.txt");
+        std::fs::write(dir.join("small.txt"), "ok\n").expect("write small.txt");
+
+        let log = Arc::new(Mutex::new(TurnLog::default()));
+        let excisions = Arc::new(Mutex::new(Vec::new()));
+        let turns = CompactionTurns {
+            steps_queue: VecDeque::from(vec![
+                ScriptedStep::ok(
+                    "<tool_call>\n{\"name\": \"read\", \"arguments\": {\"path\": \"big.txt\"}}\n</tool_call>",
+                ),
+                ScriptedStep::ok(
+                    "<tool_call>\n{\"name\": \"read\", \"arguments\": {\"path\": \"small.txt\"}}\n</tool_call>",
+                ),
+                ScriptedStep::ok("Finished after fallback compaction."),
+            ]),
+            limit: 2600,
+            context: Vec::new(),
+            allow_excise: false,
+            excisions: Arc::clone(&excisions),
+            log: Arc::clone(&log),
+        };
+        let (mut loaded, _) = mock_loaded_steps(Vec::new());
+        loaded.turns = Box::new(turns);
+        let cli = crate::turn::tests::run_args(&["-q"]);
+        let agent = read_only_agent(dir.clone(), 4, false);
+        let cancel = AtomicBool::new(false);
+        let mut messages = vec![crate::user_message(
+            "Read big.txt then small.txt",
+            &MediaInput::default(),
+        )];
+        run_turn_with_hooks(
+            &mut loaded,
+            &mut messages,
+            &MediaInput::default(),
+            &cli,
+            1,
+            &agent,
+            Stats::Off,
+            &cancel,
+            |_| ConfirmOutcome::Yes,
+        )
+        .expect("fallback compacted run");
+
+        assert!(excisions.lock().expect("lock").is_empty());
+        let tool_msgs: Vec<&str> = messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .filter_map(|m| match &m.content {
+                Some(Value::String(s)) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_msgs.len(), 2);
+        assert!(tool_msgs[0].len() <= COMPACT_KEEP_HEAD_CHARS + 1);
+        assert!(tool_msgs[1].contains("ok"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_pure_deletion_rejects_substitutions_and_matches_exact_cuts() {
+        let before = vec![1, 2, 3, 4, 10, 11, 12, 20, 21];
+        let after = vec![1, 2, 3, 4, 20, 21];
+        assert_eq!(find_pure_deletion(&before, &after), Some((4, 7)));
+
+        // Substitution (different middle token) is not a pure deletion.
+        let replaced = vec![1, 2, 3, 4, 99, 20, 21];
+        assert_eq!(find_pure_deletion(&before, &replaced), None);
     }
 }

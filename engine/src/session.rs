@@ -67,6 +67,14 @@ impl<M: Model, C: Encoder + Decoder> Session<M, C> {
         self.generator.reset();
     }
 
+    /// Excise token span `[cut_start, cut_end)` from both the tracked context
+    /// and the model's KV cache via RoPE-shifted splicing, without re-prefilling
+    /// the surviving tail. Returns `false` (leaving state untouched) when
+    /// unsupported or out of bounds.
+    pub fn excise_range(&mut self, cut_start: usize, cut_end: usize) -> bool {
+        self.generator.excise_range(cut_start, cut_end)
+    }
+
     pub fn prefill_logits(&mut self, tokens: &[i32]) -> Result<(Vec<f32>, usize), String> {
         self.generator.prefill_logits(tokens)
     }
@@ -392,5 +400,80 @@ mod tests {
         assert_eq!(n, 2);
         assert_eq!(logits.len(), 256);
         assert_eq!(session.context(), &[10, 20]);
+    }
+
+    struct ExcisableModel {
+        inner: ScriptedModel,
+        excisions: Vec<(usize, usize)>,
+        allow: bool,
+    }
+
+    impl Model for ExcisableModel {
+        fn forward_token(&mut self, id: i32) -> Result<Vec<f32>, String> {
+            self.inner.forward_token(id)
+        }
+
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+
+        fn excise_kv(&mut self, cut_start: usize, cut_end: usize) -> bool {
+            if !self.allow {
+                return false;
+            }
+            self.excisions.push((cut_start, cut_end));
+            true
+        }
+    }
+
+    #[test]
+    fn excise_range_compacts_context_and_avoids_tail_reprefill() {
+        // Turn 1 prompt: "sinkMIDtail" (11 bytes) -> generates '!' (stop)
+        let mut session = Session::new(
+            ExcisableModel {
+                inner: ScriptedModel::new(vec![i32::from(b'!')]),
+                excisions: Vec::new(),
+                allow: true,
+            },
+            greedy(),
+            MockCodec { merge_ab: false },
+            vec![i32::from(b'!')],
+        );
+        let t1 = session.generate("sinkMIDtail", 4, None, None).unwrap();
+        assert_eq!(t1.stats.prompt_tokens, 11);
+
+        // Sink guard refuses cutting into positions 0..4 without touching state.
+        assert!(!session.excise_range(0, 4));
+        assert!(!session.excise_range(3, 7));
+        assert_eq!(session.context().len(), 11);
+
+        // Excising "MID" [4..7) leaves "sinktail" (8 tokens) cached.
+        assert!(session.excise_range(4, 7));
+        assert_eq!(session.model().excisions, vec![(4, 7)]);
+        assert_eq!(session.context().len(), 8);
+
+        // Next turn appends "NEW" -> only those 3 new tokens are prefilled.
+        session.model_mut().inner.cursor = 0;
+        let t2 = session.generate("sinktailNEW", 0, None, None).unwrap();
+        assert_eq!(t2.stats.prompt_tokens, 3);
+        assert_eq!(session.model().inner.resets, 0);
+    }
+
+    #[test]
+    fn excise_range_leaves_context_intact_when_driver_refuses() {
+        let mut session = Session::new(
+            ExcisableModel {
+                inner: ScriptedModel::new(vec![i32::from(b'!')]),
+                excisions: Vec::new(),
+                allow: false,
+            },
+            greedy(),
+            MockCodec { merge_ab: false },
+            vec![i32::from(b'!')],
+        );
+        session.generate("sinkMIDtail", 0, None, None).unwrap();
+        let before = session.context().to_vec();
+        assert!(!session.excise_range(4, 7));
+        assert_eq!(session.context(), before.as_slice());
     }
 }

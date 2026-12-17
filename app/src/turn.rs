@@ -218,6 +218,20 @@ pub(crate) trait Turns {
     /// Drops the KV cache, after an error or when the conversation changes.
     fn reset(&mut self);
     fn context_limit(&self) -> usize;
+    /// Current token sequence cached in the session, for span-aware compaction.
+    fn context_tokens(&self) -> &[i32] {
+        &[]
+    }
+    /// Encodes `prompt` with the session's tokenizer without mutating KV state.
+    fn encode_prompt(&self, _prompt: &str) -> Result<Vec<i32>, String> {
+        Err("session does not expose prompt encoding".into())
+    }
+    /// Excises `[cut_start, cut_end)` from both the cached token context and KV
+    /// cache via RoPE-shifted splicing without re-prefilling the surviving tail.
+    /// Returns `false` (leaving state untouched) when unsupported or invalid.
+    fn excise_range(&mut self, _cut_start: usize, _cut_end: usize) -> bool {
+        false
+    }
     fn prefill_fallback(&self) -> Option<String>;
     fn batch_driver_mut(&mut self) -> Option<BatchDriver<'_>> {
         None
@@ -345,6 +359,18 @@ impl<M: Backend> Turns for Live<M> {
 
     fn context_limit(&self) -> usize {
         self.session.model().context_limit()
+    }
+
+    fn context_tokens(&self) -> &[i32] {
+        self.session.context()
+    }
+
+    fn encode_prompt(&self, prompt: &str) -> Result<Vec<i32>, String> {
+        self.session.encode_prompt(prompt)
+    }
+
+    fn excise_range(&mut self, cut_start: usize, cut_end: usize) -> bool {
+        self.session.excise_range(cut_start, cut_end)
     }
 
     fn prefill_fallback(&self) -> Option<String> {

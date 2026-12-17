@@ -15,7 +15,23 @@
 //! [`q8_row_scales`]`(kv_stride)` scale slots at `pos * blocks`, one for each
 //! [`KV_Q8_BLOCK`]-element block of the row. See [`mantle_ops::attn`] for the
 //! reader side of the same layout.
-use mantle_ops::attn::{KV_Q8_BLOCK, q8_row_scales};
+use mantle_ops::attn::{KV_Q8_BLOCK, q8_row_scales, simd::f16_to_f32};
+use mantle_ops::rope::apply_rope_sincos;
+
+/// Minimum leading attention-sink tokens preserved when excising a middle span
+/// from a KV cache. Cutting positions `0..4` collapses next-token distributions
+/// by more than two orders of magnitude in KL divergence.
+pub const MIN_EXCISE_SINK_TOKENS: usize = 4;
+
+/// Parameters for rotating cached key rows by a constant signed position delta
+/// `R(delta)` in place when excising a middle span from a KV cache.
+#[derive(Clone, Copy, Debug)]
+pub struct RopeShift<'a> {
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub inv_freq: &'a [f64],
+    pub delta: isize,
+}
 
 /// Positions are materialised in pages of this many entries, matching
 /// `kvCachePageSize`.
@@ -289,6 +305,137 @@ impl AttnCache {
                 rows(v_scales, dvs, positions, blocks);
             }
             _ => unreachable!("encodings were compared above"),
+        }
+        Ok(())
+    }
+
+    /// Excises cache rows `[cut_start, cut_end)` out of `0..cur_len` in place,
+    /// compacting the surviving tail `[cut_end, cur_len)` down to
+    /// `[cut_start, cut_start + tail_len)`.
+    ///
+    /// Values are moved verbatim without re-quantization. Keys are moved
+    /// verbatim when `rope_shift` is `None` (or empty/zero delta), or rotated
+    /// by `R(delta)` with unit attention factor so `R(-delta)(alpha R(p) k) = alpha R(p - delta) k`.
+    pub fn excise(
+        &mut self,
+        cut_start: usize,
+        cut_end: usize,
+        cur_len: usize,
+        rope_shift: Option<RopeShift<'_>>,
+    ) -> Result<(), String> {
+        if cut_start >= cut_end || cut_end > cur_len {
+            return Err(format!(
+                "kv excise: invalid range [{cut_start}, {cut_end}) for length {cur_len}"
+            ));
+        }
+        if cur_len > self.cap || cur_len > self.cache_len {
+            return Err(format!(
+                "kv excise: length {cur_len} exceeds materialised cap {} / cache_len {}",
+                self.cap, self.cache_len
+            ));
+        }
+        let tail_len = cur_len - cut_end;
+        if tail_len == 0 {
+            return Ok(());
+        }
+        let stride = self.kv_stride;
+        let active_shift = rope_shift.filter(|s| !s.inv_freq.is_empty() && s.delta != 0);
+        let (cosv, sinv, kv_heads, head_dim) = match active_shift {
+            Some(shift) => {
+                if shift.kv_heads * shift.head_dim != stride {
+                    return Err(format!(
+                        "kv excise: shift geometry {}x{} != kv_stride {stride}",
+                        shift.kv_heads, shift.head_dim
+                    ));
+                }
+                if shift.inv_freq.len() * 2 > shift.head_dim {
+                    return Err("kv excise: rotary dim exceeds head_dim".into());
+                }
+                let delta_f = shift.delta as f64;
+                let mut cosv = Vec::with_capacity(shift.inv_freq.len());
+                let mut sinv = Vec::with_capacity(shift.inv_freq.len());
+                for &freq in shift.inv_freq {
+                    let (s, c) = (delta_f * freq).sin_cos();
+                    cosv.push(c as f32);
+                    sinv.push(s as f32);
+                }
+                (cosv, sinv, shift.kv_heads, shift.head_dim)
+            }
+            None => (Vec::new(), Vec::new(), 0, 0),
+        };
+
+        match &mut self.storage {
+            KvStorage::F32 { k, v } => {
+                v.copy_within(cut_end * stride..cur_len * stride, cut_start * stride);
+                k.copy_within(cut_end * stride..cur_len * stride, cut_start * stride);
+                if active_shift.is_some() {
+                    for row in 0..tail_len {
+                        let off = (cut_start + row) * stride;
+                        apply_rope_sincos(
+                            &mut k[off..off + stride],
+                            kv_heads,
+                            head_dim,
+                            &cosv,
+                            &sinv,
+                        );
+                    }
+                }
+            }
+            KvStorage::F16 { k, v } => {
+                v.copy_within(cut_end * stride..cur_len * stride, cut_start * stride);
+                if active_shift.is_none() {
+                    k.copy_within(cut_end * stride..cur_len * stride, cut_start * stride);
+                } else {
+                    let mut buf = vec![0.0f32; stride];
+                    for row in 0..tail_len {
+                        let src = (cut_end + row) * stride;
+                        let dst = (cut_start + row) * stride;
+                        for j in 0..stride {
+                            buf[j] = f16_to_f32(k[src + j]);
+                        }
+                        apply_rope_sincos(&mut buf, kv_heads, head_dim, &cosv, &sinv);
+                        for j in 0..stride {
+                            k[dst + j] = f32_to_f16_trunc(clamp_f16(buf[j]));
+                        }
+                    }
+                }
+            }
+            KvStorage::Q8 {
+                k,
+                v,
+                k_scales,
+                v_scales,
+            } => {
+                let blocks = q8_row_scales(stride);
+                v.copy_within(cut_end * stride..cur_len * stride, cut_start * stride);
+                v_scales.copy_within(cut_end * blocks..cur_len * blocks, cut_start * blocks);
+                if active_shift.is_none() {
+                    k.copy_within(cut_end * stride..cur_len * stride, cut_start * stride);
+                    k_scales.copy_within(cut_end * blocks..cur_len * blocks, cut_start * blocks);
+                } else {
+                    let mut buf = vec![0.0f32; stride];
+                    for row in 0..tail_len {
+                        let src = (cut_end + row) * stride;
+                        let dst = (cut_start + row) * stride;
+                        let src_s = (cut_end + row) * blocks;
+                        let dst_s = (cut_start + row) * blocks;
+                        for b in 0..blocks {
+                            let scale = k_scales[src_s + b];
+                            let lo = b * KV_Q8_BLOCK;
+                            let hi = (lo + KV_Q8_BLOCK).min(stride);
+                            for j in lo..hi {
+                                buf[j] = f32::from(k[src + j]) * scale;
+                            }
+                        }
+                        apply_rope_sincos(&mut buf, kv_heads, head_dim, &cosv, &sinv);
+                        store_q8(
+                            &buf,
+                            &mut k[dst..dst + stride],
+                            &mut k_scales[dst_s..dst_s + blocks],
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -603,5 +750,119 @@ mod tests {
         let (k, scales) = c.k_q8().unwrap();
         assert_eq!(scales[0], 0.0);
         assert_eq!(&k[..3], &[0, 0, 0]);
+    }
+
+    #[test]
+    fn excise_with_rope_shift_matches_direct_rope_at_compacted_positions() {
+        use mantle_ops::rope::apply_rope;
+        let kv_heads = 2;
+        let head_dim = 64;
+        let stride = kv_heads * head_dim;
+        // Partial RoPE (rotary_dim = 32 < head_dim = 64) + non-unit attention factor.
+        let half = 16;
+        let inv_freq: Vec<f64> = (0..half)
+            .map(|i| 1.0 / 10_000f64.powf((2 * i) as f64 / (2 * half) as f64))
+            .collect();
+        let attn_factor = 1.15f32;
+        let cur_len = 24;
+        let cut_start = 4;
+        let cut_end = 16;
+        let delta = (cut_end - cut_start) as isize;
+
+        let raw_k = |pos: usize| -> Vec<f32> {
+            (0..stride)
+                .map(|j| ((pos * 31 + j * 17) as f32 * 0.13).sin() * 2.0)
+                .collect()
+        };
+        let raw_v = |pos: usize| -> Vec<f32> {
+            (0..stride)
+                .map(|j| ((pos * 19 + j * 23) as f32 * 0.11).cos() * 1.5)
+                .collect()
+        };
+
+        for (dtype, tol) in [
+            (KvDtype::F32, 1e-5f32),
+            (KvDtype::F16, 1e-2),
+            (KvDtype::Q8, 5e-2),
+        ] {
+            let mut shifted = AttnCache::new(dtype, stride, 32);
+            let mut unshifted = AttnCache::new(dtype, stride, 32);
+            shifted.ensure_pos(cur_len - 1);
+            unshifted.ensure_pos(cur_len - 1);
+            for pos in 0..cur_len {
+                let mut k = raw_k(pos);
+                apply_rope(&mut k, kv_heads, head_dim, pos, &inv_freq, attn_factor);
+                let v = raw_v(pos);
+                shifted.store(pos, &k, &v);
+                unshifted.store(pos, &k, &v);
+            }
+            shifted
+                .excise(
+                    cut_start,
+                    cut_end,
+                    cur_len,
+                    Some(RopeShift {
+                        kv_heads,
+                        head_dim,
+                        inv_freq: &inv_freq,
+                        delta: -delta,
+                    }),
+                )
+                .expect("shifted excise");
+            unshifted
+                .excise(cut_start, cut_end, cur_len, None)
+                .expect("unshifted excise");
+
+            let new_len = cur_len - (cut_end - cut_start);
+            let decode_k = |cache: &AttnCache, row: usize| -> Vec<f32> {
+                match dtype {
+                    KvDtype::F32 => {
+                        cache.k_f32().unwrap()[row * stride..(row + 1) * stride].to_vec()
+                    }
+                    KvDtype::F16 => cache.k_f16().unwrap()[row * stride..(row + 1) * stride]
+                        .iter()
+                        .map(|&h| f16_to_f32(h))
+                        .collect(),
+                    KvDtype::Q8 => {
+                        let (q, sc) = cache.k_q8().unwrap();
+                        let blocks = q8_row_scales(stride);
+                        (0..stride)
+                            .map(|j| {
+                                f32::from(q[row * stride + j]) * sc[row * blocks + j / KV_Q8_BLOCK]
+                            })
+                            .collect()
+                    }
+                }
+            };
+
+            let mut max_err = 0.0f32;
+            let mut wrong_form_err = 0.0f32;
+            for dst_pos in cut_start..new_len {
+                let orig_pos = dst_pos + (cut_end - cut_start);
+                let mut want_k = raw_k(orig_pos);
+                apply_rope(
+                    &mut want_k,
+                    kv_heads,
+                    head_dim,
+                    dst_pos,
+                    &inv_freq,
+                    attn_factor,
+                );
+                for (a, b) in decode_k(&shifted, dst_pos).iter().zip(&want_k) {
+                    max_err = max_err.max((a - b).abs());
+                }
+                for (a, b) in decode_k(&unshifted, dst_pos).iter().zip(&want_k) {
+                    wrong_form_err = wrong_form_err.max((a - b).abs());
+                }
+            }
+            assert!(
+                max_err <= tol,
+                "dtype={dtype:?} max_err={max_err} > tol={tol} (wrong_form_err={wrong_form_err})"
+            );
+            assert!(
+                wrong_form_err > 1.0,
+                "dtype={dtype:?} unshifted wrong-form error too small: {wrong_form_err}"
+            );
+        }
     }
 }

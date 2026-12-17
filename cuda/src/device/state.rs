@@ -1,6 +1,7 @@
 //! Checkpoints, rewind and reset of the per-position device state.
 
 use super::*;
+use crate::{excise_kv_f16, excise_kv_q8};
 
 pub(super) const MAX_DEVICE_CHECKPOINTS: usize = 2;
 
@@ -271,5 +272,100 @@ impl DeviceModel {
                 false
             }
         }
+    }
+
+    /// True when mid-history KV excision is supported on this device model.
+    pub fn can_excise_kv(&self) -> bool {
+        !self.needs_checkpoint()
+    }
+
+    /// Excise KV rows `[cut_start, cut_end)` across all KV-owning attention
+    /// layers on the GPU, rotating surviving tail keys by `R(-(cut_end - cut_start))`.
+    pub fn excise_kv(&mut self, cut_start: usize, cut_end: usize) -> Result<usize, DeviceError> {
+        if !self.can_excise_kv() {
+            return Err(unsupported(
+                "excise_kv requires unwrapped full-attention caches without recurrent state",
+            ));
+        }
+        if cut_start < mantle_engine::kv::MIN_EXCISE_SINK_TOKENS {
+            return Err(shape(
+                "excise_kv",
+                format!(
+                    "cut_start ({cut_start}) must preserve at least {} attention-sink tokens",
+                    mantle_engine::kv::MIN_EXCISE_SINK_TOKENS
+                ),
+            ));
+        }
+        if cut_start >= cut_end || cut_end > self.pos {
+            return Err(shape(
+                "excise_kv",
+                format!(
+                    "invalid range [{cut_start}, {cut_end}) for pos {}",
+                    self.pos
+                ),
+            ));
+        }
+        let cur_len = self.pos;
+        let delta = cut_end - cut_start;
+        for (layer, cache_slot) in self.layers.iter().zip(self.kv.iter_mut()) {
+            let Some(attn) = layer.attention.as_ref() else {
+                continue;
+            };
+            if !attn.owns_kv {
+                continue;
+            }
+            let Some(cache) = cache_slot.as_mut() else {
+                continue;
+            };
+            let (inv_freq, half) = if attn.apply_rope && attn.rope_half > 0 {
+                (Some(attn.rope_inv_freq.as_ref()), attn.rope_half)
+            } else {
+                (None, 0)
+            };
+            match &mut cache.storage {
+                DeviceKvStorage::F16 { k, v } => {
+                    excise_kv_f16(
+                        &self.cuda,
+                        k,
+                        v,
+                        inv_freq,
+                        cut_start,
+                        cut_end,
+                        cur_len,
+                        attn.kv_heads,
+                        attn.head_dim,
+                        half,
+                    )?;
+                }
+                DeviceKvStorage::Q8 {
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                    blocks_per_row,
+                } => {
+                    excise_kv_q8(
+                        &self.cuda,
+                        k,
+                        k_scales,
+                        v,
+                        v_scales,
+                        inv_freq,
+                        cut_start,
+                        cut_end,
+                        cur_len,
+                        attn.kv_heads,
+                        attn.head_dim,
+                        half,
+                        *blocks_per_row,
+                    )?;
+                }
+            }
+        }
+        self.pos -= delta;
+        self.checkpoints.clear();
+        self.verify_block = None;
+        self.graphs.invalidate_state_graphs();
+        Ok(delta)
     }
 }

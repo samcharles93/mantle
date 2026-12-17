@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use mantle_cuda::{Cuda, DeviceModel, DeviceOptions};
+use mantle_cuda::{Cuda, DeviceKvType, DeviceModel, DeviceOptions};
 use mantle_decoding::sampler::{Sampler, SamplerConfig};
 use mantle_engine::generate::{Decoder, Generator, Model};
 
@@ -190,4 +190,61 @@ fn qwen4_generator_reuses_turn_checkpoint_when_thinking_tags_diverge() {
         "must rewind to checkpoint 16 and prefill only suffix (got {})",
         stats2.prompt_tokens
     );
+}
+
+#[test]
+fn device_excise_kv_compacts_attention_and_refuses_stateful_models() {
+    if Cuda::new().is_err() {
+        eprintln!("skip: no CUDA device");
+        return;
+    }
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let prefix = tokens(1, 6);
+    let dropped = tokens(20, 8);
+    let tail = tokens(40, 6);
+    let suffix = tokens(55, 3);
+
+    for kv_type in [DeviceKvType::F16, DeviceKvType::Q8] {
+        let options = DeviceOptions {
+            max_context: 64,
+            host_routed_experts: true,
+            kv_type,
+            ..DeviceOptions::default()
+        };
+        let model = DeviceModel::load(
+            Cuda::new().expect("CUDA"),
+            fixture("minicpm5_moe"),
+            &options,
+        )
+        .expect("device load");
+        let sampler = Sampler::new(SamplerConfig {
+            temperature: 0.0,
+            ..Default::default()
+        });
+        let mut generator = Generator::new(model, sampler, StubDecoder, vec![]);
+        let full = [prefix.as_slice(), &dropped, &tail].concat();
+        let _ = generator.run(&full, 0, None).expect("full prefill");
+
+        assert!(!generator.excise_range(0, 4), "sink tokens protected");
+        assert!(
+            generator.excise_range(prefix.len(), prefix.len() + dropped.len()),
+            "minicpm5_moe {kv_type:?} KV excision should succeed"
+        );
+        let next = [prefix.as_slice(), &tail, &suffix].concat();
+        let (_, stats) = generator.run(&next, 1, None).expect("post-excise run");
+        assert_eq!(
+            stats.prompt_tokens,
+            suffix.len(),
+            "post-excise run must prefill only the new suffix"
+        );
+    }
+
+    for name in ["lfm2_moe", "qwen4_moe", "inkling"] {
+        let mut model = load(name);
+        Model::prefill(&mut model, &tokens(1, 12)).expect("prefill");
+        assert!(
+            !Model::excise_kv(&mut model, 4, 8),
+            "{name} must refuse device KV excision"
+        );
+    }
 }

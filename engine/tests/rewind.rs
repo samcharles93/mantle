@@ -145,3 +145,55 @@ fn checkpoints_enable_rewind_for_recurrent_qsa_and_wrapped_ring_cpu() {
     check_checkpoint_rewind_cpu("qwen4_moe", || load("qwen4_moe"), 1e-5);
     check_checkpoint_rewind_cpu("windowed(8)", || windowed(8), 1e-5);
 }
+
+#[test]
+fn excise_kv_compacts_attention_tail_and_refuses_sink_or_stateful_models() {
+    let prefix = tokens(1, 6);
+    let dropped = tokens(20, 8);
+    let tail = tokens(40, 6);
+    let query = tokens(55, 1);
+
+    let mut model = Runner::load(load("minicpm5_moe")).expect("model");
+    model
+        .prefill(&[prefix.as_slice(), &dropped, &tail].concat())
+        .expect("prefill");
+
+    // Sink protection (< 4 tokens) and invalid ranges must be refused.
+    assert!(!model.excise_kv(0, 4), "sink tokens must not be excised");
+    assert!(!model.excise_kv(3, 6), "cut_start < 4 must be refused");
+    assert!(!model.excise_kv(6, 6), "empty cut must be refused");
+    assert!(!model.excise_kv(6, 25), "cut past pos must be refused");
+
+    assert!(
+        model.excise_kv(prefix.len(), prefix.len() + dropped.len()),
+        "attention-only model supports mid-history RoPE-shifted excision"
+    );
+    let excised_logits = model.prefill(&query).expect("query after excise");
+    assert!(excised_logits.iter().all(|v| v.is_finite()));
+
+    // Verify excision changed the effective cache relative to leaving `dropped` in place.
+    let mut unexcised = Runner::load(load("minicpm5_moe")).expect("unexcised");
+    unexcised
+        .prefill(&[prefix.as_slice(), &dropped, &tail].concat())
+        .expect("prefill");
+    let unexcised_logits = unexcised.prefill(&query).expect("unexcised query");
+    let diff = relative(&excised_logits, &unexcised_logits);
+    assert!(
+        diff > 1e-3,
+        "excised logits did not diverge from unexcised cache ({diff:.2e})"
+    );
+
+    // Stateful and sliding-window models refuse excision and fall back to checkpoints.
+    for (label, instance) in [
+        ("lfm2_moe", load("lfm2_moe")),
+        ("qwen4_moe", load("qwen4_moe")),
+        ("windowed(8)", windowed(8)),
+    ] {
+        let mut m = Runner::load(instance).expect("stateful");
+        m.prefill(&tokens(1, 12)).expect("prefill");
+        assert!(
+            !m.excise_kv(4, 8),
+            "{label} must refuse KV excision when stateful/windowed"
+        );
+    }
+}

@@ -746,6 +746,175 @@ pub fn store_kv_q8_rows(
     )
 }
 
+struct ExciseDims {
+    cut_start: i32,
+    cut_end: i32,
+    cur_len: i32,
+    kv_heads: i32,
+    head_dim: i32,
+    half: i32,
+    kv_stride: usize,
+    inv_ptr: *const f64,
+}
+
+fn validate_excise_dims(
+    op: &'static str,
+    inv_freq: Option<&DeviceBuffer>,
+    cut_start: usize,
+    cut_end: usize,
+    cur_len: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    half: usize,
+) -> Result<ExciseDims, CudaError> {
+    if cut_start >= cut_end || cut_end > cur_len {
+        return Err(CudaError::invalid(
+            op,
+            format!("invalid range [{cut_start}, {cut_end}) for cur_len {cur_len}"),
+        ));
+    }
+    let kv_stride = kv_heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| CudaError::invalid(op, "kv_heads * head_dim overflows"))?;
+    if half * 2 > head_dim {
+        return Err(CudaError::invalid(op, "half * 2 exceeds head_dim"));
+    }
+    let inv_ptr = if half > 0 {
+        let buf =
+            inv_freq.ok_or_else(|| CudaError::invalid(op, "inv_freq required for half > 0"))?;
+        if buf.dtype() != DType::F64 {
+            return Err(CudaError::invalid(
+                op,
+                format!("inv_freq must be f64, got {:?}", buf.dtype()),
+            ));
+        }
+        require(op, buf, half, "inv_freq")?;
+        buf.f64_const(op)?
+    } else {
+        std::ptr::null()
+    };
+    Ok(ExciseDims {
+        cut_start: crate::count(op, "cut_start", cut_start)?,
+        cut_end: dim(op, "cut_end", cut_end)?,
+        cur_len: dim(op, "cur_len", cur_len)?,
+        kv_heads: dim(op, "kv_heads", kv_heads)?,
+        head_dim: dim(op, "head_dim", head_dim)?,
+        half: crate::count(op, "half", half)?,
+        kv_stride,
+        inv_ptr,
+    })
+}
+
+/// Excises rows `[cut_start, cut_end)` from an `f16` KV cache of `cur_len` live
+/// rows, compacting `[cut_end, cur_len)` down to `cut_start` and rotating tail
+/// keys by `R(-(cut_end - cut_start))` when `inv_freq` is `Some` and `half > 0`.
+pub fn excise_kv_f16(
+    cuda: &Cuda,
+    k_cache: &mut DeviceBuffer,
+    v_cache: &mut DeviceBuffer,
+    inv_freq: Option<&DeviceBuffer>,
+    cut_start: usize,
+    cut_end: usize,
+    cur_len: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    half: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaExciseKVF16";
+    let d = validate_excise_dims(
+        OP, inv_freq, cut_start, cut_end, cur_len, kv_heads, head_dim, half,
+    )?;
+    let needed = cur_len
+        .checked_mul(d.kv_stride)
+        .ok_or_else(|| CudaError::invalid(OP, "cur_len * kv_stride overflows"))?;
+    require_f16(OP, k_cache, needed, "k_cache")?;
+    require_f16(OP, v_cache, needed, "v_cache")?;
+    let k_ptr = k_cache.u16_ptr(OP)?;
+    let v_ptr = v_cache.u16_ptr(OP)?;
+    // SAFETY: k_cache and v_cache cover cur_len * kv_stride f16 elements,
+    // inv_freq covers half f64 elements when half > 0, and chunks are disjoint.
+    check(
+        unsafe {
+            ffi::mantleCudaExciseKVF16(
+                k_ptr,
+                v_ptr,
+                d.inv_ptr,
+                d.cut_start,
+                d.cut_end,
+                d.cur_len,
+                d.kv_heads,
+                d.head_dim,
+                d.half,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Excises rows `[cut_start, cut_end)` from a per-32-block `q8` KV cache of
+/// `cur_len` live rows, compacting `[cut_end, cur_len)` down to `cut_start`
+/// and rotating tail keys by `R(-(cut_end - cut_start))` when `inv_freq` is
+/// `Some` and `half > 0`.
+pub fn excise_kv_q8(
+    cuda: &Cuda,
+    k_q8: &mut DeviceBuffer,
+    k_scales: &mut DeviceBuffer,
+    v_q8: &mut DeviceBuffer,
+    v_scales: &mut DeviceBuffer,
+    inv_freq: Option<&DeviceBuffer>,
+    cut_start: usize,
+    cut_end: usize,
+    cur_len: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    half: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaExciseKVQ8";
+    let d = validate_excise_dims(
+        OP, inv_freq, cut_start, cut_end, cur_len, kv_heads, head_dim, half,
+    )?;
+    if d.kv_stride * std::mem::size_of::<f32>() > 48 * 1024 {
+        return Err(CudaError::invalid(
+            OP,
+            format!(
+                "kv_stride ({}) exceeds 48 KiB shared-memory limit",
+                d.kv_stride
+            ),
+        ));
+    }
+    store_q8_layout(OP, k_q8, k_scales, cur_len - 1, d.kv_stride, blocks_per_row)?;
+    store_q8_layout(OP, v_q8, v_scales, cur_len - 1, d.kv_stride, blocks_per_row)?;
+    let bpr_c = dim(OP, "blocks_per_row", blocks_per_row)?;
+    let k_q8_ptr = k_q8.i8_ptr(OP)?;
+    let k_scales_ptr = k_scales.f32_ptr(OP)?;
+    let v_q8_ptr = v_q8.i8_ptr(OP)?;
+    let v_scales_ptr = v_scales.f32_ptr(OP)?;
+    // SAFETY: both Q8 caches and scale strips cover cur_len rows, inv_freq covers
+    // half f64 elements when half > 0, and chunks are strictly disjoint.
+    check(
+        unsafe {
+            ffi::mantleCudaExciseKVQ8(
+                k_q8_ptr,
+                k_scales_ptr,
+                v_q8_ptr,
+                v_scales_ptr,
+                d.inv_ptr,
+                d.cut_start,
+                d.cut_end,
+                d.cur_len,
+                d.kv_heads,
+                d.head_dim,
+                d.half,
+                bpr_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Whether the device runs [`attention_prefill_f16`] for this head layout.
 pub fn attention_prefill_f16_supported(
     _cuda: &Cuda,

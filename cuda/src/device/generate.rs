@@ -136,6 +136,13 @@ impl Model for DeviceModel {
         DeviceModel::rewind_to(self, pos)
     }
 
+    fn excise_kv(&mut self, cut_start: usize, cut_end: usize) -> bool {
+        if self.reset_error.is_some() {
+            return false;
+        }
+        DeviceModel::excise_kv(self, cut_start, cut_end).is_ok()
+    }
+
     fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
         self.take_reset_error()?;
         let tokens = ids

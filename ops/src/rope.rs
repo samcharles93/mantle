@@ -12,6 +12,84 @@
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::cpu;
 
+/// Apply RoPE in place using precomputed `cos` and `sin` vectors of length `half`.
+///
+/// Reuses the same AVX-512 / AVX2+FMA / NEON kernels as [`apply_rope`], letting
+/// callers that apply an identical rotation across many rows (such as constant-delta
+/// KV cache excision) compute trig once per layer instead of once per row.
+///
+/// # Panics
+///
+/// Panics when `head_dim` is odd, `cosv.len() != sinv.len()`, `2 * cosv.len() > head_dim`,
+/// or `x` is shorter than `n_head * head_dim`.
+pub fn apply_rope_sincos(
+    x: &mut [f32],
+    n_head: usize,
+    head_dim: usize,
+    cosv: &[f32],
+    sinv: &[f32],
+) {
+    assert!(head_dim.is_multiple_of(2), "headDim must be even for RoPE");
+    assert_eq!(cosv.len(), sinv.len(), "cosv and sinv length mismatch");
+    let half = cosv.len();
+    if half == 0 {
+        return;
+    }
+    assert!(half * 2 <= head_dim, "RoPE rotary dim exceeds headDim");
+    assert!(
+        x.len() >= n_head * head_dim,
+        "x shorter than n_head * head_dim"
+    );
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f = cpu::features();
+        if f.avx512f && half >= 16 {
+            // SAFETY: avx512f was detected and `x`, `cosv`, `sinv` cover every head.
+            unsafe { avx512::apply_rope_sincos(x, n_head, head_dim, cosv, sinv) };
+            return;
+        }
+        if f.avx2 && f.fma && half >= 8 {
+            // SAFETY: avx2 and fma were detected and `x`, `cosv`, `sinv` cover every head.
+            unsafe { avx2::apply_rope_sincos(x, n_head, head_dim, cosv, sinv) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let f = cpu::features();
+        if f.neon && half >= 4 {
+            // SAFETY: neon was detected and `x`, `cosv`, `sinv` cover every head.
+            unsafe { neon::apply_rope_sincos(x, n_head, head_dim, cosv, sinv) };
+            return;
+        }
+    }
+    apply_rope_sincos_scalar(x, n_head, head_dim, cosv, sinv);
+}
+
+fn apply_rope_sincos_scalar(
+    x: &mut [f32],
+    n_head: usize,
+    head_dim: usize,
+    cosv: &[f32],
+    sinv: &[f32],
+) {
+    let half = cosv.len();
+    for h in 0..n_head {
+        let base = h * head_dim;
+        for i in 0..half {
+            let c = cosv[i];
+            let s = sinv[i];
+            let i0 = base + i;
+            let i1 = base + i + half;
+            let x0 = x[i0];
+            let x1 = x[i1];
+            x[i0] = x0 * c - x1 * s;
+            x[i1] = x0 * s + x1 * c;
+        }
+    }
+}
+
 /// Apply RoPE in place.
 ///
 /// # Panics
@@ -43,31 +121,12 @@ pub fn apply_rope(
         attention_factor
     };
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        let f = cpu::features();
-        if f.avx512f && half >= 16 {
-            // SAFETY: avx512f was detected and `x` covers every head.
-            unsafe {
-                avx512::apply_rope(x, n_head, head_dim, pos, inv_freq, attention_factor, half)
-            };
-            return;
-        }
-        if f.avx2 && f.fma && half >= 8 {
-            // SAFETY: avx2 and fma were detected and `x` covers every head.
-            unsafe { avx2::apply_rope(x, n_head, head_dim, pos, inv_freq, attention_factor, half) };
-            return;
-        }
+        let (cosv, sinv) = precompute(inv_freq, pos, attention_factor);
+        apply_rope_sincos(x, n_head, head_dim, &cosv, &sinv);
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        let f = cpu::features();
-        if f.neon && half >= 4 {
-            // SAFETY: neon was detected and `x` covers every head.
-            unsafe { neon::apply_rope(x, n_head, head_dim, pos, inv_freq, attention_factor, half) };
-            return;
-        }
-    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     apply_rope_scalar(x, n_head, head_dim, pos, inv_freq, attention_factor);
 }
 
@@ -125,16 +184,14 @@ mod avx2 {
     use core::arch::x86_64::*;
 
     #[target_feature(enable = "avx2,fma")]
-    pub(crate) unsafe fn apply_rope(
+    pub(crate) unsafe fn apply_rope_sincos(
         x: &mut [f32],
         n_head: usize,
         head_dim: usize,
-        pos: usize,
-        inv_freq: &[f64],
-        attention_factor: f32,
-        half: usize,
+        cosv: &[f32],
+        sinv: &[f32],
     ) {
-        let (cosv, sinv) = super::precompute(inv_freq, pos, attention_factor);
+        let half = cosv.len();
         for h in 0..n_head {
             let base = h * head_dim;
             let (lo_all, hi_all) = x.split_at_mut(base + half);
@@ -177,16 +234,14 @@ mod neon {
     use core::arch::aarch64::*;
 
     #[target_feature(enable = "neon")]
-    pub(crate) unsafe fn apply_rope(
+    pub(crate) unsafe fn apply_rope_sincos(
         x: &mut [f32],
         n_head: usize,
         head_dim: usize,
-        pos: usize,
-        inv_freq: &[f64],
-        attention_factor: f32,
-        half: usize,
+        cosv: &[f32],
+        sinv: &[f32],
     ) {
-        let (cosv, sinv) = super::precompute(inv_freq, pos, attention_factor);
+        let half = cosv.len();
         for h in 0..n_head {
             let base = h * head_dim;
             let (lo_all, hi_all) = x.split_at_mut(base + half);
@@ -229,16 +284,14 @@ mod avx512 {
     use core::arch::x86_64::*;
 
     #[target_feature(enable = "avx512f")]
-    pub(crate) unsafe fn apply_rope(
+    pub(crate) unsafe fn apply_rope_sincos(
         x: &mut [f32],
         n_head: usize,
         head_dim: usize,
-        pos: usize,
-        inv_freq: &[f64],
-        attention_factor: f32,
-        half: usize,
+        cosv: &[f32],
+        sinv: &[f32],
     ) {
-        let (cosv, sinv) = super::precompute(inv_freq, pos, attention_factor);
+        let half = cosv.len();
         for h in 0..n_head {
             let base = h * head_dim;
             let (lo_all, hi_all) = x.split_at_mut(base + half);
@@ -357,8 +410,9 @@ mod tests {
         let inv = inv_freq(head_dim, half);
         let mut got = values(n_head * head_dim);
         let mut want = got.clone();
+        let (cosv, sinv) = precompute(&inv, pos, 1.0);
         // SAFETY: the host is aarch64, where NEON is baseline.
-        unsafe { neon::apply_rope(&mut got, n_head, head_dim, pos, &inv, 1.0, half) };
+        unsafe { neon::apply_rope_sincos(&mut got, n_head, head_dim, &cosv, &sinv) };
         apply_rope_scalar(&mut want, n_head, head_dim, pos, &inv, 1.0);
         for h in 0..n_head {
             for i in 0..half {
@@ -382,8 +436,9 @@ mod tests {
         let mut kernel = dispatched.clone();
         let mut scalar = dispatched.clone();
         apply_rope(&mut dispatched, n_head, head_dim, pos, &inv, 1.0);
+        let (cosv, sinv) = precompute(&inv, pos, 1.0);
         // SAFETY: the host is aarch64, where NEON is baseline.
-        unsafe { neon::apply_rope(&mut kernel, n_head, head_dim, pos, &inv, 1.0, half) };
+        unsafe { neon::apply_rope_sincos(&mut kernel, n_head, head_dim, &cosv, &sinv) };
         apply_rope_scalar(&mut scalar, n_head, head_dim, pos, &inv, 1.0);
         assert_eq!(dispatched, kernel);
         assert!(

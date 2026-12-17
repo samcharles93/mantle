@@ -56,6 +56,17 @@ pub trait Model {
         self.rewind(pos).then_some(pos)
     }
 
+    /// Excise cached KV rows `[cut_start, cut_end)` in place and compact the
+    /// surviving tail by applying `-delta` RoPE rotation to tail keys.
+    ///
+    /// Returns `true` when the cache was compacted and the position decreased
+    /// by `cut_end - cut_start`. Returns `false` (leaving model state untouched)
+    /// when the driver cannot splice (recurrent/ring state or `cut_start` inside
+    /// attention sinks).
+    fn excise_kv(&mut self, _cut_start: usize, _cut_end: usize) -> bool {
+        false
+    }
+
     fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
         let mut logits = Vec::new();
         for &id in ids {
@@ -521,6 +532,27 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         } else {
             false
         }
+    }
+
+    /// Excise token span `[cut_start, cut_end)` from both the tracked context
+    /// and the model's KV cache without recomputing the surviving tail.
+    ///
+    /// Returns `true` when both `context` and KV state were compacted in
+    /// lockstep; returns `false` (leaving both untouched) when the range is
+    /// invalid, violates [`crate::kv::MIN_EXCISE_SINK_TOKENS`], or the driver
+    /// does not support KV excision.
+    pub fn excise_range(&mut self, cut_start: usize, cut_end: usize) -> bool {
+        if cut_start < crate::kv::MIN_EXCISE_SINK_TOKENS
+            || cut_start >= cut_end
+            || cut_end > self.context.len()
+        {
+            return false;
+        }
+        if !self.model.excise_kv(cut_start, cut_end) {
+            return false;
+        }
+        self.context.drain(cut_start..cut_end);
+        true
     }
 
     /// Generate up to `steps` tokens after `all_tokens`.

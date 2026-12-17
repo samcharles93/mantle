@@ -495,4 +495,218 @@ __host__ int mantleCudaSplitFusedQGateF32(
   return cudaGetLastError();
 }
 
+// Excise one disjoint chunk [src_pos, src_pos + count) -> [dst_pos, dst_pos + count)
+// of an F16 KV cache. Values copy verbatim; keys rotate by R(-delta) with unit
+// attention factor when inv_freq != nullptr and half > 0.
+__global__ void excise_kv_f16_chunk_kernel(
+    uint16_t* __restrict__ k_cache,
+    uint16_t* __restrict__ v_cache,
+    const double* __restrict__ inv_freq,
+    int dst_pos,
+    int src_pos,
+    int count,
+    int delta,
+    int kv_heads,
+    int head_dim,
+    int half)
+{
+  const int row = blockIdx.x;
+  const int head = blockIdx.y;
+  if (row >= count || head >= kv_heads) return;
+  const int tid = threadIdx.x;
+  const size_t src_base =
+      ((size_t)(src_pos + row) * (size_t)kv_heads + (size_t)head) * (size_t)head_dim;
+  const size_t dst_base =
+      ((size_t)(dst_pos + row) * (size_t)kv_heads + (size_t)head) * (size_t)head_dim;
+
+  for (int d = tid; d < head_dim; d += blockDim.x) {
+    v_cache[dst_base + d] = v_cache[src_base + d];
+  }
+  if (!inv_freq || half <= 0 || delta == 0) {
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+      k_cache[dst_base + d] = k_cache[src_base + d];
+    }
+    return;
+  }
+  const double neg_delta = -static_cast<double>(delta);
+  for (int i = tid; i < half; i += blockDim.x) {
+    float s, c;
+    rope_sincosf(neg_delta, inv_freq[i], &s, &c);
+    const float x0 = __half2float(__ushort_as_half(k_cache[src_base + i]));
+    const float x1 = __half2float(__ushort_as_half(k_cache[src_base + i + half]));
+    float y0 = x0 * c - x1 * s;
+    float y1 = x0 * s + x1 * c;
+    y0 = fminf(fmaxf(y0, -65504.0f), 65504.0f);
+    y1 = fminf(fmaxf(y1, -65504.0f), 65504.0f);
+    k_cache[dst_base + i] = __half_as_ushort(__float2half(y0));
+    k_cache[dst_base + i + half] = __half_as_ushort(__float2half(y1));
+  }
+  for (int d = 2 * half + tid; d < head_dim; d += blockDim.x) {
+    k_cache[dst_base + d] = k_cache[src_base + d];
+  }
+}
+
+__host__ int mantleCudaExciseKVF16(
+    uint16_t* k_cache,
+    uint16_t* v_cache,
+    const double* inv_freq,
+    int cut_start,
+    int cut_end,
+    int cur_len,
+    int kv_heads,
+    int head_dim,
+    int half,
+    cudaStream_t stream)
+{
+  if (!k_cache || !v_cache || cut_start < 0 || cut_end <= cut_start ||
+      cur_len < cut_end || kv_heads <= 0 || head_dim <= 0 || half < 0 ||
+      half * 2 > head_dim) {
+    return cudaErrorInvalidValue;
+  }
+  if (half > 0 && !inv_freq) {
+    return cudaErrorInvalidValue;
+  }
+  const int tail_len = cur_len - cut_end;
+  if (tail_len == 0) return cudaSuccess;
+  const int delta = cut_end - cut_start;
+  int block = 128;
+  if (head_dim <= 64) block = 64;
+  if (head_dim <= 32) block = 32;
+  // Launch in stream-ordered chunks of size <= delta so [dst, dst+count) and
+  // [src, src+count) are strictly disjoint without allocating temporary VRAM.
+  for (int off = 0; off < tail_len; off += delta) {
+    const int count = (tail_len - off < delta) ? (tail_len - off) : delta;
+    dim3 grid(count, kv_heads);
+    excise_kv_f16_chunk_kernel<<<grid, block, 0, stream>>>(
+        k_cache, v_cache, inv_freq, cut_start + off, cut_end + off, count,
+        delta, kv_heads, head_dim, half);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+  }
+  return cudaSuccess;
+}
+
+// Excise one disjoint chunk [src_pos, src_pos + count) -> [dst_pos, dst_pos + count)
+// of a per-32-block Q8 KV cache. Values copy verbatim; keys dequantize into
+// dynamic shared memory, rotate by R(-delta), and re-quantize via
+// `mantle_quantize_kv_block_q8`.
+__global__ void excise_kv_q8_chunk_kernel(
+    int8_t* __restrict__ k_q,
+    float* __restrict__ k_scales,
+    int8_t* __restrict__ v_q,
+    float* __restrict__ v_scales,
+    const double* __restrict__ inv_freq,
+    int dst_pos,
+    int src_pos,
+    int count,
+    int delta,
+    int kv_heads,
+    int head_dim,
+    int half,
+    int blocks_per_row)
+{
+  extern __shared__ float smem[];
+  const int row = blockIdx.x;
+  if (row >= count) return;
+  const int tid = threadIdx.x;
+  const int kv_stride = kv_heads * head_dim;
+  const size_t src_row = (size_t)(src_pos + row);
+  const size_t dst_row = (size_t)(dst_pos + row);
+  const size_t src_off = src_row * (size_t)kv_stride;
+  const size_t dst_off = dst_row * (size_t)kv_stride;
+  const size_t src_s = src_row * (size_t)blocks_per_row;
+  const size_t dst_s = dst_row * (size_t)blocks_per_row;
+
+  for (int j = tid; j < kv_stride; j += blockDim.x) {
+    v_q[dst_off + j] = v_q[src_off + j];
+  }
+  for (int b = tid; b < blocks_per_row; b += blockDim.x) {
+    v_scales[dst_s + b] = v_scales[src_s + b];
+  }
+
+  if (!inv_freq || half <= 0 || delta == 0) {
+    for (int j = tid; j < kv_stride; j += blockDim.x) {
+      k_q[dst_off + j] = k_q[src_off + j];
+    }
+    for (int b = tid; b < blocks_per_row; b += blockDim.x) {
+      k_scales[dst_s + b] = k_scales[src_s + b];
+    }
+    return;
+  }
+
+  for (int j = tid; j < kv_stride; j += blockDim.x) {
+    const float sc = k_scales[src_s + (j >> 5)];
+    smem[j] = static_cast<float>(k_q[src_off + j]) * sc;
+  }
+  __syncthreads();
+
+  const double neg_delta = -static_cast<double>(delta);
+  const int total_pairs = kv_heads * half;
+  for (int idx = tid; idx < total_pairs; idx += blockDim.x) {
+    const int head = idx / half;
+    const int i = idx - head * half;
+    float s, c;
+    rope_sincosf(neg_delta, inv_freq[i], &s, &c);
+    const int base = head * head_dim;
+    const float x0 = smem[base + i];
+    const float x1 = smem[base + i + half];
+    smem[base + i] = x0 * c - x1 * s;
+    smem[base + i + half] = x0 * s + x1 * c;
+  }
+  __syncthreads();
+
+  const int lane = tid & 31;
+  const int warps = blockDim.x >> 5;
+  int8_t* qdst = k_q + dst_off;
+  float* sdst = k_scales + dst_s;
+  for (int b = tid >> 5; b < blocks_per_row; b += warps) {
+    mantle_quantize_kv_block_q8(qdst, sdst, smem, b, kv_stride, lane);
+  }
+}
+
+__host__ int mantleCudaExciseKVQ8(
+    int8_t* k_q,
+    float* k_scales,
+    int8_t* v_q,
+    float* v_scales,
+    const double* inv_freq,
+    int cut_start,
+    int cut_end,
+    int cur_len,
+    int kv_heads,
+    int head_dim,
+    int half,
+    int blocks_per_row,
+    cudaStream_t stream)
+{
+  if (!k_q || !k_scales || !v_q || !v_scales || cut_start < 0 ||
+      cut_end <= cut_start || cur_len < cut_end || kv_heads <= 0 ||
+      head_dim <= 0 || half < 0 || half * 2 > head_dim || blocks_per_row <= 0) {
+    return cudaErrorInvalidValue;
+  }
+  if (half > 0 && !inv_freq) {
+    return cudaErrorInvalidValue;
+  }
+  const int kv_stride = kv_heads * head_dim;
+  if ((int64_t)blocks_per_row * 32 < kv_stride) {
+    return cudaErrorInvalidValue;
+  }
+  const size_t smem_bytes = (size_t)kv_stride * sizeof(float);
+  if (smem_bytes > 48 * 1024) {
+    return cudaErrorInvalidValue;
+  }
+  const int tail_len = cur_len - cut_end;
+  if (tail_len == 0) return cudaSuccess;
+  const int delta = cut_end - cut_start;
+  for (int off = 0; off < tail_len; off += delta) {
+    const int count = (tail_len - off < delta) ? (tail_len - off) : delta;
+    excise_kv_q8_chunk_kernel<<<count, 256, smem_bytes, stream>>>(
+        k_q, k_scales, v_q, v_scales, inv_freq, cut_start + off, cut_end + off,
+        count, delta, kv_heads, head_dim, half, blocks_per_row);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+  }
+  return cudaSuccess;
+}
+
 } // extern "C"
