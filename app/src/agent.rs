@@ -231,8 +231,16 @@ fn run_turn_with_hooks(
             }
             summary.total_secs = turn_started.elapsed().as_secs_f64();
             output.summary(&summary, &loaded.name, seed);
+            let clean_reasoning = output.unframed(outcome.reasoning);
             if !answer.trim().is_empty() {
                 messages.push(assistant_message(answer));
+            } else if !clean_reasoning.trim().is_empty() {
+                messages.push(Message {
+                    role: "assistant".to_string(),
+                    content: Some(Value::String(String::new())),
+                    reasoning_content: Some(clean_reasoning),
+                    ..Default::default()
+                });
             } else if messages.last().is_some_and(|m| m.role == "tool") {
                 let fallback = match outcome.stopped {
                     Stop::Context => "(stopped: context limit reached)",
@@ -1926,5 +1934,34 @@ pub(crate) mod tests {
         // Substitution (different middle token) is not a pure deletion.
         let replaced = vec![1, 2, 3, 4, 99, 20, 21];
         assert_eq!(find_pure_deletion(&before, &replaced), None);
+    }
+
+    #[test]
+    fn unclosed_think_turn_preserves_reasoning_in_tool_enabled_history() {
+        let (mut loaded, _) = mock_loaded_steps(vec![ScriptedStep::ok(
+            "<think>Hello! How can I help you today?",
+        )]);
+        let cli = crate::turn::tests::run_args(&["-q"]);
+        let agent = read_only_agent(std::env::temp_dir(), 4, false);
+        let cancel = AtomicBool::new(false);
+        let mut messages = vec![crate::user_message("Hello there", &MediaInput::default())];
+        run_turn_with_hooks(
+            &mut loaded,
+            &mut messages,
+            &MediaInput::default(),
+            &cli,
+            1,
+            &agent,
+            Stats::Off,
+            &cancel,
+            |_| ConfirmOutcome::Yes,
+        )
+        .expect("unclosed think turn");
+        assert_eq!(messages.len(), 2, "assistant reply must be recorded");
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(
+            messages[1].reasoning_content.as_deref(),
+            Some("Hello! How can I help you today?")
+        );
     }
 }

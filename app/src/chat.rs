@@ -658,6 +658,7 @@ fn converse_loaded(
                         loaded.turns.reset();
                     }
                     style::notice("new conversation");
+                    last = None;
                     show_header = true;
                 }
                 Command::System(text) => {
@@ -723,6 +724,7 @@ fn converse_loaded(
                                 Ok(next) => {
                                     style::notice(&banner(&next, &agent));
                                     loaded = Some(next);
+                                    last = None;
                                     show_header = true;
                                 }
                                 Err(err) => {
