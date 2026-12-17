@@ -372,6 +372,8 @@ pub(super) fn validate_streams(instance: &Instance) -> Result<(), DeviceError> {
             || layer.post_ffn_norm.is_some()
             || layer.per_layer_input.is_some()
             || layer.mamba.is_some()
+            || layer.cca.is_some()
+            || layer.zaya_moe.is_some()
             || layer.round_activations_bf16
             || (layer.layer_scale != 0.0 && layer.layer_scale != 1.0)
         {

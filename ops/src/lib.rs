@@ -14,6 +14,7 @@
 pub mod activations;
 pub mod attention;
 pub mod attn;
+pub mod cca;
 pub mod clip;
 pub mod conv;
 pub mod cpu;
@@ -40,6 +41,10 @@ pub use attention::{
     cached_attention_heads_masked, cached_attention_masked, cached_attention_multi,
     encoder_attention,
 };
+pub use cca::{
+    CcaConvParams, affine_residual_mix, affine_scale_bias, cca_qk_conv_step, cca_qk_residual,
+    l2_qk_norm, pack_cca_grouped_weight,
+};
 pub use clip::{l2_clip_headwise, scaled_l2_clip_headwise};
 pub use conv::{
     Conv2dGeometry, DynamicConvGeometry, DynamicConvStepGeometry, causal_conv_state_len,
@@ -56,7 +61,9 @@ pub use position::{RelativeBiasGeometry, log_scale_positions, relative_position_
 pub use reduce::hsum_avx2;
 pub use reduce::{dot, dot_scalar};
 pub use rope::{apply_rope, apply_rope_scalar};
-pub use routing::{MAX_TOP_K, RouterScore, select_routed_experts};
+pub use routing::{
+    MAX_TOP_K, RouterScore, select_routed_experts, select_top1_biased_softmax_with_skip,
+};
 pub use softmax::softmax;
 pub use streams::{
     stream_inject_weights, stream_mix_activation, stream_mix_reduce, stream_write_back,

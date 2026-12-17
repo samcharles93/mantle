@@ -25,9 +25,9 @@ use mantle_kernels::gemm::layout::{MAX_BLOCKS_PER_ROW, is_packed4_dtype};
 use mantle_kernels::gemm::quant::{QuantMat, build_packed4x8, build_quant_cache};
 use mantle_model::{
     ArchNames, ArchSpec, BlockSource, HFConfig, LayerGeometry, MoEActivationKind, MoEExpertLayout,
-    RouterScoreKind, TensorWidth, detect_arch, is_expert_companion, layer_rope_for_config,
-    layer_zero_tail_rope_for_config, load_hf_config_bytes, rope_scaling_for_config,
-    rotary_dim_for_config, round_float32_to_bf16,
+    RouterScoreKind, TensorWidth, ZayaNames, detect_arch, is_expert_companion,
+    layer_rope_for_config, layer_zero_tail_rope_for_config, load_hf_config_bytes,
+    rope_scaling_for_config, rotary_dim_for_config, round_float32_to_bf16,
 };
 use mcf::{DType, SectionType};
 
@@ -35,11 +35,12 @@ use crate::audio;
 use crate::kv::{AttnCache, KvDtype};
 use crate::model::{Mat, ModelError, ModelFile, NativeExpertMat, element_size};
 use crate::runtime::{
-    ConvKernel, HeadInput, Instance, Layer, LoadedVec, MambaLayer, MoEActivation, MoEExpert,
-    MoEExperts, MoEShared, ModelConfig, MtpConfig, NextnMtpWeights, NgramEmbedding,
-    PerLayerInputLayer, PerLayerInputs, QsaIndexer, Residual, ShortConvLayer, StackedExperts,
-    StackedMat, StackedRows, StreamMixer, TapDrafterLayerWeights, TapDrafterMarkovWeights,
-    TapDrafterWeights, Tower, Weight,
+    AffineScaleBias, CcaLayer, ConvKernel, EdaRouter, HeadInput, Instance, Layer, LoadedVec,
+    MambaLayer, MoEActivation, MoEExpert, MoEExperts, MoEShared, ModelConfig, MtpConfig,
+    NextnMtpWeights, NgramEmbedding, PerLayerInputLayer, PerLayerInputs, QsaIndexer, Residual,
+    ResidualScaling, ShortConvLayer, StackedExperts, StackedMat, StackedRows, StreamMixer,
+    TapDrafterLayerWeights, TapDrafterMarkovWeights, TapDrafterWeights, Tower, Weight,
+    ZayaMoeLayer,
 };
 use crate::vision;
 
@@ -769,7 +770,14 @@ fn load_model_with_spec(
         mamba_conv_channels: 0,
         mamba_conv_kernel: 0,
         mtp_config: cfg.mtp_config.clone(),
+        single_forward: cfg.single_forward.clone(),
     };
+
+    if spec.name == "zaya" && cfg.lm_head_bias {
+        return Err(LoadError::Unsupported(
+            "zaya lm_head_bias is not implemented".to_string(),
+        ));
+    }
 
     let head_input = match &names.streams {
         Some(streams) => HeadInput::Streams(Box::new(load_stream_mixer(
@@ -785,6 +793,19 @@ fn load_model_with_spec(
         None
     } else {
         Some(load_vec(model, &names.embedding_norm)?)
+    };
+    let input_affine = match &names.zaya {
+        Some(zaya)
+            if !zaya.input_hidden_states_scale.is_empty()
+                && !zaya.input_hidden_states_bias.is_empty() =>
+        {
+            let scale = load_vec(model, &zaya.input_hidden_states_scale)?;
+            let bias = load_vec(model, &zaya.input_hidden_states_bias)?;
+            expect_len(&scale, hidden_size, &scale.name)?;
+            expect_len(&bias, hidden_size, &bias.name)?;
+            Some(AffineScaleBias { scale, bias })
+        }
+        _ => None,
     };
     let inkling_names = names.inkling.as_ref();
     let attention_residual_output_query =
@@ -930,6 +951,7 @@ fn load_model_with_spec(
         layers,
         max_context,
         embedding_norm,
+        input_affine,
         attention_residual_output_query,
         message_queries,
         rms_epsilon: rms_epsilon as f32,
@@ -1500,7 +1522,8 @@ fn ensure_supported_arch(spec: &ArchSpec) -> Result<(), LoadError> {
         | "inkling2_loop"
         | "minicpm5_moe"
         | "qwen4_moe"
-        | "nemotron_labs_sigma" => Ok(()),
+        | "nemotron_labs_sigma"
+        | "zaya" => Ok(()),
         other => Err(LoadError::Unsupported(format!(
             "architecture {other} is outside the implemented text slice"
         ))),
@@ -2588,7 +2611,12 @@ fn load_layer(
     let (wq, mut attn_gate) =
         load_attention_q_and_gate(model, cfg, &q_name, q_dim, hidden, head_dim, opts)?;
     let wk = load_mat(model, &require_name(&names.wk, i, "k_proj")?, true, opts)?;
-    let wv = load_v_projection(model, lc.value_from_key, names, i, opts)?;
+    let is_zaya = names.zaya.is_some();
+    let wv = if is_zaya {
+        None
+    } else {
+        load_v_projection(model, lc.value_from_key, names, i, opts)?
+    };
     let wo = load_mat(model, &require_name(&names.wo, i, "o_proj")?, true, opts)?;
 
     let wq_bias = load_optional_vec(model, names.wq_bias.as_ref(), i);
@@ -2631,7 +2659,9 @@ fn load_layer(
             ),
         });
     }
-    if lc.value_from_key {
+    if is_zaya {
+        // ZAYA replaces v_proj with CCA's v_proj_current and v_proj_delayed.
+    } else if lc.value_from_key {
         if let Some(wv) = &wv
             && (wv.cols() != hidden || wv.rows() != want_kv)
         {
@@ -2737,7 +2767,40 @@ fn load_layer(
         .as_ref()
         .is_some_and(|ink| ink.block_residual_attn.is_some());
     let block_fields = load_block_attention_fields(model, cfg, names, index, lc, hidden, opts)?;
-    if ffn_up.is_none() && moe.is_none() {
+    let (cca, post_attn_residual_scale, post_mlp_residual_scale, zaya_moe) =
+        if let Some(zaya) = &names.zaya {
+            let cca = load_zaya_cca_layer(model, cfg, zaya, index, lc, hidden, opts)?;
+            let post_attn_res = load_zaya_residual_scaling(
+                model,
+                &require_name(&zaya.post_attn_hidden_scale, i, "post_attn_hidden_scale")?,
+                &require_name(&zaya.post_attn_hidden_bias, i, "post_attn_hidden_bias")?,
+                &require_name(
+                    &zaya.post_attn_residual_scale,
+                    i,
+                    "post_attn_residual_scale",
+                )?,
+                &require_name(&zaya.post_attn_residual_bias, i, "post_attn_residual_bias")?,
+                hidden,
+            )?;
+            let post_mlp_res = load_zaya_residual_scaling(
+                model,
+                &require_name(&zaya.post_mlp_hidden_scale, i, "post_mlp_hidden_scale")?,
+                &require_name(&zaya.post_mlp_hidden_bias, i, "post_mlp_hidden_bias")?,
+                &require_name(&zaya.post_mlp_residual_scale, i, "post_mlp_residual_scale")?,
+                &require_name(&zaya.post_mlp_residual_bias, i, "post_mlp_residual_bias")?,
+                hidden,
+            )?;
+            let zmoe = load_zaya_moe_layer(model, cfg, names, zaya, index, hidden, opts)?;
+            (
+                Some(Box::new(cca)),
+                Some(post_attn_res),
+                Some(post_mlp_res),
+                Some(Box::new(zmoe)),
+            )
+        } else {
+            (None, None, None, None)
+        };
+    if ffn_up.is_none() && moe.is_none() && zaya_moe.is_none() {
         return Err(LoadError::Shape {
             name: format!("layer {index}"),
             message: "has neither a dense FFN nor a routed block".to_string(),
@@ -2805,7 +2868,11 @@ fn load_layer(
     layer.post_ffn_conv = block_fields.post_ffn_conv;
     layer.controllers = block_fields.controllers;
     layer.mamba = mamba;
+    layer.cca = cca;
+    layer.post_attn_residual_scale = post_attn_residual_scale;
+    layer.post_mlp_residual_scale = post_mlp_residual_scale;
     layer.moe = moe;
+    layer.zaya_moe = zaya_moe;
     layer.ffn_up = ffn_up;
     layer.ffn_gate = ffn_gate;
     layer.ffn_down = ffn_down;
@@ -2877,7 +2944,11 @@ fn blank_layer(
         ngram_embed: None,
         qsa_indexer: None,
         mamba: None,
+        cca: None,
+        post_attn_residual_scale: None,
+        post_mlp_residual_scale: None,
         moe: None,
+        zaya_moe: None,
         ffn_up: None,
         ffn_gate: None,
         ffn_down: None,
@@ -2933,6 +3004,257 @@ pub(crate) fn load_conv_kernel(model: &ModelFile, name: &str) -> Result<ConvKern
         rows: channels,
         cols: kernel_len,
         data,
+    })
+}
+
+fn load_zaya_residual_scaling(
+    model: &ModelFile,
+    hidden_scale_name: &str,
+    hidden_bias_name: &str,
+    residual_scale_name: &str,
+    residual_bias_name: &str,
+    hidden: usize,
+) -> Result<ResidualScaling, LoadError> {
+    let h_scale = load_vec(model, hidden_scale_name)?;
+    let h_bias = load_vec(model, hidden_bias_name)?;
+    let r_scale = load_vec(model, residual_scale_name)?;
+    let r_bias = load_vec(model, residual_bias_name)?;
+    expect_len(&h_scale, hidden, &h_scale.name)?;
+    expect_len(&h_bias, hidden, &h_bias.name)?;
+    expect_len(&r_scale, hidden, &r_scale.name)?;
+    expect_len(&r_bias, hidden, &r_bias.name)?;
+    Ok(ResidualScaling {
+        hidden: AffineScaleBias {
+            scale: h_scale,
+            bias: h_bias,
+        },
+        residual: AffineScaleBias {
+            scale: r_scale,
+            bias: r_bias,
+        },
+    })
+}
+
+fn load_zaya_cca_layer(
+    model: &ModelFile,
+    cfg: &HFConfig,
+    zaya: &ZayaNames,
+    layer: usize,
+    lc: &LayerLoadConfig,
+    hidden: usize,
+    opts: &LoadOptions,
+) -> Result<CcaLayer, LoadError> {
+    if cfg.attention_bias {
+        return Err(LoadError::Unsupported(format!(
+            "layer {layer}: zaya attention_bias=true is not implemented"
+        )));
+    }
+    let i = layer as i64;
+    let cca_time0 = to_usize(cfg.cca_time0, "cca_time0")?;
+    let cca_time1 = to_usize(cfg.cca_time1, "cca_time1")?;
+    if cca_time0 == 0 || cca_time1 == 0 {
+        return Err(LoadError::Shape {
+            name: "config".to_string(),
+            message: format!(
+                "layer {layer}: cca_time0 ({cca_time0}) and cca_time1 ({cca_time1}) must be positive"
+            ),
+        });
+    }
+    let head_dim = lc.head_dim;
+    let num_heads = lc.head_count + lc.head_kv;
+    let qk_dim = num_heads * head_dim;
+    let kv_dim = lc.head_kv * head_dim;
+    if !kv_dim.is_multiple_of(2) || kv_dim == 0 {
+        return Err(LoadError::Shape {
+            name: "config".to_string(),
+            message: format!("layer {layer}: kv_dim {kv_dim} must be positive and even for CCA"),
+        });
+    }
+    let delayed_v_dim = kv_dim / 2;
+
+    let v_cur_name = require_name(&zaya.v_proj_current, i, "v_proj_current")?;
+    let v_del_name = require_name(&zaya.v_proj_delayed, i, "v_proj_delayed")?;
+    let v_proj_current = load_mat(model, &v_cur_name, true, opts)?;
+    let v_proj_delayed = load_mat(model, &v_del_name, true, opts)?;
+    expect_shaped(&v_proj_current, delayed_v_dim, hidden, &v_cur_name)?;
+    expect_shaped(&v_proj_delayed, delayed_v_dim, hidden, &v_del_name)?;
+
+    let dw_w_name = require_name(
+        &zaya.conv_qk_depthwise_weight,
+        i,
+        "conv_qk_depthwise.weight",
+    )?;
+    let dw_b_name = require_name(&zaya.conv_qk_depthwise_bias, i, "conv_qk_depthwise.bias")?;
+    let dw_kernel = load_conv_kernel(model, &dw_w_name)?;
+    if dw_kernel.rows != qk_dim || dw_kernel.cols != cca_time0 {
+        return Err(LoadError::Shape {
+            name: dw_w_name,
+            message: format!(
+                "depthwise conv shape [{}, 1, {}] incompatible with [{qk_dim}, 1, {cca_time0}]",
+                dw_kernel.rows, dw_kernel.cols
+            ),
+        });
+    }
+    let conv_qk_depthwise_bias = load_vec(model, &dw_b_name)?;
+    expect_len(&conv_qk_depthwise_bias, qk_dim, &dw_b_name)?;
+
+    let grp_w_name = require_name(&zaya.conv_qk_grouped_weight, i, "conv_qk_grouped.weight")?;
+    let grp_b_name = require_name(&zaya.conv_qk_grouped_bias, i, "conv_qk_grouped.bias")?;
+    let grp_entry = model
+        .tensor(&grp_w_name)
+        .ok_or_else(|| LoadError::MissingTensor {
+            name: grp_w_name.clone(),
+        })?;
+    if grp_entry.shape != [qk_dim, head_dim, cca_time1] {
+        return Err(LoadError::Shape {
+            name: grp_w_name,
+            message: format!(
+                "grouped conv shape {:?} incompatible with [{qk_dim}, {head_dim}, {cca_time1}]",
+                grp_entry.shape
+            ),
+        });
+    }
+    let grp_raw = model.read_f32(&grp_w_name)?;
+    let conv_qk_grouped_weight =
+        mantle_ops::pack_cca_grouped_weight(&grp_raw, num_heads, head_dim, cca_time1);
+    let conv_qk_grouped_bias = load_vec(model, &grp_b_name)?;
+    expect_len(&conv_qk_grouped_bias, qk_dim, &grp_b_name)?;
+
+    let temp_name = require_name(&zaya.qk_norm_temp, i, "qk_norm.temp")?;
+    let qk_norm_temp = load_vec(model, &temp_name)?;
+    expect_len(&qk_norm_temp, lc.head_kv, &temp_name)?;
+
+    let conv_len = (cca_time0 - 1) + (cca_time1 - 1);
+    Ok(CcaLayer {
+        v_proj_current,
+        v_proj_delayed,
+        conv_qk_depthwise_weight: dw_kernel.data,
+        conv_qk_depthwise_bias,
+        conv_qk_grouped_weight,
+        conv_qk_grouped_bias,
+        qk_norm_temp,
+        cca_time0,
+        cca_time1,
+        qk_dim,
+        delayed_v_dim,
+        qk_history: vec![0.0; conv_len * qk_dim],
+        delayed_v_state: vec![0.0; delayed_v_dim],
+    })
+}
+
+fn load_zaya_moe_layer(
+    model: &ModelFile,
+    cfg: &HFConfig,
+    names: &ArchNames,
+    zaya: &ZayaNames,
+    layer: usize,
+    hidden: usize,
+    opts: &LoadOptions,
+) -> Result<ZayaMoeLayer, LoadError> {
+    let i = layer as i64;
+    if cfg.num_experts <= 0 {
+        return Err(LoadError::Shape {
+            name: "config".to_string(),
+            message: format!("layer {layer}: num_experts must be positive for ZAYA MoE"),
+        });
+    }
+    if cfg.num_experts_per_tok != 1 {
+        return Err(LoadError::Unsupported(format!(
+            "layer {layer}: zaya requires num_experts_per_tok=1, got {}",
+            cfg.num_experts_per_tok
+        )));
+    }
+    if cfg.moe_intermediate_size <= 0 {
+        return Err(LoadError::Shape {
+            name: "config".to_string(),
+            message: format!("layer {layer}: moe_intermediate_size must be positive"),
+        });
+    }
+    let num_experts = to_usize(cfg.num_experts, "num_experts")?;
+    let moe_intermediate = to_usize(cfg.moe_intermediate_size, "moe_intermediate_size")?;
+    let router_hidden = to_usize(cfg.router_hidden_size, "router_hidden_size")?;
+    if router_hidden == 0 {
+        return Err(LoadError::Shape {
+            name: "config".to_string(),
+            message: format!("layer {layer}: router_hidden_size must be positive"),
+        });
+    }
+    let num_classes = num_experts + 1;
+
+    let down_w_name = require_name(&zaya.router_down_weight, i, "router.down_proj.weight")?;
+    let down_b_name = require_name(&zaya.router_down_bias, i, "router.down_proj.bias")?;
+    let down_proj = load_mat(model, &down_w_name, true, opts)?;
+    let down_bias = load_vec(model, &down_b_name)?;
+    expect_shaped(&down_proj, router_hidden, hidden, &down_w_name)?;
+    expect_len(&down_bias, router_hidden, &down_b_name)?;
+
+    let states_scale = if layer > 0 {
+        let scale_name = require_name(&zaya.router_states_scale, i, "router_states_scale")?;
+        let scale = load_vec(model, &scale_name)?;
+        expect_len(&scale, router_hidden, &scale_name)?;
+        Some(scale)
+    } else {
+        None
+    };
+
+    let mlp_norm_name = require_name(&zaya.router_mlp_norm, i, "router_mlp.norm.weight")?;
+    let mlp_norm = load_vec(model, &mlp_norm_name)?;
+    expect_len(&mlp_norm, router_hidden, &mlp_norm_name)?;
+
+    let fc1_w_name = require_name(&zaya.router_mlp_fc1_weight, i, "router_mlp.fc1.weight")?;
+    let fc1_b_name = require_name(&zaya.router_mlp_fc1_bias, i, "router_mlp.fc1.bias")?;
+    let fc1 = load_mat(model, &fc1_w_name, true, opts)?;
+    let fc1_bias = load_vec(model, &fc1_b_name)?;
+    expect_shaped(&fc1, router_hidden, router_hidden, &fc1_w_name)?;
+    expect_len(&fc1_bias, router_hidden, &fc1_b_name)?;
+
+    let fc2_w_name = require_name(&zaya.router_mlp_fc2_weight, i, "router_mlp.fc2.weight")?;
+    let fc2_b_name = require_name(&zaya.router_mlp_fc2_bias, i, "router_mlp.fc2.bias")?;
+    let fc2 = load_mat(model, &fc2_w_name, true, opts)?;
+    let fc2_bias = load_vec(model, &fc2_b_name)?;
+    expect_shaped(&fc2, router_hidden, router_hidden, &fc2_w_name)?;
+    expect_len(&fc2_bias, router_hidden, &fc2_b_name)?;
+
+    let out_w_name = require_name(&zaya.router_mlp_out_proj, i, "router_mlp.out_proj.weight")?;
+    let out_proj = load_mat(model, &out_w_name, true, opts)?;
+    expect_shaped(&out_proj, num_classes, router_hidden, &out_w_name)?;
+
+    let bias_name = require_name(&zaya.router_balancing_biases, i, "router.balancing_biases")?;
+    let balancing_biases = load_vec(model, &bias_name)?;
+    expect_len(&balancing_biases, num_classes, &bias_name)?;
+
+    let gate_up_name = require_name(&names.moe_experts_gate_up, i, "moe_experts_gate_up")?;
+    let down_name = require_name(&names.moe_experts_down, i, "moe_experts_down")?;
+    let gate_up_rows = moe_intermediate
+        .checked_mul(2)
+        .ok_or_else(|| LoadError::Shape {
+            name: gate_up_name.clone(),
+            message: "gate/up row count overflow".to_string(),
+        })?;
+    let gate_up = load_stacked_mat(model, &gate_up_name, [num_experts, gate_up_rows, hidden])?;
+    let down = load_stacked_mat(model, &down_name, [num_experts, hidden, moe_intermediate])?;
+
+    Ok(ZayaMoeLayer {
+        router: EdaRouter {
+            down_proj,
+            down_bias,
+            states_scale,
+            mlp_norm,
+            fc1,
+            fc1_bias,
+            fc2,
+            fc2_bias,
+            out_proj,
+            balancing_biases,
+            router_hidden,
+        },
+        experts: StackedExperts {
+            gate_up,
+            down,
+            experts: num_experts,
+            intermediate: moe_intermediate,
+            rows: StackedRows::Halves,
+        },
     })
 }
 
@@ -4881,6 +5203,7 @@ mod tests {
             mamba_conv_channels: 0,
             mamba_conv_kernel: 0,
             mtp_config: None,
+            single_forward: None,
         }
     }
 

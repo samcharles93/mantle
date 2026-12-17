@@ -154,6 +154,9 @@ pub(super) fn validate_supported(
             "model dimensions and context length must be positive",
         ));
     }
+    if instance.input_affine.is_some() {
+        return Err(unsupported("ZAYA input affine scaling"));
+    }
     let mut have_attention = false;
     for (index, layer) in instance.layers.iter().enumerate() {
         let what = |detail: &str| unsupported(format!("layer {index}: {detail}"));
@@ -165,6 +168,13 @@ pub(super) fn validate_supported(
         }
         if layer.mamba.is_some() {
             return Err(what("Mamba block"));
+        }
+        if layer.cca.is_some()
+            || layer.post_attn_residual_scale.is_some()
+            || layer.post_mlp_residual_scale.is_some()
+            || layer.zaya_moe.is_some()
+        {
+            return Err(what("ZAYA CCA/EDA-MoE block"));
         }
         if layer.parallel_moe.is_some() {
             return Err(what("Gemma 4 MoE block"));

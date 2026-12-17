@@ -29,3 +29,4 @@ pub mod session;
 pub mod tap_drafter;
 pub mod taps;
 pub mod vision;
+pub mod zaya_diffusion;

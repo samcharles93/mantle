@@ -45,6 +45,8 @@ pub fn rotary_dim_for_config(cfg: &HFConfig) -> i64 {
         && scaling.partial_rotary_factor > 0.0
     {
         factor = scaling.partial_rotary_factor;
+    } else if cfg.partial_rotary_factor > 0.0 {
+        factor = cfg.partial_rotary_factor;
     }
 
     let mut rotary_dim = (head_dim as f64 * factor) as i64;
@@ -462,6 +464,9 @@ fn partial_rotary_factor(cfg: &HFConfig, params: Option<&RopeParams>) -> f64 {
         && scaling.partial_rotary_factor > 0.0
     {
         return scaling.partial_rotary_factor;
+    }
+    if cfg.partial_rotary_factor > 0.0 {
+        return cfg.partial_rotary_factor;
     }
     1.0
 }

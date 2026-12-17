@@ -25,7 +25,7 @@ use mantle_model::modelspec::{
     gemma3_spec, gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec, granite_spec, inkling2_spec,
     lfm2_moe_spec, lfm2_spec, lfm3_omni_spec, lfm3_spec, lfm3_vl_spec, llama_spec,
     minicpm5_moe_spec, mistral_spec, mistral3_spec, nemotron_labs_sigma_spec, qwen3_spec,
-    qwen4_moe_spec, qwen4_mtp_spec, qwen35_spec, smol_lm3_spec,
+    qwen4_moe_spec, qwen4_mtp_spec, qwen35_spec, smol_lm3_spec, zaya_spec,
 };
 use mcf::DType;
 
@@ -42,6 +42,7 @@ enum Profile {
     FusedQGate,
     InklingLooped,
     PredictionBlock,
+    ZayaCca,
 }
 
 struct Entry {
@@ -203,6 +204,12 @@ fn entries() -> Vec<Entry> {
             profile: Profile::Dense,
             notes: "Dense `encoder.*` backbone + diffusion head (block sampler in `diffusion`)",
         },
+        Entry {
+            spec_fn: "zaya_spec",
+            spec: zaya_spec,
+            profile: Profile::ZayaCca,
+            notes: "CCA + EDA top-1 skip MoE + self-speculative diffusion (`zaya_diffusion`, CPU token path)",
+        },
     ]
 }
 
@@ -311,7 +318,11 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
         ngram_embed: None,
         qsa_indexer: None,
         mamba: None,
+        cca: None,
+        post_attn_residual_scale: None,
+        post_mlp_residual_scale: None,
         moe: None,
+        zaya_moe: None,
         ffn_up: Some(bf16_weight("up", ffn, hidden)),
         ffn_gate: Some(bf16_weight("gate", ffn, hidden)),
         ffn_down: Some(bf16_weight("down", hidden, ffn)),
@@ -418,7 +429,8 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
         | Profile::RingKv
         | Profile::FusedQGate
         | Profile::InklingLooped
-        | Profile::PredictionBlock => {}
+        | Profile::PredictionBlock
+        | Profile::ZayaCca => {}
     }
 
     Instance {
@@ -482,6 +494,7 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
             mamba_conv_channels: 0,
             mamba_conv_kernel: 0,
             mtp_config: None,
+            single_forward: None,
         },
         embeddings: bf16_weight("embed", vocab, hidden),
         head_input: HeadInput::Norm(norm_vec("output_norm", hidden)),
@@ -511,6 +524,7 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
         },
         max_context: max_ctx,
         embedding_norm: None,
+        input_affine: None,
         attention_residual_output_query: None,
         message_queries: None,
         rms_epsilon: 1e-6,
@@ -560,7 +574,11 @@ fn evaluate_all() -> Vec<Row> {
                     Profile::InklingLooped | Profile::PredictionBlock
                 );
 
-            let (cpu_prefill, cpu_cb, cpu_lookup) = if is_decoder {
+            let (cpu_prefill, cpu_cb, cpu_lookup) = if matches!(entry.profile, Profile::ZayaCca) {
+                // ZAYA CCA + EDA-MoE runs on the CPU per-token path and the
+                // self-speculative `zaya_diffusion` driver, not batched prefill/CB.
+                (false, false, false)
+            } else if is_decoder {
                 match DenseModel::new(synth_instance(&spec.name, entry.profile)) {
                     Ok(model) => (
                         model.can_batch(4),
@@ -573,7 +591,8 @@ fn evaluate_all() -> Vec<Row> {
                 (false, false, false)
             };
 
-            let cuda_prefill = (is_decoder && !matches!(entry.profile, Profile::Mamba))
+            let cuda_prefill = (is_decoder
+                && !matches!(entry.profile, Profile::Mamba | Profile::ZayaCca))
                 || matches!(entry.profile, Profile::InklingLooped);
             let cuda_cb = matches!(
                 entry.profile,
@@ -583,7 +602,8 @@ fn evaluate_all() -> Vec<Row> {
                     | Profile::DeltaNet
                     | Profile::FusedQGate
             );
-            let cuda_graphs = (is_decoder && !matches!(entry.profile, Profile::Mamba))
+            let cuda_graphs = (is_decoder
+                && !matches!(entry.profile, Profile::Mamba | Profile::ZayaCca))
                 || matches!(entry.profile, Profile::InklingLooped);
             let mtp = spec.prediction.is_some()
                 || spec.name == "inkling2_loop"
@@ -719,6 +739,17 @@ fn generated_arch_matrix_matches_docs_and_oracle_fixtures() {
     )
     .expect("dense qwen4");
     assert!(ContinuousBatcher::supports(&qwen4));
+
+    let zaya = DenseModel::new(
+        load_model(
+            manifest.join("../oracle/zaya/tiny-model/tiny.mcf"),
+            64,
+            &LoadOptions::default(),
+        )
+        .expect("load zaya"),
+    )
+    .expect("dense zaya");
+    assert!(!ContinuousBatcher::supports(&zaya));
 
     let _ = Runner::load(
         load_model(

@@ -18,7 +18,7 @@ use crate::modelspec::{
     gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec, granite_spec, inkling2_spec, lfm2_moe_spec,
     lfm2_spec, lfm3_omni_spec, lfm3_spec, lfm3_vl_spec, llama_spec, minicpm5_moe_spec,
     mistral_spec, mistral3_spec, nemotron_labs_sigma_spec, qwen3_spec, qwen4_moe_spec, qwen35_spec,
-    smol_lm3_spec,
+    smol_lm3_spec, zaya_spec,
 };
 
 /// Deserializes `T`, turning JSON `null` into `T::default()`.
@@ -685,6 +685,37 @@ pub struct HFConfig {
     pub d1_box_edges: String,
     #[serde(default, deserialize_with = "null_or")]
     pub d1_vision_max_pixels: i64,
+
+    // ZAYA (`model_type: "zaya"`): partial RoPE fallback, CCA conv kernel sizes,
+    // cross-layer EDA router width, and optional self-speculative diffusion block.
+    #[serde(default, deserialize_with = "null_or")]
+    pub partial_rotary_factor: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub router_hidden_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub cca_time0: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub cca_time1: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub lm_head_bias: bool,
+    #[serde(default)]
+    pub single_forward: Option<SingleForwardHFConfig>,
+}
+
+/// Self-speculative diffusion decoding metadata (`single_forward` block in
+/// ZAYA1.5-8B-Diffusion's `config.json`).
+#[derive(Clone, Debug, Default, PartialEq, DeriveDeserialize, Serialize)]
+pub struct SingleForwardHFConfig {
+    #[serde(default, deserialize_with = "null_or")]
+    pub block_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub draft_head_type: String,
+    #[serde(default, deserialize_with = "null_or")]
+    pub markov_rank: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub mask_token_id: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub draft_temperature_scale: f64,
 }
 
 impl HFConfig {
@@ -834,6 +865,7 @@ pub fn load_hf_config_bytes(raw: &[u8]) -> Result<HFConfig, ModelError> {
     }
     finish_inkling_config(&mut cfg)?;
     finish_qwen4_config(&mut cfg)?;
+    finish_zaya_config(&mut cfg)?;
     fold_mlp_layer_types(&mut cfg, &root)?;
     Ok(cfg)
 }
@@ -930,6 +962,102 @@ fn finish_qwen4_config(cfg: &mut HFConfig) -> Result<(), ModelError> {
                 *kind = "full_attention".to_string();
             }
         }
+    }
+    Ok(())
+}
+
+/// True when the config names a ZAYA architecture (`model_type: "zaya"` or
+/// `ZayaForCausalLM`).
+pub fn is_zaya_config(cfg: &HFConfig) -> bool {
+    let text = |value: &str| value.to_ascii_lowercase().contains("zaya");
+    text(&cfg.model_type) || cfg.architectures.iter().any(|arch| text(arch))
+}
+
+/// Normalises ZAYA's layer types (`hybrid` / `hybrid_sliding`), maps its
+/// per-type RoPE profiles to the generic attention names, and applies the HF
+/// `ZayaConfig` defaults for omitted fields.
+fn finish_zaya_config(cfg: &mut HFConfig) -> Result<(), ModelError> {
+    if !is_zaya_config(cfg) {
+        return Ok(());
+    }
+    if cfg.router_hidden_size == 0 {
+        cfg.router_hidden_size = 256;
+    }
+    if cfg.cca_time0 == 0 {
+        cfg.cca_time0 = 2;
+    }
+    if cfg.cca_time1 == 0 {
+        cfg.cca_time1 = 2;
+    }
+    if cfg.num_experts_per_tok == 0 {
+        cfg.num_experts_per_tok = 1;
+    }
+    if cfg.partial_rotary_factor == 0.0 {
+        cfg.partial_rotary_factor = 0.5;
+    }
+    if cfg.layer_types.is_empty() {
+        cfg.layer_types = vec!["full_attention".to_string(); cfg.num_hidden_layers.max(0) as usize];
+    } else {
+        for (layer, kind) in cfg.layer_types.iter_mut().enumerate() {
+            *kind = match kind.trim().to_ascii_lowercase().as_str() {
+                "hybrid" | "full_attention" => "full_attention".to_string(),
+                "hybrid_sliding" | "sliding_attention" => "sliding_attention".to_string(),
+                other => {
+                    return Err(ModelError::UnsupportedLayerType {
+                        layer,
+                        value: other.to_string(),
+                    });
+                }
+            };
+        }
+    }
+
+    let partial = cfg.partial_rotary_factor;
+    let hybrid_theta = if cfg.rope_theta > 0.0 {
+        cfg.rope_theta
+    } else {
+        5_000_000.0
+    };
+    let by_type = cfg
+        .rope_parameters_by_type
+        .get_or_insert_with(BTreeMap::new);
+    if let Some(params) = by_type.remove("hybrid") {
+        by_type
+            .entry("full_attention".to_string())
+            .or_insert(params);
+    }
+    if let Some(params) = by_type.remove("hybrid_sliding") {
+        by_type
+            .entry("sliding_attention".to_string())
+            .or_insert(params);
+    }
+    let full = by_type
+        .entry("full_attention".to_string())
+        .or_insert_with(|| RopeParams {
+            rope_type: "default".to_string(),
+            rope_theta: hybrid_theta,
+            partial_rotary_factor: partial,
+            ..RopeParams::default()
+        });
+    if full.rope_theta <= 0.0 {
+        full.rope_theta = hybrid_theta;
+    }
+    if full.partial_rotary_factor <= 0.0 {
+        full.partial_rotary_factor = partial;
+    }
+    let sliding = by_type
+        .entry("sliding_attention".to_string())
+        .or_insert_with(|| RopeParams {
+            rope_type: "default".to_string(),
+            rope_theta: 10_000.0,
+            partial_rotary_factor: partial,
+            ..RopeParams::default()
+        });
+    if sliding.rope_theta <= 0.0 {
+        sliding.rope_theta = 10_000.0;
+    }
+    if sliding.partial_rotary_factor <= 0.0 {
+        sliding.partial_rotary_factor = partial;
     }
     Ok(())
 }
@@ -1285,6 +1413,14 @@ fn merge_text_config_missing(cfg: &mut HFConfig, root: &Value) -> Result<(), Mod
     fill_int!(indexer_head_dim);
     fill_int!(indexer_budget);
     fill_int!(indexer_compress_ratio);
+    fill_positive_float!(partial_rotary_factor);
+    fill_int!(router_hidden_size);
+    fill_int!(cca_time0);
+    fill_int!(cca_time1);
+    fill_true!(lm_head_bias);
+    if cfg.single_forward.is_none() && text.single_forward.is_some() {
+        cfg.single_forward = text.single_forward.clone();
+    }
 
     Ok(())
 }
@@ -1351,6 +1487,26 @@ fn decode_rope_parameters(raw: &Value) -> Result<DecodedRopeParameters, ModelErr
         "rope_theta",
         "partial_rotary_factor",
     ];
+    // When layer-type sub-objects are present, parse them into `by_type` even
+    // if a stray top-level flat key such as `"rope_type": "default"` sits beside
+    // them (published ZAYA checkpoints emit both).
+    if object.values().any(Value::is_object) {
+        let mut by_type = BTreeMap::new();
+        for (key, value) in object {
+            if value.is_null() {
+                continue;
+            }
+            if !value.is_object() && flat_keys.contains(&key.as_str()) {
+                continue;
+            }
+            let params: RopeParams = serde_json::from_value(value.clone())?;
+            by_type.insert(key.trim().to_lowercase(), params);
+        }
+        if by_type.is_empty() {
+            return Ok((None, None));
+        }
+        return Ok((None, Some(by_type)));
+    }
     if flat_keys.iter().any(|key| object.contains_key(*key)) {
         let flat: RopeParams = serde_json::from_value(raw.clone())?;
         return Ok((Some(flat), None));
@@ -1536,7 +1692,7 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
     };
 
     // Most MoE models are rejected. AFMoE, Gemma4, Inkling, LFM2-MoE,
-    // MiniCPM5-MoE and Qwen4 are explicit.
+    // MiniCPM5-MoE, Qwen4 and ZAYA are explicit.
     if has_moe(cfg)
         && !is_qwen4_config(cfg)
         && !has_arch("afmoe")
@@ -1545,12 +1701,16 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
         && !has_arch("lfm2_moe")
         && !has_arch("lfm2moe")
         && !has_arch("minicpm5")
+        && !has_arch("zaya")
     {
         return Err(ModelError::MoeUnsupported);
     }
 
     if has_arch("dspark") {
         return Err(ModelError::Dspark);
+    }
+    if has_arch("zaya") {
+        return Ok(zaya_spec());
     }
     if has_arch("nemotron_labs_sigma") || has_arch("nemotronslabsigma") {
         apply_sigma_rope_geometry(cfg);

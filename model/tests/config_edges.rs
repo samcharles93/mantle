@@ -499,3 +499,108 @@ fn minicpm5_detection_covers_every_spelling() {
     );
     assert!(!spec.has_qk_norm, "no q/k norm in the checkpoint");
 }
+
+#[test]
+fn zaya_config_parses_mixed_rope_parameters_and_single_forward() {
+    let raw = br#"{
+        "architectures": ["ZayaForCausalLM"],
+        "model_type": "zaya",
+        "hidden_size": 2048,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 2,
+        "head_dim": 128,
+        "num_experts": 16,
+        "num_experts_per_tok": 1,
+        "moe_intermediate_size": 2048,
+        "router_hidden_size": 256,
+        "cca_time0": 2,
+        "cca_time1": 2,
+        "partial_rotary_factor": 0.5,
+        "rope_theta": 5000000,
+        "layer_types": ["hybrid", "hybrid_sliding"],
+        "sliding_window": 4096,
+        "rope_parameters": {
+            "hybrid": {
+                "partial_rotary_factor": 0.5,
+                "rope_theta": 5000000,
+                "rope_type": "default"
+            },
+            "hybrid_sliding": {
+                "partial_rotary_factor": 0.5,
+                "rope_theta": 10000,
+                "rope_type": "default"
+            },
+            "rope_type": "default"
+        },
+        "single_forward": {
+            "block_size": 16,
+            "draft_head_type": "dspark_markov",
+            "markov_rank": 256,
+            "mask_token_id": 4
+        }
+    }"#;
+
+    let mut cfg = load_hf_config_bytes(raw).expect("zaya config");
+    assert_eq!(cfg.layer_types, vec!["full_attention", "sliding_attention"]);
+    let by_type = cfg.rope_parameters_by_type.as_ref().expect("by_type");
+    assert_eq!(by_type["full_attention"].rope_theta, 5_000_000.0);
+    assert_eq!(by_type["full_attention"].partial_rotary_factor, 0.5);
+    assert_eq!(by_type["sliding_attention"].rope_theta, 10_000.0);
+    assert_eq!(by_type["sliding_attention"].partial_rotary_factor, 0.5);
+
+    let (full_freq, full_scale) =
+        mantle_model::layer_rope_for_config(&cfg, "full_attention", 128).expect("full rope");
+    let (slide_freq, slide_scale) =
+        mantle_model::layer_rope_for_config(&cfg, "sliding_attention", 128).expect("slide rope");
+    assert_eq!(full_freq.len(), 32, "partial_rotary_factor=0.5 of 128");
+    assert_eq!(slide_freq.len(), 32);
+    assert_eq!(full_scale, 1.0);
+    assert_eq!(slide_scale, 1.0);
+    assert!(
+        full_freq[1] < slide_freq[1],
+        "theta 5e6 must decay faster than theta 1e4"
+    );
+
+    let sf = cfg.single_forward.as_ref().expect("single_forward");
+    assert_eq!(sf.block_size, 16);
+    assert_eq!(sf.draft_head_type, "dspark_markov");
+    assert_eq!(sf.markov_rank, 256);
+    assert_eq!(sf.mask_token_id, 4);
+
+    let spec = detect_arch(&mut cfg).expect("detect zaya");
+    assert_eq!(spec.name, "zaya");
+    assert_eq!(
+        spec.moe_expert_layout,
+        mantle_model::MoEExpertLayout::StackedHalves
+    );
+    assert_eq!(
+        spec.moe_router_score,
+        mantle_model::RouterScoreKind::Softmax
+    );
+    assert!(spec.names.zaya.is_some());
+}
+
+#[test]
+fn zaya_defaults_and_unknown_layer_type_rejection() {
+    let minimal = br#"{
+        "model_type": "zaya",
+        "num_hidden_layers": 3,
+        "num_experts": 16
+    }"#;
+    let cfg = load_hf_config_bytes(minimal).expect("minimal zaya");
+    assert_eq!(cfg.router_hidden_size, 256);
+    assert_eq!(cfg.cca_time0, 2);
+    assert_eq!(cfg.cca_time1, 2);
+    assert_eq!(cfg.num_experts_per_tok, 1);
+    assert_eq!(cfg.partial_rotary_factor, 0.5);
+    assert_eq!(cfg.layer_types.len(), 3);
+    assert!(cfg.layer_types.iter().all(|t| t == "full_attention"));
+
+    let bad = br#"{
+        "model_type": "zaya",
+        "layer_types": ["hybrid", "mamba"]
+    }"#;
+    let err = load_hf_config_bytes(bad).expect_err("unknown layer type");
+    assert!(err.to_string().contains("mamba"), "unexpected error: {err}");
+}

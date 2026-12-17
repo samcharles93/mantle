@@ -141,6 +141,44 @@ pub fn select_routed_experts(
     Ok(())
 }
 
+/// Top-1 softmax routing with a selection-only balancing bias and an extra
+/// skip-expert class at index `num_experts` (ZAYA's `ZayaRouter`).
+///
+/// `logits` and `bias` both have length `num_experts + 1`. Softmax runs over
+/// all `num_experts + 1` logits, top-1 selection ranks by `prob + bias` (earlier
+/// index wins ties), and the returned weight is the unnormalised raw softmax
+/// probability of the chosen class — or `(None, 0.0)` when the skip class
+/// (`num_experts`) wins.
+pub fn select_top1_biased_softmax_with_skip(
+    logits: &[f32],
+    bias: &[f32],
+    num_experts: usize,
+) -> Result<(Option<usize>, f32), String> {
+    let classes = num_experts + 1;
+    if num_experts == 0 || logits.len() != classes || bias.len() != classes {
+        return Err(format!(
+            "ops: skip-router shape mismatch: num_experts {num_experts}, logits {}, bias {}",
+            logits.len(),
+            bias.len()
+        ));
+    }
+    let scorer = Scorer::new(RouterScore::Softmax, logits);
+    let mut best_idx = 0usize;
+    let mut best_biased = f32::NEG_INFINITY;
+    for i in 0..classes {
+        let candidate = scorer.score(logits[i]) + bias[i];
+        if candidate > best_biased {
+            best_biased = candidate;
+            best_idx = i;
+        }
+    }
+    if best_idx == num_experts {
+        Ok((None, 0.0))
+    } else {
+        Ok((Some(best_idx), scorer.score(logits[best_idx])))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,5 +469,33 @@ mod tests {
             &mut weights,
         );
         assert!(error.is_err());
+    }
+
+    #[test]
+    fn skip_router_picks_biased_top1_returns_raw_prob_and_skips_last_class() {
+        // 2 real experts + 1 skip class (index 2).
+        // Logits [1.0, 2.0, 0.5]: raw softmax favours index 1.
+        let logits = [1.0f32, 2.0, 0.5];
+        let max = 2.0f32;
+        let exps = [(1.0 - max).exp(), 1.0, (0.5 - max).exp()];
+        let sum: f32 = exps.iter().sum();
+
+        // Bias pushes index 0 above index 1, but weight MUST stay raw prob[0].
+        let (idx, w) =
+            select_top1_biased_softmax_with_skip(&logits, &[0.5, 0.0, -1.0], 2).expect("route");
+        assert_eq!(idx, Some(0));
+        assert!(
+            (w - exps[0] / sum).abs() < 1e-6,
+            "weight must be unnormalised raw softmax prob, got {w}"
+        );
+
+        // Bias pushing the skip class (index 2) to the top returns (None, 0.0).
+        let (skip_idx, skip_w) =
+            select_top1_biased_softmax_with_skip(&logits, &[0.0, 0.0, 2.0], 2).expect("skip");
+        assert_eq!(skip_idx, None);
+        assert_eq!(skip_w, 0.0);
+
+        // Shape mismatch is refused.
+        assert!(select_top1_biased_softmax_with_skip(&logits, &[0.0, 0.0], 2).is_err());
     }
 }

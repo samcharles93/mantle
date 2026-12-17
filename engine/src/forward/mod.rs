@@ -47,13 +47,19 @@ use mantle_kernels::quant::{
     fill_nq4_planes, nq4_planes_bytes, rht64_forward_into,
 };
 use mantle_kernels::{bf16, cpu, parallel};
-use mantle_ops::activations::{fast_softcap, sigmoid, silu, softcapped_swiglu, softplus};
+use mantle_ops::activations::{
+    exact_silu, fast_softcap, gelu_exact, sigmoid, silu, softcapped_swiglu, softplus,
+};
 use mantle_ops::attn::{AttnContext, SoftmaxOp, run_attn_heads, run_attn_heads_slice};
+use mantle_ops::cca::{
+    CcaConvParams, affine_residual_mix, affine_scale_bias, cca_qk_conv_step, cca_qk_residual,
+    l2_qk_norm,
+};
 use mantle_ops::elementwise::add;
 use mantle_ops::fastmath::{fast_exp, gelu_vec, sigmoid_vec, silu_vec};
 use mantle_ops::norm::rms_norm;
 use mantle_ops::rope::apply_rope;
-use mantle_ops::routing::select_routed_experts;
+use mantle_ops::routing::{select_routed_experts, select_top1_biased_softmax_with_skip};
 use mcf::{DType, E2M1_VALUES, ExpertFormat, e4m3_to_f32, e8m0_to_f32};
 use rayon::prelude::*;
 
@@ -62,8 +68,9 @@ use crate::model::{Mat, NativeExpertMat};
 use crate::prefill::{BatchScratch, PrefillStats};
 use crate::profile::{self, Phase};
 use crate::runtime::{
-    ConvKernel, DeltaNetLayer, GateActivation, HiddenTaps, Instance, Layer, LoadedVec,
+    CcaLayer, ConvKernel, DeltaNetLayer, GateActivation, HiddenTaps, Instance, Layer, LoadedVec,
     MoEActivation, MoEExperts, MoELayer, MoEShared, StackedMat, StackedRows, TraceSink, Weight,
+    ZayaMoeLayer,
 };
 
 /// Logit and residual multipliers passed from the runtime config rather than
@@ -200,6 +207,51 @@ pub(crate) struct MambaDims {
     pub(crate) heads: usize,
 }
 
+/// Widest ZAYA CCA and EDA-MoE dimensions across the decoder layers. All zero
+/// when the model has no ZAYA blocks.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ZayaDims {
+    pub(crate) qk_dim: usize,
+    pub(crate) conv_mid: usize,
+    pub(crate) delayed_v_dim: usize,
+    pub(crate) router_hidden: usize,
+    pub(crate) router_classes: usize,
+    pub(crate) expert_gate_up: usize,
+}
+
+pub(crate) struct ZayaScratch {
+    pub(crate) qk_raw: Vec<f32>,
+    pub(crate) qk_conv: Vec<f32>,
+    pub(crate) q_res: Vec<f32>,
+    pub(crate) k_res: Vec<f32>,
+    pub(crate) conv_mid: Vec<f32>,
+    pub(crate) v_delayed: Vec<f32>,
+    pub(crate) router_state: Vec<f32>,
+    pub(crate) router_tmp1: Vec<f32>,
+    pub(crate) router_tmp2: Vec<f32>,
+    pub(crate) router_logits: Vec<f32>,
+    pub(crate) expert_gate_up: Vec<f32>,
+}
+
+impl ZayaScratch {
+    fn new(d: &ZayaDims, max_q_dim: usize, max_kv_stride: usize) -> Self {
+        let has_cca = d.qk_dim > 0;
+        Self {
+            qk_raw: vec![0.0; d.qk_dim],
+            qk_conv: vec![0.0; d.qk_dim],
+            q_res: vec![0.0; if has_cca { max_q_dim } else { 0 }],
+            k_res: vec![0.0; if has_cca { max_kv_stride } else { 0 }],
+            conv_mid: vec![0.0; d.conv_mid],
+            v_delayed: vec![0.0; d.delayed_v_dim],
+            router_state: vec![0.0; d.router_hidden],
+            router_tmp1: vec![0.0; d.router_hidden],
+            router_tmp2: vec![0.0; d.router_hidden],
+            router_logits: vec![0.0; d.router_classes],
+            expert_gate_up: vec![0.0; d.expert_gate_up],
+        }
+    }
+}
+
 /// Dimensions the scratch buffers are sized from.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Dims {
@@ -225,6 +277,8 @@ pub(crate) struct Dims {
     pub(crate) mamba: MambaDims,
     /// Residual-stream widths; zero for a single-stream model.
     pub(crate) streams: StreamDims,
+    /// ZAYA CCA and EDA-MoE widths; zero for non-ZAYA models.
+    pub(crate) zaya: ZayaDims,
 }
 
 pub(crate) struct Scratch {
@@ -281,6 +335,8 @@ pub(crate) struct Scratch {
     pub(crate) mamba_dt: Vec<f32>,
     pub(crate) mamba_y: Vec<f32>,
     pub(crate) mamba_out: Vec<f32>,
+    /// ZAYA CCA and cross-layer EDA router scratch.
+    pub(crate) zaya: ZayaScratch,
 }
 
 impl Scratch {
@@ -328,6 +384,7 @@ impl Scratch {
             mamba_dt: vec![0.0; d.mamba.heads],
             mamba_y: vec![0.0; d.mamba.inner],
             mamba_out: vec![0.0; d.hidden],
+            zaya: ZayaScratch::new(&d.zaya, d.max_q_dim, d.max_kv_stride),
         }
     }
 }
@@ -354,6 +411,7 @@ pub(crate) struct CpuCheckpoint {
     pub(crate) short_conv: Vec<(usize, Vec<f32>)>,
     delta_net: Vec<(usize, Vec<f32>, Vec<f32>)>,
     mamba: Vec<(usize, Vec<f32>, Vec<f32>)>,
+    cca: Vec<(usize, Vec<f32>, Vec<f32>)>,
     /// Layer, history, conv state, and the EOS a fresh history is filled
     /// with.
     ngram_embed: Vec<(usize, Vec<i64>, Vec<f32>, i64)>,
@@ -369,6 +427,7 @@ impl CpuCheckpoint {
         let mut short_conv = Vec::new();
         let mut delta_net = Vec::new();
         let mut mamba = Vec::new();
+        let mut cca = Vec::new();
         let mut ngram_embed = Vec::new();
         let mut qsa_tail = Vec::new();
 
@@ -390,6 +449,13 @@ impl CpuCheckpoint {
                     vec![0.0; m.ssm_state.len()],
                 ));
             }
+            if let Some(c) = &layer.cca {
+                cca.push((
+                    i,
+                    vec![0.0; c.qk_history.len()],
+                    vec![0.0; c.delayed_v_state.len()],
+                ));
+            }
             if let Some(ngram) = &layer.ngram_embed {
                 ngram_embed.push((
                     i,
@@ -408,6 +474,7 @@ impl CpuCheckpoint {
             short_conv,
             delta_net,
             mamba,
+            cca,
             ngram_embed,
             qsa_tail,
             ring_kv: Vec::new(),
@@ -427,6 +494,10 @@ impl CpuCheckpoint {
             conv.fill(0.0);
             ssm.fill(0.0);
         }
+        for (_, qk_hist, del_v) in &mut self.cca {
+            qk_hist.fill(0.0);
+            del_v.fill(0.0);
+        }
         for (_, history, conv, eos) in &mut self.ngram_embed {
             history.fill(*eos);
             conv.fill(0.0);
@@ -443,6 +514,7 @@ impl CpuCheckpoint {
         !(self.short_conv.is_empty()
             && self.delta_net.is_empty()
             && self.mamba.is_empty()
+            && self.cca.is_empty()
             && self.ngram_embed.is_empty()
             && self.qsa_tail.is_empty())
     }
@@ -513,6 +585,12 @@ pub(crate) fn restore_layers(layers: &mut [Layer], ckpt: &CpuCheckpoint) -> usiz
         if let Some(m) = &mut layers[*i].mamba {
             m.conv_state.copy_from_slice(conv_state);
             m.ssm_state.copy_from_slice(ssm_state);
+        }
+    }
+    for (i, qk_hist, del_v) in &ckpt.cca {
+        if let Some(c) = &mut layers[*i].cca {
+            c.qk_history.copy_from_slice(qk_hist);
+            c.delayed_v_state.copy_from_slice(del_v);
         }
     }
     for (i, history, conv_state, _) in &ckpt.ngram_embed {
@@ -795,6 +873,9 @@ impl Model {
                 mamba.conv_state.fill(0.0);
                 mamba.ssm_state.fill(0.0);
             }
+            if let Some(cca) = &mut layer.cca {
+                cca.reset();
+            }
             if let Some(ngram) = &mut layer.ngram_embed {
                 ngram.reset();
             }
@@ -809,6 +890,7 @@ impl Model {
             l.short_conv.is_some()
                 || l.delta_net.is_some()
                 || l.mamba.is_some()
+                || l.cca.is_some()
                 || l.ngram_embed.is_some()
                 || l.qsa_indexer.is_some()
         })
@@ -848,6 +930,7 @@ impl Model {
         let mut short_conv = Vec::new();
         let mut delta_net = Vec::new();
         let mut mamba = Vec::new();
+        let mut cca = Vec::new();
         let mut ngram_embed = Vec::new();
         let mut qsa_tail = Vec::new();
         let mut ring_kv = Vec::new();
@@ -861,6 +944,9 @@ impl Model {
             }
             if let Some(m) = &layer.mamba {
                 mamba.push((i, m.conv_state.clone(), m.ssm_state.clone()));
+            }
+            if let Some(c) = &layer.cca {
+                cca.push((i, c.qk_history.clone(), c.delayed_v_state.clone()));
             }
             if let Some(ngram) = &layer.ngram_embed {
                 ngram_embed.push((
@@ -883,6 +969,7 @@ impl Model {
             short_conv,
             delta_net,
             mamba,
+            cca,
             ngram_embed,
             qsa_tail,
             ring_kv,
@@ -1271,6 +1358,15 @@ impl Model {
             &self.config,
             self.instance.mu_p_scale,
         );
+        if let Some(affine) = &self.instance.input_affine {
+            affine_scale_bias(
+                &mut self.scratch.norm[..hidden],
+                &self.scratch.x[..hidden],
+                &affine.scale.values,
+                &affine.bias.values,
+            );
+            self.scratch.x[..hidden].copy_from_slice(&self.scratch.norm[..hidden]);
+        }
         if self.instance.per_layer_inputs.is_some() {
             self.prepare_per_layer_inputs(tok)?;
         }
@@ -1492,6 +1588,20 @@ impl Model {
                 trace.attention_output(index, &self.scratch.attn_proj[..hidden]);
             }
             self.stream_write(Sublayer::Attn)?;
+        } else if let Some(rs) = &self.instance.layers[index].post_attn_residual_scale {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.attention_output(index, &self.scratch.attn_proj[..hidden]);
+            }
+            affine_residual_mix(
+                &mut self.scratch.norm2[..hidden],
+                &self.scratch.attn_proj[..hidden],
+                &rs.hidden.scale.values,
+                &rs.hidden.bias.values,
+                &self.scratch.x[..hidden],
+                &rs.residual.scale.values,
+                &rs.residual.bias.values,
+            );
+            self.scratch.x[..hidden].copy_from_slice(&self.scratch.norm2[..hidden]);
         } else {
             let Model {
                 instance, scratch, ..
@@ -1537,7 +1647,9 @@ impl Model {
             self.ffn_rounded(index)?;
         } else {
             let ffn_timer = profile::scope(Phase::Ffn);
-            if self.instance.layers[index].moe.is_some() {
+            if self.instance.layers[index].zaya_moe.is_some() {
+                zaya_moe_layer(&self.instance, &mut self.scratch, index, eps)?;
+            } else if self.instance.layers[index].moe.is_some() {
                 moe(
                     &self.instance,
                     &mut self.scratch,
@@ -1562,6 +1674,23 @@ impl Model {
             // Post norms, per-layer inputs and layer scales are refused for
             // stream models at validation.
             return Ok(());
+        } else if let Some(rs) = &self.instance.layers[index].post_mlp_residual_scale {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.ffn_output(index, &self.scratch.norm2[..hidden]);
+            }
+            affine_residual_mix(
+                &mut self.scratch.attn_proj[..hidden],
+                &self.scratch.norm2[..hidden],
+                &rs.hidden.scale.values,
+                &rs.hidden.bias.values,
+                &self.scratch.x[..hidden],
+                &rs.residual.scale.values,
+                &rs.residual.bias.values,
+            );
+            self.scratch.x[..hidden].copy_from_slice(&self.scratch.attn_proj[..hidden]);
+            if let Some(trace) = trace {
+                trace.post_ffn_hidden(index, &self.scratch.x[..hidden]);
+            }
         } else {
             let Model {
                 instance, scratch, ..
@@ -2007,6 +2136,12 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
     let mut delta_value = 0usize;
     let mut delta_head = 0usize;
     let mut mamba = MambaDims::default();
+    let mut zaya = ZayaDims::default();
+
+    if let Some(affine) = &instance.input_affine {
+        check_vec(&affine.scale, hidden, "input_hidden_states_scale")?;
+        check_vec(&affine.bias, hidden, "input_hidden_states_bias")?;
+    }
 
     for (index, layer) in instance.layers.iter().enumerate() {
         let label = |what: &str| format!("layer {index} {what}");
@@ -2104,10 +2239,13 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
                     quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
                 }
             }
-            (None, None, None) if layer.moe.is_some() => {
+            (None, None, None) if layer.moe.is_some() || layer.zaya_moe.is_some() => {
                 // A model routed on every layer still sizes the FFN scratch.
                 if let Some(block) = &layer.moe {
                     max_ffn = max_ffn.max(moe_scratch_widths(block).0);
+                }
+                if let Some(zmoe) = &layer.zaya_moe {
+                    max_ffn = max_ffn.max(zmoe.experts.intermediate);
                 }
             }
             _ => {
@@ -2360,10 +2498,10 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         check_mat(wk, kv_stride, hidden, &label("k_proj"))?;
         if let Some(wv) = &layer.wv {
             check_mat(wv, kv_stride, hidden, &label("v_proj"))?;
-        } else if !layer.value_from_key {
+        } else if !layer.value_from_key && layer.cca.is_none() {
             return Err(shape_error(
                 &label("v_proj"),
-                "missing without value_from_key",
+                "missing without value_from_key or CCA",
             ));
         }
         check_mat(wo, hidden, q_dim, &label("o_proj"))?;
@@ -2509,6 +2647,86 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
             mamba.groups_dstate = mamba.groups_dstate.max(groups_dstate);
             mamba.heads = mamba.heads.max(head_count);
         }
+
+        if let Some(cca) = &layer.cca {
+            let qk_dim = q_dim + kv_stride;
+            let delayed_v_dim = kv_stride / 2;
+            if cca.qk_dim != qk_dim
+                || cca.delayed_v_dim != delayed_v_dim
+                || !kv_stride.is_multiple_of(2)
+                || cca.cca_time0 == 0
+                || cca.cca_time1 == 0
+            {
+                return Err(shape_error(&label("cca"), "CCA geometry mismatch"));
+            }
+            check_mat(
+                &cca.v_proj_current,
+                delayed_v_dim,
+                hidden,
+                &label("v_proj_current"),
+            )?;
+            check_mat(
+                &cca.v_proj_delayed,
+                delayed_v_dim,
+                hidden,
+                &label("v_proj_delayed"),
+            )?;
+            check_vec(
+                &cca.conv_qk_depthwise_bias,
+                qk_dim,
+                &label("conv_qk_depthwise.bias"),
+            )?;
+            check_vec(
+                &cca.conv_qk_grouped_bias,
+                qk_dim,
+                &label("conv_qk_grouped.bias"),
+            )?;
+            check_vec(&cca.qk_norm_temp, layer.head_kv, &label("qk_norm.temp"))?;
+            for weight in [&cca.v_proj_current, &cca.v_proj_delayed] {
+                quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
+            }
+            zaya.qk_dim = zaya.qk_dim.max(qk_dim);
+            zaya.conv_mid = zaya.conv_mid.max(cca.cca_time1 * qk_dim);
+            zaya.delayed_v_dim = zaya.delayed_v_dim.max(delayed_v_dim);
+        }
+        for rs in [
+            layer.post_attn_residual_scale.as_ref(),
+            layer.post_mlp_residual_scale.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            check_vec(&rs.hidden.scale, hidden, &label("residual hidden_scale"))?;
+            check_vec(&rs.hidden.bias, hidden, &label("residual hidden_bias"))?;
+            check_vec(&rs.residual.scale, hidden, &label("residual scale"))?;
+            check_vec(&rs.residual.bias, hidden, &label("residual bias"))?;
+        }
+        if let Some(zmoe) = &layer.zaya_moe {
+            let r = &zmoe.router;
+            let rh = r.router_hidden;
+            let classes = zmoe.experts.experts + 1;
+            check_mat(&r.down_proj, rh, hidden, &label("router.down_proj"))?;
+            check_vec(&r.down_bias, rh, &label("router.down_proj.bias"))?;
+            if let Some(scale) = &r.states_scale {
+                check_vec(scale, rh, &label("router_states_scale"))?;
+            }
+            check_vec(&r.mlp_norm, rh, &label("router_mlp.norm"))?;
+            check_mat(&r.fc1, rh, rh, &label("router_mlp.fc1"))?;
+            check_vec(&r.fc1_bias, rh, &label("router_mlp.fc1.bias"))?;
+            check_mat(&r.fc2, rh, rh, &label("router_mlp.fc2"))?;
+            check_vec(&r.fc2_bias, rh, &label("router_mlp.fc2.bias"))?;
+            check_mat(&r.out_proj, classes, rh, &label("router_mlp.out_proj"))?;
+            check_vec(&r.balancing_biases, classes, &label("balancing_biases"))?;
+            for weight in [&r.down_proj, &r.fc1, &r.fc2, &r.out_proj] {
+                quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
+            }
+            quant_blocks = quant_blocks
+                .max(stacked_quant_blocks(&zmoe.experts.gate_up)?)
+                .max(stacked_quant_blocks(&zmoe.experts.down)?);
+            zaya.router_hidden = zaya.router_hidden.max(rh);
+            zaya.router_classes = zaya.router_classes.max(classes);
+            zaya.expert_gate_up = zaya.expert_gate_up.max(2 * zmoe.experts.intermediate);
+        }
     }
     let per_layer_total = match &instance.per_layer_inputs {
         Some(model) => {
@@ -2572,6 +2790,7 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         delta_head,
         mamba,
         streams,
+        zaya,
     })
 }
 
@@ -2767,6 +2986,7 @@ fn attention<T: TraceSink + ?Sized>(
         scores,
         quant_q16,
         quant_scales,
+        zaya,
         ..
     } = scratch;
 
@@ -2824,75 +3044,99 @@ fn attention<T: TraceSink + ?Sized>(
         })?;
 
         let qkv_timer = profile::scope(Phase::QkvProj);
-        if params.kv_idx == index && !params.value_from_key {
-            // q (or fused q+gate), k and v share one activation: one
-            // quantisation, one dispatch.
-            let q_dst = if params.fused {
-                &mut gate[..2 * q_dim]
-            } else {
-                &mut q[..q_dim]
-            };
-            match &layer.wv {
-                Some(wv) => matvec_group(
-                    [q_dst, &mut k[..kv_stride], &mut v[..kv_stride]],
-                    [wq, wk, wv],
-                    x,
-                    quant_q16,
-                    quant_scales,
-                )?,
-                None => {
-                    matvec(q_dst, wq, x, quant_q16, quant_scales)?;
-                    matvec(&mut k[..kv_stride], wk, x, quant_q16, quant_scales)?;
-                    return Err(shape_error(
-                        &format!("layer {index} v_proj"),
-                        "missing value projection",
-                    ));
-                }
-            }
-            if params.fused {
-                split_fused_q_gate(gate, 2 * q_dim, &mut q[..q_dim], params.head_dim)?;
-            }
+        let used_cca = if let Some(cca) = &layer.cca {
+            zaya_cca_project_into(
+                &mut q[..q_dim],
+                &mut k[..kv_stride],
+                &mut v[..kv_stride],
+                wq,
+                wk,
+                cca,
+                x,
+                n_head,
+                params.kv_heads,
+                params.head_dim,
+                &cca.qk_history,
+                &cca.delayed_v_state,
+                zaya,
+                quant_q16,
+                quant_scales,
+            )?;
+            true
         } else {
-            if params.fused {
-                matvec(&mut gate[..2 * q_dim], wq, x, quant_q16, quant_scales)?;
-                split_fused_q_gate(gate, 2 * q_dim, &mut q[..q_dim], params.head_dim)?;
+            if params.kv_idx == index && !params.value_from_key {
+                // q (or fused q+gate), k and v share one activation: one
+                // quantisation, one dispatch.
+                let q_dst = if params.fused {
+                    &mut gate[..2 * q_dim]
+                } else {
+                    &mut q[..q_dim]
+                };
+                match &layer.wv {
+                    Some(wv) => matvec_group(
+                        [q_dst, &mut k[..kv_stride], &mut v[..kv_stride]],
+                        [wq, wk, wv],
+                        x,
+                        quant_q16,
+                        quant_scales,
+                    )?,
+                    None => {
+                        matvec(q_dst, wq, x, quant_q16, quant_scales)?;
+                        matvec(&mut k[..kv_stride], wk, x, quant_q16, quant_scales)?;
+                        return Err(shape_error(
+                            &format!("layer {index} v_proj"),
+                            "missing value projection",
+                        ));
+                    }
+                }
+                if params.fused {
+                    split_fused_q_gate(gate, 2 * q_dim, &mut q[..q_dim], params.head_dim)?;
+                }
             } else {
-                matvec(&mut q[..q_dim], wq, x, quant_q16, quant_scales)?;
-            }
-            if params.kv_idx == index && params.value_from_key {
-                matvec(&mut k[..kv_stride], wk, x, quant_q16, quant_scales)?;
-                v[..kv_stride].copy_from_slice(&k[..kv_stride]);
-                if let Some(wv) = &layer.wv {
-                    matvec(&mut v[..kv_stride], wv, x, quant_q16, quant_scales)?;
+                if params.fused {
+                    matvec(&mut gate[..2 * q_dim], wq, x, quant_q16, quant_scales)?;
+                    split_fused_q_gate(gate, 2 * q_dim, &mut q[..q_dim], params.head_dim)?;
+                } else {
+                    matvec(&mut q[..q_dim], wq, x, quant_q16, quant_scales)?;
+                }
+                if params.kv_idx == index && params.value_from_key {
+                    matvec(&mut k[..kv_stride], wk, x, quant_q16, quant_scales)?;
+                    v[..kv_stride].copy_from_slice(&k[..kv_stride]);
+                    if let Some(wv) = &layer.wv {
+                        matvec(&mut v[..kv_stride], wv, x, quant_q16, quant_scales)?;
+                    }
                 }
             }
-        }
 
-        if let Some(bias) = &layer.wq_bias {
-            add(&mut q[..q_dim], &bias.values);
-        }
-        if params.kv_idx == index {
-            if let Some(bias) = &layer.wk_bias {
-                add(&mut k[..kv_stride], &bias.values);
+            if let Some(bias) = &layer.wq_bias {
+                add(&mut q[..q_dim], &bias.values);
             }
-            if let Some(bias) = &layer.wv_bias {
-                add(&mut v[..kv_stride], &bias.values);
+            if params.kv_idx == index {
+                if let Some(bias) = &layer.wk_bias {
+                    add(&mut k[..kv_stride], &bias.values);
+                }
+                if let Some(bias) = &layer.wv_bias {
+                    add(&mut v[..kv_stride], &bias.values);
+                }
             }
-        }
+            false
+        };
 
         drop(qkv_timer);
         let qk_timer = profile::scope(Phase::QkNormRope);
-        if let Some(weight) = &layer.attn_q_norm {
-            head_norm(q, weight, params.head_dim, n_head, eps, head_tmp)?;
-        }
-        if params.kv_idx == index {
-            if let Some(weight) = &layer.attn_k_norm {
-                head_norm(k, weight, params.head_dim, params.kv_heads, eps, head_tmp)?;
+        if !used_cca {
+            if let Some(weight) = &layer.attn_q_norm {
+                head_norm(q, weight, params.head_dim, n_head, eps, head_tmp)?;
             }
-            if params.apply_v_norm {
-                for h in 0..params.kv_heads {
-                    let base = h * params.head_dim;
-                    rms_norm_no_weight(&mut v[base..base + params.head_dim], eps);
+            if params.kv_idx == index {
+                if let Some(weight) = &layer.attn_k_norm {
+                    head_norm(k, weight, params.head_dim, params.kv_heads, eps, head_tmp)?;
+                }
+                if params.apply_v_norm {
+                    for h in 0..params.kv_heads {
+                        let base = h * params.head_dim;
+                        rms_norm_no_weight(&mut v[base..base + params.head_dim], eps);
+                    }
                 }
             }
         }
@@ -2937,6 +3181,10 @@ fn attention<T: TraceSink + ?Sized>(
             let rows = gate_weight.rows();
             matvec(&mut gate[..rows], gate_weight, x, quant_q16, quant_scales)?;
         }
+    }
+
+    if let Some(cca) = &mut instance.layers[index].cca {
+        cca.advance(&zaya.qk_raw, &zaya.v_delayed);
     }
 
     let mut scale = params.scale;
@@ -4356,6 +4604,259 @@ fn decode_native_expert_row(
             }
         }
     }
+}
+
+/// Computes CCA Q, K, and V for one token without mutating `cca`'s stored
+/// history, writing raw `[q_proj, k_proj]` into `zaya.qk_raw` and the current
+/// token's `v_proj_delayed` into `zaya.v_delayed` so the caller can advance or
+/// discard state explicitly.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn zaya_cca_project_into(
+    q: &mut [f32],
+    k: &mut [f32],
+    v: &mut [f32],
+    wq: &Weight,
+    wk: &Weight,
+    cca: &CcaLayer,
+    x: &[f32],
+    n_head: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    qk_history: &[f32],
+    delayed_v_prev: &[f32],
+    zaya: &mut ZayaScratch,
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), ForwardError> {
+    let q_dim = n_head * head_dim;
+    let kv_stride = kv_heads * head_dim;
+    let qk_dim = q_dim + kv_stride;
+    let half_v = cca.delayed_v_dim;
+
+    matvec(&mut q[..q_dim], wq, x, quant_q16, quant_scales)?;
+    matvec(&mut k[..kv_stride], wk, x, quant_q16, quant_scales)?;
+    matvec(
+        &mut v[..half_v],
+        &cca.v_proj_current,
+        x,
+        quant_q16,
+        quant_scales,
+    )?;
+    matvec(
+        &mut zaya.v_delayed[..half_v],
+        &cca.v_proj_delayed,
+        x,
+        quant_q16,
+        quant_scales,
+    )?;
+
+    zaya.qk_raw[..q_dim].copy_from_slice(&q[..q_dim]);
+    zaya.qk_raw[q_dim..qk_dim].copy_from_slice(&k[..kv_stride]);
+
+    cca_qk_residual(
+        &mut zaya.q_res[..q_dim],
+        &mut zaya.k_res[..kv_stride],
+        &q[..q_dim],
+        &k[..kv_stride],
+        n_head,
+        kv_heads,
+        head_dim,
+    );
+
+    let conv_params = CcaConvParams {
+        num_heads: n_head + kv_heads,
+        head_dim,
+        depthwise_kernel: cca.cca_time0,
+        grouped_kernel: cca.cca_time1,
+        dw_weight: &cca.conv_qk_depthwise_weight,
+        dw_bias: &cca.conv_qk_depthwise_bias.values,
+        grp_weight: &cca.conv_qk_grouped_weight,
+        grp_bias: &cca.conv_qk_grouped_bias.values,
+    };
+    cca_qk_conv_step(
+        &mut zaya.qk_conv[..qk_dim],
+        qk_history,
+        &zaya.qk_raw[..qk_dim],
+        &conv_params,
+        &mut zaya.conv_mid[..cca.cca_time1 * qk_dim],
+    );
+
+    for i in 0..q_dim {
+        q[i] = zaya.qk_conv[i] + zaya.q_res[i];
+    }
+    for i in 0..kv_stride {
+        k[i] = zaya.qk_conv[q_dim + i] + zaya.k_res[i];
+    }
+    v[half_v..kv_stride].copy_from_slice(&delayed_v_prev[..half_v]);
+
+    l2_qk_norm(
+        &mut q[..q_dim],
+        &mut k[..kv_stride],
+        n_head,
+        kv_heads,
+        head_dim,
+        &cca.qk_norm_temp.values,
+        f32::EPSILON,
+    );
+    Ok(())
+}
+
+/// Evaluates one ZAYA cross-layer EDA router + top-1 skip-expert MoE block on
+/// `x`, updating `prev_router_state` in place for the next layer and writing
+/// the block output to `out`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn zaya_moe_step(
+    out: &mut [f32],
+    block: &ZayaMoeLayer,
+    x: &[f32],
+    eps: f32,
+    prev_router_state: &mut [f32],
+    router_tmp1: &mut [f32],
+    router_tmp2: &mut [f32],
+    router_logits: &mut [f32],
+    expert_gate_up: &mut [f32],
+    ffn_act: &mut [f32],
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), ForwardError> {
+    let hidden = x.len();
+    let r = &block.router;
+    let rh = r.router_hidden;
+    let num_experts = block.experts.experts;
+    let classes = num_experts + 1;
+
+    matvec(
+        &mut router_tmp1[..rh],
+        &r.down_proj,
+        x,
+        quant_q16,
+        quant_scales,
+    )?;
+    add(&mut router_tmp1[..rh], &r.down_bias.values);
+    if let Some(scale) = &r.states_scale {
+        for i in 0..rh {
+            router_tmp1[i] += prev_router_state[i] * scale.values[i];
+        }
+    }
+    prev_router_state[..rh].copy_from_slice(&router_tmp1[..rh]);
+
+    rms_norm(
+        &mut router_tmp2[..rh],
+        &router_tmp1[..rh],
+        &r.mlp_norm.values,
+        eps,
+    );
+    matvec(
+        &mut router_tmp1[..rh],
+        &r.fc1,
+        &router_tmp2[..rh],
+        quant_q16,
+        quant_scales,
+    )?;
+    for i in 0..rh {
+        router_tmp1[i] = gelu_exact(router_tmp1[i] + r.fc1_bias.values[i]);
+    }
+    matvec(
+        &mut router_tmp2[..rh],
+        &r.fc2,
+        &router_tmp1[..rh],
+        quant_q16,
+        quant_scales,
+    )?;
+    for i in 0..rh {
+        router_tmp2[i] = gelu_exact(router_tmp2[i] + r.fc2_bias.values[i]);
+    }
+    matvec(
+        &mut router_logits[..classes],
+        &r.out_proj,
+        &router_tmp2[..rh],
+        quant_q16,
+        quant_scales,
+    )?;
+
+    let (selected, weight) = select_top1_biased_softmax_with_skip(
+        &router_logits[..classes],
+        &r.balancing_biases.values,
+        num_experts,
+    )
+    .map_err(|msg| shape_error(r.out_proj.name(), msg))?;
+
+    let Some(expert_id) = selected else {
+        out[..hidden].fill(0.0);
+        return Ok(());
+    };
+    let width = block.experts.intermediate;
+    stacked_matvec(
+        &mut expert_gate_up[..2 * width],
+        &block.experts.gate_up,
+        expert_id,
+        x,
+        "zaya moe gate/up",
+        quant_q16,
+        quant_scales,
+    )?;
+    for (unit, dst) in ffn_act.iter_mut().enumerate().take(width) {
+        let (g, u) = block.experts.rows.gate_up_index(unit, width);
+        *dst = exact_silu(expert_gate_up[g]) * expert_gate_up[u];
+    }
+    stacked_matvec(
+        &mut out[..hidden],
+        &block.experts.down,
+        expert_id,
+        &ffn_act[..width],
+        "zaya moe down",
+        quant_q16,
+        quant_scales,
+    )?;
+    for value in &mut out[..hidden] {
+        *value *= weight;
+    }
+    Ok(())
+}
+
+fn zaya_moe_layer(
+    instance: &Instance,
+    scratch: &mut Scratch,
+    index: usize,
+    eps: f32,
+) -> Result<(), ForwardError> {
+    let hidden = instance.config.embedding_length;
+    let Some(block) = &instance.layers[index].zaya_moe else {
+        return Err(shape_error(
+            &format!("layer {index} zaya_moe"),
+            "missing ZAYA MoE block",
+        ));
+    };
+    let Scratch {
+        norm,
+        norm2,
+        ffn_act,
+        quant_q16,
+        quant_scales,
+        zaya,
+        ..
+    } = scratch;
+    zaya_moe_step(
+        &mut norm2[..hidden],
+        block,
+        &norm[..hidden],
+        eps,
+        &mut zaya.router_state,
+        &mut zaya.router_tmp1,
+        &mut zaya.router_tmp2,
+        &mut zaya.router_logits,
+        &mut zaya.expert_gate_up,
+        ffn_act,
+        quant_q16,
+        quant_scales,
+    )
+}
+
+fn stacked_quant_blocks(mat: &StackedMat) -> Result<usize, ForwardError> {
+    Ok(match mat {
+        StackedMat::Quant(quant) => quant.cols.div_ceil(32),
+        StackedMat::Dense(_) | StackedMat::Native(_) => 0,
+    })
 }
 
 /// The quantised-activation scratch the block's dense weights need, as

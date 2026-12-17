@@ -17,6 +17,7 @@ use crate::vision::VisionTower;
 use mantle_kernels::gemm::quant::{BuiltPacked4x8, BuiltQuantCache};
 use mantle_model::MtpHFConfig;
 use mantle_model::RopeTables;
+use mantle_model::SingleForwardHFConfig;
 use mantle_model::rope::RopeScaling;
 pub use mantle_ops::GateActivation;
 use mcf::DType;
@@ -442,6 +443,121 @@ pub struct MoELayer {
     pub norm_eps: f32,
 }
 
+/// A 1-D affine scale and bias pair: `(x + bias) * scale`.
+#[derive(Clone, Debug)]
+pub struct AffineScaleBias {
+    pub scale: LoadedVec,
+    pub bias: LoadedVec,
+}
+
+/// Per-sublayer affine residual mixing (`ZayaResidualScaling`):
+/// `(hidden + hidden.bias) * hidden.scale + (residual + residual.bias) * residual.scale`.
+#[derive(Clone, Debug)]
+pub struct ResidualScaling {
+    pub hidden: AffineScaleBias,
+    pub residual: AffineScaleBias,
+}
+
+/// Snapshot of one CCA layer's recurrent history for speculative rollback and
+/// non-mutating canvas passes.
+#[derive(Clone, Debug)]
+pub struct CcaState {
+    pub qk_history: Vec<f32>,
+    pub delayed_v_state: Vec<f32>,
+}
+
+/// Compressed Convolutional Attention (CCA) projection state and weights
+/// (`ZayaCCAProjection` + `ZayaQKNorm`).
+pub struct CcaLayer {
+    /// Current-token value projection, `[kv_dim / 2, hidden]`.
+    pub v_proj_current: Weight,
+    /// Previous-token delayed value projection, `[kv_dim / 2, hidden]`.
+    pub v_proj_delayed: Weight,
+    /// Depthwise causal Q/K conv weights, `[qk_dim * cca_time0]` row-major.
+    pub conv_qk_depthwise_weight: Vec<f32>,
+    /// Depthwise causal Q/K conv bias, `[qk_dim]`.
+    pub conv_qk_depthwise_bias: LoadedVec,
+    /// Head-grouped causal Q/K conv weights packed as
+    /// `[num_q + num_kv, cca_time1, head_dim, head_dim]`.
+    pub conv_qk_grouped_weight: Vec<f32>,
+    /// Head-grouped causal Q/K conv bias, `[qk_dim]`.
+    pub conv_qk_grouped_bias: LoadedVec,
+    /// Learned per-KV-head L2 QK-norm temperature, `[num_kv]`.
+    pub qk_norm_temp: LoadedVec,
+    pub cca_time0: usize,
+    pub cca_time1: usize,
+    pub qk_dim: usize,
+    pub delayed_v_dim: usize,
+    /// Preceding `((cca_time0 - 1) + (cca_time1 - 1))` raw `[q_proj, k_proj]`
+    /// vectors, oldest first.
+    pub qk_history: Vec<f32>,
+    /// Previous token's `v_proj_delayed(x)` vector (`[delayed_v_dim]`).
+    pub delayed_v_state: Vec<f32>,
+}
+
+impl CcaLayer {
+    /// Number of prior tokens of raw `[q_proj, k_proj]` history kept for the
+    /// two-stage causal convolution.
+    pub fn conv_len(&self) -> usize {
+        (self.cca_time0 - 1) + (self.cca_time1 - 1)
+    }
+
+    pub fn snapshot(&self) -> CcaState {
+        CcaState {
+            qk_history: self.qk_history.clone(),
+            delayed_v_state: self.delayed_v_state.clone(),
+        }
+    }
+
+    pub fn restore(&mut self, state: &CcaState) {
+        self.qk_history.copy_from_slice(&state.qk_history);
+        self.delayed_v_state.copy_from_slice(&state.delayed_v_state);
+    }
+
+    pub fn reset(&mut self) {
+        self.qk_history.fill(0.0);
+        self.delayed_v_state.fill(0.0);
+    }
+
+    /// Shift `curr_qk` into `qk_history` and replace `delayed_v_state` with
+    /// `curr_delayed_v`.
+    pub fn advance(&mut self, curr_qk: &[f32], curr_delayed_v: &[f32]) {
+        let conv_len = self.conv_len();
+        if conv_len > 0 {
+            if conv_len > 1 {
+                self.qk_history.copy_within(self.qk_dim.., 0);
+            }
+            let tail = (conv_len - 1) * self.qk_dim;
+            self.qk_history[tail..tail + self.qk_dim].copy_from_slice(&curr_qk[..self.qk_dim]);
+        }
+        self.delayed_v_state
+            .copy_from_slice(&curr_delayed_v[..self.delayed_v_dim]);
+    }
+}
+
+/// Cross-layer EDA MLP router with a skip-expert class (`ZayaRouter`).
+pub struct EdaRouter {
+    pub down_proj: Weight,
+    pub down_bias: LoadedVec,
+    /// Cross-layer router state scale (`None` on layer 0, `Some` on layers > 0).
+    pub states_scale: Option<LoadedVec>,
+    pub mlp_norm: LoadedVec,
+    pub fc1: Weight,
+    pub fc1_bias: LoadedVec,
+    pub fc2: Weight,
+    pub fc2_bias: LoadedVec,
+    pub out_proj: Weight,
+    /// Selection-only balancing biases, length `num_experts + 1` (f32).
+    pub balancing_biases: LoadedVec,
+    pub router_hidden: usize,
+}
+
+/// ZAYA top-1 MoE block: cross-layer EDA router + stacked-halves SiLU experts.
+pub struct ZayaMoeLayer {
+    pub router: EdaRouter,
+    pub experts: StackedExperts,
+}
+
 /// A 1-D tensor decoded to f32 (norms, biases), with its source name and dtype.
 #[derive(Clone, Debug)]
 pub struct LoadedVec {
@@ -754,6 +870,8 @@ pub struct ModelConfig {
     pub mamba_conv_kernel: usize,
     /// Optional `mtp_config` parsed from the container's config.json.
     pub mtp_config: Option<MtpHFConfig>,
+    /// Optional `single_forward` diffusion config parsed from config.json.
+    pub single_forward: Option<SingleForwardHFConfig>,
 }
 
 /// Validated runtime configuration for the tap drafter.
@@ -1248,8 +1366,16 @@ pub struct Layer {
     /// attention block and its output is added to the attention output.
     pub mamba: Option<MambaLayer>,
 
+    /// Compressed Convolutional Attention projection block (ZAYA).
+    pub cca: Option<Box<CcaLayer>>,
+    /// Per-sublayer affine residual scaling after attention and MLP (ZAYA).
+    pub post_attn_residual_scale: Option<ResidualScaling>,
+    pub post_mlp_residual_scale: Option<ResidualScaling>,
+
     /// A mixture-of-experts FFN block that replaces the dense FFN.
     pub moe: Option<MoELayer>,
+    /// ZAYA top-1 EDA-routed MoE block with a skip expert.
+    pub zaya_moe: Option<Box<ZayaMoeLayer>>,
 
     pub ffn_up: Option<Weight>,
     pub ffn_gate: Option<Weight>,
@@ -1331,6 +1457,8 @@ pub struct Instance {
     pub max_context: usize,
     /// The embedding norm, when the architecture has one.
     pub embedding_norm: Option<LoadedVec>,
+    /// Embedding affine scaling (`(h + bias) * scale`), used by ZAYA.
+    pub input_affine: Option<AffineScaleBias>,
     /// The final block-attention residual query.
     pub attention_residual_output_query: Option<LoadedVec>,
     /// The cross-pass message queries, when the model loops.
@@ -1449,6 +1577,17 @@ impl Instance {
             }
             if let Some(mamba) = layer.mamba.as_mut() {
                 out.extend([&mut mamba.in_proj, &mut mamba.out_proj]);
+            }
+            if let Some(cca) = layer.cca.as_mut() {
+                out.extend([&mut cca.v_proj_current, &mut cca.v_proj_delayed]);
+            }
+            if let Some(zmoe) = layer.zaya_moe.as_mut() {
+                out.extend([
+                    &mut zmoe.router.down_proj,
+                    &mut zmoe.router.fc1,
+                    &mut zmoe.router.fc2,
+                    &mut zmoe.router.out_proj,
+                ]);
             }
             if let Some(moe) = layer.moe.as_mut() {
                 out.push(&mut moe.router);

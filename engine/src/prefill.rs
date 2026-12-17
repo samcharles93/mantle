@@ -324,6 +324,15 @@ fn batch_layer_ineligible(instance: &Instance, index: usize, ffn_width: usize) -
         // The batched path has no Mamba block, so the gate refuses the layer.
         return Some(why("mamba block"));
     }
+    if layer.cca.is_some()
+        || layer.post_attn_residual_scale.is_some()
+        || layer.post_mlp_residual_scale.is_some()
+        || layer.zaya_moe.is_some()
+    {
+        return Some(why(
+            "zaya cca/eda-moe block runs the token-by-token or zaya diffusion path",
+        ));
+    }
     if layer.round_activations_bf16 {
         return Some(why(
             "bf16 activation rounding runs the exact token-by-token path",
@@ -574,6 +583,9 @@ pub(crate) fn ineligible_reason(
     }
     if instance.per_layer_inputs.is_some() {
         return Some("per-layer input model runs the exact token-by-token path".into());
+    }
+    if instance.input_affine.is_some() {
+        return Some("zaya input affine scaling runs the exact token-by-token path".into());
     }
     if n < min_rows {
         return Some(format!(
@@ -4949,7 +4961,11 @@ mod tests {
             ngram_embed: None,
             qsa_indexer: None,
             mamba: None,
+            cca: None,
+            post_attn_residual_scale: None,
+            post_mlp_residual_scale: None,
             moe: None,
+            zaya_moe: None,
             ffn_up: None,
             ffn_gate: None,
             ffn_down: None,
@@ -5045,6 +5061,7 @@ mod tests {
                     mamba_conv_channels: 0,
                     mamba_conv_kernel: 0,
                     mtp_config: None,
+                    single_forward: None,
                 },
                 embeddings: bf16_weight("embed", vocab, hidden, 1),
                 head_input: HeadInput::Norm(norm_vec("output_norm")),
@@ -5052,6 +5069,7 @@ mod tests {
                 layers: vec![l0, l1],
                 max_context: max_ctx,
                 embedding_norm: None,
+                input_affine: None,
                 attention_residual_output_query: None,
                 message_queries: None,
                 rms_epsilon: 1e-6,

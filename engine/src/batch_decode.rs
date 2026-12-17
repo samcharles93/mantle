@@ -287,12 +287,19 @@ impl ContinuousBatcher {
     /// sliding-window rings and indexed attention), short-conv, Gated DeltaNet,
     /// residual streams with n-gram blocks, and dense or routed FFNs.
     pub fn supports(model: &DenseModel) -> bool {
-        if model.batch.is_none() || model.instance.per_layer_inputs.is_some() {
+        if model.batch.is_none()
+            || model.instance.per_layer_inputs.is_some()
+            || model.instance.input_affine.is_some()
+        {
             return false;
         }
         let streams = matches!(model.instance.head_input, HeadInput::Streams(_));
         !model.instance.layers.iter().any(|l| {
             l.mamba.is_some()
+                || l.cca.is_some()
+                || l.zaya_moe.is_some()
+                || l.post_attn_residual_scale.is_some()
+                || l.post_mlp_residual_scale.is_some()
                 || l.per_layer_input.is_some()
                 || l.parallel_moe.is_some()
                 || l.round_activations_bf16

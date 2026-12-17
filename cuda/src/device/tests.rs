@@ -127,6 +127,7 @@ fn supported_instance_with_heads(head_count: usize, head_kv: usize, head_dim: us
         mamba_conv_channels: 0,
         mamba_conv_kernel: 0,
         mtp_config: None,
+        single_forward: None,
     };
 
     let layer = Layer {
@@ -186,7 +187,11 @@ fn supported_instance_with_heads(head_count: usize, head_kv: usize, head_dim: us
         ngram_embed: None,
         qsa_indexer: None,
         mamba: None,
+        cca: None,
+        post_attn_residual_scale: None,
+        post_mlp_residual_scale: None,
         moe: None,
+        zaya_moe: None,
         ffn_up: Some(zero_weight("layers.0.ffn_up", ffn, hidden)),
         ffn_gate: Some(zero_weight("layers.0.ffn_gate", ffn, hidden)),
         ffn_down: Some(zero_weight("layers.0.ffn_down", hidden, ffn)),
@@ -201,6 +206,7 @@ fn supported_instance_with_heads(head_count: usize, head_kv: usize, head_dim: us
         layers: vec![layer],
         max_context,
         embedding_norm: None,
+        input_affine: None,
         attention_residual_output_query: None,
         message_queries: None,
         rms_epsilon: 1e-6,

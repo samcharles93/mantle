@@ -132,6 +132,48 @@ pub struct ArchNames {
     /// and the two projections whose sum mixes them into the block's residual
     /// streams.
     pub mtp_input: Option<MtpInputNames>,
+    /// ZAYA compressed convolutional attention, residual scaling, EDA router
+    /// and optional self-speculative diffusion head names.
+    pub zaya: Option<ZayaNames>,
+}
+
+/// ZAYA-specific tensor name templates (`model_type: "zaya"`).
+#[derive(Clone, Default)]
+pub struct ZayaNames {
+    pub input_hidden_states_scale: String,
+    pub input_hidden_states_bias: String,
+
+    pub v_proj_current: Option<NameFn>,
+    pub v_proj_delayed: Option<NameFn>,
+    pub conv_qk_depthwise_weight: Option<NameFn>,
+    pub conv_qk_depthwise_bias: Option<NameFn>,
+    pub conv_qk_grouped_weight: Option<NameFn>,
+    pub conv_qk_grouped_bias: Option<NameFn>,
+    pub qk_norm_temp: Option<NameFn>,
+
+    pub post_attn_hidden_scale: Option<NameFn>,
+    pub post_attn_hidden_bias: Option<NameFn>,
+    pub post_attn_residual_scale: Option<NameFn>,
+    pub post_attn_residual_bias: Option<NameFn>,
+    pub post_mlp_hidden_scale: Option<NameFn>,
+    pub post_mlp_hidden_bias: Option<NameFn>,
+    pub post_mlp_residual_scale: Option<NameFn>,
+    pub post_mlp_residual_bias: Option<NameFn>,
+
+    pub router_down_weight: Option<NameFn>,
+    pub router_down_bias: Option<NameFn>,
+    pub router_states_scale: Option<NameFn>,
+    pub router_mlp_norm: Option<NameFn>,
+    pub router_mlp_fc1_weight: Option<NameFn>,
+    pub router_mlp_fc1_bias: Option<NameFn>,
+    pub router_mlp_fc2_weight: Option<NameFn>,
+    pub router_mlp_fc2_bias: Option<NameFn>,
+    pub router_mlp_out_proj: Option<NameFn>,
+    pub router_balancing_biases: Option<NameFn>,
+
+    pub diffusion_output_layer: String,
+    pub diffusion_markov_w1: String,
+    pub diffusion_markov_w2: String,
 }
 
 /// The prediction block's input tap: `fc_embedding(enorm(e)) +
@@ -961,6 +1003,35 @@ pub fn prefix_arch_names(names: &mut ArchNames, prefix: &str) {
     names.per_layer_embedding = rewrite_name(&names.per_layer_embedding, prefix);
     names.per_layer_model_projection = rewrite_name(&names.per_layer_model_projection, prefix);
     names.per_layer_projection_norm = rewrite_name(&names.per_layer_projection_norm, prefix);
+    if let Some(zaya) = names.zaya.as_mut() {
+        zaya.input_hidden_states_scale = rewrite_name(&zaya.input_hidden_states_scale, prefix);
+        zaya.input_hidden_states_bias = rewrite_name(&zaya.input_hidden_states_bias, prefix);
+        zaya.v_proj_current = prefixed_name(&zaya.v_proj_current, prefix);
+        zaya.v_proj_delayed = prefixed_name(&zaya.v_proj_delayed, prefix);
+        zaya.conv_qk_depthwise_weight = prefixed_name(&zaya.conv_qk_depthwise_weight, prefix);
+        zaya.conv_qk_depthwise_bias = prefixed_name(&zaya.conv_qk_depthwise_bias, prefix);
+        zaya.conv_qk_grouped_weight = prefixed_name(&zaya.conv_qk_grouped_weight, prefix);
+        zaya.conv_qk_grouped_bias = prefixed_name(&zaya.conv_qk_grouped_bias, prefix);
+        zaya.qk_norm_temp = prefixed_name(&zaya.qk_norm_temp, prefix);
+        zaya.post_attn_hidden_scale = prefixed_name(&zaya.post_attn_hidden_scale, prefix);
+        zaya.post_attn_hidden_bias = prefixed_name(&zaya.post_attn_hidden_bias, prefix);
+        zaya.post_attn_residual_scale = prefixed_name(&zaya.post_attn_residual_scale, prefix);
+        zaya.post_attn_residual_bias = prefixed_name(&zaya.post_attn_residual_bias, prefix);
+        zaya.post_mlp_hidden_scale = prefixed_name(&zaya.post_mlp_hidden_scale, prefix);
+        zaya.post_mlp_hidden_bias = prefixed_name(&zaya.post_mlp_hidden_bias, prefix);
+        zaya.post_mlp_residual_scale = prefixed_name(&zaya.post_mlp_residual_scale, prefix);
+        zaya.post_mlp_residual_bias = prefixed_name(&zaya.post_mlp_residual_bias, prefix);
+        zaya.router_down_weight = prefixed_name(&zaya.router_down_weight, prefix);
+        zaya.router_down_bias = prefixed_name(&zaya.router_down_bias, prefix);
+        zaya.router_states_scale = prefixed_name(&zaya.router_states_scale, prefix);
+        zaya.router_mlp_norm = prefixed_name(&zaya.router_mlp_norm, prefix);
+        zaya.router_mlp_fc1_weight = prefixed_name(&zaya.router_mlp_fc1_weight, prefix);
+        zaya.router_mlp_fc1_bias = prefixed_name(&zaya.router_mlp_fc1_bias, prefix);
+        zaya.router_mlp_fc2_weight = prefixed_name(&zaya.router_mlp_fc2_weight, prefix);
+        zaya.router_mlp_fc2_bias = prefixed_name(&zaya.router_mlp_fc2_bias, prefix);
+        zaya.router_mlp_out_proj = prefixed_name(&zaya.router_mlp_out_proj, prefix);
+        zaya.router_balancing_biases = prefixed_name(&zaya.router_balancing_biases, prefix);
+    }
 }
 
 // ---- Inkling-2-Mini ----
@@ -1388,6 +1459,94 @@ pub fn afmoe_spec() -> ArchSpec {
             moe_expert_up: n2("model.layers.%d.mlp.experts.%d.up_proj.weight"),
             moe_expert_gate: n2("model.layers.%d.mlp.experts.%d.gate_proj.weight"),
             moe_expert_down: n2("model.layers.%d.mlp.experts.%d.down_proj.weight"),
+            ..ArchNames::default()
+        },
+        ..ArchSpec::default()
+    }
+}
+
+// ---- ZAYA ----
+
+/// ZAYA1 / ZAYA1.5-8B-Diffusion (`model_type: "zaya"`): Compressed
+/// Convolutional Attention (CCA), per-sublayer affine residual scaling,
+/// cross-layer EDA MLP router with top-1 skip expert, stacked-halves SiLU MoE
+/// experts, and optional self-speculative diffusion draft heads.
+pub fn zaya_spec() -> ArchSpec {
+    ArchSpec {
+        name: "zaya".to_string(),
+        has_qk_norm: false,
+        use_layer_types: true,
+        moe_expert_layout: MoEExpertLayout::StackedHalves,
+        moe_activation: MoEActivationKind::Silu,
+        moe_router_score: RouterScoreKind::Softmax,
+        moe_router_norm_eps: 0.0,
+        names: ArchNames {
+            embedding: "model.embed_tokens.weight".to_string(),
+            output_norm: "model.norm.weight".to_string(),
+            output_candidates: standard_outputs(),
+            attn_norm: n("model.layers.%d.input_layernorm.weight"),
+            ffn_norm: n("model.layers.%d.post_attention_layernorm.weight"),
+            attn_norm_candidates: nl("model.layers.%d.input_layernorm.weight"),
+            ffn_norm_candidates: nl("model.layers.%d.post_attention_layernorm.weight"),
+            q_norm_candidates: empty_list(),
+            k_norm_candidates: empty_list(),
+            wq: n("model.layers.%d.self_attn.qkv_proj.q_proj.weight"),
+            wk: n("model.layers.%d.self_attn.qkv_proj.k_proj.weight"),
+            wo: n("model.layers.%d.self_attn.o_proj.weight"),
+            moe_experts_gate_up: n("model.layers.%d.mlp.experts.gate_up_proj"),
+            moe_experts_down: n("model.layers.%d.mlp.experts.down_proj"),
+            zaya: Some(ZayaNames {
+                input_hidden_states_scale: "model.input_hidden_states_scale".to_string(),
+                input_hidden_states_bias: "model.input_hidden_states_bias".to_string(),
+                v_proj_current: n("model.layers.%d.self_attn.qkv_proj.v_proj_current.weight"),
+                v_proj_delayed: n("model.layers.%d.self_attn.qkv_proj.v_proj_delayed.weight"),
+                conv_qk_depthwise_weight: n(
+                    "model.layers.%d.self_attn.qkv_proj.conv_qk_depthwise.weight",
+                ),
+                conv_qk_depthwise_bias: n(
+                    "model.layers.%d.self_attn.qkv_proj.conv_qk_depthwise.bias",
+                ),
+                conv_qk_grouped_weight: n(
+                    "model.layers.%d.self_attn.qkv_proj.conv_qk_grouped.weight",
+                ),
+                conv_qk_grouped_bias: n("model.layers.%d.self_attn.qkv_proj.conv_qk_grouped.bias"),
+                qk_norm_temp: n("model.layers.%d.self_attn.qk_norm.temp"),
+                post_attn_hidden_scale: n(
+                    "model.layers.%d.post_attention_residual_scale.hidden_states_scale",
+                ),
+                post_attn_hidden_bias: n(
+                    "model.layers.%d.post_attention_residual_scale.hidden_states_bias",
+                ),
+                post_attn_residual_scale: n(
+                    "model.layers.%d.post_attention_residual_scale.residual_scale",
+                ),
+                post_attn_residual_bias: n(
+                    "model.layers.%d.post_attention_residual_scale.residual_bias",
+                ),
+                post_mlp_hidden_scale: n(
+                    "model.layers.%d.post_mlp_residual_scale.hidden_states_scale",
+                ),
+                post_mlp_hidden_bias: n(
+                    "model.layers.%d.post_mlp_residual_scale.hidden_states_bias",
+                ),
+                post_mlp_residual_scale: n(
+                    "model.layers.%d.post_mlp_residual_scale.residual_scale",
+                ),
+                post_mlp_residual_bias: n("model.layers.%d.post_mlp_residual_scale.residual_bias"),
+                router_down_weight: n("model.layers.%d.mlp.gate.down_proj.weight"),
+                router_down_bias: n("model.layers.%d.mlp.gate.down_proj.bias"),
+                router_states_scale: n("model.layers.%d.mlp.gate.router_states_scale"),
+                router_mlp_norm: n("model.layers.%d.mlp.gate.router_mlp.norm.weight"),
+                router_mlp_fc1_weight: n("model.layers.%d.mlp.gate.router_mlp.fc1.weight"),
+                router_mlp_fc1_bias: n("model.layers.%d.mlp.gate.router_mlp.fc1.bias"),
+                router_mlp_fc2_weight: n("model.layers.%d.mlp.gate.router_mlp.fc2.weight"),
+                router_mlp_fc2_bias: n("model.layers.%d.mlp.gate.router_mlp.fc2.bias"),
+                router_mlp_out_proj: n("model.layers.%d.mlp.gate.router_mlp.out_proj.weight"),
+                router_balancing_biases: n("model.layers.%d.mlp.gate.balancing_biases"),
+                diffusion_output_layer: "diffusion_output_layer.weight".to_string(),
+                diffusion_markov_w1: "diffusion_markov_head.w1".to_string(),
+                diffusion_markov_w2: "diffusion_markov_head.w2".to_string(),
+            }),
             ..ArchNames::default()
         },
         ..ArchSpec::default()
