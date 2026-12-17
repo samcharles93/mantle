@@ -1,4 +1,4 @@
-//! Empirical benchmark for tracker #38:
+//! Empirical benchmark for Sigma diffusion drafting and bidirectional reranking:
 //! - Part A: Block-diffusion structured edit / tool-call drafting (`Sigma`)
 //!   comparing pure AR, pure diffusion (with `StepObserver` diagnostics),
 //!   self-speculative decoding (`generate_speculative`), and logit/prior
@@ -1020,6 +1020,7 @@ fn run_part_a_distill_spec(model_dir: &Path, max_new: usize, seed: u64, verbose:
                 last_step: LastStep::Argmax,
                 gamma_bounds: GammaBounds::Checkpoint,
                 time_rho: 7.0,
+                self_conditioning: None,
             };
             let mut noise = SplitMix64Noise::new(seed);
             let mut obs = TrajectoryObserver::new(sigma.vocab(), &json_mask);
@@ -1135,6 +1136,7 @@ fn run_part_a_distill_spec(model_dir: &Path, max_new: usize, seed: u64, verbose:
             last_step: LastStep::Argmax,
             gamma_bounds: GammaBounds::Checkpoint,
             time_rho: 7.0,
+            self_conditioning: None,
         };
 
         // Pure diffusion + static JSON mask/bias
@@ -1293,6 +1295,7 @@ fn run_part_a_instruct(
                 last_step: LastStep::Argmax,
                 gamma_bounds: GammaBounds::Checkpoint,
                 time_rho: 7.0,
+                self_conditioning: None,
             };
             let mut noise = SplitMix64Noise::new(seed);
             let t0 = Instant::now();
@@ -1332,6 +1335,7 @@ fn run_part_a_instruct(
                     last_step: LastStep::Argmax,
                     gamma_bounds: GammaBounds::Checkpoint,
                     time_rho: 7.0,
+                    self_conditioning: None,
                 };
                 let mut noise = SplitMix64Noise::new(seed);
                 let (ids, dur, nfe) = run_steered_diffusion(

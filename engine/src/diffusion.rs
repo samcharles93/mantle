@@ -19,6 +19,8 @@
 
 use rayon::prelude::*;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::forward::{ForwardError, Model as ForwardModel, Scratch};
 use crate::loader::{LoadError, LoadOptions, load_mat, load_model_with_config};
@@ -123,12 +125,30 @@ impl SigmaConfig {
     }
 }
 
+/// What the caller needs back from one denoiser evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DenoiseNeed {
+    /// Intermediate denoising step: populate `x_cond` and `x_guided` only.
+    /// Backends may leave `logits` and `argmax` empty to avoid large transfers.
+    Mean,
+    /// Discrete greedy readout step: conditional branch only (`nfe = 1`),
+    /// populate `argmax` (`[rows]`). Guidance never affects discrete readout.
+    Argmax,
+    /// Full output: populate `logits`, `x_cond`, and `x_guided` (and `h` /
+    /// `hidden` when capture is enabled).
+    Logits,
+}
+
 /// One denoiser evaluation, in the order the reference computes it.
 #[derive(Clone, Debug, Default)]
 pub struct Denoise {
-    /// Conditional logits, `[rows, vocab]` f32. The discrete readout uses
-    /// these: guidance never touches them.
+    /// Conditional logits, `[rows, vocab]` f32. Populated when
+    /// [`DenoiseNeed::Logits`] is requested; empty on mean-only or argmax-only
+    /// steps. The discrete readout uses these: guidance never touches them.
     pub logits: Vec<f32>,
+    /// Greedy argmax token id per row, `[rows]`. Populated when
+    /// [`DenoiseNeed::Argmax`] is requested.
+    pub argmax: Vec<i32>,
     /// `softmax(conditional logits) @ E`, `[rows, embed_dim]` f64.
     pub x_cond: Vec<f64>,
     /// The guided estimate, `x_cond` when the guidance scale is 1.
@@ -141,6 +161,138 @@ pub struct Denoise {
     /// The conditional encoder output before the head, `[rows, hidden]`, filled
     /// only when [`Sigma::capture`] is on.
     pub hidden: Vec<f32>,
+}
+
+/// Execution backend for [`SigmaSession`] and [`Sigma`].
+///
+/// Abstracts the forward pass, diffusion head, prior/readout reduction, AR head
+/// verification, and KV cache management so CPU [`Sigma`] and CUDA
+/// `DeviceSigma` share one diffusion and self-speculative loop.
+pub trait SigmaBackend {
+    /// Model diffusion configuration parsed from the container's HF config.
+    fn config(&self) -> &SigmaConfig;
+
+    /// Checkpoint `(gamma_0, gamma_1)` endpoints (clean, noisy).
+    fn gamma_bounds(&self) -> [f64; 2];
+
+    /// Vocabulary size (output head rows).
+    fn vocab(&self) -> usize;
+
+    /// Maximum block/batch width supported in a single forward call.
+    fn max_batch(&self) -> usize;
+
+    /// Maximum total context length supported by the KV cache.
+    fn max_seq_len(&self) -> usize;
+
+    /// Whether the backend loaded `ar_head.weight` for self-speculative verify.
+    fn has_ar_head(&self) -> bool;
+
+    /// Whether the backend loaded `replaid_selfcond_linear.weight`.
+    fn has_selfcond(&self) -> bool;
+
+    /// Current committed KV cache length (number of clean tokens).
+    fn pos(&self) -> usize;
+
+    /// Clear the KV cache and reset position to 0.
+    fn reset(&mut self);
+
+    /// Truncate the KV cache logically to `pos` committed tokens (`pos <= self.pos()`).
+    fn rewind_to(&mut self, pos: usize) -> Result<(), ForwardError>;
+
+    /// Encode `tokens` causally into the KV cache, advancing `pos` by `tokens.len()`.
+    fn encode_clean(&mut self, tokens: &[i32]) -> Result<(), ForwardError>;
+
+    /// Encode `tokens` causally into the KV cache and project through `ar_head.weight`
+    /// to greedy argmax token ids.
+    ///
+    /// When `last_only` is `true`, returns a 1-element `Vec` for the final token;
+    /// when `false`, returns `tokens.len()` predictions (one per input row).
+    fn encode_clean_ar(
+        &mut self,
+        tokens: &[i32],
+        last_only: bool,
+    ) -> Result<Vec<i32>, ForwardError>;
+
+    /// Run one denoiser evaluation for `rows` continuous noise rows `z`
+    /// (`[rows, embed_dim]` in f64) at negative log-SNR `gamma`, optional
+    /// self-conditioning mean `x_sc`, and CFG scale `guidance`.
+    ///
+    /// Does not advance `pos()` or modify the committed KV prefix.
+    fn denoise_step(
+        &mut self,
+        z: &[f64],
+        rows: usize,
+        gamma: f64,
+        x_sc: Option<&[f64]>,
+        guidance: f64,
+        need: DenoiseNeed,
+    ) -> Result<Denoise, ForwardError>;
+}
+
+impl<T: SigmaBackend + ?Sized> SigmaBackend for Box<T> {
+    fn config(&self) -> &SigmaConfig {
+        (**self).config()
+    }
+
+    fn gamma_bounds(&self) -> [f64; 2] {
+        (**self).gamma_bounds()
+    }
+
+    fn vocab(&self) -> usize {
+        (**self).vocab()
+    }
+
+    fn max_batch(&self) -> usize {
+        (**self).max_batch()
+    }
+
+    fn max_seq_len(&self) -> usize {
+        (**self).max_seq_len()
+    }
+
+    fn has_ar_head(&self) -> bool {
+        (**self).has_ar_head()
+    }
+
+    fn has_selfcond(&self) -> bool {
+        (**self).has_selfcond()
+    }
+
+    fn pos(&self) -> usize {
+        (**self).pos()
+    }
+
+    fn reset(&mut self) {
+        (**self).reset();
+    }
+
+    fn rewind_to(&mut self, pos: usize) -> Result<(), ForwardError> {
+        (**self).rewind_to(pos)
+    }
+
+    fn encode_clean(&mut self, tokens: &[i32]) -> Result<(), ForwardError> {
+        (**self).encode_clean(tokens)
+    }
+
+    fn encode_clean_ar(
+        &mut self,
+        tokens: &[i32],
+        last_only: bool,
+    ) -> Result<Vec<i32>, ForwardError> {
+        (**self).encode_clean_ar(tokens, last_only)
+    }
+
+    fn denoise_step(
+        &mut self,
+        z: &[f64],
+        rows: usize,
+        gamma: f64,
+        x_sc: Option<&[f64]>,
+        guidance: f64,
+        need: DenoiseNeed,
+    ) -> Result<Denoise, ForwardError> {
+        (**self).denoise_step(z, rows, gamma, x_sc, guidance, need)
+    }
 }
 
 /// A loaded Sigma model: the dense backbone plus the diffusion tensors.
@@ -165,6 +317,8 @@ pub struct Sigma {
     /// Keep the projected input rows and the encoder output on every call, for
     /// the reference-comparison test. Off in sampling.
     pub capture: bool,
+    /// Clean token sequence currently committed in `self.model`'s KV cache.
+    cached_tokens: Vec<i32>,
 }
 
 impl Sigma {
@@ -280,7 +434,43 @@ impl Sigma {
             vocab,
             hidden,
             capture: false,
+            cached_tokens: Vec::new(),
         })
+    }
+
+    /// Wrap any [`SigmaBackend`] (for example CUDA `DeviceSigma`) in a
+    /// [`SigmaSession`] sharing the full diffusion and self-speculative driver.
+    pub fn from_backend(backend: Box<dyn SigmaBackend>) -> SigmaSession<Box<dyn SigmaBackend>> {
+        SigmaSession::new(backend)
+    }
+
+    /// Move this CPU [`Sigma`] into a typed [`SigmaSession`].
+    pub fn into_session(self) -> SigmaSession<Self> {
+        let cached_tokens = self.cached_tokens.clone();
+        SigmaSession {
+            backend: self,
+            cached_tokens,
+        }
+    }
+
+    /// Move this CPU [`Sigma`] into a boxed [`SigmaSession`].
+    pub fn into_boxed_session(self) -> SigmaSession<Box<dyn SigmaBackend>> {
+        let cached_tokens = self.cached_tokens.clone();
+        SigmaSession {
+            backend: Box::new(self),
+            cached_tokens,
+        }
+    }
+
+    /// Clear both the KV cache and the tracked cached prefix tokens.
+    pub fn reset(&mut self) {
+        self.model.reset();
+        self.cached_tokens.clear();
+    }
+
+    /// Token sequence currently committed in the KV cache.
+    pub fn cached_tokens(&self) -> &[i32] {
+        &self.cached_tokens
     }
 
     pub fn vocab(&self) -> usize {
@@ -319,6 +509,18 @@ impl Sigma {
         x_sc: Option<&[f64]>,
         guidance: f64,
     ) -> Result<Denoise, ForwardError> {
+        self.denoise_with_need(z, rows, gamma, x_sc, guidance, DenoiseNeed::Logits)
+    }
+
+    fn denoise_with_need(
+        &mut self,
+        z: &[f64],
+        rows: usize,
+        gamma: f64,
+        x_sc: Option<&[f64]>,
+        guidance: f64,
+        need: DenoiseNeed,
+    ) -> Result<Denoise, ForwardError> {
         let ed = self.config.embed_dim;
         let hidden = self.hidden;
         if rows == 0 || z.len() != rows * ed {
@@ -337,10 +539,7 @@ impl Sigma {
         }
 
         // VP identities, all in f64.
-        let alpha_sq = sigmoid(-gamma);
-        let sigma_sq = sigmoid(gamma);
-        let alpha = alpha_sq.sqrt();
-        let z_var = alpha_sq / ed as f64 + sigma_sq;
+        let (_alpha_sq, sigma_sq, alpha, z_var) = vp_params(gamma, ed);
 
         // x_in = z / sqrt(z_var), in f32 from here on.
         let mut x_in = vec![0.0f32; rows * ed];
@@ -348,6 +547,9 @@ impl Sigma {
         for (dst, &src) in x_in.iter_mut().zip(z) {
             *dst = (src * inv) as f32;
         }
+
+        let argmax_only = need == DenoiseNeed::Argmax && !self.capture;
+        let use_guidance = guidance != 1.0 && !argmax_only;
 
         let mut h = vec![0.0f32; rows * hidden];
         project(
@@ -357,7 +559,7 @@ impl Sigma {
             &x_in,
             rows,
         )?;
-        let mut h_uncond = h.clone();
+        let mut h_uncond = if use_guidance { h.clone() } else { Vec::new() };
         if let Some(x_sc) = x_sc
             && let Some(weight) = &self.selfcond_linear
         {
@@ -388,8 +590,10 @@ impl Sigma {
             for (value, extra) in h.iter_mut().zip(&add) {
                 *value += *extra;
             }
-            for (value, extra) in h_uncond.iter_mut().zip(&add) {
-                *value += *extra;
+            if use_guidance {
+                for (value, extra) in h_uncond.iter_mut().zip(&add) {
+                    *value += *extra;
+                }
             }
         }
 
@@ -397,9 +601,38 @@ impl Sigma {
         if self.capture {
             out.h = h.clone();
         }
-        if guidance == 1.0 {
+        if argmax_only {
             let hidden_rows = block_bidirectional(&mut self.model, &h)?;
-            self.finish_block(&hidden_rows, rows, z, alpha, sigma_sq, &mut out)?;
+            let (_, mut logits) = self.head_logits(&hidden_rows, rows)?;
+            if !self.config.replaid_disable_output_prior {
+                add_prior(
+                    &mut logits,
+                    z,
+                    rows,
+                    self.vocab,
+                    ed,
+                    alpha / sigma_sq,
+                    &self.e,
+                );
+            }
+            out.argmax = (0..rows)
+                .map(|r| argmax(&logits[r * self.vocab..(r + 1) * self.vocab]))
+                .collect();
+            out.nfe = 1;
+            return Ok(out);
+        }
+        let keep_logits = need == DenoiseNeed::Logits || self.capture;
+        if !use_guidance {
+            let hidden_rows = block_bidirectional(&mut self.model, &h)?;
+            self.finish_block(
+                &hidden_rows,
+                rows,
+                z,
+                alpha,
+                sigma_sq,
+                keep_logits,
+                &mut out,
+            )?;
             out.nfe = 1;
             out.x_guided = out.x_cond.clone();
             return Ok(out);
@@ -428,11 +661,14 @@ impl Sigma {
             .map(|(u, c)| u + guidance * (c - u))
             .collect();
         out.x_cond = x_cond;
-        out.logits = logits;
+        if keep_logits {
+            out.logits = logits;
+        }
         Ok(out)
     }
 
     /// Head and prior on block rows, then `softmax @ E`.
+    #[allow(clippy::too_many_arguments)]
     fn finish_block(
         &mut self,
         hidden_rows: &[f32],
@@ -440,6 +676,7 @@ impl Sigma {
         z: &[f64],
         alpha: f64,
         sigma_sq: f64,
+        keep_logits: bool,
         out: &mut Denoise,
     ) -> Result<(), ForwardError> {
         let (normed, logits) = self.head_logits(hidden_rows, rows)?;
@@ -450,7 +687,9 @@ impl Sigma {
         }
         let (logits, x_cond) = self.mean_estimate(logits, rows, z, alpha, sigma_sq);
         out.x_cond = x_cond;
-        out.logits = logits;
+        if keep_logits {
+            out.logits = logits;
+        }
         Ok(())
     }
 
@@ -547,6 +786,16 @@ fn sigmoid(x: f64) -> f64 {
     1.0 / (1.0 + (-x).exp())
 }
 
+/// Variance-preserving schedule identities at negative log-SNR `gamma`, in f64:
+/// `(alpha_sq, sigma_sq, alpha, z_var)`.
+pub fn vp_params(gamma: f64, embed_dim: usize) -> (f64, f64, f64, f64) {
+    let alpha_sq = sigmoid(-gamma);
+    let sigma_sq = sigmoid(gamma);
+    let alpha = alpha_sq.sqrt();
+    let z_var = alpha_sq / embed_dim as f64 + sigma_sq;
+    (alpha_sq, sigma_sq, alpha, z_var)
+}
+
 /// `_gamma_embed`: 32 sines then 32 cosines of `exp(linspace(-5, 5, 32)) * gamma`.
 pub fn gamma_embed(gamma: f64) -> [f32; GAMMA_EMBED] {
     let half = GAMMA_EMBED / 2;
@@ -565,7 +814,7 @@ pub fn gamma_embed(gamma: f64) -> [f32; GAMMA_EMBED] {
 }
 
 /// Rows of `E` re-normalised to the unit sphere as `m / (|m| + 1e-8)`.
-fn normalise_embedding_table(
+pub fn normalise_embedding_table(
     raw: &[f32],
     vocab: usize,
     embed_dim: usize,
@@ -1386,7 +1635,8 @@ fn erf(x: f64) -> f64 {
 #[derive(Clone, Debug)]
 pub struct SampleConfig {
     /// Denoising steps per block. NFE per block is `steps + 1`, doubled with
-    /// guidance.
+    /// guidance on intermediate steps (and on readout when an observer or
+    /// softmax readout is active).
     pub steps: usize,
     /// Tokens decoded per block.
     pub block_length: usize,
@@ -1400,6 +1650,12 @@ pub struct SampleConfig {
     pub gamma_bounds: GammaBounds,
     /// Karras rho for the `edm_sigma` grid.
     pub time_rho: f64,
+    /// Override checkpoint `replaid_selfcond`: `None` follows the checkpoint
+    /// config, `Some(false)` turns self-conditioning off (needed for
+    /// checkpoints whose `config.json` sets `replaid_selfcond: true` while
+    /// `generation_config.json` specifies `self_conditioning: "off"`), and
+    /// `Some(true)` requires self-conditioning to be enabled.
+    pub self_conditioning: Option<bool>,
 }
 
 impl Default for SampleConfig {
@@ -1414,6 +1670,40 @@ impl Default for SampleConfig {
             last_step: LastStep::Argmax,
             gamma_bounds: GammaBounds::Checkpoint,
             time_rho: 7.0,
+            self_conditioning: None,
+        }
+    }
+}
+
+/// Per-NFE / per-round progress snapshot delivered via [`GenerateHooks`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DenoiseProgress {
+    /// Zero-based block index (diffusion) or round index (self-speculative).
+    pub block_index: usize,
+    /// Zero-based step within the block or round (`0..total_steps`).
+    pub step: usize,
+    /// Total steps in this block (`steps + 1`) or round (`diffusion_calls` for
+    /// draft, `1` for verify).
+    pub total_steps: usize,
+    /// Phase label: `"diffusion"`, `"spec_draft"`, or `"spec_verify"`.
+    pub mode: &'static str,
+}
+
+/// Optional per-NFE cancellation flag and progress callback for generation.
+#[derive(Default)]
+pub struct GenerateHooks<'a> {
+    pub cancel: Option<&'a AtomicBool>,
+    pub on_progress: Option<&'a mut dyn FnMut(DenoiseProgress)>,
+}
+
+impl<'a> GenerateHooks<'a> {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    fn report(&mut self, progress: DenoiseProgress) {
+        if let Some(cb) = self.on_progress.as_deref_mut() {
+            cb(progress);
         }
     }
 }
@@ -1424,16 +1714,27 @@ pub struct SampleStats {
     /// Denoiser calls, summed over blocks.
     pub nfe: usize,
     pub blocks: usize,
+    /// Prompt prefill time, timed directly around the delta `encode_clean` pass.
+    pub prompt_duration: Duration,
     /// Denoising time, excluding the prompt prefill and the commit passes.
-    pub denoise: std::time::Duration,
+    pub denoise: Duration,
     /// Commit-pass time.
-    pub commit: std::time::Duration,
+    pub commit: Duration,
+    /// True when generation stopped early because `cancel` was set.
+    pub cancelled: bool,
 }
 
 /// Watches every denoiser call. The fixture comparison needs the per-NFE
 /// state, which the driver itself has no reason to keep.
 pub trait StepObserver {
     fn on_step(&mut self, block: usize, step: usize, gamma: f64, out: &Denoise, z: &[f64]);
+
+    /// Whether the observer inspects `out.logits` or `out.x_guided` on every
+    /// step. Defaults to `true`; [`NoObserver`] overrides to `false` so
+    /// backends can skip host logit transfers on intermediate steps.
+    fn needs_logits(&self) -> bool {
+        true
+    }
 }
 
 /// The observer a plain run uses.
@@ -1441,6 +1742,10 @@ pub struct NoObserver;
 
 impl StepObserver for NoObserver {
     fn on_step(&mut self, _block: usize, _step: usize, _gamma: f64, _out: &Denoise, _z: &[f64]) {}
+
+    fn needs_logits(&self) -> bool {
+        false
+    }
 }
 
 /// The speculative decoder's fixed contract, from `generation_config.json`.
@@ -1473,8 +1778,12 @@ pub struct SpecStats {
     /// The paper's AL: accepted draft tokens per round.
     pub mean_accepted_length: f64,
     pub nfe: usize,
-    pub draft: std::time::Duration,
-    pub verify: std::time::Duration,
+    /// Prompt prefill time, timed directly around the delta `encode_clean_ar` pass.
+    pub prompt_duration: Duration,
+    pub draft: Duration,
+    pub verify: Duration,
+    /// True when generation stopped early because `cancel` was set.
+    pub cancelled: bool,
 }
 
 /// One grid transition.
@@ -1614,14 +1923,524 @@ fn unsupported(message: &str) -> ForwardError {
     }
 }
 
+fn gamma_endpoints_for(checkpoint_bounds: [f64; 2], bounds: GammaBounds) -> (f64, f64) {
+    match bounds {
+        GammaBounds::Checkpoint => (checkpoint_bounds[0], checkpoint_bounds[1]),
+        GammaBounds::Legacy => (-3.0, 6.0),
+    }
+}
+
+fn resolve_backend_config<B: SigmaBackend + ?Sized>(
+    backend: &B,
+    config: &SampleConfig,
+) -> Result<SampleConfig, ForwardError> {
+    let resolved = config.clone();
+    let cfg = backend.config();
+    let native = cfg.native_family == "phased_dmd";
+    if native {
+        // The reference defaults `steps` to `native_nfe` and refuses any
+        // other value; `steps + 1` denoiser calls then run per block.
+        let nfe = cfg.native_nfe;
+        if nfe > 0 && resolved.steps != nfe {
+            return Err(unsupported(&format!(
+                "this Phased DMD checkpoint is trained for exactly steps={nfe}; \
+                 steps={} would evaluate an untrained phase endpoint",
+                resolved.steps
+            )));
+        }
+    } else if resolved.sampler == Sampler::FreshX0 {
+        return Err(unsupported(
+            "fresh_x0 is the native sampler of Phased DMD checkpoints only",
+        ));
+    }
+    if resolved.steps == 0 {
+        return Err(unsupported("steps must be at least 1"));
+    }
+    if resolved.block_length < 2 || resolved.block_length > backend.max_batch() {
+        return Err(unsupported(&format!(
+            "block length {} is outside [2,{}]",
+            resolved.block_length,
+            backend.max_batch()
+        )));
+    }
+    if resolved.self_conditioning == Some(true) && !backend.has_selfcond() {
+        return Err(unsupported(
+            "self-conditioning requested, but this checkpoint has no replaid_selfcond_linear.weight",
+        ));
+    }
+    Ok(resolved)
+}
+
+/// Align `backend`'s KV cache with the longest common prefix of `cached_tokens`
+/// and `prompt` (capped at `keep_at_most`), rewinding or resetting as needed.
+/// Returns the retained prefix length `lcp`.
+fn sync_prefix<B: SigmaBackend + ?Sized>(
+    backend: &mut B,
+    cached_tokens: &mut Vec<i32>,
+    prompt: &[i32],
+    keep_at_most: usize,
+) -> Result<usize, ForwardError> {
+    if backend.pos() != cached_tokens.len() {
+        // An external caller mutated the backend KV cache directly (for example
+        // `sigma.model.reset()` or `prefill`); discard our token record so we
+        // never reuse stale positions.
+        backend.reset();
+        cached_tokens.clear();
+    }
+    let lcp = cached_tokens
+        .iter()
+        .zip(prompt.iter())
+        .take_while(|(a, b)| a == b)
+        .count()
+        .min(keep_at_most);
+    if lcp < cached_tokens.len() {
+        if lcp == 0 {
+            backend.reset();
+            cached_tokens.clear();
+        } else {
+            backend.rewind_to(lcp)?;
+            cached_tokens.truncate(lcp);
+        }
+    }
+    Ok(lcp)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_generate<B: SigmaBackend + ?Sized>(
+    backend: &mut B,
+    cached_tokens: &mut Vec<i32>,
+    prompt: &[i32],
+    max_new: usize,
+    config: &SampleConfig,
+    noise: &mut dyn NoiseSource,
+    on_block: &mut dyn FnMut(&[i32]) -> bool,
+    hooks: &mut GenerateHooks<'_>,
+    observer: &mut dyn StepObserver,
+) -> Result<(Vec<i32>, SampleStats), ForwardError> {
+    let config = resolve_backend_config(backend, config)?;
+    let block = config.block_length;
+    if max_new == 0 || prompt.is_empty() {
+        return Ok((Vec::new(), SampleStats::default()));
+    }
+    let mut stats = SampleStats::default();
+    if hooks.is_cancelled() {
+        stats.cancelled = true;
+        return Ok((Vec::new(), stats));
+    }
+
+    let (gamma_0, gamma_1) = gamma_endpoints_for(backend.gamma_bounds(), config.gamma_bounds);
+    let grid = config
+        .time_schedule
+        .grid(config.steps, gamma_0, gamma_1, config.time_rho);
+    let ed = backend.config().embed_dim;
+    let vocab = backend.vocab();
+    let use_selfcond = match config.self_conditioning {
+        Some(flag) => flag && backend.has_selfcond(),
+        None => backend.config().replaid_selfcond && backend.has_selfcond(),
+    };
+
+    // Reuse any matching KV prefix and encode only the delta prompt suffix.
+    let lcp = sync_prefix(backend, cached_tokens, prompt, prompt.len())?;
+    let delta = &prompt[lcp..];
+    if !delta.is_empty() {
+        let started = Instant::now();
+        if let Err(err) = backend.encode_clean(delta) {
+            cached_tokens.clear();
+            return Err(err);
+        }
+        stats.prompt_duration = started.elapsed();
+        cached_tokens.extend_from_slice(delta);
+    }
+
+    let mut committed: Vec<i32> = Vec::with_capacity(max_new);
+    let mut z = vec![0.0f64; block * ed];
+    let total_steps = grid.len();
+    while committed.len() < max_new {
+        if hooks.is_cancelled() {
+            stats.cancelled = true;
+            break;
+        }
+        let block_index = stats.blocks;
+        noise.fill_normal(&mut z);
+        // Self-conditioning is within a block: the reference clears it at
+        // the top of every block, so one block's final conditional mean
+        // never seeds the next.
+        let mut x_sc: Option<Vec<f64>> = None;
+        let mut tokens = Vec::new();
+        let mut cancelled = false;
+        for (i, &gamma) in grid.iter().enumerate() {
+            if hooks.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            hooks.report(DenoiseProgress {
+                block_index,
+                step: i,
+                total_steps,
+                mode: "diffusion",
+            });
+            if hooks.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            let is_last = i + 1 == total_steps;
+            let need =
+                if observer.needs_logits() || (is_last && config.last_step == LastStep::Softmax) {
+                    DenoiseNeed::Logits
+                } else if is_last {
+                    DenoiseNeed::Argmax
+                } else {
+                    DenoiseNeed::Mean
+                };
+            let started = Instant::now();
+            let out = backend.denoise_step(&z, block, gamma, x_sc.as_deref(), config.cfg, need)?;
+            stats.denoise += started.elapsed();
+            stats.nfe += out.nfe as usize;
+            observer.on_step(block_index, i, gamma, &out, &z);
+            if hooks.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            if is_last {
+                tokens = if need == DenoiseNeed::Argmax {
+                    out.argmax
+                } else {
+                    readout(&out.logits, block, vocab, config.last_step, noise)
+                };
+                break;
+            }
+            // Guidance and score temperature are extrapolations and are
+            // never fed back; the self-conditioning signal is the raw
+            // conditional mean, rounded to f32 as the reference does.
+            if use_selfcond {
+                x_sc = Some(out.x_cond.iter().map(|v| f64::from(*v as f32)).collect());
+            }
+            transition(
+                config.sampler,
+                &mut z,
+                &out.x_guided,
+                gamma,
+                grid[i + 1],
+                config.score_temp,
+                noise,
+            );
+        }
+        if cancelled {
+            stats.cancelled = true;
+            break;
+        }
+        let take = (max_new - committed.len()).min(tokens.len());
+        let block_tokens: Vec<i32> = tokens[..take].to_vec();
+        committed.extend_from_slice(&block_tokens);
+        stats.blocks += 1;
+        if !on_block(&block_tokens) || committed.len() >= max_new {
+            if hooks.is_cancelled() {
+                stats.cancelled = true;
+            }
+            break;
+        }
+        if hooks.is_cancelled() {
+            stats.cancelled = true;
+            break;
+        }
+        // Commit pass: the block's tokens are encoded causally at their own
+        // positions, which is what makes them visible to the next block.
+        let started = Instant::now();
+        if let Err(err) = backend.encode_clean(&block_tokens) {
+            cached_tokens.clear();
+            return Err(err);
+        }
+        stats.commit += started.elapsed();
+        cached_tokens.extend_from_slice(&block_tokens);
+    }
+    Ok((committed, stats))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_generate_speculative<B: SigmaBackend + ?Sized>(
+    backend: &mut B,
+    cached_tokens: &mut Vec<i32>,
+    prompt: &[i32],
+    max_new: usize,
+    config: &SpecConfig,
+    noise: &mut dyn NoiseSource,
+    on_block: &mut dyn FnMut(&[i32]) -> bool,
+    hooks: &mut GenerateHooks<'_>,
+) -> Result<(Vec<i32>, SpecStats), ForwardError> {
+    if !backend.config().include_ar_head {
+        return Err(unsupported(
+            "self-speculative decoding needs the AR head; this checkpoint ships \
+             diffusion weights only, so use the block sampler",
+        ));
+    }
+    if !backend.has_ar_head() {
+        return Err(unsupported(
+            "self-speculative decoding needs `ar_head.weight` as the output projection",
+        ));
+    }
+    let block = config.draft_width;
+    if block < 2 || block > backend.max_batch() {
+        return Err(unsupported(&format!(
+            "draft width {block} is outside [2,{}]",
+            backend.max_batch()
+        )));
+    }
+    if config.diffusion_calls == 0 {
+        return Err(unsupported("diffusion_calls must be at least 1"));
+    }
+    if max_new == 0 || prompt.is_empty() {
+        return Ok((Vec::new(), SpecStats::default()));
+    }
+    let mut stats = SpecStats::default();
+    if hooks.is_cancelled() {
+        stats.cancelled = true;
+        return Ok((Vec::new(), stats));
+    }
+
+    let ed = backend.config().embed_dim;
+    let (gamma_0, gamma_1) = gamma_endpoints_for(backend.gamma_bounds(), config.gamma_bounds);
+    let grid = TimeSchedule::LogSnr.grid(config.diffusion_calls, gamma_0, gamma_1, 7.0);
+
+    // Keep at most `prompt.len() - 1` cached tokens so the final prompt token
+    // always runs through `encode_clean_ar` to produce `next_ar`.
+    let keep = sync_prefix(backend, cached_tokens, prompt, prompt.len() - 1)?;
+    let delta = &prompt[keep..];
+    let started = Instant::now();
+    let next_ar_vec = match backend.encode_clean_ar(delta, true) {
+        Ok(ids) => ids,
+        Err(err) => {
+            cached_tokens.clear();
+            return Err(err);
+        }
+    };
+    stats.prompt_duration = started.elapsed();
+    cached_tokens.extend_from_slice(delta);
+    let mut next_ar = next_ar_vec[0];
+
+    let mut committed: Vec<i32> = Vec::with_capacity(max_new);
+    let mut z = vec![0.0f64; block * ed];
+    while committed.len() < max_new {
+        if hooks.is_cancelled() {
+            stats.cancelled = true;
+            break;
+        }
+        let round_index = stats.rounds;
+        let base = backend.pos();
+
+        // 1. Draft a whole block from pure noise. Drafts never use
+        //    self-conditioning or guidance.
+        let started = Instant::now();
+        noise.fill_normal(&mut z);
+        let mut draft = Vec::new();
+        let mut cancelled = false;
+        for i in 0..config.diffusion_calls {
+            if hooks.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            hooks.report(DenoiseProgress {
+                block_index: round_index,
+                step: i,
+                total_steps: config.diffusion_calls,
+                mode: "spec_draft",
+            });
+            if hooks.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            let is_last = i + 1 == config.diffusion_calls;
+            let need = if is_last {
+                DenoiseNeed::Argmax
+            } else {
+                DenoiseNeed::Mean
+            };
+            let out = backend.denoise_step(&z, block, grid[i], None, 1.0, need)?;
+            stats.nfe += out.nfe as usize;
+            if hooks.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            if is_last {
+                draft = out.argmax;
+                break;
+            }
+            transition(
+                Sampler::FreshX0,
+                &mut z,
+                &out.x_guided,
+                grid[i],
+                grid[i + 1],
+                1.0,
+                noise,
+            );
+        }
+        stats.draft += started.elapsed();
+        if cancelled {
+            stats.cancelled = true;
+            break;
+        }
+
+        // 2. Verify: one causal pass over the draft, writing its K/V.
+        hooks.report(DenoiseProgress {
+            block_index: round_index,
+            step: 0,
+            total_steps: 1,
+            mode: "spec_verify",
+        });
+        if hooks.is_cancelled() {
+            stats.cancelled = true;
+            break;
+        }
+        let started = Instant::now();
+        let ar_pred = match backend.encode_clean_ar(&draft, false) {
+            Ok(ids) => ids,
+            Err(err) => {
+                cached_tokens.clear();
+                return Err(err);
+            }
+        };
+        stats.verify += started.elapsed();
+
+        // 3. Longest agreeing prefix, then the AR head's own token.
+        let (k, bonus) = acceptance(&draft, next_ar, &ar_pred);
+        let take = (max_new - committed.len()).min(k + 1);
+        let mut new_ids: Vec<i32> = draft[..k].to_vec();
+        new_ids.push(bonus);
+        new_ids.truncate(take);
+        committed.extend_from_slice(&new_ids);
+        let accepted_kv = k.min(take);
+        stats.accepted += accepted_kv;
+        stats.rounds += 1;
+
+        // 4. Always drop unaccepted draft KV rows before breaking or continuing
+        //    so subsequent turns never see speculative tail entries.
+        backend.rewind_to(base + accepted_kv)?;
+        cached_tokens.extend_from_slice(&draft[..accepted_kv]);
+
+        if !on_block(&new_ids) || committed.len() >= max_new {
+            if hooks.is_cancelled() {
+                stats.cancelled = true;
+            }
+            break;
+        }
+        if hooks.is_cancelled() {
+            stats.cancelled = true;
+            break;
+        }
+
+        // Give the bonus token its own keys (which differ from the draft's at
+        // that position) so the next draft attends to it.
+        if take == k + 1 {
+            let started = Instant::now();
+            next_ar = match backend.encode_clean_ar(&[bonus], true) {
+                Ok(ids) => ids[0],
+                Err(err) => {
+                    cached_tokens.clear();
+                    return Err(err);
+                }
+            };
+            stats.verify += started.elapsed();
+            cached_tokens.push(bonus);
+        } else if k > 0 {
+            next_ar = ar_pred[take - 1];
+        }
+    }
+    stats.committed = committed.len();
+    stats.mean_accepted_length = if stats.rounds == 0 {
+        0.0
+    } else {
+        stats.accepted as f64 / stats.rounds as f64
+    };
+    Ok((committed, stats))
+}
+
+impl SigmaBackend for Sigma {
+    fn config(&self) -> &SigmaConfig {
+        &self.config
+    }
+
+    fn gamma_bounds(&self) -> [f64; 2] {
+        self.gamma_bounds
+    }
+
+    fn vocab(&self) -> usize {
+        self.vocab
+    }
+
+    fn max_batch(&self) -> usize {
+        self.model.max_batch()
+    }
+
+    fn max_seq_len(&self) -> usize {
+        self.model.max_context()
+    }
+
+    fn has_ar_head(&self) -> bool {
+        self.config.include_ar_head && self.model.instance.output.name() == "ar_head.weight"
+    }
+
+    fn has_selfcond(&self) -> bool {
+        self.selfcond_linear.is_some()
+    }
+
+    fn pos(&self) -> usize {
+        self.model.position()
+    }
+
+    fn reset(&mut self) {
+        self.model.reset();
+        self.cached_tokens.clear();
+    }
+
+    fn rewind_to(&mut self, pos: usize) -> Result<(), ForwardError> {
+        if pos > self.model.position() {
+            return Err(shape_error(format!(
+                "cannot rewind KV to {pos} past current position {}",
+                self.model.position()
+            )));
+        }
+        self.model.set_position(pos);
+        Ok(())
+    }
+
+    fn encode_clean(&mut self, tokens: &[i32]) -> Result<(), ForwardError> {
+        crate::prefill::encode_clean(&mut self.model, tokens)?;
+        Ok(())
+    }
+
+    fn encode_clean_ar(
+        &mut self,
+        tokens: &[i32],
+        last_only: bool,
+    ) -> Result<Vec<i32>, ForwardError> {
+        let hidden = crate::prefill::encode_clean(&mut self.model, tokens)?;
+        if last_only {
+            let width = self.hidden;
+            let start = (tokens.len() - 1) * width;
+            self.ar_argmax(&hidden[start..start + width], 1)
+        } else {
+            self.ar_argmax(&hidden, tokens.len())
+        }
+    }
+
+    fn denoise_step(
+        &mut self,
+        z: &[f64],
+        rows: usize,
+        gamma: f64,
+        x_sc: Option<&[f64]>,
+        guidance: f64,
+        need: DenoiseNeed,
+    ) -> Result<Denoise, ForwardError> {
+        self.denoise_with_need(z, rows, gamma, x_sc, guidance, need)
+    }
+}
+
 impl Sigma {
     /// The gamma endpoints this run uses, printed by the caller so the choice is
     /// never implicit.
     pub fn gamma_endpoints(&self, bounds: GammaBounds) -> (f64, f64) {
-        match bounds {
-            GammaBounds::Checkpoint => (self.gamma_bounds[0], self.gamma_bounds[1]),
-            GammaBounds::Legacy => (-3.0, 6.0),
-        }
+        gamma_endpoints_for(self.gamma_bounds, bounds)
     }
 
     /// Resolve a sampling config against the checkpoint's own contract.
@@ -1631,35 +2450,7 @@ impl Sigma {
     /// reference refuses it, keyed on the explicit `native_family` and
     /// `native_nfe` keys; so does this.
     pub fn resolve_config(&self, config: &SampleConfig) -> Result<SampleConfig, ForwardError> {
-        let resolved = config.clone();
-        let native = self.config.native_family == "phased_dmd";
-        if native {
-            // The reference defaults `steps` to `native_nfe` and refuses any
-            // other value; `steps + 1` denoiser calls then run per block.
-            let nfe = self.config.native_nfe;
-            if nfe > 0 && resolved.steps != nfe {
-                return Err(unsupported(&format!(
-                    "this Phased DMD checkpoint is trained for exactly steps={nfe}; \
-                     steps={} would evaluate an untrained phase endpoint",
-                    resolved.steps
-                )));
-            }
-        } else if resolved.sampler == Sampler::FreshX0 {
-            return Err(unsupported(
-                "fresh_x0 is the native sampler of Phased DMD checkpoints only",
-            ));
-        }
-        if resolved.steps == 0 {
-            return Err(unsupported("steps must be at least 1"));
-        }
-        if resolved.block_length < 2 || resolved.block_length > self.model.max_batch() {
-            return Err(unsupported(&format!(
-                "block length {} is outside [2,{}]",
-                resolved.block_length,
-                self.model.max_batch()
-            )));
-        }
-        Ok(resolved)
+        resolve_backend_config(self, config)
     }
 
     /// The block sampler, the reference's `generate`.
@@ -1675,7 +2466,37 @@ impl Sigma {
         noise: &mut dyn NoiseSource,
         on_block: &mut dyn FnMut(&[i32]) -> bool,
     ) -> Result<(Vec<i32>, SampleStats), ForwardError> {
-        self.generate_with_observer(prompt, max_new, config, noise, on_block, &mut NoObserver)
+        let mut hooks = GenerateHooks::default();
+        self.generate_with_hooks_and_observer(
+            prompt,
+            max_new,
+            config,
+            noise,
+            on_block,
+            &mut hooks,
+            &mut NoObserver,
+        )
+    }
+
+    /// [`Sigma::generate`] with per-NFE cancellation and progress hooks.
+    pub fn generate_with_hooks(
+        &mut self,
+        prompt: &[i32],
+        max_new: usize,
+        config: &SampleConfig,
+        noise: &mut dyn NoiseSource,
+        on_block: &mut dyn FnMut(&[i32]) -> bool,
+        hooks: &mut GenerateHooks<'_>,
+    ) -> Result<(Vec<i32>, SampleStats), ForwardError> {
+        self.generate_with_hooks_and_observer(
+            prompt,
+            max_new,
+            config,
+            noise,
+            on_block,
+            hooks,
+            &mut NoObserver,
+        )
     }
 
     /// [`Sigma::generate`] with a per-NFE observer attached, for the reference
@@ -1689,72 +2510,38 @@ impl Sigma {
         on_block: &mut dyn FnMut(&[i32]) -> bool,
         observer: &mut dyn StepObserver,
     ) -> Result<(Vec<i32>, SampleStats), ForwardError> {
-        let config = self.resolve_config(config)?;
-        let block = config.block_length;
-        if max_new == 0 || prompt.is_empty() {
-            return Ok((Vec::new(), SampleStats::default()));
-        }
-        let (gamma_0, gamma_1) = self.gamma_endpoints(config.gamma_bounds);
-        let grid = config
-            .time_schedule
-            .grid(config.steps, gamma_0, gamma_1, config.time_rho);
-        let ed = self.config.embed_dim;
+        let mut hooks = GenerateHooks::default();
+        self.generate_with_hooks_and_observer(
+            prompt, max_new, config, noise, on_block, &mut hooks, observer,
+        )
+    }
 
-        self.model.reset();
-        let mut stats = SampleStats::default();
-        // The prompt is encoded once, causally, before the first block.
-        crate::prefill::encode_clean(&mut self.model, prompt)?;
-
-        let mut committed: Vec<i32> = Vec::with_capacity(max_new);
-        let mut z = vec![0.0f64; block * ed];
-        while committed.len() < max_new {
-            let block_index = stats.blocks;
-            noise.fill_normal(&mut z);
-            // Self-conditioning is within a block: the reference clears it at
-            // the top of every block, so one block's final conditional mean
-            // never seeds the next.
-            let mut x_sc: Option<Vec<f64>> = None;
-            let mut tokens = Vec::new();
-            for (i, &gamma) in grid.iter().enumerate() {
-                let started = std::time::Instant::now();
-                let out = self.denoise(&z, block, gamma, x_sc.as_deref(), config.cfg)?;
-                stats.denoise += started.elapsed();
-                stats.nfe += out.nfe as usize;
-                observer.on_step(block_index, i, gamma, &out, &z);
-                if i == grid.len() - 1 {
-                    tokens = readout(&out.logits, block, self.vocab, config.last_step, noise);
-                    break;
-                }
-                // Guidance and score temperature are extrapolations and are
-                // never fed back; the self-conditioning signal is the raw
-                // conditional mean, rounded to f32 as the reference does.
-                if self.config.replaid_selfcond {
-                    x_sc = Some(out.x_cond.iter().map(|v| f64::from(*v as f32)).collect());
-                }
-                transition(
-                    config.sampler,
-                    &mut z,
-                    &out.x_guided,
-                    gamma,
-                    grid[i + 1],
-                    config.score_temp,
-                    noise,
-                );
-            }
-            let take = (max_new - committed.len()).min(tokens.len());
-            let block_tokens: Vec<i32> = tokens[..take].to_vec();
-            committed.extend_from_slice(&block_tokens);
-            stats.blocks += 1;
-            if !on_block(&block_tokens) || committed.len() >= max_new {
-                break;
-            }
-            // Commit pass: the block's tokens are encoded causally at their own
-            // positions, which is what makes them visible to the next block.
-            let started = std::time::Instant::now();
-            crate::prefill::encode_clean(&mut self.model, &block_tokens)?;
-            stats.commit += started.elapsed();
-        }
-        Ok((committed, stats))
+    /// [`Sigma::generate`] with both hooks and a per-NFE observer attached.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_hooks_and_observer(
+        &mut self,
+        prompt: &[i32],
+        max_new: usize,
+        config: &SampleConfig,
+        noise: &mut dyn NoiseSource,
+        on_block: &mut dyn FnMut(&[i32]) -> bool,
+        hooks: &mut GenerateHooks<'_>,
+        observer: &mut dyn StepObserver,
+    ) -> Result<(Vec<i32>, SampleStats), ForwardError> {
+        let mut cached = std::mem::take(&mut self.cached_tokens);
+        let result = run_generate(
+            self,
+            &mut cached,
+            prompt,
+            max_new,
+            config,
+            noise,
+            on_block,
+            hooks,
+            observer,
+        );
+        self.cached_tokens = cached;
+        result
     }
 
     /// Self-speculative decoding, the reference's `generate_speculative`.
@@ -1772,116 +2559,33 @@ impl Sigma {
         noise: &mut dyn NoiseSource,
         on_block: &mut dyn FnMut(&[i32]) -> bool,
     ) -> Result<(Vec<i32>, SpecStats), ForwardError> {
-        if !self.config.include_ar_head {
-            return Err(unsupported(
-                "self-speculative decoding needs the AR head; this checkpoint ships \
-                 diffusion weights only, so use the block sampler",
-            ));
-        }
-        if self.model.instance.output.name() != "ar_head.weight" {
-            return Err(unsupported(
-                "self-speculative decoding needs `ar_head.weight` as the output projection",
-            ));
-        }
-        let block = config.draft_width;
-        if block < 2 || block > self.model.max_batch() {
-            return Err(unsupported(&format!(
-                "draft width {block} is outside [2,{}]",
-                self.model.max_batch()
-            )));
-        }
-        if config.diffusion_calls == 0 {
-            return Err(unsupported("diffusion_calls must be at least 1"));
-        }
-        if max_new == 0 || prompt.is_empty() {
-            return Ok((Vec::new(), SpecStats::default()));
-        }
-        let ed = self.config.embed_dim;
-        let (gamma_0, gamma_1) = self.gamma_endpoints(config.gamma_bounds);
-        let grid = TimeSchedule::LogSnr.grid(config.diffusion_calls, gamma_0, gamma_1, 7.0);
+        let mut hooks = GenerateHooks::default();
+        self.generate_speculative_with_hooks(prompt, max_new, config, noise, on_block, &mut hooks)
+    }
 
-        self.model.reset();
-        let mut stats = SpecStats::default();
-        let width = self.hidden;
-        let prompt_hidden = crate::prefill::encode_clean(&mut self.model, prompt)?;
-        let mut next_ar = self.ar_argmax(
-            &prompt_hidden[(prompt.len() - 1) * width..prompt.len() * width],
-            1,
-        )?[0];
-
-        let mut committed: Vec<i32> = Vec::with_capacity(max_new);
-        let mut z = vec![0.0f64; block * ed];
-        while committed.len() < max_new {
-            let base = self.model.position();
-
-            // 1. Draft a whole block from pure noise. Drafts never use
-            //    self-conditioning or guidance.
-            let started = std::time::Instant::now();
-            noise.fill_normal(&mut z);
-            let mut draft = Vec::new();
-            for i in 0..config.diffusion_calls {
-                let out = self.denoise(&z, block, grid[i], None, 1.0)?;
-                stats.nfe += out.nfe as usize;
-                if i + 1 == config.diffusion_calls {
-                    draft = (0..block)
-                        .map(|r| argmax(&out.logits[r * self.vocab..(r + 1) * self.vocab]))
-                        .collect();
-                    break;
-                }
-                transition(
-                    Sampler::FreshX0,
-                    &mut z,
-                    &out.x_guided,
-                    grid[i],
-                    grid[i + 1],
-                    1.0,
-                    noise,
-                );
-            }
-            stats.draft += started.elapsed();
-
-            // 2. Verify: one causal pass over the draft, writing its K/V.
-            let started = std::time::Instant::now();
-            let hidden = crate::prefill::encode_clean(&mut self.model, &draft)?;
-            let ar_pred = self.ar_argmax(&hidden, block)?;
-            stats.verify += started.elapsed();
-
-            // 3. Longest agreeing prefix, then the AR head's own token.
-            let (k, bonus) = acceptance(&draft, next_ar, &ar_pred);
-            let take = (max_new - committed.len()).min(k + 1);
-            let mut new_ids: Vec<i32> = draft[..k].to_vec();
-            new_ids.push(bonus);
-            new_ids.truncate(take);
-            committed.extend_from_slice(&new_ids);
-            stats.accepted += k.min(take);
-            stats.rounds += 1;
-
-            if !on_block(&new_ids) || committed.len() >= max_new {
-                break;
-            }
-
-            // 4. Cache: the verify pass wrote rows past the accepted prefix;
-            //    leave them unreachable, then give the bonus token its own keys,
-            //    which differ from the draft's at that position. The next draft
-            //    attends to it, so it cannot wait for the next verify pass; it
-            //    is skipped only when no round follows.
-            self.model.set_position(base + k.min(take));
-            if take == k + 1 {
-                let started = std::time::Instant::now();
-                let bonus_hidden = crate::prefill::encode_clean(&mut self.model, &[bonus])?;
-                next_ar = self.ar_argmax(&bonus_hidden, 1)?[0];
-                stats.verify += started.elapsed();
-            } else if k > 0 {
-                next_ar = ar_pred[take - 1];
-            }
-        }
-        stats.committed = committed.len();
-        stats.mean_accepted_length = if stats.rounds == 0 {
-            0.0
-        } else {
-            stats.accepted as f64 / stats.rounds as f64
-        };
-        Ok((committed, stats))
+    /// [`Sigma::generate_speculative`] with per-NFE cancellation and progress hooks.
+    pub fn generate_speculative_with_hooks(
+        &mut self,
+        prompt: &[i32],
+        max_new: usize,
+        config: &SpecConfig,
+        noise: &mut dyn NoiseSource,
+        on_block: &mut dyn FnMut(&[i32]) -> bool,
+        hooks: &mut GenerateHooks<'_>,
+    ) -> Result<(Vec<i32>, SpecStats), ForwardError> {
+        let mut cached = std::mem::take(&mut self.cached_tokens);
+        let result = run_generate_speculative(
+            self,
+            &mut cached,
+            prompt,
+            max_new,
+            config,
+            noise,
+            on_block,
+            hooks,
+        );
+        self.cached_tokens = cached;
+        result
     }
 
     /// Greedy tokens of already-encoded rows through the output projection: the
@@ -1920,5 +2624,208 @@ impl Sigma {
         Ok((0..rows)
             .map(|r| argmax(&logits[r * vocab..(r + 1) * vocab]))
             .collect())
+    }
+}
+
+/// Backend-agnostic Sigma session owning prefix KV tracking across turns.
+///
+/// Works over CPU [`Sigma`], CUDA `DeviceSigma`, or a boxed `dyn SigmaBackend`
+/// using the exact same diffusion and self-speculative loops.
+pub struct SigmaSession<B: SigmaBackend = Box<dyn SigmaBackend>> {
+    backend: B,
+    cached_tokens: Vec<i32>,
+}
+
+impl SigmaSession<Box<dyn SigmaBackend>> {
+    /// Box any concrete [`SigmaBackend`] into a type-erased session.
+    pub fn boxed<T: SigmaBackend + 'static>(backend: T) -> Self {
+        Self::new(Box::new(backend))
+    }
+}
+
+impl<B: SigmaBackend> SigmaSession<B> {
+    pub fn new(backend: B) -> Self {
+        Self {
+            backend,
+            cached_tokens: Vec::new(),
+        }
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    pub fn config(&self) -> &SigmaConfig {
+        self.backend.config()
+    }
+
+    pub fn vocab(&self) -> usize {
+        self.backend.vocab()
+    }
+
+    pub fn embed_dim(&self) -> usize {
+        self.backend.config().embed_dim
+    }
+
+    pub fn max_seq_len(&self) -> usize {
+        self.backend.max_seq_len()
+    }
+
+    pub fn gamma_bounds(&self) -> [f64; 2] {
+        self.backend.gamma_bounds()
+    }
+
+    pub fn gamma_endpoints(&self, bounds: GammaBounds) -> (f64, f64) {
+        gamma_endpoints_for(self.backend.gamma_bounds(), bounds)
+    }
+
+    pub fn resolve_config(&self, config: &SampleConfig) -> Result<SampleConfig, ForwardError> {
+        resolve_backend_config(&self.backend, config)
+    }
+
+    pub fn cached_tokens(&self) -> &[i32] {
+        &self.cached_tokens
+    }
+
+    pub fn reset(&mut self) {
+        self.backend.reset();
+        self.cached_tokens.clear();
+    }
+
+    pub fn generate(
+        &mut self,
+        prompt: &[i32],
+        max_new: usize,
+        config: &SampleConfig,
+        noise: &mut dyn NoiseSource,
+        on_block: &mut dyn FnMut(&[i32]) -> bool,
+    ) -> Result<(Vec<i32>, SampleStats), ForwardError> {
+        let mut hooks = GenerateHooks::default();
+        run_generate(
+            &mut self.backend,
+            &mut self.cached_tokens,
+            prompt,
+            max_new,
+            config,
+            noise,
+            on_block,
+            &mut hooks,
+            &mut NoObserver,
+        )
+    }
+
+    pub fn generate_with_hooks(
+        &mut self,
+        prompt: &[i32],
+        max_new: usize,
+        config: &SampleConfig,
+        noise: &mut dyn NoiseSource,
+        on_block: &mut dyn FnMut(&[i32]) -> bool,
+        hooks: &mut GenerateHooks<'_>,
+    ) -> Result<(Vec<i32>, SampleStats), ForwardError> {
+        run_generate(
+            &mut self.backend,
+            &mut self.cached_tokens,
+            prompt,
+            max_new,
+            config,
+            noise,
+            on_block,
+            hooks,
+            &mut NoObserver,
+        )
+    }
+
+    pub fn generate_with_observer(
+        &mut self,
+        prompt: &[i32],
+        max_new: usize,
+        config: &SampleConfig,
+        noise: &mut dyn NoiseSource,
+        on_block: &mut dyn FnMut(&[i32]) -> bool,
+        observer: &mut dyn StepObserver,
+    ) -> Result<(Vec<i32>, SampleStats), ForwardError> {
+        let mut hooks = GenerateHooks::default();
+        run_generate(
+            &mut self.backend,
+            &mut self.cached_tokens,
+            prompt,
+            max_new,
+            config,
+            noise,
+            on_block,
+            &mut hooks,
+            observer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_hooks_and_observer(
+        &mut self,
+        prompt: &[i32],
+        max_new: usize,
+        config: &SampleConfig,
+        noise: &mut dyn NoiseSource,
+        on_block: &mut dyn FnMut(&[i32]) -> bool,
+        hooks: &mut GenerateHooks<'_>,
+        observer: &mut dyn StepObserver,
+    ) -> Result<(Vec<i32>, SampleStats), ForwardError> {
+        run_generate(
+            &mut self.backend,
+            &mut self.cached_tokens,
+            prompt,
+            max_new,
+            config,
+            noise,
+            on_block,
+            hooks,
+            observer,
+        )
+    }
+
+    pub fn generate_speculative(
+        &mut self,
+        prompt: &[i32],
+        max_new: usize,
+        config: &SpecConfig,
+        noise: &mut dyn NoiseSource,
+        on_block: &mut dyn FnMut(&[i32]) -> bool,
+    ) -> Result<(Vec<i32>, SpecStats), ForwardError> {
+        let mut hooks = GenerateHooks::default();
+        run_generate_speculative(
+            &mut self.backend,
+            &mut self.cached_tokens,
+            prompt,
+            max_new,
+            config,
+            noise,
+            on_block,
+            &mut hooks,
+        )
+    }
+
+    pub fn generate_speculative_with_hooks(
+        &mut self,
+        prompt: &[i32],
+        max_new: usize,
+        config: &SpecConfig,
+        noise: &mut dyn NoiseSource,
+        on_block: &mut dyn FnMut(&[i32]) -> bool,
+        hooks: &mut GenerateHooks<'_>,
+    ) -> Result<(Vec<i32>, SpecStats), ForwardError> {
+        run_generate_speculative(
+            &mut self.backend,
+            &mut self.cached_tokens,
+            prompt,
+            max_new,
+            config,
+            noise,
+            on_block,
+            hooks,
+        )
     }
 }
