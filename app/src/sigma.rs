@@ -314,6 +314,7 @@ pub(crate) fn try_load(
         name: crate::catalog::model_name(path),
         backend: "cpu",
         stop_tokens: stops,
+        d1: None,
     }))
 }
 

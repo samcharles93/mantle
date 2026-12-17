@@ -141,6 +141,30 @@ impl Model for Runner {
         }
     }
 
+    fn forward_slots(
+        &mut self,
+        ids: &[i32],
+        mask: &crate::d1::DecisionMask<'_>,
+        code_slots: &[usize],
+        pointer_slots: &[usize],
+        state_width: usize,
+    ) -> Result<crate::d1::SlotReadout, String> {
+        match self {
+            Self::Dense(model) => crate::prefill::forward_slots(
+                model,
+                ids,
+                mask,
+                code_slots,
+                pointer_slots,
+                state_width,
+            )
+            .map_err(|err| err.to_string()),
+            Self::Inkling(_) => {
+                Err("looped Inkling driver does not support decision slot forward".to_string())
+            }
+        }
+    }
+
     fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
         match self {
             Self::Dense(model) => model.prefill(ids).map_err(|err| err.to_string()),

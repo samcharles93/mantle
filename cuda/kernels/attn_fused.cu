@@ -709,4 +709,110 @@ __host__ int mantleCudaExciseKVQ8(
   return cudaSuccess;
 }
 
+// Single-pass exact FP32 attention over up to two contiguous key ranges
+// [r0_lo, r0_hi) and [r1_lo, r1_hi) per query row (used by D1 `set` / `state` /
+// `prompt` masks on full_attention layers). One warp owns one (q_row, q_head).
+__global__ void attention_ranges_f32_kernel(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ out,
+    const int* __restrict__ ranges,
+    int n,
+    int n_head,
+    int kv_heads,
+    int head_dim,
+    float scale,
+    float softcap)
+{
+  const int h = blockIdx.x;
+  const int row = blockIdx.y;
+  const int lane = threadIdx.x;
+  if (h >= n_head || row >= n) return;
+
+  const int group = (n_head / kv_heads > 0) ? (n_head / kv_heads) : 1;
+  const int kv_h = h / group;
+  const int q_dim = n_head * head_dim;
+  const int kv_stride = kv_heads * head_dim;
+
+  const int r0_lo = ranges[row * 4 + 0];
+  const int r0_hi = ranges[row * 4 + 1];
+  const int r1_lo = ranges[row * 4 + 2];
+  const int r1_hi = ranges[row * 4 + 3];
+
+  const float* q_ptr = q + (size_t)row * q_dim + (size_t)h * head_dim;
+  float* out_ptr = out + (size_t)row * q_dim + (size_t)h * head_dim;
+
+  // Up to 512 head_dim -> at most 16 elements per lane.
+  float q_reg[16];
+  float acc[16];
+  int elem_count = 0;
+  for (int d = lane; d < head_dim; d += 32) {
+    q_reg[elem_count] = q_ptr[d];
+    acc[elem_count] = 0.0f;
+    elem_count++;
+  }
+
+  float m = -INFINITY;
+  float l = 0.0f;
+
+  const int bounds[2][2] = {{r0_lo, r0_hi}, {r1_lo, r1_hi}};
+  for (int seg = 0; seg < 2; ++seg) {
+    const int lo = bounds[seg][0];
+    const int hi = bounds[seg][1];
+    for (int kv = lo; kv < hi; ++kv) {
+      const float* k_ptr = k + (size_t)kv * kv_stride + (size_t)kv_h * head_dim;
+      const float* v_ptr = v + (size_t)kv * kv_stride + (size_t)kv_h * head_dim;
+      float dot = 0.0f;
+      for (int i = 0; i < elem_count; ++i) {
+        dot = fmaf(q_reg[i], k_ptr[lane + i * 32], dot);
+      }
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        dot += __shfl_xor_sync(0xffffffffu, dot, offset);
+      }
+      float s = dot * scale;
+      if (softcap > 0.0f) {
+        s = tanhf(s / softcap) * softcap;
+      }
+      float new_m = fmaxf(m, s);
+      float alpha = (m == -INFINITY) ? 0.0f : expf(m - new_m);
+      float p = expf(s - new_m);
+      l = l * alpha + p;
+      for (int i = 0; i < elem_count; ++i) {
+        acc[i] = fmaf(p, v_ptr[lane + i * 32], acc[i] * alpha);
+      }
+      m = new_m;
+    }
+  }
+
+  float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+  for (int i = 0; i < elem_count; ++i) {
+    out_ptr[lane + i * 32] = acc[i] * inv_l;
+  }
+}
+
+__host__ int mantleCudaAttentionRangesF32(
+    const float* q,
+    const float* k,
+    const float* v,
+    float* out,
+    const int* ranges,
+    int n,
+    int n_head,
+    int kv_heads,
+    int head_dim,
+    float scale,
+    float softcap,
+    cudaStream_t stream)
+{
+  if (!q || !k || !v || !out || !ranges || n <= 0 || n_head <= 0 ||
+      kv_heads <= 0 || head_dim <= 0 || head_dim > 512) {
+    return cudaErrorInvalidValue;
+  }
+  dim3 grid(n_head, n);
+  attention_ranges_f32_kernel<<<grid, 32, 0, stream>>>(
+      q, k, v, out, ranges, n, n_head, kv_heads, head_dim, scale, softcap);
+  return cudaGetLastError();
+}
+
 } // extern "C"

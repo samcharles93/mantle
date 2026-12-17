@@ -79,6 +79,18 @@ impl<M: Model, C: Encoder + Decoder> Session<M, C> {
         self.generator.prefill_logits(tokens)
     }
 
+    pub fn forward_slots(
+        &mut self,
+        tokens: &[i32],
+        mask: &crate::d1::DecisionMask<'_>,
+        code_slots: &[usize],
+        pointer_slots: &[usize],
+        state_width: usize,
+    ) -> Result<crate::d1::SlotReadout, String> {
+        self.generator
+            .forward_slots(tokens, mask, code_slots, pointer_slots, state_width)
+    }
+
     pub fn advance(&mut self, token: i32) -> Result<Vec<f32>, String> {
         self.generator.advance(token)
     }

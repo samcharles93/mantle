@@ -232,6 +232,18 @@ pub(crate) trait Turns {
     fn excise_range(&mut self, _cut_start: usize, _cut_end: usize) -> bool {
         false
     }
+    /// Runs a stateless single-pass decision forward (`d1_attention`) returning
+    /// code-slot logits and post-norm hidden states for pointer extraction.
+    fn forward_slots(
+        &mut self,
+        _ids: &[i32],
+        _mask: &mantle_engine::d1::DecisionMask<'_>,
+        _code_slots: &[usize],
+        _pointer_slots: &[usize],
+        _state_width: usize,
+    ) -> Result<mantle_engine::d1::SlotReadout, String> {
+        Err("session does not support decision slot forward".into())
+    }
     fn prefill_fallback(&self) -> Option<String>;
     fn batch_driver_mut(&mut self) -> Option<BatchDriver<'_>> {
         None
@@ -373,6 +385,18 @@ impl<M: Backend> Turns for Live<M> {
         self.session.excise_range(cut_start, cut_end)
     }
 
+    fn forward_slots(
+        &mut self,
+        ids: &[i32],
+        mask: &mantle_engine::d1::DecisionMask<'_>,
+        code_slots: &[usize],
+        pointer_slots: &[usize],
+        state_width: usize,
+    ) -> Result<mantle_engine::d1::SlotReadout, String> {
+        self.session
+            .forward_slots(ids, mask, code_slots, pointer_slots, state_width)
+    }
+
     fn prefill_fallback(&self) -> Option<String> {
         self.session
             .model()
@@ -403,6 +427,45 @@ pub(crate) struct Loaded {
     pub name: String,
     pub backend: &'static str,
     pub stop_tokens: Vec<i32>,
+    /// Present when the loaded container declares a D1 System One decision model.
+    pub d1: Option<mantle_engine::d1::prompt::D1Config>,
+}
+
+/// Adapts [`Tokenizer`] to [`mantle_engine::d1::prompt::DecisionTokenizer`].
+pub(crate) struct AppDecisionTokenizer<'a> {
+    tok: &'a Tokenizer,
+    specials: Vec<String>,
+    bos: Option<String>,
+}
+
+impl<'a> AppDecisionTokenizer<'a> {
+    pub(crate) fn new(tok: &'a Tokenizer) -> Self {
+        let specials = tok.special_tokens();
+        let bos = tok.bos_id().map(|id| tok.token_string(id).to_string());
+        Self { tok, specials, bos }
+    }
+}
+
+impl mantle_engine::d1::prompt::DecisionTokenizer for AppDecisionTokenizer<'_> {
+    fn encode_raw(&self, text: &str) -> Result<Vec<i32>, String> {
+        self.tok
+            .encode_raw(text)
+            .map(|ids| ids.into_iter().map(|id| id as i32).collect())
+            .map_err(|e| e.to_string())
+    }
+
+    fn decode_bytes(&self, ids: &[i32]) -> Result<Vec<u8>, String> {
+        let u32s: Vec<u32> = ids.iter().map(|&id| id as u32).collect();
+        self.tok.decode_bytes(&u32s).map_err(|e| e.to_string())
+    }
+
+    fn special_tokens(&self) -> Vec<String> {
+        self.specials.clone()
+    }
+
+    fn bos_token(&self) -> Option<String> {
+        self.bos.clone()
+    }
 }
 
 /// Model-loading options for `mantle serve` slots.
@@ -592,6 +655,7 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
     let stop = stop_tokens(&tokenizer, &gen_defaults);
     let codec = TokenizerDecoder(Arc::clone(&tokenizer));
     let stop_tokens = stop.clone();
+    let d1 = load_d1_config(path, &hf_cfg)?;
     let live = |turns: Box<dyn Turns>, profile: Option<ProfileReport>, backend| Loaded {
         turns,
         profile,
@@ -604,6 +668,7 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
         name: crate::catalog::model_name(path),
         backend,
         stop_tokens: stop_tokens.clone(),
+        d1: d1.clone(),
     };
     let turns: Box<dyn Turns> = match engine {
         #[cfg(feature = "cuda")]
@@ -702,6 +767,22 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
         }
     };
     Ok(live(turns, None, "cpu"))
+}
+
+fn load_d1_config(
+    path: &Path,
+    hf_cfg_bytes: &[u8],
+) -> Result<Option<mantle_engine::d1::prompt::D1Config>, Box<dyn std::error::Error>> {
+    if hf_cfg_bytes.is_empty() {
+        return Ok(None);
+    }
+    let cal_bytes = match mcf::File::open(path) {
+        Ok(file) => mcf::read_aux_entry_bytes(&file, mcf::CALIBRATION_ENTRY_NAME)?,
+        Err(_) => None,
+    };
+    let cfg =
+        mantle_engine::d1::prompt::D1Config::from_hf_bytes(hf_cfg_bytes, cal_bytes.as_deref())?;
+    Ok(cfg)
 }
 
 fn boxed<M: Backend + 'static>(

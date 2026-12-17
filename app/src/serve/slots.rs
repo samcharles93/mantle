@@ -148,6 +148,28 @@ pub(crate) struct DecideJob {
     pub model: Option<String>,
     pub evidence: String,
     pub items: Vec<DecideItem>,
+    /// Native D1 representations of each question, used when the target slot
+    /// holds a `D1Model` (`d1_attention` + calibration).
+    pub d1_questions: Vec<(String, mantle_engine::d1::prompt::D1Question)>,
+}
+
+/// Native System One decision request (`POST /v1/systemone`).
+#[derive(Clone, Debug)]
+pub(crate) struct SystemOneJob {
+    pub model: Option<String>,
+    pub state: serde_json::Value,
+    pub questions: Vec<(String, mantle_engine::d1::prompt::D1Question)>,
+    pub options: mantle_engine::d1::prompt::SystemOneOptions,
+}
+
+/// Result of one [`SystemOneJob`].
+#[derive(Clone, Debug)]
+pub(crate) struct SystemOneOutcome {
+    pub model: String,
+    pub backend: String,
+    pub slot: &'static str,
+    pub response: mantle_engine::d1::prompt::SystemOneResponse,
+    pub latency_ms: f64,
 }
 
 /// Raw candidate logits for one [`DecideItem`].
@@ -260,6 +282,12 @@ pub(crate) trait SlotSession {
         }
     }
     fn execute_decide(&mut self, job: &DecideJob) -> Result<DecideOutcome, ApiError>;
+    fn execute_system_one(&mut self, _job: &SystemOneJob) -> Result<SystemOneOutcome, ApiError> {
+        Err(ApiError::invalid_request(
+            "decision_model_required",
+            "loaded session does not support System One decision models",
+        ))
+    }
 }
 
 /// Factory that loads a model onto a worker thread.
@@ -962,6 +990,77 @@ impl SlotSession for LoadedSession {
 
     fn execute_decide(&mut self, job: &DecideJob) -> Result<DecideOutcome, ApiError> {
         let started = Instant::now();
+        if let Some(d1_cfg) = self.loaded.d1.as_ref()
+            && job.d1_questions.len() == job.items.len()
+            && !job.d1_questions.is_empty()
+        {
+            let tok = turn::AppDecisionTokenizer::new(&self.loaded.tokenizer);
+            let state = serde_json::Value::String(job.evidence.clone());
+            let resp = mantle_engine::d1::prompt::run_system_one(
+                &tok,
+                d1_cfg,
+                &state,
+                &job.d1_questions,
+                mantle_engine::d1::prompt::SystemOneOptions::default(),
+                |ids, mask, cs, ps, sw| self.loaded.turns.forward_slots(ids, mask, cs, ps, sw),
+            )
+            .map_err(ApiError::from_engine_error)?;
+
+            let mut results = Vec::with_capacity(job.d1_questions.len());
+            for (name, q) in &job.d1_questions {
+                let ans = resp.answers.get(name).ok_or_else(|| {
+                    ApiError::internal(format!("missing D1 answer for question `{name}`"))
+                })?;
+                let probs: Vec<f64> = match q {
+                    mantle_engine::d1::prompt::D1Question::Noul { .. } => {
+                        let p_yes = ans["noul"].as_f64().unwrap_or(0.5).clamp(0.0, 1.0);
+                        vec![p_yes, (1.0 - p_yes).max(0.0)]
+                    }
+                    mantle_engine::d1::prompt::D1Question::Choice { criteria, .. } => criteria
+                        .iter()
+                        .map(|(k, _)| {
+                            ans["probabilities"][k]
+                                .as_f64()
+                                .unwrap_or(0.0)
+                                .clamp(0.0, 1.0)
+                        })
+                        .collect(),
+                    mantle_engine::d1::prompt::D1Question::Score { criteria, .. } => (0..criteria
+                        .len())
+                        .map(|i| {
+                            ans["probabilities"][i.to_string()]
+                                .as_f64()
+                                .unwrap_or(0.0)
+                                .clamp(0.0, 1.0)
+                        })
+                        .collect(),
+                    _ => {
+                        return Err(ApiError::invalid_request(
+                            "invalid_question",
+                            format!("unsupported /v1/decisions question `{name}`"),
+                        ));
+                    }
+                };
+                // Encode calibrated probabilities as log-probs so `score_question`'s
+                // `log_softmax_f64` recovers the exact calibrated distribution.
+                let candidate_logits = probs
+                    .into_iter()
+                    .map(|p| p.max(1e-30).ln() as f32)
+                    .collect();
+                results.push(DecideItemResult { candidate_logits });
+            }
+
+            return Ok(DecideOutcome {
+                model: self.model_id.clone(),
+                backend: self.loaded.backend.to_string(),
+                slot: "main",
+                items: results,
+                total_input_tokens: resp.input_tokens,
+                cached_tokens: 0,
+                latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+
         let mut results = Vec::with_capacity(job.items.len());
         let mut total_input_tokens = 0usize;
         let mut total_prefilled_tokens = 0usize;
@@ -1022,6 +1121,37 @@ impl SlotSession for LoadedSession {
             items: results,
             total_input_tokens,
             cached_tokens: total_input_tokens.saturating_sub(total_prefilled_tokens),
+            latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    fn execute_system_one(&mut self, job: &SystemOneJob) -> Result<SystemOneOutcome, ApiError> {
+        let started = Instant::now();
+        let Some(d1_cfg) = self.loaded.d1.as_ref() else {
+            return Err(ApiError::invalid_request(
+                "decision_model_required",
+                format!(
+                    "model `{}` is not a decision model (missing D1/System One config); load a decision model such as LiquidAI/d1-2B",
+                    self.model_id
+                ),
+            ));
+        };
+        let tok = turn::AppDecisionTokenizer::new(&self.loaded.tokenizer);
+        let response = mantle_engine::d1::prompt::run_system_one(
+            &tok,
+            d1_cfg,
+            &job.state,
+            &job.questions,
+            job.options,
+            |ids, mask, cs, ps, sw| self.loaded.turns.forward_slots(ids, mask, cs, ps, sw),
+        )
+        .map_err(ApiError::from_engine_error)?;
+
+        Ok(SystemOneOutcome {
+            model: self.model_id.clone(),
+            backend: self.loaded.backend.to_string(),
+            slot: "main",
+            response,
             latency_ms: started.elapsed().as_secs_f64() * 1000.0,
         })
     }
@@ -1147,6 +1277,11 @@ enum WorkerCommand {
         target: ResolvedModel,
         job: DecideJob,
         reply: oneshot::Sender<Result<DecideOutcome, ApiError>>,
+    },
+    SystemOne {
+        target: ResolvedModel,
+        job: SystemOneJob,
+        reply: oneshot::Sender<Result<SystemOneOutcome, ApiError>>,
     },
 }
 
@@ -1331,6 +1466,52 @@ impl SlotPool {
         })?
     }
 
+    /// Submits a native System One decision job (`POST /v1/systemone`), routing
+    /// to the pinned Decide Slot when available and matching, else Main Slot.
+    pub(crate) async fn system_one(&self, job: SystemOneJob) -> Result<SystemOneOutcome, ApiError> {
+        let normalized = job
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let use_decide_slot = match (&self.decide_model, normalized) {
+            (Some(_), None) => true,
+            (Some(pinned), Some(requested)) => {
+                let stripped = super::models::model_stem(requested);
+                requested.eq_ignore_ascii_case("default")
+                    || stripped.eq_ignore_ascii_case(&pinned.id)
+            }
+            (None, _) => false,
+        };
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if use_decide_slot {
+            let target = self
+                .decide_model
+                .clone()
+                .expect("decide_model present when use_decide_slot is true");
+            let cmd = WorkerCommand::SystemOne {
+                target,
+                job,
+                reply: reply_tx,
+            };
+            send_bounded(&self.decide_tx, cmd, "decide")?;
+        } else {
+            let main_req = normalized.filter(|s| !s.eq_ignore_ascii_case("default"));
+            let target = self.resolve_main_target(main_req)?;
+            let cmd = WorkerCommand::SystemOne {
+                target,
+                job,
+                reply: reply_tx,
+            };
+            send_bounded(&self.main_tx, cmd, "main")?;
+        }
+
+        reply_rx.await.map_err(|_| {
+            ApiError::service_unavailable("slot_unavailable", "worker terminated before replying")
+        })?
+    }
+
     /// Closes worker channels and joins all worker threads cleanly.
     pub(crate) fn shutdown(&self) {
         if let Ok(mut guard) = self.main_tx.lock() {
@@ -1441,12 +1622,22 @@ fn run_decide_worker(
     };
 
     while let Ok(cmd) = rx.recv() {
-        if let WorkerCommand::Decide { job, reply, .. } = cmd {
-            let outcome = session.execute_decide(&job).map(|mut out| {
-                out.slot = "decide";
-                out
-            });
-            let _ = reply.send(outcome);
+        match cmd {
+            WorkerCommand::Decide { job, reply, .. } => {
+                let outcome = session.execute_decide(&job).map(|mut out| {
+                    out.slot = "decide";
+                    out
+                });
+                let _ = reply.send(outcome);
+            }
+            WorkerCommand::SystemOne { job, reply, .. } => {
+                let outcome = session.execute_system_one(&job).map(|mut out| {
+                    out.slot = "decide";
+                    out
+                });
+                let _ = reply.send(outcome);
+            }
+            WorkerCommand::Generate { .. } => {}
         }
     }
 
@@ -1587,6 +1778,18 @@ fn run_main_worker(
                 });
                 let _ = reply.send(outcome);
             }
+            WorkerCommand::SystemOne { target, job, reply } => {
+                if let Err(err) = ensure_loaded(&mut active, &target, &opts, &loader, &status) {
+                    let _ = reply.send(Err(err));
+                    continue;
+                }
+                let session = active.as_deref_mut().expect("active session loaded");
+                let outcome = session.execute_system_one(&job).map(|mut out| {
+                    out.slot = "main";
+                    out
+                });
+                let _ = reply.send(outcome);
+            }
         }
     }
 
@@ -1660,6 +1863,7 @@ pub(crate) mod tests {
         pub tool_calls: Vec<ToolCall>,
         pub stop_reason: &'static str,
         pub decide_logits: Vec<Vec<f32>>,
+        pub system_one_answers: Option<serde_json::Map<String, serde_json::Value>>,
     }
 
     impl Default for MockProfile {
@@ -1670,6 +1874,7 @@ pub(crate) mod tests {
                 tool_calls: Vec::new(),
                 stop_reason: "eos",
                 decide_logits: Vec::new(),
+                system_one_answers: None,
             }
         }
     }
@@ -1682,6 +1887,7 @@ pub(crate) mod tests {
         profile: Arc<Mutex<MockProfile>>,
         recorded_jobs: Arc<Mutex<Vec<GenerateJob>>>,
         recorded_decides: Arc<Mutex<Vec<DecideJob>>>,
+        recorded_system_one: Arc<Mutex<Vec<SystemOneJob>>>,
         last_prompt_tokens: Vec<String>,
     }
 
@@ -1833,6 +2039,27 @@ pub(crate) mod tests {
                 latency_ms: 1.0,
             })
         }
+
+        fn execute_system_one(&mut self, job: &SystemOneJob) -> Result<SystemOneOutcome, ApiError> {
+            self.recorded_system_one.lock().unwrap().push(job.clone());
+            let profile = self.profile.lock().unwrap().clone();
+            let Some(answers) = profile.system_one_answers else {
+                return Err(ApiError::invalid_request(
+                    "decision_model_required",
+                    format!("model `{}` is not a decision model", self.id),
+                ));
+            };
+            Ok(SystemOneOutcome {
+                model: self.id.clone(),
+                backend: "mock".to_string(),
+                slot: "main",
+                response: mantle_engine::d1::prompt::SystemOneResponse {
+                    answers,
+                    input_tokens: job.questions.len() * 32,
+                },
+                latency_ms: 1.5,
+            })
+        }
     }
 
     pub(crate) struct MockLoader {
@@ -1842,6 +2069,7 @@ pub(crate) mod tests {
         pub profile: Arc<Mutex<MockProfile>>,
         pub recorded_jobs: Arc<Mutex<Vec<GenerateJob>>>,
         pub recorded_decides: Arc<Mutex<Vec<DecideJob>>>,
+        pub recorded_system_one: Arc<Mutex<Vec<SystemOneJob>>>,
     }
 
     impl MockLoader {
@@ -1853,6 +2081,7 @@ pub(crate) mod tests {
                 profile: Arc::new(Mutex::new(MockProfile::default())),
                 recorded_jobs: Arc::new(Mutex::new(Vec::new())),
                 recorded_decides: Arc::new(Mutex::new(Vec::new())),
+                recorded_system_one: Arc::new(Mutex::new(Vec::new())),
             }
         }
     }
@@ -1876,6 +2105,7 @@ pub(crate) mod tests {
                 profile: Arc::clone(&self.profile),
                 recorded_jobs: Arc::clone(&self.recorded_jobs),
                 recorded_decides: Arc::clone(&self.recorded_decides),
+                recorded_system_one: Arc::clone(&self.recorded_system_one),
                 last_prompt_tokens: Vec::new(),
             }))
         }
@@ -2002,6 +2232,7 @@ pub(crate) mod tests {
                         question: String::new(),
                         candidate_groups: vec![vec!["Yes".to_string(), "No".to_string()]],
                     }],
+                    d1_questions: Vec::new(),
                 })
                 .await
                 .expect("decide");
@@ -2019,6 +2250,7 @@ pub(crate) mod tests {
                         question: String::new(),
                         candidate_groups: vec![vec!["A".to_string(), "B".to_string()]],
                     }],
+                    d1_questions: Vec::new(),
                 })
                 .await
                 .expect("main decide");
@@ -2274,6 +2506,7 @@ pub(crate) mod tests {
                 name: "tiny".to_string(),
                 backend: "cpu",
                 stop_tokens: stop,
+                d1: None,
             };
             Ok(Box::new(LoadedSession {
                 model_id: model_id.to_string(),

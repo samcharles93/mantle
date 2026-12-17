@@ -67,6 +67,20 @@ pub trait Model {
         false
     }
 
+    /// Run a single-pass masked forward (`d1_attention`) returning logits at
+    /// `code_slots` and post-`output_norm` hidden states at `pointer_slots` and
+    /// `0..state_width`. Leaves the driver in a clean reset state.
+    fn forward_slots(
+        &mut self,
+        _ids: &[i32],
+        _mask: &crate::d1::DecisionMask<'_>,
+        _code_slots: &[usize],
+        _pointer_slots: &[usize],
+        _state_width: usize,
+    ) -> Result<crate::d1::SlotReadout, String> {
+        Err("this model driver does not support decision slot forward".to_string())
+    }
+
     fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
         let mut logits = Vec::new();
         for &id in ids {
@@ -553,6 +567,21 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         }
         self.context.drain(cut_start..cut_end);
         true
+    }
+
+    /// Run a stateless single-pass decision slot forward and clear tracked
+    /// context (since the driver resets its KV/recurrent state).
+    pub fn forward_slots(
+        &mut self,
+        ids: &[i32],
+        mask: &crate::d1::DecisionMask<'_>,
+        code_slots: &[usize],
+        pointer_slots: &[usize],
+        state_width: usize,
+    ) -> Result<crate::d1::SlotReadout, String> {
+        self.context.clear();
+        self.model
+            .forward_slots(ids, mask, code_slots, pointer_slots, state_width)
     }
 
     /// Generate up to `steps` tokens after `all_tokens`.

@@ -128,6 +128,43 @@ pub struct VerifyReport {
     pub chat_template_sha256: Option<String>,
 }
 
+/// Extracts non-integrity `AuxData` entries (such as `calibration.json`) that
+/// should be preserved when rewriting a container (for example `mantle quantize`).
+pub fn extract_preserved_aux_entries(file: &File) -> Result<Vec<AuxEntryRecord>> {
+    let Some(section) = file.section(SectionType::AUX_DATA) else {
+        return Ok(Vec::new());
+    };
+    let bytes = file.read_section(section)?;
+    let aux = AuxData::parse(&bytes)?;
+    let mut out = Vec::new();
+    for entry in aux.entries() {
+        if matches!(
+            entry.name,
+            INTEGRITY_ENTRY_NAME | PROVENANCE_ENTRY_NAME | SIGNATURE_ENTRY_NAME
+        ) || matches!(entry.kind, AuxKind::Unknown(_))
+        {
+            continue;
+        }
+        out.push(AuxEntryRecord {
+            name: entry.name.to_string(),
+            kind: entry.kind,
+            payload: entry.payload.to_vec(),
+        });
+    }
+    Ok(out)
+}
+
+/// Reads the payload bytes of a single named entry from section `0x0108 AuxData`,
+/// returning `Ok(None)` when the section or entry is absent.
+pub fn read_aux_entry_bytes(file: &File, name: &str) -> Result<Option<Vec<u8>>> {
+    let Some(section) = file.section(SectionType::AUX_DATA) else {
+        return Ok(None);
+    };
+    let bytes = file.read_section(section)?;
+    let aux = AuxData::parse(&bytes)?;
+    Ok(aux.get(name).map(|entry| entry.payload.to_vec()))
+}
+
 /// Encodes `manifest` (and optional `provenance` / `extra_entries`) into a
 /// ready-to-write `SectionType::AUX_DATA` payload.
 pub fn encode_integrity_aux_section(

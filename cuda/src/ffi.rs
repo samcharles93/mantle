@@ -1571,6 +1571,21 @@ unsafe extern "C" {
         blocks_per_row: i32,
         stream: CudaStream,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAttentionRangesF32(
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        out: *mut f32,
+        ranges: *const i32,
+        n: i32,
+        n_head: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        scale: f32,
+        softcap: f32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaAttentionPrefillF16Supported(
         head_dim: i32,
         n_head: i32,

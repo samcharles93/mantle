@@ -10,16 +10,17 @@ use std::path::{Path, PathBuf};
 
 use clap::{ArgAction, Args};
 use mcf::{
-    AUDIO_TOKENIZER_VERSION, AUX_DATA_VERSION, Arch, CT_GIDX_SUFFIX, CT_PACKED_SUFFIX,
-    CT_SCALE_SUFFIX, CT_SHAPE_SUFFIX, CT_ZERO_SUFFIX, CompressedTensorsScheme,
-    CompressedTensorsTensor, DType, ExpertFormat, ExpertTensor, ExtrasValue,
-    FLAG_TENSOR_DATA_ALIGNED64, ModelInfo, Provenance, QUANT_INFO_VERSION, QuantDomain,
-    QuantRecord, SafetensorsModel, SectionType, SectionWriter, TENSOR_INDEX_VERSION,
-    TensorIndexRecord, Writer, bf16_from_f32, bf16_to_f32, build_integrity_from_file,
-    compressed_tensors_module, dequantize_experts_to_bf16, encode_audio_tokenizer_section,
-    encode_integrity_aux_section, encode_model_info, encode_native_experts,
-    encode_quant_info_section, encode_tensor_index_section, float32_to_fp16, fp16_to_f32,
-    gq_params, parse_compressed_tensors_scheme, sha256_hex, transcode_compressed_tensors,
+    AUDIO_TOKENIZER_VERSION, AUX_DATA_VERSION, Arch, AuxEntryRecord, AuxKind,
+    CALIBRATION_ENTRY_NAME, CT_GIDX_SUFFIX, CT_PACKED_SUFFIX, CT_SCALE_SUFFIX, CT_SHAPE_SUFFIX,
+    CT_ZERO_SUFFIX, CompressedTensorsScheme, CompressedTensorsTensor, DType, ExpertFormat,
+    ExpertTensor, ExtrasValue, FLAG_TENSOR_DATA_ALIGNED64, ModelInfo, Provenance,
+    QUANT_INFO_VERSION, QuantDomain, QuantRecord, SafetensorsModel, SectionType, SectionWriter,
+    TENSOR_INDEX_VERSION, TensorIndexRecord, Writer, bf16_from_f32, bf16_to_f32,
+    build_integrity_from_file, compressed_tensors_module, dequantize_experts_to_bf16,
+    encode_audio_tokenizer_section, encode_aux_data, encode_integrity_aux_section,
+    encode_model_info, encode_native_experts, encode_quant_info_section,
+    encode_tensor_index_section, float32_to_fp16, fp16_to_f32, gq_params,
+    parse_compressed_tensors_scheme, sha256_hex, transcode_compressed_tensors,
 };
 
 const RESOURCE_SECTION_VERSION: u32 = 1;
@@ -469,6 +470,22 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
         eprintln!("pack: imported {} pack-quantized tensors", qrecs.len());
     }
     eprintln!("pack: wrote tensor index with {} records", records.len());
+    let mut extra_aux = Vec::new();
+    let calibration_path = opts.input_dir.join(CALIBRATION_ENTRY_NAME);
+    if calibration_path.is_file() {
+        let payload = fs::read(&calibration_path)?;
+        serde_json::from_slice::<serde_json::Value>(&payload)
+            .map_err(|e| PackError(format!("mcf: invalid {CALIBRATION_ENTRY_NAME}: {e}")))?;
+        eprintln!(
+            "pack: embedded {CALIBRATION_ENTRY_NAME} ({} bytes) in AuxData",
+            payload.len()
+        );
+        extra_aux.push(AuxEntryRecord {
+            name: CALIBRATION_ENTRY_NAME.to_string(),
+            kind: AuxKind::Json,
+            payload,
+        });
+    }
     if opts.include_integrity {
         let verify_handle = fs::File::open(staged.path())?;
         let manifest =
@@ -481,7 +498,10 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
             quant_method: None,
             chat_template_sha256,
         };
-        let aux = encode_integrity_aux_section(&manifest, Some(&provenance), &[])?;
+        let aux = encode_integrity_aux_section(&manifest, Some(&provenance), &extra_aux)?;
+        w.write_section(SectionType::AUX_DATA, AUX_DATA_VERSION, &aux)?;
+    } else if !extra_aux.is_empty() {
+        let aux = encode_aux_data(&extra_aux)?;
         w.write_section(SectionType::AUX_DATA, AUX_DATA_VERSION, &aux)?;
     }
     w.finalise()?;

@@ -667,6 +667,63 @@ pub struct HFConfig {
     /// target's is the only form the loader implements.
     #[serde(default, deserialize_with = "null_or")]
     pub mtp_use_dedicated_embeddings: bool,
+
+    // System One / D1 decision model metadata (`LiquidAI/d1-*`).
+    // Absent on generative checkpoints; runtime uses these only when invoked
+    // through the decision execution path.
+    #[serde(default, deserialize_with = "null_or")]
+    pub d1_attention: String,
+    #[serde(default, deserialize_with = "null_or")]
+    pub d1_codes: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub d1_numbers: bool,
+    #[serde(default, deserialize_with = "null_or")]
+    pub d1_set_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub d1_prompt: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub d1_box_edges: String,
+    #[serde(default, deserialize_with = "null_or")]
+    pub d1_vision_max_pixels: i64,
+}
+
+impl HFConfig {
+    /// Whether this config declares a D1 System One decision model (`D1Model`
+    /// architecture or explicit `d1_*` configuration fields).
+    pub fn is_d1_model(&self) -> bool {
+        self.architectures.iter().any(|a| a == "D1Model")
+            || !self.d1_attention.is_empty()
+            || self.d1_codes > 0
+            || self.d1_set_size > 0
+    }
+
+    /// Configured D1 full-attention mode (`"causal"`, `"state"`, `"prompt"`, or
+    /// `"set"`), defaulting to `"causal"` when omitted.
+    pub fn d1_attention_mode(&self) -> &str {
+        if self.d1_attention.is_empty() {
+            "causal"
+        } else {
+            self.d1_attention.as_str()
+        }
+    }
+
+    /// Option-code scheme (`1` = `00..`, `2` = `A..Z, AA..`), defaulting to `1`.
+    pub fn d1_effective_codes(&self) -> usize {
+        if self.d1_codes > 0 {
+            self.d1_codes as usize
+        } else {
+            1
+        }
+    }
+
+    /// Maximum questions packed after one state under `set` attention.
+    pub fn d1_effective_set_size(&self) -> usize {
+        if self.d1_set_size >= 1 {
+            self.d1_set_size as usize
+        } else {
+            16
+        }
+    }
 }
 
 /// Qwen4's nested `mtp` config object.

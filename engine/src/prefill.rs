@@ -34,11 +34,13 @@ use mantle_ops::attn::{AttnContext, run_attn_heads};
 use mantle_ops::elementwise::add;
 use mantle_ops::fastmath::{gelu_vec, silu_vec};
 use mantle_ops::norm::rms_norm;
+use mantle_ops::softmax::softmax;
 use mantle_ops::streams::stream_write_back;
 use mcf::DType;
 use rayon::prelude::*;
 
 use crate::batch_decode::SequenceState;
+use crate::d1::{DecisionMask, SlotReadout, visible_key_ranges};
 use crate::forward::streams::{MixRows, Sublayer, mix_read_rows};
 use crate::forward::{
     ForwardConfig, ForwardError, Model, STREAMS_REFUSED, Scratch, add_residual,
@@ -2366,9 +2368,657 @@ fn project(
     )
 }
 
+/// Single-pass decision forward (`d1_attention`) returning logits at
+/// `code_slots` and post-`output_norm` hidden states at `pointer_slots` and
+/// `0..state_width`.
+///
+/// Full-attention layers use `mask` (`Causal`, `State`, `Prompt`, or `Set`),
+/// while `short_conv`, `delta_net`, and `sliding_attention` layers remain
+/// causal over the packed sequence. Always starts from and leaves the model in
+/// a clean reset state.
+pub fn forward_slots(
+    model: &mut Model,
+    tokens: &[i32],
+    mask: &DecisionMask<'_>,
+    code_slots: &[usize],
+    pointer_slots: &[usize],
+    state_width: usize,
+) -> Result<SlotReadout, ForwardError> {
+    let n = tokens.len();
+    if n == 0 {
+        return Err(shape_error("forward_slots", "no tokens to run"));
+    }
+    if n > model.max_context() {
+        return Err(ForwardError::ContextExceeded {
+            pos: n - 1,
+            max: model.max_context(),
+        });
+    }
+    if state_width > n {
+        return Err(shape_error(
+            "forward_slots",
+            format!("state_width {state_width} exceeds sequence length {n}"),
+        ));
+    }
+    for &slot in code_slots.iter().chain(pointer_slots.iter()) {
+        if slot >= n {
+            return Err(shape_error(
+                "forward_slots",
+                format!("slot index {slot} out of bounds for sequence length {n}"),
+            ));
+        }
+    }
+    let ranges = visible_key_ranges(mask, n).map_err(|msg| shape_error("forward_slots", msg))?;
+
+    model.reset();
+    let vocab = model.instance.config.vocab_size;
+    if vocab == 0 {
+        return Err(shape_error("forward_slots", "missing vocab size"));
+    }
+    for &tok in tokens {
+        if tok < 0 || (tok as usize) >= vocab {
+            return Err(ForwardError::TokenOutOfRange { token: tok, vocab });
+        }
+    }
+    if matches!(model.instance.head_input, HeadInput::Streams(_)) {
+        return Err(ForwardError::Unsupported {
+            tensor: "forward_slots".to_string(),
+            message: "multi-stream residual models are not supported on forward_slots".to_string(),
+        });
+    }
+    for (idx, layer) in model.instance.layers.iter().enumerate() {
+        if layer.mamba.is_some()
+            || layer.qsa_indexer.is_some()
+            || layer.moe.is_some()
+            || layer.round_activations_bf16
+            || layer.per_layer_input.is_some()
+            || layer.shared_kv_source.is_some()
+        {
+            return Err(ForwardError::Unsupported {
+                tensor: format!("layer {idx}"),
+                message: "layer mechanism is not supported on forward_slots".to_string(),
+            });
+        }
+    }
+
+    preflight_caches(&mut model.instance, 0, n);
+    let chunk_cap = n.min(model.max_batch.max(64));
+    let mut local_batch;
+    let result = {
+        let Model {
+            instance,
+            scratch,
+            batch,
+            config,
+            ..
+        } = model;
+        let batch = match batch.as_mut() {
+            Some(b) if b.max_batch >= chunk_cap => b,
+            _ => {
+                local_batch = BatchScratch::new(instance, chunk_cap).ok_or_else(|| {
+                    shape_error("forward_slots", "cannot allocate a batch scratch")
+                })?;
+                &mut local_batch
+            }
+        };
+        run_slots_layers(
+            instance,
+            scratch,
+            batch,
+            config,
+            tokens,
+            mask,
+            &ranges,
+            code_slots,
+            pointer_slots,
+            state_width,
+        )
+    };
+    model.reset();
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_slots_layers(
+    instance: &mut Instance,
+    scratch: &mut Scratch,
+    batch: &mut BatchScratch,
+    config: &ForwardConfig,
+    tokens: &[i32],
+    mask: &DecisionMask<'_>,
+    ranges: &[[(usize, usize); 2]],
+    code_slots: &[usize],
+    pointer_slots: &[usize],
+    state_width: usize,
+) -> Result<SlotReadout, ForwardError> {
+    let n = tokens.len();
+    let hidden = batch.hidden;
+    let q_dim = batch.q_dim;
+    let kv_stride = batch.kv_stride;
+    let eps = instance.rms_epsilon;
+    let use_gelu = instance.config.hidden_act.contains("gelu");
+    let chunk_cap = batch.max_batch.min(n).max(1);
+
+    let mut x_all = vec![0.0f32; n * hidden];
+    for (r, &tok) in tokens.iter().enumerate() {
+        embed_row(
+            &instance.embeddings,
+            tok as usize,
+            &mut x_all[r * hidden..(r + 1) * hidden],
+        )?;
+    }
+    scale_embeddings(&mut x_all, config, instance.mu_p_scale);
+
+    for index in 0..instance.layers.len() {
+        let is_full_masked = !instance.layers[index].is_recurrent
+            && instance.layers[index].delta_net.is_none()
+            && instance.layers[index].attn_window == 0
+            && !matches!(mask, DecisionMask::Causal);
+
+        if !is_full_masked {
+            let mut start = 0;
+            while start < n {
+                let c = (n - start).min(chunk_cap);
+                batch.x[..c * hidden].copy_from_slice(&x_all[start * hidden..(start + c) * hidden]);
+                let (attn_norm, _) = instance.layers[index]
+                    .single_norms()
+                    .ok_or_else(|| shape_error(&format!("layer {index}"), STREAMS_REFUSED))?;
+                for r in 0..c {
+                    let row = r * hidden;
+                    rms_norm(
+                        &mut batch.norm[row..row + hidden],
+                        &batch.x[row..row + hidden],
+                        &attn_norm.values,
+                        eps,
+                    );
+                }
+                let target = BatchTarget::Prefill {
+                    start_pos: start,
+                    position_offset: 0,
+                    non_causal: false,
+                    isolated: None,
+                };
+                if instance.layers[index].delta_net.is_some() {
+                    deltanet_block(instance, scratch, batch, index, target, c)?;
+                } else if instance.layers[index].is_recurrent {
+                    shortconv_block(instance, scratch, batch, index, target, c)?;
+                } else {
+                    attention_block(instance, scratch, batch, config, index, target, c)?;
+                }
+                finish_layer_post_attn_and_ffn(
+                    instance, scratch, batch, config, index, c, use_gelu,
+                )?;
+                x_all[start * hidden..(start + c) * hidden].copy_from_slice(&batch.x[..c * hidden]);
+                start += c;
+            }
+        } else {
+            // Bidirectional/set full-attention layer:
+            // Pass 1: chunked Q/K/V projection + bias + QK-norm + RoPE across [0..n).
+            let n_head = instance.head_count;
+            let head_dim = instance.head_dim;
+            let head_kv = instance.layers[index].head_kv;
+            let fused_q_gate = instance.layers[index].fused_q_gate;
+            let mut q_all = vec![0.0f32; n * q_dim];
+            let mut k_all = vec![0.0f32; n * kv_stride];
+            let mut v_all = vec![0.0f32; n * kv_stride];
+            let mut gate_all = if fused_q_gate {
+                vec![0.0f32; n * q_dim]
+            } else {
+                Vec::new()
+            };
+            let mut scale = 0.0f32;
+            let mut start = 0;
+            while start < n {
+                let c = (n - start).min(chunk_cap);
+                let (attn_norm, _) = instance.layers[index]
+                    .single_norms()
+                    .ok_or_else(|| shape_error(&format!("layer {index}"), STREAMS_REFUSED))?;
+                for r in 0..c {
+                    let src = (start + r) * hidden;
+                    let dst = r * hidden;
+                    rms_norm(
+                        &mut batch.norm[dst..dst + hidden],
+                        &x_all[src..src + hidden],
+                        &attn_norm.values,
+                        eps,
+                    );
+                }
+                let target = BatchTarget::Prefill {
+                    start_pos: start,
+                    position_offset: 0,
+                    non_causal: true,
+                    isolated: None,
+                };
+                let (_, layer_scale, _) =
+                    prepare_attention_qkv(instance, scratch, batch, index, &target, c)?;
+                scale = layer_scale;
+                q_all[start * q_dim..(start + c) * q_dim].copy_from_slice(&batch.q[..c * q_dim]);
+                k_all[start * kv_stride..(start + c) * kv_stride]
+                    .copy_from_slice(&batch.k[..c * kv_stride]);
+                v_all[start * kv_stride..(start + c) * kv_stride]
+                    .copy_from_slice(&batch.v[..c * kv_stride]);
+                if fused_q_gate {
+                    gate_all[start * q_dim..(start + c) * q_dim]
+                        .copy_from_slice(&batch.attn_gate[..c * q_dim]);
+                }
+                start += c;
+            }
+
+            // Pass 2: masked exact F32 attention across all n query rows in parallel.
+            let mut attn_all = vec![0.0f32; n * q_dim];
+            attend_masked_f32(
+                &q_all,
+                &k_all,
+                &v_all,
+                &mut attn_all,
+                ranges,
+                n_head,
+                head_kv,
+                head_dim,
+                scale,
+                config.attn_logit_softcap,
+            );
+
+            // Pass 3: chunked output gate, o_proj, post-attn norm, residual, FFN.
+            let mut start = 0;
+            while start < n {
+                let c = (n - start).min(chunk_cap);
+                batch.x[..c * hidden].copy_from_slice(&x_all[start * hidden..(start + c) * hidden]);
+                batch.attn[..c * q_dim]
+                    .copy_from_slice(&attn_all[start * q_dim..(start + c) * q_dim]);
+                if fused_q_gate {
+                    batch.attn_gate[..c * q_dim]
+                        .copy_from_slice(&gate_all[start * q_dim..(start + c) * q_dim]);
+                } else if instance.layers[index].attn_gate.is_some() {
+                    let (attn_norm, _) = instance.layers[index]
+                        .single_norms()
+                        .ok_or_else(|| shape_error(&format!("layer {index}"), STREAMS_REFUSED))?;
+                    for r in 0..c {
+                        let row = r * hidden;
+                        rms_norm(
+                            &mut batch.norm[row..row + hidden],
+                            &batch.x[row..row + hidden],
+                            &attn_norm.values,
+                            eps,
+                        );
+                    }
+                }
+                finish_attention_output(instance, scratch, batch, index, c)?;
+                finish_layer_post_attn_and_ffn(
+                    instance, scratch, batch, config, index, c, use_gelu,
+                )?;
+                x_all[start * hidden..(start + c) * hidden].copy_from_slice(&batch.x[..c * hidden]);
+                start += c;
+            }
+        }
+    }
+
+    // Apply final output norm only to the positions needed for readout.
+    let HeadInput::Norm(output_norm) = &instance.head_input else {
+        return Err(shape_error(
+            "forward_slots",
+            "expected single-stream output norm",
+        ));
+    };
+    let norm_row = |pos: usize, dst: &mut [f32]| {
+        rms_norm(
+            dst,
+            &x_all[pos * hidden..(pos + 1) * hidden],
+            &output_norm.values,
+            eps,
+        );
+    };
+
+    let vocab = instance.config.vocab_size;
+    let mut code_logits = Vec::with_capacity(code_slots.len());
+    if !code_slots.is_empty() {
+        let mut normed_codes = vec![0.0f32; code_slots.len() * hidden];
+        for (i, &pos) in code_slots.iter().enumerate() {
+            norm_row(pos, &mut normed_codes[i * hidden..(i + 1) * hidden]);
+        }
+        if code_slots.len() > 1 && batch_head_rows(&instance.output, code_slots.len()) {
+            let mut block = vec![0.0f32; code_slots.len() * vocab];
+            project_rows(
+                &mut block,
+                &instance.output,
+                &normed_codes,
+                code_slots.len(),
+                &mut scratch.quant_q16,
+                &mut scratch.quant_scales,
+            )?;
+            for row in block.chunks_exact(vocab) {
+                let mut row = row.to_vec();
+                finish_logits(config, &mut row);
+                code_logits.push(row);
+            }
+        } else {
+            for row in normed_codes.chunks_exact(hidden) {
+                matvec(
+                    &mut scratch.logits[..vocab],
+                    &instance.output,
+                    row,
+                    &mut scratch.quant_q16,
+                    &mut scratch.quant_scales,
+                )?;
+                finish_logits(config, &mut scratch.logits[..vocab]);
+                code_logits.push(scratch.logits[..vocab].to_vec());
+            }
+        }
+    }
+
+    let mut pointer_hidden = vec![0.0f32; pointer_slots.len() * hidden];
+    for (i, &pos) in pointer_slots.iter().enumerate() {
+        norm_row(pos, &mut pointer_hidden[i * hidden..(i + 1) * hidden]);
+    }
+
+    let mut state_hidden = vec![0.0f32; state_width * hidden];
+    for pos in 0..state_width {
+        norm_row(pos, &mut state_hidden[pos * hidden..(pos + 1) * hidden]);
+    }
+
+    Ok(SlotReadout {
+        code_logits,
+        pointer_hidden,
+        state_hidden,
+        hidden_size: hidden,
+    })
+}
+
+fn finish_layer_post_attn_and_ffn(
+    instance: &Instance,
+    scratch: &mut Scratch,
+    batch: &mut BatchScratch,
+    config: &ForwardConfig,
+    index: usize,
+    n: usize,
+    use_gelu: bool,
+) -> Result<(), ForwardError> {
+    let hidden = batch.hidden;
+    let eps = instance.rms_epsilon;
+    add_block_residual(
+        batch,
+        instance.layers[index].post_attn_norm.as_ref(),
+        n,
+        eps,
+        residual_scale(config),
+    );
+    let (_, ffn_norm) = instance.layers[index]
+        .single_norms()
+        .ok_or_else(|| shape_error(&format!("layer {index}"), STREAMS_REFUSED))?;
+    for r in 0..n {
+        let row = r * hidden;
+        rms_norm(
+            &mut batch.norm[row..row + hidden],
+            &batch.x[row..row + hidden],
+            &ffn_norm.values,
+            eps,
+        );
+    }
+    ffn_block(instance, scratch, batch, index, n, use_gelu)?;
+    add_block_residual(
+        batch,
+        instance.layers[index].post_ffn_norm.as_ref(),
+        n,
+        eps,
+        residual_scale(config),
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attend_masked_f32(
+    q_all: &[f32],
+    k_all: &[f32],
+    v_all: &[f32],
+    attn_all: &mut [f32],
+    ranges: &[[(usize, usize); 2]],
+    n_head: usize,
+    head_kv: usize,
+    head_dim: usize,
+    scale: f32,
+    softcap: f32,
+) {
+    let q_dim = n_head * head_dim;
+    let kv_stride = head_kv * head_dim;
+    let group = (n_head / head_kv).max(1);
+    let seq_len = ranges.len();
+    attn_all
+        .par_chunks_exact_mut(q_dim)
+        .enumerate()
+        .for_each_init(
+            || vec![0.0f32; seq_len],
+            |scores, (q_idx, out_row)| {
+                let q_row = &q_all[q_idx * q_dim..(q_idx + 1) * q_dim];
+                let [r0, r1] = ranges[q_idx];
+                let len0 = r0.1.saturating_sub(r0.0);
+                let len1 = r1.1.saturating_sub(r1.0);
+                let total_k = len0 + len1;
+                if total_k == 0 {
+                    out_row.fill(0.0);
+                    return;
+                }
+                for h in 0..n_head {
+                    let kv_h = h / group;
+                    let q_vec = &q_row[h * head_dim..(h + 1) * head_dim];
+                    let k_head_off = kv_h * head_dim;
+                    let mut s_i = 0usize;
+                    for &(lo, hi) in &[r0, r1] {
+                        for kv in lo..hi {
+                            let k_vec = &k_all[kv * kv_stride + k_head_off..][..head_dim];
+                            let mut dot = 0.0f32;
+                            for d in 0..head_dim {
+                                dot += q_vec[d] * k_vec[d];
+                            }
+                            let mut score = dot * scale;
+                            if softcap > 0.0 {
+                                score = (score / softcap).tanh() * softcap;
+                            }
+                            scores[s_i] = score;
+                            s_i += 1;
+                        }
+                    }
+                    softmax(&mut scores[..total_k]);
+                    let out_head = &mut out_row[h * head_dim..(h + 1) * head_dim];
+                    out_head.fill(0.0);
+                    let mut p_i = 0usize;
+                    for &(lo, hi) in &[r0, r1] {
+                        for kv in lo..hi {
+                            let w = scores[p_i];
+                            p_i += 1;
+                            let v_vec = &v_all[kv * kv_stride + k_head_off..][..head_dim];
+                            for d in 0..head_dim {
+                                out_head[d] += w * v_vec[d];
+                            }
+                        }
+                    }
+                }
+            },
+        );
+}
+
 // ---------------------------------------------------------------------------
 // Attention block
 // ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_attention_qkv(
+    instance: &Instance,
+    scratch: &mut Scratch,
+    batch: &mut BatchScratch,
+    index: usize,
+    target: &BatchTarget<'_, '_>,
+    n: usize,
+) -> Result<(usize, f32, usize), ForwardError> {
+    let n_head = instance.head_count;
+    let head_dim = instance.head_dim;
+    let hidden = batch.hidden;
+    let q_dim = batch.q_dim;
+    let kv_stride = batch.kv_stride;
+    let eps = instance.rms_epsilon;
+    let BatchScratch {
+        norm,
+        q,
+        k,
+        v,
+        attn_gate,
+        ..
+    } = batch;
+    let norm_s = &norm[..n * hidden];
+    let layer = &instance.layers[index];
+    let kv_heads = layer.head_kv;
+    let (wq, wk, wv) = match (&layer.wq, &layer.wk, &layer.wv) {
+        (Some(wq), Some(wk), Some(wv)) => (wq, wk, wv),
+        _ => {
+            return Err(shape_error(
+                &format!("layer {index} attention"),
+                "missing attention projections",
+            ));
+        }
+    };
+    if layer.fused_q_gate {
+        let fused = &mut attn_gate[..2 * n * q_dim];
+        project(scratch, fused, wq, norm_s, n)?;
+        for r in 0..n {
+            let row = r * 2 * q_dim;
+            split_fused_q_gate(
+                &mut fused[row..row + 2 * q_dim],
+                2 * q_dim,
+                &mut q[r * q_dim..(r + 1) * q_dim],
+                head_dim,
+            )?;
+            fused.copy_within(row + q_dim..row + 2 * q_dim, r * q_dim);
+        }
+    } else {
+        project(scratch, &mut q[..n * q_dim], wq, norm_s, n)?;
+    }
+    project(scratch, &mut k[..n * kv_stride], wk, norm_s, n)?;
+    project(scratch, &mut v[..n * kv_stride], wv, norm_s, n)?;
+    for (bias, rows, width) in [
+        (layer.wq_bias.as_ref(), &mut q[..n * q_dim], q_dim),
+        (layer.wk_bias.as_ref(), &mut k[..n * kv_stride], kv_stride),
+        (layer.wv_bias.as_ref(), &mut v[..n * kv_stride], kv_stride),
+    ] {
+        let Some(bias) = bias else { continue };
+        for r in 0..n {
+            add(&mut rows[r * width..(r + 1) * width], &bias.values);
+        }
+    }
+    for r in 0..n {
+        if let Some(weight) = &layer.attn_q_norm {
+            head_norm(
+                &mut q[r * q_dim..(r + 1) * q_dim],
+                weight,
+                head_dim,
+                n_head,
+                eps,
+                &mut scratch.head_tmp,
+            )?;
+        }
+        if let Some(weight) = &layer.attn_k_norm {
+            head_norm(
+                &mut k[r * kv_stride..(r + 1) * kv_stride],
+                weight,
+                head_dim,
+                kv_heads,
+                eps,
+                &mut scratch.head_tmp,
+            )?;
+        }
+    }
+    let apply =
+        !layer.no_rope && (!instance.rope_local_only || layer.attn_type != "full_attention");
+    if apply {
+        let (inv_freq, rope_scale) = layer.rope(instance);
+        if !inv_freq.is_empty() {
+            for r in 0..n {
+                let pos = target.row_pos(r, n);
+                apply_rope_checked(
+                    &mut q[r * q_dim..(r + 1) * q_dim],
+                    n_head,
+                    head_dim,
+                    pos,
+                    inv_freq,
+                    rope_scale,
+                )?;
+                apply_rope_checked(
+                    &mut k[r * kv_stride..(r + 1) * kv_stride],
+                    kv_heads,
+                    head_dim,
+                    pos,
+                    inv_freq,
+                    rope_scale,
+                )?;
+            }
+        }
+    }
+    if let Some(query_scale) = layer.llama4_query_scale {
+        for r in 0..n {
+            let factor = query_scale.at(target.row_pos(r, n));
+            for value in &mut q[r * q_dim..(r + 1) * q_dim] {
+                *value *= factor;
+            }
+        }
+    }
+    let mut scale = layer.attn_scale;
+    if scale == 0.0 {
+        scale = (1.0 / (head_dim as f64).sqrt()) as f32;
+    }
+    Ok((layer.attn_window, scale, layer.attn_cache.cache_len()))
+}
+
+fn finish_attention_output(
+    instance: &Instance,
+    scratch: &mut Scratch,
+    batch: &mut BatchScratch,
+    index: usize,
+    n: usize,
+) -> Result<(), ForwardError> {
+    let n_head = instance.head_count;
+    let head_dim = instance.head_dim;
+    let hidden = batch.hidden;
+    let q_dim = batch.q_dim;
+    let BatchScratch {
+        norm,
+        proj,
+        attn,
+        attn_gate,
+        ..
+    } = batch;
+    let norm_s = &norm[..n * hidden];
+    let layer = &instance.layers[index];
+    let gate_rows = if layer.fused_q_gate {
+        q_dim
+    } else if let Some(gate_weight) = &layer.attn_gate {
+        let gate_rows = gate_weight.rows();
+        project(
+            scratch,
+            &mut attn_gate[..n * gate_rows],
+            gate_weight,
+            norm_s,
+            n,
+        )?;
+        gate_rows
+    } else {
+        0
+    };
+    if gate_rows > 0 {
+        for r in 0..n {
+            apply_attn_output_gate(
+                &attn_gate[r * gate_rows..(r + 1) * gate_rows],
+                &mut scratch.gate_sig,
+                &mut attn[r * q_dim..(r + 1) * q_dim],
+                n_head,
+                head_dim,
+            );
+        }
+    }
+    let wo = layer
+        .wo
+        .as_ref()
+        .ok_or_else(|| shape_error(&format!("layer {index} o_proj"), "missing weight"))?;
+    project(scratch, &mut proj[..n * hidden], wo, &attn[..n * q_dim], n)?;
+    Ok(())
+}
 
 #[allow(clippy::too_many_arguments)]
 fn attention_block(
@@ -2387,133 +3037,17 @@ fn attention_block(
     let kv_stride = batch.kv_stride;
     let eps = instance.rms_epsilon;
 
+    let (window, scale, cache_len) =
+        prepare_attention_qkv(instance, scratch, batch, index, &target, n)?;
     let BatchScratch {
         norm,
-        proj,
         q,
         k,
         v,
         attn,
-        attn_gate,
         ..
     } = batch;
     let norm_s = &norm[..n * hidden];
-
-    let (window, scale, cache_len) = {
-        let layer = &instance.layers[index];
-        let kv_heads = layer.head_kv;
-        let (wq, wk, wv) = match (&layer.wq, &layer.wk, &layer.wv) {
-            (Some(wq), Some(wk), Some(wv)) => (wq, wk, wv),
-            _ => {
-                return Err(shape_error(
-                    &format!("layer {index} attention"),
-                    "missing attention projections",
-                ));
-            }
-        };
-        if layer.fused_q_gate {
-            // Each row holds `[q_h, gate_h]` per head. The query halves go to
-            // `q` and the gate halves are packed to `q_dim` per row at the
-            // front of `attn_gate`; a row's packed gate never reaches a later
-            // row's unread fused values.
-            let fused = &mut attn_gate[..2 * n * q_dim];
-            project(scratch, fused, wq, norm_s, n)?;
-            for r in 0..n {
-                let row = r * 2 * q_dim;
-                split_fused_q_gate(
-                    &mut fused[row..row + 2 * q_dim],
-                    2 * q_dim,
-                    &mut q[r * q_dim..(r + 1) * q_dim],
-                    head_dim,
-                )?;
-                fused.copy_within(row + q_dim..row + 2 * q_dim, r * q_dim);
-            }
-        } else {
-            project(scratch, &mut q[..n * q_dim], wq, norm_s, n)?;
-        }
-        project(scratch, &mut k[..n * kv_stride], wk, norm_s, n)?;
-        project(scratch, &mut v[..n * kv_stride], wv, norm_s, n)?;
-        // Bias is added to the projection, before q/k norm and the rotation,
-        // which is where the per-token path adds it. Lengths are validated when
-        // the model is built.
-        for (bias, rows, width) in [
-            (layer.wq_bias.as_ref(), &mut q[..n * q_dim], q_dim),
-            (layer.wk_bias.as_ref(), &mut k[..n * kv_stride], kv_stride),
-            (layer.wv_bias.as_ref(), &mut v[..n * kv_stride], kv_stride),
-        ] {
-            let Some(bias) = bias else { continue };
-            for r in 0..n {
-                add(&mut rows[r * width..(r + 1) * width], &bias.values);
-            }
-        }
-
-        for r in 0..n {
-            if let Some(weight) = &layer.attn_q_norm {
-                head_norm(
-                    &mut q[r * q_dim..(r + 1) * q_dim],
-                    weight,
-                    head_dim,
-                    n_head,
-                    eps,
-                    &mut scratch.head_tmp,
-                )?;
-            }
-            if let Some(weight) = &layer.attn_k_norm {
-                head_norm(
-                    &mut k[r * kv_stride..(r + 1) * kv_stride],
-                    weight,
-                    head_dim,
-                    kv_heads,
-                    eps,
-                    &mut scratch.head_tmp,
-                )?;
-            }
-        }
-
-        let apply =
-            !layer.no_rope && (!instance.rope_local_only || layer.attn_type != "full_attention");
-        if apply {
-            let (inv_freq, rope_scale) = layer.rope(instance);
-            if !inv_freq.is_empty() {
-                for r in 0..n {
-                    let pos = target.row_pos(r, n);
-                    apply_rope_checked(
-                        &mut q[r * q_dim..(r + 1) * q_dim],
-                        n_head,
-                        head_dim,
-                        pos,
-                        inv_freq,
-                        rope_scale,
-                    )?;
-                    apply_rope_checked(
-                        &mut k[r * kv_stride..(r + 1) * kv_stride],
-                        kv_heads,
-                        head_dim,
-                        pos,
-                        inv_freq,
-                        rope_scale,
-                    )?;
-                }
-            }
-        }
-
-        // llama 4's long-context query scale, applied after RoPE at each
-        // row's own position like the reference. Identity below original_max.
-        if let Some(query_scale) = layer.llama4_query_scale {
-            for r in 0..n {
-                let factor = query_scale.at(target.row_pos(r, n));
-                for value in &mut q[r * q_dim..(r + 1) * q_dim] {
-                    *value *= factor;
-                }
-            }
-        }
-
-        let mut scale = layer.attn_scale;
-        if scale == 0.0 {
-            scale = (1.0 / (head_dim as f64).sqrt()) as f32;
-        }
-        (layer.attn_window, scale, layer.attn_cache.cache_len())
-    };
     let softcap = config.attn_logit_softcap;
 
     let head_kv = instance.layers[index].head_kv;
@@ -2761,40 +3295,7 @@ fn attention_block(
         }
     }
 
-    let layer = &instance.layers[index];
-    let gate_rows = if layer.fused_q_gate {
-        q_dim
-    } else if let Some(gate_weight) = &layer.attn_gate {
-        let gate_rows = gate_weight.rows();
-        project(
-            scratch,
-            &mut attn_gate[..n * gate_rows],
-            gate_weight,
-            norm_s,
-            n,
-        )?;
-        gate_rows
-    } else {
-        0
-    };
-    if gate_rows > 0 {
-        for r in 0..n {
-            apply_attn_output_gate(
-                &attn_gate[r * gate_rows..(r + 1) * gate_rows],
-                &mut scratch.gate_sig,
-                &mut attn[r * q_dim..(r + 1) * q_dim],
-                n_head,
-                head_dim,
-            );
-        }
-    }
-
-    let wo = layer
-        .wo
-        .as_ref()
-        .ok_or_else(|| shape_error(&format!("layer {index} o_proj"), "missing weight"))?;
-    project(scratch, &mut proj[..n * hidden], wo, &attn[..n * q_dim], n)?;
-    Ok(())
+    finish_attention_output(instance, scratch, batch, index, n)
 }
 
 fn store_cache_row(cache: &mut AttnCache, pos: usize, k_row: &[f32], v_row: &[f32]) {

@@ -915,6 +915,81 @@ pub fn excise_kv_q8(
     )
 }
 
+/// Exact FP32 attention over up to two contiguous key ranges `[r0_lo, r0_hi)`
+/// and `[r1_lo, r1_hi)` per query row (stored in `ranges` as `4 * n` `i32`
+/// values), used by single-pass D1 `set`/`state`/`prompt` full-attention layers.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_ranges_f32(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    k: &DeviceBuffer,
+    v: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    ranges: &DeviceBuffer,
+    n: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    scale: f32,
+    softcap: f32,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaAttentionRangesF32";
+    if head_dim == 0 || head_dim > 512 || n_head == 0 || kv_heads == 0 || n == 0 {
+        return Err(CudaError::invalid(
+            OP,
+            format!(
+                "invalid dims: n={n}, n_head={n_head}, kv_heads={kv_heads}, head_dim={head_dim}"
+            ),
+        ));
+    }
+    let q_elems = n
+        .checked_mul(n_head)
+        .and_then(|v| v.checked_mul(head_dim))
+        .ok_or_else(|| CudaError::invalid(OP, "q element count overflows"))?;
+    let kv_elems = n
+        .checked_mul(kv_heads)
+        .and_then(|v| v.checked_mul(head_dim))
+        .ok_or_else(|| CudaError::invalid(OP, "kv element count overflows"))?;
+    let range_elems = n
+        .checked_mul(4)
+        .ok_or_else(|| CudaError::invalid(OP, "range element count overflows"))?;
+    require_f32(OP, q, q_elems, "q")?;
+    require_f32(OP, k, kv_elems, "k")?;
+    require_f32(OP, v, kv_elems, "v")?;
+    require_f32(OP, out, q_elems, "out")?;
+    ranges.require_len(range_elems, OP)?;
+    let n_c = dim(OP, "n", n)?;
+    let n_head_c = dim(OP, "n_head", n_head)?;
+    let kv_heads_c = dim(OP, "kv_heads", kv_heads)?;
+    let head_dim_c = dim(OP, "head_dim", head_dim)?;
+    let q_ptr = q.f32_ptr(OP)?;
+    let k_ptr = k.f32_ptr(OP)?;
+    let v_ptr = v.f32_ptr(OP)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    let ranges_ptr = ranges.i32_ptr(OP)?;
+    // SAFETY: all buffers were bounds- and dtype-checked above; `ranges` entries
+    // are validated against `0..=n` by the caller (`pack_visible_ranges_i32`).
+    check(
+        unsafe {
+            ffi::mantleCudaAttentionRangesF32(
+                q_ptr,
+                k_ptr,
+                v_ptr,
+                out_ptr,
+                ranges_ptr,
+                n_c,
+                n_head_c,
+                kv_heads_c,
+                head_dim_c,
+                scale,
+                softcap,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Whether the device runs [`attention_prefill_f16`] for this head layout.
 pub fn attention_prefill_f16_supported(
     _cuda: &Cuda,

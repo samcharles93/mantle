@@ -143,6 +143,24 @@ impl Model for DeviceModel {
         DeviceModel::excise_kv(self, cut_start, cut_end).is_ok()
     }
 
+    fn forward_slots(
+        &mut self,
+        ids: &[i32],
+        mask: &mantle_engine::d1::DecisionMask<'_>,
+        code_slots: &[usize],
+        pointer_slots: &[usize],
+        state_width: usize,
+    ) -> Result<mantle_engine::d1::SlotReadout, String> {
+        self.take_reset_error()?;
+        let tokens = ids
+            .iter()
+            .copied()
+            .map(token_id)
+            .collect::<Result<Vec<u32>, String>>()?;
+        DeviceModel::forward_slots(self, &tokens, mask, code_slots, pointer_slots, state_width)
+            .map_err(|e| e.to_string())
+    }
+
     fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
         self.take_reset_error()?;
         let tokens = ids

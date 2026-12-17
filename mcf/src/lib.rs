@@ -66,7 +66,8 @@ pub use audio_tokenizer::{
 };
 pub use aux_data::{
     AUX_DATA_HEADER_SIZE, AUX_DATA_VERSION, AUX_ENTRY_HEADER_SIZE, AuxData, AuxEntry,
-    AuxEntryRecord, AuxKind, MAX_AUX_ENTRIES, MAX_AUX_NAME_LEN, encode_aux_data,
+    AuxEntryRecord, AuxKind, CALIBRATION_ENTRY_NAME, MAX_AUX_ENTRIES, MAX_AUX_NAME_LEN,
+    encode_aux_data,
 };
 pub use compressed_tensors::{
     CT_GIDX_SUFFIX, CT_PACKED_SUFFIX, CT_SCALE_SUFFIX, CT_SHAPE_SUFFIX, CT_ZERO_SUFFIX,
@@ -93,7 +94,8 @@ pub use integrity::{
     IntegrityStatus, PROVENANCE_ENTRY_NAME, Provenance, SIGNATURE_ENTRY_NAME, SectionDigest,
     TENSOR_CHUNK_SIZE, VerifyMode, VerifyReport, build_integrity_from_file,
     build_integrity_from_slice, encode_integrity_aux_section, extract_chat_template_sha256,
-    file_sha256, read_integrity_metadata, sha256_hex, verify_container,
+    extract_preserved_aux_entries, file_sha256, read_aux_entry_bytes, read_integrity_metadata,
+    sha256_hex, verify_container,
 };
 pub use modelinfo::{
     Arch, ExtrasValue, KV_FLOAT32, KV_STRING, KV_UINT32, MODEL_INFO_VERSION_V1, ModelInfo,

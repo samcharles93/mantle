@@ -20,6 +20,8 @@ pub const AUX_ENTRY_HEADER_SIZE: usize = 16;
 pub const MAX_AUX_NAME_LEN: usize = 256;
 /// Maximum number of entries in one `AuxData` section.
 pub const MAX_AUX_ENTRIES: u32 = 1_024;
+/// `AuxData` entry name for optional model calibration metadata (`calibration.json`).
+pub const CALIBRATION_ENTRY_NAME: &str = "calibration.json";
 
 /// Payload kind tag for one [`AuxData`] entry.
 ///

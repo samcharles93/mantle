@@ -15,13 +15,14 @@ use mcf::{
     AUX_DATA_VERSION, DType, FLAG_TENSOR_DATA_ALIGNED64, File, HessianFactor, Provenance,
     QUANT_BLOCK_SIZE, QUANT_INFO_VERSION, QUANT_SUPER_SIZE, QuantDomain, QuantRecord, Section,
     SectionType, TENSOR_INDEX_VERSION, TensorIndex, TensorIndexRecord, Writer,
-    build_integrity_from_file, encode_gq_tensor, encode_integrity_aux_section, encode_k_tensor,
-    encode_nq_tensor_calibrated, encode_nq_tensor_weighted, encode_q_tensor,
+    build_integrity_from_file, encode_aux_data, encode_gq_tensor, encode_integrity_aux_section,
+    encode_k_tensor, encode_nq_tensor_calibrated, encode_nq_tensor_weighted, encode_q_tensor,
     encode_quant_info_section, encode_tc_tensor_calibrated, encode_tc_tensor_weighted,
     encode_tensor_index_section, encode_tq_tensor_calibrated, encode_tq_tensor_weighted,
-    encode_uq_tensor, expected_tensor_size, extract_chat_template_sha256, gq_dtype, gq_name,
-    nq_dtype, nq_name, read_integrity_metadata, tc_dtype, tc_name, tq_dtype, tq_name,
-    uq_dtype_for_bits, validate_tensor_range, validate_tensor_store,
+    encode_uq_tensor, expected_tensor_size, extract_chat_template_sha256,
+    extract_preserved_aux_entries, gq_dtype, gq_name, nq_dtype, nq_name, read_integrity_metadata,
+    tc_dtype, tc_name, tq_dtype, tq_name, uq_dtype_for_bits, validate_tensor_range,
+    validate_tensor_store,
 };
 
 /// On-disk version of the rebuilt TensorData section.
@@ -1567,6 +1568,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
     let quant_payload = encode_quant_info_section(&quant_records)?;
     writer.write_section(SectionType::QUANT_INFO, QUANT_INFO_VERSION, &quant_payload)?;
 
+    let preserved_aux = extract_preserved_aux_entries(&file)?;
     if opts.include_integrity {
         let verify_handle = std::fs::File::open(staged.path())?;
         let manifest = build_integrity_from_file(
@@ -1587,7 +1589,10 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
             quant_method: Some(opts.provenance_method.clone()),
             chat_template_sha256,
         };
-        let aux = encode_integrity_aux_section(&manifest, Some(&provenance), &[])?;
+        let aux = encode_integrity_aux_section(&manifest, Some(&provenance), &preserved_aux)?;
+        writer.write_section(SectionType::AUX_DATA, AUX_DATA_VERSION, &aux)?;
+    } else if !preserved_aux.is_empty() {
+        let aux = encode_aux_data(&preserved_aux)?;
         writer.write_section(SectionType::AUX_DATA, AUX_DATA_VERSION, &aux)?;
     }
 

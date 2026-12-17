@@ -167,6 +167,7 @@ pub(crate) fn router(state: ServeState) -> Router {
         )
         .route("/v1/chat/completions", post(chat::create_chat_completion))
         .route("/v1/decisions", post(decide::create_decision))
+        .route("/v1/systemone", post(decide::create_system_one))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
 }
@@ -1463,6 +1464,139 @@ mod tests {
                 .await;
                 assert_eq!(st, 400);
             }
+
+            server.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn system_one_route_validates_rejects_non_d1_and_routes_slots() {
+        run_async(async {
+            let loader = Arc::new(MockLoader::new());
+            let server = TestServer::start("systemone", Arc::clone(&loader), 4).await;
+
+            // 1. Validation errors return 400 with specific error codes before touching a slot.
+            for (payload, expected_code) in [
+                (
+                    json!({"state": null, "questions": {"q": {"type": "noul", "instructions": "yes?"}}}),
+                    "invalid_state",
+                ),
+                (
+                    json!({"state": "hello", "questions": {}}),
+                    "invalid_questions",
+                ),
+                (
+                    json!({"state": "hello", "questions": {"q": {"type": "noul", "instructions": "yes?"}}, "score_readout": "bogus"}),
+                    "invalid_score_readout",
+                ),
+                (
+                    json!({"state": "hello", "questions": {"q": {"type": "noul", "instructions": "yes?"}}, "abstain_below": 0.0}),
+                    "invalid_abstain_below",
+                ),
+                (
+                    json!({"state": "hello", "questions": {"q": {"type": "noul", "instructions": "yes?"}}, "set_size": 0}),
+                    "invalid_set_size",
+                ),
+                (
+                    json!({"state": "hello", "questions": {"b": {"type": "box", "instructions": "find cat"}}}),
+                    "invalid_question",
+                ),
+            ] {
+                let (st, _, err) = req_json(
+                    server.addr,
+                    "POST",
+                    "/v1/systemone".to_string(),
+                    Some(payload),
+                )
+                .await;
+                assert_eq!(st, 400, "expected 400 for {expected_code}, got {err}");
+                assert_eq!(err["error"]["code"], expected_code);
+            }
+            assert!(loader.recorded_system_one.lock().unwrap().is_empty());
+
+            // 2. Non-D1 model rejects /v1/systemone with 400 decision_model_required.
+            let valid_body = json!({
+                "state": {"invoice": "INV-101", "amount": "$42.50"},
+                "questions": {
+                    "charged_twice": {"type": "noul", "instructions": "Was the customer double charged?"},
+                    "route": {"type": "choice", "instructions": "Which team?", "criteria": {"billing": "Payment or refund", "support": null}},
+                    "amount": {"type": "number", "instructions": "Invoice amount", "unit": "USD"}
+                },
+                "score_readout": "mean",
+                "abstain_below": 0.6,
+                "set_size": 8
+            });
+            let (st, _, err) = req_json(
+                server.addr,
+                "POST",
+                "/v1/systemone".to_string(),
+                Some(valid_body.clone()),
+            )
+            .await;
+            assert_eq!(st, 400, "{err}");
+            assert_eq!(err["error"]["code"], "decision_model_required");
+
+            // 3. When a D1 model is active, default routes to decide slot without evicting main.
+            let mut mock_answers = serde_json::Map::new();
+            mock_answers.insert(
+                "charged_twice".to_string(),
+                json!({"type": "noul", "noul": 0.91}),
+            );
+            mock_answers.insert(
+                "route".to_string(),
+                json!({"type": "choice", "choice": "billing", "confidence": 0.94}),
+            );
+            mock_answers.insert(
+                "amount".to_string(),
+                json!({"type": "number", "number": 42.5, "unit": "USD", "found": 0.99}),
+            );
+            loader.profile.lock().unwrap().system_one_answers = Some(mock_answers);
+
+            let (st, _, resp) = req_json(
+                server.addr,
+                "POST",
+                "/v1/systemone".to_string(),
+                Some(valid_body),
+            )
+            .await;
+            assert_eq!(st, 200, "{resp}");
+            assert_eq!(resp["model"], "gemma-3-270m-it.k4");
+            assert_eq!(resp["mantle"]["slot"], "decide");
+            assert_eq!(resp["usage"]["output_tokens"], 0);
+            assert_eq!(resp["usage"]["input_tokens"], 96);
+            assert_eq!(resp["answers"]["route"]["choice"], "billing");
+            assert_eq!(resp["answers"]["amount"]["number"], 42.5);
+
+            // Verify options & parsed questions reached the slot intact.
+            {
+                let recorded = loader.recorded_system_one.lock().unwrap();
+                let job = recorded.last().expect("recorded system_one");
+                assert_eq!(job.questions.len(), 3);
+                assert_eq!(
+                    job.options.score_readout,
+                    mantle_engine::d1::prompt::ScoreReadout::Mean
+                );
+                assert_eq!(job.options.abstain_below, Some(0.6));
+                assert_eq!(job.options.set_size_override, Some(8));
+            }
+
+            // 4. Explicit main model name routes to main slot.
+            let (st, _, resp_main) = req_json(
+                server.addr,
+                "POST",
+                "/v1/systemone".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "state": "Refund requested",
+                    "questions": {
+                        "urgent": {"type": "noul", "instructions": "Is this urgent?"}
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(st, 200, "{resp_main}");
+            assert_eq!(resp_main["model"], "granite-4.2-3b.k4");
+            assert_eq!(resp_main["mantle"]["slot"], "main");
 
             server.shutdown().await;
         });

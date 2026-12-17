@@ -310,6 +310,20 @@ impl Tokenizer {
     pub fn decoder_len(&self) -> usize {
         self.decoder.len()
     }
+
+    /// Returns all added/special token strings sorted longest-first for
+    /// deterministic escaping in decision prompts.
+    pub fn special_tokens(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .added_ids
+            .iter()
+            .filter_map(|&id| self.decoder.get(id as usize).cloned())
+            .filter(|s| s.len() > 1)
+            .collect();
+        out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        out.dedup();
+        out
+    }
 }
 
 impl TokenizerConfig {

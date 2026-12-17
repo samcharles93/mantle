@@ -500,6 +500,7 @@ impl DeviceModel {
                 owned_end,
                 target.reborrow(),
                 false,
+                None,
             )?;
             self.decode_head_all(&mut decode_cache.batch, &mut decode_cache.logits)
         })();
@@ -580,6 +581,7 @@ impl DeviceModel {
                 owned_end,
                 CudaBatchTarget::Prefill { start_pos: start },
                 false,
+                None,
             )?;
             self.decode_head_all(&mut cache.batch, &mut cache.logits)
         })();
@@ -992,6 +994,7 @@ impl DeviceModel {
             owned_end,
             CudaBatchTarget::Prefill { start_pos },
             true,
+            None,
         )?;
         if !last {
             self.pos += n;
@@ -1022,7 +1025,181 @@ impl DeviceModel {
         Ok(self.scratch.host_logits[..self.output_vocab_len()].to_vec())
     }
 
+    /// Single-pass masked decision forward (`d1_attention`) on device,
+    /// returning raw vocabulary logits at `code_slots` and post-`output_norm`
+    /// hidden states at `pointer_slots` and `0..state_width`.
+    ///
+    /// Full-attention layers use `mask` (`Causal`, `State`, `Prompt`, or `Set`),
+    /// while `short_conv`, `delta_net`, and `sliding_attention` layers stay
+    /// causal over the packed sequence. Always resets device state before and
+    /// after execution.
+    pub fn forward_slots(
+        &mut self,
+        tokens: &[u32],
+        mask: &mantle_engine::d1::DecisionMask<'_>,
+        code_slots: &[usize],
+        pointer_slots: &[usize],
+        state_width: usize,
+    ) -> Result<mantle_engine::d1::SlotReadout, DeviceError> {
+        let n = tokens.len();
+        if n == 0 {
+            return Err(shape("forward_slots", "no tokens to run"));
+        }
+        if n > self.dims.max_context {
+            return Err(DeviceError::ContextExceeded {
+                pos: n - 1,
+                max: self.dims.max_context,
+            });
+        }
+        if state_width > n {
+            return Err(shape(
+                "forward_slots",
+                format!("state_width {state_width} exceeds sequence length {n}"),
+            ));
+        }
+        for &slot in code_slots.iter().chain(pointer_slots.iter()) {
+            if slot >= n {
+                return Err(shape(
+                    "forward_slots",
+                    format!("slot index {slot} out of bounds for sequence length {n}"),
+                ));
+            }
+        }
+        let vocab = self.embedding.rows();
+        if let Some(&token) = tokens.iter().find(|&&token| token as usize >= vocab) {
+            return Err(DeviceError::TokenOutOfRange { token, vocab });
+        }
+        if self.looped.is_some()
+            || self.owned_layer_end() != self.layers.len()
+            || !matches!(self.head_input, DeviceHeadInput::Norm(_))
+        {
+            return Err(unsupported(
+                "device forward_slots requires a single-stream non-looped model with owned KV",
+            ));
+        }
+        if let Some(reason) = self.prefill_gate(n.max(2)) {
+            return Err(unsupported(format!(
+                "device forward_slots requires batched prefill support: {reason}"
+            )));
+        }
+
+        let ranges_dev = if matches!(mask, mantle_engine::d1::DecisionMask::Causal) {
+            None
+        } else {
+            let flat = mantle_engine::d1::pack_visible_ranges_i32(mask, n)
+                .map_err(|msg| shape("forward_slots", msg))?;
+            let buf = self.cuda.alloc_typed(crate::DType::I32, flat.len())?;
+            buf.upload_i32_prefix(&self.cuda, &flat)?;
+            Some(buf)
+        };
+
+        self.reset()?;
+        let mut batch = Batch::new(&self.cuda, self, n, false)?;
+        let owned_end = self.owned_layer_end();
+        let run_res = (|| -> Result<mantle_engine::d1::SlotReadout, DeviceError> {
+            self.prefill_owned_layers_target(
+                tokens,
+                None,
+                &mut batch,
+                owned_end,
+                CudaBatchTarget::Prefill { start_pos: 0 },
+                false,
+                ranges_dev.as_ref(),
+            )?;
+
+            let hidden = self.dims.hidden;
+            let eps = self.rms_epsilon;
+            let keep_vocab = self.output_vocab_len();
+            let DeviceModel {
+                blas,
+                cuda,
+                scratch,
+                output,
+                head_input,
+                lm_head_multiplier,
+                final_logit_softcap,
+                int8_decode,
+                ..
+            } = self;
+            let DeviceHeadInput::Norm(output_norm) = head_input else {
+                return Err(unsupported("expected single-stream output norm"));
+            };
+
+            let mut code_logits = Vec::with_capacity(code_slots.len());
+            for &slot in code_slots {
+                batch.last.copy_device_range(
+                    cuda,
+                    &batch.last,
+                    0,
+                    &batch.x,
+                    slot * hidden,
+                    hidden,
+                )?;
+                rmsnorm(cuda, &mut scratch.norm, &batch.last, output_norm, eps)?;
+                matvec_selected_ready(
+                    cuda,
+                    blas,
+                    *int8_decode,
+                    output,
+                    &mut scratch.logits,
+                    &scratch.norm,
+                    &mut scratch.bf16_act,
+                    &mut scratch.x_quant,
+                    &mut scratch.x_scale,
+                    None,
+                )?;
+                let scale = branch_scale(*lm_head_multiplier);
+                if scale != 1.0 {
+                    scale_f32_in_place(cuda, &mut scratch.logits, scale)?;
+                }
+                if *final_logit_softcap > 0.0 {
+                    logit_softcap(cuda, &mut scratch.logits, *final_logit_softcap)?;
+                }
+                scratch.logits.download(cuda, &mut scratch.host_logits)?;
+                code_logits.push(scratch.host_logits[..keep_vocab].to_vec());
+            }
+
+            let mut pointer_hidden = Vec::new();
+            let mut state_hidden = Vec::new();
+            if !pointer_slots.is_empty() || state_width > 0 {
+                rmsnorm_rows(
+                    cuda,
+                    &mut batch.normed,
+                    &batch.x,
+                    output_norm,
+                    eps,
+                    hidden,
+                    n,
+                )?;
+                let mut all_normed = vec![0.0f32; n * hidden];
+                batch.normed.download(cuda, &mut all_normed)?;
+                if !pointer_slots.is_empty() {
+                    pointer_hidden.reserve(pointer_slots.len() * hidden);
+                    for &slot in pointer_slots {
+                        pointer_hidden
+                            .extend_from_slice(&all_normed[slot * hidden..(slot + 1) * hidden]);
+                    }
+                }
+                if state_width > 0 {
+                    state_hidden.extend_from_slice(&all_normed[..state_width * hidden]);
+                }
+            }
+
+            Ok(mantle_engine::d1::SlotReadout {
+                code_logits,
+                pointer_hidden,
+                state_hidden,
+                hidden_size: hidden,
+            })
+        })();
+        let reset_res = self.reset();
+        let readout = run_res?;
+        reset_res?;
+        Ok(readout)
+    }
+
     /// Embeddings, per-layer inputs and layers `..owned_end` over the batch.
+    #[allow(clippy::too_many_arguments)]
     fn prefill_owned_layers_target(
         &mut self,
         tokens: &[u32],
@@ -1031,6 +1208,7 @@ impl DeviceModel {
         owned_end: usize,
         mut target: CudaBatchTarget<'_, '_>,
         stream_experts: bool,
+        ranges: Option<&DeviceBuffer>,
     ) -> Result<(), DeviceError> {
         let n = tokens.len();
         let DeviceModel {
@@ -1296,6 +1474,7 @@ impl DeviceModel {
                             softcap: *attn_logit_softcap,
                             n_head: attention.head_count,
                             untiled: *untiled_prefill_attention,
+                            ranges,
                         },
                     )?;
                 }
@@ -3380,13 +3559,14 @@ fn run_delta_net_batch(
     }
 }
 
-struct AttentionArgs {
+struct AttentionArgs<'a> {
     layer: usize,
     start_pos: usize,
     eps: f32,
     softcap: f32,
     n_head: usize,
     untiled: bool,
+    ranges: Option<&'a DeviceBuffer>,
 }
 
 /// Which attention launch a layer takes, in the reference's order of
@@ -3557,7 +3737,7 @@ fn run_attention_batch(
     attention: &DeviceAttention,
     cache: &mut DeviceKv,
     target: CudaBatchTarget<'_, '_>,
-    args: AttentionArgs,
+    args: AttentionArgs<'_>,
 ) -> Result<(), DeviceError> {
     let cuda = gemm.cuda;
     let n = batch.n;
@@ -3568,6 +3748,7 @@ fn run_attention_batch(
         softcap,
         n_head,
         untiled,
+        ranges,
     } = args;
     let q_dim = n_head * attention.head_dim;
     let kv_stride = attention.kv_stride;
@@ -3920,6 +4101,30 @@ fn run_attention_batch(
                 },
             )?;
         }
+    } else if let Some(ranges_buf) = ranges
+        && attention.window == 0
+    {
+        let _attn_range = span!(
+            cuda,
+            Op::Attention,
+            cost::attention(attention, cache, n_head, n, start_pos, Compute::Fp32),
+            "L{layer} attn decision_ranges [{n}x{n_head}h d{}]",
+            attention.head_dim
+        );
+        crate::attention_ranges_f32(
+            cuda,
+            q_normed,
+            k_normed,
+            v,
+            attn,
+            ranges_buf,
+            n,
+            attention.head_dim,
+            n_head,
+            attention.kv_heads,
+            attention.scale,
+            softcap,
+        )?;
     } else {
         let path = choose_attention_path(cuda, attention, cache, start_pos, n, n_head, untiled)?;
         let path_name = match path {

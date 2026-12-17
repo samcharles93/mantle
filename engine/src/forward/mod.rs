@@ -1743,6 +1743,18 @@ impl crate::generate::Model for Model {
     fn excise_kv(&mut self, cut_start: usize, cut_end: usize) -> bool {
         Model::excise_kv(self, cut_start, cut_end).is_ok()
     }
+
+    fn forward_slots(
+        &mut self,
+        ids: &[i32],
+        mask: &crate::d1::DecisionMask<'_>,
+        code_slots: &[usize],
+        pointer_slots: &[usize],
+        state_width: usize,
+    ) -> Result<crate::d1::SlotReadout, String> {
+        crate::prefill::forward_slots(self, ids, mask, code_slots, pointer_slots, state_width)
+            .map_err(|err| err.to_string())
+    }
 }
 
 /// The hidden-tap closure as a [`TraceSink`], so the token loop takes one sink

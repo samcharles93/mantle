@@ -10,7 +10,7 @@ use serde_json::json;
 
 use super::ServeState;
 use super::error::ApiError;
-use super::slots::{DecideItem, DecideJob};
+use super::slots::{DecideItem, DecideJob, SystemOneJob};
 use super::wire::{extract_text_from_content, normalize_optional_model};
 
 const SYSTEM_FRAMING: &str = "You are a precise classification and scoring assistant. Reply with only the single requested label.";
@@ -111,11 +111,17 @@ pub(crate) async fn create_decision(
         .iter()
         .map(build_decide_item)
         .collect::<Result<Vec<_>, _>>()?;
+    let d1_questions: Vec<(String, mantle_engine::d1::prompt::D1Question)> = req
+        .questions
+        .iter()
+        .map(to_d1_question)
+        .collect::<Result<Vec<_>, _>>()?;
 
     let job = DecideJob {
         model: normalize_optional_model(req.model),
         evidence,
         items,
+        d1_questions,
     };
 
     let outcome = state.slots.decide(job).await?;
@@ -156,6 +162,164 @@ pub(crate) async fn create_decision(
     let value = serde_json::to_value(payload)
         .map_err(|err| ApiError::internal(format!("serialize decision response: {err}")))?;
     Ok(Json(value))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct SystemOneRequest {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    state: serde_json::Value,
+    #[serde(default)]
+    questions: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    score_readout: Option<String>,
+    #[serde(default)]
+    abstain_below: Option<f64>,
+    #[serde(default)]
+    set_size: Option<usize>,
+}
+
+/// `POST /v1/systemone` handler for native Decision Models (`LiquidAI/d1-*`).
+pub(crate) async fn create_system_one(
+    State(state): State<ServeState>,
+    Json(req): Json<SystemOneRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if req.state.is_null() {
+        return Err(ApiError::invalid_request(
+            "invalid_state",
+            "systemone request requires non-null `state`",
+        ));
+    }
+    if req.questions.is_empty() {
+        return Err(ApiError::invalid_request(
+            "invalid_questions",
+            "systemone request requires at least one named question",
+        ));
+    }
+    let score_readout = match req.score_readout.as_deref() {
+        Some(raw) => mantle_engine::d1::prompt::ScoreReadout::parse(raw)
+            .map_err(|msg| ApiError::invalid_request("invalid_score_readout", msg))?,
+        None => mantle_engine::d1::prompt::ScoreReadout::Median,
+    };
+    if let Some(ab) = req.abstain_below
+        && (!ab.is_finite() || ab <= 0.0 || ab > 1.0)
+    {
+        return Err(ApiError::invalid_request(
+            "invalid_abstain_below",
+            format!("abstain_below {ab} must be in (0, 1]"),
+        ));
+    }
+    if let Some(sz) = req.set_size
+        && sz == 0
+    {
+        return Err(ApiError::invalid_request(
+            "invalid_set_size",
+            "set_size must be at least 1",
+        ));
+    }
+
+    let mut questions = Vec::with_capacity(req.questions.len());
+    for (name, raw_q) in &req.questions {
+        if name.trim().is_empty() {
+            return Err(ApiError::invalid_request(
+                "invalid_question",
+                "question name must not be empty",
+            ));
+        }
+        let parsed = mantle_engine::d1::prompt::parse_question(raw_q).map_err(|msg| {
+            ApiError::invalid_request("invalid_question", format!("question `{name}`: {msg}"))
+        })?;
+        questions.push((name.clone(), parsed));
+    }
+
+    let job = SystemOneJob {
+        model: normalize_optional_model(req.model),
+        state: req.state,
+        questions,
+        options: mantle_engine::d1::prompt::SystemOneOptions {
+            score_readout,
+            abstain_below: req.abstain_below,
+            set_size_override: req.set_size,
+        },
+    };
+
+    let outcome = state.slots.system_one(job).await?;
+    Ok(Json(json!({
+        "model": outcome.model,
+        "answers": outcome.response.answers,
+        "usage": {
+            "input_tokens": outcome.response.input_tokens,
+            "output_tokens": 0,
+        },
+        "mantle": {
+            "backend": outcome.backend,
+            "latency_ms": outcome.latency_ms,
+            "slot": outcome.slot,
+        },
+    })))
+}
+
+fn to_d1_question(
+    question: &DecideQuestion,
+) -> Result<(String, mantle_engine::d1::prompt::D1Question), ApiError> {
+    use mantle_engine::d1::prompt::D1Question;
+    let q = match question.kind.as_str() {
+        "predicate" => D1Question::Noul {
+            instructions: question.instructions.clone(),
+            true_desc: None,
+            false_desc: None,
+        },
+        "choice" => {
+            let mut seen_display = HashSet::with_capacity(question.choices.len());
+            let all_distinct = question
+                .choices
+                .iter()
+                .all(|c| seen_display.insert(display_choice_value(&c.value)));
+            let criteria = question
+                .choices
+                .iter()
+                .map(|c| {
+                    let key = if all_distinct {
+                        display_choice_value(&c.value)
+                    } else {
+                        c.value.to_string()
+                    };
+                    let desc = (!c.description.trim().is_empty()).then(|| c.description.clone());
+                    (key, desc)
+                })
+                .collect();
+            D1Question::Choice {
+                instructions: question.instructions.clone(),
+                criteria,
+                multiple: false,
+            }
+        }
+        "score" => {
+            let criteria = question
+                .levels
+                .iter()
+                .map(|l| {
+                    if l.description.trim().is_empty() {
+                        l.label.clone()
+                    } else {
+                        format!("{} - {}", l.label, l.description)
+                    }
+                })
+                .collect();
+            D1Question::Score {
+                instructions: question.instructions.clone(),
+                criteria,
+            }
+        }
+        other => {
+            return Err(ApiError::invalid_request(
+                "invalid_question_type",
+                format!("unsupported question type `{other}`"),
+            ));
+        }
+    };
+    Ok((question.name.clone(), q))
 }
 
 fn extract_evidence(input: Option<&DecideInput>) -> Result<String, ApiError> {
@@ -581,5 +745,31 @@ mod tests {
         assert_eq!(eleven.len(), 11);
         assert_eq!(eleven[0], "A");
         assert_eq!(eleven[10], "K");
+    }
+
+    #[test]
+    fn to_d1_question_disambiguates_bool_vs_string_choices() {
+        let q = DecideQuestion {
+            name: "flag".to_string(),
+            kind: "choice".to_string(),
+            instructions: "Pick bool or string".to_string(),
+            choices: vec![
+                ChoiceOption {
+                    value: json!(true),
+                    description: String::new(),
+                },
+                ChoiceOption {
+                    value: json!("true"),
+                    description: String::new(),
+                },
+            ],
+            levels: Vec::new(),
+        };
+        let (_, d1q) = to_d1_question(&q).expect("convert");
+        let mantle_engine::d1::prompt::D1Question::Choice { criteria, .. } = d1q else {
+            panic!("expected Choice");
+        };
+        assert_eq!(criteria[0].0, "true");
+        assert_eq!(criteria[1].0, "\"true\"");
     }
 }
