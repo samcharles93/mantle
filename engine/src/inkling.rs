@@ -12,7 +12,7 @@ use mantle_ops::{
     AttentionMask, CachedAttentionBatch, CachedAttentionGeometry, CachedAttentionInputs,
     DynamicConvStepGeometry,
     activations::softcap_vec,
-    block_attention_residual_multi, cached_attention, cached_attention_heads,
+    block_attention_residual_multi, cached_attention_heads_masked, cached_attention_masked,
     cached_attention_multi,
     elementwise::{add_into, mul_exact_sigmoid, tanh_gated_blend},
     l2_clip_headwise, log_scale_positions, rms_norm, rms0, scaled_l2_clip_headwise,
@@ -66,6 +66,9 @@ struct VisitState {
     /// `verify_tokens` so `rollback_verify(accepted)` restores any prefix
     /// bit-exactly.
     conv_trace: [Vec<f32>; 4],
+    /// Populated key positions when adaptive loop skipping leaves this visit
+    /// unpopulated for some tokens. Empty in normal (dense) execution.
+    valid_pos: Vec<bool>,
 }
 
 /// Every per-token buffer, sized once from the model.
@@ -205,6 +208,7 @@ impl ExecutionPlan {
                                 .map_or(0, DepthwiseConv::channels),
                         ],
                         conv_trace: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+                        valid_pos: Vec::new(),
                     })
                     .collect()
             })
@@ -401,6 +405,7 @@ impl ExecutionPlan {
                     state.conv[slot].resize(len, 0.0);
                     state.conv_trace[slot].clear();
                 }
+                state.valid_pos.clear();
             }
         }
         self.scratch.block_count = 0;
@@ -413,6 +418,7 @@ struct InklingCheckpoint {
     position: usize,
     conv: Vec<Vec<[Vec<f32>; 4]>>,
     ring_kv: Vec<(usize, usize, AttnCache)>,
+    valid_pos: Vec<Vec<Vec<bool>>>,
 }
 
 /// A block-attention decoder with one visit per layer.
@@ -532,6 +538,12 @@ impl InklingModel {
             .iter()
             .map(|visits| visits.iter().map(|v| v.conv.clone()).collect())
             .collect();
+        let valid_pos = self
+            .plan
+            .states
+            .iter()
+            .map(|visits| visits.iter().map(|v| v.valid_pos.clone()).collect())
+            .collect();
         let mut ring_kv = Vec::new();
         for (l, visits) in self.plan.states.iter().enumerate() {
             for (v, state) in visits.iter().enumerate() {
@@ -546,6 +558,7 @@ impl InklingModel {
             position: pos,
             conv,
             ring_kv,
+            valid_pos,
         });
         while self.checkpoints.len() > MAX_INKLING_CHECKPOINTS {
             self.checkpoints.remove(0);
@@ -555,14 +568,21 @@ impl InklingModel {
     fn restore_checkpoint(&mut self, idx: usize) -> usize {
         let ckpt = &self.checkpoints[idx];
         let pos = ckpt.position;
-        for (visits, saved) in self.plan.states.iter_mut().zip(&ckpt.conv) {
-            for (state, conv) in visits.iter_mut().zip(saved) {
+        for ((visits, saved), saved_valid) in self
+            .plan
+            .states
+            .iter_mut()
+            .zip(&ckpt.conv)
+            .zip(&ckpt.valid_pos)
+        {
+            for ((state, conv), valid) in visits.iter_mut().zip(saved).zip(saved_valid) {
                 for (dst, src) in state.conv.iter_mut().zip(conv) {
                     dst.copy_from_slice(src);
                 }
                 for trace in &mut state.conv_trace {
                     trace.clear();
                 }
+                state.valid_pos.clone_from(valid);
             }
         }
         for (l, v, cache) in &ckpt.ring_kv {
@@ -596,17 +616,12 @@ impl InklingModel {
         false
     }
 
-    /// Runs one token through the whole stack, optionally recording each
-    /// layer's input and output for a layer-by-layer comparison.
-    pub(crate) fn forward_captured(
-        &mut self,
-        token: usize,
-        mut capture: Option<&mut Vec<LayerCapture>>,
-    ) -> Result<Vec<f32>, String> {
+    /// Embeds `token` (with optional `embedding_norm`) into `scratch.x` and
+    /// resets per-token state before running layers.
+    fn begin_token(&mut self, token: usize) -> Result<usize, String> {
         if self.position >= self.instance.max_context {
             return Err(context_exceeded(self.position, self.instance.max_context));
         }
-        let _token = profile::scope(Phase::Token);
         let hidden = self.instance.config.embedding_length;
         {
             let scratch = &mut self.plan.scratch;
@@ -623,11 +638,22 @@ impl InklingModel {
             }
             scratch.block_count = 0;
         }
-
-        let position = self.position;
         self.verify_start = None;
         self.verify_len = 0;
         self.taps.reset_rows();
+        Ok(self.position)
+    }
+
+    /// Runs one token through the whole stack, optionally recording each
+    /// layer's input and output for a layer-by-layer comparison.
+    pub(crate) fn forward_captured(
+        &mut self,
+        token: usize,
+        mut capture: Option<&mut Vec<LayerCapture>>,
+    ) -> Result<Vec<f32>, String> {
+        let _token = profile::scope(Phase::Token);
+        let hidden = self.instance.config.embedding_length;
+        let position = self.begin_token(token)?;
         let layers = self.instance.layers.len();
         let loop_start = self.instance.config.loop_layer_start.min(layers);
         let loop_end = self.instance.config.loop_layer_end.min(layers);
@@ -680,6 +706,16 @@ impl InklingModel {
             exec_visit += 1;
         }
 
+        let logits = self.compute_head_logits(Some(exec_visit))?;
+        self.position += 1;
+        Ok(logits)
+    }
+
+    /// Runs the final block-attention residual, output norm, unembedding head,
+    /// softcap, and vocab trim on the current `(block_rows, block_count, x)`.
+    /// Does not modify `x`, `block_rows`, `block_count`, or `position`.
+    fn compute_head_logits(&mut self, tap_visit: Option<usize>) -> Result<Vec<f32>, String> {
+        let hidden = self.instance.config.embedding_length;
         let query = self
             .instance
             .attention_residual_output_query
@@ -710,8 +746,10 @@ impl InklingModel {
             &output_norm(instance)?.values,
             instance.rms_epsilon,
         );
-        self.taps
-            .record_row(exec_visit, 0, &scratch.mlp_normed[..hidden]);
+        if let Some(visit) = tap_visit {
+            self.taps
+                .record_row(visit, 0, &scratch.mlp_normed[..hidden]);
+        }
         let vocab = instance.config.vocab_size;
         matvec(
             &mut scratch.logits[..vocab],
@@ -731,9 +769,7 @@ impl InklingModel {
         } else {
             vocab
         };
-        let logits = scratch.logits[..keep].to_vec();
-        self.position += 1;
-        Ok(logits)
+        Ok(scratch.logits[..keep].to_vec())
     }
 
     fn run_captured(
@@ -1145,6 +1181,17 @@ impl InklingModel {
         state
             .cache
             .store(position, &ss.k[..kv_dim], &ss.v[..kv_dim]);
+        if !state.valid_pos.is_empty() {
+            if state.valid_pos.len() <= position {
+                state.valid_pos.resize(position + 1, false);
+            }
+            state.valid_pos[position] = true;
+        }
+        let key_valid = if state.valid_pos.is_empty() {
+            None
+        } else {
+            Some(state.valid_pos.as_slice())
+        };
         let k_all = state
             .cache
             .k_f32()
@@ -1182,6 +1229,7 @@ impl InklingModel {
                 scaling: layer.attn_scale,
             },
             key_count,
+            key_valid,
         )
         .map_err(|err| err.to_string())?;
         drop(attn_timer);
@@ -1442,6 +1490,7 @@ fn cached_attention_pooled(
     scores: &mut [f32],
     geometry: CachedAttentionGeometry,
     key_count: usize,
+    key_valid: Option<&[bool]>,
 ) -> Result<(), String> {
     let heads = geometry.heads;
     let per_group = heads.checked_div(geometry.kv_heads).unwrap_or(0);
@@ -1458,11 +1507,18 @@ fn cached_attention_pooled(
                 .try_for_each(|(index, (out, scores))| {
                     let first = index * chunk;
                     let count = out.len() / geometry.head_dim;
-                    cached_attention_heads(out, inputs, scores, geometry, first..first + count)
+                    cached_attention_heads_masked(
+                        out,
+                        inputs,
+                        scores,
+                        geometry,
+                        first..first + count,
+                        key_valid,
+                    )
                 });
         }
     }
-    cached_attention(out, inputs, scores, geometry)
+    cached_attention_masked(out, inputs, scores, geometry, key_valid)
 }
 
 /// Fills the block-state rows plus `partial` into the flat stack.
@@ -1633,6 +1689,9 @@ impl InklingModel {
         }
         for visits in &mut self.plan.states {
             for state in visits {
+                if state.valid_pos.len() > self.position {
+                    state.valid_pos.truncate(self.position);
+                }
                 for slot in 0..4 {
                     let len = state.conv[slot].len();
                     if len == 0 {
@@ -2315,6 +2374,12 @@ impl InklingModel {
                 &k_all[position * kv_dim..(position + 1) * kv_dim],
                 &v_all[position * kv_dim..(position + 1) * kv_dim],
             );
+            if !state.valid_pos.is_empty() {
+                if state.valid_pos.len() <= absolute {
+                    state.valid_pos.resize(absolute + 1, false);
+                }
+                state.valid_pos[absolute] = true;
+            }
         }
 
         // 4. One attention call for the whole chunk.
@@ -2336,27 +2401,62 @@ impl InklingModel {
             return Err(format!("layer {index}: sliding layer has no window"));
         };
         let mut attn_out = vec![0.0f32; n * q_dim];
-        cached_attention_multi(
-            &mut attn_out,
-            CachedAttentionBatch {
-                queries: &q_all,
-                keys: &k_cache[..key_count * stride],
-                values: &v_cache[..key_count * stride],
-                sinks: Some(&sink_all),
-                bias: Some((&rel_all, bias.proj.values.as_slice(), d_rel)),
-            },
-            &mut ss.scores[..key_count],
-            CachedAttentionGeometry {
-                heads,
-                kv_heads,
-                head_dim,
-                position: position0,
-                count: n,
-                mask,
-                scaling: layer.attn_scale,
-            },
-        )
-        .map_err(|err| err.to_string())?;
+        if state.valid_pos.is_empty() {
+            cached_attention_multi(
+                &mut attn_out,
+                CachedAttentionBatch {
+                    queries: &q_all,
+                    keys: &k_cache[..key_count * stride],
+                    values: &v_cache[..key_count * stride],
+                    sinks: Some(&sink_all),
+                    bias: Some((&rel_all, bias.proj.values.as_slice(), d_rel)),
+                },
+                &mut ss.scores[..key_count],
+                CachedAttentionGeometry {
+                    heads,
+                    kv_heads,
+                    head_dim,
+                    position: position0,
+                    count: n,
+                    mask,
+                    scaling: layer.attn_scale,
+                },
+            )
+            .map_err(|err| err.to_string())?;
+        } else {
+            let key_valid = Some(state.valid_pos.as_slice());
+            for query in 0..n {
+                let abs_pos = position0 + query;
+                let sink_begin = query * heads;
+                let rel_begin = query * heads * d_rel;
+                cached_attention_masked(
+                    &mut attn_out[query * q_dim..(query + 1) * q_dim],
+                    CachedAttentionInputs {
+                        query: &q_all[query * q_dim..(query + 1) * q_dim],
+                        keys: &k_cache[..(abs_pos + 1) * stride],
+                        values: &v_cache[..(abs_pos + 1) * stride],
+                        sinks: Some(&sink_all[sink_begin..sink_begin + heads]),
+                        bias: Some((
+                            &rel_all[rel_begin..rel_begin + heads * d_rel],
+                            bias.proj.values.as_slice(),
+                            d_rel,
+                        )),
+                    },
+                    &mut ss.scores[..abs_pos + 1],
+                    CachedAttentionGeometry {
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        position: abs_pos,
+                        count: 1,
+                        mask,
+                        scaling: layer.attn_scale,
+                    },
+                    key_valid,
+                )
+                .map_err(|err| err.to_string())?;
+            }
+        }
         mul_exact_sigmoid(&mut attn_out[..n * q_dim], &gate_all[..n * q_dim]);
         let mut attn_hidden = vec![0.0f32; n * hidden];
         project_batch(
@@ -2542,6 +2642,740 @@ fn extract_rows(
 /// (`ApiError::from_engine_error` keys on "context length exceeded").
 fn context_exceeded(pos: usize, max: usize) -> String {
     format!("context length exceeded: {pos} >= {max}")
+}
+
+/// Per-pass diagnostic measurements captured during a full multi-pass token step.
+///
+/// The model's KV caches, conv states, and final `exit_logits.last()` are
+/// bit-identical to [`generate::Model::forward_token`].
+pub struct PassDiagnostics {
+    /// True early-exit logits for each pass `0..passes` (running post-loop
+    /// layers + output norm + lm_head on that pass's loop output, restoring
+    /// post-loop conv states between intermediate probes).
+    pub exit_logits: Vec<Vec<f32>>,
+    /// Direct logit-lens logits for each pass `0..passes` (applying the final
+    /// block-attention query + output norm + lm_head directly to the loop
+    /// output without running post-loop layers).
+    pub direct_lens_logits: Vec<Vec<f32>>,
+    /// Relative L2 delta `||h_p - h_{p-1}|| / ||h_p||` at end of loop
+    /// (`p = 0` compares against `pre_hidden`).
+    pub rel_l2_prev: Vec<f32>,
+    /// Raw L2 delta `||h_p - h_{p-1}||` at end of loop.
+    pub l2_prev: Vec<f32>,
+    /// Cosine similarity `cos(h_p, h_{p-1})` at end of loop.
+    pub cos_prev: Vec<f32>,
+    /// Relative L2 delta of the output-query pooled block residual across passes
+    /// (`p = 0` compares against pre-loop pooled residual).
+    pub pooled_rel_l2_prev: Vec<f32>,
+    /// Cosine similarity of the output-query pooled block residual across passes.
+    pub pooled_cos_prev: Vec<f32>,
+    /// Cross-pass attention message-gate relative delta `||gate(x, msg) - x|| / ||x||`
+    /// at the first loop layer before pass `p` (`0.0` for pass 0).
+    pub msg_gate_delta: Vec<f32>,
+    /// Wall-clock timings in microseconds for pre-loop, each loop pass,
+    /// post-loop, and the output head.
+    pub pre_us: f64,
+    pub pass_us: Vec<f64>,
+    pub post_us: f64,
+    pub head_us: f64,
+}
+
+/// How skipped loop visits' KV cache and convolution states are handled when a
+/// token early-exits before `model.passes()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvSkipPolicy {
+    /// Copy the KV row at `position` and shift only the current token's conv
+    /// input from the last executed visit into each skipped visit.
+    CopyForwardShift,
+    /// Copy the KV row at `position` and the full conv state from the last
+    /// executed visit into each skipped visit.
+    CopyForwardFull,
+    /// Leave skipped visits unpopulated, mask skipped positions out (`-inf`) in
+    /// attention, and leave skipped visits' conv states frozen.
+    MaskedSkip,
+    /// Leave skipped visits unpopulated (zero KV, unmasked) and conv frozen.
+    UnmaskedSkip,
+}
+
+/// Per-token early-exit criterion evaluated after each loop pass.
+#[derive(Clone, Copy, Debug)]
+pub enum AdaptiveExitRule {
+    /// Always run a fixed pass count in `1..=passes`.
+    Fixed(usize),
+    /// Exit after pass 1 if `rel_l2(h_p1, pre_hidden) <= p1_max`, and after
+    /// pass 2 if `rel_l2(h_p2, h_p1) <= p2_max` (non-positive disables exit).
+    ResidualRelL2 { p1_max: f32, p2_max: f32 },
+    /// Exit after pass 1 if `cos(h_p1, pre_hidden) >= p1_min`, and after
+    /// pass 2 if `cos(h_p2, h_p1) >= p2_min` (`> 1.0` disables exit).
+    ResidualCosine { p1_min: f32, p2_min: f32 },
+    /// Exit after pass 1 if pooled block-residual relative delta `<= p1_max`,
+    /// and after pass 2 if `<= p2_max`.
+    PooledRelL2 { p1_max: f32, p2_max: f32 },
+    /// Probe the first loop layer's cross-pass attention message gate before
+    /// starting pass `p + 1`; exit early if `||gate(x, msg) - x|| / ||x|| <= max`.
+    MsgGateDelta { p1_max: f32, p2_max: f32 },
+    /// Exit early when the direct logit-lens top-1 minus top-2 margin reaches
+    /// the threshold (`<= 0.0` disables exit at that pass).
+    DirectLogitMargin { p1_min: f32, p2_min: f32 },
+    /// Exit after pass 2 when pass 1 and pass 2 direct logit-lens argmaxes agree
+    /// and pass 2 margin `>= p2_min` (optional pass-1 margin exit if `p1_min > 0`).
+    DirectLogitAgree { p1_min: f32, p2_min: f32 },
+    /// Speculative true post-loop exit: after pass 1 (when `p1_min > 0`) and/or
+    /// pass 2 (when `p2_min > 0`), snapshot post-loop conv states, run post-loop
+    /// layers + lm_head, and exit immediately with those logits if
+    /// `top1 - top2 >= min_margin`; otherwise restore post-loop state and run
+    /// the remaining loop passes.
+    PostLoopMargin { p1_min: f32, p2_min: f32 },
+}
+
+/// Result of one [`InklingModel::forward_token_adaptive`] step.
+pub struct AdaptiveStepResult {
+    pub logits: Vec<f32>,
+    pub executed_passes: usize,
+    pub signal_p1: f32,
+    pub signal_p2: f32,
+}
+
+fn vec_l2_and_cos(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
+    let mut diff_sq = 0.0f64;
+    let mut a_sq = 0.0f64;
+    let mut b_sq = 0.0f64;
+    let mut dot = 0.0f64;
+    for (&x, &y) in a.iter().zip(b) {
+        let xf = x as f64;
+        let yf = y as f64;
+        let d = xf - yf;
+        diff_sq += d * d;
+        a_sq += xf * xf;
+        b_sq += yf * yf;
+        dot += xf * yf;
+    }
+    let l2 = diff_sq.sqrt() as f32;
+    let a_norm = a_sq.sqrt();
+    let b_norm = b_sq.sqrt();
+    let rel_l2 = if a_norm > 0.0 {
+        (diff_sq.sqrt() / a_norm) as f32
+    } else {
+        0.0
+    };
+    let cos = if a_norm > 0.0 && b_norm > 0.0 {
+        (dot / (a_norm * b_norm)) as f32
+    } else {
+        0.0
+    };
+    (l2, rel_l2, cos)
+}
+
+fn top1_and_margin(logits: &[f32]) -> (usize, f32) {
+    let mut best_idx = 0usize;
+    let mut best = f32::NEG_INFINITY;
+    let mut second = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best {
+            second = best;
+            best = v;
+            best_idx = i;
+        } else if v > second {
+            second = v;
+        }
+    }
+    (best_idx, (best - second).max(0.0))
+}
+
+impl InklingModel {
+    fn compute_output_pooled(&mut self) -> Result<Vec<f32>, String> {
+        let hidden = self.instance.config.embedding_length;
+        let query = self
+            .instance
+            .attention_residual_output_query
+            .as_ref()
+            .ok_or("model has no final block-attention query")?;
+        let scratch = &mut self.plan.scratch;
+        let count = scratch.block_count;
+        fill_flat(
+            &mut scratch.block_flat,
+            &scratch.block_rows,
+            &scratch.x,
+            count,
+            hidden,
+        );
+        let rows = count + 1;
+        block_residual_rows(
+            &scratch.block_flat[..rows * hidden],
+            &mut scratch.block_normed[..rows * hidden],
+            &mut scratch.block_outs,
+            rows,
+            &[&query.values],
+            hidden,
+        )?;
+        Ok(scratch.block_outs[0][..hidden].to_vec())
+    }
+
+    /// Probes the first loop layer's cross-pass attention message gate on the
+    /// just-saved previous pass (`save_previous` must already have been called).
+    fn probe_first_loop_gate_delta(&mut self) -> Result<f32, String> {
+        let layers = self.instance.layers.len();
+        let loop_start = self.instance.config.loop_layer_start.min(layers);
+        let loop_end = self.instance.config.loop_layer_end.min(layers);
+        if loop_start >= loop_end {
+            return Ok(0.0);
+        }
+        let hidden = self.instance.config.embedding_length;
+        let eps = self.instance.rms_epsilon;
+        let messages = self.compute_messages(0, hidden)?;
+        let layer = &self.instance.layers[loop_start];
+        let controllers = layer
+            .controllers
+            .as_ref()
+            .ok_or_else(|| format!("layer {loop_start}: missing message gates"))?;
+        let ss = &mut self.plan.scratch;
+        match layer.block_residual.as_ref() {
+            Some(queries) => match &queries.attn {
+                None => ss.q_input[..hidden].copy_from_slice(&ss.pre_hidden[..hidden]),
+                Some(attn) => {
+                    let count = ss.pre_count;
+                    fill_flat(
+                        &mut ss.block_flat,
+                        &ss.block_rows,
+                        &ss.pre_hidden,
+                        count,
+                        hidden,
+                    );
+                    let rows = count + 1;
+                    block_residual_rows(
+                        &ss.block_flat[..rows * hidden],
+                        &mut ss.block_normed[..rows * hidden],
+                        &mut ss.block_outs,
+                        rows,
+                        &[&attn.values[..hidden]],
+                        hidden,
+                    )?;
+                    ss.q_input[..hidden].copy_from_slice(&ss.block_outs[0][..hidden]);
+                }
+            },
+            None => {
+                return Err(format!(
+                    "layer {loop_start}: missing block residual queries"
+                ));
+            }
+        }
+        message_gate_into(
+            &mut ss.gate_out[0][..hidden],
+            &controllers.attn,
+            &ss.q_input[..hidden],
+            &messages[..hidden],
+            eps,
+            MessageGateScratch {
+                hidden_norm: &mut ss.gate_hidden_norm[..hidden],
+                message_norm: &mut ss.gate_message_norm[..hidden],
+                concat: &mut ss.gate_concat[..2 * hidden],
+                rank: &mut ss.gate_rank,
+                forget: &mut ss.gate_forget[..hidden],
+                gain: &mut ss.gate_gain[..hidden],
+                quant_q16: &mut ss.quant_q16,
+                quant_scales: &mut ss.quant_scales,
+            },
+        )?;
+        let (_, rel_delta, _) = vec_l2_and_cos(&ss.gate_out[0][..hidden], &ss.q_input[..hidden]);
+        ss.message_out = messages;
+        Ok(rel_delta)
+    }
+
+    fn apply_kv_skip_policy(
+        &mut self,
+        position: usize,
+        executed_passes: usize,
+        policy: KvSkipPolicy,
+    ) -> Result<(), String> {
+        let layers = self.instance.layers.len();
+        let loop_start = self.instance.config.loop_layer_start.min(layers);
+        let loop_end = self.instance.config.loop_layer_end.min(layers);
+        let src_v = executed_passes.saturating_sub(1);
+        for (offset, layer_states) in self.plan.states[loop_start..loop_end]
+            .iter_mut()
+            .enumerate()
+        {
+            let index = loop_start + offset;
+            let visits = layer_states.len();
+            for dst_v in executed_passes..visits {
+                match policy {
+                    KvSkipPolicy::CopyForwardShift | KvSkipPolicy::CopyForwardFull => {
+                        let (left, right) = layer_states.split_at_mut(dst_v);
+                        let src = &left[src_v];
+                        let dst = &mut right[0];
+                        let stride = src.cache.kv_stride();
+                        let off = position * stride;
+                        let src_k = src
+                            .cache
+                            .k_f32()
+                            .ok_or_else(|| format!("layer {index}: attention cache is not f32"))?;
+                        let src_v_buf = src
+                            .cache
+                            .v_f32()
+                            .ok_or_else(|| format!("layer {index}: attention cache is not f32"))?;
+                        dst.cache.ensure_pos(position);
+                        dst.cache.store(
+                            position,
+                            &src_k[off..off + stride],
+                            &src_v_buf[off..off + stride],
+                        );
+                        if !dst.valid_pos.is_empty() {
+                            if dst.valid_pos.len() <= position {
+                                dst.valid_pos.resize(position + 1, false);
+                            }
+                            dst.valid_pos[position] = true;
+                        }
+                        for slot in 0..4 {
+                            let len = dst.conv[slot].len();
+                            if len == 0 {
+                                continue;
+                            }
+                            if policy == KvSkipPolicy::CopyForwardFull {
+                                dst.conv[slot].copy_from_slice(&src.conv[slot]);
+                            } else {
+                                let ch = dst.conv_channels[slot];
+                                if ch > 0 && len >= ch {
+                                    dst.conv[slot].copy_within(ch..len, 0);
+                                    dst.conv[slot][len - ch..len]
+                                        .copy_from_slice(&src.conv[slot][len - ch..len]);
+                                }
+                            }
+                        }
+                    }
+                    KvSkipPolicy::MaskedSkip => {
+                        let dst = &mut layer_states[dst_v];
+                        if dst.valid_pos.is_empty() {
+                            dst.valid_pos.resize(position, true);
+                        }
+                        if dst.valid_pos.len() <= position {
+                            dst.valid_pos.resize(position + 1, false);
+                        }
+                        dst.valid_pos[position] = false;
+                    }
+                    KvSkipPolicy::UnmaskedSkip => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs a full `self.passes` token step (leaving caches and final logits
+    /// bit-identical to `forward_token`) while capturing per-pass hidden deltas,
+    /// cross-pass message-gate activity, direct logit-lens probes, and true
+    /// pass-k exit logits (through post-loop layers).
+    pub fn forward_token_diagnostics(&mut self, id: i32) -> Result<PassDiagnostics, String> {
+        if id < 0 || id as usize >= self.instance.config.vocab_size {
+            return Err(format!("token {id} is outside the vocabulary"));
+        }
+        let hidden = self.instance.config.embedding_length;
+        let position = self.begin_token(id as usize)?;
+        let layers = self.instance.layers.len();
+        let loop_start = self.instance.config.loop_layer_start.min(layers);
+        let loop_end = self.instance.config.loop_layer_end.min(layers);
+        let passes = self.passes;
+
+        let t0 = std::time::Instant::now();
+        for index in 0..loop_start {
+            self.run_captured(index, 0, position, None, &mut None)?;
+        }
+        let pre_us = t0.elapsed().as_secs_f64() * 1e6;
+
+        let pre_pooled = self.compute_output_pooled()?;
+        let pre_hidden = self.plan.scratch.x[..hidden].to_vec();
+        {
+            let scratch = &mut self.plan.scratch;
+            scratch.pre_hidden[..hidden].copy_from_slice(&scratch.x[..hidden]);
+            scratch.pre_count = scratch.block_count;
+            scratch.previous_count = 0;
+        }
+
+        // Snapshot post-loop conv states so intermediate pass-k probes do not
+        // perturb the real final pass's post-loop execution.
+        let post_conv_snap: Vec<[Vec<f32>; 4]> = (loop_end..layers)
+            .map(|idx| self.plan.states[idx][0].conv.clone())
+            .collect();
+
+        let mut exit_logits = Vec::with_capacity(passes);
+        let mut direct_lens_logits = Vec::with_capacity(passes);
+        let mut rel_l2_prev = Vec::with_capacity(passes);
+        let mut l2_prev = Vec::with_capacity(passes);
+        let mut cos_prev = Vec::with_capacity(passes);
+        let mut pooled_rel_l2_prev = Vec::with_capacity(passes);
+        let mut pooled_cos_prev = Vec::with_capacity(passes);
+        let mut msg_gate_delta = Vec::with_capacity(passes);
+        let mut pass_us = Vec::with_capacity(passes);
+        let mut post_us = 0.0;
+        let mut head_us = 0.0;
+
+        let mut prev_h = pre_hidden;
+        let mut prev_pooled = pre_pooled;
+
+        for pass in 0..passes {
+            if pass > 0 {
+                let gate_d = self.probe_first_loop_gate_delta()?;
+                msg_gate_delta.push(gate_d);
+                let scratch = &mut self.plan.scratch;
+                scratch.x[..hidden].copy_from_slice(&scratch.pre_hidden[..hidden]);
+                scratch.block_count = scratch.pre_count;
+            } else {
+                msg_gate_delta.push(0.0);
+            }
+
+            let tp = std::time::Instant::now();
+            for index in loop_start..loop_end {
+                if pass == 0 {
+                    self.run_captured(index, 0, position, None, &mut None)?;
+                } else {
+                    let messages = self.compute_messages(index - loop_start, hidden)?;
+                    self.run_captured(index, pass, position, Some(&messages), &mut None)?;
+                    self.plan.scratch.message_out = messages;
+                }
+            }
+            pass_us.push(tp.elapsed().as_secs_f64() * 1e6);
+
+            let cur_h = self.plan.scratch.x[..hidden].to_vec();
+            let cur_pooled = self.compute_output_pooled()?;
+            let (l2, rel_l2, cos) = vec_l2_and_cos(&cur_h, &prev_h);
+            let (_, p_rel_l2, p_cos) = vec_l2_and_cos(&cur_pooled, &prev_pooled);
+            l2_prev.push(l2);
+            rel_l2_prev.push(rel_l2);
+            cos_prev.push(cos);
+            pooled_rel_l2_prev.push(p_rel_l2);
+            pooled_cos_prev.push(p_cos);
+            prev_h = cur_h.clone();
+            prev_pooled = cur_pooled;
+
+            // Direct logit lens (no post-loop layers).
+            direct_lens_logits.push(self.compute_head_logits(None)?);
+
+            // Save loop-end block state so post-loop probing can restore it.
+            let saved_block_count = self.plan.scratch.block_count;
+            let saved_block_rows: Vec<Vec<f32>> = self.plan.scratch.block_rows[..saved_block_count]
+                .iter()
+                .map(|r| r[..hidden].to_vec())
+                .collect();
+
+            // Restore clean post-loop conv states before probing/running post-loop.
+            for (offset, idx) in (loop_end..layers).enumerate() {
+                for slot in 0..4 {
+                    self.plan.states[idx][0].conv[slot]
+                        .copy_from_slice(&post_conv_snap[offset][slot]);
+                }
+            }
+            let tpost = std::time::Instant::now();
+            for index in loop_end..layers {
+                self.run_captured(index, 0, position, None, &mut None)?;
+            }
+            let elapsed_post = tpost.elapsed().as_secs_f64() * 1e6;
+            let thead = std::time::Instant::now();
+            let logits = self.compute_head_logits(None)?;
+            let elapsed_head = thead.elapsed().as_secs_f64() * 1e6;
+            exit_logits.push(logits);
+
+            if pass + 1 < passes {
+                // Restore loop-end state before `save_previous` for the next pass.
+                let scratch = &mut self.plan.scratch;
+                scratch.x[..hidden].copy_from_slice(&cur_h);
+                scratch.block_count = saved_block_count;
+                for (i, row) in saved_block_rows.iter().enumerate() {
+                    scratch.block_rows[i][..hidden].copy_from_slice(row);
+                }
+                self.save_previous()?;
+            } else {
+                post_us = elapsed_post;
+                head_us = elapsed_head;
+            }
+        }
+
+        self.position += 1;
+        Ok(PassDiagnostics {
+            exit_logits,
+            direct_lens_logits,
+            rel_l2_prev,
+            l2_prev,
+            cos_prev,
+            pooled_rel_l2_prev,
+            pooled_cos_prev,
+            msg_gate_delta,
+            pre_us,
+            pass_us,
+            post_us,
+            head_us,
+        })
+    }
+
+    /// Speculatively runs post-loop layers + head on the current loop-end state.
+    /// If `top1 - top2 >= min_margin`, returns `Some(logits)` and leaves the
+    /// post-loop conv states updated; otherwise restores post-loop conv states
+    /// and loop-end scratch so the next loop pass executes bit-identically.
+    fn try_post_loop_exit(
+        &mut self,
+        position: usize,
+        min_margin: f32,
+        post_conv_snap: &[[Vec<f32>; 4]],
+    ) -> Result<(Option<Vec<f32>>, f32), String> {
+        let hidden = self.instance.config.embedding_length;
+        let layers = self.instance.layers.len();
+        let loop_end = self.instance.config.loop_layer_end.min(layers);
+        let saved_x = self.plan.scratch.x[..hidden].to_vec();
+        let saved_bc = self.plan.scratch.block_count;
+        let saved_br: Vec<Vec<f32>> = self.plan.scratch.block_rows[..saved_bc]
+            .iter()
+            .map(|r| r[..hidden].to_vec())
+            .collect();
+        for index in loop_end..layers {
+            self.run_captured(index, 0, position, None, &mut None)?;
+        }
+        let probe_logits = self.compute_head_logits(None)?;
+        let (_, margin) = top1_and_margin(&probe_logits);
+        if margin >= min_margin {
+            return Ok((Some(probe_logits), margin));
+        }
+        for (offset, idx) in (loop_end..layers).enumerate() {
+            for slot in 0..4 {
+                self.plan.states[idx][0].conv[slot].copy_from_slice(&post_conv_snap[offset][slot]);
+            }
+        }
+        let scratch = &mut self.plan.scratch;
+        scratch.x[..hidden].copy_from_slice(&saved_x);
+        scratch.block_count = saved_bc;
+        for (i, row) in saved_br.iter().enumerate() {
+            scratch.block_rows[i][..hidden].copy_from_slice(row);
+        }
+        Ok((None, margin))
+    }
+
+    /// Runs one token with adaptive per-token loop early-exit and the chosen
+    /// KV/conv handling policy for skipped visits.
+    pub fn forward_token_adaptive(
+        &mut self,
+        id: i32,
+        rule: AdaptiveExitRule,
+        kv_policy: KvSkipPolicy,
+    ) -> Result<AdaptiveStepResult, String> {
+        if id < 0 || id as usize >= self.instance.config.vocab_size {
+            return Err(format!("token {id} is outside the vocabulary"));
+        }
+        let hidden = self.instance.config.embedding_length;
+        let position = self.begin_token(id as usize)?;
+        let layers = self.instance.layers.len();
+        let loop_start = self.instance.config.loop_layer_start.min(layers);
+        let loop_end = self.instance.config.loop_layer_end.min(layers);
+        let max_passes = self.passes;
+
+        for index in 0..loop_start {
+            self.run_captured(index, 0, position, None, &mut None)?;
+        }
+        let pre_pooled = if matches!(rule, AdaptiveExitRule::PooledRelL2 { .. }) {
+            Some(self.compute_output_pooled()?)
+        } else {
+            None
+        };
+        {
+            let scratch = &mut self.plan.scratch;
+            scratch.pre_hidden[..hidden].copy_from_slice(&scratch.x[..hidden]);
+            scratch.pre_count = scratch.block_count;
+            scratch.previous_count = 0;
+        }
+
+        // Pass 1 (visit 0).
+        for index in loop_start..loop_end {
+            self.run_captured(index, 0, position, None, &mut None)?;
+        }
+
+        let mut executed_passes = 1usize;
+        let mut signal_p1 = 0.0f32;
+        let mut signal_p2 = 0.0f32;
+        let mut p1_top1 = 0usize;
+        let mut saved_prev = false;
+        let mut h_p1 = Vec::new();
+        let mut pooled_p1 = Vec::new();
+        let mut ready_logits: Option<Vec<f32>> = None;
+
+        // Snapshot post-loop conv states so a rejected speculative exit can restore them.
+        let post_conv_snap: Option<Vec<[Vec<f32>; 4]>> =
+            if matches!(rule, AdaptiveExitRule::PostLoopMargin { .. }) {
+                Some(
+                    (loop_end..layers)
+                        .map(|idx| self.plan.states[idx][0].conv.clone())
+                        .collect(),
+                )
+            } else {
+                None
+            };
+
+        let exit_after_p1 = if max_passes <= 1 {
+            true
+        } else {
+            match rule {
+                AdaptiveExitRule::Fixed(n) => n <= 1,
+                AdaptiveExitRule::ResidualRelL2 { p1_max, .. } => {
+                    h_p1 = self.plan.scratch.x[..hidden].to_vec();
+                    let (_, rel, _) =
+                        vec_l2_and_cos(&h_p1, &self.plan.scratch.pre_hidden[..hidden]);
+                    signal_p1 = rel;
+                    p1_max > 0.0 && rel <= p1_max
+                }
+                AdaptiveExitRule::ResidualCosine { p1_min, .. } => {
+                    h_p1 = self.plan.scratch.x[..hidden].to_vec();
+                    let (_, _, cos) =
+                        vec_l2_and_cos(&h_p1, &self.plan.scratch.pre_hidden[..hidden]);
+                    signal_p1 = cos;
+                    p1_min <= 1.0 && cos >= p1_min
+                }
+                AdaptiveExitRule::PooledRelL2 { p1_max, .. } => {
+                    pooled_p1 = self.compute_output_pooled()?;
+                    let (_, rel, _) = vec_l2_and_cos(&pooled_p1, pre_pooled.as_ref().unwrap());
+                    signal_p1 = rel;
+                    p1_max > 0.0 && rel <= p1_max
+                }
+                AdaptiveExitRule::MsgGateDelta { p1_max, .. } => {
+                    self.save_previous()?;
+                    saved_prev = true;
+                    let gd = self.probe_first_loop_gate_delta()?;
+                    signal_p1 = gd;
+                    p1_max > 0.0 && gd <= p1_max
+                }
+                AdaptiveExitRule::DirectLogitMargin { p1_min, .. }
+                | AdaptiveExitRule::DirectLogitAgree { p1_min, .. } => {
+                    let dl = self.compute_head_logits(None)?;
+                    let (top1, margin) = top1_and_margin(&dl);
+                    p1_top1 = top1;
+                    signal_p1 = margin;
+                    p1_min > 0.0 && margin >= p1_min
+                }
+                AdaptiveExitRule::PostLoopMargin { p1_min, .. } => {
+                    if p1_min <= 0.0 {
+                        false
+                    } else {
+                        let (maybe_logits, margin) = self.try_post_loop_exit(
+                            position,
+                            p1_min,
+                            post_conv_snap.as_ref().unwrap(),
+                        )?;
+                        signal_p1 = margin;
+                        ready_logits = maybe_logits;
+                        ready_logits.is_some()
+                    }
+                }
+            }
+        };
+
+        if !exit_after_p1 && max_passes >= 2 {
+            if !saved_prev {
+                self.save_previous()?;
+            }
+            {
+                let scratch = &mut self.plan.scratch;
+                scratch.x[..hidden].copy_from_slice(&scratch.pre_hidden[..hidden]);
+                scratch.block_count = scratch.pre_count;
+            }
+            for index in loop_start..loop_end {
+                let messages = self.compute_messages(index - loop_start, hidden)?;
+                self.run_captured(index, 1, position, Some(&messages), &mut None)?;
+                self.plan.scratch.message_out = messages;
+            }
+            executed_passes = 2;
+            let mut saved_prev_p2 = false;
+
+            let exit_after_p2 = if max_passes <= 2 {
+                true
+            } else {
+                match rule {
+                    AdaptiveExitRule::Fixed(n) => n <= 2,
+                    AdaptiveExitRule::ResidualRelL2 { p2_max, .. } => {
+                        let (_, rel, _) = vec_l2_and_cos(&self.plan.scratch.x[..hidden], &h_p1);
+                        signal_p2 = rel;
+                        p2_max > 0.0 && rel <= p2_max
+                    }
+                    AdaptiveExitRule::ResidualCosine { p2_min, .. } => {
+                        let (_, _, cos) = vec_l2_and_cos(&self.plan.scratch.x[..hidden], &h_p1);
+                        signal_p2 = cos;
+                        p2_min <= 1.0 && cos >= p2_min
+                    }
+                    AdaptiveExitRule::PooledRelL2 { p2_max, .. } => {
+                        let pooled_p2 = self.compute_output_pooled()?;
+                        let (_, rel, _) = vec_l2_and_cos(&pooled_p2, &pooled_p1);
+                        signal_p2 = rel;
+                        p2_max > 0.0 && rel <= p2_max
+                    }
+                    AdaptiveExitRule::MsgGateDelta { p2_max, .. } => {
+                        self.save_previous()?;
+                        saved_prev_p2 = true;
+                        let gd = self.probe_first_loop_gate_delta()?;
+                        signal_p2 = gd;
+                        p2_max > 0.0 && gd <= p2_max
+                    }
+                    AdaptiveExitRule::DirectLogitMargin { p2_min, .. } => {
+                        let dl = self.compute_head_logits(None)?;
+                        let (_, margin) = top1_and_margin(&dl);
+                        signal_p2 = margin;
+                        p2_min > 0.0 && margin >= p2_min
+                    }
+                    AdaptiveExitRule::DirectLogitAgree { p2_min, .. } => {
+                        let dl = self.compute_head_logits(None)?;
+                        let (top1, margin) = top1_and_margin(&dl);
+                        signal_p2 = margin;
+                        top1 == p1_top1 && margin >= p2_min
+                    }
+                    AdaptiveExitRule::PostLoopMargin { p2_min, .. } => {
+                        if p2_min <= 0.0 {
+                            false
+                        } else {
+                            let (maybe_logits, margin) = self.try_post_loop_exit(
+                                position,
+                                p2_min,
+                                post_conv_snap.as_ref().unwrap(),
+                            )?;
+                            signal_p2 = margin;
+                            ready_logits = maybe_logits;
+                            ready_logits.is_some()
+                        }
+                    }
+                }
+            };
+
+            if !exit_after_p2 {
+                for pass in 2..max_passes {
+                    if pass == 2 && !saved_prev_p2 || pass > 2 {
+                        self.save_previous()?;
+                    }
+                    {
+                        let scratch = &mut self.plan.scratch;
+                        scratch.x[..hidden].copy_from_slice(&scratch.pre_hidden[..hidden]);
+                        scratch.block_count = scratch.pre_count;
+                    }
+                    for index in loop_start..loop_end {
+                        let messages = self.compute_messages(index - loop_start, hidden)?;
+                        self.run_captured(index, pass, position, Some(&messages), &mut None)?;
+                        self.plan.scratch.message_out = messages;
+                    }
+                    executed_passes = pass + 1;
+                }
+            }
+        }
+
+        if executed_passes < max_passes {
+            self.apply_kv_skip_policy(position, executed_passes, kv_policy)?;
+        }
+
+        let logits = match ready_logits {
+            Some(logits) => logits,
+            None => {
+                for index in loop_end..layers {
+                    self.run_captured(index, 0, position, None, &mut None)?;
+                }
+                self.compute_head_logits(None)?
+            }
+        };
+        self.position += 1;
+        Ok(AdaptiveStepResult {
+            logits,
+            executed_passes,
+            signal_p1,
+            signal_p2,
+        })
+    }
 }
 
 impl generate::Model for InklingModel {
@@ -3153,12 +3987,20 @@ mod tests {
             };
             let mut want = vec![0.0f32; heads * head_dim];
             let mut want_scores = vec![0.0f32; POSITION + 1];
-            cached_attention(&mut want, inputs, &mut want_scores, geometry).expect("serial");
+            mantle_ops::cached_attention(&mut want, inputs, &mut want_scores, geometry)
+                .expect("serial");
 
             let mut got = vec![0.0f32; heads * head_dim];
             let mut got_scores = vec![0.0f32; heads * (POSITION + 1)];
-            cached_attention_pooled(&mut got, inputs, &mut got_scores, geometry, POSITION + 1)
-                .expect("pooled");
+            cached_attention_pooled(
+                &mut got,
+                inputs,
+                &mut got_scores,
+                geometry,
+                POSITION + 1,
+                None,
+            )
+            .expect("pooled");
 
             assert_eq!(
                 got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -3505,5 +4347,277 @@ mod tests {
                 w.name()
             );
         }
+    }
+
+    #[test]
+    fn adaptive_diagnostics_and_fixed_modes_match_reference_bit_for_bit() {
+        let prompt = [3i32, 7, 11, 5, 2];
+        let decode = [9i32, 4, 8, 6];
+
+        let mut ref_model = InklingModel::new(load_tiny_instance(64), 3).expect("ref 3");
+        ref_model.prefill(&prompt).expect("prefill ref");
+        let mut ref_logits = Vec::new();
+        for &tok in &decode {
+            ref_logits.push(ref_model.forward_token(tok).expect("ref tok"));
+        }
+
+        let mut diag_model = InklingModel::new(load_tiny_instance(64), 3).expect("diag 3");
+        diag_model.prefill(&prompt).expect("prefill diag");
+        for (i, &tok) in decode.iter().enumerate() {
+            let d = diag_model.forward_token_diagnostics(tok).expect("diag tok");
+            assert_eq!(d.exit_logits.len(), 3);
+            assert_eq!(d.direct_lens_logits.len(), 3);
+            assert_eq!(
+                d.exit_logits[2]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                ref_logits[i]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                "step {i}: diagnostics final pass must be bit-identical to forward_token"
+            );
+        }
+
+        let mut adapt3 = InklingModel::new(load_tiny_instance(64), 3).expect("adapt 3");
+        adapt3.prefill(&prompt).expect("prefill adapt3");
+        for (i, &tok) in decode.iter().enumerate() {
+            let r = adapt3
+                .forward_token_adaptive(tok, AdaptiveExitRule::Fixed(3), KvSkipPolicy::MaskedSkip)
+                .expect("adapt3 tok");
+            assert_eq!(r.executed_passes, 3);
+            assert_eq!(
+                r.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ref_logits[i]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                "step {i}: Fixed(3) must match forward_token"
+            );
+        }
+
+        let mut ref1 = InklingModel::new(load_tiny_instance(64), 1).expect("ref 1");
+        let mut adapt1 = InklingModel::new(load_tiny_instance(64), 3).expect("adapt 1");
+        for (i, &tok) in prompt.iter().chain(&decode).enumerate() {
+            let want = ref1.forward_token(tok).expect("ref1 tok");
+            let got = adapt1
+                .forward_token_adaptive(
+                    tok,
+                    AdaptiveExitRule::Fixed(1),
+                    KvSkipPolicy::CopyForwardShift,
+                )
+                .expect("adapt1 tok");
+            assert_eq!(got.executed_passes, 1);
+            assert_eq!(
+                got.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "step {i}: Fixed(1) from position 0 must match 1-pass forward_token"
+            );
+        }
+
+        // Mixed-depth KV policy smoke & discrimination check.
+        let schedule = [3usize, 1, 2, 1, 3, 2];
+        let mut policy_outputs = Vec::new();
+        for policy in [
+            KvSkipPolicy::CopyForwardShift,
+            KvSkipPolicy::CopyForwardFull,
+            KvSkipPolicy::MaskedSkip,
+            KvSkipPolicy::UnmaskedSkip,
+        ] {
+            let mut m = InklingModel::new(load_tiny_instance(64), 3).expect("mixed");
+            m.prefill(&prompt).expect("prefill mixed");
+            let mut last = Vec::new();
+            for (&d, &tok) in schedule.iter().zip([9i32, 4, 8, 6, 3, 7].iter()) {
+                let r = m
+                    .forward_token_adaptive(tok, AdaptiveExitRule::Fixed(d), policy)
+                    .expect("mixed step");
+                assert_eq!(r.executed_passes, d);
+                assert!(r.logits.iter().all(|v| v.is_finite()));
+                last = r.logits;
+            }
+            policy_outputs.push(last);
+        }
+        // MaskedSkip and UnmaskedSkip must differ on later full-pass tokens.
+        assert_ne!(
+            policy_outputs[2], policy_outputs[3],
+            "MaskedSkip must diverge from UnmaskedSkip when skipped tokens precede a 3-pass token"
+        );
+    }
+
+    #[test]
+    fn adaptive_rules_non_exiting_match_reference_and_triggering_exit_early() {
+        let prompt = [3i32, 7, 11, 5];
+        let decode = [9i32, 4, 8];
+
+        let mut ref_model = InklingModel::new(load_tiny_instance(64), 3).expect("ref 3");
+        ref_model.prefill(&prompt).expect("prefill ref");
+        let ref_logits: Vec<Vec<f32>> = decode
+            .iter()
+            .map(|&tok| ref_model.forward_token(tok).expect("ref tok"))
+            .collect();
+
+        // Thresholds that never trigger early exit must run all 3 passes and
+        // match `forward_token` bit-for-bit, including rules that run
+        // speculative probes and roll back post-loop conv states.
+        let never_exit_rules = [
+            AdaptiveExitRule::ResidualRelL2 {
+                p1_max: 0.0,
+                p2_max: 0.0,
+            },
+            AdaptiveExitRule::ResidualCosine {
+                p1_min: 2.0,
+                p2_min: 2.0,
+            },
+            AdaptiveExitRule::PooledRelL2 {
+                p1_max: 0.0,
+                p2_max: 0.0,
+            },
+            AdaptiveExitRule::MsgGateDelta {
+                p1_max: 0.0,
+                p2_max: 0.0,
+            },
+            AdaptiveExitRule::DirectLogitMargin {
+                p1_min: f32::INFINITY,
+                p2_min: f32::INFINITY,
+            },
+            AdaptiveExitRule::DirectLogitAgree {
+                p1_min: f32::INFINITY,
+                p2_min: f32::INFINITY,
+            },
+            AdaptiveExitRule::PostLoopMargin {
+                p1_min: f32::INFINITY,
+                p2_min: f32::INFINITY,
+            },
+        ];
+        for rule in never_exit_rules {
+            let mut m = InklingModel::new(load_tiny_instance(64), 3).expect("model");
+            m.prefill(&prompt).expect("prefill");
+            for (i, &tok) in decode.iter().enumerate() {
+                let r = m
+                    .forward_token_adaptive(tok, rule, KvSkipPolicy::MaskedSkip)
+                    .expect("step");
+                assert_eq!(r.executed_passes, 3, "rule {rule:?} step {i}");
+                assert_eq!(
+                    r.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    ref_logits[i]
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    "rule {rule:?} step {i}: non-exiting path must match forward_token"
+                );
+            }
+        }
+
+        // Permissive pass-1 thresholds must exit after pass 1 with finite logits.
+        let exit_p1_rules = [
+            AdaptiveExitRule::ResidualRelL2 {
+                p1_max: 1e6,
+                p2_max: 0.0,
+            },
+            AdaptiveExitRule::ResidualCosine {
+                p1_min: -2.0,
+                p2_min: 2.0,
+            },
+            AdaptiveExitRule::PooledRelL2 {
+                p1_max: 1e6,
+                p2_max: 0.0,
+            },
+            AdaptiveExitRule::MsgGateDelta {
+                p1_max: 1e6,
+                p2_max: 0.0,
+            },
+            AdaptiveExitRule::DirectLogitMargin {
+                p1_min: 1e-9,
+                p2_min: 0.0,
+            },
+            AdaptiveExitRule::PostLoopMargin {
+                p1_min: 1e-9,
+                p2_min: 0.0,
+            },
+        ];
+        for rule in exit_p1_rules {
+            let mut m = InklingModel::new(load_tiny_instance(64), 3).expect("model");
+            m.prefill(&prompt).expect("prefill");
+            let r = m
+                .forward_token_adaptive(decode[0], rule, KvSkipPolicy::MaskedSkip)
+                .expect("step");
+            assert_eq!(r.executed_passes, 1, "rule {rule:?} should exit at pass 1");
+            assert!(r.logits.iter().all(|v| v.is_finite()));
+        }
+
+        // Permissive pass-2 thresholds (pass-1 disabled) must exit after pass 2.
+        let exit_p2_rules = [
+            AdaptiveExitRule::ResidualRelL2 {
+                p1_max: 0.0,
+                p2_max: 1e6,
+            },
+            AdaptiveExitRule::ResidualCosine {
+                p1_min: 2.0,
+                p2_min: -2.0,
+            },
+            AdaptiveExitRule::PooledRelL2 {
+                p1_max: 0.0,
+                p2_max: 1e6,
+            },
+            AdaptiveExitRule::MsgGateDelta {
+                p1_max: 0.0,
+                p2_max: 1e6,
+            },
+            AdaptiveExitRule::DirectLogitMargin {
+                p1_min: 0.0,
+                p2_min: 1e-9,
+            },
+            AdaptiveExitRule::PostLoopMargin {
+                p1_min: 0.0,
+                p2_min: 1e-9,
+            },
+        ];
+        for rule in exit_p2_rules {
+            let mut m = InklingModel::new(load_tiny_instance(64), 3).expect("model");
+            m.prefill(&prompt).expect("prefill");
+            let r = m
+                .forward_token_adaptive(decode[0], rule, KvSkipPolicy::MaskedSkip)
+                .expect("step");
+            assert_eq!(r.executed_passes, 2, "rule {rule:?} should exit at pass 2");
+            assert!(r.logits.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn adaptive_masked_skip_preserves_validity_across_checkpoint_and_prefill() {
+        let prompt = [3i32, 7, 11];
+        let mut m = InklingModel::new(load_tiny_instance(64), 3).expect("model");
+        m.prefill(&prompt).expect("prefill");
+        m.forward_token_adaptive(9, AdaptiveExitRule::Fixed(1), KvSkipPolicy::MaskedSkip)
+            .expect("skip tok");
+        let saved_pos = m.position();
+        m.checkpoint();
+
+        // Advance with a second turn prefill and full-pass decode, then rewind
+        // and verify re-running produces bit-identical logits.
+        let turn2_prefill_a = m.prefill(&[4, 8]).expect("turn2 prefill a");
+        let turn2_dec_a = m.forward_token(6).expect("turn2 dec a");
+
+        assert!(m.rewind(saved_pos), "rewind to checkpoint");
+        let turn2_prefill_b = m.prefill(&[4, 8]).expect("turn2 prefill b");
+        let turn2_dec_b = m.forward_token(6).expect("turn2 dec b");
+
+        assert_eq!(
+            turn2_prefill_a
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            turn2_prefill_b
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "turn-2 prefill must match bit-for-bit after checkpoint rewind"
+        );
+        assert_eq!(
+            turn2_dec_a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            turn2_dec_b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "turn-2 decode must match bit-for-bit after checkpoint rewind"
+        );
     }
 }

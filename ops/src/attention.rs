@@ -108,8 +108,8 @@ fn scaled_dot(query: &[f32], key: &[f32], scaling: f32) -> f32 {
 /// Softmax over one head's scores, in place.
 ///
 /// `extra` is a logit that joins the denominator and carries no value: the
-/// attention sink. The scores hold exactly the keys the mask admits, so a
-/// masked key is absent rather than infinite.
+/// attention sink. Masked keys carry `-inf` so they receive weight `0.0`
+/// whenever at least one finite score or sink is present.
 fn attention_softmax(scores: &mut [f32], extra: Option<f32>) -> Result<(), String> {
     let mut max = extra.unwrap_or(f32::NEG_INFINITY);
     for &score in scores.iter() {
@@ -180,7 +180,20 @@ pub fn cached_attention(
     scores: &mut [f32],
     geometry: CachedAttentionGeometry,
 ) -> Result<(), String> {
-    cached_attention_heads(out, inputs, scores, geometry, 0..geometry.heads)
+    cached_attention_heads_inner(out, inputs, scores, geometry, 0..geometry.heads, None)
+}
+
+/// Like [`cached_attention`], masking out any key position `k` where
+/// `key_valid` is `Some` and `key_valid[k]` is `false` or `k >= key_valid.len()`
+/// (its score becomes `-inf`). Passing `None` matches [`cached_attention`].
+pub fn cached_attention_masked(
+    out: &mut [f32],
+    inputs: CachedAttentionInputs<'_>,
+    scores: &mut [f32],
+    geometry: CachedAttentionGeometry,
+    key_valid: Option<&[bool]>,
+) -> Result<(), String> {
+    cached_attention_heads_inner(out, inputs, scores, geometry, 0..geometry.heads, key_valid)
 }
 
 /// The same step over `heads` only.
@@ -198,6 +211,31 @@ pub fn cached_attention_heads(
     scores: &mut [f32],
     geometry: CachedAttentionGeometry,
     heads: core::ops::Range<usize>,
+) -> Result<(), String> {
+    cached_attention_heads_inner(out, inputs, scores, geometry, heads, None)
+}
+
+/// Like [`cached_attention_heads`], masking out any key position `k` where
+/// `key_valid` is `Some` and `key_valid[k]` is `false` or `k >= key_valid.len()`.
+/// Passing `None` matches [`cached_attention_heads`].
+pub fn cached_attention_heads_masked(
+    out: &mut [f32],
+    inputs: CachedAttentionInputs<'_>,
+    scores: &mut [f32],
+    geometry: CachedAttentionGeometry,
+    heads: core::ops::Range<usize>,
+    key_valid: Option<&[bool]>,
+) -> Result<(), String> {
+    cached_attention_heads_inner(out, inputs, scores, geometry, heads, key_valid)
+}
+
+fn cached_attention_heads_inner(
+    out: &mut [f32],
+    inputs: CachedAttentionInputs<'_>,
+    scores: &mut [f32],
+    geometry: CachedAttentionGeometry,
+    heads: core::ops::Range<usize>,
+    key_valid: Option<&[bool]>,
 ) -> Result<(), String> {
     let CachedAttentionInputs {
         query,
@@ -285,6 +323,10 @@ pub fn cached_attention_heads(
         let q_head = &query[head * head_dim..(head + 1) * head_dim];
         for (offset, score) in scores.iter_mut().enumerate() {
             let key = first_key + offset;
+            if key_valid.is_some_and(|valid| !valid.get(key).copied().unwrap_or(false)) {
+                *score = f32::NEG_INFINITY;
+                continue;
+            }
             let distance = position - key;
             let key_head =
                 &keys[key * stride + kv_head * head_dim..key * stride + (kv_head + 1) * head_dim];
@@ -920,5 +962,235 @@ mod tests {
             moved < 1e-6,
             "max|diff| {moved:e}: got {out:?}, want {want:?}"
         );
+    }
+
+    #[test]
+    fn cached_attention_masked_none_and_all_valid_match_unmasked() {
+        let geometry = CachedAttentionGeometry {
+            heads: 2,
+            kv_heads: 1,
+            head_dim: 2,
+            position: 3,
+            count: 1,
+            mask: AttentionMask::Causal,
+            scaling: 0.5,
+        };
+        let query = [0.2f32, -0.3, 0.4, 0.1];
+        let keys = [0.1f32, 0.5, -0.4, 0.2, 0.3, -0.1, 0.6, 0.2];
+        let values = [1.0f32, 2.0, -1.0, 0.5, 0.25, -0.75, 3.0, -2.0];
+        let sinks = [0.2f32, -0.1];
+        let inputs = CachedAttentionInputs {
+            query: &query,
+            keys: &keys,
+            values: &values,
+            sinks: Some(&sinks),
+            bias: None,
+        };
+        let mut unmasked = [0.0f32; 4];
+        let mut none_masked = [0.0f32; 4];
+        let mut all_valid = [0.0f32; 4];
+        let mut scores = [0.0f32; 4];
+
+        cached_attention(&mut unmasked, inputs, &mut scores, geometry).expect("unmasked");
+        cached_attention_masked(&mut none_masked, inputs, &mut scores, geometry, None)
+            .expect("none");
+        cached_attention_masked(
+            &mut all_valid,
+            inputs,
+            &mut scores,
+            geometry,
+            Some(&[true, true, true, true]),
+        )
+        .expect("all valid");
+
+        let unmasked_bits: Vec<u32> = unmasked.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(
+            none_masked.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            unmasked_bits
+        );
+        assert_eq!(
+            all_valid.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            unmasked_bits
+        );
+    }
+
+    #[test]
+    fn cached_attention_masked_excludes_invalid_keys_and_matches_head_split() {
+        const HEADS: usize = 4;
+        const KV_HEADS: usize = 2;
+        const HEAD_DIM: usize = 2;
+        const POSITION: usize = 4;
+        const WINDOW: usize = 4; // admits keys 1..=4
+        let stride = KV_HEADS * HEAD_DIM;
+        let query: Vec<f32> = (0..HEADS * HEAD_DIM)
+            .map(|i| 0.25 * i as f32 - 0.6)
+            .collect();
+        let keys: Vec<f32> = (0..(POSITION + 1) * stride)
+            .map(|i| ((i % 7) as f32 - 3.0) * 0.2)
+            .collect();
+        let values: Vec<f32> = (0..(POSITION + 1) * stride)
+            .map(|i| (i as f32) * 0.15 - 1.0)
+            .collect();
+        let sinks = [0.1f32, -0.3, 0.4, -0.2];
+        let states = [0.2f32, -0.1, 0.3, 0.5];
+        let table = [0.1f32, -0.2, 0.3, -0.4, 0.5];
+        let key_valid = [true, false, true, false, true];
+        let geometry = CachedAttentionGeometry {
+            heads: HEADS,
+            kv_heads: KV_HEADS,
+            head_dim: HEAD_DIM,
+            position: POSITION,
+            count: 1,
+            mask: AttentionMask::CausalWindow(WINDOW),
+            scaling: 0.5,
+        };
+        let inputs = CachedAttentionInputs {
+            query: &query,
+            keys: &keys,
+            values: &values,
+            sinks: Some(&sinks),
+            bias: Some((&states, &table, 1)),
+        };
+
+        let mut masked = [0.0f32; HEADS * HEAD_DIM];
+        let mut unmasked = [0.0f32; HEADS * HEAD_DIM];
+        let mut scores = [0.0f32; WINDOW];
+        cached_attention_masked(&mut masked, inputs, &mut scores, geometry, Some(&key_valid))
+            .expect("masked");
+        cached_attention(&mut unmasked, inputs, &mut scores, geometry).expect("unmasked");
+
+        // Scalar reference over only the valid keys inside the window (keys 2 and 4).
+        let mut want = [0.0f32; HEADS * HEAD_DIM];
+        let groups = HEADS / KV_HEADS;
+        let valid_keys = [2usize, 4usize];
+        for head in 0..HEADS {
+            let kv_head = head / groups;
+            let q = &query[head * HEAD_DIM..(head + 1) * HEAD_DIM];
+            let mut logits = Vec::with_capacity(valid_keys.len());
+            for &k in &valid_keys {
+                let k_slice =
+                    &keys[k * stride + kv_head * HEAD_DIM..k * stride + (kv_head + 1) * HEAD_DIM];
+                let dot: f64 = q
+                    .iter()
+                    .zip(k_slice)
+                    .map(|(&a, &b)| a as f64 * b as f64)
+                    .sum();
+                let dist = POSITION - k;
+                let bias = states[head] as f64 * table[dist] as f64;
+                logits.push(dot * geometry.scaling as f64 + bias);
+            }
+            let max = logits.iter().copied().fold(sinks[head] as f64, f64::max);
+            let mut denom = (sinks[head] as f64 - max).exp();
+            let weights: Vec<f64> = logits
+                .iter()
+                .map(|&l| {
+                    let w = (l - max).exp();
+                    denom += w;
+                    w
+                })
+                .collect();
+            for d in 0..HEAD_DIM {
+                let mut acc = 0.0f64;
+                for (&k, &w) in valid_keys.iter().zip(&weights) {
+                    acc += (w / denom) * values[k * stride + kv_head * HEAD_DIM + d] as f64;
+                }
+                want[head * HEAD_DIM + d] = acc as f32;
+            }
+        }
+
+        let max_err = masked
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let wrong_err = unmasked
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 1e-6 && wrong_err > 1e-2,
+            "masked residual {max_err:e}, unmasked error {wrong_err:e}"
+        );
+
+        // Head-sliced masked attention must match the full call bit-for-bit.
+        let mut split = [0.0f32; HEADS * HEAD_DIM];
+        cached_attention_heads_masked(
+            &mut split[..2 * HEAD_DIM],
+            inputs,
+            &mut scores,
+            geometry,
+            0..2,
+            Some(&key_valid),
+        )
+        .expect("heads 0..2");
+        cached_attention_heads_masked(
+            &mut split[2 * HEAD_DIM..],
+            inputs,
+            &mut scores,
+            geometry,
+            2..4,
+            Some(&key_valid),
+        )
+        .expect("heads 2..4");
+        assert_eq!(
+            split.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            masked.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn cached_attention_masked_all_invalid_handles_sink_presence() {
+        let geometry = CachedAttentionGeometry {
+            heads: 1,
+            kv_heads: 1,
+            head_dim: 2,
+            position: 1,
+            count: 1,
+            mask: AttentionMask::Causal,
+            scaling: 0.5,
+        };
+        let query = [1.0f32, 0.0];
+        let keys = [1.0f32, 0.0, 0.0, 1.0];
+        let values = [3.0f32, 4.0, 5.0, 6.0];
+        let mut out = [9.0f32; 2];
+        let mut scores = [0.0f32; 2];
+
+        // Without a sink, masking every key yields an empty denominator and errors.
+        let err = cached_attention_masked(
+            &mut out,
+            CachedAttentionInputs {
+                query: &query,
+                keys: &keys,
+                values: &values,
+                sinks: None,
+                bias: None,
+            },
+            &mut scores,
+            geometry,
+            Some(&[false, false]),
+        );
+        assert!(
+            err.is_err(),
+            "expected error when all keys are masked without sink"
+        );
+
+        // With a sink, all softmax mass goes to the sink and the value mixture is zero.
+        let sinks = [0.0f32];
+        cached_attention_masked(
+            &mut out,
+            CachedAttentionInputs {
+                query: &query,
+                keys: &keys,
+                values: &values,
+                sinks: Some(&sinks),
+                bias: None,
+            },
+            &mut scores,
+            geometry,
+            Some(&[false, false]),
+        )
+        .expect("sink absorbs all mass");
+        assert_eq!(out, [0.0, 0.0]);
     }
 }
