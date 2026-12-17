@@ -3262,3 +3262,98 @@ fn bench_separate_moe_rows() {
         );
     }
 }
+
+#[test]
+fn moe_routed_rows_splits_experts_and_validates_inputs() {
+    use crate::runtime::{MoEExpert, MoEExperts};
+
+    let hidden = 32usize;
+    let moe = 16usize;
+    let experts = 4usize;
+    let top_k = 2usize;
+    let seq = 8usize;
+
+    let f32_weight = |name: &str, rows: usize, cols: usize, seed: usize| {
+        let mut raw = Vec::with_capacity(rows * cols * 4);
+        for i in 0..rows * cols {
+            let v = (((i * (seed + 5) + seed * 11) % 97) as f32 - 48.0) * 0.03;
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        Weight::Dense {
+            name: name.to_string(),
+            mat: Mat::from_owned_raw(rows, cols, DType::F32, raw).expect("f32"),
+        }
+    };
+
+    let block = MoELayer {
+        router: f32_weight("router", experts, hidden, 1),
+        expert_bias: LoadedVec {
+            name: String::new(),
+            dtype: DType::F32,
+            values: vec![0.0; experts],
+        },
+        shared: None,
+        experts: MoEExperts::Separate(
+            (0..experts)
+                .map(|e| MoEExpert {
+                    up: f32_weight(&format!("up_{e}"), moe, hidden, 10 + e * 3),
+                    gate: f32_weight(&format!("gate_{e}"), moe, hidden, 11 + e * 3),
+                    down: f32_weight(&format!("down_{e}"), hidden, moe, 12 + e * 3),
+                })
+                .collect(),
+        ),
+        activation: MoEActivation::Silu,
+        router_score: mantle_ops::routing::RouterScore::Softmax,
+        top_k,
+        route_scale: 1.0,
+        norm_eps: 0.0,
+    };
+
+    assert!(moe_routed_rows_supported(&block));
+
+    let xs: Vec<f32> = (0..seq * hidden)
+        .map(|i| ((i as f32) * 0.13 - 0.7).sin())
+        .collect();
+    let mut want = vec![0.0f32; seq * hidden];
+    moe_block_seq(&block, hidden, &xs, &mut want).expect("full moe_block_seq");
+
+    let (q16_len, sc_len) = moe_quant_scratch(&block).expect("scratch");
+    let mut q16 = vec![0i16; q16_len];
+    let mut sc = vec![0.0f32; sc_len];
+    let all = route_moe_seq(&block, hidden, &xs, top_k, &mut q16, &mut sc).expect("route");
+    let left: Vec<_> = all.iter().copied().filter(|&(e, _, _)| e < 2).collect();
+    let right: Vec<_> = all.iter().copied().filter(|&(e, _, _)| e >= 2).collect();
+
+    let mut split = vec![0.0f32; seq * hidden];
+    assert!(moe_routed_rows(&block, hidden, &xs, &mut split, &left).expect("left half"));
+    assert!(moe_routed_rows(&block, hidden, &xs, &mut split, &right).expect("right half"));
+
+    let diff = split
+        .iter()
+        .zip(&want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(scale > 1e-3, "non-trivial output: {scale:.2e}");
+    assert!(
+        diff < 1e-5 * scale,
+        "split sum differs from full moe_block_seq: diff={diff:.2e}, scale={scale:.2e}"
+    );
+
+    // Validation errors: unsorted selections, out-of-range expert/row, bad shapes.
+    let mut scratch_out = vec![0.0f32; seq * hidden];
+    assert!(
+        moe_routed_rows(
+            &block,
+            hidden,
+            &xs,
+            &mut scratch_out,
+            &[(2, 0, 1.0), (1, 0, 1.0)]
+        )
+        .is_err()
+    );
+    assert!(moe_routed_rows(&block, hidden, &xs, &mut scratch_out, &[(experts, 0, 1.0)]).is_err());
+    assert!(moe_routed_rows(&block, hidden, &xs, &mut scratch_out, &[(0, seq, 1.0)]).is_err());
+    assert!(moe_routed_rows(&block, 0, &xs, &mut scratch_out, &[]).is_err());
+    assert!(moe_routed_rows(&block, hidden, &xs, &mut scratch_out[..hidden], &[]).is_err());
+}

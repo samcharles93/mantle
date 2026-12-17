@@ -5135,42 +5135,7 @@ pub fn moe_block_seq(
     let mut quant_q16 = vec![0i16; quant_q16_len];
     let mut quant_scales = vec![0.0f32; quant_scales_len];
 
-    enum GroupedKind<'a> {
-        Separate(&'a [crate::runtime::MoEExpert]),
-        DenseStacked(&'a crate::runtime::StackedExperts, &'a Mat, &'a Mat),
-        QuantStacked(&'a crate::runtime::StackedExperts, &'a Mat, &'a Mat),
-        NativeStacked(
-            &'a crate::runtime::StackedExperts,
-            &'a NativeExpertMat,
-            &'a NativeExpertMat,
-        ),
-    }
-
-    let grouped = if crate::taps::is_active() {
-        None
-    } else {
-        match &block.experts {
-            MoEExperts::Separate(expert_list) => Some(GroupedKind::Separate(expert_list)),
-            MoEExperts::Stacked(stacked) => match (&stacked.gate_up, &stacked.down) {
-                (StackedMat::Native(gate_up), StackedMat::Native(down)) => {
-                    Some(GroupedKind::NativeStacked(stacked.as_ref(), gate_up, down))
-                }
-                (StackedMat::Dense(gate_up), StackedMat::Dense(down))
-                    if matches!(gate_up.dtype, DType::F32 | DType::F16 | DType::BF16)
-                        && matches!(down.dtype, DType::F32 | DType::F16 | DType::BF16) =>
-                {
-                    Some(GroupedKind::DenseStacked(stacked.as_ref(), gate_up, down))
-                }
-                (StackedMat::Quant(gate_up), StackedMat::Quant(down))
-                    if can_batch_quant(&mat_quant_mat(gate_up))
-                        && can_batch_quant(&mat_quant_mat(down)) =>
-                {
-                    Some(GroupedKind::QuantStacked(stacked.as_ref(), gate_up, down))
-                }
-                _ => None,
-            },
-        }
-    };
+    let grouped = moe_grouped_kind(block);
 
     let Some(grouped) = grouped else {
         let (intermediate, gate_up_len) = moe_scratch_widths(block);
@@ -5224,10 +5189,117 @@ pub fn moe_block_seq(
     }
 
     let selections = route_moe_seq(block, hidden, xs, limit, &mut quant_q16, &mut quant_scales)?;
+    run_moe_grouped(grouped, block, out, xs, hidden, &selections)
+}
 
+/// Adds the routed experts' contributions for `selections` to `out`, which
+/// holds `xs.len() / hidden` rows, without routing: each selection is
+/// `(expert, row, weight)`, sorted by expert and then row. The shared expert
+/// is not run.
+///
+/// This is the half of [`moe_block_seq`] after the router, for a caller that
+/// routed elsewhere and evaluates only some experts here. Returns `Ok(false)`,
+/// leaving `out` untouched, when the layer's expert layout has no grouped
+/// kernel; such a caller must evaluate those experts another way.
+pub fn moe_routed_rows(
+    block: &MoELayer,
+    hidden: usize,
+    xs: &[f32],
+    out: &mut [f32],
+    selections: &[(usize, usize, f32)],
+) -> Result<bool, ForwardError> {
+    if hidden == 0 || !xs.len().is_multiple_of(hidden) || out.len() != xs.len() {
+        return Err(shape_error(
+            "moe routed rows",
+            "input and output must be whole hidden rows",
+        ));
+    }
+    let rows = xs.len() / hidden;
+    let experts = block.experts.len();
+    if let Some(&(expert, row, _)) = selections
+        .iter()
+        .find(|&&(expert, row, _)| expert >= experts || row >= rows)
+    {
+        return Err(shape_error(
+            "moe routed rows",
+            format!(
+                "selection (expert {expert}, row {row}) outside {experts} experts and {rows} rows"
+            ),
+        ));
+    }
+    if !selections.is_sorted_by_key(|&(expert, row, _)| (expert, row)) {
+        return Err(shape_error(
+            "moe routed rows",
+            "selections must be sorted by expert, then row",
+        ));
+    }
+    let Some(grouped) = moe_grouped_kind(block) else {
+        return Ok(false);
+    };
+    run_moe_grouped(grouped, block, out, xs, hidden, selections)?;
+    Ok(true)
+}
+
+/// Whether [`moe_routed_rows`] can evaluate `block`'s experts right now: the
+/// layout has a grouped kernel and no activation capture is open.
+pub fn moe_routed_rows_supported(block: &MoELayer) -> bool {
+    moe_grouped_kind(block).is_some()
+}
+
+enum GroupedKind<'a> {
+    Separate(&'a [crate::runtime::MoEExpert]),
+    DenseStacked(&'a crate::runtime::StackedExperts, &'a Mat, &'a Mat),
+    QuantStacked(&'a crate::runtime::StackedExperts, &'a Mat, &'a Mat),
+    NativeStacked(
+        &'a crate::runtime::StackedExperts,
+        &'a NativeExpertMat,
+        &'a NativeExpertMat,
+    ),
+}
+
+/// The grouped kernel family for `block`'s experts, or `None` when an
+/// activation capture is open or the stacked layout mixes dtypes the batched
+/// kernels cannot take, in which case the per-token path must run.
+fn moe_grouped_kind(block: &MoELayer) -> Option<GroupedKind<'_>> {
+    if crate::taps::is_active() {
+        None
+    } else {
+        match &block.experts {
+            MoEExperts::Separate(expert_list) => Some(GroupedKind::Separate(expert_list)),
+            MoEExperts::Stacked(stacked) => match (&stacked.gate_up, &stacked.down) {
+                (StackedMat::Native(gate_up), StackedMat::Native(down)) => {
+                    Some(GroupedKind::NativeStacked(stacked.as_ref(), gate_up, down))
+                }
+                (StackedMat::Dense(gate_up), StackedMat::Dense(down))
+                    if matches!(gate_up.dtype, DType::F32 | DType::F16 | DType::BF16)
+                        && matches!(down.dtype, DType::F32 | DType::F16 | DType::BF16) =>
+                {
+                    Some(GroupedKind::DenseStacked(stacked.as_ref(), gate_up, down))
+                }
+                (StackedMat::Quant(gate_up), StackedMat::Quant(down))
+                    if can_batch_quant(&mat_quant_mat(gate_up))
+                        && can_batch_quant(&mat_quant_mat(down)) =>
+                {
+                    Some(GroupedKind::QuantStacked(stacked.as_ref(), gate_up, down))
+                }
+                _ => None,
+            },
+        }
+    }
+}
+
+fn run_moe_grouped(
+    grouped: GroupedKind<'_>,
+    block: &MoELayer,
+    out: &mut [f32],
+    xs: &[f32],
+    hidden: usize,
+    selections: &[(usize, usize, f32)],
+) -> Result<(), ForwardError> {
+    let experts = block.experts.len();
     match grouped {
         GroupedKind::Separate(expert_list) => {
-            run_moe_separate_grouped(out, xs, hidden, expert_list, block.activation, &selections)
+            run_moe_separate_grouped(out, xs, hidden, expert_list, block.activation, selections)
         }
         GroupedKind::DenseStacked(stacked, gate_up, down) => run_moe_dense_stacked_grouped(
             out,
@@ -5238,7 +5310,7 @@ pub fn moe_block_seq(
             gate_up,
             down,
             block.activation,
-            &selections,
+            selections,
         ),
         GroupedKind::QuantStacked(stacked, gate_up_mat, down_mat) => run_moe_quant_grouped(
             out,
@@ -5251,7 +5323,7 @@ pub fn moe_block_seq(
             mat_quant_mat(gate_up_mat),
             mat_quant_mat(down_mat),
             block.activation,
-            &selections,
+            selections,
         ),
         GroupedKind::NativeStacked(stacked, gate_up, down) => run_moe_native_grouped(
             out,
@@ -5260,7 +5332,7 @@ pub fn moe_block_seq(
             stacked,
             gate_up,
             down,
-            &selections,
+            selections,
             block.activation,
         ),
     }

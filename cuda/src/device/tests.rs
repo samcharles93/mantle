@@ -2026,6 +2026,110 @@ fn synthetic_stacked_nq4_moe(
     }
 }
 
+/// A streamed prefill whose experts are split between the CPU and the pool,
+/// all of them or about half by the split's own balance, must match the
+/// all-CPU reference as closely as the all-streamed run does. The synthetic
+/// experts are tiny, so the measured rates would never split; the rates here
+/// are chosen so each split mode is what the policy picks.
+#[test]
+fn host_routed_split_prefill_matches_cpu() {
+    let Ok(cuda) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let blas = super::Blas::new(&cuda).expect("blas");
+    let hidden = 64usize;
+    let width = 32usize;
+    let experts = 8usize;
+    let top_k = 2usize;
+    let n = 300usize;
+    let moe_no_shared = synthetic_stacked_nq4_moe(hidden, width, experts, top_k);
+    let mut moe_with_shared = moe_no_shared.clone();
+    moe_with_shared.shared = Some(mantle_engine::runtime::MoEShared {
+        gate: seeded_f32_weight("shared.gate", width, hidden, 911, 0.2),
+        up: seeded_f32_weight("shared.up", width, hidden, 919, 0.2),
+        down: seeded_f32_weight("shared.down", hidden, width, 929, 0.2),
+        intermediate: width,
+        output_gate: None,
+    });
+    let xs: Vec<f32> = (0..n * hidden)
+        .map(|i| ((i as f32) * 0.037 - 1.2).cos() * 0.6)
+        .collect();
+    let other: Vec<f32> = (0..n * hidden)
+        .map(|i| ((i as f32) * 0.051 + 0.4).sin() * 0.6)
+        .collect();
+    let gemm = super::prefill::Gemm::new(&cuda, &blas, super::MmaTerms::One);
+
+    for (with_shared, moe) in [(false, &moe_no_shared), (true, &moe_with_shared)] {
+        let mut cache = std::collections::HashMap::new();
+        let mut cpu =
+            super::HostRoutedFfn::new(&cuda, moe.clone(), hidden, false, false, 0, &mut cache)
+                .expect("cpu HostRoutedFfn");
+        let run_cpu = |cpu: &mut super::HostRoutedFfn, input: &[f32]| {
+            let norm = cuda.alloc_from(input).expect("norm");
+            let mut out = cuda.alloc_f32(n * hidden).expect("out");
+            let mut scratch = super::MoeBatchScratch::default();
+            cpu.run_batch_with_shared(&gemm, &mut scratch, &norm, &mut out, n)
+                .expect("cpu prefill");
+            let mut host = vec![0.0f32; n * hidden];
+            out.download(&cuda, &mut host).expect("download cpu");
+            host
+        };
+        let want = run_cpu(&mut cpu, &xs);
+        let wrong = run_cpu(&mut cpu, &other);
+        let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let wrong_input = mantle_testkit::max_abs_diff_checked(&wrong, &want, "wrong input");
+
+        for mode in ["all host", "balanced"] {
+            let mut pooled = super::HostRoutedFfn::new(
+                &cuda,
+                moe.clone(),
+                hidden,
+                false,
+                with_shared,
+                4,
+                &mut cache,
+            )
+            .expect("pooled HostRoutedFfn");
+            let pool = pooled.pool.as_mut().expect("expert pool");
+            let expert_bytes = pool.table.byte_len() / pool.table.cap();
+            // One streamed expert costs a second. Host rows cost nothing
+            // ("all host") or 1/100 s, so an expert with about 75 rows costs
+            // 0.75 s and the balance falls near half the experts.
+            let row_secs = if mode == "all host" { 1e-9 } else { 1e-2 };
+            pool.split_rates = crate::moe::SplitRates {
+                stream_bytes_per_sec: expert_bytes as f64,
+                host_expert_bytes_per_sec: f64::INFINITY,
+                host_slot_macs_per_sec: (3 * hidden * width) as f64 / row_secs,
+                host_fixed_secs: 0.0,
+            };
+            let norm = cuda.alloc_from(&xs).expect("norm");
+            let mut out = cuda.alloc_f32(n * hidden).expect("out");
+            let mut scratch = super::MoeBatchScratch::default();
+            pooled
+                .run_batch_streamed(&gemm, &mut scratch, &norm, &mut out, n, true)
+                .expect("split prefill");
+            let mut got = vec![0.0f32; n * hidden];
+            out.download(&cuda, &mut got).expect("download split");
+            let diff = mantle_testkit::max_abs_diff_checked(&got, &want, "split prefill");
+            eprintln!(
+                "split prefill ({mode}, shared={with_shared}): diff={diff:.2e}, wrong input={wrong_input:.2e}, scale={scale:.2e}"
+            );
+            assert!(
+                diff < 2e-2 * scale && diff * 20.0 < wrong_input,
+                "split prefill ({mode}, shared={with_shared}): diff {diff:.2e}, scale {scale:.2e}, wrong input {wrong_input:.2e}"
+            );
+            let pool = pooled.pool.as_ref().expect("pool");
+            assert_eq!(
+                pool.counts.iter().sum::<u64>(),
+                (n * top_k) as u64,
+                "a split prefill still counts every route slot ({mode})"
+            );
+        }
+    }
+}
+
 #[test]
 fn host_routed_expert_pool_matches_cpu_prefill_and_decode() {
     let Ok(cuda) = Cuda::new() else {

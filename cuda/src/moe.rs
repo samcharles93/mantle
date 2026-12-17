@@ -15,7 +15,9 @@ use crate::{
     quant_decode_quantize_x_rht64_batch, small_bf16_matvec_f32,
 };
 use mantle_engine::RouterScore;
+use mantle_engine::forward::{moe_routed_rows, moe_routed_rows_supported};
 use mantle_engine::model::Mat;
+use mantle_engine::runtime::MoELayer;
 
 use mcf::{ExpertFormat, NativeExpertLayout};
 
@@ -4607,6 +4609,176 @@ fn enqueue_pooled_chunk(
     Ok(did_async)
 }
 
+/// A host-resident routed layer whose experts may be split between the CPU
+/// and the streamed device pool within one batch.
+#[derive(Clone, Copy)]
+pub struct HostExpertSplit<'a> {
+    /// The layer as the CPU evaluates it, sharing the pool's expert weights.
+    pub block: &'a MoELayer,
+    pub rates: SplitRates,
+}
+
+/// The throughputs [`choose_host_experts`] balances the two sides with.
+///
+/// shortcut: the split uses fixed rates measured on one machine, so the same
+/// routing always splits the same way and output does not depend on timing.
+/// A host with different PCIe or memory bandwidth gets a split that is
+/// correct but not balanced until its rates are measured.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SplitRates {
+    /// Expert bytes per second the streamed pool moves, staging copy and DMA
+    /// together, while the host kernels run beside it.
+    pub stream_bytes_per_sec: f64,
+    /// Bytes per second the CPU grouped kernels read an expert at.
+    pub host_expert_bytes_per_sec: f64,
+    /// Multiply-accumulates per second of the CPU grouped kernels for routed
+    /// rows (gate, up and down).
+    pub host_slot_macs_per_sec: f64,
+    /// Seconds of fixed cost for taking any experts to the host: downloading
+    /// the activations and weights, the thread, and adding the rows back.
+    pub host_fixed_secs: f64,
+}
+
+impl SplitRates {
+    /// Measured with Qwen4-35B-A3B on an i5-12500H (DDR4-3200, 12 threads)
+    /// and an RTX 3050 Laptop at PCIe 4.0 x8. Alone the pool streams about
+    /// 9.3 GB/s (1.77 MB of expert every 0.19 ms), but its staging copy runs
+    /// on the thread that drives the device and slows to about a third of that
+    /// while the CPU kernels saturate memory; a sweep of 0.7x to 7x around the
+    /// stand-alone rate put the shortest prefill at 3.1 GB/s for prompts of
+    /// 18 to 3,067 tokens. The CPU rates are 18.4 us per `3 * 2048 * 512`
+    /// slot and a 1.77 MB expert read at about 30 GB/s.
+    pub const MEASURED: Self = Self {
+        stream_bytes_per_sec: 3.1e9,
+        host_expert_bytes_per_sec: 30e9,
+        host_slot_macs_per_sec: 1.71e11,
+        host_fixed_secs: 0.5e-3,
+    };
+}
+
+/// Picks the experts the CPU evaluates while the device streams the rest.
+///
+/// A streamed expert costs its transfer whatever its row count; a host expert
+/// costs one read of its weights plus compute per routed row. The CPU takes
+/// the least-routed experts, in `(count, id)` order, for as long as that
+/// shortens the slower of the two sides, since both run at once. The result
+/// depends only on its arguments, so the same routing always splits the same
+/// way.
+fn choose_host_experts(
+    counts: &[usize],
+    expert_bytes: usize,
+    slot_macs: usize,
+    rates: &SplitRates,
+) -> Vec<bool> {
+    let stream = expert_bytes as f64 / rates.stream_bytes_per_sec;
+    let read = expert_bytes as f64 / rates.host_expert_bytes_per_sec;
+    let per_row = slot_macs as f64 / rates.host_slot_macs_per_sec;
+    let mut order: Vec<usize> = (0..counts.len()).filter(|&e| counts[e] > 0).collect();
+    order.sort_unstable_by_key(|&e| (counts[e], e));
+    let mut on_host = vec![false; counts.len()];
+    let mut device = stream * order.len() as f64;
+    let mut host = rates.host_fixed_secs;
+    for e in order {
+        let next_host = host + read + per_row * counts[e] as f64;
+        let next_device = device - stream;
+        if next_host.max(next_device) >= host.max(device) {
+            break;
+        }
+        on_host[e] = true;
+        host = next_host;
+        device = next_device;
+    }
+    on_host
+}
+
+/// The host share of a split batch: the batch's activations and the
+/// `(expert, row, weight)` selections the CPU evaluates.
+struct HostExpertWork<'a> {
+    block: &'a MoELayer,
+    xs: Vec<f32>,
+    selections: Vec<(usize, usize, f32)>,
+}
+
+impl HostExpertWork<'_> {
+    /// The selected experts' weighted rows, `xs.len()` values, zero where no
+    /// host expert was routed.
+    fn run(&self, hidden: usize) -> Result<Vec<f32>, CudaError> {
+        const OP: &str = "host expert split";
+        let mut rows = vec![0.0f32; self.xs.len()];
+        match moe_routed_rows(self.block, hidden, &self.xs, &mut rows, &self.selections) {
+            Ok(true) => Ok(rows),
+            Ok(false) => Err(CudaError::invalid(
+                OP,
+                "expert layout lost its grouped kernel mid-batch",
+            )),
+            Err(error) => Err(CudaError::invalid(OP, error.to_string())),
+        }
+    }
+}
+
+/// Splits the routed batch whose indices are in `host.indices`: experts the
+/// CPU should take are removed from the device's routing (their slots become
+/// `-1`, which the grouping and the weighted reduce both skip) and returned
+/// as host work. `None` leaves every expert on the device.
+#[allow(clippy::too_many_arguments)]
+fn take_host_experts<'a>(
+    cuda: &Cuda,
+    split: HostExpertSplit<'a>,
+    pool: &TableExpertPool,
+    x: &DeviceBuffer,
+    bufs: &mut TableBatchBufs,
+    host: &mut HostGroupScratch,
+    n: usize,
+    top_k: usize,
+) -> Result<Option<HostExpertWork<'a>>, CudaError> {
+    let experts = pool.experts();
+    let hidden = pool.hidden();
+    if !moe_routed_rows_supported(split.block) || split.block.experts.len() != experts {
+        return Ok(None);
+    }
+    let mut routed = vec![0usize; experts];
+    for &eid in &host.indices {
+        if let Ok(e) = usize::try_from(eid)
+            && e < experts
+        {
+            routed[e] += 1;
+        }
+    }
+    let expert_bytes = pool.byte_len() / pool.cap().max(1);
+    let on_host = choose_host_experts(
+        &routed,
+        expert_bytes,
+        3 * hidden * pool.intermediate(),
+        &split.rates,
+    );
+    if !on_host.contains(&true) {
+        return Ok(None);
+    }
+    let mut weights = vec![0.0f32; n * top_k];
+    bufs.weights.download_f32_prefix(cuda, &mut weights)?;
+    let mut xs = vec![0.0f32; n * hidden];
+    x.download_f32_prefix(cuda, &mut xs)?;
+    let mut selections = Vec::new();
+    for (slot, eid) in host.indices.iter_mut().enumerate() {
+        let Ok(e) = usize::try_from(*eid) else {
+            continue;
+        };
+        if e < experts && on_host[e] {
+            if weights[slot] != 0.0 {
+                selections.push((e, slot / top_k, weights[slot]));
+            }
+            *eid = -1;
+        }
+    }
+    selections.sort_unstable_by_key(|&(expert, row, _)| (expert, row));
+    bufs.indices.upload_i32_prefix(cuda, &host.indices)?;
+    Ok(Some(HostExpertWork {
+        block: split.block,
+        xs,
+        selections,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn routed_table_pooled_chunk(
     cuda: &Cuda,
@@ -4629,6 +4801,7 @@ fn routed_table_pooled_chunk(
     n: usize,
     accumulate: bool,
     counts: &mut [u64],
+    host_split: Option<HostExpertSplit<'_>>,
 ) -> Result<(), CudaError> {
     const OP: &str = "routed_table_ffn_batch_pooled";
     let hidden = pool.hidden();
@@ -4664,12 +4837,237 @@ fn routed_table_pooled_chunk(
 
     host.indices.resize(n * top_k, 0);
     bufs.indices.download_i32_prefix(cuda, &mut host.indices)?;
-    let grouped = build_expert_groups(host, n, top_k, experts);
-    for (total, &c) in counts.iter_mut().zip(&host.counts) {
-        *total += c as u64;
+    for &eid in &host.indices {
+        if let Ok(e) = usize::try_from(eid)
+            && e < experts
+        {
+            counts[e] += 1;
+        }
     }
-    if grouped.num_tiles == 0 {
-        return weighted_reduce_batch(
+    let host_work = match host_split {
+        Some(split) => take_host_experts(cuda, split, pool, x, bufs, host, n, top_k)?,
+        None => None,
+    };
+    let mut device_part = || -> Result<(), CudaError> {
+        let grouped = build_expert_groups(host, n, top_k, experts);
+        if grouped.num_tiles == 0 {
+            return weighted_reduce_batch(
+                cuda,
+                out,
+                &bufs.expert_out,
+                Some(&bufs.indices),
+                &bufs.weights,
+                n,
+                top_k,
+                experts,
+                hidden,
+                accumulate,
+            );
+        }
+
+        let num_tiles = grouped.num_tiles;
+        let double_buffer = pool.can_double_buffer();
+        let step = if double_buffer {
+            pool.cap() / 2
+        } else {
+            pool.cap()
+        };
+        let mut chunks: Vec<PooledChunkWork> = Vec::new();
+        let mut tile0 = 0usize;
+        let mut row0 = 0usize;
+        let mut max_chunk_rows = 0usize;
+        for (chunk_idx, base) in (0..experts).step_by(step).enumerate() {
+            let end = (base + step).min(experts);
+            let mut ids = Vec::with_capacity(end - base);
+            let mut tiles = 0usize;
+            let mut rows = 0usize;
+            for (e, &c) in host.counts.iter().enumerate().take(end).skip(base) {
+                if c > 0 {
+                    ids.push(e);
+                    rows += c;
+                    tiles += c.div_ceil(MOE_BATCH_TILE_M);
+                }
+            }
+            let (tile_off, row_off) = (tile0, row0);
+            tile0 += tiles;
+            row0 += rows;
+            if tiles == 0 {
+                continue;
+            }
+            // Rebase this chunk's tile offsets to `0..rows` so `gate_up`, `act_xq`,
+            // and `act_xs` only hold one chunk's rows at a time.
+            let row_off_i32 = i32::try_from(row_off)
+                .map_err(|_| CudaError::invalid(OP, "chunk row offset overflows i32"))?;
+            for t in tile_off..tile_off + tiles {
+                host.plan[num_tiles + t] -= row_off_i32;
+            }
+            max_chunk_rows = max_chunk_rows.max(rows);
+            chunks.push(PooledChunkWork {
+                ids,
+                tile_off,
+                tiles,
+                row_off,
+                rows,
+                bank: if double_buffer { chunk_idx & 1 } else { 0 },
+            });
+        }
+        bufs.ensure_gate_up_rows(cuda, max_chunk_rows, width)?;
+        if transfer_slot.is_none() {
+            *transfer_slot = Some(StreamTransfer::new()?);
+        }
+        // Guard both VRAM banks against any prior work still queued on `cuda.stream`
+        // before launching activation quantisation so chunk 0's H2D overlaps with it.
+        if let Some(transfer) = transfer_slot.as_mut() {
+            transfer.record_compute_done(0, cuda.stream)?;
+            if double_buffer {
+                transfer.record_compute_done(1, cuda.stream)?;
+            }
+        }
+        bufs.plan.upload_i32_prefix(cuda, &host.plan)?;
+        // Prime chunk 0 so its H2D DMA overlaps with `quant_decode_quantize_x_*`.
+        let mut chunk_async = enqueue_pooled_chunk(pool, upload, transfer_slot, &chunks[0])?;
+
+        if pool.layout().gate_up_wants_rht64() {
+            quant_decode_quantize_x_rht64_batch(
+                cuda,
+                &mut bufs.x_xq,
+                &mut bufs.x_xs,
+                x,
+                n,
+                hidden,
+                x_bpr,
+            )?;
+        } else {
+            quant_decode_quantize_x_batch(
+                cuda,
+                &mut bufs.x_xq,
+                &mut bufs.x_xs,
+                x,
+                n,
+                hidden,
+                x_bpr,
+            )?;
+        }
+
+        let experts_c = dim(OP, "experts", experts)?;
+        let hidden_c = dim(OP, "hidden", hidden)?;
+        let width_c = dim(OP, "width", width)?;
+        let x_bpr_c = dim(OP, "x_bpr", x_bpr)?;
+        let act_bpr_c = dim(OP, "act_bpr", act_bpr)?;
+        let (gate_cap, up_cap) = activation.caps();
+        let xq = bufs.x_xq.i8_const(OP)?;
+        let xs = bufs.x_xs.f32_const(OP)?;
+
+        for idx in 0..chunks.len() {
+            let chunk = &chunks[idx];
+            if chunk_async && let Some(transfer) = transfer_slot.as_ref() {
+                transfer.wait_h2d_on_compute(chunk.bank, cuda.stream)?;
+            }
+            let ptrs = pooled_plan_ptrs(
+                &bufs.plan,
+                num_tiles,
+                grouped.total_active,
+                chunk.tile_off,
+                chunk.tiles,
+                chunk.row_off,
+                chunk.rows,
+                OP,
+            )?;
+            let num_tiles_c = dim(OP, "num_tiles", chunk.tiles)?;
+            let gate_out = bufs.gate_up.f32_ptr(OP)?;
+            let (down, gu_layout) = launch_table_grouped_gate_up(
+                cuda,
+                OP,
+                pool.layout(),
+                &ptrs,
+                xq,
+                xs,
+                gate_out,
+                width,
+                num_tiles_c,
+                experts_c,
+                hidden_c,
+                x_bpr_c,
+            )?;
+            let act_xq = bufs.act_xq.i8_ptr(OP)?;
+            let act_xs = bufs.act_xs.f32_ptr(OP)?;
+            let rows_c = dim(OP, "active_rows", chunk.rows)?;
+            // SAFETY: `gate_out`, `act_xq`, and `act_xs` were ensured to hold at
+            // least `chunk.rows` rows in chunk-local `0..chunk.rows` coordinates.
+            check(
+                unsafe {
+                    if down.wants_rht64() {
+                        ffi::mantleCudaMoeActQuantizeRht64(
+                            gate_out,
+                            act_xq,
+                            act_xs,
+                            width_c,
+                            act_bpr_c,
+                            rows_c,
+                            gu_layout as i32,
+                            activation.code(),
+                            gate_cap,
+                            up_cap,
+                            cuda.stream,
+                        )
+                    } else {
+                        ffi::mantleCudaMoeActQuantize(
+                            gate_out,
+                            act_xq,
+                            act_xs,
+                            width_c,
+                            act_bpr_c,
+                            rows_c,
+                            gu_layout as i32,
+                            activation.code(),
+                            gate_cap,
+                            up_cap,
+                            cuda.stream,
+                        )
+                    }
+                },
+                OP,
+            )?;
+            // SAFETY: `down` covers `[experts, hidden, width]`, the quantised
+            // activations sit at `0..chunk.rows`, and `sorted_slots` scatters into
+            // `expert_out` (`n * top_k * hidden`).
+            check(
+                unsafe {
+                    ffi::mantleCudaMoeTableGroupedDp4a(
+                        down.q.u8_const(OP)?,
+                        down.scales.u16_const(OP)?,
+                        down.desc.u8_const(OP)?.cast::<ffi::QuantTableExpertDesc>(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        ptrs.tile_expert,
+                        ptrs.tile_offset,
+                        ptrs.tile_len,
+                        std::ptr::null(),
+                        ptrs.sorted_slots,
+                        act_xq,
+                        act_xs,
+                        bufs.expert_out.f32_ptr(OP)?,
+                        hidden_c,
+                        num_tiles_c,
+                        experts_c,
+                        width_c,
+                        act_bpr_c,
+                        cuda.stream,
+                    )
+                },
+                OP,
+            )?;
+            if let Some(transfer) = transfer_slot.as_mut() {
+                transfer.record_compute_done(chunk.bank, cuda.stream)?;
+            }
+            // While `cuda.stream` executes `chunk` on `chunk.bank`, stage and DMA
+            // the next chunk into the opposite bank on `h2d_stream`.
+            if idx + 1 < chunks.len() {
+                chunk_async = enqueue_pooled_chunk(pool, upload, transfer_slot, &chunks[idx + 1])?;
+            }
+        }
+        weighted_reduce_batch(
             cuda,
             out,
             &bufs.expert_out,
@@ -4680,215 +5078,24 @@ fn routed_table_pooled_chunk(
             experts,
             hidden,
             accumulate,
-        );
-    }
-
-    let num_tiles = grouped.num_tiles;
-    let double_buffer = pool.can_double_buffer();
-    let step = if double_buffer {
-        pool.cap() / 2
-    } else {
-        pool.cap()
+        )
     };
-    let mut chunks: Vec<PooledChunkWork> = Vec::new();
-    let mut tile0 = 0usize;
-    let mut row0 = 0usize;
-    let mut max_chunk_rows = 0usize;
-    for (chunk_idx, base) in (0..experts).step_by(step).enumerate() {
-        let end = (base + step).min(experts);
-        let mut ids = Vec::with_capacity(end - base);
-        let mut tiles = 0usize;
-        let mut rows = 0usize;
-        for (e, &c) in host.counts.iter().enumerate().take(end).skip(base) {
-            if c > 0 {
-                ids.push(e);
-                rows += c;
-                tiles += c.div_ceil(MOE_BATCH_TILE_M);
-            }
-        }
-        let (tile_off, row_off) = (tile0, row0);
-        tile0 += tiles;
-        row0 += rows;
-        if tiles == 0 {
-            continue;
-        }
-        // Rebase this chunk's tile offsets to `0..rows` so `gate_up`, `act_xq`,
-        // and `act_xs` only hold one chunk's rows at a time.
-        let row_off_i32 = i32::try_from(row_off)
-            .map_err(|_| CudaError::invalid(OP, "chunk row offset overflows i32"))?;
-        for t in tile_off..tile_off + tiles {
-            host.plan[num_tiles + t] -= row_off_i32;
-        }
-        max_chunk_rows = max_chunk_rows.max(rows);
-        chunks.push(PooledChunkWork {
-            ids,
-            tile_off,
-            tiles,
-            row_off,
-            rows,
-            bank: if double_buffer { chunk_idx & 1 } else { 0 },
-        });
-    }
-    bufs.ensure_gate_up_rows(cuda, max_chunk_rows, width)?;
-    if transfer_slot.is_none() {
-        *transfer_slot = Some(StreamTransfer::new()?);
-    }
-    // Guard both VRAM banks against any prior work still queued on `cuda.stream`
-    // before launching activation quantisation so chunk 0's H2D overlaps with it.
-    if let Some(transfer) = transfer_slot.as_mut() {
-        transfer.record_compute_done(0, cuda.stream)?;
-        if double_buffer {
-            transfer.record_compute_done(1, cuda.stream)?;
-        }
-    }
-    bufs.plan.upload_i32_prefix(cuda, &host.plan)?;
-    // Prime chunk 0 so its H2D DMA overlaps with `quant_decode_quantize_x_*`.
-    let mut chunk_async = enqueue_pooled_chunk(pool, upload, transfer_slot, &chunks[0])?;
-
-    if pool.layout().gate_up_wants_rht64() {
-        quant_decode_quantize_x_rht64_batch(
-            cuda,
-            &mut bufs.x_xq,
-            &mut bufs.x_xs,
-            x,
-            n,
-            hidden,
-            x_bpr,
-        )?;
-    } else {
-        quant_decode_quantize_x_batch(cuda, &mut bufs.x_xq, &mut bufs.x_xs, x, n, hidden, x_bpr)?;
-    }
-
-    let experts_c = dim(OP, "experts", experts)?;
-    let hidden_c = dim(OP, "hidden", hidden)?;
-    let width_c = dim(OP, "width", width)?;
-    let x_bpr_c = dim(OP, "x_bpr", x_bpr)?;
-    let act_bpr_c = dim(OP, "act_bpr", act_bpr)?;
-    let (gate_cap, up_cap) = activation.caps();
-    let xq = bufs.x_xq.i8_const(OP)?;
-    let xs = bufs.x_xs.f32_const(OP)?;
-
-    for idx in 0..chunks.len() {
-        let chunk = &chunks[idx];
-        if chunk_async && let Some(transfer) = transfer_slot.as_ref() {
-            transfer.wait_h2d_on_compute(chunk.bank, cuda.stream)?;
-        }
-        let ptrs = pooled_plan_ptrs(
-            &bufs.plan,
-            num_tiles,
-            grouped.total_active,
-            chunk.tile_off,
-            chunk.tiles,
-            chunk.row_off,
-            chunk.rows,
-            OP,
-        )?;
-        let num_tiles_c = dim(OP, "num_tiles", chunk.tiles)?;
-        let gate_out = bufs.gate_up.f32_ptr(OP)?;
-        let (down, gu_layout) = launch_table_grouped_gate_up(
-            cuda,
-            OP,
-            pool.layout(),
-            &ptrs,
-            xq,
-            xs,
-            gate_out,
-            width,
-            num_tiles_c,
-            experts_c,
-            hidden_c,
-            x_bpr_c,
-        )?;
-        let act_xq = bufs.act_xq.i8_ptr(OP)?;
-        let act_xs = bufs.act_xs.f32_ptr(OP)?;
-        let rows_c = dim(OP, "active_rows", chunk.rows)?;
-        // SAFETY: `gate_out`, `act_xq`, and `act_xs` were ensured to hold at
-        // least `chunk.rows` rows in chunk-local `0..chunk.rows` coordinates.
-        check(
-            unsafe {
-                if down.wants_rht64() {
-                    ffi::mantleCudaMoeActQuantizeRht64(
-                        gate_out,
-                        act_xq,
-                        act_xs,
-                        width_c,
-                        act_bpr_c,
-                        rows_c,
-                        gu_layout as i32,
-                        activation.code(),
-                        gate_cap,
-                        up_cap,
-                        cuda.stream,
-                    )
-                } else {
-                    ffi::mantleCudaMoeActQuantize(
-                        gate_out,
-                        act_xq,
-                        act_xs,
-                        width_c,
-                        act_bpr_c,
-                        rows_c,
-                        gu_layout as i32,
-                        activation.code(),
-                        gate_cap,
-                        up_cap,
-                        cuda.stream,
-                    )
-                }
-            },
-            OP,
-        )?;
-        // SAFETY: `down` covers `[experts, hidden, width]`, the quantised
-        // activations sit at `0..chunk.rows`, and `sorted_slots` scatters into
-        // `expert_out` (`n * top_k * hidden`).
-        check(
-            unsafe {
-                ffi::mantleCudaMoeTableGroupedDp4a(
-                    down.q.u8_const(OP)?,
-                    down.scales.u16_const(OP)?,
-                    down.desc.u8_const(OP)?.cast::<ffi::QuantTableExpertDesc>(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    ptrs.tile_expert,
-                    ptrs.tile_offset,
-                    ptrs.tile_len,
-                    std::ptr::null(),
-                    ptrs.sorted_slots,
-                    act_xq,
-                    act_xs,
-                    bufs.expert_out.f32_ptr(OP)?,
-                    hidden_c,
-                    num_tiles_c,
-                    experts_c,
-                    width_c,
-                    act_bpr_c,
-                    cuda.stream,
-                )
-            },
-            OP,
-        )?;
-        if let Some(transfer) = transfer_slot.as_mut() {
-            transfer.record_compute_done(chunk.bank, cuda.stream)?;
-        }
-        // While `cuda.stream` executes `chunk` on `chunk.bank`, stage and DMA
-        // the next chunk into the opposite bank on `h2d_stream`.
-        if idx + 1 < chunks.len() {
-            chunk_async = enqueue_pooled_chunk(pool, upload, transfer_slot, &chunks[idx + 1])?;
-        }
-    }
-    weighted_reduce_batch(
-        cuda,
-        out,
-        &bufs.expert_out,
-        Some(&bufs.indices),
-        &bufs.weights,
-        n,
-        top_k,
-        experts,
-        hidden,
-        accumulate,
-    )
+    let Some(work) = host_work else {
+        return device_part();
+    };
+    // The host experts run on their own thread while this one drives the
+    // device stream, so the two overlap. Their rows are added after the
+    // device reduce, which has already skipped their masked slots.
+    let host_rows = std::thread::scope(|scope| {
+        let host_thread = scope.spawn(|| work.run(hidden));
+        let device = device_part();
+        let host_rows = host_thread
+            .join()
+            .unwrap_or_else(|_| Err(CudaError::invalid(OP, "host expert thread panicked")));
+        device.and(host_rows)
+    })?;
+    bufs.expert_out.upload_f32_at(cuda, 0, &host_rows)?;
+    crate::add_vectors_n(cuda, out, &bufs.expert_out, n * hidden)
 }
 
 /// Runs `n` tokens through a level-table MoE layer whose experts live
@@ -4914,6 +5121,7 @@ pub fn routed_table_ffn_batch_pooled(
     out: &mut DeviceBuffer,
     n: usize,
     accumulate: bool,
+    host_split: Option<HostExpertSplit<'_>>,
 ) -> Result<Vec<u64>, CudaError> {
     const OP: &str = "routed_table_ffn_batch_pooled";
     let hidden = pool.hidden();
@@ -4984,6 +5192,7 @@ pub fn routed_table_ffn_batch_pooled(
             n,
             accumulate,
             &mut counts,
+            host_split,
         )
         .map(|()| counts);
     }
@@ -5020,6 +5229,7 @@ pub fn routed_table_ffn_batch_pooled(
                 cur,
                 accumulate,
                 &mut counts,
+                host_split,
             )?;
             out.copy_device_range(cuda, out, start * hidden, &chunk_out, 0, elems)
         })();
@@ -5568,6 +5778,71 @@ pub fn routed_ffn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rates under which one streamed expert of `bytes` costs one second and
+    /// each routed host row costs `row_secs`, with free host reads, so the
+    /// split's arithmetic is easy to state.
+    fn unit_rates(bytes: usize, row_secs: f64, fixed: f64) -> SplitRates {
+        SplitRates {
+            stream_bytes_per_sec: bytes as f64,
+            host_expert_bytes_per_sec: f64::INFINITY,
+            host_slot_macs_per_sec: 1.0 / row_secs,
+            host_fixed_secs: fixed,
+        }
+    }
+
+    #[test]
+    fn host_split_takes_least_routed_experts_until_balanced() {
+        // Device side starts at 6 s (six routed experts). Host rows cost 0.5 s:
+        // taking the two 1-row experts (0.5 s each, then id order) and the
+        // 2-row expert brings host to 2 s against device 3 s; the next (3
+        // rows) would make host 3.5 s, worse than 3 s, so the split stops.
+        let counts = [3, 1, 0, 2, 1, 8, 4];
+        let got = choose_host_experts(&counts, 1, 1, &unit_rates(1, 0.5, 0.0));
+        assert_eq!(got, [false, true, false, true, true, false, false]);
+        // Zero-count experts are never taken, even when streaming is costly.
+        let all = choose_host_experts(&counts, 1, 1, &unit_rates(1, 1e-6, 0.0));
+        assert_eq!(all, [true, true, false, true, true, true, true]);
+    }
+
+    #[test]
+    fn host_split_keeps_everything_on_device_when_streaming_is_cheaper() {
+        let counts = [5, 5, 5, 5];
+        // One routed row on the host costs more than streaming an expert.
+        let none = choose_host_experts(&counts, 1, 1, &unit_rates(1, 2.0, 0.0));
+        assert_eq!(none, [false; 4]);
+        // A fixed cost above the whole device side rules the host out too.
+        let fixed = choose_host_experts(&counts, 1, 1, &unit_rates(1, 1e-6, 10.0));
+        assert_eq!(fixed, [false; 4]);
+        assert_eq!(
+            choose_host_experts(&[], 1, 1, &SplitRates::MEASURED),
+            [false; 0]
+        );
+    }
+
+    #[test]
+    fn measured_rates_send_sparse_qwen4_batches_to_the_host() {
+        // Qwen4-35B-A3B: 1.77 MB experts, `3 * 2048 * 512` MACs per slot. A
+        // short prompt routes one or two rows to most experts, and the host
+        // takes most of them; a long chunk routes dozens, which mostly stay
+        // streamed.
+        let bytes = 1_769_472;
+        let macs = 3 * 2048 * 512;
+        let sparse: Vec<usize> = (0..256).map(|e| 1 + e % 2).collect();
+        let got = choose_host_experts(&sparse, bytes, macs, &SplitRates::MEASURED);
+        let taken = got.iter().filter(|&&h| h).count();
+        assert!(
+            taken > 192,
+            "most sparse experts go to the host, took {taken}"
+        );
+        let dense = vec![64usize; 256];
+        let got = choose_host_experts(&dense, bytes, macs, &SplitRates::MEASURED);
+        let taken = got.iter().filter(|&&h| h).count();
+        assert!(
+            (1..128).contains(&taken),
+            "a minority of dense experts goes to the host, took {taken}"
+        );
+    }
 
     use mantle_engine::RouterScore;
     use mantle_engine::forward::{MoeScratch, moe_block};

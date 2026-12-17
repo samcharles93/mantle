@@ -2,8 +2,9 @@
 
 use super::*;
 use crate::moe::{
-    TableExpertPool, TableGateUpLayout, TableRoutedScratch, route_single_token,
-    routed_table_ffn_batch_pooled, routed_table_ffn_prerouted, table_mat_regions,
+    HostExpertSplit, SplitRates, TableExpertPool, TableGateUpLayout, TableRoutedScratch,
+    route_single_token, routed_table_ffn_batch_pooled, routed_table_ffn_prerouted,
+    table_mat_regions,
 };
 use mantle_engine::runtime::{MoEExperts, StackedMat, StackedRows};
 
@@ -22,6 +23,9 @@ pub(super) struct HostExpertPool {
     /// Decode route slots served on the device and on the host.
     pub(super) gpu_slots: usize,
     pub(super) cpu_slots: usize,
+    /// Rates a streamed batch splits its experts between the CPU and the
+    /// pool with.
+    pub(super) split_rates: SplitRates,
 }
 
 impl HostExpertPool {
@@ -74,6 +78,7 @@ impl HostExpertPool {
             counts: vec![0; experts],
             gpu_slots: 0,
             cpu_slots: 0,
+            split_rates: SplitRates::MEASURED,
         }))
     }
 
@@ -766,6 +771,7 @@ impl HostRoutedFfn {
             bias,
             bias_len,
             counts,
+            split_rates,
             ..
         } = pool;
         let mut upload = |table: &mut TableExpertPool, ids: &[usize]| match &mats {
@@ -794,6 +800,10 @@ impl HostRoutedFfn {
             proj,
             n,
             accumulate,
+            Some(HostExpertSplit {
+                block: &*block,
+                rates: *split_rates,
+            }),
         )?;
         for (total, &served) in counts.iter_mut().zip(&counted) {
             *total += served;
