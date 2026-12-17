@@ -81,6 +81,11 @@ pub(super) fn attend_kv_storage_mixed_opts(
             true,
             *blocks_per_row,
         ),
+        DeviceKvStorage::Specache(_) => {
+            return Err(unsupported(
+                "dense mixed-cache attention is not used on SpeCache layers",
+            ));
+        }
     };
     if let Some(sel) = selected_pos {
         attention_decode_mixed_selected(
@@ -237,6 +242,11 @@ pub(super) fn attend_kv_storage(
                     softcap,
                 )?;
             }
+        }
+        DeviceKvStorage::Specache(_) => {
+            return Err(unsupported(
+                "dense KV attention is not used on SpeCache layers",
+            ));
         }
     }
     Ok(())
@@ -600,6 +610,7 @@ pub(super) fn run_attention(
     scratch: &mut Scratch,
     attention: &DeviceAttention,
     cache: &mut DeviceKv,
+    specache: Option<&mut SpecacheShared>,
     pos: usize,
     dev_meta: Option<&DeviceBuffer>,
     eps: f32,
@@ -958,162 +969,182 @@ pub(super) fn run_attention(
         (Some(_), Some(normed)) => normed,
         _ => &scratch.v,
     };
-    if owns_kv && !fused_q8_store {
-        match &mut cache.storage {
-            DeviceKvStorage::F16 { k, v } => {
-                if let Some(meta) = dev_meta {
-                    store_kv_pairs_f16_dev(
-                        cuda,
-                        k,
-                        v,
-                        &scratch.k_normed,
-                        v_source,
-                        meta,
-                        cache.cache_len,
-                        kv_stride,
-                    )?;
-                } else {
-                    store_kv_pairs_f16(
-                        cuda,
-                        k,
-                        v,
-                        &scratch.k_normed,
-                        v_source,
-                        cache_pos,
-                        kv_stride,
-                    )?;
-                }
-            }
-            DeviceKvStorage::Q8 {
-                k,
-                k_scales,
-                v,
-                v_scales,
-                blocks_per_row,
-            } => {
-                if let Some(meta) = dev_meta {
-                    store_kv_pairs_q8_row_broadcast_dev(
-                        cuda,
-                        k,
-                        k_scales,
-                        v,
-                        v_scales,
-                        &scratch.k_normed,
-                        v_source,
-                        meta,
-                        cache.cache_len,
-                        kv_stride,
-                        *blocks_per_row,
-                    )?;
-                } else {
-                    store_kv_pairs_q8_row_broadcast(
-                        cuda,
-                        k,
-                        k_scales,
-                        v,
-                        v_scales,
-                        &scratch.k_normed,
-                        v_source,
-                        cache_pos,
-                        kv_stride,
-                        *blocks_per_row,
-                    )?;
-                }
-            }
-        }
-    }
-    let dev_step = dev_meta.map(|meta| {
-        let positions = if attention.window > 0 {
-            (pos + 1).min(attention.window)
-        } else {
-            pos + 1
-        };
-        let n_chunks = decode_chunks(
-            positions,
-            decode_head_warps(n_head, kv_heads, attention.head_dim),
-            cuda.sm_count(),
-        );
-        (meta, attention.window, n_chunks)
-    });
     let has_gate = attention.gate.is_some() || attention.fused_q_gate;
     let wants_o_ready = mode == Int8Decode::Fast && quantised_width(&attention.wo) == Some(q_dim);
-    let can_fuse_epilogue =
-        supports_fused_out_gate_quant(attention.head_dim, kv_stride) && (has_gate || wants_o_ready);
-    let fused_epilogue = if let Some(qsa) = &attention.qsa_indexer {
-        let qsa_ready = (mode == Int8Decode::Fast
-            && (ready.is_some() || quantised_width(&attention.wq) == Some(attention.wq.cols))
-            && quantised_width(&qsa.qk_proj) == Some(attention.wq.cols))
-        .then_some(attention.wq.cols);
-        run_qsa_attention(
+    let fused_epilogue = if let DeviceKvStorage::Specache(sc_layer) = &mut cache.storage {
+        let shared =
+            specache.ok_or_else(|| shape("specache", "missing shared SpeCache runtime state"))?;
+        run_specache_decode_attention(
             cuda,
-            blas,
-            mode,
-            scratch,
+            shared,
+            sc_layer,
             attention,
-            qsa,
-            cache,
-            pos,
-            start,
-            dev_step,
-            eps,
-            softcap,
-            n_head,
-            qsa_ready,
-            can_fuse_epilogue,
-            has_gate,
-            attention.gate_per_head,
-            wants_o_ready,
-        )?
-    } else if can_fuse_epilogue {
-        let epilogue = AttentionOutEpilogue {
-            gate: has_gate.then_some(&scratch.gate),
-            per_head: attention.gate_per_head,
-            xq: wants_o_ready.then_some(&mut scratch.x_quant),
-            xs: wants_o_ready.then_some(&mut scratch.x_scale),
-        };
-        attend_kv_storage_mixed_opts(
-            cuda,
             &scratch.q_normed,
-            0,
+            &scratch.k_normed,
+            v_source,
             &mut scratch.attn_out,
-            0,
-            &mut scratch.attn_splits,
-            &cache.storage,
             pos,
-            start,
-            dev_step,
-            None,
-            kv_stride,
-            attention.head_dim,
             n_head,
-            kv_heads,
-            cache.cache_len,
-            cache.ring,
-            attention.scale,
-            softcap,
-            Some(epilogue),
-        )?;
-        true
-    } else {
-        attend_kv_storage(
-            cuda,
-            &scratch.q_normed,
-            &mut scratch.attn_out,
-            &mut scratch.attn_splits,
-            &cache.storage,
-            pos,
-            start,
-            dev_step,
-            kv_stride,
-            attention.head_dim,
-            n_head,
-            kv_heads,
-            cache.cache_len,
-            cache.ring,
-            attention.scale,
             softcap,
         )?;
         false
+    } else {
+        if owns_kv && !fused_q8_store {
+            match &mut cache.storage {
+                DeviceKvStorage::F16 { k, v } => {
+                    if let Some(meta) = dev_meta {
+                        store_kv_pairs_f16_dev(
+                            cuda,
+                            k,
+                            v,
+                            &scratch.k_normed,
+                            v_source,
+                            meta,
+                            cache.cache_len,
+                            kv_stride,
+                        )?;
+                    } else {
+                        store_kv_pairs_f16(
+                            cuda,
+                            k,
+                            v,
+                            &scratch.k_normed,
+                            v_source,
+                            cache_pos,
+                            kv_stride,
+                        )?;
+                    }
+                }
+                DeviceKvStorage::Q8 {
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                    blocks_per_row,
+                } => {
+                    if let Some(meta) = dev_meta {
+                        store_kv_pairs_q8_row_broadcast_dev(
+                            cuda,
+                            k,
+                            k_scales,
+                            v,
+                            v_scales,
+                            &scratch.k_normed,
+                            v_source,
+                            meta,
+                            cache.cache_len,
+                            kv_stride,
+                            *blocks_per_row,
+                        )?;
+                    } else {
+                        store_kv_pairs_q8_row_broadcast(
+                            cuda,
+                            k,
+                            k_scales,
+                            v,
+                            v_scales,
+                            &scratch.k_normed,
+                            v_source,
+                            cache_pos,
+                            kv_stride,
+                            *blocks_per_row,
+                        )?;
+                    }
+                }
+                DeviceKvStorage::Specache(_) => unreachable!("handled above"),
+            }
+        }
+        let dev_step = dev_meta.map(|meta| {
+            let positions = if attention.window > 0 {
+                (pos + 1).min(attention.window)
+            } else {
+                pos + 1
+            };
+            let n_chunks = decode_chunks(
+                positions,
+                decode_head_warps(n_head, kv_heads, attention.head_dim),
+                cuda.sm_count(),
+            );
+            (meta, attention.window, n_chunks)
+        });
+        let can_fuse_epilogue = supports_fused_out_gate_quant(attention.head_dim, kv_stride)
+            && (has_gate || wants_o_ready);
+        if let Some(qsa) = &attention.qsa_indexer {
+            let qsa_ready = (mode == Int8Decode::Fast
+                && (ready.is_some() || quantised_width(&attention.wq) == Some(attention.wq.cols))
+                && quantised_width(&qsa.qk_proj) == Some(attention.wq.cols))
+            .then_some(attention.wq.cols);
+            run_qsa_attention(
+                cuda,
+                blas,
+                mode,
+                scratch,
+                attention,
+                qsa,
+                cache,
+                pos,
+                start,
+                dev_step,
+                eps,
+                softcap,
+                n_head,
+                qsa_ready,
+                can_fuse_epilogue,
+                has_gate,
+                attention.gate_per_head,
+                wants_o_ready,
+            )?
+        } else if can_fuse_epilogue {
+            let epilogue = AttentionOutEpilogue {
+                gate: has_gate.then_some(&scratch.gate),
+                per_head: attention.gate_per_head,
+                xq: wants_o_ready.then_some(&mut scratch.x_quant),
+                xs: wants_o_ready.then_some(&mut scratch.x_scale),
+            };
+            attend_kv_storage_mixed_opts(
+                cuda,
+                &scratch.q_normed,
+                0,
+                &mut scratch.attn_out,
+                0,
+                &mut scratch.attn_splits,
+                &cache.storage,
+                pos,
+                start,
+                dev_step,
+                None,
+                kv_stride,
+                attention.head_dim,
+                n_head,
+                kv_heads,
+                cache.cache_len,
+                cache.ring,
+                attention.scale,
+                softcap,
+                Some(epilogue),
+            )?;
+            true
+        } else {
+            attend_kv_storage(
+                cuda,
+                &scratch.q_normed,
+                &mut scratch.attn_out,
+                &mut scratch.attn_splits,
+                &cache.storage,
+                pos,
+                start,
+                dev_step,
+                kv_stride,
+                attention.head_dim,
+                n_head,
+                kv_heads,
+                cache.cache_len,
+                cache.ring,
+                attention.scale,
+                softcap,
+            )?;
+            false
+        }
     };
 
     let mut o_ready = (fused_epilogue && wants_o_ready).then_some(q_dim);

@@ -267,6 +267,7 @@ pub(super) fn moe_kv_reserve(
     instance: &Instance,
     kv_type: DeviceKvType,
     loop_passes: usize,
+    specache: Option<&DeviceSpecacheOptions>,
     has_fit_context: bool,
     custom_budget: bool,
     floor_context: usize,
@@ -275,24 +276,24 @@ pub(super) fn moe_kv_reserve(
     if custom_budget {
         if has_fit_context {
             Ok(
-                planned_kv_bytes(instance, kv_type, floor_context, loop_passes)?
+                planned_kv_bytes_with(instance, kv_type, floor_context, loop_passes, specache)?
                     .saturating_add(FIT_HEADROOM),
             )
         } else {
-            planned_kv_bytes(instance, kv_type, requested, loop_passes)
+            planned_kv_bytes_with(instance, kv_type, requested, loop_passes, specache)
         }
     } else if has_fit_context {
         let reserve_context = requested
             .min(AUTO_MOE_FIT_CONTEXT_RESERVE)
             .max(floor_context);
         Ok(
-            planned_kv_footprint(instance, kv_type, reserve_context, loop_passes)?
+            planned_kv_footprint_with(instance, kv_type, reserve_context, loop_passes, specache)?
                 .saturating_add(FIT_HEADROOM)
                 .saturating_add(AUTO_MOE_DRIVER_OVERHEAD),
         )
     } else {
         Ok(
-            planned_kv_footprint(instance, kv_type, requested, loop_passes)?
+            planned_kv_footprint_with(instance, kv_type, requested, loop_passes, specache)?
                 .saturating_add(64 << 20)
                 .saturating_add(AUTO_MOE_DRIVER_OVERHEAD),
         )
@@ -307,6 +308,7 @@ pub(super) fn host_placement_running_base(
     router_on_device: &[bool],
     kv_type: DeviceKvType,
     loop_passes: usize,
+    specache: Option<&DeviceSpecacheOptions>,
     scratch_bytes: usize,
     has_fit_context: bool,
     custom_budget: bool,
@@ -327,6 +329,7 @@ pub(super) fn host_placement_running_base(
         instance,
         kv_type,
         loop_passes,
+        specache,
         has_fit_context,
         custom_budget,
         floor_context,
@@ -348,6 +351,7 @@ pub(super) fn plan_host_router_placement(
     shared_on_device: &[bool],
     kv_type: DeviceKvType,
     loop_passes: usize,
+    specache: Option<&DeviceSpecacheOptions>,
     budget: usize,
     scratch_bytes: usize,
     has_fit_context: bool,
@@ -378,6 +382,7 @@ pub(super) fn plan_host_router_placement(
         &router_on_device,
         kv_type,
         loop_passes,
+        specache,
         scratch_bytes,
         has_fit_context,
         custom_budget,
@@ -425,6 +430,7 @@ pub(super) fn plan_host_shared_placement(
         &no_routers,
         kv_type,
         loop_passes,
+        None,
         budget,
         scratch_bytes,
         has_fit_context,
@@ -441,6 +447,7 @@ pub(super) fn plan_host_shared_placement_with_routers(
     router_on_device: &[bool],
     kv_type: DeviceKvType,
     loop_passes: usize,
+    specache: Option<&DeviceSpecacheOptions>,
     budget: usize,
     scratch_bytes: usize,
     has_fit_context: bool,
@@ -473,6 +480,7 @@ pub(super) fn plan_host_shared_placement_with_routers(
         router_on_device,
         kv_type,
         loop_passes,
+        specache,
         scratch_bytes,
         has_fit_context,
         custom_budget,
@@ -579,6 +587,7 @@ fn host_pool_running_base(
     router_on_device: &[bool],
     kv_type: DeviceKvType,
     loop_passes: usize,
+    specache: Option<&DeviceSpecacheOptions>,
     scratch_bytes: usize,
     has_fit_context: bool,
     custom_budget: bool,
@@ -593,6 +602,7 @@ fn host_pool_running_base(
             router_on_device,
             kv_type,
             loop_passes,
+            specache,
             scratch_bytes,
             has_fit_context,
             custom_budget,
@@ -609,6 +619,7 @@ fn host_pool_running_base(
         instance,
         kv_type,
         loop_passes,
+        specache,
         has_fit_context,
         custom_budget,
         floor_context,
@@ -657,6 +668,7 @@ pub(super) fn plan_host_expert_pools(
     router_on_device: &mut [bool],
     kv_type: DeviceKvType,
     loop_passes: usize,
+    specache: Option<&DeviceSpecacheOptions>,
     budget: usize,
     scratch_bytes: usize,
     has_fit_context: bool,
@@ -720,6 +732,7 @@ pub(super) fn plan_host_expert_pools(
         router_on_device,
         kv_type,
         loop_passes,
+        specache,
         scratch_bytes,
         has_fit_context,
         custom_budget,
@@ -836,12 +849,42 @@ pub(super) type LayerResidency = (Vec<bool>, Vec<bool>, Vec<bool>, Vec<usize>);
 /// Plans `(moe_on_device, shared_on_device, router_on_device)` across all
 /// layers in descending heat-density order (always-on routers first, always-on
 /// shared experts second, full routed expert slabs third).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_all_moe_residency(
     instance: &Instance,
     placement: MoePlacement,
     kv_type: DeviceKvType,
     loop_passes: usize,
+    budget: usize,
+    scratch_bytes: usize,
+    has_fit_context: bool,
+    custom_budget: bool,
+    floor_context: usize,
+    requested: usize,
+) -> Result<LayerResidency, DeviceError> {
+    plan_all_moe_residency_with(
+        instance,
+        placement,
+        kv_type,
+        loop_passes,
+        None,
+        budget,
+        scratch_bytes,
+        has_fit_context,
+        custom_budget,
+        floor_context,
+        requested,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_all_moe_residency_with(
+    instance: &Instance,
+    placement: MoePlacement,
+    kv_type: DeviceKvType,
+    loop_passes: usize,
+    specache: Option<&DeviceSpecacheOptions>,
     budget: usize,
     scratch_bytes: usize,
     has_fit_context: bool,
@@ -864,6 +907,7 @@ pub(super) fn plan_all_moe_residency(
                 &no_shared,
                 kv_type,
                 loop_passes,
+                specache,
                 budget,
                 scratch_bytes,
                 has_fit_context,
@@ -877,6 +921,7 @@ pub(super) fn plan_all_moe_residency(
                 &router_on_device,
                 kv_type,
                 loop_passes,
+                specache,
                 budget,
                 scratch_bytes,
                 has_fit_context,
@@ -900,6 +945,7 @@ pub(super) fn plan_all_moe_residency(
                 &no_shared,
                 kv_type,
                 loop_passes,
+                specache,
                 budget,
                 scratch_bytes,
                 has_fit_context,
@@ -913,6 +959,7 @@ pub(super) fn plan_all_moe_residency(
                 &router_on_device,
                 kv_type,
                 loop_passes,
+                specache,
                 budget,
                 scratch_bytes,
                 has_fit_context,
@@ -931,6 +978,7 @@ pub(super) fn plan_all_moe_residency(
                 instance,
                 kv_type,
                 loop_passes,
+                specache,
                 has_fit_context,
                 custom_budget,
                 floor_context,
@@ -1006,6 +1054,7 @@ pub(super) fn plan_all_moe_residency(
                 &mut router_on_device,
                 kv_type,
                 loop_passes,
+                specache,
                 budget,
                 scratch_bytes,
                 has_fit_context,
@@ -1034,6 +1083,7 @@ pub(super) fn plan_dense_ffn_residency(
     aux_bytes: usize,
     kv_type: DeviceKvType,
     loop_passes: usize,
+    specache: Option<&DeviceSpecacheOptions>,
     budget: usize,
     scratch_bytes: usize,
     has_fit_context: bool,
@@ -1048,7 +1098,7 @@ pub(super) fn plan_dense_ffn_residency(
         return Ok(all_device);
     }
 
-    let floor_kv = planned_kv_bytes(instance, kv_type, floor_context, loop_passes)?;
+    let floor_kv = planned_kv_bytes_with(instance, kv_type, floor_context, loop_passes, specache)?;
     let full_matrices = planned_weight_bytes_inner(
         instance,
         false,
@@ -1066,7 +1116,7 @@ pub(super) fn plan_dense_ffn_residency(
         AUTO_MOE_DRIVER_OVERHEAD
     };
     let full_kv_need = if has_fit_context {
-        planned_kv_footprint(instance, kv_type, floor_context, loop_passes)?
+        planned_kv_footprint_with(instance, kv_type, floor_context, loop_passes, specache)?
             .saturating_add(FIT_HEADROOM)
             .saturating_add(driver_overhead)
     } else {
@@ -1090,7 +1140,7 @@ pub(super) fn plan_dense_ffn_residency(
         .saturating_add(aux_bytes)
         .saturating_add(scratch_bytes);
     let floor_reserve = if has_fit_context {
-        planned_kv_footprint(instance, kv_type, floor_context, loop_passes)?
+        planned_kv_footprint_with(instance, kv_type, floor_context, loop_passes, specache)?
             .saturating_add(FIT_HEADROOM)
             .saturating_add(driver_overhead)
     } else {
@@ -1107,9 +1157,10 @@ pub(super) fn plan_dense_ffn_residency(
     // before filling remaining VRAM with dense FFNs.
     let kv_reserve = if has_fit_context {
         let target_ctx = requested.min(4096).max(floor_context);
-        let target_reserve = planned_kv_footprint(instance, kv_type, target_ctx, loop_passes)?
-            .saturating_add(FIT_HEADROOM)
-            .saturating_add(driver_overhead);
+        let target_reserve =
+            planned_kv_footprint_with(instance, kv_type, target_ctx, loop_passes, specache)?
+                .saturating_add(FIT_HEADROOM)
+                .saturating_add(driver_overhead);
         if base_fixed.saturating_add(target_reserve) <= budget {
             target_reserve
         } else {

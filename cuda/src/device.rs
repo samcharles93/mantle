@@ -95,6 +95,7 @@ mod resident;
 mod routed;
 mod scratch;
 mod sigma;
+mod specache;
 mod state;
 mod streams;
 #[cfg(test)]
@@ -120,6 +121,7 @@ use resident::*;
 use routed::*;
 use scratch::*;
 pub use sigma::{DeviceDenoise, DeviceDenoiseNeed, DeviceSigma};
+use specache::*;
 use state::*;
 use streams::{
     DeviceHeadInput, DeviceNgramEmbedding, DeviceResidual, StreamScratch, account_mixer_weights,
@@ -389,6 +391,51 @@ pub enum MoePlacement {
     Auto,
 }
 
+/// Configuration for three-tier CUDA SpeCache KV compression and sparse decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceSpecacheOptions {
+    /// Top-K middle positions selected per KV head during decode.
+    pub top_k: usize,
+    /// Initial attention-sink positions kept pinned in VRAM.
+    pub sinks: usize,
+    /// Recent sliding-window positions kept pinned in VRAM.
+    pub recent: usize,
+    /// Per-KV-head CLOCK/LRU hot cache slots in VRAM for middle positions.
+    pub hot_cache_slots: usize,
+    /// Bit width of the VRAM key proxy (`OneBit` or `TwoBit`).
+    pub bits: crate::SpecacheProxyBits,
+    /// Whether to apply per-channel mean/RMS calibration to proxy keys.
+    pub calibrate_channels: bool,
+}
+
+impl Default for DeviceSpecacheOptions {
+    fn default() -> Self {
+        Self {
+            top_k: 128,
+            sinks: 4,
+            recent: 128,
+            hot_cache_slots: 1024,
+            bits: crate::SpecacheProxyBits::TwoBit,
+            calibrate_channels: true,
+        }
+    }
+}
+
+/// Cumulative runtime telemetry for three-tier CUDA SpeCache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeviceSpecacheStats {
+    /// Decode attention layer invocations that scored the VRAM key proxy.
+    pub proxy_steps: u64,
+    /// Top-K middle head-row lookups served from the VRAM hot cache.
+    pub lru_hits: u64,
+    /// Top-K middle head-row misses fetched from paged host KV over PCIe.
+    pub lru_misses: u64,
+    /// Exact KV bytes transferred host-to-device (LRU misses, prefill tiles, rewind restores).
+    pub bytes_fetched_h2d: u64,
+    /// Live lazily-allocated host RAM bytes backing Tier-1 paged KV storage.
+    pub host_kv_bytes_allocated: usize,
+}
+
 /// Load-time options for the device model.
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceOptions {
@@ -435,6 +482,8 @@ pub struct DeviceOptions {
     /// Optional override for MTP draft tokens per round (`None` uses the
     /// container's `block_size - 1`).
     pub mtp_steps: Option<usize>,
+    /// Optional three-tier CUDA SpeCache configuration (`None` disables SpeCache).
+    pub specache: Option<DeviceSpecacheOptions>,
 }
 
 impl DeviceOptions {
@@ -465,6 +514,7 @@ impl Default for DeviceOptions {
             profile: false,
             mtp: false,
             mtp_steps: None,
+            specache: None,
         }
     }
 }
@@ -500,6 +550,12 @@ pub struct ResidencyReport {
     /// Free device memory once the KV cache is allocated.
     pub free_after: usize,
     pub total_vram: usize,
+    /// VRAM bytes used by SpeCache key proxies and channel calibration (`0` when disabled).
+    pub specache_proxy_bytes: usize,
+    /// VRAM bytes used by SpeCache head-major exact KV caches (`0` when disabled).
+    pub specache_exact_cache_bytes: usize,
+    /// Maximum host RAM bytes for Tier-1 paged SpeCache KV at `context` (`0` when disabled).
+    pub specache_host_kv_bytes: usize,
 }
 
 /// Maximum dimensions across layers of the supported model.
@@ -562,6 +618,11 @@ pub struct DeviceModel {
     layers: Vec<DeviceLayer>,
     /// `None` for short-conv layers and shared-KV consumer layers.
     kv: Vec<Option<DeviceKv>>,
+    /// Model-wide SpeCache shared scratch, pinned staging, and double-buffered
+    /// prefill tiles (`None` when SpeCache is disabled or no layer uses it).
+    specache: Option<Box<SpecacheShared>>,
+    /// True when loaded with `DeviceOptions::specache.is_some()`.
+    specache_enabled: bool,
     scratch: Scratch,
     batch_decode: Option<prefill::DecodeBatchCache>,
     /// The last [`DeviceModel::forward_block`], held until
@@ -689,6 +750,21 @@ impl DeviceModel {
         self.cuda.profile_handle()
     }
 
+    /// Cumulative three-tier SpeCache statistics across all SpeCache layers, or
+    /// `None` when SpeCache is disabled.
+    pub fn specache_stats(&self) -> Option<DeviceSpecacheStats> {
+        if !self.specache_enabled {
+            return None;
+        }
+        let mut stats = DeviceSpecacheStats::default();
+        for cache in self.kv.iter().flatten() {
+            if let DeviceKvStorage::Specache(sc) = &cache.storage {
+                sc.accumulate_stats(&mut stats);
+            }
+        }
+        Some(stats)
+    }
+
     /// Run one token and return its logits.
     pub fn forward_token(&mut self, token: u32) -> Result<Vec<f32>, DeviceError> {
         let _stage = StageGuard::new(&self.cuda, Stage::Decode, 1);
@@ -698,6 +774,9 @@ impl DeviceModel {
         self.scratch
             .logits
             .download(&self.cuda, &mut self.scratch.host_logits)?;
+        if let Some(sc) = self.specache.as_deref_mut() {
+            flush_pending_d2h_all(&mut self.kv, sc)?;
+        }
         Ok(self.scratch.host_logits[..self.output_vocab_len()].to_vec())
     }
 
@@ -712,6 +791,9 @@ impl DeviceModel {
         self.scratch
             .argmax_idx
             .download_i32(&self.cuda, &mut index)?;
+        if let Some(sc) = self.specache.as_deref_mut() {
+            flush_pending_d2h_all(&mut self.kv, sc)?;
+        }
         Ok(index[0].max(0) as u32)
     }
 
@@ -738,6 +820,7 @@ impl DeviceModel {
 
     fn can_graph_whole_token(&self, pos: usize) -> bool {
         self.graphs.token_enabled
+            && !self.specache_enabled
             && self.cuda.profile_handle().is_none()
             && !mantle_engine::profile::enabled()
             && !self.has_host_routed_layers()
@@ -875,6 +958,7 @@ impl DeviceModel {
                         blas,
                         layers,
                         kv,
+                        None,
                         scratch,
                         step_meta,
                         per_layer.as_ref(),
@@ -1238,6 +1322,7 @@ impl DeviceModel {
             cuda,
             layers,
             kv,
+            specache,
             scratch,
             step_meta,
             embedding: _,
@@ -1262,6 +1347,7 @@ impl DeviceModel {
             blas,
             layers,
             kv,
+            specache.as_deref_mut(),
             scratch,
             step_meta,
             per_layer.as_ref(),

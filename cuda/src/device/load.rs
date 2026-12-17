@@ -59,7 +59,14 @@ impl DeviceModel {
             graphs_env_enabled(std::env::var("MANTLE_CUDA_GRAPHS").ok().as_deref());
         let placement = options.effective_moe_placement();
         let loop_passes = looped::resolve_loop_passes(&instance, options.loop_passes)?;
-        validate_supported(&instance, options.kv_type, placement, loop_passes)?;
+        let specache_opts = options.specache.as_ref();
+        validate_supported_with(
+            &instance,
+            options.kv_type,
+            placement,
+            loop_passes,
+            specache_opts,
+        )?;
         let is_looped = looped::is_block_residual_model(&instance);
 
         // MTP is strictly opt-in via `options.mtp`; never infer it from container contents.
@@ -120,11 +127,28 @@ impl DeviceModel {
         let (free_before, total_vram) = cuda.mem_info()?;
         let budget = options.vram_budget.unwrap_or(free_before);
         let requested = instance.max_context;
-        let requested_kv = planned_kv_bytes(&instance, options.kv_type, requested, loop_passes)?;
-        let requested_footprint =
-            planned_kv_footprint(&instance, options.kv_type, requested, loop_passes)?;
+        let requested_kv = planned_kv_bytes_with(
+            &instance,
+            options.kv_type,
+            requested,
+            loop_passes,
+            specache_opts,
+        )?;
+        let requested_footprint = planned_kv_footprint_with(
+            &instance,
+            options.kv_type,
+            requested,
+            loop_passes,
+            specache_opts,
+        )?;
         let floor_context = options.fit_context.map_or(requested, |f| f.min(requested));
-        let floor_kv = planned_kv_bytes(&instance, options.kv_type, floor_context, loop_passes)?;
+        let floor_kv = planned_kv_bytes_with(
+            &instance,
+            options.kv_type,
+            floor_context,
+            loop_passes,
+            specache_opts,
+        )?;
         // Scratch does not depend on the context, so only the KV cache moves
         // when the context is fitted.
         let mtp_verify_scratch = match instance.tap_drafter.as_deref() {
@@ -148,11 +172,12 @@ impl DeviceModel {
             .and_then(|v| v.checked_add(mtp_verify_scratch))
             .ok_or_else(|| shape("residency", "scratch size overflows usize"))?;
         let (moe_on_device, shared_on_device, router_on_device, pool_experts) =
-            plan_all_moe_residency(
+            plan_all_moe_residency_with(
                 &instance,
                 placement,
                 options.kv_type,
                 loop_passes,
+                specache_opts,
                 budget,
                 scratch_bytes,
                 options.fit_context.is_some(),
@@ -175,6 +200,7 @@ impl DeviceModel {
             aux_bytes,
             options.kv_type,
             loop_passes,
+            specache_opts,
             budget,
             scratch_bytes,
             options.fit_context.is_some(),
@@ -220,11 +246,23 @@ impl DeviceModel {
                 floor_kv
             }
         } else if options.fit_context.is_some() {
-            planned_kv_footprint(&instance, options.kv_type, floor_context, loop_passes)?
-                .saturating_add(FIT_HEADROOM)
-                .saturating_add(AUTO_MOE_DRIVER_OVERHEAD)
+            planned_kv_footprint_with(
+                &instance,
+                options.kv_type,
+                floor_context,
+                loop_passes,
+                specache_opts,
+            )?
+            .saturating_add(FIT_HEADROOM)
+            .saturating_add(AUTO_MOE_DRIVER_OVERHEAD)
         } else {
-            planned_kv_footprint(&instance, options.kv_type, floor_context, loop_passes)?
+            planned_kv_footprint_with(
+                &instance,
+                options.kv_type,
+                floor_context,
+                loop_passes,
+                specache_opts,
+            )?
         };
         let device_embedding = embedding_extra == 0
             || (embedding_extra != usize::MAX
@@ -411,10 +449,24 @@ impl DeviceModel {
         // The budget caps the plan. The device is held to what it reports now.
         let planned_room = budget.saturating_sub(fixed);
         let planned_cost = |context: usize| {
-            planned_kv_bytes(&instance, options.kv_type, context, loop_passes).ok()
+            planned_kv_bytes_with(
+                &instance,
+                options.kv_type,
+                context,
+                loop_passes,
+                specache_opts,
+            )
+            .ok()
         };
         let measured_cost = |context: usize| {
-            planned_kv_footprint(&instance, options.kv_type, context, loop_passes).ok()
+            planned_kv_footprint_with(
+                &instance,
+                options.kv_type,
+                context,
+                loop_passes,
+                specache_opts,
+            )
+            .ok()
         };
         let mut requested_context = None;
         let context = if let Some(floor) = options.fit_context {
@@ -455,11 +507,18 @@ impl DeviceModel {
         };
         instance.max_context = context;
         dims.max_context = context;
-        let kv_bytes = planned_kv_bytes(&instance, options.kv_type, context, loop_passes)?;
+        let kv_bytes = planned_kv_bytes_with(
+            &instance,
+            options.kv_type,
+            context,
+            loop_passes,
+            specache_opts,
+        )?;
         let total_needed = fixed
             .checked_add(kv_bytes)
             .ok_or_else(|| shape("residency", "allocation size overflows usize"))?;
 
+        let mut specache_layer_id = 0usize;
         let (kv, looped_state) = match looped_static {
             Some(state) => {
                 let state =
@@ -471,18 +530,57 @@ impl DeviceModel {
             }
             None => {
                 let mut kv = Vec::with_capacity(instance.layers.len());
-                for layer in &instance.layers {
-                    kv.push(allocate_kv(
-                        &cuda,
-                        layer,
-                        context,
-                        options.kv_type,
-                        false,
-                        0,
-                    )?);
+                for (index, layer) in instance.layers.iter().enumerate() {
+                    if let Some(sc_opts) = specache_opts
+                        && layer_uses_specache(layer, specache_opts)
+                    {
+                        let sc = SpecacheLayer::new(
+                            &cuda,
+                            options.kv_type,
+                            layer.head_kv,
+                            layer.head_dim,
+                            context,
+                            sc_opts,
+                            specache_layer_id,
+                            index,
+                        )?;
+                        specache_layer_id += 1;
+                        kv.push(Some(DeviceKv {
+                            storage: DeviceKvStorage::Specache(Box::new(sc)),
+                            kv_stride: layer.kv_stride(),
+                            cache_len: context,
+                            ring: false,
+                            qsa_tail: None,
+                            qsa_blocks: None,
+                        }));
+                    } else {
+                        kv.push(allocate_kv(
+                            &cuda,
+                            layer,
+                            context,
+                            options.kv_type,
+                            false,
+                            0,
+                        )?);
+                    }
                 }
                 (kv, None)
             }
+        };
+        let specache_shared = if let Some(sc_opts) = specache_opts
+            && specache_layer_id > 0
+        {
+            let sc_dims = SpecacheModelDims::from_instance(&instance, specache_opts)
+                .with_consumers(&instance, specache_opts);
+            Some(Box::new(SpecacheShared::new(
+                &cuda,
+                &sc_dims,
+                options.kv_type,
+                context,
+                sc_opts,
+            )?))
+        } else {
+            None
         };
         let mtp_state = match mtp_static {
             Some(state) => Some(Box::new(state.with_kv(&cuda, context)?)),
@@ -491,11 +589,26 @@ impl DeviceModel {
         let actual_kv_bytes: usize = match &looped_state {
             Some(state) => state.kv_byte_len(),
             None => kv.iter().flatten().map(DeviceKv::byte_len).sum(),
-        } + mtp_state
+        } + specache_shared
             .as_deref()
-            .map_or(0, mtp::DeviceTapDrafter::kv_byte_len);
+            .map_or(0, SpecacheShared::byte_len)
+            + mtp_state
+                .as_deref()
+                .map_or(0, mtp::DeviceTapDrafter::kv_byte_len);
         debug_assert_eq!(kv_bytes, actual_kv_bytes);
         debug_assert_eq!(total_needed, weight_bytes + kv_bytes + scratch_bytes);
+        let mut specache_proxy_bytes = 0usize;
+        let mut specache_exact_cache_bytes = 0usize;
+        let mut specache_host_kv_bytes = 0usize;
+        if specache_opts.is_some() {
+            for cache in kv.iter().flatten() {
+                if let DeviceKvStorage::Specache(sc) = &cache.storage {
+                    specache_proxy_bytes += sc.proxy_vram_bytes();
+                    specache_exact_cache_bytes += sc.exact_cache_vram_bytes();
+                    specache_host_kv_bytes += sc.max_host_kv_bytes();
+                }
+            }
+        }
         let (free_before_engram, _) = cuda.mem_info()?;
         attach_engram_vram_caches(&cuda, &mut layers, free_before_engram);
         let (free_after, _) = cuda.mem_info()?;
@@ -545,6 +658,8 @@ impl DeviceModel {
             audio,
             layers,
             kv,
+            specache: specache_shared,
+            specache_enabled: specache_opts.is_some(),
             scratch,
             batch_decode: None,
             verify_block: None,
@@ -600,6 +715,9 @@ impl DeviceModel {
                 free_before,
                 free_after,
                 total_vram,
+                specache_proxy_bytes,
+                specache_exact_cache_bytes,
+                specache_host_kv_bytes,
             },
         })
     }

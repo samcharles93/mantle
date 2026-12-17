@@ -8,6 +8,7 @@ pub(super) fn run_decoder_layers_inner(
     blas: &Blas,
     layers: &mut [DeviceLayer],
     kv: &mut [Option<DeviceKv>],
+    mut specache: Option<&mut SpecacheShared>,
     scratch: &mut Scratch,
     step_meta: &DeviceBuffer,
     per_layer: Option<&DevicePerLayerInputs>,
@@ -28,12 +29,16 @@ pub(super) fn run_decoder_layers_inner(
     prepared_ngram: bool,
     mut taps: Option<&mut Vec<Vec<f32>>>,
 ) -> Result<(), DeviceError> {
+    if let Some(sc) = specache.as_deref_mut() {
+        flush_pending_d2h_all(kv, sc)?;
+    }
     if let Some(head_mixer) = head_input.streams() {
         return run_stream_decoder_layers_inner(
             cuda,
             blas,
             layers,
             kv,
+            specache,
             scratch,
             step_meta,
             head_mixer,
@@ -151,6 +156,7 @@ pub(super) fn run_decoder_layers_inner(
                 scratch,
                 attention,
                 cache,
+                specache.as_deref_mut(),
                 pos,
                 dev_meta,
                 rms_epsilon,

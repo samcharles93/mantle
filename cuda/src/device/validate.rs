@@ -57,14 +57,49 @@ pub(super) fn layer_head_count(instance: &Instance, layer: &Layer) -> usize {
 }
 
 /// Reject anything the device path does not execute, before any allocation.
+#[cfg(test)]
 pub(super) fn validate_supported(
     instance: &Instance,
     kv_type: DeviceKvType,
     placement: MoePlacement,
     loop_passes: usize,
 ) -> Result<(), DeviceError> {
+    validate_supported_with(instance, kv_type, placement, loop_passes, None)
+}
+
+/// Reject anything the device path does not execute, before any allocation.
+pub(super) fn validate_supported_with(
+    instance: &Instance,
+    kv_type: DeviceKvType,
+    placement: MoePlacement,
+    loop_passes: usize,
+    specache: Option<&DeviceSpecacheOptions>,
+) -> Result<(), DeviceError> {
     let config = &instance.config;
     let is_block = looped::is_block_residual_model(instance);
+    if let Some(sc) = specache {
+        if is_block {
+            return Err(unsupported(
+                "SpeCache does not support looped or block-residual models",
+            ));
+        }
+        if sc.top_k == 0 || sc.top_k > crate::SPECACHE_MAX_TOP_K {
+            return Err(unsupported(format!(
+                "SpeCache top_k ({}) must be in 1..={}",
+                sc.top_k,
+                crate::SPECACHE_MAX_TOP_K
+            )));
+        }
+        if sc.recent == 0 {
+            return Err(unsupported("SpeCache recent window must be at least 1"));
+        }
+        if sc.hot_cache_slots < sc.top_k {
+            return Err(unsupported(format!(
+                "SpeCache hot_cache_slots ({}) must be at least top_k ({})",
+                sc.hot_cache_slots, sc.top_k
+            )));
+        }
+    }
     if is_block {
         if instance.attention_residual_output_query.is_none() {
             return Err(unsupported(
@@ -353,6 +388,17 @@ pub(super) fn validate_supported(
             return Err(what(
                 "Q8 KV cache requires head_dim and kv_stride to be multiples of 32",
             ));
+        }
+        if layer_uses_specache(layer, specache) {
+            if layer.qsa_indexer.is_some() {
+                return Err(what("SpeCache does not support QSA indexed attention"));
+            }
+            if !head_dim.is_multiple_of(crate::SPECACHE_PROXY_BLOCK) || head_dim > 512 {
+                return Err(what(&format!(
+                    "SpeCache requires head_dim ({head_dim}) to be a multiple of {} and <= 512",
+                    crate::SPECACHE_PROXY_BLOCK
+                )));
+            }
         }
         have_attention = true;
         let wq = layer.wq.as_ref().ok_or_else(|| what("missing q_proj"))?;

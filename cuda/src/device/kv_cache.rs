@@ -16,6 +16,7 @@ pub(super) enum DeviceKvStorage {
         v_scales: DeviceBuffer,
         blocks_per_row: usize,
     },
+    Specache(Box<SpecacheLayer>),
 }
 
 pub(super) enum DeviceKvSnapshot {
@@ -53,6 +54,11 @@ impl DeviceKvSnapshot {
                 v: v.snapshot_bytes_async(cuda)?,
                 v_scales: v_scales.snapshot_bytes_async(cuda)?,
             },
+            DeviceKvStorage::Specache(_) => {
+                return Err(unsupported(
+                    "ring KV snapshot is not applicable to SpeCache layers",
+                ));
+            }
         })
     }
 
@@ -126,6 +132,7 @@ pub(super) fn kv_storage_byte_len(storage: &DeviceKvStorage) -> usize {
             v_scales,
             ..
         } => k.byte_len() + k_scales.byte_len() + v.byte_len() + v_scales.byte_len(),
+        DeviceKvStorage::Specache(sc) => sc.byte_len(),
     }
 }
 
@@ -186,6 +193,11 @@ impl DeviceSequenceState {
     /// Allocate an empty device sequence state sized for `model`'s attention
     /// and recurrent (short-conv / DeltaNet) layers.
     pub fn new(model: &DeviceModel) -> Result<Self, DeviceError> {
+        if model.specache_enabled {
+            return Err(unsupported(
+                "continuous batch sequence state is not supported when SpeCache is enabled",
+            ));
+        }
         let mut kv = Vec::with_capacity(model.kv.len());
         for slot in &model.kv {
             let entry = match slot {

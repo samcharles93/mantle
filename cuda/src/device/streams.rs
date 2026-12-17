@@ -7,9 +7,9 @@ use mantle_engine::runtime::{HeadInput, Instance, NgramEmbedding, Residual, Stre
 use super::engram_cache::EngramTier;
 use super::prefill::{Gemm, GemmScratch};
 use super::{
-    Blas, Cuda, DeviceBuffer, DeviceError, DeviceFfn, DeviceKv, DeviceLayer, GraphCache,
-    Int8Decode, PhaseScope, Resident, Scratch, SegmentGraphKey, WeightCache,
-    attention_chunk_counts, attention_would_overflow_ring, attn_quantised_width,
+    Blas, Cuda, DeviceBuffer, DeviceError, DeviceFfn, DeviceKv, DeviceKvStorage, DeviceLayer,
+    GraphCache, Int8Decode, PhaseScope, Resident, Scratch, SegmentGraphKey, SpecacheShared,
+    WeightCache, attention_chunk_counts, attention_would_overflow_ring, attn_quantised_width,
     check_weight_shape, ffn_quantised_width, lm_head_quantised_width, matvec_selected,
     matvec_selected_ready, quantised_width, require_device_embedding, require_device_weight,
     run_attention, run_delta_net_graphed, run_ffn, run_shortconv, shape, try_dp4a_group,
@@ -1104,10 +1104,17 @@ pub(super) fn layer_is_qsa_sparse(layer: &DeviceLayer, pos: usize) -> bool {
 }
 
 fn layer_segment_graphable(layer: &DeviceLayer, kv: &[Option<DeviceKv>], pos: usize) -> bool {
-    !matches!(
-        layer.ffn,
-        DeviceFfn::HostRouted(_) | DeviceFfn::HostDense(_)
-    ) && !layer_is_qsa_sparse(layer, pos)
+    let uses_specache = layer.attention.as_ref().is_some_and(|attn| {
+        kv.get(attn.kv_source)
+            .and_then(Option::as_ref)
+            .is_some_and(|cache| matches!(cache.storage, DeviceKvStorage::Specache(_)))
+    });
+    !uses_specache
+        && !matches!(
+            layer.ffn,
+            DeviceFfn::HostRouted(_) | DeviceFfn::HostDense(_)
+        )
+        && !layer_is_qsa_sparse(layer, pos)
         && !attention_would_overflow_ring(layer, kv, pos)
 }
 
@@ -1118,6 +1125,7 @@ fn run_stream_layer_range(
     layers: &mut [DeviceLayer],
     start_index: usize,
     kv: &mut [Option<DeviceKv>],
+    mut specache: Option<&mut SpecacheShared>,
     scratch: &mut Scratch,
     pos: usize,
     hidden: usize,
@@ -1248,6 +1256,7 @@ fn run_stream_layer_range(
                 scratch,
                 attention,
                 cache,
+                specache.as_deref_mut(),
                 pos,
                 dev_meta,
                 rms_epsilon,
@@ -1397,6 +1406,7 @@ pub(super) fn run_stream_decoder_layers_inner(
     blas: &Blas,
     layers: &mut [DeviceLayer],
     kv: &mut [Option<DeviceKv>],
+    mut specache: Option<&mut SpecacheShared>,
     scratch: &mut Scratch,
     step_meta: &DeviceBuffer,
     head_mixer: &DeviceStreamMixer,
@@ -1462,6 +1472,7 @@ pub(super) fn run_stream_decoder_layers_inner(
                     &mut layers[idx..idx + 1],
                     idx,
                     kv,
+                    specache.as_deref_mut(),
                     scratch,
                     pos,
                     hidden,
@@ -1494,6 +1505,7 @@ pub(super) fn run_stream_decoder_layers_inner(
                     &mut layers[idx..end],
                     idx,
                     kv,
+                    None,
                     scratch,
                     pos,
                     hidden,
@@ -1515,6 +1527,7 @@ pub(super) fn run_stream_decoder_layers_inner(
             layers,
             0,
             kv,
+            specache,
             scratch,
             pos,
             hidden,

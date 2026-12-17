@@ -1763,6 +1763,9 @@ fn store_and_attend_row_epilogue(
                     )?;
                 }
             }
+            DeviceKvStorage::Specache(_) => {
+                return Err(unsupported("looped decoder does not support SpeCache"));
+            }
         }
     }
 
@@ -1785,6 +1788,9 @@ fn store_and_attend_row_epilogue(
             true,
             *blocks_per_row,
         ),
+        DeviceKvStorage::Specache(_) => {
+            return Err(unsupported("looped decoder does not support SpeCache"));
+        }
     };
     if let Some(epi) = epilogue {
         attention_decode_mixed_biased_epilogue(
@@ -4903,6 +4909,9 @@ fn prefill_looped_layer(
                     bias,
                 )?;
             }
+            DeviceKvStorage::Specache(_) => {
+                return Err(unsupported("looped decoder does not support SpeCache"));
+            }
         }
     } else if fits_batch {
         let extras = AttentionBiasInputs {
@@ -5001,6 +5010,9 @@ fn prefill_looped_layer(
                     cache.ring,
                     extras,
                 )?;
+            }
+            DeviceKvStorage::Specache(_) => {
+                return Err(unsupported("looped decoder does not support SpeCache"));
             }
         }
     } else {

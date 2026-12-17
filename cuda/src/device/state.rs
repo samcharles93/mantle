@@ -42,9 +42,15 @@ impl DeviceModel {
         if let Some(mtp) = &mut self.mtp {
             mtp.reset(&self.cuda)?;
         }
+        if let Some(sc) = self.specache.as_deref_mut() {
+            sc.discard_pending_d2h()?;
+        }
         for cache in self.kv.iter_mut().flatten() {
             if let Some(tail) = &mut cache.qsa_tail {
                 scale_f32_in_place(&self.cuda, tail, 0.0)?;
+            }
+            if let DeviceKvStorage::Specache(sc) = &mut cache.storage {
+                sc.reset();
             }
         }
         Ok(())
@@ -214,6 +220,9 @@ impl DeviceModel {
         if let (Some(mtp), Some(saved)) = (&mut self.mtp, &ckpt.mtp) {
             mtp.restore_checkpoint_async(&self.cuda, saved)?;
         }
+        if let Some(sc) = self.specache.as_deref_mut() {
+            rewind_specache_layers(&self.cuda, &mut self.kv, sc, ckpt.pos)?;
+        }
         self.cuda.synchronize()?;
 
         self.pos = ckpt.pos;
@@ -226,6 +235,12 @@ impl DeviceModel {
     /// them would let a later rewind, once a ring cache has wrapped, restore
     /// ring KV from that continuation instead of the current one.
     pub(super) fn rewind_kv_only(&mut self, pos: usize) {
+        if let Some(sc) = self.specache.as_deref_mut()
+            && let Err(err) = rewind_specache_layers(&self.cuda, &mut self.kv, sc, pos)
+        {
+            self.reset_error = Some(err);
+            return;
+        }
         self.pos = pos;
         self.checkpoints.retain(|c| c.pos <= pos);
     }
@@ -239,7 +254,7 @@ impl DeviceModel {
         }
         if !self.has_non_kv_state() && !self.has_wrapped_cache() {
             self.rewind_kv_only(pos);
-            return Some(pos);
+            return self.reset_error.is_none().then_some(pos);
         }
         let idx = self.checkpoints.iter().rposition(|c| c.pos <= pos)?;
         match self.restore_checkpoint(idx) {
@@ -260,7 +275,7 @@ impl DeviceModel {
         }
         if !self.has_non_kv_state() && !self.has_wrapped_cache() {
             self.rewind_kv_only(pos);
-            return true;
+            return self.reset_error.is_none();
         }
         let Some(idx) = self.checkpoints.iter().rposition(|c| c.pos == pos) else {
             return false;
@@ -276,7 +291,7 @@ impl DeviceModel {
 
     /// True when mid-history KV excision is supported on this device model.
     pub fn can_excise_kv(&self) -> bool {
-        !self.needs_checkpoint()
+        !self.specache_enabled && !self.needs_checkpoint()
     }
 
     /// Excise KV rows `[cut_start, cut_end)` across all KV-owning attention
@@ -359,6 +374,9 @@ impl DeviceModel {
                         half,
                         *blocks_per_row,
                     )?;
+                }
+                DeviceKvStorage::Specache(_) => {
+                    return Err(unsupported("excise_kv does not support SpeCache"));
                 }
             }
         }

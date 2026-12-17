@@ -97,9 +97,10 @@ use super::{
     DeviceAttention, DeviceDeltaNet, DeviceError, DeviceFfn, DeviceHeadInput, DeviceKv,
     DeviceKvStorage, DeviceKvType, DeviceLayer, DeviceModel, DevicePerLayerInputs,
     DeviceSequenceState, DeviceShortConv, MmaTerms, MoeBatchScratch, Resident, ResidentLayout,
-    Scratch, ShortConvRollback, SparseQsaArgs, apply_activation_mul, attend_sparse_qsa_row,
-    branch_scale, host_embedding_row, llama4_scale_at, lm_head_quantised_width,
-    matvec_selected_ready, shape, unsupported,
+    Scratch, ShortConvRollback, SparseQsaArgs, SpecacheShared, apply_activation_mul,
+    attend_sparse_qsa_row, branch_scale, flush_pending_d2h_all, host_embedding_row,
+    llama4_scale_at, lm_head_quantised_width, matvec_selected_ready,
+    run_specache_prefill_attention, shape, unsupported,
 };
 use crate::nvtx::nvtx_range;
 use crate::profile::{Compute, Cost, Op, Stage, StageGuard, span};
@@ -247,6 +248,9 @@ impl DeviceModel {
             return Err(DeviceError::TokenOutOfRange { token, vocab });
         }
         let _stage = StageGuard::new(&self.cuda, Stage::Prefill, n);
+        if let Some(sc) = self.specache.as_deref_mut() {
+            flush_pending_d2h_all(&mut self.kv, sc)?;
+        }
         if self.looped.is_some() {
             return self.prefill_looped(tokens);
         }
@@ -312,12 +316,14 @@ impl DeviceModel {
     /// `true` when this device model supports GPU continuous batching
     /// (`step_batch` across attention, short-conv, and DeltaNet single-stream layers).
     pub fn supports_continuous_batch(&self) -> bool {
-        !self.layers.iter().any(|l| {
-            l.ngram_embed.is_some()
-                || l.attention
-                    .as_ref()
-                    .is_some_and(|a| a.qsa_indexer.is_some())
-        }) && self.owned_layer_end() == self.layers.len()
+        !self.specache_enabled
+            && !self.layers.iter().any(|l| {
+                l.ngram_embed.is_some()
+                    || l.attention
+                        .as_ref()
+                        .is_some_and(|a| a.qsa_indexer.is_some())
+            })
+            && self.owned_layer_end() == self.layers.len()
             && matches!(self.head_input, DeviceHeadInput::Norm(_))
             && self.looped.is_none()
             && self.per_layer.is_none()
@@ -559,6 +565,9 @@ impl DeviceModel {
             return Err(DeviceError::TokenOutOfRange { token, vocab });
         }
         self.verify_block = None;
+        if let Some(sc) = self.specache.as_deref_mut() {
+            flush_pending_d2h_all(&mut self.kv, sc)?;
+        }
         // Moving the position back undoes KV writes, because later stores
         // overwrite them. It cannot undo a recurrent update or a ring row
         // overwritten inside the window, so those are copied first.
@@ -1317,6 +1326,7 @@ impl DeviceModel {
             cuda,
             layers,
             kv,
+            specache,
             scratch,
             embedding,
             per_layer,
@@ -1574,6 +1584,7 @@ impl DeviceModel {
                         scratch,
                         attention,
                         cache,
+                        specache.as_deref_mut(),
                         target.reborrow(),
                         AttentionArgs {
                             layer: index,
@@ -2100,6 +2111,7 @@ fn kv_buffers(storage: &DeviceKvStorage) -> Vec<&DeviceBuffer> {
             v_scales,
             ..
         } => vec![k, k_scales, v, v_scales],
+        DeviceKvStorage::Specache(_) => Vec::new(),
     }
 }
 
@@ -2206,6 +2218,10 @@ pub(super) struct Batch {
     /// Present when a q8 cache has a sliding-window layer, whose ring a long
     /// chunk can wrap.
     q8_ring: Option<Q8ChunkStaging>,
+    /// Online-softmax running max `[n * head_count]` for SpeCache tiled prefill.
+    specache_row_max: Option<DeviceBuffer>,
+    /// Online-softmax running sum `[n * head_count]` for SpeCache tiled prefill.
+    specache_row_sum: Option<DeviceBuffer>,
     pub(super) gemm: GemmScratch,
     moe: MoeBatchScratch,
 }
@@ -2359,6 +2375,15 @@ impl Batch {
         } else {
             None
         };
+        let (specache_row_max, specache_row_sum) = if model.specache.is_some() {
+            let stats_len = n * dims.head_count;
+            (
+                Some(cuda.alloc_f32(stats_len)?),
+                Some(cuda.alloc_f32(stats_len)?),
+            )
+        } else {
+            (None, None)
+        };
         let batch = Self {
             n,
             x: cuda.alloc_f32(n * hidden)?,
@@ -2385,6 +2410,8 @@ impl Batch {
             streams,
             qsa,
             q8_ring,
+            specache_row_max,
+            specache_row_sum,
             gemm: GemmScratch {
                 bf16,
                 xq: cuda.alloc_i8(n * blocks * 32)?,
@@ -3813,6 +3840,10 @@ fn store_kv_rows_storage(
             *blocks_per_row,
             cache.cache_len,
         ),
+        DeviceKvStorage::Specache(_) => Err(CudaError::invalid(
+            "store_kv_rows_storage",
+            "dense row store is not used on SpeCache layers",
+        )),
     }
 }
 
@@ -3884,17 +3915,23 @@ fn attend_dense_rows_from_cache(
             attention.window,
             false,
         ),
+        DeviceKvStorage::Specache(_) => Err(CudaError::invalid(
+            "attend_dense_rows_from_cache",
+            "dense cache batch attention is not used on SpeCache layers",
+        )),
     }
 }
 
 /// The attention half of a layer over the whole batch, leaving the output
 /// projection in `proj`.
+#[allow(clippy::too_many_arguments)]
 fn run_attention_batch(
     gemm: &Gemm,
     batch: &mut Batch,
     row_scratch: &mut Scratch,
     attention: &DeviceAttention,
     cache: &mut DeviceKv,
+    specache: Option<&mut SpecacheShared>,
     target: CudaBatchTarget<'_, '_>,
     args: AttentionArgs<'_>,
 ) -> Result<(), DeviceError> {
@@ -3925,6 +3962,8 @@ fn run_attention_batch(
         v_normed,
         qsa: qsa_batch,
         q8_ring,
+        specache_row_max,
+        specache_row_sum,
         gemm: scratch,
         ..
     } = batch;
@@ -4311,6 +4350,11 @@ fn run_attention_batch(
                     blocks_per_row: *blocks_per_row,
                     cache_len: cache.cache_len,
                 },
+                DeviceKvStorage::Specache(_) => {
+                    return Err(unsupported(
+                        "sigma bidirectional block attention does not support SpeCache",
+                    ));
+                }
             }
         };
         sigma_block_attention(
@@ -4431,6 +4475,28 @@ fn run_attention_batch(
             attention.kv_heads,
             attention.scale,
             softcap,
+        )?;
+    } else if matches!(cache.storage, DeviceKvStorage::Specache(_)) {
+        let sc_cost = cost::attention(attention, cache, n_head, n, start_pos, Compute::Fp32);
+        let _attn_range = span!(
+            cuda,
+            Op::Attention,
+            sc_cost,
+            "L{layer} attn specache_tiled [{n}x{n_head}h d{}]",
+            attention.head_dim
+        );
+        let DeviceKvStorage::Specache(sc_layer) = &mut cache.storage else {
+            unreachable!("checked above");
+        };
+        let shared =
+            specache.ok_or_else(|| shape("specache", "missing shared SpeCache runtime state"))?;
+        let (Some(row_max), Some(row_sum)) = (specache_row_max.as_mut(), specache_row_sum.as_mut())
+        else {
+            return Err(shape("specache", "missing prefill online-softmax scratch"));
+        };
+        run_specache_prefill_attention(
+            cuda, shared, sc_layer, attention, q_normed, k_normed, v, attn, row_max, row_sum,
+            start_pos, n, n_head, softcap,
         )?;
     } else {
         let path = choose_attention_path(cuda, attention, cache, start_pos, n, n_head, untiled)?;
@@ -4573,6 +4639,7 @@ fn run_attention_batch(
                         PrefillBias::default(),
                     )?;
                 }
+                DeviceKvStorage::Specache(_) => unreachable!("handled above"),
             },
             AttentionPath::BatchRows => {
                 store_kv_rows_storage(cuda, cache, k_normed, v, start_pos, n, kv_stride)?;
@@ -4729,6 +4796,12 @@ fn store_and_attend_row(
                 attention.scale,
                 softcap,
             )?;
+        }
+        DeviceKvStorage::Specache(_) => {
+            return Err(CudaError::invalid(
+                "store_and_attend_row",
+                "dense per-row store is not used on SpeCache layers",
+            ));
         }
     }
     Ok(())

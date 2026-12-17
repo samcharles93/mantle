@@ -510,25 +510,56 @@ pub(super) fn layer_kv_cache_len(
 
 /// Device KV bytes with every cache holding `context` positions (each capped at
 /// its own length, so a sliding window stops at the window).
+#[cfg(test)]
 pub(super) fn planned_kv_bytes(
     instance: &Instance,
     kv_type: DeviceKvType,
     context: usize,
     loop_passes: usize,
 ) -> Result<usize, DeviceError> {
-    planned_kv_rounded(instance, kv_type, context, loop_passes, 1)
+    planned_kv_rounded(instance, kv_type, context, loop_passes, None, 1)
+}
+
+/// [`planned_kv_bytes`] with optional three-tier SpeCache configuration.
+pub(super) fn planned_kv_bytes_with(
+    instance: &Instance,
+    kv_type: DeviceKvType,
+    context: usize,
+    loop_passes: usize,
+    specache: Option<&DeviceSpecacheOptions>,
+) -> Result<usize, DeviceError> {
+    planned_kv_rounded(instance, kv_type, context, loop_passes, specache, 1)
 }
 
 /// [`planned_kv_bytes`] as the device allocator holds it: every buffer rounded
 /// up to [`ALLOC_GRANULE`]. A KV cache is two to four buffers per layer, so the
 /// rounding is tens of MiB on a deep model.
+#[cfg(test)]
 pub(super) fn planned_kv_footprint(
     instance: &Instance,
     kv_type: DeviceKvType,
     context: usize,
     loop_passes: usize,
 ) -> Result<usize, DeviceError> {
-    planned_kv_rounded(instance, kv_type, context, loop_passes, ALLOC_GRANULE)
+    planned_kv_rounded(instance, kv_type, context, loop_passes, None, ALLOC_GRANULE)
+}
+
+/// [`planned_kv_footprint`] with optional three-tier SpeCache configuration.
+pub(super) fn planned_kv_footprint_with(
+    instance: &Instance,
+    kv_type: DeviceKvType,
+    context: usize,
+    loop_passes: usize,
+    specache: Option<&DeviceSpecacheOptions>,
+) -> Result<usize, DeviceError> {
+    planned_kv_rounded(
+        instance,
+        kv_type,
+        context,
+        loop_passes,
+        specache,
+        ALLOC_GRANULE,
+    )
 }
 
 pub(super) fn planned_kv_rounded(
@@ -536,6 +567,7 @@ pub(super) fn planned_kv_rounded(
     kv_type: DeviceKvType,
     context: usize,
     loop_passes: usize,
+    specache: Option<&DeviceSpecacheOptions>,
     granule: usize,
 ) -> Result<usize, DeviceError> {
     let overflow = || shape("kv cache", "allocation size overflows usize");
@@ -552,6 +584,13 @@ pub(super) fn planned_kv_rounded(
         }
         let stride = layer.kv_stride();
         if stride == 0 {
+            continue;
+        }
+        if let Some(sc_opts) = specache
+            && layer_uses_specache(layer, specache)
+        {
+            let bytes = planned_specache_layer_bytes(kv_type, stride, context, sc_opts, granule)?;
+            total = total.checked_add(bytes).ok_or_else(overflow)?;
             continue;
         }
         let cache_len = layer_kv_cache_len(layer, context, is_block, extra_ring);
@@ -602,6 +641,12 @@ pub(super) fn planned_kv_rounded(
             .checked_mul(visits)
             .and_then(|v| total.checked_add(v))
             .ok_or_else(overflow)?;
+    }
+    if let Some(sc_opts) = specache {
+        let sc_dims =
+            SpecacheModelDims::from_instance(instance, specache).with_consumers(instance, specache);
+        let shared = planned_specache_shared_bytes(&sc_dims, kv_type, context, sc_opts, granule)?;
+        total = total.checked_add(shared).ok_or_else(overflow)?;
     }
     if let Some(mtp_w) = instance.tap_drafter.as_deref() {
         let mtp_kv = mtp::planned_mtp_kv_rounded(mtp_w, context, granule)?;
