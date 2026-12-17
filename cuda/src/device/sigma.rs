@@ -549,6 +549,10 @@ impl DeviceSigma {
             for chunk in ids.chunks(cap) {
                 self.model.encode_clean_chunk(chunk, &mut batch)?;
             }
+            // Wait for the causal prefill / block-commit pass to complete so
+            // callers timing `encode_clean` measure actual GPU execution rather
+            // than asynchronous kernel queuing.
+            self.model.cuda.synchronize()?;
             Ok(())
         })();
         self.put_batch(cap, batch);
