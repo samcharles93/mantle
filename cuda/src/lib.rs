@@ -29,6 +29,7 @@ mod recurrent;
 #[cfg(test)]
 mod residual_timing;
 mod sigma;
+mod specache;
 mod streams;
 mod vision;
 
@@ -44,6 +45,7 @@ pub use profile::{Aggregate, Compute, Cost, Op, ProfileHandle, Stage};
 pub use qsa::*;
 pub use recurrent::*;
 pub use sigma::*;
+pub use specache::*;
 pub use streams::*;
 pub use vision::*;
 
@@ -504,6 +506,18 @@ impl Cuda {
     /// Allocates `len` `f32` elements of page-locked (pinned) host memory.
     pub fn alloc_pinned_f32(&self, len: usize) -> Result<PinnedBuffer, CudaError> {
         PinnedBuffer::new(self, len)
+    }
+
+    /// Allocates at least `bytes` bytes of page-locked (pinned) host memory,
+    /// rounded up to a 4-byte boundary.
+    pub fn alloc_pinned_bytes(&self, bytes: usize) -> Result<PinnedBuffer, CudaError> {
+        if bytes == 0 {
+            return Err(CudaError::invalid(
+                "cudaMallocHost",
+                "allocation byte length must be greater than zero",
+            ));
+        }
+        PinnedBuffer::new(self, bytes.div_ceil(DType::F32.size()))
     }
 
     /// Allocates a device buffer and copies `data` into it, synchronously.
@@ -1210,6 +1224,300 @@ impl DeviceBuffer {
         check(code, OP)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn copy_pinned_bytes_at(
+        &self,
+        cuda: &Cuda,
+        dev_byte_offset: usize,
+        pin_ptr: *mut c_void,
+        pin_byte_len: usize,
+        pin_byte_offset: usize,
+        bytes: usize,
+        to_device: bool,
+        operation: &'static str,
+    ) -> Result<(), CudaError> {
+        let dev_end = dev_byte_offset
+            .checked_add(bytes)
+            .ok_or_else(|| CudaError::invalid(operation, "device byte range overflows usize"))?;
+        if dev_end > self.byte_len() {
+            return Err(CudaError::invalid(
+                operation,
+                format!(
+                    "device range {dev_byte_offset}..{dev_end} out of bounds for {} bytes",
+                    self.byte_len()
+                ),
+            ));
+        }
+        let pin_end = pin_byte_offset
+            .checked_add(bytes)
+            .ok_or_else(|| CudaError::invalid(operation, "pinned byte range overflows usize"))?;
+        if pin_end > pin_byte_len {
+            return Err(CudaError::invalid(
+                operation,
+                format!(
+                    "pinned range {pin_byte_offset}..{pin_end} out of bounds for {pin_byte_len} bytes"
+                ),
+            ));
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        // SAFETY: both byte ranges were verified within their live allocations,
+        // and `cuda.stream` is live.
+        let code = unsafe {
+            let dev_p = self
+                .pointer
+                .cast::<u8>()
+                .add(dev_byte_offset)
+                .cast::<c_void>();
+            let host_p = pin_ptr.cast::<u8>().add(pin_byte_offset).cast::<c_void>();
+            if to_device {
+                ffi::cudaMemcpyAsync(
+                    dev_p,
+                    host_p.cast_const(),
+                    bytes,
+                    ffi::CUDA_MEMCPY_HOST_TO_DEVICE,
+                    cuda.stream,
+                )
+            } else {
+                ffi::cudaMemcpyAsync(
+                    host_p,
+                    dev_p.cast_const(),
+                    bytes,
+                    ffi::CUDA_MEMCPY_DEVICE_TO_HOST,
+                    cuda.stream,
+                )
+            }
+        };
+        check(code, operation)
+    }
+
+    /// Queues an asynchronous host-to-device copy of `bytes` raw bytes from
+    /// page-locked `src[src_byte_offset..]` into `self[dst_byte_offset..]` on
+    /// `cuda`'s stream without synchronizing.
+    pub fn upload_bytes_from_pinned_at(
+        &self,
+        cuda: &Cuda,
+        dst_byte_offset: usize,
+        src: &PinnedBuffer,
+        src_byte_offset: usize,
+        bytes: usize,
+    ) -> Result<(), CudaError> {
+        self.copy_pinned_bytes_at(
+            cuda,
+            dst_byte_offset,
+            src.pointer.cast(),
+            src.byte_len(),
+            src_byte_offset,
+            bytes,
+            true,
+            "cudaMemcpyAsync (H2D pinned bytes)",
+        )
+    }
+
+    /// Queues an asynchronous device-to-host copy of `bytes` raw bytes from
+    /// `self[src_byte_offset..]` into page-locked `dst[dst_byte_offset..]` on
+    /// `cuda`'s stream without synchronizing.
+    pub fn download_bytes_into_pinned_at(
+        &self,
+        cuda: &Cuda,
+        src_byte_offset: usize,
+        dst: &mut PinnedBuffer,
+        dst_byte_offset: usize,
+        bytes: usize,
+    ) -> Result<(), CudaError> {
+        self.copy_pinned_bytes_at(
+            cuda,
+            src_byte_offset,
+            dst.pointer.cast(),
+            dst.byte_len(),
+            dst_byte_offset,
+            bytes,
+            false,
+            "cudaMemcpyAsync (D2H pinned bytes)",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn copy_typed_pinned_at(
+        &self,
+        cuda: &Cuda,
+        dtypes: &[DType],
+        elem_size: usize,
+        dev_offset: usize,
+        pin_ptr: *mut c_void,
+        pin_byte_len: usize,
+        pin_offset: usize,
+        len: usize,
+        to_device: bool,
+        operation: &'static str,
+    ) -> Result<(), CudaError> {
+        let _ = self.typed_ptr_either(dtypes, operation)?;
+        let dev_byte_offset = dev_offset
+            .checked_mul(elem_size)
+            .ok_or_else(|| CudaError::invalid(operation, "device offset overflows usize"))?;
+        let pin_byte_offset = pin_offset
+            .checked_mul(elem_size)
+            .ok_or_else(|| CudaError::invalid(operation, "pinned offset overflows usize"))?;
+        let bytes = len
+            .checked_mul(elem_size)
+            .ok_or_else(|| CudaError::invalid(operation, "transfer byte length overflows usize"))?;
+        self.copy_pinned_bytes_at(
+            cuda,
+            dev_byte_offset,
+            pin_ptr,
+            pin_byte_len,
+            pin_byte_offset,
+            bytes,
+            to_device,
+            operation,
+        )
+    }
+
+    /// Queues an asynchronous H2D copy of `len` `u16` (`F16`/`BF16`) elements
+    /// from `src[src_offset..]` into `self[dst_offset..]`.
+    pub fn upload_u16_from_pinned_at(
+        &self,
+        cuda: &Cuda,
+        dst_offset: usize,
+        src: &PinnedBuffer,
+        src_offset: usize,
+        len: usize,
+    ) -> Result<(), CudaError> {
+        self.copy_typed_pinned_at(
+            cuda,
+            &[DType::F16, DType::BF16],
+            2,
+            dst_offset,
+            src.pointer.cast(),
+            src.byte_len(),
+            src_offset,
+            len,
+            true,
+            "cudaMemcpyAsync (H2D pinned u16)",
+        )
+    }
+
+    /// Queues an asynchronous D2H copy of `len` `u16` (`F16`/`BF16`) elements
+    /// from `self[src_offset..]` into `dst[dst_offset..]`.
+    pub fn download_u16_into_pinned_at(
+        &self,
+        cuda: &Cuda,
+        src_offset: usize,
+        dst: &mut PinnedBuffer,
+        dst_offset: usize,
+        len: usize,
+    ) -> Result<(), CudaError> {
+        self.copy_typed_pinned_at(
+            cuda,
+            &[DType::F16, DType::BF16],
+            2,
+            src_offset,
+            dst.pointer.cast(),
+            dst.byte_len(),
+            dst_offset,
+            len,
+            false,
+            "cudaMemcpyAsync (D2H pinned u16)",
+        )
+    }
+
+    /// Queues an asynchronous H2D copy of `len` `i8` elements from
+    /// `src[src_offset..]` into `self[dst_offset..]`.
+    pub fn upload_i8_from_pinned_at(
+        &self,
+        cuda: &Cuda,
+        dst_offset: usize,
+        src: &PinnedBuffer,
+        src_offset: usize,
+        len: usize,
+    ) -> Result<(), CudaError> {
+        self.copy_typed_pinned_at(
+            cuda,
+            &[DType::I8],
+            1,
+            dst_offset,
+            src.pointer.cast(),
+            src.byte_len(),
+            src_offset,
+            len,
+            true,
+            "cudaMemcpyAsync (H2D pinned i8)",
+        )
+    }
+
+    /// Queues an asynchronous D2H copy of `len` `i8` elements from
+    /// `self[src_offset..]` into `dst[dst_offset..]`.
+    pub fn download_i8_into_pinned_at(
+        &self,
+        cuda: &Cuda,
+        src_offset: usize,
+        dst: &mut PinnedBuffer,
+        dst_offset: usize,
+        len: usize,
+    ) -> Result<(), CudaError> {
+        self.copy_typed_pinned_at(
+            cuda,
+            &[DType::I8],
+            1,
+            src_offset,
+            dst.pointer.cast(),
+            dst.byte_len(),
+            dst_offset,
+            len,
+            false,
+            "cudaMemcpyAsync (D2H pinned i8)",
+        )
+    }
+
+    /// Queues an asynchronous H2D copy of `len` `f32` elements from
+    /// `src[src_offset..]` into `self[dst_offset..]`.
+    pub fn upload_f32_from_pinned_at(
+        &self,
+        cuda: &Cuda,
+        dst_offset: usize,
+        src: &PinnedBuffer,
+        src_offset: usize,
+        len: usize,
+    ) -> Result<(), CudaError> {
+        self.copy_typed_pinned_at(
+            cuda,
+            &[DType::F32],
+            4,
+            dst_offset,
+            src.pointer.cast(),
+            src.byte_len(),
+            src_offset,
+            len,
+            true,
+            "cudaMemcpyAsync (H2D pinned f32)",
+        )
+    }
+
+    /// Queues an asynchronous D2H copy of `len` `f32` elements from
+    /// `self[src_offset..]` into `dst[dst_offset..]`.
+    pub fn download_f32_into_pinned_at(
+        &self,
+        cuda: &Cuda,
+        src_offset: usize,
+        dst: &mut PinnedBuffer,
+        dst_offset: usize,
+        len: usize,
+    ) -> Result<(), CudaError> {
+        self.copy_typed_pinned_at(
+            cuda,
+            &[DType::F32],
+            4,
+            src_offset,
+            dst.pointer.cast(),
+            dst.byte_len(),
+            dst_offset,
+            len,
+            false,
+            "cudaMemcpyAsync (D2H pinned f32)",
+        )
+    }
+
     /// Copies `data` into the first `data.len()` `f64` elements of the buffer
     /// asynchronously on `cuda`'s stream.
     pub fn upload_f64_prefix_async(&self, cuda: &Cuda, data: &[f64]) -> Result<(), CudaError> {
@@ -1562,6 +1870,11 @@ impl PinnedBuffer {
         self.len
     }
 
+    /// Total capacity of this pinned buffer in bytes (`len * 4`).
+    pub fn byte_len(&self) -> usize {
+        self.len * DType::F32.size()
+    }
+
     /// Always false; allocation rejects empty buffers.
     pub fn is_empty(&self) -> bool {
         self.len == 0
@@ -1593,6 +1906,43 @@ impl PinnedBuffer {
         // SAFETY: `i32` and `f32` have identical size and 4-byte alignment, and
         // `self.pointer` is valid, initialised, and uniquely borrowed via `&mut self`.
         unsafe { std::slice::from_raw_parts_mut(self.pointer.cast::<i32>(), self.len) }
+    }
+
+    /// Shared `u8` byte view of the pinned buffer (`len * 4` bytes).
+    pub fn as_u8_slice(&self) -> &[u8] {
+        // SAFETY: `self.pointer` is valid and initialised for `self.byte_len()` bytes.
+        unsafe { std::slice::from_raw_parts(self.pointer.cast::<u8>(), self.byte_len()) }
+    }
+
+    /// Exclusive `u8` byte view of the pinned buffer (`len * 4` bytes).
+    pub fn as_u8_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `self.pointer` is valid, initialised, and uniquely borrowed for `self.byte_len()` bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.pointer.cast::<u8>(), self.byte_len()) }
+    }
+
+    /// Shared `u16` view of the pinned buffer (`len * 2` elements).
+    pub fn as_u16_slice(&self) -> &[u16] {
+        // SAFETY: `self.pointer` is 4-byte aligned (>= align_of::<u16>()), valid,
+        // and initialised for `self.len * 2` u16 elements.
+        unsafe { std::slice::from_raw_parts(self.pointer.cast::<u16>(), self.len * 2) }
+    }
+
+    /// Exclusive `u16` view of the pinned buffer (`len * 2` elements).
+    pub fn as_u16_mut_slice(&mut self) -> &mut [u16] {
+        // SAFETY: `self.pointer` is 4-byte aligned, valid, initialised, and uniquely borrowed.
+        unsafe { std::slice::from_raw_parts_mut(self.pointer.cast::<u16>(), self.len * 2) }
+    }
+
+    /// Shared `i8` view of the pinned buffer (`len * 4` elements).
+    pub fn as_i8_slice(&self) -> &[i8] {
+        // SAFETY: `self.pointer` is valid and initialised for `self.byte_len()` i8 elements.
+        unsafe { std::slice::from_raw_parts(self.pointer.cast::<i8>(), self.byte_len()) }
+    }
+
+    /// Exclusive `i8` view of the pinned buffer (`len * 4` elements).
+    pub fn as_i8_mut_slice(&mut self) -> &mut [i8] {
+        // SAFETY: `self.pointer` is valid, initialised, and uniquely borrowed.
+        unsafe { std::slice::from_raw_parts_mut(self.pointer.cast::<i8>(), self.byte_len()) }
     }
 }
 

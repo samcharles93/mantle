@@ -52,6 +52,7 @@ const KERNELS: &[&str] = &[
     "small_bf16",
     "mtp",
     "sigma",
+    "specache",
     "nvtx_shim",
 ];
 

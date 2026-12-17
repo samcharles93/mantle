@@ -2776,6 +2776,138 @@ unsafe extern "C" {
         embed_dim: i32,
         stream: CudaStream,
     ) -> i32;
+
+    // SpeCache proxy quantization, scoring/Top-K, head-major scatter, gathered
+    // decode attention, and chunked prefill tile merge (`kernels/specache.cu`).
+    pub(crate) fn mantleCudaSpecacheCalibStatsF32(
+        keys: *const f32,
+        mean_out: *mut f32,
+        rms_out: *mut f32,
+        inv_rms_out: *mut f32,
+        n_rows: i32,
+        kv_stride: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaSpecacheQuantizeKeys(
+        keys: *const f32,
+        mean: *const f32,
+        inv_rms: *const f32,
+        proxy_out: *mut u8,
+        start_pos: i32,
+        n_rows: i32,
+        kv_stride: i32,
+        bits: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaSpecacheScoreProxyTopK(
+        q: *const f32,
+        rms: *const f32,
+        proxy: *const u8,
+        out_pos: *mut i32,
+        scratch: *mut u8,
+        scratch_bytes: usize,
+        middle_start: i32,
+        middle_end: i32,
+        top_k: i32,
+        n_head: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        bits: i32,
+        inv_sqrt_d: f32,
+        softcap: f32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaSpecacheAppendKV(
+        k_f32: *const f32,
+        v_f32: *const f32,
+        cache_k_f16: *mut u16,
+        cache_v_f16: *mut u16,
+        cache_k_q8: *mut i8,
+        cache_k_scales: *mut f32,
+        cache_v_q8: *mut i8,
+        cache_v_scales: *mut f32,
+        head_slots: *const i32,
+        uniform_slot: i32,
+        kv_heads: i32,
+        total_slots: i32,
+        head_dim: i32,
+        use_q8: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaSpecacheScatterMisses(
+        src_k_f16: *const u16,
+        src_v_f16: *const u16,
+        src_k_q8: *const i8,
+        src_k_scales: *const f32,
+        src_v_q8: *const i8,
+        src_v_scales: *const f32,
+        cache_k_f16: *mut u16,
+        cache_v_f16: *mut u16,
+        cache_k_q8: *mut i8,
+        cache_k_scales: *mut f32,
+        cache_v_q8: *mut i8,
+        cache_v_scales: *mut f32,
+        miss_desc: *const i32,
+        n_misses: i32,
+        kv_heads: i32,
+        total_slots: i32,
+        head_dim: i32,
+        use_q8: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaSpecacheAttendGatheredF32(
+        q: *const f32,
+        cache_k_f16: *const u16,
+        cache_v_f16: *const u16,
+        cache_k_q8: *const i8,
+        cache_k_scales: *const f32,
+        cache_v_q8: *const i8,
+        cache_v_scales: *const f32,
+        slot_table: *const i32,
+        head_lens: *const i32,
+        out: *mut f32,
+        n_head: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        total_slots: i32,
+        slot_stride: i32,
+        attended_len: i32,
+        use_q8: i32,
+        scale: f32,
+        softcap: f32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaSpecachePrefillTileMergeF32(
+        q: *const f32,
+        tile_k_f16: *const u16,
+        tile_v_f16: *const u16,
+        tile_k_q8: *const i8,
+        tile_k_scales: *const f32,
+        tile_v_q8: *const i8,
+        tile_v_scales: *const f32,
+        acc_out: *mut f32,
+        row_max: *mut f32,
+        row_sum: *mut f32,
+        n_rows: i32,
+        q_start_pos: i32,
+        tile_start: i32,
+        tile_len: i32,
+        n_head: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        use_q8: i32,
+        is_first_tile: i32,
+        is_last_tile: i32,
+        scale: f32,
+        softcap: f32,
+        stream: CudaStream,
+    ) -> i32;
 }
 
 /// Copies the runtime's message for `code` into a `String`.
