@@ -438,6 +438,18 @@ unsafe extern "C" {
         width: usize,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn mantleCudaGatherEngramRowsF32(
+        out: *mut f32,
+        cache_slots: *mut f32,
+        miss_rows: *const f32,
+        gather_idx: *const i32,
+        miss_dest_slot: *const i32,
+        n_rows: i32,
+        n_misses: i32,
+        cache_cap: i32,
+        head_dim: i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaCopyStridedRowsF32(
         dst: *mut f32,
         src: *const f32,

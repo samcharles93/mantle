@@ -1165,6 +1165,49 @@ impl DeviceBuffer {
         check(code, OP)
     }
 
+    /// Queues an asynchronous host-to-device copy of `len` `i32` elements from
+    /// page-locked `src[src_offset..src_offset + len]` into `self[0..len]` on
+    /// `cuda`'s stream without synchronizing.
+    pub fn upload_i32_from_pinned_at(
+        &self,
+        cuda: &Cuda,
+        src: &PinnedBuffer,
+        src_offset: usize,
+        len: usize,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "cudaMemcpyAsync (H2D pinned i32)";
+        if len == 0 {
+            return Ok(());
+        }
+        let dst_ptr = self.typed_ptr(DType::I32, OP)?;
+        self.require_len(len, OP)?;
+        let end = src_offset
+            .checked_add(len)
+            .ok_or_else(|| CudaError::invalid(OP, "pinned slice end overflows usize"))?;
+        if src.len < end {
+            return Err(CudaError::invalid(
+                OP,
+                format!("pinned buffer has {} elements, slice needs {end}", src.len),
+            ));
+        }
+        let bytes = len
+            .checked_mul(DType::I32.size())
+            .ok_or_else(|| CudaError::invalid(OP, "transfer byte length overflows usize"))?;
+        // SAFETY: `self` holds at least `len` writable i32 elements, `src`
+        // holds at least `src_offset + len` readable 4-byte page-locked slots,
+        // and `cuda.stream` is live.
+        let code = unsafe {
+            ffi::cudaMemcpyAsync(
+                dst_ptr,
+                src.pointer.add(src_offset).cast_const().cast(),
+                bytes,
+                ffi::CUDA_MEMCPY_HOST_TO_DEVICE,
+                cuda.stream,
+            )
+        };
+        check(code, OP)
+    }
+
     /// Copies the first `out.len()` `i32` elements of the buffer into `out` and
     /// waits.
     pub fn download_i32_prefix(&self, cuda: &Cuda, out: &mut [i32]) -> Result<(), CudaError> {
@@ -1497,6 +1540,20 @@ impl PinnedBuffer {
         // SAFETY: `self.pointer` is valid, aligned, initialised, and uniquely
         // borrowed via `&mut self`.
         unsafe { std::slice::from_raw_parts_mut(self.pointer, self.len) }
+    }
+
+    /// Shared `i32` view of the pinned 4-byte host slots.
+    pub fn as_i32_slice(&self) -> &[i32] {
+        // SAFETY: `i32` and `f32` have identical size and 4-byte alignment, and
+        // `self.pointer` is valid and initialised for `self.len` 4-byte words.
+        unsafe { std::slice::from_raw_parts(self.pointer.cast::<i32>(), self.len) }
+    }
+
+    /// Exclusive `i32` view of the pinned 4-byte host slots.
+    pub fn as_i32_mut_slice(&mut self) -> &mut [i32] {
+        // SAFETY: `i32` and `f32` have identical size and 4-byte alignment, and
+        // `self.pointer` is valid, initialised, and uniquely borrowed via `&mut self`.
+        unsafe { std::slice::from_raw_parts_mut(self.pointer.cast::<i32>(), self.len) }
     }
 }
 

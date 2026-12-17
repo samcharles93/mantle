@@ -1036,7 +1036,7 @@ impl NgramEmbedding {
 
     /// Same as [`Self::collect_batch_rows`], reusing caller-owned scratch
     /// `row_buf` so single-token decode lookahead does not allocate.
-    pub(crate) fn collect_batch_rows_with_buf(
+    pub fn collect_batch_rows_with_buf(
         &self,
         history: &[i64],
         tokens: &[i32],

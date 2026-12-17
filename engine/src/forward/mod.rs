@@ -593,7 +593,7 @@ impl Model {
             None
         };
         config.prefill_kv_split = config.prefill_kv_split && crate::prefill::env_prefill_kv_split();
-        config.engram_prefetch = config.engram_prefetch && streams::env_engram_prefetch();
+        config.engram_prefetch = config.engram_prefetch && streams::engram_prefetch_enabled();
         if config.engram_prefetch && dims.streams.ngram_embed > 0 {
             streams::advise_engram_tables(&instance, true);
         }
@@ -1814,6 +1814,12 @@ impl crate::generate::Model for Model {
     ) -> Result<crate::d1::SlotReadout, String> {
         crate::prefill::forward_slots(self, ids, mask, code_slots, pointer_slots, state_width)
             .map_err(|err| err.to_string())
+    }
+
+    fn prefetch_tokens(&mut self, ids: &[i32]) {
+        if self.config.engram_prefetch && self.dims.streams.ngram_embed > 0 && !ids.is_empty() {
+            streams::prefetch_engram_rows_with_buf(&self.instance, ids, &mut self.scratch.streams);
+        }
     }
 }
 
@@ -7612,6 +7618,10 @@ pub(crate) fn embed_row(weight: &Weight, tok: usize, out: &mut [f32]) -> Result<
 
 pub(crate) mod qsa;
 pub(crate) mod streams;
+pub use streams::{
+    advise_engram_shards, engram_prefetch_enabled, gather_engram_rows_into,
+    prefetch_engram_block_rows,
+};
 #[cfg(test)]
 mod tests;
 use streams::{StreamDims, StreamScratch, Sublayer};

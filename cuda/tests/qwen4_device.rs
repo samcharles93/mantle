@@ -228,3 +228,105 @@ fn qwen4_device_matches_cpu_across_qsa_threshold_and_manages_state() {
         "prefill+decode residual {mixed_residual:.2e}"
     );
 }
+
+#[test]
+fn qwen4_engram_vram_cache_eviction_and_draft_prefetch_are_bit_exact() {
+    if Cuda::new().is_err() {
+        eprintln!("skip: no CUDA device");
+        return;
+    }
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let (ids, _) = read_fixture();
+
+    let cuda = Cuda::new().expect("cuda");
+    let mut device =
+        DeviceModel::load(cuda, oracle("tiny-model/tiny.mcf"), &options(true, 64)).expect("load");
+
+    // 1. Uncached pinned + madvise baseline (capacity = 0).
+    device
+        .set_engram_vram_cache_rows(0)
+        .expect("disable engram cache");
+    assert_eq!(device.engram_cache_stats().capacity_rows, 0);
+    let mut uncached_decode = Vec::new();
+    for &token in &ids {
+        uncached_decode.push(device.forward_token(token).expect("uncached token"));
+    }
+    device.reset().expect("reset");
+    let uncached_prefill = device.prefill(&ids).expect("uncached prefill");
+
+    // 2. Tiny VRAM cache (capacity = 4 rows, smaller than one token's heads)
+    // forces heavy CLOCK evictions and uncached overflow within a single batch.
+    device
+        .set_engram_vram_cache_rows(4)
+        .expect("tiny engram cache");
+    device.reset().expect("reset");
+    for (pos, &token) in ids.iter().enumerate() {
+        let got = device.forward_token(token).expect("tiny cache token");
+        for (j, (&a, &b)) in got.iter().zip(&uncached_decode[pos]).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "tiny-cache decode diverged at pos={pos} idx={j}: {a} vs {b}"
+            );
+        }
+    }
+    let tiny_stats = device.engram_cache_stats();
+    assert!(
+        tiny_stats.evictions > 0,
+        "expected CLOCK evictions under 4-row cache: {tiny_stats:?}"
+    );
+    device.reset().expect("reset");
+    let tiny_prefill = device.prefill(&ids).expect("tiny cache prefill");
+    for (j, (&a, &b)) in tiny_prefill.iter().zip(&uncached_prefill).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "tiny-cache prefill diverged at idx={j}: {a} vs {b}"
+        );
+    }
+
+    // 3. Full VRAM cache + read-only draft prefetch: prefetching the first 8
+    // tokens must populate VRAM slots without advancing history, turn the
+    // subsequent decode of those 8 tokens into 100% VRAM hits, and match
+    // uncached logits bit-for-bit.
+    device
+        .set_engram_vram_cache_rows(256)
+        .expect("full engram cache");
+    device.reset().expect("reset");
+    device
+        .prefetch_engram_tokens(&ids[..8])
+        .expect("draft prefetch");
+    let after_pf = device.engram_cache_stats();
+    assert!(
+        after_pf.prefetch_inserts > 0,
+        "draft prefetch inserted no rows: {after_pf:?}"
+    );
+    assert_eq!(after_pf.misses, 0, "prefetch must not count as demand miss");
+
+    for (pos, &token) in ids[..8].iter().enumerate() {
+        let got = device.forward_token(token).expect("prefetched token");
+        for (j, (&a, &b)) in got.iter().zip(&uncached_decode[pos]).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "prefetched decode diverged at pos={pos} idx={j}: {a} vs {b}"
+            );
+        }
+    }
+    let after_decode = device.engram_cache_stats();
+    assert!(
+        after_decode.hits >= after_pf.prefetch_inserts,
+        "expected VRAM hits from prefetched rows: {after_decode:?}"
+    );
+    assert_eq!(
+        after_decode.misses, 0,
+        "all 8 prefetched tokens should hit VRAM with zero demand misses: {after_decode:?}"
+    );
+
+    // Negative discrimination check: consecutive positions must differ strongly.
+    let diff_next = relative(&uncached_decode[0], &uncached_decode[1]);
+    assert!(
+        diff_next > 1e-2,
+        "fixture positions did not discriminate: {diff_next:.2e}"
+    );
+}

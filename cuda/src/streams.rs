@@ -1075,6 +1075,113 @@ pub fn ngram_residual_silu_add(
     )
 }
 
+/// Assemble `n_rows` n-gram embedding rows of width `head_dim` into `out` from
+/// a device-resident cache (`cache_slots`) and/or a miss staging buffer
+/// (`miss_rows`), while simultaneously populating `cache_slots` at
+/// `miss_dest_slot[m] >= 0` for each miss `m`.
+///
+/// Passing `out: None` with `n_rows == 0` performs cache-only population for
+/// lookahead draft prefetching.
+///
+/// Caller invariant: every `miss_dest_slot[m] >= 0` is strictly disjoint from
+/// every cache hit slot in `gather_idx[0..n_rows]`.
+#[allow(clippy::too_many_arguments)]
+pub fn gather_engram_rows_f32(
+    cuda: &Cuda,
+    out: Option<&mut DeviceBuffer>,
+    cache_slots: Option<&mut DeviceBuffer>,
+    miss_rows: Option<&DeviceBuffer>,
+    gather_idx: Option<&DeviceBuffer>,
+    miss_dest_slot: Option<&DeviceBuffer>,
+    n_rows: usize,
+    n_misses: usize,
+    cache_cap: usize,
+    head_dim: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaGatherEngramRowsF32";
+    if head_dim == 0 {
+        return Err(CudaError::invalid(OP, "head_dim must be positive"));
+    }
+    let n_rows_c =
+        i32::try_from(n_rows).map_err(|_| CudaError::invalid(OP, "n_rows exceeds i32::MAX"))?;
+    let n_misses_c =
+        i32::try_from(n_misses).map_err(|_| CudaError::invalid(OP, "n_misses exceeds i32::MAX"))?;
+    let cache_cap_c = i32::try_from(cache_cap)
+        .map_err(|_| CudaError::invalid(OP, "cache_cap exceeds i32::MAX"))?;
+    let head_dim_c = dim(OP, "head_dim", head_dim)?;
+    if n_rows == 0 && n_misses == 0 {
+        return Ok(());
+    }
+    let out_ptr = if n_rows > 0 {
+        let out =
+            out.ok_or_else(|| CudaError::invalid(OP, "out buffer required for n_rows > 0"))?;
+        let needed = n_rows
+            .checked_mul(head_dim)
+            .ok_or_else(|| CudaError::invalid(OP, "out length overflows usize"))?;
+        out.require_len(needed, OP)?;
+        out.f32_ptr(OP)?
+    } else {
+        std::ptr::null_mut()
+    };
+    let gather_ptr = if n_rows > 0 {
+        let idx = gather_idx
+            .ok_or_else(|| CudaError::invalid(OP, "gather_idx required for n_rows > 0"))?;
+        idx.require_len(n_rows, OP)?;
+        idx.i32_const(OP)?
+    } else {
+        std::ptr::null()
+    };
+    let cache_ptr = if let Some(slots) = cache_slots
+        && cache_cap > 0
+    {
+        let needed = cache_cap
+            .checked_mul(head_dim)
+            .ok_or_else(|| CudaError::invalid(OP, "cache_slots length overflows usize"))?;
+        slots.require_len(needed, OP)?;
+        slots.f32_ptr(OP)?
+    } else {
+        std::ptr::null_mut()
+    };
+    let miss_ptr = if n_misses > 0 {
+        let miss = miss_rows
+            .ok_or_else(|| CudaError::invalid(OP, "miss_rows required for n_misses > 0"))?;
+        let needed = n_misses
+            .checked_mul(head_dim)
+            .ok_or_else(|| CudaError::invalid(OP, "miss_rows length overflows usize"))?;
+        miss.require_len(needed, OP)?;
+        miss.f32_const(OP)?
+    } else {
+        std::ptr::null()
+    };
+    let dest_ptr = if n_misses > 0
+        && let Some(dest) = miss_dest_slot
+    {
+        dest.require_len(n_misses, OP)?;
+        dest.i32_const(OP)?
+    } else {
+        std::ptr::null()
+    };
+    // SAFETY: every non-null buffer pointer, dtype, and element count was
+    // validated above on a live stream.
+    check(
+        unsafe {
+            ffi::mantleCudaGatherEngramRowsF32(
+                out_ptr,
+                cache_ptr,
+                miss_ptr,
+                gather_ptr,
+                dest_ptr,
+                n_rows_c,
+                n_misses_c,
+                cache_cap_c,
+                head_dim_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2445,5 +2552,146 @@ mod tests {
             total_bytes / (all_us * 1e3),
             total_bytes / (graph_us * 1e3),
         );
+    }
+
+    #[test]
+    fn gather_engram_rows_f32_assembles_hits_misses_and_populates_cache() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let _guard = mantle_testkit::gpu_lock();
+
+        // Cover both float4-vectorized (128) and scalar-fallback (7) widths.
+        for head_dim in [128usize, 7usize] {
+            let cache_cap = 6usize;
+            let mut host_cache = vec![0.0f32; cache_cap * head_dim];
+            for s in 0..cache_cap {
+                for j in 0..head_dim {
+                    host_cache[s * head_dim + j] = (s as f32 + 1.0) * 10.0 + j as f32 * 0.125;
+                }
+            }
+            let n_misses = 3usize;
+            let mut host_misses = vec![0.0f32; n_misses * head_dim];
+            for m in 0..n_misses {
+                for j in 0..head_dim {
+                    host_misses[m * head_dim + j] = -(m as f32 + 1.0) * 100.0 - j as f32 * 0.25;
+                }
+            }
+            // Output rows: hit slot 1, miss 0, hit slot 4, duplicate miss 0, miss 1, miss 2.
+            let gather_idx = [1i32, -1, 4, -1, -2, -3];
+            // Miss 0 -> slot 0, miss 1 -> slot 2, miss 2 -> uncached (-1).
+            // All dest slots {0, 2} are strictly disjoint from hit slots {1, 4}.
+            let miss_dest = [0i32, 2, -1];
+            let n_rows = gather_idx.len();
+
+            let mut d_out = cuda.alloc_f32(n_rows * head_dim).expect("d_out");
+            let mut d_cache = cuda.alloc_from(&host_cache).expect("d_cache");
+            let d_miss = cuda.alloc_from(&host_misses).expect("d_miss");
+            let d_gidx = cuda.alloc_i32(n_rows).expect("d_gidx");
+            d_gidx.upload_i32(&cuda, &gather_idx).expect("up gidx");
+            let d_dest = cuda.alloc_i32(n_misses).expect("d_dest");
+            d_dest.upload_i32(&cuda, &miss_dest).expect("up dest");
+
+            gather_engram_rows_f32(
+                &cuda,
+                Some(&mut d_out),
+                Some(&mut d_cache),
+                Some(&d_miss),
+                Some(&d_gidx),
+                Some(&d_dest),
+                n_rows,
+                n_misses,
+                cache_cap,
+                head_dim,
+            )
+            .expect("gather launch");
+
+            let mut got_out = vec![0.0f32; n_rows * head_dim];
+            d_out.download(&cuda, &mut got_out).expect("dl out");
+            let mut got_cache = vec![0.0f32; cache_cap * head_dim];
+            d_cache.download(&cuda, &mut got_cache).expect("dl cache");
+
+            for (r, &idx) in gather_idx.iter().enumerate() {
+                let want_slice = if idx >= 0 {
+                    let s = idx as usize;
+                    &host_cache[s * head_dim..(s + 1) * head_dim]
+                } else {
+                    let m = (-idx - 1) as usize;
+                    &host_misses[m * head_dim..(m + 1) * head_dim]
+                };
+                let got_slice = &got_out[r * head_dim..(r + 1) * head_dim];
+                for (j, (&a, &b)) in got_slice.iter().zip(want_slice).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "head_dim={head_dim} row={r} lane={j}: got={a} want={b}"
+                    );
+                }
+            }
+
+            // Cache slots 0 and 2 must hold miss 0 and miss 1; other slots unchanged.
+            for j in 0..head_dim {
+                assert_eq!(got_cache[j].to_bits(), host_misses[j].to_bits());
+                assert_eq!(
+                    got_cache[2 * head_dim + j].to_bits(),
+                    host_misses[head_dim + j].to_bits()
+                );
+                assert_eq!(
+                    got_cache[head_dim + j].to_bits(),
+                    host_cache[head_dim + j].to_bits()
+                );
+            }
+
+            // Cache-only draft prefetch (out: None, n_rows: 0) populates slot 5
+            // and subsequent pure-hit gather reads it bit-for-bit.
+            let prefetch_row: Vec<f32> = (0..head_dim).map(|j| 777.0 + j as f32).collect();
+            let d_pf = cuda.alloc_from(&prefetch_row).expect("d_pf");
+            let d_pf_dest = cuda.alloc_i32(1).expect("d_pf_dest");
+            d_pf_dest.upload_i32(&cuda, &[5]).expect("up pf dest");
+            gather_engram_rows_f32(
+                &cuda,
+                None,
+                Some(&mut d_cache),
+                Some(&d_pf),
+                None,
+                Some(&d_pf_dest),
+                0,
+                1,
+                cache_cap,
+                head_dim,
+            )
+            .expect("prefetch launch");
+
+            let d_hit_idx = cuda.alloc_i32(1).expect("d_hit_idx");
+            d_hit_idx.upload_i32(&cuda, &[5]).expect("up hit idx");
+            let mut d_hit_out = cuda.alloc_f32(head_dim).expect("d_hit_out");
+            gather_engram_rows_f32(
+                &cuda,
+                Some(&mut d_hit_out),
+                Some(&mut d_cache),
+                None,
+                Some(&d_hit_idx),
+                None,
+                1,
+                0,
+                cache_cap,
+                head_dim,
+            )
+            .expect("hit launch");
+            let mut got_hit = vec![0.0f32; head_dim];
+            d_hit_out.download(&cuda, &mut got_hit).expect("dl hit");
+            for (j, (&a, &b)) in got_hit.iter().zip(&prefetch_row).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "prefetch hit head_dim={head_dim} lane={j}"
+                );
+            }
+            // Discrimination check: slot 5 must differ from slot 1.
+            assert!(
+                max_diff(&got_hit, &host_cache[head_dim..2 * head_dim]) > 100.0,
+                "cache slots did not discriminate"
+            );
+        }
     }
 }

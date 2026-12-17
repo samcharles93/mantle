@@ -467,6 +467,8 @@ impl DeviceModel {
             .map_or(0, mtp::DeviceTapDrafter::kv_byte_len);
         debug_assert_eq!(kv_bytes, actual_kv_bytes);
         debug_assert_eq!(total_needed, weight_bytes + kv_bytes + scratch_bytes);
+        let (free_before_engram, _) = cuda.mem_info()?;
+        attach_engram_vram_caches(&cuda, &mut layers, free_before_engram);
         let (free_after, _) = cuda.mem_info()?;
 
         let config = &instance.config;

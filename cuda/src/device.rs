@@ -79,6 +79,7 @@ mod audio;
 mod budget;
 mod cost;
 mod decode;
+mod engram_cache;
 mod generate;
 mod graphs;
 mod host_routed;
@@ -102,6 +103,8 @@ mod validate;
 use attention::*;
 use budget::*;
 use decode::*;
+pub use engram_cache::EngramCacheStats;
+use engram_cache::*;
 pub use graphs::GraphStats;
 use graphs::*;
 use host_routed::*;
@@ -917,6 +920,32 @@ impl DeviceModel {
             )?;
         }
         Ok(())
+    }
+
+    /// Cumulative hit/miss/eviction statistics and VRAM footprint of the
+    /// device-side n-gram PLE cache across all stream layers.
+    pub fn engram_cache_stats(&self) -> EngramCacheStats {
+        aggregate_engram_cache_stats(&self.layers)
+    }
+
+    /// Resize (or disable with `0`) the per-layer VRAM engram row cache.
+    pub fn set_engram_vram_cache_rows(&mut self, capacity_rows: usize) -> Result<(), DeviceError> {
+        for layer in &mut self.layers {
+            if let Some(ngram) = layer.ngram_embed.as_deref_mut() {
+                ngram.tier.attach_vram_cache(&self.cuda, capacity_rows)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read-only SSD -> host RAM -> VRAM lookahead prefetch for upcoming
+    /// drafted tokens without advancing model position or n-gram history.
+    pub fn prefetch_engram_tokens(&mut self, tokens: &[u32]) -> Result<(), DeviceError> {
+        prefetch_ngram_layers_to_vram(&self.cuda, &mut self.layers, tokens)
+    }
+
+    pub(super) fn has_engram_layers(&self) -> bool {
+        self.layers.iter().any(|layer| layer.ngram_embed.is_some())
     }
 
     /// Toggle MTP speculative decoding at runtime (no-op if not loaded with `mtp`).

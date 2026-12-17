@@ -146,6 +146,12 @@ pub trait Model {
     fn forward_token_greedy(&mut self, _id: i32) -> Option<Result<i32, String>> {
         None
     }
+
+    /// Optional read-only lookahead hint for upcoming drafted tokens (e.g.
+    /// prompt-lookup or workspace-index drafts). Drivers with tiered host/VRAM
+    /// tables such as n-gram PLE blocks may prefetch pages and warm device
+    /// caches without advancing model position or state.
+    fn prefetch_tokens(&mut self, _ids: &[i32]) {}
 }
 
 /// Speculation settings. `tokens` is the draft block
@@ -886,6 +892,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             let verified = if draft.is_empty() {
                 None
             } else {
+                self.model.prefetch_tokens(&block);
                 self.model.forward_block(&block)
             };
             let rows = match verified {

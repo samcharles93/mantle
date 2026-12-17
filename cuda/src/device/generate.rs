@@ -228,6 +228,19 @@ impl Model for DeviceModel {
             i32::try_from(next).map_err(|_| format!("argmax token id {next} overflows i32"))
         })())
     }
+
+    fn prefetch_tokens(&mut self, ids: &[i32]) {
+        if !self.has_engram_layers() || ids.is_empty() {
+            return;
+        }
+        let tokens: Vec<u32> = ids
+            .iter()
+            .filter_map(|&id| u32::try_from(id).ok())
+            .collect();
+        if !tokens.is_empty() {
+            let _ = self.prefetch_engram_tokens(&tokens);
+        }
+    }
 }
 
 impl SpeculativeDraft for DeviceModel {

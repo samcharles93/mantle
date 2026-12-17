@@ -218,6 +218,12 @@ impl Model for Runner {
             Self::Inkling(_) => None,
         }
     }
+
+    fn prefetch_tokens(&mut self, ids: &[i32]) {
+        if let Self::Dense(model) = self {
+            Model::prefetch_tokens(model.as_mut(), ids);
+        }
+    }
 }
 
 #[cfg(test)]

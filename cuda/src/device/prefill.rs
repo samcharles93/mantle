@@ -88,6 +88,7 @@ use crate::{
 };
 
 use super::cost;
+use super::engram_cache::prefetch_ngram_layers_madvise;
 use super::looped::copy_d2d;
 use super::streams::{
     DeviceResidual, StreamScratch, mix_read_batch_maybe_wb, run_ngram_embed_batch,
@@ -282,6 +283,17 @@ impl DeviceModel {
             // The scratch is allocated for `rows`; `n` is what this pass runs.
             batch.n = chunk.len();
             let start = index * rows;
+            // Issue SSD -> host RAM `madvise(MADV_WILLNEED)` ahead of layer 0:
+            // chunk 0 prefetches itself plus the next chunk; subsequent chunks
+            // prefetch only the next chunk (since their own pages were already
+            // requested while the previous chunk ran on the GPU).
+            let next_start = start + chunk.len();
+            let next_end = (next_start + rows).min(n);
+            if index == 0 {
+                prefetch_ngram_layers_madvise(&mut self.layers, tokens, start, next_end);
+            } else if next_start < next_end {
+                prefetch_ngram_layers_madvise(&mut self.layers, tokens, next_start, next_end);
+            }
             let overrides = embeds.map(|input| &input[start..start + chunk.len()]);
             logits =
                 self.prefill_batched(chunk, overrides, &mut batch, index + 1 == chunk_count)?;
@@ -938,7 +950,12 @@ impl DeviceModel {
         // Intermediate positions skip the logits download, like the reference's
         // device-greedy stepping. Each still feeds its taps to an active
         // drafter, which accepts positions only in order.
+        let lookahead_window = 64usize;
         for (index, &token) in head.iter().enumerate() {
+            if tokens.len() > 1 && index.is_multiple_of(lookahead_window) {
+                let end = (index + lookahead_window).min(tokens.len());
+                prefetch_ngram_layers_madvise(&mut self.layers, tokens, index, end);
+            }
             let start_pos = self.pos;
             if let Some(row) = embeds.and_then(|rows| rows[index].as_deref()) {
                 self.run_embedded_token(token, row)?;

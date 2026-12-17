@@ -1330,6 +1330,76 @@ __global__ void ngram_residual_silu_add_f32_kernel(
     }
 }
 
+__device__ __forceinline__ void copy_engram_row_f32(
+    float* dst,
+    const float* src,
+    int head_dim) {
+    const int tid = threadIdx.x;
+    const int stride = blockDim.x;
+    if ((head_dim & 3) == 0 &&
+        (((uintptr_t)dst | (uintptr_t)src) & 15) == 0) {
+        const int vec_dim = head_dim >> 2;
+        float4* dst4 = reinterpret_cast<float4*>(dst);
+        const float4* src4 = reinterpret_cast<const float4*>(src);
+        for (int i = tid; i < vec_dim; i += stride) {
+            dst4[i] = src4[i];
+        }
+    } else {
+        for (int i = tid; i < head_dim; i += stride) {
+            dst[i] = src[i];
+        }
+    }
+}
+
+// Assemble `n_rows` n-gram embedding rows from a device-resident cache and/or
+// a miss staging buffer, and simultaneously insert `n_misses` newly fetched
+// rows into disjoint victim slots of `cache_slots`.
+//
+// Caller invariant: every `miss_dest_slot[m] >= 0` is strictly disjoint from
+// every hit index `gather_idx[r] >= 0` in the same launch, so blocks `0..n_rows`
+// reading `cache_slots` and blocks `n_rows..n_rows+n_misses` writing
+// `cache_slots` never alias.
+__global__ void gather_engram_rows_f32_kernel(
+    float* __restrict__ out,
+    float* cache_slots,
+    const float* __restrict__ miss_rows,
+    const int* __restrict__ gather_idx,
+    const int* __restrict__ miss_dest_slot,
+    int n_rows,
+    int n_misses,
+    int cache_cap,
+    int head_dim) {
+    const int b = blockIdx.x;
+    if (b < n_rows) {
+        const int idx = gather_idx[b];
+        const float* src = nullptr;
+        if (idx >= 0) {
+            if (cache_slots && idx < cache_cap) {
+                src = cache_slots + (size_t)idx * (size_t)head_dim;
+            }
+        } else {
+            const int m = -idx - 1;
+            if (miss_rows && m >= 0 && m < n_misses) {
+                src = miss_rows + (size_t)m * (size_t)head_dim;
+            }
+        }
+        if (src && out) {
+            copy_engram_row_f32(out + (size_t)b * (size_t)head_dim, src, head_dim);
+        }
+        return;
+    }
+    const int m = b - n_rows;
+    if (m < n_misses && cache_slots && miss_rows && miss_dest_slot) {
+        const int dest = miss_dest_slot[m];
+        if (dest >= 0 && dest < cache_cap) {
+            copy_engram_row_f32(
+                cache_slots + (size_t)dest * (size_t)head_dim,
+                miss_rows + (size_t)m * (size_t)head_dim,
+                head_dim);
+        }
+    }
+}
+
 int mantleCudaRepeatStreamsF32(
     float* dst,
     const float* src,
@@ -1768,6 +1838,41 @@ int mantleCudaNgramResidualSiluAddF32(
     int block = 256;
     int grid = (int)((width + block - 1) / block);
     ngram_residual_silu_add_f32_kernel<<<grid, block, 0, stream>>>(state, gated, conv, width);
+    return cudaGetLastError();
+}
+
+int mantleCudaGatherEngramRowsF32(
+    float* out,
+    float* cache_slots,
+    const float* miss_rows,
+    const int* gather_idx,
+    const int* miss_dest_slot,
+    int n_rows,
+    int n_misses,
+    int cache_cap,
+    int head_dim,
+    cudaStream_t stream) {
+    if (n_rows < 0 || n_misses < 0 || cache_cap < 0 || head_dim <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (n_rows > 0 && (!out || !gather_idx)) {
+        return cudaErrorInvalidValue;
+    }
+    if (n_misses > 0 && !miss_rows) {
+        return cudaErrorInvalidValue;
+    }
+    const int grid = n_rows + n_misses;
+    if (grid == 0) {
+        return cudaSuccess;
+    }
+    const int elems = ((head_dim & 3) == 0) ? (head_dim >> 2) : head_dim;
+    int block = 32;
+    while (block < elems && block < 256) {
+        block <<= 1;
+    }
+    gather_engram_rows_f32_kernel<<<grid, block, 0, stream>>>(
+        out, cache_slots, miss_rows, gather_idx, miss_dest_slot,
+        n_rows, n_misses, cache_cap, head_dim);
     return cudaGetLastError();
 }
 

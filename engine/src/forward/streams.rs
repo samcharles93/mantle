@@ -13,6 +13,8 @@ use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::OnceLock;
 
+use rayon::prelude::*;
+
 use mantle_ops::activations::{exact_sigmoid, exact_silu};
 use mantle_ops::conv::causal_conv_step;
 use mantle_ops::norm::rms_norm_grouped;
@@ -674,8 +676,57 @@ const ENGRAM_PREFETCH_ENV: &str = "MANTLE_ENGRAM_PREFETCH";
 
 /// Enabled by default; `"0"`, `"f"`, `"false"`, `"off"`, `"no"`, or `"n"`
 /// disables lookahead engram prefetching.
-pub(crate) fn env_engram_prefetch() -> bool {
+pub fn engram_prefetch_enabled() -> bool {
     crate::prefill::env_flag_enabled(ENGRAM_PREFETCH_ENV)
+}
+
+/// Gather `rows` (table-global indices) from `block`'s shards into `out`,
+/// packing `block.head_dim` floats per row in order. Uses the rayon pool when
+/// gathering at least 16 rows so prefill miss batches decode in parallel across
+/// shards.
+pub fn gather_engram_rows_into(
+    block: &NgramEmbedding,
+    rows: &[usize],
+    out: &mut [f32],
+) -> Result<(), ForwardError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let head_dim = block.head_dim;
+    let shard_rows = block.shard_rows;
+    if shard_rows == 0 || head_dim == 0 {
+        return Err(shape_error("ngram", "invalid n-gram shard dimensions"));
+    }
+    let needed = rows
+        .len()
+        .checked_mul(head_dim)
+        .ok_or_else(|| shape_error("ngram", "n-gram gather length overflows"))?;
+    if out.len() < needed {
+        return Err(shape_error(
+            "ngram",
+            "n-gram row output buffer is too short",
+        ));
+    }
+    let gather_one = |row: usize, dst: &mut [f32]| -> Result<(), ForwardError> {
+        let shard = block
+            .shards
+            .get(row / shard_rows)
+            .ok_or_else(|| shape_error("ngram", format!("row {row} is past the table")))?;
+        embed_row(shard, row % shard_rows, dst)
+    };
+    let slice = &mut out[..needed];
+    if rows.len() >= 16 {
+        mantle_kernels::parallel::init();
+        slice
+            .par_chunks_exact_mut(head_dim)
+            .zip(rows.par_iter())
+            .try_for_each(|(dst, &row)| gather_one(row, dst))
+    } else {
+        for (dst, &row) in slice.chunks_exact_mut(head_dim).zip(rows.iter()) {
+            gather_one(row, dst)?;
+        }
+        Ok(())
+    }
 }
 
 /// Gather the sharded table rows named by `rows` into `out`, packing `head_dim`
@@ -738,34 +789,41 @@ fn os_page_size() -> usize {
     4096
 }
 
-/// Advise the OS on the access pattern of every mapped [`NgramEmbedding`] table
-/// shard in `instance`. Passing `random = true` sets `MADV_RANDOM` so cold
-/// lookups do not trigger wasteful sequential readahead; `random = false`
+/// Advise the OS on the access pattern of every mapped shard of one
+/// [`NgramEmbedding`] block. Passing `random = true` sets `MADV_RANDOM` so
+/// cold lookups do not trigger wasteful sequential readahead; `random = false`
 /// restores `MADV_NORMAL`. Returns the number of mapped shards advised.
 #[cfg(unix)]
-pub(crate) fn advise_engram_tables(instance: &Instance, random: bool) -> usize {
+pub fn advise_engram_shards(block: &NgramEmbedding, random: bool) -> usize {
     let advice = if random {
         Advice::Random
     } else {
         Advice::Normal
     };
     let mut advised = 0usize;
-    for layer in &instance.layers {
-        let Some(block) = layer.ngram_embed.as_deref() else {
-            continue;
-        };
-        for shard in &block.shards {
-            if shard.mat().mapped_range().is_some() && shard.mat().advise(advice).is_ok() {
-                advised += 1;
-            }
+    for shard in &block.shards {
+        if shard.mat().mapped_range().is_some() && shard.mat().advise(advice).is_ok() {
+            advised += 1;
         }
     }
     advised
 }
 
 #[cfg(not(unix))]
-pub(crate) fn advise_engram_tables(_instance: &Instance, _random: bool) -> usize {
+pub fn advise_engram_shards(_block: &NgramEmbedding, _random: bool) -> usize {
     0
+}
+
+/// Advise the OS on the access pattern of every mapped [`NgramEmbedding`] table
+/// shard in `instance`.
+pub(crate) fn advise_engram_tables(instance: &Instance, random: bool) -> usize {
+    let mut advised = 0usize;
+    for layer in &instance.layers {
+        if let Some(block) = layer.ngram_embed.as_deref() {
+            advised += advise_engram_shards(block, random);
+        }
+    }
+    advised
 }
 
 /// Distinct memory mappings seen in one prefetch pass. Keeps the common
@@ -950,6 +1008,25 @@ where
         merged_ranges: ranges_buf.len(),
         advised_bytes,
     }
+}
+
+/// Issue page-coalesced `madvise(MADV_WILLNEED)` for an explicit slice of table
+/// row indices of one [`NgramEmbedding`] block, reusing `ranges_buf` to avoid
+/// per-step allocations. Returns the total page-aligned bytes advised.
+pub fn prefetch_engram_block_rows(
+    block: &NgramEmbedding,
+    rows: &[usize],
+    ranges_buf: &mut Vec<(usize, usize, usize)>,
+) -> usize {
+    if rows.is_empty() {
+        return 0;
+    }
+    let page_size = os_page_size();
+    let mut mappings = MappingSet::new();
+    ranges_buf.clear();
+    append_block_page_ranges(block, rows, page_size, &mut mappings, ranges_buf);
+    coalesce_page_ranges(ranges_buf);
+    issue_willneed(&mappings, ranges_buf)
 }
 
 /// Compute every [`NgramEmbedding`] table row that `tokens` will read across

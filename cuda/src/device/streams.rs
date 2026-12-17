@@ -4,15 +4,16 @@ use std::collections::HashMap;
 
 use mantle_engine::runtime::{HeadInput, Instance, NgramEmbedding, Residual, StreamMixer};
 
+use super::engram_cache::EngramTier;
 use super::prefill::{Gemm, GemmScratch};
 use super::{
     Blas, Cuda, DeviceBuffer, DeviceError, DeviceFfn, DeviceKv, DeviceLayer, GraphCache,
     Int8Decode, PhaseScope, Resident, Scratch, SegmentGraphKey, WeightCache,
     attention_chunk_counts, attention_would_overflow_ring, attn_quantised_width,
-    check_weight_shape, ffn_quantised_width, host_embedding_row, lm_head_quantised_width,
-    matvec_selected, matvec_selected_ready, quantised_width, require_device_embedding,
-    require_device_weight, run_attention, run_delta_net_graphed, run_ffn, run_shortconv, shape,
-    try_dp4a_group, unsupported, upload_values, upload_weight,
+    check_weight_shape, ffn_quantised_width, lm_head_quantised_width, matvec_selected,
+    matvec_selected_ready, quantised_width, require_device_embedding, require_device_weight,
+    run_attention, run_delta_net_graphed, run_ffn, run_shortconv, shape, try_dp4a_group,
+    unsupported, upload_values, upload_weight,
 };
 use crate::nvtx::{self, nvtx_range};
 use crate::profile::{Cost, Op, span};
@@ -86,12 +87,12 @@ impl DeviceHeadInput {
 }
 
 /// Device-side n-gram PLE block. The sharded embedding table stays mapped on
-/// storage/host; per-token row hashes and gathers run on the host, while the
+/// storage/host; per-token row hashes, lookahead prefetching, pinned staging,
+/// and the optional VRAM hot-row cache are managed by [`EngramTier`], while the
 /// projections, grouped norms, gate and dilated conv run on the device.
 pub(super) struct DeviceNgramEmbedding {
     pub(super) inner: NgramEmbedding,
-    pub(super) row_ids: Vec<i64>,
-    pub(super) host_rows: Vec<f32>,
+    pub(super) tier: EngramTier,
     pub(super) device_row: DeviceBuffer,
     pub(super) key_proj: Resident,
     pub(super) value_proj: Resident,
@@ -494,9 +495,9 @@ pub(super) fn upload_ngram(
     } else {
         cuda.alloc_from(&block.conv_state)?
     };
+    let tier = EngramTier::new(cuda, block, heads, block.head_dim)?;
     Ok(DeviceNgramEmbedding {
-        row_ids: Vec::with_capacity(heads),
-        host_rows: vec![0.0; embed_width],
+        tier,
         device_row: cuda.alloc_f32(embed_width)?,
         key_proj: upload_weight(cuda, &block.key_proj, cache)?,
         value_proj: upload_weight(cuda, &block.value_proj, cache)?,
@@ -906,34 +907,6 @@ pub(super) fn mix_read_batch_maybe_wb(
     Ok(())
 }
 
-fn gather_ngram_rows(
-    ngram: &mut DeviceNgramEmbedding,
-    tokens: &[u32],
-    host_out: &mut [f32],
-) -> Result<(), DeviceError> {
-    let heads = (ngram.inner.ngram_size - 1) * ngram.inner.heads_per_ngram;
-    let head_dim = ngram.inner.head_dim;
-    let embed_width = heads * head_dim;
-    let shard_rows = ngram.inner.shard_rows;
-    let mut row_scratch = Vec::with_capacity(head_dim);
-    for (row_idx, &token) in tokens.iter().enumerate() {
-        ngram.inner.hash_rows(i64::from(token), &mut ngram.row_ids);
-        for (head, &row) in ngram.row_ids.iter().enumerate() {
-            let row = usize::try_from(row).map_err(|_| shape("ngram", "negative row"))?;
-            let shard = ngram
-                .inner
-                .shards
-                .get(row / shard_rows)
-                .ok_or_else(|| shape("ngram", format!("row {row} is past the table")))?;
-            host_embedding_row(shard, (row % shard_rows) as u32, &mut row_scratch)?;
-            let off = row_idx * embed_width + head * head_dim;
-            host_out[off..off + head_dim].copy_from_slice(&row_scratch);
-        }
-        ngram.inner.advance_history(i64::from(token));
-    }
-    Ok(())
-}
-
 fn finish_ngram_embed(
     cuda: &Cuda,
     ngram: &mut DeviceNgramEmbedding,
@@ -1017,9 +990,9 @@ fn finish_ngram_embed(
     Ok(())
 }
 
-/// Gathers and asynchronously uploads the per-layer n-gram embedding rows
-/// for `token` across all stream layers before launching a graphed or direct
-/// layer sequence.
+/// Gathers (from VRAM cache and/or pinned host staging) the per-layer n-gram
+/// embedding rows for `token` across all stream layers before launching a
+/// graphed or direct layer sequence.
 pub(super) fn prepare_ngram_rows(
     cuda: &Cuda,
     layers: &mut [DeviceLayer],
@@ -1029,11 +1002,13 @@ pub(super) fn prepare_ngram_rows(
         let Some(ngram) = &mut layer.ngram_embed else {
             continue;
         };
-        let mut host_rows = std::mem::take(&mut ngram.host_rows);
-        let gather_result = gather_ngram_rows(ngram, &[token], &mut host_rows);
-        ngram.host_rows = host_rows;
-        gather_result?;
-        ngram.device_row.upload_f32_at(cuda, 0, &ngram.host_rows)?;
+        ngram.tier.materialize_tokens(
+            cuda,
+            &mut ngram.inner,
+            &[token],
+            &mut ngram.device_row,
+            true,
+        )?;
     }
     Ok(())
 }
@@ -1089,16 +1064,14 @@ pub(super) fn run_ngram_embed_batch(
     eps: f32,
 ) -> Result<(), DeviceError> {
     let n = tokens.len();
-    let heads = (ngram.inner.ngram_size - 1) * ngram.inner.heads_per_ngram;
-    let embed_width = heads * ngram.inner.head_dim;
-    let mut host_rows = vec![0.0f32; n * embed_width];
-    gather_ngram_rows(ngram, tokens, &mut host_rows)?;
     let (Some(ngram_rows), Some(ngram_key), Some(ngram_value)) =
         (&mut ss.ngram_rows, &mut ss.ngram_key, &mut ss.ngram_value)
     else {
         return Err(shape("ngram", "missing n-gram device scratch"));
     };
-    ngram_rows.upload_f32_at(gemm.cuda, 0, &host_rows)?;
+    ngram
+        .tier
+        .materialize_tokens(gemm.cuda, &mut ngram.inner, tokens, ngram_rows, false)?;
     gemm.project(
         Op::PerLayerInputs,
         gemm_scratch,
