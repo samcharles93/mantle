@@ -36,105 +36,149 @@ pub struct BenchmarkArgs {
     #[arg(index = 1, value_name = "MODEL")]
     pub model_pos: Option<std::path::PathBuf>,
 
-    /// A model name from `mantle ls`, the start of one, or an .mcf path
-    #[arg(short = 'm', long = "model")]
+    /// Prompt text for benchmarking
+    #[arg(index = 2, value_name = "PROMPT")]
+    pub prompt_pos: Option<String>,
+
+    /// Model name from `mantle ls`, prefix, or .mcf path
+    #[arg(short = 'm', long = "model", help_heading = "Model")]
     pub model: Option<std::path::PathBuf>,
 
     /// Directory of .mcf models
-    #[arg(long = "models-path", alias = "path", env = "MANTLE_MODELS_DIR")]
+    #[arg(
+        long = "models-path",
+        alias = "path",
+        value_name = "DIR",
+        env = "MANTLE_MODELS_DIR",
+        help_heading = "Model"
+    )]
     pub models_path: Option<String>,
 
-    /// Maximum context; 0 uses the model maximum
+    /// Execution backend
     #[arg(
-        short = 'c',
-        long = "max-context",
-        visible_aliases = ["max-ctx", "ctx"],
-        env = "MANTLE_MAX_CONTEXT",
-        default_value_t = 4096
+        long = "backend",
+        env = "MANTLE_BACKEND",
+        default_value = "auto",
+        value_parser = ["auto", "cpu", "cuda"],
+        help_heading = "Model"
     )]
-    pub max_context: usize,
-
-    /// Loop count for a looped model; defaults to the model's value
-    #[arg(long = "loops")]
-    pub loops: Option<usize>,
-
-    /// Execution backend. `auto` uses CUDA when possible, otherwise the CPU
-    #[arg(long = "backend", env = "MANTLE_BACKEND", default_value = "auto", value_parser = ["auto", "cpu", "cuda"])]
     pub backend: String,
 
     /// KV cache precision; CUDA treats f32 as f16 (also `-ct`)
     #[arg(
         long = "cache-type",
+        value_name = "TYPE",
         default_value = "f32",
-        value_parser = ["f32", "f16", "q8"]
+        value_parser = ["f32", "f16", "q8"],
+        help_heading = "Model"
     )]
     pub cache_type: String,
 
-    /// Prompt text for benchmarking
-    #[arg(index = 2, value_name = "PROMPT")]
-    pub prompt_pos: Option<String>,
+    /// Maximum context in tokens (0 uses model maximum)
+    #[arg(
+        short = 'c',
+        long = "max-context",
+        value_name = "TOKENS",
+        visible_aliases = ["max-ctx", "ctx"],
+        env = "MANTLE_MAX_CONTEXT",
+        default_value_t = 4096,
+        help_heading = "Model"
+    )]
+    pub max_context: usize,
+
+    /// Loop count for a looped model (unset uses model default)
+    #[arg(long = "loops", value_name = "N", help_heading = "Model")]
+    pub loops: Option<usize>,
 
     /// Prompt text for benchmarking
     #[arg(
         short = 'p',
         long,
-        default_value = "Explain the theory of relativity in simple terms."
+        default_value = "Explain the theory of relativity in simple terms.",
+        help_heading = "Workload"
     )]
     pub prompt: String,
 
     /// Multi-turn conversation JSON file (`[messages...]` or `{"messages": [...]}`)
-    #[arg(long = "conversation", value_name = "PATH", conflicts_with = "preset")]
+    #[arg(
+        long = "conversation",
+        value_name = "PATH",
+        conflicts_with = "preset",
+        help_heading = "Workload"
+    )]
     pub conversation: Option<std::path::PathBuf>,
 
-    /// Built-in conversation preset (`chat-2k`, `chat-4k`, or the read-only
-    /// tool-calling loop `agent-2k`)
+    /// Built-in conversation preset
+    ///
+    /// `chat-2k` and `chat-4k` run chat turns; `agent-2k` runs a read-only
+    /// tool-calling loop with tool schemas.
     #[arg(
         long = "preset",
         value_parser = ["chat-2k", "chat-4k", "agent-2k"],
-        conflicts_with = "conversation"
+        conflicts_with = "conversation",
+        help_heading = "Workload"
     )]
     pub preset: Option<String>,
 
-    /// In conversation mode, reset cache before every run instead of reusing the seeded prefix
-    #[arg(long = "cold")]
+    /// Reset KV cache before every conversation run (disable prefix reuse)
+    #[arg(long = "cold", help_heading = "Workload")]
     pub cold: bool,
 
+    /// Tokens per sequence (0 = prefill only, negative = unbounded)
     #[arg(
         short = 'n',
         long = "steps",
+        value_name = "N",
         default_value_t = 128,
-        help = "Tokens per sequence; 0 for prefill only, negative for unbounded single-sequence generation",
-        allow_hyphen_values = true
+        allow_hyphen_values = true,
+        help_heading = "Measurement"
     )]
     pub steps: i64,
 
-    /// Number of warmup runs
-    #[arg(long, default_value_t = 1)]
+    /// Warmup runs before timing
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 1,
+        help_heading = "Measurement"
+    )]
     pub warmup: usize,
 
-    /// Number of benchmark runs
-    #[arg(long, default_value_t = 3)]
+    /// Measured benchmark runs
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 3,
+        help_heading = "Measurement"
+    )]
     pub runs: usize,
 
-    /// After the runs, print a table of where the GPU time went, by operation
-    #[arg(long)]
-    pub profile: bool,
-
-    /// Enable integrated Multi-Token Prediction (MTP) speculative decoding
-    #[arg(long = "mtp", env = "MANTLE_MTP")]
-    pub mtp: bool,
-
-    /// MTP draft tokens per round; unset uses the model's mtp_config block_size
-    #[arg(long = "mtp-steps", env = "MANTLE_MTP_STEPS")]
-    pub mtp_steps: Option<usize>,
-
+    /// Concurrent greedy sequences (batched conversations require --cold)
     #[arg(
         short = 'b',
         long = "batch",
+        value_name = "N",
         default_value_t = 1,
-        help = "Concurrent greedy sequences (CPU or CUDA); batched conversations require --cold"
+        help_heading = "Measurement"
     )]
     pub batch: usize,
+
+    /// Print per-operation GPU timing breakdown after the runs
+    #[arg(long, help_heading = "Measurement")]
+    pub profile: bool,
+
+    /// Enable Multi-Token Prediction (MTP) speculative decoding
+    #[arg(long = "mtp", env = "MANTLE_MTP", help_heading = "Acceleration")]
+    pub mtp: bool,
+
+    /// MTP draft tokens per round (unset uses checkpoint block_size)
+    #[arg(
+        long = "mtp-steps",
+        value_name = "N",
+        env = "MANTLE_MTP_STEPS",
+        help_heading = "Acceleration"
+    )]
+    pub mtp_steps: Option<usize>,
 }
 
 impl BenchmarkArgs {

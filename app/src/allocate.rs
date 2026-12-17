@@ -28,85 +28,127 @@ pub struct AllocateArgs {
     #[arg(index = 1, value_name = "PROBE")]
     pub probe_pos: Option<PathBuf>,
 
-    /// Cost table from `mantle probe`
-    #[arg(long = "probe")]
-    pub probe: Option<PathBuf>,
-
-    /// Size budget in bytes
-    #[arg(long = "budget-bytes")]
-    pub budget_bytes: u64,
-
-    /// Method for tensors that are not in the table
-    #[arg(long = "default", default_value = "q8")]
-    pub default: String,
-
-    /// Only use these methods (comma separated)
-    #[arg(long = "allow")]
-    pub allow: Option<String>,
-
-    /// Candidate cost metric (`auto` selects `kl` if probed with `--score kl`,
-    /// else `rel_mse` if present, else `abs_mse`)
-    #[arg(
-        long = "metric",
-        default_value = "auto",
-        value_parser = ["auto", "kl", "rel_mse", "abs_mse"]
-    )]
-    pub metric: String,
-
-    /// Keep tensors matching this `*`-wildcard pattern unquantised (`keep`)
-    #[arg(long = "keep", value_name = "PATTERN")]
-    pub keep: Vec<String>,
-
-    /// Require at least METHOD's byte size for tensors matching PATTERN
-    #[arg(long = "floor", value_name = "PATTERN=METHOD")]
-    pub floor: Vec<String>,
-
-    /// Force tensors matching PATTERN to METHOD
-    #[arg(long = "pin", value_name = "PATTERN=METHOD")]
-    pub pin: Vec<String>,
-
     /// Output file
     #[arg(index = 2, value_name = "OUT")]
     pub out_pos: Option<PathBuf>,
 
-    /// Output file
-    #[arg(long = "out")]
+    /// Cost table from `mantle probe`
+    #[arg(long = "probe", value_name = "PATH")]
+    pub probe: Option<PathBuf>,
+
+    /// Output assignments JSON path
+    #[arg(long = "out", value_name = "PATH")]
     pub out: Option<PathBuf>,
 
-    /// Optional Stage-2 joint-KL refinement: unquantised reference .mcf model
-    #[arg(long = "refine-model")]
+    /// Size budget in bytes
+    #[arg(
+        long = "budget-bytes",
+        value_name = "BYTES",
+        help_heading = "Allocation"
+    )]
+    pub budget_bytes: u64,
+
+    /// Fallback method for tensors absent from the probe table
+    #[arg(
+        long = "default",
+        value_name = "METHOD",
+        default_value = "q8",
+        help_heading = "Allocation"
+    )]
+    pub default: String,
+
+    /// Restrict candidates to these comma-separated methods
+    #[arg(long = "allow", value_name = "LIST", help_heading = "Allocation")]
+    pub allow: Option<String>,
+
+    /// Candidate cost metric (`auto` prefers `kl`, then `rel_mse`, then `abs_mse`)
+    #[arg(
+        long = "metric",
+        default_value = "auto",
+        value_parser = ["auto", "kl", "rel_mse", "abs_mse"],
+        help_heading = "Allocation"
+    )]
+    pub metric: String,
+
+    /// Keep tensors matching `*`-wildcard unquantised (`keep`)
+    #[arg(long = "keep", value_name = "PATTERN", help_heading = "Allocation")]
+    pub keep: Vec<String>,
+
+    /// Require at least METHOD's byte size for matching tensors
+    #[arg(
+        long = "floor",
+        value_name = "PATTERN=METHOD",
+        help_heading = "Allocation"
+    )]
+    pub floor: Vec<String>,
+
+    /// Force matching tensors to METHOD
+    #[arg(
+        long = "pin",
+        value_name = "PATTERN=METHOD",
+        help_heading = "Allocation"
+    )]
+    pub pin: Vec<String>,
+
+    /// Unquantised reference .mcf model for Stage-2 joint-KL swaps
+    #[arg(
+        long = "refine-model",
+        value_name = "PATH",
+        help_heading = "Stage-2 Refinement"
+    )]
     pub refine_model: Option<PathBuf>,
 
-    /// Optional Stage-2 refinement text file(s) (repeatable or comma-separated)
-    #[arg(long = "refine-text", value_delimiter = ',')]
+    /// Evaluation text file(s) for Stage-2 refinement (repeatable or comma-separated)
+    #[arg(
+        long = "refine-text",
+        value_name = "PATH",
+        value_delimiter = ',',
+        help_heading = "Stage-2 Refinement"
+    )]
     pub refine_text: Vec<PathBuf>,
 
-    /// Tokens to score during Stage-2 joint-KL refinement
-    #[arg(long = "refine-tokens", default_value_t = 64)]
+    /// Tokens scored during Stage-2 refinement
+    #[arg(
+        long = "refine-tokens",
+        value_name = "N",
+        default_value_t = 64,
+        help_heading = "Stage-2 Refinement"
+    )]
     pub refine_tokens: usize,
 
-    /// Maximum accepted upgrade/downgrade swap rounds in Stage-2 refinement
-    #[arg(long = "refine-steps", default_value_t = 16)]
+    /// Maximum accepted upgrade/downgrade swap rounds
+    #[arg(
+        long = "refine-steps",
+        value_name = "N",
+        default_value_t = 16,
+        help_heading = "Stage-2 Refinement"
+    )]
     pub refine_steps: usize,
 
-    /// Backend for Stage-2 joint-KL refinement (`cpu` or `cuda`)
-    #[arg(long = "refine-backend", default_value = "cpu", value_parser = ["cpu", "cuda"])]
+    /// Backend for Stage-2 joint-KL refinement
+    #[arg(
+        long = "refine-backend",
+        value_name = "MODE",
+        default_value = "cpu",
+        value_parser = ["cpu", "cuda"],
+        help_heading = "Stage-2 Refinement"
+    )]
     pub refine_backend: String,
 
-    /// Optional importance file for Stage-2 candidate encoding
-    #[arg(long)]
+    /// Importance file for Stage-2 candidate encoding
+    #[arg(long, value_name = "PATH", help_heading = "Stage-2 Refinement")]
     pub importance: Option<PathBuf>,
 
-    /// Optional calibration file for Stage-2 GPTQ candidate encoding
-    #[arg(long)]
+    /// GPTQ calibration file for Stage-2 candidate encoding
+    #[arg(long, value_name = "PATH", help_heading = "Stage-2 Refinement")]
     pub calibration: Option<PathBuf>,
 
-    /// With `--calibration`: GPTQ damping factor
-    #[arg(long, default_value_t = mcf::DEFAULT_DAMP)]
+    /// GPTQ damping factor (with `--calibration`)
+    #[arg(long, value_name = "VAL", default_value_t = mcf::DEFAULT_DAMP, help_heading = "Stage-2 Refinement")]
     pub damp: f64,
 
-    /// With `--calibration`: GPTQ activation order
-    #[arg(long = "act-order")]
+    /// Code highest-energy columns first (with `--calibration`)
+    #[arg(long = "act-order", help_heading = "Stage-2 Refinement")]
     pub act_order: bool,
 }
 

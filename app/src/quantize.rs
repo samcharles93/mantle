@@ -142,87 +142,104 @@ pub struct QuantizeArgs {
     #[arg(index = 1, value_name = "INPUT")]
     pub input_pos: Option<PathBuf>,
 
-    /// Input .mcf path
-    #[arg(long = "input", alias = "in")]
-    pub input: Option<PathBuf>,
-
     /// Output .mcf path (default: <input-base>.quant.mcf)
     #[arg(index = 2, value_name = "OUTPUT")]
     pub output_pos: Option<PathBuf>,
 
+    /// Input .mcf path
+    #[arg(long = "input", alias = "in", value_name = "PATH")]
+    pub input: Option<PathBuf>,
+
     /// Output .mcf path
-    #[arg(long = "output", alias = "out")]
+    #[arg(long = "output", alias = "out", value_name = "PATH")]
     pub output: Option<PathBuf>,
 
-    /// Quantization method: keep, k6, k4, k3, k2, q8, uqN, gqN or
-    /// gqN-{32,64,128} (gqN is gqN-128), nq4-{32,64,128} (4-bit, non-uniform
-    /// levels), tq-{64,128,256} (ternary, under 2 bits per weight), or
-    /// tc{2,3}-{64,128} (block-64 RHT shift-register trellis)
-    #[arg(long, default_value = "k4")]
+    /// Quantization method (k2..k6, q8, nq4-32/64/128, gqN-G, tq-G, tc{2,3}-G, uqN, keep)
+    ///
+    /// Full syntax: keep, k6, k4, k3, k2, q8, uqN, gqN or gqN-{32,64,128}
+    /// (gqN is gqN-128), nq4-{32,64,128} (4-bit non-uniform), tq-{64,128,256}
+    /// (ternary, under 2 bpw), or tc{2,3}-{64,128} (block-64 RHT trellis).
+    #[arg(long, default_value = "k4", help_heading = "Precision")]
     pub method: String,
 
-    /// Override the minimum clip value for all tensors
-    #[arg(long = "min-clip", allow_hyphen_values = true)]
-    pub min_clip: Option<f64>,
-
-    /// Override the maximum clip value for all tensors
-    #[arg(long = "max-clip", allow_hyphen_values = true)]
-    pub max_clip: Option<f64>,
-
-    /// `uniform`, or `mixed` to raise sensitive tensors to higher precision
-    /// (like llama.cpp's `_M`)
-    #[arg(long, default_value = "uniform")]
+    /// Allocation recipe (`uniform`, or `mixed` to raise sensitive tensors)
+    #[arg(long, default_value = "uniform", help_heading = "Precision")]
     pub recipe: String,
 
-    /// Per-tensor methods from `mantle allocate`
-    #[arg(long)]
+    /// Per-tensor method assignments from `mantle allocate`
+    #[arg(long, value_name = "PATH", help_heading = "Precision")]
     pub assignments: Option<PathBuf>,
 
-    /// Size budget in bytes for the quantized tensors
-    #[arg(long = "budget-bytes")]
+    /// Size budget in bytes for quantized tensors
+    #[arg(
+        long = "budget-bytes",
+        value_name = "BYTES",
+        help_heading = "Precision"
+    )]
     pub budget_bytes: Option<u64>,
 
-    /// Path to a JSON file with per-tensor uq* codebooks (SLQ search output)
-    #[arg(long)]
+    /// Quantize only tensors matching this `*` glob (repeatable)
+    ///
+    /// All other tensors, including already-quantized ones, are carried over verbatim.
+    #[arg(long = "only", value_name = "GLOB", help_heading = "Precision")]
+    pub only: Vec<String>,
+
+    /// Override minimum clip value for all tensors
+    #[arg(
+        long = "min-clip",
+        value_name = "VAL",
+        allow_hyphen_values = true,
+        help_heading = "Precision"
+    )]
+    pub min_clip: Option<f64>,
+
+    /// Override maximum clip value for all tensors
+    #[arg(
+        long = "max-clip",
+        value_name = "VAL",
+        allow_hyphen_values = true,
+        help_heading = "Precision"
+    )]
+    pub max_clip: Option<f64>,
+
+    /// JSON file with per-tensor uq* codebooks (SLQ search output)
+    #[arg(long, value_name = "PATH", help_heading = "Calibration")]
     pub codebooks: Option<PathBuf>,
 
-    /// Per-column importance from `mantle probe --importance-out`. The nq4
-    /// and tq encoders weigh each weight's error by the activation energy of
-    /// its input column. Other methods ignore it
-    #[arg(long)]
+    /// Per-column importance from `mantle probe --importance-out`
+    ///
+    /// The nq4 and tq encoders weigh each weight's error by the activation
+    /// energy of its input column. Other methods ignore it.
+    #[arg(long, value_name = "PATH", help_heading = "Calibration")]
     pub importance: Option<PathBuf>,
 
-    /// Activation rows from `mantle probe --calibration-out`. The nq4 and tq
-    /// encoders then carry each weight's rounding error onto the weights
-    /// still to be coded (GPTQ), which lowers the error in the layer's output
-    /// rather than in the weights. Rank-3 expert stacks are coded without it
-    #[arg(long)]
+    /// Input Hessian statistics from `mantle probe --calibration-out` (GPTQ)
+    ///
+    /// The nq4 and tq encoders carry each weight's rounding error onto the
+    /// remaining weights (GPTQ). Rank-3 expert stacks are coded without it.
+    #[arg(long, value_name = "PATH", help_heading = "Calibration")]
     pub calibration: Option<PathBuf>,
 
-    /// With `--calibration`: the share of the inputs' mean energy added to
-    /// every column before the error feedback is solved. More is steadier
-    /// on inputs unlike the calibration text, less fits it closer
-    #[arg(long, default_value_t = mcf::DEFAULT_DAMP)]
+    /// GPTQ damping factor (with `--calibration`)
+    ///
+    /// Share of the inputs' mean energy added to every column before solving
+    /// error feedback. Higher is steadier out-of-domain; lower fits tighter.
+    #[arg(long, value_name = "VAL", default_value_t = mcf::DEFAULT_DAMP, help_heading = "Calibration")]
     pub damp: f64,
 
-    /// With `--calibration`: code the columns with the most input energy
-    /// first, so the quieter ones absorb their error
-    #[arg(long = "act-order")]
+    /// Code highest-energy input columns first (with `--calibration`)
+    #[arg(long = "act-order", help_heading = "Calibration")]
     pub act_order: bool,
 
     /// Omit the 0x0108 AuxData integrity manifest
-    #[arg(long = "no-integrity")]
+    #[arg(long = "no-integrity", help_heading = "Container")]
     pub no_integrity: bool,
 
-    /// Embed or replace tokenizer sections from this directory (or its
-    /// `tokenizer-compat/` fallback)
-    #[arg(long = "tokenizer-dir")]
+    /// Embed or replace tokenizer sections from this directory
+    ///
+    /// Reads tokenizer files from DIR or its `tokenizer-compat/` fallback.
+    #[arg(long = "tokenizer-dir", value_name = "DIR", help_heading = "Container")]
     pub tokenizer_dir: Option<PathBuf>,
-
-    /// Quantize only tensors matching this `*` glob (repeatable); all other
-    /// tensors, including already-quantized ones, are carried over verbatim
-    #[arg(long = "only", value_name = "GLOB")]
-    pub only: Vec<String>,
 }
 
 /// Runs `mantle quantize`.

@@ -52,96 +52,118 @@ pub struct ProbeArgs {
     #[arg(index = 1, value_name = "MODEL")]
     pub model_pos: Option<PathBuf>,
 
-    /// Unquantised .mcf model
-    #[arg(short = 'm', long = "model")]
-    pub model: Option<PathBuf>,
-
     /// Sample text file
     #[arg(index = 2, value_name = "TEXT_FILE")]
     pub text_file_pos: Option<PathBuf>,
-
-    /// Sample text file (repeatable or comma-separated for multi-domain calibration mixes)
-    #[arg(long = "text-file", value_delimiter = ',')]
-    pub text_file: Vec<PathBuf>,
-
-    /// Candidate methods, comma separated (`k4,gq4-128,q8`)
-    #[arg(long = "methods", default_value = "k2,k3,k4,k6,q8")]
-    pub methods: String,
-
-    /// Tokens of the text to use
-    #[arg(long = "tokens", default_value_t = 128)]
-    pub tokens: usize,
-
-    /// Run the text as independent sequences of this many tokens, clearing
-    /// the context between them (0: one sequence). Calibration over a long
-    /// text is then linear in its length, as attention never sees more than
-    /// one chunk
-    #[arg(long = "chunk", default_value_t = 0)]
-    pub chunk: usize,
-
-    /// Activation rows to keep per weight matrix, sampled across the whole text
-    #[arg(long = "rows", default_value_t = 64)]
-    pub rows: usize,
-
-    /// What each candidate is scored on: `output`, the error in the matrix's
-    /// own output (one forward), or `kl`, the model's KL divergence from the
-    /// unquantised model with only that matrix quantised (one forward per
-    /// candidate, and it sees downstream amplification)
-    #[arg(long = "score", default_value = "output", value_parser = ["output", "kl"])]
-    pub score: String,
-
-    /// With `--score kl`, score each expert on its own instead of all experts
-    /// of a layer and role together
-    #[arg(long = "per-expert")]
-    pub per_expert: bool,
-
-    /// Only score these tensors: comma-separated names, or prefixes ending in
-    /// `*`
-    #[arg(long = "tensors")]
-    pub tensors: Option<String>,
 
     /// Output file
     #[arg(index = 3, value_name = "OUT")]
     pub out_pos: Option<PathBuf>,
 
-    /// Output file
-    #[arg(long = "out")]
+    /// Unquantised .mcf model
+    #[arg(short = 'm', long = "model", value_name = "PATH")]
+    pub model: Option<PathBuf>,
+
+    /// Sample text file (repeatable or comma-separated)
+    #[arg(long = "text-file", value_name = "PATH", value_delimiter = ',')]
+    pub text_file: Vec<PathBuf>,
+
+    /// Output probe table JSON path
+    #[arg(long = "out", value_name = "PATH")]
     pub out: Option<PathBuf>,
 
-    /// Also write each matrix's per-input-column mean square over the
-    /// captured rows, for `quantize --importance`. The table's nq4 and tq
-    /// candidates are scored with the same weighting
-    #[arg(long = "importance-out")]
+    /// Tokens of sample text to process
+    #[arg(
+        long = "tokens",
+        value_name = "N",
+        default_value_t = 128,
+        help_heading = "Sampling"
+    )]
+    pub tokens: usize,
+
+    /// Run text as independent chunks of N tokens (0 = single sequence)
+    ///
+    /// Keeps long calibration linear in token count by clearing context between chunks.
+    #[arg(
+        long = "chunk",
+        value_name = "N",
+        default_value_t = 0,
+        help_heading = "Sampling"
+    )]
+    pub chunk: usize,
+
+    /// Activation rows sampled per weight matrix across the text
+    #[arg(
+        long = "rows",
+        value_name = "N",
+        default_value_t = 64,
+        help_heading = "Sampling"
+    )]
+    pub rows: usize,
+
+    /// Candidate methods, comma-separated (`k4,gq4-128,q8`)
+    #[arg(
+        long = "methods",
+        value_name = "LIST",
+        default_value = "k2,k3,k4,k6,q8",
+        help_heading = "Scoring"
+    )]
+    pub methods: String,
+
+    /// Error metric: per-matrix `output` MSE or end-to-end `kl`
+    ///
+    /// `output` measures each matrix's own output error in one forward pass;
+    /// `kl` runs one forward per candidate to capture downstream amplification.
+    #[arg(long = "score", default_value = "output", value_parser = ["output", "kl"], help_heading = "Scoring")]
+    pub score: String,
+
+    /// Score each MoE expert individually (with `--score kl`)
+    #[arg(long = "per-expert", help_heading = "Scoring")]
+    pub per_expert: bool,
+
+    /// Restrict scoring to matching tensor names or `*` prefixes (comma-separated)
+    #[arg(long = "tensors", value_name = "LIST", help_heading = "Scoring")]
+    pub tensors: Option<String>,
+
+    /// Backend for `--score kl`
+    #[arg(long = "backend", default_value = "cpu", value_parser = ["cpu", "cuda"], help_heading = "Scoring")]
+    pub backend: String,
+
+    /// Write per-input-column importance for `quantize --importance`
+    #[arg(
+        long = "importance-out",
+        value_name = "PATH",
+        help_heading = "Calibration"
+    )]
     pub importance_out: Option<PathBuf>,
 
-    /// Also write each matrix's input statistics over every token of the
-    /// text, for `quantize --calibration`. They estimate a matrix as wide as
-    /// the tensor's input, so give it several times that many `--tokens`
-    #[arg(long = "calibration-out")]
+    /// Write input Hessian statistics for `quantize --calibration` (GPTQ)
+    ///
+    /// Estimates a matrix as wide as each tensor's input; pass several times that many `--tokens`.
+    #[arg(
+        long = "calibration-out",
+        value_name = "PATH",
+        help_heading = "Calibration"
+    )]
     pub calibration_out: Option<PathBuf>,
 
-    /// Score the nq4 and tq candidates as `quantize --importance FILE` would
-    /// code them, instead of weighting by this text's own activations
-    #[arg(long)]
+    /// Score nq4/tq candidates using an existing importance file
+    #[arg(long, value_name = "PATH", help_heading = "Calibration")]
     pub importance: Option<PathBuf>,
 
-    /// Score the nq4 and tq candidates as `quantize --calibration FILE` would
-    /// code them. With rows from another text this measures how the error
-    /// feedback carries over to inputs it was not fitted on
-    #[arg(long)]
+    /// Score nq4/tq candidates using an existing GPTQ calibration file
+    ///
+    /// Pair with held-out text to measure out-of-domain error-feedback carryover.
+    #[arg(long, value_name = "PATH", help_heading = "Calibration")]
     pub calibration: Option<PathBuf>,
 
-    /// With `--calibration`, as `quantize --damp`
-    #[arg(long, default_value_t = mcf::DEFAULT_DAMP)]
+    /// GPTQ damping factor (with `--calibration`)
+    #[arg(long, value_name = "VAL", default_value_t = mcf::DEFAULT_DAMP, help_heading = "Calibration")]
     pub damp: f64,
 
-    /// With `--calibration`, as `quantize --act-order`
-    #[arg(long = "act-order")]
+    /// Code highest-energy columns first (with `--calibration`)
+    #[arg(long = "act-order", help_heading = "Calibration")]
     pub act_order: bool,
-
-    /// Backend for `--score kl` (`cpu` or `cuda`)
-    #[arg(long = "backend", default_value = "cpu", value_parser = ["cpu", "cuda"])]
-    pub backend: String,
 }
 
 /// One candidate's measurement for one tensor.

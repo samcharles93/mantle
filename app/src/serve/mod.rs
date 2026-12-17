@@ -38,98 +38,166 @@ const MAX_PORT_SCAN: u16 = 100;
 #[derive(Clone, Args, Debug)]
 pub(crate) struct ServeArgs {
     /// Bind address
-    #[arg(long, default_value = "127.0.0.1")]
+    #[arg(long, default_value = "127.0.0.1", help_heading = "Server")]
     pub host: String,
 
     /// Listen port
-    #[arg(long, default_value_t = 8080)]
+    #[arg(long, default_value_t = 8080, help_heading = "Server")]
     pub port: u16,
 
-    /// Directory of .mcf models (falls back to MANTLE_MODELS_DIR / config.yaml)
-    #[arg(long = "models-path", alias = "path", env = "MANTLE_MODELS_DIR")]
+    /// Directory of .mcf models
+    ///
+    /// Falls back to `MANTLE_MODELS_DIR` and `config.yaml`.
+    #[arg(
+        long = "models-path",
+        alias = "path",
+        value_name = "DIR",
+        env = "MANTLE_MODELS_DIR",
+        help_heading = "Server"
+    )]
     pub models_path: Option<String>,
 
+    /// Max stored responses in memory
+    #[arg(
+        long = "max-responses",
+        value_name = "N",
+        default_value_t = 256,
+        help_heading = "Server"
+    )]
+    pub max_responses: usize,
+
+    /// Max queued requests per slot before returning 429
+    #[arg(
+        long = "queue-limit",
+        value_name = "N",
+        default_value_t = 16,
+        help_heading = "Server"
+    )]
+    pub queue_limit: usize,
+
     /// Preload this model into the Main Slot at startup
-    #[arg(short = 'm', long = "model", value_name = "NAME")]
+    #[arg(
+        short = 'm',
+        long = "model",
+        value_name = "NAME",
+        help_heading = "Model"
+    )]
     pub model: Option<String>,
 
-    /// Main Slot backend: auto|cpu|cuda
+    /// Main Slot execution backend
     #[arg(
         long = "backend",
         env = "MANTLE_BACKEND",
         default_value = "auto",
-        value_parser = ["auto", "cpu", "cuda"]
+        value_parser = ["auto", "cpu", "cuda"],
+        help_heading = "Model"
     )]
     pub backend: String,
 
     /// KV cache precision (defaults to f16 on CUDA, f32 on CPU; also `-ct`)
-    #[arg(long = "cache-type", value_parser = ["f32", "f16", "q8"])]
+    #[arg(
+        long = "cache-type",
+        value_name = "TYPE",
+        value_parser = ["f32", "f16", "q8"],
+        help_heading = "Model"
+    )]
     pub cache_type: Option<String>,
 
-    /// Context limit in tokens (unset fits to available VRAM/RAM)
+    /// Context limit in tokens (unset fits available VRAM/RAM)
     #[arg(
         short = 'c',
         long = "max-context",
+        value_name = "TOKENS",
         visible_aliases = ["max-ctx", "ctx"],
-        env = "MANTLE_MAX_CONTEXT"
+        env = "MANTLE_MAX_CONTEXT",
+        help_heading = "Model"
     )]
     pub max_context: Option<usize>,
 
-    /// Pin a small model in the dedicated Decide Slot (never evicted)
-    #[arg(long = "decide-model", value_name = "NAME")]
+    /// Unload Main Slot after N idle seconds (0 disables)
+    #[arg(
+        long = "idle-unload",
+        value_name = "SECS",
+        default_value_t = 0,
+        help_heading = "Model"
+    )]
+    pub idle_unload: u64,
+
+    /// Pin a model in the dedicated Decide Slot (never evicted)
+    #[arg(
+        long = "decide-model",
+        value_name = "NAME",
+        help_heading = "Decide Slot"
+    )]
     pub decide_model: Option<String>,
 
-    /// Decide Slot backend: auto|cpu|cuda
+    /// Decide Slot execution backend
     #[arg(
         long = "decide-backend",
+        value_name = "MODE",
         default_value = "auto",
-        value_parser = ["auto", "cpu", "cuda"]
+        value_parser = ["auto", "cpu", "cuda"],
+        help_heading = "Decide Slot"
     )]
     pub decide_backend: String,
 
-    /// Decide Slot context limit
-    #[arg(long = "decide-context", default_value_t = 2048)]
+    /// Decide Slot context limit in tokens
+    #[arg(
+        long = "decide-context",
+        value_name = "N",
+        default_value_t = 2048,
+        help_heading = "Decide Slot"
+    )]
     pub decide_context: usize,
 
-    /// Unload Main Slot after N idle seconds; 0 disables
-    #[arg(long = "idle-unload", default_value_t = 0)]
-    pub idle_unload: u64,
-
-    /// Main Slot drafts up to N tokens per step by copying from earlier in
-    /// the context. Faster when replies repeat it, as code edits do. 0 turns
-    /// it off
-    #[arg(long = "lookup", default_value_t = 0)]
+    /// Draft up to N tokens by copying from earlier context (0 disables)
+    ///
+    /// Faster when replies repeat earlier context, such as code edits.
+    #[arg(
+        long = "lookup",
+        value_name = "N",
+        default_value_t = 0,
+        help_heading = "Performance"
+    )]
     pub lookup: usize,
 
-    /// Directory of workspace files to index for prompt-lookup drafting
-    /// (requires --lookup)
-    #[arg(long = "lookup-index", value_name = "DIR")]
+    /// Workspace directory to index for prompt-lookup drafting (requires --lookup)
+    #[arg(
+        long = "lookup-index",
+        value_name = "DIR",
+        help_heading = "Performance"
+    )]
     pub lookup_index: Option<PathBuf>,
 
-    /// Shared prefix KV cache for concurrent CPU batch requests, in tokens;
-    /// 0 disables. Lets requests sharing a system prompt skip its prefill
-    #[arg(long = "prefix-cache-tokens", default_value_t = 1024)]
+    /// Shared prefix KV cache for CPU batch requests, in tokens (0 disables)
+    ///
+    /// Lets concurrent requests sharing a system prompt skip its prefill.
+    #[arg(
+        long = "prefix-cache-tokens",
+        value_name = "N",
+        default_value_t = 1024,
+        help_heading = "Performance"
+    )]
     pub prefix_cache_tokens: usize,
 
-    /// Max stored responses in memory
-    #[arg(long = "max-responses", default_value_t = 256)]
-    pub max_responses: usize,
-
-    /// Max queued requests per slot before returning 429
-    #[arg(long = "queue-limit", default_value_t = 16)]
-    pub queue_limit: usize,
-
-    /// Integrity verification policy on load: auto|fast|full|off
+    /// Integrity verification policy on load
     #[arg(
         long = "verify",
+        value_name = "MODE",
         env = "MANTLE_VERIFY",
         default_value = "auto",
-        value_parser = ["auto", "fast", "full", "off"]
+        value_parser = ["auto", "fast", "full", "off"],
+        help_heading = "Integrity"
     )]
     pub verify: String,
 
-    /// Optional Ed25519 public key (path or hex) for signature enforcement
-    #[arg(long = "verify-key", env = "MANTLE_VERIFY_KEY")]
+    /// Ed25519 public key (path or hex) for signature verification
+    #[arg(
+        long = "verify-key",
+        value_name = "KEY",
+        env = "MANTLE_VERIFY_KEY",
+        help_heading = "Integrity"
+    )]
     pub verify_key: Option<String>,
 }
 
