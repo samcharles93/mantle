@@ -51,6 +51,7 @@ const KERNELS: &[&str] = &[
     "qsa",
     "small_bf16",
     "mtp",
+    "sigma",
     "nvtx_shim",
 ];
 

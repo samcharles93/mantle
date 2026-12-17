@@ -920,6 +920,24 @@ pub(super) fn run_attention(
         }
     }
 
+    if let Some((beta, original_max)) = attention.llama4_query_scale {
+        if let Some(meta) = dev_meta {
+            crate::scale_row_llama4_dev(
+                cuda,
+                &mut scratch.q_normed,
+                q_dim,
+                meta,
+                beta,
+                original_max,
+            )?;
+        } else {
+            let factor = llama4_scale_at(beta, original_max, pos);
+            if factor != 1.0 {
+                scale_f32_in_place_n(cuda, &mut scratch.q_normed, factor, q_dim)?;
+            }
+        }
+    }
+
     drop(_n);
     drop(_p);
     let _p = PhaseScope::new(cuda, Phase::AttnHeads);

@@ -94,6 +94,7 @@ mod recurrent;
 mod resident;
 mod routed;
 mod scratch;
+mod sigma;
 mod state;
 mod streams;
 #[cfg(test)]
@@ -118,6 +119,7 @@ use recurrent::*;
 use resident::*;
 use routed::*;
 use scratch::*;
+pub use sigma::{DeviceDenoise, DeviceDenoiseNeed, DeviceSigma};
 use state::*;
 use streams::{
     DeviceHeadInput, DeviceNgramEmbedding, DeviceResidual, StreamScratch, account_mixer_weights,

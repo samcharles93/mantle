@@ -628,17 +628,7 @@ pub(super) fn upload_layer(
     cache: &mut WeightCache,
     v_ones_cache: &mut HashMap<usize, Rc<DeviceBuffer>>,
 ) -> Result<DeviceLayer, DeviceError> {
-    // The device attention kernels take no per-position query scale. Within
-    // `original_max` the llama 4 factor is exactly 1, so the layer is exact
-    // there; past it the layer would score keys wrongly.
-    if let Some(query_scale) = layer.llama4_query_scale
-        && instance.max_context as i64 > query_scale.original_max
-    {
-        return Err(unsupported(format!(
-            "layer {index}: llama_4_scaling_beta query scale past original_max {} is not implemented on the device",
-            query_scale.original_max
-        )));
-    }
+    let llama4_query_scale = layer.llama4_query_scale.map(|s| (s.beta, s.original_max));
     let ffn = match &layer.moe {
         Some(block) if !moe_on_device => DeviceFfn::HostRouted(Box::new(HostRoutedFfn::new(
             cuda,
@@ -930,6 +920,7 @@ pub(super) fn upload_layer(
                 })),
                 None => None,
             },
+            llama4_query_scale,
         }),
         short_conv: None,
         delta_net: None,
