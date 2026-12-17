@@ -1,21 +1,22 @@
 //! Block-diffusion and self-speculative turns for `nemotron_labs_sigma`.
 //!
 //! The checkpoint's own sampler replaces the token loop, so it is a [`Turns`]
-//! implementation rather than a backend session: `mantle run` reaches it
-//! through the same path as every other model, including chat and the stats
-//! line. Autoregressive mode on a checkpoint that ships `ar_head.weight` stays
-//! on the ordinary dense path.
+//! implementation rather than a backend session: `mantle run` and `mantle serve`
+//! reach it through the same path as every other model, including chat and the
+//! stats line. Autoregressive mode on a checkpoint that ships `ar_head.weight`
+//! stays on the ordinary dense path.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use mantle_decoding::gen_config::parse_hf_generation_defaults;
+use mantle_decoding::gen_config::{GenDefaults, parse_hf_generation_defaults};
 use mantle_decoding::sampler::Sampler;
 use mantle_engine::diffusion::{
-    GammaBounds, LastStep, SampleConfig, Sampler as DiffSampler, Sigma, SpecConfig,
-    SplitMix64Noise, TimeSchedule,
+    DenoiseProgress, GammaBounds, GenerateHooks, LastStep, SampleConfig, Sampler as DiffSampler,
+    Sigma, SigmaConfig, SigmaSession, SpecConfig, SplitMix64Noise, TimeSchedule,
 };
 use mantle_engine::generate::Stats;
 use mantle_engine::multimodal::MediaInput;
@@ -25,8 +26,8 @@ use mantle_tokenizer::from_mcf::{TokenizerPaths, load_tokenizer_bytes};
 use mcf::SectionType;
 
 use crate::paths;
-use crate::style;
-use crate::turn::{Loaded, Ran, Turns, cap_steps, stop_tokens};
+use crate::style::{self, StopMatcher};
+use crate::turn::{Loaded, ProfileReport, Ran, Turns, cap_steps, stop_tokens_for};
 use crate::{RunArgs, verify};
 
 /// Which decoder a `nemotron_labs_sigma` checkpoint runs.
@@ -40,9 +41,43 @@ pub(crate) enum DecoderMode {
     Spec,
 }
 
+/// Sigma-specific keys read from `generation_config.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct SigmaGenConfig {
+    #[serde(default)]
+    pub decoding: Option<String>,
+    #[serde(default)]
+    pub draft_width: Option<usize>,
+    #[serde(default)]
+    pub diffusion_calls_per_round: Option<usize>,
+    #[serde(default)]
+    pub self_conditioning: Option<serde_json::Value>,
+}
+
+impl SigmaGenConfig {
+    pub(crate) fn parse(bytes: &[u8]) -> Self {
+        if bytes.is_empty() {
+            return Self::default();
+        }
+        serde_json::from_slice(bytes).unwrap_or_default()
+    }
+
+    pub(crate) fn self_conditioning_flag(&self) -> Option<bool> {
+        match self.self_conditioning.as_ref()? {
+            serde_json::Value::Bool(flag) => Some(*flag),
+            serde_json::Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+                "off" | "false" | "no" | "0" => Some(false),
+                "on" | "true" | "yes" | "1" => Some(true),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 /// The diffusion flags of `mantle run`, kept together so the loader takes one
-/// value rather than nine.
-#[derive(Clone, Debug, Default)]
+/// value rather than ten.
+#[derive(Clone, Debug)]
 pub(crate) struct Request {
     pub mode: String,
     pub denoise_steps: Option<usize>,
@@ -54,6 +89,25 @@ pub(crate) struct Request {
     pub last_step: Option<String>,
     pub gamma_bounds: Option<String>,
     pub stop_strings: Vec<String>,
+    pub show_progress: bool,
+}
+
+impl Default for Request {
+    fn default() -> Self {
+        Self {
+            mode: "auto".to_string(),
+            denoise_steps: None,
+            block_length: None,
+            sampler: None,
+            time_schedule: None,
+            cfg: None,
+            score_temp: None,
+            last_step: None,
+            gamma_bounds: None,
+            stop_strings: Vec::new(),
+            show_progress: true,
+        }
+    }
 }
 
 impl Request {
@@ -69,6 +123,7 @@ impl Request {
             last_step: cli.last_step.clone(),
             gamma_bounds: cli.gamma_bounds.clone(),
             stop_strings: cli.stop_string.clone(),
+            show_progress: true,
         };
         request.validate()?;
         Ok(request)
@@ -132,45 +187,304 @@ impl Request {
     }
 }
 
-/// Refuses a backend or KV type the diffusion sampler cannot run with. It runs
-/// on CPU with an f32 KV cache only, so `auto` resolves to CPU and anything
-/// else, including `cuda` from `MANTLE_BACKEND` or the config file, is an error.
-fn check_device(backend: &str, cache_type: &str) -> Result<(), paths::Usage> {
-    if !matches!(backend, "auto" | "cpu") {
-        return Err(paths::Usage(format!(
-            "the diffusion sampler runs on CPU only, not {backend}; \
-             use --backend cpu or --backend auto"
-        )));
+/// Resolves `--mode` against the checkpoint's config and `generation_config.json`.
+pub(crate) fn resolve_mode(
+    requested: &str,
+    cfg: &SigmaConfig,
+    gen_cfg: &SigmaGenConfig,
+) -> Result<DecoderMode, paths::Usage> {
+    match requested.trim().to_ascii_lowercase().as_str() {
+        "auto" => {
+            let prefers_spec = cfg.include_ar_head
+                && (gen_cfg.decoding.as_deref() == Some("self_speculative")
+                    || cfg.native_family == "phased_dmd");
+            Ok(if prefers_spec {
+                DecoderMode::Spec
+            } else {
+                DecoderMode::Diffusion
+            })
+        }
+        "ar" => Ok(DecoderMode::Ar),
+        "diffusion" => Ok(DecoderMode::Diffusion),
+        "spec" => Ok(DecoderMode::Spec),
+        other => Err(paths::Usage(format!(
+            "--mode must be auto, ar, diffusion or spec, not {other}"
+        ))),
     }
-    if cache_type != "f32" {
-        return Err(paths::Usage(format!(
-            "the diffusion sampler keeps an f32 KV cache, not {cache_type}; \
-             drop --cache-type or set it to f32"
-        )));
-    }
-    Ok(())
 }
 
-/// Loads a `nemotron_labs_sigma` checkpoint for `mantle run`.
-///
-/// Returns `None` when the ordinary loader should handle the model: any other
-/// architecture, or a Sigma checkpoint run in autoregressive mode (which is the
-/// shared dense path plus `ar_head.weight`). Refuses `--mode diffusion` and
-/// `--mode spec` on anything else, diffusion flags on an autoregressive run,
-/// and a backend or KV type the diffusion sampler cannot honour, because
-/// silently ignoring any of them would be a wrong answer.
+/// Default classifier-free guidance weight for non-Phased-DMD checkpoints.
+fn default_cfg(steps: usize) -> f64 {
+    if steps >= 8 { 3.0 } else { 2.0 }
+}
+
+/// Step-adaptive score temperature for non-Phased-DMD checkpoints.
+fn default_score_temp(steps: usize) -> f64 {
+    if steps >= 24 {
+        0.3
+    } else if steps >= 12 {
+        0.4
+    } else if steps >= 6 {
+        0.6
+    } else {
+        0.8
+    }
+}
+
+/// Resolves diffusion and self-speculative configs from CLI flags, checkpoint
+/// `config.json`, and `generation_config.json`.
+pub(crate) fn resolve_configs(
+    request: &Request,
+    cfg: &SigmaConfig,
+    gen_cfg: &SigmaGenConfig,
+) -> (SampleConfig, SpecConfig) {
+    let native = cfg.native_family == "phased_dmd";
+    // The reference defaults a Phased DMD checkpoint's steps to `native_nfe`.
+    let steps = request
+        .denoise_steps
+        .unwrap_or(if native { cfg.native_nfe.max(1) } else { 32 });
+    let block_length = request.block_length.unwrap_or(cfg.block_size.max(2));
+    let sampler = match request.sampler.as_deref() {
+        Some(text) => DiffSampler::parse(text).expect("validated"),
+        None if native => DiffSampler::FreshX0,
+        None => DiffSampler::Ddim,
+    };
+    let time_schedule = match request.time_schedule.as_deref() {
+        Some(text) => TimeSchedule::parse(text).expect("validated"),
+        None => TimeSchedule::LogSnr,
+    };
+    let last_step = match request.last_step.as_deref() {
+        Some(text) => LastStep::parse(text).expect("validated"),
+        None => LastStep::Argmax,
+    };
+    let gamma_bounds = match request.gamma_bounds.as_deref() {
+        Some(text) => GammaBounds::parse(text).expect("validated"),
+        None => GammaBounds::Checkpoint,
+    };
+    let cfg_weight = request
+        .cfg
+        .unwrap_or(if native { 1.0 } else { default_cfg(steps) });
+    let score_temp = request.score_temp.unwrap_or(if native {
+        1.0
+    } else {
+        default_score_temp(steps)
+    });
+    let self_conditioning = gen_cfg
+        .self_conditioning_flag()
+        .or_else(|| native.then_some(false));
+    let sample = SampleConfig {
+        steps,
+        block_length,
+        sampler,
+        time_schedule,
+        cfg: cfg_weight,
+        score_temp,
+        last_step,
+        gamma_bounds,
+        time_rho: 7.0,
+        self_conditioning,
+    };
+    let spec = SpecConfig {
+        draft_width: request
+            .block_length
+            .or(gen_cfg.draft_width)
+            .unwrap_or(cfg.block_size.max(2)),
+        diffusion_calls: request
+            .denoise_steps
+            .or(gen_cfg.diffusion_calls_per_round)
+            .unwrap_or(1),
+        gamma_bounds,
+    };
+    (sample, spec)
+}
+
+/// Concrete backend loaded for a Sigma checkpoint, shared by `run`, `serve` and
+/// `benchmark`.
+pub(crate) enum LoadedSigmaBackend {
+    Cpu(Box<Sigma>),
+    #[cfg(feature = "cuda")]
+    Cuda(Box<mantle_cuda::DeviceSigma>),
+}
+
+impl LoadedSigmaBackend {
+    pub(crate) fn backend_name(&self) -> &'static str {
+        match self {
+            Self::Cpu(_) => "cpu",
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => "cuda",
+        }
+    }
+
+    pub(crate) fn into_session(self) -> SigmaSession {
+        match self {
+            Self::Cpu(sigma) => sigma.into_boxed_session(),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(dev) => dev.into_session(),
+        }
+    }
+}
+
+/// Everything a caller (CLI turn driver or benchmark) needs after loading a
+/// Sigma checkpoint.
+pub(crate) struct PreparedSigma {
+    pub backend: LoadedSigmaBackend,
+    pub kv_label: &'static str,
+    pub profile: Option<ProfileReport>,
+    pub tokenizer: Arc<Tokenizer>,
+    pub gen_defaults: GenDefaults,
+    pub tok_cfg: Vec<u8>,
+    pub hf_cfg: Vec<u8>,
+    pub stop_tokens: Vec<i32>,
+    pub mode: DecoderMode,
+    pub sample: SampleConfig,
+    pub spec: SpecConfig,
+}
+
+#[cfg(feature = "cuda")]
+fn load_cuda_sigma(
+    path: &Path,
+    cache_type: &str,
+    max_context: Option<usize>,
+    no_swa: bool,
+    profile: bool,
+) -> Result<mantle_cuda::DeviceSigma, mantle_cuda::DeviceError> {
+    use mantle_cuda::{Cuda, DeviceError, DeviceOptions, DeviceSigma, MmaTerms};
+    let cuda = Cuda::new().map_err(DeviceError::Cuda)?;
+    let options = DeviceOptions {
+        max_context: match max_context {
+            None | Some(0) => usize::MAX,
+            Some(context) => context,
+        },
+        kv_type: crate::device_kv_type(crate::kv_dtype(cache_type)),
+        disable_swa: no_swa,
+        fit_context: max_context
+            .is_none()
+            .then_some(crate::fit::MIN_FITTED_CONTEXT),
+        mma_terms: MmaTerms::from_env_value(std::env::var("MANTLE_CUDA_MMA_TERMS").ok().as_deref()),
+        profile,
+        ..DeviceOptions::default()
+    };
+    DeviceSigma::load(cuda, path, &options)
+}
+
+fn validate_device_request(backend: &str, cache_type: &str) -> Result<String, paths::Usage> {
+    let backend_norm = backend.trim().to_ascii_lowercase();
+    if !matches!(backend_norm.as_str(), "auto" | "cpu" | "cuda") {
+        return Err(paths::Usage(format!(
+            "--backend must be auto, cpu or cuda, not {backend}"
+        )));
+    }
+    if backend_norm == "cpu" && cache_type != "f32" {
+        return Err(paths::Usage(format!(
+            "CPU diffusion keeps an f32 KV cache, not {cache_type}; \
+             drop --cache-type, set it to f32, or use --backend cuda"
+        )));
+    }
+    Ok(backend_norm)
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn try_load(
+fn load_backend(
+    path: &Path,
+    backend: &str,
+    cache_type: &str,
+    max_context: Option<usize>,
+    no_swa: bool,
+    profile: bool,
+    show_plan: bool,
+) -> Result<(LoadedSigmaBackend, &'static str, Option<ProfileReport>), Box<dyn std::error::Error>> {
+    let backend_norm = validate_device_request(backend, cache_type)?;
+    if backend_norm == "cpu" {
+        let sigma = Sigma::load(path, max_context.unwrap_or(0))?;
+        return Ok((LoadedSigmaBackend::Cpu(Box::new(sigma)), "f32", None));
+    }
+
+    #[cfg(feature = "cuda")]
+    {
+        use mantle_cuda::{DeviceError, DeviceKvType};
+        match load_cuda_sigma(path, cache_type, max_context, no_swa, profile) {
+            Ok(dev) => {
+                let report = dev.residency();
+                if let Some(requested) = report.requested_context {
+                    style::notice(&crate::fit::lowered_notice(report.context, requested));
+                }
+                if let Some(notice) = crate::fit::clamped_notice(max_context, report.context) {
+                    style::notice(&notice);
+                }
+                if show_plan {
+                    style::notice(&crate::fit::cuda_plan(report));
+                }
+                let kv_label = match dev.kv_type() {
+                    DeviceKvType::Q8 => "q8",
+                    DeviceKvType::F16 => "f16",
+                };
+                let profile_report = dev
+                    .model()
+                    .profile_handle()
+                    .map(|handle| Box::new(move || handle.report()) as ProfileReport);
+                return Ok((
+                    LoadedSigmaBackend::Cuda(Box::new(dev)),
+                    kv_label,
+                    profile_report,
+                ));
+            }
+            Err(DeviceError::Load(err)) => return Err(Box::new(err)),
+            Err(err) if backend_norm == "cuda" => {
+                if matches!(err, DeviceError::InsufficientVram { .. }) {
+                    return Err(format!(
+                        "{err}; quantize to k4/nq4 with `mantle quantize` to fit in VRAM, \
+                         or use --backend cpu"
+                    )
+                    .into());
+                }
+                return Err(Box::new(err));
+            }
+            Err(err) => {
+                let notice = match err {
+                    DeviceError::InsufficientVram { .. } => format!(
+                        "backend auto: using CPU ({err}); quantize to k4/nq4 with \
+                         `mantle quantize` to fit in VRAM"
+                    ),
+                    _ if cache_type != "f32" => {
+                        format!("backend auto: using CPU with f32 KV ({err})")
+                    }
+                    _ => format!("backend auto: using CPU ({err})"),
+                };
+                style::notice(&notice);
+            }
+        }
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (no_swa, profile, show_plan);
+        if backend_norm == "cuda" {
+            return Err("this binary was built without CUDA (cargo build --features cuda)".into());
+        }
+        style::notice("backend auto: this build has no CUDA (just build-cuda); running on the CPU");
+    }
+
+    let sigma = Sigma::load(path, max_context.unwrap_or(0))?;
+    Ok((LoadedSigmaBackend::Cpu(Box::new(sigma)), "f32", None))
+}
+
+/// Loads a `nemotron_labs_sigma` checkpoint when requested in diffusion or
+/// self-speculative mode, returning `Ok(None)` when the dense AR loader should
+/// handle it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_prepared(
     path: &Path,
     request: &Request,
     backend: &str,
     cache_type: &str,
     max_context: Option<usize>,
+    no_swa: bool,
+    profile: bool,
+    show_plan: bool,
     policy: verify::VerifyPolicy,
     verify_key: Option<&str>,
     tokenizer_paths: &TokenizerPaths,
-    seed: i64,
-) -> Result<Option<Loaded>, Box<dyn std::error::Error>> {
+) -> Result<Option<PreparedSigma>, Box<dyn std::error::Error>> {
     let container = mcf::File::map(path)?;
     verify::verify_for_run(&container, path, policy, verify_key)?;
     let hf_cfg = container
@@ -197,24 +511,15 @@ pub(crate) fn try_load(
         }
         return Ok(None);
     }
-    let mode = match request.mode.trim().to_ascii_lowercase().as_str() {
-        "auto" => DecoderMode::Diffusion,
-        "ar" => DecoderMode::Ar,
-        "diffusion" => DecoderMode::Diffusion,
-        "spec" => DecoderMode::Spec,
-        other => {
-            return Err(paths::Usage(format!(
-                "--mode must be auto, ar, diffusion or spec, not {other}"
-            ))
-            .into());
-        }
-    };
+
+    let sigma_cfg = SigmaConfig::from_json(&hf_cfg)?;
+    let gen_bytes = container
+        .read_metadata_section(SectionType::HF_GENERATION_CONFIG_JSON)?
+        .unwrap_or_default();
+    let sigma_gen = SigmaGenConfig::parse(&gen_bytes);
+    let mode = resolve_mode(&request.mode, &sigma_cfg, &sigma_gen)?;
     if mode == DecoderMode::Ar {
-        let include_ar = serde_json::from_slice::<serde_json::Value>(&hf_cfg)
-            .ok()
-            .and_then(|json| json.get("include_ar_head").and_then(|v| v.as_bool()))
-            .unwrap_or(false);
-        if !include_ar {
+        if !sigma_cfg.include_ar_head {
             return Err(paths::Usage(format!(
                 "{} ships diffusion weights only (no ar_head.weight); \
                  run --mode diffusion or --mode spec",
@@ -231,89 +536,106 @@ pub(crate) fn try_load(
         }
         return Ok(None);
     }
-    check_device(backend, cache_type)?;
+    validate_device_request(backend, cache_type)?;
 
     let (tok_json, tok_cfg) = load_tokenizer_bytes(&container, tokenizer_paths)?;
     let tokenizer = Arc::new(Tokenizer::from_slices(&tok_json, &tok_cfg)?);
-    let gen_bytes = container
-        .read_metadata_section(SectionType::HF_GENERATION_CONFIG_JSON)?
-        .unwrap_or_default();
     let gen_defaults = parse_hf_generation_defaults(&gen_bytes);
-    let stops = stop_tokens(&tokenizer, &gen_defaults);
+    let stop_tokens = stop_tokens_for(&tokenizer, &gen_defaults, &tok_cfg);
 
-    let sigma = Sigma::load(path, max_context.unwrap_or(0))?;
-    let native = sigma.config.native_family == "phased_dmd";
-    // The reference defaults a Phased DMD checkpoint's steps to `native_nfe`.
-    let steps = request.denoise_steps.unwrap_or(if native {
-        sigma.config.native_nfe.max(1)
-    } else {
-        32
-    });
-    let block_length = request.block_length.unwrap_or(if native {
-        sigma.config.block_size.max(2)
-    } else {
-        64
-    });
-    let sampler = match request.sampler.as_deref() {
-        Some(text) => DiffSampler::parse(text).expect("validated"),
-        None if native => DiffSampler::FreshX0,
-        None => DiffSampler::Ddpm,
-    };
-    let time_schedule = match request.time_schedule.as_deref() {
-        Some(text) => TimeSchedule::parse(text).expect("validated"),
-        None if native => TimeSchedule::LogSnr,
-        None => TimeSchedule::EdmSigma,
-    };
-    let last_step = match request.last_step.as_deref() {
-        Some(text) => LastStep::parse(text).expect("validated"),
-        None => LastStep::Argmax,
-    };
-    let gamma_bounds = match request.gamma_bounds.as_deref() {
-        Some(text) => GammaBounds::parse(text).expect("validated"),
-        None => GammaBounds::Checkpoint,
-    };
-    let sample = SampleConfig {
-        steps,
-        block_length,
-        sampler,
-        time_schedule,
-        cfg: request.cfg.unwrap_or(1.0),
-        score_temp: request.score_temp.unwrap_or(1.0),
-        last_step,
-        gamma_bounds,
-        time_rho: 7.0,
-    };
-    let spec = SpecConfig {
-        draft_width: request.block_length.unwrap_or(32),
-        diffusion_calls: request.denoise_steps.unwrap_or(1),
-        gamma_bounds,
-    };
-    let context_limit = sigma.model.max_context();
-    let driver = SigmaDriver {
-        sigma,
-        tokenizer: Arc::clone(&tokenizer),
-        mode,
-        sample,
-        spec,
-        stop_tokens: stops.clone(),
-        stop_strings: request.stop_strings.clone(),
-        seed: seed as u64,
-        turns: 0,
-        context_limit,
-        announced: false,
-    };
-    Ok(Some(Loaded {
-        turns: Box::new(driver),
-        profile: None,
+    let (loaded_backend, kv_label, profile_report) = load_backend(
+        path,
+        backend,
+        cache_type,
+        max_context,
+        no_swa,
+        profile,
+        show_plan,
+    )?;
+    let (sample, spec) = resolve_configs(request, &sigma_cfg, &sigma_gen);
+
+    Ok(Some(PreparedSigma {
+        backend: loaded_backend,
+        kv_label,
+        profile: profile_report,
         tokenizer,
         gen_defaults,
         tok_cfg,
         hf_cfg,
+        stop_tokens,
+        mode,
+        sample,
+        spec,
+    }))
+}
+
+/// Loads a `nemotron_labs_sigma` checkpoint for `mantle run` / `mantle serve`.
+///
+/// Returns `None` when the ordinary loader should handle the model: any other
+/// architecture, or a Sigma checkpoint run in autoregressive mode (which is the
+/// shared dense path plus `ar_head.weight`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_load(
+    path: &Path,
+    request: &Request,
+    backend: &str,
+    cache_type: &str,
+    max_context: Option<usize>,
+    no_swa: bool,
+    profile: bool,
+    show_plan: bool,
+    policy: verify::VerifyPolicy,
+    verify_key: Option<&str>,
+    tokenizer_paths: &TokenizerPaths,
+    seed: i64,
+) -> Result<Option<Loaded>, Box<dyn std::error::Error>> {
+    let Some(prepared) = load_prepared(
+        path,
+        request,
+        backend,
+        cache_type,
+        max_context,
+        no_swa,
+        profile,
+        show_plan,
+        policy,
+        verify_key,
+        tokenizer_paths,
+    )?
+    else {
+        return Ok(None);
+    };
+    let backend_name = prepared.backend.backend_name();
+    let session = prepared.backend.into_session();
+    let context_limit = session.max_seq_len();
+    let driver = SigmaDriver {
+        session,
+        tokenizer: Arc::clone(&prepared.tokenizer),
+        mode: prepared.mode,
+        sample: prepared.sample,
+        spec: prepared.spec,
+        stop_tokens: prepared.stop_tokens.clone(),
+        stop_strings: request.stop_strings.clone(),
+        seed: seed as u64,
+        turns: 0,
+        context_limit,
+        backend: backend_name,
+        kv_label: prepared.kv_label,
+        show_progress: request.show_progress,
+        announced: false,
+    };
+    Ok(Some(Loaded {
+        turns: Box::new(driver),
+        profile: prepared.profile,
+        tokenizer: prepared.tokenizer,
+        gen_defaults: prepared.gen_defaults,
+        tok_cfg: prepared.tok_cfg,
+        hf_cfg: prepared.hf_cfg,
         arch: "nemotron_labs_sigma".to_string(),
         path: path.to_path_buf(),
         name: crate::catalog::model_name(path),
-        backend: "cpu",
-        stop_tokens: stops,
+        backend: backend_name,
+        stop_tokens: prepared.stop_tokens,
         d1: None,
     }))
 }
@@ -323,8 +645,11 @@ pub(crate) fn try_load(
 /// at a time.
 const DEFAULT_DIFFUSION_TOKENS: usize = 128;
 
+/// Minimum interval between TTY progress redraws so fast CUDA steps stay quiet.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+
 struct SigmaDriver {
-    sigma: Sigma,
+    session: SigmaSession,
     tokenizer: Arc<Tokenizer>,
     mode: DecoderMode,
     sample: SampleConfig,
@@ -334,6 +659,9 @@ struct SigmaDriver {
     seed: u64,
     turns: u64,
     context_limit: usize,
+    backend: &'static str,
+    kv_label: &'static str,
+    show_progress: bool,
     announced: bool,
 }
 
@@ -365,6 +693,127 @@ impl Utf8Buffer {
     }
 }
 
+/// RAII guard that erases any active TTY progress line on drop (including early
+/// error returns).
+struct ProgressClearGuard<'a>(&'a Cell<bool>);
+
+impl Drop for ProgressClearGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.replace(false) {
+            style::clear_progress_line();
+        }
+    }
+}
+
+/// Formats one live denoising/speculative progress line for stderr.
+fn format_progress(progress: DenoiseProgress, elapsed: Duration) -> String {
+    let time = crate::human::duration(elapsed.as_secs_f64());
+    match progress.mode {
+        "diffusion" => format!(
+            "denoising block {} · step {}/{} · {time}",
+            progress.block_index + 1,
+            progress.step + 1,
+            progress.total_steps,
+        ),
+        "spec_draft" => format!(
+            "drafting round {} · step {}/{} · {time}",
+            progress.block_index + 1,
+            progress.step + 1,
+            progress.total_steps,
+        ),
+        "spec_verify" => format!("verifying round {} · {time}", progress.block_index + 1),
+        other => format!(
+            "{other} block {} · step {}/{} · {time}",
+            progress.block_index + 1,
+            progress.step + 1,
+            progress.total_steps,
+        ),
+    }
+}
+
+/// Decodes committed blocks, enforces stop tokens and stop strings with a
+/// rolling holdback buffer so matched stop suffixes are never emitted, and
+/// clears any live TTY progress line before streaming output.
+struct BlockEmitter<'a> {
+    stop_tokens: &'a [i32],
+    matcher: StopMatcher,
+    utf8: Utf8Buffer,
+    generated: Vec<i32>,
+    text: String,
+    stopped: bool,
+    max_new: usize,
+}
+
+impl<'a> BlockEmitter<'a> {
+    fn new(stop_tokens: &'a [i32], stop_strings: &[String], max_new: usize) -> Self {
+        Self {
+            stop_tokens,
+            matcher: StopMatcher::new(stop_strings),
+            utf8: Utf8Buffer::default(),
+            generated: Vec::with_capacity(max_new),
+            text: String::new(),
+            stopped: false,
+            max_new,
+        }
+    }
+
+    fn emit_chunk(
+        &mut self,
+        chunk: &str,
+        progress_shown: &Cell<bool>,
+        stream: &mut dyn FnMut(&str),
+    ) {
+        if chunk.is_empty() {
+            return;
+        }
+        if progress_shown.replace(false) {
+            style::clear_progress_line();
+        }
+        self.text.push_str(chunk);
+        stream(chunk);
+    }
+
+    fn push_block(
+        &mut self,
+        block: &[i32],
+        decode: &mut dyn FnMut(&mut Utf8Buffer, i32) -> String,
+        progress_shown: &Cell<bool>,
+        cancel: &AtomicBool,
+        stream: &mut dyn FnMut(&str),
+    ) -> bool {
+        for &token in block {
+            if self.stop_tokens.contains(&token) {
+                let tail = self.matcher.flush();
+                self.emit_chunk(&tail, progress_shown, stream);
+                self.stopped = true;
+                break;
+            }
+            let piece = decode(&mut self.utf8, token);
+            if !piece.is_empty() {
+                let (ready, matched) = self.matcher.push(&piece);
+                let ready_owned = ready.into_owned();
+                self.emit_chunk(&ready_owned, progress_shown, stream);
+                if matched {
+                    self.stopped = true;
+                    break;
+                }
+            }
+            self.generated.push(token);
+            if self.generated.len() >= self.max_new {
+                break;
+            }
+        }
+        !self.stopped && self.generated.len() < self.max_new && !cancel.load(Ordering::Relaxed)
+    }
+
+    fn finish(&mut self, progress_shown: &Cell<bool>, stream: &mut dyn FnMut(&str)) {
+        if !self.stopped {
+            let tail = self.matcher.flush();
+            self.emit_chunk(&tail, progress_shown, stream);
+        }
+    }
+}
+
 impl Turns for SigmaDriver {
     fn turn(
         &mut self,
@@ -374,16 +823,23 @@ impl Turns for SigmaDriver {
         cancel: &AtomicBool,
         stream: &mut dyn FnMut(&str),
     ) -> Result<Ran, String> {
+        self.turn_with_input(prompt, media, steps, cancel, &mut |_| {}, stream)
+    }
+
+    fn turn_with_input(
+        &mut self,
+        prompt: &str,
+        media: &MediaInput,
+        steps: i64,
+        cancel: &AtomicBool,
+        input: &mut dyn FnMut(&[i32]),
+        stream: &mut dyn FnMut(&str),
+    ) -> Result<Ran, String> {
         if !media.is_empty() {
             return Err("a diffusion checkpoint cannot take images, video or audio".to_string());
         }
-        let prompt_ids: Vec<i32> = self
-            .tokenizer
-            .encode(prompt)
-            .map_err(|err| err.to_string())?
-            .into_iter()
-            .map(|id| id as i32)
-            .collect();
+        let prompt_ids = self.encode_prompt(prompt)?;
+        input(&prompt_ids);
         let prompt_len = prompt_ids.len();
         let room = self.context_limit.saturating_sub(prompt_len);
         let requested = if steps < 0 {
@@ -395,11 +851,13 @@ impl Turns for SigmaDriver {
         let max_new = max_new.max(0) as usize;
         if !self.announced {
             self.announced = true;
-            let (gamma_0, gamma_1) = self.sigma.gamma_endpoints(self.sample.gamma_bounds);
+            let (gamma_0, gamma_1) = self.session.gamma_endpoints(self.sample.gamma_bounds);
             match self.mode {
                 DecoderMode::Diffusion => style::notice(&format!(
-                    "diffusion: {} steps, block {}, sampler {}, schedule {}, cfg {}, \
+                    "diffusion ({}, kv {}): {} steps, block {}, sampler {}, schedule {}, cfg {}, \
                      score temperature {}, gamma bounds {:?} ({gamma_0:.4}, {gamma_1:.4})",
+                    self.backend,
+                    self.kv_label,
                     self.sample.steps,
                     self.sample.block_length,
                     self.sample.sampler.name(),
@@ -409,9 +867,13 @@ impl Turns for SigmaDriver {
                     self.sample.gamma_bounds,
                 )),
                 DecoderMode::Spec => style::notice(&format!(
-                    "self-speculative: draft width {}, {} denoiser call(s) per round, \
+                    "self-speculative ({}, kv {}): draft width {}, {} denoiser call(s) per round, \
                      gamma bounds {:?} ({gamma_0:.4}, {gamma_1:.4})",
-                    self.spec.draft_width, self.spec.diffusion_calls, self.spec.gamma_bounds,
+                    self.backend,
+                    self.kv_label,
+                    self.spec.draft_width,
+                    self.spec.diffusion_calls,
+                    self.spec.gamma_bounds,
                 )),
                 DecoderMode::Ar => {}
             }
@@ -419,59 +881,83 @@ impl Turns for SigmaDriver {
         let started = Instant::now();
         let mut noise = SplitMix64Noise::new(self.seed.wrapping_add(self.turns));
         self.turns += 1;
-        let mut generated: Vec<i32> = Vec::with_capacity(max_new);
-        let mut text = String::new();
-        let mut utf8 = Utf8Buffer::default();
-        let mut stopped = false;
-        let stop_tokens = self.stop_tokens.clone();
-        let stop_strings = self.stop_strings.clone();
-        let tokenizer = Arc::clone(&self.tokenizer);
-        let mut push = move |block: &[i32],
-                             generated: &mut Vec<i32>,
-                             text: &mut String,
-                             utf8: &mut Utf8Buffer|
-              -> bool {
-            for &token in block {
-                if stop_tokens.contains(&token) {
-                    stopped = true;
-                    break;
-                }
-                generated.push(token);
-                let piece = utf8.push(&tokenizer, token);
-                if !piece.is_empty() {
-                    text.push_str(&piece);
-                    stream(&piece);
-                }
+
+        let cached = self.session.cached_tokens();
+        let lcp = cached
+            .iter()
+            .zip(prompt_ids.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let prompt_tokens_encoded = match self.mode {
+            DecoderMode::Diffusion => prompt_len.saturating_sub(lcp),
+            DecoderMode::Spec => {
+                let keep = lcp.min(prompt_len.saturating_sub(1));
+                prompt_len.saturating_sub(keep)
             }
-            if !stopped && stop_strings.iter().any(|s| text.contains(s)) {
-                stopped = true;
-            }
-            !stopped && generated.len() < max_new && !cancel.load(Ordering::Relaxed)
+            DecoderMode::Ar => unreachable!("ar mode loads through the dense loader"),
         };
+
+        let progress_shown = Cell::new(false);
+        let _clear_guard = ProgressClearGuard(&progress_shown);
+        let show_progress = self.show_progress;
+        let mut last_draw: Option<Instant> = None;
+        let mut on_progress = |progress: DenoiseProgress| {
+            if !show_progress {
+                return;
+            }
+            let due = progress.step == 0
+                || progress.step + 1 == progress.total_steps
+                || last_draw.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL);
+            if due {
+                style::progress_line(&format_progress(progress, started.elapsed()));
+                progress_shown.set(true);
+                last_draw = Some(Instant::now());
+            }
+        };
+
+        let stop_tokens = self.stop_tokens.clone();
+        let tokenizer = Arc::clone(&self.tokenizer);
+        let mut emitter = BlockEmitter::new(&stop_tokens, &self.stop_strings, max_new);
         if max_new > 0 {
+            let mut hooks = GenerateHooks {
+                cancel: Some(cancel),
+                on_progress: Some(&mut on_progress),
+            };
             match self.mode {
                 DecoderMode::Diffusion => {
-                    let mut on_block =
-                        |block: &[i32]| push(block, &mut generated, &mut text, &mut utf8);
+                    let mut on_block = |block: &[i32]| {
+                        let mut decode = |buf: &mut Utf8Buffer, id: i32| buf.push(&tokenizer, id);
+                        emitter.push_block(block, &mut decode, &progress_shown, cancel, stream)
+                    };
                     let sample = self.sample.clone();
                     let (_, stats) = self
-                        .sigma
-                        .generate(&prompt_ids, max_new, &sample, &mut noise, &mut on_block)
+                        .session
+                        .generate_with_hooks(
+                            &prompt_ids,
+                            max_new,
+                            &sample,
+                            &mut noise,
+                            &mut on_block,
+                            &mut hooks,
+                        )
                         .map_err(|err| err.to_string())?;
-                    let elapsed = started.elapsed();
+                    emitter.finish(&progress_shown, stream);
+                    if progress_shown.replace(false) {
+                        style::clear_progress_line();
+                    }
                     let generation = stats.denoise + stats.commit;
                     return Ok(self.ran(
                         prompt_ids,
-                        generated,
-                        text,
+                        emitter.generated,
+                        emitter.text,
                         steps,
                         capped,
                         Stats {
-                            prompt_tokens: prompt_len,
+                            prompt_tokens: prompt_tokens_encoded,
                             tokens_generated: 0,
-                            prompt_duration: elapsed.saturating_sub(generation),
+                            prompt_duration: stats.prompt_duration,
                             generation_duration: generation,
-                            cancelled: cancel.load(Ordering::Relaxed),
+                            cancelled: stats.cancelled || cancel.load(Ordering::Relaxed),
                             spec_rounds: 0,
                             spec_drafted: 0,
                             spec_accepted: 0,
@@ -479,33 +965,39 @@ impl Turns for SigmaDriver {
                     ));
                 }
                 DecoderMode::Spec => {
-                    let mut on_block =
-                        |block: &[i32]| push(block, &mut generated, &mut text, &mut utf8);
+                    let mut on_block = |block: &[i32]| {
+                        let mut decode = |buf: &mut Utf8Buffer, id: i32| buf.push(&tokenizer, id);
+                        emitter.push_block(block, &mut decode, &progress_shown, cancel, stream)
+                    };
                     let spec = self.spec.clone();
                     let (_, stats) = self
-                        .sigma
-                        .generate_speculative(
+                        .session
+                        .generate_speculative_with_hooks(
                             &prompt_ids,
                             max_new,
                             &spec,
                             &mut noise,
                             &mut on_block,
+                            &mut hooks,
                         )
                         .map_err(|err| err.to_string())?;
-                    let elapsed = started.elapsed();
+                    emitter.finish(&progress_shown, stream);
+                    if progress_shown.replace(false) {
+                        style::clear_progress_line();
+                    }
                     let generation = stats.draft + stats.verify;
                     return Ok(self.ran(
                         prompt_ids,
-                        generated,
-                        text,
+                        emitter.generated,
+                        emitter.text,
                         steps,
                         capped,
                         Stats {
-                            prompt_tokens: prompt_len,
+                            prompt_tokens: prompt_tokens_encoded,
                             tokens_generated: 0,
-                            prompt_duration: elapsed.saturating_sub(generation),
+                            prompt_duration: stats.prompt_duration,
                             generation_duration: generation,
-                            cancelled: cancel.load(Ordering::Relaxed),
+                            cancelled: stats.cancelled || cancel.load(Ordering::Relaxed),
                             spec_rounds: stats.rounds,
                             spec_drafted: stats.rounds * spec.draft_width,
                             spec_accepted: stats.accepted,
@@ -515,7 +1007,14 @@ impl Turns for SigmaDriver {
                 DecoderMode::Ar => unreachable!("ar mode loads through the dense loader"),
             }
         }
-        Ok(self.ran(prompt_ids, generated, text, steps, capped, Stats::default()))
+        Ok(self.ran(
+            prompt_ids,
+            emitter.generated,
+            emitter.text,
+            steps,
+            capped,
+            Stats::default(),
+        ))
     }
 
     fn set_sampler(&mut self, _sampler: Sampler) {
@@ -528,11 +1027,22 @@ impl Turns for SigmaDriver {
     }
 
     fn reset(&mut self) {
-        self.sigma.model.reset();
+        self.session.reset();
     }
 
     fn context_limit(&self) -> usize {
         self.context_limit
+    }
+
+    fn context_tokens(&self) -> &[i32] {
+        self.session.cached_tokens()
+    }
+
+    fn encode_prompt(&self, prompt: &str) -> Result<Vec<i32>, String> {
+        self.tokenizer
+            .encode(prompt)
+            .map(|ids| ids.into_iter().map(|id| id as i32).collect())
+            .map_err(|err| err.to_string())
     }
 
     fn prefill_fallback(&self) -> Option<String> {
@@ -576,9 +1086,10 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../oracle/sigma/tiny-model/tiny.mcf")
     }
 
-    fn load(mode: &str, backend: &str, cache_type: &str) -> Result<bool, String> {
+    fn load(mode: &str, backend: &str, cache_type: &str) -> Result<Option<Loaded>, String> {
         let request = Request {
             mode: mode.to_string(),
+            show_progress: false,
             ..Request::default()
         };
         try_load(
@@ -587,40 +1098,275 @@ mod tests {
             backend,
             cache_type,
             None,
+            false,
+            false,
+            false,
             verify::VerifyPolicy::default(),
             None,
             &TokenizerPaths::default(),
             0,
         )
-        .map(|loaded| loaded.is_some())
         .map_err(|err| err.to_string())
     }
 
     #[test]
-    fn diffusion_refuses_a_backend_or_kv_type_it_cannot_honour() {
+    fn cpu_backend_refuses_non_f32_kv_and_accepts_f32() {
         for mode in ["auto", "diffusion", "spec"] {
-            let err = load(mode, "cuda", "f32").expect_err("cuda must be refused");
-            assert!(err.contains("CPU only, not cuda"), "{mode}: {err}");
             for kv in ["f16", "q8"] {
-                let err = load(mode, "auto", kv).expect_err("non-f32 KV must be refused");
+                let err = load(mode, "cpu", kv)
+                    .err()
+                    .expect("cpu diffusion must refuse non-f32 KV");
                 assert!(
                     err.contains(&format!("f32 KV cache, not {kv}")),
-                    "{mode}: {err}"
+                    "{mode}/{kv}: {err}"
                 );
             }
         }
-    }
-
-    #[test]
-    fn diffusion_accepts_cpu_and_auto_with_f32_kv() {
-        for backend in ["auto", "cpu"] {
-            assert_eq!(check_device(backend, "f32").map_err(|e| e.0), Ok(()));
-        }
+        assert_eq!(
+            validate_device_request("cpu", "f32").map_err(|e| e.0),
+            Ok("cpu".to_string())
+        );
+        assert_eq!(
+            validate_device_request("auto", "q8").map_err(|e| e.0),
+            Ok("auto".to_string())
+        );
+        assert_eq!(
+            validate_device_request("cuda", "f16").map_err(|e| e.0),
+            Ok("cuda".to_string())
+        );
     }
 
     #[test]
     fn ar_mode_leaves_backend_and_kv_to_the_dense_loader() {
         // The dense path reads both flags itself, so `--mode ar` must not refuse them.
-        assert_eq!(load("ar", "cuda", "q8"), Ok(false));
+        assert!(load("ar", "cuda", "q8").expect("ar mode").is_none());
+    }
+
+    #[test]
+    fn instruct_defaults_follow_recommended_ddim_log_snr_cfg_and_score_temp() {
+        let cfg = SigmaConfig {
+            block_size: 32,
+            include_ar_head: false,
+            native_family: String::new(),
+            replaid_selfcond: true,
+            ..SigmaConfig::default()
+        };
+        let gen_cfg = SigmaGenConfig::default();
+        assert_eq!(
+            resolve_mode("auto", &cfg, &gen_cfg).unwrap(),
+            DecoderMode::Diffusion
+        );
+
+        let (sample32, _) = resolve_configs(&Request::default(), &cfg, &gen_cfg);
+        assert_eq!(sample32.steps, 32);
+        assert_eq!(sample32.block_length, 32);
+        assert_eq!(sample32.sampler, DiffSampler::Ddim);
+        assert_eq!(sample32.time_schedule, TimeSchedule::LogSnr);
+        assert_eq!(sample32.cfg, 3.0);
+        assert_eq!(sample32.score_temp, 0.3);
+        assert_eq!(sample32.self_conditioning, None);
+
+        // Step-adaptive CFG and score_temp across step counts.
+        let req16 = Request {
+            denoise_steps: Some(16),
+            ..Request::default()
+        };
+        let (s16, _) = resolve_configs(&req16, &cfg, &gen_cfg);
+        assert_eq!((s16.cfg, s16.score_temp), (3.0, 0.4));
+
+        let req8 = Request {
+            denoise_steps: Some(8),
+            ..Request::default()
+        };
+        let (s8, _) = resolve_configs(&req8, &cfg, &gen_cfg);
+        assert_eq!((s8.cfg, s8.score_temp), (3.0, 0.6));
+
+        let req4 = Request {
+            denoise_steps: Some(4),
+            ..Request::default()
+        };
+        let (s4, _) = resolve_configs(&req4, &cfg, &gen_cfg);
+        assert_eq!((s4.cfg, s4.score_temp), (2.0, 0.8));
+
+        // Explicit CLI overrides always win.
+        let custom = Request {
+            denoise_steps: Some(16),
+            block_length: Some(64),
+            sampler: Some("ddpm".to_string()),
+            time_schedule: Some("edm_sigma".to_string()),
+            cfg: Some(1.5),
+            score_temp: Some(0.9),
+            ..Request::default()
+        };
+        let (sc, _) = resolve_configs(&custom, &cfg, &gen_cfg);
+        assert_eq!(sc.steps, 16);
+        assert_eq!(sc.block_length, 64);
+        assert_eq!(sc.sampler, DiffSampler::Ddpm);
+        assert_eq!(sc.time_schedule, TimeSchedule::EdmSigma);
+        assert_eq!(sc.cfg, 1.5);
+        assert_eq!(sc.score_temp, 0.9);
+    }
+
+    #[test]
+    fn distill_spec_generation_config_selects_spec_and_disables_self_conditioning() {
+        let raw = br#"{
+            "decoding": "self_speculative",
+            "draft_width": 32,
+            "diffusion_calls_per_round": 1,
+            "self_conditioning": "off"
+        }"#;
+        let gen_cfg = SigmaGenConfig::parse(raw);
+        assert_eq!(gen_cfg.decoding.as_deref(), Some("self_speculative"));
+        assert_eq!(gen_cfg.draft_width, Some(32));
+        assert_eq!(gen_cfg.diffusion_calls_per_round, Some(1));
+        assert_eq!(gen_cfg.self_conditioning_flag(), Some(false));
+
+        let cfg = SigmaConfig {
+            block_size: 32,
+            include_ar_head: true,
+            native_family: "phased_dmd".to_string(),
+            native_nfe: 2,
+            replaid_selfcond: true,
+            ..SigmaConfig::default()
+        };
+        assert_eq!(
+            resolve_mode("auto", &cfg, &gen_cfg).unwrap(),
+            DecoderMode::Spec
+        );
+        let (sample, spec) = resolve_configs(&Request::default(), &cfg, &gen_cfg);
+        assert_eq!(sample.steps, 2);
+        assert_eq!(sample.block_length, 32);
+        assert_eq!(sample.sampler, DiffSampler::FreshX0);
+        assert_eq!(sample.time_schedule, TimeSchedule::LogSnr);
+        assert_eq!(sample.cfg, 1.0);
+        assert_eq!(sample.score_temp, 1.0);
+        assert_eq!(sample.self_conditioning, Some(false));
+        assert_eq!(spec.draft_width, 32);
+        assert_eq!(spec.diffusion_calls, 1);
+
+        // Boolean self_conditioning and empty/malformed payloads parse cleanly.
+        assert_eq!(
+            SigmaGenConfig::parse(br#"{"self_conditioning": false}"#).self_conditioning_flag(),
+            Some(false)
+        );
+        assert_eq!(
+            SigmaGenConfig::parse(b"not json"),
+            SigmaGenConfig::default()
+        );
+    }
+
+    #[test]
+    fn stop_strings_are_trimmed_before_emission_and_eos_flushes_partial_prefix() {
+        let vocab = ["Hel", "lo ", "EN", "D!", "after"];
+        let stops = vec!["END".to_string()];
+        let cancel = AtomicBool::new(false);
+        let shown = Cell::new(false);
+
+        let mut emitter = BlockEmitter::new(&[99], &stops, 16);
+        let mut emitted = String::new();
+        let cont = emitter.push_block(
+            &[0, 1, 2, 3, 4],
+            &mut |_, id| vocab[id as usize].to_string(),
+            &shown,
+            &cancel,
+            &mut |chunk| emitted.push_str(chunk),
+        );
+        emitter.finish(&shown, &mut |chunk| emitted.push_str(chunk));
+        assert!(!cont, "must stop on matched stop string");
+        assert_eq!(emitted, "Hello ");
+        assert_eq!(emitter.text, "Hello ");
+        assert!(
+            !emitted.contains("END") && !emitted.contains("after"),
+            "stop string and trailing block tokens must never be emitted: {emitted:?}"
+        );
+
+        // Partial stop prefix before EOS is flushed cleanly.
+        let mut emitter2 = BlockEmitter::new(&[99], &stops, 16);
+        let mut emitted2 = String::new();
+        let cont2 = emitter2.push_block(
+            &[0, 1, 2, 99, 4],
+            &mut |_, id| vocab[id as usize].to_string(),
+            &shown,
+            &cancel,
+            &mut |chunk| emitted2.push_str(chunk),
+        );
+        emitter2.finish(&shown, &mut |chunk| emitted2.push_str(chunk));
+        assert!(!cont2, "must stop on EOS token");
+        assert_eq!(emitted2, "Hello EN");
+        assert_eq!(emitter2.text, "Hello EN");
+    }
+
+    #[test]
+    fn turn_with_input_invokes_input_callback_before_generation() {
+        let sigma = Sigma::load(tiny(), 64).expect("load tiny sigma");
+        let vocab_entries: Vec<String> = (0..sigma.vocab())
+            .map(|i| {
+                let ch = char::from(b'a' + (i as u8 % 26));
+                let tok = if i < 26 {
+                    ch.to_string()
+                } else {
+                    format!("{ch}{ch}")
+                };
+                format!("\"{tok}\":{i}")
+            })
+            .collect();
+        let tok_json = format!(
+            "{{\"version\":\"1.0\",\"model\":{{\"type\":\"BPE\",\"vocab\":{{{}}},\"merges\":[]}}}}",
+            vocab_entries.join(",")
+        );
+        let tokenizer =
+            Arc::new(Tokenizer::from_slices(tok_json.as_bytes(), b"{}").expect("tiny tokenizer"));
+        let session = sigma.into_boxed_session();
+        let context_limit = session.max_seq_len();
+        let mut driver = SigmaDriver {
+            session,
+            tokenizer,
+            mode: DecoderMode::Diffusion,
+            sample: SampleConfig {
+                steps: 2,
+                block_length: 2,
+                sampler: DiffSampler::Ddim,
+                time_schedule: TimeSchedule::LogSnr,
+                cfg: 1.0,
+                score_temp: 1.0,
+                last_step: LastStep::Argmax,
+                gamma_bounds: GammaBounds::Checkpoint,
+                time_rho: 7.0,
+                self_conditioning: None,
+            },
+            spec: SpecConfig::default(),
+            stop_tokens: Vec::new(),
+            stop_strings: Vec::new(),
+            seed: 1,
+            turns: 0,
+            context_limit,
+            backend: "cpu",
+            kv_label: "f32",
+            show_progress: false,
+            announced: true,
+        };
+        let cancel = AtomicBool::new(false);
+        let events: std::cell::RefCell<Vec<&'static str>> = std::cell::RefCell::new(Vec::new());
+        let ran = driver
+            .turn_with_input(
+                "bc",
+                &MediaInput::default(),
+                2,
+                &cancel,
+                &mut |ids| {
+                    assert_eq!(ids, &[1, 2]);
+                    events.borrow_mut().push("input");
+                },
+                &mut |chunk| {
+                    if !chunk.is_empty() {
+                        events.borrow_mut().push("stream");
+                    }
+                },
+            )
+            .expect("turn");
+        assert_eq!(events.borrow().first().copied(), Some("input"));
+        assert_eq!(ran.prompt_len, 2);
+        assert_eq!(ran.result.stats.tokens_generated, 2);
+        assert_eq!(driver.context_tokens(), &[1, 2]);
     }
 }

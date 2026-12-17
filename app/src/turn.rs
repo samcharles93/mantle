@@ -587,10 +587,11 @@ pub(crate) fn load_for_serve(
         verify_key: serve.verify_key.clone(),
         sampling: SamplerOverrides::default(),
         seed: 0,
-        // Serve runs the dense token loop, so a diffusion-only checkpoint is
-        // refused there instead of served with the wrong head.
+        // Let Sigma checkpoints use their native mode (`spec` on distill-spec,
+        // `diffusion` on instruct) without emitting TTY progress lines.
         sigma: crate::sigma::Request {
-            mode: "ar".to_string(),
+            mode: "auto".to_string(),
+            show_progress: false,
             ..crate::sigma::Request::default()
         },
     };
@@ -612,6 +613,9 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
         &opts.backend,
         &opts.cache_type,
         opts.max_context,
+        opts.no_swa,
+        opts.profile,
+        opts.show_plan,
         verify_policy,
         opts.verify_key.as_deref(),
         &opts.tokenizer_paths,
@@ -873,6 +877,7 @@ pub(crate) fn stream_turn(
     cancel: &AtomicBool,
 ) -> Result<Outcome, String> {
     let started = Instant::now();
+    output.note_generation_start(started);
     let mut run = |stream: &mut dyn FnMut(&str)| {
         loaded.turns.turn_with_input(
             &rendered.text,
@@ -911,9 +916,7 @@ pub(crate) fn stream_turn(
         }
         let mut route = |kind: DeltaKind, text: &str| match kind {
             DeltaKind::Reasoning => {
-                if output.filters_tools() {
-                    reasoning_text.push_str(text);
-                }
+                reasoning_text.push_str(text);
                 output.reasoning(text);
             }
             DeltaKind::Content => {

@@ -32,7 +32,9 @@ use mantle_engine::multimodal::MediaInput;
 use serde::Serialize;
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
-use crate::style::{filter_framing, flush_framing, push_framing, strip_framing_tokens};
+use crate::style::{
+    StopMatcher, filter_framing, flush_framing, push_framing, strip_framing_tokens,
+};
 use crate::turn::{self, BatchDriver, Loaded, ServeLoadOpts, Stop, prompt_starts_inside_thinking};
 use crate::{SamplerOverrides, build_sampler_config, render_messages_prompt};
 
@@ -1200,59 +1202,6 @@ fn resolve_candidate_tokens(
         "invalid_candidates",
         "no candidate label group encodes to single vocabulary tokens for this model",
     ))
-}
-
-/// Rolling buffer that strips user-supplied stop sequences from streamed text.
-struct StopMatcher {
-    stops: Vec<String>,
-    max_len: usize,
-    pending: String,
-}
-
-impl StopMatcher {
-    fn new(stops: &[String]) -> Self {
-        let filtered: Vec<String> = stops.iter().filter(|s| !s.is_empty()).cloned().collect();
-        let max_len = filtered.iter().map(String::len).max().unwrap_or(0);
-        Self {
-            stops: filtered,
-            max_len,
-            pending: String::new(),
-        }
-    }
-
-    fn push<'a>(&mut self, chunk: &'a str) -> (Cow<'a, str>, bool) {
-        if self.stops.is_empty() {
-            return (Cow::Borrowed(chunk), false);
-        }
-        if !chunk.is_empty() {
-            self.pending.push_str(chunk);
-        }
-        let earliest = self
-            .stops
-            .iter()
-            .filter_map(|stop| self.pending.find(stop.as_str()))
-            .min();
-        if let Some(pos) = earliest {
-            let out = self.pending[..pos].to_string();
-            self.pending.clear();
-            return (Cow::Owned(out), true);
-        }
-        let hold = self.max_len.saturating_sub(1);
-        if self.pending.len() <= hold {
-            return (Cow::Borrowed(""), false);
-        }
-        let mut emit_len = self.pending.len() - hold;
-        while emit_len > 0 && !self.pending.is_char_boundary(emit_len) {
-            emit_len -= 1;
-        }
-        let out = self.pending[..emit_len].to_string();
-        self.pending.drain(..emit_len);
-        (Cow::Owned(out), false)
-    }
-
-    fn flush(&mut self) -> String {
-        std::mem::take(&mut self.pending)
-    }
 }
 
 /// Configuration for [`SlotPool::start`].

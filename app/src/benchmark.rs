@@ -432,6 +432,20 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
             args.max_context
         };
 
+    if mantle_engine::loader::open_container(&model)
+        .is_ok_and(|info| info.spec.name == "nemotron_labs_sigma")
+    {
+        return run_sigma_benchmark(
+            &model,
+            &args,
+            stat.len(),
+            effective_max_context,
+            conv_messages.as_deref(),
+            &conv_tools,
+            batch_steps,
+        );
+    }
+
     let cache_type = crate::kv_dtype(&args.cache_type);
     let load_opts = LoadOptions {
         build_quant_cache: true,
@@ -466,80 +480,16 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
         hf_cfg,
         arch,
     } = prepared;
-    let encode_prompt = |text: &str| -> Result<Vec<i32>, Box<dyn std::error::Error>> {
-        Ok(tokenizer
-            .encode(text)?
-            .iter()
-            .map(|&id| id as i32)
-            .collect())
-    };
-    let (tokens, seed_len) = if let Some(messages) = &conv_messages {
-        let fallback = messages
-            .last()
-            .and_then(|m| m.text())
-            .unwrap_or(&args.prompt);
-        let full_text = render_messages_prompt(
-            messages,
-            &conv_tools,
-            fallback,
-            &tokenizer,
-            &tok_cfg,
-            &hf_cfg,
-            &arch,
-            None,
-            None,
-            false,
-        )?
-        .text;
-        let full_tokens = encode_prompt(&full_text)?;
-        let probe_msgs = turn_split_probe_messages(messages);
-        let probe_text = render_messages_prompt(
-            &probe_msgs,
-            &conv_tools,
-            fallback,
-            &tokenizer,
-            &tok_cfg,
-            &hf_cfg,
-            &arch,
-            None,
-            None,
-            false,
-        )?
-        .text;
-        let probe_tokens = encode_prompt(&probe_text)?;
-        let split = split_turn_boundary(&full_tokens, &probe_tokens);
-        if full_tokens.is_empty() || (!args.cold && (split == 0 || split == full_tokens.len())) {
-            return Err("benchmark: no distinct conversation prefix and final turn; check the template or pass --cold".into());
-        }
-        let need = full_tokens
-            .len()
-            .saturating_add(usize::try_from(args.steps.max(0)).unwrap_or(usize::MAX));
-        if effective_max_context > 0 && need > effective_max_context {
-            return Err(format!(
-                "benchmark: conversation + steps needs {need} tokens, exceeding --max-context {effective_max_context} (pass `-c {}`)",
-                need.checked_next_power_of_two().unwrap_or(need)
-            )
-            .into());
-        }
-        (full_tokens, Some(split))
-    } else {
-        // Fixed prompt and sampling, and the model's default effort, so runs
-        // compare.
-        let prompt_text = render_prompt(
-            None,
-            &args.prompt,
-            &tokenizer,
-            &tok_cfg,
-            &hf_cfg,
-            &arch,
-            None,
-            &mantle_engine::multimodal::MediaInput::default(),
-            None,
-            false,
-        )?
-        .text;
-        (encode_prompt(&prompt_text)?, None)
-    };
+    let (tokens, seed_len) = render_benchmark_tokens(
+        &args,
+        effective_max_context,
+        conv_messages.as_deref(),
+        &conv_tools,
+        &tokenizer,
+        &tok_cfg,
+        &hf_cfg,
+        &arch,
+    )?;
     let sampler = Sampler::new(SamplerConfig {
         seed: SEED,
         temperature: gen_defaults.temperature.map(|v| v as f32).unwrap_or(0.8),
@@ -676,22 +626,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
                     after_warmup,
                 )?;
                 let rss_mib = resident_mib();
-                let residency = device.residency();
-                let vram = device
-                    .vram_usage()
-                    .ok()
-                    .map(|(used_bytes, total_bytes)| VramReport {
-                        used_bytes,
-                        total_bytes,
-                        weight_bytes: residency.weight_bytes,
-                        kv_bytes: residency.kv_bytes,
-                        scratch_bytes: residency.scratch_bytes,
-                        host_weight_bytes: residency.host_weight_bytes,
-                        device_expert_layers: residency.device_expert_layers,
-                        host_expert_layers: residency.host_expert_layers,
-                        device_dense_ffn_layers: residency.device_dense_ffn_layers,
-                        host_dense_ffn_layers: residency.host_dense_ffn_layers,
-                    });
+                let vram = cuda_vram_report(&device);
                 (results, None, rss_mib, vram)
             } else {
                 let mut generator = Generator::new(*device, sampler, decoder, stop);
@@ -699,23 +634,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
                 let (results, conv_meta) =
                     bench_execute(&mut generator, &tokens, seed_len, &args, after_warmup)?;
                 let rss_mib = resident_mib();
-                let dev = generator.model();
-                let residency = dev.residency();
-                let vram = dev
-                    .vram_usage()
-                    .ok()
-                    .map(|(used_bytes, total_bytes)| VramReport {
-                        used_bytes,
-                        total_bytes,
-                        weight_bytes: residency.weight_bytes,
-                        kv_bytes: residency.kv_bytes,
-                        scratch_bytes: residency.scratch_bytes,
-                        host_weight_bytes: residency.host_weight_bytes,
-                        device_expert_layers: residency.device_expert_layers,
-                        host_expert_layers: residency.host_expert_layers,
-                        device_dense_ffn_layers: residency.device_dense_ffn_layers,
-                        host_dense_ffn_layers: residency.host_dense_ffn_layers,
-                    });
+                let vram = cuda_vram_report(generator.model());
                 (results, conv_meta, rss_mib, vram)
             };
             let report = handle.map(|handle| Box::new(move || handle.report()) as ProfileReport);
@@ -729,6 +648,360 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
     if args.profile {
         println!();
         match &profile {
+            Some(report) => println!("{}", report()),
+            None => crate::style::notice("--profile has a table only on the CUDA backend"),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn cuda_vram_report(dev: &mantle_cuda::DeviceModel) -> Option<VramReport> {
+    let residency = dev.residency();
+    dev.vram_usage()
+        .ok()
+        .map(|(used_bytes, total_bytes)| VramReport {
+            used_bytes,
+            total_bytes,
+            weight_bytes: residency.weight_bytes,
+            kv_bytes: residency.kv_bytes,
+            scratch_bytes: residency.scratch_bytes,
+            host_weight_bytes: residency.host_weight_bytes,
+            device_expert_layers: residency.device_expert_layers,
+            host_expert_layers: residency.host_expert_layers,
+            device_dense_ffn_layers: residency.device_dense_ffn_layers,
+            host_dense_ffn_layers: residency.host_dense_ffn_layers,
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_benchmark_tokens(
+    args: &BenchmarkArgs,
+    effective_max_context: usize,
+    conv_messages: Option<&[mantle_app::template::Message]>,
+    conv_tools: &[mantle_app::template::Value],
+    tokenizer: &mantle_tokenizer::Tokenizer,
+    tok_cfg: &[u8],
+    hf_cfg: &[u8],
+    arch: &str,
+) -> Result<(Vec<i32>, Option<usize>), Box<dyn std::error::Error>> {
+    let encode_prompt = |text: &str| -> Result<Vec<i32>, Box<dyn std::error::Error>> {
+        Ok(tokenizer
+            .encode(text)?
+            .iter()
+            .map(|&id| id as i32)
+            .collect())
+    };
+    if let Some(messages) = conv_messages {
+        let fallback = messages
+            .last()
+            .and_then(|m| m.text())
+            .unwrap_or(&args.prompt);
+        let full_text = render_messages_prompt(
+            messages, conv_tools, fallback, tokenizer, tok_cfg, hf_cfg, arch, None, None, false,
+        )?
+        .text;
+        let full_tokens = encode_prompt(&full_text)?;
+        let probe_msgs = turn_split_probe_messages(messages);
+        let probe_text = render_messages_prompt(
+            &probe_msgs,
+            conv_tools,
+            fallback,
+            tokenizer,
+            tok_cfg,
+            hf_cfg,
+            arch,
+            None,
+            None,
+            false,
+        )?
+        .text;
+        let probe_tokens = encode_prompt(&probe_text)?;
+        let split = split_turn_boundary(&full_tokens, &probe_tokens);
+        if full_tokens.is_empty() || (!args.cold && (split == 0 || split == full_tokens.len())) {
+            return Err("benchmark: no distinct conversation prefix and final turn; check the template or pass --cold".into());
+        }
+        let need = full_tokens
+            .len()
+            .saturating_add(usize::try_from(args.steps.max(0)).unwrap_or(usize::MAX));
+        if effective_max_context > 0 && need > effective_max_context {
+            return Err(format!(
+                "benchmark: conversation + steps needs {need} tokens, exceeding --max-context {effective_max_context} (pass `-c {}`)",
+                need.checked_next_power_of_two().unwrap_or(need)
+            )
+            .into());
+        }
+        Ok((full_tokens, Some(split)))
+    } else {
+        // Fixed prompt and sampling, and the model's default effort, so runs
+        // compare.
+        let prompt_text = render_prompt(
+            None,
+            &args.prompt,
+            tokenizer,
+            tok_cfg,
+            hf_cfg,
+            arch,
+            None,
+            &mantle_engine::multimodal::MediaInput::default(),
+            None,
+            false,
+        )?
+        .text;
+        Ok((encode_prompt(&prompt_text)?, None))
+    }
+}
+
+struct SigmaBenchParams<'a> {
+    mode: crate::sigma::DecoderMode,
+    sample: &'a mantle_engine::diffusion::SampleConfig,
+    spec: &'a mantle_engine::diffusion::SpecConfig,
+    stop_tokens: &'a [i32],
+}
+
+fn bench_sigma_session<B: mantle_engine::diffusion::SigmaBackend>(
+    session: &mut mantle_engine::diffusion::SigmaSession<B>,
+    params: &SigmaBenchParams<'_>,
+    tokens: &[i32],
+    args: &BenchmarkArgs,
+    mut after_warmup: impl FnMut(),
+) -> Result<Vec<RunResult>, String> {
+    use mantle_engine::diffusion::SplitMix64Noise;
+
+    let room = session.max_seq_len().saturating_sub(tokens.len());
+    let max_new = if args.steps < 0 {
+        room
+    } else {
+        (args.steps as usize).min(room)
+    };
+    let mut results = Vec::with_capacity(args.runs);
+    for iter in 0..args.warmup + args.runs {
+        if iter == args.warmup {
+            after_warmup();
+        }
+        session.reset();
+        let mut noise = SplitMix64Noise::new(SEED as u64 + iter as u64);
+        let stats = if max_new == 0 {
+            let started = Instant::now();
+            match params.mode {
+                crate::sigma::DecoderMode::Diffusion => session
+                    .backend_mut()
+                    .encode_clean(tokens)
+                    .map_err(|e| e.to_string())?,
+                crate::sigma::DecoderMode::Spec => {
+                    session
+                        .backend_mut()
+                        .encode_clean_ar(tokens, true)
+                        .map_err(|e| e.to_string())?;
+                }
+                crate::sigma::DecoderMode::Ar => unreachable!(),
+            }
+            Stats {
+                prompt_tokens: tokens.len(),
+                prompt_duration: started.elapsed(),
+                ..Stats::default()
+            }
+        } else {
+            let mut generated = 0usize;
+            let mut on_block = |block: &[i32]| {
+                for &tok in block {
+                    if params.stop_tokens.contains(&tok) {
+                        return false;
+                    }
+                    generated += 1;
+                    if generated >= max_new {
+                        return false;
+                    }
+                }
+                true
+            };
+            match params.mode {
+                crate::sigma::DecoderMode::Diffusion => {
+                    let (_, s) = session
+                        .generate(tokens, max_new, params.sample, &mut noise, &mut on_block)
+                        .map_err(|e| e.to_string())?;
+                    Stats {
+                        prompt_tokens: tokens.len(),
+                        tokens_generated: generated,
+                        prompt_duration: s.prompt_duration,
+                        generation_duration: s.denoise + s.commit,
+                        ..Stats::default()
+                    }
+                }
+                crate::sigma::DecoderMode::Spec => {
+                    let (_, s) = session
+                        .generate_speculative(
+                            tokens,
+                            max_new,
+                            params.spec,
+                            &mut noise,
+                            &mut on_block,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    Stats {
+                        prompt_tokens: tokens.len(),
+                        tokens_generated: generated,
+                        prompt_duration: s.prompt_duration,
+                        generation_duration: s.draft + s.verify,
+                        spec_rounds: s.rounds,
+                        spec_drafted: s.rounds * params.spec.draft_width,
+                        spec_accepted: s.accepted,
+                        ..Stats::default()
+                    }
+                }
+                crate::sigma::DecoderMode::Ar => unreachable!(),
+            }
+        };
+        if iter >= args.warmup {
+            results.push(RunResult::from_stats(&stats));
+        }
+    }
+    Ok(results)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_sigma_benchmark(
+    model: &std::path::Path,
+    args: &BenchmarkArgs,
+    model_size: u64,
+    effective_max_context: usize,
+    conv_messages: Option<&[mantle_app::template::Message]>,
+    conv_tools: &[mantle_app::template::Value],
+    batch_steps: Option<usize>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::paths::Usage;
+    use crate::sigma::{DecoderMode, LoadedSigmaBackend, Request, load_prepared};
+    use mantle_engine::diffusion::SigmaSession;
+
+    if batch_steps.is_some() {
+        return Err(
+            Usage("benchmark: --batch > 1 is not supported for Sigma checkpoints".into()).into(),
+        );
+    }
+    if args.mtp || args.mtp_steps.is_some() {
+        return Err(Usage("benchmark: --mtp is not supported for Sigma checkpoints".into()).into());
+    }
+    if conv_messages.is_some() && !args.cold {
+        return Err(Usage("benchmark: Sigma conversation benchmarks require --cold".into()).into());
+    }
+
+    let request = Request {
+        mode: "auto".to_string(),
+        show_progress: false,
+        ..Request::default()
+    };
+    let tokenizer_paths = TokenizerPaths::default();
+    let load_start = Instant::now();
+    let prepared = load_prepared(
+        model,
+        &request,
+        &args.backend,
+        &args.cache_type,
+        (effective_max_context > 0).then_some(effective_max_context),
+        false,
+        args.profile,
+        false,
+        crate::verify::VerifyPolicy::Auto,
+        None,
+        &tokenizer_paths,
+    )?
+    .expect("nemotron_labs_sigma in auto mode uses Sigma loader");
+    let load_time = load_start.elapsed();
+
+    let (tokens, seed_len) = render_benchmark_tokens(
+        args,
+        effective_max_context,
+        conv_messages,
+        conv_tools,
+        &prepared.tokenizer,
+        &prepared.tok_cfg,
+        &prepared.hf_cfg,
+        "nemotron_labs_sigma",
+    )?;
+    let size = crate::human::bytes(model_size);
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let backend_name = prepared.backend.backend_name();
+    println!("=== Mantle Benchmark ===");
+    println!("Model:    {} ({size})", model.display());
+    println!("Backend:  {backend_name} (kv {})", prepared.kv_label);
+    match prepared.mode {
+        DecoderMode::Diffusion => println!(
+            "Sigma:    diffusion ({} steps, block {}, {}, {}, cfg {}, temp {})",
+            prepared.sample.steps,
+            prepared.sample.block_length,
+            prepared.sample.sampler.name(),
+            prepared.sample.time_schedule.name(),
+            prepared.sample.cfg,
+            prepared.sample.score_temp,
+        ),
+        DecoderMode::Spec => println!(
+            "Sigma:    self-speculative (draft width {}, {} call(s)/round)",
+            prepared.spec.draft_width, prepared.spec.diffusion_calls,
+        ),
+        DecoderMode::Ar => {}
+    }
+    println!("Batch:    {}", args.batch);
+    println!("CPUs:     {cpus}");
+    println!(
+        "Load:     {}",
+        crate::human::duration(load_time.as_secs_f64())
+    );
+    println!("Steps:    {} tokens", args.steps);
+    println!("Warmup:   {} runs", args.warmup);
+    println!("Runs:     {}", args.runs);
+    if let Some(split) = seed_len {
+        let label = args
+            .preset
+            .as_deref()
+            .or_else(|| args.conversation.as_ref().and_then(|p| p.to_str()))
+            .unwrap_or("custom");
+        println!("Mode:     conversation (cold) [{label}]");
+        println!(
+            "Context:  {} total ({split} history + {} turn)",
+            tokens.len(),
+            tokens.len().saturating_sub(split)
+        );
+    }
+    println!();
+
+    let params = SigmaBenchParams {
+        mode: prepared.mode,
+        sample: &prepared.sample,
+        spec: &prepared.spec,
+        stop_tokens: &prepared.stop_tokens,
+    };
+
+    #[allow(clippy::infallible_destructuring_match)]
+    let (results, rss_mib, vram): (_, _, Option<VramReport>) = match prepared.backend {
+        LoadedSigmaBackend::Cpu(sigma) => {
+            let mut session = SigmaSession::new(*sigma);
+            let results = bench_sigma_session(&mut session, &params, &tokens, args, || {})?;
+            (results, resident_mib(), None)
+        }
+        #[cfg(feature = "cuda")]
+        LoadedSigmaBackend::Cuda(dev) => {
+            let handle = dev.model().profile_handle();
+            let mut session = SigmaSession::new(*dev);
+            let results = bench_sigma_session(&mut session, &params, &tokens, args, || {
+                if let Some(handle) = &handle {
+                    handle.reset();
+                }
+            })?;
+            let rss_mib = resident_mib();
+            let vram = cuda_vram_report(session.backend().model());
+            (results, rss_mib, vram)
+        }
+    };
+    let conv_meta = seed_len.map(|split| ConversationMeta {
+        seed_len: split,
+        full_len: tokens.len(),
+        seed_duration: None,
+        cold: true,
+    });
+    print_report(&results, conv_meta.as_ref(), rss_mib, vram.as_ref());
+    if args.profile {
+        println!();
+        match &prepared.profile {
             Some(report) => println!("{}", report()),
             None => crate::style::notice("--profile has a table only on the CUDA backend"),
         }

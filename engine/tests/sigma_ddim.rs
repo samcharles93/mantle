@@ -195,6 +195,7 @@ fn ddim_with_cfg_reproduces_the_reference_run() {
         last_step: LastStep::Argmax,
         gamma_bounds: GammaBounds::Checkpoint,
         time_rho: 7.0,
+        self_conditioning: None,
     };
     let mut blocks: Vec<Vec<i32>> = Vec::new();
     let (tokens, stats) = sigma

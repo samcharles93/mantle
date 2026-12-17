@@ -12,7 +12,11 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use mantle_engine::diffusion::{GAMMA_EMBED, SigmaConfig, gamma_embed};
+use mantle_engine::diffusion::{
+    Denoise, DenoiseNeed, GAMMA_EMBED, SigmaBackend, SigmaConfig, SigmaSession, gamma_embed,
+    normalise_embedding_table, vp_params,
+};
+use mantle_engine::forward::ForwardError;
 use mantle_engine::loader::{LoadError, LoadOptions, weight_from_mat};
 use mantle_engine::model::{Mat, ModelFile};
 use mantle_engine::runtime::Weight;
@@ -137,27 +141,23 @@ pub struct DeviceSigma {
     pub capture: bool,
 }
 
-fn sigmoid_f64(x: f64) -> f64 {
-    1.0 / (1.0 + (-x).exp())
-}
-
-fn normalise_rows_l2(raw: &[f32], vocab: usize, embed_dim: usize) -> Result<Vec<f32>, DeviceError> {
-    let expected = vocab
-        .checked_mul(embed_dim)
-        .ok_or_else(|| shape("replaid_embedding_matrix.matrix", "shape overflows usize"))?;
-    if raw.len() != expected {
-        return Err(shape(
-            "replaid_embedding_matrix.matrix",
-            format!("{} values, expected {expected}", raw.len()),
-        ));
+fn device_to_forward_error(err: DeviceError) -> ForwardError {
+    match err {
+        DeviceError::ContextExceeded { pos, max } => ForwardError::ContextExceeded { pos, max },
+        DeviceError::TokenOutOfRange { token, vocab } => ForwardError::TokenOutOfRange {
+            token: token as i32,
+            vocab,
+        },
+        DeviceError::Shape { tensor, message } => ForwardError::Shape { tensor, message },
+        DeviceError::Unsupported(message) => ForwardError::Unsupported {
+            tensor: "nemotron_labs_sigma".to_string(),
+            message,
+        },
+        other => ForwardError::Unsupported {
+            tensor: "nemotron_labs_sigma".to_string(),
+            message: other.to_string(),
+        },
     }
-    let mut normalised = Vec::with_capacity(expected);
-    for row in raw.chunks_exact(embed_dim) {
-        let sq_sum: f64 = row.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-        let inv = 1.0f32 / (sq_sum.sqrt() as f32 + 1e-8);
-        normalised.extend(row.iter().map(|&v| v * inv));
-    }
-    Ok(normalised)
 }
 
 fn validate_mat_shape(
@@ -295,7 +295,7 @@ impl DeviceSigma {
             ));
         }
         let vocab = raw_e.len() / embed_dim;
-        let norm_e = normalise_rows_l2(&raw_e, vocab, embed_dim)?;
+        let norm_e = normalise_embedding_table(&raw_e, vocab, embed_dim)?;
 
         let bounds = model_file
             .read_f32("gamma_bounds.endpoint_values")
@@ -840,10 +840,7 @@ impl DeviceSigma {
         let total_rows = if run_guided { rows * 2 } else { rows };
 
         // VP identities in f64.
-        let alpha_sq = sigmoid_f64(-gamma);
-        let sigma_sq = sigmoid_f64(gamma);
-        let alpha = alpha_sq.sqrt();
-        let z_var = alpha_sq / ed as f64 + sigma_sq;
+        let (_alpha_sq, sigma_sq, alpha, z_var) = vp_params(gamma, ed);
         let inv = 1.0 / z_var.sqrt();
         let x_in_host: Vec<f32> = z.iter().map(|&v| (v * inv) as f32).collect();
 
@@ -1010,5 +1007,91 @@ impl DeviceSigma {
         self.put_batch(cap, batch);
         self.sigma_scratch = Some(ss);
         res
+    }
+
+    /// Wrap this device backend in a type-erased [`SigmaSession`].
+    pub fn into_session(self) -> SigmaSession {
+        SigmaSession::boxed(self)
+    }
+}
+
+impl SigmaBackend for DeviceSigma {
+    fn config(&self) -> &SigmaConfig {
+        DeviceSigma::config(self)
+    }
+
+    fn gamma_bounds(&self) -> [f64; 2] {
+        DeviceSigma::gamma_bounds(self)
+    }
+
+    fn vocab(&self) -> usize {
+        DeviceSigma::vocab(self)
+    }
+
+    fn max_batch(&self) -> usize {
+        DeviceSigma::max_batch(self)
+    }
+
+    fn max_seq_len(&self) -> usize {
+        DeviceSigma::max_seq_len(self)
+    }
+
+    fn has_ar_head(&self) -> bool {
+        DeviceSigma::has_ar_head(self)
+    }
+
+    fn has_selfcond(&self) -> bool {
+        DeviceSigma::has_selfcond(self)
+    }
+
+    fn pos(&self) -> usize {
+        DeviceSigma::pos(self)
+    }
+
+    fn reset(&mut self) {
+        let _ = DeviceSigma::reset(self);
+    }
+
+    fn rewind_to(&mut self, pos: usize) -> Result<(), ForwardError> {
+        DeviceSigma::rewind_to(self, pos).map_err(device_to_forward_error)
+    }
+
+    fn encode_clean(&mut self, tokens: &[i32]) -> Result<(), ForwardError> {
+        DeviceSigma::encode_clean(self, tokens).map_err(device_to_forward_error)
+    }
+
+    fn encode_clean_ar(
+        &mut self,
+        tokens: &[i32],
+        last_only: bool,
+    ) -> Result<Vec<i32>, ForwardError> {
+        DeviceSigma::encode_clean_ar(self, tokens, last_only).map_err(device_to_forward_error)
+    }
+
+    fn denoise_step(
+        &mut self,
+        z: &[f64],
+        rows: usize,
+        gamma: f64,
+        x_sc: Option<&[f64]>,
+        guidance: f64,
+        need: DenoiseNeed,
+    ) -> Result<Denoise, ForwardError> {
+        let device_need = match need {
+            DenoiseNeed::Mean => DeviceDenoiseNeed::Mean,
+            DenoiseNeed::Argmax => DeviceDenoiseNeed::Argmax,
+            DenoiseNeed::Logits => DeviceDenoiseNeed::Logits,
+        };
+        let out = DeviceSigma::denoise_step(self, z, rows, gamma, x_sc, guidance, device_need)
+            .map_err(device_to_forward_error)?;
+        Ok(Denoise {
+            logits: out.logits,
+            argmax: out.argmax,
+            x_cond: out.x_cond,
+            x_guided: out.x_guided,
+            nfe: out.nfe,
+            h: out.h,
+            hidden: out.hidden,
+        })
     }
 }

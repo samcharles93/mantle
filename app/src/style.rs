@@ -63,6 +63,10 @@ pub struct Output<'a> {
     reasoning_framing_pending: String,
     /// When the thinking block opened.
     thinking: Option<Instant>,
+    /// Optional start instant recorded when turn generation began, so the first
+    /// thinking block measures real generation time even when reasoning tokens
+    /// arrive in a synchronous burst (such as block diffusion).
+    thinking_origin: Option<Instant>,
     /// Tokens in the open thinking block, for its status line.
     thinking_tokens: usize,
     /// Thinking tokens across the turn. Closing a block leaves this alone,
@@ -84,6 +88,7 @@ impl<'a> Output<'a> {
             content_framing_pending: String::new(),
             reasoning_framing_pending: String::new(),
             thinking: None,
+            thinking_origin: None,
             thinking_tokens: 0,
             thought_total: 0,
             answered: false,
@@ -97,8 +102,11 @@ impl<'a> Output<'a> {
         self
     }
 
-    pub fn filters_tools(&self) -> bool {
-        self.tool_filter.is_some()
+    /// Records when turn generation started so the first thinking block
+    /// measures elapsed generation time rather than just callback flush time
+    /// when reasoning tokens arrive in a batch (e.g. block diffusion).
+    pub fn note_generation_start(&mut self, at: Instant) {
+        self.thinking_origin = Some(at);
     }
 
     /// True if any answer text was written to stdout during this turn.
@@ -185,6 +193,7 @@ impl<'a> Output<'a> {
             return false;
         }
         self.answered = true;
+        self.thinking_origin = None;
         print!("{text}");
         let _ = std::io::stdout().flush();
         true
@@ -196,7 +205,8 @@ impl<'a> Output<'a> {
         if self.hide_thinking {
             return;
         }
-        self.thinking.get_or_insert_with(Instant::now);
+        self.thinking
+            .get_or_insert_with(|| self.thinking_origin.take().unwrap_or_else(Instant::now));
         self.thinking_tokens += 1;
         let text = filter_framing(self.framing, &mut self.reasoning_framing_pending, text);
         self.write_reasoning(&text);
@@ -214,18 +224,25 @@ impl<'a> Output<'a> {
         let _ = err.flush();
     }
 
-    /// Closes the thinking block with a status line.
-    pub fn end_thinking(&mut self) {
-        let Some(started) = self.thinking.take() else {
-            return;
-        };
+    fn take_thought_block(&mut self) -> Option<(String, Option<String>)> {
+        let started = self.thinking.take()?;
+        self.thinking_origin = None;
         let tokens = std::mem::take(&mut self.thinking_tokens);
         let tail = flush_framing(self.framing, &mut self.reasoning_framing_pending);
         if self.hide_thinking {
-            return;
+            return None;
         }
+        let block = thought_block(tokens, started.elapsed().as_secs_f64());
+        Some((tail, block))
+    }
+
+    /// Closes the thinking block with a status line.
+    pub fn end_thinking(&mut self) {
+        let Some((tail, block)) = self.take_thought_block() else {
+            return;
+        };
         self.write_reasoning(&tail);
-        if let Some(block) = thought_block(tokens, started.elapsed().as_secs_f64()) {
+        if let Some(block) = block {
             let _ = write!(std::io::stderr(), "{block}");
             let _ = std::io::stderr().flush();
         }
@@ -344,6 +361,60 @@ fn trailing_framing_prefix_len(s: &str, framing: &[String]) -> usize {
     best
 }
 
+/// Rolling holdback buffer that trims user-supplied stop strings before
+/// emitting text downstream, so matched stop suffixes are never streamed.
+pub(crate) struct StopMatcher {
+    stops: Vec<String>,
+    max_len: usize,
+    pending: String,
+}
+
+impl StopMatcher {
+    pub(crate) fn new(stops: &[String]) -> Self {
+        let filtered: Vec<String> = stops.iter().filter(|s| !s.is_empty()).cloned().collect();
+        let max_len = filtered.iter().map(String::len).max().unwrap_or(0);
+        Self {
+            stops: filtered,
+            max_len,
+            pending: String::new(),
+        }
+    }
+
+    pub(crate) fn push<'a>(&mut self, chunk: &'a str) -> (Cow<'a, str>, bool) {
+        if self.stops.is_empty() {
+            return (Cow::Borrowed(chunk), false);
+        }
+        if !chunk.is_empty() {
+            self.pending.push_str(chunk);
+        }
+        let earliest = self
+            .stops
+            .iter()
+            .filter_map(|stop| self.pending.find(stop.as_str()))
+            .min();
+        if let Some(pos) = earliest {
+            let out = self.pending[..pos].to_string();
+            self.pending.clear();
+            return (Cow::Owned(out), true);
+        }
+        let hold = self.max_len.saturating_sub(1);
+        if self.pending.len() <= hold {
+            return (Cow::Borrowed(""), false);
+        }
+        let mut emit_len = self.pending.len() - hold;
+        while emit_len > 0 && !self.pending.is_char_boundary(emit_len) {
+            emit_len -= 1;
+        }
+        let out = self.pending[..emit_len].to_string();
+        self.pending.drain(..emit_len);
+        (Cow::Owned(out), false)
+    }
+
+    pub(crate) fn flush(&mut self) -> String {
+        std::mem::take(&mut self.pending)
+    }
+}
+
 /// Returns the status line that closes a thinking block, or `None` if the
 /// model did not think.
 fn thought_block(tokens: usize, secs: f64) -> Option<String> {
@@ -379,6 +450,34 @@ fn emit(styled: &str, plain: &str) {
 /// Prints a dim note to stderr, unless `--quiet`.
 pub fn notice(text: &str) {
     emit(&format!("{DIM}{text}{RESET}"), text);
+}
+
+fn stderr_interactive() -> bool {
+    std::io::stderr().is_terminal() && !term_dumb()
+}
+
+/// Writes an erasable single-line status update on an interactive stderr TTY
+/// (`\r\x1b[2K...`), doing nothing under `--quiet` or when stderr is not a TTY.
+pub fn progress_line(text: &str) {
+    if quiet() || !stderr_interactive() {
+        return;
+    }
+    let mut err = std::io::stderr();
+    let _ = match stderr_styled() {
+        true => write!(err, "\r\x1b[2K{DIM}{text}{RESET}"),
+        false => write!(err, "\r\x1b[2K{text}"),
+    };
+    let _ = err.flush();
+}
+
+/// Clears an in-place TTY status line previously written by [`progress_line`].
+pub fn clear_progress_line() {
+    if quiet() || !stderr_interactive() {
+        return;
+    }
+    let mut err = std::io::stderr();
+    let _ = write!(err, "\r\x1b[2K");
+    let _ = err.flush();
 }
 
 /// Prints a pre-styled notice on a colour terminal, or `plain` otherwise,
@@ -892,6 +991,57 @@ mod tests {
         assert_eq!(
             String::from_utf8(no_writer).unwrap(),
             "tool: ls src — run? [y/N] "
+        );
+    }
+
+    #[test]
+    fn thinking_timer_uses_generation_start_across_delayed_block_flush() {
+        let mut output = Output::detect();
+        output.hide_thinking = false;
+        let started = Instant::now() - std::time::Duration::from_millis(3250);
+        output.note_generation_start(started);
+        // Simulate a block callback flushing 24 reasoning tokens synchronously.
+        for _ in 0..24 {
+            output.reasoning("tok ");
+        }
+        let (_, block) = output.take_thought_block().expect("thought block");
+        let block = block.expect("formatted thought line");
+        assert!(
+            block.contains("24 tok"),
+            "expected 24 tok in thought line: {block:?}"
+        );
+        assert!(
+            !block.contains("µs") && !block.contains("ms"),
+            "delayed block flush must report elapsed seconds, not callback flush time: {block:?}"
+        );
+        assert!(
+            block.contains("3.2") || block.contains("3.3"),
+            "expected ~3.25s duration in thought line: {block:?}"
+        );
+
+        // A second thinking block in the same turn starts fresh at Instant::now().
+        output.reasoning("later");
+        let (_, second) = output.take_thought_block().expect("second thought block");
+        let second = second.expect("second formatted line");
+        assert!(
+            !second.contains("3.2") && !second.contains("3.3"),
+            "second block must not reuse initial turn start: {second:?}"
+        );
+    }
+
+    #[test]
+    fn thinking_origin_is_cleared_after_answer_content() {
+        let mut output = Output::detect();
+        output.hide_thinking = false;
+        let started = Instant::now() - std::time::Duration::from_secs(3);
+        output.note_generation_start(started);
+        output.content("answer first");
+        output.reasoning("late thought");
+        let (_, block) = output.take_thought_block().expect("late thought block");
+        let block = block.expect("formatted line");
+        assert!(
+            !block.contains("3.0"),
+            "thinking after answer content must measure from when it opened: {block:?}"
         );
     }
 }

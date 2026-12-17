@@ -109,13 +109,26 @@ fn run_turn_with_hooks(
             cancel,
         )?;
         let answer = output.unframed(outcome.raw_answer);
+        let clean_reasoning = output.unframed(outcome.reasoning);
         outcome.summary.total_secs = turn_started.elapsed().as_secs_f64();
         if output.has_answered() || outcome.stopped != Stop::Cancelled {
             println!();
         }
         output.summary(&outcome.summary, &loaded.name, seed);
-        if outcome.stopped != Stop::Cancelled || !answer.trim().is_empty() {
-            messages.push(assistant_message(answer));
+        if outcome.stopped != Stop::Cancelled
+            || !answer.trim().is_empty()
+            || !clean_reasoning.trim().is_empty()
+        {
+            if answer.trim().is_empty() && !clean_reasoning.trim().is_empty() {
+                messages.push(Message {
+                    role: "assistant".to_string(),
+                    content: Some(Value::String(String::new())),
+                    reasoning_content: Some(clean_reasoning),
+                    ..Default::default()
+                });
+            } else {
+                messages.push(assistant_message(answer));
+            }
         }
         return Ok(AgentOutcome {
             summary: outcome.summary,
@@ -1395,6 +1408,39 @@ pub(crate) mod tests {
         );
         assert_eq!(messages[1].tool_calls.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unclosed_think_turn_preserves_reasoning_in_chat_history() {
+        let (mut loaded, _) = mock_loaded(vec!["<think>Working through the steps without closing"]);
+        let cli = crate::turn::tests::run_args(&["-q"]);
+        let agent = AgentConfig {
+            tools: ToolSet::none(),
+            workdir: PathBuf::from("."),
+            max_turns: 0,
+            confirm: false,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut messages = vec![crate::user_message("Explain", &MediaInput::default())];
+        run_turn_with_hooks(
+            &mut loaded,
+            &mut messages,
+            &MediaInput::default(),
+            &cli,
+            1,
+            &agent,
+            Stats::Off,
+            &cancel,
+            |_| ConfirmOutcome::Yes,
+        )
+        .expect("chat turn");
+
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(
+            messages[1].reasoning_content.as_deref(),
+            Some("Working through the steps without closing")
+        );
     }
 
     #[test]
