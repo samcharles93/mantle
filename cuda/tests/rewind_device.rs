@@ -12,9 +12,13 @@
 
 use std::path::{Path, PathBuf};
 
-use mantle_cuda::{Cuda, DeviceKvType, DeviceModel, DeviceOptions};
+use mantle_cuda::{
+    Cuda, DType, DeviceKvType, DeviceModel, DeviceOptions, excise_kv_f16, excise_kv_q8,
+    store_kv_f16_rows, store_kv_q8_rows,
+};
 use mantle_decoding::sampler::{Sampler, SamplerConfig};
 use mantle_engine::generate::{Decoder, Generator, Model};
+use mantle_engine::kv::{AttnCache, KvDtype, RopeShift};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -204,40 +208,41 @@ fn device_excise_kv_compacts_attention_and_refuses_stateful_models() {
     let tail = tokens(40, 6);
     let suffix = tokens(55, 3);
 
-    for kv_type in [DeviceKvType::F16, DeviceKvType::Q8] {
-        let options = DeviceOptions {
-            max_context: 64,
-            host_routed_experts: true,
-            kv_type,
-            ..DeviceOptions::default()
-        };
-        let model = DeviceModel::load(
-            Cuda::new().expect("CUDA"),
-            fixture("minicpm5_moe"),
-            &options,
-        )
-        .expect("device load");
-        let sampler = Sampler::new(SamplerConfig {
-            temperature: 0.0,
-            ..Default::default()
-        });
-        let mut generator = Generator::new(model, sampler, StubDecoder, vec![]);
-        let full = [prefix.as_slice(), &dropped, &tail].concat();
-        let _ = generator.run(&full, 0, None).expect("full prefill");
+    // `minicpm5_moe/tiny` has head_dim < 32, so it exercises F16 device KV
+    // excision end-to-end; Q8 KV excision (requiring head_dim % 32 == 0) is
+    // numerically verified in `cuda_excise_kv_f16_and_q8_match_cpu_across_multi_chunk_shift`.
+    let options = DeviceOptions {
+        max_context: 64,
+        host_routed_experts: true,
+        kv_type: DeviceKvType::F16,
+        ..DeviceOptions::default()
+    };
+    let model = DeviceModel::load(
+        Cuda::new().expect("CUDA"),
+        fixture("minicpm5_moe"),
+        &options,
+    )
+    .expect("device load");
+    let sampler = Sampler::new(SamplerConfig {
+        temperature: 0.0,
+        ..Default::default()
+    });
+    let mut generator = Generator::new(model, sampler, StubDecoder, vec![]);
+    let full = [prefix.as_slice(), &dropped, &tail].concat();
+    let _ = generator.run(&full, 0, None).expect("full prefill");
 
-        assert!(!generator.excise_range(0, 4), "sink tokens protected");
-        assert!(
-            generator.excise_range(prefix.len(), prefix.len() + dropped.len()),
-            "minicpm5_moe {kv_type:?} KV excision should succeed"
-        );
-        let next = [prefix.as_slice(), &tail, &suffix].concat();
-        let (_, stats) = generator.run(&next, 1, None).expect("post-excise run");
-        assert_eq!(
-            stats.prompt_tokens,
-            suffix.len(),
-            "post-excise run must prefill only the new suffix"
-        );
-    }
+    assert!(!generator.excise_range(0, 4), "sink tokens protected");
+    assert!(
+        generator.excise_range(prefix.len(), prefix.len() + dropped.len()),
+        "minicpm5_moe F16 KV excision should succeed"
+    );
+    let next = [prefix.as_slice(), &tail, &suffix].concat();
+    let (_, stats) = generator.run(&next, 1, None).expect("post-excise run");
+    assert_eq!(
+        stats.prompt_tokens,
+        suffix.len(),
+        "post-excise run must prefill only the new suffix"
+    );
 
     for name in ["lfm2_moe", "qwen4_moe", "inkling"] {
         let mut model = load(name);
@@ -247,4 +252,248 @@ fn device_excise_kv_compacts_attention_and_refuses_stateful_models() {
             "{name} must refuse device KV excision"
         );
     }
+}
+
+#[test]
+fn cuda_excise_kv_f16_and_q8_match_cpu_across_multi_chunk_shift() {
+    let Ok(cuda) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+
+    let kv_heads = 2usize;
+    let head_dim = 64usize;
+    let kv_stride = kv_heads * head_dim;
+    let half = 24usize; // partial RoPE (48 rotated, 16 pass-through)
+    let cur_len = 24usize;
+    let cut_start = 5usize;
+    let cut_end = 8usize; // delta = 3 < tail_len = 16 -> exercises 6 disjoint chunks
+    let new_len = cur_len - (cut_end - cut_start);
+    let inv_freq: Vec<f64> = (0..half)
+        .map(|i| 10_000.0f64.powf(-(2.0 * i as f64) / (2.0 * half as f64)))
+        .collect();
+
+    // Deterministic synthetic K and V rows across cur_len positions.
+    let mut k_host = vec![0.0f32; cur_len * kv_stride];
+    let mut v_host = vec![0.0f32; cur_len * kv_stride];
+    for p in 0..cur_len {
+        for c in 0..kv_stride {
+            let idx = p * kv_stride + c;
+            let x = (idx as f32) * 0.137 + 0.5;
+            k_host[idx] = x.sin() * 1.7 + (x * 0.31).cos() * 0.6;
+            v_host[idx] = (x * 0.73).cos() * 1.4 - (x * 0.19).sin() * 0.5;
+        }
+    }
+
+    let k_src = cuda.alloc_from(&k_host).expect("k_src");
+    let v_src = cuda.alloc_from(&v_host).expect("v_src");
+    let inv_dev = cuda.alloc_from_f64(&inv_freq).expect("inv_freq");
+    let shift = RopeShift {
+        kv_heads,
+        head_dim,
+        inv_freq: &inv_freq,
+        delta: -((cut_end - cut_start) as isize),
+    };
+
+    // --- F16 cache parity ---
+    let mut k_f16 = cuda
+        .alloc_typed(DType::F16, cur_len * kv_stride)
+        .expect("k_f16");
+    let mut v_f16 = cuda
+        .alloc_typed(DType::F16, cur_len * kv_stride)
+        .expect("v_f16");
+    store_kv_f16_rows(
+        &cuda, &mut k_f16, &mut v_f16, &k_src, &v_src, 0, 0, cur_len, kv_stride, cur_len,
+    )
+    .expect("store_kv_f16_rows");
+    excise_kv_f16(
+        &cuda,
+        &mut k_f16,
+        &mut v_f16,
+        Some(&inv_dev),
+        cut_start,
+        cut_end,
+        cur_len,
+        kv_heads,
+        head_dim,
+        half,
+    )
+    .expect("excise_kv_f16");
+    let gpu_k_f16_bytes = k_f16.snapshot_bytes_async(&cuda).expect("dl k_f16");
+    let gpu_v_f16_bytes = v_f16.snapshot_bytes_async(&cuda).expect("dl v_f16");
+    cuda.synchronize().expect("sync f16");
+    let gpu_k_f16: Vec<u16> = gpu_k_f16_bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let gpu_v_f16: Vec<u16> = gpu_v_f16_bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+
+    let mut cpu_f16 = AttnCache::new(KvDtype::F16, kv_stride, cur_len);
+    cpu_f16.ensure_pos(cur_len - 1);
+    for p in 0..cur_len {
+        let off = p * kv_stride;
+        cpu_f16.store(
+            p,
+            &k_host[off..off + kv_stride],
+            &v_host[off..off + kv_stride],
+        );
+    }
+    cpu_f16
+        .excise(cut_start, cut_end, cur_len, Some(shift))
+        .expect("cpu f16 excise");
+    let cpu_k_f16 = cpu_f16.k_f16().expect("cpu k_f16");
+    let cpu_v_f16 = cpu_f16.v_f16().expect("cpu v_f16");
+
+    let mut max_k_f16_diff = 0.0f32;
+    let mut max_v_f16_diff = 0.0f32;
+    let mut max_unshifted_diff = 0.0f32;
+    for p in 0..new_len {
+        let orig_p = if p < cut_start {
+            p
+        } else {
+            p + (cut_end - cut_start)
+        };
+        for c in 0..kv_stride {
+            let idx = p * kv_stride + c;
+            let gk = mcf::fp16_to_f32(gpu_k_f16[idx]);
+            let gv = mcf::fp16_to_f32(gpu_v_f16[idx]);
+            let ck = mcf::fp16_to_f32(cpu_k_f16[idx]);
+            let cv = mcf::fp16_to_f32(cpu_v_f16[idx]);
+            max_k_f16_diff = max_k_f16_diff.max((gk - ck).abs());
+            max_v_f16_diff = max_v_f16_diff.max((gv - cv).abs());
+            if p >= cut_start {
+                max_unshifted_diff =
+                    max_unshifted_diff.max((gk - k_host[orig_p * kv_stride + c]).abs());
+            }
+        }
+    }
+    eprintln!(
+        "cuda excise F16: max_k={max_k_f16_diff:.2e}, max_v={max_v_f16_diff:.2e}, unshifted={max_unshifted_diff:.2e}"
+    );
+    assert!(
+        max_k_f16_diff < 5e-3,
+        "F16 K mismatch vs CPU: {max_k_f16_diff:.2e}"
+    );
+    assert!(
+        max_v_f16_diff < 2e-3,
+        "F16 V mismatch vs CPU: {max_v_f16_diff:.2e}"
+    );
+    assert!(
+        max_unshifted_diff > 0.5,
+        "F16 RoPE shift did not discriminate ({max_unshifted_diff:.2e})"
+    );
+
+    // --- Q8 cache parity ---
+    let blocks_per_row = kv_stride / 32;
+    let mut k_q8 = cuda
+        .alloc_typed(DType::I8, cur_len * kv_stride)
+        .expect("k_q8");
+    let mut k_scales = cuda
+        .alloc_typed(DType::F32, cur_len * blocks_per_row)
+        .expect("k_scales");
+    let mut v_q8 = cuda
+        .alloc_typed(DType::I8, cur_len * kv_stride)
+        .expect("v_q8");
+    let mut v_scales = cuda
+        .alloc_typed(DType::F32, cur_len * blocks_per_row)
+        .expect("v_scales");
+    store_kv_q8_rows(
+        &cuda,
+        &mut k_q8,
+        &mut k_scales,
+        &mut v_q8,
+        &mut v_scales,
+        &k_src,
+        &v_src,
+        0,
+        0,
+        cur_len,
+        kv_stride,
+        blocks_per_row,
+        cur_len,
+    )
+    .expect("store_kv_q8_rows");
+    excise_kv_q8(
+        &cuda,
+        &mut k_q8,
+        &mut k_scales,
+        &mut v_q8,
+        &mut v_scales,
+        Some(&inv_dev),
+        cut_start,
+        cut_end,
+        cur_len,
+        kv_heads,
+        head_dim,
+        half,
+        blocks_per_row,
+    )
+    .expect("excise_kv_q8");
+    let gpu_k_q8_bytes = k_q8.snapshot_bytes_async(&cuda).expect("dl k_q8");
+    let gpu_v_q8_bytes = v_q8.snapshot_bytes_async(&cuda).expect("dl v_q8");
+    cuda.synchronize().expect("sync q8");
+    let mut gpu_k_sc = vec![0.0f32; cur_len * blocks_per_row];
+    let mut gpu_v_sc = vec![0.0f32; cur_len * blocks_per_row];
+    k_scales.download(&cuda, &mut gpu_k_sc).expect("dl k_sc");
+    v_scales.download(&cuda, &mut gpu_v_sc).expect("dl v_sc");
+
+    let mut cpu_q8 = AttnCache::new(KvDtype::Q8, kv_stride, cur_len);
+    cpu_q8.ensure_pos(cur_len - 1);
+    for p in 0..cur_len {
+        let off = p * kv_stride;
+        cpu_q8.store(
+            p,
+            &k_host[off..off + kv_stride],
+            &v_host[off..off + kv_stride],
+        );
+    }
+    cpu_q8
+        .excise(cut_start, cut_end, cur_len, Some(shift))
+        .expect("cpu q8 excise");
+    let (cpu_k_q8, cpu_k_sc) = cpu_q8.k_q8().expect("cpu k_q8");
+    let (cpu_v_q8, cpu_v_sc) = cpu_q8.v_q8().expect("cpu v_q8");
+
+    let mut max_k_q8_diff = 0.0f32;
+    let mut max_v_q8_diff = 0.0f32;
+    let mut max_q8_unshifted = 0.0f32;
+    for p in 0..new_len {
+        let orig_p = if p < cut_start {
+            p
+        } else {
+            p + (cut_end - cut_start)
+        };
+        for c in 0..kv_stride {
+            let idx = p * kv_stride + c;
+            let blk = p * blocks_per_row + c / 32;
+            let gk = (gpu_k_q8_bytes[idx] as i8 as f32) * gpu_k_sc[blk];
+            let gv = (gpu_v_q8_bytes[idx] as i8 as f32) * gpu_v_sc[blk];
+            let ck = (cpu_k_q8[idx] as f32) * cpu_k_sc[blk];
+            let cv = (cpu_v_q8[idx] as f32) * cpu_v_sc[blk];
+            max_k_q8_diff = max_k_q8_diff.max((gk - ck).abs());
+            max_v_q8_diff = max_v_q8_diff.max((gv - cv).abs());
+            if p >= cut_start {
+                max_q8_unshifted =
+                    max_q8_unshifted.max((gk - k_host[orig_p * kv_stride + c]).abs());
+            }
+        }
+    }
+    eprintln!(
+        "cuda excise Q8:  max_k={max_k_q8_diff:.2e}, max_v={max_v_q8_diff:.2e}, unshifted={max_q8_unshifted:.2e}"
+    );
+    assert!(
+        max_k_q8_diff < 5e-2,
+        "Q8 K mismatch vs CPU: {max_k_q8_diff:.2e}"
+    );
+    assert!(
+        max_v_q8_diff < 5e-2,
+        "Q8 V mismatch vs CPU: {max_v_q8_diff:.2e}"
+    );
+    assert!(
+        max_q8_unshifted > 0.5,
+        "Q8 RoPE shift did not discriminate ({max_q8_unshifted:.2e})"
+    );
 }
