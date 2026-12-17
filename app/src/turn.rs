@@ -427,6 +427,8 @@ pub(crate) struct Loaded {
     pub name: String,
     pub backend: &'static str,
     pub stop_tokens: Vec<i32>,
+    /// Active SpeCache configuration, if enabled for this loaded model.
+    pub specache: Option<crate::SpecacheCliOpts>,
     /// Present when the loaded container declares a D1 System One decision model.
     pub d1: Option<mantle_engine::d1::prompt::D1Config>,
 }
@@ -479,6 +481,7 @@ pub(crate) struct ServeLoadOpts {
     pub lookup: usize,
     pub lookup_index: Option<PathBuf>,
     pub prefix_cache_tokens: usize,
+    pub specache: Option<crate::SpecacheCliOpts>,
 }
 
 /// Shared model-loading parameters used by both `run` and `serve`.
@@ -493,6 +496,7 @@ struct ModelLoadOpts {
     cpu_only: Option<&'static str>,
     mtp: bool,
     mtp_steps: Option<usize>,
+    specache: Option<crate::SpecacheCliOpts>,
     draft_model: Option<PathBuf>,
     draft_tokens: usize,
     draft_confidence: f64,
@@ -536,6 +540,7 @@ pub(crate) fn load(
         cpu_only: cpu_only(cli),
         mtp: cli.mtp,
         mtp_steps,
+        specache: cli.specache.options(),
         draft_model: cli.draft_model.clone(),
         draft_tokens: cli.draft_tokens,
         draft_confidence: cli.draft_confidence,
@@ -577,6 +582,7 @@ pub(crate) fn load_for_serve(
         cpu_only: None,
         mtp: false,
         mtp_steps: None,
+        specache: serve.specache,
         draft_model: None,
         draft_tokens: 0,
         draft_confidence: 0.0,
@@ -641,6 +647,7 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
             profile: opts.profile,
             mtp: opts.mtp,
             mtp_steps: opts.mtp_steps,
+            specache: opts.specache,
         },
         &load_opts,
         verify_policy,
@@ -660,7 +667,10 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
     let codec = TokenizerDecoder(Arc::clone(&tokenizer));
     let stop_tokens = stop.clone();
     let d1 = load_d1_config(path, &hf_cfg)?;
-    let live = |turns: Box<dyn Turns>, profile: Option<ProfileReport>, backend| Loaded {
+    let live = |turns: Box<dyn Turns>,
+                profile: Option<ProfileReport>,
+                backend,
+                specache: Option<crate::SpecacheCliOpts>| Loaded {
         turns,
         profile,
         tokenizer: Arc::clone(&tokenizer),
@@ -672,12 +682,18 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
         name: crate::catalog::model_name(path),
         backend,
         stop_tokens: stop_tokens.clone(),
+        specache,
         d1: d1.clone(),
     };
-    let turns: Box<dyn Turns> = match engine {
+    let (turns, active_specache): (Box<dyn Turns>, Option<crate::SpecacheCliOpts>) = match engine {
         #[cfg(feature = "cuda")]
         Engine::Cuda(device) => {
             let report = device.residency();
+            let active_specache = device
+                .specache_stats()
+                .is_some()
+                .then_some(opts.specache)
+                .flatten();
             if let Some(requested) = report.requested_context {
                 style::notice(&fit::lowered_notice(report.context, requested));
             }
@@ -685,7 +701,9 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
                 style::notice(&notice);
             }
             if opts.show_plan {
-                style::notice(&fit::cuda_plan(report));
+                style::notice(&fit::cuda_plan(report, active_specache));
+            } else if let Some(sc) = active_specache {
+                style::notice(&sc.banner_label());
             }
             let profile = device
                 .profile_handle()
@@ -693,7 +711,12 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
             let mut session = Session::new(*device, sampler, codec, stop);
             session.set_lookup((opts.lookup > 0).then(|| PromptLookup::new(opts.lookup)));
             session.set_lookup_index(lookup_index);
-            return Ok(live(boxed(session, &tokenizer), profile, "cuda"));
+            return Ok(live(
+                boxed(session, &tokenizer),
+                profile,
+                "cuda",
+                active_specache,
+            ));
         }
         Engine::Cpu(mut instance) => {
             let model_bytes = std::fs::metadata(path).map_or(0, |meta| meta.len());
@@ -703,26 +726,43 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
                 .max_context
                 .is_none()
                 .then(|| fit::host_kv_budget(available.unwrap_or(0), model_bytes));
-            let cpu_notices = |context: usize, lowered: Option<usize>, kv_bytes: usize| {
-                if let Some(requested) = lowered {
-                    style::notice(&fit::lowered_notice(context, requested));
-                }
-                if let Some(notice) = fit::clamped_notice(opts.max_context, context) {
-                    style::notice(&notice);
-                }
-                if opts.show_plan {
-                    style::notice(&fit::cpu_plan(model_bytes, kv_bytes, context, available));
-                }
-            };
+            let cpu_notices =
+                |context: usize,
+                 lowered: Option<usize>,
+                 kv_bytes: usize,
+                 active_specache: Option<crate::SpecacheCliOpts>| {
+                    if let Some(requested) = lowered {
+                        style::notice(&fit::lowered_notice(context, requested));
+                    }
+                    if let Some(notice) = fit::clamped_notice(opts.max_context, context) {
+                        style::notice(&notice);
+                    }
+                    if opts.show_plan {
+                        style::notice(&fit::cpu_plan(
+                            model_bytes,
+                            kv_bytes,
+                            context,
+                            available,
+                            active_specache,
+                        ));
+                    } else if let Some(sc) = active_specache {
+                        style::notice(&sc.banner_label());
+                    }
+                };
             match &opts.draft_model {
                 Some(draft) => {
+                    if opts.specache.is_some() {
+                        style::notice(
+                            "--specache is not available with --draft-model; decoding without it",
+                        );
+                    }
                     // shortcut: the draft model's own KV cache is not in the
                     // budget; it is small beside the target's, and counting
                     // it needs the draft loaded first.
                     let lowered = budget.and_then(|b| fit::fit_instance(&mut instance, b));
                     let context = instance.max_context;
                     let kv_bytes = instance.kv_cache_bytes(context).unwrap_or(0);
-                    cpu_notices(context, lowered, kv_bytes);
+                    cpu_notices(context, lowered, kv_bytes, None);
                     let model = load_dspark_for_target(
                         *instance,
                         draft,
@@ -730,9 +770,17 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
                         opts.draft_tokens,
                         opts.draft_confidence,
                     )?;
-                    boxed(Session::new(model, sampler, codec, stop), &tokenizer)
+                    (
+                        boxed(Session::new(model, sampler, codec, stop), &tokenizer),
+                        None,
+                    )
                 }
                 None if opts.mtp => {
+                    if opts.specache.is_some() {
+                        style::notice(
+                            "--specache is not available with --mtp; decoding without it",
+                        );
+                    }
                     let passes = opts
                         .loops
                         .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
@@ -740,14 +788,30 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
                     let model = InklingMtpModel::new(*instance, passes, opts.mtp_steps)?;
                     let context = model.instance().max_context;
                     let kv_bytes = model.kv_cache_bytes(context).unwrap_or(0);
-                    cpu_notices(context, lowered, kv_bytes);
-                    boxed(Session::new(model, sampler, codec, stop), &tokenizer)
+                    cpu_notices(context, lowered, kv_bytes, None);
+                    (
+                        boxed(Session::new(model, sampler, codec, stop), &tokenizer),
+                        None,
+                    )
                 }
                 None => {
                     let passes = opts
                         .loops
                         .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
                     let mut model = Runner::load_with_passes(*instance, passes)?;
+                    let active_specache = match (opts.specache, model.dense_mut()) {
+                        (Some(sc), Some(dense)) => {
+                            dense.enable_specache(sc.to_engine_config());
+                            Some(sc)
+                        }
+                        (Some(_), None) => {
+                            style::notice(
+                                "--specache is not available for inkling2_loop; decoding without it",
+                            );
+                            None
+                        }
+                        (None, _) => None,
+                    };
                     let lookup = match (opts.lookup, model.dense_mut().is_some()) {
                         (0, _) => None,
                         (n, true) => Some(PromptLookup::new(n)),
@@ -761,16 +825,16 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
                     let lowered = budget.and_then(|b| fit::fit_runner(&mut model, b));
                     let context = model.instance().max_context;
                     let kv_bytes = model.kv_cache_bytes(context).unwrap_or(0);
-                    cpu_notices(context, lowered, kv_bytes);
+                    cpu_notices(context, lowered, kv_bytes, active_specache);
                     let mut session = Session::new(model, sampler, codec, stop);
                     session.set_lookup(lookup);
                     session.set_lookup_index(lookup_index);
-                    boxed(session, &tokenizer)
+                    (boxed(session, &tokenizer), active_specache)
                 }
             }
         }
     };
-    Ok(live(turns, None, "cpu"))
+    Ok(live(turns, None, "cpu", active_specache))
 }
 
 fn load_d1_config(

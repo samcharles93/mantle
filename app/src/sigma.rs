@@ -412,7 +412,7 @@ fn load_backend(
                     style::notice(&notice);
                 }
                 if show_plan {
-                    style::notice(&crate::fit::cuda_plan(report));
+                    style::notice(&crate::fit::cuda_plan(report, None));
                 }
                 let kv_label = match dev.kv_type() {
                     DeviceKvType::Q8 => "q8",
@@ -636,6 +636,7 @@ pub(crate) fn try_load(
         name: crate::catalog::model_name(path),
         backend: backend_name,
         stop_tokens: prepared.stop_tokens,
+        specache: None,
         d1: None,
     }))
 }

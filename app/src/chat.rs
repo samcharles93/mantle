@@ -400,11 +400,14 @@ fn load_announced(
     turn::load(path, cli, cfg, seed)
 }
 
-/// The one-line banner: model, backend, context, optional tools, and help hint.
+/// The one-line banner: model, backend, context, optional SpeCache/tools, and help hint.
 fn banner(loaded: &Loaded, agent: &AgentConfig) -> String {
+    let specache = loaded
+        .specache
+        .map_or_else(String::new, |sc| format!(" · {}", sc.banner_label()));
     if agent.enabled() {
         format!(
-            "{} · {} · ctx {} · tools: {} · /help for commands",
+            "{} · {} · ctx {}{specache} · tools: {} · /help for commands",
             loaded.name,
             loaded.backend,
             loaded.turns.context_limit(),
@@ -412,7 +415,7 @@ fn banner(loaded: &Loaded, agent: &AgentConfig) -> String {
         )
     } else {
         format!(
-            "{} · {} · ctx {} · /help for commands",
+            "{} · {} · ctx {}{specache} · /help for commands",
             loaded.name,
             loaded.backend,
             loaded.turns.context_limit()

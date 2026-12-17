@@ -180,6 +180,9 @@ pub(crate) struct ServeArgs {
     )]
     pub prefix_cache_tokens: usize,
 
+    #[command(flatten, next_help_heading = "Performance")]
+    pub specache: crate::SpecacheArgs,
+
     /// Integrity verification policy on load
     #[arg(
         long = "verify",
@@ -361,6 +364,7 @@ pub(crate) fn run(
         lookup: args.lookup,
         lookup_index: args.lookup_index.clone(),
         prefix_cache_tokens: args.prefix_cache_tokens,
+        specache: args.specache.options(),
     };
     let decide_opts = decide_model.as_ref().map(|_| ServeLoadOpts {
         backend: args.decide_backend,
@@ -372,6 +376,7 @@ pub(crate) fn run(
         lookup: 0,
         lookup_index: None,
         prefix_cache_tokens: 0,
+        specache: None,
     });
     let idle_unload = (args.idle_unload > 0).then(|| Duration::from_secs(args.idle_unload));
 
@@ -486,6 +491,7 @@ mod tests {
                 lookup: 0,
                 lookup_index: None,
                 prefix_cache_tokens: 0,
+                specache: None,
             };
             let slots = Arc::new(
                 SlotPool::start(

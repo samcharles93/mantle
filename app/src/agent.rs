@@ -866,6 +866,7 @@ pub(crate) mod tests {
             name: "mock".to_string(),
             backend: "cpu",
             stop_tokens: Vec::new(),
+            specache: None,
             d1: None,
         };
         (loaded, log)

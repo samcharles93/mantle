@@ -2070,6 +2070,7 @@ pub(crate) mod tests {
             lookup: 0,
             lookup_index: None,
             prefix_cache_tokens: 1024,
+            specache: None,
         }
     }
 
@@ -2455,6 +2456,7 @@ pub(crate) mod tests {
                 name: "tiny".to_string(),
                 backend: "cpu",
                 stop_tokens: stop,
+                specache: None,
                 d1: None,
             };
             Ok(Box::new(LoadedSession {

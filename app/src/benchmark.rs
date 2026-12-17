@@ -179,6 +179,9 @@ pub struct BenchmarkArgs {
         help_heading = "Acceleration"
     )]
     pub mtp_steps: Option<usize>,
+
+    #[command(flatten, next_help_heading = "Acceleration")]
+    pub specache: crate::SpecacheArgs,
 }
 
 impl BenchmarkArgs {
@@ -195,9 +198,10 @@ impl BenchmarkArgs {
                     .into(),
             ));
         }
-        if self.mtp || self.mtp_steps.is_some() || self.loops.is_some() {
+        if self.mtp || self.mtp_steps.is_some() || self.loops.is_some() || self.specache.specache {
             return Err(Usage(
-                "benchmark: --batch > 1 does not support --mtp, --mtp-steps or --loops".into(),
+                "benchmark: --batch > 1 does not support --mtp, --mtp-steps, --loops or --specache"
+                    .into(),
             ));
         }
         let steps = usize::try_from(self.steps).map_err(|_| {
@@ -400,6 +404,55 @@ fn vram_line(vram: &VramReport) -> String {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpecacheTelemetry {
+    proxy_steps: u64,
+    lru_hits: u64,
+    lru_total: u64,
+    bytes_fetched_h2d: u64,
+    host_kv_bytes_allocated: usize,
+}
+
+impl SpecacheTelemetry {
+    fn from_cpu(
+        stats: &mantle_engine::specache::SpecacheStats,
+        host_kv_bytes_allocated: usize,
+    ) -> Self {
+        Self {
+            proxy_steps: stats.head_steps,
+            lru_hits: stats.vram_cache_hits,
+            lru_total: stats.vram_cache_total,
+            bytes_fetched_h2d: 0,
+            host_kv_bytes_allocated,
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn from_cuda(stats: mantle_cuda::DeviceSpecacheStats) -> Self {
+        Self {
+            proxy_steps: stats.proxy_steps,
+            lru_hits: stats.lru_hits,
+            lru_total: stats.lru_hits.saturating_add(stats.lru_misses),
+            bytes_fetched_h2d: stats.bytes_fetched_h2d,
+            host_kv_bytes_allocated: stats.host_kv_bytes_allocated,
+        }
+    }
+}
+
+fn specache_line(stats: &SpecacheTelemetry) -> String {
+    let hit_pct = if stats.lru_total > 0 {
+        100.0 * stats.lru_hits as f64 / stats.lru_total as f64
+    } else {
+        0.0
+    };
+    let h2d_mib = stats.bytes_fetched_h2d as f64 / 1_048_576.0;
+    let host_mib = stats.host_kv_bytes_allocated as f64 / 1_048_576.0;
+    format!(
+        "SpeCache: proxy_steps={}, LRU hit {hit_pct:.1}% ({}/{}), H2D {h2d_mib:.2} MiB, host KV {host_mib:.2} MiB",
+        stats.proxy_steps, stats.lru_hits, stats.lru_total,
+    )
+}
+
 /// Runs `mantle benchmark`.
 pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
     let batch_steps = args.batch_steps()?;
@@ -447,6 +500,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let cache_type = crate::kv_dtype(&args.cache_type);
+    let specache = args.specache.options();
     let load_opts = LoadOptions {
         build_quant_cache: true,
         cache_q8: false,
@@ -467,6 +521,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
             profile: args.profile,
             mtp: args.mtp,
             mtp_steps: args.mtp_steps,
+            specache,
         },
         &load_opts,
     )?;
@@ -531,6 +586,13 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
             None => println!("MTP:      enabled"),
         }
     }
+    if let Some(sc) = specache {
+        println!(
+            "SpeCache: {} (cache={})",
+            sc.banner_label(),
+            sc.hot_cache_slots
+        );
+    }
     if let Some(split) = seed_len {
         let mode_label = if args.cold {
             "conversation (cold)"
@@ -554,18 +616,19 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
     let decoder = TokenizerDecoder(&tokenizer);
     // Without the `cuda` feature this match has a single arm.
     #[allow(clippy::infallible_destructuring_match)]
-    let (results, conv_meta, rss_mib, vram, profile): (
+    let (results, conv_meta, rss_mib, vram, specache_telemetry, profile): (
         _,
         Option<ConversationMeta>,
         _,
         Option<VramReport>,
+        Option<SpecacheTelemetry>,
         Option<ProfileReport>,
     ) = match engine {
         Engine::Cpu(instance) => {
             let passes = args
                 .loops
                 .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
-            let (results, conv_meta, rss_mib) = if let Some(steps) = batch_steps {
+            let (results, conv_meta, rss_mib, sc_stats) = if let Some(steps) = batch_steps {
                 let Runner::Dense(model) = Runner::load_with_passes(*instance, passes)? else {
                     return Err("benchmark: this CPU model does not support --batch > 1".into());
                 };
@@ -586,21 +649,45 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
                     args.warmup,
                     args.runs,
                 )?;
-                (results, None, resident_mib())
+                (results, None, resident_mib(), None)
             } else if args.mtp {
+                if specache.is_some() {
+                    crate::style::notice(
+                        "--specache is not available with --mtp; benchmarking without it",
+                    );
+                }
                 let model = InklingMtpModel::new(*instance, passes, args.mtp_steps)?;
                 let mut generator = Generator::new(model, sampler, decoder, stop);
                 let (results, meta) =
                     bench_execute(&mut generator, &tokens, seed_len, &args, || {})?;
-                (results, meta, resident_mib())
+                (results, meta, resident_mib(), None)
             } else {
-                let model = Runner::load_with_passes(*instance, passes)?;
+                let mut model = Runner::load_with_passes(*instance, passes)?;
+                if let Some(sc) = specache {
+                    if let Some(dense) = model.dense_mut() {
+                        dense.enable_specache(sc.to_engine_config());
+                    } else {
+                        crate::style::notice(
+                            "--specache is not available for inkling2_loop; benchmarking without it",
+                        );
+                    }
+                }
                 let mut generator = Generator::new(model, sampler, decoder, stop);
                 let (results, meta) =
                     bench_execute(&mut generator, &tokens, seed_len, &args, || {})?;
-                (results, meta, resident_mib())
+                let sc_stats = match generator.model() {
+                    Runner::Dense(dense) => dense.specache_stats().map(|stats| {
+                        let host_kv = dense
+                            .instance()
+                            .kv_cache_bytes(dense.position())
+                            .unwrap_or(0);
+                        SpecacheTelemetry::from_cpu(stats, host_kv)
+                    }),
+                    Runner::Inkling(_) => None,
+                };
+                (results, meta, resident_mib(), sc_stats)
             };
-            (results, conv_meta, rss_mib, None, None)
+            (results, conv_meta, rss_mib, None, sc_stats, None)
         }
         #[cfg(feature = "cuda")]
         Engine::Cuda(mut device) => {
@@ -611,7 +698,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 mantle_engine::profile::host_moe::reset();
             };
-            let (results, conv_meta, rss_mib, vram) = if let Some(steps) = batch_steps {
+            let (results, conv_meta, rss_mib, vram, sc_stats) = if let Some(steps) = batch_steps {
                 if !device.supports_continuous_batch() {
                     return Err("benchmark: this CUDA model does not support --batch > 1".into());
                 }
@@ -627,7 +714,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 let rss_mib = resident_mib();
                 let vram = cuda_vram_report(&device);
-                (results, None, rss_mib, vram)
+                (results, None, rss_mib, vram, None)
             } else {
                 let mut generator = Generator::new(*device, sampler, decoder, stop);
                 // The warm-up passes are not part of the table.
@@ -635,13 +722,23 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
                     bench_execute(&mut generator, &tokens, seed_len, &args, after_warmup)?;
                 let rss_mib = resident_mib();
                 let vram = cuda_vram_report(generator.model());
-                (results, conv_meta, rss_mib, vram)
+                let sc_stats = generator
+                    .model()
+                    .specache_stats()
+                    .map(SpecacheTelemetry::from_cuda);
+                (results, conv_meta, rss_mib, vram, sc_stats)
             };
             let report = handle.map(|handle| Box::new(move || handle.report()) as ProfileReport);
-            (results, conv_meta, rss_mib, vram, report)
+            (results, conv_meta, rss_mib, vram, sc_stats, report)
         }
     };
-    print_report(&results, conv_meta.as_ref(), rss_mib, vram.as_ref());
+    print_report(
+        &results,
+        conv_meta.as_ref(),
+        rss_mib,
+        vram.as_ref(),
+        specache_telemetry.as_ref(),
+    );
     if mantle_engine::profile::host_moe::enabled() {
         mantle_engine::profile::host_moe::dump();
     }
@@ -881,6 +978,11 @@ fn run_sigma_benchmark(
     if args.mtp || args.mtp_steps.is_some() {
         return Err(Usage("benchmark: --mtp is not supported for Sigma checkpoints".into()).into());
     }
+    if args.specache.specache {
+        return Err(
+            Usage("benchmark: --specache is not supported for Sigma checkpoints".into()).into(),
+        );
+    }
     if conv_messages.is_some() && !args.cold {
         return Err(Usage("benchmark: Sigma conversation benchmarks require --cold".into()).into());
     }
@@ -998,7 +1100,7 @@ fn run_sigma_benchmark(
         seed_duration: None,
         cold: true,
     });
-    print_report(&results, conv_meta.as_ref(), rss_mib, vram.as_ref());
+    print_report(&results, conv_meta.as_ref(), rss_mib, vram.as_ref(), None);
     if args.profile {
         println!();
         match &prepared.profile {
@@ -1014,6 +1116,7 @@ fn print_report(
     conv: Option<&ConversationMeta>,
     rss_mib: Option<f64>,
     vram: Option<&VramReport>,
+    specache: Option<&SpecacheTelemetry>,
 ) {
     print!("{}", results_table(results));
     let total_rounds: usize = results.iter().map(|r| r.spec_rounds).sum();
@@ -1058,7 +1161,7 @@ fn print_report(
             crate::human::duration(avg_ttft),
         );
     }
-    if rss_mib.is_some() || vram.is_some() {
+    if rss_mib.is_some() || vram.is_some() || specache.is_some() {
         println!();
     }
     if let Some(mib) = rss_mib {
@@ -1069,6 +1172,9 @@ fn print_report(
     }
     if let Some(vram) = vram {
         println!("{}", vram_line(vram));
+    }
+    if let Some(sc) = specache {
+        println!("{}", specache_line(sc));
     }
 }
 
@@ -1453,6 +1559,7 @@ mod tests {
             let mut args = parse(&source);
             args.mtp = false;
             args.mtp_steps = None;
+            args.specache.specache = false;
             assert_eq!(args.batch_steps().unwrap(), None);
             args.batch = 2;
             assert!(args.batch_steps().unwrap_err().0.contains("--cold"));
@@ -1461,6 +1568,9 @@ mod tests {
             args.mtp = true;
             assert!(args.batch_steps().unwrap_err().0.contains("--mtp"));
             args.mtp = false;
+            args.specache.specache = true;
+            assert!(args.batch_steps().unwrap_err().0.contains("--specache"));
+            args.specache.specache = false;
             args.steps = 0;
             assert_eq!(args.batch_steps().unwrap(), Some(0), "prefill only");
             args.steps = -1;
@@ -1797,5 +1907,48 @@ mod tests {
             vram_line(&host_routed),
             "VRAM:   5GiB / 12GiB (weights 4GiB, KV 256MiB, scratch 128MiB; host experts 19GiB (24/24 MoE))"
         );
+    }
+
+    #[test]
+    fn specache_line_formats_cpu_and_cuda_telemetry() {
+        let zero = SpecacheTelemetry {
+            proxy_steps: 0,
+            lru_hits: 0,
+            lru_total: 0,
+            bytes_fetched_h2d: 0,
+            host_kv_bytes_allocated: 0,
+        };
+        assert_eq!(
+            specache_line(&zero),
+            "SpeCache: proxy_steps=0, LRU hit 0.0% (0/0), H2D 0.00 MiB, host KV 0.00 MiB"
+        );
+
+        let cpu_stats = mantle_engine::specache::SpecacheStats {
+            head_steps: 320,
+            vram_cache_hits: 75,
+            vram_cache_total: 100,
+            ..Default::default()
+        };
+        let cpu = SpecacheTelemetry::from_cpu(&cpu_stats, 32 * 1_048_576);
+        assert_eq!(
+            specache_line(&cpu),
+            "SpeCache: proxy_steps=320, LRU hit 75.0% (75/100), H2D 0.00 MiB, host KV 32.00 MiB"
+        );
+
+        #[cfg(feature = "cuda")]
+        {
+            let cuda_stats = mantle_cuda::DeviceSpecacheStats {
+                proxy_steps: 1280,
+                lru_hits: 842,
+                lru_misses: 158,
+                bytes_fetched_h2d: 13_107_200,
+                host_kv_bytes_allocated: 67_108_864,
+            };
+            let cuda = SpecacheTelemetry::from_cuda(cuda_stats);
+            assert_eq!(
+                specache_line(&cuda),
+                "SpeCache: proxy_steps=1280, LRU hit 84.2% (842/1000), H2D 12.50 MiB, host KV 64.00 MiB"
+            );
+        }
     }
 }

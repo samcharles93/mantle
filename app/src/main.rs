@@ -468,6 +468,9 @@ struct RunArgs {
     #[arg(long = "lookup-index", value_name = "DIR", help_heading = ADVANCED)]
     lookup_index: Option<PathBuf>,
 
+    #[command(flatten, next_help_heading = ADVANCED)]
+    specache: SpecacheArgs,
+
     /// Integrity check on load: `auto` (fast metadata check), `fast`, `full` (all weights), or `off`
     #[arg(
         long = "verify",
@@ -481,6 +484,98 @@ struct RunArgs {
     /// Trusted Ed25519 public key (path or hex) required to verify the container signature
     #[arg(long = "verify-key", env = "MANTLE_VERIFY_KEY", help_heading = ADVANCED)]
     verify_key: Option<String>,
+}
+
+/// CLI flags for SpeCache 1-2 bit key-proxy KV with host-RAM exact tiering.
+#[derive(Args, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SpecacheArgs {
+    /// Enable SpeCache 1-2 bit key-proxy KV with host-RAM exact tiering
+    #[arg(long = "specache", env = "MANTLE_SPECACHE")]
+    pub(crate) specache: bool,
+
+    /// Top-K middle positions attended per KV head
+    #[arg(long = "specache-k", value_name = "N", default_value_t = 128)]
+    pub(crate) specache_k: usize,
+
+    /// VRAM CLOCK/LRU exact cache slots per KV head
+    #[arg(long = "specache-cache", value_name = "N", default_value_t = 1024)]
+    pub(crate) specache_cache: usize,
+
+    /// Key proxy bit width (1 or 2)
+    #[arg(
+        long = "specache-bits",
+        value_name = "1|2",
+        default_value_t = 2,
+        value_parser = clap::value_parser!(u8).range(1..=2)
+    )]
+    pub(crate) specache_bits: u8,
+}
+
+impl SpecacheArgs {
+    /// Returns the resolved SpeCache options when `--specache` is active.
+    pub(crate) fn options(self) -> Option<SpecacheCliOpts> {
+        self.specache.then_some(SpecacheCliOpts {
+            top_k: self.specache_k,
+            hot_cache_slots: self.specache_cache,
+            bits: self.specache_bits,
+        })
+    }
+}
+
+/// Resolved SpeCache options shared by the CUDA and CPU execution paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SpecacheCliOpts {
+    pub(crate) top_k: usize,
+    pub(crate) hot_cache_slots: usize,
+    pub(crate) bits: u8,
+}
+
+impl SpecacheCliOpts {
+    pub(crate) const DEFAULT_SINKS: usize = 4;
+    pub(crate) const DEFAULT_RECENT: usize = 128;
+
+    /// Concise banner and notice label (e.g. `specache 2b K=128`).
+    pub(crate) fn banner_label(self) -> String {
+        format!("specache {}b K={}", self.bits, self.top_k)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn to_device_options(self) -> mantle_cuda::DeviceSpecacheOptions {
+        let bits = if self.bits == 1 {
+            mantle_cuda::SpecacheProxyBits::OneBit
+        } else {
+            mantle_cuda::SpecacheProxyBits::TwoBit
+        };
+        mantle_cuda::DeviceSpecacheOptions {
+            top_k: self.top_k,
+            sinks: Self::DEFAULT_SINKS,
+            recent: Self::DEFAULT_RECENT,
+            hot_cache_slots: self.hot_cache_slots,
+            bits,
+            calibrate_channels: true,
+        }
+    }
+
+    pub(crate) fn to_engine_config(self) -> mantle_engine::specache::SpecacheConfig {
+        use mantle_engine::specache::{ProxyBits, SpecacheConfig, SpecacheMode};
+        let bits = if self.bits == 1 {
+            ProxyBits::OneBit
+        } else {
+            ProxyBits::TwoBit
+        };
+        SpecacheConfig {
+            mode: SpecacheMode::SpeculativePrevQuery {
+                bits,
+                fetch_misses: true,
+            },
+            top_k: self.top_k,
+            sinks: Self::DEFAULT_SINKS,
+            recent: Self::DEFAULT_RECENT,
+            calibrate_channels: true,
+            hot_cache_mult: (self.hot_cache_slots / self.top_k.max(1)).max(1),
+            track_exact_metrics: false,
+        }
+    }
 }
 
 /// The tokenizer as the engine's decoder and encoder. Borrowed by the
@@ -646,6 +741,9 @@ pub(crate) struct BackendRequest<'a> {
     /// Optional MTP draft steps override.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) mtp_steps: Option<usize>,
+    /// Optional SpeCache 1-2 bit key-proxy KV configuration.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) specache: Option<SpecacheCliOpts>,
 }
 
 /// The loaded model, tokenizer and config sections.
@@ -1339,6 +1437,7 @@ fn load_cuda(
         profile: req.profile,
         mtp: req.mtp,
         mtp_steps: req.mtp_steps,
+        specache: req.specache.map(SpecacheCliOpts::to_device_options),
         ..DeviceOptions::default()
     };
     let label = req.model.display().to_string();
@@ -2035,6 +2134,7 @@ mod tests {
             profile: false,
             mtp: args.mtp,
             mtp_steps: args.mtp_steps,
+            specache: args.specache.options(),
         }
     }
 
@@ -2410,6 +2510,7 @@ mod tests {
             profile: false,
             mtp: false,
             mtp_steps: None,
+            specache: None,
         };
         let container = File::map(&model).expect("map");
         let engine = load_engine(&req, &container, &LoadOptions::default())
@@ -2435,5 +2536,226 @@ mod tests {
             panic!("expected Run");
         };
         assert!(run_args.verbose);
+    }
+
+    fn strip_clap_env(cmd: clap::Command) -> clap::Command {
+        let arg_ids: Vec<clap::Id> = cmd.get_arguments().map(|a| a.get_id().clone()).collect();
+        let mut cmd = arg_ids
+            .into_iter()
+            .fold(cmd, |c, id| c.mut_arg(id, |a| a.env(None)));
+        let sub_names: Vec<String> = cmd
+            .get_subcommands()
+            .map(|s| s.get_name().to_string())
+            .collect();
+        for name in sub_names {
+            cmd = cmd.mut_subcommand(name, strip_clap_env);
+        }
+        cmd
+    }
+
+    fn parse_cli_no_env(argv: &[&str]) -> Result<Cli, clap::Error> {
+        let matches = strip_clap_env(Cli::command()).try_get_matches_from(normalize_args(argv))?;
+        Cli::from_arg_matches(&matches)
+    }
+
+    #[test]
+    fn specache_cli_flags_parse_and_validate_without_ambient_env() {
+        let cmd = Cli::command();
+        for sub in ["run", "benchmark", "serve"] {
+            let arg = cmd
+                .find_subcommand(sub)
+                .expect("subcommand")
+                .get_arguments()
+                .find(|a| a.get_id() == "specache")
+                .expect("specache arg");
+            assert_eq!(
+                arg.get_env(),
+                Some(std::ffi::OsStr::new("MANTLE_SPECACHE")),
+                "{sub} must bind MANTLE_SPECACHE"
+            );
+        }
+
+        // Default: disabled, defaults populated.
+        let Commands::Run(defaults) = parse_cli_no_env(&["mantle", "run", "m.mcf", "hi"])
+            .expect("defaults")
+            .command
+            .unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert!(!defaults.specache.specache);
+        assert_eq!(defaults.specache.specache_k, 128);
+        assert_eq!(defaults.specache.specache_cache, 1024);
+        assert_eq!(defaults.specache.specache_bits, 2);
+        assert_eq!(defaults.specache.options(), None);
+
+        // Enabled + custom values + orthogonal --cache-type q8.
+        let Commands::Run(custom) = parse_cli_no_env(&[
+            "mantle",
+            "run",
+            "-ct",
+            "q8",
+            "--specache",
+            "--specache-k",
+            "64",
+            "--specache-cache",
+            "512",
+            "--specache-bits",
+            "1",
+            "m.mcf",
+            "hi",
+        ])
+        .expect("custom specache")
+        .command
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(custom.cache_type, "q8");
+        assert_eq!(
+            custom.specache.options(),
+            Some(SpecacheCliOpts {
+                top_k: 64,
+                hot_cache_slots: 512,
+                bits: 1,
+            })
+        );
+
+        // 2-bit explicitly accepted.
+        let Commands::Run(two_bit) = parse_cli_no_env(&[
+            "mantle",
+            "run",
+            "--specache",
+            "--specache-bits",
+            "2",
+            "m.mcf",
+            "hi",
+        ])
+        .expect("2-bit")
+        .command
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(two_bit.specache.options().unwrap().bits, 2);
+
+        // Invalid bit widths rejected cleanly on run, benchmark and serve.
+        for bad in ["0", "3", "4"] {
+            assert!(
+                parse_cli_no_env(&["mantle", "run", "--specache", "--specache-bits", bad]).is_err(),
+                "run must reject --specache-bits {bad}"
+            );
+            assert!(
+                parse_cli_no_env(&[
+                    "mantle",
+                    "benchmark",
+                    "m.mcf",
+                    "--specache",
+                    "--specache-bits",
+                    bad,
+                ])
+                .is_err(),
+                "benchmark must reject --specache-bits {bad}"
+            );
+            assert!(
+                parse_cli_no_env(&["mantle", "serve", "--specache", "--specache-bits", bad])
+                    .is_err(),
+                "serve must reject --specache-bits {bad}"
+            );
+        }
+
+        // Serve parses SpeCache flags cleanly.
+        let Commands::Serve(serve) = parse_cli_no_env(&[
+            "mantle",
+            "serve",
+            "--specache",
+            "--specache-k",
+            "96",
+            "--specache-cache",
+            "2048",
+            "--specache-bits",
+            "2",
+        ])
+        .expect("serve specache")
+        .command
+        .unwrap() else {
+            panic!("expected Serve");
+        };
+        assert_eq!(
+            serve.specache.options(),
+            Some(SpecacheCliOpts {
+                top_k: 96,
+                hot_cache_slots: 2048,
+                bits: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn specache_cli_opts_convert_to_engine_config() {
+        use mantle_engine::specache::{ProxyBits, SpecacheMode};
+
+        let two_bit = SpecacheCliOpts {
+            top_k: 128,
+            hot_cache_slots: 1024,
+            bits: 2,
+        };
+        assert_eq!(two_bit.banner_label(), "specache 2b K=128");
+        let cfg = two_bit.to_engine_config();
+        assert_eq!(
+            cfg.mode,
+            SpecacheMode::SpeculativePrevQuery {
+                bits: ProxyBits::TwoBit,
+                fetch_misses: true,
+            }
+        );
+        assert_eq!(cfg.top_k, 128);
+        assert_eq!(cfg.sinks, 4);
+        assert_eq!(cfg.recent, 128);
+        assert!(cfg.calibrate_channels);
+        assert_eq!(cfg.hot_cache_mult, 8);
+        assert!(!cfg.track_exact_metrics);
+
+        let one_bit_small_cache = SpecacheCliOpts {
+            top_k: 128,
+            hot_cache_slots: 64,
+            bits: 1,
+        };
+        assert_eq!(one_bit_small_cache.banner_label(), "specache 1b K=128");
+        let cfg1 = one_bit_small_cache.to_engine_config();
+        assert_eq!(
+            cfg1.mode,
+            SpecacheMode::SpeculativePrevQuery {
+                bits: ProxyBits::OneBit,
+                fetch_misses: true,
+            }
+        );
+        assert_eq!(cfg1.hot_cache_mult, 1, "clamped to at least 1");
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn specache_cli_opts_convert_to_device_options() {
+        let two_bit = SpecacheCliOpts {
+            top_k: 128,
+            hot_cache_slots: 1024,
+            bits: 2,
+        };
+        let dev = two_bit.to_device_options();
+        assert_eq!(dev.top_k, 128);
+        assert_eq!(dev.sinks, 4);
+        assert_eq!(dev.recent, 128);
+        assert_eq!(dev.hot_cache_slots, 1024);
+        assert_eq!(dev.bits, mantle_cuda::SpecacheProxyBits::TwoBit);
+        assert!(dev.calibrate_channels);
+
+        let one_bit = SpecacheCliOpts {
+            top_k: 64,
+            hot_cache_slots: 512,
+            bits: 1,
+        };
+        let dev1 = one_bit.to_device_options();
+        assert_eq!(dev1.top_k, 64);
+        assert_eq!(dev1.hot_cache_slots, 512);
+        assert_eq!(dev1.bits, mantle_cuda::SpecacheProxyBits::OneBit);
+        assert!(dev1.calibrate_channels);
     }
 }

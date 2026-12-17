@@ -211,6 +211,7 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
             profile: false,
             mtp: false,
             mtp_steps: None,
+            specache: None,
         },
         &load_opts,
     )

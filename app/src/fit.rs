@@ -86,11 +86,13 @@ pub(crate) fn cpu_plan(
     kv_bytes: usize,
     context: usize,
     available: Option<u64>,
+    specache: Option<crate::SpecacheCliOpts>,
 ) -> String {
     let available = available.map_or_else(|| "unknown".to_string(), crate::human::bytes);
+    let specache = specache.map_or_else(String::new, |sc| format!(" · {}", sc.banner_label()));
     format!(
         "plan: cpu · weights {} mapped from the file · KV cache up to {} for {} tokens, \
-         allocated as used · host {available} available",
+         allocated as used{specache} · host {available} available",
         crate::human::bytes(model_bytes),
         crate::human::bytes(kv_bytes as u64),
         crate::human::count(context),
@@ -99,7 +101,10 @@ pub(crate) fn cpu_plan(
 
 /// A CUDA run's placement, for `--show-plan`.
 #[cfg(feature = "cuda")]
-pub(crate) fn cuda_plan(report: &mantle_cuda::ResidencyReport) -> String {
+pub(crate) fn cuda_plan(
+    report: &mantle_cuda::ResidencyReport,
+    specache: Option<crate::SpecacheCliOpts>,
+) -> String {
     let bytes = |n: usize| crate::human::bytes(n as u64);
     let fitted = report
         .requested_context
@@ -146,6 +151,21 @@ pub(crate) fn cuda_plan(report: &mantle_cuda::ResidencyReport) -> String {
     } else {
         String::new()
     };
+    let specache_part = if specache.is_some()
+        || report.specache_proxy_bytes > 0
+        || report.specache_exact_cache_bytes > 0
+        || report.specache_host_kv_bytes > 0
+    {
+        let label = specache.map_or_else(|| "specache".to_string(), |sc| sc.banner_label());
+        format!(
+            " · {label} (proxy {}, exact cache {}, host KV up to {})",
+            bytes(report.specache_proxy_bytes),
+            bytes(report.specache_exact_cache_bytes),
+            bytes(report.specache_host_kv_bytes),
+        )
+    } else {
+        String::new()
+    };
     let planned = report.weight_bytes + report.scratch_bytes;
     let drift = if report.actual_resident_bytes.abs_diff(planned) > (16 << 20) {
         format!(
@@ -157,7 +177,7 @@ pub(crate) fn cuda_plan(report: &mantle_cuda::ResidencyReport) -> String {
         String::new()
     };
     format!(
-        "plan: cuda · weights {} ({} tensors{device_moe}){host} · KV cache {} for {} tokens{fitted} · \
+        "plan: cuda · weights {} ({} tensors{device_moe}){host} · KV cache {} for {} tokens{fitted}{specache_part} · \
          scratch {}{drift} · device {} free of {}",
         bytes(report.weight_bytes),
         report.weight_tensors,
@@ -238,10 +258,13 @@ mod tests {
             free_before: 3000 * mib,
             free_after: 1800 * mib,
             total_vram: 4096 * mib,
+            specache_proxy_bytes: 0,
+            specache_exact_cache_bytes: 0,
+            specache_host_kv_bytes: 0,
         };
-        assert!(!cuda_plan(&report).contains("uploaded"));
+        assert!(!cuda_plan(&report, None).contains("uploaded"));
         report.actual_resident_bytes = 1124 * mib;
-        let plan = cuda_plan(&report);
+        let plan = cuda_plan(&report, None);
         assert!(plan.contains("uploaded 1.1GiB for 1GiB planned"), "{plan}");
     }
 
@@ -267,6 +290,9 @@ mod tests {
             free_before: 10 * gib,
             free_after: 5 * gib,
             total_vram: 12 * gib,
+            specache_proxy_bytes: 0,
+            specache_exact_cache_bytes: 0,
+            specache_host_kv_bytes: 0,
         };
 
         let all_device = mantle_cuda::ResidencyReport {
@@ -274,7 +300,7 @@ mod tests {
             host_expert_layers: 0,
             ..base
         };
-        let plan = cuda_plan(&all_device);
+        let plan = cuda_plan(&all_device, None);
         assert!(plan.contains("120 tensors, 27/27 MoE on device"), "{plan}");
         assert!(!plan.contains("host experts"), "{plan}");
 
@@ -284,7 +310,7 @@ mod tests {
             host_weight_bytes: 4915 * mib,
             ..base
         };
-        let plan = cuda_plan(&split);
+        let plan = cuda_plan(&split, None);
         assert!(plan.contains("120 tensors, 16/24 MoE on device"), "{plan}");
         assert!(plan.contains("· host experts 4.8GiB (8/24 MoE)"), "{plan}");
 
@@ -294,8 +320,78 @@ mod tests {
             host_weight_bytes: 19 * gib,
             ..base
         };
-        let plan = cuda_plan(&all_host);
+        let plan = cuda_plan(&all_host, None);
         assert!(!plan.contains("MoE on device"), "{plan}");
         assert!(plan.contains("· host experts 19GiB (24/24 MoE)"), "{plan}");
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_plan_reports_specache_tiers_when_active() {
+        let mib = 1usize << 20;
+        let gib = 1usize << 30;
+        let base = mantle_cuda::ResidencyReport {
+            weight_tensors: 196,
+            weight_bytes: 1200 * mib,
+            context: 40_960,
+            requested_context: None,
+            kv_bytes: 512 * mib,
+            scratch_bytes: 48 * mib,
+            host_weight_bytes: 0,
+            device_expert_layers: 0,
+            host_expert_layers: 0,
+            device_dense_ffn_layers: 0,
+            host_dense_ffn_layers: 0,
+            total_needed: 1760 * mib,
+            actual_resident_bytes: 1248 * mib,
+            free_before: 3500 * mib,
+            free_after: 1740 * mib,
+            total_vram: 4 * gib,
+            specache_proxy_bytes: 0,
+            specache_exact_cache_bytes: 0,
+            specache_host_kv_bytes: 0,
+        };
+        assert!(!cuda_plan(&base, None).contains("specache"));
+
+        let active = mantle_cuda::ResidencyReport {
+            specache_proxy_bytes: 420 * mib,
+            specache_exact_cache_bytes: 64 * mib,
+            specache_host_kv_bytes: 4480 * mib,
+            ..base
+        };
+        let opts = crate::SpecacheCliOpts {
+            top_k: 128,
+            hot_cache_slots: 1024,
+            bits: 2,
+        };
+        let plan = cuda_plan(&active, Some(opts));
+        assert!(
+            plan.contains(
+                "· specache 2b K=128 (proxy 420MiB, exact cache 64MiB, host KV up to 4.38GiB)"
+            ),
+            "{plan}"
+        );
+    }
+
+    #[test]
+    fn cpu_plan_mentions_specache_only_when_active() {
+        let mib = 1u64 << 20;
+        let gib = 1u64 << 30;
+        let plain = cpu_plan(1200 * mib, (256 * mib) as usize, 4096, Some(16 * gib), None);
+        assert!(!plain.contains("specache"), "{plain}");
+
+        let opts = crate::SpecacheCliOpts {
+            top_k: 128,
+            hot_cache_slots: 1024,
+            bits: 2,
+        };
+        let with_sc = cpu_plan(
+            1200 * mib,
+            (256 * mib) as usize,
+            4096,
+            Some(16 * gib),
+            Some(opts),
+        );
+        assert!(with_sc.contains("· specache 2b K=128 ·"), "{with_sc}");
     }
 }
