@@ -43,3 +43,7 @@ styles/config/models/
 
 # Local RunPod benchmark harness skill
 .agents/skills/mantle-runpod-bench/
+
+# [epiq]: local hydrated state is never committed
+.epiq/events/
+.epiq/log/
