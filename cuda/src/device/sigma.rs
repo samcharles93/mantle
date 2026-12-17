@@ -1,0 +1,1014 @@
+//! CUDA device backend for `nemotron_labs_sigma` continuous diffusion and
+//! self-speculative decoding.
+//!
+//! Reuses [`DeviceModel`] for all transformer layers, KV caches (F16 and Q8),
+//! quantized and BF16/F32 weight projections, YaRN f64 RoPE, and Llama 4 query
+//! scaling. Adds device-resident diffusion conditioning weights, normalised
+//! clean embeddings `E`, bidirectional block forward (conditional, isolated,
+//! and packed CFG guided), F64-dot output prior, and fused `softmax(logits) @ E`
+//! readout so intermediate denoising steps transfer only `[rows, embed_dim]`
+//! `f64` values across PCIe instead of `[rows, vocab]` logits.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use mantle_engine::diffusion::{GAMMA_EMBED, SigmaConfig, gamma_embed};
+use mantle_engine::loader::{LoadError, LoadOptions, weight_from_mat};
+use mantle_engine::model::{Mat, ModelFile};
+use mantle_engine::runtime::Weight;
+use mcf::SectionType;
+
+use super::looped::copy_d2d;
+use super::prefill::{Batch, Gemm};
+use super::{
+    DeviceError, DeviceHeadInput, DeviceKvType, DeviceModel, DeviceOptions, ResidencyReport,
+    Resident, WeightCache, branch_scale, matvec_selected_ready, shape, unsupported, upload_weight,
+};
+use crate::profile::Op;
+use crate::{
+    Cuda, DeviceBuffer, add_bias_rows, add_vectors_n, argmax_into_n, argmax_rows_into,
+    logit_softcap, rmsnorm, rmsnorm_rows, scale_f32_in_place, scale_f32_in_place_n,
+    sigma_add_prior, sigma_softmax_e,
+};
+
+/// Maximum prompt rows encoded per chunk during [`DeviceSigma::encode_clean`]
+/// and [`DeviceSigma::encode_clean_ar`] to bound transient batch scratch VRAM.
+const ENCODE_CHUNK_MAX: usize = 256;
+
+/// Largest denoising block width accepted by [`DeviceSigma`].
+const SIGMA_MAX_BATCH: usize = 256;
+
+/// What a [`DeviceSigma::denoise_step`] caller needs back on the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceDenoiseNeed {
+    /// Intermediate step: populate `x_cond` and `x_guided` only (`logits` and
+    /// `argmax` stay empty, avoiding a `[rows, vocab]` PCIe download).
+    Mean,
+    /// Greedy readout: conditional branch only (`nfe = 1`), populate `argmax`
+    /// (`[rows]`) on the device and download only `rows` token IDs.
+    Argmax,
+    /// Full output: populate conditional `logits` (`[rows, vocab]`), `x_cond`,
+    /// and `x_guided`.
+    Logits,
+}
+
+/// Output of one [`DeviceSigma::denoise_step`] evaluation.
+#[derive(Clone, Debug, Default)]
+pub struct DeviceDenoise {
+    /// Conditional logits, `[rows, vocab]` f32 (populated for [`DeviceDenoiseNeed::Logits`]).
+    pub logits: Vec<f32>,
+    /// Greedy argmax token IDs, `[rows]` (populated for [`DeviceDenoiseNeed::Argmax`]).
+    pub argmax: Vec<i32>,
+    /// `softmax(conditional logits) @ E`, `[rows, embed_dim]` f64.
+    pub x_cond: Vec<f64>,
+    /// Guided estimate (`x_cond` when `guidance == 1.0`).
+    pub x_guided: Vec<f64>,
+    /// Denoiser calls charged: 1, or 2 with CFG guidance.
+    pub nfe: u32,
+    /// Projected conditional input rows `[rows, hidden]`, filled only when
+    /// [`DeviceSigma::capture`] is true.
+    pub h: Vec<f32>,
+    /// Post-output-norm conditional encoder rows `[rows, hidden]`, filled only
+    /// when [`DeviceSigma::capture`] is true.
+    pub hidden: Vec<f32>,
+}
+
+/// Reusable per-step device buffers for Sigma conditioning and head readout.
+struct SigmaScratch {
+    /// Capacity of `x_in`, `x_sc`, `z_dev` in rows (per branch).
+    z_cap: usize,
+    /// Capacity of `logits`, `x_out`, `argmax` in total rows (`2 * rows` for guided).
+    head_cap: usize,
+    x_in: DeviceBuffer,
+    x_sc: DeviceBuffer,
+    gamma_emb: DeviceBuffer,
+    gamma_proj: DeviceBuffer,
+    z_dev: DeviceBuffer,
+    logits: DeviceBuffer,
+    x_out: DeviceBuffer,
+    argmax: DeviceBuffer,
+}
+
+impl SigmaScratch {
+    fn new(
+        cuda: &Cuda,
+        z_cap: usize,
+        head_cap: usize,
+        hidden: usize,
+        embed_dim: usize,
+        vocab_stride: usize,
+    ) -> Result<Self, DeviceError> {
+        Ok(Self {
+            z_cap,
+            head_cap,
+            x_in: cuda.alloc_f32(z_cap * embed_dim)?,
+            x_sc: cuda.alloc_f32(z_cap * embed_dim)?,
+            gamma_emb: cuda.alloc_f32(GAMMA_EMBED)?,
+            gamma_proj: cuda.alloc_f32(hidden)?,
+            z_dev: cuda.alloc_f64(z_cap * embed_dim)?,
+            logits: cuda.alloc_f32(head_cap * vocab_stride)?,
+            x_out: cuda.alloc_f64(head_cap * embed_dim)?,
+            argmax: cuda.alloc_i32(head_cap)?,
+        })
+    }
+}
+
+/// Device-resident `nemotron_labs_sigma` model wrapping [`DeviceModel`].
+pub struct DeviceSigma {
+    /// Extra Sigma buffers drop before `model` (which owns `Cuda`).
+    diffusion_head: Resident,
+    input_linear: Resident,
+    selfcond_linear: Option<Resident>,
+    gamma_linear: Resident,
+    /// Normalised clean-embedding table `[vocab, embed_dim]` F32 on device.
+    e: DeviceBuffer,
+    /// Reusable transformer batch scratch (lazily grown).
+    batch: Option<(usize, Batch)>,
+    /// Reusable Sigma conditioning + readout scratch (lazily grown).
+    sigma_scratch: Option<SigmaScratch>,
+    model: DeviceModel,
+    config: SigmaConfig,
+    gamma_bounds: [f64; 2],
+    vocab: usize,
+    hidden: usize,
+    embed_dim: usize,
+    /// When true, [`Self::denoise_step`] downloads `h` and `hidden` for parity
+    /// inspection. Off during normal sampling.
+    pub capture: bool,
+}
+
+fn sigmoid_f64(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn normalise_rows_l2(raw: &[f32], vocab: usize, embed_dim: usize) -> Result<Vec<f32>, DeviceError> {
+    let expected = vocab
+        .checked_mul(embed_dim)
+        .ok_or_else(|| shape("replaid_embedding_matrix.matrix", "shape overflows usize"))?;
+    if raw.len() != expected {
+        return Err(shape(
+            "replaid_embedding_matrix.matrix",
+            format!("{} values, expected {expected}", raw.len()),
+        ));
+    }
+    let mut normalised = Vec::with_capacity(expected);
+    for row in raw.chunks_exact(embed_dim) {
+        let sq_sum: f64 = row.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        let inv = 1.0f32 / (sq_sum.sqrt() as f32 + 1e-8);
+        normalised.extend(row.iter().map(|&v| v * inv));
+    }
+    Ok(normalised)
+}
+
+fn validate_mat_shape(
+    name: &str,
+    rows: usize,
+    cols: usize,
+    want_rows: usize,
+    want_cols: usize,
+) -> Result<(), DeviceError> {
+    if rows != want_rows || cols != want_cols {
+        return Err(shape(
+            name,
+            format!("[{rows},{cols}] is not [{want_rows},{want_cols}]"),
+        ));
+    }
+    Ok(())
+}
+
+fn resident_bytes(r: &Resident) -> usize {
+    r.buffers.primary.byte_len()
+        + r.buffers.scales.as_ref().map_or(0, |b| b.byte_len())
+        + r.buffers.sub_scales.as_ref().map_or(0, |b| b.byte_len())
+}
+
+fn load_sigma_weight(
+    model_file: &ModelFile,
+    name: &str,
+    opts: &LoadOptions,
+) -> Result<Weight, DeviceError> {
+    let mat = Mat::from_model_raw(model_file, name).map_err(LoadError::from)?;
+    Ok(weight_from_mat(name, mat, false, opts)?)
+}
+
+fn tokens_to_u32(op: &str, tokens: &[i32]) -> Result<Vec<u32>, DeviceError> {
+    let mut out = Vec::with_capacity(tokens.len());
+    for &id in tokens {
+        let id = u32::try_from(id)
+            .map_err(|_| shape(op, format!("negative token id {id} is out of range")))?;
+        out.push(id);
+    }
+    Ok(out)
+}
+
+impl DeviceSigma {
+    /// Load a `nemotron_labs_sigma` MCF container onto `cuda`.
+    ///
+    /// Reuses `DeviceModel::load_from_file` for the dense transformer backbone,
+    /// KV cache sizing (`fit_context`, F16/Q8), and quantized/BF16/F32 weight
+    /// upload. When `diffusion_head.weight` is already the model's `output`
+    /// tensor (instruct checkpoints), it is shared on device with zero extra
+    /// VRAM; when `ar_head.weight` is `output` (`distill-spec` checkpoints),
+    /// `diffusion_head.weight` is uploaded first so `DeviceModel` sizes the KV
+    /// cache against the real remaining free VRAM.
+    pub fn load(
+        cuda: Cuda,
+        path: impl AsRef<Path>,
+        options: &DeviceOptions,
+    ) -> Result<Self, DeviceError> {
+        let path = path.as_ref();
+        let file = mcf::File::map(path).map_err(LoadError::from)?;
+        let section = file.section(SectionType::HF_CONFIG_JSON).ok_or_else(|| {
+            DeviceError::Load(LoadError::Unsupported(format!(
+                "{}: no HF config",
+                path.display()
+            )))
+        })?;
+        let config_json = file.section_data(section).map_err(LoadError::from)?;
+        let config = SigmaConfig::from_json(config_json)?;
+        let model_file = ModelFile::map(path).map_err(LoadError::from)?;
+
+        let mat_opts = LoadOptions {
+            build_quant_cache: false,
+            cache_q8: false,
+            cache_type: mantle_engine::kv::KvDtype::F16,
+            disable_swa: options.disable_swa,
+            load_mtp: false,
+        };
+        let input_w = load_sigma_weight(&model_file, "replaid_input_linear.weight", &mat_opts)?;
+        let gamma_w = load_sigma_weight(&model_file, "replaid_gamma_linear.weight", &mat_opts)?;
+        let selfcond_w = if config.replaid_selfcond {
+            Some(load_sigma_weight(
+                &model_file,
+                "replaid_selfcond_linear.weight",
+                &mat_opts,
+            )?)
+        } else {
+            None
+        };
+        let diff_head_w = if config.include_ar_head {
+            Some(load_sigma_weight(
+                &model_file,
+                "diffusion_head.weight",
+                &mat_opts,
+            )?)
+        } else {
+            None
+        };
+
+        let hidden = input_w.rows();
+        let embed_dim = config.embed_dim;
+        validate_mat_shape(
+            "replaid_input_linear.weight",
+            input_w.rows(),
+            input_w.cols(),
+            hidden,
+            embed_dim,
+        )?;
+        validate_mat_shape(
+            "replaid_gamma_linear.weight",
+            gamma_w.rows(),
+            gamma_w.cols(),
+            hidden,
+            GAMMA_EMBED,
+        )?;
+        if let Some(sc) = &selfcond_w {
+            validate_mat_shape(
+                "replaid_selfcond_linear.weight",
+                sc.rows(),
+                sc.cols(),
+                hidden,
+                embed_dim,
+            )?;
+        }
+
+        let raw_e = model_file
+            .read_f32("replaid_embedding_matrix.matrix")
+            .map_err(LoadError::from)?;
+        if embed_dim == 0 || !raw_e.len().is_multiple_of(embed_dim) {
+            return Err(shape(
+                "replaid_embedding_matrix.matrix",
+                format!(
+                    "length {} is not divisible by embed_dim {embed_dim}",
+                    raw_e.len()
+                ),
+            ));
+        }
+        let vocab = raw_e.len() / embed_dim;
+        let norm_e = normalise_rows_l2(&raw_e, vocab, embed_dim)?;
+
+        let bounds = model_file
+            .read_f32("gamma_bounds.endpoint_values")
+            .map_err(LoadError::from)?;
+        if bounds.len() != 2 {
+            return Err(shape(
+                "gamma_bounds.endpoint_values",
+                format!("{} values, expected 2", bounds.len()),
+            ));
+        }
+        let gamma_bounds = [f64::from(bounds[0]), f64::from(bounds[1])];
+
+        // Upload Sigma-specific tensors before `DeviceModel::load_from_file` so
+        // `DeviceModel`'s free-VRAM measurement and `fit_context` automatically
+        // account for them (including a separate `diffusion_head.weight` on
+        // `distill-spec` checkpoints).
+        let mut cache: WeightCache = HashMap::new();
+        let input_linear = upload_weight(&cuda, &input_w, &mut cache)?;
+        let gamma_linear = upload_weight(&cuda, &gamma_w, &mut cache)?;
+        let selfcond_linear = selfcond_w
+            .as_ref()
+            .map(|w| upload_weight(&cuda, w, &mut cache))
+            .transpose()?;
+        let separate_diff_head = diff_head_w
+            .as_ref()
+            .map(|w| upload_weight(&cuda, w, &mut cache))
+            .transpose()?;
+        let e = cuda.alloc_from(&norm_e)?;
+
+        let extra_bytes = resident_bytes(&input_linear)
+            + resident_bytes(&gamma_linear)
+            + selfcond_linear.as_ref().map_or(0, resident_bytes)
+            + separate_diff_head.as_ref().map_or(0, resident_bytes)
+            + e.byte_len();
+        let mut model_opts = *options;
+        if let Some(budget) = model_opts.vram_budget {
+            model_opts.vram_budget = Some(budget.saturating_sub(extra_bytes));
+        }
+        let label = path.display().to_string();
+        let model = DeviceModel::load_from_file(cuda, &file, &label, &model_opts)?;
+
+        if model.arch != "nemotron_labs_sigma" {
+            return Err(unsupported(format!(
+                "{} is {}, not nemotron_labs_sigma",
+                path.display(),
+                model.arch
+            )));
+        }
+        if model.dims.hidden != hidden {
+            return Err(shape(
+                "replaid_input_linear.weight",
+                format!(
+                    "hidden {hidden} does not match backbone {}",
+                    model.dims.hidden
+                ),
+            ));
+        }
+        if model.output_vocab_len() != vocab {
+            return Err(shape(
+                "replaid_embedding_matrix.matrix",
+                format!(
+                    "vocab {vocab} does not match backbone {}",
+                    model.output_vocab_len()
+                ),
+            ));
+        }
+        if model.looped.is_some()
+            || model.owned_layer_end() != model.layers.len()
+            || !matches!(model.head_input, DeviceHeadInput::Norm(_))
+            || model
+                .layers
+                .iter()
+                .any(|l| l.short_conv.is_some() || l.delta_net.is_some() || l.attention.is_none())
+        {
+            return Err(unsupported(
+                "CUDA Sigma requires a single-stream non-looped dense attention backbone",
+            ));
+        }
+
+        let diffusion_head = match separate_diff_head {
+            Some(head) => head,
+            None => {
+                if model.output.name == "diffusion_head.weight" {
+                    model.output.clone()
+                } else {
+                    let head_w =
+                        load_sigma_weight(&model_file, "diffusion_head.weight", &mat_opts)?;
+                    let mut head_cache: WeightCache = HashMap::new();
+                    upload_weight(&model.cuda, &head_w, &mut head_cache)?
+                }
+            }
+        };
+        if diffusion_head.rows < vocab || diffusion_head.cols != hidden {
+            return Err(shape(
+                "diffusion_head.weight",
+                format!(
+                    "[{},{}] is incompatible with [{vocab},{hidden}]",
+                    diffusion_head.rows, diffusion_head.cols
+                ),
+            ));
+        }
+
+        Ok(Self {
+            diffusion_head,
+            input_linear,
+            selfcond_linear,
+            gamma_linear,
+            e,
+            batch: None,
+            sigma_scratch: None,
+            model,
+            config,
+            gamma_bounds,
+            vocab,
+            hidden,
+            embed_dim,
+            capture: false,
+        })
+    }
+
+    pub fn config(&self) -> &SigmaConfig {
+        &self.config
+    }
+
+    pub fn gamma_bounds(&self) -> [f64; 2] {
+        self.gamma_bounds
+    }
+
+    pub fn vocab(&self) -> usize {
+        self.vocab
+    }
+
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    pub fn embed_dim(&self) -> usize {
+        self.embed_dim
+    }
+
+    pub fn max_batch(&self) -> usize {
+        self.model.max_context().min(SIGMA_MAX_BATCH)
+    }
+
+    pub fn max_seq_len(&self) -> usize {
+        self.model.max_context()
+    }
+
+    pub fn has_ar_head(&self) -> bool {
+        self.config.include_ar_head && self.model.output.name == "ar_head.weight"
+    }
+
+    pub fn has_selfcond(&self) -> bool {
+        self.selfcond_linear.is_some()
+    }
+
+    pub fn pos(&self) -> usize {
+        self.model.position()
+    }
+
+    pub fn kv_type(&self) -> DeviceKvType {
+        self.model.kv_type()
+    }
+
+    pub fn residency(&self) -> &ResidencyReport {
+        self.model.residency()
+    }
+
+    pub fn model(&self) -> &DeviceModel {
+        &self.model
+    }
+
+    pub fn model_mut(&mut self) -> &mut DeviceModel {
+        &mut self.model
+    }
+
+    pub fn reset(&mut self) -> Result<(), DeviceError> {
+        self.model.reset()
+    }
+
+    pub fn rewind_to(&mut self, pos: usize) -> Result<(), DeviceError> {
+        match self.model.rewind_to(pos) {
+            Some(reached) if reached == pos => Ok(()),
+            Some(reached) => Err(unsupported(format!(
+                "device rewind stopped at {reached}, wanted {pos}"
+            ))),
+            None => Err(shape(
+                "rewind_to",
+                format!("cannot rewind from {} to {pos}", self.model.position()),
+            )),
+        }
+    }
+
+    fn put_batch(&mut self, cap: usize, batch: Batch) {
+        self.batch = Some((cap, batch));
+    }
+
+    fn take_batch(&mut self, need_rows: usize) -> Result<(usize, Batch), DeviceError> {
+        if let Some((cap, batch)) = self.batch.take() {
+            if cap >= need_rows {
+                return Ok((cap, batch));
+            }
+            drop(batch);
+        }
+        let cap = need_rows.next_power_of_two().max(4);
+        let batch = Batch::new(&self.model.cuda, &self.model, cap, false)?;
+        Ok((cap, batch))
+    }
+
+    fn take_sigma_scratch(
+        &mut self,
+        need_z_rows: usize,
+        need_head_rows: usize,
+    ) -> Result<SigmaScratch, DeviceError> {
+        if let Some(s) = self.sigma_scratch.take() {
+            if s.z_cap >= need_z_rows && s.head_cap >= need_head_rows {
+                return Ok(s);
+            }
+            drop(s);
+        }
+        let z_cap = need_z_rows.max(1);
+        let head_cap = need_head_rows.max(1);
+        let vocab_stride = self.diffusion_head.rows.max(self.model.output.rows);
+        SigmaScratch::new(
+            &self.model.cuda,
+            z_cap,
+            head_cap,
+            self.hidden,
+            self.embed_dim,
+            vocab_stride,
+        )
+    }
+
+    /// Causal encode of clean tokens, advancing `pos()` and writing KV caches
+    /// without invoking an output head.
+    pub fn encode_clean(&mut self, tokens: &[i32]) -> Result<(), DeviceError> {
+        if tokens.is_empty() {
+            return Err(shape("encode_clean", "no tokens to encode"));
+        }
+        let ids = tokens_to_u32("encode_clean", tokens)?;
+        let n = ids.len();
+        if self.model.pos + n > self.model.dims.max_context {
+            return Err(DeviceError::ContextExceeded {
+                pos: self.model.pos + n - 1,
+                max: self.model.dims.max_context,
+            });
+        }
+        let chunk_max = n.min(ENCODE_CHUNK_MAX);
+        let (cap, mut batch) = self.take_batch(chunk_max)?;
+        let res = (|| {
+            for chunk in ids.chunks(cap) {
+                self.model.encode_clean_chunk(chunk, &mut batch)?;
+            }
+            Ok(())
+        })();
+        self.put_batch(cap, batch);
+        res
+    }
+
+    /// Causal encode plus `ar_head` greedy argmax: returns 1 token ID when
+    /// `last_only` is true, or `tokens.len()` token IDs otherwise.
+    pub fn encode_clean_ar(
+        &mut self,
+        tokens: &[i32],
+        last_only: bool,
+    ) -> Result<Vec<i32>, DeviceError> {
+        if !self.has_ar_head() {
+            return Err(unsupported(
+                "encode_clean_ar requires a checkpoint with `ar_head.weight` as the output head",
+            ));
+        }
+        if tokens.is_empty() {
+            return Err(shape("encode_clean_ar", "no tokens to encode"));
+        }
+        let ids = tokens_to_u32("encode_clean_ar", tokens)?;
+        let n = ids.len();
+        if self.model.pos + n > self.model.dims.max_context {
+            return Err(DeviceError::ContextExceeded {
+                pos: self.model.pos + n - 1,
+                max: self.model.dims.max_context,
+            });
+        }
+        if n == 1 {
+            let next = self.model.forward_token_argmax(ids[0])?;
+            return Ok(vec![next as i32]);
+        }
+
+        let chunk_max = n.min(ENCODE_CHUNK_MAX);
+        let (cap, mut batch) = self.take_batch(chunk_max)?;
+        let mut scratch = if last_only {
+            None
+        } else {
+            Some(self.take_sigma_scratch(1, chunk_max)?)
+        };
+        let res = (|| -> Result<Vec<i32>, DeviceError> {
+            let chunk_count = n.div_ceil(cap);
+            let mut out_ids = Vec::with_capacity(if last_only { 1 } else { n });
+            for (ci, chunk) in ids.chunks(cap).enumerate() {
+                self.model.encode_clean_chunk(chunk, &mut batch)?;
+                let is_last = ci + 1 == chunk_count;
+                if last_only {
+                    if is_last {
+                        let id = self.ar_argmax_last_row(&batch, chunk.len())?;
+                        out_ids.push(id);
+                    }
+                } else {
+                    let ss = scratch.as_mut().expect("allocated for all-row argmax");
+                    let chunk_ids = self.ar_argmax_all_rows(&mut batch, ss, chunk.len())?;
+                    out_ids.extend_from_slice(&chunk_ids);
+                }
+            }
+            Ok(out_ids)
+        })();
+        self.put_batch(cap, batch);
+        if let Some(ss) = scratch {
+            self.sigma_scratch = Some(ss);
+        }
+        res
+    }
+
+    fn ar_argmax_last_row(&mut self, batch: &Batch, chunk_len: usize) -> Result<i32, DeviceError> {
+        let hidden = self.hidden;
+        let eps = self.model.rms_epsilon;
+        let keep_vocab = self.vocab;
+        let DeviceModel {
+            blas,
+            cuda,
+            scratch,
+            output,
+            head_input,
+            lm_head_multiplier,
+            final_logit_softcap,
+            int8_decode,
+            ..
+        } = &mut self.model;
+        let DeviceHeadInput::Norm(output_norm) = head_input else {
+            return Err(unsupported("expected single-stream output_norm"));
+        };
+        let last_row = batch.x.view((chunk_len - 1) * hidden, hidden)?;
+        rmsnorm(cuda, &mut scratch.norm, &last_row, output_norm, eps)?;
+        matvec_selected_ready(
+            cuda,
+            blas,
+            *int8_decode,
+            output,
+            &mut scratch.logits,
+            &scratch.norm,
+            &mut scratch.bf16_act,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
+            None,
+        )?;
+        let scale = branch_scale(*lm_head_multiplier);
+        if scale != 1.0 {
+            scale_f32_in_place(cuda, &mut scratch.logits, scale)?;
+        }
+        if *final_logit_softcap > 0.0 {
+            logit_softcap(cuda, &mut scratch.logits, *final_logit_softcap)?;
+        }
+        argmax_into_n(cuda, &scratch.logits, keep_vocab, &mut scratch.argmax_idx)?;
+        let mut idx = [0i32; 1];
+        scratch.argmax_idx.download_i32_prefix(cuda, &mut idx)?;
+        Ok(idx[0])
+    }
+
+    fn ar_argmax_all_rows(
+        &mut self,
+        batch: &mut Batch,
+        ss: &mut SigmaScratch,
+        rows: usize,
+    ) -> Result<Vec<i32>, DeviceError> {
+        let hidden = self.hidden;
+        let eps = self.model.rms_epsilon;
+        let keep_vocab = self.vocab;
+        let vocab_stride = self.model.output.rows;
+        let DeviceModel {
+            blas,
+            cuda,
+            output,
+            head_input,
+            lm_head_multiplier,
+            final_logit_softcap,
+            mma_terms,
+            ..
+        } = &self.model;
+        let DeviceHeadInput::Norm(output_norm) = head_input else {
+            return Err(unsupported("expected single-stream output_norm"));
+        };
+        rmsnorm_rows(
+            cuda,
+            &mut batch.normed,
+            &batch.x,
+            output_norm,
+            eps,
+            hidden,
+            rows,
+        )?;
+        let gemm = Gemm::new(cuda, blas, *mma_terms);
+        gemm.project(
+            Op::LmHead,
+            &mut batch.gemm,
+            output,
+            &batch.normed,
+            &mut ss.logits,
+            rows,
+        )?;
+        let total = rows * vocab_stride;
+        let scale = branch_scale(*lm_head_multiplier);
+        if scale != 1.0 {
+            scale_f32_in_place_n(cuda, &mut ss.logits, scale, total)?;
+        }
+        if *final_logit_softcap > 0.0 {
+            logit_softcap(cuda, &mut ss.logits, *final_logit_softcap)?;
+        }
+        argmax_rows_into(
+            cuda,
+            &ss.logits,
+            rows,
+            keep_vocab,
+            vocab_stride,
+            &mut ss.argmax,
+        )?;
+        let mut ids = vec![0i32; rows];
+        ss.argmax.download_i32_prefix(cuda, &mut ids)?;
+        Ok(ids)
+    }
+
+    /// Bidirectional block forward over host-supplied continuous rows `[n, hidden]`
+    /// attending to the committed prefix plus the block itself. Leaves `pos()`
+    /// and the KV cache untouched and returns the pre-output-norm residual stream.
+    pub fn block_cond(&mut self, rows: &[f32]) -> Result<Vec<f32>, DeviceError> {
+        self.run_host_block(rows, true, false)
+    }
+
+    /// Bidirectional block forward over host-supplied continuous rows `[n, hidden]`
+    /// with no prefix (unconditional CFG branch), keeping absolute positions
+    /// `pos..pos+n` for RoPE and Llama 4 query scaling.
+    pub fn block_isolated(&mut self, rows: &[f32]) -> Result<Vec<f32>, DeviceError> {
+        self.run_host_block(rows, false, false)
+    }
+
+    /// Packed CFG bidirectional block forward over `[2 * B, hidden]`: first `B`
+    /// rows attend to `prefix + first B`, second `B` rows attend only to
+    /// `second B`, sharing all weight projections in one pass.
+    pub fn block_guided(&mut self, rows: &[f32]) -> Result<Vec<f32>, DeviceError> {
+        self.run_host_block(rows, true, true)
+    }
+
+    fn run_host_block(
+        &mut self,
+        rows: &[f32],
+        with_prefix: bool,
+        guided: bool,
+    ) -> Result<Vec<f32>, DeviceError> {
+        let hidden = self.hidden;
+        if hidden == 0 || !rows.len().is_multiple_of(hidden) {
+            return Err(shape(
+                "sigma_block",
+                format!("{} values are not whole rows of {hidden}", rows.len()),
+            ));
+        }
+        let total = rows.len() / hidden;
+        if total == 0 || (guided && !total.is_multiple_of(2)) {
+            return Err(shape(
+                "sigma_block",
+                format!("invalid row count {total} (guided={guided})"),
+            ));
+        }
+        let block_len = if guided { total / 2 } else { total };
+        let pos = self.model.pos;
+        if with_prefix && pos + block_len > self.model.dims.max_context {
+            return Err(DeviceError::ContextExceeded {
+                pos: pos + block_len - 1,
+                max: self.model.dims.max_context,
+            });
+        }
+        let prefix_len = if with_prefix { pos } else { 0 };
+        let (cap, mut batch) = self.take_batch(total)?;
+        let res = (|| -> Result<Vec<f32>, DeviceError> {
+            batch.x.upload_f32_at(&self.model.cuda, 0, rows)?;
+            self.model
+                .run_staged_bidirectional_block(&mut batch, prefix_len, pos, block_len, guided)?;
+            let mut out = vec![0.0f32; total * hidden];
+            batch.x.download_f32_prefix(&self.model.cuda, &mut out)?;
+            Ok(out)
+        })();
+        self.put_batch(cap, batch);
+        res
+    }
+
+    /// One denoiser evaluation of a continuous block without advancing `pos()`.
+    ///
+    /// Matches CPU `Sigma::denoise` / `SigmaBackend::denoise_step`:
+    /// - `DeviceDenoiseNeed::Mean`: returns `x_cond` and `x_guided` (`[rows, embed_dim]` f64)
+    ///   computed entirely on device (no `[rows, vocab]` PCIe transfer).
+    /// - `DeviceDenoiseNeed::Argmax`: runs conditional branch only (`nfe = 1`) and
+    ///   returns greedy `argmax` (`[rows]`).
+    /// - `DeviceDenoiseNeed::Logits`: returns conditional `logits` (`[rows, vocab]`),
+    ///   `x_cond`, and `x_guided`.
+    pub fn denoise_step(
+        &mut self,
+        z: &[f64],
+        rows: usize,
+        gamma: f64,
+        x_sc: Option<&[f64]>,
+        guidance: f64,
+        need: DeviceDenoiseNeed,
+    ) -> Result<DeviceDenoise, DeviceError> {
+        let ed = self.embed_dim;
+        let hidden = self.hidden;
+        let vocab = self.vocab;
+        if rows == 0 || z.len() != rows * ed {
+            return Err(shape(
+                "denoise_step",
+                format!(
+                    "noise state of {} values is not {rows} rows of {ed}",
+                    z.len()
+                ),
+            ));
+        }
+        if let Some(sc) = x_sc
+            && sc.len() != rows * ed
+        {
+            return Err(shape(
+                "denoise_step",
+                format!(
+                    "self-conditioning of {} values is not {rows} rows of {ed}",
+                    sc.len()
+                ),
+            ));
+        }
+        let pos = self.model.pos;
+        if pos + rows > self.model.dims.max_context {
+            return Err(DeviceError::ContextExceeded {
+                pos: pos + rows - 1,
+                max: self.model.dims.max_context,
+            });
+        }
+
+        // Greedy readout never uses the unconditional CFG branch.
+        let run_guided = guidance != 1.0 && need != DeviceDenoiseNeed::Argmax;
+        let total_rows = if run_guided { rows * 2 } else { rows };
+
+        // VP identities in f64.
+        let alpha_sq = sigmoid_f64(-gamma);
+        let sigma_sq = sigmoid_f64(gamma);
+        let alpha = alpha_sq.sqrt();
+        let z_var = alpha_sq / ed as f64 + sigma_sq;
+        let inv = 1.0 / z_var.sqrt();
+        let x_in_host: Vec<f32> = z.iter().map(|&v| (v * inv) as f32).collect();
+
+        let (cap, mut batch) = self.take_batch(total_rows)?;
+        let mut ss = self.take_sigma_scratch(rows, total_rows)?;
+        let res = (|| -> Result<DeviceDenoise, DeviceError> {
+            let mut out = DeviceDenoise::default();
+            // 1. Continuous input prep directly into `batch.x` on device.
+            {
+                let cuda = &self.model.cuda;
+                let gemm = Gemm::new(cuda, &self.model.blas, self.model.mma_terms);
+                ss.x_in.upload_f32_at(cuda, 0, &x_in_host)?;
+                gemm.project(
+                    Op::Embed,
+                    &mut batch.gemm,
+                    &self.input_linear,
+                    &ss.x_in,
+                    &mut batch.x,
+                    rows,
+                )?;
+                if run_guided {
+                    copy_d2d(cuda, &batch.x, rows * hidden, &batch.x, 0, rows * hidden)?;
+                }
+                if !self.config.replaid_disable_time_conditioning {
+                    let embed = gamma_embed(gamma);
+                    ss.gamma_emb.upload_f32_at(cuda, 0, &embed)?;
+                    gemm.project(
+                        Op::Embed,
+                        &mut batch.gemm,
+                        &self.gamma_linear,
+                        &ss.gamma_emb,
+                        &mut ss.gamma_proj,
+                        1,
+                    )?;
+                    add_bias_rows(cuda, &mut batch.x, &ss.gamma_proj, total_rows, hidden)?;
+                }
+                if let Some(x_sc) = x_sc
+                    && let Some(sc_weight) = &self.selfcond_linear
+                {
+                    let scale = (ed as f64).sqrt();
+                    let scaled: Vec<f32> = x_sc.iter().map(|&v| (v * scale) as f32).collect();
+                    ss.x_sc.upload_f32_at(cuda, 0, &scaled)?;
+                    gemm.project(
+                        Op::Embed,
+                        &mut batch.gemm,
+                        sc_weight,
+                        &ss.x_sc,
+                        &mut batch.proj,
+                        rows,
+                    )?;
+                    // Self-conditioning applies to the conditional branch only.
+                    add_vectors_n(cuda, &mut batch.x, &batch.proj, rows * hidden)?;
+                }
+                if self.capture {
+                    out.h = vec![0.0f32; rows * hidden];
+                    batch.x.download_f32_prefix(cuda, &mut out.h)?;
+                }
+            }
+
+            // 2. Bidirectional backbone pass (all layers, reusing DeviceModel).
+            self.model
+                .run_staged_bidirectional_block(&mut batch, pos, pos, rows, run_guided)?;
+
+            // 3. Final RMSNorm + diffusion head projection + output prior + readout.
+            let cuda = &self.model.cuda;
+            let eps = self.model.rms_epsilon;
+            let DeviceHeadInput::Norm(output_norm) = &self.model.head_input else {
+                return Err(unsupported("expected single-stream output_norm"));
+            };
+            rmsnorm_rows(
+                cuda,
+                &mut batch.normed,
+                &batch.x,
+                output_norm,
+                eps,
+                hidden,
+                total_rows,
+            )?;
+            if self.capture {
+                out.hidden = vec![0.0f32; rows * hidden];
+                batch.normed.download_f32_prefix(cuda, &mut out.hidden)?;
+            }
+            let gemm = Gemm::new(cuda, &self.model.blas, self.model.mma_terms);
+            gemm.project(
+                Op::LmHead,
+                &mut batch.gemm,
+                &self.diffusion_head,
+                &batch.normed,
+                &mut ss.logits,
+                total_rows,
+            )?;
+
+            let vocab_stride = self.diffusion_head.rows;
+            if !self.config.replaid_disable_output_prior {
+                ss.z_dev.upload_f64_prefix_async(cuda, z)?;
+                sigma_add_prior(
+                    cuda,
+                    &mut ss.logits,
+                    &ss.z_dev,
+                    &self.e,
+                    rows,
+                    run_guided,
+                    vocab,
+                    vocab_stride,
+                    ed,
+                    alpha / sigma_sq,
+                )?;
+            }
+
+            match need {
+                DeviceDenoiseNeed::Argmax => {
+                    argmax_rows_into(cuda, &ss.logits, rows, vocab, vocab_stride, &mut ss.argmax)?;
+                    out.argmax = vec![0i32; rows];
+                    ss.argmax.download_i32_prefix(cuda, &mut out.argmax)?;
+                    out.nfe = 1;
+                }
+                DeviceDenoiseNeed::Mean | DeviceDenoiseNeed::Logits => {
+                    sigma_softmax_e(
+                        cuda,
+                        &ss.logits,
+                        &self.e,
+                        &mut ss.x_out,
+                        total_rows,
+                        vocab,
+                        vocab_stride,
+                        ed,
+                    )?;
+                    let mut x_all = vec![0.0f64; total_rows * ed];
+                    ss.x_out.download_f64_prefix(cuda, &mut x_all)?;
+                    if run_guided {
+                        let split = rows * ed;
+                        let (x_cond, x_uncond) = x_all.split_at(split);
+                        out.x_guided = x_uncond
+                            .iter()
+                            .zip(x_cond)
+                            .map(|(u, c)| u + guidance * (c - u))
+                            .collect();
+                        out.x_cond = x_cond.to_vec();
+                        out.nfe = 2;
+                    } else {
+                        out.x_guided = x_all.clone();
+                        out.x_cond = x_all;
+                        out.nfe = 1;
+                    }
+                    if need == DeviceDenoiseNeed::Logits {
+                        if vocab_stride == vocab {
+                            out.logits = vec![0.0f32; rows * vocab];
+                            ss.logits.download_f32_prefix(cuda, &mut out.logits)?;
+                        } else {
+                            let mut padded = vec![0.0f32; rows * vocab_stride];
+                            ss.logits.download_f32_prefix(cuda, &mut padded)?;
+                            out.logits = Vec::with_capacity(rows * vocab);
+                            for r in 0..rows {
+                                out.logits.extend_from_slice(
+                                    &padded[r * vocab_stride..r * vocab_stride + vocab],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        })();
+        self.put_batch(cap, batch);
+        self.sigma_scratch = Some(ss);
+        res
+    }
+}

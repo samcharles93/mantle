@@ -67,24 +67,24 @@
 use crate::{
     Blas, Cuda, CudaError, DeviceBuffer, GemmShape, Int8Decode, PrefillBias, Q8ChunkStaging,
     QkPrep, QkSide, QsaCompressBatchArgs, QuantActivation, QuantTarget, ResidualRmsNorm,
-    TableFormat, add_bias_rows, add_vectors, add_vectors_n, apply_rope_rows,
-    attention_inner_f16_cache, attention_inner_f16_cache_batch, attention_inner_mixed_cache,
-    attention_inner_mixed_cache_batch, attention_prefill_f16, attention_prefill_f16_supported,
-    attention_prefill_q8, attention_prefill_q8_ring, attn_gate_scale, convert_f32_to_bf16_n,
-    copy_strided_rows, deltanet_conv_silu_batch, deltanet_conv_silu_decode_batch_ptrs,
-    deltanet_decode_batch_ptrs, deltanet_prefill_batch, deltanet_prefill_chunked,
-    deltanet_step_gated_quant_batch_ptrs, logit_softcap, qsa_compress_blocks_batch,
-    qsa_prep_queries_batch, qsa_update_tail_batch, quant_batch_mma_supported,
-    quant_matvec_cached_batch, quant_matvec_cached_batch_mma_hilo, quant_matvec_k4_batch,
-    quant_matvec_k4_batch_mma_hilo, quant_matvec_k4_gate_up_act_batch_mma, quant_matvec_q4_batch,
-    quant_matvec_q4_batch_mma_hilo, quant_matvec_q4_gate_up_act_batch_mma,
+    SigmaBlockAttnArgs, SigmaPrefixKv, TableFormat, add_bias_rows, add_vectors, add_vectors_n,
+    apply_rope_rows, attention_inner_f16_cache, attention_inner_f16_cache_batch,
+    attention_inner_mixed_cache, attention_inner_mixed_cache_batch, attention_prefill_f16,
+    attention_prefill_f16_supported, attention_prefill_q8, attention_prefill_q8_ring,
+    attn_gate_scale, convert_f32_to_bf16_n, copy_strided_rows, deltanet_conv_silu_batch,
+    deltanet_conv_silu_decode_batch_ptrs, deltanet_decode_batch_ptrs, deltanet_prefill_batch,
+    deltanet_prefill_chunked, deltanet_step_gated_quant_batch_ptrs, logit_softcap,
+    qsa_compress_blocks_batch, qsa_prep_queries_batch, qsa_update_tail_batch,
+    quant_batch_mma_supported, quant_matvec_cached_batch, quant_matvec_cached_batch_mma_hilo,
+    quant_matvec_k4_batch, quant_matvec_k4_batch_mma_hilo, quant_matvec_k4_gate_up_act_batch_mma,
+    quant_matvec_q4_batch, quant_matvec_q4_batch_mma_hilo, quant_matvec_q4_gate_up_act_batch_mma,
     quant_matvec_table_batch, quant_matvec_table_batch_mma_hilo,
     quant_matvec_table_gate_up_act_batch_mma, quant_reuse_next, repeat_streams_rows, rmsnorm,
     rmsnorm_gated_heads, rmsnorm_gated_heads_quant_opt, rmsnorm_rows, round_bf16_n, scale_add,
-    scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise_batch,
-    shortconv_depthwise_decode_batch_ptrs, shortconv_state_rotate, split_fused_q_gate,
-    store_kv_f16_row, store_kv_f16_rows, store_kv_pairs_q8_row_broadcast, store_kv_q8_rows,
-    stream_write_back_rows, upload_device_ptrs,
+    scale_f32_in_place, scale_f32_in_place_n, scale_rows_llama4, shortconv_depthwise_batch,
+    shortconv_depthwise_decode_batch_ptrs, shortconv_state_rotate, sigma_block_attention,
+    split_fused_q_gate, store_kv_f16_row, store_kv_f16_rows, store_kv_pairs_q8_row_broadcast,
+    store_kv_q8_rows, stream_write_back_rows, upload_device_ptrs,
 };
 
 use super::cost;
@@ -98,8 +98,8 @@ use super::{
     DeviceKvStorage, DeviceKvType, DeviceLayer, DeviceModel, DevicePerLayerInputs,
     DeviceSequenceState, DeviceShortConv, MmaTerms, MoeBatchScratch, Resident, ResidentLayout,
     Scratch, ShortConvRollback, SparseQsaArgs, apply_activation_mul, attend_sparse_qsa_row,
-    branch_scale, host_embedding_row, lm_head_quantised_width, matvec_selected_ready, shape,
-    unsupported,
+    branch_scale, host_embedding_row, llama4_scale_at, lm_head_quantised_width,
+    matvec_selected_ready, shape, unsupported,
 };
 use crate::nvtx::nvtx_range;
 use crate::profile::{Compute, Cost, Op, Stage, StageGuard, span};
@@ -506,8 +506,10 @@ impl DeviceModel {
             let owned_end = self.owned_layer_end();
             let mut target = CudaBatchTarget::Decode { seqs };
             self.prefill_owned_layers_target(
-                tokens,
-                None,
+                BatchInput::Tokens {
+                    tokens,
+                    embeds: None,
+                },
                 &mut decode_cache.batch,
                 owned_end,
                 target.reborrow(),
@@ -587,8 +589,10 @@ impl DeviceModel {
         let rows = (|| {
             let owned_end = self.owned_layer_end();
             self.prefill_owned_layers_target(
-                tokens,
-                None,
+                BatchInput::Tokens {
+                    tokens,
+                    embeds: None,
+                },
                 &mut cache.batch,
                 owned_end,
                 CudaBatchTarget::Prefill { start_pos: start },
@@ -985,7 +989,7 @@ impl DeviceModel {
 
     /// First layer of the shared-KV suffix, or the layer count when every layer
     /// owns its KV.
-    fn owned_layer_end(&self) -> usize {
+    pub(super) fn owned_layer_end(&self) -> usize {
         self.layers
             .iter()
             .position(|layer| layer.attention.as_ref().is_some_and(|a| !a.owns_kv))
@@ -1005,8 +1009,7 @@ impl DeviceModel {
         let owned_end = self.owned_layer_end();
         let start_pos = self.pos;
         self.prefill_owned_layers_target(
-            tokens,
-            embeds,
+            BatchInput::Tokens { tokens, embeds },
             batch,
             owned_end,
             CudaBatchTarget::Prefill { start_pos },
@@ -1115,8 +1118,10 @@ impl DeviceModel {
         let owned_end = self.owned_layer_end();
         let run_res = (|| -> Result<mantle_engine::d1::SlotReadout, DeviceError> {
             self.prefill_owned_layers_target(
-                tokens,
-                None,
+                BatchInput::Tokens {
+                    tokens,
+                    embeds: None,
+                },
                 &mut batch,
                 owned_end,
                 CudaBatchTarget::Prefill { start_pos: 0 },
@@ -1215,19 +1220,98 @@ impl DeviceModel {
         Ok(readout)
     }
 
+    /// Runs all layers causally on `tokens`, writing KV and advancing `self.pos`,
+    /// leaving the pre-output-norm residual stream `[tokens.len(), hidden]` in
+    /// `batch.x` without invoking `lm_head`.
+    pub(super) fn encode_clean_chunk(
+        &mut self,
+        tokens: &[u32],
+        batch: &mut Batch,
+    ) -> Result<(), DeviceError> {
+        let n = tokens.len();
+        if n == 0 {
+            return Err(shape("encode_clean", "no tokens to encode"));
+        }
+        if self.pos + n > self.dims.max_context {
+            return Err(DeviceError::ContextExceeded {
+                pos: self.pos + n - 1,
+                max: self.dims.max_context,
+            });
+        }
+        let vocab = self.embedding.rows();
+        if let Some(&token) = tokens.iter().find(|&&token| token as usize >= vocab) {
+            return Err(DeviceError::TokenOutOfRange { token, vocab });
+        }
+        let owned_end = self.owned_layer_end();
+        if owned_end != self.layers.len() {
+            return Err(unsupported(
+                "encode_clean_chunk requires all layers to own KV caches",
+            ));
+        }
+        batch.n = n;
+        let start_pos = self.pos;
+        self.prefill_owned_layers_target(
+            BatchInput::Tokens {
+                tokens,
+                embeds: None,
+            },
+            batch,
+            owned_end,
+            CudaBatchTarget::Prefill { start_pos },
+            false,
+            None,
+        )?;
+        self.pos += n;
+        Ok(())
+    }
+
+    /// Runs all layers non-causally over continuous rows already staged in
+    /// `batch.x` without writing KV caches or advancing `self.pos`.
+    ///
+    /// Leaves the pre-output-norm residual stream in `batch.x`.
+    pub(super) fn run_staged_bidirectional_block(
+        &mut self,
+        batch: &mut Batch,
+        prefix_len: usize,
+        pos_start: usize,
+        block_len: usize,
+        guided: bool,
+    ) -> Result<(), DeviceError> {
+        let owned_end = self.owned_layer_end();
+        if owned_end != self.layers.len() {
+            return Err(unsupported(
+                "bidirectional block forward requires all layers to own KV caches",
+            ));
+        }
+        let rows = if guided { block_len * 2 } else { block_len };
+        batch.n = rows;
+        self.prefill_owned_layers_target(
+            BatchInput::Staged { rows },
+            batch,
+            owned_end,
+            CudaBatchTarget::BidirectionalBlock {
+                prefix_len,
+                pos_start,
+                block_len,
+                guided,
+            },
+            false,
+            None,
+        )
+    }
+
     /// Embeddings, per-layer inputs and layers `..owned_end` over the batch.
     #[allow(clippy::too_many_arguments)]
     fn prefill_owned_layers_target(
         &mut self,
-        tokens: &[u32],
-        embeds: Option<&[Option<Vec<f32>>]>,
+        input: BatchInput<'_>,
         batch: &mut Batch,
         owned_end: usize,
         mut target: CudaBatchTarget<'_, '_>,
         stream_experts: bool,
         ranges: Option<&DeviceBuffer>,
     ) -> Result<(), DeviceError> {
-        let n = tokens.len();
+        let n = input.len();
         let DeviceModel {
             blas,
             cuda,
@@ -1251,36 +1335,39 @@ impl DeviceModel {
         let hidden = dims.hidden;
         let start_pos = match &target {
             CudaBatchTarget::Prefill { start_pos } => *start_pos,
+            CudaBatchTarget::BidirectionalBlock { pos_start, .. } => *pos_start,
             CudaBatchTarget::Decode { .. } => 0,
         };
         let eps = *rms_epsilon;
         let gemm = Gemm::new(cuda, blas, *mma_terms);
 
         let _chunk = nvtx_range!("prefill chunk [{n} tokens at {start_pos}]");
-        // Embeddings: gathered and scaled on the host, one upload.
-        let embed_range = span!(cuda, Op::Embed, Cost::traffic(0), "embed [{n}x{hidden}]");
-        let mut host = vec![0.0f32; n * hidden];
-        let mut row = Vec::new();
-        for (index, &token) in tokens.iter().enumerate() {
-            if let Some(input) = embeds.and_then(|rows| rows[index].as_ref()) {
-                row.clone_from(input);
-            } else {
-                host_embedding_row(embedding, token, &mut row)?;
-            }
-            if *embedding_multiplier != 0.0 && *embedding_multiplier != 1.0 {
-                for value in &mut row {
-                    *value *= *embedding_multiplier;
+        if let BatchInput::Tokens { tokens, embeds } = input {
+            // Embeddings: gathered and scaled on the host, one upload.
+            let embed_range = span!(cuda, Op::Embed, Cost::traffic(0), "embed [{n}x{hidden}]");
+            let mut host = vec![0.0f32; n * hidden];
+            let mut row = Vec::new();
+            for (index, &token) in tokens.iter().enumerate() {
+                if let Some(input_row) = embeds.and_then(|rows| rows[index].as_ref()) {
+                    row.clone_from(input_row);
+                } else {
+                    host_embedding_row(embedding, token, &mut row)?;
                 }
-            }
-            if *mu_p_scale != 1.0 {
-                for value in &mut row {
-                    *value *= *mu_p_scale;
+                if *embedding_multiplier != 0.0 && *embedding_multiplier != 1.0 {
+                    for value in &mut row {
+                        *value *= *embedding_multiplier;
+                    }
                 }
+                if *mu_p_scale != 1.0 {
+                    for value in &mut row {
+                        *value *= *mu_p_scale;
+                    }
+                }
+                host[index * hidden..(index + 1) * hidden].copy_from_slice(&row);
             }
-            host[index * hidden..(index + 1) * hidden].copy_from_slice(&row);
+            batch.x.upload_f32_at(cuda, 0, &host)?;
+            drop(embed_range);
         }
-        batch.x.upload_f32_at(cuda, 0, &host)?;
-        drop(embed_range);
         if let CudaBatchTarget::Decode { seqs } = &target {
             if let Some(conv_scratch) = &batch.conv
                 && let Some(ptrs_buf) = &conv_scratch.state_ptrs
@@ -1332,7 +1419,9 @@ impl DeviceModel {
         if let Some(bs) = &mut batch.streams {
             repeat_streams_rows(cuda, &mut bs.state, &batch.x, hidden, dims.streams, n)?;
         }
-        if let Some(per_layer) = per_layer.as_ref() {
+        if let Some(per_layer) = per_layer.as_ref()
+            && let BatchInput::Tokens { tokens, .. } = input
+        {
             let _range = span!(
                 cuda,
                 Op::PerLayerInputs,
@@ -1413,7 +1502,9 @@ impl DeviceModel {
                             .streams
                             .as_mut()
                             .ok_or_else(|| shape("streams", "missing batch stream scratch"))?;
-                        if let Some(ngram) = &mut layer.ngram_embed {
+                        if let Some(ngram) = &mut layer.ngram_embed
+                            && let BatchInput::Tokens { tokens, .. } = input
+                        {
                             if std::mem::take(&mut pending_wb) {
                                 stream_write_back_rows(
                                     cuda,
@@ -2026,12 +2117,36 @@ pub(super) struct DecodeBatchCache {
     logits: DeviceBuffer,
 }
 
+enum BatchInput<'a> {
+    Tokens {
+        tokens: &'a [u32],
+        embeds: Option<&'a [Option<Vec<f32>>]>,
+    },
+    /// Continuous rows (`rows * hidden` f32) already staged in `batch.x`.
+    Staged { rows: usize },
+}
+
+impl BatchInput<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Tokens { tokens, .. } => tokens.len(),
+            Self::Staged { rows } => *rows,
+        }
+    }
+}
+
 enum CudaBatchTarget<'a, 'b> {
     Prefill {
         start_pos: usize,
     },
     Decode {
         seqs: &'a mut [&'b mut DeviceSequenceState],
+    },
+    BidirectionalBlock {
+        prefix_len: usize,
+        pos_start: usize,
+        block_len: usize,
+        guided: bool,
     },
 }
 
@@ -2042,17 +2157,28 @@ impl<'b> CudaBatchTarget<'_, 'b> {
                 start_pos: *start_pos,
             },
             Self::Decode { seqs } => CudaBatchTarget::Decode { seqs },
+            Self::BidirectionalBlock {
+                prefix_len,
+                pos_start,
+                block_len,
+                guided,
+            } => CudaBatchTarget::BidirectionalBlock {
+                prefix_len: *prefix_len,
+                pos_start: *pos_start,
+                block_len: *block_len,
+                guided: *guided,
+            },
         }
     }
 }
 
-struct Batch {
-    n: usize,
+pub(super) struct Batch {
+    pub(super) n: usize,
     /// Residual stream.
-    x: DeviceBuffer,
-    normed: DeviceBuffer,
+    pub(super) x: DeviceBuffer,
+    pub(super) normed: DeviceBuffer,
     /// Attention or short-conv block output.
-    proj: DeviceBuffer,
+    pub(super) proj: DeviceBuffer,
     /// FFN down projection.
     down: DeviceBuffer,
     /// Output of a sandwich norm.
@@ -2080,12 +2206,12 @@ struct Batch {
     /// Present when a q8 cache has a sliding-window layer, whose ring a long
     /// chunk can wrap.
     q8_ring: Option<Q8ChunkStaging>,
-    gemm: GemmScratch,
+    pub(super) gemm: GemmScratch,
     moe: MoeBatchScratch,
 }
 
 impl Batch {
-    fn new(
+    pub(super) fn new(
         cuda: &Cuda,
         model: &DeviceModel,
         n: usize,
@@ -3928,6 +4054,86 @@ fn run_attention_batch(
                 eps,
             }
             .run_rows(cuda, n)?;
+            if let Some((beta, original_max)) = attention.llama4_query_scale
+                && (start_pos + n) as i64 > original_max
+            {
+                scale_rows_llama4(cuda, q_normed, n, n, q_dim, start_pos, beta, original_max)?;
+            }
+        }
+        CudaBatchTarget::BidirectionalBlock {
+            pos_start,
+            block_len,
+            guided,
+            ..
+        } => {
+            let _prep_range = span!(
+                cuda,
+                Op::QkNormRope,
+                cost::qk_prep(attention, n, n_head),
+                "L{layer} qk_prep_block [{n}x{}]",
+                n_head + attention.kv_heads
+            );
+            let rope_half = if attention.apply_rope {
+                attention.rope_half
+            } else {
+                0
+            };
+            let run_half = |q_in: &DeviceBuffer,
+                            q_out: &mut DeviceBuffer,
+                            k_in: &DeviceBuffer,
+                            k_out: &mut DeviceBuffer,
+                            rows: usize|
+             -> Result<(), CudaError> {
+                QkPrep {
+                    q: QkSide {
+                        input: q_in,
+                        output: q_out,
+                        bias: attention.q_bias.as_ref(),
+                        norm_weight: attention.q_norm.as_ref(),
+                        heads: n_head,
+                    },
+                    k: Some(QkSide {
+                        input: k_in,
+                        output: k_out,
+                        bias: attention.k_bias.as_ref(),
+                        norm_weight: attention.k_norm.as_ref(),
+                        heads: attention.kv_heads,
+                    }),
+                    head_dim: attention.head_dim,
+                    rope_half,
+                    inv_freq: &attention.rope_inv_freq,
+                    pos: *pos_start,
+                    rope_scale: attention.rope_scale,
+                    eps,
+                }
+                .run_rows(cuda, rows)
+            };
+            if *guided {
+                let half_q = block_len * q_dim;
+                let half_kv = block_len * kv_stride;
+                run_half(q, q_normed, k, k_normed, *block_len)?;
+                let q_in2 = q.view(half_q, half_q)?;
+                let mut q_out2 = q_normed.view(half_q, half_q)?;
+                let k_in2 = k.view(half_kv, half_kv)?;
+                let mut k_out2 = k_normed.view(half_kv, half_kv)?;
+                run_half(&q_in2, &mut q_out2, &k_in2, &mut k_out2, *block_len)?;
+            } else {
+                run_half(q, q_normed, k, k_normed, n)?;
+            }
+            if let Some((beta, original_max)) = attention.llama4_query_scale
+                && (*pos_start + *block_len) as i64 > original_max
+            {
+                scale_rows_llama4(
+                    cuda,
+                    q_normed,
+                    n,
+                    *block_len,
+                    q_dim,
+                    *pos_start,
+                    beta,
+                    original_max,
+                )?;
+            }
         }
         CudaBatchTarget::Decode { seqs } => {
             let has_bias = attention.q_bias.is_some() || attention.k_bias.is_some();
@@ -4007,6 +4213,15 @@ fn run_attention_batch(
                     )?;
                 }
             }
+            if let Some((beta, original_max)) = attention.llama4_query_scale {
+                for (row, seq) in seqs.iter().enumerate() {
+                    let factor = llama4_scale_at(beta, original_max, seq.pos);
+                    if factor != 1.0 {
+                        let mut q_view = q_normed.view(row * q_dim, q_dim)?;
+                        scale_f32_in_place_n(cuda, &mut q_view, factor, q_dim)?;
+                    }
+                }
+            }
         }
     }
 
@@ -4059,6 +4274,65 @@ fn run_attention_batch(
                 (q_normed, k_normed, v, attn),
             )?;
         }
+    } else if let CudaBatchTarget::BidirectionalBlock {
+        prefix_len,
+        block_len,
+        guided,
+        ..
+    } = target
+    {
+        let _attn_range = span!(
+            cuda,
+            Op::Attention,
+            cost::attention(attention, cache, n_head, n, prefix_len, Compute::Fp32),
+            "L{layer} attn sigma_block [{n}x{n_head}h d{}]",
+            attention.head_dim
+        );
+        let prefix = if prefix_len == 0 {
+            SigmaPrefixKv::None
+        } else {
+            match &cache.storage {
+                DeviceKvStorage::F16 { k, v } => SigmaPrefixKv::F16 {
+                    k,
+                    v,
+                    cache_len: cache.cache_len,
+                },
+                DeviceKvStorage::Q8 {
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                    blocks_per_row,
+                } => SigmaPrefixKv::Q8 {
+                    k,
+                    v,
+                    k_scales,
+                    v_scales,
+                    blocks_per_row: *blocks_per_row,
+                    cache_len: cache.cache_len,
+                },
+            }
+        };
+        sigma_block_attention(
+            cuda,
+            SigmaBlockAttnArgs {
+                q: q_normed,
+                k_blk: k_normed,
+                v_blk: v,
+                prefix,
+                out: attn,
+                block_len,
+                prefix_len,
+                guided,
+                kv_stride,
+                head_dim: attention.head_dim,
+                n_head,
+                kv_heads: attention.kv_heads,
+                scale: attention.scale,
+                softcap,
+                window: attention.window,
+            },
+        )?;
     } else if let Some(qsa) = sparse_qsa {
         if cache.ring || start_pos + n > cache.cache_len {
             return Err(unsupported(format!(

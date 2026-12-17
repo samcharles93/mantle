@@ -23,10 +23,12 @@
 //! than the tolerance.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use mantle_engine::diffusion::{
-    GammaBounds, InjectedNoise, LastStep, SampleConfig, Sampler, Sigma, SpecConfig,
-    SplitMix64Noise, StepObserver, TimeSchedule,
+    DenoiseProgress, GammaBounds, GenerateHooks, InjectedNoise, LastStep, SampleConfig, Sampler,
+    Sigma, SpecConfig, SplitMix64Noise, StepObserver, TimeSchedule,
 };
 use mantle_engine::loader::open_container;
 use mantle_ops::norm::rms_norm;
@@ -626,6 +628,7 @@ fn the_ddim_run_replays_the_reference_from_its_noise() {
         last_step: LastStep::Argmax,
         gamma_bounds: GammaBounds::Checkpoint,
         time_rho: 7.0,
+        self_conditioning: None,
     };
     let mut blocks: Vec<Vec<i32>> = Vec::new();
     let (tokens, stats) = sigma
@@ -902,4 +905,414 @@ fn the_fixture_notices_a_removed_mechanism() {
          logits, guidance {guided_shift:e} on x_guided against bounds {LOGIT_TOL:e} and \
          {X_GUIDED_TOL:e}"
     );
+}
+
+#[test]
+fn per_nfe_cancellation_and_progress_work_in_diffusion() {
+    let fixture = fixture();
+    let prompt = &fixture.ddim.prompt_ids;
+    let config = SampleConfig {
+        steps: 3,
+        block_length: 4,
+        sampler: Sampler::Ddim,
+        time_schedule: TimeSchedule::LogSnr,
+        cfg: 1.0,
+        score_temp: 1.0,
+        last_step: LastStep::Argmax,
+        gamma_bounds: GammaBounds::Checkpoint,
+        time_rho: 7.0,
+        self_conditioning: None,
+    };
+
+    // Uncancelled baseline: 2 blocks * (3 + 1) = 8 progress steps.
+    let mut baseline = Sigma::load(tiny_path(), 0).expect("load sigma");
+    let mut seen: Vec<DenoiseProgress> = Vec::new();
+    let mut noise = SplitMix64Noise::new(42);
+    let mut on_progress = |p: DenoiseProgress| seen.push(p);
+    let mut hooks = GenerateHooks {
+        cancel: None,
+        on_progress: Some(&mut on_progress),
+    };
+    let (full_tokens, full_stats) = baseline
+        .generate_with_hooks(prompt, 8, &config, &mut noise, &mut |_| true, &mut hooks)
+        .expect("baseline generate");
+    assert_eq!(full_tokens.len(), 8);
+    assert_eq!(full_stats.blocks, 2);
+    assert!(!full_stats.cancelled);
+    assert!(
+        full_stats.prompt_duration > Duration::ZERO,
+        "fresh prompt encode should record positive prompt_duration"
+    );
+    assert_eq!(
+        seen.len(),
+        8,
+        "expected 2 blocks * 4 steps = 8 progress calls"
+    );
+    for (idx, p) in seen.iter().enumerate() {
+        assert_eq!(p.block_index, idx / 4);
+        assert_eq!(p.step, idx % 4);
+        assert_eq!(p.total_steps, 4);
+        assert_eq!(p.mode, "diffusion");
+    }
+
+    // Cancel mid-way through block 1 (step 2 of 4): block 0 tokens must be
+    // returned intact, block 1 aborted before readout, and KV cache consistent.
+    let mut sigma = Sigma::load(tiny_path(), 0).expect("load sigma");
+    let cancel = AtomicBool::new(false);
+    let mut progress_count = 0usize;
+    let mut on_progress = |p: DenoiseProgress| {
+        progress_count += 1;
+        if p.block_index == 1 && p.step == 2 {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    };
+    let mut hooks = GenerateHooks {
+        cancel: Some(&cancel),
+        on_progress: Some(&mut on_progress),
+    };
+    let mut noise = SplitMix64Noise::new(42);
+    let (partial_tokens, partial_stats) = sigma
+        .generate_with_hooks(prompt, 8, &config, &mut noise, &mut |_| true, &mut hooks)
+        .expect("cancelled generate");
+    assert!(partial_stats.cancelled);
+    assert_eq!(partial_stats.blocks, 1);
+    assert_eq!(partial_tokens, full_tokens[..4]);
+    assert_eq!(
+        progress_count, 7,
+        "4 steps in block 0 + steps 0,1,2 in block 1"
+    );
+    assert_eq!(
+        partial_stats.nfe, 6,
+        "4 NFE in block 0 + 2 NFE in block 1 before step 2 was aborted"
+    );
+    assert_eq!(sigma.cached_tokens().len(), sigma.model.position());
+
+    // Pre-cancelled flag aborts immediately with zero NFEs and zero tokens.
+    let pre_cancel = AtomicBool::new(true);
+    let mut hooks = GenerateHooks {
+        cancel: Some(&pre_cancel),
+        on_progress: None,
+    };
+    let mut noise = SplitMix64Noise::new(42);
+    let (empty, empty_stats) = sigma
+        .generate_with_hooks(prompt, 8, &config, &mut noise, &mut |_| true, &mut hooks)
+        .expect("pre-cancelled generate");
+    assert!(empty.is_empty());
+    assert!(empty_stats.cancelled);
+    assert_eq!(empty_stats.nfe, 0);
+}
+
+#[test]
+fn per_nfe_cancellation_and_progress_work_in_speculative() {
+    let fixture = fixture();
+    let prompt = &fixture.ar_short.prompt_ids;
+    let config = SpecConfig {
+        draft_width: 4,
+        diffusion_calls: 2,
+        gamma_bounds: GammaBounds::Checkpoint,
+    };
+
+    let mut baseline = Sigma::load(tiny_path(), 0).expect("load sigma");
+    let mut events: Vec<DenoiseProgress> = Vec::new();
+    let mut on_progress = |p: DenoiseProgress| events.push(p);
+    let mut hooks = GenerateHooks {
+        cancel: None,
+        on_progress: Some(&mut on_progress),
+    };
+    let mut noise = SplitMix64Noise::new(99);
+    let (full_tokens, full_stats) = baseline
+        .generate_speculative_with_hooks(prompt, 6, &config, &mut noise, &mut |_| true, &mut hooks)
+        .expect("baseline spec");
+    assert_eq!(full_tokens, fixture.ar_short.ids[..6]);
+    assert!(!full_stats.cancelled);
+    assert!(full_stats.prompt_duration > Duration::ZERO);
+    // Each round emits `diffusion_calls` spec_draft steps followed by 1 spec_verify step.
+    assert_eq!(events.len(), full_stats.rounds * 3);
+    for r in 0..full_stats.rounds {
+        assert_eq!(
+            events[r * 3],
+            DenoiseProgress {
+                block_index: r,
+                step: 0,
+                total_steps: 2,
+                mode: "spec_draft",
+            }
+        );
+        assert_eq!(
+            events[r * 3 + 1],
+            DenoiseProgress {
+                block_index: r,
+                step: 1,
+                total_steps: 2,
+                mode: "spec_draft",
+            }
+        );
+        assert_eq!(
+            events[r * 3 + 2],
+            DenoiseProgress {
+                block_index: r,
+                step: 0,
+                total_steps: 1,
+                mode: "spec_verify",
+            }
+        );
+    }
+
+    // Cancel during draft step 1 of round 1 (after round 0 committed).
+    assert!(
+        full_stats.rounds >= 2,
+        "need at least 2 rounds to cancel mid-round 1"
+    );
+    let mut sigma = Sigma::load(tiny_path(), 0).expect("load sigma");
+    let cancel = AtomicBool::new(false);
+    let mut on_progress = |p: DenoiseProgress| {
+        if p.block_index == 1 && p.mode == "spec_draft" && p.step == 1 {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    };
+    let mut hooks = GenerateHooks {
+        cancel: Some(&cancel),
+        on_progress: Some(&mut on_progress),
+    };
+    let mut noise = SplitMix64Noise::new(99);
+    let (partial_tokens, partial_stats) = sigma
+        .generate_speculative_with_hooks(prompt, 6, &config, &mut noise, &mut |_| true, &mut hooks)
+        .expect("cancelled spec");
+    assert!(partial_stats.cancelled);
+    assert_eq!(partial_stats.rounds, 1);
+    assert!(!partial_tokens.is_empty());
+    assert!(partial_tokens.len() < full_tokens.len());
+    assert_eq!(partial_tokens, full_tokens[..partial_tokens.len()]);
+    assert_eq!(sigma.cached_tokens().len(), sigma.model.position());
+}
+
+#[test]
+fn multi_turn_prefix_kv_reuse_matches_fresh_reset_in_diffusion_and_spec() {
+    let fixture = fixture();
+    let prompt1 = &fixture.ddim.prompt_ids;
+    let config = SampleConfig {
+        steps: 3,
+        block_length: 4,
+        sampler: Sampler::Ddim,
+        time_schedule: TimeSchedule::LogSnr,
+        cfg: 2.0,
+        score_temp: 1.0,
+        last_step: LastStep::Argmax,
+        gamma_bounds: GammaBounds::Checkpoint,
+        time_rho: 7.0,
+        self_conditioning: None,
+    };
+
+    // --- Diffusion multi-turn reuse ---
+    let mut reused = Sigma::load(tiny_path(), 0).expect("load sigma");
+    let mut noise1 = SplitMix64Noise::new(101);
+    // Generate 2 blocks so block 0 is committed into KV cache.
+    let (turn1_tokens, stats1) = reused
+        .generate(prompt1, 8, &config, &mut noise1, &mut |_| true)
+        .expect("turn 1");
+    assert_eq!(turn1_tokens.len(), 8);
+    assert!(stats1.prompt_duration > Duration::ZERO);
+    // prompt1 + block 0 (4 tokens) are committed; block 1 broke before commit.
+    assert_eq!(reused.cached_tokens().len(), prompt1.len() + 4);
+    assert_eq!(reused.model.position(), prompt1.len() + 4);
+
+    // Turn 2 extends prompt1 + turn1_tokens + 2 new user tokens.
+    let mut prompt2 = prompt1.clone();
+    prompt2.extend_from_slice(&turn1_tokens);
+    prompt2.extend_from_slice(&[3, 7]);
+    let mut noise2_reused = SplitMix64Noise::new(202);
+    let (turn2_reused, stats2_reused) = reused
+        .generate(&prompt2, 8, &config, &mut noise2_reused, &mut |_| true)
+        .expect("turn 2 reused");
+    assert!(stats2_reused.prompt_duration > Duration::ZERO);
+
+    // Fresh reset baseline on prompt2 with identical noise must be bit-identical.
+    let mut fresh = Sigma::load(tiny_path(), 0).expect("load sigma");
+    fresh.reset();
+    assert!(fresh.cached_tokens().is_empty());
+    assert_eq!(fresh.model.position(), 0);
+    let mut noise2_fresh = SplitMix64Noise::new(202);
+    let (turn2_fresh, _) = fresh
+        .generate(&prompt2, 8, &config, &mut noise2_fresh, &mut |_| true)
+        .expect("turn 2 fresh");
+    assert_eq!(
+        turn2_reused, turn2_fresh,
+        "prefix KV reuse diverged from fresh reset on turn 2"
+    );
+
+    // Re-running an exact prefix already in KV cache encodes zero delta tokens.
+    let cached_prefix: Vec<i32> = reused.cached_tokens().to_vec();
+    let mut noise_exact_a = SplitMix64Noise::new(303);
+    let (exact_reused, exact_stats) = reused
+        .generate(&cached_prefix, 4, &config, &mut noise_exact_a, &mut |_| {
+            true
+        })
+        .expect("exact prefix reuse");
+    assert_eq!(
+        exact_stats.prompt_duration,
+        Duration::ZERO,
+        "zero delta tokens should take zero prompt_duration"
+    );
+    fresh.reset();
+    let mut noise_exact_b = SplitMix64Noise::new(303);
+    let (exact_fresh, _) = fresh
+        .generate(&cached_prefix, 4, &config, &mut noise_exact_b, &mut |_| {
+            true
+        })
+        .expect("exact prefix fresh");
+    assert_eq!(exact_reused, exact_fresh);
+
+    // Diverging prompt sharing only the first 2 tokens rewinds cleanly.
+    let mut prompt3 = prompt1[..2].to_vec();
+    prompt3.extend_from_slice(&[5, 9, 11]);
+    let mut noise3_a = SplitMix64Noise::new(404);
+    let (div_reused, _) = reused
+        .generate(&prompt3, 4, &config, &mut noise3_a, &mut |_| true)
+        .expect("diverging prefix reuse");
+    fresh.reset();
+    let mut noise3_b = SplitMix64Noise::new(404);
+    let (div_fresh, _) = fresh
+        .generate(&prompt3, 4, &config, &mut noise3_b, &mut |_| true)
+        .expect("diverging prefix fresh");
+    assert_eq!(div_reused, div_fresh);
+
+    // External `model.reset()` tampering must be detected cleanly without corruption.
+    reused.model.reset();
+    let mut noise4_a = SplitMix64Noise::new(505);
+    let (after_tamper, _) = reused
+        .generate(&prompt3, 4, &config, &mut noise4_a, &mut |_| true)
+        .expect("after external reset");
+    fresh.reset();
+    let mut noise4_b = SplitMix64Noise::new(505);
+    let (after_fresh, _) = fresh
+        .generate(&prompt3, 4, &config, &mut noise4_b, &mut |_| true)
+        .expect("after fresh reset");
+    assert_eq!(after_tamper, after_fresh);
+
+    // --- Self-speculative multi-turn reuse + boxed SigmaSession parity ---
+    let spec_cfg = SpecConfig {
+        draft_width: 4,
+        diffusion_calls: 1,
+        gamma_bounds: GammaBounds::Checkpoint,
+    };
+    let mut session = Sigma::from_backend(Box::new(Sigma::load(tiny_path(), 0).expect("load")));
+    let sp1 = &fixture.ar_short.prompt_ids;
+    let mut sn1 = SplitMix64Noise::new(606);
+    let (s_turn1, _) = session
+        .generate_speculative(sp1, 4, &spec_cfg, &mut sn1, &mut |_| true)
+        .expect("spec turn 1");
+    assert_eq!(s_turn1, fixture.ar_short.ids[..4]);
+
+    let mut sp2 = sp1.clone();
+    sp2.extend_from_slice(&s_turn1);
+    sp2.extend_from_slice(&[2, 6]);
+    let mut sn2_a = SplitMix64Noise::new(707);
+    let (s_turn2_reused, _) = session
+        .generate_speculative(&sp2, 6, &spec_cfg, &mut sn2_a, &mut |_| true)
+        .expect("spec turn 2 reused");
+
+    let mut fresh_spec = Sigma::load(tiny_path(), 0).expect("load");
+    let mut sn2_b = SplitMix64Noise::new(707);
+    let (s_turn2_fresh, _) = fresh_spec
+        .generate_speculative(&sp2, 6, &spec_cfg, &mut sn2_b, &mut |_| true)
+        .expect("spec turn 2 fresh");
+    assert_eq!(
+        s_turn2_reused, s_turn2_fresh,
+        "speculative prefix KV reuse diverged from fresh reset"
+    );
+
+    // Exact same prompt on a second speculative turn rewinds 1 token for next_ar.
+    let mut sn3_a = SplitMix64Noise::new(808);
+    let (s_same_reused, _) = session
+        .generate_speculative(&sp2, 4, &spec_cfg, &mut sn3_a, &mut |_| true)
+        .expect("spec same prompt reused");
+    assert_eq!(s_same_reused, s_turn2_fresh[..4]);
+
+    session.reset();
+    assert!(session.cached_tokens().is_empty());
+}
+
+#[test]
+fn self_conditioning_override_disables_self_conditioning() {
+    let fixture = fixture();
+    let prompt = &fixture.ddim.prompt_ids;
+    let vocab = fixture.config.vocab_size;
+
+    let base_cfg = SampleConfig {
+        steps: 3,
+        block_length: 4,
+        sampler: Sampler::Ddim,
+        time_schedule: TimeSchedule::LogSnr,
+        cfg: 1.0,
+        score_temp: 1.0,
+        last_step: LastStep::Argmax,
+        gamma_bounds: GammaBounds::Checkpoint,
+        time_rho: 7.0,
+        self_conditioning: None,
+    };
+    let sc_off_cfg = SampleConfig {
+        self_conditioning: Some(false),
+        ..base_cfg.clone()
+    };
+
+    // Run 1: default (checkpoint has replaid_selfcond = true).
+    let mut sigma_on = Sigma::load(tiny_path(), 0).expect("load sigma");
+    assert!(sigma_on.config.replaid_selfcond);
+    let mut rec_on = Recorder {
+        seen: Vec::new(),
+        vocab,
+    };
+    let mut n1 = SplitMix64Noise::new(1337);
+    let (_tok_on, _) = sigma_on
+        .generate_with_observer(prompt, 4, &base_cfg, &mut n1, &mut |_| true, &mut rec_on)
+        .expect("sc on");
+
+    // Run 2: SampleConfig::self_conditioning = Some(false) on the same checkpoint.
+    let mut sigma_off = Sigma::load(tiny_path(), 0).expect("load sigma");
+    let mut rec_off = Recorder {
+        seen: Vec::new(),
+        vocab,
+    };
+    let mut n2 = SplitMix64Noise::new(1337);
+    let (tok_off, _) = sigma_off
+        .generate_with_observer(prompt, 4, &sc_off_cfg, &mut n2, &mut |_| true, &mut rec_off)
+        .expect("sc off");
+
+    // Run 3: explicitly mutating checkpoint config `replaid_selfcond = false`.
+    let mut sigma_cfg_off = Sigma::load(tiny_path(), 0).expect("load sigma");
+    sigma_cfg_off.config.replaid_selfcond = false;
+    let mut rec_cfg_off = Recorder {
+        seen: Vec::new(),
+        vocab,
+    };
+    let mut n3 = SplitMix64Noise::new(1337);
+    let (tok_cfg_off, _) = sigma_cfg_off
+        .generate_with_observer(
+            prompt,
+            4,
+            &base_cfg,
+            &mut n3,
+            &mut |_| true,
+            &mut rec_cfg_off,
+        )
+        .expect("cfg sc off");
+
+    // Step 0 has no prior self-conditioning estimate in either run, so logits match.
+    assert_eq!(
+        max_abs(&rec_on.seen[0].logits, &rec_off.seen[0].logits),
+        0.0
+    );
+
+    // Step 1+ must diverge significantly when self-conditioning is turned off.
+    let step1_shift = max_abs(&rec_on.seen[1].logits, &rec_off.seen[1].logits);
+    assert!(
+        step1_shift > 1e-2,
+        "self_conditioning: Some(false) had no effect on step 1 logits ({step1_shift:e})"
+    );
+
+    // `self_conditioning: Some(false)` must match `config.replaid_selfcond = false` bit-for-bit.
+    assert_eq!(tok_off, tok_cfg_off);
+    for (a, b) in rec_off.seen.iter().zip(&rec_cfg_off.seen) {
+        assert_eq!(max_abs(&a.logits, &b.logits), 0.0);
+    }
 }

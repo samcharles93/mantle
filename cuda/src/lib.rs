@@ -28,6 +28,7 @@ mod qsa;
 mod recurrent;
 #[cfg(test)]
 mod residual_timing;
+mod sigma;
 mod streams;
 mod vision;
 
@@ -42,6 +43,7 @@ pub use mtp::*;
 pub use profile::{Aggregate, Compute, Cost, Op, ProfileHandle, Stage};
 pub use qsa::*;
 pub use recurrent::*;
+pub use sigma::*;
 pub use streams::*;
 pub use vision::*;
 
@@ -1208,6 +1210,39 @@ impl DeviceBuffer {
         check(code, OP)
     }
 
+    /// Copies `data` into the first `data.len()` `f64` elements of the buffer
+    /// asynchronously on `cuda`'s stream.
+    pub fn upload_f64_prefix_async(&self, cuda: &Cuda, data: &[f64]) -> Result<(), CudaError> {
+        const OP: &str = "cudaMemcpyAsync (H2D f64 prefix)";
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.require_len(data.len(), OP)?;
+        let pointer = self.typed_ptr(DType::F64, OP)?;
+        let bytes = data
+            .len()
+            .checked_mul(DType::F64.size())
+            .ok_or_else(|| CudaError::invalid(OP, "prefix byte length overflows usize"))?;
+        // SAFETY: `self` holds at least `data.len()` f64 elements and `data` is
+        // valid for `bytes` readable bytes.
+        let code = unsafe {
+            ffi::cudaMemcpyAsync(
+                pointer,
+                data.as_ptr().cast(),
+                bytes,
+                ffi::CUDA_MEMCPY_HOST_TO_DEVICE,
+                cuda.stream,
+            )
+        };
+        check(code, OP)
+    }
+
+    /// Copies the first `out.len()` `f64` elements of the buffer into `out` and
+    /// waits.
+    pub fn download_f64_prefix(&self, cuda: &Cuda, out: &mut [f64]) -> Result<(), CudaError> {
+        self.download_prefix_raw(cuda, DType::F64, out.as_mut_ptr().cast(), out.len())
+    }
+
     /// Copies the first `out.len()` `i32` elements of the buffer into `out` and
     /// waits.
     pub fn download_i32_prefix(&self, cuda: &Cuda, out: &mut [i32]) -> Result<(), CudaError> {
@@ -1380,6 +1415,10 @@ impl DeviceBuffer {
         let base = self.f32_ptr(operation)?;
         // SAFETY: `offset + need <= self.len` is checked above.
         Ok(unsafe { base.add(offset) })
+    }
+
+    pub(crate) fn f64_ptr(&self, operation: &'static str) -> Result<*mut f64, CudaError> {
+        Ok(self.typed_ptr(DType::F64, operation)?.cast())
     }
 
     pub(crate) fn f64_const(&self, operation: &'static str) -> Result<*const f64, CudaError> {

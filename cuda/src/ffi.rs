@@ -2711,6 +2711,71 @@ unsafe extern "C" {
         hidden: i32,
         stream: CudaStream,
     ) -> i32;
+
+    // Nemotron-Labs-Sigma diffusion kernels (`kernels/sigma.cu`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaSigmaBlockAttentionF32(
+        q: *const f32,
+        k_blk: *const f32,
+        v_blk: *const f32,
+        cache_k_f16: *const u16,
+        cache_v_f16: *const u16,
+        cache_k_q8: *const i8,
+        cache_v_q8: *const i8,
+        cache_k_scales: *const f32,
+        cache_v_scales: *const f32,
+        out: *mut f32,
+        block_len: i32,
+        prefix_len: i32,
+        guided: i32,
+        use_q8: i32,
+        kv_stride: i32,
+        blocks_per_row: i32,
+        head_dim: i32,
+        n_head: i32,
+        kv_heads: i32,
+        cache_len: i32,
+        scale: f32,
+        softcap: f32,
+        window: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaScaleRowsLlama4F32(
+        q: *mut f32,
+        n_rows: i32,
+        period: i32,
+        q_dim: i32,
+        start_pos: i32,
+        pos_ptr: *const i32,
+        beta: f64,
+        original_max: i64,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaSigmaAddPriorF32(
+        logits: *mut f32,
+        z: *const f64,
+        e: *const f32,
+        z_rows: i32,
+        guided: i32,
+        vocab: i32,
+        vocab_stride: i32,
+        embed_dim: i32,
+        coef: f64,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaSigmaSoftmaxEF64(
+        logits: *const f32,
+        e: *const f32,
+        out: *mut f64,
+        n_rows: i32,
+        vocab: i32,
+        vocab_stride: i32,
+        embed_dim: i32,
+        stream: CudaStream,
+    ) -> i32;
 }
 
 /// Copies the runtime's message for `code` into a `String`.

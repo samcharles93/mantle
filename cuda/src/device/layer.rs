@@ -80,6 +80,18 @@ pub(super) struct DeviceAttention {
     pub(super) prefill_blocker: Option<String>,
     /// Query-selected attention indexer weights and config, when present.
     pub(super) qsa_indexer: Option<Box<DeviceQsaIndexer>>,
+    /// Llama 4 long-context query scale `(beta, original_max)`, when configured.
+    pub(super) llama4_query_scale: Option<(f64, i64)>,
+}
+
+/// Llama 4 position-dependent query scale factor:
+/// `1 + beta * ln(1 + floor(pos / original_max))`.
+pub(super) fn llama4_scale_at(beta: f64, original_max: i64, pos: usize) -> f32 {
+    if (pos as i64) < original_max {
+        return 1.0;
+    }
+    let blocks = (pos as f64 / original_max as f64).floor();
+    (1.0 + beta * (1.0 + blocks).ln()) as f32
 }
 
 /// Static device weights and metadata for one attention layer's QSA indexer.

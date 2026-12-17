@@ -1,0 +1,569 @@
+#include <cfloat>
+#include <cmath>
+#include <cstdint>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+namespace {
+
+constexpr int SIGMA_ATTN_MAX_DPL = 16; // supports head_dim up to 512
+constexpr int SIGMA_ATTN_ROWS_PER_BLK = 4;
+constexpr int SIGMA_ATTN_TILE_K = 8;
+constexpr int SIGMA_PRIOR_Z_TILE = 32;
+constexpr int SIGMA_MAX_EMBED_DIM = 64;
+
+struct F16PrefixReader {
+    const uint16_t* cache_k;
+    const uint16_t* cache_v;
+    int kv_stride;
+    int cache_len;
+    int kv_off;
+
+    __device__ __forceinline__ void load(int t, int d, float& k_out, float& v_out) const {
+        const size_t slot = static_cast<size_t>(t) % static_cast<size_t>(cache_len);
+        const size_t idx = slot * static_cast<size_t>(kv_stride) + static_cast<size_t>(kv_off + d);
+        k_out = __half2float(__ushort_as_half(cache_k[idx]));
+        v_out = __half2float(__ushort_as_half(cache_v[idx]));
+    }
+};
+
+struct Q8PrefixReader {
+    const int8_t* cache_k;
+    const int8_t* cache_v;
+    const float* k_scales;
+    const float* v_scales;
+    int kv_stride;
+    int blocks_per_row;
+    int cache_len;
+    int kv_off;
+
+    __device__ __forceinline__ void load(int t, int d, float& k_out, float& v_out) const {
+        const size_t slot = static_cast<size_t>(t) % static_cast<size_t>(cache_len);
+        const int elem = kv_off + d;
+        const size_t idx = slot * static_cast<size_t>(kv_stride) + static_cast<size_t>(elem);
+        const size_t s_idx =
+            slot * static_cast<size_t>(blocks_per_row) + static_cast<size_t>(elem >> 5);
+        k_out = static_cast<float>(cache_k[idx]) * k_scales[s_idx];
+        v_out = static_cast<float>(cache_v[idx]) * v_scales[s_idx];
+    }
+};
+
+__device__ __forceinline__ void attend_shared_tile(
+    const float* __restrict__ s_k,
+    const float* __restrict__ s_v,
+    const float (&q_reg)[SIGMA_ATTN_MAX_DPL],
+    float (&acc)[SIGMA_ATTN_MAX_DPL],
+    float& m,
+    float& l,
+    int tile_len,
+    int head_dim,
+    int dpl,
+    int lane,
+    float scale,
+    float softcap)
+{
+    for (int ti = 0; ti < tile_len; ++ti) {
+        const float* tk = s_k + (size_t)ti * (size_t)head_dim;
+        const float* tv = s_v + (size_t)ti * (size_t)head_dim;
+        float dot = 0.0f;
+        for (int k = 0; k < dpl; ++k) {
+            const int d = lane + k * 32;
+            if (d < head_dim) {
+                dot += q_reg[k] * tk[d];
+            }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, offset);
+        }
+        float score = dot * scale;
+        if (softcap > 0.0f) {
+            score = softcap * tanhf(score / softcap);
+        }
+        const float m_new = fmaxf(m, score);
+        const float alpha = expf(m - m_new);
+        const float p = expf(score - m_new);
+        l = l * alpha + p;
+        for (int k = 0; k < dpl; ++k) {
+            const int d = lane + k * 32;
+            if (d < head_dim) {
+                acc[k] = acc[k] * alpha + p * tv[d];
+            }
+        }
+        m = m_new;
+    }
+}
+
+// Non-causal bidirectional block attention over an optional F16 or Q8 committed
+// prefix plus ephemeral F32 block KV rows. Four warps per block share each
+// tiled K/V load through shared memory.
+//
+// When `guided != 0`, input holds `2 * block_len` rows:
+//   - branch 0 (`0..block_len`) attends to `prefix[ctx_start..prefix_len)` and
+//     ephemeral block rows `0..block_len`;
+//   - branch 1 (`block_len..2*block_len`) attends only to ephemeral block rows
+//     `block_len..2*block_len`.
+template <typename PrefixReader>
+__global__ void sigma_block_attn_kernel(
+    const float* __restrict__ q,
+    const float* __restrict__ k_blk,
+    const float* __restrict__ v_blk,
+    PrefixReader prefix_reader,
+    float* __restrict__ out,
+    int block_len,
+    int prefix_len,
+    int blocks_per_half,
+    int guided,
+    int kv_stride,
+    int head_dim,
+    int n_head,
+    int group,
+    float scale,
+    float softcap,
+    int window)
+{
+    extern __shared__ float smem[];
+    float* s_k = smem;
+    float* s_v = smem + (size_t)SIGMA_ATTN_TILE_K * (size_t)head_dim;
+
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int tid = warp * 32 + lane;
+    const int nthreads = SIGMA_ATTN_ROWS_PER_BLK * 32;
+
+    const int head = blockIdx.y;
+    const int branch = guided ? (blockIdx.x / blocks_per_half) : 0;
+    const int blk_idx = guided ? (blockIdx.x % blocks_per_half) : blockIdx.x;
+    const int row_in_branch = blk_idx * SIGMA_ATTN_ROWS_PER_BLK + warp;
+    const bool active = row_in_branch < block_len;
+    const int row = branch * block_len + row_in_branch;
+    const int blk_start = branch * block_len;
+
+    const int kv_head = head / group;
+    const int kv_off = kv_head * head_dim;
+    prefix_reader.kv_off = kv_off;
+    const int dpl = (head_dim + 31) / 32;
+
+    float q_reg[SIGMA_ATTN_MAX_DPL];
+    float acc[SIGMA_ATTN_MAX_DPL];
+#pragma unroll
+    for (int k = 0; k < SIGMA_ATTN_MAX_DPL; ++k) {
+        q_reg[k] = 0.0f;
+        acc[k] = 0.0f;
+    }
+    if (active) {
+        const float* q_ptr = q + ((size_t)row * (size_t)n_head + (size_t)head) * (size_t)head_dim;
+        for (int k = 0; k < dpl; ++k) {
+            const int d = lane + k * 32;
+            if (d < head_dim) {
+                q_reg[k] = q_ptr[d];
+            }
+        }
+    }
+
+    float m = -FLT_MAX;
+    float l = 0.0f;
+
+    // 1. Committed prefix KV (conditional branch only).
+    if (branch == 0 && prefix_len > 0) {
+        const int ctx_start = (window > 0 && prefix_len > window) ? (prefix_len - window) : 0;
+        for (int t0 = ctx_start; t0 < prefix_len; t0 += SIGMA_ATTN_TILE_K) {
+            const int tile_len = min(SIGMA_ATTN_TILE_K, prefix_len - t0);
+            const int elems = tile_len * head_dim;
+            for (int idx = tid; idx < elems; idx += nthreads) {
+                const int ti = idx / head_dim;
+                const int d = idx - ti * head_dim;
+                float kv = 0.0f;
+                float vv = 0.0f;
+                prefix_reader.load(t0 + ti, d, kv, vv);
+                s_k[idx] = kv;
+                s_v[idx] = vv;
+            }
+            __syncthreads();
+            if (active) {
+                attend_shared_tile(
+                    s_k, s_v, q_reg, acc, m, l, tile_len, head_dim, dpl, lane, scale, softcap);
+            }
+            __syncthreads();
+        }
+    }
+
+    // 2. Ephemeral block KV (bidirectional across this branch's block_len rows).
+    for (int j0 = 0; j0 < block_len; j0 += SIGMA_ATTN_TILE_K) {
+        const int tile_len = min(SIGMA_ATTN_TILE_K, block_len - j0);
+        const int elems = tile_len * head_dim;
+        for (int idx = tid; idx < elems; idx += nthreads) {
+            const int ti = idx / head_dim;
+            const int d = idx - ti * head_dim;
+            const size_t base =
+                (size_t)(blk_start + j0 + ti) * (size_t)kv_stride + (size_t)(kv_off + d);
+            s_k[idx] = k_blk[base];
+            s_v[idx] = v_blk[base];
+        }
+        __syncthreads();
+        if (active) {
+            attend_shared_tile(
+                s_k, s_v, q_reg, acc, m, l, tile_len, head_dim, dpl, lane, scale, softcap);
+        }
+        __syncthreads();
+    }
+
+    if (active) {
+        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        float* out_ptr = out + ((size_t)row * (size_t)n_head + (size_t)head) * (size_t)head_dim;
+        for (int k = 0; k < dpl; ++k) {
+            const int d = lane + k * 32;
+            if (d < head_dim) {
+                out_ptr[d] = acc[k] * inv_l;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ float llama4_scale_factor(
+    int pos,
+    double beta,
+    int64_t original_max)
+{
+    if ((int64_t)pos < original_max) {
+        return 1.0f;
+    }
+    const double blocks = floor((double)pos / (double)original_max);
+    return (float)(1.0 + beta * log(1.0 + blocks));
+}
+
+__global__ void scale_rows_llama4_f32_kernel(
+    float* __restrict__ q,
+    int n_rows,
+    int period,
+    int q_dim,
+    int start_pos,
+    const int* __restrict__ pos_ptr,
+    double beta,
+    int64_t original_max)
+{
+    const int row = blockIdx.y;
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= n_rows || col >= q_dim) return;
+    const int base_pos = pos_ptr ? *pos_ptr : start_pos;
+    const int pos = base_pos + (row % period);
+    const float factor = llama4_scale_factor(pos, beta, original_max);
+    if (factor != 1.0f) {
+        q[(size_t)row * (size_t)q_dim + (size_t)col] *= factor;
+    }
+}
+
+// Output prior: `logits[r, v] += (float)(coef * dot_f64(z[r % z_rows], E[v]))`.
+// Loads `E[v]` once per thread across all rows (and reuses the exact same delta
+// for both halves when `guided != 0`), cutting E reads by z_rows and FP64 math
+// by 2x during CFG.
+template <int MAX_ED>
+__global__ void sigma_add_prior_f32_kernel(
+    float* __restrict__ logits,
+    const double* __restrict__ z,
+    const float* __restrict__ e,
+    int z_rows,
+    int guided,
+    int vocab,
+    int vocab_stride,
+    int embed_dim,
+    double coef)
+{
+    extern __shared__ double s_z[];
+    const int tid = threadIdx.x;
+    const int v = blockIdx.x * blockDim.x + tid;
+    const bool valid = v < vocab;
+
+    float e_reg[MAX_ED];
+    if (valid) {
+        const float* ev = e + (size_t)v * (size_t)embed_dim;
+        for (int i = 0; i < embed_dim; ++i) {
+            e_reg[i] = ev[i];
+        }
+    }
+
+    for (int r0 = 0; r0 < z_rows; r0 += SIGMA_PRIOR_Z_TILE) {
+        const int tile_rows = min(SIGMA_PRIOR_Z_TILE, z_rows - r0);
+        const int total_z = tile_rows * embed_dim;
+        for (int idx = tid; idx < total_z; idx += blockDim.x) {
+            s_z[idx] = z[(size_t)r0 * (size_t)embed_dim + (size_t)idx];
+        }
+        __syncthreads();
+
+        if (valid) {
+            for (int ri = 0; ri < tile_rows; ++ri) {
+                const double* zr = s_z + (size_t)ri * (size_t)embed_dim;
+                double prior = 0.0;
+                for (int i = 0; i < embed_dim; ++i) {
+                    prior += zr[i] * (double)e_reg[i];
+                }
+                const float delta = (float)(coef * prior);
+                const int r = r0 + ri;
+                logits[(size_t)r * (size_t)vocab_stride + (size_t)v] += delta;
+                if (guided) {
+                    logits[(size_t)(z_rows + r) * (size_t)vocab_stride + (size_t)v] += delta;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__device__ __forceinline__ float block_reduce_max_f32(float val, float* shared) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val = fmaxf(val, __shfl_down_sync(0xFFFFFFFFu, val, offset));
+    }
+    if (lane == 0) {
+        shared[warp] = val;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const int num_warps = blockDim.x >> 5;
+        val = (lane < num_warps) ? shared[lane] : -FLT_MAX;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            val = fmaxf(val, __shfl_down_sync(0xFFFFFFFFu, val, offset));
+        }
+        if (lane == 0) {
+            shared[0] = val;
+        }
+    }
+    __syncthreads();
+    return shared[0];
+}
+
+__device__ __forceinline__ double block_reduce_sum_f64(double val, double* shared) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
+    }
+    if (lane == 0) {
+        shared[warp] = val;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const int num_warps = blockDim.x >> 5;
+        val = (lane < num_warps) ? shared[lane] : 0.0;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
+        }
+        if (lane == 0) {
+            shared[0] = val;
+        }
+    }
+    __syncthreads();
+    return shared[0];
+}
+
+// Fused max-subtracted softmax(logits) @ E with F64 accumulators.
+// One 256-thread block per row; skips zero-weight tail entries (`expf == 0`)
+// so sharpened distributions avoid reading E and doing F64 FMAs on dead mass.
+template <int MAX_ED>
+__global__ void sigma_softmax_e_f64_kernel(
+    const float* __restrict__ logits,
+    const float* __restrict__ e,
+    double* __restrict__ out,
+    int vocab,
+    int vocab_stride,
+    int embed_dim)
+{
+    __shared__ float s_max[8];
+    __shared__ double s_sum[8];
+
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* row_logits = logits + (size_t)row * (size_t)vocab_stride;
+
+    float local_max = -FLT_MAX;
+    for (int v = tid; v < vocab; v += blockDim.x) {
+        local_max = fmaxf(local_max, row_logits[v]);
+    }
+    const float row_max = block_reduce_max_f32(local_max, s_max);
+
+    double local_sum = 0.0;
+    double local_acc[MAX_ED];
+#pragma unroll
+    for (int i = 0; i < MAX_ED; ++i) {
+        local_acc[i] = 0.0;
+    }
+
+    for (int v = tid; v < vocab; v += blockDim.x) {
+        const float wf = expf(row_logits[v] - row_max);
+        if (wf > 0.0f) {
+            const double w = (double)wf;
+            local_sum += w;
+            const float* ev = e + (size_t)v * (size_t)embed_dim;
+            for (int i = 0; i < embed_dim; ++i) {
+                local_acc[i] += w * (double)ev[i];
+            }
+        }
+    }
+
+    const double total_sum = block_reduce_sum_f64(local_sum, s_sum);
+    double* row_out = out + (size_t)row * (size_t)embed_dim;
+    for (int i = 0; i < embed_dim; ++i) {
+        const double total_i = block_reduce_sum_f64(local_acc[i], s_sum);
+        if (tid == 0) {
+            row_out[i] = (total_sum > 0.0) ? (total_i / total_sum) : 0.0;
+        }
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+__host__ int mantleCudaSigmaBlockAttentionF32(
+    const float* q,
+    const float* k_blk,
+    const float* v_blk,
+    const uint16_t* cache_k_f16,
+    const uint16_t* cache_v_f16,
+    const int8_t* cache_k_q8,
+    const int8_t* cache_v_q8,
+    const float* cache_k_scales,
+    const float* cache_v_scales,
+    float* out,
+    int block_len,
+    int prefix_len,
+    int guided,
+    int use_q8,
+    int kv_stride,
+    int blocks_per_row,
+    int head_dim,
+    int n_head,
+    int kv_heads,
+    int cache_len,
+    float scale,
+    float softcap,
+    int window,
+    cudaStream_t stream)
+{
+    if (!q || !k_blk || !v_blk || !out || block_len <= 0 || prefix_len < 0 ||
+        kv_stride <= 0 || head_dim <= 0 || head_dim > SIGMA_ATTN_MAX_DPL * 32 ||
+        n_head <= 0 || kv_heads <= 0 || n_head % kv_heads != 0 || window < 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (prefix_len > 0) {
+        if (cache_len <= 0) {
+            return cudaErrorInvalidValue;
+        }
+        if (use_q8) {
+            if (!cache_k_q8 || !cache_v_q8 || !cache_k_scales || !cache_v_scales ||
+                blocks_per_row <= 0) {
+                return cudaErrorInvalidValue;
+            }
+        } else if (!cache_k_f16 || !cache_v_f16) {
+            return cudaErrorInvalidValue;
+        }
+    }
+
+    const int blocks_per_half =
+        (block_len + SIGMA_ATTN_ROWS_PER_BLK - 1) / SIGMA_ATTN_ROWS_PER_BLK;
+    const int grid_x = guided ? (2 * blocks_per_half) : blocks_per_half;
+    const dim3 grid((unsigned)grid_x, (unsigned)n_head);
+    const dim3 block(32, SIGMA_ATTN_ROWS_PER_BLK);
+    const size_t smem_bytes =
+        2u * (size_t)SIGMA_ATTN_TILE_K * (size_t)head_dim * sizeof(float);
+    const int group = n_head / kv_heads;
+
+    if (use_q8) {
+        Q8PrefixReader reader{
+            cache_k_q8, cache_v_q8, cache_k_scales, cache_v_scales,
+            kv_stride, blocks_per_row, cache_len, 0};
+        sigma_block_attn_kernel<<<grid, block, smem_bytes, stream>>>(
+            q, k_blk, v_blk, reader, out, block_len, prefix_len, blocks_per_half,
+            guided, kv_stride, head_dim, n_head, group, scale, softcap, window);
+    } else {
+        F16PrefixReader reader{cache_k_f16, cache_v_f16, kv_stride, cache_len, 0};
+        sigma_block_attn_kernel<<<grid, block, smem_bytes, stream>>>(
+            q, k_blk, v_blk, reader, out, block_len, prefix_len, blocks_per_half,
+            guided, kv_stride, head_dim, n_head, group, scale, softcap, window);
+    }
+    return cudaGetLastError();
+}
+
+__host__ int mantleCudaScaleRowsLlama4F32(
+    float* q,
+    int n_rows,
+    int period,
+    int q_dim,
+    int start_pos,
+    const int* pos_ptr,
+    double beta,
+    int64_t original_max,
+    cudaStream_t stream)
+{
+    if (!q || n_rows <= 0 || period <= 0 || q_dim <= 0 || original_max <= 0 ||
+        (!pos_ptr && start_pos < 0)) {
+        return cudaErrorInvalidValue;
+    }
+    const int block = 256;
+    const dim3 grid((unsigned)((q_dim + block - 1) / block), (unsigned)n_rows);
+    scale_rows_llama4_f32_kernel<<<grid, block, 0, stream>>>(
+        q, n_rows, period, q_dim, start_pos, pos_ptr, beta, original_max);
+    return cudaGetLastError();
+}
+
+__host__ int mantleCudaSigmaAddPriorF32(
+    float* logits,
+    const double* z,
+    const float* e,
+    int z_rows,
+    int guided,
+    int vocab,
+    int vocab_stride,
+    int embed_dim,
+    double coef,
+    cudaStream_t stream)
+{
+    if (!logits || !z || !e || z_rows <= 0 || vocab <= 0 || vocab_stride < vocab ||
+        embed_dim <= 0 || embed_dim > SIGMA_MAX_EMBED_DIM) {
+        return cudaErrorInvalidValue;
+    }
+    const int block = 256;
+    const unsigned grid = (unsigned)((vocab + block - 1) / block);
+    const size_t smem_bytes =
+        (size_t)SIGMA_PRIOR_Z_TILE * (size_t)embed_dim * sizeof(double);
+    if (embed_dim <= 16) {
+        sigma_add_prior_f32_kernel<16><<<grid, block, smem_bytes, stream>>>(
+            logits, z, e, z_rows, guided, vocab, vocab_stride, embed_dim, coef);
+    } else {
+        sigma_add_prior_f32_kernel<SIGMA_MAX_EMBED_DIM><<<grid, block, smem_bytes, stream>>>(
+            logits, z, e, z_rows, guided, vocab, vocab_stride, embed_dim, coef);
+    }
+    return cudaGetLastError();
+}
+
+__host__ int mantleCudaSigmaSoftmaxEF64(
+    const float* logits,
+    const float* e,
+    double* out,
+    int n_rows,
+    int vocab,
+    int vocab_stride,
+    int embed_dim,
+    cudaStream_t stream)
+{
+    if (!logits || !e || !out || n_rows <= 0 || vocab <= 0 || vocab_stride < vocab ||
+        embed_dim <= 0 || embed_dim > SIGMA_MAX_EMBED_DIM) {
+        return cudaErrorInvalidValue;
+    }
+    const int block = 256;
+    if (embed_dim <= 16) {
+        sigma_softmax_e_f64_kernel<16><<<(unsigned)n_rows, block, 0, stream>>>(
+            logits, e, out, vocab, vocab_stride, embed_dim);
+    } else {
+        sigma_softmax_e_f64_kernel<SIGMA_MAX_EMBED_DIM><<<(unsigned)n_rows, block, 0, stream>>>(
+            logits, e, out, vocab, vocab_stride, embed_dim);
+    }
+    return cudaGetLastError();
+}
+
+} // extern "C"
