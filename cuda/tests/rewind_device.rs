@@ -324,12 +324,16 @@ fn cuda_excise_kv_f16_and_q8_match_cpu_across_multi_chunk_shift() {
     let gpu_v_f16_bytes = v_f16.snapshot_bytes_async(&cuda).expect("dl v_f16");
     cuda.synchronize().expect("sync f16");
     let gpu_k_f16: Vec<u16> = gpu_k_f16_bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
         .collect();
     let gpu_v_f16: Vec<u16> = gpu_v_f16_bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
         .collect();
 
     let mut cpu_f16 = AttnCache::new(KvDtype::F16, kv_stride, cur_len);

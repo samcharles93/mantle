@@ -80,9 +80,7 @@ fn check_transfer(name: &str, host_routed_experts: bool) {
     let residual = relative(&got, &want);
 
     let mut control = load(name, host_routed_experts);
-    control
-        .prefill(&[prompt[1..].to_vec(), head.to_vec()].concat())
-        .expect("control prefill");
+    control.prefill(&head).expect("control prefill");
     control.forward_token(rest[0]).expect("control forward 0");
     let control_logits = control.forward_token(rest[1]).expect("control forward 1");
     let without_prefix = relative(&got, &control_logits);
