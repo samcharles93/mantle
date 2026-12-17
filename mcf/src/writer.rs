@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 
 use crate::error::{McfError, Result};
-use crate::header::{CURRENT_MAJOR, CURRENT_MINOR, HEADER_SIZE, Header, MAGIC};
+use crate::header::{BASE_MINOR, CURRENT_MAJOR, HEADER_SIZE, Header, MAGIC};
 use crate::reader::SECTION_ALIGN;
 use crate::section::{Section, SectionType};
 
@@ -74,7 +74,7 @@ impl<W: WriteTarget> Writer<W> {
             open: false,
             closed: false,
             flags: 0,
-            minor: CURRENT_MINOR,
+            minor: BASE_MINOR,
         };
         writer.write_zeros(HEADER_SIZE as u64)?;
         writer.align_to(SECTION_ALIGN)?;

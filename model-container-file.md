@@ -23,7 +23,7 @@ stability, and explicit runtime control. Memory mapping is an optional accelerat
 
 ## Compatibility
 
-Readers must reject unsupported major versions and may ignore unknown minor versions or section types.
+Readers must reject unsupported major versions and any file whose header minor version is newer than the highest minor they implement. Within a supported minor, readers tolerate unknown optional section types as specified for each section.
 
 ## File Layout
 
@@ -127,9 +127,9 @@ while continuing to read the rest of the container.
   rules defined in this spec. Files that contain DTypeInt*, DTypeQ*, DTypeK*, DTypeUQ*, DTypeGQ*, DTypeNVFP4, DTypeMXFP8, DTypeNQ4, DTypeTQ or DTypeTC tensors MUST set this flag.
 
 All other bits are undefined, and v1 readers ignore them. A reader therefore cannot tell an advisory flag from one
-that changes how bytes are laid out. A future flag that changes layout or meaning MUST come with a major version
-bump, or with a reader-side rule (defined in the same change) that rejects files carrying flags it does not
-understand. It MUST NOT rely on older readers noticing it.
+that changes how bytes are laid out. A future flag that changes layout or meaning MUST come with a header major or
+minor version bump that readers reject under the Compatibility rule, or with a reader-side rule (defined in the same
+change) that rejects files carrying flags it does not understand. It MUST NOT rely on older readers noticing it.
 
 ## Quantization (v1.0)
 
@@ -172,26 +172,25 @@ group 128. Method names are `gq<b>-<G>`.
 
 Excluded methods: q2, q3, q6, k8.
 
-The `uq*` family (0x40-0x46) is introduced in **v1.1**. Per the Compatibility rule, v1.0 readers reject
-these `TensorDType` values when they must materialize those tensors; no v1.0 file changes meaning.
+The `uq*` family (0x40-0x46) is introduced in **v1.1**. Readers whose highest supported minor is 0 reject files
+using it at the header; no v1.0 file changes meaning.
 uq5-uq8 are deprecated for writers: their per-super-block codebook costs 2^b f16 values per 256 weights (uq8 is
 24.5 bits per weight, more than bf16). Readers keep decoding them.
 
-The `gq*` family is introduced in **v1.2** (header minor version 2). Readers that predate it reject these
-`TensorDType` values when they must materialize those tensors; no earlier file changes meaning.
+The `gq*` family is introduced in **v1.2** (header minor version 2). Readers that support only earlier minors
+reject files using it at the header; no earlier file changes meaning.
 
 The `nvfp4` and `mxfp8` dtypes (0x80, 0x81) are introduced in **v1.3** (header minor version 3). Both are rank-3
 `[experts, rows, cols]` compound payloads carrying a checkpoint's published expert bytes unchanged; each region is
-64-byte aligned and files using them set the 64-byte aligned flag. Readers that predate them reject these
-`TensorDType` values when they must materialize those tensors; no earlier file changes meaning. A writer sets
-header minor 3 only for files that use them, so a container without these dtypes stays byte-identical to a v1.2
-writer.
+64-byte aligned and files using them set the 64-byte aligned flag. Readers that support only earlier minors reject
+files using them at the header; no earlier file changes meaning. A writer sets header minor 3 only for files that
+use them, so a container without these dtypes stays byte-identical to a v1.2 writer.
 
 The `nq4` (0x90-0x92) and `tq` (0xA0-0xA2) families are introduced in **v1.4** (header minor version 4). The ID is
 the family base plus the group's position in its list, so 0x90 is `nq4-32`, 0x92 is `nq4-128` and 0xA1 is `tq-128`.
-Readers that predate them reject these `TensorDType` values when they must materialize those tensors; no earlier file
-changes meaning. A writer sets header minor 4 only for files that use them; in general a writer sets the header minor
-to the highest version that introduced a dtype it writes, kept tensors included.
+Readers that support only earlier minors reject files using them at the header; no earlier file changes meaning. A
+writer sets header minor 4 only for files that use them; in general a writer sets the header minor to the highest
+version that introduced a dtype it writes, kept tensors included.
 
 The `tc*` family (`0xB0` `tc2-64`, `0xB1` `tc2-128`, `0xB2` `tc3-64`, `0xB3` `tc3-128`) is introduced in **v1.5**
 (header minor version 5). Each 64-weight block is stored in block-64 Randomized Walsh-Hadamard
@@ -199,8 +198,8 @@ The `tc*` family (`0xB0` `tc2-64`, `0xB1` `tc2-128`, `0xB2` `tc3-64`, `0xB3` `tc
 coordinates as a self-contained cyclic 10-bit shift-register trellis (`16` bytes/block for `tc2`, `24` bytes/block for
 `tc3`, `32` steps × 2 weights per step) indexing the fixed 1024-entry `i8` pair table `TC_LUT_I8`. Regions appear as
 `bf16` group scales at offset 0 followed at `align64(scale_bytes)` by row-major 64-weight trellis blocks.
-`QuantRecord.BlockSize` is the group size (`64` or `128`) and `SuperSize` is `64`. Readers that predate v1.5 reject
-these dtypes when materialising them; files without `tc*` tensors remain unchanged.
+`QuantRecord.BlockSize` is the group size (`64` or `128`) and `SuperSize` is `64`. Readers that support only earlier
+minors reject files using them at the header; files without `tc*` tensors remain unchanged.
 
 #### NVFP4 (0x80) and MXFP8 (0x81) payload layout
 
@@ -270,10 +269,10 @@ QuantRecord layout (byte offsets):
 Forward compatibility: readers MUST validate the header (`Version == 1`, no trailing bytes), all structural record fields
 (reserved bytes `10..16` zero, unique `TensorIndex`, `Domain` in `{0, 1}`, finite `MinClip`/`MaxClip`, `TensorIndex` in
 range, and `TensorIndexEntry.DType == QuantRecord.Method`), and full method geometry (`Domain`, `BlockSize`, `SuperSize`)
-for every known quantization method. Readers MUST reject known non-quantized dtypes (`0x00`–`0x0C`) in `Method`. Readers
-MUST NOT reject `QuantInfo` for an unrecognised future `Method` ID (from a newer minor version); they validate all
-structural fields and defer rejection until a tensor with that unknown `TensorDType` must be materialised. Writers MUST
-only emit known quantization methods with valid geometry.
+for every known quantization method. Readers MUST reject known non-quantized dtypes (`0x00`–`0x0C`) in `Method`. Within a
+supported header minor, readers MUST NOT reject `QuantInfo` for an unrecognised `Method` ID; they validate all structural
+fields and defer rejection until a tensor with that unknown `TensorDType` must be materialised. Writers MUST bump the
+header minor for a new method and only emit known quantization methods with valid geometry.
 
 ### 4) Payload Layouts (Structure of Arrays)
 

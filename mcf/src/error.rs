@@ -9,7 +9,8 @@ pub enum McfError {
     InvalidMagic,
     /// The file's major version is not the version this reader implements.
     UnsupportedMajor(u16),
-    /// A section payload version this reader does not implement.
+    /// A file header or section payload minor version this reader does not
+    /// implement.
     UnsupportedMinor(u32),
     /// Structurally invalid container or section payload.
     Corrupt(&'static str),

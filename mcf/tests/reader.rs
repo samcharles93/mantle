@@ -94,6 +94,17 @@ fn header_validation() {
         Err(McfError::InvalidMagic)
     ));
 
+    let mut future_minor = minimal_container();
+    put_u16(&mut future_minor, 6, mcf::CURRENT_MINOR + 1);
+    assert!(matches!(
+        File::from_bytes(future_minor),
+        Err(McfError::UnsupportedMinor(v)) if v == u32::from(mcf::CURRENT_MINOR + 1)
+    ));
+
+    let mut supported_minor = minimal_container();
+    put_u16(&mut supported_minor, 6, mcf::CURRENT_MINOR);
+    assert!(File::from_bytes(supported_minor).is_ok());
+
     let mut wrong_size = minimal_container();
     put_u64(&mut wrong_size, 24, 71);
     assert_corrupt(wrong_size);

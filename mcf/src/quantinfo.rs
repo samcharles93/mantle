@@ -60,10 +60,11 @@ impl<'a> QuantInfo<'a> {
     /// Validates the header and every record (reserved bytes, unique tensor
     /// index, domain, finite clip bounds, and geometry for every known method).
     ///
-    /// Unrecognised future method IDs are tolerated on read so containers from
-    /// newer minor versions can be opened and validated until a tensor with
-    /// that dtype must be materialised; known non-quantized dtypes (`0x00`–`0x0C`)
-    /// are still rejected.
+    /// Unrecognised method IDs within a supported header minor are tolerated
+    /// on read until a tensor with that dtype must be materialised; known
+    /// non-quantized dtypes (`0x00`–`0x0C`) are still rejected. A conforming
+    /// writer bumps the header minor for a new method so older readers reject
+    /// the file at the header.
     pub fn parse(section: &'a [u8]) -> Result<Self> {
         if section.len() < QUANT_INFO_HEADER_SIZE {
             return Err(McfError::Corrupt("quantinfo header truncated"));
