@@ -90,8 +90,7 @@ fn show_without_a_file_prints_the_built_in_defaults() {
         "Configuration Path: {}\n\
          (file does not exist, using built-in defaults)\n\
          \n\
-         --- Current Config ---\n\
-         {EMPTY}\n",
+         {EMPTY}",
         config_file(&xdg).display()
     );
     assert_eq!(out, want);
@@ -127,10 +126,7 @@ fn init_writes_the_defaults_and_refuses_to_overwrite() {
     let (out, _, code) = run(&xdg, &["config", "show"], &[]);
     assert_eq!(
         out,
-        format!(
-            "Configuration Path: {}\n\n--- Current Config ---\n{INITIAL}\n",
-            path.display()
-        )
+        format!("Configuration Path: {}\n\n{INITIAL}", path.display())
     );
     assert_eq!(code, Some(0));
     std::fs::remove_dir_all(&root).ok();
@@ -190,7 +186,7 @@ fn unrecognized_subcommands_use_clap_errors() {
     std::fs::write(models.join("set.mcf"), b"").expect("write set");
     let models = models.to_str().expect("utf8");
 
-    for args in [&["update"][..], &["qwen"][..], &["config", "set"][..]] {
+    for args in [&["update"][..], &["qwen"][..], &["config", "bogus"][..]] {
         let (_, err, code) = run(&xdg, args, &[("MANTLE_MODELS_DIR", models)]);
         assert_eq!(code, Some(2), "{args:?}: {err}");
         assert!(
@@ -202,6 +198,72 @@ fn unrecognized_subcommands_use_clap_errors() {
             "{args:?} must not guess model names: {err}"
         );
     }
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn set_get_and_unset_round_trip_and_validate() {
+    let root = scratch("set-get-unset");
+    let xdg = root.join("xdg");
+
+    // `set` creates config.yaml from init defaults if absent.
+    let (out, err, code) = run(&xdg, &["config", "set", "repeat_penalty", "1.1"], &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "repeat_penalty: 1.1\n");
+
+    // `key=value` syntax and kebab-case alias work too.
+    let (out, err, code) = run(&xdg, &["config", "set", "top-k=40"], &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "top_k: 40\n");
+
+    // Negative values (like `steps -1`) are not mistaken for flags.
+    let (out, err, code) = run(&xdg, &["config", "set", "steps", "-1"], &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "steps: -1\n");
+
+    let (out, err, code) = run(&xdg, &["config", "get", "repeat_penalty"], &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "1.1\n");
+
+    let (out, err, code) = run(&xdg, &["config", "get", "top_k"], &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "40\n");
+
+    // `unset` and `set <key> null` both clear optional keys.
+    let (out, err, code) = run(&xdg, &["config", "unset", "repeat_penalty"], &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "repeat_penalty: unset\n");
+
+    let (out, err, code) = run(&xdg, &["config", "set", "top_k", "null"], &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "top_k: null\n");
+
+    let (out, _, _) = run(&xdg, &["config", "get", "repeat_penalty"], &[]);
+    assert_eq!(out, "null\n");
+
+    // Invalid key and invalid value are rejected without corrupting the file.
+    let (_, err, code) = run(&xdg, &["config", "set", "nope", "1"], &[]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("unknown key"), "{err}");
+
+    let (_, err, code) = run(&xdg, &["config", "set", "backend", "vulkan"], &[]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("auto, cpu, or cuda"), "{err}");
+
+    let (_, err, code) = run(&xdg, &["config", "set", "repeat_penalty", "0"], &[]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("must be > 0"), "{err}");
+
+    let (_, err, code) = run(&xdg, &["config", "set", "top_k"], &[]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("missing value"), "{err}");
+
+    // Existing malformed YAML is refused rather than silently overwritten.
+    std::fs::write(config_file(&xdg), "min_p: [\n").expect("corrupt yaml");
+    let (_, err, code) = run(&xdg, &["config", "set", "top_k", "20"], &[]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("parse "), "{err}");
 
     std::fs::remove_dir_all(&root).ok();
 }

@@ -28,6 +28,50 @@ pub struct Config {
     pub backend: String,
 }
 
+/// Valid configuration keys in print order.
+const KEYS: &[&str] = &[
+    "models_dir",
+    "default_model",
+    "temperature",
+    "top_k",
+    "top_p",
+    "min_p",
+    "repeat_penalty",
+    "max_context",
+    "steps",
+    "seed",
+    "backend",
+];
+
+fn canonical_key(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase().replace('-', "_")
+}
+
+fn unknown_key_err(key: &str) -> String {
+    format!("unknown key {key:?}; valid keys: {}", KEYS.join(", "))
+}
+
+fn is_clear_literal(raw: &str) -> bool {
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "null" | "none")
+}
+
+fn parse_finite_f64(key: &str, raw: &str) -> Result<f64, String> {
+    let v: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("{key}: expected a number, got {raw:?}"))?;
+    if !v.is_finite() {
+        return Err(format!("{key}: must be a finite number"));
+    }
+    Ok(v)
+}
+
+fn parse_i64(key: &str, raw: &str) -> Result<i64, String> {
+    raw.trim()
+        .parse()
+        .map_err(|_| format!("{key}: expected an integer, got {raw:?}"))
+}
+
 impl Config {
     /// What `config init` writes. Unset keys print as `null`. The sampling
     /// keys other than `min_p` stay unset so each model's
@@ -40,6 +84,151 @@ impl Config {
             backend: "auto".to_string(),
             ..Self::default()
         }
+    }
+
+    /// Formats one key's current value (`null` when unset).
+    fn get_key(&self, raw_key: &str) -> Result<String, String> {
+        let key = canonical_key(raw_key);
+        let fmt_opt = |v: Option<String>| v.unwrap_or_else(|| "null".to_string());
+        match key.as_str() {
+            "models_dir" => Ok(self.models_dir.clone()),
+            "default_model" => Ok(fmt_opt(self.default_model.clone())),
+            "temperature" => Ok(fmt_opt(self.temperature.map(|v| v.to_string()))),
+            "top_k" => Ok(fmt_opt(self.top_k.map(|v| v.to_string()))),
+            "top_p" => Ok(fmt_opt(self.top_p.map(|v| v.to_string()))),
+            "min_p" => Ok(fmt_opt(self.min_p.map(|v| v.to_string()))),
+            "repeat_penalty" => Ok(fmt_opt(self.repeat_penalty.map(|v| v.to_string()))),
+            "max_context" => Ok(fmt_opt(self.max_context.map(|v| v.to_string()))),
+            "steps" => Ok(fmt_opt(self.steps.map(|v| v.to_string()))),
+            "seed" => Ok(fmt_opt(self.seed.map(|v| v.to_string()))),
+            "backend" => Ok(self.backend.clone()),
+            _ => Err(unknown_key_err(raw_key)),
+        }
+    }
+
+    /// Updates one key, returning its canonical name and formatted value.
+    fn set_key(&mut self, raw_key: &str, value: &str) -> Result<(String, String), String> {
+        let key = canonical_key(raw_key);
+        match key.as_str() {
+            "models_dir" => {
+                self.models_dir = value.to_string();
+            }
+            "default_model" => {
+                self.default_model = if is_clear_literal(value) || value.trim().is_empty() {
+                    None
+                } else {
+                    Some(value.to_string())
+                };
+            }
+            "temperature" => {
+                self.temperature = if is_clear_literal(value) {
+                    None
+                } else {
+                    let v = parse_finite_f64(&key, value)?;
+                    if v < 0.0 {
+                        return Err(format!("{key}: must be >= 0"));
+                    }
+                    Some(v)
+                };
+            }
+            "top_k" => {
+                self.top_k = if is_clear_literal(value) {
+                    None
+                } else {
+                    let v = parse_i64(&key, value)?;
+                    if v < 0 {
+                        return Err(format!("{key}: must be >= 0"));
+                    }
+                    Some(v)
+                };
+            }
+            "top_p" | "min_p" => {
+                let parsed = if is_clear_literal(value) {
+                    None
+                } else {
+                    let v = parse_finite_f64(&key, value)?;
+                    if !(0.0..=1.0).contains(&v) {
+                        return Err(format!("{key}: must be between 0 and 1"));
+                    }
+                    Some(v)
+                };
+                if key == "top_p" {
+                    self.top_p = parsed;
+                } else {
+                    self.min_p = parsed;
+                }
+            }
+            "repeat_penalty" => {
+                self.repeat_penalty = if is_clear_literal(value) {
+                    None
+                } else {
+                    let v = parse_finite_f64(&key, value)?;
+                    if v <= 0.0 {
+                        return Err(format!("{key}: must be > 0"));
+                    }
+                    Some(v)
+                };
+            }
+            "max_context" => {
+                self.max_context = if is_clear_literal(value) {
+                    None
+                } else {
+                    let v = parse_i64(&key, value)?;
+                    if v < 0 {
+                        return Err(format!("{key}: must be >= 0"));
+                    }
+                    Some(v)
+                };
+            }
+            "steps" => {
+                self.steps = if is_clear_literal(value) {
+                    None
+                } else {
+                    let v = parse_i64(&key, value)?;
+                    if v < -1 {
+                        return Err(format!("{key}: must be -1 or >= 0"));
+                    }
+                    Some(v)
+                };
+            }
+            "seed" => {
+                self.seed = if is_clear_literal(value) {
+                    None
+                } else {
+                    Some(parse_i64(&key, value)?)
+                };
+            }
+            "backend" => {
+                let norm = value.trim().to_ascii_lowercase();
+                if !matches!(norm.as_str(), "auto" | "cpu" | "cuda") {
+                    return Err(format!("{key}: must be auto, cpu, or cuda (got {value:?})"));
+                }
+                self.backend = norm;
+            }
+            _ => return Err(unknown_key_err(raw_key)),
+        }
+        let formatted = self.get_key(&key)?;
+        Ok((key, formatted))
+    }
+
+    /// Resets one key to unset (`null` or empty string).
+    fn unset_key(&mut self, raw_key: &str) -> Result<String, String> {
+        let key = canonical_key(raw_key);
+        match key.as_str() {
+            "models_dir" => self.models_dir.clear(),
+            "default_model" => self.default_model = None,
+            "temperature" => self.temperature = None,
+            "top_k" => self.top_k = None,
+            "top_p" => self.top_p = None,
+            "min_p" => self.min_p = None,
+            "repeat_penalty" => self.repeat_penalty = None,
+            "max_context" => self.max_context = None,
+            "steps" => self.steps = None,
+            "seed" => self.seed = None,
+            "backend" => self.backend.clear(),
+            _ => return Err(unknown_key_err(raw_key)),
+        }
+        Ok(key)
     }
 }
 
@@ -91,6 +280,31 @@ fn path_display(path: Option<&Path>) -> String {
         .unwrap_or_default()
 }
 
+/// Loads the config file strictly for editing, failing if the existing file is
+/// unreadable or malformed YAML so `config set` / `unset` never clobbers it.
+fn load_config_for_edit() -> Result<Config, String> {
+    let path = config_path().ok_or("no config directory found")?;
+    if !path.exists() {
+        return Ok(Config::init_defaults());
+    }
+    let data = std::fs::read(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
+    serde_yaml_ng::from_slice(&data).map_err(|err| format!("parse {}: {err}", path.display()))
+}
+
+/// Parses `set <key> <value>` or `set <key>=<value>`.
+fn split_set_args(key: &str, value: Option<&str>) -> Result<(String, String), String> {
+    match (key.split_once('='), value) {
+        (Some((k, v)), None) => Ok((k.to_string(), v.to_string())),
+        (Some(_), Some(_)) => {
+            Err("pass either `set <key> <value>` or `set <key>=<value>`, not both".to_string())
+        }
+        (None, Some(v)) => Ok((key.to_string(), v.to_string())),
+        (None, None) => Err(format!(
+            "missing value for {key:?} (use `set {key} <value>`)"
+        )),
+    }
+}
+
 /// Arguments for `mantle config`.
 #[derive(Args, Debug)]
 pub struct ConfigArgs {
@@ -106,9 +320,27 @@ enum ConfigCommands {
     Show,
     /// Print the path to the config file
     Path,
+    /// Print one configuration value
+    Get {
+        /// Key name (e.g. repeat_penalty, models_dir)
+        key: String,
+    },
+    /// Set a configuration value (`set <key> <value>` or `set <key>=<value>`)
+    Set {
+        /// Key name, or `key=value`
+        key: String,
+        /// Value to store (`null` or `none` clears optional keys)
+        #[arg(allow_hyphen_values = true)]
+        value: Option<String>,
+    },
+    /// Clear a configuration value back to unset
+    Unset {
+        /// Key name to clear
+        key: String,
+    },
 }
 
-/// `mantle config init|show|path`.
+/// `mantle config init|show|path|get|set|unset`.
 pub fn run(args: ConfigArgs) -> Result<(), Box<dyn std::error::Error>> {
     match args.command {
         ConfigCommands::Init => {
@@ -135,12 +367,34 @@ pub fn run(args: ConfigArgs) -> Result<(), Box<dyn std::error::Error>> {
             }
             let data = to_yaml(&load_config())
                 .map_err(|err| Exit(format!("config: failed to marshal: {err}")))?;
-            // A blank line before the header and after the document; `data`
-            // already ends in a newline.
-            println!("\n--- Current Config ---");
-            println!("{data}");
+            print!("\n{data}");
         }
         ConfigCommands::Path => println!("{}", path_display(config_path().as_deref())),
+        ConfigCommands::Get { key } => {
+            let cfg = load_config();
+            let val = cfg
+                .get_key(&key)
+                .map_err(|err| Exit(format!("config: {err}")))?;
+            println!("{val}");
+        }
+        ConfigCommands::Set { key, value } => {
+            let (k, v) = split_set_args(&key, value.as_deref())
+                .map_err(|err| Exit(format!("config: {err}")))?;
+            let mut cfg = load_config_for_edit().map_err(|err| Exit(format!("config: {err}")))?;
+            let (canon, formatted) = cfg
+                .set_key(&k, &v)
+                .map_err(|err| Exit(format!("config: {err}")))?;
+            save_config(&cfg).map_err(|err| Exit(format!("config: failed to save: {err}")))?;
+            println!("{canon}: {formatted}");
+        }
+        ConfigCommands::Unset { key } => {
+            let mut cfg = load_config_for_edit().map_err(|err| Exit(format!("config: {err}")))?;
+            let canon = cfg
+                .unset_key(&key)
+                .map_err(|err| Exit(format!("config: {err}")))?;
+            save_config(&cfg).map_err(|err| Exit(format!("config: failed to save: {err}")))?;
+            println!("{canon}: unset");
+        }
     }
     Ok(())
 }
