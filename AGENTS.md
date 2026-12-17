@@ -121,9 +121,15 @@ One command, and it is what "done" means on merge:
 
 `just check` is the gate; the rest are tiers it deliberately does not cover.
 
-Never report a gate result you did not produce on that exact tree. Run the full
-gate on the merged tree even after a green `wt-check`, because a crate's own
-tests do not cover the crates that call it.
+Never report a gate result you did not produce. Run the full `just check` once
+when workspace code changes (in the worktree before a fast-forward merge, or on
+`main` after a non-fast-forward merge that changes the tree), because a single
+crate's `wt-check` does not cover crates that call it. Do not re-run the full
+workspace test suite on an identical fast-forward tree or after a follow-up
+touching only isolated/non-workspace paths (`cuda/`, `docs/`, `AGENTS.md`):
+re-run only the checks covering what changed (for example `just check-cuda`,
+`cargo fmt --manifest-path cuda/Cargo.toml --check`, `just check-dupes`, and
+`just check-todos` for a `cuda/`-only change).
 
 Build and gate in `/work/worktrees/<name>`. In a checkout nested inside the main
 repo (such as `.claude/worktrees/*`), cargo's workspace search finds the outer
