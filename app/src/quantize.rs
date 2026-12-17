@@ -564,6 +564,26 @@ pub(crate) fn is_quantizable_shape(shape: &[usize]) -> bool {
     }
 }
 
+/// Whether a tensor carries control state or small conditioning weights that
+/// must remain in their source float dtype and never be quantized.
+///
+/// Nemotron-Labs-Sigma's clean-embedding table (`replaid_embedding_matrix.matrix`),
+/// conditioning projections (`replaid_{input,selfcond,gamma}_linear.weight`),
+/// gamma endpoints (`gamma_bounds.endpoint_values`), and noise schedule
+/// (`noise_schedule.increment_values`) stay unquantized because the runtime
+/// reads the F32 control tensors directly as raw floats and the dim-16
+/// conditioning matrices do not align to 32-column quantization blocks.
+pub(crate) fn is_protected_tensor(name: &str) -> bool {
+    const PATTERNS: &[(&str, &str)] = &[
+        ("replaid_", ".replaid_"),
+        ("gamma_bounds.", ".gamma_bounds."),
+        ("noise_schedule.", ".noise_schedule."),
+    ];
+    PATTERNS
+        .iter()
+        .any(|&(prefix, dotted)| name.starts_with(prefix) || name.contains(dotted))
+}
+
 // ---------------------------------------------------------------------------
 // Recipes
 // ---------------------------------------------------------------------------
@@ -615,7 +635,7 @@ fn plan_mixed_recipe<'a>(
 
     let mut has_head = false;
     for name in names.clone() {
-        if name == "lm_head.weight" || name.ends_with(".lm_head.weight") {
+        if is_output_head(name) {
             plan.insert(name.to_owned(), upgraded.clone());
             has_head = true;
         }
@@ -636,6 +656,17 @@ fn plan_mixed_recipe<'a>(
         }
     }
     plan
+}
+
+fn is_output_head(name: &str) -> bool {
+    const HEADS: &[(&str, &str)] = &[
+        ("lm_head.weight", ".lm_head.weight"),
+        ("diffusion_head.weight", ".diffusion_head.weight"),
+        ("ar_head.weight", ".ar_head.weight"),
+    ];
+    HEADS
+        .iter()
+        .any(|&(exact, suffix)| name == exact || name.ends_with(suffix))
 }
 
 fn is_value_or_down_projection(name: &str) -> bool {
@@ -1409,6 +1440,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
             // `keep` copies the payload unchanged, for leave-one-out tests.
             let should_quantize = is_quantizable_shape(&info.shape)
                 && is_quantizable_dtype(info.dtype)
+                && !is_protected_tensor(name)
                 && !method.keep;
             // A coded tensor can only be carried over: coding it again would
             // round the already-rounded values a second time. Native NVFP4 and
@@ -2975,6 +3007,366 @@ mod tests {
         assert_eq!(qi.count(), 2);
         assert_eq!(qi.record(0).unwrap(), want_qrecs[0]);
         assert_eq!(qi.record(1).unwrap(), want_qrecs[1]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sigma_protected_tensors_are_excluded_by_name() {
+        for name in [
+            "replaid_embedding_matrix.matrix",
+            "replaid_input_linear.weight",
+            "replaid_selfcond_linear.weight",
+            "replaid_gamma_linear.weight",
+            "gamma_bounds.endpoint_values",
+            "noise_schedule.increment_values",
+            "model.replaid_embedding_matrix.matrix",
+            "model.gamma_bounds.endpoint_values",
+            "model.noise_schedule.increment_values",
+        ] {
+            assert!(is_protected_tensor(name), "{name} should be protected");
+        }
+
+        for name in [
+            "diffusion_head.weight",
+            "ar_head.weight",
+            "encoder.embed_tokens.weight",
+            "encoder.layers.0.self_attn.q_proj.weight",
+            "encoder.layers.0.mlp.down_proj.weight",
+            "model.layers.0.mlp.up_proj.weight",
+            "lm_head.weight",
+        ] {
+            assert!(!is_protected_tensor(name), "{name} should be quantizable");
+        }
+    }
+
+    #[test]
+    fn mixed_recipe_upgrades_sigma_heads_like_lm_head() {
+        let mut instruct_names = vec![
+            "diffusion_head.weight".to_string(),
+            "encoder.embed_tokens.weight".to_string(),
+            "encoder.norm.weight".to_string(),
+            "replaid_embedding_matrix.matrix".to_string(),
+            "replaid_input_linear.weight".to_string(),
+            "replaid_selfcond_linear.weight".to_string(),
+            "replaid_gamma_linear.weight".to_string(),
+            "gamma_bounds.endpoint_values".to_string(),
+            "noise_schedule.increment_values".to_string(),
+        ];
+        for layer in 0..8 {
+            for suffix in [
+                "self_attn.q_proj.weight",
+                "self_attn.v_proj.weight",
+                "mlp.down_proj.weight",
+                "mlp.up_proj.weight",
+            ] {
+                instruct_names.push(format!("encoder.layers.{layer}.{suffix}"));
+            }
+        }
+
+        for (base_name, want_upgrade) in [("k4", "k6"), ("nq4-32", "k6"), ("gq4-64", "gq6-64")] {
+            let base = parse_quant_method(base_name).expect("base");
+            let plan = plan_mixed_recipe(instruct_names.iter().map(String::as_str), &base);
+            assert_eq!(
+                plan.get("diffusion_head.weight").map(|m| m.name.as_str()),
+                Some(want_upgrade),
+                "{base_name}: diffusion_head.weight"
+            );
+            assert!(
+                !plan.contains_key("encoder.embed_tokens.weight"),
+                "{base_name}: explicit diffusion_head.weight must not trigger tied-head upgrade"
+            );
+            assert!(!plan.contains_key("replaid_gamma_linear.weight"));
+            assert_eq!(
+                plan.get("encoder.layers.0.self_attn.v_proj.weight")
+                    .map(|m| m.name.as_str()),
+                Some(want_upgrade)
+            );
+            assert_eq!(
+                plan.get("encoder.layers.7.mlp.down_proj.weight")
+                    .map(|m| m.name.as_str()),
+                Some(want_upgrade)
+            );
+            assert!(!plan.contains_key("encoder.layers.0.self_attn.q_proj.weight"));
+        }
+
+        let distill_names = [
+            "ar_head.weight",
+            "diffusion_head.weight",
+            "model.ar_head.weight",
+            "model.diffusion_head.weight",
+            "encoder.embed_tokens.weight",
+        ];
+        let base = parse_quant_method("k4").expect("k4");
+        let plan = plan_mixed_recipe(distill_names.into_iter(), &base);
+        for head in [
+            "ar_head.weight",
+            "diffusion_head.weight",
+            "model.ar_head.weight",
+            "model.diffusion_head.weight",
+        ] {
+            assert_eq!(
+                plan.get(head).map(|m| m.name.as_str()),
+                Some("k6"),
+                "{head} should upgrade identically to lm_head.weight"
+            );
+        }
+        assert!(!plan.contains_key("encoder.embed_tokens.weight"));
+    }
+
+    #[test]
+    fn quantize_preserves_sigma_control_and_conditioning_tensors() {
+        let dir = std::env::temp_dir().join(format!("mantle-q-sigma-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let src = dir.join("sigma.mcf");
+
+        let f32_bytes = |count: usize, seed: usize| -> Vec<u8> {
+            (0..count)
+                .flat_map(|i| (((i + seed) % 37) as f32 / 19.0 - 1.0).to_le_bytes())
+                .collect()
+        };
+        let bf16_bytes = |count: usize, seed: usize| -> Vec<u8> {
+            (0..count)
+                .flat_map(|i| {
+                    mcf::bf16_from_f32((((i * 11 + seed) % 53) as f32) / 26.0 - 1.0).to_le_bytes()
+                })
+                .collect()
+        };
+
+        let tensors: Vec<(&str, DType, Vec<u64>, Vec<u8>)> = vec![
+            (
+                "replaid_embedding_matrix.matrix",
+                DType::F32,
+                vec![64, 16],
+                f32_bytes(64 * 16, 1),
+            ),
+            (
+                "gamma_bounds.endpoint_values",
+                DType::F32,
+                vec![2],
+                [-5.415039f32, 4.8548903f32]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+            ),
+            (
+                "noise_schedule.increment_values",
+                DType::F32,
+                vec![32],
+                f32_bytes(32, 3),
+            ),
+            (
+                "replaid_input_linear.weight",
+                DType::BF16,
+                vec![64, 16],
+                bf16_bytes(64 * 16, 5),
+            ),
+            (
+                "replaid_selfcond_linear.weight",
+                DType::BF16,
+                vec![64, 16],
+                bf16_bytes(64 * 16, 7),
+            ),
+            (
+                "replaid_gamma_linear.weight",
+                DType::BF16,
+                vec![64, 64],
+                bf16_bytes(64 * 64, 11),
+            ),
+            (
+                "diffusion_head.weight",
+                DType::BF16,
+                vec![64, 64],
+                bf16_bytes(64 * 64, 13),
+            ),
+            (
+                "ar_head.weight",
+                DType::BF16,
+                vec![64, 64],
+                bf16_bytes(64 * 64, 17),
+            ),
+            (
+                "encoder.embed_tokens.weight",
+                DType::BF16,
+                vec![64, 64],
+                bf16_bytes(64 * 64, 19),
+            ),
+            (
+                "encoder.layers.0.self_attn.q_proj.weight",
+                DType::BF16,
+                vec![64, 64],
+                bf16_bytes(64 * 64, 23),
+            ),
+            (
+                "model.layers.0.mlp.up_proj.weight",
+                DType::BF16,
+                vec![64, 64],
+                bf16_bytes(64 * 64, 29),
+            ),
+        ];
+
+        let mut writer =
+            mcf::Writer::new(std::fs::File::create(&src).expect("create src")).expect("writer");
+        let mut data = writer
+            .begin_section(SectionType::TENSOR_DATA, 1)
+            .expect("begin");
+        let mut records = Vec::with_capacity(tensors.len());
+        for (name, dtype, shape, bytes) in &tensors {
+            data.align(64).expect("align");
+            let off = data.current_abs_offset().expect("off");
+            data.write_all(bytes).expect("write");
+            records.push(TensorIndexRecord {
+                name: (*name).to_string(),
+                dtype: *dtype,
+                shape: shape.clone(),
+                data_off: off,
+                data_size: bytes.len() as u64,
+            });
+        }
+        data.end().expect("end");
+        writer
+            .write_section(
+                SectionType::TENSOR_INDEX,
+                TENSOR_INDEX_VERSION,
+                &encode_tensor_index_section(&records).expect("encode idx"),
+            )
+            .expect("write idx");
+        writer.finalise().expect("finalise");
+
+        let cases = [
+            ("k4", "mixed", DType::K4, DType::K6),
+            ("nq4-32", "mixed", mcf::nq_dtype(32).unwrap(), DType::K6),
+            ("q8", "uniform", DType::Q8, DType::Q8),
+        ];
+        for (method, recipe, want_weight_dtype, want_head_dtype) in cases {
+            let dst = dir.join(format!("{method}-{recipe}.mcf"));
+            run(QuantizeArgs {
+                input_pos: None,
+                input: Some(src.clone()),
+                output_pos: None,
+                output: Some(dst.clone()),
+                method: method.to_string(),
+                recipe: recipe.to_string(),
+                min_clip: None,
+                max_clip: None,
+                assignments: None,
+                codebooks: None,
+                importance: None,
+                calibration: None,
+                damp: mcf::DEFAULT_DAMP,
+                act_order: false,
+                budget_bytes: None,
+                no_integrity: false,
+                tokenizer_dir: None,
+                only: Vec::new(),
+            })
+            .unwrap_or_else(|err| panic!("quantize {method}/{recipe}: {err}"));
+
+            let out = File::map(&dst).expect("map dst");
+            let idx = TensorIndex::parse(
+                out.section_data(out.section(SectionType::TENSOR_INDEX).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            validate_tensor_store(&out, &idx).expect("validate_tensor_store");
+            let verify = mcf::verify_container(&out, mcf::VerifyMode::Full).expect("verify");
+            assert_eq!(verify.status, mcf::IntegrityStatus::VerifiedFull);
+
+            let qi = mcf::QuantInfo::parse(
+                out.section_data(out.section(SectionType::QUANT_INFO).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            let quantized_indices: std::collections::HashSet<usize> = qi
+                .records()
+                .map(|r| r.expect("record").tensor_index as usize)
+                .collect();
+
+            for (name, orig_dtype, _, orig_bytes) in &tensors {
+                let pos = idx.find(name).expect("tensor present");
+                let entry = idx.entry(pos).expect("entry");
+                if is_protected_tensor(name) {
+                    assert_eq!(entry.dtype, *orig_dtype, "{method}/{recipe}: {name} dtype");
+                    assert!(
+                        !quantized_indices.contains(&pos),
+                        "{method}/{recipe}: {name} must not have a QuantRecord"
+                    );
+                    assert_eq!(
+                        idx.tensor_data(&out, pos).expect("data"),
+                        orig_bytes.as_slice(),
+                        "{method}/{recipe}: {name} bytes preserved verbatim"
+                    );
+                } else if matches!(*name, "diffusion_head.weight" | "ar_head.weight") {
+                    assert_eq!(
+                        entry.dtype, want_head_dtype,
+                        "{method}/{recipe}: {name} dtype"
+                    );
+                    assert!(quantized_indices.contains(&pos));
+                } else {
+                    assert_eq!(
+                        entry.dtype, want_weight_dtype,
+                        "{method}/{recipe}: {name} dtype"
+                    );
+                    assert!(quantized_indices.contains(&pos));
+                }
+            }
+        }
+
+        // End-to-end check on the committed tiny Sigma oracle fixture: quantize
+        // with mixed k4 and confirm Sigma::load reads the quantized container.
+        let tiny =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/sigma/tiny-model/tiny.mcf");
+        assert!(tiny.exists(), "missing fixture {}", tiny.display());
+        let tiny_dst = dir.join("tiny-k4-mixed.mcf");
+        run(QuantizeArgs {
+            input_pos: None,
+            input: Some(tiny),
+            output_pos: None,
+            output: Some(tiny_dst.clone()),
+            method: "k4".to_string(),
+            recipe: "mixed".to_string(),
+            min_clip: None,
+            max_clip: None,
+            assignments: None,
+            codebooks: None,
+            importance: None,
+            calibration: None,
+            damp: mcf::DEFAULT_DAMP,
+            act_order: false,
+            budget_bytes: None,
+            no_integrity: false,
+            tokenizer_dir: None,
+            only: Vec::new(),
+        })
+        .expect("quantize tiny sigma");
+        let out = File::map(&tiny_dst).expect("map tiny dst");
+        let idx = TensorIndex::parse(
+            out.section_data(out.section(SectionType::TENSOR_INDEX).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        for protected in [
+            "replaid_embedding_matrix.matrix",
+            "replaid_input_linear.weight",
+            "replaid_selfcond_linear.weight",
+            "replaid_gamma_linear.weight",
+            "gamma_bounds.endpoint_values",
+            "noise_schedule.increment_values",
+        ] {
+            let pos = idx.find(protected).expect("protected tensor present");
+            assert_eq!(idx.entry(pos).unwrap().dtype, DType::F32, "{protected}");
+        }
+        for head in ["ar_head.weight", "diffusion_head.weight"] {
+            let pos = idx.find(head).expect("head present");
+            assert_eq!(idx.entry(pos).unwrap().dtype, DType::K6, "{head}");
+        }
+        let q_pos = idx
+            .find("encoder.layers.0.self_attn.q_proj.weight")
+            .expect("q_proj present");
+        assert_eq!(idx.entry(q_pos).unwrap().dtype, DType::K4);
+        mantle_engine::diffusion::Sigma::load(&tiny_dst, 64)
+            .expect("Sigma::load must load quantized tiny container");
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }
