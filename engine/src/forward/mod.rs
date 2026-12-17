@@ -4321,6 +4321,118 @@ pub fn moe_block_prerouted(
     moe_block_inner(block, hidden, x, quant_q16, quant_scales, scratch, true)
 }
 
+/// Reusable host scratch for evaluating a host-resident dense FFN layer
+/// (used by CUDA dense-FFN offload to avoid per-token heap allocations).
+pub struct DenseFfnHostScratch {
+    pub(crate) up: Vec<f32>,
+    pub(crate) gate: Vec<f32>,
+    pub(crate) act: Vec<f32>,
+    pub(crate) quant_q16: Vec<i16>,
+    pub(crate) quant_scales: Vec<f32>,
+}
+
+impl DenseFfnHostScratch {
+    pub fn new(hidden: usize, intermediate: usize) -> Self {
+        let blocks = hidden.max(intermediate).div_ceil(32).max(1);
+        Self {
+            up: vec![0.0; intermediate],
+            gate: vec![0.0; intermediate],
+            act: vec![0.0; intermediate],
+            quant_q16: vec![0; blocks * 32],
+            quant_scales: vec![0.0; blocks],
+        }
+    }
+
+    pub(crate) fn ensure_rows(&mut self, rows: usize, hidden: usize, intermediate: usize) {
+        let need = rows * intermediate;
+        if self.up.len() < need {
+            self.up.resize(need, 0.0);
+        }
+        if self.gate.len() < need {
+            self.gate.resize(need, 0.0);
+        }
+        if self.act.len() < need {
+            self.act.resize(need, 0.0);
+        }
+        let blocks = hidden.max(intermediate).div_ceil(32).max(1);
+        if self.quant_q16.len() < blocks * 32 {
+            self.quant_q16.resize(blocks * 32, 0);
+        }
+        if self.quant_scales.len() < blocks {
+            self.quant_scales.resize(blocks, 0.0);
+        }
+    }
+}
+
+pub(crate) fn apply_gated_activation(
+    act: &mut [f32],
+    gate: &mut [f32],
+    up: &mut [f32],
+    use_gelu: bool,
+    round_bf16_act: bool,
+) {
+    if round_bf16_act {
+        round_bf16_in_place(up);
+        round_bf16_in_place(gate);
+        for i in 0..act.len() {
+            let a = if use_gelu {
+                exact_gelu_tanh_f64(gate[i])
+            } else {
+                exact_silu_f64(gate[i])
+            };
+            act[i] = round_bf16(round_bf16(a) * up[i]);
+        }
+    } else {
+        if use_gelu {
+            gelu_vec(act, gate);
+        } else {
+            silu_vec(act, gate);
+        }
+        for i in 0..act.len() {
+            act[i] *= up[i];
+        }
+    }
+}
+
+/// Evaluates one host-resident dense gated FFN (`up`, `gate`, activation, `down`)
+/// for a single `[hidden]` input vector.
+#[allow(clippy::too_many_arguments)]
+pub fn dense_ffn_host(
+    out: &mut [f32],
+    up_w: &Weight,
+    gate_w: &Weight,
+    down_w: &Weight,
+    x: &[f32],
+    use_gelu: bool,
+    round_bf16_act: bool,
+    scratch: &mut DenseFfnHostScratch,
+) -> Result<(), ForwardError> {
+    let ffn_len = up_w.rows();
+    scratch.ensure_rows(1, x.len(), ffn_len);
+    let up = &mut scratch.up[..ffn_len];
+    let gate = &mut scratch.gate[..ffn_len];
+    let act = &mut scratch.act[..ffn_len];
+    matvec_group(
+        [up, gate],
+        [up_w, gate_w],
+        x,
+        &mut scratch.quant_q16,
+        &mut scratch.quant_scales,
+    )?;
+    apply_gated_activation(act, gate, up, use_gelu, round_bf16_act);
+    matvec(
+        out,
+        down_w,
+        act,
+        &mut scratch.quant_q16,
+        &mut scratch.quant_scales,
+    )?;
+    if round_bf16_act {
+        round_bf16_in_place(out);
+    }
+    Ok(())
+}
+
 fn moe_block_inner(
     block: &MoELayer,
     hidden: usize,

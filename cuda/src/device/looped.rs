@@ -3432,7 +3432,7 @@ fn run_looped_layer(
             )?;
             ran_routed = true;
         }
-        DeviceFfn::Dense(_) => {}
+        DeviceFfn::Dense(_) | DeviceFfn::HostDense(_) => {}
     }
     if !ran_routed {
         copy_d2d(cuda, &scratch.norm, 0, &ls.mlp_normed, 0, hidden)?;
@@ -5224,7 +5224,7 @@ fn prefill_looped_layer(
             )?;
             ran_routed = true;
         }
-        DeviceFfn::Dense(_) => {}
+        DeviceFfn::Dense(_) | DeviceFfn::HostDense(_) => {}
     }
     if !ran_routed {
         for row in 0..n {

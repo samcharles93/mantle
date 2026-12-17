@@ -423,7 +423,7 @@ impl MoeBatchScratch {
 
         for layer in &model.layers {
             match &layer.ffn {
-                DeviceFfn::Dense(_) => {}
+                DeviceFfn::Dense(_) | DeviceFfn::HostDense(_) => {}
                 DeviceFfn::HostRouted(host) => {
                     if let Some(shared) = &host.gpu_shared {
                         record_shared(&mut shared_shape, shared);

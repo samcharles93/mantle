@@ -216,6 +216,9 @@ impl DeviceLayer {
 pub(super) enum DeviceFfn {
     /// A gated FFN resident on the device.
     Dense(Box<DenseFfn>),
+    /// A dense gated FFN kept in host memory and evaluated on the CPU when the
+    /// full model exceeds device VRAM.
+    HostDense(Box<HostDenseFfn>),
     /// Routed experts left in host memory and run on the CPU. See
     /// [`HostRoutedFfn`].
     HostRouted(Box<HostRoutedFfn>),
@@ -232,11 +235,133 @@ pub(super) struct DenseFfn {
     pub(super) width: usize,
 }
 
+struct HostDenseBufs {
+    host_in: Vec<f32>,
+    host_out: Vec<f32>,
+    scratch: mantle_engine::forward::DenseFfnHostScratch,
+}
+
+/// A dense gated FFN kept in host memory and evaluated on CPU threads.
+pub(super) struct HostDenseFfn {
+    pub(super) up: Weight,
+    pub(super) gate: Weight,
+    pub(super) down: Weight,
+    pub(super) hidden: usize,
+    bufs: std::cell::RefCell<HostDenseBufs>,
+}
+
+impl HostDenseFfn {
+    pub(super) fn new(up: Weight, gate: Weight, down: Weight, hidden: usize) -> Self {
+        let width = up.rows();
+        Self {
+            up,
+            gate,
+            down,
+            hidden,
+            bufs: std::cell::RefCell::new(HostDenseBufs {
+                host_in: vec![0.0; hidden],
+                host_out: vec![0.0; hidden],
+                scratch: mantle_engine::forward::DenseFfnHostScratch::new(hidden, width),
+            }),
+        }
+    }
+
+    pub(super) fn weight_bytes(&self) -> usize {
+        self.up
+            .raw()
+            .len()
+            .saturating_add(self.gate.raw().len())
+            .saturating_add(self.down.raw().len())
+    }
+
+    pub(super) fn run_single(
+        &self,
+        cuda: &Cuda,
+        x_dev: &DeviceBuffer,
+        y_dev: &mut DeviceBuffer,
+        activation: FfnActivation,
+        round_bf16: bool,
+    ) -> Result<(), DeviceError> {
+        let hidden = self.hidden;
+        let mut bufs = self.bufs.borrow_mut();
+        if bufs.host_in.len() < hidden {
+            bufs.host_in.resize(hidden, 0.0);
+        }
+        if bufs.host_out.len() < hidden {
+            bufs.host_out.resize(hidden, 0.0);
+        }
+        let HostDenseBufs {
+            host_in,
+            host_out,
+            scratch,
+        } = &mut *bufs;
+        x_dev.download_f32_prefix(cuda, &mut host_in[..hidden])?;
+        mantle_engine::forward::dense_ffn_host(
+            &mut host_out[..hidden],
+            &self.up,
+            &self.gate,
+            &self.down,
+            &host_in[..hidden],
+            activation == FfnActivation::Gelu,
+            round_bf16,
+            scratch,
+        )
+        .map_err(|err| unsupported(format!("host dense FFN: {err}")))?;
+        y_dev.upload_f32_at(cuda, 0, &host_out[..hidden])?;
+        Ok(())
+    }
+
+    pub(super) fn run_batch(
+        &self,
+        cuda: &Cuda,
+        x_dev: &DeviceBuffer,
+        y_dev: &mut DeviceBuffer,
+        n: usize,
+        activation: FfnActivation,
+        round_bf16: bool,
+    ) -> Result<(), DeviceError> {
+        if n == 0 {
+            return Ok(());
+        }
+        if n == 1 {
+            return self.run_single(cuda, x_dev, y_dev, activation, round_bf16);
+        }
+        let elems = n * self.hidden;
+        let mut bufs = self.bufs.borrow_mut();
+        if bufs.host_in.len() < elems {
+            bufs.host_in.resize(elems, 0.0);
+        }
+        if bufs.host_out.len() < elems {
+            bufs.host_out.resize(elems, 0.0);
+        }
+        let HostDenseBufs {
+            host_in,
+            host_out,
+            scratch,
+        } = &mut *bufs;
+        x_dev.download_f32_prefix(cuda, &mut host_in[..elems])?;
+        mantle_engine::prefill::dense_ffn_host_batch(
+            &mut host_out[..elems],
+            &self.up,
+            &self.gate,
+            &self.down,
+            &host_in[..elems],
+            n,
+            activation == FfnActivation::Gelu,
+            round_bf16,
+            scratch,
+        )
+        .map_err(|err| unsupported(format!("host dense FFN batch: {err}")))?;
+        y_dev.upload_f32_at(cuda, 0, &host_out[..elems])?;
+        Ok(())
+    }
+}
+
 impl DeviceFfn {
     pub(super) fn dense(&self) -> Option<&DenseFfn> {
         match self {
             Self::Dense(ffn) => Some(ffn),
-            Self::HostRouted(_) | Self::DeviceRouted(_) => None,
+            Self::HostDense(_) | Self::HostRouted(_) | Self::DeviceRouted(_) => None,
         }
     }
 }

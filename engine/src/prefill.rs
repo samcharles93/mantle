@@ -4060,6 +4060,76 @@ fn ffn_block(
     )
 }
 
+/// Evaluates one host-resident dense gated FFN over `n` rows (`[n, hidden]`)
+/// using the CPU batched projection path.
+#[allow(clippy::too_many_arguments)]
+pub fn dense_ffn_host_batch(
+    out: &mut [f32],
+    up_w: &Weight,
+    gate_w: &Weight,
+    down_w: &Weight,
+    x: &[f32],
+    n: usize,
+    use_gelu: bool,
+    round_bf16_act: bool,
+    scratch: &mut crate::forward::DenseFfnHostScratch,
+) -> Result<(), ForwardError> {
+    let hidden = down_w.rows();
+    if n == 0 {
+        return Ok(());
+    }
+    if n == 1 {
+        return crate::forward::dense_ffn_host(
+            &mut out[..hidden],
+            up_w,
+            gate_w,
+            down_w,
+            &x[..hidden],
+            use_gelu,
+            round_bf16_act,
+            scratch,
+        );
+    }
+    let ffn = up_w.rows();
+    scratch.ensure_rows(n, hidden, ffn);
+    let total = n * ffn;
+    project_rows(
+        &mut scratch.up[..total],
+        up_w,
+        &x[..n * hidden],
+        n,
+        &mut scratch.quant_q16,
+        &mut scratch.quant_scales,
+    )?;
+    project_rows(
+        &mut scratch.gate[..total],
+        gate_w,
+        &x[..n * hidden],
+        n,
+        &mut scratch.quant_q16,
+        &mut scratch.quant_scales,
+    )?;
+    crate::forward::apply_gated_activation(
+        &mut scratch.act[..total],
+        &mut scratch.gate[..total],
+        &mut scratch.up[..total],
+        use_gelu,
+        round_bf16_act,
+    );
+    project_rows(
+        &mut out[..n * hidden],
+        down_w,
+        &scratch.act[..total],
+        n,
+        &mut scratch.quant_q16,
+        &mut scratch.quant_scales,
+    )?;
+    if round_bf16_act {
+        crate::forward::round_bf16_in_place(&mut out[..n * hidden]);
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Residual add
 // ---------------------------------------------------------------------------

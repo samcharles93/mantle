@@ -160,8 +160,6 @@ impl DeviceModel {
                 floor_context,
                 requested,
             )?;
-        let planned_matrices =
-            planned_weight_bytes_with(&instance, false, &moe_on_device, &shared_on_device)?;
         let (aux_bytes, aux_tensors) = planned_aux_bytes_with(
             &instance,
             &moe_on_device,
@@ -169,6 +167,28 @@ impl DeviceModel {
             &router_on_device,
             &pool_experts,
             loop_passes,
+        )?;
+        let dense_ffn_on_device = plan_dense_ffn_residency(
+            &instance,
+            &moe_on_device,
+            &shared_on_device,
+            aux_bytes,
+            options.kv_type,
+            loop_passes,
+            budget,
+            scratch_bytes,
+            options.fit_context.is_some(),
+            options.vram_budget.is_some(),
+            floor_context,
+            requested,
+        )?;
+        let planned_matrices = planned_weight_bytes_inner(
+            &instance,
+            false,
+            false,
+            &moe_on_device,
+            &shared_on_device,
+            Some(&dense_ffn_on_device),
         )?;
         let planned_weights = planned_matrices
             .checked_add(aux_bytes)
@@ -181,8 +201,15 @@ impl DeviceModel {
         // context the caller accepts. Otherwise one row per token is decoded on
         // the host.
         let embedding_extra = if embedding_gatherable(&instance.embeddings) {
-            planned_weight_bytes_with(&instance, true, &moe_on_device, &shared_on_device)?
-                .saturating_sub(planned_matrices)
+            planned_weight_bytes_inner(
+                &instance,
+                true,
+                false,
+                &moe_on_device,
+                &shared_on_device,
+                Some(&dense_ffn_on_device),
+            )?
+            .saturating_sub(planned_matrices)
         } else {
             usize::MAX
         };
@@ -223,6 +250,7 @@ impl DeviceModel {
                     true,
                     &moe_on_device,
                     &shared_on_device,
+                    Some(&dense_ffn_on_device),
                 )?
                 .saturating_sub(matrices_after_embed)
             }
@@ -307,6 +335,7 @@ impl DeviceModel {
                 router_on_device[index],
                 shared_on_device[index],
                 pool_experts[index],
+                dense_ffn_on_device[index],
                 &mut cache,
                 &mut v_ones_cache,
             )?);
@@ -478,6 +507,8 @@ impl DeviceModel {
             .map_or_else(Vec::new, |pl| vec![0.0; pl.total_size()]);
         let mut device_expert_layers = 0usize;
         let mut host_expert_layers = 0usize;
+        let mut device_dense_ffn_layers = 0usize;
+        let mut host_dense_ffn_layers = 0usize;
         let mut host_weight_bytes = 0usize;
         for (index, layer) in instance.layers.iter().enumerate() {
             if layer.moe.is_some() {
@@ -487,7 +518,16 @@ impl DeviceModel {
                         host_expert_layers += 1;
                         host_weight_bytes += host.block.weight_bytes();
                     }
-                    DeviceFfn::Dense(_) => {}
+                    DeviceFfn::Dense(_) | DeviceFfn::HostDense(_) => {}
+                }
+            } else {
+                match &layers[index].ffn {
+                    DeviceFfn::Dense(_) => device_dense_ffn_layers += 1,
+                    DeviceFfn::HostDense(host) => {
+                        host_dense_ffn_layers += 1;
+                        host_weight_bytes += host.weight_bytes();
+                    }
+                    DeviceFfn::DeviceRouted(_) | DeviceFfn::HostRouted(_) => {}
                 }
             }
         }
@@ -553,6 +593,8 @@ impl DeviceModel {
                 host_weight_bytes,
                 device_expert_layers,
                 host_expert_layers,
+                device_dense_ffn_layers,
+                host_dense_ffn_layers,
                 total_needed,
                 actual_resident_bytes,
                 free_before,
@@ -625,6 +667,7 @@ pub(super) fn upload_layer(
     router_on_device: bool,
     shared_on_device: bool,
     pool_experts: usize,
+    dense_ffn_on_device: bool,
     cache: &mut WeightCache,
     v_ones_cache: &mut HashMap<usize, Rc<DeviceBuffer>>,
 ) -> Result<DeviceLayer, DeviceError> {
@@ -657,12 +700,21 @@ pub(super) fn upload_layer(
         )?)),
         None => {
             let (up, gate, down) = dense_ffn_weights(layer, index)?;
-            DeviceFfn::Dense(Box::new(DenseFfn {
-                width: up.rows(),
-                up: upload_weight(cuda, up, cache)?,
-                gate: upload_weight(cuda, gate, cache)?,
-                down: upload_weight(cuda, down, cache)?,
-            }))
+            if dense_ffn_on_device {
+                DeviceFfn::Dense(Box::new(DenseFfn {
+                    width: up.rows(),
+                    up: upload_weight(cuda, up, cache)?,
+                    gate: upload_weight(cuda, gate, cache)?,
+                    down: upload_weight(cuda, down, cache)?,
+                }))
+            } else {
+                DeviceFfn::HostDense(Box::new(HostDenseFfn::new(
+                    up.clone(),
+                    gate.clone(),
+                    down.clone(),
+                    instance.config.embedding_length,
+                )))
+            }
         }
     };
     let block = looped::upload_block_layer(cuda, layer, cache)?;

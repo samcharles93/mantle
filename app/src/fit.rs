@@ -107,20 +107,35 @@ pub(crate) fn cuda_plan(report: &mantle_cuda::ResidencyReport) -> String {
             format!(", fitted from {}", crate::human::count(requested))
         });
     let total_moe = report.device_expert_layers + report.host_expert_layers;
+    let total_dense = report.device_dense_ffn_layers + report.host_dense_ffn_layers;
     let device_moe = if report.device_expert_layers > 0 {
         format!(
             ", {}/{total_moe} MoE on device",
             report.device_expert_layers
         )
+    } else if report.host_dense_ffn_layers > 0 && report.device_dense_ffn_layers > 0 {
+        format!(
+            ", {}/{total_dense} FFN on device",
+            report.device_dense_ffn_layers
+        )
     } else {
         String::new()
     };
-    let host = if report.host_weight_bytes > 0 || report.host_expert_layers > 0 {
+    let host = if report.host_weight_bytes > 0
+        || report.host_expert_layers > 0
+        || report.host_dense_ffn_layers > 0
+    {
         if total_moe > 0 {
             format!(
                 " · host experts {} ({}/{total_moe} MoE)",
                 bytes(report.host_weight_bytes),
                 report.host_expert_layers,
+            )
+        } else if report.host_dense_ffn_layers > 0 {
+            format!(
+                " · host FFN {} ({}/{total_dense} layers)",
+                bytes(report.host_weight_bytes),
+                report.host_dense_ffn_layers,
             )
         } else {
             format!(
@@ -216,6 +231,8 @@ mod tests {
             host_weight_bytes: 0,
             device_expert_layers: 0,
             host_expert_layers: 0,
+            device_dense_ffn_layers: 0,
+            host_dense_ffn_layers: 0,
             total_needed: 1124 * mib,
             actual_resident_bytes: 1030 * mib,
             free_before: 3000 * mib,
@@ -243,6 +260,8 @@ mod tests {
             host_weight_bytes: 0,
             device_expert_layers: 0,
             host_expert_layers: 0,
+            device_dense_ffn_layers: 0,
+            host_dense_ffn_layers: 0,
             total_needed: 4 * gib + 384 * mib,
             actual_resident_bytes: 4 * gib + 128 * mib,
             free_before: 10 * gib,

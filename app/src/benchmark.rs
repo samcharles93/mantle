@@ -350,22 +350,39 @@ struct VramReport {
     host_weight_bytes: usize,
     device_expert_layers: usize,
     host_expert_layers: usize,
+    device_dense_ffn_layers: usize,
+    host_dense_ffn_layers: usize,
 }
 
 fn vram_line(vram: &VramReport) -> String {
     let bytes = |n: usize| crate::human::bytes(n as u64);
     let total_moe = vram.device_expert_layers + vram.host_expert_layers;
+    let total_dense = vram.device_dense_ffn_layers + vram.host_dense_ffn_layers;
     let device_moe = if vram.device_expert_layers > 0 {
         format!(", {}/{total_moe} MoE on device", vram.device_expert_layers)
+    } else if vram.host_dense_ffn_layers > 0 && vram.device_dense_ffn_layers > 0 {
+        format!(
+            ", {}/{total_dense} FFN on device",
+            vram.device_dense_ffn_layers
+        )
     } else {
         String::new()
     };
-    let host = if vram.host_weight_bytes > 0 || vram.host_expert_layers > 0 {
+    let host = if vram.host_weight_bytes > 0
+        || vram.host_expert_layers > 0
+        || vram.host_dense_ffn_layers > 0
+    {
         if total_moe > 0 {
             format!(
                 "; host experts {} ({}/{total_moe} MoE)",
                 bytes(vram.host_weight_bytes),
                 vram.host_expert_layers,
+            )
+        } else if vram.host_dense_ffn_layers > 0 {
+            format!(
+                "; host FFN {} ({}/{total_dense} layers)",
+                bytes(vram.host_weight_bytes),
+                vram.host_dense_ffn_layers,
             )
         } else {
             format!("; host experts {}", bytes(vram.host_weight_bytes))
@@ -672,6 +689,8 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
                         host_weight_bytes: residency.host_weight_bytes,
                         device_expert_layers: residency.device_expert_layers,
                         host_expert_layers: residency.host_expert_layers,
+                        device_dense_ffn_layers: residency.device_dense_ffn_layers,
+                        host_dense_ffn_layers: residency.host_dense_ffn_layers,
                     });
                 (results, None, rss_mib, vram)
             } else {
@@ -694,6 +713,8 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
                         host_weight_bytes: residency.host_weight_bytes,
                         device_expert_layers: residency.device_expert_layers,
                         host_expert_layers: residency.host_expert_layers,
+                        device_dense_ffn_layers: residency.device_dense_ffn_layers,
+                        host_dense_ffn_layers: residency.host_dense_ffn_layers,
                     });
                 (results, conv_meta, rss_mib, vram)
             };
@@ -1464,6 +1485,8 @@ mod tests {
             host_weight_bytes: 0,
             device_expert_layers: 0,
             host_expert_layers: 0,
+            device_dense_ffn_layers: 0,
+            host_dense_ffn_layers: 0,
         };
         assert_eq!(
             vram_line(&resident),

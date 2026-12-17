@@ -1104,8 +1104,10 @@ pub(super) fn layer_is_qsa_sparse(layer: &DeviceLayer, pos: usize) -> bool {
 }
 
 fn layer_segment_graphable(layer: &DeviceLayer, kv: &[Option<DeviceKv>], pos: usize) -> bool {
-    !matches!(layer.ffn, DeviceFfn::HostRouted(_))
-        && !layer_is_qsa_sparse(layer, pos)
+    !matches!(
+        layer.ffn,
+        DeviceFfn::HostRouted(_) | DeviceFfn::HostDense(_)
+    ) && !layer_is_qsa_sparse(layer, pos)
         && !attention_would_overflow_ring(layer, kv, pos)
 }
 
@@ -1323,7 +1325,7 @@ fn run_stream_layer_range(
                 )?;
                 ran_routed = true;
             }
-            DeviceFfn::Dense(_) => {}
+            DeviceFfn::Dense(_) | DeviceFfn::HostDense(_) => {}
         }
         if !ran_routed {
             run_ffn(

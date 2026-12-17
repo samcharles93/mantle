@@ -2926,6 +2926,22 @@ fn run_ffn_batch(
                 n,
             );
         }
+        DeviceFfn::HostDense(host) => {
+            let _r = span!(
+                cuda,
+                Op::GateUp,
+                Cost::traffic(0),
+                "L{index} host_ffn [{n} rows]"
+            );
+            return host.run_batch(
+                cuda,
+                &batch.normed,
+                &mut batch.down,
+                n,
+                layer.ffn_activation,
+                layer.round_bf16,
+            );
+        }
         DeviceFfn::Dense(_) => {}
     }
     let ffn = layer

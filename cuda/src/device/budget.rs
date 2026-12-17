@@ -121,6 +121,7 @@ pub(super) fn planned_weight_bytes_with(
         false,
         moe_on_device,
         shared_on_device,
+        None,
     )
 }
 
@@ -130,6 +131,7 @@ pub(super) fn planned_weight_bytes_inner(
     resident_markov_w1: bool,
     moe_on_device: &[bool],
     shared_on_device: &[bool],
+    dense_ffn_on_device: Option<&[bool]>,
 ) -> Result<usize, DeviceError> {
     let mut seen: HashMap<(usize, usize, u8), usize> = HashMap::new();
     let mut total = 0usize;
@@ -178,10 +180,12 @@ pub(super) fn planned_weight_bytes_inner(
         }
         match &layer.moe {
             None => {
-                let (ffn_up, ffn_gate, ffn_down) = dense_ffn_weights(layer, index)?;
-                account_weight(ffn_up, &mut seen, &mut total)?;
-                account_weight(ffn_gate, &mut seen, &mut total)?;
-                account_weight(ffn_down, &mut seen, &mut total)?;
+                if dense_ffn_on_device.is_none_or(|mask| mask[index]) {
+                    let (ffn_up, ffn_gate, ffn_down) = dense_ffn_weights(layer, index)?;
+                    account_weight(ffn_up, &mut seen, &mut total)?;
+                    account_weight(ffn_gate, &mut seen, &mut total)?;
+                    account_weight(ffn_down, &mut seen, &mut total)?;
+                }
             }
             Some(moe) if moe_on_device[index] || shared_on_device[index] => {
                 if let Some(shared) = &moe.shared {
@@ -647,7 +651,7 @@ pub(super) fn actual_aux_bytes(
         match &layer.ffn {
             DeviceFfn::DeviceRouted(routed) => total += routed.aux_byte_len(),
             DeviceFfn::HostRouted(host) => total += host.aux_byte_len(),
-            DeviceFfn::Dense(_) => {}
+            DeviceFfn::Dense(_) | DeviceFfn::HostDense(_) => {}
         }
         if let Some(conv) = &layer.short_conv {
             total += conv.kernel.byte_len() + conv.state.byte_len();

@@ -261,7 +261,7 @@ pub(super) fn run_decoder_layers_inner(
                     )?;
                     ran_routed = true;
                 }
-                DeviceFfn::Dense(_) => {}
+                DeviceFfn::Dense(_) | DeviceFfn::HostDense(_) => {}
             }
             if !ran_routed {
                 run_ffn(
@@ -555,7 +555,7 @@ pub(super) fn ffn_quantised_width(layer: &DeviceLayer, mode: Int8Decode) -> Opti
             }
             DeviceRoutedFfn::Native(_) => None,
         },
-        DeviceFfn::HostRouted(_) => None,
+        DeviceFfn::HostRouted(_) | DeviceFfn::HostDense(_) => None,
     }
 }
 
@@ -810,6 +810,23 @@ pub(super) fn run_ffn(
     ready: Option<usize>,
     graphs: Option<&mut GraphCache>,
 ) -> Result<(), DeviceError> {
+    if let DeviceFfn::HostDense(host) = &layer.ffn {
+        let _p = PhaseScope::new(cuda, Phase::Ffn);
+        let _n = span!(
+            cuda,
+            Op::GateUp,
+            Cost::traffic(0),
+            "L{} host_ffn [1x{hidden}]",
+            nvtx::layer()
+        );
+        return host.run_single(
+            cuda,
+            &scratch.norm,
+            &mut scratch.proj,
+            layer.ffn_activation,
+            layer.round_bf16,
+        );
+    }
     if let Some(graphs) = graphs
         && let Some(key) = ffn_graph_key(layer, scratch, hidden, mode, ready)
     {

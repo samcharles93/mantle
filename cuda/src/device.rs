@@ -478,13 +478,17 @@ pub struct ResidencyReport {
     pub requested_context: Option<usize>,
     pub kv_bytes: usize,
     pub scratch_bytes: usize,
-    /// Routed expert weights left in host memory (see
-    /// [`DeviceOptions::host_routed_experts`]); not part of `total_needed`.
+    /// Weights left in host memory (offloaded routed experts or offloaded dense
+    /// FFN layers); not part of `total_needed`.
     pub host_weight_bytes: usize,
     /// Routed MoE layers whose experts are resident on the device.
     pub device_expert_layers: usize,
     /// Routed MoE layers whose experts remain in host memory.
     pub host_expert_layers: usize,
+    /// Dense FFN layers whose weights are resident on the device.
+    pub device_dense_ffn_layers: usize,
+    /// Dense FFN layers whose weights remain in host memory.
+    pub host_dense_ffn_layers: usize,
     pub total_needed: usize,
     /// Device memory the upload took, from the free-memory difference across
     /// weights, scratch and the cuBLAS handle. Compare with

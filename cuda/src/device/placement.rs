@@ -1017,3 +1017,124 @@ pub(super) fn plan_all_moe_residency(
         }
     }
 }
+
+/// Decides which dense (non-MoE) layers keep their FFN projections on the
+/// device and which fall back to host memory when the full model does not fit
+/// in `budget`.
+///
+/// Leaves every dense FFN on the device whenever the full model fits. When it
+/// does not, keeps attention, KV cache, norms, PLE and output head on the
+/// device and greedily places as many dense FFNs (layer 0 upward) as fit
+/// alongside a working KV reserve.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_dense_ffn_residency(
+    instance: &Instance,
+    moe_on_device: &[bool],
+    shared_on_device: &[bool],
+    aux_bytes: usize,
+    kv_type: DeviceKvType,
+    loop_passes: usize,
+    budget: usize,
+    scratch_bytes: usize,
+    has_fit_context: bool,
+    custom_budget: bool,
+    floor_context: usize,
+    requested: usize,
+) -> Result<Vec<bool>, DeviceError> {
+    let n = instance.layers.len();
+    let all_device = vec![true; n];
+    let has_dense = instance.layers.iter().any(|l| l.moe.is_none());
+    if !has_dense {
+        return Ok(all_device);
+    }
+
+    let floor_kv = planned_kv_bytes(instance, kv_type, floor_context, loop_passes)?;
+    let full_matrices = planned_weight_bytes_inner(
+        instance,
+        false,
+        false,
+        moe_on_device,
+        shared_on_device,
+        Some(&all_device),
+    )?;
+    let full_fixed = full_matrices
+        .saturating_add(aux_bytes)
+        .saturating_add(scratch_bytes);
+    let driver_overhead = if custom_budget {
+        0
+    } else {
+        AUTO_MOE_DRIVER_OVERHEAD
+    };
+    let full_kv_need = if has_fit_context {
+        planned_kv_footprint(instance, kv_type, floor_context, loop_passes)?
+            .saturating_add(FIT_HEADROOM)
+            .saturating_add(driver_overhead)
+    } else {
+        floor_kv
+    };
+    // Keep every dense FFN on the device when the full model fits.
+    if full_fixed.saturating_add(full_kv_need) <= budget {
+        return Ok(all_device);
+    }
+
+    let none_device = vec![false; n];
+    let base_matrices = planned_weight_bytes_inner(
+        instance,
+        false,
+        false,
+        moe_on_device,
+        shared_on_device,
+        Some(&none_device),
+    )?;
+    let base_fixed = base_matrices
+        .saturating_add(aux_bytes)
+        .saturating_add(scratch_bytes);
+    let floor_reserve = if has_fit_context {
+        planned_kv_footprint(instance, kv_type, floor_context, loop_passes)?
+            .saturating_add(FIT_HEADROOM)
+            .saturating_add(driver_overhead)
+    } else {
+        floor_kv.saturating_add(driver_overhead)
+    };
+    // Even offloading every dense FFN does not fit in `budget`: return
+    // `all_device` so the loader's standard `InsufficientVram` error reports
+    // the model's full weight requirement.
+    if base_fixed.saturating_add(floor_reserve) > budget {
+        return Ok(all_device);
+    }
+
+    // Reserve a usable KV cache (up to 4k tokens when context fitting is on)
+    // before filling remaining VRAM with dense FFNs.
+    let kv_reserve = if has_fit_context {
+        let target_ctx = requested.min(4096).max(floor_context);
+        let target_reserve = planned_kv_footprint(instance, kv_type, target_ctx, loop_passes)?
+            .saturating_add(FIT_HEADROOM)
+            .saturating_add(driver_overhead);
+        if base_fixed.saturating_add(target_reserve) <= budget {
+            target_reserve
+        } else {
+            floor_reserve
+        }
+    } else {
+        floor_reserve
+    };
+
+    let mut dense_on_device = none_device;
+    let mut running = base_fixed;
+    for (index, layer) in instance.layers.iter().enumerate() {
+        if layer.moe.is_some() {
+            continue;
+        }
+        let (up, gate, down) = dense_ffn_weights(layer, index)?;
+        let mut seen = HashMap::new();
+        let mut ffn_bytes = 0usize;
+        account_weight(up, &mut seen, &mut ffn_bytes)?;
+        account_weight(gate, &mut seen, &mut ffn_bytes)?;
+        account_weight(down, &mut seen, &mut ffn_bytes)?;
+        if running.saturating_add(ffn_bytes).saturating_add(kv_reserve) <= budget {
+            dense_on_device[index] = true;
+            running = running.saturating_add(ffn_bytes);
+        }
+    }
+    Ok(dense_on_device)
+}

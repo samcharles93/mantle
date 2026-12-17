@@ -13,7 +13,7 @@ use super::{
     BoundedGraphs, Cuda, DeviceError, DeviceKvType, DeviceModel, DeviceOptions, MoePlacement,
     TableFormat, dims_of, graphs_env_enabled, plan_all_moe_residency, planned_aux_bytes,
     planned_device_moe_footprint, planned_kv_bytes, planned_kv_footprint, planned_weight_bytes,
-    planned_weight_bytes_with, scratch_bytes, validate_supported,
+    planned_weight_bytes_inner, planned_weight_bytes_with, scratch_bytes, validate_supported,
 };
 
 #[test]
@@ -3190,4 +3190,78 @@ fn batched_prefill_trims_logits_to_the_unpadded_vocab() {
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
     assert!(diff < 1e-5, "prefill differs from decode by {diff}");
+}
+
+#[test]
+fn dense_ffn_offload_splits_under_tight_vram_and_matches_full_gpu() {
+    let Ok(cuda) = Cuda::new() else {
+        return;
+    };
+    let _guard = mantle_testkit::gpu_lock();
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/qwen3_5/tiny-model/tiny.mcf");
+    let full_opts = DeviceOptions {
+        max_context: 64,
+        ..DeviceOptions::default()
+    };
+    let mut full = DeviceModel::load(cuda, &path, &full_opts).expect("full gpu load");
+    let full_res = *full.residency();
+    assert_eq!(full_res.host_dense_ffn_layers, 0);
+    assert!(full_res.device_dense_ffn_layers >= 2);
+
+    // Compute exact non-FFN resident bytes so we can pick a budget that keeps
+    // half the dense FFNs on GPU and offloads the rest to host memory.
+    let mut inst = loader::load_model(&path, 64, &LoadOptions::default()).expect("load inst");
+    inst.max_context = 64;
+    let no_moe = vec![false; inst.layers.len()];
+    let no_dense = vec![false; inst.layers.len()];
+    let base_matrices =
+        planned_weight_bytes_inner(&inst, false, false, &no_moe, &no_moe, Some(&no_dense))
+            .expect("base matrices");
+    let full_matrices = planned_weight_bytes_with(&inst, false, &no_moe, &no_moe).expect("full");
+    let all_ffn_bytes = full_matrices.saturating_sub(base_matrices);
+    let partial_budget = full_res.total_needed.saturating_sub(all_ffn_bytes / 2);
+
+    let prompt = [3u32, 7, 11, 5, 2, 9];
+    let full_prefill = full.prefill(&prompt).expect("full prefill");
+    let full_next = full.forward_token(4).expect("full decode");
+    let full_wrong = full.forward_token(12).expect("wrong token");
+    drop(full);
+
+    let split_opts = DeviceOptions {
+        max_context: 64,
+        vram_budget: Some(partial_budget),
+        ..DeviceOptions::default()
+    };
+    let mut split =
+        DeviceModel::load(Cuda::new().expect("cuda"), &path, &split_opts).expect("split gpu load");
+    let split_res = *split.residency();
+    assert!(
+        split_res.device_dense_ffn_layers > 0 && split_res.host_dense_ffn_layers > 0,
+        "expected partial dense FFN split (both GPU and host layers) under budget {partial_budget}, got {split_res:?}"
+    );
+    assert!(
+        split_res.host_weight_bytes > 0,
+        "expected non-zero host_weight_bytes, got {split_res:?}"
+    );
+    let split_prefill = split.prefill(&prompt).expect("split prefill");
+    let split_next = split.forward_token(4).expect("split decode");
+
+    let rel = |got: &[f32], want: &[f32]| -> f32 {
+        let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-30);
+        mantle_testkit::max_abs_diff_checked(got, want, "logits") / scale
+    };
+    let prefill_err = rel(&split_prefill, &full_prefill);
+    let decode_err = rel(&split_next, &full_next);
+    let wrong_err = rel(&split_next, &full_wrong);
+    eprintln!(
+        "dense_ffn_offload (dev={}, host={}): prefill_err={prefill_err:.2e}, decode_err={decode_err:.2e}, wrong_tok_err={wrong_err:.2e}",
+        split_res.device_dense_ffn_layers, split_res.host_dense_ffn_layers
+    );
+    assert!(prefill_err < 1e-4, "prefill mismatch: {prefill_err:.2e}");
+    assert!(decode_err < 1e-4, "decode mismatch: {decode_err:.2e}");
+    assert!(
+        wrong_err > 1e-2,
+        "wrong token did not discriminate ({wrong_err:.2e})"
+    );
 }
