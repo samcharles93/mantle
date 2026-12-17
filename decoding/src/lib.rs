@@ -3,3 +3,4 @@
 pub mod gen_config;
 pub mod reasoning;
 pub mod sampler;
+pub mod think_budget;

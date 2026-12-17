@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use mantle_decoding::sampler::Sampler;
+use mantle_decoding::think_budget::LogitProcessor;
 
 use crate::generate::{Decoder, Generator, Model, Stats};
 use crate::lookup::{LookupIndex, PromptLookup};
@@ -108,7 +109,7 @@ impl<M: Model, C: Encoder + Decoder> Session<M, C> {
         stream: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnResult, String> {
         let ids = self.encode_prompt(prompt)?;
-        self.run_encoded(&ids, None, steps, cancel, stream)
+        self.run_encoded(&ids, None, steps, cancel, None, stream)
     }
 
     /// Run one text turn from tokens the caller already encoded with
@@ -122,7 +123,21 @@ impl<M: Model, C: Encoder + Decoder> Session<M, C> {
         cancel: Option<&AtomicBool>,
         stream: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnResult, String> {
-        self.run_encoded(tokens, None, steps, cancel, stream)
+        self.run_encoded(tokens, None, steps, cancel, None, stream)
+    }
+
+    /// Run one text turn from tokens with an optional pre-sampling
+    /// [`LogitProcessor`] hook.
+    pub fn generate_tokens_with_processor(
+        &mut self,
+        _prompt: &str,
+        tokens: &[i32],
+        steps: i64,
+        cancel: Option<&AtomicBool>,
+        processor: Option<&mut dyn LogitProcessor>,
+        stream: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<TurnResult, String> {
+        self.run_encoded(tokens, None, steps, cancel, processor, stream)
     }
 
     /// Run one turn with pre-expanded tokens and optional per-position media
@@ -136,7 +151,7 @@ impl<M: Model, C: Encoder + Decoder> Session<M, C> {
         cancel: Option<&AtomicBool>,
         stream: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnResult, String> {
-        self.run_encoded(tokens, Some(embeds), steps, cancel, stream)
+        self.run_encoded(tokens, Some(embeds), steps, cancel, None, stream)
     }
 
     fn run_encoded(
@@ -145,6 +160,7 @@ impl<M: Model, C: Encoder + Decoder> Session<M, C> {
         embeds: Option<&[Option<Vec<f32>>]>,
         steps: i64,
         cancel: Option<&AtomicBool>,
+        processor: Option<&mut dyn LogitProcessor>,
         mut stream: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnResult, String> {
         let mut generated_text = String::new();
@@ -155,8 +171,14 @@ impl<M: Model, C: Encoder + Decoder> Session<M, C> {
                     (**cb)(chunk);
                 }
             };
-            self.generator
-                .run_cancellable(tokens, embeds, steps, cancel, Some(&mut capture))?
+            self.generator.run_with_processor(
+                tokens,
+                embeds,
+                steps,
+                cancel,
+                processor,
+                Some(&mut capture),
+            )?
         };
         Ok(TurnResult {
             tokens: all_tokens,
@@ -487,5 +509,45 @@ mod tests {
         let before = session.context().to_vec();
         assert!(!session.excise_range(4, 7));
         assert_eq!(session.context(), before.as_slice());
+    }
+
+    #[test]
+    fn generate_tokens_with_logit_processor_enforces_think_budget() {
+        use mantle_decoding::think_budget::{
+            CloseReason, ThinkBudgetConfig, ThinkBudgetController, ThinkBudgetPolicy,
+        };
+
+        let open = i32::from(b'<');
+        let close = i32::from(b'>');
+        let outputs = vec![
+            open,
+            i32::from(b'a'),
+            i32::from(b'b'),
+            i32::from(b'c'),
+            i32::from(b'X'),
+            i32::from(b'!'),
+        ];
+        let mut session = Session::new(
+            ScriptedModel::new(outputs),
+            greedy(),
+            MockCodec { merge_ab: false },
+            vec![i32::from(b'!')],
+        );
+        let mut ctrl = ThinkBudgetController::new(ThinkBudgetConfig {
+            open_tokens: vec![open],
+            close_tokens: vec![close],
+            boundary_tokens: vec![],
+            starts_inside_thinking: false,
+            suppress_reopen: false,
+            policy: ThinkBudgetPolicy::HardCutoff { budget: 2 },
+        });
+        let prompt = session.encode_prompt("p").unwrap();
+        let turn = session
+            .generate_tokens_with_processor("p", &prompt, 6, None, Some(&mut ctrl), None)
+            .unwrap();
+        assert_eq!(turn.generated_text, "<ab>X");
+        assert_eq!(ctrl.stats().think_tokens, 2);
+        assert_eq!(ctrl.stats().answer_tokens, 1);
+        assert_eq!(ctrl.stats().close_reason, CloseReason::HardCap);
     }
 }

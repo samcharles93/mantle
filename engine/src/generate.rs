@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mantle_decoding::sampler::{SampleDist, Sampler, SpeculativeDecision};
+use mantle_decoding::think_budget::LogitProcessor;
 
 use crate::lookup::{LookupDrafter, LookupIndex, PromptLookup};
 
@@ -740,6 +741,24 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         cancel: Option<&AtomicBool>,
         stream: Option<&mut dyn FnMut(&str)>,
     ) -> Result<(Vec<i32>, Stats), String> {
+        self.run_with_processor(all_tokens, embeds, steps, cancel, None, stream)
+    }
+
+    /// Generate up to `steps` tokens with an optional pre-sampling
+    /// [`LogitProcessor`] hook.
+    ///
+    /// When a processor is attached, generation runs on the per-token path so
+    /// the processor sees every step's raw logits and committed token; device
+    /// greedy shortcuts are skipped while `processor.is_active()` is true.
+    pub fn run_with_processor(
+        &mut self,
+        all_tokens: &[i32],
+        embeds: Option<&[Option<Vec<f32>>]>,
+        steps: i64,
+        cancel: Option<&AtomicBool>,
+        processor: Option<&mut dyn LogitProcessor>,
+        stream: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<(Vec<i32>, Stats), String> {
         if let Some(embeds) = embeds
             && embeds.len() != all_tokens.len()
         {
@@ -774,7 +793,9 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             callback: stream,
             text: TokenStream::default(),
         };
-        if self.model.speculative_draft().is_some() {
+        if processor.is_some() {
+            self.run_plain(logits, limit, cancel, processor, &mut stream, &mut stats)?;
+        } else if self.model.speculative_draft().is_some() {
             if let Some(next) =
                 self.run_speculative(logits, limit, cancel, &mut stream, &mut stats)?
                 && !stats.cancelled
@@ -783,14 +804,14 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                 // Context edge: the draft block no longer fits; finish with the
                 // plain per-token loop from the distribution returned. Skip
                 // this when the edge coincided with the step limit.
-                self.run_plain(next, limit, cancel, &mut stream, &mut stats)?;
+                self.run_plain(next, limit, cancel, None, &mut stream, &mut stats)?;
             }
         } else if let Some(mut drafter) = self.lookup.take() {
             let run = self.run_lookup(&mut drafter, logits, limit, cancel, &mut stream, &mut stats);
             self.lookup = Some(drafter);
             run?;
         } else {
-            self.run_plain(logits, limit, cancel, &mut stream, &mut stats)?;
+            self.run_plain(logits, limit, cancel, None, &mut stream, &mut stats)?;
         }
 
         if let Some(callback) = stream.callback {
@@ -798,6 +819,19 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         }
         stats.generation_duration = generation_started.elapsed();
         Ok((self.context.clone(), stats))
+    }
+
+    fn sample_next(
+        &mut self,
+        logits: &mut [f32],
+        processor: &mut Option<&mut dyn LogitProcessor>,
+    ) -> i32 {
+        if let Some(proc) = processor.as_deref_mut()
+            && proc.is_active()
+        {
+            proc.process(logits, &self.context);
+        }
+        self.sampler.sample(logits, &self.context, &self.stop_ids) as i32
     }
 
     /// Plain per-token generation loop, using [`Model::forward_token_greedy`]
@@ -809,13 +843,12 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         mut logits: Vec<f32>,
         limit: usize,
         cancel: Option<&AtomicBool>,
+        mut processor: Option<&mut dyn LogitProcessor>,
         stream: &mut OutputStream<'_>,
         stats: &mut Stats,
     ) -> Result<(), String> {
         let can_device_greedy = self.sampler.can_use_device_greedy();
-        let mut next = self
-            .sampler
-            .sample(&mut logits, &self.context, &self.stop_ids) as i32;
+        let mut next = self.sample_next(&mut logits, &mut processor);
         while stats.tokens_generated < limit {
             if is_cancelled(cancel) {
                 stats.cancelled = true;
@@ -826,19 +859,22 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             }
             self.context.push(next);
             stats.tokens_generated += 1;
+            if let Some(proc) = processor.as_deref_mut() {
+                proc.observe_token(next);
+            }
             stream.emit(&self.decoder, next)?;
             if is_cancelled(cancel) {
                 stats.cancelled = true;
                 break;
             }
-            if can_device_greedy && let Some(step) = self.model.forward_token_greedy(next) {
+            let use_device_greedy =
+                can_device_greedy && !processor.as_deref().is_some_and(LogitProcessor::is_active);
+            if use_device_greedy && let Some(step) = self.model.forward_token_greedy(next) {
                 next = step?;
                 continue;
             }
             logits = self.model.forward_token(next)?;
-            next = self
-                .sampler
-                .sample(&mut logits, &self.context, &self.stop_ids) as i32;
+            next = self.sample_next(&mut logits, &mut processor);
         }
         Ok(())
     }
@@ -1959,5 +1995,70 @@ mod tests {
         assert_eq!(plain_stats.spec_accepted, 0);
         assert_eq!(indexed_stats.spec_rounds, 1);
         assert_eq!(indexed_stats.spec_accepted, 3);
+    }
+
+    #[test]
+    fn logit_processor_forces_think_close_and_skips_device_greedy_while_active() {
+        use mantle_decoding::think_budget::{
+            CloseReason, ThinkBudgetConfig, ThinkBudgetController, ThinkBudgetPolicy,
+        };
+
+        struct GreedyCountingModel {
+            picks: Vec<usize>,
+            i: usize,
+            device_greedy_calls: usize,
+        }
+
+        impl Model for GreedyCountingModel {
+            fn forward_token(&mut self, _id: i32) -> Result<Vec<f32>, String> {
+                let p = self.picks.get(self.i).copied().unwrap_or(1);
+                self.i += 1;
+                let mut v = vec![0.0f32; 8];
+                v[p] = 10.0;
+                Ok(v)
+            }
+
+            fn forward_token_greedy(&mut self, _id: i32) -> Option<Result<i32, String>> {
+                self.device_greedy_calls += 1;
+                let p = self.picks.get(self.i).copied().unwrap_or(1);
+                self.i += 1;
+                Some(Ok(p as i32))
+            }
+
+            fn reset(&mut self) {
+                self.i = 0;
+            }
+        }
+
+        // Prompt token 0 -> emits open(5), think(2), think(3), then forced close(6), then answer(4), answer(1).
+        let model = GreedyCountingModel {
+            picks: vec![5, 2, 3, 2, 4, 1, 1],
+            i: 0,
+            device_greedy_calls: 0,
+        };
+        let mut g = Generator::new(model, greedy(), FakeDecoder, vec![7]);
+        let mut ctrl = ThinkBudgetController::new(ThinkBudgetConfig {
+            open_tokens: vec![5],
+            close_tokens: vec![6],
+            boundary_tokens: vec![],
+            starts_inside_thinking: false,
+            suppress_reopen: false,
+            policy: ThinkBudgetPolicy::HardCutoff { budget: 2 },
+        });
+        let (out, stats) = g
+            .run_with_processor(&[0], None, 6, None, Some(&mut ctrl), None)
+            .unwrap();
+        assert_eq!(out, vec![0, 5, 2, 3, 6, 4, 1]);
+        assert_eq!(stats.tokens_generated, 6);
+        assert_eq!(ctrl.stats().think_tokens, 2);
+        assert_eq!(ctrl.stats().answer_tokens, 2);
+        assert_eq!(ctrl.stats().close_reason, CloseReason::HardCap);
+        // Once thinking closed with suppress_reopen=false, is_active() turned
+        // false and device greedy re-engaged for the answer tokens.
+        assert!(
+            g.model().device_greedy_calls >= 2,
+            "device greedy should resume after processor becomes inactive, got {}",
+            g.model().device_greedy_calls
+        );
     }
 }
