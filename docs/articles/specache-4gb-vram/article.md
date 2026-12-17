@@ -149,6 +149,33 @@ And with `--specache` off, `LFM3-1.7B.k4.mcf` measured `1,057` prompt / `166.7` 
 
 ---
 
+## Cross-checking on a 12 GiB desktop GPU (RTX 3060)
+
+Because a 4 GiB GPU cannot run dense F16 at `32K-40K` for a direct side-by-side comparison, I ran the same suite on my desktop server (`carina`, Intel i7-6700K, 12 GiB RTX 3060, `11.65 GiB` usable VRAM) and pushed two larger checkpoints past the 12 GiB dense wall.
+
+### Exact dense parity at 34.5K and breaking 12 GiB at 128K-262K
+
+- **Token-for-token identical NIAH at `34,456` tokens (`Qwen3-1.7B.k4`, `-c 40960`):** `specache_f16` (`210.8` prompt / `17.24` gen tok/s) and `specache_q8` (`190.2` / `16.98` tok/s) produced **the exact same output tokens** as full `dense_f16` (`3,298.6` / `57.68` tok/s), retrieving all `4/4` needles (`INC-48291`, `7f4c9a2e`, `8473`, `mira-sre`).
+- **`granite-4.2-3b.nq4-32-gptq` at `131,072` tokens (40 full-attention layers):** dense F16 KV needs `10.0 GiB`, forcing `12/40` FFN layers off to host RAM and failing capture under tight VRAM. With `--specache`, **all 40/40 layers stay in VRAM** with `1.03 GiB` KV (`960.2 MiB` proxy + `90.3 MiB` exact cache) or `1,016.3 MiB` under `-ct q8` (`5.63 GiB` max host KV vs `10.0 GiB`).
+- **`Qwen3.5-2B.k4` at `262,144` tokens (hybrid DeltaNet + global attention):** SpeCache activates per layer only on global full-attention layers, shrinking `262K` KV VRAM from `3.0 GiB` dense down to **`310.0 MiB`** (`288 MiB` proxy + `13.5 MiB` exact cache, **`9.9×` smaller**).
+
+### Carina RTX 3060 scaling (`Qwen3-1.7B.k4.mcf`, `--steps 64 --runs 2`)
+
+| Run (`carina`, RTX 3060 12 GiB) | Prompt tok/s | Gen tok/s | VRAM | LRU hit | H2D | Host KV |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Dense F16, 4K (`-c 8192`) | `7,784` | `182.6` | `2.03 GiB` | n/a | `0` | `0` |
+| Dense F16, 16K (`-c 40960`) | `4,932` | `98.9` | `5.53 GiB` | n/a | `0` | `0` |
+| Dense F16, 32K (`31,146` tok) | `3,425` | `62.3` | `5.53 GiB` | n/a | `0` | `0` |
+| SpeCache 2b F16, 4K (`3,900` tok) | `1,541` | `66.6` | `1.83 GiB` | `86.6%` | `561 MiB` | `448 MiB` |
+| SpeCache 2b F16, 16K (`15,585` tok) | `454.3` | `31.4` | `1.83 GiB` | `82.7%` | `1,874 MiB` | `1,792 MiB` |
+| SpeCache 2b F16, 32K (`31,146` tok) | `234.1` | `19.3` | `1.83 GiB` | `80.7%` | `3,594 MiB` | `3,472 MiB` |
+| SpeCache 2b Q8, 32K (`31,146` tok) | `209.3` | `19.0` | `1.71 GiB` | `81.3%` | `2,019 MiB` | `1,953 MiB` |
+| SpeCache 2b F16, `chat-4k` (warm `5,777 + 87`) | `380.0` | `62.1` | `1.83 GiB` | `88.2%` | `2,945 MiB` | `672 MiB` |
+
+At `32K` on Carina, `-ct q8` held `19.0` vs `19.3` gen tok/s while dropping H2D traffic by `44%` (`3,594 -> 2,019 MiB`), host KV by `44%` (`3,472 -> 1,953 MiB`), and total process RSS from `5.01 GiB` down to `3.48 GiB`. Warm `chat-4k` hit `229 ms` TTFT (`1,027 tok/s` seed), and `LFM3-1.7B.k4` without `--specache` ran at `1,606` prompt / `270.3` gen tok/s (`1.08 GiB` VRAM).
+
+---
+
 ## Try it yourself
 
 `--specache` is wired across `mantle run`, `mantle benchmark`, and `mantle serve` (or via `MANTLE_SPECACHE=1`):
