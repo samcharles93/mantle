@@ -280,6 +280,13 @@ pub trait SpeculativeDraft {
     ) -> Option<Result<(Vec<i32>, i32), String>> {
         None
     }
+
+    /// Actual number of draft tokens proposed and verified during the most
+    /// recent `speculate` call, when the drafter may adaptively truncate below
+    /// the requested `n`. `None` falls back to `n`.
+    fn last_round_drafted(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Verify `drafted` against the target rows of a block that starts with its
@@ -427,6 +434,24 @@ impl Stats {
     }
 }
 
+/// Per-drafter breakdown from the most recent `Generator::run*` call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CascadeStats {
+    pub lookup_rounds: usize,
+    pub lookup_drafted: usize,
+    pub lookup_accepted: usize,
+    pub neural_rounds: usize,
+    pub neural_drafted: usize,
+    pub neural_accepted: usize,
+    pub plain_steps: usize,
+}
+
+enum LookupRound {
+    Skipped,
+    Continue(SpeculateNext),
+    Stopped,
+}
+
 enum StopSet {
     Bitmap(Vec<bool>),
     Set(BTreeSet<i32>),
@@ -470,6 +495,7 @@ pub struct Generator<M, D> {
     stop_ids: Vec<i32>,
     stop: StopSet,
     lookup: Option<LookupDrafter>,
+    cascade_stats: CascadeStats,
 }
 
 impl<M: Model, D: Decoder> Generator<M, D> {
@@ -483,12 +509,19 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             stop_ids: stop_tokens,
             stop,
             lookup: None,
+            cascade_stats: CascadeStats::default(),
         }
     }
 
-    /// Draft by prompt lookup when the model has no drafter of its own.
-    /// `None` turns it off. Output is unchanged for greedy sampling and keeps
-    /// its distribution for stochastic sampling; only speed differs.
+    /// Per-drafter breakdown from the most recent generation run.
+    pub fn cascade_stats(&self) -> CascadeStats {
+        self.cascade_stats
+    }
+
+    /// Draft by prompt lookup, either standalone or cascaded ahead of a
+    /// neural speculative drafter when the model provides one. `None` turns it
+    /// off. Output is unchanged for greedy sampling and keeps its distribution
+    /// for stochastic sampling; only speed differs.
     ///
     /// Draft length adapts to how drafts fare and carries across turns,
     /// since a conversation tends to keep its character.
@@ -769,6 +802,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             ));
         }
         let mut stats = Stats::default();
+        self.cascade_stats = CascadeStats::default();
         if is_cancelled(cancel) {
             stats.cancelled = true;
             return Ok((self.context.clone(), stats));
@@ -871,12 +905,89 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                 can_device_greedy && !processor.as_deref().is_some_and(LogitProcessor::is_active);
             if use_device_greedy && let Some(step) = self.model.forward_token_greedy(next) {
                 next = step?;
+                self.cascade_stats.plain_steps += 1;
                 continue;
             }
             logits = self.model.forward_token(next)?;
+            self.cascade_stats.plain_steps += 1;
             next = self.sample_next(&mut logits, &mut processor);
         }
         Ok(())
+    }
+
+    /// Try one prompt-lookup verification round starting from `anchor`,
+    /// capping the proposed draft to `max_draft` tokens. Shared by standalone
+    /// lookup and the Lookup -> neural speculative cascade.
+    #[allow(clippy::too_many_arguments)]
+    fn try_lookup_round(
+        &mut self,
+        drafter: &mut LookupDrafter,
+        anchor: i32,
+        max_draft: usize,
+        draft: &mut Vec<i32>,
+        block: &mut Vec<i32>,
+        stream: &mut OutputStream<'_>,
+        stats: &mut Stats,
+    ) -> Result<LookupRound, String> {
+        if max_draft == 0 {
+            return Ok(LookupRound::Skipped);
+        }
+        drafter.propose(&self.context, draft);
+        draft.truncate(max_draft);
+        if draft.is_empty() {
+            return Ok(LookupRound::Skipped);
+        }
+        block.clear();
+        block.push(anchor);
+        block.extend_from_slice(draft);
+        self.model.prefetch_tokens(block);
+        let Some(verified) = self.model.forward_block(block) else {
+            return Ok(LookupRound::Skipped);
+        };
+        let rows = verified?;
+        if rows.len() != block.len() {
+            return Err(format!(
+                "lookup: verify returned {} rows for {} tokens",
+                rows.len(),
+                block.len()
+            ));
+        }
+
+        // The draft is a point mass, so `RoundOracle` with no draft
+        // distributions applies exact rejection sampling.
+        let mut oracle = RoundOracle {
+            sampler: &mut self.sampler,
+            stop_ids: &self.stop_ids,
+            run_toks: self.context.clone(),
+            draft_toks: Vec::new(),
+            draft_dists: Vec::new(),
+            confidence: 0.0,
+        };
+        let (accepted, replacement) = accept_block(&rows, draft, &[], &mut oracle);
+        drafter.record(draft.len(), accepted);
+        stats.spec_rounds += 1;
+        stats.spec_drafted += draft.len();
+        stats.spec_accepted += accepted;
+        self.cascade_stats.lookup_rounds += 1;
+        self.cascade_stats.lookup_drafted += draft.len();
+        self.cascade_stats.lookup_accepted += accepted;
+
+        // A stop token ends the run uncommitted and unforwarded, as in
+        // `run_plain`, so the model keeps only the tokens before it.
+        let kept = draft[..accepted]
+            .iter()
+            .position(|&tok| self.stop.contains(tok))
+            .unwrap_or(accepted);
+        self.model.commit_block(1 + kept)?;
+        for &tok in &draft[..kept] {
+            self.context.push(tok);
+            stats.tokens_generated += 1;
+            stream.emit(&self.decoder, tok)?;
+        }
+        if kept < accepted {
+            return Ok(LookupRound::Stopped);
+        }
+        Ok(LookupRound::Continue(replacement))
     }
 
     /// Plain loop with prompt-lookup drafting. Each step commits the anchor,
@@ -919,87 +1030,43 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                 break;
             }
 
-            drafter.propose(&self.context, &mut draft);
-            // Drafted tokens past the step limit could never be committed.
-            draft.truncate(limit - stats.tokens_generated);
-            block.clear();
-            block.push(next);
-            block.extend_from_slice(&draft);
-            let verified = if draft.is_empty() {
-                None
-            } else {
-                self.model.prefetch_tokens(&block);
-                self.model.forward_block(&block)
-            };
-            let rows = match verified {
-                Some(rows) => rows?,
-                None => {
+            let remaining = limit - stats.tokens_generated;
+            match self.try_lookup_round(
+                drafter, next, remaining, &mut draft, &mut block, stream, stats,
+            )? {
+                LookupRound::Stopped => break,
+                LookupRound::Continue(replacement) => {
+                    next = match replacement {
+                        SpeculateNext::Token(tok) => tok,
+                        SpeculateNext::Logits(mut bonus) => {
+                            self.sampler
+                                .sample(&mut bonus, &self.context, &self.stop_ids)
+                                as i32
+                        }
+                    };
+                }
+                LookupRound::Skipped => {
                     if can_device_greedy && let Some(step) = self.model.forward_token_greedy(next) {
                         next = step?;
+                        self.cascade_stats.plain_steps += 1;
                         continue;
                     }
                     logits = self.model.forward_token(next)?;
+                    self.cascade_stats.plain_steps += 1;
                     next = self
                         .sampler
                         .sample(&mut logits, &self.context, &self.stop_ids)
                         as i32;
-                    continue;
                 }
-            };
-            if rows.len() != block.len() {
-                return Err(format!(
-                    "lookup: verify returned {} rows for {} tokens",
-                    rows.len(),
-                    block.len()
-                ));
             }
-
-            // The draft is a point mass, so `RoundOracle` with no draft
-            // distributions applies exact rejection sampling.
-            let mut oracle = RoundOracle {
-                sampler: &mut self.sampler,
-                stop_ids: &self.stop_ids,
-                run_toks: self.context.clone(),
-                draft_toks: Vec::new(),
-                draft_dists: Vec::new(),
-                confidence: 0.0,
-            };
-            let (accepted, replacement) = accept_block(&rows, &draft, &[], &mut oracle);
-            drafter.record(draft.len(), accepted);
-            stats.spec_rounds += 1;
-            stats.spec_drafted += draft.len();
-            stats.spec_accepted += accepted;
-
-            // A stop token ends the run uncommitted and unforwarded, as in
-            // `run_plain`, so the model keeps only the tokens before it.
-            let kept = draft[..accepted]
-                .iter()
-                .position(|&tok| self.stop.contains(tok))
-                .unwrap_or(accepted);
-            self.model.commit_block(1 + kept)?;
-            for &tok in &draft[..kept] {
-                self.context.push(tok);
-                stats.tokens_generated += 1;
-                stream.emit(&self.decoder, tok)?;
-            }
-            if kept < accepted {
-                break;
-            }
-            next = match replacement {
-                SpeculateNext::Token(tok) => tok,
-                SpeculateNext::Logits(mut bonus) => {
-                    self.sampler
-                        .sample(&mut bonus, &self.context, &self.stop_ids)
-                        as i32
-                }
-            };
         }
         Ok(())
     }
 
-    /// Speculative generation loop. Returns `Some(next)` when the context can
-    /// no longer hold a draft block, so the caller finishes with `run_plain`;
-    /// the returned logits are the target distribution for the next position.
+    /// Speculative generation loop, optionally cascading `self.lookup` ahead
+    /// of the neural drafter. Returns `Some(next)` when the context can no
+    /// longer hold a draft block, so the caller finishes with `run_plain`; the
+    /// returned logits are the target distribution for the next position.
     fn run_speculative(
         &mut self,
         q: Vec<f32>,
@@ -1008,6 +1075,27 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         stream: &mut OutputStream<'_>,
         stats: &mut Stats,
     ) -> Result<Option<Vec<f32>>, String> {
+        let mut lookup = self.lookup.take();
+        let result =
+            self.run_speculative_with_lookup(lookup.as_mut(), q, limit, cancel, stream, stats);
+        self.lookup = lookup;
+        result
+    }
+
+    fn run_speculative_with_lookup(
+        &mut self,
+        mut lookup: Option<&mut LookupDrafter>,
+        q: Vec<f32>,
+        limit: usize,
+        cancel: Option<&AtomicBool>,
+        stream: &mut OutputStream<'_>,
+        stats: &mut Stats,
+    ) -> Result<Option<Vec<f32>>, String> {
+        if let Some(drafter) = lookup.as_mut() {
+            drafter.set_min_len(self.model.min_verify_block().saturating_sub(1));
+        }
+        let mut lookup_draft = Vec::new();
+        let mut lookup_block = Vec::new();
         let mut next_anchor = SpeculateNext::Logits(q);
         while stats.tokens_generated < limit {
             if is_cancelled(cancel) {
@@ -1037,8 +1125,31 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                 Some(draft) => (draft.speculator(), draft.room()),
                 None => return Err("speculative draft disappeared".to_string()),
             };
-            let mut n = spec.tokens;
             let remaining = limit - stats.tokens_generated;
+
+            // Cascade stage 1: zero-cost prompt/workspace lookup when enabled.
+            if let Some(drafter) = lookup.as_mut() {
+                let max_lookup = remaining.min(room);
+                match self.try_lookup_round(
+                    drafter,
+                    anchor,
+                    max_lookup,
+                    &mut lookup_draft,
+                    &mut lookup_block,
+                    stream,
+                    stats,
+                )? {
+                    LookupRound::Stopped => return Ok(None),
+                    LookupRound::Continue(replacement) => {
+                        next_anchor = replacement;
+                        continue;
+                    }
+                    LookupRound::Skipped => {}
+                }
+            }
+
+            // Cascade stage 2: neural speculative drafter.
+            let mut n = spec.tokens;
             n = n.min(remaining);
             n = n.min(room);
             if n < 2 {
@@ -1048,6 +1159,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                     .model
                     .forward_token(anchor)
                     .map_err(|e| e.to_string())?;
+                self.cascade_stats.plain_steps += 1;
                 return Ok(Some(next));
             }
             let can_device_greedy = self.sampler.can_use_device_greedy() && spec.confidence <= 0.0;
@@ -1082,9 +1194,18 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                     "speculate: accepted block {accepted:?} does not start with anchor {anchor}"
                 ));
             }
+            let drafted_this_round = self
+                .model
+                .speculative_draft()
+                .and_then(|draft| draft.last_round_drafted())
+                .unwrap_or(n);
+            let accepted_draft = accepted.len().saturating_sub(1);
             stats.spec_rounds += 1;
-            stats.spec_drafted += n;
-            stats.spec_accepted += accepted.len().saturating_sub(1);
+            stats.spec_drafted += drafted_this_round;
+            stats.spec_accepted += accepted_draft;
+            self.cascade_stats.neural_rounds += 1;
+            self.cascade_stats.neural_drafted += drafted_this_round;
+            self.cascade_stats.neural_accepted += accepted_draft;
             next_anchor = next;
             let mut stopped = false;
             for &tok in &accepted[1..] {
@@ -2060,5 +2181,219 @@ mod tests {
             "device greedy should resume after processor becomes inactive, got {}",
             g.model().device_greedy_calls
         );
+    }
+
+    /// A model with both `forward_block`/`commit_block` (for lookup) and a
+    /// `SpeculativeDraft` (for neural fallback) over `ChainModel`, to verify
+    /// the Lookup -> Neural cascade keeps exact parity and draft-state sync.
+    struct CascadeModel {
+        inner: ChainModel,
+        draft_pos: usize,
+        neural_calls: usize,
+        prefetch_calls: usize,
+        last_drafted: usize,
+        truncate_to: Option<usize>,
+    }
+
+    impl CascadeModel {
+        fn new() -> Self {
+            Self {
+                inner: ChainModel::new(),
+                draft_pos: 0,
+                neural_calls: 0,
+                prefetch_calls: 0,
+                last_drafted: 0,
+                truncate_to: None,
+            }
+        }
+    }
+
+    impl Model for CascadeModel {
+        fn forward_token(&mut self, id: i32) -> Result<Vec<f32>, String> {
+            let row = self.inner.forward_token(id)?;
+            self.draft_pos = self.inner.history.len();
+            Ok(row)
+        }
+
+        fn reset(&mut self) {
+            self.inner.reset();
+            self.draft_pos = 0;
+        }
+
+        fn forward_block(&mut self, ids: &[i32]) -> Option<Result<Vec<Vec<f32>>, String>> {
+            assert_eq!(
+                self.draft_pos,
+                self.inner.history.len(),
+                "draft cache out of sync before forward_block"
+            );
+            self.inner.forward_block(ids)
+        }
+
+        fn commit_block(&mut self, keep: usize) -> Result<(), String> {
+            self.inner.commit_block(keep)?;
+            self.draft_pos = self.inner.history.len();
+            Ok(())
+        }
+
+        fn speculative_draft(&mut self) -> Option<&mut dyn SpeculativeDraft> {
+            Some(self)
+        }
+
+        fn prefetch_tokens(&mut self, ids: &[i32]) {
+            if !ids.is_empty() {
+                self.prefetch_calls += 1;
+            }
+        }
+    }
+
+    impl SpeculativeDraft for CascadeModel {
+        fn speculator(&self) -> Speculator {
+            Speculator {
+                tokens: 4,
+                confidence: 0.0,
+            }
+        }
+
+        fn room(&self) -> usize {
+            64usize.saturating_sub(self.inner.history.len())
+        }
+
+        fn truncate(&mut self, pos: usize) {
+            self.draft_pos = pos;
+        }
+
+        fn last_round_drafted(&self) -> Option<usize> {
+            Some(self.last_drafted)
+        }
+
+        fn speculate(
+            &mut self,
+            anchor: i32,
+            n: usize,
+            oracle: &mut dyn SpeculateOracle,
+        ) -> Result<(Vec<i32>, SpeculateNext), String> {
+            assert_eq!(
+                self.draft_pos,
+                self.inner.history.len(),
+                "draft cache out of sync before neural speculate"
+            );
+            self.neural_calls += 1;
+            let actual_n = self.truncate_to.map_or(n, |cap| cap.min(n));
+            self.last_drafted = actual_n;
+            if actual_n == 0 {
+                let row = self.forward_token(anchor)?;
+                return Ok((vec![anchor], SpeculateNext::Logits(row)));
+            }
+            // Propose the exact cycle for the first two slots, wrong thereafter.
+            let mut drafted = Vec::with_capacity(actual_n);
+            let mut cur = anchor;
+            for i in 0..actual_n {
+                let tok = if i < 2 { (3 * cur + 1) % 11 } else { 0 };
+                drafted.push(tok);
+                cur = tok;
+            }
+            let mut block = vec![anchor];
+            block.extend_from_slice(&drafted);
+            let start = self.inner.history.len();
+            let rows = self
+                .inner
+                .forward_block(&block)
+                .expect("block")
+                .expect("rows");
+            let (k, next) = accept_block(&rows, &drafted, &[], oracle);
+            self.inner.commit_block(1 + k)?;
+            self.draft_pos = start + 1 + k;
+            Ok((block[..1 + k].to_vec(), next))
+        }
+    }
+
+    #[test]
+    fn lookup_and_neural_cascade_matches_plain_and_routes_both_stages() {
+        // Prompt starts with novel tokens so neural drafts first, then enters
+        // the cycle present in the workspace index so lookup takes over.
+        let prompt = [0, 1];
+        let (want, _) = chain_run(&prompt, 16, vec![], false);
+
+        let mut index = LookupIndex::new();
+        // Cycle from 0 is: 0, 1, 4, 2, 7, 0, 1, ...
+        // Put `[4, 2, 7, 0, 1]` in the index so `[0, 1, 4]` misses (triggering
+        // neural fallback first), and once context reaches `[..., 4, 2, 7, 0]`
+        // lookup hits.
+        index.add_tokens(&[4, 2, 7, 0, 1]);
+
+        let mut g = Generator::new(CascadeModel::new(), greedy(), FakeDecoder, vec![]);
+        g.set_lookup(Some(PromptLookup {
+            min_ngram: 3,
+            max_ngram: 4,
+            max_draft: 5,
+        }));
+        g.set_lookup_index(Some(Arc::new(index)));
+        let (got, stats) = g.run(&prompt, 16, None).unwrap();
+        let cstats = g.cascade_stats();
+
+        assert_eq!(got, want, "cascade diverged from plain");
+        assert_eq!(g.model().inner.history, got);
+        assert_eq!(g.model().draft_pos, got.len());
+        assert!(cstats.lookup_rounds > 0, "lookup stage never fired");
+        assert!(cstats.neural_rounds > 0, "neural fallback never fired");
+        assert_eq!(
+            g.model().prefetch_calls,
+            cstats.lookup_rounds,
+            "every lookup verify block should prefetch"
+        );
+        assert_eq!(
+            stats.spec_drafted,
+            cstats.lookup_drafted + cstats.neural_drafted
+        );
+        assert_eq!(
+            stats.spec_accepted,
+            cstats.lookup_accepted + cstats.neural_accepted
+        );
+    }
+
+    #[test]
+    fn cascade_lookup_stop_token_leaves_stop_uncommitted_and_synced() {
+        // Cycle from 0 is: 0, 1, 4, 2, 7, 0, 1, ...
+        // Seed the index with the full cycle so lookup fires on the first round,
+        // and place a stop token mid-draft so lookup must truncate before it.
+        let prompt = [0, 1, 4];
+        let (want, _) = chain_run(&prompt, 12, vec![7], false);
+
+        let mut index = LookupIndex::new();
+        index.add_tokens(&[0, 1, 4, 2, 7, 0, 1]);
+
+        let mut g = Generator::new(CascadeModel::new(), greedy(), FakeDecoder, vec![7]);
+        g.set_lookup(Some(PromptLookup {
+            min_ngram: 2,
+            max_ngram: 4,
+            max_draft: 5,
+        }));
+        g.set_lookup_index(Some(Arc::new(index)));
+        let (got, _) = g.run(&prompt, 12, None).unwrap();
+
+        assert_eq!(got, want, "stop inside cascaded lookup diverged from plain");
+        assert_eq!(g.model().inner.history, got);
+        assert_eq!(g.model().draft_pos, got.len());
+        assert!(g.cascade_stats().lookup_rounds > 0);
+    }
+
+    #[test]
+    fn adaptive_truncation_reports_actual_drafted_including_zero_draft_fallback() {
+        let prompt = [0, 1];
+        let (want, _) = chain_run(&prompt, 12, vec![], false);
+
+        for cap in [0usize, 1, 2] {
+            let mut model = CascadeModel::new();
+            model.truncate_to = Some(cap);
+            let mut g = Generator::new(model, greedy(), FakeDecoder, vec![]);
+            let (got, stats) = g.run(&prompt, 12, None).unwrap();
+            assert_eq!(got, want, "cap {cap} diverged from plain");
+            let cstats = g.cascade_stats();
+            assert_eq!(stats.spec_drafted, cstats.neural_rounds * cap);
+            if cap == 0 {
+                assert_eq!(stats.spec_drafted, 0);
+                assert_eq!(stats.spec_accepted, 0);
+            }
+        }
     }
 }

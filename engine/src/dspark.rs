@@ -11,6 +11,7 @@
 //! prefix; the next store at a rejected position replaces its cache row.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -239,6 +240,107 @@ pub fn parse_dspark_config(raw: &[u8]) -> Result<DSparkConfig, DSparkError> {
         c.rope_parameters.rope_theta = 10_000.0;
     }
     Ok(c)
+}
+
+/// Which signal stops a DSpark draft block early before target verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdaptiveCriterion {
+    /// Stop at the first slot `i` whose learned confidence head output
+    /// `conf[i] < threshold`. Evaluated before slot `i`'s `markov_w2` matvec,
+    /// so truncated slots skip both Markov projection and target verification.
+    PerTokenConfidence,
+    /// Stop at the first slot `i` whose cumulative confidence
+    /// `prod_{j <= i} conf[j] < threshold`. Evaluated before slot `i`'s
+    /// `markov_w2` matvec.
+    CumulativeConfidence,
+    /// Stop at the first slot `i` whose draft logit margin `(top1 - top2)` is
+    /// below `threshold`.
+    LogitMargin,
+    /// Stop at the first slot `i` whose top-1 draft softmax probability is
+    /// below `threshold`.
+    Top1Prob,
+}
+
+/// Lossless confidence-adaptive draft truncation policy for [`DSparkModel`].
+///
+/// Unlike [`Speculator::confidence`] (which overrides target rejections and is
+/// lossy), truncating the draft block before verification keeps exact target
+/// parity because every surviving token is still verified by the target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdaptiveDraft {
+    pub criterion: AdaptiveCriterion,
+    /// Truncation threshold interpreted according to `criterion`.
+    pub threshold: f32,
+    /// Minimum number of drafted tokens to keep even when confidence drops
+    /// below `threshold` (`0` allows falling back to a plain 1-token target
+    /// step when slot 0 itself is below `threshold`).
+    pub min_tokens: usize,
+    /// When `true`, dynamically shrinks the non-causal block length passed to
+    /// `block_non_causal` after early truncation/rejection and grows it back up
+    /// to `speculator.tokens` after full-block acceptance.
+    pub adapt_block_len: bool,
+}
+
+/// Cumulative time breakdown across DSpark phases.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DSparkTiming {
+    pub draft_block: Duration,
+    pub markov_head: Duration,
+    pub target_verify: Duration,
+    pub tap_inject: Duration,
+    pub rounds: usize,
+    pub truncated_tokens: usize,
+    pub zero_draft_rounds: usize,
+}
+
+struct DraftBlockOutput {
+    tokens: Vec<i32>,
+    conf: Vec<f32>,
+    block_dur: Duration,
+    markov_dur: Duration,
+}
+
+fn should_stop_before_markov(
+    policy: AdaptiveDraft,
+    slot: usize,
+    has_conf: bool,
+    conf: f32,
+    cum_conf: f32,
+) -> bool {
+    if slot < policy.min_tokens || !has_conf {
+        return false;
+    }
+    match policy.criterion {
+        AdaptiveCriterion::PerTokenConfidence => conf < policy.threshold,
+        AdaptiveCriterion::CumulativeConfidence => cum_conf < policy.threshold,
+        AdaptiveCriterion::LogitMargin | AdaptiveCriterion::Top1Prob => false,
+    }
+}
+
+fn should_stop_after_logits(policy: AdaptiveDraft, slot: usize, margin: f32, prob: f32) -> bool {
+    if slot < policy.min_tokens {
+        return false;
+    }
+    match policy.criterion {
+        AdaptiveCriterion::LogitMargin => margin < policy.threshold,
+        AdaptiveCriterion::Top1Prob => prob < policy.threshold,
+        AdaptiveCriterion::PerTokenConfidence | AdaptiveCriterion::CumulativeConfidence => false,
+    }
+}
+
+fn next_adaptive_block_len(
+    block_n: usize,
+    actual_n: usize,
+    accepted: usize,
+    max_tokens: usize,
+) -> usize {
+    if accepted == actual_n && actual_n == block_n {
+        (block_n + 2).min(max_tokens)
+    } else if actual_n < block_n {
+        (actual_n + 1).clamp(2, max_tokens)
+    } else {
+        (accepted + 2).clamp(2, max_tokens)
+    }
 }
 
 /// One speculative round, recorded for parity fixtures.
@@ -524,10 +626,28 @@ impl DSparkDraft {
         anchor: i32,
         n: usize,
     ) -> Result<(Vec<i32>, Vec<f32>), DSparkError> {
-        let block_size = self.config.block_size as usize;
-        if n < 2 || n > block_size {
+        let out = self.draft_block_adaptive(anchor, n, None, false)?;
+        Ok((out.tokens, out.conf))
+    }
+
+    /// Greedy draft of up to `n` tokens after `anchor`, optionally truncating
+    /// early under `adaptive`. When `allow_extrapolate` is `true`, `n` may
+    /// exceed the checkpoint's trained `block_size` up to `DSPARK_MAX_BLOCK_SIZE`.
+    fn draft_block_adaptive(
+        &mut self,
+        anchor: i32,
+        n: usize,
+        adaptive: Option<AdaptiveDraft>,
+        allow_extrapolate: bool,
+    ) -> Result<DraftBlockOutput, DSparkError> {
+        let max_block = if allow_extrapolate {
+            DSPARK_MAX_BLOCK_SIZE
+        } else {
+            self.config.block_size as usize
+        };
+        if n < 2 || n > max_block {
             return Err(DSparkError::State(format!(
-                "dspark: draft length {n} outside [2,{block_size}]"
+                "dspark: draft length {n} outside [2,{max_block}]"
             )));
         }
         if anchor < 0 || anchor as usize >= self.vocab() {
@@ -535,10 +655,13 @@ impl DSparkDraft {
                 "dspark: anchor token {anchor} outside vocab"
             )));
         }
+        let block_t0 = Instant::now();
         let mut block = vec![self.config.mask_token_id as i32; n];
         block[0] = anchor;
         let rows = prefill::block_non_causal(&mut self.decoder, &block)?;
+        let block_dur = block_t0.elapsed();
 
+        let markov_t0 = Instant::now();
         let h = self.hidden();
         let vocab = self.vocab();
         let rank = self.rank();
@@ -558,15 +681,39 @@ impl DSparkDraft {
             }
         }
 
-        let mut tokens = vec![0i32; n];
+        let need_prob = matches!(
+            adaptive.map(|p| p.criterion),
+            Some(AdaptiveCriterion::Top1Prob)
+        );
+        let need_margin = matches!(
+            adaptive.map(|p| p.criterion),
+            Some(AdaptiveCriterion::LogitMargin)
+        );
+
+        let mut tokens = Vec::with_capacity(n);
         let mut conf = if has_conf {
-            vec![0.0f32; n]
+            Vec::with_capacity(n)
         } else {
             Vec::new()
         };
+
         let mut previous = anchor;
-        for i in 0..n {
+        let mut cum_conf = 1.0f32;
+        for (i, (row_logits, _)) in rows.iter().enumerate() {
             forward::embed_row(&self.markov_w1, previous as usize, &mut self.markov[..rank])?;
+            let c = if has_conf {
+                let z = conf_in[i] + dot(&self.conf_w[h..h + rank], &self.markov[..rank]);
+                (1.0 / (1.0 + (-(z as f64)).exp())) as f32
+            } else {
+                1.0
+            };
+            cum_conf *= c;
+            if let Some(policy) = adaptive
+                && should_stop_before_markov(policy, i, has_conf, c, cum_conf)
+            {
+                break;
+            }
+
             forward::matvec(
                 &mut self.bias[..vocab],
                 &self.markov_w2,
@@ -574,7 +721,7 @@ impl DSparkDraft {
                 &mut self.quant_q16,
                 &mut self.quant_scales,
             )?;
-            let mut column = rows[i].0.clone();
+            let mut column = row_logits.clone();
             if column.len() != vocab {
                 return Err(shape_error(
                     "draft logits",
@@ -584,18 +731,30 @@ impl DSparkDraft {
             for (value, bias) in column.iter_mut().zip(&self.bias[..vocab]) {
                 *value += *bias;
             }
-            tokens[i] = argmax(&column) as i32;
-            if has_conf {
-                let z = conf_in[i]
-                    + dot(
-                        &self.conf_w[h..h + self.rank()],
-                        &self.markov[..self.rank()],
-                    );
-                conf[i] = (1.0 / (1.0 + (-(z as f64)).exp())) as f32;
+            let (best_i, margin, prob) = if need_margin || need_prob {
+                argmax_with_stats(&column, need_prob)
+            } else {
+                (argmax(&column), 0.0, 0.0)
+            };
+            if let Some(policy) = adaptive
+                && should_stop_after_logits(policy, i, margin, prob)
+            {
+                break;
             }
-            previous = tokens[i];
+
+            tokens.push(best_i as i32);
+            if has_conf {
+                conf.push(c);
+            }
+            previous = best_i as i32;
         }
-        Ok((tokens, conf))
+        let markov_dur = markov_t0.elapsed();
+        Ok(DraftBlockOutput {
+            tokens,
+            conf,
+            block_dur,
+            markov_dur,
+        })
     }
 }
 
@@ -621,6 +780,44 @@ fn argmax(x: &[f32]) -> usize {
     best_i
 }
 
+/// Index of the maximum (keeping the earlier index on ties), plus the logit
+/// margin `top1 - top2` and optionally the top-1 softmax probability.
+fn argmax_with_stats(x: &[f32], with_prob: bool) -> (usize, f32, f32) {
+    let mut best_i = 0usize;
+    let mut best_v = x[0];
+    let mut second_v = f32::NEG_INFINITY;
+    for (i, &v) in x.iter().enumerate().skip(1) {
+        if v > best_v {
+            second_v = best_v;
+            best_v = v;
+            best_i = i;
+        } else if v > second_v {
+            second_v = v;
+        }
+    }
+    let margin = if second_v.is_finite() {
+        best_v - second_v
+    } else {
+        0.0
+    };
+    let prob = if with_prob {
+        let mut sum = 0.0f64;
+        for &v in x {
+            sum += ((v - best_v) as f64).exp();
+        }
+        if sum > 0.0 { (1.0 / sum) as f32 } else { 0.0 }
+    } else {
+        0.0
+    };
+    (best_i, margin, prob)
+}
+
+struct PendingVerifyBlock {
+    start: usize,
+    len: usize,
+    deferred_taps: bool,
+}
+
 /// A paired target and DSpark draft. It is both a [`GenerateModel`] (the
 /// speculative loop drives it) and a [`SpeculativeDraft`].
 pub struct DSparkModel {
@@ -629,6 +826,12 @@ pub struct DSparkModel {
     speculator: Speculator,
     rounds: Option<Vec<RoundTrace>>,
     speculation_enabled: bool,
+    adaptive: Option<AdaptiveDraft>,
+    allow_extrapolate: bool,
+    current_block_len: usize,
+    last_drafted: usize,
+    timing: DSparkTiming,
+    pending_block: Option<PendingVerifyBlock>,
 }
 
 impl DSparkModel {
@@ -671,6 +874,12 @@ impl DSparkModel {
             speculator,
             rounds: None,
             speculation_enabled: true,
+            adaptive: None,
+            allow_extrapolate: false,
+            current_block_len: speculator.tokens,
+            last_drafted: 0,
+            timing: DSparkTiming::default(),
+            pending_block: None,
         })
     }
 
@@ -680,6 +889,57 @@ impl DSparkModel {
 
     pub fn draft(&self) -> &DSparkDraft {
         &self.draft
+    }
+
+    /// Configure lossless confidence-adaptive draft truncation.
+    pub fn set_adaptive_draft(&mut self, adaptive: Option<AdaptiveDraft>) {
+        self.adaptive = adaptive;
+        self.current_block_len = self.speculator.tokens;
+    }
+
+    /// Update the configured draft horizon without reloading the pair.
+    /// When `allow_extrapolate` is `true`, permits lengths up to
+    /// [`DSPARK_MAX_BLOCK_SIZE`] even when greater than `config.block_size`.
+    pub fn set_draft_tokens(
+        &mut self,
+        tokens: usize,
+        allow_extrapolate: bool,
+    ) -> Result<(), DSparkError> {
+        let max_block = if allow_extrapolate {
+            DSPARK_MAX_BLOCK_SIZE
+        } else {
+            self.draft.config.block_size as usize
+        };
+        if tokens < 2 || tokens > max_block {
+            return Err(DSparkError::Config(format!(
+                "dspark draft length {tokens} outside [2,{max_block}]"
+            )));
+        }
+        self.speculator.tokens = tokens;
+        self.allow_extrapolate = allow_extrapolate;
+        self.current_block_len = tokens;
+        Ok(())
+    }
+
+    /// Update the lossy sampling-time confidence override (`0.0` = exact).
+    pub fn set_confidence_override(&mut self, confidence: f64) -> Result<(), DSparkError> {
+        if !(0.0..=1.0).contains(&confidence) {
+            return Err(DSparkError::Config(format!(
+                "draft confidence {confidence} outside [0,1]"
+            )));
+        }
+        self.speculator.confidence = confidence;
+        Ok(())
+    }
+
+    /// Cumulative per-phase timings recorded across speculative rounds.
+    pub fn timing_stats(&self) -> DSparkTiming {
+        self.timing
+    }
+
+    /// Reset cumulative per-phase timings.
+    pub fn reset_timing_stats(&mut self) {
+        self.timing = DSparkTiming::default();
     }
 
     /// Record every speculative round, for parity fixtures.
@@ -694,6 +954,7 @@ impl DSparkModel {
     /// Turn speculation off so the same model can run the plain loop, which is
     /// how the parity test measures greedy equality.
     pub fn set_speculation_enabled(&mut self, enabled: bool) {
+        self.pending_block = None;
         self.speculation_enabled = enabled;
     }
 
@@ -748,8 +1009,89 @@ impl GenerateModel for DSparkModel {
     }
 
     fn reset(&mut self) {
+        self.pending_block = None;
         self.target.reset();
         self.draft.truncate(0);
+        self.current_block_len = self.speculator.tokens;
+    }
+
+    fn forward_block(&mut self, ids: &[i32]) -> Option<Result<Vec<Vec<f32>>, String>> {
+        if !self.speculation_enabled {
+            return self
+                .target
+                .forward_block(ids)
+                .map(|r| r.map_err(|e| e.to_string()));
+        }
+        let max_ctx = self
+            .target
+            .max_context()
+            .min(self.draft.decoder().max_context());
+        let start = self.target.position();
+        if ids.is_empty() || ids.len() > max_ctx.saturating_sub(start) {
+            return None;
+        }
+        if self.draft.position() != start {
+            return Some(Err(format!(
+                "dspark: draft holds {} positions, target {start}",
+                self.draft.position()
+            )));
+        }
+        self.pending_block = None;
+        if ids.len() > 1 && self.target.can_batch(ids.len()) && ids.len() <= self.target.max_batch()
+        {
+            let t0 = Instant::now();
+            let rows = match self.target.forward_tokens(ids) {
+                Ok(rows) => rows,
+                Err(err) => return Some(Err(err.to_string())),
+            };
+            self.timing.target_verify += t0.elapsed();
+            self.pending_block = Some(PendingVerifyBlock {
+                start,
+                len: ids.len(),
+                deferred_taps: true,
+            });
+            return Some(Ok(rows));
+        }
+        let rows = match self.verify_rows(ids) {
+            Ok(rows) => rows,
+            Err(err) => return Some(Err(err)),
+        };
+        self.pending_block = Some(PendingVerifyBlock {
+            start,
+            len: ids.len(),
+            deferred_taps: false,
+        });
+        Some(Ok(rows))
+    }
+
+    fn commit_block(&mut self, keep: usize) -> Result<(), String> {
+        if !self.speculation_enabled {
+            return self.target.commit_block(keep).map_err(|e| e.to_string());
+        }
+        let block = self
+            .pending_block
+            .take()
+            .ok_or_else(|| "dspark: commit_block without a pending block".to_string())?;
+        if keep > block.len || self.target.position() != block.start + block.len {
+            return Err(format!(
+                "dspark: keep {keep} of a {}-token block at {}, target now at {}",
+                block.len,
+                block.start,
+                self.target.position()
+            ));
+        }
+        self.target.set_position(block.start + keep);
+        if block.deferred_taps {
+            if keep > 0 && self.target.hidden_taps().rows() > 0 {
+                let t0 = Instant::now();
+                self.inject_taps(block.start, keep)
+                    .map_err(|err| err.to_string())?;
+                self.timing.tap_inject += t0.elapsed();
+            }
+        } else {
+            self.draft.truncate(block.start + keep);
+        }
+        Ok(())
     }
 
     fn speculative_draft(&mut self) -> Option<&mut dyn SpeculativeDraft> {
@@ -758,6 +1100,10 @@ impl GenerateModel for DSparkModel {
         } else {
             None
         }
+    }
+
+    fn prefetch_tokens(&mut self, ids: &[i32]) {
+        self.target.prefetch_tokens(ids);
     }
 }
 
@@ -788,15 +1134,23 @@ impl SpeculativeDraft for DSparkModel {
         self.draft.truncate(pos);
     }
 
+    fn last_round_drafted(&self) -> Option<usize> {
+        Some(self.last_drafted)
+    }
+
     fn speculate(
         &mut self,
         anchor: i32,
         mut n: usize,
         oracle: &mut dyn SpeculateOracle,
     ) -> Result<(Vec<i32>, SpeculateNext), String> {
-        let block_size = self.draft.config.block_size as usize;
-        if !(2..=block_size).contains(&n) {
-            return Err(format!("dspark: draft length {n} outside [2,{block_size}]"));
+        let max_block = if self.allow_extrapolate {
+            DSPARK_MAX_BLOCK_SIZE
+        } else {
+            self.draft.config.block_size as usize
+        };
+        if !(2..=max_block).contains(&n) {
+            return Err(format!("dspark: draft length {n} outside [2,{max_block}]"));
         }
         if anchor < 0 || anchor as usize >= self.draft.vocab() {
             return Err(format!("dspark: anchor token {anchor} outside vocab"));
@@ -818,28 +1172,96 @@ impl SpeculativeDraft for DSparkModel {
                 self.draft.position()
             ));
         }
-        let (drafted, conf) = self
+        let max_n = n;
+        let block_n = match self.adaptive {
+            Some(policy) if policy.adapt_block_len => self.current_block_len.clamp(2, max_n),
+            _ => max_n,
+        };
+        let draft_out = self
             .draft
-            .draft_block(anchor, n)
+            .draft_block_adaptive(anchor, block_n, self.adaptive, self.allow_extrapolate)
             .map_err(|err| err.to_string())?;
-        let mut batch = Vec::with_capacity(n + 1);
+        self.timing.draft_block += draft_out.block_dur;
+        self.timing.markov_head += draft_out.markov_dur;
+        self.timing.rounds += 1;
+        let drafted = draft_out.tokens;
+        let conf = draft_out.conf;
+        let actual_n = drafted.len();
+        self.last_drafted = actual_n;
+        self.timing.truncated_tokens += block_n.saturating_sub(actual_n);
+
+        // When adaptive truncation rejects even slot 0, fall back to a plain
+        // single-token target forward so zero verify tokens are wasted.
+        if actual_n == 0 {
+            self.timing.zero_draft_rounds += 1;
+            let t0 = Instant::now();
+            let logits = self
+                .target
+                .forward_token(anchor)
+                .map_err(|err| err.to_string())?;
+            self.timing.target_verify += t0.elapsed();
+            let tap_rows = self.target.hidden_taps().rows();
+            if tap_rows > 0 {
+                let t1 = Instant::now();
+                self.inject_taps(pos, tap_rows)
+                    .map_err(|err| err.to_string())?;
+                self.timing.tap_inject += t1.elapsed();
+            }
+            if let Some(policy) = self.adaptive
+                && policy.adapt_block_len
+            {
+                self.current_block_len = 2;
+            }
+            return Ok((vec![anchor], SpeculateNext::Logits(logits)));
+        }
+
+        let mut batch = Vec::with_capacity(actual_n + 1);
         batch.push(anchor);
         batch.extend_from_slice(&drafted);
 
-        let rows = self.verify_rows(&batch)?;
-        if rows.len() != n + 1 {
+        let deferred = batch.len() > 1
+            && self.target.can_batch(batch.len())
+            && batch.len() <= self.target.max_batch();
+        let rows = if deferred {
+            let t0 = Instant::now();
+            let rows = self
+                .target
+                .forward_tokens(&batch)
+                .map_err(|err| err.to_string())?;
+            self.timing.target_verify += t0.elapsed();
+            rows
+        } else {
+            self.verify_rows(&batch)?
+        };
+        if rows.len() != actual_n + 1 {
             return Err(format!(
                 "dspark: verify returned {} rows, want {}",
                 rows.len(),
-                n + 1
+                actual_n + 1
             ));
         }
 
         let (k, next) = accept_block(&rows, &drafted, &conf, oracle);
-        // The verification forward published all n+1 rows to both caches. Roll
-        // both back to the accepted prefix.
+
+        // Roll target back to the accepted prefix and sync the draft cache.
         self.target.set_position(pos + k + 1);
-        self.draft.truncate(pos + k + 1);
+        if deferred {
+            if self.target.hidden_taps().rows() > 0 {
+                let t1 = Instant::now();
+                self.inject_taps(pos, k + 1)
+                    .map_err(|err| err.to_string())?;
+                self.timing.tap_inject += t1.elapsed();
+            }
+        } else {
+            self.draft.truncate(pos + k + 1);
+        }
+
+        if let Some(policy) = self.adaptive
+            && policy.adapt_block_len
+        {
+            self.current_block_len =
+                next_adaptive_block_len(block_n, actual_n, k, self.speculator.tokens);
+        }
 
         if let Some(rounds) = &mut self.rounds {
             let taps = if rounds.len() < 2 && self.target.hidden_taps().rows() > 0 {
@@ -856,7 +1278,7 @@ impl SpeculativeDraft for DSparkModel {
                 accepted: batch[..k + 1].to_vec(),
                 // Every row the oracle saw: through the rejected one, or all
                 // drafted rows when none was rejected.
-                row_logits: rows[..(k + 1).min(n)]
+                row_logits: rows[..(k + 1).min(actual_n)]
                     .iter()
                     .map(|row| row.iter().map(|value| value.to_bits()).collect())
                     .collect(),
@@ -883,13 +1305,17 @@ impl DSparkModel {
             while start < batch.len() {
                 let end = (start + max_batch).min(batch.len());
                 let pos = self.target.position();
+                let t0 = Instant::now();
                 let chunk = self
                     .target
                     .forward_tokens(&batch[start..end])
                     .map_err(|err| err.to_string())?;
+                self.timing.target_verify += t0.elapsed();
                 let tap_rows = self.target.hidden_taps().rows();
+                let t1 = Instant::now();
                 self.inject_taps(pos, tap_rows)
                     .map_err(|err| err.to_string())?;
+                self.timing.tap_inject += t1.elapsed();
                 rows.extend(chunk);
                 start = end;
             }
@@ -898,14 +1324,18 @@ impl DSparkModel {
         let mut rows = Vec::with_capacity(batch.len());
         for &tok in batch {
             let pos = self.target.position();
+            let t0 = Instant::now();
             let logits = self
                 .target
                 .forward_token(tok)
                 .map_err(|err| err.to_string())?;
+            self.timing.target_verify += t0.elapsed();
             let tap_rows = self.target.hidden_taps().rows();
             if tap_rows > 0 {
+                let t1 = Instant::now();
                 self.inject_taps(pos, tap_rows)
                     .map_err(|err| err.to_string())?;
+                self.timing.tap_inject += t1.elapsed();
             }
             rows.push(logits);
         }
@@ -1375,5 +1805,77 @@ mod tests {
             err.to_string().contains("state outside the KV cache"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn argmax_with_stats_tracks_tie_breaking_margin_and_softmax_prob() {
+        let row = [1.0f32, 3.0, 3.0, 2.0];
+        let (idx, margin, prob) = argmax_with_stats(&row, true);
+        assert_eq!(idx, 1, "keeps earlier index on tie");
+        assert!((margin - 0.0).abs() < 1e-6, "tie margin is 0, got {margin}");
+        let denom = (-2.0f64).exp() + 1.0 + 1.0 + (-1.0f64).exp();
+        let want_prob = (1.0 / denom) as f32;
+        assert!((prob - want_prob).abs() < 1e-6);
+
+        let sharp = [0.0f32, 10.0, 2.5];
+        let (idx2, margin2, prob2) = argmax_with_stats(&sharp, false);
+        assert_eq!(idx2, 1);
+        assert!((margin2 - 7.5).abs() < 1e-6);
+        assert_eq!(prob2, 0.0);
+    }
+
+    #[test]
+    fn adaptive_stop_criteria_respect_min_tokens_and_confidence_head() {
+        let per_tok = AdaptiveDraft {
+            criterion: AdaptiveCriterion::PerTokenConfidence,
+            threshold: 0.6,
+            min_tokens: 1,
+            adapt_block_len: false,
+        };
+        assert!(!should_stop_before_markov(per_tok, 0, true, 0.1, 0.1));
+        assert!(should_stop_before_markov(per_tok, 1, true, 0.59, 0.59));
+        assert!(!should_stop_before_markov(per_tok, 1, true, 0.6, 0.6));
+        assert!(!should_stop_before_markov(per_tok, 1, false, 0.1, 0.1));
+        assert!(!should_stop_after_logits(per_tok, 1, 0.0, 0.0));
+
+        let cum = AdaptiveDraft {
+            criterion: AdaptiveCriterion::CumulativeConfidence,
+            threshold: 0.3,
+            min_tokens: 0,
+            adapt_block_len: false,
+        };
+        assert!(!should_stop_before_markov(cum, 0, true, 0.5, 0.5));
+        assert!(should_stop_before_markov(cum, 1, true, 0.5, 0.25));
+        assert!(should_stop_before_markov(cum, 0, true, 0.2, 0.2));
+
+        let margin = AdaptiveDraft {
+            criterion: AdaptiveCriterion::LogitMargin,
+            threshold: 2.0,
+            min_tokens: 1,
+            adapt_block_len: false,
+        };
+        assert!(!should_stop_before_markov(margin, 1, true, 0.0, 0.0));
+        assert!(!should_stop_after_logits(margin, 0, 0.1, 0.1));
+        assert!(should_stop_after_logits(margin, 1, 1.9, 0.99));
+        assert!(!should_stop_after_logits(margin, 1, 2.0, 0.1));
+
+        let top1 = AdaptiveDraft {
+            criterion: AdaptiveCriterion::Top1Prob,
+            threshold: 0.5,
+            min_tokens: 0,
+            adapt_block_len: false,
+        };
+        assert!(should_stop_after_logits(top1, 0, 10.0, 0.49));
+        assert!(!should_stop_after_logits(top1, 0, 0.0, 0.5));
+    }
+
+    #[test]
+    fn adaptive_block_length_grows_on_full_accept_and_shrinks_on_truncation_or_reject() {
+        assert_eq!(next_adaptive_block_len(4, 4, 4, 8), 6);
+        assert_eq!(next_adaptive_block_len(7, 7, 7, 8), 8);
+        assert_eq!(next_adaptive_block_len(8, 3, 3, 8), 4);
+        assert_eq!(next_adaptive_block_len(8, 1, 1, 8), 2);
+        assert_eq!(next_adaptive_block_len(8, 8, 2, 8), 4);
+        assert_eq!(next_adaptive_block_len(8, 8, 0, 8), 2);
     }
 }
