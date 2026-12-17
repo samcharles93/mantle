@@ -164,7 +164,7 @@ mantle run -m /work/models/mcf/Qwen3-1.7B.k4.mcf \
 
 # Benchmark with LRU hit rate and H2D telemetry
 mantle benchmark -m /work/models/mcf/Qwen3-1.7B.k4.mcf \
-  -c 40960 --specache -ct q8 --prompt-tokens 16384 --steps 64 --runs 2
+  -c 40960 --specache -ct q8 --preset chat-4k --steps 64 --runs 2
 ```
 
 ---
