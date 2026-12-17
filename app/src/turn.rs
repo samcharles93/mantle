@@ -652,7 +652,7 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
         &gen_defaults,
         opts.seed,
     ));
-    let stop = stop_tokens(&tokenizer, &gen_defaults);
+    let stop = stop_tokens_for(&tokenizer, &gen_defaults, &tok_cfg);
     let codec = TokenizerDecoder(Arc::clone(&tokenizer));
     let stop_tokens = stop.clone();
     let d1 = load_d1_config(path, &hf_cfg)?;
@@ -800,6 +800,47 @@ pub(crate) fn stop_tokens(tokenizer: &Tokenizer, gen_defaults: &GenDefaults) -> 
         tokenizer.eos_id().map(|id| id as i32).unwrap_or(-1),
         &gen_defaults.eos_token_ids,
     )
+}
+
+/// Extends [`stop_tokens`] with any standard turn-end special token used by the
+/// checkpoint's chat template (e.g. `<|im_end|>` on ChatML checkpoints whose
+/// `config.json` only lists `<|endoftext|>` as `eos_token_id`).
+pub(crate) fn stop_tokens_for(
+    tokenizer: &Tokenizer,
+    gen_defaults: &GenDefaults,
+    tok_cfg: &[u8],
+) -> Vec<i32> {
+    let mut stops = stop_tokens(tokenizer, gen_defaults);
+    const TURN_END_MARKERS: &[&str] = &[
+        "<|im_end|>",
+        "<|eot_id|>",
+        "<end_of_turn>",
+        "<|turn_end|>",
+        "<|end|>",
+        "<|return|>",
+        "</s>",
+    ];
+    let Some(template) = serde_json::from_slice::<serde_json::Value>(tok_cfg)
+        .ok()
+        .and_then(|v| v.get("chat_template")?.as_str().map(str::to_string))
+    else {
+        return stops;
+    };
+    let specials = tokenizer.special_tokens();
+    for &marker in TURN_END_MARKERS {
+        if !template.contains(marker) || !specials.iter().any(|s| s == marker) {
+            continue;
+        }
+        if let Ok(ids) = tokenizer.encode_raw(marker)
+            && ids.len() == 1
+        {
+            let id = ids[0] as i32;
+            if !stops.contains(&id) {
+                stops.push(id);
+            }
+        }
+    }
+    stops
 }
 
 /// One finished turn.
@@ -1124,5 +1165,36 @@ pub(crate) mod tests {
             .expect("after reset");
         assert_eq!(again.result.stats.prompt_tokens, full);
         assert_eq!(reported, expected, "diagnostics exclude generated tokens");
+    }
+
+    #[test]
+    fn stop_tokens_for_adds_chat_template_turn_end_special_token() {
+        let tok_json = br#"{
+            "version": "1.0",
+            "added_tokens": [
+                {"id": 0, "content": "<|endoftext|>", "special": true},
+                {"id": 1, "content": "<|im_start|>", "special": true},
+                {"id": 2, "content": "<|im_end|>", "special": true},
+                {"id": 3, "content": "<|eot_id|>", "special": true}
+            ],
+            "model": {
+                "type": "BPE",
+                "vocab": {"<|endoftext|>": 0, "<|im_start|>": 1, "<|im_end|>": 2, "<|eot_id|>": 3, "hi": 4},
+                "merges": []
+            }
+        }"#;
+        let tok_cfg = br#"{
+            "eos_token": "<|endoftext|>",
+            "chat_template": "{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{% endfor %}"
+        }"#;
+        let tokenizer = Tokenizer::from_slices(tok_json, tok_cfg).expect("tokenizer");
+        let defaults = GenDefaults::default();
+        assert_eq!(stop_tokens(&tokenizer, &defaults), vec![0]);
+        let stops = stop_tokens_for(&tokenizer, &defaults, tok_cfg);
+        assert_eq!(
+            stops,
+            vec![0, 2],
+            "must add <|im_end|> used by chat_template, without adding unused <|eot_id|>"
+        );
     }
 }

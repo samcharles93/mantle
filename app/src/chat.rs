@@ -768,7 +768,6 @@ fn converse_loaded(
             messages.push(user_message(&line, attach));
             Vec::new()
         };
-        show_header = true;
         match agent::run_turn(
             active,
             &mut messages,
@@ -781,6 +780,7 @@ fn converse_loaded(
         ) {
             Ok(outcome) => {
                 last = Some(LastReply::from(&outcome.summary));
+                show_header = true;
                 if outcome.summary.stop != turn::Stop::Cancelled.label()
                     && messages
                         .last()

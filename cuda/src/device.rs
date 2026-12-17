@@ -223,18 +223,16 @@ impl std::fmt::Display for DeviceError {
                 free,
                 weights,
                 kv,
-                scratch,
+                scratch: _,
                 context,
             } => {
                 let bytes = |n: &usize| u64::try_from(*n).unwrap_or(u64::MAX).human_count_bytes();
                 write!(
                     formatter,
-                    "model needs {} of device memory (weights {}, KV cache {} for {context} tokens, \
-                     scratch {}), {} free",
+                    "needs {} VRAM (weights {}, KV {} @ {context} ctx), {} free",
                     bytes(needed),
                     bytes(weights),
                     bytes(kv),
-                    bytes(scratch),
                     bytes(free)
                 )
             }

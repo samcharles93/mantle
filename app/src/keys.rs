@@ -236,22 +236,23 @@ impl LineEditor {
     }
 }
 
-/// The bar's two rows, `cols` wide at most: a rule that says what the keys
-/// do, and the line being typed (its end, when it is wider than the screen).
+/// The bar's two rows, `cols` wide at most: a subtle rule (showing queued count
+/// when non-zero), and the line being typed (its end, when wider than the screen).
 #[cfg(any(unix, windows, test))]
 fn bar_rows(cols: usize, editor: &LineEditor, styled: bool) -> (String, String) {
-    let label = match editor.queued.len() {
-        0 => " Enter queues a message · Esc stops the reply ".to_string(),
-        1 => " 1 message queued · Esc stops the reply ".to_string(),
-        n => format!(" {n} messages queued · Esc stops the reply "),
-    };
     let width = cols.saturating_sub(1);
-    let rule: String = "──"
-        .chars()
-        .chain(label.chars())
-        .chain(std::iter::repeat('─'))
-        .take(width)
-        .collect();
+    let rule: String = match editor.queued.len() {
+        0 => std::iter::repeat_n('─', width).collect(),
+        n => {
+            let label = format!(" {n} queued ");
+            "──"
+                .chars()
+                .chain(label.chars())
+                .chain(std::iter::repeat('─'))
+                .take(width)
+                .collect()
+        }
+    };
     let prompt = "> ";
     let room = width.saturating_sub(prompt.chars().count() + 1);
     let count = editor.draft.chars().count();
@@ -668,11 +669,11 @@ mod tests {
     }
 
     #[test]
-    fn the_bar_says_what_the_keys_do_and_fits_the_width() {
+    fn the_bar_shows_queued_count_and_fits_the_width() {
         let mut editor = typed(&[b"one\r", b"a long draft that will not fit"]);
         let (rule, line) = bar_rows(30, &editor, false);
         assert_eq!(rule.chars().count(), 29, "one column spare, so no wrap");
-        assert!(rule.starts_with("── 1 message queued"), "{rule}");
+        assert!(rule.starts_with("── 1 queued ─"), "{rule}");
         // 29 columns: the prompt, the last 26 characters of the draft and the
         // cursor.
         assert_eq!(
@@ -681,7 +682,8 @@ mod tests {
         );
         editor.take();
         let (rule, line) = bar_rows(80, &editor, false);
-        assert!(rule.contains("Enter queues a message · Esc stops the reply"));
+        assert_eq!(rule.chars().count(), 79);
+        assert!(rule.chars().all(|c| c == '─'), "{rule}");
         assert_eq!(line, "> _");
     }
 }

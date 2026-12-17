@@ -59,16 +59,46 @@ pub fn model_name(path: &Path) -> String {
     }
 }
 
-/// The quantisation suffix of a model name: a last dot segment that starts
-/// with a letter and holds a digit (`k4`, `q8`, `uq4`, `k4m`, `bf16`). A
-/// version number such as `Qwen3-0.6B` has a digit first and is kept.
+/// The quantisation suffix of a model name: a last dot segment that identifies
+/// a quantisation scheme or recipe (`k4`, `q8`, `uq4`, `k4m`, `bf16`, `mixed`,
+/// `nq4-32`, `nq4-32-q8`, `nq4-32-gptq`, `tq-128`, `nvfp4-nq4-q8`, etc.).
+/// Version numbers such as `Qwen3-0.6B` or `granite-4.2-3b` start with a digit
+/// after the dot and are kept intact.
 pub fn quant_suffix(name: &str) -> Option<&str> {
     let (_, last) = name.rsplit_once('.')?;
-    let starts_with_letter = last.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
-    let shape = last.len() <= 5
-        && last.chars().all(|c| c.is_ascii_alphanumeric())
-        && last.chars().any(|c| c.is_ascii_digit());
-    (starts_with_letter && shape).then_some(last)
+    if !last.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    if last.eq_ignore_ascii_case("mixed") || last.eq_ignore_ascii_case("quant") {
+        return Some(last);
+    }
+    if !last.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if !last.contains('-') {
+        let short = last.len() <= 5 && last.chars().all(|c| c.is_ascii_alphanumeric());
+        return short.then_some(last);
+    }
+    let mut parts = last.split('-');
+    let head = parts.next()?.to_ascii_lowercase();
+    let valid_parts = last
+        .split('-')
+        .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric()));
+    if !valid_parts {
+        return None;
+    }
+    let is_quant_head = matches!(
+        head.as_str(),
+        "tq" | "bf16" | "f16" | "f32" | "fp8" | "int4" | "int8" | "nvfp4" | "mxfp8"
+    ) || ((head.starts_with('k')
+        || head.starts_with('q')
+        || head.starts_with("nq")
+        || head.starts_with("gq")
+        || head.starts_with("uq")
+        || head.starts_with("tc"))
+        && head.len() <= 5
+        && head.chars().any(|c| c.is_ascii_digit()));
+    is_quant_head.then_some(last)
 }
 
 /// A model name without its quantisation suffix.
@@ -381,7 +411,20 @@ mod tests {
     fn variants_share_a_family() {
         assert_eq!(family_of("granite-4.2-3b.k4"), "granite-4.2-3b");
         assert_eq!(family_of("granite-4.2-3b"), "granite-4.2-3b");
+        assert_eq!(family_of("granite-4.2-3b.nq4-32-q8"), "granite-4.2-3b");
+        assert_eq!(family_of("granite-4.2-3b.nq4-32-gptq"), "granite-4.2-3b");
+        assert_eq!(family_of("granite-4.2-3b.tq-128"), "granite-4.2-3b");
+        assert_eq!(family_of("d1-2B.nq4-32-q8"), "d1-2B");
+        assert_eq!(family_of("Inkling-2-Mini.nvfp4-tq64-q8"), "Inkling-2-Mini");
+        assert_eq!(family_of("LFM2.5-8B-A1B.mixed"), "LFM2.5-8B-A1B");
+        assert_eq!(family_of("Qwen4-35B-A3B.nq4-32-q8-plenq4"), "Qwen4-35B-A3B");
         assert_eq!(family_of("Qwen3-0.6B.q8"), "Qwen3-0.6B");
+        assert_eq!(family_of("Qwen3-0.6B"), "Qwen3-0.6B");
+        assert_eq!(family_of("Supra2.5-Pro-Instruct"), "Supra2.5-Pro-Instruct");
+        assert_eq!(
+            family_of("NVIDIA-Nemotron-3.5-Bolt-E4B-BF16"),
+            "NVIDIA-Nemotron-3.5-Bolt-E4B-BF16"
+        );
     }
 
     #[test]
