@@ -191,7 +191,7 @@ fn inspect_sanitizes_ansi_escape_sequences_in_untrusted_metadata() {
 }
 
 #[test]
-fn cli_pack_keygen_sign_verify_and_tamper_detection_end_to_end() {
+fn cli_pack_sign_verify_and_tamper_detection_end_to_end() {
     let root = std::env::temp_dir().join(format!("mantle-sec-e2e-sign-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let ckpt = root.join("ckpt");
@@ -232,20 +232,30 @@ fn cli_pack_keygen_sign_verify_and_tamper_detection_end_to_end() {
         String::from_utf8_lossy(&pack.stderr)
     );
 
-    // 2) Keygen + sign detached bundle.
-    let key_prefix = root.join("pub");
-    let keygen = Command::new(bin)
-        .args(["keygen", key_prefix.to_str().unwrap()])
-        .output()
-        .expect("keygen");
-    assert!(keygen.status.success());
+    // 2) Write OpenSSL-format RFC 8410 Ed25519 PEM keypair + sign detached bundle.
+    let priv_pem = root.join("pub.pem");
+    let pub_pem = root.join("pub.pub.pem");
+    fs::write(
+        &priv_pem,
+        "-----BEGIN PRIVATE KEY-----\n\
+         MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC\n\
+         -----END PRIVATE KEY-----\n",
+    )
+    .expect("write priv pem");
+    fs::write(
+        &pub_pem,
+        "-----BEGIN PUBLIC KEY-----\n\
+         MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=\n\
+         -----END PUBLIC KEY-----\n",
+    )
+    .expect("write pub pem");
 
     let sign = Command::new(bin)
         .args([
             "sign",
             mcf_path.to_str().unwrap(),
             "--key",
-            root.join("pub.key").to_str().unwrap(),
+            priv_pem.to_str().unwrap(),
         ])
         .output()
         .expect("sign");
@@ -264,7 +274,7 @@ fn cli_pack_keygen_sign_verify_and_tamper_detection_end_to_end() {
             "--sha256",
             "--audit-template",
             "--key",
-            root.join("pub.pub").to_str().unwrap(),
+            pub_pem.to_str().unwrap(),
             "--json",
         ])
         .output()
@@ -290,7 +300,7 @@ fn cli_pack_keygen_sign_verify_and_tamper_detection_end_to_end() {
             "verify",
             mcf_path.to_str().unwrap(),
             "--key",
-            root.join("pub.pub").to_str().unwrap(),
+            pub_pem.to_str().unwrap(),
         ])
         .output()
         .expect("verify text");

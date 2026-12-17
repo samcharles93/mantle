@@ -10,7 +10,6 @@ publish = false
 [dependencies]
 blake3 = { version = "1", features = ["rayon"] }
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
-getrandom = "0.3"
 memmap2 = "0.9"
 rayon = "1"
 # Safetensors headers and compressed-tensors configs for `mantle pack`; both

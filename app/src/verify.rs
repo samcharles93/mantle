@@ -1,4 +1,4 @@
-//! `mantle verify`, `mantle sign`, and `mantle keygen`.
+//! `mantle verify` and `mantle sign`.
 //!
 //! Verifies MCF structural invariants, `0x0108 AuxData` BLAKE3 integrity
 //! manifests, optional whole-file SHA-256 (matching Hugging Face LFS/Xet), and
@@ -10,9 +10,8 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 use mcf::{
     File, IntegrityStatus, Provenance, SectionType, SignatureBundle, VerifyMode, VerifyReport,
-    file_sha256, generate_keypair, parse_public_key, parse_secret_key, read_embedded_signature,
-    sign_container_file, verify_container, verify_signature_bundle, write_public_key_file,
-    write_secret_key_file,
+    file_sha256, parse_public_key, parse_secret_key, read_embedded_signature, sign_container_file,
+    verify_container, verify_signature_bundle,
 };
 use serde::Serialize;
 
@@ -77,7 +76,7 @@ pub struct VerifyArgs {
     #[arg(long = "require-integrity")]
     pub require_integrity: bool,
 
-    /// Trusted Ed25519 public key (file path or 64-char hex) for signature verification
+    /// Trusted Ed25519 public key (PEM file, JSON key file, or 64-char hex) for signature verification
     #[arg(long = "key")]
     pub key: Option<String>,
 
@@ -94,14 +93,6 @@ pub struct VerifyArgs {
     pub json: bool,
 }
 
-/// Arguments for `mantle keygen`.
-#[derive(Args, Debug)]
-pub struct KeygenArgs {
-    /// Output path prefix (writes `<prefix>.key` with 0600 perms and `<prefix>.pub`)
-    #[arg(index = 1, value_name = "OUTPUT_PREFIX")]
-    pub output_prefix: PathBuf,
-}
-
 /// Arguments for `mantle sign`.
 #[derive(Args, Debug)]
 #[command(group(clap::ArgGroup::new("model-arg").args(["model_pos", "model"]).required(true)))]
@@ -114,7 +105,7 @@ pub struct SignArgs {
     #[arg(short = 'm', long = "model")]
     pub model: Option<PathBuf>,
 
-    /// Ed25519 secret key file path
+    /// Ed25519 private key file (OpenSSL PKCS#8 PEM, JSON key file, or 64-char hex)
     #[arg(long = "key", required = true)]
     pub key: PathBuf,
 
@@ -383,22 +374,6 @@ fn audit_chat_template(file: &File) -> Vec<String> {
     warnings
 }
 
-/// `mantle keygen`.
-pub fn run_keygen(args: KeygenArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let pair = generate_keypair()?;
-    let secret_path = with_suffix(&args.output_prefix, ".key");
-    let public_path = with_suffix(&args.output_prefix, ".pub");
-    if let Some(parent) = secret_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    write_secret_key_file(&secret_path, &pair.secret)?;
-    write_public_key_file(&public_path, &pair.public)?;
-    println!("key_id: {}", pair.public.key_id);
-    println!("secret: {}", secret_path.display());
-    println!("public: {}", public_path.display());
-    Ok(())
-}
-
 /// `mantle sign`.
 pub fn run_sign(mut args: SignArgs) -> Result<(), Box<dyn std::error::Error>> {
     let model = crate::required(args.model_pos.take(), args.model.take());
@@ -429,10 +404,4 @@ pub fn run_sign(mut args: SignArgs) -> Result<(), Box<dyn std::error::Error>> {
         println!("sha256:    {sha}");
     }
     Ok(())
-}
-
-fn with_suffix(prefix: &Path, suffix: &str) -> PathBuf {
-    let mut os = prefix.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
 }

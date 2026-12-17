@@ -170,8 +170,6 @@ enum Commands {
     Verify(verify::VerifyArgs),
     /// Sign an .mcf container with an Ed25519 key
     Sign(verify::SignArgs),
-    /// Generate an Ed25519 keypair for signing .mcf containers
-    Keygen(verify::KeygenArgs),
     /// Set where models live and the default settings
     Config(config::ConfigArgs),
     /// Print version information
@@ -555,10 +553,9 @@ where
 
 fn main() {
     mantle_kernels::parallel::init();
-    let matches = match Cli::command().try_get_matches_from(normalize_args(std::env::args_os())) {
-        Ok(matches) => matches,
-        Err(err) => unknown_command_hint(err),
-    };
+    let matches = Cli::command()
+        .try_get_matches_from(normalize_args(std::env::args_os()))
+        .unwrap_or_else(|err| err.exit());
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
     let result: Result<(), Box<dyn std::error::Error>> = match cli.command {
         None => start(),
@@ -577,7 +574,6 @@ fn main() {
         Some(Commands::Pack(args)) => pack::run(args).map_err(Into::into),
         Some(Commands::Verify(args)) => verify::run_verify(args),
         Some(Commands::Sign(args)) => verify::run_sign(args),
-        Some(Commands::Keygen(args)) => verify::run_keygen(args),
         Some(Commands::Benchmark(args)) => benchmark::run(args),
         Some(Commands::Compare(args)) => compare::run(args),
         Some(Commands::Show(args)) => show::run_show(args),
@@ -610,37 +606,6 @@ fn error_line(err: &(dyn std::error::Error + 'static)) -> String {
         },
         false => format!("mantle: {text}"),
     }
-}
-
-/// Exits with clap's error, except that an unknown command naming a model
-/// suggests running it. Clap's own suggestion would be the nearest command
-/// name, which for a model name is meaningless.
-fn unknown_command_hint(err: clap::Error) -> ! {
-    use clap::error::{ContextKind, ContextValue, ErrorKind};
-    if err.kind() == ErrorKind::InvalidSubcommand
-        && let Some(ContextValue::String(word)) = err.get(ContextKind::InvalidSubcommand)
-    {
-        let cfg = config::load_config();
-        let dir = paths::models_dir(None, &cfg.models_dir);
-        let lookup = paths::Lookup {
-            name: Some(word),
-            dir,
-            default_model: None,
-            allow_all: false,
-            context: 0,
-        };
-        let names_a_model = match paths::resolve_models(&lookup, None) {
-            Ok(_) => true,
-            Err(err) => err.to_string().contains(" matches "),
-        };
-        if names_a_model {
-            eprintln!(
-                "mantle: `{word}` is a model, not a command; run it with:\n\n  mantle run {word}\n"
-            );
-            std::process::exit(2);
-        }
-    }
-    err.exit()
 }
 
 /// `mantle` with no command: the model menu and a conversation on a

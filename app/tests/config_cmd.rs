@@ -179,3 +179,29 @@ fn models_dir_prefers_the_flag_then_the_environment_then_the_config() {
 
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn unrecognized_subcommands_use_clap_errors() {
+    let root = scratch("unknown-subcmd");
+    let xdg = root.join("xdg");
+    let models = root.join("models");
+    std::fs::create_dir_all(&models).expect("mkdir models");
+    std::fs::write(models.join("qwen.mcf"), b"").expect("write qwen");
+    std::fs::write(models.join("set.mcf"), b"").expect("write set");
+    let models = models.to_str().expect("utf8");
+
+    for args in [&["update"][..], &["qwen"][..], &["config", "set"][..]] {
+        let (_, err, code) = run(&xdg, args, &[("MANTLE_MODELS_DIR", models)]);
+        assert_eq!(code, Some(2), "{args:?}: {err}");
+        assert!(
+            err.contains("unrecognized subcommand"),
+            "{args:?} should use clap error: {err}"
+        );
+        assert!(
+            !err.contains("is a model"),
+            "{args:?} must not guess model names: {err}"
+        );
+    }
+
+    std::fs::remove_dir_all(&root).ok();
+}

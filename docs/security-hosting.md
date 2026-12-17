@@ -21,11 +21,13 @@ supply-chain substitution, and template/metadata poisoning.
    binding, per-section digests, and 16 MiB chunked `TensorData` digests) and
    `provenance.v1` (including `chat_template_sha256`).
 
-2. **Generate a publisher key once and sign detached**:
+2. **Generate a publisher key with OpenSSL once and sign detached**:
 
    ```bash
-   mantle keygen ~/.config/mantle/publisher
-   mantle sign ./out/Qwen3-8B.k4.mcf --key ~/.config/mantle/publisher.key
+   openssl genpkey -algorithm ED25519 -out ~/.config/mantle/publisher.pem
+   chmod 600 ~/.config/mantle/publisher.pem
+   openssl pkey -in ~/.config/mantle/publisher.pem -pubout -out ~/.config/mantle/publisher.pub.pem
+   mantle sign ./out/Qwen3-8B.k4.mcf --key ~/.config/mantle/publisher.pem
    ```
 
    This writes `./out/Qwen3-8B.k4.mcf.sig.json` binding the publisher's Ed25519
@@ -38,7 +40,7 @@ supply-chain substitution, and template/metadata poisoning.
 
 3. **Upload alongside the container**:
    - **Hugging Face Hub**: upload `<model>.mcf`, `<model>.mcf.sig.json`, and
-     publish your `publisher.pub` key (or key hex) in your org README / security
+     publish your `publisher.pub.pem` key (or key hex) in your org README / security
      policy. For keyless OIDC provenance, also attach an OpenSSF Model Signing
      (OMS) / Sigstore bundle over the same `file_sha256`.
    - **OCI Registries (ORAS / GHCR / Harbor)**: push `.mcf` as an OCI artifact
@@ -50,13 +52,13 @@ supply-chain substitution, and template/metadata poisoning.
 - **Full offline verification before first use**:
 
   ```bash
-  mantle verify ./Qwen3-8B.k4.mcf --sha256 --audit-template --key ./publisher.pub
+  mantle verify ./Qwen3-8B.k4.mcf --sha256 --audit-template --key ./publisher.pub.pem
   ```
 
   Machine-readable CI / registry scanner mode:
 
   ```bash
-  mantle verify ./Qwen3-8B.k4.mcf --require-integrity --key ./publisher.pub --json
+  mantle verify ./Qwen3-8B.k4.mcf --require-integrity --key ./publisher.pub.pem --json
   ```
 
 - **Zero-inference-overhead checks during `mantle run`**:

@@ -56,92 +56,53 @@ pub struct SignatureBundle {
     pub provenance: Option<Provenance>,
 }
 
-/// Newly generated Ed25519 keypair in portable [`KeyFile`] form.
-#[derive(Clone, Debug)]
-pub struct GeneratedKeypair {
-    pub secret: KeyFile,
-    pub public: KeyFile,
-}
+// RFC 8410 SubjectPublicKeyInfo prefix for Ed25519 (OID 1.3.101.112).
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+// RFC 8410 PKCS#8 v1 PrivateKeyInfo prefix for Ed25519 (OID 1.3.101.112).
+const ED25519_PKCS8_V1_PREFIX: [u8; 16] = [
+    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+];
+// RFC 8410 OneAsymmetricKey (v2) inner prefix after the outer SEQUENCE tag + length.
+const ED25519_PKCS8_V2_INNER: [u8; 14] = [
+    0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+];
 
-/// Generates a fresh Ed25519 keypair using the OS CSPRNG.
-pub fn generate_keypair() -> Result<GeneratedKeypair> {
-    let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed)
-        .map_err(|err| McfError::Signature(format!("OS randomness failed: {err}")))?;
-    let signing = SigningKey::from_bytes(&seed);
-    let verifying = signing.verifying_key();
-    let key_id = compute_key_id(verifying.as_bytes());
-    Ok(GeneratedKeypair {
-        secret: KeyFile {
-            version: 1,
-            algorithm: "ed25519-secret".to_string(),
-            key_id: key_id.clone(),
-            key_hex: hex_encode(&seed),
-        },
-        public: KeyFile {
-            version: 1,
-            algorithm: "ed25519-public".to_string(),
-            key_id,
-            key_hex: hex_encode(verifying.as_bytes()),
-        },
-    })
-}
-
-/// Writes a secret key file with restrictive `0600` permissions on Unix.
-pub fn write_secret_key_file(path: impl AsRef<Path>, key: &KeyFile) -> Result<()> {
-    let json = serde_json::to_string_pretty(key)
-        .map_err(|err| McfError::Signature(format!("encode secret key: {err}")))?;
-    let path = path.as_ref();
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        f.write_all(json.as_bytes())?;
-        f.write_all(b"\n")?;
-        f.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, format!("{json}\n"))?;
-    }
-    Ok(())
-}
-
-/// Writes a public key file.
-pub fn write_public_key_file(path: impl AsRef<Path>, key: &KeyFile) -> Result<()> {
-    let json = serde_json::to_string_pretty(key)
-        .map_err(|err| McfError::Signature(format!("encode public key: {err}")))?;
-    fs::write(path, format!("{json}\n"))?;
-    Ok(())
-}
-
-/// Loads a public key from either a JSON [`KeyFile`] or raw 64-char hex string.
+/// Loads an Ed25519 public key from a PEM (`PUBLIC KEY`), JSON [`KeyFile`], or
+/// raw 64-char hex string.
 pub fn parse_public_key(raw: &str) -> Result<([u8; 32], String)> {
     let trimmed = raw.trim();
-    let hex = if trimmed.starts_with('{') {
-        let kf: KeyFile = serde_json::from_str(trimmed)
-            .map_err(|err| McfError::Signature(format!("parse public key JSON: {err}")))?;
-        if kf.algorithm != "ed25519-public" {
-            return Err(McfError::Signature(format!(
-                "expected ed25519-public key, got {:?}",
-                kf.algorithm
-            )));
+    let arr: [u8; 32] = if trimmed.starts_with("-----BEGIN ") {
+        let der = decode_pem(trimmed, "PUBLIC KEY")?;
+        if der.len() != ED25519_SPKI_PREFIX.len() + 32 || !der.starts_with(&ED25519_SPKI_PREFIX) {
+            return Err(McfError::Signature(
+                "PEM public key is not an RFC 8410 Ed25519 SubjectPublicKeyInfo".to_string(),
+            ));
         }
-        kf.key_hex
+        der[ED25519_SPKI_PREFIX.len()..]
+            .try_into()
+            .expect("32-byte key")
     } else {
-        trimmed.to_string()
+        let hex = if trimmed.starts_with('{') {
+            let kf: KeyFile = serde_json::from_str(trimmed)
+                .map_err(|err| McfError::Signature(format!("parse public key JSON: {err}")))?;
+            if kf.algorithm != "ed25519-public" {
+                return Err(McfError::Signature(format!(
+                    "expected ed25519-public key, got {:?}",
+                    kf.algorithm
+                )));
+            }
+            kf.key_hex
+        } else {
+            trimmed.to_string()
+        };
+        let bytes = hex_decode(&hex)
+            .ok_or_else(|| McfError::Signature("public key is not valid hex".to_string()))?;
+        bytes
+            .try_into()
+            .map_err(|_| McfError::Signature("public key must be 32 bytes".to_string()))?
     };
-    let bytes = hex_decode(&hex)
-        .ok_or_else(|| McfError::Signature("public key is not valid hex".to_string()))?;
-    let arr: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| McfError::Signature("public key must be 32 bytes".to_string()))?;
     // Validate point decoding.
     let _ = VerifyingKey::from_bytes(&arr)
         .map_err(|err| McfError::Signature(format!("invalid ed25519 public key: {err}")))?;
@@ -149,28 +110,107 @@ pub fn parse_public_key(raw: &str) -> Result<([u8; 32], String)> {
     Ok((arr, key_id))
 }
 
-/// Loads a secret key from a JSON [`KeyFile`] or raw 64-char hex seed.
+/// Loads an Ed25519 private key from an OpenSSL PKCS#8 PEM (`PRIVATE KEY`),
+/// JSON [`KeyFile`], or raw 64-char hex seed.
 pub fn parse_secret_key(raw: &str) -> Result<SigningKey> {
     let trimmed = raw.trim();
-    let hex = if trimmed.starts_with('{') {
-        let kf: KeyFile = serde_json::from_str(trimmed)
-            .map_err(|err| McfError::Signature(format!("parse secret key JSON: {err}")))?;
-        if kf.algorithm != "ed25519-secret" {
-            return Err(McfError::Signature(format!(
-                "expected ed25519-secret key, got {:?}",
-                kf.algorithm
-            )));
+    let arr: [u8; 32] = if trimmed.starts_with("-----BEGIN ") {
+        let der = decode_pem(trimmed, "PRIVATE KEY")?;
+        let is_v1 = der.len() == ED25519_PKCS8_V1_PREFIX.len() + 32
+            && der.starts_with(&ED25519_PKCS8_V1_PREFIX);
+        let is_v2 = der.len() >= 48 && der[0] == 0x30 && der[2..16] == ED25519_PKCS8_V2_INNER;
+        if !is_v1 && !is_v2 {
+            return Err(McfError::Signature(
+                "PEM private key is not an unencrypted RFC 8410 Ed25519 PKCS#8 key".to_string(),
+            ));
         }
-        kf.key_hex
+        der[16..48].try_into().expect("32-byte seed")
     } else {
-        trimmed.to_string()
+        let hex = if trimmed.starts_with('{') {
+            let kf: KeyFile = serde_json::from_str(trimmed)
+                .map_err(|err| McfError::Signature(format!("parse secret key JSON: {err}")))?;
+            if kf.algorithm != "ed25519-secret" {
+                return Err(McfError::Signature(format!(
+                    "expected ed25519-secret key, got {:?}",
+                    kf.algorithm
+                )));
+            }
+            kf.key_hex
+        } else {
+            trimmed.to_string()
+        };
+        let bytes = hex_decode(&hex)
+            .ok_or_else(|| McfError::Signature("secret key is not valid hex".to_string()))?;
+        bytes
+            .try_into()
+            .map_err(|_| McfError::Signature("secret key seed must be 32 bytes".to_string()))?
     };
-    let bytes = hex_decode(&hex)
-        .ok_or_else(|| McfError::Signature("secret key is not valid hex".to_string()))?;
-    let arr: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| McfError::Signature("secret key seed must be 32 bytes".to_string()))?;
     Ok(SigningKey::from_bytes(&arr))
+}
+
+fn decode_pem(raw: &str, label: &str) -> Result<Vec<u8>> {
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let mut in_block = false;
+    let mut b64 = String::new();
+    for line in raw.lines().map(str::trim) {
+        if !in_block {
+            if line == begin {
+                in_block = true;
+            }
+            continue;
+        }
+        if line == end {
+            return decode_base64(&b64);
+        }
+        b64.push_str(line);
+    }
+    Err(McfError::Signature(format!(
+        "missing PEM block {begin:?} .. {end:?}"
+    )))
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return Err(McfError::Signature(
+            "invalid base64 length in PEM".to_string(),
+        ));
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = (idx + 1) * 4 == bytes.len();
+        let a = val(chunk[0]).ok_or_else(|| McfError::Signature("invalid base64".to_string()))?;
+        let b = val(chunk[1]).ok_or_else(|| McfError::Signature("invalid base64".to_string()))?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err(McfError::Signature("invalid base64 padding".to_string()));
+            }
+            break;
+        }
+        let c = val(chunk[2]).ok_or_else(|| McfError::Signature("invalid base64".to_string()))?;
+        out.push((b << 4) | (c >> 2));
+        if chunk[3] == b'=' {
+            if !is_last {
+                return Err(McfError::Signature("invalid base64 padding".to_string()));
+            }
+            break;
+        }
+        let d = val(chunk[3]).ok_or_else(|| McfError::Signature("invalid base64".to_string()))?;
+        out.push((c << 6) | d);
+    }
+    Ok(out)
 }
 
 /// Signs an MCF container on disk, verifying its `integrity.v1` manifest first

@@ -425,16 +425,27 @@ fn integrity_manifest_detects_metadata_header_and_weight_tampering() {
     let err = mcf::verify_container(&f, mcf::VerifyMode::Fast).expect_err("must detect flag flip");
     assert!(matches!(err, McfError::Integrity(_)), "{err}");
 
-    // 5) Detached Ed25519 sign + verify + wrong key rejection.
-    let kp = mcf::generate_keypair().expect("keygen");
-    let sk = mcf::parse_secret_key(&kp.secret.key_hex).expect("sk");
-    let (pk, _) = mcf::parse_public_key(&kp.public.key_hex).expect("pk");
+    // 5) Detached Ed25519 sign + verify with OpenSSL PKCS#8/SPKI PEM and hex,
+    //    plus wrong-key rejection (RFC 8410 §10.3 & RFC 8032 §7.1 test vectors).
+    const PRIV_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC
+-----END PRIVATE KEY-----
+";
+    const PUB_PEM: &str = "\
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=
+-----END PUBLIC KEY-----
+";
+    const OTHER_PUB_HEX: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+
+    let sk = mcf::parse_secret_key(PRIV_PEM).expect("sk pem");
+    let (pk, _) = mcf::parse_public_key(PUB_PEM).expect("pk pem");
     let bundle = mcf::sign_container_file(&path, &sk, None).expect("sign");
     mcf::verify_signature_bundle(&bundle, &pk, &manifest.root_digest, Some(&path))
         .expect("signature verifies");
 
-    let other_kp = mcf::generate_keypair().expect("other keygen");
-    let (other_pk, _) = mcf::parse_public_key(&other_kp.public.key_hex).expect("other pk");
+    let (other_pk, _) = mcf::parse_public_key(OTHER_PUB_HEX).expect("other pk hex");
     assert!(
         mcf::verify_signature_bundle(&bundle, &other_pk, &manifest.root_digest, Some(&path))
             .is_err(),

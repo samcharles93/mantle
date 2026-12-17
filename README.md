@@ -157,15 +157,16 @@ That score only sees a matrix's own output, not what the error does further down
 mantle pack /path/to/model ./out/MyModel.mcf \
     --source-repo org/MyModel --source-rev <40-char-commit-sha>
 
-# Generate an Ed25519 keypair and write a detached signature (.mcf.sig.json)
-mantle keygen ~/.config/mantle/publisher
-mantle sign ./out/MyModel.mcf --key ~/.config/mantle/publisher.key
+# Generate an Ed25519 keypair with OpenSSL and write a detached signature (.mcf.sig.json)
+openssl genpkey -algorithm ED25519 -out ~/.config/mantle/publisher.pem
+openssl pkey -in ~/.config/mantle/publisher.pem -pubout -out ~/.config/mantle/publisher.pub.pem
+mantle sign ./out/MyModel.mcf --key ~/.config/mantle/publisher.pem
 
 # Verify container structure, weights, SHA-256 (HF LFS/Xet), template, and signature
-mantle verify ./out/MyModel.mcf --sha256 --audit-template --key ~/.config/mantle/publisher.pub
+mantle verify ./out/MyModel.mcf --sha256 --audit-template --key ~/.config/mantle/publisher.pub.pem
 
 # Run with full weight verification and mandatory signature check
-mantle run ./out/MyModel.mcf --verify full --verify-key ~/.config/mantle/publisher.pub "Hello"
+mantle run ./out/MyModel.mcf --verify full --verify-key ~/.config/mantle/publisher.pub.pem "Hello"
 ```
 
 See [docs/security-hosting.md](docs/security-hosting.md) for Hugging Face and external registry publishing guidelines.

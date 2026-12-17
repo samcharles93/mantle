@@ -127,10 +127,9 @@ pub use safetensors::{
 };
 pub use section::{SECTION_SIZE, Section, SectionType};
 pub use sign::{
-    GeneratedKeypair, KeyFile, SIGNATURE_BUNDLE_VERSION, SignatureBundle, SignatureSubject,
-    generate_keypair, parse_public_key, parse_secret_key, read_embedded_signature,
-    sign_container_file, sign_subject, verify_signature_bundle, write_public_key_file,
-    write_secret_key_file,
+    KeyFile, SIGNATURE_BUNDLE_VERSION, SignatureBundle, SignatureSubject, parse_public_key,
+    parse_secret_key, read_embedded_signature, sign_container_file, sign_subject,
+    verify_signature_bundle,
 };
 pub use tc::{
     TC_BLOCK_SIZE, TC_LUT_I8, TC_LUT_SIZE, TC_RHT_SIGNS, TCPayloadLayout, apply_rht64_signs,
