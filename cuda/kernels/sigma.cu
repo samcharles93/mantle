@@ -335,6 +335,9 @@ __device__ __forceinline__ float block_reduce_max_f32(float val, float* shared) 
     return shared[0];
 }
 
+// Reduces `val` across the block into thread 0's return value (other threads'
+// return values are unspecified). The trailing `__syncthreads()` ensures warp 0
+// finishes reading `shared` before the next loop iteration writes to it.
 __device__ __forceinline__ double block_reduce_sum_f64(double val, double* shared) {
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -353,12 +356,9 @@ __device__ __forceinline__ double block_reduce_sum_f64(double val, double* share
         for (int offset = 16; offset > 0; offset >>= 1) {
             val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
         }
-        if (lane == 0) {
-            shared[0] = val;
-        }
     }
     __syncthreads();
-    return shared[0];
+    return val;
 }
 
 // Fused max-subtracted softmax(logits) @ E with F64 accumulators.
