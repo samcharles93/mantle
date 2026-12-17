@@ -246,3 +246,87 @@ fn tiny_decoder_matches_the_reference_at_every_position() {
     let diff = max_abs(&prefilled, &want_logits[ids.len() - 1]);
     assert!(diff <= TOLERANCE, "prefill logits: max |diff| {diff:.3e}");
 }
+
+#[test]
+fn attention_weights_capture_is_bit_identical_and_normalized() {
+    #[derive(Default)]
+    struct WeightSink {
+        selections: Vec<(usize, Vec<usize>)>,
+        weights: Vec<(usize, usize, Vec<f32>)>,
+    }
+
+    impl TraceSink for WeightSink {
+        fn wants_attention_weights(&self) -> bool {
+            true
+        }
+
+        fn attention_selection(&mut self, layer: usize, positions: &[usize]) {
+            self.selections.push((layer, positions.to_vec()));
+        }
+
+        fn attention_weights(&mut self, layer: usize, start: usize, weights: &[f32]) {
+            self.weights.push((layer, start, weights.to_vec()));
+        }
+    }
+
+    let fixture = read_fixture();
+    let ids = ids(&fixture);
+    let dense = fixture["dense_positions"]
+        .as_u64()
+        .expect("dense_positions") as usize;
+
+    let mut plain = Model::new(load()).expect("plain model");
+    let mut traced = Model::new(load()).expect("traced model");
+    let mut sink = WeightSink::default();
+
+    for (pos, &id) in ids.iter().enumerate() {
+        let a = plain.forward_token(id).expect("plain");
+        let sel_before = sink.selections.len();
+        let w_before = sink.weights.len();
+        let b = traced
+            .forward_token_with_trace(id, &mut sink)
+            .expect("traced");
+        assert_eq!(
+            a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "pos {pos}: capturing attention weights must be bit-identical"
+        );
+        let new_w = &sink.weights[w_before..];
+        let new_sel = &sink.selections[sel_before..];
+        assert_eq!(new_w.len(), 2, "pos {pos}: two QSA attention layers");
+        if pos < dense {
+            assert!(new_sel.is_empty());
+            for (_, start, w) in new_w {
+                assert_eq!(*start, 0);
+                assert_eq!(w.len(), pos + 1);
+                let sum: f32 = w.iter().sum();
+                assert!((sum - 1.0).abs() < 1e-5, "pos {pos} weight sum {sum}");
+                assert!(w.iter().all(|&p| p >= 0.0));
+            }
+        } else {
+            assert_eq!(new_sel.len(), 2);
+            for ((sel_layer, sel_pos), (w_layer, start, w)) in new_sel.iter().zip(new_w) {
+                assert_eq!(sel_layer, w_layer);
+                assert_eq!(*start, 0);
+                assert_eq!(w.len(), sel_pos.len());
+                let sum: f32 = w.iter().sum();
+                assert!(
+                    (sum - 1.0).abs() < 1e-5,
+                    "pos {pos} sparse weight sum {sum}"
+                );
+                assert!(w.iter().all(|&p| p >= 0.0));
+            }
+        }
+    }
+
+    struct OptOutSink;
+    impl TraceSink for OptOutSink {
+        fn attention_weights(&mut self, _layer: usize, _start: usize, _weights: &[f32]) {
+            panic!("attention_weights must not be called when wants_attention_weights is false");
+        }
+    }
+    traced.reset();
+    let _ = traced
+        .forward_token_with_trace(ids[0], &mut OptOutSink)
+        .expect("opt-out trace");
+}

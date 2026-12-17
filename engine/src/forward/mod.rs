@@ -48,7 +48,7 @@ use mantle_kernels::quant::{
 };
 use mantle_kernels::{bf16, cpu, parallel};
 use mantle_ops::activations::{fast_softcap, sigmoid, silu, softcapped_swiglu, softplus};
-use mantle_ops::attn::{AttnContext, run_attn_heads, run_attn_heads_slice};
+use mantle_ops::attn::{AttnContext, SoftmaxOp, run_attn_heads, run_attn_heads_slice};
 use mantle_ops::elementwise::add;
 use mantle_ops::fastmath::{fast_exp, gelu_vec, sigmoid_vec, silu_vec};
 use mantle_ops::norm::rms_norm;
@@ -1455,6 +1455,7 @@ impl Model {
                 &self.config,
                 index,
                 pos,
+                trace.as_deref_mut(),
             )?;
         } else if self.instance.layers[index].delta_net.is_some() {
             delta_net(&mut self.instance, &mut self.scratch, index)?;
@@ -1467,13 +1468,8 @@ impl Model {
                 &self.config,
                 index,
                 pos,
+                trace.as_deref_mut(),
             )?;
-        }
-        if let Some(trace) = trace.as_deref_mut()
-            && let Some(indexer) = &self.instance.layers[index].qsa_indexer
-            && !indexer.selection.is_empty()
-        {
-            trace.attention_selection(index, &indexer.selection);
         }
         if scale_out {
             for value in &mut self.scratch.attn_proj[..hidden] {
@@ -2743,12 +2739,13 @@ fn attn_params(instance: &Instance, index: usize) -> AttnParams {
     }
 }
 
-fn attention(
+fn attention<T: TraceSink + ?Sized>(
     instance: &mut Instance,
     scratch: &mut Scratch,
     config: &ForwardConfig,
     index: usize,
     pos: usize,
+    mut trace: Option<&mut T>,
 ) -> Result<(), ForwardError> {
     let n_head = instance.head_count;
     let hidden = instance.config.embedding_length;
@@ -2983,6 +2980,12 @@ fn attention(
     };
 
     let layer = &instance.layers[index];
+    if let Some(trace) = trace.as_deref_mut()
+        && let Some(indexer) = &layer.qsa_indexer
+        && !indexer.selection.is_empty()
+    {
+        trace.attention_selection(index, &indexer.selection);
+    }
     let heads_timer = profile::scope(Phase::AttnHeads);
     let selection = layer
         .qsa_indexer
@@ -2993,6 +2996,10 @@ fn attention(
         Some((selected, rows)) => (selected, rows - 1, 0),
         None => (&instance.layers[params.kv_idx].attn_cache, pos, start),
     };
+    let mut mean_weights = trace
+        .as_deref()
+        .is_some_and(TraceSink::wants_attention_weights)
+        .then(Vec::new);
     run_attention(
         cache,
         &q[..q_dim],
@@ -3005,7 +3012,11 @@ fn attention(
         params.kv_heads,
         scale,
         config.attn_logit_softcap,
+        mean_weights.as_mut(),
     )?;
+    if let (Some(trace), Some(weights)) = (trace, mean_weights.as_deref()) {
+        trace.attention_weights(index, start, weights);
+    }
 
     if params.gate_rows > 0 {
         let gate_values = if params.fused {
@@ -3039,6 +3050,27 @@ fn attention(
     Ok(())
 }
 
+/// Softmax wrapper that records the head-averaged attention weights while
+/// running the exact default softmax in place.
+struct WeightCaptureSoftmax<'a> {
+    sum: &'a mut Vec<f32>,
+    heads: usize,
+}
+
+impl SoftmaxOp for WeightCaptureSoftmax<'_> {
+    fn softmax(&mut self, x: &mut [f32]) {
+        mantle_ops::softmax::softmax(x);
+        if self.sum.len() != x.len() {
+            self.sum.clear();
+            self.sum.resize(x.len(), 0.0);
+        }
+        for (dst, &w) in self.sum.iter_mut().zip(x.iter()) {
+            *dst += w;
+        }
+        self.heads += 1;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_attention(
     cache: &AttnCache,
@@ -3052,6 +3084,7 @@ fn run_attention(
     kv_heads: usize,
     scale: f32,
     softcap: f32,
+    mean_weights: Option<&mut Vec<f32>>,
 ) -> Result<(), ForwardError> {
     if start > pos {
         return Err(shape_error(
@@ -3065,6 +3098,25 @@ fn run_attention(
             "attention scores",
             format!("buffer {} shorter than window {window}", scores.len()),
         ));
+    }
+    if let Some(weights_out) = mean_weights {
+        profile::mark(Phase::AttnSerial);
+        weights_out.clear();
+        weights_out.resize(window, 0.0);
+        let mut capture = WeightCaptureSoftmax {
+            sum: weights_out,
+            heads: 0,
+        };
+        let mut ctx = build_attn_ctx(
+            cache, q, attn_out, pos, start, head_dim, n_head, kv_heads, scale, softcap,
+        );
+        ctx.ops = Some(&mut capture);
+        run_attn_heads(&mut ctx, scores, 0, n_head);
+        let heads = capture.heads.max(1) as f32;
+        for w in weights_out.iter_mut() {
+            *w /= heads;
+        }
+        return Ok(());
     }
     // Heads that share one KV head are the kernels' grouping unit, so a chunk
     // is a whole number of KV heads and each worker gets its own score rows.

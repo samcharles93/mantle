@@ -6,8 +6,10 @@
 //!
 //! `--routing-out` also writes which experts every MoE layer chose for each
 //! token, with each layer's expert count and bytes per expert, so expert
-//! placement and caching can be judged against real traffic. `--generate`
-//! continues greedily after the prompt so the file covers decode as well.
+//! placement and caching can be judged against real traffic. `--selection-out`
+//! writes the KV positions each QSA attention layer selected for each token.
+//! `--generate` continues greedily after the prompt so those files cover decode
+//! as well.
 
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -33,84 +35,121 @@ pub struct TraceArgs {
     #[arg(index = 1, value_name = "MODEL")]
     model_pos: Option<PathBuf>,
 
+    /// Prompt text to trace
+    #[arg(index = 2, value_name = "PROMPT")]
+    prompt_pos: Option<String>,
+
     /// Path to the .mcf model
-    #[arg(short = 'm', long = "model")]
+    #[arg(
+        short = 'm',
+        long = "model",
+        value_name = "PATH",
+        help_heading = "Model"
+    )]
     model: Option<PathBuf>,
 
     /// Directory containing .mcf models
-    #[arg(long = "models-path", alias = "path", env = "MANTLE_MODELS_DIR")]
+    #[arg(
+        long = "models-path",
+        alias = "path",
+        value_name = "DIR",
+        env = "MANTLE_MODELS_DIR",
+        help_heading = "Model"
+    )]
     models_path: Option<String>,
 
-    /// Maximum context; 0 uses the model maximum
+    /// Maximum context in tokens (0 uses model maximum)
     #[arg(
         short = 'c',
         long = "max-context",
+        value_name = "TOKENS",
         visible_aliases = ["max-ctx", "ctx"],
         env = "MANTLE_MAX_CONTEXT",
-        default_value_t = 4096
+        default_value_t = 4096,
+        help_heading = "Model"
     )]
     max_context: usize,
 
-    /// Execution backend; tracing always runs on the CPU
-    #[arg(long = "backend", env = "MANTLE_BACKEND", default_value = "auto", value_parser = ["auto", "cpu", "cuda"])]
+    /// Execution backend (tracing always runs on CPU)
+    #[arg(
+        long = "backend",
+        env = "MANTLE_BACKEND",
+        default_value = "auto",
+        value_parser = ["auto", "cpu", "cuda"],
+        help_heading = "Model"
+    )]
     backend: String,
 
     /// KV cache precision (also `-ct`)
     #[arg(
         long = "cache-type",
+        value_name = "TYPE",
         default_value = "f32",
-        value_parser = ["f32", "f16", "q8"]
+        value_parser = ["f32", "f16", "q8"],
+        help_heading = "Model"
     )]
     cache_type: String,
 
     /// Override the tokenizer.json path
-    #[arg(long = "tokenizer-json")]
+    #[arg(long = "tokenizer-json", value_name = "PATH", help_heading = "Model")]
     tokenizer_json: Option<PathBuf>,
 
     /// Override the tokenizer_config.json path
-    #[arg(long = "tokenizer-config")]
+    #[arg(long = "tokenizer-config", value_name = "PATH", help_heading = "Model")]
     tokenizer_config: Option<PathBuf>,
 
-    /// Chat template override: template text or a path to a .jinja file
-    #[arg(long = "chat-template")]
+    /// Chat template text or path to a .jinja file
+    #[arg(
+        long = "chat-template",
+        value_name = "TEMPLATE",
+        help_heading = "Model"
+    )]
     chat_template: Option<String>,
 
     /// Prompt text to trace
-    #[arg(index = 2, value_name = "PROMPT")]
-    prompt_pos: Option<String>,
-
-    /// Prompt text to trace
-    #[arg(long = "prompt")]
+    #[arg(long = "prompt", value_name = "TEXT", help_heading = "Prompt")]
     prompt: Option<String>,
 
     /// Optional system prompt
-    #[arg(long = "system")]
+    #[arg(long = "system", value_name = "TEXT", help_heading = "Prompt")]
     system: Option<String>,
 
     /// Disable chat template rendering
-    #[arg(long = "no-template")]
+    #[arg(long = "no-template", help_heading = "Prompt")]
     no_template: bool,
 
     /// Output trace JSON path
-    #[arg(long = "out", default_value = "traces/mantle-trace.json")]
+    #[arg(
+        long = "out",
+        value_name = "PATH",
+        default_value = "traces/mantle-trace.json",
+        help_heading = "Output"
+    )]
     out: PathBuf,
 
-    /// Summary JSON path; defaults to the trace path with a `.summary.json`
-    /// extension
-    #[arg(long = "summary-out")]
+    /// Summary JSON path (defaults to `<out>` with `.summary.json` extension)
+    #[arg(long = "summary-out", value_name = "PATH", help_heading = "Output")]
     summary_out: Option<PathBuf>,
 
-    /// Write the experts each MoE layer chose for every token to this JSON file
-    #[arg(long = "routing-out")]
+    /// Write per-token MoE expert selections to this JSON file
+    #[arg(long = "routing-out", value_name = "PATH", help_heading = "Output")]
     routing_out: Option<PathBuf>,
 
-    /// Generate this many tokens greedily after the prompt; only routing is
-    /// recorded for them
-    #[arg(long = "generate", default_value_t = 0)]
+    /// Write per-token QSA KV selections to this JSON file
+    #[arg(long = "selection-out", value_name = "PATH", help_heading = "Output")]
+    selection_out: Option<PathBuf>,
+
+    /// Greedy tokens to generate after the prompt (routing/selections only)
+    #[arg(
+        long = "generate",
+        value_name = "N",
+        default_value_t = 0,
+        help_heading = "Output"
+    )]
     generate: usize,
 
-    /// Write only the routing file, not the activation trace and summary
-    #[arg(long = "no-activations", requires = "routing_out")]
+    /// Write only routing/selection files, omitting activations and summary
+    #[arg(long = "no-activations", help_heading = "Output")]
     no_activations: bool,
 }
 
@@ -120,6 +159,12 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
     let model = crate::required(args.model_pos.take(), args.model.take());
     if prompt.trim().is_empty() {
         return Err(Exit("error: --prompt is required".into()).into());
+    }
+    if args.no_activations && args.routing_out.is_none() && args.selection_out.is_none() {
+        return Err(Exit(
+            "error: --no-activations requires --routing-out or --selection-out".into(),
+        )
+        .into());
     }
     // Tracing reads CPU activations, so use the CPU unless `--backend` was set.
     let backend = if config::was_set(matches, "backend") {
@@ -188,6 +233,10 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
     if args.routing_out.is_some() && moe_layers.is_empty() {
         return Err(Exit("error: --routing-out needs a model with routed experts".into()).into());
     }
+    let qsa_layers = qsa_layer_info(runner.instance());
+    if args.selection_out.is_some() && qsa_layers.is_empty() {
+        return Err(Exit("error: --selection-out needs a model with QSA indexers".into()).into());
+    }
     if runner.instance().per_layer_inputs.is_some() {
         eprintln!(
             "trace: this model has per-layer inputs; per_layer_residual_outputs, \
@@ -248,6 +297,24 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
             routing.prompt_tokens,
             routing.generated_tokens,
             moe_layers.len()
+        );
+    }
+    if let Some(path) = &args.selection_out {
+        let selection = SelectionJson {
+            model: &shown,
+            prompt_tokens: token_ids.len(),
+            generated_tokens: trace.selections.len() - token_ids.len(),
+            layers: &qsa_layers,
+            tokens: &trace.selections,
+        };
+        write_json(path, &selection)
+            .map_err(|err| Exit(format!("error: write selection: {err}")))?;
+        eprintln!(
+            "selection saved selection_path={} prompt_tokens={} generated_tokens={} qsa_layers={}",
+            path.display(),
+            selection.prompt_tokens,
+            selection.generated_tokens,
+            qsa_layers.len()
         );
     }
     if args.no_activations {
@@ -349,6 +416,59 @@ struct RoutingJson<'a> {
     tokens: &'a [TokenRoutes],
 }
 
+/// One QSA indexer layer's shape, for interpreting per-token selections.
+#[derive(serde::Serialize, Debug, PartialEq)]
+struct QsaLayerInfo {
+    layer: usize,
+    heads: usize,
+    head_dim: usize,
+    budget: usize,
+    compress_ratio: usize,
+}
+
+/// Every QSA layer's indexer configuration, in layer order.
+fn qsa_layer_info(instance: &Instance) -> Vec<QsaLayerInfo> {
+    instance
+        .layers
+        .iter()
+        .enumerate()
+        .filter_map(|(layer, l)| {
+            let indexer = l.qsa_indexer.as_ref()?;
+            Some(QsaLayerInfo {
+                layer,
+                heads: indexer.heads,
+                head_dim: indexer.head_dim,
+                budget: indexer.budget,
+                compress_ratio: indexer.compress_ratio,
+            })
+        })
+        .collect()
+}
+
+/// One token's QSA selections: the KV positions each sparse layer attended to.
+#[derive(serde::Serialize, Debug, Clone, PartialEq)]
+struct TokenSelections {
+    token: i32,
+    decode: bool,
+    layers: Vec<LayerSelection>,
+}
+
+#[derive(serde::Serialize, Debug, Clone, PartialEq)]
+struct LayerSelection {
+    layer: usize,
+    positions: Vec<usize>,
+}
+
+/// The QSA selection file.
+#[derive(serde::Serialize)]
+struct SelectionJson<'a> {
+    model: &'a str,
+    prompt_tokens: usize,
+    generated_tokens: usize,
+    layers: &'a [QsaLayerInfo],
+    tokens: &'a [TokenSelections],
+}
+
 /// The fields of a trace JSON, in output order.
 ///
 /// `inputs_embeds` is not stored; it is `hidden_states[0]`.
@@ -368,6 +488,8 @@ struct PromptTrace {
     next_token: String,
     /// Prompt tokens, then any generated ones.
     routes: Vec<TokenRoutes>,
+    /// QSA attention selections per token (empty on layers attending densely).
+    selections: Vec<TokenSelections>,
 }
 
 /// One token's captures.
@@ -380,6 +502,7 @@ struct TokenCapture {
     ffn: Vec<Vec<f32>>,
     post_ffn: Vec<Vec<f32>>,
     routes: Vec<LayerRoute>,
+    selections: Vec<LayerSelection>,
 }
 
 impl TokenCapture {
@@ -391,6 +514,7 @@ impl TokenCapture {
             ffn: vec![Vec::new(); layers],
             post_ffn: vec![Vec::new(); layers],
             routes: Vec::new(),
+            selections: Vec::new(),
         }
     }
 }
@@ -418,6 +542,13 @@ impl TraceSink for TokenCapture {
         if self.activations {
             self.post_ffn[layer] = values.to_vec();
         }
+    }
+
+    fn attention_selection(&mut self, layer: usize, positions: &[usize]) {
+        self.selections.push(LayerSelection {
+            layer,
+            positions: positions.to_vec(),
+        });
     }
 
     fn router_selection(&mut self, layer: usize, indices: &[usize], weights: &[f32]) {
@@ -465,6 +596,11 @@ fn collect(model: &mut DenseModel, tokens: &[i32], plan: &Collect) -> Result<Pro
             decode: false,
             layers: std::mem::take(&mut capture.routes),
         });
+        trace.selections.push(TokenSelections {
+            token,
+            decode: false,
+            layers: std::mem::take(&mut capture.selections),
+        });
         if index + 1 == tokens.len() {
             trace.next_token_id = argmax(&logits) as i32;
             if plan.activations {
@@ -498,6 +634,11 @@ fn collect(model: &mut DenseModel, tokens: &[i32], plan: &Collect) -> Result<Pro
             token: next,
             decode: true,
             layers: capture.routes,
+        });
+        trace.selections.push(TokenSelections {
+            token: next,
+            decode: true,
+            layers: capture.selections,
         });
         next = argmax(&logits) as i32;
     }
@@ -724,6 +865,7 @@ mod tests {
             next_token_id: 2,
             next_token: "<|end|>".to_string(),
             routes: Vec::new(),
+            selections: Vec::new(),
         }
     }
 
@@ -815,6 +957,58 @@ mod tests {
             },
         );
         assert_eq!(stopped.len(), prompt.len());
+    }
+
+    /// QSA layers stay silent while dense (`complete <= budget / compress_ratio`)
+    /// and emit ascending in-range positions once sparse, across both prompt and
+    /// generated continuation tokens.
+    #[test]
+    fn selection_covers_qsa_layers_past_dense_budget_and_continuation() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../oracle/qwen4_moe/tiny-model/tiny.mcf");
+        let instance = mantle_engine::loader::load_model(path, 64, &LoadOptions::default())
+            .expect("load tiny Qwen4");
+        let mut runner = Runner::load(instance).expect("runner");
+        let qsa = qsa_layer_info(runner.instance());
+        assert_eq!(qsa.len(), 2);
+        assert_eq!((qsa[0].layer, qsa[1].layer), (3, 7));
+        let budget = qsa[0].budget;
+        let ratio = qsa[0].compress_ratio;
+        let dense_positions = (budget / ratio + 1) * ratio - 1;
+
+        let prompt: Vec<i32> = (0..16).map(|i| 5 + (i * 7) % 30).collect();
+        let selection_only = Collect {
+            activations: false,
+            generate: 3,
+            stop: &[],
+        };
+        let with_activations = Collect {
+            activations: true,
+            generate: 3,
+            stop: &[],
+        };
+        let trace = collect(runner.dense_mut().unwrap(), &prompt, &selection_only).unwrap();
+        assert_eq!(trace.selections.len(), prompt.len() + 3);
+        assert_eq!(trace.selections.iter().filter(|s| s.decode).count(), 3);
+        for (pos, tok_sel) in trace.selections.iter().enumerate() {
+            if pos < dense_positions {
+                assert!(
+                    tok_sel.layers.is_empty(),
+                    "pos {pos} should attend densely without QSA selection"
+                );
+                continue;
+            }
+            assert_eq!(tok_sel.layers.len(), qsa.len(), "pos {pos}");
+            for (sel, info) in tok_sel.layers.iter().zip(&qsa) {
+                assert_eq!(sel.layer, info.layer);
+                assert!(!sel.positions.is_empty());
+                assert!(sel.positions.len() < info.budget + info.compress_ratio);
+                assert!(sel.positions.windows(2).all(|w| w[0] < w[1]));
+                assert!(*sel.positions.last().unwrap() <= pos);
+            }
+        }
+        let full = collect(runner.dense_mut().unwrap(), &prompt, &with_activations).unwrap();
+        assert_eq!(trace.selections, full.selections);
     }
 
     /// The trace has every field, with `inputs_embeds` equal to

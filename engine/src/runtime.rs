@@ -667,6 +667,19 @@ pub trait TraceSink {
 
     /// Top-k routed expert indices and their weights for one layer.
     fn router_selection(&mut self, _layer: usize, _indices: &[usize], _weights: &[f32]) {}
+
+    /// Whether this sink wants head-averaged post-softmax attention weights.
+    /// Defaults to `false` so tracing incurs no extra work unless opted in.
+    fn wants_attention_weights(&self) -> bool {
+        false
+    }
+
+    /// Head-averaged post-softmax attention probabilities for one attention
+    /// layer at the current token. When [`Self::attention_selection`] was not
+    /// called for this layer/token, `weights[i]` corresponds to position
+    /// `start + i`; when a QSA selection was emitted, `weights[i]` corresponds
+    /// to `positions[i]` (with `start == 0`).
+    fn attention_weights(&mut self, _layer: usize, _start: usize, _weights: &[f32]) {}
 }
 
 /// Model configuration needed by the dense runtime.
