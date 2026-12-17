@@ -70,10 +70,15 @@ Engine tools (run `mantle <tool> --help`):
 #[command(
     name = "mantle",
     version,
+    disable_version_flag = true,
     about = "Run language models from MCF files",
     after_help = ENGINE_TOOLS
 )]
 struct Cli {
+    /// Print version
+    #[arg(short = 'v', long = "version", action = clap::ArgAction::Version)]
+    _version: Option<bool>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -2449,5 +2454,21 @@ mod tests {
             "expected CUDA engine for looped checkpoint"
         );
         assert_eq!(engine.arch(), "inkling2_loop");
+    }
+
+    #[test]
+    fn top_level_version_uses_lowercase_v_without_breaking_run_verbose() {
+        for flag in ["-v", "--version"] {
+            let err = Cli::try_parse_from(["mantle", flag]).expect_err("version exits");
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+        }
+        let err = Cli::try_parse_from(["mantle", "-V"]).expect_err("-V removed");
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+
+        let cli = Cli::try_parse_from(["mantle", "run", "-v", "demo", "hi"]).expect("run -v");
+        let Some(Commands::Run(run_args)) = cli.command else {
+            panic!("expected Run");
+        };
+        assert!(run_args.verbose);
     }
 }
