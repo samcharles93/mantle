@@ -130,7 +130,7 @@ impl Request {
     }
 
     /// Rejects a value the sampler does not know before a model is loaded.
-    fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+    pub(crate) fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
         let mode = self.mode.trim().to_ascii_lowercase();
         if !matches!(mode.as_str(), "auto" | "ar" | "diffusion" | "spec") {
             return Err(paths::Usage(format!(
