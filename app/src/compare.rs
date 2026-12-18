@@ -1090,6 +1090,7 @@ fn run_sigma_compare(
     let tokenizer_paths = TokenizerPaths {
         tokenizer_json: args.tokenizer_json.clone(),
         tokenizer_config: args.tokenizer_config.clone(),
+        tiktoken_model: args.tiktoken_model.clone(),
     };
     let request = sigma_request(args)?;
     let seed = args.seed.unwrap_or(0);
