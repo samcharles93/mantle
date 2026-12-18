@@ -4717,11 +4717,14 @@ fn moe_block_inner(
                 [(0, 0.0); mantle_ops::MAX_TOP_K];
             let mut active_len = 0usize;
             let limit = top_k.min(experts);
-            let batchable = matches!(
-                (&stacked.gate_up, &stacked.down),
-                (StackedMat::Native(_), StackedMat::Native(_))
-                    | (StackedMat::Quant(_), StackedMat::Quant(_))
-            );
+            let track_stacked = crate::taps::is_stacked_wanted(&stacked.gate_up_name)
+                || crate::taps::is_stacked_wanted(&stacked.down_name);
+            let batchable = !crate::taps::is_active()
+                && matches!(
+                    (&stacked.gate_up, &stacked.down),
+                    (StackedMat::Native(_), StackedMat::Native(_))
+                        | (StackedMat::Quant(_), StackedMat::Quant(_))
+                );
             if limit <= active.len() && batchable {
                 for slot in 0..limit {
                     let expert_id = scratch.indices[slot];
@@ -4769,12 +4772,21 @@ fn moe_block_inner(
                 }
             }
 
+            let mut visited = if track_stacked {
+                vec![false; experts]
+            } else {
+                Vec::new()
+            };
             for slot in 0..limit {
                 let expert_id = scratch.indices[slot];
                 let weight = scratch.weights[slot];
                 if weight == 0.0 || expert_id >= experts {
                     continue;
                 }
+                if track_stacked {
+                    visited[expert_id] = true;
+                }
+                crate::taps::record_stacked(&stacked.gate_up_name, expert_id, &x[..hidden]);
                 stacked_matvec(
                     &mut scratch.gate_up[..2 * width],
                     &stacked.gate_up,
@@ -4789,6 +4801,7 @@ fn moe_block_inner(
                     scratch.act[unit] =
                         activated(scratch.gate_up[g], scratch.gate_up[u], block.activation);
                 }
+                crate::taps::record_stacked(&stacked.down_name, expert_id, &scratch.act[..width]);
                 stacked_matvec(
                     &mut scratch.expert_out[..hidden],
                     &stacked.down,
@@ -4800,6 +4813,42 @@ fn moe_block_inner(
                 )?;
                 for (value, expert_value) in out.iter_mut().zip(&scratch.expert_out[..hidden]) {
                     *value += weight * expert_value;
+                }
+            }
+            if track_stacked {
+                for (expert, seen) in visited.iter().enumerate() {
+                    if *seen {
+                        continue;
+                    }
+                    let wants_gu =
+                        crate::taps::wants_stacked_off_route(&stacked.gate_up_name, expert);
+                    let wants_dn = crate::taps::wants_stacked_off_route(&stacked.down_name, expert);
+                    if !(wants_gu || wants_dn) {
+                        continue;
+                    }
+                    let _tier = crate::taps::OffRoute::begin();
+                    crate::taps::record_stacked(&stacked.gate_up_name, expert, &x[..hidden]);
+                    if wants_dn {
+                        stacked_matvec(
+                            &mut scratch.gate_up[..2 * width],
+                            &stacked.gate_up,
+                            expert,
+                            &x[..hidden],
+                            "moe gate/up",
+                            quant_q16,
+                            quant_scales,
+                        )?;
+                        for unit in 0..width {
+                            let (g, u) = stacked.rows.gate_up_index(unit, width);
+                            scratch.act[unit] =
+                                activated(scratch.gate_up[g], scratch.gate_up[u], block.activation);
+                        }
+                        crate::taps::record_stacked(
+                            &stacked.down_name,
+                            expert,
+                            &scratch.act[..width],
+                        );
+                    }
                 }
             }
         }
@@ -5032,6 +5081,7 @@ pub(crate) fn zaya_moe_step(
         return Ok(());
     };
     let width = block.experts.intermediate;
+    crate::taps::record_stacked(&block.experts.gate_up_name, expert_id, x);
     stacked_matvec(
         &mut expert_gate_up[..2 * width],
         &block.experts.gate_up,
@@ -5045,6 +5095,7 @@ pub(crate) fn zaya_moe_step(
         let (g, u) = block.experts.rows.gate_up_index(unit, width);
         *dst = exact_silu(expert_gate_up[g]) * expert_gate_up[u];
     }
+    crate::taps::record_stacked(&block.experts.down_name, expert_id, &ffn_act[..width]);
     stacked_matvec(
         &mut out[..hidden],
         &block.experts.down,

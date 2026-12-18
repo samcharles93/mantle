@@ -33,6 +33,7 @@ mod catalog;
 mod chat;
 mod compare;
 mod config;
+mod corpus;
 mod fit;
 mod human;
 mod importance;
@@ -67,7 +68,9 @@ Engine tools (run `mantle <tool> --help`):
   trace     Record per-layer activations for one prompt
   compare   Measure a model's predictions against a reference model
   probe     Measure each weight matrix's error under each quantisation
-  allocate  Choose a quantisation per matrix to fit a size budget";
+  allocate  Choose a quantisation per matrix to fit a size budget
+
+Run `mantle --help --all` (or `--help-all`) to show hidden engine tools and expert options.";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -84,6 +87,42 @@ struct Cli {
 
     #[command(subcommand)]
     command: Option<Commands>,
+}
+
+/// Parses a human-readable byte size: plain bytes, or a number with a
+/// `B`, `K`/`KiB`/`KB`, `M`/`MiB`/`MB` or `G`/`GiB`/`GB` suffix.
+pub(crate) fn parse_byte_size(raw: &str) -> Result<u64, String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err("empty byte size".to_string());
+    }
+    let split = text
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(text.len());
+    let (number, suffix) = text.split_at(split);
+    let value: f64 = number
+        .parse()
+        .map_err(|_| format!("invalid byte size {raw:?}"))?;
+    if !value.is_finite() || value < 0.0 {
+        return Err(format!("invalid byte size {raw:?}"));
+    }
+    let multiplier: u64 = match suffix.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" => 1_000,
+        "ki" | "kib" => 1024,
+        "m" | "mb" => 1_000_000,
+        "mi" | "mib" => 1024 * 1024,
+        "g" | "gb" => 1_000_000_000,
+        "gi" | "gib" => 1024 * 1024 * 1024,
+        "t" | "tb" => 1_000_000_000_000,
+        "ti" | "tib" => 1024u64 * 1024 * 1024 * 1024,
+        other => return Err(format!("unknown byte size suffix {other:?}")),
+    };
+    let bytes = value * multiplier as f64;
+    if bytes > u64::MAX as f64 {
+        return Err(format!("byte size {raw:?} is too large"));
+    }
+    Ok(bytes as u64)
 }
 
 /// Returns the positional value or the flag value. Clap rejects giving both.
@@ -167,7 +206,7 @@ enum Commands {
     /// re-quantizing.
     Pack(pack::PackArgs),
     /// Make a smaller, quantised copy of an .mcf
-    #[command(alias = "quant")]
+    #[command(visible_aliases = ["quant", "quantise", "q"])]
     Quantize(quantize::QuantizeArgs),
     /// Verify container integrity, structure, and optional signature
     Verify(verify::VerifyArgs),
@@ -669,10 +708,85 @@ where
     out
 }
 
+fn unhide_command_tree(mut command: clap::Command) -> clap::Command {
+    command = command.mut_args(|arg| arg.hide(false));
+    let subs: Vec<String> = command
+        .get_subcommands()
+        .map(|sub| sub.get_name().to_string())
+        .collect();
+    for name in subs {
+        command = command.mut_subcommand(name, |sub| unhide_command_tree(sub).hide(false));
+    }
+    command
+}
+
+/// Rewrites a help invocation carrying `-a`, `--all`, `--verbose` or
+/// `--help-all` so every hidden command and argument is visible, stripping the
+/// meta flag before clap parses it. Returns `None` for ordinary invocations.
+fn help_all_args(args: &[OsString]) -> Option<Vec<OsString>> {
+    let sep = args.iter().position(|arg| arg == "--");
+    let end = sep.unwrap_or(args.len());
+    let mut has_help = false;
+    let mut has_meta = false;
+    for arg in &args[..end] {
+        let Some(text) = arg.to_str() else { continue };
+        match text {
+            "-h" | "--help" | "help" => has_help = true,
+            "--help-all" => {
+                has_help = true;
+                has_meta = true;
+            }
+            "-a" | "--all" | "--verbose" => has_meta = true,
+            _ => {}
+        }
+    }
+    if !has_meta || !has_help {
+        return None;
+    }
+    let mut out: Vec<OsString> = Vec::with_capacity(args.len());
+    let mut replaced_help_all = false;
+    let mut saw_help = false;
+    for (index, arg) in args.iter().enumerate() {
+        let Some(text) = arg.to_str() else {
+            out.push(arg.clone());
+            continue;
+        };
+        if index < end {
+            match text {
+                "--help-all" => {
+                    if !saw_help && !replaced_help_all {
+                        out.push(OsString::from("--help"));
+                        replaced_help_all = true;
+                    }
+                }
+                "-a" | "--all" | "--verbose" => {
+                    if has_help {
+                        continue;
+                    }
+                    out.push(arg.clone());
+                }
+                "-h" | "--help" | "help" => {
+                    saw_help = true;
+                    out.push(arg.clone());
+                }
+                _ => out.push(arg.clone()),
+            }
+        } else {
+            out.push(arg.clone());
+        }
+    }
+    Some(out)
+}
+
 fn main() {
     mantle_kernels::parallel::init();
-    let matches = Cli::command()
-        .try_get_matches_from(normalize_args(std::env::args_os()))
+    let raw: Vec<OsString> = std::env::args_os().collect();
+    let (command, args) = match help_all_args(&raw) {
+        Some(stripped) => (unhide_command_tree(Cli::command()), stripped),
+        None => (Cli::command(), raw),
+    };
+    let matches = command
+        .try_get_matches_from(normalize_args(args))
         .unwrap_or_else(|err| err.exit());
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
     let result: Result<(), Box<dyn std::error::Error>> = match cli.command {
@@ -2829,5 +2943,17 @@ mod tests {
         assert_eq!(dev1.hot_cache_slots, 512);
         assert_eq!(dev1.bits, mantle_cuda::SpecacheProxyBits::OneBit);
         assert!(dev1.calibrate_channels);
+    }
+
+    #[test]
+    fn byte_sizes_parse_decimal_binary_and_plain_bytes() {
+        assert_eq!(parse_byte_size("4096"), Ok(4096));
+        assert_eq!(parse_byte_size("12.5G"), Ok(12_500_000_000));
+        assert_eq!(parse_byte_size("20GiB"), Ok(20 * 1024 * 1024 * 1024));
+        assert_eq!(parse_byte_size("64KiB"), Ok(65_536));
+        assert_eq!(parse_byte_size("1M"), Ok(1_000_000));
+        assert!(parse_byte_size("").is_err());
+        assert!(parse_byte_size("-5M").is_err());
+        assert!(parse_byte_size("5XB").is_err());
     }
 }

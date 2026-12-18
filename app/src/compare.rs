@@ -52,6 +52,10 @@ pub struct CompareArgs {
     #[arg(long = "text-file")]
     pub text_file: Option<PathBuf>,
 
+    /// Built-in corpus preset (mixed, code, agent, prose) instead of --text-file
+    #[arg(long = "corpus", value_name = "PRESET")]
+    pub corpus: Option<String>,
+
     /// Evaluate at most this many tokens of the text
     #[arg(long = "max-tokens", default_value_t = 512)]
     pub max_tokens: i64,
@@ -151,6 +155,14 @@ pub(crate) struct PositionLogProbs {
 
 /// Runs `mantle compare`.
 pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
+    if args.corpus.is_some() {
+        if args.text_file.is_some() {
+            return Err("compare: --corpus and --text-file are mutually exclusive".into());
+        }
+        if let Some(path) = args.text_file_pos.take() {
+            args.model_pos.insert(0, path);
+        }
+    }
     let mut free = crate::Positionals::new(
         "compare",
         args.reference_pos
@@ -160,13 +172,30 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
             .chain(std::mem::take(&mut args.model_pos)),
     );
     let reference = free.require(args.reference.take(), "REF", "--ref")?;
-    let text_file = free.require(args.text_file.take(), "TEXT_FILE", "--text-file")?;
+    let text_file = if args.corpus.is_some() {
+        None
+    } else {
+        Some(free.require(args.text_file.take(), "TEXT_FILE", "--text-file")?)
+    };
     args.model.extend(free.rest());
     if args.model.is_empty() {
         return Err("compare: missing MODEL (or --model)".into());
     }
-    let text = std::fs::read_to_string(&text_file)
-        .map_err(|e| format!("compare: {}: {e}", text_file.display()))?;
+    let tokenizer_paths = TokenizerPaths {
+        tokenizer_json: args.tokenizer_json.clone(),
+        tokenizer_config: args.tokenizer_config.clone(),
+        tiktoken_model: args.tiktoken_model.clone(),
+    };
+    let text = match &text_file {
+        Some(text_file) => std::fs::read_to_string(text_file)
+            .map_err(|e| format!("compare: {}: {e}", text_file.display()))?,
+        None => {
+            let raw = args.corpus.as_deref().unwrap_or("mixed");
+            let preset =
+                crate::corpus::CorpusPreset::parse(raw).map_err(|e| format!("compare: {e}"))?;
+            crate::corpus::render_corpus_for_path(&reference, &tokenizer_paths, preset)?
+        }
+    };
 
     if mantle_engine::loader::open_container(&reference)
         .is_ok_and(|info| info.spec.name == "nemotron_labs_sigma")
@@ -186,11 +215,6 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let started = Instant::now();
-    let tokenizer_paths = TokenizerPaths {
-        tokenizer_json: args.tokenizer_json.clone(),
-        tokenizer_config: args.tokenizer_config.clone(),
-        tiktoken_model: args.tiktoken_model.clone(),
-    };
     let cache_path = match &args.ref_cache {
         Some(dir) => Some(ref_cache_path(
             dir,
@@ -365,6 +389,44 @@ pub(crate) fn load_runner(
         #[cfg(feature = "cuda")]
         Engine::Cuda(_) => Err("compare: a CPU load returned a device model".into()),
     }
+}
+
+/// Scores `candidate_path` against `reference_path` on `text`, returning the
+/// same summary `mantle compare` reports.
+pub(crate) fn evaluate_text(
+    reference_path: &Path,
+    candidate_path: &Path,
+    text: &str,
+    max_tokens: usize,
+) -> Result<CompareStats, Box<dyn std::error::Error>> {
+    if max_tokens < 2 {
+        return Err("compare: --max-tokens must be at least 2".into());
+    }
+    let paths = TokenizerPaths::default();
+    let (mut reference_model, reference_tokenizer) =
+        load(reference_path, "cpu", max_tokens + 1, &paths)?;
+    let mut tokens = encode(&reference_tokenizer, text)?;
+    if tokens.len() > max_tokens {
+        tokens.truncate(max_tokens);
+    }
+    if tokens.len() < 2 {
+        return Err("compare: text has fewer than two tokens".into());
+    }
+    let reference = score_reference(reference_model.as_mut(), &tokens)?;
+    drop(reference_model);
+    drop(reference_tokenizer);
+    let (mut model, tokenizer) = load(candidate_path, "cpu", tokens.len() + 1, &paths)?;
+    let own = encode(&tokenizer, text)?;
+    if own.len() < tokens.len() || own[..tokens.len()] != tokens[..] {
+        return Err(format!(
+            "compare: {}: tokenizers disagree on the text; models are not comparable",
+            candidate_path.display()
+        )
+        .into());
+    }
+    let (stats, _positions) =
+        score_candidate_windows(model.as_mut(), std::slice::from_ref(&tokens), &reference)?;
+    Ok(stats)
 }
 
 /// Loads a model and its tokenizer, with the KV cache sized for the text.

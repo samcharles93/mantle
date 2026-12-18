@@ -32,7 +32,7 @@ use std::time::Instant;
 use mantle_engine::loader::weight_from_mat;
 use mantle_engine::model::Mat;
 use mantle_engine::runner::Runner;
-use mantle_engine::runtime::Weight;
+use mantle_engine::runtime::{StackedMat, Weight};
 use mcf::{ContainerSet, SectionType, TensorIndex};
 use rayon::prelude::*;
 use serde_json::{Value, json};
@@ -40,9 +40,12 @@ use serde_json::{Value, json};
 use crate::compare::{
     PositionLogProbs, load_options, load_runner, score_candidate_windows, score_reference_windows,
 };
-use crate::importance::{Calibration, normalised};
-use crate::probe::{ProbeArgs, load_token_windows, quantizable_targets};
-use crate::quantize::{QuantMethod, TensorInfo, quantize_tensor, read_tensor_f32};
+use crate::corpus::CorpusPreset;
+use crate::importance::{Calibration, ImportanceTensor, normalised};
+use crate::probe::{ProbeArgs, load_probe_windows, quantizable_targets};
+use crate::quantize::{
+    QuantMethod, TensorInfo, quantize_stacked_tensor, quantize_tensor, read_tensor_f32,
+};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -50,17 +53,19 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 pub(crate) fn run(
     model_path: &Path,
     text_files: &[PathBuf],
+    corpus: Option<CorpusPreset>,
     methods: &[QuantMethod],
     args: &ProbeArgs,
     out: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    run_inner(model_path, text_files, methods, args, out)
+    run_inner(model_path, text_files, corpus, methods, args, out)
         .map_err(|err| -> Box<dyn std::error::Error> { err })
 }
 
 fn run_inner(
     model_path: &Path,
     text_files: &[PathBuf],
+    corpus: Option<CorpusPreset>,
     methods: &[QuantMethod],
     args: &ProbeArgs,
     out: &Path,
@@ -77,7 +82,7 @@ fn run_inner(
         return Err("probe: --backend cuda requires a CUDA build (just build-cuda)".into());
     }
 
-    let importance: Option<HashMap<String, Vec<f32>>> = match args.importance.as_deref() {
+    let importance: Option<HashMap<String, ImportanceTensor>> = match args.importance.as_deref() {
         Some(path) => Some(crate::importance::read(path)?),
         None => None,
     };
@@ -87,11 +92,11 @@ fn run_inner(
     };
 
     let (runner, tokenizer) = load_runner(model_path, args.tokens + 1).map_err(to_send)?;
-    let windows = load_token_windows(text_files, &tokenizer, args.tokens)?;
-    let total_positions: usize = windows.iter().map(|w| w.len().saturating_sub(1)).sum();
-
     let set = ContainerSet::open(model_path)?;
     let file = set.primary();
+    let windows = load_probe_windows(&file, &tokenizer, text_files, corpus, args.tokens)
+        .map_err(|err| -> Error { err.to_string().into() })?;
+    let total_positions: usize = windows.iter().map(|w| w.len().saturating_sub(1)).sum();
     let index_section = file
         .section(SectionType::TENSOR_INDEX)
         .ok_or("probe: missing tensor index section")?;
@@ -101,12 +106,23 @@ fn run_inner(
     let targets = quantizable_targets(&index, args.tensors.as_deref()).map_err(to_send)?;
 
     // Only weights the forward reads can be swapped; the rest are listed.
+    if args.per_expert && targets.iter().any(|(_, info)| info.shape.len() == 3) {
+        return Err(
+            "probe: --per-expert cannot split rank-3 stacked expert tensors; each stacked tensor is one layer tensor"
+                .into(),
+        );
+    }
     let mut instance = runner.into_instance();
-    let reachable: HashSet<String> = instance
+    let mut reachable: HashSet<String> = instance
         .weight_slots()
         .iter()
         .map(|slot| slot.weight.name().to_string())
         .collect();
+    for (name, _) in &targets {
+        if !reachable.contains(name) && !instance.stacked_slots_named(name).is_empty() {
+            reachable.insert(name.clone());
+        }
+    }
     let mut runner = Runner::load(instance)?;
     let mut groups: BTreeMap<String, Vec<(String, TensorInfo)>> = BTreeMap::new();
     let mut unreachable: Vec<String> = Vec::new();
@@ -157,6 +173,22 @@ fn run_inner(
     let mut done = 0usize;
     let mut rows: Vec<Value> = Vec::with_capacity(groups.len());
     for (key, members) in &groups {
+        let rank3 = members
+            .first()
+            .is_some_and(|(_, info)| info.shape.len() == 3);
+        let group_methods: Vec<&QuantMethod> = methods
+            .iter()
+            .filter(|method| !rank3 || method.keep || mcf::is_stacked_quant_dtype(method.dtype))
+            .collect();
+        if group_methods.is_empty() {
+            return Err(format!("probe: {key}: rank-3 stacked expert requires nq*/tq*/tc*").into());
+        }
+        if rank3 && args.backend == "cuda" {
+            return Err(
+                "probe: --score kl --backend cuda does not support rank-3 stacked expert tensors"
+                    .into(),
+            );
+        }
         let sources: Vec<Vec<f32>> = members
             .par_iter()
             .map(|(name, info)| {
@@ -171,7 +203,7 @@ fn run_inner(
             })
             .collect::<Result<_, _>>()?;
         let mut candidates = serde_json::Map::new();
-        for method in methods {
+        for method in group_methods {
             let calibration = calibration
                 .as_ref()
                 .filter(|_| matches!(method.family, 'n' | 't' | 'c'));
@@ -259,8 +291,14 @@ fn run_inner(
             let names: Vec<&str> = members.iter().map(|(name, _)| name.as_str()).collect();
             row.insert("members".into(), json!(names));
         }
-        row.insert("rows".into(), json!(info.shape[0]));
-        row.insert("cols".into(), json!(info.shape[1]));
+        if info.shape.len() == 3 {
+            row.insert("shape".into(), json!(info.shape));
+            row.insert("rows".into(), json!(info.shape[0] * info.shape[1]));
+            row.insert("cols".into(), json!(info.shape[2]));
+        } else {
+            row.insert("rows".into(), json!(info.shape[0]));
+            row.insert("cols".into(), json!(info.shape[1]));
+        }
         row.insert("candidates".into(), Value::Object(candidates));
         rows.push(Value::Object(row));
     }
@@ -319,17 +357,46 @@ pub(crate) fn encode_candidate(
     source: &[f32],
     method: &QuantMethod,
     calibration: Option<&Calibration>,
-    importance: Option<&HashMap<String, Vec<f32>>>,
+    importance: Option<&HashMap<String, ImportanceTensor>>,
 ) -> Result<Vec<u8>, Error> {
+    let imp = importance.and_then(|map| map.get(name));
+    if info.shape.len() == 3 {
+        let [experts, rows, cols] = info.shape.as_slice() else {
+            return Err(format!("{name}: expected a 3-D stacked weight").into());
+        };
+        let (payload, _, _) = quantize_stacked_tensor(
+            name,
+            source,
+            *experts,
+            *rows,
+            *cols,
+            method,
+            None,
+            None,
+            imp,
+            calibration,
+        )?;
+        return Ok(payload);
+    }
     let &[rows, cols] = info.shape.as_slice() else {
         return Err(format!("{name}: expected a 2-D weight matrix").into());
     };
     let factor = match calibration {
-        Some(cal) if matches!(method.family, 'n' | 't') => cal.factor(name, cols)?,
-        Some(cal) if method.family == 'c' => cal.factor_fwht64(name, cols)?,
+        Some(cal) if matches!(method.family, 'n' | 't') => cal.factor_slice(name, 0, cols)?,
+        Some(cal) if method.family == 'c' => cal.factor_fwht64_slice(name, 0, cols)?,
         _ => None,
     };
-    let supplied = importance.and_then(|map| map.get(name).map(Vec::as_slice));
+    let supplied = match imp {
+        Some(tensor) if tensor.slices == 1 => tensor.slice(0),
+        Some(tensor) => {
+            return Err(format!(
+                "{name}: importance has {} slices, the tensor is 2-D",
+                tensor.slices
+            )
+            .into());
+        }
+        None => None,
+    };
     let derived = match (supplied, &factor) {
         (None, Some(factor)) => normalised(factor.diag()),
         _ => None,
@@ -363,33 +430,62 @@ fn group_key(name: &str, per_expert: bool) -> String {
     name.to_string()
 }
 
+/// Displaced weights for one member, either rank-2 weights or rank-3
+/// stacked mats.
+pub(crate) enum DisplacedSlots {
+    Weights(Vec<Weight>),
+    Stacked(Vec<StackedMat>),
+}
+
 /// Builds each payload into the weight a container load would produce, swaps
-/// it into every slot with that name (a tied head shares the embedding's), and
-/// loads a runner over the result, so scratch sized from the weights is
-/// rebuilt as a load builds it. Returns the displaced weights per member.
+/// it into every slot with that name (a tied head shares the embedding's, a
+/// rank-3 stack swaps its StackedMat), and loads a runner over the result, so
+/// scratch sized from the weights is rebuilt as a load builds it. Returns the
+/// displaced weights per member.
 pub(crate) fn swap_in(
     runner: Runner,
     members: &[(String, TensorInfo)],
     payloads: Vec<Vec<u8>>,
     method: &QuantMethod,
-) -> Result<(Runner, Vec<Vec<Weight>>), Error> {
+) -> Result<(Runner, Vec<DisplacedSlots>), Error> {
     let opts = load_options();
     let mut instance = runner.into_instance();
     let mut displaced = Vec::with_capacity(members.len());
     for ((name, info), payload) in members.iter().zip(payloads) {
         let slots = instance.weight_slots_named(name);
-        if slots.is_empty() {
+        if !slots.is_empty() {
+            if info.shape.len() != 2 {
+                return Err(format!("probe: {name} is rank-3 but resolved to 2-D slots").into());
+            }
+            let mut old = Vec::with_capacity(slots.len());
+            // repeat_n moves the original into the final (usually only) slot.
+            let copies = std::iter::repeat_n(payload, slots.len());
+            for (slot, payload) in slots.into_iter().zip(copies) {
+                let mat = Mat::from_owned_raw(info.shape[0], info.shape[1], method.dtype, payload)?;
+                let weight = weight_from_mat(name, mat, slot.allow_repack, &opts)?;
+                old.push(std::mem::replace(slot.weight, weight));
+            }
+            displaced.push(DisplacedSlots::Weights(old));
+            continue;
+        }
+        if info.shape.len() != 3 {
             return Err(format!("probe: {name} is not a weight the forward reads").into());
         }
-        let mut old = Vec::with_capacity(slots.len());
-        // repeat_n moves the original into the final (usually only) slot.
-        let copies = std::iter::repeat_n(payload, slots.len());
-        for (slot, payload) in slots.into_iter().zip(copies) {
-            let mat = Mat::from_owned_raw(info.shape[0], info.shape[1], method.dtype, payload)?;
-            let weight = weight_from_mat(name, mat, slot.allow_repack, &opts)?;
-            old.push(std::mem::replace(slot.weight, weight));
+        let stacked_slots = instance.stacked_slots_named(name);
+        if stacked_slots.is_empty() {
+            return Err(format!("probe: {name} is not a weight the forward reads").into());
         }
-        displaced.push(old);
+        let mut old = Vec::with_capacity(stacked_slots.len());
+        let copies = std::iter::repeat_n(payload, stacked_slots.len());
+        for (slot, payload) in stacked_slots.into_iter().zip(copies) {
+            let rows = slot
+                .experts
+                .checked_mul(slot.rows_per_expert)
+                .ok_or_else(|| format!("probe: {name}: stacked row count overflow"))?;
+            let mat = Mat::from_owned_raw(rows, slot.cols, method.dtype, payload)?;
+            old.push(std::mem::replace(slot.weight, StackedMat::Quant(mat)));
+        }
+        displaced.push(DisplacedSlots::Stacked(old));
     }
     Ok((Runner::load(instance)?, displaced))
 }
@@ -398,16 +494,29 @@ pub(crate) fn swap_in(
 pub(crate) fn restore(
     runner: Runner,
     members: &[(String, TensorInfo)],
-    displaced: Vec<Vec<Weight>>,
+    displaced: Vec<DisplacedSlots>,
 ) -> Result<Runner, Error> {
     let mut instance = runner.into_instance();
     for ((name, _), old) in members.iter().zip(displaced) {
-        let slots = instance.weight_slots_named(name);
-        if slots.len() != old.len() {
-            return Err(format!("probe: {name} changed slots while it was swapped").into());
-        }
-        for (slot, weight) in slots.into_iter().zip(old) {
-            *slot.weight = weight;
+        match old {
+            DisplacedSlots::Weights(old) => {
+                let slots = instance.weight_slots_named(name);
+                if slots.len() != old.len() {
+                    return Err(format!("probe: {name} changed slots while it was swapped").into());
+                }
+                for (slot, weight) in slots.into_iter().zip(old) {
+                    *slot.weight = weight;
+                }
+            }
+            DisplacedSlots::Stacked(old) => {
+                let slots = instance.stacked_slots_named(name);
+                if slots.len() != old.len() {
+                    return Err(format!("probe: {name} changed slots while it was swapped").into());
+                }
+                for (slot, mat) in slots.into_iter().zip(old) {
+                    *slot.weight = mat;
+                }
+            }
         }
     }
     Ok(Runner::load(instance)?)

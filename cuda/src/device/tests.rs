@@ -2010,6 +2010,8 @@ fn synthetic_stacked_nq4_moe(
         experts,
         intermediate: width,
         rows: StackedRows::Interleaved,
+        gate_up_name: String::new(),
+        down_name: String::new(),
     };
     MoELayer {
         router: seeded_f32_weight("router", experts, hidden, 857, 0.3),
@@ -3468,6 +3470,8 @@ fn native_halves_with_shared_output_gate_runs_on_device() {
             experts,
             intermediate: width,
             rows: StackedRows::Halves,
+            gate_up_name: String::new(),
+            down_name: String::new(),
         })),
         activation: MoEActivation::Silu,
         router_score: RouterScore::Softmax,

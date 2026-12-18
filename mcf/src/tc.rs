@@ -23,7 +23,9 @@ use crate::gptq::HessianFactor;
 use crate::le;
 use crate::parallel;
 use crate::quant_encode::check_encode_shape;
-use crate::quant_payload::{QUANT_BLOCK_SIZE, align64, checked_add, checked_mul, to_usize};
+use crate::quant_payload::{
+    QUANT_BLOCK_SIZE, SliceCalibration, align64, checked_add, checked_mul, to_usize,
+};
 use rayon::prelude::*;
 
 const TC_BASE: u16 = 0x00B0;
@@ -899,19 +901,39 @@ fn encode(
     importance: Option<&[f32]>,
     factor: Option<&HessianFactor>,
 ) -> Result<(DType, Vec<u8>)> {
+    let calibration = SliceCalibration {
+        importance,
+        own_importance: None,
+        factor: factor.map(std::borrow::Cow::Borrowed),
+    };
+    encode_tc_tensor_stacked(src, 1, rows, cols, bits, group, |_| Ok(calibration.clone()))
+}
+
+/// Quantizes a rank-3 [experts, rows_per_expert, cols] tensor to a tc payload.
+pub fn encode_tc_tensor_stacked<'a, F>(
+    src: &[f32],
+    experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    bits: u32,
+    group: u32,
+    slice: F,
+) -> Result<(DType, Vec<u8>)>
+where
+    F: Fn(usize) -> Result<SliceCalibration<'a>> + Sync,
+{
     let dtype = tc_dtype(bits, group)?;
+    if experts == 0 || rows_per_expert == 0 {
+        return Err(McfError::InvalidInput("mcf: invalid tc stacked shape"));
+    }
+    let rows = experts
+        .checked_mul(rows_per_expert)
+        .ok_or(McfError::InvalidInput("mcf: tc tensor too large"))?;
     check_encode_shape(src, rows, cols)?;
-    if importance.is_some_and(|m| m.len() != cols) {
-        return Err(McfError::InvalidInput(
-            "mcf: tc importance length is not cols",
-        ));
-    }
-    if factor.is_some_and(|f| f.cols() != cols || !cols.is_multiple_of(TC_BLOCK_SIZE)) {
-        return Err(McfError::InvalidInput(
-            "mcf: tc calibrated encode requires factor width == cols and cols % 64 == 0",
-        ));
-    }
-    let layout = tc_payload_layout_for(&[rows as u64, cols as u64], dtype)?;
+    let layout = tc_payload_layout_for(
+        &[experts as u64, rows_per_expert as u64, cols as u64],
+        dtype,
+    )?;
     let mut payload = vec![0u8; to_usize(layout.total_bytes)?];
     let scale_len = to_usize(layout.scale_bytes)?;
     let data_off = to_usize(layout.data_off)?;
@@ -920,9 +942,88 @@ fn encode(
     let groups = to_usize(layout.groups_per_row)?;
     let blocks64 = to_usize(layout.blocks64_per_row)?;
     let block_bytes = to_usize(layout.block64_bytes)?;
-    let b64_per_group = (group as usize) / TC_BLOCK_SIZE; // 1 or 2
+    let group = group as usize;
+    if experts == 1 {
+        let chunk = parallel::chunk_len(rows);
+        scales
+            .par_chunks_mut(chunk * groups * 2)
+            .zip(data.par_chunks_mut(chunk * blocks64 * block_bytes))
+            .enumerate()
+            .try_for_each(|(chunk_index, (scale_slice, data_slice))| -> Result<()> {
+                let chunk_rows = scale_slice.len() / (groups * 2);
+                let row0 = chunk_index * chunk;
+                let calibration = slice(0)?;
+                encode_tc_rows(
+                    &src[row0 * cols..(row0 + chunk_rows) * cols],
+                    chunk_rows,
+                    cols,
+                    bits,
+                    group,
+                    groups,
+                    blocks64,
+                    block_bytes,
+                    &calibration,
+                    scale_slice,
+                    data_slice,
+                )
+            })?;
+    } else {
+        scales
+            .par_chunks_mut(rows_per_expert * groups * 2)
+            .zip(data.par_chunks_mut(rows_per_expert * blocks64 * block_bytes))
+            .enumerate()
+            .try_for_each(|(expert, (scale_slice, data_slice))| -> Result<()> {
+                let calibration = slice(expert)?;
+                let start = expert * rows_per_expert * cols;
+                encode_tc_rows(
+                    &src[start..start + rows_per_expert * cols],
+                    rows_per_expert,
+                    cols,
+                    bits,
+                    group,
+                    groups,
+                    blocks64,
+                    block_bytes,
+                    &calibration,
+                    scale_slice,
+                    data_slice,
+                )
+            })?;
+    }
+    Ok((dtype, payload))
+}
 
-    // Exact diagonal of `H_64 diag(imp) H_64` is the block-64 mean importance.
+#[allow(clippy::too_many_arguments)]
+fn encode_tc_rows(
+    src: &[f32],
+    rows: usize,
+    cols: usize,
+    bits: u32,
+    group: usize,
+    groups: usize,
+    blocks64: usize,
+    block_bytes: usize,
+    calibration: &SliceCalibration<'_>,
+    scale_slice: &mut [u8],
+    data_slice: &mut [u8],
+) -> Result<()> {
+    let importance = calibration
+        .importance
+        .or(calibration.own_importance.as_deref());
+    if importance.is_some_and(|m| m.len() != cols) {
+        return Err(McfError::InvalidInput(
+            "mcf: tc importance length is not cols",
+        ));
+    }
+    let factor = calibration.factor.as_deref();
+    if factor.is_some_and(|f| f.cols() != cols || !cols.is_multiple_of(TC_BLOCK_SIZE)) {
+        return Err(McfError::InvalidInput(
+            "mcf: tc calibrated encode requires factor width == cols and cols % 64 == 0",
+        ));
+    }
+    let b64_per_group = group / TC_BLOCK_SIZE; // 1 or 2
+
+    // Exact diagonal of H_64 diag(imp) H_64 is the block-64 mean importance.
     let block_imp: Vec<f32> = (0..blocks64)
         .map(|b| {
             let Some(imp) = importance else {
@@ -935,108 +1036,33 @@ fn encode(
         })
         .collect();
 
-    let chunk = parallel::chunk_len(rows);
-    scales
-        .par_chunks_mut(chunk * groups * 2)
-        .zip(data.par_chunks_mut(chunk * blocks64 * block_bytes))
-        .enumerate()
-        .try_for_each(|(chunk_index, (scale_slice, data_slice))| -> Result<()> {
-            let chunk_rows = scale_slice.len() / (groups * 2);
-            if let Some(factor) = factor {
-                // Block-Schur GPTQ in the FWHT-64 basis, tiled across 32 rows
-                // so `U` streaming is amortized via AVX2/FMA GEMM.
-                const TILE: usize = 32;
-                let mut work = vec![0.0f32; TILE * cols];
-                let mut err_block = vec![0.0f32; TILE * (group as usize)];
-                let mut u_buf = [[0u8; 32]; 2];
-                let mut q_buf = [[0i8; TC_BLOCK_SIZE]; 2];
-                let mut blk_in = [[0.0f32; TC_BLOCK_SIZE]; 2];
-                let mut base = 0usize;
-                while base < chunk_rows {
-                    let take = (chunk_rows - base).min(TILE);
-                    let row0 = chunk_index * chunk + base;
-                    for r in 0..take {
-                        let dst_row = &mut work[r * cols..(r + 1) * cols];
-                        dst_row.copy_from_slice(&src[(row0 + r) * cols..(row0 + r + 1) * cols]);
-                        rht64_forward_slice_in_place(dst_row);
-                    }
-                    for g in 0..groups {
-                        let b0_blk = g * b64_per_group;
-                        let nb = (blocks64 - b0_blk).min(b64_per_group);
-                        let c0 = b0_blk * TC_BLOCK_SIZE;
-                        let bw = nb * TC_BLOCK_SIZE;
-                        let c1 = c0 + bw;
-                        for r in 0..take {
-                            let wrow = &mut work[r * cols..(r + 1) * cols];
-                            for bi in 0..nb {
-                                blk_in[bi].copy_from_slice(
-                                    &wrow[c0 + bi * TC_BLOCK_SIZE..c0 + (bi + 1) * TC_BLOCK_SIZE],
-                                );
-                            }
-                            let h = encode_group(
-                                &blk_in[..nb],
-                                &block_imp[b0_blk..b0_blk + nb],
-                                bits,
-                                &mut u_buf[..nb],
-                                &mut q_buf[..nb],
-                            );
-                            let local_row = base + r;
-                            le::set_u16(scale_slice, (local_row * groups + g) * 2, h)
-                                .ok_or(McfError::InvalidInput("mcf: tc payload too large"))?;
-                            let s = bf16_to_f32(h);
-                            for (bi, u) in u_buf.iter().enumerate().take(nb) {
-                                let off = (local_row * blocks64 + b0_blk + bi) * block_bytes;
-                                pack_tc_block(&mut data_slice[off..off + block_bytes], u, bits);
-                            }
-                            // Exact block-Schur solve: `err = (w_B - q_B) U_{BB}^{-1}`.
-                            let erow = &mut err_block[r * bw..(r + 1) * bw];
-                            let u_mat = factor.u_matrix();
-                            for dk in 0..bw {
-                                let col = c0 + dk;
-                                let qv =
-                                    s * f32::from(q_buf[dk / TC_BLOCK_SIZE][dk % TC_BLOCK_SIZE]);
-                                let urow = &u_mat[col * cols..(col + 1) * cols];
-                                let e = (wrow[col] - qv) / urow[col];
-                                erow[dk] = e;
-                                for (w, &uij) in
-                                    wrow[col + 1..c1].iter_mut().zip(&urow[col + 1..c1])
-                                {
-                                    *w -= e * uij;
-                                }
-                            }
-                        }
-                        if c1 < cols {
-                            factor.gemm_sub_trailing_rows(
-                                &mut work[..take * cols],
-                                &err_block[..take * bw],
-                                take,
-                                c0,
-                                c1,
-                            );
-                        }
-                    }
-                    base += take;
-                }
-                return Ok(());
+    if let Some(factor) = factor {
+        const TILE: usize = 32;
+        let mut work = vec![0.0f32; TILE * cols];
+        let mut err_block = vec![0.0f32; TILE * group];
+        let mut u_buf = [[0u8; 32]; 2];
+        let mut q_buf = [[0i8; TC_BLOCK_SIZE]; 2];
+        let mut blk_in = [[0.0f32; TC_BLOCK_SIZE]; 2];
+        let mut base = 0usize;
+        while base < rows {
+            let take = (rows - base).min(TILE);
+            for r in 0..take {
+                let dst_row = &mut work[r * cols..(r + 1) * cols];
+                dst_row.copy_from_slice(&src[(base + r) * cols..(base + r + 1) * cols]);
+                rht64_forward_slice_in_place(dst_row);
             }
-
-            let mut u_buf = [[0u8; 32]; 2];
-            let mut q_buf = [[0i8; TC_BLOCK_SIZE]; 2];
-            let mut blk_in = [[0.0f32; TC_BLOCK_SIZE]; 2];
-            for local_row in 0..chunk_rows {
-                let row = chunk_index * chunk + local_row;
-                let row_src = &src[row * cols..(row + 1) * cols];
-                for g in 0..groups {
-                    let b0_blk = g * b64_per_group;
-                    let nb = (blocks64 - b0_blk).min(b64_per_group);
-                    for (bi, blk) in blk_in.iter_mut().enumerate().take(nb) {
-                        let c0 = (b0_blk + bi) * TC_BLOCK_SIZE;
-                        let c1 = (c0 + TC_BLOCK_SIZE).min(cols);
-                        blk.fill(0.0);
-                        blk[..c1 - c0].copy_from_slice(&row_src[c0..c1]);
-                        if c1 - c0 == TC_BLOCK_SIZE {
-                            rht64_forward_in_place(blk);
-                        }
+            for g in 0..groups {
+                let b0_blk = g * b64_per_group;
+                let nb = (blocks64 - b0_blk).min(b64_per_group);
+                let c0 = b0_blk * TC_BLOCK_SIZE;
+                let bw = nb * TC_BLOCK_SIZE;
+                let c1 = c0 + bw;
+                for r in 0..take {
+                    let wrow = &mut work[r * cols..(r + 1) * cols];
+                    for bi in 0..nb {
+                        blk_in[bi].copy_from_slice(
+                            &wrow[c0 + bi * TC_BLOCK_SIZE..c0 + (bi + 1) * TC_BLOCK_SIZE],
+                        );
                     }
                     let h = encode_group(
                         &blk_in[..nb],
@@ -1045,17 +1071,75 @@ fn encode(
                         &mut u_buf[..nb],
                         &mut q_buf[..nb],
                     );
+                    let local_row = base + r;
                     le::set_u16(scale_slice, (local_row * groups + g) * 2, h)
                         .ok_or(McfError::InvalidInput("mcf: tc payload too large"))?;
+                    let s = bf16_to_f32(h);
                     for (bi, u) in u_buf.iter().enumerate().take(nb) {
                         let off = (local_row * blocks64 + b0_blk + bi) * block_bytes;
                         pack_tc_block(&mut data_slice[off..off + block_bytes], u, bits);
                     }
+                    let erow = &mut err_block[r * bw..(r + 1) * bw];
+                    let u_mat = factor.u_matrix();
+                    for dk in 0..bw {
+                        let col = c0 + dk;
+                        let qv = s * f32::from(q_buf[dk / TC_BLOCK_SIZE][dk % TC_BLOCK_SIZE]);
+                        let urow = &u_mat[col * cols..(col + 1) * cols];
+                        let e = (wrow[col] - qv) / urow[col];
+                        erow[dk] = e;
+                        for (w, &uij) in wrow[col + 1..c1].iter_mut().zip(&urow[col + 1..c1]) {
+                            *w -= e * uij;
+                        }
+                    }
+                }
+                if c1 < cols {
+                    factor.gemm_sub_trailing_rows(
+                        &mut work[..take * cols],
+                        &err_block[..take * bw],
+                        take,
+                        c0,
+                        c1,
+                    );
                 }
             }
-            Ok(())
-        })?;
-    Ok((dtype, payload))
+            base += take;
+        }
+        return Ok(());
+    }
+
+    let mut u_buf = [[0u8; 32]; 2];
+    let mut q_buf = [[0i8; TC_BLOCK_SIZE]; 2];
+    let mut blk_in = [[0.0f32; TC_BLOCK_SIZE]; 2];
+    for local_row in 0..rows {
+        let row_src = &src[local_row * cols..(local_row + 1) * cols];
+        for g in 0..groups {
+            let b0_blk = g * b64_per_group;
+            let nb = (blocks64 - b0_blk).min(b64_per_group);
+            for (bi, blk) in blk_in.iter_mut().enumerate().take(nb) {
+                let c0 = (b0_blk + bi) * TC_BLOCK_SIZE;
+                let c1 = (c0 + TC_BLOCK_SIZE).min(cols);
+                blk.fill(0.0);
+                blk[..c1 - c0].copy_from_slice(&row_src[c0..c1]);
+                if c1 - c0 == TC_BLOCK_SIZE {
+                    rht64_forward_in_place(blk);
+                }
+            }
+            let h = encode_group(
+                &blk_in[..nb],
+                &block_imp[b0_blk..b0_blk + nb],
+                bits,
+                &mut u_buf[..nb],
+                &mut q_buf[..nb],
+            );
+            le::set_u16(scale_slice, (local_row * groups + g) * 2, h)
+                .ok_or(McfError::InvalidInput("mcf: tc payload too large"))?;
+            for (bi, u) in u_buf.iter().enumerate().take(nb) {
+                let off = (local_row * blocks64 + b0_blk + bi) * block_bytes;
+                pack_tc_block(&mut data_slice[off..off + block_bytes], u, bits);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1271,5 +1355,46 @@ mod tests {
                 "tc{bits}-64 calibrated ({e_cal:.5}) should beat plain ({e_plain:.5})"
             );
         }
+    }
+    #[test]
+    fn stacked_encode_matches_flat_rows_and_slices_independently() {
+        let (experts, rows, cols) = (3usize, 4usize, 128usize);
+        let src: Vec<f32> = (0..experts * rows * cols)
+            .map(|i| ((i as f32) * 0.17).sin())
+            .collect();
+        let (dtype, flat) = encode_tc_tensor(&src, experts * rows, cols, 2, 128).unwrap();
+        let (stacked_dtype, stacked) =
+            encode_tc_tensor_stacked(&src, experts, rows, cols, 2, 128, |_| {
+                Ok(SliceCalibration::default())
+            })
+            .unwrap();
+        assert_eq!(dtype, stacked_dtype);
+        assert_eq!(flat, stacked);
+        let imp: Vec<f32> = (0..cols).map(|i| if i < 64 { 8.0 } else { 0.25 }).collect();
+        let (_, one) = encode_tc_tensor_stacked(&src, experts, rows, cols, 2, 128, |e| {
+            Ok(SliceCalibration {
+                importance: (e == 1).then_some(imp.as_slice()),
+                own_importance: None,
+                factor: None,
+            })
+        })
+        .unwrap();
+        let layout =
+            tc_payload_layout_for(&[experts as u64, rows as u64, cols as u64], dtype).unwrap();
+        let (mut a, mut b) = (vec![0f32; cols], vec![0f32; cols]);
+        let mut changed = false;
+        for expert in 0..experts {
+            for r in 0..rows {
+                let row = expert * rows + r;
+                decode_tc_row(&flat, &layout, row, cols, &mut a).unwrap();
+                decode_tc_row(&one, &layout, row, cols, &mut b).unwrap();
+                if expert == 1 {
+                    changed |= a != b;
+                } else {
+                    assert_eq!(a, b, "row {row} changed outside expert 1");
+                }
+            }
+        }
+        assert!(changed, "importance changed no row of expert 1");
     }
 }

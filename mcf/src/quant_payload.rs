@@ -1,8 +1,27 @@
 //! Quantized payload size and 64-byte sub-region alignment rules.
 
+use std::borrow::Cow;
+
 use crate::dtype::DType;
 use crate::error::{McfError, Result};
+use crate::gptq::HessianFactor;
 use crate::quantinfo::QuantDomain;
+
+/// Whether `dtype` is a quantized dtype accepted for rank-3 stacked expert
+/// weights.
+pub fn is_stacked_quant_dtype(dtype: DType) -> bool {
+    dtype.is_nq() || dtype.is_tq() || dtype.is_tc()
+}
+
+/// Per-slice importance and Hessian calibration applied to one expert slice.
+#[derive(Clone, Default)]
+pub struct SliceCalibration<'a> {
+    pub importance: Option<&'a [f32]>,
+    /// Owned importance, used when it was derived from a calibration factor
+    /// during the slice callback.
+    pub own_importance: Option<Vec<f32>>,
+    pub factor: Option<Cow<'a, HessianFactor>>,
+}
 
 /// Elements per scale block.
 pub const QUANT_BLOCK_SIZE: u64 = 32;

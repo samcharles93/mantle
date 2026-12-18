@@ -182,6 +182,91 @@ pub struct QuantizeArgs {
     )]
     pub budget_bytes: Option<u64>,
 
+    /// Target container size (e.g. 20GiB) for mixed-precision allocation
+    ///
+    /// Runs probe, allocate and quantize together. Mutually exclusive with
+    /// --assignments and --budget-bytes; requires --methods.
+    #[arg(long = "budget", value_name = "SIZE", help_heading = "Mixed Precision")]
+    pub budget: Option<String>,
+
+    /// Candidate method pool for --budget (e.g. nq4-32,nq4-64,q8)
+    #[arg(
+        long = "methods",
+        value_name = "LIST",
+        help_heading = "Mixed Precision"
+    )]
+    pub methods: Option<String>,
+
+    /// Capture activation importance and Hessians and apply calibrated coding
+    #[arg(long = "calibrate", help_heading = "Calibration")]
+    pub calibrate: bool,
+
+    /// Built-in calibration corpus preset (mixed, code, agent, prose)
+    #[arg(long = "corpus", value_name = "PRESET", help_heading = "Calibration")]
+    pub corpus: Option<String>,
+
+    /// Calibration text file for --calibrate (default: --corpus mixed)
+    #[arg(long = "calib-text", value_name = "PATH", help_heading = "Calibration")]
+    pub calib_text: Option<PathBuf>,
+
+    /// Tokens processed for --calibrate
+    #[arg(
+        long = "calib-tokens",
+        value_name = "N",
+        default_value_t = 1024,
+        help_heading = "Calibration"
+    )]
+    pub calib_tokens: usize,
+
+    /// Tokens per calibration chunk (0 = single sequence)
+    #[arg(
+        long = "calib-chunk",
+        value_name = "N",
+        default_value_t = 256,
+        help_heading = "Calibration"
+    )]
+    pub calib_chunk: usize,
+
+    /// Directory to keep probe importance and calibration files in
+    #[arg(
+        long = "save-calibration",
+        value_name = "DIR",
+        help_heading = "Calibration"
+    )]
+    pub save_calibration: Option<PathBuf>,
+
+    /// Keep matching tensors unquantised (repeatable, with --budget or uniform)
+    #[arg(long = "keep", value_name = "GLOB", help_heading = "Mixed Precision")]
+    pub keep: Vec<String>,
+
+    /// Force matching tensors to METHOD (PATTERN=METHOD, repeatable)
+    #[arg(
+        long = "pin",
+        value_name = "PATTERN=METHOD",
+        help_heading = "Mixed Precision"
+    )]
+    pub pin: Vec<String>,
+
+    /// Require at least METHOD's byte size for matching tensors
+    #[arg(
+        long = "floor",
+        value_name = "PATTERN=METHOD",
+        help_heading = "Mixed Precision"
+    )]
+    pub floor: Vec<String>,
+
+    /// Disable architecture-derived default keep rules under --budget
+    #[arg(long = "no-arch-defaults", help_heading = "Mixed Precision")]
+    pub no_arch_defaults: bool,
+
+    /// Report whole-model compare metrics after quantizing
+    #[arg(long = "compare", help_heading = "Verification")]
+    pub compare: bool,
+
+    /// Skip the post-write integrity verification
+    #[arg(long = "no-verify", help_heading = "Verification")]
+    pub no_verify: bool,
+
     /// Quantize only tensors matching this `*` glob (repeatable)
     ///
     /// All other tensors, including already-quantized ones, are carried over verbatim.
@@ -255,6 +340,38 @@ pub struct QuantizeArgs {
     pub split_size: Option<u64>,
 }
 
+/// Scratch directory that removes itself on drop.
+struct ScratchDir {
+    path: PathBuf,
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn scratch_dir_for(
+    save: Option<&Path>,
+    slot: &mut Option<ScratchDir>,
+) -> Result<PathBuf, QuantizeError> {
+    if let Some(dir) = save {
+        std::fs::create_dir_all(dir)?;
+        return Ok(dir.to_path_buf());
+    }
+    if let Some(existing) = slot.as_ref() {
+        return Ok(existing.path.clone());
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!("mantle-quantize-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&path)?;
+    *slot = Some(ScratchDir { path: path.clone() });
+    Ok(path)
+}
+
 /// Runs `mantle quantize`.
 pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
     let mut free = crate::Positionals::new(
@@ -291,6 +408,175 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
             "quantize: input and output paths must differ",
         ));
     }
+    if args.calibrate && (args.importance.is_some() || args.calibration.is_some()) {
+        return Err(QuantizeError::invalid(
+            "quantize: --calibrate and --importance/--calibration are mutually exclusive",
+        ));
+    }
+    if args.calib_text.is_some() && args.corpus.is_some() {
+        return Err(QuantizeError::invalid(
+            "quantize: --calib-text and --corpus are mutually exclusive",
+        ));
+    }
+
+    let had_budget = args.budget.is_some();
+    let mut scratch_dir: Option<ScratchDir> = None;
+
+    if had_budget {
+        if args.assignments.is_some() {
+            return Err(QuantizeError::invalid(
+                "quantize: --budget and --assignments are mutually exclusive",
+            ));
+        }
+        if args.budget_bytes.is_some() {
+            return Err(QuantizeError::invalid(
+                "quantize: --budget and --budget-bytes are mutually exclusive",
+            ));
+        }
+        if !args.only.is_empty() {
+            return Err(QuantizeError::invalid(
+                "quantize: --budget and --only are mutually exclusive",
+            ));
+        }
+        let methods = args.methods.clone().ok_or_else(|| {
+            QuantizeError::invalid(
+                "quantize: --budget requires --methods (e.g. --methods nq4-32,nq4-64,q8)",
+            )
+        })?;
+        let budget_size = crate::parse_byte_size(args.budget.as_deref().unwrap_or_default())
+            .map_err(|err| QuantizeError::invalid(format!("quantize: --budget: {err}")))?;
+        let dir = scratch_dir_for(args.save_calibration.as_deref(), &mut scratch_dir)?;
+        let importance_path = dir.join("importance.safetensors");
+        let calibration_path = dir.join("calibration.safetensors");
+        let probe_path = dir.join("probe.json");
+        let assign_path = dir.join("assignments.json");
+        let probe_args = crate::probe::ProbeArgs {
+            model_pos: Some(input.clone()),
+            text_file_pos: None,
+            out_pos: None,
+            model: None,
+            text_file: args
+                .calib_text
+                .as_ref()
+                .map(|path| vec![path.clone()])
+                .unwrap_or_default(),
+            out: Some(probe_path.clone()),
+            tokens: args.calib_tokens.max(2),
+            chunk: args.calib_chunk,
+            rows: 64,
+            methods: Some(methods),
+            score: "output".to_string(),
+            per_expert: false,
+            tensors: None,
+            backend: "cpu".to_string(),
+            importance_out: args.calibrate.then(|| importance_path.clone()),
+            calibration_out: args.calibrate.then(|| calibration_path.clone()),
+            importance: None,
+            calibration: None,
+            damp: args.damp,
+            act_order: args.act_order,
+            corpus: if args.calib_text.is_some() {
+                None
+            } else {
+                Some(args.corpus.clone().unwrap_or_else(|| "mixed".to_string()))
+            },
+            expert_rows: None,
+            expert_calibration: "auto".to_string(),
+            expert_hessian_max_bytes: None,
+        };
+        crate::probe::run(probe_args)
+            .map_err(|err| QuantizeError::invalid(format!("quantize: probe failed: {err}")))?;
+        let alloc_args = crate::allocate::AllocateArgs {
+            probe_pos: Some(probe_path),
+            out_pos: Some(assign_path.clone()),
+            probe: None,
+            out: None,
+            budget_bytes: budget_size,
+            model: Some(input.clone()),
+            default: "q8".to_string(),
+            no_arch_defaults: args.no_arch_defaults,
+            keep_role: Vec::new(),
+            pin_role: Vec::new(),
+            allow: None,
+            metric: "auto".to_string(),
+            keep: args.keep.clone(),
+            floor: args.floor.clone(),
+            pin: args.pin.clone(),
+            refine_model: None,
+            refine_text: Vec::new(),
+            refine_tokens: 64,
+            refine_steps: 16,
+            refine_backend: "cpu".to_string(),
+            importance: args.calibrate.then(|| importance_path.clone()),
+            calibration: args.calibrate.then(|| calibration_path.clone()),
+            damp: args.damp,
+            act_order: args.act_order,
+        };
+        crate::allocate::run(alloc_args)
+            .map_err(|err| QuantizeError::invalid(format!("quantize: allocate failed: {err}")))?;
+        args.assignments = Some(assign_path);
+        if args.calibrate {
+            args.importance = Some(importance_path);
+            args.calibration = Some(calibration_path);
+        }
+        args.budget = None;
+    } else {
+        if args.methods.is_some() {
+            return Err(QuantizeError::invalid(
+                "quantize: --methods requires --budget",
+            ));
+        }
+        if !args.floor.is_empty() || args.no_arch_defaults {
+            return Err(QuantizeError::invalid(
+                "quantize: --floor and --no-arch-defaults require --budget",
+            ));
+        }
+    }
+
+    if args.calibrate && args.importance.is_none() && args.calibration.is_none() {
+        let dir = scratch_dir_for(args.save_calibration.as_deref(), &mut scratch_dir)?;
+        let importance_path = dir.join("importance.safetensors");
+        let calibration_path = dir.join("calibration.safetensors");
+        let probe_path = dir.join("probe.json");
+        let probe_args = crate::probe::ProbeArgs {
+            model_pos: Some(input.clone()),
+            text_file_pos: None,
+            out_pos: None,
+            model: None,
+            text_file: args
+                .calib_text
+                .as_ref()
+                .map(|path| vec![path.clone()])
+                .unwrap_or_default(),
+            out: Some(probe_path),
+            tokens: args.calib_tokens.max(2),
+            chunk: args.calib_chunk,
+            rows: 64,
+            methods: Some("nq4-32".to_string()),
+            score: "output".to_string(),
+            per_expert: false,
+            tensors: None,
+            backend: "cpu".to_string(),
+            importance_out: Some(importance_path.clone()),
+            calibration_out: Some(calibration_path.clone()),
+            importance: None,
+            calibration: None,
+            damp: args.damp,
+            act_order: args.act_order,
+            corpus: if args.calib_text.is_some() {
+                None
+            } else {
+                Some(args.corpus.clone().unwrap_or_else(|| "mixed".to_string()))
+            },
+            expert_rows: None,
+            expert_calibration: "auto".to_string(),
+            expert_hessian_max_bytes: None,
+        };
+        crate::probe::run(probe_args)
+            .map_err(|err| QuantizeError::invalid(format!("quantize: probe failed: {err}")))?;
+        args.importance = Some(importance_path);
+        args.calibration = Some(calibration_path);
+    }
 
     let recipe = parse_recipe(&args.recipe).map_err(|err| err.prefixed("quantize: "))?;
     if recipe != Recipe::Uniform && args.assignments.is_some() {
@@ -310,6 +596,46 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
     }
 
     let only_mode = !args.only.is_empty();
+    if !only_mode && args.assignments.is_none() && (!args.keep.is_empty() || !args.pin.is_empty()) {
+        let dir = scratch_dir_for(args.save_calibration.as_deref(), &mut scratch_dir)?;
+        let assign_path = dir.join("uniform-assignments.json");
+        let mut tensors = serde_json::Map::new();
+        for pattern in &args.keep {
+            tensors.insert(
+                pattern.clone(),
+                serde_json::Value::String("keep".to_string()),
+            );
+        }
+        for raw in &args.pin {
+            let Some((pattern, method_name)) = raw.rsplit_once('=') else {
+                return Err(QuantizeError::invalid(format!(
+                    "quantize: --pin {raw:?} must have the form PATTERN=METHOD"
+                )));
+            };
+            let pattern = pattern.trim();
+            let method_name = method_name.trim();
+            parse_quant_method(method_name).map_err(|err| err.prefixed("quantize: "))?;
+            if pattern.is_empty() || method_name.is_empty() {
+                return Err(QuantizeError::invalid(format!(
+                    "quantize: --pin {raw:?} must have non-empty PATTERN and METHOD"
+                )));
+            }
+            tensors.insert(
+                pattern.to_string(),
+                serde_json::Value::String(method_name.to_string()),
+            );
+        }
+        let document = serde_json::json!({
+            "default": args.method,
+            "budget_bytes": 0,
+            "tensors": serde_json::Value::Object(tensors),
+        });
+        let body = serde_json::to_string_pretty(&document)
+            .map_err(|err| QuantizeError::invalid(format!("quantize: assignments json: {err}")))?;
+        std::fs::write(&assign_path, body)?;
+        args.assignments = Some(assign_path);
+    }
+
     let assignments = if only_mode {
         Some(assignments_for_only(&args.only, &method)?)
     } else {
@@ -347,6 +673,12 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
         None => None,
     };
 
+    let verify_after = !args.no_verify;
+    let compare_after = args.compare;
+    let compare_tokens = args.calib_tokens.max(2);
+    let compare_text_path = args.calib_text.clone();
+    let compare_corpus = args.corpus.clone();
+
     let opts = QuantizeOptions {
         input,
         output: out_path,
@@ -366,7 +698,37 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
         tokenizer_dir: args.tokenizer_dir,
         split_size: args.split_size,
     };
-    run_quantize(&opts)
+    run_quantize(&opts)?;
+    if verify_after {
+        let file = File::open(&opts.output)?;
+        mcf::verify_container(&file, mcf::VerifyMode::Full)
+            .map_err(|err| QuantizeError::invalid(format!("quantize: verify failed: {err}")))?;
+    }
+    if compare_after {
+        let text = match &compare_text_path {
+            Some(path) => std::fs::read_to_string(path)
+                .map_err(|err| QuantizeError::invalid(format!("quantize: --calib-text: {err}")))?,
+            None => {
+                let raw = compare_corpus.as_deref().unwrap_or("mixed");
+                let preset = crate::corpus::CorpusPreset::parse(raw)
+                    .map_err(|err| QuantizeError::invalid(format!("quantize: {err}")))?;
+                crate::corpus::render_corpus_for_path(
+                    &opts.input,
+                    &mantle_tokenizer::from_mcf::TokenizerPaths::default(),
+                    preset,
+                )
+                .map_err(|err| QuantizeError::invalid(format!("quantize: compare corpus: {err}")))?
+            }
+        };
+        let stats = crate::compare::evaluate_text(&opts.input, &opts.output, &text, compare_tokens)
+            .map_err(|err| QuantizeError::invalid(format!("quantize: compare failed: {err}")))?;
+        println!(
+            "compare mean_kl {:.6} top1_agree {:.4} ppl {:.4}",
+            stats.mean_kl, stats.top1_agree, stats.model_ppl
+        );
+    }
+    drop(scratch_dir);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -978,6 +1340,165 @@ fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Encodes one rank-3 `[experts, rows_per_expert, cols]` stacked tensor.
+///
+/// Per-expert importance and calibration factors are sliced from the supplied
+/// files by expert index; a shared 2-D calibration factor applies to every
+/// expert.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn quantize_stacked_tensor<'a>(
+    name: &str,
+    source: &[f32],
+    experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    method: &QuantMethod,
+    min_override: Option<f32>,
+    max_override: Option<f32>,
+    importance: Option<&'a crate::importance::ImportanceTensor>,
+    calibration: Option<&'a crate::importance::Calibration>,
+) -> Result<(Vec<u8>, f32, f32), QuantizeError> {
+    if experts == 0 || rows_per_expert == 0 || cols == 0 {
+        return Err(QuantizeError::invalid("invalid tensor shape"));
+    }
+    let expected = experts
+        .checked_mul(rows_per_expert)
+        .and_then(|n| n.checked_mul(cols))
+        .ok_or_else(|| QuantizeError::invalid("tensor too large"))?;
+    if source.len() != expected {
+        return Err(QuantizeError::invalid("tensor size mismatch"));
+    }
+    if method.keep || !mcf::is_stacked_quant_dtype(method.dtype) {
+        return Err(QuantizeError::tensor(
+            name,
+            format!(
+                "method {} ({}) cannot quantize a rank-3 stacked tensor (use nq4-*, tq-*, tc*-*, or keep)",
+                method.name, method.dtype
+            ),
+        ));
+    }
+    if let Some(imp) = importance {
+        if imp.slices != experts {
+            return Err(QuantizeError::tensor(
+                name,
+                format!("importance has {} slices, the tensor {experts}", imp.slices),
+            ));
+        }
+        if imp.cols != cols {
+            return Err(QuantizeError::tensor(
+                name,
+                format!("importance has {} columns, the tensor {cols}", imp.cols),
+            ));
+        }
+    }
+    let (minimum, maximum) = min_max_finite(source)?;
+    let (mut min_clip, mut max_clip) = (minimum, maximum);
+    if let (Some(minimum), Some(maximum)) = (min_override, max_override) {
+        min_clip = minimum;
+        max_clip = maximum;
+    }
+    if min_clip > max_clip {
+        return Err(QuantizeError::invalid("min-clip greater than max-clip"));
+    }
+    let clipped;
+    let source = if min_override.is_none() || max_override.is_none() {
+        let largest = minimum.abs().max(maximum.abs());
+        min_clip = -largest;
+        max_clip = largest;
+        source
+    } else if minimum < min_clip || maximum > max_clip {
+        clipped = source
+            .iter()
+            .map(|&value| clamp_value(value, min_clip, max_clip))
+            .collect::<Vec<_>>();
+        clipped.as_slice()
+    } else {
+        source
+    };
+    let calibrated = |expert: usize| -> mcf::Result<mcf::SliceCalibration<'a>> {
+        let factor = match calibration {
+            Some(cal) if matches!(method.family, 'n' | 't') => cal
+                .factor_slice(name, expert, cols)
+                .map_err(|err| mcf::McfError::Import(err.to_string()))?,
+            Some(cal) if method.family == 'c' => cal
+                .factor_fwht64_slice(name, expert, cols)
+                .map_err(|err| mcf::McfError::Import(err.to_string()))?,
+            _ => None,
+        };
+        let importance = match importance {
+            Some(imp) => Some(
+                imp.slice(expert)
+                    .ok_or(mcf::McfError::InvalidInput("importance slice out of range"))?,
+            ),
+            None => None,
+        };
+        let own_importance = match (importance, &factor) {
+            (None, Some(factor)) => crate::importance::normalised(factor.diag()),
+            _ => None,
+        };
+        Ok(mcf::SliceCalibration {
+            importance,
+            own_importance,
+            factor,
+        })
+    };
+    let group = method.block_size;
+    let encoded = match method.family {
+        'n' => {
+            mcf::encode_nq_tensor_stacked(source, experts, rows_per_expert, cols, group, calibrated)
+        }
+        't' => {
+            mcf::encode_tq_tensor_stacked(source, experts, rows_per_expert, cols, group, calibrated)
+        }
+        'c' => mcf::encode_tc_tensor_stacked(
+            source,
+            experts,
+            rows_per_expert,
+            cols,
+            method.bits,
+            group,
+            calibrated,
+        ),
+        _ => {
+            return Err(QuantizeError::tensor(
+                name,
+                format!(
+                    "method {} ({}) cannot quantize a rank-3 stacked tensor (use nq4-*, tq-*, tc*-*, or keep)",
+                    method.name, method.dtype
+                ),
+            ));
+        }
+    };
+    let (dtype, payload) = encoded.map_err(|err| match err {
+        mcf::McfError::Import(message) => QuantizeError::tensor(name, message),
+        other => QuantizeError::tensor_mcf(name, other),
+    })?;
+    if dtype != method.dtype {
+        return Err(QuantizeError::invalid(format!(
+            "{} dtype mismatch: encoded {}",
+            method.name, dtype.0
+        )));
+    }
+    Ok((payload, min_clip, max_clip))
+}
+
+fn validate_tensor_method(
+    name: &str,
+    info: &TensorInfo,
+    method: &QuantMethod,
+) -> Result<(), QuantizeError> {
+    if info.shape.len() == 3 && !method.keep && !mcf::is_stacked_quant_dtype(method.dtype) {
+        return Err(QuantizeError::tensor(
+            name,
+            format!(
+                "method {} ({}) cannot quantize a rank-3 stacked tensor (use nq4-*, tq-*, tc*-*, or keep)",
+                method.name, method.dtype
+            ),
+        ));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Tensor reading
 // ---------------------------------------------------------------------------
@@ -1305,7 +1826,7 @@ struct QuantizeOptions {
     min_clip: Option<f32>,
     max_clip: Option<f32>,
     codebooks: Option<HashMap<String, Vec<Vec<f32>>>>,
-    importance: Option<HashMap<String, Vec<f32>>>,
+    importance: Option<HashMap<String, crate::importance::ImportanceTensor>>,
     calibration: Option<crate::importance::Calibration>,
     progress: usize,
     include_integrity: bool,
@@ -1459,6 +1980,9 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
         if let Some(upgraded) = recipe_plan.get(name) {
             method = upgraded.clone();
         }
+        if is_quantizable_shape(&info.shape) && is_quantizable_dtype(info.dtype) {
+            validate_tensor_method(name, &info, &method)?;
+        }
         // `keep` copies the payload unchanged, for leave-one-out tests.
         let should_quantize = is_quantizable_shape(&info.shape)
             && is_quantizable_dtype(info.dtype)
@@ -1491,67 +2015,83 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
 
         let (data_size, out_dtype, min_clip, max_clip, offset) = if should_quantize {
             let values = read_tensor_f32(src_shard, &info, name, src_data_section)?;
-            let (rows, cols) = if info.shape.len() == 3 {
-                let rows = info.shape[0]
-                    .checked_mul(info.shape[1])
-                    .ok_or_else(|| QuantizeError::tensor(name, "tensor row count overflow"))?;
-                (rows, info.shape[2])
-            } else {
-                (info.shape[0], info.shape[1])
-            };
-            let codebooks = opts
-                .codebooks
-                .as_ref()
-                .and_then(|books| books.get(name))
-                .map(Vec::as_slice);
-            let importance = opts
+            let importance_entry = opts
                 .importance
                 .as_ref()
-                .and_then(|vectors| vectors.get(name))
-                .map(Vec::as_slice);
-            if let Some(vector) = importance
-                && vector.len() != cols
-            {
-                return Err(QuantizeError::tensor(
+                .and_then(|vectors| vectors.get(name));
+            let (payload, min_clip, max_clip) = if info.shape.len() == 3 {
+                quantize_stacked_tensor(
                     name,
-                    format!("importance has {} columns, the tensor {cols}", vector.len()),
-                ));
-            }
-            let factor = match &opts.calibration {
-                Some(calibration)
-                    if info.shape.len() == 2 && matches!(method.family, 'n' | 't') =>
+                    &values,
+                    info.shape[0],
+                    info.shape[1],
+                    info.shape[2],
+                    &method,
+                    opts.min_clip,
+                    opts.max_clip,
+                    importance_entry,
+                    opts.calibration.as_ref(),
+                )
+                .map_err(|err| match err {
+                    QuantizeError::Invalid(message) => QuantizeError::tensor(name, message),
+                    other => other,
+                })?
+            } else {
+                let (rows, cols) = (info.shape[0], info.shape[1]);
+                let codebooks = opts
+                    .codebooks
+                    .as_ref()
+                    .and_then(|books| books.get(name))
+                    .map(Vec::as_slice);
+                let importance = importance_entry.and_then(|imp| imp.slice(0));
+                if let Some(vector) = importance_entry
+                    && vector.slices != 1
                 {
-                    calibration
-                        .factor(name, cols)
-                        .map_err(|err| QuantizeError::tensor(name, err.to_string()))?
+                    return Err(QuantizeError::tensor(
+                        name,
+                        format!("importance has {} slices, the tensor is 2-D", vector.slices),
+                    ));
                 }
-                Some(calibration) if info.shape.len() == 2 && method.family == 'c' => calibration
-                    .factor_fwht64(name, cols)
-                    .map_err(|err| QuantizeError::tensor(name, err.to_string()))?,
-                _ => None,
+                if let Some(vector) = importance
+                    && vector.len() != cols
+                {
+                    return Err(QuantizeError::tensor(
+                        name,
+                        format!("importance has {} columns, the tensor {cols}", vector.len()),
+                    ));
+                }
+                let factor = match &opts.calibration {
+                    Some(calibration) if matches!(method.family, 'n' | 't') => calibration
+                        .factor_slice(name, 0, cols)
+                        .map_err(|err| QuantizeError::tensor(name, err.to_string()))?,
+                    Some(calibration) if method.family == 'c' => calibration
+                        .factor_fwht64_slice(name, 0, cols)
+                        .map_err(|err| QuantizeError::tensor(name, err.to_string()))?,
+                    _ => None,
+                };
+                // Without an importance file, the diagonal the factor was
+                // built from is the same statistic.
+                let derived = match (importance, &factor) {
+                    (None, Some(factor)) => crate::importance::normalised(factor.diag()),
+                    _ => None,
+                };
+                quantize_tensor(
+                    name,
+                    values,
+                    rows,
+                    cols,
+                    &method,
+                    opts.min_clip,
+                    opts.max_clip,
+                    codebooks,
+                    importance.or(derived.as_deref()),
+                    factor.as_deref(),
+                )
+                .map_err(|err| match err {
+                    QuantizeError::Invalid(message) => QuantizeError::tensor(name, message),
+                    other => other,
+                })?
             };
-            // Without an importance file, the diagonal the factor was
-            // built from is the same statistic.
-            let derived = match (importance, &factor) {
-                (None, Some(factor)) => crate::importance::normalised(factor.diag()),
-                _ => None,
-            };
-            let (payload, min_clip, max_clip) = quantize_tensor(
-                name,
-                values,
-                rows,
-                cols,
-                &method,
-                opts.min_clip,
-                opts.max_clip,
-                codebooks,
-                importance.or(derived.as_deref()),
-                factor.as_deref(),
-            )
-            .map_err(|err| match err {
-                QuantizeError::Invalid(message) => QuantizeError::tensor(name, message),
-                other => other,
-            })?;
             let size = payload.len() as u64;
             quantized_bytes = quantized_bytes
                 .checked_add(size)
@@ -2095,7 +2635,7 @@ mod tests {
             input: Some(src.clone()),
             output_pos: None,
             output: Some(dst.clone()),
-            method: "gq3-32".to_string(),
+            method: "nq4-32".to_string(),
             recipe: "uniform".to_string(),
             min_clip: None,
             max_clip: None,
@@ -2110,6 +2650,20 @@ mod tests {
             tokenizer_dir: None,
             only: Vec::new(),
             split_size: None,
+            budget: None,
+            methods: None,
+            calibrate: false,
+            corpus: None,
+            calib_text: None,
+            calib_tokens: 1024,
+            calib_chunk: 256,
+            save_calibration: None,
+            keep: Vec::new(),
+            pin: Vec::new(),
+            floor: Vec::new(),
+            no_arch_defaults: false,
+            compare: false,
+            no_verify: false,
         })
         .expect("quantize rank3 native experts");
 
@@ -2120,7 +2674,7 @@ mod tests {
         let out_idx = mcf::TensorIndex::parse(out_file.section_data(idx_sec).expect("idx data"))
             .expect("parse idx");
         assert_eq!(out_idx.count(), 2);
-        let want_dtype = mcf::gq_dtype(3, 32).expect("gq3-32 dtype");
+        let want_dtype = mcf::nq_dtype(32).expect("nq4-32 dtype");
         for i in 0..2 {
             let entry = out_idx.entry(i).expect("entry");
             assert_eq!(entry.dtype, want_dtype);
@@ -2216,6 +2770,20 @@ mod tests {
             tokenizer_dir: None,
             only: Vec::new(),
             split_size: None,
+            budget: None,
+            methods: None,
+            calibrate: false,
+            corpus: None,
+            calib_text: None,
+            calib_tokens: 1024,
+            calib_chunk: 256,
+            save_calibration: None,
+            keep: Vec::new(),
+            pin: Vec::new(),
+            floor: Vec::new(),
+            no_arch_defaults: false,
+            compare: false,
+            no_verify: false,
         })
         .expect("quantize preserves conv kernel");
 
@@ -2405,6 +2973,20 @@ mod tests {
                 tokenizer_dir: None,
                 only: Vec::new(),
                 split_size: None,
+                budget: None,
+                methods: None,
+                calibrate: false,
+                corpus: None,
+                calib_text: None,
+                calib_tokens: 1024,
+                calib_chunk: 256,
+                save_calibration: None,
+                keep: Vec::new(),
+                pin: Vec::new(),
+                floor: Vec::new(),
+                no_arch_defaults: false,
+                compare: false,
+                no_verify: false,
             })
             .map(|()| {
                 let file = mcf::File::map(&dst).expect("open dst");
@@ -2523,6 +3105,20 @@ mod tests {
                 tokenizer_dir: None,
                 only: Vec::new(),
                 split_size: None,
+                budget: None,
+                methods: None,
+                calibrate: false,
+                corpus: None,
+                calib_text: None,
+                calib_tokens: 1024,
+                calib_chunk: 256,
+                save_calibration: None,
+                keep: Vec::new(),
+                pin: Vec::new(),
+                floor: Vec::new(),
+                no_arch_defaults: false,
+                compare: false,
+                no_verify: false,
             })
             .unwrap_or_else(|err| panic!("quantize {method}: {err}"));
             let out = mcf::File::map(&dst).expect("open dst");
@@ -2568,6 +3164,20 @@ mod tests {
             tokenizer_dir: None,
             only: Vec::new(),
             split_size: None,
+            budget: None,
+            methods: None,
+            calibrate: false,
+            corpus: None,
+            calib_text: None,
+            calib_tokens: 1024,
+            calib_chunk: 256,
+            save_calibration: None,
+            keep: Vec::new(),
+            pin: Vec::new(),
+            floor: Vec::new(),
+            no_arch_defaults: false,
+            compare: false,
+            no_verify: false,
         })
     }
 
@@ -2668,6 +3278,20 @@ mod tests {
             tokenizer_dir: Some(tok_dir),
             only: Vec::new(),
             split_size: None,
+            budget: None,
+            methods: None,
+            calibrate: false,
+            corpus: None,
+            calib_text: None,
+            calib_tokens: 1024,
+            calib_chunk: 256,
+            save_calibration: None,
+            keep: Vec::new(),
+            pin: Vec::new(),
+            floor: Vec::new(),
+            no_arch_defaults: false,
+            compare: false,
+            no_verify: false,
         })
         .expect("quantize with tokenizer dir");
 
@@ -2784,6 +3408,20 @@ mod tests {
             tokenizer_dir: None,
             only: vec!["*.mlp.*".to_string()],
             split_size: None,
+            budget: None,
+            methods: None,
+            calibrate: false,
+            corpus: None,
+            calib_text: None,
+            calib_tokens: 1024,
+            calib_chunk: 256,
+            save_calibration: None,
+            keep: Vec::new(),
+            pin: Vec::new(),
+            floor: Vec::new(),
+            no_arch_defaults: false,
+            compare: false,
+            no_verify: false,
         })
         .expect("pass 1");
 
@@ -2829,6 +3467,20 @@ mod tests {
             tokenizer_dir: None,
             only: vec!["*ngram_embedding.shard_*".to_string()],
             split_size: None,
+            budget: None,
+            methods: None,
+            calibrate: false,
+            corpus: None,
+            calib_text: None,
+            calib_tokens: 1024,
+            calib_chunk: 256,
+            save_calibration: None,
+            keep: Vec::new(),
+            pin: Vec::new(),
+            floor: Vec::new(),
+            no_arch_defaults: false,
+            compare: false,
+            no_verify: false,
         })
         .expect("pass 2");
 
@@ -2892,6 +3544,20 @@ mod tests {
             tokenizer_dir: None,
             only: vec!["*nonexistent*".to_string()],
             split_size: None,
+            budget: None,
+            methods: None,
+            calibrate: false,
+            corpus: None,
+            calib_text: None,
+            calib_tokens: 1024,
+            calib_chunk: 256,
+            save_calibration: None,
+            keep: Vec::new(),
+            pin: Vec::new(),
+            floor: Vec::new(),
+            no_arch_defaults: false,
+            compare: false,
+            no_verify: false,
         })
         .expect_err("unmatched pattern must fail");
         assert!(err.to_string().contains("matched no tensors"), "{err}");
@@ -2918,6 +3584,20 @@ mod tests {
             tokenizer_dir: None,
             only: vec!["*".to_string()],
             split_size: None,
+            budget: None,
+            methods: None,
+            calibrate: false,
+            corpus: None,
+            calib_text: None,
+            calib_tokens: 1024,
+            calib_chunk: 256,
+            save_calibration: None,
+            keep: Vec::new(),
+            pin: Vec::new(),
+            floor: Vec::new(),
+            no_arch_defaults: false,
+            compare: false,
+            no_verify: false,
         })
         .expect_err("--only with --recipe mixed must fail");
         assert!(
@@ -3293,6 +3973,20 @@ mod tests {
                 tokenizer_dir: None,
                 only: Vec::new(),
                 split_size: None,
+                budget: None,
+                methods: None,
+                calibrate: false,
+                corpus: None,
+                calib_text: None,
+                calib_tokens: 1024,
+                calib_chunk: 256,
+                save_calibration: None,
+                keep: Vec::new(),
+                pin: Vec::new(),
+                floor: Vec::new(),
+                no_arch_defaults: false,
+                compare: false,
+                no_verify: false,
             })
             .unwrap_or_else(|err| panic!("quantize {method}/{recipe}: {err}"));
 
@@ -3372,6 +4066,20 @@ mod tests {
             tokenizer_dir: None,
             only: Vec::new(),
             split_size: None,
+            budget: None,
+            methods: None,
+            calibrate: false,
+            corpus: None,
+            calib_text: None,
+            calib_tokens: 1024,
+            calib_chunk: 256,
+            save_calibration: None,
+            keep: Vec::new(),
+            pin: Vec::new(),
+            floor: Vec::new(),
+            no_arch_defaults: false,
+            compare: false,
+            no_verify: false,
         })
         .expect("quantize tiny sigma");
         let out = File::map(&tiny_dst).expect("map tiny dst");

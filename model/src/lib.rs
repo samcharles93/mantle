@@ -13,6 +13,7 @@ pub mod inventory;
 pub mod modelspec;
 pub mod processor;
 pub mod qwen4;
+pub mod roles;
 pub mod rope;
 
 pub use arch::{
@@ -31,6 +32,10 @@ pub use modelspec::{
 pub use processor::{
     ImageProcessorConfig, ProcessorConfig, ProcessorFeatureExtractor, ProcessorSize,
     VideoProcessorConfig, load_processor_config_bytes,
+};
+pub use roles::{
+    RoleAction, TensorClassification, TensorRole, classify_tensor_role, classify_tensor_role_shape,
+    parse_role,
 };
 pub use rope::{
     Llama4QueryScale, RopeScaling, RopeTables, apply_rope_scaling, layer_rope_for_config,

@@ -29,6 +29,7 @@ use mantle_model::{
     layer_rope_for_config, layer_zero_tail_rope_for_config, load_hf_config_bytes,
     rope_scaling_for_config, rotary_dim_for_config, round_float32_to_bf16,
 };
+use mcf::is_stacked_quant_dtype;
 use mcf::{DType, SectionType};
 
 use crate::audio;
@@ -3344,6 +3345,8 @@ fn load_zaya_moe_layer(
             router_hidden,
         },
         experts: StackedExperts {
+            gate_up_name,
+            down_name,
             gate_up,
             down,
             experts: num_experts,
@@ -4522,6 +4525,8 @@ pub(crate) fn load_moe_layer(
             let down =
                 load_stacked_mat(model, &down_name, [num_experts, hidden, moe_intermediate])?;
             MoEExperts::Stacked(Box::new(StackedExperts {
+                gate_up_name,
+                down_name,
                 gate_up,
                 down,
                 experts: num_experts,
@@ -4572,12 +4577,6 @@ pub(crate) fn load_moe_layer(
         route_scale,
         norm_eps: spec.moe_router_norm_eps,
     })
-}
-
-/// Quantised dtypes accepted for rank-3 stacked expert weights and decoded
-/// per expert in the matvec.
-fn is_stacked_quant_dtype(dtype: DType) -> bool {
-    dtype.is_nq() || dtype.is_tq() || dtype.is_tc()
 }
 
 /// A stacked expert payload (`[experts, rows, cols]`), either a flattened

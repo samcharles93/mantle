@@ -354,6 +354,8 @@ impl StackedRows {
 /// intermediate]`.
 #[derive(Clone)]
 pub struct StackedExperts {
+    pub gate_up_name: String,
+    pub down_name: String,
     pub gate_up: StackedMat,
     pub down: StackedMat,
     pub experts: usize,
@@ -1508,6 +1510,16 @@ pub struct WeightSlot<'a> {
     pub allow_repack: bool,
 }
 
+/// One rank-3 stacked expert tensor slot, for swapping quantised weights in
+/// place during probing.
+pub struct StackedWeightSlot<'a> {
+    pub name: &'a str,
+    pub weight: &'a mut StackedMat,
+    pub experts: usize,
+    pub rows_per_expert: usize,
+    pub cols: usize,
+}
+
 impl Instance {
     /// Every text-decoder weight the forward reads, with whether the loader
     /// allowed the packed 4-bit repack for it.
@@ -1635,6 +1647,49 @@ impl Instance {
             .into_iter()
             .filter(|slot| slot.weight.name() == name)
             .collect()
+    }
+
+    /// Every stacked expert tensor slot holding `name`.
+    pub fn stacked_slots_named(&mut self, name: &str) -> Vec<StackedWeightSlot<'_>> {
+        let hidden = self.config.embedding_length;
+        let mut out = Vec::new();
+        for layer in &mut self.layers {
+            if let Some(moe) = layer.moe.as_mut()
+                && let MoEExperts::Stacked(stacked) = &mut moe.experts
+            {
+                Self::push_stacked_slots(stacked, name, hidden, &mut out);
+            }
+            if let Some(zmoe) = layer.zaya_moe.as_mut() {
+                Self::push_stacked_slots(&mut zmoe.experts, name, hidden, &mut out);
+            }
+        }
+        out
+    }
+
+    fn push_stacked_slots<'a>(
+        stacked: &'a mut StackedExperts,
+        name: &str,
+        hidden: usize,
+        out: &mut Vec<StackedWeightSlot<'a>>,
+    ) {
+        if stacked.gate_up_name == name {
+            out.push(StackedWeightSlot {
+                name: &stacked.gate_up_name,
+                weight: &mut stacked.gate_up,
+                experts: stacked.experts,
+                rows_per_expert: 2 * stacked.intermediate,
+                cols: hidden,
+            });
+        }
+        if stacked.down_name == name {
+            out.push(StackedWeightSlot {
+                name: &stacked.down_name,
+                weight: &mut stacked.down,
+                experts: stacked.experts,
+                rows_per_expert: hidden,
+                cols: stacked.intermediate,
+            });
+        }
     }
 
     /// Checks a request that needs `tower`, naming the model and the tower when

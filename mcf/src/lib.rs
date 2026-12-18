@@ -115,14 +115,16 @@ pub use native_experts::{
 };
 pub use nq::{
     NQ4_LEVELS, decode_nq_block, decode_nq_row, encode_nq_tensor, encode_nq_tensor_calibrated,
-    encode_nq_tensor_weighted, is_nq_dtype, nq_dtype, nq_group, nq_name, nq_payload_layout_for,
+    encode_nq_tensor_stacked, encode_nq_tensor_weighted, is_nq_dtype, nq_dtype, nq_group, nq_name,
+    nq_payload_layout_for,
 };
 pub use quant_encode::{
     encode_k_tensor, encode_q_tensor, k_dtype_for_bits, pack_q8_packed, q_dtype_for_bits,
     quant_code_range,
 };
 pub use quant_payload::{
-    QUANT_BLOCK_SIZE, QUANT_SUPER_BLOCKS, QUANT_SUPER_SIZE, align64, quant_payload_size,
+    QUANT_BLOCK_SIZE, QUANT_SUPER_BLOCKS, QUANT_SUPER_SIZE, SliceCalibration, align64,
+    is_stacked_quant_dtype, quant_payload_size,
 };
 pub use quantinfo::{
     QUANT_INFO_HEADER_SIZE, QUANT_INFO_VERSION, QUANT_RECORD_SIZE, QuantDomain, QuantInfo,
@@ -148,9 +150,9 @@ pub use split::{
 pub use tc::{
     TC_BLOCK_SIZE, TC_LUT_I8, TC_LUT_SIZE, TC_RHT_SIGNS, TCPayloadLayout, apply_rht64_signs,
     decode_tc_block_codes, decode_tc_row, encode_tc_tensor, encode_tc_tensor_calibrated,
-    encode_tc_tensor_weighted, fwht64_in_place, is_tc_dtype, rht64_forward_in_place,
-    rht64_forward_slice_in_place, rht64_inverse_in_place, tc_block_bytes, tc_dtype, tc_name,
-    tc_params, tc_payload_layout_for, transform_hessian_fwht64,
+    encode_tc_tensor_stacked, encode_tc_tensor_weighted, fwht64_in_place, is_tc_dtype,
+    rht64_forward_in_place, rht64_forward_slice_in_place, rht64_inverse_in_place, tc_block_bytes,
+    tc_dtype, tc_name, tc_params, tc_payload_layout_for, transform_hessian_fwht64,
 };
 pub use tensor_index::{
     MAX_TENSOR_RANK, TENSOR_INDEX_ENTRY_SIZE, TENSOR_INDEX_FLAG_NAMES_UTF8,
@@ -160,8 +162,8 @@ pub use tensor_index::{
 };
 pub use tq::{
     TQ_SUPER_BYTES, TQ_SUPER_SIZE, TQPayloadLayout, decode_tq_row, decode_tq_row_codes,
-    decode_tq_super, encode_tq_tensor, encode_tq_tensor_calibrated, encode_tq_tensor_weighted,
-    is_tq_dtype, tq_dtype, tq_group, tq_name, tq_payload_layout_for,
+    decode_tq_super, encode_tq_tensor, encode_tq_tensor_calibrated, encode_tq_tensor_stacked,
+    encode_tq_tensor_weighted, is_tq_dtype, tq_dtype, tq_group, tq_name, tq_payload_layout_for,
 };
 pub use uq::{
     UQPayloadLayout, decode_uq_row, encode_uq_payload, encode_uq_tensor, is_uq_dtype, uq_bits,

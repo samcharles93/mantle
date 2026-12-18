@@ -31,16 +31,19 @@ use clap::Args;
 use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::LoadOptions;
 use mantle_engine::runner::Runner;
-use mantle_engine::taps;
+use mantle_engine::taps::{self, StackedMomentMode, StackedTapSpec};
 use mantle_kernels::gemm::quant::{QuantMat, dequantize_row};
+use mantle_tokenizer::Tokenizer;
 use mantle_tokenizer::from_mcf::TokenizerPaths;
-use mcf::{ContainerSet, SectionType, TensorIndex};
+use mcf::{ContainerSet, File, SectionType, TensorIndex};
 use rayon::prelude::*;
 
-use crate::importance::{column_mean_squares, normalised};
+use crate::corpus::{CorpusPreset, render_corpus_for_container};
+use crate::importance::{Calibration, ImportanceTensor, column_mean_squares, normalised};
 use crate::quantize::{
-    QuantMethod, TensorInfo, is_quantizable_dtype, parse_quant_method, quantize_tensor,
-    read_tensor_f32, sorted_tensors, tensor_info_at,
+    QuantMethod, TensorInfo, is_protected_tensor, is_quantizable_dtype, is_quantizable_shape,
+    parse_quant_method, quantize_stacked_tensor, quantize_tensor, read_tensor_f32, sorted_tensors,
+    tensor_info_at,
 };
 use crate::text::encode;
 use crate::{BackendRequest, Engine, prepare_model};
@@ -102,13 +105,37 @@ pub struct ProbeArgs {
     pub rows: usize,
 
     /// Candidate methods, comma-separated (`k4,gq4-128,q8`)
+    ///
+    /// Defaults to k2,k3,k4,k6,q8 on dense containers and
+    /// nq4-32,nq4-64,k2,k3,k4,k6,q8 when rank-3 stacked experts are present.
+    #[arg(long = "methods", value_name = "LIST", help_heading = "Scoring")]
+    pub methods: Option<String>,
+
+    /// Built-in calibration corpus preset (mixed, code, agent, prose)
+    #[arg(long = "corpus", value_name = "PRESET", help_heading = "Sampling")]
+    pub corpus: Option<String>,
+
+    /// Activation rows kept per stacked expert for scoring
+    #[arg(long = "expert-rows", value_name = "N", help_heading = "Sampling")]
+    pub expert_rows: Option<usize>,
+
+    /// Per-expert stacked down_proj Hessian capture mode
     #[arg(
-        long = "methods",
-        value_name = "LIST",
-        default_value = "k2,k3,k4,k6,q8",
-        help_heading = "Scoring"
+        long = "expert-calibration",
+        value_name = "MODE",
+        default_value = "auto",
+        value_parser = ["auto", "per-expert", "none"],
+        help_heading = "Calibration"
     )]
-    pub methods: String,
+    pub expert_calibration: String,
+
+    /// Maximum capture RAM for per-expert stacked Hessians (e.g. 8GiB)
+    #[arg(
+        long = "expert-hessian-max-bytes",
+        value_name = "SIZE",
+        help_heading = "Calibration"
+    )]
+    pub expert_hessian_max_bytes: Option<String>,
 
     /// Error metric: per-matrix `output` MSE or end-to-end `kl`
     ///
@@ -179,35 +206,92 @@ struct Candidate {
 /// One tensor's row of the cost table.
 struct Row {
     name: String,
+    shape: Option<Vec<usize>>,
     rows: usize,
     cols: usize,
     candidates: Vec<(String, Candidate)>,
 }
 
 pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let mut free = crate::Positionals::new(
-        "probe",
-        [
-            args.model_pos.take(),
-            args.text_file_pos.take(),
-            args.out_pos.take(),
-        ]
-        .into_iter()
-        .flatten(),
-    );
-    let model_path = free.require(args.model.take(), "MODEL", "--model")?;
-    let text_files = if args.text_file.is_empty() {
-        vec![free.require(None, "TEXT_FILE", "--text-file")?]
+    let model_pos = args.model_pos.take();
+    let mut text_pos = args.text_file_pos.take();
+    let mut out_pos = args.out_pos.take();
+    if args.text_file.is_empty()
+        && args.out.is_none()
+        && out_pos.is_none()
+        && text_pos.as_ref().is_some_and(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        })
+    {
+        out_pos = text_pos.take();
+    }
+    let has_text_slot = text_pos.is_some() || !args.text_file.is_empty();
+    let (model_path, text_file_pos, out) = if has_text_slot {
+        let mut free = crate::Positionals::new(
+            "probe",
+            [model_pos, text_pos, out_pos].into_iter().flatten(),
+        );
+        let model = free.require(args.model.take(), "MODEL", "--model")?;
+        let text = if args.text_file.is_empty() {
+            free.fill(None)
+        } else {
+            None
+        };
+        let out = free.require(args.out.take(), "OUT", "--out")?;
+        free.finish()?;
+        (model, text, out)
     } else {
-        std::mem::take(&mut args.text_file)
+        let mut free = crate::Positionals::new("probe", [model_pos, out_pos].into_iter().flatten());
+        let model = free.require(args.model.take(), "MODEL", "--model")?;
+        let out = free.require(args.out.take(), "OUT", "--out")?;
+        free.finish()?;
+        (model, None, out)
     };
-    let out = free.require(args.out.take(), "OUT", "--out")?;
-    free.finish()?;
+    let mut text_files = std::mem::take(&mut args.text_file);
+    if text_files.is_empty()
+        && let Some(path) = text_file_pos
+    {
+        text_files.push(path);
+    }
+    if !text_files.is_empty() && args.corpus.is_some() {
+        return Err("probe: --corpus and --text-file are mutually exclusive".into());
+    }
+    let corpus_preset: Option<CorpusPreset> = if text_files.is_empty() {
+        let raw = args.corpus.as_deref().unwrap_or("mixed");
+        Some(CorpusPreset::parse(raw).map_err(|err| format!("probe: {err}"))?)
+    } else {
+        None
+    };
     if args.rows == 0 || args.tokens == 0 {
         return Err("probe: --rows and --tokens must be greater than zero".into());
     }
+
+    let set = ContainerSet::open(&model_path)?;
+    let file = set.primary();
+    let index_section = file
+        .section(SectionType::TENSOR_INDEX)
+        .ok_or("probe: missing tensor index section")?;
+    let index_bytes = file.read_section(index_section)?;
+    if index_bytes.is_empty() {
+        return Err("probe: empty tensor index section".into());
+    }
+    let index = TensorIndex::parse(&index_bytes)?;
+    let data_sections = mcf::validate_split_tensor_store(&set, &index)?;
+    let targets = quantizable_targets(&index, args.tensors.as_deref())?;
+
+    let methods_raw = match &args.methods {
+        Some(raw) => raw.clone(),
+        None => {
+            if targets.iter().any(|(_, info)| info.shape.len() == 3) {
+                "nq4-32,nq4-64,k2,k3,k4,k6,q8".to_string()
+            } else {
+                "k2,k3,k4,k6,q8".to_string()
+            }
+        }
+    };
     let mut methods: Vec<QuantMethod> = Vec::new();
-    for raw in args.methods.split(',') {
+    for raw in methods_raw.split(',') {
         let raw = raw.trim();
         if raw.is_empty() {
             continue;
@@ -219,7 +303,14 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
     let method_names: Vec<String> = methods.iter().map(|m| m.name.clone()).collect();
     if args.score == "kl" {
-        return crate::probe_kl::run(&model_path, &text_files, &methods, &args, &out);
+        return crate::probe_kl::run(
+            &model_path,
+            &text_files,
+            corpus_preset,
+            &methods,
+            &args,
+            &out,
+        );
     }
     if args.backend != "cpu" {
         return Err(
@@ -227,7 +318,6 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Use the normal loader, so the captured activations match a real run.
     let load_opts = LoadOptions {
         build_quant_cache: true,
         cache_q8: false,
@@ -251,37 +341,72 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         },
         &load_opts,
     )?;
-    let windows = load_token_windows(&text_files, &prepared.tokenizer, args.tokens)
-        .map_err(|err| -> Box<dyn std::error::Error> { err })?;
+    let windows = load_probe_windows(
+        &file,
+        &prepared.tokenizer,
+        &text_files,
+        corpus_preset,
+        args.tokens,
+    )
+    .map_err(|err| -> Box<dyn std::error::Error> { err })?;
 
-    // Shape and dtype come from the tensor index, so the model is not loaded
-    // twice.
-    let set = ContainerSet::open(&model_path)?;
-    let file = set.primary();
-    let index_section = file
-        .section(SectionType::TENSOR_INDEX)
-        .ok_or("probe: missing tensor index section")?;
-    let index_bytes = file.read_section(index_section)?;
-    if index_bytes.is_empty() {
-        return Err("probe: empty tensor index section".into());
+    let hidden = read_hidden_size(&file);
+    let hessian_cap = match args.expert_hessian_max_bytes.as_deref() {
+        Some(raw) => crate::parse_byte_size(raw).map_err(|err| format!("probe: {err}"))?,
+        None => default_expert_hessian_cap(),
+    };
+    let mut wanted: Vec<String> = Vec::new();
+    let mut stacked_specs: Vec<StackedTapSpec> = Vec::new();
+    for (name, info) in &targets {
+        if let [experts, _rows, cols] = info.shape.as_slice() {
+            let gate_up = stacked_is_gate_up(name, *cols, hidden);
+            let moment_mode = if args.calibration_out.is_some() {
+                if gate_up {
+                    StackedMomentMode::PooledHessian
+                } else {
+                    match args.expert_calibration.as_str() {
+                        "none" => StackedMomentMode::ImportanceOnly,
+                        "per-expert" => StackedMomentMode::PerExpertHessian,
+                        _ => {
+                            let bytes = packed_hessian_bytes(*experts, *cols);
+                            if bytes.is_some_and(|bytes| bytes <= hessian_cap) {
+                                StackedMomentMode::PerExpertHessian
+                            } else {
+                                StackedMomentMode::ImportanceOnly
+                            }
+                        }
+                    }
+                }
+            } else {
+                StackedMomentMode::ImportanceOnly
+            };
+            let rows_per_expert = match args.expert_rows {
+                Some(rows) => rows.max(1),
+                None => args.rows.min((1024usize / (*experts).max(1)).max(4)).max(1),
+            };
+            stacked_specs.push(StackedTapSpec {
+                name: name.clone(),
+                experts: *experts,
+                cols: *cols,
+                rows_per_expert,
+                moment_mode,
+            });
+        } else {
+            wanted.push(name.clone());
+        }
     }
-    let index = TensorIndex::parse(&index_bytes)?;
-    let data_sections = mcf::validate_split_tensor_store(&set, &index)?;
 
-    let targets = quantizable_targets(&index, args.tensors.as_deref())?;
-    let wanted: Vec<String> = targets.iter().map(|(name, _)| name.clone()).collect();
-
-    // One forward, with the matvec activations captured.
     let mut model: Box<dyn mantle_engine::generate::Model> = match prepared.engine {
         Engine::Cpu(instance) => Box::new(Runner::load(*instance)?),
         #[cfg(feature = "cuda")]
         Engine::Cuda(_) => return Err("probe: requires the CPU backend".into()),
     };
-    let session = if args.calibration_out.is_some() {
-        taps::begin_with_moments(&wanted, args.rows)
-    } else {
-        taps::begin(&wanted, args.rows)
-    };
+    let session = taps::begin_with_stacked(
+        &wanted,
+        &stacked_specs,
+        args.rows,
+        args.calibration_out.is_some(),
+    );
     let mut ran = 0usize;
     for window in &windows {
         let prompt = &window[..window.len() - 1];
@@ -298,7 +423,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
     let captured = session.finish();
     drop(model);
-    if captured.is_empty() {
+    if captured.is_empty() && captured.stacked_names().is_empty() {
         return Err(
             "probe: no activations were captured; the model path is not instrumented".into(),
         );
@@ -313,45 +438,38 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
             None => None,
         },
         calibration: match args.calibration.as_deref() {
-            // Factors are built as each scored tensor asks, so a probe of a
-            // few tensors does not pay for the whole file.
             Some(path) => Some(
-                crate::importance::Calibration::open(path, args.damp, args.act_order)
+                Calibration::open(path, args.damp, args.act_order)
                     .map_err(|err| -> Box<dyn std::error::Error> { err })?,
             ),
             None => None,
         },
     };
 
-    // Keep target order through the parallel pass so the table and first
-    // error reported are the same as a serial run's.
     let calibration = statistics
         .calibration
         .as_ref()
         .filter(|_| methods.iter().any(|m| matches!(m.family, 'n' | 't' | 'c')));
     let scored = crate::importance::map_by_source(&targets, calibration, |_, name, info| {
-        score(
-            name,
-            info,
-            &captured,
-            &methods,
-            &statistics,
-            &Store {
-                set: &set,
-                data_sections: &data_sections,
-            },
-        )
+        let store = Store {
+            set: &set,
+            data_sections: &data_sections,
+        };
+        if info.shape.len() == 3 {
+            score_stacked(name, info, &captured, &methods, &statistics, &store)
+        } else {
+            score(name, info, &captured, &methods, &statistics, &store)
+        }
     });
     drop(statistics);
 
     let mut rows_out: Vec<Row> = Vec::new();
-    let mut importance_out: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+    let mut importance_out: BTreeMap<String, ImportanceTensor> = BTreeMap::new();
     let mut probed = 0usize;
     let mut skipped: Vec<String> = Vec::new();
     let mut off_route: Vec<String> = Vec::new();
     let mut unseen = 0usize;
     for result in scored {
-        // Widened here because `run` returns the non-`Send` error type.
         let scored = result.map_err(|err| -> Box<dyn std::error::Error> { err })?;
         match scored {
             Scored::Unseen => unseen += 1,
@@ -372,7 +490,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if rows_out.is_empty() {
-        return Err("probe: no captured activations match a 2-D float tensor".into());
+        return Err("probe: no captured activations match a float weight tensor".into());
     }
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -391,7 +509,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     if let Some(path) = &args.importance_out {
-        crate::importance::write(path, &importance_out)
+        crate::importance::write_map(path, &importance_out)
             .map_err(|err| -> Box<dyn std::error::Error> { err })?;
         println!("{}", path.display());
     }
@@ -400,14 +518,26 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
             .keys()
             .filter_map(|name| Some((name.clone(), Arc::clone(captured.moments(name)?))))
             .collect();
-        let missing = importance_out.len() - moments.len();
+        let stacked: BTreeMap<String, &mantle_engine::taps::CapturedStacked> = importance_out
+            .keys()
+            .filter_map(|name| captured.stacked(name).map(|stack| (name.clone(), stack)))
+            .collect();
+        let missing = importance_out
+            .keys()
+            .filter(|name| !moments.contains_key(*name) && !stacked.contains_key(*name))
+            .count();
         if missing > 0 {
             eprintln!(
                 "probe: {missing} tensors have no calibration statistics (their input did not match the tensor they were fused with)"
             );
         }
-        crate::importance::write_calibration(path, &moments)
-            .map_err(|err| -> Box<dyn std::error::Error> { err })?;
+        if stacked.is_empty() {
+            crate::importance::write_calibration(path, &moments)
+                .map_err(|err| -> Box<dyn std::error::Error> { err })?;
+        } else {
+            crate::importance::write_calibration_with_stacked(path, &moments, &stacked)
+                .map_err(|err| -> Box<dyn std::error::Error> { err })?;
+        }
         println!("{}", path.display());
     }
 
@@ -430,8 +560,8 @@ type ProbeError = Box<dyn std::error::Error + Send + Sync>;
 /// Activation statistics from other runs that the candidates are coded with,
 /// as `quantize` would use them.
 struct Statistics {
-    importance: Option<HashMap<String, Vec<f32>>>,
-    calibration: Option<crate::importance::Calibration>,
+    importance: Option<HashMap<String, ImportanceTensor>>,
+    calibration: Option<Calibration>,
 }
 
 /// Where the source tensors are read from.
@@ -450,11 +580,11 @@ enum Scored {
     Probed {
         row: Row,
         off_route: bool,
-        importance: Vec<f32>,
+        importance: ImportanceTensor,
     },
 }
 
-/// Quantises one tensor with each method and measures the output error over
+/// Quantises one 2-D tensor with each method and measures the output error over
 /// its captured rows.
 fn score(
     name: &str,
@@ -487,10 +617,21 @@ fn score(
             "{name}: source has the wrong element count"
         )));
     }
-    let supplied = statistics
+    let supplied = match statistics
         .importance
         .as_ref()
-        .and_then(|vectors| vectors.get(name));
+        .and_then(|vectors| vectors.get(name))
+    {
+        Some(tensor) if tensor.slices != 1 => {
+            return Err(format!(
+                "{name}: importance has {} slices, the tensor is 2-D",
+                tensor.slices
+            )
+            .into());
+        }
+        Some(tensor) => tensor.slice(0),
+        None => None,
+    };
     if let Some(vector) = supplied
         && vector.len() != cols
     {
@@ -500,7 +641,6 @@ fn score(
         )
         .into());
     }
-    // The full-precision output of this tensor over the captured rows.
     let reference = matvec_rows(&source, tensor_rows, cols, &tensor.values, tensor.rows);
     let denominator: f64 = reference
         .iter()
@@ -512,17 +652,16 @@ fn score(
         )));
     }
 
-    // Build only the bases the encoders will use, after ruling out skipped rows.
     let importance = column_mean_squares(&tensor.values, tensor.rows, cols);
     let factor = match &statistics.calibration {
         Some(calibration) if methods.iter().any(|m| matches!(m.family, 'n' | 't')) => {
-            calibration.factor(name, cols)?
+            calibration.factor_slice(name, 0, cols)?
         }
         _ => None,
     };
     let factor_tc = match &statistics.calibration {
         Some(calibration) if methods.iter().any(|m| m.family == 'c') => {
-            calibration.factor_fwht64(name, cols)?
+            calibration.factor_fwht64_slice(name, 0, cols)?
         }
         _ => None,
     };
@@ -531,7 +670,7 @@ fn score(
         (None, Some(factor)) => normalised(factor.diag()),
         (None, None) => normalised(&importance),
     };
-    let weighting = supplied.map(Vec::as_slice).or(derived.as_deref());
+    let weighting = supplied.or(derived.as_deref());
     let mut candidates = Vec::with_capacity(methods.len());
     for method in methods {
         let method_factor = if method.family == 'c' {
@@ -573,13 +712,296 @@ fn score(
     Ok(Scored::Probed {
         row: Row {
             name: name.to_string(),
+            shape: None,
             rows: tensor_rows,
             cols,
             candidates,
         },
         off_route: tensor.off_route,
-        importance,
+        importance: ImportanceTensor::single(importance),
     })
+}
+
+/// Quantises one rank-3 stacked expert tensor with each stacked method and
+/// measures call-weighted per-expert output error.
+fn score_stacked(
+    name: &str,
+    info: &TensorInfo,
+    captured: &taps::Captured,
+    methods: &[QuantMethod],
+    statistics: &Statistics,
+    store: &Store<'_>,
+) -> Result<Scored, ProbeError> {
+    let Store { set, data_sections } = *store;
+    let &[experts, rows_per_expert, cols] = info.shape.as_slice() else {
+        return Ok(Scored::Skipped(format!(
+            "{name}: expected a rank-3 stacked expert shape"
+        )));
+    };
+    let Some(stack) = captured.stacked(name) else {
+        return Ok(Scored::Unseen);
+    };
+    if stack.experts != experts || stack.cols != cols {
+        return Ok(Scored::Skipped(format!(
+            "{name}: captured shape [{}, {}] does not match [{experts}, {rows_per_expert}, {cols}]",
+            stack.experts, stack.cols
+        )));
+    }
+    let allowed: Vec<&QuantMethod> = methods
+        .iter()
+        .filter(|method| method.keep || mcf::is_stacked_quant_dtype(method.dtype))
+        .collect();
+    if allowed.is_empty() {
+        return Ok(Scored::Skipped(format!(
+            "{name}: rank-3 stacked expert requires nq*/tq*/tc*"
+        )));
+    }
+    let shard = set.shard(info.shard_index)?;
+    let data_section = data_sections
+        .get(info.shard_index as usize)
+        .and_then(|s| s.as_ref())
+        .ok_or_else(|| ProbeError::from("probe: missing tensor data section"))?;
+    let source = read_tensor_f32(shard, info, name, data_section)?;
+    let expected = experts
+        .checked_mul(rows_per_expert)
+        .and_then(|n| n.checked_mul(cols))
+        .ok_or_else(|| format!("{name}: stacked tensor too large"))?;
+    if source.len() != expected {
+        return Ok(Scored::Skipped(format!(
+            "{name}: source has the wrong element count"
+        )));
+    }
+    let supplied = statistics
+        .importance
+        .as_ref()
+        .and_then(|vectors| vectors.get(name));
+    if let Some(imp) = supplied
+        && (imp.slices != experts || imp.cols != cols)
+    {
+        return Err(format!(
+            "{name}: importance is [{} slices x {} cols], the tensor [{experts} x {cols}]",
+            imp.slices, imp.cols
+        )
+        .into());
+    }
+    let mut captured_weights: Vec<Vec<f32>> = Vec::with_capacity(experts);
+    let mut stored_rows: Vec<Option<Vec<f32>>> = Vec::with_capacity(experts);
+    let mut expert_weights: Vec<f64> = Vec::with_capacity(experts);
+    let mut reference_outputs: Vec<Option<Vec<f32>>> = Vec::with_capacity(experts);
+    let mut off_route_any = false;
+    let mut any_rows = false;
+    for expert in 0..experts {
+        let (rows, is_off) = if !stack.per_expert_routed_rows[expert].is_empty() {
+            (&stack.per_expert_routed_rows[expert], false)
+        } else {
+            (&stack.per_expert_off_route_rows[expert], true)
+        };
+        let raw_imp = stack.importance(expert);
+        captured_weights.push(normalised(&raw_imp).unwrap_or_else(|| vec![1.0; cols]));
+        if rows.is_empty() || cols == 0 {
+            stored_rows.push(None);
+            expert_weights.push(0.0);
+            reference_outputs.push(None);
+            continue;
+        }
+        any_rows = true;
+        if is_off {
+            off_route_any = true;
+        }
+        let n = rows.len() / cols;
+        let w = if stack.routed_calls[expert] > 0 {
+            stack.routed_calls[expert] as f64
+        } else {
+            1.0
+        };
+        let start = expert * rows_per_expert * cols;
+        let weights = &source[start..start + rows_per_expert * cols];
+        let reference = matvec_rows(weights, rows_per_expert, cols, rows, n);
+        stored_rows.push(Some(rows.clone()));
+        expert_weights.push(w);
+        reference_outputs.push(Some(reference));
+    }
+    if !any_rows {
+        return Ok(Scored::Skipped(format!(
+            "{name}: no captured activation rows"
+        )));
+    }
+    let fallback_imp: Option<ImportanceTensor> =
+        if supplied.is_none() && statistics.calibration.is_none() {
+            let values: Vec<f32> = captured_weights.iter().flatten().copied().collect();
+            Some(ImportanceTensor {
+                slices: experts,
+                cols,
+                values,
+            })
+        } else {
+            None
+        };
+    let importance_arg = supplied.or(fallback_imp.as_ref());
+    let mut candidates = Vec::with_capacity(allowed.len());
+    for method in allowed {
+        let (payload, bytes) = if method.keep {
+            (Vec::new(), info.data_size)
+        } else {
+            let (payload, _, _) = quantize_stacked_tensor(
+                name,
+                &source,
+                experts,
+                rows_per_expert,
+                cols,
+                method,
+                None,
+                None,
+                importance_arg,
+                statistics.calibration.as_ref(),
+            )?;
+            let bytes = payload.len() as u64;
+            (payload, bytes)
+        };
+        let decoded = if method.keep {
+            None
+        } else {
+            Some(decode_payload(
+                &payload,
+                method,
+                experts * rows_per_expert,
+                cols,
+            )?)
+        };
+        let mut weighted_err = 0f64;
+        let mut weighted_ref = 0f64;
+        let mut weight_sum = 0f64;
+        for expert in 0..experts {
+            let (Some(rows), Some(reference)) = (&stored_rows[expert], &reference_outputs[expert])
+            else {
+                continue;
+            };
+            let n = rows.len() / cols;
+            let output = if let Some(decoded) = &decoded {
+                let start = expert * rows_per_expert * cols;
+                let weights = &decoded[start..start + rows_per_expert * cols];
+                matvec_rows(weights, rows_per_expert, cols, rows, n)
+            } else {
+                reference.clone()
+            };
+            let mut error = 0f64;
+            let mut ref_sum = 0f64;
+            for (got, want) in output.iter().zip(reference.iter()) {
+                let delta = f64::from(*got) - f64::from(*want);
+                error += delta * delta;
+                ref_sum += f64::from(*want) * f64::from(*want);
+            }
+            let elements = output.len().max(1) as f64;
+            let w = expert_weights[expert];
+            weighted_err += w * (error / elements);
+            weighted_ref += w * (ref_sum / elements);
+            weight_sum += w;
+        }
+        let denominator = weight_sum.max(1e-12);
+        let abs_mse = weighted_err / denominator;
+        let rel_mse = if weighted_ref > 0.0 {
+            weighted_err / weighted_ref
+        } else {
+            0.0
+        };
+        candidates.push((
+            method.name.clone(),
+            Candidate {
+                bytes,
+                abs_mse,
+                rel_mse,
+            },
+        ));
+    }
+    let mut values = Vec::with_capacity(experts * cols);
+    for expert in 0..experts {
+        let raw = stack.importance(expert);
+        if raw.iter().any(|value| *value > 0.0) {
+            values.extend_from_slice(&raw);
+        } else {
+            values.extend(std::iter::repeat_n(1.0f32, cols));
+        }
+    }
+    Ok(Scored::Probed {
+        row: Row {
+            name: name.to_string(),
+            shape: Some(info.shape.clone()),
+            rows: experts * rows_per_expert,
+            cols,
+            candidates,
+        },
+        off_route: off_route_any,
+        importance: ImportanceTensor {
+            slices: experts,
+            cols,
+            values,
+        },
+    })
+}
+
+fn stacked_is_gate_up(name: &str, cols: usize, hidden: Option<usize>) -> bool {
+    if name.contains("down_proj") || name.contains("w2_weight") {
+        return false;
+    }
+    if name.contains("gate_up") || name.contains("w13_weight") {
+        return true;
+    }
+    hidden.is_some_and(|hidden| cols == hidden)
+}
+
+fn packed_hessian_bytes(experts: usize, cols: usize) -> Option<u64> {
+    let per = cols.checked_mul(cols.checked_add(1)?)? / 2;
+    let per_bytes = per.checked_mul(4)? as u64;
+    (experts as u64).checked_mul(per_bytes)
+}
+
+fn default_expert_hessian_cap() -> u64 {
+    const MAX_CAP: u64 = 16 * 1024 * 1024 * 1024;
+    let available = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let rest = line.strip_prefix("MemAvailable:")?;
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                kb.checked_mul(1024)
+            })
+        });
+    match available {
+        Some(bytes) => (bytes / 2).min(MAX_CAP),
+        None => MAX_CAP,
+    }
+}
+
+fn read_hidden_size(file: &File) -> Option<usize> {
+    let section = file.section(SectionType::HF_CONFIG_JSON)?;
+    let bytes = file.read_section(section).ok()?;
+    let mut cfg = mantle_engine::load_hf_config_bytes(&bytes).ok()?;
+    let _ = mantle_engine::detect_arch(&mut cfg);
+    (cfg.hidden_size > 0).then_some(cfg.hidden_size as usize)
+}
+
+/// Loads calibration windows from text files, or renders the built-in corpus
+/// when no text file was supplied.
+pub(crate) fn load_probe_windows(
+    file: &File,
+    tokenizer: &Tokenizer,
+    text_files: &[PathBuf],
+    corpus: Option<CorpusPreset>,
+    total_tokens: usize,
+) -> Result<Vec<Vec<i32>>, Box<dyn std::error::Error + Send + Sync>> {
+    if !text_files.is_empty() {
+        return load_token_windows(text_files, tokenizer, total_tokens);
+    }
+    let preset = corpus.unwrap_or(CorpusPreset::Mixed);
+    let text = render_corpus_for_container(file, tokenizer, preset)
+        .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { err.to_string().into() })?;
+    let tokens = encode(tokenizer, &text)
+        .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { err.to_string().into() })?;
+    if tokens.len() < 2 {
+        return Err("probe: built-in corpus has fewer than two tokens".into());
+    }
+    let quota = total_tokens.max(1);
+    Ok(vec![tokens[..tokens.len().min(quota + 1)].to_vec()])
 }
 
 /// Tokenises one or more calibration text files with equal per-file token
@@ -615,8 +1037,9 @@ pub(crate) fn load_token_windows(
     Ok(windows)
 }
 
-/// The 2-D float tensors `quantize` can act on, sorted by name, narrowed to
-/// `filter` (comma-separated names, or prefixes ending in `*`) when given.
+/// The 2-D and rank-3 stacked float tensors `quantize` can act on, sorted by
+/// name, narrowed to `filter` (comma-separated names, or prefixes ending in
+/// `*`) when given.
 pub(crate) fn quantizable_targets(
     index: &TensorIndex<'_>,
     filter: Option<&str>,
@@ -638,12 +1061,16 @@ pub(crate) fn quantizable_targets(
     let mut targets: Vec<(String, TensorInfo)> = Vec::new();
     for (name, position) in sorted_tensors(index)? {
         let info = tensor_info_at(index, position)?;
-        if info.shape.len() == 2 && is_quantizable_dtype(info.dtype) && keep(name) {
+        if is_quantizable_shape(&info.shape)
+            && is_quantizable_dtype(info.dtype)
+            && !is_protected_tensor(name)
+            && keep(name)
+        {
             targets.push((name.to_owned(), info));
         }
     }
     if targets.is_empty() {
-        return Err("probe: no 2-D float tensors to probe".into());
+        return Err("probe: no quantizable float tensors to probe".into());
     }
     Ok(targets)
 }
@@ -748,6 +1175,10 @@ fn table_json(
     for (index, row) in rows.iter().enumerate() {
         out.push_str("    {");
         out.push_str(&format!("\"name\": \"{}\", ", json_escape(&row.name)));
+        if let Some(shape) = &row.shape {
+            let dims: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+            out.push_str(&format!("\"shape\": [{}], ", dims.join(", ")));
+        }
         out.push_str(&format!("\"rows\": {}, \"cols\": {}, ", row.rows, row.cols));
         out.push_str("\"candidates\": {");
         let mut by_name: HashMap<&str, &Candidate> = HashMap::new();

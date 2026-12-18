@@ -577,7 +577,9 @@ pub(crate) fn ineligible_reason(
     let cfg = &instance.config;
     let hidden = cfg.embedding_length;
     let n = tokens.len();
-    let has_moe = instance.layers.iter().any(|layer| layer.moe.is_some());
+    let has_moe = instance.layers.iter().any(|layer| {
+        layer.moe.is_some() || layer.zaya_moe.is_some() || layer.parallel_moe.is_some()
+    });
     if crate::taps::is_active() && has_moe {
         return Some("activation capture on MoE runs the exact token-by-token path".into());
     }
@@ -632,7 +634,9 @@ pub(crate) fn ineligible_reason(
         .filter_map(|layer| layer.ffn_up.as_ref().map(Weight::rows))
         .max()
         .unwrap_or(0);
-    let has_moe = instance.layers.iter().any(|layer| layer.moe.is_some());
+    let has_moe = instance.layers.iter().any(|layer| {
+        layer.moe.is_some() || layer.zaya_moe.is_some() || layer.parallel_moe.is_some()
+    });
     if ffn_width == 0 && !has_moe {
         return Some("model has no FFN weights".into());
     }

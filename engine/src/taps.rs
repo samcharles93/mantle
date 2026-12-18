@@ -116,6 +116,188 @@ impl Reservoir {
     }
 }
 
+/// Which moments a stacked expert tap accumulates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StackedMomentMode {
+    None,
+    /// Per-expert [E, cols] sum-of-squares plus one pooled [cols, cols]
+    /// Hessian (for gate_up).
+    PooledHessian,
+    /// Per-expert [E, cols] sum-of-squares plus per-expert packed
+    /// upper-triangular [cols*(cols+1)/2] Hessians (for down_proj when budget
+    /// allows).
+    PerExpertHessian,
+    /// Per-expert [E, cols] sum-of-squares only.
+    ImportanceOnly,
+}
+
+/// Capture request for one rank-3 stacked expert tensor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StackedTapSpec {
+    pub name: String,
+    pub experts: usize,
+    pub cols: usize,
+    pub rows_per_expert: usize,
+    pub moment_mode: StackedMomentMode,
+}
+
+/// Packed upper-triangular sum of x x^T for one expert, stored as f32.
+#[derive(Clone, Debug)]
+pub struct PackedSymMoment {
+    cols: usize,
+    n: u64,
+    data: Vec<f32>,
+}
+
+impl PackedSymMoment {
+    pub fn new(cols: usize) -> Self {
+        Self {
+            cols,
+            n: 0,
+            data: vec![0.0; cols * (cols + 1) / 2],
+        }
+    }
+
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    pub fn rows(&self) -> u64 {
+        self.n
+    }
+
+    pub fn push(&mut self, x: &[f32]) {
+        if x.len() < self.cols {
+            return;
+        }
+        self.n += 1;
+        for i in 0..self.cols {
+            let xi = f64::from(x[i]);
+            let base = i * (i + 1) / 2;
+            for (j, &xj) in x[..=i].iter().enumerate() {
+                self.data[base + j] += (xi * f64::from(xj)) as f32;
+            }
+        }
+    }
+
+    /// The packed upper triangle as a symmetric cols x cols matrix divided by
+    /// the row count.
+    pub fn expand(&self) -> Option<Vec<f32>> {
+        if self.n == 0 || self.cols == 0 {
+            return None;
+        }
+        let cols = self.cols;
+        let inv = 1.0 / self.n as f32;
+        let mut h = vec![0f32; cols * cols];
+        for i in 0..cols {
+            let base = i * (i + 1) / 2;
+            for j in 0..=i {
+                let v = self.data[base + j] * inv;
+                h[i * cols + j] = v;
+                h[j * cols + i] = v;
+            }
+        }
+        Some(h)
+    }
+}
+
+/// Expands a packed symmetric moment to a symmetric cols x cols mean matrix.
+pub fn expand_moment(m: &PackedSymMoment) -> Option<Vec<f32>> {
+    m.expand()
+}
+
+/// The finished capture of one stacked expert tensor.
+#[derive(Clone, Debug)]
+pub struct CapturedStacked {
+    pub experts: usize,
+    pub cols: usize,
+    pub rows_per_expert: usize,
+    pub moment_mode: StackedMomentMode,
+    pub routed_calls: Vec<u64>,
+    pub per_expert_routed_rows: Vec<Vec<f32>>,
+    pub per_expert_off_route_rows: Vec<Vec<f32>>,
+    pub per_expert_col_sum_sq: Vec<f64>,
+    pub per_expert_off_col_sum_sq: Vec<f64>,
+    pub per_expert_routed_row_counts: Vec<u64>,
+    pub per_expert_off_route_row_counts: Vec<u64>,
+    pub pooled_h: Option<Vec<f32>>,
+    pub per_expert_packed_h: Vec<Option<PackedSymMoment>>,
+}
+
+impl CapturedStacked {
+    /// Per-expert column mean square for the chosen tier: routed rows when the
+    /// expert was routed at all, otherwise its off-route rows.
+    pub fn importance(&self, expert: usize) -> Vec<f32> {
+        let cols = self.cols;
+        let routed = self.per_expert_routed_row_counts[expert];
+        let (sums, n) = if routed > 0 {
+            (
+                &self.per_expert_col_sum_sq[expert * cols..(expert + 1) * cols],
+                routed,
+            )
+        } else {
+            (
+                &self.per_expert_off_col_sum_sq[expert * cols..(expert + 1) * cols],
+                self.per_expert_off_route_row_counts[expert],
+            )
+        };
+        let n = n.max(1) as f64;
+        sums.iter().map(|&s| (s / n) as f32).collect()
+    }
+
+    /// The dense per-expert Hessian mean for PerExpertHessian captures.
+    pub fn per_expert_moment(&self, expert: usize) -> Option<Vec<f32>> {
+        self.per_expert_packed_h
+            .get(expert)
+            .and_then(|packed| packed.as_ref())
+            .and_then(PackedSymMoment::expand)
+    }
+}
+
+struct StackedCaptureState {
+    name: String,
+    experts: usize,
+    cols: usize,
+    rows_per_expert: usize,
+    moment_mode: StackedMomentMode,
+    routed_calls: Vec<u64>,
+    routed_row_counts: Vec<u64>,
+    off_row_counts: Vec<u64>,
+    routed_reservoirs: Vec<Reservoir>,
+    off_route_rows: Vec<Vec<f32>>,
+    col_sum_sq: Vec<f64>,
+    off_col_sum_sq: Vec<f64>,
+    pooled: Option<SecondMoment>,
+    packed: Vec<Option<PackedSymMoment>>,
+}
+
+impl StackedCaptureState {
+    fn new(spec: &StackedTapSpec) -> Self {
+        let experts = spec.experts;
+        let cols = spec.cols;
+        let rows_per_expert = spec.rows_per_expert.max(1);
+        Self {
+            name: spec.name.clone(),
+            experts,
+            cols,
+            rows_per_expert,
+            moment_mode: spec.moment_mode,
+            routed_calls: vec![0; experts],
+            routed_row_counts: vec![0; experts],
+            off_row_counts: vec![0; experts],
+            routed_reservoirs: (0..experts)
+                .map(|e| Reservoir::new(&format!("{}#{}", spec.name, e)))
+                .collect(),
+            off_route_rows: vec![Vec::new(); experts],
+            col_sum_sq: vec![0.0; experts * cols],
+            off_col_sum_sq: vec![0.0; experts * cols],
+            pooled: (spec.moment_mode == StackedMomentMode::PooledHessian)
+                .then(|| SecondMoment::new(cols)),
+            packed: (0..experts).map(|_| None).collect(),
+        }
+    }
+}
+
 /// One tensor's moment state.
 enum MomentSlot {
     Unseen,
@@ -146,14 +328,22 @@ struct Recorder {
     /// one [`SecondMoment`] just like per-token capture.
     last_batch_owner: Option<usize>,
     last_batch_buf: Vec<f32>,
+    /// Stacked expert capture state, keyed by tensor name.
+    stacked_slot: HashMap<String, usize>,
+    stacked: Vec<StackedCaptureState>,
 }
 
 impl Recorder {
-    fn new(names: &[String], capacity: usize, moments: bool) -> Self {
+    fn new(names: &[String], capacity: usize, moments: bool, stacked: &[StackedTapSpec]) -> Self {
         let slot = names
             .iter()
             .enumerate()
             .map(|(index, name)| (name.clone(), index))
+            .collect();
+        let stacked_slot = stacked
+            .iter()
+            .enumerate()
+            .map(|(index, spec)| (spec.name.clone(), index))
             .collect();
         Self {
             slot,
@@ -166,7 +356,79 @@ impl Recorder {
             last: None,
             last_batch_owner: None,
             last_batch_buf: Vec::new(),
+            stacked_slot,
+            stacked: stacked.iter().map(StackedCaptureState::new).collect(),
         }
+    }
+
+    /// Records one activation row for stacked expert tensor name and expert.
+    fn record_stacked(&mut self, name: &str, expert: usize, x: &[f32]) {
+        let Some(&index) = self.stacked_slot.get(name) else {
+            return;
+        };
+        let in_off_route = self.in_off_route;
+        let state = &mut self.stacked[index];
+        if expert >= state.experts || x.len() < state.cols {
+            return;
+        }
+        let cols = state.cols;
+        let x = &x[..cols];
+        if in_off_route {
+            state.off_row_counts[expert] += 1;
+            let base = expert * cols;
+            for (c, &v) in x.iter().enumerate() {
+                state.off_col_sum_sq[base + c] += f64::from(v) * f64::from(v);
+            }
+            if state.routed_calls[expert] == 0
+                && state.moment_mode == StackedMomentMode::PerExpertHessian
+            {
+                let packed = state.packed[expert].get_or_insert_with(|| PackedSymMoment::new(cols));
+                packed.push(x);
+            }
+            let rows = &mut state.off_route_rows[expert];
+            if rows.len() < state.rows_per_expert * cols {
+                rows.extend_from_slice(x);
+            }
+            return;
+        }
+        state.routed_calls[expert] += 1;
+        state.routed_row_counts[expert] += 1;
+        let base = expert * cols;
+        for (c, &v) in x.iter().enumerate() {
+            state.col_sum_sq[base + c] += f64::from(v) * f64::from(v);
+        }
+        state.routed_reservoirs[expert].offer(x, state.rows_per_expert);
+        match state.moment_mode {
+            StackedMomentMode::PooledHessian => {
+                if let Some(moment) = &mut state.pooled {
+                    moment.push(x);
+                }
+            }
+            StackedMomentMode::PerExpertHessian => {
+                let first_routed = state.routed_calls[expert] == 1;
+                if first_routed {
+                    state.packed[expert] = Some(PackedSymMoment::new(cols));
+                }
+                if let Some(packed) = state.packed[expert].as_mut() {
+                    packed.push(x);
+                }
+            }
+            StackedMomentMode::None | StackedMomentMode::ImportanceOnly => {}
+        }
+    }
+
+    fn is_stacked_wanted(&self, name: &str) -> bool {
+        self.stacked_slot.contains_key(name)
+    }
+
+    fn wants_stacked_off_route(&self, name: &str, expert: usize) -> bool {
+        let Some(&index) = self.stacked_slot.get(name) else {
+            return false;
+        };
+        let state = &self.stacked[index];
+        expert < state.experts
+            && state.routed_calls[expert] == 0
+            && state.off_route_rows[expert].len() < state.rows_per_expert * state.cols
     }
 
     /// Folds a routed row into tensor `index`'s moment, or checks it against
@@ -358,6 +620,40 @@ impl Session {
             return Captured::default();
         };
         let mut moments = HashMap::new();
+        let stacked_states = std::mem::take(&mut recorder.stacked);
+        let stacked: HashMap<String, CapturedStacked> = stacked_states
+            .into_iter()
+            .map(|mut state| {
+                let cols = state.cols;
+                let per_expert_routed_rows = state
+                    .routed_reservoirs
+                    .iter()
+                    .map(|reservoir| reservoir.in_capture_order(cols))
+                    .collect();
+                let pooled_h = state
+                    .pooled
+                    .take()
+                    .and_then(|moment| (moment.rows() > 0).then(|| moment.mean()));
+                (
+                    state.name.clone(),
+                    CapturedStacked {
+                        experts: state.experts,
+                        cols,
+                        rows_per_expert: state.rows_per_expert,
+                        moment_mode: state.moment_mode,
+                        routed_calls: state.routed_calls,
+                        per_expert_routed_rows,
+                        per_expert_off_route_rows: state.off_route_rows,
+                        per_expert_col_sum_sq: state.col_sum_sq,
+                        per_expert_off_col_sum_sq: state.off_col_sum_sq,
+                        per_expert_routed_row_counts: state.routed_row_counts,
+                        per_expert_off_route_row_counts: state.off_row_counts,
+                        pooled_h,
+                        per_expert_packed_h: state.packed,
+                    },
+                )
+            })
+            .collect();
         if let Some(slots) = recorder.moments.take() {
             let mut names: Vec<(&String, usize)> =
                 recorder.slot.iter().map(|(n, &i)| (n, i)).collect();
@@ -411,7 +707,11 @@ impl Session {
             })
             .filter(|(_, tensor)| tensor.rows > 0)
             .collect();
-        Captured { tensors, moments }
+        Captured {
+            tensors,
+            moments,
+            stacked,
+        }
     }
 }
 
@@ -431,7 +731,7 @@ impl Drop for Session {
 /// the same thread would silently redirect the rows. That is a programming
 /// error, not a recoverable condition, and it panics with the reason.
 pub fn begin(names: &[String], rows: usize) -> Session {
-    start(names, rows, false)
+    begin_with_stacked(names, &[], rows, false)
 }
 
 /// [`begin`], also keeping each input's second moment over every routed row
@@ -440,16 +740,26 @@ pub fn begin(names: &[String], rows: usize) -> Session {
 /// # Panics
 /// As [`begin`].
 pub fn begin_with_moments(names: &[String], rows: usize) -> Session {
-    start(names, rows, true)
+    begin_with_stacked(names, &[], rows, true)
 }
 
-fn start(names: &[String], rows: usize, moments: bool) -> Session {
+/// Starts recording `names` (rank-2 tensors) and `stacked` (rank-3 stacked
+/// expert tensors).
+///
+/// # Panics
+/// As [`begin`].
+pub fn begin_with_stacked(
+    names: &[String],
+    stacked: &[StackedTapSpec],
+    rows: usize,
+    moments: bool,
+) -> Session {
     RECORDER.with(|cell| {
         assert!(
             cell.borrow().is_none(),
             "an activation capture is already open on this thread"
         );
-        *cell.borrow_mut() = Some(Recorder::new(names, rows.max(1), moments));
+        *cell.borrow_mut() = Some(Recorder::new(names, rows.max(1), moments, stacked));
     });
     Session { active: true }
 }
@@ -476,6 +786,39 @@ pub(crate) fn record_batch(name: &str, x: &[f32], n: usize, cols: usize) {
             recorder.record_batch(name, x, n, cols);
         }
     });
+}
+
+/// Records one activation row for stacked expert tensor `name` and `expert`.
+pub(crate) fn record_stacked(name: &str, expert: usize, x: &[f32]) {
+    let _ = RECORDER.try_with(|cell| {
+        if let Some(recorder) = cell.borrow_mut().as_mut() {
+            recorder.record_stacked(name, expert, x);
+        }
+    });
+}
+
+/// True when an activation capture session is active and stacked `name` is
+/// tracked.
+pub(crate) fn is_stacked_wanted(name: &str) -> bool {
+    RECORDER
+        .try_with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|recorder| recorder.is_stacked_wanted(name))
+        })
+        .unwrap_or(false)
+}
+
+/// True when a capture is open and stacked expert `expert` of `name` still
+/// needs off-route rows.
+pub(crate) fn wants_stacked_off_route(name: &str, expert: usize) -> bool {
+    RECORDER
+        .try_with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|recorder| recorder.wants_stacked_off_route(name, expert))
+        })
+        .unwrap_or(false)
 }
 
 /// True when an activation capture session is active and `name` is tracked.
@@ -572,6 +915,7 @@ pub struct Captured {
     tensors: HashMap<String, CapturedTensor>,
     /// Per tensor; tensors that read the same input share one value.
     moments: HashMap<String, Arc<CapturedMoments>>,
+    stacked: HashMap<String, CapturedStacked>,
 }
 
 impl Captured {
@@ -584,6 +928,18 @@ impl Captured {
     /// Tensors that read the same input return the same `Arc`.
     pub fn moments(&self, name: &str) -> Option<&Arc<CapturedMoments>> {
         self.moments.get(name)
+    }
+
+    /// The stacked expert capture for `name`, if any.
+    pub fn stacked(&self, name: &str) -> Option<&CapturedStacked> {
+        self.stacked.get(name)
+    }
+
+    /// Names of stacked tensors with any recorded state, sorted.
+    pub fn stacked_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.stacked.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
     }
 
     /// Tensors with at least one recorded row, sorted by name.
@@ -866,5 +1222,138 @@ mod tests {
             c1.get("q").unwrap().values,
             "reservoir order must match"
         );
+    }
+    #[test]
+    fn stacked_capture_records_routed_off_route_pooled_and_packed_moments() {
+        let cols = 8usize;
+        let experts = 4usize;
+        let rows_per_expert = 3usize;
+        let gate = StackedTapSpec {
+            name: "gate_up".to_string(),
+            experts,
+            cols,
+            rows_per_expert,
+            moment_mode: StackedMomentMode::PooledHessian,
+        };
+        let down = StackedTapSpec {
+            name: "down".to_string(),
+            experts,
+            cols,
+            rows_per_expert,
+            moment_mode: StackedMomentMode::PerExpertHessian,
+        };
+        let session = begin_with_stacked(&[], &[gate, down], 8, false);
+        let x = |t: usize| -> Vec<f32> {
+            (0..cols)
+                .map(|c| ((t + 1) as f32) * 0.1 + c as f32)
+                .collect()
+        };
+        let y = |v: f32| -> Vec<f32> { (0..cols).map(|c| v + c as f32 * 0.5).collect() };
+        let mut routed_gate: Vec<Vec<f32>> = Vec::new();
+        let mut routed_down: Vec<Vec<f32>> = Vec::new();
+        for t in 0..7 {
+            let expert = t % 2;
+            let xt = x(t);
+            let dt = y(t as f32 * 0.25);
+            routed_gate.push(xt.clone());
+            routed_down.push(dt.clone());
+            record_stacked("gate_up", expert, &xt);
+            record_stacked("down", expert, &dt);
+        }
+        {
+            let _tier = OffRoute::begin();
+            for k in 0..5 {
+                let yt = y(10.0 + k as f32);
+                assert_eq!(wants_stacked_off_route("gate_up", 2), k < rows_per_expert);
+                record_stacked("gate_up", 2, &yt);
+                record_stacked("down", 2, &yt);
+            }
+            // Expert 3 is only offered a few off-route rows.
+            record_stacked("gate_up", 3, &y(20.0));
+            record_stacked("down", 3, &y(20.0));
+        }
+        // Expert 2 becomes routed after off-route rows: routed stats replace them.
+        let late = y(99.0);
+        routed_gate.push(late.clone());
+        routed_down.push(late.clone());
+        record_stacked("gate_up", 2, &late);
+        record_stacked("down", 2, &late);
+        let captured = session.finish();
+        let gate_cap = captured.stacked("gate_up").expect("gate capture");
+        let down_cap = captured.stacked("down").expect("down capture");
+        assert_eq!(gate_cap.experts, experts);
+        assert_eq!(gate_cap.cols, cols);
+        assert_eq!(gate_cap.routed_calls[0], 4);
+        assert_eq!(gate_cap.routed_calls[1], 3);
+        assert_eq!(gate_cap.routed_calls[2], 1);
+        assert_eq!(gate_cap.routed_calls[3], 0);
+        assert_eq!(
+            gate_cap.per_expert_routed_rows[0].len(),
+            rows_per_expert * cols
+        );
+        assert!(!gate_cap.per_expert_routed_rows[1].is_empty());
+        assert!(gate_cap.per_expert_off_route_rows[2].len() <= rows_per_expert * cols);
+        assert_eq!(
+            gate_cap.per_expert_off_route_rows[3].len(),
+            cols,
+            "off-route rows are bounded first-come"
+        );
+        assert!(
+            !wants_stacked_off_route("gate_up", 3),
+            "the session ended after finish"
+        );
+        // Pooled Hessian equals the mean outer product of every routed row.
+        let pooled = gate_cap.pooled_h.as_ref().expect("pooled H");
+        let n = routed_gate.len() as f32;
+        for i in 0..cols {
+            for j in 0..cols {
+                let want: f32 = routed_gate.iter().map(|row| row[i] * row[j]).sum::<f32>() / n;
+                let got = pooled[i * cols + j];
+                assert!(
+                    (got - want).abs() <= 1e-4 * want.abs().max(1.0),
+                    "pooled[{i}][{j}] {got} vs {want}"
+                );
+            }
+        }
+        // Per-expert packed Hessian equals the naive dense outer product.
+        let dense = down_cap.per_expert_moment(0).expect("expert 0 H");
+        let routed0: Vec<&Vec<f32>> = routed_down
+            .iter()
+            .enumerate()
+            .filter(|(t, _)| t % 2 == 0)
+            .map(|(_, row)| row)
+            .collect();
+        let n0 = routed0.len() as f32;
+        for i in 0..cols {
+            for j in 0..cols {
+                let want: f32 = routed0.iter().map(|row| row[i] * row[j]).sum::<f32>() / n0;
+                let got = dense[i * cols + j];
+                assert!(
+                    (got - want).abs() <= 1e-4 * want.abs().max(1.0),
+                    "packed[{i}][{j}] {got} vs {want}"
+                );
+            }
+        }
+        assert_eq!(
+            dense,
+            dense
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .flat_map(|row| row.iter().copied())
+                .collect::<Vec<_>>()
+        );
+        // Expert 2's first routed row replaced its off-route Hessian.
+        let dense2 = down_cap.per_expert_moment(2).expect("expert 2 H");
+        for i in 0..cols {
+            for j in 0..cols {
+                let want = late[i] * late[j];
+                assert!((dense2[i * cols + j] - want).abs() < 1e-4);
+            }
+        }
+        let packed = down_cap.per_expert_packed_h[0]
+            .as_ref()
+            .expect("expert 0 packed");
+        assert_eq!(expand_moment(packed), Some(dense));
     }
 }

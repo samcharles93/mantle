@@ -15,7 +15,7 @@ use crate::gq::{GQPayloadLayout, group_layout};
 use crate::le;
 use crate::parallel;
 use crate::quant_encode::{check_encode_shape, pack_codes};
-use crate::quant_payload::to_usize;
+use crate::quant_payload::{SliceCalibration, to_usize};
 use rayon::prelude::*;
 
 const NQ_BASE: u16 = 0x0090;
@@ -288,17 +288,40 @@ fn encode(
     importance: Option<&[f32]>,
     factor: Option<&HessianFactor>,
 ) -> Result<(DType, Vec<u8>)> {
+    let calibration = SliceCalibration {
+        importance,
+        own_importance: None,
+        factor: factor.map(std::borrow::Cow::Borrowed),
+    };
+    encode_nq_tensor_stacked(src, 1, rows, cols, group, |_| Ok(calibration.clone()))
+}
+
+/// Quantizes a rank-3 [experts, rows_per_expert, cols] tensor to an nq4
+/// payload. slice supplies the importance and calibration factor for each
+/// expert index.
+pub fn encode_nq_tensor_stacked<'a, F>(
+    src: &[f32],
+    experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    group: u32,
+    slice: F,
+) -> Result<(DType, Vec<u8>)>
+where
+    F: Fn(usize) -> Result<SliceCalibration<'a>> + Sync,
+{
     let dtype = nq_dtype(group)?;
+    if experts == 0 || rows_per_expert == 0 {
+        return Err(McfError::InvalidInput("mcf: invalid nq4 stacked shape"));
+    }
+    let rows = experts
+        .checked_mul(rows_per_expert)
+        .ok_or(McfError::InvalidInput("mcf: nq4 tensor too large"))?;
     check_encode_shape(src, rows, cols)?;
-    if importance.is_some_and(|m| m.len() != cols) {
-        return Err(McfError::InvalidInput(
-            "mcf: nq4 importance length is not cols",
-        ));
-    }
-    if factor.is_some_and(|f| f.cols() != cols) {
-        return Err(McfError::InvalidInput("mcf: nq4 factor width is not cols"));
-    }
-    let layout = nq_payload_layout_for(&[rows as u64, cols as u64], dtype)?;
+    let layout = nq_payload_layout_for(
+        &[experts as u64, rows_per_expert as u64, cols as u64],
+        dtype,
+    )?;
     let mut payload = vec![0u8; to_usize(layout.total_bytes)?];
     let scale_len = to_usize(layout.scale_bytes)?;
     let data_off = to_usize(layout.data_off)?;
@@ -307,82 +330,113 @@ fn encode(
     let groups = to_usize(layout.groups_per_row)?;
     let blocks = to_usize(layout.blocks_per_row)?;
     let group = group as usize;
+    if experts == 1 {
+        let chunk = parallel::chunk_len(rows);
+        scales
+            .par_chunks_mut(chunk * groups * 2)
+            .zip(data.par_chunks_mut(chunk * blocks * 16))
+            .enumerate()
+            .try_for_each(|(chunk_index, (scale_slice, data_slice))| -> Result<()> {
+                let chunk_rows = scale_slice.len() / (groups * 2);
+                let row0 = chunk_index * chunk;
+                let calibration = slice(0)?;
+                encode_nq_rows(
+                    &src[row0 * cols..(row0 + chunk_rows) * cols],
+                    chunk_rows,
+                    cols,
+                    group,
+                    groups,
+                    blocks,
+                    &calibration,
+                    scale_slice,
+                    data_slice,
+                )
+            })?;
+    } else {
+        scales
+            .par_chunks_mut(rows_per_expert * groups * 2)
+            .zip(data.par_chunks_mut(rows_per_expert * blocks * 16))
+            .enumerate()
+            .try_for_each(|(expert, (scale_slice, data_slice))| -> Result<()> {
+                let calibration = slice(expert)?;
+                let start = expert * rows_per_expert * cols;
+                encode_nq_rows(
+                    &src[start..start + rows_per_expert * cols],
+                    rows_per_expert,
+                    cols,
+                    group,
+                    groups,
+                    blocks,
+                    &calibration,
+                    scale_slice,
+                    data_slice,
+                )
+            })?;
+    }
+    Ok((dtype, payload))
+}
 
-    let chunk = parallel::chunk_len(rows);
-    scales
-        .par_chunks_mut(chunk * groups * 2)
-        .zip(data.par_chunks_mut(chunk * blocks * 16))
-        .enumerate()
-        .try_for_each(|(chunk_index, (scale_slice, data_slice))| -> Result<()> {
-            let chunk_rows = scale_slice.len() / (groups * 2);
-            let mut q = [0i8; 32];
-            if let Some(factor) = factor {
-                const TILE: usize = 32;
-                let stride = blocks * 32;
-                let mut idx_tile = vec![0u8; TILE * stride];
-                let mut work = vec![0f32; TILE * cols];
-                let mut fit_idx = vec![0u8; group];
-                let mut base = 0usize;
-                while base < chunk_rows {
-                    let take = (chunk_rows - base).min(TILE);
-                    let row0 = chunk_index * chunk + base;
-                    work[..take * cols].copy_from_slice(&src[row0 * cols..(row0 + take) * cols]);
-                    idx_tile[..take * stride].fill(nearest_level(0.0));
-                    let mut status = Ok(());
-                    factor.sweep_rows_blocked(
-                        &mut work[..take * cols],
-                        take,
-                        group,
-                        stride,
-                        |r, g, x| {
-                            let c0 = g * group;
-                            let h = fit_group(
-                                x,
-                                importance.map(|m| &m[c0..c0 + x.len()]),
-                                &mut fit_idx[..x.len()],
-                            );
-                            if le::set_u16(scale_slice, ((base + r) * groups + g) * 2, h).is_none()
-                            {
-                                status = Err(McfError::InvalidInput("mcf: nq4 payload too large"));
-                            }
-                            bf16_to_f32(h)
-                        },
-                        round,
-                        &mut idx_tile[..take * stride],
-                    );
-                    status?;
-                    for r in 0..take {
-                        let local_row = base + r;
-                        let idx = &idx_tile[r * stride..(r + 1) * stride];
-                        for block in 0..blocks {
-                            for (slot, &i) in q.iter_mut().zip(&idx[block * 32..(block + 1) * 32]) {
-                                *slot = i as i8;
-                            }
-                            let offset = (local_row * blocks + block) * 16;
-                            pack_codes(&mut data_slice[offset..offset + 16], &q, 4)?;
-                        }
-                    }
-                    base += take;
-                }
-                return Ok(());
-            }
-            let mut idx = vec![0u8; blocks * 32];
-            for local_row in 0..chunk_rows {
-                let row = chunk_index * chunk + local_row;
-                let row_src = &src[row * cols..(row + 1) * cols];
-                // Padding past `cols` selects the level nearest zero.
-                idx.fill(nearest_level(0.0));
-                for g in 0..groups {
+#[allow(clippy::too_many_arguments)]
+fn encode_nq_rows(
+    src: &[f32],
+    rows: usize,
+    cols: usize,
+    group: usize,
+    groups: usize,
+    blocks: usize,
+    calibration: &SliceCalibration<'_>,
+    scale_slice: &mut [u8],
+    data_slice: &mut [u8],
+) -> Result<()> {
+    let importance = calibration
+        .importance
+        .or(calibration.own_importance.as_deref());
+    if importance.is_some_and(|m| m.len() != cols) {
+        return Err(McfError::InvalidInput(
+            "mcf: nq4 importance length is not cols",
+        ));
+    }
+    let factor = calibration.factor.as_deref();
+    if factor.is_some_and(|f| f.cols() != cols) {
+        return Err(McfError::InvalidInput("mcf: nq4 factor width is not cols"));
+    }
+    let mut q = [0i8; 32];
+    if let Some(factor) = factor {
+        const TILE: usize = 32;
+        let stride = blocks * 32;
+        let mut idx_tile = vec![0u8; TILE * stride];
+        let mut work = vec![0f32; TILE * cols];
+        let mut fit_idx = vec![0u8; group];
+        let mut base = 0usize;
+        while base < rows {
+            let take = (rows - base).min(TILE);
+            work[..take * cols].copy_from_slice(&src[base * cols..(base + take) * cols]);
+            idx_tile[..take * stride].fill(nearest_level(0.0));
+            let mut status = Ok(());
+            factor.sweep_rows_blocked(
+                &mut work[..take * cols],
+                take,
+                group,
+                stride,
+                |r, g, x| {
                     let c0 = g * group;
-                    let c1 = (c0 + group).min(cols);
                     let h = fit_group(
-                        &row_src[c0..c1],
-                        importance.map(|m| &m[c0..c1]),
-                        &mut idx[c0..c1],
+                        x,
+                        importance.map(|m| &m[c0..c0 + x.len()]),
+                        &mut fit_idx[..x.len()],
                     );
-                    le::set_u16(scale_slice, (local_row * groups + g) * 2, h)
-                        .ok_or(McfError::InvalidInput("mcf: nq4 payload too large"))?;
-                }
+                    if le::set_u16(scale_slice, ((base + r) * groups + g) * 2, h).is_none() {
+                        status = Err(McfError::InvalidInput("mcf: nq4 payload too large"));
+                    }
+                    bf16_to_f32(h)
+                },
+                round,
+                &mut idx_tile[..take * stride],
+            );
+            status?;
+            for r in 0..take {
+                let local_row = base + r;
+                let idx = &idx_tile[r * stride..(r + 1) * stride];
                 for block in 0..blocks {
                     for (slot, &i) in q.iter_mut().zip(&idx[block * 32..(block + 1) * 32]) {
                         *slot = i as i8;
@@ -391,9 +445,34 @@ fn encode(
                     pack_codes(&mut data_slice[offset..offset + 16], &q, 4)?;
                 }
             }
-            Ok(())
-        })?;
-    Ok((dtype, payload))
+            base += take;
+        }
+        return Ok(());
+    }
+    let mut idx = vec![0u8; blocks * 32];
+    for local_row in 0..rows {
+        let row_src = &src[local_row * cols..(local_row + 1) * cols];
+        idx.fill(nearest_level(0.0));
+        for g in 0..groups {
+            let c0 = g * group;
+            let c1 = (c0 + group).min(cols);
+            let h = fit_group(
+                &row_src[c0..c1],
+                importance.map(|m| &m[c0..c1]),
+                &mut idx[c0..c1],
+            );
+            le::set_u16(scale_slice, (local_row * groups + g) * 2, h)
+                .ok_or(McfError::InvalidInput("mcf: nq4 payload too large"))?;
+        }
+        for block in 0..blocks {
+            for (slot, &i) in q.iter_mut().zip(&idx[block * 32..(block + 1) * 32]) {
+                *slot = i as i8;
+            }
+            let offset = (local_row * blocks + block) * 16;
+            pack_codes(&mut data_slice[offset..offset + 16], &q, 4)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -507,5 +586,44 @@ mod tests {
         assert!(out.iter().all(|v| v.is_finite()));
         assert!(decode_nq_row(&payload, &layout, 2, cols, &mut out).is_err());
         assert!(decode_nq_row(&payload[1..], &layout, 0, cols, &mut out).is_err());
+    }
+    #[test]
+    fn stacked_encode_matches_flat_rows_and_slices_independently() {
+        let (experts, rows, cols) = (3usize, 4usize, 64usize);
+        let src = sample(experts * rows, cols);
+        let (dtype, flat) = encode_nq_tensor(&src, experts * rows, cols, 32).unwrap();
+        let (stacked_dtype, stacked) =
+            encode_nq_tensor_stacked(&src, experts, rows, cols, 32, |_| {
+                Ok(SliceCalibration::default())
+            })
+            .unwrap();
+        assert_eq!(dtype, stacked_dtype);
+        assert_eq!(flat, stacked);
+        let imp: Vec<f32> = (0..cols).map(|i| 1.0 + (i % 7) as f32).collect();
+        let (_, one) = encode_nq_tensor_stacked(&src, experts, rows, cols, 32, |e| {
+            Ok(SliceCalibration {
+                importance: (e == 1).then_some(imp.as_slice()),
+                own_importance: None,
+                factor: None,
+            })
+        })
+        .unwrap();
+        let layout =
+            nq_payload_layout_for(&[experts as u64, rows as u64, cols as u64], dtype).unwrap();
+        let (mut a, mut b) = (vec![0f32; cols], vec![0f32; cols]);
+        let mut changed = false;
+        for expert in 0..experts {
+            for r in 0..rows {
+                let row = expert * rows + r;
+                decode_nq_row(&flat, &layout, row, cols, &mut a).unwrap();
+                decode_nq_row(&one, &layout, row, cols, &mut b).unwrap();
+                if expert == 1 {
+                    changed |= a != b;
+                } else {
+                    assert_eq!(a, b, "row {row} changed outside expert 1");
+                }
+            }
+        }
+        assert!(changed, "importance changed no row of expert 1");
     }
 }

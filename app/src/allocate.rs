@@ -15,11 +15,13 @@
 //! Summing per-tensor cost is an approximation; check the result with
 //! `mantle compare`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::quantize::parse_quant_method;
 use clap::Args;
-use mcf::{ContainerSet, SectionType, TensorIndex};
+use mantle_engine::{RoleAction, TensorClassification, TensorRole};
+use mcf::{ContainerSet, File, SectionType, TensorIndex, expected_tensor_size, is_stacked_quant_dtype};
 
 /// Arguments for `mantle allocate`.
 #[derive(Args, Debug)]
@@ -48,6 +50,17 @@ pub struct AllocateArgs {
     )]
     pub budget_bytes: u64,
 
+    /// Unquantised .mcf container whose full manifest is allocated
+    ///
+    /// Defaults to the probe table's model path when it exists on disk.
+    #[arg(
+        short = 'm',
+        long = "model",
+        value_name = "PATH",
+        help_heading = "Allocation"
+    )]
+    pub model: Option<PathBuf>,
+
     /// Fallback method for tensors absent from the probe table
     #[arg(
         long = "default",
@@ -56,6 +69,22 @@ pub struct AllocateArgs {
         help_heading = "Allocation"
     )]
     pub default: String,
+
+    /// Disable architecture-derived default keep rules
+    #[arg(long = "no-arch-defaults", help_heading = "Allocation")]
+    pub no_arch_defaults: bool,
+
+    /// Keep tensors of this architecture role (repeatable)
+    #[arg(long = "keep-role", value_name = "ROLE", help_heading = "Allocation")]
+    pub keep_role: Vec<String>,
+
+    /// Force tensors of this architecture role to METHOD (repeatable)
+    #[arg(
+        long = "pin-role",
+        value_name = "ROLE=METHOD",
+        help_heading = "Allocation"
+    )]
+    pub pin_role: Vec<String>,
 
     /// Restrict candidates to these comma-separated methods
     #[arg(long = "allow", value_name = "LIST", help_heading = "Allocation")]
@@ -279,6 +308,87 @@ fn resolve_cost_key(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn select_pinned(
+    pin_rules: &[PatternRule],
+    keep: &[String],
+    pin_role_rules: &[(TensorRole, String)],
+    keep_roles: &[TensorRole],
+    classification: &TensorClassification,
+    no_arch_defaults: bool,
+    name: &str,
+    members: &[String],
+) -> Result<Option<String>, String> {
+    let mut pinned: Option<String> = None;
+    for rule in pin_rules {
+        if matches_entry(&rule.pattern, name, members) {
+            if let Some(prev) = &pinned
+                && prev != &rule.method
+            {
+                return Err(format!(
+                    "allocate: {name} matches conflicting --pin rules ({prev} vs {})",
+                    rule.method
+                ));
+            }
+            pinned = Some(rule.method.clone());
+        }
+    }
+    for (role, method) in pin_role_rules {
+        if *role == classification.role {
+            if let Some(prev) = &pinned
+                && prev != method
+            {
+                return Err(format!(
+                    "allocate: {name} matches conflicting --pin/--pin-role rules ({prev} vs {method})"
+                ));
+            }
+            pinned = Some(method.clone());
+        }
+    }
+    if pinned.is_none()
+        && (keep
+            .iter()
+            .any(|pattern| matches_entry(pattern, name, members))
+            || keep_roles.contains(&classification.role))
+    {
+        pinned = Some("keep".to_string());
+    }
+    if classification.default_action == RoleAction::MandatoryKeep
+        && classification.role != TensorRole::NonMatrix
+    {
+        pinned = Some("keep".to_string());
+    }
+    if pinned.is_none()
+        && !no_arch_defaults
+        && classification.default_action == RoleAction::DefaultKeep
+    {
+        pinned = Some("keep".to_string());
+    }
+    Ok(pinned)
+}
+
+fn probe_pattern_matches(tensors: &[serde_json::Value], pattern: &str) -> bool {
+    tensors.iter().any(|tensor| {
+        let Some(name) = tensor.get("name").and_then(serde_json::Value::as_str) else {
+            return false;
+        };
+        let members: Vec<String> = match tensor.get("members").and_then(serde_json::Value::as_array)
+        {
+            Some(list) => list
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            None => vec![name.to_string()],
+        };
+        matches_entry(pattern, name, &members)
+    })
+}
+
+fn shape_u64(shape: &[usize]) -> Vec<u64> {
+    shape.iter().map(|&dim| dim as u64).collect()
+}
+
 pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut free = crate::Positionals::new(
         "allocate",
@@ -303,6 +413,23 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .map(|raw| parse_pattern_rule("--pin", raw))
         .collect::<Result<_, _>>()?;
+    let keep_roles: Vec<TensorRole> = args
+        .keep_role
+        .iter()
+        .map(|raw| {
+            mantle_engine::parse_role(raw).map_err(|err| format!("allocate: --keep-role: {err}"))
+        })
+        .collect::<Result<_, _>>()?;
+    let pin_role_rules: Vec<(TensorRole, String)> = args
+        .pin_role
+        .iter()
+        .map(|raw| {
+            let rule = parse_pattern_rule("--pin-role", raw)?;
+            let role = mantle_engine::parse_role(&rule.pattern)
+                .map_err(|err| format!("allocate: --pin-role: {err}"))?;
+            Ok((role, rule.method))
+        })
+        .collect::<Result<_, String>>()?;
 
     let text = std::fs::read_to_string(&probe)?;
     let table: serde_json::Value = serde_json::from_str(&text)?;
@@ -320,9 +447,51 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
             .collect()
     });
 
+    // Open the container when one is available (explicit --model or the probe
+    // table's model path on disk), returning every tensor it declares.
+    let model_path: Option<PathBuf> = match args.model.as_ref() {
+        Some(path) => Some(path.clone()),
+        None => table
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_file()),
+    };
+    let mut container_tensors: BTreeMap<String, crate::quantize::TensorInfo> = BTreeMap::new();
+    let mut cfg_opt: Option<mantle_engine::HFConfig> = None;
+    let mut spec_opt: Option<mantle_engine::ArchSpec> = None;
+    if let Some(path) = &model_path {
+        let file = File::open(path)
+            .map_err(|err| format!("allocate: --model {}: {err}", path.display()))?;
+        let index_section = file
+            .section(SectionType::TENSOR_INDEX)
+            .ok_or_else(|| format!("allocate: {}: missing tensor index section", path.display()))?;
+        let index_bytes = file.read_section(index_section)?;
+        let index = TensorIndex::parse(&index_bytes)?;
+        let _data_section = mcf::validate_tensor_store(&file, &index)?;
+        for (name, position) in crate::quantize::sorted_tensors(&index)? {
+            let info = crate::quantize::tensor_info_at(&index, position)?;
+            container_tensors.insert(name.to_owned(), info);
+        }
+        if let Some(section) = file.section(SectionType::HF_CONFIG_JSON) {
+            let bytes = file.read_section(section)?;
+            if let Ok(mut cfg) = mantle_engine::load_hf_config_bytes(&bytes)
+                && let Ok(spec) = mantle_engine::detect_arch(&mut cfg)
+            {
+                cfg_opt = Some(cfg);
+                spec_opt = Some(spec);
+            }
+        }
+    }
+    let have_container = model_path.is_some();
+    let cfg = cfg_opt.as_ref();
+    let spec = spec_opt.as_ref();
+
     let mut entries: Vec<Entry> = Vec::with_capacity(tensors.len());
     let mut kept_members: Vec<String> = Vec::new();
     let mut kept_rows = 0usize;
+    let mut covered: HashSet<String> = HashSet::new();
 
     for tensor in tensors {
         let name = tensor
@@ -346,30 +515,58 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
                 .collect::<Result<Vec<_>, _>>()?,
             None => vec![name.clone()],
         };
-
-        let mut pinned_method: Option<String> = None;
-        for rule in &pin_rules {
-            if matches_entry(&rule.pattern, &name, &members) {
-                if let Some(prev) = &pinned_method
-                    && prev != &rule.method
-                {
-                    return Err(format!(
-                        "allocate: {name} matches conflicting --pin rules ({prev} vs {})",
-                        rule.method
-                    )
-                    .into());
-                }
-                pinned_method = Some(rule.method.clone());
-            }
+        covered.extend(members.iter().cloned());
+        if container_tensors.contains_key(&name) {
+            covered.insert(name.clone());
         }
-        if pinned_method.is_none()
-            && args
-                .keep
-                .iter()
-                .any(|pattern| matches_entry(pattern, &name, &members))
+        let shape_for_class: Vec<usize> = if let Some(info) = members
+            .iter()
+            .find_map(|member| container_tensors.get(member))
         {
-            pinned_method = Some("keep".to_string());
+            info.shape.clone()
+        } else if let Some(shape) = tensor.get("shape").and_then(serde_json::Value::as_array) {
+            shape
+                .iter()
+                .filter_map(|d| d.as_u64().map(|d| d as usize))
+                .collect()
+        } else {
+            let rows = tensor
+                .get("rows")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1) as usize;
+            let cols = tensor
+                .get("cols")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1) as usize;
+            vec![rows, cols]
+        };
+        let first_name = members.first().map(String::as_str).unwrap_or(&name);
+        let classification =
+            mantle_engine::classify_tensor_role_shape(cfg, spec, first_name, &shape_for_class);
+        if classification.role == TensorRole::NonMatrix {
+            continue;
         }
+        let shape_rank3 = shape_for_class.len() == 3;
+        let compatible = |method: &str| -> bool {
+            if !shape_rank3 {
+                return true;
+            }
+            if method == "keep" {
+                return true;
+            }
+            parse_quant_method(method).is_ok_and(|m| m.keep || is_stacked_quant_dtype(m.dtype))
+        };
+
+        let pinned_method = select_pinned(
+            &pin_rules,
+            &args.keep,
+            &pin_role_rules,
+            &keep_roles,
+            &classification,
+            args.no_arch_defaults,
+            &name,
+            &members,
+        )?;
 
         let mut floor_bytes: Option<u64> = None;
         for rule in &floor_rules {
@@ -387,10 +584,23 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
                 floor_bytes = Some(floor_bytes.map_or(bytes, |prev| prev.max(bytes)));
             }
         }
+        if !args.no_arch_defaults
+            && let RoleAction::DefaultFloor(method) = classification.default_action
+            && let Some(data) = candidates.get(method)
+            && let Some(bytes) = data.get("bytes").and_then(serde_json::Value::as_u64)
+        {
+            floor_bytes = Some(floor_bytes.map_or(bytes, |prev| prev.max(bytes)));
+        }
 
         let constrained = pinned_method.is_some() || floor_bytes.is_some() || allowed.is_some();
 
         if let Some(pin) = &pinned_method {
+            if pin != "keep" && !compatible(pin) {
+                return Err(format!(
+                    "allocate: {name}: method {pin} cannot quantize a rank-3 stacked tensor (use nq4-*, tq-*, tc*-*, or keep)"
+                )
+                .into());
+            }
             if pin == "keep" && !candidates.contains_key("keep") {
                 kept_rows += 1;
                 kept_members.extend(members);
@@ -417,6 +627,9 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
 
         let mut options: Vec<(String, u64, f64)> = Vec::with_capacity(candidates.len());
         for (method, data) in candidates {
+            if !compatible(method) {
+                continue;
+            }
             if let Some(allowed) = &allowed
                 && !allowed.iter().any(|want| want == method)
             {
@@ -438,9 +651,15 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
             options.push((method.clone(), bytes, cost));
         }
         if options.is_empty() {
+            if shape_rank3 {
+                return Err(format!(
+                    "allocate: {name}: rank-3 stacked expert requires nq*/tq*/tc* candidates or keep"
+                )
+                .into());
+            }
             return Err(format!("allocate: {name} has no eligible candidates").into());
         }
-        if !constrained && options.len() < 2 {
+        if !shape_rank3 && !constrained && options.len() < 2 {
             return Err(format!(
                 "allocate: {name} has {} candidate(s); a choice needs two",
                 options.len()
@@ -455,8 +674,6 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
             )
             .into());
         }
-        // Cheapest first, then lowest error on equal size, then prune strictly
-        // dominated candidates so every remaining step buys real error drop.
         options.sort_by(|a, b| {
             a.1.cmp(&b.1)
                 .then_with(|| a.2.total_cmp(&b.2))
@@ -469,6 +686,74 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
             options,
         });
     }
+
+    // Every remaining quantizable container tensor absent from the probe table
+    // is assigned explicitly rather than dropped.
+    if have_container {
+        for (name, info) in &container_tensors {
+            if covered.contains(name) {
+                continue;
+            }
+            if !crate::quantize::is_quantizable_shape(&info.shape)
+                || !crate::quantize::is_quantizable_dtype(info.dtype)
+            {
+                continue;
+            }
+            let classification =
+                mantle_engine::classify_tensor_role_shape(cfg, spec, name, &info.shape);
+            if classification.role == TensorRole::NonMatrix {
+                continue;
+            }
+            let members = vec![name.clone()];
+            let pinned = select_pinned(
+                &pin_rules,
+                &args.keep,
+                &pin_role_rules,
+                &keep_roles,
+                &classification,
+                args.no_arch_defaults,
+                name,
+                &members,
+            )?;
+            let method_name = if let Some(pin) = pinned {
+                pin
+            } else if !args.no_arch_defaults {
+                match classification.default_action {
+                    RoleAction::DefaultFloor(method) => method.to_string(),
+                    _ => args.default.clone(),
+                }
+            } else {
+                args.default.clone()
+            };
+            if method_name == "keep" {
+                kept_rows += 1;
+                kept_members.push(name.clone());
+                continue;
+            }
+            let method = parse_quant_method(&method_name)
+                .map_err(|err| format!("allocate: {name}: {err}"))?;
+            if method.keep {
+                kept_rows += 1;
+                kept_members.push(name.clone());
+                continue;
+            }
+            if info.shape.len() == 3 && !is_stacked_quant_dtype(method.dtype) {
+                return Err(format!(
+                    "allocate: method {} cannot quantize rank-3 stacked tensor {name}; pass --default nq4-32 or --keep for unprobed stacked expert {name}",
+                    method.name
+                )
+                .into());
+            }
+            let bytes = expected_tensor_size(&shape_u64(&info.shape), method.dtype)
+                .map_err(|err| format!("allocate: {name}: {err}"))?;
+            entries.push(Entry {
+                name: name.clone(),
+                members,
+                options: vec![(method.name.clone(), bytes, 0.0)],
+            });
+        }
+    }
+
     if entries.is_empty() && kept_members.is_empty() {
         return Err("allocate: the cost table is empty".into());
     }
@@ -484,7 +769,6 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
             Default::default(),
         )
     } else {
-        // Any solution must give every tensor its cheapest option.
         let floor: u64 = entries.iter().map(|entry| entry.options[0].1).sum();
         if floor > args.budget_bytes {
             return Err(format!(
@@ -494,23 +778,17 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
             .into());
         }
 
-        // Scale the budget so the DP stays small. Rounded costs can round the
-        // solution over the real budget, which the repair pass below fixes.
         let unit = args.budget_bytes.div_ceil(MAX_BUDGET_UNITS).max(1);
         let units = (args.budget_bytes / unit) as usize;
 
-        // dp[j] = the smallest summed error reachable using exactly j units.
         let mut dp = vec![f64::INFINITY; units + 1];
         dp[0] = 0.0;
-        // choice[i][j] = the option index picked for tensor i at budget j.
         let mut choice = Vec::with_capacity(entries.len());
         let mut next = vec![f64::INFINITY; units + 1];
         for entry in &entries {
             let mut row = ChoiceRow::new(units + 1, entry.options.len());
             next.fill(f64::INFINITY);
             for (option_index, (_, bytes, entry_cost)) in entry.options.iter().enumerate() {
-                // Round down so the cheapest assignment always fits; the repair
-                // pass enforces the real budget.
                 let cost = (bytes / unit) as usize;
                 if cost > units {
                     continue;
@@ -531,7 +809,6 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
             std::mem::swap(&mut dp, &mut next);
         }
 
-        // Pick the reachable budget with the smallest error (tie-break smaller budget).
         let (best, _) = dp
             .iter()
             .enumerate()
@@ -555,8 +832,6 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
         drop((choice, dp, next));
 
-        // Exact repair: scaled costs can exceed the real budget, so downgrade the
-        // tensor with the smallest error penalty per byte saved until it fits.
         let mut total: u64 = entries
             .iter()
             .zip(&picks)
@@ -589,8 +864,6 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
             total -= before.saturating_sub(after);
         }
 
-        // Optional Stage-2 joint-KL refinement: swap upgrade/downgrade pairs
-        // within the exact byte budget while measuring whole-model KL.
         if let Some(refine_model) = args.refine_model.as_deref() {
             if args.refine_text.is_empty() {
                 return Err("allocate: --refine-model requires at least one --refine-text".into());
@@ -642,12 +915,136 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
         assigned.push((member.clone(), "keep".to_string()));
     }
 
+    // Report unmatched user patterns and, when no container was read, emit
+    // unmatched --keep / --pin rules into the assignment so they are not
+    // silently lost.
+    let mut unmatched_keeps: Vec<String> = Vec::new();
+    for pattern in &args.keep {
+        let matched = if have_container {
+            container_tensors
+                .keys()
+                .any(|name| glob_match(pattern, name))
+        } else {
+            probe_pattern_matches(tensors, pattern)
+        };
+        if !matched {
+            eprintln!("allocate: warning: --keep {pattern:?} matched no tensors");
+            unmatched_keeps.push(pattern.clone());
+        }
+    }
+    let mut unmatched_pins: Vec<PatternRule> = Vec::new();
+    for rule in &pin_rules {
+        let matched = if have_container {
+            container_tensors
+                .keys()
+                .any(|name| glob_match(&rule.pattern, name))
+        } else {
+            probe_pattern_matches(tensors, &rule.pattern)
+        };
+        if !matched {
+            eprintln!(
+                "allocate: warning: --pin {:?} matched no tensors",
+                format!("{}={}", rule.pattern, rule.method)
+            );
+            unmatched_pins.push(PatternRule {
+                pattern: rule.pattern.clone(),
+                method: rule.method.clone(),
+            });
+        }
+    }
+    for rule in &floor_rules {
+        let matched = if have_container {
+            container_tensors
+                .keys()
+                .any(|name| glob_match(&rule.pattern, name))
+        } else {
+            probe_pattern_matches(tensors, &rule.pattern)
+        };
+        if !matched {
+            eprintln!(
+                "allocate: warning: --floor {:?} matched no tensors",
+                format!("{}={}", rule.pattern, rule.method)
+            );
+        }
+    }
+    if !have_container {
+        let mut seen_assigned: HashSet<String> =
+            assigned.iter().map(|(name, _)| name.clone()).collect();
+        for pattern in unmatched_keeps {
+            if seen_assigned.insert(pattern.clone()) {
+                assigned.push((pattern, "keep".to_string()));
+            }
+        }
+        for rule in unmatched_pins {
+            if seen_assigned.insert(rule.pattern.clone()) {
+                assigned.push((rule.pattern, rule.method));
+            }
+        }
+    }
+
+    let breakdown = if have_container {
+        let probe_names: HashSet<String> = tensors
+            .iter()
+            .flat_map(|tensor| {
+                let name = tensor
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                match tensor.get("members").and_then(serde_json::Value::as_array) {
+                    Some(list) => list
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>(),
+                    None => vec![name],
+                }
+            })
+            .collect();
+        let mut probed_bytes = 0u64;
+        let mut unprobed_quantized_bytes = 0u64;
+        let mut quantized_names: HashSet<String> = HashSet::new();
+        for (name, method_name) in &assigned {
+            let Some(info) = container_tensors.get(name) else {
+                continue;
+            };
+            if let Ok(method) = parse_quant_method(method_name)
+                && !method.keep
+            {
+                let bytes = expected_tensor_size(&shape_u64(&info.shape), method.dtype)
+                    .unwrap_or(info.data_size);
+                quantized_names.insert(name.clone());
+                if probe_names.contains(name) {
+                    probed_bytes = probed_bytes.saturating_add(bytes);
+                } else {
+                    unprobed_quantized_bytes = unprobed_quantized_bytes.saturating_add(bytes);
+                }
+            }
+        }
+        let kept_bytes: u64 = container_tensors
+            .iter()
+            .filter(|(name, _)| !quantized_names.contains(*name))
+            .map(|(_, info)| info.data_size)
+            .sum();
+        let estimated_container_bytes = probed_bytes
+            .saturating_add(unprobed_quantized_bytes)
+            .saturating_add(kept_bytes);
+        Some((
+            probed_bytes,
+            unprobed_quantized_bytes,
+            kept_bytes,
+            estimated_container_bytes,
+        ))
+    } else {
+        None
+    };
+
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(
         &out,
-        assignment_json(&args, &assigned, total, &cost_key, summed_error),
+        assignment_json(&args, &assigned, total, &cost_key, summed_error, breakdown),
     )?;
 
     eprintln!(
@@ -658,7 +1055,7 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
     );
     if kept_rows > 0 {
         eprintln!(
-            "allocate: kept {kept_rows} unbudgeted row(s) ({} tensor(s)) via --keep/--pin",
+            "allocate: kept {kept_rows} unbudgeted row(s) ({} tensor(s)) via --keep/--pin/arch defaults",
             kept_members.len()
         );
     }
@@ -675,6 +1072,7 @@ fn assignment_json(
     total: u64,
     cost_key: &str,
     summed_error: f64,
+    breakdown: Option<(u64, u64, u64, u64)>,
 ) -> String {
     let mut out = String::new();
     out.push_str("{\n");
@@ -683,8 +1081,14 @@ fn assignment_json(
         json_escape(&args.default)
     ));
     out.push_str(&format!("  \"budget_bytes\": {total},\n"));
+    let extra = match breakdown {
+        Some((probed, unprobed, kept, estimated)) => format!(
+            ", \"probed_bytes\": {probed}, \"unprobed_quantized_bytes\": {unprobed}, \"kept_bytes\": {kept}, \"estimated_container_bytes\": {estimated}"
+        ),
+        None => String::new(),
+    };
     out.push_str(&format!(
-        "  \"allocate\": {{\"target_bytes\": {}, \"summed_{cost_key}\": {:.9e}}},\n",
+        "  \"allocate\": {{\"target_bytes\": {}, \"summed_{cost_key}\": {:.9e}{extra}}},\n",
         args.budget_bytes, summed_error
     ));
     out.push_str("  \"tensors\": {\n");
@@ -814,12 +1218,13 @@ fn refine_joint_kl(
         return Err("allocate: --refine-backend cuda requires a CUDA build".into());
     }
 
-    let importance: Option<HashMap<String, Vec<f32>>> = match args.importance.as_deref() {
-        Some(path) => {
-            Some(crate::importance::read(path).map_err(|e| -> Box<dyn std::error::Error> { e })?)
-        }
-        None => None,
-    };
+    let importance: Option<HashMap<String, crate::importance::ImportanceTensor>> =
+        match args.importance.as_deref() {
+            Some(path) => Some(
+                crate::importance::read(path).map_err(|e| -> Box<dyn std::error::Error> { e })?,
+            ),
+            None => None,
+        };
     let calibration = match args.calibration.as_deref() {
         Some(path) => Some(
             crate::importance::Calibration::open(path, args.damp, args.act_order)
@@ -855,7 +1260,7 @@ fn refine_joint_kl(
 
     type MemberInfos = Vec<(String, crate::quantize::TensorInfo)>;
     type EncodedEntry = (crate::quantize::QuantMethod, MemberInfos, Vec<Vec<u8>>);
-    type UndoEntry = (MemberInfos, Vec<Vec<mantle_engine::runtime::Weight>>);
+    type UndoEntry = (MemberInfos, Vec<crate::probe_kl::DisplacedSlots>);
 
     type PayloadCache = HashMap<(String, String), Vec<u8>>;
     let mut payload_cache = PayloadCache::new();
@@ -962,19 +1367,36 @@ fn refine_joint_kl(
                 for name in &entry.members {
                     let info = &tensor_infos[name];
                     let payload = &cache[&(name.clone(), method.name.clone())];
-                    for slot in dev_inst.weight_slots_named(name) {
-                        let mat = mantle_engine::model::Mat::from_owned_raw(
-                            info.shape[0],
-                            info.shape[1],
-                            method.dtype,
-                            payload.clone(),
-                        )?;
-                        *slot.weight = mantle_engine::loader::weight_from_mat(
-                            name,
-                            mat,
-                            slot.allow_repack,
-                            &load_opts,
-                        )?;
+                    let slots = dev_inst.weight_slots_named(name);
+                    if !slots.is_empty() {
+                        for slot in slots {
+                            let mat = mantle_engine::model::Mat::from_owned_raw(
+                                info.shape[0],
+                                info.shape[1],
+                                method.dtype,
+                                payload.clone(),
+                            )?;
+                            *slot.weight = mantle_engine::loader::weight_from_mat(
+                                name,
+                                mat,
+                                slot.allow_repack,
+                                &load_opts,
+                            )?;
+                        }
+                    } else if info.shape.len() == 3 {
+                        for slot in dev_inst.stacked_slots_named(name) {
+                            let rows = slot
+                                .experts
+                                .checked_mul(slot.rows_per_expert)
+                                .ok_or("allocate: stacked row count overflow")?;
+                            let mat = mantle_engine::model::Mat::from_owned_raw(
+                                rows,
+                                slot.cols,
+                                method.dtype,
+                                payload.clone(),
+                            )?;
+                            *slot.weight = mantle_engine::runtime::StackedMat::Quant(mat);
+                        }
                     }
                 }
             }

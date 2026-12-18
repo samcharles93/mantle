@@ -15,7 +15,9 @@
 //! tq encoders then use error feedback against it rather than weighting by
 //! its diagonal alone (see [`mcf::HessianFactor`]).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -24,6 +26,41 @@ use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// A per-column importance entry: one vector `[cols]` or one vector per
+/// expert slice `[slices, cols]`.
+#[derive(Clone, Debug)]
+pub(crate) struct ImportanceTensor {
+    pub(crate) slices: usize,
+    pub(crate) cols: usize,
+    pub(crate) values: Vec<f32>,
+}
+
+impl ImportanceTensor {
+    pub(crate) fn single(values: Vec<f32>) -> Self {
+        let cols = values.len();
+        Self {
+            slices: 1,
+            cols,
+            values,
+        }
+    }
+
+    pub(crate) fn slice(&self, index: usize) -> Option<&[f32]> {
+        if index >= self.slices || self.cols == 0 {
+            return None;
+        }
+        self.values.get(index * self.cols..(index + 1) * self.cols)
+    }
+
+    pub(crate) fn shape(&self) -> Vec<usize> {
+        if self.slices == 1 {
+            vec![self.cols]
+        } else {
+            vec![self.slices, self.cols]
+        }
+    }
+}
 
 /// Floor, relative to a vector's mean, under every column's weight once read.
 /// A channel that stayed quiet on the calibration text still counts a little,
@@ -43,12 +80,25 @@ pub(crate) fn column_mean_squares(values: &[f32], rows: usize, cols: usize) -> V
 }
 
 /// Writes the vectors as a safetensors file, names in sorted order.
+#[allow(dead_code)]
 pub(crate) fn write(path: &Path, vectors: &BTreeMap<String, Vec<f32>>) -> Result<(), Error> {
+    let map: BTreeMap<String, ImportanceTensor> = vectors
+        .iter()
+        .map(|(name, values)| (name.clone(), ImportanceTensor::single(values.clone())))
+        .collect();
+    write_map(path, &map)
+}
+
+/// Writes 1-D or 2-D importance tensors as a safetensors file, names in sorted order.
+pub(crate) fn write_map(
+    path: &Path,
+    tensors: &BTreeMap<String, ImportanceTensor>,
+) -> Result<(), Error> {
     write_tensors(
         path,
-        vectors
+        tensors
             .iter()
-            .map(|(name, values)| (name.as_str(), vec![values.len()], values.as_slice())),
+            .map(|(name, tensor)| (name.as_str(), tensor.shape(), tensor.values.as_slice())),
     )
 }
 
@@ -111,18 +161,35 @@ pub(crate) fn normalised(values: &[f32]) -> Option<Vec<f32>> {
     )
 }
 
-/// Reads an importance file. Every vector is scaled to mean one and floored
-/// at [`FLOOR`]; a negative or non-finite entry, or a vector with no energy
-/// at all, is refused rather than guessed at.
-pub(crate) fn read(path: &Path) -> Result<HashMap<String, Vec<f32>>, Error> {
+/// Reads an importance file. Every vector (or slice of a 2-D `[slices,
+/// cols]` entry) is scaled to mean one and floored at [`FLOOR`]; a negative
+/// or non-finite entry, or a vector with no energy at all, is refused rather
+/// than guessed at.
+pub(crate) fn read(path: &Path) -> Result<HashMap<String, ImportanceTensor>, Error> {
     let file = SafetensorsFile::open(path)?;
     let mut out = HashMap::with_capacity(file.tensors.len());
     for (name, info) in &file.tensors {
-        if info.dtype != "F32" || info.shape.len() != 1 {
+        if info.dtype != "F32" || !(info.shape.len() == 1 || info.shape.len() == 2) {
             return Err(format!(
-                "importance {}: {name} is {} {:?}, want a 1-D F32 vector",
+                "importance {}: {name} is {} {:?}, want a 1-D or 2-D F32 vector",
                 path.display(),
                 info.dtype,
+                info.shape
+            )
+            .into());
+        }
+        let (slices, cols) = if info.shape.len() == 1 {
+            (1usize, usize::try_from(info.shape[0])?)
+        } else {
+            (
+                usize::try_from(info.shape[0])?,
+                usize::try_from(info.shape[1])?,
+            )
+        };
+        if slices == 0 || cols == 0 {
+            return Err(format!(
+                "importance {}: {name} has a zero dimension {:?}",
+                path.display(),
                 info.shape
             )
             .into());
@@ -135,6 +202,15 @@ pub(crate) fn read(path: &Path) -> Result<HashMap<String, Vec<f32>>, Error> {
             .iter()
             .map(|b| f32::from_le_bytes(*b))
             .collect();
+        if values.len() != slices * cols {
+            return Err(format!(
+                "importance {}: {name} has {} values for {:?}",
+                path.display(),
+                values.len(),
+                info.shape
+            )
+            .into());
+        }
         if values.iter().any(|v| !v.is_finite() || *v < 0.0) {
             return Err(format!(
                 "importance {}: {name} has a negative or non-finite entry",
@@ -142,15 +218,115 @@ pub(crate) fn read(path: &Path) -> Result<HashMap<String, Vec<f32>>, Error> {
             )
             .into());
         }
-        let values = normalised(&values)
-            .ok_or_else(|| format!("importance {}: {name} is all zeros", path.display()))?;
-        out.insert(name.clone(), values);
+        let mut normalised_values = Vec::with_capacity(values.len());
+        for slice in values.chunks_exact(cols) {
+            let norm = normalised(slice)
+                .ok_or_else(|| format!("importance {}: {name} is all zeros", path.display()))?;
+            normalised_values.extend_from_slice(&norm);
+        }
+        out.insert(
+            name.clone(),
+            ImportanceTensor {
+                slices,
+                cols,
+                values: normalised_values,
+            },
+        );
     }
     Ok(out)
 }
 
 /// Metadata key prefix naming the tensor whose `H` another tensor shares.
 const ALIAS: &str = "alias:";
+
+enum CalibData<'a> {
+    Slice(&'a [f32]),
+    Stacked(&'a mantle_engine::taps::CapturedStacked),
+}
+
+struct CalibEntry<'a> {
+    name: &'a str,
+    shape: Vec<usize>,
+    data: CalibData<'a>,
+}
+
+fn write_f32_le(writer: &mut impl std::io::Write, values: &[f32]) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(4096 * 4);
+    for chunk in values.chunks(4096) {
+        buf.clear();
+        for value in chunk {
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+        writer.write_all(&buf)?;
+    }
+    Ok(())
+}
+
+fn write_calibration_entries(
+    path: &Path,
+    entries: &[CalibEntry<'_>],
+    metadata: Map<String, Value>,
+) -> Result<(), Error> {
+    let mut header = Map::new();
+    if !metadata.is_empty() {
+        header.insert("__metadata__".to_string(), Value::Object(metadata));
+    }
+    let mut offset = 0usize;
+    for entry in entries {
+        let elements: usize = entry
+            .shape
+            .iter()
+            .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+            .ok_or("calibration tensor too large")?;
+        let bytes = elements
+            .checked_mul(4)
+            .ok_or("calibration tensor too large")?;
+        header.insert(
+            entry.name.to_string(),
+            json!({
+                "dtype": "F32",
+                "shape": entry.shape,
+                "data_offsets": [offset, offset + bytes],
+            }),
+        );
+        offset = offset
+            .checked_add(bytes)
+            .ok_or("calibration tensor too large")?;
+    }
+    let mut header = serde_json::to_vec(&Value::Object(header))?;
+    header.resize(header.len().next_multiple_of(8), b' ');
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::File::create(path)?;
+    let mut out = std::io::BufWriter::new(file);
+    out.write_all(&(header.len() as u64).to_le_bytes())?;
+    out.write_all(&header)?;
+    let mut zeros: Vec<f32> = Vec::new();
+    for entry in entries {
+        match &entry.data {
+            CalibData::Slice(values) => write_f32_le(&mut out, values)?,
+            CalibData::Stacked(capture) => {
+                let cols = capture.cols;
+                let elements = cols
+                    .checked_mul(cols)
+                    .ok_or("calibration tensor too large")?;
+                for expert in 0..capture.experts {
+                    if let Some(dense) = capture.per_expert_moment(expert) {
+                        write_f32_le(&mut out, &dense)?;
+                    } else {
+                        if zeros.len() != elements {
+                            zeros = vec![0.0; elements];
+                        }
+                        write_f32_le(&mut out, &zeros)?;
+                    }
+                }
+            }
+        }
+    }
+    out.flush()?;
+    Ok(())
+}
 
 /// Writes each matrix's input second moment `mean(x x^T)` for `quantize
 /// --calibration`. Tensors that read one input share its `H`: it is stored
@@ -161,8 +337,21 @@ pub(crate) fn write_calibration(
     path: &Path,
     moments: &BTreeMap<String, Arc<mantle_engine::taps::CapturedMoments>>,
 ) -> Result<(), Error> {
+    write_calibration_with_stacked(path, moments, &BTreeMap::new())
+}
+
+/// `write_calibration` plus rank-3 stacked capture entries: pooled gate/up
+/// Hessians are written as 2-D `[cols, cols]` matrices and per-expert down
+/// Hessians as 3-D `[experts, cols, cols]` stacks streamed one expert at a
+/// time.
+pub(crate) fn write_calibration_with_stacked<'a>(
+    path: &Path,
+    moments: &'a BTreeMap<String, Arc<mantle_engine::taps::CapturedMoments>>,
+    stacked: &'a BTreeMap<String, &'a mantle_engine::taps::CapturedStacked>,
+) -> Result<(), Error> {
     let mut stored: Vec<(&str, &Arc<mantle_engine::taps::CapturedMoments>)> = Vec::new();
     let mut metadata = Map::new();
+    let mut entries: Vec<CalibEntry<'a>> = Vec::new();
     for (name, m) in moments {
         match stored.iter().find(|(_, s)| Arc::ptr_eq(s, m)) {
             Some((source, _)) => {
@@ -174,16 +363,36 @@ pub(crate) fn write_calibration(
             None => {
                 metadata.insert(format!("rows:{name}"), Value::String(m.rows.to_string()));
                 stored.push((name.as_str(), m));
+                entries.push(CalibEntry {
+                    name: name.as_str(),
+                    shape: vec![m.cols, m.cols],
+                    data: CalibData::Slice(m.h.as_slice()),
+                });
             }
         }
     }
-    write_tensors_with(
-        path,
-        stored
-            .iter()
-            .map(|(name, m)| (*name, vec![m.cols, m.cols], m.h.as_slice())),
-        metadata,
-    )
+    for (name, capture) in stacked {
+        let entry = match capture.moment_mode {
+            mantle_engine::taps::StackedMomentMode::PooledHessian => {
+                capture.pooled_h.as_deref().map(|h| CalibEntry {
+                    name: name.as_str(),
+                    shape: vec![capture.cols, capture.cols],
+                    data: CalibData::Slice(h),
+                })
+            }
+            mantle_engine::taps::StackedMomentMode::PerExpertHessian => Some(CalibEntry {
+                name: name.as_str(),
+                shape: vec![capture.experts, capture.cols, capture.cols],
+                data: CalibData::Stacked(capture),
+            }),
+            _ => None,
+        };
+        if let Some(entry) = entry {
+            entries.push(entry);
+        }
+    }
+    entries.sort_by(|a, b| a.name.cmp(b.name));
+    write_calibration_entries(path, &entries, metadata)
 }
 
 type FactorCell = OnceLock<Result<Arc<HessianFactor>, String>>;
@@ -209,9 +418,14 @@ impl Calibration {
     pub(crate) fn open(path: &Path, damp: f64, act_order: bool) -> Result<Self, Error> {
         let file = SafetensorsFile::open(path)?;
         for (name, info) in &file.tensors {
-            if info.dtype != "F32" || info.shape.len() != 2 || info.shape[0] != info.shape[1] {
+            let square = match info.shape.as_slice() {
+                [cols, rows] => cols == rows && *cols > 0,
+                [slices, cols, rows] => *slices > 0 && cols == rows && *cols > 0,
+                _ => false,
+            };
+            if info.dtype != "F32" || !square {
                 return Err(format!(
-                    "calibration {}: {name} is {} {:?}, want a square F32 matrix",
+                    "calibration {}: {name} is {} {:?}, want a square F32 matrix or per-slice stack",
                     path.display(),
                     info.dtype,
                     info.shape
@@ -255,6 +469,13 @@ impl Calibration {
 
     fn read_hessian(&self, source: &str) -> Result<(Vec<f32>, usize), Error> {
         let info = &self.file.tensors[source];
+        if info.shape.len() != 2 {
+            return Err(format!(
+                "calibration {}: {source} is a per-slice stack; use factor_slice",
+                self.path.display()
+            )
+            .into());
+        }
         let cols = usize::try_from(info.shape[0])?;
         let mut bytes = vec![0u8; usize::try_from(info.size())?];
         self.file.read_at(info.start, &mut bytes)?;
@@ -265,6 +486,55 @@ impl Calibration {
             .map(|b| f32::from_le_bytes(*b))
             .collect();
         Ok((h, cols))
+    }
+
+    fn read_hessian_slice(
+        &self,
+        source: &str,
+        slice: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, Error> {
+        let info = &self.file.tensors[source];
+        let [slices, rows, width] = info.shape.as_slice() else {
+            return Err(format!(
+                "calibration {}: {source} is not a per-slice stack",
+                self.path.display()
+            )
+            .into());
+        };
+        if *rows as usize != cols || *width as usize != cols {
+            return Err(format!(
+                "calibration {}: {source} has a {rows}-wide H, the tensor {cols} columns",
+                self.path.display()
+            )
+            .into());
+        }
+        if slice as i64 >= *slices {
+            return Err(format!(
+                "calibration {}: {source} has {slices} slices, expert {slice} is out of range",
+                self.path.display()
+            )
+            .into());
+        }
+        let elements = cols
+            .checked_mul(cols)
+            .ok_or("calibration slice too large")?;
+        let start = info
+            .start
+            .checked_add(
+                (slice as u64)
+                    .checked_mul(elements as u64 * 4)
+                    .ok_or("calibration slice too large")?,
+            )
+            .ok_or("calibration slice too large")?;
+        let mut bytes = vec![0u8; elements * 4];
+        self.file.read_at(start, &mut bytes)?;
+        Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect())
     }
 
     fn build(&self, source: &str) -> Result<HessianFactor, Error> {
@@ -284,6 +554,7 @@ impl Calibration {
     }
 
     /// The factor for `name`, or `None` when the file has nothing for it.
+    #[allow(dead_code)]
     pub(crate) fn factor(
         &self,
         name: &str,
@@ -294,6 +565,7 @@ impl Calibration {
 
     /// The block-64 RHT-transformed factor for `name` (used by `tc2`/`tc3`),
     /// or `None` when the file has nothing for it or `cols % 64 != 0`.
+    #[allow(dead_code)]
     pub(crate) fn factor_fwht64(
         &self,
         name: &str,
@@ -310,6 +582,7 @@ impl Calibration {
         )
     }
 
+    #[allow(dead_code)]
     fn factor_cached(
         &self,
         name: &str,
@@ -320,7 +593,15 @@ impl Calibration {
         let Some(source) = self.source(name) else {
             return Ok(None);
         };
-        let width = self.file.tensors[source].shape[0];
+        let info = &self.file.tensors[source];
+        if info.shape.len() != 2 {
+            return Err(format!(
+                "calibration {}: {name} is a per-slice 3-D stack; use factor_slice",
+                self.path.display()
+            )
+            .into());
+        }
+        let width = info.shape[0];
         if usize::try_from(width)? != cols {
             return Err(format!(
                 "calibration {}: {name} has a {width}-wide H, the tensor {cols} columns",
@@ -333,6 +614,104 @@ impl Calibration {
             .as_ref()
             .map(|factor| Some(Arc::clone(factor)))
             .map_err(|err| err.clone().into())
+    }
+
+    fn factor_slice_cached(
+        &self,
+        name: &str,
+        slice: usize,
+        cols: usize,
+        fwht: bool,
+    ) -> Result<Option<Cow<'_, HessianFactor>>, Error> {
+        let Some(source) = self.source(name) else {
+            return Ok(None);
+        };
+        let info = &self.file.tensors[source];
+        match info.shape.as_slice() {
+            [rows, width] => {
+                if *rows as usize != cols || *width as usize != cols {
+                    return Err(format!(
+                        "calibration {}: {name} has a {width}-wide H, the tensor {cols} columns",
+                        self.path.display()
+                    )
+                    .into());
+                }
+                let cell = if fwht {
+                    &self.factors[source].fwht64
+                } else {
+                    &self.factors[source].original
+                };
+                let factor = cell
+                    .get_or_init(|| {
+                        let built = if fwht {
+                            self.build_fwht64(source)
+                        } else {
+                            self.build(source)
+                        };
+                        built.map(Arc::new).map_err(|e| e.to_string())
+                    })
+                    .as_ref()
+                    .map_err(|err| err.clone())?;
+                Ok(Some(Cow::Borrowed(factor.as_ref())))
+            }
+            [slices, rows, width] => {
+                if *rows as usize != cols || *width as usize != cols {
+                    return Err(format!(
+                        "calibration {}: {name} has a {width}-wide H, the tensor {cols} columns",
+                        self.path.display()
+                    )
+                    .into());
+                }
+                if slice as i64 >= *slices {
+                    return Err(format!(
+                        "calibration {}: {name} has {slices} slices, expert {slice} is out of range",
+                        self.path.display()
+                    )
+                    .into());
+                }
+                let h = self.read_hessian_slice(source, slice, cols)?;
+                let factor = if fwht {
+                    let h_rht = mcf::transform_hessian_fwht64(&h, cols).map_err(|err| {
+                        format!("calibration {}: {source}: {err}", self.path.display())
+                    })?;
+                    HessianFactor::from_hessian(&h_rht, cols, self.damp, false)
+                } else {
+                    HessianFactor::from_hessian(&h, cols, self.damp, self.act_order)
+                }
+                .map_err(|err| format!("calibration {}: {source}: {err}", self.path.display()))?;
+                Ok(Some(Cow::Owned(factor)))
+            }
+            _ => Err(format!(
+                "calibration {}: {name} has unsupported shape {:?}",
+                self.path.display(),
+                info.shape
+            )
+            .into()),
+        }
+    }
+
+    /// The factor for slice `slice` of `name`: a 2-D entry is shared across
+    /// slices, a 3-D entry is built from that expert's slice.
+    pub(crate) fn factor_slice(
+        &self,
+        name: &str,
+        slice: usize,
+        cols: usize,
+    ) -> Result<Option<Cow<'_, HessianFactor>>, Error> {
+        self.factor_slice_cached(name, slice, cols, false)
+    }
+
+    /// The block-64 RHT-transformed per-slice factor for `tc2`/`tc3`.
+    pub(crate) fn factor_fwht64_slice(
+        &self,
+        name: &str,
+        slice: usize,
+        cols: usize,
+    ) -> Result<Option<Cow<'_, HessianFactor>>, Error> {
+        if !cols.is_multiple_of(mcf::TC_BLOCK_SIZE) {
+            return Ok(None);
+        }
+        self.factor_slice_cached(name, slice, cols, true)
     }
 }
 
@@ -389,8 +768,8 @@ mod tests {
         let raw = SafetensorsFile::open(&path).unwrap();
         assert_eq!(raw.tensors["b.weight"].shape, vec![4]);
         let read = read(&path).unwrap();
-        assert_eq!(read["a.weight"], vec![1.0; 3]);
-        assert_eq!(read["b.weight"], vec![FLOOR, 1.0, 2.0, 1.0]);
+        assert_eq!(read["a.weight"].slice(0), Some(&[1.0f32; 3][..]));
+        assert_eq!(read["b.weight"].slice(0), Some(&[FLOOR, 1.0, 2.0, 1.0][..]));
 
         let mut bad = BTreeMap::new();
         bad.insert("z".to_string(), vec![0.0; 4]);
