@@ -81,6 +81,34 @@ pub struct CompareArgs {
     /// Override the tokenizer_config.json path
     #[arg(long = "tokenizer-config")]
     pub tokenizer_config: Option<PathBuf>,
+
+    /// Sampler (denoising) steps per diffusion block (Sigma only)
+    #[arg(long = "denoise-steps", visible_aliases = ["sampler-steps"], value_name = "N")]
+    pub denoise_steps: Option<usize>,
+
+    /// Tokens decoded per diffusion block (Sigma only)
+    #[arg(long = "block-length", value_name = "N")]
+    pub block_length: Option<usize>,
+
+    /// Diffusion transition: `ddpm`, `ddim` or `fresh_x0` (Sigma only)
+    #[arg(long = "sampler", value_name = "SAMPLER")]
+    pub sampler: Option<String>,
+
+    /// Gamma grid: `log_snr` or `edm_sigma` (Sigma only)
+    #[arg(long = "time-schedule", value_name = "GRID")]
+    pub time_schedule: Option<String>,
+
+    /// Classifier-free guidance weight; 1 disables the second pass (Sigma only)
+    #[arg(long = "cfg", value_name = "W")]
+    pub cfg: Option<f64>,
+
+    /// Score temperature: divides epsilon; 1 is off (Sigma only)
+    #[arg(long = "score-temp", value_name = "T")]
+    pub score_temp: Option<f64>,
+
+    /// Noise seed for diffusion sampling (Sigma only; default 0)
+    #[arg(long, value_name = "SEED")]
+    pub seed: Option<u64>,
 }
 
 /// Summary of the per-position divergence from the reference.
@@ -120,6 +148,13 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
     let text = std::fs::read_to_string(&text_file)
         .map_err(|e| format!("compare: {}: {e}", text_file.display()))?;
+
+    if mantle_engine::loader::open_container(&reference)
+        .is_ok_and(|info| info.spec.name == "nemotron_labs_sigma")
+    {
+        return run_sigma_compare(&args, &reference, &text);
+    }
+
     if args.max_tokens < 2 {
         return Err("compare: --max-tokens must be at least 2".into());
     }
@@ -775,6 +810,307 @@ fn read_ref_cache(
     Ok((tokens, reference))
 }
 
+// ---------------------------------------------------------------------------
+// Sigma (block-diffusion) comparison
+// ---------------------------------------------------------------------------
+//
+// The dense path above scores next-token predictions one position at a time.
+// A diffusion checkpoint does not next-token predict: it denoises a block of
+// rows over several sampler steps and commits the block at once. The
+// comparison therefore runs both models through the same sampler with the
+// same noise seed and reports two things:
+//
+// - Committed-token agreement: the fraction of generated token positions
+//   where both models committed the same id, plus the first divergence.
+// - Per-NFE logit error: max and mean absolute difference of the conditional
+//   logits at each denoiser call, captured through `StepObserver`. Once the
+//   committed prefixes diverge the noise state diverges with them, so logit
+//   comparisons past the first divergence compare different states and are
+//   reported separately.
+
+use mantle_engine::diffusion::{Denoise, SplitMix64Noise, StepObserver};
+
+/// One denoiser call's captured conditional logits.
+struct CapturedStep {
+    block: usize,
+    step: usize,
+    logits: Vec<f32>,
+}
+
+/// [`StepObserver`] that records the conditional logits of every denoiser
+/// call. `needs_logits` returns `true` so the backend populates `out.logits`
+/// on intermediate steps, not only the readout step.
+struct CaptureObserver {
+    steps: Vec<CapturedStep>,
+}
+
+impl StepObserver for CaptureObserver {
+    fn on_step(&mut self, block: usize, step: usize, _gamma: f64, out: &Denoise, _z: &[f64]) {
+        if !out.logits.is_empty() {
+            self.steps.push(CapturedStep {
+                block,
+                step,
+                logits: out.logits.clone(),
+            });
+        }
+    }
+
+    fn needs_logits(&self) -> bool {
+        true
+    }
+}
+
+/// Summary of a Sigma diffusion comparison.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+pub struct SigmaCompareStats {
+    pub prompt_tokens: usize,
+    pub generated_tokens: usize,
+    pub committed_agree: f64,
+    pub first_divergence: Option<usize>,
+    pub compared_nfes: usize,
+    pub max_logit_diff: f64,
+    pub mean_logit_diff: f64,
+}
+
+/// Runs `mantle compare` for a Sigma (nemotron_labs_sigma) reference.
+fn run_sigma_compare(
+    args: &CompareArgs,
+    reference: &Path,
+    text: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::sigma::{Request as SigmaRequest, load_prepared};
+    use crate::verify::VerifyPolicy;
+
+    if args.ref_cache.is_some() {
+        return Err("compare: --ref-cache is not supported for Sigma checkpoints".into());
+    }
+    if args.positions.is_some() {
+        return Err("compare: --positions is not supported for Sigma checkpoints".into());
+    }
+
+    let tokenizer_paths = TokenizerPaths {
+        tokenizer_json: args.tokenizer_json.clone(),
+        tokenizer_config: args.tokenizer_config.clone(),
+    };
+    let request = SigmaRequest {
+        mode: "diffusion".to_string(),
+        denoise_steps: args.denoise_steps,
+        block_length: args.block_length,
+        sampler: args.sampler.clone(),
+        time_schedule: args.time_schedule.clone(),
+        cfg: args.cfg,
+        score_temp: args.score_temp,
+        last_step: None,
+        gamma_bounds: None,
+        stop_strings: Vec::new(),
+        show_progress: false,
+    };
+    let seed = args.seed.unwrap_or(0);
+    let max_new = if args.max_tokens < 0 {
+        128usize
+    } else {
+        args.max_tokens as usize
+    };
+
+    eprintln!("compare: loading Sigma reference {}", reference.display());
+    let ref_prepared = load_prepared(
+        reference,
+        &request,
+        &args.backend,
+        "f32",
+        None,
+        false,
+        false,
+        false,
+        VerifyPolicy::Auto,
+        None,
+        &tokenizer_paths,
+    )?
+    .ok_or("compare: reference is not a Sigma checkpoint")?;
+
+    let prompt_ids: Vec<i32> = ref_prepared
+        .tokenizer
+        .encode(text)?
+        .into_iter()
+        .map(|id| id as i32)
+        .collect();
+    if prompt_ids.is_empty() {
+        return Err("compare: prompt encodes to zero tokens".into());
+    }
+
+    let (ref_tokens, ref_steps) = run_sigma_capture(ref_prepared, &prompt_ids, max_new, seed)?;
+
+    let batch_mode = args.jsonl || args.model.len() > 1;
+    for model_path in &args.model {
+        eprintln!("compare: loading Sigma candidate {}", model_path.display());
+        let cand_prepared = load_prepared(
+            model_path,
+            &request,
+            &args.backend,
+            "f32",
+            None,
+            false,
+            false,
+            false,
+            VerifyPolicy::Auto,
+            None,
+            &tokenizer_paths,
+        )?
+        .ok_or_else(|| {
+            format!(
+                "compare: {} is not a Sigma checkpoint",
+                model_path.display()
+            )
+        })?;
+
+        let cand_prompt: Vec<i32> = cand_prepared
+            .tokenizer
+            .encode(text)?
+            .into_iter()
+            .map(|id| id as i32)
+            .collect();
+        if cand_prompt != prompt_ids {
+            return Err(format!(
+                "compare: {}: tokenizers disagree on the prompt; models are not comparable",
+                model_path.display()
+            )
+            .into());
+        }
+
+        let (cand_tokens, cand_steps) =
+            run_sigma_capture(cand_prepared, &prompt_ids, max_new, seed)?;
+        let mut stats = compare_sigma_runs(&ref_tokens, &ref_steps, &cand_tokens, &cand_steps);
+        stats.prompt_tokens = prompt_ids.len();
+
+        if batch_mode {
+            let row = serde_json::json!({
+                "model": model_path.display().to_string(),
+                "prompt_tokens": stats.prompt_tokens,
+                "generated_tokens": stats.generated_tokens,
+                "committed_agree": stats.committed_agree,
+                "first_divergence": stats.first_divergence,
+                "compared_nfes": stats.compared_nfes,
+                "max_logit_diff": stats.max_logit_diff,
+                "mean_logit_diff": stats.mean_logit_diff,
+            });
+            println!("{row}");
+        } else {
+            println!("model            {}", model_path.display());
+            println!("prompt tokens    {}", stats.prompt_tokens);
+            println!("generated tokens {}", stats.generated_tokens);
+            println!("committed agree  {:.2}%", 100.0 * stats.committed_agree);
+            match stats.first_divergence {
+                Some(at) => println!("first divergence at token {at}"),
+                None => println!("first divergence none"),
+            }
+            println!("compared NFEs    {}", stats.compared_nfes);
+            println!("max logit diff   {:.6}", stats.max_logit_diff);
+            println!("mean logit diff  {:.6}", stats.mean_logit_diff);
+        }
+
+        if let Some(path) = &args.json {
+            let body = serde_json::to_string_pretty(&stats)?;
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, format!("{body}\n"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs one Sigma session through the diffusion sampler, returning the
+/// committed tokens and the per-NFE captured logits.
+fn run_sigma_capture(
+    prepared: crate::sigma::PreparedSigma,
+    prompt_ids: &[i32],
+    max_new: usize,
+    seed: u64,
+) -> Result<(Vec<i32>, Vec<CapturedStep>), Box<dyn std::error::Error>> {
+    let mut session = prepared.backend.into_session();
+    let mut noise = SplitMix64Noise::new(seed);
+    let mut observer = CaptureObserver { steps: Vec::new() };
+    let mut on_block = |_block: &[i32]| true;
+    let sample = prepared.sample.clone();
+    let (committed, _stats) = session.generate_with_observer(
+        prompt_ids,
+        max_new,
+        &sample,
+        &mut noise,
+        &mut on_block,
+        &mut observer,
+    )?;
+    Ok((committed, observer.steps))
+}
+
+/// Compares two Sigma runs. Committed-token agreement covers the full
+/// generated sequence. Per-NFE logit error compares step-by-step and stops at
+/// the first step whose block or step index differs, or whose logit shape
+/// differs; past the first committed-token divergence the noise states have
+/// diverged too, so those logits compare different states.
+fn compare_sigma_runs(
+    ref_tokens: &[i32],
+    ref_steps: &[CapturedStep],
+    cand_tokens: &[i32],
+    cand_steps: &[CapturedStep],
+) -> SigmaCompareStats {
+    let total = ref_tokens.len().min(cand_tokens.len());
+    let mut agree = 0usize;
+    let mut first_divergence = None;
+    for i in 0..total {
+        if ref_tokens[i] == cand_tokens[i] {
+            agree += 1;
+        } else if first_divergence.is_none() {
+            first_divergence = Some(i);
+        }
+    }
+    if ref_tokens.len() != cand_tokens.len() && first_divergence.is_none() {
+        first_divergence = Some(total);
+    }
+    let committed_agree = if total > 0 {
+        agree as f64 / total as f64
+    } else {
+        1.0
+    };
+
+    let mut compared_nfes = 0usize;
+    let mut max_diff = 0.0f64;
+    let mut sum_diff = 0.0f64;
+    let mut count = 0usize;
+    for (ref_step, cand_step) in ref_steps.iter().zip(cand_steps.iter()) {
+        if ref_step.block != cand_step.block
+            || ref_step.step != cand_step.step
+            || ref_step.logits.len() != cand_step.logits.len()
+        {
+            break;
+        }
+        compared_nfes += 1;
+        for (a, b) in ref_step.logits.iter().zip(cand_step.logits.iter()) {
+            let diff = f64::from((*a - *b).abs());
+            if diff > max_diff {
+                max_diff = diff;
+            }
+            sum_diff += diff;
+            count += 1;
+        }
+    }
+    let mean_diff = if count > 0 {
+        sum_diff / count as f64
+    } else {
+        0.0
+    };
+
+    SigmaCompareStats {
+        prompt_tokens: 0,
+        generated_tokens: total,
+        committed_agree,
+        first_divergence,
+        compared_nfes,
+        max_logit_diff: max_diff,
+        mean_logit_diff: mean_diff,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1039,5 +1375,193 @@ mod tests {
             cli.compare.tokenizer_config.as_deref(),
             Some(Path::new("tok/tokenizer_config.json"))
         );
+    }
+
+    // -- Sigma diffusion comparison tests --
+
+    fn step(block: usize, step: usize, logits: Vec<f32>) -> CapturedStep {
+        CapturedStep {
+            block,
+            step,
+            logits,
+        }
+    }
+
+    #[test]
+    fn sigma_compare_identical_runs_agree_completely() {
+        let tokens = vec![1, 2, 3, 4];
+        let steps = vec![
+            step(0, 0, vec![0.1, 0.2, 0.3]),
+            step(0, 1, vec![0.4, 0.5, 0.6]),
+        ];
+        let stats = compare_sigma_runs(&tokens, &steps, &tokens, &steps);
+        assert_eq!(stats.committed_agree, 1.0);
+        assert_eq!(stats.first_divergence, None);
+        assert_eq!(stats.generated_tokens, 4);
+        assert_eq!(stats.compared_nfes, 2);
+        assert_eq!(stats.max_logit_diff, 0.0);
+        assert_eq!(stats.mean_logit_diff, 0.0);
+    }
+
+    #[test]
+    fn sigma_compare_detects_first_divergence() {
+        let ref_tokens = vec![1, 2, 3, 4, 5];
+        let cand_tokens = vec![1, 2, 9, 4, 5];
+        let steps = vec![step(0, 0, vec![0.1, 0.2])];
+        let stats = compare_sigma_runs(&ref_tokens, &steps, &cand_tokens, &steps);
+        assert_eq!(stats.first_divergence, Some(2));
+        assert_eq!(stats.committed_agree, 0.8); // 4 of 5 agree
+    }
+
+    #[test]
+    fn sigma_compare_length_mismatch_is_divergence() {
+        let ref_tokens = vec![1, 2, 3];
+        let cand_tokens = vec![1, 2];
+        let steps = vec![step(0, 0, vec![0.1])];
+        let stats = compare_sigma_runs(&ref_tokens, &steps, &cand_tokens, &steps);
+        assert_eq!(stats.first_divergence, Some(2));
+        assert_eq!(stats.generated_tokens, 2);
+        assert_eq!(stats.committed_agree, 1.0); // all compared positions agree
+    }
+
+    #[test]
+    fn sigma_compare_logit_diff_accumulates() {
+        let tokens = vec![1, 2];
+        let ref_steps = vec![
+            step(0, 0, vec![1.0, 2.0, 3.0]),
+            step(0, 1, vec![0.0, 0.0, 0.0]),
+        ];
+        let cand_steps = vec![
+            step(0, 0, vec![1.5, 1.0, 3.0]),
+            step(0, 1, vec![0.1, -0.1, 0.0]),
+        ];
+        let stats = compare_sigma_runs(&tokens, &ref_steps, &tokens, &cand_steps);
+        assert_eq!(stats.compared_nfes, 2);
+        // diffs: |1.0-1.5|=0.5, |2.0-1.0|=1.0, |3.0-3.0|=0.0,
+        //        |0.0-0.1|=0.1, |0.0-(-0.1)|=0.1, |0.0-0.0|=0.0
+        assert!((stats.max_logit_diff - 1.0).abs() < 1e-6);
+        assert!((stats.mean_logit_diff - 1.7 / 6.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sigma_compare_stops_at_shape_mismatch() {
+        let tokens = vec![1, 2];
+        let ref_steps = vec![step(0, 0, vec![1.0, 2.0]), step(0, 1, vec![3.0, 4.0])];
+        let cand_steps = vec![
+            step(0, 0, vec![1.0, 2.0]),
+            step(0, 1, vec![3.0]), // different length
+        ];
+        let stats = compare_sigma_runs(&tokens, &ref_steps, &tokens, &cand_steps);
+        assert_eq!(stats.compared_nfes, 1); // stops at the mismatched step
+    }
+
+    #[test]
+    fn sigma_compare_empty_runs() {
+        let stats = compare_sigma_runs(&[], &[], &[], &[]);
+        assert_eq!(stats.committed_agree, 1.0);
+        assert_eq!(stats.first_divergence, None);
+        assert_eq!(stats.generated_tokens, 0);
+        assert_eq!(stats.compared_nfes, 0);
+    }
+
+    #[test]
+    fn capture_observer_collects_logits() {
+        use mantle_engine::diffusion::Denoise;
+        let mut observer = CaptureObserver { steps: Vec::new() };
+        let out = Denoise {
+            logits: vec![1.0, 2.0, 3.0],
+            argmax: vec![2],
+            x_cond: vec![],
+            x_guided: vec![],
+            nfe: 1,
+            h: vec![],
+            hidden: vec![],
+        };
+        observer.on_step(0, 0, 0.5, &out, &[]);
+        observer.on_step(0, 1, 0.3, &out, &[]);
+        assert_eq!(observer.steps.len(), 2);
+        assert_eq!(observer.steps[0].block, 0);
+        assert_eq!(observer.steps[0].step, 0);
+        assert_eq!(observer.steps[0].logits, vec![1.0, 2.0, 3.0]);
+        assert!(observer.needs_logits());
+    }
+
+    #[test]
+    fn capture_observer_skips_empty_logits() {
+        use mantle_engine::diffusion::Denoise;
+        let mut observer = CaptureObserver { steps: Vec::new() };
+        let out = Denoise {
+            logits: vec![], // Mean-only step: no logits populated
+            argmax: vec![],
+            x_cond: vec![0.0; 4],
+            x_guided: vec![0.0; 4],
+            nfe: 1,
+            h: vec![],
+            hidden: vec![],
+        };
+        observer.on_step(0, 0, 0.5, &out, &[]);
+        assert_eq!(observer.steps.len(), 0);
+    }
+
+    #[test]
+    fn sigma_compare_args_accept_diffusion_flags() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            compare: CompareArgs,
+        }
+
+        let cli = Cli::try_parse_from([
+            "mantle",
+            "ref.mcf",
+            "text.txt",
+            "cand.mcf",
+            "--denoise-steps",
+            "16",
+            "--block-length",
+            "32",
+            "--sampler",
+            "ddim",
+            "--time-schedule",
+            "log_snr",
+            "--cfg",
+            "3.0",
+            "--score-temp",
+            "0.3",
+            "--seed",
+            "42",
+        ])
+        .expect("parse compare args with diffusion flags");
+        assert_eq!(cli.compare.denoise_steps, Some(16));
+        assert_eq!(cli.compare.block_length, Some(32));
+        assert_eq!(cli.compare.sampler.as_deref(), Some("ddim"));
+        assert_eq!(cli.compare.time_schedule.as_deref(), Some("log_snr"));
+        assert_eq!(cli.compare.cfg, Some(3.0));
+        assert_eq!(cli.compare.score_temp, Some(0.3));
+        assert_eq!(cli.compare.seed, Some(42));
+    }
+
+    #[test]
+    fn sigma_compare_args_sampler_steps_alias() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            compare: CompareArgs,
+        }
+
+        let cli = Cli::try_parse_from([
+            "mantle",
+            "ref.mcf",
+            "text.txt",
+            "cand.mcf",
+            "--sampler-steps",
+            "8",
+        ])
+        .expect("parse --sampler-steps alias");
+        assert_eq!(cli.compare.denoise_steps, Some(8));
     }
 }
