@@ -13,6 +13,7 @@ use crate::normalizer::{self, Normalizer, NormalizerSpec};
 use crate::pretok::{self, PreTokenizer, PreTokenizerSpec};
 use crate::regex_compat::{self, GPT2_PATTERN};
 use crate::special::{self, SpecialTrie};
+use crate::tiktoken;
 
 /// A loaded Hugging Face BPE tokenizer.
 pub struct Tokenizer {
@@ -115,6 +116,110 @@ impl Tokenizer {
             ignore_merges: tj.model.ignore_merges,
             unnormalized_added,
             normalized_added,
+            added_ids,
+        })
+    }
+
+    /// Loads a tokenizer from a tiktoken `.model` rank file and a
+    /// `tokenizer_config.json` payload.
+    ///
+    /// The rank file provides the base vocabulary and BPE merge priorities.
+    /// Special tokens (BOS, EOS, additional special tokens) are appended after
+    /// the highest base rank, using explicit `*_token_id` values from the
+    /// config when present. The pre-tokenizer pattern comes from the config's
+    /// `pretokenize_regex`, falling back to the GPT-2 pattern.
+    ///
+    /// Remote code (`auto_map`, `tokenization_*.py`) is never executed.
+    pub fn from_tiktoken(tiktoken_model: &[u8], tokenizer_config: &[u8]) -> Result<Self, Error> {
+        let entries = tiktoken::parse_rank_file(tiktoken_model)?;
+        let (mut encoder, mut decoder, bpe_ranks) = tiktoken::build_tables(&entries)?;
+        let byte_maps = ByteMaps::new();
+        let cfg = RawConfig::parse(tokenizer_config);
+
+        let mut next_id = u32::try_from(decoder.len())
+            .map_err(|_| Error::LimitExceeded("tiktoken vocab too large for u32 ids"))?;
+        let mut special_entries: Vec<(Vec<u8>, u32)> = Vec::new();
+        let mut added_ids: HashSet<u32> = HashSet::new();
+
+        let bos_id = add_tiktoken_special(
+            cfg.bos_token.as_deref().unwrap_or(""),
+            cfg.bos_token_id,
+            &byte_maps,
+            &mut encoder,
+            &mut decoder,
+            &mut next_id,
+            &mut special_entries,
+            &mut added_ids,
+        );
+        let eos_id = add_tiktoken_special(
+            cfg.eos_token.as_deref().unwrap_or(""),
+            cfg.eos_token_id,
+            &byte_maps,
+            &mut encoder,
+            &mut decoder,
+            &mut next_id,
+            &mut special_entries,
+            &mut added_ids,
+        );
+        let unk_id = add_tiktoken_special(
+            cfg.unk_token.as_deref().unwrap_or(""),
+            cfg.unk_token_id,
+            &byte_maps,
+            &mut encoder,
+            &mut decoder,
+            &mut next_id,
+            &mut special_entries,
+            &mut added_ids,
+        );
+        add_tiktoken_special(
+            cfg.pad_token.as_deref().unwrap_or(""),
+            cfg.pad_token_id,
+            &byte_maps,
+            &mut encoder,
+            &mut decoder,
+            &mut next_id,
+            &mut special_entries,
+            &mut added_ids,
+        );
+        for token in cfg.additional_special_tokens.iter().flatten() {
+            add_tiktoken_special(
+                token,
+                None,
+                &byte_maps,
+                &mut encoder,
+                &mut decoder,
+                &mut next_id,
+                &mut special_entries,
+                &mut added_ids,
+            );
+        }
+
+        let pattern = match &cfg.pretokenize_regex {
+            Some(regex) if !regex.is_empty() => regex_compat::compile(regex)?,
+            _ => regex_compat::compile(GPT2_PATTERN)?,
+        };
+
+        let unnormalized_added = SpecialTrie::from_entries(&special_entries);
+
+        Ok(Self {
+            encoder,
+            decoder,
+            bpe: BpeModel::new(bpe_ranks),
+            byte_maps,
+            pattern,
+            pre_tokenizer: None,
+            normalizer: None,
+            decoder_replacements: Vec::new(),
+            byte_fallback: false,
+            decoder_byte_fallback: false,
+            add_bos: cfg.add_bos_token.unwrap_or(false),
+            add_eos: cfg.add_eos_token.unwrap_or(false),
+            bos_id,
+            eos_id,
+            unk_id,
+            ignore_merges: false,
+            unnormalized_added,
+            normalized_added: SpecialTrie::default(),
             added_ids,
         })
     }
@@ -367,6 +472,39 @@ impl TokenizerConfig {
             .map(String::as_str)
             .unwrap_or("")
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_tiktoken_special(
+    token: &str,
+    explicit_id: Option<i64>,
+    byte_maps: &ByteMaps,
+    encoder: &mut HashMap<String, u32>,
+    decoder: &mut Vec<String>,
+    next_id: &mut u32,
+    special_entries: &mut Vec<(Vec<u8>, u32)>,
+    added_ids: &mut HashSet<u32>,
+) -> Option<u32> {
+    if token.is_empty() {
+        return None;
+    }
+    let id = match explicit_id {
+        Some(raw) if raw >= 0 => u32::try_from(raw).ok()?,
+        _ => {
+            let id = *next_id;
+            *next_id = next_id.saturating_add(1);
+            id
+        }
+    };
+    if id as usize >= decoder.len() {
+        decoder.resize(id as usize + 1, String::new());
+    }
+    let encoded = byte_maps.byte_encode(token.as_bytes());
+    encoder.insert(encoded.clone(), id);
+    decoder[id as usize] = encoded;
+    special_entries.push((token.as_bytes().to_vec(), id));
+    added_ids.insert(id);
+    Some(id)
 }
 
 fn resolve_loader(

@@ -17,6 +17,7 @@ pub enum TokenizerSourceError {
     },
     Mcf(mcf::McfError),
     MissingTokenizerJson,
+    MissingTokenizer,
 }
 
 impl std::fmt::Display for TokenizerSourceError {
@@ -29,6 +30,10 @@ impl std::fmt::Display for TokenizerSourceError {
             Self::MissingTokenizerJson => write!(
                 f,
                 "tokenizer.json not found in MCF (use --tokenizer-json to override)"
+            ),
+            Self::MissingTokenizer => write!(
+                f,
+                "no tokenizer found in MCF (need tokenizer.json or tiktoken.model; use --tokenizer-json or --tiktoken-model to override)"
             ),
         }
     }
@@ -47,6 +52,21 @@ impl From<mcf::McfError> for TokenizerSourceError {
 pub struct TokenizerPaths {
     pub tokenizer_json: Option<PathBuf>,
     pub tokenizer_config: Option<PathBuf>,
+    pub tiktoken_model: Option<PathBuf>,
+}
+
+/// The tokenizer payload source: either a HF `tokenizer.json` or a tiktoken
+/// `.model` rank file, each with its `tokenizer_config.json`.
+#[derive(Clone, Debug)]
+pub enum TokenizerSource {
+    Hf {
+        tokenizer_json: Vec<u8>,
+        tokenizer_config: Vec<u8>,
+    },
+    Tiktoken {
+        tiktoken_model: Vec<u8>,
+        tokenizer_config: Vec<u8>,
+    },
 }
 
 fn read_file(path: &Path) -> Result<Vec<u8>, TokenizerSourceError> {
@@ -84,6 +104,52 @@ pub fn load_tokenizer_bytes(
         None => read_section(file, SectionType::TOKENIZER_CONFIG_JSON)?,
     };
     Ok((tok_json, tok_cfg))
+}
+
+/// Returns the tokenizer payload from the container, preferring an explicit
+/// `--tiktoken-model` or `--tokenizer-json` override, then the tiktoken
+/// section, then the HF `tokenizer.json` section.
+pub fn load_tokenizer_source(
+    file: &File,
+    paths: &TokenizerPaths,
+) -> Result<TokenizerSource, TokenizerSourceError> {
+    let tok_cfg = match &paths.tokenizer_config {
+        Some(cfg) => read_file(cfg)?,
+        None => read_section(file, SectionType::TOKENIZER_CONFIG_JSON)?,
+    };
+
+    if let Some(path) = &paths.tiktoken_model {
+        let model = read_file(path)?;
+        return Ok(TokenizerSource::Tiktoken {
+            tiktoken_model: model,
+            tokenizer_config: tok_cfg,
+        });
+    }
+    if let Some(path) = &paths.tokenizer_json {
+        let json = read_file(path)?;
+        return Ok(TokenizerSource::Hf {
+            tokenizer_json: json,
+            tokenizer_config: tok_cfg,
+        });
+    }
+
+    let tiktoken = read_section(file, SectionType::TIKTOKEN_MODEL)?;
+    if !tiktoken.is_empty() {
+        return Ok(TokenizerSource::Tiktoken {
+            tiktoken_model: tiktoken,
+            tokenizer_config: tok_cfg,
+        });
+    }
+
+    let tok_json = read_section(file, SectionType::TOKENIZER_JSON)?;
+    if !tok_json.is_empty() {
+        return Ok(TokenizerSource::Hf {
+            tokenizer_json: tok_json,
+            tokenizer_config: tok_cfg,
+        });
+    }
+
+    Err(TokenizerSourceError::MissingTokenizer)
 }
 
 #[cfg(test)]
@@ -127,6 +193,7 @@ mod tests {
         let paths = TokenizerPaths {
             tokenizer_json: Some(json_path.clone()),
             tokenizer_config: Some(cfg_path.clone()),
+            tiktoken_model: None,
         };
         let (json2, cfg2) = load_tokenizer_bytes(&file, &paths).unwrap();
         assert_eq!(json2, tok_json);
@@ -145,6 +212,7 @@ mod tests {
         let paths = TokenizerPaths {
             tokenizer_json: Some(PathBuf::from("/nonexistent/tokenizer.json")),
             tokenizer_config: None,
+            tiktoken_model: None,
         };
         assert!(matches!(
             load_tokenizer_bytes(&file, &paths),
