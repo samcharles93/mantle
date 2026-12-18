@@ -959,6 +959,7 @@ pub(crate) fn stream_turn(
     };
     let mut answer = String::new();
     let mut reasoning_text = String::new();
+    let mut ended_inside_thinking = false;
     let ran = if cli.reasoning_format.eq_ignore_ascii_case("none") {
         let mut ran = run(&mut |text| output.content(text))?;
         answer = std::mem::take(&mut ran.result.generated_text);
@@ -997,10 +998,18 @@ pub(crate) fn stream_turn(
         for delta in splitter.flush() {
             route(delta.kind, &delta.text);
         }
+        ended_inside_thinking = splitter.ended_inside_thinking();
         ran?
     };
     output.finish_content();
     output.end_thinking();
+    if ended_inside_thinking && answer.trim().is_empty() && !reasoning_text.trim().is_empty() {
+        style::notice(&format!(
+            "the token budget ran out inside a thinking block ({} reasoning tokens, no answer). \
+             Increase --max-tokens (or -n) to let the model finish.",
+            output.thought_tokens(),
+        ));
+    }
     let stats = ran.result.stats;
     let rate = |tokens: usize, secs: f64| {
         if secs > 0.0 {
