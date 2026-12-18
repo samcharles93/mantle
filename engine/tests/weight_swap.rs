@@ -10,6 +10,7 @@ use mantle_engine::generate::Model;
 use mantle_engine::loader::{LoadOptions, load_model, weight_from_mat};
 use mantle_engine::model::{Mat, ModelFile};
 use mantle_engine::runner::Runner;
+use mantle_engine::runtime::StackedMat;
 use mcf::DType;
 
 const TOKENS: [i32; 3] = [5, 9, 2];
@@ -127,6 +128,57 @@ fn a_swapped_weight_changes_the_logits_and_restoring_it_undoes_that() {
     let mut restored = Runner::load(instance).expect("restored runner");
     assert_eq!(
         logits(&mut restored),
+        want,
+        "restoring {name} did not undo it"
+    );
+}
+
+fn qwen4_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../oracle/qwen4_moe/tiny-model/tiny.mcf")
+}
+
+fn qwen4_runner() -> Runner {
+    let instance = load_model(qwen4_fixture(), 16, &LoadOptions::default()).expect("load");
+    Runner::load(instance).expect("runner")
+}
+
+fn qwen4_logits(runner: &mut Runner) -> Vec<f32> {
+    runner.reset();
+    let mut last = Vec::new();
+    for token in [1, 2, 3] {
+        last = runner.forward_token(token).expect("forward");
+    }
+    last
+}
+
+#[test]
+fn a_stacked_weight_swap_changes_logits_and_restoring_undoes_it() {
+    let mut plain = qwen4_runner();
+    let want = qwen4_logits(&mut plain);
+    let name = "model.language_model.layers.0.mlp.experts.gate_up_proj";
+    let mut instance = plain.into_instance();
+    let slot = instance
+        .stacked_slots_named(name)
+        .pop()
+        .expect("stacked slot");
+    let rows = slot.experts * slot.rows_per_expert;
+    let cols = slot.cols;
+    let zeros = Mat::from_owned_raw(rows, cols, DType::F32, vec![0u8; rows * cols * 4])
+        .expect("zero stack");
+    let original = std::mem::replace(slot.weight, StackedMat::Dense(zeros));
+    let mut swapped = Runner::load(instance).expect("swapped runner");
+    let got = qwen4_logits(&mut swapped);
+    assert_ne!(got, want, "zeroing {name} left logits unchanged");
+
+    let mut instance = swapped.into_instance();
+    *instance
+        .stacked_slots_named(name)
+        .pop()
+        .expect("stacked slot")
+        .weight = original;
+    let mut restored = Runner::load(instance).expect("restored runner");
+    assert_eq!(
+        qwen4_logits(&mut restored),
         want,
         "restoring {name} did not undo it"
     );

@@ -392,27 +392,29 @@ pub(crate) fn render_corpus_for_path(
             tokenizer_config,
         ),
     };
-    let hf_cfg = match file.section(SectionType::HF_CONFIG_JSON) {
-        Some(section) => file.read_section(section)?,
-        None => Vec::new(),
-    };
+    let hf_cfg = file
+        .read_metadata_section(SectionType::HF_CONFIG_JSON)?
+        .unwrap_or_default();
     render_corpus_with_configs(&tokenizer, &tok_cfg, &hf_cfg, preset)
 }
 
-/// Renders the built-in preset corpus for the container's chat template.
+/// Renders the built-in preset corpus for the container's chat template,
+/// taking tokenizer config overrides from `paths`.
 pub(crate) fn render_corpus_for_container(
     file: &File,
+    paths: &TokenizerPaths,
     tokenizer: &Tokenizer,
     preset: CorpusPreset,
 ) -> Result<String, Box<dyn Error>> {
-    let read = |ty: SectionType| -> Result<Vec<u8>, Box<dyn Error>> {
-        match file.section(ty) {
-            Some(section) => Ok(file.read_section(section)?),
-            None => Ok(Vec::new()),
-        }
+    let hf_cfg = file
+        .read_metadata_section(SectionType::HF_CONFIG_JSON)?
+        .unwrap_or_default();
+    let tok_cfg = match &paths.tokenizer_config {
+        Some(path) => std::fs::read(path)?,
+        None => file
+            .read_metadata_section(SectionType::TOKENIZER_CONFIG_JSON)?
+            .unwrap_or_default(),
     };
-    let hf_cfg = read(SectionType::HF_CONFIG_JSON)?;
-    let tok_cfg = read(SectionType::TOKENIZER_CONFIG_JSON)?;
     render_corpus_with_configs(tokenizer, &tok_cfg, &hf_cfg, preset)
 }
 

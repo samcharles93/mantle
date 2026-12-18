@@ -182,15 +182,15 @@ pub struct QuantizeArgs {
     )]
     pub budget_bytes: Option<u64>,
 
-    /// Target quantized-tensor size (e.g. 20GiB) for mixed-precision allocation
+    /// Fit the quantised weights into this size (e.g. 20GiB)
     ///
-    /// Selects a method per tensor so the quantized tensor payloads fit this
-    /// size. Mutually exclusive with --assignments and --budget-bytes;
-    /// requires --methods.
+    /// Selects a method per tensor so the quantised tensor payloads fit this
+    /// size. Mutually exclusive with --assignments, --budget-bytes, --only and
+    /// --recipe mixed; requires --methods.
     #[arg(long = "budget", value_name = "SIZE", help_heading = "Mixed Precision")]
     pub budget: Option<String>,
 
-    /// Candidate method pool for --budget (e.g. nq4-32,nq4-64,q8)
+    /// Methods to choose from when fitting a target size (e.g. nq4-32,nq4-64,q8)
     #[arg(
         long = "methods",
         value_name = "LIST",
@@ -198,19 +198,24 @@ pub struct QuantizeArgs {
     )]
     pub methods: Option<String>,
 
-    /// Capture activation importance and Hessians and apply calibrated coding
+    /// Measure activations and use them to guide quantisation
     #[arg(long = "calibrate", help_heading = "Calibration")]
     pub calibrate: bool,
 
-    /// Built-in calibration corpus preset (mixed, code, agent, prose)
+    /// Built-in calibration text set (mixed, code, agent or prose)
     #[arg(long = "corpus", value_name = "PRESET", help_heading = "Calibration")]
     pub corpus: Option<String>,
 
-    /// Calibration text file for --calibrate (default: --corpus mixed)
+    /// Read calibration text from this file
+    ///
+    /// Used by --calibrate, --budget, --compare and the uniform --keep/--pin
+    /// paths; defaults to --corpus mixed.
     #[arg(long = "calib-text", value_name = "PATH", help_heading = "Calibration")]
     pub calib_text: Option<PathBuf>,
 
-    /// Tokens processed for --calibrate
+    /// Number of calibration tokens to process
+    ///
+    /// Used by --calibrate, --budget and --compare.
     #[arg(
         long = "calib-tokens",
         value_name = "N",
@@ -219,7 +224,7 @@ pub struct QuantizeArgs {
     )]
     pub calib_tokens: usize,
 
-    /// Tokens per calibration chunk (0 = single sequence)
+    /// Process calibration text in chunks of this many tokens (0 keeps one sequence)
     #[arg(
         long = "calib-chunk",
         value_name = "N",
@@ -228,7 +233,9 @@ pub struct QuantizeArgs {
     )]
     pub calib_chunk: usize,
 
-    /// Directory to keep probe importance and calibration files in
+    /// Keep generated calibration files in this directory
+    ///
+    /// Used by --calibrate, --budget and the uniform --keep/--pin paths.
     #[arg(
         long = "save-calibration",
         value_name = "DIR",
@@ -236,11 +243,11 @@ pub struct QuantizeArgs {
     )]
     pub save_calibration: Option<PathBuf>,
 
-    /// Keep matching tensors unquantised (repeatable, with --budget or uniform)
+    /// Leave matching tensors at their original precision
     #[arg(long = "keep", value_name = "GLOB", help_heading = "Mixed Precision")]
     pub keep: Vec<String>,
 
-    /// Force matching tensors to METHOD (PATTERN=METHOD, repeatable)
+    /// Force matching tensors to a chosen method (PATTERN=METHOD, repeatable)
     #[arg(
         long = "pin",
         value_name = "PATTERN=METHOD",
@@ -248,7 +255,9 @@ pub struct QuantizeArgs {
     )]
     pub pin: Vec<String>,
 
-    /// Require at least METHOD's byte size for matching tensors
+    /// Require matching tensors to be at least this precision (PATTERN=METHOD)
+    ///
+    /// Requires --budget.
     #[arg(
         long = "floor",
         value_name = "PATTERN=METHOD",
@@ -256,11 +265,11 @@ pub struct QuantizeArgs {
     )]
     pub floor: Vec<String>,
 
-    /// Disable architecture-derived default keep rules under --budget
+    /// Disable built-in role-based keep defaults under --budget
     #[arg(long = "no-arch-defaults", help_heading = "Mixed Precision")]
     pub no_arch_defaults: bool,
 
-    /// Report whole-model compare metrics after quantizing
+    /// Compare the quantised model with the input and report metrics
     #[arg(long = "compare", help_heading = "Verification")]
     pub compare: bool,
 
@@ -296,18 +305,20 @@ pub struct QuantizeArgs {
     #[arg(long, value_name = "PATH", help_heading = "Calibration")]
     pub codebooks: Option<PathBuf>,
 
-    /// Per-column importance from `mantle probe --importance-out`
+    /// Use saved column importance to guide quantisation
     ///
-    /// The nq4, tq and tc encoders weigh each weight's error by the activation
-    /// energy of its input column; rank-3 stacks may use one row per expert.
-    /// Other methods ignore it.
+    /// Reads the file written by `mantle probe --importance-out`. The nq4, tq
+    /// and tc encoders weigh each weight's error by the activation energy of
+    /// its input column; rank-3 stacks may use one row per expert. Other
+    /// methods ignore it.
     #[arg(long, value_name = "PATH", help_heading = "Calibration")]
     pub importance: Option<PathBuf>,
 
-    /// Input Hessian statistics from `mantle probe --calibration-out` (GPTQ)
+    /// Use saved activation statistics to guide error feedback
     ///
-    /// The nq4, tq and tc encoders carry each weight's rounding error onto the
-    /// remaining weights (GPTQ); rank-3 stacks accept a shared 2-D matrix or a
+    /// Reads the file written by `mantle probe --calibration-out`. The nq4, tq
+    /// and tc encoders carry each weight's rounding error onto the remaining
+    /// weights (GPTQ); rank-3 stacks accept a shared 2-D matrix or a
     /// per-expert 3-D stack.
     #[arg(long, value_name = "PATH", help_heading = "Calibration")]
     pub calibration: Option<PathBuf>,
@@ -343,42 +354,128 @@ pub struct QuantizeArgs {
     pub split_size: Option<u64>,
 }
 
-/// Rank-3 quantizable tensors declared by the container's tensor index.
-fn container_rank3_tensors(path: &Path) -> Result<Vec<String>, QuantizeError> {
+/// Architecture metadata resolved once from a container's configured model.
+pub(crate) struct ContainerRoles {
+    cfg: Option<mantle_engine::HFConfig>,
+    spec: Option<mantle_engine::ArchSpec>,
+}
+
+impl ContainerRoles {
+    pub(crate) fn from_file(file: &File) -> Self {
+        let mut cfg = file
+            .read_metadata_section(SectionType::HF_CONFIG_JSON)
+            .ok()
+            .flatten()
+            .and_then(|bytes| mantle_engine::load_hf_config_bytes(&bytes).ok());
+        let spec = cfg
+            .as_mut()
+            .and_then(|cfg| mantle_engine::detect_arch(cfg).ok());
+        Self { cfg, spec }
+    }
+
+    pub(crate) fn classify(
+        &self,
+        name: &str,
+        shape: &[usize],
+    ) -> mantle_engine::TensorClassification {
+        mantle_engine::classify_tensor_role_shape(
+            self.cfg.as_ref(),
+            self.spec.as_ref(),
+            name,
+            shape,
+        )
+    }
+
+    pub(crate) fn is_quantizable(&self, name: &str, shape: &[usize]) -> bool {
+        self.classify(name, shape).default_action != mantle_engine::RoleAction::MandatoryKeep
+    }
+}
+
+fn validate_pattern_rule(flag: &str, raw: &str) -> Result<(), QuantizeError> {
+    let Some((pattern, method_name)) = raw.rsplit_once('=') else {
+        return Err(QuantizeError::invalid(format!(
+            "quantize: {flag} {raw:?} must have the form PATTERN=METHOD"
+        )));
+    };
+    let pattern = pattern.trim();
+    let method_name = method_name.trim();
+    if pattern.is_empty() || method_name.is_empty() {
+        return Err(QuantizeError::invalid(format!(
+            "quantize: {flag} {raw:?} must have non-empty PATTERN and METHOD"
+        )));
+    }
+    parse_quant_method(method_name).map_err(|err| err.prefixed("quantize: "))?;
+    Ok(())
+}
+
+fn pin_keeps(raw: &str) -> bool {
+    raw.rsplit_once('=')
+        .and_then(|(_, method)| parse_quant_method(method.trim()).ok())
+        .is_some_and(|method| method.keep)
+}
+
+/// Rank-3 tensors that budgeted quantisation still has to quantise.
+fn container_rank3_tensors(path: &Path, args: &QuantizeArgs) -> Result<Vec<String>, QuantizeError> {
     let file = File::open(path)?;
-    let Some(section) = file.section(SectionType::TENSOR_INDEX) else {
+    let roles = ContainerRoles::from_file(&file);
+    let Some(bytes) = file.read_metadata_section(SectionType::TENSOR_INDEX)? else {
         return Ok(Vec::new());
     };
-    let bytes = file.read_section(section)?;
     let index = TensorIndex::parse(&bytes)?;
     let mut out = Vec::new();
     for (name, position) in sorted_tensors(&index)? {
         let info = tensor_info_at(&index, position)?;
-        if info.shape.len() == 3
-            && is_quantizable_shape(&info.shape)
-            && is_quantizable_dtype(info.dtype)
-        {
-            out.push(name.to_owned());
+        if info.shape.len() != 3 || !is_quantizable_dtype(info.dtype) {
+            continue;
         }
+        let classification = roles.classify(name, &info.shape);
+        if classification.default_action == mantle_engine::RoleAction::MandatoryKeep {
+            continue;
+        }
+        if !args.no_arch_defaults
+            && classification.default_action == mantle_engine::RoleAction::DefaultKeep
+        {
+            continue;
+        }
+        if args
+            .keep
+            .iter()
+            .any(|pattern| crate::allocate::glob_match(pattern, name))
+            || args.pin.iter().any(|raw| {
+                pin_keeps(raw) && {
+                    let pattern = raw
+                        .rsplit_once('=')
+                        .map_or("", |(pattern, _)| pattern.trim());
+                    crate::allocate::glob_match(pattern, name)
+                }
+            })
+        {
+            continue;
+        }
+        out.push(name.to_owned());
     }
     Ok(out)
 }
 
 fn tokenizer_paths_from_dir(dir: &Path) -> mantle_tokenizer::from_mcf::TokenizerPaths {
     let compat = dir.join("tokenizer-compat");
-    let resolved = if dir.join("tokenizer.json").is_file() {
+    let has_primary = |path: &Path| {
+        path.join("tokenizer.json").is_file() || path.join("tiktoken.model").is_file()
+    };
+    let resolved = if has_primary(dir) {
         dir.to_path_buf()
-    } else if compat.join("tokenizer.json").is_file() {
+    } else if has_primary(&compat) {
         compat
     } else {
         dir.to_path_buf()
     };
     let json = resolved.join("tokenizer.json");
     let config = resolved.join("tokenizer_config.json");
+    let tiktoken = resolved.join("tiktoken.model");
     mantle_tokenizer::from_mcf::TokenizerPaths {
         tokenizer_json: json.is_file().then_some(json),
         tokenizer_config: config.is_file().then_some(config),
-        tiktoken_model: None,
+        tiktoken_model: tiktoken.is_file().then_some(tiktoken),
     }
 }
 
@@ -461,9 +558,8 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
         ));
     }
 
+    let recipe = parse_recipe(&args.recipe).map_err(|err| err.prefixed("quantize: "))?;
     let had_budget = args.budget.is_some();
-    let mut scratch_dir: Option<ScratchDir> = None;
-
     if had_budget {
         if args.assignments.is_some() {
             return Err(QuantizeError::invalid(
@@ -480,14 +576,81 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
                 "quantize: --budget and --only are mutually exclusive",
             ));
         }
-        let methods = args.methods.clone().ok_or_else(|| {
-            QuantizeError::invalid(
+        if recipe != Recipe::Uniform {
+            return Err(QuantizeError::invalid(
+                "quantize: --budget and --recipe mixed are mutually exclusive",
+            ));
+        }
+        if args.methods.is_none() {
+            return Err(QuantizeError::invalid(
                 "quantize: --budget requires --methods (e.g. --methods nq4-32,nq4-64,q8)",
-            )
-        })?;
+            ));
+        }
+    } else {
+        if args.methods.is_some() {
+            return Err(QuantizeError::invalid(
+                "quantize: --methods requires --budget",
+            ));
+        }
+        if !args.floor.is_empty() || args.no_arch_defaults {
+            return Err(QuantizeError::invalid(
+                "quantize: --floor and --no-arch-defaults require --budget",
+            ));
+        }
+        if recipe != Recipe::Uniform && args.assignments.is_some() {
+            return Err(QuantizeError::invalid(
+                "quantize: --recipe and --assignments are mutually exclusive",
+            ));
+        }
+    }
+    if !args.only.is_empty() {
+        if args.assignments.is_some() {
+            return Err(QuantizeError::invalid(
+                "quantize: --only and --assignments are mutually exclusive",
+            ));
+        }
+        if recipe != Recipe::Uniform {
+            return Err(QuantizeError::invalid(
+                "quantize: --only and --recipe mixed are mutually exclusive",
+            ));
+        }
+    }
+    if !args.keep.is_empty() || !args.pin.is_empty() {
+        if !args.only.is_empty() {
+            return Err(QuantizeError::invalid(
+                "quantize: --keep/--pin and --only are mutually exclusive",
+            ));
+        }
+        if !had_budget && args.assignments.is_some() {
+            return Err(QuantizeError::invalid(
+                "quantize: --keep/--pin and --assignments are mutually exclusive",
+            ));
+        }
+        if recipe != Recipe::Uniform {
+            return Err(QuantizeError::invalid(
+                "quantize: --keep/--pin and --recipe mixed are mutually exclusive",
+            ));
+        }
+        for raw in &args.pin {
+            validate_pattern_rule("--pin", raw)?;
+        }
+    }
+    for raw in &args.floor {
+        validate_pattern_rule("--floor", raw)?;
+    }
+    let tokenizer_paths = args
+        .tokenizer_dir
+        .as_deref()
+        .map(tokenizer_paths_from_dir)
+        .unwrap_or_default();
+
+    let mut scratch_dir: Option<ScratchDir> = None;
+
+    if had_budget {
+        let methods = args.methods.clone().expect("validated above");
         let budget_size = crate::parse_byte_size(args.budget.as_deref().unwrap_or_default())
             .map_err(|err| QuantizeError::invalid(format!("quantize: --budget: {err}")))?;
-        let rank3_names = container_rank3_tensors(&input)?;
+        let rank3_names = container_rank3_tensors(&input, &args)?;
         let method_list: Vec<&str> = methods
             .split(',')
             .map(str::trim)
@@ -546,6 +709,9 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
             expert_rows: None,
             expert_calibration: "auto".to_string(),
             expert_hessian_max_bytes: None,
+            tokenizer_json: tokenizer_paths.tokenizer_json.clone(),
+            tokenizer_config: tokenizer_paths.tokenizer_config.clone(),
+            tiktoken_model: tokenizer_paths.tiktoken_model.clone(),
         };
         crate::probe::run(probe_args)
             .map_err(|err| QuantizeError::invalid(format!("quantize: probe failed: {err}")))?;
@@ -620,17 +786,6 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
             args.calibration = Some(calibration_path);
         }
         args.budget = None;
-    } else {
-        if args.methods.is_some() {
-            return Err(QuantizeError::invalid(
-                "quantize: --methods requires --budget",
-            ));
-        }
-        if !args.floor.is_empty() || args.no_arch_defaults {
-            return Err(QuantizeError::invalid(
-                "quantize: --floor and --no-arch-defaults require --budget",
-            ));
-        }
     }
 
     if args.calibrate && args.importance.is_none() && args.calibration.is_none() {
@@ -671,45 +826,14 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
             expert_rows: None,
             expert_calibration: "auto".to_string(),
             expert_hessian_max_bytes: None,
+            tokenizer_json: tokenizer_paths.tokenizer_json.clone(),
+            tokenizer_config: tokenizer_paths.tokenizer_config.clone(),
+            tiktoken_model: tokenizer_paths.tiktoken_model.clone(),
         };
         crate::probe::run(probe_args)
             .map_err(|err| QuantizeError::invalid(format!("quantize: probe failed: {err}")))?;
         args.importance = Some(importance_path);
         args.calibration = Some(calibration_path);
-    }
-
-    let recipe = parse_recipe(&args.recipe).map_err(|err| err.prefixed("quantize: "))?;
-    if recipe != Recipe::Uniform && args.assignments.is_some() {
-        return Err(QuantizeError::invalid(
-            "quantize: --recipe and --assignments are mutually exclusive",
-        ));
-    }
-    if !args.only.is_empty() && args.assignments.is_some() {
-        return Err(QuantizeError::invalid(
-            "quantize: --only and --assignments are mutually exclusive",
-        ));
-    }
-    if !args.only.is_empty() && recipe != Recipe::Uniform {
-        return Err(QuantizeError::invalid(
-            "quantize: --only and --recipe mixed are mutually exclusive",
-        ));
-    }
-    if !args.keep.is_empty() || !args.pin.is_empty() {
-        if !args.only.is_empty() {
-            return Err(QuantizeError::invalid(
-                "quantize: --keep/--pin and --only are mutually exclusive",
-            ));
-        }
-        if !had_budget && args.assignments.is_some() {
-            return Err(QuantizeError::invalid(
-                "quantize: --keep/--pin and --assignments are mutually exclusive",
-            ));
-        }
-        if recipe != Recipe::Uniform {
-            return Err(QuantizeError::invalid(
-                "quantize: --keep/--pin and --recipe mixed are mutually exclusive",
-            ));
-        }
     }
 
     let only_mode = !args.only.is_empty();
@@ -795,11 +919,7 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
     let compare_tokens = args.calib_tokens.max(2);
     let compare_text_path = args.calib_text.clone();
     let compare_corpus = args.corpus.clone();
-    let compare_tokenizer_paths = args
-        .tokenizer_dir
-        .as_deref()
-        .map(tokenizer_paths_from_dir)
-        .unwrap_or_default();
+    let compare_tokenizer_paths = tokenizer_paths;
 
     let opts = QuantizeOptions {
         input,
@@ -820,10 +940,10 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
         tokenizer_dir: args.tokenizer_dir,
         split_size: args.split_size,
     };
-    run_quantize(&opts)?;
+    let primary = run_quantize(&opts)?;
     if verify_after {
-        let file = File::open(&opts.output)?;
-        mcf::verify_container(&file, mcf::VerifyMode::Full)
+        let set = ContainerSet::open(&primary)?;
+        mcf::verify_container_set(&set, mcf::VerifyMode::Full)
             .map_err(|err| QuantizeError::invalid(format!("quantize: verify failed: {err}")))?;
     }
     if compare_after {
@@ -842,7 +962,7 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
         };
         let stats = crate::compare::evaluate_text_with_paths(
             &opts.input,
-            &opts.output,
+            &primary,
             &text,
             compare_tokens,
             &compare_tokenizer_paths,
@@ -1052,38 +1172,6 @@ pub(crate) fn is_quantizable_dtype(dtype: DType) -> bool {
         dtype,
         DType::F32 | DType::F16 | DType::BF16 | DType::NVFP4 | DType::MXFP8
     )
-}
-
-/// Whether a tensor's shape is a quantisable weight matrix:
-/// - rank 2: `[rows, cols]` projections and embeddings
-/// - rank 3: `[experts, rows, cols]` stacked MoE expert weights (`rows > 1`, `cols >= 32`),
-///   excluding `[channels, 1, kernel_len]` depthwise 1-D conv kernels loaded via `read_f32`.
-pub(crate) fn is_quantizable_shape(shape: &[usize]) -> bool {
-    match shape {
-        [_, _] => true,
-        [_, rows, cols] => *rows > 1 && *cols >= 32,
-        _ => false,
-    }
-}
-
-/// Whether a tensor carries control state or small conditioning weights that
-/// must remain in their source float dtype and never be quantized.
-///
-/// Nemotron-Labs-Sigma's clean-embedding table (`replaid_embedding_matrix.matrix`),
-/// conditioning projections (`replaid_{input,selfcond,gamma}_linear.weight`),
-/// gamma endpoints (`gamma_bounds.endpoint_values`), and noise schedule
-/// (`noise_schedule.increment_values`) stay unquantized because the runtime
-/// reads the F32 control tensors directly as raw floats and the dim-16
-/// conditioning matrices do not align to 32-column quantization blocks.
-pub(crate) fn is_protected_tensor(name: &str) -> bool {
-    const PATTERNS: &[(&str, &str)] = &[
-        ("replaid_", ".replaid_"),
-        ("gamma_bounds.", ".gamma_bounds."),
-        ("noise_schedule.", ".noise_schedule."),
-    ];
-    PATTERNS
-        .iter()
-        .any(|&(prefix, dotted)| name.starts_with(prefix) || name.contains(dotted))
 }
 
 // ---------------------------------------------------------------------------
@@ -1990,7 +2078,7 @@ impl QuantizeOptions {
     }
 }
 
-fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
+fn run_quantize(opts: &QuantizeOptions) -> Result<PathBuf, QuantizeError> {
     let set = ContainerSet::open(&opts.input)?;
     let file = set.primary();
 
@@ -2004,6 +2092,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
     }
     let index = TensorIndex::parse(&index_bytes)?;
     let data_sections = validate_split_tensor_store(&set, &index)?;
+    let roles = ContainerRoles::from_file(file);
 
     let names = sorted_tensors(&index)?;
 
@@ -2126,14 +2215,12 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
         if let Some(upgraded) = recipe_plan.get(name) {
             method = upgraded.clone();
         }
-        if is_quantizable_shape(&info.shape) && is_quantizable_dtype(info.dtype) {
+        let quantizable = roles.is_quantizable(name, &info.shape);
+        if quantizable && is_quantizable_dtype(info.dtype) {
             validate_tensor_method(name, &info, &method)?;
         }
         // `keep` copies the payload unchanged, for leave-one-out tests.
-        let should_quantize = is_quantizable_shape(&info.shape)
-            && is_quantizable_dtype(info.dtype)
-            && !is_protected_tensor(name)
-            && !method.keep;
+        let should_quantize = quantizable && is_quantizable_dtype(info.dtype) && !method.keep;
         // A coded tensor can only be carried over: coding it again would
         // round the already-rounded values a second time. Native NVFP4 and
         // MXFP8 experts may be re-quantized, or carried over with any
@@ -2345,7 +2432,10 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
     if committed.len() > 1 {
         eprintln!("quantize: wrote {} split shards", committed.len());
     }
-    Ok(())
+    committed
+        .into_iter()
+        .next()
+        .ok_or_else(|| QuantizeError::invalid("quantize: missing primary output"))
 }
 
 #[cfg(test)]
@@ -2831,13 +2921,17 @@ mod tests {
 
     #[test]
     fn is_quantizable_shape_excludes_depthwise_convs() {
-        assert!(!is_quantizable_shape(&[2048]));
-        assert!(is_quantizable_shape(&[2048, 2048]));
-        assert!(!is_quantizable_shape(&[2048, 1, 7]));
-        assert!(!is_quantizable_shape(&[6144, 1, 4]));
-        assert!(is_quantizable_shape(&[128, 2304, 1152]));
-        assert!(is_quantizable_shape(&[2, 2, 32]));
-        assert!(!is_quantizable_shape(&[32, 3, 7, 7]));
+        let quantizable = |shape: &[usize]| {
+            mantle_engine::classify_tensor_role_shape(None, None, "w", shape).role
+                != mantle_engine::TensorRole::NonMatrix
+        };
+        assert!(!quantizable(&[2048]));
+        assert!(quantizable(&[2048, 2048]));
+        assert!(!quantizable(&[2048, 1, 7]));
+        assert!(!quantizable(&[6144, 1, 4]));
+        assert!(quantizable(&[128, 2304, 1152]));
+        assert!(quantizable(&[2, 2, 32]));
+        assert!(!quantizable(&[32, 3, 7, 7]));
     }
 
     #[test]
@@ -3883,7 +3977,12 @@ mod tests {
             "model.gamma_bounds.endpoint_values",
             "model.noise_schedule.increment_values",
         ] {
-            assert!(is_protected_tensor(name), "{name} should be protected");
+            assert_eq!(
+                mantle_engine::classify_tensor_role_shape(None, None, name, &[64, 64])
+                    .default_action,
+                mantle_engine::RoleAction::MandatoryKeep,
+                "{name} should be protected"
+            );
         }
 
         for name in [
@@ -3895,7 +3994,12 @@ mod tests {
             "model.layers.0.mlp.up_proj.weight",
             "lm_head.weight",
         ] {
-            assert!(!is_protected_tensor(name), "{name} should be quantizable");
+            assert_ne!(
+                mantle_engine::classify_tensor_role_shape(None, None, name, &[64, 64])
+                    .default_action,
+                mantle_engine::RoleAction::MandatoryKeep,
+                "{name} should be quantizable"
+            );
         }
     }
 
@@ -4158,10 +4262,15 @@ mod tests {
                 .map(|r| r.expect("record").tensor_index as usize)
                 .collect();
 
-            for (name, orig_dtype, _, orig_bytes) in &tensors {
+            for (name, orig_dtype, shape, orig_bytes) in &tensors {
                 let pos = idx.find(name).expect("tensor present");
                 let entry = idx.entry(pos).expect("entry");
-                if is_protected_tensor(name) {
+                let shape_usize: Vec<usize> = shape.iter().map(|&dim| dim as usize).collect();
+                let protected =
+                    mantle_engine::classify_tensor_role_shape(None, None, name, &shape_usize)
+                        .default_action
+                        == mantle_engine::RoleAction::MandatoryKeep;
+                if protected {
                     assert_eq!(entry.dtype, *orig_dtype, "{method}/{recipe}: {name} dtype");
                     assert!(
                         !quantized_indices.contains(&pos),

@@ -1,8 +1,8 @@
 //! `mantle probe`: measure each tensor's error under each quantisation method.
 //!
-//! Quantises each 2-D tensor with each method, decodes it, and measures the
-//! error in the tensor's output over activations captured from sample text.
-//! Also records the exact quantised size.
+//! Quantises each 2-D weight or rank-3 stacked expert tensor with each method,
+//! decodes it, and measures the error in the tensor's output over activations
+//! captured from sample text. Also records the exact quantised size.
 //!
 //! Relative error is `sum_r ||Wq x_r - W x_r||^2 / sum_r ||W x_r||^2` over the
 //! captured rows `x_r`, so tensors of different widths compare. It ranks
@@ -41,9 +41,8 @@ use rayon::prelude::*;
 use crate::corpus::{CorpusPreset, render_corpus_for_container};
 use crate::importance::{Calibration, ImportanceTensor, column_mean_squares, normalised};
 use crate::quantize::{
-    QuantMethod, TensorInfo, is_protected_tensor, is_quantizable_dtype, is_quantizable_shape,
-    parse_quant_method, quantize_stacked_tensor, quantize_tensor, read_tensor_f32, sorted_tensors,
-    tensor_info_at,
+    ContainerRoles, QuantMethod, TensorInfo, is_quantizable_dtype, parse_quant_method,
+    quantize_stacked_tensor, quantize_tensor, read_tensor_f32, sorted_tensors, tensor_info_at,
 };
 use crate::text::encode;
 use crate::{BackendRequest, Engine, prepare_model};
@@ -55,7 +54,7 @@ pub struct ProbeArgs {
     #[arg(index = 1, value_name = "MODEL")]
     pub model_pos: Option<PathBuf>,
 
-    /// Sample text file
+    /// Sample text file (defaults to the built-in --corpus mixed)
     #[arg(index = 2, value_name = "TEXT_FILE")]
     pub text_file_pos: Option<PathBuf>,
 
@@ -74,6 +73,18 @@ pub struct ProbeArgs {
     /// Output probe table JSON path
     #[arg(long = "out", value_name = "PATH")]
     pub out: Option<PathBuf>,
+
+    /// Override the tokenizer.json path
+    #[arg(long = "tokenizer-json", value_name = "PATH")]
+    pub tokenizer_json: Option<PathBuf>,
+
+    /// Override the tiktoken.model rank file path
+    #[arg(long = "tiktoken-model", value_name = "PATH")]
+    pub tiktoken_model: Option<PathBuf>,
+
+    /// Override the tokenizer_config.json path
+    #[arg(long = "tokenizer-config", value_name = "PATH")]
+    pub tokenizer_config: Option<PathBuf>,
 
     /// Tokens of sample text to process
     #[arg(
@@ -115,11 +126,14 @@ pub struct ProbeArgs {
     #[arg(long = "corpus", value_name = "PRESET", help_heading = "Sampling")]
     pub corpus: Option<String>,
 
-    /// Activation rows kept per stacked expert for scoring
+    /// Keep this many sample rows per stacked expert when scoring
     #[arg(long = "expert-rows", value_name = "N", help_heading = "Sampling")]
     pub expert_rows: Option<usize>,
 
-    /// Per-expert stacked down_proj Hessian capture mode
+    /// Choose how stacked experts collect calibration statistics
+    ///
+    /// auto fits per-expert Hessians under the capture cap, per-expert requires
+    /// them and errors when the cap is too small, and none disables them.
     #[arg(
         long = "expert-calibration",
         value_name = "MODE",
@@ -129,7 +143,7 @@ pub struct ProbeArgs {
     )]
     pub expert_calibration: String,
 
-    /// Maximum capture RAM for per-expert stacked Hessians (e.g. 8GiB)
+    /// Limit memory for stacked expert Hessians (e.g. 8GiB)
     #[arg(
         long = "expert-hessian-max-bytes",
         value_name = "SIZE",
@@ -156,7 +170,7 @@ pub struct ProbeArgs {
     #[arg(long = "backend", default_value = "cpu", value_parser = ["cpu", "cuda"], help_heading = "Scoring")]
     pub backend: String,
 
-    /// Write per-input-column importance for `quantize --importance`
+    /// Write per-input-column importance for quantisation
     #[arg(
         long = "importance-out",
         value_name = "PATH",
@@ -164,9 +178,10 @@ pub struct ProbeArgs {
     )]
     pub importance_out: Option<PathBuf>,
 
-    /// Write input Hessian statistics for `quantize --calibration` (GPTQ)
+    /// Write input Hessian statistics for error-feedback quantisation
     ///
-    /// Estimates a matrix as wide as each tensor's input; pass several times that many `--tokens`.
+    /// Reads back with `quantize --calibration`. Estimates a matrix as wide as
+    /// each tensor's input; pass several times that many `--tokens`.
     #[arg(
         long = "calibration-out",
         value_name = "PATH",
@@ -174,13 +189,15 @@ pub struct ProbeArgs {
     )]
     pub calibration_out: Option<PathBuf>,
 
-    /// Score nq4/tq candidates using an existing importance file
+    /// Score candidates using an existing importance file
     #[arg(long, value_name = "PATH", help_heading = "Calibration")]
     pub importance: Option<PathBuf>,
 
-    /// Score nq4/tq candidates using an existing GPTQ calibration file
+    /// Score candidates using existing error-feedback statistics
     ///
-    /// Pair with held-out text to measure out-of-domain error-feedback carryover.
+    /// Reads the file written by `--calibration-out`; the nq4, tq and tc
+    /// encoders use it. Pair with held-out text to measure out-of-domain
+    /// error-feedback carryover.
     #[arg(long, value_name = "PATH", help_heading = "Calibration")]
     pub calibration: Option<PathBuf>,
 
@@ -213,7 +230,7 @@ struct Row {
 }
 
 pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let model_pos = args.model_pos.take();
+    let mut model_pos = args.model_pos.take();
     let mut text_pos = args.text_file_pos.take();
     let mut out_pos = args.out_pos.take();
     if args.model.is_none()
@@ -226,6 +243,13 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         })
     {
         out_pos = text_pos.take();
+    }
+    if args.model.is_some()
+        && args.text_file.is_empty()
+        && text_pos.is_none()
+        && let Some(path) = model_pos.take()
+    {
+        text_pos = Some(path);
     }
     let has_text_slot = text_pos.is_some() || !args.text_file.is_empty();
     let (model_path, text_file_pos, out) = if has_text_slot {
@@ -270,16 +294,16 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let set = ContainerSet::open(&model_path)?;
     let file = set.primary();
-    let index_section = file
-        .section(SectionType::TENSOR_INDEX)
+    let index_bytes = file
+        .read_metadata_section(SectionType::TENSOR_INDEX)?
         .ok_or("probe: missing tensor index section")?;
-    let index_bytes = file.read_section(index_section)?;
     if index_bytes.is_empty() {
         return Err("probe: empty tensor index section".into());
     }
     let index = TensorIndex::parse(&index_bytes)?;
     let data_sections = mcf::validate_split_tensor_store(&set, &index)?;
-    let targets = quantizable_targets(&index, args.tensors.as_deref())?;
+    let roles = ContainerRoles::from_file(file);
+    let targets = quantizable_targets(&index, args.tensors.as_deref(), &roles)?;
 
     let methods_raw = match &args.methods {
         Some(raw) => raw.clone(),
@@ -325,7 +349,11 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         cache_type: KvDtype::F32,
         ..LoadOptions::default()
     };
-    let paths = TokenizerPaths::default();
+    let paths = TokenizerPaths {
+        tokenizer_json: args.tokenizer_json.clone(),
+        tokenizer_config: args.tokenizer_config.clone(),
+        tiktoken_model: args.tiktoken_model.clone(),
+    };
     let prepared = prepare_model(
         BackendRequest {
             model: &model_path,
@@ -343,15 +371,16 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         &load_opts,
     )?;
     let windows = load_probe_windows(
-        &file,
+        file,
         &prepared.tokenizer,
+        &paths,
         &text_files,
         corpus_preset,
         args.tokens,
     )
     .map_err(|err| -> Box<dyn std::error::Error> { err })?;
 
-    let hidden = read_hidden_size(&file);
+    let hidden = read_hidden_size(file);
     let hessian_cap = match args.expert_hessian_max_bytes.as_deref() {
         Some(raw) => crate::parse_byte_size(raw).map_err(|err| format!("probe: {err}"))?,
         None => default_expert_hessian_cap(),
@@ -361,6 +390,11 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "cuda")]
         Engine::Cuda(_) => return Err("probe: requires the CPU backend".into()),
     };
+    let reachable_weights: HashSet<String> = instance
+        .weight_slots()
+        .iter()
+        .map(|slot| slot.weight.name().to_string())
+        .collect();
     let mut reachable_stacked: HashSet<String> = HashSet::new();
     for (name, info) in &targets {
         if info.shape.len() == 3 && !instance.stacked_slots_named(name).is_empty() {
@@ -370,44 +404,43 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut wanted: Vec<String> = Vec::new();
     let mut stacked_specs: Vec<StackedTapSpec> = Vec::new();
     let mut hessian_used: u64 = 0;
+    let mut capture_used: u64 = 0;
+    let mut pending_down: Vec<(String, usize, usize, usize)> = Vec::new();
     for (name, info) in &targets {
         if let [experts, _rows, cols] = info.shape.as_slice() {
             if !reachable_stacked.contains(name) {
                 continue;
             }
-            let gate_up = stacked_is_gate_up(name, *cols, hidden);
-            let moment_mode = if args.calibration_out.is_some() {
-                if gate_up {
-                    let estimate = pooled_hessian_bytes(*cols).unwrap_or(u64::MAX);
-                    if hessian_used
-                        .checked_add(estimate)
-                        .is_some_and(|total| total <= hessian_cap)
-                    {
-                        hessian_used += estimate;
-                        StackedMomentMode::PooledHessian
-                    } else {
-                        StackedMomentMode::ImportanceOnly
-                    }
-                } else {
-                    let requested = args.expert_calibration.as_str() != "none";
-                    let estimate = packed_hessian_bytes(*experts, *cols).unwrap_or(u64::MAX);
-                    if requested
-                        && hessian_used
-                            .checked_add(estimate)
-                            .is_some_and(|total| total <= hessian_cap)
-                    {
-                        hessian_used += estimate;
-                        StackedMomentMode::PerExpertHessian
-                    } else {
-                        StackedMomentMode::ImportanceOnly
-                    }
-                }
-            } else {
-                StackedMomentMode::ImportanceOnly
-            };
             let rows_per_expert = match args.expert_rows {
                 Some(rows) => rows.max(1),
                 None => args.rows.min((1024usize / (*experts).max(1)).max(4)).max(1),
+            };
+            let gate_up = stacked_is_gate_up(name, *cols, hidden);
+            if args.calibration_out.is_some() && !gate_up {
+                pending_down.push((name.clone(), *experts, *cols, rows_per_expert));
+                continue;
+            }
+            check_stacked_capture(
+                name,
+                *experts,
+                *cols,
+                rows_per_expert,
+                &mut capture_used,
+                hessian_cap,
+            )?;
+            let moment_mode = if args.calibration_out.is_some() {
+                let estimate = pooled_hessian_bytes(*cols).unwrap_or(u64::MAX);
+                if hessian_used
+                    .checked_add(estimate)
+                    .is_some_and(|total| total <= hessian_cap)
+                {
+                    hessian_used += estimate;
+                    StackedMomentMode::PooledHessian
+                } else {
+                    StackedMomentMode::ImportanceOnly
+                }
+            } else {
+                StackedMomentMode::ImportanceOnly
             };
             stacked_specs.push(StackedTapSpec {
                 name: name.clone(),
@@ -416,9 +449,45 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
                 rows_per_expert,
                 moment_mode,
             });
-        } else {
+        } else if reachable_weights.contains(name) {
             wanted.push(name.clone());
         }
+    }
+    for (name, experts, cols, rows_per_expert) in pending_down {
+        let mode = if args.calibration_out.is_none() {
+            StackedMomentMode::ImportanceOnly
+        } else {
+            let estimate = packed_hessian_bytes(experts, cols).unwrap_or(u64::MAX);
+            let fits = hessian_used
+                .checked_add(estimate)
+                .is_some_and(|total| total <= hessian_cap);
+            let mode = choose_down_moment_mode(
+                &args.expert_calibration,
+                fits,
+                &name,
+                estimate,
+                hessian_cap,
+            )?;
+            if mode == StackedMomentMode::PerExpertHessian {
+                hessian_used += estimate;
+            }
+            mode
+        };
+        check_stacked_capture(
+            &name,
+            experts,
+            cols,
+            rows_per_expert,
+            &mut capture_used,
+            hessian_cap,
+        )?;
+        stacked_specs.push(StackedTapSpec {
+            name,
+            experts,
+            cols,
+            rows_per_expert,
+            moment_mode: mode,
+        });
     }
 
     let mut model: Box<dyn mantle_engine::generate::Model> = Box::new(Runner::load(instance)?);
@@ -615,6 +684,18 @@ struct Store<'a> {
     data_sections: &'a [Option<mcf::Section>],
 }
 
+impl Store<'_> {
+    fn read(&self, name: &str, info: &TensorInfo) -> Result<Vec<f32>, ProbeError> {
+        let shard = self.set.shard(info.shard_index)?;
+        let section = self
+            .data_sections
+            .get(info.shard_index as usize)
+            .and_then(Option::as_ref)
+            .ok_or("probe: missing tensor data section")?;
+        Ok(read_tensor_f32(shard, info, name, section)?)
+    }
+}
+
 /// One tensor's outcome.
 enum Scored {
     /// The forward never consumed it.
@@ -638,7 +719,6 @@ fn score(
     statistics: &Statistics,
     store: &Store<'_>,
 ) -> Result<Scored, ProbeError> {
-    let Store { set, data_sections } = *store;
     let Some(tensor) = captured.get(name) else {
         return Ok(Scored::Unseen);
     };
@@ -650,12 +730,7 @@ fn score(
             tensor.cols
         )));
     }
-    let shard = set.shard(info.shard_index)?;
-    let data_section = data_sections
-        .get(info.shard_index as usize)
-        .and_then(|s| s.as_ref())
-        .ok_or_else(|| ProbeError::from("probe: missing tensor data section"))?;
-    let source = read_tensor_f32(shard, info, name, data_section)?;
+    let source = store.read(name, info)?;
     if source.len() != tensor_rows * cols {
         return Ok(Scored::Skipped(format!(
             "{name}: source has the wrong element count"
@@ -787,7 +862,6 @@ fn score_stacked(
     statistics: &Statistics,
     store: &Store<'_>,
 ) -> Result<Scored, ProbeError> {
-    let Store { set, data_sections } = *store;
     let &[experts, rows_per_expert, cols] = info.shape.as_slice() else {
         return Ok(Scored::Skipped(format!(
             "{name}: expected a rank-3 stacked expert shape"
@@ -811,12 +885,7 @@ fn score_stacked(
             "{name}: rank-3 stacked expert requires nq*/tq*/tc*"
         )));
     }
-    let shard = set.shard(info.shard_index)?;
-    let data_section = data_sections
-        .get(info.shard_index as usize)
-        .and_then(|s| s.as_ref())
-        .ok_or_else(|| ProbeError::from("probe: missing tensor data section"))?;
-    let source = read_tensor_f32(shard, info, name, data_section)?;
+    let source = store.read(name, info)?;
     let expected = experts
         .checked_mul(rows_per_expert)
         .and_then(|n| n.checked_mul(cols))
@@ -846,10 +915,11 @@ fn score_stacked(
     let mut off_route_any = false;
     let mut any_rows = false;
     for expert in 0..experts {
-        let (rows, is_off) = if !stack.per_expert_routed_rows[expert].is_empty() {
-            (&stack.per_expert_routed_rows[expert], false)
+        let routed_rows = stack.routed_rows(expert);
+        let (rows, is_off) = if !routed_rows.is_empty() {
+            (routed_rows, false)
         } else {
-            (&stack.per_expert_off_route_rows[expert], true)
+            (stack.off_route_rows(expert), true)
         };
         let raw_imp = stack.importance(expert);
         captured_weights.push(normalised(&raw_imp).unwrap_or_else(|| vec![1.0; cols]));
@@ -864,15 +934,12 @@ fn score_stacked(
             off_route_any = true;
         }
         let n = rows.len() / cols;
-        let w = if stack.routed_calls[expert] > 0 {
-            stack.routed_calls[expert] as f64
-        } else {
-            1.0
-        };
+        let calls = stack.routed_calls(expert);
+        let w = if calls > 0 { calls as f64 } else { 1.0 };
         let start = expert * rows_per_expert * cols;
         let weights = &source[start..start + rows_per_expert * cols];
         let reference = matvec_rows(weights, rows_per_expert, cols, rows, n);
-        stored_rows.push(Some(rows.clone()));
+        stored_rows.push(Some(rows.to_vec()));
         expert_weights.push(w);
         reference_outputs.push(Some(reference));
     }
@@ -997,6 +1064,33 @@ fn score_stacked(
     })
 }
 
+fn choose_down_moment_mode(
+    requested: &str,
+    fits: bool,
+    name: &str,
+    estimate: u64,
+    cap: u64,
+) -> Result<StackedMomentMode, String> {
+    match requested {
+        "none" => Ok(StackedMomentMode::ImportanceOnly),
+        "auto" => Ok(if fits {
+            StackedMomentMode::PerExpertHessian
+        } else {
+            StackedMomentMode::ImportanceOnly
+        }),
+        "per-expert" => {
+            if fits {
+                Ok(StackedMomentMode::PerExpertHessian)
+            } else {
+                Err(format!(
+                    "probe: --expert-calibration per-expert needs {estimate} bytes for {name}, exceeding the {cap}-byte Hessian cap; raise --expert-hessian-max-bytes or use auto"
+                ))
+            }
+        }
+        _ => Ok(StackedMomentMode::ImportanceOnly),
+    }
+}
+
 fn stacked_is_gate_up(name: &str, cols: usize, hidden: Option<usize>) -> bool {
     if name.contains("down_proj") || name.contains("w2_weight") {
         return false;
@@ -1011,6 +1105,40 @@ fn packed_hessian_bytes(experts: usize, cols: usize) -> Option<u64> {
     let per = cols.checked_mul(cols.checked_add(1)?)? / 2;
     let per_bytes = per.checked_mul(4)? as u64;
     (experts as u64).checked_mul(per_bytes)
+}
+
+fn stacked_capture_bytes(experts: usize, cols: usize, rows_per_expert: usize) -> Option<u64> {
+    let rows = (experts as u64)
+        .checked_mul(rows_per_expert as u64)?
+        .checked_mul(cols as u64)?
+        .checked_mul(4)?;
+    let rows_both = rows.checked_mul(2)?;
+    let sums = (experts as u64).checked_mul(cols as u64)?.checked_mul(16)?;
+    let metadata = (experts as u64).checked_mul(256)?;
+    rows_both.checked_add(sums)?.checked_add(metadata)
+}
+
+fn check_stacked_capture(
+    name: &str,
+    experts: usize,
+    cols: usize,
+    rows_per_expert: usize,
+    used: &mut u64,
+    cap: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let estimate = stacked_capture_bytes(experts, cols, rows_per_expert)
+        .ok_or_else(|| format!("probe: {name}: stacked capture size overflow"))?;
+    let total = used
+        .checked_add(estimate)
+        .ok_or_else(|| format!("probe: {name}: stacked capture size overflow"))?;
+    if total > cap {
+        return Err(format!(
+            "probe: stacked capture needs {total} bytes, exceeding the {cap}-byte capture cap; lower --rows or --expert-rows"
+        )
+        .into());
+    }
+    *used = total;
+    Ok(())
 }
 
 fn pooled_hessian_bytes(cols: usize) -> Option<u64> {
@@ -1037,8 +1165,9 @@ fn default_expert_hessian_cap() -> u64 {
 }
 
 fn read_hidden_size(file: &File) -> Option<usize> {
-    let section = file.section(SectionType::HF_CONFIG_JSON)?;
-    let bytes = file.read_section(section).ok()?;
+    let bytes = file
+        .read_metadata_section(SectionType::HF_CONFIG_JSON)
+        .ok()??;
     let mut cfg = mantle_engine::load_hf_config_bytes(&bytes).ok()?;
     let _ = mantle_engine::detect_arch(&mut cfg);
     (cfg.hidden_size > 0).then_some(cfg.hidden_size as usize)
@@ -1049,6 +1178,7 @@ fn read_hidden_size(file: &File) -> Option<usize> {
 pub(crate) fn load_probe_windows(
     file: &File,
     tokenizer: &Tokenizer,
+    paths: &TokenizerPaths,
     text_files: &[PathBuf],
     corpus: Option<CorpusPreset>,
     total_tokens: usize,
@@ -1057,7 +1187,7 @@ pub(crate) fn load_probe_windows(
         return load_token_windows(text_files, tokenizer, total_tokens);
     }
     let preset = corpus.unwrap_or(CorpusPreset::Mixed);
-    let text = render_corpus_for_container(file, tokenizer, preset)
+    let text = render_corpus_for_container(file, paths, tokenizer, preset)
         .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { err.to_string().into() })?;
     let tokens = encode(tokenizer, &text)
         .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { err.to_string().into() })?;
@@ -1107,6 +1237,7 @@ pub(crate) fn load_token_windows(
 pub(crate) fn quantizable_targets(
     index: &TensorIndex<'_>,
     filter: Option<&str>,
+    roles: &ContainerRoles,
 ) -> Result<Vec<(String, TensorInfo)>, Box<dyn std::error::Error>> {
     let wanted: Option<Vec<&str>> = filter.map(|raw| {
         raw.split(',')
@@ -1125,10 +1256,7 @@ pub(crate) fn quantizable_targets(
     let mut targets: Vec<(String, TensorInfo)> = Vec::new();
     for (name, position) in sorted_tensors(index)? {
         let info = tensor_info_at(index, position)?;
-        if is_quantizable_shape(&info.shape)
-            && is_quantizable_dtype(info.dtype)
-            && !is_protected_tensor(name)
-            && keep(name)
+        if is_quantizable_dtype(info.dtype) && roles.is_quantizable(name, &info.shape) && keep(name)
         {
             targets.push((name.to_owned(), info));
         }
@@ -1282,4 +1410,45 @@ fn table_json(
     out.push_str(&format!("  \"skipped\": [{}]\n", quote_all(skipped)));
     out.push_str("}\n");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_per_expert_calibration_errors_instead_of_falling_back() {
+        assert_eq!(
+            choose_down_moment_mode("none", true, "d", 10, 100).unwrap(),
+            StackedMomentMode::ImportanceOnly
+        );
+        assert_eq!(
+            choose_down_moment_mode("auto", true, "d", 10, 100).unwrap(),
+            StackedMomentMode::PerExpertHessian
+        );
+        assert_eq!(
+            choose_down_moment_mode("auto", false, "d", 10, 100).unwrap(),
+            StackedMomentMode::ImportanceOnly
+        );
+        assert_eq!(
+            choose_down_moment_mode("per-expert", true, "d", 10, 100).unwrap(),
+            StackedMomentMode::PerExpertHessian
+        );
+        let err = choose_down_moment_mode("per-expert", false, "d", 10, 100).unwrap_err();
+        assert!(
+            err.contains("per-expert") && err.contains("100-byte"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn stacked_capture_plan_is_capped_before_allocating() {
+        let mut used = 0;
+        assert!(check_stacked_capture("small", 2, 32, 4, &mut used, 1 << 20).is_ok());
+        assert!(used > 0);
+        let before = used;
+        let err = check_stacked_capture("huge", 4096, 64, 8, &mut used, 1 << 20).unwrap_err();
+        assert!(err.to_string().contains("capture cap"), "{err}");
+        assert_eq!(used, before, "a rejected plan must not consume the cap");
+    }
 }

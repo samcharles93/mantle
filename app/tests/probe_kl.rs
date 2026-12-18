@@ -134,6 +134,109 @@ fn kl_scores_equal_compare_on_a_one_tensor_container() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+const GATE_UP: &str = "model.language_model.layers.0.mlp.experts.gate_up_proj";
+
+fn write_rank3_tokenizer(dir: &Path) {
+    std::fs::create_dir_all(dir).expect("tokenizer dir");
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        r#"{"version":"1.0","model":{"type":"BPE","vocab":{"<unk>":1,"a":2,"b":3,"c":4,"d":5," ":6},"merges":[],"unk_token":"<unk>"},"added_tokens":[]}"#,
+    )
+    .expect("tokenizer.json");
+    std::fs::write(
+        dir.join("tokenizer_config.json"),
+        r#"{"add_bos_token":false,"add_eos_token":false}"#,
+    )
+    .expect("tokenizer_config.json");
+}
+
+#[test]
+fn rank3_stacked_kl_scores_equal_compare_on_a_one_tensor_container() {
+    let dir: PathBuf =
+        std::env::temp_dir().join(format!("mantle-probe-kl-rank3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let tokenizer_dir = dir.join("tokenizer");
+    write_rank3_tokenizer(&tokenizer_dir);
+    let source =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/qwen4_moe/tiny-model/tiny.mcf");
+    let model = dir.join("qwen4-tokenized.mcf");
+    let tok_arg = tokenizer_dir.to_string_lossy().into_owned();
+    mantle(
+        &["quantize", "--method", "keep", "--tokenizer-dir", &tok_arg],
+        &[&source, &model],
+    );
+    let text = dir.join("text.txt");
+    std::fs::write(
+        &text,
+        "a b a c b d a b a c b d a b a c b d a b a c b d a b a c b d a b a c b d a b a c b d\n",
+    )
+    .expect("write text");
+
+    let probe_path = dir.join("probe.json");
+    let positions = POSITIONS.to_string();
+    mantle(
+        &[
+            "probe",
+            "--score",
+            "kl",
+            "--methods",
+            "nq4-32,nq4-64",
+            "--tokens",
+            &positions,
+            "--tensors",
+            GATE_UP,
+        ],
+        &[&model, &text, &probe_path],
+    );
+    let table = read_json(&probe_path);
+    assert_eq!(table["score"], "kl");
+    let row = table["tensors"][0].clone();
+    assert_eq!(row["name"], GATE_UP);
+    assert_eq!(row["shape"], serde_json::json!([8, 32, 64]));
+    let score = |method: &str| {
+        let data = &row["candidates"][method];
+        (
+            data["kl"].as_f64().expect("kl"),
+            data["top1"].as_f64().expect("top1"),
+        )
+    };
+    let mut kl_values = Vec::new();
+    for method in ["nq4-32", "nq4-64"] {
+        let assignments = dir.join(format!("{method}.assign.json"));
+        std::fs::write(
+            &assignments,
+            format!("{{\"default\": \"keep\", \"tensors\": {{\"{GATE_UP}\": \"{method}\"}}}}"),
+        )
+        .expect("write assignments");
+        let container = dir.join(format!("{method}.mcf"));
+        mantle(
+            &["quantize", "--assignments"],
+            &[&assignments, &model, &container],
+        );
+        let result = dir.join(format!("{method}.compare.json"));
+        let max_tokens = (POSITIONS + 1).to_string();
+        mantle(
+            &["compare", "--max-tokens", &max_tokens, "--json"],
+            &[&result, &model, &text, &container],
+        );
+        let stats = read_json(&result);
+        let compared = (
+            stats["mean_kl"].as_f64().expect("mean_kl"),
+            stats["top1_agree"].as_f64().expect("top1_agree"),
+        );
+        let probed = score(method);
+        assert_eq!(probed, compared, "{method}: probe vs compare");
+        assert!(probed.0 > 0.0, "{method}: scored no KL at all");
+        kl_values.push(probed.0);
+    }
+    assert!(
+        kl_values.iter().any(|kl| *kl > 0.0),
+        "rank-3 KL outputs must be non-zero"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn allocate_ranks_by_kl_and_writes_every_group_member() {
     let dir = std::env::temp_dir().join(format!("mantle-allocate-kl-{}", std::process::id()));

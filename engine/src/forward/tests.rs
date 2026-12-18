@@ -2392,6 +2392,85 @@ fn moe_block_seq_matches_the_token_path_for_separate_experts() {
 }
 
 #[test]
+fn stacked_capture_hooks_record_routed_and_off_route_without_moving_logits() {
+    use crate::runtime::{MoEExperts, StackedRows};
+    use crate::taps::{StackedMomentMode, StackedTapSpec};
+
+    let hidden = 32usize;
+    let moe = 8usize;
+    let experts = 6usize;
+    let top_k = 2usize;
+    let seq = 3usize;
+    let x = stacked_input(seq, hidden);
+    let build = || {
+        let mut block = dense_stacked_block(StackedRows::Interleaved, None);
+        if let MoEExperts::Stacked(stacked) = &mut block.experts {
+            stacked.gate_up_name = "gate_up".to_string();
+            stacked.down_name = "down".to_string();
+        }
+        block
+    };
+    let block = build();
+    let (want, ..) = run_moe_seq(&block, &x, seq, experts, top_k, hidden);
+
+    let gate_spec = StackedTapSpec {
+        name: "gate_up".to_string(),
+        experts,
+        cols: hidden,
+        rows_per_expert: 1,
+        moment_mode: StackedMomentMode::PooledHessian,
+    };
+    let down_spec = StackedTapSpec {
+        name: "down".to_string(),
+        experts,
+        cols: moe,
+        rows_per_expert: 1,
+        moment_mode: StackedMomentMode::PerExpertHessian,
+    };
+    let session = crate::taps::begin_with_stacked(&[], &[gate_spec.clone(), down_spec], 2, false);
+    let (got, ..) = run_moe_seq(&block, &x, seq, experts, top_k, hidden);
+    let captured = session.finish();
+    assert_eq!(got, want, "stacked capture changed the block output");
+    let gate = captured.stacked("gate_up").expect("gate capture");
+    let down = captured.stacked("down").expect("down capture");
+    assert_eq!((gate.experts, gate.cols), (experts, hidden));
+    assert_eq!((down.experts, down.cols), (experts, moe));
+    let routed_calls: u64 = (0..experts).map(|expert| gate.routed_calls(expert)).sum();
+    assert_eq!(routed_calls, (seq * top_k) as u64);
+    let passed_over = (0..experts)
+        .filter(|&expert| gate.routed_calls(expert) == 0)
+        .collect::<Vec<_>>();
+    assert!(
+        !passed_over.is_empty(),
+        "the fixture routes only 2 of 6 experts"
+    );
+    for expert in &passed_over {
+        assert!(
+            !gate.off_route_rows(*expert).is_empty(),
+            "expert {expert} was neither routed nor captured off-route"
+        );
+    }
+    assert!(gate.pooled_h.is_some(), "pooled Hessian was not captured");
+    let routed_expert = (0..experts)
+        .find(|&expert| down.routed_calls(expert) > 0)
+        .expect("a routed expert");
+    assert!(
+        down.per_expert_moment(routed_expert).is_some(),
+        "routed expert Hessian was not captured"
+    );
+
+    let gate_only = crate::taps::begin_with_stacked(&[], &[gate_spec], 2, false);
+    let (again, ..) = run_moe_seq(&block, &x, seq, experts, top_k, hidden);
+    let captured_gate_only = gate_only.finish();
+    assert_eq!(again, want);
+    assert!(captured_gate_only.stacked("gate_up").is_some());
+    assert!(
+        captured_gate_only.stacked("down").is_none(),
+        "untracked down capture should skip the down matvec"
+    );
+}
+
+#[test]
 fn moe_block_seq_matches_the_token_path_for_dense_stacked_experts() {
     use crate::runtime::{MoEExperts, StackedRows};
 

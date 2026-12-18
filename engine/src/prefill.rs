@@ -4222,6 +4222,31 @@ mod tests {
         assert_eq!(max_batch_from(Some("")), DEFAULT_MAX_BATCH);
     }
 
+    #[test]
+    fn activation_capture_disables_batched_prefill_for_moe() {
+        use std::path::Path;
+
+        use crate::loader::{LoadOptions, load_model};
+
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../oracle/lfm2_moe/tiny-model/tiny.mcf");
+        let instance = load_model(&path, 16, &LoadOptions::default()).expect("load");
+        assert!(
+            !matches!(
+                super::ineligible_reason(&instance, &[5, 9], 0, 16, 0, 16, 2).as_deref(),
+                Some(reason) if reason.contains("activation capture")
+            ),
+            "no capture is active yet"
+        );
+        let _session = crate::taps::begin(&[], 4);
+        let reason = super::ineligible_reason(&instance, &[5, 9], 0, 16, 0, 16, 2)
+            .expect("capture disables batched prefill");
+        assert!(
+            reason.contains("activation capture"),
+            "unexpected reason: {reason}"
+        );
+    }
+
     /// A projection wider than the old 8192-column cap must run the batched
     /// quantized GEMM, not one matvec per row. `gemma-4-E4B-it.k4` is the
     /// narrowest model on the corpus whose `ffn_down` crosses the cap: 10240

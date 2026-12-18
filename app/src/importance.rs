@@ -5,15 +5,17 @@
 //! typical energy can keep the error off the channels that carry most of it.
 //! `probe --importance-out` records, for every matrix it reaches, each input
 //! column's mean square over the captured activation rows; `quantize
-//! --importance` hands those vectors to the nq4 and tq encoders.
+//! --importance` hands those vectors to the nq4, tq and tc encoders.
 //!
-//! The file is safetensors: one F32 tensor of shape `[cols]` per weight
-//! name, so any tool that reads safetensors can inspect it.
+//! The file is safetensors: F32 tensors of shape `[cols]` or `[slices, cols]`
+//! for 2-D weights and rank-3 stacked experts, so any tool that reads
+//! safetensors can inspect it.
 //!
 //! `probe --calibration-out` keeps each input's full second moment
-//! `mean(x x^T)` over every token, for `quantize --calibration`: the nq4 and
-//! tq encoders then use error feedback against it rather than weighting by
-//! its diagonal alone (see [`mcf::HessianFactor`]).
+//! `mean(x x^T)` over every token, for `quantize --calibration`: the nq4, tq
+//! and tc encoders then use error feedback against it rather than weighting by
+//! its diagonal alone (see [`mcf::HessianFactor`]). Stacked entries are 2-D
+//! `[cols, cols]` or 3-D `[slices, cols, cols]`.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -416,12 +418,20 @@ impl Calibration {
                 [slices, cols, rows] => *slices > 0 && cols == rows && *cols > 0,
                 _ => false,
             };
-            if info.dtype != "F32" || !square {
+            let expected_bytes = info
+                .shape
+                .iter()
+                .try_fold(1u64, |acc, &dim| {
+                    u64::try_from(dim).ok().and_then(|d| acc.checked_mul(d))
+                })
+                .and_then(|elements| elements.checked_mul(4));
+            if info.dtype != "F32" || !square || expected_bytes != Some(info.size()) {
                 return Err(format!(
-                    "calibration {}: {name} is {} {:?}, want a square F32 matrix or per-slice stack",
+                    "calibration {}: {name} is {} {:?} with {} bytes, want a square F32 matrix or per-slice stack",
                     path.display(),
                     info.dtype,
-                    info.shape
+                    info.shape,
+                    info.size()
                 )
                 .into());
             }
@@ -512,15 +522,29 @@ impl Calibration {
         let elements = cols
             .checked_mul(cols)
             .ok_or("calibration slice too large")?;
+        let slice_bytes = elements
+            .checked_mul(4)
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or("calibration slice too large")?;
+        let offset = (slice as u64)
+            .checked_mul(slice_bytes)
+            .ok_or("calibration slice too large")?;
         let start = info
             .start
-            .checked_add(
-                (slice as u64)
-                    .checked_mul(elements as u64 * 4)
-                    .ok_or("calibration slice too large")?,
-            )
+            .checked_add(offset)
             .ok_or("calibration slice too large")?;
-        let mut bytes = vec![0u8; elements * 4];
+        let end = start
+            .checked_add(slice_bytes)
+            .ok_or("calibration slice too large")?;
+        if end > info.end {
+            return Err(format!(
+                "calibration {}: {source} slice {slice} runs past the stored tensor",
+                self.path.display()
+            )
+            .into());
+        }
+        let len = usize::try_from(slice_bytes).map_err(|_| "calibration slice too large")?;
+        let mut bytes = vec![0u8; len];
         self.file.read_at(start, &mut bytes)?;
         Ok(bytes
             .as_chunks::<4>()
@@ -734,7 +758,7 @@ mod tests {
         write_map(&path, &bad).unwrap();
         assert!(super::read(&path).is_err(), "a NaN must be refused");
         let overflow = dir.join("overflow.safetensors");
-        let mut header = serde_json::json!({
+        let header = serde_json::json!({
             "huge": {
                 "dtype": "F32",
                 "shape": [4usize, 4_611_686_018_427_387_904usize],
@@ -751,8 +775,25 @@ mod tests {
             super::read(&overflow).is_err(),
             "a shape whose slice product overflows must be refused"
         );
-        header = serde_json::json!({"__metadata__": {}});
-        let _ = header;
+        let mismatch = dir.join("mismatch.safetensors");
+        let header = serde_json::json!({
+            "h": {
+                "dtype": "F32",
+                "shape": [64usize, 64usize],
+                "data_offsets": [0, 4],
+            }
+        });
+        let mut bytes = serde_json::to_vec(&header).unwrap();
+        bytes.resize(bytes.len().next_multiple_of(8), b' ');
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&bytes);
+        raw.extend_from_slice(&[0u8; 4]);
+        std::fs::write(&mismatch, raw).unwrap();
+        assert!(
+            Calibration::open(&mismatch, 0.0, false).is_err(),
+            "a calibration tensor whose byte size disagrees with its shape must be refused"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

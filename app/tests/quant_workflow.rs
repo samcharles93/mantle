@@ -65,6 +65,7 @@ fn write_container(path: &Path, tensors: &[(&str, Vec<usize>)]) {
         let offset = data.current_abs_offset().expect("offset");
         data.write_all(&values).expect("write");
         records.push(mcf::TensorIndexRecord {
+            shard_index: 0,
             name: (*name).to_string(),
             dtype: mcf::DType::F32,
             shape: shape.iter().map(|&d| d as u64).collect(),
@@ -356,12 +357,12 @@ fn allocate_refuses_an_unprobed_rank3_expert_under_an_incompatible_default() {
     );
 }
 
-fn run_calibrated_quantize(
+fn run_quantize_with_stats(
     dir: &Path,
     model: &Path,
     assignments: &Path,
-    importance: &Path,
-    calibration: &Path,
+    importance: Option<&Path>,
+    calibration: Option<&Path>,
     name: &str,
 ) -> PathBuf {
     let dst = dir.join(format!("{name}.mcf"));
@@ -372,11 +373,13 @@ fn run_calibrated_quantize(
         .arg("--output")
         .arg(&dst)
         .arg("--assignments")
-        .arg(assignments)
-        .arg("--importance")
-        .arg(importance)
-        .arg("--calibration")
-        .arg(calibration);
+        .arg(assignments);
+    if let Some(path) = importance {
+        command.arg("--importance").arg(path);
+    }
+    if let Some(path) = calibration {
+        command.arg("--calibration").arg(path);
+    }
     clean_env(&mut command);
     let result = command.output().expect("run quantize");
     assert!(
@@ -413,16 +416,18 @@ fn decode_output_rows(container: &Path, tensor: &str, rows: usize, cols: usize) 
 }
 
 #[test]
-fn quantize_stacked_tensor_uses_slice_importance_and_calibration() {
-    let dir = TempDir::new("mantle-qworkflow-quant");
+fn quantize_stacked_tensor_uses_slice_importance() {
+    let dir = TempDir::new("mantle-qworkflow-quant-importance");
     let dir = dir.0.as_path();
     let model = dir.join("model.mcf");
-    let tensors = [
-        ("model.layers.0.self_attn.q_proj.weight", vec![8, 64]),
-        ("model.layers.0.mlp.experts.gate_up_proj", vec![2, 4, 128]),
-        ("model.layers.0.mlp.experts.down_proj", vec![2, 4, 128]),
-    ];
-    write_container(&model, &tensors);
+    write_container(
+        &model,
+        &[
+            ("model.layers.0.self_attn.q_proj.weight", vec![8, 64]),
+            ("model.layers.0.mlp.experts.gate_up_proj", vec![2, 4, 128]),
+            ("model.layers.0.mlp.experts.down_proj", vec![2, 4, 128]),
+        ],
+    );
     let assignments = dir.join("assign.json");
     write_json(
         &assignments,
@@ -436,22 +441,16 @@ fn quantize_stacked_tensor_uses_slice_importance_and_calibration() {
             }
         }),
     );
-
     let q_imp: Vec<f32> = (0..64).map(|i| 0.5 + (i % 17) as f32).collect();
     let gate_e0: Vec<f32> = (0..128).map(|i| (i + 1) as f32).collect();
+    let down_e0: Vec<f32> = (0..128).map(|i| 1.0 + (i % 23) as f32).collect();
     let gate_e1_a: Vec<f32> = (0..128).map(|i| (128 - i) as f32).collect();
     let gate_e1_b: Vec<f32> = (0..128).map(|i| (i + 3) as f32).collect();
-    let down_e0: Vec<f32> = (0..128).map(|i| 1.0 + (i % 23) as f32).collect();
     let down_e1_a: Vec<f32> = (0..128).map(|i| (i + 2) as f32).collect();
     let down_e1_b: Vec<f32> = (0..128).map(|i| (131 - i) as f32).collect();
-    let build_stack_imp = |first: &[f32], second: &[f32]| -> Vec<f32> {
+    let stack = |first: &[f32], second: &[f32]| -> Vec<f32> {
         first.iter().chain(second).copied().collect()
     };
-    let imp_a_values = build_stack_imp(&gate_e0, &gate_e1_a);
-    let imp_b_values = build_stack_imp(&gate_e0, &gate_e1_b);
-    let down_a_values = build_stack_imp(&down_e0, &down_e1_a);
-    let down_b_values = build_stack_imp(&down_e0, &down_e1_b);
-
     let imp_a = dir.join("imp-a.safetensors");
     write_safetensors(
         &imp_a,
@@ -460,12 +459,12 @@ fn quantize_stacked_tensor_uses_slice_importance_and_calibration() {
             (
                 "model.layers.0.mlp.experts.gate_up_proj",
                 vec![2, 128],
-                &imp_a_values,
+                &stack(&gate_e0, &gate_e1_a),
             ),
             (
                 "model.layers.0.mlp.experts.down_proj",
                 vec![2, 128],
-                &down_a_values,
+                &stack(&down_e0, &down_e1_a),
             ),
         ],
     );
@@ -477,16 +476,110 @@ fn quantize_stacked_tensor_uses_slice_importance_and_calibration() {
             (
                 "model.layers.0.mlp.experts.gate_up_proj",
                 vec![2, 128],
-                &imp_b_values,
+                &stack(&gate_e0, &gate_e1_b),
             ),
             (
                 "model.layers.0.mlp.experts.down_proj",
                 vec![2, 128],
-                &down_b_values,
+                &stack(&down_e0, &down_e1_b),
+            ),
+        ],
+    );
+    let q_cal = tridiagonal(64, 2.0, 0.5);
+    let gate_cal = tridiagonal(128, 2.0, 0.5);
+    let down_e0_cal = tridiagonal(128, 2.0, 0.5);
+    let down_e1_cal = tridiagonal(128, 2.0, 0.5);
+    let mut down_cal = down_e0_cal.clone();
+    down_cal.extend_from_slice(&down_e1_cal);
+    let cal = dir.join("cal.safetensors");
+    write_safetensors(
+        &cal,
+        &[
+            (
+                "model.layers.0.self_attn.q_proj.weight",
+                vec![64, 64],
+                &q_cal,
+            ),
+            (
+                "model.layers.0.mlp.experts.gate_up_proj",
+                vec![128, 128],
+                &gate_cal,
+            ),
+            (
+                "model.layers.0.mlp.experts.down_proj",
+                vec![2, 128, 128],
+                &down_cal,
             ),
         ],
     );
 
+    let out_a =
+        run_quantize_with_stats(dir, &model, &assignments, Some(&imp_a), Some(&cal), "out-a");
+    let out_b =
+        run_quantize_with_stats(dir, &model, &assignments, Some(&imp_b), Some(&cal), "out-b");
+    for out in [&out_a, &out_b] {
+        let verified = run_mantle(&["verify"], &[out]);
+        assert!(verified.status.success());
+    }
+
+    let gate = "model.layers.0.mlp.experts.gate_up_proj";
+    let gate_a = decode_output_rows(&out_a, gate, 8, 128);
+    let gate_b = decode_output_rows(&out_b, gate, 8, 128);
+    assert_eq!(gate_a[..4 * 128], gate_b[..4 * 128]);
+    assert_ne!(gate_a[4 * 128..], gate_b[4 * 128..]);
+    let down = "model.layers.0.mlp.experts.down_proj";
+    let down_a = decode_output_rows(&out_a, down, 8, 128);
+    let down_b = decode_output_rows(&out_b, down, 8, 128);
+    assert_eq!(down_a[..4 * 128], down_b[..4 * 128]);
+    assert_ne!(down_a[4 * 128..], down_b[4 * 128..]);
+}
+
+#[test]
+fn quantize_stacked_calibration_isolation_and_own_importance() {
+    let dir = TempDir::new("mantle-qworkflow-quant-cal");
+    let dir = dir.0.as_path();
+    let model = dir.join("model.mcf");
+    write_container(
+        &model,
+        &[
+            ("model.layers.0.self_attn.q_proj.weight", vec![8, 64]),
+            ("model.layers.0.mlp.experts.gate_up_proj", vec![2, 4, 128]),
+            ("model.layers.0.mlp.experts.down_proj", vec![2, 4, 128]),
+        ],
+    );
+    let assignments = dir.join("assign.json");
+    write_json(
+        &assignments,
+        serde_json::json!({
+            "default": "keep",
+            "budget_bytes": 0,
+            "tensors": {
+                "model.layers.0.self_attn.q_proj.weight": "nq4-32",
+                "model.layers.0.mlp.experts.gate_up_proj": "nq4-32",
+                "model.layers.0.mlp.experts.down_proj": "nq4-32"
+            }
+        }),
+    );
+    let q_imp: Vec<f32> = (0..64).map(|i| 0.5 + (i % 17) as f32).collect();
+    let gate_imp: Vec<f32> = (0..2 * 128).map(|i| 1.0 + (i % 31) as f32).collect();
+    let down_imp: Vec<f32> = (0..2 * 128).map(|i| 1.0 + (i % 29) as f32).collect();
+    let imp = dir.join("imp.safetensors");
+    write_safetensors(
+        &imp,
+        &[
+            ("model.layers.0.self_attn.q_proj.weight", vec![64], &q_imp),
+            (
+                "model.layers.0.mlp.experts.gate_up_proj",
+                vec![2, 128],
+                &gate_imp,
+            ),
+            (
+                "model.layers.0.mlp.experts.down_proj",
+                vec![2, 128],
+                &down_imp,
+            ),
+        ],
+    );
     let q_cal = tridiagonal(64, 2.0, 0.5);
     let gate_cal = tridiagonal(128, 2.0, 0.5);
     let down_e0_cal = tridiagonal(128, 2.0, 0.5);
@@ -495,86 +588,64 @@ fn quantize_stacked_tensor_uses_slice_importance_and_calibration() {
     down_cal_a.extend_from_slice(&down_e1_cal);
     let mut down_cal_b = down_e0_cal.clone();
     down_cal_b.extend(std::iter::repeat_n(0.0f32, 128 * 128));
-    let cal_a = dir.join("cal-a.safetensors");
-    write_safetensors(
-        &cal_a,
-        &[
-            (
-                "model.layers.0.self_attn.q_proj.weight",
-                vec![64, 64],
-                &q_cal,
-            ),
-            (
-                "model.layers.0.mlp.experts.gate_up_proj",
-                vec![128, 128],
-                &gate_cal,
-            ),
-            (
-                "model.layers.0.mlp.experts.down_proj",
-                vec![2, 128, 128],
-                &down_cal_a,
-            ),
-        ],
-    );
-    let cal_b = dir.join("cal-b.safetensors");
-    write_safetensors(
-        &cal_b,
-        &[
-            (
-                "model.layers.0.self_attn.q_proj.weight",
-                vec![64, 64],
-                &q_cal,
-            ),
-            (
-                "model.layers.0.mlp.experts.gate_up_proj",
-                vec![128, 128],
-                &gate_cal,
-            ),
-            (
-                "model.layers.0.mlp.experts.down_proj",
-                vec![2, 128, 128],
-                &down_cal_b,
-            ),
-        ],
-    );
-
-    let out_a = run_calibrated_quantize(dir, &model, &assignments, &imp_a, &cal_a, "out-a");
-    let out_b = run_calibrated_quantize(dir, &model, &assignments, &imp_b, &cal_b, "out-b");
-    for out in [&out_a, &out_b] {
-        let verified = run_mantle(&["verify"], &[out]);
-        assert!(
-            verified.status.success(),
-            "verify failed: {}",
-            String::from_utf8_lossy(&verified.stderr)
+    let write_cal = |name: &str, down: &[f32]| {
+        let path = dir.join(name);
+        write_safetensors(
+            &path,
+            &[
+                (
+                    "model.layers.0.self_attn.q_proj.weight",
+                    vec![64, 64],
+                    &q_cal,
+                ),
+                (
+                    "model.layers.0.mlp.experts.gate_up_proj",
+                    vec![128, 128],
+                    &gate_cal,
+                ),
+                (
+                    "model.layers.0.mlp.experts.down_proj",
+                    vec![2, 128, 128],
+                    down,
+                ),
+            ],
         );
-    }
-
-    let gate = "model.layers.0.mlp.experts.gate_up_proj";
-    let gate_a = decode_output_rows(&out_a, gate, 8, 128);
-    let gate_b = decode_output_rows(&out_b, gate, 8, 128);
-    assert_eq!(
-        gate_a[..4 * 128],
-        gate_b[..4 * 128],
-        "gate_up expert 0 changed when only expert 1 importance changed"
-    );
-    assert_ne!(
-        gate_a[4 * 128..],
-        gate_b[4 * 128..],
-        "gate_up expert 1 did not respond to its importance"
-    );
+        path
+    };
+    let cal_a = write_cal("cal-a.safetensors", &down_cal_a);
+    let cal_b = write_cal("cal-b.safetensors", &down_cal_b);
 
     let down = "model.layers.0.mlp.experts.down_proj";
+    let out_a =
+        run_quantize_with_stats(dir, &model, &assignments, Some(&imp), Some(&cal_a), "out-a");
+    let out_b =
+        run_quantize_with_stats(dir, &model, &assignments, Some(&imp), Some(&cal_b), "out-b");
     let down_a = decode_output_rows(&out_a, down, 8, 128);
     let down_b = decode_output_rows(&out_b, down, 8, 128);
     assert_eq!(
         down_a[..4 * 128],
         down_b[..4 * 128],
-        "down expert 0 changed when only expert 1 calibration changed"
+        "expert 0 changed when only expert 1 calibration changed"
     );
     assert_ne!(
         down_a[4 * 128..],
         down_b[4 * 128..],
-        "down expert 1 did not respond to its zero-energy calibration fallback and importance"
+        "expert 1 did not respond to its calibration slice"
+    );
+
+    let out_c = run_quantize_with_stats(dir, &model, &assignments, None, Some(&cal_a), "out-c");
+    let out_d = run_quantize_with_stats(dir, &model, &assignments, None, Some(&cal_b), "out-d");
+    let down_c = decode_output_rows(&out_c, down, 8, 128);
+    let down_d = decode_output_rows(&out_d, down, 8, 128);
+    assert_eq!(
+        down_c[..4 * 128],
+        down_d[..4 * 128],
+        "calibration-only changed expert 0"
+    );
+    assert_ne!(
+        down_c[4 * 128..],
+        down_d[4 * 128..],
+        "stacked calibration without importance did not move expert 1"
     );
 }
 
@@ -648,6 +719,510 @@ fn quantize_budget_rejects_rank3_without_stacked_method() {
     );
 }
 
+const QWEN4_TINY: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../oracle/qwen4_moe/tiny-model/tiny.mcf"
+);
+
+fn write_test_tokenizer(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).expect("tokenizer dir");
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        r#"{"version":"1.0","model":{"type":"BPE","vocab":{"<unk>":1,"a":2,"b":3,"c":4,"d":5," ":6},"merges":[],"unk_token":"<unk>"},"added_tokens":[]}"#,
+    )
+    .expect("tokenizer.json");
+    std::fs::write(
+        dir.join("tokenizer_config.json"),
+        r#"{"add_bos_token":false,"add_eos_token":false}"#,
+    )
+    .expect("tokenizer_config.json");
+    dir.to_path_buf()
+}
+
+fn tokenized_qwen4(dir: &Path) -> PathBuf {
+    let tokenizer = write_test_tokenizer(&dir.join("tokenizer-dir"));
+    let out = dir.join("qwen4-tokenized.mcf");
+    let tokenizer_arg = tokenizer.to_string_lossy().into_owned();
+    let source = PathBuf::from(QWEN4_TINY);
+    let result = run_mantle(
+        &[
+            "quantize",
+            "--method",
+            "keep",
+            "--tokenizer-dir",
+            &tokenizer_arg,
+        ],
+        &[&source, &out],
+    );
+    assert!(
+        result.status.success(),
+        "tokenize embedded model failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    out
+}
+
+fn sample_text(dir: &Path) -> PathBuf {
+    let path = dir.join("text.txt");
+    std::fs::write(
+        &path,
+        "a b a c b d a b a c b d a b a c b d a b a c b d a b a c b d a b a c b d a b a c b d a b a c b d a b a c b d a b a c b d a b a c b d\n",
+    )
+    .expect("text");
+    path
+}
+
+fn tensor_dtype(container: &Path, name: &str) -> mcf::DType {
+    let file = mcf::File::map(container).expect("map");
+    let bytes = file
+        .read_metadata_section(mcf::SectionType::TENSOR_INDEX)
+        .expect("read index")
+        .expect("index section");
+    let index = mcf::TensorIndex::parse(&bytes).expect("parse index");
+    let position = index.find(name).expect("tensor present");
+    index.entry(position).expect("entry").dtype
+}
+
+#[test]
+fn quantize_rejects_budget_recipe_conflict_before_probing() {
+    let dir = TempDir::new("mantle-qworkflow-budget-recipe");
+    let dir = dir.0.as_path();
+    let model = dir.join("model.mcf");
+    write_container(&model, &[("lm_head.weight", vec![8, 64])]);
+    let dst = dir.join("out.mcf");
+    let result = run_mantle(
+        &[
+            "quantize",
+            "--budget",
+            "1MiB",
+            "--methods",
+            "k4,q8",
+            "--recipe",
+            "mixed",
+        ],
+        &[&model, &dst],
+    );
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("--budget and --recipe mixed"),
+        "error was: {stderr}"
+    );
+    assert!(
+        !stderr.contains("probe"),
+        "conflict should fail before probing: {stderr}"
+    );
+}
+
+#[test]
+fn quantize_budget_skips_prediction_head_and_user_kept_rank3() {
+    let dir = TempDir::new("mantle-qworkflow-budget-keep");
+    let dir = dir.0.as_path();
+    let model = tokenized_qwen4(dir);
+    let text = sample_text(dir);
+    let text_arg = text.to_string_lossy().into_owned();
+    let gate = "model.language_model.layers.0.mlp.experts.gate_up_proj";
+    let mtp = "mtp.layers.0.mlp.experts.gate_up_proj";
+
+    let out = dir.join("out.mcf");
+    let result = run_mantle(
+        &[
+            "quantize",
+            "--budget",
+            "1MiB",
+            "--methods",
+            "nq4-32,q8",
+            "--keep",
+            "*shared_expert*",
+            "--keep",
+            "*input_mix_weight_up*",
+            "--keep",
+            "*ngram_embedding*",
+            "--calib-text",
+            &text_arg,
+            "--calib-tokens",
+            "16",
+            "--calib-chunk",
+            "8",
+        ],
+        &[&model, &out],
+    );
+    assert!(
+        result.status.success(),
+        "budget quantize failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(run_mantle(&["verify"], &[&out]).status.success());
+    assert_eq!(tensor_dtype(&out, gate), mcf::nq_dtype(32).expect("nq4-32"));
+    assert_eq!(tensor_dtype(&out, mtp), mcf::DType::F32);
+
+    let out_keep = dir.join("out-keep.mcf");
+    let result = run_mantle(
+        &[
+            "quantize",
+            "--budget",
+            "1MiB",
+            "--methods",
+            "k4,q8",
+            "--keep",
+            "*experts*",
+            "--keep",
+            "*shared_expert*",
+            "--keep",
+            "*input_mix_weight_up*",
+            "--keep",
+            "*ngram_embedding*",
+            "--calib-text",
+            &text_arg,
+            "--calib-tokens",
+            "16",
+            "--calib-chunk",
+            "8",
+        ],
+        &[&model, &out_keep],
+    );
+    assert!(
+        result.status.success(),
+        "budget quantize with kept rank3 failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(tensor_dtype(&out_keep, gate), mcf::DType::F32);
+    assert_eq!(tensor_dtype(&out_keep, mtp), mcf::DType::F32);
+}
+
+#[test]
+fn quantize_budget_calibrate_compare_and_aliases_run_end_to_end() {
+    use mantle_engine::forward::Model;
+    use mantle_engine::loader::{LoadOptions, load_model};
+
+    let dir = TempDir::new("mantle-qworkflow-budget-cal");
+    let dir = dir.0.as_path();
+    let model = tokenized_qwen4(dir);
+    let saved = dir.join("calibration-files");
+    let saved_arg = saved.to_string_lossy().into_owned();
+    let out = dir.join("out.mcf");
+    let result = run_mantle(
+        &[
+            "q",
+            "--budget",
+            "1MiB",
+            "--methods",
+            "nq4-32,q8",
+            "--keep",
+            "*shared_expert*",
+            "--keep",
+            "*input_mix_weight_up*",
+            "--keep",
+            "*ngram_embedding*",
+            "--calibrate",
+            "--calib-tokens",
+            "16",
+            "--calib-chunk",
+            "8",
+            "--corpus",
+            "prose",
+            "--compare",
+            "--save-calibration",
+            &saved_arg,
+        ],
+        &[&model, &out],
+    );
+    assert!(
+        result.status.success(),
+        "budget calibrate compare failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&result.stdout).contains("compare mean_kl"),
+        "compare output missing"
+    );
+    assert!(run_mantle(&["verify"], &[&out]).status.success());
+    assert!(manifest_contains_calibration(&saved));
+
+    let instance = load_model(&out, 16, &LoadOptions::default()).expect("load quantized model");
+    let mut runner = Model::new(instance).expect("model");
+    let logits = runner.forward_token(1).expect("forward");
+    assert!(logits.iter().all(|value| value.is_finite()));
+
+    for (alias, file) in [("quant", "quant.mcf"), ("quantise", "quantise.mcf")] {
+        let alias_out = dir.join(file);
+        let result = run_mantle(&[alias, "--method", "keep"], &[&model, &alias_out]);
+        assert!(
+            result.status.success(),
+            "{alias} alias failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}
+
+fn manifest_contains_calibration(dir: &Path) -> bool {
+    ["importance.safetensors", "calibration.safetensors"]
+        .iter()
+        .all(|name| dir.join(name).is_file())
+}
+
+#[test]
+fn probe_allocate_quantize_pipeline_calibrates_and_loads_stacked_experts() {
+    use mantle_engine::forward::Model;
+    use mantle_engine::loader::{LoadOptions, load_model};
+    use mantle_engine::runtime::{MoEExperts, StackedMat};
+
+    let dir = TempDir::new("mantle-qworkflow-pipeline");
+    let dir = dir.0.as_path();
+    let source = tokenized_qwen4(dir);
+    let result = run_mantle(
+        &["quantize", "--method", "keep", "--split-size", "512KiB"],
+        &[&source, &dir.join("split.mcf")],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let model = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("split-00001-of-")
+        })
+        .expect("split primary");
+    let probe = dir.join("probe.json");
+    let importance = dir.join("importance.safetensors");
+    let calibration = dir.join("calibration.safetensors");
+    let imp_arg = importance.to_string_lossy().into_owned();
+    let cal_arg = calibration.to_string_lossy().into_owned();
+    let result = run_mantle(
+        &[
+            "probe",
+            "--tokens",
+            "16",
+            "--rows",
+            "4",
+            "--corpus",
+            "prose",
+            "--methods",
+            "nq4-32,nq4-64,q8",
+            "--importance-out",
+            &imp_arg,
+            "--calibration-out",
+            &cal_arg,
+        ],
+        &[&model, &probe],
+    );
+    assert!(
+        result.status.success(),
+        "probe failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let table = read_json(&probe);
+    assert!(
+        !table["off_route"]
+            .as_array()
+            .expect("off_route array")
+            .is_empty(),
+        "the sample should leave some experts on off-route rows"
+    );
+    let gate = "model.language_model.layers.0.mlp.experts.gate_up_proj";
+    let row = table["tensors"]
+        .as_array()
+        .expect("tensors")
+        .iter()
+        .find(|row| row["name"] == gate)
+        .expect("probe scored gate_up stack");
+    assert_eq!(row["shape"], serde_json::json!([8, 32, 64]));
+    assert!(row["candidates"].get("nq4-32").is_some());
+
+    let imp_file = mcf::SafetensorsFile::open(&importance).expect("importance file");
+    assert_eq!(imp_file.tensors[gate].shape, vec![8, 64]);
+    let cal_file = mcf::SafetensorsFile::open(&calibration).expect("calibration file");
+    assert_eq!(cal_file.tensors[gate].shape, vec![64, 64]);
+
+    let assignments = dir.join("assignments.json");
+    let model_arg = model.to_string_lossy().into_owned();
+    let result = run_mantle(
+        &[
+            "allocate",
+            "--budget-bytes",
+            "1000000",
+            "--model",
+            &model_arg,
+            "--keep",
+            "*shared_expert*",
+            "--keep",
+            "*input_mix_weight_up*",
+            "--keep",
+            "*ngram_embedding*",
+        ],
+        &[&probe, &assignments],
+    );
+    assert!(
+        result.status.success(),
+        "allocate failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let assigned = read_json(&assignments);
+    let method = assigned["tensors"][gate].as_str().expect("gate assignment");
+    assert!(method.starts_with("nq4-"), "gate got {method}");
+    assert_eq!(
+        assigned["tensors"]["mtp.layers.0.mlp.experts.gate_up_proj"],
+        "keep"
+    );
+
+    let out = run_quantize_with_stats(
+        dir,
+        &model,
+        &assignments,
+        Some(&importance),
+        Some(&calibration),
+        "out",
+    );
+    assert!(run_mantle(&["verify"], &[&out]).status.success());
+    let instance = load_model(&out, 16, &LoadOptions::default()).expect("load output");
+    let quantized_stacks = instance
+        .layers
+        .iter()
+        .filter(|layer| {
+            matches!(
+                layer.moe.as_ref().map(|block| &block.experts),
+                Some(MoEExperts::Stacked(stacked))
+                    if matches!(stacked.gate_up, StackedMat::Quant(_))
+            )
+        })
+        .count();
+    assert!(quantized_stacks > 0);
+    let mut runner = Model::new(instance).expect("model");
+    let logits = runner.forward_token(3).expect("forward");
+    assert!(logits.iter().all(|value| value.is_finite()));
+}
+
+#[test]
+fn quantize_budget_and_calibrate_use_tokenizer_dir_on_a_bare_container() {
+    let dir = TempDir::new("mantle-qworkflow-tokenizer-dir");
+    let dir = dir.0.as_path();
+    let source = PathBuf::from(QWEN4_TINY);
+    let tokenizer = write_test_tokenizer(&dir.join("tokenizer-dir"));
+    let tokenizer_arg = tokenizer.to_string_lossy().into_owned();
+    let text = sample_text(dir);
+    let text_arg = text.to_string_lossy().into_owned();
+
+    let budget_out = dir.join("budget.mcf");
+    let result = run_mantle(
+        &[
+            "quantize",
+            "--budget",
+            "1MiB",
+            "--methods",
+            "nq4-32,q8",
+            "--keep",
+            "*shared_expert*",
+            "--keep",
+            "*input_mix_weight_up*",
+            "--keep",
+            "*ngram_embedding*",
+            "--tokenizer-dir",
+            &tokenizer_arg,
+            "--calib-text",
+            &text_arg,
+            "--calib-tokens",
+            "16",
+            "--calib-chunk",
+            "8",
+        ],
+        &[&source, &budget_out],
+    );
+    assert!(
+        result.status.success(),
+        "budget with --tokenizer-dir failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(run_mantle(&["verify"], &[&budget_out]).status.success());
+
+    let cal_out = dir.join("calibrate.mcf");
+    let result = run_mantle(
+        &[
+            "quantize",
+            "--method",
+            "keep",
+            "--calibrate",
+            "--tokenizer-dir",
+            &tokenizer_arg,
+            "--calib-text",
+            &text_arg,
+            "--calib-tokens",
+            "16",
+        ],
+        &[&source, &cal_out],
+    );
+    assert!(
+        result.status.success(),
+        "calibrate with --tokenizer-dir failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(run_mantle(&["verify"], &[&cal_out]).status.success());
+}
+
+#[test]
+fn quantize_tokenizer_dir_accepts_a_tiktoken_model_only_directory() {
+    let dir = TempDir::new("mantle-qworkflow-tiktoken-dir");
+    let dir = dir.0.as_path();
+    let source = PathBuf::from(QWEN4_TINY);
+    let tokenizer = dir.join("tokenizer-dir");
+    std::fs::create_dir_all(&tokenizer).expect("tokenizer dir");
+    std::fs::write(tokenizer.join("tiktoken.model"), b"IQ== 0\nIg== 1\n").expect("rank file");
+    let tokenizer_arg = tokenizer.to_string_lossy().into_owned();
+    let out = dir.join("out.mcf");
+    let result = run_mantle(
+        &[
+            "quantize",
+            "--method",
+            "keep",
+            "--tokenizer-dir",
+            &tokenizer_arg,
+        ],
+        &[&source, &out],
+    );
+    assert!(
+        result.status.success(),
+        "tiktoken-only tokenizer dir failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let file = mcf::File::map(&out).expect("map");
+    assert!(file.section(mcf::SectionType::TIKTOKEN_MODEL).is_some());
+}
+
+#[test]
+fn uniform_quantize_keeps_inkling_float_read_controls() {
+    use mantle_engine::loader::{LoadOptions, load_model};
+
+    let dir = TempDir::new("mantle-qworkflow-inkling");
+    let dir = dir.0.as_path();
+    let source =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/inkling/tiny-model/tiny.mcf");
+    let out = dir.join("out.mcf");
+    let result = run_mantle(&["quantize", "--method", "nq4-32"], &[&source, &out]);
+    assert!(
+        result.status.success(),
+        "inkling quantize failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(run_mantle(&["verify"], &[&out]).status.success());
+    for name in [
+        "model.llm.layers.5.attn.k_sconv.static_w",
+        "model.llm.layers.5.attn.v_sconv.static_w",
+        "model.llm.layers.5.attn.q_l2_clip.scale",
+        "model.llm.layers.5.attn.rel_l2_clip.scale",
+        "model.llm.layers.5.attn.rel_logits_proj.proj",
+        "model.llm.attn_res.attn_queries.4",
+        "model.llm.middle_cycle_cross_pass_queries",
+        "model.llm.middle_cycle_cross_pass_kv_queries",
+    ] {
+        assert_eq!(tensor_dtype(&out, name), mcf::DType::F32, "{name}");
+    }
+    load_model(&out, 0, &LoadOptions::default()).expect("quantized Inkling must load");
+}
 #[test]
 fn help_hides_engine_tools_until_all_help_is_requested() {
     for args in [

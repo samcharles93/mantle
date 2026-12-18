@@ -62,7 +62,7 @@ def strip_noise(text: str) -> str:
     """Drop comments, string and char literals, keeping line count stable."""
     text = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.S)
     text = re.sub(r"//[^\n]*", "", text)
-    text = re.sub(r'"(?:\\.|[^"\\])*"', '""', text)
+    text = re.sub(r'"(?:\\.|[^"\\])*"', '""', text, flags=re.S)
     text = re.sub(r"'(?:\\.|[^'\\])'", "''", text)
     return text
 
@@ -169,6 +169,9 @@ def self_test() -> int:
         body = "\n".join(
             f"    let value{i} = values[{i}] * scale + offset;" for i in range(10)
         )
+        body += """
+    let label = "part one \\
+part two";"""
         source = f"pub fn copy(values: &[f32], scale: f32, offset: f32) -> f32 {{\n{body}\n    values[0]\n}}\n"
         source_a = source
         source_b = source

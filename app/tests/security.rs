@@ -160,6 +160,59 @@ fn hostile_hf_config_layer_bomb_is_rejected_before_allocating() {
 }
 
 #[test]
+fn oversized_metadata_section_is_rejected_before_heap_allocation() {
+    let root = std::env::temp_dir().join(format!("mantle-sec-metadata-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("dir");
+    let model = root.join("huge-config.mcf");
+    let mut writer = Writer::new(fs::File::create(&model).expect("create")).expect("writer");
+    let mut td = writer
+        .begin_section(SectionType::TENSOR_DATA, 1)
+        .expect("td");
+    let off = td.current_abs_offset().expect("off");
+    td.write_all(&[0u8; 4]).expect("data");
+    td.end().expect("end");
+    let idx = encode_tensor_index_section(&[TensorIndexRecord {
+        name: "w".to_string(),
+        dtype: DType::F32,
+        shape: vec![1],
+        shard_index: 0,
+        data_off: off,
+        data_size: 4,
+    }])
+    .expect("idx");
+    writer
+        .write_section(SectionType::TENSOR_INDEX, TENSOR_INDEX_VERSION, &idx)
+        .expect("idx section");
+    let huge = vec![b' '; (16usize << 20) + 8];
+    writer
+        .write_section(SectionType::HF_CONFIG_JSON, 1, &huge)
+        .expect("huge config");
+    writer.finalise().expect("finalise");
+
+    let probe = root.join("probe.json");
+    fs::write(
+        &probe,
+        serde_json::json!({"model": model.display().to_string(), "tensors": []}).to_string(),
+    )
+    .expect("probe json");
+    let out = root.join("out.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_mantle"))
+        .args(["allocate", "--budget-bytes", "100"])
+        .arg(&probe)
+        .arg(&out)
+        .output()
+        .expect("run allocate");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("maximum allowed size"),
+        "oversized metadata was not bounded: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn inspect_sanitizes_ansi_escape_sequences_in_untrusted_metadata() {
     let path = std::env::temp_dir().join(format!("mantle-sec-ansi-{}.mcf", std::process::id()));
     let mut writer = Writer::new(fs::File::create(&path).expect("create")).expect("writer");

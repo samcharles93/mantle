@@ -93,6 +93,16 @@ fn probe_fills_the_first_empty_slot_and_refuses_a_leftover() {
         out.contains("probe: unexpected argument \"extra\""),
         "{out}"
     );
+
+    let out = stderr(&[
+        "probe",
+        "--model",
+        "/nonexistent/model.mcf",
+        "--out",
+        "/nonexistent/probe.json",
+        s(&text),
+    ]);
+    assert_missing(&out, "/nonexistent/model.mcf");
 }
 
 #[test]

@@ -38,7 +38,8 @@ use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use crate::compare::{
-    PositionLogProbs, load_options, load_runner, score_candidate_windows, score_reference_windows,
+    PositionLogProbs, load_options, load_runner_with_paths, score_candidate_windows,
+    score_reference_windows,
 };
 use crate::corpus::CorpusPreset;
 use crate::importance::{Calibration, ImportanceTensor, normalised};
@@ -46,6 +47,7 @@ use crate::probe::{ProbeArgs, load_probe_windows, quantizable_targets};
 use crate::quantize::{
     QuantMethod, TensorInfo, quantize_stacked_tensor, quantize_tensor, read_tensor_f32,
 };
+use mantle_tokenizer::from_mcf::TokenizerPaths;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -91,19 +93,25 @@ fn run_inner(
         None => None,
     };
 
-    let (runner, tokenizer) = load_runner(model_path, args.tokens + 1).map_err(to_send)?;
+    let paths = TokenizerPaths {
+        tokenizer_json: args.tokenizer_json.clone(),
+        tokenizer_config: args.tokenizer_config.clone(),
+        tiktoken_model: args.tiktoken_model.clone(),
+    };
+    let (runner, tokenizer) =
+        load_runner_with_paths(model_path, args.tokens + 1, &paths).map_err(to_send)?;
     let set = ContainerSet::open(model_path)?;
     let file = set.primary();
-    let windows = load_probe_windows(&file, &tokenizer, text_files, corpus, args.tokens)
+    let windows = load_probe_windows(file, &tokenizer, &paths, text_files, corpus, args.tokens)
         .map_err(|err| -> Error { err.to_string().into() })?;
     let total_positions: usize = windows.iter().map(|w| w.len().saturating_sub(1)).sum();
-    let index_section = file
-        .section(SectionType::TENSOR_INDEX)
+    let index_bytes = file
+        .read_metadata_section(SectionType::TENSOR_INDEX)?
         .ok_or("probe: missing tensor index section")?;
-    let index_bytes = file.read_section(index_section)?;
     let index = TensorIndex::parse(&index_bytes)?;
     let data_sections = mcf::validate_split_tensor_store(&set, &index)?;
-    let targets = quantizable_targets(&index, args.tensors.as_deref()).map_err(to_send)?;
+    let roles = crate::quantize::ContainerRoles::from_file(file);
+    let targets = quantizable_targets(&index, args.tensors.as_deref(), &roles).map_err(to_send)?;
 
     // Only weights the forward reads can be swapped; the rest are listed.
     if args.per_expert && targets.iter().any(|(_, info)| info.shape.len() == 3) {
@@ -149,6 +157,7 @@ fn run_inner(
         let dev_opts = mantle_cuda::DeviceOptions {
             max_context: args.tokens + 1,
             kv_type: mantle_cuda::DeviceKvType::F16,
+            moe_placement: Some(mantle_cuda::MoePlacement::Auto),
             ..mantle_cuda::DeviceOptions::default()
         };
         Some((mapped, label, dev_opts))

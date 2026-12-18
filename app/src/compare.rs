@@ -367,11 +367,20 @@ pub(crate) fn load_runner(
     path: &Path,
     max_context: usize,
 ) -> Result<(Runner, Tokenizer), Box<dyn std::error::Error>> {
-    let paths = TokenizerPaths::default();
+    load_runner_with_paths(path, max_context, &TokenizerPaths::default())
+}
+
+/// Loads a model and its tokenizer on the CPU as a [`Runner`], with explicit
+/// tokenizer path overrides.
+pub(crate) fn load_runner_with_paths(
+    path: &Path,
+    max_context: usize,
+    paths: &TokenizerPaths,
+) -> Result<(Runner, Tokenizer), Box<dyn std::error::Error>> {
     let prepared = prepare_model(
         BackendRequest {
             model: path,
-            tokenizer_paths: &paths,
+            tokenizer_paths: paths,
             backend: "cpu",
             max_context: Some(max_context),
             loops: None,
@@ -405,7 +414,7 @@ pub(crate) fn evaluate_text_with_paths(
         return Err("compare: --max-tokens must be at least 2".into());
     }
     let (mut reference_model, reference_tokenizer) =
-        load(reference_path, "cpu", max_tokens + 1, paths)?;
+        load(reference_path, "cpu", max_tokens + 1, paths, None)?;
     let mut tokens = encode(&reference_tokenizer, text)?;
     if tokens.len() > max_tokens {
         tokens.truncate(max_tokens);
@@ -416,7 +425,7 @@ pub(crate) fn evaluate_text_with_paths(
     let reference = score_reference(reference_model.as_mut(), &tokens)?;
     drop(reference_model);
     drop(reference_tokenizer);
-    let (mut model, tokenizer) = load(candidate_path, "cpu", tokens.len() + 1, paths)?;
+    let (mut model, tokenizer) = load(candidate_path, "cpu", tokens.len() + 1, paths, None)?;
     let own = encode(&tokenizer, text)?;
     if own.len() < tokens.len() || own[..tokens.len()] != tokens[..] {
         return Err(format!(
@@ -742,12 +751,9 @@ fn container_size_and_bpw(path: &Path) -> Result<(u64, f64), Box<dyn std::error:
     let set = ContainerSet::open(path)?;
     let bytes = set.total_size();
     let file = set.primary();
-    let Some(section) = file.section(SectionType::TENSOR_INDEX) else {
+    let Some(index_bytes) = file.read_metadata_section(SectionType::TENSOR_INDEX)? else {
         return Ok((bytes, 0.0));
     };
-    // Copy the section out: `section_data` only works for in-memory or mapped
-    // files.
-    let index_bytes = file.read_section(section)?;
     let index = TensorIndex::parse(&index_bytes)?;
     let mut elements = 0u64;
     for i in 0..index.count() {

@@ -1058,7 +1058,7 @@ pub(crate) fn write_tokenizer_sections_from_dir(
         &mut found,
         &mut chat_template_sha256,
     )?;
-    if !found.tokenizer_json && !found.vocab_json && !found.merges_txt {
+    if !found.tokenizer_json && !found.tiktoken_model && !found.vocab_json && !found.merges_txt {
         return fail(format!(
             "mcf: no tokenizer files found in {}",
             resolved_dir.display()
@@ -2679,6 +2679,20 @@ mod tests {
             tokenizer_dir: None,
             only: Vec::new(),
             split_size: Some(2500),
+            budget: None,
+            methods: None,
+            calibrate: false,
+            corpus: None,
+            calib_text: None,
+            calib_tokens: 1024,
+            calib_chunk: 256,
+            save_calibration: None,
+            keep: Vec::new(),
+            pin: Vec::new(),
+            floor: Vec::new(),
+            no_arch_defaults: false,
+            compare: false,
+            no_verify: false,
         })
         .expect("split quantize");
         let q_s0 = q_dir.join("demo-q8-00001-of-00002.mcf");

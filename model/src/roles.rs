@@ -37,23 +37,11 @@ pub enum RoleAction {
     Quantizable,
 }
 
-impl RoleAction {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::MandatoryKeep => "mandatory_keep",
-            Self::DefaultKeep => "default_keep",
-            Self::DefaultFloor(_) => "default_floor",
-            Self::Quantizable => "quantizable",
-        }
-    }
-}
-
 /// A tensor's classified role and default policy action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TensorClassification {
     pub role: TensorRole,
     pub default_action: RoleAction,
-    pub reason: &'static str,
 }
 
 /// Parses a role name from the CLI (snake_case, kebab-case or camel no-case).
@@ -103,15 +91,10 @@ const AUDIO_PREFIXES: &[&str] = &[
     "model.embed_audio.",
 ];
 
-fn classification(
-    role: TensorRole,
-    action: RoleAction,
-    reason: &'static str,
-) -> TensorClassification {
+fn classification(role: TensorRole, action: RoleAction) -> TensorClassification {
     TensorClassification {
         role,
         default_action: action,
-        reason,
     }
 }
 
@@ -154,7 +137,20 @@ fn layer_range(cfg: Option<&HFConfig>) -> Vec<i64> {
     (0..n).collect()
 }
 
-fn is_router(cfg: Option<&HFConfig>, spec: &ArchSpec, name: &str, layers: &[i64]) -> bool {
+fn is_float_read_control(name: &str) -> bool {
+    name.contains(".attn_res.attn_queries.")
+        || name.ends_with("middle_cycle_cross_pass_queries")
+        || name.ends_with("middle_cycle_cross_pass_kv_queries")
+        || name.ends_with("k_sconv.static_w")
+        || name.ends_with("v_sconv.static_w")
+        || name.ends_with("q_l2_clip.scale")
+        || name.ends_with("rel_l2_clip.scale")
+        || name.ends_with("rel_logits_proj.proj")
+        || name == "mtp.fuse_weight"
+        || name.ends_with(".mtp.fuse_weight")
+}
+
+fn is_router(spec: &ArchSpec, name: &str, layers: &[i64]) -> bool {
     let n = &spec.names;
     if matches_name_fn(&n.moe_router, name, layers)
         || matches_name_fn(&n.gemma4_router_proj, name, layers)
@@ -169,7 +165,6 @@ fn is_router(cfg: Option<&HFConfig>, spec: &ArchSpec, name: &str, layers: &[i64]
     {
         return true;
     }
-    let _ = cfg;
     const SUFFIXES: &[&str] = &[
         ".mlp.gate.weight",
         ".feed_forward.gate.weight",
@@ -280,39 +275,23 @@ fn is_routed_expert(spec: &ArchSpec, name: &str, layers: &[i64]) -> bool {
     {
         return true;
     }
-    let _ = layers;
     name.contains(".experts.") || name.contains("moe_expert")
 }
 
-fn is_prediction_head(cfg: Option<&HFConfig>, spec: &ArchSpec, name: &str) -> bool {
-    if name.starts_with("mtp.")
+fn is_prediction_head(spec: &ArchSpec, name: &str) -> bool {
+    name.starts_with("mtp.")
         || name.contains(".mtp.")
         || name.starts_with("dspark.")
         || name.contains(".dspark.")
-    {
-        return true;
-    }
-    if let Some(zaya) = &spec.names.zaya
-        && (name == zaya.diffusion_output_layer
-            || name == zaya.diffusion_markov_w1
-            || name == zaya.diffusion_markov_w2)
-    {
-        return true;
-    }
-    if name.starts_with("diffusion_output_layer")
+        || spec.names.zaya.as_ref().is_some_and(|zaya| {
+            name == zaya.diffusion_output_layer
+                || name == zaya.diffusion_markov_w1
+                || name == zaya.diffusion_markov_w2
+        })
+        || name.starts_with("diffusion_output_layer")
         || name.starts_with("diffusion_markov_head")
         || name.contains(".diffusion_output_layer")
         || name.contains(".diffusion_markov_head")
-    {
-        return true;
-    }
-    if let Some(cfg) = cfg
-        && (cfg.mtp_config.is_some() || cfg.num_mtp_layers > 0 || cfg.mtp.is_some())
-        && (name.starts_with("mtp.") || name.contains(".mtp."))
-    {
-        return true;
-    }
-    false
 }
 
 /// Classifies a tensor from its architecture config/spec and shape.
@@ -323,35 +302,22 @@ pub fn classify_tensor_role_shape(
     shape: &[usize],
 ) -> TensorClassification {
     if is_diffusion_control(name) {
-        return classification(
-            TensorRole::DiffusionControl,
-            RoleAction::MandatoryKeep,
-            "diffusion control tensor",
-        );
+        return classification(TensorRole::DiffusionControl, RoleAction::MandatoryKeep);
+    }
+    if is_float_read_control(name) {
+        return classification(TensorRole::ControlGate, RoleAction::MandatoryKeep);
     }
     let rank = shape.len();
     let cols = shape.last().copied().unwrap_or(0);
     let is_non_matrix = !(2..=3).contains(&rank) || (rank == 3 && (shape[1] <= 1 || cols < 32));
     if is_non_matrix {
-        return classification(
-            TensorRole::NonMatrix,
-            RoleAction::MandatoryKeep,
-            "non-matrix or singleton weight",
-        );
+        return classification(TensorRole::NonMatrix, RoleAction::MandatoryKeep);
     }
     if VISION_PREFIXES.iter().any(|p| name.starts_with(p)) {
-        return classification(
-            TensorRole::VisionTower,
-            RoleAction::DefaultKeep,
-            "vision tower",
-        );
+        return classification(TensorRole::VisionTower, RoleAction::DefaultKeep);
     }
     if AUDIO_PREFIXES.iter().any(|p| name.starts_with(p)) {
-        return classification(
-            TensorRole::AudioTower,
-            RoleAction::DefaultKeep,
-            "audio tower",
-        );
+        return classification(TensorRole::AudioTower, RoleAction::DefaultKeep);
     }
     let spec_ref;
     let spec = match spec {
@@ -361,50 +327,26 @@ pub fn classify_tensor_role_shape(
             &spec_ref
         }
     };
-    if is_prediction_head(cfg, spec, name) {
-        return classification(
-            TensorRole::PredictionHead,
-            RoleAction::DefaultKeep,
-            "prediction or speculative head",
-        );
+    if is_prediction_head(spec, name) {
+        return classification(TensorRole::PredictionHead, RoleAction::DefaultKeep);
     }
     let layers = layer_range(cfg);
-    if is_router(cfg, spec, name, &layers) {
-        return classification(TensorRole::Router, RoleAction::DefaultKeep, "MoE router");
+    if is_router(spec, name, &layers) {
+        return classification(TensorRole::Router, RoleAction::DefaultKeep);
     }
     if is_control_gate(spec, name, &layers) {
-        return classification(
-            TensorRole::ControlGate,
-            RoleAction::DefaultKeep,
-            "routing or state control gate",
-        );
+        return classification(TensorRole::ControlGate, RoleAction::DefaultKeep);
     }
     if is_embedding(spec, name) {
-        return classification(
-            TensorRole::Embedding,
-            RoleAction::DefaultFloor("q8"),
-            "token embedding / lm_head",
-        );
+        return classification(TensorRole::Embedding, RoleAction::DefaultFloor("q8"));
     }
     if is_per_layer_input(spec, name, &layers) {
-        return classification(
-            TensorRole::PerLayerInput,
-            RoleAction::Quantizable,
-            "per-layer input projection / shard",
-        );
+        return classification(TensorRole::PerLayerInput, RoleAction::Quantizable);
     }
     if is_routed_expert(spec, name, &layers) {
-        return classification(
-            TensorRole::RoutedExpert,
-            RoleAction::Quantizable,
-            "routed MoE expert",
-        );
+        return classification(TensorRole::RoutedExpert, RoleAction::Quantizable);
     }
-    classification(
-        TensorRole::CoreMatrix,
-        RoleAction::Quantizable,
-        "core matrix",
-    )
+    classification(TensorRole::CoreMatrix, RoleAction::Quantizable)
 }
 
 #[cfg(test)]
@@ -706,6 +648,142 @@ mod tests {
         assert_eq!(head.default_action, RoleAction::DefaultFloor("q8"));
         let ar = role_with(&sigma, 2, "ar_head.weight", &[128, 64]);
         assert_eq!(ar.role, TensorRole::Embedding);
+    }
+
+    #[test]
+    fn inkling_float_read_controls_are_mandatory_keep() {
+        for name in [
+            "model.llm.attn_res.attn_queries.4",
+            "model.llm.middle_cycle_cross_pass_queries",
+            "model.llm.middle_cycle_cross_pass_kv_queries",
+            "model.llm.layers.5.attn.k_sconv.static_w",
+            "model.llm.layers.5.attn.v_sconv.static_w",
+            "model.llm.layers.5.attn.q_l2_clip.scale",
+            "model.llm.layers.5.attn.rel_l2_clip.scale",
+            "model.llm.layers.5.attn.rel_logits_proj.proj",
+            "mtp.fuse_weight",
+        ] {
+            let c = classify_tensor_role_shape(None, None, name, &[4, 32]);
+            assert_eq!(c.default_action, RoleAction::MandatoryKeep, "{name}");
+        }
+        let ordinary = classify_tensor_role_shape(
+            None,
+            None,
+            "model.llm.layers.0.attn.q_proj.weight",
+            &[64, 64],
+        );
+        assert_eq!(ordinary.default_action, RoleAction::Quantizable);
+    }
+
+    #[test]
+    fn detect_arch_roles_cover_remaining_specs_and_mtp() {
+        let raw_qwen4 = include_str!("../../oracle/qwen4_moe/tiny-model/config.json");
+        let mut qwen4_cfg = load_hf_config_bytes(raw_qwen4.as_bytes()).expect("qwen4 config");
+        let qwen4_spec = detect_arch(&mut qwen4_cfg).expect("qwen4 arch");
+        let mtp = classify_tensor_role_shape(
+            Some(&qwen4_cfg),
+            Some(&qwen4_spec),
+            "mtp.layers.0.mlp.experts.gate_up_proj",
+            &[8, 32, 64],
+        );
+        assert_eq!(mtp.role, TensorRole::PredictionHead);
+        assert_eq!(mtp.default_action, RoleAction::DefaultKeep);
+        let qwen4_router = classify_tensor_role_shape(
+            Some(&qwen4_cfg),
+            Some(&qwen4_spec),
+            "model.language_model.layers.0.mlp.gate.weight",
+            &[8, 64],
+        );
+        assert_eq!(qwen4_router.role, TensorRole::Router);
+
+        let lfm3_omni = r#"{
+            "model_type": "lfm3_omni",
+            "architectures": ["Lfm3OmniForConditionalGeneration"],
+            "text_config": {"hidden_size": 64, "num_hidden_layers": 2, "vocab_size": 128}
+        }"#;
+        let omni_embed = role_for(
+            lfm3_omni,
+            "model.language_model.embed_tokens.weight",
+            &[128, 64],
+        );
+        assert_eq!(omni_embed.role, TensorRole::Embedding);
+        assert_eq!(omni_embed.default_action, RoleAction::DefaultFloor("q8"));
+
+        let minicpm = r#"{"model_type":"minicpm5_moe","hidden_size":64,"num_hidden_layers":2,"vocab_size":128}"#;
+        assert_eq!(
+            role_for(
+                minicpm,
+                "model.layers.0.mlp.experts.3.up_proj.weight",
+                &[64, 64]
+            )
+            .role,
+            TensorRole::RoutedExpert
+        );
+        assert_eq!(
+            role_for(minicpm, "model.layers.0.mlp.gate.weight", &[4, 64]).role,
+            TensorRole::Router
+        );
+        assert_eq!(
+            role_for(
+                minicpm,
+                "model.layers.0.mlp.shared_experts.down_proj.weight",
+                &[64, 64]
+            )
+            .role,
+            TensorRole::CoreMatrix
+        );
+
+        let falcon =
+            r#"{"model_type":"falcon_h1","hidden_size":64,"num_hidden_layers":2,"vocab_size":128}"#;
+        let mamba = role_for(falcon, "model.layers.0.mamba.in_proj.weight", &[64, 64]);
+        assert_eq!(mamba.role, TensorRole::CoreMatrix);
+        assert_eq!(mamba.default_action, RoleAction::Quantizable);
+        assert_eq!(
+            role_for(falcon, "model.embed_tokens.weight", &[128, 64]).role,
+            TensorRole::Embedding
+        );
+
+        let qwen35 = r#"{"model_type":"qwen3_5_moe","num_experts":4,"text_config":{"hidden_size":64,"num_hidden_layers":2,"num_experts":4}}"#;
+        assert_eq!(
+            role_for(
+                qwen35,
+                "model.language_model.layers.0.mlp.experts.down_proj",
+                &[4, 64, 32]
+            )
+            .role,
+            TensorRole::RoutedExpert
+        );
+        assert_eq!(
+            role_for(
+                qwen35,
+                "model.language_model.layers.0.mlp.shared_expert_gate.weight",
+                &[1, 64]
+            )
+            .role,
+            TensorRole::ControlGate
+        );
+
+        let gemma =
+            r#"{"model_type":"gemma4","num_hidden_layers":2,"hidden_size":64,"vocab_size":128}"#;
+        assert_eq!(
+            role_for(
+                gemma,
+                "model.language_model.layers.0.mlp.down_proj.weight",
+                &[64, 64]
+            )
+            .role,
+            TensorRole::CoreMatrix
+        );
+
+        let zaya = r#"{"model_type":"zaya"}"#;
+        let zaya_head = role_for(zaya, "diffusion_output_layer.weight", &[64, 64]);
+        assert_eq!(zaya_head.role, TensorRole::PredictionHead);
+        assert_eq!(zaya_head.default_action, RoleAction::DefaultKeep);
+
+        let sigma = r#"{"model_type":"nemotron_labs_sigma"}"#;
+        let sigma_head = role_for(sigma, "diffusion_head.weight", &[128, 64]);
+        assert_eq!(sigma_head.role, TensorRole::Embedding);
+        assert_eq!(sigma_head.default_action, RoleAction::DefaultFloor("q8"));
     }
 
     #[test]

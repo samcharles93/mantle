@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use crate::quantize::parse_quant_method;
 use clap::Args;
 use mantle_engine::{RoleAction, TensorClassification, TensorRole};
-use mcf::{ContainerSet, File, SectionType, TensorIndex, expected_tensor_size, is_stacked_quant_dtype};
+use mcf::{ContainerSet, SectionType, TensorIndex, expected_tensor_size, is_stacked_quant_dtype};
 
 /// Arguments for `mantle allocate`.
 #[derive(Args, Debug)]
@@ -50,7 +50,7 @@ pub struct AllocateArgs {
     )]
     pub budget_bytes: u64,
 
-    /// Unquantised .mcf container whose full manifest is allocated
+    /// Model container whose full tensor list is allocated
     ///
     /// Defaults to the probe table's model path when it exists on disk.
     #[arg(
@@ -70,15 +70,24 @@ pub struct AllocateArgs {
     )]
     pub default: String,
 
-    /// Disable architecture-derived default keep rules
+    /// Disable built-in role-based keep and floor rules
+    ///
+    /// Also disables the q8 embedding floor for tensors absent from the probe
+    /// table.
     #[arg(long = "no-arch-defaults", help_heading = "Allocation")]
     pub no_arch_defaults: bool,
 
-    /// Keep tensors of this architecture role (repeatable)
+    /// Leave tensors with this architecture role unchanged
+    ///
+    /// Roles: diffusion-control, router, control-gate, vision-tower,
+    /// audio-tower, prediction-head, embedding, per-layer-input, core-matrix,
+    /// routed-expert or non-matrix. Repeatable.
     #[arg(long = "keep-role", value_name = "ROLE", help_heading = "Allocation")]
     pub keep_role: Vec<String>,
 
-    /// Force tensors of this architecture role to METHOD (repeatable)
+    /// Force tensors with this architecture role to a method (ROLE=METHOD)
+    ///
+    /// Accepts the same role names as --keep-role. Repeatable.
     #[arg(
         long = "pin-role",
         value_name = "ROLE=METHOD",
@@ -249,7 +258,7 @@ fn parse_pattern_rule(flag: &str, raw: &str) -> Result<PatternRule, String> {
     })
 }
 
-fn glob_match(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     let p = pattern.as_bytes();
     let t = text.as_bytes();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -462,26 +471,24 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut cfg_opt: Option<mantle_engine::HFConfig> = None;
     let mut spec_opt: Option<mantle_engine::ArchSpec> = None;
     if let Some(path) = &model_path {
-        let file = File::open(path)
+        let set = ContainerSet::open(path)
             .map_err(|err| format!("allocate: --model {}: {err}", path.display()))?;
-        let index_section = file
-            .section(SectionType::TENSOR_INDEX)
+        let file = set.primary();
+        let index_bytes = file
+            .read_metadata_section(SectionType::TENSOR_INDEX)?
             .ok_or_else(|| format!("allocate: {}: missing tensor index section", path.display()))?;
-        let index_bytes = file.read_section(index_section)?;
         let index = TensorIndex::parse(&index_bytes)?;
-        let _data_section = mcf::validate_tensor_store(&file, &index)?;
+        mcf::validate_split_tensor_store(&set, &index)?;
         for (name, position) in crate::quantize::sorted_tensors(&index)? {
             let info = crate::quantize::tensor_info_at(&index, position)?;
             container_tensors.insert(name.to_owned(), info);
         }
-        if let Some(section) = file.section(SectionType::HF_CONFIG_JSON) {
-            let bytes = file.read_section(section)?;
-            if let Ok(mut cfg) = mantle_engine::load_hf_config_bytes(&bytes)
-                && let Ok(spec) = mantle_engine::detect_arch(&mut cfg)
-            {
-                cfg_opt = Some(cfg);
-                spec_opt = Some(spec);
-            }
+        if let Some(bytes) = file.read_metadata_section(SectionType::HF_CONFIG_JSON)?
+            && let Ok(mut cfg) = mantle_engine::load_hf_config_bytes(&bytes)
+            && let Ok(spec) = mantle_engine::detect_arch(&mut cfg)
+        {
+            cfg_opt = Some(cfg);
+            spec_opt = Some(spec);
         }
     }
     let have_container = model_path.is_some();
@@ -697,9 +704,7 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
             if covered.contains(name) {
                 continue;
             }
-            if !crate::quantize::is_quantizable_shape(&info.shape)
-                || !crate::quantize::is_quantizable_dtype(info.dtype)
-            {
+            if !crate::quantize::is_quantizable_dtype(info.dtype) {
                 continue;
             }
             let classification =
@@ -1236,18 +1241,16 @@ fn refine_joint_kl(
         None => None,
     };
 
-    let (mut runner, tokenizer) = crate::compare::load_runner(model_path, args.refine_tokens + 1)?;
+    let (runner, tokenizer) = crate::compare::load_runner(model_path, args.refine_tokens + 1)?;
     let windows =
         crate::probe::load_token_windows(&args.refine_text, &tokenizer, args.refine_tokens)
             .map_err(|e| -> Box<dyn std::error::Error> { e })?;
-    let reference = crate::compare::score_reference_windows(&mut runner, &windows)?;
 
     let set = ContainerSet::open(model_path)?;
     let file = set.primary();
-    let index_section = file
-        .section(SectionType::TENSOR_INDEX)
+    let index_bytes = file
+        .read_metadata_section(SectionType::TENSOR_INDEX)?
         .ok_or("allocate: missing tensor index section")?;
-    let index_bytes = file.read_section(index_section)?;
     let index = TensorIndex::parse(&index_bytes)?;
     let data_sections = mcf::validate_split_tensor_store(&set, &index)?;
 
@@ -1313,6 +1316,7 @@ fn refine_joint_kl(
         Ok((method, members, payloads))
     };
 
+    let cuda_backend = args.refine_backend == "cuda";
     // Some probe rows (or unprobed fixed container entries) are not bound by
     // the text forward the Stage-2 runner builds; leave those untouched.
     let mut cur_runner = runner;
@@ -1335,37 +1339,61 @@ fn refine_joint_kl(
         }
         cur_runner = mantle_engine::runner::Runner::load(instance)?;
     }
-    for (index, (entry, &pick)) in entries.iter().zip(picks.iter()).enumerate() {
-        if !reachable_entry[index] {
-            continue;
-        }
-        let method_name = &entry.options[pick as usize].0;
-        // CUDA reconstructs the entire candidate from the cache at each score.
-        // CPU takes ownership of the initial payloads and only caches trials.
-        let cache = (args.refine_backend == "cuda").then_some(&mut payload_cache);
-        let (method, members, payloads) = get_payloads(entry, method_name, cache)?;
-        if !method.keep {
-            let (next_runner, _) =
-                crate::probe_kl::swap_in(cur_runner, &members, payloads, &method)
-                    .map_err(|e| -> Box<dyn std::error::Error> { e })?;
-            cur_runner = next_runner;
-        }
-    }
 
     #[cfg(feature = "cuda")]
-    let cuda_mapped = if args.refine_backend == "cuda" {
+    let cuda_mapped = if cuda_backend {
         let _probe = mantle_cuda::Cuda::new()?;
         let mapped = ContainerSet::map(model_path)?;
         let label = model_path.display().to_string();
         let dev_opts = mantle_cuda::DeviceOptions {
             max_context: args.refine_tokens + 1,
             kv_type: mantle_cuda::DeviceKvType::F16,
+            moe_placement: Some(mantle_cuda::MoePlacement::Auto),
             ..mantle_cuda::DeviceOptions::default()
         };
         Some((mapped, label, dev_opts))
     } else {
         None
     };
+
+    let reference = if cuda_backend {
+        Vec::new()
+    } else {
+        crate::compare::score_reference_windows(&mut cur_runner, &windows)?
+    };
+    #[cfg(feature = "cuda")]
+    let reference = if let Some((mapped, label, dev_opts)) = &cuda_mapped {
+        let cuda = mantle_cuda::Cuda::new()?;
+        let mut device = mantle_cuda::DeviceModel::load_from_set(cuda, mapped, label, dev_opts)
+            .map_err(|e| format!("allocate: cuda reference load: {e}"))?;
+        crate::compare::score_reference_windows(&mut device, &windows)?
+    } else {
+        reference
+    };
+
+    if cuda_backend {
+        for (index, (entry, &pick)) in entries.iter().zip(picks.iter()).enumerate() {
+            if !reachable_entry[index] {
+                continue;
+            }
+            let method_name = &entry.options[pick as usize].0;
+            let (_, _, _) = get_payloads(entry, method_name, Some(&mut payload_cache))?;
+        }
+    } else {
+        for (index, (entry, &pick)) in entries.iter().zip(picks.iter()).enumerate() {
+            if !reachable_entry[index] {
+                continue;
+            }
+            let method_name = &entry.options[pick as usize].0;
+            let (method, members, payloads) = get_payloads(entry, method_name, None)?;
+            if !method.keep {
+                let (next_runner, _) =
+                    crate::probe_kl::swap_in(cur_runner, &members, payloads, &method)
+                        .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+                cur_runner = next_runner;
+            }
+        }
+    }
 
     let score_current = |r: &mut mantle_engine::runner::Runner,
                          picks_now: &[u8],
@@ -1473,16 +1501,20 @@ fn refine_joint_kl(
                     skipped_keep = true;
                     break;
                 }
-                let (next_r, displaced) =
-                    crate::probe_kl::swap_in(cur_runner, &members, payloads, &method)
-                        .map_err(|e| -> Box<dyn std::error::Error> { e })?;
-                cur_runner = next_r;
-                undo.push((members, displaced));
+                if !cuda_backend {
+                    let (next_r, displaced) =
+                        crate::probe_kl::swap_in(cur_runner, &members, payloads, &method)
+                            .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+                    cur_runner = next_r;
+                    undo.push((members, displaced));
+                }
             }
             if skipped_keep {
-                for (members, displaced) in undo.into_iter().rev() {
-                    cur_runner = crate::probe_kl::restore(cur_runner, &members, displaced)
-                        .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+                if !cuda_backend {
+                    for (members, displaced) in undo.into_iter().rev() {
+                        cur_runner = crate::probe_kl::restore(cur_runner, &members, displaced)
+                            .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+                    }
                 }
                 continue;
             }
@@ -1508,9 +1540,11 @@ fn refine_joint_kl(
                 );
                 break;
             }
-            for (members, displaced) in undo.into_iter().rev() {
-                cur_runner = crate::probe_kl::restore(cur_runner, &members, displaced)
-                    .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+            if !cuda_backend {
+                for (members, displaced) in undo.into_iter().rev() {
+                    cur_runner = crate::probe_kl::restore(cur_runner, &members, displaced)
+                        .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+                }
             }
         }
         if !improved {

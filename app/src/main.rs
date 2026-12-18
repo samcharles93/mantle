@@ -233,7 +233,8 @@ enum Commands {
     Allocate(allocate::AllocateArgs),
     /// Compare a model's next-token predictions with a reference model
     ///
-    /// Reports KL divergence, top-1 agreement and perplexity over a text file.
+    /// Reports KL divergence, top-1 agreement and perplexity over a text file
+    /// or the built-in calibration corpus.
     #[command(alias = "cmp", hide = true)]
     Compare(compare::CompareArgs),
     /// Trace prompt activations for runtime debugging
