@@ -134,7 +134,7 @@ mod tests {
     }
 
     fn propose(index: &Arc<LookupIndex>, ctx: &[i32]) -> Vec<i32> {
-        let drafter = LookupDrafter::with_index(PromptLookup::new(4), Some(Arc::clone(index)));
+        let mut drafter = LookupDrafter::with_index(PromptLookup::new(4), Some(Arc::clone(index)));
         let mut out = Vec::new();
         drafter.propose(ctx, &mut out);
         out

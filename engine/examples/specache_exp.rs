@@ -373,7 +373,7 @@ fn evaluate_config(
     let mut kl_max = 0.0f64;
     let mut top1_hits = 0usize;
 
-    let drafter = LookupDrafter::new(PromptLookup::new(4));
+    let mut drafter = LookupDrafter::new(PromptLookup::new(4));
     let mut draft_buf = Vec::new();
     let mut history: Vec<i32> = prompt[..prefill_len].to_vec();
     let mut lookup_proposed = 0usize;
