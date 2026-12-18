@@ -27,6 +27,7 @@ impl SectionType {
     pub const PROCESSOR_CONFIG_JSON: Self = Self(0x0106);
     pub const AUDIO_TOKENIZER: Self = Self(0x0107);
     pub const AUX_DATA: Self = Self(0x0108);
+    pub const TIKTOKEN_MODEL: Self = Self(0x0109);
 
     /// Human-readable name for known sections; `None` for unknown types.
     pub fn known_name(self) -> Option<&'static str> {
@@ -44,6 +45,7 @@ impl SectionType {
             Self::PROCESSOR_CONFIG_JSON => Some("ProcessorConfigJSON"),
             Self::AUDIO_TOKENIZER => Some("AudioTokenizer"),
             Self::AUX_DATA => Some("AuxData"),
+            Self::TIKTOKEN_MODEL => Some("TiktokenModel"),
             _ => None,
         }
     }

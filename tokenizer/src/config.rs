@@ -48,6 +48,8 @@ pub(crate) struct RawConfig {
     pub additional_special_tokens: Option<Vec<String>>,
     #[serde(default)]
     pub chat_template: Option<String>,
+    #[serde(default)]
+    pub pretokenize_regex: Option<String>,
 }
 
 impl RawConfig {

@@ -30,6 +30,7 @@ mod normalizer;
 mod pretok;
 mod regex_compat;
 mod special;
+mod tiktoken;
 mod tokenizer;
 
 pub use config::TokenizerConfig;
