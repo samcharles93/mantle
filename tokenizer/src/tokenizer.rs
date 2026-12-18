@@ -144,7 +144,6 @@ impl Tokenizer {
         let bos_id = add_tiktoken_special(
             cfg.bos_token.as_deref().unwrap_or(""),
             cfg.bos_token_id,
-            &byte_maps,
             &mut encoder,
             &mut decoder,
             &mut next_id,
@@ -154,7 +153,6 @@ impl Tokenizer {
         let eos_id = add_tiktoken_special(
             cfg.eos_token.as_deref().unwrap_or(""),
             cfg.eos_token_id,
-            &byte_maps,
             &mut encoder,
             &mut decoder,
             &mut next_id,
@@ -164,7 +162,6 @@ impl Tokenizer {
         let unk_id = add_tiktoken_special(
             cfg.unk_token.as_deref().unwrap_or(""),
             cfg.unk_token_id,
-            &byte_maps,
             &mut encoder,
             &mut decoder,
             &mut next_id,
@@ -174,7 +171,6 @@ impl Tokenizer {
         add_tiktoken_special(
             cfg.pad_token.as_deref().unwrap_or(""),
             cfg.pad_token_id,
-            &byte_maps,
             &mut encoder,
             &mut decoder,
             &mut next_id,
@@ -185,7 +181,6 @@ impl Tokenizer {
             add_tiktoken_special(
                 token,
                 None,
-                &byte_maps,
                 &mut encoder,
                 &mut decoder,
                 &mut next_id,
@@ -478,7 +473,6 @@ impl TokenizerConfig {
 fn add_tiktoken_special(
     token: &str,
     explicit_id: Option<i64>,
-    byte_maps: &ByteMaps,
     encoder: &mut HashMap<String, u32>,
     decoder: &mut Vec<String>,
     next_id: &mut u32,
@@ -489,19 +483,30 @@ fn add_tiktoken_special(
         return None;
     }
     let id = match explicit_id {
-        Some(raw) if raw >= 0 => u32::try_from(raw).ok()?,
+        Some(raw) if raw >= 0 => {
+            let id = u32::try_from(raw).ok()?;
+            if id > MAX_VOCAB_ID {
+                return None;
+            }
+            if id >= *next_id {
+                *next_id = id.saturating_add(1);
+            }
+            id
+        }
         _ => {
             let id = *next_id;
             *next_id = next_id.saturating_add(1);
             id
         }
     };
+    if id > MAX_VOCAB_ID {
+        return None;
+    }
     if id as usize >= decoder.len() {
         decoder.resize(id as usize + 1, String::new());
     }
-    let encoded = byte_maps.byte_encode(token.as_bytes());
-    encoder.insert(encoded.clone(), id);
-    decoder[id as usize] = encoded;
+    encoder.insert(token.to_string(), id);
+    decoder[id as usize] = token.to_string();
     special_entries.push((token.as_bytes().to_vec(), id));
     added_ids.insert(id);
     Some(id)
@@ -543,7 +548,7 @@ fn resolve_config(
 
 /// Maximum token id permitted in the dense decoder lookup table.
 /// Prevents a tiny JSON containing a sparse huge id from allocating gigabytes.
-const MAX_VOCAB_ID: u32 = 2_000_000;
+pub(crate) const MAX_VOCAB_ID: u32 = 2_000_000;
 const MAX_DECODER_DEPTH: usize = 32;
 const MAX_DECODER_NODES: usize = 128;
 

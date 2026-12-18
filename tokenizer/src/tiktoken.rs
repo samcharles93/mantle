@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use crate::bpe::BpeRanks;
 use crate::bytes::ByteMaps;
 use crate::error::Error;
+use crate::tokenizer::MAX_VOCAB_ID;
 
 /// Maximum number of rank entries accepted, as a safety bound.
 const MAX_RANK_ENTRIES: usize = 4_000_000;
@@ -91,6 +92,11 @@ pub fn build_tables(entries: &[RankEntry]) -> Result<TiktokenTables, Error> {
         max_rank = max_rank.max(entry.rank);
     }
 
+    if max_rank > MAX_VOCAB_ID {
+        return Err(Error::LimitExceeded(
+            "tiktoken max rank exceeds maximum vocabulary id",
+        ));
+    }
     let decoder_len = usize::try_from(u64::from(max_rank) + 1)
         .map_err(|_| Error::LimitExceeded("tiktoken max rank overflows decoder table"))?;
     let mut decoder: Vec<String> = Vec::new();
@@ -474,5 +480,78 @@ mod tests {
         let tok = crate::Tokenizer::from_tiktoken(&rank_file, config).expect("load");
         assert_eq!(tok.eos_id(), Some(300));
         assert_eq!(tok.token_string(300), "<|endoftext|>");
+    }
+
+    #[test]
+    fn unicode_special_tokens_decode_to_literal_bytes() {
+        let rank_file = synthetic_rank_file();
+        let config = "{\"eos_token\":\"<|中文|>\",\"additional_special_tokens\":[\"<|émoji🎉|>\"]}"
+            .as_bytes();
+        let tok = crate::Tokenizer::from_tiktoken(&rank_file, config).expect("load");
+
+        let eos_id = tok.eos_id().expect("eos id");
+        let decoded = tok.decode_bytes(&[eos_id]).expect("decode eos");
+        assert_eq!(decoded, "<|中文|>".as_bytes());
+
+        let ids = tok.encode_raw("<|émoji🎉|>").expect("encode special");
+        assert_eq!(ids.len(), 1);
+        let decoded = tok.decode_bytes(&ids).expect("decode special");
+        assert_eq!(decoded, "<|émoji🎉|>".as_bytes());
+    }
+
+    #[test]
+    fn explicit_special_id_advances_next_id_to_avoid_collision() {
+        let rank_file = synthetic_rank_file();
+        let config = br#"{
+            "eos_token":"<|endoftext|>",
+            "eos_token_id":300,
+            "additional_special_tokens":["<|im_start|>","<|im_end|>"]
+        }"#;
+        let tok = crate::Tokenizer::from_tiktoken(&rank_file, config).expect("load");
+
+        assert_eq!(tok.eos_id(), Some(300));
+        let ids = tok.encode_raw("<|im_start|><|im_end|>").expect("encode");
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], 300);
+        assert_ne!(ids[1], 300);
+        assert_ne!(ids[0], ids[1]);
+        assert!(
+            ids[0] > 300,
+            "auto id {} should be after explicit 300",
+            ids[0]
+        );
+        assert!(
+            ids[1] > 300,
+            "auto id {} should be after explicit 300",
+            ids[1]
+        );
+    }
+
+    #[test]
+    fn tiktoken_rank_exceeding_max_vocab_id_is_rejected() {
+        let mut rank_file = synthetic_rank_file();
+        rank_file.extend_from_slice(b"\n");
+        rank_file.extend_from_slice(
+            format!("{} {}", base64_encode(b"boom"), MAX_VOCAB_ID + 1).as_bytes(),
+        );
+        let err = crate::Tokenizer::from_tiktoken(&rank_file, b"{}")
+            .err()
+            .expect("must reject rank above MAX_VOCAB_ID");
+        assert!(matches!(err, crate::Error::LimitExceeded(_)), "{err}");
+    }
+
+    #[test]
+    fn tiktoken_explicit_special_id_exceeding_max_vocab_id_is_rejected() {
+        let rank_file = synthetic_rank_file();
+        let config = format!(
+            "{{\"eos_token\":\"<|endoftext|>\",\"eos_token_id\":{}}}",
+            MAX_VOCAB_ID + 1
+        );
+        let tok = crate::Tokenizer::from_tiktoken(&rank_file, config.as_bytes()).expect("load");
+        assert_eq!(
+            tok.eos_id(),
+            None,
+            "out-of-bounds explicit id must be skipped"
+        );
     }
 }
