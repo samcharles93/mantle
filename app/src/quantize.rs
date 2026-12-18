@@ -182,10 +182,11 @@ pub struct QuantizeArgs {
     )]
     pub budget_bytes: Option<u64>,
 
-    /// Target container size (e.g. 20GiB) for mixed-precision allocation
+    /// Target quantized-tensor size (e.g. 20GiB) for mixed-precision allocation
     ///
-    /// Runs probe, allocate and quantize together. Mutually exclusive with
-    /// --assignments and --budget-bytes; requires --methods.
+    /// Selects a method per tensor so the quantized tensor payloads fit this
+    /// size. Mutually exclusive with --assignments and --budget-bytes;
+    /// requires --methods.
     #[arg(long = "budget", value_name = "SIZE", help_heading = "Mixed Precision")]
     pub budget: Option<String>,
 
@@ -297,15 +298,17 @@ pub struct QuantizeArgs {
 
     /// Per-column importance from `mantle probe --importance-out`
     ///
-    /// The nq4 and tq encoders weigh each weight's error by the activation
-    /// energy of its input column. Other methods ignore it.
+    /// The nq4, tq and tc encoders weigh each weight's error by the activation
+    /// energy of its input column; rank-3 stacks may use one row per expert.
+    /// Other methods ignore it.
     #[arg(long, value_name = "PATH", help_heading = "Calibration")]
     pub importance: Option<PathBuf>,
 
     /// Input Hessian statistics from `mantle probe --calibration-out` (GPTQ)
     ///
-    /// The nq4 and tq encoders carry each weight's rounding error onto the
-    /// remaining weights (GPTQ). Rank-3 expert stacks are coded without it.
+    /// The nq4, tq and tc encoders carry each weight's rounding error onto the
+    /// remaining weights (GPTQ); rank-3 stacks accept a shared 2-D matrix or a
+    /// per-expert 3-D stack.
     #[arg(long, value_name = "PATH", help_heading = "Calibration")]
     pub calibration: Option<PathBuf>,
 
@@ -338,6 +341,45 @@ pub struct QuantizeArgs {
         help_heading = "Container"
     )]
     pub split_size: Option<u64>,
+}
+
+/// Rank-3 quantizable tensors declared by the container's tensor index.
+fn container_rank3_tensors(path: &Path) -> Result<Vec<String>, QuantizeError> {
+    let file = File::open(path)?;
+    let Some(section) = file.section(SectionType::TENSOR_INDEX) else {
+        return Ok(Vec::new());
+    };
+    let bytes = file.read_section(section)?;
+    let index = TensorIndex::parse(&bytes)?;
+    let mut out = Vec::new();
+    for (name, position) in sorted_tensors(&index)? {
+        let info = tensor_info_at(&index, position)?;
+        if info.shape.len() == 3
+            && is_quantizable_shape(&info.shape)
+            && is_quantizable_dtype(info.dtype)
+        {
+            out.push(name.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+fn tokenizer_paths_from_dir(dir: &Path) -> mantle_tokenizer::from_mcf::TokenizerPaths {
+    let compat = dir.join("tokenizer-compat");
+    let resolved = if dir.join("tokenizer.json").is_file() {
+        dir.to_path_buf()
+    } else if compat.join("tokenizer.json").is_file() {
+        compat
+    } else {
+        dir.to_path_buf()
+    };
+    let json = resolved.join("tokenizer.json");
+    let config = resolved.join("tokenizer_config.json");
+    mantle_tokenizer::from_mcf::TokenizerPaths {
+        tokenizer_json: json.is_file().then_some(json),
+        tokenizer_config: config.is_file().then_some(config),
+        tiktoken_model: None,
+    }
 }
 
 /// Scratch directory that removes itself on drop.
@@ -445,6 +487,27 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
         })?;
         let budget_size = crate::parse_byte_size(args.budget.as_deref().unwrap_or_default())
             .map_err(|err| QuantizeError::invalid(format!("quantize: --budget: {err}")))?;
+        let rank3_names = container_rank3_tensors(&input)?;
+        let method_list: Vec<&str> = methods
+            .split(',')
+            .map(str::trim)
+            .filter(|method| !method.is_empty())
+            .collect();
+        if method_list.is_empty() {
+            return Err(QuantizeError::invalid(
+                "quantize: --budget requires at least one method in --methods",
+            ));
+        }
+        if !rank3_names.is_empty()
+            && !method_list.iter().any(|raw| {
+                parse_quant_method(raw)
+                    .is_ok_and(|method| method.keep || mcf::is_stacked_quant_dtype(method.dtype))
+            })
+        {
+            return Err(QuantizeError::invalid(
+                "quantize: --budget on a container with rank-3 stacked experts requires a stacked method (nq4-*, tq-*, tc*-*) or keep in --methods",
+            ));
+        }
         let dir = scratch_dir_for(args.save_calibration.as_deref(), &mut scratch_dir)?;
         let importance_path = dir.join("importance.safetensors");
         let calibration_path = dir.join("calibration.safetensors");
@@ -471,8 +534,8 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
             backend: "cpu".to_string(),
             importance_out: args.calibrate.then(|| importance_path.clone()),
             calibration_out: args.calibrate.then(|| calibration_path.clone()),
-            importance: None,
-            calibration: None,
+            importance: args.importance.clone(),
+            calibration: args.calibration.clone(),
             damp: args.damp,
             act_order: args.act_order,
             corpus: if args.calib_text.is_some() {
@@ -486,6 +549,43 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
         };
         crate::probe::run(probe_args)
             .map_err(|err| QuantizeError::invalid(format!("quantize: probe failed: {err}")))?;
+        if !rank3_names.is_empty() {
+            let raw = std::fs::read_to_string(&probe_path)?;
+            let table: serde_json::Value = serde_json::from_str(&raw)
+                .map_err(|err| QuantizeError::invalid(format!("quantize: probe json: {err}")))?;
+            let mut scored: std::collections::HashSet<String> = std::collections::HashSet::new();
+            if let Some(tensors) = table.get("tensors").and_then(serde_json::Value::as_array) {
+                for tensor in tensors {
+                    if let Some(name) = tensor.get("name").and_then(serde_json::Value::as_str) {
+                        scored.insert(name.to_string());
+                    }
+                    if let Some(members) =
+                        tensor.get("members").and_then(serde_json::Value::as_array)
+                    {
+                        for member in members.iter().filter_map(serde_json::Value::as_str) {
+                            scored.insert(member.to_string());
+                        }
+                    }
+                }
+            }
+            for name in &rank3_names {
+                if !scored.contains(name) {
+                    return Err(QuantizeError::invalid(format!(
+                        "quantize: probe did not score rank-3 stacked tensor {name}; ensure --methods includes a stacked method and the calibration text reaches its layer"
+                    )));
+                }
+            }
+        }
+        let alloc_importance = if args.calibrate {
+            Some(importance_path.clone())
+        } else {
+            args.importance.clone()
+        };
+        let alloc_calibration = if args.calibrate {
+            Some(calibration_path.clone())
+        } else {
+            args.calibration.clone()
+        };
         let alloc_args = crate::allocate::AllocateArgs {
             probe_pos: Some(probe_path),
             out_pos: Some(assign_path.clone()),
@@ -507,8 +607,8 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
             refine_tokens: 64,
             refine_steps: 16,
             refine_backend: "cpu".to_string(),
-            importance: args.calibrate.then(|| importance_path.clone()),
-            calibration: args.calibrate.then(|| calibration_path.clone()),
+            importance: alloc_importance,
+            calibration: alloc_calibration,
             damp: args.damp,
             act_order: args.act_order,
         };
@@ -594,6 +694,23 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
             "quantize: --only and --recipe mixed are mutually exclusive",
         ));
     }
+    if !args.keep.is_empty() || !args.pin.is_empty() {
+        if !args.only.is_empty() {
+            return Err(QuantizeError::invalid(
+                "quantize: --keep/--pin and --only are mutually exclusive",
+            ));
+        }
+        if !had_budget && args.assignments.is_some() {
+            return Err(QuantizeError::invalid(
+                "quantize: --keep/--pin and --assignments are mutually exclusive",
+            ));
+        }
+        if recipe != Recipe::Uniform {
+            return Err(QuantizeError::invalid(
+                "quantize: --keep/--pin and --recipe mixed are mutually exclusive",
+            ));
+        }
+    }
 
     let only_mode = !args.only.is_empty();
     if !only_mode && args.assignments.is_none() && (!args.keep.is_empty() || !args.pin.is_empty()) {
@@ -678,6 +795,11 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
     let compare_tokens = args.calib_tokens.max(2);
     let compare_text_path = args.calib_text.clone();
     let compare_corpus = args.corpus.clone();
+    let compare_tokenizer_paths = args
+        .tokenizer_dir
+        .as_deref()
+        .map(tokenizer_paths_from_dir)
+        .unwrap_or_default();
 
     let opts = QuantizeOptions {
         input,
@@ -712,16 +834,20 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
                 let raw = compare_corpus.as_deref().unwrap_or("mixed");
                 let preset = crate::corpus::CorpusPreset::parse(raw)
                     .map_err(|err| QuantizeError::invalid(format!("quantize: {err}")))?;
-                crate::corpus::render_corpus_for_path(
-                    &opts.input,
-                    &mantle_tokenizer::from_mcf::TokenizerPaths::default(),
-                    preset,
-                )
-                .map_err(|err| QuantizeError::invalid(format!("quantize: compare corpus: {err}")))?
+                crate::corpus::render_corpus_for_path(&opts.input, &compare_tokenizer_paths, preset)
+                    .map_err(|err| {
+                        QuantizeError::invalid(format!("quantize: compare corpus: {err}"))
+                    })?
             }
         };
-        let stats = crate::compare::evaluate_text(&opts.input, &opts.output, &text, compare_tokens)
-            .map_err(|err| QuantizeError::invalid(format!("quantize: compare failed: {err}")))?;
+        let stats = crate::compare::evaluate_text_with_paths(
+            &opts.input,
+            &opts.output,
+            &text,
+            compare_tokens,
+            &compare_tokenizer_paths,
+        )
+        .map_err(|err| QuantizeError::invalid(format!("quantize: compare failed: {err}")))?;
         println!(
             "compare mean_kl {:.6} top1_agree {:.4} ppl {:.4}",
             stats.mean_kl, stats.top1_agree, stats.model_ppl
@@ -1415,6 +1541,26 @@ pub(crate) fn quantize_stacked_tensor<'a>(
     } else {
         source
     };
+    // A shared 2-D calibration factor is cached in a OnceLock. Resolve it
+    // once before the stacked encoder fans out on Rayon, so sibling workers
+    // cannot re-enter the OnceLock initializer and deadlock.
+    if let Some(cal) = calibration
+        && cal.has_shared_factor(name)
+    {
+        match method.family {
+            'n' | 't' => {
+                let _ = cal
+                    .factor_slice(name, 0, cols)
+                    .map_err(|err| QuantizeError::tensor(name, err.to_string()))?;
+            }
+            'c' => {
+                let _ = cal
+                    .factor_fwht64_slice(name, 0, cols)
+                    .map_err(|err| QuantizeError::tensor(name, err.to_string()))?;
+            }
+            _ => {}
+        }
+    }
     let calibrated = |expert: usize| -> mcf::Result<mcf::SliceCalibration<'a>> {
         let factor = match calibration {
             Some(cal) if matches!(method.family, 'n' | 't') => cal
@@ -2868,12 +3014,18 @@ mod tests {
         loud[5] = 1000.0;
         let imp = dir.join("imp.safetensors");
         let mut vectors = std::collections::BTreeMap::new();
-        vectors.insert(name.to_string(), loud);
-        crate::importance::write(&imp, &vectors).expect("write importance");
+        vectors.insert(
+            name.to_string(),
+            crate::importance::ImportanceTensor::single(loud),
+        );
+        crate::importance::write_map(&imp, &vectors).expect("write importance");
         let narrow = dir.join("narrow.safetensors");
         let mut short = std::collections::BTreeMap::new();
-        short.insert(name.to_string(), vec![1.0f32; cols - 1]);
-        crate::importance::write(&narrow, &short).expect("write narrow");
+        short.insert(
+            name.to_string(),
+            crate::importance::ImportanceTensor::single(vec![1.0f32; cols - 1]),
+        );
+        crate::importance::write_map(&narrow, &short).expect("write narrow");
 
         // Input statistics from correlated rows, shared by a second tensor
         // that reads the same input, and a set one column short.
@@ -2916,31 +3068,27 @@ mod tests {
         assert_eq!(raw.tensors.len(), 2, "a shared input is stored once");
         let read = crate::importance::Calibration::open(&calib, mcf::DEFAULT_DAMP, false)
             .expect("read calibration");
-        assert!(read.factor("unused", 1).is_err());
-        let build = |fwht: bool| {
-            let start = std::sync::Barrier::new(2);
-            let get = |n: &str| {
-                start.wait();
-                if fwht {
-                    read.factor_fwht64(n, cols)
-                } else {
-                    read.factor(n, cols)
-                }
+        assert!(read.factor_slice("unused", 0, 1).is_err());
+        let original = read
+            .factor_slice(name, 0, cols)
+            .unwrap()
+            .expect("original factor");
+        let rotated = read
+            .factor_fwht64_slice(name, 0, cols)
+            .unwrap()
+            .expect("rotated factor");
+        assert_ne!(original.diag(), rotated.diag());
+        let aliased = read
+            .factor_slice(alias, 0, cols)
+            .unwrap()
+            .expect("alias factor");
+        assert_eq!(original.diag(), aliased.diag());
+        assert!(read.factor_slice(alias, 0, cols - 1).is_err());
+        assert!(
+            read.factor_fwht64_slice(alias, 0, cols - 1)
                 .unwrap()
-                .unwrap()
-            };
-            std::thread::scope(|s| {
-                let other = s.spawn(|| get(alias));
-                let own = get(name);
-                assert!(std::sync::Arc::ptr_eq(&own, &other.join().unwrap()));
-                own
-            })
-        };
-        let original = build(false);
-        let rotated = build(true);
-        assert!(!std::sync::Arc::ptr_eq(&original, &rotated));
-        assert!(read.factor(alias, cols - 1).is_err());
-        assert!(read.factor_fwht64(alias, cols - 1).unwrap().is_none());
+                .is_none()
+        );
         let narrow_calib = dir.join("narrow-calib.safetensors");
         let mut set = std::collections::BTreeMap::new();
         set.insert(name.to_string(), moments_of(cols - 1));

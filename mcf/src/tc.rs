@@ -1397,4 +1397,72 @@ mod tests {
         }
         assert!(changed, "importance changed no row of expert 1");
     }
+    #[test]
+    fn stacked_calibrated_encode_matches_flat_and_isolates_slices() {
+        let (experts, rows, cols) = (2usize, 3usize, 128usize);
+        let src: Vec<f32> = (0..experts * rows * cols)
+            .map(|i| {
+                let t = ((i as u64).wrapping_mul(2_654_435_761) % 10_007) as f32 / 10_007.0;
+                (t - 0.5) * 2.0
+            })
+            .collect();
+        let build_h = |diag: f32, adjacent: f32| -> Vec<f32> {
+            let mut h = vec![0f32; cols * cols];
+            for i in 0..cols {
+                h[i * cols + i] = diag;
+                if i + 1 < cols {
+                    h[i * cols + i + 1] = adjacent;
+                    h[(i + 1) * cols + i] = adjacent;
+                }
+            }
+            h
+        };
+        let h1 = build_h(2.0, 0.0);
+        let factor = HessianFactor::from_hessian(&h1, cols, 0.3, false).unwrap();
+        let (dtype, flat) =
+            encode_tc_tensor_calibrated(&src, experts * rows, cols, 2, 64, None, &factor).unwrap();
+        let (_, stacked) = encode_tc_tensor_stacked(&src, experts, rows, cols, 2, 64, |_| {
+            Ok(SliceCalibration {
+                importance: None,
+                own_importance: None,
+                factor: Some(std::borrow::Cow::Borrowed(&factor)),
+            })
+        })
+        .unwrap();
+        assert_eq!(flat, stacked);
+        let h2: Vec<f32> = (0..cols * cols)
+            .map(|i| if i / cols == i % cols { 2.0 } else { 0.5 })
+            .collect();
+        let factor2 = HessianFactor::from_hessian(&h2, cols, 0.3, false).unwrap();
+        assert_ne!(factor.u_matrix(), factor2.u_matrix());
+        let (_, one) = encode_tc_tensor_stacked(&src, experts, rows, cols, 2, 64, |e| {
+            Ok(SliceCalibration {
+                importance: None,
+                own_importance: None,
+                factor: Some(std::borrow::Cow::Borrowed(if e == 1 {
+                    &factor2
+                } else {
+                    &factor
+                })),
+            })
+        })
+        .unwrap();
+        let layout =
+            tc_payload_layout_for(&[experts as u64, rows as u64, cols as u64], dtype).unwrap();
+        let (mut a, mut b) = (vec![0f32; cols], vec![0f32; cols]);
+        let mut changed = false;
+        for expert in 0..experts {
+            for r in 0..rows {
+                let row = expert * rows + r;
+                decode_tc_row(&flat, &layout, row, cols, &mut a).unwrap();
+                decode_tc_row(&one, &layout, row, cols, &mut b).unwrap();
+                if expert == 1 {
+                    changed |= a != b;
+                } else {
+                    assert_eq!(a, b, "row {row} changed outside expert 1");
+                }
+            }
+        }
+        assert!(changed, "different factor changed no row of expert 1");
+    }
 }

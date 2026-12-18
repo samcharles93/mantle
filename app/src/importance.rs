@@ -79,16 +79,6 @@ pub(crate) fn column_mean_squares(values: &[f32], rows: usize, cols: usize) -> V
     out.into_iter().map(|s| (s / n) as f32).collect()
 }
 
-/// Writes the vectors as a safetensors file, names in sorted order.
-#[allow(dead_code)]
-pub(crate) fn write(path: &Path, vectors: &BTreeMap<String, Vec<f32>>) -> Result<(), Error> {
-    let map: BTreeMap<String, ImportanceTensor> = vectors
-        .iter()
-        .map(|(name, values)| (name.clone(), ImportanceTensor::single(values.clone())))
-        .collect();
-    write_map(path, &map)
-}
-
 /// Writes 1-D or 2-D importance tensors as a safetensors file, names in sorted order.
 pub(crate) fn write_map(
     path: &Path,
@@ -202,7 +192,10 @@ pub(crate) fn read(path: &Path) -> Result<HashMap<String, ImportanceTensor>, Err
             .iter()
             .map(|b| f32::from_le_bytes(*b))
             .collect();
-        if values.len() != slices * cols {
+        let expected = slices
+            .checked_mul(cols)
+            .ok_or_else(|| format!("importance {}: {name} shape is too large", path.display()))?;
+        if values.len() != expected {
             return Err(format!(
                 "importance {}: {name} has {} values for {:?}",
                 path.display(),
@@ -553,69 +546,6 @@ impl Calibration {
             .map_err(|err| format!("calibration {}: {source}: {err}", self.path.display()).into())
     }
 
-    /// The factor for `name`, or `None` when the file has nothing for it.
-    #[allow(dead_code)]
-    pub(crate) fn factor(
-        &self,
-        name: &str,
-        cols: usize,
-    ) -> Result<Option<Arc<HessianFactor>>, Error> {
-        self.factor_cached(name, cols, |f| &f.original, |source| self.build(source))
-    }
-
-    /// The block-64 RHT-transformed factor for `name` (used by `tc2`/`tc3`),
-    /// or `None` when the file has nothing for it or `cols % 64 != 0`.
-    #[allow(dead_code)]
-    pub(crate) fn factor_fwht64(
-        &self,
-        name: &str,
-        cols: usize,
-    ) -> Result<Option<Arc<HessianFactor>>, Error> {
-        if !cols.is_multiple_of(mcf::TC_BLOCK_SIZE) {
-            return Ok(None);
-        }
-        self.factor_cached(
-            name,
-            cols,
-            |f| &f.fwht64,
-            |source| self.build_fwht64(source),
-        )
-    }
-
-    #[allow(dead_code)]
-    fn factor_cached(
-        &self,
-        name: &str,
-        cols: usize,
-        cell: impl FnOnce(&Factors) -> &FactorCell,
-        build: impl FnOnce(&str) -> Result<HessianFactor, Error>,
-    ) -> Result<Option<Arc<HessianFactor>>, Error> {
-        let Some(source) = self.source(name) else {
-            return Ok(None);
-        };
-        let info = &self.file.tensors[source];
-        if info.shape.len() != 2 {
-            return Err(format!(
-                "calibration {}: {name} is a per-slice 3-D stack; use factor_slice",
-                self.path.display()
-            )
-            .into());
-        }
-        let width = info.shape[0];
-        if usize::try_from(width)? != cols {
-            return Err(format!(
-                "calibration {}: {name} has a {width}-wide H, the tensor {cols} columns",
-                self.path.display()
-            )
-            .into());
-        }
-        cell(&self.factors[source])
-            .get_or_init(|| build(source).map(Arc::new).map_err(|e| e.to_string()))
-            .as_ref()
-            .map(|factor| Some(Arc::clone(factor)))
-            .map_err(|err| err.clone().into())
-    }
-
     fn factor_slice_cached(
         &self,
         name: &str,
@@ -670,6 +600,9 @@ impl Calibration {
                     .into());
                 }
                 let h = self.read_hessian_slice(source, slice, cols)?;
+                if !(0..cols).any(|i| h[i * cols + i] != 0.0) {
+                    return Ok(None);
+                }
                 let factor = if fwht {
                     let h_rht = mcf::transform_hessian_fwht64(&h, cols).map_err(|err| {
                         format!("calibration {}: {source}: {err}", self.path.display())
@@ -688,6 +621,18 @@ impl Calibration {
             )
             .into()),
         }
+    }
+
+    /// Whether the calibration file has any entry for `name`.
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.source(name).is_some()
+    }
+
+    /// Whether `name`'s calibration entry is a shared 2-D matrix rather than a
+    /// per-expert 3-D stack.
+    pub(crate) fn has_shared_factor(&self, name: &str) -> bool {
+        self.source(name)
+            .is_some_and(|source| self.file.tensors[source].shape.len() == 2)
     }
 
     /// The factor for slice `slice` of `name`: a 2-D entry is shared across
@@ -763,7 +708,11 @@ mod tests {
         let mut vectors = BTreeMap::new();
         vectors.insert("b.weight".to_string(), vec![0.0, 2.0, 4.0, 2.0]);
         vectors.insert("a.weight".to_string(), vec![5.0; 3]);
-        write(&path, &vectors).unwrap();
+        let map: BTreeMap<String, ImportanceTensor> = vectors
+            .iter()
+            .map(|(name, values)| (name.clone(), ImportanceTensor::single(values.clone())))
+            .collect();
+        write_map(&path, &map).unwrap();
         // A safetensors reader that knows nothing of Mantle sees F32 vectors.
         let raw = SafetensorsFile::open(&path).unwrap();
         assert_eq!(raw.tensors["b.weight"].shape, vec![4]);
@@ -772,15 +721,38 @@ mod tests {
         assert_eq!(read["b.weight"].slice(0), Some(&[FLOOR, 1.0, 2.0, 1.0][..]));
 
         let mut bad = BTreeMap::new();
-        bad.insert("z".to_string(), vec![0.0; 4]);
-        write(&path, &bad).unwrap();
+        bad.insert("z".to_string(), ImportanceTensor::single(vec![0.0; 4]));
+        write_map(&path, &bad).unwrap();
         assert!(
             super::read(&path).is_err(),
             "an all-zero vector must be refused"
         );
-        bad.insert("z".to_string(), vec![1.0, f32::NAN]);
-        write(&path, &bad).unwrap();
+        bad.insert(
+            "z".to_string(),
+            ImportanceTensor::single(vec![1.0, f32::NAN]),
+        );
+        write_map(&path, &bad).unwrap();
         assert!(super::read(&path).is_err(), "a NaN must be refused");
+        let overflow = dir.join("overflow.safetensors");
+        let mut header = serde_json::json!({
+            "huge": {
+                "dtype": "F32",
+                "shape": [4usize, 4_611_686_018_427_387_904usize],
+                "data_offsets": [0, 0],
+            }
+        });
+        let mut bytes = serde_json::to_vec(&header).unwrap();
+        bytes.resize(bytes.len().next_multiple_of(8), b' ');
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&bytes);
+        std::fs::write(&overflow, raw).unwrap();
+        assert!(
+            super::read(&overflow).is_err(),
+            "a shape whose slice product overflows must be refused"
+        );
+        header = serde_json::json!({"__metadata__": {}});
+        let _ = header;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -647,4 +647,64 @@ mod tests {
         }
         assert!(changed, "importance changed no row of expert 1");
     }
+    #[test]
+    fn stacked_calibrated_encode_matches_flat_and_isolates_slices() {
+        let (experts, rows, cols) = (2usize, 3usize, 128usize);
+        let src = sample(experts * rows, cols);
+        let build_h = |adjacent: f32| -> Vec<f32> {
+            let mut h = vec![0f32; cols * cols];
+            for i in 0..cols {
+                h[i * cols + i] = 2.0;
+                if i + 1 < cols {
+                    h[i * cols + i + 1] = adjacent;
+                    h[(i + 1) * cols + i] = adjacent;
+                }
+            }
+            h
+        };
+        let h1 = build_h(0.5);
+        let factor = HessianFactor::from_hessian(&h1, cols, 0.3, false).unwrap();
+        let (dtype, flat) =
+            encode_tq_tensor_calibrated(&src, experts * rows, cols, 64, None, &factor).unwrap();
+        let (_, stacked) = encode_tq_tensor_stacked(&src, experts, rows, cols, 64, |_| {
+            Ok(SliceCalibration {
+                importance: None,
+                own_importance: None,
+                factor: Some(std::borrow::Cow::Borrowed(&factor)),
+            })
+        })
+        .unwrap();
+        assert_eq!(flat, stacked);
+        let h2 = build_h(-0.5);
+        let factor2 = HessianFactor::from_hessian(&h2, cols, 0.3, false).unwrap();
+        let (_, one) = encode_tq_tensor_stacked(&src, experts, rows, cols, 64, |e| {
+            Ok(SliceCalibration {
+                importance: None,
+                own_importance: None,
+                factor: Some(std::borrow::Cow::Borrowed(if e == 1 {
+                    &factor2
+                } else {
+                    &factor
+                })),
+            })
+        })
+        .unwrap();
+        let layout =
+            tq_payload_layout_for(&[experts as u64, rows as u64, cols as u64], dtype).unwrap();
+        let (mut a, mut b) = (vec![0f32; cols], vec![0f32; cols]);
+        let mut changed = false;
+        for expert in 0..experts {
+            for r in 0..rows {
+                let row = expert * rows + r;
+                decode_tq_row(&flat, &layout, row, cols, &mut a).unwrap();
+                decode_tq_row(&one, &layout, row, cols, &mut b).unwrap();
+                if expert == 1 {
+                    changed |= a != b;
+                } else {
+                    assert_eq!(a, b, "row {row} changed outside expert 1");
+                }
+            }
+        }
+        assert!(changed, "different factor changed no row of expert 1");
+    }
 }

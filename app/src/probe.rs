@@ -23,7 +23,7 @@
 //! the router prefers for it. The table lists such tensors under `off_route`.
 //! A tensor with any routed row is scored on routed rows only.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -216,7 +216,8 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let model_pos = args.model_pos.take();
     let mut text_pos = args.text_file_pos.take();
     let mut out_pos = args.out_pos.take();
-    if args.text_file.is_empty()
+    if args.model.is_none()
+        && args.text_file.is_empty()
         && args.out.is_none()
         && out_pos.is_none()
         && text_pos.as_ref().is_some_and(|path| {
@@ -355,26 +356,50 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         Some(raw) => crate::parse_byte_size(raw).map_err(|err| format!("probe: {err}"))?,
         None => default_expert_hessian_cap(),
     };
+    let mut instance = match prepared.engine {
+        Engine::Cpu(instance) => *instance,
+        #[cfg(feature = "cuda")]
+        Engine::Cuda(_) => return Err("probe: requires the CPU backend".into()),
+    };
+    let mut reachable_stacked: HashSet<String> = HashSet::new();
+    for (name, info) in &targets {
+        if info.shape.len() == 3 && !instance.stacked_slots_named(name).is_empty() {
+            reachable_stacked.insert(name.clone());
+        }
+    }
     let mut wanted: Vec<String> = Vec::new();
     let mut stacked_specs: Vec<StackedTapSpec> = Vec::new();
+    let mut hessian_used: u64 = 0;
     for (name, info) in &targets {
         if let [experts, _rows, cols] = info.shape.as_slice() {
+            if !reachable_stacked.contains(name) {
+                continue;
+            }
             let gate_up = stacked_is_gate_up(name, *cols, hidden);
             let moment_mode = if args.calibration_out.is_some() {
                 if gate_up {
-                    StackedMomentMode::PooledHessian
+                    let estimate = pooled_hessian_bytes(*cols).unwrap_or(u64::MAX);
+                    if hessian_used
+                        .checked_add(estimate)
+                        .is_some_and(|total| total <= hessian_cap)
+                    {
+                        hessian_used += estimate;
+                        StackedMomentMode::PooledHessian
+                    } else {
+                        StackedMomentMode::ImportanceOnly
+                    }
                 } else {
-                    match args.expert_calibration.as_str() {
-                        "none" => StackedMomentMode::ImportanceOnly,
-                        "per-expert" => StackedMomentMode::PerExpertHessian,
-                        _ => {
-                            let bytes = packed_hessian_bytes(*experts, *cols);
-                            if bytes.is_some_and(|bytes| bytes <= hessian_cap) {
-                                StackedMomentMode::PerExpertHessian
-                            } else {
-                                StackedMomentMode::ImportanceOnly
-                            }
-                        }
+                    let requested = args.expert_calibration.as_str() != "none";
+                    let estimate = packed_hessian_bytes(*experts, *cols).unwrap_or(u64::MAX);
+                    if requested
+                        && hessian_used
+                            .checked_add(estimate)
+                            .is_some_and(|total| total <= hessian_cap)
+                    {
+                        hessian_used += estimate;
+                        StackedMomentMode::PerExpertHessian
+                    } else {
+                        StackedMomentMode::ImportanceOnly
                     }
                 }
             } else {
@@ -396,11 +421,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let mut model: Box<dyn mantle_engine::generate::Model> = match prepared.engine {
-        Engine::Cpu(instance) => Box::new(Runner::load(*instance)?),
-        #[cfg(feature = "cuda")]
-        Engine::Cuda(_) => return Err("probe: requires the CPU backend".into()),
-    };
+    let mut model: Box<dyn mantle_engine::generate::Model> = Box::new(Runner::load(instance)?);
     let session = taps::begin_with_stacked(
         &wanted,
         &stacked_specs,
@@ -450,17 +471,40 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         .calibration
         .as_ref()
         .filter(|_| methods.iter().any(|m| matches!(m.family, 'n' | 't' | 'c')));
-    let scored = crate::importance::map_by_source(&targets, calibration, |_, name, info| {
-        let store = Store {
-            set: &set,
-            data_sections: &data_sections,
-        };
+    let store = Store {
+        set: &set,
+        data_sections: &data_sections,
+    };
+    let mut results: Vec<Option<Result<Scored, ProbeError>>> =
+        (0..targets.len()).map(|_| None).collect();
+    let mut rank2_targets: Vec<(String, TensorInfo)> = Vec::new();
+    let mut rank2_indices: Vec<usize> = Vec::new();
+    for (index, (name, info)) in targets.iter().enumerate() {
         if info.shape.len() == 3 {
-            score_stacked(name, info, &captured, &methods, &statistics, &store)
+            results[index] = Some(score_stacked(
+                name,
+                info,
+                &captured,
+                &methods,
+                &statistics,
+                &store,
+            ));
         } else {
-            score(name, info, &captured, &methods, &statistics, &store)
+            rank2_targets.push((name.clone(), info.clone()));
+            rank2_indices.push(index);
         }
-    });
+    }
+    let rank2_scored =
+        crate::importance::map_by_source(&rank2_targets, calibration, |_, name, info| {
+            score(name, info, &captured, &methods, &statistics, &store)
+        });
+    for (slot, result) in rank2_indices.into_iter().zip(rank2_scored) {
+        results[slot] = Some(result);
+    }
+    let scored: Vec<Result<Scored, ProbeError>> = results
+        .into_iter()
+        .map(|result| result.expect("every target scored"))
+        .collect();
     drop(statistics);
 
     let mut rows_out: Vec<Row> = Vec::new();
@@ -678,6 +722,17 @@ fn score(
         } else {
             factor.as_deref()
         };
+        if method.keep {
+            candidates.push((
+                method.name.clone(),
+                Candidate {
+                    bytes: info.data_size,
+                    abs_mse: 0.0,
+                    rel_mse: 0.0,
+                },
+            ));
+            continue;
+        }
         let (payload, _min_clip, _max_clip) = quantize_tensor(
             name,
             source.as_slice(),
@@ -826,17 +881,20 @@ fn score_stacked(
             "{name}: no captured activation rows"
         )));
     }
-    let fallback_imp: Option<ImportanceTensor> =
-        if supplied.is_none() && statistics.calibration.is_none() {
-            let values: Vec<f32> = captured_weights.iter().flatten().copied().collect();
-            Some(ImportanceTensor {
-                slices: experts,
-                cols,
-                values,
-            })
-        } else {
-            None
-        };
+    let has_factor = statistics
+        .calibration
+        .as_ref()
+        .is_some_and(|calibration| calibration.contains(name));
+    let fallback_imp: Option<ImportanceTensor> = if supplied.is_none() && !has_factor {
+        let values: Vec<f32> = captured_weights.iter().flatten().copied().collect();
+        Some(ImportanceTensor {
+            slices: experts,
+            cols,
+            values,
+        })
+    } else {
+        None
+    };
     let importance_arg = supplied.or(fallback_imp.as_ref());
     let mut candidates = Vec::with_capacity(allowed.len());
     for method in allowed {
@@ -953,6 +1011,12 @@ fn packed_hessian_bytes(experts: usize, cols: usize) -> Option<u64> {
     let per = cols.checked_mul(cols.checked_add(1)?)? / 2;
     let per_bytes = per.checked_mul(4)? as u64;
     (experts as u64).checked_mul(per_bytes)
+}
+
+fn pooled_hessian_bytes(cols: usize) -> Option<u64> {
+    let square = cols.checked_mul(cols)?.checked_mul(8)? as u64;
+    let pending = 256u64.checked_mul(cols as u64)?.checked_mul(4)?;
+    square.checked_add(pending)
 }
 
 fn default_expert_hessian_cap() -> u64 {

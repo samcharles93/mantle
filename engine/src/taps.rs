@@ -230,16 +230,18 @@ impl CapturedStacked {
     pub fn importance(&self, expert: usize) -> Vec<f32> {
         let cols = self.cols;
         let routed = self.per_expert_routed_row_counts[expert];
+        let start = expert * cols;
+        let end = start + cols;
         let (sums, n) = if routed > 0 {
-            (
-                &self.per_expert_col_sum_sq[expert * cols..(expert + 1) * cols],
-                routed,
-            )
+            (self.per_expert_col_sum_sq.get(start..end), routed)
         } else {
             (
-                &self.per_expert_off_col_sum_sq[expert * cols..(expert + 1) * cols],
+                self.per_expert_off_col_sum_sq.get(start..end),
                 self.per_expert_off_route_row_counts[expert],
             )
+        };
+        let Some(sums) = sums else {
+            return vec![0.0; cols];
         };
         let n = n.max(1) as f64;
         sums.iter().map(|&s| (s / n) as f32).collect()
@@ -289,10 +291,9 @@ impl StackedCaptureState {
                 .map(|e| Reservoir::new(&format!("{}#{}", spec.name, e)))
                 .collect(),
             off_route_rows: vec![Vec::new(); experts],
-            col_sum_sq: vec![0.0; experts * cols],
-            off_col_sum_sq: vec![0.0; experts * cols],
-            pooled: (spec.moment_mode == StackedMomentMode::PooledHessian)
-                .then(|| SecondMoment::new(cols)),
+            col_sum_sq: Vec::new(),
+            off_col_sum_sq: Vec::new(),
+            pooled: None,
             packed: (0..experts).map(|_| None).collect(),
         }
     }
@@ -376,6 +377,10 @@ impl Recorder {
         if in_off_route {
             state.off_row_counts[expert] += 1;
             let base = expert * cols;
+            let needed = base + cols;
+            if state.off_col_sum_sq.len() < needed {
+                state.off_col_sum_sq.resize(needed, 0.0);
+            }
             for (c, &v) in x.iter().enumerate() {
                 state.off_col_sum_sq[base + c] += f64::from(v) * f64::from(v);
             }
@@ -394,15 +399,18 @@ impl Recorder {
         state.routed_calls[expert] += 1;
         state.routed_row_counts[expert] += 1;
         let base = expert * cols;
+        let needed = base + cols;
+        if state.col_sum_sq.len() < needed {
+            state.col_sum_sq.resize(needed, 0.0);
+        }
         for (c, &v) in x.iter().enumerate() {
             state.col_sum_sq[base + c] += f64::from(v) * f64::from(v);
         }
         state.routed_reservoirs[expert].offer(x, state.rows_per_expert);
         match state.moment_mode {
             StackedMomentMode::PooledHessian => {
-                if let Some(moment) = &mut state.pooled {
-                    moment.push(x);
-                }
+                let moment = state.pooled.get_or_insert_with(|| SecondMoment::new(cols));
+                moment.push(x);
             }
             StackedMomentMode::PerExpertHessian => {
                 let first_routed = state.routed_calls[expert] == 1;

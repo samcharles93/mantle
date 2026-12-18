@@ -392,19 +392,20 @@ pub(crate) fn load_runner(
 }
 
 /// Scores `candidate_path` against `reference_path` on `text`, returning the
-/// same summary `mantle compare` reports.
-pub(crate) fn evaluate_text(
+/// same summary `mantle compare` reports, with explicit tokenizer path
+/// overrides.
+pub(crate) fn evaluate_text_with_paths(
     reference_path: &Path,
     candidate_path: &Path,
     text: &str,
     max_tokens: usize,
+    paths: &TokenizerPaths,
 ) -> Result<CompareStats, Box<dyn std::error::Error>> {
     if max_tokens < 2 {
         return Err("compare: --max-tokens must be at least 2".into());
     }
-    let paths = TokenizerPaths::default();
     let (mut reference_model, reference_tokenizer) =
-        load(reference_path, "cpu", max_tokens + 1, &paths)?;
+        load(reference_path, "cpu", max_tokens + 1, paths)?;
     let mut tokens = encode(&reference_tokenizer, text)?;
     if tokens.len() > max_tokens {
         tokens.truncate(max_tokens);
@@ -415,7 +416,7 @@ pub(crate) fn evaluate_text(
     let reference = score_reference(reference_model.as_mut(), &tokens)?;
     drop(reference_model);
     drop(reference_tokenizer);
-    let (mut model, tokenizer) = load(candidate_path, "cpu", tokens.len() + 1, &paths)?;
+    let (mut model, tokenizer) = load(candidate_path, "cpu", tokens.len() + 1, paths)?;
     let own = encode(&tokenizer, text)?;
     if own.len() < tokens.len() || own[..tokens.len()] != tokens[..] {
         return Err(format!(

@@ -324,47 +324,18 @@ fn render_sample(
     Ok(fallback_text(&messages))
 }
 
-/// Renders the built-in preset corpus for the container at `model`.
-pub(crate) fn render_corpus_for_path(
-    model: &std::path::Path,
-    paths: &TokenizerPaths,
-    preset: CorpusPreset,
-) -> Result<String, Box<dyn Error>> {
-    let file = File::open(model)?;
-    let source = load_tokenizer_source(&file, paths)?;
-    let tokenizer = match source {
-        TokenizerSource::Hf {
-            tokenizer_json,
-            tokenizer_config,
-        } => Tokenizer::from_slices(&tokenizer_json, &tokenizer_config)?,
-        TokenizerSource::Tiktoken {
-            tiktoken_model,
-            tokenizer_config,
-        } => Tokenizer::from_tiktoken(&tiktoken_model, &tokenizer_config)?,
-    };
-    render_corpus_for_container(&file, &tokenizer, preset)
-}
-
-/// Renders the built-in preset corpus for the container's chat template.
-pub(crate) fn render_corpus_for_container(
-    file: &File,
+fn render_corpus_with_configs(
     tokenizer: &Tokenizer,
+    tok_cfg: &[u8],
+    hf_cfg: &[u8],
     preset: CorpusPreset,
 ) -> Result<String, Box<dyn Error>> {
-    let read = |ty: SectionType| -> Result<Vec<u8>, Box<dyn Error>> {
-        match file.section(ty) {
-            Some(section) => Ok(file.read_section(section)?),
-            None => Ok(Vec::new()),
-        }
-    };
-    let hf_cfg = read(SectionType::HF_CONFIG_JSON)?;
-    let tok_cfg = read(SectionType::TOKENIZER_CONFIG_JSON)?;
-    let arch = match load_hf_config_bytes(&hf_cfg) {
+    let arch = match load_hf_config_bytes(hf_cfg) {
         Ok(mut cfg) => match detect_arch(&mut cfg) {
             Ok(spec) => spec.name,
             Err(_) => cfg.model_type,
         },
-        Err(_) => serde_json::from_slice::<serde_json::Value>(&hf_cfg)
+        Err(_) => serde_json::from_slice::<serde_json::Value>(hf_cfg)
             .ok()
             .and_then(|value| {
                 value
@@ -390,11 +361,59 @@ pub(crate) fn render_corpus_for_container(
             bos,
             eos,
             tokenizer.add_bos(),
-            &tok_cfg,
-            &hf_cfg,
+            tok_cfg,
+            hf_cfg,
         )?);
     }
     Ok(out)
+}
+
+/// Renders the built-in preset corpus for the container at `model`.
+pub(crate) fn render_corpus_for_path(
+    model: &std::path::Path,
+    paths: &TokenizerPaths,
+    preset: CorpusPreset,
+) -> Result<String, Box<dyn Error>> {
+    let file = File::open(model)?;
+    let source = load_tokenizer_source(&file, paths)?;
+    let (tokenizer, tok_cfg) = match source {
+        TokenizerSource::Hf {
+            tokenizer_json,
+            tokenizer_config,
+        } => (
+            Tokenizer::from_slices(&tokenizer_json, &tokenizer_config)?,
+            tokenizer_config,
+        ),
+        TokenizerSource::Tiktoken {
+            tiktoken_model,
+            tokenizer_config,
+        } => (
+            Tokenizer::from_tiktoken(&tiktoken_model, &tokenizer_config)?,
+            tokenizer_config,
+        ),
+    };
+    let hf_cfg = match file.section(SectionType::HF_CONFIG_JSON) {
+        Some(section) => file.read_section(section)?,
+        None => Vec::new(),
+    };
+    render_corpus_with_configs(&tokenizer, &tok_cfg, &hf_cfg, preset)
+}
+
+/// Renders the built-in preset corpus for the container's chat template.
+pub(crate) fn render_corpus_for_container(
+    file: &File,
+    tokenizer: &Tokenizer,
+    preset: CorpusPreset,
+) -> Result<String, Box<dyn Error>> {
+    let read = |ty: SectionType| -> Result<Vec<u8>, Box<dyn Error>> {
+        match file.section(ty) {
+            Some(section) => Ok(file.read_section(section)?),
+            None => Ok(Vec::new()),
+        }
+    };
+    let hf_cfg = read(SectionType::HF_CONFIG_JSON)?;
+    let tok_cfg = read(SectionType::TOKENIZER_CONFIG_JSON)?;
+    render_corpus_with_configs(tokenizer, &tok_cfg, &hf_cfg, preset)
 }
 
 #[cfg(test)]

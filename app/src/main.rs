@@ -728,10 +728,11 @@ fn help_all_args(args: &[OsString]) -> Option<Vec<OsString>> {
     let end = sep.unwrap_or(args.len());
     let mut has_help = false;
     let mut has_meta = false;
-    for arg in &args[..end] {
+    for (index, arg) in args[..end].iter().enumerate() {
         let Some(text) = arg.to_str() else { continue };
         match text {
-            "-h" | "--help" | "help" => has_help = true,
+            "-h" | "--help" => has_help = true,
+            "help" if index == 1 => has_help = true,
             "--help-all" => {
                 has_help = true;
                 has_meta = true;
@@ -765,10 +766,15 @@ fn help_all_args(args: &[OsString]) -> Option<Vec<OsString>> {
                     }
                     out.push(arg.clone());
                 }
-                "-h" | "--help" | "help" => {
+                "-h" | "--help" => {
                     saw_help = true;
                     out.push(arg.clone());
                 }
+                "help" if index == 1 => {
+                    saw_help = true;
+                    out.push(arg.clone());
+                }
+                "help" => out.push(arg.clone()),
                 _ => out.push(arg.clone()),
             }
         } else {
@@ -2955,5 +2961,38 @@ mod tests {
         assert!(parse_byte_size("").is_err());
         assert!(parse_byte_size("-5M").is_err());
         assert!(parse_byte_size("5XB").is_err());
+    }
+
+    #[test]
+    fn help_all_rewrites_only_actual_help_requests() {
+        let args = |items: &[&str]| -> Vec<OsString> { items.iter().map(OsString::from).collect() };
+        assert!(help_all_args(&args(&["mantle", "run", "m.mcf", "help", "--verbose"])).is_none());
+        assert!(
+            help_all_args(&args(&[
+                "mantle",
+                "run",
+                "m.mcf",
+                "--",
+                "help",
+                "--verbose"
+            ]))
+            .is_none()
+        );
+        assert_eq!(
+            help_all_args(&args(&["mantle", "--help-all"])).unwrap(),
+            args(&["mantle", "--help"])
+        );
+        assert_eq!(
+            help_all_args(&args(&["mantle", "--help", "--verbose"])).unwrap(),
+            args(&["mantle", "--help"])
+        );
+        assert_eq!(
+            help_all_args(&args(&["mantle", "q", "--help", "-a"])).unwrap(),
+            args(&["mantle", "q", "--help"])
+        );
+        assert_eq!(
+            help_all_args(&args(&["mantle", "help", "--all"])).unwrap(),
+            args(&["mantle", "help"])
+        );
     }
 }

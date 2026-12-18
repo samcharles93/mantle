@@ -11,8 +11,8 @@ pub use mantle_ops::RouterScore;
 /// Architecture config and derived tensor roles, re-exported so the app crate
 /// can classify tensors without depending on `mantle-model`.
 pub use mantle_model::{
-    ArchSpec, HFConfig, RoleAction, TensorClassification, TensorRole, classify_tensor_role,
-    classify_tensor_role_shape, detect_arch, load_hf_config_bytes, parse_role,
+    ArchSpec, HFConfig, RoleAction, TensorClassification, TensorRole, classify_tensor_role_shape,
+    detect_arch, load_hf_config_bytes, parse_role,
 };
 
 pub mod audio;

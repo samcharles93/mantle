@@ -568,32 +568,6 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
             &members,
         )?;
 
-        let mut floor_bytes: Option<u64> = None;
-        for rule in &floor_rules {
-            if matches_entry(&rule.pattern, &name, &members) {
-                let data = candidates.get(&rule.method).ok_or_else(|| {
-                    format!(
-                        "allocate: {name}: --floor method {} is not in candidates",
-                        rule.method
-                    )
-                })?;
-                let bytes = data
-                    .get("bytes")
-                    .and_then(serde_json::Value::as_u64)
-                    .ok_or_else(|| format!("allocate: {name}: {} has no bytes", rule.method))?;
-                floor_bytes = Some(floor_bytes.map_or(bytes, |prev| prev.max(bytes)));
-            }
-        }
-        if !args.no_arch_defaults
-            && let RoleAction::DefaultFloor(method) = classification.default_action
-            && let Some(data) = candidates.get(method)
-            && let Some(bytes) = data.get("bytes").and_then(serde_json::Value::as_u64)
-        {
-            floor_bytes = Some(floor_bytes.map_or(bytes, |prev| prev.max(bytes)));
-        }
-
-        let constrained = pinned_method.is_some() || floor_bytes.is_some() || allowed.is_some();
-
         if let Some(pin) = &pinned_method {
             if pin != "keep" && !compatible(pin) {
                 return Err(format!(
@@ -624,6 +598,35 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
             });
             continue;
         }
+
+        let mut floor_bytes: Option<u64> = None;
+        let mut user_floor_matched = false;
+        for rule in &floor_rules {
+            if matches_entry(&rule.pattern, &name, &members) {
+                user_floor_matched = true;
+                let data = candidates.get(&rule.method).ok_or_else(|| {
+                    format!(
+                        "allocate: {name}: --floor method {} is not in candidates",
+                        rule.method
+                    )
+                })?;
+                let bytes = data
+                    .get("bytes")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| format!("allocate: {name}: {} has no bytes", rule.method))?;
+                floor_bytes = Some(floor_bytes.map_or(bytes, |prev| prev.max(bytes)));
+            }
+        }
+        if !user_floor_matched
+            && !args.no_arch_defaults
+            && let RoleAction::DefaultFloor(method) = classification.default_action
+            && let Some(data) = candidates.get(method)
+            && let Some(bytes) = data.get("bytes").and_then(serde_json::Value::as_u64)
+        {
+            floor_bytes = Some(floor_bytes.map_or(bytes, |prev| prev.max(bytes)));
+        }
+
+        let constrained = floor_bytes.is_some() || allowed.is_some();
 
         let mut options: Vec<(String, u64, f64)> = Vec::with_capacity(candidates.len());
         for (method, data) in candidates {
@@ -1310,9 +1313,32 @@ fn refine_joint_kl(
         Ok((method, members, payloads))
     };
 
-    // Apply initial Stage-1 DP picks into the runner.
+    // Some probe rows (or unprobed fixed container entries) are not bound by
+    // the text forward the Stage-2 runner builds; leave those untouched.
     let mut cur_runner = runner;
-    for (entry, &pick) in entries.iter().zip(picks.iter()) {
+    let mut reachable_entry = vec![false; entries.len()];
+    {
+        let mut instance = cur_runner.into_instance();
+        let weight_names: HashSet<String> = instance
+            .weight_slots()
+            .iter()
+            .map(|slot| slot.weight.name().to_string())
+            .collect();
+        for (index, entry) in entries.iter().enumerate() {
+            for member in &entry.members {
+                if weight_names.contains(member) || !instance.stacked_slots_named(member).is_empty()
+                {
+                    reachable_entry[index] = true;
+                    break;
+                }
+            }
+        }
+        cur_runner = mantle_engine::runner::Runner::load(instance)?;
+    }
+    for (index, (entry, &pick)) in entries.iter().zip(picks.iter()).enumerate() {
+        if !reachable_entry[index] {
+            continue;
+        }
         let method_name = &entry.options[pick as usize].0;
         // CUDA reconstructs the entire candidate from the cache at each score.
         // CPU takes ownership of the initial payloads and only caches trials.
@@ -1359,7 +1385,10 @@ fn refine_joint_kl(
                 dev_opts.max_context,
                 &load_opts,
             )?;
-            for (entry, &pick) in entries.iter().zip(picks_now.iter()) {
+            for (index, (entry, &pick)) in entries.iter().zip(picks_now.iter()).enumerate() {
+                if !reachable_entry[index] {
+                    continue;
+                }
                 let method = crate::quantize::parse_quant_method(&entry.options[pick as usize].0)?;
                 if method.keep {
                     continue;
@@ -1430,6 +1459,9 @@ fn refine_joint_kl(
                     edits.push((up, picks[up] + 1));
                     edits.push((down, picks[down] - 1));
                 }
+            }
+            if edits.iter().any(|&(idx, _)| !reachable_entry[idx]) {
+                continue;
             }
             let mut undo: Vec<UndoEntry> = Vec::new();
             let mut skipped_keep = false;

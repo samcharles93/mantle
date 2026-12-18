@@ -5076,37 +5076,71 @@ pub(crate) fn zaya_moe_step(
     )
     .map_err(|msg| shape_error(r.out_proj.name(), msg))?;
 
-    let Some(expert_id) = selected else {
-        out[..hidden].fill(0.0);
-        return Ok(());
-    };
     let width = block.experts.intermediate;
-    crate::taps::record_stacked(&block.experts.gate_up_name, expert_id, x);
-    stacked_matvec(
-        &mut expert_gate_up[..2 * width],
-        &block.experts.gate_up,
-        expert_id,
-        x,
-        "zaya moe gate/up",
-        quant_q16,
-        quant_scales,
-    )?;
-    for (unit, dst) in ffn_act.iter_mut().enumerate().take(width) {
-        let (g, u) = block.experts.rows.gate_up_index(unit, width);
-        *dst = exact_silu(expert_gate_up[g]) * expert_gate_up[u];
+    let selected_expert = selected;
+    if let Some(expert_id) = selected_expert {
+        crate::taps::record_stacked(&block.experts.gate_up_name, expert_id, x);
+        stacked_matvec(
+            &mut expert_gate_up[..2 * width],
+            &block.experts.gate_up,
+            expert_id,
+            x,
+            "zaya moe gate/up",
+            quant_q16,
+            quant_scales,
+        )?;
+        for (unit, dst) in ffn_act.iter_mut().enumerate().take(width) {
+            let (g, u) = block.experts.rows.gate_up_index(unit, width);
+            *dst = exact_silu(expert_gate_up[g]) * expert_gate_up[u];
+        }
+        crate::taps::record_stacked(&block.experts.down_name, expert_id, &ffn_act[..width]);
+        stacked_matvec(
+            &mut out[..hidden],
+            &block.experts.down,
+            expert_id,
+            &ffn_act[..width],
+            "zaya moe down",
+            quant_q16,
+            quant_scales,
+        )?;
+        for value in &mut out[..hidden] {
+            *value *= weight;
+        }
+    } else {
+        out[..hidden].fill(0.0);
     }
-    crate::taps::record_stacked(&block.experts.down_name, expert_id, &ffn_act[..width]);
-    stacked_matvec(
-        &mut out[..hidden],
-        &block.experts.down,
-        expert_id,
-        &ffn_act[..width],
-        "zaya moe down",
-        quant_q16,
-        quant_scales,
-    )?;
-    for value in &mut out[..hidden] {
-        *value *= weight;
+    let track_stacked = crate::taps::is_stacked_wanted(&block.experts.gate_up_name)
+        || crate::taps::is_stacked_wanted(&block.experts.down_name);
+    if track_stacked {
+        for expert in 0..num_experts {
+            if selected_expert == Some(expert) {
+                continue;
+            }
+            let wants_gu =
+                crate::taps::wants_stacked_off_route(&block.experts.gate_up_name, expert);
+            let wants_dn = crate::taps::wants_stacked_off_route(&block.experts.down_name, expert);
+            if !(wants_gu || wants_dn) {
+                continue;
+            }
+            let _tier = crate::taps::OffRoute::begin();
+            crate::taps::record_stacked(&block.experts.gate_up_name, expert, x);
+            if wants_dn {
+                stacked_matvec(
+                    &mut expert_gate_up[..2 * width],
+                    &block.experts.gate_up,
+                    expert,
+                    x,
+                    "zaya moe gate/up",
+                    quant_q16,
+                    quant_scales,
+                )?;
+                for (unit, dst) in ffn_act.iter_mut().enumerate().take(width) {
+                    let (g, u) = block.experts.rows.gate_up_index(unit, width);
+                    *dst = exact_silu(expert_gate_up[g]) * expert_gate_up[u];
+                }
+                crate::taps::record_stacked(&block.experts.down_name, expert, &ffn_act[..width]);
+            }
+        }
     }
     Ok(())
 }

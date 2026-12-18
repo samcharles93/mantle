@@ -1816,4 +1816,32 @@ mod tests {
         assert!(!taps.enabled());
         assert!(taps.host().is_empty());
     }
+
+    #[test]
+    fn stacked_slots_named_exposes_expert_stack_dimensions() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../oracle/qwen4_moe/tiny-model/tiny.mcf");
+        let mut instance =
+            crate::loader::load_model(&path, 0, &crate::loader::LoadOptions::default())
+                .expect("load tiny qwen4");
+        let gate_up = "model.language_model.layers.0.mlp.experts.gate_up_proj";
+        let down = "model.language_model.layers.0.mlp.experts.down_proj";
+        let (experts, gate_rows, hidden) = {
+            let mut slots = instance.stacked_slots_named(gate_up);
+            assert_eq!(slots.len(), 1);
+            let slot = &mut slots[0];
+            assert_eq!(slot.name, gate_up);
+            (slot.experts, slot.rows_per_expert, slot.cols)
+        };
+        assert!(experts > 1);
+        assert_eq!(gate_rows % 2, 0);
+        let intermediate = gate_rows / 2;
+        let mut down_slots = instance.stacked_slots_named(down);
+        assert_eq!(down_slots.len(), 1);
+        let down_slot = &mut down_slots[0];
+        assert_eq!(down_slot.experts, experts);
+        assert_eq!(down_slot.rows_per_expert, hidden);
+        assert_eq!(down_slot.cols, intermediate);
+        assert!(instance.stacked_slots_named("no.such.tensor").is_empty());
+    }
 }
