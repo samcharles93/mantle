@@ -238,8 +238,10 @@ struct RunArgs {
     continue_chat: bool,
 
     /// Maximum tokens to generate; -1 means until the model stops or the
-    /// context is full, and 128 on a diffusion checkpoint
-    #[arg(short = 'n', long = "steps", default_value_t = -1, allow_negative_numbers = true)]
+    /// context is full, and 128 on a diffusion checkpoint. On a diffusion
+    /// checkpoint this caps committed tokens, not sampler steps (see
+    /// --denoise-steps).
+    #[arg(short = 'n', long = "steps", visible_aliases = ["max-tokens", "tokens"], default_value_t = -1, allow_negative_numbers = true)]
     steps: i64,
 
     /// Context length in tokens; 0 uses the model maximum. Unset, the model
@@ -279,9 +281,10 @@ struct RunArgs {
     #[arg(long = "mode", default_value = "auto", value_name = "MODE", help_heading = DIFFUSION)]
     mode: String,
 
-    /// Denoising steps per block (NFE per block is steps + 1, doubled with CFG);
-    /// in `spec` mode the denoiser calls per round
-    #[arg(long = "denoise-steps", value_name = "N", help_heading = DIFFUSION)]
+    /// Sampler (denoising) steps per diffusion block; NFE per block is steps +
+    /// 1, doubled with CFG. In `spec` mode this is the denoiser calls per
+    /// round. This is not the generated-token cap (see --steps/--max-tokens).
+    #[arg(long = "denoise-steps", visible_aliases = ["sampler-steps"], value_name = "N", help_heading = DIFFUSION)]
     denoise_steps: Option<usize>,
 
     /// Tokens decoded per block; in `spec` mode the draft width

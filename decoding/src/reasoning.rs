@@ -133,6 +133,12 @@ impl Splitter {
         }
     }
 
+    /// Whether the stream ended inside a thinking block that never closed.
+    /// Call after [`Self::flush`] to detect a budget that ran out mid-reasoning.
+    pub fn ended_inside_thinking(&self) -> bool {
+        self.in_think
+    }
+
     fn process(&mut self, flush: bool) -> Vec<Delta> {
         if self.cursor >= self.raw.len() {
             return Vec::new();
@@ -551,5 +557,40 @@ mod tests {
         s.push("héllo 世界 🎉<think>思考</think>ok");
         assert_eq!(s.result().content, "héllo 世界 🎉ok");
         assert_eq!(s.result().reasoning, "思考");
+    }
+
+    #[test]
+    fn ended_inside_thinking_detects_unclosed_block() {
+        // Closed block: not inside thinking at end.
+        let mut s = Splitter::new();
+        s.push("<think>reasoning</think>answer");
+        s.flush();
+        assert!(!s.ended_inside_thinking());
+
+        // Unclosed block: budget ran out mid-reasoning.
+        let mut s = Splitter::new();
+        s.push("<think>still reasoning");
+        s.flush();
+        assert!(s.ended_inside_thinking());
+
+        // Prompt opened the block, model never closed it.
+        let mut s = Splitter::new();
+        s.start_inside_thinking();
+        s.push("reasoning without end");
+        s.flush();
+        assert!(s.ended_inside_thinking());
+
+        // Prompt opened, model closed: not inside at end.
+        let mut s = Splitter::new();
+        s.start_inside_thinking();
+        s.push("reasoning</think>answer");
+        s.flush();
+        assert!(!s.ended_inside_thinking());
+
+        // No thinking at all.
+        let mut s = Splitter::new();
+        s.push("just content");
+        s.flush();
+        assert!(!s.ended_inside_thinking());
     }
 }
