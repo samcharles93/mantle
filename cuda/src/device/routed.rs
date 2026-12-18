@@ -458,6 +458,9 @@ impl MoeBatchScratch {
                         );
                     }
                     DeviceRoutedFfn::Native(native) => {
+                        if let Some(shared) = &native.shared {
+                            record_shared(&mut shared_shape, shared);
+                        }
                         record_moe(&mut native_shape, native.batch_shape());
                     }
                 },
@@ -741,9 +744,9 @@ impl DeviceRoutedFfn {
         hidden: usize,
         cache: &mut WeightCache,
     ) -> Result<Self, DeviceError> {
-        if looped::supports_native_device_moe(moe) {
+        if looped::supports_native_device_moe(moe, hidden) {
             Ok(Self::Native(Box::new(looped::NativeRoutedFfn::from_moe(
-                cuda, moe, hidden,
+                cuda, moe, hidden, cache,
             )?)))
         } else {
             Ok(Self::Table(Box::new(TableRoutedFfn::from_moe(
@@ -794,7 +797,7 @@ impl DeviceRoutedFfn {
         pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
     ) -> Result<(), DeviceError> {
         match self {
-            Self::Native(native) => native.run(cuda, blas, input, out),
+            Self::Native(native) => native.run(cuda, blas, mode, input, out),
             Self::Table(table) => table.run(cuda, blas, mode, input, out, pre_quant),
         }
     }
@@ -843,9 +846,7 @@ impl DeviceRoutedFfn {
             return Ok(());
         }
         match self {
-            Self::Native(native) => {
-                native.run_batch(gemm.cuda, gemm.blas, &mut moe_scratch.native, input, out, n)
-            }
+            Self::Native(native) => native.run_batch(gemm, moe_scratch, input, out, n),
             Self::Table(table) => table.run_batch(gemm, moe_scratch, input, out, n),
         }
     }

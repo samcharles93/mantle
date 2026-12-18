@@ -410,8 +410,8 @@ impl NativeExpertWeights {
         self.routed_matvec_inner(cuda, indices, weights, n_tokens, top_k, x, x_stride, y)
     }
 
-    /// Fused `gate_up` projection + interleaved SwiGLU activation directly
-    /// into `act_out` (`[n_tokens * top_k * width]`), skipping the intermediate
+    /// Fused `gate_up` projection + gated SwiGLU activation directly into
+    /// `act_out` (`[n_tokens * top_k * width]`), skipping the intermediate
     /// `gate_up` buffer and standalone activation launch.
     #[allow(clippy::too_many_arguments)]
     pub fn routed_gate_up_act(
@@ -423,6 +423,7 @@ impl NativeExpertWeights {
         top_k: usize,
         x: &DeviceBuffer,
         width: usize,
+        layout: TableGateUpLayout,
         activation: RoutedActivation,
         act_out: &mut DeviceBuffer,
     ) -> Result<(), CudaError> {
@@ -480,6 +481,7 @@ impl NativeExpertWeights {
                     top_k_i32,
                     width_i32,
                     cols,
+                    layout as i32,
                     activation.code(),
                     gate_cap,
                     up_cap,
@@ -497,6 +499,7 @@ impl NativeExpertWeights {
                     top_k_i32,
                     width_i32,
                     cols,
+                    layout as i32,
                     activation.code(),
                     gate_cap,
                     up_cap,
@@ -3486,28 +3489,40 @@ impl RoutedScratch {
     }
 }
 
-/// Applies the block activation to an interleaved gate/up pair.
+/// Applies the block activation across `slots` vectors of width `width` in `gate_up`.
 fn activate(
     cuda: &Cuda,
     gate_up: &DeviceBuffer,
     out: &mut DeviceBuffer,
     width: usize,
+    slots: usize,
+    layout: TableGateUpLayout,
     activation: RoutedActivation,
 ) -> Result<(), CudaError> {
     const OP: &str = "moe activation";
-    gate_up.require_len(2 * width, OP)?;
-    out.require_len(width, OP)?;
+    let total = slots
+        .checked_mul(width)
+        .ok_or_else(|| CudaError::invalid(OP, "activation elements overflow"))?;
+    let gu_total = total
+        .checked_mul(2)
+        .ok_or_else(|| CudaError::invalid(OP, "gate/up elements overflow"))?;
+    gate_up.require_len(gu_total, OP)?;
+    out.require_len(total, OP)?;
     let (gate_cap, up_cap) = activation.caps();
     let gate_up_ptr = gate_up.f32_const(OP)?;
     let out_ptr = out.f32_ptr(OP)?;
-    let n = dim(OP, "width", width)?;
-    // SAFETY: gate_up holds 2 * width and out holds width f32, on a live stream.
+    let width_c = dim(OP, "width", width)?;
+    let n = dim(OP, "total", total)?;
+    // SAFETY: `gate_up` holds `2 * slots * width` and `out` holds `slots * width`
+    // f32 values, on a live stream.
     check(
         unsafe {
-            ffi::mantleCudaMoeSwigluInterleavedF32(
+            ffi::mantleCudaMoeSwigluF32(
                 gate_up_ptr,
                 out_ptr,
+                width_c,
                 n,
+                layout as i32,
                 activation.code(),
                 gate_cap,
                 up_cap,
@@ -5387,11 +5402,13 @@ fn routed_native_chunk(
     route_scale: f32,
     norm_eps: f32,
     router_score: RouterScore,
+    layout: TableGateUpLayout,
     activation: RoutedActivation,
     bufs: &mut NativeBatchBufs,
     host: &mut HostGroupScratch,
     out: &mut DeviceBuffer,
     n: usize,
+    accumulate: bool,
 ) -> Result<(), CudaError> {
     const OP: &str = "routed_ffn_batch";
     let hidden = down.rows();
@@ -5439,7 +5456,9 @@ fn routed_native_chunk(
             cuda,
             &bufs.gate_up,
             &mut bufs.act,
-            n * top_k * width,
+            width,
+            n * top_k,
+            layout,
             activation,
         )?;
         return down.routed_down_accum_batch(
@@ -5451,7 +5470,7 @@ fn routed_native_chunk(
             &bufs.act,
             width,
             out,
-            false,
+            accumulate,
         );
     }
 
@@ -5482,7 +5501,9 @@ fn routed_native_chunk(
             cuda,
             &bufs.gate_up,
             &mut bufs.act,
-            grouped.total_active * width,
+            width,
+            grouped.total_active,
+            layout,
             activation,
         )?;
         // SAFETY: `ptrs` hold `grouped.num_tiles` tiles reading contiguous
@@ -5513,7 +5534,7 @@ fn routed_native_chunk(
         top_k,
         experts,
         hidden,
-        false,
+        accumulate,
     )
 }
 
@@ -5533,10 +5554,12 @@ pub fn routed_ffn_batch(
     route_scale: f32,
     norm_eps: f32,
     router_score: RouterScore,
+    layout: TableGateUpLayout,
     activation: RoutedActivation,
     scratch: &mut NativeRoutedBatchScratch,
     out: &mut DeviceBuffer,
     n: usize,
+    accumulate: bool,
 ) -> Result<(), CudaError> {
     const OP: &str = "routed_ffn_batch";
     if n == 0 {
@@ -5610,11 +5633,13 @@ pub fn routed_ffn_batch(
             route_scale,
             norm_eps,
             router_score,
+            layout,
             activation,
             bufs,
             host,
             out,
             n,
+            accumulate,
         );
     }
 
@@ -5626,6 +5651,9 @@ pub fn routed_ffn_batch(
         let elems = cur * hidden;
         let step = (|| -> Result<(), CudaError> {
             chunk_in.copy_device_range(cuda, &chunk_in, 0, x, start * hidden, elems)?;
+            if accumulate {
+                chunk_out.copy_device_range(cuda, &chunk_out, 0, out, start * hidden, elems)?;
+            }
             routed_native_chunk(
                 cuda,
                 blas,
@@ -5639,11 +5667,13 @@ pub fn routed_ffn_batch(
                 route_scale,
                 norm_eps,
                 router_score,
+                layout,
                 activation,
                 bufs,
                 host,
                 &mut chunk_out,
                 cur,
+                accumulate,
             )?;
             out.copy_device_range(cuda, out, start * hidden, &chunk_out, 0, elems)
         })();
@@ -5658,11 +5688,11 @@ pub fn routed_ffn_batch(
 }
 
 /// Runs one routed block:
-/// `out = Σ_j w_j · down_{e_j}(act(gate_up_{e_j}(x)))`.
+/// `out = Σ_j w_j · down_{e_j}(act(gate_up_{e_j}(x)))` (accumulating onto
+/// existing `out` when `accumulate` is true).
 ///
-/// `out` is overwritten, not accumulated into, matching [`crate::moe_block`]'s
-/// CPU counterpart. All `top_k` selected experts execute in parallel on the
-/// device with no host synchronisation or host-device transfers.
+/// All `top_k` selected experts execute in parallel on the device with no host
+/// synchronisation or host-device transfers.
 ///
 /// The router score is the block's own: `RouterScore::ExactSigmoid` runs the exact
 /// sigmoid in the kernel rather than the fast one, so the device selects what the
@@ -5687,9 +5717,11 @@ pub fn routed_ffn(
     route_scale: f32,
     norm_eps: f32,
     router_score: RouterScore,
+    layout: TableGateUpLayout,
     activation: RoutedActivation,
     scratch: &mut RoutedScratch,
     out: &mut DeviceBuffer,
+    accumulate: bool,
 ) -> Result<(), CudaError> {
     const OP: &str = "routed_ffn";
     let hidden = x.len();
@@ -5759,6 +5791,7 @@ pub fn routed_ffn(
         top_k,
         x,
         width,
+        layout,
         activation,
         &mut scratch.act,
     )?;
@@ -5770,7 +5803,7 @@ pub fn routed_ffn(
         &scratch.act,
         width,
         out,
-        false,
+        accumulate,
     )?;
     Ok(())
 }
@@ -6028,9 +6061,11 @@ mod tests {
                 1.0,
                 0.0,
                 RouterScore::ExactSigmoid,
+                TableGateUpLayout::Interleaved,
                 device_activation,
                 &mut device_scratch,
                 &mut d_out,
+                false,
             )
             .expect("routed ffn");
 
@@ -6273,9 +6308,11 @@ mod tests {
             1.0,
             0.0,
             RouterScore::ExactSigmoid,
+            TableGateUpLayout::Interleaved,
             RoutedActivation::Silu,
             &mut device_scratch,
             &mut d_out,
+            false,
         )
         .expect("routed ffn");
         let mut got = vec![0.0f32; hidden];
@@ -6295,9 +6332,11 @@ mod tests {
             1.0,
             0.0,
             RouterScore::ExactSigmoid,
+            TableGateUpLayout::Interleaved,
             RoutedActivation::Silu,
             &mut device_scratch,
             &mut d_out,
+            false,
         )
         .expect("routed ffn wrong");
         let mut got_wrong = vec![0.0f32; hidden];
@@ -6470,12 +6509,14 @@ mod tests {
             1.0,
             0.0,
             RouterScore::ExactSigmoid,
+            TableGateUpLayout::Interleaved,
             RoutedActivation::SoftcappedSwiglu {
                 gate_cap: 12.0,
                 up_cap: 8.0,
             },
             &mut device_scratch,
             &mut d_out,
+            false,
         )
         .expect("mxfp8 routed ffn");
 
@@ -7619,10 +7660,12 @@ mod tests {
                 1.0,
                 1e-6,
                 RouterScore::ExactSigmoid,
+                TableGateUpLayout::Interleaved,
                 act,
                 &mut batch_scratch,
                 &mut d_batch_out,
                 n,
+                false,
             )
             .expect("batched native moe");
             let mut got_batch = vec![0.0f32; n * hidden];
@@ -7647,9 +7690,11 @@ mod tests {
                     1.0,
                     1e-6,
                     RouterScore::ExactSigmoid,
+                    TableGateUpLayout::Interleaved,
                     act,
                     &mut single_scratch,
                     &mut d_out,
+                    false,
                 )
                 .expect("single native moe");
                 d_out
@@ -7702,10 +7747,12 @@ mod tests {
             1.0,
             1e-6,
             RouterScore::ExactSigmoid,
+            TableGateUpLayout::Interleaved,
             RoutedActivation::Silu,
             &mut batch_scratch,
             &mut d_chunk_out,
             chunk_n,
+            false,
         )
         .expect("chunked native batch");
         let mut got = vec![0.0f32; chunk_n * hidden];
@@ -7733,9 +7780,11 @@ mod tests {
                 1.0,
                 1e-6,
                 RouterScore::ExactSigmoid,
+                TableGateUpLayout::Interleaved,
                 RoutedActivation::Silu,
                 &mut single_scratch,
                 &mut d_row,
+                false,
             )
             .expect("single");
             let mut want = vec![0.0f32; hidden];
@@ -7763,6 +7812,7 @@ mod tests {
                     1.0,
                     1e-6,
                     RouterScore::ExactSigmoid,
+                    TableGateUpLayout::Interleaved,
                     RoutedActivation::SoftcappedSwiglu {
                         gate_cap: 12.0,
                         up_cap: 8.0,
@@ -7770,6 +7820,7 @@ mod tests {
                     &mut batch_scratch,
                     &mut d_out_small,
                     small_n,
+                    false,
                 )
                 .expect("small native batch");
                 let mut got_small = vec![0.0f32; small_n * hidden];
@@ -7792,12 +7843,14 @@ mod tests {
                         1.0,
                         1e-6,
                         RouterScore::ExactSigmoid,
+                        TableGateUpLayout::Interleaved,
                         RoutedActivation::SoftcappedSwiglu {
                             gate_cap: 12.0,
                             up_cap: 8.0,
                         },
                         &mut single_scratch,
                         &mut d_row,
+                        false,
                     )
                     .expect("single");
                     let mut want = vec![0.0f32; hidden];
@@ -8320,12 +8373,14 @@ mod tests {
                 1.0,
                 0.0,
                 RouterScore::ExactSigmoid,
+                TableGateUpLayout::Interleaved,
                 RoutedActivation::SoftcappedSwiglu {
                     gate_cap: 12.0,
                     up_cap: 8.0,
                 },
                 &mut scratch,
                 &mut d_out,
+                false,
             )
             .expect("routed ffn");
             let mut got = vec![0.0f32; hidden];
@@ -9304,9 +9359,11 @@ mod tests {
             1.0,
             0.0,
             RouterScore::ExactSigmoid,
+            TableGateUpLayout::Interleaved,
             RoutedActivation::Silu,
             &mut n_scratch,
             &mut n_f32,
+            false,
         )
         .unwrap();
         routed_ffn(
@@ -9322,9 +9379,11 @@ mod tests {
             1.0,
             0.0,
             RouterScore::ExactSigmoid,
+            TableGateUpLayout::Interleaved,
             RoutedActivation::Silu,
             &mut n_scratch,
             &mut n_bf16,
+            false,
         )
         .unwrap();
         let mut got_n_f32 = vec![0.0f32; hidden];
@@ -9349,10 +9408,12 @@ mod tests {
             1.0,
             0.0,
             RouterScore::ExactSigmoid,
+            TableGateUpLayout::Interleaved,
             RoutedActivation::Silu,
             &mut nb_scratch,
             &mut nb_f32,
             n_tokens,
+            false,
         )
         .unwrap();
         routed_ffn_batch(
@@ -9368,10 +9429,12 @@ mod tests {
             1.0,
             0.0,
             RouterScore::ExactSigmoid,
+            TableGateUpLayout::Interleaved,
             RoutedActivation::Silu,
             &mut nb_scratch,
             &mut nb_bf16,
             n_tokens,
+            false,
         )
         .unwrap();
         let mut got_nb_f32 = vec![0.0f32; n_tokens * hidden];
@@ -9566,6 +9629,227 @@ mod tests {
                 wrongb > 0.5,
                 "tc{bits}-{group} moe batch discrimination {wrongb}"
             );
+        }
+    }
+
+    #[test]
+    fn routed_ffn_halves_with_accumulate_matches_cpu() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("skip: no CUDA device");
+            return;
+        };
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let blas = Blas::new(&cuda).expect("cublas");
+
+        let (experts, top_k, hidden, width, n_tokens) = (6usize, 2usize, 64usize, 32usize, 10usize);
+        let xs: Vec<f32> = (0..n_tokens * hidden)
+            .map(|i| (((i * 19 + 5) % 41) as f32 * 0.05 - 1.0) * 0.25)
+            .collect();
+        let router: Vec<f32> = (0..experts * hidden)
+            .map(|i| (((i * 11 + 3) % 23) as f32 * 0.09 - 1.0) * 0.35)
+            .collect();
+        let seed_out: Vec<f32> = (0..n_tokens * hidden)
+            .map(|i| ((i * 7 + 1) % 19) as f32 * 0.04 - 0.35)
+            .collect();
+        let wrong_xs: Vec<f32> = xs.iter().map(|v| -v).collect();
+        let d_xs = cuda.alloc_from(&xs).expect("xs");
+        let d_router = cuda.alloc_from(&router).expect("router");
+
+        let router_bytes: Vec<u8> = router.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let nv_gu_raw = mcf::encode_native_experts(
+            ExpertFormat::NvFp4,
+            &[experts as u64, (2 * width) as u64, hidden as u64],
+            &(0..experts * 2 * width * hidden / 2)
+                .map(|i| (i.wrapping_mul(29) ^ 0x5A) as u8)
+                .collect::<Vec<_>>(),
+            &(0..experts * 2 * width * hidden / 16)
+                .map(|i| 0x26 + (i % 6) as u8)
+                .collect::<Vec<_>>(),
+            Some(
+                &(0..experts)
+                    .map(|e| 0.8 + 0.05 * e as f32)
+                    .collect::<Vec<_>>(),
+            ),
+        )
+        .expect("nv gu");
+        let nv_dn_raw = mcf::encode_native_experts(
+            ExpertFormat::NvFp4,
+            &[experts as u64, hidden as u64, width as u64],
+            &(0..experts * hidden * width / 2)
+                .map(|i| (i.wrapping_mul(43) ^ 0x3C) as u8)
+                .collect::<Vec<_>>(),
+            &(0..experts * hidden * width / 16)
+                .map(|i| 0x2E + (i % 10) as u8)
+                .collect::<Vec<_>>(),
+            Some(
+                &(0..experts)
+                    .map(|e| 0.7 + 0.05 * e as f32)
+                    .collect::<Vec<_>>(),
+            ),
+        )
+        .expect("nv dn");
+        let mx_gu_raw = mcf::encode_native_experts(
+            ExpertFormat::MxFp8,
+            &[experts as u64, (2 * width) as u64, hidden as u64],
+            &(0..experts * 2 * width * hidden)
+                .map(|i| ((((i * 5) & 1) << 7) as u8) | (((i * 11 + 3) % 0x48) as u8))
+                .collect::<Vec<_>>(),
+            &(0..experts * 2 * width * hidden / 32)
+                .map(|i| 124 + (i % 5) as u8)
+                .collect::<Vec<_>>(),
+            None,
+        )
+        .expect("mx gu");
+        let mx_dn_raw = mcf::encode_native_experts(
+            ExpertFormat::MxFp8,
+            &[experts as u64, hidden as u64, width as u64],
+            &(0..experts * hidden * width)
+                .map(|i| ((((i * 9) & 1) << 7) as u8) | (((i * 17 + 7) % 0x48) as u8))
+                .collect::<Vec<_>>(),
+            &(0..experts * hidden * width / 32)
+                .map(|i| 124 + (i % 5) as u8)
+                .collect::<Vec<_>>(),
+            None,
+        )
+        .expect("mx dn");
+
+        let mut single_scratch = RoutedScratch::new(&cuda, experts, top_k, width, hidden).unwrap();
+        let mut batch_scratch = NativeRoutedBatchScratch::default();
+
+        for (label, fmt, dt, gu_bytes, dn_bytes) in [
+            (
+                "nvfp4",
+                ExpertFormat::NvFp4,
+                ModelDType::NVFP4,
+                nv_gu_raw,
+                nv_dn_raw,
+            ),
+            (
+                "mxfp8",
+                ExpertFormat::MxFp8,
+                ModelDType::MXFP8,
+                mx_gu_raw,
+                mx_dn_raw,
+            ),
+        ] {
+            let gu_cpu =
+                NativeExpertMat::from_owned(dt, [experts, 2 * width, hidden], gu_bytes.clone())
+                    .unwrap();
+            let dn_cpu =
+                NativeExpertMat::from_owned(dt, [experts, hidden, width], dn_bytes.clone())
+                    .unwrap();
+            let block = MoELayer {
+                router: Weight::Dense {
+                    name: "router".into(),
+                    mat: Mat::from_owned(experts, hidden, ModelDType::F32, router_bytes.clone())
+                        .unwrap(),
+                },
+                expert_bias: LoadedVec {
+                    name: String::new(),
+                    dtype: ModelDType::F32,
+                    values: vec![0.0; experts],
+                },
+                shared: None,
+                experts: MoEExperts::Stacked(Box::new(StackedExperts {
+                    gate_up: StackedMat::Native(gu_cpu),
+                    down: StackedMat::Native(dn_cpu),
+                    experts,
+                    intermediate: width,
+                    rows: mantle_engine::runtime::StackedRows::Halves,
+                })),
+                activation: MoEActivation::Silu,
+                router_score: RouterScore::Softmax,
+                top_k,
+                route_scale: 1.0,
+                norm_eps: 0.0,
+            };
+            let mut want = vec![0.0f32; n_tokens * hidden];
+            mantle_engine::forward::moe_block_seq(&block, hidden, &xs, &mut want).expect("cpu seq");
+            let mut wrong = vec![0.0f32; n_tokens * hidden];
+            mantle_engine::forward::moe_block_seq(&block, hidden, &wrong_xs, &mut wrong)
+                .expect("cpu wrong");
+            for (dst, &pre) in want.iter_mut().zip(&seed_out) {
+                *dst += pre;
+            }
+            for (dst, &pre) in wrong.iter_mut().zip(&seed_out) {
+                *dst += pre;
+            }
+
+            let d_gu = NativeExpertWeights::from_payload(
+                &cuda,
+                fmt,
+                [experts, 2 * width, hidden],
+                &gu_bytes,
+            )
+            .unwrap();
+            let d_dn =
+                NativeExpertWeights::from_payload(&cuda, fmt, [experts, hidden, width], &dn_bytes)
+                    .unwrap();
+
+            // Single-token decode path (`n = 1`) with `Halves` + `accumulate = true`.
+            let d_x0 = cuda.alloc_from(&xs[..hidden]).unwrap();
+            let mut d_out0 = cuda.alloc_from(&seed_out[..hidden]).unwrap();
+            routed_ffn(
+                &cuda,
+                &blas,
+                &d_x0,
+                &d_router,
+                None,
+                0,
+                &d_gu,
+                &d_dn,
+                top_k,
+                1.0,
+                0.0,
+                RouterScore::Softmax,
+                TableGateUpLayout::Halves,
+                RoutedActivation::Silu,
+                &mut single_scratch,
+                &mut d_out0,
+                true,
+            )
+            .expect("decode halves");
+            let mut got0 = vec![0.0f32; hidden];
+            d_out0.download(&cuda, &mut got0).unwrap();
+            let rel0 = relative(&got0, &want[..hidden]);
+            let wrong0 = relative(&got0, &wrong[..hidden]);
+            assert!(rel0 < 1e-4, "{label} halves decode rel={rel0:.2e}");
+            assert!(wrong0 > 1e-1, "{label} halves decode wrong={wrong0:.2e}");
+
+            // Direct small batch (`n = 4`) and grouped batch (`n = 10`).
+            for &batch_n in &[4usize, n_tokens] {
+                let mut d_outb = cuda.alloc_from(&seed_out[..batch_n * hidden]).unwrap();
+                routed_ffn_batch(
+                    &cuda,
+                    &blas,
+                    &d_xs,
+                    &d_router,
+                    None,
+                    0,
+                    &d_gu,
+                    &d_dn,
+                    top_k,
+                    1.0,
+                    0.0,
+                    RouterScore::Softmax,
+                    TableGateUpLayout::Halves,
+                    RoutedActivation::Silu,
+                    &mut batch_scratch,
+                    &mut d_outb,
+                    batch_n,
+                    true,
+                )
+                .expect("batch halves");
+                let mut gotb = vec![0.0f32; batch_n * hidden];
+                d_outb.download(&cuda, &mut gotb).unwrap();
+                let relb = relative(&gotb, &want[..batch_n * hidden]);
+                let wrongb = relative(&gotb, &wrong[..batch_n * hidden]);
+                assert!(relb < 1e-4, "{label} halves n={batch_n} rel={relb:.2e}");
+                assert!(
+                    wrongb > 1e-1,
+                    "{label} halves n={batch_n} wrong={wrongb:.2e}"
+                );
+            }
         }
     }
 }

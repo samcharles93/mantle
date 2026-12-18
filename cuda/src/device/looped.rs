@@ -26,7 +26,7 @@ use super::{
     upload_router_and_bias, upload_values, upload_weight,
 };
 use crate::moe::{
-    NativeExpertWeights, NativeRoutedBatchScratch, RoutedActivation, RoutedScratch, routed_ffn,
+    NativeExpertWeights, RoutedActivation, RoutedScratch, TableGateUpLayout, routed_ffn,
     routed_ffn_batch,
 };
 use crate::profile::{Cost, Op, span};
@@ -159,17 +159,19 @@ impl DeviceBlockLayer {
 
 /// On-device native (`NVFP4` / `MXFP8`) routed mixture-of-experts FFN.
 pub(super) struct NativeRoutedFfn {
-    router: DeviceBuffer,
-    bias: Option<DeviceBuffer>,
-    bias_len: usize,
-    gate_up: NativeExpertWeights,
-    down: NativeExpertWeights,
-    top_k: usize,
-    route_scale: f32,
-    norm_eps: f32,
-    router_score: mantle_engine::RouterScore,
-    activation: RoutedActivation,
-    scratch: RoutedScratch,
+    pub(super) router: DeviceBuffer,
+    pub(super) bias: Option<DeviceBuffer>,
+    pub(super) bias_len: usize,
+    pub(super) gate_up: NativeExpertWeights,
+    pub(super) down: NativeExpertWeights,
+    pub(super) shared: Option<super::DeviceSharedFfn>,
+    pub(super) layout: TableGateUpLayout,
+    pub(super) top_k: usize,
+    pub(super) route_scale: f32,
+    pub(super) norm_eps: f32,
+    pub(super) router_score: mantle_engine::RouterScore,
+    pub(super) activation: RoutedActivation,
+    pub(super) scratch: RoutedScratch,
 }
 
 impl NativeRoutedFfn {
@@ -177,17 +179,15 @@ impl NativeRoutedFfn {
         cuda: &Cuda,
         moe: &MoELayer,
         hidden: usize,
+        cache: &mut WeightCache,
     ) -> Result<Self, DeviceError> {
         let MoEExperts::Stacked(stacked) = &moe.experts else {
-            return Err(unsupported(
-                "on-device MoE requires interleaved native experts",
-            ));
+            return Err(unsupported("on-device native MoE requires stacked experts"));
         };
-        if stacked.rows != StackedRows::Interleaved {
-            return Err(unsupported(
-                "on-device MoE requires interleaved gate/up rows",
-            ));
-        }
+        let layout = match stacked.rows {
+            StackedRows::Interleaved => TableGateUpLayout::Interleaved,
+            StackedRows::Halves => TableGateUpLayout::Halves,
+        };
         let (StackedMat::Native(gate_up_mat), StackedMat::Native(down_mat)) =
             (&stacked.gate_up, &stacked.down)
         else {
@@ -219,6 +219,11 @@ impl NativeRoutedFfn {
             ],
             down_mat.raw(),
         )?;
+        let shared = moe
+            .shared
+            .as_ref()
+            .map(|s| super::DeviceSharedFfn::from_shared(cuda, s, hidden, cache))
+            .transpose()?;
         let activation = routed_activation(moe.activation);
         let scratch = RoutedScratch::new(cuda, experts, moe.top_k, intermediate, hidden)?;
         Ok(Self {
@@ -227,6 +232,8 @@ impl NativeRoutedFfn {
             bias_len,
             gate_up,
             down,
+            shared,
+            layout,
             top_k: moe.top_k,
             route_scale: moe.route_scale,
             norm_eps: moe.norm_eps,
@@ -245,6 +252,10 @@ impl NativeRoutedFfn {
             + self.bias.as_ref().map_or(0, DeviceBuffer::byte_len)
             + self.gate_up.byte_len()
             + self.down.byte_len()
+            + self
+                .shared
+                .as_ref()
+                .map_or(0, super::DeviceSharedFfn::aux_byte_len)
             + self.scratch.byte_len()
     }
 
@@ -252,9 +263,16 @@ impl NativeRoutedFfn {
         &mut self,
         cuda: &Cuda,
         blas: &Blas,
+        mode: Int8Decode,
         input: &DeviceBuffer,
         out: &mut DeviceBuffer,
     ) -> Result<(), DeviceError> {
+        let accumulate = if let Some(shared) = &mut self.shared {
+            shared.run(cuda, blas, mode, input, out, None)?;
+            true
+        } else {
+            false
+        };
         routed_ffn(
             cuda,
             blas,
@@ -268,25 +286,32 @@ impl NativeRoutedFfn {
             self.route_scale,
             self.norm_eps,
             self.router_score,
+            self.layout,
             self.activation,
             &mut self.scratch,
             out,
+            accumulate,
         )?;
         Ok(())
     }
 
     pub(super) fn run_batch(
         &mut self,
-        cuda: &Cuda,
-        blas: &Blas,
-        batch: &mut NativeRoutedBatchScratch,
+        gemm: &Gemm,
+        moe_scratch: &mut MoeBatchScratch,
         input: &DeviceBuffer,
         out: &mut DeviceBuffer,
         n: usize,
     ) -> Result<(), DeviceError> {
+        let accumulate = if let Some(shared) = &mut self.shared {
+            shared.run_batch(gemm, &mut moe_scratch.shared, input, out, n)?;
+            true
+        } else {
+            false
+        };
         routed_ffn_batch(
-            cuda,
-            blas,
+            gemm.cuda,
+            gemm.blas,
             input,
             &self.router,
             self.bias.as_ref(),
@@ -297,10 +322,12 @@ impl NativeRoutedFfn {
             self.route_scale,
             self.norm_eps,
             self.router_score,
+            self.layout,
             self.activation,
-            batch,
+            &mut moe_scratch.native,
             out,
             n,
+            accumulate,
         )?;
         Ok(())
     }
@@ -316,17 +343,35 @@ impl NativeRoutedFfn {
 }
 
 /// Whether `moe` can execute natively on the GPU without `host_routed_experts`.
-pub(super) fn supports_native_device_moe(moe: &MoELayer) -> bool {
-    moe.shared.is_none()
-        && matches!(
-            &moe.experts,
-            MoEExperts::Stacked(stacked)
-                if stacked.rows == StackedRows::Interleaved
-                    && matches!(
-                        (&stacked.gate_up, &stacked.down),
-                        (StackedMat::Native(_), StackedMat::Native(_))
-                    )
-        )
+pub(super) fn supports_native_device_moe(moe: &MoELayer, hidden: usize) -> bool {
+    let experts = moe.experts.len();
+    if hidden == 0
+        || experts == 0
+        || moe.top_k == 0
+        || moe.top_k > experts
+        || moe.router.rows() != experts
+        || moe.router.cols() != hidden
+        || super::require_device_embedding(&moe.router).is_err()
+        || (!moe.expert_bias.is_empty() && moe.expert_bias.len() != experts)
+    {
+        return false;
+    }
+    if moe.shared.is_some() && !super::supports_device_shared_ffn(moe, hidden) {
+        return false;
+    }
+    matches!(
+        &moe.experts,
+        MoEExperts::Stacked(stacked)
+            if stacked.intermediate > 0
+                && matches!(
+                    (&stacked.gate_up, &stacked.down),
+                    (StackedMat::Native(gu), StackedMat::Native(dn))
+                        if gu.layout.rows == 2 * stacked.intermediate
+                            && gu.layout.cols == hidden
+                            && dn.layout.rows == hidden
+                            && dn.layout.cols == stacked.intermediate
+                )
+    )
 }
 
 /// Planned device bytes for one [`NativeRoutedFfn`].
@@ -335,15 +380,8 @@ pub(super) fn planned_native_moe_bytes(
     hidden: usize,
 ) -> Result<(usize, usize), DeviceError> {
     let MoEExperts::Stacked(stacked) = &moe.experts else {
-        return Err(unsupported(
-            "on-device MoE requires interleaved native experts",
-        ));
+        return Err(unsupported("on-device native MoE requires stacked experts"));
     };
-    if stacked.rows != StackedRows::Interleaved {
-        return Err(unsupported(
-            "on-device MoE requires interleaved gate/up rows",
-        ));
-    }
     let (StackedMat::Native(gu), StackedMat::Native(dn)) = (&stacked.gate_up, &stacked.down) else {
         return Err(unsupported(
             "on-device MoE requires native NVFP4/MXFP8 experts",
@@ -360,10 +398,13 @@ pub(super) fn planned_native_moe_bytes(
     };
     let weights_bytes = NativeExpertWeights::planned_bytes(&gu.layout)
         + NativeExpertWeights::planned_bytes(&dn.layout);
+    let (shared_bytes, shared_tensors) = moe.shared.as_ref().map_or((0, 0), |s| {
+        super::DeviceSharedFfn::planned_aux_bytes(s, hidden)
+    });
     let scratch_bytes = RoutedScratch::planned_bytes(experts, top_k, intermediate, hidden);
-    let tensors = 2 + usize::from(!moe.expert_bias.is_empty());
+    let tensors = 2 + usize::from(!moe.expert_bias.is_empty()) + shared_tensors;
     Ok((
-        router_bytes + bias_bytes + weights_bytes + scratch_bytes,
+        router_bytes + bias_bytes + weights_bytes + shared_bytes + scratch_bytes,
         tensors,
     ))
 }

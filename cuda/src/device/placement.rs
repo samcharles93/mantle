@@ -79,7 +79,7 @@ pub(super) fn supports_table_device_moe(moe: &MoELayer, hidden: usize) -> bool {
 }
 
 pub(super) fn supports_device_moe(moe: &MoELayer, hidden: usize) -> bool {
-    looped::supports_native_device_moe(moe) || supports_table_device_moe(moe, hidden)
+    looped::supports_native_device_moe(moe, hidden) || supports_table_device_moe(moe, hidden)
 }
 
 pub(super) fn planned_table_moe_aux_bytes(
@@ -144,7 +144,7 @@ pub(super) fn planned_device_moe_aux_bytes(
     moe: &MoELayer,
     hidden: usize,
 ) -> Result<(usize, usize), DeviceError> {
-    if looped::supports_native_device_moe(moe) {
+    if looped::supports_native_device_moe(moe, hidden) {
         looped::planned_native_moe_bytes(moe, hidden)
     } else {
         planned_table_moe_aux_bytes(moe, hidden)
@@ -188,7 +188,7 @@ pub(super) fn planned_device_moe_footprint(
     if !moe.expert_bias.is_empty() {
         footprint = footprint.saturating_add(moe.expert_bias.len() * 4);
     }
-    if looped::supports_native_device_moe(moe) {
+    if looped::supports_native_device_moe(moe, hidden) {
         let MoEExperts::Stacked(stacked) = &moe.experts else {
             return Err(unsupported("expected stacked native experts"));
         };
@@ -204,6 +204,9 @@ pub(super) fn planned_device_moe_footprint(
             .saturating_add(
                 (stacked.experts + moe.top_k * 2 + 3 * stacked.intermediate + hidden) * 4,
             );
+        if let Some(shared) = &moe.shared {
+            footprint = footprint.saturating_add(planned_shared_ffn_footprint(shared, hidden)?);
+        }
         return Ok(footprint);
     }
     let intermediate = match &moe.experts {

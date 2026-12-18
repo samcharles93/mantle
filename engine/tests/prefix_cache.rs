@@ -168,7 +168,7 @@ fn a_mismatched_or_short_prefix_is_refused() {
 
 #[test]
 fn recurrent_and_indexed_models_stay_uncached() {
-    for name in ["lfm2_moe", "qwen3_5", "qwen4_moe"] {
+    for name in ["lfm2_moe", "qwen3_5", "qwen3_5_moe", "qwen4_moe"] {
         let prefix: Vec<i32> = vec![2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
         let mut batcher = ContinuousBatcher::new(load(name)).expect("batcher");
         let mut probe = SequenceState::new(batcher.model());

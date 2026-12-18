@@ -10,6 +10,7 @@
 | `smol_lm3_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Dense attention-only |
 | `qwen3_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Dense attention-only (retiring) |
 | `qwen35_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | `delta_net` + `fused_q_gate` |
+| `qwen35_moe_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | `delta_net` + `fused_q_gate` + MoE (CPU & CUDA CB supported) |
 | `qwen4_moe_spec` | [x] | [x] | [x] | [x] | [ ] | [x] | [x] | `delta_net` + `qsa_indexer` + `ngram_embed` |
 | `qwen4_mtp_spec` | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [x] | Prediction block (not a standalone decoder) |
 | `falcon_h1_spec` | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | `mamba` + attention |

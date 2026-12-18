@@ -1136,6 +1136,7 @@ unsafe extern "C" {
         top_k: i32,
         width: i32,
         cols: i32,
+        layout: i32,
         mode: i32,
         gate_cap: f32,
         up_cap: f32,
@@ -1154,15 +1155,19 @@ unsafe extern "C" {
         top_k: i32,
         width: i32,
         cols: i32,
+        layout: i32,
         mode: i32,
         gate_cap: f32,
         up_cap: f32,
         stream: CudaStream,
     ) -> i32;
-    pub(crate) fn mantleCudaMoeSwigluInterleavedF32(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMoeSwigluF32(
         gate_up: *const f32,
         out: *mut f32,
+        width: i32,
         n: i32,
+        layout: i32,
         mode: i32,
         gate_cap: f32,
         up_cap: f32,

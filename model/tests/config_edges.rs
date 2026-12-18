@@ -278,6 +278,8 @@ fn detection_order_falcon_then_lfm_then_qwen_then_gemma() {
         ("lfm3_vl", "lfm3_vl"),
         ("lfm3_omni", "lfm3_omni"),
         ("qwen3_5", "qwen3_5"),
+        ("qwen3_5_moe", "qwen3_5_moe"),
+        ("qwen3_5_moe_text", "qwen3_5_moe"),
         ("qwen3", "qwen3"),
         ("gemma4", "gemma4"),
         ("gemma3_text", "gemma3_text"),
@@ -603,4 +605,65 @@ fn zaya_defaults_and_unknown_layer_type_rejection() {
     }"#;
     let err = load_hf_config_bytes(bad).expect_err("unknown layer type");
     assert!(err.to_string().contains("mamba"), "unexpected error: {err}");
+}
+
+#[test]
+fn qwen35_moe_applies_text_config_defaults_and_moe_spec() {
+    let raw = br#"{
+        "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+        "model_type": "qwen3_5_moe",
+        "tie_word_embeddings": false,
+        "text_config": {
+            "model_type": "qwen3_5_moe_text",
+            "hidden_size": 2048,
+            "num_hidden_layers": 8,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {
+                "rope_theta": 10000000,
+                "rope_type": "default"
+            }
+        }
+    }"#;
+    let mut cfg = load_hf_config_bytes(raw).expect("qwen3_5_moe config");
+    assert!(cfg.attn_output_gate, "gated Q must default to enabled");
+    assert!((cfg.partial_rotary_factor - 0.25).abs() < 1e-12);
+    assert_eq!(
+        cfg.layer_types,
+        vec![
+            "linear_attention",
+            "linear_attention",
+            "linear_attention",
+            "full_attention",
+            "linear_attention",
+            "linear_attention",
+            "linear_attention",
+            "full_attention",
+        ]
+    );
+    let spec = detect_arch(&mut cfg).expect("detect qwen3_5_moe");
+    assert_eq!(spec.name, "qwen3_5_moe");
+    assert!(spec.has_qk_norm);
+    assert!(spec.use_layer_types);
+    assert_eq!(
+        spec.moe_expert_layout,
+        mantle_model::MoEExpertLayout::StackedHalves
+    );
+    assert_eq!(spec.moe_activation, mantle_model::MoEActivationKind::Silu);
+    assert_eq!(
+        spec.moe_router_score,
+        mantle_model::RouterScoreKind::Softmax
+    );
+    assert_eq!(spec.moe_router_norm_eps, 0.0);
 }

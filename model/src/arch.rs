@@ -17,8 +17,8 @@ use crate::modelspec::{
     ArchSpec, afmoe_spec, falcon_h1_spec, gemma_spec, gemma3_conditional_spec, gemma3_spec,
     gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec, granite_spec, inkling2_spec, lfm2_moe_spec,
     lfm2_spec, lfm3_omni_spec, lfm3_spec, lfm3_vl_spec, llama_spec, minicpm5_moe_spec,
-    mistral_spec, mistral3_spec, nemotron_labs_sigma_spec, qwen3_spec, qwen4_moe_spec, qwen35_spec,
-    smol_lm3_spec, zaya_spec,
+    mistral_spec, mistral3_spec, nemotron_labs_sigma_spec, qwen3_spec, qwen4_moe_spec,
+    qwen35_moe_spec, qwen35_moe_spec_prefixed, qwen35_spec, smol_lm3_spec, zaya_spec,
 };
 
 /// Deserializes `T`, turning JSON `null` into `T::default()`.
@@ -865,6 +865,7 @@ pub fn load_hf_config_bytes(raw: &[u8]) -> Result<HFConfig, ModelError> {
     }
     finish_inkling_config(&mut cfg)?;
     finish_qwen4_config(&mut cfg)?;
+    finish_qwen35_moe_config(&mut cfg)?;
     finish_zaya_config(&mut cfg)?;
     fold_mlp_layer_types(&mut cfg, &root)?;
     Ok(cfg)
@@ -962,6 +963,49 @@ fn finish_qwen4_config(cfg: &mut HFConfig) -> Result<(), ModelError> {
                 *kind = "full_attention".to_string();
             }
         }
+    }
+    Ok(())
+}
+
+/// True when the config names a Qwen3.5-MoE architecture
+/// (`model_type: "qwen3_5_moe"` / `"qwen3_5_moe_text"` or
+/// `Qwen3_5MoeForConditionalGeneration` / `Qwen3_5MoeForCausalLM`).
+pub fn is_qwen35_moe_config(cfg: &HFConfig) -> bool {
+    let matches = |value: &str| {
+        let lower = value.trim().to_ascii_lowercase();
+        lower.contains("qwen3_5_moe")
+            || lower.contains("qwen35_moe")
+            || lower.contains("qwen3_5moe")
+    };
+    matches(&cfg.model_type) || cfg.architectures.iter().any(|arch| matches(arch))
+}
+
+/// Applies the HF `Qwen3_5MoeTextConfig` defaults omitted from `config.json`.
+fn finish_qwen35_moe_config(cfg: &mut HFConfig) -> Result<(), ModelError> {
+    if !is_qwen35_moe_config(cfg) {
+        return Ok(());
+    }
+    // Qwen3.5-MoE attention projections always emit `[query, gate]`; the
+    // config has no `attn_output_gate` switch.
+    cfg.attn_output_gate = true;
+    if cfg.partial_rotary_factor == 0.0 {
+        cfg.partial_rotary_factor = 0.25;
+    }
+    if cfg.layer_types.is_empty() && cfg.num_hidden_layers > 0 {
+        let interval = if cfg.global_attn_every_n_layers > 0 {
+            cfg.global_attn_every_n_layers
+        } else {
+            4
+        };
+        cfg.layer_types = (0..cfg.num_hidden_layers)
+            .map(|layer| {
+                if (layer + 1) % interval == 0 {
+                    "full_attention".to_string()
+                } else {
+                    "linear_attention".to_string()
+                }
+            })
+            .collect();
     }
     Ok(())
 }
@@ -1171,6 +1215,11 @@ fn normalize_config_aliases(root: &mut Value) {
         json_alias(object, "first_k_dense_replace", "num_dense_layers");
         json_alias(object, "use_gated_attention", "attn_output_gate");
         json_alias(object, "mtp_num_hidden_layers", "num_mtp_layers");
+        json_alias(
+            object,
+            "full_attention_interval",
+            "global_attn_every_n_layers",
+        );
         if !inkling {
             continue;
         }
@@ -1692,9 +1741,10 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
     };
 
     // Most MoE models are rejected. AFMoE, Gemma4, Inkling, LFM2-MoE,
-    // MiniCPM5-MoE, Qwen4 and ZAYA are explicit.
+    // MiniCPM5-MoE, Qwen3.5-MoE, Qwen4 and ZAYA are explicit.
     if has_moe(cfg)
         && !is_qwen4_config(cfg)
+        && !is_qwen35_moe_config(cfg)
         && !has_arch("afmoe")
         && !has_arch("gemma4")
         && !has_arch("inkling2_loop")
@@ -1747,6 +1797,16 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
     }
     if is_qwen4_config(cfg) {
         return Ok(qwen4_moe_spec());
+    }
+    if is_qwen35_moe_config(cfg) {
+        // Check text-only causal-LM variant before generic `qwen3_5`.
+        let text_only = model_type == "qwen3_5_moe_text"
+            || (has_arch("forcausallm") && !has_arch("forconditionalgeneration"));
+        return Ok(if text_only {
+            qwen35_moe_spec_prefixed("model.")
+        } else {
+            qwen35_moe_spec()
+        });
     }
     if has_arch("qwen3_5") {
         return Ok(qwen35_spec());

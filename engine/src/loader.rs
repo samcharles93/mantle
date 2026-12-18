@@ -1516,6 +1516,7 @@ fn ensure_supported_arch(spec: &ArchSpec) -> Result<(), LoadError> {
         | "gemma3_text"
         | "gemma4"
         | "qwen3_5"
+        | "qwen3_5_moe"
         | "granite"
         | "granitemoehybrid"
         | "falcon_h1"

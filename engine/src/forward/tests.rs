@@ -777,6 +777,179 @@ fn qwen3_5_matches_the_tiny_oracle() {
     assert!(RESIDUAL_TOL < bias_error, "the fixture cannot see dt_bias");
 }
 
+/// Qwen3.5-MoE against the tiny reference: DeltaNet + gated-Q attention with
+/// 0.25 partial RoPE, plus softmax-routed stacked-halves MoE with a gated
+/// shared expert on every layer, end to end through the production loader
+/// and token loop.
+#[test]
+fn qwen3_5_moe_matches_the_tiny_oracle() {
+    use crate::runtime::{MoEExperts, StackedRows};
+
+    let container = oracle_path("qwen3_5_moe", "tiny-model/tiny.mcf");
+    assert!(
+        container.exists(),
+        "fixture missing: {}",
+        container.display()
+    );
+    let reference = oracle_path("qwen3_5_moe", "tiny.json");
+    let raw = std::fs::read(&reference)
+        .unwrap_or_else(|error| panic!("{}: {error}", reference.display()));
+    let doc: serde_json::Value = serde_json::from_slice(&raw).expect("tiny.json");
+    let cfg = &doc["config"];
+    let hidden = cfg["hidden_size"].as_u64().expect("hidden") as usize;
+    let experts = cfg["num_experts"].as_u64().expect("experts") as usize;
+    let top_k = cfg["num_experts_per_tok"].as_u64().expect("top_k") as usize;
+    let layers = cfg["num_hidden_layers"].as_u64().expect("layers") as usize;
+    let shared_width = cfg["shared_expert_intermediate_size"]
+        .as_u64()
+        .expect("shared width") as usize;
+    let input_ids: Vec<i32> = doc["input_ids"][0]
+        .as_array()
+        .expect("input_ids")
+        .iter()
+        .map(|id| id.as_i64().expect("token") as i32)
+        .collect();
+    let seq = input_ids.len();
+    const TOL: f32 = 1e-5;
+
+    let opened = crate::loader::open_container(&container).expect("open container");
+    let spec = &opened.spec;
+    let model = &opened.model;
+    assert_eq!(spec.name, "qwen3_5_moe", "arch dispatch");
+    assert_eq!(
+        spec.moe_expert_layout,
+        mantle_model::MoEExpertLayout::StackedHalves
+    );
+    assert_eq!(
+        spec.moe_router_score,
+        mantle_model::RouterScoreKind::Softmax
+    );
+    assert_eq!(spec.moe_router_norm_eps, 0.0);
+
+    let opts = crate::loader::LoadOptions::default();
+    let load = || crate::loader::load_model(&container, 0, &opts).expect("load model");
+    let instance = load();
+    assert_eq!(instance.config.rotary_dim, 8, "0.25 partial rotary on 32");
+    assert_eq!(
+        instance
+            .layers
+            .iter()
+            .filter(|layer| layer.delta_net.is_some())
+            .count(),
+        3
+    );
+    for (layer, loaded) in instance.layers.iter().enumerate().take(layers) {
+        let moe = loaded.moe.as_ref().expect("every layer has MoE");
+        assert!(loaded.ffn_up.is_none(), "layer {layer}: no dense FFN");
+        assert_eq!(
+            moe.shared.as_ref().map(|s| s.intermediate),
+            Some(shared_width)
+        );
+        assert!(
+            moe.shared
+                .as_ref()
+                .and_then(|s| s.output_gate.as_ref())
+                .is_some(),
+            "layer {layer}: gated shared expert"
+        );
+    }
+
+    // Isolated MoE block + discrimination across every layer.
+    for layer in 0..layers {
+        let block = crate::loader::load_moe_layer(model, &opened.config, spec, layer, &opts)
+            .expect("moe block");
+        let normed = oracle_values(&doc["ffn"][layer]["input"]);
+        let want_out = oracle_values(&doc["ffn"][layer]["output"]);
+        let (out, logits, indices, weights) =
+            run_moe_seq(&block, &normed, seq, experts, top_k, hidden);
+        let block_diff = mantle_testkit::max_abs_diff_checked(&out, &want_out, "block output");
+
+        let router = &doc["routers"][layer];
+        let logits_diff = mantle_testkit::max_abs_diff_checked(
+            &logits,
+            &oracle_values(&router["logits"]),
+            "router logits",
+        );
+        let want_selection = captured_selection(router, seq, top_k);
+        let got_selection = sorted_selection(&indices, &weights, top_k);
+        let mut weight_diff = 0.0f32;
+        for (want, got) in want_selection.iter().zip(&got_selection) {
+            let want_ids: Vec<u32> = want.iter().map(|pair| pair.0).collect();
+            let got_ids: Vec<u32> = got.iter().map(|pair| pair.0).collect();
+            assert_eq!(want_ids, got_ids, "layer {layer} selected experts");
+            for ((_, want_w), (_, got_w)) in want.iter().zip(got) {
+                weight_diff = weight_diff.max((want_w - got_w).abs());
+            }
+        }
+        println!(
+            "qwen3_5_moe layer {layer}: logits {logits_diff:.3e}, weights {weight_diff:.3e}, block {block_diff:.3e}"
+        );
+        assert!(logits_diff < TOL, "layer {layer} logits {logits_diff:.3e}");
+        assert!(weight_diff < TOL, "layer {layer} weights {weight_diff:.3e}");
+        assert!(block_diff < TOL, "layer {layer} block {block_diff:.3e}");
+
+        let mut no_shared_gate = block.clone();
+        if let Some(shared) = &mut no_shared_gate.shared {
+            shared.output_gate = None;
+        }
+        let (no_gate_out, ..) = run_moe_seq(&no_shared_gate, &normed, seq, experts, top_k, hidden);
+        let shared_gate_err =
+            mantle_testkit::max_abs_diff_checked(&no_gate_out, &want_out, "no shared gate");
+
+        let mut wrong_layout = block.clone();
+        if let MoEExperts::Stacked(stacked) = &mut wrong_layout.experts {
+            stacked.rows = StackedRows::Interleaved;
+        }
+        let (interleaved_out, ..) =
+            run_moe_seq(&wrong_layout, &normed, seq, experts, top_k, hidden);
+        let layout_err =
+            mantle_testkit::max_abs_diff_checked(&interleaved_out, &want_out, "interleaved layout");
+
+        let mut wrong_router = block.clone();
+        wrong_router.router_score = mantle_ops::routing::RouterScore::ExactSigmoid;
+        let (sigmoid_out, ..) = run_moe_seq(&wrong_router, &normed, seq, experts, top_k, hidden);
+        let router_err =
+            mantle_testkit::max_abs_diff_checked(&sigmoid_out, &want_out, "sigmoid router");
+
+        println!(
+            "qwen3_5_moe layer {layer} discrimination: shared_gate {shared_gate_err:.3e}, layout {layout_err:.3e}, router {router_err:.3e}"
+        );
+        assert!(
+            TOL < shared_gate_err,
+            "shared output gate did not discriminate"
+        );
+        assert!(
+            TOL < layout_err,
+            "StackedHalves layout did not discriminate"
+        );
+        assert!(TOL < router_err, "Softmax router did not discriminate");
+    }
+
+    let (residual, mixer, logits) = qwen3_5_tiny_gaps(instance, &doc, &input_ids);
+    println!("qwen3_5_moe tiny: residual {residual:.3e}, mixer {mixer:.3e}, logits {logits:.3e}");
+    assert!(residual < TOL, "residual {residual:.3e}");
+    assert!(mixer < TOL, "mixer {mixer:.3e}");
+    assert!(logits < TOL, "final logits {logits:.3e}");
+
+    let mut wrong_bias = load();
+    let other = wrong_bias.layers[1]
+        .delta_net
+        .as_ref()
+        .expect("layer 1 delta")
+        .dt_bias
+        .values
+        .clone();
+    wrong_bias.layers[0]
+        .delta_net
+        .as_mut()
+        .expect("layer 0 delta")
+        .dt_bias
+        .values = other;
+    let (bias_error, ..) = qwen3_5_tiny_gaps(wrong_bias, &doc, &input_ids);
+    println!("qwen3_5_moe tiny: layer 1 dt_bias discrimination {bias_error:.3e}");
+    assert!(TOL < bias_error, "fixture cannot see dt_bias");
+}
+
 /// MiniCPM5-MoE against the tiny reference: the gated grouped-query
 /// attention, the dense first layer, the DeepSeek-style router with its
 /// selection bias and scale, the shared expert beside the routed experts,

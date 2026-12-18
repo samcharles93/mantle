@@ -21,6 +21,7 @@ fn fixtures() -> Vec<(&'static str, PathBuf)> {
             root.join("minicpm5_moe/tiny-model/tiny.mcf"),
         ),
         ("qwen3_5", root.join("qwen3_5/tiny-model/tiny.mcf")),
+        ("qwen3_5_moe", root.join("qwen3_5_moe/tiny-model/tiny.mcf")),
         ("qwen4_moe", root.join("qwen4_moe/tiny-model/tiny.mcf")),
     ]
 }

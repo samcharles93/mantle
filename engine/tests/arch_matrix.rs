@@ -2,7 +2,7 @@
 //!
 //! Evaluates real engine gates (`prefill::can_batch`,
 //! `ContinuousBatcher::supports`, `Runner` lookup support, and `ArchSpec`
-//! metadata) across all 24 `*_spec` architectures in `mantle_model::modelspec`,
+//! metadata) across all 25 `*_spec` architectures in `mantle_model::modelspec`,
 //! plus runtime oracle fixture checks.
 //!
 //! Fails if `docs/architecture-matrix.md` or `docs/architecture-matrix.json`
@@ -25,7 +25,7 @@ use mantle_model::modelspec::{
     gemma3_spec, gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec, granite_spec, inkling2_spec,
     lfm2_moe_spec, lfm2_spec, lfm3_omni_spec, lfm3_spec, lfm3_vl_spec, llama_spec,
     minicpm5_moe_spec, mistral_spec, mistral3_spec, nemotron_labs_sigma_spec, qwen3_spec,
-    qwen4_moe_spec, qwen4_mtp_spec, qwen35_spec, smol_lm3_spec, zaya_spec,
+    qwen4_moe_spec, qwen4_mtp_spec, qwen35_moe_spec, qwen35_spec, smol_lm3_spec, zaya_spec,
 };
 use mcf::DType;
 
@@ -89,6 +89,12 @@ fn entries() -> Vec<Entry> {
             spec: qwen35_spec,
             profile: Profile::DeltaNet,
             notes: "`delta_net` + `fused_q_gate`",
+        },
+        Entry {
+            spec_fn: "qwen35_moe_spec",
+            spec: qwen35_moe_spec,
+            profile: Profile::DeltaNet,
+            notes: "`delta_net` + `fused_q_gate` + MoE (CPU & CUDA CB supported)",
         },
         Entry {
             spec_fn: "qwen4_moe_spec",
@@ -739,6 +745,17 @@ fn generated_arch_matrix_matches_docs_and_oracle_fixtures() {
     )
     .expect("dense qwen4");
     assert!(ContinuousBatcher::supports(&qwen4));
+
+    let qwen35_moe = DenseModel::new(
+        load_model(
+            manifest.join("../oracle/qwen3_5_moe/tiny-model/tiny.mcf"),
+            64,
+            &LoadOptions::default(),
+        )
+        .expect("load qwen3_5_moe"),
+    )
+    .expect("dense qwen3_5_moe");
+    assert!(ContinuousBatcher::supports(&qwen35_moe));
 
     let zaya = DenseModel::new(
         load_model(

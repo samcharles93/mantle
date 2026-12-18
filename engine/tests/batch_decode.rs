@@ -112,6 +112,11 @@ fn continuous_batching_deltanet_hybrid_matches_single_sequence_runs() {
     assert_staggered_batch_parity("../oracle/qwen3_5/tiny-model/tiny.mcf");
 }
 
+#[test]
+fn continuous_batching_deltanet_moe_matches_single_sequence_runs() {
+    assert_staggered_batch_parity("../oracle/qwen3_5_moe/tiny-model/tiny.mcf");
+}
+
 /// Residual streams, an n-gram block, indexed attention and DeltaNet layers,
 /// each sequence with its own state. The prompts and steps run past the
 /// indexer's budget, so later steps attend a per-sequence selection.

@@ -4863,6 +4863,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn qwen3_5_moe_batches_against_the_token_path() {
+        use std::path::Path;
+
+        use crate::loader::{LoadOptions, load_model};
+
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../oracle/qwen3_5_moe/tiny-model/tiny.mcf");
+        assert_batch_matches_token_path(
+            || {
+                let instance = load_model(&path, 0, &LoadOptions::default()).expect("load fixture");
+                assert!(instance.layers.iter().any(|l| l.delta_net.is_some()));
+                assert!(instance.layers.iter().all(|l| l.moe.is_some()));
+                crate::forward::Model::new(instance).expect("forward runtime")
+            },
+            "qwen3.5-moe tiny",
+        );
+    }
+
     /// A real Qwen3.5 checkpoint batches against its token path, at the shapes
     /// that ship. The tiny fixture above always runs; this one needs the model
     /// directory.

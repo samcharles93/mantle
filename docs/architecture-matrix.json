@@ -5,6 +5,7 @@
   {"spec":"smol_lm3_spec","arch":"smollm3","cpu_prefill":true,"cpu_cb":true,"cpu_lookup":true,"cuda_prefill":true,"cuda_cb":true,"cuda_graphs":true,"mtp":false,"notes":"Dense attention-only"},
   {"spec":"qwen3_spec","arch":"qwen3","cpu_prefill":true,"cpu_cb":true,"cpu_lookup":true,"cuda_prefill":true,"cuda_cb":true,"cuda_graphs":true,"mtp":false,"notes":"Dense attention-only (retiring)"},
   {"spec":"qwen35_spec","arch":"qwen3_5","cpu_prefill":true,"cpu_cb":true,"cpu_lookup":true,"cuda_prefill":true,"cuda_cb":true,"cuda_graphs":true,"mtp":false,"notes":"`delta_net` + `fused_q_gate`"},
+  {"spec":"qwen35_moe_spec","arch":"qwen3_5_moe","cpu_prefill":true,"cpu_cb":true,"cpu_lookup":true,"cuda_prefill":true,"cuda_cb":true,"cuda_graphs":true,"mtp":false,"notes":"`delta_net` + `fused_q_gate` + MoE (CPU & CUDA CB supported)"},
   {"spec":"qwen4_moe_spec","arch":"qwen4_moe","cpu_prefill":true,"cpu_cb":true,"cpu_lookup":true,"cuda_prefill":true,"cuda_cb":false,"cuda_graphs":true,"mtp":true,"notes":"`delta_net` + `qsa_indexer` + `ngram_embed`"},
   {"spec":"qwen4_mtp_spec","arch":"qwen4_mtp","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":false,"cuda_cb":false,"cuda_graphs":false,"mtp":true,"notes":"Prediction block (not a standalone decoder)"},
   {"spec":"falcon_h1_spec","arch":"falcon_h1","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":false,"cuda_cb":false,"cuda_graphs":false,"mtp":false,"notes":"`mamba` + attention"},

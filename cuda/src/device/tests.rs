@@ -3374,3 +3374,166 @@ fn dense_ffn_offload_splits_under_tight_vram_and_matches_full_gpu() {
         "wrong token did not discriminate ({wrong_err:.2e})"
     );
 }
+
+#[test]
+fn native_halves_with_shared_output_gate_runs_on_device() {
+    use mantle_engine::forward::{moe_block, moe_block_seq, moe_scratch_widths};
+    use mantle_engine::model::NativeExpertMat;
+    use mantle_engine::runtime::{
+        MoEActivation, MoEExperts, MoELayer, MoEShared, StackedExperts, StackedMat, StackedRows,
+    };
+    use mantle_ops::routing::RouterScore;
+    use mcf::ExpertFormat;
+
+    let Ok(cuda) = Cuda::new() else {
+        return;
+    };
+    let _guard = mantle_testkit::gpu_lock();
+    let blas = crate::Blas::new(&cuda).expect("blas");
+
+    let (experts, top_k, hidden, width, shared_w, n) =
+        (4usize, 2usize, 64usize, 32usize, 24usize, 6usize);
+    let f32_mat = |rows: usize, cols: usize, scale: f32, salt: usize| -> Weight {
+        let vals: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 13 + salt) % 37) as f32 * 0.05 - 0.9) * scale)
+            .collect();
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        Weight::Dense {
+            name: "w".into(),
+            mat: Mat::from_owned(rows, cols, ModelDType::F32, bytes).expect("mat"),
+        }
+    };
+    let gu_raw = mcf::encode_native_experts(
+        ExpertFormat::NvFp4,
+        &[experts as u64, (2 * width) as u64, hidden as u64],
+        &(0..experts * 2 * width * hidden / 2)
+            .map(|i| ((i.wrapping_mul(31) ^ 0xA5) & 0xFF) as u8)
+            .collect::<Vec<_>>(),
+        &(0..experts * 2 * width * hidden / 16)
+            .map(|i| 0x26 + (i % 6) as u8)
+            .collect::<Vec<_>>(),
+        Some(
+            &(0..experts)
+                .map(|e| 0.9 + 0.05 * e as f32)
+                .collect::<Vec<_>>(),
+        ),
+    )
+    .expect("gu");
+    let dn_raw = mcf::encode_native_experts(
+        ExpertFormat::NvFp4,
+        &[experts as u64, hidden as u64, width as u64],
+        &(0..experts * hidden * width / 2)
+            .map(|i| ((i.wrapping_mul(47) ^ 0x3F) & 0xFF) as u8)
+            .collect::<Vec<_>>(),
+        &(0..experts * hidden * width / 16)
+            .map(|i| 0x30 + (i % 9) as u8)
+            .collect::<Vec<_>>(),
+        Some(
+            &(0..experts)
+                .map(|e| 0.75 + 0.05 * e as f32)
+                .collect::<Vec<_>>(),
+        ),
+    )
+    .expect("dn");
+
+    let moe = MoELayer {
+        router: f32_mat(experts, hidden, 0.25, 3),
+        expert_bias: LoadedVec {
+            name: String::new(),
+            dtype: ModelDType::F32,
+            values: vec![0.0; experts],
+        },
+        shared: Some(MoEShared {
+            up: f32_mat(shared_w, hidden, 0.2, 5),
+            gate: f32_mat(shared_w, hidden, 0.2, 7),
+            down: f32_mat(hidden, shared_w, 0.2, 11),
+            output_gate: Some(f32_mat(1, hidden, 0.3, 17)),
+            intermediate: shared_w,
+        }),
+        experts: MoEExperts::Stacked(Box::new(StackedExperts {
+            gate_up: StackedMat::Native(
+                NativeExpertMat::from_owned(
+                    ModelDType::NVFP4,
+                    [experts, 2 * width, hidden],
+                    gu_raw,
+                )
+                .expect("gu mat"),
+            ),
+            down: StackedMat::Native(
+                NativeExpertMat::from_owned(ModelDType::NVFP4, [experts, hidden, width], dn_raw)
+                    .expect("dn mat"),
+            ),
+            experts,
+            intermediate: width,
+            rows: StackedRows::Halves,
+        })),
+        activation: MoEActivation::Silu,
+        router_score: RouterScore::Softmax,
+        top_k,
+        route_scale: 1.0,
+        norm_eps: 0.0,
+    };
+
+    assert!(super::supports_device_moe(&moe, hidden));
+    let mut cache = super::WeightCache::default();
+    let mut dev =
+        super::looped::NativeRoutedFfn::from_moe(&cuda, &moe, hidden, &mut cache).expect("native");
+    assert!(dev.shared.is_some());
+
+    let xs: Vec<f32> = (0..n * hidden)
+        .map(|i| ((i * 17 + 1) % 29) as f32 * 0.07 - 0.95)
+        .collect();
+    let mut want = vec![0.0f32; n * hidden];
+    moe_block_seq(&moe, hidden, &xs, &mut want).expect("cpu seq");
+
+    // Verify decode (`n = 1`) and batch (`n = 6`).
+    let d_x0 = cuda.alloc_from(&xs[..hidden]).expect("x0");
+    let mut d_y0 = cuda.alloc_f32(hidden).expect("y0");
+    dev.run(&cuda, &blas, super::Int8Decode::Exact, &d_x0, &mut d_y0)
+        .expect("dev decode");
+    let mut got0 = vec![0.0f32; hidden];
+    d_y0.download(&cuda, &mut got0).expect("dl0");
+
+    let (act_w, gu_w) = moe_scratch_widths(&moe);
+    let (mut q16, mut qs) = (Vec::new(), Vec::new());
+    let (mut l_buf, mut i_buf, mut w_buf) = (vec![0.0; experts], vec![0; top_k], vec![0.0; top_k]);
+    let (mut gu_b, mut act_b, mut eo_b) = (vec![0.0; gu_w], vec![0.0; act_w], vec![0.0; hidden]);
+    let (mut up_b, mut g_b) = (vec![0.0; act_w], vec![0.0; act_w]);
+    let mut cpu_tok = vec![0.0f32; hidden];
+    {
+        let mut scratch = mantle_engine::forward::MoeScratch {
+            logits: &mut l_buf,
+            indices: &mut i_buf,
+            weights: &mut w_buf,
+            out: &mut cpu_tok,
+            gate_up: &mut gu_b,
+            act: &mut act_b,
+            expert_out: &mut eo_b,
+            up: &mut up_b,
+            gate: &mut g_b,
+        };
+        moe_block(&moe, hidden, &xs[..hidden], &mut q16, &mut qs, &mut scratch)
+            .expect("cpu decode");
+    }
+    let err0 = mantle_testkit::max_abs_diff_checked(&got0, &cpu_tok, "native decode");
+    assert!(err0 < 1e-4, "native Halves+shared decode diff {err0:.2e}");
+
+    let gemm = super::prefill::Gemm::new(&cuda, &blas, super::MmaTerms::One);
+    let mut batch_scratch = super::MoeBatchScratch::default();
+    let d_xs = cuda.alloc_from(&xs).expect("xs");
+    let mut d_ys = cuda.alloc_f32(n * hidden).expect("ys");
+    dev.run_batch(&gemm, &mut batch_scratch, &d_xs, &mut d_ys, n)
+        .expect("dev batch");
+    let mut got_batch = vec![0.0f32; n * hidden];
+    d_ys.download(&cuda, &mut got_batch).expect("dl batch");
+    let errb = mantle_testkit::max_abs_diff_checked(&got_batch, &want, "native batch");
+    let mut wrong_want = vec![0.0f32; n * hidden];
+    let wrong_xs: Vec<f32> = xs.iter().map(|v| -v).collect();
+    moe_block_seq(&moe, hidden, &wrong_xs, &mut wrong_want).expect("wrong seq");
+    let wrong_err = mantle_testkit::max_abs_diff_checked(&got_batch, &wrong_want, "wrong");
+    assert!(errb < 1e-4, "native Halves+shared batch diff {errb:.2e}");
+    assert!(
+        wrong_err > 1e-2,
+        "native Halves+shared batch failed discrimination ({wrong_err:.2e})"
+    );
+}

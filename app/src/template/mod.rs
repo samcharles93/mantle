@@ -12,7 +12,7 @@
 //! | ChatML | `lfm2`, `lfm2_moe`, `lfm3`, `lfm3_vl`, `lfm3_omni`; or `<|im_start|>`, `<|im_end|>` and `messages` |
 //! | Gemma 3 | `gemma`, `gemma3*`; or `<start_of_turn>` and `<start_of_function_declaration>` |
 //! | Gemma 4 | `gemma4`; or `<|turn>` and `<turn|>` |
-//! | Qwen3 | `qwen3`, `qwen3_5`; or `<tools>` / `<tool_call>` |
+//! | Qwen3 | `qwen3`, `qwen3_5`, `qwen3_5_moe`; or `<tools>` / `<tool_call>` |
 //! | Mistral 3 | `mistral3`; or `[SYSTEM_PROMPT]` and `[INST]` |
 //!
 //! ## Fixtures

@@ -35,6 +35,51 @@ fn detect_minicpm5_base_and_dspark() {
 }
 
 #[test]
+fn detect_qwen35_moe_vlm_and_text_variants() {
+    let mut vlm = cfg("qwen3_5_moe", &["Qwen3_5MoeForConditionalGeneration"]);
+    vlm.num_experts = 256;
+    let spec = detect_arch(&mut vlm).expect("qwen3_5_moe");
+    assert_eq!(spec.name, "qwen3_5_moe");
+    assert_eq!(
+        name(&spec.names.wq, 0),
+        "model.language_model.layers.0.self_attn.q_proj.weight"
+    );
+    assert_eq!(
+        name(&spec.names.moe_experts_gate_up, 0),
+        "model.language_model.layers.0.mlp.experts.gate_up_proj"
+    );
+    assert_eq!(
+        name(&spec.names.moe_shared_output_gate, 0),
+        "model.language_model.layers.0.mlp.shared_expert_gate.weight"
+    );
+    let outs = (spec.names.output_candidates.as_ref().expect("outputs"))();
+    assert_eq!(
+        outs,
+        vec![
+            "lm_head.weight",
+            "model.language_model.lm_head.weight",
+            "model.language_model.embed_tokens.weight",
+        ]
+    );
+
+    let mut text = cfg("qwen3_5_moe_text", &["Qwen3_5MoeForCausalLM"]);
+    text.num_experts = 64;
+    let spec = detect_arch(&mut text).expect("qwen3_5_moe_text");
+    assert_eq!(spec.name, "qwen3_5_moe");
+    assert_eq!(
+        name(&spec.names.wq, 0),
+        "model.layers.0.self_attn.q_proj.weight"
+    );
+    assert_eq!(
+        name(&spec.names.moe_experts_down, 0),
+        "model.layers.0.mlp.experts.down_proj"
+    );
+    let outs = (spec.names.output_candidates.as_ref().expect("outputs"))();
+    assert_eq!(outs[0], "lm_head.weight");
+    assert_eq!(outs[4], "model.embed_tokens.weight");
+}
+
+#[test]
 fn load_merges_text_config_attn_output_gate() {
     let raw = br#"{
         "model_type": "qwen3_5",

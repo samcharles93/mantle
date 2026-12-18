@@ -496,7 +496,8 @@ __global__ void native_routed_matvec_f32_kernel(
   }
 }
 
-// Fused gate_up + interleaved SwiGLU activation directly into `act_out`.
+// Fused gate_up + SwiGLU activation directly into `act_out`
+// (`layout == 0`: halves `[gate, up]`, `layout == 1`: interleaved `(g, u)` pairs).
 template <typename Fmt, int kPairs>
 __global__ void native_routed_gate_up_act_f32_kernel(
     const uint8_t *__restrict__ codes,
@@ -510,6 +511,7 @@ __global__ void native_routed_gate_up_act_f32_kernel(
     int top_k,
     int width,
     int cols,
+    int layout,
     int mode,
     float gate_cap,
     float up_cap) {
@@ -535,14 +537,23 @@ __global__ void native_routed_gate_up_act_f32_kernel(
   const float *x_tok = x + static_cast<size_t>(tok) * static_cast<size_t>(cols);
 
   float sum[2 * kPairs];
-  Fmt::template rows_dot<2 * kPairs>(
-      ecodes, escales, factor, x_tok, 2 * pair0, rows, cols, lane, sum);
+  if (layout == 1) {
+    Fmt::template rows_dot<2 * kPairs>(
+        ecodes, escales, factor, x_tok, 2 * pair0, rows, cols, lane, sum);
+  } else {
+    Fmt::template rows_dot<kPairs>(
+        ecodes, escales, factor, x_tok, pair0, width, cols, lane, sum);
+    Fmt::template rows_dot<kPairs>(
+        ecodes, escales, factor, x_tok, width + pair0, rows, cols, lane, sum + kPairs);
+  }
   size_t out_base =
       static_cast<size_t>(slot) * static_cast<size_t>(width) + static_cast<size_t>(pair0);
 #pragma unroll
   for (int p = 0; p < kPairs; ++p) {
-    float g = ne_warp_reduce_sum(sum[2 * p]);
-    float u = ne_warp_reduce_sum(sum[2 * p + 1]);
+    const int g_idx = (layout == 1) ? (2 * p) : p;
+    const int u_idx = (layout == 1) ? (2 * p + 1) : (kPairs + p);
+    float g = ne_warp_reduce_sum(sum[g_idx]);
+    float u = ne_warp_reduce_sum(sum[u_idx]);
     if (lane == 0 && pair0 + p < width) {
       act_out[out_base + static_cast<size_t>(p)] =
           ne_swiglu_value(g, u, mode, gate_cap, up_cap);
@@ -589,6 +600,7 @@ static int launch_routed_gate_up_act_variant(
     int top_k,
     int width,
     int cols,
+    int layout,
     int mode,
     float gate_cap,
     float up_cap,
@@ -599,8 +611,8 @@ static int launch_routed_gate_up_act_variant(
   int block = NE_WARP * NE_WARPS_PER_BLOCK;
   return static_cast<int>(mantle_launch_pdl(
       stream, grid, block, 0, native_routed_gate_up_act_f32_kernel<Fmt, kPairs>,
-      codes, scales, factors, indices, weights, x, act_out, num_experts, top_k, width, cols, mode,
-      gate_cap, up_cap));
+      codes, scales, factors, indices, weights, x, act_out, num_experts, top_k, width, cols,
+      layout, mode, gate_cap, up_cap));
 }
 
 template <typename Fmt>
@@ -617,6 +629,7 @@ static int launch_native_routed_gate_up_act(
     int top_k,
     int width,
     int cols,
+    int layout,
     int mode,
     float gate_cap,
     float up_cap,
@@ -630,7 +643,7 @@ static int launch_native_routed_gate_up_act(
   if (n_tokens > 1 && cols % Fmt::kStrideAlign != 0) {
     return static_cast<int>(cudaErrorInvalidValue);
   }
-  if (mode != 0 && mode != 1) {
+  if ((layout != 0 && layout != 1) || (mode != 0 && mode != 1)) {
     return static_cast<int>(cudaErrorInvalidValue);
   }
   if (mode == 1 && (!(gate_cap > 0.0f) || !(up_cap > 0.0f))) {
@@ -642,7 +655,7 @@ static int launch_native_routed_gate_up_act(
   }
   return launch_routed_gate_up_act_variant<Fmt, 1>(
       codes, scales, factors, indices, weights, x, act_out, num_experts, n_tokens, top_k, width,
-      cols, mode, gate_cap, up_cap, stream);
+      cols, layout, mode, gate_cap, up_cap, stream);
 }
 
 extern "C" int mantleCudaNvfp4RoutedGateUpActF32(
@@ -658,13 +671,14 @@ extern "C" int mantleCudaNvfp4RoutedGateUpActF32(
     int top_k,
     int width,
     int cols,
+    int layout,
     int mode,
     float gate_cap,
     float up_cap,
     cudaStream_t stream) {
   return launch_native_routed_gate_up_act<Nvfp4Format>(
       codes, scales, factors, indices, weights, x, act_out, num_experts, n_tokens, top_k, width,
-      cols, mode, gate_cap, up_cap, stream);
+      cols, layout, mode, gate_cap, up_cap, stream);
 }
 
 extern "C" int mantleCudaMxfp8RoutedGateUpActF32(
@@ -679,13 +693,14 @@ extern "C" int mantleCudaMxfp8RoutedGateUpActF32(
     int top_k,
     int width,
     int cols,
+    int layout,
     int mode,
     float gate_cap,
     float up_cap,
     cudaStream_t stream) {
   return launch_native_routed_gate_up_act<Mxfp8Format>(
       codes, scales, nullptr, indices, weights, x, act_out, num_experts, n_tokens, top_k, width,
-      cols, mode, gate_cap, up_cap, stream);
+      cols, layout, mode, gate_cap, up_cap, stream);
 }
 
 template <typename Fmt>
@@ -1231,26 +1246,19 @@ extern "C" int mantleCudaMxfp8GroupedMatVecF32(
       num_experts, num_tiles, rows, cols, stream);
 }
 
-// Gated activation over an interleaved gate/up pair, matching the CPU block's
-// layout: gate_up[2i] is the gate row and gate_up[2i+1] the up row.
+// Gated activation over a stacked gate/up buffer, matching the CPU block's
+// layout (`layout == 0`: halves `[gate, up]` per slot, `layout == 1`: interleaved
+// `(g, u)` pairs).
 //
 //   mode 0 (silu)             : sigmoid(g) * g * u
 //   mode 1 (softcapped swiglu) : a(g) * sigmoid(g) * b(u), a(x)=gc*tanh(x/gc),
 //                                b(x)=uc*tanh(x/uc)
-//
-// Mode 1 is exact on purpose: the CPU's `softcapped_swiglu` uses `tanh` and
-// `exp`, not the fast approximations, so the device matches it.
-//
-// Mode 0 deliberately differs: the CPU's `silu` goes through `fast_sigmoid`,
-// which saturates to 0/1 outside +/-10 and uses a polynomial `fast_exp` inside,
-// while this computes the exact sigmoid. Below |g| = 10 the two agree to about
-// 1e-6; past the clamp the unit differs by ~4.5e-5 relative. That is inside
-// ADR-010's bound, but a fixture with large gates is what would show it, so do
-// not read a small-gate parity number as a global guarantee.
-__global__ void moe_swiglu_interleaved_f32_kernel(
+__global__ void moe_swiglu_f32_kernel(
     const float *__restrict__ gate_up,
     float *__restrict__ out,
+    int width,
     int n,
+    int layout,
     int mode,
     float gate_cap,
     float up_cap) {
@@ -1258,13 +1266,28 @@ __global__ void moe_swiglu_interleaved_f32_kernel(
   if (i >= static_cast<size_t>(n)) {
     return;
   }
-  out[i] = ne_swiglu_value(gate_up[2 * i], gate_up[2 * i + 1], mode, gate_cap, up_cap);
+  float g;
+  float u;
+  if (layout == 1) {
+    g = gate_up[2 * i];
+    u = gate_up[2 * i + 1];
+  } else {
+    size_t w = static_cast<size_t>(width);
+    size_t slot = i / w;
+    size_t col = i - slot * w;
+    size_t base = slot * 2 * w;
+    g = gate_up[base + col];
+    u = gate_up[base + w + col];
+  }
+  out[i] = ne_swiglu_value(g, u, mode, gate_cap, up_cap);
 }
 
-extern "C" int mantleCudaMoeSwigluInterleavedF32(
+extern "C" int mantleCudaMoeSwigluF32(
     const float *gate_up,
     float *out,
+    int width,
     int n,
+    int layout,
     int mode,
     float gate_cap,
     float up_cap,
@@ -1272,7 +1295,7 @@ extern "C" int mantleCudaMoeSwigluInterleavedF32(
   if (n <= 0) {
     return 0;
   }
-  if (mode != 0 && mode != 1) {
+  if (width <= 0 || (layout != 0 && layout != 1) || (mode != 0 && mode != 1)) {
     return static_cast<int>(cudaErrorInvalidValue);
   }
   if (mode == 1 && (!(gate_cap > 0.0f) || !(up_cap > 0.0f))) {
@@ -1280,7 +1303,7 @@ extern "C" int mantleCudaMoeSwigluInterleavedF32(
   }
   int block = 256;
   unsigned grid = static_cast<unsigned>((static_cast<size_t>(n) + block - 1) / block);
-  moe_swiglu_interleaved_f32_kernel<<<grid, block, 0, stream>>>(
-      gate_up, out, n, mode, gate_cap, up_cap);
+  moe_swiglu_f32_kernel<<<grid, block, 0, stream>>>(
+      gate_up, out, width, n, layout, mode, gate_cap, up_cap);
   return static_cast<int>(cudaGetLastError());
 }

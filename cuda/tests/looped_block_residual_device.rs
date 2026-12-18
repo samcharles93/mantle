@@ -10,11 +10,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use mantle_cuda::{
     AttentionBiasInputs, AttentionSplits, Blas, Cuda, DeviceModel, DeviceOptions, MoePlacement,
     NativeExpertWeights, NativeRoutedBatchScratch, RoutedActivation, RoutedScratch,
-    attention_batch_mixed_biased, attention_decode_mixed_biased, block_residual_multi,
-    block_residual_multi_into, causal_short_conv_dynamic, causal_short_conv_static,
-    l2_clip_headwise, log_scale_positions, mul_sigmoid, rms0_concat_pair, rms0_headwise,
-    routed_ffn, routed_ffn_batch, store_kv_pairs_f16, store_kv_q8_rows, tanh_gated_blend,
-    tanh_gated_blend_in_place,
+    TableGateUpLayout, attention_batch_mixed_biased, attention_decode_mixed_biased,
+    block_residual_multi, block_residual_multi_into, causal_short_conv_dynamic,
+    causal_short_conv_static, l2_clip_headwise, log_scale_positions, mul_sigmoid, rms0_concat_pair,
+    rms0_headwise, routed_ffn, routed_ffn_batch, store_kv_pairs_f16, store_kv_q8_rows,
+    tanh_gated_blend, tanh_gated_blend_in_place,
 };
 use mantle_engine::RouterScore;
 use mantle_engine::generate::Model as _;
@@ -1158,6 +1158,7 @@ fn batched_native_moe_prefill_matches_per_token_for_nvfp4_and_mxfp8() {
             1.0,
             1e-6,
             RouterScore::ExactSigmoid,
+            TableGateUpLayout::Interleaved,
             RoutedActivation::SoftcappedSwiglu {
                 gate_cap: 12.0,
                 up_cap: 8.0,
@@ -1165,6 +1166,7 @@ fn batched_native_moe_prefill_matches_per_token_for_nvfp4_and_mxfp8() {
             &mut batch_scratch,
             &mut d_batch,
             n,
+            false,
         )
         .expect("routed_ffn_batch");
         let mut got = vec![0.0f32; n * hidden];
@@ -1189,12 +1191,14 @@ fn batched_native_moe_prefill_matches_per_token_for_nvfp4_and_mxfp8() {
                 1.0,
                 1e-6,
                 RouterScore::ExactSigmoid,
+                TableGateUpLayout::Interleaved,
                 RoutedActivation::SoftcappedSwiglu {
                     gate_cap: 12.0,
                     up_cap: 8.0,
                 },
                 &mut single_scratch,
                 &mut d_out,
+                false,
             )
             .expect("routed_ffn");
             d_out

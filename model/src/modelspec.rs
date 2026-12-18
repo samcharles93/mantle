@@ -591,6 +591,39 @@ fn qwen35_spec_prefixed(P: &str) -> ArchSpec {
     }
 }
 
+/// Qwen3.5 MoE (`qwen3_5_moe`): Qwen3.5's DeltaNet and gated attention paired
+/// with a softmax-routed MoE (stacked halves-ordered experts) and a gated
+/// shared expert on every layer under `model.language_model.`.
+pub fn qwen35_moe_spec() -> ArchSpec {
+    qwen35_moe_spec_prefixed("model.language_model.")
+}
+
+/// Qwen3.5 MoE naming under an arbitrary prefix (`"model.language_model."` for
+/// `Qwen3_5MoeForConditionalGeneration`, `"model."` for `Qwen3_5MoeForCausalLM`).
+#[allow(non_snake_case)]
+pub(crate) fn qwen35_moe_spec_prefixed(P: &str) -> ArchSpec {
+    let mut spec = qwen35_spec_prefixed(P);
+    spec.name = "qwen3_5_moe".to_string();
+    if P == "model." {
+        spec.names.output_candidates = standard_outputs();
+    }
+    spec.names.ffn_up = None;
+    spec.names.ffn_gate = None;
+    spec.names.ffn_down = None;
+    spec.names.moe_router = ns(format!("{P}layers.%d.mlp.gate.weight"));
+    spec.names.moe_experts_gate_up = ns(format!("{P}layers.%d.mlp.experts.gate_up_proj"));
+    spec.names.moe_experts_down = ns(format!("{P}layers.%d.mlp.experts.down_proj"));
+    spec.names.moe_shared_up = ns(format!("{P}layers.%d.mlp.shared_expert.up_proj.weight"));
+    spec.names.moe_shared_gate = ns(format!("{P}layers.%d.mlp.shared_expert.gate_proj.weight"));
+    spec.names.moe_shared_down = ns(format!("{P}layers.%d.mlp.shared_expert.down_proj.weight"));
+    spec.names.moe_shared_output_gate = ns(format!("{P}layers.%d.mlp.shared_expert_gate.weight"));
+    spec.moe_expert_layout = MoEExpertLayout::StackedHalves;
+    spec.moe_activation = MoEActivationKind::Silu;
+    spec.moe_router_score = RouterScoreKind::Softmax;
+    spec.moe_router_norm_eps = 0.0;
+    spec
+}
+
 /// Qwen4 hybrid (`qwen4_moe`): Qwen3.5's DeltaNet and gated attention with
 /// parallel residual streams in place of the layer norms, a softmax-routed MoE
 /// with stacked halves-ordered experts and a gated shared expert on every
