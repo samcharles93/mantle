@@ -78,6 +78,10 @@ pub struct CompareArgs {
     #[arg(long = "tokenizer-json")]
     pub tokenizer_json: Option<PathBuf>,
 
+    /// Override the tiktoken.model rank file path
+    #[arg(long = "tiktoken-model")]
+    pub tiktoken_model: Option<PathBuf>,
+
     /// Override the tokenizer_config.json path
     #[arg(long = "tokenizer-config")]
     pub tokenizer_config: Option<PathBuf>,
@@ -135,6 +139,7 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
     let tokenizer_paths = TokenizerPaths {
         tokenizer_json: args.tokenizer_json.clone(),
         tokenizer_config: args.tokenizer_config.clone(),
+        tiktoken_model: args.tiktoken_model.clone(),
     };
     let cache_path = match &args.ref_cache {
         Some(dir) => Some(ref_cache_path(

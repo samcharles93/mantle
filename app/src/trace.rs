@@ -94,6 +94,10 @@ pub struct TraceArgs {
     #[arg(long = "tokenizer-json", value_name = "PATH", help_heading = "Model")]
     tokenizer_json: Option<PathBuf>,
 
+    /// Override the tiktoken.model rank file path
+    #[arg(long = "tiktoken-model", value_name = "PATH", help_heading = "Model")]
+    tiktoken_model: Option<PathBuf>,
+
     /// Override the tokenizer_config.json path
     #[arg(long = "tokenizer-config", value_name = "PATH", help_heading = "Model")]
     tokenizer_config: Option<PathBuf>,
@@ -191,6 +195,7 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
     let tokenizer_paths = TokenizerPaths {
         tokenizer_json: args.tokenizer_json.clone(),
         tokenizer_config: args.tokenizer_config.clone(),
+        tiktoken_model: args.tiktoken_model.clone(),
     };
     let crate::Prepared {
         engine,

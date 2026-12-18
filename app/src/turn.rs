@@ -549,6 +549,7 @@ pub(crate) fn load(
         tokenizer_paths: TokenizerPaths {
             tokenizer_json: cli.tokenizer_json.clone(),
             tokenizer_config: cli.tokenizer_config.clone(),
+            tiktoken_model: cli.tiktoken_model.clone(),
         },
         verify: cli.verify.clone(),
         verify_key: cli.verify_key.clone(),

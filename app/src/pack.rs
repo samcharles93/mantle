@@ -98,6 +98,9 @@ pub struct PackArgs {
     /// Override the tokenizer.json path
     #[arg(long = "tokenizer-json")]
     pub tokenizer_json: Option<PathBuf>,
+    /// Override the tiktoken.model rank file path
+    #[arg(long = "tiktoken-model")]
+    pub tiktoken_model: Option<PathBuf>,
     /// Override the tokenizer_config.json path
     #[arg(long = "tokenizer-config-json")]
     pub tokenizer_config_json: Option<PathBuf>,
@@ -217,6 +220,7 @@ pub struct Resources {
     pub config_json: Option<PathBuf>,
     pub generation_config_json: Option<PathBuf>,
     pub tokenizer_json: Option<PathBuf>,
+    pub tiktoken_model: Option<PathBuf>,
     pub tokenizer_config_json: Option<PathBuf>,
     pub processor_config_json: Option<PathBuf>,
     pub vocab_json: Option<PathBuf>,
@@ -272,6 +276,7 @@ impl PackOptions {
                 config_json: args.config_json.clone(),
                 generation_config_json: args.generation_config_json.clone(),
                 tokenizer_json: args.tokenizer_json.clone(),
+                tiktoken_model: args.tiktoken_model.clone(),
                 tokenizer_config_json: args.tokenizer_config_json.clone(),
                 processor_config_json: args.processor_config_json.clone(),
                 vocab_json: args.vocab_json.clone(),
@@ -355,6 +360,7 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
             &mut w,
             canonical_input.as_deref(),
             &tokenizer_dir,
+            input,
             res,
             &mut found,
             &mut chat_template_sha256,
@@ -830,6 +836,7 @@ fn write_tokenizer_resources(
     w: &mut Writer<fs::File>,
     canonical_root: Option<&Path>,
     dir: &Path,
+    root_dir: &Path,
     res: &Resources,
     found: &mut FoundResources,
     chat_template_sha256: &mut Option<String>,
@@ -837,10 +844,18 @@ fn write_tokenizer_resources(
     let resolve_tok = |explicit: &Option<PathBuf>, name: &str| {
         resolve_in(canonical_root, dir, explicit.as_deref(), name)
     };
+    let resolve_root = |explicit: &Option<PathBuf>, name: &str| {
+        resolve_in(canonical_root, root_dir, explicit.as_deref(), name)
+    };
     found.tokenizer_json = write_optional_file(
         w,
         SectionType::TOKENIZER_JSON,
         &resolve_tok(&res.tokenizer_json, "tokenizer.json")?,
+    )?;
+    found.tiktoken_model = write_optional_file(
+        w,
+        SectionType::TIKTOKEN_MODEL,
+        &resolve_root(&res.tiktoken_model, "tiktoken.model")?,
     )?;
     found.vocab_json = write_optional_file(
         w,
@@ -904,6 +919,7 @@ pub(crate) fn write_tokenizer_sections_from_dir(
         w,
         canonical.as_deref(),
         &resolved_dir,
+        dir,
         &Resources::default(),
         &mut found,
         &mut chat_template_sha256,
@@ -956,6 +972,7 @@ fn tokenizer_dir(input: &Path, res: &Resources) -> PathBuf {
 #[derive(Default, Debug)]
 struct FoundResources {
     tokenizer_json: bool,
+    tiktoken_model: bool,
     vocab_json: bool,
     merges_txt: bool,
     chat_template: bool,
@@ -963,7 +980,8 @@ struct FoundResources {
     tiktoken: bool,
 }
 
-/// Whether the input carries tiktoken rank files, which Mantle cannot load.
+/// Whether the input carries tiktoken rank files not picked up by the
+/// resource pass (e.g. a `.tiktoken` extension the embedder does not glob).
 fn has_tiktoken_ranks(input: &Path) -> Result<bool, PackError> {
     for entry in fs::read_dir(input)? {
         let name = entry?.file_name();
@@ -985,16 +1003,17 @@ fn resource_warnings(include_resources: bool, found: &FoundResources) -> Vec<Str
         ];
     }
     let mut warnings = Vec::new();
-    let has_tokenizer = found.tokenizer_json || (found.vocab_json && found.merges_txt);
+    let has_tokenizer =
+        found.tokenizer_json || found.tiktoken_model || (found.vocab_json && found.merges_txt);
     if !has_tokenizer {
         let mut message = String::from(
-            "no tokenizer embedded (tokenizer.json, or vocab.json with merges.txt); \
-             mantle run will need --tokenizer-json",
+            "no tokenizer embedded (tokenizer.json, tiktoken.model, or vocab.json with \
+             merges.txt); mantle run will need --tokenizer-json or --tiktoken-model",
         );
-        if found.tiktoken {
+        if found.tiktoken && !found.tiktoken_model {
             message.push_str(
-                ". The input has tiktoken ranks, which Mantle cannot load; look for a \
-                 tokenizer.json elsewhere in the repo",
+                ". The input has tiktoken ranks under a name the packer did not embed; \
+                 pass --tiktoken-model <path>",
             );
         }
         warnings.push(message);
@@ -2204,6 +2223,55 @@ mod tests {
             let entry = idx.entry(id).expect("entry");
             assert_eq!(entry.data_off % 128, 0, "{name} aligned to 128");
         }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Qwen-style layouts ship `tiktoken.model` at the model root while
+    /// `tokenizer.json` lives in `tokenizer-compat/`. The packer must resolve
+    /// `tiktoken.model` from the root, not from the tokenizer fallback dir.
+    #[test]
+    fn tiktoken_model_at_root_is_embedded_with_compat_tokenizer_dir() {
+        let dir =
+            std::env::temp_dir().join(format!("mantle-pack-tiktoken-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tokenizer-compat")).unwrap();
+        write_st(
+            &dir.join("model.safetensors"),
+            &[("w", "BF16", vec![2], vec![0, 63, 0, 64])],
+        );
+        fs::write(dir.join("config.json"), br#"{"model_type":"qwen3"}"#).unwrap();
+        fs::write(dir.join("tiktoken.model"), b"IQ== 0\nIg== 1\n").unwrap();
+        fs::write(dir.join("tokenizer-compat/tokenizer.json"), "{}").unwrap();
+
+        let output = dir.join("out.mcf");
+        let options = PackOptions {
+            input_dir: dir.clone(),
+            model_path: dir.join("model.safetensors"),
+            output: output.clone(),
+            dedup: false,
+            align: 64,
+            cast: Cast::Keep,
+            include_resources: true,
+            dequant_experts: false,
+            extra_weights: Vec::new(),
+            progress_every: 50,
+            resources: Resources::default(),
+            audio_tokenizer_dir: None,
+            include_integrity: true,
+            source_repo: None,
+            source_rev: None,
+            model_name: None,
+        };
+        pack(&options).expect("pack");
+        let mapped = mcf::File::map(&output).expect("map");
+        assert!(
+            mapped.section(SectionType::TIKTOKEN_MODEL).is_some(),
+            "TIKTOKEN_MODEL section must be embedded when tiktoken.model is at the model root"
+        );
+        assert!(
+            mapped.section(SectionType::TOKENIZER_JSON).is_some(),
+            "TOKENIZER_JSON section must be embedded from tokenizer-compat/"
+        );
         fs::remove_dir_all(&dir).ok();
     }
 }
