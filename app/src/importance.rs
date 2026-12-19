@@ -86,56 +86,28 @@ pub(crate) fn write_map(
     path: &Path,
     tensors: &BTreeMap<String, ImportanceTensor>,
 ) -> Result<(), Error> {
-    write_tensors(
+    write_tensors_with(
         path,
         tensors
             .iter()
-            .map(|(name, tensor)| (name.as_str(), tensor.shape(), tensor.values.as_slice())),
+            .map(|(name, t)| (name.as_str(), t.shape(), t.values.as_slice())),
+        Map::new(),
     )
 }
 
-/// Writes `(name, shape, values)` entries as F32 safetensors, in the order
-/// given.
-fn write_tensors<'a>(
-    path: &Path,
-    entries: impl Iterator<Item = (&'a str, Vec<usize>, &'a [f32])>,
-) -> Result<(), Error> {
-    write_tensors_with(path, entries, Map::new())
-}
-
-/// [`write_tensors`] with a `__metadata__` string map, left out when empty.
-fn write_tensors_with<'a>(
+pub(crate) fn write_tensors_with<'a>(
     path: &Path,
     entries: impl Iterator<Item = (&'a str, Vec<usize>, &'a [f32])>,
     metadata: Map<String, Value>,
 ) -> Result<(), Error> {
-    let mut header = Map::new();
-    if !metadata.is_empty() {
-        header.insert("__metadata__".to_string(), Value::Object(metadata));
-    }
-    let mut data: Vec<u8> = Vec::new();
-    for (name, shape, values) in entries {
-        let start = data.len();
-        for v in values {
-            data.extend_from_slice(&v.to_le_bytes());
-        }
-        header.insert(
-            name.to_string(),
-            json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}),
-        );
-    }
-    let mut header = serde_json::to_vec(&Value::Object(header))?;
-    // Safetensors pads the header with spaces so the data starts 8-aligned.
-    header.resize(header.len().next_multiple_of(8), b' ');
-    let mut out = Vec::with_capacity(8 + header.len() + data.len());
-    out.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    out.extend_from_slice(&header);
-    out.extend_from_slice(&data);
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, out)?;
-    Ok(())
+    let entries: Vec<_> = entries
+        .map(|(name, shape, values)| CalibEntry {
+            name,
+            shape,
+            data: CalibData::Slice(values),
+        })
+        .collect();
+    write_calibration_entries(path, &entries, metadata)
 }
 
 /// Scales a vector to mean one and floors it at [`FLOOR`], the form the
@@ -151,6 +123,23 @@ pub(crate) fn normalised(values: &[f32]) -> Option<Vec<f32>> {
             .map(|&v| ((f64::from(v) / mean) as f32).max(FLOOR))
             .collect(),
     )
+}
+
+pub(crate) fn read_f32(
+    file: &SafetensorsFile,
+    info: &mcf::SafetensorsTensorInfo,
+) -> Result<Vec<f32>, Error> {
+    if !info.size().is_multiple_of(4) {
+        return Err("invalid F32 tensor byte count".into());
+    }
+    let mut bytes = vec![0u8; usize::try_from(info.size())?];
+    file.read_at(info.start, &mut bytes)?;
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect())
 }
 
 /// Reads an importance file. Every vector (or slice of a 2-D `[slices,
@@ -186,14 +175,7 @@ pub(crate) fn read(path: &Path) -> Result<HashMap<String, ImportanceTensor>, Err
             )
             .into());
         }
-        let mut bytes = vec![0u8; usize::try_from(info.size())?];
-        file.read_at(info.start, &mut bytes)?;
-        let values: Vec<f32> = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect();
+        let values = read_f32(&file, info)?;
         let expected = slices
             .checked_mul(cols)
             .ok_or_else(|| format!("importance {}: {name} shape is too large", path.display()))?;
@@ -276,24 +258,30 @@ fn write_calibration_entries(
         let bytes = elements
             .checked_mul(4)
             .ok_or("calibration tensor too large")?;
+        let end = offset
+            .checked_add(bytes)
+            .ok_or("calibration offset overflow")?;
+        if let CalibData::Slice(values) = &entry.data
+            && values.len() != elements
+        {
+            return Err(format!("{}: tensor length doesn't match shape", entry.name).into());
+        }
         header.insert(
             entry.name.to_string(),
             json!({
                 "dtype": "F32",
                 "shape": entry.shape,
-                "data_offsets": [offset, offset + bytes],
+                "data_offsets": [offset, end],
             }),
         );
-        offset = offset
-            .checked_add(bytes)
-            .ok_or("calibration tensor too large")?;
+        offset = end;
     }
     let mut header = serde_json::to_vec(&Value::Object(header))?;
     header.resize(header.len().next_multiple_of(8), b' ');
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    let file = std::fs::File::create(path)?;
+    let (stage, file) = crate::staged::StagedOutput::create(path)?;
     let mut out = std::io::BufWriter::new(file);
     out.write_all(&(header.len() as u64).to_le_bytes())?;
     out.write_all(&header)?;
@@ -320,6 +308,8 @@ fn write_calibration_entries(
         }
     }
     out.flush()?;
+    drop(out);
+    stage.commit()?;
     Ok(())
 }
 

@@ -47,6 +47,9 @@ use crate::quantize::{
 use crate::text::encode;
 use crate::{BackendRequest, Engine, prepare_model};
 
+mod capture;
+use capture::Samples;
+
 /// Arguments for `mantle probe`.
 #[derive(Args, Debug)]
 pub struct ProbeArgs {
@@ -175,6 +178,29 @@ pub struct ProbeArgs {
     #[arg(long = "backend", default_value = "cpu", value_parser = ["cpu", "cuda"], help_heading = "Scoring")]
     pub backend: String,
 
+    /// Save sampled inputs and routing weights before CPU scoring
+    #[arg(long, value_name = "PATH", help_heading = "Calibration")]
+    pub capture_out: Option<PathBuf>,
+
+    /// Score saved inputs without loading the inference engine or tokenizer
+    #[arg(
+        long, value_name = "PATH", help_heading = "Calibration",
+        conflicts_with_all = [
+            "capture_out", "capture_only", "text_file", "corpus", "tokens", "chunk", "rows",
+            "expert_rows", "backend", "capture_precision", "importance_out", "calibration_out",
+            "expert_calibration", "expert_hessian_max_bytes", "tokenizer_json", "tokenizer_config",
+            "tiktoken_model"
+        ]
+    )]
+    pub capture_in: Option<PathBuf>,
+
+    /// Stop after saving inputs and requested statistics, without writing a probe table
+    #[arg(
+        long, requires = "capture_out", conflicts_with_all = ["out", "importance", "calibration"],
+        help_heading = "Calibration"
+    )]
+    pub capture_only: bool,
+
     /// Write per-input-column importance for quantisation
     #[arg(
         long = "importance-out",
@@ -235,49 +261,41 @@ struct Row {
 }
 
 pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let mut model_pos = args.model_pos.take();
-    let mut text_pos = args.text_file_pos.take();
-    let mut out_pos = args.out_pos.take();
-    if args.model.is_none()
-        && args.text_file.is_empty()
-        && args.out.is_none()
-        && out_pos.is_none()
-        && text_pos.as_ref().is_some_and(|path| {
-            path.extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-        })
-    {
-        out_pos = text_pos.take();
+    if (args.capture_in.is_some() || args.capture_out.is_some()) && args.score != "output" {
+        return Err("probe: saved captures require --score output".into());
     }
-    if args.model.is_some()
-        && args.text_file.is_empty()
-        && text_pos.is_none()
-        && let Some(path) = model_pos.take()
-    {
-        text_pos = Some(path);
+    let positional_pair = args.model.is_none() && args.out_pos.is_none();
+    let mut free = crate::Positionals::new(
+        "probe",
+        [
+            args.model_pos.take(),
+            args.text_file_pos.take(),
+            args.out_pos.take(),
+        ]
+        .into_iter()
+        .flatten(),
+    );
+    let model_path = free.require(args.model.take(), "MODEL", "--model")?;
+    let mut text_file_pos = None;
+    if args.capture_in.is_none() && args.text_file.is_empty() {
+        text_file_pos = free.fill(None);
+        if !args.capture_only
+            && positional_pair
+            && args.out.is_none()
+            && text_file_pos.as_ref().is_some_and(|p| {
+                p.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            })
+        {
+            args.out = text_file_pos.take();
+        }
     }
-    let has_text_slot = text_pos.is_some() || !args.text_file.is_empty();
-    let (model_path, text_file_pos, out) = if has_text_slot {
-        let mut free = crate::Positionals::new(
-            "probe",
-            [model_pos, text_pos, out_pos].into_iter().flatten(),
-        );
-        let model = free.require(args.model.take(), "MODEL", "--model")?;
-        let text = if args.text_file.is_empty() {
-            free.fill(None)
-        } else {
-            None
-        };
-        let out = free.require(args.out.take(), "OUT", "--out")?;
-        free.finish()?;
-        (model, text, out)
+    let out = if args.capture_only {
+        None
     } else {
-        let mut free = crate::Positionals::new("probe", [model_pos, out_pos].into_iter().flatten());
-        let model = free.require(args.model.take(), "MODEL", "--model")?;
-        let out = free.require(args.out.take(), "OUT", "--out")?;
-        free.finish()?;
-        (model, None, out)
+        Some(free.require(args.out.take(), "OUT", "--out")?)
     };
+    free.finish()?;
     let mut text_files = std::mem::take(&mut args.text_file);
     if text_files.is_empty()
         && let Some(path) = text_file_pos
@@ -301,6 +319,47 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         return Err("probe: --capture-precision q8 requires --backend cuda --score output".into());
     }
     let set = ContainerSet::open(&model_path)?;
+    let mut used = HashSet::new();
+    let mut check_path = |path: &std::path::Path| -> std::io::Result<bool> {
+        let path = std::path::absolute(path)?;
+        let path = path.canonicalize().unwrap_or_else(|_| {
+            match (
+                path.parent().and_then(|p| p.canonicalize().ok()),
+                path.file_name(),
+            ) {
+                (Some(parent), Some(name)) => parent.join(name),
+                _ => path,
+            }
+        });
+        Ok(used.insert(path))
+    };
+    for path in [&model_path]
+        .into_iter()
+        .chain(&text_files)
+        .chain(&args.tokenizer_json)
+        .chain(&args.tokenizer_config)
+        .chain(&args.tiktoken_model)
+        .chain(&args.capture_in)
+        .chain(&args.importance)
+        .chain(&args.calibration)
+    {
+        check_path(path)?;
+    }
+    if let Some(manifest) = set.manifest() {
+        for shard in &manifest.shards {
+            check_path(&model_path.with_file_name(&shard.name))?;
+        }
+    }
+    for path in out
+        .iter()
+        .chain(&args.capture_out)
+        .chain(&args.importance_out)
+        .chain(&args.calibration_out)
+    {
+        if !check_path(path)? {
+            return Err(format!("probe: output overlaps another file: {}", path.display()).into());
+        }
+    }
     let file = set.primary();
     let index_bytes = file
         .read_metadata_section(SectionType::TENSOR_INDEX)?
@@ -342,9 +401,192 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
             corpus_preset,
             &methods,
             &args,
-            &out,
+            out.as_deref().ok_or("probe: missing output")?,
         );
     }
+    let captured;
+    let (samples, ran) = if let Some(path) = &args.capture_in {
+        let (samples, ran, rows) =
+            Samples::read(path, capture::model_id(&set, &model_path)?, &targets)
+                .map_err(|err| -> Box<dyn std::error::Error> { err })?;
+        args.rows = rows;
+        (samples, ran)
+    } else {
+        let ran;
+        (captured, ran) = collect(
+            &args,
+            &model_path,
+            file,
+            &text_files,
+            corpus_preset,
+            &targets,
+        )?;
+        let samples = Samples::collect(&captured, &targets);
+        if samples.inputs.is_empty() {
+            return Err("probe: no matching activations".into());
+        }
+        if let Some(path) = &args.capture_out {
+            samples
+                .write(path, capture::model_id(&set, &model_path)?, ran, args.rows)
+                .map_err(|err| -> Box<dyn std::error::Error> { err })?;
+            println!("{}", path.display());
+        }
+        write_statistics(&args, &captured, &samples)?;
+        (samples, ran)
+    };
+    let Some(out) = out else {
+        return Ok(());
+    };
+    let stacks = targets
+        .iter()
+        .filter(|(name, info)| info.shape.len() == 3 && samples.inputs.contains_key(name))
+        .count();
+    eprintln!(
+        "probe: scoring {} matrices and {stacks} expert stacks on CPU",
+        samples.inputs.len() - stacks
+    );
+    let start = std::time::Instant::now();
+    let mut stack_index = 0;
+    let statistics = Statistics {
+        importance: match args.importance.as_deref() {
+            Some(path) => Some(
+                crate::importance::read(path)
+                    .map_err(|err| -> Box<dyn std::error::Error> { err })?,
+            ),
+            None => None,
+        },
+        calibration: match args.calibration.as_deref() {
+            Some(path) => Some(
+                Calibration::open(path, args.damp, args.act_order)
+                    .map_err(|err| -> Box<dyn std::error::Error> { err })?,
+            ),
+            None => None,
+        },
+    };
+
+    let calibration = statistics
+        .calibration
+        .as_ref()
+        .filter(|_| methods.iter().any(|m| matches!(m.family, 'n' | 't' | 'c')));
+    let store = Store {
+        set: &set,
+        data_sections: &data_sections,
+    };
+    let mut results: Vec<Option<Result<Scored, ProbeError>>> =
+        (0..targets.len()).map(|_| None).collect();
+    let mut rank2_targets: Vec<(String, TensorInfo)> = Vec::new();
+    let mut rank2_indices: Vec<usize> = Vec::new();
+    for (index, (name, info)) in targets.iter().enumerate() {
+        if info.shape.len() == 3 {
+            if samples.inputs.contains_key(name) {
+                stack_index += 1;
+                eprintln!(
+                    "probe: scoring {name} ({stack_index}/{stacks} stacks, {:.1}s elapsed)",
+                    start.elapsed().as_secs_f32()
+                );
+            }
+            results[index] = Some(score_stacked(
+                name,
+                info,
+                &samples,
+                &methods,
+                &statistics,
+                &store,
+            ));
+        } else {
+            rank2_targets.push((name.clone(), info.clone()));
+            rank2_indices.push(index);
+        }
+    }
+    eprintln!(
+        "probe: scoring dense matrices ({:.1}s elapsed)",
+        start.elapsed().as_secs_f32()
+    );
+    let rank2_scored =
+        crate::importance::map_by_source(&rank2_targets, calibration, |_, name, info| {
+            score(name, info, &samples, &methods, &statistics, &store)
+        });
+    for (slot, result) in rank2_indices.into_iter().zip(rank2_scored) {
+        results[slot] = Some(result);
+    }
+    let scored: Vec<Result<Scored, ProbeError>> = results
+        .into_iter()
+        .map(|result| result.expect("every target scored"))
+        .collect();
+    drop(statistics);
+
+    let mut rows_out: Vec<Row> = Vec::new();
+    let mut probed = 0usize;
+    let mut skipped: Vec<String> = Vec::new();
+    let mut off_route: Vec<String> = Vec::new();
+    let mut unseen = 0usize;
+    for result in scored {
+        let scored = result.map_err(|err| -> Box<dyn std::error::Error> { err })?;
+        match scored {
+            Scored::Unseen => unseen += 1,
+            Scored::Skipped(note) => skipped.push(note),
+            Scored::Probed {
+                row,
+                off_route: tier,
+            } => {
+                if tier {
+                    off_route.push(row.name.clone());
+                }
+                rows_out.push(row);
+                probed += 1;
+            }
+        }
+    }
+
+    if rows_out.is_empty() {
+        return Err("probe: no captured activations match a float weight tensor".into());
+    }
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let (stage, mut output) = crate::staged::StagedOutput::create(&out)?;
+    std::io::Write::write_all(
+        &mut output,
+        table_json(
+            &model_path,
+            &args,
+            &method_names,
+            &rows_out,
+            &skipped,
+            &off_route,
+            ran,
+        )
+        .as_bytes(),
+    )?;
+    drop(output);
+    stage.commit()?;
+    eprintln!(
+        "probe: scoring finished in {:.1}s",
+        start.elapsed().as_secs_f32()
+    );
+
+    eprintln!(
+        "probe: {probed}/{} tensors, at most {} rows each, {ran} tokens, {} on off-route rows, {} skipped, {unseen} never reached",
+        targets.len(),
+        args.rows,
+        off_route.len(),
+        skipped.len()
+    );
+    for note in &skipped {
+        eprintln!("probe: skipped {note}");
+    }
+    println!("{}", out.display());
+    Ok(())
+}
+
+fn collect(
+    args: &ProbeArgs,
+    model_path: &std::path::Path,
+    file: &File,
+    text_files: &[PathBuf],
+    corpus_preset: Option<CorpusPreset>,
+    targets: &[(String, TensorInfo)],
+) -> Result<(taps::Captured, usize), Box<dyn std::error::Error>> {
     let cuda = args.backend == "cuda";
     #[cfg(not(feature = "cuda"))]
     if cuda {
@@ -374,7 +616,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     };
     let prepared = prepare_model(
         BackendRequest {
-            model: &model_path,
+            model: model_path,
             tokenizer_paths: &paths,
             backend: "cpu",
             max_context: Some(context.saturating_add(8)),
@@ -392,7 +634,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         file,
         &prepared.tokenizer,
         &paths,
-        &text_files,
+        text_files,
         corpus_preset,
         args.tokens,
     )
@@ -414,7 +656,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         .map(|slot| slot.weight.name().to_string())
         .collect();
     let mut reachable_stacked: HashSet<String> = HashSet::new();
-    for (name, info) in &targets {
+    for (name, info) in targets {
         if info.shape.len() == 3 && !instance.stacked_slots_named(name).is_empty() {
             reachable_stacked.insert(name.clone());
         }
@@ -424,7 +666,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut hessian_used: u64 = 0;
     let mut capture_used: u64 = 0;
     let mut pending_down: Vec<(String, usize, usize, usize)> = Vec::new();
-    for (name, info) in &targets {
+    for (name, info) in targets {
         if let [experts, _rows, cols] = info.shape.as_slice() {
             if !reachable_stacked.contains(name) {
                 continue;
@@ -576,117 +818,17 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
             "probe: no activations were captured; the model path is not instrumented".into(),
         );
     }
+    Ok((captured, ran))
+}
 
-    eprintln!(
-        "probe: scoring {} matrices and {} expert stacks on CPU",
-        captured.len(),
-        captured.stacked_names().len()
-    );
-    let statistics = Statistics {
-        importance: match args.importance.as_deref() {
-            Some(path) => Some(
-                crate::importance::read(path)
-                    .map_err(|err| -> Box<dyn std::error::Error> { err })?,
-            ),
-            None => None,
-        },
-        calibration: match args.calibration.as_deref() {
-            Some(path) => Some(
-                Calibration::open(path, args.damp, args.act_order)
-                    .map_err(|err| -> Box<dyn std::error::Error> { err })?,
-            ),
-            None => None,
-        },
-    };
-
-    let calibration = statistics
-        .calibration
-        .as_ref()
-        .filter(|_| methods.iter().any(|m| matches!(m.family, 'n' | 't' | 'c')));
-    let store = Store {
-        set: &set,
-        data_sections: &data_sections,
-    };
-    let mut results: Vec<Option<Result<Scored, ProbeError>>> =
-        (0..targets.len()).map(|_| None).collect();
-    let mut rank2_targets: Vec<(String, TensorInfo)> = Vec::new();
-    let mut rank2_indices: Vec<usize> = Vec::new();
-    for (index, (name, info)) in targets.iter().enumerate() {
-        if info.shape.len() == 3 {
-            eprintln!("probe: scoring {name}");
-            results[index] = Some(score_stacked(
-                name,
-                info,
-                &captured,
-                &methods,
-                &statistics,
-                &store,
-            ));
-        } else {
-            rank2_targets.push((name.clone(), info.clone()));
-            rank2_indices.push(index);
-        }
-    }
-    let rank2_scored =
-        crate::importance::map_by_source(&rank2_targets, calibration, |_, name, info| {
-            score(name, info, &captured, &methods, &statistics, &store)
-        });
-    for (slot, result) in rank2_indices.into_iter().zip(rank2_scored) {
-        results[slot] = Some(result);
-    }
-    let scored: Vec<Result<Scored, ProbeError>> = results
-        .into_iter()
-        .map(|result| result.expect("every target scored"))
-        .collect();
-    drop(statistics);
-
-    let mut rows_out: Vec<Row> = Vec::new();
-    let mut importance_out: BTreeMap<String, ImportanceTensor> = BTreeMap::new();
-    let mut probed = 0usize;
-    let mut skipped: Vec<String> = Vec::new();
-    let mut off_route: Vec<String> = Vec::new();
-    let mut unseen = 0usize;
-    for result in scored {
-        let scored = result.map_err(|err| -> Box<dyn std::error::Error> { err })?;
-        match scored {
-            Scored::Unseen => unseen += 1,
-            Scored::Skipped(note) => skipped.push(note),
-            Scored::Probed {
-                row,
-                off_route: tier,
-                importance,
-            } => {
-                importance_out.insert(row.name.clone(), importance);
-                if tier {
-                    off_route.push(row.name.clone());
-                }
-                rows_out.push(row);
-                probed += 1;
-            }
-        }
-    }
-
-    if rows_out.is_empty() {
-        return Err("probe: no captured activations match a float weight tensor".into());
-    }
-    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(
-        &out,
-        table_json(
-            &model_path,
-            &args,
-            &method_names,
-            &rows_out,
-            &skipped,
-            &off_route,
-            ran,
-        ),
-    )?;
-
+fn write_statistics(
+    args: &ProbeArgs,
+    captured: &taps::Captured,
+    samples: &Samples<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let importance_out = &samples.importance;
     if let Some(path) = &args.importance_out {
-        crate::importance::write_map(path, &importance_out)
+        crate::importance::write_map(path, importance_out)
             .map_err(|err| -> Box<dyn std::error::Error> { err })?;
         println!("{}", path.display());
     }
@@ -718,17 +860,6 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", path.display());
     }
 
-    eprintln!(
-        "probe: {probed}/{} tensors, at most {} rows each, {ran} tokens, {} on off-route rows, {} skipped, {unseen} never reached",
-        targets.len(),
-        args.rows,
-        off_route.len(),
-        skipped.len()
-    );
-    for note in &skipped {
-        eprintln!("probe: skipped {note}");
-    }
-    println!("{}", out.display());
     Ok(())
 }
 
@@ -769,7 +900,6 @@ enum Scored {
     Probed {
         row: Row,
         off_route: bool,
-        importance: ImportanceTensor,
     },
 }
 
@@ -778,22 +908,18 @@ enum Scored {
 fn score(
     name: &str,
     info: &TensorInfo,
-    captured: &taps::Captured,
+    samples: &Samples<'_>,
     methods: &[QuantMethod],
     statistics: &Statistics,
     store: &Store<'_>,
 ) -> Result<Scored, ProbeError> {
-    let Some(tensor) = captured.get(name) else {
+    let Some(tensor) = samples.inputs.get(name) else {
         return Ok(Scored::Unseen);
     };
     let tensor_rows = info.shape[0];
     let cols = info.shape[1];
-    if tensor.cols != cols {
-        return Ok(Scored::Skipped(format!(
-            "{name}: captured width {} does not match {cols} columns",
-            tensor.cols
-        )));
-    }
+    let tensor = &tensor[0];
+    let n = tensor.values.len() / cols;
     let source = store.read(name, info)?;
     if source.len() != tensor_rows * cols {
         return Ok(Scored::Skipped(format!(
@@ -824,7 +950,7 @@ fn score(
         )
         .into());
     }
-    let reference = matvec_rows(&source, tensor_rows, cols, &tensor.values, tensor.rows);
+    let reference = matvec_rows(&source, tensor_rows, cols, &tensor.values, n);
     let denominator: f64 = reference
         .iter()
         .map(|v| f64::from(*v) * f64::from(*v))
@@ -835,7 +961,7 @@ fn score(
         )));
     }
 
-    let importance = column_mean_squares(&tensor.values, tensor.rows, cols);
+    let importance = &samples.importance[name].values;
     let factor = match &statistics.calibration {
         Some(calibration) if methods.iter().any(|m| matches!(m.family, 'n' | 't')) => {
             calibration.factor_slice(name, 0, cols)?
@@ -851,7 +977,7 @@ fn score(
     let derived = match (&statistics.importance, &factor) {
         (Some(_), _) => None,
         (None, Some(factor)) => normalised(factor.diag()),
-        (None, None) => normalised(&importance),
+        (None, None) => normalised(importance),
     };
     let weighting = supplied.or(derived.as_deref());
     let mut candidates = Vec::with_capacity(methods.len());
@@ -887,7 +1013,7 @@ fn score(
         let bytes = payload.len() as u64;
         let decoded = decode_payload(&payload, method, tensor_rows, cols)?;
         drop(payload);
-        let output = matvec_rows(&decoded, tensor_rows, cols, &tensor.values, tensor.rows);
+        let output = matvec_rows(&decoded, tensor_rows, cols, &tensor.values, n);
         let mut error = 0.0f64;
         for (got, want) in output.iter().zip(reference.iter()) {
             let delta = f64::from(*got) - f64::from(*want);
@@ -911,8 +1037,7 @@ fn score(
             cols,
             candidates,
         },
-        off_route: tensor.off_route,
-        importance: ImportanceTensor::single(importance),
+        off_route: tensor.calls == 0,
     })
 }
 
@@ -921,7 +1046,7 @@ fn score(
 fn score_stacked(
     name: &str,
     info: &TensorInfo,
-    captured: &taps::Captured,
+    samples: &Samples<'_>,
     methods: &[QuantMethod],
     statistics: &Statistics,
     store: &Store<'_>,
@@ -931,15 +1056,9 @@ fn score_stacked(
             "{name}: expected a rank-3 stacked expert shape"
         )));
     };
-    let Some(stack) = captured.stacked(name) else {
+    let Some(inputs) = samples.inputs.get(name) else {
         return Ok(Scored::Unseen);
     };
-    if stack.experts != experts || stack.cols != cols {
-        return Ok(Scored::Skipped(format!(
-            "{name}: captured shape [{}, {}] does not match [{experts}, {rows_per_expert}, {cols}]",
-            stack.experts, stack.cols
-        )));
-    }
     let allowed: Vec<&QuantMethod> = methods
         .iter()
         .filter(|method| method.keep || mcf::is_stacked_quant_dtype(method.dtype))
@@ -972,39 +1091,24 @@ fn score_stacked(
         )
         .into());
     }
-    let mut captured_weights: Vec<Vec<f32>> = Vec::with_capacity(experts);
-    let mut stored_rows: Vec<Option<Vec<f32>>> = Vec::with_capacity(experts);
-    let mut expert_weights: Vec<f64> = Vec::with_capacity(experts);
+
     let mut reference_outputs: Vec<Option<Vec<f32>>> = Vec::with_capacity(experts);
     let mut off_route_any = false;
     let mut any_rows = false;
-    for expert in 0..experts {
-        let routed_rows = stack.routed_rows(expert);
-        let (rows, is_off) = if !routed_rows.is_empty() {
-            (routed_rows, false)
-        } else {
-            (stack.off_route_rows(expert), true)
-        };
-        let raw_imp = stack.importance(expert);
-        captured_weights.push(normalised(&raw_imp).unwrap_or_else(|| vec![1.0; cols]));
-        if rows.is_empty() || cols == 0 {
-            stored_rows.push(None);
-            expert_weights.push(0.0);
+    for (expert, input) in inputs.iter().enumerate() {
+        let rows = input.values.as_ref();
+        if rows.is_empty() {
             reference_outputs.push(None);
             continue;
         }
         any_rows = true;
-        if is_off {
+        if input.calls == 0 {
             off_route_any = true;
         }
         let n = rows.len() / cols;
-        let calls = stack.routed_calls(expert);
-        let w = if calls > 0 { calls as f64 } else { 1.0 };
         let start = expert * rows_per_expert * cols;
         let weights = &source[start..start + rows_per_expert * cols];
         let reference = matvec_rows(weights, rows_per_expert, cols, rows, n);
-        stored_rows.push(Some(rows.to_vec()));
-        expert_weights.push(w);
         reference_outputs.push(Some(reference));
     }
     if !any_rows {
@@ -1017,7 +1121,11 @@ fn score_stacked(
         .as_ref()
         .is_some_and(|calibration| calibration.contains(name));
     let fallback_imp: Option<ImportanceTensor> = if supplied.is_none() && !has_factor {
-        let values: Vec<f32> = captured_weights.iter().flatten().copied().collect();
+        let values = samples.importance[name]
+            .values
+            .chunks_exact(cols)
+            .flat_map(|raw| normalised(raw).unwrap_or_else(|| vec![1.0; cols]))
+            .collect();
         Some(ImportanceTensor {
             slices: experts,
             cols,
@@ -1061,8 +1169,8 @@ fn score_stacked(
         let mut weighted_ref = 0f64;
         let mut weight_sum = 0f64;
         for expert in 0..experts {
-            let (Some(rows), Some(reference)) = (&stored_rows[expert], &reference_outputs[expert])
-            else {
+            let rows = inputs[expert].values.as_ref();
+            let Some(reference) = &reference_outputs[expert] else {
                 continue;
             };
             let n = rows.len() / cols;
@@ -1081,7 +1189,7 @@ fn score_stacked(
                 ref_sum += f64::from(*want) * f64::from(*want);
             }
             let elements = output.len().max(1) as f64;
-            let w = expert_weights[expert];
+            let w = inputs[expert].calls.max(1) as f64;
             weighted_err += w * (error / elements);
             weighted_ref += w * (ref_sum / elements);
             weight_sum += w;
@@ -1102,15 +1210,7 @@ fn score_stacked(
             },
         ));
     }
-    let mut values = Vec::with_capacity(experts * cols);
-    for expert in 0..experts {
-        let raw = stack.importance(expert);
-        if raw.iter().any(|value| *value > 0.0) {
-            values.extend_from_slice(&raw);
-        } else {
-            values.extend(std::iter::repeat_n(1.0f32, cols));
-        }
-    }
+
     Ok(Scored::Probed {
         row: Row {
             name: name.to_string(),
@@ -1120,11 +1220,6 @@ fn score_stacked(
             candidates,
         },
         off_route: off_route_any,
-        importance: ImportanceTensor {
-            slices: experts,
-            cols,
-            values,
-        },
     })
 }
 

@@ -962,6 +962,152 @@ fn manifest_contains_calibration(dir: &Path) -> bool {
 }
 
 #[test]
+fn saved_capture_rescores_without_text_for_new_methods() {
+    let dir = TempDir::new("mantle-qworkflow-resume");
+    let dir = &dir.0;
+    let model = tokenized_qwen4(dir);
+    let text = sample_text(dir);
+    let capture = dir.join("rows.safetensors");
+    let importance = dir.join("importance.safetensors");
+    let calibration = dir.join("calibration.safetensors");
+    let fresh = dir.join("fresh.json");
+    let replay = dir.join("replay.json");
+    let args = [
+        "probe",
+        "--tokens",
+        "16",
+        "--rows",
+        "4",
+        "--expert-rows",
+        "2",
+    ];
+    let run = |args: &[&str], paths: &[&Path]| {
+        let result = run_mantle(args, paths);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        result
+    };
+    run(
+        &[&args[..], &["--methods", "nq4-32,q8"]].concat(),
+        &[&model, &text, &fresh],
+    );
+    run(
+        &[
+            &args[..],
+            &[
+                "--capture-only",
+                "--capture-out",
+                capture.to_str().unwrap(),
+                "--methods",
+                "q8",
+                "--importance-out",
+                importance.to_str().unwrap(),
+                "--calibration-out",
+                calibration.to_str().unwrap(),
+            ],
+        ]
+        .concat(),
+        &[&model, &text],
+    );
+    let gate = "model.language_model.layers.0.mlp.experts.gate_up_proj";
+    for path in [&importance, &calibration] {
+        assert!(
+            mcf::SafetensorsFile::open(path)
+                .unwrap()
+                .tensors
+                .contains_key(gate)
+        );
+    }
+    std::fs::remove_file(text).unwrap();
+    let rescore = [
+        "probe",
+        "--capture-in",
+        capture.to_str().unwrap(),
+        "--methods",
+        "nq4-32,q8",
+    ];
+    let conflict = run_mantle(&rescore, &[&model, &capture]);
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("overlaps"));
+    let result = run(&rescore, &[&model, &replay]);
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("capturing"));
+    assert_eq!(read_json(&fresh), read_json(&replay));
+
+    let other = dir.join("other.mcf");
+    std::fs::copy(&model, &other).unwrap();
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&other)
+        .unwrap();
+    f.set_len(f.metadata().unwrap().len() + 1).unwrap();
+    assert!(!run_mantle(&rescore, &[&other, &replay]).status.success());
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&capture)
+        .unwrap()
+        .set_len(20)
+        .unwrap();
+    assert!(!run_mantle(&rescore, &[&model, &replay]).status.success());
+    assert_eq!(read_json(&fresh), read_json(&replay));
+}
+
+#[test]
+fn scoring_failure_leaves_reusable_inputs_and_statistics() {
+    let dir = TempDir::new("mantle-qworkflow-score-failure");
+    let model = tokenized_qwen4(&dir.0);
+    let text = sample_text(&dir.0);
+    let rows = dir.0.join("rows");
+    let importance = dir.0.join("importance");
+    let calibration = dir.0.join("calibration");
+    let table = dir.0.join("table.json");
+    let invalid = dir.0.join("bad-importance");
+    std::fs::write(&invalid, b"not safetensors").unwrap();
+    let failed = run_mantle(
+        &[
+            "probe",
+            "--tokens",
+            "8",
+            "--rows",
+            "4",
+            "--capture-out",
+            rows.to_str().unwrap(),
+            "--importance-out",
+            importance.to_str().unwrap(),
+            "--calibration-out",
+            calibration.to_str().unwrap(),
+            "--importance",
+            invalid.to_str().unwrap(),
+        ],
+        &[&model, &text, &table],
+    );
+    assert!(!failed.status.success());
+    assert!(!table.exists());
+    let retry = run_mantle(
+        &[
+            "probe",
+            "--capture-in",
+            rows.to_str().unwrap(),
+            "--importance",
+            importance.to_str().unwrap(),
+            "--calibration",
+            calibration.to_str().unwrap(),
+            "--methods",
+            "nq4-32,q8",
+        ],
+        &[&model, &table],
+    );
+    assert!(
+        retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    assert!(!read_json(&table)["tensors"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn q8_capture_requires_cuda_output_scoring() {
     for (backend, score) in [("cpu", "output"), ("cuda", "kl")] {
         let result = run_mantle(
@@ -999,6 +1145,7 @@ fn cuda_probe_captures_dense_and_stacked_expert_inputs() {
         let table = dir.0.join(format!("{label}.json"));
         let importance = dir.0.join(format!("{label}.importance"));
         let calibration = dir.0.join(format!("{label}.calibration"));
+        let capture = dir.0.join(format!("{label}.rows"));
         let result = run_mantle(
             &[
                 "probe",
@@ -1006,6 +1153,8 @@ fn cuda_probe_captures_dense_and_stacked_expert_inputs() {
                 backend,
                 "--capture-precision",
                 precision,
+                "--capture-out",
+                capture.to_str().unwrap(),
                 "--tokens",
                 "9",
                 "--chunk",
@@ -1028,6 +1177,23 @@ fn cuda_probe_captures_dense_and_stacked_expert_inputs() {
         );
         if precision == "q8" {
             assert!(String::from_utf8_lossy(&result.stderr).contains("Q8 expert layers on CUDA"));
+            let replay = dir.0.join("replay.json");
+            let cpu = run_mantle(
+                &[
+                    "probe",
+                    "--capture-in",
+                    capture.to_str().unwrap(),
+                    "--methods",
+                    "nq4-32,q8",
+                ],
+                &[&model, &replay],
+            );
+            assert!(
+                cpu.status.success(),
+                "{}",
+                String::from_utf8_lossy(&cpu.stderr)
+            );
+            assert_eq!(read_json(&table), read_json(&replay));
         }
         [importance, calibration].map(|path| mcf::SafetensorsFile::open(path).unwrap())
     };

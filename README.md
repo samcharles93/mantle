@@ -146,6 +146,22 @@ mantle quantize --input "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" \
 
 `probe` runs the sample text on the CPU by default. With a CUDA build, `--backend cuda` runs the forward pass on the GPU but keeps routed experts on the CPU by default. It copies selected projection inputs back in batches of up to 256 tokens without clearing context. Only `--chunk` resets context within a sample. Both backends support `--importance-out` and `--calibration-out` with the default output score.
 
+With output scoring, `probe` saves requested importance and calibration files
+before scoring starts. Add `--capture-out rows.safetensors` to save sampled
+inputs, expert call counts and importance too. Add `--capture-only` and omit
+`--out` to stop there. To restart scoring or change methods without another
+forward pass, use the same source MCF:
+
+```sh
+mantle probe -m "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" \
+    --capture-in rows.safetensors --methods nq4-32,nq4-64,q8 --out rescored.json
+```
+
+Replay runs on the CPU and starts scoring from the first tensor. It doesn't
+need the text, tokenizer or CUDA. Pass `--calibration` or `--importance`
+explicitly to score with external statistics. Neither file alone contains
+the sampled rows. Treat the row file as sensitive as the original text.
+
 For floating-point stacked experts, `--backend cuda --capture-precision q8` converts
 the routed expert matrices to temporary block-int8 weights in VRAM. Other weights
 keep their source precision. The CPU routes tokens and collects statistics, while
