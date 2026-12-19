@@ -11,7 +11,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use mantle_kernels::gemm::layout::{Family, quant_layout};
-use mcf::{DType, File, Section, SectionType, TQ_SUPER_BYTES, TensorIndex, tc_block_bytes};
+use mcf::{
+    ContainerSet, DType, File, Section, SectionType, TQ_SUPER_BYTES, TensorIndex, tc_block_bytes,
+};
 #[cfg(unix)]
 use memmap2::Advice;
 use memmap2::Mmap;
@@ -58,7 +60,9 @@ pub struct TensorEntry {
     pub name: String,
     pub dtype: DType,
     pub shape: Vec<usize>,
-    /// Absolute file offset of the payload.
+    /// 0-based shard index in a split container set (0 for single-file).
+    pub shard: u32,
+    /// Absolute file offset of the payload within `shard`.
     pub offset: u64,
     /// Payload length in bytes.
     pub len: u64,
@@ -89,15 +93,15 @@ pub struct MatRef<'a> {
     pub bytes: &'a [u8],
 }
 
-/// A mapped model container and its tensor table.
+/// A mapped model container (single-file or split set) and its tensor table.
 pub struct ModelFile {
-    mapping: Arc<Mmap>,
+    mappings: Vec<Arc<Mmap>>,
     tensors: Vec<TensorEntry>,
     by_name: HashMap<String, usize>,
-    /// The `TensorData` section bounds that every tensor payload must lie in.
-    data_section: Section,
-    /// The section directory, so a caller can read a resource section (the
-    /// processor config, for one) without opening the container a second time.
+    /// The `TensorData` section bounds for each shard that every tensor payload must lie in.
+    data_sections: Vec<Option<Section>>,
+    /// The primary shard's section directory, so a caller can read a resource
+    /// section (the processor config, for one) without opening the container a second time.
     sections: Vec<Section>,
 }
 
@@ -165,7 +169,7 @@ impl Mat {
             cols,
             stride: cols,
             dtype: entry.dtype,
-            backing: MatBacking::Mapped(Arc::clone(&model.mapping)),
+            backing: MatBacking::Mapped(Arc::clone(model.mapping_for(entry)?)),
             range,
         })
     }
@@ -285,7 +289,7 @@ impl Mat {
             cols,
             stride: cols,
             dtype: entry.dtype,
-            backing: MatBacking::Mapped(Arc::clone(&model.mapping)),
+            backing: MatBacking::Mapped(Arc::clone(model.mapping_for(entry)?)),
             range,
         })
     }
@@ -318,7 +322,7 @@ impl Mat {
             cols,
             stride: cols,
             dtype: entry.dtype,
-            backing: MatBacking::Mapped(Arc::clone(&model.mapping)),
+            backing: MatBacking::Mapped(Arc::clone(model.mapping_for(entry)?)),
             range,
         })
     }
@@ -373,7 +377,7 @@ impl Mat {
             cols,
             stride: cols,
             dtype: entry.dtype,
-            backing: MatBacking::Mapped(Arc::clone(&model.mapping)),
+            backing: MatBacking::Mapped(Arc::clone(model.mapping_for(entry)?)),
             range,
         })
     }
@@ -678,7 +682,7 @@ impl NativeExpertMat {
         Ok(Self {
             dtype: entry.dtype,
             layout,
-            backing: MatBacking::Mapped(Arc::clone(&model.mapping)),
+            backing: MatBacking::Mapped(Arc::clone(model.mapping_for(entry)?)),
             range,
         })
     }
@@ -729,10 +733,25 @@ fn native_expert_format(dtype: DType) -> Result<mcf::ExpertFormat, ModelError> {
 }
 
 impl ModelFile {
-    /// Map a container and build its tensor table.
+    /// Map a single-file or split container and build its tensor table.
     pub fn map(path: impl AsRef<Path>) -> Result<Self, ModelError> {
-        let file = File::map(path)?;
-        Self::from_mcf(&file)
+        let set = ContainerSet::map(path)?;
+        Self::from_container_set(&set)
+    }
+
+    /// Build a tensor table from an already-mapped [`mcf::ContainerSet`].
+    pub fn from_container_set(set: &ContainerSet) -> Result<Self, ModelError> {
+        let primary = set.primary();
+        let index = Self::parse_index(primary)?;
+        let data_sections = mcf::validate_split_tensor_store(set, &index)?;
+        let mut mappings = Vec::with_capacity(set.shard_count() as usize);
+        for idx in 0..set.shard_count() {
+            let mapped = set
+                .mapped_shard(idx)?
+                .ok_or(ModelError::Missing("mapped container bytes"))?;
+            mappings.push(mapped);
+        }
+        Self::build(primary, &index, mappings, data_sections)
     }
 
     /// Build a tensor table from an already-mapped [`mcf::File`] without
@@ -741,6 +760,12 @@ impl ModelFile {
         let mapping = file
             .mapped()
             .ok_or(ModelError::Missing("mapped container bytes"))?;
+        let index = Self::parse_index(file)?;
+        let data_section = mcf::validate_tensor_store(file, &index)?;
+        Self::build(file, &index, vec![mapping], vec![Some(data_section)])
+    }
+
+    fn parse_index(file: &File) -> Result<TensorIndex<'_>, ModelError> {
         let section = file
             .section(SectionType::TENSOR_INDEX)
             .ok_or(ModelError::Missing("tensor index section"))?;
@@ -749,8 +774,15 @@ impl ModelFile {
         if index_bytes.is_empty() {
             return Err(mcf::McfError::Corrupt("empty tensor index section").into());
         }
-        let index = TensorIndex::parse(index_bytes)?;
-        let data_section = mcf::validate_tensor_store(file, &index)?;
+        Ok(TensorIndex::parse(index_bytes)?)
+    }
+
+    fn build(
+        primary: &File,
+        index: &TensorIndex<'_>,
+        mappings: Vec<Arc<Mmap>>,
+        data_sections: Vec<Option<Section>>,
+    ) -> Result<Self, ModelError> {
         let mut tensors = Vec::with_capacity(index.count());
         for i in 0..index.count() {
             let entry = index.entry(i)?;
@@ -770,6 +802,7 @@ impl ModelFile {
                 name: index.name(i)?.to_owned(),
                 dtype: entry.dtype,
                 shape,
+                shard: entry.shard_index,
                 offset: entry.data_off,
                 len: entry.data_size,
             });
@@ -780,18 +813,35 @@ impl ModelFile {
             .map(|(i, t)| (t.name.clone(), i))
             .collect();
         Ok(Self {
-            mapping,
+            mappings,
             tensors,
             by_name,
-            data_section,
-            sections: file.sections().to_vec(),
+            data_sections,
+            sections: primary.sections().to_vec(),
         })
     }
 
-    /// Validates that `entry` lies inside `TensorData` and the mapped buffer,
-    /// returning its byte range in `self.mapping`.
+    fn mapping_for(&self, entry: &TensorEntry) -> Result<&Arc<Mmap>, ModelError> {
+        self.mappings.get(entry.shard as usize).ok_or_else(|| {
+            ModelError::Shape(format!("{}: shard {} missing", entry.name, entry.shard))
+        })
+    }
+
+    /// Validates that `entry` lies inside `TensorData` and its shard's mapped
+    /// buffer, returning its byte range in that shard's mapping.
     fn tensor_range(&self, entry: &TensorEntry) -> Result<Range<usize>, ModelError> {
-        mcf::validate_tensor_range(entry.offset, entry.len, &self.data_section)?;
+        let data_section = self
+            .data_sections
+            .get(entry.shard as usize)
+            .and_then(|s| s.as_ref())
+            .ok_or_else(|| {
+                ModelError::Shape(format!(
+                    "{}: missing TensorData in shard {}",
+                    entry.name, entry.shard
+                ))
+            })?;
+        let mapping = self.mapping_for(entry)?;
+        mcf::validate_tensor_range(entry.offset, entry.len, data_section)?;
         let start = usize::try_from(entry.offset)
             .map_err(|_| ModelError::Shape(format!("{}: offset too large", entry.name)))?;
         let len = usize::try_from(entry.len)
@@ -799,7 +849,7 @@ impl ModelFile {
         let end = start
             .checked_add(len)
             .ok_or_else(|| ModelError::Shape(format!("{}: range overflow", entry.name)))?;
-        if end > self.mapping.len() {
+        if end > mapping.len() {
             return Err(ModelError::Shape(format!(
                 "{}: payload out of range",
                 entry.name
@@ -809,7 +859,7 @@ impl ModelFile {
     }
 
     pub fn mapping(&self) -> &Arc<Mmap> {
-        &self.mapping
+        &self.mappings[0]
     }
 
     /// Borrowed payload of the first section of `ty`, or `None` when the
@@ -823,7 +873,7 @@ impl ModelFile {
         }
         let start = usize::try_from(section.offset).ok()?;
         let len = usize::try_from(section.size).ok()?;
-        self.mapping.get(start..start.checked_add(len)?)
+        self.mappings[0].get(start..start.checked_add(len)?)
     }
 
     pub fn tensor_count(&self) -> usize {
@@ -844,7 +894,7 @@ impl ModelFile {
             .tensor(name)
             .ok_or(ModelError::Missing("tensor by that name"))?;
         let range = self.tensor_range(entry)?;
-        self.mapping
+        self.mapping_for(entry)?
             .get(range)
             .ok_or_else(|| ModelError::Shape(format!("{}: payload out of range", entry.name)))
     }
@@ -1122,6 +1172,7 @@ mod tests {
                 name: "w".to_string(),
                 dtype: DType::F32,
                 shape: vec![4],
+                shard_index: 0,
                 data_off: 0,
                 data_size: 16,
             }]
@@ -1140,6 +1191,7 @@ mod tests {
                 name: "q".to_string(),
                 dtype: DType::Q8,
                 shape,
+                shard_index: 0,
                 data_off: off,
                 data_size: payload_len as u64,
             }]
@@ -1156,6 +1208,7 @@ mod tests {
                 name: "hdr".to_string(),
                 dtype: DType::F32,
                 shape: vec![4],
+                shard_index: 0,
                 data_off: 0,
                 data_size: 16,
             }]
@@ -1172,6 +1225,7 @@ mod tests {
                 name: "w".to_string(),
                 dtype: DType::F32,
                 shape: vec![2, 2],
+                shard_index: 0,
                 data_off: off,
                 data_size: 20,
             }]

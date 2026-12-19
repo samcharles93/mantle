@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 use mantle_tokenizer::TokenizerConfig;
-use mcf::{DType, File, QuantInfo, QuantRecord, SectionType, TensorIndex};
+use mcf::{ContainerSet, DType, File, QuantInfo, QuantRecord, SectionType, TensorIndex};
 use serde_json::{Map, Value};
 
 #[derive(Args, Debug)]
@@ -203,7 +203,8 @@ pub fn run(mut args: InspectArgs) -> Result<(), Box<dyn std::error::Error>> {
     if meta.is_dir() || !shown.to_lowercase().ends_with(".mcf") {
         return Err(Exit("error: mantle inspect only supports .mcf files".into()).into());
     }
-    let file = File::open(model).map_err(|err| Exit(format!("error: open mcf: {}", err)))?;
+    let set = ContainerSet::open(model).map_err(|err| Exit(format!("error: open mcf: {}", err)))?;
+    let file = set.primary();
 
     let mut out = Out::default();
     out.line(&format!(
@@ -214,12 +215,22 @@ pub fn run(mut args: InspectArgs) -> Result<(), Box<dyn std::error::Error>> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| shown.to_string());
-    out.line(&format!(
-        "File: {} ({})",
-        crate::text::sanitize_terminal(&base, false),
-        format_bytes(meta.len())
-    ));
-    print_header(&mut out, &file);
+    if set.is_split() {
+        out.line(&format!(
+            "File: {} ({}, {} shards, total {})",
+            crate::text::sanitize_terminal(&base, false),
+            format_bytes(meta.len()),
+            set.shard_count(),
+            format_bytes(set.total_size())
+        ));
+    } else {
+        out.line(&format!(
+            "File: {} ({})",
+            crate::text::sanitize_terminal(&base, false),
+            format_bytes(meta.len())
+        ));
+    }
+    print_header(&mut out, file);
 
     // A missing, oversized, or unreadable metadata section reads as empty.
     let read_meta = |ty: SectionType| -> Vec<u8> {
@@ -258,6 +269,33 @@ pub fn run(mut args: InspectArgs) -> Result<(), Box<dyn std::error::Error>> {
     let tok = parse_tokenizer_summary(&tok_json, &tok_cfg);
     print_tokenizer_block(&mut out, "Tokenizer Summary", &tok, true);
     print_tensor_summary(&mut out, &index_bytes, &quant_bytes);
+    if let Some(manifest) = set.manifest() {
+        let mut counts = vec![0usize; set.shard_count() as usize];
+        if let Ok(index) = TensorIndex::parse(&index_bytes) {
+            for i in 0..index.count() {
+                if let Ok(entry) = index.entry(i)
+                    && let Some(c) = counts.get_mut(entry.shard_index as usize)
+                {
+                    *c += 1;
+                }
+            }
+        }
+        out.section("Split Shards");
+        for entry in &manifest.shards {
+            let size = if entry.shard_index == 0 {
+                file.len()
+            } else {
+                entry.file_size
+            };
+            let count = counts.get(entry.shard_index as usize).copied().unwrap_or(0);
+            out.line(&format!(
+                "shard {:<2} {:<40} size={:<10} tensors={count}",
+                entry.shard_index + 1,
+                crate::text::sanitize_terminal(&entry.name, false),
+                format_bytes(size),
+            ));
+        }
+    }
 
     if opts.sections {
         out.section("Sections");
@@ -336,7 +374,7 @@ pub fn run(mut args: InspectArgs) -> Result<(), Box<dyn std::error::Error>> {
         out.line(&format!("off={} size={}", s.offset, format_bytes(s.size)));
     }
     if let Some(name) = &args.dump_tensor {
-        print_tensor_dump(&mut out, name, &index_bytes, &file);
+        print_tensor_dump(&mut out, name, &index_bytes, &set);
     }
 
     let mut stdout = std::io::stdout().lock();
@@ -879,7 +917,7 @@ fn print_tensor_index(
     }
 }
 
-fn print_tensor_dump(out: &mut Out, name: &str, index_bytes: &[u8], file: &File) {
+fn print_tensor_dump(out: &mut Out, name: &str, index_bytes: &[u8], set: &ContainerSet) {
     out.section(&format!(
         "Tensor Dump: {}",
         crate::text::sanitize_terminal(name, false)
@@ -911,12 +949,19 @@ fn print_tensor_dump(out: &mut Out, name: &str, index_bytes: &[u8], file: &File)
     out.line(&format!("Tensor: {name}"));
     out.line(&format!("DType: {}", dtype_name(entry.dtype.0)));
     out.line(&format!("Shape: {}", format_shape(&shape)));
+    if set.is_split() {
+        out.line(&format!("Shard: {}", entry.shard_index + 1));
+    }
     out.line(&format!("Offset: {}", entry.data_off));
     out.line(&format!("Size: {}", entry.data_size));
 
-    // The index stores absolute offsets. Check the entire tensor, not just
-    // the prefix being displayed.
-    if file
+    let Ok(shard) = set.shard(entry.shard_index) else {
+        out.line("(shard unavailable)");
+        return;
+    };
+    // The index stores absolute offsets within its shard. Check the entire
+    // tensor, not just the prefix being displayed.
+    if shard
         .section(SectionType::TENSOR_DATA)
         .is_none_or(|section| {
             mcf::validate_tensor_range(entry.data_off, entry.data_size, section).is_err()
@@ -925,7 +970,7 @@ fn print_tensor_dump(out: &mut Out, name: &str, index_bytes: &[u8], file: &File)
         out.line("(data offset out of bounds)");
         return;
     }
-    let raw = match file.read_range(entry.data_off, entry.data_size.min(64)) {
+    let raw = match shard.read_range(entry.data_off, entry.data_size.min(64)) {
         Ok(bytes) => bytes,
         Err(_) => {
             out.line("(data offset out of bounds)");
@@ -1077,23 +1122,25 @@ mod tests {
             .read_metadata_section(SectionType::TENSOR_INDEX)
             .unwrap()
             .unwrap();
+        let set = ContainerSet::from_file(file).unwrap();
         let mut out = Out::default();
-        print_tensor_dump(&mut out, "a_f32.weight", &index, &file);
+        print_tensor_dump(&mut out, "a_f32.weight", &index, &set);
         let dump = String::from_utf8(out.0).unwrap();
         assert!(dump.contains("Raw Bytes (first 64):\n00 00 40 c1 66 66 66 bf "));
 
-        let section = file.section(SectionType::TENSOR_DATA).unwrap();
+        let section = set.primary().section(SectionType::TENSOR_DATA).unwrap();
         for data_off in [0, section.offset + section.size - 64, u64::MAX] {
             let index = mcf::encode_tensor_index_section(&[mcf::TensorIndexRecord {
                 name: "bad".into(),
                 dtype: DType::U8,
                 shape: vec![65],
+                shard_index: 0,
                 data_off,
                 data_size: 65,
             }])
             .unwrap();
             let mut out = Out::default();
-            print_tensor_dump(&mut out, "bad", &index, &file);
+            print_tensor_dump(&mut out, "bad", &index, &set);
             let dump = String::from_utf8(out.0).unwrap();
             assert!(dump.contains("(data offset out of bounds)"), "{dump}");
             assert!(!dump.contains("Raw Bytes"));
@@ -1162,6 +1209,7 @@ mod tests {
             name: "w".into(),
             dtype: DType::F32,
             shape: vec![4],
+            shard_index: 0,
             data_off: 64,
             data_size: 16,
         }])

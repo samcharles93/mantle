@@ -322,6 +322,11 @@ pub fn discover_mcf_models(dir: &Path) -> Result<Vec<PathBuf>, String> {
         }
         let name = entry.file_name().to_string_lossy().to_string();
         if name.to_lowercase().ends_with(".mcf") {
+            if let Some((_, shard_idx, _)) = mcf::parse_split_shard_name(&name)
+                && shard_idx > 0
+            {
+                continue;
+            }
             models.push(entry.path());
         }
     }

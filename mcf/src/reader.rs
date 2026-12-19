@@ -34,7 +34,8 @@ pub fn section_size_limit(ty: SectionType) -> Option<u64> {
         SectionType::HF_CONFIG_JSON
         | SectionType::HF_GENERATION_CONFIG_JSON
         | SectionType::PROCESSOR_CONFIG_JSON
-        | SectionType::MODEL_INFO => Some(16 << 20),
+        | SectionType::MODEL_INFO
+        | SectionType::SPLIT_MANIFEST => Some(16 << 20),
         SectionType::TOKENIZER_CONFIG_JSON => Some(8 << 20),
         SectionType::TOKENIZER_JSON | SectionType::VOCAB_JSON | SectionType::MERGES_TXT => {
             Some(128 << 20)

@@ -485,9 +485,10 @@ pub(crate) fn load_prepared(
     verify_key: Option<&str>,
     tokenizer_paths: &TokenizerPaths,
 ) -> Result<Option<PreparedSigma>, Box<dyn std::error::Error>> {
-    let container = mcf::File::map(path)?;
+    let container = mcf::ContainerSet::map(path)?;
     verify::verify_for_run(&container, path, policy, verify_key)?;
     let hf_cfg = container
+        .primary()
         .read_metadata_section(SectionType::HF_CONFIG_JSON)?
         .unwrap_or_default();
     let arch = mantle_engine::loader::open_container(path)?.spec.name;
@@ -514,6 +515,7 @@ pub(crate) fn load_prepared(
 
     let sigma_cfg = SigmaConfig::from_json(&hf_cfg)?;
     let gen_bytes = container
+        .primary()
         .read_metadata_section(SectionType::HF_GENERATION_CONFIG_JSON)?
         .unwrap_or_default();
     let sigma_gen = SigmaGenConfig::parse(&gen_bytes);
@@ -538,7 +540,7 @@ pub(crate) fn load_prepared(
     }
     validate_device_request(backend, cache_type)?;
 
-    let source = load_tokenizer_source(&container, tokenizer_paths)?;
+    let source = load_tokenizer_source(container.primary(), tokenizer_paths)?;
     let (tokenizer, tok_cfg) = match source {
         TokenizerSource::Hf {
             tokenizer_json,

@@ -16,12 +16,14 @@ use mantle_decoding::gen_config::{GenDefaults, parse_hf_generation_defaults};
 use mantle_decoding::sampler::SamplerConfig;
 use mantle_engine::generate::Decoder as GenDecoder;
 use mantle_engine::kv::KvDtype;
-use mantle_engine::loader::{LoadOptions, load_model_from_file};
+use mantle_engine::loader::{LoadOptions, load_model_from_set};
 use mantle_engine::multimodal::MediaInput;
 use mantle_engine::session::Encoder as GenEncoder;
 use mantle_tokenizer::Tokenizer;
 use mantle_tokenizer::from_mcf::{TokenizerPaths, TokenizerSource, load_tokenizer_source};
-use mcf::{File, SectionType};
+#[cfg(test)]
+use mcf::File;
+use mcf::{ContainerSet, SectionType};
 
 mod agent;
 mod allocate;
@@ -46,6 +48,7 @@ mod quantize;
 mod serve;
 mod show;
 mod sigma;
+mod split_out;
 mod staged;
 mod style;
 mod text;
@@ -800,11 +803,12 @@ pub(crate) fn prepare_model_verified(
     policy: verify::VerifyPolicy,
     verify_key: Option<&str>,
 ) -> Result<Prepared, Box<dyn std::error::Error>> {
-    let container = File::map(req.model)?;
+    let container = ContainerSet::map(req.model)?;
     verify::verify_for_run(&container, req.model, policy, verify_key)?;
     let engine = load_engine(&req, &container, load_opts)?;
     let arch = engine.arch().to_string();
-    let source = load_tokenizer_source(&container, req.tokenizer_paths)?;
+    let primary = container.primary();
+    let source = load_tokenizer_source(primary, req.tokenizer_paths)?;
     let (tokenizer, tok_cfg) = match source {
         TokenizerSource::Hf {
             tokenizer_json,
@@ -821,11 +825,11 @@ pub(crate) fn prepare_model_verified(
             tokenizer_config,
         ),
     };
-    let gen_bytes = container
+    let gen_bytes = primary
         .read_metadata_section(SectionType::HF_GENERATION_CONFIG_JSON)?
         .unwrap_or_default();
     let gen_defaults = parse_hf_generation_defaults(&gen_bytes);
-    let hf_cfg = container
+    let hf_cfg = primary
         .read_metadata_section(SectionType::HF_CONFIG_JSON)?
         .unwrap_or_default();
     Ok(Prepared {
@@ -1392,7 +1396,7 @@ fn resolve_cuda_fallback(
 /// for when CUDA falls back to the CPU.
 fn load_engine(
     req: &BackendRequest<'_>,
-    container: &File,
+    container: &ContainerSet,
     load_opts: &LoadOptions,
 ) -> Result<Engine, Box<dyn std::error::Error>> {
     let backend = req.backend.trim().to_ascii_lowercase();
@@ -1419,8 +1423,7 @@ fn load_engine(
         }
     }
     let label = req.model.display().to_string();
-    let instance =
-        load_model_from_file(container, &label, req.max_context.unwrap_or(0), load_opts)?;
+    let instance = load_model_from_set(container, &label, req.max_context.unwrap_or(0), load_opts)?;
     Ok(Engine::Cpu(Box::new(instance)))
 }
 
@@ -1463,7 +1466,7 @@ pub(crate) fn parse_loop_exit_args(
 #[cfg(feature = "cuda")]
 fn load_cuda(
     req: &BackendRequest<'_>,
-    container: &File,
+    container: &ContainerSet,
     load_opts: &LoadOptions,
 ) -> Result<Engine, CudaLoadError> {
     use mantle_cuda::{Cuda, DeviceError, DeviceModel, DeviceOptions, MmaTerms, MoePlacement};
@@ -1500,7 +1503,7 @@ fn load_cuda(
         ..DeviceOptions::default()
     };
     let label = req.model.display().to_string();
-    match DeviceModel::load_from_file(cuda, container, &label, &options) {
+    match DeviceModel::load_from_set(cuda, container, &label, &options) {
         Ok(mut device) => {
             if let Some(cfg) = req.loop_exit {
                 device
@@ -1518,7 +1521,7 @@ fn load_cuda(
 #[cfg(not(feature = "cuda"))]
 fn load_cuda(
     _req: &BackendRequest<'_>,
-    _container: &File,
+    _container: &ContainerSet,
     _load_opts: &LoadOptions,
 ) -> Result<Engine, CudaLoadError> {
     Err(CudaLoadError::Failed(
@@ -2169,12 +2172,13 @@ mod tests {
         assert!(Cli::try_parse_from(argv).is_err());
     }
 
-    fn dummy_container() -> File {
+    fn dummy_container() -> ContainerSet {
         let mut w = mcf::Writer::new(std::io::Cursor::new(Vec::new())).expect("writer");
         w.write_section(SectionType::HF_CONFIG_JSON, 1, b"{}")
             .expect("cfg");
         w.finalise().expect("finalise");
-        File::from_bytes(w.into_inner().into_inner()).expect("parse")
+        let file = File::from_bytes(w.into_inner().into_inner()).expect("parse");
+        ContainerSet::from_file(file).expect("set")
     }
 
     #[test]
@@ -2580,7 +2584,7 @@ mod tests {
             mtp_steps: None,
             specache: None,
         };
-        let container = File::map(&model).expect("map");
+        let container = ContainerSet::map(&model).expect("map");
         let engine = load_engine(&req, &container, &LoadOptions::default())
             .expect("looped block-residual checkpoint must load on CUDA");
         assert!(

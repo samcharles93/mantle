@@ -15,10 +15,11 @@ use crate::aux_data::{AuxData, AuxKind};
 use crate::error::{McfError, Result};
 use crate::integrity::{
     Provenance, SIGNATURE_ENTRY_NAME, VerifyMode, file_sha256, hex_decode, hex_encode,
-    verify_container,
+    verify_container_set,
 };
 use crate::reader::File;
 use crate::section::SectionType;
+use crate::split::ContainerSet;
 
 /// Signature bundle schema version.
 pub const SIGNATURE_BUNDLE_VERSION: u32 = 1;
@@ -221,8 +222,8 @@ pub fn sign_container_file(
     provenance: Option<Provenance>,
 ) -> Result<SignatureBundle> {
     let path = mcf_path.as_ref();
-    let container = File::open(path)?;
-    let report = verify_container(&container, VerifyMode::Full)?;
+    let set = ContainerSet::open(path)?;
+    let report = verify_container_set(&set, VerifyMode::Full)?;
     let root_digest = report.root_digest.ok_or_else(|| {
         McfError::Signature(
             "container has no integrity.v1 section; pack/quantize with integrity enabled first"

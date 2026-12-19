@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 use mcf::{
-    File, IntegrityStatus, Provenance, SectionType, SignatureBundle, VerifyMode, VerifyReport,
-    file_sha256, parse_public_key, parse_secret_key, read_embedded_signature, sign_container_file,
-    verify_container, verify_signature_bundle,
+    ContainerSet, File, IntegrityStatus, Provenance, SectionType, SignatureBundle, VerifyMode,
+    VerifyReport, file_sha256, parse_public_key, parse_secret_key, read_embedded_signature,
+    sign_container_file, verify_container_set, verify_signature_bundle,
 };
 use serde::Serialize;
 
@@ -125,6 +125,8 @@ pub struct SignArgs {
 #[derive(Serialize)]
 struct VerifyJsonOutput {
     path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shards: Option<u32>,
     report: VerifyReport,
     /// Always `false` when `report.provenance` is present: provenance sits
     /// outside the integrity root and the signature.
@@ -188,7 +190,7 @@ fn load_signature_bundle(
 /// Verifies an already-mapped container during `mantle run` / `prepare_model`
 /// with zero overhead on inference loops.
 pub fn verify_for_run(
-    container: &File,
+    container: &ContainerSet,
     model_path: &Path,
     policy: VerifyPolicy,
     verify_key: Option<&str>,
@@ -198,13 +200,13 @@ pub fn verify_for_run(
         (VerifyPolicy::Auto | VerifyPolicy::Fast, false) => VerifyMode::Fast,
         (VerifyPolicy::Off, false) => return Ok(()),
     };
-    let report = verify_container(container, mode)?;
+    let report = verify_container_set(container, mode)?;
     if let Some(key_arg) = verify_key {
         let root_digest = report.root_digest.as_deref().ok_or_else(|| {
             Exit("error: --verify-key requires an integrity.v1 manifest in the container".into())
         })?;
         let (pk, _key_id) = load_public_key_arg(key_arg)?;
-        let bundle = load_signature_bundle(container, model_path, None)?;
+        let bundle = load_signature_bundle(container.primary(), model_path, None)?;
         verify_signature_bundle(&bundle, &pk, root_digest, Some(model_path))?;
     }
     Ok(())
@@ -214,14 +216,15 @@ pub fn verify_for_run(
 pub fn run_verify(mut args: VerifyArgs) -> Result<(), Box<dyn std::error::Error>> {
     let model = crate::required(args.model_pos.take(), args.model.take());
     let path = resolve_model_arg(Some(&model), args.models_path.as_deref())?;
-    let file = File::open(&path).map_err(|err| Exit(format!("error: open mcf: {err}")))?;
+    let set = ContainerSet::open(&path).map_err(|err| Exit(format!("error: open mcf: {err}")))?;
+    let file = set.primary();
 
     let mode = if args.fast && args.key.is_none() {
         VerifyMode::Fast
     } else {
         VerifyMode::Full
     };
-    let report = verify_container(&file, mode)?;
+    let report = verify_container_set(&set, mode)?;
     if (args.require_integrity || args.key.is_some()) && report.status == IntegrityStatus::Absent {
         return Err(Exit(
             "error: container does not carry an integrity.v1 manifest (re-pack or quantize with current mantle)"
@@ -239,7 +242,7 @@ pub fn run_verify(mut args: VerifyArgs) -> Result<(), Box<dyn std::error::Error>
             .as_deref()
             .ok_or_else(|| Exit("error: missing integrity.v1 root_digest".into()))?;
         let (pk, key_id) = load_public_key_arg(key_arg)?;
-        let bundle = load_signature_bundle(&file, &path, args.signature.as_deref())?;
+        let bundle = load_signature_bundle(file, &path, args.signature.as_deref())?;
         verify_signature_bundle(&bundle, &pk, root_digest, Some(&path))?;
         sig_verified = Some(true);
         sig_key_id = Some(key_id);
@@ -255,7 +258,7 @@ pub fn run_verify(mut args: VerifyArgs) -> Result<(), Box<dyn std::error::Error>
     }
 
     let template_warnings = if args.audit_template {
-        audit_chat_template(&file)
+        audit_chat_template(file)
     } else {
         Vec::new()
     };
@@ -263,6 +266,7 @@ pub fn run_verify(mut args: VerifyArgs) -> Result<(), Box<dyn std::error::Error>
     if args.json {
         let out = VerifyJsonOutput {
             path: path.display().to_string(),
+            shards: set.is_split().then(|| set.shard_count()),
             provenance_verified: report.provenance.as_ref().map(|_| false),
             report,
             file_sha256: computed_sha256,
@@ -278,6 +282,9 @@ pub fn run_verify(mut args: VerifyArgs) -> Result<(), Box<dyn std::error::Error>
         "Model:      {}",
         crate::text::sanitize_terminal(&path.display().to_string(), false)
     );
+    if set.is_split() {
+        println!("Shards:     {}", set.shard_count());
+    }
     match report.status {
         IntegrityStatus::VerifiedFull => {
             println!(

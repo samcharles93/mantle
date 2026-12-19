@@ -53,6 +53,7 @@ mod reader;
 mod safetensors;
 mod section;
 mod sign;
+mod split;
 mod tc;
 mod tensor_index;
 mod tq;
@@ -101,7 +102,7 @@ pub use integrity::{
     TENSOR_CHUNK_SIZE, VerifyMode, VerifyReport, build_integrity_from_file,
     build_integrity_from_slice, encode_integrity_aux_section, extract_chat_template_sha256,
     extract_preserved_aux_entries, file_sha256, read_aux_entry_bytes, read_integrity_metadata,
-    sha256_hex, verify_container,
+    sha256_hex, verify_container, verify_container_set,
 };
 pub use modelinfo::{
     Arch, ExtrasValue, KV_FLOAT32, KV_STRING, KV_UINT32, MODEL_INFO_VERSION_V1, ModelInfo,
@@ -137,6 +138,12 @@ pub use sign::{
     parse_secret_key, read_embedded_signature, sign_container_file, sign_subject,
     verify_signature_bundle,
 };
+pub use split::{
+    ContainerSet, MAX_SHARD_NAME_LEN, MAX_SPLIT_SHARDS, SPLIT_MANIFEST_FLAG_PRIMARY,
+    SPLIT_MANIFEST_HEADER_SIZE, SPLIT_MANIFEST_VERSION, SPLIT_MIN_MINOR, SplitManifest,
+    SplitShardEntry, compute_split_set_id, encode_split_manifest, parse_split_shard_name,
+    read_split_manifest, split_shard_filename, split_shard_stem,
+};
 pub use tc::{
     TC_BLOCK_SIZE, TC_LUT_I8, TC_LUT_SIZE, TC_RHT_SIGNS, TCPayloadLayout, apply_rht64_signs,
     decode_tc_block_codes, decode_tc_row, encode_tc_tensor, encode_tc_tensor_calibrated,
@@ -146,8 +153,9 @@ pub use tc::{
 };
 pub use tensor_index::{
     MAX_TENSOR_RANK, TENSOR_INDEX_ENTRY_SIZE, TENSOR_INDEX_FLAG_NAMES_UTF8,
-    TENSOR_INDEX_FLAG_SORTED_BY_NAME, TENSOR_INDEX_HEADER_SIZE, TENSOR_INDEX_VERSION, TensorIndex,
-    TensorIndexEntry, TensorIndexHeader, TensorIndexRecord, encode_tensor_index_section,
+    TENSOR_INDEX_FLAG_SHARDED, TENSOR_INDEX_FLAG_SORTED_BY_NAME, TENSOR_INDEX_HEADER_SIZE,
+    TENSOR_INDEX_VERSION, TensorIndex, TensorIndexEntry, TensorIndexHeader, TensorIndexRecord,
+    encode_tensor_index_section,
 };
 pub use tq::{
     TQ_SUPER_BYTES, TQ_SUPER_SIZE, TQPayloadLayout, decode_tq_row, decode_tq_row_codes,
@@ -159,6 +167,7 @@ pub use uq::{
     uq_dtype_for_bits, uq_payload_layout_for,
 };
 pub use validate::{
-    expected_tensor_size, validate_quant_index, validate_tensor_range, validate_tensor_store,
+    expected_tensor_size, validate_quant_index, validate_split_tensor_store, validate_tensor_range,
+    validate_tensor_store,
 };
 pub use writer::{SectionWriter, WriteTarget, Writer};

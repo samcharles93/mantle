@@ -40,6 +40,7 @@ Readers must reject unsupported major versions and any file whose header minor v
 - 0x0002: QuantInfo
 - 0x0003: TensorIndex
 - 0x0004: TensorData
+- 0x0005: SplitManifest (v1.7; optional, present only in split container sets)
 
 - 0x0100: HF config.json
 - 0x0101: HF generation_config.json
@@ -64,9 +65,9 @@ Readers MUST enforce the following invariants before trusting any section payloa
 - Header size for major version 1 MUST be 40 bytes (`HEADER_SIZE`).
 - Section types MUST be unique (no duplicate `SectionType` entries in the directory).
 - Non-empty sections MUST NOT overlap the header, the section directory, or one another.
-- `TensorIndex` sub-tables (`entries`, `dims`, `strings`) MUST start at or after offset 48 and MUST NOT overlap one another; tensor names MUST be non-empty and unique; `TENSOR_INDEX_FLAG_SORTED_BY_NAME` MUST be verified in strict ascending byte order; reserved bytes (`20..24`) MUST be zero.
-- Tensor payloads MUST lie strictly within `TensorData` and MUST NOT partially overlap (exact identical `(offset, size)` pairs are permitted for deduplicated tensors).
-- `QuantInfo` and `AudioTokenizer` sections MUST have no trailing bytes past their declared payload length.
+- `TensorIndex` sub-tables (`entries`, `dims`, `strings`) MUST start at or after offset 48 and MUST NOT overlap one another; tensor names MUST be non-empty and unique; `TENSOR_INDEX_FLAG_SORTED_BY_NAME` MUST be verified in strict ascending byte order; when `TENSOR_INDEX_FLAG_SHARDED` (bit 2, v1.7) is clear, entry bytes `20..24` are reserved and MUST be zero; when bit 2 is set, bytes `20..24` hold `u32 shard_index` indexing `SplitManifest` and `data_off` is an absolute file offset within that shard.
+- Tensor payloads MUST lie strictly within their shard's `TensorData` and MUST NOT partially overlap within a shard (exact identical `(shard_index, offset, size)` pairs are permitted for deduplicated tensors).
+- `QuantInfo`, `AudioTokenizer`, and `SplitManifest` sections MUST have no trailing bytes past their declared payload length.
 
 ### 0x0108 AuxData payload (version 1)
 
@@ -98,6 +99,51 @@ Standard entry names:
 - `signature.v1` (Kind = JSON): optional embedded Ed25519 signature bundle over `root_digest` (detached `.mcf.sig.json` bundles are preferred on registries so signing does not alter the file's LFS/Xet SHA-256).
 
 Verification policy (fast metadata check, full weight check, or required signature) is ALWAYS chosen by the runtime/caller and never inferred from the presence or absence of `0x0108`.
+
+### 0x0005 SplitManifest payload and split containers (v1.7)
+
+Split containers (introduced in **v1.7**, header minor version 7) allow large models to be partitioned across
+multiple files `<stem>-00001-of-0000N.mcf` .. `<stem>-0000N-of-0000N.mcf`. Single-file containers stay at their
+minimal required minor version and carry no `SplitManifest`. Split containers require `minor >= 7` in every shard's
+header.
+
+Every shard is a complete, valid MCF file:
+
+- **Shard 0 (primary, `-00001-of-0000N.mcf`)**: holds all metadata (`ModelInfo`, `QuantInfo`, `TensorIndex`, HF configs,
+  tokenizer, `AuxData`), the primary `SplitManifest`, and optionally `TensorData`.
+- **Shards 1..N-1 (secondary)**: hold `TensorData` and a compact `SplitManifest` identifying `set_id`, `shard_index`,
+  and `shard_count`. Tensors NEVER straddle shards.
+
+All numeric fields are little-endian; parsing must be bounds-checked and overflow-safe:
+
+```
+SplitManifestHeader (52 bytes)
+- u32 Version    = 1
+- u32 Flags      (bit 0 = PRIMARY; all other bits must be zero)
+- u8[32] SetID   (deterministic 32-byte identifier shared by every shard in the set)
+- u32 ShardIndex (0-based index of this shard; 0 when PRIMARY)
+- u32 ShardCount (>= 2, <= 99999)
+- u32 EntryCount (ShardCount when PRIMARY, 0 on secondary shards)
+
+SplitShardEntry (repeated EntryCount times in 0..ShardCount order; PRIMARY only)
+- u32 ShardIndex (must equal entry position)
+- u32 NameLen    (1..=256)
+- u64 FileSize   (0 for shard 0; exact byte length for shards 1..N-1)
+- u8[32] Sha256  (all-zero for shard 0; whole-file SHA-256 for shards 1..N-1)
+- u8[NameLen]    Name (UTF-8 basename only; no '/', '\', NUL, '.', or '..')
+- u8[pad]        Zero padding to next 8-byte boundary (verified zero on read)
+```
+
+Security and integrity rules for split sets:
+
+- Opening a secondary shard directly as a model root is rejected with a clear error pointing to shard 1.
+- Secondary shard filenames MUST be plain basenames in the same directory as shard 0; path separators and traversal
+  components are rejected.
+- Every secondary shard's `file_size`, `set_id`, `shard_index`, and `shard_count` are verified against shard 0's
+  `SplitManifest` before reading tensor payloads.
+- Because `integrity.v1` on shard 0 hashes `SplitManifest`, its `root_digest` (and any Ed25519 signature over it)
+  transitively binds every secondary shard's exact size and SHA-256. Full verification hashes secondary shards in
+  parallel and checks their SHA-256 digests against `SplitManifest`.
 
 ### 0x0107 Audio Tokenizer payload (version 1)
 

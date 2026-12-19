@@ -20,8 +20,9 @@ use crate::error::{McfError, Result};
 use crate::header::{CURRENT_MAJOR, HEADER_SIZE};
 use crate::reader::{File, read_exact_at_file, section_size_limit};
 use crate::section::{Section, SectionType};
+use crate::split::ContainerSet;
 use crate::tensor_index::TensorIndex;
-use crate::validate::validate_tensor_store;
+use crate::validate::{validate_split_tensor_store, validate_tensor_store};
 
 /// `AuxData` entry name for the container integrity manifest.
 pub const INTEGRITY_ENTRY_NAME: &str = "integrity.v1";
@@ -339,7 +340,11 @@ pub fn read_integrity_metadata(
 /// Validates container structure, tensor store invariants, and (when present)
 /// its `integrity.v1` cryptographic manifest.
 pub fn verify_container(file: &File, mode: VerifyMode) -> Result<VerifyReport> {
-    // Always verify tensor index + store consistency if a tensor index exists.
+    if file.section(SectionType::SPLIT_MANIFEST).is_some() {
+        return Err(McfError::InvalidInput(
+            "mcf: split container must be verified with verify_container_set",
+        ));
+    }
     if let Some(idx_sec) = file.section(SectionType::TENSOR_INDEX) {
         let max_idx = section_size_limit(SectionType::TENSOR_INDEX).unwrap_or(256 << 20);
         if file.data().is_some() {
@@ -352,7 +357,76 @@ pub fn verify_container(file: &File, mode: VerifyMode) -> Result<VerifyReport> {
             validate_tensor_store(file, &index)?;
         }
     }
+    verify_primary_integrity(file, mode)
+}
 
+/// Validates a single-file or split [`ContainerSet`], including all secondary
+/// shard sizes, `SplitManifest` bindings, and (in [`VerifyMode::Full`])
+/// SHA-256 digests of every secondary shard.
+pub fn verify_container_set(set: &ContainerSet, mode: VerifyMode) -> Result<VerifyReport> {
+    if !set.is_split() {
+        return verify_container(set.primary(), mode);
+    }
+    let primary = set.primary();
+    let idx_sec = primary
+        .section(SectionType::TENSOR_INDEX)
+        .ok_or(McfError::Corrupt("split container missing TensorIndex"))?;
+    let max_idx = section_size_limit(SectionType::TENSOR_INDEX).unwrap_or(256 << 20);
+    if primary.data().is_some() {
+        let idx_bytes = primary.section_data_bounded(idx_sec, max_idx)?;
+        let index = TensorIndex::parse(idx_bytes)?;
+        validate_split_tensor_store(set, &index)?;
+    } else {
+        let idx_bytes = primary.read_section_bounded(idx_sec, max_idx)?;
+        let index = TensorIndex::parse(&idx_bytes)?;
+        validate_split_tensor_store(set, &index)?;
+    }
+
+    if mode == VerifyMode::Full {
+        let manifest = set
+            .manifest()
+            .ok_or(McfError::Corrupt("split container missing SplitManifest"))?;
+        manifest
+            .shards
+            .par_iter()
+            .skip(1)
+            .try_for_each(|entry| -> Result<()> {
+                let shard = set.shard(entry.shard_index)?;
+                let got = hash_file_sha256_bytes(shard)?;
+                if got != entry.sha256 {
+                    return Err(McfError::Integrity(format!(
+                        "split shard {} ({}) SHA-256 mismatch (tampered or corrupted)",
+                        entry.shard_index + 1,
+                        entry.name
+                    )));
+                }
+                Ok(())
+            })?;
+    }
+
+    verify_primary_integrity(primary, mode)
+}
+
+fn hash_file_sha256_bytes(file: &File) -> Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    if let Some(data) = file.data() {
+        hasher.update(data);
+        return Ok(hasher.finalize().into());
+    }
+    const BUF_SIZE: u64 = 4 * 1024 * 1024;
+    let total = file.len();
+    let mut offset = 0u64;
+    let mut buf = vec![0u8; BUF_SIZE as usize];
+    while offset < total {
+        let chunk = (total - offset).min(BUF_SIZE) as usize;
+        file.read_range_into(offset, &mut buf[..chunk])?;
+        hasher.update(&buf[..chunk]);
+        offset += chunk as u64;
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn verify_primary_integrity(file: &File, mode: VerifyMode) -> Result<VerifyReport> {
     let chat_template_sha256 = extract_chat_template_sha256(file);
     let (manifest_opt, provenance) = read_integrity_metadata(file)?;
     let Some(manifest) = manifest_opt else {

@@ -198,6 +198,7 @@ fn golden_tensor_index_and_payloads() {
             name: tensor.name.clone(),
             dtype: DType(tensor.dtype),
             shape: tensor.shape.clone(),
+            shard_index: 0,
             data_off: tensor.data_off,
             data_size: tensor.data_size,
         })

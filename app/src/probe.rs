@@ -34,7 +34,7 @@ use mantle_engine::runner::Runner;
 use mantle_engine::taps;
 use mantle_kernels::gemm::quant::{QuantMat, dequantize_row};
 use mantle_tokenizer::from_mcf::TokenizerPaths;
-use mcf::{File, SectionType, TensorIndex};
+use mcf::{ContainerSet, SectionType, TensorIndex};
 use rayon::prelude::*;
 
 use crate::importance::{column_mean_squares, normalised};
@@ -256,7 +256,8 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     // Shape and dtype come from the tensor index, so the model is not loaded
     // twice.
-    let file = File::open(&model_path)?;
+    let set = ContainerSet::open(&model_path)?;
+    let file = set.primary();
     let index_section = file
         .section(SectionType::TENSOR_INDEX)
         .ok_or("probe: missing tensor index section")?;
@@ -265,7 +266,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         return Err("probe: empty tensor index section".into());
     }
     let index = TensorIndex::parse(&index_bytes)?;
-    let data_section = mcf::validate_tensor_store(&file, &index)?;
+    let data_sections = mcf::validate_split_tensor_store(&set, &index)?;
 
     let targets = quantizable_targets(&index, args.tensors.as_deref())?;
     let wanted: Vec<String> = targets.iter().map(|(name, _)| name.clone()).collect();
@@ -336,8 +337,8 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
             &methods,
             &statistics,
             &Store {
-                file: &file,
-                data_section: &data_section,
+                set: &set,
+                data_sections: &data_sections,
             },
         )
     });
@@ -436,8 +437,8 @@ struct Statistics {
 /// Where the source tensors are read from.
 #[derive(Clone, Copy)]
 struct Store<'a> {
-    file: &'a File,
-    data_section: &'a mcf::Section,
+    set: &'a ContainerSet,
+    data_sections: &'a [Option<mcf::Section>],
 }
 
 /// One tensor's outcome.
@@ -463,7 +464,7 @@ fn score(
     statistics: &Statistics,
     store: &Store<'_>,
 ) -> Result<Scored, ProbeError> {
-    let Store { file, data_section } = *store;
+    let Store { set, data_sections } = *store;
     let Some(tensor) = captured.get(name) else {
         return Ok(Scored::Unseen);
     };
@@ -475,7 +476,12 @@ fn score(
             tensor.cols
         )));
     }
-    let source = read_tensor_f32(file, info, name, data_section)?;
+    let shard = set.shard(info.shard_index)?;
+    let data_section = data_sections
+        .get(info.shard_index as usize)
+        .and_then(|s| s.as_ref())
+        .ok_or_else(|| ProbeError::from("probe: missing tensor data section"))?;
+    let source = read_tensor_f32(shard, info, name, data_section)?;
     if source.len() != tensor_rows * cols {
         return Ok(Scored::Skipped(format!(
             "{name}: source has the wrong element count"

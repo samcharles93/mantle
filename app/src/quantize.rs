@@ -12,18 +12,22 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 use mcf::{
-    AUX_DATA_VERSION, DType, FLAG_TENSOR_DATA_ALIGNED64, File, HessianFactor, Provenance,
-    QUANT_BLOCK_SIZE, QUANT_INFO_VERSION, QUANT_SUPER_SIZE, QuantDomain, QuantRecord, Section,
-    SectionType, TENSOR_INDEX_VERSION, TensorIndex, TensorIndexRecord, Writer,
-    build_integrity_from_file, encode_aux_data, encode_gq_tensor, encode_integrity_aux_section,
-    encode_k_tensor, encode_nq_tensor_calibrated, encode_nq_tensor_weighted, encode_q_tensor,
+    ContainerSet, DType, FLAG_TENSOR_DATA_ALIGNED64, File, HessianFactor, Provenance,
+    QUANT_BLOCK_SIZE, QUANT_SUPER_SIZE, QuantDomain, QuantRecord, Section, SectionType,
+    TensorIndex, TensorIndexRecord, Writer, encode_gq_tensor, encode_k_tensor,
+    encode_nq_tensor_calibrated, encode_nq_tensor_weighted, encode_q_tensor,
     encode_quant_info_section, encode_tc_tensor_calibrated, encode_tc_tensor_weighted,
-    encode_tensor_index_section, encode_tq_tensor_calibrated, encode_tq_tensor_weighted,
-    encode_uq_tensor, expected_tensor_size, extract_chat_template_sha256,
-    extract_preserved_aux_entries, gq_dtype, gq_name, nq_dtype, nq_name, read_integrity_metadata,
-    tc_dtype, tc_name, tq_dtype, tq_name, uq_dtype_for_bits, validate_tensor_range,
-    validate_tensor_store,
+    encode_tq_tensor_calibrated, encode_tq_tensor_weighted, encode_uq_tensor, expected_tensor_size,
+    extract_chat_template_sha256, gq_dtype, gq_name, nq_dtype, nq_name, read_integrity_metadata,
+    tc_dtype, tc_name, tq_dtype, tq_name, uq_dtype_for_bits, validate_split_tensor_store,
+    validate_tensor_range,
 };
+#[cfg(test)]
+use mcf::{
+    QUANT_INFO_VERSION, TENSOR_INDEX_VERSION, encode_tensor_index_section, validate_tensor_store,
+};
+
+use crate::split_out::SplitTracker;
 
 /// On-disk version of the rebuilt TensorData section.
 const QUANT_TENSOR_DATA_VERSION: u32 = 1;
@@ -240,6 +244,15 @@ pub struct QuantizeArgs {
     /// Reads tokenizer files from DIR or its `tokenizer-compat/` fallback.
     #[arg(long = "tokenizer-dir", value_name = "DIR", help_heading = "Container")]
     pub tokenizer_dir: Option<PathBuf>,
+
+    /// Split output into shards of at most SIZE bytes (e.g. 4G, 4GiB, 512M)
+    #[arg(
+        long = "split-size",
+        value_name = "SIZE",
+        value_parser = crate::split_out::parse_byte_size,
+        help_heading = "Container"
+    )]
+    pub split_size: Option<u64>,
 }
 
 /// Runs `mantle quantize`.
@@ -351,6 +364,7 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
         progress: PROGRESS,
         include_integrity: !args.no_integrity,
         tokenizer_dir: args.tokenizer_dir,
+        split_size: args.split_size,
     };
     run_quantize(&opts)
 }
@@ -972,6 +986,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
 pub(crate) struct TensorInfo {
     pub(crate) dtype: DType,
     pub(crate) shape: Vec<usize>,
+    pub(crate) shard_index: u32,
     pub(crate) data_off: u64,
     pub(crate) data_size: u64,
 }
@@ -1008,6 +1023,7 @@ pub(crate) fn tensor_info_at(
     Ok(TensorInfo {
         dtype: entry.dtype,
         shape,
+        shard_index: entry.shard_index,
         data_off: entry.data_off,
         data_size: entry.data_size,
     })
@@ -1294,6 +1310,7 @@ struct QuantizeOptions {
     progress: usize,
     include_integrity: bool,
     tokenizer_dir: Option<PathBuf>,
+    split_size: Option<u64>,
 }
 
 impl QuantizeOptions {
@@ -1307,7 +1324,8 @@ impl QuantizeOptions {
 }
 
 fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
-    let file = File::open(&opts.input)?;
+    let set = ContainerSet::open(&opts.input)?;
+    let file = set.primary();
 
     let index_section = file
         .section(SectionType::TENSOR_INDEX)
@@ -1318,7 +1336,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
         return Err(QuantizeError::invalid("mcf: empty tensor index section"));
     }
     let index = TensorIndex::parse(&index_bytes)?;
-    let data_section = validate_tensor_store(&file, &index)?;
+    let data_sections = validate_split_tensor_store(&set, &index)?;
 
     let names = sorted_tensors(&index)?;
 
@@ -1340,6 +1358,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
     };
 
     let (staged, output) = crate::staged::StagedOutput::create(&opts.output)?;
+    let mut tracker = SplitTracker::new(opts.output.clone(), staged, opts.split_size)?;
     let mut writer = Writer::new(output)?;
     // A per-tensor plan can pick a 64-byte-aligned dtype that the global
     // method does not, so check every method the plan can use.
@@ -1358,8 +1377,8 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
         writer.add_flags(FLAG_TENSOR_DATA_ALIGNED64)?;
     }
 
-    let prior_provenance = read_integrity_metadata(&file).ok().and_then(|(_, p)| p);
-    let mut chat_template_sha256 = extract_chat_template_sha256(&file);
+    let prior_provenance = read_integrity_metadata(file).ok().and_then(|(_, p)| p);
+    let mut chat_template_sha256 = extract_chat_template_sha256(file);
     let mut scratch = Vec::new();
 
     for section in file.sections() {
@@ -1367,7 +1386,8 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
             SectionType::TENSOR_INDEX
             | SectionType::TENSOR_DATA
             | SectionType::QUANT_INFO
-            | SectionType::AUX_DATA => {
+            | SectionType::AUX_DATA
+            | SectionType::SPLIT_MANIFEST => {
                 continue;
             }
             SectionType::TOKENIZER_JSON
@@ -1411,192 +1431,199 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
             prior_quant.insert(record.tensor_index as usize, record);
         }
     }
-    let mut carried_aligned64 = false;
 
-    let mut required_minor = 0u16;
-    {
-        let mut tensor_data =
-            writer.begin_section(SectionType::TENSOR_DATA, QUANT_TENSOR_DATA_VERSION)?;
+    let mut tensor_data =
+        writer.begin_section(SectionType::TENSOR_DATA, QUANT_TENSOR_DATA_VERSION)?;
 
-        for (position, &(name, source_position)) in names.iter().enumerate() {
-            if opts.progress > 0 && position % opts.progress == 0 {
-                eprintln!(
-                    "quantizing tensor progress={}/{} name={name}",
-                    position,
-                    names.len()
-                );
-            }
-
-            let info = tensor_info_at(&index, source_position)?;
-            let shape = shape_as_u64(&info.shape);
-
-            let mut method = opts.method.clone();
-            if let Some(assignments) = &opts.assignments {
-                method = assignments.method_for(name);
-            }
-            if let Some(upgraded) = recipe_plan.get(name) {
-                method = upgraded.clone();
-            }
-            // `keep` copies the payload unchanged, for leave-one-out tests.
-            let should_quantize = is_quantizable_shape(&info.shape)
-                && is_quantizable_dtype(info.dtype)
-                && !is_protected_tensor(name)
-                && !method.keep;
-            // A coded tensor can only be carried over: coding it again would
-            // round the already-rounded values a second time. Native NVFP4 and
-            // MXFP8 experts may be re-quantized, or carried over with any
-            // existing QuantInfo record preserved.
-            let carried = if info.dtype.requires_aligned64()
-                && !matches!(info.dtype, DType::NVFP4 | DType::MXFP8)
-            {
-                if !method.keep {
-                    return Err(QuantizeError::tensor(
-                        name,
-                        format!(
-                            "already quantized as {}; assign it keep to carry it over",
-                            info.dtype
-                        ),
-                    ));
-                }
-                Some(prior_quant.get(&source_position).copied().ok_or_else(|| {
-                    QuantizeError::tensor(name, "quantized without a QuantInfo record")
-                })?)
-            } else if matches!(info.dtype, DType::NVFP4 | DType::MXFP8) && !should_quantize {
-                prior_quant.get(&source_position).copied()
-            } else {
-                None
-            };
-
-            tensor_data.align(64)?;
-            let offset = tensor_data.current_abs_offset()?;
-            let (data_size, out_dtype, min_clip, max_clip) = if should_quantize {
-                let values = read_tensor_f32(&file, &info, name, &data_section)?;
-                let (rows, cols) = if info.shape.len() == 3 {
-                    let rows = info.shape[0]
-                        .checked_mul(info.shape[1])
-                        .ok_or_else(|| QuantizeError::tensor(name, "tensor row count overflow"))?;
-                    (rows, info.shape[2])
-                } else {
-                    (info.shape[0], info.shape[1])
-                };
-                let codebooks = opts
-                    .codebooks
-                    .as_ref()
-                    .and_then(|books| books.get(name))
-                    .map(Vec::as_slice);
-                let importance = opts
-                    .importance
-                    .as_ref()
-                    .and_then(|vectors| vectors.get(name))
-                    .map(Vec::as_slice);
-                if let Some(vector) = importance
-                    && vector.len() != cols
-                {
-                    return Err(QuantizeError::tensor(
-                        name,
-                        format!("importance has {} columns, the tensor {cols}", vector.len()),
-                    ));
-                }
-                let factor = match &opts.calibration {
-                    Some(calibration)
-                        if info.shape.len() == 2 && matches!(method.family, 'n' | 't') =>
-                    {
-                        calibration
-                            .factor(name, cols)
-                            .map_err(|err| QuantizeError::tensor(name, err.to_string()))?
-                    }
-                    Some(calibration) if info.shape.len() == 2 && method.family == 'c' => {
-                        calibration
-                            .factor_fwht64(name, cols)
-                            .map_err(|err| QuantizeError::tensor(name, err.to_string()))?
-                    }
-                    _ => None,
-                };
-                // Without an importance file, the diagonal the factor was
-                // built from is the same statistic.
-                let derived = match (importance, &factor) {
-                    (None, Some(factor)) => crate::importance::normalised(factor.diag()),
-                    _ => None,
-                };
-                let (payload, min_clip, max_clip) = quantize_tensor(
-                    name,
-                    values,
-                    rows,
-                    cols,
-                    &method,
-                    opts.min_clip,
-                    opts.max_clip,
-                    codebooks,
-                    importance.or(derived.as_deref()),
-                    factor.as_deref(),
-                )
-                .map_err(|err| match err {
-                    QuantizeError::Invalid(message) => QuantizeError::tensor(name, message),
-                    other => other,
-                })?;
-                let size = payload.len() as u64;
-                quantized_bytes = quantized_bytes.checked_add(size).ok_or_else(|| {
-                    QuantizeError::tensor(name, "quantized payload size overflow")
-                })?;
-                if let Some(budget) = opts.effective_budget()
-                    && quantized_bytes > budget
-                {
-                    return Err(QuantizeError::invalid(format!(
-                        "quantize: quantized payloads total {quantized_bytes} bytes after {name}, exceeding budget {budget} bytes"
-                    )));
-                }
-                tensor_data.write_all(&payload)?;
-                (size, method.dtype, min_clip, max_clip)
-            } else {
-                validate_payload(&info, name, &data_section)?;
-                crate::pack::copy_payload(
-                    &mut tensor_data,
-                    info.data_off,
-                    info.data_size,
-                    &mut scratch,
-                    |at, buf| file.read_range_into(at, buf),
-                )
-                .map_err(|source| QuantizeError::tensor_mcf(name, source))?;
-                carried_aligned64 |= info.dtype.requires_aligned64();
-                (info.data_size, info.dtype, 0.0, 0.0)
-            };
-
-            required_minor = required_minor.max(out_dtype.min_minor());
-            let tensor_index = records.len() as u32;
-            records.push(TensorIndexRecord {
-                name: name.to_owned(),
-                dtype: out_dtype,
-                shape,
-                data_off: offset,
-                data_size,
-            });
-
-            if let Some(record) = carried {
-                quant_records.push(QuantRecord {
-                    tensor_index,
-                    ..record
-                });
-            } else if should_quantize {
-                quant_records.push(QuantRecord {
-                    tensor_index,
-                    method: out_dtype.0 as u8,
-                    domain: QuantDomain::Weights as u8,
-                    block_size: method.block_size as u16,
-                    super_size: method.super_size as u16,
-                    min_clip,
-                    max_clip,
-                });
-            }
+    for (position, &(name, source_position)) in names.iter().enumerate() {
+        if opts.progress > 0 && position % opts.progress == 0 {
+            eprintln!(
+                "quantizing tensor progress={}/{} name={name}",
+                position,
+                names.len()
+            );
         }
 
-        tensor_data.end()?;
+        let info = tensor_info_at(&index, source_position)?;
+        let src_shard = set.shard(info.shard_index)?;
+        let src_data_section = data_sections
+            .get(info.shard_index as usize)
+            .and_then(|s| s.as_ref())
+            .ok_or_else(|| QuantizeError::invalid("mcf: missing tensor data section"))?;
+        let shape = shape_as_u64(&info.shape);
+
+        let mut method = opts.method.clone();
+        if let Some(assignments) = &opts.assignments {
+            method = assignments.method_for(name);
+        }
+        if let Some(upgraded) = recipe_plan.get(name) {
+            method = upgraded.clone();
+        }
+        // `keep` copies the payload unchanged, for leave-one-out tests.
+        let should_quantize = is_quantizable_shape(&info.shape)
+            && is_quantizable_dtype(info.dtype)
+            && !is_protected_tensor(name)
+            && !method.keep;
+        // A coded tensor can only be carried over: coding it again would
+        // round the already-rounded values a second time. Native NVFP4 and
+        // MXFP8 experts may be re-quantized, or carried over with any
+        // existing QuantInfo record preserved.
+        let carried = if info.dtype.requires_aligned64()
+            && !matches!(info.dtype, DType::NVFP4 | DType::MXFP8)
+        {
+            if !method.keep {
+                return Err(QuantizeError::tensor(
+                    name,
+                    format!(
+                        "already quantized as {}; assign it keep to carry it over",
+                        info.dtype
+                    ),
+                ));
+            }
+            Some(prior_quant.get(&source_position).copied().ok_or_else(|| {
+                QuantizeError::tensor(name, "quantized without a QuantInfo record")
+            })?)
+        } else if matches!(info.dtype, DType::NVFP4 | DType::MXFP8) && !should_quantize {
+            prior_quant.get(&source_position).copied()
+        } else {
+            None
+        };
+
+        let (data_size, out_dtype, min_clip, max_clip, offset) = if should_quantize {
+            let values = read_tensor_f32(src_shard, &info, name, src_data_section)?;
+            let (rows, cols) = if info.shape.len() == 3 {
+                let rows = info.shape[0]
+                    .checked_mul(info.shape[1])
+                    .ok_or_else(|| QuantizeError::tensor(name, "tensor row count overflow"))?;
+                (rows, info.shape[2])
+            } else {
+                (info.shape[0], info.shape[1])
+            };
+            let codebooks = opts
+                .codebooks
+                .as_ref()
+                .and_then(|books| books.get(name))
+                .map(Vec::as_slice);
+            let importance = opts
+                .importance
+                .as_ref()
+                .and_then(|vectors| vectors.get(name))
+                .map(Vec::as_slice);
+            if let Some(vector) = importance
+                && vector.len() != cols
+            {
+                return Err(QuantizeError::tensor(
+                    name,
+                    format!("importance has {} columns, the tensor {cols}", vector.len()),
+                ));
+            }
+            let factor = match &opts.calibration {
+                Some(calibration)
+                    if info.shape.len() == 2 && matches!(method.family, 'n' | 't') =>
+                {
+                    calibration
+                        .factor(name, cols)
+                        .map_err(|err| QuantizeError::tensor(name, err.to_string()))?
+                }
+                Some(calibration) if info.shape.len() == 2 && method.family == 'c' => calibration
+                    .factor_fwht64(name, cols)
+                    .map_err(|err| QuantizeError::tensor(name, err.to_string()))?,
+                _ => None,
+            };
+            // Without an importance file, the diagonal the factor was
+            // built from is the same statistic.
+            let derived = match (importance, &factor) {
+                (None, Some(factor)) => crate::importance::normalised(factor.diag()),
+                _ => None,
+            };
+            let (payload, min_clip, max_clip) = quantize_tensor(
+                name,
+                values,
+                rows,
+                cols,
+                &method,
+                opts.min_clip,
+                opts.max_clip,
+                codebooks,
+                importance.or(derived.as_deref()),
+                factor.as_deref(),
+            )
+            .map_err(|err| match err {
+                QuantizeError::Invalid(message) => QuantizeError::tensor(name, message),
+                other => other,
+            })?;
+            let size = payload.len() as u64;
+            quantized_bytes = quantized_bytes
+                .checked_add(size)
+                .ok_or_else(|| QuantizeError::tensor(name, "quantized payload size overflow"))?;
+            if let Some(budget) = opts.effective_budget()
+                && quantized_bytes > budget
+            {
+                return Err(QuantizeError::invalid(format!(
+                    "quantize: quantized payloads total {quantized_bytes} bytes after {name}, exceeding budget {budget} bytes"
+                )));
+            }
+            if tracker.needs_roll(tensor_data.current_abs_offset()?, 64, size) {
+                tensor_data.end()?;
+                writer = tracker.advance_shard(writer)?;
+                tensor_data =
+                    writer.begin_section(SectionType::TENSOR_DATA, QUANT_TENSOR_DATA_VERSION)?;
+            }
+            tensor_data.align(64)?;
+            let offset = tensor_data.current_abs_offset()?;
+            tensor_data.write_all(&payload)?;
+            (size, method.dtype, min_clip, max_clip, offset)
+        } else {
+            validate_payload(&info, name, src_data_section)?;
+            if tracker.needs_roll(tensor_data.current_abs_offset()?, 64, info.data_size) {
+                tensor_data.end()?;
+                writer = tracker.advance_shard(writer)?;
+                tensor_data =
+                    writer.begin_section(SectionType::TENSOR_DATA, QUANT_TENSOR_DATA_VERSION)?;
+            }
+            tensor_data.align(64)?;
+            let offset = tensor_data.current_abs_offset()?;
+            crate::pack::copy_payload(
+                &mut tensor_data,
+                info.data_off,
+                info.data_size,
+                &mut scratch,
+                |at, buf| src_shard.read_range_into(at, buf),
+            )
+            .map_err(|source| QuantizeError::tensor_mcf(name, source))?;
+            (info.data_size, info.dtype, 0.0, 0.0, offset)
+        };
+
+        tracker.record_tensor(out_dtype);
+        let tensor_index = records.len() as u32;
+        records.push(TensorIndexRecord {
+            name: name.to_owned(),
+            dtype: out_dtype,
+            shape,
+            shard_index: tracker.current_shard(),
+            data_off: offset,
+            data_size,
+        });
+
+        if let Some(record) = carried {
+            quant_records.push(QuantRecord {
+                tensor_index,
+                ..record
+            });
+        } else if should_quantize {
+            quant_records.push(QuantRecord {
+                tensor_index,
+                method: out_dtype.0 as u8,
+                domain: QuantDomain::Weights as u8,
+                block_size: method.block_size as u16,
+                super_size: method.super_size as u16,
+                min_clip,
+                max_clip,
+            });
+        }
     }
-    if carried_aligned64 {
-        writer.add_flags(FLAG_TENSOR_DATA_ALIGNED64)?;
-    }
-    // Raised from the dtypes actually written, kept ones included, so an
-    // older reader refuses only files whose tensors it cannot decode.
-    writer.require_minor(required_minor)?;
+
+    tensor_data.end()?;
 
     if let Some(budget) = opts.effective_budget() {
         if quantized_bytes > budget {
@@ -1607,46 +1634,31 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<(), QuantizeError> {
         eprintln!("quantized payload budget used={quantized_bytes} budget={budget}");
     }
 
-    let index_payload = encode_tensor_index_section(&records)?;
-    writer.write_section(
-        SectionType::TENSOR_INDEX,
-        TENSOR_INDEX_VERSION,
-        &index_payload,
-    )?;
-
     let quant_payload = encode_quant_info_section(&quant_records)?;
-    writer.write_section(SectionType::QUANT_INFO, QUANT_INFO_VERSION, &quant_payload)?;
-
-    let preserved_aux = extract_preserved_aux_entries(&file)?;
-    if opts.include_integrity {
-        let verify_handle = std::fs::File::open(staged.path())?;
-        let manifest = build_integrity_from_file(
-            &verify_handle,
-            writer.minor(),
-            writer.flags(),
-            writer.sections(),
-        )?;
-        let provenance = Provenance {
-            source_repo: prior_provenance
-                .as_ref()
-                .and_then(|p| p.source_repo.clone()),
-            source_revision: prior_provenance
-                .as_ref()
-                .and_then(|p| p.source_revision.clone()),
-            tool: Some(format!("mantle {}", env!("CARGO_PKG_VERSION"))),
-            operation: Some("quantize".to_string()),
-            quant_method: Some(opts.provenance_method.clone()),
-            chat_template_sha256,
-        };
-        let aux = encode_integrity_aux_section(&manifest, Some(&provenance), &preserved_aux)?;
-        writer.write_section(SectionType::AUX_DATA, AUX_DATA_VERSION, &aux)?;
-    } else if !preserved_aux.is_empty() {
-        let aux = encode_aux_data(&preserved_aux)?;
-        writer.write_section(SectionType::AUX_DATA, AUX_DATA_VERSION, &aux)?;
+    let preserved_aux = mcf::extract_preserved_aux_entries(file)?;
+    let provenance = Provenance {
+        source_repo: prior_provenance
+            .as_ref()
+            .and_then(|p| p.source_repo.clone()),
+        source_revision: prior_provenance
+            .as_ref()
+            .and_then(|p| p.source_revision.clone()),
+        tool: Some(format!("mantle {}", env!("CARGO_PKG_VERSION"))),
+        operation: Some("quantize".to_string()),
+        quant_method: Some(opts.provenance_method.clone()),
+        chat_template_sha256,
+    };
+    let committed = tracker.finalise_all(
+        writer,
+        &records,
+        Some(&quant_payload),
+        &preserved_aux,
+        opts.include_integrity,
+        Some(&provenance),
+    )?;
+    if committed.len() > 1 {
+        eprintln!("quantize: wrote {} split shards", committed.len());
     }
-
-    writer.finalise()?;
-    staged.commit()?;
     Ok(())
 }
 
@@ -2041,6 +2053,7 @@ mod tests {
                 name: "layers.0.mlp.experts.gate_up_proj".to_string(),
                 dtype: DType::NVFP4,
                 shape: shape.to_vec(),
+                shard_index: 0,
                 data_off: nv_off,
                 data_size: nv_payload.len() as u64,
             },
@@ -2048,6 +2061,7 @@ mod tests {
                 name: "layers.20.mlp.experts.down_proj".to_string(),
                 dtype: DType::MXFP8,
                 shape: shape.to_vec(),
+                shard_index: 0,
                 data_off: mx_off,
                 data_size: mx_payload.len() as u64,
             },
@@ -2095,6 +2109,7 @@ mod tests {
             no_integrity: false,
             tokenizer_dir: None,
             only: Vec::new(),
+            split_size: None,
         })
         .expect("quantize rank3 native experts");
 
@@ -2158,6 +2173,7 @@ mod tests {
                 name: "model.layers.0.conv.conv.weight".to_string(),
                 dtype: DType::BF16,
                 shape: conv_shape.to_vec(),
+                shard_index: 0,
                 data_off: conv_off,
                 data_size: conv_bytes.len() as u64,
             },
@@ -2165,6 +2181,7 @@ mod tests {
                 name: "model.layers.0.self_attn.q_proj.weight".to_string(),
                 dtype: DType::BF16,
                 shape: proj_shape.to_vec(),
+                shard_index: 0,
                 data_off: proj_off,
                 data_size: proj_bytes.len() as u64,
             },
@@ -2198,6 +2215,7 @@ mod tests {
             no_integrity: false,
             tokenizer_dir: None,
             only: Vec::new(),
+            split_size: None,
         })
         .expect("quantize preserves conv kernel");
 
@@ -2263,6 +2281,7 @@ mod tests {
             name: name.to_string(),
             dtype: DType::BF16,
             shape: vec![rows as u64, cols as u64],
+            shard_index: 0,
             data_off: off,
             data_size: bytes.len() as u64,
         }];
@@ -2385,6 +2404,7 @@ mod tests {
                 no_integrity: true,
                 tokenizer_dir: None,
                 only: Vec::new(),
+                split_size: None,
             })
             .map(|()| {
                 let file = mcf::File::map(&dst).expect("open dst");
@@ -2448,6 +2468,7 @@ mod tests {
             name: "model.layers.0.mlp.up_proj.weight".to_string(),
             dtype: DType::BF16,
             shape: shape.to_vec(),
+            shard_index: 0,
             data_off: off,
             data_size: bytes.len() as u64,
         }];
@@ -2501,6 +2522,7 @@ mod tests {
                 no_integrity: false,
                 tokenizer_dir: None,
                 only: Vec::new(),
+                split_size: None,
             })
             .unwrap_or_else(|err| panic!("quantize {method}: {err}"));
             let out = mcf::File::map(&dst).expect("open dst");
@@ -2545,6 +2567,7 @@ mod tests {
             no_integrity: false,
             tokenizer_dir: None,
             only: Vec::new(),
+            split_size: None,
         })
     }
 
@@ -2644,6 +2667,7 @@ mod tests {
             no_integrity: false,
             tokenizer_dir: Some(tok_dir),
             only: Vec::new(),
+            split_size: None,
         })
         .expect("quantize with tokenizer dir");
 
@@ -2716,6 +2740,7 @@ mod tests {
                 name: "model.layers.0.mlp.up_proj.weight".to_string(),
                 dtype: DType::BF16,
                 shape: shape.to_vec(),
+                shard_index: 0,
                 data_off: a_off,
                 data_size: a_bytes.len() as u64,
             },
@@ -2723,6 +2748,7 @@ mod tests {
                 name: "model.layers.0.ple.ngram_embedding.shard_0.weight".to_string(),
                 dtype: DType::BF16,
                 shape: shape.to_vec(),
+                shard_index: 0,
                 data_off: b_off,
                 data_size: b_bytes.len() as u64,
             },
@@ -2757,6 +2783,7 @@ mod tests {
             no_integrity: true,
             tokenizer_dir: None,
             only: vec!["*.mlp.*".to_string()],
+            split_size: None,
         })
         .expect("pass 1");
 
@@ -2801,6 +2828,7 @@ mod tests {
             no_integrity: false,
             tokenizer_dir: None,
             only: vec!["*ngram_embedding.shard_*".to_string()],
+            split_size: None,
         })
         .expect("pass 2");
 
@@ -2863,6 +2891,7 @@ mod tests {
             no_integrity: false,
             tokenizer_dir: None,
             only: vec!["*nonexistent*".to_string()],
+            split_size: None,
         })
         .expect_err("unmatched pattern must fail");
         assert!(err.to_string().contains("matched no tensors"), "{err}");
@@ -2888,6 +2917,7 @@ mod tests {
             no_integrity: false,
             tokenizer_dir: None,
             only: vec!["*".to_string()],
+            split_size: None,
         })
         .expect_err("--only with --recipe mixed must fail");
         assert!(
@@ -2944,6 +2974,7 @@ mod tests {
                 name: "layers.0.mlp.experts.gate_up_proj".to_string(),
                 dtype: DType::NVFP4,
                 shape: shape.to_vec(),
+                shard_index: 0,
                 data_off: nv_off,
                 data_size: nv_payload.len() as u64,
             },
@@ -2951,6 +2982,7 @@ mod tests {
                 name: "layers.1.mlp.experts.down_proj".to_string(),
                 dtype: DType::MXFP8,
                 shape: shape.to_vec(),
+                shard_index: 0,
                 data_off: mx_off,
                 data_size: mx_payload.len() as u64,
             },
@@ -3219,6 +3251,7 @@ mod tests {
                 name: (*name).to_string(),
                 dtype: *dtype,
                 shape: shape.clone(),
+                shard_index: 0,
                 data_off: off,
                 data_size: bytes.len() as u64,
             });
@@ -3259,6 +3292,7 @@ mod tests {
                 no_integrity: false,
                 tokenizer_dir: None,
                 only: Vec::new(),
+                split_size: None,
             })
             .unwrap_or_else(|err| panic!("quantize {method}/{recipe}: {err}"));
 
@@ -3337,6 +3371,7 @@ mod tests {
             no_integrity: false,
             tokenizer_dir: None,
             only: Vec::new(),
+            split_size: None,
         })
         .expect("quantize tiny sigma");
         let out = File::map(&tiny_dst).expect("map tiny dst");

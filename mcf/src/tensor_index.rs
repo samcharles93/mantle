@@ -21,6 +21,8 @@ pub const MAX_TENSOR_RANK: u32 = 16;
 pub const TENSOR_INDEX_FLAG_SORTED_BY_NAME: u32 = 1 << 0;
 /// Names are valid UTF-8 (advisory).
 pub const TENSOR_INDEX_FLAG_NAMES_UTF8: u32 = 1 << 1;
+/// Entries carry a 0-based `shard_index` in bytes `20..24` (MCF v1.7).
+pub const TENSOR_INDEX_FLAG_SHARDED: u32 = 1 << 2;
 
 /// Parsed tensor index header. Offsets are relative to the section payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +45,9 @@ pub struct TensorIndexEntry {
     pub dtype: DType,
     pub rank: u32,
     pub dim_off: u32,
-    /// Absolute file offset, not section-relative.
+    /// 0-based shard index when `TENSOR_INDEX_FLAG_SHARDED` is set; 0 otherwise.
+    pub shard_index: u32,
+    /// Absolute file offset within `shard_index`, not section-relative.
     pub data_off: u64,
     pub data_size: u64,
 }
@@ -54,6 +58,7 @@ pub struct TensorIndexRecord {
     pub name: String,
     pub dtype: DType,
     pub shape: Vec<u64>,
+    pub shard_index: u32,
     pub data_off: u64,
     pub data_size: u64,
 }
@@ -190,6 +195,10 @@ impl<'a> TensorIndex<'a> {
 
     pub fn is_sorted_by_name(&self) -> bool {
         self.header.flags & TENSOR_INDEX_FLAG_SORTED_BY_NAME != 0
+    }
+
+    pub fn is_sharded(&self) -> bool {
+        self.header.flags & TENSOR_INDEX_FLAG_SHARDED != 0
     }
 
     pub fn entry(&self, index: usize) -> Result<TensorIndexEntry> {
@@ -362,8 +371,8 @@ impl<'a> TensorIndex<'a> {
         let dtype_raw = le::u32_at(raw, 8).ok_or(McfError::Corrupt("tensor entry truncated"))?;
         let dtype = u16::try_from(dtype_raw)
             .map_err(|_| McfError::Corrupt("tensor dtype does not fit u16"))?;
-        let reserved = le::u32_at(raw, 20).ok_or(McfError::Corrupt("tensor entry truncated"))?;
-        if reserved != 0 {
+        let shard_index = le::u32_at(raw, 20).ok_or(McfError::Corrupt("tensor entry truncated"))?;
+        if !self.is_sharded() && shard_index != 0 {
             return Err(McfError::Corrupt(
                 "tensor entry reserved bytes are not zero",
             ));
@@ -374,6 +383,7 @@ impl<'a> TensorIndex<'a> {
             dtype: DType(dtype),
             rank: le::u32_at(raw, 12).ok_or(McfError::Corrupt("tensor entry truncated"))?,
             dim_off: le::u32_at(raw, 16).ok_or(McfError::Corrupt("tensor entry truncated"))?,
+            shard_index,
             data_off: le::u64_at(raw, 24).ok_or(McfError::Corrupt("tensor entry truncated"))?,
             data_size: le::u64_at(raw, 32).ok_or(McfError::Corrupt("tensor entry truncated"))?,
         })
@@ -440,11 +450,13 @@ pub fn encode_tensor_index_section(records: &[TensorIndexRecord]) -> Result<Vec<
             dtype: record.dtype,
             rank,
             dim_off,
+            shard_index: record.shard_index,
             data_off: record.data_off,
             data_size: record.data_size,
         });
     }
 
+    let is_sharded = entries.iter().any(|e| e.shard_index != 0);
     let entries_off = TENSOR_INDEX_HEADER_SIZE as u64;
     let dims_off = entries_off
         .checked_add(
@@ -467,9 +479,13 @@ pub fn encode_tensor_index_section(records: &[TensorIndexRecord]) -> Result<Vec<
     let total = usize::try_from(total)
         .map_err(|_| McfError::InvalidInput("mcf: tensor index too large for this platform"))?;
 
+    let mut flags = TENSOR_INDEX_FLAG_SORTED_BY_NAME | TENSOR_INDEX_FLAG_NAMES_UTF8;
+    if is_sharded {
+        flags |= TENSOR_INDEX_FLAG_SHARDED;
+    }
     let header = TensorIndexHeader {
         version: TENSOR_INDEX_VERSION,
-        flags: TENSOR_INDEX_FLAG_SORTED_BY_NAME | TENSOR_INDEX_FLAG_NAMES_UTF8,
+        flags,
         tensor_count: u32::try_from(entries.len())
             .map_err(|_| McfError::InvalidInput("mcf: too many tensor records"))?,
         dims_count: u32::try_from(dims.len())
@@ -510,6 +526,8 @@ pub fn encode_tensor_index_section(records: &[TensorIndexRecord]) -> Result<Vec<
         le::set_u32(&mut out, offset + 12, entry.rank)
             .ok_or(McfError::InvalidInput("mcf: tensor index too large"))?;
         le::set_u32(&mut out, offset + 16, entry.dim_off)
+            .ok_or(McfError::InvalidInput("mcf: tensor index too large"))?;
+        le::set_u32(&mut out, offset + 20, entry.shard_index)
             .ok_or(McfError::InvalidInput("mcf: tensor index too large"))?;
         le::set_u64(&mut out, offset + 24, entry.data_off)
             .ok_or(McfError::InvalidInput("mcf: tensor index too large"))?;

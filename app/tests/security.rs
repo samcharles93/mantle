@@ -142,6 +142,7 @@ fn hostile_hf_config_layer_bomb_is_rejected_before_allocating() {
         name: "dummy".to_string(),
         dtype: DType::F32,
         shape: vec![4],
+        shard_index: 0,
         data_off: off,
         data_size: 16,
     }])

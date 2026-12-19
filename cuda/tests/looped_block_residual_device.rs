@@ -998,6 +998,7 @@ fn rewrite_inkling_native_experts(src_path: &Path, dst_path: &Path, format: Expe
                     name: name.to_string(),
                     dtype,
                     shape: new_shape,
+                    shard_index: 0,
                     data_off,
                     data_size: payload.len() as u64,
                 });
@@ -1007,6 +1008,7 @@ fn rewrite_inkling_native_experts(src_path: &Path, dst_path: &Path, format: Expe
                     name: name.to_string(),
                     dtype: entry.dtype,
                     shape,
+                    shard_index: 0,
                     data_off,
                     data_size: raw.len() as u64,
                 });

@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
-use mcf::{File, SectionType, TensorIndex};
+use mcf::{ContainerSet, SectionType, TensorIndex};
 
 /// Arguments for `mantle allocate`.
 #[derive(Args, Debug)]
@@ -834,13 +834,14 @@ fn refine_joint_kl(
             .map_err(|e| -> Box<dyn std::error::Error> { e })?;
     let reference = crate::compare::score_reference_windows(&mut runner, &windows)?;
 
-    let file = File::open(model_path)?;
+    let set = ContainerSet::open(model_path)?;
+    let file = set.primary();
     let index_section = file
         .section(SectionType::TENSOR_INDEX)
         .ok_or("allocate: missing tensor index section")?;
     let index_bytes = file.read_section(index_section)?;
     let index = TensorIndex::parse(&index_bytes)?;
-    let data_section = mcf::validate_tensor_store(&file, &index)?;
+    let data_sections = mcf::validate_split_tensor_store(&set, &index)?;
 
     let mut tensor_infos: HashMap<String, crate::quantize::TensorInfo> = HashMap::new();
     for entry in entries {
@@ -880,7 +881,12 @@ fn refine_joint_kl(
                 payloads.push(hit.clone());
                 continue;
             }
-            let source = crate::quantize::read_tensor_f32(&file, info, name, &data_section)?;
+            let shard = set.shard(info.shard_index)?;
+            let data_section = data_sections
+                .get(info.shard_index as usize)
+                .and_then(|s| s.as_ref())
+                .ok_or("allocate: missing tensor data section")?;
+            let source = crate::quantize::read_tensor_f32(shard, info, name, data_section)?;
             let payload = crate::probe_kl::encode_candidate(
                 name,
                 info,
@@ -918,7 +924,7 @@ fn refine_joint_kl(
     #[cfg(feature = "cuda")]
     let cuda_mapped = if args.refine_backend == "cuda" {
         let _probe = mantle_cuda::Cuda::new()?;
-        let mapped = File::map(model_path)?;
+        let mapped = ContainerSet::map(model_path)?;
         let label = model_path.display().to_string();
         let dev_opts = mantle_cuda::DeviceOptions {
             max_context: args.refine_tokens + 1,
@@ -942,7 +948,7 @@ fn refine_joint_kl(
                 cache_type: mantle_engine::kv::KvDtype::F16,
                 ..mantle_engine::loader::LoadOptions::default()
             };
-            let mut dev_inst = mantle_engine::loader::load_model_from_file(
+            let mut dev_inst = mantle_engine::loader::load_model_from_set(
                 mapped,
                 label,
                 dev_opts.max_context,

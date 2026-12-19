@@ -2,17 +2,47 @@
 
 use super::*;
 
+fn device_load_options(options: &DeviceOptions) -> Result<LoadOptions, DeviceError> {
+    if options.max_context == 0 {
+        return Err(unsupported("max_context must be greater than zero"));
+    }
+    Ok(LoadOptions {
+        // Device weights upload straight from the container mapping: neither
+        // the CPU int8 quant cache nor the CPU 4-bit repack is read here.
+        build_quant_cache: false,
+        cache_q8: false,
+        cache_type: match options.kv_type {
+            DeviceKvType::F16 => KvDtype::F16,
+            DeviceKvType::Q8 => KvDtype::Q8,
+        },
+        disable_swa: options.disable_swa,
+        load_mtp: options.mtp,
+    })
+}
+
 impl DeviceModel {
-    /// Load `path`, plan residency, upload every weight once and allocate the
-    /// KV cache and scratch buffers.
+    /// Load `path` (single-file or split container), plan residency, upload
+    /// every weight once and allocate the KV cache and scratch buffers.
     pub fn load(
         cuda: Cuda,
         path: impl AsRef<Path>,
         options: &DeviceOptions,
     ) -> Result<Self, DeviceError> {
         let path = path.as_ref();
-        let file = mcf::File::map(path).map_err(LoadError::from)?;
-        Self::load_from_file(cuda, &file, &path.display().to_string(), options)
+        let set = mcf::ContainerSet::map(path).map_err(LoadError::from)?;
+        Self::load_from_set(cuda, &set, &path.display().to_string(), options)
+    }
+
+    /// Load from an already-mapped single-file or split [`mcf::ContainerSet`].
+    pub fn load_from_set(
+        cuda: Cuda,
+        set: &mcf::ContainerSet,
+        label: &str,
+        options: &DeviceOptions,
+    ) -> Result<Self, DeviceError> {
+        let load_options = device_load_options(options)?;
+        let instance = loader::load_model_from_set(set, label, options.max_context, &load_options)?;
+        Self::from_instance(cuda, instance, options)
     }
 
     /// Load from an already-mapped [`mcf::File`] without reopening the path.
@@ -22,21 +52,7 @@ impl DeviceModel {
         label: &str,
         options: &DeviceOptions,
     ) -> Result<Self, DeviceError> {
-        if options.max_context == 0 {
-            return Err(unsupported("max_context must be greater than zero"));
-        }
-        let load_options = LoadOptions {
-            // Device weights upload straight from the container mapping: neither
-            // the CPU int8 quant cache nor the CPU 4-bit repack is read here.
-            build_quant_cache: false,
-            cache_q8: false,
-            cache_type: match options.kv_type {
-                DeviceKvType::F16 => KvDtype::F16,
-                DeviceKvType::Q8 => KvDtype::Q8,
-            },
-            disable_swa: options.disable_swa,
-            load_mtp: options.mtp,
-        };
+        let load_options = device_load_options(options)?;
         let instance =
             loader::load_model_from_file(file, label, options.max_context, &load_options)?;
         Self::from_instance(cuda, instance, options)

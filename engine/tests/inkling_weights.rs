@@ -123,6 +123,7 @@ fn a_container_with_an_expert_companion_is_refused() {
             name: name.to_string(),
             dtype: DType::F32,
             shape: vec![1],
+            shard_index: 0,
             data_off: offset,
             data_size: 4,
         }];

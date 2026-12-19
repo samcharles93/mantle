@@ -46,13 +46,16 @@ impl ModelInfo {
     }
 }
 
-/// A file name without `.mcf`.
+/// A file name without `.mcf` (and without any `-00001-of-0000N` split suffix).
 pub fn model_name(path: &Path) -> String {
     let name = path
         .file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned();
+    if let Some((stem, _, _)) = mcf::parse_split_shard_name(&name) {
+        return stem.to_string();
+    }
     match name.len().checked_sub(4) {
         Some(cut) if name[cut..].eq_ignore_ascii_case(".mcf") => name[..cut].to_string(),
         _ => name,
@@ -163,7 +166,15 @@ pub fn describe(path: &Path) -> ModelInfo {
 }
 
 pub fn describe_open(path: &Path, file: &File, hf_bytes: &[u8]) -> (ModelInfo, HfConfigSummary) {
-    let mut info = file_info(path, file.len());
+    let total_size = match mcf::read_split_manifest(file) {
+        Ok(Some(manifest)) if manifest.is_primary() => manifest
+            .shards
+            .iter()
+            .skip(1)
+            .fold(file.len(), |acc, s| acc.saturating_add(s.file_size)),
+        _ => file.len(),
+    };
+    let mut info = file_info(path, total_size);
     let hf = parse_hf_config(hf_bytes);
     let raw: serde_json::Value = serde_json::from_slice(hf_bytes).unwrap_or_default();
     info.arch = crate::text::sanitize_terminal(&hf.model_type, false).into_owned();

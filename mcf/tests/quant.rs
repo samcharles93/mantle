@@ -723,6 +723,7 @@ fn quant_info_tolerates_unknown_future_method_on_read_but_rejects_on_write() {
             name: "future.weight".to_string(),
             dtype: tensor_dtype,
             shape: vec![4, 32],
+            shard_index: 0,
             data_off: off,
             data_size: 96,
         }])
@@ -781,6 +782,7 @@ fn build_int_container(
         name: "act".to_string(),
         dtype,
         shape,
+        shard_index: 0,
         data_off: off,
         data_size: payload_size,
     }])

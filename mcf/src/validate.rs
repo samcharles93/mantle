@@ -15,7 +15,8 @@ use crate::quant_payload::{int_payload_size, quant_payload_size};
 use crate::quantinfo::{QuantDomain, QuantInfo};
 use crate::reader::File;
 use crate::section::{Section, SectionType};
-use crate::tensor_index::TensorIndex;
+use crate::split::{ContainerSet, SPLIT_MIN_MINOR};
+use crate::tensor_index::{TensorIndex, TensorIndexEntry};
 
 /// Validates cross-section quantization invariants between the file header,
 /// tensor index, and optional `QuantInfo` section.
@@ -114,38 +115,33 @@ pub fn validate_quant_index(
     Ok(())
 }
 
-/// Validates a container's tensor-store sections against a parsed tensor index
-/// and returns its [`SectionType::TENSOR_DATA`] directory entry.
-///
-/// Requires `TensorData` to exist; if `QuantInfo` is present it must be
-/// non-empty and parse cleanly; and [`validate_quant_index`] must pass. Works
-/// on both memory-mapped/in-memory and file-backed containers without copying
-/// resident bytes.
-pub fn validate_tensor_store(file: &File, index: &TensorIndex<'_>) -> Result<Section> {
-    let data_section = *file
-        .section(SectionType::TENSOR_DATA)
-        .ok_or(McfError::Corrupt("missing tensor data section"))?;
-
-    let mut spans: Vec<(u64, u64)> = Vec::with_capacity(index.count());
-    for position in 0..index.count() {
-        let entry = index.entry(position)?;
-        validate_tensor_range(entry.data_off, entry.data_size, &data_section)?;
-        if entry.dtype.element_size().is_some() {
-            let shape = index.shape(position)?;
-            let wanted = expected_tensor_size(&shape, entry.dtype)
-                .map_err(|_| McfError::Corrupt("invalid tensor shape or size"))?;
-            if entry.data_size != wanted {
-                return Err(McfError::Corrupt("tensor payload size mismatch"));
-            }
-        }
-        if entry.data_size > 0 {
-            let end = entry
-                .data_off
-                .checked_add(entry.data_size)
-                .ok_or(McfError::Corrupt("tensor data offset overflow"))?;
-            spans.push((entry.data_off, end));
+fn check_tensor_entry_in_section(
+    index: &TensorIndex<'_>,
+    position: usize,
+    entry: &TensorIndexEntry,
+    data_section: &Section,
+    spans: &mut Vec<(u64, u64)>,
+) -> Result<()> {
+    validate_tensor_range(entry.data_off, entry.data_size, data_section)?;
+    if entry.dtype.element_size().is_some() {
+        let shape = index.shape(position)?;
+        let wanted = expected_tensor_size(&shape, entry.dtype)
+            .map_err(|_| McfError::Corrupt("invalid tensor shape or size"))?;
+        if entry.data_size != wanted {
+            return Err(McfError::Corrupt("tensor payload size mismatch"));
         }
     }
+    if entry.data_size > 0 {
+        let end = entry
+            .data_off
+            .checked_add(entry.data_size)
+            .ok_or(McfError::Corrupt("tensor data offset overflow"))?;
+        spans.push((entry.data_off, end));
+    }
+    Ok(())
+}
+
+fn check_non_overlapping_spans(spans: &mut [(u64, u64)]) -> Result<()> {
     // Identical ranges are permitted (deduplicated tensors); partial overlaps are not.
     spans.sort_unstable();
     for pair in spans.windows(2) {
@@ -158,7 +154,10 @@ pub fn validate_tensor_store(file: &File, index: &TensorIndex<'_>) -> Result<Sec
             return Err(McfError::Corrupt("tensor payloads partially overlap"));
         }
     }
+    Ok(())
+}
 
+fn validate_quant_section(file: &File, index: &TensorIndex<'_>) -> Result<()> {
     match file.section(SectionType::QUANT_INFO) {
         Some(quant_section) => {
             let max_quant =
@@ -183,8 +182,100 @@ pub fn validate_tensor_store(file: &File, index: &TensorIndex<'_>) -> Result<Sec
             validate_quant_index(file.header().flags, index, None)?;
         }
     }
+    Ok(())
+}
+
+/// Validates a container's tensor-store sections against a parsed tensor index
+/// and returns its [`SectionType::TENSOR_DATA`] directory entry.
+///
+/// Requires `TensorData` to exist; if `QuantInfo` is present it must be
+/// non-empty and parse cleanly; and [`validate_quant_index`] must pass. Works
+/// on both memory-mapped/in-memory and file-backed containers without copying
+/// resident bytes.
+pub fn validate_tensor_store(file: &File, index: &TensorIndex<'_>) -> Result<Section> {
+    if file.section(SectionType::SPLIT_MANIFEST).is_some() || index.is_sharded() {
+        return Err(McfError::InvalidInput(
+            "mcf: split container must be validated with validate_split_tensor_store",
+        ));
+    }
+    let data_section = *file
+        .section(SectionType::TENSOR_DATA)
+        .ok_or(McfError::Corrupt("missing tensor data section"))?;
+
+    let mut spans: Vec<(u64, u64)> = Vec::with_capacity(index.count());
+    for position in 0..index.count() {
+        let entry = index.entry(position)?;
+        if entry.shard_index != 0 {
+            return Err(McfError::Corrupt(
+                "non-zero shard_index in non-split container",
+            ));
+        }
+        check_tensor_entry_in_section(index, position, &entry, &data_section, &mut spans)?;
+    }
+    check_non_overlapping_spans(&mut spans)?;
+    validate_quant_section(file, index)?;
 
     Ok(data_section)
+}
+
+/// Validates a single-file or split [`ContainerSet`]'s tensor stores against a
+/// parsed tensor index and returns the optional [`SectionType::TENSOR_DATA`]
+/// directory entry for each shard in `0..set.shard_count()`.
+pub fn validate_split_tensor_store(
+    set: &ContainerSet,
+    index: &TensorIndex<'_>,
+) -> Result<Vec<Option<Section>>> {
+    if !set.is_split() {
+        return Ok(vec![Some(validate_tensor_store(set.primary(), index)?)]);
+    }
+    if set.primary().header().minor < SPLIT_MIN_MINOR {
+        return Err(McfError::Corrupt(
+            "split container requires header minor version >= 7",
+        ));
+    }
+    let shard_count = set.shard_count() as usize;
+    let mut data_sections = Vec::with_capacity(shard_count);
+    let mut shard_flags = Vec::with_capacity(shard_count);
+    for idx in 0..set.shard_count() {
+        let shard = set.shard(idx)?;
+        data_sections.push(shard.section(SectionType::TENSOR_DATA).copied());
+        shard_flags.push(shard.header().flags);
+    }
+
+    let mut spans_per_shard: Vec<Vec<(u64, u64)>> = vec![Vec::new(); shard_count];
+    let mut aligned_per_shard = vec![false; shard_count];
+    for position in 0..index.count() {
+        let entry = index.entry(position)?;
+        let shard_idx = entry.shard_index as usize;
+        if shard_idx >= shard_count {
+            return Err(McfError::Corrupt("tensor shard_index out of range"));
+        }
+        let data_section = data_sections[shard_idx].as_ref().ok_or(McfError::Corrupt(
+            "missing tensor data section in split shard",
+        ))?;
+        check_tensor_entry_in_section(
+            index,
+            position,
+            &entry,
+            data_section,
+            &mut spans_per_shard[shard_idx],
+        )?;
+        if entry.dtype.requires_aligned64() {
+            aligned_per_shard[shard_idx] = true;
+        }
+    }
+
+    for (idx, spans) in spans_per_shard.iter_mut().enumerate() {
+        check_non_overlapping_spans(spans)?;
+        if aligned_per_shard[idx] && shard_flags[idx] & FLAG_TENSOR_DATA_ALIGNED64 == 0 {
+            return Err(McfError::Corrupt(
+                "missing FlagTensorDataAligned64 in split shard with quantized tensors",
+            ));
+        }
+    }
+    validate_quant_section(set.primary(), index)?;
+
+    Ok(data_sections)
 }
 
 /// Checks that `[data_off, data_off + data_size)` lies strictly within
@@ -303,6 +394,7 @@ mod tests {
             name: "w".to_string(),
             dtype: DType::Q8,
             shape,
+            shard_index: 0,
             data_off: off,
             data_size: recorded_size,
         }];
@@ -351,6 +443,7 @@ mod tests {
             name: "w".to_string(),
             dtype: DType::F32,
             shape: vec![4],
+            shard_index: 0,
             data_off: 0,
             data_size: 16,
         }];
@@ -376,6 +469,7 @@ mod tests {
             name: "w".to_string(),
             dtype: DType::F32,
             shape: vec![2],
+            shard_index: 0,
             data_off: off,
             data_size: 8,
         }];

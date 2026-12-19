@@ -229,6 +229,24 @@ pub fn load_model_from_file(
     )
 }
 
+/// Load a model from an already-mapped single-file or split [`mcf::ContainerSet`].
+pub fn load_model_from_set(
+    set: &mcf::ContainerSet,
+    label: &str,
+    max_context: usize,
+    opts: &LoadOptions,
+) -> Result<Instance, LoadError> {
+    let opened = open_container_set(set, label)?;
+    load_opened_model(
+        &opened.model,
+        opened.config,
+        opened.spec,
+        None,
+        max_context,
+        opts,
+    )
+}
+
 /// Load from an already mapped [`ModelFile`] and the HF config bytes.
 ///
 /// The caller supplies the config section separately, which lets a caller
@@ -259,12 +277,21 @@ pub struct OpenedContainer {
     pub layer_configs: Vec<LayerLoadConfig>,
 }
 
-/// Map a container, parse its config, detect the architecture, resolve the
-/// per-layer geometry and validate the tensor inventory.
+/// Map a container (single-file or split set), parse its config, detect the
+/// architecture, resolve the per-layer geometry and validate the tensor inventory.
 pub fn open_container(path: impl AsRef<Path>) -> Result<OpenedContainer, LoadError> {
     let path = path.as_ref();
-    let container = mcf::File::map(path)?;
-    open_mapped_container(&container, &path.display().to_string())
+    let set = mcf::ContainerSet::map(path)?;
+    open_container_set(&set, &path.display().to_string())
+}
+
+/// Build an [`OpenedContainer`] from an already-mapped [`mcf::ContainerSet`].
+pub fn open_container_set(
+    set: &mcf::ContainerSet,
+    label: &str,
+) -> Result<OpenedContainer, LoadError> {
+    let model = ModelFile::from_container_set(set)?;
+    finish_open_container(set.primary(), model, label)
 }
 
 /// Build an [`OpenedContainer`] from an already-mapped [`mcf::File`].
@@ -272,34 +299,34 @@ pub fn open_mapped_container(
     container: &mcf::File,
     label: &str,
 ) -> Result<OpenedContainer, LoadError> {
-    let (model, config, spec) = detect_from_mapped(container, label)?;
-    validate_spec_inventory(&model, &config, &spec)?;
+    let model = ModelFile::from_mcf(container)?;
+    finish_open_container(container, model, label)
+}
+
+fn finish_open_container(
+    primary: &mcf::File,
+    model: ModelFile,
+    label: &str,
+) -> Result<OpenedContainer, LoadError> {
+    let section = primary
+        .section(SectionType::HF_CONFIG_JSON)
+        .ok_or_else(|| LoadError::Unsupported(format!("{label}: missing HF config section")))?;
+    let max_cfg = mcf::section_size_limit(SectionType::HF_CONFIG_JSON).unwrap_or(16 << 20);
+    let config_json = primary.section_data_bounded(section, max_cfg)?;
+    let mut cfg = load_hf_config_bytes(config_json)?;
+    let spec = detect_arch(&mut cfg)?;
+    validate_spec_inventory(&model, &cfg, &spec)?;
     let layer_configs = if spec.inventory.is_some() {
-        resolve_layer_configs(&config, &spec)?
+        resolve_layer_configs(&cfg, &spec)?
     } else {
         Vec::new()
     };
     Ok(OpenedContainer {
         model,
-        config,
+        config: cfg,
         spec,
         layer_configs,
     })
-}
-
-fn detect_from_mapped(
-    container: &mcf::File,
-    label: &str,
-) -> Result<(ModelFile, HFConfig, ArchSpec), LoadError> {
-    let section = container
-        .section(SectionType::HF_CONFIG_JSON)
-        .ok_or_else(|| LoadError::Unsupported(format!("{label}: missing HF config section")))?;
-    let max_cfg = mcf::section_size_limit(SectionType::HF_CONFIG_JSON).unwrap_or(16 << 20);
-    let config_json = container.section_data_bounded(section, max_cfg)?;
-    let model = ModelFile::from_mcf(container)?;
-    let mut cfg = load_hf_config_bytes(config_json)?;
-    let spec = detect_arch(&mut cfg)?;
-    Ok((model, cfg, spec))
 }
 
 fn load_opened_model(
@@ -5580,6 +5607,7 @@ mod tests {
                 name: "experts.w13".to_string(),
                 dtype,
                 shape: vec![EXPERTS as u64, ROWS as u64, COLS as u64],
+                shard_index: 0,
                 data_off: off,
                 data_size: payload.len() as u64,
             }];
@@ -5642,6 +5670,7 @@ mod tests {
             name: "ple.ngram_embedding.shard_0.weight".to_string(),
             dtype: DType::Q8,
             shape: vec![ROWS as u64, COLS as u64],
+            shard_index: 0,
             data_off: off,
             data_size: payload.len() as u64,
         }];
@@ -5705,6 +5734,7 @@ mod tests {
             name: "dummy.weight".to_string(),
             dtype: DType::F32,
             shape: vec![2],
+            shard_index: 0,
             data_off: off,
             data_size: 8,
         }])

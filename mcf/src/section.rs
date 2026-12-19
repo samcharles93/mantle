@@ -17,6 +17,7 @@ impl SectionType {
     pub const QUANT_INFO: Self = Self(0x0002);
     pub const TENSOR_INDEX: Self = Self(0x0003);
     pub const TENSOR_DATA: Self = Self(0x0004);
+    pub const SPLIT_MANIFEST: Self = Self(0x0005);
 
     pub const HF_CONFIG_JSON: Self = Self(0x0100);
     pub const HF_GENERATION_CONFIG_JSON: Self = Self(0x0101);
@@ -36,6 +37,7 @@ impl SectionType {
             Self::QUANT_INFO => Some("QuantInfo"),
             Self::TENSOR_INDEX => Some("TensorIndex"),
             Self::TENSOR_DATA => Some("TensorData"),
+            Self::SPLIT_MANIFEST => Some("SplitManifest"),
             Self::HF_CONFIG_JSON => Some("HFConfigJSON"),
             Self::HF_GENERATION_CONFIG_JSON => Some("HFGenerationConfigJSON"),
             Self::TOKENIZER_JSON => Some("TokenizerJSON"),

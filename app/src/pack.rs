@@ -10,18 +10,18 @@ use std::path::{Path, PathBuf};
 
 use clap::{ArgAction, Args};
 use mcf::{
-    AUDIO_TOKENIZER_VERSION, AUX_DATA_VERSION, Arch, AuxEntryRecord, AuxKind,
-    CALIBRATION_ENTRY_NAME, CT_GIDX_SUFFIX, CT_PACKED_SUFFIX, CT_SCALE_SUFFIX, CT_SHAPE_SUFFIX,
-    CT_ZERO_SUFFIX, CompressedTensorsScheme, CompressedTensorsTensor, DType, ExpertFormat,
-    ExpertTensor, ExtrasValue, FLAG_TENSOR_DATA_ALIGNED64, ModelInfo, Provenance,
-    QUANT_INFO_VERSION, QuantDomain, QuantRecord, SafetensorsModel, SectionType, SectionWriter,
-    TENSOR_INDEX_VERSION, TensorIndexRecord, Writer, bf16_from_f32, bf16_to_f32,
-    build_integrity_from_file, compressed_tensors_module, dequantize_experts_to_bf16,
-    encode_audio_tokenizer_section, encode_aux_data, encode_integrity_aux_section,
-    encode_model_info, encode_native_experts, encode_quant_info_section,
-    encode_tensor_index_section, float32_to_fp16, fp16_to_f32, gq_params,
-    parse_compressed_tensors_scheme, sha256_hex, transcode_compressed_tensors,
+    AUDIO_TOKENIZER_VERSION, Arch, AuxEntryRecord, AuxKind, CALIBRATION_ENTRY_NAME, CT_GIDX_SUFFIX,
+    CT_PACKED_SUFFIX, CT_SCALE_SUFFIX, CT_SHAPE_SUFFIX, CT_ZERO_SUFFIX, CompressedTensorsScheme,
+    CompressedTensorsTensor, DType, ExpertFormat, ExpertTensor, ExtrasValue,
+    FLAG_TENSOR_DATA_ALIGNED64, ModelInfo, Provenance, QuantDomain, QuantRecord, SafetensorsModel,
+    SectionType, SectionWriter, TensorIndexRecord, Writer, bf16_from_f32, bf16_to_f32,
+    compressed_tensors_module, dequantize_experts_to_bf16, encode_audio_tokenizer_section,
+    encode_model_info, encode_native_experts, encode_quant_info_section, float32_to_fp16,
+    fp16_to_f32, gq_params, parse_compressed_tensors_scheme, sha256_hex,
+    transcode_compressed_tensors,
 };
+
+use crate::split_out::SplitTracker;
 
 const RESOURCE_SECTION_VERSION: u32 = 1;
 const TENSOR_DATA_VERSION: u32 = 1;
@@ -135,6 +135,10 @@ pub struct PackArgs {
     /// Model name to store (default: the input directory's name)
     #[arg(long = "name")]
     pub name: Option<String>,
+
+    /// Split output into shards of at most SIZE bytes (e.g. 4G, 4GiB, 512M)
+    #[arg(long = "split-size", value_name = "SIZE", value_parser = crate::split_out::parse_byte_size)]
+    pub split_size: Option<u64>,
 }
 
 /// Converts whole input elements into `out`, returning the bytes written.
@@ -212,6 +216,8 @@ pub struct PackOptions {
     /// Stored model name. `None` uses the input directory's name, which makes
     /// the output depend on where the checkpoint was downloaded.
     pub model_name: Option<String>,
+    /// Maximum target shard size when splitting across multiple `.mcf` files.
+    pub split_size: Option<u64>,
 }
 
 /// Explicit resource paths; unset ones default to `<input>/<file name>`.
@@ -288,6 +294,7 @@ impl PackOptions {
             source_repo: args.source_repo.clone(),
             source_rev: args.source_rev.clone(),
             model_name: args.name.clone(),
+            split_size: args.split_size,
         })
     }
 }
@@ -328,6 +335,7 @@ fn resolve_pack_out(input: &Path, output: Option<&Path>) -> io::Result<(PathBuf,
 pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
     let st = SafetensorsModel::open(&opts.model_path)?;
     let (staged, out) = crate::staged::StagedOutput::create(&opts.output)?;
+    let mut tracker = SplitTracker::new(opts.output.clone(), staged, opts.split_size)?;
     let mut w = Writer::new(out)?;
     let input = &opts.input_dir;
     let res = &opts.resources;
@@ -417,42 +425,9 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
         w.add_flags(FLAG_TENSOR_DATA_ALIGNED64)?;
     }
 
-    // Dedup reads back what was just written. The writer does not buffer, so a
-    // second handle sees it.
-    let readback = if opts.dedup {
-        Some(fs::File::open(staged.path())?)
-    } else {
-        None
-    };
-    let mut td = w.begin_section(SectionType::TENSOR_DATA, TENSOR_DATA_VERSION)?;
-    let (mut records, quant) =
-        write_tensors(&mut td, &st, opts, scheme.as_ref(), readback.as_ref())?;
-    for (prefix, path) in &opts.extra_weights {
-        // Relative paths resolve against the checkpoint directory.
-        let resolved = if path.is_absolute() {
-            path.clone()
-        } else {
-            input.join(path)
-        };
-        write_extra_tensors(&mut td, prefix, &resolved, opts.align, &mut records)?;
-    }
-    td.end()?;
-    if records.iter().any(|r| r.dtype.requires_aligned64()) {
-        w.add_flags(FLAG_TENSOR_DATA_ALIGNED64)?;
-    }
-    let required_minor = records
-        .iter()
-        .map(|r| r.dtype.min_minor())
-        .max()
-        .unwrap_or(0);
-    w.require_minor(required_minor)?;
+    let (w, records, quant) = write_tensors(w, &mut tracker, &st, opts, scheme.as_ref())?;
 
-    w.write_section(
-        SectionType::TENSOR_INDEX,
-        TENSOR_INDEX_VERSION,
-        &encode_tensor_index_section(&records)?,
-    )?;
-    if !quant.is_empty() {
+    let quant_bytes = if !quant.is_empty() {
         let mut order: Vec<&str> = records.iter().map(|r| r.name.as_str()).collect();
         order.sort_unstable();
         let index: HashMap<&str, u32> = order
@@ -468,13 +443,11 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
                 ..*rec
             })
             .collect();
-        w.write_section(
-            SectionType::QUANT_INFO,
-            QUANT_INFO_VERSION,
-            &encode_quant_info_section(&qrecs)?,
-        )?;
         eprintln!("pack: imported {} pack-quantized tensors", qrecs.len());
-    }
+        Some(encode_quant_info_section(&qrecs)?)
+    } else {
+        None
+    };
     eprintln!("pack: wrote tensor index with {} records", records.len());
     let mut extra_aux = Vec::new();
     let calibration_path = opts.input_dir.join(CALIBRATION_ENTRY_NAME);
@@ -492,43 +465,51 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
             payload,
         });
     }
-    if opts.include_integrity {
-        let verify_handle = fs::File::open(staged.path())?;
-        let manifest =
-            build_integrity_from_file(&verify_handle, w.minor(), w.flags(), w.sections())?;
-        let provenance = Provenance {
-            source_repo: opts.source_repo.clone(),
-            source_revision: opts.source_rev.clone(),
-            tool: Some(format!("mantle {}", env!("CARGO_PKG_VERSION"))),
-            operation: Some("pack".to_string()),
-            quant_method: None,
-            chat_template_sha256,
-        };
-        let aux = encode_integrity_aux_section(&manifest, Some(&provenance), &extra_aux)?;
-        w.write_section(SectionType::AUX_DATA, AUX_DATA_VERSION, &aux)?;
-    } else if !extra_aux.is_empty() {
-        let aux = encode_aux_data(&extra_aux)?;
-        w.write_section(SectionType::AUX_DATA, AUX_DATA_VERSION, &aux)?;
+    let provenance = Provenance {
+        source_repo: opts.source_repo.clone(),
+        source_revision: opts.source_rev.clone(),
+        tool: Some(format!("mantle {}", env!("CARGO_PKG_VERSION"))),
+        operation: Some("pack".to_string()),
+        quant_method: None,
+        chat_template_sha256,
+    };
+    let committed = tracker.finalise_all(
+        w,
+        &records,
+        quant_bytes.as_deref(),
+        &extra_aux,
+        opts.include_integrity,
+        Some(&provenance),
+    )?;
+    if committed.len() > 1 {
+        eprintln!("pack: wrote {} split shards", committed.len());
     }
-    w.finalise()?;
-    staged.commit()?;
     Ok(())
 }
 
-type Written = (Vec<TensorIndexRecord>, BTreeMap<String, QuantRecord>);
+type Written = (
+    Writer<fs::File>,
+    Vec<TensorIndexRecord>,
+    BTreeMap<String, QuantRecord>,
+);
 
 fn write_tensors(
-    td: &mut SectionWriter<'_, fs::File>,
+    mut w: Writer<fs::File>,
+    tracker: &mut SplitTracker,
     st: &SafetensorsModel,
     opts: &PackOptions,
     scheme: Option<&CompressedTensorsScheme>,
-    readback: Option<&fs::File>,
 ) -> Result<Written, PackError> {
     let names = st.sorted_names();
     let total = names.len();
     let mut records = Vec::with_capacity(total);
     let mut quant = BTreeMap::new();
-    let mut dedup = readback.map(Deduper::new);
+    let mut dedup = if opts.dedup {
+        Some(Deduper::new(fs::File::open(tracker.current_path())?))
+    } else {
+        None
+    };
+    let mut td = w.begin_section(SectionType::TENSOR_DATA, TENSOR_DATA_VERSION)?;
     let (mut dedup_count, mut dedup_bytes) = (0usize, 0u64);
     let mut experts = ExpertCounts::default();
     let mut in_buf = vec![0u8; CHUNK];
@@ -553,13 +534,24 @@ fn write_tensors(
             }
             let (dtype, payload, rows, cols) = transcode_module(st, module, scheme)
                 .map_err(|e| PackError(format!("mcf: pack: {module}: {e}")))?;
-            td.align(opts.align.max(64))?;
+            let align = opts.align.max(64);
+            if tracker.needs_roll(td.current_abs_offset()?, align, payload.len() as u64) {
+                td.end()?;
+                w = tracker.advance_shard(w)?;
+                td = w.begin_section(SectionType::TENSOR_DATA, TENSOR_DATA_VERSION)?;
+                if opts.dedup {
+                    dedup = Some(Deduper::new(fs::File::open(tracker.current_path())?));
+                }
+            }
+            td.align(align)?;
             let offset = td.current_abs_offset()?;
             td.write_all(&payload)?;
+            tracker.record_tensor(dtype);
             records.push(TensorIndexRecord {
                 name: out_name.clone(),
                 dtype,
                 shape: vec![rows as u64, cols as u64],
+                shard_index: tracker.current_shard(),
                 data_off: offset,
                 data_size: payload.len() as u64,
             });
@@ -598,15 +590,25 @@ fn write_tensors(
             } else {
                 opts.align
             };
+            if tracker.needs_roll(td.current_abs_offset()?, align, payload.len() as u64) {
+                td.end()?;
+                w = tracker.advance_shard(w)?;
+                td = w.begin_section(SectionType::TENSOR_DATA, TENSOR_DATA_VERSION)?;
+                if opts.dedup {
+                    dedup = Some(Deduper::new(fs::File::open(tracker.current_path())?));
+                }
+            }
             if align != 0 {
                 td.align(align)?;
             }
             let offset = td.current_abs_offset()?;
             td.write_all(&payload)?;
+            tracker.record_tensor(dtype);
             records.push(TensorIndexRecord {
                 name: name.clone(),
                 dtype,
                 shape,
+                shard_index: tracker.current_shard(),
                 data_off: offset,
                 data_size: payload.len() as u64,
             });
@@ -633,10 +635,6 @@ fn write_tensors(
                 want.unwrap_or(u64::MAX)
             ));
         }
-        if opts.align != 0 {
-            td.align(opts.align)?;
-        }
-        let start = td.current_abs_offset()?;
 
         let convert: Option<Convert> = match opts.cast {
             Cast::Keep => None,
@@ -650,6 +648,20 @@ fn write_tensors(
             Cast::Bf16 => DType::BF16,
             Cast::F16 => DType::F16,
         };
+        let out_elem = out_dtype.element_size().unwrap_or(elem) as u64;
+        let est_bytes = n_elem.saturating_mul(out_elem);
+        if tracker.needs_roll(td.current_abs_offset()?, opts.align, est_bytes) {
+            td.end()?;
+            w = tracker.advance_shard(w)?;
+            td = w.begin_section(SectionType::TENSOR_DATA, TENSOR_DATA_VERSION)?;
+            if opts.dedup {
+                dedup = Some(Deduper::new(fs::File::open(tracker.current_path())?));
+            }
+        }
+        if opts.align != 0 {
+            td.align(opts.align)?;
+        }
+        let start = td.current_abs_offset()?;
         let mut hash = WordHash::default();
         let mut written = 0u64;
         let mut done = 0u64;
@@ -692,10 +704,12 @@ fn write_tensors(
                 None => dedup.add(key, start, &shape, name),
             }
         }
+        tracker.record_tensor(out_dtype);
         records.push(TensorIndexRecord {
             name: name.clone(),
             dtype: out_dtype,
             shape,
+            shard_index: tracker.current_shard(),
             data_off,
             data_size: written,
         });
@@ -722,7 +736,58 @@ fn write_tensors(
             dedup_bytes as f64 / (1u64 << 20) as f64
         );
     }
-    Ok((records, quant))
+    for (prefix, path) in &opts.extra_weights {
+        // Relative paths resolve against the checkpoint directory.
+        let resolved = if path.is_absolute() {
+            path.clone()
+        } else {
+            opts.input_dir.join(path)
+        };
+        let model = SafetensorsModel::open(&resolved)?;
+        let extra_names = model.sorted_names();
+        let mut scratch = Vec::new();
+        for name in &extra_names {
+            let tensor = model
+                .tensor(name)
+                .ok_or_else(|| PackError(format!("mcf: safetensors tensor disappeared: {name}")))?;
+            let info = &tensor.info;
+            let (dtype, elem) = safetensors_dtype(&info.dtype)
+                .map_err(|e| PackError(format!("mcf: tensor {name:?}: {e}")))?;
+            let (shape, n_elem) = shape_to_u64(&info.shape)
+                .map_err(|e| PackError(format!("mcf: tensor {name:?}: {e}")))?;
+            if n_elem.checked_mul(elem as u64) != Some(info.size()) {
+                return fail(format!("mcf: tensor {name:?}: dtype/shape mismatch"));
+            }
+            if tracker.needs_roll(td.current_abs_offset()?, opts.align, info.size()) {
+                td.end()?;
+                w = tracker.advance_shard(w)?;
+                td = w.begin_section(SectionType::TENSOR_DATA, TENSOR_DATA_VERSION)?;
+            }
+            if opts.align != 0 {
+                td.align(opts.align)?;
+            }
+            let offset = td.current_abs_offset()?;
+            copy_payload(&mut td, info.start, info.size(), &mut scratch, |at, buf| {
+                tensor.file.read_at(at, buf)
+            })?;
+            tracker.record_tensor(dtype);
+            records.push(TensorIndexRecord {
+                name: format!("{prefix}.{name}"),
+                dtype,
+                shape,
+                shard_index: tracker.current_shard(),
+                data_off: offset,
+                data_size: info.size(),
+            });
+        }
+        eprintln!(
+            "pack: added {} tensors from {prefix} ({})",
+            extra_names.len(),
+            resolved.display()
+        );
+    }
+    td.end()?;
+    Ok((w, records, quant))
 }
 
 /// Reads one module's pack-quantized parts and transcodes them to gq*.
@@ -1349,52 +1414,6 @@ pub(crate) fn copy_payload(
     Ok(())
 }
 
-/// Copies an extra weights file's tensors under `prefix.` (ADR-013).
-fn write_extra_tensors(
-    td: &mut SectionWriter<'_, fs::File>,
-    prefix: &str,
-    path: &Path,
-    align: u64,
-    records: &mut Vec<TensorIndexRecord>,
-) -> Result<(), PackError> {
-    let model = SafetensorsModel::open(path)?;
-    let names = model.sorted_names();
-    let mut scratch = Vec::new();
-    for name in &names {
-        let tensor = model
-            .tensor(name)
-            .ok_or_else(|| PackError(format!("mcf: safetensors tensor disappeared: {name}")))?;
-        let info = &tensor.info;
-        let (dtype, elem) = safetensors_dtype(&info.dtype)
-            .map_err(|e| PackError(format!("mcf: tensor {name:?}: {e}")))?;
-        let (shape, n_elem) = shape_to_u64(&info.shape)
-            .map_err(|e| PackError(format!("mcf: tensor {name:?}: {e}")))?;
-        if n_elem.checked_mul(elem as u64) != Some(info.size()) {
-            return fail(format!("mcf: tensor {name:?}: dtype/shape mismatch"));
-        }
-        if align != 0 {
-            td.align(align)?;
-        }
-        let offset = td.current_abs_offset()?;
-        copy_payload(td, info.start, info.size(), &mut scratch, |at, buf| {
-            tensor.file.read_at(at, buf)
-        })?;
-        records.push(TensorIndexRecord {
-            name: format!("{prefix}.{name}"),
-            dtype,
-            shape,
-            data_off: offset,
-            data_size: info.size(),
-        });
-    }
-    eprintln!(
-        "pack: added {} tensors from {prefix} ({})",
-        names.len(),
-        path.display()
-    );
-    Ok(())
-}
-
 #[derive(Default)]
 struct ExpertCounts {
     native: usize,
@@ -1568,15 +1587,15 @@ struct DedupKey {
 
 /// Finds an earlier tensor with the same key, shape and bytes; the first match
 /// wins.
-struct Deduper<'a> {
-    file: &'a fs::File,
+struct Deduper {
+    file: fs::File,
     seen: HashMap<DedupKey, Vec<(u64, Vec<u64>, String)>>,
     a: Vec<u8>,
     b: Vec<u8>,
 }
 
-impl<'a> Deduper<'a> {
-    fn new(file: &'a fs::File) -> Self {
+impl Deduper {
+    fn new(file: fs::File) -> Self {
         Self {
             file,
             seen: HashMap::new(),
@@ -1599,7 +1618,7 @@ impl<'a> Deduper<'a> {
                 continue;
             }
             if ranges_equal(
-                self.file,
+                &self.file,
                 *offset,
                 new_off,
                 key.size,
@@ -1779,6 +1798,7 @@ mod tests {
             source_repo: None,
             source_rev: None,
             model_name: None,
+            split_size: None,
         };
         pack(&options).expect("pack");
 
@@ -1862,6 +1882,7 @@ mod tests {
                 source_repo: None,
                 source_rev: None,
                 model_name: name.map(str::to_owned),
+                split_size: None,
             };
             pack(&options).expect("pack");
             std::fs::read(&output).unwrap()
@@ -1911,6 +1932,7 @@ mod tests {
             source_repo: None,
             source_rev: None,
             model_name: None,
+            split_size: None,
         };
         pack(&options).expect("pack");
         let mapped = mcf::File::map(&output).expect("map");
@@ -1998,6 +2020,7 @@ mod tests {
             source_repo: None,
             source_rev: None,
             model_name: None,
+            split_size: None,
         };
         pack(&options).expect("pack");
 
@@ -2193,6 +2216,7 @@ mod tests {
             source_repo: None,
             source_rev: None,
             model_name: None,
+            split_size: None,
         };
 
         // Unaligned values (8, 0 / --tensor-align 1, 96) must be rejected.
@@ -2261,6 +2285,7 @@ mod tests {
             source_repo: None,
             source_rev: None,
             model_name: None,
+            split_size: None,
         };
         pack(&options).expect("pack");
         let mapped = mcf::File::map(&output).expect("map");
@@ -2272,6 +2297,195 @@ mod tests {
             mapped.section(SectionType::TOKENIZER_JSON).is_some(),
             "TOKENIZER_JSON section must be embedded from tokenizer-compat/"
         );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn split_pack_quantize_model_file_and_catalog_round_trip() {
+        let dir = std::env::temp_dir().join(format!("mantle-split-e2e-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("hf");
+        fs::create_dir_all(&src).unwrap();
+
+        let t1: Vec<u8> = (0..64 * 32).map(|i| (i % 251) as u8).collect();
+        let t2: Vec<u8> = (0..64 * 32).map(|i| ((i * 3) % 241) as u8).collect();
+        let t3: Vec<u8> = (0..64 * 32).map(|i| ((i * 7) % 239) as u8).collect();
+        write_st(
+            &src.join("model.safetensors"),
+            &[
+                (
+                    "model.layers.0.mlp.up_proj.weight",
+                    "BF16",
+                    vec![32, 32],
+                    t1,
+                ),
+                (
+                    "model.layers.1.mlp.up_proj.weight",
+                    "BF16",
+                    vec![32, 32],
+                    t2,
+                ),
+                (
+                    "model.layers.2.mlp.up_proj.weight",
+                    "BF16",
+                    vec![32, 32],
+                    t3,
+                ),
+            ],
+        );
+        fs::write(src.join("config.json"), br#"{"model_type":"qwen3"}"#).unwrap();
+
+        let single_out = dir.join("single.mcf");
+        let make_opts = |out: PathBuf, split_size: Option<u64>| PackOptions {
+            input_dir: src.clone(),
+            model_path: src.join("model.safetensors"),
+            output: out,
+            dedup: false,
+            align: 64,
+            cast: Cast::Keep,
+            include_resources: true,
+            dequant_experts: false,
+            extra_weights: Vec::new(),
+            progress_every: 50,
+            resources: Resources::default(),
+            audio_tokenizer_dir: None,
+            include_integrity: true,
+            source_repo: None,
+            source_rev: None,
+            model_name: Some("demo".to_string()),
+            split_size,
+        };
+        pack(&make_opts(single_out.clone(), None)).expect("single pack");
+
+        let split_a_dir = dir.join("split_a");
+        let split_b_dir = dir.join("split_b");
+        fs::create_dir_all(&split_a_dir).unwrap();
+        fs::create_dir_all(&split_b_dir).unwrap();
+        let split_a = split_a_dir.join("demo.mcf");
+        let split_b = split_b_dir.join("demo.mcf");
+        pack(&make_opts(split_a.clone(), Some(2500))).expect("split pack a");
+        pack(&make_opts(split_b.clone(), Some(2500))).expect("split pack b");
+
+        let s0_a = split_a_dir.join("demo-00001-of-00003.mcf");
+        let s1_a = split_a_dir.join("demo-00002-of-00003.mcf");
+        let s2_a = split_a_dir.join("demo-00003-of-00003.mcf");
+        assert!(s0_a.is_file() && s1_a.is_file() && s2_a.is_file());
+        assert!(!split_a.exists());
+
+        // Determinism: two split packs produce byte-identical shards.
+        for name in [
+            "demo-00001-of-00003.mcf",
+            "demo-00002-of-00003.mcf",
+            "demo-00003-of-00003.mcf",
+        ] {
+            assert_eq!(
+                fs::read(split_a_dir.join(name)).unwrap(),
+                fs::read(split_b_dir.join(name)).unwrap(),
+                "non-deterministic shard {name}"
+            );
+        }
+
+        // Verify full integrity on the split set.
+        let set = mcf::ContainerSet::open(&s0_a).expect("open split set");
+        assert!(set.is_split());
+        assert_eq!(set.shard_count(), 3);
+        let report = mcf::verify_container_set(&set, mcf::VerifyMode::Full).expect("verify split");
+        assert_eq!(report.status, mcf::IntegrityStatus::VerifiedFull);
+
+        // ModelFile::map reads every tensor byte-identically to single-file pack.
+        let mf_single = mantle_engine::model::ModelFile::map(&single_out).expect("single mf");
+        let mf_split = mantle_engine::model::ModelFile::map(&s0_a).expect("split mf");
+        for t in mf_single.tensors() {
+            assert_eq!(
+                mf_split.bytes(&t.name).unwrap(),
+                mf_single.bytes(&t.name).unwrap(),
+                "mismatch for {}",
+                t.name
+            );
+        }
+
+        // Catalog & directory listing sees split model once with combined size.
+        let listed = crate::paths::discover_mcf_models(&split_a_dir).expect("list");
+        assert_eq!(listed, vec![s0_a.clone()]);
+        let described = crate::catalog::describe(&s0_a);
+        assert_eq!(described.name, "demo");
+        let expected_total = fs::metadata(&s0_a).unwrap().len()
+            + fs::metadata(&s1_a).unwrap().len()
+            + fs::metadata(&s2_a).unwrap().len();
+        assert_eq!(described.size, expected_total);
+
+        // Quantize reads the split container and outputs a split quantized set.
+        let q_dir = dir.join("quant_split");
+        fs::create_dir_all(&q_dir).unwrap();
+        crate::quantize::run(crate::quantize::QuantizeArgs {
+            input_pos: None,
+            input: Some(s0_a.clone()),
+            output_pos: None,
+            output: Some(q_dir.join("demo-q8.mcf")),
+            method: "q8".to_string(),
+            recipe: "uniform".to_string(),
+            min_clip: None,
+            max_clip: None,
+            assignments: None,
+            codebooks: None,
+            importance: None,
+            calibration: None,
+            damp: mcf::DEFAULT_DAMP,
+            act_order: false,
+            budget_bytes: None,
+            no_integrity: false,
+            tokenizer_dir: None,
+            only: Vec::new(),
+            split_size: Some(2500),
+        })
+        .expect("split quantize");
+        let q_s0 = q_dir.join("demo-q8-00001-of-00002.mcf");
+        let q_set = mcf::ContainerSet::open(&q_s0).expect("open quant split");
+        assert_eq!(q_set.shard_count(), 2);
+        let q_rep =
+            mcf::verify_container_set(&q_set, mcf::VerifyMode::Full).expect("verify quant split");
+        assert_eq!(q_rep.status, mcf::IntegrityStatus::VerifiedFull);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn split_size_larger_than_data_falls_back_to_single_file() {
+        let dir = std::env::temp_dir().join(format!("mantle-split-single-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        write_st(
+            &dir.join("model.safetensors"),
+            &[("w", "BF16", vec![2, 4], vec![0u8; 16])],
+        );
+        fs::write(dir.join("config.json"), br#"{"model_type":"qwen3"}"#).unwrap();
+
+        let out = dir.join("single.mcf");
+        pack(&PackOptions {
+            input_dir: dir.clone(),
+            model_path: dir.join("model.safetensors"),
+            output: out.clone(),
+            dedup: false,
+            align: 64,
+            cast: Cast::Keep,
+            include_resources: true,
+            dequant_experts: false,
+            extra_weights: Vec::new(),
+            progress_every: 50,
+            resources: Resources::default(),
+            audio_tokenizer_dir: None,
+            include_integrity: true,
+            source_repo: None,
+            source_rev: None,
+            model_name: None,
+            split_size: Some(10 * 1024 * 1024),
+        })
+        .expect("pack");
+
+        assert!(out.is_file());
+        let file = mcf::File::open(&out).expect("open");
+        assert!(file.section(SectionType::SPLIT_MANIFEST).is_none());
+        assert!(file.header().minor < mcf::SPLIT_MIN_MINOR);
         fs::remove_dir_all(&dir).ok();
     }
 }

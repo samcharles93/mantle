@@ -17,7 +17,9 @@ use mantle_engine::loader::LoadOptions;
 use mantle_engine::runner::Runner;
 use mantle_tokenizer::Tokenizer;
 use mantle_tokenizer::from_mcf::TokenizerPaths;
-use mcf::{File as McfFile, SectionType, TensorIndex, file_sha256, sha256_hex};
+#[cfg(test)]
+use mcf::File as McfFile;
+use mcf::{ContainerSet, SectionType, TensorIndex, file_sha256, sha256_hex};
 
 use crate::staged::StagedOutput;
 use crate::text::encode;
@@ -674,8 +676,9 @@ fn batch_row_json(model: &Path, bytes: u64, bpw: f64, stats: &CompareStats) -> S
 }
 
 fn container_size_and_bpw(path: &Path) -> Result<(u64, f64), Box<dyn std::error::Error>> {
-    let bytes = std::fs::metadata(path)?.len();
-    let file = McfFile::open(path)?;
+    let set = ContainerSet::open(path)?;
+    let bytes = set.total_size();
+    let file = set.primary();
     let Some(section) = file.section(SectionType::TENSOR_INDEX) else {
         return Ok((bytes, 0.0));
     };

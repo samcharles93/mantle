@@ -33,7 +33,7 @@ use mantle_engine::loader::weight_from_mat;
 use mantle_engine::model::Mat;
 use mantle_engine::runner::Runner;
 use mantle_engine::runtime::Weight;
-use mcf::{File, SectionType, TensorIndex};
+use mcf::{ContainerSet, SectionType, TensorIndex};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 
@@ -90,13 +90,14 @@ fn run_inner(
     let windows = load_token_windows(text_files, &tokenizer, args.tokens)?;
     let total_positions: usize = windows.iter().map(|w| w.len().saturating_sub(1)).sum();
 
-    let file = File::open(model_path)?;
+    let set = ContainerSet::open(model_path)?;
+    let file = set.primary();
     let index_section = file
         .section(SectionType::TENSOR_INDEX)
         .ok_or("probe: missing tensor index section")?;
     let index_bytes = file.read_section(index_section)?;
     let index = TensorIndex::parse(&index_bytes)?;
-    let data_section = mcf::validate_tensor_store(&file, &index)?;
+    let data_sections = mcf::validate_split_tensor_store(&set, &index)?;
     let targets = quantizable_targets(&index, args.tensors.as_deref()).map_err(to_send)?;
 
     // Only weights the forward reads can be swapped; the rest are listed.
@@ -127,7 +128,7 @@ fn run_inner(
     let cuda_ctx = if args.backend == "cuda" {
         // Verify CUDA is available up front before looping over candidates.
         let _probe = mantle_cuda::Cuda::new().map_err(|e| format!("probe: cuda init: {e}"))?;
-        let mapped = File::map(model_path)?;
+        let mapped = ContainerSet::map(model_path)?;
         let label = model_path.display().to_string();
         let dev_opts = mantle_cuda::DeviceOptions {
             max_context: args.tokens + 1,
@@ -142,7 +143,7 @@ fn run_inner(
     #[cfg(feature = "cuda")]
     let reference = if let Some((mapped, label, dev_opts)) = &cuda_ctx {
         let cuda = mantle_cuda::Cuda::new().map_err(|e| format!("probe: cuda init: {e}"))?;
-        let mut device = mantle_cuda::DeviceModel::load_from_file(cuda, mapped, label, dev_opts)
+        let mut device = mantle_cuda::DeviceModel::load_from_set(cuda, mapped, label, dev_opts)
             .map_err(|e| format!("probe: cuda reference load: {e}"))?;
         score_reference_windows(&mut device, &windows)?
     } else {
@@ -158,7 +159,16 @@ fn run_inner(
     for (key, members) in &groups {
         let sources: Vec<Vec<f32>> = members
             .par_iter()
-            .map(|(name, info)| read_tensor_f32(&file, info, name, &data_section))
+            .map(|(name, info)| {
+                let shard = set.shard(info.shard_index)?;
+                let data_section = data_sections
+                    .get(info.shard_index as usize)
+                    .and_then(|s| s.as_ref())
+                    .ok_or(crate::quantize::QuantizeError::Mcf(mcf::McfError::Corrupt(
+                        "missing tensor data section",
+                    )))?;
+                read_tensor_f32(shard, info, name, data_section)
+            })
             .collect::<Result<_, _>>()?;
         let mut candidates = serde_json::Map::new();
         for method in methods {
@@ -188,7 +198,7 @@ fn run_inner(
                     cache_type: mantle_engine::kv::KvDtype::F16,
                     ..mantle_engine::loader::LoadOptions::default()
                 };
-                let mut dev_instance = mantle_engine::loader::load_model_from_file(
+                let mut dev_instance = mantle_engine::loader::load_model_from_set(
                     mapped,
                     label,
                     dev_opts.max_context,
@@ -260,7 +270,7 @@ fn run_inner(
     #[cfg(feature = "cuda")]
     let baseline = if let Some((mapped, label, dev_opts)) = &cuda_ctx {
         let cuda = mantle_cuda::Cuda::new().map_err(|e| format!("probe: cuda init: {e}"))?;
-        let mut device = mantle_cuda::DeviceModel::load_from_file(cuda, mapped, label, dev_opts)
+        let mut device = mantle_cuda::DeviceModel::load_from_set(cuda, mapped, label, dev_opts)
             .map_err(|e| format!("probe: cuda baseline load: {e}"))?;
         score_candidate_windows(&mut device, &windows, &reference)?
             .0

@@ -205,6 +205,7 @@ fn quantize_routed_experts(src_path: &Path, dst_path: &Path, use_tq: bool) {
                     name: name.to_string(),
                     dtype: q_dtype,
                     shape: new_shape,
+                    shard_index: 0,
                     data_off,
                     data_size: payload.len() as u64,
                 });
@@ -223,6 +224,7 @@ fn quantize_routed_experts(src_path: &Path, dst_path: &Path, use_tq: bool) {
                     name: name.to_string(),
                     dtype: entry.dtype,
                     shape,
+                    shard_index: 0,
                     data_off,
                     data_size: raw.len() as u64,
                 });

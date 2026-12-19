@@ -148,6 +148,7 @@ fn make_head_dim32_sigma_mcf(tag: &str) -> TempFile {
             name: name.to_string(),
             dtype: entry.dtype,
             shape,
+            shard_index: 0,
             data_off: off,
             data_size: bytes.len() as u64,
         });

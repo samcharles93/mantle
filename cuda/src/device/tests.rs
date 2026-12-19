@@ -802,6 +802,7 @@ fn raw_and_cached_weights(
             name: tensor_name.clone(),
             dtype,
             shape: vec![rows as u64, cols as u64],
+            shard_index: 0,
             data_off,
             data_size: payload.len() as u64,
         }];

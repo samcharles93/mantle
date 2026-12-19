@@ -53,8 +53,17 @@ impl StagedOutput {
     }
 
     /// Moves the finished file to the destination, replacing any file there.
-    pub(crate) fn commit(mut self) -> io::Result<()> {
-        fs::rename(&self.temp, &self.dest)?;
+    pub(crate) fn commit(self) -> io::Result<()> {
+        let dest = self.dest.clone();
+        self.commit_to(&dest)
+    }
+
+    /// Moves the finished file to `dest`, replacing any file there.
+    pub(crate) fn commit_to(mut self, dest: &Path) -> io::Result<()> {
+        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(&self.temp, dest)?;
         self.committed = true;
         Ok(())
     }

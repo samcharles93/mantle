@@ -16,7 +16,7 @@ pub const CURRENT_MAJOR: u16 = 1;
 pub(crate) const BASE_MINOR: u16 = 2;
 
 /// Highest header minor version this reader implements.
-pub const CURRENT_MINOR: u16 = 6;
+pub const CURRENT_MINOR: u16 = 7;
 
 /// Bit 0: quantized tensor payloads follow the 64-byte internal sub-region
 /// alignment rules. Required for files containing `q*`, `k*`, `uq*`, `gq*`,
