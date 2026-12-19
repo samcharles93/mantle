@@ -1392,3 +1392,139 @@ fn native_moe_graph_replay_matches_direct_for_nvfp4_and_mxfp8() {
         );
     }
 }
+
+#[test]
+fn adaptive_loop_depth_and_masked_skip_matches_cpu() {
+    use mantle_engine::inkling::{AdaptiveExitRule, KvSkipPolicy};
+    if Cuda::new().is_err() {
+        eprintln!("skip: no CUDA device");
+        return;
+    }
+    let _gpu_guard = mantle_testkit::gpu_lock();
+
+    let cases: &[(&str, AdaptiveExitRule, KvSkipPolicy)] = &[
+        (
+            "fixed1_masked",
+            AdaptiveExitRule::Fixed(1),
+            KvSkipPolicy::MaskedSkip,
+        ),
+        (
+            "fixed2_masked",
+            AdaptiveExitRule::Fixed(2),
+            KvSkipPolicy::MaskedSkip,
+        ),
+        (
+            "fixed3_masked",
+            AdaptiveExitRule::Fixed(3),
+            KvSkipPolicy::MaskedSkip,
+        ),
+        (
+            "fixed1_unmasked",
+            AdaptiveExitRule::Fixed(1),
+            KvSkipPolicy::UnmaskedSkip,
+        ),
+        (
+            "rel_l2_masked",
+            AdaptiveExitRule::ResidualRelL2 {
+                p1_max: 0.75,
+                p2_max: 0.5,
+            },
+            KvSkipPolicy::MaskedSkip,
+        ),
+        (
+            "msg_gate_masked",
+            AdaptiveExitRule::MsgGateDelta {
+                p1_max: 1.5,
+                p2_max: 1.5,
+            },
+            KvSkipPolicy::MaskedSkip,
+        ),
+        (
+            "logit_agree_masked",
+            AdaptiveExitRule::DirectLogitAgree {
+                p1_min: 0.0,
+                p2_min: 0.0,
+            },
+            KvSkipPolicy::MaskedSkip,
+        ),
+        (
+            "post_margin_masked",
+            AdaptiveExitRule::PostLoopMargin {
+                p1_min: 100.0,
+                p2_min: 100.0,
+            },
+            KvSkipPolicy::MaskedSkip,
+        ),
+    ];
+
+    // Prefill the first 2 tokens densely, then alternate early-exit and full
+    // steps across the remaining prompt so MaskedSkip actively hides skipped
+    // positions from later tokens' attention on both CPU and CUDA.
+    for &(label, rule, policy) in cases {
+        let instance = load_model(fixture(), 64, &LoadOptions::default()).expect("cpu load");
+        let mut cpu = InklingModel::new(instance, 3).expect("cpu model");
+        let cuda = Cuda::new().expect("cuda");
+        let opts = DeviceOptions {
+            max_context: 64,
+            host_routed_experts: true,
+            loop_passes: Some(3),
+            ..DeviceOptions::default()
+        };
+        let mut device = DeviceModel::load(cuda, fixture(), &opts).expect("device load");
+        device
+            .set_adaptive_loop(Some((rule, policy)))
+            .expect("set adaptive");
+
+        let mut want_rows = Vec::new();
+        let mut got_rows = Vec::new();
+        for (i, &t) in PROMPT.iter().enumerate() {
+            let step_rule = if label.starts_with("fixed") && i < 2 {
+                AdaptiveExitRule::Fixed(3)
+            } else {
+                rule
+            };
+            device
+                .set_adaptive_loop(Some((step_rule, policy)))
+                .expect("update rule");
+            let c = cpu
+                .forward_token_adaptive(t as i32, step_rule, policy)
+                .expect("cpu adaptive");
+            let g = device.forward_token(t).expect("gpu adaptive");
+            want_rows.push(c.logits);
+            got_rows.push(g);
+        }
+
+        let mut worst = 0.0f32;
+        let mut wrong_pos = f32::INFINITY;
+        for i in 0..PROMPT.len() {
+            worst = worst.max(relative(&got_rows[i], &want_rows[i]));
+            if let Some(other) = want_rows.get(i + 1) {
+                wrong_pos = wrong_pos.min(relative(&got_rows[i], other));
+            }
+        }
+        let stats = device.adaptive_loop_stats().expect("stats");
+        eprintln!(
+            "adaptive [{label}]: residual {worst:.2e}, wrong pos {wrong_pos:.2e}, {}",
+            stats.format_summary()
+        );
+        assert!(worst < 5e-3, "{label}: adaptive residual {worst:.2e}");
+        assert!(
+            wrong_pos > 100.0 * worst,
+            "{label}: insufficient discrimination ({worst:.2e} vs {wrong_pos:.2e})"
+        );
+
+        // Reset must clear kv_valid back to all-valid so a full 3-pass run
+        // afterward matches non-adaptive CPU output bit-for-bit within FP drift.
+        device.reset().expect("reset");
+        device
+            .set_adaptive_loop(Some((AdaptiveExitRule::Fixed(3), policy)))
+            .expect("fixed3 after reset");
+        cpu.reset();
+        for &t in &PROMPT[..4] {
+            let c = cpu.forward_token(t as i32).expect("cpu post-reset");
+            let g = device.forward_token(t).expect("gpu post-reset");
+            let r = relative(&g, &c);
+            assert!(r < 5e-3, "{label}: post-reset residual {r:.2e}");
+        }
+    }
+}

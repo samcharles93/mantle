@@ -90,6 +90,19 @@ pub struct BenchmarkArgs {
     #[arg(long = "loops", value_name = "N", help_heading = "Model")]
     pub loops: Option<usize>,
 
+    /// Adaptive per-token loop early-exit rule, e.g. `msg-gate:0.15,0.15`
+    #[arg(long = "loop-exit", value_name = "RULE", help_heading = "Model")]
+    pub loop_exit: Option<String>,
+
+    /// KV handling policy for skipped loop visits: `masked` or `unmasked`
+    #[arg(
+        long = "loop-kv-policy",
+        value_name = "POLICY",
+        default_value = "masked",
+        help_heading = "Model"
+    )]
+    pub loop_kv_policy: String,
+
     /// Prompt text for benchmarking
     #[arg(
         short = 'p',
@@ -508,6 +521,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
         load_mtp: args.mtp,
         ..LoadOptions::default()
     };
+    let loop_exit = crate::parse_loop_exit_args(args.loop_exit.as_deref(), &args.loop_kv_policy)?;
     let tokenizer_paths = TokenizerPaths::default();
     let load_start = Instant::now();
     let prepared = prepare_model(
@@ -517,6 +531,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
             backend: &args.backend,
             max_context: Some(effective_max_context),
             loops: args.loops,
+            loop_exit,
             cpu_only: None,
             profile: args.profile,
             mtp: args.mtp,
@@ -692,42 +707,64 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "cuda")]
         Engine::Cuda(mut device) => {
             let handle = device.profile_handle();
-            let after_warmup = || {
-                if let Some(handle) = &handle {
-                    handle.reset();
-                }
-                mantle_engine::profile::host_moe::reset();
-            };
-            let (results, conv_meta, rss_mib, vram, sc_stats) = if let Some(steps) = batch_steps {
-                if !device.supports_continuous_batch() {
-                    return Err("benchmark: this CUDA model does not support --batch > 1".into());
-                }
-                let u32_tokens: Vec<u32> = tokens.iter().map(|&t| t as u32).collect();
-                let results = bench_cuda_continuous_batch(
-                    &mut device,
-                    &u32_tokens,
-                    args.batch,
-                    steps,
-                    args.warmup,
-                    args.runs,
-                    after_warmup,
-                )?;
-                let rss_mib = resident_mib();
-                let vram = cuda_vram_report(&device);
-                (results, None, rss_mib, vram, None)
-            } else {
-                let mut generator = Generator::new(*device, sampler, decoder, stop);
-                // The warm-up passes are not part of the table.
-                let (results, conv_meta) =
-                    bench_execute(&mut generator, &tokens, seed_len, &args, after_warmup)?;
-                let rss_mib = resident_mib();
-                let vram = cuda_vram_report(generator.model());
-                let sc_stats = generator
-                    .model()
-                    .specache_stats()
-                    .map(SpecacheTelemetry::from_cuda);
-                (results, conv_meta, rss_mib, vram, sc_stats)
-            };
+            let (results, conv_meta, rss_mib, vram, sc_stats, adaptive_summary) =
+                if let Some(steps) = batch_steps {
+                    let after_warmup = || {
+                        if let Some(handle) = &handle {
+                            handle.reset();
+                        }
+                        mantle_engine::profile::host_moe::reset();
+                    };
+                    if !device.supports_continuous_batch() {
+                        return Err(
+                            "benchmark: this CUDA model does not support --batch > 1".into()
+                        );
+                    }
+                    let u32_tokens: Vec<u32> = tokens.iter().map(|&t| t as u32).collect();
+                    let results = bench_cuda_continuous_batch(
+                        &mut device,
+                        &u32_tokens,
+                        args.batch,
+                        steps,
+                        args.warmup,
+                        args.runs,
+                        after_warmup,
+                    )?;
+                    let rss_mib = resident_mib();
+                    let vram = cuda_vram_report(&device);
+                    (results, None, rss_mib, vram, None, None)
+                } else {
+                    let mut generator = Generator::new(*device, sampler, decoder, stop);
+                    // The warm-up passes are not part of the table.
+                    let (results, conv_meta) =
+                        bench_execute(&mut generator, &tokens, seed_len, &args, || {
+                            if let Some(handle) = &handle {
+                                handle.reset();
+                            }
+                            mantle_engine::profile::host_moe::reset();
+                        })?;
+                    let rss_mib = resident_mib();
+                    let vram = cuda_vram_report(generator.model());
+                    let sc_stats = generator
+                        .model()
+                        .specache_stats()
+                        .map(SpecacheTelemetry::from_cuda);
+                    let adaptive_summary = generator
+                        .model()
+                        .adaptive_loop_stats()
+                        .map(mantle_engine::inkling::AdaptiveLoopStats::format_summary);
+                    (
+                        results,
+                        conv_meta,
+                        rss_mib,
+                        vram,
+                        sc_stats,
+                        adaptive_summary,
+                    )
+                };
+            if let Some(summary) = adaptive_summary {
+                println!("Adaptive: {summary}");
+            }
             let report = handle.map(|handle| Box::new(move || handle.report()) as ProfileReport);
             (results, conv_meta, rss_mib, vram, sc_stats, report)
         }

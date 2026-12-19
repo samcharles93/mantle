@@ -2736,7 +2736,128 @@ pub struct AdaptiveStepResult {
     pub signal_p2: f32,
 }
 
-fn vec_l2_and_cos(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
+/// Pass-count histogram collected across adaptive loop decode steps.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdaptiveLoopStats {
+    pub steps: usize,
+    pub total_passes: usize,
+    pub by_pass: [usize; 4],
+}
+
+impl AdaptiveLoopStats {
+    pub fn record(&mut self, executed_passes: usize) {
+        self.steps += 1;
+        self.total_passes += executed_passes;
+        let idx = executed_passes.clamp(1, 4) - 1;
+        self.by_pass[idx] += 1;
+    }
+
+    pub fn avg_passes(&self) -> f64 {
+        if self.steps == 0 {
+            0.0
+        } else {
+            self.total_passes as f64 / self.steps as f64
+        }
+    }
+
+    pub fn format_summary(&self) -> String {
+        if self.steps == 0 {
+            return "no adaptive decode steps".to_string();
+        }
+        let s = self.steps as f64;
+        format!(
+            "avg {:.2} passes ({} steps; p1 {:.1}%, p2 {:.1}%, p3 {:.1}%)",
+            self.avg_passes(),
+            self.steps,
+            100.0 * self.by_pass[0] as f64 / s,
+            100.0 * self.by_pass[1] as f64 / s,
+            100.0 * self.by_pass[2] as f64 / s,
+        )
+    }
+}
+
+impl KvSkipPolicy {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "masked" | "masked-skip" => Ok(Self::MaskedSkip),
+            "copy-shift" | "copy-forward-shift" => Ok(Self::CopyForwardShift),
+            "copy-full" | "copy-forward-full" => Ok(Self::CopyForwardFull),
+            "unmasked" | "unmasked-skip" => Ok(Self::UnmaskedSkip),
+            other => Err(format!(
+                "unknown loop KV policy '{other}' (expected masked, copy-shift, copy-full, or unmasked)"
+            )),
+        }
+    }
+}
+
+impl AdaptiveExitRule {
+    /// Parses `<rule>:<p1>[,<p2>]` (or `fixed:<n>`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let Some((name, vals)) = raw.trim().split_once(':') else {
+            return Err(format!(
+                "invalid --loop-exit '{raw}' (expected <rule>:<p1>[,<p2>])"
+            ));
+        };
+        let key = name.trim().to_ascii_lowercase();
+        if key == "fixed" {
+            let n = vals
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("invalid pass count in --loop-exit '{raw}'"))?;
+            if n == 0 {
+                return Err("loop exit fixed pass count must be >= 1".to_string());
+            }
+            return Ok(Self::Fixed(n));
+        }
+        let parse_f32 = |s: &str| {
+            s.trim()
+                .parse::<f32>()
+                .map_err(|_| format!("invalid threshold '{s}' in --loop-exit '{raw}'"))
+        };
+        let (p1, p2) = match vals.split_once(',') {
+            Some((a, b)) => (parse_f32(a)?, parse_f32(b)?),
+            None => {
+                let v = parse_f32(vals)?;
+                (v, v)
+            }
+        };
+        match key.as_str() {
+            "rel-l2" | "residual-rel-l2" => Ok(Self::ResidualRelL2 {
+                p1_max: p1,
+                p2_max: p2,
+            }),
+            "cos" | "cosine" | "residual-cos" => Ok(Self::ResidualCosine {
+                p1_min: p1,
+                p2_min: p2,
+            }),
+            "pooled-l2" | "pooled-rel-l2" => Ok(Self::PooledRelL2 {
+                p1_max: p1,
+                p2_max: p2,
+            }),
+            "msg-gate" | "msg-gate-delta" => Ok(Self::MsgGateDelta {
+                p1_max: p1,
+                p2_max: p2,
+            }),
+            "logit-margin" | "direct-logit-margin" => Ok(Self::DirectLogitMargin {
+                p1_min: p1,
+                p2_min: p2,
+            }),
+            "logit-agree" | "direct-logit-agree" => Ok(Self::DirectLogitAgree {
+                p1_min: p1,
+                p2_min: p2,
+            }),
+            "post-margin" | "post-loop-margin" => Ok(Self::PostLoopMargin {
+                p1_min: p1,
+                p2_min: p2,
+            }),
+            other => Err(format!(
+                "unknown --loop-exit rule '{other}' (expected fixed, rel-l2, cos, pooled-l2, msg-gate, logit-margin, logit-agree, or post-margin)"
+            )),
+        }
+    }
+}
+
+pub fn vec_l2_and_cos(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
     let mut diff_sq = 0.0f64;
     let mut a_sq = 0.0f64;
     let mut b_sq = 0.0f64;
@@ -2766,7 +2887,7 @@ fn vec_l2_and_cos(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
     (l2, rel_l2, cos)
 }
 
-fn top1_and_margin(logits: &[f32]) -> (usize, f32) {
+pub fn top1_and_margin(logits: &[f32]) -> (usize, f32) {
     let mut best_idx = 0usize;
     let mut best = f32::NEG_INFINITY;
     let mut second = f32::NEG_INFINITY;

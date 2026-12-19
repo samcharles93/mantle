@@ -821,11 +821,48 @@ impl DeviceModel {
     fn can_graph_whole_token(&self, pos: usize) -> bool {
         self.graphs.token_enabled
             && !self.specache_enabled
+            && !self
+                .looped
+                .as_deref()
+                .is_some_and(looped::DeviceLooped::has_adaptive)
             && self.cuda.profile_handle().is_none()
             && !mantle_engine::profile::enabled()
             && !self.has_host_routed_layers()
             && !self.any_qsa_sparse(pos)
             && !self.any_kv_would_overflow_ring(pos)
+    }
+
+    /// Configures per-token adaptive loop early-exit for looped models.
+    pub fn set_adaptive_loop(
+        &mut self,
+        config: Option<(
+            mantle_engine::inkling::AdaptiveExitRule,
+            mantle_engine::inkling::KvSkipPolicy,
+        )>,
+    ) -> Result<(), DeviceError> {
+        let Some(looped) = self.looped.as_deref_mut() else {
+            return if config.is_some() {
+                Err(unsupported("adaptive loop exit requires a looped model"))
+            } else {
+                Ok(())
+            };
+        };
+        looped.set_adaptive(&self.cuda, config)
+    }
+
+    /// Returns the pass-count histogram collected in adaptive loop mode.
+    pub fn adaptive_loop_stats(&self) -> Option<&mantle_engine::inkling::AdaptiveLoopStats> {
+        self.looped
+            .as_deref()
+            .filter(|l| l.has_adaptive())
+            .map(looped::DeviceLooped::adaptive_stats)
+    }
+
+    /// Clears the adaptive loop pass-count histogram.
+    pub fn reset_adaptive_loop_stats(&mut self) {
+        if let Some(looped) = self.looped.as_deref_mut() {
+            looped.reset_adaptive_stats();
+        }
     }
 
     fn token_graph_key(

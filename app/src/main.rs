@@ -413,6 +413,19 @@ struct RunArgs {
     #[arg(long = "loops", help_heading = ADVANCED)]
     loops: Option<usize>,
 
+    /// Adaptive per-token loop early-exit rule, e.g. `msg-gate:0.15,0.15`
+    #[arg(long = "loop-exit", value_name = "RULE", help_heading = ADVANCED)]
+    loop_exit: Option<String>,
+
+    /// KV handling policy for skipped loop visits: `masked` or `unmasked`
+    #[arg(
+        long = "loop-kv-policy",
+        value_name = "POLICY",
+        default_value = "masked",
+        help_heading = ADVANCED
+    )]
+    loop_kv_policy: String,
+
     /// Use full-context KV caches instead of sliding windows
     #[arg(long = "no-swa", help_heading = ADVANCED)]
     no_swa: bool,
@@ -737,6 +750,12 @@ pub(crate) struct BackendRequest<'a> {
     /// Optional loop pass override for looped decoders (`None` uses the model maximum).
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) loops: Option<usize>,
+    /// Optional adaptive loop early-exit rule and KV skip policy.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) loop_exit: Option<(
+        mantle_engine::inkling::AdaptiveExitRule,
+        mantle_engine::inkling::KvSkipPolicy,
+    )>,
     /// Reason the model must run on the CPU, if any.
     pub(crate) cpu_only: Option<&'static str>,
     /// Time each operation on the GPU. Only the CUDA backend has a table.
@@ -1423,6 +1442,24 @@ fn device_kv_type(cache_type: KvDtype) -> mantle_cuda::DeviceKvType {
     }
 }
 
+pub(crate) fn parse_loop_exit_args(
+    rule: Option<&str>,
+    policy: &str,
+) -> Result<
+    Option<(
+        mantle_engine::inkling::AdaptiveExitRule,
+        mantle_engine::inkling::KvSkipPolicy,
+    )>,
+    String,
+> {
+    let Some(raw) = rule else {
+        return Ok(None);
+    };
+    let parsed_rule = mantle_engine::inkling::AdaptiveExitRule::parse(raw)?;
+    let parsed_policy = mantle_engine::inkling::KvSkipPolicy::parse(policy)?;
+    Ok(Some((parsed_rule, parsed_policy)))
+}
+
 #[cfg(feature = "cuda")]
 fn load_cuda(
     req: &BackendRequest<'_>,
@@ -1464,7 +1501,14 @@ fn load_cuda(
     };
     let label = req.model.display().to_string();
     match DeviceModel::load_from_file(cuda, container, &label, &options) {
-        Ok(device) => Ok(Engine::Cuda(Box::new(device))),
+        Ok(mut device) => {
+            if let Some(cfg) = req.loop_exit {
+                device
+                    .set_adaptive_loop(Some(cfg))
+                    .map_err(|err| CudaLoadError::Failed(Box::new(err)))?;
+            }
+            Ok(Engine::Cuda(Box::new(device)))
+        }
         Err(DeviceError::Unsupported(reason)) => Err(CudaLoadError::Unsupported(reason)),
         Err(DeviceError::Load(err)) => Err(CudaLoadError::Load(Box::new(err))),
         Err(err) => Err(CudaLoadError::Failed(Box::new(err))),
@@ -2152,6 +2196,7 @@ mod tests {
             backend: &args.backend,
             max_context: args.max_context,
             loops: args.loops,
+            loop_exit: None,
             cpu_only: cpu_only(args),
             profile: false,
             mtp: args.mtp,
@@ -2528,6 +2573,7 @@ mod tests {
             backend: "cuda",
             max_context: Some(64),
             loops: Some(1),
+            loop_exit: None,
             cpu_only: None,
             profile: false,
             mtp: false,

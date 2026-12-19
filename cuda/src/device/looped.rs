@@ -9,6 +9,9 @@
 
 use std::collections::HashMap;
 
+use mantle_engine::inkling::{
+    AdaptiveExitRule, AdaptiveLoopStats, KvSkipPolicy, top1_and_margin, vec_l2_and_cos,
+};
 use mantle_engine::profile::Phase;
 use mantle_engine::runtime::{
     DepthwiseConv, Instance, Layer, MessageGate, MoEExperts, MoELayer, StackedMat, StackedRows,
@@ -34,16 +37,17 @@ use crate::{
     AttentionBiasInputs, AttentionOutEpilogue, Blas, Cuda, CudaError, DeviceBuffer, GemmShape,
     PrefillBias, Q8ChunkStaging, QuantTarget, ResidualRmsNorm, add_vectors_n, argmax_rows_into,
     attention_batch_mixed_biased, attention_decode_mixed_biased, attention_decode_mixed_biased_dev,
-    attention_decode_mixed_biased_epilogue, attention_prefill_f16, attention_prefill_f16_supported,
-    attention_prefill_q8, attention_prefill_q8_ring, block_residual_multi,
-    block_residual_multi_into, block_residual_rmsnorm_quant, causal_short_conv_dynamic_in_place,
+    attention_decode_mixed_biased_epilogue, attention_decode_mixed_biased_masked,
+    attention_prefill_f16, attention_prefill_f16_supported, attention_prefill_q8,
+    attention_prefill_q8_ring, block_residual_multi, block_residual_multi_into,
+    block_residual_rmsnorm_quant, causal_short_conv_dynamic_in_place,
     causal_short_conv_static_in_place, causal_short_conv_static_residual, convert_f32_to_bf16_n,
     decode_chunks, decode_head_warps, inkling_local_qkvr_prep_store_q8, l2_clip_headwise_in_place,
     l2_clip_log_scale_headwise_in_place, l2_clip_log_scale_headwise_in_place_dev,
     log_scale_positions_in_place, logit_softcap, logit_softcap_n, message_gate_down,
     message_gate_down_batch3, message_gate_up_blend, message_gate_up_blend_batch3, mul_sigmoid,
     mul_sigmoid_quant, rel_bias_table, rms0_concat_pair, rms0_headwise_in_place, rmsnorm,
-    rmsnorm_rows, scale_f32_in_place, scale_f32_in_place_n, small_bf16_matvec_f32,
+    rmsnorm_rows, scale_f32_in_place, scale_f32_in_place_n, set_u8_at, small_bf16_matvec_f32,
     store_kv_f16_rows, store_kv_pairs_f16, store_kv_pairs_f16_dev, store_kv_pairs_q8_row_broadcast,
     store_kv_pairs_q8_row_broadcast_dev, store_kv_q8_rows, supports_fused_out_gate_quant,
     tanh_gated_blend_in_place,
@@ -465,6 +469,9 @@ fn max_block_rows(instance: &Instance) -> usize {
 /// Per-`(layer, visit)` state: one KV cache and up to 4 causal short-conv states.
 pub(super) struct DeviceVisitState {
     kv: DeviceKv,
+    /// Optional per-slot validity mask (`1` = populated, `0` = skipped) for
+    /// adaptive loop early-exit under `KvSkipPolicy::MaskedSkip`.
+    kv_valid: Option<DeviceBuffer>,
     /// `[key_conv, value_conv, post_attn_conv, post_ffn_conv]`, oldest first.
     conv: [Option<DeviceBuffer>; 4],
     /// Channel widths per conv slot (`0` when absent).
@@ -805,6 +812,8 @@ pub(super) struct DeviceLooped {
     max_verify_batch: usize,
     verify_start: Option<usize>,
     verify_len: usize,
+    adaptive: Option<(AdaptiveExitRule, KvSkipPolicy)>,
+    adaptive_stats: AdaptiveLoopStats,
 }
 
 /// A looped decoder with its context-independent state resident and no KV
@@ -902,6 +911,7 @@ impl LoopedStatic {
                     .ok_or_else(|| unsupported(format!("layer {index}: missing KV cache")))?;
                 layer_visits.push(DeviceVisitState {
                     kv,
+                    kv_valid: None,
                     conv,
                     conv_channels,
                     conv_rollback,
@@ -931,6 +941,8 @@ impl LoopedStatic {
             max_verify_batch: self.max_verify_batch,
             verify_start: None,
             verify_len: 0,
+            adaptive: None,
+            adaptive_stats: AdaptiveLoopStats::default(),
         })
     }
 }
@@ -1099,6 +1111,68 @@ impl DeviceLooped {
         self.taps.is_some()
     }
 
+    pub(super) fn has_adaptive(&self) -> bool {
+        self.adaptive.is_some()
+    }
+
+    pub(super) fn adaptive_stats(&self) -> &AdaptiveLoopStats {
+        &self.adaptive_stats
+    }
+
+    pub(super) fn reset_adaptive_stats(&mut self) {
+        self.adaptive_stats = AdaptiveLoopStats::default();
+    }
+
+    pub(super) fn set_adaptive(
+        &mut self,
+        cuda: &Cuda,
+        config: Option<(AdaptiveExitRule, KvSkipPolicy)>,
+    ) -> Result<(), DeviceError> {
+        if let Some((_, policy)) = config {
+            match policy {
+                KvSkipPolicy::MaskedSkip | KvSkipPolicy::UnmaskedSkip => {}
+                KvSkipPolicy::CopyForwardShift | KvSkipPolicy::CopyForwardFull => {
+                    return Err(unsupported(
+                        "CUDA adaptive loop depth supports masked or unmasked KV skip policy",
+                    ));
+                }
+            }
+            if policy == KvSkipPolicy::MaskedSkip {
+                self.ensure_kv_valid(cuda)?;
+            }
+        }
+        self.adaptive = config;
+        Ok(())
+    }
+
+    fn ensure_kv_valid(&mut self, cuda: &Cuda) -> Result<(), DeviceError> {
+        let loop_start = self.loop_start.min(self.visits.len());
+        let loop_end = self.loop_end.min(self.visits.len());
+        for layer_visits in &mut self.visits[loop_start..loop_end] {
+            for visit in layer_visits.iter_mut().skip(1) {
+                if visit.kv_valid.is_none() {
+                    let ones = vec![1u8; visit.kv.cache_len];
+                    let buf = cuda.alloc_u8(ones.len())?;
+                    buf.upload_u8(cuda, &ones)?;
+                    visit.kv_valid = Some(buf);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reset_kv_valid(&mut self, cuda: &Cuda) -> Result<(), DeviceError> {
+        for layer_visits in &mut self.visits {
+            for visit in layer_visits {
+                if let Some(buf) = &visit.kv_valid {
+                    let ones = vec![1u8; buf.len()];
+                    buf.upload_u8(cuda, &ones)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn finish_decode_step(&mut self) {
         self.verify_start = None;
         self.verify_len = 0;
@@ -1145,6 +1219,7 @@ impl DeviceLooped {
                 }
             }
         }
+        self.reset_kv_valid(cuda)?;
         Ok(())
     }
 
@@ -1723,7 +1798,7 @@ fn store_and_attend_row(
 ) -> Result<(), DeviceError> {
     store_and_attend_row_epilogue(
         cuda, cache, q, k_row, v_row, attn_out, splits, position, start, dev_step, kv_dim,
-        head_dim, heads, kv_heads, scale, softcap, extras, None, false,
+        head_dim, heads, kv_heads, scale, softcap, extras, None, None, false,
     )
 }
 
@@ -1747,6 +1822,7 @@ fn store_and_attend_row_epilogue(
     softcap: f32,
     extras: AttentionBiasInputs<'_>,
     epilogue: Option<AttentionOutEpilogue<'_>>,
+    key_valid: Option<&DeviceBuffer>,
     skip_kv_store: bool,
 ) -> Result<(), DeviceError> {
     let cache_pos = position % cache.cache_len;
@@ -1888,6 +1964,34 @@ fn store_and_attend_row_epilogue(
             scale,
             softcap,
             extras,
+        )?;
+    } else if key_valid.is_some() {
+        attention_decode_mixed_biased_masked(
+            cuda,
+            q,
+            attn_out,
+            splits,
+            kf16,
+            vf16,
+            kq8,
+            vq8,
+            ksc,
+            vsc,
+            use_q8,
+            use_q8,
+            position,
+            start,
+            kv_dim,
+            head_dim,
+            heads,
+            kv_heads,
+            cache.cache_len,
+            bpr,
+            cache.ring,
+            scale,
+            softcap,
+            extras,
+            key_valid,
         )?;
     } else {
         attention_decode_mixed_biased(
@@ -2406,6 +2510,39 @@ pub(super) fn run_looped_core_layers(
     }
 
     // Final block-attention residual, output norm, lm_head, softcap.
+    run_looped_head(
+        cuda,
+        blas,
+        scratch,
+        output,
+        output_norm,
+        looped,
+        hidden,
+        eps,
+        lm_head_multiplier,
+        final_logit_softcap,
+        mode,
+        block_count,
+        exec_visit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_looped_head(
+    cuda: &Cuda,
+    blas: &Blas,
+    scratch: &mut Scratch,
+    output: &Resident,
+    output_norm: &DeviceBuffer,
+    looped: &mut DeviceLooped,
+    hidden: usize,
+    eps: f32,
+    lm_head_multiplier: f32,
+    final_logit_softcap: f32,
+    mode: Int8Decode,
+    block_count: usize,
+    exec_visit: usize,
+) -> Result<(), DeviceError> {
     let _p = PhaseScope::new(cuda, Phase::OutputNorm);
     let lm_ready = lm_head_quantised_width(output, mode);
     let section = span!(
@@ -2475,6 +2612,650 @@ pub(super) fn run_looped_core_layers(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn compute_looped_pooled_host(
+    cuda: &Cuda,
+    looped: &mut DeviceLooped,
+    x: &DeviceBuffer,
+    block_count: usize,
+    hidden: usize,
+) -> Result<Vec<f32>, DeviceError> {
+    let rows = block_count + 1;
+    block_residual_multi_into(
+        cuda,
+        if block_count > 0 {
+            Some(&looped.scratch.block_rows)
+        } else {
+            None
+        },
+        x,
+        &looped.output_residual_query,
+        &mut [&mut looped.scratch.q_input],
+        BLOCK_RESIDUAL_EPS,
+        rows,
+        1,
+        1,
+        hidden,
+        hidden,
+    )?;
+    let mut out = vec![0.0f32; hidden];
+    looped.scratch.q_input.download(cuda, &mut out)?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_looped_messages(
+    cuda: &Cuda,
+    looped: &mut DeviceLooped,
+    index: usize,
+    loop_idx: usize,
+    previous_count: usize,
+    hidden: usize,
+) -> Result<(), DeviceError> {
+    let mq = looped
+        .message_queries
+        .get(loop_idx)
+        .ok_or_else(|| unsupported(format!("loop layer {loop_idx} has no message queries")))?;
+    let rows = previous_count + 1;
+    let _m = span!(
+        cuda,
+        Op::BlockResidual,
+        Cost::traffic(0),
+        "L{index} message_out"
+    );
+    block_residual_multi(
+        cuda,
+        if previous_count > 0 {
+            Some(&looped.scratch.previous_rows)
+        } else {
+            None
+        },
+        &looped.scratch.previous_hidden,
+        mq,
+        &mut looped.scratch.message_out,
+        BLOCK_RESIDUAL_EPS,
+        rows,
+        4,
+        1,
+        hidden,
+        hidden,
+        hidden,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_first_loop_gate_delta(
+    cuda: &Cuda,
+    blas: &Blas,
+    mode: Int8Decode,
+    layer: &DeviceLayer,
+    looped: &mut DeviceLooped,
+    scratch: &mut Scratch,
+    loop_start: usize,
+    previous_count: usize,
+    hidden: usize,
+    eps: f32,
+) -> Result<f32, DeviceError> {
+    compute_looped_messages(cuda, looped, loop_start, 0, previous_count, hidden)?;
+    let blk = layer
+        .block
+        .as_ref()
+        .ok_or_else(|| unsupported("loop layer missing block metadata"))?;
+    let ctrl = blk
+        .controllers
+        .as_ref()
+        .ok_or_else(|| unsupported("loop layer missing message controllers"))?;
+    copy_d2d(
+        cuda,
+        &looped.scratch.q_input,
+        0,
+        &looped.scratch.pre_hidden,
+        0,
+        hidden,
+    )?;
+    run_message_gate(
+        cuda,
+        blas,
+        mode,
+        &ctrl.attn,
+        &mut looped.scratch.q_input,
+        &looped.scratch.message_out,
+        0,
+        hidden,
+        eps,
+        &mut looped.scratch.gate_concat,
+        &mut looped.scratch.gate_rank,
+        &mut looped.scratch.gate_forget,
+        &mut looped.scratch.gate_gain,
+        &mut scratch.bf16_act,
+        &mut scratch.x_quant,
+        &mut scratch.x_scale,
+    )?;
+    let mut pre_h = vec![0.0f32; hidden];
+    let mut gated_h = vec![0.0f32; hidden];
+    looped.scratch.pre_hidden.download(cuda, &mut pre_h)?;
+    looped.scratch.q_input.download(cuda, &mut gated_h)?;
+    Ok(vec_l2_and_cos(&gated_h, &pre_h).1)
+}
+
+fn snapshot_post_conv(
+    cuda: &Cuda,
+    looped: &DeviceLooped,
+    loop_end: usize,
+    layer_count: usize,
+) -> Result<Vec<[Option<DeviceBuffer>; 4]>, DeviceError> {
+    let mut snap = Vec::with_capacity(layer_count.saturating_sub(loop_end));
+    for layer_visits in &looped.visits[loop_end..layer_count] {
+        let mut slots: [Option<DeviceBuffer>; 4] = [None, None, None, None];
+        for (slot, src_opt) in layer_visits[0].conv.iter().enumerate() {
+            if let Some(src) = src_opt {
+                let dst = cuda.alloc_f32(src.len())?;
+                copy_d2d(cuda, &dst, 0, src, 0, src.len())?;
+                slots[slot] = Some(dst);
+            }
+        }
+        snap.push(slots);
+    }
+    Ok(snap)
+}
+
+fn restore_post_conv(
+    cuda: &Cuda,
+    looped: &mut DeviceLooped,
+    loop_end: usize,
+    snap: &[[Option<DeviceBuffer>; 4]],
+) -> Result<(), DeviceError> {
+    for (offset, saved) in snap.iter().enumerate() {
+        let visit = &mut looped.visits[loop_end + offset][0];
+        for (slot, src_opt) in saved.iter().enumerate() {
+            if let (Some(src), Some(dst)) = (src_opt, visit.conv[slot].as_ref()) {
+                copy_d2d(cuda, dst, 0, src, 0, src.len())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs one token through the looped decoder with adaptive per-token early exit.
+#[allow(clippy::too_many_arguments)]
+fn run_looped_core_adaptive(
+    cuda: &Cuda,
+    blas: &Blas,
+    layers: &mut [DeviceLayer],
+    scratch: &mut Scratch,
+    output: &Resident,
+    output_norm: &DeviceBuffer,
+    looped: &mut DeviceLooped,
+    hidden: usize,
+    eps: f32,
+    lm_head_multiplier: f32,
+    final_logit_softcap: f32,
+    attn_logit_softcap: f32,
+    mode: Int8Decode,
+    position: usize,
+    rule: AdaptiveExitRule,
+    kv_policy: KvSkipPolicy,
+    keep_vocab: usize,
+) -> Result<usize, DeviceError> {
+    if let Some(norm) = &looped.embedding_norm {
+        rmsnorm(cuda, &mut scratch.norm, &scratch.x, norm, eps)?;
+        copy_d2d(cuda, &scratch.x, 0, &scratch.norm, 0, hidden)?;
+    }
+
+    let mut block_count = 0usize;
+    let layer_count = layers.len();
+    let loop_start = looped.loop_start.min(layer_count);
+    let loop_end = looped.loop_end.min(layer_count);
+    let max_passes = looped.passes;
+    looped.verify_start = None;
+    looped.verify_len = 0;
+
+    let run_layer = |looped: &mut DeviceLooped,
+                     layers: &mut [DeviceLayer],
+                     scratch: &mut Scratch,
+                     index: usize,
+                     pass: usize,
+                     has_messages: bool,
+                     block_count: &mut usize|
+     -> Result<(), DeviceError> {
+        if let Some(buf) = looped.visits[index][pass].kv_valid.as_mut() {
+            let slot = position % buf.len();
+            set_u8_at(cuda, buf, slot, 1)?;
+        }
+        run_looped_layer(
+            cuda,
+            blas,
+            &mut layers[index],
+            &mut looped.visits[index][pass],
+            &mut looped.scratch,
+            scratch,
+            None,
+            None,
+            index,
+            position,
+            eps,
+            attn_logit_softcap,
+            mode,
+            hidden,
+            looped.block_residual_layers,
+            looped.d_rel,
+            looped.qk_l2_clip_threshold,
+            looped.rel_l2_clip_threshold,
+            looped.log_scaling_alpha,
+            looped.log_scaling_n_floor,
+            has_messages,
+            block_count,
+        )
+    };
+
+    for index in 0..loop_start {
+        run_layer(looped, layers, scratch, index, 0, false, &mut block_count)?;
+    }
+
+    if loop_start >= loop_end {
+        for index in loop_end..layer_count {
+            run_layer(looped, layers, scratch, index, 0, false, &mut block_count)?;
+        }
+        run_looped_head(
+            cuda,
+            blas,
+            scratch,
+            output,
+            output_norm,
+            looped,
+            hidden,
+            eps,
+            lm_head_multiplier,
+            final_logit_softcap,
+            mode,
+            block_count,
+            layer_count,
+        )?;
+        return Ok(1);
+    }
+
+    let pre_pooled = if matches!(rule, AdaptiveExitRule::PooledRelL2 { .. }) {
+        Some(compute_looped_pooled_host(
+            cuda,
+            looped,
+            &scratch.x,
+            block_count,
+            hidden,
+        )?)
+    } else {
+        None
+    };
+
+    copy_d2d(cuda, &looped.scratch.pre_hidden, 0, &scratch.x, 0, hidden)?;
+    let pre_count = block_count;
+    let mut previous_count = 0usize;
+
+    for index in loop_start..loop_end {
+        run_layer(looped, layers, scratch, index, 0, false, &mut block_count)?;
+    }
+
+    let mut executed_passes = 1usize;
+    let mut p1_top1 = 0usize;
+    let mut saved_prev = false;
+    let mut h_p1 = Vec::new();
+    let mut pooled_p1 = Vec::new();
+    let mut logits_ready = false;
+
+    let post_conv_snap = if matches!(rule, AdaptiveExitRule::PostLoopMargin { .. }) {
+        Some(snapshot_post_conv(cuda, looped, loop_end, layer_count)?)
+    } else {
+        None
+    };
+
+    let try_post_exit = |looped: &mut DeviceLooped,
+                         layers: &mut [DeviceLayer],
+                         scratch: &mut Scratch,
+                         block_count: &mut usize,
+                         min_margin: f32,
+                         snap: &[[Option<DeviceBuffer>; 4]]|
+     -> Result<bool, DeviceError> {
+        let saved_x = cuda.alloc_f32(hidden)?;
+        copy_d2d(cuda, &saved_x, 0, &scratch.x, 0, hidden)?;
+        let saved_bc = *block_count;
+        let saved_br = if saved_bc > 0 {
+            let b = cuda.alloc_f32(saved_bc * hidden)?;
+            copy_d2d(
+                cuda,
+                &b,
+                0,
+                &looped.scratch.block_rows,
+                0,
+                saved_bc * hidden,
+            )?;
+            Some(b)
+        } else {
+            None
+        };
+        for index in loop_end..layer_count {
+            run_layer(looped, layers, scratch, index, 0, false, block_count)?;
+        }
+        run_looped_head(
+            cuda,
+            blas,
+            scratch,
+            output,
+            output_norm,
+            looped,
+            hidden,
+            eps,
+            lm_head_multiplier,
+            final_logit_softcap,
+            mode,
+            *block_count,
+            layer_count,
+        )?;
+        scratch.logits.download(cuda, &mut scratch.host_logits)?;
+        let (_, margin) = top1_and_margin(&scratch.host_logits[..keep_vocab]);
+        if margin >= min_margin {
+            return Ok(true);
+        }
+        restore_post_conv(cuda, looped, loop_end, snap)?;
+        copy_d2d(cuda, &scratch.x, 0, &saved_x, 0, hidden)?;
+        *block_count = saved_bc;
+        if let Some(b) = saved_br {
+            copy_d2d(
+                cuda,
+                &looped.scratch.block_rows,
+                0,
+                &b,
+                0,
+                saved_bc * hidden,
+            )?;
+        }
+        Ok(false)
+    };
+
+    let eval_head_margin = |looped: &mut DeviceLooped,
+                            scratch: &mut Scratch,
+                            block_count: usize|
+     -> Result<(usize, f32), DeviceError> {
+        run_looped_head(
+            cuda,
+            blas,
+            scratch,
+            output,
+            output_norm,
+            looped,
+            hidden,
+            eps,
+            lm_head_multiplier,
+            final_logit_softcap,
+            mode,
+            block_count,
+            layer_count,
+        )?;
+        scratch.logits.download(cuda, &mut scratch.host_logits)?;
+        Ok(top1_and_margin(&scratch.host_logits[..keep_vocab]))
+    };
+
+    let exit_after_p1 = if max_passes <= 1 {
+        true
+    } else {
+        match rule {
+            AdaptiveExitRule::Fixed(n) => n <= 1,
+            AdaptiveExitRule::ResidualRelL2 { p1_max, .. } => {
+                h_p1.resize(hidden, 0.0);
+                scratch.x.download(cuda, &mut h_p1)?;
+                let mut pre_h = vec![0.0f32; hidden];
+                looped.scratch.pre_hidden.download(cuda, &mut pre_h)?;
+                let (_, rel, _) = vec_l2_and_cos(&h_p1, &pre_h);
+                p1_max > 0.0 && rel <= p1_max
+            }
+            AdaptiveExitRule::ResidualCosine { p1_min, .. } => {
+                h_p1.resize(hidden, 0.0);
+                scratch.x.download(cuda, &mut h_p1)?;
+                let mut pre_h = vec![0.0f32; hidden];
+                looped.scratch.pre_hidden.download(cuda, &mut pre_h)?;
+                let (_, _, cos) = vec_l2_and_cos(&h_p1, &pre_h);
+                p1_min <= 1.0 && cos >= p1_min
+            }
+            AdaptiveExitRule::PooledRelL2 { p1_max, .. } => {
+                pooled_p1 =
+                    compute_looped_pooled_host(cuda, looped, &scratch.x, block_count, hidden)?;
+                let (_, rel, _) = vec_l2_and_cos(&pooled_p1, pre_pooled.as_ref().unwrap());
+                p1_max > 0.0 && rel <= p1_max
+            }
+            AdaptiveExitRule::MsgGateDelta { p1_max, .. } => {
+                save_previous_rows(
+                    cuda,
+                    &looped.scratch.previous_rows,
+                    &looped.scratch.previous_hidden,
+                    &looped.scratch.block_rows,
+                    &scratch.x,
+                    pre_count,
+                    block_count,
+                    looped.scratch.max_rows,
+                    hidden,
+                    hidden,
+                    &mut previous_count,
+                )?;
+                saved_prev = true;
+                let gd = probe_first_loop_gate_delta(
+                    cuda,
+                    blas,
+                    mode,
+                    &layers[loop_start],
+                    looped,
+                    scratch,
+                    loop_start,
+                    previous_count,
+                    hidden,
+                    eps,
+                )?;
+                p1_max > 0.0 && gd <= p1_max
+            }
+            AdaptiveExitRule::DirectLogitMargin { p1_min, .. }
+            | AdaptiveExitRule::DirectLogitAgree { p1_min, .. } => {
+                let (top1, margin) = eval_head_margin(looped, scratch, block_count)?;
+                p1_top1 = top1;
+                p1_min > 0.0 && margin >= p1_min
+            }
+            AdaptiveExitRule::PostLoopMargin { p1_min, .. } => {
+                if p1_min <= 0.0 {
+                    false
+                } else {
+                    let hit = try_post_exit(
+                        looped,
+                        layers,
+                        scratch,
+                        &mut block_count,
+                        p1_min,
+                        post_conv_snap.as_ref().unwrap(),
+                    )?;
+                    logits_ready = hit;
+                    hit
+                }
+            }
+        }
+    };
+
+    if !exit_after_p1 && max_passes >= 2 {
+        if !saved_prev {
+            save_previous_rows(
+                cuda,
+                &looped.scratch.previous_rows,
+                &looped.scratch.previous_hidden,
+                &looped.scratch.block_rows,
+                &scratch.x,
+                pre_count,
+                block_count,
+                looped.scratch.max_rows,
+                hidden,
+                hidden,
+                &mut previous_count,
+            )?;
+        }
+        copy_d2d(cuda, &scratch.x, 0, &looped.scratch.pre_hidden, 0, hidden)?;
+        block_count = pre_count;
+        for index in loop_start..loop_end {
+            compute_looped_messages(
+                cuda,
+                looped,
+                index,
+                index - loop_start,
+                previous_count,
+                hidden,
+            )?;
+            run_layer(looped, layers, scratch, index, 1, true, &mut block_count)?;
+        }
+        executed_passes = 2;
+        let mut saved_prev_p2 = false;
+
+        let exit_after_p2 = if max_passes <= 2 {
+            true
+        } else {
+            match rule {
+                AdaptiveExitRule::Fixed(n) => n <= 2,
+                AdaptiveExitRule::ResidualRelL2 { p2_max, .. } => {
+                    let mut h_p2 = vec![0.0f32; hidden];
+                    scratch.x.download(cuda, &mut h_p2)?;
+                    let (_, rel, _) = vec_l2_and_cos(&h_p2, &h_p1);
+                    p2_max > 0.0 && rel <= p2_max
+                }
+                AdaptiveExitRule::ResidualCosine { p2_min, .. } => {
+                    let mut h_p2 = vec![0.0f32; hidden];
+                    scratch.x.download(cuda, &mut h_p2)?;
+                    let (_, _, cos) = vec_l2_and_cos(&h_p2, &h_p1);
+                    p2_min <= 1.0 && cos >= p2_min
+                }
+                AdaptiveExitRule::PooledRelL2 { p2_max, .. } => {
+                    let pooled_p2 =
+                        compute_looped_pooled_host(cuda, looped, &scratch.x, block_count, hidden)?;
+                    let (_, rel, _) = vec_l2_and_cos(&pooled_p2, &pooled_p1);
+                    p2_max > 0.0 && rel <= p2_max
+                }
+                AdaptiveExitRule::MsgGateDelta { p2_max, .. } => {
+                    save_previous_rows(
+                        cuda,
+                        &looped.scratch.previous_rows,
+                        &looped.scratch.previous_hidden,
+                        &looped.scratch.block_rows,
+                        &scratch.x,
+                        pre_count,
+                        block_count,
+                        looped.scratch.max_rows,
+                        hidden,
+                        hidden,
+                        &mut previous_count,
+                    )?;
+                    saved_prev_p2 = true;
+                    let gd = probe_first_loop_gate_delta(
+                        cuda,
+                        blas,
+                        mode,
+                        &layers[loop_start],
+                        looped,
+                        scratch,
+                        loop_start,
+                        previous_count,
+                        hidden,
+                        eps,
+                    )?;
+                    p2_max > 0.0 && gd <= p2_max
+                }
+                AdaptiveExitRule::DirectLogitMargin { p2_min, .. } => {
+                    let (_, margin) = eval_head_margin(looped, scratch, block_count)?;
+                    p2_min > 0.0 && margin >= p2_min
+                }
+                AdaptiveExitRule::DirectLogitAgree { p2_min, .. } => {
+                    let (top1, margin) = eval_head_margin(looped, scratch, block_count)?;
+                    top1 == p1_top1 && margin >= p2_min
+                }
+                AdaptiveExitRule::PostLoopMargin { p2_min, .. } => {
+                    if p2_min <= 0.0 {
+                        false
+                    } else {
+                        let hit = try_post_exit(
+                            looped,
+                            layers,
+                            scratch,
+                            &mut block_count,
+                            p2_min,
+                            post_conv_snap.as_ref().unwrap(),
+                        )?;
+                        logits_ready = hit;
+                        hit
+                    }
+                }
+            }
+        };
+
+        if !exit_after_p2 {
+            for pass in 2..max_passes {
+                if (pass == 2 && !saved_prev_p2) || pass > 2 {
+                    save_previous_rows(
+                        cuda,
+                        &looped.scratch.previous_rows,
+                        &looped.scratch.previous_hidden,
+                        &looped.scratch.block_rows,
+                        &scratch.x,
+                        pre_count,
+                        block_count,
+                        looped.scratch.max_rows,
+                        hidden,
+                        hidden,
+                        &mut previous_count,
+                    )?;
+                }
+                copy_d2d(cuda, &scratch.x, 0, &looped.scratch.pre_hidden, 0, hidden)?;
+                block_count = pre_count;
+                for index in loop_start..loop_end {
+                    compute_looped_messages(
+                        cuda,
+                        looped,
+                        index,
+                        index - loop_start,
+                        previous_count,
+                        hidden,
+                    )?;
+                    run_layer(looped, layers, scratch, index, pass, true, &mut block_count)?;
+                }
+                executed_passes = pass + 1;
+            }
+        }
+    }
+
+    if executed_passes < max_passes && kv_policy == KvSkipPolicy::MaskedSkip {
+        for layer_visits in &mut looped.visits[loop_start..loop_end] {
+            for visit in layer_visits.iter_mut().skip(executed_passes) {
+                if let Some(buf) = visit.kv_valid.as_mut() {
+                    let slot = position % buf.len();
+                    set_u8_at(cuda, buf, slot, 0)?;
+                }
+            }
+        }
+    }
+
+    if !logits_ready {
+        for index in loop_end..layer_count {
+            run_layer(looped, layers, scratch, index, 0, false, &mut block_count)?;
+        }
+        run_looped_head(
+            cuda,
+            blas,
+            scratch,
+            output,
+            output_norm,
+            looped,
+            hidden,
+            eps,
+            lm_head_multiplier,
+            final_logit_softcap,
+            mode,
+            block_count,
+            layer_count,
+        )?;
+    }
+
+    Ok(executed_passes)
+}
+
 impl DeviceModel {
     /// Executes one token through the block-residual / looped decoder path.
     pub(super) fn run_looped_core(
@@ -2491,6 +3272,7 @@ impl DeviceModel {
             head_input,
             looped,
             dims,
+            unpadded_vocab_size,
             rms_epsilon,
             lm_head_multiplier,
             final_logit_softcap,
@@ -2506,6 +3288,35 @@ impl DeviceModel {
             .as_mut()
             .ok_or_else(|| unsupported("missing looped decoder state"))?;
         let position = *model_pos;
+        if let Some((rule, policy)) = looped.adaptive {
+            let keep_vocab = if *unpadded_vocab_size > 0 && *unpadded_vocab_size < dims.vocab {
+                *unpadded_vocab_size
+            } else {
+                dims.vocab
+            };
+            let executed = run_looped_core_adaptive(
+                cuda,
+                blas,
+                layers,
+                scratch,
+                output,
+                output_norm,
+                looped,
+                dims.hidden,
+                *rms_epsilon,
+                *lm_head_multiplier,
+                *final_logit_softcap,
+                *attn_logit_softcap,
+                *int8_decode,
+                position,
+                rule,
+                policy,
+                keep_vocab,
+            )?;
+            looped.adaptive_stats.record(executed);
+            *model_pos += 1;
+            return Ok(());
+        }
         run_looped_core_layers(
             cuda,
             blas,
@@ -3194,8 +4005,9 @@ fn run_looped_layer(
     });
     let wants_o_ready = mode == Int8Decode::Fast && quantised_width(&attn.wo) == Some(q_dim);
     let has_gate = attn.gate.is_some();
-    let fuse_out_epilogue =
-        supports_fused_out_gate_quant(head_dim, kv_dim) && (has_gate || wants_o_ready);
+    let fuse_out_epilogue = visit.kv_valid.is_none()
+        && supports_fused_out_gate_quant(head_dim, kv_dim)
+        && (has_gate || wants_o_ready);
     store_and_attend_row_epilogue(
         cuda,
         &mut visit.kv,
@@ -3220,6 +4032,7 @@ fn run_looped_layer(
             xq: wants_o_ready.then_some(&mut scratch.x_quant),
             xs: wants_o_ready.then_some(&mut scratch.x_scale),
         }),
+        visit.kv_valid.as_ref(),
         stored_kv_in_prep,
     )?;
     drop(_p);
@@ -3746,6 +4559,11 @@ impl DeviceModel {
         };
         let chunk_rows = batch.cap;
         let total_chunks = n.div_ceil(chunk_rows);
+        if let Some(looped) = self.looped.as_deref_mut()
+            && looped.has_adaptive()
+        {
+            looped.reset_kv_valid(&self.cuda)?;
+        }
         let mut logits = Vec::new();
         for (chunk_idx, chunk) in tokens.chunks(chunk_rows).enumerate() {
             let is_last = chunk_idx + 1 == total_chunks;

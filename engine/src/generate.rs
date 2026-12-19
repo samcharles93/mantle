@@ -51,6 +51,11 @@ pub trait Model {
     /// [`Self::rewind_to`] calls. No-op by default.
     fn checkpoint(&mut self) {}
 
+    /// Human-readable adaptive loop pass-count summary when enabled.
+    fn adaptive_loop_summary(&self) -> Option<String> {
+        None
+    }
+
     /// Rewind to the highest recoverable position `<= pos`, returning that
     /// restored position when successful or `None` when a full reset is needed.
     fn rewind_to(&mut self, pos: usize) -> Option<usize> {

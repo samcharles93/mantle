@@ -1061,6 +1061,7 @@ extern "C"
     float *out_xs;
     int gate_per_head;
     const int *selected_pos;
+    const uint8_t *key_valid;
   };
 
 } // extern "C": the templated decode kernel below cannot carry C linkage
@@ -1228,6 +1229,8 @@ namespace
       const int cache_pos =
           a.selected_pos != nullptr ? __ldg(a.selected_pos + t)
                                     : (use_ring ? (t % a.cache_len) : t);
+      if (a.key_valid != nullptr && __ldg(a.key_valid + cache_pos) == 0)
+        continue;
       const size_t kv_base =
           static_cast<size_t>(cache_pos) * a.kv_stride + head_off;
       const size_t scale_base = static_cast<size_t>(cache_pos) * scale_stride;
@@ -3416,8 +3419,11 @@ extern "C"
                                    sizeof(float);
     // Rows of 8-element vectors, 16-byte aligned, take the grouped cooperative
     // kernel: one ATTN_DECODE_WARPS-warp block per (chunk, head group).
-    if (a.head_dim % 8 == 0 && a.kv_stride % 8 == 0 && a.head_dim >= 64 &&
-        a.head_dim <= 1024 && (a.head_dim & (a.head_dim - 1)) == 0)
+    // Masked adaptive-loop KV skips take the mixed kernel to keep the fast
+    // path branch-free.
+    if (a.key_valid == nullptr && a.head_dim % 8 == 0 && a.kv_stride % 8 == 0 &&
+        a.head_dim >= 64 && a.head_dim <= 1024 &&
+        (a.head_dim & (a.head_dim - 1)) == 0)
     {
       const int vectors = a.head_dim / 8;
       const int gqa = (a.n_head % a.kv_heads == 0) ? a.n_head / a.kv_heads : 0;
@@ -3608,16 +3614,30 @@ extern "C"
         ring, stream);
   }
 
+  __global__ void set_u8_at_kernel(uint8_t *buf, int idx, uint8_t val)
+  {
+    buf[idx] = val;
+  }
+
+  int mantleCudaSetU8At(uint8_t *buf, int idx, uint8_t val, cudaStream_t stream)
+  {
+    if (!buf || idx < 0)
+      return cudaErrorInvalidValue;
+    set_u8_at_kernel<<<1, 1, 0, stream>>>(buf, idx, val);
+    return (int)cudaGetLastError();
+  }
+
   // Decode attention, mixed f16/Q8 cache, with optional sinks and relative-position bias.
   static int launch_attention_decode_mixed_biased(
       const float *q, const uint16_t *cacheKF16, const uint16_t *cacheVF16,
       const int8_t *cacheKQ8, const int8_t *cacheVQ8, const float *cacheKScales,
       const float *cacheVScales, const float *sinks, const float *relStates,
-      const float *relProj, float *out, int useQ8K, int useQ8V,
-      float *partAcc, float *partM, float *partL, const int *posPtr, int pos,
-      int start, int window, int kvStride, int headDim, int nHead, int kvHeads,
-      int cacheLen, int nChunks, float scale, float softcap, int ring, int dRel,
-      int relExtent, cudaStream_t stream)
+      const float *relProj, const uint8_t *keyValid, float *out, int useQ8K,
+      int useQ8V, float *partAcc, float *partM, float *partL,
+      const int *posPtr, int pos, int start, int window, int kvStride,
+      int headDim, int nHead, int kvHeads, int cacheLen, int nChunks,
+      float scale, float softcap, int ring, int dRel, int relExtent,
+      cudaStream_t stream)
   {
     if (!q || !out || kvStride <= 0 || headDim <= 0 || nHead <= 0 ||
         kvHeads <= 0 || cacheLen <= 0 || nChunks < 1 ||
@@ -3692,8 +3712,26 @@ extern "C"
     a.rel_extent = relExtent;
     a.pos_ptr = posPtr;
     a.window = window;
+    a.key_valid = keyValid;
     attention_decode_launch(a, stream);
     return (int)cudaGetLastError();
+  }
+
+  int mantleCudaAttentionDecodeMixedBiasedMaskedF32(
+      const float *q, const uint16_t *cacheKF16, const uint16_t *cacheVF16,
+      const int8_t *cacheKQ8, const int8_t *cacheVQ8, const float *cacheKScales,
+      const float *cacheVScales, const float *sinks, const float *relStates,
+      const float *relProj, const uint8_t *keyValid, float *out, int useQ8K,
+      int useQ8V, float *partAcc, float *partM, float *partL, int pos,
+      int start, int kvStride, int headDim, int nHead, int kvHeads,
+      int cacheLen, int nChunks, float scale, float softcap, int ring, int dRel,
+      int relExtent, cudaStream_t stream)
+  {
+    return launch_attention_decode_mixed_biased(
+        q, cacheKF16, cacheVF16, cacheKQ8, cacheVQ8, cacheKScales, cacheVScales,
+        sinks, relStates, relProj, keyValid, out, useQ8K, useQ8V, partAcc,
+        partM, partL, nullptr, pos, start, 0, kvStride, headDim, nHead, kvHeads,
+        cacheLen, nChunks, scale, softcap, ring, dRel, relExtent, stream);
   }
 
   int mantleCudaAttentionDecodeMixedBiasedF32(
@@ -3708,9 +3746,9 @@ extern "C"
   {
     return launch_attention_decode_mixed_biased(
         q, cacheKF16, cacheVF16, cacheKQ8, cacheVQ8, cacheKScales, cacheVScales,
-        sinks, relStates, relProj, out, useQ8K, useQ8V, partAcc, partM, partL,
-        nullptr, pos, start, 0, kvStride, headDim, nHead, kvHeads, cacheLen,
-        nChunks, scale, softcap, ring, dRel, relExtent, stream);
+        sinks, relStates, relProj, nullptr, out, useQ8K, useQ8V, partAcc, partM,
+        partL, nullptr, pos, start, 0, kvStride, headDim, nHead, kvHeads,
+        cacheLen, nChunks, scale, softcap, ring, dRel, relExtent, stream);
   }
 
   int mantleCudaAttentionDecodeMixedBiasedF32Dev(
@@ -3727,9 +3765,9 @@ extern "C"
       return cudaErrorInvalidValue;
     return launch_attention_decode_mixed_biased(
         q, cacheKF16, cacheVF16, cacheKQ8, cacheVQ8, cacheKScales, cacheVScales,
-        sinks, relStates, relProj, out, useQ8K, useQ8V, partAcc, partM, partL,
-        posPtr, 0, 0, window, kvStride, headDim, nHead, kvHeads, cacheLen,
-        nChunks, scale, softcap, ring, dRel, relExtent, stream);
+        sinks, relStates, relProj, nullptr, out, useQ8K, useQ8V, partAcc, partM,
+        partL, posPtr, 0, 0, window, kvStride, headDim, nHead, kvHeads,
+        cacheLen, nChunks, scale, softcap, ring, dRel, relExtent, stream);
   }
 
   int mantleCudaAttentionDecodeMixedBiasedEpilogueF32(

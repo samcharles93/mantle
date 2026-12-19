@@ -65,6 +65,7 @@ pub(crate) struct AttnDecodeArgsC {
     pub(crate) out_xs: *mut f32,
     pub(crate) gate_per_head: i32,
     pub(crate) selected_pos: *const i32,
+    pub(crate) key_valid: *const u8,
 }
 
 /// FFI layout matching `InklingLocalQkvrArgs` in `cuda/kernels/shortconv.cu`.
@@ -1122,6 +1123,85 @@ unsafe extern "C" {
         cols: i32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn mantleCudaNativeMmaSupported() -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaNvfp4GroupedMmaBf16F32(
+        codes: *const u8,
+        scales: *const u8,
+        factors: *const f32,
+        tile_expert: *const i32,
+        tile_offset: *const i32,
+        tile_len: *const i32,
+        in_indices: *const i32,
+        out_indices: *const i32,
+        x: *const u16,
+        y: *mut f32,
+        num_experts: i32,
+        num_tiles: i32,
+        rows: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMxfp8GroupedMmaBf16F32(
+        codes: *const u8,
+        scales: *const u8,
+        tile_expert: *const i32,
+        tile_offset: *const i32,
+        tile_len: *const i32,
+        in_indices: *const i32,
+        out_indices: *const i32,
+        x: *const u16,
+        y: *mut f32,
+        num_experts: i32,
+        num_tiles: i32,
+        rows: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaNvfp4GroupedGateUpActMmaBf16(
+        codes: *const u8,
+        scales: *const u8,
+        factors: *const f32,
+        tile_expert: *const i32,
+        tile_offset: *const i32,
+        tile_len: *const i32,
+        in_indices: *const i32,
+        out_indices: *const i32,
+        x: *const u16,
+        act_out: *mut u16,
+        num_experts: i32,
+        num_tiles: i32,
+        width: i32,
+        cols: i32,
+        layout: i32,
+        mode: i32,
+        gate_cap: f32,
+        up_cap: f32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMxfp8GroupedGateUpActMmaBf16(
+        codes: *const u8,
+        scales: *const u8,
+        tile_expert: *const i32,
+        tile_offset: *const i32,
+        tile_len: *const i32,
+        in_indices: *const i32,
+        out_indices: *const i32,
+        x: *const u16,
+        act_out: *mut u16,
+        num_experts: i32,
+        num_tiles: i32,
+        width: i32,
+        cols: i32,
+        layout: i32,
+        mode: i32,
+        gate_cap: f32,
+        up_cap: f32,
+        stream: CudaStream,
+    ) -> i32;
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaNvfp4RoutedGateUpActF32(
         codes: *const u8,
@@ -1725,6 +1805,41 @@ unsafe extern "C" {
         scale: f32,
         softcap: f32,
         ring: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaSetU8At(buf: *mut u8, idx: i32, val: u8, stream: CudaStream) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAttentionDecodeMixedBiasedMaskedF32(
+        q: *const f32,
+        cache_k_f16: *const u16,
+        cache_v_f16: *const u16,
+        cache_k_q8: *const i8,
+        cache_v_q8: *const i8,
+        cache_k_scales: *const f32,
+        cache_v_scales: *const f32,
+        sinks: *const f32,
+        rel_states: *const f32,
+        rel_proj: *const f32,
+        key_valid: *const u8,
+        out: *mut f32,
+        use_q8_k: i32,
+        use_q8_v: i32,
+        part_acc: *mut f32,
+        part_m: *mut f32,
+        part_l: *mut f32,
+        pos: i32,
+        start: i32,
+        kv_stride: i32,
+        head_dim: i32,
+        n_head: i32,
+        kv_heads: i32,
+        cache_len: i32,
+        n_chunks: i32,
+        scale: f32,
+        softcap: f32,
+        ring: i32,
+        d_rel: i32,
+        rel_extent: i32,
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]

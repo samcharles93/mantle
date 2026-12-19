@@ -129,6 +129,11 @@ impl Model for DeviceModel {
         }
     }
 
+    fn adaptive_loop_summary(&self) -> Option<String> {
+        self.adaptive_loop_stats()
+            .map(mantle_engine::inkling::AdaptiveLoopStats::format_summary)
+    }
+
     fn rewind_to(&mut self, pos: usize) -> Option<usize> {
         if self.reset_error.is_some() {
             return None;

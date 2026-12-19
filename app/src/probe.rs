@@ -242,6 +242,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
             backend: "cpu",
             max_context: Some(args.tokens + 8),
             loops: None,
+            loop_exit: None,
             cpu_only: None,
             profile: false,
             mtp: false,

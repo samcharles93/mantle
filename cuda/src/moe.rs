@@ -755,6 +755,196 @@ impl NativeExpertWeights {
         };
         check(status, OP)
     }
+
+    /// Runs an expert-grouped BF16 Tensor Core MMA projection (`y = W[e] @ x`)
+    /// using tiles of up to `NATIVE_MMA_TILE_N = 32` tokens (`sm_80+`,
+    /// `cols % 64 == 0`).
+    ///
+    /// # Safety
+    ///
+    /// Caller guarantees the plan pointers hold `num_tiles` tiles whose
+    /// `in_indices` / `out_indices` stay within `x` and `y` rows.
+    pub(crate) unsafe fn grouped_mma_bf16(
+        &self,
+        cuda: &Cuda,
+        tile_expert: *const i32,
+        tile_offset: *const i32,
+        tile_len: *const i32,
+        num_tiles: usize,
+        in_indices: Option<*const i32>,
+        out_indices: Option<*const i32>,
+        x_bf16: &DeviceBuffer,
+        y: &mut DeviceBuffer,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "native expert grouped mma bf16";
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        if x_bf16.dtype() != DType::BF16 || y.dtype() != DType::F32 {
+            return Err(CudaError::invalid(OP, "x must be BF16 and y must be F32"));
+        }
+        let num_experts = dim(OP, "experts", self.experts())?;
+        let num_tiles_i32 = dim(OP, "num_tiles", num_tiles)?;
+        let rows = dim(OP, "rows", self.rows())?;
+        let cols = dim(OP, "cols", self.cols())?;
+        let codes = self.codes.u8_const(OP)?;
+        let scales = self.scales.u8_const(OP)?;
+        let factors = match &self.factors_dev {
+            Some(buf) => buf.f32_const(OP)?,
+            None => std::ptr::null(),
+        };
+        let in_ptr = in_indices.unwrap_or(std::ptr::null());
+        let out_ptr = out_indices.unwrap_or(std::ptr::null());
+        let x_ptr = x_bf16.u16_const(OP)?;
+        let y_ptr = y.f32_ptr(OP)?;
+        // SAFETY: caller guarantees the plan pointers hold `num_tiles` tiles
+        // whose indices stay within `x_bf16` and `y` rows, on a live stream.
+        let status = unsafe {
+            match self.layout.format {
+                ExpertFormat::NvFp4 => ffi::mantleCudaNvfp4GroupedMmaBf16F32(
+                    codes,
+                    scales,
+                    factors,
+                    tile_expert,
+                    tile_offset,
+                    tile_len,
+                    in_ptr,
+                    out_ptr,
+                    x_ptr,
+                    y_ptr,
+                    num_experts,
+                    num_tiles_i32,
+                    rows,
+                    cols,
+                    cuda.stream,
+                ),
+                ExpertFormat::MxFp8 => ffi::mantleCudaMxfp8GroupedMmaBf16F32(
+                    codes,
+                    scales,
+                    tile_expert,
+                    tile_offset,
+                    tile_len,
+                    in_ptr,
+                    out_ptr,
+                    x_ptr,
+                    y_ptr,
+                    num_experts,
+                    num_tiles_i32,
+                    rows,
+                    cols,
+                    cuda.stream,
+                ),
+            }
+        };
+        check(status, OP)
+    }
+
+    /// Runs fused expert-grouped gate/up + gated activation directly into BF16
+    /// `act_out` using `sm_80+` Tensor Cores (`cols % 64 == 0`).
+    ///
+    /// # Safety
+    ///
+    /// Caller guarantees the plan pointers hold `num_tiles` tiles whose
+    /// `in_indices` / `out_indices` stay within `x_bf16` and `act_out` rows.
+    pub(crate) unsafe fn grouped_gate_up_act_mma_bf16(
+        &self,
+        cuda: &Cuda,
+        tile_expert: *const i32,
+        tile_offset: *const i32,
+        tile_len: *const i32,
+        num_tiles: usize,
+        in_indices: Option<*const i32>,
+        out_indices: Option<*const i32>,
+        x_bf16: &DeviceBuffer,
+        width: usize,
+        layout: TableGateUpLayout,
+        activation: RoutedActivation,
+        act_out: &mut DeviceBuffer,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "native expert grouped gate_up_act mma bf16";
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        if x_bf16.dtype() != DType::BF16 || act_out.dtype() != DType::BF16 {
+            return Err(CudaError::invalid(OP, "x_bf16 and act_out must be BF16"));
+        }
+        if self.rows() != 2 * width {
+            return Err(CudaError::invalid(
+                OP,
+                format!("gate/up rows {} != 2 * width {}", self.rows(), 2 * width),
+            ));
+        }
+        let num_experts = dim(OP, "experts", self.experts())?;
+        let num_tiles_i32 = dim(OP, "num_tiles", num_tiles)?;
+        let width_i32 = dim(OP, "width", width)?;
+        let cols = dim(OP, "cols", self.cols())?;
+        let codes = self.codes.u8_const(OP)?;
+        let scales = self.scales.u8_const(OP)?;
+        let factors = match &self.factors_dev {
+            Some(buf) => buf.f32_const(OP)?,
+            None => std::ptr::null(),
+        };
+        let in_ptr = in_indices.unwrap_or(std::ptr::null());
+        let out_ptr = out_indices.unwrap_or(std::ptr::null());
+        let x_ptr = x_bf16.u16_const(OP)?;
+        let act_ptr = act_out.u16_ptr(OP)?;
+        let (gate_cap, up_cap) = activation.caps();
+        // SAFETY: caller guarantees the plan pointers hold `num_tiles` tiles
+        // whose indices stay within `x_bf16` and `act_out` rows, on a live stream.
+        let status = unsafe {
+            match self.layout.format {
+                ExpertFormat::NvFp4 => ffi::mantleCudaNvfp4GroupedGateUpActMmaBf16(
+                    codes,
+                    scales,
+                    factors,
+                    tile_expert,
+                    tile_offset,
+                    tile_len,
+                    in_ptr,
+                    out_ptr,
+                    x_ptr,
+                    act_ptr,
+                    num_experts,
+                    num_tiles_i32,
+                    width_i32,
+                    cols,
+                    layout as i32,
+                    activation.code(),
+                    gate_cap,
+                    up_cap,
+                    cuda.stream,
+                ),
+                ExpertFormat::MxFp8 => ffi::mantleCudaMxfp8GroupedGateUpActMmaBf16(
+                    codes,
+                    scales,
+                    tile_expert,
+                    tile_offset,
+                    tile_len,
+                    in_ptr,
+                    out_ptr,
+                    x_ptr,
+                    act_ptr,
+                    num_experts,
+                    num_tiles_i32,
+                    width_i32,
+                    cols,
+                    layout as i32,
+                    activation.code(),
+                    gate_cap,
+                    up_cap,
+                    cuda.stream,
+                ),
+            }
+        };
+        check(status, OP)
+    }
+}
+
+/// Returns `true` when the active GPU supports `sm_80+` BF16 Tensor Core MMA
+/// for native NVFP4/MXFP8 grouped MoE prefill.
+pub fn native_mma_supported() -> bool {
+    // SAFETY: queries cached compute capability attribute with no pointer args.
+    unsafe { ffi::mantleCudaNativeMmaSupported() != 0 }
 }
 
 /// The routed block's gated activation.
@@ -3637,6 +3827,18 @@ fn weighted_reduce_batch(
 /// Token tile width shared with `QD_MOE_TILE_M` and `NE_MOE_TILE_M`.
 const MOE_BATCH_TILE_M: usize = 8;
 
+/// Token tile width shared with `NE_MMA_BN` for BF16 Tensor Core MMA kernels.
+const NATIVE_MMA_TILE_N: usize = 32;
+
+/// K-dimension alignment required by `native_grouped_mma_bf16_*` (`NE_MMA_BK`).
+const NATIVE_MMA_BK: usize = 64;
+
+/// Maximum tokens grouped in one native MMA MoE batch chunk.
+const NATIVE_MMA_MAX_CHUNK: usize = 512;
+
+/// Target cap on temporary native MMA MoE prefill batch scratch (bytes).
+const NATIVE_MMA_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
 /// Small-batch threshold below which MoE verification/prefill executes
 /// directly with device-indexed slots and zero host synchronization.
 const SMALL_BATCH_DIRECT_MAX: usize = 8;
@@ -3696,6 +3898,16 @@ fn build_expert_groups(
     top_k: usize,
     experts: usize,
 ) -> GroupedPlan {
+    build_expert_groups_tiled(host, n_tokens, top_k, experts, MOE_BATCH_TILE_M)
+}
+
+fn build_expert_groups_tiled(
+    host: &mut HostGroupScratch,
+    n_tokens: usize,
+    top_k: usize,
+    experts: usize,
+    tile_m: usize,
+) -> GroupedPlan {
     host.counts.clear();
     host.counts.resize(experts, 0);
     let mut total_active = 0usize;
@@ -3721,7 +3933,7 @@ fn build_expert_groups(
         host.offsets[e] = running;
         let c = host.counts[e];
         if c > 0 {
-            num_tiles += c.div_ceil(MOE_BATCH_TILE_M);
+            num_tiles += c.div_ceil(tile_m);
             running += c;
         }
     }
@@ -3737,7 +3949,7 @@ fn build_expert_groups(
         let mut off = host.offsets[e];
         let mut rem = c;
         while rem > 0 {
-            let take = rem.min(MOE_BATCH_TILE_M);
+            let take = rem.min(tile_m);
             host.plan[tile_idx] = e as i32;
             host.plan[num_tiles + tile_idx] = off as i32;
             host.plan[2 * num_tiles + tile_idx] = take as i32;
@@ -5265,8 +5477,9 @@ struct NativeBatchBufs {
     weights: DeviceBuffer,
     plan: DeviceBuffer,
     x_bf16: Option<DeviceBuffer>,
-    gate_up: DeviceBuffer,
-    act: DeviceBuffer,
+    act_bf16: Option<DeviceBuffer>,
+    gate_up: Option<DeviceBuffer>,
+    act: Option<DeviceBuffer>,
     expert_out: DeviceBuffer,
     chunk_in: Option<DeviceBuffer>,
     chunk_out: Option<DeviceBuffer>,
@@ -5281,6 +5494,7 @@ impl NativeBatchBufs {
         width: usize,
         hidden: usize,
         need_chunk_io: bool,
+        use_mma: bool,
     ) -> Result<Self, CudaError> {
         let slots = cap_tokens * top_k;
         let chunk_in = if need_chunk_io {
@@ -5293,22 +5507,38 @@ impl NativeBatchBufs {
         } else {
             None
         };
+        let (x_bf16, act_bf16, gate_up, act) = if use_mma {
+            (
+                Some(cuda.alloc_bf16(cap_tokens * hidden)?),
+                Some(cuda.alloc_bf16(slots * width)?),
+                None,
+                None,
+            )
+        } else {
+            (
+                None,
+                None,
+                Some(cuda.alloc_f32(slots * 2 * width)?),
+                Some(cuda.alloc_f32(slots * width)?),
+            )
+        };
         Ok(Self {
             cap_tokens,
             logits: cuda.alloc_f32(cap_tokens * experts)?,
             indices: cuda.alloc_i32(slots)?,
             weights: cuda.alloc_f32(slots)?,
             plan: cuda.alloc_i32(5 * slots)?,
-            x_bf16: None,
-            gate_up: cuda.alloc_f32(slots * 2 * width)?,
-            act: cuda.alloc_f32(slots * width)?,
+            x_bf16,
+            act_bf16,
+            gate_up,
+            act,
             expert_out: cuda.alloc_f32(slots * hidden)?,
             chunk_in,
             chunk_out,
         })
     }
 
-    fn covers(&self, n: usize, experts: usize, top_k: usize, width: usize, hidden: usize) -> bool {
+    fn covers(&self, n: usize, experts: usize, top_k: usize, hidden: usize) -> bool {
         let cap = self.cap_tokens;
         let slots = cap * top_k;
         let io_ok = n <= cap
@@ -5324,10 +5554,44 @@ impl NativeBatchBufs {
             && self.indices.len() >= slots
             && self.weights.len() >= slots
             && self.plan.len() >= 5 * slots
-            && self.gate_up.len() >= slots * 2 * width
-            && self.act.len() >= slots * width
             && self.expert_out.len() >= slots * hidden
             && io_ok
+    }
+
+    fn ensure_f32_intermediates(
+        &mut self,
+        cuda: &Cuda,
+        slots: usize,
+        width: usize,
+    ) -> Result<(), CudaError> {
+        let gu_ok = self
+            .gate_up
+            .as_ref()
+            .is_some_and(|b| b.len() >= slots * 2 * width);
+        if !gu_ok {
+            self.gate_up = Some(cuda.alloc_f32(slots * 2 * width)?);
+        }
+        let act_ok = self.act.as_ref().is_some_and(|b| b.len() >= slots * width);
+        if !act_ok {
+            self.act = Some(cuda.alloc_f32(slots * width)?);
+        }
+        Ok(())
+    }
+
+    fn ensure_bf16_act(
+        &mut self,
+        cuda: &Cuda,
+        slots: usize,
+        width: usize,
+    ) -> Result<(), CudaError> {
+        let ok = self
+            .act_bf16
+            .as_ref()
+            .is_some_and(|b| b.len() >= slots * width);
+        if !ok {
+            self.act_bf16 = Some(cuda.alloc_bf16(slots * width)?);
+        }
+        Ok(())
     }
 }
 
@@ -5351,17 +5615,41 @@ impl NativeRoutedBatchScratch {
         width: usize,
         hidden: usize,
     ) -> Result<&mut NativeBatchBufs, CudaError> {
-        let per_tok = experts * 4 + top_k * (28 + (3 * width + hidden) * 4);
-        let target = choose_chunk_cap(n, per_tok);
+        let use_mma = native_mma_supported()
+            && hidden.is_multiple_of(NATIVE_MMA_BK)
+            && width.is_multiple_of(NATIVE_MMA_BK);
+        let (budget, max_chunk, per_tok) = if use_mma {
+            (
+                NATIVE_MMA_BUDGET_BYTES,
+                NATIVE_MMA_MAX_CHUNK,
+                experts * 4 + hidden * 2 + top_k * (28 + width * 2 + hidden * 4),
+            )
+        } else {
+            (
+                MOE_BATCH_BUDGET_BYTES,
+                MOE_BATCH_MAX_CHUNK,
+                experts * 4 + top_k * (28 + (3 * width + hidden) * 4),
+            )
+        };
+        let target = (budget / per_tok.max(1)).clamp(1, max_chunk).min(n.max(1));
         let reuse = self
             .bufs
             .as_ref()
-            .is_some_and(|b| b.cap_tokens >= target && b.covers(n, experts, top_k, width, hidden));
+            .is_some_and(|b| b.cap_tokens >= target && b.covers(n, experts, top_k, hidden));
         if !reuse {
             self.bufs = None;
             let mut cap = target;
             loop {
-                match NativeBatchBufs::alloc(cuda, cap, experts, top_k, width, hidden, n > cap) {
+                match NativeBatchBufs::alloc(
+                    cuda,
+                    cap,
+                    experts,
+                    top_k,
+                    width,
+                    hidden,
+                    n > cap,
+                    use_mma,
+                ) {
                     Ok(bufs) => {
                         self.bufs = Some(bufs);
                         break;
@@ -5441,7 +5729,11 @@ fn routed_native_chunk(
         &mut bufs.weights,
     )?;
 
+    let slots = n * top_k;
     if n <= SMALL_BATCH_DIRECT_MAX {
+        bufs.ensure_f32_intermediates(cuda, slots, width)?;
+        let gate_up_buf = bufs.gate_up.as_mut().expect("gate_up allocated");
+        let act_buf = bufs.act.as_mut().expect("act allocated");
         gate_up.routed_matvec_batch(
             cuda,
             &bufs.indices,
@@ -5450,77 +5742,137 @@ fn routed_native_chunk(
             top_k,
             x,
             0,
-            &mut bufs.gate_up,
+            gate_up_buf,
         )?;
-        activate(
-            cuda,
-            &bufs.gate_up,
-            &mut bufs.act,
-            width,
-            n * top_k,
-            layout,
-            activation,
-        )?;
+        activate(cuda, gate_up_buf, act_buf, width, slots, layout, activation)?;
         return down.routed_down_accum_batch(
             cuda,
             &bufs.indices,
             &bufs.weights,
             n,
             top_k,
-            &bufs.act,
+            act_buf,
             width,
             out,
             accumulate,
         );
     }
 
-    host.indices.resize(n * top_k, 0);
+    let use_mma = native_mma_supported()
+        && hidden.is_multiple_of(NATIVE_MMA_BK)
+        && width.is_multiple_of(NATIVE_MMA_BK)
+        && gate_up.layout.format == down.layout.format
+        && x.address().is_multiple_of(16);
+
+    host.indices.resize(slots, 0);
     bufs.indices.download_i32_prefix(cuda, &mut host.indices)?;
-    let grouped = build_expert_groups(host, n, top_k, experts);
+    let tile_m = if use_mma {
+        NATIVE_MMA_TILE_N
+    } else {
+        MOE_BATCH_TILE_M
+    };
+    let grouped = build_expert_groups_tiled(host, n, top_k, experts, tile_m);
 
     if grouped.num_tiles > 0 {
         bufs.plan.upload_i32_prefix(cuda, &host.plan)?;
         let ptrs = plan_ptrs(&bufs.plan, grouped, OP)?;
-        // SAFETY: `ptrs` hold `grouped.num_tiles` tiles whose `sorted_tokens`
-        // stay in `0..n` and whose contiguous outputs `0..total_active` fit in
-        // `bufs.gate_up`.
-        unsafe {
-            gate_up.grouped_matvec(
+        if use_mma {
+            let need_x_bf16 = n * hidden;
+            if router.dtype() != DType::BF16 {
+                let reuse = bufs.x_bf16.as_ref().is_some_and(|b| b.len() >= need_x_bf16);
+                if !reuse {
+                    bufs.x_bf16 = Some(cuda.alloc_bf16(need_x_bf16)?);
+                }
+                convert_f32_to_bf16_n(
+                    cuda,
+                    bufs.x_bf16.as_mut().expect("x_bf16 allocated"),
+                    x,
+                    need_x_bf16,
+                )?;
+            }
+            bufs.ensure_bf16_act(cuda, slots, width)?;
+            let x_bf16 = bufs.x_bf16.as_ref().expect("x_bf16 populated");
+            let act_bf16 = bufs.act_bf16.as_mut().expect("act_bf16 allocated");
+            // SAFETY: `ptrs` hold `grouped.num_tiles` tiles whose `sorted_tokens`
+            // stay in `0..n` and whose contiguous outputs `0..total_active` fit in
+            // `act_bf16`.
+            unsafe {
+                gate_up.grouped_gate_up_act_mma_bf16(
+                    cuda,
+                    ptrs.tile_expert,
+                    ptrs.tile_offset,
+                    ptrs.tile_len,
+                    grouped.num_tiles,
+                    Some(ptrs.sorted_tokens),
+                    None,
+                    x_bf16,
+                    width,
+                    layout,
+                    activation,
+                    act_bf16,
+                )?;
+            }
+            // SAFETY: `ptrs` hold `grouped.num_tiles` tiles reading contiguous
+            // `0..total_active` rows of `act_bf16` and writing `sorted_slots` in
+            // `0..n * top_k` into `bufs.expert_out`.
+            unsafe {
+                down.grouped_mma_bf16(
+                    cuda,
+                    ptrs.tile_expert,
+                    ptrs.tile_offset,
+                    ptrs.tile_len,
+                    grouped.num_tiles,
+                    None,
+                    Some(ptrs.sorted_slots),
+                    act_bf16,
+                    &mut bufs.expert_out,
+                )?;
+            }
+        } else {
+            bufs.ensure_f32_intermediates(cuda, slots, width)?;
+            let gate_up_buf = bufs.gate_up.as_mut().expect("gate_up allocated");
+            let act_buf = bufs.act.as_mut().expect("act allocated");
+            // SAFETY: `ptrs` hold `grouped.num_tiles` tiles whose `sorted_tokens`
+            // stay in `0..n` and whose contiguous outputs `0..total_active` fit in
+            // `gate_up_buf`.
+            unsafe {
+                gate_up.grouped_matvec(
+                    cuda,
+                    ptrs.tile_expert,
+                    ptrs.tile_offset,
+                    ptrs.tile_len,
+                    grouped.num_tiles,
+                    Some(ptrs.sorted_tokens),
+                    None,
+                    x,
+                    gate_up_buf,
+                )?;
+            }
+            activate(
                 cuda,
-                ptrs.tile_expert,
-                ptrs.tile_offset,
-                ptrs.tile_len,
-                grouped.num_tiles,
-                Some(ptrs.sorted_tokens),
-                None,
-                x,
-                &mut bufs.gate_up,
+                gate_up_buf,
+                act_buf,
+                width,
+                grouped.total_active,
+                layout,
+                activation,
             )?;
-        }
-        activate(
-            cuda,
-            &bufs.gate_up,
-            &mut bufs.act,
-            width,
-            grouped.total_active,
-            layout,
-            activation,
-        )?;
-        // SAFETY: `ptrs` hold `grouped.num_tiles` tiles reading contiguous
-        // `0..total_active` rows of `bufs.act` and writing `sorted_slots` in
-        // `0..n * top_k` into `bufs.expert_out`.
-        unsafe {
-            down.grouped_matvec(
-                cuda,
-                ptrs.tile_expert,
-                ptrs.tile_offset,
-                ptrs.tile_len,
-                grouped.num_tiles,
-                None,
-                Some(ptrs.sorted_slots),
-                &bufs.act,
-                &mut bufs.expert_out,
-            )?;
+            // SAFETY: `ptrs` hold `grouped.num_tiles` tiles reading contiguous
+            // `0..total_active` rows of `act_buf` and writing `sorted_slots` in
+            // `0..n * top_k` into `bufs.expert_out`.
+            unsafe {
+                down.grouped_matvec(
+                    cuda,
+                    ptrs.tile_expert,
+                    ptrs.tile_offset,
+                    ptrs.tile_len,
+                    grouped.num_tiles,
+                    None,
+                    Some(ptrs.sorted_slots),
+                    act_buf,
+                    &mut bufs.expert_out,
+                )?;
+            }
         }
     }
 
@@ -7861,6 +8213,269 @@ mod tests {
                         "{label} small batch n={small_n} tok={tok}: residual {rel:.2e}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn routed_ffn_batch_mma_bf16_matches_single_token() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("skip: no CUDA device");
+            return;
+        };
+        if !native_mma_supported() {
+            eprintln!("skip: GPU < sm_80");
+            return;
+        }
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let blas = Blas::new(&cuda).expect("cublas");
+
+        let experts = 4usize;
+        let top_k = 2usize;
+        let hidden = 128usize;
+        let width = 128usize;
+        let max_n = 72usize;
+
+        let router = synthetic_f32(experts, hidden);
+        let bias = [0.2f32, -0.1, 0.35, -0.25];
+        let xs: Vec<f32> = (0..max_n * hidden)
+            .map(|i| {
+                let tok = i / hidden;
+                let col = i % hidden;
+                (((tok * 5 + col * 7 + 3) % 29) as f32 * 0.08 - 1.1).cos() * 0.7
+            })
+            .collect();
+        let d_router = cuda.alloc_from(&router).expect("router");
+        let d_bias = cuda.alloc_from(&bias).expect("bias");
+        let d_xs = cuda.alloc_from(&xs).expect("xs");
+
+        let nv_gu_codes: Vec<u8> = (0..experts * 2 * width * hidden / 2)
+            .map(|i| {
+                let hi = ((i.wrapping_mul(37) ^ (i >> 3).wrapping_mul(13) ^ 5) & 0x0F) as u8;
+                let lo = ((i.wrapping_mul(29) ^ (i >> 4).wrapping_mul(17) ^ 9) & 0x0F) as u8;
+                (hi << 4) | lo
+            })
+            .collect();
+        let nv_gu_scales: Vec<u8> = (0..experts * 2 * width * hidden / 16)
+            .map(|i| 0x30 + ((i * 7) % 12) as u8)
+            .collect();
+        let nv_gu_factors: Vec<f32> = (0..experts).map(|e| 1.0 - 0.1 * e as f32).collect();
+        let nv_gu = NativeExpertWeights::from_payload(
+            &cuda,
+            ExpertFormat::NvFp4,
+            [experts, 2 * width, hidden],
+            &mcf::encode_native_experts(
+                ExpertFormat::NvFp4,
+                &[experts as u64, (2 * width) as u64, hidden as u64],
+                &nv_gu_codes,
+                &nv_gu_scales,
+                Some(&nv_gu_factors),
+            )
+            .expect("nv gu"),
+        )
+        .expect("d nv gu");
+        let nv_dn_codes: Vec<u8> = (0..experts * hidden * width / 2)
+            .map(|i| {
+                let hi = ((i.wrapping_mul(41) ^ (i >> 3).wrapping_mul(19) ^ 3) & 0x0F) as u8;
+                let lo = ((i.wrapping_mul(31) ^ (i >> 4).wrapping_mul(23) ^ 7) & 0x0F) as u8;
+                (hi << 4) | lo
+            })
+            .collect();
+        let nv_dn_scales: Vec<u8> = (0..experts * hidden * width / 16)
+            .map(|i| 0x2C + ((i * 5) % 12) as u8)
+            .collect();
+        let nv_dn_factors: Vec<f32> = (0..experts).map(|e| 0.75 + 0.05 * e as f32).collect();
+        let nv_dn = NativeExpertWeights::from_payload(
+            &cuda,
+            ExpertFormat::NvFp4,
+            [experts, hidden, width],
+            &mcf::encode_native_experts(
+                ExpertFormat::NvFp4,
+                &[experts as u64, hidden as u64, width as u64],
+                &nv_dn_codes,
+                &nv_dn_scales,
+                Some(&nv_dn_factors),
+            )
+            .expect("nv dn"),
+        )
+        .expect("d nv dn");
+
+        let mx_gu_codes: Vec<u8> = (0..experts * 2 * width * hidden)
+            .map(|i| ((((i * 7) & 1) << 7) as u8) | (((i * 13 + 5) % 0x48) as u8))
+            .collect();
+        let mx_gu_scales: Vec<u8> = (0..experts * 2 * width * hidden / 32)
+            .map(|i| 124 + (i % 5) as u8)
+            .collect();
+        let mx_gu = NativeExpertWeights::from_payload(
+            &cuda,
+            ExpertFormat::MxFp8,
+            [experts, 2 * width, hidden],
+            &mcf::encode_native_experts(
+                ExpertFormat::MxFp8,
+                &[experts as u64, (2 * width) as u64, hidden as u64],
+                &mx_gu_codes,
+                &mx_gu_scales,
+                None,
+            )
+            .expect("mx gu"),
+        )
+        .expect("d mx gu");
+        let mx_dn_codes: Vec<u8> = (0..experts * hidden * width)
+            .map(|i| ((((i * 11) & 1) << 7) as u8) | (((i * 17 + 3) % 0x48) as u8))
+            .collect();
+        let mx_dn_scales: Vec<u8> = (0..experts * hidden * width / 32)
+            .map(|i| 123 + (i % 5) as u8)
+            .collect();
+        let mx_dn = NativeExpertWeights::from_payload(
+            &cuda,
+            ExpertFormat::MxFp8,
+            [experts, hidden, width],
+            &mcf::encode_native_experts(
+                ExpertFormat::MxFp8,
+                &[experts as u64, hidden as u64, width as u64],
+                &mx_dn_codes,
+                &mx_dn_scales,
+                None,
+            )
+            .expect("mx dn"),
+        )
+        .expect("d mx dn");
+
+        let mut single_scratch =
+            RoutedScratch::new(&cuda, experts, top_k, width, hidden).expect("single scratch");
+        let mut batch_scratch = NativeRoutedBatchScratch::default();
+        let bf16_round_f32 = |src: &[f32]| -> Vec<f32> {
+            src.iter()
+                .map(|&v| {
+                    let bits = v.to_bits();
+                    f32::from_bits(bits.wrapping_add(0x7FFF_u32 + ((bits >> 16) & 1)) & 0xFFFF_0000)
+                })
+                .collect()
+        };
+
+        // Compare MMA batch against single-token FP32 fed BF16-rounded `x` so
+        // the residual isolates `act_bf16` rounding from decode/index errors.
+        for (label, gu, dn, gu_layout, act) in [
+            (
+                "nvfp4 interleaved silu",
+                &nv_gu,
+                &nv_dn,
+                TableGateUpLayout::Interleaved,
+                RoutedActivation::Silu,
+            ),
+            (
+                "nvfp4 interleaved softcap",
+                &nv_gu,
+                &nv_dn,
+                TableGateUpLayout::Interleaved,
+                RoutedActivation::SoftcappedSwiglu {
+                    gate_cap: 4.0,
+                    up_cap: 25.0,
+                },
+            ),
+            (
+                "nvfp4 halves softcap",
+                &nv_gu,
+                &nv_dn,
+                TableGateUpLayout::Halves,
+                RoutedActivation::SoftcappedSwiglu {
+                    gate_cap: 4.0,
+                    up_cap: 25.0,
+                },
+            ),
+            (
+                "mxfp8 interleaved silu",
+                &mx_gu,
+                &mx_dn,
+                TableGateUpLayout::Interleaved,
+                RoutedActivation::Silu,
+            ),
+            (
+                "mxfp8 halves softcap",
+                &mx_gu,
+                &mx_dn,
+                TableGateUpLayout::Halves,
+                RoutedActivation::SoftcappedSwiglu {
+                    gate_cap: 4.0,
+                    up_cap: 25.0,
+                },
+            ),
+        ] {
+            let mut want_all = vec![0.0f32; max_n * hidden];
+            for tok in 0..max_n {
+                let x_bf16_f32 = bf16_round_f32(&xs[tok * hidden..(tok + 1) * hidden]);
+                let d_x = cuda.alloc_from(&x_bf16_f32).expect("row x");
+                let mut d_out = cuda.alloc_f32(hidden).expect("row out");
+                routed_ffn(
+                    &cuda,
+                    &blas,
+                    &d_x,
+                    &d_router,
+                    Some(&d_bias),
+                    bias.len(),
+                    gu,
+                    dn,
+                    top_k,
+                    1.0,
+                    1e-6,
+                    RouterScore::ExactSigmoid,
+                    gu_layout,
+                    act,
+                    &mut single_scratch,
+                    &mut d_out,
+                    false,
+                )
+                .expect("single");
+                d_out
+                    .download(&cuda, &mut want_all[tok * hidden..(tok + 1) * hidden])
+                    .expect("dl row");
+            }
+
+            for n in [11usize, 33, 72] {
+                let mut d_batch_out = cuda.alloc_from(&vec![999.0f32; n * hidden]).expect("dirty");
+                routed_ffn_batch(
+                    &cuda,
+                    &blas,
+                    &d_xs,
+                    &d_router,
+                    Some(&d_bias),
+                    bias.len(),
+                    gu,
+                    dn,
+                    top_k,
+                    1.0,
+                    1e-6,
+                    RouterScore::ExactSigmoid,
+                    gu_layout,
+                    act,
+                    &mut batch_scratch,
+                    &mut d_batch_out,
+                    n,
+                    false,
+                )
+                .expect("mma batch");
+                let mut got = vec![0.0f32; n * hidden];
+                d_batch_out.download(&cuda, &mut got).expect("dl");
+                let mut worst = 0.0f32;
+                let mut wrong_row = f32::INFINITY;
+                for tok in 0..n {
+                    let g = &got[tok * hidden..(tok + 1) * hidden];
+                    let w = &want_all[tok * hidden..(tok + 1) * hidden];
+                    let other = &want_all[((tok + 1) % n) * hidden..(((tok + 1) % n) + 1) * hidden];
+                    worst = worst.max(relative(g, w));
+                    wrong_row = wrong_row.min(relative(g, other));
+                }
+                println!(
+                    "native mma [{label}] n={n}: residual {worst:.2e}, wrong row {wrong_row:.2e}"
+                );
+                assert!(
+                    worst < 1.5e-2,
+                    "{label} n={n}: mma bf16 vs fp32 residual {worst:.2e}"
+                );
+                assert!(
+                    wrong_row > 4.0 * worst.max(1e-3),
+                    "{label} n={n}: insufficient discrimination ({worst:.2e} vs {wrong_row:.2e})"
+                );
             }
         }
     }

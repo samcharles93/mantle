@@ -58,6 +58,18 @@ pub struct CompareArgs {
     #[arg(long = "backend", default_value = "cpu", value_parser = ["cpu", "cuda"])]
     pub backend: String,
 
+    /// Adaptive per-token loop early-exit rule applied to candidate model(s), e.g. `msg-gate:0.15,0.15`
+    #[arg(long = "loop-exit", value_name = "RULE")]
+    pub loop_exit: Option<String>,
+
+    /// KV handling policy for skipped loop visits: `masked` or `unmasked`
+    #[arg(
+        long = "loop-kv-policy",
+        value_name = "POLICY",
+        default_value = "masked"
+    )]
+    pub loop_kv_policy: String,
+
     /// Cache the reference results in this directory
     #[arg(long = "ref-cache")]
     pub ref_cache: Option<PathBuf>,
@@ -189,13 +201,19 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
 
+    let loop_exit = crate::parse_loop_exit_args(args.loop_exit.as_deref(), &args.loop_kv_policy)?;
     let (tokens, reference) = if let Some(path) = cache_path.as_ref().filter(|p| p.exists()) {
         eprintln!("compare: loading cached reference {}", path.display());
         read_ref_cache(path, max_tokens)?
     } else {
         eprintln!("compare: loading reference {}", reference.display());
-        let (mut reference_model, reference_tokenizer) =
-            load(&reference, &args.backend, max_tokens + 1, &tokenizer_paths)?;
+        let (mut reference_model, reference_tokenizer) = load(
+            &reference,
+            &args.backend,
+            max_tokens + 1,
+            &tokenizer_paths,
+            None,
+        )?;
         let mut tokens = encode(&reference_tokenizer, &text)?;
         if tokens.len() > max_tokens {
             tokens.truncate(max_tokens);
@@ -228,6 +246,7 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
             &args.backend,
             tokens.len() + 1,
             &tokenizer_paths,
+            loop_exit,
         )?;
         let own = encode(&tokenizer, &text)?;
         if own.len() < tokens.len() || own[..tokens.len()] != tokens[..] {
@@ -242,6 +261,7 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
         } else {
             score_candidate_windows(model.as_mut(), std::slice::from_ref(&tokens), &reference)?
         };
+        let adaptive_summary = model.adaptive_loop_summary();
         drop(model);
         drop(tokenizer);
         eprintln!(
@@ -249,6 +269,9 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
             stats.positions,
             model_started.elapsed().as_secs_f64()
         );
+        if let Some(summary) = adaptive_summary {
+            eprintln!("compare: adaptive loop {summary}");
+        }
 
         if batch_mode {
             let (bytes, bpw) = container_size_and_bpw(model_path)?;
@@ -326,6 +349,7 @@ pub(crate) fn load_runner(
             backend: "cpu",
             max_context: Some(max_context),
             loops: None,
+            loop_exit: None,
             cpu_only: None,
             profile: false,
             mtp: false,
@@ -347,6 +371,10 @@ fn load(
     backend: &str,
     max_context: usize,
     paths: &TokenizerPaths,
+    loop_exit: Option<(
+        mantle_engine::inkling::AdaptiveExitRule,
+        mantle_engine::inkling::KvSkipPolicy,
+    )>,
 ) -> Result<(Box<dyn GenModel>, Tokenizer), Box<dyn std::error::Error>> {
     let load_opts = load_options();
     let prepared = prepare_model(
@@ -356,6 +384,7 @@ fn load(
             backend,
             max_context: Some(max_context),
             loops: None,
+            loop_exit,
             cpu_only: None,
             profile: false,
             mtp: false,

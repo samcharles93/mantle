@@ -2238,6 +2238,7 @@ fn attention_decode_mixed_biased_impl(
     extras: AttentionBiasInputs<'_>,
     epilogue: Option<AttentionOutEpilogue<'_>>,
     selected_pos: Option<&DeviceBuffer>,
+    key_valid: Option<&DeviceBuffer>,
     q_offset: usize,
     out_offset: usize,
 ) -> Result<(), CudaError> {
@@ -2360,6 +2361,18 @@ fn attention_decode_mixed_biased_impl(
     let kv_heads_cuda = dim(OP, "kv_heads", kv_heads)?;
     let cache_len_cuda = dim(OP, "cache_len", cache_len)?;
     let n_chunks_cuda = dim(OP, "n_chunks", n_chunks)?;
+    let key_valid_ptr = match key_valid {
+        Some(buf) => {
+            if buf.dtype() != DType::U8 || buf.len() < cache_len {
+                return Err(CudaError::invalid(
+                    OP,
+                    format!("key_valid must hold {cache_len} u8 values"),
+                ));
+            }
+            buf.u8_const(OP)?
+        }
+        None => std::ptr::null(),
+    };
     if use_args_struct {
         let (pos_ptr, pos_cuda, start_cuda, window_cuda) = match (pos_start, dev_meta) {
             (None, Some((step_meta, window, _))) => (
@@ -2414,6 +2427,7 @@ fn attention_decode_mixed_biased_impl(
             out_xs: out_xs_ptr,
             gate_per_head,
             selected_pos: selected_pos_ptr,
+            key_valid: key_valid_ptr,
         };
         // SAFETY: all pointers inside `args` cover their validated shapes and the stream is live.
         let status =
@@ -2446,6 +2460,47 @@ fn attention_decode_mixed_biased_impl(
                     part_l,
                     pos_ptr,
                     window_cuda,
+                    kv_stride_cuda,
+                    head_dim_cuda,
+                    n_head_cuda,
+                    kv_heads_cuda,
+                    cache_len_cuda,
+                    n_chunks_cuda,
+                    scale,
+                    softcap,
+                    i32::from(ring),
+                    d_rel_c,
+                    extent_c,
+                    cuda.stream,
+                )
+            }
+        }
+        (Some((pos, start)), None) if key_valid.is_some() => {
+            let pos_cuda = crate::count(OP, "pos", pos)?;
+            let start_cuda = crate::count(OP, "start", start)?;
+            // SAFETY: all pointers cover their validated shapes, key_valid has
+            // at least `cache_len` bytes, and the stream is live.
+            unsafe {
+                ffi::mantleCudaAttentionDecodeMixedBiasedMaskedF32(
+                    q_ptr,
+                    kf16,
+                    vf16,
+                    kq8,
+                    vq8,
+                    ksc,
+                    vsc,
+                    sinks_ptr,
+                    rel_states_ptr,
+                    rel_proj_ptr,
+                    key_valid_ptr,
+                    out_ptr,
+                    i32::from(use_q8_k),
+                    i32::from(use_q8_v),
+                    part_acc,
+                    part_m,
+                    part_l,
+                    pos_cuda,
+                    start_cuda,
                     kv_stride_cuda,
                     head_dim_cuda,
                     n_head_cuda,
@@ -2563,9 +2618,94 @@ pub fn attention_decode_mixed_biased(
         extras,
         None,
         None,
+        None,
         0,
         0,
     )
+}
+
+/// Decode attention for one query row over mixed f16/Q8 caches with optional
+/// sinks, relative-position bias, and per-slot `key_valid` mask (`0` = skip).
+#[allow(clippy::too_many_arguments)]
+pub fn attention_decode_mixed_biased_masked(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    splits: &mut AttentionSplits,
+    cache_k_f16: Option<&DeviceBuffer>,
+    cache_v_f16: Option<&DeviceBuffer>,
+    cache_k_q8: Option<&DeviceBuffer>,
+    cache_v_q8: Option<&DeviceBuffer>,
+    cache_k_scales: Option<&DeviceBuffer>,
+    cache_v_scales: Option<&DeviceBuffer>,
+    use_q8_k: bool,
+    use_q8_v: bool,
+    pos: usize,
+    start: usize,
+    kv_stride: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    cache_len: usize,
+    blocks_per_row: usize,
+    ring: bool,
+    scale: f32,
+    softcap: f32,
+    extras: AttentionBiasInputs<'_>,
+    key_valid: Option<&DeviceBuffer>,
+) -> Result<(), CudaError> {
+    attention_decode_mixed_biased_impl(
+        cuda,
+        q,
+        out,
+        splits,
+        cache_k_f16,
+        cache_v_f16,
+        cache_k_q8,
+        cache_v_q8,
+        cache_k_scales,
+        cache_v_scales,
+        use_q8_k,
+        use_q8_v,
+        Some((pos, start)),
+        None,
+        kv_stride,
+        head_dim,
+        n_head,
+        kv_heads,
+        cache_len,
+        blocks_per_row,
+        ring,
+        scale,
+        softcap,
+        extras,
+        None,
+        None,
+        key_valid,
+        0,
+        0,
+    )
+}
+
+/// Sets `buf[idx] = val` asynchronously on the stream (for KV valid-slot masks).
+pub fn set_u8_at(
+    cuda: &Cuda,
+    buf: &mut DeviceBuffer,
+    idx: usize,
+    val: u8,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaSetU8At";
+    if buf.dtype() != DType::U8 || idx >= buf.len() {
+        return Err(CudaError::invalid(
+            OP,
+            format!("idx {idx} out of bounds for u8 buffer len {}", buf.len()),
+        ));
+    }
+    let idx_c = crate::count(OP, "idx", idx)?;
+    let ptr = buf.u8_ptr(OP)?;
+    // SAFETY: `idx` was checked against `buf.len()` and the stream is live.
+    let status = unsafe { ffi::mantleCudaSetU8At(ptr, idx_c, val, cuda.stream) };
+    check(status, OP)
 }
 
 /// Decode attention over sparse `selected_pos[0..selected_len]` cache rows,
@@ -2631,6 +2771,7 @@ pub fn attention_decode_mixed_selected(
         AttentionBiasInputs::default(),
         epilogue,
         Some(selected_pos),
+        None,
         q_offset,
         out_offset,
     )
@@ -2692,6 +2833,7 @@ pub fn attention_decode_mixed_biased_epilogue(
         extras,
         Some(epilogue),
         None,
+        None,
         0,
         0,
     )
@@ -2752,6 +2894,7 @@ pub fn attention_decode_mixed_biased_dev(
         scale,
         softcap,
         extras,
+        None,
         None,
         None,
         0,

@@ -212,6 +212,7 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
             backend: &backend,
             max_context: Some(args.max_context),
             loops: None,
+            loop_exit: None,
             cpu_only: None,
             profile: false,
             mtp: false,

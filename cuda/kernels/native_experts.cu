@@ -1,6 +1,8 @@
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include "mma_utils.h"
 #include "pdl.h"
 
 // Native NVFP4 and MXFP8 matvec kernels: y[row] = dot(W[row, ..], x[..])
@@ -1244,6 +1246,897 @@ extern "C" int mantleCudaMxfp8GroupedMatVecF32(
   return launch_native_grouped_matvec<Mxfp8Format>(
       codes, scales, nullptr, tile_expert, tile_offset, tile_len, in_indices, out_indices, x, y,
       num_experts, num_tiles, rows, cols, stream);
+}
+
+// ---------------------------------------------------------------------------
+// Tensor Core BF16 MMA grouped MoE kernels (sm_80+).
+//
+// Uses `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` so:
+//   - E2M1 (NVFP4) and E4M3 (MXFP8) weights decode into BF16 with zero loss.
+//   - Activations stay in full FP32 exponent range (no FP16 overflow).
+//   - K = 16 matches NVFP4's block size exactly (1 E4M3 scale per MMA), and
+//     2 consecutive K = 16 steps share MXFP8's E8M0 scale (block size 32).
+//   - Per-expert NVFP4 `factor` is applied once in the epilogue.
+//
+// Tile geometry: BM = 64 output rows (4 warps x 16), BN = 32 tokens (4 x 8),
+// BK = 64 elements per double-buffered cp.async stage.
+// ---------------------------------------------------------------------------
+
+#define NE_MMA_BM 64
+#define NE_MMA_BN 32
+#define NE_MMA_BK 64
+#define NE_MMA_WARPS 4
+#define NE_MMA_THREADS (NE_MMA_WARPS * NE_WARP)
+#define NE_MMA_STAGES 2
+#define NE_MMA_N_SUB (NE_MMA_BN / 8)
+#define NE_MMA_K_STEPS (NE_MMA_BK / 16)
+
+// BF16 encodings for E2M1 magnitudes {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}:
+//   0x0000, 0x3F00, 0x3F80, 0x3FC0, 0x4000, 0x4040, 0x4080, 0x40C0.
+static constexpr uint32_t NE_E2M1_BF16_HI_LO = 0x3F3F3F00u;
+static constexpr uint32_t NE_E2M1_BF16_HI_HI = 0x40404040u;
+static constexpr uint32_t NE_E2M1_BF16_LO_LO = 0xC0800000u;
+static constexpr uint32_t NE_E2M1_BF16_LO_HI = 0xC0804000u;
+
+__device__ __forceinline__ uint32_t ne_decode_e2m1_pair_bf16(uint32_t byte) {
+  uint32_t sel = byte & 0x77u;
+  uint32_t hi2 = __byte_perm(NE_E2M1_BF16_HI_LO, NE_E2M1_BF16_HI_HI, sel);
+  uint32_t lo2 = __byte_perm(NE_E2M1_BF16_LO_LO, NE_E2M1_BF16_LO_HI, sel);
+  return __byte_perm(lo2, hi2, 0x5140u) | ((byte & 0x08u) << 12) | ((byte & 0x80u) << 24);
+}
+
+__device__ __forceinline__ uint16_t ne_decode_e4m3_bf16(uint8_t bits) {
+  uint32_t sign = static_cast<uint32_t>(bits & 0x80u) << 8;
+  uint32_t abs = bits & 0x7Fu;
+  if (abs == 0x7Fu) {
+    return static_cast<uint16_t>(0x7FC0u | sign);
+  }
+  if (abs < 8u) {
+    return static_cast<uint16_t>(
+        (__float_as_uint(static_cast<float>(abs) * (1.0f / 512.0f)) >> 16) | sign);
+  }
+  return static_cast<uint16_t>(sign | ((abs << 4) + (120u << 7)));
+}
+
+__device__ __forceinline__ uint32_t ne_decode_e4m3_pair_bf16(uint8_t b0, uint8_t b1) {
+  return static_cast<uint32_t>(ne_decode_e4m3_bf16(b0)) |
+      (static_cast<uint32_t>(ne_decode_e4m3_bf16(b1)) << 16);
+}
+
+__device__ __forceinline__ int ne_x_swizzle_chunk(int row, int chunk) {
+  return chunk ^ (row & 7);
+}
+
+__device__ __forceinline__ uint16_t ne_f32_to_bf16_bits(float v) {
+  __nv_bfloat16 b = __float2bfloat16_rn(v);
+  return *reinterpret_cast<const uint16_t *>(&b);
+}
+
+__device__ __forceinline__ void ne_mma_bf16_zero(
+    float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(0.0f), "f"(0.0f),
+        "f"(0.0f), "f"(0.0f));
+#else
+  (void)a;
+  (void)b0;
+  (void)b1;
+  d[0] = d[1] = d[2] = d[3] = 0.0f;
+#endif
+}
+
+__device__ __forceinline__ void ne_mma_bf16_accum(
+    float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+  (void)d;
+  (void)a;
+  (void)b0;
+  (void)b1;
+#endif
+}
+
+__device__ __forceinline__ void ne_cp_async16(void *smem, const void *gmem, bool valid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  mma_cp_async16(smem, gmem, valid);
+#else
+  (void)smem;
+  (void)gmem;
+  (void)valid;
+#endif
+}
+
+__device__ __forceinline__ void ne_cp_async4(void *smem, const void *gmem, bool valid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  mma_cp_async4(smem, gmem, valid);
+#else
+  (void)smem;
+  (void)gmem;
+  (void)valid;
+#endif
+}
+
+__device__ __forceinline__ void ne_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+
+__device__ __forceinline__ void ne_cp_async_wait1() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.wait_group 1;\n" ::);
+#endif
+}
+
+__device__ __forceinline__ void ne_cp_async_wait0() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.wait_group 0;\n" ::);
+#endif
+}
+
+template <typename Fmt>
+struct NeMmaTraits;
+
+template <>
+struct NeMmaTraits<Nvfp4Format> {
+  static constexpr int kWRowBytes = NE_MMA_BK / 2;   // 32 B
+  static constexpr int kSRowBytes = NE_MMA_BK / 16;  // 4 B
+  static constexpr int kWChunks = kWRowBytes / 16;   // 2 x 16B per row
+  static constexpr bool kScaleEveryStep = true;
+
+  static __device__ __forceinline__ void load_w_stage(
+      uint8_t *sW,
+      uint8_t *sS,
+      const uint8_t *ecodes,
+      const uint8_t *escales,
+      int row_base,
+      int rows,
+      int k0,
+      int cols,
+      int tid) {
+    int packed_cols = cols / 2;
+    int scale_bpr = cols / 16;
+    int k_byte = k0 / 2;
+    int kb0 = k0 / 16;
+    // 64 rows * 2 chunks = 128 chunks -> 1 cp.async16 per thread.
+    int r = tid / kWChunks;
+    int c = tid % kWChunks;
+    int gr = row_base + r;
+    bool valid = gr < rows;
+    const uint8_t *src =
+        valid ? (ecodes + static_cast<size_t>(gr) * packed_cols + k_byte + c * 16) : ecodes;
+    ne_cp_async16(sW + r * kWRowBytes + c * 16, src, valid);
+    if (tid < NE_MMA_BM) {
+      int gs = row_base + tid;
+      bool sv = gs < rows;
+      const uint8_t *ssrc =
+          sv ? (escales + static_cast<size_t>(gs) * scale_bpr + kb0) : escales;
+      ne_cp_async4(sS + tid * kSRowBytes, ssrc, sv);
+    }
+  }
+
+  static __device__ __forceinline__ void load_a_frag(
+      uint32_t (&a)[4],
+      const uint8_t *sW,
+      int r0,
+      int r1,
+      int k_step,
+      int tid4) {
+    int off = k_step * 8 + tid4;
+    a[0] = ne_decode_e2m1_pair_bf16(sW[r0 * kWRowBytes + off]);
+    a[1] = ne_decode_e2m1_pair_bf16(sW[r1 * kWRowBytes + off]);
+    a[2] = ne_decode_e2m1_pair_bf16(sW[r0 * kWRowBytes + off + 4]);
+    a[3] = ne_decode_e2m1_pair_bf16(sW[r1 * kWRowBytes + off + 4]);
+  }
+
+  static __device__ __forceinline__ void load_scales(
+      const uint8_t *sS, int r0, int r1, int k_step, float &s0, float &s1) {
+    s0 = ne_decode_e4m3(sS[r0 * kSRowBytes + k_step]);
+    s1 = ne_decode_e4m3(sS[r1 * kSRowBytes + k_step]);
+  }
+};
+
+template <>
+struct NeMmaTraits<Mxfp8Format> {
+  static constexpr int kWRowBytes = NE_MMA_BK;       // 64 B
+  static constexpr int kSRowBytes = NE_MMA_BK / 32;  // 2 B
+  static constexpr int kWChunks = kWRowBytes / 16;   // 4 x 16B per row
+  static constexpr bool kScaleEveryStep = false;
+
+  static __device__ __forceinline__ void load_w_stage(
+      uint8_t *sW,
+      uint8_t *sS,
+      const uint8_t *ecodes,
+      const uint8_t *escales,
+      int row_base,
+      int rows,
+      int k0,
+      int cols,
+      int tid) {
+    int scale_bpr = cols / 32;
+    int kb0 = k0 / 32;
+    // 64 rows * 4 chunks = 256 chunks -> 2 cp.async16 per thread.
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      int idx = tid + i * NE_MMA_THREADS;
+      int r = idx / kWChunks;
+      int c = idx % kWChunks;
+      int gr = row_base + r;
+      bool valid = gr < rows;
+      const uint8_t *src = valid ? (ecodes + static_cast<size_t>(gr) * cols + k0 + c * 16) : ecodes;
+      ne_cp_async16(sW + r * kWRowBytes + c * 16, src, valid);
+    }
+    if (tid < NE_MMA_BM) {
+      int gs = row_base + tid;
+      if (gs < rows) {
+        const uint8_t *ssrc = escales + static_cast<size_t>(gs) * scale_bpr + kb0;
+        *reinterpret_cast<uint16_t *>(sS + tid * kSRowBytes) =
+            *reinterpret_cast<const uint16_t *>(ssrc);
+      } else {
+        *reinterpret_cast<uint16_t *>(sS + tid * kSRowBytes) = 0;
+      }
+    }
+  }
+
+  static __device__ __forceinline__ void load_a_frag(
+      uint32_t (&a)[4],
+      const uint8_t *sW,
+      int r0,
+      int r1,
+      int k_step,
+      int tid4) {
+    int off = k_step * 16 + tid4 * 2;
+    const uint8_t *p0 = sW + r0 * kWRowBytes + off;
+    const uint8_t *p1 = sW + r1 * kWRowBytes + off;
+    a[0] = ne_decode_e4m3_pair_bf16(p0[0], p0[1]);
+    a[1] = ne_decode_e4m3_pair_bf16(p1[0], p1[1]);
+    a[2] = ne_decode_e4m3_pair_bf16(p0[8], p0[9]);
+    a[3] = ne_decode_e4m3_pair_bf16(p1[8], p1[9]);
+  }
+
+  static __device__ __forceinline__ void load_scales(
+      const uint8_t *sS, int r0, int r1, int k_step, float &s0, float &s1) {
+    int sb = k_step >> 1;
+    s0 = ne_decode_e8m0(sS[r0 * kSRowBytes + sb]);
+    s1 = ne_decode_e8m0(sS[r1 * kSRowBytes + sb]);
+  }
+};
+
+__device__ __forceinline__ void ne_load_x_stage(
+    uint16_t *sX,
+    const uint16_t *x,
+    const size_t *sXOff,
+    int m,
+    int k0,
+    int tid) {
+  // 32 tokens * 8 chunks (8 bf16 = 16 B) = 256 chunks -> 2 cp.async16 per thread.
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    int idx = tid + i * NE_MMA_THREADS;
+    int r = idx >> 3;
+    int c = idx & 7;
+    int sc = ne_x_swizzle_chunk(r, c);
+    bool valid = r < m;
+    const uint16_t *src = valid ? (x + sXOff[r] + k0 + c * 8) : x;
+    ne_cp_async16(sX + r * NE_MMA_BK + sc * 8, src, valid);
+  }
+}
+
+__device__ __forceinline__ void ne_load_b_frag(
+    const uint16_t *sX, int n_sub, int k_step, int group_id, int tid4, uint32_t &b0, uint32_t &b1) {
+  int nr = n_sub * 8 + group_id;
+  const uint16_t *row_ptr = sX + nr * NE_MMA_BK;
+  int c0 = ne_x_swizzle_chunk(nr, k_step * 2);
+  int c1 = ne_x_swizzle_chunk(nr, k_step * 2 + 1);
+  b0 = *reinterpret_cast<const uint32_t *>(row_ptr + c0 * 8 + tid4 * 2);
+  b1 = *reinterpret_cast<const uint32_t *>(row_ptr + c1 * 8 + tid4 * 2);
+}
+
+template <typename Fmt>
+__device__ __forceinline__ void ne_mma_k_block(
+    const uint8_t *sW,
+    const uint8_t *sS,
+    const uint16_t *sX,
+    int r0,
+    int r1,
+    int group_id,
+    int tid4,
+    int n_subs,
+    float acc[NE_MMA_N_SUB][4]) {
+  using Traits = NeMmaTraits<Fmt>;
+  if constexpr (Traits::kScaleEveryStep) {
+#pragma unroll
+    for (int k_step = 0; k_step < NE_MMA_K_STEPS; ++k_step) {
+      uint32_t a[4];
+      Traits::load_a_frag(a, sW, r0, r1, k_step, tid4);
+      float s0, s1;
+      Traits::load_scales(sS, r0, r1, k_step, s0, s1);
+#pragma unroll
+      for (int ns = 0; ns < NE_MMA_N_SUB; ++ns) {
+        if (ns >= n_subs) {
+          break;
+        }
+        uint32_t b0, b1;
+        ne_load_b_frag(sX, ns, k_step, group_id, tid4, b0, b1);
+        float t[4];
+        ne_mma_bf16_zero(t, a, b0, b1);
+        acc[ns][0] = fmaf(s0, t[0], acc[ns][0]);
+        acc[ns][1] = fmaf(s0, t[1], acc[ns][1]);
+        acc[ns][2] = fmaf(s1, t[2], acc[ns][2]);
+        acc[ns][3] = fmaf(s1, t[3], acc[ns][3]);
+      }
+    }
+  } else {
+    // MXFP8: two consecutive k=16 steps share one E8M0 scale.
+#pragma unroll
+    for (int half = 0; half < NE_MMA_K_STEPS / 2; ++half) {
+      int k0 = half * 2;
+      uint32_t a0[4], a1[4];
+      Traits::load_a_frag(a0, sW, r0, r1, k0, tid4);
+      Traits::load_a_frag(a1, sW, r0, r1, k0 + 1, tid4);
+      float s0, s1;
+      Traits::load_scales(sS, r0, r1, k0, s0, s1);
+#pragma unroll
+      for (int ns = 0; ns < NE_MMA_N_SUB; ++ns) {
+        if (ns >= n_subs) {
+          break;
+        }
+        uint32_t b0, b1;
+        float t[4];
+        ne_load_b_frag(sX, ns, k0, group_id, tid4, b0, b1);
+        ne_mma_bf16_zero(t, a0, b0, b1);
+        ne_load_b_frag(sX, ns, k0 + 1, group_id, tid4, b0, b1);
+        ne_mma_bf16_accum(t, a1, b0, b1);
+        acc[ns][0] = fmaf(s0, t[0], acc[ns][0]);
+        acc[ns][1] = fmaf(s0, t[1], acc[ns][1]);
+        acc[ns][2] = fmaf(s1, t[2], acc[ns][2]);
+        acc[ns][3] = fmaf(s1, t[3], acc[ns][3]);
+      }
+    }
+  }
+}
+
+template <typename Fmt>
+__global__ void __launch_bounds__(NE_MMA_THREADS) native_grouped_mma_bf16_f32_kernel(
+    const uint8_t *__restrict__ codes,
+    const uint8_t *__restrict__ scales,
+    const float *__restrict__ factors,
+    const int *__restrict__ tile_expert,
+    const int *__restrict__ tile_offset,
+    const int *__restrict__ tile_len,
+    const int *__restrict__ in_indices,
+    const int *__restrict__ out_indices,
+    const uint16_t *__restrict__ x,
+    float *__restrict__ y,
+    int num_experts,
+    int num_tiles,
+    int rows,
+    int cols) {
+  using Traits = NeMmaTraits<Fmt>;
+  __shared__ size_t sXOff[NE_MMA_BN];
+  __shared__ int sOutRow[NE_MMA_BN];
+  __shared__ __align__(16) uint16_t sX[NE_MMA_STAGES][NE_MMA_BN * NE_MMA_BK];
+  __shared__ __align__(16) uint8_t sW[NE_MMA_STAGES][NE_MMA_BM * Traits::kWRowBytes];
+  __shared__ __align__(4) uint8_t sS[NE_MMA_STAGES][NE_MMA_BM * Traits::kSRowBytes];
+
+  int tile = static_cast<int>(blockIdx.y);
+  if (tile >= num_tiles) {
+    return;
+  }
+  int expert = __ldg(tile_expert + tile);
+  int p0 = __ldg(tile_offset + tile);
+  int m = __ldg(tile_len + tile);
+  if (expert < 0 || expert >= num_experts || m <= 0 || m > NE_MMA_BN) {
+    return;
+  }
+  int tid = static_cast<int>(threadIdx.x);
+  if (tid < NE_MMA_BN) {
+    if (tid < m) {
+      int p = p0 + tid;
+      size_t ir = static_cast<size_t>(in_indices != nullptr ? __ldg(in_indices + p) : p);
+      sXOff[tid] = ir * static_cast<size_t>(cols);
+      sOutRow[tid] = out_indices != nullptr ? __ldg(out_indices + p) : p;
+    } else {
+      sXOff[tid] = 0;
+      sOutRow[tid] = 0;
+    }
+  }
+  __syncthreads();
+
+  int row_base = static_cast<int>(blockIdx.x) * NE_MMA_BM;
+  size_t codes_per_expert = static_cast<size_t>(rows) * Fmt::packed_cols(cols);
+  size_t scales_per_expert =
+      static_cast<size_t>(rows) * static_cast<size_t>(cols / Fmt::kBlockCols);
+  const uint8_t *ecodes = codes + static_cast<size_t>(expert) * codes_per_expert;
+  const uint8_t *escales = scales + static_cast<size_t>(expert) * scales_per_expert;
+  float factor = (Fmt::kHasFactors && factors != nullptr) ? __ldg(factors + expert) : 1.0f;
+
+  int warp_id = tid / NE_WARP;
+  int lane = tid & (NE_WARP - 1);
+  int group_id = lane >> 2;
+  int tid4 = lane & 3;
+  int r0 = warp_id * 16 + group_id;
+  int r1 = r0 + 8;
+  int n_subs = (m + 7) >> 3;
+
+  float acc[NE_MMA_N_SUB][4];
+#pragma unroll
+  for (int ns = 0; ns < NE_MMA_N_SUB; ++ns) {
+    acc[ns][0] = 0.0f;
+    acc[ns][1] = 0.0f;
+    acc[ns][2] = 0.0f;
+    acc[ns][3] = 0.0f;
+  }
+
+  int num_stages = cols / NE_MMA_BK;
+  ne_load_x_stage(sX[0], x, sXOff, m, 0, tid);
+  Traits::load_w_stage(sW[0], sS[0], ecodes, escales, row_base, rows, 0, cols, tid);
+  ne_cp_async_commit();
+
+  for (int st = 0; st < num_stages; ++st) {
+    int cur = st & 1;
+    int next = cur ^ 1;
+    if (st + 1 < num_stages) {
+      int k_next = (st + 1) * NE_MMA_BK;
+      ne_load_x_stage(sX[next], x, sXOff, m, k_next, tid);
+      Traits::load_w_stage(sW[next], sS[next], ecodes, escales, row_base, rows, k_next, cols, tid);
+      ne_cp_async_commit();
+      ne_cp_async_wait1();
+    } else {
+      ne_cp_async_wait0();
+    }
+    __syncthreads();
+    ne_mma_k_block<Fmt>(sW[cur], sS[cur], sX[cur], r0, r1, group_id, tid4, n_subs, acc);
+    __syncthreads();
+  }
+
+  int gr0 = row_base + r0;
+  int gr1 = row_base + r1;
+#pragma unroll
+  for (int ns = 0; ns < NE_MMA_N_SUB; ++ns) {
+    if (ns >= n_subs) {
+      break;
+    }
+    int c0 = ns * 8 + tid4 * 2;
+    int c1 = c0 + 1;
+    if (c0 < m) {
+      size_t base = static_cast<size_t>(sOutRow[c0]) * static_cast<size_t>(rows);
+      if (gr0 < rows) y[base + static_cast<size_t>(gr0)] = acc[ns][0] * factor;
+      if (gr1 < rows) y[base + static_cast<size_t>(gr1)] = acc[ns][2] * factor;
+    }
+    if (c1 < m) {
+      size_t base = static_cast<size_t>(sOutRow[c1]) * static_cast<size_t>(rows);
+      if (gr0 < rows) y[base + static_cast<size_t>(gr0)] = acc[ns][1] * factor;
+      if (gr1 < rows) y[base + static_cast<size_t>(gr1)] = acc[ns][3] * factor;
+    }
+  }
+}
+
+// Fused gate_up + SwiGLU activation directly into BF16 `act_out`
+// (`layout == 0`: halves `[gate, up]`, `layout == 1`: interleaved `(g, u)` pairs).
+template <typename Fmt, int LAYOUT>
+__global__ void __launch_bounds__(NE_MMA_THREADS) native_grouped_gate_up_act_mma_bf16_kernel(
+    const uint8_t *__restrict__ codes,
+    const uint8_t *__restrict__ scales,
+    const float *__restrict__ factors,
+    const int *__restrict__ tile_expert,
+    const int *__restrict__ tile_offset,
+    const int *__restrict__ tile_len,
+    const int *__restrict__ in_indices,
+    const int *__restrict__ out_indices,
+    const uint16_t *__restrict__ x,
+    uint16_t *__restrict__ act_out,
+    int num_experts,
+    int num_tiles,
+    int width,
+    int cols,
+    int mode,
+    float gate_cap,
+    float up_cap) {
+  using Traits = NeMmaTraits<Fmt>;
+  __shared__ size_t sXOff[NE_MMA_BN];
+  __shared__ int sOutRow[NE_MMA_BN];
+  __shared__ __align__(16) uint16_t sX[NE_MMA_STAGES][NE_MMA_BN * NE_MMA_BK];
+  __shared__ __align__(16) uint8_t sW[NE_MMA_STAGES][NE_MMA_BM * Traits::kWRowBytes];
+  __shared__ __align__(4) uint8_t sS[NE_MMA_STAGES][NE_MMA_BM * Traits::kSRowBytes];
+
+  int tile = static_cast<int>(blockIdx.y);
+  if (tile >= num_tiles) {
+    return;
+  }
+  int expert = __ldg(tile_expert + tile);
+  int p0 = __ldg(tile_offset + tile);
+  int m = __ldg(tile_len + tile);
+  if (expert < 0 || expert >= num_experts || m <= 0 || m > NE_MMA_BN) {
+    return;
+  }
+  int tid = static_cast<int>(threadIdx.x);
+  if (tid < NE_MMA_BN) {
+    if (tid < m) {
+      int p = p0 + tid;
+      size_t ir = static_cast<size_t>(in_indices != nullptr ? __ldg(in_indices + p) : p);
+      sXOff[tid] = ir * static_cast<size_t>(cols);
+      sOutRow[tid] = out_indices != nullptr ? __ldg(out_indices + p) : p;
+    } else {
+      sXOff[tid] = 0;
+      sOutRow[tid] = 0;
+    }
+  }
+  __syncthreads();
+
+  int rows = 2 * width;
+  size_t codes_per_expert = static_cast<size_t>(rows) * Fmt::packed_cols(cols);
+  size_t scales_per_expert =
+      static_cast<size_t>(rows) * static_cast<size_t>(cols / Fmt::kBlockCols);
+  const uint8_t *ecodes = codes + static_cast<size_t>(expert) * codes_per_expert;
+  const uint8_t *escales = scales + static_cast<size_t>(expert) * scales_per_expert;
+  float factor = (Fmt::kHasFactors && factors != nullptr) ? __ldg(factors + expert) : 1.0f;
+
+  int warp_id = tid / NE_WARP;
+  int lane = tid & (NE_WARP - 1);
+  int group_id = lane >> 2;
+  int tid4 = lane & 3;
+  int r0 = warp_id * 16 + group_id;
+  int r1 = r0 + 8;
+  int n_subs = (m + 7) >> 3;
+  int num_stages = cols / NE_MMA_BK;
+
+  if constexpr (LAYOUT == 1) {
+    // Interleaved `(g, u)` pairs: 64 rows/CTA = 32 pairs/CTA.
+    int row_base = static_cast<int>(blockIdx.x) * NE_MMA_BM;
+    float acc[NE_MMA_N_SUB][4];
+#pragma unroll
+    for (int ns = 0; ns < NE_MMA_N_SUB; ++ns) {
+      acc[ns][0] = 0.0f;
+      acc[ns][1] = 0.0f;
+      acc[ns][2] = 0.0f;
+      acc[ns][3] = 0.0f;
+    }
+
+    ne_load_x_stage(sX[0], x, sXOff, m, 0, tid);
+    Traits::load_w_stage(sW[0], sS[0], ecodes, escales, row_base, rows, 0, cols, tid);
+    ne_cp_async_commit();
+
+    for (int st = 0; st < num_stages; ++st) {
+      int cur = st & 1;
+      int next = cur ^ 1;
+      if (st + 1 < num_stages) {
+        int k_next = (st + 1) * NE_MMA_BK;
+        ne_load_x_stage(sX[next], x, sXOff, m, k_next, tid);
+        Traits::load_w_stage(
+            sW[next], sS[next], ecodes, escales, row_base, rows, k_next, cols, tid);
+        ne_cp_async_commit();
+        ne_cp_async_wait1();
+      } else {
+        ne_cp_async_wait0();
+      }
+      __syncthreads();
+      ne_mma_k_block<Fmt>(sW[cur], sS[cur], sX[cur], r0, r1, group_id, tid4, n_subs, acc);
+      __syncthreads();
+    }
+
+    // Even group_id holds gate; group_id + 1 (lane ^ 4) holds matching up.
+    int pair0 = (row_base + r0) >> 1;
+    int pair1 = (row_base + r1) >> 1;
+    bool is_gate = (group_id & 1) == 0;
+#pragma unroll
+    for (int ns = 0; ns < NE_MMA_N_SUB; ++ns) {
+      if (ns >= n_subs) {
+        break;
+      }
+      float g0 = acc[ns][0] * factor;
+      float u0 = __shfl_xor_sync(0xffffffffu, g0, 4);
+      float g1 = acc[ns][1] * factor;
+      float u1 = __shfl_xor_sync(0xffffffffu, g1, 4);
+      float g2 = acc[ns][2] * factor;
+      float u2 = __shfl_xor_sync(0xffffffffu, g2, 4);
+      float g3 = acc[ns][3] * factor;
+      float u3 = __shfl_xor_sync(0xffffffffu, g3, 4);
+      if (is_gate) {
+        int c0 = ns * 8 + tid4 * 2;
+        int c1 = c0 + 1;
+        if (c0 < m) {
+          size_t base = static_cast<size_t>(sOutRow[c0]) * static_cast<size_t>(width);
+          if (pair0 < width) {
+            act_out[base + static_cast<size_t>(pair0)] =
+                ne_f32_to_bf16_bits(ne_swiglu_value(g0, u0, mode, gate_cap, up_cap));
+          }
+          if (pair1 < width) {
+            act_out[base + static_cast<size_t>(pair1)] =
+                ne_f32_to_bf16_bits(ne_swiglu_value(g2, u2, mode, gate_cap, up_cap));
+          }
+        }
+        if (c1 < m) {
+          size_t base = static_cast<size_t>(sOutRow[c1]) * static_cast<size_t>(width);
+          if (pair0 < width) {
+            act_out[base + static_cast<size_t>(pair0)] =
+                ne_f32_to_bf16_bits(ne_swiglu_value(g1, u1, mode, gate_cap, up_cap));
+          }
+          if (pair1 < width) {
+            act_out[base + static_cast<size_t>(pair1)] =
+                ne_f32_to_bf16_bits(ne_swiglu_value(g3, u3, mode, gate_cap, up_cap));
+          }
+        }
+      }
+    }
+  } else {
+    // Halves `[gate, up]`: 64 pairs/CTA; reuse sX stage for gate and up loads.
+    int pair_base = static_cast<int>(blockIdx.x) * NE_MMA_BM;
+    int gate_rows = width;
+    int up_base = width + pair_base;
+    float acc_g[NE_MMA_N_SUB][4];
+    float acc_u[NE_MMA_N_SUB][4];
+#pragma unroll
+    for (int ns = 0; ns < NE_MMA_N_SUB; ++ns) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        acc_g[ns][i] = 0.0f;
+        acc_u[ns][i] = 0.0f;
+      }
+    }
+
+    for (int st = 0; st < num_stages; ++st) {
+      int k0 = st * NE_MMA_BK;
+      int cur = st & 1;
+      ne_load_x_stage(sX[cur], x, sXOff, m, k0, tid);
+      Traits::load_w_stage(sW[0], sS[0], ecodes, escales, pair_base, gate_rows, k0, cols, tid);
+      ne_cp_async_commit();
+      ne_cp_async_wait0();
+      __syncthreads();
+      ne_mma_k_block<Fmt>(sW[0], sS[0], sX[cur], r0, r1, group_id, tid4, n_subs, acc_g);
+      __syncthreads();
+
+      Traits::load_w_stage(sW[1], sS[1], ecodes, escales, up_base, rows, k0, cols, tid);
+      ne_cp_async_commit();
+      ne_cp_async_wait0();
+      __syncthreads();
+      ne_mma_k_block<Fmt>(sW[1], sS[1], sX[cur], r0, r1, group_id, tid4, n_subs, acc_u);
+      __syncthreads();
+    }
+
+    int gp0 = pair_base + r0;
+    int gp1 = pair_base + r1;
+#pragma unroll
+    for (int ns = 0; ns < NE_MMA_N_SUB; ++ns) {
+      if (ns >= n_subs) {
+        break;
+      }
+      int c0 = ns * 8 + tid4 * 2;
+      int c1 = c0 + 1;
+      if (c0 < m) {
+        size_t base = static_cast<size_t>(sOutRow[c0]) * static_cast<size_t>(width);
+        if (gp0 < width) {
+          act_out[base + static_cast<size_t>(gp0)] = ne_f32_to_bf16_bits(ne_swiglu_value(
+              acc_g[ns][0] * factor, acc_u[ns][0] * factor, mode, gate_cap, up_cap));
+        }
+        if (gp1 < width) {
+          act_out[base + static_cast<size_t>(gp1)] = ne_f32_to_bf16_bits(ne_swiglu_value(
+              acc_g[ns][2] * factor, acc_u[ns][2] * factor, mode, gate_cap, up_cap));
+        }
+      }
+      if (c1 < m) {
+        size_t base = static_cast<size_t>(sOutRow[c1]) * static_cast<size_t>(width);
+        if (gp0 < width) {
+          act_out[base + static_cast<size_t>(gp0)] = ne_f32_to_bf16_bits(ne_swiglu_value(
+              acc_g[ns][1] * factor, acc_u[ns][1] * factor, mode, gate_cap, up_cap));
+        }
+        if (gp1 < width) {
+          act_out[base + static_cast<size_t>(gp1)] = ne_f32_to_bf16_bits(ne_swiglu_value(
+              acc_g[ns][3] * factor, acc_u[ns][3] * factor, mode, gate_cap, up_cap));
+        }
+      }
+    }
+  }
+}
+static bool ne_native_mma_device_supported() {
+  static int cached = -1;
+  if (cached < 0) {
+    int dev = 0;
+    int major = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+      cached = (major >= 8) ? 1 : 0;
+    } else {
+      cached = 0;
+    }
+  }
+  return cached != 0;
+}
+
+extern "C" int mantleCudaNativeMmaSupported() {
+  return ne_native_mma_device_supported() ? 1 : 0;
+}
+
+template <typename Fmt>
+static int launch_native_grouped_mma_bf16(
+    const uint8_t *codes,
+    const uint8_t *scales,
+    const float *factors,
+    const int *tile_expert,
+    const int *tile_offset,
+    const int *tile_len,
+    const int *in_indices,
+    const int *out_indices,
+    const uint16_t *x,
+    float *y,
+    int num_experts,
+    int num_tiles,
+    int rows,
+    int cols,
+    cudaStream_t stream) {
+  if (rows <= 0 || cols <= 0 || num_tiles <= 0) {
+    return 0;
+  }
+  if (!ne_native_mma_device_supported()) {
+    return static_cast<int>(cudaErrorNotSupported);
+  }
+  if (num_experts <= 0 || cols % NE_MMA_BK != 0 || num_tiles > 65535) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  if (codes == nullptr || scales == nullptr || tile_expert == nullptr ||
+      tile_offset == nullptr || tile_len == nullptr || x == nullptr || y == nullptr) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  unsigned row_blocks = static_cast<unsigned>(
+      (static_cast<size_t>(rows) + NE_MMA_BM - 1) / NE_MMA_BM);
+  dim3 grid(row_blocks, static_cast<unsigned>(num_tiles));
+  native_grouped_mma_bf16_f32_kernel<Fmt><<<grid, NE_MMA_THREADS, 0, stream>>>(
+      codes, scales, factors, tile_expert, tile_offset, tile_len, in_indices, out_indices, x, y,
+      num_experts, num_tiles, rows, cols);
+  return static_cast<int>(cudaGetLastError());
+}
+
+template <typename Fmt>
+static int launch_native_grouped_gate_up_act_mma_bf16(
+    const uint8_t *codes,
+    const uint8_t *scales,
+    const float *factors,
+    const int *tile_expert,
+    const int *tile_offset,
+    const int *tile_len,
+    const int *in_indices,
+    const int *out_indices,
+    const uint16_t *x,
+    uint16_t *act_out,
+    int num_experts,
+    int num_tiles,
+    int width,
+    int cols,
+    int layout,
+    int mode,
+    float gate_cap,
+    float up_cap,
+    cudaStream_t stream) {
+  if (width <= 0 || cols <= 0 || num_tiles <= 0) {
+    return 0;
+  }
+  if (!ne_native_mma_device_supported()) {
+    return static_cast<int>(cudaErrorNotSupported);
+  }
+  if (num_experts <= 0 || cols % NE_MMA_BK != 0 || num_tiles > 65535 ||
+      (layout != 0 && layout != 1) || (mode != 0 && mode != 1)) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  if (mode == 1 && (!(gate_cap > 0.0f) || !(up_cap > 0.0f))) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  if (codes == nullptr || scales == nullptr || tile_expert == nullptr ||
+      tile_offset == nullptr || tile_len == nullptr || x == nullptr || act_out == nullptr) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  int pairs_per_cta = (layout == 1) ? (NE_MMA_BM / 2) : NE_MMA_BM;
+  unsigned pair_blocks = static_cast<unsigned>(
+      (static_cast<size_t>(width) + pairs_per_cta - 1) / pairs_per_cta);
+  dim3 grid(pair_blocks, static_cast<unsigned>(num_tiles));
+  if (layout == 1) {
+    native_grouped_gate_up_act_mma_bf16_kernel<Fmt, 1><<<grid, NE_MMA_THREADS, 0, stream>>>(
+        codes, scales, factors, tile_expert, tile_offset, tile_len, in_indices, out_indices, x,
+        act_out, num_experts, num_tiles, width, cols, mode, gate_cap, up_cap);
+  } else {
+    native_grouped_gate_up_act_mma_bf16_kernel<Fmt, 0><<<grid, NE_MMA_THREADS, 0, stream>>>(
+        codes, scales, factors, tile_expert, tile_offset, tile_len, in_indices, out_indices, x,
+        act_out, num_experts, num_tiles, width, cols, mode, gate_cap, up_cap);
+  }
+  return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int mantleCudaNvfp4GroupedMmaBf16F32(
+    const uint8_t *codes,
+    const uint8_t *scales,
+    const float *factors,
+    const int *tile_expert,
+    const int *tile_offset,
+    const int *tile_len,
+    const int *in_indices,
+    const int *out_indices,
+    const uint16_t *x,
+    float *y,
+    int num_experts,
+    int num_tiles,
+    int rows,
+    int cols,
+    cudaStream_t stream) {
+  return launch_native_grouped_mma_bf16<Nvfp4Format>(
+      codes, scales, factors, tile_expert, tile_offset, tile_len, in_indices, out_indices, x, y,
+      num_experts, num_tiles, rows, cols, stream);
+}
+
+extern "C" int mantleCudaMxfp8GroupedMmaBf16F32(
+    const uint8_t *codes,
+    const uint8_t *scales,
+    const int *tile_expert,
+    const int *tile_offset,
+    const int *tile_len,
+    const int *in_indices,
+    const int *out_indices,
+    const uint16_t *x,
+    float *y,
+    int num_experts,
+    int num_tiles,
+    int rows,
+    int cols,
+    cudaStream_t stream) {
+  return launch_native_grouped_mma_bf16<Mxfp8Format>(
+      codes, scales, nullptr, tile_expert, tile_offset, tile_len, in_indices, out_indices, x, y,
+      num_experts, num_tiles, rows, cols, stream);
+}
+
+extern "C" int mantleCudaNvfp4GroupedGateUpActMmaBf16(
+    const uint8_t *codes,
+    const uint8_t *scales,
+    const float *factors,
+    const int *tile_expert,
+    const int *tile_offset,
+    const int *tile_len,
+    const int *in_indices,
+    const int *out_indices,
+    const uint16_t *x,
+    uint16_t *act_out,
+    int num_experts,
+    int num_tiles,
+    int width,
+    int cols,
+    int layout,
+    int mode,
+    float gate_cap,
+    float up_cap,
+    cudaStream_t stream) {
+  return launch_native_grouped_gate_up_act_mma_bf16<Nvfp4Format>(
+      codes, scales, factors, tile_expert, tile_offset, tile_len, in_indices, out_indices, x,
+      act_out, num_experts, num_tiles, width, cols, layout, mode, gate_cap, up_cap, stream);
+}
+
+extern "C" int mantleCudaMxfp8GroupedGateUpActMmaBf16(
+    const uint8_t *codes,
+    const uint8_t *scales,
+    const int *tile_expert,
+    const int *tile_offset,
+    const int *tile_len,
+    const int *in_indices,
+    const int *out_indices,
+    const uint16_t *x,
+    uint16_t *act_out,
+    int num_experts,
+    int num_tiles,
+    int width,
+    int cols,
+    int layout,
+    int mode,
+    float gate_cap,
+    float up_cap,
+    cudaStream_t stream) {
+  return launch_native_grouped_gate_up_act_mma_bf16<Mxfp8Format>(
+      codes, scales, nullptr, tile_expert, tile_offset, tile_len, in_indices, out_indices, x,
+      act_out, num_experts, num_tiles, width, cols, layout, mode, gate_cap, up_cap, stream);
 }
 
 // Gated activation over a stacked gate/up buffer, matching the CPU block's
