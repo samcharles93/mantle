@@ -140,37 +140,67 @@ impl Tokenizer {
             .map_err(|_| Error::LimitExceeded("tiktoken vocab too large for u32 ids"))?;
         let mut special_entries: Vec<(Vec<u8>, u32)> = Vec::new();
         let mut added_ids: HashSet<u32> = HashSet::new();
+        let mut added_map: HashMap<String, u32> = HashMap::new();
+        let mut added_entries: Vec<(u32, String)> = cfg
+            .added_tokens_decoder
+            .iter()
+            .flatten()
+            .filter_map(|(key, entry)| {
+                let id = key.parse::<u32>().ok()?;
+                if id > MAX_VOCAB_ID {
+                    return None;
+                }
+                let (content, _) = entry.content_and_special();
+                (!content.is_empty()).then_some((id, content.to_string()))
+            })
+            .collect();
+        added_entries.sort_by_key(|(id, _)| *id);
+        for (id, content) in added_entries {
+            if id as usize >= decoder.len() {
+                decoder.resize(id as usize + 1, String::new());
+            }
+            encoder.insert(content.clone(), id);
+            decoder[id as usize] = content.clone();
+            added_ids.insert(id);
+            special_entries.push((content.as_bytes().to_vec(), id));
+            added_map.insert(content, id);
+            next_id = next_id.max(id.saturating_add(1));
+        }
 
-        let bos_id = add_tiktoken_special(
+        let bos_id = add_tiktoken_named(
             cfg.bos_token.as_deref().unwrap_or(""),
             cfg.bos_token_id,
+            &added_map,
             &mut encoder,
             &mut decoder,
             &mut next_id,
             &mut special_entries,
             &mut added_ids,
         );
-        let eos_id = add_tiktoken_special(
+        let eos_id = add_tiktoken_named(
             cfg.eos_token.as_deref().unwrap_or(""),
             cfg.eos_token_id,
+            &added_map,
             &mut encoder,
             &mut decoder,
             &mut next_id,
             &mut special_entries,
             &mut added_ids,
         );
-        let unk_id = add_tiktoken_special(
+        let unk_id = add_tiktoken_named(
             cfg.unk_token.as_deref().unwrap_or(""),
             cfg.unk_token_id,
+            &added_map,
             &mut encoder,
             &mut decoder,
             &mut next_id,
             &mut special_entries,
             &mut added_ids,
         );
-        add_tiktoken_special(
+        add_tiktoken_named(
             cfg.pad_token.as_deref().unwrap_or(""),
             cfg.pad_token_id,
+            &added_map,
             &mut encoder,
             &mut decoder,
             &mut next_id,
@@ -178,9 +208,10 @@ impl Tokenizer {
             &mut added_ids,
         );
         for token in cfg.additional_special_tokens.iter().flatten() {
-            add_tiktoken_special(
+            add_tiktoken_named(
                 token,
                 None,
+                &added_map,
                 &mut encoder,
                 &mut decoder,
                 &mut next_id,
@@ -467,6 +498,34 @@ impl TokenizerConfig {
             .map(String::as_str)
             .unwrap_or("")
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_tiktoken_named(
+    token: &str,
+    explicit_id: Option<i64>,
+    added_map: &HashMap<String, u32>,
+    encoder: &mut HashMap<String, u32>,
+    decoder: &mut Vec<String>,
+    next_id: &mut u32,
+    special_entries: &mut Vec<(Vec<u8>, u32)>,
+    added_ids: &mut HashSet<u32>,
+) -> Option<u32> {
+    if token.is_empty() {
+        return None;
+    }
+    if let Some(&id) = added_map.get(token) {
+        return Some(id);
+    }
+    add_tiktoken_special(
+        token,
+        explicit_id,
+        encoder,
+        decoder,
+        next_id,
+        special_entries,
+        added_ids,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1288,5 +1347,26 @@ mod tests {
         }"#;
         let tok = tokenizer(json);
         assert_eq!(tok.encode("<a>").expect("encode"), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn tiktoken_added_tokens_keep_their_declared_ids() {
+        let rank_file = b"YQ== 0\nYg== 1\n";
+        let config = br#"{
+            "eos_token": "<|im_end|>",
+            "pad_token": "<|endoftext|>",
+            "additional_special_tokens": ["</think>", "<|im_end|>"],
+            "added_tokens_decoder": {
+                "4": {"content": "<|endoftext|>", "special": true},
+                "5": {"content": "<|im_end|>", "special": true},
+                "9": {"content": "</think>", "special": true}
+            }
+        }"#;
+        let tok = Tokenizer::from_tiktoken(rank_file, config).expect("load tokenizer");
+        assert_eq!(tok.eos_id(), Some(5));
+        assert_eq!(tok.token_string(9), "</think>");
+        assert_eq!(tok.decode(&[0, 9]).expect("decode"), "a</think>");
+        assert_eq!(tok.encode("</think>").expect("encode"), vec![9]);
+        assert!(tok.decode(&[10]).is_err());
     }
 }

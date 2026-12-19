@@ -3,6 +3,10 @@
 //! Chat template rendering is out of scope, but the raw template string is kept
 //! so the prompt builder can use it later.
 
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+
 /// Runtime settings extracted from `tokenizer.json` and `tokenizer_config.json`.
 #[derive(Debug, Clone, Default)]
 pub struct TokenizerConfig {
@@ -16,6 +20,28 @@ pub struct TokenizerConfig {
     /// `id -> token`; gaps and unknown ids are the empty string.
     pub tokens: Vec<String>,
     pub chat_template: String,
+}
+
+/// One entry from `added_tokens_decoder`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum AddedTokenConfig {
+    Object {
+        #[serde(default)]
+        content: String,
+        #[serde(default)]
+        special: Option<bool>,
+    },
+    Content(String),
+}
+
+impl AddedTokenConfig {
+    pub(crate) fn content_and_special(&self) -> (&str, bool) {
+        match self {
+            Self::Object { content, special } => (content, special.unwrap_or(true)),
+            Self::Content(content) => (content, true),
+        }
+    }
 }
 
 /// `tokenizer_config.json` raw deserialisation fields.
@@ -46,6 +72,8 @@ pub(crate) struct RawConfig {
     pub unk_token_id: Option<i64>,
     #[serde(default)]
     pub additional_special_tokens: Option<Vec<String>>,
+    #[serde(default)]
+    pub added_tokens_decoder: Option<BTreeMap<String, AddedTokenConfig>>,
     #[serde(default)]
     pub chat_template: Option<String>,
     #[serde(default)]
