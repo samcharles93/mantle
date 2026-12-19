@@ -163,12 +163,13 @@ explicitly to score with external statistics. Neither file alone contains
 the sampled rows. Treat the row file as sensitive as the original text.
 
 For floating-point stacked experts, `--backend cuda --capture-precision q8` converts
-the routed expert matrices to temporary block-int8 weights in VRAM. Other weights
-keep their source precision. The CPU routes tokens and collects statistics, while
-CUDA runs both expert projections. The Q8 approximation can change activations
-and routing, so compare the resulting quant against a source-precision probe on
-held-out text. Scoring reads the original weights. No intermediate MCF is written.
-The expert cache must fit alongside the rest of the model, KV and scratch.
+as many complete expert layers as fit in free VRAM after reserving space for
+execution. Each cached layer runs both expert projections on CUDA with temporary
+block-int8 weights. Uncached layers run on the CPU at source precision. The CPU
+routes tokens and collects statistics in both cases. Check the logged placement:
+available VRAM can change which layers use Q8 and therefore the captured rows.
+Reuse the same checkpoint for comparable scoring runs. Scoring reads the
+original weights. No intermediate MCF is written.
 
 `probe` scores every weight (2-D matrices and rank-3 stacked experts) under each method on the inputs it actually received. `--rows` sets how many inputs each weight keeps, sampled evenly across the whole text, so a longer sample helps every weight and not just the rarely picked experts. In a mixture-of-experts model, an expert the router never picks on the sample is scored on *off-route* inputs instead, meaning the inputs it would have received had it been picked, and the table lists those tensors under `off_route`. A tensor the forward pass never reaches at all is left out of the table, and `allocate` assigns it from its architecture role (or `--default` with `--no-arch-defaults`).
 
