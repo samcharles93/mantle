@@ -90,6 +90,7 @@ mod looped;
 mod mtp;
 mod placement;
 mod prefill;
+mod q8_capture;
 mod recurrent;
 mod resident;
 mod routed;

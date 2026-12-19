@@ -9,8 +9,8 @@
 //! tensors; it does not predict end-task loss. The rows are a seeded uniform
 //! sample over all `--tokens`, so the whole text counts, not its opening.
 //!
-//! CUDA prefill captures projection inputs in batches. Routed experts stay on
-//! the host so off-route rows use the same sampling policy as CPU prefill.
+//! CUDA prefill captures projection inputs in batches. Optional Q8 expert
+//! projections affect only the forward pass, never the weights being scored.
 //!
 //! A mixture-of-experts router can pass an expert over for the whole sample:
 //! 512 tokens of a README left 41 of LFM2.5-8B-A1B's 704 routed experts
@@ -166,7 +166,12 @@ pub struct ProbeArgs {
     #[arg(long = "tensors", value_name = "LIST", help_heading = "Scoring")]
     pub tensors: Option<String>,
 
-    /// Forward backend. CUDA output probes run routed experts and scoring on the CPU.
+    /// CUDA output probes can use temporary Q8 weights for dense stacked experts.
+    /// Scoring always reads the original weights.
+    #[arg(long, default_value = "source", value_parser = ["source", "q8"], help_heading = "Scoring")]
+    pub capture_precision: String,
+
+    /// Forward backend. Output scoring runs on the CPU.
     #[arg(long = "backend", default_value = "cpu", value_parser = ["cpu", "cuda"], help_heading = "Scoring")]
     pub backend: String,
 
@@ -292,6 +297,9 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         return Err("probe: --rows and --tokens must be greater than zero".into());
     }
 
+    if args.capture_precision == "q8" && (args.backend != "cuda" || args.score != "output") {
+        return Err("probe: --capture-precision q8 requires --backend cuda --score output".into());
+    }
     let set = ContainerSet::open(&model_path)?;
     let file = set.primary();
     let index_bytes = file
@@ -503,7 +511,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut model: Box<dyn mantle_engine::generate::Model> = match args.backend.as_str() {
         #[cfg(feature = "cuda")]
         "cuda" => {
-            eprintln!("probe: uploading CUDA projections; routed experts stay on CPU");
+            eprintln!("probe: uploading CUDA projections");
             let opts = mantle_cuda::DeviceOptions {
                 max_context: context.saturating_add(8),
                 kv_type: mantle_cuda::DeviceKvType::F16,
@@ -511,11 +519,23 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
                 graph_replay: false,
                 ..Default::default()
             };
-            Box::new(mantle_cuda::DeviceModel::from_instance(
+            let device = mantle_cuda::DeviceModel::from_instance(
                 mantle_cuda::Cuda::new()?,
                 instance,
                 &opts,
-            )?)
+            )?;
+            if args.capture_precision == "q8" {
+                eprintln!("probe: converting stacked experts to Q8 on CUDA");
+                let (device, layers, bytes) = device.with_q8_capture_experts()?;
+                eprintln!(
+                    "probe: {layers} Q8 expert layers on CUDA ({:.2} GiB)",
+                    bytes as f64 / 1073741824.0
+                );
+                Box::new(device)
+            } else {
+                eprintln!("probe: routed experts stay on CPU");
+                Box::new(device)
+            }
         }
         _ => Box::new(Runner::load(instance)?),
     };

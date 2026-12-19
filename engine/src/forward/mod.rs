@@ -5290,6 +5290,18 @@ pub fn moe_block_seq(
         return Ok(());
     };
 
+    let selections = prepare_moe_seq(block, hidden, xs, out, &mut quant_q16, &mut quant_scales)?;
+    run_moe_grouped(grouped, block, out, xs, hidden, &selections)
+}
+
+fn prepare_moe_seq(
+    block: &MoELayer,
+    hidden: usize,
+    xs: &[f32],
+    out: &mut [f32],
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<Vec<(usize, usize, f32)>, ForwardError> {
     if let Some(shared) = &block.shared {
         run_moe_shared_seq(
             shared,
@@ -5297,15 +5309,103 @@ pub fn moe_block_seq(
             xs,
             out,
             block.activation,
-            &mut quant_q16,
-            &mut quant_scales,
+            quant_q16,
+            quant_scales,
         )?;
     } else {
         out.fill(0.0);
     }
+    route_moe_seq(
+        block,
+        hidden,
+        xs,
+        block.top_k.min(block.experts.len()),
+        quant_q16,
+        quant_scales,
+    )
+}
 
-    let selections = route_moe_seq(block, hidden, xs, limit, &mut quant_q16, &mut quant_scales)?;
-    run_moe_grouped(grouped, block, out, xs, hidden, &selections)
+/// Runs stacked calibration with backend projections over expert-grouped rows.
+/// Each projection receives (expert, token, route weight) and contiguous input/output slabs.
+pub fn capture_stacked_moe(
+    block: &MoELayer,
+    hidden: usize,
+    xs: &[f32],
+    out: &mut [f32],
+    gate_up: impl FnOnce(&[(usize, usize, f32)], &[f32], &mut [f32]) -> Result<(), String>,
+    down: impl FnOnce(&[(usize, usize, f32)], &[f32], &mut [f32]) -> Result<(), String>,
+) -> Result<(), ForwardError> {
+    use crate::taps;
+    let MoEExperts::Stacked(stack) = &block.experts else {
+        return Err(shape_error("capture", "expected stacked experts"));
+    };
+    let width = stack.intermediate;
+    if hidden == 0
+        || width == 0
+        || xs.is_empty()
+        || !xs.len().is_multiple_of(hidden)
+        || out.len() != xs.len()
+    {
+        return Err(shape_error(
+            "capture",
+            "invalid stacked projection dimensions",
+        ));
+    }
+    let (q, s) = moe_quant_scratch(block)?;
+    let mut slots = prepare_moe_seq(block, hidden, xs, out, &mut vec![0; q], &mut vec![0.0; s])?;
+    let routed = slots.len();
+    // Only experts missed by the whole batch need off-route inputs. Their
+    // outputs never enter the down projection or the residual.
+    for expert in 0..stack.experts {
+        if slots[..routed]
+            .binary_search_by_key(&expert, |s| s.0)
+            .is_ok()
+        {
+            continue;
+        }
+        let need = taps::stacked_off_route_remaining(&stack.gate_up_name, expert)
+            .max(taps::stacked_off_route_remaining(&stack.down_name, expert));
+        slots.extend((0..need.min(xs.len() / hidden)).map(|pos| (expert, pos, 0.0)));
+    }
+    if slots.is_empty() {
+        return Ok(());
+    }
+    let slab_len = |cols: usize| {
+        slots
+            .len()
+            .checked_mul(cols)
+            .filter(|&len| len <= isize::MAX as usize / size_of::<f32>())
+            .ok_or_else(|| shape_error("capture", "expert slab size overflow"))
+    };
+    let mut inputs = Vec::with_capacity(slab_len(hidden)?);
+    gather_expert_rows(&mut inputs, xs, &slots, hidden);
+    let mut gu = vec![0.0; slab_len(width.saturating_mul(2))?];
+    gate_up(&slots, &inputs, &mut gu).map_err(|e| shape_error(&stack.gate_up_name, e))?;
+    let mut act = vec![0.0; slots.len() * width];
+    activate_stacked_gate_up(
+        &mut act,
+        &gu,
+        stack.rows,
+        width,
+        slots.len(),
+        block.activation,
+    );
+    for (i, &(expert, _, _)) in slots.iter().enumerate() {
+        let _tier = (i >= routed).then(taps::OffRoute::begin);
+        taps::record_stacked(
+            &stack.gate_up_name,
+            expert,
+            &inputs[i * hidden..(i + 1) * hidden],
+        );
+        taps::record_stacked(&stack.down_name, expert, &act[i * width..(i + 1) * width]);
+    }
+    if routed > 0 {
+        inputs.truncate(routed * hidden);
+        down(&slots[..routed], &act[..routed * width], &mut inputs)
+            .map_err(|e| shape_error(&stack.down_name, e))?;
+        accumulate_expert_slab(out, &slots[..routed], &inputs, hidden);
+    }
+    Ok(())
 }
 
 /// Adds the routed experts' contributions for `selections` to `out`, which

@@ -961,21 +961,51 @@ fn manifest_contains_calibration(dir: &Path) -> bool {
         .all(|name| dir.join(name).is_file())
 }
 
-#[cfg(feature = "cuda")]
 #[test]
-fn cuda_probe_captures_dense_and_host_expert_inputs() {
-    let dir = TempDir::new("mantle-qworkflow-cuda");
-    let model = tokenized_qwen4(&dir.0);
-    let text = sample_text(&dir.0);
-    let probe = |backend: &str| {
-        let table = dir.0.join(format!("{backend}.json"));
-        let importance = dir.0.join(format!("{backend}.importance"));
-        let calibration = dir.0.join(format!("{backend}.calibration"));
+fn q8_capture_requires_cuda_output_scoring() {
+    for (backend, score) in [("cpu", "output"), ("cuda", "kl")] {
         let result = run_mantle(
             &[
                 "probe",
                 "--backend",
                 backend,
+                "--score",
+                score,
+                "--capture-precision",
+                "q8",
+                "model.mcf",
+                "sample.txt",
+                "probe.json",
+            ],
+            &[],
+        );
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success());
+        assert!(
+            err.contains("requires --backend cuda --score output"),
+            "{err}"
+        );
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_probe_captures_dense_and_stacked_expert_inputs() {
+    let dir = TempDir::new("mantle-qworkflow-cuda");
+    let model = tokenized_qwen4(&dir.0);
+    let text = sample_text(&dir.0);
+    let probe = |backend: &str, precision: &str| {
+        let label = format!("{backend}-{precision}");
+        let table = dir.0.join(format!("{label}.json"));
+        let importance = dir.0.join(format!("{label}.importance"));
+        let calibration = dir.0.join(format!("{label}.calibration"));
+        let result = run_mantle(
+            &[
+                "probe",
+                "--backend",
+                backend,
+                "--capture-precision",
+                precision,
                 "--tokens",
                 "9",
                 "--chunk",
@@ -996,59 +1026,65 @@ fn cuda_probe_captures_dense_and_host_expert_inputs() {
             "{backend}: {}",
             String::from_utf8_lossy(&result.stderr)
         );
+        if precision == "q8" {
+            assert!(String::from_utf8_lossy(&result.stderr).contains("Q8 expert layers on CUDA"));
+        }
         [importance, calibration].map(|path| mcf::SafetensorsFile::open(path).unwrap())
     };
-    let cpu = probe("cpu");
-    let cuda = probe("cuda");
-    assert_eq!(cuda[1].metadata["rows:lm_head.weight"], "9");
-    for (reference, actual) in cpu.iter().zip(&cuda) {
-        let coverage = |file: &mcf::SafetensorsFile| {
-            let mut tensors = std::collections::BTreeMap::new();
-            for (name, tensor) in &file.tensors {
-                let rows = file.metadata.get(&format!("rows:{name}")).cloned();
-                tensors.insert(name.clone(), (tensor.shape.clone(), rows));
-            }
-            for (key, source) in &file.metadata {
-                if let Some(name) = key.strip_prefix("alias:") {
-                    tensors.insert(name.to_owned(), tensors[source].clone());
+    let cpu = probe("cpu", "source");
+    let cuda = probe("cuda", "source");
+    let q8 = probe("cuda", "q8");
+    for cuda in [&cuda, &q8] {
+        assert_eq!(cuda[1].metadata["rows:lm_head.weight"], "9");
+        for (reference, actual) in cpu.iter().zip(cuda) {
+            let coverage = |file: &mcf::SafetensorsFile| {
+                let mut tensors = std::collections::BTreeMap::new();
+                for (name, tensor) in &file.tensors {
+                    let rows = file.metadata.get(&format!("rows:{name}")).cloned();
+                    tensors.insert(name.clone(), (tensor.shape.clone(), rows));
                 }
-            }
-            tensors
-        };
-        assert_eq!(coverage(reference), coverage(actual));
-        for name in [
-            "lm_head.weight",
-            "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
-            "model.language_model.layers.0.mlp.shared_expert_gate.weight",
-            "model.language_model.layers.0.mlp.experts.gate_up_proj",
-        ] {
-            let values = |file: &mcf::SafetensorsFile| {
-                let source = file
-                    .metadata
-                    .get(&format!("alias:{name}"))
-                    .map_or(name, String::as_str);
-                let t = &file.tensors[source];
-                let mut bytes = vec![0; t.size() as usize];
-                file.read_at(t.start, &mut bytes).unwrap();
-                bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&b| f32::from_le_bytes(b))
-                    .collect::<Vec<_>>()
+                for (key, source) in &file.metadata {
+                    if let Some(name) = key.strip_prefix("alias:") {
+                        tensors.insert(name.to_owned(), tensors[source].clone());
+                    }
+                }
+                tensors
             };
-            let want = values(reference);
-            let got = values(actual);
-            assert_eq!(want.len(), got.len());
-            let scale = want.iter().map(|v| v * v).sum::<f32>().sqrt();
-            let diff = want
-                .iter()
-                .zip(got)
-                .map(|(x, y)| (x - y).powi(2))
-                .sum::<f32>()
-                .sqrt();
-            eprintln!("{name}: residual {diff}, zero input {scale}");
-            assert!(diff < 0.02 * scale);
+            assert_eq!(coverage(reference), coverage(actual));
+            for name in [
+                "lm_head.weight",
+                "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+                "model.language_model.layers.0.mlp.shared_expert_gate.weight",
+                "model.language_model.layers.0.mlp.experts.gate_up_proj",
+            ] {
+                let values = |file: &mcf::SafetensorsFile| {
+                    let source = file
+                        .metadata
+                        .get(&format!("alias:{name}"))
+                        .map_or(name, String::as_str);
+                    let t = &file.tensors[source];
+                    let mut bytes = vec![0; t.size() as usize];
+                    file.read_at(t.start, &mut bytes).unwrap();
+                    bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&b| f32::from_le_bytes(b))
+                        .collect::<Vec<_>>()
+                };
+                let want = values(reference);
+                let got = values(actual);
+                assert_eq!(want.len(), got.len());
+                let scale = want.iter().map(|v| v * v).sum::<f32>().sqrt();
+                let diff = want
+                    .iter()
+                    .zip(got)
+                    .map(|(x, y)| (x - y).powi(2))
+                    .sum::<f32>()
+                    .sqrt();
+                eprintln!("{name}: residual {diff}, zero input {scale}");
+                assert!(diff < 0.02 * scale);
+            }
         }
     }
 }

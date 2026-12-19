@@ -314,6 +314,7 @@ pub(super) struct HostRoutedFfn {
     pub(super) gpu_router: Option<DeviceHostRouter>,
     pub(super) gpu_shared: Option<DeviceSharedFfn>,
     pub(super) pool: Option<HostExpertPool>,
+    pub(super) q8_capture: Option<q8_capture::Experts>,
     pub(super) routed_out: Option<DeviceBuffer>,
     pub(super) pinned_in: PinnedBuffer,
     pub(super) pinned_out: PinnedBuffer,
@@ -391,6 +392,7 @@ impl HostRoutedFfn {
             gpu_router,
             gpu_shared,
             pool,
+            q8_capture: None,
             routed_out,
             pinned_in: cuda.alloc_pinned_f32(pinned_in_words)?,
             pinned_out: cuda.alloc_pinned_f32(hidden)?,
@@ -452,7 +454,8 @@ impl HostRoutedFfn {
         let d2h_enq = host_moe::scope(host_moe::Phase::D2hEnqueue);
         norm.download_f32_into_pinned(cuda, &mut self.pinned_in, self.hidden)?;
         let blas_opt = shared_ctx.map(|(blas, _)| blas);
-        let routed_on_gpu = if let Some(router) = &mut self.gpu_router
+        let routed_on_gpu = if self.q8_capture.is_none()
+            && let Some(router) = &mut self.gpu_router
             && router.can_run(blas_opt)
         {
             router.run_and_stage(cuda, blas_opt, norm, &mut self.pinned_in, self.hidden)?;
@@ -521,7 +524,9 @@ impl HostRoutedFfn {
             gate: &mut self.gate,
         };
         let x = &pinned_in[..self.hidden];
-        let res = if routed_on_gpu {
+        let res = if let Some(q8) = &self.q8_capture {
+            q8.run(cuda, &self.block, x, scratch.out)
+        } else if routed_on_gpu {
             moe_block_prerouted(
                 &self.block,
                 self.hidden,
@@ -921,7 +926,12 @@ impl HostRoutedFfn {
         {
             mantle_engine::taps::record_batch(name, xs, n, self.hidden);
         }
-        moe_block_seq(&self.block, self.hidden, xs, ys).map_err(|error| DeviceError::Shape {
+        if let Some(q8) = &self.q8_capture {
+            q8.run(cuda, &self.block, xs, ys)
+        } else {
+            moe_block_seq(&self.block, self.hidden, xs, ys)
+        }
+        .map_err(|error| DeviceError::Shape {
             tensor: "host routed FFN".to_string(),
             message: error.to_string(),
         })?;

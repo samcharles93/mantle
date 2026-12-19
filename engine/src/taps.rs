@@ -453,16 +453,21 @@ impl Recorder {
         self.stacked_slot.contains_key(name)
     }
 
-    fn wants_stacked_off_route(&self, name: &str, expert: usize) -> bool {
+    fn stacked_off_route_remaining(&self, name: &str, expert: usize) -> usize {
         let Some(&index) = self.stacked_slot.get(name) else {
-            return false;
+            return 0;
         };
         let state = &self.stacked[index];
-        expert < state.experts
-            && state.captured.get(&expert).is_none_or(|entry| {
-                entry.routed_calls == 0
-                    && entry.off_route_rows.len() < state.rows_per_expert * state.cols
-            })
+        if expert >= state.experts || state.cols == 0 {
+            return 0;
+        }
+        match state.captured.get(&expert) {
+            Some(entry) if entry.routed_calls > 0 => 0,
+            Some(entry) => state
+                .rows_per_expert
+                .saturating_sub(entry.off_route_rows.len() / state.cols),
+            None => state.rows_per_expert,
+        }
     }
 
     /// Folds a routed row into tensor `index`'s moment, or checks it against
@@ -854,13 +859,17 @@ pub(crate) fn is_stacked_wanted(name: &str) -> bool {
 /// True when a capture is open and stacked expert `expert` of `name` still
 /// needs off-route rows.
 pub(crate) fn wants_stacked_off_route(name: &str, expert: usize) -> bool {
+    stacked_off_route_remaining(name, expert) > 0
+}
+
+pub(crate) fn stacked_off_route_remaining(name: &str, expert: usize) -> usize {
     RECORDER
         .try_with(|cell| {
             cell.borrow()
                 .as_ref()
-                .is_some_and(|recorder| recorder.wants_stacked_off_route(name, expert))
+                .map_or(0, |r| r.stacked_off_route_remaining(name, expert))
         })
-        .unwrap_or(false)
+        .unwrap_or(0)
 }
 
 /// True when an activation capture session is active and `name` is tracked.

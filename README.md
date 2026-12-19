@@ -144,7 +144,15 @@ mantle quantize --input "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" \
     --calibration /tmp/cal.safetensors --damp 0.3 --act-order
 ```
 
-`probe` runs the sample text on the CPU by default. With a CUDA build, `--backend cuda` runs the forward pass on the GPU but keeps routed experts on the CPU to capture off-route inputs. It copies selected projection inputs back in batches of up to 256 tokens without clearing context. Only `--chunk` resets context within a sample. Both backends support `--importance-out` and `--calibration-out` with the default output score.
+`probe` runs the sample text on the CPU by default. With a CUDA build, `--backend cuda` runs the forward pass on the GPU but keeps routed experts on the CPU by default. It copies selected projection inputs back in batches of up to 256 tokens without clearing context. Only `--chunk` resets context within a sample. Both backends support `--importance-out` and `--calibration-out` with the default output score.
+
+For floating-point stacked experts, `--backend cuda --capture-precision q8` converts
+the routed expert matrices to temporary block-int8 weights in VRAM. Other weights
+keep their source precision. The CPU routes tokens and collects statistics, while
+CUDA runs both expert projections. The Q8 approximation can change activations
+and routing, so compare the resulting quant against a source-precision probe on
+held-out text. Scoring reads the original weights. No intermediate MCF is written.
+The expert cache must fit alongside the rest of the model, KV and scratch.
 
 `probe` scores every weight (2-D matrices and rank-3 stacked experts) under each method on the inputs it actually received. `--rows` sets how many inputs each weight keeps, sampled evenly across the whole text, so a longer sample helps every weight and not just the rarely picked experts. In a mixture-of-experts model, an expert the router never picks on the sample is scored on *off-route* inputs instead, meaning the inputs it would have received had it been picked, and the table lists those tensors under `off_route`. A tensor the forward pass never reaches at all is left out of the table, and `allocate` assigns it from its architecture role (or `--default` with `--no-arch-defaults`).
 
