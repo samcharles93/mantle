@@ -72,7 +72,7 @@ pub(super) struct DeviceSharedFfn {
     pub(super) down: Resident,
     pub(super) hidden: usize,
     pub(super) width: usize,
-    pub(super) output_gate: Option<DeviceBuffer>,
+    pub(super) output_gate: Option<(String, DeviceBuffer)>,
     pub(super) up_out: DeviceBuffer,
     pub(super) gate_out: DeviceBuffer,
     pub(super) act_out: DeviceBuffer,
@@ -96,7 +96,7 @@ impl DeviceSharedFfn {
             Some(weight) => {
                 let mut row = Vec::with_capacity(hidden);
                 host_embedding_row(weight, 0, &mut row)?;
-                Some(cuda.alloc_from(&row)?)
+                Some((weight.name().to_owned(), cuda.alloc_from(&row)?))
             }
             None => None,
         };
@@ -134,7 +134,9 @@ impl DeviceSharedFfn {
     }
 
     pub(super) fn aux_byte_len(&self) -> usize {
-        self.output_gate.as_ref().map_or(0, DeviceBuffer::byte_len)
+        self.output_gate
+            .as_ref()
+            .map_or(0, |(_, gate)| gate.byte_len())
             + self.up_out.byte_len()
             + self.gate_out.byte_len()
             + self.act_out.byte_len()
@@ -251,7 +253,7 @@ impl DeviceSharedFfn {
             &mut self.x_scale,
             fused_down_quant,
         )?;
-        if let Some(gate_w) = &self.output_gate {
+        if let Some((_, gate_w)) = &self.output_gate {
             dot_sigmoid_scale_f32(cuda, out, gate_w, input, self.hidden)?;
         }
         Ok(())
@@ -297,7 +299,7 @@ impl DeviceSharedFfn {
             n * self.width,
         )?;
         gemm.project(Op::Down, &mut buf.gemm, &self.down, &buf.act_out, out, n)?;
-        if let (Some(gate_w), Some(logits)) = (&self.output_gate, &mut buf.gate_logits) {
+        if let (Some((_, gate_w)), Some(logits)) = (&self.output_gate, &mut buf.gate_logits) {
             gemm.blas.gemm_f32(
                 logits,
                 gate_w,

@@ -484,7 +484,15 @@ impl HostRoutedFfn {
         }
         let _host_total = host_moe::scope(host_moe::Phase::HostTotal);
         let pinned_in = self.pinned_in.as_slice();
+        if let Some((name, _)) = self
+            .gpu_shared
+            .as_ref()
+            .and_then(|s| s.output_gate.as_ref())
+        {
+            mantle_engine::taps::record_batch(name, pinned_in, 1, self.hidden);
+        }
         if routed_on_gpu {
+            mantle_engine::taps::record_batch(self.block.router.name(), pinned_in, 1, self.hidden);
             let top_k = self.block.top_k;
             let experts = self.block.experts.len();
             let staged_weights = &pinned_in[self.hidden..self.hidden + top_k];
@@ -906,6 +914,13 @@ impl HostRoutedFfn {
             .as_mut()
             .expect("batch_ys allocated")
             .as_mut_slice()[..elems];
+        if let Some((name, _)) = self
+            .gpu_shared
+            .as_ref()
+            .and_then(|s| s.output_gate.as_ref())
+        {
+            mantle_engine::taps::record_batch(name, xs, n, self.hidden);
+        }
         moe_block_seq(&self.block, self.hidden, xs, ys).map_err(|error| DeviceError::Shape {
             tensor: "host routed FFN".to_string(),
             message: error.to_string(),

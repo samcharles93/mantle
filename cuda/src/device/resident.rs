@@ -140,6 +140,20 @@ impl Resident {
     /// `out = W * x`. `x` must hold at least `self.cols` elements, `out` at
     /// least `self.rows`, and `bf16` at least `self.cols` (only written for
     /// BF16 weights).
+    pub(super) fn capture_input(
+        &self,
+        cuda: &Cuda,
+        x: &DeviceBuffer,
+        n: usize,
+    ) -> Result<(), DeviceError> {
+        if mantle_engine::taps::is_wanted(&self.name) {
+            let mut rows = vec![0.0; n * self.cols];
+            x.download_f32_prefix(cuda, &mut rows)?;
+            mantle_engine::taps::record_batch(&self.name, &rows, n, self.cols);
+        }
+        Ok(())
+    }
+
     pub(super) fn matvec(
         &self,
         cuda: &Cuda,
@@ -168,6 +182,7 @@ impl Resident {
                 ),
             ));
         }
+        self.capture_input(cuda, x, 1)?;
         match self.layout {
             ResidentLayout::DenseBf16 => {
                 convert_activation(cuda, bf16, x, self)?;

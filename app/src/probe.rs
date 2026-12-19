@@ -9,8 +9,8 @@
 //! tensors; it does not predict end-task loss. The rows are a seeded uniform
 //! sample over all `--tokens`, so the whole text counts, not its opening.
 //!
-//! The model runs one token at a time on the CPU, because the capture hooks
-//! the scalar matvec path.
+//! CUDA prefill captures projection inputs in batches. Routed experts stay on
+//! the host so off-route rows use the same sampling policy as CPU prefill.
 //!
 //! A mixture-of-experts router can pass an expert over for the whole sample:
 //! 512 tokens of a README left 41 of LFM2.5-8B-A1B's 704 routed experts
@@ -166,7 +166,7 @@ pub struct ProbeArgs {
     #[arg(long = "tensors", value_name = "LIST", help_heading = "Scoring")]
     pub tensors: Option<String>,
 
-    /// Backend for `--score kl`
+    /// Forward backend. CUDA output probes run routed experts and scoring on the CPU.
     #[arg(long = "backend", default_value = "cpu", value_parser = ["cpu", "cuda"], help_heading = "Scoring")]
     pub backend: String,
 
@@ -337,16 +337,26 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
             &out,
         );
     }
-    if args.backend != "cpu" {
-        return Err(
-            "probe: --score output requires --backend cpu; use --score kl --backend cuda".into(),
-        );
+    let cuda = args.backend == "cuda";
+    #[cfg(not(feature = "cuda"))]
+    if cuda {
+        return Err("probe: --backend cuda requires a CUDA build (just build-cuda)".into());
     }
 
+    let context = if args.chunk == 0 {
+        args.tokens
+    } else {
+        args.chunk.min(args.tokens)
+    };
+    eprintln!(
+        "probe: loading {} for {} capture",
+        model_path.display(),
+        args.backend
+    );
     let load_opts = LoadOptions {
-        build_quant_cache: true,
+        build_quant_cache: !cuda,
         cache_q8: false,
-        cache_type: KvDtype::F32,
+        cache_type: if cuda { KvDtype::F16 } else { KvDtype::F32 },
         ..LoadOptions::default()
     };
     let paths = TokenizerPaths {
@@ -359,7 +369,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
             model: &model_path,
             tokenizer_paths: &paths,
             backend: "cpu",
-            max_context: Some(args.tokens + 8),
+            max_context: Some(context.saturating_add(8)),
             loops: None,
             loop_exit: None,
             cpu_only: None,
@@ -388,7 +398,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut instance = match prepared.engine {
         Engine::Cpu(instance) => *instance,
         #[cfg(feature = "cuda")]
-        Engine::Cuda(_) => return Err("probe: requires the CPU backend".into()),
+        Engine::Cuda(_) => unreachable!("probe inspects the instance before device upload"),
     };
     let reachable_weights: HashSet<String> = instance
         .weight_slots()
@@ -490,25 +500,53 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    let mut model: Box<dyn mantle_engine::generate::Model> = Box::new(Runner::load(instance)?);
+    let mut model: Box<dyn mantle_engine::generate::Model> = match args.backend.as_str() {
+        #[cfg(feature = "cuda")]
+        "cuda" => {
+            eprintln!("probe: uploading CUDA projections; routed experts stay on CPU");
+            let opts = mantle_cuda::DeviceOptions {
+                max_context: context.saturating_add(8),
+                kv_type: mantle_cuda::DeviceKvType::F16,
+                moe_placement: Some(mantle_cuda::MoePlacement::HostOnly),
+                graph_replay: false,
+                ..Default::default()
+            };
+            Box::new(mantle_cuda::DeviceModel::from_instance(
+                mantle_cuda::Cuda::new()?,
+                instance,
+                &opts,
+            )?)
+        }
+        _ => Box::new(Runner::load(instance)?),
+    };
     let session = taps::begin_with_stacked(
         &wanted,
         &stacked_specs,
         args.rows,
         args.calibration_out.is_some(),
     );
+    let total: usize = windows.iter().map(|w| w.len() - 1).sum();
     let mut ran = 0usize;
+    let start = std::time::Instant::now();
+    eprintln!("probe: capturing {total} tokens");
     for window in &windows {
         let prompt = &window[..window.len() - 1];
-        ran += prompt.len();
-        if args.chunk > 0 {
-            for chunk in prompt.chunks(args.chunk) {
-                model.reset();
-                model.prefill(chunk)?;
-            }
+        let chunk = if args.chunk == 0 {
+            prompt.len()
         } else {
+            args.chunk
+        };
+        for sequence in prompt.chunks(chunk) {
             model.reset();
-            model.prefill(prompt)?;
+            // Bound device scratch without resetting KV between batches.
+            for batch in sequence.chunks(if cuda { 256 } else { sequence.len() }) {
+                model.prefill(batch)?;
+                ran += batch.len();
+                eprintln!(
+                    "probe: captured {ran}/{total} tokens in {:.1}s",
+                    start.elapsed().as_secs_f32()
+                );
+            }
         }
     }
     let captured = session.finish();
@@ -519,6 +557,11 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    eprintln!(
+        "probe: scoring {} matrices and {} expert stacks on CPU",
+        captured.len(),
+        captured.stacked_names().len()
+    );
     let statistics = Statistics {
         importance: match args.importance.as_deref() {
             Some(path) => Some(
@@ -550,6 +593,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut rank2_indices: Vec<usize> = Vec::new();
     for (index, (name, info)) in targets.iter().enumerate() {
         if info.shape.len() == 3 {
+            eprintln!("probe: scoring {name}");
             results[index] = Some(score_stacked(
                 name,
                 info,

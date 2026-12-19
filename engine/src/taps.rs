@@ -822,7 +822,7 @@ pub(crate) fn record(name: &str, x: &[f32]) {
 /// tensor called `name`.
 ///
 /// Called from the batched prefill paths. A no-op unless a session is open.
-pub(crate) fn record_batch(name: &str, x: &[f32], n: usize, cols: usize) {
+pub fn record_batch(name: &str, x: &[f32], n: usize, cols: usize) {
     let _ = RECORDER.try_with(|cell| {
         if let Some(recorder) = cell.borrow_mut().as_mut() {
             recorder.record_batch(name, x, n, cols);
@@ -864,7 +864,7 @@ pub(crate) fn wants_stacked_off_route(name: &str, expert: usize) -> bool {
 }
 
 /// True when an activation capture session is active and `name` is tracked.
-pub(crate) fn is_wanted(name: &str) -> bool {
+pub fn is_wanted(name: &str) -> bool {
     RECORDER
         .try_with(|cell| {
             cell.borrow()
@@ -875,7 +875,7 @@ pub(crate) fn is_wanted(name: &str) -> bool {
 }
 
 /// True when an activation capture session is active on this thread.
-pub(crate) fn is_active() -> bool {
+pub fn is_active() -> bool {
     RECORDER
         .try_with(|cell| cell.borrow().is_some())
         .unwrap_or(false)

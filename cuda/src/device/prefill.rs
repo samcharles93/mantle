@@ -252,6 +252,11 @@ impl DeviceModel {
             flush_pending_d2h_all(&mut self.kv, sc)?;
         }
         if self.looped.is_some() {
+            if mantle_engine::taps::is_active() {
+                return Err(unsupported(
+                    "looped activation capture requires --backend cpu",
+                ));
+            }
             return self.prefill_looped(tokens);
         }
         if let Some(reason) = self.prefill_gate(n) {
@@ -897,6 +902,9 @@ impl DeviceModel {
                 ));
             }
         }
+        if owned_end < self.layers.len() && mantle_engine::taps::is_active() {
+            return Some("activation capture needs every shared-KV row".into());
+        }
         if owned_end < self.layers.len() && self.head_input.streams().is_some() {
             return Some("residual streams with shared-KV suffix run token by token".into());
         }
@@ -1025,6 +1033,38 @@ impl DeviceModel {
             true,
             None,
         )?;
+        // Ordinary prefill only projects the last row. Calibration needs the others too.
+        let prefix = n - usize::from(last);
+        if prefix > 0 && mantle_engine::taps::is_wanted(&self.output.name) {
+            let hidden = self.dims.hidden;
+            match &self.head_input {
+                DeviceHeadInput::Norm(norm) => rmsnorm_rows(
+                    &self.cuda,
+                    &mut batch.normed,
+                    &batch.x,
+                    norm,
+                    self.rms_epsilon,
+                    hidden,
+                    prefix,
+                )?,
+                DeviceHeadInput::Streams(mixer) => mix_read_batch_maybe_wb(
+                    &Gemm::new(&self.cuda, &self.blas, self.mma_terms),
+                    &mut batch.gemm,
+                    mixer,
+                    batch
+                        .streams
+                        .as_mut()
+                        .ok_or_else(|| shape("streams", "missing batch stream scratch"))?,
+                    &mut batch.normed,
+                    hidden,
+                    self.rms_epsilon,
+                    prefix,
+                    None,
+                )?,
+            }
+            self.output
+                .capture_input(&self.cuda, &batch.normed, prefix)?;
+        }
         if !last {
             self.pos += n;
             return Ok(Vec::new());
@@ -2534,6 +2574,7 @@ impl<'a> Gemm<'a> {
                 })?;
             return weight.matvec(self.cuda, self.blas, out, x, bf16_buf);
         }
+        weight.capture_input(self.cuda, x, n)?;
         let gemm_shape = GemmShape {
             rows,
             n,
