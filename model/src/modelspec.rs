@@ -298,6 +298,10 @@ pub enum RouterScoreKind {
 pub struct ArchSpec {
     pub name: String,
     pub has_qk_norm: bool,
+    /// Post-embedding weightless RMSNorm (applied before `embedding_multiplier`).
+    pub scaleless_embed_norm: bool,
+    /// Weightless per-head RMSNorm on Q and K, with Q scaled by `qk_scale_factor`.
+    pub scaleless_qk_norm: bool,
     pub use_layer_types: bool,
     pub rope_local_only: bool,
     /// The architecture applies no rotary embedding at all.
@@ -1086,6 +1090,8 @@ pub fn inkling2_spec() -> ArchSpec {
     ArchSpec {
         name: "inkling2_loop".to_string(),
         has_qk_norm: false,
+        scaleless_embed_norm: false,
+        scaleless_qk_norm: false,
         use_layer_types: true,
         rope_local_only: false,
         no_rope: true,
@@ -1508,6 +1514,8 @@ pub fn zaya_spec() -> ArchSpec {
     ArchSpec {
         name: "zaya".to_string(),
         has_qk_norm: false,
+        scaleless_embed_norm: false,
+        scaleless_qk_norm: false,
         use_layer_types: true,
         moe_expert_layout: MoEExpertLayout::StackedHalves,
         moe_activation: MoEActivationKind::Silu,
@@ -1580,6 +1588,42 @@ pub fn zaya_spec() -> ArchSpec {
                 diffusion_markov_w1: "diffusion_markov_head.w1".to_string(),
                 diffusion_markov_w2: "diffusion_markov_head.w2".to_string(),
             }),
+            ..ArchNames::default()
+        },
+        ..ArchSpec::default()
+    }
+}
+
+/// Muse Glimmer 1.5 text backbone under `model.language_model.*`.
+pub fn muse_glimmer_spec() -> ArchSpec {
+    const P: &str = "model.language_model.";
+    ArchSpec {
+        name: "muse_glimmer".to_string(),
+        has_qk_norm: false,
+        scaleless_embed_norm: true,
+        scaleless_qk_norm: true,
+        use_layer_types: true,
+        names: ArchNames {
+            embedding: format!("{P}embed_tokens.weight"),
+            output_norm: format!("{P}norm.weight"),
+            output_candidates: outputs(&[
+                "lm_head.weight",
+                "model.language_model.embed_tokens.weight",
+            ]),
+            attn_norm: ns(format!("{P}layers.%d.input_layernorm.weight")),
+            ffn_norm: ns(format!("{P}layers.%d.pre_feedforward_layernorm.weight")),
+            attn_norm_candidates: nl(format!("{P}layers.%d.input_layernorm.weight")),
+            ffn_norm_candidates: nl(format!("{P}layers.%d.pre_feedforward_layernorm.weight")),
+            post_attn_norm_candidates: nl(format!("{P}layers.%d.post_attention_layernorm.weight")),
+            post_ffn_norm_candidates: nl(format!("{P}layers.%d.post_feedforward_layernorm.weight")),
+            wq: ns(format!("{P}layers.%d.self_attn.q_proj.weight")),
+            wk: ns(format!("{P}layers.%d.self_attn.k_proj.weight")),
+            wv: ns(format!("{P}layers.%d.self_attn.v_proj.weight")),
+            wo: ns(format!("{P}layers.%d.self_attn.o_proj.weight")),
+            attn_gate: ns(format!("{P}layers.%d.self_attn.gate_proj.weight")),
+            ffn_gate: ns(format!("{P}layers.%d.mlp.gate_proj.weight")),
+            ffn_up: ns(format!("{P}layers.%d.mlp.up_proj.weight")),
+            ffn_down: ns(format!("{P}layers.%d.mlp.down_proj.weight")),
             ..ArchNames::default()
         },
         ..ArchSpec::default()

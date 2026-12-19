@@ -43,8 +43,8 @@ use mantle_kernels::gemm::quant::{
 };
 use mantle_kernels::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
 use mantle_kernels::quant::{
-    BLOCK, DecodedWeights, K6Weights, Nq4Weights, QuantVec, TcWeights, TqWeights, WScales,
-    fill_nq4_planes, nq4_planes_bytes, rht64_forward_into,
+    Aq4Weights, BLOCK, DecodedWeights, K6Weights, Nq4Weights, QuantVec, TcWeights, TqWeights,
+    WScales, fill_nq4_planes, nq4_planes_bytes, rht64_forward_into,
 };
 use mantle_kernels::{bf16, cpu, parallel};
 use mantle_ops::activations::{
@@ -91,6 +91,8 @@ pub struct ForwardConfig {
     pub embedding_multiplier: f32,
     /// `residual_multiplier`; 0 is normalised to 1.
     pub residual_scale: f32,
+    /// Optional epsilon for post-attention and post-FFN norms; 0 falls back to `rms_epsilon`.
+    pub post_norm_eps: f32,
     /// Whether the batched prefill path may run. `MANTLE_CPU_BATCHED_PREFILL=0`
     /// forces the same fallback; this field also lets tests exercise the
     /// per-token path without touching the process environment.
@@ -125,6 +127,7 @@ impl ForwardConfig {
             attn_logit_softcap: cfg.attn_logit_softcap,
             embedding_multiplier: cfg.embedding_multiplier,
             residual_scale: cfg.residual_scale,
+            post_norm_eps: cfg.post_norm_eps as f32,
             ..Self::default()
         }
     }
@@ -138,6 +141,7 @@ impl Default for ForwardConfig {
             attn_logit_softcap: 0.0,
             embedding_multiplier: 0.0,
             residual_scale: 0.0,
+            post_norm_eps: 0.0,
             prefill_enabled: true,
             prefill_max_batch: 0,
             prefill_kv_split: true,
@@ -1429,7 +1433,18 @@ impl Model {
                     }
                     scratch.x[..hidden].copy_from_slice(row);
                 }
-                None => embed_row(&instance.embeddings, tok, &mut scratch.x[..hidden])?,
+                None => {
+                    embed_row(&instance.embeddings, tok, &mut scratch.x[..hidden])?;
+                    if let Some(norm) = &instance.embedding_norm {
+                        rms_norm(
+                            &mut scratch.norm[..hidden],
+                            &scratch.x[..hidden],
+                            &norm.values,
+                            instance.rms_epsilon,
+                        );
+                        scratch.x[..hidden].copy_from_slice(&scratch.norm[..hidden]);
+                    }
+                }
             }
         }
         scale_embeddings(
@@ -1685,8 +1700,16 @@ impl Model {
             self.scratch.x[..hidden].copy_from_slice(&self.scratch.norm2[..hidden]);
         } else {
             let Model {
-                instance, scratch, ..
+                instance,
+                scratch,
+                config,
+                ..
             } = self;
+            let post_eps = if config.post_norm_eps > 0.0 {
+                config.post_norm_eps
+            } else {
+                eps
+            };
             let post_norm = instance.layers[index]
                 .post_attn_norm
                 .as_ref()
@@ -1696,7 +1719,7 @@ impl Model {
                 ResidualTarget::Attn,
                 post_norm,
                 hidden,
-                eps,
+                post_eps,
                 scale,
                 round_bf16,
                 |out| {
@@ -1774,8 +1797,16 @@ impl Model {
             }
         } else {
             let Model {
-                instance, scratch, ..
+                instance,
+                scratch,
+                config,
+                ..
             } = self;
+            let post_eps = if config.post_norm_eps > 0.0 {
+                config.post_norm_eps
+            } else {
+                eps
+            };
             let post_norm = instance.layers[index]
                 .post_ffn_norm
                 .as_ref()
@@ -1785,7 +1816,7 @@ impl Model {
                 ResidualTarget::Ffn,
                 post_norm,
                 hidden,
-                eps,
+                post_eps,
                 scale,
                 round_bf16,
                 |out| {
@@ -6316,7 +6347,7 @@ fn prepare_quant_vec_rht64<'a>(
 
 /// Dtypes whose matvec decodes the packed payload on the fly.
 fn decodes_in_matvec(dtype: DType) -> bool {
-    dtype == DType::K6 || dtype.is_nq() || dtype.is_tq() || dtype.is_tc()
+    dtype == DType::K6 || dtype.is_nq() || dtype.is_tq() || dtype.is_tc() || dtype.is_aq()
 }
 
 /// The packed `k6`, `nq4`, `tq` or `tc` payload of `mat`, viewed in place.
@@ -6327,6 +6358,38 @@ fn raw_decoded_weights<'a>(
     let layout = quant_layout(mat.rows, mat.cols, mat.dtype, mat.raw().len())
         .map_err(|message| shape_error(name, message))?;
     let raw = mat.raw();
+    if layout.family == Family::A {
+        let form = mcf::aq_params(mat.dtype)
+            .map(|(form, _)| form)
+            .ok_or_else(|| shape_error(name, format!("unsupported aq4 dtype {}", mat.dtype)))?;
+        let scale_bytes = mat
+            .rows
+            .checked_mul(layout.groups_per_row)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| shape_error(name, "aq4 scale size overflow"))?;
+        let data_bytes_per_row = layout.blocks_per_row * mcf::AQ4_BLOCK_BYTES;
+        let data_bytes = mat
+            .rows
+            .checked_mul(data_bytes_per_row)
+            .ok_or_else(|| shape_error(name, "aq4 data size overflow"))?;
+        let scales = raw
+            .get(layout.scale_off..layout.scale_off + scale_bytes)
+            .ok_or_else(|| shape_error(name, "aq4 scales out of range"))?;
+        let bias = raw
+            .get(layout.bias_off..layout.bias_off + scale_bytes)
+            .ok_or_else(|| shape_error(name, "aq4 bias out of range"))?;
+        let data = raw
+            .get(layout.data_off..layout.data_off + data_bytes)
+            .ok_or_else(|| shape_error(name, "aq4 data out of range"))?;
+        return Ok(DecodedWeights::Aq4(Aq4Weights {
+            data,
+            scales,
+            bias,
+            form,
+            group: layout.group,
+            groups_per_row: layout.groups_per_row,
+        }));
+    }
     if matches!(layout.family, Family::N | Family::T | Family::C) {
         let supers_per_row = layout.blocks_per_row.div_ceil(8);
         let blocks64_per_row = layout.blocks_per_row.div_ceil(2);

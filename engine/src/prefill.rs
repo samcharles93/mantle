@@ -1719,7 +1719,13 @@ fn chunk_forward(
                         }
                         row.copy_from_slice(override_row);
                     }
-                    None => embed_row(&instance.embeddings, tok as usize, row)?,
+                    None => {
+                        embed_row(&instance.embeddings, tok as usize, row)?;
+                        if let Some(norm) = &instance.embedding_norm {
+                            rms_norm(&mut batch.norm[..hidden], row, &norm.values, eps);
+                            row.copy_from_slice(&batch.norm[..hidden]);
+                        }
+                    }
                 }
             }
             scale_embeddings(&mut batch.x[..n * hidden], config, instance.mu_p_scale);
@@ -1830,11 +1836,16 @@ fn chunk_forward(
             stream_write_rows(batch, streams, n)?;
             stream_read_rows(instance, scratch, batch, index, Sublayer::Ffn, n)?;
         } else {
+            let post_eps = if config.post_norm_eps > 0.0 {
+                config.post_norm_eps
+            } else {
+                eps
+            };
             add_block_residual(
                 batch,
                 instance.layers[index].post_attn_norm.as_ref(),
                 n,
-                eps,
+                post_eps,
                 residual_scale(config),
             );
             let (_, ffn_norm) = instance.layers[index]
@@ -1854,11 +1865,16 @@ fn chunk_forward(
         if streams > 0 {
             stream_write_rows(batch, streams, n)?;
         } else {
+            let post_eps = if config.post_norm_eps > 0.0 {
+                config.post_norm_eps
+            } else {
+                eps
+            };
             add_block_residual(
                 batch,
                 instance.layers[index].post_ffn_norm.as_ref(),
                 n,
-                eps,
+                post_eps,
                 residual_scale(config),
             );
         }
@@ -2558,11 +2574,12 @@ fn run_slots_layers(
 
     let mut x_all = vec![0.0f32; n * hidden];
     for (r, &tok) in tokens.iter().enumerate() {
-        embed_row(
-            &instance.embeddings,
-            tok as usize,
-            &mut x_all[r * hidden..(r + 1) * hidden],
-        )?;
+        let row = &mut x_all[r * hidden..(r + 1) * hidden];
+        embed_row(&instance.embeddings, tok as usize, row)?;
+        if let Some(norm) = &instance.embedding_norm {
+            rms_norm(&mut batch.norm[..hidden], row, &norm.values, eps);
+            row.copy_from_slice(&batch.norm[..hidden]);
+        }
     }
     scale_embeddings(&mut x_all, config, instance.mu_p_scale);
 
@@ -2792,11 +2809,16 @@ fn finish_layer_post_attn_and_ffn(
 ) -> Result<(), ForwardError> {
     let hidden = batch.hidden;
     let eps = instance.rms_epsilon;
+    let post_eps = if config.post_norm_eps > 0.0 {
+        config.post_norm_eps
+    } else {
+        eps
+    };
     add_block_residual(
         batch,
         instance.layers[index].post_attn_norm.as_ref(),
         n,
-        eps,
+        post_eps,
         residual_scale(config),
     );
     let (_, ffn_norm) = instance.layers[index]
@@ -2816,7 +2838,7 @@ fn finish_layer_post_attn_and_ffn(
         batch,
         instance.layers[index].post_ffn_norm.as_ref(),
         n,
-        eps,
+        post_eps,
         residual_scale(config),
     );
     Ok(())
@@ -5108,6 +5130,7 @@ mod tests {
                     rotary_dim: head_dim,
                     head_count_kv: vec![kv_heads, kv_heads],
                     rms_epsilon: 1e-6,
+                    post_norm_eps: 0.0,
                     rope_freq_base: 10000.0,
                     rope_freq_base_local: 0.0,
                     rope_scaling: None,

@@ -24,8 +24,9 @@ use mantle_model::modelspec::{
     ArchSpec, BlockSource, afmoe_spec, falcon_h1_spec, gemma_spec, gemma3_conditional_spec,
     gemma3_spec, gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec, granite_spec, inkling2_spec,
     lfm2_moe_spec, lfm2_spec, lfm3_omni_spec, lfm3_spec, lfm3_vl_spec, llama_spec,
-    minicpm5_moe_spec, mistral_spec, mistral3_spec, nemotron_labs_sigma_spec, qwen3_spec,
-    qwen4_moe_spec, qwen4_mtp_spec, qwen35_moe_spec, qwen35_spec, smol_lm3_spec, zaya_spec,
+    minicpm5_moe_spec, mistral_spec, mistral3_spec, muse_glimmer_spec, nemotron_labs_sigma_spec,
+    qwen3_spec, qwen4_moe_spec, qwen4_mtp_spec, qwen35_moe_spec, qwen35_spec, smol_lm3_spec,
+    zaya_spec,
 };
 use mcf::DType;
 
@@ -215,6 +216,12 @@ fn entries() -> Vec<Entry> {
             spec: zaya_spec,
             profile: Profile::ZayaCca,
             notes: "CCA + EDA top-1 skip MoE + self-speculative diffusion (`zaya_diffusion`, CPU token path)",
+        },
+        Entry {
+            spec_fn: "muse_glimmer_spec",
+            spec: muse_glimmer_spec,
+            profile: Profile::RingKv,
+            notes: "Sliding + full NoPE + attn gate + `post_norm_eps` + scaleless embed/QK norm",
         },
     ]
 }
@@ -454,6 +461,7 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
                 vec![kv_heads]
             },
             rms_epsilon: 1e-6,
+            post_norm_eps: 0.0,
             rope_freq_base: 10000.0,
             rope_freq_base_local: 0.0,
             rope_scaling: None,

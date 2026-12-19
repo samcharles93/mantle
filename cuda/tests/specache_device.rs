@@ -100,6 +100,7 @@ fn synthetic_gqa_instance(
         rotary_dim: head_dim,
         head_count_kv: vec![head_kv; n_layers],
         rms_epsilon: 1e-6,
+        post_norm_eps: 0.0,
         rope_freq_base: 10_000.0,
         rope_freq_base_local: 10_000.0,
         rope_scaling: None,

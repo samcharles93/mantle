@@ -118,7 +118,8 @@ pub use nq::{
     encode_nq_tensor_weighted, is_nq_dtype, nq_dtype, nq_group, nq_name, nq_payload_layout_for,
 };
 pub use quant_encode::{
-    encode_k_tensor, encode_q_tensor, k_dtype_for_bits, q_dtype_for_bits, quant_code_range,
+    encode_k_tensor, encode_q_tensor, k_dtype_for_bits, pack_q8_packed, q_dtype_for_bits,
+    quant_code_range,
 };
 pub use quant_payload::{
     QUANT_BLOCK_SIZE, QUANT_SUPER_BLOCKS, QUANT_SUPER_SIZE, align64, quant_payload_size,

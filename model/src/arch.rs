@@ -17,8 +17,9 @@ use crate::modelspec::{
     ArchSpec, afmoe_spec, falcon_h1_spec, gemma_spec, gemma3_conditional_spec, gemma3_spec,
     gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec, granite_spec, inkling2_spec, lfm2_moe_spec,
     lfm2_spec, lfm3_omni_spec, lfm3_spec, lfm3_vl_spec, llama_spec, minicpm5_moe_spec,
-    mistral_spec, mistral3_spec, nemotron_labs_sigma_spec, qwen3_spec, qwen4_moe_spec,
-    qwen35_moe_spec, qwen35_moe_spec_prefixed, qwen35_spec, smol_lm3_spec, zaya_spec,
+    mistral_spec, mistral3_spec, muse_glimmer_spec, nemotron_labs_sigma_spec, qwen3_spec,
+    qwen4_moe_spec, qwen35_moe_spec, qwen35_moe_spec_prefixed, qwen35_spec, smol_lm3_spec,
+    zaya_spec,
 };
 
 /// Deserializes `T`, turning JSON `null` into `T::default()`.
@@ -447,6 +448,14 @@ pub struct HFConfig {
     pub attn_logit_softcapping: f64,
     #[serde(default, deserialize_with = "null_or")]
     pub final_logit_softcapping: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub post_norm_eps: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub qk_scale_factor: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub output_multiplier: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub layer_rope_theta: Vec<f64>,
 
     #[serde(default, deserialize_with = "null_or")]
     pub embedding_multiplier: f64,
@@ -1374,6 +1383,12 @@ fn merge_text_config_missing(cfg: &mut HFConfig, root: &Value) -> Result<(), Mod
 
     fill_positive_float!(attn_logit_softcapping);
     fill_positive_float!(final_logit_softcapping);
+    fill_positive_float!(post_norm_eps);
+    fill_positive_float!(qk_scale_factor);
+    fill_positive_float!(output_multiplier);
+    if cfg.layer_rope_theta.is_empty() && !text.layer_rope_theta.is_empty() {
+        cfg.layer_rope_theta = text.layer_rope_theta.clone();
+    }
     // Gemma 3 and Gemma 4 keep `hidden_activation` under `text_config`; missing
     // the merge left them on the SiLU default instead of gelu_pytorch_tanh.
     if cfg.hidden_activation.is_empty() && !text.hidden_activation.is_empty() {
@@ -1816,6 +1831,9 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
     }
     if has_arch("afmoe") {
         return Ok(afmoe_spec());
+    }
+    if has_arch("muse_glimmer") || has_arch("museglimmer") {
+        return Ok(muse_glimmer_spec());
     }
     if has_arch("gemma4") {
         if cfg.embedding_multiplier == 0.0 && cfg.hidden_size > 0 {

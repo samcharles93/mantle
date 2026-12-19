@@ -641,6 +641,30 @@ impl RowByteLayout {
                     count: 2,
                 })
             }
+            Family::A => {
+                let scale_len = layout.groups_per_row.checked_mul(2)?;
+                let data_len = bpr.checked_mul(mcf::AQ4_BLOCK_BYTES)?;
+                Some(Self {
+                    planes: [
+                        RowPlane {
+                            base: layout.scale_off,
+                            stride: scale_len,
+                            len: scale_len,
+                        },
+                        RowPlane {
+                            base: layout.bias_off,
+                            stride: scale_len,
+                            len: scale_len,
+                        },
+                        RowPlane {
+                            base: layout.data_off,
+                            stride: data_len,
+                            len: data_len,
+                        },
+                    ],
+                    count: 3,
+                })
+            }
         }
     }
 

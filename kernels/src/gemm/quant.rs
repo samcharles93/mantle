@@ -434,6 +434,9 @@ pub fn build_quant_cache(w: &QuantMat<'_>) -> Result<BuiltQuantCache, String> {
         crate::gemm::layout::Family::C => {
             return Err("quant cache: tc* decodes in RHT-64 basis on the fly".into());
         }
+        crate::gemm::layout::Family::A => {
+            return Err("quant cache: aq4* decodes on the fly".into());
+        }
         crate::gemm::layout::Family::G => {
             for r in 0..w.rows {
                 for b in 0..layout.blocks_per_row {
@@ -2412,6 +2415,12 @@ pub fn dequantize_row(dst: &mut [f32], w: &QuantMat<'_>, row: usize) -> Result<(
         return Err("quantized row out of range or destination too short".into());
     }
     let layout = quant_layout(w.rows, w.cols, w.dtype, w.raw.len())?;
+    if layout.family == Family::A {
+        let aq_layout = mcf::aq_payload_layout_for(&[w.rows as u64, w.cols as u64], w.dtype)
+            .map_err(|e| e.to_string())?;
+        return mcf::decode_aq_row(w.raw, &aq_layout, row, &mut dst[..w.cols])
+            .map_err(|e| e.to_string());
+    }
     if layout.family == Family::C {
         let tc_layout = mcf::tc_payload_layout_for(&[w.rows as u64, w.cols as u64], w.dtype)
             .map_err(|e| e.to_string())?;
@@ -5670,6 +5679,35 @@ mod block_major_tests {
                 wrong_rel > 0.5,
                 "{dtype} discrimination wrong_rel={wrong_rel}"
             );
+        }
+    }
+
+    #[test]
+    fn dequantize_row_matches_mcf_for_both_aq4_forms() {
+        for form in [mcf::AqForm::Offset, mcf::AqForm::Min] {
+            let dtype = mcf::aq_dtype(form);
+            let rows = 3;
+            let cols = 256;
+            let values: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 19 + 7) % 97) as f32 / 48.0 - 1.0) * 0.8)
+                .collect();
+            let payload = mcf::encode_aq_tensor(&values, rows, cols, dtype).expect("encode aq");
+            let aq_layout = mcf::aq_payload_layout_for(&[rows as u64, cols as u64], dtype).unwrap();
+            let w = QuantMat {
+                rows,
+                cols,
+                dtype,
+                raw: &payload,
+                cache: None,
+                packed4x8: None,
+            };
+            let mut got = vec![0.0f32; cols];
+            let mut want = vec![0.0f32; cols];
+            for r in 0..rows {
+                dequantize_row(&mut got, &w, r).expect("dequantize");
+                mcf::decode_aq_row(&payload, &aq_layout, r, &mut want).expect("mcf decode");
+                assert_eq!(got, want, "{dtype} row {r}");
+            }
         }
     }
 }

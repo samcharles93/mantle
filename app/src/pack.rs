@@ -10,15 +10,15 @@ use std::path::{Path, PathBuf};
 
 use clap::{ArgAction, Args};
 use mcf::{
-    AUDIO_TOKENIZER_VERSION, Arch, AuxEntryRecord, AuxKind, CALIBRATION_ENTRY_NAME, CT_GIDX_SUFFIX,
-    CT_PACKED_SUFFIX, CT_SCALE_SUFFIX, CT_SHAPE_SUFFIX, CT_ZERO_SUFFIX, CompressedTensorsScheme,
-    CompressedTensorsTensor, DType, ExpertFormat, ExpertTensor, ExtrasValue,
-    FLAG_TENSOR_DATA_ALIGNED64, ModelInfo, Provenance, QuantDomain, QuantRecord, SafetensorsModel,
-    SectionType, SectionWriter, TensorIndexRecord, Writer, bf16_from_f32, bf16_to_f32,
-    compressed_tensors_module, dequantize_experts_to_bf16, encode_audio_tokenizer_section,
-    encode_model_info, encode_native_experts, encode_quant_info_section, float32_to_fp16,
-    fp16_to_f32, gq_params, parse_compressed_tensors_scheme, sha256_hex,
-    transcode_compressed_tensors,
+    AUDIO_TOKENIZER_VERSION, AqForm, Arch, AuxEntryRecord, AuxKind, CALIBRATION_ENTRY_NAME,
+    CT_GIDX_SUFFIX, CT_PACKED_SUFFIX, CT_SCALE_SUFFIX, CT_SHAPE_SUFFIX, CT_ZERO_SUFFIX,
+    CompressedTensorsScheme, CompressedTensorsTensor, DType, ExpertFormat, ExpertTensor,
+    ExtrasValue, FLAG_TENSOR_DATA_ALIGNED64, ModelInfo, Provenance, QuantDomain, QuantRecord,
+    SafetensorsModel, SectionType, SectionWriter, TensorIndexRecord, Writer, aq_dtype,
+    bf16_from_f32, bf16_to_f32, compressed_tensors_module, dequantize_experts_to_bf16,
+    encode_audio_tokenizer_section, encode_model_info, encode_native_experts,
+    encode_quant_info_section, float32_to_fp16, fp16_to_f32, gq_params, pack_aq_packed,
+    pack_q8_packed, parse_compressed_tensors_scheme, sha256_hex, transcode_compressed_tensors,
 };
 
 use crate::split_out::SplitTracker;
@@ -406,6 +406,15 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
     if scheme.is_some() && !align64_ok {
         return fail("mcf: pack: compressed-tensors import needs 64-byte tensor alignment");
     }
+    if scheme.is_none()
+        && !align64_ok
+        && st
+            .sorted_names()
+            .iter()
+            .any(|name| glimmer_quant_import(&st, name).is_some())
+    {
+        return fail("mcf: pack: packed aq4/q8 import needs 64-byte tensor alignment");
+    }
     if !opts.dequant_experts
         && !align64_ok
         && st
@@ -512,6 +521,7 @@ fn write_tensors(
     let mut td = w.begin_section(SectionType::TENSOR_DATA, TENSOR_DATA_VERSION)?;
     let (mut dedup_count, mut dedup_bytes) = (0usize, 0u64);
     let mut experts = ExpertCounts::default();
+    let mut glimmer_counts = GlimmerQuantCounts::default();
     let mut in_buf = vec![0u8; CHUNK];
     let mut out_buf = vec![0u8; CHUNK];
 
@@ -569,6 +579,59 @@ fn write_tensors(
                 },
             );
             continue;
+        }
+
+        if scheme.is_none() {
+            if is_glimmer_quant_companion(st, name) {
+                continue;
+            }
+            if let Some(import) = glimmer_quant_import(st, name) {
+                let transcoded = transcode_glimmer_module(st, &import)
+                    .map_err(|e| PackError(format!("mcf: pack: {name}: {e}")))?;
+                let align = opts.align.max(64);
+                if tracker.needs_roll(
+                    td.current_abs_offset()?,
+                    align,
+                    transcoded.payload.len() as u64,
+                ) {
+                    td.end()?;
+                    w = tracker.advance_shard(w)?;
+                    td = w.begin_section(SectionType::TENSOR_DATA, TENSOR_DATA_VERSION)?;
+                    if opts.dedup {
+                        dedup = Some(Deduper::new(fs::File::open(tracker.current_path())?));
+                    }
+                }
+                td.align(align)?;
+                let offset = td.current_abs_offset()?;
+                td.write_all(&transcoded.payload)?;
+                tracker.record_tensor(transcoded.dtype);
+                records.push(TensorIndexRecord {
+                    name: transcoded.name.clone(),
+                    dtype: transcoded.dtype,
+                    shape: vec![transcoded.rows as u64, transcoded.cols as u64],
+                    shard_index: tracker.current_shard(),
+                    data_off: offset,
+                    data_size: transcoded.payload.len() as u64,
+                });
+                quant.insert(
+                    transcoded.name,
+                    QuantRecord {
+                        tensor_index: 0,
+                        method: transcoded.dtype.0 as u8,
+                        domain: QuantDomain::Weights as u8,
+                        block_size: transcoded.block_size,
+                        super_size: 0,
+                        min_clip: 0.0,
+                        max_clip: 0.0,
+                    },
+                );
+                match import {
+                    GlimmerQuant::Aq4Offset { .. } => glimmer_counts.aq4_offset += 1,
+                    GlimmerQuant::Aq4Min { .. } => glimmer_counts.aq4_min += 1,
+                    GlimmerQuant::Q8 { .. } => glimmer_counts.q8 += 1,
+                }
+                continue;
+            }
         }
 
         // Inkling-2-Mini NVFP4 and MXFP8 experts are one stacked tensor plus
@@ -717,6 +780,12 @@ fn write_tensors(
             let pct = 100.0 * processed as f64 / total as f64;
             eprintln!("pack: {processed}/{total} tensors ({pct:.1}%)");
         }
+    }
+    if glimmer_counts.total() > 0 {
+        eprintln!(
+            "pack: imported {} aq4-256, {} aq4m-32, {} q8 packed tensors",
+            glimmer_counts.aq4_offset, glimmer_counts.aq4_min, glimmer_counts.q8
+        );
     }
     if experts.native > 0 {
         eprintln!(
@@ -1420,6 +1489,179 @@ struct ExpertCounts {
     dequantised: usize,
     nvfp4: usize,
     mxfp8: usize,
+}
+
+#[derive(Default)]
+struct GlimmerQuantCounts {
+    aq4_offset: usize,
+    aq4_min: usize,
+    q8: usize,
+}
+
+impl GlimmerQuantCounts {
+    fn total(&self) -> usize {
+        self.aq4_offset + self.aq4_min + self.q8
+    }
+}
+
+enum GlimmerQuant {
+    Aq4Offset { prefix: String },
+    Aq4Min { prefix: String },
+    Q8 { prefix: String },
+}
+
+fn glimmer_quant_import(st: &SafetensorsModel, name: &str) -> Option<GlimmerQuant> {
+    if let Some(prefix) = name.strip_suffix(".weight_packed") {
+        let packed = st.tensor(name)?;
+        if !packed.info.dtype.eq_ignore_ascii_case("U8") || packed.info.shape.len() != 2 {
+            return None;
+        }
+        let scale = st.tensor(&format!("{prefix}.weight_scale"))?;
+        if !scale.info.dtype.eq_ignore_ascii_case("F16") || scale.info.shape.len() != 2 {
+            return None;
+        }
+        if let Some(offset) = st.tensor(&format!("{prefix}.weight_offset"))
+            && offset.info.dtype.eq_ignore_ascii_case("F16")
+            && offset.info.shape == scale.info.shape
+        {
+            return Some(GlimmerQuant::Aq4Offset {
+                prefix: prefix.to_string(),
+            });
+        }
+        if let Some(min) = st.tensor(&format!("{prefix}.weight_min"))
+            && min.info.dtype.eq_ignore_ascii_case("F16")
+            && min.info.shape == scale.info.shape
+        {
+            return Some(GlimmerQuant::Aq4Min {
+                prefix: prefix.to_string(),
+            });
+        }
+        return None;
+    }
+    if let Some(prefix) = name.strip_suffix(".weight") {
+        let weight = st.tensor(name)?;
+        if !weight.info.dtype.eq_ignore_ascii_case("I8") || weight.info.shape.len() != 2 {
+            return None;
+        }
+        let scale = st.tensor(&format!("{prefix}.weight_scale"))?;
+        if !scale.info.dtype.eq_ignore_ascii_case("F16") || scale.info.shape.len() != 2 {
+            return None;
+        }
+        return Some(GlimmerQuant::Q8 {
+            prefix: prefix.to_string(),
+        });
+    }
+    None
+}
+
+fn is_glimmer_quant_companion(st: &SafetensorsModel, name: &str) -> bool {
+    for suffix in [".weight_scale", ".weight_offset", ".weight_min"] {
+        if let Some(prefix) = name.strip_suffix(suffix) {
+            return glimmer_quant_import(st, &format!("{prefix}.weight_packed")).is_some()
+                || (suffix == ".weight_scale"
+                    && glimmer_quant_import(st, &format!("{prefix}.weight")).is_some());
+        }
+    }
+    false
+}
+
+fn read_f16_vec(tensor: &mcf::SafetensorsTensorRef) -> Result<Vec<u16>, String> {
+    let raw = tensor.read_all().map_err(|e| e.to_string())?;
+    if !raw.len().is_multiple_of(2) {
+        return Err("odd byte count in F16 tensor".to_string());
+    }
+    Ok(raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| u16::from_le_bytes(b))
+        .collect())
+}
+
+struct TranscodedGlimmerTensor {
+    name: String,
+    dtype: DType,
+    block_size: u16,
+    payload: Vec<u8>,
+    rows: usize,
+    cols: usize,
+}
+
+fn transcode_glimmer_module(
+    st: &SafetensorsModel,
+    import: &GlimmerQuant,
+) -> Result<TranscodedGlimmerTensor, String> {
+    let require = |suffix: &str, prefix: &str| {
+        let name = format!("{prefix}{suffix}");
+        st.tensor(&name)
+            .ok_or_else(|| format!("safetensors: tensor not found: {name}"))
+    };
+    match import {
+        GlimmerQuant::Aq4Offset { prefix } | GlimmerQuant::Aq4Min { prefix } => {
+            let (form, bias_suffix, group) = match import {
+                GlimmerQuant::Aq4Offset { .. } => (AqForm::Offset, ".weight_offset", 256usize),
+                GlimmerQuant::Aq4Min { .. } => (AqForm::Min, ".weight_min", 32usize),
+                GlimmerQuant::Q8 { .. } => unreachable!(),
+            };
+            let packed_ref = require(".weight_packed", prefix)?;
+            let scale_ref = require(".weight_scale", prefix)?;
+            let bias_ref = require(bias_suffix, prefix)?;
+            let rows = usize::try_from(packed_ref.info.shape[0])
+                .map_err(|_| "aq4 rows overflow".to_string())?;
+            let half_cols = usize::try_from(packed_ref.info.shape[1])
+                .map_err(|_| "aq4 cols overflow".to_string())?;
+            let cols = half_cols
+                .checked_mul(2)
+                .ok_or_else(|| "aq4 cols overflow".to_string())?;
+            let want_scale_shape = [rows as i64, cols.div_ceil(group) as i64];
+            if scale_ref.info.shape != want_scale_shape || bias_ref.info.shape != want_scale_shape {
+                return Err(format!(
+                    "aq4 scale/bias shape {:?} mismatch for [{rows}, {cols}] g={group}",
+                    scale_ref.info.shape
+                ));
+            }
+            let packed = packed_ref.read_all().map_err(|e| e.to_string())?;
+            let scales = read_f16_vec(scale_ref)?;
+            let bias = read_f16_vec(bias_ref)?;
+            let dtype = aq_dtype(form);
+            let payload = pack_aq_packed(dtype, &scales, &bias, &packed, rows, cols)
+                .map_err(|e| e.to_string())?;
+            Ok(TranscodedGlimmerTensor {
+                name: format!("{prefix}.weight"),
+                dtype,
+                block_size: group as u16,
+                payload,
+                rows,
+                cols,
+            })
+        }
+        GlimmerQuant::Q8 { prefix } => {
+            let weight_ref = require(".weight", prefix)?;
+            let scale_ref = require(".weight_scale", prefix)?;
+            let rows = usize::try_from(weight_ref.info.shape[0])
+                .map_err(|_| "q8 rows overflow".to_string())?;
+            let cols = usize::try_from(weight_ref.info.shape[1])
+                .map_err(|_| "q8 cols overflow".to_string())?;
+            if scale_ref.info.shape != [rows as i64, cols.div_ceil(32) as i64] {
+                return Err(format!(
+                    "q8 scale shape {:?} mismatch for [{rows}, {cols}]",
+                    scale_ref.info.shape
+                ));
+            }
+            let raw = weight_ref.read_all().map_err(|e| e.to_string())?;
+            let codes: Vec<i8> = raw.into_iter().map(|b| b as i8).collect();
+            let scales = read_f16_vec(scale_ref)?;
+            let payload = pack_q8_packed(rows, cols, &codes, &scales).map_err(|e| e.to_string())?;
+            Ok(TranscodedGlimmerTensor {
+                name: format!("{prefix}.weight"),
+                dtype: DType::Q8,
+                block_size: 32,
+                payload,
+                rows,
+                cols,
+            })
+        }
+    }
 }
 
 /// An Inkling-2-Mini expert tensor and the companions its format needs.
@@ -2486,6 +2728,191 @@ mod tests {
         let file = mcf::File::open(&out).expect("open");
         assert!(file.section(SectionType::SPLIT_MANIFEST).is_none());
         assert!(file.header().minor < mcf::SPLIT_MIN_MINOR);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn glimmer_packed_quant_imports_losslessly_across_all_three_schemes() {
+        let dir = std::env::temp_dir().join(format!("mantle-glimmer-pack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let f16_bytes =
+            |vals: &[u16]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+
+        // 1) fractional_q4 -> aq4-256: [2, 256]
+        let fq_rows = 2usize;
+        let fq_cols = 256usize;
+        let fq_packed: Vec<u8> = (0..fq_rows * (fq_cols / 2))
+            .map(|i| (((i * 5) % 16) as u8) | ((((i * 7 + 3) % 16) as u8) << 4))
+            .collect();
+        let fq_scales = vec![float32_to_fp16(0.25), float32_to_fp16(0.5)];
+        let fq_offsets = vec![float32_to_fp16(-7.5), float32_to_fp16(-6.25)];
+
+        // 2) int4_affine -> aq4m-32: [2, 64]
+        let aff_rows = 2usize;
+        let aff_cols = 64usize;
+        let aff_packed: Vec<u8> = (0..aff_rows * (aff_cols / 2))
+            .map(|i| (((i * 3) % 16) as u8) | ((((i * 11 + 1) % 16) as u8) << 4))
+            .collect();
+        let aff_scales: Vec<u16> = (0..4)
+            .map(|i| float32_to_fp16(0.1 * (i + 1) as f32))
+            .collect();
+        let aff_mins: Vec<u16> = (0..4)
+            .map(|i| float32_to_fp16(-0.5 - 0.1 * i as f32))
+            .collect();
+
+        // 3) int8_symmetric -> q8: [2, 64]
+        let q8_rows = 2usize;
+        let q8_cols = 64usize;
+        let q8_codes: Vec<u8> = (0..q8_rows * q8_cols)
+            .map(|i| (((i % 255) as i32 - 127) as i8) as u8)
+            .collect();
+        let q8_scales: Vec<u16> = (0..4)
+            .map(|i| float32_to_fp16(0.02 * (i + 1) as f32))
+            .collect();
+
+        // 4) BF16 norm
+        let norm_bytes: Vec<u8> = [0.25f32, -0.5]
+            .into_iter()
+            .flat_map(|v| bf16_from_f32(v).to_le_bytes())
+            .collect();
+
+        write_st(
+            &dir.join("model.safetensors"),
+            &[
+                (
+                    "lm_head.weight_packed",
+                    "U8",
+                    vec![fq_rows as u64, (fq_cols / 2) as u64],
+                    fq_packed.clone(),
+                ),
+                (
+                    "lm_head.weight_scale",
+                    "F16",
+                    vec![fq_rows as u64, 1],
+                    f16_bytes(&fq_scales),
+                ),
+                (
+                    "lm_head.weight_offset",
+                    "F16",
+                    vec![fq_rows as u64, 1],
+                    f16_bytes(&fq_offsets),
+                ),
+                (
+                    "vision.q_proj.weight_packed",
+                    "U8",
+                    vec![aff_rows as u64, (aff_cols / 2) as u64],
+                    aff_packed.clone(),
+                ),
+                (
+                    "vision.q_proj.weight_scale",
+                    "F16",
+                    vec![aff_rows as u64, 2],
+                    f16_bytes(&aff_scales),
+                ),
+                (
+                    "vision.q_proj.weight_min",
+                    "F16",
+                    vec![aff_rows as u64, 2],
+                    f16_bytes(&aff_mins),
+                ),
+                (
+                    "vision.v_proj.weight",
+                    "I8",
+                    vec![q8_rows as u64, q8_cols as u64],
+                    q8_codes.clone(),
+                ),
+                (
+                    "vision.v_proj.weight_scale",
+                    "F16",
+                    vec![q8_rows as u64, 2],
+                    f16_bytes(&q8_scales),
+                ),
+                (
+                    "model.language_model.norm.weight",
+                    "BF16",
+                    vec![2],
+                    norm_bytes,
+                ),
+            ],
+        );
+        fs::write(dir.join("config.json"), br#"{"model_type":"muse_glimmer"}"#).unwrap();
+
+        let out = dir.join("glimmer.mcf");
+        pack(&PackOptions {
+            input_dir: dir.clone(),
+            model_path: dir.join("model.safetensors"),
+            output: out.clone(),
+            dedup: false,
+            align: 64,
+            cast: Cast::Keep,
+            include_resources: true,
+            dequant_experts: false,
+            extra_weights: Vec::new(),
+            progress_every: 50,
+            resources: Resources::default(),
+            audio_tokenizer_dir: None,
+            include_integrity: true,
+            source_repo: None,
+            source_rev: None,
+            model_name: None,
+            split_size: None,
+        })
+        .expect("pack glimmer");
+
+        let mf = mantle_engine::model::ModelFile::map(&out).expect("map");
+        assert_eq!(mf.tensor_count(), 4);
+        assert_eq!(
+            mf.tensor("lm_head.weight").unwrap().dtype,
+            aq_dtype(AqForm::Offset)
+        );
+        assert_eq!(
+            mf.tensor("vision.q_proj.weight").unwrap().dtype,
+            aq_dtype(AqForm::Min)
+        );
+        assert_eq!(mf.tensor("vision.v_proj.weight").unwrap().dtype, DType::Q8);
+        assert_eq!(
+            mf.tensor("model.language_model.norm.weight").unwrap().dtype,
+            DType::BF16
+        );
+
+        // Verify bit-exact decode against Glimmer's formulas.
+        let lm_raw = mf.bytes("lm_head.weight").unwrap();
+        let lm_layout =
+            mcf::aq_payload_layout_for(&[fq_rows as u64, fq_cols as u64], aq_dtype(AqForm::Offset))
+                .unwrap();
+        let mut decoded = vec![0.0f32; fq_cols];
+        for r in 0..fq_rows {
+            mcf::decode_aq_row(lm_raw, &lm_layout, r, &mut decoded).unwrap();
+            let s = fp16_to_f32(fq_scales[r]);
+            let o = fp16_to_f32(fq_offsets[r]);
+            for c in 0..fq_cols {
+                let byte = fq_packed[r * (fq_cols / 2) + c / 2];
+                let q = if c % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                let want = (f32::from(q) + o) * s;
+                assert_eq!(decoded[c], want, "aq4-256 r{r} c{c}");
+            }
+        }
+
+        let vp_raw = mf.bytes("vision.q_proj.weight").unwrap();
+        let vp_layout =
+            mcf::aq_payload_layout_for(&[aff_rows as u64, aff_cols as u64], aq_dtype(AqForm::Min))
+                .unwrap();
+        let mut vp_dec = vec![0.0f32; aff_cols];
+        for r in 0..aff_rows {
+            mcf::decode_aq_row(vp_raw, &vp_layout, r, &mut vp_dec).unwrap();
+            for c in 0..aff_cols {
+                let g = c / 32;
+                let s = fp16_to_f32(aff_scales[r * 2 + g]);
+                let m = fp16_to_f32(aff_mins[r * 2 + g]);
+                let byte = aff_packed[r * (aff_cols / 2) + c / 2];
+                let q = if c % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                let want = f32::from(q) * s + m;
+                assert_eq!(vp_dec[c], want, "aq4m-32 r{r} c{c}");
+            }
+        }
+
         fs::remove_dir_all(&dir).ok();
     }
 }

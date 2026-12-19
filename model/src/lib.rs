@@ -26,7 +26,7 @@ pub use inventory::{LayerGeometry, TensorInventory, TensorWidth, is_expert_compa
 pub use modelspec::{
     ArchNames, ArchSpec, BlockSource, ExpertFn, InklingNames, MixerNames, MoEActivationKind,
     MoEExpertLayout, MtpInputNames, NameFn, NameListFn, NgramEmbedNames, OutputFn, QsaIndexerNames,
-    RouterScoreKind, StreamNames, ZayaNames, zaya_spec,
+    RouterScoreKind, StreamNames, ZayaNames, muse_glimmer_spec, zaya_spec,
 };
 pub use processor::{
     ImageProcessorConfig, ProcessorConfig, ProcessorFeatureExtractor, ProcessorSize,

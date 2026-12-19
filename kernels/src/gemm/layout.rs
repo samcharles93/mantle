@@ -5,9 +5,10 @@
 //! them.
 
 use mcf::{
-    DType, TC_BLOCK_SIZE, TQ_SUPER_BYTES, TQ_SUPER_SIZE, bf16_to_f32, decode_tc_block_codes,
-    decode_tq_super, fp16_to_f32, gq_payload_layout_for, nq_payload_layout_for, quant_payload_size,
-    tc_block_bytes, tc_payload_layout_for, tq_payload_layout_for,
+    AQ4_BLOCK_BYTES, AQ4_BLOCK_SIZE, DType, TC_BLOCK_SIZE, TQ_SUPER_BYTES, TQ_SUPER_SIZE,
+    aq_payload_layout_for, bf16_to_f32, decode_aq4_block, decode_tc_block_codes, decode_tq_super,
+    fp16_to_f32, gq_payload_layout_for, nq_payload_layout_for, quant_payload_size, tc_block_bytes,
+    tc_payload_layout_for, tq_payload_layout_for,
 };
 
 /// Elements per quantization block.
@@ -49,6 +50,9 @@ pub enum Family {
     /// Per-group bf16 scale and cyclic 10-bit shift-register trellis codes over
     /// block-64 RHT coordinates (`tc2-*`, `tc3-*`).
     C,
+    /// Asymmetric 4-bit unsigned codes with per-group f16 scale and bias
+    /// (`aq4-256`, `aq4m-32`).
+    A,
 }
 
 /// Small, plain data: `Copy` so a group of matrices can hold one layout each in
@@ -63,7 +67,9 @@ pub struct QuantLayout {
     pub scale_count: usize,
     pub sub_scale_off: usize,
     pub sub_scale_count: usize,
-    /// gq*, nq4 and tq: columns per group.
+    /// aq4*: offset of the per-group f16 bias/min region (`0` for other families).
+    pub bias_off: usize,
+    /// gq*, nq4, tq, tc*, aq4*: columns per group.
     pub group: usize,
     /// gq*, nq4 and tq: groups per row.
     pub groups_per_row: usize,
@@ -92,6 +98,28 @@ pub fn quant_layout(
         return Err("unsupported quant dtype".into());
     }
     let to_usize = |v: u64| usize::try_from(v).map_err(|_| "quant payload too large".to_string());
+    if dtype.is_aq() {
+        let shape = [rows as u64, cols as u64];
+        let layout = aq_payload_layout_for(&shape, dtype).map_err(|e| e.to_string())?;
+        if layout.total_bytes != raw_len as u64 {
+            return Err("quant payload size mismatch".into());
+        }
+        return Ok(QuantLayout {
+            family: Family::A,
+            bits: 4,
+            blocks_per_row: to_usize(layout.blocks_per_row)?,
+            block_data_bytes: AQ4_BLOCK_BYTES,
+            scale_off: 0,
+            scale_count: to_usize(layout.scale_bytes / 2)?,
+            sub_scale_off: 0,
+            sub_scale_count: 0,
+            bias_off: to_usize(layout.bias_off)?,
+            group: layout.group as usize,
+            groups_per_row: to_usize(layout.groups_per_row)?,
+            data_off: to_usize(layout.data_off)?,
+            data_bytes: to_usize(layout.data_bytes)?,
+        });
+    }
     if dtype.is_tc() {
         let shape = [rows as u64, cols as u64];
         let layout = tc_payload_layout_for(&shape, dtype).map_err(|e| e.to_string())?;
@@ -103,10 +131,11 @@ pub fn quant_layout(
             bits: layout.bits as usize,
             blocks_per_row: to_usize(layout.blocks_per_row)?,
             block_data_bytes: 0,
-            scale_off: to_usize(layout.scale_off)?,
+            scale_off: 0,
             scale_count: to_usize(layout.scale_bytes / 2)?,
             sub_scale_off: 0,
             sub_scale_count: 0,
+            bias_off: 0,
             group: layout.group as usize,
             groups_per_row: to_usize(layout.groups_per_row)?,
             data_off: to_usize(layout.data_off)?,
@@ -124,10 +153,11 @@ pub fn quant_layout(
             bits: 2,
             blocks_per_row: to_usize(layout.blocks_per_row)?,
             block_data_bytes: 0,
-            scale_off: to_usize(layout.scale_off)?,
+            scale_off: 0,
             scale_count: to_usize(layout.scale_bytes / 2)?,
             sub_scale_off: 0,
             sub_scale_count: 0,
+            bias_off: 0,
             group: layout.group as usize,
             groups_per_row: to_usize(layout.groups_per_row)?,
             data_off: to_usize(layout.data_off)?,
@@ -150,10 +180,11 @@ pub fn quant_layout(
             bits: layout.bits as usize,
             blocks_per_row: to_usize(layout.blocks_per_row)?,
             block_data_bytes: to_usize(layout.block_data_bytes)?,
-            scale_off: to_usize(layout.scale_off)?,
+            scale_off: 0,
             scale_count: to_usize(layout.scale_bytes / 2)?,
             sub_scale_off: 0,
             sub_scale_count: 0,
+            bias_off: 0,
             group: layout.group as usize,
             groups_per_row: to_usize(layout.groups_per_row)?,
             data_off: to_usize(layout.data_off)?,
@@ -198,6 +229,7 @@ pub fn quant_layout(
         scale_count: total_blocks,
         sub_scale_off: 0,
         sub_scale_count: 0,
+        bias_off: 0,
         group: 0,
         groups_per_row: 0,
         data_off: 0,
@@ -281,7 +313,7 @@ pub fn packed4_row_scales(layout: &QuantLayout, raw: &[u8], row: usize, out: &mu
                 sb += 1;
             }
         }
-        Family::G | Family::N | Family::T | Family::C => {
+        Family::G | Family::N | Family::T | Family::C | Family::A => {
             let gpr = layout.groups_per_row;
             let blocks_per_group = layout.group / 32;
             if blocks_per_group == 0 {
@@ -289,7 +321,12 @@ pub fn packed4_row_scales(layout: &QuantLayout, raw: &[u8], row: usize, out: &mu
             }
             let mut g = 0;
             while g * blocks_per_group < bpr {
-                let s = bf16_to_f32(u16_at((row * gpr + g) * 2));
+                let raw_s = u16_at((row * gpr + g) * 2);
+                let s = if layout.family == Family::A {
+                    fp16_to_f32(raw_s)
+                } else {
+                    bf16_to_f32(raw_s)
+                };
                 let start = g * blocks_per_group;
                 let stop = ((g + 1) * blocks_per_group).min(bpr);
                 for b in start..stop {
@@ -392,7 +429,24 @@ pub fn decode_row_codes(
             }
             Ok(())
         }
-        _ => Err("row codes are only defined for the nq4, tq and tc families".into()),
+        Family::A => {
+            let start = layout.data_off + row * layout.blocks_per_row * AQ4_BLOCK_BYTES;
+            let data = raw
+                .get(start..start + layout.blocks_per_row * AQ4_BLOCK_BYTES)
+                .ok_or_else(|| "aq4 data out of range".to_string())?;
+            let mut codes = [0u8; AQ4_BLOCK_SIZE];
+            for (dst, src) in out
+                .chunks_mut(AQ4_BLOCK_SIZE)
+                .zip(data.as_chunks::<AQ4_BLOCK_BYTES>().0)
+            {
+                decode_aq4_block(&mut codes, src);
+                for (d, &c) in dst.iter_mut().zip(&codes) {
+                    *d = c as i8;
+                }
+            }
+            Ok(())
+        }
+        _ => Err("row codes are only defined for the nq4, tq, tc and aq4 families".into()),
     }
 }
 
@@ -453,6 +507,7 @@ mod tests {
             scale_count: 0,
             sub_scale_off: 0,
             sub_scale_count: 0,
+            bias_off: 0,
             group: 0,
             groups_per_row: 0,
             data_off: 0,

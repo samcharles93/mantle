@@ -744,6 +744,7 @@ fn load_model_with_spec(
         rotary_dim,
         head_count_kv,
         rms_epsilon,
+        post_norm_eps: cfg.post_norm_eps,
         rope_freq_base,
         rope_freq_base_local,
         rope_scaling,
@@ -816,10 +817,16 @@ fn load_model_with_spec(
         )?)),
         None => HeadInput::Norm(load_vec(model, &names.output_norm)?),
     };
-    let embedding_norm = if names.embedding_norm.is_empty() {
-        None
-    } else {
+    let embedding_norm = if !names.embedding_norm.is_empty() {
         Some(load_vec(model, &names.embedding_norm)?)
+    } else if spec.scaleless_embed_norm {
+        Some(LoadedVec {
+            name: "embed_norm (scaleless)".to_string(),
+            dtype: DType::F32,
+            values: vec![1.0; hidden_size],
+        })
+    } else {
+        None
     };
     let input_affine = match &names.zaya {
         Some(zaya)
@@ -1457,9 +1464,35 @@ pub(crate) fn one_center_layer(layer: &mut Layer) {
     }
 }
 
-/// Gemma 2, Gemma 3, Qwen3.5 and Qwen4 RMSNorm weights are stored one-centred,
-/// so `1.0` is added after load. `gemma4` and `gemma3n` opt out.
+/// Gemma 2, Gemma 3, Qwen3.5, Qwen4, and Muse Glimmer RMSNorm weights are
+/// stored one-centred, so `1.0` is added after load. `gemma4` and `gemma3n`
+/// opt out; `muse_glimmer` one-centers only per-layer sandwich norms (not the
+/// final output norm or synthesized scaleless norms).
 fn adjust_gemma_norms(instance: &mut Instance, cfg: &HFConfig) {
+    if needs_layer_only_one_centered_rms_norm(cfg) {
+        for layer in &mut instance.layers {
+            match &mut layer.residual {
+                Residual::Single {
+                    attn_norm,
+                    ffn_norm,
+                } => {
+                    one_center(attn_norm);
+                    one_center(ffn_norm);
+                }
+                Residual::Streams { attn, ffn } => {
+                    one_center(&mut attn.norm);
+                    one_center(&mut ffn.norm);
+                }
+            }
+            for norm in [&mut layer.post_attn_norm, &mut layer.post_ffn_norm]
+                .into_iter()
+                .flatten()
+            {
+                one_center(norm);
+            }
+        }
+        return;
+    }
     if !needs_one_centered_rms_norm(cfg) {
         return;
     }
@@ -1470,6 +1503,17 @@ fn adjust_gemma_norms(instance: &mut Instance, cfg: &HFConfig) {
     for layer in &mut instance.layers {
         one_center_layer(layer);
     }
+}
+
+fn needs_layer_only_one_centered_rms_norm(cfg: &HFConfig) -> bool {
+    let model_type = cfg.model_type.trim().to_ascii_lowercase();
+    if model_type == "muse_glimmer" || model_type == "muse_glimmer_text" {
+        return true;
+    }
+    cfg.architectures.iter().any(|raw| {
+        let tag = raw.trim().to_ascii_lowercase();
+        tag.contains("muse_glimmer") || tag.contains("museglimmer")
+    })
 }
 
 /// Whether the checkpoint stores one-centred RMSNorm weights.
@@ -1521,6 +1565,9 @@ fn lm_head_multiplier(cfg: &HFConfig) -> f64 {
     if cfg.lm_head_multiplier != 0.0 {
         return cfg.lm_head_multiplier;
     }
+    if cfg.output_multiplier > 0.0 {
+        return cfg.output_multiplier;
+    }
     if cfg.logits_scaling > 0.0 {
         return 1.0 / cfg.logits_scaling;
     }
@@ -1549,6 +1596,7 @@ fn ensure_supported_arch(spec: &ArchSpec) -> Result<(), LoadError> {
         | "falcon_h1"
         | "inkling2_loop"
         | "minicpm5_moe"
+        | "muse_glimmer"
         | "qwen4_moe"
         | "nemotron_labs_sigma"
         | "zaya" => Ok(()),
@@ -2597,7 +2645,25 @@ fn load_layer(
     let q_dim = to_usize(cfg.num_attention_heads, "num_attention_heads")? * head_dim;
     let head_count = to_usize(cfg.num_attention_heads, "num_attention_heads")?;
 
-    let (attn_q_norm, attn_k_norm) = if spec.has_qk_norm {
+    let (attn_q_norm, attn_k_norm) = if spec.scaleless_qk_norm {
+        let qk_scale = if cfg.qk_scale_factor > 0.0 {
+            cfg.qk_scale_factor as f32
+        } else {
+            1.0
+        };
+        (
+            Some(LoadedVec {
+                name: format!("layer {index} q_norm (scaleless)"),
+                dtype: DType::F32,
+                values: vec![qk_scale; head_dim],
+            }),
+            Some(LoadedVec {
+                name: format!("layer {index} k_norm (scaleless)"),
+                dtype: DType::F32,
+                values: vec![1.0; head_dim],
+            }),
+        )
+    } else if spec.has_qk_norm {
         let q_candidates = names
             .q_norm_candidates
             .as_ref()
@@ -2860,7 +2926,8 @@ fn load_layer(
     layer.head_kv = lc.head_kv;
     layer.attn_scale = lc.attn_scale;
     layer.no_rope = spec.no_rope
-        || (cfg.no_rope_layer_interval > 0 && (i + 1) % cfg.no_rope_layer_interval == 0);
+        || (cfg.no_rope_layer_interval > 0 && (i + 1) % cfg.no_rope_layer_interval == 0)
+        || cfg.layer_rope_theta.get(index).is_some_and(|&t| t == 0.0);
     layer.fused_q_gate = fused_q_gate;
     layer.value_from_key = lc.value_from_key;
     layer.apply_v_norm = lc.apply_v_norm;
@@ -4753,6 +4820,7 @@ fn quant_cache_wanted(dtype: DType, opts: &LoadOptions) -> bool {
         && !dtype.is_nq()
         && !dtype.is_tq()
         && !dtype.is_tc()
+        && !dtype.is_aq()
         && (dtype != DType::Q8 || opts.cache_q8)
 }
 
@@ -5189,6 +5257,7 @@ mod tests {
             rotary_dim: 128,
             head_count_kv: vec![8, 8],
             rms_epsilon: 1e-6,
+            post_norm_eps: 0.0,
             rope_freq_base: 1_000_000.0,
             rope_freq_base_local: 1_000_000.0,
             rope_scaling: None,

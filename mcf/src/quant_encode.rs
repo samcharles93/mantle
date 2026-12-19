@@ -361,6 +361,59 @@ pub fn encode_q_tensor(src: &[f32], rows: usize, cols: usize, bits: u32) -> Resu
     Ok(payload)
 }
 
+/// Losslessly packs pre-quantized `i8` codes (`[rows, cols]`) and IEEE `f16`
+/// group-32 scales (`[rows, ceil(cols / 32)]`) into an MCF [`DType::Q8`]
+/// payload without re-quantizing.
+pub fn pack_q8_packed(
+    rows: usize,
+    cols: usize,
+    codes: &[i8],
+    scales_f16: &[u16],
+) -> Result<Vec<u8>> {
+    if rows == 0 || cols == 0 {
+        return Err(McfError::InvalidInput("mcf: q8 tensor shape has zero dim"));
+    }
+    let blocks_per_row = cols.div_ceil(32);
+    let expected_codes = rows
+        .checked_mul(cols)
+        .ok_or(McfError::InvalidInput("mcf: q8 tensor too large"))?;
+    let expected_scales = rows
+        .checked_mul(blocks_per_row)
+        .ok_or(McfError::InvalidInput("mcf: q8 tensor too large"))?;
+    if codes.len() != expected_codes || scales_f16.len() != expected_scales {
+        return Err(McfError::InvalidInput(
+            "mcf: q8 packed input slice length mismatch",
+        ));
+    }
+
+    let shape = [rows as u64, cols as u64];
+    let total = to_usize(crate::quant_payload::quant_payload_size(&shape, DType::Q8)?)?;
+    let scale_bytes = expected_scales
+        .checked_mul(2)
+        .ok_or(McfError::InvalidInput("mcf: q8 tensor too large"))?;
+    let data_off = to_usize(
+        align64(scale_bytes as u64).ok_or(McfError::InvalidInput("mcf: q8 tensor too large"))?,
+    )?;
+    let row_stride = blocks_per_row * 32;
+
+    let mut payload = vec![0u8; total];
+    for (dst, &s) in payload[..scale_bytes]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(scales_f16)
+    {
+        *dst = s.to_le_bytes();
+    }
+    for (r, src_row) in codes.chunks_exact(cols).enumerate() {
+        let dst_start = data_off + r * row_stride;
+        for (dst, &code) in payload[dst_start..dst_start + cols].iter_mut().zip(src_row) {
+            *dst = code as u8;
+        }
+    }
+    Ok(payload)
+}
+
 /// Encodes a row-major rank-2 tensor as a k2, k3, k4 or k6 payload.
 pub fn encode_k_tensor(src: &[f32], rows: usize, cols: usize, bits: u32) -> Result<Vec<u8>> {
     let dtype = k_dtype_for_bits(bits)?;
@@ -634,5 +687,44 @@ mod tests {
         assert_eq!(quant_code_range(8), (-127, 127));
         assert_eq!(quant_code_range(4), (-8, 7));
         assert_eq!(quant_code_range(2), (-2, 1));
+    }
+
+    #[test]
+    fn pack_q8_packed_matches_q8_payload_size_and_values() {
+        let rows = 3;
+        let cols: usize = 40; // non-multiple of 32 exercises zero-padded tail
+        let blocks_per_row = cols.div_ceil(32);
+        let codes: Vec<i8> = (0..rows * cols)
+            .map(|i| ((i % 255) as i32 - 127) as i8)
+            .collect();
+        let scales: Vec<u16> = (0..rows * blocks_per_row)
+            .map(|i| float32_to_fp16(0.01 * (i as f32 + 1.0)))
+            .collect();
+
+        let payload = pack_q8_packed(rows, cols, &codes, &scales).expect("pack q8");
+        let expected_size =
+            crate::quant_payload::quant_payload_size(&[rows as u64, cols as u64], DType::Q8)
+                .unwrap();
+        assert_eq!(payload.len() as u64, expected_size);
+
+        let scale_bytes = rows * blocks_per_row * 2;
+        let data_off = align64(scale_bytes as u64).unwrap() as usize;
+        for (i, &s) in scales.iter().enumerate() {
+            assert_eq!(u16::from_le_bytes([payload[i * 2], payload[i * 2 + 1]]), s);
+        }
+        let stride = blocks_per_row * 32;
+        for r in 0..rows {
+            for c in 0..cols {
+                assert_eq!(
+                    payload[data_off + r * stride + c] as i8,
+                    codes[r * cols + c]
+                );
+            }
+            for c in cols..stride {
+                assert_eq!(payload[data_off + r * stride + c], 0);
+            }
+        }
+        assert!(pack_q8_packed(0, cols, &[], &[]).is_err());
+        assert!(pack_q8_packed(rows, cols, &codes[..1], &scales).is_err());
     }
 }

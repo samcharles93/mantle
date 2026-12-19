@@ -810,6 +810,8 @@ pub struct ModelConfig {
     pub rotary_dim: usize,
     pub head_count_kv: Vec<usize>,
     pub rms_epsilon: f64,
+    /// Optional epsilon for post-attention and post-FFN norms; 0 falls back to `rms_epsilon`.
+    pub post_norm_eps: f64,
     pub rope_freq_base: f64,
     pub rope_freq_base_local: f64,
     pub rope_scaling: Option<RopeScaling>,
