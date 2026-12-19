@@ -69,12 +69,18 @@ impl DType {
         crate::tc::is_tc_dtype(self)
     }
 
+    pub fn is_aq(self) -> bool {
+        crate::aq::is_aq_dtype(self)
+    }
+
     /// The lowest header minor version that defines this dtype. A writer
     /// raises the header to the largest value over the dtypes it writes, so a
     /// file that uses none of a version's dtypes stays readable by older
     /// readers.
     pub fn min_minor(self) -> u16 {
-        if self.is_tc() {
+        if self.is_aq() {
+            6
+        } else if self.is_tc() {
             5
         } else if self.is_nq() || self.is_tq() {
             4
@@ -127,6 +133,7 @@ impl DType {
             || self.is_nq()
             || self.is_tq()
             || self.is_tc()
+            || self.is_aq()
     }
 }
 
@@ -143,6 +150,9 @@ impl fmt::Display for DType {
         }
         if let Some((bits, group)) = crate::tc::tc_params(*self) {
             return write!(f, "tc{bits}-{group}");
+        }
+        if let Some(name) = crate::aq::aq_name(*self) {
+            return f.write_str(&name);
         }
         match *self {
             Self::UNKNOWN => f.write_str("unknown"),

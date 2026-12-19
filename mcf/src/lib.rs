@@ -28,6 +28,7 @@
 //!   `U32`/`F32`.
 //! - [`File::section_data`] returns `Result` on an out-of-range section.
 
+mod aq;
 mod audio_tokenizer;
 mod aux_data;
 mod compressed_tensors;
@@ -59,6 +60,11 @@ mod uq;
 mod validate;
 mod writer;
 
+pub use aq::{
+    AQ4_BLOCK_BYTES, AQ4_BLOCK_SIZE, AQ4_MIN_GROUP, AQ4_OFFSET_GROUP, AQPayloadLayout, AqForm,
+    aq_dtype, aq_group, aq_name, aq_params, aq_payload_layout_for, decode_aq_row, decode_aq4_block,
+    encode_aq_tensor, is_aq_dtype, pack_aq_codes, pack_aq_packed,
+};
 pub use audio_tokenizer::{
     AUDIO_TOKENIZER_HEADER_SIZE, AUDIO_TOKENIZER_MAGIC, AUDIO_TOKENIZER_VERSION,
     AudioTokenizerPayload, DecodedAudioTokenizer, decode_audio_tokenizer_section,

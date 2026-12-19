@@ -273,6 +273,15 @@ fn check_quant_record(record: &QuantRecord) -> Result<RecordCheck> {
                 return Err(McfError::Corrupt("invalid tc quant record"));
             }
         }
+        _ if method.is_aq() => {
+            let group = crate::aq::aq_group(method).unwrap_or(0);
+            if record.domain != weights
+                || u32::from(record.block_size) != group
+                || record.super_size != 0
+            {
+                return Err(McfError::Corrupt("invalid aq4 quant record"));
+            }
+        }
         _ => {
             let Some((_, group)) = crate::gq::gq_params(method) else {
                 return Ok(RecordCheck::UnknownMethod);

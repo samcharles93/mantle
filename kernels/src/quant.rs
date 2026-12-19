@@ -1160,6 +1160,151 @@ pub fn matvec_tc(
     }
 }
 
+/// `aq` asymmetric 4-bit weights (MCF v1.6): unsigned codes two per byte,
+/// binary16 scale and bias per group, read straight from the payload.
+#[derive(Clone, Copy, Debug)]
+pub struct Aq4Weights<'a> {
+    pub form: mcf::AqForm,
+    /// Little-endian binary16 scales, `groups_per_row` per row.
+    pub scales: &'a [u8],
+    /// Little-endian binary16 offsets (`aq4-256`) or minimums (`aq4m-32`).
+    pub bias: &'a [u8],
+    /// Packed codes, `blocks_per_row * 16` bytes per row.
+    pub data: &'a [u8],
+    pub group: usize,
+    pub groups_per_row: usize,
+}
+
+impl<'a> Aq4Weights<'a> {
+    /// Splits an `aq` payload into its regions.
+    pub fn from_payload(payload: &'a [u8], layout: &mcf::AQPayloadLayout) -> Option<Self> {
+        if payload.len() as u64 != layout.total_bytes {
+            return None;
+        }
+        let scale_end = usize::try_from(layout.scale_bytes).ok()?;
+        let bias_off = usize::try_from(layout.bias_off).ok()?;
+        let data_off = usize::try_from(layout.data_off).ok()?;
+        Some(Self {
+            form: layout.form,
+            scales: &payload[..scale_end],
+            bias: &payload[bias_off..bias_off + scale_end],
+            data: &payload[data_off..],
+            group: layout.group as usize,
+            groups_per_row: usize::try_from(layout.groups_per_row).ok()?,
+        })
+    }
+
+    /// Returns a view starting at `row0`.
+    #[inline]
+    pub fn slice_rows(&self, row0: usize, bpr: usize) -> Self {
+        let g = row0 * self.groups_per_row * 2;
+        Self {
+            scales: &self.scales[g..],
+            bias: &self.bias[g..],
+            data: &self.data[row0 * bpr * mcf::AQ4_BLOCK_BYTES..],
+            ..*self
+        }
+    }
+
+    /// `(a, b)` with `w = q * a + b` for group `g` of row `row`.
+    #[inline]
+    fn affine(&self, row: usize, g: usize) -> (f32, f32) {
+        let i = (row * self.groups_per_row + g) * 2;
+        let s = u16::from_le_bytes([self.scales[i], self.scales[i + 1]]);
+        let b = u16::from_le_bytes([self.bias[i], self.bias[i + 1]]);
+        self.form.affine(mcf::fp16_to_f32(s), mcf::fp16_to_f32(b))
+    }
+
+    fn check(&self, rows: usize, blocks_per_row: usize) {
+        assert!(
+            self.group.is_multiple_of(BLOCK) && self.group > 0,
+            "aq group must be a multiple of {BLOCK}"
+        );
+        assert!(
+            self.groups_per_row * self.group >= blocks_per_row * BLOCK,
+            "aq groups do not cover the row"
+        );
+        assert!(
+            self.data.len() >= rows * blocks_per_row * mcf::AQ4_BLOCK_BYTES,
+            "aq data payload too short"
+        );
+        assert!(
+            self.scales.len() >= rows * self.groups_per_row * 2
+                && self.bias.len() >= rows * self.groups_per_row * 2,
+            "aq scale/bias payload too short"
+        );
+    }
+}
+
+/// Decodes row `row` of `aq` weights into `dst[..cols]`.
+pub fn decode_aq4_row(
+    w: &Aq4Weights<'_>,
+    row: usize,
+    blocks_per_row: usize,
+    cols: usize,
+    dst: &mut [f32],
+) {
+    w.check(row + 1, blocks_per_row);
+    let mut codes = [0u8; mcf::AQ4_BLOCK_SIZE];
+    for blk in 0..blocks_per_row {
+        let off = (row * blocks_per_row + blk) * mcf::AQ4_BLOCK_BYTES;
+        mcf::decode_aq4_block(&mut codes, &w.data[off..off + mcf::AQ4_BLOCK_BYTES]);
+        let c0 = blk * BLOCK;
+        let (a, b) = w.affine(row, c0 / w.group);
+        for (i, &q) in codes.iter().enumerate().take(cols.saturating_sub(c0)) {
+            dst[c0 + i] = f32::from(q).mul_add(a, b);
+        }
+    }
+}
+
+/// `dst = W x` for `aq` weights against a block-quantized activation `x`.
+///
+/// With `w = q * a + b` per group and `x = xs * xq` per block,
+/// `sum_i w_i x_i = xs * (a * dot(q, xq) + b * sum(xq))`. The integer dots run
+/// through [`dot_blocks`], so the SIMD paths apply; `sum(xq)` is computed once
+/// per block and shared by every row.
+pub fn matvec_aq4(
+    dst: &mut [f32],
+    w: &Aq4Weights<'_>,
+    blocks_per_row: usize,
+    x: &QuantVec<'_>,
+    cols: usize,
+) {
+    let rows = dst.len();
+    if rows == 0 {
+        return;
+    }
+    w.check(rows, blocks_per_row);
+    assert!(x.q16.len() >= blocks_per_row * BLOCK && x.scales.len() >= blocks_per_row);
+    let _ = cols;
+    let xsum: Vec<i32> = x.q16[..blocks_per_row * BLOCK]
+        .as_chunks::<BLOCK>()
+        .0
+        .iter()
+        .map(|b| b.iter().map(|&v| i32::from(v)).sum())
+        .collect();
+    let mut q = vec![0i8; blocks_per_row * BLOCK];
+    let mut dots = vec![0i32; blocks_per_row];
+    let mut codes = [0u8; mcf::AQ4_BLOCK_SIZE];
+    for (row, out) in dst.iter_mut().enumerate() {
+        let base = row * blocks_per_row * mcf::AQ4_BLOCK_BYTES;
+        for (blk, qb) in q.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
+            let off = base + blk * mcf::AQ4_BLOCK_BYTES;
+            mcf::decode_aq4_block(&mut codes, &w.data[off..off + mcf::AQ4_BLOCK_BYTES]);
+            for (d, &c) in qb.iter_mut().zip(&codes) {
+                *d = c as i8;
+            }
+        }
+        dot_blocks(&q, x.q16, &mut dots);
+        let mut acc = 0.0f32;
+        for blk in 0..blocks_per_row {
+            let (a, b) = w.affine(row, blk * BLOCK / w.group);
+            acc += x.scales[blk] * (a * dots[blk] as f32 + b * xsum[blk] as f32);
+        }
+        *out = acc;
+    }
+}
+
 /// A weight decoded from its packed on-disk form inside the matvec, with no
 /// resident int8 copy.
 #[derive(Clone, Copy, Debug)]
@@ -1168,6 +1313,7 @@ pub enum DecodedWeights<'a> {
     Nq4(Nq4Weights<'a>),
     Tq(TqWeights<'a>),
     Tc(TcWeights<'a>),
+    Aq4(Aq4Weights<'a>),
 }
 
 impl<'a> DecodedWeights<'a> {
@@ -1179,6 +1325,7 @@ impl<'a> DecodedWeights<'a> {
             Self::Nq4(w) => Self::Nq4(w.slice_rows(row0, bpr)),
             Self::Tq(w) => Self::Tq(w.slice_rows(row0, bpr)),
             Self::Tc(w) => Self::Tc(w.slice_rows(row0, bpr)),
+            Self::Aq4(w) => Self::Aq4(w.slice_rows(row0, bpr)),
         }
     }
 
@@ -1189,6 +1336,7 @@ impl<'a> DecodedWeights<'a> {
             Self::Nq4(w) => matvec_nq4(dst, w, blocks_per_row, x, cols),
             Self::Tq(w) => matvec_tq(dst, w, blocks_per_row, x, cols),
             Self::Tc(w) => matvec_tc(dst, w, blocks_per_row, x, cols),
+            Self::Aq4(w) => matvec_aq4(dst, w, blocks_per_row, x, cols),
         }
     }
 
@@ -1207,6 +1355,7 @@ impl<'a> DecodedWeights<'a> {
             Self::Nq4(w) => matvec_nq4_prepared(dst, w, blocks_per_row, x, cols, planes),
             Self::Tq(w) => matvec_tq(dst, w, blocks_per_row, x, cols),
             Self::Tc(w) => matvec_tc(dst, w, blocks_per_row, x, cols),
+            Self::Aq4(w) => matvec_aq4(dst, w, blocks_per_row, x, cols),
         }
     }
 
@@ -2766,6 +2915,74 @@ mod tests {
         matvec_cached(&mut ondisk, &q, WScales::F16(&f16_scales), bpr, &qx, cols);
         for r in 0..rows {
             assert_eq!(cached[r].to_bits(), ondisk[r].to_bits(), "row {r}");
+        }
+    }
+
+    /// `matvec_aq4` against an f64 sum over the format crate's own decode,
+    /// for both forms, a partial final group, and odd row counts; then the
+    /// same weights read with the other form must miss by far more.
+    #[test]
+    fn matvec_aq4_matches_format_decode_for_both_forms() {
+        for form in [mcf::AqForm::Offset, mcf::AqForm::Min] {
+            let dtype = mcf::aq_dtype(form);
+            let (rows, cols) = (7usize, 320usize);
+            let bpr = cols / BLOCK;
+            let src: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i as f32) * 0.173).sin() * 1.7 - 0.2 + (i % 11) as f32 * 0.03)
+                .collect();
+            let payload = mcf::encode_aq_tensor(&src, rows, cols, dtype).unwrap();
+            let layout = mcf::aq_payload_layout_for(&[rows as u64, cols as u64], dtype).unwrap();
+            let w = Aq4Weights::from_payload(&payload, &layout).unwrap();
+
+            let x16 = pattern_x(cols);
+            let xs: Vec<f32> = (0..bpr).map(|b| 1.0 / 32768.0 + b as f32 * 1e-6).collect();
+            let x = QuantVec {
+                q16: &x16,
+                scales: &xs,
+            };
+
+            let mut got = vec![0.0f32; rows];
+            matvec_aq4(&mut got, &w, bpr, &x, cols);
+
+            let mut dense = vec![0.0f32; cols];
+            let mut decoded = vec![0.0f32; cols];
+            for (r, &got_r) in got.iter().enumerate() {
+                mcf::decode_aq_row(&payload, &layout, r, &mut dense).unwrap();
+                decode_aq4_row(&w, r, bpr, cols, &mut decoded);
+                for c in 0..cols {
+                    let tol = dense[c].abs() * 2e-7;
+                    assert!((decoded[c] - dense[c]).abs() <= tol, "{form:?} r{r} c{c}");
+                }
+                let want: f64 = (0..cols)
+                    .map(|c| f64::from(dense[c]) * f64::from(x16[c]) * f64::from(xs[c / BLOCK]))
+                    .sum();
+                let err = (f64::from(got_r) - want).abs();
+                assert!(
+                    err <= 1e-4 * want.abs().max(1.0),
+                    "{form:?} row {r}: {got_r} vs {want}",
+                );
+            }
+
+            let other = match form {
+                mcf::AqForm::Offset => mcf::AqForm::Min,
+                mcf::AqForm::Min => mcf::AqForm::Offset,
+            };
+            let wrong = Aq4Weights { form: other, ..w };
+            let mut miss = vec![0.0f32; rows];
+            matvec_aq4(&mut miss, &wrong, bpr, &x, cols);
+            let worst = got
+                .iter()
+                .zip(&miss)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                worst > 1e-2,
+                "{form:?}: the form is not visible in the output ({worst})"
+            );
+
+            let mut sliced = vec![0.0f32; rows - 3];
+            matvec_aq4(&mut sliced, &w.slice_rows(3, bpr), bpr, &x, cols);
+            assert_eq!(sliced, got[3..], "{form:?}: slice_rows disagrees");
         }
     }
 

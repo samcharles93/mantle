@@ -124,7 +124,7 @@ while continuing to read the rest of the container.
 ## Header Flags
 
 - FlagTensorDataAligned64 (bit 0): indicates quantized tensor payloads follow the 64-byte internal sub-region alignment
-  rules defined in this spec. Files that contain DTypeInt*, DTypeQ*, DTypeK*, DTypeUQ*, DTypeGQ*, DTypeNVFP4, DTypeMXFP8, DTypeNQ4, DTypeTQ or DTypeTC tensors MUST set this flag.
+  rules defined in this spec. Files that contain DTypeInt*, DTypeQ*, DTypeK*, DTypeUQ*, DTypeGQ*, DTypeNVFP4, DTypeMXFP8, DTypeNQ4, DTypeTQ, DTypeTC, DTypeAQ4 or DTypeAQ4M tensors MUST set this flag.
 
 All other bits are undefined, and v1 readers ignore them. A reader therefore cannot tell an advisory flag from one
 that changes how bytes are laid out. A future flag that changes layout or meaning MUST come with a header major or
@@ -166,6 +166,8 @@ These unique identifiers bind `TensorDType` (for fast dispatch) to the QuantInfo
 | 0x90-0x92 | DTypeNQ4 (G=32, 64, 128) | Table (v1.4) | 4-bit indices into a fixed 16-level int8 table, bf16 scale per G columns | Non-uniform 4-bit weights without a stored codebook. |
 | 0xA0-0xA2 | DTypeTQ (G=64, 128, 256) | Ternary (v1.4) | codes in {-1, 0, 1}, five per byte, bf16 scale per G columns | Sub-2-bit weights (1.6875 to 1.875 bits per weight). |
 | 0xB0-0xB3 | DTypeTC (`tc2-64`, `tc2-128`, `tc3-64`, `tc3-128`) | Trellis (v1.5) | cyclic 10-bit shift-register trellis (2 or 3 bpw) over block-64 FWHT coordinates + fixed 2 KiB i8 pair LUT, bf16 scale per G columns | 2–3 bpw weights (2.125 to 3.25 bits per weight). |
+| 0xC0 | DTypeAQ4 (`aq4-256`) | Asymmetric (v1.6) | unsigned 4-bit codes, f16 scale and f16 fractional offset per 256 columns, `w = (q + offset) * scale` | Asymmetric group-256 INT4 weights (Muse Glimmer 1.5 `fractional_q4`). |
+| 0xC1 | DTypeAQ4M (`aq4m-32`) | Asymmetric (v1.6) | unsigned 4-bit codes, f16 scale and f16 minimum per 32 columns, `w = q * scale + min` | Affine 4-bit weights, bit-exact with GGUF Q4_1 (Muse Glimmer 1.5 vision `int4_affine`). |
 
 Within each gq* range the ID is `base + (b - 2)`, so 0x52 is 4-bit codes with group 32 and 0x72 is 4-bit codes with
 group 128. Method names are `gq<b>-<G>`.
@@ -200,6 +202,20 @@ coordinates as a self-contained cyclic 10-bit shift-register trellis (`16` bytes
 `bf16` group scales at offset 0 followed at `align64(scale_bytes)` by row-major 64-weight trellis blocks.
 `QuantRecord.BlockSize` is the group size (`64` or `128`) and `SuperSize` is `64`. Readers that support only earlier
 minors reject files using them at the header; files without `tc*` tensors remain unchanged.
+
+The `aq` family (`0xC0` `aq4-256`, `0xC1` `aq4m-32`) is introduced in **v1.6** (header minor version 6). Both
+methods store unsigned 4-bit codes `q` in `[0, 15]`, packed two per byte (even column in the low nibble, 16 bytes per
+32-column block, zero past `cols`), and two IEEE binary16 values per group of `G` columns: a `scale` and a `bias`. The
+methods differ only in how the bias applies, with `g = col / G`:
+
+- `aq4-256` (`G = 256`): `w = (q + offset[r, g]) * scale[r, g]`. The offset is a fractional zero point, matching Muse
+  Glimmer 1.5's `fractional_q4`; a published checkpoint imports without re-rounding.
+- `aq4m-32` (`G = 32`): `w = q * scale[r, g] + min[r, g]`, bit-exact with GGUF `Q4_1`.
+
+Sub-regions appear in order as `GroupScales` (`f16 * rows * ceil(cols/G)`) at offset 0, `GroupBias`
+(`f16 * rows * ceil(cols/G)`) at `align64(scale_bytes)`, and `PackedCodes` (`rows * ceil(cols/32) * 16` bytes) at
+`align64(bias_off + bias_bytes)`. `QuantRecord.Domain` is `DomainWeights` (0), `BlockSize` is `G`, and `SuperSize` is
+`0`. Readers that support only earlier minors reject files using them at the header.
 
 #### NVFP4 (0x80) and MXFP8 (0x81) payload layout
 
@@ -472,6 +488,9 @@ For gq* (v1.2): `w = S_group * q_val`, where `S_group` is the bf16 scale of the 
 For nq4 (v1.4): `w = S_group * NQ4Levels[idx]`, with `idx` the unsigned 4-bit index.
 
 For tq (v1.4): `w = S_group * code`, with `code` in {-1, 0, 1}.
+
+For aq4 (v1.6): `w = (q + O_group) * S_group`; for aq4m (v1.6): `w = q * S_group + M_group`. `q` is the unsigned
+4-bit code and `S`, `O`, `M` are the f16 scale, fractional offset and minimum of the element's group.
 
 Asymmetric activations (int*):
 

@@ -1123,6 +1123,38 @@ unsafe extern "C" {
         cols: i32,
         stream: CudaStream,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAqMatVecBatch(
+        codes: *const u8,
+        scales: *const u16,
+        bias: *const u16,
+        xq: *const i8,
+        xs: *const f32,
+        dst: *mut f32,
+        rows: i32,
+        n: i32,
+        blocks_per_row: i32,
+        groups_per_row: i32,
+        cols: i32,
+        group: i32,
+        form: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAqDecodeRow(
+        codes: *const u8,
+        scales: *const u16,
+        bias: *const u16,
+        dst: *mut f32,
+        rows: i32,
+        row: i32,
+        blocks_per_row: i32,
+        groups_per_row: i32,
+        cols: i32,
+        group: i32,
+        form: i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaNativeMmaSupported() -> i32;
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaNvfp4GroupedMmaBf16F32(

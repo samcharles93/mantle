@@ -41,6 +41,7 @@ const KERNELS: &[&str] = &[
     "moe_accumulate",
     "quant_batch",
     "quant_decode",
+    "aq4_decode",
     "native_experts",
     "attn_prefill",
     "vision",
