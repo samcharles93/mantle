@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicBool;
 use mantle_decoding::sampler::Sampler;
 use mantle_decoding::think_budget::LogitProcessor;
 
-use crate::generate::{Decoder, Generator, Model, Stats};
+use crate::generate::{CascadeStats, Decoder, Generator, LookupAdvance, Model, Stats};
 use crate::lookup::{LookupIndex, PromptLookup};
 
 /// Text encoder paired with [`Decoder`] for multi-turn [`Session`] runs.
@@ -94,6 +94,19 @@ impl<M: Model, C: Encoder + Decoder> Session<M, C> {
 
     pub fn advance(&mut self, token: i32) -> Result<Vec<f32>, String> {
         self.generator.advance(token)
+    }
+
+    pub fn advance_lookup(
+        &mut self,
+        anchor: i32,
+        max_draft: usize,
+        sampler: &mut Sampler,
+    ) -> Result<Option<LookupAdvance>, String> {
+        self.generator.advance_lookup(anchor, max_draft, sampler)
+    }
+
+    pub fn cascade_stats(&self) -> CascadeStats {
+        self.generator.cascade_stats()
     }
 
     pub fn encode_prompt(&self, prompt: &str) -> Result<Vec<i32>, String> {

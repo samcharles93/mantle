@@ -18,6 +18,22 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
+/// Outcome of one externally driven prompt-lookup step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LookupAdvance {
+    /// Draft tokens accepted and committed after the anchor (excluding any stop token).
+    pub accepted: Vec<i32>,
+    /// Next token to emit (or a stop token if one ended the accepted draft).
+    pub next: i32,
+}
+
+struct VerifiedLookup {
+    drafted: usize,
+    accepted: usize,
+    kept: usize,
+    replacement: SpeculateNext,
+}
+
 /// The model surface the loop needs.
 ///
 /// `prefill` allows a model that can advance through several prompt tokens at
@@ -486,6 +502,74 @@ impl StopSet {
     }
 }
 
+/// Propose, verify, accept, and commit one prompt-lookup block starting from
+/// `anchor`. Returns `Ok(None)` when lookup produces no draft or the driver
+/// declines `forward_block`.
+#[allow(clippy::too_many_arguments)]
+fn verify_lookup_block<M: Model>(
+    model: &mut M,
+    context: &[i32],
+    stop_ids: &[i32],
+    stop: &StopSet,
+    sampler: &mut Sampler,
+    drafter: &mut LookupDrafter,
+    anchor: i32,
+    max_draft: usize,
+    draft: &mut Vec<i32>,
+    block: &mut Vec<i32>,
+) -> Result<Option<VerifiedLookup>, String> {
+    if max_draft == 0 {
+        return Ok(None);
+    }
+    drafter.propose(context, draft);
+    draft.truncate(max_draft);
+    if draft.is_empty() {
+        return Ok(None);
+    }
+    block.clear();
+    block.push(anchor);
+    block.extend_from_slice(draft);
+    model.prefetch_tokens(block);
+    let Some(verified) = model.forward_block(block) else {
+        return Ok(None);
+    };
+    let rows = verified?;
+    if rows.len() != block.len() {
+        return Err(format!(
+            "lookup: verify returned {} rows for {} tokens",
+            rows.len(),
+            block.len()
+        ));
+    }
+
+    // The draft is a point mass, so `RoundOracle` with no draft
+    // distributions applies exact rejection sampling.
+    let mut oracle = RoundOracle {
+        sampler,
+        stop_ids,
+        run_toks: context.to_vec(),
+        draft_toks: Vec::new(),
+        draft_dists: Vec::new(),
+        confidence: 0.0,
+    };
+    let (accepted, replacement) = accept_block(&rows, draft, &[], &mut oracle);
+    drafter.record(draft.len(), accepted);
+
+    // A stop token ends the run uncommitted and unforwarded, as in
+    // `run_plain`, so the model keeps only the tokens before it.
+    let kept = draft[..accepted]
+        .iter()
+        .position(|&tok| stop.contains(tok))
+        .unwrap_or(accepted);
+    model.commit_block(1 + kept)?;
+    Ok(Some(VerifiedLookup {
+        drafted: draft.len(),
+        accepted,
+        kept,
+        replacement,
+    }))
+}
+
 /// Margin before the end of a prompt where a turn-boundary checkpoint is
 /// captured when [`Model::needs_checkpoint`] is true, covering template-emitted
 /// generation headers (such as `<think>`) that follow-up turns may rewrite.
@@ -668,6 +752,66 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         let logits = self.model.forward_token(token)?;
         self.context.push(token);
         Ok(logits)
+    }
+
+    /// Try one prompt-lookup verification round starting from `anchor`, using
+    /// `sampler` instead of the session's default sampler. Returns `Ok(None)`
+    /// without changing `self.context` or the model when lookup is disabled,
+    /// produces no draft, or the driver declines the verify block.
+    pub(crate) fn advance_lookup(
+        &mut self,
+        anchor: i32,
+        max_draft: usize,
+        sampler: &mut Sampler,
+    ) -> Result<Option<LookupAdvance>, String> {
+        let Some(mut drafter) = self.lookup.take() else {
+            return Ok(None);
+        };
+        drafter.set_min_len(self.model.min_verify_block().saturating_sub(1));
+        self.context.push(anchor);
+        let mut draft = Vec::new();
+        let mut block = Vec::new();
+        let res = verify_lookup_block(
+            &mut self.model,
+            &self.context,
+            &self.stop_ids,
+            &self.stop,
+            sampler,
+            &mut drafter,
+            anchor,
+            max_draft,
+            &mut draft,
+            &mut block,
+        );
+        self.lookup = Some(drafter);
+        let Some(verified) = (match res {
+            Ok(v) => v,
+            Err(err) => {
+                self.context.pop();
+                return Err(err);
+            }
+        }) else {
+            self.context.pop();
+            return Ok(None);
+        };
+        self.cascade_stats.lookup_rounds += 1;
+        self.cascade_stats.lookup_drafted += verified.drafted;
+        self.cascade_stats.lookup_accepted += verified.accepted;
+        self.context.extend_from_slice(&draft[..verified.kept]);
+        let next = if verified.kept < verified.accepted {
+            draft[verified.kept]
+        } else {
+            match verified.replacement {
+                SpeculateNext::Token(tok) => tok,
+                SpeculateNext::Logits(mut bonus) => {
+                    sampler.sample(&mut bonus, &self.context, &self.stop_ids) as i32
+                }
+            }
+        };
+        Ok(Some(LookupAdvance {
+            accepted: draft[..verified.kept].to_vec(),
+            next,
+        }))
     }
 
     fn prefill_slice(
@@ -934,65 +1078,37 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         stream: &mut OutputStream<'_>,
         stats: &mut Stats,
     ) -> Result<LookupRound, String> {
-        if max_draft == 0 {
-            return Ok(LookupRound::Skipped);
-        }
-        drafter.propose(&self.context, draft);
-        draft.truncate(max_draft);
-        if draft.is_empty() {
-            return Ok(LookupRound::Skipped);
-        }
-        block.clear();
-        block.push(anchor);
-        block.extend_from_slice(draft);
-        self.model.prefetch_tokens(block);
-        let Some(verified) = self.model.forward_block(block) else {
+        let Some(verified) = verify_lookup_block(
+            &mut self.model,
+            &self.context,
+            &self.stop_ids,
+            &self.stop,
+            &mut self.sampler,
+            drafter,
+            anchor,
+            max_draft,
+            draft,
+            block,
+        )?
+        else {
             return Ok(LookupRound::Skipped);
         };
-        let rows = verified?;
-        if rows.len() != block.len() {
-            return Err(format!(
-                "lookup: verify returned {} rows for {} tokens",
-                rows.len(),
-                block.len()
-            ));
-        }
-
-        // The draft is a point mass, so `RoundOracle` with no draft
-        // distributions applies exact rejection sampling.
-        let mut oracle = RoundOracle {
-            sampler: &mut self.sampler,
-            stop_ids: &self.stop_ids,
-            run_toks: self.context.clone(),
-            draft_toks: Vec::new(),
-            draft_dists: Vec::new(),
-            confidence: 0.0,
-        };
-        let (accepted, replacement) = accept_block(&rows, draft, &[], &mut oracle);
-        drafter.record(draft.len(), accepted);
         stats.spec_rounds += 1;
-        stats.spec_drafted += draft.len();
-        stats.spec_accepted += accepted;
+        stats.spec_drafted += verified.drafted;
+        stats.spec_accepted += verified.accepted;
         self.cascade_stats.lookup_rounds += 1;
-        self.cascade_stats.lookup_drafted += draft.len();
-        self.cascade_stats.lookup_accepted += accepted;
+        self.cascade_stats.lookup_drafted += verified.drafted;
+        self.cascade_stats.lookup_accepted += verified.accepted;
 
-        // A stop token ends the run uncommitted and unforwarded, as in
-        // `run_plain`, so the model keeps only the tokens before it.
-        let kept = draft[..accepted]
-            .iter()
-            .position(|&tok| self.stop.contains(tok))
-            .unwrap_or(accepted);
-        self.model.commit_block(1 + kept)?;
-        for &tok in &draft[..kept] {
+        for &tok in &draft[..verified.kept] {
             self.context.push(tok);
             stats.tokens_generated += 1;
             stream.emit(&self.decoder, tok)?;
         }
-        if kept < accepted {
+        if verified.kept < verified.accepted {
             return Ok(LookupRound::Stopped);
         }
-        Ok(LookupRound::Continue(replacement))
+        Ok(LookupRound::Continue(verified.replacement))
     }
 
     /// Plain loop with prompt-lookup drafting. Each step commits the anchor,
@@ -2400,5 +2516,72 @@ mod tests {
                 assert_eq!(stats.spec_accepted, 0);
             }
         }
+    }
+
+    #[test]
+    fn advance_lookup_commits_draft_and_stops_before_eos() {
+        // Cycle from 0 is: 0, 1, 4, 2, 7, 0, 1, ...
+        let prompt = [0, 1, 4];
+        let mut g = Generator::new(CascadeModel::new(), greedy(), FakeDecoder, vec![7]);
+        let mut index = LookupIndex::new();
+        index.add_tokens(&[0, 1, 4, 2, 7, 0, 1]);
+        g.set_lookup(Some(PromptLookup {
+            min_ngram: 2,
+            max_ngram: 4,
+            max_draft: 5,
+        }));
+        g.set_lookup_index(Some(Arc::new(index)));
+
+        let (mut logits, _) = g.prefill_logits(&prompt).unwrap();
+        let mut sampler = greedy();
+        let anchor = sampler.sample(&mut logits, &prompt, &[7]) as i32;
+        assert_eq!(anchor, 2);
+
+        // No-op when max_draft is 0: context and model state must remain untouched.
+        assert_eq!(g.advance_lookup(anchor, 0, &mut sampler).unwrap(), None);
+        assert_eq!(g.context(), &prompt);
+        assert_eq!(g.model().inner.history, prompt);
+
+        // With budget, lookup drafts [7, 0, 1], hits stop token 7 immediately,
+        // commits only the anchor, and returns 7 as the next token.
+        let step = g
+            .advance_lookup(anchor, 5, &mut sampler)
+            .unwrap()
+            .expect("lookup should draft from index");
+        assert!(step.accepted.is_empty());
+        assert_eq!(step.next, 7);
+        assert_eq!(g.context(), &[0, 1, 4, 2]);
+        assert_eq!(g.model().inner.history, vec![0, 1, 4, 2]);
+        assert_eq!(g.cascade_stats().lookup_rounds, 1);
+
+        // Without a stop token in the cycle, lookup accepts multiple tokens and
+        // matches plain greedy generation.
+        let (want, _) = chain_run(&prompt, 6, vec![], false);
+        let mut g2 = Generator::new(CascadeModel::new(), greedy(), FakeDecoder, vec![]);
+        let mut index2 = LookupIndex::new();
+        index2.add_tokens(&[0, 1, 4, 2, 7, 0, 1, 4, 2]);
+        g2.set_lookup(Some(PromptLookup {
+            min_ngram: 2,
+            max_ngram: 4,
+            max_draft: 5,
+        }));
+        g2.set_lookup_index(Some(Arc::new(index2)));
+        let (mut logits2, _) = g2.prefill_logits(&prompt).unwrap();
+        let mut out = prompt.to_vec();
+        let mut next = sampler.sample(&mut logits2, &out, &[]) as i32;
+        while out.len() < want.len() {
+            out.push(next);
+            let remaining = want.len() - out.len();
+            if let Some(step) = g2.advance_lookup(next, remaining, &mut sampler).unwrap() {
+                out.extend_from_slice(&step.accepted);
+                next = step.next;
+            } else {
+                let mut l = g2.advance(next).unwrap();
+                next = sampler.sample(&mut l, &out, &[]) as i32;
+            }
+        }
+        assert_eq!(out, want);
+        assert!(g2.cascade_stats().lookup_rounds > 0);
+        assert!(g2.cascade_stats().lookup_accepted > 0);
     }
 }

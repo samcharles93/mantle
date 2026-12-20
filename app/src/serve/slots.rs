@@ -277,6 +277,14 @@ pub(crate) trait SlotSession {
     fn batch_capacity(&mut self) -> usize {
         0
     }
+    #[cfg(test)]
+    fn lookup_rounds(&self) -> usize {
+        0
+    }
+    #[cfg(test)]
+    fn context_tokens(&self) -> &[i32] {
+        &[]
+    }
     fn execute_generate(
         &mut self,
         job: &GenerateJob,
@@ -607,6 +615,16 @@ impl SlotSession for LoadedSession {
             Some(BatchDriver::Cuda(dev)) if dev.supports_continuous_batch() => MAX_BATCH,
             _ => 0,
         }
+    }
+
+    #[cfg(test)]
+    fn lookup_rounds(&self) -> usize {
+        self.loaded.turns.cascade_stats().lookup_rounds
+    }
+
+    #[cfg(test)]
+    fn context_tokens(&self) -> &[i32] {
+        self.loaded.turns.context_tokens()
     }
 
     fn execute_generate(
@@ -953,10 +971,50 @@ impl SlotSession for LoadedSession {
 
             let running = &mut active[..ready];
             let logits_res = if !isolated {
-                self.loaded
+                let s = &mut running[0];
+                let max_draft = if s.acc.hit_stop_sequence {
+                    0
+                } else {
+                    s.limit.saturating_sub(s.generated)
+                };
+                match self
+                    .loaded
                     .turns
-                    .advance(step_toks[0])
-                    .map(|logits| vec![logits])
+                    .advance_lookup(step_toks[0], max_draft, &mut s.sampler)
+                {
+                    Ok(Some(step)) => {
+                        let mut push_err = None;
+                        for tok in step.accepted {
+                            if let Err(err) = s.text.push(&codec, tok, &mut |chunk| {
+                                s.acc.push_chunk(chunk, &s.cancel, &mut |event| {
+                                    s.output.pending.push_back(event)
+                                });
+                            }) {
+                                push_err = Some(err);
+                                break;
+                            }
+                            s.context.push(tok);
+                            s.generated += 1;
+                            s.output.drain();
+                        }
+                        if let Some(err) = push_err {
+                            let _ = s
+                                .output
+                                .tx
+                                .try_send(StreamEvent::Error(ApiError::from_engine_error(err)));
+                            active.swap_remove(0);
+                        } else {
+                            running[0].next_tok = step.next;
+                        }
+                        continue;
+                    }
+                    Ok(None) => self
+                        .loaded
+                        .turns
+                        .advance(step_toks[0])
+                        .map(|logits| vec![logits]),
+                    Err(err) => Err(err),
+                }
             } else {
                 match self.loaded.turns.batch_driver_mut() {
                     Some(BatchDriver::Cpu(dense)) => {
@@ -1685,8 +1743,9 @@ fn run_main_worker(
                     continue;
                 }
                 let session = active.as_deref_mut().expect("active session loaded");
-                // Batched steps advance one token per sequence. Media rows have
-                // no batch path.
+                // Solitary requests use prompt lookup when enabled and switch
+                // to batched single-token steps once another request joins.
+                // Media rows have no batch path.
                 let capacity = if job.media.is_empty() {
                     session.batch_capacity()
                 } else {
@@ -2463,6 +2522,70 @@ pub(crate) mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../oracle/minicpm5_moe/tiny-model/tiny.mcf")
     }
 
+    fn load_tiny_fixture(
+        model_id: &str,
+        path: &Path,
+        opts: &ServeLoadOpts,
+        lookup_index: Option<Arc<mantle_engine::lookup::LookupIndex>>,
+    ) -> Result<LoadedSession, ApiError> {
+        let instance = mantle_engine::loader::load_model(
+            path,
+            128,
+            &mantle_engine::loader::LoadOptions::default(),
+        )
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+        let mut config = mantle_engine::forward::ForwardConfig::from_instance(&instance);
+        config.prefill_max_batch = 2;
+        let model = mantle_engine::forward::Model::with_config(instance, config)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let runner = mantle_engine::runner::Runner::Dense(Box::new(model));
+        let mut vocab = serde_json::json!({"<unk>":0,"<eos>":1,"a":2,"b":3});
+        for id in 4..runner.instance().config.vocab_size {
+            vocab[format!("t{id}")] = id.into();
+        }
+        let tok_json = serde_json::to_vec(&serde_json::json!({
+            "version":"1.0","model":{"type":"BPE","vocab":vocab,"merges":[]},
+            "added_tokens":[{"id":1,"content":"<eos>","special":true}]
+        }))
+        .unwrap();
+        let tok_cfg = br#"{"eos_token":"<eos>","chat_template":"{{ messages[0].content }}"}"#;
+        let tokenizer = Arc::new(
+            mantle_tokenizer::Tokenizer::from_slices(&tok_json, tok_cfg).expect("tokenizer"),
+        );
+        let stop = vec![1i32];
+        let mut live = turn::Live::new_for_test(
+            runner,
+            Sampler::new(mantle_decoding::sampler::SamplerConfig::default()),
+            crate::TokenizerDecoder(Arc::clone(&tokenizer)),
+            stop.clone(),
+            Arc::clone(&tokenizer),
+        );
+        if opts.lookup > 0 {
+            live.set_lookup(Some(mantle_engine::lookup::PromptLookup::new(opts.lookup)));
+            live.set_lookup_index(lookup_index);
+        }
+        let loaded = Loaded {
+            turns: Box::new(live),
+            profile: None,
+            tokenizer,
+            gen_defaults: mantle_decoding::gen_config::GenDefaults::default(),
+            tok_cfg: tok_cfg.to_vec(),
+            hf_cfg: Vec::new(),
+            arch: "minicpm".to_string(),
+            path: path.to_path_buf(),
+            name: "tiny".to_string(),
+            backend: "cpu",
+            stop_tokens: stop,
+            specache: None,
+            d1: None,
+        };
+        Ok(LoadedSession {
+            model_id: model_id.to_string(),
+            loaded,
+            prefix_cache: PrefixCache::new(opts.prefix_cache_tokens),
+        })
+    }
+
     struct TinyFixtureLoader;
     impl SlotLoader for TinyFixtureLoader {
         fn load(
@@ -2471,57 +2594,8 @@ pub(crate) mod tests {
             path: &Path,
             opts: &ServeLoadOpts,
         ) -> Result<Box<dyn SlotSession>, ApiError> {
-            let instance = mantle_engine::loader::load_model(
-                path,
-                128,
-                &mantle_engine::loader::LoadOptions::default(),
-            )
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-            let mut config = mantle_engine::forward::ForwardConfig::from_instance(&instance);
-            config.prefill_max_batch = 2;
-            let model = mantle_engine::forward::Model::with_config(instance, config)
-                .map_err(|e| ApiError::internal(e.to_string()))?;
-            let runner = mantle_engine::runner::Runner::Dense(Box::new(model));
-            let mut vocab = serde_json::json!({"<unk>":0,"<eos>":1,"a":2,"b":3});
-            for id in 4..runner.instance().config.vocab_size {
-                vocab[format!("t{id}")] = id.into();
-            }
-            let tok_json = serde_json::to_vec(&serde_json::json!({
-                "version":"1.0","model":{"type":"BPE","vocab":vocab,"merges":[]},
-                "added_tokens":[{"id":1,"content":"<eos>","special":true}]
-            }))
-            .unwrap();
-            let tok_cfg = br#"{"eos_token":"<eos>","chat_template":"{{ messages[0].content }}"}"#;
-            let tokenizer = Arc::new(
-                mantle_tokenizer::Tokenizer::from_slices(&tok_json, tok_cfg).expect("tokenizer"),
-            );
-            let stop = vec![1i32];
-            let loaded = Loaded {
-                turns: Box::new(turn::Live::new_for_test(
-                    runner,
-                    Sampler::new(mantle_decoding::sampler::SamplerConfig::default()),
-                    crate::TokenizerDecoder(Arc::clone(&tokenizer)),
-                    stop.clone(),
-                    Arc::clone(&tokenizer),
-                )),
-                profile: None,
-                tokenizer,
-                gen_defaults: mantle_decoding::gen_config::GenDefaults::default(),
-                tok_cfg: tok_cfg.to_vec(),
-                hf_cfg: Vec::new(),
-                arch: "minicpm".to_string(),
-                path: path.to_path_buf(),
-                name: "tiny".to_string(),
-                backend: "cpu",
-                stop_tokens: stop,
-                specache: None,
-                d1: None,
-            };
-            Ok(Box::new(LoadedSession {
-                model_id: model_id.to_string(),
-                loaded,
-                prefix_cache: PrefixCache::new(opts.prefix_cache_tokens),
-            }))
+            load_tiny_fixture(model_id, path, opts, None)
+                .map(|s| Box::new(s) as Box<dyn SlotSession>)
         }
     }
 
@@ -2844,5 +2918,106 @@ pub(crate) mod tests {
         assert_eq!(slow_out.text, cold_slow.text, "slow text differs");
         assert_eq!(fast_out.text, cold_fast.text, "joiner text differs");
         assert_eq!(fast_out.output_tokens, cold_fast.output_tokens);
+    }
+
+    #[test]
+    fn solitary_request_uses_lookup_drafting_when_enabled() {
+        if reexec_without_batch_env() {
+            return;
+        }
+        let mut job = make_job("aaaa");
+        job.max_output_tokens = Some(16);
+
+        let mut plain_session = TinyFixtureLoader
+            .load("tiny", &tiny_path(), &stub_opts())
+            .expect("load plain");
+        let capacity = plain_session.batch_capacity();
+        assert_eq!(capacity, 2);
+        let (ptx, mut prx) = tokio_mpsc::channel(1024);
+        plain_session.execute_generate_batch(
+            vec![BatchGenerateRequest {
+                job: job.clone(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                tx: ptx,
+            }],
+            capacity,
+            &mut |_| None,
+        );
+        let mut plain = None;
+        while let Ok(event) = prx.try_recv() {
+            if let StreamEvent::Done(out) = event {
+                plain = Some(out);
+            }
+        }
+        let plain = plain.expect("missing plain Done");
+        // Seed a lookup index with the model's exact trajectory so prompt
+        // lookup drafts and verifies blocks on the solitary batch path.
+        let mut index = mantle_engine::lookup::LookupIndex::new();
+        index.add_tokens(plain_session.context_tokens());
+
+        let mut lookup_opts = stub_opts();
+        lookup_opts.lookup = 4;
+        let mut session =
+            load_tiny_fixture("tiny", &tiny_path(), &lookup_opts, Some(Arc::new(index)))
+                .expect("load lookup");
+        let (tx, mut rx) = tokio_mpsc::channel(1024);
+        session.execute_generate_batch(
+            vec![BatchGenerateRequest {
+                job,
+                cancel: Arc::new(AtomicBool::new(false)),
+                tx,
+            }],
+            capacity,
+            &mut |_| None,
+        );
+        let mut looked = None;
+        while let Ok(event) = rx.try_recv() {
+            if let StreamEvent::Done(out) = event {
+                looked = Some(out);
+            }
+        }
+        let looked = looked.expect("missing Done");
+        assert!(
+            session.lookup_rounds() > 0,
+            "solitary request through batch driver must still run prompt lookup"
+        );
+        assert_eq!(looked.text, plain.text);
+        assert_eq!(looked.output_tokens, plain.output_tokens);
+    }
+
+    #[test]
+    fn concurrent_requests_batch_while_lookup_is_enabled() {
+        if reexec_without_batch_env() {
+            return;
+        }
+        let jobs = vec![
+            make_job(&"a".repeat(20)),
+            make_job(&format!("{}b", "a".repeat(20))),
+        ];
+        let plain = run_batch_jobs(stub_opts(), jobs.clone());
+
+        let mut lookup_opts = stub_opts();
+        lookup_opts.lookup = 4;
+        let batched = run_batch_jobs(lookup_opts.clone(), jobs);
+        for i in 0..2 {
+            assert_eq!(
+                batched[i].text, plain[i].text,
+                "batched job {i} text differs"
+            );
+            assert_eq!(batched[i].output_tokens, plain[i].output_tokens);
+        }
+
+        let (plain_slow, plain_fast) = run_join_round(stub_opts());
+        let (lookup_slow, lookup_fast) = run_join_round(lookup_opts);
+        assert_eq!(
+            lookup_slow.text, plain_slow.text,
+            "joined slow text differs"
+        );
+        assert_eq!(
+            lookup_fast.text, plain_fast.text,
+            "joined fast text differs"
+        );
+        assert_eq!(lookup_slow.output_tokens, plain_slow.output_tokens);
+        assert_eq!(lookup_fast.output_tokens, plain_fast.output_tokens);
     }
 }

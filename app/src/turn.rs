@@ -215,6 +215,21 @@ pub(crate) trait Turns {
     fn advance(&mut self, _token: i32) -> Result<Vec<f32>, String> {
         Err("session does not support externally sampled tokens".into())
     }
+    /// Try one prompt-lookup draft-and-verify step starting from `anchor`.
+    /// Returns `Ok(None)` when lookup is disabled, has no draft, or the driver
+    /// declines `forward_block`.
+    fn advance_lookup(
+        &mut self,
+        _anchor: i32,
+        _max_draft: usize,
+        _sampler: &mut Sampler,
+    ) -> Result<Option<mantle_engine::generate::LookupAdvance>, String> {
+        Ok(None)
+    }
+    #[cfg(test)]
+    fn cascade_stats(&self) -> mantle_engine::generate::CascadeStats {
+        mantle_engine::generate::CascadeStats::default()
+    }
     /// Drops the KV cache, after an error or when the conversation changes.
     fn reset(&mut self);
     fn context_limit(&self) -> usize;
@@ -272,6 +287,18 @@ impl<M: Backend> Live<M> {
             session: Session::new(model, sampler, codec, stop_tokens),
             tokenizer,
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn set_lookup(&mut self, lookup: Option<PromptLookup>) {
+        self.session.set_lookup(lookup);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_lookup_index(
+        &mut self,
+        index: Option<Arc<mantle_engine::lookup::LookupIndex>>,
+    ) {
+        self.session.set_lookup_index(index);
     }
 }
 
@@ -363,6 +390,20 @@ impl<M: Backend> Turns for Live<M> {
 
     fn advance(&mut self, token: i32) -> Result<Vec<f32>, String> {
         self.session.advance(token)
+    }
+
+    fn advance_lookup(
+        &mut self,
+        anchor: i32,
+        max_draft: usize,
+        sampler: &mut Sampler,
+    ) -> Result<Option<mantle_engine::generate::LookupAdvance>, String> {
+        self.session.advance_lookup(anchor, max_draft, sampler)
+    }
+
+    #[cfg(test)]
+    fn cascade_stats(&self) -> mantle_engine::generate::CascadeStats {
+        self.session.cascade_stats()
     }
 
     fn reset(&mut self) {
