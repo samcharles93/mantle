@@ -8,9 +8,12 @@ pub mod cmd;
 pub mod context;
 pub mod error;
 pub mod memory;
+pub mod model;
 pub mod ops;
 pub mod pipeline;
 pub mod profile;
+
+pub use model::{VulkanDeviceOptions, VulkanKvType, VulkanModel, VulkanResidencyReport};
 
 use std::cell::RefCell;
 use std::mem::size_of;

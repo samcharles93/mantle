@@ -1,0 +1,203 @@
+//! Device-resident Vulkan model runtime (`VulkanModel`).
+
+mod forward;
+mod generate;
+mod kv_cache;
+mod load;
+pub mod options;
+mod resident;
+mod validate;
+
+pub use options::{VulkanDeviceOptions, VulkanKvType, VulkanResidencyReport};
+
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FfnAct {
+    Silu,
+    Gelu,
+}
+
+use crate::cmd::CommandRecorder;
+use crate::context::VulkanDevice;
+use crate::memory::{BufferSlice, DeviceArena, DeviceBuffer, StagingBuffer};
+use crate::pipeline::PipelineRegistry;
+use kv_cache::KvCacheLayer;
+use resident::DeviceWeight;
+
+/// Maximum tokens per batched prefill / verify chunk.
+pub(crate) const PREFILL_CHUNK: usize = 256;
+/// Maximum tokens in a speculative verify block (`forward_block`).
+pub(crate) const MAX_VERIFY_BLOCK: usize = 32;
+/// Maximum Flash-Decoding split-KV partitions.
+pub(crate) const DECODE_MAX_SPLITS: usize = 16;
+
+pub(crate) struct ScratchBuffers {
+    pub tokens: DeviceBuffer,
+    pub hidden: DeviceBuffer,
+    pub norm_buf: DeviceBuffer,
+    pub q_buf: DeviceBuffer,
+    pub k_buf: DeviceBuffer,
+    pub v_buf: DeviceBuffer,
+    pub attn_out: DeviceBuffer,
+    pub attn_gate: DeviceBuffer,
+    pub q_gate_tmp: DeviceBuffer,
+    pub ffn_gate: DeviceBuffer,
+    pub ffn_up: DeviceBuffer,
+    pub ffn_down: DeviceBuffer,
+    pub act_q: DeviceBuffer,
+    pub act_s: DeviceBuffer,
+    pub attn_partial_ml: DeviceBuffer,
+    pub attn_partial_acc: DeviceBuffer,
+    pub logits: DeviceBuffer,
+    pub argmax_vals: DeviceBuffer,
+    pub argmax_idx: DeviceBuffer,
+    pub argmax_out: DeviceBuffer,
+}
+
+impl ScratchBuffers {
+    pub fn destroy(&mut self, dev: &VulkanDevice) {
+        self.tokens.destroy(dev);
+        self.hidden.destroy(dev);
+        self.norm_buf.destroy(dev);
+        self.q_buf.destroy(dev);
+        self.k_buf.destroy(dev);
+        self.v_buf.destroy(dev);
+        self.attn_out.destroy(dev);
+        self.attn_gate.destroy(dev);
+        self.q_gate_tmp.destroy(dev);
+        self.ffn_gate.destroy(dev);
+        self.ffn_up.destroy(dev);
+        self.ffn_down.destroy(dev);
+        self.act_q.destroy(dev);
+        self.act_s.destroy(dev);
+        self.attn_partial_ml.destroy(dev);
+        self.attn_partial_acc.destroy(dev);
+        self.logits.destroy(dev);
+        self.argmax_vals.destroy(dev);
+        self.argmax_idx.destroy(dev);
+        self.argmax_out.destroy(dev);
+    }
+}
+
+pub(crate) struct DeviceLayer {
+    pub attn_norm: BufferSlice,
+    pub ffn_norm: BufferSlice,
+    pub post_attn_norm: Option<BufferSlice>,
+    pub post_ffn_norm: Option<BufferSlice>,
+    pub attn_q_norm: Option<BufferSlice>,
+    pub attn_k_norm: Option<BufferSlice>,
+
+    pub wq: DeviceWeight,
+    pub wk: DeviceWeight,
+    pub wv: Option<DeviceWeight>,
+    pub wo: DeviceWeight,
+    pub wq_bias: Option<BufferSlice>,
+    pub wk_bias: Option<BufferSlice>,
+    pub wv_bias: Option<BufferSlice>,
+    pub attn_gate: Option<DeviceWeight>,
+
+    pub ffn_up: DeviceWeight,
+    pub ffn_gate: DeviceWeight,
+    pub ffn_down: DeviceWeight,
+
+    pub head_count: usize,
+    pub head_kv: usize,
+    pub head_dim: usize,
+    pub attn_window: usize,
+    pub attn_scale: f32,
+    pub no_rope: bool,
+    pub fused_q_gate: bool,
+    pub value_from_key: bool,
+    pub shared_kv_source: Option<usize>,
+    pub rope_inv_freq: BufferSlice,
+    pub rope_half: usize,
+    pub rope_attn_scale: f32,
+    pub layer_scale: f32,
+    pub ffn_activation: FfnAct,
+    pub round_activations_bf16: bool,
+}
+
+/// A device-resident model running on Vulkan compute.
+pub struct VulkanModel {
+    pub(crate) dev: VulkanDevice,
+    pub(crate) reg: PipelineRegistry,
+    pub(crate) arena: DeviceArena,
+    pub(crate) staging: StagingBuffer,
+    pub(crate) cmd: CommandRecorder,
+
+    pub(crate) arch: String,
+    pub(crate) hidden: usize,
+    pub(crate) vocab_size: usize,
+    pub(crate) unpadded_vocab_size: usize,
+    pub(crate) max_context: usize,
+    pub(crate) rms_epsilon: f32,
+    pub(crate) post_norm_eps: f32,
+    pub(crate) residual_scale: f32,
+    pub(crate) embedding_scale: f32,
+    pub(crate) lm_head_multiplier: f32,
+    pub(crate) attn_logit_softcap: f32,
+    pub(crate) final_logit_softcap: f32,
+
+    pub(crate) embedding: DeviceWeight,
+    pub(crate) output_norm: BufferSlice,
+    pub(crate) output_head: DeviceWeight,
+    pub(crate) layers: Vec<DeviceLayer>,
+    pub(crate) kv_caches: Vec<Option<KvCacheLayer>>,
+    pub(crate) scratch: ScratchBuffers,
+
+    pub(crate) pos: usize,
+    pub(crate) block_start: Option<usize>,
+    pub(crate) residency: VulkanResidencyReport,
+    pub(crate) profiler_handle: Option<Arc<std::sync::Mutex<String>>>,
+}
+
+impl VulkanModel {
+    pub fn arch(&self) -> &str {
+        &self.arch
+    }
+
+    pub fn max_context(&self) -> usize {
+        self.max_context
+    }
+
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    pub fn residency(&self) -> &VulkanResidencyReport {
+        &self.residency
+    }
+
+    pub fn output_vocab_len(&self) -> usize {
+        if self.unpadded_vocab_size > 0 && self.unpadded_vocab_size <= self.vocab_size {
+            self.unpadded_vocab_size
+        } else {
+            self.vocab_size
+        }
+    }
+
+    pub fn profile_report(&self) -> Option<String> {
+        self.cmd
+            .profiler()
+            .is_enabled()
+            .then(|| self.cmd.profiler().report())
+    }
+
+    pub fn profiler_handle(&self) -> Option<Arc<std::sync::Mutex<String>>> {
+        self.profiler_handle.clone()
+    }
+}
+
+impl Drop for VulkanModel {
+    fn drop(&mut self) {
+        self.cmd.destroy(&self.dev);
+        self.scratch.destroy(&self.dev);
+        for kv in self.kv_caches.iter_mut().flatten() {
+            kv.destroy(&self.dev);
+        }
+        self.staging.destroy(&self.dev);
+        self.arena.destroy(&self.dev);
+        self.reg.destroy(&self.dev);
+    }
+}

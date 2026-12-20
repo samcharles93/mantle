@@ -3,12 +3,15 @@
 use std::fmt;
 
 use human_repr::HumanCount;
+use mantle_engine::loader::LoadError;
 
 /// Errors from Vulkan initialisation, allocation, loading, and execution.
 #[derive(Debug)]
 pub enum VulkanError {
     /// A Vulkan API, shader, or pipeline failure.
     Vulkan(String),
+    /// The model could not be loaded by the engine loader.
+    Load(LoadError),
     /// The model or tensor uses a feature not supported by the Vulkan path.
     Unsupported(String),
     /// A tensor shape or layout does not match what the kernel expects.
@@ -34,6 +37,7 @@ impl fmt::Display for VulkanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Vulkan(msg) => write!(f, "vulkan: {msg}"),
+            Self::Load(err) => write!(f, "{err}"),
             Self::Unsupported(msg) => write!(f, "unsupported on vulkan: {msg}"),
             Self::Shape { tensor, message } => write!(f, "{tensor}: {message}"),
             Self::InsufficientVram {
@@ -66,6 +70,12 @@ impl fmt::Display for VulkanError {
 }
 
 impl std::error::Error for VulkanError {}
+
+impl From<LoadError> for VulkanError {
+    fn from(err: LoadError) -> Self {
+        Self::Load(err)
+    }
+}
 
 impl From<VulkanError> for String {
     fn from(err: VulkanError) -> Self {
