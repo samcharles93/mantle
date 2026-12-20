@@ -92,14 +92,16 @@ use super::engram_cache::prefetch_ngram_layers_madvise;
 use super::looped::copy_d2d;
 use super::streams::{
     DeviceResidual, StreamScratch, mix_read_batch_maybe_wb, run_ngram_embed_batch,
+    run_ngram_embed_batch_decode,
 };
 use super::{
     DeviceAttention, DeviceDeltaNet, DeviceError, DeviceFfn, DeviceHeadInput, DeviceKv,
     DeviceKvStorage, DeviceKvType, DeviceLayer, DeviceModel, DevicePerLayerInputs,
-    DeviceSequenceState, DeviceShortConv, MmaTerms, MoeBatchScratch, Resident, ResidentLayout,
-    Scratch, ShortConvRollback, SpecacheShared, apply_activation_mul, branch_scale,
-    flush_pending_d2h_all, host_embedding_row, llama4_scale_at, lm_head_quantised_width,
-    matvec_selected_ready, run_specache_prefill_attention, shape, unsupported,
+    DeviceQsaIndexer, DeviceSequenceState, DeviceShortConv, MmaTerms, MoeBatchScratch, QsaScratch,
+    Resident, ResidentLayout, Scratch, ShortConvRollback, SpecacheShared, apply_activation_mul,
+    branch_scale, flush_pending_d2h_all, host_embedding_row, llama4_scale_at,
+    lm_head_quantised_width, matvec_selected_ready, run_specache_prefill_attention, shape,
+    unsupported,
 };
 use crate::nvtx::nvtx_range;
 use crate::profile::{Compute, Cost, Op, Stage, StageGuard, span};
@@ -322,19 +324,11 @@ impl DeviceModel {
     }
 
     /// `true` when this device model supports GPU continuous batching
-    /// (`step_batch` across attention, short-conv, and DeltaNet single-stream layers).
+    /// (`step_batch` across attention, QSA, n-gram, short-conv, and DeltaNet layers).
     pub fn supports_continuous_batch(&self) -> bool {
         !self.specache_enabled
-            && !self.layers.iter().any(|l| {
-                l.ngram_embed.is_some()
-                    || l.attention
-                        .as_ref()
-                        .is_some_and(|a| a.qsa_indexer.is_some())
-            })
             && self.owned_layer_end() == self.layers.len()
-            && matches!(self.head_input, DeviceHeadInput::Norm(_))
             && self.looped.is_none()
-            && self.per_layer.is_none()
             && self.prefill_gate(2).is_none()
     }
 
@@ -349,16 +343,64 @@ impl DeviceModel {
                 format!("expected {} KV slots, got {}", self.kv.len(), seq.kv.len()),
             ));
         }
-        if seq.short_conv.len() != self.layers.len() || seq.delta_net.len() != self.layers.len() {
+        if seq.short_conv.len() != self.layers.len()
+            || seq.delta_net.len() != self.layers.len()
+            || seq.ngram.len() != self.layers.len()
+        {
             return Err(shape(
                 op,
                 format!(
-                    "expected {} recurrent slots, got {} short-conv and {} DeltaNet",
+                    "expected {} recurrent slots, got {} short-conv, {} DeltaNet and {} n-gram",
                     self.layers.len(),
                     seq.short_conv.len(),
-                    seq.delta_net.len()
+                    seq.delta_net.len(),
+                    seq.ngram.len()
                 ),
             ));
+        }
+        for (i, (model_kv, seq_kv)) in self.kv.iter().zip(seq.kv.iter()).enumerate() {
+            match (model_kv, seq_kv) {
+                (None, None) => {}
+                (Some(model_kv), Some(seq_kv)) => {
+                    for (name, want, got) in [
+                        ("qsa_tail", &model_kv.qsa_tail, &seq_kv.qsa_tail),
+                        ("qsa_blocks", &model_kv.qsa_blocks, &seq_kv.qsa_blocks),
+                    ] {
+                        match (want, got) {
+                            (Some(want), Some(got)) if want.len() == got.len() => {}
+                            (Some(want), Some(got)) => {
+                                return Err(shape(
+                                    op,
+                                    format!(
+                                        "layer {i}: sequence {name} holds {} elements, expected {}",
+                                        got.len(),
+                                        want.len()
+                                    ),
+                                ));
+                            }
+                            (Some(_), None) => {
+                                return Err(shape(
+                                    op,
+                                    format!("layer {i}: missing sequence {name}"),
+                                ));
+                            }
+                            (None, Some(_)) => {
+                                return Err(shape(
+                                    op,
+                                    format!("layer {i}: unexpected sequence {name}"),
+                                ));
+                            }
+                            (None, None) => {}
+                        }
+                    }
+                }
+                (Some(_), None) => {
+                    return Err(shape(op, format!("layer {i}: missing sequence KV slot")));
+                }
+                (None, Some(_)) => {
+                    return Err(shape(op, format!("layer {i}: unexpected sequence KV slot")));
+                }
+            }
         }
         for (i, layer) in self.layers.iter().enumerate() {
             if let Some(conv) = &layer.short_conv {
@@ -389,23 +431,41 @@ impl DeviceModel {
                     ));
                 }
             }
+            if let Some(ngram) = &layer.ngram_embed {
+                let state = seq.ngram[i]
+                    .as_ref()
+                    .ok_or_else(|| shape(op, format!("layer {i}: missing n-gram state")))?;
+                if state.history.len() != ngram.inner.history.len()
+                    || state.conv_state.len() != ngram.conv_state.len()
+                {
+                    return Err(shape(
+                        op,
+                        format!("layer {i}: n-gram sequence state has the wrong shape"),
+                    ));
+                }
+            }
         }
         Ok(())
     }
 
     fn swap_sequence_state(&mut self, seq: &mut DeviceSequenceState) {
         std::mem::swap(&mut self.kv, &mut seq.kv);
-        for (layer, (sc_slot, dn_slot)) in self
-            .layers
-            .iter_mut()
-            .zip(seq.short_conv.iter_mut().zip(seq.delta_net.iter_mut()))
-        {
+        for (layer, ((sc_slot, dn_slot), ngram_slot)) in self.layers.iter_mut().zip(
+            seq.short_conv
+                .iter_mut()
+                .zip(seq.delta_net.iter_mut())
+                .zip(seq.ngram.iter_mut()),
+        ) {
             if let (Some(conv), Some(seq_state)) = (&mut layer.short_conv, sc_slot) {
                 std::mem::swap(&mut conv.state, seq_state);
             }
             if let (Some(dn), Some(seq_dn)) = (&mut layer.delta_net, dn_slot) {
                 std::mem::swap(&mut dn.conv_state, &mut seq_dn.conv_state);
                 std::mem::swap(&mut dn.recurrent_state, &mut seq_dn.recurrent_state);
+            }
+            if let (Some(ngram), Some(seq_ngram)) = (&mut layer.ngram_embed, ngram_slot) {
+                std::mem::swap(&mut ngram.inner.history, &mut seq_ngram.history);
+                std::mem::swap(&mut ngram.conv_state, &mut seq_ngram.conv_state);
             }
         }
     }
@@ -1467,6 +1527,24 @@ impl DeviceModel {
                 upload_device_ptrs(cuda, conv_ptrs_buf, &conv_addrs)?;
                 upload_device_ptrs(cuda, rec_ptrs_buf, &rec_addrs)?;
             }
+            if let Some(ptrs_buf) = &batch.ngram_ptrs {
+                let mut addrs = Vec::with_capacity(ptrs_buf.len());
+                for (layer_idx, layer) in layers.iter().enumerate().take(owned_end) {
+                    if layer.ngram_embed.is_none() {
+                        continue;
+                    }
+                    for seq in seqs.iter() {
+                        let state = seq.ngram[layer_idx].as_ref().ok_or_else(|| {
+                            shape(
+                                "step_batch",
+                                format!("layer {layer_idx}: missing n-gram state"),
+                            )
+                        })?;
+                        addrs.push(state.conv_state.address() as u64);
+                    }
+                }
+                upload_device_ptrs(cuda, ptrs_buf, &addrs)?;
+            }
         }
         if let Some(bs) = &mut batch.streams {
             repeat_streams_rows(cuda, &mut bs.state, &batch.x, hidden, dims.streams, n)?;
@@ -1487,6 +1565,7 @@ impl DeviceModel {
         let mut attn_norm_done = false;
         let mut sc_slot = 0usize;
         let mut dn_slot = 0usize;
+        let mut ngram_slot = 0usize;
         for index in 0..owned_end {
             let _layer = nvtx_range!("L{index} layer [{n} rows]");
             if !attn_norm_done {
@@ -1568,15 +1647,35 @@ impl DeviceModel {
                                     n,
                                 )?;
                             }
-                            run_ngram_embed_batch(
-                                &gemm,
-                                &mut batch.gemm,
-                                ngram,
-                                bs,
-                                tokens,
-                                hidden,
-                                eps,
-                            )?;
+                            if let CudaBatchTarget::Decode { seqs } = &mut target {
+                                let ptrs_buf = batch.ngram_ptrs.as_ref().ok_or_else(|| {
+                                    shape("step_batch", "n-gram decode without state pointer table")
+                                })?;
+                                let ptrs_view = ptrs_buf.view(ngram_slot * n, n)?;
+                                run_ngram_embed_batch_decode(
+                                    &gemm,
+                                    &mut batch.gemm,
+                                    ngram,
+                                    bs,
+                                    tokens,
+                                    seqs,
+                                    index,
+                                    &ptrs_view,
+                                    hidden,
+                                    eps,
+                                )?;
+                            } else {
+                                run_ngram_embed_batch(
+                                    &gemm,
+                                    &mut batch.gemm,
+                                    ngram,
+                                    bs,
+                                    tokens,
+                                    hidden,
+                                    eps,
+                                )?;
+                            }
+                            ngram_slot += 1;
                         }
                         mix_read_batch_maybe_wb(
                             &gemm,
@@ -2277,6 +2376,9 @@ pub(super) struct Batch {
     delta: Option<DeltaBatchScratch>,
     ple: Option<PleBatchScratch>,
     streams: Option<StreamScratch>,
+    /// Per-layer device table of `n` sequence n-gram conv state pointers for
+    /// `step_batch`.
+    ngram_ptrs: Option<DeviceBuffer>,
     qsa: Option<QsaBatchScratch>,
     /// Present when a q8 cache has a sliding-window layer, whose ring a long
     /// chunk can wrap.
@@ -2411,6 +2513,16 @@ impl Batch {
         } else {
             None
         };
+        let ngram_count = model
+            .layers
+            .iter()
+            .filter(|layer| layer.ngram_embed.is_some())
+            .count();
+        let ngram_ptrs = if for_decode && ngram_count > 0 {
+            Some(cuda.alloc_u64(n * ngram_count)?)
+        } else {
+            None
+        };
         let qsa = if dims.max_qsa_keep > 0 {
             // Tile by the visible prefix, not the configured context. Bound
             // key storage to 32 MiB or one row, whichever is larger.
@@ -2477,6 +2589,7 @@ impl Batch {
             delta,
             ple,
             streams,
+            ngram_ptrs,
             qsa,
             q8_ring,
             specache_row_max,
@@ -4124,49 +4237,51 @@ fn run_attention_batch(
             .as_mut()
             .ok_or_else(|| shape("qsa", "missing QSA batch scratch"))?;
         gemm.project_again(Op::QkvProj, scratch, &qsa.qk_proj, normed, &mut qb.qk, n)?;
-        let blocks = cache
-            .qsa_blocks
-            .as_mut()
-            .ok_or_else(|| shape("qsa", "missing qsa_blocks buffer"))?;
-        let tail = cache
-            .qsa_tail
-            .as_mut()
-            .ok_or_else(|| shape("qsa", "missing qsa_tail buffer"))?;
-        let qsa_rope_half = if qsa.apply_rope {
-            attention.rope_half
-        } else {
-            0
-        };
-        let max_blocks = blocks.len() / qsa.head_dim.max(1);
-        qsa_compress_blocks_batch(
-            cuda,
-            QsaCompressBatchArgs {
-                blocks_out: blocks,
-                qk_batch: &qb.qk,
+        if !matches!(&target, CudaBatchTarget::Decode { .. }) {
+            let blocks = cache
+                .qsa_blocks
+                .as_mut()
+                .ok_or_else(|| shape("qsa", "missing qsa_blocks buffer"))?;
+            let tail = cache
+                .qsa_tail
+                .as_mut()
+                .ok_or_else(|| shape("qsa", "missing qsa_tail buffer"))?;
+            let qsa_rope_half = if qsa.apply_rope {
+                attention.rope_half
+            } else {
+                0
+            };
+            let max_blocks = blocks.len() / qsa.head_dim.max(1);
+            qsa_compress_blocks_batch(
+                cuda,
+                QsaCompressBatchArgs {
+                    blocks_out: blocks,
+                    qk_batch: &qb.qk,
+                    tail,
+                    k_norm: &qsa.k_norm,
+                    inv_freq: &attention.rope_inv_freq,
+                    start_pos,
+                    n_rows: n,
+                    heads: qsa.heads,
+                    head_dim: qsa.head_dim,
+                    ratio: qsa.compress_ratio,
+                    rope_half: qsa_rope_half,
+                    rope_scale: attention.rope_scale,
+                    eps,
+                    max_blocks,
+                },
+            )?;
+            qsa_update_tail_batch(
+                cuda,
                 tail,
-                k_norm: &qsa.k_norm,
-                inv_freq: &attention.rope_inv_freq,
+                &qb.qk,
                 start_pos,
-                n_rows: n,
-                heads: qsa.heads,
-                head_dim: qsa.head_dim,
-                ratio: qsa.compress_ratio,
-                rope_half: qsa_rope_half,
-                rope_scale: attention.rope_scale,
-                eps,
-                max_blocks,
-            },
-        )?;
-        qsa_update_tail_batch(
-            cuda,
-            tail,
-            &qb.qk,
-            start_pos,
-            n,
-            qsa.heads,
-            qsa.head_dim,
-            qsa.compress_ratio,
-        )?;
+                n,
+                qsa.heads,
+                qsa.head_dim,
+                qsa.compress_ratio,
+            )?;
+        }
     }
     if let Some(bias) = &attention.v_bias {
         let _bias_range = span!(
@@ -4422,17 +4537,53 @@ fn run_attention_batch(
             let seq_cache = seq.kv[layer]
                 .as_mut()
                 .ok_or_else(|| shape("step_batch", format!("layer {layer}: no KV cache")))?;
-            store_and_attend_row(
-                cuda,
-                attention,
-                seq_cache,
-                row_scratch,
-                seq.pos,
-                row,
-                n_head,
-                softcap,
-                (q_normed, k_normed, v, attn),
-            )?;
+            let pos = seq.pos;
+            let selected_len = if let Some(qsa) = &attention.qsa_indexer {
+                let qb = qsa_batch
+                    .as_mut()
+                    .ok_or_else(|| shape("qsa", "missing QSA batch scratch"))?;
+                let qs = row_scratch
+                    .qsa
+                    .as_mut()
+                    .ok_or_else(|| shape("qsa", "missing QsaScratch"))?;
+                qsa_decode_row(cuda, attention, qsa, qb, qs, seq_cache, row, pos, eps)?
+            } else {
+                None
+            };
+            if let Some(selected_len) = selected_len {
+                let Scratch {
+                    attn_splits,
+                    qsa: qsa_scratch,
+                    ..
+                } = row_scratch;
+                let qs = qsa_scratch
+                    .as_mut()
+                    .ok_or_else(|| shape("qsa", "missing QsaScratch"))?;
+                store_and_attend_row_split(
+                    cuda,
+                    attention,
+                    seq_cache,
+                    attn_splits,
+                    Some((&qs.selected_pos, selected_len)),
+                    pos,
+                    row,
+                    n_head,
+                    softcap,
+                    (q_normed, k_normed, v, attn),
+                )?;
+            } else {
+                store_and_attend_row(
+                    cuda,
+                    attention,
+                    seq_cache,
+                    row_scratch,
+                    pos,
+                    row,
+                    n_head,
+                    softcap,
+                    (q_normed, k_normed, v, attn),
+                )?;
+            }
         }
     } else if let CudaBatchTarget::BidirectionalBlock {
         prefix_len,
@@ -4808,6 +4959,131 @@ fn run_attention_batch(
     gemm.project(Op::OProj, scratch, &attention.wo, attn, proj, n)
 }
 
+/// Advances one sequence's QSA indexer state for a decode-batch row and
+/// returns the selected sparse length when the row is past the dense budget.
+/// The selection itself is left in `qs.selected_pos`.
+#[allow(clippy::too_many_arguments)]
+fn qsa_decode_row(
+    cuda: &Cuda,
+    attention: &DeviceAttention,
+    qsa: &DeviceQsaIndexer,
+    qb: &QsaBatchScratch,
+    qs: &mut QsaScratch,
+    cache: &mut DeviceKv,
+    row: usize,
+    pos: usize,
+    eps: f32,
+) -> Result<Option<usize>, DeviceError> {
+    let keep = qsa.budget / qsa.compress_ratio;
+    let complete = (pos + 1) / qsa.compress_ratio;
+    let rope_half = if qsa.apply_rope {
+        attention.rope_half
+    } else {
+        0
+    };
+    let qk_stride = (qsa.heads + 1) * qsa.head_dim;
+    let inv_freq = (rope_half > 0).then_some(&*attention.rope_inv_freq);
+    let (Some(tail), Some(blocks)) = (&mut cache.qsa_tail, &mut cache.qsa_blocks) else {
+        return Err(shape("qsa", "missing qsa_tail or qsa_blocks buffer"));
+    };
+    let max_blocks = blocks.len() / qsa.head_dim.max(1);
+    if complete <= keep {
+        if cache.cache_len > qsa.budget {
+            let qk_row = qb.qk.view(row * qk_stride, qk_stride)?;
+            crate::qsa_step_tail_compress(
+                cuda,
+                tail,
+                blocks,
+                &qk_row,
+                &qsa.k_norm,
+                inv_freq,
+                pos,
+                None,
+                qsa.heads,
+                qsa.head_dim,
+                qsa.compress_ratio,
+                rope_half,
+                attention.rope_scale,
+                eps,
+                max_blocks,
+            )?;
+        }
+        return Ok(None);
+    }
+    if cache.ring || pos >= cache.cache_len {
+        return Err(unsupported(format!(
+            "QSA sparse selection past KV cache length {} at pos {pos}",
+            cache.cache_len
+        )));
+    }
+    let qk_row = qb.qk.view(row * qk_stride, qk_stride)?;
+    crate::qsa_prep_queries_batch(
+        cuda,
+        &mut qs.q_normed,
+        &qk_row,
+        &qsa.q_norm,
+        &attention.rope_inv_freq,
+        pos,
+        0,
+        1,
+        qsa.heads,
+        qsa.head_dim,
+        rope_half,
+        attention.rope_scale,
+        eps,
+    )?;
+    crate::qsa_step_tail_compress(
+        cuda,
+        tail,
+        blocks,
+        &qk_row,
+        &qsa.k_norm,
+        inv_freq,
+        pos,
+        None,
+        qsa.heads,
+        qsa.head_dim,
+        qsa.compress_ratio,
+        rope_half,
+        attention.rope_scale,
+        eps,
+        max_blocks,
+    )?;
+    crate::qsa_score_blocks_u64_at(
+        cuda,
+        &mut qs.keys,
+        &qs.q_normed,
+        0,
+        blocks,
+        qsa.heads,
+        qsa.head_dim,
+        complete,
+    )?;
+    let selected_len = crate::qsa_select_positions(
+        cuda,
+        &mut qs.topk_temp,
+        &qs.keys,
+        &mut qs.topk_keys,
+        &mut qs.kept_unsorted,
+        &mut qs.kept_sorted,
+        &mut qs.selected_pos,
+        complete,
+        keep,
+        qsa.compress_ratio,
+        pos,
+    )?;
+    if selected_len == 0 || selected_len > cache.cache_len {
+        return Err(shape(
+            "qsa",
+            format!(
+                "selected_len {selected_len} outside 1..={}",
+                cache.cache_len
+            ),
+        ));
+    }
+    Ok(Some(selected_len))
+}
+
 /// Store and attend one row at a time, in position order. A row's store can
 /// overwrite a slot an earlier row still reads, so the order is the contract.
 /// The kernels take whole buffers, so each row travels through one-row
@@ -4828,20 +5104,45 @@ fn store_and_attend_row(
         &DeviceBuffer,
         &mut DeviceBuffer,
     ),
-) -> Result<(), CudaError> {
+) -> Result<(), DeviceError> {
+    let Scratch { attn_splits, .. } = row_scratch;
+    store_and_attend_row_split(
+        cuda,
+        attention,
+        cache,
+        attn_splits,
+        None,
+        pos,
+        row,
+        n_head,
+        softcap,
+        (q_normed, k_normed, v, attn),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_and_attend_row_split(
+    cuda: &Cuda,
+    attention: &DeviceAttention,
+    cache: &mut DeviceKv,
+    splits_row: &mut crate::AttentionSplits,
+    selected: Option<(&DeviceBuffer, usize)>,
+    pos: usize,
+    row: usize,
+    n_head: usize,
+    softcap: f32,
+    (q_normed, k_normed, v, attn): (
+        &DeviceBuffer,
+        &DeviceBuffer,
+        &DeviceBuffer,
+        &mut DeviceBuffer,
+    ),
+) -> Result<(), DeviceError> {
     let q_dim = n_head * attention.head_dim;
     let kv_stride = attention.kv_stride;
-    let q_row = q_normed.view(row * q_dim, q_dim)?;
-    let mut out_row = attn.view(row * q_dim, q_dim)?;
-    let splits_row = &mut row_scratch.attn_splits;
     let k_row = k_normed.view(row * kv_stride, kv_stride)?;
     let v_row = v.view(row * kv_stride, kv_stride)?;
     let cache_pos = pos % cache.cache_len;
-    let start = if attention.window > 0 {
-        pos.saturating_sub(attention.window - 1)
-    } else {
-        0
-    };
     match &mut cache.storage {
         DeviceKvStorage::F16 {
             k: cache_k,
@@ -4849,6 +5150,76 @@ fn store_and_attend_row(
         } => {
             store_kv_f16_row(cuda, cache_k, &k_row, cache_pos, kv_stride)?;
             store_kv_f16_row(cuda, cache_v, &v_row, cache_pos, kv_stride)?;
+        }
+        DeviceKvStorage::Q8 {
+            k: cache_k,
+            k_scales,
+            v: cache_v,
+            v_scales,
+            blocks_per_row,
+        } => {
+            store_kv_pairs_q8_row_broadcast(
+                cuda,
+                cache_k,
+                k_scales,
+                cache_v,
+                v_scales,
+                &k_row,
+                &v_row,
+                cache_pos,
+                kv_stride,
+                *blocks_per_row,
+            )?;
+        }
+        DeviceKvStorage::Specache(_) => {
+            return Err(CudaError::invalid(
+                "store_and_attend_row",
+                "dense per-row store is not used on SpeCache layers",
+            )
+            .into());
+        }
+    }
+    if let Some((positions, selected_len)) = selected {
+        super::attention::attend_kv_storage_mixed_opts(
+            cuda,
+            q_normed,
+            row * q_dim,
+            attn,
+            row * q_dim,
+            splits_row,
+            &cache.storage,
+            selected_len - 1,
+            0,
+            None,
+            Some(crate::SelectedRows {
+                positions,
+                rows: 1,
+                stride: 0,
+            }),
+            kv_stride,
+            attention.head_dim,
+            n_head,
+            attention.kv_heads,
+            cache.cache_len,
+            false,
+            attention.scale,
+            softcap,
+            None,
+        )?;
+        return Ok(());
+    }
+    let q_row = q_normed.view(row * q_dim, q_dim)?;
+    let mut out_row = attn.view(row * q_dim, q_dim)?;
+    let start = if attention.window > 0 {
+        pos.saturating_sub(attention.window - 1)
+    } else {
+        0
+    };
+    match &cache.storage {
+        DeviceKvStorage::F16 {
+            k: cache_k,
+            v: cache_v,
+        } => {
             attention_inner_f16_cache(
                 cuda,
                 &q_row,
@@ -4875,18 +5246,6 @@ fn store_and_attend_row(
             v_scales,
             blocks_per_row,
         } => {
-            store_kv_pairs_q8_row_broadcast(
-                cuda,
-                cache_k,
-                k_scales,
-                cache_v,
-                v_scales,
-                &k_row,
-                &v_row,
-                cache_pos,
-                kv_stride,
-                *blocks_per_row,
-            )?;
             attention_inner_mixed_cache(
                 cuda,
                 &q_row,
@@ -4917,7 +5276,8 @@ fn store_and_attend_row(
             return Err(CudaError::invalid(
                 "store_and_attend_row",
                 "dense per-row store is not used on SpeCache layers",
-            ));
+            )
+            .into());
         }
     }
     Ok(())
@@ -4939,7 +5299,7 @@ fn per_row_attention(
         &DeviceBuffer,
         &mut DeviceBuffer,
     ),
-) -> Result<(), CudaError> {
+) -> Result<(), DeviceError> {
     for row in 0..n {
         store_and_attend_row(
             cuda,

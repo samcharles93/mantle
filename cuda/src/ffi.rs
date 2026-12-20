@@ -434,6 +434,18 @@ unsafe extern "C" {
         n_rows: i32,
         stream: CudaStream,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaCausalConvDilatedStepPtrsF32(
+        input: *const f32,
+        weight: *const f32,
+        state_ptrs: *const *mut f32,
+        out: *mut f32,
+        channels: i32,
+        klen: i32,
+        dilation: i32,
+        n_rows: i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaNgramResidualSiluAddF32(
         state: *mut f32,
         gated: *const f32,

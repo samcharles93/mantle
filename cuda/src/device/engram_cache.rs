@@ -332,6 +332,24 @@ impl EngramTier {
         self.materialize_cached(cuda, block, n_rows, out, madvise_misses)
     }
 
+    /// Materialize precomputed table rows without touching `block.history`.
+    pub(super) fn materialize_row_ids(
+        &mut self,
+        cuda: &Cuda,
+        block: &NgramEmbedding,
+        row_ids: &[usize],
+        out: &mut DeviceBuffer,
+        madvise_misses: bool,
+    ) -> Result<(), DeviceError> {
+        self.row_ids_usize.clear();
+        self.row_ids_usize.extend_from_slice(row_ids);
+        let n_rows = self.row_ids_usize.len();
+        if self.vram.is_none() {
+            return self.materialize_uncached(cuda, block, n_rows, out, madvise_misses);
+        }
+        self.materialize_cached(cuda, block, n_rows, out, madvise_misses)
+    }
+
     fn materialize_uncached(
         &mut self,
         cuda: &Cuda,

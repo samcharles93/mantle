@@ -8,20 +8,21 @@ use super::engram_cache::EngramTier;
 use super::prefill::{Gemm, GemmScratch};
 use super::{
     Blas, Cuda, DeviceBuffer, DeviceError, DeviceFfn, DeviceKv, DeviceKvStorage, DeviceLayer,
-    GraphCache, Int8Decode, PhaseScope, Resident, Scratch, SegmentGraphKey, SpecacheShared,
-    WeightCache, attention_chunk_counts, attention_would_overflow_ring, attn_quantised_width,
-    check_weight_shape, ffn_quantised_width, lm_head_quantised_width, matvec_selected,
-    matvec_selected_ready, quantised_width, require_device_embedding, require_device_weight,
-    run_attention, run_delta_net_graphed, run_ffn, run_shortconv, shape, try_dp4a_group,
-    unsupported, upload_values, upload_weight,
+    DeviceSequenceState, GraphCache, Int8Decode, PhaseScope, Resident, Scratch, SegmentGraphKey,
+    SpecacheShared, WeightCache, attention_chunk_counts, attention_would_overflow_ring,
+    attn_quantised_width, check_weight_shape, ffn_quantised_width, lm_head_quantised_width,
+    matvec_selected, matvec_selected_ready, quantised_width, require_device_embedding,
+    require_device_weight, run_attention, run_delta_net_graphed, run_ffn, run_shortconv, shape,
+    try_dp4a_group, unsupported, upload_values, upload_weight,
 };
 use crate::nvtx::{self, nvtx_range};
 use crate::profile::{Cost, Op, span};
 use crate::{
-    CudaError, QuantTarget, causal_conv_dilated_batch, logit_softcap, ngram_gate_value_rows,
-    ngram_residual_silu_add, repeat_streams, rmsnorm_grouped_rows, rmsnorm_grouped_rows_quant,
-    rmsnorm_grouped_rows_quant_inject, scale_f32_in_place, stream_inject_weights_rows,
-    stream_mix_activation_rows, stream_mix_activation_rows_quant, stream_mix_down_batch_k_split,
+    CudaError, QuantTarget, causal_conv_dilated_batch, causal_conv_dilated_batch_ptrs,
+    logit_softcap, ngram_gate_value_rows, ngram_residual_silu_add, repeat_streams,
+    rmsnorm_grouped_rows, rmsnorm_grouped_rows_quant, rmsnorm_grouped_rows_quant_inject,
+    scale_f32_in_place, stream_inject_weights_rows, stream_mix_activation_rows,
+    stream_mix_activation_rows_quant, stream_mix_down_batch_k_split,
     stream_mix_down_batch_mma_prefused, stream_mix_down_inject_batch_mma,
     stream_mix_down_inject_dp4a, stream_mix_reduce_rows, stream_mix_reduce_rows_quant,
     stream_mix_up_reduce_batch_mma, stream_mix_up_reduce_quant_dp4a,
@@ -916,8 +917,20 @@ fn finish_ngram_embed(
     hidden: usize,
     eps: f32,
     n: usize,
+    decode_state_ptrs: Option<&DeviceBuffer>,
 ) -> Result<(), DeviceError> {
-    let streams = ngram.streams;
+    let DeviceNgramEmbedding {
+        norm_key,
+        norm_query,
+        norm_conv,
+        conv_kernel,
+        conv_state,
+        conv_klen,
+        conv_dilation,
+        streams,
+        ..
+    } = ngram;
+    let streams = *streams;
     let width = streams * hidden;
     let (
         Some(ngram_key),
@@ -941,7 +954,7 @@ fn finish_ngram_embed(
         cuda,
         ngram_key_normed,
         ngram_key,
-        &ngram.norm_key,
+        norm_key,
         eps,
         hidden,
         streams,
@@ -951,7 +964,7 @@ fn finish_ngram_embed(
         cuda,
         &mut ss.normed,
         &ss.state,
-        &ngram.norm_query,
+        norm_query,
         eps,
         hidden,
         streams,
@@ -971,23 +984,42 @@ fn finish_ngram_embed(
         cuda,
         ngram_normed,
         ngram_gated,
-        &ngram.norm_conv,
+        norm_conv,
         eps,
         hidden,
         streams,
         n,
     )?;
-    causal_conv_dilated_batch(
-        cuda,
-        ngram_normed,
-        &ngram.conv_kernel,
-        &mut ngram.conv_state,
-        ngram_conv,
-        width,
-        ngram.conv_klen,
-        ngram.conv_dilation,
-        n,
-    )?;
+    match decode_state_ptrs {
+        Some(ptrs) => {
+            // SAFETY: `ptrs` holds `n` valid per-sequence conv state pointers,
+            // each sized for `(klen - 1) * dilation * width` floats.
+            unsafe {
+                causal_conv_dilated_batch_ptrs(
+                    cuda,
+                    ngram_normed,
+                    conv_kernel,
+                    ptrs,
+                    ngram_conv,
+                    width,
+                    *conv_klen,
+                    *conv_dilation,
+                    n,
+                )?
+            }
+        }
+        None => causal_conv_dilated_batch(
+            cuda,
+            ngram_normed,
+            conv_kernel,
+            conv_state,
+            ngram_conv,
+            width,
+            *conv_klen,
+            *conv_dilation,
+            n,
+        )?,
+    }
     ngram_residual_silu_add(cuda, &mut ss.state, ngram_gated, ngram_conv, n * width)?;
     Ok(())
 }
@@ -1053,7 +1085,7 @@ fn run_ngram_embed(
         x_quant,
         x_scale,
     )?;
-    finish_ngram_embed(cuda, ngram, ss, hidden, eps, 1)
+    finish_ngram_embed(cuda, ngram, ss, hidden, eps, 1, None)
 }
 
 pub(super) fn run_ngram_embed_batch(
@@ -1090,7 +1122,69 @@ pub(super) fn run_ngram_embed_batch(
         ngram_value,
         n,
     )?;
-    finish_ngram_embed(gemm.cuda, ngram, ss, hidden, eps, n)
+    finish_ngram_embed(gemm.cuda, ngram, ss, hidden, eps, n, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_ngram_embed_batch_decode(
+    gemm: &Gemm,
+    gemm_scratch: &mut GemmScratch,
+    ngram: &mut DeviceNgramEmbedding,
+    ss: &mut StreamScratch,
+    tokens: &[u32],
+    seqs: &mut [&mut DeviceSequenceState],
+    layer: usize,
+    conv_state_ptrs: &DeviceBuffer,
+    hidden: usize,
+    eps: f32,
+) -> Result<(), DeviceError> {
+    let n = tokens.len();
+    let (Some(ngram_rows), Some(ngram_key), Some(ngram_value)) =
+        (&mut ss.ngram_rows, &mut ss.ngram_key, &mut ss.ngram_value)
+    else {
+        return Err(shape("ngram", "missing n-gram device scratch"));
+    };
+    let mut row_ids = Vec::with_capacity(n * ngram.inner.head_sizes.len());
+    let mut row_buf = Vec::new();
+    for (row, seq) in seqs.iter_mut().enumerate() {
+        let state = seq.ngram[layer]
+            .as_mut()
+            .ok_or_else(|| shape("ngram", format!("layer {layer}: missing n-gram state")))?;
+        let token = i64::from(tokens[row]);
+        ngram
+            .inner
+            .hash_rows_with_history(&state.history, token, &mut row_buf);
+        for &id in &row_buf {
+            let id = usize::try_from(id).map_err(|_| shape("ngram", "negative row"))?;
+            row_ids.push(id);
+        }
+        if !state.history.is_empty() {
+            state.history.rotate_left(1);
+            if let Some(newest) = state.history.last_mut() {
+                *newest = token;
+            }
+        }
+    }
+    ngram
+        .tier
+        .materialize_row_ids(gemm.cuda, &ngram.inner, &row_ids, ngram_rows, false)?;
+    gemm.project(
+        Op::PerLayerInputs,
+        gemm_scratch,
+        &ngram.key_proj,
+        ngram_rows,
+        ngram_key,
+        n,
+    )?;
+    gemm.project_again(
+        Op::PerLayerInputs,
+        gemm_scratch,
+        &ngram.value_proj,
+        ngram_rows,
+        ngram_value,
+        n,
+    )?;
+    finish_ngram_embed(gemm.cuda, ngram, ss, hidden, eps, n, Some(conv_state_ptrs))
 }
 
 /// Whether `layer`'s QSA attention is currently sparse (`complete_blocks > keep`)

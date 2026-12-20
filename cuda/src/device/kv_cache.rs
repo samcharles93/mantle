@@ -177,6 +177,13 @@ pub(super) struct DeviceDeltaNetState {
     pub(super) recurrent_state: DeviceBuffer,
 }
 
+/// Per-sequence n-gram history and dilated-conv state for one layer.
+pub(super) struct DeviceNgramState {
+    pub(super) history: Vec<i64>,
+    pub(super) eos_token: i64,
+    pub(super) conv_state: DeviceBuffer,
+}
+
 /// Per-sequence device KV cache, recurrent state, and position for GPU
 /// continuous batching.
 pub struct DeviceSequenceState {
@@ -184,6 +191,7 @@ pub struct DeviceSequenceState {
     pub(super) kv: Vec<Option<DeviceKv>>,
     pub(super) short_conv: Vec<Option<DeviceBuffer>>,
     pub(super) delta_net: Vec<Option<DeviceDeltaNetState>>,
+    pub(super) ngram: Vec<Option<DeviceNgramState>>,
     /// Set by [`Self::reset`] so GPU recurrent buffers are zeroed before the
     /// next prefill or decode step without requiring `&Cuda` in `reset()`.
     pub(super) recurrent_dirty: bool,
@@ -201,19 +209,34 @@ impl DeviceSequenceState {
         let mut kv = Vec::with_capacity(model.kv.len());
         for slot in &model.kv {
             let entry = match slot {
-                Some(src) => Some(DeviceKv {
-                    storage: allocate_kv_storage(
-                        &model.cuda,
-                        model.kv_type,
-                        src.cache_len,
-                        src.kv_stride,
-                    )?,
-                    kv_stride: src.kv_stride,
-                    cache_len: src.cache_len,
-                    ring: src.ring,
-                    qsa_tail: None,
-                    qsa_blocks: None,
-                }),
+                Some(src) => {
+                    let mut qsa_tail = src
+                        .qsa_tail
+                        .as_ref()
+                        .map(|buf| model.cuda.alloc_f32(buf.len()))
+                        .transpose()?;
+                    if let Some(buf) = qsa_tail.as_mut() {
+                        zero_f32_async(&model.cuda, buf)?;
+                    }
+                    let qsa_blocks = src
+                        .qsa_blocks
+                        .as_ref()
+                        .map(|buf| model.cuda.alloc_f32(buf.len()))
+                        .transpose()?;
+                    Some(DeviceKv {
+                        storage: allocate_kv_storage(
+                            &model.cuda,
+                            model.kv_type,
+                            src.cache_len,
+                            src.kv_stride,
+                        )?,
+                        kv_stride: src.kv_stride,
+                        cache_len: src.cache_len,
+                        ring: src.ring,
+                        qsa_tail,
+                        qsa_blocks,
+                    })
+                }
                 None => None,
             };
             kv.push(entry);
@@ -245,11 +268,28 @@ impl DeviceSequenceState {
             };
             delta_net.push(dn);
         }
+        let mut ngram = Vec::with_capacity(model.layers.len());
+        for layer in &model.layers {
+            let state = match &layer.ngram_embed {
+                Some(ng) => {
+                    let mut conv_state = model.cuda.alloc_f32(ng.conv_state.len())?;
+                    zero_f32_async(&model.cuda, &mut conv_state)?;
+                    Some(DeviceNgramState {
+                        history: vec![ng.inner.eos_token; ng.inner.history.len()],
+                        eos_token: ng.inner.eos_token,
+                        conv_state,
+                    })
+                }
+                None => None,
+            };
+            ngram.push(state);
+        }
         Ok(Self {
             pos: 0,
             kv,
             short_conv,
             delta_net,
+            ngram,
             recurrent_dirty: false,
         })
     }
@@ -261,7 +301,9 @@ impl DeviceSequenceState {
     pub fn reset(&mut self) {
         self.pos = 0;
         self.recurrent_dirty = self.short_conv.iter().any(Option::is_some)
-            || self.delta_net.iter().any(Option::is_some);
+            || self.delta_net.iter().any(Option::is_some)
+            || self.ngram.iter().any(Option::is_some)
+            || self.kv.iter().flatten().any(|kv| kv.qsa_tail.is_some());
     }
 
     /// Zeroes recurrent state buffers on the GPU if [`Self::reset`] was called
@@ -276,6 +318,15 @@ impl DeviceSequenceState {
         for dn in self.delta_net.iter_mut().flatten() {
             zero_f32_async(cuda, &mut dn.conv_state)?;
             zero_f32_async(cuda, &mut dn.recurrent_state)?;
+        }
+        for kv in self.kv.iter_mut().flatten() {
+            if let Some(tail) = &mut kv.qsa_tail {
+                zero_f32_async(cuda, tail)?;
+            }
+        }
+        for state in self.ngram.iter_mut().flatten() {
+            state.history.fill(state.eos_token);
+            zero_f32_async(cuda, &mut state.conv_state)?;
         }
         self.recurrent_dirty = false;
         Ok(())

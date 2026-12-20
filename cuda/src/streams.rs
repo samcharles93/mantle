@@ -1043,6 +1043,60 @@ pub fn causal_conv_dilated_batch(
     )
 }
 
+/// Causal dilated convolution for one token per sequence, each row updating
+/// its own `*mut f32` state from `state_ptrs`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn causal_conv_dilated_batch_ptrs(
+    cuda: &Cuda,
+    input: &DeviceBuffer,
+    weight: &DeviceBuffer,
+    state_ptrs: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    channels: usize,
+    klen: usize,
+    dilation: usize,
+    n_rows: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaCausalConvDilatedStepPtrsF32";
+    let io_elems = n_rows
+        .checked_mul(channels)
+        .ok_or_else(|| CudaError::invalid(OP, "n_rows * channels overflows"))?;
+    let weight_elems = channels
+        .checked_mul(klen)
+        .ok_or_else(|| CudaError::invalid(OP, "channels * klen overflows"))?;
+    input.require_len(io_elems, OP)?;
+    weight.require_len(weight_elems, OP)?;
+    state_ptrs.require_len(n_rows, OP)?;
+    out.require_len(io_elems, OP)?;
+    let channels_c = dim(OP, "channels", channels)?;
+    let klen_c = dim(OP, "klen", klen)?;
+    let dilation_c = dim(OP, "dilation", dilation)?;
+    let rows_c = dim(OP, "n_rows", n_rows)?;
+    let in_ptr = input.f32_const(OP)?;
+    let w_ptr = weight.f32_const(OP)?;
+    let states_ptr = state_ptrs.u64_const(OP)?.cast::<*mut f32>();
+    let out_ptr = out.f32_ptr(OP)?;
+    // SAFETY: `state_ptrs` holds `n_rows` valid per-sequence state pointers (each
+    // at least `(klen - 1) * dilation * channels` floats); all other buffers
+    // were sized above and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaCausalConvDilatedStepPtrsF32(
+                in_ptr,
+                w_ptr,
+                states_ptr,
+                out_ptr,
+                channels_c,
+                klen_c,
+                dilation_c,
+                rows_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 pub fn ngram_residual_silu_add(
     cuda: &Cuda,
     state: &mut DeviceBuffer,
@@ -1191,6 +1245,92 @@ mod tests {
             .zip(b)
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn causal_conv_dilated_batch_ptrs_matches_per_sequence_steps() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let (channels, klen, dilation, n_seqs, prefix, next) =
+            (40usize, 3usize, 2usize, 3usize, 3usize, 1usize);
+        let history = (klen - 1) * dilation;
+        let state_len = history * channels;
+        let weight: Vec<f32> = (0..channels * klen)
+            .map(|i| ((i * 7 % 23) as f32 - 11.0) * 0.03)
+            .collect();
+        let inputs: Vec<f32> = (0..n_seqs * (prefix + next) * channels)
+            .map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.05)
+            .collect();
+        let d_weight = cuda.alloc_from(&weight).expect("weight");
+
+        let mut want_states = Vec::new();
+        let mut want_next = Vec::with_capacity(n_seqs * channels);
+        for seq in 0..n_seqs {
+            let base = seq * (prefix + next) * channels;
+            let mut state = cuda.alloc_f32(state_len).expect("state");
+            state.upload(&cuda, &vec![0.0f32; state_len]).expect("zero");
+            let mut out = cuda.alloc_f32((prefix + next) * channels).expect("out");
+            let d_in = cuda
+                .alloc_from(&inputs[base..base + (prefix + next) * channels])
+                .expect("in");
+            causal_conv_dilated_batch(
+                &cuda,
+                &d_in,
+                &d_weight,
+                &mut state,
+                &mut out,
+                channels,
+                klen,
+                dilation,
+                prefix + next,
+            )
+            .expect("single");
+            let mut out_host = vec![0.0f32; (prefix + next) * channels];
+            out.download(&cuda, &mut out_host).expect("dl");
+            want_next.extend_from_slice(&out_host[prefix * channels..]);
+            let mut state_host = vec![0.0f32; state_len];
+            state.download(&cuda, &mut state_host).expect("dl state");
+            want_states.push(state_host);
+        }
+        let mut current_states = Vec::with_capacity(n_seqs);
+        let mut batch_in = Vec::with_capacity(n_seqs * channels);
+        for seq in 0..n_seqs {
+            let mut state = cuda.alloc_f32(state_len).expect("state");
+            state.upload(&cuda, &vec![0.0f32; state_len]).expect("zero");
+            let base = seq * (prefix + next) * channels;
+            let d_in = cuda
+                .alloc_from(&inputs[base..base + prefix * channels])
+                .expect("in");
+            let mut out = cuda.alloc_f32(prefix * channels).expect("out");
+            causal_conv_dilated_batch(
+                &cuda, &d_in, &d_weight, &mut state, &mut out, channels, klen, dilation, prefix,
+            )
+            .expect("prefix");
+            current_states.push(state);
+            batch_in.extend_from_slice(
+                &inputs[base + prefix * channels..base + (prefix + next) * channels],
+            );
+        }
+        let ptr_addrs: Vec<u64> = current_states.iter().map(|s| s.address() as u64).collect();
+        let d_ptrs = cuda.alloc_u64(n_seqs).expect("ptrs");
+        d_ptrs.upload_u64(&cuda, &ptr_addrs).expect("up ptrs");
+        let d_in = cuda.alloc_from(&batch_in).expect("in");
+        let mut out = cuda.alloc_f32(n_seqs * channels).expect("out");
+        unsafe {
+            causal_conv_dilated_batch_ptrs(
+                &cuda, &d_in, &d_weight, &d_ptrs, &mut out, channels, klen, dilation, n_seqs,
+            )
+            .expect("ptrs");
+        }
+        let mut got_next = vec![0.0f32; n_seqs * channels];
+        out.download(&cuda, &mut got_next).expect("dl");
+        assert!(max_diff(&got_next, &want_next) < 1e-6);
+        for (seq, state) in current_states.iter().enumerate() {
+            let mut got_state = vec![0.0f32; state_len];
+            state.download(&cuda, &mut got_state).expect("dl state");
+            assert!(max_diff(&got_state, &want_states[seq]) < 1e-6);
+        }
     }
 
     #[test]

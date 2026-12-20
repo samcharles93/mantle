@@ -138,3 +138,8 @@ fn cuda_shortconv_state_transfers_into_batching() {
 fn cuda_deltanet_state_transfers_into_batching() {
     check_transfer("qwen3_5", false);
 }
+
+#[test]
+fn cuda_qwen4_state_transfers_into_batching() {
+    check_transfer("qwen4_moe", true);
+}
