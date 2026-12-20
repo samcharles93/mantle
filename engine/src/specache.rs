@@ -528,10 +528,27 @@ struct ChannelStats {
     inv_rms: Vec<f32>,
 }
 
+/// Logical prefix range `< pos` whose KV rows are still resident in `cache`
+/// (excluding `pos % cache_len`, which belongs to the current token).
+fn prefix_range(pos: usize, cache_len: usize, use_ring: bool) -> std::ops::Range<usize> {
+    let start = if use_ring {
+        (pos + 1).saturating_sub(cache_len)
+    } else {
+        0
+    };
+    start..pos
+}
+
 impl ChannelStats {
-    fn from_cache(cache: &AttnCache, positions: usize) -> Self {
+    fn from_cache(
+        cache: &AttnCache,
+        range: std::ops::Range<usize>,
+        cache_len: usize,
+        use_ring: bool,
+    ) -> Self {
         let stride = cache.kv_stride();
-        if positions == 0 || stride == 0 {
+        let count = range.len();
+        if count == 0 || stride == 0 {
             return Self {
                 mean: vec![0.0; stride],
                 rms: vec![1.0; stride],
@@ -540,18 +557,20 @@ impl ChannelStats {
         }
         let mut sum = vec![0.0f64; stride];
         let mut row = vec![0.0f32; stride];
-        for pos in 0..positions {
-            read_cache_row(cache, pos, false, &mut row);
+        for t in range.clone() {
+            let slot = if use_ring { t % cache_len } else { t };
+            read_cache_row(cache, slot, false, &mut row);
             for (s, &v) in sum.iter_mut().zip(&row) {
                 *s += f64::from(v);
             }
         }
-        let inv_n = 1.0 / positions as f64;
+        let inv_n = 1.0 / count as f64;
         let mean: Vec<f32> = sum.iter().map(|&s| (s * inv_n) as f32).collect();
 
         let mut var = vec![0.0f64; stride];
-        for pos in 0..positions {
-            read_cache_row(cache, pos, false, &mut row);
+        for t in range {
+            let slot = if use_ring { t % cache_len } else { t };
+            read_cache_row(cache, slot, false, &mut row);
             for ((v_acc, &x), &m) in var.iter_mut().zip(&row).zip(&mean) {
                 let d = f64::from(x - m);
                 *v_acc += d * d;
@@ -615,8 +634,11 @@ struct SpecacheLayer {
     kv_heads: usize,
     kv_stride: usize,
     blocks_per_row: usize,
-    /// Number of positions currently encoded in `k_proxy` (and `v_proxy`).
+    /// Number of logical positions currently encoded in `k_proxy` (and `v_proxy`).
     synced_len: usize,
+    /// True once ring wrapping has overwritten earlier proxy slots, so a rewind
+    /// below `synced_len` cannot trust existing rows and must re-sync from cache.
+    wrapped: bool,
     channel_stats: Option<ChannelStats>,
     k_proxy: Option<PackedProxy>,
     v_proxy: Option<PackedProxy>,
@@ -644,6 +666,7 @@ impl SpecacheLayer {
             kv_stride,
             blocks_per_row,
             synced_len: 0,
+            wrapped: false,
             channel_stats: None,
             k_proxy,
             v_proxy,
@@ -656,14 +679,22 @@ impl SpecacheLayer {
     fn reset_decode_state(&mut self, keep_len: usize, cfg: SpecacheConfig) {
         if keep_len == 0 {
             self.channel_stats = None;
+            self.wrapped = false;
         }
         if self.synced_len > keep_len {
-            self.synced_len = keep_len;
+            let truncate_to = if self.wrapped {
+                self.wrapped = false;
+                self.channel_stats = None;
+                0
+            } else {
+                keep_len
+            };
+            self.synced_len = truncate_to;
             if let Some(kp) = &mut self.k_proxy {
-                kp.truncate(keep_len, self.blocks_per_row);
+                kp.truncate(truncate_to, self.blocks_per_row);
             }
             if let Some(vp) = &mut self.v_proxy {
-                vp.truncate(keep_len, self.blocks_per_row);
+                vp.truncate(truncate_to, self.blocks_per_row);
             }
         }
         for prev in &mut self.prev_middle {
@@ -677,13 +708,27 @@ impl SpecacheLayer {
         }
     }
 
-    fn sync_up_to(&mut self, cache: &AttnCache, target_len: usize, cfg: SpecacheConfig) {
+    fn sync_up_to(
+        &mut self,
+        cache: &AttnCache,
+        target_len: usize,
+        cache_len: usize,
+        use_ring: bool,
+        cfg: SpecacheConfig,
+    ) {
         if self.k_proxy.is_none() || self.synced_len >= target_len {
             return;
         }
-        if cfg.calibrate_channels && self.channel_stats.is_none() && target_len > 0 {
-            self.channel_stats = Some(ChannelStats::from_cache(cache, target_len));
+        let prefix = prefix_range(target_len, cache_len, use_ring);
+        if cfg.calibrate_channels && self.channel_stats.is_none() && !prefix.is_empty() {
+            self.channel_stats = Some(ChannelStats::from_cache(
+                cache,
+                prefix.clone(),
+                cache_len,
+                use_ring,
+            ));
         }
+        let sync_start = self.synced_len.max(prefix.start);
         let mut k_row = vec![0.0f32; self.kv_stride];
         let mut v_row = if self.v_proxy.is_some() {
             vec![0.0f32; self.kv_stride]
@@ -694,29 +739,36 @@ impl SpecacheLayer {
             Some(cs) => (Some(cs.mean.as_slice()), Some(cs.inv_rms.as_slice())),
             None => (None, None),
         };
-        for pos in self.synced_len..target_len {
-            read_cache_row(cache, pos, false, &mut k_row);
+        for t in sync_start..target_len {
+            let slot = if use_ring { t % cache_len } else { t };
+            read_cache_row(cache, slot, false, &mut k_row);
             if let Some(kp) = &mut self.k_proxy {
-                kp.write_row(pos, &k_row, mean, inv_rms);
+                kp.write_row(slot, &k_row, mean, inv_rms);
             }
             if let Some(vp) = &mut self.v_proxy {
-                read_cache_row(cache, pos, true, &mut v_row);
-                vp.write_row(pos, &v_row, None, None);
+                read_cache_row(cache, slot, true, &mut v_row);
+                vp.write_row(slot, &v_row, None, None);
             }
+        }
+        if use_ring {
+            self.wrapped = true;
         }
         self.synced_len = target_len;
     }
 
-    fn update_single(&mut self, pos: usize, k: &[f32], v: &[f32]) {
+    fn update_single(&mut self, pos: usize, slot: usize, use_ring: bool, k: &[f32], v: &[f32]) {
         if let Some(kp) = &mut self.k_proxy {
             let (mean, inv_rms) = match &self.channel_stats {
                 Some(cs) => (Some(cs.mean.as_slice()), Some(cs.inv_rms.as_slice())),
                 None => (None, None),
             };
-            kp.write_row(pos, &k[..self.kv_stride], mean, inv_rms);
+            kp.write_row(slot, &k[..self.kv_stride], mean, inv_rms);
         }
         if let Some(vp) = &mut self.v_proxy {
-            vp.write_row(pos, &v[..self.kv_stride], None, None);
+            vp.write_row(slot, &v[..self.kv_stride], None, None);
+        }
+        if use_ring {
+            self.wrapped = true;
         }
         if pos + 1 > self.synced_len {
             self.synced_len = pos + 1;
@@ -812,11 +864,13 @@ impl SpecacheState {
         for layer in &mut self.layers {
             if layer.synced_len > keep_len {
                 layer.synced_len = keep_len;
-                if let Some(kp) = &mut layer.k_proxy {
-                    kp.truncate(keep_len, layer.blocks_per_row);
-                }
-                if let Some(vp) = &mut layer.v_proxy {
-                    vp.truncate(keep_len, layer.blocks_per_row);
+                if !layer.wrapped {
+                    if let Some(kp) = &mut layer.k_proxy {
+                        kp.truncate(keep_len, layer.blocks_per_row);
+                    }
+                    if let Some(vp) = &mut layer.v_proxy {
+                        vp.truncate(keep_len, layer.blocks_per_row);
+                    }
                 }
             }
         }
@@ -848,13 +902,17 @@ impl SpecacheState {
         // Sync prefix positions (e.g. from batched prefill) and write current token.
         if layer.k_proxy.is_some() {
             if layer.synced_len < pos {
-                layer.sync_up_to(cache, pos, cfg);
+                layer.sync_up_to(cache, pos, cache_len, use_ring, cfg);
             }
             if cfg.calibrate_channels && layer.channel_stats.is_none() && pos > 0 {
-                layer.channel_stats = Some(ChannelStats::from_cache(cache, pos));
+                let prefix = prefix_range(pos, cache_len, use_ring);
+                if !prefix.is_empty() {
+                    layer.channel_stats =
+                        Some(ChannelStats::from_cache(cache, prefix, cache_len, use_ring));
+                }
             }
             let slot = if use_ring { pos % cache_len } else { pos };
-            layer.update_single(slot, k_new, v_new);
+            layer.update_single(pos, slot, use_ring, k_new, v_new);
         }
 
         let per_kv = n_head / kv_heads;
@@ -1822,6 +1880,126 @@ mod tests {
         assert!(
             diff <= 1e-5,
             "ring proxy selection diverged from oracle by {diff}"
+        );
+    }
+
+    #[test]
+    fn ring_cache_incremental_decode_and_rewind_match_oracle_topk() {
+        const WINDOW: usize = 16;
+        const NEEDLE_WRAPPED: usize = 16; // slot 0 after wrap
+        const DECOY_AFTER_WRAP: usize = 26; // overwrites slot 10
+        const NEEDLE_REWIND: usize = 9; // slot 9, overwritten at pos 25
+        let stride = RING_KV_HEADS * RING_HEAD_DIM;
+        let scale = 1.0 / (RING_HEAD_DIM as f32).sqrt();
+        let q: Vec<f32> = (0..RING_HEAD_DIM).map(|i| 1.0 + i as f32 * 0.01).collect();
+
+        let mut cache = AttnCache::new(KvDtype::F32, stride, WINDOW);
+        cache.ensure_pos(WINDOW - 1);
+        let mut state = SpecacheState::for_layers(
+            &[(RING_KV_HEADS, stride)],
+            ring_cfg(
+                SpecacheMode::ProxyLive {
+                    bits: ProxyBits::TwoBit,
+                },
+                true,
+                1,
+            ),
+        );
+        let mut out = vec![0.0f32; RING_N_HEAD * RING_HEAD_DIM];
+        let mut out_at_24 = Vec::new();
+
+        // Step token-by-token past WINDOW and WINDOW + 1 to verify ring wrap
+        // keeps logical synced_len advancing without re-sync panics.
+        for p in 0..=DECOY_AFTER_WRAP {
+            let mut k = vec![0.0f32; stride];
+            for (i, value) in k.iter_mut().enumerate() {
+                *value = (((p * 7 + i * 3) % 17) as f32 - 8.0) * 0.01;
+            }
+            if p == NEEDLE_WRAPPED || p == DECOY_AFTER_WRAP {
+                for (i, value) in k.iter_mut().enumerate() {
+                    *value = 1.0 + i as f32 * 0.01;
+                }
+            }
+            let v: Vec<f32> = (0..stride).map(|i| p as f32 + i as f32 * 0.001).collect();
+            cache.store(p % WINDOW, &k, &v);
+            let start = p.saturating_sub(WINDOW - 1);
+            state.run_layer(
+                0,
+                &cache,
+                &q,
+                &k,
+                &v,
+                &mut out,
+                p,
+                start,
+                RING_HEAD_DIM,
+                RING_N_HEAD,
+                RING_KV_HEADS,
+                scale,
+                0.0,
+            );
+            if p == 24 {
+                assert_eq!(state.layers[0].prev_middle[0], vec![NEEDLE_WRAPPED]);
+                out_at_24 = out.clone();
+            }
+        }
+        let cache_at_24 = ring_cache_at(WINDOW, 24, Some(NEEDLE_WRAPPED));
+        let (want_24, _) = run_ring_layer(
+            ring_cfg(SpecacheMode::OracleTopK, false, 1),
+            &cache_at_24,
+            &q,
+            24,
+            WINDOW,
+        );
+        let diff_24 = out_at_24
+            .iter()
+            .zip(&want_24)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff_24 <= 1e-5,
+            "wrapped incremental decode diverged from oracle by {diff_24}"
+        );
+
+        // Simulate restoring a checkpoint at pos 17 where slot 9 holds the real
+        // needle and slot 10 is background (overwritten by DECOY_AFTER_WRAP above).
+        let restored = ring_cache_at(WINDOW, 17, Some(NEEDLE_REWIND));
+        state.rewind(17);
+        let mut k_17 = vec![0.0f32; stride];
+        let mut v_17 = vec![0.0f32; stride];
+        read_cache_row(&restored, 17 % WINDOW, false, &mut k_17);
+        read_cache_row(&restored, 17 % WINDOW, true, &mut v_17);
+        state.run_layer(
+            0,
+            &restored,
+            &q,
+            &k_17,
+            &v_17,
+            &mut out,
+            17,
+            17 - (WINDOW - 1),
+            RING_HEAD_DIM,
+            RING_N_HEAD,
+            RING_KV_HEADS,
+            scale,
+            0.0,
+        );
+        assert_eq!(state.layers[0].prev_middle[0], vec![NEEDLE_REWIND]);
+        let (want_17, _) = run_ring_layer(
+            ring_cfg(SpecacheMode::OracleTopK, false, 1),
+            &restored,
+            &q,
+            17,
+            WINDOW,
+        );
+        let diff_17 = out
+            .iter()
+            .zip(&want_17)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff_17 <= 1e-5,
+            "rewound ring cache diverged from oracle by {diff_17}"
         );
     }
 
