@@ -549,8 +549,8 @@ impl DeviceModel {
     /// so the caller should step plainly: below [`QUANT_MMA_MIN_ROWS`] rows
     /// the projections leave the tensor cores and a block costs many plain
     /// steps; looped models and an enabled MTP
-    /// head verify through their own drafters, and a block the batched prefill refuses,
-    /// a shared-KV suffix, or a multi-stream head has no all-rows head.
+    /// head verify through their own drafters, and a block the batched prefill refuses
+    /// or a shared-KV suffix has no all-rows head.
     pub fn forward_block(&mut self, tokens: &[u32]) -> Option<Result<Vec<Vec<f32>>, DeviceError>> {
         let n = tokens.len();
         if n < QUANT_MMA_MIN_ROWS
@@ -558,7 +558,6 @@ impl DeviceModel {
             || self.looped.is_some()
             || self.mtp.as_deref().is_some_and(|m| m.is_enabled())
             || self.owned_layer_end() != self.layers.len()
-            || !matches!(self.head_input, DeviceHeadInput::Norm(_))
             || self.prefill_gate(n).is_some()
         {
             return None;
@@ -1877,21 +1876,40 @@ impl DeviceModel {
         let vocab_padded = self.output.rows;
         let hidden = self.dims.hidden;
         let eps = self.rms_epsilon;
-        let DeviceHeadInput::Norm(output_norm) = &self.head_input else {
-            return Err(unsupported(
-                "GPU continuous batching requires single-stream output_norm",
-            ));
-        };
-        rmsnorm_rows(
-            &self.cuda,
-            &mut batch.normed,
-            &batch.x,
-            output_norm,
-            eps,
-            hidden,
-            n,
-        )?;
         let gemm = Gemm::new(&self.cuda, &self.blas, self.mma_terms);
+        match &self.head_input {
+            DeviceHeadInput::Norm(output_norm) => rmsnorm_rows(
+                &self.cuda,
+                &mut batch.normed,
+                &batch.x,
+                output_norm,
+                eps,
+                hidden,
+                n,
+            )?,
+            DeviceHeadInput::Streams(mixer) => {
+                let Batch {
+                    gemm: gemm_scratch,
+                    streams,
+                    normed,
+                    ..
+                } = batch;
+                let bs = streams
+                    .as_mut()
+                    .ok_or_else(|| shape("streams", "missing batch stream scratch"))?;
+                mix_read_batch_maybe_wb(
+                    &gemm,
+                    gemm_scratch,
+                    mixer,
+                    bs,
+                    normed,
+                    hidden,
+                    eps,
+                    n,
+                    None,
+                )?;
+            }
+        }
         gemm.project(
             Op::LmHead,
             &mut batch.gemm,

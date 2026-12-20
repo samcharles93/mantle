@@ -7,9 +7,8 @@
 //! attention-only and LFM2-MoE has short-conv layers. Both route experts on
 //! the host, which leaves attention on the device.
 //!
-//! Qwen4-MoE's output head mixes several residual streams, and the all-rows
-//! head reads one normalised row each, so its blocks are declined and lookup
-//! takes plain steps there.
+//! Qwen4-MoE covers the multi-stream output head, QSA blocks past the dense
+//! threshold, and the n-gram PLE state a verify block has to roll back.
 //!
 //! Without a CUDA device the tests print why they skipped.
 
@@ -20,7 +19,7 @@ use mantle_decoding::sampler::{Sampler, SamplerConfig};
 use mantle_engine::generate::{Decoder, Generator, Model, Stats};
 use mantle_engine::lookup::PromptLookup;
 
-const FIXTURES: [&str; 2] = ["minicpm5_moe", "lfm2_moe"];
+const FIXTURES: [&str; 3] = ["minicpm5_moe", "lfm2_moe", "qwen4_moe"];
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -111,23 +110,39 @@ fn a_kept_prefix_leaves_the_device_where_a_plain_run_would() {
 }
 
 #[test]
-fn a_multi_stream_head_declines_without_touching_the_state() {
+fn multi_stream_head_runs_verify_blocks_past_the_qsa_threshold() {
     if Cuda::new().is_err() {
         eprintln!("skip: no CUDA device");
         return;
     }
     let _gpu_guard = mantle_testkit::gpu_lock();
-    let prefix = tokens(1, 12);
+    let prefix = tokens(1, 16);
+    let block = tokens(31, 6);
     let mut model = load("qwen4_moe");
     Model::prefill(&mut model, &prefix).expect("prefill");
-    assert!(Model::forward_block(&mut model, &tokens(31, 6)).is_none());
+    let rows = Model::forward_block(&mut model, &block)
+        .expect("multi-stream head still declines verify blocks")
+        .expect("block");
+    Model::commit_block(&mut model, block.len()).expect("commit");
     let got = Model::forward_token(&mut model, 17).expect("probe");
     drop(model);
 
     let mut fresh = load("qwen4_moe");
     Model::prefill(&mut fresh, &prefix).expect("prefill");
+    let mut want_rows = Vec::new();
+    for &tok in &block {
+        want_rows.push(Model::forward_token(&mut fresh, tok).expect("forward"));
+    }
     let want = Model::forward_token(&mut fresh, 17).expect("probe");
-    assert_eq!(got, want);
+    let row_residual = rows
+        .iter()
+        .zip(&want_rows)
+        .map(|(got, want)| relative(got, want))
+        .fold(0.0f32, f32::max);
+    let residual = relative(&got, &want);
+    eprintln!("qwen4 verify block: rows {row_residual:.2e}, after block {residual:.2e}");
+    assert!(row_residual < 5e-2, "rows {row_residual:.2e}");
+    assert!(residual < 5e-2, "after block {residual:.2e}");
 }
 
 struct Silent;
@@ -136,6 +151,21 @@ impl Decoder for Silent {
     fn decode(&self, _ids: &[i32]) -> Result<String, String> {
         Ok(String::new())
     }
+}
+
+fn greedy_run(
+    name: &str,
+    prompt: &[i32],
+    steps: i64,
+    lookup: Option<PromptLookup>,
+) -> (Vec<i32>, Stats) {
+    let sampler = Sampler::new(SamplerConfig {
+        temperature: 0.0,
+        ..Default::default()
+    });
+    let mut generator = Generator::new(load(name), sampler, Silent, vec![]);
+    generator.set_lookup(lookup);
+    generator.run(prompt, steps, None).expect("run")
 }
 
 /// Two greedy turns, so a wrong end state after the first shows up in the
@@ -156,6 +186,55 @@ fn two_turns(name: &str, lookup: Option<PromptLookup>) -> (Vec<i32>, Stats) {
     stats.spec_drafted += second.spec_drafted;
     stats.spec_accepted += second.spec_accepted;
     (out, stats)
+}
+
+#[test]
+fn qwen4_lookup_verifies_blocks_through_the_multi_stream_head() {
+    if Cuda::new().is_err() {
+        eprintln!("skip: no CUDA device");
+        return;
+    }
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    // Grow a prompt from the model's own greedy output until its tail repeats
+    // an earlier n-gram, so prompt lookup has a continuation to propose.
+    let mut found = None;
+    for seed in 1..=12 {
+        let seed_prompt = tokens(seed, 6);
+        let (full, _) = greedy_run("qwen4_moe", &seed_prompt, 36, None);
+        for k in seed_prompt.len()..full.len().min(40) {
+            for n in 2..=6 {
+                if k + 1 < n + 2 {
+                    continue;
+                }
+                let suffix = &full[k + 1 - n..=k];
+                if (0..=k - n).any(|j| &full[j..j + n] == suffix) {
+                    let prompt = full[..k].to_vec();
+                    let (plain, _) = greedy_run("qwen4_moe", &prompt, 12, None);
+                    if plain.get(k) == full.get(k) {
+                        found = Some((prompt, plain));
+                        break;
+                    }
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let (prompt, plain) = found.expect("no qwen4 greedy run repeated an n-gram");
+    let (looked, stats) = greedy_run("qwen4_moe", &prompt, 12, Some(PromptLookup::new(5)));
+    eprintln!(
+        "qwen4 lookup: {} rounds, {} drafted, {} accepted, prompt {} tokens",
+        stats.spec_rounds,
+        stats.spec_drafted,
+        stats.spec_accepted,
+        prompt.len()
+    );
+    assert!(stats.spec_rounds > 0, "lookup never drafted for qwen4");
+    assert_eq!(looked, plain, "lookup changed qwen4 greedy output");
 }
 
 #[test]
