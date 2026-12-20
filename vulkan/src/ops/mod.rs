@@ -120,6 +120,65 @@ pub fn register_all_ops(dev: &VulkanDevice, reg: &mut PipelineRegistry) -> Resul
         size_of::<matmul::Nq4GemvParams>(),
     )?;
 
+    if use_sg {
+        reg.register(
+            dev,
+            "bf16_matvec_vec4",
+            spv!("bf16_matvec_vec4"),
+            3,
+            size_of::<matmul::DenseGemvParams>(),
+        )?;
+        reg.register(
+            dev,
+            "f16_matvec_vec4",
+            spv!("f16_matvec_vec4"),
+            3,
+            size_of::<matmul::DenseGemvParams>(),
+        )?;
+        reg.register(
+            dev,
+            "bf16_matvec_wide",
+            spv!("bf16_matvec_wide"),
+            3,
+            size_of::<matmul::DenseGemvParams>(),
+        )?;
+        reg.register(
+            dev,
+            "f16_matvec_wide",
+            spv!("f16_matvec_wide"),
+            3,
+            size_of::<matmul::DenseGemvParams>(),
+        )?;
+        reg.register(
+            dev,
+            "q8_matvec_wide",
+            spv!("q8_matvec_wide"),
+            4,
+            size_of::<matmul::Q8Q4GemvParams>(),
+        )?;
+        reg.register(
+            dev,
+            "k4_matvec_wide",
+            spv!("k4_matvec_wide"),
+            4,
+            size_of::<matmul::K4K6GemvParams>(),
+        )?;
+        reg.register(
+            dev,
+            "q4_matvec_wide",
+            spv!("q4_matvec_wide"),
+            4,
+            size_of::<matmul::Q8Q4GemvParams>(),
+        )?;
+        reg.register(
+            dev,
+            "nq4_matvec_wide",
+            spv!("nq4_matvec_wide"),
+            4,
+            size_of::<matmul::Nq4GemvParams>(),
+        )?;
+    }
+
     reg.register(
         dev,
         "f32_gemm",

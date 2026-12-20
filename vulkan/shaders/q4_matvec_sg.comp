@@ -1,7 +1,7 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Subgroup-accelerated direct on-disk MCF Q4 GEMV.
+// Subgroup-accelerated direct on-disk MCF Q4 GEMV: 4 rows per workgroup.
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -17,7 +17,7 @@ layout(std430, binding = 0) readonly buffer Weights {
 };
 
 layout(std430, binding = 1) readonly buffer ActQ {
-    uint xq[];
+    uvec2 xq[];
 };
 
 layout(std430, binding = 2) readonly buffer ActScales {
@@ -34,14 +34,18 @@ float read_f16(uint idx_u16) {
     return unpackHalf2x16(bits).x;
 }
 
-int sbyte(uint v, uint k) {
-    int b = int((v >> (8u * k)) & 0xFFu);
-    return (b << 24) >> 24;
-}
-
-int snibble(uint v, uint k) {
-    int n = int((v >> (4u * k)) & 0xFu);
-    return (n << 28) >> 28;
+int dot8_i4_i8(uint packed, uint x0, uint x1) {
+    int ip = int(packed);
+    int ix0 = int(x0);
+    int ix1 = int(x1);
+    return bitfieldExtract(ip, 0, 4) * bitfieldExtract(ix0, 0, 8)
+         + bitfieldExtract(ip, 4, 4) * bitfieldExtract(ix0, 8, 8)
+         + bitfieldExtract(ip, 8, 4) * bitfieldExtract(ix0, 16, 8)
+         + bitfieldExtract(ip, 12, 4) * bitfieldExtract(ix0, 24, 8)
+         + bitfieldExtract(ip, 16, 4) * bitfieldExtract(ix1, 0, 8)
+         + bitfieldExtract(ip, 20, 4) * bitfieldExtract(ix1, 8, 8)
+         + bitfieldExtract(ip, 24, 4) * bitfieldExtract(ix1, 16, 8)
+         + bitfieldExtract(ip, 28, 4) * bitfieldExtract(ix1, 24, 8);
 }
 
 void main() {
@@ -66,17 +70,8 @@ void main() {
         if (b < bpr) {
             float ws = read_f16(row_scale_base + b);
             uint packed = w[row_data_u32 + b * 4u + lane_word];
-            uint qbase = b * 8u + lane_word * 2u;
-            uint x0 = xq[qbase];
-            uint x1 = xq[qbase + 1u];
-            int idot = snibble(packed, 0u) * sbyte(x0, 0u)
-                     + snibble(packed, 1u) * sbyte(x0, 1u)
-                     + snibble(packed, 2u) * sbyte(x0, 2u)
-                     + snibble(packed, 3u) * sbyte(x0, 3u)
-                     + snibble(packed, 4u) * sbyte(x1, 0u)
-                     + snibble(packed, 5u) * sbyte(x1, 1u)
-                     + snibble(packed, 6u) * sbyte(x1, 2u)
-                     + snibble(packed, 7u) * sbyte(x1, 3u);
+            uvec2 xv = xq[b * 4u + lane_word];
+            int idot = dot8_i4_i8(packed, xv.x, xv.y);
             sum += float(idot) * ws * xs[b];
         }
     }

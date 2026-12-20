@@ -40,7 +40,26 @@ void main() {
     uint full_pairs = params.cols >> 1u;
     float sum = 0.0;
 
-    for (uint p = lane; p < full_pairs; p += 32u) {
+    uint p = lane;
+    for (; p + 96u < full_pairs; p += 128u) {
+        uint u0 = w[base + p];
+        uint u1 = w[base + p + 32u];
+        uint u2 = w[base + p + 64u];
+        uint u3 = w[base + p + 96u];
+
+        vec2 wv0 = unpackHalf2x16(u0);
+        sum += wv0.x * x[2u * p] + wv0.y * x[2u * p + 1u];
+        uint p1 = p + 32u;
+        vec2 wv1 = unpackHalf2x16(u1);
+        sum += wv1.x * x[2u * p1] + wv1.y * x[2u * p1 + 1u];
+        uint p2 = p + 64u;
+        vec2 wv2 = unpackHalf2x16(u2);
+        sum += wv2.x * x[2u * p2] + wv2.y * x[2u * p2 + 1u];
+        uint p3 = p + 96u;
+        vec2 wv3 = unpackHalf2x16(u3);
+        sum += wv3.x * x[2u * p3] + wv3.y * x[2u * p3 + 1u];
+    }
+    for (; p < full_pairs; p += 32u) {
         vec2 wv = unpackHalf2x16(w[base + p]);
         sum += wv.x * x[2u * p] + wv.y * x[2u * p + 1u];
     }

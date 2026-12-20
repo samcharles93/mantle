@@ -1,0 +1,92 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Wide direct on-disk MCF Q8 GEMV: 1 row per workgroup (4 subgroups = 128 threads).
+// 4 subgroups stride blocks_per_row by 16 (8 threads per block) and combine via s_sg[4].
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint blocks_per_row;
+    uint data_off_u32;
+    uint accumulate;
+} params;
+
+layout(std430, binding = 0) readonly buffer Weights {
+    uint w[];
+};
+
+layout(std430, binding = 1) readonly buffer ActQ {
+    uint xq[];
+};
+
+layout(std430, binding = 2) readonly buffer ActScales {
+    float xs[];
+};
+
+layout(std430, binding = 3) buffer Output {
+    float dst[];
+};
+
+shared float s_sg[4];
+
+float read_f16(uint idx_u16) {
+    uint word = w[idx_u16 >> 1u];
+    uint bits = ((idx_u16 & 1u) != 0u) ? (word >> 16u) : (word & 0xFFFFu);
+    return unpackHalf2x16(bits).x;
+}
+
+int dot4_i8(uint a, uint b) {
+    int ia = int(a);
+    int ib = int(b);
+    return bitfieldExtract(ia, 0, 8) * bitfieldExtract(ib, 0, 8)
+         + bitfieldExtract(ia, 8, 8) * bitfieldExtract(ib, 8, 8)
+         + bitfieldExtract(ia, 16, 8) * bitfieldExtract(ib, 16, 8)
+         + bitfieldExtract(ia, 24, 8) * bitfieldExtract(ib, 24, 8);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (row >= params.rows) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+
+    uint bpr = params.blocks_per_row;
+    uint row_scale_base = row * bpr;
+    uint row_data_u32 = params.data_off_u32 + row * bpr * 8u;
+
+    uint blk_off = tid >> 3u;
+    uint lane_word = tid & 7u;
+
+    float sum = 0.0;
+    for (uint b0 = 0u; b0 < bpr; b0 += 16u) {
+        uint b = b0 + blk_off;
+        if (b < bpr) {
+            float ws = read_f16(row_scale_base + b);
+            uint wv = w[row_data_u32 + b * 8u + lane_word];
+            uint xv = xq[b * 8u + lane_word];
+            int idot = dot4_i8(wv, xv);
+            sum += float(idot) * ws * xs[b];
+        }
+    }
+
+    float sg_sum = subgroupAdd(sum);
+    if (lane == 0u) {
+        s_sg[sg] = sg_sum;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float total = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3];
+        if (params.accumulate != 0u) {
+            dst[row] += total;
+        } else {
+            dst[row] = total;
+        }
+    }
+}

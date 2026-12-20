@@ -233,7 +233,34 @@ pub fn dispatch_gemv(
     label: Option<&'static str>,
 ) -> Result<(), VulkanError> {
     let groups = grid_2d(meta.rows.div_ceil(4));
+    let wide_groups = grid_2d(meta.rows);
+    let use_wide = meta.rows <= 2048 && meta.cols >= 1024;
+    let vec4_ok = meta.cols.is_multiple_of(8) && meta.stride_elems.is_multiple_of(8);
     let acc = u32::from(accumulate);
+
+    let select_dense = |base: &str,
+                        vec4: &str,
+                        wide: &str|
+     -> Result<(&crate::pipeline::ComputePipeline, [u32; 3]), VulkanError> {
+        if vec4_ok {
+            if use_wide && let Ok(p) = reg.get(wide) {
+                return Ok((p, wide_groups));
+            }
+            if let Ok(p) = reg.get(vec4) {
+                return Ok((p, groups));
+            }
+        }
+        Ok((reg.get(base)?, groups))
+    };
+
+    let select_quant = |base: &str,
+                        wide: &str|
+     -> Result<(&crate::pipeline::ComputePipeline, [u32; 3]), VulkanError> {
+        if use_wide && let Ok(p) = reg.get(wide) {
+            return Ok((p, wide_groups));
+        }
+        Ok((reg.get(base)?, groups))
+    };
 
     match meta.dtype {
         DType::F32 => {
@@ -262,12 +289,14 @@ pub fn dispatch_gemv(
                 stride: meta.stride_elems / 2,
                 accumulate: acc,
             };
+            let (pipe, dispatch_groups) =
+                select_dense("bf16_matvec", "bf16_matvec_vec4", "bf16_matvec_wide")?;
             cmd.dispatch(
                 dev,
-                reg.get("bf16_matvec")?,
+                pipe,
                 &[w, x, dst],
                 push_bytes(&p),
-                groups,
+                dispatch_groups,
                 label,
             )
         }
@@ -281,12 +310,14 @@ pub fn dispatch_gemv(
                 stride: meta.stride_elems / 2,
                 accumulate: acc,
             };
+            let (pipe, dispatch_groups) =
+                select_dense("f16_matvec", "f16_matvec_vec4", "f16_matvec_wide")?;
             cmd.dispatch(
                 dev,
-                reg.get("f16_matvec")?,
+                pipe,
                 &[w, x, dst],
                 push_bytes(&p),
-                groups,
+                dispatch_groups,
                 label,
             )
         }
@@ -297,12 +328,13 @@ pub fn dispatch_gemv(
                 data_off_u32: meta.data_off_u8 / 4,
                 accumulate: acc,
             };
+            let (pipe, dispatch_groups) = select_quant("q8_matvec", "q8_matvec_wide")?;
             cmd.dispatch(
                 dev,
-                reg.get("q8_matvec")?,
+                pipe,
                 &[w, act_q, act_s, dst],
                 push_bytes(&p),
-                groups,
+                dispatch_groups,
                 label,
             )
         }
@@ -313,12 +345,13 @@ pub fn dispatch_gemv(
                 data_off_u32: meta.data_off_u8 / 4,
                 accumulate: acc,
             };
+            let (pipe, dispatch_groups) = select_quant("q4_matvec", "q4_matvec_wide")?;
             cmd.dispatch(
                 dev,
-                reg.get("q4_matvec")?,
+                pipe,
                 &[w, act_q, act_s, dst],
                 push_bytes(&p),
-                groups,
+                dispatch_groups,
                 label,
             )
         }
@@ -331,12 +364,13 @@ pub fn dispatch_gemv(
                 data_off: meta.data_off_u8 / 4,
                 accumulate: acc,
             };
+            let (pipe, dispatch_groups) = select_quant("k4_matvec_raw", "k4_matvec_wide")?;
             cmd.dispatch(
                 dev,
-                reg.get("k4_matvec_raw")?,
+                pipe,
                 &[w, act_q, act_s, dst],
                 push_bytes(&p),
-                groups,
+                dispatch_groups,
                 label,
             )
         }
@@ -367,12 +401,13 @@ pub fn dispatch_gemv(
                 data_off_u32: meta.data_off_u8 / 4,
                 accumulate: acc,
             };
+            let (pipe, dispatch_groups) = select_quant("nq4_matvec", "nq4_matvec_wide")?;
             cmd.dispatch(
                 dev,
-                reg.get("nq4_matvec")?,
+                pipe,
                 &[w, act_q, act_s, dst],
                 push_bytes(&p),
-                groups,
+                dispatch_groups,
                 label,
             )
         }

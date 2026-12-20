@@ -467,6 +467,203 @@ fn quantized_gemv_all_formats_match_cpu() {
 }
 
 #[test]
+fn wide_and_vectorized_gemv_all_formats_match_cpu() {
+    let Some(mut h) = Harness::new() else {
+        return;
+    };
+    let rows = 64usize;
+    let buf_q_dummy = h.alloc(16);
+    let buf_s_dummy = h.alloc(16);
+    let buf_dst = h.alloc(rows * 4);
+
+    // Dense BF16 and F16 across scalar fallback (198), vec4 narrow (200),
+    // wide single-pass (1024), wide partial-tail (1088), and wide unrolled (2048).
+    for cols in [198usize, 200, 1024, 1088, 2048] {
+        let x: Vec<f32> = (0..cols)
+            .map(|i| ((i * 19 % 41) as f32 - 20.0) * 0.03)
+            .collect();
+        let buf_x = h.upload(&x);
+        let w_f32: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i * 13 % 31) as f32 - 15.0) * 0.02)
+            .collect();
+        let w_bf16: Vec<u16> = w_f32.iter().map(|&v| bf16_from_f32(v)).collect();
+        let w_f16: Vec<u16> = w_f32.iter().map(|&v| fp16_from_f32(v)).collect();
+
+        for (dtype, buf_w, ref_w) in [
+            (
+                DType::BF16,
+                h.upload(&w_bf16),
+                w_bf16.iter().map(|&u| bf16_to_f32(u)).collect::<Vec<_>>(),
+            ),
+            (
+                DType::F16,
+                h.upload(&w_f16),
+                w_f16.iter().map(|&u| fp16_to_f32(u)).collect::<Vec<_>>(),
+            ),
+        ] {
+            let meta = WeightMeta::dense(dtype, rows, cols, cols);
+            h.cmd.begin(&h.dev).unwrap();
+            dispatch_gemv(
+                &h.dev,
+                &h.reg,
+                &mut h.cmd,
+                buf_w.as_slice(),
+                &meta,
+                buf_x.as_slice(),
+                buf_q_dummy.as_slice(),
+                buf_s_dummy.as_slice(),
+                buf_dst.as_slice(),
+                false,
+                None,
+            )
+            .unwrap();
+            h.cmd.submit_and_wait(&h.dev).unwrap();
+            let mut got = vec![0.0f32; rows];
+            h.download(&buf_dst, &mut got);
+
+            let want: Vec<f32> = (0..rows)
+                .map(|r| (0..cols).map(|c| ref_w[r * cols + c] * x[c]).sum())
+                .collect();
+            let scale = want.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+            let diff = max_abs_diff(&got, &want);
+            assert!(
+                diff <= 1e-4 * scale,
+                "{dtype} cols={cols} gemv diff {diff} (scale={scale})"
+            );
+            let neg_want: Vec<f32> = want.iter().map(|v| -v).collect();
+            assert!(
+                max_abs_diff(&got, &neg_want) > 0.2,
+                "{dtype} cols={cols} discrimination"
+            );
+
+            // Residual accumulate check
+            h.cmd.begin(&h.dev).unwrap();
+            dispatch_gemv(
+                &h.dev,
+                &h.reg,
+                &mut h.cmd,
+                buf_w.as_slice(),
+                &meta,
+                buf_x.as_slice(),
+                buf_q_dummy.as_slice(),
+                buf_s_dummy.as_slice(),
+                buf_dst.as_slice(),
+                true,
+                None,
+            )
+            .unwrap();
+            h.cmd.submit_and_wait(&h.dev).unwrap();
+            h.download(&buf_dst, &mut got);
+            let want2: Vec<f32> = want.iter().map(|v| v * 2.0).collect();
+            assert!(
+                max_abs_diff(&got, &want2) <= 2e-4 * scale,
+                "{dtype} cols={cols} accum"
+            );
+        }
+    }
+
+    // Wide quantized GEMV across exact 32-block stride (1024) and partial block tail (1152).
+    let nq4 = nq_dtype(32).unwrap();
+    for cols in [1024usize, 1152] {
+        let bpr = cols / 32;
+        let x: Vec<f32> = (0..cols)
+            .map(|i| ((i * 7919) % 2003) as f32 / 1001.0 - 1.0)
+            .collect();
+        let buf_x = h.upload(&x);
+        let buf_xq = h.alloc(bpr * 32);
+        let buf_xs = h.alloc(bpr * 4);
+
+        h.cmd.begin(&h.dev).unwrap();
+        quantize_act_q8(
+            &h.dev,
+            &h.reg,
+            &mut h.cmd,
+            buf_x.as_slice(),
+            buf_xq.as_slice(),
+            buf_xs.as_slice(),
+            1,
+            cols as u32,
+            0,
+            None,
+        )
+        .unwrap();
+        h.cmd.submit_and_wait(&h.dev).unwrap();
+
+        for dtype in [DType::Q8, DType::K4, DType::Q4, nq4] {
+            let (raw, meta) = build_quant_fixture(rows, cols, dtype);
+            let buf_w = h.upload(&raw);
+
+            h.cmd.begin(&h.dev).unwrap();
+            dispatch_gemv(
+                &h.dev,
+                &h.reg,
+                &mut h.cmd,
+                buf_w.as_slice(),
+                &meta,
+                buf_x.as_slice(),
+                buf_xq.as_slice(),
+                buf_xs.as_slice(),
+                buf_dst.as_slice(),
+                false,
+                None,
+            )
+            .unwrap();
+            h.cmd.submit_and_wait(&h.dev).unwrap();
+
+            let mut got = vec![0.0f32; rows];
+            h.download(&buf_dst, &mut got);
+
+            let qmat = QuantMat {
+                rows,
+                cols,
+                dtype,
+                raw: &raw,
+                cache: None,
+                packed4x8: None,
+            };
+            let mut want = vec![0.0f32; rows];
+            cpu_quant_matvec_qact(&mut want, &qmat, &x);
+
+            let scale = want.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+            let diff = max_abs_diff(&got, &want);
+            assert!(
+                diff <= 1e-3 * scale,
+                "{dtype} wide cols={cols} diff {diff} (scale={scale})"
+            );
+            let neg_want: Vec<f32> = want.iter().map(|v| -v).collect();
+            assert!(
+                max_abs_diff(&got, &neg_want) > 0.2,
+                "{dtype} wide cols={cols} discrimination"
+            );
+
+            // Residual accumulate check
+            h.cmd.begin(&h.dev).unwrap();
+            dispatch_gemv(
+                &h.dev,
+                &h.reg,
+                &mut h.cmd,
+                buf_w.as_slice(),
+                &meta,
+                buf_x.as_slice(),
+                buf_xq.as_slice(),
+                buf_xs.as_slice(),
+                buf_dst.as_slice(),
+                true,
+                None,
+            )
+            .unwrap();
+            h.cmd.submit_and_wait(&h.dev).unwrap();
+            h.download(&buf_dst, &mut got);
+            let want2: Vec<f32> = want.iter().map(|v| v * 2.0).collect();
+            assert!(
+                max_abs_diff(&got, &want2) <= 2e-3 * scale,
+                "{dtype} wide cols={cols} accum"
+            );
+        }
+    }
+}
+
+#[test]
 fn tiled_gemm_all_formats_match_cpu() {
     let Some(mut h) = Harness::new() else {
         return;

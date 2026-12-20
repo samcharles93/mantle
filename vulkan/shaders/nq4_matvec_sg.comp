@@ -1,7 +1,7 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Subgroup-accelerated direct on-disk MCF NQ4 GEMV.
+// Subgroup-accelerated direct on-disk MCF NQ4 GEMV: 4 rows per workgroup.
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -19,7 +19,7 @@ layout(std430, binding = 0) readonly buffer Weights {
 };
 
 layout(std430, binding = 1) readonly buffer ActQ {
-    uint xq[];
+    uvec2 xq[];
 };
 
 layout(std430, binding = 2) readonly buffer ActScales {
@@ -41,9 +41,17 @@ float read_bf16(uint idx_u16) {
     return uintBitsToFloat(bits << 16u);
 }
 
-int sbyte(uint v, uint k) {
-    int b = int((v >> (8u * k)) & 0xFFu);
-    return (b << 24) >> 24;
+int dot8_nq4_i8(uint packed, uint x0, uint x1) {
+    int ix0 = int(x0);
+    int ix1 = int(x1);
+    return NQ4_LEVELS[bitfieldExtract(packed, 0, 4)] * bitfieldExtract(ix0, 0, 8)
+         + NQ4_LEVELS[bitfieldExtract(packed, 4, 4)] * bitfieldExtract(ix0, 8, 8)
+         + NQ4_LEVELS[bitfieldExtract(packed, 8, 4)] * bitfieldExtract(ix0, 16, 8)
+         + NQ4_LEVELS[bitfieldExtract(packed, 12, 4)] * bitfieldExtract(ix0, 24, 8)
+         + NQ4_LEVELS[bitfieldExtract(packed, 16, 4)] * bitfieldExtract(ix1, 0, 8)
+         + NQ4_LEVELS[bitfieldExtract(packed, 20, 4)] * bitfieldExtract(ix1, 8, 8)
+         + NQ4_LEVELS[bitfieldExtract(packed, 24, 4)] * bitfieldExtract(ix1, 16, 8)
+         + NQ4_LEVELS[bitfieldExtract(packed, 28, 4)] * bitfieldExtract(ix1, 24, 8);
 }
 
 void main() {
@@ -68,17 +76,8 @@ void main() {
         if (b < bpr) {
             float ws = read_bf16(row_scale_base + (b / params.group_blocks));
             uint packed = w[row_data_u32 + b * 4u + lane_word];
-            uint qbase = b * 8u + lane_word * 2u;
-            uint x0 = xq[qbase];
-            uint x1 = xq[qbase + 1u];
-            int idot = NQ4_LEVELS[packed & 0xFu] * sbyte(x0, 0u)
-                     + NQ4_LEVELS[(packed >> 4u) & 0xFu] * sbyte(x0, 1u)
-                     + NQ4_LEVELS[(packed >> 8u) & 0xFu] * sbyte(x0, 2u)
-                     + NQ4_LEVELS[(packed >> 12u) & 0xFu] * sbyte(x0, 3u)
-                     + NQ4_LEVELS[(packed >> 16u) & 0xFu] * sbyte(x1, 0u)
-                     + NQ4_LEVELS[(packed >> 20u) & 0xFu] * sbyte(x1, 1u)
-                     + NQ4_LEVELS[(packed >> 24u) & 0xFu] * sbyte(x1, 2u)
-                     + NQ4_LEVELS[(packed >> 28u) & 0xFu] * sbyte(x1, 3u);
+            uvec2 xv = xq[b * 4u + lane_word];
+            int idot = dot8_nq4_i8(packed, xv.x, xv.y);
             sum += float(idot) * ws * xs[b];
         }
     }

@@ -1,7 +1,7 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Subgroup-accelerated direct on-disk MCF Q8 GEMV.
+// Subgroup-accelerated direct on-disk MCF Q8 GEMV: 4 rows per workgroup.
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -34,16 +34,13 @@ float read_f16(uint idx_u16) {
     return unpackHalf2x16(bits).x;
 }
 
-int sbyte(uint v, uint k) {
-    int b = int((v >> (8u * k)) & 0xFFu);
-    return (b << 24) >> 24;
-}
-
 int dot4_i8(uint a, uint b) {
-    return sbyte(a, 0u) * sbyte(b, 0u)
-         + sbyte(a, 1u) * sbyte(b, 1u)
-         + sbyte(a, 2u) * sbyte(b, 2u)
-         + sbyte(a, 3u) * sbyte(b, 3u);
+    int ia = int(a);
+    int ib = int(b);
+    return bitfieldExtract(ia, 0, 8) * bitfieldExtract(ib, 0, 8)
+         + bitfieldExtract(ia, 8, 8) * bitfieldExtract(ib, 8, 8)
+         + bitfieldExtract(ia, 16, 8) * bitfieldExtract(ib, 16, 8)
+         + bitfieldExtract(ia, 24, 8) * bitfieldExtract(ib, 24, 8);
 }
 
 void main() {
