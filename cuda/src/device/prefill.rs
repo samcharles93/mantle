@@ -194,6 +194,13 @@ impl DeviceSequenceState {
     }
 }
 
+pub(super) fn planned_prefill_rows(n: usize, cap: usize) -> usize {
+    // Sigmoid gating and quantisation use grid.y (65,535 rows). Stay below
+    // that limit and bound linear scratch even when the GPU has room for more.
+    let rows = n.min(16_384);
+    if cap == 0 { rows } else { rows.min(cap) }
+}
+
 impl DeviceModel {
     /// Runs `tokens` as one batched prefill and returns the logits of the last
     /// position.
@@ -262,14 +269,11 @@ impl DeviceModel {
         if let Some(reason) = self.prefill_gate(n) {
             return self.prefill_serial(tokens, embeds, reason);
         }
-        // One batch for the whole prompt when its scratch allocates, else the
+        // Start within the launch and scratch limits, then fall back to the
         // largest chunk that does. The scratch is linear in rows, so halving
         // finds it in a few steps; at the tensor-core GEMM's 16-row minimum a
         // batch has nothing left to win over the token-by-token path.
-        let mut rows = match self.prefill_batch_rows_cap {
-            0 => n,
-            cap => n.min(cap),
-        };
+        let mut rows = planned_prefill_rows(n, self.prefill_batch_rows_cap);
         let mut batch = loop {
             match Batch::new(&self.cuda, self, rows, false) {
                 Ok(batch) => break batch,

@@ -2899,6 +2899,15 @@ fn host_routed_expert_pool_separate_mixed_formats_and_placement() {
 }
 
 #[test]
+fn prefill_batch_rows_stay_within_the_kernel_row_limit() {
+    use super::prefill::planned_prefill_rows;
+    assert_eq!(planned_prefill_rows(16_384, 0), 16_384);
+    assert_eq!(planned_prefill_rows(70_000, 0), 16_384);
+    assert_eq!(planned_prefill_rows(70_000, 16), 16);
+    assert_eq!(planned_prefill_rows(16, 0), 16);
+}
+
+#[test]
 fn host_shared_placement_respects_vram_budget_and_falls_back_cleanly() {
     let qwen4_path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/qwen4_moe/tiny-model/tiny.mcf");
