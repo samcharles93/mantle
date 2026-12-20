@@ -78,6 +78,46 @@ fn argmax(values: &[f32]) -> usize {
 }
 
 #[test]
+fn mixed_qsa_chunk_matches_a_split_at_the_first_sparse_row() {
+    let Ok(cuda) = Cuda::new() else { return };
+    let _guard = mantle_testkit::gpu_lock();
+    let (ids, dense) = read_fixture();
+    let mut model =
+        DeviceModel::load(cuda, oracle("tiny-model/tiny.mcf"), &options(true, 64)).unwrap();
+    for untiled in [false, true] {
+        model.force_untiled_prefill_attention(untiled);
+        for start in [0, dense / 2] {
+            for end in [dense + 1, dense + 2, ids.len() - 1] {
+                let mut run = |split| {
+                    model.reset().unwrap();
+                    if start > 0 {
+                        model.prefill(&ids[..start]).unwrap();
+                    }
+                    if split {
+                        model.prefill(&ids[start..dense]).unwrap();
+                    }
+                    let from = if split { dense } else { start };
+                    let logits = model.prefill(&ids[from..end]).unwrap();
+                    if !split {
+                        assert!(model.last_prefill().batched);
+                    }
+                    let next = model.forward_token(ids[end]).unwrap();
+                    (logits, next)
+                };
+                let (want, after) = run(true);
+                let (got, next) = run(false);
+                let residual = relative(&got, &want).max(relative(&next, &after));
+                let wrong = relative(&got, &after);
+                eprintln!(
+                    "untiled={untiled} {start}..{end}: residual {residual:e}, wrong position {wrong:e}"
+                );
+                assert!(residual < 1e-3 && wrong > 10.0 * residual);
+            }
+        }
+    }
+}
+
+#[test]
 fn qwen4_device_matches_cpu_across_qsa_threshold_and_manages_state() {
     if Cuda::new().is_err() {
         eprintln!("skip: no CUDA device");

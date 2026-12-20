@@ -3893,6 +3893,7 @@ fn store_kv_rows_storage(
 #[allow(clippy::too_many_arguments)]
 fn attend_dense_rows_from_cache(
     cuda: &Cuda,
+    tiled: bool,
     cache: &DeviceKv,
     q_normed: &DeviceBuffer,
     attn: &mut DeviceBuffer,
@@ -3904,6 +3905,56 @@ fn attend_dense_rows_from_cache(
 ) -> Result<(), CudaError> {
     let kv_stride = attention.kv_stride;
     match &cache.storage {
+        DeviceKvStorage::F16 {
+            k: cache_k,
+            v: cache_v,
+        } if tiled => attention_prefill_f16(
+            cuda,
+            q_normed,
+            None,
+            None,
+            cache_k,
+            cache_v,
+            attn,
+            rows,
+            start_pos,
+            kv_stride,
+            attention.head_dim,
+            n_head,
+            attention.kv_heads,
+            cache.cache_len,
+            attention.scale,
+            softcap,
+            attention.window,
+            PrefillBias::default(),
+        ),
+        DeviceKvStorage::Q8 {
+            k: cache_k,
+            v: cache_v,
+            k_scales,
+            v_scales,
+            blocks_per_row,
+        } if tiled => attention_prefill_q8(
+            cuda,
+            q_normed,
+            cache_k,
+            cache_v,
+            k_scales,
+            v_scales,
+            attn,
+            rows,
+            start_pos,
+            kv_stride,
+            attention.head_dim,
+            n_head,
+            attention.kv_heads,
+            cache.cache_len,
+            *blocks_per_row,
+            attention.scale,
+            softcap,
+            attention.window,
+            PrefillBias::default(),
+        ),
         DeviceKvStorage::F16 {
             k: cache_k,
             v: cache_v,
@@ -4438,8 +4489,21 @@ fn run_attention_batch(
         let first_sparse_pos = (keep + 1) * qsa.compress_ratio - 1;
         let dense_end = first_sparse_pos.saturating_sub(start_pos).min(n);
         if dense_end > 0 {
+            // The sparse suffix doesn't change causal visibility for earlier queries.
+            let path = choose_attention_path(
+                cuda, attention, cache, start_pos, dense_end, n_head, untiled,
+            )?;
             attend_dense_rows_from_cache(
-                cuda, cache, q_normed, attn, start_pos, dense_end, attention, n_head, softcap,
+                cuda,
+                matches!(path, AttentionPath::Tiled),
+                cache,
+                q_normed,
+                attn,
+                start_pos,
+                dense_end,
+                attention,
+                n_head,
+                softcap,
             )?;
         }
         let sparse_rows = n - dense_end;
@@ -4634,50 +4698,10 @@ fn run_attention_batch(
                         PrefillBias::default(),
                     )?;
                 }
-                DeviceKvStorage::Q8 {
-                    k: cache_k,
-                    k_scales,
-                    v: cache_v,
-                    v_scales,
-                    blocks_per_row,
-                } => {
-                    // The store comes first: the launch reads every position,
-                    // the chunk's own included, back from the quantised cache.
-                    store_kv_q8_rows(
-                        cuda,
-                        cache_k,
-                        k_scales,
-                        cache_v,
-                        v_scales,
-                        k_normed,
-                        v,
-                        start_pos,
-                        0,
-                        n,
-                        kv_stride,
-                        *blocks_per_row,
-                        cache.cache_len,
-                    )?;
-                    attention_prefill_q8(
-                        cuda,
-                        q_normed,
-                        cache_k,
-                        cache_v,
-                        k_scales,
-                        v_scales,
-                        attn,
-                        n,
-                        start_pos,
-                        kv_stride,
-                        attention.head_dim,
-                        n_head,
-                        attention.kv_heads,
-                        cache.cache_len,
-                        *blocks_per_row,
-                        attention.scale,
-                        softcap,
-                        attention.window,
-                        PrefillBias::default(),
+                DeviceKvStorage::Q8 { .. } => {
+                    store_kv_rows_storage(cuda, cache, k_normed, v, start_pos, n, kv_stride)?;
+                    attend_dense_rows_from_cache(
+                        cuda, true, cache, q_normed, attn, start_pos, n, attention, n_head, softcap,
                     )?;
                 }
                 DeviceKvStorage::Specache(_) => unreachable!("handled above"),
@@ -4685,7 +4709,7 @@ fn run_attention_batch(
             AttentionPath::BatchRows => {
                 store_kv_rows_storage(cuda, cache, k_normed, v, start_pos, n, kv_stride)?;
                 attend_dense_rows_from_cache(
-                    cuda, cache, q_normed, attn, start_pos, n, attention, n_head, softcap,
+                    cuda, false, cache, q_normed, attn, start_pos, n, attention, n_head, softcap,
                 )?;
             }
             AttentionPath::PerRow => {
