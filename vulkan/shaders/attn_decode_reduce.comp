@@ -1,0 +1,64 @@
+#version 450
+
+// Merges split-KV Flash-Decoding partitions into final [n_heads, head_dim].
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint n_heads;
+    uint head_dim;
+    uint num_splits;
+} params;
+
+layout(std430, binding = 0) readonly buffer PartialML {
+    float partial_ml[];
+};
+
+layout(std430, binding = 1) readonly buffer PartialAcc {
+    float partial_acc[];
+};
+
+layout(std430, binding = 2) writeonly buffer Out {
+    float dst[];
+};
+
+void main() {
+    uint qh = gl_WorkGroupID.x;
+    if (qh >= params.n_heads) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint hd = params.head_dim;
+    uint base_split = qh * params.num_splits;
+
+    float global_m = -3.402823466e+38;
+    for (uint s = 0u; s < params.num_splits; s++) {
+        float l_s = partial_ml[(base_split + s) * 2u + 1u];
+        if (l_s > 0.0) {
+            global_m = max(global_m, partial_ml[(base_split + s) * 2u]);
+        }
+    }
+
+    float global_l = 0.0;
+    for (uint s = 0u; s < params.num_splits; s++) {
+        float l_s = partial_ml[(base_split + s) * 2u + 1u];
+        if (l_s > 0.0) {
+            float m_s = partial_ml[(base_split + s) * 2u];
+            global_l += l_s * exp(m_s - global_m);
+        }
+    }
+    float inv_l = (global_l > 0.0) ? (1.0 / global_l) : 0.0;
+
+    for (uint d = tid; d < hd; d += 64u) {
+        float sum = 0.0;
+        for (uint s = 0u; s < params.num_splits; s++) {
+            float l_s = partial_ml[(base_split + s) * 2u + 1u];
+            if (l_s > 0.0) {
+                float m_s = partial_ml[(base_split + s) * 2u];
+                float w = exp(m_s - global_m);
+                sum += partial_acc[(base_split + s) * hd + d] * w;
+            }
+        }
+        dst[qh * hd + d] = sum * inv_l;
+    }
+}

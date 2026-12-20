@@ -1,0 +1,63 @@
+#version 450
+
+// Stage 1 of parallel argmax: reduces [count] floats into [num_groups] (val, idx) pairs.
+// Tie-breaking: lowest index wins on equal values.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint count;
+} params;
+
+layout(std430, binding = 0) readonly buffer Logits {
+    float logits[];
+};
+
+layout(std430, binding = 1) writeonly buffer PartialVals {
+    float out_vals[];
+};
+
+layout(std430, binding = 2) writeonly buffer PartialIdx {
+    uint out_idx[];
+};
+
+shared float s_val[256];
+shared uint s_idx[256];
+
+void main() {
+    uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint stride = (gl_NumWorkGroups.x * gl_NumWorkGroups.y) * 256u;
+    uint i = wg * 256u + tid;
+
+    float best_v = -3.402823466e+38;
+    uint best_i = 0xFFFFFFFFu;
+
+    for (; i < params.count; i += stride) {
+        float v = logits[i];
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float ov = s_val[tid + s];
+            uint oi = s_idx[tid + s];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        out_vals[wg] = s_val[0];
+        out_idx[wg] = s_idx[0];
+    }
+}

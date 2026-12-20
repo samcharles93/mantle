@@ -1,0 +1,44 @@
+#version 450
+
+// Batched in-place RoPE over [batch, n_heads, head_dim] starting at pos_start.
+// Uses pre-uploaded f32 inv_freq[half_rotary].
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint batch;
+    uint n_heads;
+    uint head_dim;
+    uint half_rotary;
+    uint pos_start;
+    float attn_scale;
+} params;
+
+layout(std430, binding = 0) buffer Data {
+    float x[];
+};
+
+layout(std430, binding = 1) readonly buffer InvFreq {
+    float inv_freq[];
+};
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    if (b >= params.batch || head >= params.n_heads) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint pos = params.pos_start + b;
+    uint base = (b * params.n_heads + head) * params.head_dim;
+
+    for (uint i = tid; i < params.half_rotary; i += 64u) {
+        float angle = float(pos) * inv_freq[i];
+        float c = cos(angle) * params.attn_scale;
+        float s = sin(angle) * params.attn_scale;
+        float x0 = x[base + i];
+        float x1 = x[base + i + params.half_rotary];
+        x[base + i] = x0 * c - x1 * s;
+        x[base + i + params.half_rotary] = x0 * s + x1 * c;
+    }
+}

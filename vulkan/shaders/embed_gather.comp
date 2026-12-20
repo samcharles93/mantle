@@ -1,0 +1,124 @@
+#version 450
+
+// Gathers [batch] token embeddings from F32, BF16, F16, Q8, K4, Q4, K6, or NQ4
+// into [batch, hidden] f32 with `scale` applied.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint batch;
+    uint hidden;
+    uint dtype;               // 0=F32, 1=BF16, 2=F16, 3=Q8, 4=K4, 5=Q4, 6=K6, 7=NQ4
+    uint stride_or_bpr;       // dense stride (elements) or quant blocks_per_row
+    uint sbpr_or_gpr;         // super_blocks_per_row or groups_per_row
+    uint group_blocks;        // nq4 group / 32
+    uint sub_off_u8;          // k4/k6 sub_scale offset in bytes
+    uint data_off_u8;         // quant data offset in bytes
+    float scale;
+} params;
+
+layout(std430, binding = 0) readonly buffer Table {
+    uint w[];
+};
+
+layout(std430, binding = 1) readonly buffer Tokens {
+    uint token_ids[];
+};
+
+layout(std430, binding = 2) writeonly buffer Out {
+    float dst[];
+};
+
+const int NQ4_LEVELS[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10,
+    1, 13, 25, 38, 53, 69, 89, 113
+);
+
+float read_f16(uint idx_u16) {
+    uint word = w[idx_u16 >> 1u];
+    uint bits = ((idx_u16 & 1u) != 0u) ? (word >> 16u) : (word & 0xFFFFu);
+    return unpackHalf2x16(bits).x;
+}
+
+float read_bf16(uint idx_u16) {
+    uint word = w[idx_u16 >> 1u];
+    uint bits = ((idx_u16 & 1u) != 0u) ? (word >> 16u) : (word & 0xFFFFu);
+    return uintBitsToFloat(bits << 16u);
+}
+
+uint read_u8(uint idx_u8) {
+    uint word = w[idx_u8 >> 2u];
+    return (word >> (8u * (idx_u8 & 3u))) & 0xFFu;
+}
+
+int read_i8(uint idx_u8) {
+    int v = int(read_u8(idx_u8));
+    return (v << 24) >> 24;
+}
+
+void main() {
+    uint col = gl_WorkGroupID.x * 128u + gl_LocalInvocationID.x;
+    uint b = gl_WorkGroupID.y;
+    if (b >= params.batch || col >= params.hidden) {
+        return;
+    }
+
+    uint row = token_ids[b];
+    float val = 0.0;
+
+    if (params.dtype == 0u) {
+        val = uintBitsToFloat(w[row * params.stride_or_bpr + col]);
+    } else if (params.dtype == 1u) {
+        val = read_bf16(row * params.stride_or_bpr + col);
+    } else if (params.dtype == 2u) {
+        val = read_f16(row * params.stride_or_bpr + col);
+    } else if (params.dtype == 3u) {
+        uint bpr = params.stride_or_bpr;
+        uint blk = col >> 5u;
+        float ws = read_f16(row * bpr + blk);
+        int q = read_i8(params.data_off_u8 + row * bpr * 32u + col);
+        val = float(q) * ws;
+    } else if (params.dtype == 4u) {
+        uint bpr = params.stride_or_bpr;
+        uint blk = col >> 5u;
+        float sup = read_f16(row * params.sbpr_or_gpr + (blk >> 3u));
+        uint u6 = read_u8(params.sub_off_u8 + row * bpr + blk) & 0x3Fu;
+        if (sup != 0.0 && u6 != 0u) {
+            uint bv = read_u8(params.data_off_u8 + row * bpr * 16u + (col >> 1u));
+            uint nib = ((col & 1u) != 0u) ? (bv >> 4u) : (bv & 0xFu);
+            int q = (int(nib) << 28) >> 28;
+            val = float(q) * sup * (float(u6) / 32.0);
+        }
+    } else if (params.dtype == 5u) {
+        uint bpr = params.stride_or_bpr;
+        uint blk = col >> 5u;
+        float ws = read_f16(row * bpr + blk);
+        uint bv = read_u8(params.data_off_u8 + row * bpr * 16u + (col >> 1u));
+        uint nib = ((col & 1u) != 0u) ? (bv >> 4u) : (bv & 0xFu);
+        int q = (int(nib) << 28) >> 28;
+        val = float(q) * ws;
+    } else if (params.dtype == 6u) {
+        uint bpr = params.stride_or_bpr;
+        uint blk = col >> 5u;
+        float sup = read_f16(row * params.sbpr_or_gpr + (blk >> 3u));
+        uint u6 = read_u8(params.sub_off_u8 + row * bpr + blk) & 0x3Fu;
+        if (sup != 0.0 && u6 != 0u) {
+            uint in_blk = col & 31u;
+            uint t = in_blk >> 2u;
+            uint elem = in_blk & 3u;
+            uint base = params.data_off_u8 + (row * bpr + blk) * 24u + t * 3u;
+            uint word = read_u8(base) | (read_u8(base + 1u) << 8u) | (read_u8(base + 2u) << 16u);
+            int q = (int((word >> (elem * 6u)) & 0x3Fu) << 26) >> 26;
+            val = float(q) * sup * (float(u6) / 32.0);
+        }
+    } else if (params.dtype == 7u) {
+        uint bpr = params.stride_or_bpr;
+        uint blk = col >> 5u;
+        float ws = read_bf16(row * params.sbpr_or_gpr + (blk / params.group_blocks));
+        uint bv = read_u8(params.data_off_u8 + row * bpr * 16u + (col >> 1u));
+        uint nib = ((col & 1u) != 0u) ? (bv >> 4u) : (bv & 0xFu);
+        val = float(NQ4_LEVELS[nib]) * ws;
+    }
+
+    dst[b * params.hidden + col] = val * params.scale;
+}

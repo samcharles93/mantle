@@ -1,0 +1,173 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Flash-Decoding split-KV GQA attention (supports F16 and Q8 KV caches).
+// One 32-thread subgroup per (q_head, split). Supports head_dim <= 512.
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint seq_len;       // total valid tokens (0..seq_len)
+    uint start_pos;     // first valid position (sliding window)
+    uint ring_len;      // max_context or sliding window ring length
+    uint num_splits;
+    uint is_q8;
+    float attn_scale;
+    float softcap;
+} params;
+
+layout(std430, binding = 0) readonly buffer Query {
+    float q[];
+};
+
+layout(std430, binding = 1) readonly buffer KCache {
+    uint k_data[];
+};
+
+layout(std430, binding = 2) readonly buffer KScales {
+    float k_scales[];
+};
+
+layout(std430, binding = 3) readonly buffer VCache {
+    uint v_data[];
+};
+
+layout(std430, binding = 4) readonly buffer VScales {
+    float v_scales[];
+};
+
+layout(std430, binding = 5) writeonly buffer Out {
+    float dst[];
+};
+
+layout(std430, binding = 6) writeonly buffer PartialML {
+    float partial_ml[];
+};
+
+layout(std430, binding = 7) writeonly buffer PartialAcc {
+    float partial_acc[];
+};
+
+shared float s_dot[32];
+
+float read_kv_f16(bool is_k, uint elem_idx) {
+    uint word = is_k ? k_data[elem_idx >> 1u] : v_data[elem_idx >> 1u];
+    uint bits = ((elem_idx & 1u) != 0u) ? (word >> 16u) : (word & 0xFFFFu);
+    return unpackHalf2x16(bits).x;
+}
+
+float read_kv_q8(bool is_k, uint slot, uint kv_stride, uint col) {
+    uint elem_idx = slot * kv_stride + col;
+    uint word = is_k ? k_data[elem_idx >> 2u] : v_data[elem_idx >> 2u];
+    int q = int((word >> (8u * (elem_idx & 3u))) & 0xFFu);
+    q = (q << 24) >> 24;
+    uint blk_idx = slot * (kv_stride >> 5u) + (col >> 5u);
+    float sc = is_k ? k_scales[blk_idx] : v_scales[blk_idx];
+    return float(q) * sc;
+}
+
+float read_kv(bool is_k, uint slot, uint kv_stride, uint col) {
+    if (params.is_q8 == 0u) {
+        return read_kv_f16(is_k, slot * kv_stride + col);
+    }
+    return read_kv_q8(is_k, slot, kv_stride, col);
+}
+
+void main() {
+    uint qh = gl_WorkGroupID.x;
+    uint split = gl_WorkGroupID.y;
+    if (qh >= params.n_heads || split >= params.num_splits) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint hd = params.head_dim;
+    uint kv_h = qh / (params.n_heads / params.n_kv_heads);
+    uint kv_stride = params.n_kv_heads * hd;
+    uint kv_head_off = kv_h * hd;
+
+    uint total_len = (params.seq_len > params.start_pos) ? (params.seq_len - params.start_pos) : 0u;
+    uint chunk = (total_len + params.num_splits - 1u) / params.num_splits;
+    uint p0 = params.start_pos + split * chunk;
+    uint p1 = min(params.seq_len, p0 + chunk);
+
+    float q_reg[16];
+    float acc[16];
+    uint n_iters = (hd + 31u) >> 5u;
+    for (uint k = 0u; k < n_iters; k++) {
+        uint d = tid + k * 32u;
+        q_reg[k] = (d < hd) ? q[qh * hd + d] : 0.0;
+        acc[k] = 0.0;
+    }
+
+    float m_val = -3.402823466e+38;
+    float l_val = 0.0;
+
+    for (uint p = p0; p < p1; p++) {
+        uint slot = p % params.ring_len;
+        float partial = 0.0;
+        for (uint k = 0u; k < n_iters; k++) {
+            uint d = tid + k * 32u;
+            if (d < hd) {
+                partial += q_reg[k] * read_kv(true, slot, kv_stride, kv_head_off + d);
+            }
+        }
+
+        float dot = partial;
+        if (gl_SubgroupSize == 32u) {
+            dot = subgroupAdd(partial);
+        } else {
+            s_dot[tid] = partial;
+            barrier();
+            for (uint s = 16u; s > 0u; s >>= 1u) {
+                if (tid < s) s_dot[tid] += s_dot[tid + s];
+                barrier();
+            }
+            dot = s_dot[0];
+        }
+
+        float score = dot * params.attn_scale;
+        if (params.softcap > 0.0) {
+            score = tanh(clamp(score / params.softcap, -20.0, 20.0)) * params.softcap;
+        }
+
+        float new_m = max(m_val, score);
+        float alpha = (l_val > 0.0) ? exp(m_val - new_m) : 0.0;
+        float beta = exp(score - new_m);
+        l_val = l_val * alpha + beta;
+        m_val = new_m;
+
+        for (uint k = 0u; k < n_iters; k++) {
+            uint d = tid + k * 32u;
+            if (d < hd) {
+                float vv = read_kv(false, slot, kv_stride, kv_head_off + d);
+                acc[k] = acc[k] * alpha + beta * vv;
+            }
+        }
+    }
+
+    if (params.num_splits == 1u) {
+        float inv_l = (l_val > 0.0) ? (1.0 / l_val) : 0.0;
+        for (uint k = 0u; k < n_iters; k++) {
+            uint d = tid + k * 32u;
+            if (d < hd) {
+                dst[qh * hd + d] = acc[k] * inv_l;
+            }
+        }
+    } else {
+        uint split_idx = qh * params.num_splits + split;
+        if (tid == 0u) {
+            partial_ml[split_idx * 2u] = m_val;
+            partial_ml[split_idx * 2u + 1u] = l_val;
+        }
+        for (uint k = 0u; k < n_iters; k++) {
+            uint d = tid + k * 32u;
+            if (d < hd) {
+                partial_acc[split_idx * hd + d] = acc[k];
+            }
+        }
+    }
+}

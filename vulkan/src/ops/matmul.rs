@@ -1,0 +1,554 @@
+//! Dense and quantized GEMV (M=1) and tiled GEMM (M>1) dispatch helpers.
+
+use mcf::DType;
+
+use crate::cmd::CommandRecorder;
+use crate::context::VulkanDevice;
+use crate::error::VulkanError;
+use crate::memory::BufferSlice;
+use crate::ops::grid_2d;
+use crate::pipeline::PipelineRegistry;
+use crate::push_bytes;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct QuantActParams {
+    pub m: u32,
+    pub cols: u32,
+    pub blocks_per_row: u32,
+    pub mode: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DenseGemvParams {
+    pub rows: u32,
+    pub cols: u32,
+    pub stride: u32,
+    pub accumulate: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Q8Q4GemvParams {
+    pub rows: u32,
+    pub blocks_per_row: u32,
+    pub data_off_u32: u32,
+    pub accumulate: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct K4K6GemvParams {
+    pub rows: u32,
+    pub blocks_per_row: u32,
+    pub super_blocks_per_row: u32,
+    pub sub_off_u8: u32,
+    pub data_off: u32,
+    pub accumulate: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Nq4GemvParams {
+    pub rows: u32,
+    pub blocks_per_row: u32,
+    pub groups_per_row: u32,
+    pub group_blocks: u32,
+    pub data_off_u32: u32,
+    pub accumulate: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DenseGemmParams {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub stride_b: u32,
+    pub accumulate: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Q8Q4GemmParams {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub blocks_per_row: u32,
+    pub data_off: u32,
+    pub accumulate: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct K4K6GemmParams {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub blocks_per_row: u32,
+    pub super_blocks_per_row: u32,
+    pub sub_off_u8: u32,
+    pub data_off_u8: u32,
+    pub accumulate: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Nq4GemmParams {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub blocks_per_row: u32,
+    pub groups_per_row: u32,
+    pub group_blocks: u32,
+    pub data_off_u8: u32,
+    pub accumulate: u32,
+}
+
+/// Metadata describing a dense or quantized weight matrix stored in device memory.
+#[derive(Clone, Copy, Debug)]
+pub struct WeightMeta {
+    pub dtype: DType,
+    pub rows: u32,
+    pub cols: u32,
+    pub stride_elems: u32,
+    pub blocks_per_row: u32,
+    pub super_blocks_per_row: u32,
+    pub groups_per_row: u32,
+    pub group_blocks: u32,
+    pub sub_off_u8: u32,
+    pub data_off_u8: u32,
+}
+
+impl WeightMeta {
+    pub fn dense(dtype: DType, rows: usize, cols: usize, stride_elems: usize) -> Self {
+        Self {
+            dtype,
+            rows: rows as u32,
+            cols: cols as u32,
+            stride_elems: stride_elems as u32,
+            blocks_per_row: 0,
+            super_blocks_per_row: 0,
+            groups_per_row: 0,
+            group_blocks: 0,
+            sub_off_u8: 0,
+            data_off_u8: 0,
+        }
+    }
+
+    pub fn quant(
+        dtype: DType,
+        rows: usize,
+        cols: usize,
+        layout: &mantle_kernels::gemm::layout::QuantLayout,
+    ) -> Self {
+        Self {
+            dtype,
+            rows: rows as u32,
+            cols: cols as u32,
+            stride_elems: cols as u32,
+            blocks_per_row: layout.blocks_per_row as u32,
+            super_blocks_per_row: if layout.family == mantle_kernels::gemm::layout::Family::K {
+                layout.blocks_per_row.div_ceil(8) as u32
+            } else {
+                0
+            },
+            groups_per_row: layout.groups_per_row as u32,
+            group_blocks: if layout.group > 0 {
+                (layout.group / 32).max(1) as u32
+            } else {
+                0
+            },
+            sub_off_u8: layout.sub_scale_off as u32,
+            data_off_u8: layout.data_off as u32,
+        }
+    }
+
+    pub fn is_quant(&self) -> bool {
+        !matches!(self.dtype, DType::F32 | DType::BF16 | DType::F16)
+    }
+
+    pub fn embed_dtype_code(&self) -> Result<u32, VulkanError> {
+        match self.dtype {
+            DType::F32 => Ok(0),
+            DType::BF16 => Ok(1),
+            DType::F16 => Ok(2),
+            DType::Q8 => Ok(3),
+            DType::K4 => Ok(4),
+            DType::Q4 => Ok(5),
+            DType::K6 => Ok(6),
+            d if d.is_nq() => Ok(7),
+            other => Err(VulkanError::Unsupported(format!("embedding dtype {other}"))),
+        }
+    }
+}
+
+/// Quantizes `[m, cols]` f32 activations into `xq` and `xs` on the GPU.
+#[allow(clippy::too_many_arguments)]
+pub fn quantize_act_q8(
+    dev: &VulkanDevice,
+    reg: &PipelineRegistry,
+    cmd: &mut CommandRecorder,
+    x: BufferSlice,
+    xq: BufferSlice,
+    xs: BufferSlice,
+    m: u32,
+    cols: u32,
+    mode: u32,
+    label: Option<&'static str>,
+) -> Result<(), VulkanError> {
+    let bpr = cols.div_ceil(32);
+    let params = QuantActParams {
+        m,
+        cols,
+        blocks_per_row: bpr,
+        mode,
+    };
+    let pipe = reg.get("quantize_act_q8")?;
+    cmd.dispatch(
+        dev,
+        pipe,
+        &[x, xq, xs],
+        push_bytes(&params),
+        [bpr, m, 1],
+        label,
+    )
+}
+
+/// Dispatches M=1 GEMV for dense or quantized weights.
+/// For quantized weights, `act_q` and `act_s` must already be quantized from `x`.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_gemv(
+    dev: &VulkanDevice,
+    reg: &PipelineRegistry,
+    cmd: &mut CommandRecorder,
+    w: BufferSlice,
+    meta: &WeightMeta,
+    x: BufferSlice,
+    act_q: BufferSlice,
+    act_s: BufferSlice,
+    dst: BufferSlice,
+    accumulate: bool,
+    label: Option<&'static str>,
+) -> Result<(), VulkanError> {
+    let groups = grid_2d(meta.rows.div_ceil(4));
+    let acc = u32::from(accumulate);
+
+    match meta.dtype {
+        DType::F32 => {
+            let p = DenseGemvParams {
+                rows: meta.rows,
+                cols: meta.cols,
+                stride: meta.stride_elems,
+                accumulate: acc,
+            };
+            cmd.dispatch(
+                dev,
+                reg.get("f32_gemv")?,
+                &[w, x, dst],
+                push_bytes(&p),
+                groups,
+                label,
+            )
+        }
+        DType::BF16 => {
+            if !meta.stride_elems.is_multiple_of(2) {
+                return dispatch_gemm(dev, reg, cmd, w, meta, x, dst, 1, accumulate, label);
+            }
+            let p = DenseGemvParams {
+                rows: meta.rows,
+                cols: meta.cols,
+                stride: meta.stride_elems / 2,
+                accumulate: acc,
+            };
+            cmd.dispatch(
+                dev,
+                reg.get("bf16_matvec")?,
+                &[w, x, dst],
+                push_bytes(&p),
+                groups,
+                label,
+            )
+        }
+        DType::F16 => {
+            if !meta.stride_elems.is_multiple_of(2) {
+                return dispatch_gemm(dev, reg, cmd, w, meta, x, dst, 1, accumulate, label);
+            }
+            let p = DenseGemvParams {
+                rows: meta.rows,
+                cols: meta.cols,
+                stride: meta.stride_elems / 2,
+                accumulate: acc,
+            };
+            cmd.dispatch(
+                dev,
+                reg.get("f16_matvec")?,
+                &[w, x, dst],
+                push_bytes(&p),
+                groups,
+                label,
+            )
+        }
+        DType::Q8 => {
+            let p = Q8Q4GemvParams {
+                rows: meta.rows,
+                blocks_per_row: meta.blocks_per_row,
+                data_off_u32: meta.data_off_u8 / 4,
+                accumulate: acc,
+            };
+            cmd.dispatch(
+                dev,
+                reg.get("q8_matvec")?,
+                &[w, act_q, act_s, dst],
+                push_bytes(&p),
+                groups,
+                label,
+            )
+        }
+        DType::Q4 => {
+            let p = Q8Q4GemvParams {
+                rows: meta.rows,
+                blocks_per_row: meta.blocks_per_row,
+                data_off_u32: meta.data_off_u8 / 4,
+                accumulate: acc,
+            };
+            cmd.dispatch(
+                dev,
+                reg.get("q4_matvec")?,
+                &[w, act_q, act_s, dst],
+                push_bytes(&p),
+                groups,
+                label,
+            )
+        }
+        DType::K4 => {
+            let p = K4K6GemvParams {
+                rows: meta.rows,
+                blocks_per_row: meta.blocks_per_row,
+                super_blocks_per_row: meta.super_blocks_per_row,
+                sub_off_u8: meta.sub_off_u8,
+                data_off: meta.data_off_u8 / 4,
+                accumulate: acc,
+            };
+            cmd.dispatch(
+                dev,
+                reg.get("k4_matvec_raw")?,
+                &[w, act_q, act_s, dst],
+                push_bytes(&p),
+                groups,
+                label,
+            )
+        }
+        DType::K6 => {
+            let p = K4K6GemvParams {
+                rows: meta.rows,
+                blocks_per_row: meta.blocks_per_row,
+                super_blocks_per_row: meta.super_blocks_per_row,
+                sub_off_u8: meta.sub_off_u8,
+                data_off: meta.data_off_u8,
+                accumulate: acc,
+            };
+            cmd.dispatch(
+                dev,
+                reg.get("k6_matvec")?,
+                &[w, act_q, act_s, dst],
+                push_bytes(&p),
+                groups,
+                label,
+            )
+        }
+        d if d.is_nq() => {
+            let p = Nq4GemvParams {
+                rows: meta.rows,
+                blocks_per_row: meta.blocks_per_row,
+                groups_per_row: meta.groups_per_row,
+                group_blocks: meta.group_blocks,
+                data_off_u32: meta.data_off_u8 / 4,
+                accumulate: acc,
+            };
+            cmd.dispatch(
+                dev,
+                reg.get("nq4_matvec")?,
+                &[w, act_q, act_s, dst],
+                push_bytes(&p),
+                groups,
+                label,
+            )
+        }
+        other => Err(VulkanError::Unsupported(format!(
+            "gemv weight dtype {other}"
+        ))),
+    }
+}
+
+/// Dispatches M > 1 tiled GEMM: `C[m, rows] = A[m, cols] * B^T[rows, cols]`.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_gemm(
+    dev: &VulkanDevice,
+    reg: &PipelineRegistry,
+    cmd: &mut CommandRecorder,
+    w: BufferSlice,
+    meta: &WeightMeta,
+    a: BufferSlice,
+    c: BufferSlice,
+    m: u32,
+    accumulate: bool,
+    label: Option<&'static str>,
+) -> Result<(), VulkanError> {
+    let groups = [meta.rows.div_ceil(64), m.div_ceil(64), 1];
+    let acc = u32::from(accumulate);
+
+    match meta.dtype {
+        DType::F32 => {
+            let p = DenseGemmParams {
+                m,
+                n: meta.rows,
+                k: meta.cols,
+                stride_b: meta.stride_elems,
+                accumulate: acc,
+            };
+            cmd.dispatch(
+                dev,
+                reg.get("f32_gemm")?,
+                &[w, a, c],
+                push_bytes(&p),
+                groups,
+                label,
+            )
+        }
+        DType::BF16 => {
+            let p = DenseGemmParams {
+                m,
+                n: meta.rows,
+                k: meta.cols,
+                stride_b: meta.stride_elems,
+                accumulate: acc,
+            };
+            cmd.dispatch(
+                dev,
+                reg.get("bf16_gemm")?,
+                &[w, a, c],
+                push_bytes(&p),
+                groups,
+                label,
+            )
+        }
+        DType::F16 => {
+            let p = DenseGemmParams {
+                m,
+                n: meta.rows,
+                k: meta.cols,
+                stride_b: meta.stride_elems,
+                accumulate: acc,
+            };
+            cmd.dispatch(
+                dev,
+                reg.get("f16_gemm")?,
+                &[w, a, c],
+                push_bytes(&p),
+                groups,
+                label,
+            )
+        }
+        DType::Q8 => {
+            let p = Q8Q4GemmParams {
+                m,
+                n: meta.rows,
+                k: meta.cols,
+                blocks_per_row: meta.blocks_per_row,
+                data_off: meta.data_off_u8 / 4,
+                accumulate: acc,
+            };
+            cmd.dispatch(
+                dev,
+                reg.get("q8_gemm")?,
+                &[w, a, c],
+                push_bytes(&p),
+                groups,
+                label,
+            )
+        }
+        DType::Q4 => {
+            let p = Q8Q4GemmParams {
+                m,
+                n: meta.rows,
+                k: meta.cols,
+                blocks_per_row: meta.blocks_per_row,
+                data_off: meta.data_off_u8,
+                accumulate: acc,
+            };
+            cmd.dispatch(
+                dev,
+                reg.get("q4_gemm")?,
+                &[w, a, c],
+                push_bytes(&p),
+                groups,
+                label,
+            )
+        }
+        DType::K4 => {
+            let p = K4K6GemmParams {
+                m,
+                n: meta.rows,
+                k: meta.cols,
+                blocks_per_row: meta.blocks_per_row,
+                super_blocks_per_row: meta.super_blocks_per_row,
+                sub_off_u8: meta.sub_off_u8,
+                data_off_u8: meta.data_off_u8,
+                accumulate: acc,
+            };
+            cmd.dispatch(
+                dev,
+                reg.get("k4_gemm")?,
+                &[w, a, c],
+                push_bytes(&p),
+                groups,
+                label,
+            )
+        }
+        DType::K6 => {
+            let p = K4K6GemmParams {
+                m,
+                n: meta.rows,
+                k: meta.cols,
+                blocks_per_row: meta.blocks_per_row,
+                super_blocks_per_row: meta.super_blocks_per_row,
+                sub_off_u8: meta.sub_off_u8,
+                data_off_u8: meta.data_off_u8,
+                accumulate: acc,
+            };
+            cmd.dispatch(
+                dev,
+                reg.get("k6_gemm")?,
+                &[w, a, c],
+                push_bytes(&p),
+                groups,
+                label,
+            )
+        }
+        d if d.is_nq() => {
+            let p = Nq4GemmParams {
+                m,
+                n: meta.rows,
+                k: meta.cols,
+                blocks_per_row: meta.blocks_per_row,
+                groups_per_row: meta.groups_per_row,
+                group_blocks: meta.group_blocks,
+                data_off_u8: meta.data_off_u8,
+                accumulate: acc,
+            };
+            cmd.dispatch(
+                dev,
+                reg.get("nq4_gemm")?,
+                &[w, a, c],
+                push_bytes(&p),
+                groups,
+                label,
+            )
+        }
+        other => Err(VulkanError::Unsupported(format!(
+            "gemm weight dtype {other}"
+        ))),
+    }
+}

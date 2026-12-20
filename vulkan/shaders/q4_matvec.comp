@@ -1,0 +1,102 @@
+#version 450
+
+// Portable Vulkan 1.1 direct on-disk MCF Q4 GEMV.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint blocks_per_row;
+    uint data_off_u32;
+    uint accumulate;
+} params;
+
+layout(std430, binding = 0) readonly buffer Weights {
+    uint w[];
+};
+
+layout(std430, binding = 1) readonly buffer ActQ {
+    uint xq[];
+};
+
+layout(std430, binding = 2) readonly buffer ActScales {
+    float xs[];
+};
+
+layout(std430, binding = 3) buffer Output {
+    float dst[];
+};
+
+shared float s_partial[4][32];
+
+float read_f16(uint idx_u16) {
+    uint word = w[idx_u16 >> 1u];
+    uint bits = ((idx_u16 & 1u) != 0u) ? (word >> 16u) : (word & 0xFFFFu);
+    return unpackHalf2x16(bits).x;
+}
+
+int sbyte(uint v, uint k) {
+    int b = int((v >> (8u * k)) & 0xFFu);
+    return (b << 24) >> 24;
+}
+
+int snibble(uint v, uint k) {
+    int n = int((v >> (4u * k)) & 0xFu);
+    return (n << 28) >> 28;
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint sg = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint row = wg * 4u + sg;
+    if (row >= params.rows) {
+        return;
+    }
+
+    uint bpr = params.blocks_per_row;
+    uint row_scale_base = row * bpr;
+    uint row_data_u32 = params.data_off_u32 + row * bpr * 4u;
+
+    uint lane_blk = lane >> 2u;
+    uint lane_word = lane & 3u;
+
+    float sum = 0.0;
+    for (uint b0 = 0u; b0 < bpr; b0 += 8u) {
+        uint b = b0 + lane_blk;
+        if (b < bpr) {
+            float ws = read_f16(row_scale_base + b);
+            uint packed = w[row_data_u32 + b * 4u + lane_word];
+            uint qbase = b * 8u + lane_word * 2u;
+            uint x0 = xq[qbase];
+            uint x1 = xq[qbase + 1u];
+            int idot = snibble(packed, 0u) * sbyte(x0, 0u)
+                     + snibble(packed, 1u) * sbyte(x0, 1u)
+                     + snibble(packed, 2u) * sbyte(x0, 2u)
+                     + snibble(packed, 3u) * sbyte(x0, 3u)
+                     + snibble(packed, 4u) * sbyte(x1, 0u)
+                     + snibble(packed, 5u) * sbyte(x1, 1u)
+                     + snibble(packed, 6u) * sbyte(x1, 2u)
+                     + snibble(packed, 7u) * sbyte(x1, 3u);
+            sum += float(idot) * ws * xs[b];
+        }
+    }
+
+    s_partial[sg][lane] = sum;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+            s_partial[sg][lane] += s_partial[sg][lane + s];
+        }
+        barrier();
+    }
+
+    if (lane == 0u) {
+        float total = s_partial[sg][0];
+        if (params.accumulate != 0u) {
+            dst[row] += total;
+        } else {
+            dst[row] = total;
+        }
+    }
+}

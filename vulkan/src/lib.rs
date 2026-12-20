@@ -8,6 +8,7 @@ pub mod cmd;
 pub mod context;
 pub mod error;
 pub mod memory;
+pub mod ops;
 pub mod pipeline;
 pub mod profile;
 

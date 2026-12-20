@@ -1,0 +1,87 @@
+#version 450
+
+// Unified elementwise operations:
+//   op 0: add              dst[i] = a[i] + b[i]
+//   op 1: add_scaled       dst[i] = a[i] + b[i] * param_f
+//   op 2: scale_inplace    dst[i] *= param_f
+//   op 3: add_bias         dst[i] += b[i % param_u]
+//   op 4: silu_mul         dst[i] = (a[i] / (1.0 + exp(-a[i]))) * b[i]
+//   op 5: gelu_mul         dst[i] = gelu(a[i]) * b[i]
+//   op 6: round_bf16       dst[i] = bf16_round_even(dst[i])
+//   op 7: logit_softcap    dst[i] = tanh(dst[i] / param_f) * param_f
+//   op 8: split_q_gate     a[h * 2 * d + j] -> dst[h * d + j], b[h * d + j]
+//   op 9: attn_gate_mul    dst[i] *= 1.0 / (1.0 + exp(-a[i]))
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint count;
+    uint op;
+    uint param_u;
+    float param_f;
+} params;
+
+layout(std430, binding = 0) readonly buffer BufA {
+    float a[];
+};
+
+layout(std430, binding = 1) buffer BufB {
+    float b[];
+};
+
+layout(std430, binding = 2) buffer BufDst {
+    float dst[];
+};
+
+float safe_tanh(float x) {
+    return tanh(clamp(x, -20.0, 20.0));
+}
+
+float round_bf16(float v) {
+    uint bits = floatBitsToUint(v);
+    if ((bits & 0x7FFFFFFFu) <= 0x7F800000u) {
+        uint lsb = (bits >> 16u) & 1u;
+        bits = (bits + 0x7FFFu + lsb) & 0xFFFF0000u;
+    }
+    return uintBitsToFloat(bits);
+}
+
+void main() {
+    uint i = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u + gl_LocalInvocationID.x;
+    if (i >= params.count) {
+        return;
+    }
+
+    uint op = params.op;
+    if (op == 0u) {
+        dst[i] = a[i] + b[i];
+    } else if (op == 1u) {
+        dst[i] = a[i] + b[i] * params.param_f;
+    } else if (op == 2u) {
+        dst[i] *= params.param_f;
+    } else if (op == 3u) {
+        dst[i] += b[i % params.param_u];
+    } else if (op == 4u) {
+        float g = a[i];
+        dst[i] = (g / (1.0 + exp(-g))) * b[i];
+    } else if (op == 5u) {
+        float g = a[i];
+        float inner = 0.7978845608028654 * (g + 0.044715 * g * g * g);
+        dst[i] = 0.5 * g * (1.0 + safe_tanh(inner)) * b[i];
+    } else if (op == 6u) {
+        dst[i] = round_bf16(dst[i]);
+    } else if (op == 7u) {
+        float cap = params.param_f;
+        dst[i] = safe_tanh(dst[i] / cap) * cap;
+    } else if (op == 8u) {
+        uint d = params.param_u;
+        uint row = i / d;
+        uint col = i % d;
+        uint src_base = row * (2u * d);
+        dst[i] = a[src_base + col];
+        b[i] = a[src_base + d + col];
+    } else if (op == 9u) {
+        float g = a[i];
+        dst[i] *= 1.0 / (1.0 + exp(-g));
+    }
+}

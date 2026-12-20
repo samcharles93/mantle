@@ -1,0 +1,101 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Subgroup-accelerated direct on-disk MCF K6 GEMV.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint blocks_per_row;
+    uint super_blocks_per_row;
+    uint sub_off_u8;
+    uint data_off_u8;
+    uint accumulate;
+} params;
+
+layout(std430, binding = 0) readonly buffer Weights {
+    uint w[];
+};
+
+layout(std430, binding = 1) readonly buffer ActQ {
+    uint xq[];
+};
+
+layout(std430, binding = 2) readonly buffer ActScales {
+    float xs[];
+};
+
+layout(std430, binding = 3) buffer Output {
+    float dst[];
+};
+
+float read_f16(uint idx_u16) {
+    uint word = w[idx_u16 >> 1u];
+    uint bits = ((idx_u16 & 1u) != 0u) ? (word >> 16u) : (word & 0xFFFFu);
+    return unpackHalf2x16(bits).x;
+}
+
+uint read_u8(uint idx_u8) {
+    uint word = w[idx_u8 >> 2u];
+    return (word >> (8u * (idx_u8 & 3u))) & 0xFFu;
+}
+
+int sbyte(uint v, uint k) {
+    int b = int((v >> (8u * k)) & 0xFFu);
+    return (b << 24) >> 24;
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint sg = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint row = wg * 4u + sg;
+    if (row >= params.rows) {
+        return;
+    }
+
+    uint bpr = params.blocks_per_row;
+    uint sbpr = params.super_blocks_per_row;
+    uint row_sup_base = row * sbpr;
+    uint row_sub_base = params.sub_off_u8 + row * bpr;
+    uint row_data_u8 = params.data_off_u8 + row * bpr * 24u;
+
+    uint lane_blk = lane >> 3u;
+    uint lane_t = lane & 7u;
+
+    float sum = 0.0;
+    for (uint b0 = 0u; b0 < bpr; b0 += 4u) {
+        uint b = b0 + lane_blk;
+        if (b < bpr) {
+            float sup = read_f16(row_sup_base + (b >> 3u));
+            uint u6 = read_u8(row_sub_base + b) & 0x3Fu;
+            if (sup != 0.0 && u6 != 0u) {
+                uint base = row_data_u8 + b * 24u + lane_t * 3u;
+                uint word = read_u8(base)
+                          | (read_u8(base + 1u) << 8u)
+                          | (read_u8(base + 2u) << 16u);
+                int q0 = (int(word & 0x3Fu) << 26) >> 26;
+                int q1 = (int((word >> 6u) & 0x3Fu) << 26) >> 26;
+                int q2 = (int((word >> 12u) & 0x3Fu) << 26) >> 26;
+                int q3 = (int((word >> 18u) & 0x3Fu) << 26) >> 26;
+                uint xv = xq[b * 8u + lane_t];
+                int idot = q0 * sbyte(xv, 0u)
+                         + q1 * sbyte(xv, 1u)
+                         + q2 * sbyte(xv, 2u)
+                         + q3 * sbyte(xv, 3u);
+                float ws = sup * (float(u6) / 32.0);
+                sum += float(idot) * ws * xs[b];
+            }
+        }
+    }
+
+    float total = subgroupAdd(sum);
+    if (lane == 0u) {
+        if (params.accumulate != 0u) {
+            dst[row] += total;
+        } else {
+            dst[row] = total;
+        }
+    }
+}

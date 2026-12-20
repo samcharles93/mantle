@@ -1,0 +1,260 @@
+//! GPU compute kernel wrappers and pipeline registration.
+
+pub mod attention;
+pub mod elementwise;
+pub mod matmul;
+pub mod norm_rope;
+
+use std::mem::size_of;
+
+use crate::context::VulkanDevice;
+use crate::error::VulkanError;
+use crate::pipeline::PipelineRegistry;
+
+macro_rules! spv {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv"))
+    };
+}
+
+/// Computes a 2D dispatch grid `(gx, gy, 1)` so `gx` never exceeds 65535.
+#[inline]
+pub fn grid_2d(total_groups: u32) -> [u32; 3] {
+    const MAX_X: u32 = 65535;
+    if total_groups <= MAX_X {
+        [total_groups.max(1), 1, 1]
+    } else {
+        let gy = total_groups.div_ceil(MAX_X);
+        let gx = total_groups.div_ceil(gy);
+        [gx, gy, 1]
+    }
+}
+
+/// Registers every compute shader pipeline in `registry`.
+pub fn register_all_ops(dev: &VulkanDevice, reg: &mut PipelineRegistry) -> Result<(), VulkanError> {
+    let use_sg = dev.caps.subgroup_arithmetic && dev.caps.subgroup_size == 32;
+
+    reg.register(
+        dev,
+        "quantize_act_q8",
+        spv!("quantize_act_q8"),
+        3,
+        size_of::<matmul::QuantActParams>(),
+    )?;
+    reg.register(
+        dev,
+        "f32_gemv",
+        spv!("f32_gemv"),
+        3,
+        size_of::<matmul::DenseGemvParams>(),
+    )?;
+    reg.register(
+        dev,
+        "bf16_matvec",
+        spv!("bf16_matvec"),
+        3,
+        size_of::<matmul::DenseGemvParams>(),
+    )?;
+    reg.register(
+        dev,
+        "f16_matvec",
+        spv!("f16_matvec"),
+        3,
+        size_of::<matmul::DenseGemvParams>(),
+    )?;
+
+    reg.register(
+        dev,
+        "q8_matvec",
+        if use_sg {
+            spv!("q8_matvec_sg")
+        } else {
+            spv!("q8_matvec")
+        },
+        4,
+        size_of::<matmul::Q8Q4GemvParams>(),
+    )?;
+    reg.register(
+        dev,
+        "q4_matvec",
+        if use_sg {
+            spv!("q4_matvec_sg")
+        } else {
+            spv!("q4_matvec")
+        },
+        4,
+        size_of::<matmul::Q8Q4GemvParams>(),
+    )?;
+    reg.register(
+        dev,
+        "k4_matvec_raw",
+        if use_sg {
+            spv!("k4_matvec_raw_sg")
+        } else {
+            spv!("k4_matvec_raw")
+        },
+        4,
+        size_of::<matmul::K4K6GemvParams>(),
+    )?;
+    reg.register(
+        dev,
+        "k6_matvec",
+        if use_sg {
+            spv!("k6_matvec_sg")
+        } else {
+            spv!("k6_matvec")
+        },
+        4,
+        size_of::<matmul::K4K6GemvParams>(),
+    )?;
+    reg.register(
+        dev,
+        "nq4_matvec",
+        if use_sg {
+            spv!("nq4_matvec_sg")
+        } else {
+            spv!("nq4_matvec")
+        },
+        4,
+        size_of::<matmul::Nq4GemvParams>(),
+    )?;
+
+    reg.register(
+        dev,
+        "f32_gemm",
+        spv!("f32_gemm"),
+        3,
+        size_of::<matmul::DenseGemmParams>(),
+    )?;
+    reg.register(
+        dev,
+        "bf16_gemm",
+        spv!("bf16_gemm"),
+        3,
+        size_of::<matmul::DenseGemmParams>(),
+    )?;
+    reg.register(
+        dev,
+        "f16_gemm",
+        spv!("f16_gemm"),
+        3,
+        size_of::<matmul::DenseGemmParams>(),
+    )?;
+    reg.register(
+        dev,
+        "q8_gemm",
+        spv!("q8_gemm"),
+        3,
+        size_of::<matmul::Q8Q4GemmParams>(),
+    )?;
+    reg.register(
+        dev,
+        "q4_gemm",
+        spv!("q4_gemm"),
+        3,
+        size_of::<matmul::Q8Q4GemmParams>(),
+    )?;
+    reg.register(
+        dev,
+        "k4_gemm",
+        spv!("k4_gemm"),
+        3,
+        size_of::<matmul::K4K6GemmParams>(),
+    )?;
+    reg.register(
+        dev,
+        "k6_gemm",
+        spv!("k6_gemm"),
+        3,
+        size_of::<matmul::K4K6GemmParams>(),
+    )?;
+    reg.register(
+        dev,
+        "nq4_gemm",
+        spv!("nq4_gemm"),
+        3,
+        size_of::<matmul::Nq4GemmParams>(),
+    )?;
+
+    reg.register(
+        dev,
+        "embed_gather",
+        spv!("embed_gather"),
+        3,
+        size_of::<norm_rope::EmbedParams>(),
+    )?;
+    reg.register(
+        dev,
+        "rmsnorm",
+        spv!("rmsnorm"),
+        3,
+        size_of::<norm_rope::RmsNormParams>(),
+    )?;
+    reg.register(
+        dev,
+        "residual_add_rmsnorm",
+        spv!("residual_add_rmsnorm"),
+        4,
+        size_of::<norm_rope::ResidualRmsNormParams>(),
+    )?;
+    reg.register(
+        dev,
+        "rope",
+        spv!("rope"),
+        2,
+        size_of::<norm_rope::RopeParams>(),
+    )?;
+
+    reg.register(
+        dev,
+        "elementwise",
+        spv!("elementwise"),
+        3,
+        size_of::<elementwise::ElementwiseParams>(),
+    )?;
+    reg.register(
+        dev,
+        "argmax",
+        spv!("argmax"),
+        3,
+        size_of::<elementwise::ArgmaxParams>(),
+    )?;
+    reg.register(
+        dev,
+        "argmax_final",
+        spv!("argmax_final"),
+        3,
+        size_of::<elementwise::ArgmaxParams>(),
+    )?;
+
+    reg.register(
+        dev,
+        "kv_store",
+        spv!("kv_store"),
+        3,
+        size_of::<attention::KvStoreParams>(),
+    )?;
+    reg.register(
+        dev,
+        "attn_decode",
+        spv!("attn_decode"),
+        8,
+        size_of::<attention::AttnDecodeParams>(),
+    )?;
+    reg.register(
+        dev,
+        "attn_decode_reduce",
+        spv!("attn_decode_reduce"),
+        3,
+        size_of::<attention::AttnReduceParams>(),
+    )?;
+    reg.register(
+        dev,
+        "attn_prefill",
+        spv!("attn_prefill"),
+        6,
+        size_of::<attention::AttnPrefillParams>(),
+    )?;
+
+    Ok(())
+}

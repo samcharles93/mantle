@@ -1,0 +1,104 @@
+#version 450
+
+// Stores [batch, kv_stride] f32 into F16 or Q8 KV cache starting at pos_start.
+// F16 layout: uint[] packed 2 x fp16 per uint -> cache[(slot * kv_stride + idx) >> 1].
+//   Note: kv_stride is always even (head_kv * head_dim).
+// Q8 layout:
+//   data: uint[] packed 4 x i8 per uint -> cache_q[(slot * kv_stride + idx) >> 2].
+//   scales: float[] -> cache_s[slot * blocks_per_row + (idx >> 5)].
+//
+// Each workgroup processes one 32-element block of one batch row (32 threads).
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint batch;
+    uint kv_stride;
+    uint pos_start;
+    uint ring_len;    // max_context for linear, ring_len for sliding window
+    uint is_q8;
+} params;
+
+layout(std430, binding = 0) readonly buffer Src {
+    float src[];
+};
+
+layout(std430, binding = 1) buffer CacheData {
+    uint cache_data[];
+};
+
+layout(std430, binding = 2) writeonly buffer CacheScales {
+    float cache_scales[];
+};
+
+shared float s_abs[32];
+shared int s_q[32];
+
+int round_half_away_from_zero(float v) {
+    float a = abs(v);
+    int r = int(floor(a + 0.5));
+    r = clamp(r, 0, 127);
+    return (v < 0.0) ? -r : r;
+}
+
+void main() {
+    uint blk = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint blocks_per_row = params.kv_stride >> 5u;
+    if (b >= params.batch) {
+        return;
+    }
+
+    uint slot = (params.pos_start + b) % params.ring_len;
+    uint col = blk * 32u + tid;
+
+    if (params.is_q8 == 0u) {
+        // F16 mode: 16 pairs per 32-thread workgroup.
+        if (tid < 16u) {
+            uint c0 = blk * 32u + tid * 2u;
+            if (c0 + 1u < params.kv_stride) {
+                uint sbase = b * params.kv_stride + c0;
+                uint packed = packHalf2x16(vec2(src[sbase], src[sbase + 1u]));
+                uint dst_u32 = (slot * params.kv_stride + c0) >> 1u;
+                cache_data[dst_u32] = packed;
+            }
+        }
+        return;
+    }
+
+    // Q8 mode: 32 elements per block.
+    if (blk >= blocks_per_row) {
+        return;
+    }
+    float val = (col < params.kv_stride) ? src[b * params.kv_stride + col] : 0.0;
+    s_abs[tid] = abs(val);
+    barrier();
+
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_abs[tid] = max(s_abs[tid], s_abs[tid + s]);
+        }
+        barrier();
+    }
+
+    float max_abs = s_abs[0];
+    float scale = (max_abs > 0.0) ? (max_abs / 127.0) : 0.0;
+    float inv = (max_abs > 0.0) ? (127.0 / max_abs) : 0.0;
+    int q = (val == 0.0 || max_abs == 0.0) ? 0 : round_half_away_from_zero(val * inv);
+    s_q[tid] = q & 0xFF;
+    barrier();
+
+    if (tid < 8u) {
+        uint base = tid * 4u;
+        uint packed = uint(s_q[base])
+            | (uint(s_q[base + 1u]) << 8u)
+            | (uint(s_q[base + 2u]) << 16u)
+            | (uint(s_q[base + 3u]) << 24u);
+        uint dst_u32 = (slot * params.kv_stride + blk * 32u) >> 2u;
+        cache_data[dst_u32 + tid] = packed;
+    }
+    if (tid == 0u) {
+        cache_scales[slot * blocks_per_row + blk] = scale;
+    }
+}

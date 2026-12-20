@@ -1,0 +1,58 @@
+#version 450
+
+// Stage 2 of parallel argmax: reduces partial (val, idx) pairs to final uint argmax_idx[0].
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint count;
+} params;
+
+layout(std430, binding = 0) readonly buffer PartialVals {
+    float in_vals[];
+};
+
+layout(std430, binding = 1) readonly buffer PartialIdx {
+    uint in_idx[];
+};
+
+layout(std430, binding = 2) writeonly buffer Result {
+    uint result[];
+};
+
+shared float s_val[256];
+shared uint s_idx[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float best_v = -3.402823466e+38;
+    uint best_i = 0xFFFFFFFFu;
+
+    for (uint i = tid; i < params.count; i += 256u) {
+        float v = in_vals[i];
+        uint idx = in_idx[i];
+        if (v > best_v || (v == best_v && idx < best_i)) {
+            best_v = v;
+            best_i = idx;
+        }
+    }
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float ov = s_val[tid + s];
+            uint oi = s_idx[tid + s];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        result[0] = s_idx[0];
+    }
+}

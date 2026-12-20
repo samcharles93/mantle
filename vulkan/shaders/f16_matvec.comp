@@ -1,0 +1,74 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Subgroup-collaborative F16 GEMV: 4 rows per workgroup (128 threads).
+// Packed F16 weights: 2 F16 values per uint via unpackHalf2x16.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint cols;
+    uint stride_u32;
+    uint accumulate;
+} params;
+
+layout(std430, binding = 0) readonly buffer Weights {
+    uint w[];
+};
+
+layout(std430, binding = 1) readonly buffer Input {
+    float x[];
+};
+
+layout(std430, binding = 2) buffer Output {
+    float dst[];
+};
+
+shared float s_partial[4][32];
+
+void main() {
+    uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint sg = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint row = wg * 4u + sg;
+    if (row >= params.rows) {
+        return;
+    }
+
+    uint base = row * params.stride_u32;
+    uint full_pairs = params.cols >> 1u;
+    float sum = 0.0;
+
+    for (uint p = lane; p < full_pairs; p += 32u) {
+        vec2 wv = unpackHalf2x16(w[base + p]);
+        sum += wv.x * x[2u * p] + wv.y * x[2u * p + 1u];
+    }
+    if ((params.cols & 1u) != 0u && lane == 0u) {
+        vec2 wv = unpackHalf2x16(w[base + full_pairs]);
+        sum += wv.x * x[params.cols - 1u];
+    }
+
+    float total = sum;
+    if (gl_SubgroupSize == 32u) {
+        total = subgroupAdd(sum);
+    } else {
+        s_partial[sg][lane] = sum;
+        barrier();
+        for (uint s = 16u; s > 0u; s >>= 1u) {
+            if (lane < s) {
+                s_partial[sg][lane] += s_partial[sg][lane + s];
+            }
+            barrier();
+        }
+        total = s_partial[sg][0];
+    }
+
+    if (lane == 0u) {
+        if (params.accumulate != 0u) {
+            dst[row] += total;
+        } else {
+            dst[row] = total;
+        }
+    }
+}

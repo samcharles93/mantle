@@ -14,7 +14,8 @@ ash = "0.38"
 human-repr = { version = "1", features = ["iec"] }
 # The activation quantiser and the `k4` payload layout the shader mirrors.
 mantle-kernels = { path = "../kernels" }
+mcf = { path = "../mcf" }
 
 [dev-dependencies]
-# Building a `k4` fixture payload and the CPU reference matvec.
-mcf = { path = "../mcf" }
+# CPU reference ops for kernel parity tests.
+mantle-ops = { path = "../ops" }

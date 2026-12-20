@@ -1,0 +1,89 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Quantizes [M, cols] f32 activations into per-32-element Q8 blocks:
+//   xq: [M, blocks_per_row, 8] uint (32 x i8 packed little-endian)
+//   xs: [M, blocks_per_row] float (absmax / 127.0)
+// mode == 0: sequential order
+// mode == 1: pair order (16 even elements in u0..u3, 16 odd in u4..u7)
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint m;
+    uint cols;
+    uint blocks_per_row;
+    uint mode;
+} params;
+
+layout(std430, binding = 0) readonly buffer Input {
+    float x[];
+};
+
+layout(std430, binding = 1) writeonly buffer OutQ {
+    uint xq[];
+};
+
+layout(std430, binding = 2) writeonly buffer OutScales {
+    float xs[];
+};
+
+shared float s_abs[32];
+shared int s_q[32];
+
+int round_half_away_from_zero(float v) {
+    float a = abs(v);
+    int r = int(floor(a + 0.5));
+    r = clamp(r, 0, 127);
+    return (v < 0.0) ? -r : r;
+}
+
+void main() {
+    uint blk = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    if (row >= params.m || blk >= params.blocks_per_row) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint col = blk * 32u + tid;
+    float val = (col < params.cols) ? x[row * params.cols + col] : 0.0;
+    float aval = abs(val);
+
+    float max_abs = subgroupMax(aval);
+    if (gl_SubgroupSize < 32u) {
+        s_abs[tid] = aval;
+        barrier();
+        for (uint s = 16u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                s_abs[tid] = max(s_abs[tid], s_abs[tid + s]);
+            }
+            barrier();
+        }
+        max_abs = s_abs[0];
+    }
+
+    float scale = (max_abs > 0.0) ? (max_abs / 127.0) : 0.0;
+    float inv = (max_abs > 0.0) ? (127.0 / max_abs) : 0.0;
+    int q = (val == 0.0 || max_abs == 0.0) ? 0 : round_half_away_from_zero(val * inv);
+
+    if (params.mode == 0u) {
+        s_q[tid] = q & 0xFF;
+    } else {
+        uint pi = (tid >> 1u) + ((tid & 1u) * 16u);
+        s_q[pi] = q & 0xFF;
+    }
+    barrier();
+
+    if (tid < 8u) {
+        uint base = tid * 4u;
+        uint packed = uint(s_q[base])
+            | (uint(s_q[base + 1u]) << 8u)
+            | (uint(s_q[base + 2u]) << 16u)
+            | (uint(s_q[base + 3u]) << 24u);
+        uint out_idx = (row * params.blocks_per_row + blk) * 8u + tid;
+        xq[out_idx] = packed;
+    }
+    if (tid == 0u) {
+        xs[row * params.blocks_per_row + blk] = scale;
+    }
+}

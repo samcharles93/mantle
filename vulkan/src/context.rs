@@ -1,10 +1,15 @@
 //! Vulkan instance, physical device selection, capability probing, and logical device.
 
 use std::ffi::CStr;
+use std::sync::Mutex;
 
 use ash::vk;
 
 use crate::error::VulkanError;
+
+// Serialise Vulkan instance/device creation and teardown so parallel unit
+// tests do not contend inside the driver's loader/ICD global state.
+static DRIVER_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug)]
 pub struct DeviceInfo {
@@ -63,6 +68,9 @@ impl VulkanDevice {
     /// Initialise Vulkan, pick the best compute-capable GPU, probe and enable
     /// optional extensions/features, and create a logical device and pipeline cache.
     pub fn new() -> Result<Self, VulkanError> {
+        let _guard = DRIVER_INIT_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: loads the system Vulkan loader (`libvulkan.so` / `libvulkan.so.1`).
         let entry = unsafe { ash::Entry::load() }
             .map_err(|e| VulkanError::Vulkan(format!("vulkan load: {e}")))?;
@@ -348,6 +356,9 @@ impl VulkanDevice {
 
 impl Drop for VulkanDevice {
     fn drop(&mut self) {
+        let _guard = DRIVER_INIT_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: all objects belong to `self.device`/`self.instance` and are
         // destroyed in reverse dependency order.
         unsafe {
