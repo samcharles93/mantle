@@ -204,3 +204,38 @@ fn a_sliding_window_model_stays_uncached() {
     assert_eq!(cache.cached_tokens(), 0);
     assert!(cache.seed(batcher.model(), &prefix).is_none());
 }
+
+#[test]
+fn a_rewind_before_the_window_wraps_drops_abandoned_checkpoints() {
+    let mut instance =
+        load_model(fixture("minicpm5_moe"), 128, &LoadOptions::default()).expect("load instance");
+    let dtype = instance.config.cache_type;
+    for layer in &mut instance.layers {
+        layer.attn_type = "sliding_attention".to_string();
+        layer.attn_window = 32;
+        layer.attn_cache = AttnCache::new(dtype, layer.kv_stride(), 32);
+    }
+    let mut model = DenseModel::new(instance).expect("windowed dense");
+
+    let branch_a: Vec<i32> = (2..=21).collect();
+    model.prefill(&branch_a[..12]).expect("branch a prefix");
+    model.checkpoint();
+    model.prefill(&branch_a[12..]).expect("branch a suffix");
+    assert_eq!(model.position(), 20);
+
+    // Unwrapped fast-path rewind: the checkpoint at 12 belongs to branch A.
+    assert_eq!(model.rewind_to(5), Some(5));
+
+    // Branch B runs past the 32-token window, so later rewinds consult checkpoints.
+    let branch_b: Vec<i32> = (2..37).collect();
+    model.prefill(&branch_b).expect("branch b");
+    assert_eq!(model.position(), 40);
+
+    // No checkpoint on branch B exists at or before 15; the branch-A checkpoint
+    // at 12 must have been dropped by the rewind to 5.
+    assert_eq!(
+        model.rewind_to(15),
+        None,
+        "rewind restored a checkpoint from the abandoned branch"
+    );
+}

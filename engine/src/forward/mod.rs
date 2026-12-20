@@ -1053,11 +1053,26 @@ impl Model {
     fn restore_checkpoint(&mut self, idx: usize) -> usize {
         let pos = restore_layers(&mut self.instance.layers, &self.checkpoints[idx]);
         self.pos = pos;
+        self.pending_block = None;
         self.checkpoints.truncate(idx + 1);
         if let Some(sc) = &mut self.specache {
             sc.rewind(pos);
         }
         pos
+    }
+
+    /// Moves back to `pos` when the KV rows before it are still intact.
+    ///
+    /// Checkpoints past `pos` belong to the abandoned continuation. Keeping
+    /// them would let a later rewind, once a ring cache has wrapped, restore
+    /// ring KV from that continuation instead of the current one.
+    fn rewind_kv_only(&mut self, pos: usize) {
+        self.pos = pos;
+        self.pending_block = None;
+        self.checkpoints.retain(|c| c.pos <= pos);
+        if let Some(sc) = &mut self.specache {
+            sc.rewind(pos);
+        }
     }
 
     /// Rewind to the highest valid state at or before `pos`, restoring a saved
@@ -1067,10 +1082,7 @@ impl Model {
             return None;
         }
         if !self.has_non_kv_state() && !self.has_wrapped_cache() {
-            self.pos = pos;
-            if let Some(sc) = &mut self.specache {
-                sc.rewind(pos);
-            }
+            self.rewind_kv_only(pos);
             return Some(pos);
         }
         let idx = self.checkpoints.iter().rposition(|c| c.pos <= pos)?;
@@ -1085,10 +1097,7 @@ impl Model {
             return false;
         }
         if !self.has_non_kv_state() && !self.has_wrapped_cache() {
-            self.pos = pos;
-            if let Some(sc) = &mut self.specache {
-                sc.rewind(pos);
-            }
+            self.rewind_kv_only(pos);
             return true;
         }
         if let Some(idx) = self.checkpoints.iter().rposition(|c| c.pos == pos) {

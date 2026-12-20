@@ -280,7 +280,7 @@ pub trait SpeculativeDraft {
     fn speculator(&self) -> Speculator;
     /// How many drafted tokens a verification batch can still hold.
     fn room(&self) -> usize;
-    /// Discard injected positions at and after `pos`; 0 resets.
+    /// Discard committed and drafted positions at and after `pos`; 0 resets.
     fn truncate(&mut self, pos: usize);
     /// Draft up to `n` tokens after `anchor` and verify them against the target
     /// in one batched forward using `oracle`. Returns the accepted tokens
@@ -1004,6 +1004,22 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         Ok((self.context.clone(), stats))
     }
 
+    /// Advance the model by `token` when cancelling right after emitting it so
+    /// model state stays aligned with `self.context` for follow-up turns.
+    fn commit_cancelled_token(
+        &mut self,
+        token: i32,
+        can_device_greedy: bool,
+    ) -> Result<(), String> {
+        if can_device_greedy && let Some(step) = self.model.forward_token_greedy(token) {
+            let _ = step?;
+        } else {
+            let _ = self.model.forward_token(token)?;
+        }
+        self.cascade_stats.plain_steps += 1;
+        Ok(())
+    }
+
     fn sample_next(
         &mut self,
         logits: &mut [f32],
@@ -1046,12 +1062,13 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                 proc.observe_token(next);
             }
             stream.emit(&self.decoder, next)?;
+            let use_device_greedy =
+                can_device_greedy && !processor.as_deref().is_some_and(LogitProcessor::is_active);
             if is_cancelled(cancel) {
+                self.commit_cancelled_token(next, use_device_greedy)?;
                 stats.cancelled = true;
                 break;
             }
-            let use_device_greedy =
-                can_device_greedy && !processor.as_deref().is_some_and(LogitProcessor::is_active);
             if use_device_greedy && let Some(step) = self.model.forward_token_greedy(next) {
                 next = step?;
                 self.cascade_stats.plain_steps += 1;
@@ -1147,6 +1164,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             stats.tokens_generated += 1;
             stream.emit(&self.decoder, next)?;
             if is_cancelled(cancel) {
+                self.commit_cancelled_token(next, can_device_greedy)?;
                 stats.cancelled = true;
                 break;
             }
@@ -1238,6 +1256,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             stats.tokens_generated += 1;
             stream.emit(&self.decoder, anchor)?;
             if is_cancelled(cancel) {
+                self.commit_cancelled_token(anchor, false)?;
                 stats.cancelled = true;
                 return Ok(None);
             }
@@ -1327,6 +1346,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             self.cascade_stats.neural_rounds += 1;
             self.cascade_stats.neural_drafted += drafted_this_round;
             self.cascade_stats.neural_accepted += accepted_draft;
+            let committed_len = self.context.len() + accepted_draft;
             next_anchor = next;
             let mut stopped = false;
             for &tok in &accepted[1..] {
@@ -1335,7 +1355,8 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                 }
                 if is_cancelled(cancel) {
                     stats.cancelled = true;
-                    return Ok(None);
+                    stopped = true;
+                    break;
                 }
                 if self.stop.contains(tok) {
                     stopped = true;
@@ -1346,8 +1367,14 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                 stream.emit(&self.decoder, tok)?;
                 if is_cancelled(cancel) {
                     stats.cancelled = true;
-                    return Ok(None);
+                    stopped = true;
+                    break;
                 }
+            }
+            if self.context.len() < committed_len
+                && let Some(draft) = self.model.speculative_draft()
+            {
+                draft.truncate(self.context.len());
             }
             if stopped {
                 return Ok(None);
@@ -2496,6 +2523,77 @@ mod tests {
         assert_eq!(g.model().inner.history, got);
         assert_eq!(g.model().draft_pos, got.len());
         assert!(g.cascade_stats().lookup_rounds > 0);
+    }
+
+    struct SpecStopModel {
+        history: Vec<i32>,
+    }
+
+    impl Model for SpecStopModel {
+        fn forward_token(&mut self, id: i32) -> Result<Vec<f32>, String> {
+            self.history.push(id);
+            let mut v = vec![0.0f32; 8];
+            v[3] = 10.0;
+            Ok(v)
+        }
+
+        fn reset(&mut self) {
+            self.history.clear();
+        }
+
+        fn speculative_draft(&mut self) -> Option<&mut dyn SpeculativeDraft> {
+            Some(self)
+        }
+    }
+
+    impl SpeculativeDraft for SpecStopModel {
+        fn speculator(&self) -> Speculator {
+            Speculator {
+                tokens: 4,
+                confidence: 0.0,
+            }
+        }
+
+        fn room(&self) -> usize {
+            64
+        }
+
+        fn truncate(&mut self, pos: usize) {
+            self.history.truncate(pos);
+        }
+
+        fn speculate(
+            &mut self,
+            anchor: i32,
+            _n: usize,
+            _oracle: &mut dyn SpeculateOracle,
+        ) -> Result<(Vec<i32>, SpeculateNext), String> {
+            let block = vec![anchor, 9, 4];
+            for &tok in &block {
+                self.forward_token(tok)?;
+            }
+            Ok((block, SpeculateNext::Token(5)))
+        }
+    }
+
+    #[test]
+    fn neural_speculation_stop_token_leaves_model_and_context_consistent() {
+        let mut g = Generator::new(
+            SpecStopModel {
+                history: Vec::new(),
+            },
+            greedy(),
+            FakeDecoder,
+            vec![9],
+        );
+        let (got, stats) = g.run(&[1, 2], 10, None).unwrap();
+        assert!(!stats.cancelled);
+        assert_eq!(got, vec![1, 2, 3]);
+        assert_eq!(
+            g.model().history,
+            got,
+            "model committed tokens past the stop token"
+        );
     }
 
     #[test]

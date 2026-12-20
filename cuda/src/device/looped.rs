@@ -4655,21 +4655,22 @@ impl DeviceModel {
     }
 
     /// Restores position and all `(layer, visit, conv_slot)` states to
-    /// `start + accepted` after [`Self::verify_tokens_looped`].
+    /// `start + accepted` after [`Self::verify_tokens_looped`]. Keeps the
+    /// rollback buffer active for further truncation until the next forward,
+    /// prefill, checkpoint restore, or reset.
     pub(super) fn rollback_verify_looped(&mut self, accepted: usize) -> Result<(), DeviceError> {
         let cuda = &self.cuda;
         let looped = self
             .looped
             .as_deref_mut()
             .ok_or_else(|| unsupported("rollback_verify_looped requires looped state"))?;
-        let Some(start) = looped.verify_start.take() else {
+        let Some(start) = looped.verify_start else {
             return Err(shape(
                 "rollback_verify_looped",
                 "called without an active verify batch",
             ));
         };
         let total = looped.verify_len;
-        looped.verify_len = 0;
         if accepted > total {
             return Err(shape(
                 "rollback_verify_looped",
@@ -4677,6 +4678,7 @@ impl DeviceModel {
             ));
         }
         self.pos = start + accepted;
+        looped.verify_len = accepted;
         if accepted == total {
             return Ok(());
         }
@@ -4694,6 +4696,30 @@ impl DeviceModel {
             }
         }
         Ok(())
+    }
+
+    /// Truncates the most recent looped verify batch to absolute position `pos`.
+    pub(super) fn truncate_verify_looped(&mut self, pos: usize) -> Result<(), DeviceError> {
+        let looped = self
+            .looped
+            .as_deref()
+            .ok_or_else(|| unsupported("truncate_verify_looped requires looped state"))?;
+        let Some(start) = looped.verify_start else {
+            return Err(shape(
+                "truncate_verify_looped",
+                "called without an active verify batch",
+            ));
+        };
+        if pos < start || pos > start + looped.verify_len {
+            return Err(shape(
+                "truncate_verify_looped",
+                format!(
+                    "pos {pos} outside active verify range {start}..={}",
+                    start + looped.verify_len
+                ),
+            ));
+        }
+        self.rollback_verify_looped(pos - start)
     }
 
     fn prefill_looped_chunk(

@@ -1131,6 +1131,13 @@ impl SpeculativeDraft for DSparkModel {
     }
 
     fn truncate(&mut self, pos: usize) {
+        if pos == 0 {
+            self.reset();
+            return;
+        }
+        if pos < self.target.position() && !self.target.rewind(pos) {
+            self.target.set_position(pos);
+        }
         self.draft.truncate(pos);
     }
 

@@ -1671,19 +1671,21 @@ impl InklingModel {
     }
 
     /// Rewinds position and all 48x4 convolution states to `start + accepted`
-    /// after [`Self::verify_tokens`].
+    /// after [`Self::verify_tokens`]. Keeps the trace active for further
+    /// truncation (e.g. when a stop token ends an accepted speculative block
+    /// early) until the next forward, prefill, checkpoint restore, or reset.
     pub fn rollback_verify(&mut self, accepted: usize) -> Result<(), String> {
-        let Some(start) = self.verify_start.take() else {
+        let Some(start) = self.verify_start else {
             return Err("inkling rollback_verify called without an active verify batch".into());
         };
         let total = self.verify_len;
-        self.verify_len = 0;
         if accepted > total {
             return Err(format!(
                 "inkling rollback_verify: accepted {accepted} exceeds batch length {total}"
             ));
         }
         self.position = start + accepted;
+        self.verify_len = accepted;
         if accepted == total {
             return Ok(());
         }
@@ -1711,6 +1713,20 @@ impl InklingModel {
             }
         }
         Ok(())
+    }
+
+    /// Truncates the most recent verify batch to absolute position `pos`.
+    pub fn truncate_verify(&mut self, pos: usize) -> Result<(), String> {
+        let Some(start) = self.verify_start else {
+            return Err("inkling truncate_verify called without an active verify batch".into());
+        };
+        if pos < start || pos > start + self.verify_len {
+            return Err(format!(
+                "inkling truncate_verify: pos {pos} outside active verify range {start}..={}",
+                start + self.verify_len
+            ));
+        }
+        self.rollback_verify(pos - start)
     }
 
     /// Runs a prompt chunk layer-major, returning the last position's logits.
@@ -3713,6 +3729,13 @@ impl SpeculativeDraft for InklingMtpModel {
     }
 
     fn truncate(&mut self, pos: usize) {
+        if pos == 0 {
+            self.reset();
+            return;
+        }
+        if pos < self.target.position() {
+            let _ = self.target.truncate_verify(pos);
+        }
         self.draft.truncate(pos);
     }
 
@@ -4277,6 +4300,26 @@ mod tests {
                 );
             }
         }
+
+        // A second truncation after rollback_verify (e.g. a stop token inside
+        // the accepted speculative block) must also restore exact conv state.
+        let mut reference = load();
+        for &id in prefix.iter().chain(&spec_batch[..2]) {
+            reference.forward_token(id).expect("ref truncated");
+        }
+        let ref_next = reference.forward_token(followup[0]).expect("ref next");
+
+        let mut candidate = load();
+        candidate.prefill(&prefix).expect("cand prefix");
+        candidate.verify_tokens(&spec_batch).expect("verify");
+        candidate.rollback_verify(5).expect("initial rollback");
+        candidate
+            .truncate_verify(prefix.len() + 2)
+            .expect("truncate after rollback");
+        assert_eq!(candidate.position(), prefix.len() + 2);
+        let got_next = candidate.forward_token(followup[0]).expect("cand next");
+        let diff = max_abs(&got_next, &ref_next);
+        assert!(diff < 1e-4, "truncate_verify followup max_abs={diff:.3e}");
     }
 
     #[test]

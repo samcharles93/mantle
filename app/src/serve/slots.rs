@@ -655,8 +655,10 @@ impl SlotSession for LoadedSession {
             .inspect_err(|_| self.loaded.turns.reset())
             .map_err(ApiError::from_engine_error)?;
         let stats = ran.result.stats;
+        // A caller stop sequence flips `cancel` only to halt decoding; the
+        // model state stays aligned with the session context and remains reusable.
         // Placeholder IDs alone cannot identify the audio behind a cached prefix.
-        if stats.cancelled || !job.media.is_empty() {
+        if (stats.cancelled && !acc.hit_stop_sequence) || !job.media.is_empty() {
             self.loaded.turns.reset();
         }
         let reason = Stop::of(&stats, ran.steps, ran.capped).label();
@@ -2621,6 +2623,35 @@ pub(crate) mod tests {
             disable_thinking: false,
             reasoning_budget: -1,
         }
+    }
+
+    #[test]
+    fn a_caller_stop_sequence_keeps_the_kv_cache_for_the_next_turn() {
+        let mut session = TinyFixtureLoader
+            .load("tiny", &tiny_path(), &stub_opts())
+            .expect("load tiny");
+        let job = make_job("aa");
+        let cold = session
+            .execute_generate(&job, &AtomicBool::new(false), &mut |_| {})
+            .expect("cold turn");
+        assert!(!cold.text.is_empty());
+
+        let mut stopped_job = job.clone();
+        stopped_job.stop = vec![cold.text.chars().take(1).collect()];
+        let stopped = session
+            .execute_generate(&stopped_job, &AtomicBool::new(false), &mut |_| {})
+            .expect("stopped turn");
+        assert_eq!(stopped.stop_reason, "stop");
+
+        let warm = session
+            .execute_generate(&job, &AtomicBool::new(false), &mut |_| {})
+            .expect("warm turn");
+        assert!(
+            warm.cached_tokens > 0,
+            "stop sequence reset the KV cache: warmed {} of {} tokens",
+            warm.cached_tokens,
+            warm.input_tokens
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

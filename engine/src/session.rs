@@ -427,6 +427,10 @@ mod tests {
         let t2 = session.generate("xay", 0, None, None).unwrap();
         assert_eq!(t2.stats.prompt_tokens, 1);
         assert_eq!(session.model().resets, 0);
+        assert_eq!(
+            session.model().forwarded,
+            vec![i32::from(b'x'), i32::from(b'a'), i32::from(b'y')]
+        );
     }
 
     #[test]

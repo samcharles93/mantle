@@ -268,6 +268,20 @@ impl SpeculativeDraft for DeviceModel {
     }
 
     fn truncate(&mut self, pos: usize) {
+        if pos == 0 {
+            self.reset_error = DeviceModel::reset(self).err();
+            return;
+        }
+        if pos < self.pos {
+            if self.looped.is_some() {
+                if let Err(err) = self.truncate_verify_looped(pos) {
+                    self.reset_error = Some(err);
+                }
+            } else if !self.has_non_kv_state() && !self.has_wrapped_cache() {
+                self.rewind_kv_only(pos);
+            }
+            self.checkpoints.retain(|c| c.pos <= pos);
+        }
         if let Some(mtp) = self.mtp.as_deref_mut() {
             mtp.truncate(pos);
         }
