@@ -63,7 +63,7 @@ pub struct CompareArgs {
     pub max_tokens: i64,
 
     /// Backend for both models
-    #[arg(long = "backend", default_value = "cpu", value_parser = ["cpu", "cuda"])]
+    #[arg(long = "backend", default_value = "cpu", value_parser = ["cpu", "cuda", "vulkan"])]
     pub backend: String,
 
     /// Adaptive per-token loop early-exit rule applied to candidate model(s), e.g. `msg-gate:0.15,0.15`
@@ -495,6 +495,8 @@ pub(crate) fn load_runner_with_paths(
         Engine::Cpu(instance) => Ok((Runner::load(*instance)?, prepared.tokenizer)),
         #[cfg(feature = "cuda")]
         Engine::Cuda(_) => Err("compare: a CPU load returned a device model".into()),
+        #[cfg(feature = "vulkan")]
+        Engine::Vulkan(_) => Err("compare: a CPU load returned a device model".into()),
     }
 }
 
@@ -569,6 +571,8 @@ fn load(
         Engine::Cpu(instance) => Box::new(Runner::load(*instance)?),
         #[cfg(feature = "cuda")]
         Engine::Cuda(device) => device,
+        #[cfg(feature = "vulkan")]
+        Engine::Vulkan(device) => device,
     };
     Ok((model, prepared.tokenizer))
 }

@@ -89,7 +89,7 @@ pub(crate) struct ServeArgs {
         long = "backend",
         env = "MANTLE_BACKEND",
         default_value = "auto",
-        value_parser = ["auto", "cpu", "cuda"],
+        value_parser = ["auto", "cpu", "cuda", "vulkan"],
         help_heading = "Model"
     )]
     pub backend: String,
@@ -136,7 +136,7 @@ pub(crate) struct ServeArgs {
         long = "decide-backend",
         value_name = "MODE",
         default_value = "auto",
-        value_parser = ["auto", "cpu", "cuda"],
+        value_parser = ["auto", "cpu", "cuda", "vulkan"],
         help_heading = "Decide Slot"
     )]
     pub decide_backend: String,

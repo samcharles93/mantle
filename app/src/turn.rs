@@ -117,6 +117,13 @@ impl Backend for mantle_cuda::DeviceModel {
     }
 }
 
+#[cfg(feature = "vulkan")]
+impl Backend for mantle_vulkan::VulkanModel {
+    fn context_limit(&self) -> usize {
+        mantle_vulkan::VulkanModel::max_context(self)
+    }
+}
+
 /// Why a reply ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stop {
@@ -766,6 +773,27 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
                 "cuda",
                 active_specache,
             ));
+        }
+        #[cfg(feature = "vulkan")]
+        Engine::Vulkan(device) => {
+            let report = device.residency();
+            if let Some(requested) = report.requested_context {
+                style::notice(&fit::lowered_notice(report.context, requested));
+            }
+            if let Some(notice) = fit::clamped_notice(opts.max_context, report.context) {
+                style::notice(&notice);
+            }
+            if opts.show_plan {
+                style::notice(&fit::vulkan_plan(report));
+            }
+            let profile = device.profiler_handle().map(|handle| {
+                Box::new(move || handle.lock().map(|g| g.clone()).unwrap_or_default())
+                    as ProfileReport
+            });
+            let mut session = Session::new(*device, sampler, codec, stop);
+            session.set_lookup((opts.lookup > 0).then(|| PromptLookup::new(opts.lookup)));
+            session.set_lookup_index(lookup_index);
+            return Ok(live(boxed(session, &tokenizer), profile, "vulkan", None));
         }
         Engine::Cpu(mut instance) => {
             let model_bytes = std::fs::metadata(path).map_or(0, |meta| meta.len());

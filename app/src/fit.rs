@@ -99,6 +99,27 @@ pub(crate) fn cpu_plan(
     )
 }
 
+/// A Vulkan run's placement, for `--show-plan`.
+#[cfg(feature = "vulkan")]
+pub(crate) fn vulkan_plan(report: &mantle_vulkan::VulkanResidencyReport) -> String {
+    let bytes = |n: usize| crate::human::bytes(n as u64);
+    let fitted = report
+        .requested_context
+        .map_or_else(String::new, |requested| {
+            format!(", fitted from {}", crate::human::count(requested))
+        });
+    format!(
+        "plan: {} (vulkan) · weights {} · KV {} ({}, {}{fitted}) · scratch {} · free {}",
+        report.device_name,
+        bytes(report.weights_bytes),
+        bytes(report.kv_bytes),
+        report.kv_type,
+        crate::human::count(report.context),
+        bytes(report.scratch_bytes),
+        bytes(report.free_vram_bytes),
+    )
+}
+
 /// A CUDA run's placement, for `--show-plan`.
 #[cfg(feature = "cuda")]
 pub(crate) fn cuda_plan(

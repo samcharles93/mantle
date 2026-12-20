@@ -6,6 +6,7 @@ python := if os() == "windows" { "python" } else { "python3" }
 # without the feature, so a shared `target/` would otherwise swap a measuring
 # binary for a CPU one between runs.
 bin_cuda := "target/release/mantle-cuda"
+bin_vulkan := "target/release/mantle-vulkan"
 
 # A bare `just` lists recipes instead of building and clobbering the binary.
 [private]
@@ -23,6 +24,12 @@ build-cuda:
     cargo build --release -p mantle-app --features cuda
     cp target/release/mantle {{ bin_cuda }}
 
+# Build with Vulkan and keep a copy at target/release/mantle-vulkan (needs glslc)
+[group('build')]
+build-vulkan:
+    cargo build --release -p mantle-app --features vulkan
+    cp target/release/mantle {{ bin_vulkan }}
+
 # Build and install CPU `mantle` to ~/.local/bin
 [group('build')]
 install: build
@@ -35,6 +42,13 @@ install-cuda:
     cargo build --release -p mantle-app --features cuda
     install -Dm755 target/release/mantle "$HOME/.local/bin/mantle"
     @echo "installed $HOME/.local/bin/mantle (cuda)"
+
+# Build and install Vulkan `mantle` to ~/.local/bin
+[group('build')]
+install-vulkan:
+    cargo build --release -p mantle-app --features vulkan
+    install -Dm755 target/release/mantle "$HOME/.local/bin/mantle"
+    @echo "installed $HOME/.local/bin/mantle (vulkan)"
 
 # Run the merge gate (fmt, clippy, static checks, default tests)
 [group('check')]
@@ -71,11 +85,12 @@ wt-check *args:
         cargo test --manifest-path "$dir/Cargo.toml"
     done
 
-# Format the workspace and the CUDA crate
+# Format the workspace, CUDA crate, and Vulkan crate
 [group('check')]
 fmt:
     cargo fmt --all
     cargo fmt --manifest-path cuda/Cargo.toml
+    cargo fmt --manifest-path vulkan/Cargo.toml
 
 # Default test tier (workspace)
 [group('check')]
@@ -106,8 +121,8 @@ test-cuda-full *args:
 # Clippy and tests for the out-of-workspace Vulkan crate
 [group('gpu')]
 check-vulkan:
-    cargo clippy --manifest-path vulkan/Cargo.toml --all-targets -- -D warnings
-    cargo test --manifest-path vulkan/Cargo.toml
+    cargo clippy --release --manifest-path vulkan/Cargo.toml --all-targets -- -D warnings
+    cargo test --release --manifest-path vulkan/Cargo.toml -- --test-threads=1
 
 # Build for Android aarch64 using the Android NDK
 [group('android')]
@@ -169,11 +184,12 @@ test-aarch64 *args:
 
 # --- Internal steps composed by `check` (still callable directly by name) ---
 
-# Format check on workspace + CUDA crate; clippy on workspace (CUDA clippy is in check-cuda)
+# Format check on workspace + CUDA + Vulkan crates; clippy on workspace
 [private]
 lint:
     cargo fmt --all --check
     cargo fmt --manifest-path cuda/Cargo.toml --check
+    cargo fmt --manifest-path vulkan/Cargo.toml --check
     cargo clippy --release --all-targets -- -D warnings
 
 [private]

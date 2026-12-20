@@ -200,8 +200,10 @@ impl Config {
             }
             "backend" => {
                 let norm = value.trim().to_ascii_lowercase();
-                if !matches!(norm.as_str(), "auto" | "cpu" | "cuda") {
-                    return Err(format!("{key}: must be auto, cpu, or cuda (got {value:?})"));
+                if !matches!(norm.as_str(), "auto" | "cpu" | "cuda" | "vulkan") {
+                    return Err(format!(
+                        "{key}: must be auto, cpu, cuda, or vulkan (got {value:?})"
+                    ));
                 }
                 self.backend = norm;
             }

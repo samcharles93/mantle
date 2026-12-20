@@ -65,6 +65,7 @@ ALLOWED = {
         "mantle-engine",
         "mantle-kernels",
         "mantle-tokenizer",
+        "mantle-vulkan",
     },
 }
 
@@ -72,8 +73,9 @@ ALLOWED = {
 # these as a package or a dependency is undoing that.
 FOLDED = {"mantle-gemm", "mantle-attn"}
 
-# The device crate lives outside the workspace on purpose.
+# The device crates live outside the workspace on purpose.
 CUDA_MEMBERS = {"mantle-engine", "mantle-kernels", "mcf"}
+VULKAN_MEMBERS = {"mantle-engine", "mantle-kernels", "mcf"}
 
 
 def cargo_metadata(manifest: Path) -> dict:
@@ -128,7 +130,7 @@ def main() -> int:
 
     for package in sorted(meta["packages"], key=lambda p: p["name"]):
         name = package["name"]
-        deps = normal_deps(package, known | {"mantle-cuda"})
+        deps = normal_deps(package, known | {"mantle-cuda", "mantle-vulkan"})
         if args.verbose:
             print(f"{name:18} -> {sorted(deps)}")
         if name not in ALLOWED:
@@ -164,6 +166,23 @@ def main() -> int:
             )
         if "mantle-cuda" in deps:
             violations.append("mantle-cuda must not depend on itself")
+
+    vulkan = cargo_metadata(ROOT / "vulkan" / "Cargo.toml")
+    vulkan_names = workspace_names(vulkan)
+    if "mantle-vulkan" not in vulkan_names:
+        violations.append("vulkan/ must still be a `mantle-vulkan` package")
+    for package in vulkan["packages"]:
+        if package["name"] != "mantle-vulkan":
+            continue
+        deps = normal_deps(package, vulkan_names | known)
+        extra = deps - VULKAN_MEMBERS
+        if extra:
+            violations.append(
+                f"mantle-vulkan depends on {', '.join(sorted(extra))}, outside "
+                f"{', '.join(sorted(VULKAN_MEMBERS))}"
+            )
+        if "mantle-vulkan" in deps:
+            violations.append("mantle-vulkan must not depend on itself")
 
     if violations:
         for violation in violations:

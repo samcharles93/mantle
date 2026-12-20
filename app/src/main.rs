@@ -432,7 +432,7 @@ struct RunArgs {
     models_path: Option<String>,
 
     /// Where to run: `auto` uses CUDA when it can, else the CPU
-    #[arg(long = "backend", env = "MANTLE_BACKEND", default_value = "auto", value_parser = ["auto", "cpu", "cuda"], help_heading = ADVANCED)]
+    #[arg(long = "backend", env = "MANTLE_BACKEND", default_value = "auto", value_parser = ["auto", "cpu", "cuda", "vulkan"], help_heading = ADVANCED)]
     backend: String,
 
     /// KV cache precision; CUDA treats f32 as f16 (also `-ct`)
@@ -1462,6 +1462,8 @@ pub(crate) enum Engine {
     Cpu(Box<mantle_engine::runtime::Instance>),
     #[cfg(feature = "cuda")]
     Cuda(Box<mantle_cuda::DeviceModel>),
+    #[cfg(feature = "vulkan")]
+    Vulkan(Box<mantle_vulkan::VulkanModel>),
 }
 
 impl Engine {
@@ -1470,6 +1472,8 @@ impl Engine {
             Engine::Cpu(instance) => &instance.config.arch,
             #[cfg(feature = "cuda")]
             Engine::Cuda(device) => device.arch(),
+            #[cfg(feature = "vulkan")]
+            Engine::Vulkan(device) => device.arch(),
         }
     }
 }
@@ -1521,23 +1525,42 @@ fn load_engine(
     load_opts: &LoadOptions,
 ) -> Result<Engine, Box<dyn std::error::Error>> {
     let backend = req.backend.trim().to_ascii_lowercase();
-    if backend == "cuda"
+    if matches!(backend.as_str(), "cuda" | "vulkan")
         && let Some(why) = req.cpu_only
     {
         return Err(why.into());
     }
     let try_cuda = match backend.as_str() {
-        "cpu" => false,
+        "cpu" | "vulkan" => false,
         "cuda" => true,
         _ => req.cpu_only.is_none(),
+    };
+    let try_vulkan = match backend.as_str() {
+        "cpu" | "cuda" => false,
+        "vulkan" => true,
+        _ => req.cpu_only.is_none() && cfg!(feature = "vulkan"),
     };
     if try_cuda {
         match load_cuda(req, container, load_opts) {
             Ok(engine) => return Ok(engine),
             Err(error) => {
-                if let Some(notice) =
-                    resolve_cuda_fallback(&backend, cfg!(feature = "cuda"), error)?
-                {
+                if backend == "cuda" || !try_vulkan {
+                    if let Some(notice) =
+                        resolve_cuda_fallback(&backend, cfg!(feature = "cuda"), error)?
+                    {
+                        style::notice(&notice);
+                    }
+                } else if let CudaLoadError::Load(err) = error {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    if try_vulkan {
+        match load_vulkan(req, container, load_opts) {
+            Ok(engine) => return Ok(engine),
+            Err(error) => {
+                if let Some(notice) = resolve_vulkan_fallback(&backend, error)? {
                     style::notice(&notice);
                 }
             }
@@ -1546,6 +1569,70 @@ fn load_engine(
     let label = req.model.display().to_string();
     let instance = load_model_from_set(container, &label, req.max_context.unwrap_or(0), load_opts)?;
     Ok(Engine::Cpu(Box::new(instance)))
+}
+
+fn resolve_vulkan_fallback(
+    backend: &str,
+    error: CudaLoadError,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let label = if backend == "vulkan" {
+        "vulkan"
+    } else {
+        "auto"
+    };
+    match error {
+        CudaLoadError::Unsupported(reason) => {
+            Ok(Some(format!("backend {label}: using CPU ({reason})")))
+        }
+        CudaLoadError::Load(error) => Err(error),
+        CudaLoadError::Failed(error) if backend == "vulkan" => Err(error),
+        CudaLoadError::Failed(error) => Ok(Some(format!("backend {label}: using CPU ({error})"))),
+    }
+}
+
+#[cfg(feature = "vulkan")]
+fn load_vulkan(
+    req: &BackendRequest<'_>,
+    container: &ContainerSet,
+    load_opts: &LoadOptions,
+) -> Result<Engine, CudaLoadError> {
+    use mantle_vulkan::{VulkanDeviceOptions, VulkanError, VulkanKvType, VulkanModel};
+    let kv_type = match load_opts.cache_type {
+        KvDtype::Q8 => VulkanKvType::Q8,
+        KvDtype::F16 | KvDtype::F32 => VulkanKvType::F16,
+    };
+    let options = VulkanDeviceOptions {
+        max_context: match req.max_context {
+            None | Some(0) => usize::MAX,
+            Some(context) => context,
+        },
+        kv_type,
+        disable_swa: load_opts.disable_swa,
+        fit_context: req
+            .max_context
+            .is_none()
+            .then_some(crate::fit::MIN_FITTED_CONTEXT),
+        profile: req.profile,
+        ..VulkanDeviceOptions::default()
+    };
+    let label = req.model.display().to_string();
+    match VulkanModel::load_from_set(container, &label, &options) {
+        Ok(device) => Ok(Engine::Vulkan(Box::new(device))),
+        Err(VulkanError::Unsupported(reason)) => Err(CudaLoadError::Unsupported(reason)),
+        Err(VulkanError::Load(err)) => Err(CudaLoadError::Load(Box::new(err))),
+        Err(err) => Err(CudaLoadError::Failed(Box::new(err))),
+    }
+}
+
+#[cfg(not(feature = "vulkan"))]
+fn load_vulkan(
+    _req: &BackendRequest<'_>,
+    _container: &ContainerSet,
+    _load_opts: &LoadOptions,
+) -> Result<Engine, CudaLoadError> {
+    Err(CudaLoadError::Failed(
+        "this binary was built without Vulkan (cargo build --features vulkan)".into(),
+    ))
 }
 
 /// The `--cache-type` spellings, shared by `run` and `trace`.

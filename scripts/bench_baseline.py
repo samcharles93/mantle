@@ -415,7 +415,7 @@ def main() -> int:
         default="",
         help="Comma-separated variant preference when bare stems are given (e.g. k4,k4m,q8,raw)",
     )
-    parser.add_argument("--backend", choices=["auto", "cpu", "cuda"], default="auto")
+    parser.add_argument("--backend", choices=["auto", "cpu", "cuda", "vulkan"], default="auto")
     parser.add_argument("--cache-type", choices=["f32", "f16", "q8"], default="f16")
     parser.add_argument("--max-context", type=int, default=4096)
     parser.add_argument("--steps", type=int, default=64)

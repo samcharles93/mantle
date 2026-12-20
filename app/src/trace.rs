@@ -75,7 +75,7 @@ pub struct TraceArgs {
         long = "backend",
         env = "MANTLE_BACKEND",
         default_value = "auto",
-        value_parser = ["auto", "cpu", "cuda"],
+        value_parser = ["auto", "cpu", "cuda", "vulkan"],
         help_heading = "Model"
     )]
     backend: String,
@@ -231,6 +231,14 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
             return Err(Exit(format!(
                 "error: trace requires CPU SIMD runtime, got {}",
                 std::any::type_name::<mantle_cuda::DeviceModel>()
+            ))
+            .into());
+        }
+        #[cfg(feature = "vulkan")]
+        Engine::Vulkan(_) => {
+            return Err(Exit(format!(
+                "error: trace requires CPU SIMD runtime, got {}",
+                std::any::type_name::<mantle_vulkan::VulkanModel>()
             ))
             .into());
         }

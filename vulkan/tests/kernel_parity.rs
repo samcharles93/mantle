@@ -58,15 +58,19 @@ fn cpu_quant_matvec_qact(dst: &mut [f32], qmat: &QuantMat<'_>, x: &[f32]) {
     cpu_quant_matvec_f32(dst, qmat, &x_q);
 }
 
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Harness {
     dev: VulkanDevice,
     reg: PipelineRegistry,
     staging: StagingBuffer,
     cmd: CommandRecorder,
+    _guard: std::sync::MutexGuard<'static, ()>,
 }
 
 impl Harness {
     fn new() -> Option<Self> {
+        let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dev = VulkanDevice::new().ok()?;
         let mut reg = PipelineRegistry::new();
         register_all_ops(&dev, &mut reg).expect("register ops");
@@ -77,6 +81,7 @@ impl Harness {
             reg,
             staging,
             cmd,
+            _guard: guard,
         })
     }
 

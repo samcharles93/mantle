@@ -649,6 +649,8 @@ fn collect(
         Engine::Cpu(instance) => *instance,
         #[cfg(feature = "cuda")]
         Engine::Cuda(_) => unreachable!("probe inspects the instance before device upload"),
+        #[cfg(feature = "vulkan")]
+        Engine::Vulkan(_) => unreachable!("probe inspects the instance before device upload"),
     };
     let reachable_weights: HashSet<String> = instance
         .weight_slots()

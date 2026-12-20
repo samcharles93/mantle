@@ -247,9 +247,13 @@ fn set_get_and_unset_round_trip_and_validate() {
     assert_eq!(code, Some(1));
     assert!(err.contains("unknown key"), "{err}");
 
-    let (_, err, code) = run(&xdg, &["config", "set", "backend", "vulkan"], &[]);
+    let (out, err, code) = run(&xdg, &["config", "set", "backend", "vulkan"], &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "backend: vulkan\n");
+
+    let (_, err, code) = run(&xdg, &["config", "set", "backend", "tpu"], &[]);
     assert_eq!(code, Some(1));
-    assert!(err.contains("auto, cpu, or cuda"), "{err}");
+    assert!(err.contains("auto, cpu, cuda, or vulkan"), "{err}");
 
     let (_, err, code) = run(&xdg, &["config", "set", "repeat_penalty", "0"], &[]);
     assert_eq!(code, Some(1));

@@ -381,8 +381,11 @@ mod tests {
     use mantle_kernels::gemm::quant::{QuantMat, build_packed4_block_major, matvec_packed4};
     use memory::query_vram_info;
 
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn arena_suballocates_with_alignment_and_multiple_slabs() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(dev) = VulkanDevice::new() else {
             return;
         };
@@ -407,6 +410,7 @@ mod tests {
 
     #[test]
     fn staging_roundtrips_larger_than_chunk_capacity() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(dev) = VulkanDevice::new() else {
             return;
         };
@@ -433,6 +437,7 @@ mod tests {
 
     #[test]
     fn profiler_collects_gpu_timestamps_across_batched_dispatches() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(dev) = VulkanDevice::new() else {
             return;
         };
@@ -508,6 +513,7 @@ mod tests {
 
     #[test]
     fn f32_matvec_matches_scalar_when_vulkan_present() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(ctx) = VulkanContext::new() else {
             return;
         };
@@ -556,6 +562,7 @@ mod tests {
 
     #[test]
     fn k4_reference_and_shader_match_the_cpu_matvec() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(ctx) = VulkanContext::new() else {
             return;
         };
