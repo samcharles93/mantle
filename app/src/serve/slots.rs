@@ -1685,9 +1685,9 @@ fn run_main_worker(
                     continue;
                 }
                 let session = active.as_deref_mut().expect("active session loaded");
-                // Prompt lookup requires the session generator, not independent
-                // one-token steps. Never enqueue more than this driver can run.
-                let capacity = if opts.lookup == 0 && job.media.is_empty() {
+                // Batched steps advance one token per sequence. Media rows have
+                // no batch path.
+                let capacity = if job.media.is_empty() {
                     session.batch_capacity()
                 } else {
                     0
