@@ -3552,3 +3552,133 @@ fn native_halves_with_shared_output_gate_runs_on_device() {
         "native Halves+shared batch failed discrimination ({wrong_err:.2e})"
     );
 }
+
+#[test]
+fn ple_continuous_batching_matches_single_sequence_runs() {
+    let Ok(cuda) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+
+    let det_weight = |name: &str, rows: usize, cols: usize, salt: usize| -> Weight {
+        let mut raw = Vec::with_capacity(rows * cols * 4);
+        for i in 0..rows * cols {
+            let v = (((i * 19 + salt * 7 + 3) % 31) as f32 - 15.0) * 0.03;
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let mat = Mat::from_owned(rows, cols, ModelDType::F32, raw).expect("mat");
+        Weight::Dense {
+            name: name.to_string(),
+            mat,
+        }
+    };
+    let det_vec = |name: &str, len: usize, salt: usize| -> LoadedVec {
+        let values: Vec<f32> = (0..len)
+            .map(|i| 0.8 + (((i * 11 + salt * 5) % 13) as f32) * 0.04)
+            .collect();
+        LoadedVec {
+            name: name.to_string(),
+            dtype: ModelDType::F32,
+            values,
+        }
+    };
+
+    let build_ple_instance = || {
+        let mut inst = supported_instance_with_heads(2, 2, 16);
+        let hidden = inst.config.embedding_length;
+        let vocab = inst.config.vocab_size;
+        let ffn = inst.config.ffn_length;
+        let q_dim = inst.max_q_dim;
+        let kv_stride = inst.max_kv_stride;
+        let ple_hidden = 16usize;
+
+        inst.embeddings = det_weight("embed_tokens", vocab, hidden, 1);
+        inst.output = det_weight("lm_head", vocab, hidden, 2);
+        inst.head_input =
+            mantle_engine::runtime::HeadInput::Norm(det_vec("output_norm", hidden, 3));
+        inst.per_layer_inputs = Some(mantle_engine::runtime::PerLayerInputs {
+            embeddings: det_weight("embed_tokens_per_layer", vocab, ple_hidden, 4),
+            projection: det_weight("per_layer_model_projection", ple_hidden, hidden, 5),
+            projection_norm: det_vec("per_layer_projection_norm", ple_hidden, 6),
+            hidden_size: ple_hidden,
+            layer_count: 1,
+            embedding_scale: 1.25,
+            projection_scale: 0.5,
+            input_scale: std::f32::consts::FRAC_1_SQRT_2,
+        });
+
+        let layer = &mut inst.layers[0];
+        layer.round_activations_bf16 = true;
+        layer.layer_scale = 0.9;
+        layer.wq = Some(det_weight("layers.0.wq", q_dim, hidden, 10));
+        layer.wk = Some(det_weight("layers.0.wk", kv_stride, hidden, 11));
+        layer.wv = Some(det_weight("layers.0.wv", kv_stride, hidden, 12));
+        layer.wo = Some(det_weight("layers.0.wo", hidden, q_dim, 13));
+        layer.ffn_up = Some(det_weight("layers.0.ffn_up", ffn, hidden, 14));
+        layer.ffn_gate = Some(det_weight("layers.0.ffn_gate", ffn, hidden, 15));
+        layer.ffn_down = Some(det_weight("layers.0.ffn_down", hidden, ffn, 16));
+        layer.post_attn_norm = Some(det_vec("layers.0.post_attn_norm", hidden, 17));
+        layer.post_ffn_norm = Some(det_vec("layers.0.post_ffn_norm", hidden, 18));
+        layer.per_layer_input = Some(mantle_engine::runtime::PerLayerInputLayer {
+            input_gate: det_weight("layers.0.ple.gate", ple_hidden, hidden, 19),
+            projection: det_weight("layers.0.ple.proj", hidden, ple_hidden, 20),
+            post_norm: det_vec("layers.0.ple.post_norm", hidden, 21),
+        });
+        inst
+    };
+
+    let opts = DeviceOptions::default();
+    let prompts: [Vec<u32>; 3] = [vec![1, 2, 3], vec![4, 5, 6, 7, 8], vec![9, 10, 11, 12]];
+    let next_toks: [u32; 3] = [13, 14, 15];
+
+    let mut ref_model =
+        DeviceModel::from_instance(cuda, build_ple_instance(), &opts).expect("ref ple model");
+    let mut want = Vec::new();
+    for (prompt, &tok) in prompts.iter().zip(&next_toks) {
+        ref_model.reset().expect("reset");
+        ref_model.prefill(prompt).expect("ref prefill");
+        want.push(ref_model.forward_token(tok).expect("ref forward"));
+    }
+    drop(ref_model);
+
+    let mut batch_model =
+        DeviceModel::from_instance(Cuda::new().expect("CUDA"), build_ple_instance(), &opts)
+            .expect("batch ple model");
+    assert!(
+        batch_model.supports_continuous_batch(),
+        "PLE model without shared-KV suffix must support continuous batching"
+    );
+    let mut seqs: Vec<super::DeviceSequenceState> = (0..prompts.len())
+        .map(|_| super::DeviceSequenceState::new(&batch_model).expect("seq"))
+        .collect();
+    for (seq, prompt) in seqs.iter_mut().zip(&prompts) {
+        batch_model
+            .prefill_sequence(seq, prompt)
+            .expect("prefill seq");
+    }
+    let mut refs: Vec<&mut super::DeviceSequenceState> = seqs.iter_mut().collect();
+    let got = batch_model
+        .step_batch(&mut refs, &next_toks)
+        .expect("step_batch ple");
+    for i in 0..prompts.len() {
+        let scale = want[i]
+            .iter()
+            .fold(0.0f32, |m, v| m.max(v.abs()))
+            .max(1e-30);
+        let rel = mantle_testkit::max_abs_diff_checked(&got[i], &want[i], "ple logits") / scale;
+        let wrong = mantle_testkit::max_abs_diff_checked(
+            &got[i],
+            &want[(i + 1) % prompts.len()],
+            "ple wrong seq",
+        ) / scale;
+        assert!(
+            wrong > 1e-2,
+            "PLE batch seq {i} discrimination too small ({wrong:.3e})"
+        );
+        assert!(
+            rel < 5e-3,
+            "PLE batch seq {i} rel diff {rel:.3e} (wrong {wrong:.3e})"
+        );
+    }
+}

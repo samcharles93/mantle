@@ -20,7 +20,7 @@ use mantle_engine::forward::{
 };
 use mantle_engine::runtime::NgramEmbedding;
 
-use super::{DeviceError, DeviceLayer, shape};
+use super::{DeviceError, DeviceLayer, DeviceSequenceState, shape};
 use crate::{Cuda, DeviceBuffer, PinnedBuffer, StreamEvent, gather_engram_rows_f32};
 
 const ENGRAM_VRAM_MB_ENV: &str = "MANTLE_ENGRAM_VRAM_MB";
@@ -332,17 +332,41 @@ impl EngramTier {
         self.materialize_cached(cuda, block, n_rows, out, madvise_misses)
     }
 
-    /// Materialize precomputed table rows without touching `block.history`.
-    pub(super) fn materialize_row_ids(
+    /// Hash one token per sequence against its own n-gram history, advance
+    /// each sequence's history, and materialize all `tokens.len() * heads` rows
+    /// into `out` using the tier's reusable staging buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn materialize_sequence_tokens(
         &mut self,
         cuda: &Cuda,
         block: &NgramEmbedding,
-        row_ids: &[usize],
+        tokens: &[u32],
+        seqs: &mut [&mut DeviceSequenceState],
+        layer: usize,
         out: &mut DeviceBuffer,
         madvise_misses: bool,
     ) -> Result<(), DeviceError> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
         self.row_ids_usize.clear();
-        self.row_ids_usize.extend_from_slice(row_ids);
+        for (row, seq) in seqs.iter_mut().enumerate() {
+            let state = seq.ngram[layer]
+                .as_mut()
+                .ok_or_else(|| shape("ngram", format!("layer {layer}: missing n-gram state")))?;
+            let token = i64::from(tokens[row]);
+            block.hash_rows_with_history(&state.history, token, &mut self.prefetch_row_tmp);
+            for &id in &self.prefetch_row_tmp {
+                let id = usize::try_from(id).map_err(|_| shape("ngram", "negative row"))?;
+                self.row_ids_usize.push(id);
+            }
+            if !state.history.is_empty() {
+                state.history.rotate_left(1);
+                if let Some(newest) = state.history.last_mut() {
+                    *newest = token;
+                }
+            }
+        }
         let n_rows = self.row_ids_usize.len();
         if self.vram.is_none() {
             return self.materialize_uncached(cuda, block, n_rows, out, madvise_misses);

@@ -1144,30 +1144,15 @@ pub(super) fn run_ngram_embed_batch_decode(
     else {
         return Err(shape("ngram", "missing n-gram device scratch"));
     };
-    let mut row_ids = Vec::with_capacity(n * ngram.inner.head_sizes.len());
-    let mut row_buf = Vec::new();
-    for (row, seq) in seqs.iter_mut().enumerate() {
-        let state = seq.ngram[layer]
-            .as_mut()
-            .ok_or_else(|| shape("ngram", format!("layer {layer}: missing n-gram state")))?;
-        let token = i64::from(tokens[row]);
-        ngram
-            .inner
-            .hash_rows_with_history(&state.history, token, &mut row_buf);
-        for &id in &row_buf {
-            let id = usize::try_from(id).map_err(|_| shape("ngram", "negative row"))?;
-            row_ids.push(id);
-        }
-        if !state.history.is_empty() {
-            state.history.rotate_left(1);
-            if let Some(newest) = state.history.last_mut() {
-                *newest = token;
-            }
-        }
-    }
-    ngram
-        .tier
-        .materialize_row_ids(gemm.cuda, &ngram.inner, &row_ids, ngram_rows, false)?;
+    ngram.tier.materialize_sequence_tokens(
+        gemm.cuda,
+        &ngram.inner,
+        tokens,
+        seqs,
+        layer,
+        ngram_rows,
+        false,
+    )?;
     gemm.project(
         Op::PerLayerInputs,
         gemm_scratch,

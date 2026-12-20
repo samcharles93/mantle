@@ -1328,27 +1328,26 @@ __global__ void causal_conv_dilated_batch_ptrs_f32_kernel(
     int dilation,
     int n_rows) {
     size_t c = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= (size_t)channels) return;
+    int t = (int)blockIdx.y;
+    if (c >= (size_t)channels || t >= n_rows) return;
 
     const int history = (klen - 1) * dilation;
     const float* taps = weight + c * (size_t)klen;
-    for (int t = 0; t < n_rows; ++t) {
-        float* state = state_ptrs[t];
-        const float* x = in + (size_t)t * (size_t)channels;
-        float sum = 0.0f;
-        for (int j = 0; j < klen; ++j) {
-            int back = (klen - 1 - j) * dilation;
-            float sample = (back == 0)
-                ? x[c]
-                : state[(size_t)(history - back) * (size_t)channels + c];
-            sum += taps[j] * sample;
-        }
-        out[(size_t)t * (size_t)channels + c] = sum;
-        for (int r = 0; r < history; ++r) {
-            state[(size_t)r * (size_t)channels + c] = (r + 1 < history)
-                ? state[(size_t)(r + 1) * (size_t)channels + c]
-                : x[c];
-        }
+    float* state = state_ptrs[t];
+    const float* x = in + (size_t)t * (size_t)channels;
+    float sum = 0.0f;
+    for (int j = 0; j < klen; ++j) {
+        int back = (klen - 1 - j) * dilation;
+        float sample = (back == 0)
+            ? x[c]
+            : state[(size_t)(history - back) * (size_t)channels + c];
+        sum += taps[j] * sample;
+    }
+    out[(size_t)t * (size_t)channels + c] = sum;
+    for (int r = 0; r < history; ++r) {
+        state[(size_t)r * (size_t)channels + c] = (r + 1 < history)
+            ? state[(size_t)(r + 1) * (size_t)channels + c]
+            : x[c];
     }
 }
 
@@ -1872,11 +1871,11 @@ int mantleCudaCausalConvDilatedStepPtrsF32(
     int n_rows,
     cudaStream_t stream) {
     if (!in || !weight || !state_ptrs || !out || channels <= 0 || klen <= 0 || dilation <= 0 ||
-        n_rows <= 0) {
+        n_rows <= 0 || n_rows > 65535) {
         return cudaErrorInvalidValue;
     }
     int block = 256;
-    int grid = (channels + block - 1) / block;
+    dim3 grid((channels + block - 1) / block, n_rows);
     causal_conv_dilated_batch_ptrs_f32_kernel<<<grid, block, 0, stream>>>(
         in, weight, state_ptrs, out, channels, klen, dilation, n_rows);
     return cudaGetLastError();

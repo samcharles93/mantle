@@ -1,6 +1,7 @@
 //! Parity verification for GPU continuous batching (`DeviceModel::step_batch`
 //! across staggered sequences) against independent single-sequence device runs,
-//! covering attention-only, short-conv (LFM2/LFM3), and Gated DeltaNet (Qwen3.5).
+//! covering attention-only, short-conv (LFM2/LFM3), Gated DeltaNet (Qwen3.5),
+//! and QSA / n-gram / multi-stream (Qwen4).
 
 use std::path::Path;
 
@@ -34,6 +35,7 @@ fn assert_staggered_batch_parity(
         return;
     };
     drop(cuda);
+    let _gpu_guard = mantle_testkit::gpu_lock();
 
     let mut ref_model =
         DeviceModel::load(Cuda::new().expect("CUDA"), path, options).expect("load ref");
@@ -192,6 +194,46 @@ fn cuda_continuous_batching_qwen4_staggered_sequences_match_single_sequence_runs
         ],
     ];
     assert_staggered_batch_parity("qwen4_moe", &path, &options, &prompts, 8, 5e-3, true);
+
+    // Also exercise a shrinking batch (`n < cap`) after the 4-row scratch is
+    // allocated, verifying pointer-table slicing when sequences leave the batch.
+    let Ok(cuda) = Cuda::new() else {
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let mut model = DeviceModel::load(cuda, &path, &options).expect("load qwen4");
+    let mut seqs: Vec<DeviceSequenceState> = (0..4)
+        .map(|_| DeviceSequenceState::new(&model).expect("seq"))
+        .collect();
+    let mut next_toks = Vec::new();
+    for (seq, prompt) in seqs.iter_mut().zip(&prompts) {
+        let logits = model.prefill_sequence(seq, prompt).expect("prefill");
+        next_toks.push(argmax(&logits));
+    }
+    let mut all_refs: Vec<&mut DeviceSequenceState> = seqs.iter_mut().collect();
+    let batch4 = model.step_batch(&mut all_refs, &next_toks).expect("step 4");
+    for (i, logits) in batch4.iter().enumerate() {
+        next_toks[i] = argmax(logits);
+    }
+    let keep = [1usize, 3usize];
+    let sub_toks = [next_toks[keep[0]], next_toks[keep[1]]];
+    let (left, right) = seqs.split_at_mut(2);
+    let mut sub_refs: Vec<&mut DeviceSequenceState> = vec![&mut left[1], &mut right[1]];
+    let got2 = model.step_batch(&mut sub_refs, &sub_toks).expect("step 2");
+    drop(model);
+
+    let mut ref_model =
+        DeviceModel::load(Cuda::new().expect("CUDA"), &path, &options).expect("load ref");
+    for (slot, &idx) in keep.iter().enumerate() {
+        ref_model.reset().expect("reset");
+        let l0 = ref_model.prefill(&prompts[idx]).expect("ref prefill");
+        let t0 = argmax(&l0);
+        let l1 = ref_model.forward_token(t0).expect("ref step 1");
+        let t1 = argmax(&l1);
+        let want = ref_model.forward_token(t1).expect("ref step 2");
+        let rel = max_rel_diff(&got2[slot], &want);
+        assert!(rel < 5e-3, "shrinking qwen4 batch seq {idx}: rel={rel:.3e}");
+    }
 }
 
 #[cfg(feature = "full-parity")]

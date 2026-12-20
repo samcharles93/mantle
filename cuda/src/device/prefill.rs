@@ -544,7 +544,7 @@ impl DeviceModel {
 
         if !self.supports_continuous_batch() {
             return Err(unsupported(
-                "GPU continuous batching requires single-stream attention, short-conv, or DeltaNet layers",
+                "this model does not support GPU continuous batching",
             ));
         }
         let vocab = self.embedding.rows();
