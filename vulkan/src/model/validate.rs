@@ -82,11 +82,6 @@ fn validate_layer(layer: &Layer, idx: usize) -> Result<(), VulkanError> {
     if !matches!(layer.residual, Residual::Single { .. }) {
         return Err(unsupported(format!("layer {idx}: multi-stream residual")));
     }
-    if layer.is_recurrent {
-        return Err(unsupported(format!(
-            "layer {idx}: recurrent layer (short_conv / delta_net)"
-        )));
-    }
     if layer.moe.is_some() || layer.zaya_moe.is_some() || layer.parallel_moe.is_some() {
         return Err(unsupported(format!("layer {idx}: mixture-of-experts FFN")));
     }
@@ -103,33 +98,70 @@ fn validate_layer(layer: &Layer, idx: usize) -> Result<(), VulkanError> {
         || layer.value_conv.is_some()
         || layer.post_attn_conv.is_some()
         || layer.post_ffn_conv.is_some()
+        || layer.llama4_query_scale.is_some()
+        || layer.post_attn_residual_scale.is_some()
+        || layer.post_mlp_residual_scale.is_some()
+        || layer.q_l2_clip.is_some()
+        || layer.key_input_norm.is_some()
+        || layer.value_input_norm.is_some()
     {
         return Err(unsupported(format!(
             "layer {idx}: unsupported hybrid/auxiliary block"
         )));
     }
-    if layer.head_dim > 512 {
-        return Err(unsupported(format!(
-            "layer {idx}: head_dim {} > 512",
-            layer.head_dim
-        )));
-    }
-    if layer.apply_v_norm {
-        return Err(unsupported(format!("layer {idx}: value norm")));
+    if layer.is_recurrent {
+        if let Some(ref sc) = layer.short_conv {
+            validate_weight_dtype(&sc.in_proj)?;
+            validate_weight_dtype(&sc.out_proj)?;
+        } else if let Some(ref dn) = layer.delta_net {
+            if dn.head_key_dim > 256 || dn.head_value_dim > 256 {
+                return Err(unsupported(format!(
+                    "layer {idx}: delta_net head dims ({}, {}) > 256",
+                    dn.head_key_dim, dn.head_value_dim
+                )));
+            }
+            validate_weight_dtype(&dn.qkv_proj)?;
+            validate_weight_dtype(&dn.a_proj)?;
+            validate_weight_dtype(&dn.b_proj)?;
+            validate_weight_dtype(&dn.z_proj)?;
+            validate_weight_dtype(&dn.out_proj)?;
+        } else {
+            return Err(unsupported(format!("layer {idx}: unknown recurrent block")));
+        }
+    } else {
+        if layer.head_dim > 512 {
+            return Err(unsupported(format!(
+                "layer {idx}: head_dim {} > 512",
+                layer.head_dim
+            )));
+        }
+        if layer.apply_v_norm {
+            return Err(unsupported(format!("layer {idx}: value norm")));
+        }
+
+        let wq = layer
+            .wq
+            .as_ref()
+            .ok_or_else(|| unsupported(format!("layer {idx}: missing wq")))?;
+        let wk = layer
+            .wk
+            .as_ref()
+            .ok_or_else(|| unsupported(format!("layer {idx}: missing wk")))?;
+        let wo = layer
+            .wo
+            .as_ref()
+            .ok_or_else(|| unsupported(format!("layer {idx}: missing wo")))?;
+        validate_weight_dtype(wq)?;
+        validate_weight_dtype(wk)?;
+        if let Some(wv) = &layer.wv {
+            validate_weight_dtype(wv)?;
+        }
+        validate_weight_dtype(wo)?;
+        if let Some(ag) = &layer.attn_gate {
+            validate_weight_dtype(ag)?;
+        }
     }
 
-    let wq = layer
-        .wq
-        .as_ref()
-        .ok_or_else(|| unsupported(format!("layer {idx}: missing wq")))?;
-    let wk = layer
-        .wk
-        .as_ref()
-        .ok_or_else(|| unsupported(format!("layer {idx}: missing wk")))?;
-    let wo = layer
-        .wo
-        .as_ref()
-        .ok_or_else(|| unsupported(format!("layer {idx}: missing wo")))?;
     let up = layer
         .ffn_up
         .as_ref()
@@ -142,16 +174,6 @@ fn validate_layer(layer: &Layer, idx: usize) -> Result<(), VulkanError> {
         .ffn_down
         .as_ref()
         .ok_or_else(|| unsupported(format!("layer {idx}: missing ffn_down")))?;
-
-    validate_weight_dtype(wq)?;
-    validate_weight_dtype(wk)?;
-    if let Some(wv) = &layer.wv {
-        validate_weight_dtype(wv)?;
-    }
-    validate_weight_dtype(wo)?;
-    if let Some(ag) = &layer.attn_gate {
-        validate_weight_dtype(ag)?;
-    }
     validate_weight_dtype(up)?;
     validate_weight_dtype(gate)?;
     validate_weight_dtype(down)?;

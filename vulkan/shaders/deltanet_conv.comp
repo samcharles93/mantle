@@ -1,0 +1,57 @@
+#version 450
+
+// Qwen3.5 DeltaNet causal depthwise conv1d + SiLU (decode & batched prefill).
+// One thread per channel c in 0..conv_dim.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint batch;
+    uint conv_dim;
+    uint klen;
+} params;
+
+layout(std430, binding = 0) readonly buffer QkvIn {
+    float qkv[];
+};
+
+layout(std430, binding = 1) readonly buffer ConvW {
+    float conv_w[];
+};
+
+layout(std430, binding = 2) buffer ConvState {
+    float state[];
+};
+
+layout(std430, binding = 3) writeonly buffer ConvOut {
+    float out_buf[];
+};
+
+void main() {
+    uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (c >= params.conv_dim) {
+        return;
+    }
+
+    uint ch = params.conv_dim;
+    uint klen = params.klen;
+    uint kw_base = c * klen;
+
+    for (uint t = 0u; t < params.batch; t++) {
+        float xt = qkv[t * ch + c];
+        float sum = 0.0;
+        for (uint k = 0u; k + 1u < klen; k++) {
+            sum += conv_w[kw_base + k] * state[k * ch + c];
+        }
+        sum += conv_w[kw_base + klen - 1u] * xt;
+
+        for (uint k = 0u; k + 2u < klen; k++) {
+            state[k * ch + c] = state[(k + 1u) * ch + c];
+        }
+        if (klen > 1u) {
+            state[(klen - 2u) * ch + c] = xt;
+        }
+
+        out_buf[t * ch + c] = sum / (1.0 + exp(-sum));
+    }
+}

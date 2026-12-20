@@ -4,6 +4,7 @@ pub mod attention;
 pub mod elementwise;
 pub mod matmul;
 pub mod norm_rope;
+pub mod recurrent;
 
 use std::mem::size_of;
 
@@ -254,6 +255,35 @@ pub fn register_all_ops(dev: &VulkanDevice, reg: &mut PipelineRegistry) -> Resul
         spv!("attn_prefill"),
         6,
         size_of::<attention::AttnPrefillParams>(),
+    )?;
+
+    reg.register(
+        dev,
+        "shortconv",
+        spv!("shortconv"),
+        4,
+        size_of::<recurrent::ShortConvParams>(),
+    )?;
+    reg.register(
+        dev,
+        "deltanet_conv",
+        spv!("deltanet_conv"),
+        4,
+        size_of::<recurrent::DeltaConvParams>(),
+    )?;
+    reg.register(
+        dev,
+        "deltanet_step",
+        spv!("deltanet_step"),
+        7,
+        size_of::<recurrent::DeltaStepParams>(),
+    )?;
+    reg.register(
+        dev,
+        "deltanet_norm",
+        spv!("deltanet_norm"),
+        4,
+        size_of::<recurrent::DeltaNormParams>(),
     )?;
 
     Ok(())

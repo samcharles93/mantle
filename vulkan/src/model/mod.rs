@@ -49,6 +49,12 @@ pub(crate) struct ScratchBuffers {
     pub act_s: DeviceBuffer,
     pub attn_partial_ml: DeviceBuffer,
     pub attn_partial_acc: DeviceBuffer,
+    pub rec_proj: DeviceBuffer,
+    pub rec_out: DeviceBuffer,
+    pub rec_a: DeviceBuffer,
+    pub rec_b: DeviceBuffer,
+    pub rec_z: DeviceBuffer,
+    pub rec_y: DeviceBuffer,
     pub logits: DeviceBuffer,
     pub argmax_vals: DeviceBuffer,
     pub argmax_idx: DeviceBuffer,
@@ -73,6 +79,12 @@ impl ScratchBuffers {
         self.act_s.destroy(dev);
         self.attn_partial_ml.destroy(dev);
         self.attn_partial_acc.destroy(dev);
+        self.rec_proj.destroy(dev);
+        self.rec_out.destroy(dev);
+        self.rec_a.destroy(dev);
+        self.rec_b.destroy(dev);
+        self.rec_z.destroy(dev);
+        self.rec_y.destroy(dev);
         self.logits.destroy(dev);
         self.argmax_vals.destroy(dev);
         self.argmax_idx.destroy(dev);
@@ -80,14 +92,9 @@ impl ScratchBuffers {
     }
 }
 
-pub(crate) struct DeviceLayer {
-    pub attn_norm: BufferSlice,
-    pub ffn_norm: BufferSlice,
-    pub post_attn_norm: Option<BufferSlice>,
-    pub post_ffn_norm: Option<BufferSlice>,
+pub(crate) struct DeviceAttention {
     pub attn_q_norm: Option<BufferSlice>,
     pub attn_k_norm: Option<BufferSlice>,
-
     pub wq: DeviceWeight,
     pub wk: DeviceWeight,
     pub wv: Option<DeviceWeight>,
@@ -96,11 +103,6 @@ pub(crate) struct DeviceLayer {
     pub wk_bias: Option<BufferSlice>,
     pub wv_bias: Option<BufferSlice>,
     pub attn_gate: Option<DeviceWeight>,
-
-    pub ffn_up: DeviceWeight,
-    pub ffn_gate: DeviceWeight,
-    pub ffn_down: DeviceWeight,
-
     pub head_count: usize,
     pub head_kv: usize,
     pub head_dim: usize,
@@ -113,6 +115,57 @@ pub(crate) struct DeviceLayer {
     pub rope_inv_freq: BufferSlice,
     pub rope_half: usize,
     pub rope_attn_scale: f32,
+}
+
+pub(crate) struct DeviceShortConv {
+    pub in_proj: DeviceWeight,
+    pub out_proj: DeviceWeight,
+    pub conv_w: BufferSlice,
+    pub state: DeviceBuffer,
+    pub embd: usize,
+    pub klen: usize,
+}
+
+pub(crate) struct DeviceDeltaNet {
+    pub qkv_proj: DeviceWeight,
+    pub a_proj: DeviceWeight,
+    pub b_proj: DeviceWeight,
+    pub z_proj: DeviceWeight,
+    pub out_proj: DeviceWeight,
+    pub conv_w: BufferSlice,
+    pub norm: BufferSlice,
+    pub a_log: BufferSlice,
+    pub dt_bias: BufferSlice,
+    pub conv_state: DeviceBuffer,
+    pub rec_state: DeviceBuffer,
+    pub conv_dim: usize,
+    pub conv_klen: usize,
+    pub num_key_heads: usize,
+    pub num_value_heads: usize,
+    pub head_key_dim: usize,
+    pub head_value_dim: usize,
+    pub value_dim: usize,
+    pub is_sigmoid: bool,
+}
+
+pub(crate) enum LayerMixer {
+    Attention(DeviceAttention),
+    ShortConv(DeviceShortConv),
+    DeltaNet(DeviceDeltaNet),
+}
+
+pub(crate) struct DeviceLayer {
+    pub attn_norm: BufferSlice,
+    pub ffn_norm: BufferSlice,
+    pub post_attn_norm: Option<BufferSlice>,
+    pub post_ffn_norm: Option<BufferSlice>,
+
+    pub mixer: LayerMixer,
+
+    pub ffn_up: DeviceWeight,
+    pub ffn_gate: DeviceWeight,
+    pub ffn_down: DeviceWeight,
+
     pub layer_scale: f32,
     pub ffn_activation: FfnAct,
     pub round_activations_bf16: bool,
@@ -145,6 +198,7 @@ pub struct VulkanModel {
     pub(crate) layers: Vec<DeviceLayer>,
     pub(crate) kv_caches: Vec<Option<KvCacheLayer>>,
     pub(crate) scratch: ScratchBuffers,
+    pub(crate) has_recurrent: bool,
 
     pub(crate) pos: usize,
     pub(crate) block_start: Option<usize>,
@@ -195,6 +249,16 @@ impl Drop for VulkanModel {
         self.scratch.destroy(&self.dev);
         for kv in self.kv_caches.iter_mut().flatten() {
             kv.destroy(&self.dev);
+        }
+        for l in &mut self.layers {
+            match &mut l.mixer {
+                LayerMixer::Attention(_) => {}
+                LayerMixer::ShortConv(sc) => sc.state.destroy(&self.dev),
+                LayerMixer::DeltaNet(dn) => {
+                    dn.conv_state.destroy(&self.dev);
+                    dn.rec_state.destroy(&self.dev);
+                }
+            }
         }
         self.staging.destroy(&self.dev);
         self.arena.destroy(&self.dev);

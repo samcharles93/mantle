@@ -152,4 +152,29 @@ mod real_models {
             0.25,
         );
     }
+
+    #[test]
+    fn lfm3_1_7b_parity() {
+        check_model_parity(
+            "/content/drive/MyDrive/MCF/LFM3-1.7B.mcf",
+            &[
+                124894, 6, 6423, 708, 3689, 364, 528, 325, 317, 528, 327, 7, 6401,
+            ],
+            32,
+            0.05,
+        );
+    }
+
+    #[test]
+    fn qwen35_0_8b_parity() {
+        check_model_parity(
+            "/content/drive/MyDrive/MCF/Qwen3.5-0.8B.mcf",
+            &[
+                248045, 74785, 198, 3838, 374, 220, 17, 10, 17, 30, 248046, 198, 248045, 144575,
+                198,
+            ],
+            32,
+            0.08,
+        );
+    }
 }

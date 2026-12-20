@@ -81,7 +81,8 @@ void main() {
         dst[i] = a[src_base + col];
         b[i] = a[src_base + d + col];
     } else if (op == 9u) {
-        float g = a[i];
+        uint g_idx = (params.param_u > 1u) ? (i / params.param_u) : i;
+        float g = a[g_idx];
         dst[i] *= 1.0 / (1.0 + exp(-g));
     }
 }

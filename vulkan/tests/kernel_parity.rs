@@ -735,6 +735,19 @@ fn embed_norm_rope_elementwise_and_argmax_match_cpu() {
         ba.as_slice(),
         bd.as_slice(),
         4,
+        1,
+        None,
+    )
+    .unwrap();
+    h.cmd.barrier(&h.dev);
+    attn_gate_mul(
+        &h.dev,
+        &h.reg,
+        &mut h.cmd,
+        ba.as_slice(),
+        bd.as_slice(),
+        4,
+        2,
         None,
     )
     .unwrap();

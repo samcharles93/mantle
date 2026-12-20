@@ -1,0 +1,66 @@
+#version 450
+
+// LFM2 / LFM3 ShortConv depthwise causal convolution (decode & batched prefill).
+// One thread per channel i in 0..embd. Processes t = 0..batch sequentially so
+// recurrent state updates stay exact across prefill chunks.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint batch;
+    uint embd;
+    uint klen;
+} params;
+
+layout(std430, binding = 0) readonly buffer Proj {
+    float proj[];
+};
+
+layout(std430, binding = 1) readonly buffer ConvW {
+    float conv_w[];
+};
+
+layout(std430, binding = 2) buffer State {
+    float state[];
+};
+
+layout(std430, binding = 3) writeonly buffer Out {
+    float out_buf[];
+};
+
+void main() {
+    uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (i >= params.embd) {
+        return;
+    }
+
+    uint embd = params.embd;
+    uint klen = params.klen;
+    uint kw_base = i * klen;
+
+    for (uint t = 0u; t < params.batch; t++) {
+        uint prow = t * 3u * embd;
+        float b = proj[prow + i];
+        float c = proj[prow + embd + i];
+        float xg = proj[prow + 2u * embd + i];
+        precise float bx = b * xg;
+
+        precise float sum = 0.0;
+        for (uint k = 0u; k + 1u < klen; k++) {
+            precise float prod = conv_w[kw_base + k] * state[k * embd + i];
+            sum = sum + prod;
+        }
+        precise float last_prod = conv_w[kw_base + klen - 1u] * bx;
+        sum = sum + last_prod;
+
+        for (uint k = 0u; k + 2u < klen; k++) {
+            state[k * embd + i] = state[(k + 1u) * embd + i];
+        }
+        if (klen > 1u) {
+            state[(klen - 2u) * embd + i] = bx;
+        }
+
+        precise float out_val = c * sum;
+        out_buf[t * embd + i] = out_val;
+    }
+}

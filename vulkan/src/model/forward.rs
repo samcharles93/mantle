@@ -1,7 +1,7 @@
 //! Single-submit decode and chunked batched prefill forward pass for `VulkanModel`.
 
 use super::resident::DeviceWeight;
-use super::{DECODE_MAX_SPLITS, FfnAct, MAX_VERIFY_BLOCK, PREFILL_CHUNK, VulkanModel};
+use super::{DECODE_MAX_SPLITS, FfnAct, LayerMixer, MAX_VERIFY_BLOCK, PREFILL_CHUNK, VulkanModel};
 use crate::as_bytes;
 use crate::as_bytes_mut;
 use crate::error::VulkanError;
@@ -13,6 +13,7 @@ use crate::ops::elementwise::{
 };
 use crate::ops::matmul::{dispatch_gemm, dispatch_gemv, quantize_act_q8};
 use crate::ops::norm_rope::{embed_gather, residual_add_rmsnorm, rmsnorm, rope};
+use crate::ops::recurrent::{deltanet_conv, deltanet_norm, deltanet_step, shortconv};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LogitsMode {
@@ -26,17 +27,33 @@ impl VulkanModel {
     pub fn reset(&mut self) {
         self.pos = 0;
         self.block_start = None;
+        if self.has_recurrent && self.cmd.begin(&self.dev).is_ok() {
+            for l in &self.layers {
+                match &l.mixer {
+                    LayerMixer::Attention(_) => {}
+                    LayerMixer::ShortConv(sc) => {
+                        self.cmd.fill_buffer(&self.dev, sc.state.as_slice(), 0);
+                    }
+                    LayerMixer::DeltaNet(dn) => {
+                        self.cmd.fill_buffer(&self.dev, dn.conv_state.as_slice(), 0);
+                        self.cmd.fill_buffer(&self.dev, dn.rec_state.as_slice(), 0);
+                    }
+                }
+            }
+            let _ = self.cmd.submit_and_wait(&self.dev);
+        }
     }
 
     pub fn rewind(&mut self, pos: usize) -> bool {
-        if pos > self.pos {
+        if self.has_recurrent || pos > self.pos {
             return false;
         }
         for l in &self.layers {
-            if l.shared_kv_source.is_none()
-                && l.attn_window > 0
-                && self.pos > l.attn_window
-                && pos < self.pos - l.attn_window
+            if let LayerMixer::Attention(ref a) = l.mixer
+                && a.shared_kv_source.is_none()
+                && a.attn_window > 0
+                && self.pos > a.attn_window
+                && pos < self.pos - a.attn_window
             {
                 return false;
             }
@@ -191,8 +208,6 @@ impl VulkanModel {
 
         for idx in 0..self.layers.len() {
             let l = &self.layers[idx];
-            let q_dim = l.head_count * l.head_dim;
-            let kv_dim = l.head_kv * l.head_dim;
             let ffn_dim = l.ffn_up.meta.rows as usize;
 
             rmsnorm(
@@ -209,367 +224,605 @@ impl VulkanModel {
             )?;
             self.cmd.barrier(&self.dev);
 
-            // Quantize norm_buf once per layer if any Q/K/V/attn_gate weight is quantized in M=1.
-            let any_qkv_quant = batch == 1
-                && (l.wq.meta.is_quant()
-                    || l.wk.meta.is_quant()
-                    || l.wv.as_ref().is_some_and(|w| w.meta.is_quant())
-                    || l.attn_gate.as_ref().is_some_and(|w| w.meta.is_quant()));
-            if any_qkv_quant {
-                quantize_act_q8(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    self.scratch.norm_buf.as_slice(),
-                    self.scratch.act_q.as_slice(),
-                    self.scratch.act_s.as_slice(),
-                    1,
-                    hidden_u32,
-                    0,
-                    Some("quantize_act"),
-                )?;
-                self.cmd.barrier(&self.dev);
-            }
-
-            // Q projection (or fused Q+gate)
-            if l.fused_q_gate {
-                project_linear(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    &l.wq,
-                    self.scratch.norm_buf.as_slice(),
-                    self.scratch.act_q.as_slice(),
-                    self.scratch.act_s.as_slice(),
-                    self.scratch.q_gate_tmp.as_slice(),
-                    batch_u32,
-                    Some("q_gate_proj"),
-                )?;
-                self.cmd.barrier(&self.dev);
-                split_q_gate(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    self.scratch.q_gate_tmp.as_slice(),
-                    self.scratch.q_buf.as_slice(),
-                    self.scratch.attn_gate.as_slice(),
-                    (batch * q_dim) as u32,
-                    l.head_dim as u32,
-                    Some("split_q_gate"),
-                )?;
-            } else {
-                project_linear(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    &l.wq,
-                    self.scratch.norm_buf.as_slice(),
-                    self.scratch.act_q.as_slice(),
-                    self.scratch.act_s.as_slice(),
-                    self.scratch.q_buf.as_slice(),
-                    batch_u32,
-                    Some("q_proj"),
-                )?;
-                if let Some(ref gate_w) = l.attn_gate {
+            match &l.mixer {
+                LayerMixer::ShortConv(sc) => {
+                    if batch == 1 && sc.in_proj.meta.is_quant() {
+                        quantize_act_q8(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.norm_buf.as_slice(),
+                            self.scratch.act_q.as_slice(),
+                            self.scratch.act_s.as_slice(),
+                            1,
+                            hidden_u32,
+                            0,
+                            Some("quantize_act"),
+                        )?;
+                        self.cmd.barrier(&self.dev);
+                    }
                     project_linear(
                         &self.dev,
                         &self.reg,
                         &mut self.cmd,
-                        gate_w,
+                        &sc.in_proj,
                         self.scratch.norm_buf.as_slice(),
                         self.scratch.act_q.as_slice(),
                         self.scratch.act_s.as_slice(),
-                        self.scratch.attn_gate.as_slice(),
+                        self.scratch.rec_proj.as_slice(),
                         batch_u32,
-                        Some("attn_gate_proj"),
+                        Some("sc_in_proj"),
+                    )?;
+                    self.cmd.barrier(&self.dev);
+                    shortconv(
+                        &self.dev,
+                        &self.reg,
+                        &mut self.cmd,
+                        self.scratch.rec_proj.as_slice(),
+                        sc.conv_w,
+                        sc.state.as_slice(),
+                        self.scratch.rec_out.as_slice(),
+                        batch_u32,
+                        sc.embd as u32,
+                        sc.klen as u32,
+                        Some("shortconv"),
+                    )?;
+                    self.cmd.barrier(&self.dev);
+                    if batch == 1 && sc.out_proj.meta.is_quant() {
+                        quantize_act_q8(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.rec_out.as_slice(),
+                            self.scratch.act_q.as_slice(),
+                            self.scratch.act_s.as_slice(),
+                            1,
+                            sc.embd as u32,
+                            0,
+                            Some("quantize_act"),
+                        )?;
+                        self.cmd.barrier(&self.dev);
+                    }
+                    project_linear(
+                        &self.dev,
+                        &self.reg,
+                        &mut self.cmd,
+                        &sc.out_proj,
+                        self.scratch.rec_out.as_slice(),
+                        self.scratch.act_q.as_slice(),
+                        self.scratch.act_s.as_slice(),
+                        self.scratch.ffn_down.as_slice(),
+                        batch_u32,
+                        Some("sc_out_proj"),
+                    )?;
+                }
+                LayerMixer::DeltaNet(dn) => {
+                    let any_q = batch == 1
+                        && (dn.qkv_proj.meta.is_quant()
+                            || dn.a_proj.meta.is_quant()
+                            || dn.b_proj.meta.is_quant()
+                            || dn.z_proj.meta.is_quant());
+                    if any_q {
+                        quantize_act_q8(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.norm_buf.as_slice(),
+                            self.scratch.act_q.as_slice(),
+                            self.scratch.act_s.as_slice(),
+                            1,
+                            hidden_u32,
+                            0,
+                            Some("quantize_act"),
+                        )?;
+                        self.cmd.barrier(&self.dev);
+                    }
+                    project_linear(
+                        &self.dev,
+                        &self.reg,
+                        &mut self.cmd,
+                        &dn.qkv_proj,
+                        self.scratch.norm_buf.as_slice(),
+                        self.scratch.act_q.as_slice(),
+                        self.scratch.act_s.as_slice(),
+                        self.scratch.rec_proj.as_slice(),
+                        batch_u32,
+                        Some("dn_qkv"),
+                    )?;
+                    project_linear(
+                        &self.dev,
+                        &self.reg,
+                        &mut self.cmd,
+                        &dn.a_proj,
+                        self.scratch.norm_buf.as_slice(),
+                        self.scratch.act_q.as_slice(),
+                        self.scratch.act_s.as_slice(),
+                        self.scratch.rec_a.as_slice(),
+                        batch_u32,
+                        Some("dn_a"),
+                    )?;
+                    project_linear(
+                        &self.dev,
+                        &self.reg,
+                        &mut self.cmd,
+                        &dn.b_proj,
+                        self.scratch.norm_buf.as_slice(),
+                        self.scratch.act_q.as_slice(),
+                        self.scratch.act_s.as_slice(),
+                        self.scratch.rec_b.as_slice(),
+                        batch_u32,
+                        Some("dn_b"),
+                    )?;
+                    project_linear(
+                        &self.dev,
+                        &self.reg,
+                        &mut self.cmd,
+                        &dn.z_proj,
+                        self.scratch.norm_buf.as_slice(),
+                        self.scratch.act_q.as_slice(),
+                        self.scratch.act_s.as_slice(),
+                        self.scratch.rec_z.as_slice(),
+                        batch_u32,
+                        Some("dn_z"),
+                    )?;
+                    self.cmd.barrier(&self.dev);
+                    deltanet_conv(
+                        &self.dev,
+                        &self.reg,
+                        &mut self.cmd,
+                        self.scratch.rec_proj.as_slice(),
+                        dn.conv_w,
+                        dn.conv_state.as_slice(),
+                        self.scratch.rec_out.as_slice(),
+                        batch_u32,
+                        dn.conv_dim as u32,
+                        dn.conv_klen as u32,
+                        Some("dn_conv"),
+                    )?;
+                    self.cmd.barrier(&self.dev);
+                    let group_size =
+                        if dn.num_key_heads > 0 && dn.num_value_heads > dn.num_key_heads {
+                            dn.num_value_heads / dn.num_key_heads
+                        } else {
+                            1
+                        };
+                    let dn_scale = 1.0 / (dn.head_key_dim as f32).sqrt();
+                    deltanet_step(
+                        &self.dev,
+                        &self.reg,
+                        &mut self.cmd,
+                        self.scratch.rec_out.as_slice(),
+                        dn.a_log,
+                        self.scratch.rec_a.as_slice(),
+                        self.scratch.rec_b.as_slice(),
+                        dn.dt_bias,
+                        dn.rec_state.as_slice(),
+                        self.scratch.rec_y.as_slice(),
+                        batch_u32,
+                        dn.head_key_dim as u32,
+                        dn.head_value_dim as u32,
+                        dn.num_value_heads as u32,
+                        dn.num_key_heads as u32,
+                        group_size as u32,
+                        dn_scale,
+                        Some("dn_step"),
+                    )?;
+                    self.cmd.barrier(&self.dev);
+                    deltanet_norm(
+                        &self.dev,
+                        &self.reg,
+                        &mut self.cmd,
+                        self.scratch.rec_y.as_slice(),
+                        self.scratch.rec_z.as_slice(),
+                        dn.norm,
+                        self.scratch.rec_out.as_slice(),
+                        batch_u32 * dn.num_value_heads as u32,
+                        dn.head_value_dim as u32,
+                        self.rms_epsilon,
+                        dn.is_sigmoid,
+                        Some("dn_norm"),
+                    )?;
+                    self.cmd.barrier(&self.dev);
+                    if batch == 1 && dn.out_proj.meta.is_quant() {
+                        quantize_act_q8(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.rec_out.as_slice(),
+                            self.scratch.act_q.as_slice(),
+                            self.scratch.act_s.as_slice(),
+                            1,
+                            dn.value_dim as u32,
+                            0,
+                            Some("quantize_act"),
+                        )?;
+                        self.cmd.barrier(&self.dev);
+                    }
+                    project_linear(
+                        &self.dev,
+                        &self.reg,
+                        &mut self.cmd,
+                        &dn.out_proj,
+                        self.scratch.rec_out.as_slice(),
+                        self.scratch.act_q.as_slice(),
+                        self.scratch.act_s.as_slice(),
+                        self.scratch.ffn_down.as_slice(),
+                        batch_u32,
+                        Some("dn_out_proj"),
+                    )?;
+                }
+                LayerMixer::Attention(attn) => {
+                    let q_dim = attn.head_count * attn.head_dim;
+                    let kv_dim = attn.head_kv * attn.head_dim;
+
+                    let any_qkv_quant = batch == 1
+                        && (attn.wq.meta.is_quant()
+                            || attn.wk.meta.is_quant()
+                            || attn.wv.as_ref().is_some_and(|w| w.meta.is_quant())
+                            || attn.attn_gate.as_ref().is_some_and(|w| w.meta.is_quant()));
+                    if any_qkv_quant {
+                        quantize_act_q8(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.norm_buf.as_slice(),
+                            self.scratch.act_q.as_slice(),
+                            self.scratch.act_s.as_slice(),
+                            1,
+                            hidden_u32,
+                            0,
+                            Some("quantize_act"),
+                        )?;
+                        self.cmd.barrier(&self.dev);
+                    }
+
+                    if attn.fused_q_gate {
+                        project_linear(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            &attn.wq,
+                            self.scratch.norm_buf.as_slice(),
+                            self.scratch.act_q.as_slice(),
+                            self.scratch.act_s.as_slice(),
+                            self.scratch.q_gate_tmp.as_slice(),
+                            batch_u32,
+                            Some("q_gate_proj"),
+                        )?;
+                        self.cmd.barrier(&self.dev);
+                        split_q_gate(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.q_gate_tmp.as_slice(),
+                            self.scratch.q_buf.as_slice(),
+                            self.scratch.attn_gate.as_slice(),
+                            (batch * q_dim) as u32,
+                            attn.head_dim as u32,
+                            Some("split_q_gate"),
+                        )?;
+                    } else {
+                        project_linear(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            &attn.wq,
+                            self.scratch.norm_buf.as_slice(),
+                            self.scratch.act_q.as_slice(),
+                            self.scratch.act_s.as_slice(),
+                            self.scratch.q_buf.as_slice(),
+                            batch_u32,
+                            Some("q_proj"),
+                        )?;
+                        if let Some(ref gate_w) = attn.attn_gate {
+                            project_linear(
+                                &self.dev,
+                                &self.reg,
+                                &mut self.cmd,
+                                gate_w,
+                                self.scratch.norm_buf.as_slice(),
+                                self.scratch.act_q.as_slice(),
+                                self.scratch.act_s.as_slice(),
+                                self.scratch.attn_gate.as_slice(),
+                                batch_u32,
+                                Some("attn_gate_proj"),
+                            )?;
+                        }
+                    }
+
+                    project_linear(
+                        &self.dev,
+                        &self.reg,
+                        &mut self.cmd,
+                        &attn.wk,
+                        self.scratch.norm_buf.as_slice(),
+                        self.scratch.act_q.as_slice(),
+                        self.scratch.act_s.as_slice(),
+                        self.scratch.k_buf.as_slice(),
+                        batch_u32,
+                        Some("k_proj"),
+                    )?;
+
+                    if !attn.value_from_key {
+                        let wv = attn.wv.as_ref().expect("validated wv");
+                        project_linear(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            wv,
+                            self.scratch.norm_buf.as_slice(),
+                            self.scratch.act_q.as_slice(),
+                            self.scratch.act_s.as_slice(),
+                            self.scratch.v_buf.as_slice(),
+                            batch_u32,
+                            Some("v_proj"),
+                        )?;
+                    }
+                    self.cmd.barrier(&self.dev);
+
+                    if let Some(bias) = attn.wq_bias {
+                        add_bias(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.q_buf.as_slice(),
+                            bias,
+                            (batch * q_dim) as u32,
+                            q_dim as u32,
+                            Some("bias"),
+                        )?;
+                    }
+                    if let Some(bias) = attn.wk_bias {
+                        add_bias(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.k_buf.as_slice(),
+                            bias,
+                            (batch * kv_dim) as u32,
+                            kv_dim as u32,
+                            Some("bias"),
+                        )?;
+                    }
+                    if let Some(bias) = attn.wv_bias {
+                        add_bias(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.v_buf.as_slice(),
+                            bias,
+                            (batch * kv_dim) as u32,
+                            kv_dim as u32,
+                            Some("bias"),
+                        )?;
+                    }
+                    if attn.wq_bias.is_some() || attn.wk_bias.is_some() || attn.wv_bias.is_some() {
+                        self.cmd.barrier(&self.dev);
+                    }
+
+                    if let Some(q_norm) = attn.attn_q_norm {
+                        rmsnorm(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.q_buf.as_slice(),
+                            Some(q_norm),
+                            self.scratch.q_buf.as_slice(),
+                            (batch * attn.head_count) as u32,
+                            attn.head_dim as u32,
+                            self.rms_epsilon,
+                            Some("qk_norm"),
+                        )?;
+                    }
+                    if let Some(k_norm) = attn.attn_k_norm {
+                        rmsnorm(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.k_buf.as_slice(),
+                            Some(k_norm),
+                            self.scratch.k_buf.as_slice(),
+                            (batch * attn.head_kv) as u32,
+                            attn.head_dim as u32,
+                            self.rms_epsilon,
+                            Some("qk_norm"),
+                        )?;
+                    }
+                    if attn.attn_q_norm.is_some() || attn.attn_k_norm.is_some() {
+                        self.cmd.barrier(&self.dev);
+                    }
+
+                    if !attn.no_rope && attn.rope_half > 0 {
+                        rope(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.q_buf.as_slice(),
+                            attn.rope_inv_freq,
+                            batch_u32,
+                            attn.head_count as u32,
+                            attn.head_dim as u32,
+                            attn.rope_half as u32,
+                            pos_start,
+                            attn.rope_attn_scale,
+                            Some("rope"),
+                        )?;
+                        rope(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.k_buf.as_slice(),
+                            attn.rope_inv_freq,
+                            batch_u32,
+                            attn.head_kv as u32,
+                            attn.head_dim as u32,
+                            attn.rope_half as u32,
+                            pos_start,
+                            attn.rope_attn_scale,
+                            Some("rope"),
+                        )?;
+                        self.cmd.barrier(&self.dev);
+                    }
+
+                    let v_src = if attn.value_from_key {
+                        self.scratch.k_buf.as_slice()
+                    } else {
+                        self.scratch.v_buf.as_slice()
+                    };
+
+                    let kv_owner = attn.shared_kv_source.unwrap_or(idx);
+                    let kv = self.kv_caches[kv_owner]
+                        .as_ref()
+                        .expect("kv owner has cache");
+                    if attn.shared_kv_source.is_none() {
+                        kv_store(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.k_buf.as_slice(),
+                            kv.k_data.as_slice(),
+                            kv.k_scales.as_ref().map(|b| b.as_slice()),
+                            batch_u32,
+                            kv.kv_stride as u32,
+                            pos_start,
+                            kv.ring_len as u32,
+                            kv.is_q8,
+                            Some("kv_store"),
+                        )?;
+                        kv_store(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            v_src,
+                            kv.v_data.as_slice(),
+                            kv.v_scales.as_ref().map(|b| b.as_slice()),
+                            batch_u32,
+                            kv.kv_stride as u32,
+                            pos_start,
+                            kv.ring_len as u32,
+                            kv.is_q8,
+                            Some("kv_store"),
+                        )?;
+                        self.cmd.barrier(&self.dev);
+                    }
+
+                    if batch == 1 {
+                        let seq_len = self.pos + 1;
+                        let start_pos = if attn.attn_window > 0 && seq_len > attn.attn_window {
+                            seq_len - attn.attn_window
+                        } else {
+                            0
+                        };
+                        let span = seq_len - start_pos;
+                        let num_splits = if span >= 256 {
+                            8
+                        } else if span >= 64 {
+                            4
+                        } else {
+                            1
+                        }
+                        .min(DECODE_MAX_SPLITS);
+                        attn_decode(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.q_buf.as_slice(),
+                            kv.k_data.as_slice(),
+                            kv.k_scales.as_ref().map(|b| b.as_slice()),
+                            kv.v_data.as_slice(),
+                            kv.v_scales.as_ref().map(|b| b.as_slice()),
+                            self.scratch.attn_out.as_slice(),
+                            self.scratch.attn_partial_ml.as_slice(),
+                            self.scratch.attn_partial_acc.as_slice(),
+                            attn.head_count as u32,
+                            attn.head_kv as u32,
+                            attn.head_dim as u32,
+                            seq_len as u32,
+                            start_pos as u32,
+                            kv.ring_len as u32,
+                            num_splits as u32,
+                            kv.is_q8,
+                            attn.attn_scale,
+                            self.attn_logit_softcap,
+                            Some("attn_decode"),
+                        )?;
+                    } else {
+                        attn_prefill(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.q_buf.as_slice(),
+                            kv.k_data.as_slice(),
+                            kv.k_scales.as_ref().map(|b| b.as_slice()),
+                            kv.v_data.as_slice(),
+                            kv.v_scales.as_ref().map(|b| b.as_slice()),
+                            self.scratch.attn_out.as_slice(),
+                            batch_u32,
+                            attn.head_count as u32,
+                            attn.head_kv as u32,
+                            attn.head_dim as u32,
+                            pos_start,
+                            attn.attn_window as u32,
+                            kv.ring_len as u32,
+                            kv.is_q8,
+                            attn.attn_scale,
+                            self.attn_logit_softcap,
+                            Some("attn_prefill"),
+                        )?;
+                    }
+                    self.cmd.barrier(&self.dev);
+
+                    if attn.fused_q_gate || attn.attn_gate.is_some() {
+                        let gate_broadcast = if !attn.fused_q_gate
+                            && attn.attn_gate.as_ref().is_some_and(|w| {
+                                w.meta.rows as usize == attn.head_count && attn.head_count != q_dim
+                            }) {
+                            attn.head_dim as u32
+                        } else {
+                            1
+                        };
+                        attn_gate_mul(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.attn_gate.as_slice(),
+                            self.scratch.attn_out.as_slice(),
+                            (batch * q_dim) as u32,
+                            gate_broadcast,
+                            Some("attn_gate_mul"),
+                        )?;
+                        self.cmd.barrier(&self.dev);
+                    }
+
+                    if batch == 1 && attn.wo.meta.is_quant() {
+                        quantize_act_q8(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.attn_out.as_slice(),
+                            self.scratch.act_q.as_slice(),
+                            self.scratch.act_s.as_slice(),
+                            1,
+                            q_dim as u32,
+                            0,
+                            Some("quantize_act"),
+                        )?;
+                        self.cmd.barrier(&self.dev);
+                    }
+                    project_linear(
+                        &self.dev,
+                        &self.reg,
+                        &mut self.cmd,
+                        &attn.wo,
+                        self.scratch.attn_out.as_slice(),
+                        self.scratch.act_q.as_slice(),
+                        self.scratch.act_s.as_slice(),
+                        self.scratch.ffn_down.as_slice(),
+                        batch_u32,
+                        Some("o_proj"),
                     )?;
                 }
             }
-
-            // K projection
-            project_linear(
-                &self.dev,
-                &self.reg,
-                &mut self.cmd,
-                &l.wk,
-                self.scratch.norm_buf.as_slice(),
-                self.scratch.act_q.as_slice(),
-                self.scratch.act_s.as_slice(),
-                self.scratch.k_buf.as_slice(),
-                batch_u32,
-                Some("k_proj"),
-            )?;
-
-            // V projection (or value_from_key)
-            if !l.value_from_key {
-                let wv = l.wv.as_ref().expect("validated wv");
-                project_linear(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    wv,
-                    self.scratch.norm_buf.as_slice(),
-                    self.scratch.act_q.as_slice(),
-                    self.scratch.act_s.as_slice(),
-                    self.scratch.v_buf.as_slice(),
-                    batch_u32,
-                    Some("v_proj"),
-                )?;
-            }
-            self.cmd.barrier(&self.dev);
-
-            if let Some(bias) = l.wq_bias {
-                add_bias(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    self.scratch.q_buf.as_slice(),
-                    bias,
-                    (batch * q_dim) as u32,
-                    q_dim as u32,
-                    Some("bias"),
-                )?;
-            }
-            if let Some(bias) = l.wk_bias {
-                add_bias(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    self.scratch.k_buf.as_slice(),
-                    bias,
-                    (batch * kv_dim) as u32,
-                    kv_dim as u32,
-                    Some("bias"),
-                )?;
-            }
-            if let Some(bias) = l.wv_bias {
-                add_bias(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    self.scratch.v_buf.as_slice(),
-                    bias,
-                    (batch * kv_dim) as u32,
-                    kv_dim as u32,
-                    Some("bias"),
-                )?;
-            }
-            if l.wq_bias.is_some() || l.wk_bias.is_some() || l.wv_bias.is_some() {
-                self.cmd.barrier(&self.dev);
-            }
-
-            if let Some(q_norm) = l.attn_q_norm {
-                rmsnorm(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    self.scratch.q_buf.as_slice(),
-                    Some(q_norm),
-                    self.scratch.q_buf.as_slice(),
-                    (batch * l.head_count) as u32,
-                    l.head_dim as u32,
-                    self.rms_epsilon,
-                    Some("qk_norm"),
-                )?;
-            }
-            if let Some(k_norm) = l.attn_k_norm {
-                rmsnorm(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    self.scratch.k_buf.as_slice(),
-                    Some(k_norm),
-                    self.scratch.k_buf.as_slice(),
-                    (batch * l.head_kv) as u32,
-                    l.head_dim as u32,
-                    self.rms_epsilon,
-                    Some("qk_norm"),
-                )?;
-            }
-            if l.attn_q_norm.is_some() || l.attn_k_norm.is_some() {
-                self.cmd.barrier(&self.dev);
-            }
-
-            if !l.no_rope && l.rope_half > 0 {
-                rope(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    self.scratch.q_buf.as_slice(),
-                    l.rope_inv_freq,
-                    batch_u32,
-                    l.head_count as u32,
-                    l.head_dim as u32,
-                    l.rope_half as u32,
-                    pos_start,
-                    l.rope_attn_scale,
-                    Some("rope"),
-                )?;
-                rope(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    self.scratch.k_buf.as_slice(),
-                    l.rope_inv_freq,
-                    batch_u32,
-                    l.head_kv as u32,
-                    l.head_dim as u32,
-                    l.rope_half as u32,
-                    pos_start,
-                    l.rope_attn_scale,
-                    Some("rope"),
-                )?;
-                self.cmd.barrier(&self.dev);
-            }
-
-            let v_src = if l.value_from_key {
-                self.scratch.k_buf.as_slice()
-            } else {
-                self.scratch.v_buf.as_slice()
-            };
-
-            let kv_owner = l.shared_kv_source.unwrap_or(idx);
-            let kv = self.kv_caches[kv_owner]
-                .as_ref()
-                .expect("kv owner has cache");
-            if l.shared_kv_source.is_none() {
-                kv_store(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    self.scratch.k_buf.as_slice(),
-                    kv.k_data.as_slice(),
-                    kv.k_scales.as_ref().map(|b| b.as_slice()),
-                    batch_u32,
-                    kv.kv_stride as u32,
-                    pos_start,
-                    kv.ring_len as u32,
-                    kv.is_q8,
-                    Some("kv_store"),
-                )?;
-                kv_store(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    v_src,
-                    kv.v_data.as_slice(),
-                    kv.v_scales.as_ref().map(|b| b.as_slice()),
-                    batch_u32,
-                    kv.kv_stride as u32,
-                    pos_start,
-                    kv.ring_len as u32,
-                    kv.is_q8,
-                    Some("kv_store"),
-                )?;
-                self.cmd.barrier(&self.dev);
-            }
-
-            if batch == 1 {
-                let seq_len = self.pos + 1;
-                let start_pos = if l.attn_window > 0 && seq_len > l.attn_window {
-                    seq_len - l.attn_window
-                } else {
-                    0
-                };
-                let span = seq_len - start_pos;
-                let num_splits = if span >= 256 {
-                    8
-                } else if span >= 64 {
-                    4
-                } else {
-                    1
-                }
-                .min(DECODE_MAX_SPLITS);
-                attn_decode(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    self.scratch.q_buf.as_slice(),
-                    kv.k_data.as_slice(),
-                    kv.k_scales.as_ref().map(|b| b.as_slice()),
-                    kv.v_data.as_slice(),
-                    kv.v_scales.as_ref().map(|b| b.as_slice()),
-                    self.scratch.attn_out.as_slice(),
-                    self.scratch.attn_partial_ml.as_slice(),
-                    self.scratch.attn_partial_acc.as_slice(),
-                    l.head_count as u32,
-                    l.head_kv as u32,
-                    l.head_dim as u32,
-                    seq_len as u32,
-                    start_pos as u32,
-                    kv.ring_len as u32,
-                    num_splits as u32,
-                    kv.is_q8,
-                    l.attn_scale,
-                    self.attn_logit_softcap,
-                    Some("attn_decode"),
-                )?;
-            } else {
-                attn_prefill(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    self.scratch.q_buf.as_slice(),
-                    kv.k_data.as_slice(),
-                    kv.k_scales.as_ref().map(|b| b.as_slice()),
-                    kv.v_data.as_slice(),
-                    kv.v_scales.as_ref().map(|b| b.as_slice()),
-                    self.scratch.attn_out.as_slice(),
-                    batch_u32,
-                    l.head_count as u32,
-                    l.head_kv as u32,
-                    l.head_dim as u32,
-                    pos_start,
-                    l.attn_window as u32,
-                    kv.ring_len as u32,
-                    kv.is_q8,
-                    l.attn_scale,
-                    self.attn_logit_softcap,
-                    Some("attn_prefill"),
-                )?;
-            }
-            self.cmd.barrier(&self.dev);
-
-            if l.fused_q_gate || l.attn_gate.is_some() {
-                attn_gate_mul(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    self.scratch.attn_gate.as_slice(),
-                    self.scratch.attn_out.as_slice(),
-                    (batch * q_dim) as u32,
-                    Some("attn_gate_mul"),
-                )?;
-                self.cmd.barrier(&self.dev);
-            }
-
-            if batch == 1 && l.wo.meta.is_quant() {
-                quantize_act_q8(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    self.scratch.attn_out.as_slice(),
-                    self.scratch.act_q.as_slice(),
-                    self.scratch.act_s.as_slice(),
-                    1,
-                    q_dim as u32,
-                    0,
-                    Some("quantize_act"),
-                )?;
-                self.cmd.barrier(&self.dev);
-            }
-            project_linear(
-                &self.dev,
-                &self.reg,
-                &mut self.cmd,
-                &l.wo,
-                self.scratch.attn_out.as_slice(),
-                self.scratch.act_q.as_slice(),
-                self.scratch.act_s.as_slice(),
-                self.scratch.ffn_down.as_slice(),
-                batch_u32,
-                Some("o_proj"),
-            )?;
             self.cmd.barrier(&self.dev);
 
             if let Some(post_attn) = l.post_attn_norm {

@@ -5,15 +5,17 @@ use std::sync::{Arc, Mutex};
 
 use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::{self, LoadOptions};
-use mantle_engine::runtime::{HeadInput, Instance, Residual, largest_context_within};
+use mantle_engine::runtime::{
+    GateActivation, HeadInput, Instance, Residual, largest_context_within,
+};
 
 use super::kv_cache::{KvCacheLayer, layer_ring_len, planned_kv_bytes};
 use super::options::{VulkanDeviceOptions, VulkanKvType, VulkanResidencyReport};
 use super::resident::{planned_weight_bytes, upload_f32_slice, upload_weight};
 use super::validate::validate_supported;
 use super::{
-    DECODE_MAX_SPLITS, DeviceLayer, FfnAct, MAX_VERIFY_BLOCK, PREFILL_CHUNK, ScratchBuffers,
-    VulkanModel,
+    DECODE_MAX_SPLITS, DeviceAttention, DeviceDeltaNet, DeviceLayer, DeviceShortConv, FfnAct,
+    LayerMixer, MAX_VERIFY_BLOCK, PREFILL_CHUNK, ScratchBuffers, VulkanModel,
 };
 use crate::cmd::CommandRecorder;
 use crate::context::VulkanDevice;
@@ -185,6 +187,17 @@ impl VulkanModel {
             {
                 weights_bytes += planned_weight_bytes(w);
             }
+            if let Some(ref sc) = l.short_conv {
+                weights_bytes += planned_weight_bytes(&sc.in_proj);
+                weights_bytes += planned_weight_bytes(&sc.out_proj);
+            }
+            if let Some(ref dn) = l.delta_net {
+                weights_bytes += planned_weight_bytes(&dn.qkv_proj);
+                weights_bytes += planned_weight_bytes(&dn.a_proj);
+                weights_bytes += planned_weight_bytes(&dn.b_proj);
+                weights_bytes += planned_weight_bytes(&dn.z_proj);
+                weights_bytes += planned_weight_bytes(&dn.out_proj);
+            }
         }
         let scratch_bytes = planned_scratch_bytes(instance);
         let requested = instance.max_context;
@@ -235,6 +248,12 @@ impl VulkanModel {
         // Upload layers
         let mut layers = Vec::with_capacity(instance.layers.len());
         let mut kv_caches = Vec::with_capacity(instance.layers.len());
+        let mut has_recurrent = false;
+        let mut max_rec_proj = 1usize;
+        let mut max_rec_out = 1usize;
+        let mut max_dn_heads = 1usize;
+        let mut max_dn_val = 1usize;
+
         for (i, l) in instance.layers.iter().enumerate() {
             let Residual::Single {
                 ref attn_norm,
@@ -257,44 +276,189 @@ impl VulkanModel {
                 .as_ref()
                 .map(|v| upload_f32_slice(&dev, &mut arena, &staging, &mut cmd, &v.values))
                 .transpose()?;
-            let attn_q_norm = l
-                .attn_q_norm
-                .as_ref()
-                .map(|v| upload_f32_slice(&dev, &mut arena, &staging, &mut cmd, &v.values))
-                .transpose()?;
-            let attn_k_norm = l
-                .attn_k_norm
-                .as_ref()
-                .map(|v| upload_f32_slice(&dev, &mut arena, &staging, &mut cmd, &v.values))
-                .transpose()?;
 
-            let wq = upload_weight(&dev, &mut arena, &staging, &mut cmd, l.wq.as_ref().unwrap())?;
-            let wk = upload_weight(&dev, &mut arena, &staging, &mut cmd, l.wk.as_ref().unwrap())?;
-            let wv =
-                l.wv.as_ref()
+            let mixer = if let Some(ref sc) = l.short_conv {
+                has_recurrent = true;
+                let embd = sc.kernel.rows;
+                let klen = sc.kernel.cols;
+                max_rec_proj = max_rec_proj.max(3 * embd);
+                max_rec_out = max_rec_out.max(embd);
+                let in_proj = upload_weight(&dev, &mut arena, &staging, &mut cmd, &sc.in_proj)?;
+                let out_proj = upload_weight(&dev, &mut arena, &staging, &mut cmd, &sc.out_proj)?;
+                let conv_w =
+                    upload_f32_slice(&dev, &mut arena, &staging, &mut cmd, &sc.kernel.data)?;
+                let state =
+                    DeviceBuffer::new_device_local(&dev, (sc.state.len().max(1) * 4) as u64)?;
+                cmd.begin(&dev)?;
+                cmd.fill_buffer(&dev, state.as_slice(), 0);
+                cmd.submit_and_wait(&dev)?;
+                kv_caches.push(None);
+                LayerMixer::ShortConv(DeviceShortConv {
+                    in_proj,
+                    out_proj,
+                    conv_w,
+                    state,
+                    embd,
+                    klen,
+                })
+            } else if let Some(ref dn) = l.delta_net {
+                has_recurrent = true;
+                let conv_dim = dn.conv.rows;
+                let conv_klen = dn.conv.cols;
+                max_rec_proj = max_rec_proj.max(conv_dim);
+                max_rec_out = max_rec_out.max(conv_dim);
+                max_dn_heads = max_dn_heads.max(dn.num_value_heads);
+                max_dn_val = max_dn_val.max(dn.value_dim);
+
+                let qkv_proj = upload_weight(&dev, &mut arena, &staging, &mut cmd, &dn.qkv_proj)?;
+                let a_proj = upload_weight(&dev, &mut arena, &staging, &mut cmd, &dn.a_proj)?;
+                let b_proj = upload_weight(&dev, &mut arena, &staging, &mut cmd, &dn.b_proj)?;
+                let z_proj = upload_weight(&dev, &mut arena, &staging, &mut cmd, &dn.z_proj)?;
+                let out_proj = upload_weight(&dev, &mut arena, &staging, &mut cmd, &dn.out_proj)?;
+                let conv_w = upload_f32_slice(&dev, &mut arena, &staging, &mut cmd, &dn.conv.data)?;
+                let norm = upload_f32_slice(&dev, &mut arena, &staging, &mut cmd, &dn.norm.values)?;
+                let a_log =
+                    upload_f32_slice(&dev, &mut arena, &staging, &mut cmd, &dn.a_log.values)?;
+                let dt_bias =
+                    upload_f32_slice(&dev, &mut arena, &staging, &mut cmd, &dn.dt_bias.values)?;
+                let conv_state =
+                    DeviceBuffer::new_device_local(&dev, (dn.conv_state.len().max(1) * 4) as u64)?;
+                let rec_state = DeviceBuffer::new_device_local(
+                    &dev,
+                    (dn.recurrent_state.len().max(1) * 4) as u64,
+                )?;
+                cmd.begin(&dev)?;
+                cmd.fill_buffer(&dev, conv_state.as_slice(), 0);
+                cmd.fill_buffer(&dev, rec_state.as_slice(), 0);
+                cmd.submit_and_wait(&dev)?;
+                kv_caches.push(None);
+                LayerMixer::DeltaNet(DeviceDeltaNet {
+                    qkv_proj,
+                    a_proj,
+                    b_proj,
+                    z_proj,
+                    out_proj,
+                    conv_w,
+                    norm,
+                    a_log,
+                    dt_bias,
+                    conv_state,
+                    rec_state,
+                    conv_dim,
+                    conv_klen,
+                    num_key_heads: dn.num_key_heads,
+                    num_value_heads: dn.num_value_heads,
+                    head_key_dim: dn.head_key_dim,
+                    head_value_dim: dn.head_value_dim,
+                    value_dim: dn.value_dim,
+                    is_sigmoid: dn.output_gate == GateActivation::Sigmoid,
+                })
+            } else {
+                let attn_q_norm = l
+                    .attn_q_norm
+                    .as_ref()
+                    .map(|v| upload_f32_slice(&dev, &mut arena, &staging, &mut cmd, &v.values))
+                    .transpose()?;
+                let attn_k_norm = l
+                    .attn_k_norm
+                    .as_ref()
+                    .map(|v| upload_f32_slice(&dev, &mut arena, &staging, &mut cmd, &v.values))
+                    .transpose()?;
+
+                let wq =
+                    upload_weight(&dev, &mut arena, &staging, &mut cmd, l.wq.as_ref().unwrap())?;
+                let wk =
+                    upload_weight(&dev, &mut arena, &staging, &mut cmd, l.wk.as_ref().unwrap())?;
+                let wv =
+                    l.wv.as_ref()
+                        .map(|w| upload_weight(&dev, &mut arena, &staging, &mut cmd, w))
+                        .transpose()?;
+                let wo =
+                    upload_weight(&dev, &mut arena, &staging, &mut cmd, l.wo.as_ref().unwrap())?;
+                let wq_bias = l
+                    .wq_bias
+                    .as_ref()
+                    .map(|v| upload_f32_slice(&dev, &mut arena, &staging, &mut cmd, &v.values))
+                    .transpose()?;
+                let wk_bias = l
+                    .wk_bias
+                    .as_ref()
+                    .map(|v| upload_f32_slice(&dev, &mut arena, &staging, &mut cmd, &v.values))
+                    .transpose()?;
+                let wv_bias = l
+                    .wv_bias
+                    .as_ref()
+                    .map(|v| upload_f32_slice(&dev, &mut arena, &staging, &mut cmd, &v.values))
+                    .transpose()?;
+                let attn_gate = l
+                    .attn_gate
+                    .as_ref()
                     .map(|w| upload_weight(&dev, &mut arena, &staging, &mut cmd, w))
                     .transpose()?;
-            let wo = upload_weight(&dev, &mut arena, &staging, &mut cmd, l.wo.as_ref().unwrap())?;
-            let wq_bias = l
-                .wq_bias
-                .as_ref()
-                .map(|v| upload_f32_slice(&dev, &mut arena, &staging, &mut cmd, &v.values))
-                .transpose()?;
-            let wk_bias = l
-                .wk_bias
-                .as_ref()
-                .map(|v| upload_f32_slice(&dev, &mut arena, &staging, &mut cmd, &v.values))
-                .transpose()?;
-            let wv_bias = l
-                .wv_bias
-                .as_ref()
-                .map(|v| upload_f32_slice(&dev, &mut arena, &staging, &mut cmd, &v.values))
-                .transpose()?;
-            let attn_gate = l
-                .attn_gate
-                .as_ref()
-                .map(|w| upload_weight(&dev, &mut arena, &staging, &mut cmd, w))
-                .transpose()?;
+
+                let (inv_freq_f64, rope_attn_scale) = l.rope(instance);
+                let inv_freq_f32: Vec<f32> = inv_freq_f64.iter().map(|&v| v as f32).collect();
+                let rope_half = inv_freq_f32.len();
+                let rope_inv_freq =
+                    upload_f32_slice(&dev, &mut arena, &staging, &mut cmd, &inv_freq_f32)?;
+
+                let head_count = if l.head_count > 0 {
+                    l.head_count
+                } else {
+                    instance.head_count
+                };
+                let attn_scale = if l.attn_scale > 0.0 {
+                    l.attn_scale
+                } else {
+                    1.0 / (l.head_dim as f32).sqrt()
+                };
+                let head_kv = l
+                    .shared_kv_source
+                    .and_then(|src| instance.layers.get(src))
+                    .map_or(l.head_kv, |owner| owner.head_kv);
+
+                if l.shared_kv_source.is_some() {
+                    kv_caches.push(None);
+                } else {
+                    let ring = layer_ring_len(instance, i, context);
+                    let stride = l.head_kv * l.head_dim;
+                    kv_caches.push(Some(KvCacheLayer::new(
+                        &dev,
+                        ring,
+                        stride,
+                        options.kv_type,
+                    )?));
+                }
+
+                LayerMixer::Attention(DeviceAttention {
+                    attn_q_norm,
+                    attn_k_norm,
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    wq_bias,
+                    wk_bias,
+                    wv_bias,
+                    attn_gate,
+                    head_count,
+                    head_kv,
+                    head_dim: l.head_dim,
+                    attn_window: if l.store_full_kv { 0 } else { l.attn_window },
+                    attn_scale,
+                    no_rope: l.no_rope,
+                    fused_q_gate: l.fused_q_gate,
+                    value_from_key: l.value_from_key,
+                    shared_kv_source: l.shared_kv_source,
+                    rope_inv_freq,
+                    rope_half,
+                    rope_attn_scale: if rope_attn_scale == 0.0 {
+                        1.0
+                    } else {
+                        rope_attn_scale
+                    },
+                })
+            };
 
             let ffn_up = upload_weight(
                 &dev,
@@ -318,27 +482,6 @@ impl VulkanModel {
                 l.ffn_down.as_ref().unwrap(),
             )?;
 
-            let (inv_freq_f64, rope_attn_scale) = l.rope(instance);
-            let inv_freq_f32: Vec<f32> = inv_freq_f64.iter().map(|&v| v as f32).collect();
-            let rope_half = inv_freq_f32.len();
-            let rope_inv_freq =
-                upload_f32_slice(&dev, &mut arena, &staging, &mut cmd, &inv_freq_f32)?;
-
-            let head_count = if l.head_count > 0 {
-                l.head_count
-            } else {
-                instance.head_count
-            };
-            let attn_scale = if l.attn_scale > 0.0 {
-                l.attn_scale
-            } else {
-                1.0 / (l.head_dim as f32).sqrt()
-            };
-
-            let head_kv = l
-                .shared_kv_source
-                .and_then(|src| instance.layers.get(src))
-                .map_or(l.head_kv, |owner| owner.head_kv);
             let act_name = if l.ffn_activation.is_empty() {
                 instance.config.hidden_act.as_str()
             } else {
@@ -350,64 +493,32 @@ impl VulkanModel {
                 ffn_norm: ffn_norm_buf,
                 post_attn_norm,
                 post_ffn_norm,
-                attn_q_norm,
-                attn_k_norm,
-                wq,
-                wk,
-                wv,
-                wo,
-                wq_bias,
-                wk_bias,
-                wv_bias,
-                attn_gate,
+                mixer,
                 ffn_up,
                 ffn_gate,
                 ffn_down,
-                head_count,
-                head_kv,
-                head_dim: l.head_dim,
-                attn_window: if l.store_full_kv { 0 } else { l.attn_window },
-                attn_scale,
-                no_rope: l.no_rope,
-                fused_q_gate: l.fused_q_gate,
-                value_from_key: l.value_from_key,
-                shared_kv_source: l.shared_kv_source,
-                rope_inv_freq,
-                rope_half,
-                rope_attn_scale: if rope_attn_scale == 0.0 {
-                    1.0
-                } else {
-                    rope_attn_scale
-                },
                 layer_scale: l.layer_scale,
                 ffn_activation: ffn_activation(act_name),
                 round_activations_bf16: l.round_activations_bf16,
             });
-
-            if l.shared_kv_source.is_some() {
-                kv_caches.push(None);
-            } else {
-                let ring = layer_ring_len(instance, i, context);
-                let stride = l.head_kv * l.head_dim;
-                kv_caches.push(Some(KvCacheLayer::new(
-                    &dev,
-                    ring,
-                    stride,
-                    options.kv_type,
-                )?));
-            }
         }
 
         // Allocate scratch buffers
         let hidden = instance.config.embedding_length;
         let max_q = layers
             .iter()
-            .map(|l| l.head_count * l.head_dim)
+            .filter_map(|l| match &l.mixer {
+                LayerMixer::Attention(a) => Some(a.head_count * a.head_dim),
+                _ => None,
+            })
             .max()
             .unwrap_or(hidden);
         let max_kv = layers
             .iter()
-            .map(|l| l.head_kv * l.head_dim)
+            .filter_map(|l| match &l.mixer {
+                LayerMixer::Attention(a) => Some(a.head_kv * a.head_dim),
+                _ => None,
+            })
             .max()
             .unwrap_or(hidden);
         let max_ffn = layers
@@ -415,11 +526,26 @@ impl VulkanModel {
             .map(|l| l.ffn_up.meta.rows as usize)
             .max()
             .unwrap_or(hidden);
-        let max_heads = layers.iter().map(|l| l.head_count).max().unwrap_or(1);
-        let max_hd = layers.iter().map(|l| l.head_dim).max().unwrap_or(64);
-        let max_cols = hidden.max(max_q).max(max_ffn);
+        let max_heads = layers
+            .iter()
+            .filter_map(|l| match &l.mixer {
+                LayerMixer::Attention(a) => Some(a.head_count),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(1);
+        let max_hd = layers
+            .iter()
+            .filter_map(|l| match &l.mixer {
+                LayerMixer::Attention(a) => Some(a.head_dim),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(64);
+        let max_cols = hidden.max(max_q).max(max_ffn).max(max_dn_val);
         let vocab = instance.config.vocab_size;
 
+        let rec_chunk = if has_recurrent { PREFILL_CHUNK } else { 1 };
         let scratch = ScratchBuffers {
             tokens: DeviceBuffer::new_device_local(&dev, (PREFILL_CHUNK * 4) as u64)?,
             hidden: DeviceBuffer::new_device_local(&dev, (PREFILL_CHUNK * hidden * 4) as u64)?,
@@ -446,6 +572,12 @@ impl VulkanModel {
                 &dev,
                 (max_heads * DECODE_MAX_SPLITS * max_hd * 4) as u64,
             )?,
+            rec_proj: DeviceBuffer::new_device_local(&dev, (rec_chunk * max_rec_proj * 4) as u64)?,
+            rec_out: DeviceBuffer::new_device_local(&dev, (rec_chunk * max_rec_out * 4) as u64)?,
+            rec_a: DeviceBuffer::new_device_local(&dev, (rec_chunk * max_dn_heads * 4) as u64)?,
+            rec_b: DeviceBuffer::new_device_local(&dev, (rec_chunk * max_dn_heads * 4) as u64)?,
+            rec_z: DeviceBuffer::new_device_local(&dev, (rec_chunk * max_dn_val * 4) as u64)?,
+            rec_y: DeviceBuffer::new_device_local(&dev, (rec_chunk * max_dn_val * 4) as u64)?,
             logits: DeviceBuffer::new_device_local(&dev, (MAX_VERIFY_BLOCK * vocab * 4) as u64)?,
             argmax_vals: DeviceBuffer::new_device_local(&dev, (ARGMAX_STAGE1_GROUPS * 4) as u64)?,
             argmax_idx: DeviceBuffer::new_device_local(&dev, (ARGMAX_STAGE1_GROUPS * 4) as u64)?,
@@ -516,6 +648,7 @@ impl VulkanModel {
             layers,
             kv_caches,
             scratch,
+            has_recurrent,
             pos: 0,
             block_start: None,
             residency,

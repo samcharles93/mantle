@@ -1,0 +1,62 @@
+#version 450
+
+// Per-head gated RMSNorm: out[r, i] = rmsnorm(y[r], weight, eps)[i] * gate(z[r, i]).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint head_dim;
+    float eps;
+    uint is_sigmoid;
+} params;
+
+layout(std430, binding = 0) readonly buffer YIn {
+    float y[];
+};
+
+layout(std430, binding = 1) readonly buffer ZIn {
+    float z[];
+};
+
+layout(std430, binding = 2) readonly buffer Weight {
+    float w[];
+};
+
+layout(std430, binding = 3) writeonly buffer Out {
+    float dst[];
+};
+
+shared float s_sum[128];
+
+void main() {
+    uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (row >= params.rows) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * params.head_dim;
+
+    float sum_sq = 0.0;
+    for (uint i = tid; i < params.head_dim; i += 128u) {
+        float v = y[base + i];
+        sum_sq += v * v;
+    }
+    s_sum[tid] = sum_sq;
+    barrier();
+
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_sum[tid] += s_sum[tid + s];
+        }
+        barrier();
+    }
+
+    float scale = inversesqrt(s_sum[0] / float(params.head_dim) + params.eps);
+    for (uint i = tid; i < params.head_dim; i += 128u) {
+        float yn = y[base + i] * scale * w[i];
+        float zv = z[base + i];
+        float g = (params.is_sigmoid != 0u) ? (1.0 / (1.0 + exp(-zv))) : (zv / (1.0 + exp(-zv)));
+        dst[base + i] = yn * g;
+    }
+}

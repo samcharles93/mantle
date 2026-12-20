@@ -191,6 +191,7 @@ pub fn split_q_gate(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn attn_gate_mul(
     dev: &VulkanDevice,
     reg: &PipelineRegistry,
@@ -198,9 +199,22 @@ pub fn attn_gate_mul(
     gate: BufferSlice,
     out: BufferSlice,
     count: u32,
+    gate_broadcast: u32,
     label: Option<&'static str>,
 ) -> Result<(), VulkanError> {
-    dispatch_ew(dev, reg, cmd, gate, out, out, count, 9, 0, 0.0, label)
+    dispatch_ew(
+        dev,
+        reg,
+        cmd,
+        gate,
+        out,
+        out,
+        count,
+        9,
+        gate_broadcast,
+        0.0,
+        label,
+    )
 }
 
 /// Number of stage-1 groups used by [`argmax`].

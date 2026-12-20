@@ -1,0 +1,151 @@
+#version 450
+
+// Qwen3.5 Gated DeltaNet recurrent step (decode & batched prefill).
+// One workgroup of 128 threads per value head hv in 0..n_value_heads.
+// Supports head_key_dim <= 256 and head_value_dim <= 256.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint batch;
+    uint head_key_dim;
+    uint head_value_dim;
+    uint n_value_heads;
+    uint n_key_heads;
+    uint group_size;
+    float scale;
+} params;
+
+layout(std430, binding = 0) readonly buffer ConvOut {
+    float conv[];
+};
+
+layout(std430, binding = 1) readonly buffer ALog {
+    float a_log[];
+};
+
+layout(std430, binding = 2) readonly buffer DeltaA {
+    float delta_a[];
+};
+
+layout(std430, binding = 3) readonly buffer DeltaB {
+    float delta_b[];
+};
+
+layout(std430, binding = 4) readonly buffer DtBias {
+    float dt_bias[];
+};
+
+layout(std430, binding = 5) buffer RecState {
+    float state[];
+};
+
+layout(std430, binding = 6) writeonly buffer Out {
+    float out_buf[];
+};
+
+shared float s_q[256];
+shared float s_k[256];
+shared float s_delta[256];
+shared float s_red_q[128];
+shared float s_red_k[128];
+shared float s_dec;
+shared float s_bet;
+
+void main() {
+    uint hv = gl_WorkGroupID.x;
+    if (hv >= params.n_value_heads) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint hk = (params.group_size > 1u) ? (hv / params.group_size) : hv;
+    uint kd = params.head_key_dim;
+    uint vd = params.head_value_dim;
+    uint key_dim = params.n_key_heads * kd;
+    uint value_dim = params.n_value_heads * vd;
+    uint conv_dim = 2u * key_dim + value_dim;
+    uint kv_size = kd * vd;
+    uint state_base = hv * kv_size;
+    float a = a_log[hv];
+    float dt_b = dt_bias[hv];
+
+    for (uint t = 0u; t < params.batch; t++) {
+        uint cbase = t * conv_dim;
+        uint q_off = cbase + hk * kd;
+        uint k_off = cbase + key_dim + hk * kd;
+        uint v_off = cbase + 2u * key_dim + hv * vd;
+
+        // L2-normalize Q and K for this head
+        float qsq = 0.0;
+        float ksq = 0.0;
+        for (uint i = tid; i < kd; i += 128u) {
+            float qv = conv[q_off + i];
+            float kv = conv[k_off + i];
+            s_q[i] = qv;
+            s_k[i] = kv;
+            qsq += qv * qv;
+            ksq += kv * kv;
+        }
+        s_red_q[tid] = qsq;
+        s_red_k[tid] = ksq;
+        barrier();
+
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                s_red_q[tid] += s_red_q[tid + s];
+                s_red_k[tid] += s_red_k[tid + s];
+            }
+            barrier();
+        }
+
+        float qs = inversesqrt(s_red_q[0] + 1e-6);
+        float ks = inversesqrt(s_red_k[0] + 1e-6);
+        for (uint i = tid; i < kd; i += 128u) {
+            s_q[i] *= qs;
+            s_k[i] *= ks;
+        }
+
+        if (tid == 0u) {
+            uint tv = t * params.n_value_heads + hv;
+            float da = delta_a[tv] + dt_b;
+            float sp = (da > 20.0) ? da : ((da < -20.0) ? exp(da) : log(1.0 + exp(da)));
+            s_dec = exp(-exp(a) * sp);
+            s_bet = 1.0 / (1.0 + exp(-delta_b[tv]));
+        }
+        barrier();
+
+        float dec = s_dec;
+        float bet = s_bet;
+
+        for (uint idx = tid; idx < kv_size; idx += 128u) {
+            state[state_base + idx] *= dec;
+        }
+        barrier();
+
+        for (uint vi = tid; vi < vd; vi += 128u) {
+            float kv_mem = 0.0;
+            for (uint kk = 0u; kk < kd; kk++) {
+                kv_mem += state[state_base + kk * vd + vi] * s_k[kk];
+            }
+            s_delta[vi] = (conv[v_off + vi] - kv_mem) * bet;
+        }
+        barrier();
+
+        for (uint idx = tid; idx < kv_size; idx += 128u) {
+            uint kk = idx / vd;
+            uint vi = idx - kk * vd;
+            state[state_base + idx] += s_k[kk] * s_delta[vi];
+        }
+        barrier();
+
+        uint out_base = t * value_dim + hv * vd;
+        for (uint vi = tid; vi < vd; vi += 128u) {
+            float sum = 0.0;
+            for (uint kk = 0u; kk < kd; kk++) {
+                sum += state[state_base + kk * vd + vi] * s_q[kk];
+            }
+            out_buf[out_base + vi] = sum * params.scale;
+        }
+        barrier();
+    }
+}
