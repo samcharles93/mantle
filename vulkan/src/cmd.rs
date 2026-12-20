@@ -19,6 +19,7 @@ pub struct CommandRecorder {
     desc_pool: vk::DescriptorPool,
     profiler: GpuProfiler,
     recording: bool,
+    bound_pipeline: vk::Pipeline,
     // Reusable scratch for descriptor updates to avoid per-dispatch heap allocs.
     buf_infos: Vec<vk::DescriptorBufferInfo>,
     writes: Vec<vk::WriteDescriptorSet<'static>>,
@@ -88,6 +89,7 @@ impl CommandRecorder {
             desc_pool,
             profiler,
             recording: false,
+            bound_pipeline: vk::Pipeline::null(),
             buf_infos: Vec::with_capacity(16),
             writes: Vec::with_capacity(16),
         })
@@ -123,6 +125,7 @@ impl CommandRecorder {
         unsafe { dev.device.begin_command_buffer(self.cb, &begin_info) }
             .map_err(|e| VulkanError::Vulkan(format!("begin_command_buffer: {e}")))?;
         self.profiler.begin_batch(dev, self.cb);
+        self.bound_pipeline = vk::Pipeline::null();
         self.recording = true;
         Ok(())
     }
@@ -155,7 +158,7 @@ impl CommandRecorder {
             )));
         }
 
-        let span = if let Some(_lbl) = label {
+        let span = if label.is_some() {
             self.profiler.begin_span(dev, self.cb)
         } else {
             None
@@ -172,11 +175,14 @@ impl CommandRecorder {
         }
 
         unsafe {
-            dev.device.cmd_bind_pipeline(
-                self.cb,
-                vk::PipelineBindPoint::COMPUTE,
-                pipeline.pipeline,
-            );
+            if pipeline.pipeline != self.bound_pipeline {
+                dev.device.cmd_bind_pipeline(
+                    self.cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    pipeline.pipeline,
+                );
+                self.bound_pipeline = pipeline.pipeline;
+            }
 
             if let Some(push_ext) = &dev.push_descriptor {
                 self.writes.clear();

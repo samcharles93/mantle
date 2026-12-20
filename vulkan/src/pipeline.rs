@@ -1,11 +1,51 @@
 //! Compute pipeline creation and caching.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 
 use ash::vk;
 
 use crate::context::VulkanDevice;
 use crate::error::VulkanError;
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+struct FnvHasher(u64);
+
+impl Hasher for FnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut hash = self.0;
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        self.0 = hash;
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 ^= u64::from(i);
+        self.0 = self.0.wrapping_mul(FNV_PRIME);
+    }
+}
+
+struct FnvBuildHasher;
+
+impl BuildHasher for FnvBuildHasher {
+    type Hasher = FnvHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> FnvHasher {
+        FnvHasher(FNV_OFFSET_BASIS)
+    }
+}
 
 /// A compiled Vulkan compute pipeline with its descriptor set layout and push-constant size.
 pub struct ComputePipeline {
@@ -130,13 +170,13 @@ impl ComputePipeline {
 
 /// Registry of compiled compute pipelines keyed by shader name.
 pub struct PipelineRegistry {
-    pipelines: HashMap<&'static str, ComputePipeline>,
+    pipelines: HashMap<&'static str, ComputePipeline, FnvBuildHasher>,
 }
 
 impl PipelineRegistry {
     pub fn new() -> Self {
         Self {
-            pipelines: HashMap::new(),
+            pipelines: HashMap::with_hasher(FnvBuildHasher),
         }
     }
 
@@ -155,6 +195,7 @@ impl PipelineRegistry {
         Ok(())
     }
 
+    #[inline]
     pub fn get(&self, name: &str) -> Result<&ComputePipeline, VulkanError> {
         self.pipelines
             .get(name)

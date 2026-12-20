@@ -25,6 +25,28 @@ enum LogitsMode {
     GreedyArgmax,
 }
 
+enum ChunkOutput {
+    None,
+    Greedy(u32),
+    Logits(Vec<f32>),
+}
+
+impl ChunkOutput {
+    fn into_logits(self) -> Vec<f32> {
+        match self {
+            Self::Logits(v) => v,
+            Self::None | Self::Greedy(_) => unreachable!("expected logits output"),
+        }
+    }
+
+    fn into_greedy(self) -> u32 {
+        match self {
+            Self::Greedy(id) => id,
+            Self::None | Self::Logits(_) => unreachable!("expected greedy token output"),
+        }
+    }
+}
+
 impl VulkanModel {
     pub fn reset(&mut self) {
         self.pos = 0;
@@ -69,15 +91,18 @@ impl VulkanModel {
         self.block_start = None;
         self.check_token(token)?;
         self.check_room(1)?;
-        self.forward_chunk(&[token], LogitsMode::LastRow)
+        Ok(self
+            .forward_chunk(&[token], LogitsMode::LastRow)?
+            .into_logits())
     }
 
     pub fn forward_token_greedy(&mut self, token: u32) -> Result<u32, VulkanError> {
         self.block_start = None;
         self.check_token(token)?;
         self.check_room(1)?;
-        let out = self.forward_chunk(&[token], LogitsMode::GreedyArgmax)?;
-        Ok(out[0].to_bits())
+        Ok(self
+            .forward_chunk(&[token], LogitsMode::GreedyArgmax)?
+            .into_greedy())
     }
 
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VulkanError> {
@@ -103,7 +128,7 @@ impl VulkanModel {
             };
             let res = self.forward_chunk(&tokens[offset..end], mode)?;
             if is_last {
-                return Ok(res);
+                return Ok(res.into_logits());
             }
             offset = end;
         }
@@ -124,7 +149,8 @@ impl VulkanModel {
         }
         let start = self.pos;
         match self.forward_chunk(tokens, LogitsMode::AllRows) {
-            Ok(flat) => {
+            Ok(out) => {
+                let flat = out.into_logits();
                 self.block_start = Some(start);
                 let keep_vocab = self.output_vocab_len();
                 let mut rows = Vec::with_capacity(tokens.len());
@@ -178,7 +204,7 @@ impl VulkanModel {
         &mut self,
         tokens: &[u32],
         logits_mode: LogitsMode,
-    ) -> Result<Vec<f32>, VulkanError> {
+    ) -> Result<ChunkOutput, VulkanError> {
         let batch = tokens.len();
         let batch_u32 = batch as u32;
         let hidden_u32 = self.hidden as u32;
@@ -1155,7 +1181,7 @@ impl VulkanModel {
         let result = match logits_mode {
             LogitsMode::None => {
                 self.cmd.submit_and_wait(&self.dev)?;
-                Vec::new()
+                ChunkOutput::None
             }
             LogitsMode::LastRow | LogitsMode::AllRows | LogitsMode::GreedyArgmax => {
                 let out_rows = if logits_mode == LogitsMode::AllRows {
@@ -1268,7 +1294,7 @@ impl VulkanModel {
                     self.cmd.submit_and_wait(&self.dev)?;
                     let mut idx = [0u32; 1];
                     self.staging.read(0, as_bytes_mut(&mut idx))?;
-                    vec![f32::from_bits(idx[0])]
+                    ChunkOutput::Greedy(idx[0])
                 } else {
                     self.cmd.compute_to_transfer_barrier(&self.dev);
                     let dl_elems = out_rows * self.vocab_size;
@@ -1282,7 +1308,7 @@ impl VulkanModel {
                         self.cmd.submit_and_wait(&self.dev)?;
                         let mut full = vec![0.0f32; dl_elems];
                         self.staging.read(0, as_bytes_mut(&mut full))?;
-                        trim_vocab(full, out_rows, self.vocab_size, keep_vocab)
+                        ChunkOutput::Logits(trim_vocab(full, out_rows, self.vocab_size, keep_vocab))
                     } else {
                         self.cmd.submit_and_wait(&self.dev)?;
                         let mut full = vec![0.0f32; dl_elems];
@@ -1292,17 +1318,19 @@ impl VulkanModel {
                             self.scratch.logits.as_slice().subslice(0, dl_bytes)?,
                             as_bytes_mut(&mut full),
                         )?;
-                        trim_vocab(full, out_rows, self.vocab_size, keep_vocab)
+                        ChunkOutput::Logits(trim_vocab(full, out_rows, self.vocab_size, keep_vocab))
                     }
                 }
             }
         };
 
         self.pos += batch;
-        if let Some(ref handle) = self.profiler_handle
+        if self.cmd.profiler().is_enabled()
+            && self.cmd.profiler().has_spans()
+            && let Some(ref handle) = self.profiler_handle
             && let Ok(mut guard) = handle.lock()
         {
-            *guard = self.cmd.profiler().report();
+            self.cmd.profiler().write_report(&mut guard);
         }
         Ok(result)
     }

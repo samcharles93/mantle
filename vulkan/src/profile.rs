@@ -1,6 +1,7 @@
 //! GPU timestamp profiler backed by `vk::QueryPool`.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use ash::vk;
 
@@ -21,6 +22,7 @@ pub struct GpuProfiler {
     capacity_queries: u32,
     next_query: u32,
     pending_spans: Vec<(&'static str, u32, u32)>,
+    results: Vec<u64>,
     totals: BTreeMap<&'static str, OpStats>,
     enabled: bool,
 }
@@ -33,6 +35,7 @@ impl GpuProfiler {
                 capacity_queries: 0,
                 next_query: 0,
                 pending_spans: Vec::new(),
+                results: Vec::new(),
                 totals: BTreeMap::new(),
                 enabled: false,
             });
@@ -48,7 +51,8 @@ impl GpuProfiler {
             query_pool,
             capacity_queries,
             next_query: 0,
-            pending_spans: Vec::with_capacity(256),
+            pending_spans: Vec::with_capacity(MAX_SPANS_PER_BATCH as usize),
+            results: Vec::with_capacity(capacity_queries as usize),
             totals: BTreeMap::new(),
             enabled: true,
         })
@@ -56,6 +60,10 @@ impl GpuProfiler {
 
     pub fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    pub fn has_spans(&self) -> bool {
+        !self.totals.is_empty()
     }
 
     /// Resets the query pool at the start of a command buffer recording.
@@ -118,12 +126,12 @@ impl GpuProfiler {
             return Ok(());
         }
         let count = self.next_query as usize;
-        let mut results = vec![0u64; count];
+        self.results.resize(count, 0);
         unsafe {
             dev.device.get_query_pool_results(
                 self.query_pool,
                 0,
-                &mut results,
+                &mut self.results,
                 vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
             )
         }
@@ -137,8 +145,8 @@ impl GpuProfiler {
         };
 
         for (label, s_idx, e_idx) in self.pending_spans.drain(..) {
-            let t0 = results[s_idx as usize] & mask;
-            let t1 = results[e_idx as usize] & mask;
+            let t0 = self.results[s_idx as usize] & mask;
+            let t1 = self.results[e_idx as usize] & mask;
             let ticks = t1.wrapping_sub(t0) & mask;
             let ns = (ticks as f64) * period;
             let entry = self.totals.entry(label).or_default();
@@ -152,21 +160,26 @@ impl GpuProfiler {
         self.totals.clear();
     }
 
-    /// Formats a human-readable summary sorted by descending total GPU time.
-    pub fn report(&self) -> String {
-        if self.totals.is_empty() {
-            return "Vulkan GPU profile: no recorded spans".to_string();
+    /// Formats a human-readable summary sorted by descending total GPU time into `out`,
+    /// reusing its existing buffer capacity.
+    pub fn write_report(&self, out: &mut String) {
+        out.clear();
+        if !self.enabled || self.totals.is_empty() {
+            out.push_str("Vulkan GPU profile: no recorded spans");
+            return;
         }
         let total_ns: f64 = self.totals.values().map(|s| s.total_ns).sum();
         let mut rows: Vec<(&'static str, &OpStats)> =
             self.totals.iter().map(|(&k, v)| (k, v)).collect();
         rows.sort_by(|a, b| b.1.total_ns.total_cmp(&a.1.total_ns));
 
-        let mut out = String::from("Vulkan GPU Profile (device timestamps):\n");
-        out.push_str(&format!(
-            "  {:<28} {:>8} {:>12} {:>10} {:>7}\n",
+        out.reserve(128 + rows.len() * 72);
+        out.push_str("Vulkan GPU Profile (device timestamps):\n");
+        let _ = writeln!(
+            out,
+            "  {:<28} {:>8} {:>12} {:>10} {:>7}",
             "op", "calls", "total (ms)", "avg (us)", "share"
-        ));
+        );
         for (label, stats) in rows {
             let total_ms = stats.total_ns / 1e6;
             let avg_us = (stats.total_ns / stats.calls as f64) / 1e3;
@@ -175,15 +188,22 @@ impl GpuProfiler {
             } else {
                 0.0
             };
-            out.push_str(&format!(
-                "  {:<28} {:>8} {:>12.3} {:>10.2} {:>6.1}%\n",
+            let _ = writeln!(
+                out,
+                "  {:<28} {:>8} {:>12.3} {:>10.2} {:>6.1}%",
                 label, stats.calls, total_ms, avg_us, share
-            ));
+            );
         }
-        out.push_str(&format!(
-            "  total GPU kernel time: {:.3} ms",
-            total_ns / 1e6
-        ));
+        let _ = write!(out, "  total GPU kernel time: {:.3} ms", total_ns / 1e6);
+    }
+
+    /// Formats a human-readable summary sorted by descending total GPU time.
+    pub fn report(&self) -> String {
+        if !self.enabled || self.totals.is_empty() {
+            return String::from("Vulkan GPU profile: no recorded spans");
+        }
+        let mut out = String::new();
+        self.write_report(&mut out);
         out
     }
 
