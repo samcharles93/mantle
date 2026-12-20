@@ -453,3 +453,84 @@ fn qwen4_serial_fallback_and_row_capped_chunking_match_at_scale() {
         "residual cannot discriminate positions at this scale"
     );
 }
+
+/// A row-capped multi-chunk prefill whose chunks start at a non-zero position
+/// and straddle the tiny model's sparse boundary inside one chunk must land on
+/// the same logits as one uncapped call from position zero. The production
+/// warm path slices prompts across calls, so chunk boundaries that begin mid-
+/// history and cross the QSA threshold are a real combination, not a synthetic
+/// one.
+#[test]
+fn qwen4_row_capped_prefill_after_position_offset_matches_single_call() {
+    if Cuda::new().is_err() {
+        eprintln!("skip: no CUDA device");
+        return;
+    }
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let (ids, dense) = read_fixture();
+    assert!(
+        dense > 0 && ids.len() > dense,
+        "fixture must cross the QSA threshold"
+    );
+
+    // The tiny config's first sparse position is (budget/compress_ratio + 1)
+    // * compress_ratio - 1 = 11; an 8-token prefix leaves rows past it inside
+    // the second call, and a 4-row cap puts that crossing mid-chunk.
+    let context = 64;
+    assert!(ids.len() <= context);
+    let cuda = Cuda::new().expect("cuda");
+    let mut device =
+        DeviceModel::load(cuda, oracle("tiny-model/tiny.mcf"), &options(true, context))
+            .expect("load");
+
+    device.reset().expect("reset before reference prefill");
+    let want = cpu_logits_at(&ids, context);
+    let target = want.last().expect("last reference row");
+
+    // Reference: one uncapped call from position zero.
+    device.reset().expect("reset before single prefill");
+    let single = device.prefill(&ids).expect("single prefill");
+    assert!(
+        device.last_prefill().batched,
+        "reference must take the batched path"
+    );
+
+    // Candidate: an 8-token prefix, then a row-capped continuation whose first
+    // chunk already sits past position 8 and whose chunks cross 11 internally.
+    device.reset().expect("reset before offset prefill");
+    device.prefill(&ids[..8]).expect("prefix prefill");
+    assert!(
+        device.last_prefill().batched,
+        "prefix must take the batched path"
+    );
+    device.cap_prefill_batch_rows(4);
+    let offset = device.prefill(&ids[8..]).expect("offset chunked prefill");
+    device.cap_prefill_batch_rows(0);
+    let stats = device.last_prefill();
+    assert!(
+        stats.batched,
+        "offset continuation must stay batched: {stats:?}"
+    );
+    assert_eq!(stats.chunk_rows, 4, "row cap must drive the chunk size");
+    assert_eq!(stats.chunks, (ids.len() - 8).div_ceil(4), "chunk count");
+
+    let single_residual = relative(&single, target);
+    let offset_residual = relative(&offset, target);
+    let cross = relative(&offset, &single);
+    eprintln!(
+        "qwen4 offset chunked prefill: {} chunks from pos 8, residual vs cpu {offset_residual:.2e}, vs single {cross:.2e}",
+        stats.chunks
+    );
+    assert!(
+        single_residual < 1e-3,
+        "single prefill residual {single_residual:.2e}"
+    );
+    assert!(
+        offset_residual < 1e-3,
+        "offset chunked prefill residual {offset_residual:.2e}"
+    );
+    assert!(
+        cross < 1e-3,
+        "offset and single prefill disagree: {cross:.2e}"
+    );
+}
