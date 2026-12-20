@@ -66,6 +66,8 @@ pub(crate) struct AttnDecodeArgsC {
     pub(crate) gate_per_head: i32,
     pub(crate) selected_pos: *const i32,
     pub(crate) key_valid: *const u8,
+    pub(crate) selected_rows: i32,
+    pub(crate) selected_stride: i32,
 }
 
 /// FFI layout matching `InklingLocalQkvrArgs` in `cuda/kernels/shortconv.cu`.
@@ -2679,6 +2681,19 @@ unsafe extern "C" {
         heads: i32,
         head_dim: i32,
         complete_blocks: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaQsaSelectRows(
+        keys: *mut u64,
+        selected: *mut i32,
+        q: *const f32,
+        blocks: *const f32,
+        rows: i32,
+        start_pos: i32,
+        heads: i32,
+        head_dim: i32,
+        keep: i32,
+        ratio: i32,
         stream: CudaStream,
     ) -> i32;
     pub(crate) fn mantleCudaQsaPackScoresU64(

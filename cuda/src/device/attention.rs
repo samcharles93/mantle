@@ -52,7 +52,7 @@ pub(super) fn attend_kv_storage_mixed_opts(
     pos: usize,
     start: usize,
     dev_step: Option<(&DeviceBuffer, usize, usize)>,
-    selected_pos: Option<&DeviceBuffer>,
+    selected_pos: Option<crate::SelectedRows<'_>>,
     kv_stride: usize,
     head_dim: usize,
     n_head: usize,
@@ -87,64 +87,37 @@ pub(super) fn attend_kv_storage_mixed_opts(
             ));
         }
     };
-    if let Some(sel) = selected_pos {
-        attention_decode_mixed_selected(
-            cuda,
-            q,
-            q_offset,
-            out,
-            out_offset,
-            splits,
-            kf16,
-            vf16,
-            kq8,
-            vq8,
-            ksc,
-            vsc,
-            use_q8,
-            use_q8,
-            sel,
-            pos + 1,
-            kv_stride,
-            head_dim,
-            n_head,
-            kv_heads,
-            cache_len,
-            bpr,
-            scale,
-            softcap,
-            epilogue,
-        )?;
-    } else {
-        let pos_start = dev_step.is_none().then_some((pos, start));
-        attention_decode_mixed_biased_epilogue(
-            cuda,
-            q,
-            out,
-            splits,
-            kf16,
-            vf16,
-            kq8,
-            vq8,
-            ksc,
-            vsc,
-            use_q8,
-            use_q8,
-            pos_start,
-            dev_step,
-            kv_stride,
-            head_dim,
-            n_head,
-            kv_heads,
-            cache_len,
-            bpr,
-            ring,
-            scale,
-            softcap,
-            crate::AttentionBiasInputs::default(),
-            epilogue.unwrap_or_default(),
-        )?;
-    }
+    crate::attention_decode_mixed_biased_impl(
+        cuda,
+        q,
+        out,
+        splits,
+        kf16,
+        vf16,
+        kq8,
+        vq8,
+        ksc,
+        vsc,
+        use_q8,
+        use_q8,
+        dev_step.is_none().then_some((pos, start)),
+        dev_step,
+        kv_stride,
+        head_dim,
+        n_head,
+        kv_heads,
+        cache_len,
+        bpr,
+        ring,
+        scale,
+        softcap,
+        crate::AttentionBiasInputs::default(),
+        epilogue,
+        selected_pos,
+        None,
+        q_offset,
+        out_offset,
+    )?;
     Ok(())
 }
 
@@ -250,112 +223,6 @@ pub(super) fn attend_kv_storage(
         }
     }
     Ok(())
-}
-
-pub(super) struct SparseQsaArgs<'a> {
-    pub(super) q_attn: &'a DeviceBuffer,
-    pub(super) q_attn_offset: usize,
-    pub(super) qsa_q: Option<(&'a DeviceBuffer, usize)>,
-    pub(super) attn_out: &'a mut DeviceBuffer,
-    pub(super) attn_out_offset: usize,
-    pub(super) attn_splits: &'a mut AttentionSplits,
-    pub(super) qsa: &'a DeviceQsaIndexer,
-    pub(super) qs: &'a mut QsaScratch,
-    pub(super) cache: &'a DeviceKv,
-    pub(super) attention: &'a DeviceAttention,
-    pub(super) pos: usize,
-    pub(super) n_head: usize,
-    pub(super) softcap: f32,
-    pub(super) epilogue: Option<AttentionOutEpilogue<'a>>,
-}
-
-pub(super) fn attend_sparse_qsa_row(
-    cuda: &Cuda,
-    args: SparseQsaArgs<'_>,
-) -> Result<(), DeviceError> {
-    let SparseQsaArgs {
-        q_attn,
-        q_attn_offset,
-        qsa_q,
-        attn_out,
-        attn_out_offset,
-        attn_splits,
-        qsa,
-        qs,
-        cache,
-        attention,
-        pos,
-        n_head,
-        softcap,
-        epilogue,
-    } = args;
-    if cache.ring || pos >= cache.cache_len {
-        return Err(unsupported(format!(
-            "QSA sparse selection past KV cache length {} at pos {pos}",
-            cache.cache_len
-        )));
-    }
-    let keep = qsa.budget / qsa.compress_ratio;
-    let complete = (pos + 1) / qsa.compress_ratio;
-    let blocks = cache
-        .qsa_blocks
-        .as_ref()
-        .ok_or_else(|| shape("qsa", "missing qsa_blocks buffer"))?;
-    let (qsa_q_buf, qsa_q_off) = qsa_q.unwrap_or((&qs.q_normed, 0));
-    qsa_score_blocks_u64_at(
-        cuda,
-        &mut qs.keys,
-        qsa_q_buf,
-        qsa_q_off,
-        blocks,
-        qsa.heads,
-        qsa.head_dim,
-        complete,
-    )?;
-    let selected_len = qsa_select_positions(
-        cuda,
-        &mut qs.topk_temp,
-        &qs.keys,
-        &mut qs.topk_keys,
-        &mut qs.kept_unsorted,
-        &mut qs.kept_sorted,
-        &mut qs.selected_pos,
-        complete,
-        keep,
-        qsa.compress_ratio,
-        pos,
-    )?;
-    if selected_len == 0 || selected_len > cache.cache_len {
-        return Err(shape(
-            "qsa",
-            format!(
-                "selected_len {selected_len} outside 1..={}",
-                cache.cache_len
-            ),
-        ));
-    }
-    attend_kv_storage_mixed_opts(
-        cuda,
-        q_attn,
-        q_attn_offset,
-        attn_out,
-        attn_out_offset,
-        attn_splits,
-        &cache.storage,
-        selected_len - 1,
-        0,
-        None,
-        Some(&qs.selected_pos),
-        attention.kv_stride,
-        attention.head_dim,
-        n_head,
-        attention.kv_heads,
-        cache.cache_len,
-        false,
-        attention.scale,
-        softcap,
-        epilogue,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -574,24 +441,69 @@ pub(super) fn run_qsa_attention(
         xq: wants_o_ready.then_some(&mut *x_quant),
         xs: wants_o_ready.then_some(&mut *x_scale),
     });
-    attend_sparse_qsa_row(
+    if cache.ring || pos >= cache.cache_len {
+        return Err(unsupported(format!(
+            "QSA sparse selection past KV cache length {} at pos {pos}",
+            cache.cache_len
+        )));
+    }
+    qsa_score_blocks_u64_at(
         cuda,
-        SparseQsaArgs {
-            q_attn: q_normed,
-            q_attn_offset: 0,
-            qsa_q: None,
-            attn_out,
-            attn_out_offset: 0,
-            attn_splits,
-            qsa,
-            qs,
-            cache,
-            attention,
-            pos,
-            n_head,
-            softcap,
-            epilogue,
-        },
+        &mut qs.keys,
+        &qs.q_normed,
+        0,
+        blocks,
+        qsa.heads,
+        qsa.head_dim,
+        complete,
+    )?;
+    let selected_len = qsa_select_positions(
+        cuda,
+        &mut qs.topk_temp,
+        &qs.keys,
+        &mut qs.topk_keys,
+        &mut qs.kept_unsorted,
+        &mut qs.kept_sorted,
+        &mut qs.selected_pos,
+        complete,
+        keep,
+        qsa.compress_ratio,
+        pos,
+    )?;
+    if selected_len == 0 || selected_len > cache.cache_len {
+        return Err(shape(
+            "qsa",
+            format!(
+                "selected_len {selected_len} outside 1..={}",
+                cache.cache_len
+            ),
+        ));
+    }
+    attend_kv_storage_mixed_opts(
+        cuda,
+        q_normed,
+        0,
+        attn_out,
+        0,
+        attn_splits,
+        &cache.storage,
+        selected_len - 1,
+        0,
+        None,
+        Some(crate::SelectedRows {
+            positions: &qs.selected_pos,
+            rows: 1,
+            stride: 0,
+        }),
+        attention.kv_stride,
+        attention.head_dim,
+        n_head,
+        attention.kv_heads,
+        cache.cache_len,
+        false,
+        attention.scale,
+        softcap,
+        epilogue,
     )?;
     Ok(fuse_epilogue)
 }

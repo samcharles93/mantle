@@ -1062,12 +1062,30 @@ extern "C"
     int gate_per_head;
     const int *selected_pos;
     const uint8_t *key_valid;
+    int selected_rows;
+    int selected_stride;
   };
 
 } // extern "C": the templated decode kernel below cannot carry C linkage
 
 namespace
 {
+
+  // Sparse prefill has enough independent rows to skip split-K reduction.
+  // Each selection starts with its length, including the partial final block.
+  __device__ __forceinline__ AttnDecodeArgs selected_row(AttnDecodeArgs a)
+  {
+    if (a.selected_stride)
+    {
+      const size_t row = blockIdx.z;
+      const size_t offset = row * a.n_head * a.head_dim;
+      a.q += offset;
+      a.out += offset;
+      a.selected_pos += row * a.selected_stride;
+      a.pos = *a.selected_pos++ - 1;
+    }
+    return a;
+  }
 
   // Sums `val` over one group of LANES lanes and broadcasts the total to the
   // group. `mask` names the group's lanes and `base_lane` is its first lane, so
@@ -1139,8 +1157,9 @@ namespace
   // the runtime strided loop that serves every other head_dim.
   template <int LANES, int ELEMS>
   __launch_bounds__(ATTN_DECODE_WARPS * WARP_SIZE, 12)
-  __global__ void attention_decode_partial_kernel(const AttnDecodeArgs a)
+  __global__ void attention_decode_partial_kernel(const AttnDecodeArgs args)
   {
+    const AttnDecodeArgs a = selected_row(args);
     constexpr int HEADS_PER_WARP = WARP_SIZE / LANES;
     constexpr int HEADS_PER_BLOCK = ATTN_DECODE_WARPS * HEADS_PER_WARP;
     constexpr int LANE_ELEMS = ELEMS > 0 ? ELEMS : 1;
@@ -1450,8 +1469,9 @@ namespace
   //                         or softcap.
   template <int LPP, int NV, int GH, int MODE>
   __launch_bounds__(ATTN_DECODE_WARPS * WARP_SIZE, 4)
-  __global__ void attention_decode_split_kernel(const AttnDecodeArgs a)
+  __global__ void attention_decode_split_kernel(const AttnDecodeArgs args)
   {
+    const AttnDecodeArgs a = MODE == DECODE_MODE_GENERAL ? selected_row(args) : args;
     constexpr int W = ATTN_DECODE_WARPS;
     constexpr int SLOTS = WARP_SIZE / LPP;
     constexpr int STRIDE_POS = W * SLOTS;
@@ -3408,7 +3428,8 @@ extern "C"
     const int heads = ATTN_DECODE_WARPS * (WARP_SIZE / lanes);
     const dim3 grid(static_cast<unsigned>(a.n_chunks),
                     static_cast<unsigned>(
-                        (static_cast<size_t>(a.n_head) + heads - 1) / heads));
+                        (static_cast<size_t>(a.n_head) + heads - 1) / heads),
+                    a.selected_rows ? a.selected_rows : 1);
     // The register path keeps both rows off the shared memory, so it asks for
     // none.
     const size_t shmem = elems > 0
@@ -3442,7 +3463,7 @@ extern "C"
                                   ? a.n_head
                                   : a.kv_heads * ((gqa + gh - 1) / gh);
       const dim3 split_grid(static_cast<unsigned>(a.n_chunks),
-                            static_cast<unsigned>(head_groups));
+                            static_cast<unsigned>(head_groups), grid.z);
       const bool linear_plain = a.ring == 0 && a.selected_pos == nullptr &&
                                 a.rel_states == nullptr && a.softcap <= 0.0f;
       const int mode =
@@ -3786,6 +3807,10 @@ extern "C"
       return cudaErrorInvalidValue;
     if ((a.rel_states != nullptr) != (a.rel_proj != nullptr) ||
         (a.rel_states != nullptr && (a.d_rel <= 0 || a.rel_extent <= 0)))
+      return cudaErrorInvalidValue;
+    if (a.selected_stride &&
+        (!a.selected_pos || a.selected_rows <= 0 || a.selected_rows > 65535 ||
+         a.selected_stride < 2 || a.n_chunks != 1 || a.out_gate || a.out_xq || a.sinks))
       return cudaErrorInvalidValue;
     if (a.selected_pos != nullptr &&
         (a.pos_ptr != nullptr || a.ring != 0 || a.start != 0 ||

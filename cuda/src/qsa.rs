@@ -163,6 +163,64 @@ pub fn qsa_score_blocks_u64_at(
     )
 }
 
+/// Each output row holds its length, ascending block positions and causal tail.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn qsa_select_rows<'a>(
+    cuda: &Cuda,
+    keys: &mut DeviceBuffer,
+    selected: &'a mut DeviceBuffer,
+    q: &DeviceBuffer,
+    q_offset: usize,
+    blocks: &DeviceBuffer,
+    rows: usize,
+    start_pos: usize,
+    heads: usize,
+    head_dim: usize,
+    keep: usize,
+    ratio: usize,
+) -> Result<crate::SelectedRows<'a>, CudaError> {
+    const OP: &str = "mantleCudaQsaSelectRows";
+    let overflow = || CudaError::invalid(OP, "sparse batch size overflows");
+    let end = start_pos.checked_add(rows).ok_or_else(overflow)?;
+    dim(OP, "end", end)?;
+    let pitch = end.checked_div(ratio).ok_or_else(overflow)?;
+    let stride = keep
+        .checked_add(1)
+        .and_then(|x| x.checked_mul(ratio))
+        .ok_or_else(overflow)?;
+    let q_len = rows
+        .checked_mul(heads)
+        .and_then(|x| x.checked_mul(head_dim))
+        .ok_or_else(overflow)?;
+    keys.require_len(rows.checked_mul(pitch).ok_or_else(overflow)?, OP)?;
+    selected.require_len(rows.checked_mul(stride).ok_or_else(overflow)?, OP)?;
+    blocks.require_len(pitch.checked_mul(head_dim).ok_or_else(overflow)?, OP)?;
+    // SAFETY: the product checks cover the largest visible prefix and every output row.
+    check(
+        unsafe {
+            ffi::mantleCudaQsaSelectRows(
+                keys.u64_ptr(OP)?,
+                selected.i32_ptr(OP)?,
+                q.f32_const_at(OP, q_offset, q_len)?,
+                blocks.f32_const(OP)?,
+                dim(OP, "rows", rows)?,
+                count(OP, "start_pos", start_pos)?,
+                dim(OP, "heads", heads)?,
+                dim(OP, "head_dim", head_dim)?,
+                dim(OP, "keep", keep)?,
+                dim(OP, "ratio", ratio)?,
+                cuda.stream,
+            )
+        },
+        OP,
+    )?;
+    Ok(crate::SelectedRows {
+        positions: selected,
+        rows,
+        stride,
+    })
+}
+
 /// Scores `complete_blocks` compressed keys against `q` and packs
 /// `(ordered_score << 32) | !block_idx` sort keys for descending Top-K with
 /// smaller-index tie breaking.
@@ -675,6 +733,68 @@ pub fn qsa_prep_queries_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_rows_match_decode_keys_across_ties_and_partial_blocks() {
+        let Ok(cuda) = Cuda::new() else { return };
+        let (heads, dim, keep, ratio, rows) = (2, 128, 512, 4, 9);
+        let start = 1025 * ratio - 1;
+        let pitch = (start + rows) / ratio;
+        let width = heads * dim;
+        let stride = (keep + 1) * ratio;
+        let mut queries = (0..(rows + 1) * width)
+            .map(|i| ((i * 43 % 157) as f32 - 77.0) / 53.0)
+            .collect::<Vec<_>>();
+        // Every block ties in the first row. The offset skips a nonzero query.
+        queries[width..2 * width].fill(0.0);
+        let q = cuda.alloc_from(&queries).unwrap();
+        let blocks = cuda
+            .alloc_from(
+                &(0..pitch * dim)
+                    .map(|i| ((i * 29 % 1531) as f32 - 761.0) / 211.0)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let mut keys = cuda.alloc_u64(rows * pitch).unwrap();
+        let mut out = cuda.alloc_i32(rows * stride).unwrap();
+        qsa_select_rows(
+            &cuda, &mut keys, &mut out, &q, width, &blocks, rows, start, heads, dim, keep, ratio,
+        )
+        .unwrap();
+        let mut got = vec![0; rows * stride];
+        out.download_i32(&cuda, &mut got).unwrap();
+        let mut single = cuda.alloc_u64(pitch).unwrap();
+        let mut scores = vec![0; pitch];
+        for (r, row) in got.chunks_exact(stride).enumerate() {
+            let end = start + r + 1;
+            let complete = end / ratio;
+            qsa_score_blocks_u64_at(
+                &cuda,
+                &mut single,
+                &q,
+                (r + 1) * width,
+                &blocks,
+                heads,
+                dim,
+                complete,
+            )
+            .unwrap();
+            single.download_u64(&cuda, &mut scores).unwrap();
+            let mut ids: Vec<_> = (0..complete).collect();
+            ids.sort_unstable_by_key(|&i| std::cmp::Reverse(scores[i]));
+            ids.truncate(keep);
+            ids.sort_unstable();
+            let want: Vec<_> = ids
+                .into_iter()
+                .flat_map(|i| i * ratio..(i + 1) * ratio)
+                .chain(complete * ratio..end)
+                .map(|i| i as i32)
+                .collect();
+            assert_eq!(row[0] as usize, want.len());
+            assert_eq!(&row[1..=want.len()], want, "row {r}");
+        }
+        assert_eq!(got[keep * ratio], (keep * ratio - 1) as i32);
+    }
 
     #[test]
     fn crafted_scores_tie_break_earlier_block_and_sort_positions_ascending() {

@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 #include "rope.h"
+#include <cub/block/block_scan.cuh>
 #include <cub/device/device_radix_sort.cuh>
 #if defined(__has_include) && __has_include(<cub/device/device_topk.cuh>)
 #define MANTLE_HAS_CUB_TOPK 1
@@ -48,7 +49,13 @@ __global__ void qsa_score_blocks_u64_kernel(
     const float* __restrict__ blocks,
     int heads,
     int head_dim,
-    int complete_blocks) {
+    int complete_blocks,
+    int start_pos,
+    int ratio) {
+    const int row = blockIdx.y;
+    keys_out += (size_t)row * complete_blocks;
+    q += (size_t)row * heads * head_dim;
+    if (ratio) complete_blocks = (start_pos + row + 1) / ratio;
     constexpr int kWarpsPerBlock = 8;
     int warp_id = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -75,6 +82,64 @@ __global__ void qsa_score_blocks_u64_kernel(
     if (lane == 0) {
         keys_out[block_idx] = pack_score_key(score / sqrtf(static_cast<float>(head_dim)), block_idx);
     }
+}
+
+// Find the keep-th largest packed key, then compact in block order. The
+// inverted block id makes the cutoff unique even when all scores tie.
+__global__ void qsa_select_rows_kernel(
+    const uint64_t* keys, int* selected, int pitch, int start_pos, int keep, int ratio) {
+    using Scan = cub::BlockScan<int, 256>;
+    __shared__ Scan::TempStorage temp;
+    __shared__ int bins[256];
+    __shared__ uint64_t cutoff;
+    __shared__ int rank;
+    const int tid = threadIdx.x;
+    const int end = start_pos + blockIdx.x + 1;
+    const int complete = end / ratio;
+    keys += (size_t)blockIdx.x * pitch;
+    selected += (size_t)blockIdx.x * (keep + 1) * ratio;
+    if (tid == 0) {
+        cutoff = 0;
+        rank = keep;
+        selected[0] = keep * ratio + end % ratio;
+    }
+    uint64_t mask = 0;
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        bins[tid] = 0;
+        __syncthreads();
+        const uint64_t prefix = cutoff;
+        const int target = rank;
+        for (int i = tid; i < complete; i += 256) {
+            const uint64_t key = keys[i];
+            if ((key & mask) == prefix)
+                atomicAdd(&bins[255 - ((key >> shift) & 255)], 1);
+        }
+        __syncthreads();
+        const int count = bins[tid];
+        int before;
+        Scan(temp).ExclusiveSum(count, before);
+        if (before < target && target <= before + count) {
+            cutoff = prefix | ((uint64_t)(255 - tid) << shift);
+            rank = target - before;
+        }
+        mask |= uint64_t(255) << shift;
+        __syncthreads();
+    }
+    int written = 0;
+    for (int base = 0; base < complete; base += 256) {
+        const int i = base + tid;
+        const int take = i < complete && keys[i] >= cutoff;
+        int offset, total;
+        Scan(temp).ExclusiveSum(take, offset, total);
+        if (take) {
+            for (int j = 0; j < ratio; ++j)
+                selected[1 + (written + offset) * ratio + j] = i * ratio + j;
+        }
+        written += total;
+        __syncthreads();
+    }
+    for (int j = tid; j < end % ratio; j += 256)
+        selected[1 + keep * ratio + j] = complete * ratio + j;
 }
 
 __global__ void qsa_pack_scores_u64_kernel(
@@ -486,7 +551,26 @@ int mantleCudaQsaScoreBlocksU64(
     int threads = kWarpsPerBlock * 32;
     int grid = (complete_blocks + kWarpsPerBlock - 1) / kWarpsPerBlock;
     qsa_score_blocks_u64_kernel<<<grid, threads, 0, stream>>>(
-        keys_out, q, blocks, heads, head_dim, complete_blocks);
+        keys_out, q, blocks, heads, head_dim, complete_blocks, 0, 0);
+    return cudaGetLastError();
+}
+
+int mantleCudaQsaSelectRows(
+    uint64_t* keys, int* selected, const float* q, const float* blocks,
+    int rows, int start_pos, int heads, int head_dim, int keep, int ratio,
+    cudaStream_t stream) {
+    if (!keys || !selected || !q || !blocks || rows <= 0 || rows > 65535 ||
+        start_pos < 0 || start_pos > INT_MAX - rows || heads <= 0 || head_dim <= 0 ||
+        keep <= 0 || ratio <= 0 || (start_pos + 1) / ratio <= keep)
+        return cudaErrorInvalidValue;
+    const int pitch = (start_pos + rows) / ratio;
+    dim3 grid((pitch + 7u) / 8, rows);
+    qsa_score_blocks_u64_kernel<<<grid, 256, 0, stream>>>(
+        keys, q, blocks, heads, head_dim, pitch, start_pos, ratio);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+    qsa_select_rows_kernel<<<rows, 256, 0, stream>>>(
+        keys, selected, pitch, start_pos, keep, ratio);
     return cudaGetLastError();
 }
 

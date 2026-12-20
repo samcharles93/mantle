@@ -2210,8 +2210,15 @@ fn check_bias_inputs(
     Ok((sinks_ptr, rel_states_ptr, rel_proj_ptr, d_rel_c, extent_c))
 }
 
+pub(crate) struct SelectedRows<'a> {
+    pub positions: &'a DeviceBuffer,
+    pub rows: usize,
+    // Zero denotes a single decode row without a length prefix.
+    pub stride: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn attention_decode_mixed_biased_impl(
+pub(crate) fn attention_decode_mixed_biased_impl(
     cuda: &Cuda,
     q: &DeviceBuffer,
     out: &mut DeviceBuffer,
@@ -2237,7 +2244,7 @@ fn attention_decode_mixed_biased_impl(
     softcap: f32,
     extras: AttentionBiasInputs<'_>,
     epilogue: Option<AttentionOutEpilogue<'_>>,
-    selected_pos: Option<&DeviceBuffer>,
+    selected_pos: Option<SelectedRows<'_>>,
     key_valid: Option<&DeviceBuffer>,
     q_offset: usize,
     out_offset: usize,
@@ -2246,8 +2253,19 @@ fn attention_decode_mixed_biased_impl(
     let q_elems = n_head
         .checked_mul(head_dim)
         .ok_or_else(|| CudaError::invalid(OP, "n_head * head_dim overflows"))?;
-    let q_ptr = q.f32_const_at(OP, q_offset, q_elems)?;
-    let out_ptr = out.f32_ptr_at(OP, out_offset, q_elems)?;
+    let (rows, stride) = selected_pos.as_ref().map_or((1, 0), |s| (s.rows, s.stride));
+    if rows == 0
+        || rows > 65535
+        || (rows > 1 && stride == 0)
+        || (stride != 0 && (epilogue.is_some() || extras.sinks.is_some() || key_valid.is_some()))
+    {
+        return Err(CudaError::invalid(OP, "invalid sparse attention batch"));
+    }
+    let elems = rows
+        .checked_mul(q_elems)
+        .ok_or_else(|| CudaError::invalid(OP, "query batch overflows"))?;
+    let q_ptr = q.f32_const_at(OP, q_offset, elems)?;
+    let out_ptr = out.f32_ptr_at(OP, out_offset, elems)?;
     if kv_stride < kv_heads * head_dim {
         return Err(CudaError::invalid(
             OP,
@@ -2269,6 +2287,7 @@ fn attention_decode_mixed_biased_impl(
         (None, Some((_, _, chunks))) => chunks.clamp(1, DECODE_MAX_CHUNKS),
         _ => return Err(CudaError::invalid(OP, "invalid position selector")),
     };
+    let n_chunks = if stride == 0 { n_chunks } else { 1 };
     let (sinks_ptr, rel_states_ptr, rel_proj_ptr, d_rel_c, extent_c) =
         check_bias_inputs(OP, extras, 1, n_head)?;
     let (out_gate_ptr, out_xq_ptr, out_xs_ptr, gate_per_head) = match epilogue {
@@ -2330,10 +2349,17 @@ fn attention_decode_mixed_biased_impl(
                     "selected_pos requires start == 0 and pos < cache_len",
                 ));
             }
+            let sel = sel.positions;
             if sel.dtype() != DType::I32 {
                 return Err(CudaError::invalid(OP, "selected_pos must be i32"));
             }
-            sel.require_len(pos + 1, OP)?;
+            let need = if stride == 0 {
+                pos + 1
+            } else {
+                rows.checked_mul(stride)
+                    .ok_or_else(|| CudaError::invalid(OP, "selection size overflows"))?
+            };
+            sel.require_len(need, OP)?;
             sel.i32_const(OP)?
         }
         None => std::ptr::null(),
@@ -2428,6 +2454,8 @@ fn attention_decode_mixed_biased_impl(
             gate_per_head,
             selected_pos: selected_pos_ptr,
             key_valid: key_valid_ptr,
+            selected_rows: dim(OP, "rows", rows)?,
+            selected_stride: crate::count(OP, "stride", stride)?,
         };
         // SAFETY: all pointers inside `args` cover their validated shapes and the stream is live.
         let status =
@@ -2770,7 +2798,11 @@ pub fn attention_decode_mixed_selected(
         softcap,
         AttentionBiasInputs::default(),
         epilogue,
-        Some(selected_pos),
+        Some(SelectedRows {
+            positions: selected_pos,
+            rows: 1,
+            stride: 0,
+        }),
         None,
         q_offset,
         out_offset,
@@ -3354,6 +3386,7 @@ mod tests {
         };
         let configs = [
             (256usize, 16usize, 2usize, true),
+            (128usize, 8usize, 2usize, true),
             (48usize, 4usize, 2usize, false),
         ];
         for (head_dim, n_head, kv_heads, test_epilogue) in configs {
@@ -3390,6 +3423,71 @@ mod tests {
             let gate_dev = cuda.alloc_from(&gate_host).expect("gate");
             let mut splits = AttentionSplits::new(&cuda, q_dim, n_head).expect("splits");
             let scale = 1.0 / (head_dim as f32).sqrt();
+
+            // Row one must match the gathered reference. Its neighbours use
+            // different lengths and indices to expose row or stride mistakes.
+            let stride = sel_len + 1;
+            let mut positions = vec![0; stride * q_rows];
+            for (r, row) in positions.chunks_exact_mut(stride).enumerate() {
+                let ids = if r == row_idx {
+                    &selected_positions
+                } else {
+                    &wrong_positions
+                };
+                row[0] = (ids.len() - r.abs_diff(row_idx)) as i32;
+                row[1..].copy_from_slice(ids);
+            }
+            let batch_ids = cuda.alloc_i32(positions.len()).unwrap();
+            batch_ids.upload_i32(&cuda, &positions).unwrap();
+            let check_batch = |sides: CacheSides<'_>, want: &[f32]| {
+                let mut dst = cuda.alloc_f32(q_rows * q_dim).unwrap();
+                let mut parts = AttentionSplits::new(&cuda, q_dim, n_head).unwrap();
+                attention_decode_mixed_biased_impl(
+                    &cuda,
+                    &q_dev,
+                    &mut dst,
+                    &mut parts,
+                    sides.cache_k_f16,
+                    sides.cache_v_f16,
+                    sides.cache_k_q8,
+                    sides.cache_v_q8,
+                    sides.cache_k_scales,
+                    sides.cache_v_scales,
+                    sides.use_q8_k,
+                    sides.use_q8_v,
+                    Some((sel_len - 1, 0)),
+                    None,
+                    kv_stride,
+                    head_dim,
+                    n_head,
+                    kv_heads,
+                    cache_len,
+                    kv_stride / 32,
+                    false,
+                    scale,
+                    0.0,
+                    AttentionBiasInputs::default(),
+                    None,
+                    Some(SelectedRows {
+                        positions: &batch_ids,
+                        rows: q_rows,
+                        stride,
+                    }),
+                    None,
+                    0,
+                    0,
+                )
+                .unwrap();
+                let mut values = vec![0.0; q_rows * q_dim];
+                dst.download(&cuda, &mut values).unwrap();
+                let err = max_diff(&values[row_idx * q_dim..(row_idx + 1) * q_dim], want);
+                let wrong = max_diff(&values[..q_dim], want);
+                eprintln!(
+                    "sparse batch hd={head_dim} q8={}: residual {err:e}, wrong row {wrong:e}",
+                    sides.use_q8_k
+                );
+                assert!(err < 1e-5 && wrong > 1e-2);
+            };
 
             // 1. F16 cache path (offsets on q and out, plus wrong-index discrimination)
             let kf_f32 = cuda.alloc_from(&k_host).expect("kf32");
@@ -3516,12 +3614,25 @@ mod tests {
             let wd = max_diff(&wrong_h, &want_h);
             assert!(d < 1e-5, "F16 selected_pos mismatch d={d} (hd={head_dim})");
             assert!(wd > 1e-2, "F16 wrong indices failed to diverge wd={wd}");
+            check_batch(
+                CacheSides {
+                    cache_k_f16: Some(&k_f16),
+                    cache_v_f16: Some(&v_f16),
+                    cache_k_q8: None,
+                    cache_v_q8: None,
+                    cache_k_scales: None,
+                    cache_v_scales: None,
+                    use_q8_k: false,
+                    use_q8_v: false,
+                },
+                &want_h,
+            );
 
             if !test_epilogue {
                 continue;
             }
 
-            // 2. Q8 cache path with fused sigmoid gate + Q8 epilogue (head_dim=256).
+            // 2. Q8 cache path with fused sigmoid gate + Q8 epilogue.
             let bpr = kv_stride / 32;
             let q_bpr = q_dim / 32;
             let (kq_h, ksc_h) = quantize_q8_rows(&k_host, cache_len, kv_stride);
@@ -3573,6 +3684,20 @@ mod tests {
                 AttentionBiasInputs::default(),
             )
             .expect("ref q8");
+            ref_out.download(&cuda, &mut want_h).unwrap();
+            check_batch(
+                CacheSides {
+                    cache_k_f16: None,
+                    cache_v_f16: None,
+                    cache_k_q8: Some(&k_q8),
+                    cache_v_q8: Some(&v_q8),
+                    cache_k_scales: Some(&k_sc),
+                    cache_v_scales: Some(&v_sc),
+                    use_q8_k: true,
+                    use_q8_v: true,
+                },
+                &want_h,
+            );
             attn_gate_scale_quant(
                 &cuda,
                 &mut ref_out,

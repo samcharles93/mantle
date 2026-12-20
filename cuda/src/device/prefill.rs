@@ -97,10 +97,9 @@ use super::{
     DeviceAttention, DeviceDeltaNet, DeviceError, DeviceFfn, DeviceHeadInput, DeviceKv,
     DeviceKvStorage, DeviceKvType, DeviceLayer, DeviceModel, DevicePerLayerInputs,
     DeviceSequenceState, DeviceShortConv, MmaTerms, MoeBatchScratch, Resident, ResidentLayout,
-    Scratch, ShortConvRollback, SparseQsaArgs, SpecacheShared, apply_activation_mul,
-    attend_sparse_qsa_row, branch_scale, flush_pending_d2h_all, host_embedding_row,
-    llama4_scale_at, lm_head_quantised_width, matvec_selected_ready,
-    run_specache_prefill_attention, shape, unsupported,
+    Scratch, ShortConvRollback, SpecacheShared, apply_activation_mul, branch_scale,
+    flush_pending_d2h_all, host_embedding_row, llama4_scale_at, lm_head_quantised_width,
+    matvec_selected_ready, run_specache_prefill_attention, shape, unsupported,
 };
 use crate::nvtx::nvtx_range;
 use crate::profile::{Compute, Cost, Op, Stage, StageGuard, span};
@@ -2118,6 +2117,8 @@ struct PleBatchScratch {
 struct QsaBatchScratch {
     qk: DeviceBuffer,
     q_normed: DeviceBuffer,
+    keys: DeviceBuffer,
+    selected: DeviceBuffer,
 }
 
 /// Every `[n, ...]` device buffer one batched prefill uses.
@@ -2393,7 +2394,13 @@ impl Batch {
             None
         };
         let qsa = if dims.max_qsa_keep > 0 {
+            // Tile by the visible prefix, not the configured context. Bound
+            // key storage to 32 MiB or one row, whichever is larger.
+            let tile = n.min(1024);
+            let key_count = (tile * dims.max_qsa_blocks).min((1 << 22).max(dims.max_qsa_blocks));
             Some(QsaBatchScratch {
+                keys: cuda.alloc_u64(key_count)?,
+                selected: cuda.alloc_i32(tile * (dims.max_qsa_selected_len + 1))?,
                 qk: cuda.alloc_f32(n * (dims.max_qsa_heads + 1) * dims.max_qsa_head_dim)?,
                 q_normed: cuda.alloc_f32(n * dims.max_qsa_heads * dims.max_qsa_head_dim)?,
             })
@@ -4534,31 +4541,53 @@ fn run_attention_batch(
             attention.rope_scale,
             eps,
         )?;
-        let qs = row_scratch
-            .qsa
-            .as_mut()
-            .ok_or_else(|| shape("qsa", "missing QsaScratch"))?;
-        let qsa_q_dim = qsa.heads * qsa.head_dim;
-        for r in dense_end..n {
-            let s_idx = r - dense_end;
-            attend_sparse_qsa_row(
+        let blocks = cache
+            .qsa_blocks
+            .as_ref()
+            .ok_or_else(|| shape("qsa", "missing qsa_blocks buffer"))?;
+        let pitch = (start_pos + n) / qsa.compress_ratio;
+        let stride = (keep + 1) * qsa.compress_ratio;
+        let tile = (qb.keys.len() / pitch).min(qb.selected.len() / stride);
+        if tile == 0 {
+            return Err(shape("qsa", "selection scratch can't hold a row"));
+        }
+        for r in (dense_end..n).step_by(tile) {
+            let rows = tile.min(n - r);
+            let selected = crate::qsa_select_rows(
                 cuda,
-                SparseQsaArgs {
-                    q_attn: q_normed,
-                    q_attn_offset: r * q_dim,
-                    qsa_q: Some((&qb.q_normed, s_idx * qsa_q_dim)),
-                    attn_out: attn,
-                    attn_out_offset: r * q_dim,
-                    attn_splits: &mut row_scratch.attn_splits,
-                    qsa,
-                    qs,
-                    cache,
-                    attention,
-                    pos: start_pos + r,
-                    n_head,
-                    softcap,
-                    epilogue: None,
-                },
+                &mut qb.keys,
+                &mut qb.selected,
+                &qb.q_normed,
+                (r - dense_end) * qsa.heads * qsa.head_dim,
+                blocks,
+                rows,
+                start_pos + r,
+                qsa.heads,
+                qsa.head_dim,
+                keep,
+                qsa.compress_ratio,
+            )?;
+            super::attention::attend_kv_storage_mixed_opts(
+                cuda,
+                q_normed,
+                r * q_dim,
+                attn,
+                r * q_dim,
+                &mut row_scratch.attn_splits,
+                &cache.storage,
+                keep * qsa.compress_ratio - 1,
+                0,
+                None,
+                Some(selected),
+                kv_stride,
+                attention.head_dim,
+                n_head,
+                attention.kv_heads,
+                cache.cache_len,
+                false,
+                attention.scale,
+                softcap,
+                None,
             )?;
         }
     } else if let Some(ranges_buf) = ranges
