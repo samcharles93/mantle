@@ -1,0 +1,175 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Fused decode (batch == 1) direct on-disk MCF K4 gate + up GEMV + SiLU/GELU.
+// Reads quantized activation xq/xs once for both gate and up projections.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint blocks_per_row;
+    uint super_blocks_per_row;
+    uint sub_off_u8;
+    uint data_off_u32;
+    uint act_type;
+} params;
+
+layout(std430, binding = 0) readonly buffer WGate {
+    uint w_gate[];
+};
+
+layout(std430, binding = 1) readonly buffer WUp {
+    uint w_up[];
+};
+
+layout(std430, binding = 2) readonly buffer ActQ {
+    uint xq[];
+};
+
+layout(std430, binding = 3) readonly buffer ActScales {
+    float xs[];
+};
+
+layout(std430, binding = 4) writeonly buffer Output {
+    float dst[];
+};
+
+shared float s_gate[4][32];
+shared float s_up[4][32];
+
+float read_f16_g(uint idx_u16) {
+    uint word = w_gate[idx_u16 >> 1u];
+    uint bits = ((idx_u16 & 1u) != 0u) ? (word >> 16u) : (word & 0xFFFFu);
+    return unpackHalf2x16(bits).x;
+}
+
+float read_f16_u(uint idx_u16) {
+    uint word = w_up[idx_u16 >> 1u];
+    uint bits = ((idx_u16 & 1u) != 0u) ? (word >> 16u) : (word & 0xFFFFu);
+    return unpackHalf2x16(bits).x;
+}
+
+uint read_u8_g(uint idx_u8) {
+    uint word = w_gate[idx_u8 >> 2u];
+    return (word >> (8u * (idx_u8 & 3u))) & 0xFFu;
+}
+
+uint read_u8_u(uint idx_u8) {
+    uint word = w_up[idx_u8 >> 2u];
+    return (word >> (8u * (idx_u8 & 3u))) & 0xFFu;
+}
+
+int sbyte(uint v, uint k) {
+    int b = int((v >> (8u * k)) & 0xFFu);
+    return (b << 24) >> 24;
+}
+
+int snibble(uint v, uint k) {
+    int n = int((v >> (4u * k)) & 0xFu);
+    return (n << 28) >> 28;
+}
+
+float apply_act(float g, float u, uint act_type) {
+    if (act_type == 0u) {
+        return (g / (1.0 + exp(-g))) * u;
+    }
+    float inner = 0.7978845608028654 * (g + 0.044715 * g * g * g);
+    return 0.5 * g * (1.0 + tanh(clamp(inner, -20.0, 20.0))) * u;
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint sg = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint row = wg * 4u + sg;
+    bool valid = row < params.rows;
+
+    float sum_g = 0.0;
+    float sum_u = 0.0;
+
+    if (valid) {
+        uint bpr = params.blocks_per_row;
+        uint sbpr = params.super_blocks_per_row;
+        uint row_sup_base = row * sbpr;
+        uint row_sub_base = params.sub_off_u8 + row * bpr;
+        uint row_data_u32 = params.data_off_u32 + row * bpr * 4u;
+
+        uint lane_blk = lane >> 2u;
+        uint lane_word = lane & 3u;
+
+        for (uint b0 = 0u; b0 < bpr; b0 += 8u) {
+            uint b = b0 + lane_blk;
+            if (b < bpr) {
+                uint qbase = b * 8u + lane_word * 2u;
+                uint x0 = xq[qbase];
+                uint x1 = xq[qbase + 1u];
+                float xsc = xs[b];
+                int xb0 = sbyte(x0, 0u);
+                int xb1 = sbyte(x0, 1u);
+                int xb2 = sbyte(x0, 2u);
+                int xb3 = sbyte(x0, 3u);
+                int xb4 = sbyte(x1, 0u);
+                int xb5 = sbyte(x1, 1u);
+                int xb6 = sbyte(x1, 2u);
+                int xb7 = sbyte(x1, 3u);
+
+                float sup_g = read_f16_g(row_sup_base + (b >> 3u));
+                uint u6_g = read_u8_g(row_sub_base + b) & 0x3Fu;
+                if (sup_g != 0.0 && u6_g != 0u) {
+                    uint pg = w_gate[row_data_u32 + b * 4u + lane_word];
+                    int idot_g = snibble(pg, 0u) * xb0
+                               + snibble(pg, 1u) * xb1
+                               + snibble(pg, 2u) * xb2
+                               + snibble(pg, 3u) * xb3
+                               + snibble(pg, 4u) * xb4
+                               + snibble(pg, 5u) * xb5
+                               + snibble(pg, 6u) * xb6
+                               + snibble(pg, 7u) * xb7;
+                    float ws_g = sup_g * (float(u6_g) / 32.0);
+                    sum_g += float(idot_g) * ws_g * xsc;
+                }
+
+                float sup_u = read_f16_u(row_sup_base + (b >> 3u));
+                uint u6_u = read_u8_u(row_sub_base + b) & 0x3Fu;
+                if (sup_u != 0.0 && u6_u != 0u) {
+                    uint pu = w_up[row_data_u32 + b * 4u + lane_word];
+                    int idot_u = snibble(pu, 0u) * xb0
+                               + snibble(pu, 1u) * xb1
+                               + snibble(pu, 2u) * xb2
+                               + snibble(pu, 3u) * xb3
+                               + snibble(pu, 4u) * xb4
+                               + snibble(pu, 5u) * xb5
+                               + snibble(pu, 6u) * xb6
+                               + snibble(pu, 7u) * xb7;
+                    float ws_u = sup_u * (float(u6_u) / 32.0);
+                    sum_u += float(idot_u) * ws_u * xsc;
+                }
+            }
+        }
+    }
+
+    float total_g = sum_g;
+    float total_u = sum_u;
+    if (gl_SubgroupSize == 32u) {
+        total_g = subgroupAdd(sum_g);
+        total_u = subgroupAdd(sum_u);
+    } else {
+        s_gate[sg][lane] = sum_g;
+        s_up[sg][lane] = sum_u;
+        barrier();
+        for (uint s = 16u; s > 0u; s >>= 1u) {
+            if (lane < s) {
+                s_gate[sg][lane] += s_gate[sg][lane + s];
+                s_up[sg][lane] += s_up[sg][lane + s];
+            }
+            barrier();
+        }
+        total_g = s_gate[sg][0];
+        total_u = s_up[sg][0];
+    }
+
+    if (valid && lane == 0u) {
+        dst[row] = apply_act(total_g, total_u, params.act_type);
+    }
+}

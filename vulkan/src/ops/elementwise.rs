@@ -253,3 +253,40 @@ pub fn argmax(
         label,
     )
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FfnActQuantParams {
+    pub cols: u32,
+    pub blocks_per_row: u32,
+    pub act_type: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ffn_act_quant_q8(
+    dev: &VulkanDevice,
+    reg: &PipelineRegistry,
+    cmd: &mut CommandRecorder,
+    gate: BufferSlice,
+    up: BufferSlice,
+    xq: BufferSlice,
+    xs: BufferSlice,
+    cols: u32,
+    is_gelu: bool,
+    label: Option<&'static str>,
+) -> Result<(), VulkanError> {
+    let bpr = cols.div_ceil(32);
+    let p = FfnActQuantParams {
+        cols,
+        blocks_per_row: bpr,
+        act_type: u32::from(is_gelu),
+    };
+    cmd.dispatch(
+        dev,
+        reg.get("ffn_act_quant_q8")?,
+        &[gate, up, xq, xs],
+        push_bytes(&p),
+        [bpr, 1, 1],
+        label,
+    )
+}

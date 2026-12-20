@@ -1,0 +1,140 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Fused decode (batch == 1) BF16 gate + up GEMV + SiLU/GELU activation.
+// Reads x once and computes dst[row] = act(dot(w_gate[row], x)) * dot(w_up[row], x).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint cols;
+    uint stride_u32;
+    uint act_type;
+} params;
+
+layout(std430, binding = 0) readonly buffer WGate {
+    uint w_gate[];
+};
+
+layout(std430, binding = 1) readonly buffer WUp {
+    uint w_up[];
+};
+
+layout(std430, binding = 2) readonly buffer Input {
+    float x[];
+};
+
+layout(std430, binding = 3) writeonly buffer Output {
+    float dst[];
+};
+
+shared float s_gate[4][32];
+shared float s_up[4][32];
+
+float apply_act(float g, float u, uint act_type) {
+    if (act_type == 0u) {
+        return (g / (1.0 + exp(-g))) * u;
+    }
+    float inner = 0.7978845608028654 * (g + 0.044715 * g * g * g);
+    return 0.5 * g * (1.0 + tanh(clamp(inner, -20.0, 20.0))) * u;
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint sg = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint row = wg * 4u + sg;
+    bool valid = row < params.rows;
+
+    float sum_g = 0.0;
+    float sum_u = 0.0;
+
+    if (valid) {
+        uint base = row * params.stride_u32;
+        uint full_pairs = params.cols >> 1u;
+
+        uint p = lane;
+        for (; p + 96u < full_pairs; p += 128u) {
+            uint p1 = p + 32u;
+            uint p2 = p + 64u;
+            uint p3 = p + 96u;
+
+            float x00 = x[2u * p];
+            float x01 = x[2u * p + 1u];
+            float x10 = x[2u * p1];
+            float x11 = x[2u * p1 + 1u];
+            float x20 = x[2u * p2];
+            float x21 = x[2u * p2 + 1u];
+            float x30 = x[2u * p3];
+            float x31 = x[2u * p3 + 1u];
+
+            uint g0 = w_gate[base + p];
+            uint g1 = w_gate[base + p1];
+            uint g2 = w_gate[base + p2];
+            uint g3 = w_gate[base + p3];
+            sum_g += uintBitsToFloat((g0 & 0xFFFFu) << 16u) * x00
+                   + uintBitsToFloat(g0 & 0xFFFF0000u) * x01;
+            sum_g += uintBitsToFloat((g1 & 0xFFFFu) << 16u) * x10
+                   + uintBitsToFloat(g1 & 0xFFFF0000u) * x11;
+            sum_g += uintBitsToFloat((g2 & 0xFFFFu) << 16u) * x20
+                   + uintBitsToFloat(g2 & 0xFFFF0000u) * x21;
+            sum_g += uintBitsToFloat((g3 & 0xFFFFu) << 16u) * x30
+                   + uintBitsToFloat(g3 & 0xFFFF0000u) * x31;
+
+            uint u0 = w_up[base + p];
+            uint u1 = w_up[base + p1];
+            uint u2 = w_up[base + p2];
+            uint u3 = w_up[base + p3];
+            sum_u += uintBitsToFloat((u0 & 0xFFFFu) << 16u) * x00
+                   + uintBitsToFloat(u0 & 0xFFFF0000u) * x01;
+            sum_u += uintBitsToFloat((u1 & 0xFFFFu) << 16u) * x10
+                   + uintBitsToFloat(u1 & 0xFFFF0000u) * x11;
+            sum_u += uintBitsToFloat((u2 & 0xFFFFu) << 16u) * x20
+                   + uintBitsToFloat(u2 & 0xFFFF0000u) * x21;
+            sum_u += uintBitsToFloat((u3 & 0xFFFFu) << 16u) * x30
+                   + uintBitsToFloat(u3 & 0xFFFF0000u) * x31;
+        }
+        for (; p < full_pairs; p += 32u) {
+            float x0 = x[2u * p];
+            float x1 = x[2u * p + 1u];
+            uint g = w_gate[base + p];
+            uint u = w_up[base + p];
+            sum_g += uintBitsToFloat((g & 0xFFFFu) << 16u) * x0
+                   + uintBitsToFloat(g & 0xFFFF0000u) * x1;
+            sum_u += uintBitsToFloat((u & 0xFFFFu) << 16u) * x0
+                   + uintBitsToFloat(u & 0xFFFF0000u) * x1;
+        }
+        if ((params.cols & 1u) != 0u && lane == 0u) {
+            float xl = x[params.cols - 1u];
+            uint g = w_gate[base + full_pairs];
+            uint u = w_up[base + full_pairs];
+            sum_g += uintBitsToFloat((g & 0xFFFFu) << 16u) * xl;
+            sum_u += uintBitsToFloat((u & 0xFFFFu) << 16u) * xl;
+        }
+    }
+
+    float total_g = sum_g;
+    float total_u = sum_u;
+    if (gl_SubgroupSize == 32u) {
+        total_g = subgroupAdd(sum_g);
+        total_u = subgroupAdd(sum_u);
+    } else {
+        s_gate[sg][lane] = sum_g;
+        s_up[sg][lane] = sum_u;
+        barrier();
+        for (uint s = 16u; s > 0u; s >>= 1u) {
+            if (lane < s) {
+                s_gate[sg][lane] += s_gate[sg][lane + s];
+                s_up[sg][lane] += s_up[sg][lane + s];
+            }
+            barrier();
+        }
+        total_g = s_gate[sg][0];
+        total_u = s_up[sg][0];
+    }
+
+    if (valid && lane == 0u) {
+        dst[row] = apply_act(total_g, total_u, params.act_type);
+    }
+}

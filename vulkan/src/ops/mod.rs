@@ -431,5 +431,48 @@ pub fn register_all_ops(dev: &VulkanDevice, reg: &mut PipelineRegistry) -> Resul
         size_of::<recurrent::DeltaNormParams>(),
     )?;
 
+    reg.register(
+        dev,
+        "qk_prep_decode",
+        spv!("qk_prep_decode"),
+        10,
+        size_of::<attention::QkPrepDecodeParams>(),
+    )?;
+    reg.register(
+        dev,
+        "ffn_act_quant_q8",
+        spv!("ffn_act_quant_q8"),
+        4,
+        size_of::<elementwise::FfnActQuantParams>(),
+    )?;
+    reg.register(
+        dev,
+        "bf16_gate_up_act",
+        spv!("bf16_gate_up_act"),
+        4,
+        size_of::<matmul::DenseGateUpParams>(),
+    )?;
+    reg.register(
+        dev,
+        "f16_gate_up_act",
+        spv!("f16_gate_up_act"),
+        4,
+        size_of::<matmul::DenseGateUpParams>(),
+    )?;
+    reg.register(
+        dev,
+        "q8_gate_up_act",
+        spv!("q8_gate_up_act"),
+        5,
+        size_of::<matmul::Q8GateUpParams>(),
+    )?;
+    reg.register(
+        dev,
+        "k4_gate_up_act",
+        spv!("k4_gate_up_act"),
+        5,
+        size_of::<matmul::K4GateUpParams>(),
+    )?;
+
     Ok(())
 }

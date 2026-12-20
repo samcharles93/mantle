@@ -1,0 +1,258 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Fused decode (batch == 1) Q/K RMSNorm + RoPE + K/V cache store (F16 or Q8).
+// Workgroup mapping:
+//   [0 .. n_heads):                       Q head -> optional RMSNorm -> optional RoPE -> q_buf
+//   [n_heads .. n_heads + n_kv_heads):    K head -> optional RMSNorm -> optional RoPE -> k_cache
+//   [n_heads + n_kv_heads .. +2*n_kv):    V head -> v_cache
+// Supports head_dim up to 512 (even for F16, multiple of 32 for Q8).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint half_rotary;
+    uint pos;
+    uint ring_len;
+    uint has_q_norm;
+    uint has_k_norm;
+    uint is_q8;
+    float eps;
+    float rope_attn_scale;
+} params;
+
+layout(std430, binding = 0) buffer QBuf {
+    float q[];
+};
+
+layout(std430, binding = 1) readonly buffer KBuf {
+    float k[];
+};
+
+layout(std430, binding = 2) readonly buffer VBuf {
+    float v[];
+};
+
+layout(std430, binding = 3) readonly buffer QNorm {
+    float q_norm[];
+};
+
+layout(std430, binding = 4) readonly buffer KNorm {
+    float k_norm[];
+};
+
+layout(std430, binding = 5) readonly buffer InvFreq {
+    float inv_freq[];
+};
+
+layout(std430, binding = 6) buffer KCache {
+    uint k_cache[];
+};
+
+layout(std430, binding = 7) writeonly buffer KScales {
+    float k_scales[];
+};
+
+layout(std430, binding = 8) buffer VCache {
+    uint v_cache[];
+};
+
+layout(std430, binding = 9) writeonly buffer VScales {
+    float v_scales[];
+};
+
+shared float s_buf[512];
+shared float s_red[128];
+shared int s_q[128];
+
+int round_half_away_from_zero(float val) {
+    float a = abs(val);
+    int r = int(floor(a + 0.5));
+    r = clamp(r, 0, 127);
+    return (val < 0.0) ? -r : r;
+}
+
+float reduce_sum_128(float val, uint tid) {
+    if (gl_SubgroupSize == 32u) {
+        float sg_sum = subgroupAdd(val);
+        uint grp = tid >> 5u;
+        uint lane = tid & 31u;
+        if (lane == 0u) {
+            s_red[grp] = sg_sum;
+        }
+        barrier();
+        return s_red[0] + s_red[1] + s_red[2] + s_red[3];
+    }
+    s_red[tid] = val;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_red[tid] += s_red[tid + s];
+        }
+        barrier();
+    }
+    return s_red[0];
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint head_dim = params.head_dim;
+
+    if (wg < params.n_heads) {
+        if (params.has_q_norm == 0u && params.half_rotary == 0u) {
+            return;
+        }
+        uint base = wg * head_dim;
+        float sum_sq = 0.0;
+        for (uint i = tid; i < head_dim; i += 128u) {
+            float val = q[base + i];
+            s_buf[i] = val;
+            sum_sq += val * val;
+        }
+        if (params.has_q_norm != 0u) {
+            float total_sq = reduce_sum_128(sum_sq, tid);
+            float inv_rms = inversesqrt(total_sq / float(head_dim) + params.eps);
+            for (uint i = tid; i < head_dim; i += 128u) {
+                s_buf[i] = s_buf[i] * inv_rms * q_norm[i];
+            }
+        }
+        if (params.half_rotary > 0u) {
+            barrier();
+            for (uint i = tid; i < params.half_rotary; i += 128u) {
+                float angle = float(params.pos) * inv_freq[i];
+                float c = cos(angle) * params.rope_attn_scale;
+                float s = sin(angle) * params.rope_attn_scale;
+                float x0 = s_buf[i];
+                float x1 = s_buf[i + params.half_rotary];
+                s_buf[i] = x0 * c - x1 * s;
+                s_buf[i + params.half_rotary] = x0 * s + x1 * c;
+            }
+            barrier();
+        }
+        for (uint i = tid; i < head_dim; i += 128u) {
+            q[base + i] = s_buf[i];
+        }
+        return;
+    }
+
+    uint kv_wg = wg - params.n_heads;
+    bool is_k = kv_wg < params.n_kv_heads;
+    uint kvh = is_k ? kv_wg : (kv_wg - params.n_kv_heads);
+    if (kvh >= params.n_kv_heads) {
+        return;
+    }
+
+    uint src_base = kvh * head_dim;
+    if (is_k) {
+        float sum_sq = 0.0;
+        for (uint i = tid; i < head_dim; i += 128u) {
+            float val = k[src_base + i];
+            s_buf[i] = val;
+            sum_sq += val * val;
+        }
+        if (params.has_k_norm != 0u) {
+            float total_sq = reduce_sum_128(sum_sq, tid);
+            float inv_rms = inversesqrt(total_sq / float(head_dim) + params.eps);
+            for (uint i = tid; i < head_dim; i += 128u) {
+                s_buf[i] = s_buf[i] * inv_rms * k_norm[i];
+            }
+        }
+        if (params.half_rotary > 0u) {
+            barrier();
+            for (uint i = tid; i < params.half_rotary; i += 128u) {
+                float angle = float(params.pos) * inv_freq[i];
+                float c = cos(angle) * params.rope_attn_scale;
+                float s = sin(angle) * params.rope_attn_scale;
+                float x0 = s_buf[i];
+                float x1 = s_buf[i + params.half_rotary];
+                s_buf[i] = x0 * c - x1 * s;
+                s_buf[i + params.half_rotary] = x0 * s + x1 * c;
+            }
+        }
+    } else {
+        for (uint i = tid; i < head_dim; i += 128u) {
+            s_buf[i] = v[src_base + i];
+        }
+    }
+    barrier();
+
+    uint kv_stride = params.n_kv_heads * head_dim;
+    uint slot = params.pos % params.ring_len;
+
+    if (params.is_q8 == 0u) {
+        uint half_dim = head_dim >> 1u;
+        uint dst_base_u32 = (slot * kv_stride + kvh * head_dim) >> 1u;
+        for (uint p = tid; p < half_dim; p += 128u) {
+            uint packed = packHalf2x16(vec2(s_buf[2u * p], s_buf[2u * p + 1u]));
+            if (is_k) {
+                k_cache[dst_base_u32 + p] = packed;
+            } else {
+                v_cache[dst_base_u32 + p] = packed;
+            }
+        }
+        return;
+    }
+
+    uint blocks_per_head = head_dim >> 5u;
+    uint blocks_per_row = kv_stride >> 5u;
+    uint grp = tid >> 5u;
+    uint lane = tid & 31u;
+
+    for (uint lb0 = 0u; lb0 < blocks_per_head; lb0 += 4u) {
+        uint lb = lb0 + grp;
+        bool in_range = lb < blocks_per_head;
+        float val = in_range ? s_buf[lb * 32u + lane] : 0.0;
+        float aval = abs(val);
+
+        float max_abs = 0.0;
+        if (gl_SubgroupSize == 32u) {
+            max_abs = subgroupMax(aval);
+        } else {
+            s_red[tid] = aval;
+            barrier();
+            for (uint s = 16u; s > 0u; s >>= 1u) {
+                if (lane < s) {
+                    s_red[tid] = max(s_red[tid], s_red[tid + s]);
+                }
+                barrier();
+            }
+            max_abs = s_red[grp * 32u];
+        }
+
+        float scale = (max_abs > 0.0) ? (max_abs / 127.0) : 0.0;
+        float inv = (max_abs > 0.0) ? (127.0 / max_abs) : 0.0;
+        int qv = (val == 0.0 || max_abs == 0.0) ? 0 : round_half_away_from_zero(val * inv);
+        s_q[tid] = qv & 0xFF;
+        barrier();
+
+        if (in_range) {
+            uint global_blk = kvh * blocks_per_head + lb;
+            if (lane < 8u) {
+                uint base = grp * 32u + lane * 4u;
+                uint packed = uint(s_q[base])
+                    | (uint(s_q[base + 1u]) << 8u)
+                    | (uint(s_q[base + 2u]) << 16u)
+                    | (uint(s_q[base + 3u]) << 24u);
+                uint dst_u32 = (slot * kv_stride + global_blk * 32u) >> 2u;
+                if (is_k) {
+                    k_cache[dst_u32 + lane] = packed;
+                } else {
+                    v_cache[dst_u32 + lane] = packed;
+                }
+            }
+            if (lane == 0u) {
+                uint scale_idx = slot * blocks_per_row + global_blk;
+                if (is_k) {
+                    k_scales[scale_idx] = scale;
+                } else {
+                    v_scales[scale_idx] = scale;
+                }
+            }
+        }
+        barrier();
+    }
+}

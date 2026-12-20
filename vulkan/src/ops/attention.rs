@@ -215,3 +215,73 @@ pub fn attn_prefill(
         label,
     )
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct QkPrepDecodeParams {
+    pub n_heads: u32,
+    pub n_kv_heads: u32,
+    pub head_dim: u32,
+    pub half_rotary: u32,
+    pub pos: u32,
+    pub ring_len: u32,
+    pub has_q_norm: u32,
+    pub has_k_norm: u32,
+    pub is_q8: u32,
+    pub eps: f32,
+    pub rope_attn_scale: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn qk_prep_decode(
+    dev: &VulkanDevice,
+    reg: &PipelineRegistry,
+    cmd: &mut CommandRecorder,
+    q: BufferSlice,
+    k: BufferSlice,
+    v: BufferSlice,
+    q_norm: Option<BufferSlice>,
+    k_norm: Option<BufferSlice>,
+    inv_freq: Option<BufferSlice>,
+    k_cache: BufferSlice,
+    k_scales: Option<BufferSlice>,
+    v_cache: BufferSlice,
+    v_scales: Option<BufferSlice>,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    half_rotary: u32,
+    pos: u32,
+    ring_len: u32,
+    is_q8: bool,
+    eps: f32,
+    rope_attn_scale: f32,
+    label: Option<&'static str>,
+) -> Result<(), VulkanError> {
+    let p = QkPrepDecodeParams {
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        half_rotary,
+        pos,
+        ring_len,
+        has_q_norm: u32::from(q_norm.is_some()),
+        has_k_norm: u32::from(k_norm.is_some()),
+        is_q8: u32::from(is_q8),
+        eps,
+        rope_attn_scale,
+    };
+    let qn = q_norm.unwrap_or(q);
+    let kn = k_norm.unwrap_or(k);
+    let inv = inv_freq.unwrap_or(q);
+    let ks = k_scales.unwrap_or(k_cache);
+    let vs = v_scales.unwrap_or(v_cache);
+    cmd.dispatch(
+        dev,
+        reg.get("qk_prep_decode")?,
+        &[q, k, v, qn, kn, inv, k_cache, ks, v_cache, vs],
+        push_bytes(&p),
+        [n_heads + 2 * n_kv_heads, 1, 1],
+        label,
+    )
+}

@@ -596,3 +596,151 @@ pub fn dispatch_gemm(
         ))),
     }
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DenseGateUpParams {
+    pub rows: u32,
+    pub cols: u32,
+    pub stride_u32: u32,
+    pub act_type: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Q8GateUpParams {
+    pub rows: u32,
+    pub blocks_per_row: u32,
+    pub data_off_u32: u32,
+    pub act_type: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct K4GateUpParams {
+    pub rows: u32,
+    pub blocks_per_row: u32,
+    pub super_blocks_per_row: u32,
+    pub sub_off_u8: u32,
+    pub data_off_u32: u32,
+    pub act_type: u32,
+}
+
+/// Returns true when `gate` and `up` weights can use a fused decode `gate_up_act` GEMV.
+pub fn can_fuse_gate_up_act(gate: &WeightMeta, up: &WeightMeta) -> bool {
+    if gate.dtype != up.dtype || gate.rows != up.rows || gate.cols != up.cols {
+        return false;
+    }
+    match gate.dtype {
+        DType::BF16 | DType::F16 => {
+            gate.stride_elems == up.stride_elems && gate.stride_elems.is_multiple_of(2)
+        }
+        DType::Q8 => gate.blocks_per_row == up.blocks_per_row && gate.data_off_u8 == up.data_off_u8,
+        DType::K4 => {
+            gate.blocks_per_row == up.blocks_per_row
+                && gate.super_blocks_per_row == up.super_blocks_per_row
+                && gate.sub_off_u8 == up.sub_off_u8
+                && gate.data_off_u8 == up.data_off_u8
+        }
+        _ => false,
+    }
+}
+
+/// Dispatches fused M=1 gate + up GEMV + SiLU/GELU activation into `dst`.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_gate_up_act(
+    dev: &VulkanDevice,
+    reg: &PipelineRegistry,
+    cmd: &mut CommandRecorder,
+    w_gate: BufferSlice,
+    gate_meta: &WeightMeta,
+    w_up: BufferSlice,
+    up_meta: &WeightMeta,
+    x: BufferSlice,
+    act_q: BufferSlice,
+    act_s: BufferSlice,
+    dst: BufferSlice,
+    is_gelu: bool,
+    label: Option<&'static str>,
+) -> Result<(), VulkanError> {
+    if !can_fuse_gate_up_act(gate_meta, up_meta) {
+        return Err(VulkanError::Unsupported(format!(
+            "incompatible gate/up weights ({:?} vs {:?}) for fused gate_up_act",
+            gate_meta.dtype, up_meta.dtype
+        )));
+    }
+    let groups = grid_2d(gate_meta.rows.div_ceil(4));
+    let act_type = u32::from(is_gelu);
+
+    match gate_meta.dtype {
+        DType::BF16 => {
+            let p = DenseGateUpParams {
+                rows: gate_meta.rows,
+                cols: gate_meta.cols,
+                stride_u32: gate_meta.stride_elems / 2,
+                act_type,
+            };
+            cmd.dispatch(
+                dev,
+                reg.get("bf16_gate_up_act")?,
+                &[w_gate, w_up, x, dst],
+                push_bytes(&p),
+                groups,
+                label,
+            )
+        }
+        DType::F16 => {
+            let p = DenseGateUpParams {
+                rows: gate_meta.rows,
+                cols: gate_meta.cols,
+                stride_u32: gate_meta.stride_elems / 2,
+                act_type,
+            };
+            cmd.dispatch(
+                dev,
+                reg.get("f16_gate_up_act")?,
+                &[w_gate, w_up, x, dst],
+                push_bytes(&p),
+                groups,
+                label,
+            )
+        }
+        DType::Q8 => {
+            let p = Q8GateUpParams {
+                rows: gate_meta.rows,
+                blocks_per_row: gate_meta.blocks_per_row,
+                data_off_u32: gate_meta.data_off_u8 / 4,
+                act_type,
+            };
+            cmd.dispatch(
+                dev,
+                reg.get("q8_gate_up_act")?,
+                &[w_gate, w_up, act_q, act_s, dst],
+                push_bytes(&p),
+                groups,
+                label,
+            )
+        }
+        DType::K4 => {
+            let p = K4GateUpParams {
+                rows: gate_meta.rows,
+                blocks_per_row: gate_meta.blocks_per_row,
+                super_blocks_per_row: gate_meta.super_blocks_per_row,
+                sub_off_u8: gate_meta.sub_off_u8,
+                data_off_u32: gate_meta.data_off_u8 / 4,
+                act_type,
+            };
+            cmd.dispatch(
+                dev,
+                reg.get("k4_gate_up_act")?,
+                &[w_gate, w_up, act_q, act_s, dst],
+                push_bytes(&p),
+                groups,
+                label,
+            )
+        }
+        other => Err(VulkanError::Unsupported(format!(
+            "fused gate_up_act dtype {other}"
+        ))),
+    }
+}

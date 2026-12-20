@@ -1,0 +1,91 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Fused decode (batch == 1) FFN activation + Q8 activation quantization (mode 0).
+// Computes act(gate[col]) * up[col] (act_type 0 = SiLU, 1 = GELU) and quantizes
+// each 32-element block directly into xq (8 x uint) and xs (absmax / 127.0).
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint cols;
+    uint blocks_per_row;
+    uint act_type;
+} params;
+
+layout(std430, binding = 0) readonly buffer Gate {
+    float gate[];
+};
+
+layout(std430, binding = 1) readonly buffer Up {
+    float up[];
+};
+
+layout(std430, binding = 2) writeonly buffer OutQ {
+    uint xq[];
+};
+
+layout(std430, binding = 3) writeonly buffer OutScales {
+    float xs[];
+};
+
+shared float s_abs[32];
+shared int s_q[32];
+
+int round_half_away_from_zero(float v) {
+    float a = abs(v);
+    int r = int(floor(a + 0.5));
+    r = clamp(r, 0, 127);
+    return (v < 0.0) ? -r : r;
+}
+
+float apply_act(float g, float u, uint act_type) {
+    if (act_type == 0u) {
+        return (g / (1.0 + exp(-g))) * u;
+    }
+    float inner = 0.7978845608028654 * (g + 0.044715 * g * g * g);
+    return 0.5 * g * (1.0 + tanh(clamp(inner, -20.0, 20.0))) * u;
+}
+
+void main() {
+    uint blk = gl_WorkGroupID.x;
+    if (blk >= params.blocks_per_row) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint col = blk * 32u + tid;
+    float val = (col < params.cols) ? apply_act(gate[col], up[col], params.act_type) : 0.0;
+    float aval = abs(val);
+
+    float max_abs = subgroupMax(aval);
+    if (gl_SubgroupSize < 32u) {
+        s_abs[tid] = aval;
+        barrier();
+        for (uint s = 16u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                s_abs[tid] = max(s_abs[tid], s_abs[tid + s]);
+            }
+            barrier();
+        }
+        max_abs = s_abs[0];
+    }
+
+    float scale = (max_abs > 0.0) ? (max_abs / 127.0) : 0.0;
+    float inv = (max_abs > 0.0) ? (127.0 / max_abs) : 0.0;
+    int q = (val == 0.0 || max_abs == 0.0) ? 0 : round_half_away_from_zero(val * inv);
+
+    s_q[tid] = q & 0xFF;
+    barrier();
+
+    if (tid < 8u) {
+        uint base = tid * 4u;
+        uint packed = uint(s_q[base])
+            | (uint(s_q[base + 1u]) << 8u)
+            | (uint(s_q[base + 2u]) << 16u)
+            | (uint(s_q[base + 3u]) << 24u);
+        xq[blk * 8u + tid] = packed;
+    }
+    if (tid == 0u) {
+        xs[blk] = scale;
+    }
+}

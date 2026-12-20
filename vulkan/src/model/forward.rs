@@ -6,12 +6,14 @@ use crate::as_bytes;
 use crate::as_bytes_mut;
 use crate::error::VulkanError;
 use crate::memory::BufferSlice;
-use crate::ops::attention::{attn_decode, attn_prefill, kv_store};
+use crate::ops::attention::{attn_decode, attn_prefill, kv_store, qk_prep_decode};
 use crate::ops::elementwise::{
-    add_bias, add_scaled, argmax, attn_gate_mul, gelu_mul, logit_softcap, round_bf16,
-    scale_inplace, silu_mul, split_q_gate,
+    add_bias, add_scaled, argmax, attn_gate_mul, ffn_act_quant_q8, gelu_mul, logit_softcap,
+    round_bf16, scale_inplace, silu_mul, split_q_gate,
 };
-use crate::ops::matmul::{dispatch_gemm, dispatch_gemv, quantize_act_q8};
+use crate::ops::matmul::{
+    can_fuse_gate_up_act, dispatch_gate_up_act, dispatch_gemm, dispatch_gemv, quantize_act_q8,
+};
 use crate::ops::norm_rope::{embed_gather, residual_add_rmsnorm, rmsnorm, rope};
 use crate::ops::recurrent::{deltanet_conv, deltanet_norm, deltanet_step, shortconv};
 
@@ -206,23 +208,27 @@ impl VulkanModel {
         )?;
         self.cmd.barrier(&self.dev);
 
+        let mut norm_precomputed = false;
         for idx in 0..self.layers.len() {
             let l = &self.layers[idx];
             let ffn_dim = l.ffn_up.meta.rows as usize;
 
-            rmsnorm(
-                &self.dev,
-                &self.reg,
-                &mut self.cmd,
-                self.scratch.hidden.as_slice(),
-                Some(l.attn_norm),
-                self.scratch.norm_buf.as_slice(),
-                batch_u32,
-                hidden_u32,
-                self.rms_epsilon,
-                Some("rmsnorm"),
-            )?;
-            self.cmd.barrier(&self.dev);
+            if !norm_precomputed {
+                rmsnorm(
+                    &self.dev,
+                    &self.reg,
+                    &mut self.cmd,
+                    self.scratch.hidden.as_slice(),
+                    Some(l.attn_norm),
+                    self.scratch.norm_buf.as_slice(),
+                    batch_u32,
+                    hidden_u32,
+                    self.rms_epsilon,
+                    Some("rmsnorm"),
+                )?;
+                self.cmd.barrier(&self.dev);
+            }
+            norm_precomputed = false;
 
             match &l.mixer {
                 LayerMixer::ShortConv(sc) => {
@@ -600,110 +606,152 @@ impl VulkanModel {
                         self.cmd.barrier(&self.dev);
                     }
 
-                    if let Some(q_norm) = attn.attn_q_norm {
-                        rmsnorm(
-                            &self.dev,
-                            &self.reg,
-                            &mut self.cmd,
-                            self.scratch.q_buf.as_slice(),
-                            Some(q_norm),
-                            self.scratch.q_buf.as_slice(),
-                            (batch * attn.head_count) as u32,
-                            attn.head_dim as u32,
-                            self.rms_epsilon,
-                            Some("qk_norm"),
-                        )?;
-                    }
-                    if let Some(k_norm) = attn.attn_k_norm {
-                        rmsnorm(
-                            &self.dev,
-                            &self.reg,
-                            &mut self.cmd,
-                            self.scratch.k_buf.as_slice(),
-                            Some(k_norm),
-                            self.scratch.k_buf.as_slice(),
-                            (batch * attn.head_kv) as u32,
-                            attn.head_dim as u32,
-                            self.rms_epsilon,
-                            Some("qk_norm"),
-                        )?;
-                    }
-                    if attn.attn_q_norm.is_some() || attn.attn_k_norm.is_some() {
-                        self.cmd.barrier(&self.dev);
-                    }
-
-                    if !attn.no_rope && attn.rope_half > 0 {
-                        rope(
-                            &self.dev,
-                            &self.reg,
-                            &mut self.cmd,
-                            self.scratch.q_buf.as_slice(),
-                            attn.rope_inv_freq,
-                            batch_u32,
-                            attn.head_count as u32,
-                            attn.head_dim as u32,
-                            attn.rope_half as u32,
-                            pos_start,
-                            attn.rope_attn_scale,
-                            Some("rope"),
-                        )?;
-                        rope(
-                            &self.dev,
-                            &self.reg,
-                            &mut self.cmd,
-                            self.scratch.k_buf.as_slice(),
-                            attn.rope_inv_freq,
-                            batch_u32,
-                            attn.head_kv as u32,
-                            attn.head_dim as u32,
-                            attn.rope_half as u32,
-                            pos_start,
-                            attn.rope_attn_scale,
-                            Some("rope"),
-                        )?;
-                        self.cmd.barrier(&self.dev);
-                    }
-
-                    let v_src = if attn.value_from_key {
-                        self.scratch.k_buf.as_slice()
-                    } else {
-                        self.scratch.v_buf.as_slice()
-                    };
-
                     let kv_owner = attn.shared_kv_source.unwrap_or(idx);
                     let kv = self.kv_caches[kv_owner]
                         .as_ref()
                         .expect("kv owner has cache");
-                    if attn.shared_kv_source.is_none() {
-                        kv_store(
+
+                    let can_fuse_qk_prep = batch == 1
+                        && attn.shared_kv_source.is_none()
+                        && !attn.value_from_key
+                        && attn.head_dim <= 512
+                        && attn.head_dim.is_multiple_of(2)
+                        && (!kv.is_q8 || attn.head_dim.is_multiple_of(32));
+
+                    if can_fuse_qk_prep {
+                        let half_rotary = if attn.no_rope {
+                            0
+                        } else {
+                            attn.rope_half as u32
+                        };
+                        qk_prep_decode(
                             &self.dev,
                             &self.reg,
                             &mut self.cmd,
+                            self.scratch.q_buf.as_slice(),
                             self.scratch.k_buf.as_slice(),
+                            self.scratch.v_buf.as_slice(),
+                            attn.attn_q_norm,
+                            attn.attn_k_norm,
+                            (half_rotary > 0).then_some(attn.rope_inv_freq),
                             kv.k_data.as_slice(),
                             kv.k_scales.as_ref().map(|b| b.as_slice()),
-                            batch_u32,
-                            kv.kv_stride as u32,
-                            pos_start,
-                            kv.ring_len as u32,
-                            kv.is_q8,
-                            Some("kv_store"),
-                        )?;
-                        kv_store(
-                            &self.dev,
-                            &self.reg,
-                            &mut self.cmd,
-                            v_src,
                             kv.v_data.as_slice(),
                             kv.v_scales.as_ref().map(|b| b.as_slice()),
-                            batch_u32,
-                            kv.kv_stride as u32,
+                            attn.head_count as u32,
+                            attn.head_kv as u32,
+                            attn.head_dim as u32,
+                            half_rotary,
                             pos_start,
                             kv.ring_len as u32,
                             kv.is_q8,
-                            Some("kv_store"),
+                            self.rms_epsilon,
+                            attn.rope_attn_scale,
+                            Some("qk_prep_decode"),
                         )?;
                         self.cmd.barrier(&self.dev);
+                    } else {
+                        if let Some(q_norm) = attn.attn_q_norm {
+                            rmsnorm(
+                                &self.dev,
+                                &self.reg,
+                                &mut self.cmd,
+                                self.scratch.q_buf.as_slice(),
+                                Some(q_norm),
+                                self.scratch.q_buf.as_slice(),
+                                (batch * attn.head_count) as u32,
+                                attn.head_dim as u32,
+                                self.rms_epsilon,
+                                Some("qk_norm"),
+                            )?;
+                        }
+                        if let Some(k_norm) = attn.attn_k_norm {
+                            rmsnorm(
+                                &self.dev,
+                                &self.reg,
+                                &mut self.cmd,
+                                self.scratch.k_buf.as_slice(),
+                                Some(k_norm),
+                                self.scratch.k_buf.as_slice(),
+                                (batch * attn.head_kv) as u32,
+                                attn.head_dim as u32,
+                                self.rms_epsilon,
+                                Some("qk_norm"),
+                            )?;
+                        }
+                        if attn.attn_q_norm.is_some() || attn.attn_k_norm.is_some() {
+                            self.cmd.barrier(&self.dev);
+                        }
+
+                        if !attn.no_rope && attn.rope_half > 0 {
+                            rope(
+                                &self.dev,
+                                &self.reg,
+                                &mut self.cmd,
+                                self.scratch.q_buf.as_slice(),
+                                attn.rope_inv_freq,
+                                batch_u32,
+                                attn.head_count as u32,
+                                attn.head_dim as u32,
+                                attn.rope_half as u32,
+                                pos_start,
+                                attn.rope_attn_scale,
+                                Some("rope"),
+                            )?;
+                            rope(
+                                &self.dev,
+                                &self.reg,
+                                &mut self.cmd,
+                                self.scratch.k_buf.as_slice(),
+                                attn.rope_inv_freq,
+                                batch_u32,
+                                attn.head_kv as u32,
+                                attn.head_dim as u32,
+                                attn.rope_half as u32,
+                                pos_start,
+                                attn.rope_attn_scale,
+                                Some("rope"),
+                            )?;
+                            self.cmd.barrier(&self.dev);
+                        }
+
+                        let v_src = if attn.value_from_key {
+                            self.scratch.k_buf.as_slice()
+                        } else {
+                            self.scratch.v_buf.as_slice()
+                        };
+
+                        if attn.shared_kv_source.is_none() {
+                            kv_store(
+                                &self.dev,
+                                &self.reg,
+                                &mut self.cmd,
+                                self.scratch.k_buf.as_slice(),
+                                kv.k_data.as_slice(),
+                                kv.k_scales.as_ref().map(|b| b.as_slice()),
+                                batch_u32,
+                                kv.kv_stride as u32,
+                                pos_start,
+                                kv.ring_len as u32,
+                                kv.is_q8,
+                                Some("kv_store"),
+                            )?;
+                            kv_store(
+                                &self.dev,
+                                &self.reg,
+                                &mut self.cmd,
+                                v_src,
+                                kv.v_data.as_slice(),
+                                kv.v_scales.as_ref().map(|b| b.as_slice()),
+                                batch_u32,
+                                kv.kv_stride as u32,
+                                pos_start,
+                                kv.ring_len as u32,
+                                kv.is_q8,
+                                Some("kv_store"),
+                            )?;
+                            self.cmd.barrier(&self.dev);
+                        }
                     }
 
                     if batch == 1 {
@@ -854,6 +902,13 @@ impl VulkanModel {
             )?;
             self.cmd.barrier(&self.dev);
 
+            let is_gelu = l.ffn_activation == FfnAct::Gelu;
+            let fuse_gate_up = batch == 1
+                && !l.round_activations_bf16
+                && can_fuse_gate_up_act(&l.ffn_gate.meta, &l.ffn_up.meta);
+            let fuse_act_quant =
+                batch == 1 && !l.round_activations_bf16 && l.ffn_down.meta.is_quant();
+
             if batch == 1 && (l.ffn_gate.meta.is_quant() || l.ffn_up.meta.is_quant()) {
                 quantize_act_q8(
                     &self.dev,
@@ -869,82 +924,134 @@ impl VulkanModel {
                 )?;
                 self.cmd.barrier(&self.dev);
             }
-            project_linear(
-                &self.dev,
-                &self.reg,
-                &mut self.cmd,
-                &l.ffn_gate,
-                self.scratch.norm_buf.as_slice(),
-                self.scratch.act_q.as_slice(),
-                self.scratch.act_s.as_slice(),
-                self.scratch.ffn_gate.as_slice(),
-                batch_u32,
-                Some("ffn_gate"),
-            )?;
-            project_linear(
-                &self.dev,
-                &self.reg,
-                &mut self.cmd,
-                &l.ffn_up,
-                self.scratch.norm_buf.as_slice(),
-                self.scratch.act_q.as_slice(),
-                self.scratch.act_s.as_slice(),
-                self.scratch.ffn_up.as_slice(),
-                batch_u32,
-                Some("ffn_up"),
-            )?;
-            self.cmd.barrier(&self.dev);
 
-            let ffn_elems = (batch * ffn_dim) as u32;
-            match l.ffn_activation {
-                FfnAct::Silu => silu_mul(
+            if fuse_gate_up {
+                dispatch_gate_up_act(
                     &self.dev,
                     &self.reg,
                     &mut self.cmd,
-                    self.scratch.ffn_gate.as_slice(),
-                    self.scratch.ffn_up.as_slice(),
-                    self.scratch.ffn_gate.as_slice(),
-                    ffn_elems,
-                    Some("ffn_act"),
-                )?,
-                FfnAct::Gelu => gelu_mul(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    self.scratch.ffn_gate.as_slice(),
-                    self.scratch.ffn_up.as_slice(),
-                    self.scratch.ffn_gate.as_slice(),
-                    ffn_elems,
-                    Some("ffn_act"),
-                )?,
-            }
-            if l.round_activations_bf16 {
-                self.cmd.barrier(&self.dev);
-                round_bf16(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    self.scratch.ffn_gate.as_slice(),
-                    ffn_elems,
-                    Some("round_bf16"),
-                )?;
-            }
-            self.cmd.barrier(&self.dev);
-
-            if batch == 1 && l.ffn_down.meta.is_quant() {
-                quantize_act_q8(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    self.scratch.ffn_gate.as_slice(),
+                    l.ffn_gate.slice,
+                    &l.ffn_gate.meta,
+                    l.ffn_up.slice,
+                    &l.ffn_up.meta,
+                    self.scratch.norm_buf.as_slice(),
                     self.scratch.act_q.as_slice(),
                     self.scratch.act_s.as_slice(),
-                    1,
-                    ffn_dim as u32,
-                    0,
-                    Some("quantize_act"),
+                    self.scratch.ffn_gate.as_slice(),
+                    is_gelu,
+                    Some("ffn_gate_up_act"),
                 )?;
                 self.cmd.barrier(&self.dev);
+
+                if l.ffn_down.meta.is_quant() {
+                    quantize_act_q8(
+                        &self.dev,
+                        &self.reg,
+                        &mut self.cmd,
+                        self.scratch.ffn_gate.as_slice(),
+                        self.scratch.act_q.as_slice(),
+                        self.scratch.act_s.as_slice(),
+                        1,
+                        ffn_dim as u32,
+                        0,
+                        Some("quantize_act"),
+                    )?;
+                    self.cmd.barrier(&self.dev);
+                }
+            } else {
+                project_linear(
+                    &self.dev,
+                    &self.reg,
+                    &mut self.cmd,
+                    &l.ffn_gate,
+                    self.scratch.norm_buf.as_slice(),
+                    self.scratch.act_q.as_slice(),
+                    self.scratch.act_s.as_slice(),
+                    self.scratch.ffn_gate.as_slice(),
+                    batch_u32,
+                    Some("ffn_gate"),
+                )?;
+                project_linear(
+                    &self.dev,
+                    &self.reg,
+                    &mut self.cmd,
+                    &l.ffn_up,
+                    self.scratch.norm_buf.as_slice(),
+                    self.scratch.act_q.as_slice(),
+                    self.scratch.act_s.as_slice(),
+                    self.scratch.ffn_up.as_slice(),
+                    batch_u32,
+                    Some("ffn_up"),
+                )?;
+                self.cmd.barrier(&self.dev);
+
+                if fuse_act_quant {
+                    ffn_act_quant_q8(
+                        &self.dev,
+                        &self.reg,
+                        &mut self.cmd,
+                        self.scratch.ffn_gate.as_slice(),
+                        self.scratch.ffn_up.as_slice(),
+                        self.scratch.act_q.as_slice(),
+                        self.scratch.act_s.as_slice(),
+                        ffn_dim as u32,
+                        is_gelu,
+                        Some("ffn_act_quant"),
+                    )?;
+                    self.cmd.barrier(&self.dev);
+                } else {
+                    let ffn_elems = (batch * ffn_dim) as u32;
+                    match l.ffn_activation {
+                        FfnAct::Silu => silu_mul(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.ffn_gate.as_slice(),
+                            self.scratch.ffn_up.as_slice(),
+                            self.scratch.ffn_gate.as_slice(),
+                            ffn_elems,
+                            Some("ffn_act"),
+                        )?,
+                        FfnAct::Gelu => gelu_mul(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.ffn_gate.as_slice(),
+                            self.scratch.ffn_up.as_slice(),
+                            self.scratch.ffn_gate.as_slice(),
+                            ffn_elems,
+                            Some("ffn_act"),
+                        )?,
+                    }
+                    if l.round_activations_bf16 {
+                        self.cmd.barrier(&self.dev);
+                        round_bf16(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.ffn_gate.as_slice(),
+                            ffn_elems,
+                            Some("round_bf16"),
+                        )?;
+                    }
+                    self.cmd.barrier(&self.dev);
+
+                    if batch == 1 && l.ffn_down.meta.is_quant() {
+                        quantize_act_q8(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.ffn_gate.as_slice(),
+                            self.scratch.act_q.as_slice(),
+                            self.scratch.act_s.as_slice(),
+                            1,
+                            ffn_dim as u32,
+                            0,
+                            Some("quantize_act"),
+                        )?;
+                        self.cmd.barrier(&self.dev);
+                    }
+                }
             }
             project_linear(
                 &self.dev,
@@ -960,46 +1067,89 @@ impl VulkanModel {
             )?;
             self.cmd.barrier(&self.dev);
 
-            if let Some(post_ffn) = l.post_ffn_norm {
-                rmsnorm(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    self.scratch.ffn_down.as_slice(),
-                    Some(post_ffn),
-                    self.scratch.ffn_down.as_slice(),
-                    batch_u32,
-                    hidden_u32,
-                    self.post_norm_eps,
-                    Some("post_norm"),
-                )?;
-                self.cmd.barrier(&self.dev);
-            }
-
-            add_scaled(
-                &self.dev,
-                &self.reg,
-                &mut self.cmd,
-                self.scratch.hidden.as_slice(),
-                self.scratch.ffn_down.as_slice(),
-                self.scratch.hidden.as_slice(),
-                (batch * self.hidden) as u32,
-                self.residual_scale,
-                Some("res_add"),
-            )?;
-            if l.layer_scale != 0.0 && l.layer_scale != 1.0 {
-                self.cmd.barrier(&self.dev);
-                scale_inplace(
+            let can_fuse_res =
+                l.post_ffn_norm.is_none() && (l.layer_scale == 0.0 || l.layer_scale == 1.0);
+            if can_fuse_res && idx + 1 < self.layers.len() {
+                let next_attn_norm = self.layers[idx + 1].attn_norm;
+                residual_add_rmsnorm(
                     &self.dev,
                     &self.reg,
                     &mut self.cmd,
                     self.scratch.hidden.as_slice(),
-                    (batch * self.hidden) as u32,
-                    l.layer_scale,
-                    Some("layer_scale"),
+                    self.scratch.ffn_down.as_slice(),
+                    next_attn_norm,
+                    self.scratch.norm_buf.as_slice(),
+                    batch_u32,
+                    hidden_u32,
+                    self.rms_epsilon,
+                    self.residual_scale,
+                    Some("res_attn_norm"),
                 )?;
+                self.cmd.barrier(&self.dev);
+                norm_precomputed = true;
+            } else if can_fuse_res
+                && idx + 1 == self.layers.len()
+                && batch == 1
+                && logits_mode != LogitsMode::None
+            {
+                residual_add_rmsnorm(
+                    &self.dev,
+                    &self.reg,
+                    &mut self.cmd,
+                    self.scratch.hidden.as_slice(),
+                    self.scratch.ffn_down.as_slice(),
+                    self.output_norm,
+                    self.scratch.norm_buf.as_slice(),
+                    1,
+                    hidden_u32,
+                    self.rms_epsilon,
+                    self.residual_scale,
+                    Some("res_output_norm"),
+                )?;
+                self.cmd.barrier(&self.dev);
+                norm_precomputed = true;
+            } else {
+                if let Some(post_ffn) = l.post_ffn_norm {
+                    rmsnorm(
+                        &self.dev,
+                        &self.reg,
+                        &mut self.cmd,
+                        self.scratch.ffn_down.as_slice(),
+                        Some(post_ffn),
+                        self.scratch.ffn_down.as_slice(),
+                        batch_u32,
+                        hidden_u32,
+                        self.post_norm_eps,
+                        Some("post_norm"),
+                    )?;
+                    self.cmd.barrier(&self.dev);
+                }
+
+                add_scaled(
+                    &self.dev,
+                    &self.reg,
+                    &mut self.cmd,
+                    self.scratch.hidden.as_slice(),
+                    self.scratch.ffn_down.as_slice(),
+                    self.scratch.hidden.as_slice(),
+                    (batch * self.hidden) as u32,
+                    self.residual_scale,
+                    Some("res_add"),
+                )?;
+                if l.layer_scale != 0.0 && l.layer_scale != 1.0 {
+                    self.cmd.barrier(&self.dev);
+                    scale_inplace(
+                        &self.dev,
+                        &self.reg,
+                        &mut self.cmd,
+                        self.scratch.hidden.as_slice(),
+                        (batch * self.hidden) as u32,
+                        l.layer_scale,
+                        Some("layer_scale"),
+                    )?;
+                }
+                self.cmd.barrier(&self.dev);
             }
-            self.cmd.barrier(&self.dev);
         }
 
         let result = match logits_mode {
@@ -1008,37 +1158,38 @@ impl VulkanModel {
                 Vec::new()
             }
             LogitsMode::LastRow | LogitsMode::AllRows | LogitsMode::GreedyArgmax => {
-                let (out_rows, hidden_slice) = if logits_mode == LogitsMode::AllRows {
-                    (
-                        batch,
+                let out_rows = if logits_mode == LogitsMode::AllRows {
+                    batch
+                } else {
+                    1
+                };
+                if !norm_precomputed {
+                    let hidden_slice = if logits_mode == LogitsMode::AllRows {
                         self.scratch
                             .hidden
                             .as_slice()
-                            .subslice(0, (batch * self.hidden * 4) as u64)?,
-                    )
-                } else {
-                    (
-                        1,
+                            .subslice(0, (batch * self.hidden * 4) as u64)?
+                    } else {
                         self.scratch.hidden.as_slice().subslice(
                             ((batch - 1) * self.hidden * 4) as u64,
                             (self.hidden * 4) as u64,
-                        )?,
-                    )
-                };
+                        )?
+                    };
 
-                rmsnorm(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    hidden_slice,
-                    Some(self.output_norm),
-                    self.scratch.norm_buf.as_slice(),
-                    out_rows as u32,
-                    hidden_u32,
-                    self.rms_epsilon,
-                    Some("output_norm"),
-                )?;
-                self.cmd.barrier(&self.dev);
+                    rmsnorm(
+                        &self.dev,
+                        &self.reg,
+                        &mut self.cmd,
+                        hidden_slice,
+                        Some(self.output_norm),
+                        self.scratch.norm_buf.as_slice(),
+                        out_rows as u32,
+                        hidden_u32,
+                        self.rms_epsilon,
+                        Some("output_norm"),
+                    )?;
+                    self.cmd.barrier(&self.dev);
+                }
 
                 if out_rows == 1 && self.output_head.meta.is_quant() {
                     quantize_act_q8(

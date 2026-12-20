@@ -6,12 +6,15 @@ use mantle_kernels::gemm::quant_act::{QuantOutputs, quantize_activation_blocks};
 use mantle_vulkan::cmd::CommandRecorder;
 use mantle_vulkan::context::VulkanDevice;
 use mantle_vulkan::memory::{DEFAULT_STAGING_BYTES, DeviceBuffer, StagingBuffer};
-use mantle_vulkan::ops::attention::{attn_decode, attn_prefill, kv_store};
+use mantle_vulkan::ops::attention::{attn_decode, attn_prefill, kv_store, qk_prep_decode};
 use mantle_vulkan::ops::elementwise::{
-    ARGMAX_STAGE1_GROUPS, add, add_bias, add_scaled, argmax, attn_gate_mul, gelu_mul,
-    logit_softcap, round_bf16, scale_inplace, silu_mul, split_q_gate,
+    ARGMAX_STAGE1_GROUPS, add, add_bias, add_scaled, argmax, attn_gate_mul, ffn_act_quant_q8,
+    gelu_mul, logit_softcap, round_bf16, scale_inplace, silu_mul, split_q_gate,
 };
-use mantle_vulkan::ops::matmul::{WeightMeta, dispatch_gemm, dispatch_gemv, quantize_act_q8};
+use mantle_vulkan::ops::matmul::{
+    WeightMeta, can_fuse_gate_up_act, dispatch_gate_up_act, dispatch_gemm, dispatch_gemv,
+    quantize_act_q8,
+};
 use mantle_vulkan::ops::norm_rope::{embed_gather, residual_add_rmsnorm, rmsnorm, rope};
 use mantle_vulkan::ops::register_all_ops;
 use mantle_vulkan::pipeline::PipelineRegistry;
@@ -1214,6 +1217,593 @@ fn kv_store_attn_decode_and_prefill_match_cpu() {
                 "is_q8={is_q8} splits={splits} vs cpu diff {}",
                 max_abs_diff(&got_dec, &want)
             );
+        }
+    }
+}
+
+#[test]
+fn qk_prep_decode_matches_unfused_f16_and_q8() {
+    let Some(mut h) = Harness::new() else {
+        return;
+    };
+    let n_heads = 4usize;
+    let n_kv = 2usize;
+    let head_dim = 256usize;
+    let half_rotary = 64usize;
+    let kv_stride = n_kv * head_dim;
+    let ring_len = 32usize;
+    let pos = 37u32;
+    let eps = 1e-6f32;
+    let rope_scale = 1.15f32;
+
+    let q_in: Vec<f32> = (0..n_heads * head_dim)
+        .map(|i| ((i * 29 % 83) as f32 - 41.0) * 0.04)
+        .collect();
+    let k_in: Vec<f32> = (0..kv_stride)
+        .map(|i| ((i * 37 % 79) as f32 - 39.0) * 0.04)
+        .collect();
+    let v_in: Vec<f32> = (0..kv_stride)
+        .map(|i| ((i * 19 % 71) as f32 - 35.0) * 0.04)
+        .collect();
+    let q_norm: Vec<f32> = (0..head_dim)
+        .map(|i| 0.6 + ((i * 13 % 17) as f32) * 0.05)
+        .collect();
+    let k_norm: Vec<f32> = (0..head_dim)
+        .map(|i| 0.7 + ((i * 11 % 19) as f32) * 0.04)
+        .collect();
+    let inv_freq: Vec<f32> = (0..half_rotary)
+        .map(|i| 1.0 / 10_000.0f32.powf(2.0 * i as f32 / (2.0 * half_rotary as f32)))
+        .collect();
+
+    let buf_qn = h.upload(&q_norm);
+    let buf_kn = h.upload(&k_norm);
+    let buf_inv = h.upload(&inv_freq);
+
+    for is_q8 in [false, true] {
+        let data_bytes = if is_q8 {
+            ring_len * kv_stride
+        } else {
+            ring_len * kv_stride * 2
+        };
+        let scales_bytes = if is_q8 {
+            ring_len * (kv_stride / 32) * 4
+        } else {
+            16
+        };
+
+        // Fused qk_prep_decode
+        let buf_qf = h.upload(&q_in);
+        let buf_kf = h.upload(&k_in);
+        let buf_vf = h.upload(&v_in);
+        let kc_f = h.alloc(data_bytes);
+        let ks_f = h.alloc(scales_bytes);
+        let vc_f = h.alloc(data_bytes);
+        let vs_f = h.alloc(scales_bytes);
+
+        h.cmd.begin(&h.dev).unwrap();
+        h.cmd.fill_buffer(&h.dev, kc_f.as_slice(), 0);
+        h.cmd.fill_buffer(&h.dev, vc_f.as_slice(), 0);
+        h.cmd.fill_buffer(&h.dev, ks_f.as_slice(), 0);
+        h.cmd.fill_buffer(&h.dev, vs_f.as_slice(), 0);
+        h.cmd.transfer_to_compute_barrier(&h.dev);
+        qk_prep_decode(
+            &h.dev,
+            &h.reg,
+            &mut h.cmd,
+            buf_qf.as_slice(),
+            buf_kf.as_slice(),
+            buf_vf.as_slice(),
+            Some(buf_qn.as_slice()),
+            Some(buf_kn.as_slice()),
+            Some(buf_inv.as_slice()),
+            kc_f.as_slice(),
+            is_q8.then_some(ks_f.as_slice()),
+            vc_f.as_slice(),
+            is_q8.then_some(vs_f.as_slice()),
+            n_heads as u32,
+            n_kv as u32,
+            head_dim as u32,
+            half_rotary as u32,
+            pos,
+            ring_len as u32,
+            is_q8,
+            eps,
+            rope_scale,
+            None,
+        )
+        .unwrap();
+        h.cmd.submit_and_wait(&h.dev).unwrap();
+
+        // Unfused reference: rmsnorm + rope + kv_store
+        let buf_qr = h.upload(&q_in);
+        let buf_kr = h.upload(&k_in);
+        let buf_vr = h.upload(&v_in);
+        let kc_r = h.alloc(data_bytes);
+        let ks_r = h.alloc(scales_bytes);
+        let vc_r = h.alloc(data_bytes);
+        let vs_r = h.alloc(scales_bytes);
+
+        h.cmd.begin(&h.dev).unwrap();
+        h.cmd.fill_buffer(&h.dev, kc_r.as_slice(), 0);
+        h.cmd.fill_buffer(&h.dev, vc_r.as_slice(), 0);
+        h.cmd.fill_buffer(&h.dev, ks_r.as_slice(), 0);
+        h.cmd.fill_buffer(&h.dev, vs_r.as_slice(), 0);
+        h.cmd.transfer_to_compute_barrier(&h.dev);
+        rmsnorm(
+            &h.dev,
+            &h.reg,
+            &mut h.cmd,
+            buf_qr.as_slice(),
+            Some(buf_qn.as_slice()),
+            buf_qr.as_slice(),
+            n_heads as u32,
+            head_dim as u32,
+            eps,
+            None,
+        )
+        .unwrap();
+        rmsnorm(
+            &h.dev,
+            &h.reg,
+            &mut h.cmd,
+            buf_kr.as_slice(),
+            Some(buf_kn.as_slice()),
+            buf_kr.as_slice(),
+            n_kv as u32,
+            head_dim as u32,
+            eps,
+            None,
+        )
+        .unwrap();
+        h.cmd.barrier(&h.dev);
+        rope(
+            &h.dev,
+            &h.reg,
+            &mut h.cmd,
+            buf_qr.as_slice(),
+            buf_inv.as_slice(),
+            1,
+            n_heads as u32,
+            head_dim as u32,
+            half_rotary as u32,
+            pos,
+            rope_scale,
+            None,
+        )
+        .unwrap();
+        rope(
+            &h.dev,
+            &h.reg,
+            &mut h.cmd,
+            buf_kr.as_slice(),
+            buf_inv.as_slice(),
+            1,
+            n_kv as u32,
+            head_dim as u32,
+            half_rotary as u32,
+            pos,
+            rope_scale,
+            None,
+        )
+        .unwrap();
+        h.cmd.barrier(&h.dev);
+        kv_store(
+            &h.dev,
+            &h.reg,
+            &mut h.cmd,
+            buf_kr.as_slice(),
+            kc_r.as_slice(),
+            is_q8.then_some(ks_r.as_slice()),
+            1,
+            kv_stride as u32,
+            pos,
+            ring_len as u32,
+            is_q8,
+            None,
+        )
+        .unwrap();
+        kv_store(
+            &h.dev,
+            &h.reg,
+            &mut h.cmd,
+            buf_vr.as_slice(),
+            vc_r.as_slice(),
+            is_q8.then_some(vs_r.as_slice()),
+            1,
+            kv_stride as u32,
+            pos,
+            ring_len as u32,
+            is_q8,
+            None,
+        )
+        .unwrap();
+        h.cmd.submit_and_wait(&h.dev).unwrap();
+
+        let mut got_q = vec![0.0f32; n_heads * head_dim];
+        let mut ref_q = vec![0.0f32; n_heads * head_dim];
+        h.download(&buf_qf, &mut got_q);
+        h.download(&buf_qr, &mut ref_q);
+        let q_diff = max_abs_diff(&got_q, &ref_q);
+        assert!(q_diff < 1e-5, "is_q8={is_q8} q diff {q_diff}");
+        // Discrimination: q actually changed under norm + RoPE.
+        assert!(max_abs_diff(&got_q, &q_in) > 0.1);
+
+        if is_q8 {
+            let mut got_kc = vec![0i8; data_bytes];
+            let mut ref_kc = vec![0i8; data_bytes];
+            let mut got_vc = vec![0i8; data_bytes];
+            let mut ref_vc = vec![0i8; data_bytes];
+            let mut got_ks = vec![0.0f32; scales_bytes / 4];
+            let mut ref_ks = vec![0.0f32; scales_bytes / 4];
+            let mut got_vs = vec![0.0f32; scales_bytes / 4];
+            let mut ref_vs = vec![0.0f32; scales_bytes / 4];
+            h.download(&kc_f, &mut got_kc);
+            h.download(&kc_r, &mut ref_kc);
+            h.download(&vc_f, &mut got_vc);
+            h.download(&vc_r, &mut ref_vc);
+            h.download(&ks_f, &mut got_ks);
+            h.download(&ks_r, &mut ref_ks);
+            h.download(&vs_f, &mut got_vs);
+            h.download(&vs_r, &mut ref_vs);
+
+            assert!(max_abs_diff(&got_ks, &ref_ks) < 1e-5, "q8 k_scales");
+            assert!(max_abs_diff(&got_vs, &ref_vs) < 1e-6, "q8 v_scales");
+            assert_eq!(got_vc, ref_vc, "q8 v_cache exact parity");
+            let max_kq_err = got_kc
+                .iter()
+                .zip(&ref_kc)
+                .map(|(&a, &b)| (i32::from(a) - i32::from(b)).abs())
+                .max()
+                .unwrap_or(0);
+            assert!(max_kq_err <= 1, "q8 k_cache max err {max_kq_err}");
+            assert!(got_ks.iter().any(|&s| s > 0.0));
+        } else {
+            let mut got_kc = vec![0u16; data_bytes / 2];
+            let mut ref_kc = vec![0u16; data_bytes / 2];
+            let mut got_vc = vec![0u16; data_bytes / 2];
+            let mut ref_vc = vec![0u16; data_bytes / 2];
+            h.download(&kc_f, &mut got_kc);
+            h.download(&kc_r, &mut ref_kc);
+            h.download(&vc_f, &mut got_vc);
+            h.download(&vc_r, &mut ref_vc);
+
+            assert_eq!(got_vc, ref_vc, "f16 v_cache exact parity");
+            let max_kf_err = got_kc
+                .iter()
+                .zip(&ref_kc)
+                .map(|(&a, &b)| (fp16_to_f32(a) - fp16_to_f32(b)).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_kf_err < 1e-3, "f16 k_cache err {max_kf_err}");
+            assert!(got_kc.iter().any(|&u| u != 0));
+        }
+    }
+
+    // No-norm / no-RoPE path: q must remain unchanged while K and V store cleanly.
+    let data_bytes = ring_len * kv_stride * 2;
+    let buf_q0 = h.upload(&q_in);
+    let buf_k0 = h.upload(&k_in);
+    let buf_v0 = h.upload(&v_in);
+    let kc0 = h.alloc(data_bytes);
+    let vc0 = h.alloc(data_bytes);
+    h.cmd.begin(&h.dev).unwrap();
+    h.cmd.fill_buffer(&h.dev, kc0.as_slice(), 0);
+    h.cmd.fill_buffer(&h.dev, vc0.as_slice(), 0);
+    h.cmd.transfer_to_compute_barrier(&h.dev);
+    qk_prep_decode(
+        &h.dev,
+        &h.reg,
+        &mut h.cmd,
+        buf_q0.as_slice(),
+        buf_k0.as_slice(),
+        buf_v0.as_slice(),
+        None,
+        None,
+        None,
+        kc0.as_slice(),
+        None,
+        vc0.as_slice(),
+        None,
+        n_heads as u32,
+        n_kv as u32,
+        head_dim as u32,
+        0,
+        pos,
+        ring_len as u32,
+        false,
+        eps,
+        1.0,
+        None,
+    )
+    .unwrap();
+    h.cmd.submit_and_wait(&h.dev).unwrap();
+    let mut got_q0 = vec![0.0f32; n_heads * head_dim];
+    h.download(&buf_q0, &mut got_q0);
+    assert_eq!(got_q0, q_in, "no-norm/no-rope q_buf must stay unchanged");
+}
+
+#[test]
+fn ffn_act_quant_q8_matches_unfused_silu_and_gelu() {
+    let Some(mut h) = Harness::new() else {
+        return;
+    };
+    let cols = 256usize;
+    let bpr = cols / 32;
+    let gate: Vec<f32> = (0..cols)
+        .map(|i| ((i * 43 % 199) as f32 - 99.0) * 0.03)
+        .collect();
+    let up: Vec<f32> = (0..cols)
+        .map(|i| ((i * 29 % 173) as f32 - 86.0) * 0.03)
+        .collect();
+
+    let buf_g = h.upload(&gate);
+    let buf_u = h.upload(&up);
+    let buf_xq_f = h.alloc(bpr * 32);
+    let buf_xs_f = h.alloc(bpr * 4);
+    let buf_tmp = h.alloc(cols * 4);
+    let buf_xq_r = h.alloc(bpr * 32);
+    let buf_xs_r = h.alloc(bpr * 4);
+
+    let mut silu_q = Vec::new();
+    for is_gelu in [false, true] {
+        h.cmd.begin(&h.dev).unwrap();
+        ffn_act_quant_q8(
+            &h.dev,
+            &h.reg,
+            &mut h.cmd,
+            buf_g.as_slice(),
+            buf_u.as_slice(),
+            buf_xq_f.as_slice(),
+            buf_xs_f.as_slice(),
+            cols as u32,
+            is_gelu,
+            None,
+        )
+        .unwrap();
+        h.cmd.submit_and_wait(&h.dev).unwrap();
+
+        h.cmd.begin(&h.dev).unwrap();
+        if is_gelu {
+            gelu_mul(
+                &h.dev,
+                &h.reg,
+                &mut h.cmd,
+                buf_g.as_slice(),
+                buf_u.as_slice(),
+                buf_tmp.as_slice(),
+                cols as u32,
+                None,
+            )
+            .unwrap();
+        } else {
+            silu_mul(
+                &h.dev,
+                &h.reg,
+                &mut h.cmd,
+                buf_g.as_slice(),
+                buf_u.as_slice(),
+                buf_tmp.as_slice(),
+                cols as u32,
+                None,
+            )
+            .unwrap();
+        }
+        h.cmd.barrier(&h.dev);
+        quantize_act_q8(
+            &h.dev,
+            &h.reg,
+            &mut h.cmd,
+            buf_tmp.as_slice(),
+            buf_xq_r.as_slice(),
+            buf_xs_r.as_slice(),
+            1,
+            cols as u32,
+            0,
+            None,
+        )
+        .unwrap();
+        h.cmd.submit_and_wait(&h.dev).unwrap();
+
+        let mut got_q = vec![0i8; bpr * 32];
+        let mut ref_q = vec![0i8; bpr * 32];
+        let mut got_s = vec![0.0f32; bpr];
+        let mut ref_s = vec![0.0f32; bpr];
+        h.download(&buf_xq_f, &mut got_q);
+        h.download(&buf_xq_r, &mut ref_q);
+        h.download(&buf_xs_f, &mut got_s);
+        h.download(&buf_xs_r, &mut ref_s);
+
+        assert!(
+            max_abs_diff(&got_s, &ref_s) < 1e-6,
+            "is_gelu={is_gelu} scales"
+        );
+        assert_eq!(got_q, ref_q, "is_gelu={is_gelu} q8 bytes");
+        assert!(got_s.iter().any(|&s| s > 0.0));
+        if !is_gelu {
+            silu_q = got_q;
+        } else {
+            // Discrimination: GELU differs from SiLU.
+            assert_ne!(got_q, silu_q);
+        }
+    }
+}
+
+#[test]
+fn gate_up_act_matches_unfused_all_dtypes() {
+    let Some(mut h) = Harness::new() else {
+        return;
+    };
+    let rows = 67usize;
+    let cols = 256usize;
+    let bpr = cols / 32;
+    let x: Vec<f32> = (0..cols)
+        .map(|i| ((i * 53 % 197) as f32 - 98.0) * 0.015)
+        .collect();
+    let buf_x = h.upload(&x);
+    let buf_xq = h.alloc(bpr * 32);
+    let buf_xs = h.alloc(bpr * 4);
+
+    h.cmd.begin(&h.dev).unwrap();
+    quantize_act_q8(
+        &h.dev,
+        &h.reg,
+        &mut h.cmd,
+        buf_x.as_slice(),
+        buf_xq.as_slice(),
+        buf_xs.as_slice(),
+        1,
+        cols as u32,
+        0,
+        None,
+    )
+    .unwrap();
+    h.cmd.submit_and_wait(&h.dev).unwrap();
+
+    // Dense BF16 and F16 fixtures
+    let wg_f32: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i * 17 % 43) as f32 - 21.0) * 0.025)
+        .collect();
+    let wu_f32: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i * 23 % 47) as f32 - 23.0) * 0.025)
+        .collect();
+    let wg_bf16: Vec<u16> = wg_f32.iter().map(|&v| bf16_from_f32(v)).collect();
+    let wu_bf16: Vec<u16> = wu_f32.iter().map(|&v| bf16_from_f32(v)).collect();
+    let wg_f16: Vec<u16> = wg_f32.iter().map(|&v| fp16_from_f32(v)).collect();
+    let wu_f16: Vec<u16> = wu_f32.iter().map(|&v| fp16_from_f32(v)).collect();
+
+    // Quantized Q8 and K4 fixtures with distinct gate/up weights
+    let (q8_g, q8_meta) = build_quant_fixture(rows, cols, DType::Q8);
+    let mut q8_u = q8_g.clone();
+    for b in &mut q8_u[q8_meta.data_off_u8 as usize..] {
+        *b ^= 0x5A;
+    }
+    let (k4_g, k4_meta) = build_quant_fixture(rows, cols, DType::K4);
+    let mut k4_u = k4_g.clone();
+    for b in &mut k4_u[k4_meta.data_off_u8 as usize..] {
+        *b ^= 0x3C;
+    }
+
+    let cases: Vec<(DeviceBuffer, WeightMeta, DeviceBuffer, WeightMeta)> = vec![
+        (
+            h.upload(&wg_bf16),
+            WeightMeta::dense(DType::BF16, rows, cols, cols),
+            h.upload(&wu_bf16),
+            WeightMeta::dense(DType::BF16, rows, cols, cols),
+        ),
+        (
+            h.upload(&wg_f16),
+            WeightMeta::dense(DType::F16, rows, cols, cols),
+            h.upload(&wu_f16),
+            WeightMeta::dense(DType::F16, rows, cols, cols),
+        ),
+        (h.upload(&q8_g), q8_meta, h.upload(&q8_u), q8_meta),
+        (h.upload(&k4_g), k4_meta, h.upload(&k4_u), k4_meta),
+    ];
+
+    assert!(!can_fuse_gate_up_act(&cases[0].1, &cases[1].3));
+
+    let buf_fused = h.alloc(rows * 4);
+    let buf_ref_g = h.alloc(rows * 4);
+    let buf_ref_u = h.alloc(rows * 4);
+
+    for (bw_g, meta_g, bw_u, meta_u) in &cases {
+        assert!(can_fuse_gate_up_act(meta_g, meta_u));
+        let mut silu_out = Vec::new();
+        for is_gelu in [false, true] {
+            h.cmd.begin(&h.dev).unwrap();
+            dispatch_gate_up_act(
+                &h.dev,
+                &h.reg,
+                &mut h.cmd,
+                bw_g.as_slice(),
+                meta_g,
+                bw_u.as_slice(),
+                meta_u,
+                buf_x.as_slice(),
+                buf_xq.as_slice(),
+                buf_xs.as_slice(),
+                buf_fused.as_slice(),
+                is_gelu,
+                None,
+            )
+            .unwrap();
+            h.cmd.submit_and_wait(&h.dev).unwrap();
+
+            h.cmd.begin(&h.dev).unwrap();
+            dispatch_gemv(
+                &h.dev,
+                &h.reg,
+                &mut h.cmd,
+                bw_g.as_slice(),
+                meta_g,
+                buf_x.as_slice(),
+                buf_xq.as_slice(),
+                buf_xs.as_slice(),
+                buf_ref_g.as_slice(),
+                false,
+                None,
+            )
+            .unwrap();
+            dispatch_gemv(
+                &h.dev,
+                &h.reg,
+                &mut h.cmd,
+                bw_u.as_slice(),
+                meta_u,
+                buf_x.as_slice(),
+                buf_xq.as_slice(),
+                buf_xs.as_slice(),
+                buf_ref_u.as_slice(),
+                false,
+                None,
+            )
+            .unwrap();
+            h.cmd.barrier(&h.dev);
+            if is_gelu {
+                gelu_mul(
+                    &h.dev,
+                    &h.reg,
+                    &mut h.cmd,
+                    buf_ref_g.as_slice(),
+                    buf_ref_u.as_slice(),
+                    buf_ref_g.as_slice(),
+                    rows as u32,
+                    None,
+                )
+                .unwrap();
+            } else {
+                silu_mul(
+                    &h.dev,
+                    &h.reg,
+                    &mut h.cmd,
+                    buf_ref_g.as_slice(),
+                    buf_ref_u.as_slice(),
+                    buf_ref_g.as_slice(),
+                    rows as u32,
+                    None,
+                )
+                .unwrap();
+            }
+            h.cmd.submit_and_wait(&h.dev).unwrap();
+
+            let mut got = vec![0.0f32; rows];
+            let mut want = vec![0.0f32; rows];
+            h.download(&buf_fused, &mut got);
+            h.download(&buf_ref_g, &mut want);
+
+            let diff = max_abs_diff(&got, &want);
+            let max_w = want.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+            let tol = 1e-4 * max_w + 1e-4;
+            assert!(
+                diff <= tol,
+                "{:?} is_gelu={is_gelu} diff {diff} > tol {tol}",
+                meta_g.dtype
+            );
+            assert!(want.iter().any(|v| v.abs() > 1e-2));
+            if !is_gelu {
+                silu_out = got;
+            } else {
+                assert!(max_abs_diff(&got, &silu_out) > 1e-3);
+            }
         }
     }
 }
