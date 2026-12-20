@@ -79,7 +79,7 @@ impl EventStream {
     }
 
     pub(crate) async fn next_event(&mut self) -> Option<StreamEvent> {
-        self.rx.recv().await
+        std::future::poll_fn(|cx| Pin::new(&mut *self).poll_next(cx)).await
     }
 }
 
@@ -87,7 +87,13 @@ impl Stream for EventStream {
     type Item = StreamEvent;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx)
+        let event = self.rx.poll_recv(cx);
+        if let Poll::Ready(Some(item)) = &event
+            && let Some(line) = item.log_summary()
+        {
+            crate::style::notice(&line);
+        }
+        event
     }
 }
 
@@ -116,6 +122,27 @@ pub(crate) enum StreamEvent {
     ToolCalls(Vec<ToolCall>),
     Done(GenerateOutcome),
     Error(ApiError),
+}
+
+impl StreamEvent {
+    // Error messages can contain request text. Log only the stable code.
+    fn log_summary(&self) -> Option<String> {
+        match self {
+            Self::Done(o) => Some(format!(
+                "serve: {:?} {} | prompt {} ({} cached) {:.1} tok/s | gen {} {:.1} tok/s | {}",
+                o.model,
+                o.backend,
+                o.input_tokens,
+                o.cached_tokens,
+                o.prompt_tps,
+                o.output_tokens,
+                o.gen_tps,
+                o.stop_reason
+            )),
+            Self::Error(e) => Some(format!("serve: error {} {}", e.status.as_u16(), e.code)),
+            _ => None,
+        }
+    }
 }
 
 /// Final summary emitted when a [`GenerateJob`] finishes.
@@ -2210,6 +2237,37 @@ pub(crate) mod tests {
             pool.shutdown();
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    #[test]
+    fn generation_logs_only_terminal_metadata() {
+        let delta = StreamEvent::TextDelta("private output".into());
+        assert!(delta.log_summary().is_none());
+        let error = StreamEvent::Error(ApiError::invalid_request("bad_input", "private prompt"));
+        assert_eq!(
+            error.log_summary().as_deref(),
+            Some("serve: error 400 bad_input")
+        );
+        let done = StreamEvent::Done(GenerateOutcome {
+            model: "model-a".into(),
+            backend: "cuda".into(),
+            text: "private output".into(),
+            reasoning: "private reasoning".into(),
+            tool_calls: vec![],
+            stop_reason: "stop",
+            input_tokens: 120,
+            cached_tokens: 100,
+            output_tokens: 8,
+            reasoning_tokens: 3,
+            prompt_tps: 3200.0,
+            gen_tps: 140.5,
+        });
+        assert_eq!(
+            done.log_summary().as_deref(),
+            Some(
+                "serve: \"model-a\" cuda | prompt 120 (100 cached) 3200.0 tok/s | gen 8 140.5 tok/s | stop"
+            )
+        );
     }
 
     #[test]
