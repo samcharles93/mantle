@@ -17,7 +17,10 @@ fn main() {
                 return;
             }
         };
-        println!("instance version: {:?}", entry.try_enumerate_instance_version());
+        println!(
+            "instance version: {:?}",
+            entry.try_enumerate_instance_version()
+        );
 
         let app = vk::ApplicationInfo::default()
             .application_name(c"mantle-probe")

@@ -1,19 +1,46 @@
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Shaders compiled to SPIR-V and included by `src/lib.rs`.
-const SHADERS: [&str; 2] = ["f32_matvec", "k4_matvec"];
+fn needs_vulkan12(source: &str) -> bool {
+    source.contains("GL_EXT_integer_dot_product")
+        || source.contains("GL_KHR_cooperative_matrix")
+        || source.contains("GL_KHR_shader_subgroup")
+        || source.contains("GL_EXT_shader_explicit_arithmetic_types")
+        || source.contains("GL_EXT_shader_16bit_storage")
+        || source.contains("GL_EXT_shader_8bit_storage")
+        || source.contains("target-env: vulkan1.2")
+}
 
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
-    for name in SHADERS {
-        let shader_src = PathBuf::from(format!("shaders/{name}.comp"));
+    let shader_dir = PathBuf::from("shaders");
+    println!("cargo:rerun-if-changed={}", shader_dir.display());
+
+    let mut entries: Vec<PathBuf> = fs::read_dir(&shader_dir)
+        .expect("failed to read shaders/")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "comp"))
+        .collect();
+    entries.sort();
+
+    for shader_src in entries {
         println!("cargo:rerun-if-changed={}", shader_src.display());
-        let spv_out = out_dir.join(format!("{name}.spv"));
+        let stem = shader_src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .expect("valid utf8 shader filename");
+        let source = fs::read_to_string(&shader_src).expect("read shader source");
+        let target_env = if needs_vulkan12(&source) {
+            "--target-env=vulkan1.2"
+        } else {
+            "--target-env=vulkan1.1"
+        };
+        let spv_out = out_dir.join(format!("{stem}.spv"));
         let status = Command::new("glslc")
             .args([
-                "--target-env=vulkan1.1",
+                target_env,
                 "-O",
                 shader_src.to_str().expect("valid utf8 shader path"),
                 "-o",
@@ -21,6 +48,6 @@ fn main() {
             ])
             .status()
             .expect("failed to invoke glslc; install shaderc / glslc to build mantle-vulkan");
-        assert!(status.success(), "glslc failed on {name} with {status}");
+        assert!(status.success(), "glslc failed on {stem} with {status}");
     }
 }
