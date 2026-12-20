@@ -32,22 +32,49 @@ fn main() {
             .and_then(|s| s.to_str())
             .expect("valid utf8 shader filename");
         let source = fs::read_to_string(&shader_src).expect("read shader source");
-        let target_env = if needs_vulkan12(&source) {
-            "--target-env=vulkan1.2"
-        } else {
-            "--target-env=vulkan1.1"
-        };
         let spv_out = out_dir.join(format!("{stem}.spv"));
-        let status = Command::new("glslc")
-            .args([
-                target_env,
-                "-O",
-                shader_src.to_str().expect("valid utf8 shader path"),
-                "-o",
-                spv_out.to_str().expect("valid utf8 output path"),
-            ])
-            .status()
-            .expect("failed to invoke glslc; install shaderc / glslc to build mantle-vulkan");
-        assert!(status.success(), "glslc failed on {stem} with {status}");
+        let status = if source.contains("GL_KHR_cooperative_matrix") {
+            let st = Command::new("glslangValidator")
+                .args([
+                    "-V",
+                    "--target-env",
+                    "vulkan1.3",
+                    shader_src.to_str().expect("valid utf8 shader path"),
+                    "-o",
+                    spv_out.to_str().expect("valid utf8 output path"),
+                ])
+                .status()
+                .expect("failed to invoke glslangValidator; install glslang-tools to build mantle-vulkan");
+            assert!(st.success(), "glslangValidator failed on {stem} with {st}");
+            Command::new("spirv-opt")
+                .args([
+                    "-O",
+                    spv_out.to_str().expect("valid utf8 output path"),
+                    "-o",
+                    spv_out.to_str().expect("valid utf8 output path"),
+                ])
+                .status()
+                .expect("failed to invoke spirv-opt; install spirv-tools to build mantle-vulkan")
+        } else {
+            let target_env = if needs_vulkan12(&source) {
+                "--target-env=vulkan1.2"
+            } else {
+                "--target-env=vulkan1.1"
+            };
+            Command::new("glslc")
+                .args([
+                    target_env,
+                    "-O",
+                    shader_src.to_str().expect("valid utf8 shader path"),
+                    "-o",
+                    spv_out.to_str().expect("valid utf8 output path"),
+                ])
+                .status()
+                .expect("failed to invoke glslc; install shaderc / glslc to build mantle-vulkan")
+        };
+        assert!(
+            status.success(),
+            "shader compiler failed on {stem} with {status}"
+        );
     }
 }

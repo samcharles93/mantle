@@ -36,6 +36,7 @@ pub struct DeviceCaps {
     pub float16: bool,
     pub int8: bool,
     pub float64: bool,
+    pub vulkan_memory_model: bool,
     pub push_descriptors: bool,
     pub memory_budget: bool,
     pub coop_matrix_bf16: Option<CoopMatrixShape>,
@@ -154,6 +155,7 @@ impl VulkanDevice {
         let mut f_8bit = vk::PhysicalDevice8BitStorageFeatures::default();
         let mut f_f16_i8 = vk::PhysicalDeviceShaderFloat16Int8Features::default();
         let mut f_coop = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+        let mut f_mem_model = vk::PhysicalDeviceVulkanMemoryModelFeatures::default();
 
         let mut features2 = vk::PhysicalDeviceFeatures2::default();
         if has_int_dot {
@@ -171,6 +173,9 @@ impl VulkanDevice {
         if has_coop_mat {
             features2 = features2.push_next(&mut f_coop);
         }
+        if device_api >= vk::API_VERSION_1_2 {
+            features2 = features2.push_next(&mut f_mem_model);
+        }
         unsafe { instance.get_physical_device_features2(physical_device, &mut features2) };
         let base_features = features2.features;
 
@@ -180,7 +185,14 @@ impl VulkanDevice {
         let float16 = has_f16_i8 && f_f16_i8.shader_float16 == vk::TRUE;
         let int8 = has_f16_i8 && f_f16_i8.shader_int8 == vk::TRUE;
         let float64 = base_features.shader_float64 == vk::TRUE;
-        let coop_matrix_supported = has_coop_mat && f_coop.cooperative_matrix == vk::TRUE;
+        let vulkan_memory_model = device_api >= vk::API_VERSION_1_2
+            && f_mem_model.vulkan_memory_model == vk::TRUE
+            && f_mem_model.vulkan_memory_model_device_scope == vk::TRUE;
+        let coop_matrix_supported = has_coop_mat
+            && f_coop.cooperative_matrix == vk::TRUE
+            && vulkan_memory_model
+            && float16
+            && storage_16bit;
 
         let mut enabled_exts: Vec<*const i8> = Vec::new();
         if has_push_desc {
@@ -225,6 +237,9 @@ impl VulkanDevice {
             .shader_int8(int8);
         let mut en_coop = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default()
             .cooperative_matrix(coop_matrix_supported);
+        let mut en_mem_model = vk::PhysicalDeviceVulkanMemoryModelFeatures::default()
+            .vulkan_memory_model(vulkan_memory_model)
+            .vulkan_memory_model_device_scope(vulkan_memory_model);
 
         let priorities = [1.0f32];
         let queue_info = [vk::DeviceQueueCreateInfo::default()
@@ -249,6 +264,9 @@ impl VulkanDevice {
         }
         if coop_matrix_supported {
             device_info = device_info.push_next(&mut en_coop);
+        }
+        if vulkan_memory_model {
+            device_info = device_info.push_next(&mut en_mem_model);
         }
 
         let device = unsafe { instance.create_device(physical_device, &device_info, None) }
@@ -308,6 +326,7 @@ impl VulkanDevice {
             float16,
             int8,
             float64,
+            vulkan_memory_model,
             push_descriptors: has_push_desc,
             memory_budget: has_mem_budget,
             coop_matrix_bf16,

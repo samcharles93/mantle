@@ -547,7 +547,11 @@ fn tiled_gemm_all_formats_match_cpu() {
             let xr = &a[r * k..(r + 1) * k];
             cpu_quant_matvec_f32(&mut want_row, &qmat, xr);
             let diff = max_abs_diff(&got[r * n..(r + 1) * n], &want_row);
-            assert!(diff < 2e-2, "{dtype} gemm row {r} diff {diff}");
+            let max_w = want_row.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+            assert!(
+                diff < 3e-3 * max_w + 2e-2,
+                "{dtype} gemm row {r} diff {diff} (max_w={max_w})"
+            );
         }
     }
 }

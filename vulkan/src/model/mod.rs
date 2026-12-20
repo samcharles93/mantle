@@ -26,7 +26,7 @@ use kv_cache::KvCacheLayer;
 use resident::DeviceWeight;
 
 /// Maximum tokens per batched prefill / verify chunk.
-pub(crate) const PREFILL_CHUNK: usize = 256;
+pub(crate) const PREFILL_CHUNK: usize = 512;
 /// Maximum tokens in a speculative verify block (`forward_block`).
 pub(crate) const MAX_VERIFY_BLOCK: usize = 32;
 /// Maximum Flash-Decoding split-KV partitions.

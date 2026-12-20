@@ -177,6 +177,67 @@ pub fn register_all_ops(dev: &VulkanDevice, reg: &mut PipelineRegistry) -> Resul
         size_of::<matmul::Nq4GemmParams>(),
     )?;
 
+    if dev.caps.coop_matrix_f16
+        == Some(crate::context::CoopMatrixShape {
+            m: 16,
+            n: 16,
+            k: 16,
+        })
+        && dev.caps.subgroup_size == 32
+        && dev.caps.vulkan_memory_model
+        && dev.caps.float16
+    {
+        reg.register(
+            dev,
+            "f16_gemm_coop",
+            spv!("f16_gemm_coop"),
+            3,
+            size_of::<matmul::DenseGemmParams>(),
+        )?;
+        reg.register(
+            dev,
+            "bf16_gemm_coop",
+            spv!("bf16_gemm_coop"),
+            3,
+            size_of::<matmul::DenseGemmParams>(),
+        )?;
+        reg.register(
+            dev,
+            "q8_gemm_coop",
+            spv!("q8_gemm_coop"),
+            3,
+            size_of::<matmul::Q8Q4GemmParams>(),
+        )?;
+        reg.register(
+            dev,
+            "k4_gemm_coop",
+            spv!("k4_gemm_coop"),
+            3,
+            size_of::<matmul::K4K6GemmParams>(),
+        )?;
+        reg.register(
+            dev,
+            "q4_gemm_coop",
+            spv!("q4_gemm_coop"),
+            3,
+            size_of::<matmul::Q8Q4GemmParams>(),
+        )?;
+        reg.register(
+            dev,
+            "k6_gemm_coop",
+            spv!("k6_gemm_coop"),
+            3,
+            size_of::<matmul::K4K6GemmParams>(),
+        )?;
+        reg.register(
+            dev,
+            "nq4_gemm_coop",
+            spv!("nq4_gemm_coop"),
+            3,
+            size_of::<matmul::Nq4GemmParams>(),
+        )?;
+    }
+
     reg.register(
         dev,
         "embed_gather",

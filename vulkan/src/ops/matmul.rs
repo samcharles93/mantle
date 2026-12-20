@@ -398,6 +398,15 @@ pub fn dispatch_gemm(
 ) -> Result<(), VulkanError> {
     let groups = [meta.rows.div_ceil(64), m.div_ceil(64), 1];
     let acc = u32::from(accumulate);
+    let select_gemm =
+        |base: &str, coop: &str| -> Result<&crate::pipeline::ComputePipeline, VulkanError> {
+            if m >= 16
+                && let Ok(p) = reg.get(coop)
+            {
+                return Ok(p);
+            }
+            reg.get(base)
+        };
 
     match meta.dtype {
         DType::F32 => {
@@ -427,7 +436,7 @@ pub fn dispatch_gemm(
             };
             cmd.dispatch(
                 dev,
-                reg.get("bf16_gemm")?,
+                select_gemm("bf16_gemm", "bf16_gemm_coop")?,
                 &[w, a, c],
                 push_bytes(&p),
                 groups,
@@ -444,7 +453,7 @@ pub fn dispatch_gemm(
             };
             cmd.dispatch(
                 dev,
-                reg.get("f16_gemm")?,
+                select_gemm("f16_gemm", "f16_gemm_coop")?,
                 &[w, a, c],
                 push_bytes(&p),
                 groups,
@@ -462,7 +471,7 @@ pub fn dispatch_gemm(
             };
             cmd.dispatch(
                 dev,
-                reg.get("q8_gemm")?,
+                select_gemm("q8_gemm", "q8_gemm_coop")?,
                 &[w, a, c],
                 push_bytes(&p),
                 groups,
@@ -480,7 +489,7 @@ pub fn dispatch_gemm(
             };
             cmd.dispatch(
                 dev,
-                reg.get("q4_gemm")?,
+                select_gemm("q4_gemm", "q4_gemm_coop")?,
                 &[w, a, c],
                 push_bytes(&p),
                 groups,
@@ -500,7 +509,7 @@ pub fn dispatch_gemm(
             };
             cmd.dispatch(
                 dev,
-                reg.get("k4_gemm")?,
+                select_gemm("k4_gemm", "k4_gemm_coop")?,
                 &[w, a, c],
                 push_bytes(&p),
                 groups,
@@ -520,7 +529,7 @@ pub fn dispatch_gemm(
             };
             cmd.dispatch(
                 dev,
-                reg.get("k6_gemm")?,
+                select_gemm("k6_gemm", "k6_gemm_coop")?,
                 &[w, a, c],
                 push_bytes(&p),
                 groups,
@@ -540,7 +549,7 @@ pub fn dispatch_gemm(
             };
             cmd.dispatch(
                 dev,
-                reg.get("nq4_gemm")?,
+                select_gemm("nq4_gemm", "nq4_gemm_coop")?,
                 &[w, a, c],
                 push_bytes(&p),
                 groups,
