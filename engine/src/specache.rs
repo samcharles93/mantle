@@ -1678,6 +1678,153 @@ mod tests {
         cache
     }
 
+    const RING_KV_HEADS: usize = 1;
+    const RING_HEAD_DIM: usize = 32;
+    const RING_N_HEAD: usize = 1;
+
+    fn ring_cache_at(window: usize, pos: usize, needle: Option<usize>) -> AttnCache {
+        let stride = RING_KV_HEADS * RING_HEAD_DIM;
+        let mut cache = AttnCache::new(KvDtype::F32, stride, window);
+        cache.ensure_pos(window - 1);
+        for p in 0..=pos {
+            let mut k = vec![0.0f32; stride];
+            for (i, value) in k.iter_mut().enumerate() {
+                *value = (((p * 7 + i * 3) % 17) as f32 - 8.0) * 0.01;
+            }
+            if needle == Some(p) {
+                for (i, value) in k.iter_mut().enumerate() {
+                    *value = 1.0 + i as f32 * 0.01;
+                }
+            }
+            let v: Vec<f32> = (0..stride).map(|i| p as f32 + i as f32 * 0.001).collect();
+            cache.store(p % window, &k, &v);
+        }
+        cache
+    }
+
+    fn ring_cfg(mode: SpecacheMode, calibrate_channels: bool, top_k: usize) -> SpecacheConfig {
+        SpecacheConfig {
+            mode,
+            top_k,
+            sinks: 2,
+            recent: 4,
+            calibrate_channels,
+            hot_cache_mult: 1,
+            track_exact_metrics: false,
+        }
+    }
+
+    fn run_ring_layer(
+        cfg: SpecacheConfig,
+        cache: &AttnCache,
+        q: &[f32],
+        pos: usize,
+        window: usize,
+    ) -> (Vec<f32>, SpecacheState) {
+        let stride = RING_KV_HEADS * RING_HEAD_DIM;
+        let k_last = vec![0.25f32; stride];
+        let v_last = vec![0.5f32; stride];
+        let mut out = vec![0.0f32; RING_N_HEAD * RING_HEAD_DIM];
+        let mut state = SpecacheState::for_layers(&[(RING_KV_HEADS, stride)], cfg);
+        let start = pos.saturating_sub(window - 1);
+        state.run_layer(
+            0,
+            cache,
+            q,
+            &k_last,
+            &v_last,
+            &mut out,
+            pos,
+            start,
+            RING_HEAD_DIM,
+            RING_N_HEAD,
+            RING_KV_HEADS,
+            1.0 / (RING_HEAD_DIM as f32).sqrt(),
+            0.0,
+        );
+        (out, state)
+    }
+
+    #[test]
+    fn ring_cache_prefix_sync_matches_dense_attention() {
+        const WINDOW: usize = 8;
+        const POS: usize = 9;
+        let q: Vec<f32> = (0..RING_HEAD_DIM)
+            .map(|i| ((i * 5 + 1) as f32 * 0.37).sin())
+            .collect();
+        for calibrate in [true, false] {
+            let cache = ring_cache_at(WINDOW, POS, None);
+            let (want, _) = run_ring_layer(
+                ring_cfg(SpecacheMode::Dense, calibrate, 4),
+                &cache,
+                &q,
+                POS,
+                WINDOW,
+            );
+            let (got, _) = run_ring_layer(
+                ring_cfg(
+                    SpecacheMode::ProxyLive {
+                        bits: ProxyBits::TwoBit,
+                    },
+                    calibrate,
+                    4,
+                ),
+                &cache,
+                &q,
+                POS,
+                WINDOW,
+            );
+            let diff = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff <= 1e-5,
+                "calibrate={calibrate}: ring prefix sync diverged from dense by {diff}"
+            );
+        }
+    }
+
+    #[test]
+    fn ring_cache_prefix_sync_proxy_selection_matches_oracle_topk() {
+        const WINDOW: usize = 16;
+        const POS: usize = 17;
+        const NEEDLE: usize = 9;
+        let cache = ring_cache_at(WINDOW, POS, Some(NEEDLE));
+        let q: Vec<f32> = (0..RING_HEAD_DIM).map(|i| 1.0 + i as f32 * 0.01).collect();
+        let (want, _) = run_ring_layer(
+            ring_cfg(SpecacheMode::OracleTopK, false, 1),
+            &cache,
+            &q,
+            POS,
+            WINDOW,
+        );
+        let (got, state) = run_ring_layer(
+            ring_cfg(
+                SpecacheMode::ProxyLive {
+                    bits: ProxyBits::TwoBit,
+                },
+                false,
+                1,
+            ),
+            &cache,
+            &q,
+            POS,
+            WINDOW,
+        );
+        assert_eq!(state.layers[0].prev_middle[0], vec![NEEDLE]);
+        let diff = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff <= 1e-5,
+            "ring proxy selection diverged from oracle by {diff}"
+        );
+    }
+
     #[test]
     fn dense_specache_matches_run_attn_heads_across_dtypes() {
         const N_HEAD: usize = 8;
