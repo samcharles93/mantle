@@ -126,7 +126,7 @@ use specache::*;
 use state::*;
 use streams::{
     DeviceHeadInput, DeviceNgramEmbedding, DeviceResidual, StreamScratch, account_mixer_weights,
-    account_ngram_weights, layer_is_qsa_sparse, planned_stream_aux_bytes, prepare_ngram_rows,
+    account_ngram_weights, planned_stream_aux_bytes, prepare_ngram_rows,
     run_stream_decoder_layers_inner, stream_dims, upload_mixer, upload_ngram, validate_streams,
 };
 use validate::*;
@@ -170,16 +170,17 @@ use crate::{
     attention_inner_mixed_cache, attention_inner_mixed_cache_dev, attn_gate_scale_quant,
     convert_f32_to_bf16_n, decode_chunks, decode_head_warps, deltanet_conv_silu_batch,
     deltanet_prefill_batch, embed_gather, embed_gather_dev, gelu_mul_n, logit_softcap,
-    qk_prep_store_kv_q8, qsa_score_blocks_u64_at, qsa_select_positions, qsa_step_tail_compress,
-    qsa_topk_temp_bytes, quant_decode_dp4a, quant_decode_dp4a_multi, quant_decode_dp4a_multi_split,
-    quant_decode_k4_dp4a, quant_decode_k4_dp4a_multi, quant_decode_quantize_x,
-    quant_decode_quantize_x_rht64, quant_decode_table_dp4a_multi, quant_matvec_int8_blocks,
-    quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4, quant_matvec_table, rmsnorm,
-    rmsnorm_gated_heads_quant, rmsnorm_rows, round_bf16_n, scale_by_sigmoid_rows,
-    scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise, shortconv_depthwise_exact,
-    silu_mul_n, small_bf16_matvec_f32_slice, small_bf16_matvec2_f32, split_fused_q_gate,
-    store_kv_pairs_f16, store_kv_pairs_f16_dev, store_kv_pairs_q8_row_broadcast,
-    store_kv_pairs_q8_row_broadcast_dev, supports_fused_out_gate_quant,
+    qk_prep_store_kv_q8, qsa_score_blocks_u64_at, qsa_score_blocks_u64_dev, qsa_select_positions,
+    qsa_select_positions_dev, qsa_step_tail_compress, qsa_topk_temp_bytes, quant_decode_dp4a,
+    quant_decode_dp4a_multi, quant_decode_dp4a_multi_split, quant_decode_k4_dp4a,
+    quant_decode_k4_dp4a_multi, quant_decode_quantize_x, quant_decode_quantize_x_rht64,
+    quant_decode_table_dp4a_multi, quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi,
+    quant_matvec_k4, quant_matvec_q4, quant_matvec_table, rmsnorm, rmsnorm_gated_heads_quant,
+    rmsnorm_rows, round_bf16_n, scale_by_sigmoid_rows, scale_f32_in_place, scale_f32_in_place_n,
+    shortconv_depthwise, shortconv_depthwise_exact, silu_mul_n, small_bf16_matvec_f32_slice,
+    small_bf16_matvec2_f32, split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_f16_dev,
+    store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev,
+    supports_fused_out_gate_quant,
 };
 
 /// Errors from device loading and decoding.
@@ -803,12 +804,6 @@ impl DeviceModel {
             .any(|layer| matches!(layer.ffn, DeviceFfn::HostRouted(_)))
     }
 
-    fn any_qsa_sparse(&self, pos: usize) -> bool {
-        self.layers
-            .iter()
-            .any(|layer| layer_is_qsa_sparse(layer, pos))
-    }
-
     fn any_kv_would_overflow_ring(&self, pos: usize) -> bool {
         if let Some(looped) = self.looped.as_deref() {
             return looped.kv_would_overflow_ring(&self.layers, pos);
@@ -828,7 +823,6 @@ impl DeviceModel {
             && self.cuda.profile_handle().is_none()
             && !mantle_engine::profile::enabled()
             && !self.has_host_routed_layers()
-            && !self.any_qsa_sparse(pos)
             && !self.any_kv_would_overflow_ring(pos)
     }
 
@@ -880,6 +874,7 @@ impl DeviceModel {
                 .as_deref()
                 .is_some_and(looped::DeviceLooped::has_taps),
             chunk_counts: attention_chunk_counts(&self.layers, pos, self.cuda.sm_count()),
+            qsa_sel_chunks: qsa_selected_chunk_counts(&self.layers, pos, self.cuda.sm_count()),
         }
     }
 

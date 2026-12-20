@@ -98,6 +98,10 @@ pub(super) struct TokenGraphKey {
     pub(super) include_argmax: bool,
     pub(super) mtp_taps: bool,
     pub(super) chunk_counts: Vec<u8>,
+    // Per-layer QSA selected-attention chunk counts (0 = dense or absent). The
+    // dense/sparse branch and the selection-range split are host decisions;
+    // recapture when they change instead of replaying stale parameters.
+    pub(super) qsa_sel_chunks: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -106,6 +110,8 @@ pub(super) struct SegmentGraphKey {
     pub(super) end: usize,
     pub(super) mode: Int8Decode,
     pub(super) chunk_counts: Vec<u8>,
+    // Per-layer QSA selected-attention chunk counts, as in TokenGraphKey.
+    pub(super) qsa_sel_chunks: Vec<u8>,
 }
 
 pub(super) const TOKEN_GRAPH_CAP: usize = 8;

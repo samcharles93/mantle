@@ -2215,6 +2215,9 @@ pub(crate) struct SelectedRows<'a> {
     pub rows: usize,
     // Zero denotes a single decode row without a length prefix.
     pub stride: usize,
+    // Sparse QSA graph mode `(base, mod)`: the live selection length is
+    // `base + (pos + 1) % mod`, read from device memory at replay time.
+    pub dev_sel: Option<(usize, usize)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2332,37 +2335,68 @@ pub(crate) fn attention_decode_mixed_biased_impl(
             0,
         ),
     };
+    let sel_dev = selected_pos.as_ref().and_then(|s| s.dev_sel);
     let selected_pos_ptr = match selected_pos {
         Some(sel) => {
-            if dev_meta.is_some() || ring || extras.rel_bias.is_some() {
+            if ring || extras.rel_bias.is_some() {
                 return Err(CudaError::invalid(
                     OP,
-                    "selected_pos cannot be combined with dev_meta, ring, or rel_bias",
+                    "selected_pos cannot be combined with ring or rel_bias",
                 ));
             }
-            let Some((pos, start)) = pos_start else {
-                return Err(CudaError::invalid(OP, "selected_pos requires pos_start"));
-            };
-            if start != 0 || pos >= cache_len {
-                return Err(CudaError::invalid(
-                    OP,
-                    "selected_pos requires start == 0 and pos < cache_len",
-                ));
-            }
-            let sel = sel.positions;
-            if sel.dtype() != DType::I32 {
+            let sel_buf = sel.positions;
+            if sel_buf.dtype() != DType::I32 {
                 return Err(CudaError::invalid(OP, "selected_pos must be i32"));
             }
-            let need = if stride == 0 {
-                pos + 1
+            // Graph mode derives the live selection length from device
+            // positions (len = base + (pos + 1) % mod), so it validates at the
+            // capacity bound and needs no host-side position.
+            if let Some((base, r)) = sel_dev {
+                if dev_meta.is_none() || rows != 1 || stride != 0 {
+                    return Err(CudaError::invalid(
+                        OP,
+                        "selected_pos graph mode requires dev_meta and a single row",
+                    ));
+                }
+                let capacity = base
+                    .checked_add(r)
+                    .and_then(|x| x.checked_sub(1))
+                    .ok_or_else(|| CudaError::invalid(OP, "selection capacity overflows"))?;
+                sel_buf.require_len(capacity.max(1), OP)?;
             } else {
-                rows.checked_mul(stride)
-                    .ok_or_else(|| CudaError::invalid(OP, "selection size overflows"))?
-            };
-            sel.require_len(need, OP)?;
-            sel.i32_const(OP)?
+                if dev_meta.is_some() {
+                    return Err(CudaError::invalid(
+                        OP,
+                        "selected_pos cannot be combined with dev_meta",
+                    ));
+                }
+                let Some((pos, start)) = pos_start else {
+                    return Err(CudaError::invalid(OP, "selected_pos requires pos_start"));
+                };
+                if start != 0 || pos >= cache_len {
+                    return Err(CudaError::invalid(
+                        OP,
+                        "selected_pos requires start == 0 and pos < cache_len",
+                    ));
+                }
+                let need = if stride == 0 {
+                    pos + 1
+                } else {
+                    rows.checked_mul(stride)
+                        .ok_or_else(|| CudaError::invalid(OP, "selection size overflows"))?
+                };
+                sel_buf.require_len(need, OP)?;
+            }
+            sel_buf.i32_const(OP)?
         }
         None => std::ptr::null(),
+    };
+    let (sel_len_base_c, sel_mod_c) = match sel_dev {
+        Some((base, r)) => (
+            crate::count(OP, "sel_len_base", base)?,
+            crate::count(OP, "sel_mod", r)?,
+        ),
+        None => (0, 0),
     };
     let has_epilogue = !out_gate_ptr.is_null() || !out_xq_ptr.is_null();
     let use_args_struct =
@@ -2456,6 +2490,8 @@ pub(crate) fn attention_decode_mixed_biased_impl(
             key_valid: key_valid_ptr,
             selected_rows: dim(OP, "rows", rows)?,
             selected_stride: crate::count(OP, "stride", stride)?,
+            sel_len_base: sel_len_base_c,
+            sel_mod: sel_mod_c,
         };
         // SAFETY: all pointers inside `args` cover their validated shapes and the stream is live.
         let status =
@@ -2802,6 +2838,7 @@ pub fn attention_decode_mixed_selected(
             positions: selected_pos,
             rows: 1,
             stride: 0,
+            dev_sel: None,
         }),
         None,
         q_offset,
@@ -3349,6 +3386,157 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn selected_pos_graph_mode_tracks_device_position() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        // Mimic QSA sparse decode: keep=2, ratio=4, so len(pos) = 8 + (pos+1)%4.
+        // The graph mode must reproduce the host-sized result at every phase
+        // while a frozen chunk split and capacity-sized buffers stay put.
+        let head_dim = 16usize;
+        let n_head = 4usize;
+        let kv_heads = 2usize;
+        let kv_stride = kv_heads * head_dim;
+        let q_dim = n_head * head_dim;
+        let cache_len = 300usize;
+        let base = 8usize;
+        let rmod = 4usize;
+        let capacity = base + rmod - 1;
+
+        let selected_positions: Vec<i32> = (0..capacity)
+            .map(|i| ((i * 7 + 3) % cache_len) as i32)
+            .collect();
+        let sel_dev = cuda.alloc_i32(capacity).expect("sel");
+        sel_dev
+            .upload_i32(&cuda, &selected_positions)
+            .expect("up sel");
+        let q_host = det_vec(q_dim, 909);
+        let k_host = det_vec(cache_len * kv_stride, 808);
+        let v_host = det_vec(cache_len * kv_stride, 707);
+        let q_dev = cuda.alloc_from(&q_host).expect("q");
+        let kf32 = cuda.alloc_from(&k_host).expect("kf32");
+        let vf32 = cuda.alloc_from(&v_host).expect("vf32");
+        let mut k_f16 = cuda.alloc_f16(cache_len * kv_stride).expect("kf16");
+        let mut v_f16 = cuda.alloc_f16(cache_len * kv_stride).expect("vf16");
+        convert_f32_to_f16(&cuda, &mut k_f16, &kf32).expect("k f16");
+        convert_f32_to_f16(&cuda, &mut v_f16, &vf32).expect("v f16");
+        let mut splits = AttentionSplits::new(&cuda, q_dim, n_head).expect("splits");
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let meta = cuda.alloc_i32(2).expect("meta");
+
+        for pos in [
+            base + rmod - 1,
+            base + rmod,
+            base + rmod + 1,
+            cap_end(base, rmod),
+        ] {
+            let len = base + (pos + 1) % rmod;
+            assert!(len >= 1 && len <= capacity);
+            meta.upload_i32(&cuda, &[0, pos as i32]).expect("up pos");
+
+            // Freeze the chunk count a direct launch would compute for this
+            // selection length; replay must then match bit-for-bit.
+            let frozen_chunks = decode_chunks(
+                len,
+                decode_head_warps(n_head, kv_heads, head_dim),
+                cuda.sm_count(),
+            );
+            let mut want = cuda.alloc_f32(q_dim).expect("want");
+            attention_decode_mixed_biased_impl(
+                &cuda,
+                &q_dev,
+                &mut want,
+                &mut splits,
+                Some(&k_f16),
+                Some(&v_f16),
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                Some((len - 1, 0)),
+                None,
+                kv_stride,
+                head_dim,
+                n_head,
+                kv_heads,
+                cache_len,
+                0,
+                false,
+                scale,
+                0.0,
+                AttentionBiasInputs::default(),
+                None,
+                Some(SelectedRows {
+                    positions: &sel_dev,
+                    rows: 1,
+                    stride: 0,
+                    dev_sel: None,
+                }),
+                None,
+                0,
+                0,
+            )
+            .expect("host selected decode");
+
+            let mut got = cuda.alloc_f32(q_dim).expect("got");
+            attention_decode_mixed_biased_impl(
+                &cuda,
+                &q_dev,
+                &mut got,
+                &mut splits,
+                Some(&k_f16),
+                Some(&v_f16),
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                None,
+                Some((&meta, 0, frozen_chunks)),
+                kv_stride,
+                head_dim,
+                n_head,
+                kv_heads,
+                cache_len,
+                0,
+                false,
+                scale,
+                0.0,
+                AttentionBiasInputs::default(),
+                None,
+                Some(SelectedRows {
+                    positions: &sel_dev,
+                    rows: 1,
+                    stride: 0,
+                    dev_sel: Some((base, rmod)),
+                }),
+                None,
+                0,
+                0,
+            )
+            .expect("graph-mode selected decode");
+
+            let mut want_v = vec![0.0; q_dim];
+            let mut got_v = vec![0.0; q_dim];
+            want.download(&cuda, &mut want_v).expect("dl want");
+            got.download(&cuda, &mut got_v).expect("dl got");
+            let d = max_diff(&want_v, &got_v);
+            assert_eq!(
+                d, 0.0,
+                "graph-mode attention must be bit-exact at pos {pos}"
+            );
+        }
+    }
+
+    fn cap_end(base: usize, rmod: usize) -> usize {
+        // A position whose (pos+1)%rmod wraps the tail back to zero.
+        base + 2 * rmod - 1
+    }
+
     fn quantize_q8_rows(values: &[f32], rows: usize, stride: usize) -> (Vec<i8>, Vec<f32>) {
         let bpr = stride / 32;
         let mut q = vec![0i8; rows * stride];
@@ -3472,6 +3660,7 @@ mod tests {
                         positions: &batch_ids,
                         rows: q_rows,
                         stride,
+                        dev_sel: None,
                     }),
                     None,
                     0,

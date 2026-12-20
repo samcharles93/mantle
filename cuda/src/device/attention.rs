@@ -40,6 +40,37 @@ pub(super) fn attention_chunk_counts(
     counts
 }
 
+/// Per-layer decode chunk count for the QSA *selected* attention range, which a
+/// direct launch derives from `selected_len` rather than the raw position. Graph
+/// keys must carry it so replay reuses only captures whose frozen split matches
+/// what a fresh direct call would compute (the dense bit-exactness argument).
+pub(super) fn qsa_selected_chunk_counts(
+    layers: &[DeviceLayer],
+    pos: usize,
+    sm_count: usize,
+) -> Vec<u8> {
+    let mut counts = Vec::new();
+    for layer in layers {
+        let Some(attn) = &layer.attention else {
+            continue;
+        };
+        let Some(qsa) = attn.qsa_indexer.as_ref() else {
+            counts.push(0);
+            continue;
+        };
+        let keep = qsa.budget / qsa.compress_ratio;
+        if (pos + 1) / qsa.compress_ratio <= keep {
+            counts.push(0);
+            continue;
+        }
+        let selected_len = keep * qsa.compress_ratio + (pos + 1) % qsa.compress_ratio;
+        let warps = decode_head_warps(attn.head_count, attn.kv_heads, attn.head_dim);
+        let chunks = decode_chunks(selected_len, warps, sm_count);
+        counts.push(chunks.min(u8::MAX as usize) as u8);
+    }
+    counts
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn attend_kv_storage_mixed_opts(
     cuda: &Cuda,
@@ -447,38 +478,73 @@ pub(super) fn run_qsa_attention(
             cache.cache_len
         )));
     }
-    qsa_score_blocks_u64_at(
-        cuda,
-        &mut qs.keys,
-        &qs.q_normed,
-        0,
-        blocks,
-        qsa.heads,
-        qsa.head_dim,
-        complete,
-    )?;
-    let selected_len = qsa_select_positions(
-        cuda,
-        &mut qs.topk_temp,
-        &qs.keys,
-        &mut qs.topk_keys,
-        &mut qs.kept_unsorted,
-        &mut qs.kept_sorted,
-        &mut qs.selected_pos,
-        complete,
-        keep,
-        qsa.compress_ratio,
-        pos,
-    )?;
-    if selected_len == 0 || selected_len > cache.cache_len {
-        return Err(shape(
-            "qsa",
-            format!(
-                "selected_len {selected_len} outside 1..={}",
-                cache.cache_len
-            ),
-        ));
-    }
+    // With a device position available (graph capture and segment bodies), run
+    // the capacity-width variants that read counts from `step_meta`, so one
+    // captured launch stays correct as the position crosses compression
+    // boundaries. Without it, keep the exact host-sized selection.
+    let use_dev = dev_step.is_some();
+    let host_selected_end = if use_dev {
+        let meta = dev_step.map(|(m, _, _)| m).expect("use_dev checked above");
+        qsa_score_blocks_u64_dev(
+            cuda,
+            &mut qs.keys,
+            &qs.q_normed,
+            blocks,
+            qsa.heads,
+            qsa.head_dim,
+            max_blocks,
+            qsa.compress_ratio,
+            meta,
+        )?;
+        qsa_select_positions_dev(
+            cuda,
+            &mut qs.topk_temp,
+            &qs.keys,
+            &mut qs.topk_keys,
+            &mut qs.kept_unsorted,
+            &mut qs.kept_sorted,
+            &mut qs.selected_pos,
+            keep,
+            qsa.compress_ratio,
+            max_blocks,
+            meta,
+        )?;
+        None
+    } else {
+        qsa_score_blocks_u64_at(
+            cuda,
+            &mut qs.keys,
+            &qs.q_normed,
+            0,
+            blocks,
+            qsa.heads,
+            qsa.head_dim,
+            complete,
+        )?;
+        let selected_len = qsa_select_positions(
+            cuda,
+            &mut qs.topk_temp,
+            &qs.keys,
+            &mut qs.topk_keys,
+            &mut qs.kept_unsorted,
+            &mut qs.kept_sorted,
+            &mut qs.selected_pos,
+            complete,
+            keep,
+            qsa.compress_ratio,
+            pos,
+        )?;
+        if selected_len == 0 || selected_len > cache.cache_len {
+            return Err(shape(
+                "qsa",
+                format!(
+                    "selected_len {selected_len} outside 1..={}",
+                    cache.cache_len
+                ),
+            ));
+        }
+        Some(selected_len)
+    };
     attend_kv_storage_mixed_opts(
         cuda,
         q_normed,
@@ -487,13 +553,14 @@ pub(super) fn run_qsa_attention(
         0,
         attn_splits,
         &cache.storage,
-        selected_len - 1,
+        host_selected_end.map_or(cache.cache_len - 1, |len| len - 1),
         0,
-        None,
+        dev_step,
         Some(crate::SelectedRows {
             positions: &qs.selected_pos,
             rows: 1,
             stride: 0,
+            dev_sel: use_dev.then_some((keep * qsa.compress_ratio, qsa.compress_ratio)),
         }),
         attention.kv_stride,
         attention.head_dim,
@@ -967,10 +1034,21 @@ pub(super) fn run_attention(
             }
         }
         let dev_step = dev_meta.map(|meta| {
-            let positions = if attention.window > 0 {
-                (pos + 1).min(attention.window)
-            } else {
-                pos + 1
+            // A sparse QSA layer attends over the selected range, and a direct
+            // launch splits that range by its own length; freeze the same basis
+            // so replay matches direct launches bit-for-bit within a graph key.
+            let positions = match attention.qsa_indexer.as_ref() {
+                Some(qsa) if (pos + 1) / qsa.compress_ratio > qsa.budget / qsa.compress_ratio => {
+                    qsa.budget / qsa.compress_ratio * qsa.compress_ratio
+                        + (pos + 1) % qsa.compress_ratio
+                }
+                _ => {
+                    if attention.window > 0 {
+                        (pos + 1).min(attention.window)
+                    } else {
+                        pos + 1
+                    }
+                }
             };
             let n_chunks = decode_chunks(
                 positions,
