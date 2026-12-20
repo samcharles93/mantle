@@ -822,21 +822,55 @@ fn whole_token_and_piecewise_graphs_cross_chunk_and_qsa_thresholds() {
     );
 
     // 2. Stream + QSA + DeltaNet + n-gram PLE crossing dense->sparse QSA threshold
-    //    with all MoE experts on device (`pos < budget` whole-token -> `pos >= budget`
-    //    piecewise DeltaNet segment graphs + sparse QSA -> `reset()`).
+    //    and bucketed `cap_blocks` doubling (`max_context = 128` -> `max_blocks = 32`,
+    //    sweeping past `complete = 8 -> 9` so the bucket grows `8 -> 16 < 32`),
+    //    covering whole-token DeviceOnly (F16 + Q8 KV) and piecewise HostRouted.
     let qwen_nq = dir.path().join("qwen4_qsa_segments.mcf");
     quantize_routed_experts_nq4(&oracle_path("qwen4_moe/tiny-model/tiny.mcf"), &qwen_nq);
-    let run_qwen = |graph_replay: bool| {
+    let qwen_mid_budget = {
+        let full = DeviceModel::load(
+            Cuda::new().expect("cuda"),
+            &qwen_nq,
+            &DeviceOptions {
+                max_context: 128,
+                moe_placement: Some(MoePlacement::DeviceOnly),
+                ..DeviceOptions::default()
+            },
+        )
+        .expect("qwen4 full")
+        .residency()
+        .total_needed;
+        let host = DeviceModel::load(
+            Cuda::new().expect("cuda"),
+            &qwen_nq,
+            &DeviceOptions {
+                max_context: 128,
+                moe_placement: Some(MoePlacement::HostOnly),
+                ..DeviceOptions::default()
+            },
+        )
+        .expect("qwen4 host")
+        .residency()
+        .total_needed;
+        host + full.saturating_sub(host) / 2
+    };
+    let run_qwen = |graph_replay: bool,
+                    kv_type: mantle_cuda::DeviceKvType,
+                    moe_placement: MoePlacement,
+                    vram_budget: Option<usize>,
+                    steps: u32| {
         let opts = DeviceOptions {
-            max_context: 64,
-            moe_placement: Some(MoePlacement::DeviceOnly),
+            max_context: 128,
+            kv_type,
+            moe_placement: Some(moe_placement),
+            vram_budget,
             graph_replay,
             ..DeviceOptions::default()
         };
         let mut device =
             DeviceModel::load(Cuda::new().expect("cuda"), &qwen_nq, &opts).expect("load qwen4");
-        let mut logits_seq = Vec::with_capacity(28);
-        for step in 0..24u32 {
+        let mut logits_seq = Vec::with_capacity(steps as usize + 3);
+        for step in 0..steps {
             let tok = (step * 11 + 2) % 64;
             logits_seq.push(device.forward_token(tok).expect("qwen4 forward"));
         }
@@ -847,25 +881,42 @@ fn whole_token_and_piecewise_graphs_cross_chunk_and_qsa_thresholds() {
         let stats = device.graph_stats().clone();
         (logits_seq, stats)
     };
-    let (q_on, q_on_stats) = run_qwen(true);
-    let (q_off, q_off_stats) = run_qwen(false);
-    assert!(
-        q_on_stats.fallback_reasons.is_empty(),
-        "unexpected qwen4 whole/segment graph fallback: {:?}",
-        q_on_stats.fallback_reasons
-    );
-    assert!(
-        q_on_stats.graph_launches > 15,
-        "expected whole-token + segment graph launches > 15, got {q_on_stats:?}"
-    );
-    assert_eq!(q_off_stats.graph_launches, 0);
-    let qwen_max_diff = q_on
-        .iter()
-        .zip(&q_off)
-        .map(|(a, b)| mantle_testkit::max_abs_diff_checked(a, b, "qwen4 qsa segments"))
-        .fold(0.0f32, f32::max);
-    assert!(
-        qwen_max_diff < 1e-5,
-        "qwen4 whole+segment graph max_abs_diff {qwen_max_diff:.2e}"
-    );
+    for (label, kv_type, placement, vram_budget, steps) in [
+        (
+            "qwen4 DeviceOnly F16 bucket transition",
+            mantle_cuda::DeviceKvType::F16,
+            MoePlacement::DeviceOnly,
+            None,
+            40u32,
+        ),
+        (
+            "qwen4 Auto piecewise segments",
+            mantle_cuda::DeviceKvType::F16,
+            MoePlacement::Auto,
+            Some(qwen_mid_budget),
+            24u32,
+        ),
+    ] {
+        let (q_on, q_on_stats) = run_qwen(true, kv_type, placement, vram_budget, steps);
+        let (q_off, q_off_stats) = run_qwen(false, kv_type, placement, vram_budget, steps);
+        assert!(
+            q_on_stats.fallback_reasons.is_empty(),
+            "{label}: unexpected graph fallback: {:?}",
+            q_on_stats.fallback_reasons
+        );
+        assert!(
+            q_on_stats.graph_launches > 15,
+            "{label}: expected graph launches > 15, got {q_on_stats:?}"
+        );
+        assert_eq!(q_off_stats.graph_launches, 0);
+        let qwen_max_diff = q_on
+            .iter()
+            .zip(&q_off)
+            .map(|(a, b)| mantle_testkit::max_abs_diff_checked(a, b, label))
+            .fold(0.0f32, f32::max);
+        assert!(
+            qwen_max_diff < 1e-5,
+            "{label}: graph max_abs_diff {qwen_max_diff:.2e}"
+        );
+    }
 }

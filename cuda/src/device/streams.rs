@@ -11,9 +11,9 @@ use super::{
     DeviceSequenceState, GraphCache, Int8Decode, PhaseScope, Resident, Scratch, SegmentGraphKey,
     SpecacheShared, WeightCache, attention_chunk_counts, attention_would_overflow_ring,
     attn_quantised_width, check_weight_shape, ffn_quantised_width, lm_head_quantised_width,
-    matvec_selected, matvec_selected_ready, quantised_width, require_device_embedding,
-    require_device_weight, run_attention, run_delta_net_graphed, run_ffn, run_shortconv, shape,
-    try_dp4a_group, unsupported, upload_values, upload_weight,
+    matvec_selected, matvec_selected_ready, qsa_cap_blocks_for_layers, quantised_width,
+    require_device_embedding, require_device_weight, run_attention, run_delta_net_graphed, run_ffn,
+    run_shortconv, shape, try_dp4a_group, unsupported, upload_values, upload_weight,
 };
 use crate::nvtx::{self, nvtx_range};
 use crate::profile::{Cost, Op, span};
@@ -1172,16 +1172,6 @@ pub(super) fn run_ngram_embed_batch_decode(
     finish_ngram_embed(gemm.cuda, ngram, ss, hidden, eps, n, Some(conv_state_ptrs))
 }
 
-/// Whether `layer`'s QSA attention is currently sparse (`complete_blocks > keep`)
-/// at `pos` and therefore runs host-driven Top-K indexing.
-pub(super) fn layer_is_qsa_sparse(layer: &DeviceLayer, pos: usize) -> bool {
-    layer
-        .attention
-        .as_ref()
-        .and_then(|attn| attn.qsa_indexer.as_ref())
-        .is_some_and(|qsa| (pos + 1) / qsa.compress_ratio > qsa.budget / qsa.compress_ratio)
-}
-
 fn layer_segment_graphable(layer: &DeviceLayer, kv: &[Option<DeviceKv>], pos: usize) -> bool {
     let uses_specache = layer.attention.as_ref().is_some_and(|attn| {
         kv.get(attn.kv_source)
@@ -1193,7 +1183,6 @@ fn layer_segment_graphable(layer: &DeviceLayer, kv: &[Option<DeviceKv>], pos: us
             layer.ffn,
             DeviceFfn::HostRouted(_) | DeviceFfn::HostDense(_)
         )
-        && !layer_is_qsa_sparse(layer, pos)
         && !attention_would_overflow_ring(layer, kv, pos)
 }
 
@@ -1575,6 +1564,7 @@ pub(super) fn run_stream_decoder_layers_inner(
                 end,
                 mode: int8_decode,
                 chunk_counts: attention_chunk_counts(&layers[idx..end], pos, cuda.sm_count()),
+                qsa_cap_blocks: qsa_cap_blocks_for_layers(&layers[idx..end], kv, pos),
             };
             let segment_defer_tail = defer_tail_wb && end == total_layers;
             graphs_ref.run_segment(cuda, key, |cuda| {

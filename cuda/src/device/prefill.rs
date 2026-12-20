@@ -5195,6 +5195,7 @@ fn store_and_attend_row_split(
                 positions,
                 rows: 1,
                 stride: 0,
+                dev_sel: None,
             }),
             kv_stride,
             attention.head_dim,

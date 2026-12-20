@@ -218,7 +218,115 @@ pub(crate) fn qsa_select_rows<'a>(
         positions: selected,
         rows,
         stride,
+        dev_sel: None,
     })
+}
+
+/// Decode graph variant of [`qsa_score_blocks_u64_at`]: scores a capacity-wide
+/// prefix with the valid count read from `step_meta[1]`, writing the zero
+/// sentinel to blocks past it so a frozen-width Top-K never selects them.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_score_blocks_u64_dev(
+    cuda: &Cuda,
+    keys_out: &mut DeviceBuffer,
+    q: &DeviceBuffer,
+    blocks: &DeviceBuffer,
+    heads: usize,
+    head_dim: usize,
+    cap_blocks: usize,
+    ratio: usize,
+    step_meta: &DeviceBuffer,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaQsaScoreBlocksU64Dev";
+    let q_need = heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "heads * head_dim overflows"))?;
+    keys_out.require_len(cap_blocks, OP)?;
+    blocks.require_len(
+        cap_blocks
+            .checked_mul(head_dim)
+            .ok_or_else(|| CudaError::invalid(OP, "cap_blocks * head_dim overflows"))?,
+        OP,
+    )?;
+    q.require_len(q_need, OP)?;
+    let pos_ptr = step_meta.i32_const_at(OP, 1)?;
+    // SAFETY: `q`, `blocks` and `keys_out` cover their checked dimensions and
+    // `step_meta[1]` is a live device position on the capture stream.
+    check(
+        unsafe {
+            ffi::mantleCudaQsaScoreBlocksU64Dev(
+                keys_out.u64_ptr(OP)?,
+                q.f32_const(OP)?,
+                blocks.f32_const(OP)?,
+                dim(OP, "heads", heads)?,
+                dim(OP, "head_dim", head_dim)?,
+                count(OP, "cap_blocks", cap_blocks)?,
+                dim(OP, "ratio", ratio)?,
+                pos_ptr,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Decode graph variant of [`qsa_select_positions`]: Top-K over the capacity
+/// prefix with counts read from `step_meta[1]`, so one captured launch sequence
+/// stays correct as the position advances. The selected buffer must hold the
+/// capacity bound `keep * ratio + ratio - 1`.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_select_positions_dev(
+    cuda: &Cuda,
+    temp_storage: &mut DeviceBuffer,
+    keys_in: &DeviceBuffer,
+    topk_keys: &mut DeviceBuffer,
+    kept_unsorted: &mut DeviceBuffer,
+    kept_sorted: &mut DeviceBuffer,
+    selected_pos: &mut DeviceBuffer,
+    keep: usize,
+    ratio: usize,
+    cap_blocks: usize,
+    step_meta: &DeviceBuffer,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaQsaSelectPositionsDev";
+    if cap_blocks <= keep {
+        return Err(CudaError::invalid(
+            OP,
+            "cap_blocks must exceed keep when QSA selects sparse blocks",
+        ));
+    }
+    let capacity = keep
+        .checked_mul(ratio)
+        .and_then(|x| x.checked_add(ratio - 1))
+        .ok_or_else(|| CudaError::invalid(OP, "selection capacity overflows"))?;
+    keys_in.require_len(cap_blocks, OP)?;
+    topk_keys.require_len(keep, OP)?;
+    kept_unsorted.require_len(keep, OP)?;
+    kept_sorted.require_len(keep, OP)?;
+    selected_pos.require_len(capacity, OP)?;
+
+    let temp_bytes = temp_storage.byte_len();
+    // SAFETY: all device buffers cover their checked ranges and `step_meta[1]`
+    // is a live device position on the capture stream.
+    check(
+        unsafe {
+            ffi::mantleCudaQsaSelectPositionsDev(
+                temp_storage.u8_ptr(OP)?.cast(),
+                temp_bytes,
+                keys_in.u64_const(OP)?,
+                topk_keys.u64_ptr(OP)?,
+                kept_unsorted.i32_ptr(OP)?,
+                kept_sorted.i32_ptr(OP)?,
+                selected_pos.i32_ptr(OP)?,
+                dim(OP, "keep", keep)?,
+                dim(OP, "ratio", ratio)?,
+                count(OP, "cap_blocks", cap_blocks)?,
+                step_meta.i32_const_at(OP, 1)?,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
 }
 
 /// Scores `complete_blocks` compressed keys against `q` and packs
@@ -794,6 +902,263 @@ mod tests {
             assert_eq!(&row[1..=want.len()], want, "row {r}");
         }
         assert_eq!(got[keep * ratio], (keep * ratio - 1) as i32);
+    }
+
+    #[test]
+    fn dev_position_selection_matches_host_sized_selection_across_positions() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        // keep=2, ratio=4, capacity 10 blocks; sweep positions across compression
+        // boundaries so the device-count path meets every tail phase.
+        let keep = 2usize;
+        let ratio = 4usize;
+        let cap = 10usize;
+        let head_dim = 16usize;
+        let heads = 2usize;
+        let q_host: Vec<f32> = (0..heads * head_dim)
+            .map(|i| ((i as f32) * 0.37).sin() * 0.5)
+            .collect();
+        let blocks_host: Vec<f32> = (0..cap * head_dim)
+            .map(|i| ((i as f32) * 0.19).cos() * 0.8)
+            .collect();
+        let q_dev = cuda.alloc_from(&q_host).expect("q");
+        let blocks_dev = cuda.alloc_from(&blocks_host).expect("blocks");
+        let capacity = keep * ratio + ratio - 1;
+
+        let mut dev_keys = cuda.alloc_u64(cap).expect("dev keys");
+        let mut dev_topk = cuda.alloc_u64(keep).expect("dev topk");
+        let mut dev_unsorted = cuda.alloc_i32(keep).expect("dev unsorted");
+        let mut dev_sorted = cuda.alloc_i32(keep).expect("dev sorted");
+        let mut dev_selected = cuda.alloc_i32(capacity).expect("dev selected");
+        let mut host_keys = cuda.alloc_u64(cap).expect("host keys");
+        let mut host_topk = cuda.alloc_u64(keep).expect("host topk");
+        let mut host_unsorted = cuda.alloc_i32(keep).expect("host unsorted");
+        let mut host_sorted = cuda.alloc_i32(keep).expect("host sorted");
+        let mut host_selected = cuda.alloc_i32(capacity).expect("host selected");
+        let temp_bytes = qsa_topk_temp_bytes(cap, keep).expect("temp bytes");
+        let mut dev_temp = cuda.alloc_u8(temp_bytes).expect("dev temp");
+        let mut host_temp = cuda.alloc_u8(temp_bytes).expect("host temp");
+        let meta = cuda.alloc_i32(2).expect("meta");
+
+        for pos in [
+            (keep + 1) * ratio,     // first sparse position
+            (keep + 1) * ratio + 1, // tail phase 1
+            (keep + 2) * ratio - 1, // last position of block keep+1
+            (keep + 2) * ratio,     // compression boundary crossing
+            cap * ratio - 4,
+            cap * ratio - 1, // deepest sparse position within capacity
+        ] {
+            let complete = (pos + 1) / ratio;
+            assert!(complete > keep && complete <= cap);
+            meta.upload_i32(&cuda, &[0, pos as i32])
+                .expect("upload pos");
+
+            qsa_score_blocks_u64_dev(
+                &cuda,
+                &mut dev_keys,
+                &q_dev,
+                &blocks_dev,
+                heads,
+                head_dim,
+                cap,
+                ratio,
+                &meta,
+            )
+            .expect("dev score");
+            qsa_select_positions_dev(
+                &cuda,
+                &mut dev_temp,
+                &dev_keys,
+                &mut dev_topk,
+                &mut dev_unsorted,
+                &mut dev_sorted,
+                &mut dev_selected,
+                keep,
+                ratio,
+                cap,
+                &meta,
+            )
+            .expect("dev select");
+
+            // The host-sized reference scores exactly `complete` blocks.
+            qsa_score_blocks_u64_at(
+                &cuda,
+                &mut host_keys,
+                &q_dev,
+                0,
+                &blocks_dev,
+                heads,
+                head_dim,
+                complete,
+            )
+            .expect("host score");
+            let host_len = qsa_select_positions(
+                &cuda,
+                &mut host_temp,
+                &host_keys,
+                &mut host_topk,
+                &mut host_unsorted,
+                &mut host_sorted,
+                &mut host_selected,
+                complete,
+                keep,
+                ratio,
+                pos,
+            )
+            .expect("host select");
+
+            // The valid key prefix must match bit-for-bit; beyond it the device
+            // kernel writes the zero sentinel so a frozen-width Top-K ignores it.
+            let mut dev_key_words = vec![0u64; cap];
+            dev_keys
+                .download_u64(&cuda, &mut dev_key_words)
+                .expect("dl keys");
+            assert!(
+                dev_key_words[complete..].iter().all(|&w| w == 0),
+                "pos {pos}"
+            );
+
+            let want_len = keep * ratio + (pos + 1 - complete * ratio);
+            assert_eq!(host_len, want_len);
+            let mut dev_got = vec![0i32; capacity];
+            dev_selected
+                .download_i32(&cuda, &mut dev_got)
+                .expect("dl sel");
+            let mut host_got = vec![0i32; capacity];
+            host_selected
+                .download_i32(&cuda, &mut host_got)
+                .expect("dl host sel");
+            assert_eq!(dev_got[..want_len], host_got[..want_len], "pos {pos}");
+        }
+    }
+
+    #[test]
+    fn captured_selection_replay_tracks_device_position_without_recapture() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        // One capture must stay correct while the position advances across
+        // compression boundaries: replay at each new position and compare with
+        // the host-sized selection at that same position.
+        let keep = 2usize;
+        let ratio = 4usize;
+        let cap = 10usize;
+        let head_dim = 16usize;
+        let heads = 2usize;
+        let q_host: Vec<f32> = (0..heads * head_dim)
+            .map(|i| ((i as f32) * 0.41).sin() * 0.5)
+            .collect();
+        let blocks_host: Vec<f32> = (0..cap * head_dim)
+            .map(|i| ((i as f32) * 0.23).cos() * 0.8)
+            .collect();
+        let q_dev = cuda.alloc_from(&q_host).expect("q");
+        let blocks_dev = cuda.alloc_from(&blocks_host).expect("blocks");
+        let capacity = keep * ratio + ratio - 1;
+
+        let mut keys = cuda.alloc_u64(cap).expect("keys");
+        let mut topk_keys = cuda.alloc_u64(keep).expect("topk_keys");
+        let mut kept_unsorted = cuda.alloc_i32(keep).expect("unsorted");
+        let mut kept_sorted = cuda.alloc_i32(keep).expect("sorted");
+        let mut selected_pos = cuda.alloc_i32(capacity).expect("selected");
+        let temp_bytes = qsa_topk_temp_bytes(cap, keep).expect("temp bytes");
+        let mut temp_storage = cuda.alloc_u8(temp_bytes).expect("temp");
+        let meta = cuda.alloc_i32(2).expect("meta");
+
+        let first_sparse = (keep + 1) * ratio;
+        meta.upload_i32(&cuda, &[0, first_sparse as i32])
+            .expect("warm pos");
+        let mut step = |cuda: &Cuda| -> Result<(), crate::CudaError> {
+            qsa_score_blocks_u64_dev(
+                cuda,
+                &mut keys,
+                &q_dev,
+                &blocks_dev,
+                heads,
+                head_dim,
+                cap,
+                ratio,
+                &meta,
+            )?;
+            qsa_select_positions_dev(
+                cuda,
+                &mut temp_storage,
+                &keys,
+                &mut topk_keys,
+                &mut kept_unsorted,
+                &mut kept_sorted,
+                &mut selected_pos,
+                keep,
+                ratio,
+                cap,
+                &meta,
+            )
+        };
+        // Production pattern: warm the sequence directly, capture without a
+        // second warm run, then launch the executable for live positions.
+        step(&cuda).expect("warm step");
+        let exec = crate::graph::capture_graph_no_warmup(&cuda, &mut step)
+            .expect("capture selection chain");
+
+        let mut host_keys = cuda.alloc_u64(cap).expect("host keys");
+        let mut host_topk = cuda.alloc_u64(keep).expect("host topk");
+        let mut host_unsorted = cuda.alloc_i32(keep).expect("host unsorted");
+        let mut host_sorted = cuda.alloc_i32(keep).expect("host sorted");
+        let mut host_selected = cuda.alloc_i32(capacity).expect("host selected");
+        let mut host_temp = cuda.alloc_u8(temp_bytes).expect("host temp");
+
+        for pos in [
+            first_sparse,
+            first_sparse + 1,
+            (keep + 2) * ratio - 1,
+            (keep + 2) * ratio,
+            cap * ratio - 3,
+            cap * ratio - 1,
+        ] {
+            let complete = (pos + 1) / ratio;
+            assert!(complete > keep && complete <= cap);
+            meta.upload_i32(&cuda, &[0, pos as i32])
+                .expect("upload pos");
+            exec.launch(&cuda).expect("replay");
+
+            qsa_score_blocks_u64_at(
+                &cuda,
+                &mut host_keys,
+                &q_dev,
+                0,
+                &blocks_dev,
+                heads,
+                head_dim,
+                complete,
+            )
+            .expect("host score");
+            let host_len = qsa_select_positions(
+                &cuda,
+                &mut host_temp,
+                &host_keys,
+                &mut host_topk,
+                &mut host_unsorted,
+                &mut host_sorted,
+                &mut host_selected,
+                complete,
+                keep,
+                ratio,
+                pos,
+            )
+            .expect("host select");
+
+            let want_len = keep * ratio + (pos + 1 - complete * ratio);
+            assert_eq!(host_len, want_len, "pos {pos}");
+            let mut got = vec![0i32; capacity];
+            selected_pos
+                .download_i32(&cuda, &mut got)
+                .expect("dl replayed");
+            let mut want = vec![0i32; capacity];
+            host_selected
+                .download_i32(&cuda, &mut want)
+                .expect("dl host");
+            assert_eq!(got[..want_len], want[..want_len], "replay at pos {pos}");
+        }
     }
 
     #[test]

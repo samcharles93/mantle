@@ -98,6 +98,10 @@ pub(super) struct TokenGraphKey {
     pub(super) include_argmax: bool,
     pub(super) mtp_taps: bool,
     pub(super) chunk_counts: Vec<u8>,
+    // Per-layer bucketed QSA selection capacity (`0` = dense or absent).
+    // Distinguishes the dense/sparse branch and recaptures when the live
+    // compressed block count crosses a power-of-two bucket.
+    pub(super) qsa_cap_blocks: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -106,6 +110,8 @@ pub(super) struct SegmentGraphKey {
     pub(super) end: usize,
     pub(super) mode: Int8Decode,
     pub(super) chunk_counts: Vec<u8>,
+    // Per-layer bucketed QSA selection capacity, as in TokenGraphKey.
+    pub(super) qsa_cap_blocks: Vec<u32>,
 }
 
 pub(super) const TOKEN_GRAPH_CAP: usize = 8;

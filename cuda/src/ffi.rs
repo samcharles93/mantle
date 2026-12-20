@@ -68,6 +68,9 @@ pub(crate) struct AttnDecodeArgsC {
     pub(crate) key_valid: *const u8,
     pub(crate) selected_rows: i32,
     pub(crate) selected_stride: i32,
+    // Sparse QSA graph mode: selection length = sel_len_base + (pos+1) % sel_mod.
+    pub(crate) sel_len_base: i32,
+    pub(crate) sel_mod: i32,
 }
 
 /// FFI layout matching `InklingLocalQkvrArgs` in `cuda/kernels/shortconv.cu`.
@@ -2732,6 +2735,33 @@ unsafe extern "C" {
         keep: i32,
         ratio: i32,
         pos: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQsaScoreBlocksU64Dev(
+        keys_out: *mut u64,
+        q: *const f32,
+        blocks: *const f32,
+        heads: i32,
+        head_dim: i32,
+        cap_blocks: i32,
+        ratio: i32,
+        pos_ptr: *const i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQsaSelectPositionsDev(
+        temp_storage: *mut c_void,
+        temp_bytes: usize,
+        keys_in: *const u64,
+        topk_keys: *mut u64,
+        kept_unsorted: *mut i32,
+        kept_sorted: *mut i32,
+        selected_pos: *mut i32,
+        keep: i32,
+        ratio: i32,
+        cap_blocks: i32,
+        pos_ptr: *const i32,
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]

@@ -18,6 +18,24 @@ pub(super) fn attention_would_overflow_ring(
         .is_some_and(|cache| cache.ring && pos >= cache.cache_len)
 }
 
+pub(super) fn qsa_cap_bucket(complete: usize, keep: usize, max_blocks: usize) -> usize {
+    complete
+        .checked_next_power_of_two()
+        .unwrap_or(max_blocks)
+        .max(keep + 1)
+        .min(max_blocks)
+}
+
+fn attention_effective_positions(attn: &DeviceAttention, pos: usize) -> usize {
+    match attn.qsa_indexer.as_ref() {
+        Some(qsa) if (pos + 1) / qsa.compress_ratio > qsa.budget / qsa.compress_ratio => {
+            qsa.budget / qsa.compress_ratio * qsa.compress_ratio + (pos + 1) % qsa.compress_ratio
+        }
+        _ if attn.window > 0 => (pos + 1).min(attn.window),
+        _ => pos + 1,
+    }
+}
+
 pub(super) fn attention_chunk_counts(
     layers: &[DeviceLayer],
     pos: usize,
@@ -28,16 +46,46 @@ pub(super) fn attention_chunk_counts(
         let Some(attn) = &layer.attention else {
             continue;
         };
-        let positions = if attn.window > 0 {
-            (pos + 1).min(attn.window)
-        } else {
-            pos + 1
-        };
+        let positions = attention_effective_positions(attn, pos);
         let warps = decode_head_warps(attn.head_count, attn.kv_heads, attn.head_dim);
         let chunks = decode_chunks(positions, warps, sm_count);
         counts.push(chunks.min(u8::MAX as usize) as u8);
     }
     counts
+}
+
+/// Per-layer bucketed block capacity for sparse QSA selection under graph
+/// replay (`0` when dense or absent). Bucketing by power of two keeps Top-K
+/// work proportional to the live prefix instead of `max_context` while
+/// recapturing only when the active block count doubles.
+pub(super) fn qsa_cap_blocks_for_layers(
+    layers: &[DeviceLayer],
+    kv: &[Option<DeviceKv>],
+    pos: usize,
+) -> Vec<u32> {
+    let mut caps = Vec::new();
+    for layer in layers {
+        let Some(attn) = &layer.attention else {
+            continue;
+        };
+        let Some(qsa) = attn.qsa_indexer.as_ref() else {
+            caps.push(0);
+            continue;
+        };
+        let keep = qsa.budget / qsa.compress_ratio;
+        let complete = (pos + 1) / qsa.compress_ratio;
+        if complete <= keep {
+            caps.push(0);
+            continue;
+        }
+        let max_blocks = kv
+            .get(attn.kv_source)
+            .and_then(Option::as_ref)
+            .and_then(|c| c.qsa_blocks.as_ref())
+            .map_or(complete, |b| b.len() / qsa.head_dim.max(1));
+        caps.push(qsa_cap_bucket(complete, keep, max_blocks) as u32);
+    }
+    caps
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -447,38 +495,74 @@ pub(super) fn run_qsa_attention(
             cache.cache_len
         )));
     }
-    qsa_score_blocks_u64_at(
-        cuda,
-        &mut qs.keys,
-        &qs.q_normed,
-        0,
-        blocks,
-        qsa.heads,
-        qsa.head_dim,
-        complete,
-    )?;
-    let selected_len = qsa_select_positions(
-        cuda,
-        &mut qs.topk_temp,
-        &qs.keys,
-        &mut qs.topk_keys,
-        &mut qs.kept_unsorted,
-        &mut qs.kept_sorted,
-        &mut qs.selected_pos,
-        complete,
-        keep,
-        qsa.compress_ratio,
-        pos,
-    )?;
-    if selected_len == 0 || selected_len > cache.cache_len {
-        return Err(shape(
-            "qsa",
-            format!(
-                "selected_len {selected_len} outside 1..={}",
-                cache.cache_len
-            ),
-        ));
-    }
+    // With a device position available (graph capture and segment bodies), run
+    // the bucketed-width variants that read counts from `step_meta`, so one
+    // captured launch stays correct as the position crosses compression
+    // boundaries while keeping Top-K cost proportional to the live prefix.
+    let use_dev = dev_step.is_some();
+    let host_selected_end = if use_dev {
+        let meta = dev_step.map(|(m, _, _)| m).expect("use_dev checked above");
+        let cap_blocks = qsa_cap_bucket(complete, keep, max_blocks);
+        qsa_score_blocks_u64_dev(
+            cuda,
+            &mut qs.keys,
+            &qs.q_normed,
+            blocks,
+            qsa.heads,
+            qsa.head_dim,
+            cap_blocks,
+            qsa.compress_ratio,
+            meta,
+        )?;
+        qsa_select_positions_dev(
+            cuda,
+            &mut qs.topk_temp,
+            &qs.keys,
+            &mut qs.topk_keys,
+            &mut qs.kept_unsorted,
+            &mut qs.kept_sorted,
+            &mut qs.selected_pos,
+            keep,
+            qsa.compress_ratio,
+            cap_blocks,
+            meta,
+        )?;
+        None
+    } else {
+        qsa_score_blocks_u64_at(
+            cuda,
+            &mut qs.keys,
+            &qs.q_normed,
+            0,
+            blocks,
+            qsa.heads,
+            qsa.head_dim,
+            complete,
+        )?;
+        let selected_len = qsa_select_positions(
+            cuda,
+            &mut qs.topk_temp,
+            &qs.keys,
+            &mut qs.topk_keys,
+            &mut qs.kept_unsorted,
+            &mut qs.kept_sorted,
+            &mut qs.selected_pos,
+            complete,
+            keep,
+            qsa.compress_ratio,
+            pos,
+        )?;
+        if selected_len == 0 || selected_len > cache.cache_len {
+            return Err(shape(
+                "qsa",
+                format!(
+                    "selected_len {selected_len} outside 1..={}",
+                    cache.cache_len
+                ),
+            ));
+        }
+        Some(selected_len)
+    };
     attend_kv_storage_mixed_opts(
         cuda,
         q_normed,
@@ -487,13 +571,14 @@ pub(super) fn run_qsa_attention(
         0,
         attn_splits,
         &cache.storage,
-        selected_len - 1,
+        host_selected_end.map_or(cache.cache_len - 1, |len| len - 1),
         0,
-        None,
+        dev_step,
         Some(crate::SelectedRows {
             positions: &qs.selected_pos,
             rows: 1,
             stride: 0,
+            dev_sel: use_dev.then_some((keep * qsa.compress_ratio, qsa.compress_ratio)),
         }),
         attention.kv_stride,
         attention.head_dim,
@@ -967,11 +1052,7 @@ pub(super) fn run_attention(
             }
         }
         let dev_step = dev_meta.map(|meta| {
-            let positions = if attention.window > 0 {
-                (pos + 1).min(attention.window)
-            } else {
-                pos + 1
-            };
+            let positions = attention_effective_positions(attention, pos);
             let n_chunks = decode_chunks(
                 positions,
                 decode_head_warps(n_head, kv_heads, attention.head_dim),

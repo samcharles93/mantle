@@ -43,6 +43,34 @@ __global__ void qsa_average_tail_f32_kernel(
     }
 }
 
+__device__ __forceinline__ void qsa_score_block_warp(
+    uint64_t* __restrict__ keys_out,
+    const float* __restrict__ q,
+    const float* __restrict__ blocks,
+    int heads,
+    int head_dim,
+    int lane,
+    int block_idx) {
+    const float* key = blocks + (size_t)block_idx * (size_t)head_dim;
+    float score = 0.0f;
+    for (int h = 0; h < heads; ++h) {
+        const float* qh = q + (size_t)h * (size_t)head_dim;
+        float dot = 0.0f;
+        for (int d = lane; d < head_dim; d += 32) {
+            dot += qh[d] * key[d];
+        }
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            dot += __shfl_down_sync(0xFFFFFFFFu, dot, offset);
+        }
+        if (lane == 0) {
+            score += fmaxf(dot, 0.0f);
+        }
+    }
+    if (lane == 0) {
+        keys_out[block_idx] = pack_score_key(score / sqrtf(static_cast<float>(head_dim)), block_idx);
+    }
+}
+
 __global__ void qsa_score_blocks_u64_kernel(
     uint64_t* __restrict__ keys_out,
     const float* __restrict__ q,
@@ -63,25 +91,37 @@ __global__ void qsa_score_blocks_u64_kernel(
     if (block_idx >= complete_blocks) {
         return;
     }
+    qsa_score_block_warp(keys_out, q, blocks, heads, head_dim, lane, block_idx);
+}
 
-    const float* key = blocks + (size_t)block_idx * (size_t)head_dim;
-    float score = 0.0f;
-    for (int h = 0; h < heads; ++h) {
-        const float* qh = q + (size_t)h * (size_t)head_dim;
-        float dot = 0.0f;
-        for (int d = lane; d < head_dim; d += 32) {
-            dot += qh[d] * key[d];
-        }
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            dot += __shfl_down_sync(0xFFFFFFFFu, dot, offset);
-        }
+// Decode graph variant: one query row, `cap_blocks` worth of warps, and the
+// valid count read from device memory so a captured launch sequence stays
+// correct as the position advances. Blocks past the current prefix get the
+// zero sentinel, which loses Top-K to every packed valid key.
+__global__ void qsa_score_blocks_u64_dev_kernel(
+    uint64_t* __restrict__ keys_out,
+    const float* __restrict__ q,
+    const float* __restrict__ blocks,
+    int heads,
+    int head_dim,
+    int cap_blocks,
+    int ratio,
+    const int* __restrict__ pos_ptr) {
+    constexpr int kWarpsPerBlock = 8;
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int block_idx = blockIdx.x * kWarpsPerBlock + warp_id;
+    if (block_idx >= cap_blocks) {
+        return;
+    }
+    const int complete = (*pos_ptr + 1) / ratio;
+    if (block_idx >= complete) {
         if (lane == 0) {
-            score += fmaxf(dot, 0.0f);
+            keys_out[block_idx] = 0;
         }
+        return;
     }
-    if (lane == 0) {
-        keys_out[block_idx] = pack_score_key(score / sqrtf(static_cast<float>(head_dim)), block_idx);
-    }
+    qsa_score_block_warp(keys_out, q, blocks, heads, head_dim, lane, block_idx);
 }
 
 // Find the keep-th largest packed key, then compact in block order. The
@@ -170,6 +210,35 @@ __global__ void qsa_expand_positions_kernel(
     int ratio,
     int complete_blocks,
     int tail_len) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int prefix_len = keep * ratio;
+    int total = prefix_len + tail_len;
+    if (idx >= total) {
+        return;
+    }
+    if (idx < prefix_len) {
+        int slot = idx / ratio;
+        int rem = idx % ratio;
+        selected_pos[idx] = kept_sorted[slot] * ratio + rem;
+    } else {
+        int tail_offset = idx - prefix_len;
+        selected_pos[idx] = complete_blocks * ratio + tail_offset;
+    }
+}
+
+// Decode graph variant: the prefix count and causal tail length come from
+// device memory so one captured launch covers every position. The grid is
+// frozen at the capacity bound `(keep + 1) * ratio`, which the selection
+// scratch is sized for; threads past the live length idle.
+__global__ void qsa_expand_positions_dev_kernel(
+    int* __restrict__ selected_pos,
+    const int* __restrict__ kept_sorted,
+    int keep,
+    int ratio,
+    const int* __restrict__ pos_ptr) {
+    const int pos = *pos_ptr;
+    const int complete_blocks = (pos + 1) / ratio;
+    const int tail_len = pos + 1 - complete_blocks * ratio;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int prefix_len = keep * ratio;
     int total = prefix_len + tail_len;
@@ -598,32 +667,41 @@ int mantleCudaQsaTopKTempBytes(
 #if MANTLE_HAS_CUB_TOPK
     auto env = make_topk_env(nullptr);
     size_t max_bytes = 0;
-    cudaError_t err = cub::DeviceTopK::MaxKeys(
-        nullptr,
-        max_bytes,
-        static_cast<const uint64_t*>(nullptr),
-        static_cast<uint64_t*>(nullptr),
-        max_blocks,
-        keep,
-        env);
+    auto query_topk = [&](int n) -> cudaError_t {
+        size_t bytes = 0;
+        cudaError_t qerr = cub::DeviceTopK::MaxKeys(
+            nullptr,
+            bytes,
+            static_cast<const uint64_t*>(nullptr),
+            static_cast<uint64_t*>(nullptr),
+            n,
+            keep,
+            env);
+        if (qerr == cudaSuccess && bytes > max_bytes) {
+            max_bytes = bytes;
+        }
+        return qerr;
+    };
+    cudaError_t err = query_topk(max_blocks);
     if (err != cudaSuccess) {
         return err;
     }
     if (max_blocks > keep + 1) {
-        size_t min_bytes = 0;
-        err = cub::DeviceTopK::MaxKeys(
-            nullptr,
-            min_bytes,
-            static_cast<const uint64_t*>(nullptr),
-            static_cast<uint64_t*>(nullptr),
-            keep + 1,
-            keep,
-            env);
+        err = query_topk(keep + 1);
         if (err != cudaSuccess) {
             return err;
         }
-        if (min_bytes > max_bytes) {
-            max_bytes = min_bytes;
+        // Also cover every power-of-two bucket used by graphed QSA selection.
+        for (int bucket = 1; bucket < max_blocks; bucket <<= 1) {
+            if (bucket > keep + 1) {
+                err = query_topk(bucket);
+                if (err != cudaSuccess) {
+                    return err;
+                }
+            }
+            if (bucket > max_blocks / 2) {
+                break;
+            }
         }
     }
 #else
@@ -656,28 +734,16 @@ int mantleCudaQsaTopKTempBytes(
     return cudaSuccess;
 }
 
-int mantleCudaQsaSelectPositions(
+static cudaError_t qsa_topk_and_sort_blocks(
     void* temp_storage,
     size_t temp_bytes,
     const uint64_t* keys_in,
     uint64_t* topk_keys,
     int* kept_unsorted,
     int* kept_sorted,
-    int* selected_pos,
-    int complete_blocks,
+    int num_keys,
     int keep,
-    int ratio,
-    int pos,
     cudaStream_t stream) {
-    if (!temp_storage || temp_bytes == 0 || !keys_in || !topk_keys || !kept_unsorted ||
-        !kept_sorted || !selected_pos || keep <= 0 || ratio <= 0 || complete_blocks <= keep) {
-        return cudaErrorInvalidValue;
-    }
-    int tail_len = pos + 1 - complete_blocks * ratio;
-    if (tail_len < 0) {
-        return cudaErrorInvalidValue;
-    }
-
 #if MANTLE_HAS_CUB_TOPK
     size_t topk_avail = temp_bytes;
     cudaError_t err = cub::DeviceTopK::MaxKeys(
@@ -685,14 +751,14 @@ int mantleCudaQsaSelectPositions(
         topk_avail,
         keys_in,
         topk_keys,
-        complete_blocks,
+        num_keys,
         keep,
         make_topk_env(stream));
     if (err != cudaSuccess) {
         return err;
     }
 #else
-    size_t sorted_bytes = align256(static_cast<size_t>(complete_blocks) * sizeof(uint64_t));
+    size_t sorted_bytes = align256(static_cast<size_t>(num_keys) * sizeof(uint64_t));
     if (temp_bytes <= sorted_bytes) {
         return cudaErrorInvalidValue;
     }
@@ -704,7 +770,7 @@ int mantleCudaQsaSelectPositions(
         radix_avail,
         keys_in,
         sorted_keys,
-        complete_blocks,
+        num_keys,
         0,
         64,
         stream);
@@ -731,7 +797,7 @@ int mantleCudaQsaSelectPositions(
     }
 
     size_t sort_avail = temp_bytes;
-    err = cub::DeviceRadixSort::SortKeys(
+    return cub::DeviceRadixSort::SortKeys(
         temp_storage,
         sort_avail,
         kept_unsorted,
@@ -740,14 +806,111 @@ int mantleCudaQsaSelectPositions(
         0,
         32,
         stream);
+}
+
+int mantleCudaQsaSelectPositions(
+    void* temp_storage,
+    size_t temp_bytes,
+    const uint64_t* keys_in,
+    uint64_t* topk_keys,
+    int* kept_unsorted,
+    int* kept_sorted,
+    int* selected_pos,
+    int complete_blocks,
+    int keep,
+    int ratio,
+    int pos,
+    cudaStream_t stream) {
+    if (!temp_storage || temp_bytes == 0 || !keys_in || !topk_keys || !kept_unsorted ||
+        !kept_sorted || !selected_pos || keep <= 0 || ratio <= 0 || complete_blocks <= keep) {
+        return cudaErrorInvalidValue;
+    }
+    int tail_len = pos + 1 - complete_blocks * ratio;
+    if (tail_len < 0) {
+        return cudaErrorInvalidValue;
+    }
+
+    cudaError_t err = qsa_topk_and_sort_blocks(
+        temp_storage,
+        temp_bytes,
+        keys_in,
+        topk_keys,
+        kept_unsorted,
+        kept_sorted,
+        complete_blocks,
+        keep,
+        stream);
     if (err != cudaSuccess) {
         return err;
     }
 
+    int block = 256;
     int total = keep * ratio + tail_len;
     int expand_grid = (total + block - 1) / block;
     qsa_expand_positions_kernel<<<expand_grid, block, 0, stream>>>(
         selected_pos, kept_sorted, keep, ratio, complete_blocks, tail_len);
+    return cudaGetLastError();
+}
+
+int mantleCudaQsaScoreBlocksU64Dev(
+    uint64_t* keys_out,
+    const float* q,
+    const float* blocks,
+    int heads,
+    int head_dim,
+    int cap_blocks,
+    int ratio,
+    const int* pos_ptr,
+    cudaStream_t stream) {
+    if (!keys_out || !q || !blocks || !pos_ptr || heads <= 0 || head_dim <= 0 ||
+        cap_blocks <= 0 || ratio <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    constexpr int kWarpsPerBlock = 8;
+    int grid = (cap_blocks + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    qsa_score_blocks_u64_dev_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+        keys_out, q, blocks, heads, head_dim, cap_blocks, ratio, pos_ptr);
+    return cudaGetLastError();
+}
+
+int mantleCudaQsaSelectPositionsDev(
+    void* temp_storage,
+    size_t temp_bytes,
+    const uint64_t* keys_in,
+    uint64_t* topk_keys,
+    int* kept_unsorted,
+    int* kept_sorted,
+    int* selected_pos,
+    int keep,
+    int ratio,
+    int cap_blocks,
+    const int* pos_ptr,
+    cudaStream_t stream) {
+    if (!temp_storage || temp_bytes == 0 || !keys_in || !topk_keys || !kept_unsorted ||
+        !kept_sorted || !selected_pos || !pos_ptr || keep <= 0 || ratio <= 0 ||
+        cap_blocks <= keep) {
+        return cudaErrorInvalidValue;
+    }
+
+    cudaError_t err = qsa_topk_and_sort_blocks(
+        temp_storage,
+        temp_bytes,
+        keys_in,
+        topk_keys,
+        kept_unsorted,
+        kept_sorted,
+        cap_blocks,
+        keep,
+        stream);
+    if (err != cudaSuccess) {
+        return err;
+    }
+
+    int block = 256;
+    int capacity_total = (keep + 1) * ratio;
+    int expand_grid = (capacity_total + block - 1) / block;
+    qsa_expand_positions_dev_kernel<<<expand_grid, block, 0, stream>>>(
+        selected_pos, kept_sorted, keep, ratio, pos_ptr);
     return cudaGetLastError();
 }
 

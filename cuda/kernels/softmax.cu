@@ -1064,6 +1064,9 @@ extern "C"
     const uint8_t *key_valid;
     int selected_rows;
     int selected_stride;
+    // Sparse QSA graph mode: selection length = sel_len_base + (pos+1) % sel_mod.
+    int sel_len_base;
+    int sel_mod;
   };
 
 } // extern "C": the templated decode kernel below cannot carry C linkage
@@ -1183,11 +1186,19 @@ namespace
 
     // Chunk `chunk` of `n_chunks` equal contiguous runs over start..=pos. The
     // host keeps n_chunks <= pos - start + 1, so no run is empty and the
-    // reduce never sees a partial with a zero sum.
-    const int pos = a.pos_ptr ? *a.pos_ptr : a.pos;
-    const int start = a.pos_ptr
-        ? (a.window > 0 ? max(pos - a.window + 1, 0) : 0)
-        : a.start;
+    // reduce never sees a partial with a zero sum. Sparse QSA graph mode
+    // reinterprets the device position as a selection cursor, mirroring the
+    // split-kernel prologue.
+    const bool sel_dev =
+        a.selected_pos != nullptr && a.pos_ptr != nullptr && a.sel_mod > 0;
+    const int raw_pos = a.pos_ptr ? *a.pos_ptr : a.pos;
+    const int pos = sel_dev
+        ? (a.sel_len_base + ((raw_pos + 1) % a.sel_mod)) - 1
+        : raw_pos;
+    const int start = sel_dev
+        ? 0
+        : (a.pos_ptr ? (a.window > 0 ? max(pos - a.window + 1, 0) : 0)
+                     : a.start);
     const int total = pos - start + 1;
     const int per = (total + a.n_chunks - 1) / a.n_chunks;
     const int lo = start + chunk * per;
@@ -1524,10 +1535,18 @@ namespace
     if (count <= 0 || chunk >= a.n_chunks)
       return;
 
-    const int pos = a.pos_ptr ? *a.pos_ptr : a.pos;
-    const int start = a.pos_ptr
-        ? (a.window > 0 ? max(pos - a.window + 1, 0) : 0)
-        : a.start;
+    // Sparse QSA under graph replay: the selection length tracks device
+    // positions, so reinterpret the raw position as a selection cursor and let
+    // the frozen chunk split re-partition [0, len).
+    const bool sel_dev =
+        a.selected_pos != nullptr && a.pos_ptr != nullptr && a.sel_mod > 0;
+    const int raw_pos = a.pos_ptr ? *a.pos_ptr : a.pos;
+    const int pos = sel_dev
+        ? (a.sel_len_base + ((raw_pos + 1) % a.sel_mod)) - 1
+        : raw_pos;
+    const int start = sel_dev
+        ? 0
+        : (a.pos_ptr ? (a.window > 0 ? max(pos - a.window + 1, 0) : 0) : a.start);
     const int total = pos - start + 1;
     const int per = (total + a.n_chunks - 1) / a.n_chunks;
     const int lo = start + chunk * per;
@@ -3813,8 +3832,12 @@ extern "C"
          a.selected_stride < 2 || a.n_chunks != 1 || a.out_gate || a.out_xq || a.sinks))
       return cudaErrorInvalidValue;
     if (a.selected_pos != nullptr &&
-        (a.pos_ptr != nullptr || a.ring != 0 || a.start != 0 ||
-         a.rel_states != nullptr || a.pos >= a.cache_len))
+        ((a.pos_ptr != nullptr &&
+          !(a.sel_len_base > 0 && a.sel_mod > 0 && a.selected_rows == 1 &&
+            a.selected_stride == 0 && a.n_chunks <= a.sel_len_base &&
+            a.sel_len_base + a.sel_mod - 1 <= a.cache_len)) ||
+         a.ring != 0 || a.start != 0 || a.rel_states != nullptr ||
+         a.pos >= a.cache_len))
       return cudaErrorInvalidValue;
     if (a.pos_ptr)
     {
