@@ -330,3 +330,126 @@ fn qwen4_engram_vram_cache_eviction_and_draft_prefetch_are_bit_exact() {
         "fixture positions did not discriminate: {diff_next:.2e}"
     );
 }
+
+/// Cycles the fixture ids into a prompt longer than the tiny indexer budget.
+/// Every id stays inside the small vocabulary and both the device paths and
+/// the CPU reference see the same stream, so any divergence is a path bug.
+fn long_prompt(ids: &[u32], len: usize) -> Vec<u32> {
+    (0..len).map(|i| ids[i % ids.len()]).collect()
+}
+
+fn cpu_logits_at(tokens: &[u32], context: usize) -> Vec<Vec<f32>> {
+    let instance = load_model(
+        oracle("tiny-model/tiny.mcf"),
+        context,
+        &LoadOptions::default(),
+    )
+    .expect("cpu load");
+    let mut model = Model::new(instance).expect("cpu model");
+    tokens
+        .iter()
+        .map(|&token| model.forward_token(token as i32).expect("cpu token"))
+        .collect()
+}
+
+/// The batched prefill path must hold at prompts far past the QSA budget, and
+/// the token-by-token fallback it can take must produce the same last-row
+/// logits. A TTFT change rides on exactly this parity: forcing a scratch
+/// allocation failure drives the serial path over one prompt, capping the row
+/// count drives many chunks through one batched call, and both are held to
+/// the CPU reference and to each other.
+#[test]
+fn qwen4_serial_fallback_and_row_capped_chunking_match_at_scale() {
+    if Cuda::new().is_err() {
+        eprintln!("skip: no CUDA device");
+        return;
+    }
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let (ids, dense) = read_fixture();
+    assert!(
+        dense > 0 && ids.len() > dense,
+        "fixture must cross the QSA threshold"
+    );
+
+    // The tiny model's configured maximum context. A prompt several times the
+    // indexer budget fits inside it with room for many chunk crossings.
+    let context = 128;
+    let prompt = long_prompt(&ids, 96);
+    assert!(
+        prompt.len() > 4 * dense,
+        "prompt must run far past the QSA threshold"
+    );
+
+    let cuda = Cuda::new().expect("cuda");
+    let mut device =
+        DeviceModel::load(cuda, oracle("tiny-model/tiny.mcf"), &options(true, context))
+            .expect("load");
+    let want = cpu_logits_at(&prompt, context);
+    let target = want.last().expect("last reference row");
+
+    // A forced batch-scratch allocation failure sends the whole prompt through
+    // the token-by-token path with a discriminating reason.
+    device.reset().expect("reset before serial prefill");
+    device.inject_batch_alloc_failure(true);
+    let serial = device.prefill(&prompt).expect("serial prefill");
+    device.inject_batch_alloc_failure(false);
+    let stats = device.last_prefill();
+    assert!(
+        !stats.batched,
+        "the injected failure forced the token-by-token path: {stats:?}"
+    );
+    let reason = stats.fallback_reason.clone().expect("fallback reason");
+    assert!(
+        reason.contains("allocate"),
+        "unexpected fallback reason: {reason}"
+    );
+    let serial_residual = relative(&serial, target);
+    eprintln!(
+        "qwen4 serial prefill ({} tokens): residual {serial_residual:.2e}, reason: {reason}",
+        prompt.len()
+    );
+    assert!(
+        serial_residual < 1e-3,
+        "serial prefill residual {serial_residual:.2e}"
+    );
+
+    // A low row cap splits one call into chunks that cross block boundaries
+    // and the QSA budget repeatedly without a second load or reset.
+    device.reset().expect("reset before capped chunked prefill");
+    device.cap_prefill_batch_rows(16);
+    let chunked = device.prefill(&prompt).expect("capped chunked prefill");
+    device.cap_prefill_batch_rows(0);
+    let stats = device.last_prefill();
+    assert!(
+        stats.batched,
+        "row-capped prompt must stay batched: {stats:?}"
+    );
+    assert_eq!(stats.chunk_rows, 16);
+    assert_eq!(stats.chunks, prompt.len().div_ceil(16), "chunk count");
+    let chunked_residual = relative(&chunked, target);
+    eprintln!(
+        "qwen4 row-capped chunked prefill: {} chunks of {} rows, residual {chunked_residual:.2e}",
+        stats.chunks, stats.chunk_rows
+    );
+    assert!(
+        chunked_residual < 1e-3,
+        "capped chunked prefill residual {chunked_residual:.2e}"
+    );
+
+    // The two paths must agree at the last position; this is the parity a TTFT
+    // change on the batched path rides on.
+    let cross = relative(&chunked, &serial);
+    eprintln!("qwen4 batched-vs-serial last-row diff: {cross:.2e}");
+    assert!(
+        cross < 1e-3,
+        "batched and serial prefill disagree: {cross:.2e}"
+    );
+
+    // Negative discrimination at this scale: the neighbouring position must be
+    // far away relative to both residuals.
+    let neighbour = want.get(want.len() - 2).expect("second-to-last row");
+    assert!(
+        relative(&chunked, neighbour) > 10.0 * cross.max(serial_residual),
+        "residual cannot discriminate positions at this scale"
+    );
+}
