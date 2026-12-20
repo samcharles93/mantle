@@ -1,0 +1,135 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// 4-warp register-resident Flash-Decoding Q8 attention for head_dim == 128.
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint seq_len;
+    uint start_pos;
+    uint ring_len;
+    uint num_splits;
+    uint is_q8;
+    float attn_scale;
+    float softcap;
+} params;
+
+layout(std430, binding = 0) readonly buffer Query { float q[]; };
+layout(std430, binding = 1) readonly buffer KCache { uint k_data[]; };
+layout(std430, binding = 2) readonly buffer KScales { float k_scales[]; };
+layout(std430, binding = 3) readonly buffer VCache { uint v_data[]; };
+layout(std430, binding = 4) readonly buffer VScales { float v_scales[]; };
+layout(std430, binding = 5) writeonly buffer Out { float dst[]; };
+layout(std430, binding = 6) writeonly buffer PartialML { float partial_ml[]; };
+layout(std430, binding = 7) writeonly buffer PartialAcc { float partial_acc[]; };
+
+shared float s_m[4];
+shared float s_l[4];
+shared vec4 s_acc[4][32];
+
+vec4 unpack_i8x4(uint word) {
+    int b0 = (int(word & 0xFFu) << 24) >> 24;
+    int b1 = (int((word >> 8u) & 0xFFu) << 24) >> 24;
+    int b2 = (int((word >> 16u) & 0xFFu) << 24) >> 24;
+    int b3 = (int(word >> 24u) << 24) >> 24;
+    return vec4(float(b0), float(b1), float(b2), float(b3));
+}
+
+void main() {
+    uint qh = gl_WorkGroupID.x;
+    uint split = gl_WorkGroupID.y;
+    if (qh >= params.n_heads || split >= params.num_splits) {
+        return;
+    }
+
+    uint lane = gl_LocalInvocationID.x;
+    uint wid = gl_LocalInvocationID.y;
+    uint kv_h = qh / (params.n_heads / params.n_kv_heads);
+    uint kv_stride = params.n_kv_heads * 128u;
+    uint kv_head_off = kv_h * 128u;
+    uint blocks_per_row = kv_stride >> 5u;
+    uint blk_off = (kv_head_off >> 5u) + (lane >> 3u);
+    uint d = lane * 4u;
+
+    uint total_len = (params.seq_len > params.start_pos) ? (params.seq_len - params.start_pos) : 0u;
+    uint chunk = (total_len + params.num_splits - 1u) / params.num_splits;
+    uint p0 = params.start_pos + split * chunk;
+    uint p1 = min(params.seq_len, p0 + chunk);
+
+    uint q_base = qh * 128u + d;
+    vec4 q_reg = vec4(q[q_base], q[q_base + 1u], q[q_base + 2u], q[q_base + 3u]);
+    vec4 acc = vec4(0.0);
+
+    float m_val = -3.402823466e+38;
+    float l_val = 0.0;
+
+    for (uint p = p0 + wid; p < p1; p += 4u) {
+        uint slot = p % params.ring_len;
+        uint word_idx = (slot * kv_stride + kv_head_off + d) >> 2u;
+        uint blk_idx = slot * blocks_per_row + blk_off;
+        vec4 kv = unpack_i8x4(k_data[word_idx]) * k_scales[blk_idx];
+        float dot_val = subgroupAdd(dot(q_reg, kv));
+
+        float score = dot_val * params.attn_scale;
+        if (params.softcap > 0.0) {
+            score = tanh(clamp(score / params.softcap, -20.0, 20.0)) * params.softcap;
+        }
+
+        float new_m = max(m_val, score);
+        float alpha = (l_val > 0.0) ? exp(m_val - new_m) : 0.0;
+        float beta = exp(score - new_m);
+        l_val = l_val * alpha + beta;
+        m_val = new_m;
+
+        vec4 vv = unpack_i8x4(v_data[word_idx]) * v_scales[blk_idx];
+        acc = acc * alpha + beta * vv;
+    }
+
+    s_acc[wid][lane] = acc;
+    if (lane == 0u) {
+        s_m[wid] = m_val;
+        s_l[wid] = l_val;
+    }
+    barrier();
+
+    if (wid == 0u) {
+        float m0 = s_m[0];
+        float l0 = s_l[0];
+        vec4 a0 = s_acc[0][lane];
+        for (uint w = 1u; w < 4u; w++) {
+            float mw = s_m[w];
+            float lw = s_l[w];
+            if (lw > 0.0) {
+                float nm = max(m0, mw);
+                float alpha = (l0 > 0.0) ? exp(m0 - nm) : 0.0;
+                float beta = exp(mw - nm);
+                a0 = a0 * alpha + beta * s_acc[w][lane];
+                l0 = l0 * alpha + lw * beta;
+                m0 = nm;
+            }
+        }
+        if (params.num_splits == 1u) {
+            float inv_l = (l0 > 0.0) ? (1.0 / l0) : 0.0;
+            vec4 out_v = a0 * inv_l;
+            dst[q_base] = out_v.x;
+            dst[q_base + 1u] = out_v.y;
+            dst[q_base + 2u] = out_v.z;
+            dst[q_base + 3u] = out_v.w;
+        } else {
+            uint split_idx = qh * params.num_splits + split;
+            if (lane == 0u) {
+                partial_ml[split_idx * 2u] = m0;
+                partial_ml[split_idx * 2u + 1u] = l0;
+            }
+            uint p_base = split_idx * 128u + d;
+            partial_acc[p_base] = a0.x;
+            partial_acc[p_base + 1u] = a0.y;
+            partial_acc[p_base + 2u] = a0.z;
+            partial_acc[p_base + 3u] = a0.w;
+        }
+    }
+}

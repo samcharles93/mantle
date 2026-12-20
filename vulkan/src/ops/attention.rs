@@ -128,9 +128,22 @@ pub fn attn_decode(
     };
     let ks = k_scales.unwrap_or(k_data);
     let vs = v_scales.unwrap_or(v_data);
+    let pipe_name = if dev.caps.subgroup_arithmetic && dev.caps.subgroup_size == 32 {
+        match (is_q8, head_dim) {
+            (false, 64) => "attn_decode_f16_d64",
+            (false, 128) => "attn_decode_f16_d128",
+            (false, 256) => "attn_decode_f16_d256",
+            (true, 64) => "attn_decode_q8_d64",
+            (true, 128) => "attn_decode_q8_d128",
+            (true, 256) => "attn_decode_q8_d256",
+            _ => "attn_decode",
+        }
+    } else {
+        "attn_decode"
+    };
     cmd.dispatch(
         dev,
-        reg.get("attn_decode")?,
+        reg.get(pipe_name)?,
         &[q, k_data, ks, v_data, vs, dst, partial_ml, partial_acc],
         push_bytes(&p),
         [n_heads, num_splits, 1],

@@ -715,13 +715,10 @@ impl VulkanModel {
                         };
                         let span = seq_len - start_pos;
                         let num_splits = if span >= 256 {
-                            8
-                        } else if span >= 64 {
-                            4
+                            (span / 128).clamp(2, DECODE_MAX_SPLITS)
                         } else {
                             1
-                        }
-                        .min(DECODE_MAX_SPLITS);
+                        };
                         attn_decode(
                             &self.dev,
                             &self.reg,

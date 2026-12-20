@@ -30,7 +30,7 @@ pub(crate) const PREFILL_CHUNK: usize = 256;
 /// Maximum tokens in a speculative verify block (`forward_block`).
 pub(crate) const MAX_VERIFY_BLOCK: usize = 32;
 /// Maximum Flash-Decoding split-KV partitions.
-pub(crate) const DECODE_MAX_SPLITS: usize = 16;
+pub(crate) const DECODE_MAX_SPLITS: usize = 32;
 
 pub(crate) struct ScratchBuffers {
     pub tokens: DeviceBuffer,

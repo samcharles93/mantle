@@ -88,6 +88,108 @@ void main() {
         : 0u;
 
     uint q_base = (b * params.n_heads + qh) * hd;
+
+    if (params.is_q8 == 0u && hd == 128u && gl_SubgroupSize == 32u) {
+        uint d = tid * 4u;
+        vec4 q_reg = vec4(q[q_base + d], q[q_base + d + 1u], q[q_base + d + 2u], q[q_base + d + 3u]);
+        vec4 acc4 = vec4(0.0);
+        float m_val = -3.402823466e+38;
+        float l_val = 0.0;
+        for (uint p = start_pos; p < end_pos; p++) {
+            uint slot = p % params.ring_len;
+            uint kv_u32 = (slot * kv_stride + kv_head_off + d) >> 1u;
+            vec4 kv = vec4(unpackHalf2x16(k_data[kv_u32]), unpackHalf2x16(k_data[kv_u32 + 1u]));
+            float score = subgroupAdd(dot(q_reg, kv)) * params.attn_scale;
+            if (params.softcap > 0.0) {
+                score = tanh(clamp(score / params.softcap, -20.0, 20.0)) * params.softcap;
+            }
+            float new_m = max(m_val, score);
+            float alpha = (l_val > 0.0) ? exp(m_val - new_m) : 0.0;
+            float beta = exp(score - new_m);
+            l_val = l_val * alpha + beta;
+            m_val = new_m;
+            vec4 vv = vec4(unpackHalf2x16(v_data[kv_u32]), unpackHalf2x16(v_data[kv_u32 + 1u]));
+            acc4 = acc4 * alpha + beta * vv;
+        }
+        float inv_l = (l_val > 0.0) ? (1.0 / l_val) : 0.0;
+        vec4 out_v = acc4 * inv_l;
+        dst[q_base + d] = out_v.x;
+        dst[q_base + d + 1u] = out_v.y;
+        dst[q_base + d + 2u] = out_v.z;
+        dst[q_base + d + 3u] = out_v.w;
+        return;
+    }
+
+    if (params.is_q8 == 0u && hd == 64u && gl_SubgroupSize == 32u) {
+        uint d = tid * 2u;
+        vec2 q_reg = vec2(q[q_base + d], q[q_base + d + 1u]);
+        vec2 acc2 = vec2(0.0);
+        float m_val = -3.402823466e+38;
+        float l_val = 0.0;
+        for (uint p = start_pos; p < end_pos; p++) {
+            uint slot = p % params.ring_len;
+            uint kv_u32 = (slot * kv_stride + kv_head_off + d) >> 1u;
+            vec2 kv = unpackHalf2x16(k_data[kv_u32]);
+            float score = subgroupAdd(dot(q_reg, kv)) * params.attn_scale;
+            if (params.softcap > 0.0) {
+                score = tanh(clamp(score / params.softcap, -20.0, 20.0)) * params.softcap;
+            }
+            float new_m = max(m_val, score);
+            float alpha = (l_val > 0.0) ? exp(m_val - new_m) : 0.0;
+            float beta = exp(score - new_m);
+            l_val = l_val * alpha + beta;
+            m_val = new_m;
+            vec2 vv = unpackHalf2x16(v_data[kv_u32]);
+            acc2 = acc2 * alpha + beta * vv;
+        }
+        float inv_l = (l_val > 0.0) ? (1.0 / l_val) : 0.0;
+        vec2 out_v = acc2 * inv_l;
+        dst[q_base + d] = out_v.x;
+        dst[q_base + d + 1u] = out_v.y;
+        return;
+    }
+
+    if (params.is_q8 == 0u && hd == 256u && gl_SubgroupSize == 32u) {
+        uint d = tid * 8u;
+        vec4 q0 = vec4(q[q_base + d], q[q_base + d + 1u], q[q_base + d + 2u], q[q_base + d + 3u]);
+        vec4 q1 = vec4(q[q_base + d + 4u], q[q_base + d + 5u], q[q_base + d + 6u], q[q_base + d + 7u]);
+        vec4 acc0 = vec4(0.0);
+        vec4 acc1 = vec4(0.0);
+        float m_val = -3.402823466e+38;
+        float l_val = 0.0;
+        for (uint p = start_pos; p < end_pos; p++) {
+            uint slot = p % params.ring_len;
+            uint kv_u32 = (slot * kv_stride + kv_head_off + d) >> 1u;
+            vec4 k0 = vec4(unpackHalf2x16(k_data[kv_u32]), unpackHalf2x16(k_data[kv_u32 + 1u]));
+            vec4 k1 = vec4(unpackHalf2x16(k_data[kv_u32 + 2u]), unpackHalf2x16(k_data[kv_u32 + 3u]));
+            float score = subgroupAdd(dot(q0, k0) + dot(q1, k1)) * params.attn_scale;
+            if (params.softcap > 0.0) {
+                score = tanh(clamp(score / params.softcap, -20.0, 20.0)) * params.softcap;
+            }
+            float new_m = max(m_val, score);
+            float alpha = (l_val > 0.0) ? exp(m_val - new_m) : 0.0;
+            float beta = exp(score - new_m);
+            l_val = l_val * alpha + beta;
+            m_val = new_m;
+            vec4 v0 = vec4(unpackHalf2x16(v_data[kv_u32]), unpackHalf2x16(v_data[kv_u32 + 1u]));
+            vec4 v1 = vec4(unpackHalf2x16(v_data[kv_u32 + 2u]), unpackHalf2x16(v_data[kv_u32 + 3u]));
+            acc0 = acc0 * alpha + beta * v0;
+            acc1 = acc1 * alpha + beta * v1;
+        }
+        float inv_l = (l_val > 0.0) ? (1.0 / l_val) : 0.0;
+        vec4 o0 = acc0 * inv_l;
+        vec4 o1 = acc1 * inv_l;
+        dst[q_base + d] = o0.x;
+        dst[q_base + d + 1u] = o0.y;
+        dst[q_base + d + 2u] = o0.z;
+        dst[q_base + d + 3u] = o0.w;
+        dst[q_base + d + 4u] = o1.x;
+        dst[q_base + d + 5u] = o1.y;
+        dst[q_base + d + 6u] = o1.z;
+        dst[q_base + d + 7u] = o1.w;
+        return;
+    }
+
     float q_reg[16];
     float acc[16];
     uint n_iters = (hd + 31u) >> 5u;

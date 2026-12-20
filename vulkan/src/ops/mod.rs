@@ -242,6 +242,31 @@ pub fn register_all_ops(dev: &VulkanDevice, reg: &mut PipelineRegistry) -> Resul
         8,
         size_of::<attention::AttnDecodeParams>(),
     )?;
+    for name in [
+        "attn_decode_f16_d64",
+        "attn_decode_f16_d128",
+        "attn_decode_f16_d256",
+        "attn_decode_q8_d64",
+        "attn_decode_q8_d128",
+        "attn_decode_q8_d256",
+    ] {
+        let bytes: &[u8] = match name {
+            "attn_decode_f16_d64" => spv!("attn_decode_f16_d64"),
+            "attn_decode_f16_d128" => spv!("attn_decode_f16_d128"),
+            "attn_decode_f16_d256" => spv!("attn_decode_f16_d256"),
+            "attn_decode_q8_d64" => spv!("attn_decode_q8_d64"),
+            "attn_decode_q8_d128" => spv!("attn_decode_q8_d128"),
+            "attn_decode_q8_d256" => spv!("attn_decode_q8_d256"),
+            _ => unreachable!(),
+        };
+        reg.register(
+            dev,
+            name,
+            bytes,
+            8,
+            size_of::<attention::AttnDecodeParams>(),
+        )?;
+    }
     reg.register(
         dev,
         "attn_decode_reduce",
