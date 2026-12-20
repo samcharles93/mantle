@@ -8,7 +8,9 @@
 use std::fs;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use clap::Args;
 use mantle_engine::generate::Model as GenModel;
@@ -134,6 +136,82 @@ pub struct CompareArgs {
     pub seed: Option<u64>,
 }
 
+/// Minimum gap between periodic progress lines while scoring.
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Prints scoring progress every [`PROGRESS_INTERVAL`] and at the last position.
+struct Progress {
+    phase: &'static str,
+    total: usize,
+    started: Instant,
+    last: Option<Instant>,
+}
+
+impl Progress {
+    fn new(phase: &'static str, total: usize) -> Self {
+        Self {
+            phase,
+            total,
+            started: Instant::now(),
+            last: None,
+        }
+    }
+
+    fn advance(&mut self, done: usize) {
+        let due = done == self.total
+            || self
+                .last
+                .is_none_or(|last| last.elapsed() >= PROGRESS_INTERVAL);
+        if !due {
+            return;
+        }
+        eprintln!(
+            "compare: scoring {} {done}/{} positions in {:.1}s",
+            self.phase,
+            self.total,
+            self.started.elapsed().as_secs_f64()
+        );
+        self.last = Some(Instant::now());
+    }
+}
+
+/// Prints elapsed time every [`PROGRESS_INTERVAL`] while a model loads, so a
+/// large reference does not look stuck.
+struct LoadTicker {
+    stop: Option<mpsc::Sender<()>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl LoadTicker {
+    fn start(label: String) -> Self {
+        let (stop, wake) = mpsc::channel::<()>();
+        let started = Instant::now();
+        let handle = thread::spawn(move || {
+            while let Err(mpsc::RecvTimeoutError::Timeout) = wake.recv_timeout(PROGRESS_INTERVAL) {
+                eprintln!(
+                    "compare: {label} {:.1}s elapsed",
+                    started.elapsed().as_secs_f64()
+                );
+            }
+        });
+        Self {
+            stop: Some(stop),
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for LoadTicker {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Summary of the per-position divergence from the reference.
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
 pub struct CompareStats {
@@ -233,13 +311,21 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
         read_ref_cache(path, max_tokens)?
     } else {
         eprintln!("compare: loading reference {}", reference.display());
-        let (mut reference_model, reference_tokenizer) = load(
-            &reference,
-            &args.backend,
-            max_tokens + 1,
-            &tokenizer_paths,
-            None,
-        )?;
+        let load_started = Instant::now();
+        let (mut reference_model, reference_tokenizer) = {
+            let _ticker = LoadTicker::start("loading reference".to_string());
+            load(
+                &reference,
+                &args.backend,
+                max_tokens + 1,
+                &tokenizer_paths,
+                None,
+            )?
+        };
+        eprintln!(
+            "compare: loaded reference in {:.2}s",
+            load_started.elapsed().as_secs_f64()
+        );
         let mut tokens = encode(&reference_tokenizer, &text)?;
         if tokens.len() > max_tokens {
             tokens.truncate(max_tokens);
@@ -247,7 +333,8 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
         if tokens.len() < 2 {
             return Err("compare: text has fewer than two tokens".into());
         }
-        let reference = score_reference(reference_model.as_mut(), &tokens)?;
+        let reference =
+            score_reference_windows_phase(reference_model.as_mut(), &[&tokens], Some("reference"))?;
         drop(reference_model);
         drop(reference_tokenizer);
         if let Some(path) = &cache_path {
@@ -267,13 +354,21 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
             model_path.display(),
             reference.len()
         );
-        let (mut model, tokenizer) = load(
-            model_path,
-            &args.backend,
-            tokens.len() + 1,
-            &tokenizer_paths,
-            loop_exit,
-        )?;
+        let load_started = Instant::now();
+        let (mut model, tokenizer) = {
+            let _ticker = LoadTicker::start(format!("loading model {}", model_path.display()));
+            load(
+                model_path,
+                &args.backend,
+                tokens.len() + 1,
+                &tokenizer_paths,
+                loop_exit,
+            )?
+        };
+        eprintln!(
+            "compare: loaded model in {:.2}s",
+            load_started.elapsed().as_secs_f64()
+        );
         let own = encode(&tokenizer, &text)?;
         if own.len() < tokens.len() || own[..tokens.len()] != tokens[..] {
             return Err(format!(
@@ -282,11 +377,14 @@ pub fn run(mut args: CompareArgs) -> Result<(), Box<dyn std::error::Error>> {
             )
             .into());
         }
-        let (stats, positions) = if args.positions.is_some() {
-            score_candidate(model.as_mut(), &tokens, &reference)?
-        } else {
-            score_candidate_windows(model.as_mut(), std::slice::from_ref(&tokens), &reference)?
-        };
+        let keep_rows = args.positions.is_some();
+        let (stats, positions) = score_candidate_scoring(
+            model.as_mut(),
+            &tokens,
+            &reference,
+            keep_rows,
+            Some("candidate"),
+        )?;
         let adaptive_summary = model.adaptive_loop_summary();
         drop(model);
         drop(tokenizer);
@@ -529,11 +627,20 @@ pub(crate) fn score_reference_windows(
     model: &mut dyn GenModel,
     windows: &[impl AsRef<[i32]>],
 ) -> Result<Vec<PositionLogProbs>, String> {
+    score_reference_windows_phase(model, windows, None)
+}
+
+fn score_reference_windows_phase(
+    model: &mut dyn GenModel,
+    windows: &[impl AsRef<[i32]>],
+    phase: Option<&'static str>,
+) -> Result<Vec<PositionLogProbs>, String> {
     let total: usize = windows
         .iter()
         .map(|w| w.as_ref().len().saturating_sub(1))
         .sum();
     let mut out = Vec::with_capacity(total);
+    let mut progress = phase.map(|phase| Progress::new(phase, total));
     for window in windows {
         let tokens = window.as_ref();
         if tokens.len() < 2 {
@@ -547,6 +654,9 @@ pub(crate) fn score_reference_windows(
             let mut log_probs = vec![0.0f32; logits.len()];
             let argmax = log_softmax_into(&mut log_probs, logits);
             out.push(PositionLogProbs { log_probs, argmax });
+            if let Some(progress) = progress.as_mut() {
+                progress.advance(out.len());
+            }
             Ok(())
         })?;
     }
@@ -567,15 +677,26 @@ pub(crate) fn score_candidate_windows(
     windows: &[Vec<i32>],
     reference: &[PositionLogProbs],
 ) -> Result<(CompareStats, Vec<PositionRow>), String> {
-    score_windows(model, windows, reference, false)
+    score_windows(model, windows, reference, false, None)
 }
 
-pub(crate) fn score_candidate(
+#[cfg(test)]
+fn score_candidate(
     model: &mut dyn GenModel,
     tokens: &[i32],
     reference: &[PositionLogProbs],
 ) -> Result<(CompareStats, Vec<PositionRow>), String> {
-    score_windows(model, &[tokens], reference, true)
+    score_candidate_scoring(model, tokens, reference, true, None)
+}
+
+fn score_candidate_scoring(
+    model: &mut dyn GenModel,
+    tokens: &[i32],
+    reference: &[PositionLogProbs],
+    keep_rows: bool,
+    phase: Option<&'static str>,
+) -> Result<(CompareStats, Vec<PositionRow>), String> {
+    score_windows(model, &[tokens], reference, keep_rows, phase)
 }
 
 fn score_windows(
@@ -583,9 +704,11 @@ fn score_windows(
     windows: &[impl AsRef<[i32]>],
     reference: &[PositionLogProbs],
     keep_rows: bool,
+    phase: Option<&'static str>,
 ) -> Result<(CompareStats, Vec<PositionRow>), String> {
     let mut rows = Vec::with_capacity(if keep_rows { reference.len() } else { 0 });
     let mut kls = Vec::with_capacity(reference.len());
+    let mut progress = phase.map(|phase| Progress::new(phase, reference.len()));
     let mut log_probs = Vec::new();
     let mut agree = 0usize;
     let mut ref_nll = 0.0f64;
@@ -624,6 +747,9 @@ fn score_windows(
             model_nll += model_here;
             let kl = kl_divergence(&ref_row.log_probs, &log_probs);
             kls.push(kl);
+            if let Some(progress) = progress.as_mut() {
+                progress.advance(kls.len());
+            }
             if keep_rows {
                 rows.push(PositionRow {
                     position,
