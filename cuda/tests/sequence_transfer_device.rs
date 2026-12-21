@@ -7,7 +7,10 @@
 
 use std::path::{Path, PathBuf};
 
-use mantle_cuda::{Cuda, DeviceKvType, DeviceModel, DeviceOptions, DeviceSequenceState};
+use mantle_cuda::{
+    Cuda, DEFAULT_PINNED_CHUNK_BYTES, DeviceKvType, DeviceModel, DeviceOptions,
+    DeviceSequenceState, PinnedChunkPool,
+};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -150,12 +153,22 @@ fn cuda_qwen4_state_transfers_into_batching() {
 }
 
 fn check_park_and_restore(name: &str, host_routed_experts: bool, kv_type: DeviceKvType) {
+    check_park_and_restore_with_budget(name, host_routed_experts, kv_type, 64 * 1024 * 1024);
+}
+
+fn check_park_and_restore_with_budget(
+    name: &str,
+    host_routed_experts: bool,
+    kv_type: DeviceKvType,
+    pool_bytes: usize,
+) {
     if Cuda::new().is_err() {
         eprintln!("skip: no CUDA device");
         return;
     }
     let _gpu_guard = mantle_testkit::gpu_lock();
     let mut model = load_with_kv(name, host_routed_experts, kv_type);
+    let pool = PinnedChunkPool::new(pool_bytes, DEFAULT_PINNED_CHUNK_BYTES);
 
     let prompt_a_head: Vec<u32> = vec![2, 3, 4, 5];
     let prompt_a_mid: Vec<u32> = vec![6, 7, 8, 9, 10, 11, 12, 13];
@@ -186,21 +199,59 @@ fn check_park_and_restore(name: &str, host_routed_experts: bool, kv_type: Device
     model
         .prefill_sequence(&mut slot, &prompt_a_head)
         .expect("slot head");
-    let parked_short = model.park_sequence(&slot).expect("park short");
+    let footprint = model
+        .estimate_parked_footprint(&slot, DEFAULT_PINNED_CHUNK_BYTES)
+        .expect("estimate");
+    let parked_short = model
+        .park_sequence_async(&pool, &mut slot, &mut |_| {})
+        .expect("park short");
     assert_eq!(parked_short.pos(), prompt_a_head.len());
+    assert_eq!(footprint.host_bytes, parked_short.host_bytes());
+    model.drain_copy_streams().expect("drain short park");
 
     for &tok in &prompt_a_mid {
         model
             .step_batch(&mut [&mut slot], &[tok])
             .expect("slot mid");
     }
-    let parked_a = model.park_sequence(&slot).expect("park A");
+    let estimate_a = model
+        .estimate_parked_footprint(&slot, DEFAULT_PINNED_CHUNK_BYTES)
+        .expect("estimate A");
+    let parked_a = model
+        .park_sequence_async(&pool, &mut slot, &mut |_| {})
+        .expect("park A");
     assert_eq!(parked_a.pos(), prompt_a_head.len() + prompt_a_mid.len());
+    assert_eq!(estimate_a.host_bytes, parked_a.host_bytes());
     assert!(
         parked_short.host_bytes() < parked_a.host_bytes(),
         "{name} ({kv_type:?}): expected host_bytes to scale with pos ({} < {})",
         parked_short.host_bytes(),
         parked_a.host_bytes()
+    );
+
+    // Re-admit the parked snapshot before the park D2H has been drained.
+    let readmit = DeviceSequenceState::new(&model).expect("readmit slot");
+    let pending_readmit = model
+        .restore_parked_sequence_async(&pool, &parked_a, readmit)
+        .expect("rapid readmit");
+    let mut readmit = pending_readmit
+        .attach_to_primary(&model)
+        .expect("attach readmit");
+    let mut got_readmit = Vec::new();
+    for &tok in &cont_a {
+        got_readmit = model
+            .step_batch(&mut [&mut readmit], &[tok])
+            .expect("readmit cont")[0]
+            .clone();
+    }
+    let readmit_mismatch = got_readmit
+        .iter()
+        .zip(want.iter())
+        .position(|(a, b)| a.to_bits() != b.to_bits());
+    assert!(
+        readmit_mismatch.is_none(),
+        "{name} ({kv_type:?}): rapid readmit diverged at {:?}",
+        readmit_mismatch
     );
 
     // Overwrite the same VRAM slot with sequence B.
@@ -209,11 +260,13 @@ fn check_park_and_restore(name: &str, host_routed_experts: bool, kv_type: Device
         .prefill_sequence(&mut slot, &prompt_b)
         .expect("prefill B");
     model.step_batch(&mut [&mut slot], &[34]).expect("decode B");
+    model.drain_copy_streams().expect("drain B");
 
     // Restore parked A into the same recycled slot and continue decode.
-    model
-        .restore_parked_sequence(&parked_a, &mut slot)
+    let pending = model
+        .restore_parked_sequence_async(&pool, &parked_a, slot)
         .expect("restore A");
+    slot = pending.attach_to_primary(&model).expect("attach A");
     assert_eq!(slot.position(), parked_a.pos());
 
     let mut got = Vec::new();
@@ -235,6 +288,7 @@ fn check_park_and_restore(name: &str, host_routed_experts: bool, kv_type: Device
         "{name} ({kv_type:?}): parked restore diverged at {:?}",
         mismatched.map(|(i, (a, b))| (i, *a, *b))
     );
+    model.drain_copy_streams().expect("drain copy streams");
 }
 
 #[test]
@@ -260,4 +314,9 @@ fn cuda_deltanet_park_and_restore_is_bit_identical() {
 #[test]
 fn cuda_qwen4_park_and_restore_is_bit_identical() {
     check_park_and_restore("qwen4_moe", true, DeviceKvType::F16);
+}
+
+#[test]
+fn cuda_park_and_restore_pageable_fallback_is_bit_identical() {
+    check_park_and_restore_with_budget("minicpm5_moe", true, DeviceKvType::F16, 0);
 }

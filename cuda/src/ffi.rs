@@ -23,6 +23,7 @@ pub(crate) const CUDA_MEMCPY_DEVICE_TO_HOST: i32 = 2;
 pub(crate) const CUDA_MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
 pub(crate) const CUDA_STREAM_NON_BLOCKING: u32 = 0x01;
 pub(crate) const CUDA_EVENT_DISABLE_TIMING: u32 = 0x02;
+pub(crate) const CUDA_ERROR_NOT_READY: i32 = 600;
 
 /// FFI layout matching `AttnDecodeArgs` in `cuda/kernels/softmax.cu`.
 #[repr(C)]
@@ -133,11 +134,11 @@ unsafe extern "C" {
     pub(crate) fn cudaEventDestroy(event: CudaEvent) -> i32;
     pub(crate) fn cudaEventRecord(event: CudaEvent, stream: CudaStream) -> i32;
     pub(crate) fn cudaEventSynchronize(event: CudaEvent) -> i32;
+    pub(crate) fn cudaEventQuery(event: CudaEvent) -> i32;
     pub(crate) fn cudaEventElapsedTime(ms: *mut f32, start: CudaEvent, end: CudaEvent) -> i32;
     pub(crate) fn cudaGetErrorString(code: i32) -> *const c_char;
     /// Returns and clears the runtime's last-error slot.
     pub(crate) fn cudaGetLastError() -> i32;
-    pub(crate) fn cudaStreamCreate(stream: *mut CudaStream) -> i32;
     pub(crate) fn cudaStreamCreateWithFlags(stream: *mut CudaStream, flags: u32) -> i32;
     pub(crate) fn cudaStreamDestroy(stream: CudaStream) -> i32;
     pub(crate) fn cudaStreamWaitEvent(stream: CudaStream, event: CudaEvent, flags: u32) -> i32;
@@ -161,6 +162,14 @@ unsafe extern "C" {
         src: *const c_void,
         size: usize,
         kind: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantle_memcpy_batch_async(
+        dsts: *const *mut c_void,
+        srcs: *const *const c_void,
+        sizes: *const usize,
+        count: usize,
+        is_h2d: i32,
         stream: CudaStream,
     ) -> i32;
     pub(crate) fn cudaMemsetAsync(

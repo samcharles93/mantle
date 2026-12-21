@@ -10,9 +10,13 @@
 //!   Slot preload and never evicts it.
 
 use std::borrow::Cow;
+#[cfg(feature = "cuda")]
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+#[cfg(feature = "cuda")]
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex, RwLock};
@@ -485,6 +489,18 @@ impl<T> ParkedSequenceCache<T> {
         self.entries.push_back(entry);
         self.entries.back().map(|e| (&e.payload, len))
     }
+
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub(crate) fn evict_oldest(&mut self) -> bool {
+        let Some(evicted) = self.entries.pop_front() else {
+            return false;
+        };
+        self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+        true
+    }
 }
 
 /// Bounded host-RAM parked-sequence cache paired with a recycled VRAM slot pool.
@@ -507,8 +523,18 @@ impl<P, V> SequenceParkPool<P, V> {
         self.cache.has_prefix(prompt)
     }
 
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.cache.max_bytes()
+    }
+
     pub(crate) fn release_vram(&mut self) {
         self.recycled_vram.clear();
+    }
+
+    pub(crate) fn recycle_vram(&mut self, vram_slot: V, max_recycled: usize) {
+        if self.recycled_vram.len() < max_recycled {
+            self.recycled_vram.push(vram_slot);
+        }
     }
 
     #[cfg(test)]
@@ -533,25 +559,23 @@ impl<P, V> SequenceParkPool<P, V> {
             return;
         }
         self.cache.insert(tokens, bytes, parked);
-        if self.recycled_vram.len() < max_recycled {
-            self.recycled_vram.push(vram_slot);
-        }
+        self.recycle_vram(vram_slot, max_recycled);
     }
 
     pub(crate) fn restore_prefix<E>(
         &mut self,
         ids: &[i32],
         alloc_slot: impl FnOnce() -> Result<V, E>,
-        restore: impl FnOnce(&P, &mut V) -> Result<(), E>,
+        restore: impl FnOnce(&P, V) -> Result<V, E>,
     ) -> Result<Option<(V, usize)>, E> {
         let Some((parked, reused)) = self.cache.match_longest_prefix(ids) else {
             return Ok(None);
         };
-        let mut slot = match self.recycled_vram.pop() {
+        let slot = match self.recycled_vram.pop() {
             Some(recycled) => recycled,
             None => alloc_slot()?,
         };
-        restore(parked, &mut slot)?;
+        let slot = restore(parked, slot)?;
         Ok(Some((slot, reused)))
     }
 }
@@ -559,6 +583,8 @@ impl<P, V> SequenceParkPool<P, V> {
 #[cfg(feature = "cuda")]
 struct CudaParkState {
     pool: SequenceParkPool<mantle_cuda::ParkedDeviceSequence, mantle_cuda::DeviceSequenceState>,
+    pinned: Option<Rc<RefCell<mantle_cuda::PinnedChunkPool>>>,
+    pinned_budget: usize,
 }
 
 #[cfg(feature = "cuda")]
@@ -566,6 +592,8 @@ impl CudaParkState {
     fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             pool: SequenceParkPool::new(max_entries, max_bytes),
+            pinned: None,
+            pinned_budget: max_bytes,
         }
     }
 
@@ -577,20 +605,54 @@ impl CudaParkState {
         self.pool.release_vram();
     }
 
+    fn pinned_pool(&mut self) -> Rc<RefCell<mantle_cuda::PinnedChunkPool>> {
+        let budget = self.pinned_budget;
+        let pool = self.pinned.get_or_insert_with(|| {
+            mantle_cuda::PinnedChunkPool::new(budget, mantle_cuda::DEFAULT_PINNED_CHUNK_BYTES)
+        });
+        Rc::clone(pool)
+    }
+
     fn park(
         &mut self,
         dev: &mantle_cuda::DeviceModel,
         tokens: Vec<i32>,
-        seq: Box<mantle_cuda::DeviceSequenceState>,
+        mut seq: Box<mantle_cuda::DeviceSequenceState>,
         max_recycled: usize,
     ) {
         if tokens.is_empty() {
             return;
         }
-        if let Ok(parked) = dev.park_sequence(&seq) {
-            let bytes = parked.host_bytes();
-            self.pool
-                .park_snapshot(tokens, bytes, parked, *seq, max_recycled);
+        let pinned = self.pinned_pool();
+        let chunk_bytes = pinned.borrow().chunk_bytes();
+        let footprint = match dev.estimate_parked_footprint(&seq, chunk_bytes) {
+            Ok(footprint) => footprint,
+            Err(_) => {
+                self.pool.recycle_vram(*seq, max_recycled);
+                return;
+            }
+        };
+        if footprint.host_bytes > self.pool.max_bytes() {
+            self.pool.recycle_vram(*seq, max_recycled);
+            return;
+        }
+        let cache = &mut self.pool.cache;
+        let mut evict = |needed: usize| {
+            while pinned.borrow().free_chunks() < needed {
+                if !cache.evict_oldest() {
+                    break;
+                }
+            }
+        };
+        match dev.park_sequence_async(&pinned, &mut seq, &mut evict) {
+            Ok(parked) => {
+                let bytes = parked.host_bytes();
+                self.pool
+                    .park_snapshot(tokens, bytes, parked, *seq, max_recycled);
+            }
+            Err(_) => {
+                self.pool.recycle_vram(*seq, max_recycled);
+            }
         }
     }
 
@@ -599,6 +661,7 @@ impl CudaParkState {
         dev: &mut mantle_cuda::DeviceModel,
         ids: &[i32],
     ) -> Result<Option<(mantle_cuda::DeviceSequenceState, usize)>, ApiError> {
+        let pinned = self.pinned_pool();
         self.pool.restore_prefix(
             ids,
             || {
@@ -606,7 +669,11 @@ impl CudaParkState {
                     .map_err(|err| ApiError::from_engine_error(err.to_string()))
             },
             |parked, slot| {
-                dev.restore_parked_sequence(parked, slot)
+                let pending = dev
+                    .restore_parked_sequence_async(&pinned, parked, slot)
+                    .map_err(|err| ApiError::from_engine_error(err.to_string()))?;
+                pending
+                    .attach_to_primary(dev)
                     .map_err(|err| ApiError::from_engine_error(err.to_string()))
             },
         )
@@ -615,14 +682,23 @@ impl CudaParkState {
 
 struct LoadedSession {
     model_id: String,
+    #[cfg(feature = "cuda")]
+    cuda_park: CudaParkState,
     loaded: Loaded,
     vocab_table: Arc<VocabTable>,
     /// Shared prefix KV for concurrent CPU batch sequences.
     prefix_cache: PrefixCache,
-    #[cfg(feature = "cuda")]
-    cuda_park: CudaParkState,
     default_lookup_index: Option<Arc<mantle_engine::lookup::LookupIndex>>,
     has_dynamic_lookup: bool,
+}
+
+impl Drop for LoadedSession {
+    fn drop(&mut self) {
+        #[cfg(feature = "cuda")]
+        if let Some(BatchDriver::Cuda(dev)) = self.loaded.turns.batch_driver_mut() {
+            let _ = dev.drain_copy_streams();
+        }
+    }
 }
 
 fn render_job(loaded: &Loaded, job: &GenerateJob) -> Result<crate::RenderedPrompt, ApiError> {
@@ -957,6 +1033,9 @@ impl SlotSession for LoadedSession {
             {
                 self.cuda_park.park(dev, tokens, Box::new(seq), 0);
                 self.loaded.turns.reset();
+            }
+            if let Some(BatchDriver::Cuda(dev)) = self.loaded.turns.batch_driver_mut() {
+                let _ = dev.drain_copy_streams();
             }
             self.cuda_park.release_vram();
         }
@@ -3848,9 +3927,9 @@ pub(crate) mod tests {
             .restore_prefix(
                 &[10, 20, 30, 40],
                 || Ok::<_, ()>(MockVramSlot::alloc(&live_vram)),
-                |parked, slot| {
+                |parked, mut slot: MockVramSlot| {
                     slot.restored_from = Some(parked.id);
-                    Ok(())
+                    Ok(slot)
                 },
             )
             .expect("restore ok")

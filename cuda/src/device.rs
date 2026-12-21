@@ -124,8 +124,11 @@ use routed::*;
 use scratch::*;
 pub use sigma::{DeviceDenoise, DeviceDenoiseNeed, DeviceSigma};
 use specache::*;
-pub use state::ParkedDeviceSequence;
 use state::*;
+pub use state::{
+    DEFAULT_PINNED_CHUNK_BYTES, ParkedDeviceSequence, ParkedFootprint, PendingRestore,
+    PinnedChunkPool,
+};
 use streams::{
     DeviceHeadInput, DeviceNgramEmbedding, DeviceResidual, StreamScratch, account_mixer_weights,
     account_ngram_weights, planned_stream_aux_bytes, prepare_ngram_rows,

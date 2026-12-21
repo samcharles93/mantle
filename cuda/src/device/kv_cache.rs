@@ -32,6 +32,7 @@ pub(super) enum DeviceKvSnapshot {
     },
 }
 
+#[cfg(test)]
 pub(super) fn snapshot_prefix_bytes_async(
     buf: &DeviceBuffer,
     elems: usize,
@@ -55,6 +56,7 @@ pub(super) fn upload_prefix_bytes_async(
 }
 
 impl DeviceKvSnapshot {
+    #[cfg(test)]
     pub(super) fn byte_len(&self) -> usize {
         match self {
             Self::F16 { k, v } => k.len() + v.len(),
@@ -96,6 +98,7 @@ impl DeviceKvSnapshot {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn capture_prefix_async(
         storage: &DeviceKvStorage,
         kv_stride: usize,
@@ -284,6 +287,8 @@ pub struct DeviceSequenceState {
     /// Set by [`Self::reset`] so GPU recurrent buffers are zeroed before the
     /// next prefill or decode step without requiring `&Cuda` in `reset()`.
     pub(super) recurrent_dirty: bool,
+    /// Completion of an asynchronous D2H park that read this slot.
+    pub(super) slot_free_event: Option<crate::SharedEvent>,
 }
 
 impl DeviceSequenceState {
@@ -373,6 +378,7 @@ impl DeviceSequenceState {
             };
             ngram.push(state);
         }
+        let slot_free_event = Some(model.cuda.acquire_event()?.record_on(model.cuda.stream)?);
         Ok(Self {
             pos: 0,
             kv,
@@ -380,6 +386,7 @@ impl DeviceSequenceState {
             delta_net,
             ngram,
             recurrent_dirty: false,
+            slot_free_event,
         })
     }
 
@@ -395,9 +402,24 @@ impl DeviceSequenceState {
             || self.kv.iter().flatten().any(|kv| kv.qsa_tail.is_some());
     }
 
+    /// Waits for any park that was still reading this recycled slot to finish.
+    pub(super) fn wait_slot_ready_on(
+        &mut self,
+        stream: crate::ffi::CudaStream,
+    ) -> Result<(), DeviceError> {
+        if let Some(event) = self.slot_free_event.as_ref()
+            && !event.is_ready()?
+        {
+            event.wait_on(stream)?;
+        }
+        self.slot_free_event = None;
+        Ok(())
+    }
+
     /// Zeroes recurrent state buffers on the GPU if [`Self::reset`] was called
     /// since the last run.
     pub(super) fn ensure_clean(&mut self, cuda: &Cuda) -> Result<(), DeviceError> {
+        self.wait_slot_ready_on(cuda.stream)?;
         if !self.recurrent_dirty {
             return Ok(());
         }

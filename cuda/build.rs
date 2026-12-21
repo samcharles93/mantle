@@ -55,6 +55,7 @@ const KERNELS: &[&str] = &[
     "sigma",
     "specache",
     "nvtx_shim",
+    "memcpy_batch",
 ];
 
 fn main() {

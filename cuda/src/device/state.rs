@@ -16,50 +16,808 @@ pub(super) struct DeviceCheckpoint {
     pub(super) mtp: Option<mtp::MtpCheckpoint>,
 }
 
-/// Host-RAM snapshot of a [`DeviceSequenceState`] parked off the GPU.
-///
-/// Captures only live KV rows (`0..pos.min(cache_len)`), live compressed QSA
-/// blocks, and recurrent/n-gram states so an inactive sequence can release its
-/// VRAM slot and resume bit-identically later in any compatible slot.
-pub struct ParkedDeviceSequence {
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::rc::Rc;
+
+use crate::SharedEvent;
+use crate::ffi;
+
+/// Default size of one pinned host chunk in the parking pool.
+pub const DEFAULT_PINNED_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+const SMALL_SLICE_ALIGN: usize = 256;
+const LARGE_SLICE_ALIGN: usize = 4096;
+const LARGE_SLICE_THRESHOLD: usize = 64 * 1024;
+
+/// Exact host footprint of one parked sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParkedFootprint {
+    /// Device payload bytes moved by DMA.
+    pub device_bytes: usize,
+    /// Host-only bytes (n-gram histories) kept beside the DMA payload.
+    pub host_only_bytes: usize,
+    /// Total bytes charged against the parked-sequence cache cap.
+    pub host_bytes: usize,
+    /// Pinned chunks needed after alignment and splitting.
+    pub pinned_chunks: usize,
+}
+
+#[derive(Clone, Copy)]
+struct DeviceSlice {
+    dev_ptr: *mut c_void,
+    bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+struct PackedSegment {
+    slice_idx: usize,
+    slice_byte_offset: usize,
+    chunk_slot: usize,
+    chunk_offset: usize,
+    len: usize,
+}
+
+fn align_up(value: usize, align: usize) -> usize {
+    (value + (align - 1)) & !(align - 1)
+}
+
+struct RawPinnedChunk {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl RawPinnedChunk {
+    fn alloc_uninit(len: usize) -> Result<Self, CudaError> {
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let code = unsafe { ffi::cudaMallocHost(&mut ptr, len) };
+        if code != ffi::CUDA_SUCCESS {
+            let _ = unsafe { ffi::cudaGetLastError() };
+            return Err(CudaError::from_code("cudaMallocHost", code));
+        }
+        if ptr.is_null() {
+            return Err(CudaError::invalid(
+                "cudaMallocHost",
+                "runtime returned a null pointer",
+            ));
+        }
+        Ok(Self {
+            ptr: ptr.cast::<u8>(),
+            len,
+        })
+    }
+}
+
+impl Drop for RawPinnedChunk {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = ffi::cudaFreeHost(self.ptr.cast::<c_void>());
+            }
+        }
+    }
+}
+
+struct PendingChunkReturn {
+    chunks: Vec<usize>,
+    gates: Vec<SharedEvent>,
+}
+
+pub(crate) struct StagingRing {
+    chunks: [RawPinnedChunk; 2],
+    in_use: [Option<SharedEvent>; 2],
+    next: usize,
+}
+
+impl StagingRing {
+    fn new(chunk_bytes: usize) -> Result<Self, CudaError> {
+        let first = RawPinnedChunk::alloc_uninit(chunk_bytes)?;
+        let second = RawPinnedChunk::alloc_uninit(chunk_bytes)?;
+        Ok(Self {
+            chunks: [first, second],
+            in_use: [None, None],
+            next: 0,
+        })
+    }
+
+    fn chunk_bytes(&self) -> usize {
+        self.chunks[0].len
+    }
+
+    fn acquire_slot(&mut self) -> Result<(usize, *mut u8, usize), DeviceError> {
+        let idx = self.next;
+        if let Some(event) = &self.in_use[idx] {
+            event.synchronize()?;
+        }
+        self.in_use[idx] = None;
+        self.next ^= 1;
+        Ok((idx, self.chunks[idx].ptr, self.chunks[idx].len))
+    }
+
+    fn mark_busy(&mut self, idx: usize, event: SharedEvent) {
+        self.in_use[idx] = Some(event);
+    }
+
+    fn sync_all(&mut self) -> Result<(), DeviceError> {
+        let mut result = Ok(());
+        for slot in &mut self.in_use {
+            if let Some(event) = slot.take()
+                && let Err(err) = event.synchronize()
+                && result.is_ok()
+            {
+                result = Err(err.into());
+            }
+        }
+        result
+    }
+}
+
+impl Drop for StagingRing {
+    fn drop(&mut self) {
+        let _ = self.sync_all();
+    }
+}
+
+/// Worker-owned pool of fixed-size page-locked host chunks.
+pub struct PinnedChunkPool {
+    chunk_bytes: usize,
+    chunks: Vec<RawPinnedChunk>,
+    free: Vec<usize>,
+    pending_reclaim: VecDeque<PendingChunkReturn>,
+    quarantined: Vec<usize>,
+    last_error: Option<String>,
+    staging: Option<StagingRing>,
+}
+
+impl PinnedChunkPool {
+    /// Preallocates up to max_pinned_bytes of pinned chunks, with room for two
+    /// reserved staging chunks inside that budget.
+    pub fn new(max_pinned_bytes: usize, chunk_bytes: usize) -> Rc<RefCell<Self>> {
+        let total_budget_chunks = max_pinned_bytes.checked_div(chunk_bytes).unwrap_or(0);
+        let staging = if total_budget_chunks >= 2 {
+            StagingRing::new(chunk_bytes).ok()
+        } else {
+            None
+        };
+        let staging_chunks = usize::from(staging.is_some()) * 2;
+        let pool_target = total_budget_chunks.saturating_sub(staging_chunks);
+        let mut chunks = Vec::with_capacity(pool_target);
+        let mut free = Vec::with_capacity(pool_target);
+        for idx in 0..pool_target {
+            match RawPinnedChunk::alloc_uninit(chunk_bytes) {
+                Ok(chunk) => {
+                    chunks.push(chunk);
+                    free.push(idx);
+                }
+                Err(_) => break,
+            }
+        }
+        Rc::new(RefCell::new(Self {
+            chunk_bytes,
+            chunks,
+            free,
+            pending_reclaim: VecDeque::new(),
+            quarantined: Vec::new(),
+            last_error: None,
+            staging,
+        }))
+    }
+
+    pub fn chunk_bytes(&self) -> usize {
+        self.chunk_bytes
+    }
+
+    pub fn total_chunks(&self) -> usize {
+        self.chunks.len()
+    }
+
+    pub fn free_chunks(&self) -> usize {
+        self.free.len()
+    }
+
+    pub fn quarantined_chunks(&self) -> usize {
+        self.quarantined.len()
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    fn chunk_ptr(&self, idx: usize) -> *mut u8 {
+        self.chunks[idx].ptr
+    }
+
+    fn latch_error(&mut self, message: String) {
+        if self.last_error.is_none() {
+            self.last_error = Some(message);
+        }
+    }
+
+    fn reclaim_ready(&mut self) {
+        let count = self.pending_reclaim.len();
+        for _ in 0..count {
+            let Some(item) = self.pending_reclaim.pop_front() else {
+                break;
+            };
+            let mut still_pending = Vec::new();
+            let mut failed = None;
+            for event in item.gates {
+                match event.is_ready() {
+                    Ok(true) => {}
+                    Ok(false) => still_pending.push(event),
+                    Err(err) => {
+                        failed = Some(err.to_string());
+                        break;
+                    }
+                }
+            }
+            if let Some(message) = failed {
+                self.latch_error(message);
+                self.quarantined.extend(item.chunks);
+            } else if still_pending.is_empty() {
+                self.free.extend(item.chunks);
+            } else {
+                self.pending_reclaim.push_back(PendingChunkReturn {
+                    chunks: item.chunks,
+                    gates: still_pending,
+                });
+            }
+        }
+    }
+
+    fn try_alloc_guarded(
+        pool: &Rc<RefCell<Self>>,
+        needed_chunks: usize,
+    ) -> Option<ChunkAllocGuard> {
+        let chunks = {
+            let mut pool = pool.borrow_mut();
+            pool.reclaim_ready();
+            if pool.free.len() < needed_chunks {
+                return None;
+            }
+            let split_at = pool.free.len() - needed_chunks;
+            pool.free.split_off(split_at)
+        };
+        Some(ChunkAllocGuard {
+            pool: Rc::clone(pool),
+            chunks,
+            dma_submitted_stream: None,
+        })
+    }
+
+    fn release_after(&mut self, chunks: Vec<usize>, gates: Vec<SharedEvent>) {
+        if chunks.is_empty() {
+            return;
+        }
+        let mut still_pending = Vec::new();
+        for event in gates {
+            match event.is_ready() {
+                Ok(true) => {}
+                Ok(false) => still_pending.push(event),
+                Err(err) => {
+                    self.latch_error(err.to_string());
+                    self.quarantined.extend(chunks);
+                    return;
+                }
+            }
+        }
+        if still_pending.is_empty() {
+            self.free.extend(chunks);
+        } else {
+            self.pending_reclaim.push_back(PendingChunkReturn {
+                chunks,
+                gates: still_pending,
+            });
+        }
+    }
+}
+
+impl Drop for PinnedChunkPool {
+    fn drop(&mut self) {
+        if let Some(staging) = self.staging.as_mut() {
+            let _ = staging.sync_all();
+        }
+        for item in self.pending_reclaim.drain(..) {
+            for event in item.gates {
+                let _ = event.synchronize();
+            }
+        }
+    }
+}
+
+struct ChunkAllocGuard {
+    pool: Rc<RefCell<PinnedChunkPool>>,
+    chunks: Vec<usize>,
+    dma_submitted_stream: Option<ffi::CudaStream>,
+}
+
+impl ChunkAllocGuard {
+    fn chunks(&self) -> &[usize] {
+        &self.chunks
+    }
+
+    fn mark_dma_submitted(&mut self, stream: ffi::CudaStream) {
+        self.dma_submitted_stream = Some(stream);
+    }
+
+    fn into_chunks(mut self) -> Vec<usize> {
+        self.dma_submitted_stream = None;
+        std::mem::take(&mut self.chunks)
+    }
+}
+
+impl Drop for ChunkAllocGuard {
+    fn drop(&mut self) {
+        let chunks = std::mem::take(&mut self.chunks);
+        if chunks.is_empty() {
+            return;
+        }
+        let mut pool = self.pool.borrow_mut();
+        if let Some(stream) = self.dma_submitted_stream {
+            let code = unsafe { ffi::cudaStreamSynchronize(stream) };
+            if code == ffi::CUDA_SUCCESS {
+                pool.free.extend(chunks);
+            } else {
+                let _ = unsafe { ffi::cudaGetLastError() };
+                pool.latch_error(format!(
+                    "cudaStreamSynchronize failed while releasing pinned chunks: {code}"
+                ));
+                pool.quarantined.extend(chunks);
+            }
+        } else {
+            pool.free.extend(chunks);
+        }
+    }
+}
+
+pub(crate) struct PinnedBacking {
+    pool: Rc<RefCell<PinnedChunkPool>>,
+    chunks: Vec<usize>,
+    segments: Vec<PackedSegment>,
+    park_done: Option<SharedEvent>,
+    restore_leases: RefCell<Vec<SharedEvent>>,
+}
+
+impl Drop for PinnedBacking {
+    fn drop(&mut self) {
+        let mut gates: Vec<SharedEvent> = std::mem::take(self.restore_leases.get_mut());
+        if let Some(event) = self.park_done.take() {
+            gates.push(event);
+        }
+        let chunks = std::mem::take(&mut self.chunks);
+        if let Ok(mut pool) = self.pool.try_borrow_mut() {
+            pool.release_after(chunks, gates);
+        }
+    }
+}
+
+pub(crate) struct PageableBacking {
+    data: Vec<u8>,
+    slice_offsets: Vec<(usize, usize)>,
+}
+
+pub(crate) enum SnapshotBacking {
+    Pinned(PinnedBacking),
+    Pageable(PageableBacking),
+}
+
+struct ParkMetadata {
     pos: usize,
     recurrent_dirty: bool,
-    kv: Vec<Option<DeviceKvSnapshot>>,
-    qsa_tail: Vec<(usize, Vec<u8>)>,
-    qsa_blocks: Vec<(usize, Vec<u8>)>,
-    short_conv: Vec<(usize, Vec<u8>)>,
-    delta_net: Vec<(usize, Vec<u8>, Vec<u8>)>,
-    ngram_embed: Vec<(usize, Vec<i64>, Vec<u8>)>,
+    slice_lens: Vec<usize>,
+    ngram_histories: Vec<(usize, Vec<i64>)>,
+}
+
+/// Host-RAM snapshot of a DeviceSequenceState parked off the GPU.
+pub struct ParkedDeviceSequence {
+    metadata: ParkMetadata,
+    backing: SnapshotBacking,
+    host_bytes: usize,
+    device_bytes: usize,
 }
 
 impl ParkedDeviceSequence {
     /// Sequence position at which this state was parked.
     pub fn pos(&self) -> usize {
-        self.pos
+        self.metadata.pos
     }
 
     /// Total host-RAM payload bytes held by this parked sequence.
     pub fn host_bytes(&self) -> usize {
-        let kv_bytes: usize = self
-            .kv
-            .iter()
-            .flatten()
-            .map(DeviceKvSnapshot::byte_len)
-            .sum();
-        let tail_bytes: usize = self.qsa_tail.iter().map(|(_, b)| b.len()).sum();
-        let block_bytes: usize = self.qsa_blocks.iter().map(|(_, b)| b.len()).sum();
-        let sc_bytes: usize = self.short_conv.iter().map(|(_, b)| b.len()).sum();
-        let dn_bytes: usize = self
-            .delta_net
-            .iter()
-            .map(|(_, conv, rec)| conv.len() + rec.len())
-            .sum();
-        let ng_bytes: usize = self
-            .ngram_embed
-            .iter()
-            .map(|(_, hist, conv)| hist.len() * std::mem::size_of::<i64>() + conv.len())
-            .sum();
-        kv_bytes + tail_bytes + block_bytes + sc_bytes + dn_bytes + ng_bytes
+        self.host_bytes
+    }
+
+    /// Device payload bytes moved by DMA when restoring this sequence.
+    pub fn device_bytes(&self) -> usize {
+        self.device_bytes
+    }
+}
+
+/// Restore in flight on the copy stream.
+pub struct PendingRestore {
+    seq: DeviceSequenceState,
+    restore_done: SharedEvent,
+    _pool: Rc<RefCell<PinnedChunkPool>>,
+}
+
+impl PendingRestore {
+    /// Non-blocking poll for continuous batching.
+    pub fn is_ready(&self) -> Result<bool, DeviceError> {
+        Ok(self.restore_done.is_ready()?)
+    }
+
+    /// Consume into a ready sequence, ordering the compute stream after the
+    /// restore when it has not completed yet.
+    pub fn attach_to_primary(
+        self,
+        model: &DeviceModel,
+    ) -> Result<DeviceSequenceState, DeviceError> {
+        if !self.restore_done.is_ready()? {
+            self.restore_done.wait_on(model.cuda.stream)?;
+        }
+        Ok(self.seq)
+    }
+}
+
+fn sync_stream(stream: ffi::CudaStream) -> Result<(), DeviceError> {
+    let code = unsafe { ffi::cudaStreamSynchronize(stream) };
+    if code == ffi::CUDA_SUCCESS {
+        Ok(())
+    } else {
+        let _ = unsafe { ffi::cudaGetLastError() };
+        Err(CudaError::from_code("cudaStreamSynchronize", code).into())
+    }
+}
+
+fn pack_slices_into_chunks(
+    slices: &[DeviceSlice],
+    chunk_bytes: usize,
+) -> (usize, usize, Vec<PackedSegment>) {
+    let mut segments = Vec::with_capacity(slices.len() + 16);
+    let mut device_bytes = 0usize;
+    let mut used_any = false;
+    let mut cur_chunk = 0usize;
+    let mut cur_off = 0usize;
+    if chunk_bytes == 0 {
+        return (0, 0, segments);
+    }
+    for (slice_idx, slice) in slices.iter().enumerate() {
+        if slice.bytes == 0 {
+            continue;
+        }
+        used_any = true;
+        device_bytes += slice.bytes;
+        let align = if slice.bytes >= LARGE_SLICE_THRESHOLD {
+            LARGE_SLICE_ALIGN
+        } else {
+            SMALL_SLICE_ALIGN
+        };
+        if slice.bytes <= chunk_bytes {
+            let offset = align_up(cur_off, align);
+            if offset + slice.bytes > chunk_bytes {
+                cur_chunk += 1;
+                segments.push(PackedSegment {
+                    slice_idx,
+                    slice_byte_offset: 0,
+                    chunk_slot: cur_chunk,
+                    chunk_offset: 0,
+                    len: slice.bytes,
+                });
+                cur_off = slice.bytes;
+            } else {
+                segments.push(PackedSegment {
+                    slice_idx,
+                    slice_byte_offset: 0,
+                    chunk_slot: cur_chunk,
+                    chunk_offset: offset,
+                    len: slice.bytes,
+                });
+                cur_off = offset + slice.bytes;
+            }
+        } else {
+            if cur_off > 0 {
+                cur_chunk += 1;
+                cur_off = 0;
+            }
+            let mut slice_off = 0usize;
+            while slice_off < slice.bytes {
+                let space = chunk_bytes - cur_off;
+                let take = (slice.bytes - slice_off).min(space);
+                segments.push(PackedSegment {
+                    slice_idx,
+                    slice_byte_offset: slice_off,
+                    chunk_slot: cur_chunk,
+                    chunk_offset: cur_off,
+                    len: take,
+                });
+                slice_off += take;
+                cur_off += take;
+                if cur_off == chunk_bytes && slice_off < slice.bytes {
+                    cur_chunk += 1;
+                    cur_off = 0;
+                }
+            }
+        }
+    }
+    let pinned_chunks = if used_any { cur_chunk + 1 } else { 0 };
+    (device_bytes, pinned_chunks, segments)
+}
+
+fn flush_capture_batch(
+    cuda: &Cuda,
+    pool: &Rc<RefCell<PinnedChunkPool>>,
+    ops: &mut Vec<(*const c_void, usize)>,
+    pending_bytes: &mut usize,
+    inflight: &mut Option<(usize, *const u8, usize, SharedEvent)>,
+    data: &mut Vec<u8>,
+) -> Result<(), DeviceError> {
+    if *pending_bytes == 0 {
+        return Ok(());
+    }
+    let (slot_idx, stage_ptr) = {
+        let mut pool = pool.borrow_mut();
+        let staging = pool
+            .staging
+            .as_mut()
+            .ok_or_else(|| unsupported("pinned staging ring is unavailable"))?;
+        let (slot_idx, stage_ptr, _) = staging.acquire_slot()?;
+        (slot_idx, stage_ptr)
+    };
+    let mut batch = Vec::with_capacity(ops.len());
+    let mut offset = 0usize;
+    for &(dev_src, len) in ops.iter() {
+        let dst = unsafe { stage_ptr.add(offset) }.cast::<c_void>();
+        batch.push((dst, dev_src, len));
+        offset += len;
+    }
+    unsafe { cuda.memcpy_batch_async_on(cuda.d2h_stream(), false, &batch)? };
+    let event = cuda.acquire_event()?.record_on(cuda.d2h_stream())?;
+    {
+        let mut pool = pool.borrow_mut();
+        let staging = pool
+            .staging
+            .as_mut()
+            .ok_or_else(|| unsupported("pinned staging ring is unavailable"))?;
+        staging.mark_busy(slot_idx, event.clone());
+    }
+    if let Some((_, prev_ptr, prev_len, prev_event)) = inflight.take() {
+        prev_event.synchronize()?;
+        let prev = unsafe { std::slice::from_raw_parts(prev_ptr, prev_len) };
+        data.extend_from_slice(prev);
+    }
+    *inflight = Some((slot_idx, stage_ptr.cast_const(), *pending_bytes, event));
+    ops.clear();
+    *pending_bytes = 0;
+    Ok(())
+}
+
+fn capture_pageable_via_staging(
+    cuda: &Cuda,
+    pool: &Rc<RefCell<PinnedChunkPool>>,
+    slices: &[DeviceSlice],
+    device_bytes: usize,
+    seq: &mut DeviceSequenceState,
+) -> Result<PageableBacking, DeviceError> {
+    let mut data: Vec<u8> = Vec::with_capacity(device_bytes);
+    let mut slice_offsets = Vec::with_capacity(slices.len());
+    let mut running = 0usize;
+    for slice in slices {
+        slice_offsets.push((running, slice.bytes));
+        running += slice.bytes;
+    }
+    let has_staging = pool
+        .try_borrow()
+        .ok()
+        .and_then(|pool| pool.staging.as_ref().map(|staging| staging.chunk_bytes()));
+    let Some(chunk_cap) = has_staging else {
+        let mut cursor = 0usize;
+        let mut ops = Vec::with_capacity(slices.len());
+        for slice in slices {
+            if slice.bytes == 0 {
+                continue;
+            }
+            let dst = unsafe { data.as_mut_ptr().add(cursor) }.cast::<c_void>();
+            ops.push((dst, slice.dev_ptr.cast_const(), slice.bytes));
+            cursor += slice.bytes;
+        }
+        if let Err(err) = unsafe { cuda.memcpy_batch_async_on(cuda.d2h_stream(), false, &ops) } {
+            if let Ok(event) = cuda
+                .acquire_event()
+                .and_then(|event| event.record_on(cuda.d2h_stream()))
+            {
+                seq.slot_free_event = Some(event);
+            } else {
+                let _ = sync_stream(cuda.d2h_stream());
+            }
+            return Err(err.into());
+        }
+        if let Err(err) = sync_stream(cuda.d2h_stream()) {
+            if let Ok(event) = cuda
+                .acquire_event()
+                .and_then(|event| event.record_on(cuda.d2h_stream()))
+            {
+                seq.slot_free_event = Some(event);
+            } else {
+                let _ = sync_stream(cuda.d2h_stream());
+            }
+            return Err(err);
+        }
+        unsafe { data.set_len(device_bytes) };
+        seq.slot_free_event = None;
+        return Ok(PageableBacking {
+            data,
+            slice_offsets,
+        });
+    };
+
+    let mut inflight: Option<(usize, *const u8, usize, SharedEvent)> = None;
+    let mut pending_ops: Vec<(*const c_void, usize)> = Vec::new();
+    let mut pending_bytes = 0usize;
+    let result: Result<(), DeviceError> = (|| {
+        for slice in slices {
+            if slice.bytes == 0 {
+                continue;
+            }
+            let mut slice_off = 0usize;
+            while slice_off < slice.bytes {
+                if pending_bytes == chunk_cap {
+                    flush_capture_batch(
+                        cuda,
+                        pool,
+                        &mut pending_ops,
+                        &mut pending_bytes,
+                        &mut inflight,
+                        &mut data,
+                    )?;
+                }
+                let space = chunk_cap - pending_bytes;
+                let take = (slice.bytes - slice_off).min(space);
+                let src = unsafe { slice.dev_ptr.cast::<u8>().add(slice_off) }
+                    .cast_const()
+                    .cast::<c_void>();
+                pending_ops.push((src, take));
+                pending_bytes += take;
+                slice_off += take;
+            }
+        }
+        flush_capture_batch(
+            cuda,
+            pool,
+            &mut pending_ops,
+            &mut pending_bytes,
+            &mut inflight,
+            &mut data,
+        )?;
+        if let Some((_, prev_ptr, prev_len, prev_event)) = inflight.take() {
+            prev_event.synchronize()?;
+            let prev = unsafe { std::slice::from_raw_parts(prev_ptr, prev_len) };
+            data.extend_from_slice(prev);
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = result {
+        if let Ok(event) = cuda
+            .acquire_event()
+            .and_then(|event| event.record_on(cuda.d2h_stream()))
+        {
+            seq.slot_free_event = Some(event);
+        } else {
+            let _ = sync_stream(cuda.d2h_stream());
+        }
+        return Err(err);
+    }
+    debug_assert_eq!(data.len(), device_bytes);
+    seq.slot_free_event = None;
+    Ok(PageableBacking {
+        data,
+        slice_offsets,
+    })
+}
+
+fn restore_pageable_via_staging(
+    cuda: &Cuda,
+    pool: &Rc<RefCell<PinnedChunkPool>>,
+    pageable: &PageableBacking,
+    dst_slices: &[DeviceSlice],
+) -> Result<SharedEvent, DeviceError> {
+    if dst_slices.len() != pageable.slice_offsets.len() {
+        return Err(shape(
+            "restore_parked_sequence",
+            "pageable slice count mismatch",
+        ));
+    }
+    let has_staging = pool
+        .try_borrow()
+        .ok()
+        .and_then(|pool| pool.staging.as_ref().map(|staging| staging.chunk_bytes()));
+    let Some(chunk_cap) = has_staging else {
+        let mut ops = Vec::with_capacity(dst_slices.len());
+        for (slice, &(offset, len)) in dst_slices.iter().zip(pageable.slice_offsets.iter()) {
+            if slice.bytes != len {
+                return Err(shape("restore_parked_sequence", "slice byte mismatch"));
+            }
+            if len == 0 {
+                continue;
+            }
+            let src = unsafe { pageable.data.as_ptr().add(offset) }.cast::<c_void>();
+            ops.push((slice.dev_ptr, src, len));
+        }
+        unsafe { cuda.memcpy_batch_async_on(cuda.h2d_stream(), true, &ops)? };
+        sync_stream(cuda.h2d_stream())?;
+        return Ok(cuda.acquire_event()?.record_on(cuda.h2d_stream())?);
+    };
+
+    let mut ops: Vec<(*mut c_void, usize, usize)> = Vec::new();
+    let mut batch_bytes = 0usize;
+    let mut last_event: Option<SharedEvent> = None;
+    let flush = |ops: &mut Vec<(*mut c_void, usize, usize)>,
+                 batch_bytes: &mut usize,
+                 last_event: &mut Option<SharedEvent>|
+     -> Result<(), DeviceError> {
+        if *batch_bytes == 0 {
+            return Ok(());
+        }
+        let (slot_idx, stage_ptr) = {
+            let mut pool = pool.borrow_mut();
+            let staging = pool
+                .staging
+                .as_mut()
+                .ok_or_else(|| unsupported("pinned staging ring is unavailable"))?;
+            let (slot_idx, stage_ptr, _) = staging.acquire_slot()?;
+            (slot_idx, stage_ptr)
+        };
+        let mut dma_batch = Vec::with_capacity(ops.len());
+        let mut stage_off = 0usize;
+        for &(dev_dst, host_off, len) in ops.iter() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    pageable.data.as_ptr().add(host_off),
+                    stage_ptr.add(stage_off),
+                    len,
+                );
+            }
+            let src = unsafe { stage_ptr.add(stage_off) }.cast::<c_void>();
+            dma_batch.push((dev_dst, src.cast_const(), len));
+            stage_off += len;
+        }
+        unsafe { cuda.memcpy_batch_async_on(cuda.h2d_stream(), true, &dma_batch)? };
+        let event = cuda.acquire_event()?.record_on(cuda.h2d_stream())?;
+        {
+            let mut pool = pool.borrow_mut();
+            let staging = pool
+                .staging
+                .as_mut()
+                .ok_or_else(|| unsupported("pinned staging ring is unavailable"))?;
+            staging.mark_busy(slot_idx, event.clone());
+        }
+        *last_event = Some(event);
+        ops.clear();
+        *batch_bytes = 0;
+        Ok(())
+    };
+
+    for (slice, &(base_off, len)) in dst_slices.iter().zip(pageable.slice_offsets.iter()) {
+        if slice.bytes != len {
+            return Err(shape("restore_parked_sequence", "slice byte mismatch"));
+        }
+        let mut rem_off = 0usize;
+        while rem_off < len {
+            if batch_bytes == chunk_cap {
+                flush(&mut ops, &mut batch_bytes, &mut last_event)?;
+            }
+            let space = chunk_cap - batch_bytes;
+            let take = (len - rem_off).min(space);
+            let dev_dst = unsafe { slice.dev_ptr.cast::<u8>().add(rem_off) }.cast::<c_void>();
+            ops.push((dev_dst, base_off + rem_off, take));
+            batch_bytes += take;
+            rem_off += take;
+        }
+    }
+    flush(&mut ops, &mut batch_bytes, &mut last_event)?;
+    match last_event {
+        Some(event) => Ok(event),
+        None => Ok(cuda.acquire_event()?.record_on(cuda.h2d_stream())?),
     }
 }
 
@@ -482,13 +1240,134 @@ impl DeviceModel {
         }
         Ok(())
     }
-
-    /// Snapshot `seq`'s live KV prefixes (`0..rows`), QSA tail and live
-    /// compressed blocks, and recurrent/n-gram states into host RAM so the
-    /// VRAM slot can be recycled for another sequence.
-    pub fn park_sequence(
+    fn walk_park_layout(
         &self,
         seq: &DeviceSequenceState,
+    ) -> Result<(Vec<DeviceSlice>, usize), DeviceError> {
+        let mut slices = Vec::with_capacity(128);
+        let mut host_only_bytes = 0usize;
+        let mut push = |buf: &DeviceBuffer, bytes: usize| -> Result<(), DeviceError> {
+            if bytes == 0 {
+                return Ok(());
+            }
+            if bytes > buf.byte_len() {
+                return Err(shape(
+                    "park_sequence",
+                    format!(
+                        "slice of {bytes} bytes exceeds buffer capacity {}",
+                        buf.byte_len()
+                    ),
+                ));
+            }
+            slices.push(DeviceSlice {
+                dev_ptr: buf.raw_pointer(),
+                bytes,
+            });
+            Ok(())
+        };
+        for (i, slot) in seq.kv.iter().enumerate() {
+            let Some(seq_kv) = slot else {
+                continue;
+            };
+            let rows = seq_kv.live_rows(seq.pos);
+            match &seq_kv.storage {
+                DeviceKvStorage::F16 { k, v } => {
+                    let elems = rows
+                        .checked_mul(seq_kv.kv_stride)
+                        .ok_or_else(|| shape("park_sequence", "KV row count overflow"))?;
+                    let bytes = elems
+                        .checked_mul(2)
+                        .ok_or_else(|| shape("park_sequence", "KV byte count overflow"))?;
+                    push(k, bytes)?;
+                    push(v, bytes)?;
+                }
+                DeviceKvStorage::Q8 {
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                    blocks_per_row,
+                } => {
+                    let elems = rows
+                        .checked_mul(seq_kv.kv_stride)
+                        .ok_or_else(|| shape("park_sequence", "KV row count overflow"))?;
+                    let scale_elems = rows
+                        .checked_mul(*blocks_per_row)
+                        .ok_or_else(|| shape("park_sequence", "scale count overflow"))?;
+                    let scale_bytes = scale_elems
+                        .checked_mul(4)
+                        .ok_or_else(|| shape("park_sequence", "scale byte count overflow"))?;
+                    push(k, elems)?;
+                    push(k_scales, scale_bytes)?;
+                    push(v, elems)?;
+                    push(v_scales, scale_bytes)?;
+                }
+                DeviceKvStorage::Specache(_) => {
+                    return Err(unsupported(
+                        "sequence parking is not supported when SpeCache is enabled",
+                    ));
+                }
+            }
+            if let Some(tail) = &seq_kv.qsa_tail {
+                push(tail, tail.byte_len())?;
+            }
+            if let Some(blocks) = &seq_kv.qsa_blocks {
+                let live_elems = self
+                    .layers
+                    .get(i)
+                    .and_then(|layer| layer.attention.as_ref())
+                    .and_then(|attn| attn.qsa_indexer.as_ref())
+                    .map_or(0, |qsa| {
+                        (seq.pos / qsa.compress_ratio)
+                            .saturating_mul(qsa.head_dim)
+                            .min(blocks.len())
+                    });
+                push(blocks, live_elems.saturating_mul(4))?;
+            }
+        }
+        for buf in seq.short_conv.iter().flatten() {
+            push(buf, buf.byte_len())?;
+        }
+        for dn in seq.delta_net.iter().flatten() {
+            push(&dn.conv_state, dn.conv_state.byte_len())?;
+            push(&dn.recurrent_state, dn.recurrent_state.byte_len())?;
+        }
+        for ng in seq.ngram.iter().flatten() {
+            host_only_bytes = host_only_bytes
+                .checked_add(ng.history.len().saturating_mul(std::mem::size_of::<i64>()))
+                .ok_or_else(|| shape("park_sequence", "n-gram history bytes overflow"))?;
+            push(&ng.conv_state, ng.conv_state.byte_len())?;
+        }
+        Ok((slices, host_only_bytes))
+    }
+
+    /// Blocks until all compute and copy streams have drained.
+    pub fn drain_copy_streams(&self) -> Result<(), DeviceError> {
+        Ok(self.cuda.drain_all_streams()?)
+    }
+
+    /// Exact host footprint of parking seq into chunks of chunk_bytes.
+    pub fn estimate_parked_footprint(
+        &self,
+        seq: &DeviceSequenceState,
+        chunk_bytes: usize,
+    ) -> Result<ParkedFootprint, DeviceError> {
+        let (slices, host_only_bytes) = self.walk_park_layout(seq)?;
+        let (device_bytes, pinned_chunks, _) = pack_slices_into_chunks(&slices, chunk_bytes);
+        Ok(ParkedFootprint {
+            device_bytes,
+            host_only_bytes,
+            host_bytes: device_bytes + host_only_bytes,
+            pinned_chunks,
+        })
+    }
+
+    /// Snapshot seq into pinned host chunks, falling back to pageable staging.
+    pub fn park_sequence_async(
+        &self,
+        pool: &Rc<RefCell<PinnedChunkPool>>,
+        seq: &mut DeviceSequenceState,
+        evict_for_chunks: &mut dyn FnMut(usize),
     ) -> Result<ParkedDeviceSequence, DeviceError> {
         if self.specache_enabled {
             return Err(unsupported(
@@ -496,240 +1375,286 @@ impl DeviceModel {
             ));
         }
         self.validate_park_slot("park_sequence", seq)?;
-
-        let mut kv = Vec::with_capacity(seq.kv.len());
-        let mut qsa_tail = Vec::new();
-        let mut qsa_blocks = Vec::new();
-        for (i, slot) in seq.kv.iter().enumerate() {
-            let Some(seq_kv) = slot else {
-                kv.push(None);
-                continue;
-            };
-            let rows = seq_kv.live_rows(seq.pos);
-            kv.push(Some(DeviceKvSnapshot::capture_prefix_async(
-                &seq_kv.storage,
-                seq_kv.kv_stride,
-                rows,
-                &self.cuda,
-            )?));
-            if let Some(tail) = &seq_kv.qsa_tail {
-                qsa_tail.push((i, tail.snapshot_bytes_async(&self.cuda)?));
-            }
-            if let Some(blocks) = &seq_kv.qsa_blocks {
-                let live_elems = self.layers[i]
-                    .attention
-                    .as_ref()
-                    .and_then(|attn| attn.qsa_indexer.as_ref())
-                    .map_or(0, |qsa| {
-                        (seq.pos / qsa.compress_ratio)
-                            .saturating_mul(qsa.head_dim)
-                            .min(blocks.len())
-                    });
-                qsa_blocks.push((
-                    i,
-                    snapshot_prefix_bytes_async(blocks, live_elems, &self.cuda)?,
-                ));
-            }
-        }
-
-        let mut short_conv = Vec::new();
-        for (i, slot) in seq.short_conv.iter().enumerate() {
-            if let Some(buf) = slot {
-                short_conv.push((i, buf.snapshot_bytes_async(&self.cuda)?));
-            }
-        }
-
-        let mut delta_net = Vec::new();
-        for (i, slot) in seq.delta_net.iter().enumerate() {
-            if let Some(dn) = slot {
-                delta_net.push((
-                    i,
-                    dn.conv_state.snapshot_bytes_async(&self.cuda)?,
-                    dn.recurrent_state.snapshot_bytes_async(&self.cuda)?,
-                ));
-            }
-        }
-
-        let mut ngram_embed = Vec::new();
-        for (i, slot) in seq.ngram.iter().enumerate() {
-            if let Some(ng) = slot {
-                ngram_embed.push((
-                    i,
-                    ng.history.clone(),
-                    ng.conv_state.snapshot_bytes_async(&self.cuda)?,
-                ));
-            }
-        }
-
-        self.cuda.synchronize()?;
-
-        Ok(ParkedDeviceSequence {
+        let (slices, host_only_bytes) = self.walk_park_layout(seq)?;
+        let chunk_bytes = pool.borrow().chunk_bytes();
+        let (device_bytes, pinned_chunks, segments) = pack_slices_into_chunks(&slices, chunk_bytes);
+        let footprint = ParkedFootprint {
+            device_bytes,
+            host_only_bytes,
+            host_bytes: device_bytes + host_only_bytes,
+            pinned_chunks,
+        };
+        let metadata = ParkMetadata {
             pos: seq.pos,
             recurrent_dirty: seq.recurrent_dirty,
-            kv,
-            qsa_tail,
-            qsa_blocks,
-            short_conv,
-            delta_net,
-            ngram_embed,
+            slice_lens: slices.iter().map(|slice| slice.bytes).collect(),
+            ngram_histories: seq
+                .ngram
+                .iter()
+                .enumerate()
+                .filter_map(|(i, slot)| slot.as_ref().map(|ng| (i, ng.history.clone())))
+                .collect(),
+        };
+
+        let step_done = self.cuda.acquire_event()?.record_on(self.cuda.stream)?;
+        step_done.wait_on(self.cuda.d2h_stream())?;
+
+        let total_chunks = pool.borrow().total_chunks();
+        let mut guard = if pinned_chunks <= total_chunks {
+            let mut guard = PinnedChunkPool::try_alloc_guarded(pool, pinned_chunks);
+            if guard.is_none() && pinned_chunks > 0 {
+                evict_for_chunks(pinned_chunks);
+                guard = PinnedChunkPool::try_alloc_guarded(pool, pinned_chunks);
+            }
+            guard
+        } else {
+            None
+        };
+
+        if let Some(mut chunk_guard) = guard.take() {
+            let mut ops = Vec::with_capacity(segments.len());
+            {
+                let pool_ref = pool.borrow();
+                for segment in &segments {
+                    let slice = slices[segment.slice_idx];
+                    let src = unsafe { slice.dev_ptr.cast::<u8>().add(segment.slice_byte_offset) }
+                        .cast_const()
+                        .cast::<c_void>();
+                    let dst = unsafe {
+                        pool_ref
+                            .chunk_ptr(chunk_guard.chunks()[segment.chunk_slot])
+                            .add(segment.chunk_offset)
+                    }
+                    .cast::<c_void>();
+                    ops.push((dst, src, segment.len));
+                }
+            }
+            chunk_guard.mark_dma_submitted(self.cuda.d2h_stream());
+            unsafe {
+                self.cuda
+                    .memcpy_batch_async_on(self.cuda.d2h_stream(), false, &ops)?;
+            }
+            let d2h_done = self
+                .cuda
+                .acquire_event()?
+                .record_on(self.cuda.d2h_stream())?;
+            seq.slot_free_event = Some(d2h_done.clone());
+            let chunks = chunk_guard.into_chunks();
+            return Ok(ParkedDeviceSequence {
+                metadata,
+                backing: SnapshotBacking::Pinned(PinnedBacking {
+                    pool: Rc::clone(pool),
+                    chunks,
+                    segments,
+                    park_done: Some(d2h_done),
+                    restore_leases: RefCell::new(Vec::new()),
+                }),
+                host_bytes: footprint.host_bytes,
+                device_bytes: footprint.device_bytes,
+            });
+        }
+
+        let pageable =
+            capture_pageable_via_staging(&self.cuda, pool, &slices, footprint.device_bytes, seq)?;
+        Ok(ParkedDeviceSequence {
+            metadata,
+            backing: SnapshotBacking::Pageable(pageable),
+            host_bytes: footprint.host_bytes,
+            device_bytes: footprint.device_bytes,
         })
     }
 
-    /// Restore a previously parked sequence into any compatible
-    /// [`DeviceSequenceState`] slot, uploading only the live KV prefixes and
-    /// recurrent states and updating `dst`'s position.
-    pub fn restore_parked_sequence(
+    /// Restore a parked sequence asynchronously onto the H2D stream.
+    pub fn restore_parked_sequence_async(
         &self,
+        pool: &Rc<RefCell<PinnedChunkPool>>,
         parked: &ParkedDeviceSequence,
-        dst: &mut DeviceSequenceState,
-    ) -> Result<(), DeviceError> {
-        const OP: &str = "restore_parked_sequence";
+        mut target: DeviceSequenceState,
+    ) -> Result<PendingRestore, DeviceError> {
         if self.specache_enabled {
             return Err(unsupported(
                 "sequence parking is not supported when SpeCache is enabled",
             ));
         }
-        self.validate_park_slot(OP, dst)?;
-        if parked.kv.len() != dst.kv.len() {
+        self.validate_park_slot("restore_parked_sequence", &target)?;
+        for dst_kv in target.kv.iter().flatten() {
+            if !dst_kv.ring && parked.metadata.pos > dst_kv.cache_len {
+                return Err(DeviceError::ContextExceeded {
+                    pos: parked.metadata.pos - 1,
+                    max: dst_kv.cache_len,
+                });
+            }
+        }
+        target.wait_slot_ready_on(self.cuda.h2d_stream())?;
+        target.pos = parked.metadata.pos;
+        target.recurrent_dirty = parked.metadata.recurrent_dirty;
+        for (idx, history) in &parked.metadata.ngram_histories {
+            let ng = target
+                .ngram
+                .get_mut(*idx)
+                .and_then(Option::as_mut)
+                .ok_or_else(|| shape("restore_parked_sequence", "missing n-gram slot"))?;
+            if ng.history.len() != history.len() {
+                return Err(shape(
+                    "restore_parked_sequence",
+                    "n-gram history shape mismatch",
+                ));
+            }
+            ng.history.copy_from_slice(history);
+        }
+        let (dst_slices, _) = self.walk_park_layout(&target)?;
+        if dst_slices.len() != parked.metadata.slice_lens.len() {
             return Err(shape(
-                OP,
+                "restore_parked_sequence",
                 format!(
-                    "parked sequence has {} KV slots, destination has {}",
-                    parked.kv.len(),
-                    dst.kv.len()
+                    "slice count mismatch: target {}, parked {}",
+                    dst_slices.len(),
+                    parked.metadata.slice_lens.len()
                 ),
             ));
         }
-        for (i, (snap_slot, dst_slot)) in parked.kv.iter().zip(dst.kv.iter()).enumerate() {
-            match (snap_slot, dst_slot) {
-                (None, None) => {}
-                (Some(_), Some(dst_kv)) => {
-                    if !dst_kv.ring && parked.pos > dst_kv.cache_len {
-                        return Err(DeviceError::ContextExceeded {
-                            pos: parked.pos - 1,
-                            max: dst_kv.cache_len,
-                        });
+        let mut dst_device_bytes = 0usize;
+        for (slice, &want) in dst_slices.iter().zip(parked.metadata.slice_lens.iter()) {
+            if slice.bytes != want {
+                return Err(shape(
+                    "restore_parked_sequence",
+                    format!("slice byte mismatch: target {}, parked {want}", slice.bytes),
+                ));
+            }
+            dst_device_bytes += slice.bytes;
+        }
+        if dst_device_bytes != parked.device_bytes {
+            return Err(shape(
+                "restore_parked_sequence",
+                format!(
+                    "restore byte mismatch: target {dst_device_bytes}, parked {}",
+                    parked.device_bytes
+                ),
+            ));
+        }
+
+        match &parked.backing {
+            SnapshotBacking::Pinned(pinned) => {
+                if let Some(park_done) = &pinned.park_done
+                    && !park_done.is_ready()?
+                {
+                    park_done.wait_on(self.cuda.h2d_stream())?;
+                }
+                let mut ops = Vec::with_capacity(pinned.segments.len());
+                {
+                    let pool_ref = pinned.pool.borrow();
+                    for segment in &pinned.segments {
+                        let dst = unsafe {
+                            dst_slices[segment.slice_idx]
+                                .dev_ptr
+                                .cast::<u8>()
+                                .add(segment.slice_byte_offset)
+                        }
+                        .cast::<c_void>();
+                        let src = unsafe {
+                            pool_ref
+                                .chunk_ptr(pinned.chunks[segment.chunk_slot])
+                                .add(segment.chunk_offset)
+                        }
+                        .cast_const()
+                        .cast::<c_void>();
+                        ops.push((dst, src, segment.len));
                     }
                 }
-                (Some(_), None) => {
-                    return Err(shape(OP, format!("layer {i}: destination missing KV slot")));
+                if let Err(err) = unsafe {
+                    self.cuda
+                        .memcpy_batch_async_on(self.cuda.h2d_stream(), true, &ops)
+                } {
+                    let _ = sync_stream(self.cuda.h2d_stream());
+                    return Err(err.into());
                 }
-                (None, Some(_)) => {
-                    return Err(shape(
-                        OP,
-                        format!("layer {i}: parked sequence missing KV slot"),
-                    ));
+                let restore_done = match self
+                    .cuda
+                    .acquire_event()
+                    .and_then(|event| event.record_on(self.cuda.h2d_stream()))
+                {
+                    Ok(event) => event,
+                    Err(err) => {
+                        let _ = sync_stream(self.cuda.h2d_stream());
+                        return Err(err.into());
+                    }
+                };
+                {
+                    let mut leases = pinned.restore_leases.borrow_mut();
+                    leases.retain(|event| !matches!(event.is_ready(), Ok(true)));
+                    leases.push(restore_done.clone());
                 }
+                Ok(PendingRestore {
+                    seq: target,
+                    restore_done,
+                    _pool: Rc::clone(pool),
+                })
+            }
+            SnapshotBacking::Pageable(pageable) => {
+                let restore_done =
+                    match restore_pageable_via_staging(&self.cuda, pool, pageable, &dst_slices) {
+                        Ok(event) => event,
+                        Err(err) => {
+                            let _ = sync_stream(self.cuda.h2d_stream());
+                            return Err(err);
+                        }
+                    };
+                Ok(PendingRestore {
+                    seq: target,
+                    restore_done,
+                    _pool: Rc::clone(pool),
+                })
             }
         }
-        for (i, tail) in &parked.qsa_tail {
-            let dst_tail = dst
-                .kv
-                .get(*i)
-                .and_then(|s| s.as_ref())
-                .and_then(|kv| kv.qsa_tail.as_ref())
-                .ok_or_else(|| shape(OP, format!("layer {i}: destination missing qsa_tail")))?;
-            if tail.len() != dst_tail.byte_len() {
-                return Err(shape(
-                    OP,
-                    format!("layer {i}: qsa_tail byte length mismatch"),
-                ));
-            }
-        }
-        for (i, blocks) in &parked.qsa_blocks {
-            let dst_blocks = dst
-                .kv
-                .get(*i)
-                .and_then(|s| s.as_ref())
-                .and_then(|kv| kv.qsa_blocks.as_ref())
-                .ok_or_else(|| shape(OP, format!("layer {i}: destination missing qsa_blocks")))?;
-            if blocks.len() > dst_blocks.byte_len() {
-                return Err(shape(
-                    OP,
-                    format!("layer {i}: qsa_blocks exceeds destination capacity"),
-                ));
-            }
-        }
-        for (i, state) in &parked.short_conv {
-            let dst_sc = dst
-                .short_conv
-                .get(*i)
-                .and_then(|s| s.as_ref())
-                .ok_or_else(|| shape(OP, format!("layer {i}: destination missing short_conv")))?;
-            if state.len() != dst_sc.byte_len() {
-                return Err(shape(
-                    OP,
-                    format!("layer {i}: short_conv byte length mismatch"),
-                ));
-            }
-        }
-        for (i, conv_state, rec_state) in &parked.delta_net {
-            let dst_dn = dst
-                .delta_net
-                .get(*i)
-                .and_then(|s| s.as_ref())
-                .ok_or_else(|| shape(OP, format!("layer {i}: destination missing delta_net")))?;
-            if conv_state.len() != dst_dn.conv_state.byte_len()
-                || rec_state.len() != dst_dn.recurrent_state.byte_len()
-            {
-                return Err(shape(
-                    OP,
-                    format!("layer {i}: delta_net byte length mismatch"),
-                ));
-            }
-        }
-        for (i, history, conv_state) in &parked.ngram_embed {
-            let dst_ng =
-                dst.ngram.get(*i).and_then(|s| s.as_ref()).ok_or_else(|| {
-                    shape(OP, format!("layer {i}: destination missing ngram_embed"))
-                })?;
-            if history.len() != dst_ng.history.len()
-                || conv_state.len() != dst_ng.conv_state.byte_len()
-            {
-                return Err(shape(OP, format!("layer {i}: ngram_embed shape mismatch")));
-            }
-        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        for (snap_slot, dst_slot) in parked.kv.iter().zip(dst.kv.iter_mut()) {
-            if let (Some(snap), Some(dst_kv)) = (snap_slot, dst_slot) {
-                snap.restore_prefix_async(&mut dst_kv.storage, &self.cuda)?;
-            }
+    fn slice(bytes: usize) -> DeviceSlice {
+        DeviceSlice {
+            dev_ptr: std::ptr::null_mut(),
+            bytes,
         }
-        for (i, tail) in &parked.qsa_tail {
-            if let Some(dst_kv) = &mut dst.kv[*i]
-                && let Some(dst_tail) = &mut dst_kv.qsa_tail
-            {
-                upload_prefix_bytes_async(dst_tail, tail, &self.cuda)?;
-            }
-        }
-        for (i, blocks) in &parked.qsa_blocks {
-            if let Some(dst_kv) = &mut dst.kv[*i]
-                && let Some(dst_blocks) = &mut dst_kv.qsa_blocks
-            {
-                upload_prefix_bytes_async(dst_blocks, blocks, &self.cuda)?;
-            }
-        }
-        for (i, state) in &parked.short_conv {
-            if let Some(dst_sc) = &mut dst.short_conv[*i] {
-                upload_prefix_bytes_async(dst_sc, state, &self.cuda)?;
-            }
-        }
-        for (i, conv_state, rec_state) in &parked.delta_net {
-            if let Some(dst_dn) = &mut dst.delta_net[*i] {
-                upload_prefix_bytes_async(&dst_dn.conv_state, conv_state, &self.cuda)?;
-                upload_prefix_bytes_async(&dst_dn.recurrent_state, rec_state, &self.cuda)?;
-            }
-        }
-        for (i, history, conv_state) in &parked.ngram_embed {
-            if let Some(dst_ng) = &mut dst.ngram[*i] {
-                dst_ng.history.copy_from_slice(history);
-                upload_prefix_bytes_async(&dst_ng.conv_state, conv_state, &self.cuda)?;
-            }
-        }
+    }
 
-        self.cuda.synchronize()?;
-        dst.pos = parked.pos;
-        dst.recurrent_dirty = parked.recurrent_dirty;
-        Ok(())
+    #[test]
+    fn packing_splits_large_slices_and_aligns_small_ones() {
+        const CHUNK: usize = 16 * 1024 * 1024;
+        let slices = vec![
+            slice(100),
+            slice(0),
+            slice(100),
+            slice(32 * 1024 * 1024),
+            slice(17),
+        ];
+        let (device_bytes, chunks, segments) = pack_slices_into_chunks(&slices, CHUNK);
+        assert_eq!(device_bytes, 100 + 100 + 32 * 1024 * 1024 + 17);
+        assert_eq!(chunks, 4);
+        assert_eq!(segments.iter().map(|s| s.len).sum::<usize>(), device_bytes);
+        assert_eq!(segments[0].chunk_slot, 0);
+        assert_eq!(segments[0].chunk_offset, 0);
+        assert_eq!(segments[1].chunk_slot, 0);
+        assert_eq!(segments[1].chunk_offset, SMALL_SLICE_ALIGN);
+        let large: Vec<_> = segments.iter().filter(|s| s.slice_idx == 3).collect();
+        assert_eq!(large.len(), 2);
+        assert_eq!(large[0].chunk_offset, 0);
+        assert_eq!(large[0].len, CHUNK);
+        assert_eq!(large[1].slice_byte_offset, CHUNK);
+        assert_eq!(large[1].len, CHUNK);
+        for segment in &segments {
+            assert!(segment.chunk_slot < chunks);
+            assert!(segment.chunk_offset + segment.len <= CHUNK);
+        }
+    }
+
+    #[test]
+    fn zero_byte_slices_need_no_chunks() {
+        let (device_bytes, chunks, segments) =
+            pack_slices_into_chunks(&[slice(0), slice(0)], DEFAULT_PINNED_CHUNK_BYTES);
+        assert_eq!(device_bytes, 0);
+        assert_eq!(chunks, 0);
+        assert!(segments.is_empty());
     }
 }

@@ -51,8 +51,10 @@ pub use specache::*;
 pub use streams::*;
 pub use vision::*;
 
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::fmt;
+use std::rc::Rc;
 
 const UNAVAILABLE_CODE: i32 = -1;
 const INVALID_CODE: i32 = -2;
@@ -183,8 +185,12 @@ fn check(code: i32, operation: &'static str) -> Result<(), CudaError> {
 pub struct Cuda {
     pub(crate) stream: ffi::CudaStream,
     aux_stream: ffi::CudaStream,
+    h2d_stream: ffi::CudaStream,
+    d2h_stream: ffi::CudaStream,
     fork_event: ffi::CudaEvent,
     join_event: ffi::CudaEvent,
+    event_pool: Option<Rc<EventPool>>,
+    batch_scratch: RefCell<BatchCopyScratch>,
     owns_handles: bool,
     /// Multiprocessors on the device, which sizes how widely a launch splits.
     sm_count: usize,
@@ -238,6 +244,13 @@ impl Drop for AuxJoinGuard<'_> {
     }
 }
 
+#[derive(Default)]
+struct BatchCopyScratch {
+    dsts: Vec<*mut c_void>,
+    srcs: Vec<*const c_void>,
+    sizes: Vec<usize>,
+}
+
 impl Cuda {
     /// Returns the number of visible CUDA devices.
     pub fn device_count() -> Result<i32, CudaError> {
@@ -273,6 +286,8 @@ impl Cuda {
         }
         let mut stream: ffi::CudaStream = std::ptr::null_mut();
         let mut aux_stream: ffi::CudaStream = std::ptr::null_mut();
+        let mut h2d_stream: ffi::CudaStream = std::ptr::null_mut();
+        let mut d2h_stream: ffi::CudaStream = std::ptr::null_mut();
         let mut fork_event: ffi::CudaEvent = std::ptr::null_mut();
         let mut join_event: ffi::CudaEvent = std::ptr::null_mut();
         let mut device = 0i32;
@@ -282,14 +297,28 @@ impl Cuda {
         let init_res = (|| -> Result<(), CudaError> {
             // SAFETY: valid out-parameters for stream, event, and device queries.
             check(
-                unsafe { ffi::cudaStreamCreate(&mut stream) },
-                "cudaStreamCreate",
+                unsafe {
+                    ffi::cudaStreamCreateWithFlags(&mut stream, ffi::CUDA_STREAM_NON_BLOCKING)
+                },
+                "cudaStreamCreateWithFlags",
             )?;
             check(
                 unsafe {
                     ffi::cudaStreamCreateWithFlags(&mut aux_stream, ffi::CUDA_STREAM_NON_BLOCKING)
                 },
                 "cudaStreamCreateWithFlags",
+            )?;
+            check(
+                unsafe {
+                    ffi::cudaStreamCreateWithFlags(&mut h2d_stream, ffi::CUDA_STREAM_NON_BLOCKING)
+                },
+                "cudaStreamCreateWithFlags(h2d)",
+            )?;
+            check(
+                unsafe {
+                    ffi::cudaStreamCreateWithFlags(&mut d2h_stream, ffi::CUDA_STREAM_NON_BLOCKING)
+                },
+                "cudaStreamCreateWithFlags(d2h)",
             )?;
             check(
                 unsafe {
@@ -345,6 +374,12 @@ impl Cuda {
                 if !fork_event.is_null() {
                     let _ = ffi::cudaEventDestroy(fork_event);
                 }
+                if !d2h_stream.is_null() {
+                    let _ = ffi::cudaStreamDestroy(d2h_stream);
+                }
+                if !h2d_stream.is_null() {
+                    let _ = ffi::cudaStreamDestroy(h2d_stream);
+                }
                 if !aux_stream.is_null() {
                     let _ = ffi::cudaStreamDestroy(aux_stream);
                 }
@@ -357,8 +392,12 @@ impl Cuda {
         Ok(Self {
             stream,
             aux_stream,
+            h2d_stream,
+            d2h_stream,
             fork_event,
             join_event,
+            event_pool: Some(EventPool::new()),
+            batch_scratch: RefCell::new(BatchCopyScratch::default()),
             owns_handles: true,
             sm_count: usize::try_from(sms).unwrap_or(1).max(1),
             compute_cap: (major, minor),
@@ -386,8 +425,12 @@ impl Cuda {
         let aux_view = std::mem::ManuallyDrop::new(Self {
             stream: self.aux_stream,
             aux_stream: self.aux_stream,
+            h2d_stream: self.h2d_stream,
+            d2h_stream: self.d2h_stream,
             fork_event: self.fork_event,
             join_event: self.join_event,
+            event_pool: None,
+            batch_scratch: RefCell::new(BatchCopyScratch::default()),
             owns_handles: false,
             sm_count: self.sm_count,
             compute_cap: self.compute_cap,
@@ -536,6 +579,79 @@ impl Cuda {
         Ok(buffer)
     }
 
+    pub(crate) fn h2d_stream(&self) -> ffi::CudaStream {
+        self.h2d_stream
+    }
+
+    pub(crate) fn d2h_stream(&self) -> ffi::CudaStream {
+        self.d2h_stream
+    }
+
+    pub(crate) fn acquire_event(&self) -> Result<UnrecordedEvent, CudaError> {
+        let pool = self.event_pool.as_ref().ok_or_else(|| {
+            CudaError::invalid("acquire_event", "auxiliary stream view has no event pool")
+        })?;
+        EventPool::acquire(pool)
+    }
+
+    /// Synchronises the compute stream, the kernel-fork stream and both copy streams.
+    pub fn drain_all_streams(&self) -> Result<(), CudaError> {
+        self.synchronize()?;
+        for (stream, op) in [
+            (self.aux_stream, "cudaStreamSynchronize(aux)"),
+            (self.h2d_stream, "cudaStreamSynchronize(h2d)"),
+            (self.d2h_stream, "cudaStreamSynchronize(d2h)"),
+        ] {
+            check(unsafe { ffi::cudaStreamSynchronize(stream) }, op)?;
+        }
+        Ok(())
+    }
+
+    /// Queues a batch of H2D or D2H copies on an explicit stream.
+    ///
+    /// # Safety
+    /// Every source and destination must stay valid until an event recorded on
+    /// `stream` after this call completes.
+    pub(crate) unsafe fn memcpy_batch_async_on(
+        &self,
+        stream: ffi::CudaStream,
+        is_h2d: bool,
+        ops: &[(*mut c_void, *const c_void, usize)],
+    ) -> Result<(), CudaError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let mut scratch = self.batch_scratch.borrow_mut();
+        scratch.dsts.clear();
+        scratch.srcs.clear();
+        scratch.sizes.clear();
+        for &(dst, src, len) in ops {
+            if len == 0 {
+                continue;
+            }
+            scratch.dsts.push(dst);
+            scratch.srcs.push(src);
+            scratch.sizes.push(len);
+        }
+        if scratch.sizes.is_empty() {
+            return Ok(());
+        }
+        let code = unsafe {
+            ffi::mantle_memcpy_batch_async(
+                scratch.dsts.as_ptr(),
+                scratch.srcs.as_ptr(),
+                scratch.sizes.as_ptr(),
+                scratch.sizes.len(),
+                i32::from(is_h2d),
+                stream,
+            )
+        };
+        if code != ffi::CUDA_SUCCESS {
+            let _ = unsafe { ffi::cudaGetLastError() };
+        }
+        check(code, "mantle_memcpy_batch_async")
+    }
+
     /// Blocks until all work previously queued on this stream has completed.
     pub fn synchronize(&self) -> Result<(), CudaError> {
         // SAFETY: `self.stream` was created by cudaStreamCreate and is live.
@@ -629,13 +745,29 @@ impl Drop for Cuda {
         if !self.owns_handles {
             return;
         }
-        // SAFETY: all handles are owned by this `Cuda` and destroyed once.
+        // SAFETY: all handles are owned by this `Cuda` and drained before destruction.
         unsafe {
+            for stream in [
+                self.d2h_stream,
+                self.h2d_stream,
+                self.aux_stream,
+                self.stream,
+            ] {
+                if !stream.is_null() {
+                    let _ = ffi::cudaStreamSynchronize(stream);
+                }
+            }
             if !self.join_event.is_null() {
                 let _ = ffi::cudaEventDestroy(self.join_event);
             }
             if !self.fork_event.is_null() {
                 let _ = ffi::cudaEventDestroy(self.fork_event);
+            }
+            if !self.d2h_stream.is_null() {
+                let _ = ffi::cudaStreamDestroy(self.d2h_stream);
+            }
+            if !self.h2d_stream.is_null() {
+                let _ = ffi::cudaStreamDestroy(self.h2d_stream);
             }
             if !self.aux_stream.is_null() {
                 let _ = ffi::cudaStreamDestroy(self.aux_stream);
@@ -681,6 +813,10 @@ impl DeviceBuffer {
     /// Device address of the first element, for alignment checks only.
     pub(crate) fn address(&self) -> usize {
         self.pointer as usize
+    }
+
+    pub(crate) fn raw_pointer(&self) -> *mut c_void {
+        self.pointer
     }
 
     /// Non-owning sub-range view into this buffer, wrapped in `ManuallyDrop` so
@@ -2021,6 +2157,186 @@ impl Drop for StreamEvent {
     }
 }
 
+/// Worker-local pool of non-timing CUDA events.
+///
+/// Events are created once and reused only after `cudaEventQuery` reports
+/// completion, so a pooled handle is never re-recorded while work from a prior
+/// record is still pending.
+pub(crate) struct EventPool {
+    free: RefCell<Vec<ffi::CudaEvent>>,
+    pending_reclaim: RefCell<Vec<ffi::CudaEvent>>,
+    quarantined: RefCell<Vec<ffi::CudaEvent>>,
+    last_error: Cell<Option<i32>>,
+}
+
+impl EventPool {
+    fn new() -> Rc<Self> {
+        Rc::new(Self {
+            free: RefCell::new(Vec::with_capacity(64)),
+            pending_reclaim: RefCell::new(Vec::with_capacity(64)),
+            quarantined: RefCell::new(Vec::new()),
+            last_error: Cell::new(None),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_error(&self) -> Option<i32> {
+        self.last_error.get()
+    }
+
+    pub(crate) fn reclaim_ready(&self) {
+        let pending = std::mem::take(&mut *self.pending_reclaim.borrow_mut());
+        if pending.is_empty() {
+            return;
+        }
+        let mut still_pending = Vec::new();
+        for event in pending {
+            let code = unsafe { ffi::cudaEventQuery(event) };
+            if code == ffi::CUDA_SUCCESS {
+                self.free.borrow_mut().push(event);
+            } else if code == ffi::CUDA_ERROR_NOT_READY {
+                still_pending.push(event);
+            } else {
+                let _ = unsafe { ffi::cudaGetLastError() };
+                if self.last_error.get().is_none() {
+                    self.last_error.set(Some(code));
+                }
+                self.quarantined.borrow_mut().push(event);
+            }
+        }
+        if !still_pending.is_empty() {
+            self.pending_reclaim.borrow_mut().extend(still_pending);
+        }
+    }
+
+    fn acquire(pool: &Rc<Self>) -> Result<UnrecordedEvent, CudaError> {
+        pool.reclaim_ready();
+        let recycled = {
+            let mut free = pool.free.borrow_mut();
+            free.pop()
+        };
+        let raw = if let Some(event) = recycled {
+            event
+        } else {
+            let mut event: ffi::CudaEvent = std::ptr::null_mut();
+            let code = unsafe {
+                ffi::cudaEventCreateWithFlags(&mut event, ffi::CUDA_EVENT_DISABLE_TIMING)
+            };
+            if code != ffi::CUDA_SUCCESS {
+                let _ = unsafe { ffi::cudaGetLastError() };
+                return Err(CudaError::from_code("cudaEventCreateWithFlags", code));
+            }
+            if event.is_null() {
+                return Err(CudaError::invalid(
+                    "cudaEventCreateWithFlags",
+                    "runtime returned a null event",
+                ));
+            }
+            event
+        };
+        Ok(UnrecordedEvent {
+            raw: Some(raw),
+            pool: Rc::clone(pool),
+        })
+    }
+}
+
+impl Drop for EventPool {
+    fn drop(&mut self) {
+        for event in self
+            .free
+            .get_mut()
+            .drain(..)
+            .chain(self.pending_reclaim.get_mut().drain(..))
+            .chain(self.quarantined.get_mut().drain(..))
+        {
+            unsafe {
+                let _ = ffi::cudaEventDestroy(event);
+            }
+        }
+    }
+}
+
+struct PooledEventInner {
+    raw: ffi::CudaEvent,
+    pool: Rc<EventPool>,
+}
+
+impl Drop for PooledEventInner {
+    fn drop(&mut self) {
+        self.pool.pending_reclaim.borrow_mut().push(self.raw);
+    }
+}
+
+/// An event acquired from the pool and not yet recorded.
+pub(crate) struct UnrecordedEvent {
+    raw: Option<ffi::CudaEvent>,
+    pool: Rc<EventPool>,
+}
+
+impl UnrecordedEvent {
+    pub(crate) fn record_on(mut self, stream: ffi::CudaStream) -> Result<SharedEvent, CudaError> {
+        let raw = self
+            .raw
+            .take()
+            .expect("UnrecordedEvent raw handle already consumed");
+        let code = unsafe { ffi::cudaEventRecord(raw, stream) };
+        if code != ffi::CUDA_SUCCESS {
+            let _ = unsafe { ffi::cudaGetLastError() };
+            self.pool.pending_reclaim.borrow_mut().push(raw);
+            return Err(CudaError::from_code("cudaEventRecord", code));
+        }
+        Ok(SharedEvent {
+            inner: Rc::new(PooledEventInner {
+                raw,
+                pool: Rc::clone(&self.pool),
+            }),
+        })
+    }
+}
+
+impl Drop for UnrecordedEvent {
+    fn drop(&mut self) {
+        if let Some(raw) = self.raw.take() {
+            self.pool.free.borrow_mut().push(raw);
+        }
+    }
+}
+
+/// A recorded event shared between a slot lease and a snapshot.
+#[derive(Clone)]
+pub(crate) struct SharedEvent {
+    inner: Rc<PooledEventInner>,
+}
+
+impl SharedEvent {
+    pub(crate) fn wait_on(&self, stream: ffi::CudaStream) -> Result<(), CudaError> {
+        check(
+            unsafe { ffi::cudaStreamWaitEvent(stream, self.inner.raw, 0) },
+            "cudaStreamWaitEvent",
+        )
+    }
+
+    pub(crate) fn is_ready(&self) -> Result<bool, CudaError> {
+        let code = unsafe { ffi::cudaEventQuery(self.inner.raw) };
+        if code == ffi::CUDA_SUCCESS {
+            Ok(true)
+        } else if code == ffi::CUDA_ERROR_NOT_READY {
+            Ok(false)
+        } else {
+            let _ = unsafe { ffi::cudaGetLastError() };
+            Err(CudaError::from_code("cudaEventQuery", code))
+        }
+    }
+
+    pub(crate) fn synchronize(&self) -> Result<(), CudaError> {
+        check(
+            unsafe { ffi::cudaEventSynchronize(self.inner.raw) },
+            "cudaEventSynchronize",
+        )
+    }
+}
+
 /// Converts a host length to a positive CUDA `int` dimension.
 pub(crate) fn dim(
     operation: &'static str,
@@ -2255,5 +2571,30 @@ mod tests {
         let mut got = vec![0.0f32; 4];
         out_main.download(&cuda, &mut got).expect("download");
         assert_eq!(got, vec![22.0, 44.0, 66.0, 88.0]);
+    }
+}
+
+#[cfg(test)]
+mod event_pool_tests {
+    use super::*;
+
+    #[test]
+    fn event_pool_records_and_reclaims() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let event = cuda
+            .acquire_event()
+            .expect("acquire")
+            .record_on(cuda.stream)
+            .expect("record");
+        event.wait_on(cuda.stream).expect("wait");
+        cuda.synchronize().expect("sync");
+        assert!(event.is_ready().expect("ready"));
+        let pool = cuda.event_pool.as_ref().expect("pool");
+        assert_eq!(pool.last_error(), None);
+        drop(event);
+        pool.reclaim_ready();
+        assert_eq!(pool.last_error(), None);
     }
 }
