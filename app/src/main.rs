@@ -395,6 +395,14 @@ struct RunArgs {
     #[arg(short = 'y', long = "yes", alias = "no-confirm", help_heading = TOOLS)]
     yes: bool,
 
+    /// Endpoint URL (`POST /v1/decisions`) for automated mutating/MCP tool safety gating
+    #[arg(long = "decide-url", value_name = "URL", help_heading = TOOLS)]
+    decide_url: Option<String>,
+
+    /// Minimum safe probability in [0, 1] required by `--decide-url` to auto-approve a tool call
+    #[arg(long = "decide-threshold", default_value_t = 0.8, allow_negative_numbers = true, value_name = "F32", help_heading = TOOLS)]
+    decide_threshold: f32,
+
     /// Maximum tool-call rounds per prompt; 0 means unlimited
     #[arg(long = "max-tool-turns", default_value_t = 16, help_heading = TOOLS)]
     max_tool_turns: usize,
@@ -1240,6 +1248,13 @@ fn resolve_agent_config(cli: &RunArgs) -> Result<agent::AgentConfig, Box<dyn std
         None if !has_tools => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         None => std::env::current_dir()?,
     };
+    if !cli.decide_threshold.is_finite() || !(0.0..=1.0).contains(&cli.decide_threshold) {
+        return Err(paths::Usage(format!(
+            "--decide-threshold {} must be between 0.0 and 1.0",
+            cli.decide_threshold
+        ))
+        .into());
+    }
     let mcp = if mcp_configs.is_empty() {
         None
     } else {
@@ -2827,6 +2842,46 @@ mod tests {
             resolve_agent_config(&no_confirm).expect("coding").tools,
             ToolSet::read_write()
         );
+    }
+
+    #[test]
+    fn decide_gate_flags_parse_and_validate() {
+        let mantle_vars: Vec<String> = std::env::vars()
+            .filter_map(|(k, _)| k.starts_with("MANTLE_").then_some(k))
+            .collect();
+        for key in mantle_vars {
+            unsafe { std::env::remove_var(key) };
+        }
+
+        let defaults = parse_run(&["--tools", "coding", "m.mcf", "hi"]);
+        let _cfg = resolve_agent_config(&defaults).expect("default decide config");
+        assert!(defaults.decide_url.is_none());
+        assert!((defaults.decide_threshold - 0.8).abs() < 1e-6);
+
+        let custom = parse_run(&[
+            "--tools",
+            "coding",
+            "--decide-url",
+            "http://127.0.0.1:8080/v1/decisions",
+            "--decide-threshold",
+            "0.65",
+            "m.mcf",
+            "hi",
+        ]);
+        let _cfg = resolve_agent_config(&custom).expect("custom decide config");
+        assert_eq!(
+            custom.decide_url.as_deref(),
+            Some("http://127.0.0.1:8080/v1/decisions")
+        );
+        assert!((custom.decide_threshold - 0.65).abs() < 1e-6);
+
+        let bad_high = parse_run(&["--decide-threshold", "1.5", "m.mcf", "hi"]);
+        let err = resolve_agent_config(&bad_high).unwrap_err().to_string();
+        assert!(err.contains("--decide-threshold"), "{err}");
+
+        let bad_low = parse_run(&["--decide-threshold", "-0.1", "m.mcf", "hi"]);
+        let err = resolve_agent_config(&bad_low).unwrap_err().to_string();
+        assert!(err.contains("--decide-threshold"), "{err}");
     }
 
     #[test]

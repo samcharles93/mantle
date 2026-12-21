@@ -502,6 +502,14 @@ pub fn tool_call(summary: &str) {
     );
 }
 
+/// Prints an automated decision-gate approval line to stderr, unless `--quiet`.
+pub fn decide_approved(summary: &str, score: f64, threshold: f32) {
+    emit(
+        &format!("{DIM}  ⚙ {summary} · decide {score:.2} >= {threshold:.2}{RESET}"),
+        &format!("tool: {summary} (decide {score:.2} >= {threshold:.2})"),
+    );
+}
+
 /// Prints a tool outcome line to stderr, unless `--quiet`.
 pub fn tool_result(name: &str, brief: &str, is_error: bool) {
     if is_error {

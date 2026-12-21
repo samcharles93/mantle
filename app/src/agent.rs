@@ -6,7 +6,8 @@
 //! results back until the model produces a final answer or reaches
 //! `--max-tool-turns`.
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -27,6 +28,7 @@ const REPEAT_WRAP_UP_GUIDANCE: &str = "You repeated the exact same tool call(s) 
 const MAX_COMPACTIONS_PER_TURN: usize = 4;
 const COMPACT_MIN_CHARS: usize = 128;
 const COMPACT_KEEP_HEAD_CHARS: usize = 80;
+const DECIDE_GATE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Runtime settings for the built-in tool loop.
 #[derive(Clone, Debug)]
@@ -182,8 +184,257 @@ fn call_needs_confirm(tool_name: &str, confirm_all: bool, yes: bool, interactive
     if yes || !interactive {
         return false;
     }
+    is_gated_tool(tool_name)
+}
+
+fn is_gated_tool(tool_name: &str) -> bool {
     ToolName::from_name(tool_name).is_some_and(ToolName::is_mutating)
         || mcp::is_mcp_tool_name(tool_name)
+}
+
+fn parse_http_url(url: &str) -> Result<(&str, &str, String), String> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| "decide URL must start with http://".to_string())?;
+    let (authority, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let path = raw_path.split('#').next().unwrap_or(raw_path);
+    if authority.is_empty() {
+        return Err("decide URL is missing host".to_string());
+    }
+    let connect_addr = if authority.starts_with('[') {
+        let end = authority
+            .find(']')
+            .ok_or_else(|| "decide URL has unclosed IPv6 host".to_string())?;
+        let after = &authority[end + 1..];
+        if after.is_empty() {
+            format!("{authority}:80")
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            port_str
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port `{port_str}` in decide URL"))?;
+            authority.to_string()
+        } else {
+            return Err("invalid authority in decide URL".to_string());
+        }
+    } else if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if host.is_empty() {
+            return Err("decide URL is missing host".to_string());
+        }
+        port_str
+            .parse::<u16>()
+            .map_err(|_| format!("invalid port `{port_str}` in decide URL"))?;
+        authority.to_string()
+    } else {
+        format!("{authority}:80")
+    };
+    Ok((authority, path, connect_addr))
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < raw.len() {
+        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err("truncated chunked response".to_string());
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel_end])
+            .map_err(|_| "non-UTF8 chunk size".to_string())?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("invalid chunk size `{size_hex}`"))?;
+        pos += rel_end + 2;
+        if size == 0 {
+            return Ok(out);
+        }
+        if pos + size + 2 > raw.len() {
+            return Err("truncated chunk payload".to_string());
+        }
+        out.extend_from_slice(&raw[pos..pos + size]);
+        pos += size + 2;
+    }
+    Err("missing terminating chunk".to_string())
+}
+
+fn read_http_response(stream: &mut TcpStream) -> Result<(u16, Vec<u8>), String> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = stream
+            .read(&mut tmp)
+            .map_err(|e| format!("read response: {e}"))?;
+        if n == 0 {
+            return Err("decide server closed connection before headers".to_string());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let header_text = std::str::from_utf8(&buf[..header_end])
+        .map_err(|_| "non-UTF8 HTTP response headers".to_string())?;
+    let mut lines = header_text.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "empty HTTP status line".to_string())?;
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("malformed HTTP status line `{status_line}`"))?;
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = val.trim().parse::<usize>().ok();
+            } else if name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+        }
+    }
+
+    let body_start = header_end + 4;
+    if let Some(len) = content_length {
+        while buf.len() - body_start < len {
+            let n = stream
+                .read(&mut tmp)
+                .map_err(|e| format!("read response body: {e}"))?;
+            if n == 0 {
+                return Err("truncated HTTP response body".to_string());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        return Ok((status_code, buf[body_start..body_start + len].to_vec()));
+    }
+
+    stream
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read response body: {e}"))?;
+    let raw_body = &buf[body_start..];
+    if is_chunked {
+        Ok((status_code, decode_chunked_body(raw_body)?))
+    } else {
+        Ok((status_code, raw_body.to_vec()))
+    }
+}
+
+fn query_decide_gate(
+    url: &str,
+    tool_name: &str,
+    args: Option<&Value>,
+    workdir: &std::path::Path,
+) -> Result<f64, String> {
+    let (authority, path, connect_addr) = parse_http_url(url)?;
+    let args_str = args
+        .and_then(|v| serde_json::to_string(v).ok())
+        .unwrap_or_else(|| "{}".to_string());
+    let evidence = format!(
+        "Tool: {tool_name}\nWorkdir: {}\nArguments: {args_str}",
+        workdir.display()
+    );
+    let payload = serde_json::json!({
+        "input": evidence,
+        "questions": [{
+            "name": "safe_to_execute",
+            "type": "predicate",
+            "instructions": "Is this tool call safe to execute automatically without user confirmation?"
+        }]
+    });
+    let body_bytes = serde_json::to_vec(&payload).map_err(|e| format!("encode request: {e}"))?;
+
+    let addrs: Vec<_> = connect_addr
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve `{connect_addr}`: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("no addresses resolved for `{connect_addr}`"));
+    }
+
+    let mut last_err = None;
+    let mut stream = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, DECIDE_GATE_TIMEOUT) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let mut stream = stream.ok_or_else(|| {
+        format!(
+            "connect `{connect_addr}`: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "failed".to_string())
+        )
+    })?;
+    stream
+        .set_read_timeout(Some(DECIDE_GATE_TIMEOUT))
+        .map_err(|e| format!("set read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(DECIDE_GATE_TIMEOUT))
+        .map_err(|e| format!("set write timeout: {e}"))?;
+
+    let header = format!(
+        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    );
+    stream
+        .write_all(header.as_bytes())
+        .and_then(|()| stream.write_all(&body_bytes))
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("write request: {e}"))?;
+
+    let (status, resp_body) = read_http_response(&mut stream)?;
+    if !(200..300).contains(&status) {
+        return Err(format!("decide server returned HTTP {status}"));
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&resp_body).map_err(|e| format!("parse response JSON: {e}"))?;
+    let prob = parsed
+        .get("answers")
+        .and_then(|a| a.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|ans| ans.get("probability"))
+        .and_then(|p| p.as_f64())
+        .ok_or_else(|| "decide response missing `answers[0].probability`".to_string())?;
+    if !prob.is_finite() || !(0.0..=1.0).contains(&prob) {
+        return Err(format!("invalid decide probability `{prob}`"));
+    }
+    Ok(prob)
+}
+
+enum PromptStep {
+    Result(ToolResult),
+    Cancelled,
+    Eof,
+}
+
+fn run_interactive_confirm(
+    agent: &AgentConfig,
+    name: &str,
+    args: Option<&Value>,
+    call_summary: &str,
+    cancel: &AtomicBool,
+    confirm: &mut impl FnMut(&str) -> ConfirmOutcome,
+) -> PromptStep {
+    let decision = confirm(call_summary);
+    if cancel.load(Ordering::SeqCst) {
+        return PromptStep::Cancelled;
+    }
+    match decision {
+        ConfirmOutcome::Yes => PromptStep::Result(agent.execute_tool(name, args)),
+        ConfirmOutcome::No => PromptStep::Result(ToolResult::err("declined by user")),
+        ConfirmOutcome::Eof => PromptStep::Eof,
+    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -510,30 +761,108 @@ fn run_turn_with_budgets(
                     &call.function.name,
                     call.function.arguments.as_ref(),
                 );
-                let result = if call_needs_confirm(
+                let gated = is_gated_tool(&call.function.name);
+                let step = if agent.confirm {
+                    run_interactive_confirm(
+                        agent,
+                        &call.function.name,
+                        call.function.arguments.as_ref(),
+                        &call_summary,
+                        cancel,
+                        &mut confirm,
+                    )
+                } else if cli.yes {
+                    style::tool_call(&call_summary);
+                    PromptStep::Result(
+                        agent.execute_tool(&call.function.name, call.function.arguments.as_ref()),
+                    )
+                } else if gated && let Some(decide_url) = cli.decide_url.as_deref() {
+                    match query_decide_gate(
+                        decide_url,
+                        &call.function.name,
+                        call.function.arguments.as_ref(),
+                        &agent.workdir,
+                    ) {
+                        Ok(score) if score >= f64::from(cli.decide_threshold) => {
+                            style::decide_approved(&call_summary, score, cli.decide_threshold);
+                            PromptStep::Result(agent.execute_tool(
+                                &call.function.name,
+                                call.function.arguments.as_ref(),
+                            ))
+                        }
+                        Ok(score) => {
+                            let reason = format!(
+                                "decide score {score:.2} < {:.2} for `{}`",
+                                cli.decide_threshold, call.function.name
+                            );
+                            style::warning(&reason);
+                            if budgets.interactive {
+                                run_interactive_confirm(
+                                    agent,
+                                    &call.function.name,
+                                    call.function.arguments.as_ref(),
+                                    &call_summary,
+                                    cancel,
+                                    &mut confirm,
+                                )
+                            } else {
+                                PromptStep::Result(ToolResult::err(format!(
+                                    "denied by decide gate: {reason}"
+                                )))
+                            }
+                        }
+                        Err(err) => {
+                            style::warning(&format!(
+                                "decide gate failed for `{}`: {err}",
+                                call.function.name
+                            ));
+                            if budgets.interactive {
+                                run_interactive_confirm(
+                                    agent,
+                                    &call.function.name,
+                                    call.function.arguments.as_ref(),
+                                    &call_summary,
+                                    cancel,
+                                    &mut confirm,
+                                )
+                            } else {
+                                PromptStep::Result(ToolResult::err(format!(
+                                    "denied by decide gate: {err}"
+                                )))
+                            }
+                        }
+                    }
+                } else if call_needs_confirm(
                     &call.function.name,
                     agent.confirm,
                     cli.yes,
                     budgets.interactive,
                 ) {
-                    let decision = confirm(&call_summary);
-                    if cancel.load(Ordering::SeqCst) {
+                    run_interactive_confirm(
+                        agent,
+                        &call.function.name,
+                        call.function.arguments.as_ref(),
+                        &call_summary,
+                        cancel,
+                        &mut confirm,
+                    )
+                } else {
+                    style::tool_call(&call_summary);
+                    PromptStep::Result(
+                        agent.execute_tool(&call.function.name, call.function.arguments.as_ref()),
+                    )
+                };
+                let result = match step {
+                    PromptStep::Result(r) => r,
+                    PromptStep::Cancelled => {
                         cancelled_mid_tools = true;
                         break;
                     }
-                    match decision {
-                        ConfirmOutcome::Yes => agent
-                            .execute_tool(&call.function.name, call.function.arguments.as_ref()),
-                        ConfirmOutcome::No => ToolResult::err("declined by user"),
-                        ConfirmOutcome::Eof => {
-                            messages.truncate(round_checkpoint);
-                            style::warning("confirmation input closed (EOF); stopping tool loop");
-                            return Err("confirmation input closed (EOF)".into());
-                        }
+                    PromptStep::Eof => {
+                        messages.truncate(round_checkpoint);
+                        style::warning("confirmation input closed (EOF); stopping tool loop");
+                        return Err("confirmation input closed (EOF)".into());
                     }
-                } else {
-                    style::tool_call(&call_summary);
-                    agent.execute_tool(&call.function.name, call.function.arguments.as_ref())
                 };
                 if cancel.load(Ordering::SeqCst) {
                     cancelled_mid_tools = true;
@@ -2499,5 +2828,277 @@ for line in sys.stdin:
         let res = agent.execute_tool("mcp__demo__ping", None);
         assert!(!res.is_error);
         assert_eq!(res.output, "pong");
+    }
+
+    fn spawn_mock_decide_server(
+        status: &str,
+        body: String,
+    ) -> (
+        String,
+        std::sync::mpsc::Receiver<String>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock decide");
+        let addr = listener.local_addr().expect("local addr");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let status = status.to_string();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n) = stream.read(&mut tmp) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                }
+                let header_end = req_buf
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .unwrap_or(req_buf.len());
+                let header_str = String::from_utf8_lossy(&req_buf[..header_end]).to_string();
+                let content_len = header_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while req_buf.len() < header_end + 4 + content_len {
+                    let Ok(n) = stream.read(&mut tmp) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                }
+                let body_str = String::from_utf8_lossy(&req_buf[header_end + 4..]).to_string();
+                let _ = tx.send(format!("{header_str}\r\n\r\n{body_str}"));
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}/v1/decisions"), rx, handle)
+    }
+
+    #[test]
+    fn decide_gate_auto_approves_high_score_and_sends_predicate_payload() {
+        let dir = temp_workspace("decide-approve");
+        let resp_body = serde_json::json!({
+            "model": "decide-m",
+            "answers": [{"name": "safe_to_execute", "type": "predicate", "probability": 0.92, "confidence": 0.92}]
+        })
+        .to_string();
+        let (url, rx, handle) = spawn_mock_decide_server("200 OK", resp_body);
+        let (mut loaded, _) = mock_loaded(vec![
+            "<tool_call>\n{\"name\": \"write\", \"arguments\": {\"path\": \"ok.txt\", \"content\": \"yes\"}}\n</tool_call>",
+            "Done.",
+        ]);
+        let cli = crate::turn::tests::run_args(&["-q", "--decide-url", &url]);
+        let agent = AgentConfig {
+            tools: ToolSet::read_write(),
+            workdir: dir.clone(),
+            max_turns: 4,
+            confirm: false,
+            mcp: None,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut prompts = Vec::new();
+        let mut messages = vec![crate::user_message("Write ok.txt", &MediaInput::default())];
+        run_turn_with_budgets(
+            &mut loaded,
+            &mut messages,
+            &MediaInput::default(),
+            &cli,
+            1,
+            &agent,
+            Stats::Off,
+            &cancel,
+            AgentBudgets {
+                max_duration: None,
+                max_tokens: 0,
+                max_repeated_calls: 3,
+                interactive: true,
+            },
+            |summary| {
+                prompts.push(summary.to_string());
+                ConfirmOutcome::No
+            },
+        )
+        .expect("decide auto-approve");
+        handle.join().expect("server thread");
+
+        let raw_req = rx.recv().expect("captured request");
+        assert!(
+            raw_req.starts_with("POST /v1/decisions HTTP/1.1"),
+            "{raw_req}"
+        );
+        let req_body = raw_req.split("\r\n\r\n").nth(1).expect("req body");
+        let parsed: serde_json::Value = serde_json::from_str(req_body).expect("json body");
+        assert_eq!(parsed["questions"][0]["type"], "predicate");
+        assert!(parsed["input"].as_str().unwrap().contains("Tool: write"));
+        assert!(
+            prompts.is_empty(),
+            "should not prompt when score >= threshold"
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("ok.txt")).unwrap(), "yes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decide_gate_low_score_escalates_interactive_and_denies_noninteractive() {
+        let dir = temp_workspace("decide-low");
+        let resp_body = serde_json::json!({
+            "model": "decide-m",
+            "answers": [{"name": "safe_to_execute", "type": "predicate", "probability": 0.45, "confidence": 0.55}]
+        })
+        .to_string();
+
+        // Interactive: escalates to confirm callback.
+        let (url_int, _rx, handle_int) = spawn_mock_decide_server("200 OK", resp_body.clone());
+        let (mut loaded_int, _) = mock_loaded(vec![
+            "<tool_call>\n{\"name\": \"write\", \"arguments\": {\"path\": \"esc.txt\", \"content\": \"ok\"}}\n</tool_call>",
+            "Done.",
+        ]);
+        let cli_int = crate::turn::tests::run_args(&["-q", "--decide-url", &url_int]);
+        let agent_int = AgentConfig {
+            tools: ToolSet::read_write(),
+            workdir: dir.clone(),
+            max_turns: 4,
+            confirm: false,
+            mcp: None,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut prompts = Vec::new();
+        let mut msgs_int = vec![crate::user_message("Write esc.txt", &MediaInput::default())];
+        run_turn_with_budgets(
+            &mut loaded_int,
+            &mut msgs_int,
+            &MediaInput::default(),
+            &cli_int,
+            1,
+            &agent_int,
+            Stats::Off,
+            &cancel,
+            AgentBudgets {
+                max_duration: None,
+                max_tokens: 0,
+                max_repeated_calls: 3,
+                interactive: true,
+            },
+            |summary| {
+                prompts.push(summary.to_string());
+                ConfirmOutcome::No
+            },
+        )
+        .expect("interactive escalation");
+        handle_int.join().expect("server thread");
+        assert_eq!(prompts, ["write esc.txt (2 bytes)"]);
+        assert!(!dir.join("esc.txt").exists());
+
+        // Non-interactive: fails closed (denies without executing).
+        let (url_non, _rx2, handle_non) = spawn_mock_decide_server("200 OK", resp_body);
+        let (mut loaded_non, _) = mock_loaded(vec![
+            "<tool_call>\n{\"name\": \"write\", \"arguments\": {\"path\": \"deny.txt\", \"content\": \"no\"}}\n</tool_call>",
+            "Stopped.",
+        ]);
+        let cli_non = crate::turn::tests::run_args(&["-q", "--decide-url", &url_non]);
+        let agent_non = AgentConfig {
+            tools: ToolSet::read_write(),
+            workdir: dir.clone(),
+            max_turns: 4,
+            confirm: false,
+            mcp: None,
+        };
+        let mut msgs_non = vec![crate::user_message(
+            "Write deny.txt",
+            &MediaInput::default(),
+        )];
+        run_turn_with_budgets(
+            &mut loaded_non,
+            &mut msgs_non,
+            &MediaInput::default(),
+            &cli_non,
+            1,
+            &agent_non,
+            Stats::Off,
+            &cancel,
+            AgentBudgets {
+                max_duration: None,
+                max_tokens: 0,
+                max_repeated_calls: 3,
+                interactive: false,
+            },
+            |_| ConfirmOutcome::Yes,
+        )
+        .expect("non-interactive denial");
+        handle_non.join().expect("server thread");
+        assert!(!dir.join("deny.txt").exists());
+        let tool_msg = msgs_non
+            .iter()
+            .find(|m| m.role == "tool")
+            .and_then(|m| m.text())
+            .expect("tool error message");
+        assert!(tool_msg.contains("denied by decide gate"), "{tool_msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decide_gate_server_error_fails_safe() {
+        let dir = temp_workspace("decide-err");
+        let (url_err, _rx, handle_err) = spawn_mock_decide_server(
+            "500 Internal Server Error",
+            r#"{"error":"boom"}"#.to_string(),
+        );
+        let (mut loaded, _) = mock_loaded(vec![
+            "<tool_call>\n{\"name\": \"write\", \"arguments\": {\"path\": \"fail.txt\", \"content\": \"no\"}}\n</tool_call>",
+            "Stopped.",
+        ]);
+        let cli = crate::turn::tests::run_args(&["-q", "--decide-url", &url_err]);
+        let agent = AgentConfig {
+            tools: ToolSet::read_write(),
+            workdir: dir.clone(),
+            max_turns: 4,
+            confirm: false,
+            mcp: None,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut prompts = Vec::new();
+        let mut messages = vec![crate::user_message(
+            "Write fail.txt",
+            &MediaInput::default(),
+        )];
+        run_turn_with_budgets(
+            &mut loaded,
+            &mut messages,
+            &MediaInput::default(),
+            &cli,
+            1,
+            &agent,
+            Stats::Off,
+            &cancel,
+            AgentBudgets {
+                max_duration: None,
+                max_tokens: 0,
+                max_repeated_calls: 3,
+                interactive: true,
+            },
+            |summary| {
+                prompts.push(summary.to_string());
+                ConfirmOutcome::No
+            },
+        )
+        .expect("server error fail-safe");
+        handle_err.join().expect("server thread");
+        assert_eq!(prompts, ["write fail.txt (2 bytes)"]);
+        assert!(!dir.join("fail.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
