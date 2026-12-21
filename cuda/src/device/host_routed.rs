@@ -8,6 +8,131 @@ use crate::moe::{
 };
 use mantle_engine::runtime::{MoEExperts, StackedMat, StackedRows};
 
+const EMA_ALPHA: f32 = 0.9;
+const MIGRATION_COOLDOWN_STEPS: usize = 16;
+const MIGRATION_HEAT_RATIO: f32 = 1.25;
+const MIGRATION_MIN_EMA: f32 = 1.0;
+
+/// Online EMA heat and hysteresis-gated hot-set policy for [`HostExpertPool`].
+#[derive(Clone, Debug)]
+pub(super) struct HotSetTracker {
+    pub(super) ema: Vec<f32>,
+    pub(super) ema_seeded: bool,
+    pub(super) resident_hot: Vec<usize>,
+    pub(super) cooldown_remaining: usize,
+    pub(super) migrations: usize,
+    cap: usize,
+}
+
+impl HotSetTracker {
+    pub(super) fn new(experts: usize, cap: usize) -> Self {
+        Self {
+            ema: vec![0.0; experts],
+            ema_seeded: false,
+            resident_hot: Vec::with_capacity(cap),
+            cooldown_remaining: 0,
+            migrations: 0,
+            cap,
+        }
+    }
+
+    pub(super) fn seed_from_counts(&mut self, counts: &[u64]) {
+        for (dst, &src) in self.ema.iter_mut().zip(counts) {
+            *dst = src as f32;
+        }
+        self.ema_seeded = true;
+    }
+
+    pub(super) fn clear_resident(&mut self) {
+        self.resident_hot.clear();
+        self.cooldown_remaining = 0;
+    }
+
+    /// Updates per-expert EMA (`ema = alpha * ema + routed_hit`) and advances
+    /// the migration cooldown by one decode step.
+    pub(super) fn record_decode_step(&mut self, routed_experts: &[usize], counts: &mut [u64]) {
+        for value in &mut self.ema {
+            *value *= EMA_ALPHA;
+        }
+        for (i, &expert) in routed_experts.iter().enumerate() {
+            if expert < self.ema.len() && !routed_experts[..i].contains(&expert) {
+                self.ema[expert] += 1.0;
+                counts[expert] += 1;
+            }
+        }
+        self.cooldown_remaining = self.cooldown_remaining.saturating_sub(1);
+    }
+
+    /// Selects up to `cap` hottest experts by EMA (ties broken by lower id).
+    pub(super) fn select_hot(&self) -> Vec<usize> {
+        let mut ranked: Vec<(f32, usize)> = self
+            .ema
+            .iter()
+            .enumerate()
+            .filter(|&(_, &heat)| heat > 0.0)
+            .map(|(expert, &heat)| (heat, expert))
+            .collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        ranked
+            .into_iter()
+            .take(self.cap)
+            .map(|(_, expert)| expert)
+            .collect()
+    }
+
+    /// Returns a replacement hot set if a rising host expert should be promoted
+    /// into an empty slot or over the coldest resident slot.
+    pub(super) fn plan_migration(
+        &self,
+        routed_experts: &[usize],
+        is_hot: bool,
+    ) -> Option<Vec<usize>> {
+        if !is_hot {
+            let hot = self.select_hot();
+            return (!hot.is_empty()).then_some(hot);
+        }
+        if self.cooldown_remaining > 0 || self.cap == 0 {
+            return None;
+        }
+        let candidate = routed_experts
+            .iter()
+            .copied()
+            .filter(|e| *e < self.ema.len() && !self.resident_hot.contains(e))
+            .max_by(|&a, &b| self.ema[a].total_cmp(&self.ema[b]).then(b.cmp(&a)))?;
+        let cand_heat = self.ema[candidate];
+        if cand_heat < MIGRATION_MIN_EMA {
+            return None;
+        }
+        if self.resident_hot.len() < self.cap {
+            let mut next = self.resident_hot.clone();
+            next.push(candidate);
+            return Some(next);
+        }
+        let (coldest_slot, &coldest_expert) = self
+            .resident_hot
+            .iter()
+            .enumerate()
+            .min_by(|&(_, &a), &(_, &b)| self.ema[a].total_cmp(&self.ema[b]).then(b.cmp(&a)))?;
+        let cold_heat = self.ema[coldest_expert];
+        if cand_heat >= MIGRATION_HEAT_RATIO * cold_heat {
+            let mut next = self.resident_hot.clone();
+            next[coldest_slot] = candidate;
+            Some(next)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn mark_uploaded(&mut self, hot: &[usize], is_migration: bool) {
+        self.resident_hot.clear();
+        self.resident_hot.extend_from_slice(hot);
+        self.cooldown_remaining = MIGRATION_COOLDOWN_STEPS;
+        if is_migration {
+            self.migrations += 1;
+        }
+    }
+}
+
 /// Device-resident expert pool for a host-routed level-table MoE layer: the
 /// router plus a bounded slice of the layer's experts, so prefill streams
 /// expert chunks through the pool and decode serves the hottest experts on the
@@ -20,6 +145,7 @@ pub(super) struct HostExpertPool {
     pub(super) scratch: TableRoutedScratch,
     /// Route slots served per expert so far, the input to the decode hot set.
     pub(super) counts: Vec<u64>,
+    pub(super) tracker: HotSetTracker,
     /// Decode route slots served on the device and on the host.
     pub(super) gpu_slots: usize,
     pub(super) cpu_slots: usize,
@@ -76,6 +202,7 @@ impl HostExpertPool {
             bias_len,
             scratch,
             counts: vec![0; experts],
+            tracker: HotSetTracker::new(experts, cap),
             gpu_slots: 0,
             cpu_slots: 0,
             split_rates: SplitRates::MEASURED,
@@ -88,23 +215,29 @@ impl HostExpertPool {
             + self.bias.as_ref().map_or(0, DeviceBuffer::byte_len)
             + self.scratch.byte_len()
     }
+}
 
-    /// The `cap` most-routed experts, ties broken by lower expert id.
-    fn select_hot(&self, cap: usize) -> Vec<usize> {
-        let mut ranked: Vec<(u64, usize)> = self
-            .counts
-            .iter()
-            .enumerate()
-            .filter(|&(_, &count)| count > 0)
-            .map(|(expert, &count)| (count, expert))
-            .collect();
-        ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        ranked
-            .into_iter()
-            .take(cap)
-            .map(|(_, expert)| expert)
-            .collect()
+fn upload_hot_set(
+    cuda: &Cuda,
+    block: &MoELayer,
+    hidden: usize,
+    pool: &mut HostExpertPool,
+    hot: &[usize],
+    is_migration: bool,
+) -> Result<(), DeviceError> {
+    match pool_table_mats(block, hidden)? {
+        PoolTableMats::Stacked { gate_up, down, .. } => {
+            pool.table.upload_set(cuda, gate_up, down, hot)?;
+        }
+        PoolTableMats::Separate {
+            gates, ups, downs, ..
+        } => {
+            pool.table
+                .upload_set_separate(cuda, &gates, &ups, &downs, hot)?;
+        }
     }
+    pool.tracker.mark_uploaded(hot, is_migration);
+    Ok(())
 }
 
 /// Extracted level-table expert matrices eligible for device pooling.
@@ -605,19 +738,13 @@ impl HostRoutedFfn {
         let top_k = block.top_k;
         let experts = block.experts.len();
         if !pool.table.is_hot() {
-            let hot = pool.select_hot(pool.table.cap());
+            pool.tracker.clear_resident();
+            if !pool.tracker.ema_seeded {
+                pool.tracker.seed_from_counts(&pool.counts);
+            }
+            let hot = pool.tracker.select_hot();
             if !hot.is_empty() {
-                match pool_table_mats(block, hidden)? {
-                    PoolTableMats::Stacked { gate_up, down, .. } => {
-                        pool.table.upload_set(cuda, gate_up, down, &hot)?;
-                    }
-                    PoolTableMats::Separate {
-                        gates, ups, downs, ..
-                    } => {
-                        pool.table
-                            .upload_set_separate(cuda, &gates, &ups, &downs, &hot)?;
-                    }
-                }
+                upload_hot_set(cuda, block, hidden, pool, &hot, false)?;
             }
         }
         let d2h_enq = host_moe::scope(host_moe::Phase::D2hEnqueue);
@@ -666,6 +793,7 @@ impl HostRoutedFfn {
         let run_gpu = pool.table.is_hot();
         let mut gpu_indices = vec![0i32; top_k];
         let mut gpu_weights = vec![0.0f32; top_k];
+        let mut routed_hits = Vec::with_capacity(top_k);
         let mut any_gpu = false;
         let mut any_cpu = false;
         for slot in 0..top_k {
@@ -673,6 +801,9 @@ impl HostRoutedFfn {
             let weight = staged[hidden + slot];
             let valid = raw_idx >= 0 && (raw_idx as usize) < experts && weight != 0.0;
             let expert = usize::try_from(raw_idx).unwrap_or(0);
+            if valid {
+                routed_hits.push(expert);
+            }
             if valid && run_gpu && pool.table.is_resident(expert) {
                 gpu_indices[slot] = expert as i32;
                 gpu_weights[slot] = weight;
@@ -744,6 +875,12 @@ impl HostRoutedFfn {
             h2d_event.record(cuda)?;
             *h2d_pending = true;
         }
+        let was_hot = pool.table.is_hot();
+        pool.tracker
+            .record_decode_step(&routed_hits, &mut pool.counts);
+        if let Some(next_hot) = pool.tracker.plan_migration(&routed_hits, was_hot) {
+            upload_hot_set(cuda, block, hidden, pool, &next_hot, was_hot)?;
+        }
         Ok(())
     }
 
@@ -784,6 +921,7 @@ impl HostRoutedFfn {
             bias,
             bias_len,
             counts,
+            tracker,
             split_rates,
             ..
         } = pool;
@@ -821,6 +959,8 @@ impl HostRoutedFfn {
         for (total, &served) in counts.iter_mut().zip(&counted) {
             *total += served;
         }
+        tracker.ema_seeded = false;
+        tracker.clear_resident();
         Ok(())
     }
 
@@ -947,5 +1087,62 @@ impl HostRoutedFfn {
             *h2d_pending = true;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ema_seeds_from_counts_and_decays_exponentially() {
+        let mut counts = vec![10, 2, 0, 0];
+        let mut tracker = HotSetTracker::new(4, 2);
+        tracker.seed_from_counts(&counts);
+        assert_eq!(tracker.select_hot(), vec![0, 1]);
+
+        tracker.record_decode_step(&[2, 2], &mut counts);
+        assert!((tracker.ema[0] - 9.0).abs() < 1e-6);
+        assert!((tracker.ema[1] - 1.8).abs() < 1e-6);
+        assert!((tracker.ema[2] - 1.0).abs() < 1e-6);
+        assert_eq!(tracker.ema[3], 0.0);
+        assert_eq!(counts[2], 1, "duplicate routed slot counts once per step");
+    }
+
+    #[test]
+    fn migration_respects_hysteresis_cooldown_and_coldest_eviction() {
+        let mut counts = vec![5, 2, 0, 0];
+        let mut tracker = HotSetTracker::new(4, 2);
+        tracker.seed_from_counts(&counts);
+        let initial = tracker.plan_migration(&[], false).expect("initial hot set");
+        assert_eq!(initial, vec![0, 1]);
+        tracker.mark_uploaded(&initial, false);
+        assert_eq!(tracker.cooldown_remaining, MIGRATION_COOLDOWN_STEPS);
+
+        // Even when expert 2 exceeds expert 1's heat, cooldown blocks migration.
+        for _ in 0..(MIGRATION_COOLDOWN_STEPS - 1) {
+            tracker.record_decode_step(&[0, 2], &mut counts);
+            assert_eq!(tracker.plan_migration(&[0, 2], true), None);
+        }
+
+        // Cooldown expires on step MIGRATION_COOLDOWN_STEPS; expert 2 evicts
+        // the coldest resident slot (expert 1, not hotter expert 0).
+        tracker.record_decode_step(&[0, 2], &mut counts);
+        assert_eq!(tracker.cooldown_remaining, 0);
+        let next = tracker
+            .plan_migration(&[0, 2], true)
+            .expect("migration after cooldown");
+        assert_eq!(next, vec![0, 2]);
+        tracker.mark_uploaded(&next, true);
+        assert_eq!(tracker.migrations, 1);
+
+        // Once cooldown expires again, a cold expert below the hysteresis
+        // ratio cannot thrash an existing slot.
+        for _ in 0..MIGRATION_COOLDOWN_STEPS {
+            tracker.record_decode_step(&[0, 2], &mut counts);
+        }
+        tracker.record_decode_step(&[3], &mut counts);
+        assert!(tracker.ema[3] < MIGRATION_HEAT_RATIO * tracker.ema[2]);
+        assert_eq!(tracker.plan_migration(&[3], true), None);
     }
 }

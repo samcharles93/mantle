@@ -3682,3 +3682,104 @@ fn ple_continuous_batching_matches_single_sequence_runs() {
         );
     }
 }
+
+#[test]
+fn host_routed_online_ema_migration_preserves_decode_parity() {
+    let _gpu = mantle_testkit::gpu_lock();
+    let cuda = match Cuda::new() {
+        Ok(c) => c,
+        Err(e) if e.is_unavailable() => {
+            mantle_testkit::skip!("skipping EMA migration test: {e}");
+            return;
+        }
+        Err(e) => panic!("CUDA init failed: {e}"),
+    };
+    let blas = super::Blas::new(&cuda).expect("cuBLAS");
+    let hidden = 64usize;
+    let width = 64usize;
+    let experts = 6usize;
+    let top_k = 2usize;
+    let pool_cap = 2usize;
+
+    let mut moe = synthetic_stacked_nq4_moe(hidden, width, experts, top_k);
+    // Make each expert's router row a unit selector on coordinate `e` so we can
+    // steer routing deterministically across decode steps.
+    let mut router_bytes = Vec::with_capacity(experts * hidden * 4);
+    for e in 0..experts {
+        for c in 0..hidden {
+            let v = if c == e { 4.0f32 } else { 0.0f32 };
+            router_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let router_mat =
+        Mat::from_owned(experts, hidden, ModelDType::F32, router_bytes).expect("router mat");
+    moe.router = Weight::Dense {
+        name: "router".to_string(),
+        mat: router_mat,
+    };
+
+    let mut cache = super::WeightCache::default();
+    let mut pooled = super::HostRoutedFfn::new(
+        &cuda,
+        moe.clone(),
+        hidden,
+        false,
+        false,
+        pool_cap,
+        &mut cache,
+    )
+    .expect("pooled");
+    let mut cpu =
+        super::HostRoutedFfn::new(&cuda, moe, hidden, false, false, 0, &mut cache).expect("cpu");
+
+    // Seed prefill counts so experts 0 and 1 start resident in the GPU pool.
+    pooled.pool.as_mut().expect("pool").counts = vec![4, 3, 0, 0, 0, 0];
+
+    let mut x = vec![0.15f32; hidden];
+    x[2] = 4.0;
+    x[3] = 3.5;
+    let norm_dev = cuda.alloc_from(&x).expect("norm_dev");
+    let mut pooled_proj = cuda.alloc_f32(hidden).expect("pooled_proj");
+    let mut cpu_proj = cuda.alloc_f32(hidden).expect("cpu_proj");
+
+    let steps = 24usize;
+    for step in 0..steps {
+        pooled
+            .run_with_shared(
+                &cuda,
+                &blas,
+                super::Int8Decode::Fast,
+                &norm_dev,
+                &mut pooled_proj,
+            )
+            .expect("pooled decode");
+        cpu.run_with_shared(
+            &cuda,
+            &blas,
+            super::Int8Decode::Fast,
+            &norm_dev,
+            &mut cpu_proj,
+        )
+        .expect("cpu decode");
+        let mut got = vec![0.0f32; hidden];
+        let mut want = vec![0.0f32; hidden];
+        pooled_proj.download(&cuda, &mut got).expect("dl pooled");
+        cpu_proj.download(&cuda, &mut want).expect("dl cpu");
+        let diff = mantle_testkit::max_abs_diff_checked(&got, &want, "ema migration decode");
+        let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(scale > 1e-3, "step {step}: scale too small ({scale:.2e})");
+        assert!(
+            diff < 2e-2 * scale,
+            "step {step}: diff {diff:.2e} vs scale {scale:.2e}"
+        );
+    }
+
+    let pool = pooled.pool.as_ref().expect("pool");
+    assert_eq!(pool.gpu_slots + pool.cpu_slots, steps * top_k);
+    assert!(pool.tracker.migrations > 0, "expected online migration");
+    assert!(pool.gpu_slots > 0, "migrated expert must serve GPU slots");
+    assert!(
+        pool.table.is_resident(2) || pool.table.is_resident(3),
+        "rising experts 2/3 must be promoted into the GPU pool"
+    );
+}
