@@ -23,6 +23,12 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
+      - name: Check CUDA formatting
+        run: cargo fmt --manifest-path cuda/Cargo.toml --check
+
+      - name: Check Vulkan formatting
+        run: cargo fmt --manifest-path vulkan/Cargo.toml --check
+
       - name: Clippy
         run: cargo clippy --release --all-targets -- -D warnings
 
@@ -39,6 +45,9 @@ jobs:
 
       - name: Architecture matrix check
         run: python3 scripts/check_arch_matrix.py
+
+      - name: Model cards check
+        run: python3 scripts/model_cards.py check
 
       - name: Test
         run: cargo test -j 4
