@@ -2846,13 +2846,6 @@ mod tests {
 
     #[test]
     fn decide_gate_flags_parse_and_validate() {
-        let mantle_vars: Vec<String> = std::env::vars()
-            .filter_map(|(k, _)| k.starts_with("MANTLE_").then_some(k))
-            .collect();
-        for key in mantle_vars {
-            unsafe { std::env::remove_var(key) };
-        }
-
         let defaults = parse_run(&["--tools", "coding", "m.mcf", "hi"]);
         let _cfg = resolve_agent_config(&defaults).expect("default decide config");
         assert!(defaults.decide_url.is_none());
@@ -2886,14 +2879,6 @@ mod tests {
 
     #[test]
     fn mcp_flags_parse_combine_and_activate_agent_loop() {
-        // Scrub ambient MANTLE_* variables so test results are deterministic.
-        let mantle_vars: Vec<String> = std::env::vars()
-            .filter_map(|(k, _)| k.starts_with("MANTLE_").then_some(k))
-            .collect();
-        for key in mantle_vars {
-            unsafe { std::env::remove_var(key) };
-        }
-
         let dir = std::env::temp_dir().join(format!("mantle-mcp-cli-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let cfg_path = dir.join("mcp.json");
