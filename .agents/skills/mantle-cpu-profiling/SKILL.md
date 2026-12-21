@@ -11,7 +11,7 @@ for `perf`: `perf_event_paranoid` is 2 on this box and `perf record` fails with
 
 ## Tools and how to run them
 
-All are release examples under `rust/engine/examples/`, built with
+All are release examples under `engine/examples/`, built with
 `nice -n 10 cargo build --release --offline -p mantle-engine --example <name> -j 4`.
 
 | tool | command | gives |
@@ -80,4 +80,4 @@ versus 12.856 ms/token, median 14.261 versus 14.587).
 - Do not run `perf record`, it cannot open events here.
 - Do not quote absolute ms from a single run; see mantle-ab-measurement.
 - Do not add a new timer to `forward.rs` when a `Phase` variant already exists;
-  `rust/engine/src/profile.rs` has 24 slots including count-only markers.
+  `engine/src/profile.rs` has 24 slots including count-only markers.

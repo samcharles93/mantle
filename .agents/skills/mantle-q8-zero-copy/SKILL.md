@@ -7,9 +7,9 @@ description: Understand and extend the q8 (and other non-4-bit quantized) weight
 
 ## What was wrong
 
-`rust/engine/src/loader.rs` built an int8 "quant cache" for every quantized dtype
+`engine/src/loader.rs` built an int8 "quant cache" for every quantized dtype
 that is not a packed 4-bit family (`quant_cache_wanted`). `build_quant_cache`
-(`rust/gemm/src/quant.rs:104`) decodes the on-disk blocks into a heap `Vec<i8>` plus
+(`kernels/src/gemm/quant.rs:357`) decodes the on-disk blocks into a heap `Vec<i8>` plus
 f32 block scales. The heap therefore held a full private copy of the model on top of
 the mapping, and the mapping pages were re-read anyway.
 
@@ -28,7 +28,7 @@ kernels need it. `q8` was the outlier.
 
 ## Why reading it in place is bit-identical
 
-The Family::Q on-disk layout (`rust/gemm/src/layout.rs`) is, per row, `blocks * 32`
+The Family::Q on-disk layout (`kernels/src/gemm/layout.rs`) is, per row, `blocks * 32`
 contiguous int8 followed by `blocks` f16 scales, and the scale region is
 `rows * blocks` f16 contiguous. That is exactly the arrangement `matvec_cached`
 already folds, with only the scale width differing. `fp16_to_f32` is exact and the
@@ -40,11 +40,11 @@ and, via the logits hash from `mem_report --prefill`, through the batched prefil
 
 ## The mechanism in the tree
 
-- `LoadOptions::cache_q8` (default `false`) in `rust/engine/src/loader.rs` with the
+- `LoadOptions::cache_q8` (default `false`) in `engine/src/loader.rs` with the
   trade-off documented on the field.
-- `rust/kernels/src/quant.rs` has `WScales::{F32, F16}` and one kernel body
+- `kernels/src/quant.rs` has `WScales::{F32, F16}` and one kernel body
   `matvec_with` behind both, so the cached and on-disk paths cannot drift.
-- `rust/engine/src/forward.rs` `matvec` handles `Weight::QuantRaw` for a non-packed4
+- `engine/src/forward/mod.rs` `matvec` handles `Weight::QuantRaw` for a non-packed4
   dtype: it takes the layout, borrows the int8 blocks with `bytes_as_i8`, borrows the
   f16 scales with `bytes_as_u16`, quantises the activation once and calls
   `parallel::quant_matvec(.., WScales::F16(scales), ..)`. `quant_blocks_of` returns
@@ -59,16 +59,16 @@ and, via the logits hash from `mem_report --prefill`, through the batched prefil
 - Decode: neutral to slightly faster, because 2 bytes per block of scales replace 4.
   LFM3-1.7B.q8 53.489 to 52.841 ms/token, gemma-4-E2B-it.q8 78.304 to 76.743 (min of
   5 alternating pairs).
-- Prefill: level. The batched int8 GEMM (`rust/gemm/src/quant.rs`) takes an
+- Prefill: level. The batched int8 GEMM (`kernels/src/gemm/quant.rs`) takes an
   `Int8Weights` source, either the resident cache (f32 scales) or `raw_q8` (the
   payload viewed in place, f16 scales widened per row into a `blocks`-long scratch).
   `can_batch_quant` admits raw q8. LFM3-1.7B.q8 at 256 tokens: 108.5 raw vs 107.6
   cached tok/s, same logits hash. Before this it fell back to the dense GEMM at
-  40 tok/s. Gate: `raw_q8_matches_cached_q8` in the gemm lib tests.
+  40 tok/s. Gate: `raw_q8_matches_cached_q8` in the `kernels::gemm` lib tests.
 
 ## Who still needs the resident copy
 
-`rust/cuda/src/device.rs` uploads the int8 cache to the device and rejects raw quant
+`cuda/src/device.rs` uploads the int8 cache to the device and rejects raw quant
 dtypes that are not q4 or k4, so it sets `cache_q8: true` when it loads. Its tests use
 LFM3-1.7B.q8.mcf. Do not flip that off without porting the device kernels.
 

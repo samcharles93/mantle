@@ -9,7 +9,7 @@ description: Diagnose a Rust SIMD kernel that is far slower than its instruction
 
 A helper that should cost a few cycles per element costs 30 to 60. Measure with
 `rdtsc`, not wall clock, so the answer does not depend on a drifting clock:
-`rust/engine/examples/act_cycles.rs` and `inline_audit.rs` are the patterns
+`engine/examples/act_cycles.rs` and `inline_audit.rs` are the patterns
 (`_mm_lfence` then `_mm_rdtsc`).
 
 ## The two rules that bite
@@ -53,9 +53,9 @@ EOF
 
 ## The case that mattered, and the case that did not
 
-**Fixed: `fast_exp8` in `rust/ops/src/fastmath.rs:181`, reached from `silu8`
-(`rust/ops/src/fastmath.rs:229`) inside `silu_chunks`
-(`rust/ops/src/fastmath.rs:296`).** It had `#[inline]` and no `#[target_feature]` of its
+**Fixed: `fast_exp8` in `ops/src/fastmath.rs:203`, reached from `silu8`
+(`ops/src/fastmath.rs:251`) inside `silu_chunks`
+(`ops/src/fastmath.rs:318`).** It had `#[inline]` and no `#[target_feature]` of its
 own, yet rustc emitted it out of line, so every 8 elements paid a call, two spills, a
 reload and a `vzeroupper`. `silu_vec` over 3072 elements measured 157,218 cycles
 (51.2 per element); `gelu_vec` 204,569. Changing four helpers to `#[inline(always)]`
@@ -64,7 +64,7 @@ and 13.7% end to end (17.628 to 15.222 ms/token, best of three alternating pairs
 This is safe because those helpers carry no `#[target_feature]`: they are only ever
 instantiated inside an AVX2 caller.
 
-**Reverted: the grouped attention kernels in `rust/attn/src/simd.rs`.** Eight
+**Reverted: the grouped attention kernels in `ops/src/attn/simd.rs`.** Eight
 `#[target_feature]` kernels (`dot_f32_group`, `dot_f16_group`, `dot_f16_group_f16c`,
 `dot_q8_x8_group`, `accumulate_scaled_{f32,f16,f16c,q8}_group`) are called once per KV
 row. Matching features on a new caller (`run_group_avx2`) plus `#[inline]` on the

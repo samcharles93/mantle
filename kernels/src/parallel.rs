@@ -1287,7 +1287,7 @@ mod pool_tests {
     use super::pool_threads;
 
     /// The pool must be capped at the physical-core count, not the logical one:
-    /// SMT siblings cost on these kernels (see `rust/NOTES.md`).
+    /// SMT siblings cost on these kernels.
     #[test]
     fn the_pool_is_capped_at_physical_cores() {
         assert_eq!(pool_threads(16, Some(12)), 12, "the i5-12500H case");

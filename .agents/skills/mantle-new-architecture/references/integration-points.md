@@ -23,7 +23,7 @@ not: `scripts/integration_map.sh` prints the live locations.
 | | `validate_spec_inventory` | inventory checks, expert companion rejection |
 | `engine/src/runtime.rs` | `Layer` | the per-layer struct; add a field only when the block needs data the existing fields cannot express |
 | | `MoELayer`, `MoEExperts`, `MoEShared`, `MoEActivation`, `StackedExperts`, `Weight`, `LoadedVec`, `ShortConvLayer` | the shared block shapes |
-| `engine/src/forward.rs` | `decoder_layer` | norm, mixing, residual, `moe` or `ffn` |
+| `engine/src/forward/mod.rs` | `decoder_layer` | norm, mixing, residual, `moe` or `ffn` |
 | | `moe`, `moe_block`, `moe_block_seq`, `moe_scratch_widths`, `MoeScratch` | the routed block, token and grouped paths |
 | | `ffn`, `ffn_project`, `activated`, `activate_slots` | dense and per-slot activations |
 | | `validate` | shape and presence rules; a layer needs a dense FFN, a routed block, or both |

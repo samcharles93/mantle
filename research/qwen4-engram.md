@@ -199,8 +199,8 @@ the whole mapping. Plane-relative addressing is new code.
 
 | dtype | block geometry | 128 = whole blocks | ranges/row | bytes/row | table | row-decodable now |
 | --- | --- | --- | --- | --- | --- | --- |
-| f32 | 1 (`mcf/src/dtype.rs:62-73`) | n/a | 1 | 512 | 81.9 GB | yes, `embed_row` (`engine/src/forward.rs:5200`) |
-| f16 / bf16 | 1 | n/a | 1 | 256 | 40.96 GB | yes (`forward.rs:5186-5199`) |
+| f32 | 1 (`mcf/src/dtype.rs:62-73`) | n/a | 1 | 512 | 81.9 GB | yes, `embed_row` (`engine/src/forward/mod.rs:5200`) |
+| f16 / bf16 | 1 | n/a | 1 | 256 | 40.96 GB | yes (`forward/mod.rs:5186-5199`) |
 | f64, i8..u64 | 1 | n/a | 1 | 1024 / 128+ | large | `load_mat` dense arm is `F32|BF16|F16` only (`loader.rs:3484-3505`) |
 | q8 | 32 (`quant_payload.rs:7`) | 4 blocks | 2 | 136 | 21.76 GB | `dequantize_row` |
 | q4 | 32 | 4 | 2 | 72 | 11.52 GB | yes, read-only (retired, `quantize.rs:301-307`) |
@@ -255,7 +255,7 @@ Checked file by file, with the line that forces each entry.
 | `engine/src/runtime.rs` | the table as an `Option` beside `gemma4_per_layer` (`:937`), struct beside `Gemma4PerLayerInputs` (`:711-733`) |
 | `engine/src/loader.rs` | thread a second `ModelFile` through `load_model_with_spec` (`:467-474`); the per-layer load shape at `:908-979` with `allow_repack=false` as at `:939`; a per-tensor quant-cache switch beside `allow_repack` (`:3461`); the optional name in the presence check (`:367-371`) |
 | `engine/src/model.rs` | plane-relative row addressing over `Mat`; a prefetch accessor, since `backing`/`range` are private (`:133-134`) |
-| `engine/src/forward.rs` | `gather_rows` beside `embed_row` (`:5157-5212`); the per-token call (`:761`); history trim in `set_position` (`:409`) and `reset` (`:444`) |
+| `engine/src/forward/mod.rs` | `gather_rows` beside `embed_row` (`:5157-5212`); the per-token call (`:761`); history trim in `set_position` (`:409`) and `reset` (`:444`) |
 | `engine/src/prefill.rs` | `:433` refuses batched prefill for any per-layer model, which is the wrong trade for a 20B-row table |
 | `cuda/src/device.rs` | keep it host-side, precedent `DevicePerLayerInputs` (`:763-776`, `:1560-1612`), and out of `planned_weight_bytes` (`:3835-3894`); replace the two `vocab`-typed row checks (`:1841`, `:3611-3613`) with a row-space check |
 | `model/src/arch.rs` | `vocab_size_per_layer_input` (`:368`) is parsed and dead: it has no reader. It is the config field for a row space that isn't the token vocabulary |
@@ -378,7 +378,7 @@ the default. Worth one experiment, not a redesign.
 3. **No resident copy.** A q8 per-layer or engram table loaded through the CUDA
    backend builds an int8 cache that nothing reads: `LoadOptions.cache_q8` is
    `true` for every CUDA load (`cuda/src/device.rs:1204`) and the consumers pass
-   `cache: None` (`engine/src/forward.rs:5102`,
+   `cache: None` (`engine/src/forward/mod.rs:5102`,
    `cuda/src/device.rs:4949`). For gemma4 E2B that is already ~2.35 GB; for the
    engram it is 20.5 GB and the load fails before the first gather. A per-tensor
    switch is required, and `greedy_dump` cannot see it because the cache is

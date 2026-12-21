@@ -150,7 +150,7 @@ Context: wrapping the CUDA kernels found two bugs that only appear on shapes the
 tests never use. `fused_rmsnorm_matvec` folds uninitialised shared memory for a
 partial final row block because it returns before the reduction, and `softmax_rows`
 faults on column counts that are not a multiple of four because it loads `float4` at
-an unaligned row start. The kernels now live in `rust/cuda/kernels` and are ours.
+an unaligned row start. The kernels now live in `cuda/kernels` and are ours.
 
 Decision: fix both in the Rust copies. Outputs for shapes Go handles correctly must
 stay bit-identical; shapes that were undefined in Go must match a CPU reference
@@ -169,13 +169,13 @@ about 18% behind llama.cpp (62 vs 75.3 tok/s), and the gap is partly the preserv
 int8 decode kernel: one row per warp with a warp reduction, rather than an int8 dot
 with a wider block accumulation.
 
-Decision: the fast q8 kernel (`kernels/quant_decode.cu`) quantizes each activation
+Decision: the fast q8 kernel (`cuda/kernels/quant_decode.cu`) quantizes each activation
 to int8 per 32-element block and dots it with `__dp4a`, as llama.cpp's Q8_0 path
 does. It is the default (`Int8Decode::Fast`). Its gate is a bounded logit
 difference against the exact kernel, not token equality: on LFM3-1.7B q8 the largest
 difference before greedy divergence is 0.80 (4.3% of max |logit|), and greedy
 output splits from the exact kernel at token 37 on a 0.134 top-2 margin. The test
-(`tests/int8_fast.rs`) fails above 8% of max |logit|. Measured 77.4 tok/s fast
+(`cuda/tests/int8_fast.rs`) fails above 8% of max |logit|. Measured 77.4 tok/s fast
 against 59.0 exact and llama.cpp's 75.3.
 
 The original token-equality gate is withdrawn. Bit-exactness against Go is a
@@ -403,7 +403,7 @@ Consequences: the block count and the per-block key range are derived from the
 flat index range rather than from a row count, which is why `keyBegin`/`keyEnd`
 are computed from the first and last flat index. Layouts where `group` divides
 32 produce the same grid, the same staging and the same bits as before, so this
-is not a numerics change for them. `tests/prefill_tiled_group.rs` holds the
+is not a numerics change for them. `cuda/tests/prefill_tiled_group.rs` holds the
 tiled kernel to the store-then-row-batch pair the fallback uses for group 1, 2,
 3, 4, 5, 8 and 32 at head_dim 64 and 128, with and without a window, and asserts
 the gate still refuses group 33.
@@ -711,7 +711,7 @@ Status: accepted (2026-12-06)
 Context: MiniCPM5-15B-A2.5B is 15B parameters, so its float32 weights are 60 GB
 and the host does not have them. Its `full-parity` fixture therefore has to be
 recorded in the checkpoint's own bfloat16, which ADR-025's neighbours in
-`references/parity-in-practice.md` warn against: bfloat16 output rounding moves
+`.agents/skills/mantle-new-architecture/references/parity-in-practice.md` warn against: bfloat16 output rounding moves
 the residual stream ~0.4% per layer, the model amplifies that, and by mid-depth
 two correct implementations differ in the tenths of a logit. Gating such a
 fixture the way the float32 ones are gated would either fail on a correct

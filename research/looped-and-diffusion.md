@@ -3,8 +3,8 @@
 Status: research only, no engine code changed. Written 2026-11-29, extended 2026-11-30 (Inkling-2-Mini, Sigma numerics). Scope rules come from
 `/work/apps/mantle/AGENTS.md` (runtime behaviour is decided explicitly by the runtime and
 caller, never inferred from container contents; format changes are versioned optional
-sections) and `/work/apps/mantle/model-container-file.md` (the MCF spec; there is no
-copy under `rust/`).
+sections) and `/work/apps/mantle/model-container-file.md` (the MCF spec at the
+repository root).
 
 Models covered, in the order of the brief:
 
@@ -79,7 +79,7 @@ All paths are under `/work/apps/mantle/rust` unless stated.
   its `attn_cache: AttnCache` (`runtime.rs:586`) and its recurrent state (`DeltaNetLayer.conv_state` and
   `recurrent_state`, `runtime.rs:149-151`).
 - The per-token loop is `for index in 0..self.instance.layers.len()` calling `decoder_layer`
-  (`engine/src/forward.rs:561`, `forward.rs:733`). There is no notion of an execution step distinct from a layer index.
+  (`engine/src/forward/mod.rs:561`, `forward/mod.rs:733`). There is no notion of an execution step distinct from a layer index.
 - `AttnCache` stores f32, f16 or q8 only (`engine/src/kv.rs:26-30`). Sliding-window layers get a ring of
   `min(max_context, window)` slots (`engine/src/loader.rs:1517-1521`).
 - Cache sharing exists but is read-only: `shared_kv_source` (`runtime.rs:529`, built at `loader.rs:940-970`) lets later
@@ -91,11 +91,11 @@ All paths are under `/work/apps/mantle/rust` unless stated.
   norms, recurrent and MoE layers (`prefill.rs:789-815`) and accepts 2 to `max_batch` rows (default 64,
   `prefill.rs:56`; DSpark caps at 16).
 - Batched prefill refuses fused q gates, qkv bias and non-unit layer scales and falls back to token by token with a
-  recorded reason (`prefill.rs:225-270`, `forward.rs:484-512`). Qwen3.5 layers (fused q gate, DeltaNet) therefore
+  recorded reason (`prefill.rs:225-270`, `forward/mod.rs:484-512`). Qwen3.5 layers (fused q gate, DeltaNet) therefore
   already take the per-token path.
-- `l2_norm_in_place` (`forward.rs:3049`) computes `x * (1 / sqrt(sum(x^2) + 1e-6))`, which is exactly nGPT's `justnorm`
+- `l2_norm_in_place` (`forward/mod.rs:3049`) computes `x * (1 / sqrt(sum(x^2) + 1e-6))`, which is exactly nGPT's `justnorm`
   as written in the vLLM Dory reference, including the epsilon inside the square root over the sum (not the mean).
-  `apply_attn_output_gate` (`forward.rs:2385`) is a per-element sigmoid gate on the attention output.
+  `apply_attn_output_gate` (`forward/mod.rs:2385`) is a per-element sigmoid gate on the attention output.
 - YaRN: `apply_yarn_scaling` (`model/src/rope.rs:528-590`) uses the explicit `factor` from `rope_parameters` when set
   (`rope.rs:170-190`, `rope.rs:228-262`). That matches HF transformers, and is wrong for Sigma (section 5.4).
 - `generate::Model` is token-logits oriented (`engine/src/generate.rs:28`) with an optional `speculative_draft` hook
@@ -276,16 +276,16 @@ vLLM loader does not renormalise either.
 
 | Dory element | Existing piece | Gap |
 | --- | --- | --- |
-| Embedding row lookup | `embed_row` (`forward.rs:3751`) | none |
-| q, k, v matvec group | `matvec_group` (`forward.rs:3408`) | none |
-| `g_proj` | `Layer.attn_gate` plus `apply_attn_output_gate` (`forward.rs:2385`), element-wise sigmoid when `gate.len() == q_dim` | gate pre-scale `(s_gate*f)^2` is new |
+| Embedding row lookup | `embed_row` (`forward/mod.rs:3751`) | none |
+| q, k, v matvec group | `matvec_group` (`forward/mod.rs:3408`) | none |
+| `g_proj` | `Layer.attn_gate` plus `apply_attn_output_gate` (`forward/mod.rs:2385`), element-wise sigmoid when `gate.len() == q_dim` | gate pre-scale `(s_gate*f)^2` is new |
 | RoPE, two thetas by layer type | `layer_rope_for_config` reads per-layer-type `rope_parameters` (`model/src/rope.rs:272-324`); `Layer::rope` picks the local table for `sliding_attention` (`runtime.rs:595-606`) | confirm the `dory` spec routes `sliding_attention` to theta 1e4 and `full_attention` to 1e7 |
 | Sliding ring and full cache | `AttnCache`, loader window rule (`loader.rs:1517`) | none |
-| Per-head L2 norm | `l2_norm_in_place` (`forward.rs:3049`) | add a per-head variant and the post-RoPE order |
+| Per-head L2 norm | `l2_norm_in_place` (`forward/mod.rs:3049`) | add a per-head variant and the post-RoPE order |
 | `sq` scaling of q | none | new element-wise multiply |
-| Residual slerp | none (`add_residual` is `x += s*y`, `forward.rs:1111`) | new op |
-| MLP with `suv` scales and inner norm | `ffn` (`forward.rs:3270`) | `suv` multiplies, `justnorm` before `down` |
-| Output head | `output_head` (`forward.rs:681`): rms norm, matvec, multiplier | no norm; per-row `logit_scale/std` vector |
+| Residual slerp | none (`add_residual` is `x += s*y`, `forward/mod.rs:1111`) | new op |
+| MLP with `suv` scales and inner norm | `ffn` (`forward/mod.rs:3270`) | `suv` multiplies, `justnorm` before `down` |
+| Output head | `output_head` (`forward/mod.rs:681`): rms norm, matvec, multiplier | no norm; per-row `logit_scale/std` vector |
 | Per-loop caches, loop driver | none | execution plan (section 2.8) |
 | Attn-only and MLP-only sublayers | `Layer` pairs both | pair sublayers 2b and 2b+1 into block b; validate alternation |
 | Arch detect and tensor names | `ArchNames` (`model/src/modelspec.rs:22-97`) | add `dory`; new name hooks for alpha, sqk, s_gate, suv, logit_scale |
@@ -316,10 +316,10 @@ New code, in dependency order:
 1. `ExecPlan` in `engine/src/runtime.rs`: `Vec<ExecStep { block: usize, cache_slot: usize, phase: Input | Recurrent(loop) | Output }>`.
    The default plan is the identity (block i, slot i), so every existing model keeps bit-identical behaviour and the Go-parity
    fixtures are the regression guard. `Layer` gains `loop_caches: Vec<AttnCache>` for slots beyond the first (empty for
-   existing archs), which keeps `layer.attn_cache` users (`prefill.rs`, `dspark.rs`, `forward.rs`) untouched. `per_loop`
+   existing archs), which keeps `layer.attn_cache` users (`prefill.rs`, `dspark.rs`, `forward/mod.rs`) untouched. `per_loop`
    allocates L caches per recurrent attention block; `last_loop` allocates one and every step maps to slot 0, which already
    gives store-then-overwrite semantics because `store_kv` replaces the slot at `pos`.
-2. `run_token_with_taps` (`forward.rs:530-577`) iterates the plan instead of `0..layers.len()` and calls the reinjection and
+2. `run_token_with_taps` (`forward/mod.rs:530-577`) iterates the plan instead of `0..layers.len()` and calls the reinjection and
    state-normalisation hooks between phases. Hidden taps then index execution steps, as llama.cpp's virtual layers do.
 3. `engine/src/ngpt.rs`: `ngpt_block` (attention and MLP sublayers as in 2.3), built from `matvec_group`, `apply_rope_checked`,
    `run_attention` with `scale = 1/sqrt(hd)` and the layer window, a per-head and a whole-vector justnorm, the gate and `suv`
@@ -333,15 +333,15 @@ New code, in dependency order:
 6. Batched prefill (later): `per_loop` is chunk-invariant, so loop-major chunk processing is valid and exact; gate it with a
    reason string until written. `last_loop` batched prefill is allowed only with an explicit chunk size, and `T = 1` stays the
    reference definition.
-7. Optional BF16 rounding mode reusing Gemma's `round_activations_bf16` plumbing (`runtime.rs`, `forward.rs:1076-1093`) to
+7. Optional BF16 rounding mode reusing Gemma's `round_activations_bf16` plumbing (`runtime.rs`, `forward/mod.rs:1076-1093`) to
    match the vLLM bf16 intermediates when exact parity with the reference is required. f32 residuals are the default.
 
-Concurrency note: items 1, 2 and 5 edit `forward.rs` and `prefill.rs`, which another agent is changing now. Sequence them after
+Concurrency note: items 1, 2 and 5 edit `forward/mod.rs` and `prefill.rs`, which another agent is changing now. Sequence them after
 that work lands.
 
 Test strategy (HF or vLLM oracle, since there is no Go implementation):
 
-- Write a standalone torch reference of `dory.py` (about 150 lines, no vLLM import) under `rust/oracle/dory/`. The vLLM test
+- Write a standalone torch reference of `dory.py` (about 150 lines, no vLLM import) under `oracle/dory/`. The vLLM test
   builds a tiny config (hidden 16, MLP 24, 2 heads, 1 KV head, `head_dim` 8, 8 layers, 3 loops, window 3, thetas 100 and
   10000) with `normal_(std=0.02)` weights; reuse that exact config so fixtures are small and reproducible.
 - Fixtures per case: embedding row, every block output, loop state after each loop, logits, for L in 1, 2, 3, both KV modes,
@@ -349,7 +349,7 @@ Test strategy (HF or vLLM oracle, since there is no Go implementation):
   (absolute 2e-6, relative 2e-5 in f32); `last_loop` cache rows equal the reference's final-loop rows.
 - Real checkpoint: f32 torch CPU forward over fixed prompts at L = 1, 2, 4, record greedy tokens and top-5 logits for 16
   steps. Commands: `uv venv /tmp/ref-venv`, `uv pip install --python /tmp/ref-venv/bin/python torch --index-url https://download.pytorch.org/whl/cpu safetensors tokenizers numpy`,
-  then `/tmp/ref-venv/bin/python -I rust/oracle/dory/ref.py --model <dir> --loops 2 --kv per_loop --out <fixture>`. The
+  then `/tmp/ref-venv/bin/python -I oracle/dory/ref.py --model <dir> --loops 2 --kv per_loop --out <fixture>`. The
   bar is the proposed ADR in section 8: greedy-token equality for the first N tokens and a documented logit tolerance.
 - Mantle-side invariants that need no oracle: `--loops 1` equals running the same weights through the plain path; per-loop
   versus sequential chunking; plan identity for existing archs (all existing fixtures still bit-identical).
@@ -449,8 +449,8 @@ Compared with the 24-layer base: attention layers 13 versus 11 (6 sliding with w
 ### 3.5 Mantle coverage
 
 Nothing is missing. `lfm3_spec` already maps `post_operator_norm` and `post_ffn_norm` (`model/src/modelspec.rs:467-468`), the
-forward applies `post_attn_norm` and `post_ffn_norm` before each residual add (`forward.rs:810`, `forward.rs:863`), and conv layers run
-`short_conv` (`forward.rs:2429`). `/work/models/mcf/LFM3-1.7B-Looped.mcf` exists locally, 3,475,559,056 bytes (3.24 GiB), only 4,784 bytes
+forward applies `post_attn_norm` and `post_ffn_norm` before each residual add (`forward/mod.rs:810`, `forward/mod.rs:863`), and conv layers run
+`short_conv` (`forward/mod.rs:2429`). `/work/models/mcf/LFM3-1.7B-Looped.mcf` exists locally, 3,475,559,056 bytes (3.24 GiB), only 4,784 bytes
 larger than `LFM3-1.7B.mcf` (3,475,554,272). That is the signature of MCF dedup: 28 logical layers, 24 layers of payload. The safetensors file is 3.96 GB.
 `mantle inspect --tensors` shows `layers.8.feed_forward.w1.weight` and `layers.12...` as separate index entries of
 30.00 MiB each, consistent with aliased offsets (the CLI does not print offsets; `--dump-tensor` or an index read would confirm).
@@ -627,11 +627,11 @@ the F32 tensors.
 
 | Element | Existing piece | Gap |
 | --- | --- | --- |
-| Qwen3.5 text layers, gated DeltaNet, fused q gate, partial RoPE, YaRN | `qwen35_spec` (`modelspec.rs:321-362`), `delta_net` (`forward.rs:2556`), `fused_q_gate`, `rope.rs`; three Qwen3.5 MCFs are bit-identical to Go (`MAP.md`) | none expected; confirm yarn factor 2.0 with `original_max_position_embeddings` 262144 inside `text_config` |
+| Qwen3.5 text layers, gated DeltaNet, fused q gate, partial RoPE, YaRN | `qwen35_spec` (`modelspec.rs:321-362`), `delta_net` (`forward/mod.rs:2556`), `fused_q_gate`, `rope.rs`; three Qwen3.5 MCFs are bit-identical to Go (`MAP.md`) | none expected; confirm yarn factor 2.0 with `original_max_position_embeddings` 262144 inside `text_config` |
 | Arch detection | `model/src/arch.rs:850` detects `qwen3_5` | `sensenova_loop` and its architecture string; allow it in `loader.rs:181` and `loader.rs:724` |
 | Output head | `qwen35_spec.output_candidates = [language_model.lm_head, language_model.embed_tokens]` (`modelspec.rs:331-334`) | root `lm_head.weight` is missing from the list. For this untied model the head would silently fall back to the embedding table. Add `lm_head.weight` before the embedding fallback, and make "tie_word_embeddings false but head not found" an error |
 | Loop plan, per-visit caches and per-visit DeltaNet state | none | `ExecPlan` (section 2.8) extended with per-visit `DeltaNetState` (conv and recurrent), because the state is stored in the layer today (`runtime.rs:149-151`) |
-| mHC routers and merge | none | new: f32 matvec `[8, 8192]`, no-weight rms norm, Sinkhorn on 2 by 2, collapse and merge. Needs `attention`, `delta_net` and `ffn` (`forward.rs`) callable on a caller-provided input instead of `scratch.norm` after `decoder_layer`'s own norm |
+| mHC routers and merge | none | new: f32 matvec `[8, 8192]`, no-weight rms norm, Sinkhorn on 2 by 2, collapse and merge. Needs `attention`, `delta_net` and `ffn` (`forward/mod.rs`) callable on a caller-provided input instead of `scratch.norm` after `decoder_layer`'s own norm |
 | Vision and MTP tensors | loader ignores unreferenced tensors | none |
 | Batched prefill | gate refuses fused q gate and DeltaNet (`prefill.rs:240`, `prefill.rs:286`) | falls back to per-token prefill; it is memory-bound at 26 GB per token for N = 2 in bf16 |
 
@@ -860,14 +860,14 @@ MXFP8 has E4M3 values with a power-of-two scale `2^(s - 127)` per 32 values (`In
 | Element | Existing piece | Gap |
 | --- | --- | --- |
 | Arch gate and tensor names | `ArchNames` (`model/src/modelspec.rs`), allow-list `loader.rs:724`, vision refusal `loader.rs:181` | new `inkling2_loop` spec, name hooks for every row of 4A.5, vision tower ignored like Qwen3.5 |
-| Sigmoid-routed top-k MoE with selection bias and `route_scale` | `moe` (`engine/src/forward.rs:3085`), `MoELayer` (`engine/src/runtime.rs:200`), `select_top_k` | the shared expert is a mandatory field; activation is `silu` not the softcapped form; the expert weights are per-expert `Weight`s while the checkpoint is a stacked 3-D tensor with interleaved gate and up rows; `select_top_k` is capped at 8 (equal to 8 here); the shared selector now refuses above 16 |
+| Sigmoid-routed top-k MoE with selection bias and `route_scale` | `moe` (`engine/src/forward/mod.rs:3085`), `MoELayer` (`engine/src/runtime.rs:200`), `select_top_k` | the shared expert is a mandatory field; activation is `silu` not the softcapped form; the expert weights are per-expert `Weight`s while the checkpoint is a stacked 3-D tensor with interleaved gate and up rows; `select_top_k` is capped at 8 (equal to 8 here); the shared selector now refuses above 16 |
 | Expert weight formats | `Q8`, `Q4`, `K*`, `UQ*`, `GQ*` (`mcf/src/dtype.rs:28-46`, spec dtype table lines 94-114) | no E2M1 or E4M3 dtype, and the smallest group is 32 while NVFP4 uses 16 (4A.7) |
-| No-RoPE attention with L2 clip, log scale, sinks, relative bias | `run_attention` (`engine/src/forward.rs`), `apply_attn_output_gate` (`forward.rs:2385`) for the sigmoid output gate | new: per-head clip, log scale, a per-token relative-bias profile and gather, sink logit; the `attn` crate has no sink or bias input (grep found none) |
-| Causal depthwise convolutions with cross-token state | `short_conv` (LFM3, `forward.rs:2449`) | k and v convolutions over projected vectors, a token-dependent tap set on the four full layers, and the `(conv + x) / sqrt(n)` form; LFM3's conv is a gated block, not this |
-| Block attention residual | none (`add_residual`, `forward.rs:1111`, is `x += s * y`) | a per-token list of at most 4 block states and softmax-over-rows attention with learned queries (about `5 * 2304` MACs per query, negligible) |
+| No-RoPE attention with L2 clip, log scale, sinks, relative bias | `run_attention` (`engine/src/forward/mod.rs`), `apply_attn_output_gate` (`forward/mod.rs:2385`) for the sigmoid output gate | new: per-head clip, log scale, a per-token relative-bias profile and gather, sink logit; the `attn` crate has no sink or bias input (grep found none) |
+| Causal depthwise convolutions with cross-token state | `short_conv` (LFM3, `forward/mod.rs:2449`) | k and v convolutions over projected vectors, a token-dependent tap set on the four full layers, and the `(conv + x) / sqrt(n)` form; LFM3's conv is a gated block, not this |
+| Block attention residual | none (`add_residual`, `forward/mod.rs:1111`, is `x += s * y`) | a per-token list of at most 4 block states and softmax-over-rows attention with learned queries (about `5 * 2304` MACs per query, negligible) |
 | Loop, per-pass caches and conv state | none | `ExecPlan` (section 2.8) with per-visit attention cache and per-visit convolution state; `Layer` holds one `AttnCache` today (`runtime.rs:586`) |
 | Message gates and message attention | none | f32 matvecs `[64, 4608]` and `[2304, 64]` x 2, four gates per loop layer per pass |
-| Output | `output_head` (`forward.rs:681`) | `final_input` attention before the norm, a softcap, and a head trimmed to `unpadded_vocab_size` |
+| Output | `output_head` (`forward/mod.rs:681`) | `final_input` attention before the norm, a softcap, and a head trimmed to `unpadded_vocab_size` |
 | Hidden taps for speculative decoding | `HiddenTaps` (DSpark) | MTP `target_layer_ids` index executed steps, not physical layers (uses the plan indexing of 2.8) |
 
 ### 4A.7 MCF versus runtime
@@ -1181,7 +1181,7 @@ Tests:
 
 - Environment: `uv venv /tmp/sigma-venv`, `uv pip install --python /tmp/sigma-venv/bin/python torch --index-url https://download.pytorch.org/whl/cpu`, `uv pip install --python /tmp/sigma-venv/bin/python "transformers>=4.55" safetensors numpy accelerate tokenizers`. AutoModel through `trust_remote_code` did
   not load cleanly with the current transformers (5.24.1; config validation raised in the tokenizer path), so the experiments here copy the two `.py` files into a scratch package (`/tmp/sigma-code/sigmapkg/`), build the model on the `meta` device, and
-  `load_state_dict(..., assign=True)` from the safetensors; tokens come from `tokenizers.Tokenizer.from_file`. Scripts used: `/tmp/sigma-exp/run.py` and `numdiff.py`; they should be promoted to `rust/oracle/sigma/`.
+  `load_state_dict(..., assign=True)` from the safetensors; tokens come from `tokenizers.Tokenizer.from_file`. Scripts used: `/tmp/sigma-exp/run.py` and `numdiff.py`; they should be promoted to `oracle/sigma/`.
 - Deterministic fixtures: DDIM with CFG has no sampling noise after the initial `z`. Dump `z0` (float64 `[32, 16]`), the grid, the prompt ids, and for each NFE the conditional logits (top-k plus a checksum), `x_guided` and `x_cond`. For DDPM and `fresh_x0`, also dump the per-step noise. Rust must consume the dumped noise (torch's generator is not reproducible
   outside torch). Bar: identical committed tokens in f32 mode and documented per-step tolerances (to be fixed in the ADR).
 - Unit tests: schedule grids against closed forms, DDIM and DDPM updates against hand calculations at two gammas, softmax-times-E reduction against a naive f64 reference, acceptance-prefix logic with synthetic drafts, `block_isolated` equal to a cache-free causal-free reference at pos 0.
@@ -1283,7 +1283,7 @@ Order and reasons:
 5. Inkling-2-Mini. After the plan and per-visit conv and attention state exist (Dory and SenseNova supply both), and after a decision on the expert dtypes (7.1). Do `--loops 1` first (I1 in 4A.8, about 90 percent of the new code, independent of looping, with a transformers oracle at `loop_num_passes = 1`), then the loop (I2), then native expert kernels and loop-major prefill. It is last among the looped models because it carries ten new mechanisms and a format decision, and its value (a 26 B model that runs in about 20 GB) only appears once the expert path is fast.
 6. Sigma diffusion: run the 5.8 experiments E1 to E3 first (cheap, torch only, no Mantle code), then S1 to S3 (self-speculative first because it reuses the speculative framework and gives a deterministic AR-identical output), then S2's DDIM sampler with CFG, then packed CFG and CUDA.
 
-Shared prerequisites, all in files another agent is editing now (`forward.rs`, possibly `prefill.rs`): `ExecPlan`, `Layer.loop_caches` and per-visit state (attention cache, DeltaNet state, convolution state), making `attention`, `delta_net`, `ffn` callable from outside `decoder_layer`, and the embedding-row input mode. Schedule them after that work lands.
+Shared prerequisites, all in files another agent is editing now (`forward/mod.rs`, possibly `prefill.rs`): `ExecPlan`, `Layer.loop_caches` and per-visit state (attention cache, DeltaNet state, convolution state), making `attention`, `delta_net`, `ffn` callable from outside `decoder_layer`, and the embedding-row input mode. Schedule them after that work lands.
 
 Proposed ADR (new, since ADR-003 is defined against the Go oracle which does not exist for these models): "HF or vLLM reference equivalence". Suggested content, for the user to accept or change:
 
@@ -1308,7 +1308,7 @@ Also record: AGENTS.md "Required workflow" applies (gofmt does not apply to Rust
 - Inkling: nothing was run and the weights were not downloaded. Not verified: the exact order of rows inside the interleaved `w13` (gate on even rows is deduced from `Interleave`), the E2M1 and E4M3 decode against the real data, the unsloth "earlier layout" difference,
   the llama.cpp, vLLM and mlx implementations (not read), and whether the 4A.9 per-token bytes hold when consecutive passes pick overlapping experts (they are an upper bound).
 - Sigma: the F32-kept bf16 end-to-end run never completed (5.8), so the cast-hazard explanation is supported by per-NFE measurements and the code, not by a text-quality result. The CPU-versus-GPU question needs a GPU run.
-- Line numbers cited into Mantle (`forward.rs`, `loader.rs`, `prefill.rs`, `runtime.rs`) drift while another agent edits them; they were read on 2026-11-29 and 2026-11-30.
+- Line numbers cited into Mantle (`forward/mod.rs`, `loader.rs`, `prefill.rs`, `runtime.rs`) drift while another agent edits them; they were read on 2026-11-29 and 2026-11-30.
 
 ## Appendix A. Commands used to gather evidence (all read-only on the repo)
 

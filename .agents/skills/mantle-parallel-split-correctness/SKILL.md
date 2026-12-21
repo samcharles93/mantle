@@ -5,13 +5,13 @@ description: Split a per-token kernel across the rayon pool in Mantle without ch
 
 # Parallel splits that stay bit-identical
 
-The pool is `rust/kernels/src/parallel.rs`. Rules: rows and heads are independent,
+The pool is `kernels/src/parallel.rs`. Rules: rows and heads are independent,
 each worker writes only its own slice, and every per-element arithmetic order stays
 exactly as the serial version had it. Then the fast path must be proved, not assumed.
 
 ## Recipe that worked for decode attention
 
-`run_attn_heads` (`rust/attn/src/lib.rs`) takes a head range `rs..re`. To run chunks
+`run_attn_heads` (`ops/src/attn/mod.rs`) takes a head range `rs..re`. To run chunks
 concurrently:
 
 1. Split by **whole KV heads**, since heads sharing a KV head are the kernel's
@@ -19,10 +19,10 @@ concurrently:
    per_unit`.
 2. Give each worker its own `attn_out` chunk and its own score rows, taken with
    `par_chunks_mut` so the borrows are disjoint: no unsafe, no shared scratch.
-3. Build one `AttnContext` per worker (`build_attn_ctx`, `rust/engine/src/forward.rs`)
+3. Build one `AttnContext` per worker (`build_attn_ctx`, `engine/src/forward/mod.rs`)
    over the shared cache and the chunk's output.
 4. Size the scores scratch for the split. In the `Dims` initialiser in
-   `rust/engine/src/forward.rs` it is
+   `engine/src/forward/mod.rs` it is
    `max_q_dim / max_head_dim.max(1) * instance.max_context`, that is one window row
    per head. It used to be `group * max_context`, two rows on Qwen3-0.6B, which is
    what made the split impossible above window 128.
@@ -46,7 +46,7 @@ floats).
 The guard failed and every "parallel" run was serial. Symptom: context 2048 measured
 65.7 versus 65.2 ms/token, no difference at all. Fix: size the scratch for the split,
 add a `debug_assert!` on the guard, and mark `Phase::AttnSplit` / `Phase::AttnSerial`
-(`rust/engine/src/profile.rs`) so `calls/token` shows which path ran.
+(`engine/src/profile.rs`) so `calls/token` shows which path ran.
 
 ## Threshold, with the measurement behind it
 
