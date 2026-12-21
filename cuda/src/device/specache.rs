@@ -77,32 +77,45 @@ fn sum_rounded(bufs: &[usize], granule: usize) -> Option<usize> {
     })
 }
 
+/// Maximum positions a QSA layer can attend in one step (`(keep + 1) * ratio - 1`).
+pub(super) fn qsa_max_selected(budget: usize, compress_ratio: usize) -> usize {
+    let ratio = compress_ratio.max(1);
+    let keep = budget / ratio;
+    (keep + 1).saturating_mul(ratio).saturating_sub(1)
+}
+
 /// Planned VRAM bytes for one SpeCache layer at `context` positions.
 pub(super) fn planned_specache_layer_bytes(
     kv_type: DeviceKvType,
     kv_stride: usize,
     context: usize,
     opts: &DeviceSpecacheOptions,
+    qsa_max_selected: Option<usize>,
     granule: usize,
 ) -> Result<usize, DeviceError> {
     let overflow = || shape("specache kv", "allocation size overflows usize");
-    let proxy_bytes = context
-        .checked_mul(opts.bits.row_bytes(kv_stride))
-        .ok_or_else(overflow)?;
-    let calib_bytes = if opts.calibrate_channels {
-        kv_stride
-            .checked_mul(3)
-            .and_then(|v| v.checked_mul(4))
-            .ok_or_else(overflow)?
+    let (proxy_bytes, calib_bytes, total_slots) = if let Some(qsa_sel) = qsa_max_selected {
+        (0, 0, qsa_sel.max(opts.hot_cache_slots).min(context).max(1))
     } else {
-        0
+        let proxy_bytes = context
+            .checked_mul(opts.bits.row_bytes(kv_stride))
+            .ok_or_else(overflow)?;
+        let calib_bytes = if opts.calibrate_channels {
+            kv_stride
+                .checked_mul(3)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(overflow)?
+        } else {
+            0
+        };
+        let total_slots = opts
+            .sinks
+            .saturating_add(opts.recent)
+            .saturating_add(opts.hot_cache_slots)
+            .min(context)
+            .max(1);
+        (proxy_bytes, calib_bytes, total_slots)
     };
-    let total_slots = opts
-        .sinks
-        .saturating_add(opts.recent)
-        .saturating_add(opts.hot_cache_slots)
-        .min(context)
-        .max(1);
     let exact_bufs = exact_kv_buf_sizes(kv_type, total_slots, kv_stride).ok_or_else(overflow)?;
     let mut all = [0usize; 6];
     all[0] = proxy_bytes;
@@ -119,6 +132,8 @@ pub(super) struct SpecacheModelDims {
     pub(super) max_kv_heads: usize,
     pub(super) max_head_dim: usize,
     pub(super) max_kv_stride: usize,
+    pub(super) max_qsa_selected: usize,
+    pub(super) has_non_qsa: bool,
 }
 
 impl SpecacheModelDims {
@@ -139,6 +154,13 @@ impl SpecacheModelDims {
             dims.max_kv_heads = dims.max_kv_heads.max(layer.head_kv);
             dims.max_head_dim = dims.max_head_dim.max(layer.head_dim);
             dims.max_kv_stride = dims.max_kv_stride.max(layer.kv_stride());
+            if let Some(qsa) = &layer.qsa_indexer {
+                dims.max_qsa_selected = dims
+                    .max_qsa_selected
+                    .max(qsa_max_selected(qsa.budget, qsa.compress_ratio));
+            } else {
+                dims.has_non_qsa = true;
+            }
         }
         dims
     }
@@ -179,24 +201,31 @@ pub(super) fn planned_specache_shared_bytes(
     }
     let overflow = || shape("specache shared", "allocation size overflows usize");
     let window_cap = opts.sinks.saturating_add(opts.recent).min(context).max(1);
+    let qsa_cap = dims.max_qsa_selected.min(context);
     let max_middle = context.saturating_sub(opts.sinks.saturating_add(opts.recent));
-    let score_scratch =
-        specache_score_scratch_bytes(dims.max_n_head, dims.max_kv_heads, max_middle, opts.top_k);
+    let score_scratch = if dims.has_non_qsa {
+        specache_score_scratch_bytes(dims.max_n_head, dims.max_kv_heads, max_middle, opts.top_k)
+    } else {
+        0
+    };
     let tile_rows = SPECACHE_PREFILL_TILE_ROWS.min(context).max(1);
     let max_slot_stride = opts
         .sinks
         .saturating_add(opts.top_k)
         .saturating_add(opts.recent)
-        .max(window_cap);
+        .max(window_cap)
+        .max(qsa_cap);
     let max_miss_rows = dims
         .max_kv_heads
-        .checked_mul(opts.top_k.max(window_cap))
+        .checked_mul(opts.top_k.max(window_cap).max(qsa_cap))
         .ok_or_else(overflow)?;
 
     let topk_pos_bytes = dims
         .max_kv_heads
         .checked_mul(opts.top_k)
-        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(overflow)?
+        .max(qsa_cap)
+        .checked_mul(4)
         .ok_or_else(overflow)?;
     let slot_table_bytes = dims
         .max_kv_heads
@@ -1005,10 +1034,11 @@ pub(super) struct SpecacheLayer {
     total_slots: usize,
     top_k: usize,
     bits: SpecacheProxyBits,
+    qsa_indexed: bool,
     calibrate_channels: bool,
     layer_id: usize,
     kv_index: usize,
-    k_proxy: DeviceBuffer,
+    k_proxy: Option<DeviceBuffer>,
     /// Packed `[mean | rms | inv_rms]` (`3 * kv_stride` F32) when `calibrate_channels`.
     calib: Option<DeviceBuffer>,
     calibrated: bool,
@@ -1036,6 +1066,7 @@ impl SpecacheLayer {
         head_dim: usize,
         max_context: usize,
         opts: &DeviceSpecacheOptions,
+        qsa_max_selected: Option<usize>,
         layer_id: usize,
         kv_index: usize,
     ) -> Result<Self, DeviceError> {
@@ -1047,22 +1078,36 @@ impl SpecacheLayer {
                 "SpeCache requires head_dim ({head_dim}) to be a multiple of {SPECACHE_PROXY_BLOCK}"
             )));
         }
-        let sinks = opts.sinks.min(max_context);
-        let recent = opts.recent.min(max_context.saturating_sub(sinks));
-        let hot_slots = opts
-            .hot_cache_slots
-            .min(max_context.saturating_sub(sinks + recent));
+        let qsa_indexed = qsa_max_selected.is_some();
+        let (sinks, recent, hot_slots, k_proxy, calib, calibrate_channels) =
+            if let Some(qsa_sel) = qsa_max_selected {
+                let hot_slots = qsa_sel.max(opts.hot_cache_slots).min(max_context).max(1);
+                (0, 0, hot_slots, None, None, false)
+            } else {
+                let sinks = opts.sinks.min(max_context);
+                let recent = opts.recent.min(max_context.saturating_sub(sinks));
+                let hot_slots = opts
+                    .hot_cache_slots
+                    .min(max_context.saturating_sub(sinks + recent));
+                let proxy_bytes = max_context
+                    .checked_mul(opts.bits.row_bytes(kv_stride))
+                    .ok_or_else(|| shape("specache", "proxy byte size overflows usize"))?;
+                let k_proxy = Some(cuda.alloc_u8(proxy_bytes)?);
+                let calib = if opts.calibrate_channels {
+                    Some(cuda.alloc_f32(kv_stride * 3)?)
+                } else {
+                    None
+                };
+                (
+                    sinks,
+                    recent,
+                    hot_slots,
+                    k_proxy,
+                    calib,
+                    opts.calibrate_channels,
+                )
+            };
         let total_slots = (sinks + recent + hot_slots).max(1);
-
-        let proxy_bytes = max_context
-            .checked_mul(opts.bits.row_bytes(kv_stride))
-            .ok_or_else(|| shape("specache", "proxy byte size overflows usize"))?;
-        let k_proxy = cuda.alloc_u8(proxy_bytes)?;
-        let calib = if opts.calibrate_channels {
-            Some(cuda.alloc_f32(kv_stride * 3)?)
-        } else {
-            None
-        };
         let exact_cache = ExactKvDev::alloc(cuda, kv_type, kv_heads * total_slots, head_dim)?;
         let host_kv = PagedHostKv::new(kv_type, kv_heads, head_dim, max_context);
         let hot_caches = (0..kv_heads)
@@ -1080,7 +1125,8 @@ impl SpecacheLayer {
             total_slots,
             top_k: opts.top_k,
             bits: opts.bits,
-            calibrate_channels: opts.calibrate_channels,
+            qsa_indexed,
+            calibrate_channels,
             layer_id,
             kv_index,
             k_proxy,
@@ -1101,7 +1147,8 @@ impl SpecacheLayer {
     }
 
     pub(super) fn proxy_vram_bytes(&self) -> usize {
-        self.k_proxy.byte_len() + self.calib.as_ref().map_or(0, DeviceBuffer::byte_len)
+        self.k_proxy.as_ref().map_or(0, DeviceBuffer::byte_len)
+            + self.calib.as_ref().map_or(0, DeviceBuffer::byte_len)
     }
 
     pub(super) fn exact_cache_vram_bytes(&self) -> usize {
@@ -1110,6 +1157,10 @@ impl SpecacheLayer {
 
     pub(super) fn max_host_kv_bytes(&self) -> usize {
         self.host_kv.max_capacity_bytes()
+    }
+
+    pub(super) fn set_len(&mut self, len: usize) {
+        self.len = len;
     }
 
     pub(super) fn accumulate_stats(&self, out: &mut DeviceSpecacheStats) {
@@ -1177,34 +1228,35 @@ impl SpecacheLayer {
         if n_rows == 0 {
             return Ok(());
         }
+        if self.k_proxy.is_none() {
+            return Ok(());
+        }
+        let mut calib_views = None;
         if self.calibrate_channels && self.calibrated {
-            let Some((mean, _, inv_rms)) = self.calib_views()? else {
+            let Some(views) = self.calib_views()? else {
                 return Err(shape("specache", "missing calibration buffer"));
             };
-            specache_quantize_keys(
-                cuda,
-                keys_f32,
-                Some(&mean),
-                Some(&inv_rms),
-                &mut self.k_proxy,
-                start_pos,
-                n_rows,
-                self.kv_stride,
-                self.bits,
-            )?;
-        } else {
-            specache_quantize_keys(
-                cuda,
-                keys_f32,
-                None,
-                None,
-                &mut self.k_proxy,
-                start_pos,
-                n_rows,
-                self.kv_stride,
-                self.bits,
-            )?;
+            calib_views = Some(views);
         }
+        let k_proxy = self
+            .k_proxy
+            .as_mut()
+            .ok_or_else(|| shape("specache", "missing k_proxy buffer"))?;
+        let (mean, inv_rms) = match &calib_views {
+            Some((mean, _, inv_rms)) => (Some(&**mean), Some(&**inv_rms)),
+            None => (None, None),
+        };
+        specache_quantize_keys(
+            cuda,
+            keys_f32,
+            mean,
+            inv_rms,
+            k_proxy,
+            start_pos,
+            n_rows,
+            self.kv_stride,
+            self.bits,
+        )?;
         self.quantized_len = self.quantized_len.max(start_pos + n_rows);
         Ok(())
     }
@@ -1316,7 +1368,7 @@ pub(super) struct SpecacheShared {
     max_miss_rows: usize,
     max_kv_stride: usize,
     max_blocks_per_row: usize,
-    score_scratch: DeviceBuffer,
+    score_scratch: Option<DeviceBuffer>,
     dev_topk_pos: DeviceBuffer,
     dev_slot_table: DeviceBuffer,
     identity_slot_table: DeviceBuffer,
@@ -1350,28 +1402,30 @@ impl SpecacheShared {
     ) -> Result<Self, DeviceError> {
         let overflow = || shape("specache shared", "allocation size overflows usize");
         let window_cap = opts.sinks.saturating_add(opts.recent).min(context).max(1);
+        let qsa_cap = dims.max_qsa_selected.min(context);
         let max_middle = context.saturating_sub(opts.sinks.saturating_add(opts.recent));
-        let score_scratch_len = specache_score_scratch_bytes(
-            dims.max_n_head,
-            dims.max_kv_heads,
-            max_middle,
-            opts.top_k,
-        );
+        let score_scratch_len = if dims.has_non_qsa {
+            specache_score_scratch_bytes(dims.max_n_head, dims.max_kv_heads, max_middle, opts.top_k)
+        } else {
+            0
+        };
         let tile_rows = SPECACHE_PREFILL_TILE_ROWS.min(context).max(1);
         let max_slot_stride = opts
             .sinks
             .saturating_add(opts.top_k)
             .saturating_add(opts.recent)
-            .max(window_cap);
+            .max(window_cap)
+            .max(qsa_cap);
         let max_miss_rows = dims
             .max_kv_heads
-            .checked_mul(opts.top_k.max(window_cap))
+            .checked_mul(opts.top_k.max(window_cap).max(qsa_cap))
             .ok_or_else(overflow)?;
 
         let topk_len = dims
             .max_kv_heads
             .checked_mul(opts.top_k)
-            .ok_or_else(overflow)?;
+            .ok_or_else(overflow)?
+            .max(qsa_cap);
         let slot_table_len = dims
             .max_kv_heads
             .checked_mul(max_slot_stride)
@@ -1382,7 +1436,9 @@ impl SpecacheShared {
             .ok_or_else(overflow)?;
         let miss_desc_len = max_miss_rows.checked_mul(2).ok_or_else(overflow)?;
 
-        let score_scratch = cuda.alloc_u8(score_scratch_len)?;
+        let score_scratch = (score_scratch_len > 0)
+            .then(|| cuda.alloc_u8(score_scratch_len))
+            .transpose()?;
         let dev_topk_pos = cuda.alloc_i32(topk_len)?;
         let dev_slot_table = cuda.alloc_i32(slot_table_len)?;
         let identity_slot_table = cuda.alloc_i32(id_slot_len)?;
@@ -1446,7 +1502,9 @@ impl SpecacheShared {
     }
 
     pub(super) fn byte_len(&self) -> usize {
-        self.score_scratch.byte_len()
+        self.score_scratch
+            .as_ref()
+            .map_or(0, DeviceBuffer::byte_len)
             + self.dev_topk_pos.byte_len()
             + self.dev_slot_table.byte_len()
             + self.identity_slot_table.byte_len()
@@ -1636,6 +1694,250 @@ pub(super) fn rewind_specache_layers(
 // Single-token decode path
 // ---------------------------------------------------------------------------
 
+impl SpecacheLayer {
+    /// Converts `(k_normed, v_source)` at `pos` into `shared.d2h_dev` and queues
+    /// an async D2H copy into `shared.d2h_pinned` for draining into `host_kv`.
+    pub(super) fn mirror_decode_kv_async(
+        &self,
+        cuda: &Cuda,
+        shared: &mut SpecacheShared,
+        k_normed: &DeviceBuffer,
+        v_source: &DeviceBuffer,
+        pos: usize,
+    ) -> Result<(), DeviceError> {
+        let kv_stride = self.kv_stride;
+        let row_off = self.layer_id * shared.max_kv_stride;
+        let scale_off = self.layer_id * shared.max_blocks_per_row;
+        match &mut shared.d2h_dev {
+            ExactKvDev::F16 { k, v } => {
+                let mut k_row = k.view(row_off, kv_stride)?;
+                let mut v_row = v.view(row_off, kv_stride)?;
+                store_kv_pairs_f16(
+                    cuda, &mut k_row, &mut v_row, k_normed, v_source, 0, kv_stride,
+                )?;
+            }
+            ExactKvDev::Q8 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+            } => {
+                let mut k_row = k.view(row_off, kv_stride)?;
+                let mut ks_row = k_scales.view(scale_off, self.blocks_per_row)?;
+                let mut v_row = v.view(row_off, kv_stride)?;
+                let mut vs_row = v_scales.view(scale_off, self.blocks_per_row)?;
+                store_kv_pairs_q8_row_broadcast(
+                    cuda,
+                    &mut k_row,
+                    &mut ks_row,
+                    &mut v_row,
+                    &mut vs_row,
+                    k_normed,
+                    v_source,
+                    0,
+                    kv_stride,
+                    self.blocks_per_row,
+                )?;
+            }
+        }
+        shared.d2h_pinned.download_from_dev_at(
+            cuda,
+            &shared.d2h_dev,
+            row_off,
+            scale_off,
+            row_off,
+            scale_off,
+            kv_stride,
+            self.blocks_per_row,
+        )?;
+        shared.d2h_done.record(cuda)?;
+        shared.pending_d2h.push(PendingD2h {
+            kv_index: self.kv_index,
+            layer_id: self.layer_id,
+            pos,
+        });
+        Ok(())
+    }
+
+    /// Resolves QSA-selected positions against the Tier-3 VRAM hot cache,
+    /// fetches any misses from `host_kv` (and optionally appends `new_token_kv`
+    /// directly on device), and runs `specache_attend_gathered`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attend_qsa_selected_positions(
+        &mut self,
+        cuda: &Cuda,
+        shared: &mut SpecacheShared,
+        q_normed: &DeviceBuffer,
+        attn_out: &mut DeviceBuffer,
+        selected_positions: &[i32],
+        new_token_kv: Option<(usize, &DeviceBuffer, &DeviceBuffer)>,
+        n_head: usize,
+        scale: f32,
+        softcap: f32,
+    ) -> Result<(), DeviceError> {
+        let attended_len = selected_positions.len();
+        if attended_len == 0 {
+            return Err(shape("qsa", "selected_positions must be non-empty"));
+        }
+        if attended_len > self.total_slots {
+            return Err(shape(
+                "qsa",
+                format!(
+                    "selected_len ({attended_len}) exceeds SpeCache hot slots ({})",
+                    self.total_slots
+                ),
+            ));
+        }
+
+        // Wait for any prior async H2D from `pinned_slot_table` / `pinned_miss_*`.
+        shared.wait_miss_h2d()?;
+
+        let kv_heads = self.kv_heads;
+        let head_dim = self.head_dim;
+        let slot_stride = shared.max_slot_stride;
+
+        for hc in &mut self.hot_caches {
+            hc.advance_epoch();
+        }
+        if let Some((pos, k_normed, v_source)) = new_token_kv {
+            let mut write_slot = None;
+            for hc in &mut self.hot_caches {
+                let slot = hc.claim_slot(pos)?;
+                if let Some(first) = write_slot {
+                    debug_assert_eq!(slot, first);
+                } else {
+                    write_slot = Some(slot);
+                }
+            }
+            if let Some(slot) = write_slot {
+                specache_append_kv(
+                    cuda,
+                    k_normed,
+                    v_source,
+                    self.exact_cache.as_view_mut(),
+                    None,
+                    slot,
+                    kv_heads,
+                    self.total_slots,
+                    head_dim,
+                )?;
+            }
+        }
+
+        let mut miss_entries = std::mem::take(&mut shared.miss_entries);
+        miss_entries.clear();
+        {
+            let slot_tbl = shared.pinned_slot_table.as_i32_mut_slice();
+            for kv_h in 0..kv_heads {
+                let hc = &mut self.hot_caches[kv_h];
+                let dst_row = &mut slot_tbl[kv_h * slot_stride..kv_h * slot_stride + attended_len];
+                for (j, &pos_i32) in selected_positions.iter().enumerate() {
+                    if pos_i32 >= 0
+                        && let Some(slot) = hc.lookup_and_pin(pos_i32 as usize)
+                    {
+                        dst_row[j] = slot as i32;
+                        self.stats.lru_hits += 1;
+                    } else {
+                        dst_row[j] = -1;
+                    }
+                }
+                for (j, &pos_i32) in selected_positions.iter().enumerate() {
+                    if dst_row[j] >= 0 || pos_i32 < 0 {
+                        continue;
+                    }
+                    let tok_pos = pos_i32 as usize;
+                    let slot = hc.claim_slot(tok_pos)?;
+                    dst_row[j] = slot as i32;
+                    self.stats.lru_misses += 1;
+                    miss_entries.push((kv_h, slot, tok_pos));
+                }
+            }
+        }
+
+        let scatter_res = scatter_entries_from_host(cuda, shared, self, &miss_entries);
+        shared.miss_entries = miss_entries;
+        scatter_res?;
+
+        shared.dev_slot_table.upload_i32_from_pinned_at(
+            cuda,
+            &shared.pinned_slot_table,
+            0,
+            kv_heads * slot_stride,
+        )?;
+        shared.miss_h2d_done.record(cuda)?;
+        shared.miss_h2d_in_flight = true;
+
+        specache_attend_gathered(
+            cuda,
+            q_normed,
+            self.exact_cache.as_view(),
+            &shared.dev_slot_table,
+            None,
+            attn_out,
+            n_head,
+            kv_heads,
+            head_dim,
+            self.total_slots,
+            slot_stride,
+            attended_len,
+            scale,
+            softcap,
+        )?;
+        Ok(())
+    }
+
+    /// Mirrors `n` prefill KV rows at `[start_pos .. start_pos + n)` into `host_kv`.
+    pub(super) fn mirror_prefill_kv_to_host(
+        &mut self,
+        cuda: &Cuda,
+        shared: &mut SpecacheShared,
+        k_normed: &DeviceBuffer,
+        v: &DeviceBuffer,
+        start_pos: usize,
+        n: usize,
+    ) -> Result<(), DeviceError> {
+        let tile_rows = shared.tile_rows;
+        let kv_stride = self.kv_stride;
+        let blocks_per_row = self.blocks_per_row;
+        let mut off = 0usize;
+        while off < n {
+            let take = (n - off).min(tile_rows);
+            shared.wait_tile_pinned(0)?;
+            convert_chunk_to_tile(
+                cuda,
+                &mut shared.prefill_tiles[0],
+                k_normed,
+                v,
+                off,
+                take,
+                kv_stride,
+                blocks_per_row,
+            )?;
+            shared.pinned_prefill_tiles[0].download_from_dev_at(
+                cuda,
+                &shared.prefill_tiles[0],
+                0,
+                0,
+                0,
+                0,
+                take * kv_stride,
+                take * blocks_per_row,
+            )?;
+            shared.tile_h2d_done[0].record(cuda)?;
+            shared.tile_h2d_done[0].synchronize()?;
+            self.host_kv.write_rows_from_pinned(
+                start_pos + off,
+                take,
+                &shared.pinned_prefill_tiles[0],
+                0,
+                0,
+            )?;
+            off += take;
+        }
+        Ok(())
+    }
+}
+
 /// Runs SpeCache decode store + attention for one layer at `pos`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_specache_decode_attention(
@@ -1653,7 +1955,6 @@ pub(super) fn run_specache_decode_attention(
 ) -> Result<(), DeviceError> {
     let kv_heads = layer.kv_heads;
     let head_dim = layer.head_dim;
-    let kv_stride = layer.kv_stride;
 
     if attention.owns_kv {
         // 1. Append current token into VRAM sink or recent-ring slot.
@@ -1673,56 +1974,7 @@ pub(super) fn run_specache_decode_attention(
         // 2. Convert & queue async D2H mirror into this layer's dedicated row of
         //    `shared.d2h_dev` -> `shared.d2h_pinned`. Drained into `host_kv` before
         //    the next step or any host KV read.
-        let row_off = layer.layer_id * shared.max_kv_stride;
-        let scale_off = layer.layer_id * shared.max_blocks_per_row;
-        match &mut shared.d2h_dev {
-            ExactKvDev::F16 { k, v } => {
-                let mut k_row = k.view(row_off, kv_stride)?;
-                let mut v_row = v.view(row_off, kv_stride)?;
-                store_kv_pairs_f16(
-                    cuda, &mut k_row, &mut v_row, k_normed, v_source, 0, kv_stride,
-                )?;
-            }
-            ExactKvDev::Q8 {
-                k,
-                k_scales,
-                v,
-                v_scales,
-            } => {
-                let mut k_row = k.view(row_off, kv_stride)?;
-                let mut ks_row = k_scales.view(scale_off, layer.blocks_per_row)?;
-                let mut v_row = v.view(row_off, kv_stride)?;
-                let mut vs_row = v_scales.view(scale_off, layer.blocks_per_row)?;
-                store_kv_pairs_q8_row_broadcast(
-                    cuda,
-                    &mut k_row,
-                    &mut ks_row,
-                    &mut v_row,
-                    &mut vs_row,
-                    k_normed,
-                    v_source,
-                    0,
-                    kv_stride,
-                    layer.blocks_per_row,
-                )?;
-            }
-        }
-        shared.d2h_pinned.download_from_dev_at(
-            cuda,
-            &shared.d2h_dev,
-            row_off,
-            scale_off,
-            row_off,
-            scale_off,
-            kv_stride,
-            layer.blocks_per_row,
-        )?;
-        shared.d2h_done.record(cuda)?;
-        shared.pending_d2h.push(PendingD2h {
-            kv_index: layer.kv_index,
-            layer_id: layer.layer_id,
-            pos,
-        });
+        layer.mirror_decode_kv_async(cuda, shared, k_normed, v_source, pos)?;
 
         // 3. Proxy quantization (with lazy calibration if a tiny prompt crosses
         //    `sinks + recent` during decode).
@@ -1766,14 +2018,22 @@ pub(super) fn run_specache_decode_attention(
     let top_k = layer.top_k;
     layer.stats.proxy_steps += 1;
 
+    let k_proxy = layer
+        .k_proxy
+        .as_ref()
+        .ok_or_else(|| shape("specache", "missing k_proxy buffer"))?;
     let rms_opt = layer.rms_view()?;
+    let score_scratch = shared
+        .score_scratch
+        .as_mut()
+        .ok_or_else(|| shape("specache", "missing score_scratch buffer"))?;
     specache_score_proxy_topk(
         cuda,
         q_normed,
         rms_opt.as_deref(),
-        &layer.k_proxy,
+        k_proxy,
         &mut shared.dev_topk_pos,
-        &mut shared.score_scratch,
+        score_scratch,
         middle_start,
         middle_end,
         top_k,
@@ -1934,6 +2194,120 @@ fn convert_chunk_to_tile(
     Ok(())
 }
 
+/// Double-buffered exact causal prefill attention over `[0 .. start_pos + n)`
+/// from `layer.host_kv` for `n` queries starting at `start_pos`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_specache_prefill_dense_tiles(
+    cuda: &Cuda,
+    shared: &mut SpecacheShared,
+    layer: &mut SpecacheLayer,
+    attention: &DeviceAttention,
+    q_normed: &DeviceBuffer,
+    attn_out: &mut DeviceBuffer,
+    row_max: &mut DeviceBuffer,
+    row_sum: &mut DeviceBuffer,
+    start_pos: usize,
+    n: usize,
+    n_head: usize,
+    softcap: f32,
+) -> Result<(), DeviceError> {
+    let kv_heads = layer.kv_heads;
+    let head_dim = layer.head_dim;
+    let kv_stride = layer.kv_stride;
+    let blocks_per_row = layer.blocks_per_row;
+    let tile_rows = shared.tile_rows;
+    let end_pos = start_pos + n;
+
+    let num_tiles = end_pos.div_ceil(tile_rows);
+    let len0 = end_pos.min(tile_rows);
+    shared.wait_tile_pinned(0)?;
+    layer
+        .host_kv
+        .read_rows_into_pinned(0, len0, &mut shared.pinned_prefill_tiles[0])?;
+    let bytes0 = shared.pinned_prefill_tiles[0].upload_to_dev(
+        cuda,
+        &shared.prefill_tiles[0],
+        len0 * kv_stride,
+        len0 * blocks_per_row,
+    )?;
+    layer.stats.bytes_fetched_h2d += bytes0 as u64;
+    shared.tile_h2d_done[0].record(cuda)?;
+    shared.tile_pinned_in_flight[0] = true;
+
+    for t in 0..num_tiles {
+        let cur = t & 1;
+        let next = cur ^ 1;
+        let tile_start = t * tile_rows;
+        let tile_len = (end_pos - tile_start).min(tile_rows);
+        let is_first = t == 0;
+        let is_last = t + 1 == num_tiles;
+
+        if !is_last {
+            let next_start = (t + 1) * tile_rows;
+            let next_len = (end_pos - next_start).min(tile_rows);
+            shared.wait_tile_pinned(next)?;
+            layer.host_kv.read_rows_into_pinned(
+                next_start,
+                next_len,
+                &mut shared.pinned_prefill_tiles[next],
+            )?;
+
+            let (aux, guard) = cuda.fork_aux()?;
+            let fetched = shared.pinned_prefill_tiles[next].upload_to_dev(
+                &aux,
+                &shared.prefill_tiles[next],
+                next_len * kv_stride,
+                next_len * blocks_per_row,
+            )?;
+            layer.stats.bytes_fetched_h2d += fetched as u64;
+            shared.tile_h2d_done[next].record(&aux)?;
+            shared.tile_pinned_in_flight[next] = true;
+
+            specache_prefill_tile_merge(
+                cuda,
+                q_normed,
+                shared.prefill_tiles[cur].as_view(),
+                attn_out,
+                row_max,
+                row_sum,
+                n,
+                start_pos,
+                tile_start,
+                tile_len,
+                n_head,
+                kv_heads,
+                head_dim,
+                is_first,
+                false,
+                attention.scale,
+                softcap,
+            )?;
+            guard.join()?;
+        } else {
+            specache_prefill_tile_merge(
+                cuda,
+                q_normed,
+                shared.prefill_tiles[cur].as_view(),
+                attn_out,
+                row_max,
+                row_sum,
+                n,
+                start_pos,
+                tile_start,
+                tile_len,
+                n_head,
+                kv_heads,
+                head_dim,
+                is_first,
+                true,
+                attention.scale,
+                softcap,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Runs SpeCache chunked exact prefill for one KV-owning layer over
 /// `[start_pos .. start_pos + n)` using double-buffered VRAM tiles with
 /// `aux_stream` H2D overlapped against `specache_prefill_tile_merge`.
@@ -1963,17 +2337,20 @@ pub(super) fn run_specache_prefill_attention(
 
     // 1. Fast path: calibrate + quantize directly on device `k_normed` when
     //    possible; otherwise mirror first and trigger lazy calibration if needed.
+    //    QSA layers skip proxy quantization altogether.
     let mut deferred_calib = false;
-    if !layer.calibrate_channels || layer.calibrated {
-        if layer.quantized_len < start_pos {
-            layer.lazy_calibrate_and_quantize_prefix(cuda, start_pos)?;
+    if !layer.qsa_indexed {
+        if !layer.calibrate_channels || layer.calibrated {
+            if layer.quantized_len < start_pos {
+                layer.lazy_calibrate_and_quantize_prefix(cuda, start_pos)?;
+            }
+            layer.quantize_device_keys(cuda, k_normed, start_pos, n)?;
+        } else if start_pos == 0 && (n >= CALIB_MIN_ROWS || n >= layer.window_cap()) {
+            layer.calibrate_on_device_keys(cuda, k_normed, n)?;
+            layer.quantize_device_keys(cuda, k_normed, 0, n)?;
+        } else if end_pos >= CALIB_MIN_ROWS || end_pos >= layer.window_cap() {
+            deferred_calib = true;
         }
-        layer.quantize_device_keys(cuda, k_normed, start_pos, n)?;
-    } else if start_pos == 0 && (n >= CALIB_MIN_ROWS || n >= layer.window_cap()) {
-        layer.calibrate_on_device_keys(cuda, k_normed, n)?;
-        layer.quantize_device_keys(cuda, k_normed, 0, n)?;
-    } else if end_pos >= CALIB_MIN_ROWS || end_pos >= layer.window_cap() {
-        deferred_calib = true;
     }
 
     // 2. Fast single-tile path when `start_pos == 0 && n <= tile_rows`:
@@ -2030,133 +2407,11 @@ pub(super) fn run_specache_prefill_attention(
             .host_kv
             .write_rows_from_pinned(0, n, &shared.pinned_prefill_tiles[0], 0, 0)?;
     } else {
-        // General multi-tile path:
-        // (a) Convert and mirror `[start_pos .. end_pos)` into Tier-1 host KV.
-        let mut off = 0usize;
-        while off < n {
-            let take = (n - off).min(tile_rows);
-            shared.wait_tile_pinned(0)?;
-            convert_chunk_to_tile(
-                cuda,
-                &mut shared.prefill_tiles[0],
-                k_normed,
-                v,
-                off,
-                take,
-                kv_stride,
-                blocks_per_row,
-            )?;
-            shared.pinned_prefill_tiles[0].download_from_dev_at(
-                cuda,
-                &shared.prefill_tiles[0],
-                0,
-                0,
-                0,
-                0,
-                take * kv_stride,
-                take * blocks_per_row,
-            )?;
-            shared.tile_h2d_done[0].record(cuda)?;
-            shared.tile_h2d_done[0].synchronize()?;
-            layer.host_kv.write_rows_from_pinned(
-                start_pos + off,
-                take,
-                &shared.pinned_prefill_tiles[0],
-                0,
-                0,
-            )?;
-            off += take;
-        }
-
-        // (b) Double-buffered exact causal prefill attention over `[0 .. end_pos)`.
-        let num_tiles = end_pos.div_ceil(tile_rows);
-        // Pre-stage tile 0 into `prefill_tiles[0]` on primary stream.
-        let len0 = end_pos.min(tile_rows);
-        shared.wait_tile_pinned(0)?;
-        layer
-            .host_kv
-            .read_rows_into_pinned(0, len0, &mut shared.pinned_prefill_tiles[0])?;
-        let bytes0 = shared.pinned_prefill_tiles[0].upload_to_dev(
-            cuda,
-            &shared.prefill_tiles[0],
-            len0 * kv_stride,
-            len0 * blocks_per_row,
+        layer.mirror_prefill_kv_to_host(cuda, shared, k_normed, v, start_pos, n)?;
+        run_specache_prefill_dense_tiles(
+            cuda, shared, layer, attention, q_normed, attn_out, row_max, row_sum, start_pos, n,
+            n_head, softcap,
         )?;
-        layer.stats.bytes_fetched_h2d += bytes0 as u64;
-        shared.tile_h2d_done[0].record(cuda)?;
-        shared.tile_pinned_in_flight[0] = true;
-
-        for t in 0..num_tiles {
-            let cur = t & 1;
-            let next = cur ^ 1;
-            let tile_start = t * tile_rows;
-            let tile_len = (end_pos - tile_start).min(tile_rows);
-            let is_first = t == 0;
-            let is_last = t + 1 == num_tiles;
-
-            if !is_last {
-                let next_start = (t + 1) * tile_rows;
-                let next_len = (end_pos - next_start).min(tile_rows);
-                shared.wait_tile_pinned(next)?;
-                layer.host_kv.read_rows_into_pinned(
-                    next_start,
-                    next_len,
-                    &mut shared.pinned_prefill_tiles[next],
-                )?;
-
-                let (aux, guard) = cuda.fork_aux()?;
-                let fetched = shared.pinned_prefill_tiles[next].upload_to_dev(
-                    &aux,
-                    &shared.prefill_tiles[next],
-                    next_len * kv_stride,
-                    next_len * blocks_per_row,
-                )?;
-                layer.stats.bytes_fetched_h2d += fetched as u64;
-                shared.tile_h2d_done[next].record(&aux)?;
-                shared.tile_pinned_in_flight[next] = true;
-
-                specache_prefill_tile_merge(
-                    cuda,
-                    q_normed,
-                    shared.prefill_tiles[cur].as_view(),
-                    attn_out,
-                    row_max,
-                    row_sum,
-                    n,
-                    start_pos,
-                    tile_start,
-                    tile_len,
-                    n_head,
-                    kv_heads,
-                    head_dim,
-                    is_first,
-                    false,
-                    attention.scale,
-                    softcap,
-                )?;
-                guard.join()?;
-            } else {
-                specache_prefill_tile_merge(
-                    cuda,
-                    q_normed,
-                    shared.prefill_tiles[cur].as_view(),
-                    attn_out,
-                    row_max,
-                    row_sum,
-                    n,
-                    start_pos,
-                    tile_start,
-                    tile_len,
-                    n_head,
-                    kv_heads,
-                    head_dim,
-                    is_first,
-                    true,
-                    attention.scale,
-                    softcap,
-                )?;
-            }
-        }
     }
 
     if deferred_calib {
@@ -2166,17 +2421,19 @@ pub(super) fn run_specache_prefill_attention(
     // 3. Seed newly written sink positions `[start_pos..min(end_pos, S))` and
     //    recent-ring positions `[max(start_pos, max(S, end_pos-W))..end_pos)`
     //    so post-prefill decode immediately has exact sinks + recent window in VRAM.
-    let sink_lo = start_pos.min(layer.sinks);
-    let sink_hi = end_pos.min(layer.sinks);
-    if sink_lo < sink_hi {
-        seed_vram_window_positions(cuda, shared, layer, sink_lo, sink_hi)?;
-    }
-    let recent_lo = end_pos
-        .saturating_sub(layer.recent)
-        .max(layer.sinks)
-        .max(start_pos);
-    if recent_lo < end_pos {
-        seed_vram_window_positions(cuda, shared, layer, recent_lo, end_pos)?;
+    if !layer.qsa_indexed {
+        let sink_lo = start_pos.min(layer.sinks);
+        let sink_hi = end_pos.min(layer.sinks);
+        if sink_lo < sink_hi {
+            seed_vram_window_positions(cuda, shared, layer, sink_lo, sink_hi)?;
+        }
+        let recent_lo = end_pos
+            .saturating_sub(layer.recent)
+            .max(layer.sinks)
+            .max(start_pos);
+        if recent_lo < end_pos {
+            seed_vram_window_positions(cuda, shared, layer, recent_lo, end_pos)?;
+        }
     }
 
     layer.len = end_pos;

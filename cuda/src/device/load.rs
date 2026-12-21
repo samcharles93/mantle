@@ -555,6 +555,10 @@ impl DeviceModel {
                     if let Some(sc_opts) = specache_opts
                         && layer_uses_specache(layer, specache_opts)
                     {
+                        let qsa_sel = layer
+                            .qsa_indexer
+                            .as_ref()
+                            .map(|qsa| qsa_max_selected(qsa.budget, qsa.compress_ratio));
                         let sc = SpecacheLayer::new(
                             &cuda,
                             options.kv_type,
@@ -562,17 +566,19 @@ impl DeviceModel {
                             layer.head_dim,
                             context,
                             sc_opts,
+                            qsa_sel,
                             specache_layer_id,
                             index,
                         )?;
+                        let (qsa_tail, qsa_blocks) = allocate_qsa_buffers(&cuda, layer, context)?;
                         specache_layer_id += 1;
                         kv.push(Some(DeviceKv {
                             storage: DeviceKvStorage::Specache(Box::new(sc)),
                             kv_stride: layer.kv_stride(),
                             cache_len: context,
                             ring: false,
-                            qsa_tail: None,
-                            qsa_blocks: None,
+                            qsa_tail,
+                            qsa_blocks,
                         }));
                     } else {
                         kv.push(allocate_kv(
@@ -756,6 +762,20 @@ pub(super) fn upload_conv_kernel(
     Ok(cuda.alloc_from(&kernel.data)?)
 }
 
+fn allocate_qsa_buffers(
+    cuda: &Cuda,
+    layer: &Layer,
+    cache_len: usize,
+) -> Result<(Option<DeviceBuffer>, Option<DeviceBuffer>), DeviceError> {
+    match &layer.qsa_indexer {
+        Some(qsa) => Ok((
+            Some(cuda.alloc_f32(qsa.compress_ratio * qsa.head_dim)?),
+            Some(cuda.alloc_f32((cache_len / qsa.compress_ratio).max(1) * qsa.head_dim)?),
+        )),
+        None => Ok((None, None)),
+    }
+}
+
 pub(super) fn allocate_kv(
     cuda: &Cuda,
     layer: &Layer,
@@ -771,13 +791,7 @@ pub(super) fn allocate_kv(
     }
     let cache_len = layer_kv_cache_len(layer, max_context, is_block, extra_ring);
     let storage = allocate_kv_storage(cuda, kv_type, cache_len, stride)?;
-    let (qsa_tail, qsa_blocks) = match &layer.qsa_indexer {
-        Some(qsa) => (
-            Some(cuda.alloc_f32(qsa.compress_ratio * qsa.head_dim)?),
-            Some(cuda.alloc_f32((cache_len / qsa.compress_ratio).max(1) * qsa.head_dim)?),
-        ),
-        None => (None, None),
-    };
+    let (qsa_tail, qsa_blocks) = allocate_qsa_buffers(cuda, layer, cache_len)?;
     Ok(Some(DeviceKv {
         storage,
         kv_stride: stride,

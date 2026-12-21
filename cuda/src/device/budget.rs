@@ -562,7 +562,29 @@ pub(super) fn planned_kv_footprint_with(
     )
 }
 
-pub(super) fn planned_kv_rounded(
+pub(super) fn planned_qsa_bytes(
+    qsa: &mantle_engine::runtime::QsaIndexer,
+    cache_len: usize,
+    granule: usize,
+) -> Result<usize, DeviceError> {
+    let overflow = || shape("kv cache", "allocation size overflows usize");
+    let tail_bytes = qsa
+        .compress_ratio
+        .checked_mul(qsa.head_dim)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(overflow)?;
+    let blocks_bytes = (cache_len / qsa.compress_ratio)
+        .max(1)
+        .checked_mul(qsa.head_dim)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(overflow)?;
+    let round = |b: usize| b.div_ceil(granule).checked_mul(granule);
+    round(tail_bytes)
+        .and_then(|t| t.checked_add(round(blocks_bytes)?))
+        .ok_or_else(overflow)
+}
+
+fn planned_kv_rounded(
     instance: &Instance,
     kv_type: DeviceKvType,
     context: usize,
@@ -589,8 +611,20 @@ pub(super) fn planned_kv_rounded(
         if let Some(sc_opts) = specache
             && layer_uses_specache(layer, specache)
         {
-            let bytes = planned_specache_layer_bytes(kv_type, stride, context, sc_opts, granule)?;
-            total = total.checked_add(bytes).ok_or_else(overflow)?;
+            let qsa_sel = layer
+                .qsa_indexer
+                .as_ref()
+                .map(|qsa| qsa_max_selected(qsa.budget, qsa.compress_ratio));
+            let mut bytes =
+                planned_specache_layer_bytes(kv_type, stride, context, sc_opts, qsa_sel, granule)?;
+            if let Some(qsa) = &layer.qsa_indexer {
+                bytes = bytes
+                    .checked_add(planned_qsa_bytes(qsa, context, granule)?)
+                    .ok_or_else(overflow)?;
+            }
+            let visits = looped::layer_visit_count(instance, index, loop_passes);
+            let layer_total = bytes.checked_mul(visits).ok_or_else(overflow)?;
+            total = total.checked_add(layer_total).ok_or_else(overflow)?;
             continue;
         }
         let cache_len = layer_kv_cache_len(layer, context, is_block, extra_ring);
@@ -620,20 +654,8 @@ pub(super) fn planned_kv_rounded(
             .ok_or_else(overflow)?;
         let mut bytes = per_side.checked_mul(2).ok_or_else(overflow)?;
         if let Some(qsa) = &layer.qsa_indexer {
-            let tail_bytes = qsa
-                .compress_ratio
-                .checked_mul(qsa.head_dim)
-                .and_then(|v| v.checked_mul(4))
-                .ok_or_else(overflow)?;
-            let blocks_bytes = (cache_len / qsa.compress_ratio)
-                .max(1)
-                .checked_mul(qsa.head_dim)
-                .and_then(|v| v.checked_mul(4))
-                .ok_or_else(overflow)?;
-            let round = |b: usize| b.div_ceil(granule).checked_mul(granule);
             bytes = bytes
-                .checked_add(round(tail_bytes).ok_or_else(overflow)?)
-                .and_then(|v| v.checked_add(round(blocks_bytes)?))
+                .checked_add(planned_qsa_bytes(qsa, cache_len, granule)?)
                 .ok_or_else(overflow)?;
         }
         let visits = looped::layer_visit_count(instance, index, loop_passes);

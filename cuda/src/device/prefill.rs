@@ -100,8 +100,8 @@ use super::{
     DeviceQsaIndexer, DeviceSequenceState, DeviceShortConv, MmaTerms, MoeBatchScratch, QsaScratch,
     Resident, ResidentLayout, Scratch, ShortConvRollback, SpecacheShared, apply_activation_mul,
     branch_scale, flush_pending_d2h_all, host_embedding_row, llama4_scale_at,
-    lm_head_quantised_width, matvec_selected_ready, run_specache_prefill_attention, shape,
-    unsupported,
+    lm_head_quantised_width, matvec_selected_ready, run_specache_prefill_attention,
+    run_specache_prefill_dense_tiles, shape, unsupported,
 };
 use crate::nvtx::nvtx_range;
 use crate::profile::{Compute, Cost, Op, Stage, StageGuard, span};
@@ -4165,7 +4165,7 @@ fn run_attention_batch(
     row_scratch: &mut Scratch,
     attention: &DeviceAttention,
     cache: &mut DeviceKv,
-    specache: Option<&mut SpecacheShared>,
+    mut specache: Option<&mut SpecacheShared>,
     target: CudaBatchTarget<'_, '_>,
     args: AttentionArgs<'_>,
 ) -> Result<(), DeviceError> {
@@ -4664,27 +4664,62 @@ fn run_attention_batch(
             "L{layer} attn qsa_sparse [{n}x{n_head}h d{}]",
             attention.head_dim
         );
-        store_kv_rows_storage(cuda, cache, k_normed, v, start_pos, n, kv_stride)?;
+        let is_specache = matches!(cache.storage, DeviceKvStorage::Specache(_));
         let keep = qsa.budget / qsa.compress_ratio;
         let first_sparse_pos = (keep + 1) * qsa.compress_ratio - 1;
         let dense_end = first_sparse_pos.saturating_sub(start_pos).min(n);
-        if dense_end > 0 {
-            // The sparse suffix doesn't change causal visibility for earlier queries.
-            let path = choose_attention_path(
-                cuda, attention, cache, start_pos, dense_end, n_head, untiled,
-            )?;
-            attend_dense_rows_from_cache(
-                cuda,
-                matches!(path, AttentionPath::Tiled),
-                cache,
-                q_normed,
-                attn,
-                start_pos,
-                dense_end,
-                attention,
-                n_head,
-                softcap,
-            )?;
+
+        if is_specache {
+            let DeviceKvStorage::Specache(sc_layer) = &mut cache.storage else {
+                unreachable!("checked above");
+            };
+            let shared = specache
+                .as_deref_mut()
+                .ok_or_else(|| shape("specache", "missing shared SpeCache runtime state"))?;
+            sc_layer.mirror_prefill_kv_to_host(cuda, shared, k_normed, v, start_pos, n)?;
+            if dense_end > 0 {
+                let (Some(row_max), Some(row_sum)) =
+                    (specache_row_max.as_mut(), specache_row_sum.as_mut())
+                else {
+                    return Err(shape("specache", "missing prefill online-softmax scratch"));
+                };
+                let q_dense = q_normed.view(0, dense_end * q_dim)?;
+                let mut out_dense = attn.view(0, dense_end * q_dim)?;
+                run_specache_prefill_dense_tiles(
+                    cuda,
+                    shared,
+                    sc_layer,
+                    attention,
+                    &q_dense,
+                    &mut out_dense,
+                    row_max,
+                    row_sum,
+                    start_pos,
+                    dense_end,
+                    n_head,
+                    softcap,
+                )?;
+            }
+        } else {
+            store_kv_rows_storage(cuda, cache, k_normed, v, start_pos, n, kv_stride)?;
+            if dense_end > 0 {
+                // The sparse suffix doesn't change causal visibility for earlier queries.
+                let path = choose_attention_path(
+                    cuda, attention, cache, start_pos, dense_end, n_head, untiled,
+                )?;
+                attend_dense_rows_from_cache(
+                    cuda,
+                    matches!(path, AttentionPath::Tiled),
+                    cache,
+                    q_normed,
+                    attn,
+                    start_pos,
+                    dense_end,
+                    attention,
+                    n_head,
+                    softcap,
+                )?;
+            }
         }
         let sparse_rows = n - dense_end;
         let qb = qsa_batch
@@ -4720,6 +4755,11 @@ fn run_attention_batch(
         if tile == 0 {
             return Err(shape("qsa", "selection scratch can't hold a row"));
         }
+        let mut sel_host = if is_specache {
+            vec![0i32; tile * stride]
+        } else {
+            Vec::new()
+        };
         for r in (dense_end..n).step_by(tile) {
             let rows = tile.min(n - r);
             let selected = crate::qsa_select_rows(
@@ -4736,28 +4776,60 @@ fn run_attention_batch(
                 keep,
                 qsa.compress_ratio,
             )?;
-            super::attention::attend_kv_storage_mixed_opts(
-                cuda,
-                q_normed,
-                r * q_dim,
-                attn,
-                r * q_dim,
-                &mut row_scratch.attn_splits,
-                &cache.storage,
-                keep * qsa.compress_ratio - 1,
-                0,
-                None,
-                Some(selected),
-                kv_stride,
-                attention.head_dim,
-                n_head,
-                attention.kv_heads,
-                cache.cache_len,
-                false,
-                attention.scale,
-                softcap,
-                None,
-            )?;
+            if is_specache {
+                let DeviceKvStorage::Specache(sc_layer) = &mut cache.storage else {
+                    unreachable!("checked above");
+                };
+                let shared = specache
+                    .as_deref_mut()
+                    .ok_or_else(|| shape("specache", "missing shared SpeCache runtime state"))?;
+                selected
+                    .positions
+                    .download_i32_prefix(cuda, &mut sel_host[..rows * stride])?;
+                for i in 0..rows {
+                    let row_slice = &sel_host[i * stride..(i + 1) * stride];
+                    let row_len = row_slice[0] as usize;
+                    let q_row = q_normed.view((r + i) * q_dim, q_dim)?;
+                    let mut out_row = attn.view((r + i) * q_dim, q_dim)?;
+                    sc_layer.attend_qsa_selected_positions(
+                        cuda,
+                        shared,
+                        &q_row,
+                        &mut out_row,
+                        &row_slice[1..=row_len],
+                        None,
+                        n_head,
+                        attention.scale,
+                        softcap,
+                    )?;
+                }
+            } else {
+                super::attention::attend_kv_storage_mixed_opts(
+                    cuda,
+                    q_normed,
+                    r * q_dim,
+                    attn,
+                    r * q_dim,
+                    &mut row_scratch.attn_splits,
+                    &cache.storage,
+                    keep * qsa.compress_ratio - 1,
+                    0,
+                    None,
+                    Some(selected),
+                    kv_stride,
+                    attention.head_dim,
+                    n_head,
+                    attention.kv_heads,
+                    cache.cache_len,
+                    false,
+                    attention.scale,
+                    softcap,
+                    None,
+                )?;
+            }
+        }
+        if let DeviceKvStorage::Specache(sc_layer) = &mut cache.storage {
+            sc_layer.set_len(start_pos + n);
         }
     } else if let Some(ranges_buf) = ranges
         && attention.window == 0

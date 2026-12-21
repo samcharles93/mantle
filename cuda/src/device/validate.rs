@@ -389,16 +389,13 @@ pub(super) fn validate_supported_with(
                 "Q8 KV cache requires head_dim and kv_stride to be multiples of 32",
             ));
         }
-        if layer_uses_specache(layer, specache) {
-            if layer.qsa_indexer.is_some() {
-                return Err(what("SpeCache does not support QSA indexed attention"));
-            }
-            if !head_dim.is_multiple_of(crate::SPECACHE_PROXY_BLOCK) || head_dim > 512 {
-                return Err(what(&format!(
-                    "SpeCache requires head_dim ({head_dim}) to be a multiple of {} and <= 512",
-                    crate::SPECACHE_PROXY_BLOCK
-                )));
-            }
+        if layer_uses_specache(layer, specache)
+            && (!head_dim.is_multiple_of(crate::SPECACHE_PROXY_BLOCK) || head_dim > 512)
+        {
+            return Err(what(&format!(
+                "SpeCache requires head_dim ({head_dim}) to be a multiple of {} and <= 512",
+                crate::SPECACHE_PROXY_BLOCK
+            )));
         }
         have_attention = true;
         let wq = layer.wq.as_ref().ok_or_else(|| what("missing q_proj"))?;

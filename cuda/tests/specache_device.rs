@@ -23,7 +23,7 @@ use mantle_cuda::{
 use mantle_engine::kv::{AttnCache, KvDtype};
 use mantle_engine::model::Mat;
 use mantle_engine::runtime::{
-    HeadInput, Instance, Layer, LoadedVec, ModelConfig, Residual, Weight,
+    HeadInput, Instance, Layer, LoadedVec, ModelConfig, QsaIndexer, Residual, Weight,
 };
 use mantle_testkit::max_abs_diff_checked;
 use mcf::DType as ModelDType;
@@ -965,5 +965,281 @@ fn guards_shared_kv_and_unsupported_configs() {
             matches!(res, Err(DeviceError::Unsupported(_))),
             "looped model must be rejected when SpeCache is enabled"
         );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synthetic_qsa_instance(
+    n_layers: usize,
+    hidden: usize,
+    ffn: usize,
+    head_count: usize,
+    head_kv: usize,
+    head_dim: usize,
+    vocab: usize,
+    max_context: usize,
+    qsa_heads: usize,
+    qsa_head_dim: usize,
+    budget: usize,
+    compress_ratio: usize,
+) -> Instance {
+    let mut inst = synthetic_gqa_instance(
+        n_layers,
+        hidden,
+        ffn,
+        head_count,
+        head_kv,
+        head_dim,
+        vocab,
+        max_context,
+        false,
+    );
+    let qk_rows = (qsa_heads + 1) * qsa_head_dim;
+    let qk_scale = 0.8 / (hidden as f32).sqrt();
+    for (idx, layer) in inst.layers.iter_mut().enumerate() {
+        let seed = 7000 + (idx as u64) * 53;
+        layer.qsa_indexer = Some(Box::new(QsaIndexer {
+            qk_proj: pseudo_weight(
+                &format!("layers.{idx}.qsa.qk_proj"),
+                qk_rows,
+                hidden,
+                seed,
+                qk_scale,
+            ),
+            q_norm: ones_vec(&format!("layers.{idx}.qsa.q_norm"), qsa_head_dim),
+            k_norm: ones_vec(&format!("layers.{idx}.qsa.k_norm"), qsa_head_dim),
+            heads: qsa_heads,
+            head_dim: qsa_head_dim,
+            budget,
+            compress_ratio,
+            tail: vec![0.0; compress_ratio * qsa_head_dim],
+            blocks: Vec::new(),
+            selected: None,
+            selection: Vec::new(),
+        }));
+    }
+    inst
+}
+
+#[test]
+fn qsa_specache_zero_proxy_and_less_vram_than_dense() {
+    let Some(_) = device_or_skip() else { return };
+    let _gpu = mantle_testkit::gpu_lock();
+
+    let vocab = 64;
+    let max_ctx = 512;
+    let budget = 32;
+    let compress_ratio = 8;
+    let sc_opts = DeviceOptions {
+        max_context: max_ctx,
+        kv_type: DeviceKvType::F16,
+        specache: Some(DeviceSpecacheOptions {
+            top_k: 16,
+            sinks: 4,
+            recent: 16,
+            hot_cache_slots: 32,
+            bits: SpecacheProxyBits::TwoBit,
+            calibrate_channels: true,
+        }),
+        ..DeviceOptions::default()
+    };
+    let dense_opts = DeviceOptions {
+        max_context: max_ctx,
+        kv_type: DeviceKvType::F16,
+        ..DeviceOptions::default()
+    };
+
+    let sc = DeviceModel::from_instance(
+        Cuda::new().expect("cuda"),
+        synthetic_qsa_instance(
+            2,
+            64,
+            128,
+            4,
+            2,
+            32,
+            vocab,
+            max_ctx,
+            2,
+            32,
+            budget,
+            compress_ratio,
+        ),
+        &sc_opts,
+    )
+    .expect("QSA SpeCache load");
+    let dense = DeviceModel::from_instance(
+        Cuda::new().expect("cuda"),
+        synthetic_qsa_instance(
+            2,
+            64,
+            128,
+            4,
+            2,
+            32,
+            vocab,
+            max_ctx,
+            2,
+            32,
+            budget,
+            compress_ratio,
+        ),
+        &dense_opts,
+    )
+    .expect("QSA dense load");
+
+    let sc_rep = sc.residency();
+    let dense_rep = dense.residency();
+    assert_eq!(
+        sc_rep.specache_proxy_bytes, 0,
+        "QSA SpeCache layers must allocate zero k_proxy/calib VRAM"
+    );
+    assert!(
+        sc_rep.specache_exact_cache_bytes < dense_rep.kv_bytes,
+        "QSA SpeCache exact cache ({}) must be strictly smaller than dense KV ({})",
+        sc_rep.specache_exact_cache_bytes,
+        dense_rep.kv_bytes
+    );
+    assert!(sc_rep.specache_host_kv_bytes > 0);
+}
+
+#[test]
+fn qsa_specache_prefill_decode_reset_rewind_parity() {
+    let Some(_) = device_or_skip() else { return };
+    let _gpu = mantle_testkit::gpu_lock();
+
+    let vocab = 64;
+    let max_ctx = 128;
+    let budget = 32;
+    let compress_ratio = 8;
+
+    for kv_type in [DeviceKvType::F16, DeviceKvType::Q8] {
+        let sc_opts = DeviceOptions {
+            max_context: max_ctx,
+            kv_type,
+            specache: Some(DeviceSpecacheOptions {
+                top_k: 16,
+                sinks: 4,
+                recent: 8,
+                hot_cache_slots: 32,
+                bits: SpecacheProxyBits::TwoBit,
+                calibrate_channels: true,
+            }),
+            ..DeviceOptions::default()
+        };
+        let dense_opts = DeviceOptions {
+            max_context: max_ctx,
+            kv_type,
+            ..DeviceOptions::default()
+        };
+
+        let mut sc = DeviceModel::from_instance(
+            Cuda::new().expect("cuda"),
+            synthetic_qsa_instance(
+                2,
+                64,
+                128,
+                4,
+                2,
+                32,
+                vocab,
+                max_ctx,
+                2,
+                32,
+                budget,
+                compress_ratio,
+            ),
+            &sc_opts,
+        )
+        .expect("QSA SpeCache load");
+        let mut dense = DeviceModel::from_instance(
+            Cuda::new().expect("cuda"),
+            synthetic_qsa_instance(
+                2,
+                64,
+                128,
+                4,
+                2,
+                32,
+                vocab,
+                max_ctx,
+                2,
+                32,
+                budget,
+                compress_ratio,
+            ),
+            &dense_opts,
+        )
+        .expect("QSA dense load");
+
+        let tol = match kv_type {
+            DeviceKvType::F16 => 1e-4,
+            DeviceKvType::Q8 => 5e-3,
+        };
+
+        // 1. Sparse prefill (45 > (32/8 + 1)*8 - 1 = 39) + 20 decode steps.
+        let prompt = make_tokens(11, 45, vocab);
+        let d_pf = dense.prefill(&prompt).expect("dense qsa prefill");
+        let s_pf = sc.prefill(&prompt).expect("sc qsa prefill");
+        let (pf_abs, pf_rel) = rel_err(&s_pf, &d_pf);
+        assert!(
+            pf_abs < tol,
+            "QSA {kv_type:?} prefill parity failed: abs={pf_abs:.3e}, rel={pf_rel:.3e}"
+        );
+
+        dense.checkpoint().expect("dense checkpoint");
+        sc.checkpoint().expect("sc checkpoint");
+
+        let dec_tokens = make_tokens(501, 20, vocab);
+        for (i, &tok) in dec_tokens.iter().enumerate() {
+            let d = dense.forward_token(tok).expect("dense qsa decode");
+            let s = sc.forward_token(tok).expect("sc qsa decode");
+            let (abs, rel) = rel_err(&s, &d);
+            assert!(
+                abs < tol,
+                "QSA {kv_type:?} decode step {i} parity failed: abs={abs:.3e}, rel={rel:.3e}"
+            );
+        }
+
+        let stats = sc.specache_stats().expect("specache stats");
+        assert!(stats.lru_hits > 0, "expected LRU hits in QSA SpeCache");
+        assert!(stats.lru_misses > 0, "expected LRU misses in QSA SpeCache");
+        assert!(stats.host_kv_bytes_allocated > 0);
+
+        // 2. Rewind to checkpoint and decode across compression boundaries.
+        assert!(dense.rewind(prompt.len()), "dense rewind");
+        assert!(sc.rewind(prompt.len()), "sc rewind");
+        let rw_tokens = make_tokens(901, 16, vocab);
+        for (i, &tok) in rw_tokens.iter().enumerate() {
+            let d = dense.forward_token(tok).expect("dense post-rewind decode");
+            let s = sc.forward_token(tok).expect("sc post-rewind decode");
+            let (abs, rel) = rel_err(&s, &d);
+            assert!(
+                abs < tol,
+                "QSA {kv_type:?} post-rewind step {i} parity failed: abs={abs:.3e}, rel={rel:.3e}"
+            );
+        }
+
+        // 3. Reset, short non-sparse prefill, and decode across sparse boundary.
+        dense.reset().expect("dense reset");
+        sc.reset().expect("sc reset");
+        let short_prompt = make_tokens(37, 12, vocab);
+        let d_sp = dense.prefill(&short_prompt).expect("dense short prefill");
+        let s_sp = sc.prefill(&short_prompt).expect("sc short prefill");
+        let (sp_abs, sp_rel) = rel_err(&s_sp, &d_sp);
+        assert!(
+            sp_abs < tol,
+            "QSA {kv_type:?} short prefill parity failed: abs={sp_abs:.3e}, rel={sp_rel:.3e}"
+        );
+        let post_reset = make_tokens(1201, 35, vocab);
+        for (i, &tok) in post_reset.iter().enumerate() {
+            let d = dense.forward_token(tok).expect("dense post-reset decode");
+            let s = sc.forward_token(tok).expect("sc post-reset decode");
+            let (abs, rel) = rel_err(&s, &d);
+            assert!(
+                abs < tol,
+                "QSA {kv_type:?} post-reset step {i} parity failed: abs={abs:.3e}, rel={rel:.3e}"
+            );
+        }
     }
 }
