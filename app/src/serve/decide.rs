@@ -1,9 +1,12 @@
 //! Single-prefill, zero-decode option scoring endpoint (`POST /v1/decisions`).
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::fmt::Write as _;
+use std::sync::Mutex;
 
 use axum::Json;
 use axum::extract::State;
+use axum::http::{HeaderMap, HeaderValue};
 use mantle_app::template::{Message, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -98,13 +101,239 @@ struct DecideResponse {
     mantle: MantleDecideMeta,
 }
 
+/// Response header indicating whether a decision query hit the LRU cache.
+pub(crate) const DECISION_CACHE_HEADER: &str = "x-mantle-decision-cache";
+
+/// Default maximum number of cached decision responses (`--decide-cache-size`).
+pub(crate) const DEFAULT_DECIDE_CACHE_SIZE: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DecisionEndpointKind {
+    Decisions,
+    SystemOne,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DecisionCacheKey {
+    pub model_id: String,
+    pub endpoint: DecisionEndpointKind,
+    pub canonical_request: String,
+}
+
+struct DecisionCacheInner {
+    max_entries: usize,
+    entries: VecDeque<(DecisionCacheKey, serde_json::Value)>,
+}
+
+/// Bounded LRU cache for `/v1/decisions` and `/v1/systemone` responses.
+pub(crate) struct DecisionCache {
+    inner: Mutex<DecisionCacheInner>,
+}
+
+impl DecisionCache {
+    pub(crate) fn new(max_entries: usize) -> Self {
+        Self {
+            inner: Mutex::new(DecisionCacheInner {
+                max_entries,
+                entries: VecDeque::new(),
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.inner.lock().unwrap().max_entries > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner.lock().unwrap().entries.len()
+    }
+
+    pub(crate) fn get(&self, key: &DecisionCacheKey) -> Option<serde_json::Value> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.max_entries == 0 {
+            return None;
+        }
+        let pos = inner.entries.iter().position(|(k, _)| k == key)?;
+        let entry = inner.entries.remove(pos)?;
+        let value = entry.1.clone();
+        inner.entries.push_back(entry);
+        Some(value)
+    }
+
+    pub(crate) fn insert(&self, key: DecisionCacheKey, value: serde_json::Value) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.max_entries == 0 {
+            return;
+        }
+        if let Some(pos) = inner.entries.iter().position(|(k, _)| k == &key) {
+            inner.entries.remove(pos);
+        }
+        inner.entries.push_back((key, value));
+        while inner.entries.len() > inner.max_entries {
+            inner.entries.pop_front();
+        }
+    }
+}
+
+fn decision_cache_response(
+    hit: bool,
+    value: serde_json::Value,
+) -> (HeaderMap, Json<serde_json::Value>) {
+    let mut headers = HeaderMap::new();
+    let label = if hit { "hit" } else { "miss" };
+    headers.insert(DECISION_CACHE_HEADER, HeaderValue::from_static(label));
+    (headers, Json(value))
+}
+
+fn write_canonical_json(value: &serde_json::Value, out: &mut String) {
+    match value {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        serde_json::Value::Number(n) => {
+            let _ = write!(out, "{n}");
+        }
+        serde_json::Value::String(s) => {
+            let _ = write!(
+                out,
+                "{}",
+                serde_json::to_string(s).expect("string JSON serialization")
+            );
+        }
+        serde_json::Value::Array(arr) => {
+            out.push('[');
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&str, &serde_json::Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_unstable_by_key(|(k, _)| *k);
+            out.push('{');
+            for (i, (k, v)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(
+                    out,
+                    "{}:",
+                    serde_json::to_string(k).expect("key JSON serialization")
+                );
+                write_canonical_json(v, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn canonical_decisions_key(evidence: &str, questions: &[DecideQuestion]) -> String {
+    let mut out = String::new();
+    write_canonical_json(&serde_json::Value::String(evidence.to_string()), &mut out);
+    out.push('|');
+    out.push('[');
+    for (i, q) in questions.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('{');
+        let _ = write!(
+            out,
+            "name:{},type:{},instructions:{},choices:[",
+            serde_json::to_string(&q.name).expect("json"),
+            serde_json::to_string(&q.kind).expect("json"),
+            serde_json::to_string(&q.instructions).expect("json"),
+        );
+        for (ci, c) in q.choices.iter().enumerate() {
+            if ci > 0 {
+                out.push(',');
+            }
+            out.push('{');
+            out.push_str("value:");
+            write_canonical_json(&c.value, &mut out);
+            let _ = write!(
+                out,
+                ",description:{}}}",
+                serde_json::to_string(&c.description).expect("json")
+            );
+        }
+        out.push_str("],levels:[");
+        for (li, l) in q.levels.iter().enumerate() {
+            if li > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{label:{},description:{}}}",
+                serde_json::to_string(&l.label).expect("json"),
+                serde_json::to_string(&l.description).expect("json")
+            );
+        }
+        out.push_str("]}");
+    }
+    out.push(']');
+    out
+}
+
+fn canonical_system_one_key(
+    state: &serde_json::Value,
+    questions: &serde_json::Map<String, serde_json::Value>,
+    readout: mantle_engine::d1::prompt::ScoreReadout,
+    abstain_below: Option<f64>,
+    set_size: Option<usize>,
+) -> String {
+    let mut out = String::new();
+    write_canonical_json(state, &mut out);
+    out.push('|');
+    let mut entries: Vec<(&str, &serde_json::Value)> =
+        questions.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    entries.sort_unstable_by_key(|(k, _)| *k);
+    out.push('{');
+    for (i, (k, v)) in entries.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{}:",
+            serde_json::to_string(k).expect("key JSON serialization")
+        );
+        write_canonical_json(v, &mut out);
+    }
+    out.push('}');
+    let _ = write!(
+        out,
+        "|{readout:?}|{:?}|{set_size:?}",
+        abstain_below.map(f64::to_bits)
+    );
+    out
+}
+
 /// `POST /v1/decisions` handler.
 pub(crate) async fn create_decision(
     State(state): State<ServeState>,
     Json(req): Json<DecideRequest>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<(HeaderMap, Json<serde_json::Value>), ApiError> {
     let evidence = extract_evidence(req.input.as_ref())?;
     validate_questions(&req.questions)?;
+
+    let normalized_model = normalize_optional_model(req.model);
+    let resolved_model_id = state
+        .slots
+        .resolve_decision_model_id(normalized_model.as_deref())?;
+    let cache_key = DecisionCacheKey {
+        model_id: resolved_model_id,
+        endpoint: DecisionEndpointKind::Decisions,
+        canonical_request: canonical_decisions_key(&evidence, &req.questions),
+    };
+    if let Some(cached) = state.decision_cache.get(&cache_key) {
+        return Ok(decision_cache_response(true, cached));
+    }
 
     let items: Vec<DecideItem> = req
         .questions
@@ -118,7 +347,7 @@ pub(crate) async fn create_decision(
         .collect::<Result<Vec<_>, _>>()?;
 
     let job = DecideJob {
-        model: normalize_optional_model(req.model),
+        model: normalized_model,
         evidence,
         items,
         d1_questions,
@@ -161,7 +390,8 @@ pub(crate) async fn create_decision(
     };
     let value = serde_json::to_value(payload)
         .map_err(|err| ApiError::internal(format!("serialize decision response: {err}")))?;
-    Ok(Json(value))
+    state.decision_cache.insert(cache_key, value.clone());
+    Ok(decision_cache_response(false, value))
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,7 +414,7 @@ pub(crate) struct SystemOneRequest {
 pub(crate) async fn create_system_one(
     State(state): State<ServeState>,
     Json(req): Json<SystemOneRequest>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<(HeaderMap, Json<serde_json::Value>), ApiError> {
     if req.state.is_null() {
         return Err(ApiError::invalid_request(
             "invalid_state",
@@ -233,8 +463,27 @@ pub(crate) async fn create_system_one(
         questions.push((name.clone(), parsed));
     }
 
+    let normalized_model = normalize_optional_model(req.model);
+    let resolved_model_id = state
+        .slots
+        .resolve_decision_model_id(normalized_model.as_deref())?;
+    let cache_key = DecisionCacheKey {
+        model_id: resolved_model_id,
+        endpoint: DecisionEndpointKind::SystemOne,
+        canonical_request: canonical_system_one_key(
+            &req.state,
+            &req.questions,
+            score_readout,
+            req.abstain_below,
+            req.set_size,
+        ),
+    };
+    if let Some(cached) = state.decision_cache.get(&cache_key) {
+        return Ok(decision_cache_response(true, cached));
+    }
+
     let job = SystemOneJob {
-        model: normalize_optional_model(req.model),
+        model: normalized_model,
         state: req.state,
         questions,
         options: mantle_engine::d1::prompt::SystemOneOptions {
@@ -245,7 +494,7 @@ pub(crate) async fn create_system_one(
     };
 
     let outcome = state.slots.system_one(job).await?;
-    Ok(Json(json!({
+    let value = json!({
         "model": outcome.model,
         "answers": outcome.response.answers,
         "usage": {
@@ -257,7 +506,9 @@ pub(crate) async fn create_system_one(
             "latency_ms": outcome.latency_ms,
             "slot": outcome.slot,
         },
-    })))
+    });
+    state.decision_cache.insert(cache_key, value.clone());
+    Ok(decision_cache_response(false, value))
 }
 
 fn to_d1_question(
@@ -771,5 +1022,95 @@ mod tests {
         };
         assert_eq!(criteria[0].0, "true");
         assert_eq!(criteria[1].0, "\"true\"");
+    }
+
+    #[test]
+    fn decision_cache_hits_promote_mru_and_evict_lru() {
+        let cache = DecisionCache::new(2);
+        assert!(cache.is_enabled());
+
+        let k1 = DecisionCacheKey {
+            model_id: "m1".to_string(),
+            endpoint: DecisionEndpointKind::Decisions,
+            canonical_request: "q1".to_string(),
+        };
+        let k2 = DecisionCacheKey {
+            model_id: "m1".to_string(),
+            endpoint: DecisionEndpointKind::SystemOne,
+            canonical_request: "q2".to_string(),
+        };
+        let k3 = DecisionCacheKey {
+            model_id: "m2".to_string(),
+            endpoint: DecisionEndpointKind::Decisions,
+            canonical_request: "q1".to_string(),
+        };
+
+        cache.insert(k1.clone(), json!({"v": 1}));
+        cache.insert(k2.clone(), json!({"v": 2}));
+        assert_eq!(cache.len(), 2);
+
+        // Touch k1 so k2 becomes the LRU entry.
+        assert_eq!(cache.get(&k1), Some(json!({"v": 1})));
+
+        // Inserting k3 evicts k2 while keeping k1 and k3.
+        cache.insert(k3.clone(), json!({"v": 3}));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&k2), None);
+        assert_eq!(cache.get(&k1), Some(json!({"v": 1})));
+        assert_eq!(cache.get(&k3), Some(json!({"v": 3})));
+    }
+
+    #[test]
+    fn decision_cache_zero_capacity_disables_caching() {
+        let cache = DecisionCache::new(0);
+        assert!(!cache.is_enabled());
+        let key = DecisionCacheKey {
+            model_id: "m1".to_string(),
+            endpoint: DecisionEndpointKind::Decisions,
+            canonical_request: "q1".to_string(),
+        };
+        cache.insert(key.clone(), json!({"v": 1}));
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.get(&key), None);
+    }
+
+    #[test]
+    fn canonical_json_key_ignores_object_key_order() {
+        let mut a = serde_json::Map::new();
+        a.insert("b".to_string(), json!(2));
+        a.insert("a".to_string(), json!({"y": true, "x": 1}));
+
+        let mut b = serde_json::Map::new();
+        b.insert("a".to_string(), json!({"x": 1, "y": true}));
+        b.insert("b".to_string(), json!(2));
+
+        let q_a: serde_json::Map<String, serde_json::Value> = [(
+            "q".to_string(),
+            json!({"type": "noul", "instructions": "ok"}),
+        )]
+        .into_iter()
+        .collect();
+        let q_b: serde_json::Map<String, serde_json::Value> = [(
+            "q".to_string(),
+            json!({"instructions": "ok", "type": "noul"}),
+        )]
+        .into_iter()
+        .collect();
+
+        let key_a = canonical_system_one_key(
+            &serde_json::Value::Object(a),
+            &q_a,
+            mantle_engine::d1::prompt::ScoreReadout::Median,
+            None,
+            None,
+        );
+        let key_b = canonical_system_one_key(
+            &serde_json::Value::Object(b),
+            &q_b,
+            mantle_engine::d1::prompt::ScoreReadout::Median,
+            None,
+            None,
+        );
+        assert_eq!(key_a, key_b);
     }
 }

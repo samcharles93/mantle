@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::thread::JoinHandle;
@@ -303,6 +303,7 @@ pub(crate) trait SlotSession {
     fn batch_capacity(&mut self) -> usize {
         0
     }
+    fn on_idle_wait(&mut self) {}
     #[cfg(test)]
     fn lookup_rounds(&self) -> usize {
         0
@@ -459,6 +460,12 @@ impl<T> ParkedSequenceCache<T> {
         }
     }
 
+    pub(crate) fn has_prefix(&self, prompt: &[i32]) -> bool {
+        self.entries.iter().any(|e| {
+            !e.tokens.is_empty() && e.tokens.len() < prompt.len() && prompt.starts_with(&e.tokens)
+        })
+    }
+
     /// Finds the longest parked entry that is a strict prefix of `prompt`
     /// (leaving at least one suffix token to prefill for logits) and promotes
     /// it to most-recently-used.
@@ -480,19 +487,94 @@ impl<T> ParkedSequenceCache<T> {
     }
 }
 
+/// Bounded host-RAM parked-sequence cache paired with a recycled VRAM slot pool.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) struct SequenceParkPool<P, V> {
+    cache: ParkedSequenceCache<P>,
+    recycled_vram: Vec<V>,
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+impl<P, V> SequenceParkPool<P, V> {
+    pub(crate) fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            cache: ParkedSequenceCache::new(max_entries, max_bytes),
+            recycled_vram: Vec::new(),
+        }
+    }
+
+    pub(crate) fn has_prefix(&self, prompt: &[i32]) -> bool {
+        self.cache.has_prefix(prompt)
+    }
+
+    pub(crate) fn release_vram(&mut self) {
+        self.recycled_vram.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recycled_len(&self) -> usize {
+        self.recycled_vram.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parked_len(&self) -> usize {
+        self.cache.len()
+    }
+
+    pub(crate) fn park_snapshot(
+        &mut self,
+        tokens: Vec<i32>,
+        bytes: usize,
+        parked: P,
+        vram_slot: V,
+        max_recycled: usize,
+    ) {
+        if !self.cache.is_enabled() || tokens.is_empty() {
+            return;
+        }
+        self.cache.insert(tokens, bytes, parked);
+        if self.recycled_vram.len() < max_recycled {
+            self.recycled_vram.push(vram_slot);
+        }
+    }
+
+    pub(crate) fn restore_prefix<E>(
+        &mut self,
+        ids: &[i32],
+        alloc_slot: impl FnOnce() -> Result<V, E>,
+        restore: impl FnOnce(&P, &mut V) -> Result<(), E>,
+    ) -> Result<Option<(V, usize)>, E> {
+        let Some((parked, reused)) = self.cache.match_longest_prefix(ids) else {
+            return Ok(None);
+        };
+        let mut slot = match self.recycled_vram.pop() {
+            Some(recycled) => recycled,
+            None => alloc_slot()?,
+        };
+        restore(parked, &mut slot)?;
+        Ok(Some((slot, reused)))
+    }
+}
+
 #[cfg(feature = "cuda")]
 struct CudaParkState {
-    cache: ParkedSequenceCache<mantle_cuda::ParkedDeviceSequence>,
-    recycled_vram: Vec<mantle_cuda::DeviceSequenceState>,
+    pool: SequenceParkPool<mantle_cuda::ParkedDeviceSequence, mantle_cuda::DeviceSequenceState>,
 }
 
 #[cfg(feature = "cuda")]
 impl CudaParkState {
     fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            cache: ParkedSequenceCache::new(max_entries, max_bytes),
-            recycled_vram: Vec::new(),
+            pool: SequenceParkPool::new(max_entries, max_bytes),
         }
+    }
+
+    fn has_prefix(&self, prompt: &[i32]) -> bool {
+        self.pool.has_prefix(prompt)
+    }
+
+    fn release_vram(&mut self) {
+        self.pool.release_vram();
     }
 
     fn park(
@@ -502,15 +584,13 @@ impl CudaParkState {
         seq: Box<mantle_cuda::DeviceSequenceState>,
         max_recycled: usize,
     ) {
-        if !self.cache.is_enabled() || tokens.is_empty() {
+        if tokens.is_empty() {
             return;
         }
         if let Ok(parked) = dev.park_sequence(&seq) {
             let bytes = parked.host_bytes();
-            self.cache.insert(tokens, bytes, parked);
-            if self.recycled_vram.len() < max_recycled {
-                self.recycled_vram.push(*seq);
-            }
+            self.pool
+                .park_snapshot(tokens, bytes, parked, *seq, max_recycled);
         }
     }
 
@@ -519,17 +599,17 @@ impl CudaParkState {
         dev: &mut mantle_cuda::DeviceModel,
         ids: &[i32],
     ) -> Result<Option<(mantle_cuda::DeviceSequenceState, usize)>, ApiError> {
-        let Some((parked, reused)) = self.cache.match_longest_prefix(ids) else {
-            return Ok(None);
-        };
-        let mut seq = match self.recycled_vram.pop() {
-            Some(recycled) => recycled,
-            None => mantle_cuda::DeviceSequenceState::new(dev)
-                .map_err(|err| ApiError::from_engine_error(err.to_string()))?,
-        };
-        dev.restore_parked_sequence(parked, &mut seq)
-            .map_err(|err| ApiError::from_engine_error(err.to_string()))?;
-        Ok(Some((seq, reused)))
+        self.pool.restore_prefix(
+            ids,
+            || {
+                mantle_cuda::DeviceSequenceState::new(dev)
+                    .map_err(|err| ApiError::from_engine_error(err.to_string()))
+            },
+            |parked, slot| {
+                dev.restore_parked_sequence(parked, slot)
+                    .map_err(|err| ApiError::from_engine_error(err.to_string()))
+            },
+        )
     }
 }
 
@@ -867,6 +947,21 @@ impl SlotSession for LoadedSession {
         }
     }
 
+    fn on_idle_wait(&mut self) {
+        #[cfg(feature = "cuda")]
+        {
+            let tokens = self.loaded.turns.context_tokens().to_vec();
+            if !tokens.is_empty()
+                && let Some(BatchDriver::Cuda(dev)) = self.loaded.turns.batch_driver_mut()
+                && let Ok(seq) = mantle_cuda::DeviceSequenceState::take_from(dev)
+            {
+                self.cuda_park.park(dev, tokens, Box::new(seq), 0);
+                self.loaded.turns.reset();
+            }
+            self.cuda_park.release_vram();
+        }
+    }
+
     #[cfg(test)]
     fn lookup_rounds(&self) -> usize {
         self.loaded.turns.cascade_stats().lookup_rounds
@@ -984,7 +1079,7 @@ impl SlotSession for LoadedSession {
                          prefix_cache: &mut PrefixCache,
                          #[cfg(feature = "cuda")] cuda_park: &mut CudaParkState,
                          req: BatchGenerateRequest,
-                         isolated: bool|
+                         isolated: &mut bool|
          -> Result<ActiveSeq, (tokio_mpsc::Sender<StreamEvent>, ApiError)> {
             let mut rendered = match render_job(loaded, &req.job) {
                 Ok(r) => r,
@@ -1018,8 +1113,17 @@ impl SlotSession for LoadedSession {
                 (req_steps, false)
             };
 
+            #[cfg(feature = "cuda")]
+            if !*isolated
+                && loaded.turns.context_tokens().is_empty()
+                && cuda_park.has_prefix(&ids)
+                && matches!(loaded.turns.batch_driver_mut(), Some(BatchDriver::Cuda(_)))
+            {
+                *isolated = true;
+            }
+
             let prompt_start = Instant::now();
-            let (seq, mut logits, prefilled) = if !isolated {
+            let (seq, mut logits, prefilled) = if !*isolated {
                 match loaded.turns.prefill_logits(&ids) {
                     Ok((logits, n)) => {
                         if let Some(BatchDriver::Cpu(dense)) = loaded.turns.batch_driver_mut() {
@@ -1131,7 +1235,7 @@ impl SlotSession for LoadedSession {
                 #[cfg(feature = "cuda")]
                 &mut self.cuda_park,
                 req,
-                isolated,
+                &mut isolated,
             ) {
                 Ok(s) => active.push(s),
                 Err((tx, err)) => {
@@ -1186,7 +1290,7 @@ impl SlotSession for LoadedSession {
                     #[cfg(feature = "cuda")]
                     &mut self.cuda_park,
                     req,
-                    isolated,
+                    &mut isolated,
                 ) {
                     Ok(s) => active.push(s),
                     Err((tx, err)) => {
@@ -1242,15 +1346,35 @@ impl SlotSession for LoadedSession {
                         &s.cancel,
                         &mut emit,
                     );
+                    #[cfg(feature = "cuda")]
+                    let is_tool_calls = outcome.stop_reason == "tool_calls";
                     emit(StreamEvent::Done(outcome));
                     if !s.output.drain() {
                         finishing.push(s.output);
                     }
                     #[cfg(feature = "cuda")]
-                    if let BatchSeq::Cuda(seq) = s.seq
-                        && let Some(BatchDriver::Cuda(dev)) = self.loaded.turns.batch_driver_mut()
-                    {
-                        self.cuda_park.park(dev, s.context, seq, max_batch);
+                    match s.seq {
+                        BatchSeq::Cuda(seq) => {
+                            if let Some(BatchDriver::Cuda(dev)) =
+                                self.loaded.turns.batch_driver_mut()
+                            {
+                                // Release the VRAM slot immediately on tool-wait
+                                // so external tool execution does not pin VRAM.
+                                let max_recycled = if is_tool_calls { 0 } else { max_batch };
+                                self.cuda_park.park(dev, s.context, seq, max_recycled);
+                            }
+                        }
+                        BatchSeq::Session if is_tool_calls => {
+                            if !s.context.is_empty()
+                                && let Some(BatchDriver::Cuda(dev)) =
+                                    self.loaded.turns.batch_driver_mut()
+                                && let Ok(seq) = mantle_cuda::DeviceSequenceState::take_from(dev)
+                            {
+                                self.cuda_park.park(dev, s.context, Box::new(seq), 0);
+                                self.loaded.turns.reset();
+                            }
+                        }
+                        BatchSeq::Session | BatchSeq::Cpu(_) => {}
                     }
                     continue;
                 }
@@ -1777,15 +1901,11 @@ impl SlotPool {
         Ok(EventStream::new(model_id, event_rx, CancelOnDrop(cancel)))
     }
 
-    /// Submits a single-prefill decision job, routing to the pinned Decide
-    /// Slot when available and matching, otherwise falling back to the Main
-    /// Slot.
-    pub(crate) async fn decide(&self, job: DecideJob) -> Result<DecideOutcome, ApiError> {
-        let normalized = job
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+    fn resolve_decision_target(
+        &self,
+        model: Option<&str>,
+    ) -> Result<(bool, ResolvedModel), ApiError> {
+        let normalized = model.map(str::trim).filter(|s| !s.is_empty());
         let use_decide_slot = match (&self.decide_model, normalized) {
             (Some(_), None) => true,
             (Some(pinned), Some(requested)) => {
@@ -1795,27 +1915,41 @@ impl SlotPool {
             }
             (None, _) => false,
         };
-
-        let (reply_tx, reply_rx) = oneshot::channel();
         if use_decide_slot {
             let target = self
                 .decide_model
                 .clone()
                 .expect("decide_model present when use_decide_slot is true");
-            let cmd = WorkerCommand::Decide {
-                target,
-                job,
-                reply: reply_tx,
-            };
-            send_bounded(&self.decide_tx, cmd, "decide")?;
+            Ok((true, target))
         } else {
             let main_req = normalized.filter(|s| !s.eq_ignore_ascii_case("default"));
-            let target = self.resolve_main_target(main_req)?;
-            let cmd = WorkerCommand::Decide {
-                target,
-                job,
-                reply: reply_tx,
-            };
+            Ok((false, self.resolve_main_target(main_req)?))
+        }
+    }
+
+    /// Resolves the canonical model ID that a decision request will run on.
+    pub(crate) fn resolve_decision_model_id(
+        &self,
+        model: Option<&str>,
+    ) -> Result<String, ApiError> {
+        self.resolve_decision_target(model)
+            .map(|(_, target)| target.id)
+    }
+
+    /// Submits a single-prefill decision job, routing to the pinned Decide
+    /// Slot when available and matching, otherwise falling back to the Main
+    /// Slot.
+    pub(crate) async fn decide(&self, job: DecideJob) -> Result<DecideOutcome, ApiError> {
+        let (use_decide_slot, target) = self.resolve_decision_target(job.model.as_deref())?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let cmd = WorkerCommand::Decide {
+            target,
+            job,
+            reply: reply_tx,
+        };
+        if use_decide_slot {
+            send_bounded(&self.decide_tx, cmd, "decide")?;
+        } else {
             send_bounded(&self.main_tx, cmd, "main")?;
         }
 
@@ -1827,41 +1961,16 @@ impl SlotPool {
     /// Submits a native System One decision job (`POST /v1/systemone`), routing
     /// to the pinned Decide Slot when available and matching, else Main Slot.
     pub(crate) async fn system_one(&self, job: SystemOneJob) -> Result<SystemOneOutcome, ApiError> {
-        let normalized = job
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let use_decide_slot = match (&self.decide_model, normalized) {
-            (Some(_), None) => true,
-            (Some(pinned), Some(requested)) => {
-                let stripped = super::models::model_stem(requested);
-                requested.eq_ignore_ascii_case("default")
-                    || stripped.eq_ignore_ascii_case(&pinned.id)
-            }
-            (None, _) => false,
-        };
-
+        let (use_decide_slot, target) = self.resolve_decision_target(job.model.as_deref())?;
         let (reply_tx, reply_rx) = oneshot::channel();
+        let cmd = WorkerCommand::SystemOne {
+            target,
+            job,
+            reply: reply_tx,
+        };
         if use_decide_slot {
-            let target = self
-                .decide_model
-                .clone()
-                .expect("decide_model present when use_decide_slot is true");
-            let cmd = WorkerCommand::SystemOne {
-                target,
-                job,
-                reply: reply_tx,
-            };
             send_bounded(&self.decide_tx, cmd, "decide")?;
         } else {
-            let main_req = normalized.filter(|s| !s.eq_ignore_ascii_case("default"));
-            let target = self.resolve_main_target(main_req)?;
-            let cmd = WorkerCommand::SystemOne {
-                target,
-                job,
-                reply: reply_tx,
-            };
             send_bounded(&self.main_tx, cmd, "main")?;
         }
 
@@ -2060,20 +2169,29 @@ fn run_main_worker(
         let cmd = if let Some(cmd) = pending.pop_front() {
             cmd
         } else {
-            match (idle_unload, active.is_some()) {
-                (Some(timeout), true) => match rx.recv_timeout(timeout) {
-                    Ok(cmd) => cmd,
-                    Err(RecvTimeoutError::Timeout) => {
-                        active = None;
-                        set_main_status(&status, None);
-                        continue;
+            match rx.try_recv() {
+                Ok(cmd) => cmd,
+                Err(TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Empty) => {
+                    if let Some(session) = active.as_deref_mut() {
+                        session.on_idle_wait();
                     }
-                    Err(RecvTimeoutError::Disconnected) => break,
-                },
-                _ => match rx.recv() {
-                    Ok(cmd) => cmd,
-                    Err(_) => break,
-                },
+                    match (idle_unload, active.is_some()) {
+                        (Some(timeout), true) => match rx.recv_timeout(timeout) {
+                            Ok(cmd) => cmd,
+                            Err(RecvTimeoutError::Timeout) => {
+                                active = None;
+                                set_main_status(&status, None);
+                                continue;
+                            }
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        },
+                        _ => match rx.recv() {
+                            Ok(cmd) => cmd,
+                            Err(_) => break,
+                        },
+                    }
+                }
             }
         };
 
@@ -3663,5 +3781,216 @@ pub(crate) mod tests {
         assert!(!disabled.is_enabled());
         disabled.insert(vec![1, 2], 10, MockParked("nope"));
         assert_eq!(disabled.len(), 0);
+    }
+
+    #[test]
+    fn sequence_park_pool_releases_vram_on_tool_wait_and_idle_and_restores_followup() {
+        use std::sync::atomic::AtomicUsize;
+        #[derive(Debug, PartialEq, Eq)]
+        struct MockParked {
+            id: &'static str,
+        }
+
+        struct MockVramSlot {
+            live: Arc<AtomicUsize>,
+            restored_from: Option<&'static str>,
+        }
+
+        impl MockVramSlot {
+            fn alloc(live: &Arc<AtomicUsize>) -> Self {
+                live.fetch_add(1, Ordering::SeqCst);
+                Self {
+                    live: Arc::clone(live),
+                    restored_from: None,
+                }
+            }
+        }
+
+        impl Drop for MockVramSlot {
+            fn drop(&mut self) {
+                self.live.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let live_vram = Arc::new(AtomicUsize::new(0));
+        let mut pool = SequenceParkPool::<MockParked, MockVramSlot>::new(4, 1024);
+
+        // Normal turn parks into host RAM and recycles its VRAM slot.
+        let slot1 = MockVramSlot::alloc(&live_vram);
+        assert_eq!(live_vram.load(Ordering::SeqCst), 1);
+        pool.park_snapshot(vec![1, 2], 32, MockParked { id: "normal" }, slot1, 2);
+        assert_eq!(pool.parked_len(), 1);
+        assert_eq!(pool.recycled_len(), 1);
+        assert_eq!(live_vram.load(Ordering::SeqCst), 1);
+
+        // Entering idle wait releases recycled VRAM slots while keeping host RAM cache.
+        pool.release_vram();
+        assert_eq!(pool.recycled_len(), 0);
+        assert_eq!(live_vram.load(Ordering::SeqCst), 0);
+        assert_eq!(pool.parked_len(), 1);
+
+        // Tool-wait turn (max_recycled = 0) parks to host RAM and drops VRAM immediately.
+        let slot2 = MockVramSlot::alloc(&live_vram);
+        assert_eq!(live_vram.load(Ordering::SeqCst), 1);
+        pool.park_snapshot(
+            vec![10, 20, 30],
+            64,
+            MockParked { id: "tool_wait" },
+            slot2,
+            0,
+        );
+        assert_eq!(pool.parked_len(), 2);
+        assert_eq!(pool.recycled_len(), 0);
+        assert_eq!(live_vram.load(Ordering::SeqCst), 0);
+
+        // Follow-up turn restores the parked tool-wait prefix into a fresh slot.
+        let (restored, reused) = pool
+            .restore_prefix(
+                &[10, 20, 30, 40],
+                || Ok::<_, ()>(MockVramSlot::alloc(&live_vram)),
+                |parked, slot| {
+                    slot.restored_from = Some(parked.id);
+                    Ok(())
+                },
+            )
+            .expect("restore ok")
+            .expect("prefix hit");
+        assert_eq!(reused, 3);
+        assert_eq!(restored.restored_from, Some("tool_wait"));
+        assert_eq!(live_vram.load(Ordering::SeqCst), 1);
+        drop(restored);
+        assert_eq!(live_vram.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn run_main_worker_triggers_idle_wait_after_tool_calls_before_followup() {
+        use std::sync::atomic::AtomicUsize;
+        struct IdleTrackingSession {
+            idle_waits: Arc<AtomicUsize>,
+            turns: usize,
+        }
+
+        impl SlotSession for IdleTrackingSession {
+            fn model_id(&self) -> &str {
+                "mock-cuda"
+            }
+
+            fn backend_name(&self) -> &'static str {
+                "mock"
+            }
+
+            fn context_limit(&self) -> usize {
+                2048
+            }
+
+            fn on_idle_wait(&mut self) {
+                self.idle_waits.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn execute_generate(
+                &mut self,
+                _job: &GenerateJob,
+                _cancel: &AtomicBool,
+                _emit: &mut dyn FnMut(StreamEvent),
+            ) -> Result<GenerateOutcome, ApiError> {
+                self.turns += 1;
+                let stop_reason = if self.turns == 1 { "tool_calls" } else { "eos" };
+                Ok(GenerateOutcome {
+                    model: "mock-cuda".to_string(),
+                    backend: "mock".to_string(),
+                    text: "ok".to_string(),
+                    reasoning: String::new(),
+                    tool_calls: Vec::new(),
+                    stop_reason,
+                    input_tokens: 10,
+                    cached_tokens: if self.turns > 1 { 8 } else { 0 },
+                    output_tokens: 1,
+                    reasoning_tokens: 0,
+                    prompt_tps: 100.0,
+                    gen_tps: 50.0,
+                })
+            }
+
+            fn execute_decide(&mut self, _job: &DecideJob) -> Result<DecideOutcome, ApiError> {
+                unreachable!()
+            }
+        }
+
+        struct IdleTrackingLoader(Arc<AtomicUsize>);
+        impl SlotLoader for IdleTrackingLoader {
+            fn load(
+                &self,
+                _model_id: &str,
+                _path: &Path,
+                _opts: &ServeLoadOpts,
+            ) -> Result<Box<dyn SlotSession>, ApiError> {
+                Ok(Box::new(IdleTrackingSession {
+                    idle_waits: Arc::clone(&self.0),
+                    turns: 0,
+                }))
+            }
+        }
+
+        let idle_waits = Arc::new(AtomicUsize::new(0));
+        let loader: Arc<dyn SlotLoader> = Arc::new(IdleTrackingLoader(Arc::clone(&idle_waits)));
+        let status = Arc::new(RwLock::new(SlotStatusSnapshot::default()));
+        let (tx, rx) = mpsc::sync_channel::<WorkerCommand>(4);
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+
+        let handle = std::thread::spawn(move || {
+            run_main_worker(stub_opts(), None, None, loader, status, rx, ready_tx);
+        });
+        ready_rx.recv().expect("ready").expect("init ok");
+
+        let target = ResolvedModel {
+            id: "mock-cuda".to_string(),
+            path: PathBuf::from("mock.mcf"),
+        };
+        let make_turn_job = || {
+            let mut job = make_job("hi");
+            job.model = Some("mock-cuda".to_string());
+            job.final_only = true;
+            job
+        };
+
+        let (ev_tx1, mut ev_rx1) = tokio_mpsc::channel(4);
+        tx.send(WorkerCommand::Generate {
+            target: target.clone(),
+            job: make_turn_job(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            tx: ev_tx1,
+        })
+        .expect("send turn 1");
+        let Some(StreamEvent::Done(out1)) = ev_rx1.blocking_recv() else {
+            panic!("expected Done on turn 1");
+        };
+        assert_eq!(out1.stop_reason, "tool_calls");
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while idle_waits.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let waits_after_tool = idle_waits.load(Ordering::SeqCst);
+        assert!(
+            waits_after_tool >= 1,
+            "expected on_idle_wait after tool_calls turn"
+        );
+
+        let (ev_tx2, mut ev_rx2) = tokio_mpsc::channel(4);
+        tx.send(WorkerCommand::Generate {
+            target,
+            job: make_turn_job(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            tx: ev_tx2,
+        })
+        .expect("send turn 2");
+        let Some(StreamEvent::Done(out2)) = ev_rx2.blocking_recv() else {
+            panic!("expected Done on turn 2");
+        };
+        assert_eq!(out2.stop_reason, "eos");
+        assert_eq!(out2.cached_tokens, 8);
+
+        drop(tx);
+        handle.join().expect("join worker");
     }
 }

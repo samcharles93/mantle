@@ -185,6 +185,15 @@ pub(crate) struct ServeArgs {
     )]
     pub decide_context: usize,
 
+    /// Maximum cached `/v1/decisions` and `/v1/systemone` responses (0 disables)
+    #[arg(
+        long = "decide-cache-size",
+        value_name = "N",
+        default_value_t = decide::DEFAULT_DECIDE_CACHE_SIZE,
+        help_heading = "Decide Slot"
+    )]
+    pub decide_cache_size: usize,
+
     /// DSpark draft MCF; enables speculative decoding against it
     #[arg(
         long = "draft-model",
@@ -314,6 +323,7 @@ pub(crate) struct ServeState {
     pub store: Arc<ResponseStore>,
     pub lookup_enabled: bool,
     pub lookup_cache: Arc<LookupIndexCache>,
+    pub decision_cache: Arc<decide::DecisionCache>,
 }
 
 /// HTTP header selecting a workspace root for per-turn prompt-lookup drafting.
@@ -629,6 +639,7 @@ pub(crate) fn run(
         store,
         lookup_enabled,
         lookup_cache,
+        decision_cache: Arc::new(decide::DecisionCache::new(args.decide_cache_size)),
     };
     let app = router(state, args.max_body_bytes);
 
@@ -746,6 +757,23 @@ mod tests {
             .await
         }
 
+        async fn start_with_decide_cache_size(
+            tag: &str,
+            loader: Arc<MockLoader>,
+            decide_cache_size: usize,
+        ) -> Self {
+            Self::start_with_loader_and_cache(
+                tag,
+                loader as Arc<dyn slots::SlotLoader>,
+                4,
+                DEFAULT_MAX_BODY_BYTES,
+                false,
+                Vec::new(),
+                decide_cache_size,
+            )
+            .await
+        }
+
         async fn start_with_loader(
             tag: &str,
             loader: Arc<dyn slots::SlotLoader>,
@@ -753,6 +781,27 @@ mod tests {
             max_body_bytes: usize,
             lookup_enabled: bool,
             allowed_roots: Vec<PathBuf>,
+        ) -> Self {
+            Self::start_with_loader_and_cache(
+                tag,
+                loader,
+                queue_limit,
+                max_body_bytes,
+                lookup_enabled,
+                allowed_roots,
+                decide::DEFAULT_DECIDE_CACHE_SIZE,
+            )
+            .await
+        }
+
+        async fn start_with_loader_and_cache(
+            tag: &str,
+            loader: Arc<dyn slots::SlotLoader>,
+            queue_limit: usize,
+            max_body_bytes: usize,
+            lookup_enabled: bool,
+            allowed_roots: Vec<PathBuf>,
+            decide_cache_size: usize,
         ) -> Self {
             let dir = std::env::temp_dir()
                 .join(format!("mantle-serve-http-{tag}-{}", std::process::id()));
@@ -800,6 +849,7 @@ mod tests {
                 store,
                 lookup_enabled,
                 lookup_cache: Arc::new(LookupIndexCache::new(8, allowed_roots)),
+                decision_cache: Arc::new(decide::DecisionCache::new(decide_cache_size)),
             };
             let app = router(state.clone(), max_body_bytes);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -3080,6 +3130,231 @@ mod tests {
             }
 
             server.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn decision_cache_skips_prefill_on_hit_and_evicts_lru() {
+        run_async(async {
+            let loader = Arc::new(MockLoader::new());
+            let server = TestServer::start_with_decide_cache_size(
+                "decide-cache-lru",
+                Arc::clone(&loader),
+                2,
+            )
+            .await;
+
+            let req1 = json!({
+                "model": "default",
+                "input": "policy check alpha",
+                "questions": [{
+                    "name": "allow",
+                    "type": "predicate",
+                    "instructions": "Allow action?"
+                }]
+            });
+            let req2 = json!({
+                "model": "default",
+                "input": "policy check beta",
+                "questions": [{
+                    "name": "allow",
+                    "type": "predicate",
+                    "instructions": "Allow action?"
+                }]
+            });
+            let req3 = json!({
+                "model": "default",
+                "input": "policy check gamma",
+                "questions": [{
+                    "name": "allow",
+                    "type": "predicate",
+                    "instructions": "Allow action?"
+                }]
+            });
+
+            // 1. First req1 -> miss, executes model once.
+            let (st, hdrs, body1) = req_json(
+                server.addr,
+                "POST",
+                "/v1/decisions".to_string(),
+                Some(req1.clone()),
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert_eq!(
+                hdrs.get(decide::DECISION_CACHE_HEADER).map(String::as_str),
+                Some("miss")
+            );
+            assert_eq!(loader.recorded_decides.lock().unwrap().len(), 1);
+
+            // 2. Repeated req1 (even with omitted model resolving to same decide slot) -> hit, skips model!
+            let mut req1_omitted_model = req1.clone();
+            req1_omitted_model.as_object_mut().unwrap().remove("model");
+            let (st, hdrs, body1_hit) = req_json(
+                server.addr,
+                "POST",
+                "/v1/decisions".to_string(),
+                Some(req1_omitted_model),
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert_eq!(
+                hdrs.get(decide::DECISION_CACHE_HEADER).map(String::as_str),
+                Some("hit")
+            );
+            assert_eq!(body1_hit, body1);
+            assert_eq!(loader.recorded_decides.lock().unwrap().len(), 1);
+
+            // 3. req2 -> miss (cache now holds [req1, req2]).
+            let (st, hdrs, _) = req_json(
+                server.addr,
+                "POST",
+                "/v1/decisions".to_string(),
+                Some(req2.clone()),
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert_eq!(
+                hdrs.get(decide::DECISION_CACHE_HEADER).map(String::as_str),
+                Some("miss")
+            );
+            assert_eq!(loader.recorded_decides.lock().unwrap().len(), 2);
+
+            // 4. Touch req1 -> hit, promotes req1 to MRU so req2 is LRU.
+            let (st, hdrs, _) = req_json(
+                server.addr,
+                "POST",
+                "/v1/decisions".to_string(),
+                Some(req1.clone()),
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert_eq!(
+                hdrs.get(decide::DECISION_CACHE_HEADER).map(String::as_str),
+                Some("hit")
+            );
+            assert_eq!(loader.recorded_decides.lock().unwrap().len(), 2);
+
+            // 5. req3 -> miss, evicts LRU req2 (cache now holds [req1, req3]).
+            let (st, hdrs, _) =
+                req_json(server.addr, "POST", "/v1/decisions".to_string(), Some(req3)).await;
+            assert_eq!(st, 200);
+            assert_eq!(
+                hdrs.get(decide::DECISION_CACHE_HEADER).map(String::as_str),
+                Some("miss")
+            );
+            assert_eq!(loader.recorded_decides.lock().unwrap().len(), 3);
+
+            // 6. req1 is still cached -> hit; req2 was evicted -> miss.
+            let (st, hdrs, _) =
+                req_json(server.addr, "POST", "/v1/decisions".to_string(), Some(req1)).await;
+            assert_eq!(st, 200);
+            assert_eq!(
+                hdrs.get(decide::DECISION_CACHE_HEADER).map(String::as_str),
+                Some("hit")
+            );
+            assert_eq!(loader.recorded_decides.lock().unwrap().len(), 3);
+
+            let (st, hdrs, _) =
+                req_json(server.addr, "POST", "/v1/decisions".to_string(), Some(req2)).await;
+            assert_eq!(st, 200);
+            assert_eq!(
+                hdrs.get(decide::DECISION_CACHE_HEADER).map(String::as_str),
+                Some("miss")
+            );
+            assert_eq!(loader.recorded_decides.lock().unwrap().len(), 4);
+
+            server.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn system_one_decision_cache_hit_and_zero_size_disable() {
+        run_async(async {
+            let mut mock_answers = serde_json::Map::new();
+            mock_answers.insert("safe".to_string(), json!({"type": "noul", "noul": 0.95}));
+
+            // 1. Cache enabled: /v1/systemone hits on repeated canonical request without model execution.
+            let loader = Arc::new(MockLoader::new());
+            loader.profile.lock().unwrap().system_one_answers = Some(mock_answers.clone());
+            let server =
+                TestServer::start_with_decide_cache_size("sysone-cache", Arc::clone(&loader), 4)
+                    .await;
+
+            let sysone_a = json!({
+                "model": "granite-4.2-3b.k4",
+                "state": { "role": "admin", "action": "delete" },
+                "questions": {
+                    "safe": { "type": "noul", "instructions": "Is this safe?" }
+                }
+            });
+            let sysone_b = json!({
+                "model": "granite-4.2-3b.k4",
+                "state": { "action": "delete", "role": "admin" },
+                "questions": {
+                    "safe": { "instructions": "Is this safe?", "type": "noul" }
+                }
+            });
+
+            let (st, hdrs, body_a) = req_json(
+                server.addr,
+                "POST",
+                "/v1/systemone".to_string(),
+                Some(sysone_a.clone()),
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert_eq!(
+                hdrs.get(decide::DECISION_CACHE_HEADER).map(String::as_str),
+                Some("miss")
+            );
+            assert_eq!(loader.recorded_system_one.lock().unwrap().len(), 1);
+
+            let (st, hdrs, body_b) = req_json(
+                server.addr,
+                "POST",
+                "/v1/systemone".to_string(),
+                Some(sysone_b),
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert_eq!(
+                hdrs.get(decide::DECISION_CACHE_HEADER).map(String::as_str),
+                Some("hit")
+            );
+            assert_eq!(body_b, body_a);
+            assert_eq!(loader.recorded_system_one.lock().unwrap().len(), 1);
+            server.shutdown().await;
+
+            // 2. Cache size 0 disables caching completely.
+            let disabled_loader = Arc::new(MockLoader::new());
+            disabled_loader.profile.lock().unwrap().system_one_answers = Some(mock_answers);
+            let disabled_server = TestServer::start_with_decide_cache_size(
+                "sysone-cache-off",
+                Arc::clone(&disabled_loader),
+                0,
+            )
+            .await;
+
+            for expected_calls in [1, 2] {
+                let (st, hdrs, _) = req_json(
+                    disabled_server.addr,
+                    "POST",
+                    "/v1/systemone".to_string(),
+                    Some(sysone_a.clone()),
+                )
+                .await;
+                assert_eq!(st, 200);
+                assert_eq!(
+                    hdrs.get(decide::DECISION_CACHE_HEADER).map(String::as_str),
+                    Some("miss")
+                );
+                assert_eq!(
+                    disabled_loader.recorded_system_one.lock().unwrap().len(),
+                    expected_calls
+                );
+            }
+            disabled_server.shutdown().await;
         });
     }
 }
