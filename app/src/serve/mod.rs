@@ -273,6 +273,15 @@ pub(crate) struct ServeArgs {
     )]
     pub prefix_cache_tokens: usize,
 
+    /// Maximum CUDA sequences parked in host RAM for prefix reuse (0 disables)
+    #[arg(
+        long = "max-parked-sequences",
+        value_name = "N",
+        default_value_t = 16,
+        help_heading = "Performance"
+    )]
+    pub max_parked_sequences: usize,
+
     #[command(flatten, next_help_heading = "Performance")]
     pub specache: crate::SpecacheArgs,
 
@@ -559,6 +568,7 @@ pub(crate) fn run(
         lookup: args.lookup,
         lookup_index: args.lookup_index.clone(),
         prefix_cache_tokens: args.prefix_cache_tokens,
+        max_parked_sequences: args.max_parked_sequences,
         specache: args.specache.options(),
     };
     let decide_opts = decide_model.as_ref().map(|_| ServeLoadOpts {
@@ -576,6 +586,7 @@ pub(crate) fn run(
         lookup: 0,
         lookup_index: None,
         prefix_cache_tokens: 0,
+        max_parked_sequences: 0,
         specache: None,
     });
     let idle_unload = (args.idle_unload > 0).then(|| Duration::from_secs(args.idle_unload));
@@ -724,6 +735,25 @@ mod tests {
             lookup_enabled: bool,
             allowed_roots: Vec<PathBuf>,
         ) -> Self {
+            Self::start_with_loader(
+                tag,
+                loader as Arc<dyn slots::SlotLoader>,
+                queue_limit,
+                max_body_bytes,
+                lookup_enabled,
+                allowed_roots,
+            )
+            .await
+        }
+
+        async fn start_with_loader(
+            tag: &str,
+            loader: Arc<dyn slots::SlotLoader>,
+            queue_limit: usize,
+            max_body_bytes: usize,
+            lookup_enabled: bool,
+            allowed_roots: Vec<PathBuf>,
+        ) -> Self {
             let dir = std::env::temp_dir()
                 .join(format!("mantle-serve-http-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -745,6 +775,7 @@ mod tests {
                 lookup: 0,
                 lookup_index: None,
                 prefix_cache_tokens: 0,
+                max_parked_sequences: 16,
                 specache: None,
             };
             let slots = Arc::new(
@@ -758,7 +789,7 @@ mod tests {
                         queue_limit,
                     },
                     Arc::clone(&catalog),
-                    Arc::clone(&loader) as Arc<dyn slots::SlotLoader>,
+                    loader,
                 )
                 .expect("start slots"),
             );
@@ -2848,6 +2879,8 @@ mod tests {
             "/tmp/b",
             "--lookup-index-max-repos",
             "16",
+            "--max-parked-sequences",
+            "8",
         ])
         .expect("parse serve flags");
         for (k, v) in saved {
@@ -2868,5 +2901,185 @@ mod tests {
             vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
         );
         assert_eq!(args.lookup_index_max_repos, 16);
+        assert_eq!(args.max_parked_sequences, 8);
+    }
+
+    #[test]
+    fn response_format_and_text_format_enforce_json_and_reject_invalid_schemas() {
+        run_async(async {
+            let server = TestServer::start_with_loader(
+                "json-constraint",
+                Arc::new(super::slots::tests::JsonTinyFixtureLoader),
+                4,
+                DEFAULT_MAX_BODY_BYTES,
+                false,
+                Vec::new(),
+            )
+            .await;
+
+            // Chat Completions: json_object produces a valid JSON object.
+            let (st, _, chat_obj) = req_json(
+                server.addr,
+                "POST",
+                "/v1/chat/completions".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "messages": [{"role": "user", "content": "0"}],
+                    "temperature": 0.0,
+                    "max_tokens": 24,
+                    "response_format": { "type": "json_object" }
+                })),
+            )
+            .await;
+            assert_eq!(st, 200, "chat json_object: {chat_obj}");
+            let content = chat_obj["choices"][0]["message"]["content"]
+                .as_str()
+                .expect("content string");
+            let parsed: serde_json::Value =
+                serde_json::from_str(content).expect("chat json_object must be valid JSON");
+            assert!(parsed.is_object(), "expected JSON object, got {parsed}");
+
+            // Chat Completions: json_schema enforces required properties and types.
+            let (st, _, chat_schema) = req_json(
+                server.addr,
+                "POST",
+                "/v1/chat/completions".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "messages": [{"role": "user", "content": "0"}],
+                    "temperature": 0.0,
+                    "max_tokens": 32,
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "status_reply",
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "ok": { "type": "boolean" }
+                                },
+                                "required": ["ok"],
+                                "additionalProperties": false
+                            }
+                        }
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(st, 200, "chat json_schema: {chat_schema}");
+            let content = chat_schema["choices"][0]["message"]["content"]
+                .as_str()
+                .expect("content string");
+            let parsed: serde_json::Value =
+                serde_json::from_str(content).expect("chat json_schema must be valid JSON");
+            assert!(parsed["ok"].is_boolean(), "expected boolean ok in {parsed}");
+
+            // Responses API: text.format json_object and json_schema.
+            let (st, _, resp_obj) = req_json(
+                server.addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "input": "0",
+                    "temperature": 0.0,
+                    "max_output_tokens": 24,
+                    "text": { "format": { "type": "json_object" } }
+                })),
+            )
+            .await;
+            assert_eq!(st, 200, "responses json_object: {resp_obj}");
+            let text_out = resp_obj["output"][0]["content"][0]["text"]
+                .as_str()
+                .expect("output text");
+            let parsed: serde_json::Value =
+                serde_json::from_str(text_out).expect("responses json_object must be valid JSON");
+            assert!(parsed.is_object(), "expected JSON object, got {parsed}");
+
+            let (st, _, resp_schema) = req_json(
+                server.addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "input": "0",
+                    "temperature": 0.0,
+                    "max_output_tokens": 32,
+                    "text": {
+                        "format": {
+                            "type": "json_schema",
+                            "name": "user_reply",
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "enum": ["alice"] }
+                                },
+                                "required": ["name"],
+                                "additionalProperties": false
+                            }
+                        }
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(st, 200, "responses json_schema: {resp_schema}");
+            let text_out = resp_schema["output"][0]["content"][0]["text"]
+                .as_str()
+                .expect("output text");
+            let parsed: serde_json::Value =
+                serde_json::from_str(text_out).expect("responses json_schema must be valid JSON");
+            assert_eq!(parsed["name"], "alice", "expected enum name in {parsed}");
+
+            // Invalid / unsupported formats return 400 invalid_request.
+            for (path, body) in [
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "granite-4.2-3b.k4",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "response_format": { "type": "xml" }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "granite-4.2-3b.k4",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": { "name": "bad", "schema": { "type": "not_a_type" } }
+                        }
+                    }),
+                ),
+                (
+                    "/v1/responses",
+                    json!({
+                        "model": "granite-4.2-3b.k4",
+                        "input": "hi",
+                        "text": { "format": { "type": "yaml" } }
+                    }),
+                ),
+                (
+                    "/v1/responses",
+                    json!({
+                        "model": "granite-4.2-3b.k4",
+                        "input": "hi",
+                        "text": {
+                            "format": {
+                                "type": "json_schema",
+                                "name": "missing_schema"
+                            }
+                        }
+                    }),
+                ),
+            ] {
+                let (st, _, err_body) =
+                    req_json(server.addr, "POST", path.to_string(), Some(body)).await;
+                assert_eq!(st, 400, "{path} should return 400: {err_body}");
+                assert_eq!(err_body["error"]["code"], "invalid_request");
+            }
+
+            server.shutdown().await;
+        });
     }
 }

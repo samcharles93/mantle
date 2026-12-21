@@ -24,6 +24,7 @@ use arrayvec::ArrayVec;
 use futures_core::Stream;
 use mantle_app::template::{Message, ToolCall, Value};
 use mantle_app::tools::parse::{ToolStreamFilter, parse_tool_calls};
+use mantle_decoding::constraint::{JsonConstraint, JsonSchema, VocabTable};
 use mantle_decoding::reasoning::{DeltaKind, Splitter, ThinkTags};
 use mantle_decoding::sampler::Sampler;
 use mantle_engine::batch_decode::{ContinuousBatcher, PrefixCache, SequenceState};
@@ -43,6 +44,8 @@ use super::models::{ModelCatalog, ResolvedModel};
 use super::tool_stream::{ToolStreamChunk, ToolStreamParser};
 
 const MAX_BATCH: usize = 16;
+#[cfg(feature = "cuda")]
+const DEFAULT_MAX_PARKED_BYTES: usize = 1024 * 1024 * 1024;
 
 /// RAII cancellation guard: dropping the stream flips the shared flag so
 /// `Generator::run_cancellable` exits at the next token boundary.
@@ -114,6 +117,7 @@ pub(crate) struct GenerateJob {
     pub disable_thinking: bool,
     pub reasoning_budget: i32,
     pub lookup_index: Option<Arc<mantle_engine::lookup::LookupIndex>>,
+    pub response_format: Option<JsonSchema>,
 }
 
 /// Incremental and terminal events produced by one [`GenerateJob`].
@@ -377,21 +381,166 @@ impl SlotLoader for ProductionLoader {
                 .map(Arc::new),
             _ => None,
         };
+        let vocab_table = turn::build_vocab_table(&loaded.tokenizer, &loaded.stop_tokens);
         Ok(Box::new(LoadedSession {
             model_id: model_id.to_string(),
             loaded,
+            vocab_table,
             prefix_cache: PrefixCache::new(opts.prefix_cache_tokens),
+            #[cfg(feature = "cuda")]
+            cuda_park: CudaParkState::new(opts.max_parked_sequences, DEFAULT_MAX_PARKED_BYTES),
             default_lookup_index,
             has_dynamic_lookup: false,
         }))
     }
 }
 
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+struct ParkedEntry<T> {
+    tokens: Vec<i32>,
+    bytes: usize,
+    payload: T,
+}
+
+/// Bounded host-RAM LRU cache of parked sequence states keyed by exact token history.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) struct ParkedSequenceCache<T> {
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    entries: VecDeque<ParkedEntry<T>>,
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+impl<T> ParkedSequenceCache<T> {
+    pub(crate) fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries,
+            max_bytes,
+            total_bytes: 0,
+            entries: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.max_entries > 0 && self.max_bytes > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub(crate) fn insert(&mut self, tokens: Vec<i32>, bytes: usize, payload: T) {
+        if !self.is_enabled() || tokens.is_empty() || bytes > self.max_bytes {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|e| e.tokens == tokens)
+            && let Some(old) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.push_back(ParkedEntry {
+            tokens,
+            bytes,
+            payload,
+        });
+        while self.entries.len() > self.max_entries || self.total_bytes > self.max_bytes {
+            let Some(evicted) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+        }
+    }
+
+    /// Finds the longest parked entry that is a strict prefix of `prompt`
+    /// (leaving at least one suffix token to prefill for logits) and promotes
+    /// it to most-recently-used.
+    pub(crate) fn match_longest_prefix(&mut self, prompt: &[i32]) -> Option<(&T, usize)> {
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let len = entry.tokens.len();
+            if len > 0 && len < prompt.len() && prompt.starts_with(&entry.tokens) {
+                let replace = best.is_none_or(|(_, best_len)| len > best_len);
+                if replace {
+                    best = Some((idx, len));
+                }
+            }
+        }
+        let (idx, len) = best?;
+        let entry = self.entries.remove(idx)?;
+        self.entries.push_back(entry);
+        self.entries.back().map(|e| (&e.payload, len))
+    }
+}
+
+#[cfg(feature = "cuda")]
+struct CudaParkState {
+    cache: ParkedSequenceCache<mantle_cuda::ParkedDeviceSequence>,
+    recycled_vram: Vec<mantle_cuda::DeviceSequenceState>,
+}
+
+#[cfg(feature = "cuda")]
+impl CudaParkState {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            cache: ParkedSequenceCache::new(max_entries, max_bytes),
+            recycled_vram: Vec::new(),
+        }
+    }
+
+    fn park(
+        &mut self,
+        dev: &mantle_cuda::DeviceModel,
+        tokens: Vec<i32>,
+        seq: Box<mantle_cuda::DeviceSequenceState>,
+        max_recycled: usize,
+    ) {
+        if !self.cache.is_enabled() || tokens.is_empty() {
+            return;
+        }
+        if let Ok(parked) = dev.park_sequence(&seq) {
+            let bytes = parked.host_bytes();
+            self.cache.insert(tokens, bytes, parked);
+            if self.recycled_vram.len() < max_recycled {
+                self.recycled_vram.push(*seq);
+            }
+        }
+    }
+
+    fn try_restore(
+        &mut self,
+        dev: &mut mantle_cuda::DeviceModel,
+        ids: &[i32],
+    ) -> Result<Option<(mantle_cuda::DeviceSequenceState, usize)>, ApiError> {
+        let Some((parked, reused)) = self.cache.match_longest_prefix(ids) else {
+            return Ok(None);
+        };
+        let mut seq = match self.recycled_vram.pop() {
+            Some(recycled) => recycled,
+            None => mantle_cuda::DeviceSequenceState::new(dev)
+                .map_err(|err| ApiError::from_engine_error(err.to_string()))?,
+        };
+        dev.restore_parked_sequence(parked, &mut seq)
+            .map_err(|err| ApiError::from_engine_error(err.to_string()))?;
+        Ok(Some((seq, reused)))
+    }
+}
+
 struct LoadedSession {
     model_id: String,
     loaded: Loaded,
+    vocab_table: Arc<VocabTable>,
     /// Shared prefix KV for concurrent CPU batch sequences.
     prefix_cache: PrefixCache,
+    #[cfg(feature = "cuda")]
+    cuda_park: CudaParkState,
     default_lookup_index: Option<Arc<mantle_engine::lookup::LookupIndex>>,
     has_dynamic_lookup: bool,
 }
@@ -745,11 +894,17 @@ impl SlotSession for LoadedSession {
         }
         let mut rendered = render_job(&self.loaded, job)?;
         let default_seed = crate::random_seed();
-        let sampler = Sampler::new(build_sampler_config(
+        let mut sampler = Sampler::new(build_sampler_config(
             job.sampling,
             &self.loaded.gen_defaults,
             default_seed,
         ));
+        if let Some(schema) = &job.response_format {
+            sampler.set_constraint(Some(Box::new(JsonConstraint::new(
+                (*self.vocab_table).clone(),
+                schema.clone(),
+            ))));
+        }
         self.loaded.turns.set_sampler(sampler);
 
         let mut acc = StreamAcc::new(job, &mut rendered, &self.loaded);
@@ -825,7 +980,9 @@ impl SlotSession for LoadedSession {
         }
 
         let admit_one = |loaded: &mut Loaded,
+                         vocab_table: &VocabTable,
                          prefix_cache: &mut PrefixCache,
+                         #[cfg(feature = "cuda")] cuda_park: &mut CudaParkState,
                          req: BatchGenerateRequest,
                          isolated: bool|
          -> Result<ActiveSeq, (tokio_mpsc::Sender<StreamEvent>, ApiError)> {
@@ -894,15 +1051,25 @@ impl SlotSession for LoadedSession {
                     }
                     #[cfg(feature = "cuda")]
                     Some(BatchDriver::Cuda(dev)) => {
-                        let mut seq = match mantle_cuda::DeviceSequenceState::new(dev) {
-                            Ok(s) => s,
-                            Err(err) => {
-                                return Err((req.tx, ApiError::from_engine_error(err.to_string())));
-                            }
+                        let restored = match cuda_park.try_restore(dev, &ids) {
+                            Ok(r) => r,
+                            Err(err) => return Err((req.tx, err)),
                         };
-                        let u32_ids: Vec<u32> = ids.iter().map(|&t| t as u32).collect();
+                        let (mut seq, reused) = match restored {
+                            Some((seq, reused)) => (seq, reused),
+                            None => match mantle_cuda::DeviceSequenceState::new(dev) {
+                                Ok(s) => (s, 0),
+                                Err(err) => {
+                                    return Err((
+                                        req.tx,
+                                        ApiError::from_engine_error(err.to_string()),
+                                    ));
+                                }
+                            },
+                        };
+                        let u32_ids: Vec<u32> = ids[reused..].iter().map(|&t| t as u32).collect();
                         match dev.prefill_sequence(&mut seq, &u32_ids) {
-                            Ok(l) => (BatchSeq::Cuda(Box::new(seq)), l, prompt_len),
+                            Ok(l) => (BatchSeq::Cuda(Box::new(seq)), l, prompt_len - reused),
                             Err(err) => {
                                 return Err((req.tx, ApiError::from_engine_error(err.to_string())));
                             }
@@ -921,6 +1088,12 @@ impl SlotSession for LoadedSession {
                 &loaded.gen_defaults,
                 default_seed,
             ));
+            if let Some(schema) = &req.job.response_format {
+                sampler.set_constraint(Some(Box::new(JsonConstraint::new(
+                    vocab_table.clone(),
+                    schema.clone(),
+                ))));
+            }
             let next_tok = sampler.sample(&mut logits, &ids, &stop_ids) as i32;
 
             let acc = StreamAcc::new(&req.job, &mut rendered, loaded);
@@ -951,7 +1124,15 @@ impl SlotSession for LoadedSession {
             if req.cancel.load(Ordering::Relaxed) {
                 continue;
             }
-            match admit_one(&mut self.loaded, &mut self.prefix_cache, req, isolated) {
+            match admit_one(
+                &mut self.loaded,
+                &self.vocab_table,
+                &mut self.prefix_cache,
+                #[cfg(feature = "cuda")]
+                &mut self.cuda_park,
+                req,
+                isolated,
+            ) {
                 Ok(s) => active.push(s),
                 Err((tx, err)) => {
                     let _ = tx.blocking_send(StreamEvent::Error(err));
@@ -998,7 +1179,15 @@ impl SlotSession for LoadedSession {
                         }
                     }
                 }
-                match admit_one(&mut self.loaded, &mut self.prefix_cache, req, isolated) {
+                match admit_one(
+                    &mut self.loaded,
+                    &self.vocab_table,
+                    &mut self.prefix_cache,
+                    #[cfg(feature = "cuda")]
+                    &mut self.cuda_park,
+                    req,
+                    isolated,
+                ) {
                     Ok(s) => active.push(s),
                     Err((tx, err)) => {
                         let _ = tx.try_send(StreamEvent::Error(err));
@@ -1012,7 +1201,15 @@ impl SlotSession for LoadedSession {
             while idx < active.len() {
                 let s = &mut active[idx];
                 if s.output.tx.is_closed() {
-                    active.swap_remove(idx);
+                    let s = active.swap_remove(idx);
+                    #[cfg(feature = "cuda")]
+                    if let BatchSeq::Cuda(seq) = s.seq
+                        && let Some(BatchDriver::Cuda(dev)) = self.loaded.turns.batch_driver_mut()
+                    {
+                        self.cuda_park.park(dev, s.context, seq, max_batch);
+                    }
+                    #[cfg(not(feature = "cuda"))]
+                    drop(s);
                     continue;
                 }
                 if !s.output.drain() || s.output.tx.capacity() == 0 {
@@ -1048,6 +1245,12 @@ impl SlotSession for LoadedSession {
                     emit(StreamEvent::Done(outcome));
                     if !s.output.drain() {
                         finishing.push(s.output);
+                    }
+                    #[cfg(feature = "cuda")]
+                    if let BatchSeq::Cuda(seq) = s.seq
+                        && let Some(BatchDriver::Cuda(dev)) = self.loaded.turns.batch_driver_mut()
+                    {
+                        self.cuda_park.park(dev, s.context, seq, max_batch);
                     }
                     continue;
                 }
@@ -2350,6 +2553,7 @@ pub(crate) mod tests {
             lookup: 0,
             lookup_index: None,
             prefix_cache_tokens: 1024,
+            max_parked_sequences: 16,
             specache: None,
         }
     }
@@ -2722,6 +2926,16 @@ pub(crate) mod tests {
         opts: &ServeLoadOpts,
         lookup_index: Option<Arc<mantle_engine::lookup::LookupIndex>>,
     ) -> Result<LoadedSession, ApiError> {
+        load_tiny_fixture_with_vocab(model_id, path, opts, lookup_index, &["a", "b"])
+    }
+
+    fn load_tiny_fixture_with_vocab(
+        model_id: &str,
+        path: &Path,
+        opts: &ServeLoadOpts,
+        lookup_index: Option<Arc<mantle_engine::lookup::LookupIndex>>,
+        extra_tokens: &[&str],
+    ) -> Result<LoadedSession, ApiError> {
         let instance = mantle_engine::loader::load_model(
             path,
             128,
@@ -2733,8 +2947,17 @@ pub(crate) mod tests {
         let model = mantle_engine::forward::Model::with_config(instance, config)
             .map_err(|e| ApiError::internal(e.to_string()))?;
         let runner = mantle_engine::runner::Runner::Dense(Box::new(model));
-        let mut vocab = serde_json::json!({"<unk>":0,"<eos>":1,"a":2,"b":3});
-        for id in 4..runner.instance().config.vocab_size {
+        let vocab_size = runner.instance().config.vocab_size;
+        let mut vocab = serde_json::json!({"<unk>":0,"<eos>":1});
+        let mut next_id = 2usize;
+        for tok in extra_tokens {
+            if next_id >= vocab_size {
+                break;
+            }
+            vocab[*tok] = next_id.into();
+            next_id += 1;
+        }
+        for id in next_id..vocab_size {
             vocab[format!("t{id}")] = id.into();
         }
         let tok_json = serde_json::to_vec(&serde_json::json!({
@@ -2773,13 +2996,40 @@ pub(crate) mod tests {
             specache: None,
             d1: None,
         };
+        let vocab_table = turn::build_vocab_table(&loaded.tokenizer, &loaded.stop_tokens);
         Ok(LoadedSession {
             model_id: model_id.to_string(),
             loaded,
+            vocab_table,
             prefix_cache: PrefixCache::new(opts.prefix_cache_tokens),
+            #[cfg(feature = "cuda")]
+            cuda_park: CudaParkState::new(opts.max_parked_sequences, DEFAULT_MAX_PARKED_BYTES),
             default_lookup_index: None,
             has_dynamic_lookup: false,
         })
+    }
+
+    pub(crate) struct JsonTinyFixtureLoader;
+    impl SlotLoader for JsonTinyFixtureLoader {
+        fn load(
+            &self,
+            model_id: &str,
+            path: &Path,
+            opts: &ServeLoadOpts,
+        ) -> Result<Box<dyn SlotSession>, ApiError> {
+            let json_tokens = [
+                "{", "}", "\"", ":", ",", "[", "]", "0", "1", "true", "false", "null", "ok",
+                "status", "name", "alice",
+            ];
+            let effective_path =
+                if path.exists() && std::fs::metadata(path).is_ok_and(|m| m.len() > 16) {
+                    path.to_path_buf()
+                } else {
+                    tiny_path()
+                };
+            load_tiny_fixture_with_vocab(model_id, &effective_path, opts, None, &json_tokens)
+                .map(|s| Box::new(s) as Box<dyn SlotSession>)
+        }
     }
 
     struct TinyFixtureLoader;
@@ -2817,6 +3067,7 @@ pub(crate) mod tests {
             disable_thinking: false,
             reasoning_budget: -1,
             lookup_index: None,
+            response_format: None,
         }
     }
 
@@ -3362,5 +3613,55 @@ pub(crate) mod tests {
                 .iter()
                 .any(|ev| matches!(ev, StreamEvent::ToolCallStart { .. }))
         );
+    }
+
+    #[test]
+    fn parked_sequence_cache_matches_longest_strict_prefix_and_evicts_lru() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct MockParked(&'static str);
+
+        // Capacity: 2 entries, 100 bytes.
+        let mut cache = ParkedSequenceCache::new(2, 100);
+        assert!(cache.is_enabled());
+
+        cache.insert(vec![1, 2, 3], 40, MockParked("short"));
+        cache.insert(vec![1, 2, 3, 4, 5], 40, MockParked("long"));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 80);
+
+        // Exact length match is not returned (need >= 1 suffix token for logits).
+        assert!(cache.match_longest_prefix(&[1, 2, 3]).is_none());
+
+        // Strict prefix match picks the longest matching prefix and promotes it to MRU.
+        let (hit, len) = cache
+            .match_longest_prefix(&[1, 2, 3, 4, 5, 6])
+            .expect("should match long prefix");
+        assert_eq!(*hit, MockParked("long"));
+        assert_eq!(len, 5);
+
+        // Adding a third entry evicts the LRU ("short", since "long" was just touched).
+        cache.insert(vec![9, 8], 40, MockParked("other"));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 80);
+        assert!(cache.match_longest_prefix(&[1, 2, 3, 99]).is_none());
+        assert_eq!(
+            cache.match_longest_prefix(&[1, 2, 3, 4, 5, 99]),
+            Some((&MockParked("long"), 5))
+        );
+
+        // Byte cap eviction: inserting 70 bytes evicts LRU ("other", 40B) so total <= 100B.
+        cache.insert(vec![7, 7], 70, MockParked("heavy"));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), 70);
+        assert_eq!(
+            cache.match_longest_prefix(&[7, 7, 1]),
+            Some((&MockParked("heavy"), 2))
+        );
+
+        // Disabled cache (0 entries) never stores anything.
+        let mut disabled = ParkedSequenceCache::<MockParked>::new(0, 100);
+        assert!(!disabled.is_enabled());
+        disabled.insert(vec![1, 2], 10, MockParked("nope"));
+        assert_eq!(disabled.len(), 0);
     }
 }

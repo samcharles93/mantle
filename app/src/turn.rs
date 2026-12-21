@@ -514,6 +514,30 @@ impl mantle_engine::d1::prompt::DecisionTokenizer for AppDecisionTokenizer<'_> {
     }
 }
 
+/// Builds the byte-level [`VocabTable`] once for a loaded tokenizer and stop
+/// token list so constrained decoding requests can share it.
+pub(crate) fn build_vocab_table(
+    tokenizer: &Tokenizer,
+    stop_tokens: &[i32],
+) -> Arc<mantle_decoding::constraint::VocabTable> {
+    let n = tokenizer.decoder_len();
+    let mut pieces = Vec::with_capacity(n);
+    for id in 0..n {
+        let bytes = u32::try_from(id)
+            .ok()
+            .and_then(|uid| tokenizer.decode_bytes(&[uid]).ok())
+            .unwrap_or_default();
+        pieces.push(bytes);
+    }
+    let eos_ids: Vec<usize> = stop_tokens
+        .iter()
+        .filter_map(|&id| usize::try_from(id).ok())
+        .collect();
+    Arc::new(mantle_decoding::constraint::VocabTable::new(
+        pieces, eos_ids,
+    ))
+}
+
 /// Model-loading options for `mantle serve` slots.
 #[derive(Clone, Debug)]
 pub(crate) struct ServeLoadOpts {
@@ -530,6 +554,8 @@ pub(crate) struct ServeLoadOpts {
     pub lookup: usize,
     pub lookup_index: Option<PathBuf>,
     pub prefix_cache_tokens: usize,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub max_parked_sequences: usize,
     pub specache: Option<crate::SpecacheCliOpts>,
 }
 

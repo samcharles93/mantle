@@ -20,8 +20,9 @@ use super::slots::{GenerateJob, GenerateOutcome, StreamEvent};
 use super::wire::{
     MantleRunMeta, MappedSseStream, StopInput, StreamEncoder, apply_tool_choice, collect_outcome,
     finish_reason_for, make_tool_call, message_content, normalize_optional_model, normalize_role,
-    normalize_tools, parse_reasoning_effort, parse_tool_arguments, resolve_tool_name,
-    sse_keepalive, tool_call_arguments_json, unix_timestamp_secs, validate_sampling,
+    normalize_tools, parse_reasoning_effort, parse_response_format_chat, parse_tool_arguments,
+    resolve_tool_name, sse_keepalive, tool_call_arguments_json, unix_timestamp_secs,
+    validate_sampling,
 };
 
 #[derive(Debug, Deserialize)]
@@ -46,6 +47,8 @@ pub(crate) struct ChatCompletionRequest {
     stop: Option<StopInput>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(default)]
+    response_format: Option<serde_json::Value>,
     #[serde(default)]
     stream: bool,
     #[serde(default)]
@@ -218,6 +221,7 @@ pub(crate) async fn create_chat_completion(
     let normalized_tools = normalize_tools(&req.tools)?;
     let tools = apply_tool_choice(normalized_tools, req.tool_choice.as_ref())?;
     let sampling = validate_sampling(req.temperature, req.top_p)?;
+    let response_format = parse_response_format_chat(req.response_format.as_ref())?;
     let (reasoning_effort, disable_thinking) =
         parse_reasoning_effort(req.reasoning_effort.as_deref());
     let max_output_tokens = req.max_completion_tokens.or(req.max_tokens);
@@ -241,6 +245,7 @@ pub(crate) async fn create_chat_completion(
         disable_thinking,
         reasoning_budget: -1,
         lookup_index,
+        response_format,
     };
 
     let mut stream = state.slots.generate(job)?;

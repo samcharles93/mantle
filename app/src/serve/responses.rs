@@ -24,9 +24,9 @@ use super::wire::{
     MantleRunMeta, MappedSseStream, StopInput, StreamEncoder, apply_instructions,
     apply_tool_choice, assistant_message_from_outcome, collect_outcome, extract_text_from_content,
     is_unsupported_media_type, make_tool_call, message_content, normalize_optional_model,
-    normalize_role, normalize_tools, parse_reasoning_effort, parse_tool_arguments,
-    resolve_tool_name, sse_keepalive, tool_call_arguments_json, unix_timestamp_secs,
-    validate_sampling,
+    normalize_role, normalize_tools, parse_reasoning_effort, parse_response_format_responses,
+    parse_tool_arguments, resolve_tool_name, sse_keepalive, tool_call_arguments_json,
+    unix_timestamp_secs, validate_sampling,
 };
 
 #[derive(Debug, Deserialize)]
@@ -53,6 +53,8 @@ pub(crate) struct CreateResponseRequest {
     stop: Option<StopInput>,
     #[serde(default)]
     reasoning: Option<ReasoningOptions>,
+    #[serde(default)]
+    text: Option<serde_json::Value>,
     #[serde(default = "default_store")]
     store: bool,
     #[serde(default)]
@@ -148,6 +150,7 @@ pub(crate) async fn create_response(
     let normalized_tools = normalize_tools(&req.tools)?;
     let tools = apply_tool_choice(normalized_tools, req.tool_choice.as_ref())?;
     let sampling = validate_sampling(req.temperature, req.top_p)?;
+    let response_format = parse_response_format_responses(req.text.as_ref())?;
     let (reasoning_effort, disable_thinking) =
         parse_reasoning_effort(req.reasoning.as_ref().and_then(|r| r.effort.as_deref()));
 
@@ -169,6 +172,7 @@ pub(crate) async fn create_response(
         disable_thinking,
         reasoning_budget: -1,
         lookup_index,
+        response_format,
     };
 
     let mut stream = state.slots.generate(job)?;

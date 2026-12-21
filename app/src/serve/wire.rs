@@ -11,6 +11,7 @@ use axum::response::sse::{Event, KeepAlive};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_core::Stream;
 use mantle_app::template::{self, Message, ToolCall, ToolCallFunction, Value};
+use mantle_decoding::constraint::JsonSchema;
 use mantle_engine::audio::{SAMPLE_RATE, decode_wav};
 use mantle_engine::multimodal::MediaInput;
 use serde::{Deserialize, Serialize};
@@ -190,6 +191,99 @@ pub(crate) fn validate_sampling(
         top_p,
         ..SamplerOverrides::default()
     })
+}
+
+/// Parses OpenAI Chat Completions `response_format` into a compiled [`JsonSchema`].
+pub(crate) fn parse_response_format_chat(
+    raw: Option<&serde_json::Value>,
+) -> Result<Option<JsonSchema>, ApiError> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let obj = val.as_object().ok_or_else(|| {
+        ApiError::invalid_request("invalid_request", "response_format must be a JSON object")
+    })?;
+    parse_format_object(obj, false)
+}
+
+/// Parses OpenAI Responses API `text` options (`text.format`) into a compiled [`JsonSchema`].
+pub(crate) fn parse_response_format_responses(
+    raw: Option<&serde_json::Value>,
+) -> Result<Option<JsonSchema>, ApiError> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let text_obj = val.as_object().ok_or_else(|| {
+        ApiError::invalid_request("invalid_request", "text must be a JSON object")
+    })?;
+    let Some(format_val) = text_obj.get("format") else {
+        return Ok(None);
+    };
+    if format_val.is_null() {
+        return Ok(None);
+    }
+    let format_obj = format_val.as_object().ok_or_else(|| {
+        ApiError::invalid_request("invalid_request", "text.format must be a JSON object")
+    })?;
+    parse_format_object(format_obj, true)
+}
+
+fn parse_format_object(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    allow_top_level_schema: bool,
+) -> Result<Option<JsonSchema>, ApiError> {
+    let ty = obj
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            ApiError::invalid_request(
+                "invalid_request",
+                "response format requires a string `type` field",
+            )
+        })?;
+    match ty {
+        "text" => Ok(None),
+        "json_object" => Ok(Some(JsonSchema::any_object())),
+        "json_schema" => {
+            let schema_holder = if allow_top_level_schema && obj.contains_key("schema") {
+                obj
+            } else {
+                obj.get("json_schema")
+                    .and_then(serde_json::Value::as_object)
+                    .ok_or_else(|| {
+                        ApiError::invalid_request(
+                            "invalid_request",
+                            "json_schema response format requires a `json_schema` object",
+                        )
+                    })?
+            };
+            if let Some(name) = schema_holder.get("name")
+                && name.as_str().map(str::trim).is_none_or(str::is_empty)
+            {
+                return Err(ApiError::invalid_request(
+                    "invalid_request",
+                    "json_schema.name must be a non-empty string",
+                ));
+            }
+            let schema_val = schema_holder.get("schema").ok_or_else(|| {
+                ApiError::invalid_request(
+                    "invalid_request",
+                    "json_schema response format requires a `schema` field",
+                )
+            })?;
+            let schema_str = serde_json::to_string(schema_val).map_err(|err| {
+                ApiError::invalid_request("invalid_request", format!("invalid schema: {err}"))
+            })?;
+            let schema = JsonSchema::parse(&schema_str).map_err(|err| {
+                ApiError::invalid_request("invalid_request", format!("invalid JSON schema: {err}"))
+            })?;
+            Ok(Some(schema))
+        }
+        other => Err(ApiError::invalid_request(
+            "invalid_request",
+            format!("unsupported response format type `{other}`"),
+        )),
+    }
 }
 
 /// Maps OpenAI message roles to template roles. `"developer"` maps to
