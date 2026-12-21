@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, State};
+use axum::http::HeaderMap;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use mantle_app::template::{Message, ToolCall, Value};
@@ -110,6 +111,7 @@ struct ResponseObject {
 /// `POST /v1/responses` handler.
 pub(crate) async fn create_response(
     State(state): State<ServeState>,
+    headers: HeaderMap,
     Json(req): Json<CreateResponseRequest>,
 ) -> Result<Response, ApiError> {
     let previous_response_id = req
@@ -152,9 +154,11 @@ pub(crate) async fn create_response(
     // Only the renderer needs a contiguous slice. Retained turns share their
     // message bodies even when a child replaces instructions or adds a call.
     let history = (req.store && state.store.capacity() > 0).then(|| messages.clone());
+    let model = normalize_optional_model(req.model);
+    let lookup_index = super::resolve_lookup_header(&state, &headers, model.as_deref()).await?;
     let job = GenerateJob {
         final_only: !req.stream,
-        model: normalize_optional_model(req.model),
+        model,
         messages: messages.into_iter().map(Arc::unwrap_or_clone).collect(),
         media: Arc::clone(&media),
         tools,
@@ -164,6 +168,7 @@ pub(crate) async fn create_response(
         reasoning_effort,
         disable_thinking,
         reasoning_budget: -1,
+        lookup_index,
     };
 
     let mut stream = state.slots.generate(job)?;
@@ -223,6 +228,7 @@ pub(crate) async fn create_response(
     stored_messages.push(Arc::new(assistant_message_from_outcome(&outcome)));
     state.store.insert(ResponseRecord {
         id: response_id,
+        created_at_unix: u64::try_from(created_at).unwrap_or(0),
         messages: stored_messages,
         media,
         response: payload_value,
@@ -850,6 +856,7 @@ impl StreamEncoder for ResponsesEncoder {
                     stored_messages.push(Arc::new(assistant_message_from_outcome(&outcome)));
                     self.meta.response_store.insert(ResponseRecord {
                         id: self.meta.id.clone(),
+                        created_at_unix: u64::try_from(self.meta.created_at).unwrap_or(0),
                         messages: stored_messages,
                         media: Arc::clone(&self.meta.media),
                         response: payload_value,

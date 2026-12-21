@@ -3,6 +3,7 @@
 pub(crate) mod chat;
 pub(crate) mod decide;
 pub(crate) mod error;
+pub(crate) mod lookup_cache;
 pub(crate) mod models;
 mod realtime;
 pub(crate) mod responses;
@@ -17,14 +18,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, State};
+use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::{ArgMatches, Args};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::turn::ServeLoadOpts;
 use crate::{config, paths, style, verify};
 
+use self::error::ApiError;
+use self::lookup_cache::LookupIndexCache;
 use self::models::{ModelCatalog, ResolvedModel};
 use self::slots::{ProductionLoader, SlotPool, SlotPoolConfig, SlotStatusSnapshot};
 use self::store::ResponseStore;
@@ -69,6 +73,23 @@ pub(crate) struct ServeArgs {
         help_heading = "Server"
     )]
     pub max_responses: usize,
+
+    /// Directory for persistent `<id>.json` response records
+    #[arg(
+        long = "response-store-dir",
+        value_name = "DIR",
+        help_heading = "Server"
+    )]
+    pub response_store_dir: Option<PathBuf>,
+
+    /// Expire stored responses after N seconds (0 disables)
+    #[arg(
+        long = "response-ttl-secs",
+        value_name = "SECS",
+        default_value_t = 0,
+        help_heading = "Server"
+    )]
+    pub response_ttl_secs: u64,
 
     /// Max queued requests per slot before returning 429
     #[arg(
@@ -224,6 +245,23 @@ pub(crate) struct ServeArgs {
     )]
     pub lookup_index: Option<PathBuf>,
 
+    /// Allowed parent directory for dynamic per-request lookup roots (repeatable)
+    #[arg(
+        long = "lookup-index-allow",
+        value_name = "DIR",
+        help_heading = "Performance"
+    )]
+    pub lookup_index_allow: Vec<PathBuf>,
+
+    /// Maximum cached per-repo lookup indexes in LRU order
+    #[arg(
+        long = "lookup-index-max-repos",
+        value_name = "N",
+        default_value_t = 8,
+        help_heading = "Performance"
+    )]
+    pub lookup_index_max_repos: usize,
+
     /// Shared prefix KV cache for CPU batch requests, in tokens (0 disables)
     ///
     /// Lets concurrent requests sharing a system prompt skip its prefill.
@@ -265,6 +303,84 @@ pub(crate) struct ServeState {
     pub catalog: Arc<ModelCatalog>,
     pub slots: Arc<SlotPool>,
     pub store: Arc<ResponseStore>,
+    pub lookup_enabled: bool,
+    pub lookup_cache: Arc<LookupIndexCache>,
+}
+
+/// HTTP header selecting a workspace root for per-turn prompt-lookup drafting.
+pub(crate) const LOOKUP_ROOT_HEADER: &str = "x-mantle-lookup-root";
+
+#[derive(Deserialize)]
+struct LookupIndexRequest {
+    path: String,
+    #[serde(default)]
+    refresh: bool,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Serialize)]
+struct LookupIndexResponse {
+    object: &'static str,
+    path: String,
+    model: String,
+    tokens: usize,
+    rebuilt: bool,
+}
+
+/// Resolves `X-Mantle-Lookup-Root` if present on a generation request.
+pub(crate) async fn resolve_lookup_header(
+    state: &ServeState,
+    headers: &HeaderMap,
+    model: Option<&str>,
+) -> Result<Option<Arc<mantle_engine::lookup::LookupIndex>>, ApiError> {
+    let Some(raw) = headers.get(LOOKUP_ROOT_HEADER) else {
+        return Ok(None);
+    };
+    if !state.lookup_enabled {
+        return Err(ApiError::invalid_request(
+            "lookup_disabled",
+            "prompt lookup is disabled (pass --lookup <N>)",
+        ));
+    }
+    let raw_str = raw.to_str().map_err(|_| {
+        ApiError::invalid_request("invalid_lookup_root", "X-Mantle-Lookup-Root must be UTF-8")
+    })?;
+    let canonical = state.lookup_cache.validate_root(raw_str)?;
+    let (index, _, _) = state
+        .slots
+        .resolve_lookup_index(model, canonical, false, &state.lookup_cache)
+        .await?;
+    Ok(Some(index))
+}
+
+async fn register_lookup_index(
+    State(state): State<ServeState>,
+    Json(req): Json<LookupIndexRequest>,
+) -> Result<Json<LookupIndexResponse>, ApiError> {
+    if !state.lookup_enabled {
+        return Err(ApiError::invalid_request(
+            "lookup_disabled",
+            "prompt lookup is disabled (pass --lookup <N>)",
+        ));
+    }
+    let canonical = state.lookup_cache.validate_root(&req.path)?;
+    let (index, model, rebuilt) = state
+        .slots
+        .resolve_lookup_index(
+            req.model.as_deref(),
+            canonical.clone(),
+            req.refresh,
+            &state.lookup_cache,
+        )
+        .await?;
+    Ok(Json(LookupIndexResponse {
+        object: "lookup_index",
+        path: canonical.display().to_string(),
+        model,
+        tokens: index.tokens_len(),
+        rebuilt,
+    }))
 }
 
 #[derive(Serialize)]
@@ -294,6 +410,7 @@ pub(crate) fn router(state: ServeState, max_body_bytes: usize) -> Router {
         .route("/v1/chat/completions", post(chat::create_chat_completion))
         .route("/v1/decisions", post(decide::create_decision))
         .route("/v1/systemone", post(decide::create_system_one))
+        .route("/v1/lookup-index", post(register_lookup_index))
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .with_state(state)
 }
@@ -463,6 +580,16 @@ pub(crate) fn run(
     });
     let idle_unload = (args.idle_unload > 0).then(|| Duration::from_secs(args.idle_unload));
 
+    let lookup_enabled = args.lookup > 0;
+    let mut allowed_lookup_roots = args.lookup_index_allow.clone();
+    if let Some(ref static_root) = args.lookup_index {
+        allowed_lookup_roots.push(static_root.clone());
+    }
+    let lookup_cache = Arc::new(LookupIndexCache::new(
+        args.lookup_index_max_repos,
+        allowed_lookup_roots,
+    ));
+
     let catalog = Arc::new(catalog);
     let slots = Arc::new(SlotPool::start(
         SlotPoolConfig {
@@ -476,12 +603,21 @@ pub(crate) fn run(
         Arc::clone(&catalog),
         Arc::new(ProductionLoader),
     )?);
-    let store = Arc::new(ResponseStore::new(args.max_responses));
+    let store = Arc::new(
+        ResponseStore::with_persistence(
+            args.max_responses,
+            args.response_store_dir.clone(),
+            args.response_ttl_secs,
+        )
+        .map_err(paths::Usage)?,
+    );
 
     let state = ServeState {
         catalog,
         slots: Arc::clone(&slots),
         store,
+        lookup_enabled,
+        lookup_cache,
     };
     let app = router(state, args.max_body_bytes);
 
@@ -567,6 +703,27 @@ mod tests {
             queue_limit: usize,
             max_body_bytes: usize,
         ) -> Self {
+            Self::start_configured(tag, loader, queue_limit, max_body_bytes, false, Vec::new())
+                .await
+        }
+
+        async fn start_with_lookup(
+            tag: &str,
+            loader: Arc<MockLoader>,
+            allowed_roots: Vec<PathBuf>,
+        ) -> Self {
+            Self::start_configured(tag, loader, 4, DEFAULT_MAX_BODY_BYTES, true, allowed_roots)
+                .await
+        }
+
+        async fn start_configured(
+            tag: &str,
+            loader: Arc<MockLoader>,
+            queue_limit: usize,
+            max_body_bytes: usize,
+            lookup_enabled: bool,
+            allowed_roots: Vec<PathBuf>,
+        ) -> Self {
             let dir = std::env::temp_dir()
                 .join(format!("mantle-serve-http-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -610,6 +767,8 @@ mod tests {
                 catalog,
                 slots,
                 store,
+                lookup_enabled,
+                lookup_cache: Arc::new(LookupIndexCache::new(8, allowed_roots)),
             };
             let app = router(state.clone(), max_body_bytes);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -2473,5 +2632,241 @@ mod tests {
 
             server.shutdown().await;
         });
+    }
+
+    async fn req_raw_with_headers(
+        addr: SocketAddr,
+        method: &'static str,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: Option<serde_json::Value>,
+    ) -> RawHttpResponse {
+        tokio::task::spawn_blocking(move || {
+            let mut stream = TcpStream::connect(addr).expect("connect");
+            let payload = body.map(|v| serde_json::to_vec(&v).unwrap());
+            let mut req =
+                format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+            for (k, v) in headers {
+                req.push_str(&format!("{k}: {v}\r\n"));
+            }
+            if let Some(ref bytes) = payload {
+                req.push_str(&format!(
+                    "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                    bytes.len()
+                ));
+            }
+            req.push_str("\r\n");
+            stream.write_all(req.as_bytes()).expect("write headers");
+            if let Some(ref bytes) = payload {
+                stream.write_all(bytes).expect("write body");
+            }
+            let mut reader = BufReader::new(stream);
+            let mut status_line = String::new();
+            reader.read_line(&mut status_line).expect("read status");
+            let status: u16 = status_line
+                .split_whitespace()
+                .nth(1)
+                .expect("status code")
+                .parse()
+                .expect("u16");
+            let mut resp_headers = BTreeMap::new();
+            let mut content_length: Option<usize> = None;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read header");
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    let key = k.trim().to_ascii_lowercase();
+                    let val = v.trim().to_string();
+                    if key == "content-length" {
+                        content_length = val.parse().ok();
+                    }
+                    resp_headers.insert(key, val);
+                }
+            }
+            let mut body_bytes = Vec::new();
+            if let Some(len) = content_length {
+                body_bytes.resize(len, 0);
+                reader.read_exact(&mut body_bytes).expect("read exact body");
+            } else {
+                reader.read_to_end(&mut body_bytes).expect("read body");
+            }
+            RawHttpResponse {
+                status,
+                headers: resp_headers,
+                body: String::from_utf8_lossy(&body_bytes).to_string(),
+            }
+        })
+        .await
+        .expect("http join")
+    }
+
+    #[test]
+    fn lookup_index_endpoint_and_header_selection() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let base = std::env::temp_dir()
+                .join(format!("mantle-serve-lookup-http-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let allowed = base.join("allowed");
+            let repo = allowed.join("repo");
+            let outside = base.join("outside");
+            std::fs::create_dir_all(&repo).expect("repo");
+            std::fs::create_dir_all(&outside).expect("outside");
+            std::fs::write(repo.join("code.txt"), "abcdab").expect("write");
+
+            // Disabled lookup returns 400 on /v1/lookup-index.
+            let disabled =
+                TestServer::start("lookup-disabled", Arc::new(MockLoader::new()), 4).await;
+            let res = req_raw(
+                disabled.addr,
+                "POST",
+                "/v1/lookup-index".to_string(),
+                Some(json!({"path": repo.to_string_lossy()})),
+            )
+            .await;
+            assert_eq!(res.status, 400);
+            disabled.shutdown().await;
+
+            // Enabled lookup validates allowlist, caches index, and populates GenerateJob.
+            let loader = Arc::new(MockLoader::new());
+            let recorded_jobs = Arc::clone(&loader.recorded_jobs);
+            let server =
+                TestServer::start_with_lookup("lookup-enabled", loader, vec![allowed.clone()])
+                    .await;
+
+            let forbidden = req_raw(
+                server.addr,
+                "POST",
+                "/v1/lookup-index".to_string(),
+                Some(json!({"path": outside.to_string_lossy()})),
+            )
+            .await;
+            assert_eq!(forbidden.status, 403);
+
+            let reg = req_raw(
+                server.addr,
+                "POST",
+                "/v1/lookup-index".to_string(),
+                Some(json!({"path": repo.to_string_lossy(), "refresh": false})),
+            )
+            .await;
+            assert_eq!(reg.status, 200, "{}", reg.body);
+            let reg_json: serde_json::Value = serde_json::from_str(&reg.body).unwrap();
+            assert_eq!(reg_json["rebuilt"], true);
+            assert_eq!(reg_json["tokens"], 6);
+
+            let chat = req_raw_with_headers(
+                server.addr,
+                "POST",
+                "/v1/chat/completions".to_string(),
+                vec![(
+                    "X-Mantle-Lookup-Root".to_string(),
+                    repo.to_string_lossy().to_string(),
+                )],
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "messages": [{"role": "user", "content": "hi"}]
+                })),
+            )
+            .await;
+            assert_eq!(chat.status, 200, "{}", chat.body);
+
+            let resp = req_raw_with_headers(
+                server.addr,
+                "POST",
+                "/v1/responses".to_string(),
+                vec![(
+                    "X-Mantle-Lookup-Root".to_string(),
+                    repo.to_string_lossy().to_string(),
+                )],
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "input": "hi"
+                })),
+            )
+            .await;
+            assert_eq!(resp.status, 200, "{}", resp.body);
+
+            // Turn without header passes lookup_index: None.
+            let plain = req_raw(
+                server.addr,
+                "POST",
+                "/v1/chat/completions".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "messages": [{"role": "user", "content": "hi"}]
+                })),
+            )
+            .await;
+            assert_eq!(plain.status, 200);
+
+            {
+                let jobs = recorded_jobs.lock().unwrap();
+                assert_eq!(jobs.len(), 3);
+                assert!(jobs[0].lookup_index.is_some());
+                assert!(jobs[1].lookup_index.is_some());
+                assert!(jobs[2].lookup_index.is_none());
+            }
+
+            server.shutdown().await;
+            let _ = std::fs::remove_dir_all(&base);
+        });
+    }
+
+    #[test]
+    fn cli_parses_store_and_lookup_cache_flags_with_env_scrubbed() {
+        use clap::Parser;
+        // Scrub MANTLE_* env vars so ambient environment cannot affect parsing.
+        let saved: Vec<(String, String)> = std::env::vars()
+            .filter(|(k, _)| k.starts_with("MANTLE_"))
+            .collect();
+        for (k, _) in &saved {
+            unsafe {
+                std::env::remove_var(k);
+            }
+        }
+        let parsed = crate::Cli::try_parse_from([
+            "mantle",
+            "serve",
+            "--response-store-dir",
+            "/tmp/resp-store",
+            "--response-ttl-secs",
+            "120",
+            "--lookup",
+            "4",
+            "--lookup-index-allow",
+            "/tmp/a",
+            "--lookup-index-allow",
+            "/tmp/b",
+            "--lookup-index-max-repos",
+            "16",
+        ])
+        .expect("parse serve flags");
+        for (k, v) in saved {
+            unsafe {
+                std::env::set_var(k, v);
+            }
+        }
+        let Some(crate::Commands::Serve(args)) = parsed.command else {
+            panic!("expected serve command");
+        };
+        assert_eq!(
+            args.response_store_dir.as_deref(),
+            Some(Path::new("/tmp/resp-store"))
+        );
+        assert_eq!(args.response_ttl_secs, 120);
+        assert_eq!(
+            args.lookup_index_allow,
+            vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
+        );
+        assert_eq!(args.lookup_index_max_repos, 16);
     }
 }

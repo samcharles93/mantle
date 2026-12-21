@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
+use axum::http::HeaderMap;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use mantle_app::template::{Message, ToolCall, Value};
@@ -202,6 +203,7 @@ struct ChatCompletionChunk {
 /// `POST /v1/chat/completions` handler.
 pub(crate) async fn create_chat_completion(
     State(state): State<ServeState>,
+    headers: HeaderMap,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Result<Response, ApiError> {
     if req.messages.is_empty() {
@@ -223,10 +225,12 @@ pub(crate) async fn create_chat_completion(
         .stream_options
         .as_ref()
         .is_some_and(|opts| opts.include_usage);
+    let model = normalize_optional_model(req.model);
+    let lookup_index = super::resolve_lookup_header(&state, &headers, model.as_deref()).await?;
 
     let job = GenerateJob {
         final_only: !req.stream,
-        model: normalize_optional_model(req.model),
+        model,
         messages,
         media,
         tools,
@@ -236,6 +240,7 @@ pub(crate) async fn create_chat_completion(
         reasoning_effort,
         disable_thinking,
         reasoning_budget: -1,
+        lookup_index,
     };
 
     let mut stream = state.slots.generate(job)?;

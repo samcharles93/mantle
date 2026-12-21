@@ -113,6 +113,7 @@ pub(crate) struct GenerateJob {
     pub reasoning_effort: Option<String>,
     pub disable_thinking: bool,
     pub reasoning_budget: i32,
+    pub lookup_index: Option<Arc<mantle_engine::lookup::LookupIndex>>,
 }
 
 /// Incremental and terminal events produced by one [`GenerateJob`].
@@ -292,6 +293,9 @@ pub(crate) trait SlotSession {
     fn model_id(&self) -> &str;
     fn backend_name(&self) -> &'static str;
     fn context_limit(&self) -> usize;
+    fn tokenizer(&self) -> Option<&Arc<mantle_tokenizer::Tokenizer>> {
+        None
+    }
     fn batch_capacity(&mut self) -> usize {
         0
     }
@@ -367,10 +371,18 @@ impl SlotLoader for ProductionLoader {
     ) -> Result<Box<dyn SlotSession>, ApiError> {
         let loaded = turn::load_for_serve(path, opts)
             .map_err(|err| ApiError::from_load_error(format!("load {model_id}: {err}")))?;
+        let default_lookup_index = match (opts.lookup_index.as_deref(), opts.lookup) {
+            (Some(dir), n) if n > 0 => crate::lookup_index::build(dir, &loaded.tokenizer)
+                .ok()
+                .map(Arc::new),
+            _ => None,
+        };
         Ok(Box::new(LoadedSession {
             model_id: model_id.to_string(),
             loaded,
             prefix_cache: PrefixCache::new(opts.prefix_cache_tokens),
+            default_lookup_index,
+            has_dynamic_lookup: false,
         }))
     }
 }
@@ -380,6 +392,8 @@ struct LoadedSession {
     loaded: Loaded,
     /// Shared prefix KV for concurrent CPU batch sequences.
     prefix_cache: PrefixCache,
+    default_lookup_index: Option<Arc<mantle_engine::lookup::LookupIndex>>,
+    has_dynamic_lookup: bool,
 }
 
 fn render_job(loaded: &Loaded, job: &GenerateJob) -> Result<crate::RenderedPrompt, ApiError> {
@@ -689,6 +703,10 @@ impl SlotSession for LoadedSession {
         self.loaded.turns.context_limit()
     }
 
+    fn tokenizer(&self) -> Option<&Arc<mantle_tokenizer::Tokenizer>> {
+        Some(&self.loaded.tokenizer)
+    }
+
     fn batch_capacity(&mut self) -> usize {
         match self.loaded.turns.batch_driver_mut() {
             Some(BatchDriver::Cpu(m)) if ContinuousBatcher::supports(m) => {
@@ -716,6 +734,15 @@ impl SlotSession for LoadedSession {
         cancel: &AtomicBool,
         emit: &mut dyn FnMut(StreamEvent),
     ) -> Result<GenerateOutcome, ApiError> {
+        if let Some(ref idx) = job.lookup_index {
+            self.loaded.turns.set_lookup_index(Some(Arc::clone(idx)));
+            self.has_dynamic_lookup = true;
+        } else if self.has_dynamic_lookup {
+            self.loaded
+                .turns
+                .set_lookup_index(self.default_lookup_index.clone());
+            self.has_dynamic_lookup = false;
+        }
         let mut rendered = render_job(&self.loaded, job)?;
         let default_seed = crate::random_seed();
         let sampler = Sampler::new(build_sampler_config(
@@ -1385,6 +1412,8 @@ pub(crate) struct SlotPoolConfig {
     pub queue_limit: usize,
 }
 
+pub(crate) type ResolvedLookupIndex = (Arc<mantle_engine::lookup::LookupIndex>, String, bool);
+
 enum WorkerCommand {
     Generate {
         target: ResolvedModel,
@@ -1401,6 +1430,13 @@ enum WorkerCommand {
         target: ResolvedModel,
         job: SystemOneJob,
         reply: oneshot::Sender<Result<SystemOneOutcome, ApiError>>,
+    },
+    LookupIndex {
+        target: ResolvedModel,
+        root: PathBuf,
+        refresh: bool,
+        cache: Arc<super::lookup_cache::LookupIndexCache>,
+        reply: oneshot::Sender<Result<ResolvedLookupIndex, ApiError>>,
     },
 }
 
@@ -1631,6 +1667,31 @@ impl SlotPool {
         })?
     }
 
+    /// Resolves (or builds/refreshes) a per-repo [`LookupIndex`] using the
+    /// Main Slot's loaded model tokenizer.
+    pub(crate) async fn resolve_lookup_index(
+        &self,
+        model: Option<&str>,
+        root: PathBuf,
+        refresh: bool,
+        cache: &Arc<super::lookup_cache::LookupIndexCache>,
+    ) -> Result<ResolvedLookupIndex, ApiError> {
+        let normalized = model.map(str::trim).filter(|s| !s.is_empty());
+        let target = self.resolve_main_target(normalized)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let cmd = WorkerCommand::LookupIndex {
+            target,
+            root,
+            refresh,
+            cache: Arc::clone(cache),
+            reply: reply_tx,
+        };
+        send_bounded(&self.main_tx, cmd, "main")?;
+        reply_rx.await.map_err(|_| {
+            ApiError::service_unavailable("slot_unavailable", "worker terminated before replying")
+        })?
+    }
+
     /// Closes worker channels and joins all worker threads cleanly.
     pub(crate) fn shutdown(&self) {
         if let Ok(mut guard) = self.main_tx.lock() {
@@ -1756,7 +1817,7 @@ fn run_decide_worker(
                 });
                 let _ = reply.send(outcome);
             }
-            WorkerCommand::Generate { .. } => {}
+            WorkerCommand::Generate { .. } | WorkerCommand::LookupIndex { .. } => {}
         }
     }
 
@@ -1910,6 +1971,31 @@ fn run_main_worker(
                 });
                 let _ = reply.send(outcome);
             }
+            WorkerCommand::LookupIndex {
+                target,
+                root,
+                refresh,
+                cache,
+                reply,
+            } => {
+                if let Err(err) = ensure_loaded(&mut active, &target, &opts, &loader, &status) {
+                    let _ = reply.send(Err(err));
+                    continue;
+                }
+                let session = active.as_deref().expect("active session loaded");
+                let res = match session.tokenizer() {
+                    Some(tok) => {
+                        let model_id = session.model_id().to_string();
+                        cache
+                            .get_or_build(&root, &model_id, tok, refresh)
+                            .map(|(idx, rebuilt)| (idx, model_id, rebuilt))
+                    }
+                    None => Err(ApiError::internal(
+                        "loaded session does not expose a tokenizer",
+                    )),
+                };
+                let _ = reply.send(res);
+            }
         }
     }
 
@@ -2011,6 +2097,7 @@ pub(crate) mod tests {
         recorded_decides: Arc<Mutex<Vec<DecideJob>>>,
         recorded_system_one: Arc<Mutex<Vec<SystemOneJob>>>,
         last_prompt_tokens: Vec<String>,
+        tokenizer: Arc<mantle_tokenizer::Tokenizer>,
     }
 
     impl Drop for MockSession {
@@ -2033,6 +2120,10 @@ pub(crate) mod tests {
 
         fn context_limit(&self) -> usize {
             2048
+        }
+
+        fn tokenizer(&self) -> Option<&Arc<mantle_tokenizer::Tokenizer>> {
+            Some(&self.tokenizer)
         }
 
         fn execute_generate(
@@ -2233,6 +2324,13 @@ pub(crate) mod tests {
                 recorded_decides: Arc::clone(&self.recorded_decides),
                 recorded_system_one: Arc::clone(&self.recorded_system_one),
                 last_prompt_tokens: Vec::new(),
+                tokenizer: Arc::new(
+                    mantle_tokenizer::Tokenizer::from_slices(
+                        br#"{"version":"1.0","model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"d":3,"e":4,"f":5},"merges":[]}}"#,
+                        b"",
+                    )
+                    .expect("mock tokenizer"),
+                ),
             }))
         }
     }
@@ -2658,7 +2756,7 @@ pub(crate) mod tests {
         );
         if opts.lookup > 0 {
             live.set_lookup(Some(mantle_engine::lookup::PromptLookup::new(opts.lookup)));
-            live.set_lookup_index(lookup_index);
+            turn::Turns::set_lookup_index(&mut live, lookup_index);
         }
         let loaded = Loaded {
             turns: Box::new(live),
@@ -2679,6 +2777,8 @@ pub(crate) mod tests {
             model_id: model_id.to_string(),
             loaded,
             prefix_cache: PrefixCache::new(opts.prefix_cache_tokens),
+            default_lookup_index: None,
+            has_dynamic_lookup: false,
         })
     }
 
@@ -2716,6 +2816,7 @@ pub(crate) mod tests {
             reasoning_effort: None,
             disable_thinking: false,
             reasoning_budget: -1,
+            lookup_index: None,
         }
     }
 

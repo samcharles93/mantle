@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use mantle_engine::lookup::LookupIndex;
 use mantle_tokenizer::Tokenizer;
@@ -10,16 +11,39 @@ use mantle_tokenizer::Tokenizer;
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const BINARY_PROBE_BYTES: usize = 8 * 1024;
 
+/// Lightweight directory freshness stamp used to detect modified files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DirStamp {
+    pub file_count: usize,
+    pub max_mtime: Option<SystemTime>,
+}
+
+/// Walk `dir` in sorted order and compute its freshness stamp.
+pub(crate) fn dir_stamp(dir: &Path) -> Result<DirStamp, String> {
+    let root = canonical_dir(dir)?;
+    let mut visited = HashSet::from([root.clone()]);
+    let mut stamp = DirStamp::default();
+    visit_dir(&root, &root, &mut visited, &mut |path| {
+        if let Ok(meta) = fs::metadata(path) {
+            stamp.file_count += 1;
+            if let Ok(mtime) = meta.modified() {
+                stamp.max_mtime = Some(match stamp.max_mtime {
+                    Some(prev) => prev.max(mtime),
+                    None => mtime,
+                });
+            }
+        }
+        Ok(true)
+    })?;
+    Ok(stamp)
+}
+
 /// Walk `dir` in sorted order and index the text files that fit.
 pub(crate) fn build(dir: &Path, tokenizer: &Tokenizer) -> Result<LookupIndex, String> {
     build_into(LookupIndex::new(), dir, tokenizer)
 }
 
-fn build_into(
-    mut index: LookupIndex,
-    dir: &Path,
-    tokenizer: &Tokenizer,
-) -> Result<LookupIndex, String> {
+fn canonical_dir(dir: &Path) -> Result<PathBuf, String> {
     let root = dir
         .canonicalize()
         .map_err(|err| format!("lookup index: {}: {err}", dir.display()))?;
@@ -29,17 +53,27 @@ fn build_into(
             dir.display()
         ));
     }
+    Ok(root)
+}
+
+fn build_into(
+    mut index: LookupIndex,
+    dir: &Path,
+    tokenizer: &Tokenizer,
+) -> Result<LookupIndex, String> {
+    let root = canonical_dir(dir)?;
     let mut visited = HashSet::from([root.clone()]);
-    walk(&mut index, &root, &root, tokenizer, &mut visited)?;
+    visit_dir(&root, &root, &mut visited, &mut |path| {
+        add_file(&mut index, path, tokenizer)
+    })?;
     Ok(index)
 }
 
-fn walk(
-    index: &mut LookupIndex,
+fn visit_dir(
     dir: &Path,
     root: &Path,
-    tokenizer: &Tokenizer,
     visited: &mut HashSet<PathBuf>,
+    on_file: &mut dyn FnMut(&Path) -> Result<bool, String>,
 ) -> Result<bool, String> {
     let mut entries = fs::read_dir(dir)
         .map_err(|err| format!("lookup index: {}: {err}", dir.display()))?
@@ -67,18 +101,18 @@ fn walk(
             };
             if meta.is_dir() {
                 if visited.insert(resolved.clone())
-                    && !walk(index, &resolved, root, tokenizer, visited)?
+                    && !visit_dir(&resolved, root, visited, on_file)?
                 {
                     return Ok(false);
                 }
-            } else if meta.is_file() && !add_file(index, &resolved, tokenizer)? {
+            } else if meta.is_file() && !on_file(&resolved)? {
                 return Ok(false);
             }
         } else if file_type.is_dir() {
-            if visited.insert(path.clone()) && !walk(index, &path, root, tokenizer, visited)? {
+            if visited.insert(path.clone()) && !visit_dir(&path, root, visited, on_file)? {
                 return Ok(false);
             }
-        } else if file_type.is_file() && !add_file(index, &path, tokenizer)? {
+        } else if file_type.is_file() && !on_file(&path)? {
             return Ok(false);
         }
     }

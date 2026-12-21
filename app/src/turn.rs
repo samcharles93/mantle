@@ -233,6 +233,7 @@ pub(crate) trait Turns {
     ) -> Result<Option<mantle_engine::generate::LookupAdvance>, String> {
         Ok(None)
     }
+    fn set_lookup_index(&mut self, _index: Option<Arc<mantle_engine::lookup::LookupIndex>>) {}
     #[cfg(test)]
     fn cascade_stats(&self) -> mantle_engine::generate::CascadeStats {
         mantle_engine::generate::CascadeStats::default()
@@ -298,14 +299,6 @@ impl<M: Backend> Live<M> {
     #[cfg(test)]
     pub(crate) fn set_lookup(&mut self, lookup: Option<PromptLookup>) {
         self.session.set_lookup(lookup);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_lookup_index(
-        &mut self,
-        index: Option<Arc<mantle_engine::lookup::LookupIndex>>,
-    ) {
-        self.session.set_lookup_index(index);
     }
 }
 
@@ -408,6 +401,9 @@ impl<M: Backend> Turns for Live<M> {
         self.session.advance_lookup(anchor, max_draft, sampler)
     }
 
+    fn set_lookup_index(&mut self, index: Option<Arc<mantle_engine::lookup::LookupIndex>>) {
+        self.session.set_lookup_index(index);
+    }
     #[cfg(test)]
     fn cascade_stats(&self) -> mantle_engine::generate::CascadeStats {
         self.session.cascade_stats()
