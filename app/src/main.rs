@@ -1404,9 +1404,6 @@ fn cpu_only(cli: &RunArgs) -> Option<&'static str> {
     if cli.draft_model.is_some() {
         return Some("--draft-model runs on the CPU backend only");
     }
-    if !cli.image.is_empty() || !cli.video.is_empty() {
-        return Some("image and video prompts run on the CPU backend only");
-    }
     None
 }
 
@@ -2506,13 +2503,18 @@ mod tests {
     }
 
     #[test]
-    fn only_visual_media_requires_the_cpu_backend() {
+    fn only_draft_model_requires_the_cpu_backend() {
         let audio = run_args(&["--backend", "cuda", "--audio", "a.wav"]);
         assert_eq!(cpu_only(&audio), None);
-        let args = run_args(&["--backend", "cuda", "--image", "a.png"]);
+        let image = run_args(&["--backend", "cuda", "--image", "a.png"]);
+        assert_eq!(cpu_only(&image), None);
+        let video = run_args(&["--backend", "cuda", "--video", "clips"]);
+        assert_eq!(cpu_only(&video), None);
+
+        let draft = run_args(&["--backend", "cuda", "--draft-model", "draft.mcf"]);
         let container = dummy_container();
         let error = load_engine(
-            &bench_request(&args, &TokenizerPaths::default()),
+            &bench_request(&draft, &TokenizerPaths::default()),
             &container,
             &LoadOptions::default(),
         )
@@ -2521,7 +2523,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("image and video prompts run on the CPU backend only"),
+                .contains("--draft-model runs on the CPU backend only"),
             "{error}"
         );
     }

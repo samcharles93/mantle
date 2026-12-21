@@ -107,9 +107,9 @@ impl Backend for mantle_cuda::DeviceModel {
         &self,
         media: &MediaInput,
         tokens: &[i32],
-        _encode: &mut dyn FnMut(&str) -> Result<Vec<i32>, String>,
+        encode: &mut dyn FnMut(&str) -> Result<Vec<i32>, String>,
     ) -> Result<ExpandedPrompt, String> {
-        self.expand_audio_prompt(media, tokens)
+        self.expand_media_prompt(media, tokens, encode)
     }
 
     fn batch_driver_mut(&mut self) -> Option<BatchDriver<'_>> {
