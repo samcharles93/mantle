@@ -3,6 +3,7 @@
 
 pub mod defs;
 pub mod exec;
+pub mod mcp;
 pub mod parse;
 
 use std::fmt;

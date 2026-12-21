@@ -406,12 +406,22 @@ fn banner(loaded: &Loaded, agent: &AgentConfig) -> String {
         .specache
         .map_or_else(String::new, |sc| format!(" · {}", sc.banner_label()));
     if agent.enabled() {
+        let mut tool_summary = agent.tools.summary();
+        if let Some(mcp) = &agent.mcp {
+            let mcp_summary = mcp.summary();
+            if !mcp_summary.is_empty() {
+                if !tool_summary.is_empty() {
+                    tool_summary.push_str(", ");
+                }
+                tool_summary.push_str(&mcp_summary);
+            }
+        }
         format!(
             "{} · {} · ctx {}{specache} · tools: {} · /help for commands",
             loaded.name,
             loaded.backend,
             loaded.turns.context_limit(),
-            agent.tools.summary()
+            tool_summary
         )
     } else {
         format!(
@@ -1054,6 +1064,7 @@ mod tests {
                 workdir: std::env::temp_dir(),
                 max_turns: 4,
                 confirm: false,
+                mcp: None,
             },
         )
         .expect("converse");
@@ -1340,6 +1351,7 @@ mod tests {
                 workdir: dir.clone(),
                 max_turns: 4,
                 confirm: false,
+                mcp: None,
             },
         )
         .expect("converse");
@@ -1370,6 +1382,7 @@ mod tests {
                 workdir: dir.clone(),
                 max_turns: 4,
                 confirm: false,
+                mcp: None,
             },
         )
         .expect("converse");
@@ -1401,6 +1414,7 @@ mod tests {
                 workdir: dir.clone(),
                 max_turns: 4,
                 confirm: false,
+                mcp: None,
             },
         )
         .expect("converse");
@@ -1426,6 +1440,7 @@ mod tests {
             workdir: PathBuf::from("."),
             max_turns: 4,
             confirm: false,
+            mcp: None,
         };
         let no_tpl = crate::turn::tests::run_args(&["--no-template"]);
         let err = apply_tools_command("on", &no_tpl, &mut agent).unwrap_err();
@@ -1494,6 +1509,7 @@ mod tests {
                 workdir: dir.clone(),
                 max_turns: 4,
                 confirm: false,
+                mcp: None,
             },
         )
         .expect("converse");
@@ -1556,6 +1572,7 @@ mod tests {
                 workdir: std::env::temp_dir(),
                 max_turns: 4,
                 confirm: false,
+                mcp: None,
             },
         )
         .expect("converse");

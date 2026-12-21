@@ -8,10 +8,12 @@
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use mantle_app::template::{Message, ToolCall, Value};
+use mantle_app::tools::mcp::{self, McpRegistry};
 use mantle_app::tools::parse::parse_tool_calls;
 use mantle_app::tools::{self, ToolName, ToolResult, ToolSet};
 use mantle_engine::multimodal::MediaInput;
@@ -35,11 +37,46 @@ pub(crate) struct AgentConfig {
     pub max_turns: usize,
     /// Ask for `[y/N]` confirmation on stderr before executing each tool call.
     pub confirm: bool,
+    /// Connected MCP servers and their discovered tools.
+    pub mcp: Option<Arc<McpRegistry>>,
 }
 
 impl AgentConfig {
     pub(crate) fn enabled(&self) -> bool {
-        !self.tools.is_empty()
+        !self.tools.is_empty() || self.mcp.as_ref().is_some_and(|m| !m.is_empty())
+    }
+
+    pub(crate) fn tool_definitions(&self) -> Vec<Value> {
+        let mut defs = self.tools.definitions();
+        if let Some(mcp) = &self.mcp {
+            defs.extend(mcp.definitions());
+        }
+        defs
+    }
+
+    pub(crate) fn system_guidance(&self) -> String {
+        let mut parts = Vec::new();
+        let builtin = self.tools.system_guidance(&self.workdir);
+        if !builtin.is_empty() {
+            parts.push(builtin);
+        }
+        if let Some(mcp) = &self.mcp {
+            let mcp_guidance = mcp.system_guidance();
+            if !mcp_guidance.is_empty() {
+                parts.push(mcp_guidance);
+            }
+        }
+        parts.join("\n")
+    }
+
+    pub(crate) fn execute_tool(&self, name: &str, args: Option<&Value>) -> ToolResult {
+        if mcp::is_mcp_tool_name(name) {
+            return match &self.mcp {
+                Some(mcp) => mcp.execute(name, args),
+                None => ToolResult::err(format!("MCP tool `{name}` is not enabled")),
+            };
+        }
+        tools::execute(&self.tools, &self.workdir, name, args)
     }
 }
 
@@ -146,6 +183,7 @@ fn call_needs_confirm(tool_name: &str, confirm_all: bool, yes: bool, interactive
         return false;
     }
     ToolName::from_name(tool_name).is_some_and(ToolName::is_mutating)
+        || mcp::is_mcp_tool_name(tool_name)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -225,8 +263,8 @@ fn run_turn_with_budgets(
         });
     }
 
-    let tool_defs = agent.tools.definitions();
-    let guidance = agent.tools.system_guidance(&agent.workdir);
+    let tool_defs = agent.tool_definitions();
+    let guidance = agent.system_guidance();
     let mut next_id = next_tool_call_id(messages);
     let mut tool_rounds = 0usize;
     let mut compactions = 0usize;
@@ -458,6 +496,7 @@ fn run_turn_with_budgets(
         });
         let has_mutating = parsed.calls.iter().any(|call| {
             ToolName::from_name(&call.function.name).is_some_and(ToolName::is_mutating)
+                || mcp::is_mcp_tool_name(&call.function.name)
         });
 
         let mut cancelled_mid_tools = false;
@@ -483,12 +522,8 @@ fn run_turn_with_budgets(
                         break;
                     }
                     match decision {
-                        ConfirmOutcome::Yes => tools::execute(
-                            &agent.tools,
-                            &agent.workdir,
-                            &call.function.name,
-                            call.function.arguments.as_ref(),
-                        ),
+                        ConfirmOutcome::Yes => agent
+                            .execute_tool(&call.function.name, call.function.arguments.as_ref()),
                         ConfirmOutcome::No => ToolResult::err("declined by user"),
                         ConfirmOutcome::Eof => {
                             messages.truncate(round_checkpoint);
@@ -498,12 +533,7 @@ fn run_turn_with_budgets(
                     }
                 } else {
                     style::tool_call(&call_summary);
-                    tools::execute(
-                        &agent.tools,
-                        &agent.workdir,
-                        &call.function.name,
-                        call.function.arguments.as_ref(),
-                    )
+                    agent.execute_tool(&call.function.name, call.function.arguments.as_ref())
                 };
                 if cancel.load(Ordering::SeqCst) {
                     cancelled_mid_tools = true;
@@ -529,12 +559,7 @@ fn run_turn_with_budgets(
                 style::tool_call(&call_summary);
             }
             let results = run_tool_round(&parsed.calls, cancel, tool_round_concurrency(), |call| {
-                tools::execute(
-                    &agent.tools,
-                    &agent.workdir,
-                    &call.function.name,
-                    call.function.arguments.as_ref(),
-                )
+                agent.execute_tool(&call.function.name, call.function.arguments.as_ref())
             });
             if let Some(results) = results {
                 for (call, result) in parsed.calls.iter().zip(results) {
@@ -1178,6 +1203,7 @@ pub(crate) mod tests {
             workdir,
             max_turns,
             confirm,
+            mcp: None,
         }
     }
 
@@ -1717,6 +1743,7 @@ pub(crate) mod tests {
             workdir: PathBuf::from("."),
             max_turns: 0,
             confirm: false,
+            mcp: None,
         };
         let cancel = AtomicBool::new(false);
         let mut messages = vec![crate::user_message("Explain", &MediaInput::default())];
@@ -1809,6 +1836,7 @@ pub(crate) mod tests {
             workdir: dir.clone(),
             max_turns: 4,
             confirm: false,
+            mcp: None,
         };
         let mut msgs_plain = vec![crate::user_message("Hi", &MediaInput::default())];
         run_turn_with_hooks(
@@ -2367,6 +2395,7 @@ pub(crate) mod tests {
             workdir: dir.clone(),
             max_turns: 4,
             confirm: false,
+            mcp: None,
         };
         let cancel = AtomicBool::new(false);
         let mut prompts = Vec::new();
@@ -2429,5 +2458,46 @@ pub(crate) mod tests {
         assert!(prompts_yes.is_empty());
         assert_eq!(std::fs::read_to_string(dir.join("out2.txt")).unwrap(), "yo");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_tools_require_confirmation_by_default_and_execute_when_approved() {
+        use mantle_app::tools::mcp::McpServerConfig;
+
+        assert!(call_needs_confirm("mcp__demo__ping", false, false, true));
+        assert!(!call_needs_confirm("mcp__demo__ping", false, true, true));
+        assert!(!call_needs_confirm("mcp__demo__ping", false, false, false));
+        assert!(call_needs_confirm("mcp__demo__ping", true, true, false));
+
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{"protocolVersion":"2024-11-05","capabilities":{}}}), flush=True)
+    elif m == "tools/list":
+        print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{"tools":[{"name":"ping","description":"Ping","inputSchema":{"type":"object","properties":{}}}]}}), flush=True)
+    elif m == "tools/call":
+        print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{"content":[{"type":"text","text":"pong"}],"isError":False}}), flush=True)
+"#;
+        let cfg = McpServerConfig::new(
+            "demo",
+            "python3",
+            vec!["-u".to_string(), "-c".to_string(), script.to_string()],
+        );
+        let registry = Arc::new(McpRegistry::connect_all(&[cfg]).expect("connect"));
+        let agent = AgentConfig {
+            tools: ToolSet::none(),
+            workdir: PathBuf::from("."),
+            max_turns: 4,
+            confirm: false,
+            mcp: Some(registry),
+        };
+        assert!(agent.enabled());
+        assert_eq!(agent.tool_definitions().len(), 1);
+        let res = agent.execute_tool("mcp__demo__ping", None);
+        assert!(!res.is_error);
+        assert_eq!(res.output, "pong");
     }
 }

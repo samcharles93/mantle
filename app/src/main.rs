@@ -415,6 +415,14 @@ struct RunArgs {
     #[arg(long = "workdir", value_name = "DIR", help_heading = TOOLS)]
     workdir: Option<PathBuf>,
 
+    /// Connect a stdio MCP server (`NAME=CMD [ARGS...]`); repeatable
+    #[arg(long = "mcp-server", value_name = "NAME=CMD", help_heading = TOOLS)]
+    mcp_server: Vec<String>,
+
+    /// Load MCP server definitions from a JSON config file (`{"mcpServers": {...}}`)
+    #[arg(long = "mcp-config", value_name = "PATH", help_heading = TOOLS)]
+    mcp_config: Option<PathBuf>,
+
     /// Image (PNG/JPEG) to attach; repeatable
     #[arg(long = "image", help_heading = MEDIA)]
     image: Vec<PathBuf>,
@@ -1173,7 +1181,30 @@ fn resolve_run_models(
     Ok(models)
 }
 
-/// Resolves `--agent`, `--tools`, `--workdir`, `--confirm` and
+/// Resolves `--mcp-config` and `--mcp-server` into deduplicated server configs.
+fn resolve_mcp_configs(
+    cli: &RunArgs,
+) -> Result<Vec<mantle_app::tools::mcp::McpServerConfig>, Box<dyn std::error::Error>> {
+    use mantle_app::tools::mcp::{load_mcp_config, parse_server_spec};
+    use std::collections::BTreeSet;
+
+    let mut configs = Vec::new();
+    if let Some(path) = &cli.mcp_config {
+        configs.extend(load_mcp_config(path).map_err(paths::Usage)?);
+    }
+    for spec in &cli.mcp_server {
+        configs.push(parse_server_spec(spec).map_err(paths::Usage)?);
+    }
+    let mut seen = BTreeSet::new();
+    for cfg in &configs {
+        if !seen.insert(cfg.name.clone()) {
+            return Err(paths::Usage(format!("duplicate MCP server name `{}`", cfg.name)).into());
+        }
+    }
+    Ok(configs)
+}
+
+/// Resolves `--agent`, `--tools`, `--mcp-*`, `--workdir`, `--confirm` and
 /// `--max-tool-turns` into an [`agent::AgentConfig`].
 fn resolve_agent_config(cli: &RunArgs) -> Result<agent::AgentConfig, Box<dyn std::error::Error>> {
     let tools = match (&cli.tools, cli.agent) {
@@ -1181,15 +1212,17 @@ fn resolve_agent_config(cli: &RunArgs) -> Result<agent::AgentConfig, Box<dyn std
         (None, true) => mantle_app::tools::ToolSet::read_only(),
         (None, false) => mantle_app::tools::ToolSet::none(),
     };
-    if !tools.is_empty() && cli.no_template {
+    let mcp_configs = resolve_mcp_configs(cli)?;
+    let has_tools = !tools.is_empty() || !mcp_configs.is_empty();
+    if has_tools && cli.no_template {
         return Err(paths::Usage(
-            "--agent / --tools cannot be combined with --no-template".to_string(),
+            "--agent / --tools / --mcp-* cannot be combined with --no-template".to_string(),
         )
         .into());
     }
-    if !tools.is_empty() && cli.tools_json.is_some() {
+    if has_tools && cli.tools_json.is_some() {
         return Err(paths::Usage(
-            "--agent / --tools cannot be combined with --tools-json".to_string(),
+            "--agent / --tools / --mcp-* cannot be combined with --tools-json".to_string(),
         )
         .into());
     }
@@ -1204,14 +1237,22 @@ fn resolve_agent_config(cli: &RunArgs) -> Result<agent::AgentConfig, Box<dyn std
             }
             dir.canonicalize().unwrap_or_else(|_| dir.clone())
         }
-        None if tools.is_empty() => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        None if !has_tools => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         None => std::env::current_dir()?,
+    };
+    let mcp = if mcp_configs.is_empty() {
+        None
+    } else {
+        Some(std::sync::Arc::new(
+            mantle_app::tools::mcp::McpRegistry::connect_all(&mcp_configs)?,
+        ))
     };
     Ok(agent::AgentConfig {
         tools,
         workdir,
         max_turns: cli.max_tool_turns,
         confirm: cli.confirm,
+        mcp,
     })
 }
 
@@ -2786,6 +2827,105 @@ mod tests {
             resolve_agent_config(&no_confirm).expect("coding").tools,
             ToolSet::read_write()
         );
+    }
+
+    #[test]
+    fn mcp_flags_parse_combine_and_activate_agent_loop() {
+        // Scrub ambient MANTLE_* variables so test results are deterministic.
+        let mantle_vars: Vec<String> = std::env::vars()
+            .filter_map(|(k, _)| k.starts_with("MANTLE_").then_some(k))
+            .collect();
+        for key in mantle_vars {
+            unsafe { std::env::remove_var(key) };
+        }
+
+        let dir = std::env::temp_dir().join(format!("mantle-mcp-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cfg_path = dir.join("mcp.json");
+        let py_script = r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{"protocolVersion":"2024-11-05","capabilities":{}}}), flush=True)
+    elif m == "tools/list":
+        print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{"tools":[{"name":"ping","description":"Ping","inputSchema":{"type":"object","properties":{}}}]}}), flush=True)
+    elif m == "tools/call":
+        print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{"content":[{"type":"text","text":"pong"}],"isError":False}}), flush=True)
+"#;
+        let json_cfg = serde_json::json!({
+            "mcpServers": {
+                "fromcfg": {
+                    "command": "python3",
+                    "args": ["-u", "-c", py_script],
+                    "env": {"TEST_ENV": "1"}
+                }
+            }
+        });
+        std::fs::write(&cfg_path, serde_json::to_string(&json_cfg).unwrap()).expect("write cfg");
+
+        // 1. `--mcp-config` alone activates the agent loop without `--tools`.
+        let cli = parse_run(&["--mcp-config", cfg_path.to_str().unwrap(), "m.mcf", "hi"]);
+        let agent = resolve_agent_config(&cli).expect("mcp-config agent");
+        assert!(agent.tools.is_empty());
+        assert!(agent.enabled());
+        assert!(
+            agent
+                .mcp
+                .as_ref()
+                .is_some_and(|m| m.contains("mcp__fromcfg__ping"))
+        );
+
+        // 2. `--mcp-server` combines cleanly with `--tools`.
+        let cli = parse_run(&[
+            "--tools",
+            "read",
+            "--mcp-server",
+            "inline=python3 -u -c 'import sys'",
+            "m.mcf",
+            "hi",
+        ]);
+        let parsed = resolve_mcp_configs(&cli).expect("parse mcp-server");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "inline");
+        assert_eq!(parsed[0].command, "python3");
+
+        // 3. Duplicate server names are rejected.
+        let dup = parse_run(&[
+            "--mcp-config",
+            cfg_path.to_str().unwrap(),
+            "--mcp-server",
+            "fromcfg=python3 -V",
+            "m.mcf",
+            "hi",
+        ]);
+        let err = resolve_mcp_configs(&dup).unwrap_err().to_string();
+        assert!(err.contains("duplicate MCP server"), "{err}");
+
+        // 4. `--no-template` and `--tools-json` conflict with `--mcp-*`.
+        let no_tpl = parse_run(&[
+            "--mcp-server",
+            "s=python3 -V",
+            "--no-template",
+            "m.mcf",
+            "hi",
+        ]);
+        let err = resolve_agent_config(&no_tpl).unwrap_err().to_string();
+        assert!(err.contains("--no-template"), "{err}");
+
+        let tools_json = parse_run(&[
+            "--mcp-server",
+            "s=python3 -V",
+            "--tools-json",
+            "tools.json",
+            "m.mcf",
+            "hi",
+        ]);
+        let err = resolve_agent_config(&tools_json).unwrap_err().to_string();
+        assert!(err.contains("--tools-json"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "cuda")]
