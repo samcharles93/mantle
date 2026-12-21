@@ -28,7 +28,10 @@ use self::models::{ModelCatalog, ResolvedModel};
 use self::slots::{ProductionLoader, SlotPool, SlotPoolConfig, SlotStatusSnapshot};
 use self::store::ResponseStore;
 
-/// Maximum accepted HTTP request body size (`2 MiB`).
+/// Default maximum accepted HTTP request body size (`16 MiB`).
+pub(crate) const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum WebSocket message/audio buffer size (`2 MiB`, used by `realtime`).
 pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum consecutive ports probed above the default port when `--port` is unset.
@@ -74,6 +77,16 @@ pub(crate) struct ServeArgs {
         help_heading = "Server"
     )]
     pub queue_limit: usize,
+
+    /// Max HTTP request body size in bytes
+    #[arg(
+        long = "max-body-bytes",
+        alias = "max-request-bytes",
+        value_name = "BYTES",
+        default_value_t = DEFAULT_MAX_BODY_BYTES,
+        help_heading = "Server"
+    )]
+    pub max_body_bytes: usize,
 
     /// Preload this model into the Main Slot at startup
     #[arg(
@@ -225,8 +238,8 @@ async fn healthz(State(state): State<ServeState>) -> Json<HealthResponse> {
     })
 }
 
-/// Builds the Axum router with all serving routes and the `2 MiB` body cap.
-pub(crate) fn router(state: ServeState) -> Router {
+/// Builds the Axum router with all serving routes and an explicit HTTP body cap.
+pub(crate) fn router(state: ServeState, max_body_bytes: usize) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/models", get(models::list_models))
@@ -239,7 +252,7 @@ pub(crate) fn router(state: ServeState) -> Router {
         .route("/v1/chat/completions", post(chat::create_chat_completion))
         .route("/v1/decisions", post(decide::create_decision))
         .route("/v1/systemone", post(decide::create_system_one))
-        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .layer(DefaultBodyLimit::max(max_body_bytes))
         .with_state(state)
 }
 
@@ -292,6 +305,9 @@ fn bind_listener(
 fn validate_args(args: &ServeArgs) -> Result<(), String> {
     if args.queue_limit == 0 {
         return Err("--queue-limit must be at least 1".to_string());
+    }
+    if args.max_body_bytes == 0 {
+        return Err("--max-body-bytes must be at least 1".to_string());
     }
     if let Some(dir) = &args.lookup_index {
         if args.lookup == 0 {
@@ -400,7 +416,7 @@ pub(crate) fn run(
         slots: Arc::clone(&slots),
         store,
     };
-    let app = router(state);
+    let app = router(state, args.max_body_bytes);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -475,6 +491,15 @@ mod tests {
 
     impl TestServer {
         async fn start(tag: &str, loader: Arc<MockLoader>, queue_limit: usize) -> Self {
+            Self::start_with_body_limit(tag, loader, queue_limit, DEFAULT_MAX_BODY_BYTES).await
+        }
+
+        async fn start_with_body_limit(
+            tag: &str,
+            loader: Arc<MockLoader>,
+            queue_limit: usize,
+            max_body_bytes: usize,
+        ) -> Self {
             let dir = std::env::temp_dir()
                 .join(format!("mantle-serve-http-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -514,7 +539,7 @@ mod tests {
                 slots,
                 store,
             };
-            let app = router(state.clone());
+            let app = router(state.clone(), max_body_bytes);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind");
@@ -1800,6 +1825,8 @@ mod tests {
             "128",
             "--queue-limit",
             "8",
+            "--max-body-bytes",
+            "4194304",
             "--verify",
             "full",
             "--verify-key",
@@ -1825,8 +1852,32 @@ mod tests {
         validate_args(&args).expect("lookup index with lookup is valid");
         assert_eq!(args.max_responses, 128);
         assert_eq!(args.queue_limit, 8);
+        assert_eq!(args.max_body_bytes, 4 * 1024 * 1024);
         assert_eq!(args.verify, "full");
         assert_eq!(args.verify_key.as_deref(), Some("deadbeef"));
+
+        let parsed =
+            crate::Cli::try_parse_from(["mantle", "serve", "--max-request-bytes", "8388608"])
+                .expect("parse --max-request-bytes alias");
+        let Some(crate::Commands::Serve(alias_args)) = parsed.command else {
+            panic!("expected serve command");
+        };
+        assert_eq!(alias_args.max_body_bytes, 8 * 1024 * 1024);
+
+        let parsed = crate::Cli::try_parse_from(["mantle", "serve", "--max-body-bytes", "0"])
+            .expect("parse zero max-body-bytes");
+        let Some(crate::Commands::Serve(zero_args)) = parsed.command else {
+            panic!("expected serve command");
+        };
+        let err = validate_args(&zero_args).expect_err("zero max-body-bytes must fail");
+        assert!(err.contains("--max-body-bytes"), "{err}");
+
+        let parsed =
+            crate::Cli::try_parse_from(["mantle", "serve"]).expect("parse default serve args");
+        let Some(crate::Commands::Serve(default_args)) = parsed.command else {
+            panic!("expected serve command");
+        };
+        assert_eq!(default_args.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
 
         let parsed =
             crate::Cli::try_parse_from(["mantle", "serve", "--lookup-index", "/tmp/workspace"])
@@ -1851,6 +1902,258 @@ mod tests {
         };
         let err = validate_args(&args).expect_err("missing directory");
         assert!(err.contains("not an existing directory"), "{err}");
+    }
+
+    #[test]
+    fn stateless_large_transcript_succeeds_and_custom_body_limit_enforces_413() {
+        run_async(async {
+            let loader = Arc::new(MockLoader::new());
+            let server = TestServer::start("large-body", loader.clone(), 4).await;
+
+            // 45 × 50 KiB tool outputs = 2.25 MiB (> old 2 MiB cap).
+            let tool_chunk = "x".repeat(50 * 1024);
+            let mut chat_messages = vec![json!({"role": "user", "content": "run tools"})];
+            let mut resp_input = vec![json!({
+                "role": "user",
+                "content": [{"type": "input_text", "text": "run tools"}]
+            })];
+            for i in 0..45 {
+                let call_id = format!("call_{i}");
+                chat_messages.push(json!({
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": "read_blob", "arguments": "{}"}
+                    }]
+                }));
+                chat_messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": tool_chunk
+                }));
+                resp_input.push(json!({
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": "read_blob",
+                    "arguments": "{}"
+                }));
+                resp_input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": tool_chunk
+                }));
+            }
+
+            let chat_body = json!({"messages": chat_messages});
+            assert!(chat_body.to_string().len() > 2 * 1024 * 1024);
+            let (st, _, reply) = req_json(
+                server.addr,
+                "POST",
+                "/v1/chat/completions".into(),
+                Some(chat_body),
+            )
+            .await;
+            assert_eq!(st, 200, "{reply}");
+
+            let resp_body = json!({"input": resp_input});
+            assert!(resp_body.to_string().len() > 2 * 1024 * 1024);
+            let (st, _, reply) =
+                req_json(server.addr, "POST", "/v1/responses".into(), Some(resp_body)).await;
+            assert_eq!(st, 200, "{reply}");
+            server.shutdown().await;
+
+            // Custom smaller limit still enforces 413 Payload Too Large.
+            let capped_server =
+                TestServer::start_with_body_limit("small-body-cap", loader, 4, 1024).await;
+            let oversized = json!({
+                "messages": [{"role": "user", "content": "a".repeat(2048)}]
+            });
+            let raw = req_raw(
+                capped_server.addr,
+                "POST",
+                "/v1/chat/completions".into(),
+                Some(oversized),
+            )
+            .await;
+            assert_eq!(raw.status, 413, "{}", raw.body);
+            capped_server.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn chat_and_responses_accept_base64_images_and_reject_invalid_media() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        run_async(async {
+            let loader = Arc::new(MockLoader::new());
+            let server = TestServer::start("images", loader.clone(), 4).await;
+
+            let png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01];
+            let jpeg = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10];
+            let png_url = format!("data:image/png;base64,{}", STANDARD.encode(&png));
+            let jpeg_url = format!("data:image/jpeg;base64,{}", STANDARD.encode(&jpeg));
+
+            // 1. Chat Completions with `image_url`.
+            let chat_user = json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": png_url}}
+                ]
+            });
+            let (st, _, reply) = req_json(
+                server.addr,
+                "POST",
+                "/v1/chat/completions".into(),
+                Some(json!({"messages": [chat_user]})),
+            )
+            .await;
+            assert_eq!(st, 200, "{reply}");
+
+            // 2. Responses API with `input_image` (both non-streaming and streaming) + chaining.
+            let resp_user = json!({
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "what is this"},
+                    {"type": "input_image", "image_url": jpeg_url}
+                ]
+            });
+            for stream in [false, true] {
+                let raw = req_raw(
+                    server.addr,
+                    "POST",
+                    "/v1/responses".into(),
+                    Some(json!({"input": [resp_user], "stream": stream})),
+                )
+                .await;
+                assert_eq!(raw.status, 200, "{}", raw.body);
+                let payload: serde_json::Value = if stream {
+                    let frames = parse_sse_frames(&raw.body);
+                    let last: serde_json::Value =
+                        serde_json::from_str(&frames.last().unwrap().1).unwrap();
+                    last["response"].clone()
+                } else {
+                    serde_json::from_str(&raw.body).unwrap()
+                };
+                let (st, _, child) = req_json(
+                    server.addr,
+                    "POST",
+                    "/v1/responses".into(),
+                    Some(json!({"input": "follow up", "previous_response_id": payload["id"]})),
+                )
+                .await;
+                assert_eq!(st, 200, "{child}");
+            }
+
+            {
+                let jobs = loader.recorded_jobs.lock().unwrap();
+                assert_eq!(jobs.len(), 5);
+                assert_eq!(jobs[0].media.images, vec![png.clone()]);
+                assert_eq!(
+                    serde_json::to_value(&jobs[0].messages[0].content).unwrap(),
+                    json!([{"type": "text", "text": "describe"}, {"type": "image"}])
+                );
+                for job in &jobs[1..] {
+                    assert_eq!(job.media.images, vec![jpeg.clone()]);
+                    assert_eq!(
+                        serde_json::to_value(&job.messages[0].content).unwrap(),
+                        json!([{"type": "text", "text": "what is this"}, {"type": "image"}])
+                    );
+                }
+            }
+
+            // 3. Reject remote URLs, non-base64 data URLs, unsupported MIME, bad base64, non-image bytes.
+            for (part, expected_code) in [
+                (
+                    json!({"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}),
+                    "unsupported_media",
+                ),
+                (
+                    json!({"type": "input_image", "image_url": "http://127.0.0.1/secret.png"}),
+                    "unsupported_media",
+                ),
+                (
+                    json!({"type": "input_image", "image_url": "data:image/png,abc"}),
+                    "unsupported_media",
+                ),
+                (
+                    json!({"type": "input_image", "image_url": "data:image/webp;base64,YWJj"}),
+                    "unsupported_media",
+                ),
+                (
+                    json!({"type": "input_image", "image_url": "data:image/png;base64,!"}),
+                    "invalid_image",
+                ),
+                (
+                    json!({"type": "input_image", "image_url": format!("data:image/png;base64,{}", STANDARD.encode(b"not-a-png"))}),
+                    "invalid_image",
+                ),
+            ] {
+                let (st, _, err) = req_json(
+                    server.addr,
+                    "POST",
+                    "/v1/chat/completions".into(),
+                    Some(json!({"messages": [{"role": "user", "content": [part]}]})),
+                )
+                .await;
+                assert_eq!(st, 400, "{err}");
+                assert_eq!(err["error"]["code"], expected_code, "{err}");
+            }
+
+            // 4. Reject oversized image (>8 MiB decoded) and oversized audio (>2 MiB decoded).
+            let mut huge_png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+            huge_png.resize(8 * 1024 * 1024 + 1, 0);
+            let huge_url = format!("data:image/png;base64,{}", STANDARD.encode(&huge_png));
+            let (st, _, err) = req_json(
+                server.addr,
+                "POST",
+                "/v1/chat/completions".into(),
+                Some(json!({
+                    "messages": [{"role": "user", "content": [{"type": "input_image", "image_url": huge_url}]}]
+                })),
+            )
+            .await;
+            assert_eq!(st, 400, "{err}");
+            assert_eq!(err["error"]["code"], "image_too_large", "{err}");
+
+            // Two ~1.1 MiB valid 16kHz mono PCM WAVs exceed the 2 MiB audio cap.
+            let mut big_wav = Vec::with_capacity(44 + 1_100_000);
+            big_wav.extend_from_slice(b"RIFF");
+            big_wav.extend_from_slice(&(36u32 + 1_100_000).to_le_bytes());
+            big_wav.extend_from_slice(b"WAVEfmt ");
+            big_wav.extend_from_slice(&16u32.to_le_bytes());
+            big_wav.extend_from_slice(&1u16.to_le_bytes());
+            big_wav.extend_from_slice(&1u16.to_le_bytes());
+            big_wav.extend_from_slice(&16_000u32.to_le_bytes());
+            big_wav.extend_from_slice(&32_000u32.to_le_bytes());
+            big_wav.extend_from_slice(&2u16.to_le_bytes());
+            big_wav.extend_from_slice(&16u16.to_le_bytes());
+            big_wav.extend_from_slice(b"data");
+            big_wav.extend_from_slice(&1_100_000u32.to_le_bytes());
+            big_wav.resize(44 + 1_100_000, 0);
+            let wav_b64 = STANDARD.encode(&big_wav);
+            let (st, _, err) = req_json(
+                server.addr,
+                "POST",
+                "/v1/responses".into(),
+                Some(json!({
+                    "input": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "input_audio", "input_audio": {"format": "wav", "data": wav_b64}},
+                            {"type": "input_audio", "input_audio": {"format": "wav", "data": wav_b64}}
+                        ]
+                    }]
+                })),
+            )
+            .await;
+            assert_eq!(st, 400, "{err}");
+            assert_eq!(err["error"]["code"], "audio_too_large", "{err}");
+
+            server.shutdown().await;
+        });
     }
 
     #[test]

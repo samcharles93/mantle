@@ -23,6 +23,12 @@ use super::slots::{EventStream, GenerateOutcome, StreamEvent};
 /// Keepalive comment interval for SSE streams (`: keepalive\n\n`).
 pub(crate) const SSE_KEEPALIVE_SECS: u64 = 15;
 
+/// Maximum total decoded audio bytes per request (`2 MiB`).
+pub(crate) const MAX_AUDIO_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum total decoded image bytes per request (`8 MiB`).
+pub(crate) const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Mantle execution metadata attached to non-streaming and terminal responses.
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct MantleRunMeta {
@@ -116,7 +122,13 @@ impl<E: StreamEncoder> Stream for MappedSseStream<E> {
             }
             match Pin::new(&mut this.inner).poll_next(cx) {
                 Poll::Ready(Some(stream_event)) => {
-                    if this.encoder.on_event(stream_event, &mut this.pending) {
+                    let event = match stream_event {
+                        StreamEvent::Error(err) => {
+                            StreamEvent::Error(normalize_media_engine_error(err))
+                        }
+                        other => other,
+                    };
+                    if this.encoder.on_event(event, &mut this.pending) {
                         this.finished = true;
                     }
                 }
@@ -196,9 +208,24 @@ pub(crate) fn normalize_role(role: &str) -> Result<&'static str, ApiError> {
     }
 }
 
+/// Normalizes engine-level media capability errors (such as missing vision
+/// towers) into `400 unsupported_media` for HTTP and SSE callers.
+pub(crate) fn normalize_media_engine_error(err: ApiError) -> ApiError {
+    if err.code == "internal_error" {
+        let lower = err.message.to_ascii_lowercase();
+        if lower.contains("no vision tower")
+            || lower.contains("vision tower declared")
+            || lower.contains("cannot take images")
+        {
+            return ApiError::invalid_request("unsupported_media", err.message);
+        }
+    }
+    err
+}
+
 pub(crate) fn append_audio(media: &mut Arc<MediaInput>, wav: Vec<u8>) -> Result<(), ApiError> {
     let bytes = media.audio.iter().map(Vec::len).sum::<usize>();
-    if wav.len() > super::MAX_REQUEST_BODY_BYTES.saturating_sub(bytes) {
+    if wav.len() > MAX_AUDIO_BYTES.saturating_sub(bytes) {
         return Err(ApiError::invalid_request(
             "audio_too_large",
             "audio history exceeds 2 MiB",
@@ -206,6 +233,78 @@ pub(crate) fn append_audio(media: &mut Arc<MediaInput>, wav: Vec<u8>) -> Result<
     }
     Arc::make_mut(media).audio.push(wav);
     Ok(())
+}
+
+pub(crate) fn append_image(media: &mut Arc<MediaInput>, image: Vec<u8>) -> Result<(), ApiError> {
+    let bytes = media.images.iter().map(Vec::len).sum::<usize>();
+    if image.len() > MAX_IMAGE_BYTES.saturating_sub(bytes) {
+        return Err(ApiError::invalid_request(
+            "image_too_large",
+            "image history exceeds 8 MiB",
+        ));
+    }
+    Arc::make_mut(media).images.push(image);
+    Ok(())
+}
+
+fn is_supported_image_bytes(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a])
+        || (bytes.len() >= 3 && bytes.starts_with(&[0xff, 0xd8]))
+}
+
+fn decode_image_data_url(url: &str) -> Result<Vec<u8>, ApiError> {
+    let Some(rest) = url.strip_prefix("data:") else {
+        return Err(ApiError::invalid_request(
+            "unsupported_media",
+            "remote image URLs are not supported; pass a base64 data: URL",
+        ));
+    };
+    let Some((meta, b64)) = rest.split_once(',') else {
+        return Err(ApiError::invalid_request(
+            "invalid_image",
+            "image data URL must contain `,`",
+        ));
+    };
+    let Some(mime) = meta.strip_suffix(";base64") else {
+        return Err(ApiError::invalid_request(
+            "unsupported_media",
+            "image data URL must use base64 encoding",
+        ));
+    };
+    if !mime.eq_ignore_ascii_case("image/png")
+        && !mime.eq_ignore_ascii_case("image/jpeg")
+        && !mime.eq_ignore_ascii_case("image/jpg")
+    {
+        return Err(ApiError::invalid_request(
+            "unsupported_media",
+            format!(
+                "unsupported image media type `{mime}`; only image/png and image/jpeg are supported"
+            ),
+        ));
+    }
+    let bytes = STANDARD
+        .decode(b64)
+        .map_err(|e| ApiError::invalid_request("invalid_image", format!("invalid base64: {e}")))?;
+    if !is_supported_image_bytes(&bytes) {
+        return Err(ApiError::invalid_request(
+            "invalid_image",
+            "image data must be a non-empty PNG or JPEG",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn extract_image_url<'a>(part: &'a serde_json::Value, ty: &str) -> Result<&'a str, ApiError> {
+    let url = part
+        .get("image_url")
+        .and_then(|v| {
+            v.as_str()
+                .or_else(|| v.get("url").and_then(serde_json::Value::as_str))
+        })
+        .ok_or_else(|| {
+            ApiError::invalid_request("invalid_image", format!("{ty}.image_url must be a string"))
+        })?;
+    Ok(url)
 }
 
 pub(crate) fn message_content(
@@ -216,49 +315,68 @@ pub(crate) fn message_content(
     let Some(content) = content else {
         return Ok(Value::String(String::new()));
     };
-    let audio = |part: &serde_json::Value| part["type"] == "input_audio";
+    let is_media = |part: &serde_json::Value| {
+        matches!(
+            part["type"].as_str(),
+            Some("input_audio" | "image_url" | "input_image")
+        )
+    };
     let Some(parts) = content
         .as_array()
-        .filter(|parts| role == "user" && parts.iter().any(audio))
+        .filter(|parts| role == "user" && parts.iter().any(is_media))
     else {
         return extract_text_from_content(content).map(Value::String);
     };
     let mut blocks = Vec::with_capacity(parts.len());
     for part in parts {
-        if audio(part) {
-            let input = &part["input_audio"];
-            if input["format"] != "wav" {
-                return Err(ApiError::invalid_request(
-                    "unsupported_media",
-                    "input_audio.format must be wav",
-                ));
+        match part["type"].as_str() {
+            Some("input_audio") => {
+                let input = &part["input_audio"];
+                if input["format"] != "wav" {
+                    return Err(ApiError::invalid_request(
+                        "unsupported_media",
+                        "input_audio.format must be wav",
+                    ));
+                }
+                let data = input["data"].as_str().ok_or_else(|| {
+                    ApiError::invalid_request(
+                        "invalid_audio",
+                        "input_audio.data must be a base64 string",
+                    )
+                })?;
+                let wav = STANDARD.decode(data).map_err(|e| {
+                    ApiError::invalid_request("invalid_audio", format!("invalid base64: {e}"))
+                })?;
+                let (samples, rate) = decode_wav(&wav)
+                    .map_err(|e| ApiError::invalid_request("invalid_audio", e.to_string()))?;
+                if rate != SAMPLE_RATE
+                    || samples.is_empty()
+                    || samples.iter().any(|s| !s.is_finite())
+                {
+                    return Err(ApiError::invalid_request(
+                        "invalid_audio",
+                        format!("expected non-empty {SAMPLE_RATE} Hz WAV with finite samples"),
+                    ));
+                }
+                append_audio(media, wav)?;
+                blocks.push(json_to_template_value(
+                    &serde_json::json!({"type": "audio"}),
+                )?);
             }
-            let data = input["data"].as_str().ok_or_else(|| {
-                ApiError::invalid_request(
-                    "invalid_audio",
-                    "input_audio.data must be a base64 string",
-                )
-            })?;
-            let wav = STANDARD.decode(data).map_err(|e| {
-                ApiError::invalid_request("invalid_audio", format!("invalid base64: {e}"))
-            })?;
-            let (samples, rate) = decode_wav(&wav)
-                .map_err(|e| ApiError::invalid_request("invalid_audio", e.to_string()))?;
-            if rate != SAMPLE_RATE || samples.is_empty() || samples.iter().any(|s| !s.is_finite()) {
-                return Err(ApiError::invalid_request(
-                    "invalid_audio",
-                    format!("expected non-empty {SAMPLE_RATE} Hz WAV with finite samples"),
-                ));
+            Some(ty @ ("image_url" | "input_image")) => {
+                let url = extract_image_url(part, ty)?;
+                let image = decode_image_data_url(url)?;
+                append_image(media, image)?;
+                blocks.push(json_to_template_value(
+                    &serde_json::json!({"type": "image"}),
+                )?);
             }
-            append_audio(media, wav)?;
-            blocks.push(json_to_template_value(
-                &serde_json::json!({"type": "audio"}),
-            )?);
-        } else {
-            let text = extract_text_parts(std::slice::from_ref(part))?;
-            blocks.push(json_to_template_value(
-                &serde_json::json!({"type": "text", "text": text}),
-            )?);
+            _ => {
+                let text = extract_text_parts(std::slice::from_ref(part))?;
+                blocks.push(json_to_template_value(
+                    &serde_json::json!({"type": "text", "text": text}),
+                )?);
+            }
         }
     }
     Ok(Value::Array(blocks))
@@ -572,7 +690,7 @@ pub(crate) async fn collect_outcome(stream: &mut EventStream) -> Result<Generate
     while let Some(event) = stream.next_event().await {
         match event {
             StreamEvent::Done(outcome) => return Ok(outcome),
-            StreamEvent::Error(err) => return Err(err),
+            StreamEvent::Error(err) => return Err(normalize_media_engine_error(err)),
             StreamEvent::ReasoningDelta(_)
             | StreamEvent::TextDelta(_)
             | StreamEvent::ToolCalls(_) => {}
@@ -604,5 +722,28 @@ pub(crate) fn apply_instructions(
         messages[0] = sys.into();
     } else {
         messages.insert(0, sys.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+
+    #[test]
+    fn normalize_media_engine_error_maps_missing_vision_tower_to_400() {
+        let vision_err = normalize_media_engine_error(ApiError::internal("media: no vision tower"));
+        assert_eq!(vision_err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(vision_err.code, "unsupported_media");
+
+        let backend_err = normalize_media_engine_error(ApiError::internal(
+            "this backend cannot take images, video or audio",
+        ));
+        assert_eq!(backend_err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(backend_err.code, "unsupported_media");
+
+        let other_err = normalize_media_engine_error(ApiError::internal("cuda OOM"));
+        assert_eq!(other_err.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(other_err.code, "internal_error");
     }
 }
