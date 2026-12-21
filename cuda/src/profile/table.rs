@@ -337,6 +337,7 @@ struct StageTotals {
 #[derive(Clone, Debug)]
 pub struct Aggregate {
     limits: DeviceLimits,
+    graph_replay_suppressed: bool,
     stages: [StageTotals; 2],
     entries: BTreeMap<(Stage, Op), Entry>,
 }
@@ -345,9 +346,20 @@ impl Aggregate {
     pub fn new(limits: DeviceLimits) -> Self {
         Self {
             limits,
+            graph_replay_suppressed: false,
             stages: [StageTotals::default(); 2],
             entries: BTreeMap::new(),
         }
+    }
+
+    /// Marks whether CUDA graph replay was requested but suppressed by profiling.
+    pub fn set_graph_replay_suppressed(&mut self, suppressed: bool) {
+        self.graph_replay_suppressed = suppressed;
+    }
+
+    /// Whether CUDA graph replay was requested but suppressed by profiling.
+    pub fn graph_replay_suppressed(&self) -> bool {
+        self.graph_replay_suppressed
     }
 
     /// Adds one call of `op` that took `seconds` of device time, excluding any
@@ -431,6 +443,12 @@ impl Aggregate {
             tera(self.limits.tensor_f16),
             tera(self.limits.tensor_i8)
         );
+        if self.graph_replay_suppressed {
+            let _ = writeln!(
+                out,
+                "Note: CUDA graph replay (and aux-stream shared-expert fork) was disabled for per-op timing; wall tok/s reflects ungraphed launches."
+            );
+        }
         for stage in [Stage::Prefill, Stage::Decode] {
             let totals = self.stages[stage.index()];
             if totals.passes == 0 {
@@ -768,5 +786,29 @@ mod tests {
         assert!(row.trim_end().ends_with('-'), "{row}");
         assert!(!agg.is_empty());
         assert!(Aggregate::new(limits()).is_empty());
+    }
+
+    #[test]
+    fn graph_replay_suppressed_banner_only_appears_when_suppressed() {
+        let mut agg = Aggregate::new(limits());
+        agg.record(Stage::Decode, Op::RmsNorm, 5e-6, Cost::traffic(100_000));
+        agg.finish_stage(Stage::Decode, 10e-6, 1);
+        assert!(
+            !agg.render().contains("CUDA graph replay"),
+            "banner must not appear when graph replay was not suppressed"
+        );
+
+        agg.set_graph_replay_suppressed(true);
+        let text = agg.render();
+        assert!(
+            text.contains("CUDA graph replay") && text.contains("ungraphed launches"),
+            "expected suppressed-graph banner in:\n{text}"
+        );
+
+        agg.set_graph_replay_suppressed(false);
+        assert!(
+            !agg.render().contains("CUDA graph replay"),
+            "banner must clear when flag is false"
+        );
     }
 }

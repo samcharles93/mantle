@@ -73,6 +73,11 @@ impl DeviceModel {
         };
         let graphs_enabled =
             graphs_env_enabled(std::env::var("MANTLE_CUDA_GRAPHS").ok().as_deref());
+        let profiling_active = options.profile || mantle_engine::profile::enabled();
+        let graph_replay_requested = options.graph_replay && graphs_enabled;
+        if let Some(handle) = cuda.profile_handle() {
+            handle.set_graph_replay_suppressed(graph_replay_requested && profiling_active);
+        }
         let placement = options.effective_moe_placement();
         let loop_passes = looped::resolve_loop_passes(&instance, options.loop_passes)?;
         let specache_opts = options.specache.as_ref();
@@ -663,12 +668,7 @@ impl DeviceModel {
         Ok(Self {
             // A profile run replays no graphs: a captured FFN is one launch, so
             // its inner phases would be invisible in the table.
-            graphs: GraphCache::new(
-                options.graph_replay
-                    && graphs_enabled
-                    && !options.profile
-                    && !mantle_engine::profile::enabled(),
-            ),
+            graphs: GraphCache::new(graph_replay_requested && !profiling_active),
             blas,
             cuda,
             audio,

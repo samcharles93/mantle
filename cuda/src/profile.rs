@@ -266,7 +266,17 @@ impl ProfileHandle {
     /// Drops what was recorded, so a warm-up does not count.
     pub fn reset(&self) {
         let mut aggregate = self.0.aggregate.borrow_mut();
+        let suppressed = aggregate.graph_replay_suppressed();
         *aggregate = Aggregate::new(*aggregate.limits());
+        aggregate.set_graph_replay_suppressed(suppressed);
+    }
+
+    /// Records whether CUDA graph replay was requested but suppressed by profiling.
+    pub(crate) fn set_graph_replay_suppressed(&self, suppressed: bool) {
+        self.0
+            .aggregate
+            .borrow_mut()
+            .set_graph_replay_suppressed(suppressed);
     }
 }
 
