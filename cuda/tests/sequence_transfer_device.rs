@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use mantle_cuda::{Cuda, DeviceModel, DeviceOptions, DeviceSequenceState};
+use mantle_cuda::{Cuda, DeviceKvType, DeviceModel, DeviceOptions, DeviceSequenceState};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -16,13 +16,18 @@ fn fixture(name: &str) -> PathBuf {
         .join("tiny-model/tiny.mcf")
 }
 
-fn load(name: &str, host_routed_experts: bool) -> DeviceModel {
+fn load_with_kv(name: &str, host_routed_experts: bool, kv_type: DeviceKvType) -> DeviceModel {
     let options = DeviceOptions {
         max_context: 128,
         host_routed_experts,
+        kv_type,
         ..DeviceOptions::default()
     };
     DeviceModel::load(Cuda::new().expect("CUDA"), fixture(name), &options).expect("device load")
+}
+
+fn load(name: &str, host_routed_experts: bool) -> DeviceModel {
+    load_with_kv(name, host_routed_experts, DeviceKvType::F16)
 }
 
 /// Largest absolute difference over the largest reference magnitude.
@@ -142,4 +147,117 @@ fn cuda_deltanet_state_transfers_into_batching() {
 #[test]
 fn cuda_qwen4_state_transfers_into_batching() {
     check_transfer("qwen4_moe", true);
+}
+
+fn check_park_and_restore(name: &str, host_routed_experts: bool, kv_type: DeviceKvType) {
+    if Cuda::new().is_err() {
+        eprintln!("skip: no CUDA device");
+        return;
+    }
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let mut model = load_with_kv(name, host_routed_experts, kv_type);
+
+    let prompt_a_head: Vec<u32> = vec![2, 3, 4, 5];
+    let prompt_a_mid: Vec<u32> = vec![6, 7, 8, 9, 10, 11, 12, 13];
+    let cont_a: [u32; 2] = [14, 15];
+    let prompt_b: Vec<u32> = (16..34).collect();
+
+    // Reference sequence A without parking.
+    let mut ref_seq = DeviceSequenceState::new(&model).expect("ref seq");
+    model
+        .prefill_sequence(&mut ref_seq, &prompt_a_head)
+        .expect("ref head");
+    for &tok in &prompt_a_mid {
+        model
+            .step_batch(&mut [&mut ref_seq], &[tok])
+            .expect("ref mid");
+    }
+    let mut want = Vec::new();
+    for &tok in &cont_a {
+        want = model
+            .step_batch(&mut [&mut ref_seq], &[tok])
+            .expect("ref cont")[0]
+            .clone();
+    }
+    drop(ref_seq);
+
+    // Sequence A: park at short pos, advance, park again to verify host_bytes scales with pos.
+    let mut slot = DeviceSequenceState::new(&model).expect("slot");
+    model
+        .prefill_sequence(&mut slot, &prompt_a_head)
+        .expect("slot head");
+    let parked_short = model.park_sequence(&slot).expect("park short");
+    assert_eq!(parked_short.pos(), prompt_a_head.len());
+
+    for &tok in &prompt_a_mid {
+        model
+            .step_batch(&mut [&mut slot], &[tok])
+            .expect("slot mid");
+    }
+    let parked_a = model.park_sequence(&slot).expect("park A");
+    assert_eq!(parked_a.pos(), prompt_a_head.len() + prompt_a_mid.len());
+    assert!(
+        parked_short.host_bytes() < parked_a.host_bytes(),
+        "{name} ({kv_type:?}): expected host_bytes to scale with pos ({} < {})",
+        parked_short.host_bytes(),
+        parked_a.host_bytes()
+    );
+
+    // Overwrite the same VRAM slot with sequence B.
+    slot.reset();
+    model
+        .prefill_sequence(&mut slot, &prompt_b)
+        .expect("prefill B");
+    model.step_batch(&mut [&mut slot], &[34]).expect("decode B");
+
+    // Restore parked A into the same recycled slot and continue decode.
+    model
+        .restore_parked_sequence(&parked_a, &mut slot)
+        .expect("restore A");
+    assert_eq!(slot.position(), parked_a.pos());
+
+    let mut got = Vec::new();
+    for &tok in &cont_a {
+        got = model
+            .step_batch(&mut [&mut slot], &[tok])
+            .expect("slot cont")[0]
+            .clone();
+    }
+
+    assert_eq!(got.len(), want.len(), "{name} ({kv_type:?}): logits len");
+    let mismatched = got
+        .iter()
+        .zip(want.iter())
+        .enumerate()
+        .find(|(_, (a, b))| a.to_bits() != b.to_bits());
+    assert!(
+        mismatched.is_none(),
+        "{name} ({kv_type:?}): parked restore diverged at {:?}",
+        mismatched.map(|(i, (a, b))| (i, *a, *b))
+    );
+}
+
+#[test]
+fn cuda_attention_f16_park_and_restore_is_bit_identical() {
+    check_park_and_restore("minicpm5_moe", true, DeviceKvType::F16);
+}
+
+#[test]
+fn cuda_attention_q8_park_and_restore_is_bit_identical() {
+    check_park_and_restore("qwen3_5", false, DeviceKvType::Q8);
+}
+
+#[test]
+fn cuda_shortconv_park_and_restore_is_bit_identical() {
+    check_park_and_restore("lfm2_moe", true, DeviceKvType::F16);
+}
+
+#[test]
+fn cuda_deltanet_park_and_restore_is_bit_identical() {
+    check_park_and_restore("qwen3_5", false, DeviceKvType::F16);
+}
+
+#[test]
+fn cuda_qwen4_park_and_restore_is_bit_identical() {
+    check_park_and_restore("qwen4_moe", true, DeviceKvType::F16);
 }

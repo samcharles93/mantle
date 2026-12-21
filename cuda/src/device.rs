@@ -123,6 +123,7 @@ use routed::*;
 use scratch::*;
 pub use sigma::{DeviceDenoise, DeviceDenoiseNeed, DeviceSigma};
 use specache::*;
+pub use state::ParkedDeviceSequence;
 use state::*;
 use streams::{
     DeviceHeadInput, DeviceNgramEmbedding, DeviceResidual, StreamScratch, account_mixer_weights,

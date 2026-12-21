@@ -32,7 +32,41 @@ pub(super) enum DeviceKvSnapshot {
     },
 }
 
+pub(super) fn snapshot_prefix_bytes_async(
+    buf: &DeviceBuffer,
+    elems: usize,
+    cuda: &Cuda,
+) -> Result<Vec<u8>, DeviceError> {
+    if elems == 0 {
+        return Ok(Vec::new());
+    }
+    Ok(buf.view(0, elems)?.snapshot_bytes_async(cuda)?)
+}
+
+pub(super) fn upload_prefix_bytes_async(
+    buf: &DeviceBuffer,
+    bytes: &[u8],
+    cuda: &Cuda,
+) -> Result<(), DeviceError> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    Ok(buf.upload_bytes_at(cuda, 0, bytes)?)
+}
+
 impl DeviceKvSnapshot {
+    pub(super) fn byte_len(&self) -> usize {
+        match self {
+            Self::F16 { k, v } => k.len() + v.len(),
+            Self::Q8 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+            } => k.len() + k_scales.len() + v.len() + v_scales.len(),
+        }
+    }
+
     pub(super) fn capture_async(
         storage: &DeviceKvStorage,
         cuda: &Cuda,
@@ -62,15 +96,62 @@ impl DeviceKvSnapshot {
         })
     }
 
+    pub(super) fn capture_prefix_async(
+        storage: &DeviceKvStorage,
+        kv_stride: usize,
+        rows: usize,
+        cuda: &Cuda,
+    ) -> Result<Self, DeviceError> {
+        let elems = rows
+            .checked_mul(kv_stride)
+            .ok_or_else(|| shape("kv snapshot", "row element count overflows usize"))?;
+        Ok(match storage {
+            DeviceKvStorage::F16 { k, v } => Self::F16 {
+                k: snapshot_prefix_bytes_async(k, elems, cuda)?,
+                v: snapshot_prefix_bytes_async(v, elems, cuda)?,
+            },
+            DeviceKvStorage::Q8 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+                blocks_per_row,
+            } => {
+                let scale_elems = rows
+                    .checked_mul(*blocks_per_row)
+                    .ok_or_else(|| shape("kv snapshot", "scale element count overflows usize"))?;
+                Self::Q8 {
+                    k: snapshot_prefix_bytes_async(k, elems, cuda)?,
+                    k_scales: snapshot_prefix_bytes_async(k_scales, scale_elems, cuda)?,
+                    v: snapshot_prefix_bytes_async(v, elems, cuda)?,
+                    v_scales: snapshot_prefix_bytes_async(v_scales, scale_elems, cuda)?,
+                }
+            }
+            DeviceKvStorage::Specache(_) => {
+                return Err(unsupported(
+                    "ring KV snapshot is not applicable to SpeCache layers",
+                ));
+            }
+        })
+    }
+
     pub(super) fn restore_async(
+        &self,
+        storage: &mut DeviceKvStorage,
+        cuda: &Cuda,
+    ) -> Result<(), DeviceError> {
+        self.restore_prefix_async(storage, cuda)
+    }
+
+    pub(super) fn restore_prefix_async(
         &self,
         storage: &mut DeviceKvStorage,
         cuda: &Cuda,
     ) -> Result<(), DeviceError> {
         match (self, storage) {
             (Self::F16 { k: sk, v: sv }, DeviceKvStorage::F16 { k, v }) => {
-                k.upload_bytes_at(cuda, 0, sk)?;
-                v.upload_bytes_at(cuda, 0, sv)?;
+                upload_prefix_bytes_async(k, sk, cuda)?;
+                upload_prefix_bytes_async(v, sv, cuda)?;
                 Ok(())
             }
             (
@@ -88,10 +169,10 @@ impl DeviceKvSnapshot {
                     ..
                 },
             ) => {
-                k.upload_bytes_at(cuda, 0, sk)?;
-                k_scales.upload_bytes_at(cuda, 0, sks)?;
-                v.upload_bytes_at(cuda, 0, sv)?;
-                v_scales.upload_bytes_at(cuda, 0, svs)?;
+                upload_prefix_bytes_async(k, sk, cuda)?;
+                upload_prefix_bytes_async(k_scales, sks, cuda)?;
+                upload_prefix_bytes_async(v, sv, cuda)?;
+                upload_prefix_bytes_async(v_scales, svs, cuda)?;
                 Ok(())
             }
             _ => Err(shape("checkpoint", "kv snapshot dtype mismatch")),
@@ -115,6 +196,14 @@ pub(super) struct DeviceKv {
 }
 
 impl DeviceKv {
+    pub(super) fn live_rows(&self, pos: usize) -> usize {
+        if self.ring && pos > self.cache_len {
+            self.cache_len
+        } else {
+            pos.min(self.cache_len)
+        }
+    }
+
     pub(super) fn byte_len(&self) -> usize {
         kv_storage_byte_len(&self.storage)
             + self.qsa_tail.as_ref().map_or(0, DeviceBuffer::byte_len)
@@ -330,5 +419,172 @@ impl DeviceSequenceState {
         }
         self.recurrent_dirty = false;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kv_snapshot_byte_len_accounts_for_f16_and_q8_payloads() {
+        let f16 = DeviceKvSnapshot::F16 {
+            k: vec![0u8; 64],
+            v: vec![0u8; 64],
+        };
+        assert_eq!(f16.byte_len(), 128);
+
+        let q8 = DeviceKvSnapshot::Q8 {
+            k: vec![0u8; 32],
+            k_scales: vec![0u8; 4],
+            v: vec![0u8; 32],
+            v_scales: vec![0u8; 4],
+        };
+        assert_eq!(q8.byte_len(), 72);
+    }
+
+    #[test]
+    fn kv_snapshot_prefix_capture_and_restore_copies_only_live_rows() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let cache_len = 16usize;
+        let stride = 32usize;
+        let live_rows = 4usize;
+
+        for kv_type in [DeviceKvType::F16, DeviceKvType::Q8] {
+            let mut src =
+                allocate_kv_storage(&cuda, kv_type, cache_len, stride).expect("alloc src");
+            let full_bytes = kv_storage_byte_len(&src);
+
+            match &mut src {
+                DeviceKvStorage::F16 { k, v } => {
+                    let k_data: Vec<u8> = (0..k.byte_len()).map(|i| (i % 251) as u8).collect();
+                    let v_data: Vec<u8> =
+                        (0..v.byte_len()).map(|i| ((i + 17) % 251) as u8).collect();
+                    k.upload_bytes(&cuda, &k_data).expect("upload f16 k");
+                    v.upload_bytes(&cuda, &v_data).expect("upload f16 v");
+                }
+                DeviceKvStorage::Q8 {
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                    ..
+                } => {
+                    let k_data: Vec<u8> = (0..k.byte_len()).map(|i| (i % 241) as u8).collect();
+                    let ks_data: Vec<u8> = (0..k_scales.byte_len())
+                        .map(|i| ((i + 5) % 241) as u8)
+                        .collect();
+                    let v_data: Vec<u8> =
+                        (0..v.byte_len()).map(|i| ((i + 19) % 241) as u8).collect();
+                    let vs_data: Vec<u8> = (0..v_scales.byte_len())
+                        .map(|i| ((i + 29) % 241) as u8)
+                        .collect();
+                    k.upload_bytes(&cuda, &k_data).expect("upload q8 k");
+                    k_scales
+                        .upload_bytes(&cuda, &ks_data)
+                        .expect("upload q8 k_scales");
+                    v.upload_bytes(&cuda, &v_data).expect("upload q8 v");
+                    v_scales
+                        .upload_bytes(&cuda, &vs_data)
+                        .expect("upload q8 v_scales");
+                }
+                DeviceKvStorage::Specache(_) => unreachable!(),
+            }
+
+            let snap = DeviceKvSnapshot::capture_prefix_async(&src, stride, live_rows, &cuda)
+                .expect("capture prefix");
+            cuda.synchronize().expect("sync capture");
+
+            assert_eq!(snap.byte_len(), full_bytes * live_rows / cache_len);
+            assert!(snap.byte_len() < full_bytes);
+
+            let mut dst =
+                allocate_kv_storage(&cuda, kv_type, cache_len, stride).expect("alloc dst");
+            match &mut dst {
+                DeviceKvStorage::F16 { k, v } => {
+                    k.upload_bytes(&cuda, &vec![0u8; k.byte_len()])
+                        .expect("zero f16 k");
+                    v.upload_bytes(&cuda, &vec![0u8; v.byte_len()])
+                        .expect("zero f16 v");
+                }
+                DeviceKvStorage::Q8 {
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                    ..
+                } => {
+                    k.upload_bytes(&cuda, &vec![0u8; k.byte_len()])
+                        .expect("zero q8 k");
+                    k_scales
+                        .upload_bytes(&cuda, &vec![0u8; k_scales.byte_len()])
+                        .expect("zero q8 k_scales");
+                    v.upload_bytes(&cuda, &vec![0u8; v.byte_len()])
+                        .expect("zero q8 v");
+                    v_scales
+                        .upload_bytes(&cuda, &vec![0u8; v_scales.byte_len()])
+                        .expect("zero q8 v_scales");
+                }
+                DeviceKvStorage::Specache(_) => unreachable!(),
+            }
+
+            snap.restore_prefix_async(&mut dst, &cuda)
+                .expect("restore prefix");
+            cuda.synchronize().expect("sync restore");
+
+            let restored = DeviceKvSnapshot::capture_prefix_async(&dst, stride, live_rows, &cuda)
+                .expect("capture restored");
+            let full_dst = DeviceKvSnapshot::capture_async(&dst, &cuda).expect("capture full dst");
+            cuda.synchronize().expect("sync verify");
+
+            match (&snap, &restored, &full_dst) {
+                (
+                    DeviceKvSnapshot::F16 { k: sk, v: sv },
+                    DeviceKvSnapshot::F16 { k: rk, v: rv },
+                    DeviceKvSnapshot::F16 { k: fk, v: fv },
+                ) => {
+                    assert_eq!(sk, rk);
+                    assert_eq!(sv, rv);
+                    assert!(fk[sk.len()..].iter().all(|&b| b == 0));
+                    assert!(fv[sv.len()..].iter().all(|&b| b == 0));
+                }
+                (
+                    DeviceKvSnapshot::Q8 {
+                        k: sk,
+                        k_scales: sks,
+                        v: sv,
+                        v_scales: svs,
+                    },
+                    DeviceKvSnapshot::Q8 {
+                        k: rk,
+                        k_scales: rks,
+                        v: rv,
+                        v_scales: rvs,
+                    },
+                    DeviceKvSnapshot::Q8 {
+                        k: fk,
+                        k_scales: fks,
+                        v: fv,
+                        v_scales: fvs,
+                    },
+                ) => {
+                    assert_eq!(sk, rk);
+                    assert_eq!(sks, rks);
+                    assert_eq!(sv, rv);
+                    assert_eq!(svs, rvs);
+                    assert!(fk[sk.len()..].iter().all(|&b| b == 0));
+                    assert!(fks[sks.len()..].iter().all(|&b| b == 0));
+                    assert!(fv[sv.len()..].iter().all(|&b| b == 0));
+                    assert!(fvs[svs.len()..].iter().all(|&b| b == 0));
+                }
+                _ => unreachable!(),
+            }
+
+            let zero_snap = DeviceKvSnapshot::capture_prefix_async(&src, stride, 0, &cuda)
+                .expect("capture zero rows");
+            assert_eq!(zero_snap.byte_len(), 0);
+        }
     }
 }
