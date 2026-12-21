@@ -1,5 +1,5 @@
-//! Built-in read-only tools (`read`, `grep`, `find`, `ls`), their JSON schemas,
-//! and a multi-format parser for model tool calls.
+//! Built-in workspace tools (`read`, `grep`, `find`, `ls`, `write`, `edit`, `bash`),
+//! their JSON schemas, and a multi-format parser for model tool calls.
 
 pub mod defs;
 pub mod exec;
@@ -10,18 +10,31 @@ use std::path::Path;
 
 use crate::template::Value;
 
-/// Built-in read-only tools available to `mantle run --agent` / `--tools`.
+/// Built-in tools available to `mantle run --agent` / `--tools`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ToolName {
     Read,
     Grep,
     Find,
     Ls,
+    Write,
+    Edit,
+    Bash,
 }
 
 impl ToolName {
     /// All built-in read-only tools in canonical display order.
     pub const READ_ONLY: [Self; 4] = [Self::Read, Self::Grep, Self::Find, Self::Ls];
+    /// All built-in tools (read-only + mutating) in canonical display order.
+    pub const ALL: [Self; 7] = [
+        Self::Read,
+        Self::Grep,
+        Self::Find,
+        Self::Ls,
+        Self::Write,
+        Self::Edit,
+        Self::Bash,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -29,7 +42,14 @@ impl ToolName {
             Self::Grep => "grep",
             Self::Find => "find",
             Self::Ls => "ls",
+            Self::Write => "write",
+            Self::Edit => "edit",
+            Self::Bash => "bash",
         }
+    }
+
+    pub const fn is_mutating(self) -> bool {
+        matches!(self, Self::Write | Self::Edit | Self::Bash)
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -38,6 +58,9 @@ impl ToolName {
             "grep" => Some(Self::Grep),
             "find" => Some(Self::Find),
             "ls" => Some(Self::Ls),
+            "write" => Some(Self::Write),
+            "edit" => Some(Self::Edit),
+            "bash" => Some(Self::Bash),
             _ => None,
         }
     }
@@ -66,8 +89,14 @@ impl ToolSet {
         }
     }
 
-    /// Parses a comma-separated tool specification such as `read,grep`, `all`,
-    /// `readonly`, or `off`.
+    pub fn read_write() -> Self {
+        Self {
+            tools: ToolName::ALL.to_vec(),
+        }
+    }
+
+    /// Parses a comma-separated tool specification such as `read,grep`, `rw`,
+    /// `coding`, `readonly`, `all`, or `off`.
     pub fn parse_list(spec: &str) -> Result<Self, String> {
         let trimmed = spec.trim();
         if trimmed.is_empty() {
@@ -80,7 +109,7 @@ impl ToolSet {
             .collect();
         if items.is_empty() {
             return Err(format!(
-                "invalid tool list `{spec}`; expected tool names, `all`, or `off`"
+                "invalid tool list `{spec}`; expected tool names, `readonly`, `rw`, or `off`"
             ));
         }
         let is_off = |s: &str| s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("off");
@@ -104,14 +133,26 @@ impl ToolSet {
                 }
                 continue;
             }
+            if item.eq_ignore_ascii_case("rw")
+                || item.eq_ignore_ascii_case("coding")
+                || item.eq_ignore_ascii_case("read-write")
+                || item.eq_ignore_ascii_case("readwrite")
+            {
+                for tool in ToolName::ALL {
+                    if !selected.contains(&tool) {
+                        selected.push(tool);
+                    }
+                }
+                continue;
+            }
             let Some(tool) = ToolName::from_name(item) else {
-                let valid = ToolName::READ_ONLY
+                let valid = ToolName::ALL
                     .iter()
                     .map(|t| t.as_str())
                     .collect::<Vec<_>>()
                     .join(", ");
                 return Err(format!(
-                    "unknown tool `{item}`; available tools: {valid} (or `all`, `off`)"
+                    "unknown tool `{item}`; available tools: {valid} (or `readonly`, `rw`, `coding`, `off`)"
                 ));
             };
             if !selected.contains(&tool) {
@@ -214,6 +255,9 @@ pub fn execute(set: &ToolSet, workdir: &Path, name: &str, args: Option<&Value>) 
         ToolName::Grep => exec::grep(workdir, args),
         ToolName::Find => exec::find(workdir, args),
         ToolName::Ls => exec::ls(workdir, args),
+        ToolName::Write => exec::write(workdir, args),
+        ToolName::Edit => exec::edit(workdir, args),
+        ToolName::Bash => exec::bash(workdir, args),
     }
 }
 
@@ -260,6 +304,28 @@ pub fn format_call_summary(name: &str, args: Option<&Value>) -> String {
         Some(ToolName::Ls) => {
             let path = format_arg_token(get_str("path").unwrap_or("."));
             format!("ls {path}")
+        }
+        Some(ToolName::Write) => {
+            let path = format_arg_token(get_str("path").unwrap_or("?"));
+            let bytes = get_str("content").map_or(0, str::len);
+            format!("write {path} ({bytes} bytes)")
+        }
+        Some(ToolName::Edit) => {
+            let path = format_arg_token(get_str("path").unwrap_or("?"));
+            let replace_all = map
+                .and_then(|m| m.get("replace_all"))
+                .is_some_and(|v| matches!(v, Value::Bool(true)));
+            if replace_all {
+                format!("edit {path} (replace_all)")
+            } else {
+                format!("edit {path}")
+            }
+        }
+        Some(ToolName::Bash) => {
+            let cmd = get_str("command").unwrap_or("?");
+            let preview: String = cmd.chars().take(60).collect();
+            let suffix = if cmd.chars().count() > 60 { "..." } else { "" };
+            format!("bash {:?}{suffix}", preview)
         }
         None => {
             let label = format_arg_token(name);
@@ -313,8 +379,24 @@ mod tests {
         assert_eq!(subset.names(), &[ToolName::Read, ToolName::Ls]);
         assert_eq!(subset.summary(), "read, ls");
 
-        let err = ToolSet::parse_list("read,bash").unwrap_err();
-        assert!(err.contains("unknown tool `bash`"), "{err}");
+        let err = ToolSet::parse_list("read,bogus").unwrap_err();
+        assert!(err.contains("unknown tool `bogus`"), "{err}");
+
+        assert_eq!(ToolSet::parse_list("rw").unwrap(), ToolSet::read_write());
+        assert_eq!(
+            ToolSet::parse_list("coding").unwrap(),
+            ToolSet::read_write()
+        );
+        let rw_subset = ToolSet::parse_list("read,write,edit,bash").unwrap();
+        assert_eq!(
+            rw_subset.names(),
+            &[
+                ToolName::Read,
+                ToolName::Write,
+                ToolName::Edit,
+                ToolName::Bash
+            ]
+        );
 
         let commas = ToolSet::parse_list(",,,").unwrap_err();
         assert!(commas.contains("invalid tool list"), "{commas}");
@@ -338,11 +420,11 @@ mod tests {
             "Error: tool `read` is not enabled (no tools are enabled)"
         );
 
-        let unknown = execute(&empty, Path::new("."), "bash", None);
+        let unknown = execute(&empty, Path::new("."), "bogus", None);
         assert!(unknown.is_error);
         assert_eq!(
             unknown.output,
-            "Error: unknown tool `bash` (no tools are enabled)"
+            "Error: unknown tool `bogus` (no tools are enabled)"
         );
     }
 

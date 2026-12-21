@@ -597,7 +597,8 @@ pub struct RunSummary {
     pub thought_tokens: usize,
     /// The context limit, 0 when unknown.
     pub context_limit: usize,
-    /// Why the reply ended: `eos`, `length`, `context` or `cancelled`.
+    /// Why the reply ended: `eos`, `length`, `context`, `context_limit`,
+    /// `turn_limit`, `repeated_tool_call`, `time_budget`, `token_budget`, or `cancelled`.
     pub stop: &'static str,
     /// Speculative decoding rounds (`0` for plain decode).
     pub spec_rounds: usize,
@@ -680,10 +681,15 @@ pub fn render_summary(summary: &RunSummary, colour: bool) -> String {
         } else {
             String::new()
         };
+        let stop_suffix = if stop != "eos" {
+            format!(", stopped: {stop}")
+        } else {
+            String::new()
+        };
         return format!(
             "Stats: {gen_tps:.2} gen TPS ({gen_tokens} tokens in {gen_secs:.2}s), \
              {prompt_tps:.2} prompt TPS ({prompt_tokens} tokens in {prompt_secs:.2}s), \
-             total {total_secs:.2}s, context {context}{spec_suffix}\n"
+             total {total_secs:.2}s, context {context}{spec_suffix}{stop_suffix}\n"
         );
     }
     // `generate` includes thinking tokens. `context` is prompt plus generated
@@ -902,6 +908,34 @@ mod tests {
         assert_eq!(json["seed"], 42);
         assert_eq!(json["stop"], "eos");
         assert_eq!(json["generated_tokens"], 1649);
+    }
+
+    #[test]
+    fn non_eos_stop_reason_is_surfaced_in_plain_styled_and_json_summaries() {
+        for reason in [
+            "repeated_tool_call",
+            "time_budget",
+            "token_budget",
+            "turn_limit",
+            "context_limit",
+            "cancelled",
+        ] {
+            let mut s = sample();
+            s.stop = reason;
+            let plain = render_summary(&s, false);
+            assert!(
+                plain.contains(&format!("stopped: {reason}")),
+                "plain missing {reason}: {plain}"
+            );
+            let styled = render_summary(&s, true);
+            assert!(
+                styled.contains(&format!("stopped: {reason}")),
+                "styled missing {reason}: {styled}"
+            );
+            let json: serde_json::Value =
+                serde_json::from_str(&summary_json(&s, "m.k4", 42)).expect("json");
+            assert_eq!(json["stop"], reason);
+        }
     }
 
     #[test]

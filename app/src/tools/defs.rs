@@ -139,6 +139,62 @@ pub fn schema_for(tool: ToolName) -> Value {
             ],
             &[],
         ),
+        ToolName::Write => function_tool(
+            "write",
+            "Create or overwrite a text file inside the working directory. Missing parent directories inside the working directory are created automatically.",
+            &[
+                (
+                    "path",
+                    prop(
+                        "string",
+                        "Path to the file to write (relative to the working directory or absolute inside it; paths outside the working directory are rejected).",
+                    ),
+                ),
+                ("content", prop("string", "Full file content to write.")),
+            ],
+            &["path", "content"],
+        ),
+        ToolName::Edit => function_tool(
+            "edit",
+            "Perform an exact search-and-replace in an existing UTF-8 file inside the working directory. Fails if old_text is not found, or if it matches multiple times when replace_all is false.",
+            &[
+                (
+                    "path",
+                    prop(
+                        "string",
+                        "Path to the file to edit (relative to the working directory or absolute inside it).",
+                    ),
+                ),
+                (
+                    "old_text",
+                    prop("string", "Exact text to find and replace."),
+                ),
+                ("new_text", prop("string", "Replacement text.")),
+                (
+                    "replace_all",
+                    prop(
+                        "boolean",
+                        "Replace all occurrences instead of requiring a unique match (default: false).",
+                    ),
+                ),
+            ],
+            &["path", "old_text", "new_text"],
+        ),
+        ToolName::Bash => function_tool(
+            "bash",
+            "Execute a shell command (`sh -c`) in the working directory with a configurable timeout (default: 30s) and bounded output (50 KiB). Returns stdout, stderr, and exit code.",
+            &[
+                (
+                    "command",
+                    prop("string", "Shell command to execute via `sh -c`."),
+                ),
+                (
+                    "timeout_secs",
+                    prop("integer", "Timeout in seconds (default: 30, max: 300)."),
+                ),
+            ],
+            &["command"],
+        ),
     }
 }
 
@@ -147,13 +203,24 @@ pub fn system_guidance(set: &ToolSet, workdir: &Path) -> String {
     if set.is_empty() {
         return String::new();
     }
-    format!(
-        "You have read-only workspace tools ({}) rooted at {}. Paths outside that root are rejected.\n\
-         Use these tools to inspect files and search the workspace before answering questions about it. \
-         Do not guess file contents or paths you have not checked.",
-        set.summary(),
-        workdir.display()
-    )
+    let has_mutating = set.names().iter().any(|t| t.is_mutating());
+    if has_mutating {
+        format!(
+            "You have workspace tools ({}) rooted at {}. Paths outside that root are rejected.\n\
+             Use these tools to inspect, edit, write, and run commands in the workspace. \
+             Do not guess file contents or paths you have not checked.",
+            set.summary(),
+            workdir.display()
+        )
+    } else {
+        format!(
+            "You have read-only workspace tools ({}) rooted at {}. Paths outside that root are rejected.\n\
+             Use these tools to inspect files and search the workspace before answering questions about it. \
+             Do not guess file contents or paths you have not checked.",
+            set.summary(),
+            workdir.display()
+        )
+    }
 }
 
 fn prop(ty: &str, description: &str) -> Value {
@@ -234,6 +301,7 @@ mod tests {
                     assert!(desc.contains("working directory"), "{desc}");
                 }
                 ToolName::Grep => assert!(desc.contains("50 KiB"), "{desc}"),
+                ToolName::Write | ToolName::Edit | ToolName::Bash => {}
             }
             let params = fn_obj.get("parameters").expect("parameters");
             assert_eq!(params.get("type").and_then(Value::as_str), Some("object"));

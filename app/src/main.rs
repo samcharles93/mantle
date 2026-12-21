@@ -383,17 +383,33 @@ struct RunArgs {
     #[arg(long = "agent", help_heading = TOOLS)]
     agent: bool,
 
-    /// Comma-separated built-in tools to enable (`read,grep,find,ls`, `all`, or `off`)
+    /// Comma-separated built-in tools to enable (`read,grep,find,ls,write,edit,bash`, `readonly`, `rw`, `coding`, or `off`)
     #[arg(short = 't', long = "tools", value_name = "LIST", help_heading = TOOLS)]
     tools: Option<String>,
 
-    /// Prompt on stderr before running each tool call
+    /// Prompt on stderr before running each tool call (including read-only tools)
     #[arg(long = "confirm", help_heading = TOOLS)]
     confirm: bool,
+
+    /// Skip confirmation prompts for mutating tools (`write`, `edit`, `bash`)
+    #[arg(short = 'y', long = "yes", alias = "no-confirm", help_heading = TOOLS)]
+    yes: bool,
 
     /// Maximum tool-call rounds per prompt; 0 means unlimited
     #[arg(long = "max-tool-turns", default_value_t = 16, help_heading = TOOLS)]
     max_tool_turns: usize,
+
+    /// Maximum wall-clock seconds for the agent loop per prompt; 0 means unlimited
+    #[arg(long = "max-agent-secs", default_value_t = 0, value_name = "SECS", help_heading = TOOLS)]
+    max_agent_secs: u64,
+
+    /// Maximum generated tokens across the agent loop per prompt; 0 means unlimited
+    #[arg(long = "max-agent-tokens", default_value_t = 0, value_name = "TOKENS", help_heading = TOOLS)]
+    max_agent_tokens: usize,
+
+    /// Stop the agent loop after this many consecutive identical tool-call rounds; 0 disables
+    #[arg(long = "max-repeated-tool-calls", default_value_t = 3, value_name = "N", help_heading = TOOLS)]
+    max_repeated_tool_calls: usize,
 
     /// Root directory for built-in tools; paths outside it are rejected (defaults to the current directory)
     #[arg(long = "workdir", value_name = "DIR", help_heading = TOOLS)]
@@ -1237,7 +1253,7 @@ fn once(
         print_profile(loaded.profile.as_deref());
     }
     if let Some(path) = path
-        && outcome.summary.stop != turn::Stop::Cancelled.label()
+        && outcome.stop_reason != turn::Stop::Cancelled.label()
     {
         chat::save(&path, &loaded.name, &messages)?;
     }
@@ -2743,6 +2759,33 @@ mod tests {
         let bad_dir = parse_run(&["--workdir", "/nonexistent-mantle-dir-xyz", "m.mcf", "hi"]);
         let err = resolve_agent_config(&bad_dir).unwrap_err().to_string();
         assert!(err.contains("--workdir"), "{err}");
+
+        let rw = parse_run(&[
+            "--tools",
+            "rw",
+            "--yes",
+            "--max-agent-secs",
+            "120",
+            "--max-agent-tokens",
+            "4096",
+            "--max-repeated-tool-calls",
+            "4",
+            "m.mcf",
+            "hi",
+        ]);
+        let cfg = resolve_agent_config(&rw).expect("rw config");
+        assert_eq!(cfg.tools, ToolSet::read_write());
+        assert!(rw.yes);
+        assert_eq!(rw.max_agent_secs, 120);
+        assert_eq!(rw.max_agent_tokens, 4096);
+        assert_eq!(rw.max_repeated_tool_calls, 4);
+
+        let no_confirm = parse_run(&["--tools", "coding", "--no-confirm", "m.mcf", "hi"]);
+        assert!(no_confirm.yes);
+        assert_eq!(
+            resolve_agent_config(&no_confirm).expect("coding").tools,
+            ToolSet::read_write()
+        );
     }
 
     #[cfg(feature = "cuda")]

@@ -477,7 +477,10 @@ fn strip_one_surrounding_newline(s: &str) -> &str {
 /// Coerces XML parameter text into typed `Value`s for non-string parameters
 /// while keeping path/pattern/glob strings literal.
 fn coerce_xml_param(key: &str, text: &str) -> Value {
-    if matches!(key, "path" | "pattern" | "glob") {
+    if matches!(
+        key,
+        "path" | "pattern" | "glob" | "content" | "old_text" | "new_text" | "command"
+    ) {
         return Value::String(text.to_string());
     }
     let trimmed = text.trim();

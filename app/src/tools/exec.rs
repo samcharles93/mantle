@@ -1,4 +1,5 @@
-//! Implementations of the built-in read-only tools: `read`, `grep`, `find`, `ls`.
+//! Implementations of the built-in workspace tools: `read`, `grep`, `find`, `ls`,
+//! `write`, `edit`, and `bash`.
 //!
 //! Output is deterministic (sorted entries/paths) and bounded in both item count
 //! and byte size so tool responses cannot overwhelm a model's context window.
@@ -8,8 +9,9 @@ use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::ops::ControlFlow;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::template::Value;
 use crate::tools::ToolResult;
@@ -32,6 +34,10 @@ const GREP_TEXT_PREFIX: usize = 4 * MAX_GREP_LINE_CHARS;
 pub const DEFAULT_FIND_LIMIT: usize = 1000;
 /// Default entry cap for `ls`.
 pub const DEFAULT_LS_LIMIT: usize = 500;
+/// Default timeout for `bash` commands (seconds).
+pub const DEFAULT_BASH_TIMEOUT_SECS: usize = 30;
+/// Maximum allowed timeout for `bash` commands (seconds).
+pub const MAX_BASH_TIMEOUT_SECS: usize = 300;
 
 /// Directories skipped by default during recursive traversal (`find` and fallback `grep`).
 const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules"];
@@ -1119,6 +1125,342 @@ fn join_bounded(items: &[String], limit: usize, max_bytes: usize) -> (String, us
         shown += 1;
     }
     (out, shown, by_bytes)
+}
+
+/// Creates or overwrites a file strictly inside `workdir`.
+pub fn write(workdir: &Path, args: Option<&Value>) -> ToolResult {
+    let Some(raw_path) = arg_str(args, "path")
+        .map(str::trim)
+        .filter(|p| !p.strip_prefix('@').unwrap_or(p).trim().is_empty())
+    else {
+        return ToolResult::err("missing required parameter `path`");
+    };
+    let Some(content) = arg_str(args, "content") else {
+        return ToolResult::err("missing required parameter `content`");
+    };
+    let workdir = match canonical_workdir(workdir) {
+        Ok(dir) => dir,
+        Err(err) => return err,
+    };
+    let target = match resolve_confined_for_write(&workdir, raw_path) {
+        Ok(path) => path,
+        Err(err) => return err,
+    };
+    let rel = display_rel(&workdir, &target);
+
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            match fs::canonicalize(&target) {
+                Ok(canon) if canon.starts_with(&workdir) => {
+                    if canon.is_dir() {
+                        return ToolResult::err(format!("{rel} is a directory"));
+                    }
+                }
+                Ok(_) => return outside_error(&workdir, raw_path),
+                Err(_) => {
+                    return ToolResult::err(format!(
+                        "{rel} is a broken symlink; refusing to write through it"
+                    ));
+                }
+            }
+        } else if meta.is_dir() {
+            return ToolResult::err(format!("{rel} is a directory"));
+        }
+    }
+
+    if let Some(parent) = target.parent()
+        && let Err(err) = fs::create_dir_all(parent)
+    {
+        return ToolResult::err(format!("{rel}: {err}"));
+    }
+    if let Err(err) = fs::write(&target, content.as_bytes()) {
+        return ToolResult::err(format!("{rel}: {err}"));
+    }
+
+    let bytes = content.len();
+    let lines = content.lines().count();
+    let brief = format!("{bytes} bytes");
+    ToolResult::ok(format!("Wrote {rel} ({bytes} bytes, {lines} lines)"), brief)
+}
+
+/// Performs an exact search-and-replace in an existing UTF-8 file inside `workdir`.
+pub fn edit(workdir: &Path, args: Option<&Value>) -> ToolResult {
+    let Some(raw_path) = arg_str(args, "path")
+        .map(str::trim)
+        .filter(|p| !p.strip_prefix('@').unwrap_or(p).trim().is_empty())
+    else {
+        return ToolResult::err("missing required parameter `path`");
+    };
+    let Some(old_text) = arg_str(args, "old_text") else {
+        return ToolResult::err("missing required parameter `old_text`");
+    };
+    if old_text.is_empty() {
+        return ToolResult::err("`old_text` must not be empty");
+    }
+    let Some(new_text) = arg_str(args, "new_text") else {
+        return ToolResult::err("missing required parameter `new_text`");
+    };
+    let replace_all = arg_bool(args, "replace_all").unwrap_or(false);
+
+    let workdir = match canonical_workdir(workdir) {
+        Ok(dir) => dir,
+        Err(err) => return err,
+    };
+    let path = match resolve_confined(&workdir, Some(raw_path)) {
+        Ok(path) => path,
+        Err(err) => return err,
+    };
+    let rel = display_rel(&workdir, &path);
+
+    let meta = match fs::metadata(&path) {
+        Ok(m) => m,
+        Err(err) => return ToolResult::err(format!("{rel}: {err}")),
+    };
+    if meta.is_dir() {
+        return ToolResult::err(format!("{rel} is a directory"));
+    }
+    if !meta.is_file() {
+        return ToolResult::err(format!("{rel} is not a regular file"));
+    }
+    if meta.len() > MAX_FILE_READ_BYTES {
+        return ToolResult::err(format!("{rel} exceeds 16 MiB edit cap"));
+    }
+
+    let content = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) => return ToolResult::err(format!("{rel}: {err}")),
+    };
+    let matches = content.match_indices(old_text).count();
+    if matches == 0 {
+        return ToolResult::err(format!("old_text not found in {rel}"));
+    }
+    if matches > 1 && !replace_all {
+        return ToolResult::err(format!(
+            "old_text matched {matches} times in {rel}; provide more context or set replace_all=true"
+        ));
+    }
+
+    let updated = if replace_all {
+        content.replace(old_text, new_text)
+    } else {
+        content.replacen(old_text, new_text, 1)
+    };
+    if let Err(err) = fs::write(&path, updated.as_bytes()) {
+        return ToolResult::err(format!("{rel}: {err}"));
+    }
+
+    let replaced = if replace_all { matches } else { 1 };
+    let noun = if replaced == 1 {
+        "replacement"
+    } else {
+        "replacements"
+    };
+    let brief = format!("{replaced} {noun}");
+    ToolResult::ok(format!("Edited {rel} ({replaced} {noun})"), brief)
+}
+
+/// Executes `sh -c <command>` in `workdir` with a timeout and bounded output.
+pub fn bash(workdir: &Path, args: Option<&Value>) -> ToolResult {
+    let secs = arg_usize(args, "timeout_secs")
+        .unwrap_or(DEFAULT_BASH_TIMEOUT_SECS)
+        .clamp(1, MAX_BASH_TIMEOUT_SECS);
+    bash_with_timeout(workdir, args, Duration::from_secs(secs as u64))
+}
+
+fn bash_with_timeout(workdir: &Path, args: Option<&Value>, timeout: Duration) -> ToolResult {
+    let Some(command) = arg_str(args, "command").filter(|c| !c.trim().is_empty()) else {
+        return ToolResult::err("missing required parameter `command`");
+    };
+    let workdir = match canonical_workdir(workdir) {
+        Ok(dir) => dir,
+        Err(err) => return err,
+    };
+
+    let mut child = match Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(&workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) => return ToolResult::err(format!("failed to spawn sh: {err}")),
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let cap = MAX_OUTPUT_BYTES + 1;
+    let out_handle = std::thread::spawn(move || read_bounded_stream(stdout_pipe, cap));
+    let err_handle = std::thread::spawn(move || read_bounded_stream(stderr_pipe, cap));
+
+    let started = Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break None,
+        }
+    };
+
+    let (stdout_bytes, out_trunc) = out_handle.join().unwrap_or_default();
+    let (stderr_bytes, err_trunc) = err_handle.join().unwrap_or_default();
+
+    let combined = format_bash_output(&stdout_bytes, out_trunc, &stderr_bytes, err_trunc);
+    if timed_out {
+        let mut msg = format!("command timed out after {}ms", timeout.as_millis());
+        if !combined.is_empty() {
+            msg.push('\n');
+            msg.push_str(&combined);
+        }
+        return ToolResult::err(msg);
+    }
+
+    let code = status.and_then(|s| s.code()).unwrap_or(-1);
+    let mut output = format!("exit code: {code}");
+    if !combined.is_empty() {
+        output.push('\n');
+        output.push_str(&combined);
+    }
+    if status.is_some_and(|s| s.success()) {
+        ToolResult::ok(output, "exit 0")
+    } else {
+        ToolResult {
+            output,
+            is_error: true,
+            brief: format!("exit {code}"),
+        }
+    }
+}
+
+fn read_bounded_stream<R: Read>(pipe: Option<R>, cap: usize) -> (Vec<u8>, bool) {
+    let Some(mut reader) = pipe else {
+        return (Vec::new(), false);
+    };
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() < cap {
+                    let take = n.min(cap - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    if buf.len() >= cap {
+        buf.truncate(cap - 1);
+        truncated = true;
+    }
+    (buf, truncated)
+}
+
+fn format_bash_output(
+    stdout_bytes: &[u8],
+    out_trunc: bool,
+    stderr_bytes: &[u8],
+    err_trunc: bool,
+) -> String {
+    let stdout = String::from_utf8_lossy(stdout_bytes);
+    let stderr = String::from_utf8_lossy(stderr_bytes);
+    let mut combined = String::new();
+    if !stdout.is_empty() && !stderr.is_empty() {
+        combined.push_str("stdout:\n");
+        combined.push_str(stdout.trim_end_matches('\n'));
+        combined.push_str("\nstderr:\n");
+        combined.push_str(stderr.trim_end_matches('\n'));
+    } else if !stdout.is_empty() {
+        combined.push_str(stdout.trim_end_matches('\n'));
+    } else if !stderr.is_empty() {
+        combined.push_str("stderr:\n");
+        combined.push_str(stderr.trim_end_matches('\n'));
+    }
+    let was_truncated = out_trunc || err_trunc || combined.len() > MAX_OUTPUT_BYTES;
+    if combined.len() > MAX_OUTPUT_BYTES {
+        let cut = floor_char_boundary(&combined, MAX_OUTPUT_BYTES);
+        combined.truncate(cut);
+    }
+    if was_truncated {
+        combined.push_str(&format!(
+            "\n\n[Output truncated to {} KiB]",
+            MAX_OUTPUT_BYTES / 1024
+        ));
+    }
+    combined
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(Component::ParentDir.as_os_str());
+                }
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
+}
+
+/// Resolves a possibly non-existent path for `write`, ensuring that lexical
+/// `..` traversal and every existing ancestor/symlink stay inside `workdir`.
+fn resolve_confined_for_write(workdir: &Path, raw: &str) -> Result<PathBuf, ToolResult> {
+    let (candidate, requested) = candidate_path(workdir, Some(raw));
+    let normalized = normalize_lexical(&candidate);
+    if !normalized.starts_with(workdir) {
+        return Err(outside_error(workdir, &requested));
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut ancestor = normalized.as_path();
+    loop {
+        match fs::canonicalize(ancestor) {
+            Ok(canon) => {
+                if !canon.starts_with(workdir) {
+                    return Err(outside_error(workdir, &requested));
+                }
+                let mut resolved = canon;
+                for seg in tail.into_iter().rev() {
+                    resolved.push(seg);
+                }
+                return Ok(resolved);
+            }
+            Err(_) => {
+                if let Some(name) = ancestor.file_name() {
+                    tail.push(name.to_os_string());
+                }
+                let Some(parent) = ancestor.parent() else {
+                    return Err(outside_error(workdir, &requested));
+                };
+                if parent == ancestor {
+                    return Err(outside_error(workdir, &requested));
+                }
+                ancestor = parent;
+            }
+        }
+    }
 }
 
 fn canonical_workdir(workdir: &Path) -> Result<PathBuf, ToolResult> {
@@ -2391,6 +2733,226 @@ mod tests {
         }
 
         let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_creates_nested_file_and_rejects_escapes() {
+        let dir = temp_workspace("write-confine");
+        let outside = temp_workspace("write-outside");
+
+        let ok = write(
+            &dir,
+            Some(&obj(&[
+                ("path", Value::String("sub/nested/hello.txt".into())),
+                ("content", Value::String("line1\nline2\n".into())),
+            ])),
+        );
+        assert!(!ok.is_error, "{}", ok.output);
+        assert_eq!(
+            fs::read_to_string(dir.join("sub/nested/hello.txt")).unwrap(),
+            "line1\nline2\n"
+        );
+
+        let traversal = write(
+            &dir,
+            Some(&obj(&[
+                (
+                    "path",
+                    Value::String("nonexistent/../../outside.txt".into()),
+                ),
+                ("content", Value::String("bad".into())),
+            ])),
+        );
+        assert!(traversal.is_error);
+        assert!(
+            traversal.output.contains("outside the working directory"),
+            "{}",
+            traversal.output
+        );
+
+        let abs_outside = write(
+            &dir,
+            Some(&obj(&[
+                (
+                    "path",
+                    Value::String(outside.join("bad.txt").to_string_lossy().into_owned()),
+                ),
+                ("content", Value::String("bad".into())),
+            ])),
+        );
+        assert!(abs_outside.is_error);
+        assert!(!outside.join("bad.txt").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_dir = dir.join("escape-dir");
+            symlink(&outside, &link_dir).expect("symlink dir");
+            let sym_dir = write(
+                &dir,
+                Some(&obj(&[
+                    ("path", Value::String("escape-dir/new/pwn.txt".into())),
+                    ("content", Value::String("bad".into())),
+                ])),
+            );
+            assert!(sym_dir.is_error, "{}", sym_dir.output);
+            assert!(!outside.join("new/pwn.txt").exists());
+
+            let link_file = dir.join("escape-file.txt");
+            let target_file = outside.join("target.txt");
+            fs::write(&target_file, "keep").expect("write");
+            symlink(&target_file, &link_file).expect("symlink file");
+            let sym_file = write(
+                &dir,
+                Some(&obj(&[
+                    ("path", Value::String("escape-file.txt".into())),
+                    ("content", Value::String("overwritten".into())),
+                ])),
+            );
+            assert!(sym_file.is_error, "{}", sym_file.output);
+            assert_eq!(fs::read_to_string(&target_file).unwrap(), "keep");
+        }
+
+        let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_replaces_uniquely_and_rejects_ambiguous_or_escaped_targets() {
+        let dir = temp_workspace("edit-test");
+        let outside = temp_workspace("edit-outside");
+        fs::write(dir.join("code.txt"), "alpha\nbeta\nalpha\ngamma\n").expect("write");
+
+        let missing = edit(
+            &dir,
+            Some(&obj(&[
+                ("path", Value::String("code.txt".into())),
+                ("old_text", Value::String("delta".into())),
+                ("new_text", Value::String("omega".into())),
+            ])),
+        );
+        assert!(missing.is_error);
+        assert!(missing.output.contains("not found"), "{}", missing.output);
+
+        let ambiguous = edit(
+            &dir,
+            Some(&obj(&[
+                ("path", Value::String("code.txt".into())),
+                ("old_text", Value::String("alpha".into())),
+                ("new_text", Value::String("ALPHA".into())),
+            ])),
+        );
+        assert!(ambiguous.is_error);
+        assert!(
+            ambiguous.output.contains("matched 2 times"),
+            "{}",
+            ambiguous.output
+        );
+
+        let unique = edit(
+            &dir,
+            Some(&obj(&[
+                ("path", Value::String("code.txt".into())),
+                ("old_text", Value::String("beta".into())),
+                ("new_text", Value::String("BETA".into())),
+            ])),
+        );
+        assert!(!unique.is_error, "{}", unique.output);
+        assert_eq!(
+            fs::read_to_string(dir.join("code.txt")).unwrap(),
+            "alpha\nBETA\nalpha\ngamma\n"
+        );
+
+        let all = edit(
+            &dir,
+            Some(&obj(&[
+                ("path", Value::String("code.txt".into())),
+                ("old_text", Value::String("alpha".into())),
+                ("new_text", Value::String("ALPHA".into())),
+                ("replace_all", Value::Bool(true)),
+            ])),
+        );
+        assert!(!all.is_error, "{}", all.output);
+        assert_eq!(all.brief, "2 replacements");
+        assert_eq!(
+            fs::read_to_string(dir.join("code.txt")).unwrap(),
+            "ALPHA\nBETA\nALPHA\ngamma\n"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let ext = outside.join("ext.txt");
+            fs::write(&ext, "hello").expect("write");
+            symlink(&ext, dir.join("ext-link.txt")).expect("symlink");
+            let sym = edit(
+                &dir,
+                Some(&obj(&[
+                    ("path", Value::String("ext-link.txt".into())),
+                    ("old_text", Value::String("hello".into())),
+                    ("new_text", Value::String("hacked".into())),
+                ])),
+            );
+            assert!(sym.is_error);
+            assert!(sym.output.contains("outside the working directory"));
+            assert_eq!(fs::read_to_string(&ext).unwrap(), "hello");
+        }
+
+        let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bash_runs_in_workdir_reports_exit_code_bounds_output_and_times_out() {
+        let dir = temp_workspace("bash-test");
+
+        let ok = bash(
+            &dir,
+            Some(&obj(&[(
+                "command",
+                Value::String("pwd && echo hello".into()),
+            )])),
+        );
+        assert!(!ok.is_error, "{}", ok.output);
+        assert_eq!(ok.brief, "exit 0");
+        assert!(ok.output.contains("hello"), "{}", ok.output);
+
+        let fail = bash(
+            &dir,
+            Some(&obj(&[(
+                "command",
+                Value::String("echo oops >&2; exit 7".into()),
+            )])),
+        );
+        assert!(fail.is_error);
+        assert_eq!(fail.brief, "exit 7");
+        assert!(fail.output.contains("exit code: 7"), "{}", fail.output);
+        assert!(fail.output.contains("oops"), "{}", fail.output);
+
+        let big = bash(
+            &dir,
+            Some(&obj(&[(
+                "command",
+                Value::String("head -c 70000 /dev/zero | tr '\\0' 'x'".into()),
+            )])),
+        );
+        assert!(!big.is_error, "{}", big.output);
+        assert!(
+            big.output.contains("Output truncated to 50 KiB"),
+            "{}",
+            big.output
+        );
+        assert!(big.output.len() <= MAX_OUTPUT_BYTES + 256);
+
+        let timed = bash_with_timeout(
+            &dir,
+            Some(&obj(&[("command", Value::String("sleep 5".into()))])),
+            Duration::from_millis(50),
+        );
+        assert!(timed.is_error);
+        assert!(timed.output.contains("timed out"), "{}", timed.output);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -6,13 +6,14 @@
 //! results back until the model produces a final answer or reaches
 //! `--max-tool-turns`.
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mantle_app::template::{Message, ToolCall, Value};
 use mantle_app::tools::parse::parse_tool_calls;
-use mantle_app::tools::{self, ToolResult, ToolSet};
+use mantle_app::tools::{self, ToolName, ToolResult, ToolSet};
 use mantle_engine::multimodal::MediaInput;
 
 use crate::style::{self, ConfirmOutcome, Output, RunSummary, Stats};
@@ -20,6 +21,7 @@ use crate::turn::{self, Loaded, Stop};
 use crate::{RunArgs, assistant_message, chat, render_conversation_with_tools};
 
 const WRAP_UP_GUIDANCE: &str = "You have reached the tool-call turn limit. Do not call any more tools; provide your final answer now using the tool results already gathered.";
+const REPEAT_WRAP_UP_GUIDANCE: &str = "You repeated the exact same tool call(s) multiple times without making progress. Do not call any more tools; provide your final answer now using the information already gathered.";
 const MAX_COMPACTIONS_PER_TURN: usize = 4;
 const COMPACT_MIN_CHARS: usize = 128;
 const COMPACT_KEEP_HEAD_CHARS: usize = 80;
@@ -44,6 +46,26 @@ impl AgentConfig {
 /// Aggregated result of a completed user turn (including any tool rounds).
 pub(crate) struct AgentOutcome {
     pub summary: RunSummary,
+    pub stop_reason: &'static str,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AgentBudgets {
+    max_duration: Option<Duration>,
+    max_tokens: usize,
+    max_repeated_calls: usize,
+    interactive: bool,
+}
+
+impl AgentBudgets {
+    fn from_cli(cli: &RunArgs, interactive: bool) -> Self {
+        Self {
+            max_duration: (cli.max_agent_secs > 0).then(|| Duration::from_secs(cli.max_agent_secs)),
+            max_tokens: cli.max_agent_tokens,
+            max_repeated_calls: cli.max_repeated_tool_calls,
+            interactive,
+        }
+    }
 }
 
 /// Runs one user turn (with zero or more tool-call rounds) and appends all
@@ -57,8 +79,10 @@ pub(crate) fn run_turn(
     agent: &AgentConfig,
     stats_mode: Stats,
 ) -> Result<AgentOutcome, Box<dyn std::error::Error>> {
+    let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let budgets = AgentBudgets::from_cli(cli, interactive);
     chat::interruptible(|cancel| {
-        run_turn_with_hooks(
+        run_turn_with_budgets(
             loaded,
             messages,
             media,
@@ -67,6 +91,7 @@ pub(crate) fn run_turn(
             agent,
             stats_mode,
             cancel,
+            budgets,
             |summary| crate::keys::released(|| style::confirm_tool_checked(summary)),
         )
     })
@@ -80,6 +105,50 @@ fn steps_for_round(steps: i64, used_gen_tokens: usize) -> i64 {
     }
 }
 
+fn effective_steps(cli_steps: i64, max_agent_tokens: usize, used_gen_tokens: usize) -> i64 {
+    let from_cli = steps_for_round(cli_steps, used_gen_tokens);
+    if max_agent_tokens == 0 {
+        return from_cli;
+    }
+    let from_budget = (max_agent_tokens as u64).saturating_sub(used_gen_tokens as u64) as i64;
+    if from_cli > 0 {
+        from_cli.min(from_budget)
+    } else {
+        from_budget
+    }
+}
+
+fn canonical_round_fingerprint(calls: &[ToolCall]) -> String {
+    let mut out = String::new();
+    for (idx, call) in calls.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(call.function.name.trim());
+        out.push(':');
+        match &call.function.arguments {
+            Some(v) => {
+                if let Ok(json) = mantle_app::template::json_string(v) {
+                    out.push_str(&json);
+                }
+            }
+            None => out.push_str("{}"),
+        }
+    }
+    out
+}
+
+fn call_needs_confirm(tool_name: &str, confirm_all: bool, yes: bool, interactive: bool) -> bool {
+    if confirm_all {
+        return true;
+    }
+    if yes || !interactive {
+        return false;
+    }
+    ToolName::from_name(tool_name).is_some_and(ToolName::is_mutating)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn run_turn_with_hooks(
     loaded: &mut Loaded,
@@ -90,6 +159,25 @@ fn run_turn_with_hooks(
     agent: &AgentConfig,
     stats_mode: Stats,
     cancel: &AtomicBool,
+    confirm: impl FnMut(&str) -> ConfirmOutcome,
+) -> Result<AgentOutcome, Box<dyn std::error::Error>> {
+    let budgets = AgentBudgets::from_cli(cli, false);
+    run_turn_with_budgets(
+        loaded, messages, media, cli, seed, agent, stats_mode, cancel, budgets, confirm,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_turn_with_budgets(
+    loaded: &mut Loaded,
+    messages: &mut Vec<Message>,
+    media: &MediaInput,
+    cli: &RunArgs,
+    seed: i64,
+    agent: &AgentConfig,
+    stats_mode: Stats,
+    cancel: &AtomicBool,
+    budgets: AgentBudgets,
     mut confirm: impl FnMut(&str) -> ConfirmOutcome,
 ) -> Result<AgentOutcome, Box<dyn std::error::Error>> {
     let turn_started = Instant::now();
@@ -130,8 +218,10 @@ fn run_turn_with_hooks(
                 messages.push(assistant_message(answer));
             }
         }
+        let stop_reason = outcome.summary.stop;
         return Ok(AgentOutcome {
             summary: outcome.summary,
+            stop_reason,
         });
     }
 
@@ -142,10 +232,48 @@ fn run_turn_with_hooks(
     let mut compactions = 0usize;
     let mut total: Option<RunSummary> = None;
     let mut warned = false;
+    let mut last_fingerprint: Option<String> = None;
+    let mut repeat_count = 0usize;
 
     loop {
         let used_gen_tokens = total.as_ref().map_or(0, |s| s.gen_tokens);
-        let steps = steps_for_round(cli.steps, used_gen_tokens);
+        if tool_rounds > 0
+            && let Some(limit) = budgets.max_duration
+            && turn_started.elapsed() >= limit
+        {
+            return stop_for_budget(
+                messages,
+                total.take(),
+                turn_started,
+                stats_mode,
+                &loaded.name,
+                seed,
+                "time_budget",
+                "(stopped: time budget reached)",
+                &format!(
+                    "reached --max-agent-secs ({}s); stopping tool loop",
+                    limit.as_secs()
+                ),
+            );
+        }
+        if tool_rounds > 0 && budgets.max_tokens > 0 && used_gen_tokens >= budgets.max_tokens {
+            return stop_for_budget(
+                messages,
+                total.take(),
+                turn_started,
+                stats_mode,
+                &loaded.name,
+                seed,
+                "token_budget",
+                "(stopped: token budget reached)",
+                &format!(
+                    "reached --max-agent-tokens ({}); stopping tool loop",
+                    budgets.max_tokens
+                ),
+            );
+        }
+
+        let steps = effective_steps(cli.steps, budgets.max_tokens, used_gen_tokens);
         let mut rendered = with_tool_guidance(messages, &guidance, |messages| {
             render_conversation_with_tools(loaded, messages, &tool_defs, cli, !warned)
         })?;
@@ -180,6 +308,7 @@ fn run_turn_with_hooks(
             if output.has_answered() {
                 println!();
             }
+            summary.stop = "cancelled";
             summary.total_secs = turn_started.elapsed().as_secs_f64();
             output.summary(&summary, &loaded.name, seed);
             let answer = output.unframed(outcome.raw_answer);
@@ -188,7 +317,10 @@ fn run_turn_with_hooks(
             } else if messages.last().is_some_and(|m| m.role == "tool") {
                 messages.push(assistant_message("(cancelled)"));
             }
-            return Ok(AgentOutcome { summary });
+            return Ok(AgentOutcome {
+                stop_reason: summary.stop,
+                summary,
+            });
         }
 
         if outcome.stopped == Stop::Context
@@ -212,8 +344,10 @@ fn run_turn_with_hooks(
             continue;
         }
 
-        let can_call =
-            outcome.stopped == Stop::Eos && steps_for_round(cli.steps, summary.gen_tokens) != 0;
+        let token_budget_hit = budgets.max_tokens > 0 && summary.gen_tokens >= budgets.max_tokens;
+        let can_call = outcome.stopped == Stop::Eos
+            && !token_budget_hit
+            && steps_for_round(cli.steps, summary.gen_tokens) != 0;
         let parsed = can_call
             .then(|| parse_tool_calls(&outcome.raw_answer, &mut next_id))
             .filter(|parsed| !parsed.calls.is_empty());
@@ -229,6 +363,11 @@ fn run_turn_with_hooks(
             if printed {
                 println!();
             }
+            if token_budget_hit {
+                summary.stop = "token_budget";
+            } else if outcome.stopped == Stop::Context {
+                summary.stop = "context_limit";
+            }
             summary.total_secs = turn_started.elapsed().as_secs_f64();
             output.summary(&summary, &loaded.name, seed);
             let clean_reasoning = output.unframed(outcome.reasoning);
@@ -242,18 +381,54 @@ fn run_turn_with_hooks(
                     ..Default::default()
                 });
             } else if messages.last().is_some_and(|m| m.role == "tool") {
-                let fallback = match outcome.stopped {
-                    Stop::Context => "(stopped: context limit reached)",
-                    Stop::Length => "(stopped: step limit reached)",
-                    _ => "(no response)",
+                let fallback = if token_budget_hit {
+                    "(stopped: token budget reached)"
+                } else {
+                    match outcome.stopped {
+                        Stop::Context => "(stopped: context limit reached)",
+                        Stop::Length => "(stopped: step limit reached)",
+                        _ => "(no response)",
+                    }
                 };
                 messages.push(assistant_message(fallback));
             }
-            return Ok(AgentOutcome { summary });
+            return Ok(AgentOutcome {
+                stop_reason: summary.stop,
+                summary,
+            });
         };
 
         if output.has_answered() {
             println!();
+        }
+
+        let fp = canonical_round_fingerprint(&parsed.calls);
+        if last_fingerprint.as_deref() == Some(fp.as_str()) {
+            repeat_count += 1;
+        } else {
+            last_fingerprint = Some(fp);
+            repeat_count = 1;
+        }
+        if budgets.max_repeated_calls > 0 && repeat_count >= budgets.max_repeated_calls {
+            style::warning(&format!(
+                "detected {} consecutive identical tool-call rounds; requesting final answer without tools",
+                repeat_count
+            ));
+            return finish_with_wrap_up(
+                loaded,
+                messages,
+                media,
+                cli,
+                seed,
+                stats_mode,
+                cancel,
+                &mut warned,
+                turn_started,
+                Some(summary),
+                REPEAT_WRAP_UP_GUIDANCE,
+                "repeated_tool_call",
+                "(stopped: repeated identical tool calls)",
+            );
         }
 
         // Snapshot before pushing assistant(tool_calls) so cancellation or
@@ -273,8 +448,20 @@ fn run_turn_with_hooks(
             ..Default::default()
         });
 
+        let any_needs_confirm = parsed.calls.iter().any(|call| {
+            call_needs_confirm(
+                &call.function.name,
+                agent.confirm,
+                cli.yes,
+                budgets.interactive,
+            )
+        });
+        let has_mutating = parsed.calls.iter().any(|call| {
+            ToolName::from_name(&call.function.name).is_some_and(ToolName::is_mutating)
+        });
+
         let mut cancelled_mid_tools = false;
-        if agent.confirm {
+        if any_needs_confirm || has_mutating {
             for call in &parsed.calls {
                 if cancel.load(Ordering::SeqCst) {
                     cancelled_mid_tools = true;
@@ -284,24 +471,39 @@ fn run_turn_with_hooks(
                     &call.function.name,
                     call.function.arguments.as_ref(),
                 );
-                let decision = confirm(&call_summary);
-                if cancel.load(Ordering::SeqCst) {
-                    cancelled_mid_tools = true;
-                    break;
-                }
-                let result = match decision {
-                    ConfirmOutcome::Yes => tools::execute(
+                let result = if call_needs_confirm(
+                    &call.function.name,
+                    agent.confirm,
+                    cli.yes,
+                    budgets.interactive,
+                ) {
+                    let decision = confirm(&call_summary);
+                    if cancel.load(Ordering::SeqCst) {
+                        cancelled_mid_tools = true;
+                        break;
+                    }
+                    match decision {
+                        ConfirmOutcome::Yes => tools::execute(
+                            &agent.tools,
+                            &agent.workdir,
+                            &call.function.name,
+                            call.function.arguments.as_ref(),
+                        ),
+                        ConfirmOutcome::No => ToolResult::err("declined by user"),
+                        ConfirmOutcome::Eof => {
+                            messages.truncate(round_checkpoint);
+                            style::warning("confirmation input closed (EOF); stopping tool loop");
+                            return Err("confirmation input closed (EOF)".into());
+                        }
+                    }
+                } else {
+                    style::tool_call(&call_summary);
+                    tools::execute(
                         &agent.tools,
                         &agent.workdir,
                         &call.function.name,
                         call.function.arguments.as_ref(),
-                    ),
-                    ConfirmOutcome::No => ToolResult::err("declined by user"),
-                    ConfirmOutcome::Eof => {
-                        messages.truncate(round_checkpoint);
-                        style::warning("confirmation input closed (EOF); stopping tool loop");
-                        return Err("confirmation input closed (EOF)".into());
-                    }
+                    )
                 };
                 if cancel.load(Ordering::SeqCst) {
                     cancelled_mid_tools = true;
@@ -362,7 +564,10 @@ fn run_turn_with_hooks(
             summary.stop = Stop::Cancelled.label();
             summary.total_secs = turn_started.elapsed().as_secs_f64();
             output.summary(&summary, &loaded.name, seed);
-            return Ok(AgentOutcome { summary });
+            return Ok(AgentOutcome {
+                stop_reason: summary.stop,
+                summary,
+            });
         }
 
         messages[round_checkpoint].tool_calls = parsed.calls;
@@ -374,35 +579,119 @@ fn run_turn_with_hooks(
                 "reached --max-tool-turns ({}); requesting final answer without tools",
                 agent.max_turns
             ));
-            let used_gen_tokens = total.as_ref().map_or(0, |s| s.gen_tokens);
-            let steps = steps_for_round(cli.steps, used_gen_tokens);
-            let rendered = with_tool_guidance(messages, WRAP_UP_GUIDANCE, |messages| {
-                render_conversation_with_tools(loaded, messages, &[], cli, !warned)
-            })?;
-            let mut output = Output::detect()
-                .with_framing(&rendered.display.framing)
-                .with_stats(stats_mode);
-            let outcome =
-                turn::stream_turn(loaded, &rendered, media, cli, steps, &mut output, cancel)?;
-            let answer = output.unframed(outcome.raw_answer);
-            let mut final_summary = merge_summary(total.take(), outcome.summary);
-            final_summary.total_secs = turn_started.elapsed().as_secs_f64();
-            if output.has_answered() {
-                println!();
-            }
-            output.summary(&final_summary, &loaded.name, seed);
-            if !answer.trim().is_empty() {
-                messages.push(assistant_message(answer));
-            } else if outcome.stopped == Stop::Cancelled {
-                messages.push(assistant_message("(cancelled)"));
-            } else {
-                messages.push(assistant_message("(stopped: reached tool turn limit)"));
-            }
-            return Ok(AgentOutcome {
-                summary: final_summary,
-            });
+            return finish_with_wrap_up(
+                loaded,
+                messages,
+                media,
+                cli,
+                seed,
+                stats_mode,
+                cancel,
+                &mut warned,
+                turn_started,
+                total.take(),
+                WRAP_UP_GUIDANCE,
+                "turn_limit",
+                "(stopped: reached tool turn limit)",
+            );
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stop_for_budget(
+    messages: &mut Vec<Message>,
+    prev_summary: Option<RunSummary>,
+    turn_started: Instant,
+    stats_mode: Stats,
+    model_name: &str,
+    seed: i64,
+    stop_reason: &'static str,
+    fallback_msg: &str,
+    warning_msg: &str,
+) -> Result<AgentOutcome, Box<dyn std::error::Error>> {
+    style::warning(warning_msg);
+    if messages.last().is_some_and(|m| m.role == "tool") {
+        messages.push(assistant_message(fallback_msg));
+    }
+    let mut summary = prev_summary.unwrap_or(RunSummary {
+        gen_tps: 0.0,
+        gen_tokens: 0,
+        gen_secs: 0.0,
+        prompt_tps: 0.0,
+        prompt_tokens: 0,
+        prompt_secs: 0.0,
+        total_secs: 0.0,
+        context: 0,
+        thought_tokens: 0,
+        context_limit: 0,
+        stop: stop_reason,
+        spec_rounds: 0,
+        spec_drafted: 0,
+        spec_accepted: 0,
+    });
+    summary.stop = stop_reason;
+    summary.total_secs = turn_started.elapsed().as_secs_f64();
+    let output = Output::detect().with_stats(stats_mode);
+    output.summary(&summary, model_name, seed);
+    Ok(AgentOutcome {
+        summary,
+        stop_reason,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_with_wrap_up(
+    loaded: &mut Loaded,
+    messages: &mut Vec<Message>,
+    media: &MediaInput,
+    cli: &RunArgs,
+    seed: i64,
+    stats_mode: Stats,
+    cancel: &AtomicBool,
+    warned: &mut bool,
+    turn_started: Instant,
+    prev_summary: Option<RunSummary>,
+    guidance: &str,
+    stop_reason: &'static str,
+    fallback_msg: &str,
+) -> Result<AgentOutcome, Box<dyn std::error::Error>> {
+    let used_gen_tokens = prev_summary.as_ref().map_or(0, |s| s.gen_tokens);
+    let steps = steps_for_round(cli.steps, used_gen_tokens);
+    let rendered = with_tool_guidance(messages, guidance, |messages| {
+        render_conversation_with_tools(loaded, messages, &[], cli, !*warned)
+    })?;
+    if rendered.warning.is_some() {
+        *warned = true;
+    }
+    let mut output = Output::detect()
+        .with_framing(&rendered.display.framing)
+        .with_stats(stats_mode);
+    let outcome = turn::stream_turn(loaded, &rendered, media, cli, steps, &mut output, cancel)?;
+    let answer = output.unframed(outcome.raw_answer);
+    let mut final_summary = merge_summary(prev_summary, outcome.summary);
+    let final_stop = if outcome.stopped == Stop::Cancelled {
+        "cancelled"
+    } else {
+        stop_reason
+    };
+    final_summary.stop = final_stop;
+    final_summary.total_secs = turn_started.elapsed().as_secs_f64();
+    if output.has_answered() {
+        println!();
+    }
+    output.summary(&final_summary, &loaded.name, seed);
+    if !answer.trim().is_empty() {
+        messages.push(assistant_message(answer));
+    } else if outcome.stopped == Stop::Cancelled {
+        messages.push(assistant_message("(cancelled)"));
+    } else {
+        messages.push(assistant_message(fallback_msg));
+    }
+    Ok(AgentOutcome {
+        summary: final_summary,
+        stop_reason: final_stop,
+    })
 }
 
 /// Bounded worker count for a parallel tool round.
@@ -1567,7 +1856,8 @@ pub(crate) mod tests {
             |_| ConfirmOutcome::Yes,
         )
         .expect("context stop");
-        assert_eq!(outcome.summary.stop, "context");
+        assert_eq!(outcome.summary.stop, "context_limit");
+        assert_eq!(outcome.stop_reason, "context_limit");
         assert!(messages.iter().all(|m| m.role != "tool"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1964,5 +2254,180 @@ pub(crate) mod tests {
             messages[1].reasoning_content.as_deref(),
             Some("Hello! How can I help you today?")
         );
+    }
+
+    #[test]
+    fn repeated_identical_tool_calls_trigger_wrap_up_with_stop_reason() {
+        let dir = temp_workspace("repeat-guard");
+        let (mut loaded, log) = mock_loaded(vec![
+            "<tool_call>\n{\"name\": \"ls\", \"arguments\": {\"path\": \".\"}}\n</tool_call>",
+            "<tool_call>\n{\"name\": \"ls\", \"arguments\": {\"path\": \".\"}}\n</tool_call>",
+            "<tool_call>\n{\"name\": \"ls\", \"arguments\": {\"path\": \".\"}}\n</tool_call>",
+            "Wrapped up after repeat guard.",
+        ]);
+        let cli = crate::turn::tests::run_args(&["-q"]);
+        let agent = read_only_agent(dir.clone(), 10, false);
+        let cancel = AtomicBool::new(false);
+        let mut messages = vec![crate::user_message("Loop", &MediaInput::default())];
+        let outcome = run_turn_with_hooks(
+            &mut loaded,
+            &mut messages,
+            &MediaInput::default(),
+            &cli,
+            1,
+            &agent,
+            Stats::Off,
+            &cancel,
+            |_| ConfirmOutcome::Yes,
+        )
+        .expect("repeat guard");
+
+        assert_eq!(outcome.stop_reason, "repeated_tool_call");
+        assert_eq!(outcome.summary.stop, "repeated_tool_call");
+        assert_eq!(log.lock().expect("lock").prompts.len(), 4);
+        assert_eq!(
+            messages.last().and_then(|m| m.text()),
+            Some("Wrapped up after repeat guard.")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn token_and_time_budgets_stop_agent_loop_with_clear_reason() {
+        let dir = temp_workspace("budgets");
+        let (mut loaded, _) = mock_loaded_steps(vec![
+            ScriptedStep {
+                reply: Ok(
+                    "<tool_call>\n{\"name\": \"ls\", \"arguments\": {}}\n</tool_call>".into(),
+                ),
+                tokens_generated: 6,
+                cancelled: false,
+                capped: false,
+            },
+            ScriptedStep::ok("Should not run"),
+        ]);
+        let cli = crate::turn::tests::run_args(&["-q", "--max-agent-tokens", "6"]);
+        let agent = read_only_agent(dir.clone(), 10, false);
+        let cancel = AtomicBool::new(false);
+        let mut messages = vec![crate::user_message("Budget", &MediaInput::default())];
+        let outcome = run_turn_with_hooks(
+            &mut loaded,
+            &mut messages,
+            &MediaInput::default(),
+            &cli,
+            1,
+            &agent,
+            Stats::Off,
+            &cancel,
+            |_| ConfirmOutcome::Yes,
+        )
+        .expect("token budget");
+        assert_eq!(outcome.stop_reason, "token_budget");
+        assert_eq!(outcome.summary.stop, "token_budget");
+
+        let (mut loaded_time, _) = mock_loaded(vec![
+            "<tool_call>\n{\"name\": \"ls\", \"arguments\": {}}\n</tool_call>",
+            "Should not run after time budget",
+        ]);
+        let cli_time = crate::turn::tests::run_args(&["-q"]);
+        let mut msgs_time = vec![crate::user_message("Time budget", &MediaInput::default())];
+        let outcome_time = run_turn_with_budgets(
+            &mut loaded_time,
+            &mut msgs_time,
+            &MediaInput::default(),
+            &cli_time,
+            1,
+            &agent,
+            Stats::Off,
+            &cancel,
+            AgentBudgets {
+                max_duration: Some(Duration::ZERO),
+                max_tokens: 0,
+                max_repeated_calls: 3,
+                interactive: false,
+            },
+            |_| ConfirmOutcome::Yes,
+        )
+        .expect("time budget");
+        assert_eq!(outcome_time.stop_reason, "time_budget");
+        assert_eq!(outcome_time.summary.stop, "time_budget");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mutating_tools_require_confirmation_when_interactive_unless_yes() {
+        let dir = temp_workspace("confirm-mutating");
+        let (mut loaded, _) = mock_loaded(vec![
+            "<tool_call>\n{\"name\": \"write\", \"arguments\": {\"path\": \"out.txt\", \"content\": \"hi\"}}\n</tool_call>",
+            "Done.",
+        ]);
+        let cli = crate::turn::tests::run_args(&["-q"]);
+        let agent = AgentConfig {
+            tools: ToolSet::read_write(),
+            workdir: dir.clone(),
+            max_turns: 4,
+            confirm: false,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut prompts = Vec::new();
+        let mut messages = vec![crate::user_message("Write out.txt", &MediaInput::default())];
+        run_turn_with_budgets(
+            &mut loaded,
+            &mut messages,
+            &MediaInput::default(),
+            &cli,
+            1,
+            &agent,
+            Stats::Off,
+            &cancel,
+            AgentBudgets {
+                max_duration: None,
+                max_tokens: 0,
+                max_repeated_calls: 3,
+                interactive: true,
+            },
+            |summary| {
+                prompts.push(summary.to_string());
+                ConfirmOutcome::Yes
+            },
+        )
+        .expect("interactive mutating confirm");
+        assert_eq!(prompts, ["write out.txt (2 bytes)"]);
+        assert_eq!(std::fs::read_to_string(dir.join("out.txt")).unwrap(), "hi");
+
+        let (mut loaded_yes, _) = mock_loaded(vec![
+            "<tool_call>\n{\"name\": \"write\", \"arguments\": {\"path\": \"out2.txt\", \"content\": \"yo\"}}\n</tool_call>",
+            "Done.",
+        ]);
+        let cli_yes = crate::turn::tests::run_args(&["-q", "--yes"]);
+        let mut prompts_yes = Vec::new();
+        let mut msgs_yes = vec![crate::user_message(
+            "Write out2.txt",
+            &MediaInput::default(),
+        )];
+        run_turn_with_budgets(
+            &mut loaded_yes,
+            &mut msgs_yes,
+            &MediaInput::default(),
+            &cli_yes,
+            1,
+            &agent,
+            Stats::Off,
+            &cancel,
+            AgentBudgets {
+                max_duration: None,
+                max_tokens: 0,
+                max_repeated_calls: 3,
+                interactive: true,
+            },
+            |summary| {
+                prompts_yes.push(summary.to_string());
+                ConfirmOutcome::No
+            },
+        )
+        .expect("yes skips mutating confirm");
+        assert!(prompts_yes.is_empty());
+        assert_eq!(std::fs::read_to_string(dir.join("out2.txt")).unwrap(), "yo");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
