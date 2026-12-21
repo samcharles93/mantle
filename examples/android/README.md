@@ -22,9 +22,13 @@ Cargo workspace with path dependencies on the root crates.
 
 ## Build and install
 
-Requires the Android SDK, an NDK, and a JDK 17+ (JDK 21 works). `ANDROID_HOME`
-or `ANDROID_NDK_HOME` may be set; otherwise the newest NDK under
-`ANDROID_HOME/ndk` is used.
+Requires the Android SDK and an NDK. `ANDROID_HOME` or `ANDROID_NDK_HOME`
+may be set; otherwise the newest NDK under `ANDROID_HOME/ndk` is used.
+
+The first build needs network access: Gradle provisions a current Eclipse
+Temurin 25 toolchain for javac via the Foojay resolver, so a JRE-only Gradle
+JVM still builds. The app's bytecode target is Java 17, which is the Android
+class-file target, not the JDK version used to compile.
 
 ```sh
 cd examples/android
