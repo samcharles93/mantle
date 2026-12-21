@@ -1,0 +1,25 @@
+[package]
+name = "mantle-jni"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+name = "mantle_jni"
+crate-type = ["cdylib"]
+
+[workspace]
+
+[dependencies]
+jni = "0.21"
+serde_json = "1"
+mcf = { path = "../../../mcf" }
+mantle-app = { path = "../../../app" }
+mantle-decoding = { path = "../../../decoding" }
+mantle-engine = { path = "../../../engine" }
+mantle-tokenizer = { path = "../../../tokenizer" }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

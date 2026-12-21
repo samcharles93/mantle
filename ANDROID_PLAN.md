@@ -111,4 +111,4 @@ before writing another hand-rolled tile.
    - Pool the per-call scratch buffers (activation quantisation, output) and move the activation quantiser into a shader, so a decode step stops paying six buffer allocations and one host round trip per matvec.
    - Add `q8` and `bf16` matvec plus tiled GEMM, RMSNorm, RoPE, SiLU+mul and GQA attention.
    - Wire `--features vulkan` into `mantle-app` and `mantle-engine` behind `--backend vulkan`, mirroring `cuda/`. This needs the resident-buffer story settled: desktop GPUs expose only a small `HOST_VISIBLE | DEVICE_LOCAL` aperture (the BAR), so a 900 MiB matrix fits on unified-memory phones but not through that path on a discrete card.
-5. **Android App Packaging:** Wrap `mantle-engine` in a thin `cdylib` (UniFFI or JNI) or foreground service running `mantle serve` for on-device UI integration.
+5. **Android App Packaging:** `examples/android/` is the JNI `cdylib` sample app (Jetchat-derived Compose chat UI, single agent over `mantle-engine`); multi-agent continuous batching is the next step there.
