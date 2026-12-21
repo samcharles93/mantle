@@ -2231,7 +2231,10 @@ fn host_routed_expert_pool_matches_cpu_prefill_and_decode() {
                 (n * top_k) as u64,
                 "prefill must count every route slot"
             );
-            assert!(!pool.table.is_hot(), "prefill leaves descriptors aligned");
+            assert!(
+                pool.table.is_hot(),
+                "batch prefill pre-stages hot expert set"
+            );
         }
 
         let norm_dev = cuda.alloc_f32(hidden).expect("norm_dev");
@@ -2572,7 +2575,10 @@ fn host_routed_expert_pool_separate_matches_cpu_prefill_and_decode() {
                 (n * top_k) as u64,
                 "prefill must count every route slot"
             );
-            assert!(!pool.table.is_hot(), "prefill leaves descriptors aligned");
+            assert!(
+                pool.table.is_hot(),
+                "batch prefill pre-stages hot expert set"
+            );
         }
 
         let norm_dev = cuda.alloc_f32(hidden).expect("norm_dev");
@@ -2664,8 +2670,8 @@ fn host_routed_expert_pool_separate_matches_cpu_prefill_and_decode() {
             "second-turn prefill diff {diff2:.2e} vs scale {scale2:.2e} (shared={with_shared})"
         );
         assert!(
-            !pooled.pool.as_ref().expect("pool").table.is_hot(),
-            "second-turn prefill restores aligned descriptors"
+            pooled.pool.as_ref().expect("pool").table.is_hot(),
+            "second-turn prefill pre-stages hot expert set"
         );
         norm_dev
             .upload(&cuda, &xs2[..hidden])
@@ -3782,6 +3788,186 @@ fn host_routed_online_ema_migration_preserves_decode_parity() {
         pool.table.is_resident(2) || pool.table.is_resident(3),
         "rising experts 2/3 must be promoted into the GPU pool"
     );
+}
+
+#[test]
+fn host_routed_lookahead_prefetch_and_batch_prestaging_preserve_parity() {
+    let _gpu = mantle_testkit::gpu_lock();
+    let cuda = match Cuda::new() {
+        Ok(c) => c,
+        Err(e) if e.is_unavailable() => {
+            mantle_testkit::skip!("skipping lookahead prefetch test: {e}");
+            return;
+        }
+        Err(e) => panic!("CUDA init failed: {e}"),
+    };
+    let blas = super::Blas::new(&cuda).expect("cuBLAS");
+    let hidden = 64usize;
+    let width = 64usize;
+    let experts = 6usize;
+    let top_k = 2usize;
+    let pool_cap = 2usize;
+
+    let mut moe = synthetic_stacked_nq4_moe(hidden, width, experts, top_k);
+    let mut router_bytes = Vec::with_capacity(experts * hidden * 4);
+    for e in 0..experts {
+        for c in 0..hidden {
+            let v = if c == e { 4.0f32 } else { 0.0f32 };
+            router_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let router_mat =
+        Mat::from_owned(experts, hidden, ModelDType::F32, router_bytes).expect("router mat");
+    moe.router = Weight::Dense {
+        name: "router".to_string(),
+        mat: router_mat,
+    };
+
+    let mut cache = super::WeightCache::default();
+    let mut pooled = super::HostRoutedFfn::new(
+        &cuda,
+        moe.clone(),
+        hidden,
+        false,
+        false,
+        pool_cap,
+        &mut cache,
+    )
+    .expect("pooled");
+    let mut cpu =
+        super::HostRoutedFfn::new(&cuda, moe, hidden, false, false, 0, &mut cache).expect("cpu");
+
+    // 1. Cold-pool lookahead prefetch pre-stages [2, 3] ahead of decode.
+    {
+        let super::HostRoutedFfn { block, pool, .. } = &mut pooled;
+        let pool = pool.as_mut().expect("pool");
+        let staged = pool
+            .prefetch_experts(&cuda, block, hidden, &[2, 2, 3, 3, 0])
+            .expect("prefetch_experts");
+        assert!(staged, "cold pool must pre-stage lookahead experts");
+        assert!(pool.table.is_hot());
+        assert!(pool.table.is_resident(2) && pool.table.is_resident(3));
+
+        // Cooldown blocks immediate replacement by [4, 5].
+        let blocked = pool
+            .prefetch_experts(&cuda, block, hidden, &[4, 4, 4, 5, 5, 5])
+            .expect("cooldown prefetch");
+        assert!(!blocked, "cooldown must prevent thrashing");
+        assert!(pool.table.is_resident(2) && pool.table.is_resident(3));
+    }
+
+    let mut x_23 = vec![0.15f32; hidden];
+    x_23[2] = 4.0;
+    x_23[3] = 3.5;
+    let norm_23 = cuda.alloc_from(&x_23).expect("norm_23");
+    let mut pooled_proj = cuda.alloc_f32(hidden).expect("pooled_proj");
+    let mut cpu_proj = cuda.alloc_f32(hidden).expect("cpu_proj");
+    pooled
+        .run_with_shared(
+            &cuda,
+            &blas,
+            super::Int8Decode::Fast,
+            &norm_23,
+            &mut pooled_proj,
+        )
+        .expect("pooled decode 23");
+    cpu.run_with_shared(
+        &cuda,
+        &blas,
+        super::Int8Decode::Fast,
+        &norm_23,
+        &mut cpu_proj,
+    )
+    .expect("cpu decode 23");
+    let mut got = vec![0.0f32; hidden];
+    let mut want = vec![0.0f32; hidden];
+    pooled_proj.download(&cuda, &mut got).expect("dl pooled");
+    cpu_proj.download(&cuda, &mut want).expect("dl cpu");
+    let diff = mantle_testkit::max_abs_diff_checked(&got, &want, "prefetch decode parity");
+    let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(scale > 1e-3);
+    assert!(diff < 2e-2 * scale, "diff {diff:.2e} vs scale {scale:.2e}");
+    {
+        let pool = pooled.pool.as_ref().expect("pool");
+        assert_eq!(pool.gpu_slots, top_k, "pre-staged experts must serve GPU");
+        assert_eq!(pool.cpu_slots, 0);
+    }
+
+    // 2. Verify/prefill batch routing to [4, 5] updates HotSetTracker and
+    // pre-stages [4, 5] into the GPU pool with exact numerical parity.
+    let n = 8usize;
+    let mut batch_xs = Vec::with_capacity(n * hidden);
+    for _ in 0..n {
+        let mut row = vec![0.15f32; hidden];
+        row[4] = 4.0;
+        row[5] = 3.5;
+        batch_xs.extend_from_slice(&row);
+    }
+    let norm_batch = cuda.alloc_from(&batch_xs).expect("norm_batch");
+    let mut pooled_out = cuda.alloc_f32(n * hidden).expect("pooled_out");
+    let mut cpu_out = cuda.alloc_f32(n * hidden).expect("cpu_out");
+    let gemm = super::prefill::Gemm::new(&cuda, &blas, super::MmaTerms::One);
+    let mut pooled_scratch = super::MoeBatchScratch::default();
+    let mut cpu_scratch = super::MoeBatchScratch::default();
+    pooled
+        .run_batch_streamed(
+            &gemm,
+            &mut pooled_scratch,
+            &norm_batch,
+            &mut pooled_out,
+            n,
+            true,
+        )
+        .expect("pooled batch");
+    cpu.run_batch_with_shared(&gemm, &mut cpu_scratch, &norm_batch, &mut cpu_out, n)
+        .expect("cpu batch");
+    let mut got_batch = vec![0.0f32; n * hidden];
+    let mut want_batch = vec![0.0f32; n * hidden];
+    pooled_out
+        .download(&cuda, &mut got_batch)
+        .expect("dl pooled batch");
+    cpu_out
+        .download(&cuda, &mut want_batch)
+        .expect("dl cpu batch");
+    let diff_b = mantle_testkit::max_abs_diff_checked(&got_batch, &want_batch, "batch parity");
+    let scale_b = want_batch.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(scale_b > 1e-3);
+    assert!(
+        diff_b < 2e-2 * scale_b,
+        "batch diff {diff_b:.2e} vs scale {scale_b:.2e}"
+    );
+    {
+        let pool = pooled.pool.as_ref().expect("pool");
+        assert!(pool.table.is_hot());
+        assert!(pool.table.is_resident(4) && pool.table.is_resident(5));
+    }
+
+    // Subsequent decode on [4, 5] hits the pre-staged GPU pool slots.
+    let norm_45 = cuda.alloc_from(&batch_xs[..hidden]).expect("norm_45");
+    pooled
+        .run_with_shared(
+            &cuda,
+            &blas,
+            super::Int8Decode::Fast,
+            &norm_45,
+            &mut pooled_proj,
+        )
+        .expect("pooled decode 45");
+    cpu.run_with_shared(
+        &cuda,
+        &blas,
+        super::Int8Decode::Fast,
+        &norm_45,
+        &mut cpu_proj,
+    )
+    .expect("cpu decode 45");
+    pooled_proj.download(&cuda, &mut got).expect("dl pooled 45");
+    cpu_proj.download(&cuda, &mut want).expect("dl cpu 45");
+    let diff_45 = mantle_testkit::max_abs_diff_checked(&got, &want, "post-batch decode parity");
+    let scale_45 = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(scale_45 > 1e-3);
+    assert!(diff_45 < 2e-2 * scale_45);
+    assert_eq!(pooled.pool.as_ref().expect("pool").gpu_slots, 2 * top_k);
 }
 
 fn synthetic_vision_fixture(
