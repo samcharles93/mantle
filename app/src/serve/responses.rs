@@ -199,6 +199,7 @@ pub(crate) async fn create_response(
             next_index: 0,
             reasoning_open: None,
             message_open: None,
+            open_tool_calls: std::collections::BTreeMap::new(),
         };
         let sse_stream = MappedSseStream::new(stream, encoder, initial);
         return Ok(Sse::new(sse_stream)
@@ -576,6 +577,7 @@ struct ResponsesEncoder {
     next_index: usize,
     reasoning_open: Option<(usize, String)>,
     message_open: Option<(usize, String)>,
+    open_tool_calls: std::collections::BTreeMap<usize, usize>,
 }
 
 impl ResponsesEncoder {
@@ -666,6 +668,89 @@ impl StreamEncoder for ResponsesEncoder {
                         "delta": delta,
                     }),
                 ));
+                false
+            }
+            StreamEvent::ToolCallStart {
+                index,
+                call_id,
+                name,
+            } => {
+                self.close_reasoning(out);
+                self.close_message(out);
+                let idx = self.next_index;
+                self.next_index += 1;
+                self.open_tool_calls.insert(index, idx);
+                out.push_back(sse_event(
+                    "response.output_item.added",
+                    json!({
+                        "type": "response.output_item.added",
+                        "output_index": idx,
+                        "item": function_call_item_json(
+                            idx,
+                            &call_id,
+                            &name,
+                            "",
+                            "in_progress",
+                        ),
+                    }),
+                ));
+                false
+            }
+            StreamEvent::ToolCallArgsDelta {
+                index,
+                call_id,
+                name,
+                delta,
+            } => {
+                if let Some(&idx) = self.open_tool_calls.get(&index) {
+                    out.push_back(sse_event(
+                        "response.function_call_arguments.delta",
+                        json!({
+                            "type": "response.function_call_arguments.delta",
+                            "item_id": format!("fc_{idx}"),
+                            "output_index": idx,
+                            "call_id": call_id,
+                            "name": name,
+                            "delta": delta,
+                        }),
+                    ));
+                }
+                false
+            }
+            StreamEvent::ToolCallDone {
+                index,
+                call_id,
+                name,
+                arguments,
+            } => {
+                if let Some(idx) = self.open_tool_calls.remove(&index) {
+                    let item_id = format!("fc_{idx}");
+                    out.push_back(sse_event(
+                        "response.function_call_arguments.done",
+                        json!({
+                            "type": "response.function_call_arguments.done",
+                            "item_id": item_id,
+                            "output_index": idx,
+                            "call_id": call_id,
+                            "name": name,
+                            "arguments": arguments,
+                        }),
+                    ));
+                    out.push_back(sse_event(
+                        "response.output_item.done",
+                        json!({
+                            "type": "response.output_item.done",
+                            "output_index": idx,
+                            "item": function_call_item_json(
+                                idx,
+                                &call_id,
+                                &name,
+                                &arguments,
+                                "completed",
+                            ),
+                        }),
+                    ));
+                }
                 false
             }
             StreamEvent::ToolCalls(calls) => {

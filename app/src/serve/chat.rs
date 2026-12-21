@@ -150,12 +150,21 @@ struct ChatCompletionResponse {
 }
 
 #[derive(Clone, Debug, Serialize)]
+struct DeltaFunctionCall {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arguments: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 struct DeltaToolCall {
     index: usize,
-    id: String,
-    #[serde(rename = "type")]
-    call_type: &'static str,
-    function: WireFunctionCall,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    call_type: Option<&'static str>,
+    function: DeltaFunctionCall,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -475,15 +484,63 @@ impl StreamEncoder for ChatEncoder {
                 );
                 false
             }
+            StreamEvent::ToolCallStart {
+                index,
+                call_id,
+                name,
+            } => {
+                self.emit_delta(
+                    ChunkDelta {
+                        tool_calls: vec![DeltaToolCall {
+                            index,
+                            id: Some(call_id),
+                            call_type: Some("function"),
+                            function: DeltaFunctionCall {
+                                name: Some(name),
+                                arguments: Some(String::new()),
+                            },
+                        }],
+                        ..ChunkDelta::default()
+                    },
+                    None,
+                    out,
+                );
+                false
+            }
+            StreamEvent::ToolCallArgsDelta { index, delta, .. } => {
+                if !delta.is_empty() {
+                    self.emit_delta(
+                        ChunkDelta {
+                            tool_calls: vec![DeltaToolCall {
+                                index,
+                                id: None,
+                                call_type: None,
+                                function: DeltaFunctionCall {
+                                    name: None,
+                                    arguments: Some(delta),
+                                },
+                            }],
+                            ..ChunkDelta::default()
+                        },
+                        None,
+                        out,
+                    );
+                }
+                false
+            }
+            StreamEvent::ToolCallDone { .. } => false,
             StreamEvent::ToolCalls(calls) => {
                 let deltas: Vec<DeltaToolCall> = format_wire_tool_calls(&calls)
                     .into_iter()
                     .enumerate()
                     .map(|(index, call)| DeltaToolCall {
                         index,
-                        id: call.id,
-                        call_type: call.call_type,
-                        function: call.function,
+                        id: Some(call.id),
+                        call_type: Some(call.call_type),
+                        function: DeltaFunctionCall {
+                            name: Some(call.function.name),
+                            arguments: Some(call.function.arguments),
+                        },
                     })
                     .collect();
                 if !deltas.is_empty() {

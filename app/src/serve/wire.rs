@@ -693,6 +693,9 @@ pub(crate) async fn collect_outcome(stream: &mut EventStream) -> Result<Generate
             StreamEvent::Error(err) => return Err(normalize_media_engine_error(err)),
             StreamEvent::ReasoningDelta(_)
             | StreamEvent::TextDelta(_)
+            | StreamEvent::ToolCallStart { .. }
+            | StreamEvent::ToolCallArgsDelta { .. }
+            | StreamEvent::ToolCallDone { .. }
             | StreamEvent::ToolCalls(_) => {}
         }
     }

@@ -526,6 +526,11 @@ pub(crate) struct ServeLoadOpts {
     pub max_context: Option<usize>,
     pub verify: String,
     pub verify_key: Option<String>,
+    pub mtp: bool,
+    pub mtp_steps: Option<usize>,
+    pub draft_model: Option<PathBuf>,
+    pub draft_tokens: usize,
+    pub draft_confidence: f64,
     pub lookup: usize,
     pub lookup_index: Option<PathBuf>,
     pub prefix_cache_tokens: usize,
@@ -625,6 +630,9 @@ pub(crate) fn load_for_serve(
     path: &Path,
     serve: &ServeLoadOpts,
 ) -> Result<Loaded, Box<dyn std::error::Error>> {
+    let mtp_steps = serve
+        .mtp_steps
+        .or((serve.draft_tokens > 0).then_some(serve.draft_tokens));
     let opts = ModelLoadOpts {
         backend: serve.backend.clone(),
         cache_type: serve.cache_type.clone(),
@@ -634,13 +642,16 @@ pub(crate) fn load_for_serve(
         no_swa: false,
         profile: false,
         show_plan: false,
-        cpu_only: None,
-        mtp: false,
-        mtp_steps: None,
+        cpu_only: serve
+            .draft_model
+            .as_ref()
+            .map(|_| "--draft-model runs on the CPU backend only"),
+        mtp: serve.mtp,
+        mtp_steps,
         specache: serve.specache,
-        draft_model: None,
-        draft_tokens: 0,
-        draft_confidence: 0.0,
+        draft_model: serve.draft_model.clone(),
+        draft_tokens: serve.draft_tokens,
+        draft_confidence: serve.draft_confidence,
         lookup: serve.lookup,
         lookup_index: serve.lookup_index.clone(),
         tokenizer_paths: TokenizerPaths::default(),

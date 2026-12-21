@@ -8,6 +8,7 @@ mod realtime;
 pub(crate) mod responses;
 pub(crate) mod slots;
 pub(crate) mod store;
+pub(crate) mod tool_stream;
 pub(crate) mod wire;
 
 use std::net::SocketAddr;
@@ -163,6 +164,47 @@ pub(crate) struct ServeArgs {
     )]
     pub decide_context: usize,
 
+    /// DSpark draft MCF; enables speculative decoding against it
+    #[arg(
+        long = "draft-model",
+        value_name = "PATH",
+        env = "MANTLE_DRAFT_MODEL",
+        help_heading = "Performance"
+    )]
+    pub draft_model: Option<PathBuf>,
+
+    /// Draft block length; 0 uses the draft config's block_size
+    #[arg(
+        long = "draft-tokens",
+        value_name = "N",
+        default_value_t = 0,
+        help_heading = "Performance"
+    )]
+    pub draft_tokens: usize,
+
+    /// Also accept rejected draft tokens with at least this confidence (0 to
+    /// disable)
+    #[arg(
+        long = "draft-confidence",
+        value_name = "P",
+        default_value_t = 0.0,
+        help_heading = "Performance"
+    )]
+    pub draft_confidence: f64,
+
+    /// Enable integrated Inkling MTP speculative decoding when present in the model
+    #[arg(long = "mtp", env = "MANTLE_MTP", help_heading = "Performance")]
+    pub mtp: bool,
+
+    /// MTP draft tokens per round; unset uses the model's mtp_config block_size
+    #[arg(
+        long = "mtp-steps",
+        value_name = "N",
+        env = "MANTLE_MTP_STEPS",
+        help_heading = "Performance"
+    )]
+    pub mtp_steps: Option<usize>,
+
     /// Draft up to N tokens by copying from earlier context (0 disables)
     ///
     /// Faster when replies repeat earlier context, such as code edits.
@@ -309,6 +351,21 @@ fn validate_args(args: &ServeArgs) -> Result<(), String> {
     if args.max_body_bytes == 0 {
         return Err("--max-body-bytes must be at least 1".to_string());
     }
+    if args.mtp && args.draft_model.is_some() {
+        return Err("--mtp and --draft-model cannot be combined".to_string());
+    }
+    if args.lookup > 0 && (args.mtp || args.draft_model.is_some()) {
+        return Err("--lookup cannot be combined with --mtp or --draft-model".to_string());
+    }
+    if args.mtp_steps.is_some() && !args.mtp {
+        return Err("--mtp-steps requires --mtp".to_string());
+    }
+    if args.mtp_steps == Some(0) {
+        return Err("--mtp-steps must be at least 1".to_string());
+    }
+    if args.draft_model.is_some() && !matches!(args.backend.as_str(), "auto" | "cpu") {
+        return Err("--draft-model runs on the CPU backend only".to_string());
+    }
     if let Some(dir) = &args.lookup_index {
         if args.lookup == 0 {
             return Err("--lookup-index requires --lookup".to_string());
@@ -377,6 +434,11 @@ pub(crate) fn run(
         max_context: args.max_context,
         verify: args.verify.clone(),
         verify_key: args.verify_key.clone(),
+        mtp: args.mtp,
+        mtp_steps: args.mtp_steps,
+        draft_model: args.draft_model.clone(),
+        draft_tokens: args.draft_tokens,
+        draft_confidence: args.draft_confidence,
         lookup: args.lookup,
         lookup_index: args.lookup_index.clone(),
         prefix_cache_tokens: args.prefix_cache_tokens,
@@ -388,7 +450,12 @@ pub(crate) fn run(
         max_context: Some(args.decide_context),
         verify: args.verify,
         verify_key: args.verify_key,
-        // Decide replies are a few tokens; a draft has nothing to copy.
+        // Decide replies are a few tokens; speculative drafting has nothing to copy.
+        mtp: false,
+        mtp_steps: None,
+        draft_model: None,
+        draft_tokens: 0,
+        draft_confidence: 0.0,
         lookup: 0,
         lookup_index: None,
         prefix_cache_tokens: 0,
@@ -513,6 +580,11 @@ mod tests {
                 max_context: Some(2048),
                 verify: "off".to_string(),
                 verify_key: None,
+                mtp: false,
+                mtp_steps: None,
+                draft_model: None,
+                draft_tokens: 0,
+                draft_confidence: 0.0,
                 lookup: 0,
                 lookup_index: None,
                 prefix_cache_tokens: 0,
@@ -2190,5 +2262,216 @@ mod tests {
         assert!(err.contains(&occupied_port.to_string()), "{err}");
         assert!(err.contains("address already in use"), "{err}");
         drop(occupied);
+    }
+
+    #[test]
+    fn serve_args_speculative_flags_parse_and_validate() {
+        use clap::Parser;
+        // Scrub MANTLE_* env vars in a child process if any speculative env
+        // vars are set in the caller's shell.
+        if std::env::var_os("MANTLE_MTP").is_some()
+            || std::env::var_os("MANTLE_MTP_STEPS").is_some()
+            || std::env::var_os("MANTLE_DRAFT_MODEL").is_some()
+        {
+            let exe = std::env::current_exe().expect("current exe");
+            let status = std::process::Command::new(exe)
+                .arg("--exact")
+                .arg("serve::tests::serve_args_speculative_flags_parse_and_validate")
+                .env_remove("MANTLE_MTP")
+                .env_remove("MANTLE_MTP_STEPS")
+                .env_remove("MANTLE_DRAFT_MODEL")
+                .status()
+                .expect("re-exec");
+            assert!(status.success());
+            return;
+        }
+
+        let parsed = crate::Cli::try_parse_from(["mantle", "serve", "--mtp", "--mtp-steps", "4"])
+            .expect("parse --mtp --mtp-steps");
+        let Some(crate::Commands::Serve(mtp_args)) = parsed.command else {
+            panic!("expected serve command");
+        };
+        assert!(mtp_args.mtp);
+        assert_eq!(mtp_args.mtp_steps, Some(4));
+        validate_args(&mtp_args).expect("--mtp with --mtp-steps is valid");
+
+        let parsed = crate::Cli::try_parse_from([
+            "mantle",
+            "serve",
+            "--draft-model",
+            "draft.mcf",
+            "--draft-tokens",
+            "6",
+            "--draft-confidence",
+            "0.4",
+        ])
+        .expect("parse --draft-model");
+        let Some(crate::Commands::Serve(draft_args)) = parsed.command else {
+            panic!("expected serve command");
+        };
+        assert_eq!(
+            draft_args.draft_model.as_deref(),
+            Some(Path::new("draft.mcf"))
+        );
+        assert_eq!(draft_args.draft_tokens, 6);
+        assert!((draft_args.draft_confidence - 0.4).abs() < 1e-9);
+        validate_args(&draft_args).expect("--draft-model with auto backend is valid");
+
+        let parsed = crate::Cli::try_parse_from([
+            "mantle",
+            "serve",
+            "--backend",
+            "cuda",
+            "--draft-model",
+            "draft.mcf",
+        ])
+        .expect("parse --backend cuda --draft-model");
+        let Some(crate::Commands::Serve(cuda_draft)) = parsed.command else {
+            panic!("expected serve command");
+        };
+        let err = validate_args(&cuda_draft).expect_err("draft-model on cuda must fail");
+        assert!(err.contains("CPU backend only"), "{err}");
+
+        let parsed = crate::Cli::try_parse_from(["mantle", "serve", "--mtp-steps", "3"])
+            .expect("parse --mtp-steps alone");
+        let Some(crate::Commands::Serve(steps_only)) = parsed.command else {
+            panic!("expected serve command");
+        };
+        let err = validate_args(&steps_only).expect_err("--mtp-steps without --mtp must fail");
+        assert!(err.contains("--mtp"), "{err}");
+
+        let parsed =
+            crate::Cli::try_parse_from(["mantle", "serve", "--mtp", "--draft-model", "draft.mcf"])
+                .expect("parse --mtp --draft-model");
+        let Some(crate::Commands::Serve(both)) = parsed.command else {
+            panic!("expected serve command");
+        };
+        let err = validate_args(&both).expect_err("--mtp and --draft-model cannot combine");
+        assert!(err.contains("cannot be combined"), "{err}");
+
+        let parsed = crate::Cli::try_parse_from(["mantle", "serve", "--lookup", "4", "--mtp"])
+            .expect("parse --lookup --mtp");
+        let Some(crate::Commands::Serve(lookup_mtp)) = parsed.command else {
+            panic!("expected serve command");
+        };
+        let err = validate_args(&lookup_mtp).expect_err("--lookup and --mtp cannot combine");
+        assert!(err.contains("cannot be combined"), "{err}");
+    }
+
+    #[test]
+    fn responses_and_chat_stream_incremental_tool_call_argument_deltas() {
+        use super::tool_stream::ToolStreamChunk;
+
+        run_async(async {
+            let loader = Arc::new(MockLoader::new());
+            {
+                let mut profile = loader.profile.lock().unwrap();
+                profile.reasoning_chunks.clear();
+                profile.text_chunks.clear();
+                profile.tool_calls = vec![sample_tool_call()];
+                profile.tool_stream_chunks = vec![
+                    ToolStreamChunk::Start {
+                        index: 0,
+                        call_id: "call_1".to_string(),
+                        name: "get_weather".to_string(),
+                    },
+                    ToolStreamChunk::ArgsDelta {
+                        index: 0,
+                        call_id: "call_1".to_string(),
+                        name: "get_weather".to_string(),
+                        delta: "{".to_string(),
+                    },
+                    ToolStreamChunk::ArgsDelta {
+                        index: 0,
+                        call_id: "call_1".to_string(),
+                        name: "get_weather".to_string(),
+                        delta: "\"city\":".to_string(),
+                    },
+                    ToolStreamChunk::ArgsDelta {
+                        index: 0,
+                        call_id: "call_1".to_string(),
+                        name: "get_weather".to_string(),
+                        delta: "\"Sydney\"}".to_string(),
+                    },
+                    ToolStreamChunk::Done {
+                        index: 0,
+                        call_id: "call_1".to_string(),
+                        name: "get_weather".to_string(),
+                        arguments: "{\"city\":\"Sydney\"}".to_string(),
+                    },
+                ];
+            }
+            let server = TestServer::start("tool-stream-sse", Arc::clone(&loader), 4).await;
+
+            // Responses API: multiple response.function_call_arguments.delta before response.completed.
+            let raw = req_raw(
+                server.addr,
+                "POST",
+                "/v1/responses".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "input": "stream weather",
+                    "stream": true
+                })),
+            )
+            .await;
+            assert_eq!(raw.status, 200);
+            let frames = parse_sse_frames(&raw.body);
+            let names: Vec<Option<&str>> = frames.iter().map(|(e, _)| e.as_deref()).collect();
+            assert_eq!(
+                names,
+                vec![
+                    Some("response.created"),
+                    Some("response.output_item.added"),
+                    Some("response.function_call_arguments.delta"),
+                    Some("response.function_call_arguments.delta"),
+                    Some("response.function_call_arguments.delta"),
+                    Some("response.function_call_arguments.done"),
+                    Some("response.output_item.done"),
+                    Some("response.completed"),
+                ]
+            );
+            let reassembled: String = frames
+                .iter()
+                .filter(|(e, _)| e.as_deref() == Some("response.function_call_arguments.delta"))
+                .map(|(_, data)| {
+                    let v: serde_json::Value = serde_json::from_str(data).unwrap();
+                    v["delta"].as_str().unwrap().to_string()
+                })
+                .collect();
+            let parsed_args: serde_json::Value =
+                serde_json::from_str(&reassembled).expect("valid JSON args");
+            assert_eq!(parsed_args, json!({"city": "Sydney"}));
+
+            // Chat Completions API: incremental delta.tool_calls chunks.
+            let chat_raw = req_raw(
+                server.addr,
+                "POST",
+                "/v1/chat/completions".to_string(),
+                Some(json!({
+                    "model": "granite-4.2-3b.k4",
+                    "messages": [{"role": "user", "content": "stream weather"}],
+                    "stream": true
+                })),
+            )
+            .await;
+            assert_eq!(chat_raw.status, 200);
+            let chat_frames = parse_sse_frames(&chat_raw.body);
+            let chunks: Vec<serde_json::Value> = chat_frames[..chat_frames.len() - 1]
+                .iter()
+                .map(|(_, data)| serde_json::from_str(data).expect("chunk json"))
+                .collect();
+            let chat_args: String = chunks
+                .iter()
+                .filter_map(|c| c["choices"][0]["delta"]["tool_calls"].as_array())
+                .flat_map(|arr| arr.iter())
+                .filter_map(|tc| tc["function"]["arguments"].as_str())
+                .collect();
+            let chat_parsed: serde_json::Value =
+                serde_json::from_str(&chat_args).expect("valid chat JSON args");
+            assert_eq!(chat_parsed, json!({"city": "Sydney"}));
+
+            server.shutdown().await;
+        });
     }
 }

@@ -40,6 +40,7 @@ use crate::{SamplerOverrides, build_sampler_config, render_messages_prompt};
 
 use super::error::ApiError;
 use super::models::{ModelCatalog, ResolvedModel};
+use super::tool_stream::{ToolStreamChunk, ToolStreamParser};
 
 const MAX_BATCH: usize = 16;
 
@@ -119,6 +120,23 @@ pub(crate) struct GenerateJob {
 pub(crate) enum StreamEvent {
     ReasoningDelta(String),
     TextDelta(String),
+    ToolCallStart {
+        index: usize,
+        call_id: String,
+        name: String,
+    },
+    ToolCallArgsDelta {
+        index: usize,
+        call_id: String,
+        name: String,
+        delta: String,
+    },
+    ToolCallDone {
+        index: usize,
+        call_id: String,
+        name: String,
+        arguments: String,
+    },
     ToolCalls(Vec<ToolCall>),
     Done(GenerateOutcome),
     Error(ApiError),
@@ -387,9 +405,46 @@ fn render_job(loaded: &Loaded, job: &GenerateJob) -> Result<crate::RenderedPromp
     .map_err(|err| ApiError::internal(format!("render prompt: {err}")))
 }
 
+fn map_tool_stream_chunk(chunk: ToolStreamChunk) -> StreamEvent {
+    match chunk {
+        ToolStreamChunk::Start {
+            index,
+            call_id,
+            name,
+        } => StreamEvent::ToolCallStart {
+            index,
+            call_id,
+            name,
+        },
+        ToolStreamChunk::ArgsDelta {
+            index,
+            call_id,
+            name,
+            delta,
+        } => StreamEvent::ToolCallArgsDelta {
+            index,
+            call_id,
+            name,
+            delta,
+        },
+        ToolStreamChunk::Done {
+            index,
+            call_id,
+            name,
+            arguments,
+        } => StreamEvent::ToolCallDone {
+            index,
+            call_id,
+            name,
+            arguments,
+        },
+    }
+}
+
 struct StreamAcc {
     splitter: Splitter,
     tool_filter: Option<ToolStreamFilter>,
+    tool_stream: Option<ToolStreamParser>,
     stop_matcher: StopMatcher,
     framing: Vec<String>,
     reasoning_framing_pending: String,
@@ -424,6 +479,7 @@ impl StreamAcc {
         Self {
             splitter,
             tool_filter: has_tools.then(ToolStreamFilter::new),
+            tool_stream: has_tools.then(ToolStreamParser::new),
             stop_matcher: StopMatcher::new(&job.stop),
             framing: std::mem::take(&mut rendered.display.framing),
             reasoning_framing_pending: String::new(),
@@ -470,6 +526,13 @@ impl StreamAcc {
                 let filtered = match self.tool_filter.as_mut() {
                     Some(filter) => {
                         self.raw_answer.push_str(text);
+                        if let Some(parser) = self.tool_stream.as_mut()
+                            && !self.final_only
+                        {
+                            for chunk in parser.push(text) {
+                                emit(map_tool_stream_chunk(chunk));
+                            }
+                        }
                         Cow::Owned(filter.push(text))
                     }
                     None => Cow::Borrowed(text),
@@ -552,13 +615,33 @@ impl StreamAcc {
             let mut next_call_id = 1usize;
             let unframed_raw = strip_framing_tokens(&self.framing, &self.raw_answer);
             let parsed = parse_tool_calls(&unframed_raw, &mut next_call_id);
+            if let Some(parser) = self.tool_stream.as_mut()
+                && !self.final_only
+                && let Some((index, call_id, name, collected)) = parser.take_open()
+            {
+                let arguments = parsed.calls.get(index).map_or(collected, |c| {
+                    super::wire::tool_call_arguments_json(c.function.arguments.as_ref())
+                });
+                emit(StreamEvent::ToolCallDone {
+                    index,
+                    call_id,
+                    name,
+                    arguments,
+                });
+            }
+            let streamed_count = self
+                .tool_stream
+                .as_ref()
+                .map_or(0, ToolStreamParser::completed_count);
             if !parsed.calls.is_empty() {
                 if let Some(filter) = self.tool_filter.as_mut() {
                     filter.clear_suppressed();
                 }
                 tool_calls = parsed.calls;
-                if !self.final_only {
-                    emit(StreamEvent::ToolCalls(tool_calls.clone()));
+                if !self.final_only && tool_calls.len() > streamed_count {
+                    emit(StreamEvent::ToolCalls(
+                        tool_calls[streamed_count..].to_vec(),
+                    ));
                 }
                 self.emitted_text = parsed.text;
             } else if let Some(filter) = self.tool_filter.as_mut() {
@@ -1898,6 +1981,7 @@ pub(crate) mod tests {
         pub reasoning_chunks: Vec<String>,
         pub text_chunks: Vec<String>,
         pub tool_calls: Vec<ToolCall>,
+        pub tool_stream_chunks: Vec<ToolStreamChunk>,
         pub stop_reason: &'static str,
         pub decide_logits: Vec<Vec<f32>>,
         pub system_one_answers: Option<serde_json::Map<String, serde_json::Value>>,
@@ -1909,6 +1993,7 @@ pub(crate) mod tests {
                 reasoning_chunks: vec!["thinking".to_string()],
                 text_chunks: vec!["hello".to_string()],
                 tool_calls: Vec::new(),
+                tool_stream_chunks: Vec::new(),
                 stop_reason: "eos",
                 decide_logits: Vec::new(),
                 system_one_answers: None,
@@ -2001,7 +2086,11 @@ pub(crate) mod tests {
                     emit(StreamEvent::TextDelta(chunk.clone()));
                 }
             }
-            if !profile.tool_calls.is_empty() {
+            if !profile.tool_stream_chunks.is_empty() {
+                for chunk in profile.tool_stream_chunks.clone() {
+                    emit(map_tool_stream_chunk(chunk));
+                }
+            } else if !profile.tool_calls.is_empty() {
                 emit(StreamEvent::ToolCalls(profile.tool_calls.clone()));
             }
             if let Some(gate) = &self.gate {
@@ -2155,6 +2244,11 @@ pub(crate) mod tests {
             max_context: Some(2048),
             verify: "off".to_string(),
             verify_key: None,
+            mtp: false,
+            mtp_steps: None,
+            draft_model: None,
+            draft_tokens: 0,
+            draft_confidence: 0.0,
             lookup: 0,
             lookup_index: None,
             prefix_cache_tokens: 1024,
@@ -3050,5 +3144,122 @@ pub(crate) mod tests {
         );
         assert_eq!(lookup_slow.output_tokens, plain_slow.output_tokens);
         assert_eq!(lookup_fast.output_tokens, plain_fast.output_tokens);
+    }
+
+    #[test]
+    fn serve_load_opts_draft_model_rejects_explicit_cuda_backend() {
+        let mut opts = stub_opts();
+        opts.backend = "cuda".to_string();
+        opts.draft_model = Some(PathBuf::from("/definitely/missing/draft.mcf"));
+        let err = match turn::load_for_serve(&tiny_path(), &opts) {
+            Ok(_) => panic!("draft-model with cuda backend must fail"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("CPU backend only"), "{err}");
+    }
+
+    #[test]
+    fn stream_acc_streams_json_tool_call_arguments_incrementally_and_falls_back_for_xml() {
+        let session = load_tiny_fixture("tiny", &tiny_path(), &stub_opts(), None).expect("load");
+        let loaded = &session.loaded;
+        let tool_def: Vec<Value> = vec![
+            serde_json::from_value(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {"type": "object"}
+                }
+            }))
+            .expect("tool value"),
+        ];
+        let mut job = make_job("weather");
+        job.tools = tool_def;
+        let mut rendered = render_job(loaded, &job).expect("render");
+        let mut acc = StreamAcc::new(&job, &mut rendered, loaded);
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        for chunk in [
+            "Checking.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {",
+            "\"city\": ",
+            "\"Sydney\", ",
+            "\"unit\": \"celsius\"",
+            "}}\n</tool_call>",
+        ] {
+            acc.push_chunk(chunk, &cancel, &mut |ev| events.push(ev));
+        }
+        let outcome = acc.finish(
+            "tiny",
+            "cpu",
+            4,
+            4,
+            10,
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            "eos",
+            &cancel,
+            &mut |ev| events.push(ev),
+        );
+        assert_eq!(outcome.stop_reason, "tool_calls");
+        assert_eq!(outcome.tool_calls.len(), 1);
+        assert_eq!(outcome.tool_calls[0].function.name, "get_weather");
+        let delta_count = events
+            .iter()
+            .filter(|ev| matches!(ev, StreamEvent::ToolCallArgsDelta { .. }))
+            .count();
+        assert!(
+            delta_count >= 4,
+            "expected >= 4 incremental ToolCallArgsDelta events, got {delta_count}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::ToolCallStart { .. }))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::ToolCallDone { .. }))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::ToolCalls(_))),
+            "streamed tool calls must not emit duplicate ToolCalls"
+        );
+
+        // XML <function=...> format falls back to end-of-turn ToolCalls.
+        let mut rendered_xml = render_job(loaded, &job).expect("render");
+        let mut acc_xml = StreamAcc::new(&job, &mut rendered_xml, loaded);
+        let mut xml_events = Vec::new();
+        for chunk in [
+            "<tool_call><function=get_weather>",
+            "<parameter=city>Sydney</parameter>",
+            "</function></tool_call>",
+        ] {
+            acc_xml.push_chunk(chunk, &cancel, &mut |ev| xml_events.push(ev));
+        }
+        let xml_outcome = acc_xml.finish(
+            "tiny",
+            "cpu",
+            4,
+            4,
+            10,
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            "eos",
+            &cancel,
+            &mut |ev| xml_events.push(ev),
+        );
+        assert_eq!(xml_outcome.tool_calls.len(), 1);
+        assert!(
+            xml_events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::ToolCalls(calls) if calls.len() == 1))
+        );
+        assert!(
+            !xml_events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::ToolCallStart { .. }))
+        );
     }
 }
