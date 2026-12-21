@@ -102,6 +102,7 @@ mod streams;
 #[cfg(test)]
 mod tests;
 mod validate;
+mod vision;
 
 use attention::*;
 use budget::*;
@@ -617,6 +618,7 @@ pub struct DeviceModel {
     blas: Blas,
     cuda: Cuda,
     audio: Option<Box<audio::DeviceAudio>>,
+    vision: Option<Box<vision::DeviceVisionTower>>,
     layers: Vec<DeviceLayer>,
     /// `None` for short-conv layers and shared-KV consumer layers.
     kv: Vec<Option<DeviceKv>>,

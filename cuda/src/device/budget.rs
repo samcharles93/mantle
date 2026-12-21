@@ -139,6 +139,9 @@ pub(super) fn planned_weight_bytes_inner(
     if let Some(tower) = &instance.audio {
         audio::account(tower, &mut seen, &mut total)?;
     }
+    if let Some(tower) = &instance.vision {
+        vision::account(tower, &mut seen, &mut total)?;
+    }
     if resident_embedding {
         account_weight(&instance.embeddings, &mut seen, &mut total)?;
     }

@@ -1,5 +1,5 @@
 use mantle_engine::audio::{AudioConfig, AudioTower, PROJECTOR_LAYER_NORM_EPS};
-use mantle_engine::multimodal::{ExpandedPrompt, MediaInput, expand_with_towers};
+use mantle_engine::multimodal::{ExpandedPrompt, MediaInput};
 
 use super::prefill::{Gemm, GemmScratch};
 use super::*;
@@ -129,6 +129,10 @@ pub(super) struct DeviceAudio {
 }
 
 impl DeviceAudio {
+    pub(super) fn config(&self) -> &AudioConfig {
+        &self.cfg
+    }
+
     pub(super) fn upload(
         cuda: &Cuda,
         tower: &AudioTower,
@@ -165,7 +169,11 @@ impl DeviceAudio {
         })
     }
 
-    fn encode(&self, gemm: &Gemm<'_>, mel: &[Vec<f64>]) -> Result<Vec<Vec<f32>>, DeviceError> {
+    pub(super) fn encode(
+        &self,
+        gemm: &Gemm<'_>,
+        mel: &[Vec<f64>],
+    ) -> Result<Vec<Vec<f32>>, DeviceError> {
         let cfg = &self.cfg;
         let frames = mel.first().map_or(0, Vec::len);
         if frames == 0 || mel.len() != cfg.num_mel_bins || mel.iter().any(|r| r.len() != frames) {
@@ -175,20 +183,21 @@ impl DeviceAudio {
         let n = cfg.num_encoder_tokens(frames);
         let h = cfg.hidden_size;
         let d = cfg.head_dim;
-        let q_width = extent(cfg.num_heads, d)?;
-        let kv_width = extent(cfg.num_kv_heads, d)?;
-        let hidden = extent(n, h)?;
-        let ffn = extent(n, cfg.ffn_dim)?;
-        let text = extent(n, cfg.text_hidden_size)?;
-        let q_len = extent(n, q_width)?;
-        let kv_len = extent(n, kv_width)?;
+        let q_width = extent("audio", cfg.num_heads, d)?;
+        let kv_width = extent("audio", cfg.num_kv_heads, d)?;
+        let hidden = extent("audio", n, h)?;
+        let ffn = extent("audio", n, cfg.ffn_dim)?;
+        let text = extent("audio", n, cfg.text_hidden_size)?;
+        let q_len = extent("audio", n, q_width)?;
+        let kv_len = extent("audio", n, kv_width)?;
         let widest = h.max(cfg.ffn_dim).max(cfg.text_hidden_size).max(q_width);
-        let blocks = extent(n, widest.div_ceil(32))?;
+        let blocks = extent("audio", n, widest.div_ceil(32))?;
         let pointwise = extent(
-            extent(cfg.num_mel_bins / 4, frames.div_ceil(4))?,
+            "audio",
+            extent("audio", cfg.num_mel_bins / 4, frames.div_ceil(4))?,
             cfg.conv_channels,
         )?;
-        let staging = extent(n, widest.max(self.weights.lin_out.0.cols))?.max(pointwise);
+        let staging = extent("audio", n, widest.max(self.weights.lin_out.0.cols))?.max(pointwise);
         let mut scratch = GemmScratch {
             bf16: vec![cuda.alloc_bf16(staging)?],
             xq: cuda.alloc_i8(blocks * 32)?,
@@ -200,7 +209,7 @@ impl DeviceAudio {
         let mut x = self.downsample(gemm, &mut scratch, mel, frames, hidden)?;
         let mut normed = cuda.alloc_f32(hidden)?;
         let mut projected = cuda.alloc_f32(hidden)?;
-        let mut a = cuda.alloc_f32(ffn.max(q_len).max(extent(3, hidden)?).max(text))?;
+        let mut a = cuda.alloc_f32(ffn.max(q_len).max(extent("audio", 3, hidden)?).max(text))?;
         let mut b = cuda.alloc_f32(ffn.max(kv_len).max(hidden).max(text))?;
         let mut c = cuda.alloc_f32(ffn.max(kv_len))?;
         let mut query = cuda.alloc_f32(q_len)?;
@@ -210,6 +219,7 @@ impl DeviceAudio {
         let zeros = cuda.alloc_from(&vec![
             0.;
             extent(
+                "audio",
                 h,
                 cfg.conv_kernel_size.saturating_sub(1).max(1)
             )?
@@ -340,7 +350,8 @@ impl DeviceAudio {
         let mut plane =
             cuda.alloc_from(&mel.iter().flatten().map(|&x| x as f32).collect::<Vec<_>>())?;
         let mut stage = cuda.alloc_f32(extent(
-            extent(height.div_ceil(2), width.div_ceil(2))?,
+            "audio",
+            extent("audio", height.div_ceil(2), width.div_ceil(2))?,
             channels,
         )?)?;
         for (index, (taps, bias)) in self.weights.conv.iter().enumerate() {
@@ -355,11 +366,12 @@ impl DeviceAudio {
             )?;
             height = height.div_ceil(2);
             width = width.div_ceil(2);
-            let pixels = extent(height, width)?;
+            let pixels = extent("audio", height, width)?;
             if index == 0 {
                 plane = stage;
                 stage = cuda.alloc_f32(extent(
-                    extent(height.div_ceil(2), width.div_ceil(2))?,
+                    "audio",
+                    extent("audio", height.div_ceil(2), width.div_ceil(2))?,
                     channels,
                 )?)?;
             } else {
@@ -378,10 +390,10 @@ impl DeviceAudio {
     }
 }
 
-fn extent(rows: usize, cols: usize) -> Result<usize, DeviceError> {
+pub(super) fn extent(what: &str, rows: usize, cols: usize) -> Result<usize, DeviceError> {
     rows.checked_mul(cols)
         .filter(|&n| n > 0 && n <= i32::MAX as usize)
-        .ok_or_else(|| shape("audio", format!("invalid device extent {rows} x {cols}")))
+        .ok_or_else(|| shape(what, format!("invalid device extent {rows} x {cols}")))
 }
 
 fn stride2(
@@ -394,10 +406,16 @@ fn stride2(
     first: bool,
 ) -> Result<(), DeviceError> {
     const OP: &str = "mantleCudaAudioStride2";
-    input.require_len(extent(extent(h, w)?, if first { 1 } else { c })?, OP)?;
-    taps.require_len(extent(c, 9)?, OP)?;
+    input.require_len(
+        extent("audio", extent("audio", h, w)?, if first { 1 } else { c })?,
+        OP,
+    )?;
+    taps.require_len(extent("audio", c, 9)?, OP)?;
     bias.require_len(c, OP)?;
-    out.require_len(extent(extent(h.div_ceil(2), w.div_ceil(2))?, c)?, OP)?;
+    out.require_len(
+        extent("audio", extent("audio", h.div_ceil(2), w.div_ceil(2))?, c)?,
+        OP,
+    )?;
     // SAFETY: the checked extents cover one input plane or c depthwise planes and c 3x3 filters.
     check(
         unsafe {
@@ -425,7 +443,7 @@ fn flatten(
     [h, w, c]: [usize; 3],
 ) -> Result<(), DeviceError> {
     const OP: &str = "mantleCudaAudioFlatten";
-    let len = extent(extent(h, w)?, c)?;
+    let len = extent("audio", extent("audio", h, w)?, c)?;
     input.require_len(len, OP)?;
     out.require_len(len, OP)?;
     // SAFETY: both buffers cover all elements of the HWC to WCH permutation.
@@ -451,24 +469,12 @@ impl DeviceModel {
         media: &MediaInput,
         tokens: &[i32],
     ) -> Result<ExpandedPrompt, String> {
-        let audio = self
-            .audio
-            .as_ref()
-            .ok_or_else(|| format!("{}: no audio tower", self.arch))?;
-        let gemm = Gemm::new(&self.cuda, &self.blas, self.mma_terms);
-        expand_with_towers(
-            None,
-            Some(&audio.cfg),
-            media,
-            tokens,
-            &mut |_| Err("CUDA audio prompts cannot include video".into()),
-            |mels| {
-                mels.iter()
-                    .map(|mel| audio.encode(&gemm, mel).map_err(|err| err.to_string()))
-                    .collect()
-            },
-        )
-        .map_err(|err| err.to_string())
+        if self.audio.is_none() {
+            return Err(format!("{}: no audio tower", self.arch));
+        }
+        self.expand_media_prompt(media, tokens, &mut |_| {
+            Err("CUDA audio prompts cannot include video".into())
+        })
     }
 }
 

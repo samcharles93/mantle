@@ -315,42 +315,42 @@ pub fn vision_config_from_hf_config(
 
 /// One attention segment: the patches of a single frame, `[start, end)` of the
 /// flattened patch sequence, on a `height` x `width` patch grid.
-struct Frame {
-    start: usize,
-    end: usize,
-    height: usize,
-    width: usize,
+pub struct Frame {
+    pub start: usize,
+    pub end: usize,
+    pub height: usize,
+    pub width: usize,
 }
 
 /// One attention block's projections and their per-head-dim norms.
-struct AttentionBlock {
-    q: Weight,
-    k: Weight,
-    v: Weight,
-    o: Weight,
-    q_norm: LoadedVec,
-    k_norm: LoadedVec,
+pub struct AttentionBlock {
+    pub q: Weight,
+    pub k: Weight,
+    pub v: Weight,
+    pub o: Weight,
+    pub q_norm: LoadedVec,
+    pub k_norm: LoadedVec,
 }
 
 /// One gated depthwise-convolution block: the `in_proj` chunks, the spatial
 /// taps and the output projection.
-struct ConvBlock {
-    in_proj: Weight,
-    out_proj: Weight,
+pub struct ConvBlock {
+    pub in_proj: Weight,
+    pub out_proj: Weight,
     /// `[hidden][kernel][kernel]`, one tap row per channel.
-    kernel: ConvKernel,
+    pub kernel: ConvKernel,
 }
 
 /// One tower layer: a pre-norm operator (attention or convolution) plus a
 /// pre-norm SwiGLU feed-forward.
-struct TowerLayer {
-    operator_norm: LoadedVec,
-    ffn_norm: LoadedVec,
-    attention: Option<AttentionBlock>,
-    conv: Option<ConvBlock>,
-    w1: Weight,
-    w2: Weight,
-    w3: Weight,
+pub struct TowerLayer {
+    pub operator_norm: LoadedVec,
+    pub ffn_norm: LoadedVec,
+    pub attention: Option<AttentionBlock>,
+    pub conv: Option<ConvBlock>,
+    pub w1: Weight,
+    pub w2: Weight,
+    pub w3: Weight,
 }
 
 /// The multimodal projector: LayerNorm, a linear onto the projector width,
@@ -358,13 +358,13 @@ struct TowerLayer {
 ///
 /// Its LayerNorm epsilon is the config's `projector_layer_norm_eps`, unlike the
 /// audio projector, which uses `nn.LayerNorm`'s default.
-struct Projector {
-    norm_w: LoadedVec,
-    norm_b: Option<LoadedVec>,
-    linear1: Weight,
-    linear1_bias: Option<LoadedVec>,
-    linear2: Weight,
-    linear2_bias: Option<LoadedVec>,
+pub struct Projector {
+    pub norm_w: LoadedVec,
+    pub norm_b: Option<LoadedVec>,
+    pub linear1: Weight,
+    pub linear1_bias: Option<LoadedVec>,
+    pub linear2: Weight,
+    pub linear2_bias: Option<LoadedVec>,
 }
 
 /// The vision tower: patchifier, layer stack and projector.
@@ -637,6 +637,26 @@ impl VisionTower {
         &self.cfg
     }
 
+    pub fn patchifier(&self) -> &Weight {
+        &self.patchifier
+    }
+
+    pub fn embedding_norm(&self) -> &[f32] {
+        &self.embedding_norm.values
+    }
+
+    pub fn layers(&self) -> &[TowerLayer] {
+        &self.layers
+    }
+
+    pub fn projector(&self) -> &Projector {
+        &self.projector
+    }
+
+    pub fn inv_freq(&self) -> &[f64] {
+        &self.inv_freq
+    }
+
     /// Runs the tower and projector over a preprocessed patch payload and
     /// returns, per image, one projected row per image token:
     /// `[image][token][text_hidden_size]`.
@@ -784,11 +804,28 @@ impl VisionTower {
     /// positions, so a patch's table row depends only on where it sits in its
     /// frame.
     fn axial_tables(&self, cos: &mut [f32], sin: &mut [f32], grids: &[[usize; 3]]) -> Vec<Frame> {
-        let cfg = &self.cfg;
-        let head_dim = cfg.head_dim;
+        Self::build_axial_tables(
+            &self.inv_freq,
+            self.cfg.head_dim,
+            self.cfg.preprocess.merge_size.max(1),
+            cos,
+            sin,
+            grids,
+        )
+    }
+
+    /// Builds the axial 2D RoPE tables and frame segments from `inv_freq`.
+    pub fn build_axial_tables(
+        inv_freq: &[f64],
+        head_dim: usize,
+        merge: usize,
+        cos: &mut [f32],
+        sin: &mut [f32],
+        grids: &[[usize; 3]],
+    ) -> Vec<Frame> {
         let half = head_dim / 2;
-        let per_axis = self.inv_freq.len();
-        let merge = cfg.preprocess.merge_size.max(1);
+        let per_axis = inv_freq.len();
+        let merge = merge.max(1);
         let mut frames = Vec::new();
         let mut offset = 0usize;
         for grid in grids {
@@ -819,9 +856,9 @@ impl VisionTower {
                     let (row, column) = (rows[patch], columns[patch]);
                     for d in 0..half {
                         let angle = if d < per_axis {
-                            row as f64 * self.inv_freq[d]
+                            row as f64 * inv_freq[d]
                         } else {
-                            column as f64 * self.inv_freq[d - per_axis]
+                            column as f64 * inv_freq[d - per_axis]
                         };
                         let c = angle.cos() as f32;
                         let s = angle.sin() as f32;

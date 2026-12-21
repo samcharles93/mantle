@@ -3783,3 +3783,379 @@ fn host_routed_online_ema_migration_preserves_decode_parity() {
         "rising experts 2/3 must be promoted into the GPU pool"
     );
 }
+
+fn synthetic_vision_fixture(
+    text_hidden_size: usize,
+) -> (
+    mantle_engine::vision::VisionConfig,
+    mantle_engine::vision::VisionTower,
+) {
+    use mantle_engine::vision::{VisionConfig, load_vision_tower};
+    use mantle_ops::vision::PreprocessConfig;
+
+    let hidden = 16usize;
+    let intermediate = 32usize;
+    let heads = 4usize;
+    let kv_heads = 2usize;
+    let head_dim = hidden / heads;
+    let q_dim = heads * head_dim;
+    let kv_dim = kv_heads * head_dim;
+    let conv_k = 3usize;
+    let patch_size = 2usize;
+    let merge = 2usize;
+    let temporal = 1usize;
+    let in_channels = 3usize;
+    let patch_dim = in_channels * temporal * patch_size * patch_size;
+    let downsample = 2usize;
+    let proj_hidden = 24usize;
+
+    let cfg = VisionConfig {
+        preprocess: PreprocessConfig {
+            in_channels,
+            patch_size,
+            merge_size: merge,
+            temporal_patch: temporal,
+            image_mean: vec![0.5, 0.5, 0.5],
+            image_std: vec![0.5, 0.5, 0.5],
+            rescale_factor: 1.0 / 255.0,
+            min_pixels: 16,
+            max_pixels: 64,
+            video_min_pixels: 16,
+            video_max_pixels: 64,
+        },
+        hidden_size: hidden,
+        conv_kernel_size: conv_k,
+        intermediate_size: intermediate,
+        num_layers: 2,
+        num_heads: heads,
+        num_kv_heads: kv_heads,
+        head_dim,
+        layer_types: vec!["conv".into(), "full_attention".into()],
+        norm_eps: 1e-5,
+        rope_theta: 10000.0,
+        downsample_factor: downsample,
+        projector_hidden_size: proj_hidden,
+        projector_layer_norm_eps: 1e-6,
+        projector_bias: true,
+        text_hidden_size,
+        image_token_id: 10,
+        video_token_id: 11,
+        vision_start_token_id: 12,
+        vision_end_token_id: 13,
+        video_fps: 2.0,
+    };
+
+    let mut specs: Vec<(&str, Vec<u64>, f32)> = vec![
+        (
+            "model.vision_tower.patchifier.weight",
+            vec![hidden as u64, patch_dim as u64],
+            0.15,
+        ),
+        (
+            "model.vision_tower.embedding_norm.weight",
+            vec![hidden as u64],
+            0.8,
+        ),
+        // Layer 0: conv
+        (
+            "model.vision_tower.layers.0.operator_norm.weight",
+            vec![hidden as u64],
+            0.9,
+        ),
+        (
+            "model.vision_tower.layers.0.conv.in_proj.weight",
+            vec![(3 * hidden) as u64, hidden as u64],
+            0.12,
+        ),
+        (
+            "model.vision_tower.layers.0.conv.spatial_conv.weight",
+            vec![hidden as u64, 1, conv_k as u64, conv_k as u64],
+            0.18,
+        ),
+        (
+            "model.vision_tower.layers.0.conv.out_proj.weight",
+            vec![hidden as u64, hidden as u64],
+            0.11,
+        ),
+        (
+            "model.vision_tower.layers.0.ffn_norm.weight",
+            vec![hidden as u64],
+            0.85,
+        ),
+        (
+            "model.vision_tower.layers.0.feed_forward.w1.weight",
+            vec![intermediate as u64, hidden as u64],
+            0.1,
+        ),
+        (
+            "model.vision_tower.layers.0.feed_forward.w2.weight",
+            vec![hidden as u64, intermediate as u64],
+            0.1,
+        ),
+        (
+            "model.vision_tower.layers.0.feed_forward.w3.weight",
+            vec![intermediate as u64, hidden as u64],
+            0.1,
+        ),
+        // Layer 1: full_attention
+        (
+            "model.vision_tower.layers.1.operator_norm.weight",
+            vec![hidden as u64],
+            0.95,
+        ),
+        (
+            "model.vision_tower.layers.1.self_attn.q_proj.weight",
+            vec![q_dim as u64, hidden as u64],
+            0.14,
+        ),
+        (
+            "model.vision_tower.layers.1.self_attn.k_proj.weight",
+            vec![kv_dim as u64, hidden as u64],
+            0.13,
+        ),
+        (
+            "model.vision_tower.layers.1.self_attn.v_proj.weight",
+            vec![kv_dim as u64, hidden as u64],
+            0.12,
+        ),
+        (
+            "model.vision_tower.layers.1.self_attn.out_proj.weight",
+            vec![hidden as u64, q_dim as u64],
+            0.11,
+        ),
+        (
+            "model.vision_tower.layers.1.self_attn.q_layernorm.weight",
+            vec![head_dim as u64],
+            0.9,
+        ),
+        (
+            "model.vision_tower.layers.1.self_attn.k_layernorm.weight",
+            vec![head_dim as u64],
+            0.9,
+        ),
+        (
+            "model.vision_tower.layers.1.ffn_norm.weight",
+            vec![hidden as u64],
+            0.88,
+        ),
+        (
+            "model.vision_tower.layers.1.feed_forward.w1.weight",
+            vec![intermediate as u64, hidden as u64],
+            0.1,
+        ),
+        (
+            "model.vision_tower.layers.1.feed_forward.w2.weight",
+            vec![hidden as u64, intermediate as u64],
+            0.1,
+        ),
+        (
+            "model.vision_tower.layers.1.feed_forward.w3.weight",
+            vec![intermediate as u64, hidden as u64],
+            0.1,
+        ),
+        // Projector
+        (
+            "model.multi_modal_projector.layer_norm.weight",
+            vec![hidden as u64],
+            0.92,
+        ),
+        (
+            "model.multi_modal_projector.layer_norm.bias",
+            vec![hidden as u64],
+            0.05,
+        ),
+        (
+            "model.multi_modal_projector.linear_1.weight",
+            vec![
+                proj_hidden as u64,
+                (hidden * downsample * downsample) as u64,
+            ],
+            0.08,
+        ),
+        (
+            "model.multi_modal_projector.linear_1.bias",
+            vec![proj_hidden as u64],
+            0.03,
+        ),
+        (
+            "model.multi_modal_projector.linear_2.weight",
+            vec![text_hidden_size as u64, proj_hidden as u64],
+            0.09,
+        ),
+        (
+            "model.multi_modal_projector.linear_2.bias",
+            vec![text_hidden_size as u64],
+            -0.02,
+        ),
+    ];
+
+    let temp_path = std::env::temp_dir().join(format!(
+        "mantle-cuda-vision-fixture-{}-{}.mcf",
+        text_hidden_size,
+        std::process::id()
+    ));
+    {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&temp_path)
+            .expect("create mcf");
+        let mut writer = mcf::Writer::new(file).expect("writer");
+        writer
+            .add_flags(mcf::FLAG_TENSOR_DATA_ALIGNED64)
+            .expect("flags");
+        let mut sw = writer
+            .begin_section(mcf::SectionType::TENSOR_DATA, 1)
+            .expect("tensor data");
+        let mut records = Vec::with_capacity(specs.len());
+        let mut seed = 1usize;
+        for (name, shape, scale) in specs.drain(..) {
+            sw.align(64).expect("align");
+            let data_off = sw.current_abs_offset().expect("offset");
+            let count: usize = shape.iter().map(|&d| d as usize).product();
+            let mut bytes = Vec::with_capacity(count * 4);
+            for i in 0..count {
+                let v = if shape.len() == 1 && name.ends_with(".weight") {
+                    scale + 0.1 * ((i + seed) as f32 * 0.37).sin()
+                } else {
+                    scale * ((i + seed) as f32 * 0.43).cos()
+                };
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            seed += count;
+            sw.write_all(&bytes).expect("write");
+            records.push(mcf::TensorIndexRecord {
+                name: name.to_string(),
+                dtype: ModelDType::F32,
+                shape,
+                shard_index: 0,
+                data_off,
+                data_size: bytes.len() as u64,
+            });
+        }
+        sw.end().expect("end tensor data");
+        let index_bytes = mcf::encode_tensor_index_section(&records).expect("encode index");
+        writer
+            .write_section(mcf::SectionType::TENSOR_INDEX, 1, &index_bytes)
+            .expect("write index");
+        writer.finalise().expect("finalise");
+    }
+    let model_file = mantle_engine::model::ModelFile::map(&temp_path).expect("map mcf");
+    let _ = std::fs::remove_file(&temp_path);
+    let tower = load_vision_tower(&model_file, &cfg, &LoadOptions::default())
+        .expect("load synthetic vision tower");
+    (cfg, tower)
+}
+
+#[test]
+fn synthetic_vision_tower_encode_matches_cpu() {
+    let _guard = mantle_testkit::gpu_lock();
+    let Ok(cuda) = Cuda::new() else {
+        return;
+    };
+    let (cfg, cpu_tower) = synthetic_vision_fixture(16);
+    let blas = crate::Blas::new(&cuda).expect("blas");
+    let mut cache = std::collections::HashMap::new();
+    let cuda_tower =
+        super::vision::DeviceVisionTower::upload(&cuda, &cpu_tower, &mut cache).expect("upload");
+    let gemm = super::prefill::Gemm::new(&cuda, &blas, super::MmaTerms::default());
+
+    let grids = [[1, 4, 4], [2, 4, 4]];
+    let patches: usize = grids.iter().map(|g| g[0] * g[1] * g[2]).sum();
+    let patch_dim = cfg.patch_dim();
+    let pixels: Vec<f32> = (0..patches * patch_dim)
+        .map(|i| ((i as f32) * 0.17).sin() * 0.5)
+        .collect();
+    let negated: Vec<f32> = pixels.iter().map(|&v| -v).collect();
+
+    let want = cpu_tower.encode(&pixels, &grids).expect("cpu encode");
+    let got = cuda_tower
+        .encode(&gemm, &pixels, &grids)
+        .expect("cuda encode");
+    let wrong = cuda_tower
+        .encode(&gemm, &negated, &grids)
+        .expect("cuda encode negated");
+
+    assert_eq!(got.len(), want.len());
+    let mut max_diff = 0.0f32;
+    let mut wrong_diff = 0.0f32;
+    for ((g_img, w_img), bad_img) in got.iter().zip(&want).zip(&wrong) {
+        assert_eq!(g_img.len(), w_img.len());
+        for ((g_row, w_row), bad_row) in g_img.iter().zip(w_img).zip(bad_img) {
+            max_diff = max_diff.max(mantle_testkit::max_abs_diff_checked(
+                g_row,
+                w_row,
+                "cuda vs cpu vision row",
+            ));
+            wrong_diff = wrong_diff.max(mantle_testkit::max_abs_diff_checked(
+                bad_row,
+                w_row,
+                "negated vs cpu vision row",
+            ));
+        }
+    }
+    eprintln!("synthetic vision max_diff={max_diff:.2e}, wrong_diff={wrong_diff:.2e}");
+    assert!(
+        max_diff < 1e-4 && max_diff * 100.0 < wrong_diff,
+        "vision parity failed: max_diff={max_diff:.2e}, wrong_diff={wrong_diff:.2e}"
+    );
+}
+
+#[test]
+fn device_model_expand_media_prompt_matches_cpu_for_image_and_video() {
+    let _guard = mantle_testkit::gpu_lock();
+    let Ok(cuda) = Cuda::new() else {
+        return;
+    };
+    let mut instance = supported_instance_with_heads(4, 2, 16);
+    let (cfg, cpu_tower) = synthetic_vision_fixture(instance.config.embedding_length);
+    instance.vision = Some(cpu_tower);
+    instance
+        .declared_towers
+        .push(mantle_engine::runtime::Tower::Vision);
+
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/vision");
+    let media = mantle_engine::multimodal::MediaInput {
+        images: vec![std::fs::read(dir.join("lfm3vl_test_100x70.png")).expect("read png")],
+        videos: vec![vec![
+            std::fs::read(dir.join("lfm3vl_video_frame0.png")).expect("read frame0"),
+            std::fs::read(dir.join("lfm3vl_video_frame1.png")).expect("read frame1"),
+        ]],
+        audio: Vec::new(),
+    };
+    let tokens = [1, cfg.image_token_id, 2, cfg.video_token_id, 3];
+    let mut cpu_encode_text = |s: &str| Ok(vec![100 + s.len() as i32]);
+    let want =
+        mantle_engine::multimodal::expand_prompt(&instance, &media, &tokens, &mut cpu_encode_text)
+            .expect("cpu expand_prompt");
+
+    let opts = DeviceOptions {
+        max_context: 64,
+        graph_replay: false,
+        ..DeviceOptions::default()
+    };
+    let model = DeviceModel::from_instance(cuda, instance, &opts).expect("load DeviceModel");
+    let mut cuda_encode_text = |s: &str| Ok(vec![100 + s.len() as i32]);
+    let got = model
+        .expand_media_prompt(&media, &tokens, &mut cuda_encode_text)
+        .expect("cuda expand_media_prompt");
+
+    assert_eq!(got.tokens, want.tokens);
+    assert_eq!(got.embeds.len(), want.embeds.len());
+    for (idx, (g, w)) in got.embeds.iter().zip(&want.embeds).enumerate() {
+        match (g, w) {
+            (None, None) => {}
+            (Some(gr), Some(wr)) => {
+                let diff = mantle_testkit::max_abs_diff_checked(gr, wr, "media embed row");
+                assert!(diff < 1e-4, "pos {idx}: embed diff {diff:.2e}");
+            }
+            _ => panic!("pos {idx}: embed presence mismatch"),
+        }
+    }
+    let audio_err = model
+        .expand_audio_prompt(&media, &[1])
+        .expect_err("no audio tower");
+    assert!(audio_err.contains("no audio tower"), "got {audio_err}");
+}

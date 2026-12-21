@@ -17,7 +17,7 @@ use mantle_ops::vision::{process_images, process_video_frames};
 use crate::forward::{ForwardError, MatvecScratch, linear};
 use crate::loader::LoadError;
 use crate::runtime::{Instance, Tower, Weight};
-use crate::vision::{VisionConfig, VisionTower};
+use crate::vision::VisionConfig;
 
 /// The media a request carries, in the order the caller read it.
 #[derive(Clone, Debug, Default)]
@@ -104,11 +104,19 @@ pub fn expand_prompt(
         instance.require_tower(Tower::Audio)?;
     }
     expand_with_towers(
-        instance.vision.as_ref(),
+        instance.vision.as_ref().map(|tower| tower.config()),
         instance.audio.as_ref().map(|tower| tower.config()),
         media,
         tokens,
         encode_text,
+        |pixels, grids| {
+            instance
+                .vision
+                .as_ref()
+                .expect("configured vision tower")
+                .encode(pixels, grids)
+                .map_err(|err| err.to_string())
+        },
         |mels| {
             instance
                 .audio
@@ -121,15 +129,15 @@ pub fn expand_prompt(
 }
 
 pub fn expand_with_towers(
-    vision: Option<&VisionTower>,
+    vision_config: Option<&VisionConfig>,
     audio_config: Option<&crate::audio::AudioConfig>,
     media: &MediaInput,
     tokens: &[i32],
     encode_text: &mut dyn FnMut(&str) -> Result<Vec<i32>, String>,
+    encode_vision: impl FnOnce(&[f32], &[[usize; 3]]) -> Result<Vec<Vec<Vec<f32>>>, String>,
     encode_audio: impl FnOnce(&[Vec<Vec<f64>>]) -> Result<Vec<Vec<Vec<f32>>>, String>,
 ) -> Result<ExpandedPrompt, MultimodalError> {
-    let vision_config = vision.map(|tower| tower.config());
-    if vision.is_none() && (!media.images.is_empty() || !media.videos.is_empty()) {
+    if vision_config.is_none() && (!media.images.is_empty() || !media.videos.is_empty()) {
         return Err(media_error("media", "no vision tower"));
     }
     if audio_config.is_none() && !media.audio.is_empty() {
@@ -140,7 +148,7 @@ pub fn expand_with_towers(
     // grids are in the same order.
     let mut grids: Vec<[usize; 3]> = Vec::new();
     let mut vision_rows: Vec<Vec<Vec<f32>>> = Vec::new();
-    if let (Some(tower), Some(config)) = (vision, vision_config) {
+    if let Some(config) = vision_config {
         if config.image_token_id <= 0 {
             return Err(media_error(
                 "vision tower",
@@ -168,9 +176,8 @@ pub fn expand_with_towers(
             grids.push(grid);
         }
         if !grids.is_empty() {
-            vision_rows = tower
-                .encode(&pixels, &grids)
-                .map_err(|error| media_error("vision tower", error.to_string()))?;
+            vision_rows = encode_vision(&pixels, &grids)
+                .map_err(|error| media_error("vision tower", error))?;
             if vision_rows.len() != grids.len() {
                 return Err(media_error(
                     "vision tower",

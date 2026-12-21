@@ -357,6 +357,11 @@ impl DeviceModel {
             .as_ref()
             .map(|tower| audio::DeviceAudio::upload(&cuda, tower, &mut cache).map(Box::new))
             .transpose()?;
+        let vision = instance
+            .vision
+            .as_ref()
+            .map(|tower| vision::DeviceVisionTower::upload(&cuda, tower, &mut cache).map(Box::new))
+            .transpose()?;
         let resident_embedding = if device_embedding {
             Some(upload_weight(&cuda, &instance.embeddings, &mut cache)?)
         } else {
@@ -442,7 +447,10 @@ impl DeviceModel {
             &v_ones_cache,
         );
         debug_assert_eq!(aux_bytes, actual_aux_bytes);
-        let weight_tensors = cache.len() + aux_tensors + audio.as_ref().map_or(0, |a| a.aux_count);
+        let weight_tensors = cache.len()
+            + aux_tensors
+            + audio.as_ref().map_or(0, |a| a.aux_count)
+            + vision.as_ref().map_or(0, |v| v.aux_count);
         let weight_bytes = cache
             .values()
             .map(|buffers| {
@@ -452,7 +460,8 @@ impl DeviceModel {
             })
             .sum::<usize>()
             + actual_aux_bytes
-            + audio.as_ref().map_or(0, |a| a.aux_bytes);
+            + audio.as_ref().map_or(0, |a| a.aux_bytes)
+            + vision.as_ref().map_or(0, |v| v.aux_bytes);
         let actual_scratch_bytes = scratch.byte_len()
             + step_meta.byte_len()
             + looped_static
@@ -678,6 +687,7 @@ impl DeviceModel {
             blas,
             cuda,
             audio,
+            vision,
             layers,
             kv,
             specache: specache_shared,

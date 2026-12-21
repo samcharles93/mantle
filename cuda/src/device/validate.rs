@@ -538,6 +538,9 @@ pub(super) fn validate_supported_with(
         ));
     }
     validate_streams(instance)?;
+    if let Some(tower) = &instance.vision {
+        validate_vision(tower)?;
+    }
     if let Some(output_norm) = instance.head_input.norm()
         && output_norm.len() != hidden
     {
@@ -546,6 +549,40 @@ pub(super) fn validate_supported_with(
             "output norm width differs from hidden size",
         ));
     }
+    Ok(())
+}
+
+fn validate_vision(tower: &mantle_engine::vision::VisionTower) -> Result<(), DeviceError> {
+    let cfg = tower.config();
+    if cfg.head_dim > 128 {
+        return Err(unsupported(
+            "vision tower head_dim exceeds CUDA kernel limit of 128",
+        ));
+    }
+    if cfg.conv_kernel_size == 0 || cfg.conv_kernel_size.is_multiple_of(2) {
+        return Err(unsupported(
+            "vision tower conv_kernel_size must be positive and odd",
+        ));
+    }
+    require_device_weight(tower.patchifier(), "vision_tower.patchifier")?;
+    for (index, layer) in tower.layers().iter().enumerate() {
+        if let Some(attn) = &layer.attention {
+            require_device_weight(&attn.q, &format!("vision layer {index} q_proj"))?;
+            require_device_weight(&attn.k, &format!("vision layer {index} k_proj"))?;
+            require_device_weight(&attn.v, &format!("vision layer {index} v_proj"))?;
+            require_device_weight(&attn.o, &format!("vision layer {index} out_proj"))?;
+        }
+        if let Some(conv) = &layer.conv {
+            require_device_weight(&conv.in_proj, &format!("vision layer {index} in_proj"))?;
+            require_device_weight(&conv.out_proj, &format!("vision layer {index} out_proj"))?;
+        }
+        require_device_weight(&layer.w1, &format!("vision layer {index} w1"))?;
+        require_device_weight(&layer.w2, &format!("vision layer {index} w2"))?;
+        require_device_weight(&layer.w3, &format!("vision layer {index} w3"))?;
+    }
+    let proj = tower.projector();
+    require_device_weight(&proj.linear1, "multi_modal_projector.linear_1")?;
+    require_device_weight(&proj.linear2, "multi_modal_projector.linear_2")?;
     Ok(())
 }
 
