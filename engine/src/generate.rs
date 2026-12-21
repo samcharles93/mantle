@@ -764,6 +764,9 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         max_draft: usize,
         sampler: &mut Sampler,
     ) -> Result<Option<LookupAdvance>, String> {
+        if sampler.has_constraint() {
+            return Ok(None);
+        }
         let Some(mut drafter) = self.lookup.take() else {
             return Ok(None);
         };
@@ -976,7 +979,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             callback: stream,
             text: TokenStream::default(),
         };
-        if processor.is_some() {
+        if processor.is_some() || self.sampler.has_constraint() {
             self.run_plain(logits, limit, cancel, processor, &mut stream, &mut stats)?;
         } else if self.model.speculative_draft().is_some() {
             if let Some(next) =

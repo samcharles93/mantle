@@ -9,6 +9,8 @@
 
 use mantle_ops::fast_exp;
 
+use crate::constraint::LogitConstraint;
+
 /// Source of uniform values in `[0, 1)`.
 pub trait Rng {
     fn next_f64(&mut self) -> f64;
@@ -87,6 +89,7 @@ pub struct Sampler {
     seen_mark: Vec<u32>,
     seen_epoch: u32,
     seen_list: Vec<i32>,
+    constraint: Option<Box<dyn LogitConstraint>>,
 }
 
 impl Sampler {
@@ -126,7 +129,24 @@ impl Sampler {
             seen_mark: Vec::new(),
             seen_epoch: 0,
             seen_list: Vec::new(),
+            constraint: None,
         }
+    }
+
+    /// Attach a [`LogitConstraint`] to this sampler (builder style).
+    pub fn with_constraint(mut self, constraint: Box<dyn LogitConstraint>) -> Self {
+        self.constraint = Some(constraint);
+        self
+    }
+
+    /// Set or clear the active [`LogitConstraint`].
+    pub fn set_constraint(&mut self, constraint: Option<Box<dyn LogitConstraint>>) {
+        self.constraint = constraint;
+    }
+
+    /// Whether a [`LogitConstraint`] is currently attached.
+    pub fn has_constraint(&self) -> bool {
+        self.constraint.is_some()
     }
 
     pub fn config(&self) -> SamplerConfig {
@@ -138,7 +158,7 @@ impl Sampler {
     }
 
     pub fn can_use_device_greedy(&self) -> bool {
-        self.greedy && self.cfg.repeat_penalty <= 1.0
+        self.greedy && self.cfg.repeat_penalty <= 1.0 && self.constraint.is_none()
     }
 
     /// Apply repetition penalties in place and compute the normalized candidate
@@ -194,6 +214,10 @@ impl Sampler {
                     logits[idx] *= self.cfg.repeat_penalty;
                 }
             }
+        }
+
+        if let Some(constraint) = self.constraint.as_deref_mut() {
+            constraint.mask_logits(logits);
         }
 
         // `top_k == 1` already resolves to argmax in the general path:
@@ -320,7 +344,11 @@ impl Sampler {
     /// Panics on empty `logits` (via [`argmax`]).
     pub fn sample(&mut self, logits: &mut [f32], recent: &[i32], exclude_penalty: &[i32]) -> usize {
         let dist = self.distribution(logits, recent, exclude_penalty);
-        self.draw_from_dist(&dist)
+        let tok = self.draw_from_dist(&dist);
+        if let Some(constraint) = self.constraint.as_deref_mut() {
+            constraint.advance(tok);
+        }
+        tok
     }
 
     /// Draw one index from `logits` and return the normalized distribution used.
@@ -332,6 +360,9 @@ impl Sampler {
     ) -> (usize, SampleDist) {
         let dist = self.distribution(logits, recent, exclude_penalty);
         let tok = self.draw_from_dist(&dist);
+        if let Some(constraint) = self.constraint.as_deref_mut() {
+            constraint.advance(tok);
+        }
         (tok, dist)
     }
 
@@ -734,5 +765,80 @@ mod tests {
             s.verify_speculative(&target_dist, None, 2),
             SpeculativeDecision::Reject(1)
         );
+    }
+
+    #[test]
+    fn can_use_device_greedy_is_false_when_constrained() {
+        use crate::constraint::{JsonConstraint, VocabTable};
+
+        let vocab = VocabTable::from_slices(
+            &[b"<eos>".as_slice(), b"{".as_slice(), b"}".as_slice()],
+            &[0],
+        );
+        let mut s = Sampler::new(SamplerConfig {
+            temperature: 0.0,
+            ..Default::default()
+        });
+        assert!(s.can_use_device_greedy());
+        assert!(!s.has_constraint());
+
+        s.set_constraint(Some(Box::new(JsonConstraint::json_object(vocab.clone()))));
+        assert!(s.has_constraint());
+        assert!(!s.can_use_device_greedy());
+
+        s.set_constraint(None);
+        assert!(!s.has_constraint());
+        assert!(s.can_use_device_greedy());
+
+        let s2 = Sampler::new(SamplerConfig {
+            temperature: 0.0,
+            ..Default::default()
+        })
+        .with_constraint(Box::new(JsonConstraint::json_object(vocab)));
+        assert!(!s2.can_use_device_greedy());
+    }
+
+    #[test]
+    fn constrained_sampler_masks_and_advances_without_nan() {
+        use crate::constraint::{JsonConstraint, JsonValue, VocabTable};
+
+        let vocab = VocabTable::from_slices(
+            &[
+                b"<eos>".as_slice(),
+                b"bad".as_slice(),
+                b"{".as_slice(),
+                b"}".as_slice(),
+                b"\"ok\"".as_slice(),
+                b":".as_slice(),
+                b"true".as_slice(),
+            ],
+            &[0],
+        );
+        let schema = r#"{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}},"additionalProperties":false}"#;
+        let constraint = JsonConstraint::json_schema(vocab.clone(), schema).unwrap();
+        let mut s = Sampler::new(SamplerConfig {
+            seed: 5,
+            temperature: 0.7,
+            top_k: 7,
+            top_p: 1.0,
+            ..Default::default()
+        })
+        .with_constraint(Box::new(constraint));
+
+        let mut text = String::new();
+        for _ in 0..16 {
+            let mut logits = vec![10.0, 20.0, 1.0, 15.0, 2.0, 1.0, 1.0];
+            let tok = s.sample(&mut logits, &[], &[]);
+            assert!(!logits.iter().any(|x| x.is_nan()));
+            if vocab.is_eos(tok) {
+                break;
+            }
+            text.push_str(std::str::from_utf8(vocab.piece(tok).unwrap()).unwrap());
+        }
+        let parsed = JsonValue::parse(&text).expect("valid JSON output");
+        let JsonValue::Object(map) = parsed else {
+            panic!("expected object");
+        };
+        assert_eq!(map.get("ok"), Some(&JsonValue::Bool(true)));
     }
 }
