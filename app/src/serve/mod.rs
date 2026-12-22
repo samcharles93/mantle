@@ -313,6 +313,9 @@ pub(crate) struct ServeArgs {
         help_heading = "Integrity"
     )]
     pub verify_key: Option<String>,
+
+    #[command(flatten, next_help_heading = "Diffusion")]
+    pub sigma: crate::sigma::SigmaArgs,
 }
 
 /// Shared application state cloned into Axum handlers.
@@ -564,6 +567,7 @@ pub(crate) fn run(
 
     // Unset `--cache-type` uses `"f32"`, which maps to f16 on CUDA and f32 on CPU.
     let cache_type = args.cache_type.unwrap_or_else(|| "f32".to_string());
+    let sigma = crate::sigma::Request::from_sigma_args(&args.sigma, false)?;
     let main_opts = ServeLoadOpts {
         backend: args.backend,
         cache_type: cache_type.clone(),
@@ -580,6 +584,7 @@ pub(crate) fn run(
         prefix_cache_tokens: args.prefix_cache_tokens,
         max_parked_sequences: args.max_parked_sequences,
         specache: args.specache.options(),
+        sigma,
     };
     let decide_opts = decide_model.as_ref().map(|_| ServeLoadOpts {
         backend: args.decide_backend,
@@ -598,6 +603,10 @@ pub(crate) fn run(
         prefix_cache_tokens: 0,
         max_parked_sequences: 0,
         specache: None,
+        sigma: crate::sigma::Request {
+            show_progress: false,
+            ..crate::sigma::Request::default()
+        },
     });
     let idle_unload = (args.idle_unload > 0).then(|| Duration::from_secs(args.idle_unload));
 
@@ -826,6 +835,10 @@ mod tests {
                 prefix_cache_tokens: 0,
                 max_parked_sequences: 16,
                 specache: None,
+                sigma: crate::sigma::Request {
+                    show_progress: false,
+                    ..crate::sigma::Request::default()
+                },
             };
             let slots = Arc::new(
                 SlotPool::start(

@@ -557,6 +557,7 @@ pub(crate) struct ServeLoadOpts {
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub max_parked_sequences: usize,
     pub specache: Option<crate::SpecacheCliOpts>,
+    pub sigma: crate::sigma::Request,
 }
 
 /// Shared model-loading parameters used by both `run` and `serve`.
@@ -681,13 +682,7 @@ pub(crate) fn load_for_serve(
         verify_key: serve.verify_key.clone(),
         sampling: SamplerOverrides::default(),
         seed: 0,
-        // Let Sigma checkpoints use their native mode (`spec` on distill-spec,
-        // `diffusion` on instruct) without emitting TTY progress lines.
-        sigma: crate::sigma::Request {
-            mode: "auto".to_string(),
-            show_progress: false,
-            ..crate::sigma::Request::default()
-        },
+        sigma: serve.sigma.clone(),
     };
     load_model(path, &opts)
 }

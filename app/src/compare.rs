@@ -107,6 +107,10 @@ pub struct CompareArgs {
     #[arg(long = "tokenizer-config")]
     pub tokenizer_config: Option<PathBuf>,
 
+    /// Decoder mode (Sigma only; compare currently supports `diffusion`)
+    #[arg(long = "mode", default_value = "diffusion", value_name = "MODE")]
+    pub mode: String,
+
     /// Sampler (denoising) steps per diffusion block (Sigma only)
     #[arg(long = "denoise-steps", visible_aliases = ["sampler-steps"], value_name = "N")]
     pub denoise_steps: Option<usize>,
@@ -130,6 +134,14 @@ pub struct CompareArgs {
     /// Score temperature: divides epsilon; 1 is off (Sigma only)
     #[arg(long = "score-temp", value_name = "T")]
     pub score_temp: Option<f64>,
+
+    /// Final readout of a diffusion block: `argmax` or `softmax` (Sigma only)
+    #[arg(long = "last-step", value_name = "READOUT")]
+    pub last_step: Option<String>,
+
+    /// Gamma endpoints: `checkpoint` or `legacy` (-3, 6) (Sigma only)
+    #[arg(long = "gamma-bounds", value_name = "BOUNDS")]
+    pub gamma_bounds: Option<String>,
 
     /// Noise seed for diffusion sampling (Sigma only; default 0)
     #[arg(long, value_name = "SEED")]
@@ -1278,16 +1290,23 @@ pub struct SigmaCompareStats {
 /// Builds the Sigma sampler request from compare flags, rejecting values the
 /// sampler does not know before any checkpoint is loaded.
 fn sigma_request(args: &CompareArgs) -> Result<crate::sigma::Request, Box<dyn std::error::Error>> {
+    let mode = args.mode.trim().to_ascii_lowercase();
+    if mode != "diffusion" {
+        return Err(crate::paths::Usage(format!(
+            "compare: --mode {mode} is not supported for Sigma logit comparison; use --mode diffusion"
+        ))
+        .into());
+    }
     let request = crate::sigma::Request {
-        mode: "diffusion".to_string(),
+        mode,
         denoise_steps: args.denoise_steps,
         block_length: args.block_length,
         sampler: args.sampler.clone(),
         time_schedule: args.time_schedule.clone(),
         cfg: args.cfg,
         score_temp: args.score_temp,
-        last_step: None,
-        gamma_bounds: None,
+        last_step: args.last_step.clone(),
+        gamma_bounds: args.gamma_bounds.clone(),
         stop_strings: Vec::new(),
         show_progress: false,
     };
@@ -1325,11 +1344,13 @@ fn run_sigma_compare(
     };
     let request = sigma_request(args)?;
     let seed = args.seed.unwrap_or(0);
-    let max_new = if args.max_tokens < 0 {
-        128usize
-    } else {
-        args.max_tokens as usize
-    };
+    if args.max_tokens < 0 {
+        return Err(crate::paths::Usage(
+            "compare: --max-tokens must be non-negative for Sigma checkpoints".into(),
+        )
+        .into());
+    }
+    let max_new = args.max_tokens as usize;
 
     eprintln!("compare: loading Sigma reference {}", reference.display());
     let ref_prepared = load_prepared(
@@ -2191,5 +2212,55 @@ mod tests {
         ])
         .expect("parse --sampler-steps alias");
         assert_eq!(cli.compare.denoise_steps, Some(8));
+    }
+
+    #[test]
+    fn sigma_compare_rejects_negative_max_tokens_and_non_diffusion_mode() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            compare: CompareArgs,
+        }
+
+        let cli = Cli::try_parse_from([
+            "mantle",
+            "ref.mcf",
+            "text.txt",
+            "cand.mcf",
+            "--max-tokens=-1",
+        ])
+        .expect("parse negative --max-tokens");
+        let err = run_sigma_compare(&cli.compare, Path::new("ref.mcf"), "hello").unwrap_err();
+        assert!(
+            err.to_string().contains("--max-tokens"),
+            "unexpected error: {err}"
+        );
+
+        let cli = Cli::try_parse_from([
+            "mantle", "ref.mcf", "text.txt", "cand.mcf", "--mode", "spec",
+        ])
+        .expect("parse --mode spec");
+        let err = sigma_request(&cli.compare).unwrap_err();
+        assert!(
+            err.to_string().contains("--mode spec"),
+            "unexpected error: {err}"
+        );
+
+        let cli = Cli::try_parse_from([
+            "mantle",
+            "ref.mcf",
+            "text.txt",
+            "cand.mcf",
+            "--last-step",
+            "softmax",
+            "--gamma-bounds",
+            "legacy",
+        ])
+        .expect("parse --last-step and --gamma-bounds");
+        let req = sigma_request(&cli.compare).expect("valid sigma request");
+        assert_eq!(req.last_step.as_deref(), Some("softmax"));
+        assert_eq!(req.gamma_bounds.as_deref(), Some("legacy"));
     }
 }

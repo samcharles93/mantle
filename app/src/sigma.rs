@@ -75,6 +75,48 @@ impl SigmaGenConfig {
     }
 }
 
+/// Shared diffusion CLI flags flattened into subcommands that load Sigma
+/// checkpoints (`serve`, `benchmark`).
+#[derive(Clone, clap::Args, Debug)]
+pub(crate) struct SigmaArgs {
+    /// Decoder mode: `auto`, `ar`, `diffusion` or `spec`
+    #[arg(long = "mode", default_value = "auto", value_name = "MODE")]
+    pub mode: String,
+
+    /// Sampler (denoising) steps per diffusion block; NFE per block is steps +
+    /// 1, doubled with CFG. In `spec` mode this is the denoiser calls per round
+    #[arg(long = "denoise-steps", visible_aliases = ["sampler-steps"], value_name = "N")]
+    pub denoise_steps: Option<usize>,
+
+    /// Tokens decoded per block; in `spec` mode the draft width
+    #[arg(long = "block-length", value_name = "N")]
+    pub block_length: Option<usize>,
+
+    /// Diffusion transition: `ddpm`, `ddim` or `fresh_x0`
+    #[arg(long = "sampler", value_name = "SAMPLER")]
+    pub sampler: Option<String>,
+
+    /// Gamma grid: `log_snr` or `edm_sigma`
+    #[arg(long = "time-schedule", value_name = "GRID")]
+    pub time_schedule: Option<String>,
+
+    /// Classifier-free guidance weight; 1 disables the second pass
+    #[arg(long = "cfg", value_name = "W")]
+    pub cfg: Option<f64>,
+
+    /// Score temperature: divides epsilon; 1 is off
+    #[arg(long = "score-temp", value_name = "T")]
+    pub score_temp: Option<f64>,
+
+    /// Final readout of a diffusion block: `argmax` or `softmax`
+    #[arg(long = "last-step", value_name = "READOUT")]
+    pub last_step: Option<String>,
+
+    /// Gamma endpoints: `checkpoint` (the stored values) or `legacy` (-3, 6)
+    #[arg(long = "gamma-bounds", value_name = "BOUNDS")]
+    pub gamma_bounds: Option<String>,
+}
+
 /// The diffusion flags of `mantle run`, kept together so the loader takes one
 /// value rather than ten.
 #[derive(Clone, Debug)]
@@ -124,6 +166,27 @@ impl Request {
             gamma_bounds: cli.gamma_bounds.clone(),
             stop_strings: cli.stop_string.clone(),
             show_progress: true,
+        };
+        request.validate()?;
+        Ok(request)
+    }
+
+    pub(crate) fn from_sigma_args(
+        args: &SigmaArgs,
+        show_progress: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let request = Self {
+            mode: args.mode.clone(),
+            denoise_steps: args.denoise_steps,
+            block_length: args.block_length,
+            sampler: args.sampler.clone(),
+            time_schedule: args.time_schedule.clone(),
+            cfg: args.cfg,
+            score_temp: args.score_temp,
+            last_step: args.last_step.clone(),
+            gamma_bounds: args.gamma_bounds.clone(),
+            stop_strings: Vec::new(),
+            show_progress,
         };
         request.validate()?;
         Ok(request)

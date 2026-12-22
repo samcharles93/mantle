@@ -74,17 +74,17 @@ pub struct BenchmarkArgs {
     )]
     pub cache_type: String,
 
-    /// Maximum context in tokens (0 uses model maximum)
+    /// Maximum context in tokens (0 uses model maximum; defaults to 8192 for
+    /// `chat-4k`, 4096 otherwise)
     #[arg(
         short = 'c',
         long = "max-context",
         value_name = "TOKENS",
         visible_aliases = ["max-ctx", "ctx"],
         env = "MANTLE_MAX_CONTEXT",
-        default_value_t = 4096,
         help_heading = "Model"
     )]
-    pub max_context: usize,
+    pub max_context: Option<usize>,
 
     /// Loop count for a looped model (unset uses model default)
     #[arg(long = "loops", value_name = "N", help_heading = "Model")]
@@ -195,6 +195,17 @@ pub struct BenchmarkArgs {
 
     #[command(flatten, next_help_heading = "Acceleration")]
     pub specache: crate::SpecacheArgs,
+
+    #[command(flatten, next_help_heading = "Diffusion")]
+    pub sigma: crate::sigma::SigmaArgs,
+}
+
+fn effective_max_context(max_context: Option<usize>, preset: Option<&str>) -> usize {
+    match max_context {
+        Some(ctx) => ctx,
+        None if preset == Some("chat-4k") => 8192,
+        None => 4096,
+    }
 }
 
 impl BenchmarkArgs {
@@ -491,12 +502,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
         (_, Some(preset)) => (Some(preset_messages(preset)?), preset_tools(preset)),
         (None, None) => (None, Vec::new()),
     };
-    let effective_max_context =
-        if args.preset.as_deref() == Some("chat-4k") && args.max_context == 4096 {
-            8192
-        } else {
-            args.max_context
-        };
+    let effective_max_context = effective_max_context(args.max_context, args.preset.as_deref());
 
     if mantle_engine::loader::open_container(&model)
         .is_ok_and(|info| info.spec.name == "nemotron_labs_sigma")
@@ -1037,7 +1043,7 @@ fn run_sigma_benchmark(
     batch_steps: Option<usize>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use crate::paths::Usage;
-    use crate::sigma::{DecoderMode, LoadedSigmaBackend, Request, load_prepared};
+    use crate::sigma::{DecoderMode, LoadedSigmaBackend, load_prepared};
     use mantle_engine::diffusion::SigmaSession;
 
     if batch_steps.is_some() {
@@ -1057,11 +1063,7 @@ fn run_sigma_benchmark(
         return Err(Usage("benchmark: Sigma conversation benchmarks require --cold".into()).into());
     }
 
-    let request = Request {
-        mode: "auto".to_string(),
-        show_progress: false,
-        ..Request::default()
-    };
+    let request = crate::sigma::Request::from_sigma_args(&args.sigma, false)?;
     let tokenizer_paths = TokenizerPaths::default();
     let load_start = Instant::now();
     let prepared = load_prepared(
@@ -1656,7 +1658,25 @@ mod tests {
         assert_eq!(args.warmup, 1);
         assert_eq!(args.runs, 3);
         assert_eq!(args.steps, 128);
-        assert_eq!(args.max_context, 4096);
+        assert_eq!(args.max_context, None);
+        assert_eq!(
+            effective_max_context(args.max_context, args.preset.as_deref()),
+            4096
+        );
+        let chat4k_default = parse(&["--preset", "chat-4k"]);
+        assert_eq!(
+            effective_max_context(chat4k_default.max_context, chat4k_default.preset.as_deref()),
+            8192
+        );
+        let chat4k_explicit = parse(&["--preset", "chat-4k", "--max-context", "4096"]);
+        assert_eq!(chat4k_explicit.max_context, Some(4096));
+        assert_eq!(
+            effective_max_context(
+                chat4k_explicit.max_context,
+                chat4k_explicit.preset.as_deref()
+            ),
+            4096
+        );
         assert_eq!(args.backend, "auto");
         assert_eq!(
             args.prompt,

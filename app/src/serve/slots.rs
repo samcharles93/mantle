@@ -2752,6 +2752,10 @@ pub(crate) mod tests {
             prefix_cache_tokens: 1024,
             max_parked_sequences: 16,
             specache: None,
+            sigma: crate::sigma::Request {
+                show_progress: false,
+                ..crate::sigma::Request::default()
+            },
         }
     }
 
