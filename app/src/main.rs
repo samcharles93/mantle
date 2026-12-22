@@ -89,6 +89,14 @@ struct Cli {
     command: Option<Commands>,
 }
 
+/// Arguments for `mantle completions`.
+#[derive(Args, Debug)]
+struct CompletionsArgs {
+    /// Shell to print completions for
+    #[arg(value_enum)]
+    shell: clap_complete::Shell,
+}
+
 /// Parses a human-readable byte size: plain bytes, or a number with a
 /// `B`, `K`/`KiB`/`KB`, `M`/`MiB`/`MB` or `G`/`GiB`/`GB` suffix.
 pub(crate) fn parse_byte_size(raw: &str) -> Result<u64, String> {
@@ -216,6 +224,8 @@ enum Commands {
     Config(config::ConfigArgs),
     /// Print version information
     Version,
+    /// Print a shell completion script
+    Completions(CompletionsArgs),
     /// Inspect the contents of an .mcf container
     #[command(hide = true)]
     Inspect(inspect::InspectArgs),
@@ -856,6 +866,11 @@ fn main() {
         }
         Some(Commands::Version) => {
             show::run_version();
+            Ok(())
+        }
+        Some(Commands::Completions(args)) => {
+            let mut command = unhide_command_tree(Cli::command());
+            clap_complete::generate(args.shell, &mut command, "mantle", &mut std::io::stdout());
             Ok(())
         }
     };
@@ -3041,6 +3056,21 @@ for line in sys.stdin:
             panic!("expected Run");
         };
         assert!(run_args.verbose);
+    }
+
+    #[test]
+    fn completions_prints_a_script_including_hidden_tools() {
+        let cli = parse_cli_no_env(&["mantle", "completions", "fish"]).expect("completions");
+        let Some(Commands::Completions(args)) = cli.command else {
+            panic!("expected Completions");
+        };
+        let mut command = unhide_command_tree(Cli::command());
+        let mut out = Vec::new();
+        clap_complete::generate(args.shell, &mut command, "mantle", &mut out);
+        let script = String::from_utf8(out).expect("utf8");
+        assert!(script.contains("list-models"));
+        assert!(script.contains("trace"));
+        assert!(parse_cli_no_env(&["mantle", "completions", "nosuchshell"]).is_err());
     }
 
     fn strip_clap_env(cmd: clap::Command) -> clap::Command {
