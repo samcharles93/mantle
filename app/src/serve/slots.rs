@@ -12,7 +12,7 @@
 use std::borrow::Cow;
 #[cfg(feature = "cuda")]
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 #[cfg(feature = "cuda")]
@@ -43,6 +43,7 @@ use crate::style::{
 use crate::turn::{self, BatchDriver, Loaded, ServeLoadOpts, Stop, prompt_starts_inside_thinking};
 use crate::{SamplerOverrides, build_sampler_config, render_messages_prompt};
 
+use super::decide::{SYSTEM_FRAMING, choice_labels, score_labels};
 use super::error::ApiError;
 use super::models::{ModelCatalog, ResolvedModel};
 use super::tool_stream::{ToolStreamChunk, ToolStreamParser};
@@ -192,10 +193,47 @@ pub(crate) struct GenerateOutcome {
 /// One scored question inside a [`DecideJob`].
 #[derive(Clone, Debug)]
 pub(crate) struct DecideItem {
-    pub question: String,
-    /// Candidate token groups tried in order; the first group whose entries
-    /// all encode to a single vocabulary token is scored.
-    pub candidate_groups: Vec<Vec<String>>,
+    pub name: String,
+    pub instructions: String,
+    pub kind: DecideItemKind,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum DecideItemKind {
+    Predicate,
+    Choice(Vec<DecideOption>),
+    Score(Vec<DecideOption>),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DecideOption {
+    pub label: String,
+    pub description: String,
+}
+
+impl DecideItem {
+    pub(crate) fn option_count(&self) -> usize {
+        match &self.kind {
+            DecideItemKind::Predicate => 2,
+            DecideItemKind::Choice(options) | DecideItemKind::Score(options) => options.len(),
+        }
+    }
+
+    fn messages(&self, evidence: &str, question: &str) -> [Message; 2] {
+        let prompt = format!("Evidence:\n{evidence}\n\nQuestion:\n{question}");
+        [
+            Message {
+                role: "system".to_string(),
+                content: Some(Value::String(SYSTEM_FRAMING.to_string())),
+                ..Message::default()
+            },
+            Message {
+                role: "user".to_string(),
+                content: Some(Value::String(prompt)),
+                ..Message::default()
+            },
+        ]
+    }
 }
 
 /// Single-prefill multi-question scoring request.
@@ -995,6 +1033,28 @@ impl StreamAcc {
     }
 }
 
+fn generation_request_steps(max_output_tokens: Option<usize>) -> i64 {
+    max_output_tokens.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX))
+}
+
+fn batch_output_limit(
+    max_output_tokens: Option<usize>,
+    prompt_len: usize,
+    context_limit: usize,
+) -> Result<(usize, bool), String> {
+    let (steps, capped) = turn::cap_steps(
+        generation_request_steps(max_output_tokens),
+        prompt_len,
+        context_limit,
+    )?;
+    let limit = if steps < 0 {
+        mantle_engine::generate::UNBOUNDED_STEP_LIMIT
+    } else {
+        steps as usize
+    };
+    Ok((limit, capped))
+}
+
 impl SlotSession for LoadedSession {
     fn model_id(&self) -> &str {
         &self.model_id
@@ -1082,9 +1142,7 @@ impl SlotSession for LoadedSession {
         self.loaded.turns.set_sampler(sampler);
 
         let mut acc = StreamAcc::new(job, &mut rendered, &self.loaded);
-        let steps = job
-            .max_output_tokens
-            .map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
+        let steps = generation_request_steps(job.max_output_tokens);
         let ran = self
             .loaded
             .turns
@@ -1172,25 +1230,11 @@ impl SlotSession for LoadedSession {
             };
             let limit_ctx = loaded.turns.context_limit();
             let prompt_len = ids.len();
-            if limit_ctx > 0 && prompt_len >= limit_ctx {
-                return Err((
-                    req.tx,
-                    ApiError::from_engine_error(format!(
-                        "context full: the conversation is {prompt_len} tokens and the limit is {limit_ctx}"
-                    )),
-                ));
-            }
-            let room = if limit_ctx > 0 {
-                limit_ctx - prompt_len
-            } else {
-                1_000_000
-            };
-            let req_steps = req.job.max_output_tokens.unwrap_or(1_000_000);
-            let (limit, capped) = if req_steps > room {
-                (room, true)
-            } else {
-                (req_steps, false)
-            };
+            let (limit, capped) =
+                match batch_output_limit(req.job.max_output_tokens, prompt_len, limit_ctx) {
+                    Ok(limit) => limit,
+                    Err(err) => return Err((req.tx, ApiError::from_engine_error(err))),
+                };
 
             #[cfg(feature = "cuda")]
             if !*isolated
@@ -1671,9 +1715,8 @@ impl SlotSession for LoadedSession {
         let mut total_prefilled_tokens = 0usize;
 
         for item in &job.items {
-            let (_, candidate_ids) =
-                resolve_candidate_tokens(&self.loaded.tokenizer, &item.candidate_groups)?;
-            let messages = item.messages(&job.evidence);
+            let (question, candidate_ids) = render_decide_item(&self.loaded.tokenizer, item)?;
+            let messages = item.messages(&job.evidence, &question);
             let fallback = messages[1].text().expect("decision prompt is text");
             let rendered = render_messages_prompt(
                 &messages,
@@ -1770,8 +1813,85 @@ fn rate(tokens: usize, secs: f64) -> f64 {
     }
 }
 
+fn push_decide_options(prompt: &mut String, labels: &[String], options: &[DecideOption]) {
+    for (label, option) in labels.iter().zip(options) {
+        if option.description.trim().is_empty() {
+            prompt.push_str(&format!("{label}: {}\n", option.label));
+        } else {
+            prompt.push_str(&format!(
+                "{label}: {} - {}\n",
+                option.label, option.description
+            ));
+        }
+    }
+}
+
+fn render_decide_item(
+    tokenizer: &mantle_tokenizer::Tokenizer,
+    item: &DecideItem,
+) -> Result<(String, Vec<usize>), ApiError> {
+    let count = item.option_count();
+    if count > tokenizer.decoder_len() {
+        return Err(ApiError::invalid_request(
+            "invalid_candidates",
+            format!(
+                "question `{}` requires {count} distinct single-token labels, but the tokenizer has {} vocabulary entries",
+                item.name,
+                tokenizer.decoder_len()
+            ),
+        ));
+    }
+
+    let mut prompt = format!("{}\n", item.instructions);
+    match &item.kind {
+        DecideItemKind::Predicate => {
+            let groups = vec![
+                vec!["Yes".to_string(), "No".to_string()],
+                vec!["1".to_string(), "0".to_string()],
+            ];
+            let (group, ids) = resolve_candidate_tokens(tokenizer, &groups)?;
+            prompt.push_str(if group == 0 {
+                "Respond with Yes or No."
+            } else {
+                "Respond with 1 or 0."
+            });
+            Ok((prompt, ids))
+        }
+        DecideItemKind::Choice(options) => {
+            let mut groups = vec![choice_labels(count)];
+            if count <= 10 {
+                groups.push((0..count).map(|i| i.to_string()).collect());
+            }
+            let (group, ids) = resolve_candidate_tokens(tokenizer, &groups)?;
+            push_decide_options(&mut prompt, &groups[group], options);
+            prompt.push_str("Respond with the single option label.");
+            Ok((prompt, ids))
+        }
+        DecideItemKind::Score(options) => {
+            let groups = vec![score_labels(count)];
+            let (group, ids) = resolve_candidate_tokens(tokenizer, &groups)?;
+            let labels = &groups[group];
+            push_decide_options(&mut prompt, labels, options);
+            if labels
+                .iter()
+                .all(|label| label.len() == 1 && label.as_bytes()[0].is_ascii_digit())
+            {
+                prompt.push_str("Respond with the single score digit.");
+            } else if labels
+                .iter()
+                .all(|label| label.len() == 1 && label.as_bytes()[0].is_ascii_alphabetic())
+            {
+                prompt.push_str("Respond with the single score letter.");
+            } else {
+                prompt.push_str("Respond with the single score label.");
+            }
+            Ok((prompt, ids))
+        }
+    }
+}
+
 /// Validates candidate option labels against the active tokenizer, selecting
-/// the first group where every candidate maps to exactly one vocabulary token.
+/// the first group where every candidate maps to a distinct vocabulary token.
 fn resolve_candidate_tokens(
     tokenizer: &mantle_tokenizer::Tokenizer,
     groups: &[Vec<String>],
@@ -1787,10 +1907,13 @@ fn resolve_candidate_tokens(
             continue;
         }
         let mut ids = Vec::with_capacity(group.len());
+        let mut seen = HashSet::new();
         let mut ok = true;
         for label in group {
             match tokenizer.encode_raw(label) {
-                Ok(encoded) if encoded.len() == 1 => ids.push(encoded[0] as usize),
+                Ok(encoded) if encoded.len() == 1 && seen.insert(encoded[0]) => {
+                    ids.push(encoded[0] as usize);
+                }
                 _ => {
                     ok = false;
                     break;
@@ -1803,7 +1926,7 @@ fn resolve_candidate_tokens(
     }
     Err(ApiError::invalid_request(
         "invalid_candidates",
-        "no candidate label group encodes to single vocabulary tokens for this model",
+        "no candidate label group encodes to distinct single vocabulary tokens for this model",
     ))
 }
 
@@ -2634,7 +2757,7 @@ pub(crate) mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, item)| {
-                    let count = item.candidate_groups.first().map_or(0, Vec::len);
+                    let count = item.option_count();
                     let candidate_logits = profile
                         .decide_logits
                         .get(i)
@@ -2864,8 +2987,9 @@ pub(crate) mod tests {
                     model: None,
                     evidence: String::new(),
                     items: vec![DecideItem {
-                        question: String::new(),
-                        candidate_groups: vec![vec!["Yes".to_string(), "No".to_string()]],
+                        name: "predicate".to_string(),
+                        instructions: String::new(),
+                        kind: DecideItemKind::Predicate,
                     }],
                     d1_questions: Vec::new(),
                 })
@@ -2882,8 +3006,18 @@ pub(crate) mod tests {
                     model: Some("big-main".to_string()),
                     evidence: String::new(),
                     items: vec![DecideItem {
-                        question: String::new(),
-                        candidate_groups: vec![vec!["A".to_string(), "B".to_string()]],
+                        name: "choice".to_string(),
+                        instructions: String::new(),
+                        kind: DecideItemKind::Choice(vec![
+                            DecideOption {
+                                label: "first".to_string(),
+                                description: String::new(),
+                            },
+                            DecideOption {
+                                label: "second".to_string(),
+                                description: String::new(),
+                            },
+                        ]),
                     }],
                     d1_questions: Vec::new(),
                 })
@@ -3086,6 +3220,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn batch_output_limit_matches_the_non_batch_request_semantics() {
+        assert_eq!(batch_output_limit(None, 10, 100), Ok((90, true)));
+        assert_eq!(batch_output_limit(Some(500), 10, 100), Ok((90, true)));
+        assert_eq!(batch_output_limit(Some(20), 10, 100), Ok((20, false)));
+        assert_eq!(
+            batch_output_limit(None, 10, 0),
+            Ok((mantle_engine::generate::UNBOUNDED_STEP_LIMIT, false))
+        );
+        let full = batch_output_limit(Some(5), 100, 100).expect_err("no room at all");
+        assert!(full.starts_with("context full"), "{full}");
+    }
+
+    #[test]
     fn resolve_candidate_tokens_ignores_automatic_bos_and_eos() {
         let tok_json = r#"{
             "model":{
@@ -3115,6 +3262,82 @@ pub(crate) mod tests {
         .expect("single-token candidates should resolve despite add_bos/add_eos");
         assert_eq!(group_idx, 0);
         assert_eq!(ids, vec![10, 11]);
+    }
+
+    fn tokenizer_with_labels(labels: &[String]) -> mantle_tokenizer::Tokenizer {
+        let vocab = labels
+            .iter()
+            .enumerate()
+            .map(|(id, label)| (label.clone(), serde_json::json!(id)))
+            .collect::<serde_json::Map<String, serde_json::Value>>();
+        let json = serde_json::json!({
+            "model": {
+                "type": "BPE",
+                "vocab": vocab,
+                "merges": [],
+                "ignore_merges": true
+            }
+        });
+        let bytes = serde_json::to_vec(&json).expect("tokenizer json");
+        mantle_tokenizer::Tokenizer::from_slices(&bytes, b"{}").expect("tokenizer")
+    }
+
+    fn decide_options(count: usize) -> Vec<DecideOption> {
+        (0..count)
+            .map(|i| DecideOption {
+                label: format!("option {i}"),
+                description: String::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn decision_prompt_uses_the_winning_fallback_labels() {
+        let tokenizer = tokenizer_with_labels(&["0".to_string(), "1".to_string()]);
+        let item = DecideItem {
+            name: "choice".to_string(),
+            instructions: "Pick one".to_string(),
+            kind: DecideItemKind::Choice(decide_options(2)),
+        };
+        let (prompt, ids) = render_decide_item(&tokenizer, &item).expect("digit fallback");
+        assert_eq!(ids, vec![0, 1]);
+        assert!(prompt.contains("0: option 0\n1: option 1\n"), "{prompt}");
+        assert!(!prompt.contains("A: option 0"), "{prompt}");
+    }
+
+    #[test]
+    fn decision_limits_come_from_the_tokenizer() {
+        let choices = choice_labels(63);
+        let tokenizer = tokenizer_with_labels(&choices);
+        let choice = DecideItem {
+            name: "choice".to_string(),
+            instructions: "Pick one".to_string(),
+            kind: DecideItemKind::Choice(decide_options(63)),
+        };
+        let (prompt, ids) = render_decide_item(&tokenizer, &choice).expect("63 choices");
+        assert_eq!(ids, (0..63).collect::<Vec<_>>());
+        assert!(prompt.contains("AA: option 62\n"), "{prompt}");
+
+        let scores = score_labels(27);
+        let tokenizer = tokenizer_with_labels(&scores);
+        let score = DecideItem {
+            name: "score".to_string(),
+            instructions: "Rate it".to_string(),
+            kind: DecideItemKind::Score(decide_options(27)),
+        };
+        let (prompt, ids) = render_decide_item(&tokenizer, &score).expect("27 levels");
+        assert_eq!(ids, (0..27).collect::<Vec<_>>());
+        assert!(prompt.contains("AA: option 26\n"), "{prompt}");
+        assert!(
+            prompt.ends_with("Respond with the single score label."),
+            "{prompt}"
+        );
+
+        let mut missing_aa = choice_labels(62);
+        missing_aa.push("ZZ".to_string());
+        let tokenizer = tokenizer_with_labels(&missing_aa);
+        let err = render_decide_item(&tokenizer, &choice).expect_err("AA is unavailable");
+        assert_eq!(err.code, "invalid_candidates");
     }
 
     fn tiny_path() -> PathBuf {

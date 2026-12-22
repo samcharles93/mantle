@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
+use mantle_app::template::resolve::prompt_template;
+use mantle_app::template::{Message, RenderOptions as TemplateOptions, Value};
 use mantle_decoding::gen_config::{GenDefaults, build_stop_tokens};
 use mantle_decoding::reasoning::{DeltaKind, Splitter, ThinkTags};
 use mantle_decoding::sampler::Sampler;
@@ -747,7 +749,7 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
         &gen_defaults,
         opts.seed,
     ));
-    let stop = stop_tokens_for(&tokenizer, &gen_defaults, &tok_cfg);
+    let stop = stop_tokens_for_resolved(&tokenizer, &gen_defaults, &tok_cfg, &hf_cfg, &arch);
     let codec = TokenizerDecoder(Arc::clone(&tokenizer));
     let stop_tokens = stop.clone();
     let d1 = load_d1_config(path, &hf_cfg)?;
@@ -975,45 +977,102 @@ pub(crate) fn stop_tokens(tokenizer: &Tokenizer, gen_defaults: &GenDefaults) -> 
     )
 }
 
-/// Extends [`stop_tokens`] with any standard turn-end special token used by the
-/// checkpoint's chat template (e.g. `<|im_end|>` on ChatML checkpoints whose
-/// `config.json` only lists `<|endoftext|>` as `eos_token_id`).
+/// Extends [`stop_tokens`] with the special token emitted after a synthetic
+/// assistant reply in the checkpoint's embedded chat template.
 pub(crate) fn stop_tokens_for(
     tokenizer: &Tokenizer,
     gen_defaults: &GenDefaults,
     tok_cfg: &[u8],
 ) -> Vec<i32> {
+    stop_tokens_for_resolved(tokenizer, gen_defaults, tok_cfg, b"", "")
+}
+
+/// Extends [`stop_tokens`] using the resolved template, including architecture
+/// defaults.
+pub(crate) fn stop_tokens_for_resolved(
+    tokenizer: &Tokenizer,
+    gen_defaults: &GenDefaults,
+    tok_cfg: &[u8],
+    hf_cfg: &[u8],
+    arch: &str,
+) -> Vec<i32> {
     let mut stops = stop_tokens(tokenizer, gen_defaults);
-    const TURN_END_MARKERS: &[&str] = &[
-        "<|im_end|>",
-        "<|eot_id|>",
-        "<end_of_turn>",
-        "<|turn_end|>",
-        "<|end|>",
-        "<|return|>",
-        "</s>",
-    ];
-    let Some(template) = serde_json::from_slice::<serde_json::Value>(tok_cfg)
-        .ok()
-        .and_then(|v| v.get("chat_template")?.as_str().map(str::to_string))
-    else {
+    let resolved = prompt_template(None, tok_cfg, hf_cfg, arch);
+    let Some(marker) = turn_end_marker(tokenizer, &resolved.template, arch) else {
         return stops;
     };
-    let specials = tokenizer.special_tokens();
-    for &marker in TURN_END_MARKERS {
-        if !template.contains(marker) || !specials.iter().any(|s| s == marker) {
-            continue;
-        }
-        if let Ok(ids) = tokenizer.encode_raw(marker)
-            && ids.len() == 1
-        {
-            let id = ids[0] as i32;
-            if !stops.contains(&id) {
-                stops.push(id);
-            }
+    if let Ok(ids) = tokenizer.encode_raw(&marker)
+        && ids.len() == 1
+    {
+        let id = ids[0] as i32;
+        if !stops.contains(&id) {
+            stops.push(id);
         }
     }
     stops
+}
+
+const TURN_CONTENT_PROBE: &str = "ZZTURNENDZZ";
+const TURN_REASONING_PROBE: &str = "ZZREASONINGZZ";
+
+fn trim_probe_whitespace(text: &str) -> &str {
+    text.trim_matches(|ch: char| ch.is_ascii_whitespace())
+}
+
+fn render_turn_probe(
+    tokenizer: &Tokenizer,
+    template: &str,
+    arch: &str,
+) -> Option<mantle_app::template::Rendered> {
+    let message = Message {
+        role: "assistant".to_string(),
+        content: Some(Value::String(TURN_CONTENT_PROBE.to_string())),
+        reasoning_content: Some(TURN_REASONING_PROBE.to_string()),
+        ..Message::default()
+    };
+    let bos = tokenizer
+        .bos_id()
+        .map(|id| tokenizer.token_string(id))
+        .unwrap_or_default();
+    let eos = tokenizer
+        .eos_id()
+        .map(|id| tokenizer.token_string(id))
+        .unwrap_or_default();
+    let rendered = mantle_app::template::render(&TemplateOptions {
+        template,
+        arch,
+        bos_token: bos,
+        eos_token: eos,
+        add_bos: tokenizer.add_bos(),
+        messages: std::slice::from_ref(&message),
+        ..TemplateOptions::default()
+    })
+    .ok()?;
+    rendered.matched.then_some(rendered)
+}
+
+/// Returns a final turn marker only when it occurs once in the probe, so a
+/// reasoning boundary cannot become a stop token.
+fn turn_end_marker(tokenizer: &Tokenizer, template: &str, arch: &str) -> Option<String> {
+    let rendered = render_turn_probe(tokenizer, template, arch)?;
+    let eos = tokenizer
+        .eos_id()
+        .map(|id| tokenizer.token_string(id))
+        .unwrap_or_default();
+    let suffix = trim_probe_whitespace(rendered.output.rsplit_once(TURN_CONTENT_PROBE)?.1);
+    let marker = tokenizer
+        .special_tokens()
+        .into_iter()
+        .find(|token| suffix.starts_with(token.as_str()))?;
+    if rendered.output.matches(marker.as_str()).count() != 1 {
+        return None;
+    }
+
+    let mut tail = trim_probe_whitespace(&rendered.output);
+    if !eos.is_empty() && marker != eos {
+        tail = trim_probe_whitespace(tail.strip_suffix(eos).unwrap_or(tail));
+    }
+    tail.ends_with(marker.as_str()).then_some(marker)
 }
 
 /// One finished turn.
@@ -1380,6 +1439,85 @@ pub(crate) mod tests {
             stops,
             vec![0, 2],
             "must add <|im_end|> used by chat_template, without adding unused <|eot_id|>"
+        );
+    }
+
+    fn probe_tokenizer(tokens: &[(&str, u32)], tok_cfg: &[u8]) -> Tokenizer {
+        let added = tokens
+            .iter()
+            .map(|(text, id)| serde_json::json!({"id": id, "content": text, "special": true}))
+            .collect::<Vec<_>>();
+        let vocab = tokens
+            .iter()
+            .map(|(text, id)| ((*text).to_string(), serde_json::json!(id)))
+            .collect::<serde_json::Map<String, serde_json::Value>>();
+        let json = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": added,
+            "model": {"type": "BPE", "vocab": vocab, "merges": []}
+        });
+        let bytes = serde_json::to_vec(&json).expect("tokenizer json");
+        Tokenizer::from_slices(&bytes, tok_cfg).expect("tokenizer")
+    }
+
+    #[test]
+    fn stop_tokens_for_derives_a_custom_marker_after_whitespace() {
+        let tok_cfg = br#"{
+            "eos_token": "<|endoftext|>",
+            "chat_template": "{% for m in messages %}<|turn>{{ m['role'] }}\n{{ m['content'] }}\t<turn|>\n{% endfor %}"
+        }"#;
+        let tokenizer = probe_tokenizer(
+            &[("<|endoftext|>", 0), ("<|turn>", 1), ("<turn|>", 2)],
+            tok_cfg,
+        );
+        let stops = stop_tokens_for(&tokenizer, &GenDefaults::default(), tok_cfg);
+        assert_eq!(stops, vec![0, 2], "the opener must not become a stop");
+    }
+
+    #[test]
+    fn stop_tokens_for_rejects_a_reasoning_boundary_marker() {
+        let tok_cfg = br#"{
+            "eos_token": "<|endoftext|>",
+            "chat_template": "{% for m in messages %}<|message_model|>{% if m.role == 'assistant' %}<|content_thinking|>{{ m.reasoning_content }}<|end_message|>{% endif %}<|content_text|>{{ m.content }}<|end_message|>{% endfor %}"
+        }"#;
+        let tokenizer = probe_tokenizer(
+            &[
+                ("<|endoftext|>", 0),
+                ("<|message_model|>", 1),
+                ("<|content_thinking|>", 2),
+                ("<|content_text|>", 3),
+                ("<|end_message|>", 4),
+            ],
+            tok_cfg,
+        );
+        let config: serde_json::Value = serde_json::from_slice(tok_cfg).expect("config");
+        let template = config["chat_template"].as_str().expect("chat template");
+        let rendered = render_turn_probe(&tokenizer, template, "test").expect("probe renders");
+        assert_eq!(
+            rendered.output.matches("<|end_message|>").count(),
+            2,
+            "the probe must reach both reasoning and content boundaries: {}",
+            rendered.output
+        );
+        let stops = stop_tokens_for(&tokenizer, &GenDefaults::default(), tok_cfg);
+        assert_eq!(stops, vec![0]);
+    }
+
+    #[test]
+    fn stop_tokens_for_uses_the_architecture_default_template() {
+        let tok_cfg = br#"{"eos_token": "<|endoftext|>"}"#;
+        let tokenizer = probe_tokenizer(
+            &[("<|endoftext|>", 0), ("<|im_start|>", 1), ("<|im_end|>", 2)],
+            tok_cfg,
+        );
+        let defaults = GenDefaults::default();
+        assert_eq!(
+            stop_tokens_for_resolved(&tokenizer, &defaults, tok_cfg, b"", "lfm2"),
+            vec![0, 2]
+        );
+        assert_eq!(
+            stop_tokens_for_resolved(&tokenizer, &defaults, tok_cfg, b"", "unknown"),
+            vec![0]
         );
     }
 }

@@ -7,18 +7,15 @@ use std::sync::Mutex;
 use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue};
-use mantle_app::template::{Message, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::ServeState;
 use super::error::ApiError;
-use super::slots::{DecideItem, DecideJob, SystemOneJob};
+use super::slots::{DecideItem, DecideItemKind, DecideJob, DecideOption, SystemOneJob};
 use super::wire::{extract_text_from_content, normalize_optional_model};
 
-const SYSTEM_FRAMING: &str = "You are a precise classification and scoring assistant. Reply with only the single requested label.";
-const MAX_CHOICE_OPTIONS: usize = 62;
-const MAX_SCORE_LEVELS: usize = 26;
+pub(super) const SYSTEM_FRAMING: &str = "You are a precise classification and scoring assistant. Reply with only the single requested label.";
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct DecideRequest {
@@ -668,13 +665,10 @@ fn validate_questions(questions: &[DecideQuestion]) -> Result<(), ApiError> {
                         format!("choice question `{}` cannot have levels", q.name),
                     ));
                 }
-                if q.choices.len() < 2 || q.choices.len() > MAX_CHOICE_OPTIONS {
+                if q.choices.len() < 2 {
                     return Err(ApiError::invalid_request(
                         "invalid_question",
-                        format!(
-                            "choice question `{}` requires between 2 and {MAX_CHOICE_OPTIONS} choices",
-                            q.name
-                        ),
+                        format!("choice question `{}` requires at least 2 choices", q.name),
                     ));
                 }
                 let mut seen = HashSet::with_capacity(q.choices.len());
@@ -708,13 +702,10 @@ fn validate_questions(questions: &[DecideQuestion]) -> Result<(), ApiError> {
                         format!("score question `{}` cannot have choices", q.name),
                     ));
                 }
-                if q.levels.len() < 2 || q.levels.len() > MAX_SCORE_LEVELS {
+                if q.levels.len() < 2 {
                     return Err(ApiError::invalid_request(
                         "invalid_question",
-                        format!(
-                            "score question `{}` requires between 2 and {MAX_SCORE_LEVELS} levels",
-                            q.name
-                        ),
+                        format!("score question `{}` requires at least 2 levels", q.name),
                     ));
                 }
                 let mut seen = HashSet::with_capacity(q.levels.len());
@@ -741,22 +732,34 @@ fn validate_questions(questions: &[DecideQuestion]) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn choice_labels(count: usize) -> Vec<String> {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    ALPHABET
-        .iter()
-        .take(count)
-        .map(|&ch| (ch as char).to_string())
+const CHOICE_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const SCORE_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+fn alphabet_labels(count: usize, alphabet: &[u8]) -> Vec<String> {
+    (0..count)
+        .map(|index| {
+            let mut n = index + 1;
+            let mut label = Vec::new();
+            while n > 0 {
+                n -= 1;
+                label.push(alphabet[n % alphabet.len()]);
+                n /= alphabet.len();
+            }
+            label.reverse();
+            String::from_utf8(label).expect("label alphabets are ASCII")
+        })
         .collect()
 }
 
-fn score_labels(count: usize) -> Vec<String> {
+pub(super) fn choice_labels(count: usize) -> Vec<String> {
+    alphabet_labels(count, CHOICE_ALPHABET)
+}
+
+pub(super) fn score_labels(count: usize) -> Vec<String> {
     if count <= 10 {
         (0..count).map(|i| i.to_string()).collect()
     } else {
-        (0..count)
-            .map(|i| ((b'A' + i as u8) as char).to_string())
-            .collect()
+        alphabet_labels(count, SCORE_ALPHABET)
     }
 }
 
@@ -769,51 +772,28 @@ fn display_choice_value(value: &serde_json::Value) -> String {
 }
 
 fn build_decide_item(question: &DecideQuestion) -> Result<DecideItem, ApiError> {
-    let mut prompt = format!("{}\n", question.instructions);
-    let candidate_groups = match question.kind.as_str() {
-        "predicate" => {
-            prompt.push_str("Respond with Yes or No.");
-            vec![
-                vec!["Yes".to_string(), "No".to_string()],
-                vec!["1".to_string(), "0".to_string()],
-            ]
-        }
-        "choice" => {
-            let labels = choice_labels(question.choices.len());
-            for (label, opt) in labels.iter().zip(&question.choices) {
-                let shown = display_choice_value(&opt.value);
-                if opt.description.trim().is_empty() {
-                    prompt.push_str(&format!("{label}: {shown}\n"));
-                } else {
-                    prompt.push_str(&format!("{label}: {shown} - {}\n", opt.description));
-                }
-            }
-            prompt.push_str("Respond with the single option label.");
-            let mut groups = vec![labels];
-            if question.choices.len() <= 10 {
-                groups.push((0..question.choices.len()).map(|i| i.to_string()).collect());
-            }
-            groups
-        }
-        "score" => {
-            let labels = score_labels(question.levels.len());
-            for (label, level) in labels.iter().zip(&question.levels) {
-                if level.description.trim().is_empty() {
-                    prompt.push_str(&format!("{label}: {}\n", level.label));
-                } else {
-                    prompt.push_str(&format!(
-                        "{label}: {} - {}\n",
-                        level.label, level.description
-                    ));
-                }
-            }
-            if question.levels.len() <= 10 {
-                prompt.push_str("Respond with the single score digit.");
-            } else {
-                prompt.push_str("Respond with the single score letter.");
-            }
-            vec![labels]
-        }
+    let kind = match question.kind.as_str() {
+        "predicate" => DecideItemKind::Predicate,
+        "choice" => DecideItemKind::Choice(
+            question
+                .choices
+                .iter()
+                .map(|option| DecideOption {
+                    label: display_choice_value(&option.value),
+                    description: option.description.clone(),
+                })
+                .collect(),
+        ),
+        "score" => DecideItemKind::Score(
+            question
+                .levels
+                .iter()
+                .map(|level| DecideOption {
+                    label: level.label.clone(),
+                    description: level.description.clone(),
+                })
+                .collect(),
+        ),
         other => {
             return Err(ApiError::invalid_request(
                 "invalid_question_type",
@@ -821,30 +801,11 @@ fn build_decide_item(question: &DecideQuestion) -> Result<DecideItem, ApiError> 
             ));
         }
     };
-
     Ok(DecideItem {
-        question: prompt,
-        candidate_groups,
+        name: question.name.clone(),
+        instructions: question.instructions.clone(),
+        kind,
     })
-}
-
-impl DecideItem {
-    // Only the question being scored needs a copy of the shared KV prefix.
-    pub(super) fn messages(&self, evidence: &str) -> [Message; 2] {
-        let prompt = format!("Evidence:\n{evidence}\n\nQuestion:\n{}", self.question);
-        [
-            Message {
-                role: "system".to_string(),
-                content: Some(Value::String(SYSTEM_FRAMING.to_string())),
-                ..Message::default()
-            },
-            Message {
-                role: "user".to_string(),
-                content: Some(Value::String(prompt)),
-                ..Message::default()
-            },
-        ]
-    }
 }
 
 /// Computes stable `(probability, logprob)` pairs via `f64` log-sum-exp.
@@ -996,6 +957,52 @@ mod tests {
         assert_eq!(eleven.len(), 11);
         assert_eq!(eleven[0], "A");
         assert_eq!(eleven[10], "K");
+    }
+
+    #[test]
+    fn label_alphabets_extend_without_a_fixed_cap() {
+        let choices = choice_labels(64);
+        assert_eq!(choices.len(), 64);
+        assert_eq!(choices[61], "9");
+        assert_eq!(choices[62], "AA");
+        assert_eq!(choices[63], "AB");
+
+        let scores = score_labels(28);
+        assert_eq!(scores.len(), 28);
+        assert_eq!(scores[25], "Z");
+        assert_eq!(scores[26], "AA");
+        assert_eq!(scores[27], "AB");
+    }
+
+    #[test]
+    fn question_validation_leaves_option_limits_to_the_tokenizer() {
+        let questions = vec![
+            DecideQuestion {
+                name: "choice".to_string(),
+                kind: "choice".to_string(),
+                instructions: "Pick one".to_string(),
+                choices: (0..63)
+                    .map(|i| ChoiceOption {
+                        value: json!(i.to_string()),
+                        description: String::new(),
+                    })
+                    .collect(),
+                levels: Vec::new(),
+            },
+            DecideQuestion {
+                name: "score".to_string(),
+                kind: "score".to_string(),
+                instructions: "Rate it".to_string(),
+                choices: Vec::new(),
+                levels: (0..27)
+                    .map(|i| ScoreLevel {
+                        label: format!("level{i}"),
+                        description: String::new(),
+                    })
+                    .collect(),
+            },
+        ];
+        assert!(validate_questions(&questions).is_ok());
     }
 
     #[test]

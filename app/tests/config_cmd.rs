@@ -19,14 +19,14 @@ const EMPTY: &str = "models_dir: ''\n\
                      seed: null\n\
                      backend: ''\n";
 
-/// The defaults `config init` writes. The model supplies the unset sampling
-/// keys.
+/// The defaults `config init` writes. Temperature, top_k, top_p and
+/// repeat_penalty come from the model when unset. `min_p` stays disabled.
 const INITIAL: &str = "models_dir: ~/models/mcf\n\
                        default_model: null\n\
                        temperature: null\n\
                        top_k: null\n\
                        top_p: null\n\
-                       min_p: 0.05\n\
+                       min_p: null\n\
                        repeat_penalty: null\n\
                        max_context: null\n\
                        steps: -1\n\

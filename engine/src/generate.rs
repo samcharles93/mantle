@@ -14,6 +14,9 @@ use mantle_decoding::think_budget::LogitProcessor;
 
 use crate::lookup::{LookupDrafter, LookupIndex, PromptLookup};
 
+/// Caps generation when `steps` is negative and no context limit is known.
+pub const UNBOUNDED_STEP_LIMIT: usize = 1_000_000;
+
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
@@ -715,7 +718,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
 
     /// Generate up to `steps` tokens after `all_tokens`.
     ///
-    /// `steps < 0` means unbounded (capped at one million tokens); `steps == 0`
+    /// `steps < 0` means unbounded (capped at [`UNBOUNDED_STEP_LIMIT`]); `steps == 0`
     /// processes the prompt and returns without generating.
     pub fn run(
         &mut self,
@@ -969,7 +972,11 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             return Ok((self.context.clone(), stats));
         }
 
-        let limit: usize = if steps < 0 { 1_000_000 } else { steps as usize };
+        let limit: usize = if steps < 0 {
+            UNBOUNDED_STEP_LIMIT
+        } else {
+            steps as usize
+        };
         if limit == 0 {
             return Ok((self.context.clone(), stats));
         }

@@ -73,13 +73,12 @@ fn parse_i64(key: &str, raw: &str) -> Result<i64, String> {
 }
 
 impl Config {
-    /// What `config init` writes. Unset keys print as `null`. The sampling
-    /// keys other than `min_p` stay unset so each model's
-    /// `generation_config` still applies.
+    /// What `config init` writes. Unset keys print as `null`. Temperature,
+    /// top_k, top_p and repeat_penalty come from the model when unset. An
+    /// unset `min_p` disables that filter.
     fn init_defaults() -> Self {
         Self {
             models_dir: "~/models/mcf".to_string(),
-            min_p: Some(0.05),
             steps: Some(-1),
             backend: "auto".to_string(),
             ..Self::default()
@@ -471,6 +470,7 @@ mod tests {
         );
         assert!(yaml.contains("seed: null\n"), "{yaml}");
         assert!(yaml.contains("temperature: null\n"), "{yaml}");
+        assert!(yaml.contains("min_p: null\n"), "{yaml}");
     }
 
     /// Saved values load back unchanged, including strings that look like
