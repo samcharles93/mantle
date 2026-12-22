@@ -661,11 +661,6 @@ pub(crate) fn try_load(
     }))
 }
 
-/// Tokens per `--steps` when it is left at its `-1` default: the reference has
-/// no EOS stopping, so an unlimited run would walk the whole context one block
-/// at a time.
-const DEFAULT_DIFFUSION_TOKENS: usize = 128;
-
 /// Minimum interval between TTY progress redraws so fast CUDA steps stay quiet.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -862,13 +857,7 @@ impl Turns for SigmaDriver {
         let prompt_ids = self.encode_prompt(prompt)?;
         input(&prompt_ids);
         let prompt_len = prompt_ids.len();
-        let room = self.context_limit.saturating_sub(prompt_len);
-        let requested = if steps < 0 {
-            DEFAULT_DIFFUSION_TOKENS.min(room.max(1)) as i64
-        } else {
-            steps
-        };
-        let (max_new, capped) = cap_steps(requested, prompt_len, self.context_limit)?;
+        let (max_new, capped) = cap_steps(steps, prompt_len, self.context_limit)?;
         let max_new = max_new.max(0) as usize;
         if !self.announced {
             self.announced = true;

@@ -291,9 +291,8 @@ struct RunArgs {
     continue_chat: bool,
 
     /// Maximum tokens to generate; -1 means until the model stops or the
-    /// context is full, and 128 on a diffusion checkpoint. On a diffusion
-    /// checkpoint this caps committed tokens, not sampler steps (see
-    /// --denoise-steps).
+    /// context is full. On a diffusion checkpoint this caps committed tokens,
+    /// not sampler steps (see --denoise-steps).
     #[arg(short = 'n', long = "steps", visible_aliases = ["max-tokens", "tokens"], default_value_t = -1, allow_negative_numbers = true)]
     steps: i64,
 

@@ -1112,7 +1112,12 @@ pub(crate) fn stream_turn(
     };
     output.finish_content();
     output.end_thinking();
-    if ended_inside_thinking && answer.trim().is_empty() && !reasoning_text.trim().is_empty() {
+    let stopped = Stop::of(&ran.result.stats, ran.steps, ran.capped);
+    if ended_inside_thinking
+        && answer.trim().is_empty()
+        && !reasoning_text.trim().is_empty()
+        && matches!(stopped, Stop::Length | Stop::Context)
+    {
         style::notice(&format!(
             "the token budget ran out inside a thinking block ({} reasoning tokens, no answer). \
              Increase --max-tokens (or -n) to let the model finish.",
@@ -1129,7 +1134,6 @@ pub(crate) fn stream_turn(
     };
     let gen_secs = stats.generation_duration.as_secs_f64();
     let prompt_secs = stats.prompt_duration.as_secs_f64();
-    let stopped = Stop::of(&stats, ran.steps, ran.capped);
     Ok(Outcome {
         raw_answer: answer,
         reasoning: reasoning_text,
