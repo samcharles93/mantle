@@ -1,9 +1,6 @@
 //! `mantle quantize`: rewrite an MCF container with quantized tensors.
 //!
 //! The same input and flags always produce a byte-identical container.
-//!
-//! `--codebooks` supplies `uq*` super-block codebooks; tensors without one use
-//! the encoder's deterministic k-means.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -17,10 +14,9 @@ use mcf::{
     TensorIndex, TensorIndexRecord, Writer, encode_gq_tensor, encode_k_tensor,
     encode_nq_tensor_calibrated, encode_nq_tensor_weighted, encode_q_tensor,
     encode_quant_info_section, encode_tc_tensor_calibrated, encode_tc_tensor_weighted,
-    encode_tq_tensor_calibrated, encode_tq_tensor_weighted, encode_uq_tensor, expected_tensor_size,
+    encode_tq_tensor_calibrated, encode_tq_tensor_weighted, expected_tensor_size,
     extract_chat_template_sha256, gq_dtype, gq_name, nq_dtype, nq_name, read_integrity_metadata,
-    tc_dtype, tc_name, tq_dtype, tq_name, uq_dtype_for_bits, validate_split_tensor_store,
-    validate_tensor_range,
+    tc_dtype, tc_name, tq_dtype, tq_name, validate_split_tensor_store, validate_tensor_range,
 };
 #[cfg(test)]
 use mcf::{
@@ -158,11 +154,13 @@ pub struct QuantizeArgs {
     #[arg(long = "output", alias = "out", value_name = "PATH")]
     pub output: Option<PathBuf>,
 
-    /// Quantization method (k2..k6, q8, nq4-32/64/128, gqN-G, tq-G, tc{2,3}-G, uqN, keep)
+    /// Quantization method (k4, k6, q8, nq4-32/64/128, tq-G, tc{2,3}-G, gqN-G, keep)
     ///
-    /// Full syntax: keep, k6, k4, k3, k2, q8, uqN, gqN or gqN-{32,64,128}
-    /// (gqN is gqN-128), nq4-{32,64,128} (4-bit non-uniform), tq-{64,128,256}
-    /// (ternary, under 2 bpw), or tc{2,3}-{64,128} (block-64 RHT trellis).
+    /// GPU-native (CPU & CUDA): keep, q8 (~8.5 bpw), k6 (~6.5 bpw), k4 (~4.3 bpw),
+    /// nq4-{32,64,128} (~4.1..4.5 bpw, calibrated), tc3-{64,128} (~3.1..3.25 bpw,
+    /// calibrated), tc2-{64,128} (~2.1..2.25 bpw, calibrated), tq-{64,128,256}
+    /// (~1.7..1.9 bpw, calibrated). CPU-only: gqN-{32,64,128}.
+    /// Only nq4, tq and tc consume --calibration / --importance.
     #[arg(long, default_value = "k4", help_heading = "Precision")]
     pub method: String,
 
@@ -233,6 +231,38 @@ pub struct QuantizeArgs {
     )]
     pub calib_chunk: usize,
 
+    /// Activation rows sampled per weight matrix when probing
+    #[arg(
+        long = "calib-rows",
+        alias = "rows",
+        value_name = "N",
+        default_value_t = 64,
+        help_heading = "Calibration"
+    )]
+    pub calib_rows: usize,
+
+    /// Forward backend for calibration, probing and --compare
+    ///
+    /// Defaults to auto (uses CUDA when built with CUDA, otherwise CPU).
+    #[arg(
+        long = "backend",
+        default_value = "auto",
+        value_parser = ["auto", "cpu", "cuda"],
+        help_heading = "Calibration"
+    )]
+    pub backend: String,
+
+    /// Precision for dense stacked experts during CUDA capture (`source` or `q8`)
+    ///
+    /// Scoring still reads the original weights.
+    #[arg(
+        long = "capture-precision",
+        default_value = "source",
+        value_parser = ["source", "q8"],
+        help_heading = "Calibration"
+    )]
+    pub capture_precision: String,
+
     /// Keep generated calibration files in this directory
     ///
     /// Used by --calibrate, --budget and the uniform --keep/--pin paths.
@@ -300,10 +330,6 @@ pub struct QuantizeArgs {
         help_heading = "Precision"
     )]
     pub max_clip: Option<f64>,
-
-    /// JSON file with per-tensor uq* codebooks (SLQ search output)
-    #[arg(long, value_name = "PATH", help_heading = "Calibration")]
-    pub codebooks: Option<PathBuf>,
 
     /// Use saved column importance to guide quantisation
     ///
@@ -668,7 +694,7 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
             })
         {
             return Err(QuantizeError::invalid(
-                "quantize: --budget on a container with rank-3 stacked experts requires a stacked method (nq4-*, tq-*, tc*-*) or keep in --methods",
+                "quantize: --budget on a container with rank-3 stacked experts requires a stacked method (q8, nq4-*, tq-*, tc*-*) or keep in --methods",
             ));
         }
         let dir = scratch_dir_for(args.save_calibration.as_deref(), &mut scratch_dir)?;
@@ -689,13 +715,13 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
             out: Some(probe_path.clone()),
             tokens: args.calib_tokens.max(2),
             chunk: args.calib_chunk,
-            rows: 64,
+            rows: args.calib_rows,
             methods: Some(methods),
             score: "output".to_string(),
             per_expert: false,
             tensors: None,
-            capture_precision: "source".into(),
-            backend: "cpu".to_string(),
+            capture_precision: args.capture_precision.clone(),
+            backend: args.backend.clone(),
             capture_in: None,
             capture_out: None,
             capture_only: false,
@@ -761,7 +787,8 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
             out_pos: Some(assign_path.clone()),
             probe: None,
             out: None,
-            budget_bytes: budget_size,
+            budget: None,
+            budget_bytes: Some(budget_size),
             model: Some(input.clone()),
             default: "q8".to_string(),
             no_arch_defaults: args.no_arch_defaults,
@@ -776,7 +803,7 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
             refine_text: Vec::new(),
             refine_tokens: 64,
             refine_steps: 16,
-            refine_backend: "cpu".to_string(),
+            refine_backend: args.backend.clone(),
             importance: alloc_importance,
             calibration: alloc_calibration,
             damp: args.damp,
@@ -810,13 +837,13 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
             out: Some(probe_path),
             tokens: args.calib_tokens.max(2),
             chunk: args.calib_chunk,
-            rows: 64,
+            rows: args.calib_rows,
             methods: Some("nq4-32".to_string()),
             score: "output".to_string(),
             per_expert: false,
             tensors: None,
-            capture_precision: "source".into(),
-            backend: "cpu".to_string(),
+            capture_precision: args.capture_precision.clone(),
+            backend: args.backend.clone(),
             capture_in: None,
             capture_out: None,
             capture_only: false,
@@ -901,10 +928,15 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
     } else {
         method
     };
-    let codebooks = match args.codebooks.as_deref() {
-        Some(path) => Some(load_uq_codebooks(path).map_err(|err| err.prefixed("quantize: "))?),
-        None => None,
-    };
+    if effective_method.family == 'g'
+        || assignments.as_ref().is_some_and(|a| {
+            a.default_method.family == 'g' || a.globs.iter().any(|g| g.method.family == 'g')
+        })
+    {
+        eprintln!(
+            "quantize: note: gq* is CPU-only (not supported on CUDA/Vulkan); use nq4-*, tc*-*, tq-*, k4, k6 or q8 for GPU targets"
+        );
+    }
 
     let importance = match args.importance.as_deref() {
         Some(path) => Some(
@@ -927,6 +959,7 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
     let compare_tokens = args.calib_tokens.max(2);
     let compare_text_path = args.calib_text.clone();
     let compare_corpus = args.corpus.clone();
+    let compare_backend = args.backend.clone();
     let compare_tokenizer_paths = tokenizer_paths;
 
     let opts = QuantizeOptions {
@@ -940,7 +973,6 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
         budget_bytes: args.budget_bytes,
         min_clip,
         max_clip,
-        codebooks,
         importance,
         calibration,
         progress: PROGRESS,
@@ -973,6 +1005,7 @@ pub fn run(mut args: QuantizeArgs) -> Result<(), QuantizeError> {
             &primary,
             &text,
             compare_tokens,
+            &compare_backend,
             &compare_tokenizer_paths,
         )
         .map_err(|err| QuantizeError::invalid(format!("quantize: compare failed: {err}")))?;
@@ -1025,8 +1058,6 @@ pub(crate) fn parse_quant_method(value: &str) -> Result<QuantMethod, QuantizeErr
     let fixed = match trimmed {
         "k6" => Some(("k6", DType::K6, 6, 'k')),
         "k4" => Some(("k4", DType::K4, 4, 'k')),
-        "k3" => Some(("k3", DType::K3, 3, 'k')),
-        "k2" => Some(("k2", DType::K2, 2, 'k')),
         "q8" => Some(("q8", DType::Q8, 8, 'q')),
         _ => None,
     };
@@ -1035,6 +1066,20 @@ pub(crate) fn parse_quant_method(value: &str) -> Result<QuantMethod, QuantizeErr
         return Err(QuantizeError::invalid(
             "method \"q4\" is retired: k4 runs on the same 4-bit kernels at 4.31 bits per \
              weight instead of 4.50; use k4",
+        ));
+    }
+    if trimmed == "k3" {
+        // The reader still loads k3 containers; only producing them stopped.
+        return Err(QuantizeError::invalid(
+            "method \"k3\" is retired: tc3-64 runs natively on CUDA and uses calibration; \
+             use tc3-64 or tc3-128",
+        ));
+    }
+    if trimmed == "k2" {
+        // The reader still loads k2 containers; only producing them stopped.
+        return Err(QuantizeError::invalid(
+            "method \"k2\" is retired: tc2-64 and tq-64 run natively on CUDA and use calibration; \
+             use tc2-64 or tq-64",
         ));
     }
     if let Some((name, dtype, bits, family)) = fixed {
@@ -1061,33 +1106,12 @@ pub(crate) fn parse_quant_method(value: &str) -> Result<QuantMethod, QuantizeErr
         return parse_table_method(trimmed);
     }
 
-    let lower = value.to_lowercase();
-    if lower.starts_with("uq") {
-        // Slice the original string, not the trimmed or lowercased one.
-        let bits: i32 = value
-            .get(2..)
-            .and_then(|rest| rest.parse::<i32>().ok())
-            .ok_or_else(|| QuantizeError::invalid(format!("unsupported method {value:?}")))?;
-        if bits > 4 {
-            return Err(QuantizeError::invalid(format!(
-                "method {value:?} is deprecated: a uq{bits} codebook costs more than it saves; use k6, q8 or gq{bits}"
-            )));
-        }
-        if !(2..=8).contains(&bits) {
-            return Err(QuantizeError::invalid(format!(
-                "mcf: uq bits {bits} out of range [2,8]"
-            )));
-        }
-        let dtype = uq_dtype_for_bits(bits as u32)?;
-        return Ok(QuantMethod {
-            keep: false,
-            name: lower,
-            dtype,
-            bits: bits as u32,
-            block_size,
-            super_size,
-            family: 'u',
-        });
+    if trimmed.starts_with("uq") {
+        // The reader still loads uq* containers; only producing them stopped.
+        return Err(QuantizeError::invalid(format!(
+            "method {value:?} is retired: tc2-64, tc3-64 and nq4-32 run natively on CUDA \
+             without codebook overhead; use tc2-64, tc3-64 or nq4-32"
+        )));
     }
 
     Err(QuantizeError::invalid(format!(
@@ -1479,57 +1503,6 @@ fn load_quant_assignments(path: &Path) -> Result<QuantAssignments, QuantizeError
     })
 }
 
-/// Reads the `--codebooks` JSON file:
-/// `{"tensors": {"<name>": [[levels...] per super-block]}}`.
-fn load_uq_codebooks(path: &Path) -> Result<HashMap<String, Vec<Vec<f32>>>, QuantizeError> {
-    let raw = std::fs::read(path)?;
-    let value: serde_json::Value =
-        serde_json::from_slice(&raw).map_err(|source| QuantizeError::Json {
-            what: "parse codebooks".to_string(),
-            source,
-        })?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| QuantizeError::invalid("parse codebooks: not a JSON object"))?;
-    let tensors = object
-        .get("tensors")
-        .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| QuantizeError::invalid("codebooks file has no \"tensors\" object"))?;
-
-    let mut out = HashMap::with_capacity(tensors.len());
-    for (name, blocks) in tensors {
-        if blocks.is_null() {
-            out.insert(name.clone(), Vec::new());
-            continue;
-        }
-        let blocks = blocks.as_array().ok_or_else(|| {
-            QuantizeError::invalid(format!("codebooks {name:?}: expected an array of blocks"))
-        })?;
-        let mut converted = Vec::with_capacity(blocks.len());
-        for block in blocks {
-            if block.is_null() {
-                converted.push(Vec::new());
-                continue;
-            }
-            let levels = block.as_array().ok_or_else(|| {
-                QuantizeError::invalid(format!(
-                    "codebooks {name:?}: a block is not an array of levels"
-                ))
-            })?;
-            let mut values = Vec::with_capacity(levels.len());
-            for level in levels {
-                let number = level.as_f64().ok_or_else(|| {
-                    QuantizeError::invalid(format!("codebooks {name:?}: a level is not a number"))
-                })?;
-                values.push(number as f32);
-            }
-            converted.push(values);
-        }
-        out.insert(name.clone(), converted);
-    }
-    Ok(out)
-}
-
 // ---------------------------------------------------------------------------
 // Paths
 // ---------------------------------------------------------------------------
@@ -1686,6 +1659,13 @@ pub(crate) fn quantize_stacked_tensor<'a>(
     };
     let group = method.block_size;
     let encoded = match method.family {
+        'q' if method.dtype == DType::Q8 => {
+            let total_rows = experts
+                .checked_mul(rows_per_expert)
+                .ok_or_else(|| QuantizeError::invalid("tensor too large"))?;
+            encode_q_tensor(source, total_rows, cols, method.bits)
+                .map(|payload| (DType::Q8, payload))
+        }
         'n' => {
             mcf::encode_nq_tensor_stacked(source, experts, rows_per_expert, cols, group, calibrated)
         }
@@ -1705,7 +1685,7 @@ pub(crate) fn quantize_stacked_tensor<'a>(
             return Err(QuantizeError::tensor(
                 name,
                 format!(
-                    "method {} ({}) cannot quantize a rank-3 stacked tensor (use nq4-*, tq-*, tc*-*, or keep)",
+                    "method {} ({}) cannot quantize a rank-3 stacked tensor (use q8, nq4-*, tq-*, tc*-*, or keep)",
                     method.name, method.dtype
                 ),
             ));
@@ -1733,7 +1713,7 @@ fn validate_tensor_method(
         return Err(QuantizeError::tensor(
             name,
             format!(
-                "method {} ({}) cannot quantize a rank-3 stacked tensor (use nq4-*, tq-*, tc*-*, or keep)",
+                "method {} ({}) cannot quantize a rank-3 stacked tensor (use q8, nq4-*, tq-*, tc*-*, or keep)",
                 method.name, method.dtype
             ),
         ));
@@ -1937,7 +1917,6 @@ pub(crate) fn quantize_tensor<'a>(
     method: &QuantMethod,
     min_override: Option<f32>,
     max_override: Option<f32>,
-    codebooks: Option<&[Vec<f32>]>,
     importance: Option<&[f32]>,
     factor: Option<&HessianFactor>,
 ) -> Result<(Vec<u8>, f32, f32), QuantizeError> {
@@ -1963,7 +1942,7 @@ pub(crate) fn quantize_tensor<'a>(
         return Err(QuantizeError::invalid("min-clip greater than max-clip"));
     }
 
-    if !matches!(method.family, 'q' | 'k' | 'u' | 'g' | 'n' | 't' | 'c') {
+    if !matches!(method.family, 'q' | 'k' | 'g' | 'n' | 't' | 'c') {
         return Err(QuantizeError::invalid("unsupported quantization family"));
     }
 
@@ -2037,17 +2016,6 @@ pub(crate) fn quantize_tensor<'a>(
             }
             Ok((payload, min_clip, max_clip))
         }
-        'u' => {
-            let (dtype, payload) = encode_uq_tensor(source, rows, cols, method.bits, codebooks)
-                .map_err(|source| QuantizeError::tensor_mcf(name, source))?;
-            if dtype != method.dtype {
-                return Err(QuantizeError::invalid(format!(
-                    "uq dtype mismatch: method {}, encoded {}",
-                    method.name, dtype.0
-                )));
-            }
-            Ok((payload, min_clip, max_clip))
-        }
         _ => Err(QuantizeError::invalid("unsupported quantization family")),
     }
 }
@@ -2067,7 +2035,6 @@ struct QuantizeOptions {
     budget_bytes: Option<u64>,
     min_clip: Option<f32>,
     max_clip: Option<f32>,
-    codebooks: Option<HashMap<String, Vec<Vec<f32>>>>,
     importance: Option<HashMap<String, crate::importance::ImportanceTensor>>,
     calibration: Option<crate::importance::Calibration>,
     progress: usize,
@@ -2279,11 +2246,6 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<PathBuf, QuantizeError> {
                 })?
             } else {
                 let (rows, cols) = (info.shape[0], info.shape[1]);
-                let codebooks = opts
-                    .codebooks
-                    .as_ref()
-                    .and_then(|books| books.get(name))
-                    .map(Vec::as_slice);
                 let importance = importance_entry.and_then(|imp| imp.slice(0));
                 if let Some(vector) = importance_entry
                     && vector.slices != 1
@@ -2324,7 +2286,6 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<PathBuf, QuantizeError> {
                     &method,
                     opts.min_clip,
                     opts.max_clip,
-                    codebooks,
                     importance.or(derived.as_deref()),
                     factor.as_deref(),
                 )
@@ -2463,9 +2424,15 @@ mod tests {
         let method = parse_quant_method("GQ2-32").expect("gq2-32");
         assert_eq!(method.name, "gq2-32");
 
-        let method = parse_quant_method("UQ3").expect("uq3");
-        assert_eq!(method.name, "uq3");
-        assert_eq!(method.family, 'u');
+        for retired in ["q4", "k2", "k3", "uq2", "uq3", "uq4", "uq6"] {
+            let err = parse_quant_method(retired)
+                .expect_err("method must be retired")
+                .to_string();
+            assert!(
+                err.contains("retired"),
+                "{retired} error should say retired: {err}"
+            );
+        }
 
         let method = parse_quant_method("NQ4-64").expect("nq4-64");
         assert_eq!(method.name, "nq4-64");
@@ -2717,7 +2684,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         )
         .expect("quantize");
         assert_eq!(min_clip, -3.5);
@@ -2742,7 +2708,6 @@ mod tests {
             Some(2.0),
             None,
             None,
-            None,
         )
         .expect("quantize");
         assert_eq!(min_clip, -2.0);
@@ -2761,10 +2726,10 @@ mod tests {
         let method = parse_quant_method("k4").expect("k4");
         let mut nan = vec![0.0f32; 4];
         nan[2] = f32::NAN;
-        assert!(quantize_tensor("t", nan, 2, 2, &method, None, None, None, None, None).is_err());
+        assert!(quantize_tensor("t", nan, 2, 2, &method, None, None, None, None).is_err());
 
         let short = vec![0.0f32; 3];
-        assert!(quantize_tensor("t", short, 2, 2, &method, None, None, None, None, None).is_err());
+        assert!(quantize_tensor("t", short, 2, 2, &method, None, None, None, None).is_err());
 
         let values = sample_values(1, 70);
         let error = quantize_tensor(
@@ -2775,7 +2740,6 @@ mod tests {
             &method,
             Some(2.0),
             Some(-2.0),
-            None,
             None,
             None,
         )
@@ -2884,7 +2848,6 @@ mod tests {
             min_clip: None,
             max_clip: None,
             assignments: None,
-            codebooks: None,
             importance: None,
             calibration: None,
             damp: mcf::DEFAULT_DAMP,
@@ -2901,6 +2864,9 @@ mod tests {
             calib_text: None,
             calib_tokens: 1024,
             calib_chunk: 256,
+            calib_rows: 64,
+            backend: "cpu".to_string(),
+            capture_precision: "source".to_string(),
             save_calibration: None,
             keep: Vec::new(),
             pin: Vec::new(),
@@ -3008,7 +2974,6 @@ mod tests {
             min_clip: None,
             max_clip: None,
             assignments: None,
-            codebooks: None,
             importance: None,
             calibration: None,
             damp: mcf::DEFAULT_DAMP,
@@ -3025,6 +2990,9 @@ mod tests {
             calib_text: None,
             calib_tokens: 1024,
             calib_chunk: 256,
+            calib_rows: 64,
+            backend: "cpu".to_string(),
+            capture_precision: "source".to_string(),
             save_calibration: None,
             keep: Vec::new(),
             pin: Vec::new(),
@@ -3213,7 +3181,6 @@ mod tests {
                 min_clip: None,
                 max_clip: None,
                 assignments: None,
-                codebooks: None,
                 importance: importance.map(std::path::Path::to_path_buf),
                 calibration: calibration.map(std::path::Path::to_path_buf),
                 damp: mcf::DEFAULT_DAMP,
@@ -3230,6 +3197,9 @@ mod tests {
                 calib_text: None,
                 calib_tokens: 1024,
                 calib_chunk: 256,
+                calib_rows: 64,
+                backend: "cpu".to_string(),
+                capture_precision: "source".to_string(),
                 save_calibration: None,
                 keep: Vec::new(),
                 pin: Vec::new(),
@@ -3345,7 +3315,6 @@ mod tests {
                 min_clip: None,
                 max_clip: None,
                 assignments: None,
-                codebooks: None,
                 importance: None,
                 calibration: None,
                 damp: mcf::DEFAULT_DAMP,
@@ -3362,6 +3331,9 @@ mod tests {
                 calib_text: None,
                 calib_tokens: 1024,
                 calib_chunk: 256,
+                calib_rows: 64,
+                backend: "cpu".to_string(),
+                capture_precision: "source".to_string(),
                 save_calibration: None,
                 keep: Vec::new(),
                 pin: Vec::new(),
@@ -3404,7 +3376,6 @@ mod tests {
             min_clip: None,
             max_clip: None,
             assignments: assignments.map(Path::to_path_buf),
-            codebooks: None,
             importance: None,
             calibration: None,
             damp: mcf::DEFAULT_DAMP,
@@ -3421,6 +3392,9 @@ mod tests {
             calib_text: None,
             calib_tokens: 1024,
             calib_chunk: 256,
+            calib_rows: 64,
+            backend: "cpu".to_string(),
+            capture_precision: "source".to_string(),
             save_calibration: None,
             keep: Vec::new(),
             pin: Vec::new(),
@@ -3518,7 +3492,6 @@ mod tests {
             min_clip: None,
             max_clip: None,
             assignments: None,
-            codebooks: None,
             importance: None,
             calibration: None,
             damp: mcf::DEFAULT_DAMP,
@@ -3535,6 +3508,9 @@ mod tests {
             calib_text: None,
             calib_tokens: 1024,
             calib_chunk: 256,
+            calib_rows: 64,
+            backend: "cpu".to_string(),
+            capture_precision: "source".to_string(),
             save_calibration: None,
             keep: Vec::new(),
             pin: Vec::new(),
@@ -3648,7 +3624,6 @@ mod tests {
             min_clip: None,
             max_clip: None,
             assignments: None,
-            codebooks: None,
             importance: None,
             calibration: None,
             damp: mcf::DEFAULT_DAMP,
@@ -3665,6 +3640,9 @@ mod tests {
             calib_text: None,
             calib_tokens: 1024,
             calib_chunk: 256,
+            calib_rows: 64,
+            backend: "cpu".to_string(),
+            capture_precision: "source".to_string(),
             save_calibration: None,
             keep: Vec::new(),
             pin: Vec::new(),
@@ -3707,7 +3685,6 @@ mod tests {
             min_clip: None,
             max_clip: None,
             assignments: None,
-            codebooks: None,
             importance: None,
             calibration: None,
             damp: mcf::DEFAULT_DAMP,
@@ -3724,6 +3701,9 @@ mod tests {
             calib_text: None,
             calib_tokens: 1024,
             calib_chunk: 256,
+            calib_rows: 64,
+            backend: "cpu".to_string(),
+            capture_precision: "source".to_string(),
             save_calibration: None,
             keep: Vec::new(),
             pin: Vec::new(),
@@ -3784,7 +3764,6 @@ mod tests {
             min_clip: None,
             max_clip: None,
             assignments: None,
-            codebooks: None,
             importance: None,
             calibration: None,
             damp: mcf::DEFAULT_DAMP,
@@ -3801,6 +3780,9 @@ mod tests {
             calib_text: None,
             calib_tokens: 1024,
             calib_chunk: 256,
+            calib_rows: 64,
+            backend: "cpu".to_string(),
+            capture_precision: "source".to_string(),
             save_calibration: None,
             keep: Vec::new(),
             pin: Vec::new(),
@@ -3824,7 +3806,6 @@ mod tests {
             min_clip: None,
             max_clip: None,
             assignments: None,
-            codebooks: None,
             importance: None,
             calibration: None,
             damp: mcf::DEFAULT_DAMP,
@@ -3841,6 +3822,9 @@ mod tests {
             calib_text: None,
             calib_tokens: 1024,
             calib_chunk: 256,
+            calib_rows: 64,
+            backend: "cpu".to_string(),
+            capture_precision: "source".to_string(),
             save_calibration: None,
             keep: Vec::new(),
             pin: Vec::new(),
@@ -4223,7 +4207,6 @@ mod tests {
                 min_clip: None,
                 max_clip: None,
                 assignments: None,
-                codebooks: None,
                 importance: None,
                 calibration: None,
                 damp: mcf::DEFAULT_DAMP,
@@ -4240,6 +4223,9 @@ mod tests {
                 calib_text: None,
                 calib_tokens: 1024,
                 calib_chunk: 256,
+                calib_rows: 64,
+                backend: "cpu".to_string(),
+                capture_precision: "source".to_string(),
                 save_calibration: None,
                 keep: Vec::new(),
                 pin: Vec::new(),
@@ -4321,7 +4307,6 @@ mod tests {
             min_clip: None,
             max_clip: None,
             assignments: None,
-            codebooks: None,
             importance: None,
             calibration: None,
             damp: mcf::DEFAULT_DAMP,
@@ -4338,6 +4323,9 @@ mod tests {
             calib_text: None,
             calib_tokens: 1024,
             calib_chunk: 256,
+            calib_rows: 64,
+            backend: "cpu".to_string(),
+            capture_precision: "source".to_string(),
             save_calibration: None,
             keep: Vec::new(),
             pin: Vec::new(),

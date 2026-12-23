@@ -725,6 +725,35 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantDecodeK6Dp4a(
+        q_data: *const u8,
+        super_scales_f16: *const u16,
+        sub_scales: *const u8,
+        xq: *const i8,
+        xs: *const f32,
+        y: *mut f32,
+        rows: i32,
+        blocks_per_row: i32,
+        cols: i32,
+        sm_count: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantDecodeK6Dp4aMulti(
+        qs: *const *const u8,
+        sups: *const *const u16,
+        subs: *const *const u8,
+        ys: *const *mut f32,
+        rows: *const i32,
+        n_segs: i32,
+        xq: *const i8,
+        xs: *const f32,
+        cols: i32,
+        blocks_per_row: i32,
+        sm_count: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaQuantDecodeTableDp4a(
         qs: *const *const u8,
         scales_bf16: *const *const u16,
@@ -1332,6 +1361,17 @@ unsafe extern "C" {
         cols: i32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn mantleCudaQuantMatVecK6F32(
+        q_data: *const u8,
+        super_scales_f16: *const u16,
+        sub_scales: *const u8,
+        x: *const f32,
+        y: *mut f32,
+        rows: i32,
+        blocks_per_row: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaDequantizeQ4ToF16(
         q_data: *const u8,
         scales_f16: *const u16,
@@ -1455,6 +1495,66 @@ unsafe extern "C" {
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaQuantMatVecK4BatchMMAHilo(
+        q_data: *const u8,
+        super_scales_f16: *const u16,
+        sub_scales: *const u8,
+        x: *const f32,
+        xq: *mut i8,
+        xsc: *mut f32,
+        xq2: *mut i8,
+        xsc2: *mut f32,
+        y: *mut f32,
+        rows: i32,
+        n: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantMatVecK6Batch(
+        q_data: *const u8,
+        super_scales_f16: *const u16,
+        sub_scales: *const u8,
+        x: *const f32,
+        y: *mut f32,
+        rows: i32,
+        n: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantMatVecK6BatchDp4a(
+        q_data: *const u8,
+        super_scales_f16: *const u16,
+        sub_scales: *const u8,
+        x: *const f32,
+        xq: *mut i8,
+        xsc: *mut f32,
+        y: *mut f32,
+        rows: i32,
+        n: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantMatVecK6BatchMMA(
+        q_data: *const u8,
+        super_scales_f16: *const u16,
+        sub_scales: *const u8,
+        x: *const f32,
+        xq: *mut i8,
+        xsc: *mut f32,
+        y: *mut f32,
+        rows: i32,
+        n: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaQuantMatVecK6BatchMMAHilo(
         q_data: *const u8,
         super_scales_f16: *const u16,
         sub_scales: *const u8,

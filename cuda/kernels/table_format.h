@@ -9,6 +9,7 @@
 #define TABLE_TQ 1
 #define TABLE_TC2 2
 #define TABLE_TC3 3
+#define TABLE_Q8 4
 
 // tq: 52-byte super-blocks of 256 base-3 digits, element e in digit e % 5 of
 // byte e / 5, weight digit - 1.
@@ -33,6 +34,8 @@ static inline bool table_group_valid(int format, int group) {
     case TABLE_TC2:
     case TABLE_TC3:
         return group == 64 || group == 128;
+    case TABLE_Q8:
+        return group == 32;
     default:
         return false;
     }
@@ -47,6 +50,8 @@ __host__ __device__ __forceinline__ size_t table_row_bytes(int format, int block
         return static_cast<size_t>((blocksPerRow + 1) >> 1) * TC2_BLOCK_BYTES;
     case TABLE_TC3:
         return static_cast<size_t>((blocksPerRow + 1) >> 1) * TC3_BLOCK_BYTES;
+    case TABLE_Q8:
+        return static_cast<size_t>(blocksPerRow) * 32;
     default:
         return static_cast<size_t>(blocksPerRow) * 16;
     }

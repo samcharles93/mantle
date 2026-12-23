@@ -38,6 +38,7 @@ impl QuantGraphMatrix {
             ResidentLayout::CachedInt8 { .. }
             | ResidentLayout::RawQ4 { .. }
             | ResidentLayout::RawK4 { .. }
+            | ResidentLayout::RawK6 { .. }
             | ResidentLayout::RawTable { .. } => {}
             ResidentLayout::DenseBf16 | ResidentLayout::DenseF32 => return None,
         }

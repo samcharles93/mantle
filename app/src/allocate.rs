@@ -42,13 +42,23 @@ pub struct AllocateArgs {
     #[arg(long = "out", value_name = "PATH")]
     pub out: Option<PathBuf>,
 
-    /// Size budget in bytes
+    /// Size budget (e.g. 2.5GiB, 800MiB, or raw bytes)
+    #[arg(
+        long = "budget",
+        value_name = "SIZE",
+        conflicts_with = "budget_bytes",
+        help_heading = "Allocation"
+    )]
+    pub budget: Option<String>,
+
+    /// Size budget in raw bytes (deprecated alias for `--budget`)
     #[arg(
         long = "budget-bytes",
         value_name = "BYTES",
+        conflicts_with = "budget",
         help_heading = "Allocation"
     )]
-    pub budget_bytes: u64,
+    pub budget_bytes: Option<u64>,
 
     /// Model container whose full tensor list is allocated
     ///
@@ -163,12 +173,12 @@ pub struct AllocateArgs {
     )]
     pub refine_steps: usize,
 
-    /// Backend for Stage-2 joint-KL refinement
+    /// Backend for Stage-2 joint-KL refinement (auto uses CUDA when built with CUDA)
     #[arg(
         long = "refine-backend",
         value_name = "MODE",
-        default_value = "cpu",
-        value_parser = ["cpu", "cuda"],
+        default_value = "auto",
+        value_parser = ["auto", "cpu", "cuda"],
         help_heading = "Stage-2 Refinement"
     )]
     pub refine_backend: String,
@@ -408,8 +418,20 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
     let probe = free.require(args.probe.take(), "PROBE", "--probe")?;
     let out = free.require(args.out.take(), "OUT", "--out")?;
     free.finish()?;
-    if args.budget_bytes == 0 {
-        return Err("allocate: --budget-bytes must be greater than zero".into());
+    let budget_bytes = match (args.budget.as_deref(), args.budget_bytes) {
+        (Some(raw), None) => {
+            crate::parse_byte_size(raw).map_err(|err| format!("allocate: --budget: {err}"))?
+        }
+        (None, Some(bytes)) => bytes,
+        (None, None) => {
+            return Err("allocate: missing --budget (or --budget-bytes)".into());
+        }
+        (Some(_), Some(_)) => {
+            return Err("allocate: --budget and --budget-bytes are mutually exclusive".into());
+        }
+    };
+    if budget_bytes == 0 {
+        return Err("allocate: --budget must be greater than zero".into());
     }
 
     let floor_rules: Vec<PatternRule> = args
@@ -778,16 +800,15 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
         )
     } else {
         let floor: u64 = entries.iter().map(|entry| entry.options[0].1).sum();
-        if floor > args.budget_bytes {
+        if floor > budget_bytes {
             return Err(format!(
-                "allocate: the cheapest assignment needs {floor} bytes, budget is {}",
-                args.budget_bytes
+                "allocate: the cheapest assignment needs {floor} bytes, budget is {budget_bytes}"
             )
             .into());
         }
 
-        let unit = args.budget_bytes.div_ceil(MAX_BUDGET_UNITS).max(1);
-        let units = (args.budget_bytes / unit) as usize;
+        let unit = budget_bytes.div_ceil(MAX_BUDGET_UNITS).max(1);
+        let units = (budget_bytes / unit) as usize;
 
         let mut dp = vec![f64::INFINITY; units + 1];
         dp[0] = 0.0;
@@ -845,7 +866,7 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
             .zip(&picks)
             .map(|(entry, &pick)| entry.options[pick as usize].1)
             .sum();
-        while total > args.budget_bytes {
+        while total > budget_bytes {
             let mut best_downgrade: Option<(usize, f64)> = None;
             for (i, entry) in entries.iter().enumerate() {
                 let pick = picks[i] as usize;
@@ -882,7 +903,7 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
                 &entries,
                 &mut picks,
                 total,
-                args.budget_bytes,
+                budget_bytes,
             )?;
         }
 
@@ -1052,14 +1073,21 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
     std::fs::write(
         &out,
-        assignment_json(&args, &assigned, total, &cost_key, summed_error, breakdown),
+        assignment_json(
+            &args,
+            budget_bytes,
+            &assigned,
+            total,
+            &cost_key,
+            summed_error,
+            breakdown,
+        ),
     )?;
 
     eprintln!(
-        "allocate: {} rows ({} tensors), {total} bytes of {}, summed {cost_key} {summed_error:.4e}, {dp_cells} DP cells",
+        "allocate: {} rows ({} tensors), {total} bytes of {budget_bytes}, summed {cost_key} {summed_error:.4e}, {dp_cells} DP cells",
         chosen.len(),
         assigned.len(),
-        args.budget_bytes,
     );
     if kept_rows > 0 {
         eprintln!(
@@ -1076,6 +1104,7 @@ pub fn run(mut args: AllocateArgs) -> Result<(), Box<dyn std::error::Error>> {
 
 fn assignment_json(
     args: &AllocateArgs,
+    budget_bytes: u64,
     assigned: &[(String, String)],
     total: u64,
     cost_key: &str,
@@ -1096,8 +1125,8 @@ fn assignment_json(
         None => String::new(),
     };
     out.push_str(&format!(
-        "  \"allocate\": {{\"target_bytes\": {}, \"summed_{cost_key}\": {:.9e}{extra}}},\n",
-        args.budget_bytes, summed_error
+        "  \"allocate\": {{\"target_bytes\": {budget_bytes}, \"summed_{cost_key}\": {:.9e}{extra}}},\n",
+        summed_error
     ));
     out.push_str("  \"tensors\": {\n");
     for (index, (name, method)) in assigned.iter().enumerate() {
@@ -1316,7 +1345,13 @@ fn refine_joint_kl(
         Ok((method, members, payloads))
     };
 
-    let cuda_backend = args.refine_backend == "cuda";
+    let (try_cuda, allow_fallback) = match args.refine_backend.as_str() {
+        "cpu" => (false, false),
+        "cuda" => (cfg!(feature = "cuda"), false),
+        "auto" => (cfg!(feature = "cuda"), true),
+        other => return Err(format!("allocate: unsupported --refine-backend {other:?}").into()),
+    };
+    let _ = allow_fallback;
     // Some probe rows (or unprobed fixed container entries) are not bound by
     // the text forward the Stage-2 runner builds; leave those untouched.
     let mut cur_runner = runner;
@@ -1341,34 +1376,49 @@ fn refine_joint_kl(
     }
 
     #[cfg(feature = "cuda")]
-    let cuda_mapped = if cuda_backend {
-        let _probe = mantle_cuda::Cuda::new()?;
-        let mapped = ContainerSet::map(model_path)?;
-        let label = model_path.display().to_string();
-        let dev_opts = mantle_cuda::DeviceOptions {
-            max_context: args.refine_tokens + 1,
-            kv_type: mantle_cuda::DeviceKvType::F16,
-            moe_placement: Some(mantle_cuda::MoePlacement::Auto),
-            ..mantle_cuda::DeviceOptions::default()
-        };
-        Some((mapped, label, dev_opts))
+    let (cuda_mapped, reference) = if try_cuda {
+        let attempt = (|| -> Result<_, Box<dyn std::error::Error>> {
+            let cuda = mantle_cuda::Cuda::new()?;
+            let mapped = ContainerSet::map(model_path)?;
+            let label = model_path.display().to_string();
+            let dev_opts = mantle_cuda::DeviceOptions {
+                max_context: args.refine_tokens + 1,
+                kv_type: mantle_cuda::DeviceKvType::F16,
+                moe_placement: Some(mantle_cuda::MoePlacement::Auto),
+                ..mantle_cuda::DeviceOptions::default()
+            };
+            let mut device =
+                mantle_cuda::DeviceModel::load_from_set(cuda, &mapped, &label, &dev_opts)
+                    .map_err(|e| format!("allocate: cuda reference load: {e}"))?;
+            let reference = crate::compare::score_reference_windows(&mut device, &windows)?;
+            Ok(((mapped, label, dev_opts), reference))
+        })();
+        match attempt {
+            Ok((ctx, reference)) => (Some(ctx), reference),
+            Err(err) if allow_fallback => {
+                eprintln!("allocate: CUDA unavailable ({err}); falling back to CPU refinement");
+                (
+                    None,
+                    crate::compare::score_reference_windows(&mut cur_runner, &windows)?,
+                )
+            }
+            Err(err) => return Err(err),
+        }
     } else {
-        None
+        (
+            None,
+            crate::compare::score_reference_windows(&mut cur_runner, &windows)?,
+        )
     };
+    #[cfg(not(feature = "cuda"))]
+    let reference = crate::compare::score_reference_windows(&mut cur_runner, &windows)?;
 
-    let reference = if cuda_backend {
-        Vec::new()
-    } else {
-        crate::compare::score_reference_windows(&mut cur_runner, &windows)?
-    };
     #[cfg(feature = "cuda")]
-    let reference = if let Some((mapped, label, dev_opts)) = &cuda_mapped {
-        let cuda = mantle_cuda::Cuda::new()?;
-        let mut device = mantle_cuda::DeviceModel::load_from_set(cuda, mapped, label, dev_opts)
-            .map_err(|e| format!("allocate: cuda reference load: {e}"))?;
-        crate::compare::score_reference_windows(&mut device, &windows)?
-    } else {
-        reference
+    let cuda_backend = cuda_mapped.is_some();
+    #[cfg(not(feature = "cuda"))]
+    let cuda_backend = {
+        let _ = try_cuda;
+        false
     };
 
     if cuda_backend {

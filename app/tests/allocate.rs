@@ -292,3 +292,36 @@ fn allocate_rejects_invalid_rules_and_missing_metrics() {
     assert!(!bad_method.status.success());
     assert!(String::from_utf8_lossy(&bad_method.stderr).contains("is not in candidates"));
 }
+
+#[test]
+fn allocate_accepts_human_budget_size_and_requires_one_budget_flag() {
+    let dir = TempDir::new("mantle-alloc-budget-size");
+    let table = serde_json::json!({
+        "tensors": [
+            {
+                "name": "a",
+                "candidates": {
+                    "k4": {"bytes": 512, "abs_mse": 0.5},
+                    "q8": {"bytes": 1024, "abs_mse": 0.1}
+                }
+            }
+        ]
+    });
+    let table_path = dir.path().join("table.json");
+    std::fs::write(&table_path, table.to_string()).expect("write table");
+    let out = dir.path().join("assign.json");
+
+    let assigned = mantle_ok(&["allocate", "--budget", "1KiB"], &[&table_path, &out]);
+    assert_eq!(assigned["tensors"]["a"].as_str(), Some("q8"));
+    assert_eq!(assigned["allocate"]["target_bytes"].as_u64(), Some(1024));
+
+    let missing = run_mantle(&["allocate"], &[&table_path, &out]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("missing --budget"));
+
+    let conflict = run_mantle(
+        &["allocate", "--budget", "1KiB", "--budget-bytes", "1024"],
+        &[&table_path, &out],
+    );
+    assert!(!conflict.status.success());
+}

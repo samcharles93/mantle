@@ -70,6 +70,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/quant_act.h");
     println!("cargo:rerun-if-changed=kernels/q8_dot.h");
     println!("cargo:rerun-if-changed=kernels/k4_dot.h");
+    println!("cargo:rerun-if-changed=kernels/k6_dot.h");
     println!("cargo:rerun-if-changed=kernels/table_dot.h");
     println!("cargo:rerun-if-changed=kernels/rope.h");
     println!("cargo:rerun-if-changed=kernels/kv_fp4.h");

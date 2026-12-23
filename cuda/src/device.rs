@@ -157,7 +157,7 @@ use mantle_engine::runtime::{
     largest_context_within,
 };
 use mantle_kernels::gemm::quant::{QuantMat, dequantize_row};
-use mantle_kernels::quant::{K6_BLOCK_BYTES, K6Weights, decode_k6_row};
+use mantle_kernels::quant::K6_BLOCK_BYTES;
 use mcf::DType as ModelDType;
 
 use crate::graph::{CudaGraphExec, capture_graph, capture_graph_no_warmup};
@@ -180,8 +180,9 @@ use crate::{
     qsa_score_blocks_u64_dev, qsa_select_positions, qsa_select_positions_dev,
     qsa_step_tail_compress, qsa_topk_temp_bytes, quant_decode_dp4a, quant_decode_dp4a_multi,
     quant_decode_dp4a_multi_split, quant_decode_k4_dp4a, quant_decode_k4_dp4a_multi,
-    quant_decode_quantize_x, quant_decode_quantize_x_rht64, quant_decode_table_dp4a_multi,
-    quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4,
+    quant_decode_k6_dp4a, quant_decode_k6_dp4a_multi, quant_decode_quantize_x,
+    quant_decode_quantize_x_rht64, quant_decode_table_dp4a_multi, quant_matvec_int8_blocks,
+    quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_k6, quant_matvec_q4,
     quant_matvec_table, rmsnorm, rmsnorm_gated_heads_quant, rmsnorm_rows, round_bf16_n,
     scale_by_sigmoid_rows, scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise,
     shortconv_depthwise_exact, silu_mul_n, small_bf16_matvec_f32_slice, small_bf16_matvec2_f32,

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 #include "q8_dot.h"
@@ -20,6 +21,9 @@
 struct Nq4Format {
   static constexpr bool kIsNq4 = true;
   static constexpr bool kWantsRht64 = false;
+  static __device__ __forceinline__ float scale_f32(uint16_t raw) {
+    return table_bf16_to_f32(raw);
+  }
   static __device__ __forceinline__ size_t row_bytes(int blocks_per_row) {
     return static_cast<size_t>(blocks_per_row) * 16;
   }
@@ -98,6 +102,9 @@ struct Nq4Format {
 struct TqFormat {
   static constexpr bool kIsNq4 = false;
   static constexpr bool kWantsRht64 = false;
+  static __device__ __forceinline__ float scale_f32(uint16_t raw) {
+    return table_bf16_to_f32(raw);
+  }
   static __device__ __forceinline__ size_t row_bytes(int blocks_per_row) {
     return static_cast<size_t>((blocks_per_row + 7) >> 3) * TQ_SUPER_BYTES;
   }
@@ -159,7 +166,10 @@ struct TqFormat {
 
 template <int kBits> struct TcFormat {
   static constexpr bool kIsNq4 = false;
-  static constexpr bool kWantsRht64 = true;
+  static constexpr bool kWantsRht64 = false ? false : true;
+  static __device__ __forceinline__ float scale_f32(uint16_t raw) {
+    return table_bf16_to_f32(raw);
+  }
   static constexpr size_t kBlockBytes =
       (kBits == 2) ? TC2_BLOCK_BYTES : TC3_BLOCK_BYTES;
   static __device__ __forceinline__ size_t row_bytes(int blocks_per_row) {
@@ -228,6 +238,76 @@ template <int kBits> struct TcFormat {
       return tc2_weight1(bptr, idx);
     else
       return tc3_weight1(bptr, idx);
+  }
+};
+
+struct Q8Format {
+  static constexpr bool kIsNq4 = false;
+  static constexpr bool kWantsRht64 = false;
+  static __device__ __forceinline__ float scale_f32(uint16_t raw) {
+    return __half2float(__ushort_as_half(raw));
+  }
+  static __device__ __forceinline__ size_t row_bytes(int blocks_per_row) {
+    return static_cast<size_t>(blocks_per_row) * 32;
+  }
+  static __device__ __forceinline__ uint4 half16(const uint8_t *__restrict__ wrow,
+                                                 int blk, int half) {
+    return __ldg(reinterpret_cast<const uint4 *>(
+        wrow + static_cast<size_t>(blk) * 32 + half * 16));
+  }
+  template <int kRows>
+  static __device__ __forceinline__ void accum_rows_half16(
+      const uint8_t *__restrict__ wbase, size_t row_bytes,
+      const uint16_t *__restrict__ sbase, int groups_per_row, int row0,
+      int rows, int blk, int half, int gidx, const uint4 x, float xs_val,
+      float acc[kRows]) {
+    uint4 wv[kRows];
+    uint16_t sv[kRows];
+    const size_t w_off = static_cast<size_t>(blk) * 32 + half * 16;
+#pragma unroll
+    for (int r = 0; r < kRows; r++) {
+      if (row0 + r < rows) {
+        wv[r] = __ldg(reinterpret_cast<const uint4 *>(
+            wbase + static_cast<size_t>(r) * row_bytes + w_off));
+        sv[r] = __ldg(sbase + static_cast<size_t>(r) * groups_per_row + gidx);
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < kRows; r++) {
+      if (row0 + r >= rows)
+        break;
+      const float sc = scale_f32(sv[r]) * xs_val;
+      acc[r] = fmaf(sc, static_cast<float>(qd_dot16(wv[r], x)), acc[r]);
+    }
+  }
+  template <int kRows>
+  static __device__ __forceinline__ void accum_rows_full32(
+      const uint8_t *__restrict__ wbase, size_t row_bytes,
+      const uint16_t *__restrict__ sbase, int groups_per_row, int row0,
+      int rows, int blk, int gidx, const int8_t *__restrict__ xblk, float xs_w,
+      float acc[kRows]) {
+    const uint4 x0 = *reinterpret_cast<const uint4 *>(xblk);
+    const uint4 x1 = *reinterpret_cast<const uint4 *>(xblk + 16);
+    const size_t w_off = static_cast<size_t>(blk) * 32;
+#pragma unroll
+    for (int r = 0; r < kRows; r++) {
+      if (row0 + r >= rows)
+        break;
+      const uint4 w0 = __ldg(reinterpret_cast<const uint4 *>(
+          wbase + static_cast<size_t>(r) * row_bytes + w_off));
+      const uint4 w1 = __ldg(reinterpret_cast<const uint4 *>(
+          wbase + static_cast<size_t>(r) * row_bytes + w_off + 16));
+      const uint16_t sv =
+          __ldg(sbase + static_cast<size_t>(r) * groups_per_row + gidx);
+      const int d = qd_dot16(w0, x0) + qd_dot16(w1, x1);
+      const float sc = scale_f32(sv) * xs_w;
+      acc[r] = fmaf(sc, static_cast<float>(d), acc[r]);
+    }
+  }
+  static __device__ __forceinline__ int weight1(const uint8_t *__restrict__ wrow,
+                                                int blk, int e) {
+    return static_cast<int>(
+        static_cast<int8_t>(__ldg(wrow + static_cast<size_t>(blk) * 32 + e)));
   }
 };
 
@@ -307,7 +387,7 @@ __device__ __forceinline__ float qd_table_row_dot(
     const uint4 w = Format::half16(wrow, blk, half);
     const uint4 x = *reinterpret_cast<const uint4 *>(
         xq + static_cast<size_t>(b) * QD_BLOCK + lane * 16);
-    const float sc = table_bf16_to_f32(__ldg(srow + (blk >> s.gshift))) * __ldg(xs + blk);
+    const float sc = Format::scale_f32(__ldg(srow + (blk >> s.gshift))) * __ldg(xs + blk);
     sum = fmaf(sc, static_cast<float>(qd_dot16(w, x)), sum);
   }
   if (warp_in_row == 0) {
@@ -318,7 +398,7 @@ __device__ __forceinline__ float qd_table_row_dot(
         const uint4 w = Format::half16(wrow, blk, half);
         const uint4 x = *reinterpret_cast<const uint4 *>(
             xq + static_cast<size_t>(blk) * QD_BLOCK + half * 16);
-        const float sc = table_bf16_to_f32(__ldg(srow + (blk >> s.gshift))) * __ldg(xs + blk);
+        const float sc = Format::scale_f32(__ldg(srow + (blk >> s.gshift))) * __ldg(xs + blk);
         sum = fmaf(sc, static_cast<float>(qd_dot16(w, x)), sum);
       }
     }
@@ -326,7 +406,7 @@ __device__ __forceinline__ float qd_table_row_dot(
       const int rem = cols - (full_blocks << 5);
       if (rem > 0 && lane < rem) {
         const int blk = full_blocks;
-        const float sc = table_bf16_to_f32(__ldg(srow + (blk >> s.gshift))) * __ldg(xs + blk);
+        const float sc = Format::scale_f32(__ldg(srow + (blk >> s.gshift))) * __ldg(xs + blk);
         const int qv = Format::weight1(wrow, blk, lane);
         const int xv = __ldg(xq + static_cast<size_t>(blk) * QD_BLOCK + lane);
         sum = fmaf(sc * static_cast<float>(qv), static_cast<float>(xv), sum);

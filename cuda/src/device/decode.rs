@@ -504,6 +504,7 @@ pub(super) fn quantised_width(weight: &Resident) -> Option<usize> {
         .cached_int8()
         .map(|(_, _, bpr)| bpr)
         .or_else(|| weight.raw_k4().map(|(_, _, _, bpr)| bpr))
+        .or_else(|| weight.raw_k6().map(|(_, _, _, bpr)| bpr))
         .or_else(|| {
             weight
                 .raw_table()
@@ -799,6 +800,30 @@ pub(super) fn matvec_selected_ready(
             )?;
             return Ok(());
         }
+        if let Some((q, super_scales, sub_scales, blocks_per_row)) = weight.raw_k6() {
+            quantise_x(
+                cuda,
+                ready,
+                x_quant,
+                x_scale,
+                x,
+                weight.cols,
+                blocks_per_row,
+            )?;
+            quant_decode_k6_dp4a(
+                cuda,
+                q,
+                super_scales,
+                sub_scales,
+                x_quant,
+                x_scale,
+                out,
+                weight.rows,
+                blocks_per_row,
+                weight.cols,
+            )?;
+            return Ok(());
+        }
         if let Some((q, scales, blocks_per_row, format)) = weight.raw_table() {
             if format.wants_rht64() {
                 quant_decode_quantize_x_rht64(
@@ -854,6 +879,7 @@ pub(super) fn dp4a_group_spec(
     let bpr = pairs[0].0.layout.blocks_per_row()?;
     let supported = pairs[0].0.cached_int8().is_some()
         || pairs[0].0.raw_k4().is_some()
+        || pairs[0].0.raw_k6().is_some()
         || pairs[0].0.raw_table().is_some();
     if !supported
         || !pairs.iter().all(|(w, _)| {
@@ -903,6 +929,19 @@ pub(super) fn try_dp4a_group_with(
             });
         }
         quant_decode_k4_dp4a_multi(cuda, &mut segments, x_quant, x_scale, cols, bpr)?;
+    } else if pairs[0].0.raw_k6().is_some() {
+        let mut segments = Vec::with_capacity(pairs.len());
+        for (w, y) in pairs.iter_mut() {
+            let (q, super_scales, sub_scales, _) = w.raw_k6().expect("checked above");
+            segments.push(QuantK4Segment {
+                q,
+                super_scales,
+                sub_scales,
+                y,
+                rows: w.rows,
+            });
+        }
+        quant_decode_k6_dp4a_multi(cuda, &mut segments, x_quant, x_scale, cols, bpr)?;
     } else {
         let mut segments = Vec::with_capacity(pairs.len());
         for (w, y) in pairs.iter_mut() {

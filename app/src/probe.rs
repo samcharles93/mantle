@@ -118,10 +118,11 @@ pub struct ProbeArgs {
     )]
     pub rows: usize,
 
-    /// Candidate methods, comma-separated (`k4,gq4-128,q8`)
+    /// Candidate methods, comma-separated (`tc3-64,nq4-32,k6,q8`)
     ///
-    /// Defaults to k2,k3,k4,k6,q8 on dense containers and
-    /// nq4-32,nq4-64,k2,k3,k4,k6,q8 when rank-3 stacked experts are present.
+    /// Defaults to tc2-64,tc3-64,nq4-32,nq4-64,k4,k6,q8 on dense containers
+    /// and tc2-64,tc3-64,nq4-32,nq4-64,k6,q8 when rank-3 stacked experts are
+    /// present.
     #[arg(long = "methods", value_name = "LIST", help_heading = "Scoring")]
     pub methods: Option<String>,
 
@@ -174,8 +175,9 @@ pub struct ProbeArgs {
     #[arg(long, default_value = "source", value_parser = ["source", "q8"], help_heading = "Scoring")]
     pub capture_precision: String,
 
-    /// Forward backend. Output scoring runs on the CPU.
-    #[arg(long = "backend", default_value = "cpu", value_parser = ["cpu", "cuda"], help_heading = "Scoring")]
+    /// Forward backend (auto uses CUDA when built with CUDA and falls back to CPU).
+    /// Output scoring runs on the CPU.
+    #[arg(long = "backend", default_value = "auto", value_parser = ["auto", "cpu", "cuda"], help_heading = "Scoring")]
     pub backend: String,
 
     /// Save sampled inputs and routing weights before CPU scoring
@@ -315,7 +317,11 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         return Err("probe: --rows and --tokens must be greater than zero".into());
     }
 
-    if args.capture_precision == "q8" && (args.backend != "cuda" || args.score != "output") {
+    if args.capture_precision == "q8" && (args.backend == "cpu" || args.score != "output") {
+        return Err("probe: --capture-precision q8 requires --backend cuda --score output".into());
+    }
+    let (try_cuda, _) = resolve_backend(&args.backend)?;
+    if args.capture_precision == "q8" && !try_cuda {
         return Err("probe: --capture-precision q8 requires --backend cuda --score output".into());
     }
     let set = ContainerSet::open(&model_path)?;
@@ -376,9 +382,9 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         Some(raw) => raw.clone(),
         None => {
             if targets.iter().any(|(_, info)| info.shape.len() == 3) {
-                "nq4-32,nq4-64,k2,k3,k4,k6,q8".to_string()
+                "tc2-64,tc3-64,nq4-32,nq4-64,k6,q8".to_string()
             } else {
-                "k2,k3,k4,k6,q8".to_string()
+                "tc2-64,tc3-64,nq4-32,nq4-64,k4,k6,q8".to_string()
             }
         }
     };
@@ -579,6 +585,34 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Resolves `--backend` into `(try_cuda, allow_cpu_fallback)`.
+pub(crate) fn resolve_backend(requested: &str) -> Result<(bool, bool), String> {
+    match requested {
+        "cpu" => Ok((false, false)),
+        "cuda" => {
+            #[cfg(feature = "cuda")]
+            {
+                Ok((true, false))
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                Err("probe: --backend cuda requires a CUDA build (just build-cuda)".into())
+            }
+        }
+        "auto" => {
+            #[cfg(feature = "cuda")]
+            {
+                Ok((true, true))
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                Ok((false, false))
+            }
+        }
+        other => Err(format!("probe: unsupported backend {other:?}")),
+    }
+}
+
 fn collect(
     args: &ProbeArgs,
     model_path: &std::path::Path,
@@ -587,26 +621,24 @@ fn collect(
     corpus_preset: Option<CorpusPreset>,
     targets: &[(String, TensorInfo)],
 ) -> Result<(taps::Captured, usize), Box<dyn std::error::Error>> {
-    let cuda = args.backend == "cuda";
-    #[cfg(not(feature = "cuda"))]
-    if cuda {
-        return Err("probe: --backend cuda requires a CUDA build (just build-cuda)".into());
-    }
+    let (try_cuda, allow_fallback) = resolve_backend(&args.backend)?;
+    let _ = allow_fallback;
 
     let context = if args.chunk == 0 {
         args.tokens
     } else {
         args.chunk.min(args.tokens)
     };
+    let capture_label = if try_cuda { "cuda" } else { "cpu" };
     eprintln!(
         "probe: loading {} for {} capture",
         model_path.display(),
-        args.backend
+        capture_label
     );
     let load_opts = LoadOptions {
-        build_quant_cache: !cuda,
+        build_quant_cache: !try_cuda,
         cache_q8: false,
-        cache_type: if cuda { KvDtype::F16 } else { KvDtype::F32 },
+        cache_type: if try_cuda { KvDtype::F16 } else { KvDtype::F32 },
         ..LoadOptions::default()
     };
     let paths = TokenizerPaths {
@@ -753,36 +785,77 @@ fn collect(
         });
     }
 
-    let mut model: Box<dyn mantle_engine::generate::Model> = match args.backend.as_str() {
+    let (mut model, used_cuda): (Box<dyn mantle_engine::generate::Model>, bool) = if try_cuda {
         #[cfg(feature = "cuda")]
-        "cuda" => {
-            eprintln!("probe: uploading CUDA projections");
-            let opts = mantle_cuda::DeviceOptions {
-                max_context: context.saturating_add(8),
-                kv_type: mantle_cuda::DeviceKvType::F16,
-                moe_placement: Some(mantle_cuda::MoePlacement::HostOnly),
-                graph_replay: false,
-                ..Default::default()
-            };
-            let device = mantle_cuda::DeviceModel::from_instance(
-                mantle_cuda::Cuda::new()?,
-                instance,
-                &opts,
-            )?;
-            if args.capture_precision == "q8" {
-                eprintln!("probe: converting stacked experts to Q8 on CUDA");
-                let (device, layers, bytes) = device.with_q8_capture_experts()?;
-                eprintln!(
-                    "probe: {layers} Q8 expert layers on CUDA ({:.2} GiB)",
-                    bytes as f64 / 1073741824.0
-                );
-                Box::new(device)
-            } else {
-                eprintln!("probe: routed experts stay on CPU");
-                Box::new(device)
+        {
+            let cuda_attempt = (|| -> Result<Box<dyn mantle_engine::generate::Model>, Box<dyn std::error::Error>> {
+                eprintln!("probe: uploading CUDA projections");
+                let cuda_ctx = mantle_cuda::Cuda::new()?;
+                let opts = mantle_cuda::DeviceOptions {
+                    max_context: context.saturating_add(8),
+                    kv_type: mantle_cuda::DeviceKvType::F16,
+                    moe_placement: Some(mantle_cuda::MoePlacement::HostOnly),
+                    graph_replay: false,
+                    ..Default::default()
+                };
+                let device = mantle_cuda::DeviceModel::from_instance(cuda_ctx, instance, &opts)?;
+                if args.capture_precision == "q8" {
+                    eprintln!("probe: converting stacked experts to Q8 on CUDA");
+                    let (device, layers, bytes) = device.with_q8_capture_experts()?;
+                    eprintln!(
+                        "probe: {layers} Q8 expert layers on CUDA ({:.2} GiB)",
+                        bytes as f64 / 1073741824.0
+                    );
+                    Ok(Box::new(device))
+                } else {
+                    eprintln!("probe: routed experts stay on CPU");
+                    Ok(Box::new(device))
+                }
+            })();
+            match cuda_attempt {
+                Ok(device) => (device, true),
+                Err(err) if allow_fallback => {
+                    eprintln!("probe: CUDA unavailable ({err}); falling back to CPU");
+                    let cpu_opts = LoadOptions {
+                        build_quant_cache: true,
+                        cache_q8: false,
+                        cache_type: KvDtype::F32,
+                        ..LoadOptions::default()
+                    };
+                    let cpu_prepared = prepare_model(
+                        BackendRequest {
+                            model: model_path,
+                            tokenizer_paths: &paths,
+                            backend: "cpu",
+                            max_context: Some(context.saturating_add(8)),
+                            loops: None,
+                            loop_exit: None,
+                            cpu_only: None,
+                            profile: false,
+                            mtp: false,
+                            mtp_steps: None,
+                            specache: None,
+                            fp4_kv: false,
+                        },
+                        &cpu_opts,
+                    )?;
+                    let cpu_instance = match cpu_prepared.engine {
+                        Engine::Cpu(inst) => *inst,
+                        Engine::Cuda(_) => unreachable!("CPU fallback returned CUDA"),
+                        #[cfg(feature = "vulkan")]
+                        Engine::Vulkan(_) => unreachable!("CPU fallback returned Vulkan"),
+                    };
+                    (Box::new(Runner::load(cpu_instance)?), false)
+                }
+                Err(err) => return Err(err),
             }
         }
-        _ => Box::new(Runner::load(instance)?),
+        #[cfg(not(feature = "cuda"))]
+        {
+            (Box::new(Runner::load(instance)?), false)
+        }
+    } else {
+        (Box::new(Runner::load(instance)?), false)
     };
     let session = taps::begin_with_stacked(
         &wanted,
@@ -804,7 +877,7 @@ fn collect(
         for sequence in prompt.chunks(chunk) {
             model.reset();
             // Bound device scratch without resetting KV between batches.
-            for batch in sequence.chunks(if cuda { 256 } else { sequence.len() }) {
+            for batch in sequence.chunks(if used_cuda { 256 } else { sequence.len() }) {
                 model.prefill(batch)?;
                 ran += batch.len();
                 eprintln!(
@@ -1007,7 +1080,6 @@ fn score(
             tensor_rows,
             cols,
             method,
-            None,
             None,
             None,
             weighting,

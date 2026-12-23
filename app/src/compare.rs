@@ -62,8 +62,8 @@ pub struct CompareArgs {
     #[arg(long = "max-tokens", default_value_t = 512)]
     pub max_tokens: i64,
 
-    /// Backend for both models
-    #[arg(long = "backend", default_value = "cpu", value_parser = ["cpu", "cuda", "vulkan"])]
+    /// Backend for both models (auto uses CUDA when built with CUDA)
+    #[arg(long = "backend", default_value = "auto", value_parser = ["auto", "cpu", "cuda", "vulkan"])]
     pub backend: String,
 
     /// Adaptive per-token loop early-exit rule applied to candidate model(s), e.g. `msg-gate:0.15,0.15`
@@ -521,13 +521,14 @@ pub(crate) fn evaluate_text_with_paths(
     candidate_path: &Path,
     text: &str,
     max_tokens: usize,
+    backend: &str,
     paths: &TokenizerPaths,
 ) -> Result<CompareStats, Box<dyn std::error::Error>> {
     if max_tokens < 2 {
         return Err("compare: --max-tokens must be at least 2".into());
     }
     let (mut reference_model, reference_tokenizer) =
-        load(reference_path, "cpu", max_tokens + 1, paths, None)?;
+        load(reference_path, backend, max_tokens + 1, paths, None)?;
     let mut tokens = encode(&reference_tokenizer, text)?;
     if tokens.len() > max_tokens {
         tokens.truncate(max_tokens);
@@ -538,7 +539,7 @@ pub(crate) fn evaluate_text_with_paths(
     let reference = score_reference(reference_model.as_mut(), &tokens)?;
     drop(reference_model);
     drop(reference_tokenizer);
-    let (mut model, tokenizer) = load(candidate_path, "cpu", tokens.len() + 1, paths, None)?;
+    let (mut model, tokenizer) = load(candidate_path, backend, tokens.len() + 1, paths, None)?;
     let own = encode(&tokenizer, text)?;
     if own.len() < tokens.len() || own[..tokens.len()] != tokens[..] {
         return Err(format!(

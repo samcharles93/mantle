@@ -5806,7 +5806,7 @@ mod tests {
         }
 
         // Unsupported quant dtypes remain rejected by both checks.
-        assert!(!is_stacked_quant_dtype(DType::Q8));
+        assert!(is_stacked_quant_dtype(DType::Q8));
         assert!(!is_stacked_quant_dtype(DType::Q4));
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -78,15 +78,15 @@ use crate::{
     hadamard_heads, logit_softcap, qsa_compress_blocks_batch, qsa_prep_queries_batch,
     qsa_update_tail_batch, quant_batch_mma_supported, quant_matvec_cached_batch,
     quant_matvec_cached_batch_mma_hilo, quant_matvec_k4_batch, quant_matvec_k4_batch_mma_hilo,
-    quant_matvec_k4_gate_up_act_batch_mma, quant_matvec_q4_batch, quant_matvec_q4_batch_mma_hilo,
-    quant_matvec_q4_gate_up_act_batch_mma, quant_matvec_table_batch,
-    quant_matvec_table_batch_mma_hilo, quant_matvec_table_gate_up_act_batch_mma, quant_reuse_next,
-    repeat_streams_rows, rmsnorm, rmsnorm_gated_heads, rmsnorm_gated_heads_quant_opt, rmsnorm_rows,
-    round_bf16_n, scale_add, scale_f32_in_place, scale_f32_in_place_n, scale_rows_llama4,
-    shortconv_depthwise_batch, shortconv_depthwise_decode_batch_ptrs, shortconv_state_rotate,
-    sigma_block_attention, split_fused_q_gate, store_kv_f16_row, store_kv_f16_rows,
-    store_kv_fp4_rows, store_kv_pairs_fp4, store_kv_pairs_q8_row_broadcast, store_kv_q8_rows,
-    stream_write_back_rows, upload_device_ptrs,
+    quant_matvec_k4_gate_up_act_batch_mma, quant_matvec_k6_batch, quant_matvec_k6_batch_mma_hilo,
+    quant_matvec_q4_batch, quant_matvec_q4_batch_mma_hilo, quant_matvec_q4_gate_up_act_batch_mma,
+    quant_matvec_table_batch, quant_matvec_table_batch_mma_hilo,
+    quant_matvec_table_gate_up_act_batch_mma, quant_reuse_next, repeat_streams_rows, rmsnorm,
+    rmsnorm_gated_heads, rmsnorm_gated_heads_quant_opt, rmsnorm_rows, round_bf16_n, scale_add,
+    scale_f32_in_place, scale_f32_in_place_n, scale_rows_llama4, shortconv_depthwise_batch,
+    shortconv_depthwise_decode_batch_ptrs, shortconv_state_rotate, sigma_block_attention,
+    split_fused_q_gate, store_kv_f16_row, store_kv_f16_rows, store_kv_fp4_rows, store_kv_pairs_fp4,
+    store_kv_pairs_q8_row_broadcast, store_kv_q8_rows, stream_write_back_rows, upload_device_ptrs,
 };
 
 use super::cost;
@@ -145,6 +145,7 @@ fn prefill_quant_ready(
             weight.layout,
             ResidentLayout::CachedInt8 { .. }
                 | ResidentLayout::RawK4 { .. }
+                | ResidentLayout::RawK6 { .. }
                 | ResidentLayout::RawQ4 { .. }
                 | ResidentLayout::RawTable {
                     format: TableFormat::Nq4 { .. } | TableFormat::Tq { .. },
@@ -3015,13 +3016,14 @@ impl<'a> Gemm<'a> {
                     )?;
                 }
             }
-            ResidentLayout::RawK4 { blocks_per_row } => {
+            ResidentLayout::RawK4 { blocks_per_row } | ResidentLayout::RawK6 { blocks_per_row } => {
+                let is_k6 = matches!(weight.layout, ResidentLayout::RawK6 { .. });
                 let super_scales = scales_of(weight)?;
                 let sub_scales = weight
                     .buffers
                     .sub_scales
                     .as_deref()
-                    .ok_or_else(|| shape(&weight.name, "k4 matrix has no sub scales"))?;
+                    .ok_or_else(|| shape(&weight.name, "k matrix has no sub scales"))?;
                 if self.hilo(
                     weight,
                     blocks_per_row,
@@ -3032,7 +3034,12 @@ impl<'a> Gemm<'a> {
                     if skip_quantise {
                         quant_reuse_next();
                     }
-                    quant_matvec_k4_batch_mma_hilo(
+                    let launch = if is_k6 {
+                        quant_matvec_k6_batch_mma_hilo
+                    } else {
+                        quant_matvec_k4_batch_mma_hilo
+                    };
+                    launch(
                         self.cuda,
                         primary,
                         super_scales,
@@ -3049,7 +3056,12 @@ impl<'a> Gemm<'a> {
                         blocks_per_row,
                     )?;
                 } else {
-                    quant_matvec_k4_batch(
+                    let launch = if is_k6 {
+                        quant_matvec_k6_batch
+                    } else {
+                        quant_matvec_k4_batch
+                    };
+                    launch(
                         self.cuda,
                         primary,
                         super_scales,
@@ -3326,7 +3338,8 @@ impl<'a> Gemm<'a> {
             ResidentLayout::CachedInt8 { blocks_per_row }
             | ResidentLayout::RawQ4 { blocks_per_row }
             | ResidentLayout::RawTable { blocks_per_row, .. }
-            | ResidentLayout::RawK4 { blocks_per_row } => blocks_per_row,
+            | ResidentLayout::RawK4 { blocks_per_row }
+            | ResidentLayout::RawK6 { blocks_per_row } => blocks_per_row,
             ResidentLayout::DenseF32 | ResidentLayout::DenseBf16 => return false,
         };
         self.hilo(

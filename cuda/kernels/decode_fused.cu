@@ -439,7 +439,7 @@ __global__ void df_embed_gather_kernel(float *__restrict__ out,
     const size_t blk = r * blocks_per_row + block;
     const int8_t code = static_cast<const int8_t *>(data)[blk * 32 + in_block];
     v = static_cast<float>(code) * static_cast<const float *>(scales)[blk];
-  } else {
+  } else if (format == 3) {
     const size_t blk = r * blocks_per_row + block;
     const size_t super_row = r * ((blocks_per_row + 7) / 8);
     const float super_scale = __half2float(
@@ -453,6 +453,25 @@ __global__ void df_embed_gather_kernel(float *__restrict__ out,
           static_cast<const uint8_t *>(data)[blk * 16 + (in_block >> 1)];
       const uint8_t nib = (in_block & 1) ? (packed >> 4) : (packed & 0x0F);
       const int code = nib < 8 ? static_cast<int>(nib) : static_cast<int>(nib) - 16;
+      v = static_cast<float>(code) * s;
+    }
+  } else {
+    const size_t blk = r * blocks_per_row + block;
+    const size_t super_row = r * ((blocks_per_row + 7) / 8);
+    const float super_scale = __half2float(
+        __ushort_as_half(static_cast<const uint16_t *>(scales)[super_row + block / 8]));
+    const uint8_t u6 = static_cast<const uint8_t *>(sub_scales)[blk] & 0x3F;
+    if (super_scale == 0.0f || u6 == 0) {
+      v = 0.0f;
+    } else {
+      const float s = super_scale * (static_cast<float>(u6) * (1.0f / 32.0f));
+      const uint8_t *qb = static_cast<const uint8_t *>(data) + blk * 24;
+      const int off = (in_block >> 2) * 3;
+      const uint32_t word = static_cast<uint32_t>(qb[off]) |
+                            (static_cast<uint32_t>(qb[off + 1]) << 8) |
+                            (static_cast<uint32_t>(qb[off + 2]) << 16);
+      const uint32_t raw6 = (word >> ((in_block & 3) * 6)) & 0x3Fu;
+      const int code = (raw6 & 32u) ? (static_cast<int>(raw6) - 64) : static_cast<int>(raw6);
       v = static_cast<float>(code) * s;
     }
   }
@@ -490,7 +509,7 @@ static int launch_decode_embed_gather(
     int format, const int *row_ptr, int row, int cols, int stride,
     int blocks_per_row, float multiplier, float mu_p, cudaStream_t stream) {
   if (!out || !data || (!row_ptr && row < 0) || cols <= 0 || format < 0 ||
-      format > 3 || (format >= 2 && !scales) || (format == 3 && !sub_scales))
+      format > 4 || (format >= 2 && !scales) || (format >= 3 && !sub_scales))
     return cudaErrorInvalidValue;
   df_embed_gather_kernel<<<(cols + 255) / 256, 256, 0, stream>>>(
       out, data, scales, sub_scales, format, row_ptr, row, cols, stride,

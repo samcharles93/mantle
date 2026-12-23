@@ -119,32 +119,70 @@ Requests run in a dynamic Main Slot (unloaded before loading a replacement, with
 
 ## Pack & quantise containers
 
+Pack a Hugging Face Safetensors directory into a single `.mcf` container (weights, `config.json`, tokenizer, chat template, and a BLAKE3 integrity manifest):
+
 ```sh
-# Pack a Hugging Face Safetensors directory into .mcf
-mantle pack --input /path/to/model --output /work/models/mcf/MyModel.mcf
-
-# Quantise an existing .mcf container (k4, k6, k3, k2, q8, gqN-G, nq4-G, tq-G, uq2..uq4, or mixed via --assignments)
-mantle quantize --input "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" \
-    --output /tmp/LFM3-1.7B.k4.mcf \
-    --method k4
-
-# Mixed-precision + GPTQ Hessian calibration pipeline
-mantle probe -m "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" \
-    --text-file cal.txt --tokens 4096 --chunk 256 --rows 128 \
-    --methods nq4-32,q8 \
-    --calibration-out /tmp/cal.safetensors \
-    --out /tmp/probe.json
-mantle allocate --probe /tmp/probe.json --budget-bytes 1153433600 \
-    --allow nq4-32,q8 \
-    --pin "model.embed_tokens.weight=q8" \
-    --out /tmp/alloc.json
-mantle quantize --input "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" \
-    --output /tmp/LFM3-1.7B.nq4-32-q8.mcf \
-    --assignments /tmp/alloc.json \
-    --calibration /tmp/cal.safetensors --damp 0.3 --act-order
+mantle pack /path/to/model /work/models/mcf/MyModel.mcf
 ```
 
-`probe` runs the sample text on the CPU by default. With a CUDA build, `--backend cuda` runs the forward pass on the GPU but keeps routed experts on the CPU by default. It copies selected projection inputs back in batches of up to 256 tokens without clearing context. Only `--chunk` resets context within a sample. Both backends support `--importance-out` and `--calibration-out` with the default output score.
+### Quantisation methods & CUDA VRAM
+
+| Method | Approx. size | Uses GPTQ / importance | Stacked MoE experts | CUDA VRAM layout |
+| :--- | :--- | :--- | :--- | :--- |
+| `q8` | ~8.5 bpw | No | Yes | Block int8 (`CachedInt8` ~9.0 bpw; `TableFormat::Q8` ~8.5 bpw for stacked experts) |
+| `k6` | ~6.5 bpw | No | No | Packed 6-bit (`RawK6`, ~6.31 bpw in VRAM) |
+| `nq4-32` / `nq4-64` / `nq4-128` | ~4.5 / 4.25 / 4.13 bpw | Yes | Yes | Packed 4-bit (`RawTable`) |
+| `k4` | ~4.31 bpw | No | No | Packed 4-bit (`RawK4`) |
+| `tc3-64` / `tc3-128` | ~3.25 / 3.13 bpw | Yes | Yes | Packed 3-bit FWHT trellis (`RawTable`) |
+| `tc2-64` / `tc2-128` | ~2.25 / 2.13 bpw | Yes | Yes | Packed 2-bit FWHT trellis (`RawTable`) |
+| `tq-64` / `tq-128` / `tq-256` | ~1.88 / 1.75 / 1.69 bpw | Yes | Yes | Packed ternary (`RawTable`) |
+| `gqN-G` | ~2..8 bpw | No | No | CPU-only (also produced when importing compressed-tensors checkpoints) |
+
+Only `nq4`, `tq`, and `tc` consume `--calibration` and `--importance`. Legacy `q4`, `k2`, `k3`, and `uq*` containers still load on CPU, but producing new ones is retired in favour of `k4`, `tc2-*`, `tc3-*`, `tq-*`, and `nq4-*`.
+
+### Single-command mixed-precision quantisation
+
+`mantle quantize --budget` runs activation probing, budget allocation, GPTQ calibration, integrity verification, and an optional `--compare` check in one command. On CUDA builds, `--backend` defaults to `auto` (runs probing and `--compare` on CUDA and falls back to CPU if unavailable):
+
+```sh
+mantle quantize "$MANTLE_MODELS_DIR/MyModel.mcf" "$MANTLE_MODELS_DIR/MyModel.tc3-nq4-q8.mcf" \
+    --budget 2.5GiB \
+    --methods tc3-64,nq4-32,k6,q8 \
+    --calibrate --act-order \
+    --corpus mixed --calib-tokens 2048 --calib-chunk 256 --calib-rows 128 \
+    --save-calibration ./cal-out \
+    --compare
+```
+
+For uniform quantisation without a budget:
+
+```sh
+mantle quantize "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" ./LFM3-1.7B.k6.mcf --method k6
+```
+
+### Explicit 3-step pipeline (reusable captures, `--score kl`, Stage-2 refinement)
+
+Use the engine tools (`probe`, `allocate`, `quantize`) when you want reusable row captures, `--score kl`, or Stage-2 joint-KL swaps:
+
+```sh
+mantle probe -m "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" \
+    --corpus mixed --tokens 4096 --chunk 256 --rows 128 \
+    --methods tc2-64,tc3-64,nq4-32,nq4-64,k6,q8 \
+    --importance-out ./cal/importance.safetensors \
+    --calibration-out ./cal/cal.safetensors \
+    --capture-out ./cal/rows.safetensors \
+    --out ./cal/probe.json
+mantle allocate ./cal/probe.json ./cal/alloc.json \
+    --model "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" \
+    --budget 1.1GiB \
+    --pin "model.embed_tokens.weight=q8"
+mantle quantize "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" ./LFM3-1.7B.mixed.mcf \
+    --assignments ./cal/alloc.json \
+    --importance ./cal/importance.safetensors \
+    --calibration ./cal/cal.safetensors --damp 0.3 --act-order
+```
+
+`probe`, `compare`, and `allocate --refine-backend` default `--backend` to `auto`, using CUDA when built with CUDA and falling back to CPU otherwise (pass `--backend cpu` or `--backend cuda` to override). On CUDA, `probe` keeps routed experts on the CPU by default and copies selected projection inputs back in batches of up to 256 tokens without clearing context. Only `--chunk` resets context within a sample. Both backends support `--importance-out` and `--calibration-out` with the default output score.
 
 With output scoring, `probe` saves requested importance and calibration files
 before scoring starts. Add `--capture-out rows.safetensors` to save sampled
@@ -154,7 +192,7 @@ forward pass, use the same source MCF:
 
 ```sh
 mantle probe -m "$MANTLE_MODELS_DIR/LFM3-1.7B.mcf" \
-    --capture-in rows.safetensors --methods nq4-32,nq4-64,q8 --out rescored.json
+    --capture-in rows.safetensors --methods tc3-64,nq4-32,nq4-64,k6,q8 --out rescored.json
 ```
 
 Replay runs on the CPU and starts scoring from the first tensor. It doesn't
@@ -162,7 +200,7 @@ need the text, tokenizer or CUDA. Pass `--calibration` or `--importance`
 explicitly to score with external statistics. Neither file alone contains
 the sampled rows. Treat the row file as sensitive as the original text.
 
-For floating-point stacked experts, `--backend cuda --capture-precision q8` converts
+For floating-point stacked experts, `--capture-precision q8` (on CUDA) converts
 as many complete expert layers as fit in free VRAM after reserving space for
 execution. Each cached layer runs both expert projections on CUDA with temporary
 block-int8 weights. Uncached layers run on the CPU at source precision. The CPU
@@ -174,6 +212,13 @@ original weights. No intermediate MCF is written.
 `probe` scores every weight (2-D matrices and rank-3 stacked experts) under each method on the inputs it actually received. `--rows` sets how many inputs each weight keeps, sampled evenly across the whole text, so a longer sample helps every weight and not just the rarely picked experts. In a mixture-of-experts model, an expert the router never picks on the sample is scored on *off-route* inputs instead, meaning the inputs it would have received had it been picked, and the table lists those tensors under `off_route`. A tensor the forward pass never reaches at all is left out of the table, and `allocate` assigns it from its architecture role (or `--default` with `--no-arch-defaults`).
 
 That score only sees a matrix's own output, not what the error does further down the model, so it can rank a sensitive tensor such as the output head as cheap. `--score kl` measures the whole model instead: for each matrix and method, it quantises just that matrix and records the KL divergence from the unquantised model, exactly as `compare` would on that container. It costs one forward pass per candidate, so narrow it with `--tensors` on a big model. All experts of one layer and role count as one entry unless you pass `--per-expert`. `allocate` uses the KL column when the table has one.
+
+To verify actual VRAM residency and pair quantised weights with low-VRAM KV cache options, inspect the runtime plan:
+
+```sh
+mantle run ./MyModel.tc3-nq4-q8.mcf --cache-type q8 --show-plan -n 1 "Hello"
+# Other KV options on CUDA: --cache-type fp4 (-ct fp4), or --specache for long context on 4 GiB GPUs
+```
 
 ## Verify & sign containers
 

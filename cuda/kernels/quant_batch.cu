@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <type_traits>
 #include "mma_utils.h"
+#include "k6_dot.h"
 #include "table_format.h"
 
 // Batched quantized matvec (GEMM) kernels supporting three on-device weight
@@ -58,7 +59,19 @@ struct K4RawWeights {
     int superBlocksPerRow;
 };
 
+struct K6RawWeights {
+    const uint8_t* q;
+    const uint16_t* superScales;
+    const uint8_t* subScales;
+    int superBlocksPerRow;
+};
+
 struct Q4RawWeights {
+    const uint8_t* q;
+    const uint16_t* scalesF16;
+};
+
+struct Q8TableRawWeights {
     const uint8_t* q;
     const uint16_t* scalesF16;
 };
@@ -179,7 +192,11 @@ constexpr bool kRawPacked = false;
 template <>
 constexpr bool kRawPacked<K4RawWeights> = true;
 template <>
+constexpr bool kRawPacked<K6RawWeights> = true;
+template <>
 constexpr bool kRawPacked<Q4RawWeights> = true;
+template <>
+constexpr bool kRawPacked<Q8TableRawWeights> = true;
 template <>
 constexpr bool kRawPacked<Nq4RawWeights> = true;
 template <>
@@ -206,12 +223,38 @@ __device__ __forceinline__ bool qb_fetch_block(const K4RawWeights& W, int row, i
     return true;
 }
 
+__device__ __forceinline__ bool qb_fetch_block(const K6RawWeights& W, int row, int gb, int blocksPerRow, float& scale, uint4& lo, uint4& hi) {
+    const size_t blk = (size_t)row * blocksPerRow + gb;
+    const uint8_t u6 = __ldg(W.subScales + blk) & 0x3Fu;
+    const float super = qb_f16_to_f32(__ldg(W.superScales + (size_t)row * W.superBlocksPerRow + (gb >> 3)));
+    if (super == 0.0f || u6 == 0) return false;
+    scale = super * (static_cast<float>(u6) * (1.0f / 32.0f));
+    const uint2* p = reinterpret_cast<const uint2*>(W.q + blk * QD_K6_BLOCK_BYTES);
+    const uint2 v0 = __ldg(p);
+    const uint2 v1 = __ldg(p + 1);
+    const uint2 v2 = __ldg(p + 2);
+    lo = qd_k6_unpack16(v0.x, v0.y, v1.x);
+    hi = qd_k6_unpack16(v1.y, v2.x, v2.y);
+    return true;
+}
+
 __device__ __forceinline__ bool qb_fetch_block(const Q4RawWeights& W, int row, int gb, int blocksPerRow, float& scale, uint4& lo, uint4& hi) {
     const size_t blk = (size_t)row * blocksPerRow + gb;
     const float sc = qb_f16_to_f32(__ldg(W.scalesF16 + blk));
     if (sc == 0.0f) return false;
     scale = sc;
     qb_unpack_block4_pair(W.q + blk * 16, lo, hi);
+    return true;
+}
+
+__device__ __forceinline__ bool qb_fetch_block(const Q8TableRawWeights& W, int row, int gb, int blocksPerRow, float& scale, uint4& lo, uint4& hi) {
+    const size_t blk = (size_t)row * blocksPerRow + gb;
+    const float sc = qb_f16_to_f32(__ldg(W.scalesF16 + blk));
+    if (sc == 0.0f) return false;
+    scale = sc;
+    const uint4* p = reinterpret_cast<const uint4*>(W.q + blk * 32);
+    lo = __ldg(p);
+    hi = __ldg(p + 1);
     return true;
 }
 
@@ -274,6 +317,30 @@ __device__ __forceinline__ bool qb_raw_finish(const K4RawWeights&, const QbRawBl
     return true;
 }
 
+__device__ __forceinline__ QbRawBlock qb_raw_load(const K6RawWeights& W, int row, int gb, int blocksPerRow) {
+    const size_t blk = (size_t)row * blocksPerRow + gb;
+    const uint2* p = reinterpret_cast<const uint2*>(W.q + blk * QD_K6_BLOCK_BYTES);
+    const uint2 v0 = __ldg(p);
+    const uint2 v1 = __ldg(p + 1);
+    const uint2 v2 = __ldg(p + 2);
+    QbRawBlock r;
+    r.a = make_uint4(v0.x, v0.y, v1.x, v1.y);
+    r.b = make_uint4(v2.x, v2.y, 0, 0);
+    r.meta = (uint32_t)(__ldg(W.subScales + blk) & 0x3Fu) |
+             ((uint32_t)__ldg(W.superScales + (size_t)row * W.superBlocksPerRow + (gb >> 3)) << 8);
+    return r;
+}
+
+__device__ __forceinline__ bool qb_raw_finish(const K6RawWeights&, const QbRawBlock& r, float& scale, uint4& lo, uint4& hi) {
+    const uint32_t u6 = r.meta & 0xFFu;
+    const float super = qb_f16_to_f32((uint16_t)(r.meta >> 8));
+    if (super == 0.0f || u6 == 0) return false;
+    scale = super * (static_cast<float>(u6) * (1.0f / 32.0f));
+    lo = qd_k6_unpack16(r.a.x, r.a.y, r.a.z);
+    hi = qd_k6_unpack16(r.a.w, r.b.x, r.b.y);
+    return true;
+}
+
 __device__ __forceinline__ QbRawBlock qb_raw_load(const Q4RawWeights& W, int row, int gb, int blocksPerRow) {
     const size_t blk = (size_t)row * blocksPerRow + gb;
     QbRawBlock r;
@@ -288,6 +355,25 @@ __device__ __forceinline__ bool qb_raw_finish(const Q4RawWeights&, const QbRawBl
     if (sc == 0.0f) return false;
     scale = sc;
     qb_unpack_block4_levels(r.a, lo, hi);
+    return true;
+}
+
+__device__ __forceinline__ QbRawBlock qb_raw_load(const Q8TableRawWeights& W, int row, int gb, int blocksPerRow) {
+    const size_t blk = (size_t)row * blocksPerRow + gb;
+    const uint4* p = reinterpret_cast<const uint4*>(W.q + blk * 32);
+    QbRawBlock r;
+    r.a = __ldg(p);
+    r.b = __ldg(p + 1);
+    r.meta = __ldg(W.scalesF16 + blk);
+    return r;
+}
+
+__device__ __forceinline__ bool qb_raw_finish(const Q8TableRawWeights&, const QbRawBlock& r, float& scale, uint4& lo, uint4& hi) {
+    const float sc = qb_f16_to_f32((uint16_t)r.meta);
+    if (sc == 0.0f) return false;
+    scale = sc;
+    lo = r.a;
+    hi = r.b;
     return true;
 }
 
@@ -2617,7 +2703,48 @@ __host__ int mantleCudaQuantMatVecCachedBatchMMAHilo(
     return launchBatchMMAHilo(CachedInt8Weights{q, scales}, q, x, xq, xsc, xq2, xsc2, y, rows, n, cols, blocksPerRow, stream);
 }
 
-// --- Raw K4 batched launchers ---
+} // extern "C"
+
+template <typename KWeights>
+static int launchKBatchF32(const uint8_t* qData, const uint16_t* superScalesF16, const uint8_t* subScales,
+                           const float* x, float* y, int rows, int n, int cols, int blocksPerRow, cudaStream_t stream) {
+    if (!qData || !superScalesF16 || !subScales || !x || !y || rows <= 0 || n <= 0 || cols <= 0 || blocksPerRow <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    return launchBatchF32(KWeights{qData, superScalesF16, subScales, (blocksPerRow + 7) / 8}, x, y, rows, n, cols, blocksPerRow, stream);
+}
+
+template <typename KWeights>
+static int launchKBatchDp4a(const uint8_t* qData, const uint16_t* superScalesF16, const uint8_t* subScales,
+                            const float* x, int8_t* xq, float* xsc, float* y, int rows, int n, int cols, int blocksPerRow, cudaStream_t stream) {
+    if (!qData || !superScalesF16 || !subScales || !x || !xq || !xsc || !y || rows <= 0 || n <= 0 || cols <= 0 || blocksPerRow <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    return launchBatchDp4a(KWeights{qData, superScalesF16, subScales, (blocksPerRow + 7) / 8}, x, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
+}
+
+template <typename KWeights>
+static int launchKBatchMMA(const uint8_t* qData, const uint16_t* superScalesF16, const uint8_t* subScales,
+                           const float* x, int8_t* xq, float* xsc, float* y, int rows, int n, int cols, int blocksPerRow, cudaStream_t stream) {
+    if (!qData || !superScalesF16 || !subScales || !x || !xq || !xsc || !y || rows <= 0 || n <= 0 || cols <= 0 || blocksPerRow <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    return launchBatchMMA(KWeights{qData, superScalesF16, subScales, (blocksPerRow + 7) / 8}, qData, x, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
+}
+
+template <typename KWeights>
+static int launchKBatchMMAHilo(const uint8_t* qData, const uint16_t* superScalesF16, const uint8_t* subScales,
+                               const float* x, int8_t* xq, float* xsc, int8_t* xq2, float* xsc2, float* y, int rows, int n, int cols, int blocksPerRow, cudaStream_t stream) {
+    if (!qData || !superScalesF16 || !subScales || !x || !xq || !xsc || (xq2 == nullptr) != (xsc2 == nullptr) || !y ||
+        rows <= 0 || n <= 0 || cols <= 0 || blocksPerRow <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    return launchBatchMMAHilo(KWeights{qData, superScalesF16, subScales, (blocksPerRow + 7) / 8}, qData, x, xq, xsc, xq2, xsc2, y, rows, n, cols, blocksPerRow, stream);
+}
+
+extern "C" {
+
+// --- Raw K4 / K6 batched launchers ---
 
 __host__ int mantleCudaQuantMatVecK4Batch(
     const uint8_t* qData,
@@ -2631,11 +2758,7 @@ __host__ int mantleCudaQuantMatVecK4Batch(
     int blocksPerRow,
     cudaStream_t stream
 ) {
-    if (!qData || !superScalesF16 || !subScales || !x || !y || rows <= 0 || n <= 0 || cols <= 0 || blocksPerRow <= 0) {
-        return cudaErrorInvalidValue;
-    }
-    const K4RawWeights W{qData, superScalesF16, subScales, (blocksPerRow + 7) / 8};
-    return launchBatchF32(W, x, y, rows, n, cols, blocksPerRow, stream);
+    return launchKBatchF32<K4RawWeights>(qData, superScalesF16, subScales, x, y, rows, n, cols, blocksPerRow, stream);
 }
 
 __host__ int mantleCudaQuantMatVecK4BatchDp4a(
@@ -2652,11 +2775,7 @@ __host__ int mantleCudaQuantMatVecK4BatchDp4a(
     int blocksPerRow,
     cudaStream_t stream
 ) {
-    if (!qData || !superScalesF16 || !subScales || !x || !xq || !xsc || !y || rows <= 0 || n <= 0 || cols <= 0 || blocksPerRow <= 0) {
-        return cudaErrorInvalidValue;
-    }
-    const K4RawWeights W{qData, superScalesF16, subScales, (blocksPerRow + 7) / 8};
-    return launchBatchDp4a(W, x, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
+    return launchKBatchDp4a<K4RawWeights>(qData, superScalesF16, subScales, x, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
 }
 
 __host__ int mantleCudaQuantMatVecK4BatchMMA(
@@ -2673,11 +2792,7 @@ __host__ int mantleCudaQuantMatVecK4BatchMMA(
     int blocksPerRow,
     cudaStream_t stream
 ) {
-    if (!qData || !superScalesF16 || !subScales || !x || !xq || !xsc || !y || rows <= 0 || n <= 0 || cols <= 0 || blocksPerRow <= 0) {
-        return cudaErrorInvalidValue;
-    }
-    const K4RawWeights W{qData, superScalesF16, subScales, (blocksPerRow + 7) / 8};
-    return launchBatchMMA(W, qData, x, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
+    return launchKBatchMMA<K4RawWeights>(qData, superScalesF16, subScales, x, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
 }
 
 __host__ int mantleCudaQuantMatVecK4BatchMMAHilo(
@@ -2696,12 +2811,75 @@ __host__ int mantleCudaQuantMatVecK4BatchMMAHilo(
     int blocksPerRow,
     cudaStream_t stream
 ) {
-    if (!qData || !superScalesF16 || !subScales || !x || !xq || !xsc || (xq2 == nullptr) != (xsc2 == nullptr) || !y ||
-        rows <= 0 || n <= 0 || cols <= 0 || blocksPerRow <= 0) {
-        return cudaErrorInvalidValue;
-    }
-    const K4RawWeights W{qData, superScalesF16, subScales, (blocksPerRow + 7) / 8};
-    return launchBatchMMAHilo(W, qData, x, xq, xsc, xq2, xsc2, y, rows, n, cols, blocksPerRow, stream);
+    return launchKBatchMMAHilo<K4RawWeights>(qData, superScalesF16, subScales, x, xq, xsc, xq2, xsc2, y, rows, n, cols, blocksPerRow, stream);
+}
+
+__host__ int mantleCudaQuantMatVecK6Batch(
+    const uint8_t* qData,
+    const uint16_t* superScalesF16,
+    const uint8_t* subScales,
+    const float* x,
+    float* y,
+    int rows,
+    int n,
+    int cols,
+    int blocksPerRow,
+    cudaStream_t stream
+) {
+    return launchKBatchF32<K6RawWeights>(qData, superScalesF16, subScales, x, y, rows, n, cols, blocksPerRow, stream);
+}
+
+__host__ int mantleCudaQuantMatVecK6BatchDp4a(
+    const uint8_t* qData,
+    const uint16_t* superScalesF16,
+    const uint8_t* subScales,
+    const float* x,
+    int8_t* xq,
+    float* xsc,
+    float* y,
+    int rows,
+    int n,
+    int cols,
+    int blocksPerRow,
+    cudaStream_t stream
+) {
+    return launchKBatchDp4a<K6RawWeights>(qData, superScalesF16, subScales, x, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
+}
+
+__host__ int mantleCudaQuantMatVecK6BatchMMA(
+    const uint8_t* qData,
+    const uint16_t* superScalesF16,
+    const uint8_t* subScales,
+    const float* x,
+    int8_t* xq,
+    float* xsc,
+    float* y,
+    int rows,
+    int n,
+    int cols,
+    int blocksPerRow,
+    cudaStream_t stream
+) {
+    return launchKBatchMMA<K6RawWeights>(qData, superScalesF16, subScales, x, xq, xsc, y, rows, n, cols, blocksPerRow, stream);
+}
+
+__host__ int mantleCudaQuantMatVecK6BatchMMAHilo(
+    const uint8_t* qData,
+    const uint16_t* superScalesF16,
+    const uint8_t* subScales,
+    const float* x,
+    int8_t* xq,
+    float* xsc,
+    int8_t* xq2,
+    float* xsc2,
+    float* y,
+    int rows,
+    int n,
+    int cols,
+    int blocksPerRow,
+    cudaStream_t stream
+) {
+    return launchKBatchMMAHilo<K6RawWeights>(qData, superScalesF16, subScales, x, xq, xsc, xq2, xsc2, y, rows, n, cols, blocksPerRow, stream);
 }
 
 // --- Raw Q4 batched launchers ---
@@ -2810,6 +2988,9 @@ static int withTableWeights(const uint8_t* qData, const uint16_t* scalesBf16, in
     }
     if (format == TABLE_TC3) {
         return launch(TcRawWeights<3>{qData, scalesBf16, groupsPerRow, groupShift, (blocksPerRow + 1) >> 1});
+    }
+    if (format == TABLE_Q8) {
+        return launch(Q8TableRawWeights{qData, scalesBf16});
     }
     return launch(Nq4RawWeights{qData, scalesBf16, groupsPerRow, groupShift});
 }

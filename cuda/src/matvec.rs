@@ -207,7 +207,7 @@ fn check_cached_layout(
     require(operation, scales, scale_elems, "scales")
 }
 
-fn check_k4_layout(
+fn check_k_layout(
     operation: &'static str,
     q_data: &DeviceBuffer,
     super_scales: &DeviceBuffer,
@@ -215,6 +215,7 @@ fn check_k4_layout(
     rows: usize,
     cols: usize,
     blocks_per_row: usize,
+    block_bytes: usize,
 ) -> Result<(), CudaError> {
     let blocks = rows
         .checked_mul(blocks_per_row)
@@ -235,9 +236,51 @@ fn check_k4_layout(
     require_dtype(operation, q_data, DType::U8, "q_data")?;
     require_dtype(operation, super_scales, DType::F16, "super_scales")?;
     require_dtype(operation, sub_scales, DType::U8, "sub_scales")?;
-    require(operation, q_data, blocks * 16, "q_data")?;
+    require(operation, q_data, blocks * block_bytes, "q_data")?;
     require(operation, super_scales, super_count, "super_scales")?;
     require(operation, sub_scales, blocks, "sub_scales")
+}
+
+fn check_k4_layout(
+    operation: &'static str,
+    q_data: &DeviceBuffer,
+    super_scales: &DeviceBuffer,
+    sub_scales: &DeviceBuffer,
+    rows: usize,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    check_k_layout(
+        operation,
+        q_data,
+        super_scales,
+        sub_scales,
+        rows,
+        cols,
+        blocks_per_row,
+        16,
+    )
+}
+
+fn check_k6_layout(
+    operation: &'static str,
+    q_data: &DeviceBuffer,
+    super_scales: &DeviceBuffer,
+    sub_scales: &DeviceBuffer,
+    rows: usize,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    check_k_layout(
+        operation,
+        q_data,
+        super_scales,
+        sub_scales,
+        rows,
+        cols,
+        blocks_per_row,
+        24,
+    )
 }
 
 /// Layout check shared by the packed 4-bit formats whose scales are one
@@ -682,11 +725,141 @@ pub fn quant_decode_dp4a_multi_split(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn quant_decode_k_dp4a(
+    cuda: &Cuda,
+    op: &'static str,
+    block_bytes: usize,
+    q_data: &DeviceBuffer,
+    super_scales_f16: &DeviceBuffer,
+    sub_scales: &DeviceBuffer,
+    xq: &DeviceBuffer,
+    xs: &DeviceBuffer,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    blocks_per_row: usize,
+    cols: usize,
+) -> Result<(), CudaError> {
+    check_k_layout(
+        op,
+        q_data,
+        super_scales_f16,
+        sub_scales,
+        rows,
+        cols,
+        blocks_per_row,
+        block_bytes,
+    )?;
+    require_dtype(op, xq, DType::I8, "xq")?;
+    require_dtype(op, xs, DType::F32, "xs")?;
+    require(op, xq, blocks_per_row * 32, "xq")?;
+    require(op, xs, blocks_per_row, "xs")?;
+    require(op, y, rows, "y")?;
+    let launch = if block_bytes == 24 {
+        ffi::mantleCudaQuantDecodeK6Dp4a
+    } else {
+        ffi::mantleCudaQuantDecodeK4Dp4a
+    };
+    // SAFETY: weight layout and quantized activation lengths are validated
+    // above and the stream is live.
+    check(
+        unsafe {
+            launch(
+                q_data.u8_const(op)?,
+                super_scales_f16.u16_const(op)?,
+                sub_scales.u8_const(op)?,
+                xq.i8_const(op)?,
+                xs.f32_const(op)?,
+                y.f32_ptr(op)?,
+                dim(op, "rows", rows)?,
+                dim(op, "blocks_per_row", blocks_per_row)?,
+                dim(op, "cols", cols)?,
+                cuda.sm_count() as i32,
+                cuda.stream,
+            )
+        },
+        op,
+    )
+}
+
+fn quant_decode_k_dp4a_multi(
+    cuda: &Cuda,
+    op: &'static str,
+    block_bytes: usize,
+    segments: &mut [QuantK4Segment<'_>],
+    xq: &DeviceBuffer,
+    xs: &DeviceBuffer,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    if segments.is_empty() || segments.len() > MAX_DECODE_SEGS {
+        return Err(CudaError::invalid(op, "segments must hold 1..=6 entries"));
+    }
+    for segment in segments.iter() {
+        check_k_layout(
+            op,
+            segment.q,
+            segment.super_scales,
+            segment.sub_scales,
+            segment.rows,
+            cols,
+            blocks_per_row,
+            block_bytes,
+        )?;
+        require(op, segment.y, segment.rows, "segment.y")?;
+    }
+    require_dtype(op, xq, DType::I8, "xq")?;
+    require_dtype(op, xs, DType::F32, "xs")?;
+    require(op, xq, blocks_per_row * 32, "xq")?;
+    require(op, xs, blocks_per_row, "xs")?;
+
+    let mut q_ptrs = [std::ptr::null(); MAX_DECODE_SEGS];
+    let mut sup_ptrs = [std::ptr::null(); MAX_DECODE_SEGS];
+    let mut sub_ptrs = [std::ptr::null(); MAX_DECODE_SEGS];
+    let mut y_ptrs = [std::ptr::null_mut(); MAX_DECODE_SEGS];
+    let mut row_counts = [0i32; MAX_DECODE_SEGS];
+    for (index, segment) in segments.iter().enumerate() {
+        q_ptrs[index] = segment.q.u8_const(op)?;
+        sup_ptrs[index] = segment.super_scales.u16_const(op)?;
+        sub_ptrs[index] = segment.sub_scales.u8_const(op)?;
+        y_ptrs[index] = segment.y.f32_ptr(op)?;
+        row_counts[index] = dim(op, "segment.rows", segment.rows)?;
+    }
+    let launch = if block_bytes == 24 {
+        ffi::mantleCudaQuantDecodeK6Dp4aMulti
+    } else {
+        ffi::mantleCudaQuantDecodeK4Dp4aMulti
+    };
+    // SAFETY: every populated segment covers its declared K4/K6 shape, unused
+    // slots are null and excluded by `n_segs`, pointer arrays outlive the call,
+    // and the stream is live.
+    check(
+        unsafe {
+            launch(
+                q_ptrs.as_ptr(),
+                sup_ptrs.as_ptr(),
+                sub_ptrs.as_ptr(),
+                y_ptrs.as_ptr(),
+                row_counts.as_ptr(),
+                count(op, "n_segs", segments.len())?,
+                xq.i8_const(op)?,
+                xs.f32_const(op)?,
+                dim(op, "cols", cols)?,
+                dim(op, "blocks_per_row", blocks_per_row)?,
+                cuda.sm_count() as i32,
+                cuda.stream,
+            )
+        },
+        op,
+    )
+}
+
 /// `y = W * x` on raw-K4 weights with a pre-quantized int8 activation (`__dp4a`).
 ///
 /// Shares the ADR-010 numeric contract with [`quant_decode_dp4a`]: activations
 /// are quantized per 32-element block and integer dots are exact, while the
 /// float scale fold differs in summation order from [`quant_matvec_k4`].
+#[allow(clippy::too_many_arguments)]
 pub fn quant_decode_k4_dp4a(
     cuda: &Cuda,
     q_data: &DeviceBuffer,
@@ -699,40 +872,19 @@ pub fn quant_decode_k4_dp4a(
     blocks_per_row: usize,
     cols: usize,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaQuantDecodeK4Dp4a";
-    check_k4_layout(
-        OP,
+    quant_decode_k_dp4a(
+        cuda,
+        "mantleCudaQuantDecodeK4Dp4a",
+        16,
         q_data,
         super_scales_f16,
         sub_scales,
+        xq,
+        xs,
+        y,
         rows,
-        cols,
         blocks_per_row,
-    )?;
-    require_dtype(OP, xq, DType::I8, "xq")?;
-    require_dtype(OP, xs, DType::F32, "xs")?;
-    require(OP, xq, blocks_per_row * 32, "xq")?;
-    require(OP, xs, blocks_per_row, "xs")?;
-    require(OP, y, rows, "y")?;
-    // SAFETY: K4 weight layout and quantized activation lengths are validated
-    // above and the stream is live.
-    check(
-        unsafe {
-            ffi::mantleCudaQuantDecodeK4Dp4a(
-                q_data.u8_const(OP)?,
-                super_scales_f16.u16_const(OP)?,
-                sub_scales.u8_const(OP)?,
-                xq.i8_const(OP)?,
-                xs.f32_const(OP)?,
-                y.f32_ptr(OP)?,
-                dim(OP, "rows", rows)?,
-                dim(OP, "blocks_per_row", blocks_per_row)?,
-                dim(OP, "cols", cols)?,
-                cuda.sm_count() as i32,
-                cuda.stream,
-            )
-        },
-        OP,
+        cols,
     )
 }
 
@@ -746,60 +898,67 @@ pub fn quant_decode_k4_dp4a_multi(
     cols: usize,
     blocks_per_row: usize,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaQuantDecodeK4Dp4aMulti";
-    if segments.is_empty() || segments.len() > MAX_DECODE_SEGS {
-        return Err(CudaError::invalid(OP, "segments must hold 1..=6 entries"));
-    }
-    for segment in segments.iter() {
-        check_k4_layout(
-            OP,
-            segment.q,
-            segment.super_scales,
-            segment.sub_scales,
-            segment.rows,
-            cols,
-            blocks_per_row,
-        )?;
-        require(OP, segment.y, segment.rows, "segment.y")?;
-    }
-    require_dtype(OP, xq, DType::I8, "xq")?;
-    require_dtype(OP, xs, DType::F32, "xs")?;
-    require(OP, xq, blocks_per_row * 32, "xq")?;
-    require(OP, xs, blocks_per_row, "xs")?;
+    quant_decode_k_dp4a_multi(
+        cuda,
+        "mantleCudaQuantDecodeK4Dp4aMulti",
+        16,
+        segments,
+        xq,
+        xs,
+        cols,
+        blocks_per_row,
+    )
+}
 
-    let mut q_ptrs = [std::ptr::null(); MAX_DECODE_SEGS];
-    let mut sup_ptrs = [std::ptr::null(); MAX_DECODE_SEGS];
-    let mut sub_ptrs = [std::ptr::null(); MAX_DECODE_SEGS];
-    let mut y_ptrs = [std::ptr::null_mut(); MAX_DECODE_SEGS];
-    let mut row_counts = [0i32; MAX_DECODE_SEGS];
-    for (index, segment) in segments.iter().enumerate() {
-        q_ptrs[index] = segment.q.u8_const(OP)?;
-        sup_ptrs[index] = segment.super_scales.u16_const(OP)?;
-        sub_ptrs[index] = segment.sub_scales.u8_const(OP)?;
-        y_ptrs[index] = segment.y.f32_ptr(OP)?;
-        row_counts[index] = dim(OP, "segment.rows", segment.rows)?;
-    }
-    // SAFETY: every populated segment covers its declared K4 shape, unused
-    // slots are null and excluded by `n_segs`, pointer arrays outlive the call,
-    // and the stream is live.
-    check(
-        unsafe {
-            ffi::mantleCudaQuantDecodeK4Dp4aMulti(
-                q_ptrs.as_ptr(),
-                sup_ptrs.as_ptr(),
-                sub_ptrs.as_ptr(),
-                y_ptrs.as_ptr(),
-                row_counts.as_ptr(),
-                count(OP, "n_segs", segments.len())?,
-                xq.i8_const(OP)?,
-                xs.f32_const(OP)?,
-                dim(OP, "cols", cols)?,
-                dim(OP, "blocks_per_row", blocks_per_row)?,
-                cuda.sm_count() as i32,
-                cuda.stream,
-            )
-        },
-        OP,
+/// `y = W * x` on raw-K6 weights with a pre-quantized int8 activation (`__dp4a`).
+#[allow(clippy::too_many_arguments)]
+pub fn quant_decode_k6_dp4a(
+    cuda: &Cuda,
+    q_data: &DeviceBuffer,
+    super_scales_f16: &DeviceBuffer,
+    sub_scales: &DeviceBuffer,
+    xq: &DeviceBuffer,
+    xs: &DeviceBuffer,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    blocks_per_row: usize,
+    cols: usize,
+) -> Result<(), CudaError> {
+    quant_decode_k_dp4a(
+        cuda,
+        "mantleCudaQuantDecodeK6Dp4a",
+        24,
+        q_data,
+        super_scales_f16,
+        sub_scales,
+        xq,
+        xs,
+        y,
+        rows,
+        blocks_per_row,
+        cols,
+    )
+}
+
+/// Multi-segment variant of [`quant_decode_k6_dp4a`]: up to six raw-K6
+/// matrices share one pre-quantized activation in a single kernel launch.
+pub fn quant_decode_k6_dp4a_multi(
+    cuda: &Cuda,
+    segments: &mut [QuantK4Segment<'_>],
+    xq: &DeviceBuffer,
+    xs: &DeviceBuffer,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    quant_decode_k_dp4a_multi(
+        cuda,
+        "mantleCudaQuantDecodeK6Dp4aMulti",
+        24,
+        segments,
+        xq,
+        xs,
+        cols,
+        blocks_per_row,
     )
 }
 
@@ -935,9 +1094,11 @@ pub fn quant_matvec_q4(
     )
 }
 
-/// `y = W * x` for the raw K4 layout with `f32` activations.
-pub fn quant_matvec_k4(
+#[allow(clippy::too_many_arguments)]
+fn quant_matvec_k_f32(
     cuda: &Cuda,
+    op: &'static str,
+    block_bytes: usize,
     q_data: &DeviceBuffer,
     super_scales_f16: &DeviceBuffer,
     sub_scales: &DeviceBuffer,
@@ -947,31 +1108,36 @@ pub fn quant_matvec_k4(
     blocks_per_row: usize,
     cols: usize,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaQuantMatVecK4F32";
-    check_k4_layout(
-        OP,
+    check_k_layout(
+        op,
         q_data,
         super_scales_f16,
         sub_scales,
         rows,
         cols,
         blocks_per_row,
+        block_bytes,
     )?;
-    require(OP, x, cols, "x")?;
-    require(OP, y, rows, "y")?;
-    let rows_cuda = dim(OP, "rows", rows)?;
-    let bpr_cuda = dim(OP, "blocks_per_row", blocks_per_row)?;
-    let cols_cuda = dim(OP, "cols", cols)?;
-    let q_ptr = q_data.u8_const(OP)?;
-    let super_ptr = super_scales_f16.u16_const(OP)?;
-    let sub_ptr = sub_scales.u8_const(OP)?;
-    let x_ptr = x.f32_const(OP)?;
-    let y_ptr = y.f32_ptr(OP)?;
-    // SAFETY: the K4 layout and activation lengths are checked above and the
+    require(op, x, cols, "x")?;
+    require(op, y, rows, "y")?;
+    let rows_cuda = dim(op, "rows", rows)?;
+    let bpr_cuda = dim(op, "blocks_per_row", blocks_per_row)?;
+    let cols_cuda = dim(op, "cols", cols)?;
+    let q_ptr = q_data.u8_const(op)?;
+    let super_ptr = super_scales_f16.u16_const(op)?;
+    let sub_ptr = sub_scales.u8_const(op)?;
+    let x_ptr = x.f32_const(op)?;
+    let y_ptr = y.f32_ptr(op)?;
+    let launch = if block_bytes == 24 {
+        ffi::mantleCudaQuantMatVecK6F32
+    } else {
+        ffi::mantleCudaQuantMatVecK4F32
+    };
+    // SAFETY: the K4/K6 layout and activation lengths are checked above and the
     // stream is live.
     check(
         unsafe {
-            ffi::mantleCudaQuantMatVecK4F32(
+            launch(
                 q_ptr,
                 super_ptr,
                 sub_ptr,
@@ -983,7 +1149,63 @@ pub fn quant_matvec_k4(
                 cuda.stream,
             )
         },
-        OP,
+        op,
+    )
+}
+
+/// `y = W * x` for the raw K4 layout with `f32` activations.
+#[allow(clippy::too_many_arguments)]
+pub fn quant_matvec_k4(
+    cuda: &Cuda,
+    q_data: &DeviceBuffer,
+    super_scales_f16: &DeviceBuffer,
+    sub_scales: &DeviceBuffer,
+    x: &DeviceBuffer,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    blocks_per_row: usize,
+    cols: usize,
+) -> Result<(), CudaError> {
+    quant_matvec_k_f32(
+        cuda,
+        "mantleCudaQuantMatVecK4F32",
+        16,
+        q_data,
+        super_scales_f16,
+        sub_scales,
+        x,
+        y,
+        rows,
+        blocks_per_row,
+        cols,
+    )
+}
+
+/// `y = W * x` for the raw K6 layout with `f32` activations.
+#[allow(clippy::too_many_arguments)]
+pub fn quant_matvec_k6(
+    cuda: &Cuda,
+    q_data: &DeviceBuffer,
+    super_scales_f16: &DeviceBuffer,
+    sub_scales: &DeviceBuffer,
+    x: &DeviceBuffer,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    blocks_per_row: usize,
+    cols: usize,
+) -> Result<(), CudaError> {
+    quant_matvec_k_f32(
+        cuda,
+        "mantleCudaQuantMatVecK6F32",
+        24,
+        q_data,
+        super_scales_f16,
+        sub_scales,
+        x,
+        y,
+        rows,
+        blocks_per_row,
+        cols,
     )
 }
 
@@ -1112,6 +1334,10 @@ impl BatchEngine {
             ("k4", Self::Dp4a) => "mantleCudaQuantMatVecK4BatchDp4a",
             ("k4", Self::Mma) => "mantleCudaQuantMatVecK4BatchMMA",
             ("k4", Self::MmaHilo) => "mantleCudaQuantMatVecK4BatchMMAHilo",
+            ("k6", Self::F32) => "mantleCudaQuantMatVecK6Batch",
+            ("k6", Self::Dp4a) => "mantleCudaQuantMatVecK6BatchDp4a",
+            ("k6", Self::Mma) => "mantleCudaQuantMatVecK6BatchMMA",
+            ("k6", Self::MmaHilo) => "mantleCudaQuantMatVecK6BatchMMAHilo",
             ("q4", Self::F32) => "mantleCudaQuantMatVecQ4Batch",
             ("q4", Self::Dp4a) => "mantleCudaQuantMatVecQ4BatchDp4a",
             ("q4", Self::Mma) => "mantleCudaQuantMatVecQ4BatchMMA",
@@ -1534,6 +1760,15 @@ fn launch_raw(
             cols,
             blocks_per_row,
         )?,
+        "k6" => check_k6_layout(
+            op,
+            q_data,
+            super_scales.ok_or_else(|| CudaError::invalid(op, "super_scales is required"))?,
+            sub_scales.ok_or_else(|| CudaError::invalid(op, "sub_scales is required"))?,
+            rows,
+            cols,
+            blocks_per_row,
+        )?,
         _ => check_q4_layout(
             op,
             q_data,
@@ -1552,7 +1787,8 @@ fn launch_raw(
     let x_ptr = x.f32_const(op)?;
     let y_ptr = y.f32_ptr(op)?;
 
-    let (super_ptr, sub_ptr, scales_ptr) = if layout == "k4" {
+    let is_k = matches!(layout, "k4" | "k6");
+    let (super_ptr, sub_ptr, scales_ptr) = if is_k {
         (
             super_scales
                 .map(|buffer| buffer.u16_const(op))
@@ -1569,11 +1805,16 @@ fn launch_raw(
     };
 
     if !engine.needs_scratch() {
-        let code = if layout == "k4" {
-            // SAFETY: K4 layout and activation lengths are checked; unused
+        let code = if is_k {
+            let launch = if layout == "k6" {
+                ffi::mantleCudaQuantMatVecK6Batch
+            } else {
+                ffi::mantleCudaQuantMatVecK4Batch
+            };
+            // SAFETY: K4/K6 layout and activation lengths are checked; unused
             // pointers are null.
             unsafe {
-                ffi::mantleCudaQuantMatVecK4Batch(
+                launch(
                     q_ptr,
                     super_ptr.unwrap(),
                     sub_ptr.unwrap(),
@@ -1613,10 +1854,15 @@ fn launch_raw(
     let xsc_ptr = xsc.f32_ptr(op)?;
     let code = if engine.needs_second_scratch() {
         let (xq2_ptr, xsc2_ptr) = residual_ptrs(op, xq2, xsc2)?;
-        if layout == "k4" {
+        if is_k {
+            let launch = if layout == "k6" {
+                ffi::mantleCudaQuantMatVecK6BatchMMAHilo
+            } else {
+                ffi::mantleCudaQuantMatVecK4BatchMMAHilo
+            };
             // SAFETY: all buffers meet the checked layout and scratch lengths.
             unsafe {
-                ffi::mantleCudaQuantMatVecK4BatchMMAHilo(
+                launch(
                     q_ptr,
                     super_ptr.unwrap(),
                     sub_ptr.unwrap(),
@@ -1654,10 +1900,15 @@ fn launch_raw(
             }
         }
     } else if matches!(engine, BatchEngine::Dp4a) {
-        if layout == "k4" {
+        if is_k {
+            let launch = if layout == "k6" {
+                ffi::mantleCudaQuantMatVecK6BatchDp4a
+            } else {
+                ffi::mantleCudaQuantMatVecK4BatchDp4a
+            };
             // SAFETY: all buffers meet the checked layout and scratch lengths.
             unsafe {
-                ffi::mantleCudaQuantMatVecK4BatchDp4a(
+                launch(
                     q_ptr,
                     super_ptr.unwrap(),
                     sub_ptr.unwrap(),
@@ -1690,10 +1941,15 @@ fn launch_raw(
                 )
             }
         }
-    } else if layout == "k4" {
+    } else if is_k {
+        let launch = if layout == "k6" {
+            ffi::mantleCudaQuantMatVecK6BatchMMA
+        } else {
+            ffi::mantleCudaQuantMatVecK4BatchMMA
+        };
         // SAFETY: all buffers meet the checked layout and scratch lengths.
         unsafe {
-            ffi::mantleCudaQuantMatVecK4BatchMMA(
+            launch(
                 q_ptr,
                 super_ptr.unwrap(),
                 sub_ptr.unwrap(),
@@ -1836,6 +2092,7 @@ pub fn quant_matvec_k4_batch_mma(
 }
 
 /// K4 raw batch with two-term (14-bit; no residual buffers selects the single Q8 term) tensor cores.
+#[allow(clippy::too_many_arguments)]
 pub fn quant_matvec_k4_batch_mma_hilo(
     cuda: &Cuda,
     q_data: &DeviceBuffer,
@@ -1855,6 +2112,154 @@ pub fn quant_matvec_k4_batch_mma_hilo(
     launch_raw(
         cuda,
         "k4",
+        q_data,
+        Some(super_scales_f16),
+        Some(sub_scales),
+        None,
+        x,
+        Some(xq),
+        Some(xsc),
+        xq2,
+        xsc2,
+        y,
+        rows,
+        n,
+        cols,
+        blocks_per_row,
+        BatchEngine::MmaHilo,
+    )
+}
+
+/// K6 raw batch, `f32` activations.
+#[allow(clippy::too_many_arguments)]
+pub fn quant_matvec_k6_batch(
+    cuda: &Cuda,
+    q_data: &DeviceBuffer,
+    super_scales_f16: &DeviceBuffer,
+    sub_scales: &DeviceBuffer,
+    x: &DeviceBuffer,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    n: usize,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    launch_raw(
+        cuda,
+        "k6",
+        q_data,
+        Some(super_scales_f16),
+        Some(sub_scales),
+        None,
+        x,
+        None,
+        None,
+        None,
+        None,
+        y,
+        rows,
+        n,
+        cols,
+        blocks_per_row,
+        BatchEngine::F32,
+    )
+}
+
+/// K6 raw batch with dp4a activation quantization.
+#[allow(clippy::too_many_arguments)]
+pub fn quant_matvec_k6_batch_dp4a(
+    cuda: &Cuda,
+    q_data: &DeviceBuffer,
+    super_scales_f16: &DeviceBuffer,
+    sub_scales: &DeviceBuffer,
+    x: &DeviceBuffer,
+    xq: &mut DeviceBuffer,
+    xsc: &mut DeviceBuffer,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    n: usize,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    launch_raw(
+        cuda,
+        "k6",
+        q_data,
+        Some(super_scales_f16),
+        Some(sub_scales),
+        None,
+        x,
+        Some(xq),
+        Some(xsc),
+        None,
+        None,
+        y,
+        rows,
+        n,
+        cols,
+        blocks_per_row,
+        BatchEngine::Dp4a,
+    )
+}
+
+/// K6 raw batch on sm_80+ tensor cores.
+#[allow(clippy::too_many_arguments)]
+pub fn quant_matvec_k6_batch_mma(
+    cuda: &Cuda,
+    q_data: &DeviceBuffer,
+    super_scales_f16: &DeviceBuffer,
+    sub_scales: &DeviceBuffer,
+    x: &DeviceBuffer,
+    xq: &mut DeviceBuffer,
+    xsc: &mut DeviceBuffer,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    n: usize,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    launch_raw(
+        cuda,
+        "k6",
+        q_data,
+        Some(super_scales_f16),
+        Some(sub_scales),
+        None,
+        x,
+        Some(xq),
+        Some(xsc),
+        None,
+        None,
+        y,
+        rows,
+        n,
+        cols,
+        blocks_per_row,
+        BatchEngine::Mma,
+    )
+}
+
+/// K6 raw batch with two-term (14-bit; no residual buffers selects the single Q8 term) tensor cores.
+#[allow(clippy::too_many_arguments)]
+pub fn quant_matvec_k6_batch_mma_hilo(
+    cuda: &Cuda,
+    q_data: &DeviceBuffer,
+    super_scales_f16: &DeviceBuffer,
+    sub_scales: &DeviceBuffer,
+    x: &DeviceBuffer,
+    xq: &mut DeviceBuffer,
+    xsc: &mut DeviceBuffer,
+    xq2: Option<&mut DeviceBuffer>,
+    xsc2: Option<&mut DeviceBuffer>,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    n: usize,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
+    launch_raw(
+        cuda,
+        "k6",
         q_data,
         Some(super_scales_f16),
         Some(sub_scales),
@@ -2134,12 +2539,16 @@ pub enum TableFormat {
     /// 16-byte (`bits = 2`) or 24-byte (`bits = 3`) 64-weight cyclic trellis
     /// blocks in block-64 RHT basis; group 64 or 128.
     Tc { bits: u8, group: usize },
+    /// 32-byte blocks of signed int8 weights with one f16 scale per 32-column block.
+    Q8,
 }
 
 impl TableFormat {
-    /// The device format for an `nq4-*`, `tq-*` or `tc{2,3}-*` dtype.
+    /// The device format for an `nq4-*`, `tq-*`, `tc{2,3}-*` or `q8` dtype.
     pub fn for_dtype(dtype: mcf::DType) -> Option<Self> {
-        if let Some(group) = mcf::nq_group(dtype) {
+        if dtype == mcf::DType::Q8 {
+            Some(Self::Q8)
+        } else if let Some(group) = mcf::nq_group(dtype) {
             Some(Self::Nq4 {
                 group: group as usize,
             })
@@ -2159,6 +2568,7 @@ impl TableFormat {
     pub fn group(self) -> usize {
         match self {
             Self::Nq4 { group } | Self::Tq { group } | Self::Tc { group, .. } => group,
+            Self::Q8 => 32,
         }
     }
 
@@ -2178,6 +2588,7 @@ impl TableFormat {
             Self::Tc { bits, .. } => blocks_per_row
                 .div_ceil(2)
                 .checked_mul(mcf::tc_block_bytes(u32::from(bits)))?,
+            Self::Q8 => blocks_per_row.checked_mul(32)?,
         };
         rows.checked_mul(row_bytes)
     }
@@ -2190,6 +2601,7 @@ impl TableFormat {
             Self::Tc { bits: 2, .. } => 2,
             Self::Tc { bits: 3, .. } => 3,
             Self::Tc { .. } => -1,
+            Self::Q8 => 4,
         }
     }
 
@@ -2200,6 +2612,7 @@ impl TableFormat {
             Self::Tc { bits: 2, .. } => "tc2",
             Self::Tc { bits: 3, .. } => "tc3",
             Self::Tc { .. } => "tc",
+            Self::Q8 => "q8",
         }
     }
 
@@ -2208,6 +2621,7 @@ impl TableFormat {
             Self::Nq4 { group } => matches!(group, 32 | 64 | 128),
             Self::Tq { group } => matches!(group, 64 | 128 | 256),
             Self::Tc { bits, group } => matches!(bits, 2 | 3) && matches!(group, 64 | 128),
+            Self::Q8 => true,
         }
     }
 }
@@ -3096,6 +3510,13 @@ mod tests {
                 (dtype, payload, layout.data_off as usize)
             }
             TableFormat::Tc { .. } => unreachable!("tc* has its own RHT-64 parity suite"),
+            TableFormat::Q8 => {
+                let payload = mcf::encode_q_tensor(&src, rows, cols, 8).expect("encode q8");
+                let bpr = cols.div_ceil(32);
+                let scale_bytes = rows * bpr * 2;
+                let data_off = (scale_bytes + 63) & !63;
+                (mcf::DType::Q8, payload, data_off)
+            }
         };
         let bpr = cols.div_ceil(32);
         let data_bytes = format.data_bytes(rows, bpr).expect("data bytes");
@@ -3127,6 +3548,7 @@ mod tests {
                 seen.iter().all(|&s| s)
             }
             TableFormat::Tc { .. } => unreachable!("tc* has its own RHT-64 parity suite"),
+            TableFormat::Q8 => true,
         };
         let built = mantle_kernels::gemm::quant::build_quant_cache(
             &mantle_kernels::gemm::quant::QuantMat {

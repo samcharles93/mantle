@@ -17,6 +17,9 @@ pub(super) enum ResidentLayout {
     /// The raw `k4` payload: f16 super scales, u8 sub scales and 16-byte packed
     /// blocks.
     RawK4 { blocks_per_row: usize },
+    /// The raw `k6` payload: f16 super scales, u8 sub scales and 24-byte packed
+    /// blocks.
+    RawK6 { blocks_per_row: usize },
     /// A raw level-table payload (`nq4`, `tq`): bf16 scales per group of
     /// columns and the packed indices.
     RawTable {
@@ -33,6 +36,7 @@ impl ResidentLayout {
             Self::CachedInt8 { .. } => 3,
             Self::RawQ4 { .. } => 4,
             Self::RawK4 { .. } => 5,
+            Self::RawK6 { .. } => 8,
             Self::RawTable { format, .. } if format.wants_rht64() => 7,
             Self::RawTable { .. } => 6,
         }
@@ -43,6 +47,7 @@ impl ResidentLayout {
             Self::CachedInt8 { blocks_per_row }
             | Self::RawQ4 { blocks_per_row }
             | Self::RawK4 { blocks_per_row }
+            | Self::RawK6 { blocks_per_row }
             | Self::RawTable { blocks_per_row, .. } => Some(blocks_per_row),
             _ => None,
         }
@@ -103,6 +108,22 @@ impl Resident {
     pub(super) fn raw_k4(&self) -> Option<(&DeviceBuffer, &DeviceBuffer, &DeviceBuffer, usize)> {
         match self.layout {
             ResidentLayout::RawK4 { blocks_per_row } => {
+                let super_scales = self.buffers.scales.as_deref()?;
+                let sub_scales = self.buffers.sub_scales.as_deref()?;
+                Some((
+                    &self.buffers.primary,
+                    super_scales,
+                    sub_scales,
+                    blocks_per_row,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn raw_k6(&self) -> Option<(&DeviceBuffer, &DeviceBuffer, &DeviceBuffer, usize)> {
+        match self.layout {
+            ResidentLayout::RawK6 { blocks_per_row } => {
                 let super_scales = self.buffers.scales.as_deref()?;
                 let sub_scales = self.buffers.sub_scales.as_deref()?;
                 Some((
@@ -262,6 +283,29 @@ impl Resident {
                     self.cols,
                 )?;
             }
+            ResidentLayout::RawK6 { blocks_per_row } => {
+                let super_scales = self
+                    .buffers
+                    .scales
+                    .as_ref()
+                    .ok_or_else(|| shape(&self.name, "k6 matrix has no super scales"))?;
+                let sub_scales = self
+                    .buffers
+                    .sub_scales
+                    .as_ref()
+                    .ok_or_else(|| shape(&self.name, "k6 matrix has no sub scales"))?;
+                quant_matvec_k6(
+                    cuda,
+                    &self.buffers.primary,
+                    super_scales,
+                    sub_scales,
+                    x,
+                    out,
+                    self.rows,
+                    blocks_per_row,
+                    self.cols,
+                )?;
+            }
             ResidentLayout::RawTable {
                 blocks_per_row,
                 format,
@@ -298,6 +342,7 @@ pub(super) fn embedding_format(table: &Resident) -> Result<(EmbeddingFormat, usi
             Ok((EmbeddingFormat::CachedInt8, blocks_per_row))
         }
         ResidentLayout::RawK4 { blocks_per_row } => Ok((EmbeddingFormat::K4, blocks_per_row)),
+        ResidentLayout::RawK6 { blocks_per_row } => Ok((EmbeddingFormat::K6, blocks_per_row)),
         ResidentLayout::RawQ4 { .. } | ResidentLayout::RawTable { .. } => {
             Err(unsupported(format!(
                 "{}: no device row decoder for this embedding layout",
@@ -373,7 +418,9 @@ pub(super) fn embedding_gatherable(weight: &Weight) -> bool {
             matches!(
                 raw_quant_residency(weight, mat),
                 Ok((
-                    ResidentLayout::RawK4 { .. } | ResidentLayout::CachedInt8 { .. },
+                    ResidentLayout::RawK4 { .. }
+                        | ResidentLayout::RawK6 { .. }
+                        | ResidentLayout::CachedInt8 { .. },
                     _
                 ))
             )
@@ -488,57 +535,18 @@ pub(super) fn upload_weight(
             let key = (mat.raw().as_ptr() as usize, mat.raw().len(), layout.tag());
             let buffers = if let Some(buffers) = cache.get(&key) {
                 buffers.clone()
-            } else if let ResidentLayout::CachedInt8 { blocks_per_row } = layout {
-                let (primary, scales) = if mat.dtype == ModelDType::K6 {
-                    let sub_scales = regions.sub.ok_or_else(|| {
-                        quant_error(weight.name(), "k6 layout missing sub-scales")
-                    })?;
-                    let super_scales: Vec<u16> = regions
-                        .scales
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|chunk| u16::from_le_bytes(*chunk))
-                        .collect();
-                    let k6 = K6Weights {
-                        data: regions.data,
-                        super_scales: &super_scales,
-                        sub_scales,
-                        super_blocks_per_row: blocks_per_row.div_ceil(8),
-                    };
-                    let total_blocks = mat.rows * blocks_per_row;
-                    let mut q_host = vec![0i8; total_blocks * 32];
-                    let mut scales_f32 = vec![0.0f32; total_blocks];
-                    for row in 0..mat.rows {
-                        let q_off = row * blocks_per_row * 32;
-                        let s_off = row * blocks_per_row;
-                        decode_k6_row(
-                            &mut q_host[q_off..q_off + blocks_per_row * 32],
-                            &mut scales_f32[s_off..s_off + blocks_per_row],
-                            &k6,
-                            row,
-                            blocks_per_row,
-                        );
-                    }
-                    let primary = cuda.alloc_i8(q_host.len())?;
-                    primary.upload_i8(cuda, &q_host)?;
-                    let scales = cuda.alloc_f32(scales_f32.len())?;
-                    scales.upload(cuda, &scales_f32)?;
-                    (primary, scales)
-                } else {
-                    let primary = cuda.alloc_i8(regions.data.len())?;
-                    primary.upload_bytes(cuda, regions.data)?;
-                    let scales_f32: Vec<f32> = regions
-                        .scales
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|chunk| mcf::fp16_to_f32(u16::from_le_bytes(*chunk)))
-                        .collect();
-                    let scales = cuda.alloc_f32(scales_f32.len())?;
-                    scales.upload(cuda, &scales_f32)?;
-                    (primary, scales)
-                };
+            } else if let ResidentLayout::CachedInt8 { .. } = layout {
+                let primary = cuda.alloc_i8(regions.data.len())?;
+                primary.upload_bytes(cuda, regions.data)?;
+                let scales_f32: Vec<f32> = regions
+                    .scales
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|chunk| mcf::fp16_to_f32(u16::from_le_bytes(*chunk)))
+                    .collect();
+                let scales = cuda.alloc_f32(scales_f32.len())?;
+                scales.upload(cuda, &scales_f32)?;
                 let buffers = ResidentBuffers {
                     primary: Rc::new(primary),
                     scales: Some(Rc::new(scales)),
@@ -615,23 +623,33 @@ pub(super) fn raw_quant_residency(
                     .ok_or_else(|| quant_error(weight.name(), "q4 size overflows"))?,
             ))
         }
-        ModelDType::K4 => {
+        ModelDType::K4 | ModelDType::K6 => {
+            let block_bytes = if mat.dtype == ModelDType::K6 {
+                K6_BLOCK_BYTES
+            } else {
+                16
+            };
             let super_blocks_per_row = blocks_per_row.div_ceil(8);
             let super_count = mat
                 .rows
                 .checked_mul(super_blocks_per_row)
-                .ok_or_else(|| quant_error(weight.name(), "k4 super count overflows"))?;
+                .ok_or_else(|| quant_error(weight.name(), "k super count overflows"))?;
             let super_bytes = super_count
                 .checked_mul(2)
-                .ok_or_else(|| quant_error(weight.name(), "k4 super size overflows"))?;
+                .ok_or_else(|| quant_error(weight.name(), "k super size overflows"))?;
             let data_bytes = total_blocks
-                .checked_mul(16)
-                .ok_or_else(|| quant_error(weight.name(), "k4 data size overflows"))?;
+                .checked_mul(block_bytes)
+                .ok_or_else(|| quant_error(weight.name(), "k data size overflows"))?;
             let total = super_bytes
                 .checked_add(total_blocks)
                 .and_then(|v| v.checked_add(data_bytes))
-                .ok_or_else(|| quant_error(weight.name(), "k4 size overflows"))?;
-            Ok((ResidentLayout::RawK4 { blocks_per_row }, total))
+                .ok_or_else(|| quant_error(weight.name(), "k size overflows"))?;
+            let layout = if mat.dtype == ModelDType::K6 {
+                ResidentLayout::RawK6 { blocks_per_row }
+            } else {
+                ResidentLayout::RawK4 { blocks_per_row }
+            };
+            Ok((layout, total))
         }
         dtype if dtype.is_nq() || dtype.is_tq() || dtype.is_tc() => {
             let format = TableFormat::for_dtype(dtype)
@@ -648,7 +666,7 @@ pub(super) fn raw_quant_residency(
                     .ok_or_else(|| quant_error(weight.name(), "table size overflows"))?,
             ))
         }
-        ModelDType::Q8 | ModelDType::K6 => {
+        ModelDType::Q8 => {
             let data_bytes = total_blocks
                 .checked_mul(32)
                 .ok_or_else(|| quant_error(weight.name(), "int8 data size overflows"))?;
@@ -787,7 +805,7 @@ pub(super) fn raw_quant_regions<'a>(
                 },
             ))
         }
-        ResidentLayout::CachedInt8 { .. } if mat.dtype == ModelDType::K6 => {
+        ResidentLayout::RawK6 { .. } => {
             let super_blocks_per_row = blocks_per_row.div_ceil(8);
             let super_count = mat
                 .rows

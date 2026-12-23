@@ -148,31 +148,49 @@ fn run_inner(
         return Err("probe: none of the tensors is a weight the forward reads".into());
     }
 
-    #[cfg(feature = "cuda")]
-    let cuda_ctx = if args.backend == "cuda" {
-        // Verify CUDA is available up front before looping over candidates.
-        let _probe = mantle_cuda::Cuda::new().map_err(|e| format!("probe: cuda init: {e}"))?;
-        let mapped = ContainerSet::map(model_path)?;
-        let label = model_path.display().to_string();
-        let dev_opts = mantle_cuda::DeviceOptions {
-            max_context: args.tokens + 1,
-            kv_type: mantle_cuda::DeviceKvType::F16,
-            moe_placement: Some(mantle_cuda::MoePlacement::Auto),
-            ..mantle_cuda::DeviceOptions::default()
-        };
-        Some((mapped, label, dev_opts))
-    } else {
-        None
-    };
+    let (try_cuda, allow_fallback) = crate::probe::resolve_backend(&args.backend)?;
+    let has_rank3 = groups.values().any(|members| {
+        members
+            .first()
+            .is_some_and(|(_, info)| info.shape.len() == 3)
+    });
+    if has_rank3 && try_cuda && !allow_fallback {
+        return Err(
+            "probe: --score kl --backend cuda does not support rank-3 stacked expert tensors"
+                .into(),
+        );
+    }
+    let try_cuda = try_cuda && !has_rank3;
+    let _ = (try_cuda, allow_fallback);
 
     #[cfg(feature = "cuda")]
-    let reference = if let Some((mapped, label, dev_opts)) = &cuda_ctx {
-        let cuda = mantle_cuda::Cuda::new().map_err(|e| format!("probe: cuda init: {e}"))?;
-        let mut device = mantle_cuda::DeviceModel::load_from_set(cuda, mapped, label, dev_opts)
-            .map_err(|e| format!("probe: cuda reference load: {e}"))?;
-        score_reference_windows(&mut device, &windows)?
+    let (cuda_ctx, reference) = if try_cuda {
+        let attempt = (|| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+            let cuda = mantle_cuda::Cuda::new().map_err(|e| format!("probe: cuda init: {e}"))?;
+            let mapped = ContainerSet::map(model_path)?;
+            let label = model_path.display().to_string();
+            let dev_opts = mantle_cuda::DeviceOptions {
+                max_context: args.tokens + 1,
+                kv_type: mantle_cuda::DeviceKvType::F16,
+                moe_placement: Some(mantle_cuda::MoePlacement::Auto),
+                ..mantle_cuda::DeviceOptions::default()
+            };
+            let mut device =
+                mantle_cuda::DeviceModel::load_from_set(cuda, &mapped, &label, &dev_opts)
+                    .map_err(|e| format!("probe: cuda reference load: {e}"))?;
+            let reference = score_reference_windows(&mut device, &windows)?;
+            Ok(((mapped, label, dev_opts), reference))
+        })();
+        match attempt {
+            Ok((ctx, reference)) => (Some(ctx), reference),
+            Err(err) if allow_fallback => {
+                eprintln!("probe: CUDA unavailable ({err}); falling back to CPU");
+                (None, score_reference_windows(&mut runner, &windows)?)
+            }
+            Err(err) => return Err(err),
+        }
     } else {
-        score_reference_windows(&mut runner, &windows)?
+        (None, score_reference_windows(&mut runner, &windows)?)
     };
     #[cfg(not(feature = "cuda"))]
     let reference = score_reference_windows(&mut runner, &windows)?;
@@ -191,12 +209,6 @@ fn run_inner(
             .collect();
         if group_methods.is_empty() {
             return Err(format!("probe: {key}: rank-3 stacked expert requires nq*/tq*/tc*").into());
-        }
-        if rank3 && args.backend == "cuda" {
-            return Err(
-                "probe: --score kl --backend cuda does not support rank-3 stacked expert tensors"
-                    .into(),
-            );
         }
         let sources: Vec<Vec<f32>> = members
             .par_iter()
@@ -416,7 +428,6 @@ pub(crate) fn encode_candidate(
         rows,
         cols,
         method,
-        None,
         None,
         None,
         supplied.or(derived.as_deref()),

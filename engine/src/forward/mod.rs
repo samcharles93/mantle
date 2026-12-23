@@ -6770,7 +6770,12 @@ fn decodes_in_matvec(dtype: DType) -> bool {
     dtype == DType::K6 || dtype.is_nq() || dtype.is_tq() || dtype.is_tc() || dtype.is_aq()
 }
 
-/// The packed `k6`, `nq4`, `tq` or `tc` payload of `mat`, viewed in place.
+/// Dtypes whose stacked expert matvec decodes from the mapped payload on the fly.
+fn decodes_in_stacked_matvec(dtype: DType) -> bool {
+    dtype == DType::Q8 || decodes_in_matvec(dtype)
+}
+
+/// The packed `q8`, `k6`, `nq4`, `tq`, `tc` or `aq4` payload of `mat`, viewed in place.
 fn raw_decoded_weights<'a>(
     name: &str,
     mat: &'a crate::model::Mat,
@@ -6778,6 +6783,13 @@ fn raw_decoded_weights<'a>(
     let layout = quant_layout(mat.rows, mat.cols, mat.dtype, mat.raw().len())
         .map_err(|message| shape_error(name, message))?;
     let raw = mat.raw();
+    if layout.family == Family::Q && layout.bits == 8 {
+        let (q, scales) = raw_q8_slices(name, raw, &layout)?;
+        return Ok(DecodedWeights::Q8(mantle_kernels::quant::Q8Weights {
+            q,
+            scales,
+        }));
+    }
     if layout.family == Family::A {
         let form = mcf::aq_params(mat.dtype)
             .map(|(form, _)| form)
@@ -7455,7 +7467,7 @@ fn prepare_stacked_quant<'a>(
             .filter(|&end| end <= mat.rows)
             .ok_or_else(|| shape_error(name, format!("expert {expert} is past the stack")))?;
     }
-    if x_len < cols || !decodes_in_matvec(mat.dtype) {
+    if x_len < cols || !decodes_in_stacked_matvec(mat.dtype) {
         return Err(shape_error(
             name,
             format!("{} stack over {x_len} activations", mat.dtype),
@@ -7929,7 +7941,7 @@ fn stacked_matvec(
                 .checked_mul(rows)
                 .filter(|&end| end <= quant.rows)
                 .ok_or_else(|| shape_error(name, format!("expert {expert} is past the stack")))?;
-            if x.len() < cols || !decodes_in_matvec(quant.dtype) {
+            if x.len() < cols || !decodes_in_stacked_matvec(quant.dtype) {
                 return Err(shape_error(
                     name,
                     format!("{} stack over {} activations", quant.dtype, x.len()),

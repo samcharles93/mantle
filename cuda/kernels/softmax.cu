@@ -698,6 +698,77 @@ extern "C"
     }
   }
 
+  __device__ __forceinline__ int decode_k6_code(const uint8_t *__restrict__ qb,
+                                                int lane)
+  {
+    const int off = (lane >> 2) * 3;
+    const uint32_t word = static_cast<uint32_t>(__ldg(qb + off)) |
+                          (static_cast<uint32_t>(__ldg(qb + off + 1)) << 8) |
+                          (static_cast<uint32_t>(__ldg(qb + off + 2)) << 16);
+    const uint32_t v = (word >> ((lane & 3) * 6)) & 0x3Fu;
+    return (v & 32u) ? (static_cast<int>(v) - 64) : static_cast<int>(v);
+  }
+
+  __global__ void
+  quant_matvec_k6_f32_kernel(const uint8_t *__restrict__ q_data,
+                             const uint16_t *__restrict__ super_scales_f16,
+                             const uint8_t *__restrict__ sub_scales,
+                             const float *__restrict__ x, float *__restrict__ y,
+                             int rows, int blocks_per_row, int cols)
+  {
+    const int tid = threadIdx.x;
+    const int lane = tid & (WARP_SIZE - 1);
+    const int warp = tid / WARP_SIZE;
+    const int warps_per_block = blockDim.x / WARP_SIZE;
+    const int row = blockIdx.x * warps_per_block + warp;
+    if (row >= rows)
+      return;
+
+    const int super_blocks_per_row = (blocks_per_row + 7) / 8;
+    float sum = 0.0f;
+    const size_t row_block_base = static_cast<size_t>(row) * blocks_per_row;
+    const size_t row_super_base = static_cast<size_t>(row) * super_blocks_per_row;
+    const int full_blocks = min(blocks_per_row, cols >> 5);
+
+    for (int b = 0; b < full_blocks; b++)
+    {
+      const float super_scale =
+          f16_to_f32(__ldg(super_scales_f16 + row_super_base + (b >> 3)));
+      const uint8_t u6 = __ldg(sub_scales + row_block_base + b) & 0x3F;
+      if (super_scale == 0.0f || u6 == 0)
+        continue;
+      const float s = super_scale * (static_cast<float>(u6) * (1.0f / 32.0f));
+      const int qv = decode_k6_code(q_data + (row_block_base + b) * 24, lane);
+      const float xv = __ldg(x + b * 32 + lane);
+      sum = fmaf(s * static_cast<float>(qv), xv, sum);
+    }
+
+    if (full_blocks < blocks_per_row)
+    {
+      const int rem = cols - (full_blocks << 5);
+      if (rem > 0 && lane < rem)
+      {
+        const float super_scale =
+            f16_to_f32(__ldg(super_scales_f16 + row_super_base + (full_blocks >> 3)));
+        const uint8_t u6 = __ldg(sub_scales + row_block_base + full_blocks) & 0x3F;
+        if (super_scale != 0.0f && u6 != 0)
+        {
+          const float s = super_scale * (static_cast<float>(u6) * (1.0f / 32.0f));
+          const int qv =
+              decode_k6_code(q_data + (row_block_base + full_blocks) * 24, lane);
+          const float xv = __ldg(x + full_blocks * 32 + lane);
+          sum = fmaf(s * static_cast<float>(qv), xv, sum);
+        }
+      }
+    }
+
+    const float warp_sum = warp_reduce_sum(sum);
+    if (lane == 0)
+    {
+      y[row] = warp_sum;
+    }
+  }
+
   __global__ void
   quant_matvec_k4_f32_kernel(const uint8_t *__restrict__ q_data,
                              const uint16_t *__restrict__ super_scales_f16,
@@ -3610,6 +3681,25 @@ extern "C"
       quant_matvec_k4_f32_kernel<<<grid, block, 0, stream>>>(
           qData, superScalesF16, subScales, x, y, rows, blocksPerRow, cols);
     }
+    return (int)cudaGetLastError();
+  }
+
+  int mantleCudaQuantMatVecK6F32(const uint8_t *qData,
+                                  const uint16_t *superScalesF16,
+                                  const uint8_t *subScales, const float *x,
+                                  float *y, int rows, int blocksPerRow, int cols,
+                                  cudaStream_t stream)
+  {
+    if (!qData || !superScalesF16 || !subScales || !x || !y || rows <= 0 ||
+        blocksPerRow <= 0 || cols <= 0)
+      return cudaErrorInvalidValue;
+    const int threads = 256;
+    const int warps_per_block = threads / WARP_SIZE;
+    dim3 block(threads);
+    dim3 grid(static_cast<unsigned>(
+        (static_cast<size_t>(rows) + warps_per_block - 1) / warps_per_block));
+    quant_matvec_k6_f32_kernel<<<grid, block, 0, stream>>>(
+        qData, superScalesF16, subScales, x, y, rows, blocksPerRow, cols);
     return (int)cudaGetLastError();
   }
 

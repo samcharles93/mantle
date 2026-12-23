@@ -10,7 +10,7 @@ use crate::quantinfo::QuantDomain;
 /// Whether `dtype` is a quantized dtype accepted for rank-3 stacked expert
 /// weights.
 pub fn is_stacked_quant_dtype(dtype: DType) -> bool {
-    dtype.is_nq() || dtype.is_tq() || dtype.is_tc()
+    dtype == DType::Q8 || dtype.is_nq() || dtype.is_tq() || dtype.is_tc()
 }
 
 /// Per-slice importance and Hessian calibration applied to one expert slice.

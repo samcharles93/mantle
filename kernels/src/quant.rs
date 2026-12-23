@@ -126,6 +126,44 @@ pub fn matvec_cached(
     }
 }
 
+/// On-disk `q8` weight view: `rows * blocks_per_row * 32` signed `i8` codes
+/// and one `f16` scale per 32-element block.
+#[derive(Clone, Copy, Debug)]
+pub struct Q8Weights<'a> {
+    pub q: &'a [i8],
+    pub scales: &'a [u16],
+}
+
+impl<'a> Q8Weights<'a> {
+    /// Slices rows starting at row offset `row0`.
+    #[inline]
+    pub fn slice_rows(&self, row0: usize, bpr: usize) -> Self {
+        let blk_off = row0 * bpr;
+        Self {
+            q: &self.q[blk_off * BLOCK..],
+            scales: &self.scales[blk_off..],
+        }
+    }
+}
+
+/// Matrix-vector product reading `q8` directly from its on-disk bytes.
+pub fn matvec_raw_q8(
+    dst: &mut [f32],
+    w: &Q8Weights<'_>,
+    blocks_per_row: usize,
+    x: &QuantVec<'_>,
+    cols: usize,
+) {
+    let rows = dst.len();
+    assert!(
+        w.scales.len() >= rows * blocks_per_row,
+        "q8 scales payload too short"
+    );
+    matvec_with(dst, w.q, blocks_per_row, x, cols, |b| {
+        fp16_to_f32(w.scales[b])
+    });
+}
+
 /// Packed bytes per 32-element `k6` block (`32 * 6 / 8`).
 pub const K6_BLOCK_BYTES: usize = 24;
 
@@ -1309,6 +1347,7 @@ pub fn matvec_aq4(
 /// resident int8 copy.
 #[derive(Clone, Copy, Debug)]
 pub enum DecodedWeights<'a> {
+    Q8(Q8Weights<'a>),
     K6(K6Weights<'a>),
     Nq4(Nq4Weights<'a>),
     Tq(TqWeights<'a>),
@@ -1321,6 +1360,7 @@ impl<'a> DecodedWeights<'a> {
     #[inline]
     pub fn slice_rows(&self, row0: usize, bpr: usize) -> Self {
         match self {
+            Self::Q8(w) => Self::Q8(w.slice_rows(row0, bpr)),
             Self::K6(w) => Self::K6(w.slice_rows(row0, bpr)),
             Self::Nq4(w) => Self::Nq4(w.slice_rows(row0, bpr)),
             Self::Tq(w) => Self::Tq(w.slice_rows(row0, bpr)),
@@ -1332,6 +1372,7 @@ impl<'a> DecodedWeights<'a> {
     /// `dst = W x` over `dst.len()` rows.
     pub fn matvec(&self, dst: &mut [f32], blocks_per_row: usize, x: &QuantVec<'_>, cols: usize) {
         match self {
+            Self::Q8(w) => matvec_raw_q8(dst, w, blocks_per_row, x, cols),
             Self::K6(w) => matvec_k6(dst, w, blocks_per_row, x, cols),
             Self::Nq4(w) => matvec_nq4(dst, w, blocks_per_row, x, cols),
             Self::Tq(w) => matvec_tq(dst, w, blocks_per_row, x, cols),
@@ -1351,6 +1392,7 @@ impl<'a> DecodedWeights<'a> {
         planes: Option<Nq4PlanesRef<'_>>,
     ) {
         match self {
+            Self::Q8(w) => matvec_raw_q8(dst, w, blocks_per_row, x, cols),
             Self::K6(w) => matvec_k6(dst, w, blocks_per_row, x, cols),
             Self::Nq4(w) => matvec_nq4_prepared(dst, w, blocks_per_row, x, cols, planes),
             Self::Tq(w) => matvec_tq(dst, w, blocks_per_row, x, cols),

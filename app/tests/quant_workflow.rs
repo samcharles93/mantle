@@ -348,7 +348,10 @@ fn allocate_refuses_an_unprobed_rank3_expert_under_an_incompatible_default() {
         }),
     );
     let out = dir.join("alloc.json");
-    let result = run_mantle(&["allocate", "--budget-bytes", "10000"], &[&probe, &out]);
+    let result = run_mantle(
+        &["allocate", "--budget-bytes", "10000", "--default", "k4"],
+        &[&probe, &out],
+    );
     assert!(!result.status.success());
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(
@@ -708,7 +711,7 @@ fn quantize_budget_rejects_rank3_without_stacked_method() {
     );
     let dst = dir.join("out.mcf");
     let result = run_mantle(
-        &["quantize", "--budget", "1GiB", "--methods", "k4,q8"],
+        &["quantize", "--budget", "1GiB", "--methods", "k4"],
         &[&model, &dst],
     );
     assert!(!result.status.success());
@@ -853,7 +856,7 @@ fn quantize_budget_skips_prediction_head_and_user_kept_rank3() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert!(run_mantle(&["verify"], &[&out]).status.success());
-    assert_eq!(tensor_dtype(&out, gate), mcf::nq_dtype(32).expect("nq4-32"));
+    assert_eq!(tensor_dtype(&out, gate), mcf::DType::Q8);
     assert_eq!(tensor_dtype(&out, mtp), mcf::DType::F32);
 
     let out_keep = dir.join("out-keep.mcf");
@@ -1359,7 +1362,10 @@ fn probe_allocate_quantize_pipeline_calibrates_and_loads_stacked_experts() {
     );
     let assigned = read_json(&assignments);
     let method = assigned["tensors"][gate].as_str().expect("gate assignment");
-    assert!(method.starts_with("nq4-"), "gate got {method}");
+    assert!(
+        method == "q8" || method.starts_with("nq4-"),
+        "gate got {method}"
+    );
     assert_eq!(
         assigned["tensors"]["mtp.layers.0.mlp.experts.gate_up_proj"],
         "keep"
@@ -1554,8 +1560,68 @@ fn help_hides_engine_tools_until_all_help_is_requested() {
     assert!(text.contains("--budget <SIZE>"));
     assert!(text.contains("--calibrate"));
     assert!(text.contains("--methods"));
+    assert!(text.contains("--backend"));
+    assert!(text.contains("--calib-rows"));
     assert!(!text.contains("Rank-3 expert stacks are coded without it"));
     let version = run_mantle(&["-v"], &[]);
     assert!(version.status.success());
     assert!(String::from_utf8_lossy(&version.stdout).contains("mantle"));
+}
+
+#[test]
+fn quantize_stacked_q8_loads_and_runs_forward() {
+    use mantle_engine::forward::Model;
+    use mantle_engine::loader::{LoadOptions, load_model};
+
+    let dir = TempDir::new("mantle-qworkflow-stacked-q8");
+    let dir = dir.0.as_path();
+    let src = Path::new(QWEN4_TINY);
+    let out = dir.join("qwen4-q8.mcf");
+    let result = run_mantle(
+        &["quantize", "--method", "q8", "--only", "*gate_up_proj"],
+        &[src, &out],
+    );
+    assert!(
+        result.status.success(),
+        "q8 quantize on rank-3 stacked MoE failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let instance = load_model(&out, 16, &LoadOptions::default()).expect("load q8 stacked MoE");
+    let q8_stacks = instance
+        .layers
+        .iter()
+        .filter_map(|layer| layer.moe.as_ref())
+        .filter(|moe| {
+            matches!(
+                &moe.experts,
+                mantle_engine::runtime::MoEExperts::Stacked(s)
+                    if matches!(&s.gate_up, mantle_engine::runtime::StackedMat::Quant(gu) if gu.dtype == mcf::DType::Q8)
+            )
+        })
+        .count();
+    assert!(q8_stacks > 0, "expected q8 stacked expert layers");
+
+    let ref_instance = load_model(src, 16, &LoadOptions::default()).expect("load ref");
+    let mut ref_model = Model::new(ref_instance).expect("ref model");
+    let mut q8_model = Model::new(instance).expect("q8 model");
+    let mut max_diff = 0.0f32;
+    let mut ref_last = Vec::new();
+    for id in [1i32, 2, 3] {
+        let r = ref_model.forward_token(id).expect("ref forward");
+        let q = q8_model.forward_token(id).expect("q8 forward");
+        for (a, b) in r.iter().zip(&q) {
+            max_diff = max_diff.max((a - b).abs());
+        }
+        ref_last = r;
+    }
+    let wrong_last = ref_model.forward_token(9).expect("wrong forward");
+    let wrong_diff = ref_last
+        .iter()
+        .zip(&wrong_last)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < 0.25 && max_diff * 5.0 < wrong_diff,
+        "q8 stacked MoE logits drifted: max_diff={max_diff:.4e}, wrong_diff={wrong_diff:.4e}"
+    );
 }

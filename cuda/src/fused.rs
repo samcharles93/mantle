@@ -686,6 +686,8 @@ pub enum EmbeddingFormat {
     CachedInt8,
     /// The raw k4 payload: packed nibbles, f16 super scales, u8 sub scales.
     K4,
+    /// The raw k6 payload: packed 6-bit codes (24B/block), f16 super scales, u8 sub scales.
+    K6,
 }
 
 /// A resident embedding table: the buffers in their stored form.
@@ -772,7 +774,7 @@ fn embed_gather_inner(
             std::ptr::null(),
             2,
         ),
-        EmbeddingFormat::K4 => (
+        EmbeddingFormat::K4 | EmbeddingFormat::K6 => (
             table.data.u8_const(OP)?.cast(),
             table
                 .scales
@@ -784,7 +786,11 @@ fn embed_gather_inner(
                 .ok_or_else(|| missing("sub scales"))?
                 .u8_const(OP)?
                 .cast(),
-            3,
+            if table.format == EmbeddingFormat::K6 {
+                4
+            } else {
+                3
+            },
         ),
     };
     let cols_c = dim(OP, "cols", table.cols)?;

@@ -192,6 +192,7 @@ pub(super) fn embed_gather(table: &Resident) -> Cost {
         ResidentLayout::DenseF32 => 4 * table.cols,
         // Codes plus one scale per block; k4 reads 4-bit codes plus its scales.
         ResidentLayout::CachedInt8 { .. } => table.cols + 4 * blocks,
+        ResidentLayout::RawK6 { .. } => blocks * 24 + blocks,
         _ => table.cols / 2 + 2 * blocks,
     };
     Cost::traffic(row + f32_bytes(table.cols))

@@ -1020,13 +1020,236 @@ fn device_embedding_gather_matches_host_rows() {
 }
 
 #[test]
-fn raw_k6_matches_cached_k6_residency_and_uploads() {
-    for (rows, cols) in [(16, 16), (16, 288)] {
+fn raw_k6_stays_packed_and_matches_cached_k6_outputs() {
+    let Ok(cuda) = Cuda::new() else {
+        return;
+    };
+    let blas = super::Blas::new(&cuda).expect("blas");
+    for (rows, cols) in [(16, 16), (64, 256), (16, 288)] {
         let src: Vec<f32> = (0..rows * cols)
             .map(|i| ((i % 97) as f32 - 48.0) * 0.07)
             .collect();
         let payload = mcf::encode_k_tensor(&src, rows, cols, 6).expect("encode k6");
-        assert_raw_int8_upload_matches_cached(ModelDType::K6, "k6", rows, cols, payload);
+        let (raw, cached, _) = raw_and_cached_weights(ModelDType::K6, "k6", rows, cols, &payload);
+        let bpr = cols.div_ceil(32);
+        let sbpr = bpr.div_ceil(8);
+        let expected_bytes = rows * bpr * 24 + rows * bpr + rows * sbpr * 2;
+        let cached_bytes = rows * bpr * 32 + rows * bpr * 4;
+        assert!(
+            expected_bytes < cached_bytes,
+            "raw k6 ({expected_bytes}) must use less VRAM than cached int8 ({cached_bytes})"
+        );
+        let (layout, planned) = super::raw_quant_residency(&raw, raw.mat()).expect("residency");
+        assert_eq!(
+            layout,
+            super::ResidentLayout::RawK6 {
+                blocks_per_row: bpr
+            }
+        );
+        assert_eq!(planned, expected_bytes);
+
+        let mut cache_raw = super::WeightCache::new();
+        let mut cache_cached = super::WeightCache::new();
+        let res_raw = super::upload_weight(&cuda, &raw, &mut cache_raw).expect("upload raw k6");
+        let res_cached =
+            super::upload_weight(&cuda, &cached, &mut cache_cached).expect("upload cached k6");
+
+        let x_host: Vec<f32> = (0..cols)
+            .map(|i| ((i * 19 + 7) % 41) as f32 * 0.05 - 1.0)
+            .collect();
+        let x_dev = cuda.alloc_from(&x_host).expect("x");
+        let mut bf16 = cuda.alloc_bf16(cols).expect("bf16");
+        let mut xq = cuda.alloc_i8(bpr * 32).expect("xq");
+        let mut xs = cuda.alloc_f32(bpr).expect("xs");
+
+        // Exact F32 matvec parity (bit-identical or <= 1e-5).
+        let mut y_raw_exact = cuda.alloc_f32(rows).expect("y_raw_exact");
+        let mut y_cached_exact = cuda.alloc_f32(rows).expect("y_cached_exact");
+        res_raw
+            .matvec(&cuda, &blas, &mut y_raw_exact, &x_dev, &mut bf16)
+            .expect("raw k6 exact");
+        res_cached
+            .matvec(&cuda, &blas, &mut y_cached_exact, &x_dev, &mut bf16)
+            .expect("cached k6 exact");
+        let mut got_exact = vec![0.0f32; rows];
+        let mut want_exact = vec![0.0f32; rows];
+        y_raw_exact.download(&cuda, &mut got_exact).unwrap();
+        y_cached_exact.download(&cuda, &mut want_exact).unwrap();
+        let exact_err = got_exact
+            .iter()
+            .zip(&want_exact)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            exact_err <= 1e-5,
+            "k6 exact ({rows}x{cols}): max_err={exact_err:.3e}"
+        );
+
+        // Fast DP4A decode parity against cached int8 DP4A.
+        let mut y_raw_fast = cuda.alloc_f32(rows).expect("y_raw_fast");
+        let mut y_cached_fast = cuda.alloc_f32(rows).expect("y_cached_fast");
+        super::matvec_selected(
+            &cuda,
+            &blas,
+            super::Int8Decode::Fast,
+            &res_raw,
+            &mut y_raw_fast,
+            &x_dev,
+            &mut bf16,
+            &mut xq,
+            &mut xs,
+        )
+        .expect("raw k6 dp4a");
+        super::matvec_selected(
+            &cuda,
+            &blas,
+            super::Int8Decode::Fast,
+            &res_cached,
+            &mut y_cached_fast,
+            &x_dev,
+            &mut bf16,
+            &mut xq,
+            &mut xs,
+        )
+        .expect("cached k6 dp4a");
+        let mut got_fast = vec![0.0f32; rows];
+        let mut want_fast = vec![0.0f32; rows];
+        y_raw_fast.download(&cuda, &mut got_fast).unwrap();
+        y_cached_fast.download(&cuda, &mut want_fast).unwrap();
+        let fast_err = got_fast
+            .iter()
+            .zip(&want_fast)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            fast_err <= 1e-4,
+            "k6 dp4a ({rows}x{cols}): max_err={fast_err:.3e}"
+        );
+
+        // Multi-segment DP4A decode parity (two K6 segments in one launch).
+        let mut y_multi_a = cuda.alloc_f32(rows).expect("y_multi_a");
+        let mut y_multi_b = cuda.alloc_f32(rows).expect("y_multi_b");
+        let mut pairs = [(&res_raw, &mut y_multi_a), (&res_raw, &mut y_multi_b)];
+        assert!(
+            super::try_dp4a_group(
+                &cuda,
+                super::Int8Decode::Fast,
+                &mut pairs,
+                &x_dev,
+                &mut xq,
+                &mut xs,
+                None,
+            )
+            .expect("k6 multi dp4a"),
+            "two raw k6 matrices must fuse into one dp4a multi launch"
+        );
+        let mut got_multi = vec![0.0f32; rows];
+        y_multi_a.download(&cuda, &mut got_multi).unwrap();
+        assert_eq!(
+            got_multi.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            got_fast.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "k6 multi dp4a must match single dp4a"
+        );
+
+        // Batched prefill (F32 + MMA HiLo on whole-block widths).
+        let batch_n = 16usize;
+        let xb_host: Vec<f32> = (0..batch_n * cols)
+            .map(|i| ((i * 29 + 5) % 47) as f32 * 0.04 - 0.9)
+            .collect();
+        let xb_dev = cuda.alloc_from(&xb_host).expect("xb");
+        let (q_raw, sup_raw, sub_raw, _) = res_raw.raw_k6().expect("raw_k6");
+        let (q_cac, sc_cac, _) = res_cached.cached_int8().expect("cached_int8");
+        let mut yb_raw = cuda.alloc_f32(batch_n * rows).expect("yb_raw");
+        let mut yb_cac = cuda.alloc_f32(batch_n * rows).expect("yb_cac");
+        crate::quant_matvec_k6_batch(
+            &cuda,
+            q_raw,
+            sup_raw,
+            sub_raw,
+            &xb_dev,
+            &mut yb_raw,
+            rows,
+            batch_n,
+            cols,
+            bpr,
+        )
+        .expect("k6 batch f32");
+        crate::quant_matvec_cached_batch(
+            &cuda,
+            q_cac,
+            sc_cac,
+            &xb_dev,
+            &mut yb_cac,
+            rows,
+            batch_n,
+            cols,
+            bpr,
+        )
+        .expect("cached batch f32");
+        let mut got_b = vec![0.0f32; batch_n * rows];
+        let mut want_b = vec![0.0f32; batch_n * rows];
+        yb_raw.download(&cuda, &mut got_b).unwrap();
+        yb_cac.download(&cuda, &mut want_b).unwrap();
+        let b_err = got_b
+            .iter()
+            .zip(&want_b)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            b_err <= 1e-4,
+            "k6 batch f32 ({rows}x{cols}): max_err={b_err:.3e}"
+        );
+
+        if cols == bpr * 32 && crate::quant_batch_mma_supported(&cuda) {
+            let mut bxq = cuda.alloc_i8(batch_n * bpr * 32).expect("bxq");
+            let mut bxsc = cuda.alloc_f32(batch_n * bpr).expect("bxsc");
+            let mut bxq2 = cuda.alloc_i8(batch_n * bpr * 32).expect("bxq2");
+            let mut bxsc2 = cuda.alloc_f32(batch_n * bpr).expect("bxsc2");
+            crate::quant_matvec_k6_batch_mma_hilo(
+                &cuda,
+                q_raw,
+                sup_raw,
+                sub_raw,
+                &xb_dev,
+                &mut bxq,
+                &mut bxsc,
+                Some(&mut bxq2),
+                Some(&mut bxsc2),
+                &mut yb_raw,
+                rows,
+                batch_n,
+                cols,
+                bpr,
+            )
+            .expect("k6 batch mma hilo");
+            crate::quant_matvec_cached_batch_mma_hilo(
+                &cuda,
+                q_cac,
+                sc_cac,
+                &xb_dev,
+                &mut bxq,
+                &mut bxsc,
+                Some(&mut bxq2),
+                Some(&mut bxsc2),
+                &mut yb_cac,
+                rows,
+                batch_n,
+                cols,
+                bpr,
+            )
+            .expect("cached batch mma hilo");
+            yb_raw.download(&cuda, &mut got_b).unwrap();
+            yb_cac.download(&cuda, &mut want_b).unwrap();
+            let mma_err = got_b
+                .iter()
+                .zip(&want_b)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                mma_err <= 1e-4,
+                "k6 batch mma hilo ({rows}x{cols}): max_err={mma_err:.3e}"
+            );
+        }
     }
 }
 
@@ -1057,6 +1280,10 @@ fn raw_table_matches_cached_residency_and_uploads() {
             TableFormat::Tc { bits, .. } => {
                 mcf::encode_tc_tensor(&src, rows, cols, u32::from(bits), group).expect("encode tc")
             }
+            TableFormat::Q8 => (
+                ModelDType::Q8,
+                mcf::encode_q_tensor(&src, rows, cols, 8).expect("encode q8"),
+            ),
         };
         let (raw_weight, cached_weight, built) =
             raw_and_cached_weights(dtype, &format!("{format:?}"), rows, cols, &payload);
@@ -1081,6 +1308,7 @@ fn raw_table_matches_cached_residency_and_uploads() {
             TableFormat::Tc { bits, .. } => {
                 cols.div_ceil(64) * mcf::tc_block_bytes(u32::from(bits))
             }
+            TableFormat::Q8 => blocks_per_row * 32,
         };
         assert_eq!(
             bytes,
@@ -2155,6 +2383,170 @@ fn host_routed_split_prefill_matches_cpu() {
             );
         }
     }
+}
+
+#[test]
+fn stacked_q8_moe_device_and_pool_match_cpu() {
+    use mantle_engine::runtime::{
+        MoEActivation, MoEExperts, MoELayer, StackedExperts, StackedMat, StackedRows,
+    };
+    let Ok(cuda) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let blas = super::Blas::new(&cuda).expect("blas");
+    let hidden = 64usize;
+    let width = 32usize;
+    let experts = 8usize;
+    let top_k = 2usize;
+
+    let seeded = |len: usize, seed: u64, scale: f32| -> Vec<f32> {
+        let mut state = seed | 1;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let unit = ((state >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+                unit * scale
+            })
+            .collect()
+    };
+    let gate_up = seeded(experts * 2 * width * hidden, 1811, 0.35);
+    let down = seeded(experts * hidden * width, 1823, 0.35);
+    let gu_raw = mcf::encode_q_tensor(&gate_up, experts * 2 * width, hidden, 8).expect("q8 gu");
+    let dn_raw = mcf::encode_q_tensor(&down, experts * hidden, width, 8).expect("q8 dn");
+    let stacked = StackedExperts {
+        gate_up: StackedMat::Quant(
+            Mat::from_owned_raw(experts * 2 * width, hidden, ModelDType::Q8, gu_raw)
+                .expect("q8 gu mat"),
+        ),
+        down: StackedMat::Quant(
+            Mat::from_owned_raw(experts * hidden, width, ModelDType::Q8, dn_raw)
+                .expect("q8 dn mat"),
+        ),
+        experts,
+        intermediate: width,
+        rows: StackedRows::Interleaved,
+        gate_up_name: String::new(),
+        down_name: String::new(),
+    };
+    let moe = MoELayer {
+        router: seeded_f32_weight("router", experts, hidden, 1857, 0.3),
+        expert_bias: LoadedVec {
+            name: String::new(),
+            dtype: ModelDType::F32,
+            values: vec![0.0; experts],
+        },
+        shared: None,
+        experts: MoEExperts::Stacked(Box::new(stacked)),
+        activation: MoEActivation::Silu,
+        router_score: mantle_engine::RouterScore::Softmax,
+        top_k,
+        route_scale: 1.0,
+        norm_eps: 0.0,
+    };
+
+    assert!(super::supports_table_device_moe(&moe, hidden));
+    assert!(super::supports_expert_pool(&moe, hidden, false));
+
+    let mut cache = std::collections::HashMap::new();
+    let mut cpu =
+        super::HostRoutedFfn::new(&cuda, moe.clone(), hidden, false, false, 0, &mut cache)
+            .expect("cpu HostRoutedFfn");
+    let mut pooled =
+        super::HostRoutedFfn::new(&cuda, moe.clone(), hidden, false, false, 4, &mut cache)
+            .expect("pooled HostRoutedFfn");
+    let mut device = super::DeviceRoutedFfn::from_moe(&cuda, &moe, hidden, &mut cache)
+        .expect("device DeviceRoutedFfn");
+
+    let gemm = super::prefill::Gemm::new(&cuda, &blas, super::MmaTerms::One);
+    let n = 64usize;
+    let xs: Vec<f32> = (0..n * hidden)
+        .map(|i| ((i as f32) * 0.041 - 1.1).cos() * 0.6)
+        .collect();
+    let other: Vec<f32> = (0..n * hidden)
+        .map(|i| ((i as f32) * 0.059 + 0.5).sin() * 0.6)
+        .collect();
+    let norm = cuda.alloc_from(&xs).expect("norm");
+    let norm_other = cuda.alloc_from(&other).expect("norm other");
+
+    let mut cpu_out = cuda.alloc_f32(n * hidden).expect("cpu out");
+    let mut wrong_out = cuda.alloc_f32(n * hidden).expect("wrong out");
+    let mut scratch = super::MoeBatchScratch::default();
+    cpu.run_batch_with_shared(&gemm, &mut scratch, &norm, &mut cpu_out, n)
+        .expect("cpu prefill");
+    cpu.run_batch_with_shared(&gemm, &mut scratch, &norm_other, &mut wrong_out, n)
+        .expect("cpu wrong");
+    let mut want = vec![0.0f32; n * hidden];
+    let mut wrong = vec![0.0f32; n * hidden];
+    cpu_out.download(&cuda, &mut want).unwrap();
+    wrong_out.download(&cuda, &mut wrong).unwrap();
+    let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let wrong_input = mantle_testkit::max_abs_diff_checked(&wrong, &want, "wrong input");
+
+    // 1. GPU streaming pool prefill matches CPU.
+    let mut pool_out = cuda.alloc_f32(n * hidden).expect("pool out");
+    pooled
+        .run_batch_streamed(&gemm, &mut scratch, &norm, &mut pool_out, n, false)
+        .expect("pool prefill");
+    let mut got_pool = vec![0.0f32; n * hidden];
+    pool_out.download(&cuda, &mut got_pool).unwrap();
+    let pool_diff = mantle_testkit::max_abs_diff_checked(&got_pool, &want, "q8 pool prefill");
+    assert!(
+        pool_diff < 2e-2 * scale && pool_diff * 20.0 < wrong_input,
+        "q8 pool prefill: diff={pool_diff:.2e}, wrong={wrong_input:.2e}, scale={scale:.2e}"
+    );
+
+    // 2. On-device DeviceRoutedFfn prefill matches CPU.
+    let mut dev_out = cuda.alloc_f32(n * hidden).expect("dev out");
+    let mut row_in = cuda.alloc_f32(hidden).expect("row in");
+    let mut row_out = cuda.alloc_f32(hidden).expect("row out");
+    device
+        .run_batch(
+            &gemm,
+            super::Int8Decode::Fast,
+            &mut scratch,
+            &norm,
+            &mut dev_out,
+            &mut row_in,
+            &mut row_out,
+            hidden,
+            n,
+        )
+        .expect("device prefill");
+    let mut got_dev = vec![0.0f32; n * hidden];
+    dev_out.download(&cuda, &mut got_dev).unwrap();
+    let dev_diff = mantle_testkit::max_abs_diff_checked(&got_dev, &want, "q8 device prefill");
+    assert!(
+        dev_diff < 2e-2 * scale && dev_diff * 20.0 < wrong_input,
+        "q8 device prefill: diff={dev_diff:.2e}, wrong={wrong_input:.2e}, scale={scale:.2e}"
+    );
+
+    // 3. On-device DeviceRoutedFfn single-token decode matches token 0 of CPU.
+    let norm0 = cuda.alloc_from(&xs[..hidden]).expect("norm0");
+    let mut dec_out = cuda.alloc_f32(hidden).expect("dec out");
+    device
+        .run(
+            &cuda,
+            &blas,
+            super::Int8Decode::Fast,
+            &norm0,
+            &mut dec_out,
+            None,
+        )
+        .expect("device decode");
+    let mut got_dec = vec![0.0f32; hidden];
+    dec_out.download(&cuda, &mut got_dec).unwrap();
+    let dec_diff =
+        mantle_testkit::max_abs_diff_checked(&got_dec, &want[..hidden], "q8 device decode");
+    let dec_wrong =
+        mantle_testkit::max_abs_diff_checked(&wrong[..hidden], &want[..hidden], "q8 wrong decode");
+    assert!(
+        dec_diff < 2e-2 * scale && dec_diff * 20.0 < dec_wrong,
+        "q8 device decode: diff={dec_diff:.2e}, wrong={dec_wrong:.2e}, scale={scale:.2e}"
+    );
 }
 
 #[test]
