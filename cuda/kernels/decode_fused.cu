@@ -226,6 +226,7 @@ struct DecodeQkPrepStoreQ8Args {
   const float *v_ones;
   const double *inv_freq;
   const int *pos_ptr;
+  const int *rope_pos_ptr;
   int pos;
   int cache_pos;
   int cache_len;
@@ -334,12 +335,13 @@ __global__ void df_qk_prep_store_kv_q8_kernel(const DecodeQkPrepStoreQ8Args a) {
   __shared__ float kv_tmp[1024];
   const int head = blockIdx.x;
   const int tid = threadIdx.x;
-  const int pos_val = a.pos_ptr ? *a.pos_ptr : a.pos;
+  const int kv_pos_val = a.pos_ptr ? *a.pos_ptr : a.pos;
+  const int rope_pos_val = a.rope_pos_ptr ? *a.rope_pos_ptr : kv_pos_val;
 
   if (head < a.n_heads_q) {
     const size_t base = static_cast<size_t>(head) * a.head_dim;
     df_prep_head(a.q_in + base, a.q_bias ? a.q_bias + base : nullptr, a.q_w,
-                 a.inv_freq, a.q_out + base, red, pos_val, a.rope_scale,
+                 a.inv_freq, a.q_out + base, red, rope_pos_val, a.rope_scale,
                  a.head_dim, a.half, a.eps);
     MANTLE_PDL_TRIGGER();
     return;
@@ -351,16 +353,16 @@ __global__ void df_qk_prep_store_kv_q8_kernel(const DecodeQkPrepStoreQ8Args a) {
   const size_t base = static_cast<size_t>(h) * a.head_dim;
   if (is_k) {
     df_prep_head(a.k_in + base, a.k_bias ? a.k_bias + base : nullptr, a.k_w,
-                 a.inv_freq, kv_tmp, red, pos_val, a.rope_scale, a.head_dim,
+                 a.inv_freq, kv_tmp, red, rope_pos_val, a.rope_scale, a.head_dim,
                  a.half, a.eps);
   } else {
     df_prep_head(a.v_in + base, a.v_bias ? a.v_bias + base : nullptr,
-                 a.v_ones, nullptr, kv_tmp, red, pos_val, 1.0f, a.head_dim, 0,
+                 a.v_ones, nullptr, kv_tmp, red, kv_pos_val, 1.0f, a.head_dim, 0,
                  a.eps);
   }
   __syncthreads();
 
-  const int slot = a.pos_ptr ? (pos_val % a.cache_len) : a.cache_pos;
+  const int slot = a.pos_ptr ? (kv_pos_val % a.cache_len) : a.cache_pos;
   const int blocks_per_head = a.head_dim >> 5;
   const int warps = blockDim.x >> 5;
   const int lane = tid & 31;

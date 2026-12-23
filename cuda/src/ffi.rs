@@ -1757,6 +1757,19 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaApplyMRoPERowsF32(
+        x: *mut f32,
+        inv_freq: *const f64,
+        pos_thw: *const i32,
+        axis_map: *const i32,
+        attn_scale: f32,
+        head_dim: i32,
+        half: i32,
+        n_heads: i32,
+        n_rows: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaStoreKVF16Rows(
         cache_k: *mut u16,
         cache_v: *mut u16,
@@ -2537,6 +2550,35 @@ unsafe extern "C" {
         bias: *const f32,
         rows: i32,
         cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaGeluTanhBiasF32(
+        x: *mut f32,
+        bias: *const f32,
+        rows: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaSplitQkvBiasF32(
+        qkv: *const f32,
+        bias: *const f32,
+        q: *mut f32,
+        k: *mut f32,
+        v: *mut f32,
+        n: i32,
+        hidden: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAddPosEmbedBilinearF32(
+        x: *mut f32,
+        pos_table: *const f32,
+        indices: *const i32,
+        weights: *const f32,
+        n: i32,
+        hidden: i32,
+        table_rows: i32,
         stream: CudaStream,
     ) -> i32;
     pub(crate) fn mantleCudaAddBiasRowsF32(

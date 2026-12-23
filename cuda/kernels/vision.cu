@@ -20,6 +20,50 @@ __device__ __forceinline__ float warpMaxF32(float v) {
     return v;
 }
 
+static int vision_grid_1d(long long total, int block) {
+    const long long blocks = (total + block - 1) / block;
+    return (int)(blocks < 65535 ? blocks : 65535);
+}
+
+template <bool TANH>
+__global__ void gelu_bias_f32_kernel(
+    float* __restrict__ x,
+    const float* __restrict__ bias,
+    int rows,
+    int cols)
+{
+    const long long total = (long long)rows * cols;
+    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (long long)gridDim.x * blockDim.x) {
+        float v = x[idx];
+        if (bias) v += bias[idx % cols];
+        if constexpr (TANH) {
+            const float inner = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+            x[idx] = 0.5f * v * (1.0f + tanhf(inner));
+        } else {
+            x[idx] = 0.5f * v * (1.0f + (float)erf((double)v * 0.70710678118654752440));
+        }
+    }
+}
+
+template <bool TANH>
+static int launch_gelu_bias_f32(
+    float* x,
+    const float* bias,
+    int rows,
+    int cols,
+    cudaStream_t stream)
+{
+    if (!x || rows <= 0 || cols <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    const long long total = (long long)rows * cols;
+    const int block = 256;
+    const int grid = vision_grid_1d(total, block);
+    gelu_bias_f32_kernel<TANH><<<grid, block, 0, stream>>>(x, bias, rows, cols);
+    return cudaGetLastError();
+}
+
 extern "C" {
 
 // ---------------------------------------------------------------------------
@@ -381,25 +425,11 @@ int mantleCudaLayerNormRowsF32(
 }
 
 // ---------------------------------------------------------------------------
-// Exact (erf) GELU in place over [rows][cols], with optional per-column bias:
-// x[i] = gelu(x[i] + bias[i % cols]). erf is evaluated in double to match the
-// host's math.Erf(float64) path.
+// GELU in place over [rows][cols], with optional per-column bias:
+// x[i] = gelu(x[i] + bias[i % cols]). Exact mode evaluates erf in double to
+// match the host's math.Erf(float64) path; tanh mode uses PyTorch's exact
+// tanhf approximation.
 // ---------------------------------------------------------------------------
-__global__ void gelu_exact_bias_f32_kernel(
-    float* __restrict__ x,
-    const float* __restrict__ bias,
-    int rows,
-    int cols)
-{
-    const long long total = (long long)rows * cols;
-    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
-         idx += (long long)gridDim.x * blockDim.x) {
-        float v = x[idx];
-        if (bias) v += bias[idx % cols];
-        x[idx] = 0.5f * v * (1.0f + (float)erf((double)v * 0.70710678118654752440));
-    }
-}
-
 int mantleCudaGeluExactBiasF32(
     float* x,
     const float* bias,
@@ -407,13 +437,122 @@ int mantleCudaGeluExactBiasF32(
     int cols,
     cudaStream_t stream)
 {
-    if (!x || rows <= 0 || cols <= 0) {
+    return launch_gelu_bias_f32<false>(x, bias, rows, cols, stream);
+}
+
+int mantleCudaGeluTanhBiasF32(
+    float* x,
+    const float* bias,
+    int rows,
+    int cols,
+    cudaStream_t stream)
+{
+    return launch_gelu_bias_f32<true>(x, bias, rows, cols, stream);
+}
+
+// ---------------------------------------------------------------------------
+// Split fused QKV projection [n][3*hidden] (with optional bias [3*hidden]) into
+// contiguous q, k, v buffers of shape [n][hidden].
+// ---------------------------------------------------------------------------
+__global__ void vision_split_qkv_bias_f32_kernel(
+    const float* __restrict__ qkv,
+    const float* __restrict__ bias,
+    float* __restrict__ q,
+    float* __restrict__ k,
+    float* __restrict__ v,
+    int n,
+    int hidden)
+{
+    const long long total = (long long)n * hidden;
+    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (long long)gridDim.x * blockDim.x) {
+        const long long row = idx / hidden;
+        const int col = (int)(idx % hidden);
+        const long long base = row * 3 * (long long)hidden;
+        float qv = qkv[base + col];
+        float kv = qkv[base + hidden + col];
+        float vv = qkv[base + 2 * (long long)hidden + col];
+        if (bias) {
+            qv += bias[col];
+            kv += bias[hidden + col];
+            vv += bias[2 * (long long)hidden + col];
+        }
+        q[idx] = qv;
+        k[idx] = kv;
+        v[idx] = vv;
+    }
+}
+
+int mantleCudaSplitQkvBiasF32(
+    const float* qkv,
+    const float* bias,
+    float* q,
+    float* k,
+    float* v,
+    int n,
+    int hidden,
+    cudaStream_t stream)
+{
+    if (!qkv || !q || !k || !v || n <= 0 || hidden <= 0) {
         return cudaErrorInvalidValue;
     }
-    const long long total = (long long)rows * cols;
+    const long long total = (long long)n * hidden;
     const int block = 256;
-    const int grid = (int)((total + block - 1) / block);
-    gelu_exact_bias_f32_kernel<<<grid, block, 0, stream>>>(x, bias, rows, cols);
+    const int grid = vision_grid_1d(total, block);
+    vision_split_qkv_bias_f32_kernel<<<grid, block, 0, stream>>>(qkv, bias, q, k, v, n, hidden);
+    return cudaGetLastError();
+}
+
+// ---------------------------------------------------------------------------
+// In-place 4-tap bilinear position embedding add:
+// x[p, c] += sum_{t=0..3} w[p, t] * pos_table[idx[p, t], c] (skipping OOB idx).
+// ---------------------------------------------------------------------------
+__global__ void vision_add_pos_embed_bilinear_f32_kernel(
+    float* __restrict__ x,
+    const float* __restrict__ pos_table,
+    const int* __restrict__ indices,
+    const float* __restrict__ weights,
+    int n,
+    int hidden,
+    int table_rows)
+{
+    const long long total = (long long)n * hidden;
+    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (long long)gridDim.x * blockDim.x) {
+        const long long p = idx / hidden;
+        const int c = (int)(idx % hidden);
+        float acc = 0.0f;
+        const int* idx4 = indices + p * 4;
+        const float* w4 = weights + p * 4;
+        #pragma unroll
+        for (int t = 0; t < 4; t++) {
+            const int r = idx4[t];
+            if (r >= 0 && r < table_rows) {
+                acc += w4[t] * pos_table[(long long)r * hidden + c];
+            }
+        }
+        x[idx] += acc;
+    }
+}
+
+int mantleCudaAddPosEmbedBilinearF32(
+    float* x,
+    const float* pos_table,
+    const int* indices,
+    const float* weights,
+    int n,
+    int hidden,
+    int table_rows,
+    cudaStream_t stream)
+{
+    if (!x || !pos_table || !indices || !weights || n <= 0 || hidden <= 0 || table_rows <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    const long long total = (long long)n * hidden;
+    const int block = 256;
+    const int grid = vision_grid_1d(total, block);
+    vision_add_pos_embed_bilinear_f32_kernel<<<grid, block, 0, stream>>>(
+        x, pos_table, indices, weights, n, hidden, table_rows);
     return cudaGetLastError();
 }
 

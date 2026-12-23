@@ -50,6 +50,26 @@ __global__ void apply_rope_f32_rows_kernel(
     }
 }
 
+static bool valid_rope_rows(
+    const float* x,
+    const double* inv_freq,
+    int head_dim,
+    int half,
+    int n_heads,
+    int n_rows)
+{
+    // gridDim.y caps at 65535, so the prompt rows take gridDim.x and the heads
+    // take gridDim.y, which no head layout reaches.
+    return x && inv_freq && head_dim > 0 && half > 0 && n_heads > 0 && n_rows > 0 &&
+           half * 2 <= head_dim && n_heads <= 65535;
+}
+
+static int rope_rows_block(int half) {
+    if (half < 64) return 32;
+    if (half < 128) return 64;
+    return 128;
+}
+
 extern "C" __host__ int mantleCudaApplyRoPERowsF32(
     float* x,
     const double* inv_freq,
@@ -61,23 +81,66 @@ extern "C" __host__ int mantleCudaApplyRoPERowsF32(
     int n_rows,
     cudaStream_t stream)
 {
-    if (!x || !inv_freq || head_dim <= 0 || half <= 0 || n_heads <= 0 || n_rows <= 0 || start_pos < 0) {
-        return cudaErrorInvalidValue;
-    }
-    if (half * 2 > head_dim) {
-        return cudaErrorInvalidValue;
-    }
-    // gridDim.y caps at 65535, so the prompt rows take gridDim.x and the heads
-    // take gridDim.y, which no head layout reaches.
-    if (n_heads > 65535) {
+    if (!valid_rope_rows(x, inv_freq, head_dim, half, n_heads, n_rows) || start_pos < 0) {
         return cudaErrorInvalidValue;
     }
     if (attn_scale == 0.0f) attn_scale = 1.0f;
-    int block = 128;
-    if (half < 128) block = 64;
-    if (half < 64) block = 32;
     dim3 grid(n_rows, n_heads);
-    apply_rope_f32_rows_kernel<<<grid, block, 0, stream>>>(x, inv_freq, start_pos, attn_scale, head_dim, half, n_heads);
+    apply_rope_f32_rows_kernel<<<grid, rope_rows_block(half), 0, stream>>>(
+        x, inv_freq, start_pos, attn_scale, head_dim, half, n_heads);
+    return cudaGetLastError();
+}
+
+// 3D MRoPE over [n_rows, n_heads, head_dim]: each pair i selects axis_map[i]
+// in {0, 1, 2} from that row's (t, h, w) triple in pos_thw and leaves
+// [2*half, head_dim) untouched.
+__global__ void apply_mrope_f32_rows_kernel(
+    float* __restrict__ x,
+    const double* __restrict__ inv_freq,
+    const int* __restrict__ pos_thw,
+    const int* __restrict__ axis_map,
+    float attn_scale,
+    int head_dim,
+    int half,
+    int n_heads)
+{
+    const int head = blockIdx.y;
+    const int row = blockIdx.x;
+    float* xh = x + ((size_t)row * n_heads + head) * head_dim;
+    const int* thw = pos_thw + (size_t)row * 3;
+    for (int i = threadIdx.x; i < half; i += blockDim.x) {
+        const int axis = axis_map[i];
+        if (axis < 0 || axis >= 3) continue;
+        float c, s;
+        rope_sincosf((double)thw[axis], inv_freq[i], &s, &c);
+        c *= attn_scale;
+        s *= attn_scale;
+        float x0 = xh[i];
+        float x1 = xh[i + half];
+        xh[i] = x0 * c - x1 * s;
+        xh[i + half] = x0 * s + x1 * c;
+    }
+}
+
+extern "C" __host__ int mantleCudaApplyMRoPERowsF32(
+    float* x,
+    const double* inv_freq,
+    const int* pos_thw,
+    const int* axis_map,
+    float attn_scale,
+    int head_dim,
+    int half,
+    int n_heads,
+    int n_rows,
+    cudaStream_t stream)
+{
+    if (!valid_rope_rows(x, inv_freq, head_dim, half, n_heads, n_rows) || !pos_thw || !axis_map) {
+        return cudaErrorInvalidValue;
+    }
+    if (attn_scale == 0.0f) attn_scale = 1.0f;
+    dim3 grid(n_rows, n_heads);
+    apply_mrope_f32_rows_kernel<<<grid, rope_rows_block(half), 0, stream>>>(
+        x, inv_freq, pos_thw, axis_map, attn_scale, head_dim, half, n_heads);
     return cudaGetLastError();
 }
 

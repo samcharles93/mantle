@@ -284,6 +284,69 @@ pub fn apply_rope_rows(
     )
 }
 
+/// Applies 3D MRoPE to `n_rows` consecutive `[n_heads, head_dim]` rows.
+///
+/// `inv_freq` is `f64` with length `half`, `pos_thw` is `i32` with length at
+/// least `n_rows * 3` (`[t, h, w]` per row), and `axis_map` is `i32` with
+/// length at least `half` selecting axis `0`, `1`, or `2` per pair. Elements in
+/// `[2 * half, head_dim)` are left untouched.
+pub fn apply_mrope_rows(
+    cuda: &Cuda,
+    x: &mut DeviceBuffer,
+    inv_freq: &DeviceBuffer,
+    pos_thw: &DeviceBuffer,
+    axis_map: &DeviceBuffer,
+    attn_scale: f32,
+    head_dim: usize,
+    half: usize,
+    n_heads: usize,
+    n_rows: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaApplyMRoPERowsF32";
+    let (head_dim_cuda, half_cuda, n_heads_cuda) = check_rope_dims(OP, head_dim, half, n_heads)?;
+    if n_heads > 65535 {
+        return Err(CudaError::invalid(
+            OP,
+            "n_heads exceeds grid limit of 65535",
+        ));
+    }
+    let n_rows_cuda = dim(OP, "n_rows", n_rows)?;
+    let total = n_rows
+        .checked_mul(n_heads)
+        .and_then(|value| value.checked_mul(head_dim))
+        .ok_or_else(|| CudaError::invalid(OP, "n_rows * n_heads * head_dim overflows"))?;
+    let pos_len = n_rows
+        .checked_mul(3)
+        .ok_or_else(|| CudaError::invalid(OP, "n_rows * 3 overflows"))?;
+    require_f32(OP, x, total, "x")?;
+    require(OP, inv_freq, half, "inv_freq")?;
+    crate::vision::require_i32(OP, pos_thw, pos_len, "pos_thw")?;
+    crate::vision::require_i32(OP, axis_map, half, "axis_map")?;
+    let x_ptr = x.f32_ptr(OP)?;
+    let inv_ptr = inv_freq.f64_const(OP)?;
+    let pos_ptr = pos_thw.i32_const(OP)?;
+    let axis_ptr = axis_map.i32_const(OP)?;
+    // SAFETY: x, inv_freq, pos_thw, and axis_map cover their validated shapes
+    // and dtypes, and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaApplyMRoPERowsF32(
+                x_ptr,
+                inv_ptr,
+                pos_ptr,
+                axis_ptr,
+                attn_scale,
+                head_dim_cuda,
+                half_cuda,
+                n_heads_cuda,
+                n_rows_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Converts one `f32` row to `f16` at `cache_pos * kv_stride`.
 pub fn store_kv_f16_row(
     cuda: &Cuda,
@@ -5457,5 +5520,206 @@ mod tests {
                 "hd={head_dim} ring prefill vs decode diff {ring_diff}"
             );
         }
+    }
+
+    #[test]
+    fn apply_mrope_rows_matches_cpu_and_discriminates_against_1d() {
+        let _guard = mantle_testkit::gpu_lock();
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let n_rows = 4usize;
+        let n_heads = 4usize;
+        let head_dim = 256usize;
+        let half = 32usize;
+        let attn_scale = 0.85f32;
+        // Interleaved [11, 11, 10] section layout matching Qwen3.5.
+        let axis_map: Vec<i32> = (0..half)
+            .map(|i| match i % 3 {
+                0 => 0,
+                1 => 1,
+                _ => 2,
+            })
+            .collect();
+        let pos_thw: Vec<i32> = vec![
+            0, 0, 0, //
+            1, 4, 2, //
+            16005, 13, 7, //
+            16006, 200, 95,
+        ];
+        let inv_freq: Vec<f64> = (0..half)
+            .map(|i| 10_000_000.0f64.powf(-(i as f64) / half as f64))
+            .collect();
+        let x_init = det_vec(n_rows * n_heads * head_dim, 0xA17B_3D00);
+
+        let inv_dev = cuda.alloc_from_f64(&inv_freq).unwrap();
+        let pos_dev = cuda.alloc_i32(pos_thw.len()).unwrap();
+        pos_dev.upload_i32(&cuda, &pos_thw).unwrap();
+        let axis_dev = cuda.alloc_i32(axis_map.len()).unwrap();
+        axis_dev.upload_i32(&cuda, &axis_map).unwrap();
+
+        let mut x_mrope = cuda.alloc_from(&x_init).unwrap();
+        apply_mrope_rows(
+            &cuda,
+            &mut x_mrope,
+            &inv_dev,
+            &pos_dev,
+            &axis_dev,
+            attn_scale,
+            head_dim,
+            half,
+            n_heads,
+            n_rows,
+        )
+        .unwrap();
+        let mut got = vec![0.0f32; x_init.len()];
+        x_mrope.download(&cuda, &mut got).unwrap();
+
+        // Scalar f64 reference.
+        let mut want = x_init.clone();
+        for row in 0..n_rows {
+            let thw = &pos_thw[row * 3..row * 3 + 3];
+            for head in 0..n_heads {
+                let base = (row * n_heads + head) * head_dim;
+                for (i, &axis) in axis_map.iter().enumerate() {
+                    let angle = thw[axis as usize] as f64 * inv_freq[i];
+                    let c = (angle.cos() as f32) * attn_scale;
+                    let s = (angle.sin() as f32) * attn_scale;
+                    let x0 = want[base + i];
+                    let x1 = want[base + i + half];
+                    want[base + i] = x0 * c - x1 * s;
+                    want[base + i + half] = x0 * s + x1 * c;
+                }
+            }
+        }
+        let residual = max_diff(&got, &want);
+
+        // Unrotated tail [2*half..head_dim) must remain bit-identical.
+        for row in 0..n_rows {
+            for head in 0..n_heads {
+                let base = (row * n_heads + head) * head_dim;
+                for d in (2 * half)..head_dim {
+                    assert_eq!(
+                        got[base + d].to_bits(),
+                        x_init[base + d].to_bits(),
+                        "tail modified at row={row} head={head} d={d}"
+                    );
+                }
+            }
+        }
+
+        // Discriminate against 1D apply_rope_rows starting at t0 = 16005.
+        let mut x_1d = cuda.alloc_from(&x_init).unwrap();
+        apply_rope_rows(
+            &cuda, &mut x_1d, &inv_dev, 16005, attn_scale, head_dim, half, n_heads, n_rows,
+        )
+        .unwrap();
+        let mut got_1d = vec![0.0f32; x_init.len()];
+        x_1d.download(&cuda, &mut got_1d).unwrap();
+        let disc_1d = max_diff(&got, &got_1d);
+
+        // Diagonal [p, p, p] must match 1D apply_rope_rows bit-for-bit, and
+        // attn_scale == 0.0 must map to 1.0.
+        let diag_pos: Vec<i32> = (0..n_rows)
+            .flat_map(|r| {
+                let p = 50 + r as i32;
+                [p, p, p]
+            })
+            .collect();
+        let diag_dev = cuda.alloc_i32(diag_pos.len()).unwrap();
+        diag_dev.upload_i32(&cuda, &diag_pos).unwrap();
+        let mut x_diag = cuda.alloc_from(&x_init).unwrap();
+        apply_mrope_rows(
+            &cuda,
+            &mut x_diag,
+            &inv_dev,
+            &diag_dev,
+            &axis_dev,
+            0.0,
+            head_dim,
+            half,
+            n_heads,
+            n_rows,
+        )
+        .unwrap();
+        let mut x_1d_diag = cuda.alloc_from(&x_init).unwrap();
+        apply_rope_rows(
+            &cuda,
+            &mut x_1d_diag,
+            &inv_dev,
+            50,
+            0.0,
+            head_dim,
+            half,
+            n_heads,
+            n_rows,
+        )
+        .unwrap();
+        let mut got_diag = vec![0.0f32; x_init.len()];
+        let mut got_1d_diag = vec![0.0f32; x_init.len()];
+        x_diag.download(&cuda, &mut got_diag).unwrap();
+        x_1d_diag.download(&cuda, &mut got_1d_diag).unwrap();
+        assert_eq!(
+            got_diag.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            got_1d_diag.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "diagonal MRoPE [p,p,p] should match 1D RoPE bit-for-bit"
+        );
+
+        // Validation checks: reject f32 inv_freq and f32 pos_thw/axis_map.
+        let bad_f32_inv = cuda.alloc_from(&vec![1.0f32; half]).unwrap();
+        assert!(
+            apply_mrope_rows(
+                &cuda,
+                &mut x_mrope,
+                &bad_f32_inv,
+                &pos_dev,
+                &axis_dev,
+                1.0,
+                head_dim,
+                half,
+                n_heads,
+                n_rows,
+            )
+            .is_err()
+        );
+        let bad_f32_pos = cuda.alloc_from(&vec![0.0f32; pos_thw.len()]).unwrap();
+        assert!(
+            apply_mrope_rows(
+                &cuda,
+                &mut x_mrope,
+                &inv_dev,
+                &bad_f32_pos,
+                &axis_dev,
+                1.0,
+                head_dim,
+                half,
+                n_heads,
+                n_rows,
+            )
+            .is_err()
+        );
+        let short_pos = cuda.alloc_i32(pos_thw.len() - 1).unwrap();
+        assert!(
+            apply_mrope_rows(
+                &cuda,
+                &mut x_mrope,
+                &inv_dev,
+                &short_pos,
+                &axis_dev,
+                1.0,
+                head_dim,
+                half,
+                n_heads,
+                n_rows,
+            )
+            .is_err()
+        );
+
+        eprintln!("apply_mrope_rows: max_diff={residual:.2e} disc_vs_1d={disc_1d:.4}");
+        assert!(residual < 1e-5, "MRoPE residual too large: {residual}");
+        assert!(
+            disc_1d > 0.1,
+            "MRoPE failed to discriminate vs 1D RoPE: {disc_1d}"
+        );
     }
 }

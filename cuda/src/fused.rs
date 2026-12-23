@@ -26,6 +26,7 @@ struct DecodeQkPrepStoreQ8ArgsC {
     v_ones: *const f32,
     inv_freq: *const f64,
     pos_ptr: *const i32,
+    rope_pos_ptr: *const i32,
     pos: i32,
     cache_pos: i32,
     cache_len: i32,
@@ -308,13 +309,24 @@ impl QkPrep<'_> {
     /// Runs [`QkPrep`] reading `pos` from `step_meta[1]` on the device so a
     /// captured graph advances position across steps.
     pub fn run_with_dev_pos(self, cuda: &Cuda, step_meta: &DeviceBuffer) -> Result<(), CudaError> {
-        self.run_inner(cuda, Some(step_meta), 1)
+        self.run_with_dev_pos_at(cuda, step_meta, 1)
+    }
+
+    /// Runs [`QkPrep`] reading `pos` from `step_meta[pos_slot]` on the device so
+    /// a captured graph can use a RoPE position independent of the KV cache slot.
+    pub fn run_with_dev_pos_at(
+        self,
+        cuda: &Cuda,
+        step_meta: &DeviceBuffer,
+        pos_slot: usize,
+    ) -> Result<(), CudaError> {
+        self.run_inner(cuda, Some((step_meta, pos_slot)), 1)
     }
 
     fn run_inner(
         self,
         cuda: &Cuda,
-        step_meta: Option<&DeviceBuffer>,
+        step_meta: Option<(&DeviceBuffer, usize)>,
         rows: usize,
     ) -> Result<(), CudaError> {
         const OP: &str = "mantleCudaDecodeQkPrepRows";
@@ -330,7 +342,7 @@ impl QkPrep<'_> {
             std::ptr::null()
         };
         let pos_ptr = match step_meta {
-            Some(meta) => Some(meta.i32_const_at(OP, 1)?),
+            Some((meta, pos_slot)) => Some(meta.i32_const_at(OP, pos_slot)?),
             None => None,
         };
         let pos = if pos_ptr.is_some() {
@@ -464,6 +476,74 @@ pub fn qk_prep_store_kv_q8(
     n_heads_k: usize,
     eps: f32,
 ) -> Result<(), CudaError> {
+    qk_prep_store_kv_q8_with_rope_slot(
+        cuda,
+        q_in,
+        k_in,
+        v_in,
+        q_out,
+        k_q_cache,
+        k_scales,
+        v_q_cache,
+        v_scales,
+        q_bias,
+        k_bias,
+        v_bias,
+        q_w,
+        k_w,
+        v_ones,
+        inv_freq,
+        step_meta,
+        None,
+        pos,
+        cache_pos,
+        cache_len,
+        kv_stride,
+        blocks_per_row,
+        rope_scale,
+        head_dim,
+        rope_half,
+        n_heads_q,
+        n_heads_k,
+        eps,
+    )
+}
+
+/// Fused Q/K norm+RoPE + V optional bias/norm + Q8 KV cache quantize & store,
+/// optionally reading the RoPE position from `step_meta[rope_pos_slot]` while
+/// keeping KV cache slot indexing on `step_meta[1]`.
+#[allow(clippy::too_many_arguments)]
+pub fn qk_prep_store_kv_q8_with_rope_slot(
+    cuda: &Cuda,
+    q_in: &DeviceBuffer,
+    k_in: &DeviceBuffer,
+    v_in: &DeviceBuffer,
+    q_out: &mut DeviceBuffer,
+    k_q_cache: &mut DeviceBuffer,
+    k_scales: &mut DeviceBuffer,
+    v_q_cache: &mut DeviceBuffer,
+    v_scales: &mut DeviceBuffer,
+    q_bias: Option<&DeviceBuffer>,
+    k_bias: Option<&DeviceBuffer>,
+    v_bias: Option<&DeviceBuffer>,
+    q_w: Option<&DeviceBuffer>,
+    k_w: Option<&DeviceBuffer>,
+    v_ones: Option<&DeviceBuffer>,
+    inv_freq: Option<&DeviceBuffer>,
+    step_meta: Option<&DeviceBuffer>,
+    rope_pos_slot: Option<usize>,
+    pos: usize,
+    cache_pos: usize,
+    cache_len: usize,
+    kv_stride: usize,
+    blocks_per_row: usize,
+    rope_scale: f32,
+    head_dim: usize,
+    rope_half: usize,
+    n_heads_q: usize,
+    n_heads_k: usize,
+    eps: f32,
+) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaDecodeQkPrepStoreKvQ8";
     if head_dim > 1024 || !head_dim.is_multiple_of(32) {
         return Err(CudaError::invalid(
@@ -495,9 +575,19 @@ pub fn qk_prep_store_kv_q8(
     } else {
         std::ptr::null()
     };
-    let (pos_ptr, pos_c, cache_pos_c) = match step_meta {
-        Some(meta) => (meta.i32_const_at(OP, 1)?, 0, 0),
-        None => (
+    let (pos_ptr, rope_pos_ptr, pos_c, cache_pos_c) = match (step_meta, rope_pos_slot) {
+        (Some(meta), Some(rope_slot)) => (
+            meta.i32_const_at(OP, 1)?,
+            meta.i32_const_at(OP, rope_slot)?,
+            0,
+            0,
+        ),
+        (Some(meta), None) => (meta.i32_const_at(OP, 1)?, std::ptr::null(), 0, 0),
+        (None, Some(_)) => {
+            return Err(CudaError::invalid(OP, "rope_pos_slot requires step_meta"));
+        }
+        (None, None) => (
+            std::ptr::null(),
             std::ptr::null(),
             crate::count(OP, "pos", pos)?,
             crate::count(OP, "cache_pos", cache_pos)?,
@@ -520,6 +610,7 @@ pub fn qk_prep_store_kv_q8(
         v_ones: opt_buf(v_ones, head_dim)?,
         inv_freq: inv_ptr,
         pos_ptr,
+        rope_pos_ptr,
         pos: pos_c,
         cache_pos: cache_pos_c,
         cache_len: dim(OP, "cache_len", cache_len)?,
@@ -1614,5 +1705,344 @@ pub(crate) mod tests {
             }
             assert_ne!(got_q[..q_stride], got_q[q_stride..2 * q_stride]);
         }
+    }
+
+    #[test]
+    fn separate_rope_pos_slot_rotates_at_rope_pos_and_stores_at_kv_slot() {
+        let _guard = mantle_testkit::gpu_lock();
+        let Some(cuda) = device() else {
+            return;
+        };
+        let (head_dim, hq, hk, half, eps) = (64usize, 4usize, 2usize, 32usize, 1e-6f32);
+        let cache_len = 16usize;
+        let kv_stride = hk * head_dim;
+        let blocks_per_row = kv_stride / 32;
+        let q_in = upload(&cuda, &values(hq * head_dim, 61, 1.0));
+        let k_in = upload(&cuda, &values(kv_stride, 62, 1.0));
+        let v_in = upload(&cuda, &values(kv_stride, 63, 1.0));
+        let q_w = upload(&cuda, &values(head_dim, 64, 0.5));
+        let k_w = upload(&cuda, &values(head_dim, 65, 0.5));
+        let inv_freq: Vec<f64> = (0..half)
+            .map(|i| 10000.0f64.powf(-(i as f64) / half as f64))
+            .collect();
+        let inv_dev = cuda.alloc_from_f64(&inv_freq).unwrap();
+
+        // 1. QkPrep::run_with_dev_pos_at(..., 2) with [0, kv_pos=10, rope_pos=3].
+        let step_meta3 = cuda.alloc_i32(3).unwrap();
+        step_meta3.upload_i32(&cuda, &[0, 10, 3]).unwrap();
+        let mut q_at = cuda.alloc_f32(hq * head_dim).unwrap();
+        let mut k_at = cuda.alloc_f32(kv_stride).unwrap();
+        QkPrep {
+            q: QkSide {
+                input: &q_in,
+                output: &mut q_at,
+                bias: None,
+                norm_weight: Some(&q_w),
+                heads: hq,
+            },
+            k: Some(QkSide {
+                input: &k_in,
+                output: &mut k_at,
+                bias: None,
+                norm_weight: Some(&k_w),
+                heads: hk,
+            }),
+            head_dim,
+            rope_half: half,
+            inv_freq: &inv_dev,
+            pos: 99,
+            rope_scale: 1.0,
+            eps,
+        }
+        .run_with_dev_pos_at(&cuda, &step_meta3, 2)
+        .unwrap();
+
+        let mut q_ref3 = cuda.alloc_f32(hq * head_dim).unwrap();
+        let mut k_ref3 = cuda.alloc_f32(kv_stride).unwrap();
+        QkPrep {
+            q: QkSide {
+                input: &q_in,
+                output: &mut q_ref3,
+                bias: None,
+                norm_weight: Some(&q_w),
+                heads: hq,
+            },
+            k: Some(QkSide {
+                input: &k_in,
+                output: &mut k_ref3,
+                bias: None,
+                norm_weight: Some(&k_w),
+                heads: hk,
+            }),
+            head_dim,
+            rope_half: half,
+            inv_freq: &inv_dev,
+            pos: 3,
+            rope_scale: 1.0,
+            eps,
+        }
+        .run(&cuda)
+        .unwrap();
+
+        let mut q_slot1 = cuda.alloc_f32(hq * head_dim).unwrap();
+        QkPrep {
+            q: QkSide {
+                input: &q_in,
+                output: &mut q_slot1,
+                bias: None,
+                norm_weight: Some(&q_w),
+                heads: hq,
+            },
+            k: None,
+            head_dim,
+            rope_half: half,
+            inv_freq: &inv_dev,
+            pos: 0,
+            rope_scale: 1.0,
+            eps,
+        }
+        .run_with_dev_pos(&cuda, &step_meta3)
+        .unwrap();
+
+        let q_at_h = read(&cuda, &q_at);
+        let q_ref3_h = read(&cuda, &q_ref3);
+        let q_slot1_h = read(&cuda, &q_slot1);
+        assert_eq!(
+            q_at_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            q_ref3_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "QkPrep slot=2 q mismatch vs pos=3"
+        );
+        assert_eq!(
+            read(&cuda, &k_at)
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            read(&cuda, &k_ref3)
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "QkPrep slot=2 k mismatch vs pos=3"
+        );
+        let q_disc = q_at_h
+            .iter()
+            .zip(&q_slot1_h)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            q_disc > 0.1,
+            "slot=2 failed to differ from slot=1: {q_disc}"
+        );
+
+        // 2. qk_prep_store_kv_q8_with_rope_slot with wrap-around kv_pos=26 (slot 10)
+        // and rope_pos=3 (slot 3 must remain untouched sentinel).
+        let sentinel_q = vec![-77i8; cache_len * kv_stride];
+        let sentinel_s = vec![-9.5f32; cache_len * blocks_per_row];
+        let alloc_caches = || {
+            let kq = cuda.alloc_i8(cache_len * kv_stride).unwrap();
+            let ks = cuda.alloc_f32(cache_len * blocks_per_row).unwrap();
+            let vq = cuda.alloc_i8(cache_len * kv_stride).unwrap();
+            let vs = cuda.alloc_f32(cache_len * blocks_per_row).unwrap();
+            kq.upload_i8(&cuda, &sentinel_q).unwrap();
+            ks.upload(&cuda, &sentinel_s).unwrap();
+            vq.upload_i8(&cuda, &sentinel_q).unwrap();
+            vs.upload(&cuda, &sentinel_s).unwrap();
+            (kq, ks, vq, vs)
+        };
+
+        step_meta3.upload_i32(&cuda, &[0, 26, 3]).unwrap();
+        let (mut kq_dev, mut ks_dev, mut vq_dev, mut vs_dev) = alloc_caches();
+        let mut q_store_dev = cuda.alloc_f32(hq * head_dim).unwrap();
+        qk_prep_store_kv_q8_with_rope_slot(
+            &cuda,
+            &q_in,
+            &k_in,
+            &v_in,
+            &mut q_store_dev,
+            &mut kq_dev,
+            &mut ks_dev,
+            &mut vq_dev,
+            &mut vs_dev,
+            None,
+            None,
+            None,
+            Some(&q_w),
+            Some(&k_w),
+            None,
+            Some(&inv_dev),
+            Some(&step_meta3),
+            Some(2),
+            0,
+            0,
+            cache_len,
+            kv_stride,
+            blocks_per_row,
+            1.0,
+            head_dim,
+            half,
+            hq,
+            hk,
+            eps,
+        )
+        .unwrap();
+
+        let (mut kq_ref, mut ks_ref, mut vq_ref, mut vs_ref) = alloc_caches();
+        let mut q_store_ref = cuda.alloc_f32(hq * head_dim).unwrap();
+        qk_prep_store_kv_q8(
+            &cuda,
+            &q_in,
+            &k_in,
+            &v_in,
+            &mut q_store_ref,
+            &mut kq_ref,
+            &mut ks_ref,
+            &mut vq_ref,
+            &mut vs_ref,
+            None,
+            None,
+            None,
+            Some(&q_w),
+            Some(&k_w),
+            None,
+            Some(&inv_dev),
+            None,
+            3,
+            10,
+            cache_len,
+            kv_stride,
+            blocks_per_row,
+            1.0,
+            head_dim,
+            half,
+            hq,
+            hk,
+            eps,
+        )
+        .unwrap();
+
+        assert_eq!(
+            read(&cuda, &q_store_dev)
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            read(&cuda, &q_store_ref)
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "store q_out mismatch vs scalar (rope_pos=3, cache_pos=10)"
+        );
+        let kq_h = read_i8(&cuda, &kq_dev);
+        let ks_h = read(&cuda, &ks_dev);
+        let vq_h = read_i8(&cuda, &vq_dev);
+        let vs_h = read(&cuda, &vs_dev);
+        assert_eq!(kq_h, read_i8(&cuda, &kq_ref));
+        assert_eq!(ks_h, read(&cuda, &ks_ref));
+        assert_eq!(vq_h, read_i8(&cuda, &vq_ref));
+        assert_eq!(vs_h, read(&cuda, &vs_ref));
+
+        // Slot 3 must stay untouched while slot 10 holds the written row.
+        for slot in 0..cache_len {
+            let q_slice = &kq_h[slot * kv_stride..(slot + 1) * kv_stride];
+            let s_slice = &ks_h[slot * blocks_per_row..(slot + 1) * blocks_per_row];
+            let v_slice = &vq_h[slot * kv_stride..(slot + 1) * kv_stride];
+            let vs_slice = &vs_h[slot * blocks_per_row..(slot + 1) * blocks_per_row];
+            if slot == 10 {
+                assert_ne!(q_slice, &sentinel_q[..kv_stride]);
+                assert_ne!(v_slice, &sentinel_q[..kv_stride]);
+            } else {
+                assert_eq!(q_slice, &sentinel_q[..kv_stride], "k slot {slot} modified");
+                assert_eq!(s_slice, &sentinel_s[..blocks_per_row]);
+                assert_eq!(v_slice, &sentinel_q[..kv_stride], "v slot {slot} modified");
+                assert_eq!(vs_slice, &sentinel_s[..blocks_per_row]);
+            }
+        }
+
+        // Backwards compatibility: 2-element step_meta = [0, 10] with rope_pos_slot=None
+        // uses pos=10 for both RoPE and KV slot 10.
+        let step_meta2 = cuda.alloc_i32(2).unwrap();
+        step_meta2.upload_i32(&cuda, &[0, 10]).unwrap();
+        let (mut kq_b, mut ks_b, mut vq_b, mut vs_b) = alloc_caches();
+        let mut q_b = cuda.alloc_f32(hq * head_dim).unwrap();
+        qk_prep_store_kv_q8(
+            &cuda,
+            &q_in,
+            &k_in,
+            &v_in,
+            &mut q_b,
+            &mut kq_b,
+            &mut ks_b,
+            &mut vq_b,
+            &mut vs_b,
+            None,
+            None,
+            None,
+            Some(&q_w),
+            Some(&k_w),
+            None,
+            Some(&inv_dev),
+            Some(&step_meta2),
+            0,
+            0,
+            cache_len,
+            kv_stride,
+            blocks_per_row,
+            1.0,
+            head_dim,
+            half,
+            hq,
+            hk,
+            eps,
+        )
+        .unwrap();
+        let qb_h = read(&cuda, &q_b);
+        let store_disc = qb_h
+            .iter()
+            .zip(read(&cuda, &q_store_dev))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(
+            qb_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            q_slot1_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert!(
+            store_disc > 0.1,
+            "separate rope_pos failed to differ from 2-slot mode: {store_disc}"
+        );
+
+        // Passing rope_pos_slot without step_meta is rejected.
+        assert!(
+            qk_prep_store_kv_q8_with_rope_slot(
+                &cuda,
+                &q_in,
+                &k_in,
+                &v_in,
+                &mut q_b,
+                &mut kq_b,
+                &mut ks_b,
+                &mut vq_b,
+                &mut vs_b,
+                None,
+                None,
+                None,
+                Some(&q_w),
+                Some(&k_w),
+                None,
+                Some(&inv_dev),
+                None,
+                Some(2),
+                0,
+                0,
+                cache_len,
+                kv_stride,
+                blocks_per_row,
+                1.0,
+                head_dim,
+                half,
+                hq,
+                hk,
+                eps,
+            )
+            .is_err()
+        );
+        eprintln!("separate_rope_pos_slot: q_disc={q_disc:.4} store_disc={store_disc:.4}");
     }
 }
