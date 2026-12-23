@@ -1479,7 +1479,7 @@ pub(super) fn run_stream_decoder_layers_inner(
     step_meta: &DeviceBuffer,
     head_mixer: &DeviceStreamMixer,
     output: &Resident,
-    lm_head_screen: Option<&crate::LmHeadScreen>,
+    lm_head_screen: Option<(&crate::LmHeadScreen, bool)>,
     token: u32,
     pos: usize,
     hidden: usize,

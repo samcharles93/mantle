@@ -91,11 +91,18 @@ pub(super) struct RoutedFfnGraphKey {
     pub(super) mode: Int8Decode,
 }
 
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(super) enum HeadOutput {
+    FullLogits,
+    Argmax,
+    ScreenedTopK,
+}
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(super) struct TokenGraphKey {
     pub(super) mode: Int8Decode,
     pub(super) include_embed: bool,
-    pub(super) include_argmax: bool,
+    pub(super) head_output: HeadOutput,
     pub(super) mtp_taps: bool,
     pub(super) chunk_counts: Vec<u8>,
     // Per-layer bucketed QSA selection capacity (`0` = dense or absent).

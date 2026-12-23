@@ -234,6 +234,29 @@ impl Model for DeviceModel {
         })())
     }
 
+    fn screened_candidates_cap(&self) -> usize {
+        if self.has_lm_head_screen() {
+            crate::LM_HEAD_SCREEN_MAX_CAND
+        } else {
+            0
+        }
+    }
+
+    fn forward_token_candidates(&mut self, id: i32) -> Option<Result<Vec<(usize, f32)>, String>> {
+        if !self.has_lm_head_screen() {
+            return None;
+        }
+        let step = (|| {
+            self.take_reset_error()?;
+            DeviceModel::forward_token_screened_topk(self, token_id(id)?).map_err(|e| e.to_string())
+        })();
+        match step {
+            Ok(Some(cands)) => Some(Ok(cands)),
+            Ok(None) => None,
+            Err(err) => Some(Err(err)),
+        }
+    }
+
     fn prefetch_tokens(&mut self, ids: &[i32]) {
         if !self.has_engram_layers() || ids.is_empty() {
             return;

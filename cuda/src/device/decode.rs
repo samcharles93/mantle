@@ -13,7 +13,7 @@ pub(super) fn run_decoder_layers_inner(
     step_meta: &DeviceBuffer,
     per_layer: Option<&DevicePerLayerInputs>,
     output: &Resident,
-    lm_head_screen: Option<&LmHeadScreen>,
+    lm_head_screen: Option<(&LmHeadScreen, bool)>,
     head_input: &DeviceHeadInput,
     token: u32,
     pos: usize,
@@ -559,7 +559,7 @@ pub(super) fn lm_head_quantised_width(output: &Resident, mode: Int8Decode) -> Op
 pub(super) fn lm_head_quantised_width_for_screen(
     output: &Resident,
     mode: Int8Decode,
-    screen: Option<&LmHeadScreen>,
+    screen: Option<(&LmHeadScreen, bool)>,
 ) -> Option<usize> {
     if screen.is_some() {
         return Some(output.cols);
@@ -568,22 +568,23 @@ pub(super) fn lm_head_quantised_width_for_screen(
 }
 
 /// Runs the final vocabulary projection or, when `screen` is active with a
-/// positive logit scale, the two-stage 2-bit screened argmax directly into
-/// `scratch.argmax_idx`. Returns `true` when `argmax_idx` was populated.
+/// positive logit scale, the two-stage 2-bit screener (into `scratch.argmax_idx`
+/// when `emit_topk == false`, or into `screen`'s internal top-k buffer when
+/// `emit_topk == true`). Returns `true` when the screener handled the head.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_lm_head(
     cuda: &Cuda,
     blas: &Blas,
     mode: Int8Decode,
     output: &Resident,
-    screen: Option<&LmHeadScreen>,
+    screen: Option<(&LmHeadScreen, bool)>,
     scratch: &mut Scratch,
     lm_ready: Option<usize>,
     lm_head_multiplier: f32,
     final_logit_softcap: f32,
 ) -> Result<bool, DeviceError> {
     let scale = branch_scale(lm_head_multiplier);
-    if let Some(screen) = screen
+    if let Some((screen, emit_topk)) = screen
         && scale > 0.0
     {
         let _p = PhaseScope::new(cuda, Phase::LmHead);
@@ -604,12 +605,13 @@ pub(super) fn run_lm_head(
             output.cols,
             output.cols / 32,
         )?;
+        let out_id = (!emit_topk).then_some(&mut scratch.argmax_idx);
         match output.layout {
             ResidentLayout::CachedInt8 { blocks_per_row } => {
                 let (q, scales, _) = output
                     .cached_int8()
                     .ok_or_else(|| shape(&output.name, "missing cached int8 scales"))?;
-                screen.top1_q8(
+                screen.screen_q8(
                     cuda,
                     q,
                     scales,
@@ -618,14 +620,14 @@ pub(super) fn run_lm_head(
                     &scratch.x_scale,
                     scale,
                     final_logit_softcap,
-                    &mut scratch.argmax_idx,
+                    out_id,
                 )?;
             }
             ResidentLayout::RawK4 { blocks_per_row } => {
                 let (q, super_scales, sub_scales, _) = output
                     .raw_k4()
                     .ok_or_else(|| shape(&output.name, "missing raw k4 scales"))?;
-                screen.top1_k4(
+                screen.screen_k4(
                     cuda,
                     q,
                     super_scales,
@@ -635,7 +637,7 @@ pub(super) fn run_lm_head(
                     &scratch.x_scale,
                     scale,
                     final_logit_softcap,
-                    &mut scratch.argmax_idx,
+                    out_id,
                 )?;
             }
             ResidentLayout::RawTable {
@@ -646,7 +648,7 @@ pub(super) fn run_lm_head(
                     .raw_table()
                     .ok_or_else(|| shape(&output.name, "missing raw table scales"))?;
                 let groups_per_row = output.cols.div_ceil(group);
-                screen.top1_nq4(
+                screen.screen_nq4(
                     cuda,
                     q,
                     scales,
@@ -657,11 +659,11 @@ pub(super) fn run_lm_head(
                     &scratch.x_scale,
                     scale,
                     final_logit_softcap,
-                    &mut scratch.argmax_idx,
+                    out_id,
                 )?;
             }
             ResidentLayout::DenseBf16 => {
-                screen.top1_bf16(
+                screen.screen_bf16(
                     cuda,
                     &output.buffers.primary,
                     output.stride,
@@ -670,7 +672,7 @@ pub(super) fn run_lm_head(
                     &scratch.x_scale,
                     scale,
                     final_logit_softcap,
-                    &mut scratch.argmax_idx,
+                    out_id,
                 )?;
             }
             _ => {

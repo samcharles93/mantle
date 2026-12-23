@@ -172,6 +172,20 @@ pub trait Model {
         None
     }
 
+    /// Maximum exact candidates [`Self::forward_token_candidates`] can return
+    /// (`0` when candidate screening is unavailable on this driver).
+    fn screened_candidates_cap(&self) -> usize {
+        0
+    }
+
+    /// Optional device-side screened top-k step: runs one token and returns a
+    /// sparse set of `(token_id, exact_logit)` candidates without downloading
+    /// the full vocabulary logits. `None` (the default) uses
+    /// [`Self::forward_token`] and full-vocabulary host sampling.
+    fn forward_token_candidates(&mut self, _id: i32) -> Option<Result<Vec<(usize, f32)>, String>> {
+        None
+    }
+
     /// Optional read-only lookahead hint for upcoming drafted tokens (e.g.
     /// prompt-lookup or workspace-index drafts). Drivers with tiered host/VRAM
     /// tables such as n-gram PLE blocks may prefetch pages and warm device
@@ -757,6 +771,33 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         Ok(logits)
     }
 
+    /// Advance by `token` and sample the next token using `sampler`, taking
+    /// device-side greedy or screened top-k candidate paths when eligible so
+    /// the full vocabulary logits stay off the bus.
+    pub(crate) fn advance_sampled(
+        &mut self,
+        token: i32,
+        sampler: &mut Sampler,
+        recent: &[i32],
+        exclude_penalty: &[i32],
+    ) -> Result<i32, String> {
+        let next = if sampler.can_use_device_greedy()
+            && let Some(step) = self.model.forward_token_greedy(token)
+        {
+            step?
+        } else if sampler.can_use_screened_candidates(self.model.screened_candidates_cap())
+            && let Some(step) = self.model.forward_token_candidates(token)
+        {
+            let candidates = step?;
+            sampler.sample_candidates(&candidates, recent, exclude_penalty) as i32
+        } else {
+            let mut logits = self.model.forward_token(token)?;
+            sampler.sample(&mut logits, recent, exclude_penalty) as i32
+        };
+        self.context.push(token);
+        Ok(next)
+    }
+
     /// Try one prompt-lookup verification round starting from `anchor`, using
     /// `sampler` instead of the session's default sampler. Returns `Ok(None)`
     /// without changing `self.context` or the model when lookup is disabled,
@@ -1057,6 +1098,9 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         stats: &mut Stats,
     ) -> Result<(), String> {
         let can_device_greedy = self.sampler.can_use_device_greedy();
+        let can_screened_cands = self
+            .sampler
+            .can_use_screened_candidates(self.model.screened_candidates_cap());
         let mut next = self.sample_next(&mut logits, &mut processor);
         while stats.tokens_generated < limit {
             if is_cancelled(cancel) {
@@ -1072,8 +1116,8 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                 proc.observe_token(next);
             }
             stream.emit(&self.decoder, next)?;
-            let use_device_greedy =
-                can_device_greedy && !processor.as_deref().is_some_and(LogitProcessor::is_active);
+            let proc_active = processor.as_deref().is_some_and(LogitProcessor::is_active);
+            let use_device_greedy = can_device_greedy && !proc_active;
             if is_cancelled(cancel) {
                 self.commit_cancelled_token(next, use_device_greedy)?;
                 stats.cancelled = true;
@@ -1082,6 +1126,18 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             if use_device_greedy && let Some(step) = self.model.forward_token_greedy(next) {
                 next = step?;
                 self.cascade_stats.plain_steps += 1;
+                continue;
+            }
+            if can_screened_cands
+                && !proc_active
+                && let Some(step) = self.model.forward_token_candidates(next)
+            {
+                let candidates = step?;
+                self.cascade_stats.plain_steps += 1;
+                next = self
+                    .sampler
+                    .sample_candidates(&candidates, &self.context, &self.stop_ids)
+                    as i32;
                 continue;
             }
             logits = self.model.forward_token(next)?;
@@ -1198,6 +1254,20 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                     if can_device_greedy && let Some(step) = self.model.forward_token_greedy(next) {
                         next = step?;
                         self.cascade_stats.plain_steps += 1;
+                        continue;
+                    }
+                    if self
+                        .sampler
+                        .can_use_screened_candidates(self.model.screened_candidates_cap())
+                        && let Some(step) = self.model.forward_token_candidates(next)
+                    {
+                        let candidates = step?;
+                        self.cascade_stats.plain_steps += 1;
+                        next = self.sampler.sample_candidates(
+                            &candidates,
+                            &self.context,
+                            &self.stop_ids,
+                        ) as i32;
                         continue;
                     }
                     logits = self.model.forward_token(next)?;

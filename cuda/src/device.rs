@@ -780,7 +780,7 @@ impl DeviceModel {
     pub fn forward_token(&mut self, token: u32) -> Result<Vec<f32>, DeviceError> {
         let _stage = StageGuard::new(&self.cuda, Stage::Decode, 1);
         let start_pos = self.pos;
-        self.run_token_step(token, false, None)?;
+        self.run_token_step(token, HeadOutput::FullLogits, None)?;
         self.inject_mtp_taps_if_active(start_pos, 1)?;
         self.scratch
             .logits
@@ -796,7 +796,7 @@ impl DeviceModel {
     pub fn forward_token_argmax(&mut self, token: u32) -> Result<u32, DeviceError> {
         let _stage = StageGuard::new(&self.cuda, Stage::Decode, 1);
         let start_pos = self.pos;
-        self.run_token_step(token, true, None)?;
+        self.run_token_step(token, HeadOutput::Argmax, None)?;
         self.inject_mtp_taps_if_active(start_pos, 1)?;
         let mut index = [0i32; 1];
         self.scratch
@@ -806,6 +806,38 @@ impl DeviceModel {
             flush_pending_d2h_all(&mut self.kv, sc)?;
         }
         Ok(index[0].max(0) as u32)
+    }
+
+    /// True when the 2-bit LM head screen is resident and can serve top-k
+    /// candidate screening (up to [`LM_HEAD_SCREEN_MAX_CAND`] exact logits).
+    pub fn has_lm_head_screen(&self) -> bool {
+        self.lm_head_screen.is_some() && self.looped.as_deref().is_none_or(|l| !l.has_adaptive())
+    }
+
+    /// Run one token and return the screened exact `(token_id, logit)` top-k
+    /// candidate set (up to [`LM_HEAD_SCREEN_MAX_CAND`] entries) without
+    /// downloading the full vocabulary logits. Returns `Ok(None)` when no
+    /// 2-bit LM head screen is active.
+    pub fn forward_token_screened_topk(
+        &mut self,
+        token: u32,
+    ) -> Result<Option<Vec<(usize, f32)>>, DeviceError> {
+        if !self.has_lm_head_screen() {
+            return Ok(None);
+        }
+        let _stage = StageGuard::new(&self.cuda, Stage::Decode, 1);
+        let start_pos = self.pos;
+        self.run_token_step(token, HeadOutput::ScreenedTopK, None)?;
+        self.inject_mtp_taps_if_active(start_pos, 1)?;
+        let candidates = self
+            .lm_head_screen
+            .as_ref()
+            .expect("has_lm_head_screen checked above")
+            .download_topk(&self.cuda)?;
+        if let Some(sc) = self.specache.as_deref_mut() {
+            flush_pending_d2h_all(&mut self.kv, sc)?;
+        }
+        Ok(Some(candidates))
     }
 
     fn has_host_routed_layers(&self) -> bool {
@@ -873,12 +905,12 @@ impl DeviceModel {
         &self,
         pos: usize,
         include_embed: bool,
-        include_argmax: bool,
+        head_output: HeadOutput,
     ) -> TokenGraphKey {
         TokenGraphKey {
             mode: self.int8_decode,
             include_embed,
-            include_argmax,
+            head_output,
             mtp_taps: self
                 .looped
                 .as_deref()
@@ -891,7 +923,7 @@ impl DeviceModel {
     fn run_token_step(
         &mut self,
         token: u32,
-        include_argmax: bool,
+        head_output: HeadOutput,
         taps: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<(), DeviceError> {
         if token as usize >= self.dims.vocab {
@@ -926,7 +958,7 @@ impl DeviceModel {
                 prepare_ngram_rows(&self.cuda, &mut self.layers, token)?;
             }
 
-            let key = self.token_graph_key(pos, include_embed, include_argmax);
+            let key = self.token_graph_key(pos, include_embed, head_output);
             let output_vocab_len = self.output_vocab_len();
             let embedding_multiplier = if self.embedding_multiplier == 0.0 {
                 1.0
@@ -972,7 +1004,11 @@ impl DeviceModel {
                         *mu_p_scale,
                     )?;
                 }
-                let screen = include_argmax.then_some(lm_head_screen.as_ref()).flatten();
+                let screen = match head_output {
+                    HeadOutput::FullLogits => None,
+                    HeadOutput::Argmax => lm_head_screen.as_ref().map(|s| (s, false)),
+                    HeadOutput::ScreenedTopK => lm_head_screen.as_ref().map(|s| (s, true)),
+                };
                 let screened = if let Some(looped) = looped.as_deref_mut() {
                     let output_norm = head_input.norm().ok_or_else(|| {
                         shape("output_norm", "looped model requires a single output norm")
@@ -1026,7 +1062,7 @@ impl DeviceModel {
                         None,
                     )?
                 };
-                if include_argmax && !screened {
+                if head_output == HeadOutput::Argmax && !screened {
                     argmax_into_n(
                         cuda,
                         &scratch.logits,
@@ -1044,8 +1080,8 @@ impl DeviceModel {
             return Ok(());
         }
 
-        let screened = self.run_core(token, include_argmax, taps)?;
-        if include_argmax && !screened {
+        let screened = self.run_core(token, head_output, taps)?;
+        if head_output == HeadOutput::Argmax && !screened {
             argmax_into_n(
                 &self.cuda,
                 &self.scratch.logits,
@@ -1136,7 +1172,7 @@ impl DeviceModel {
     ) -> Result<(Vec<f32>, Vec<Vec<f32>>), DeviceError> {
         let _stage = StageGuard::new(&self.cuda, Stage::Decode, 1);
         let mut taps = Vec::new();
-        self.run_core(token, false, Some(&mut taps))?;
+        self.run_core(token, HeadOutput::FullLogits, Some(&mut taps))?;
         self.scratch
             .logits
             .download(&self.cuda, &mut self.scratch.host_logits)?;
@@ -1281,7 +1317,7 @@ impl DeviceModel {
     fn run_core(
         &mut self,
         token: u32,
-        include_argmax: bool,
+        head_output: HeadOutput,
         taps: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<bool, DeviceError> {
         if token as usize >= self.dims.vocab {
@@ -1300,17 +1336,17 @@ impl DeviceModel {
 
         self.embed_token(token)?;
         if self.looped.is_some() {
-            return self.run_looped_core(include_argmax, taps);
+            return self.run_looped_core(head_output, taps);
         }
         self.load_per_layer_inputs(token)?;
-        self.run_decoder_layers(token, 0, include_argmax, taps)
+        self.run_decoder_layers(token, 0, head_output, taps)
     }
 
     fn run_embedded_token(&mut self, token: u32, row: &[f32]) -> Result<(), DeviceError> {
         self.scratch.x.upload_f32_at(&self.cuda, 0, row)?;
         self.scale_embedding(branch_scale(self.embedding_multiplier))?;
         self.load_per_layer_inputs(token)?;
-        let _ = self.run_decoder_layers(token, 0, false, None)?;
+        let _ = self.run_decoder_layers(token, 0, HeadOutput::FullLogits, None)?;
         Ok(())
     }
 
@@ -1360,7 +1396,7 @@ impl DeviceModel {
         &mut self,
         token: u32,
         first: usize,
-        include_argmax: bool,
+        head_output: HeadOutput,
         taps: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<bool, DeviceError> {
         let pos = self.pos;
@@ -1392,6 +1428,11 @@ impl DeviceModel {
             ..
         } = self;
 
+        let screen = match head_output {
+            HeadOutput::FullLogits => None,
+            HeadOutput::Argmax => lm_head_screen.as_ref().map(|s| (s, false)),
+            HeadOutput::ScreenedTopK => lm_head_screen.as_ref().map(|s| (s, true)),
+        };
         let screened = run_decoder_layers_inner(
             cuda,
             blas,
@@ -1402,7 +1443,7 @@ impl DeviceModel {
             step_meta,
             per_layer.as_ref(),
             output,
-            include_argmax.then_some(lm_head_screen.as_ref()).flatten(),
+            screen,
             head_input,
             token,
             pos,

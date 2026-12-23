@@ -1570,11 +1570,20 @@ impl SlotSession for LoadedSession {
                         }
                         continue;
                     }
-                    Ok(None) => self
-                        .loaded
-                        .turns
-                        .advance(step_toks[0])
-                        .map(|logits| vec![logits]),
+                    Ok(None) => {
+                        match self.loaded.turns.advance_sampled(
+                            step_toks[0],
+                            &mut s.sampler,
+                            &s.context,
+                            &stop_ids,
+                        ) {
+                            Ok(next_tok) => {
+                                s.next_tok = next_tok;
+                                continue;
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
                     Err(err) => Err(err),
                 }
             } else {

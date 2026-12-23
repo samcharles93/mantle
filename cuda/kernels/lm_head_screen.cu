@@ -29,6 +29,7 @@ constexpr int SCREEN_TILE_ROWS = 32;
 constexpr int SCREEN_K_PER_TILE = 4;
 constexpr int SCREEN_MAX_CAND = 128;
 constexpr float SCREEN_DELTA = 8.0f;
+constexpr float SCREEN_TOPK_DELTA = 12.0f;
 
 __host__ __device__ __forceinline__ int screen_tiles(int n_rows) {
   return (n_rows + SCREEN_TILE_ROWS - 1) / SCREEN_TILE_ROWS;
@@ -375,9 +376,10 @@ screen_kth_key(ScreenFinalShared &f, int nc, const float2 *__restrict__ cand,
   return f.want;
 }
 
+template <bool TOPK>
 __device__ __forceinline__ int screen_collect(ScreenFinalShared &f, int n_tiles,
                                               const float2 *__restrict__ cand,
-                                              int32_t *__restrict__ out_id) {
+                                              int32_t *__restrict__ out_buf) {
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int warp = tid >> 5;
@@ -401,14 +403,16 @@ __device__ __forceinline__ int screen_collect(ScreenFinalShared &f, int n_tiles,
     m = fmaxf(m, f.wmax[i]);
   if (m == ninf) {
     if (tid == 0)
-      *out_id = 0;
+      *out_buf = 0;
     return 0;
   }
 
   // Scale the screening window with large pre-softcap logit magnitudes so 2-bit
   // relative error on models with softcapping (e.g. Gemma 3/4) still keeps the
-  // exact argmax inside the candidate set.
-  const float delta = fmaxf(SCREEN_DELTA, 0.25f * fabsf(m));
+  // exact candidates inside the set. Top-K mode uses a wider base floor to
+  // retain the tail for temperature/top-p sampling and repetition penalties.
+  constexpr float kBaseDelta = TOPK ? SCREEN_TOPK_DELTA : SCREEN_DELTA;
+  const float delta = fmaxf(kBaseDelta, 0.25f * fabsf(m));
 
   for (int i = tid; i < nc; i += 512) {
     const float2 c = __ldcg(&cand[i]);
@@ -530,18 +534,18 @@ struct ScreenBf16Rescorer {
   }
 };
 
-template <typename Rescorer>
+template <typename Rescorer, bool TOPK>
 __global__ void __launch_bounds__(512)
 lm_head_screen_final_kernel(Rescorer rescorer, int n_tiles,
                             const float2 *__restrict__ cand, float logit_scale,
-                            float softcap, int32_t *__restrict__ out_id) {
+                            float softcap, int32_t *__restrict__ out_buf) {
   __shared__ ScreenFinalShared f;
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int warp = tid >> 5;
   MANTLE_PDL_WAIT();
 
-  const int n = screen_collect(f, n_tiles, cand, out_id);
+  const int n = screen_collect<TOPK>(f, n_tiles, cand, out_buf);
   if (n == 0)
     return;
 
@@ -556,6 +560,16 @@ lm_head_screen_final_kernel(Rescorer rescorer, int n_tiles,
     }
   }
   __syncthreads();
+
+  if constexpr (TOPK) {
+    if (tid == 0)
+      out_buf[0] = n;
+    for (int c = tid; c < n; c += 512) {
+      out_buf[1 + 2 * c] = f.list[c];
+      out_buf[1 + 2 * c + 1] = __float_as_int(f.ex[c]);
+    }
+    return;
+  }
 
   if (warp != 0)
     return;
@@ -580,7 +594,7 @@ lm_head_screen_final_kernel(Rescorer rescorer, int n_tiles,
     }
   }
   if (lane == 0)
-    *out_id = (bi < 0x7fffffff) ? bi : 0;
+    *out_buf = (bi < 0x7fffffff) ? bi : 0;
 }
 
 static inline size_t score_smem_bytes(int cols) {
@@ -608,13 +622,14 @@ static inline int launch_pack(Packer packer, int n_rows, int cols, void *wq,
 }
 
 template <typename Rescorer>
-static inline int launch_top1(const void *wq, const void *sc,
-                              const int8_t *xq, const float *xs, int n_rows,
-                              int cols, float logit_scale, float softcap,
-                              void *cand_scratch, Rescorer rescorer,
-                              int32_t *out_id, cudaStream_t stream) {
+static inline int launch_screen(const void *wq, const void *sc,
+                                const int8_t *xq, const float *xs, int n_rows,
+                                int cols, float logit_scale, float softcap,
+                                int emit_topk, void *cand_scratch,
+                                Rescorer rescorer, int32_t *out_buf,
+                                cudaStream_t stream) {
   if (!screen_shape_valid(n_rows, cols) || !wq || !sc || !xq || !xs ||
-      !cand_scratch || !out_id || !(logit_scale > 0.0f))
+      !cand_scratch || !out_buf || !(logit_scale > 0.0f))
     return static_cast<int>(cudaErrorInvalidValue);
   const int tiles = screen_tiles(n_rows);
   const size_t smem = score_smem_bytes(cols);
@@ -626,10 +641,17 @@ static inline int launch_top1(const void *wq, const void *sc,
       logit_scale, cand);
   if (err != cudaSuccess)
     return static_cast<int>(err);
-  err = mantle_launch_pdl(stream, dim3(1), dim3(512), 0,
-                          lm_head_screen_final_kernel<Rescorer>, rescorer,
-                          tiles, static_cast<const float2 *>(cand), logit_scale,
-                          softcap, out_id);
+  if (emit_topk) {
+    err = mantle_launch_pdl(stream, dim3(1), dim3(512), 0,
+                            lm_head_screen_final_kernel<Rescorer, true>,
+                            rescorer, tiles, static_cast<const float2 *>(cand),
+                            logit_scale, softcap, out_buf);
+  } else {
+    err = mantle_launch_pdl(stream, dim3(1), dim3(512), 0,
+                            lm_head_screen_final_kernel<Rescorer, false>,
+                            rescorer, tiles, static_cast<const float2 *>(cand),
+                            logit_scale, softcap, out_buf);
+  }
   return static_cast<int>(err);
 }
 
@@ -689,46 +711,47 @@ __host__ int mantleCudaLmHeadScreenTop1Q8(const void *wq, const void *sc,
                                           const int8_t *xq, const float *xs,
                                           int n_rows, int blocks_per_row,
                                           int cols, float logit_scale,
-                                          float softcap, void *cand_scratch,
-                                          int32_t *out_id,
+                                          float softcap, int emit_topk,
+                                          void *cand_scratch, int32_t *out_buf,
                                           cudaStream_t stream) {
   if (!q || !scales || blocks_per_row < (cols >> 5))
     return static_cast<int>(cudaErrorInvalidValue);
-  return launch_top1(wq, sc, xq, xs, n_rows, cols, logit_scale, softcap,
-                     cand_scratch,
-                     ScreenQ8Rescorer{q, scales, xq, xs, blocks_per_row, cols},
-                     out_id, stream);
+  return launch_screen(wq, sc, xq, xs, n_rows, cols, logit_scale, softcap,
+                       emit_topk, cand_scratch,
+                       ScreenQ8Rescorer{q, scales, xq, xs, blocks_per_row, cols},
+                       out_buf, stream);
 }
 
 __host__ int mantleCudaLmHeadScreenTop1K4(
     const void *wq, const void *sc, const uint8_t *q,
     const uint16_t *super_scales, const uint8_t *sub_scales, const int8_t *xq,
     const float *xs, int n_rows, int blocks_per_row, int cols,
-    float logit_scale, float softcap, void *cand_scratch, int32_t *out_id,
-    cudaStream_t stream) {
+    float logit_scale, float softcap, int emit_topk, void *cand_scratch,
+    int32_t *out_buf, cudaStream_t stream) {
   if (!q || !super_scales || !sub_scales || blocks_per_row < (cols >> 5))
     return static_cast<int>(cudaErrorInvalidValue);
-  return launch_top1(
-      wq, sc, xq, xs, n_rows, cols, logit_scale, softcap, cand_scratch,
+  return launch_screen(
+      wq, sc, xq, xs, n_rows, cols, logit_scale, softcap, emit_topk,
+      cand_scratch,
       ScreenK4Rescorer{q, super_scales, sub_scales, xq, xs, n_rows,
                        blocks_per_row, cols},
-      out_id, stream);
+      out_buf, stream);
 }
 
 __host__ int mantleCudaLmHeadScreenTop1Nq4(
     const void *wq, const void *sc, const uint8_t *q, const uint16_t *scales,
     const int8_t *xq, const float *xs, int n_rows, int blocks_per_row,
     int groups_per_row, int gshift, int cols, float logit_scale, float softcap,
-    void *cand_scratch, int32_t *out_id, cudaStream_t stream) {
+    int emit_topk, void *cand_scratch, int32_t *out_buf, cudaStream_t stream) {
   if (!q || !scales || blocks_per_row < (cols >> 5) || groups_per_row <= 0 ||
       gshift < 0 || gshift > 2)
     return static_cast<int>(cudaErrorInvalidValue);
   QuantDecodeTableSeg seg{q, scales, nullptr, n_rows, groups_per_row, gshift,
                           TABLE_NQ4};
-  return launch_top1(wq, sc, xq, xs, n_rows, cols, logit_scale, softcap,
-                     cand_scratch,
-                     ScreenNq4Rescorer{seg, xq, xs, blocks_per_row, cols},
-                     out_id, stream);
+  return launch_screen(wq, sc, xq, xs, n_rows, cols, logit_scale, softcap,
+                       emit_topk, cand_scratch,
+                       ScreenNq4Rescorer{seg, xq, xs, blocks_per_row, cols},
+                       out_buf, stream);
 }
 
 __host__ int mantleCudaLmHeadScreenTop1Bf16(const void *wq, const void *sc,
@@ -737,14 +760,15 @@ __host__ int mantleCudaLmHeadScreenTop1Bf16(const void *wq, const void *sc,
                                             const float *xs, int n_rows,
                                             int stride, int cols,
                                             float logit_scale, float softcap,
-                                            void *cand_scratch, int32_t *out_id,
+                                            int emit_topk, void *cand_scratch,
+                                            int32_t *out_buf,
                                             cudaStream_t stream) {
   if (!weights || !x || stride < cols)
     return static_cast<int>(cudaErrorInvalidValue);
-  return launch_top1(wq, sc, xq, xs, n_rows, cols, logit_scale, softcap,
-                     cand_scratch,
-                     ScreenBf16Rescorer{weights, x, stride, cols}, out_id,
-                     stream);
+  return launch_screen(wq, sc, xq, xs, n_rows, cols, logit_scale, softcap,
+                       emit_topk, cand_scratch,
+                       ScreenBf16Rescorer{weights, x, stride, cols}, out_buf,
+                       stream);
 }
 
 } // extern "C"

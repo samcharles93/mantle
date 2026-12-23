@@ -21,11 +21,12 @@ use super::cost;
 use super::prefill::{Gemm, GemmScratch, PrefillStats};
 use super::{
     DeviceAttention, DeviceError, DeviceFfn, DeviceKv, DeviceKvSnapshot, DeviceKvStorage,
-    DeviceKvType, DeviceLayer, DeviceModel, GraphCache, Int8Decode, MoeBatchScratch, PhaseScope,
-    Resident, ResidentLayout, Scratch, WeightCache, account_weight, allocate_kv, branch_scale,
-    check_weight_shape, ffn_quantised_width, host_embedding_row, layer_head_count, matvec_selected,
-    matvec_selected_ready, quantised_width, require_device_weight, routed_activation, run_ffn,
-    shape, try_dp4a_group, unsupported, upload_router_and_bias, upload_values, upload_weight,
+    DeviceKvType, DeviceLayer, DeviceModel, GraphCache, HeadOutput, Int8Decode, MoeBatchScratch,
+    PhaseScope, Resident, ResidentLayout, Scratch, WeightCache, account_weight, allocate_kv,
+    branch_scale, check_weight_shape, ffn_quantised_width, host_embedding_row, layer_head_count,
+    matvec_selected, matvec_selected_ready, quantised_width, require_device_weight,
+    routed_activation, run_ffn, shape, try_dp4a_group, unsupported, upload_router_and_bias,
+    upload_values, upload_weight,
 };
 use crate::moe::{
     NativeExpertWeights, RoutedActivation, RoutedScratch, TableGateUpLayout, routed_ffn,
@@ -2253,7 +2254,7 @@ pub(super) fn run_looped_core_layers(
     layers: &mut [DeviceLayer],
     scratch: &mut Scratch,
     output: &Resident,
-    lm_head_screen: Option<&crate::LmHeadScreen>,
+    lm_head_screen: Option<(&crate::LmHeadScreen, bool)>,
     output_norm: &DeviceBuffer,
     looped: &mut DeviceLooped,
     hidden: usize,
@@ -2534,7 +2535,7 @@ fn run_looped_head(
     blas: &Blas,
     scratch: &mut Scratch,
     output: &Resident,
-    lm_head_screen: Option<&crate::LmHeadScreen>,
+    lm_head_screen: Option<(&crate::LmHeadScreen, bool)>,
     output_norm: &DeviceBuffer,
     looped: &mut DeviceLooped,
     hidden: usize,
@@ -3248,7 +3249,7 @@ impl DeviceModel {
     /// Executes one token through the block-residual / looped decoder path.
     pub(super) fn run_looped_core(
         &mut self,
-        include_argmax: bool,
+        head_output: HeadOutput,
         taps: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<bool, DeviceError> {
         let DeviceModel {
@@ -3307,13 +3308,18 @@ impl DeviceModel {
             *model_pos += 1;
             return Ok(false);
         }
+        let screen_req = match head_output {
+            HeadOutput::FullLogits => None,
+            HeadOutput::Argmax => lm_head_screen.as_ref().map(|s| (s, false)),
+            HeadOutput::ScreenedTopK => lm_head_screen.as_ref().map(|s| (s, true)),
+        };
         let screened = run_looped_core_layers(
             cuda,
             blas,
             layers,
             scratch,
             output,
-            include_argmax.then_some(lm_head_screen.as_ref()).flatten(),
+            screen_req,
             output_norm,
             looped,
             dims.hidden,

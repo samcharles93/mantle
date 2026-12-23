@@ -96,6 +96,17 @@ impl<M: Model, C: Encoder + Decoder> Session<M, C> {
         self.generator.advance(token)
     }
 
+    pub fn advance_sampled(
+        &mut self,
+        token: i32,
+        sampler: &mut Sampler,
+        recent: &[i32],
+        exclude_penalty: &[i32],
+    ) -> Result<i32, String> {
+        self.generator
+            .advance_sampled(token, sampler, recent, exclude_penalty)
+    }
+
     pub fn advance_lookup(
         &mut self,
         anchor: i32,

@@ -224,6 +224,18 @@ pub(crate) trait Turns {
     fn advance(&mut self, _token: i32) -> Result<Vec<f32>, String> {
         Err("session does not support externally sampled tokens".into())
     }
+    /// Advance by `token` and sample the next token using `sampler`, allowing
+    /// device-side greedy or screened top-k candidate paths when eligible.
+    fn advance_sampled(
+        &mut self,
+        token: i32,
+        sampler: &mut Sampler,
+        recent: &[i32],
+        exclude_penalty: &[i32],
+    ) -> Result<i32, String> {
+        let mut logits = self.advance(token)?;
+        Ok(sampler.sample(&mut logits, recent, exclude_penalty) as i32)
+    }
     /// Try one prompt-lookup draft-and-verify step starting from `anchor`.
     /// Returns `Ok(None)` when lookup is disabled, has no draft, or the driver
     /// declines `forward_block`.
@@ -392,6 +404,17 @@ impl<M: Backend> Turns for Live<M> {
 
     fn advance(&mut self, token: i32) -> Result<Vec<f32>, String> {
         self.session.advance(token)
+    }
+
+    fn advance_sampled(
+        &mut self,
+        token: i32,
+        sampler: &mut Sampler,
+        recent: &[i32],
+        exclude_penalty: &[i32],
+    ) -> Result<i32, String> {
+        self.session
+            .advance_sampled(token, sampler, recent, exclude_penalty)
     }
 
     fn advance_lookup(

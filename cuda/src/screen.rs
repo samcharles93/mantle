@@ -14,6 +14,13 @@ const TILE_ROWS: usize = 32;
 const K_PER_TILE: usize = 4;
 const MAX_COLS: usize = 16_384;
 
+/// Maximum number of exact candidates returned by screened top-k mode.
+pub const LM_HEAD_SCREEN_MAX_CAND: usize = 128;
+
+/// Number of `i32` words in the screened top-k output buffer (`count` plus
+/// `LM_HEAD_SCREEN_MAX_CAND` `(id, logit_bits)` pairs).
+pub const LM_HEAD_SCREEN_TOPK_WORDS: usize = 1 + 2 * LM_HEAD_SCREEN_MAX_CAND;
+
 /// True when `cols` satisfies the 2-bit screening tile geometry.
 pub const fn lm_head_screen_supported_cols(cols: usize) -> bool {
     cols >= 256 && cols.is_multiple_of(256) && cols <= MAX_COLS
@@ -31,12 +38,12 @@ pub fn lm_head_screen_weight_bytes(rows: usize, cols: usize) -> usize {
     tiles * nw4 * TILE_ROWS * (16 + 4)
 }
 
-/// Device bytes required for the per-tile candidate scratch buffer.
+/// Device bytes required for the per-tile candidate scratch and top-k output buffer.
 pub fn lm_head_screen_scratch_bytes(rows: usize) -> usize {
-    lm_head_screen_tiles(rows) * K_PER_TILE * 8
+    lm_head_screen_tiles(rows) * K_PER_TILE * 8 + LM_HEAD_SCREEN_TOPK_WORDS * 4
 }
 
-/// Total device bytes (`wq + sc + cand`) for a screened LM head.
+/// Total device bytes (`wq + sc + cand + topk_out`) for a screened LM head.
 pub fn lm_head_screen_total_bytes(rows: usize, cols: usize) -> usize {
     lm_head_screen_weight_bytes(rows, cols) + lm_head_screen_scratch_bytes(rows)
 }
@@ -46,6 +53,7 @@ pub struct LmHeadScreen {
     wq: DeviceBuffer,
     sc: DeviceBuffer,
     cand: DeviceBuffer,
+    topk_out: DeviceBuffer,
     rows: usize,
     cols: usize,
 }
@@ -67,14 +75,16 @@ impl LmHeadScreen {
         let nw4 = cols / 64;
         let wq_bytes = tiles * nw4 * TILE_ROWS * 16;
         let sc_bytes = tiles * nw4 * TILE_ROWS * 4;
-        let cand_bytes = lm_head_screen_scratch_bytes(rows);
+        let cand_bytes = tiles * K_PER_TILE * 8;
         let wq = cuda.alloc_u8(wq_bytes)?;
         let sc = cuda.alloc_u8(sc_bytes)?;
         let cand = cuda.alloc_u8(cand_bytes)?;
+        let topk_out = cuda.alloc_i32(LM_HEAD_SCREEN_TOPK_WORDS)?;
         Ok(Self {
             wq,
             sc,
             cand,
+            topk_out,
             rows,
             cols,
         })
@@ -97,7 +107,24 @@ impl LmHeadScreen {
 
     /// Total device bytes held by this proxy (weights, scales, and scratch).
     pub fn total_bytes(&self) -> usize {
-        self.weight_bytes() + self.cand.byte_len()
+        self.weight_bytes() + self.cand.byte_len() + self.topk_out.byte_len()
+    }
+
+    /// Downloads the `(token_id, exact_logit)` candidates written by the most
+    /// recent `out_id = None` screening launch.
+    pub fn download_topk(&self, cuda: &Cuda) -> Result<Vec<(usize, f32)>, CudaError> {
+        let mut words = [0i32; LM_HEAD_SCREEN_TOPK_WORDS];
+        self.topk_out.download_i32(cuda, &mut words)?;
+        let count = (words[0].max(0) as usize).min(LM_HEAD_SCREEN_MAX_CAND);
+        let mut out = Vec::with_capacity(count);
+        for c in 0..count {
+            let id = words[1 + 2 * c];
+            let logit = f32::from_bits(words[1 + 2 * c + 1] as u32);
+            if id >= 0 {
+                out.push((id as usize, logit));
+            }
+        }
+        Ok(out)
     }
 
     /// Packs a 2-bit proxy from a cached-int8 output matrix.
@@ -267,30 +294,37 @@ impl LmHeadScreen {
         Ok(screen)
     }
 
-    fn validate_top1_common(
+    fn validate_screen_common(
         &self,
         op: &'static str,
         xq: &DeviceBuffer,
         xs: &DeviceBuffer,
         logit_scale: f32,
-        out_id: &DeviceBuffer,
-    ) -> Result<(*const i8, *const f32, *mut i32), CudaError> {
+        out_buf: Option<&DeviceBuffer>,
+    ) -> Result<(*const i8, *const f32, *mut i32, i32), CudaError> {
         xq.require_len(self.cols, op)?;
         xs.require_len(self.cols / 32, op)?;
-        out_id.require_len(1, op)?;
         if !logit_scale.is_finite() || logit_scale <= 0.0 {
             return Err(CudaError::invalid(
                 op,
                 format!("logit_scale must be finite and positive, got {logit_scale}"),
             ));
         }
-        Ok((xq.i8_const(op)?, xs.f32_const(op)?, out_id.i32_ptr(op)?))
+        let (out_ptr, emit_topk) = match out_buf {
+            Some(buf) => {
+                buf.require_len(1, op)?;
+                (buf.i32_ptr(op)?, 0)
+            }
+            None => (self.topk_out.i32_ptr(op)?, 1),
+        };
+        Ok((xq.i8_const(op)?, xs.f32_const(op)?, out_ptr, emit_topk))
     }
 
-    /// Screens and rescores a cached-int8 output head, writing the argmax row id
-    /// into `out_id[0]`.
+    /// Screens and rescores a cached-int8 output head. Writes the argmax row id
+    /// into `out_id[0]` when `Some(out_id)`, or the exact `(id, logit)`
+    /// candidates into the internal top-k buffer when `None`.
     #[allow(clippy::too_many_arguments)]
-    pub fn top1_q8(
+    pub fn screen_q8(
         &self,
         cuda: &Cuda,
         q: &DeviceBuffer,
@@ -300,11 +334,11 @@ impl LmHeadScreen {
         xs: &DeviceBuffer,
         logit_scale: f32,
         softcap: f32,
-        out_id: &mut DeviceBuffer,
+        out_id: Option<&mut DeviceBuffer>,
     ) -> Result<(), CudaError> {
         const OP: &str = "lm_head_screen_top1_q8";
-        let (xq_ptr, xs_ptr, out_ptr) =
-            self.validate_top1_common(OP, xq, xs, logit_scale, out_id)?;
+        let (xq_ptr, xs_ptr, out_ptr, emit_topk) =
+            self.validate_screen_common(OP, xq, xs, logit_scale, out_id.as_deref())?;
         q.require_len(self.rows * blocks_per_row * 32, OP)?;
         scales.require_len(self.rows * blocks_per_row, OP)?;
         let code = unsafe {
@@ -320,6 +354,7 @@ impl LmHeadScreen {
                 self.cols as i32,
                 logit_scale,
                 softcap,
+                emit_topk,
                 self.cand.u8_ptr(OP)?.cast::<c_void>(),
                 out_ptr,
                 cuda.stream,
@@ -328,10 +363,9 @@ impl LmHeadScreen {
         check(code, OP)
     }
 
-    /// Screens and rescores a raw K4 output head, writing the argmax row id
-    /// into `out_id[0]`.
+    /// Screens and rescores a raw K4 output head (see [`Self::screen_q8`]).
     #[allow(clippy::too_many_arguments)]
-    pub fn top1_k4(
+    pub fn screen_k4(
         &self,
         cuda: &Cuda,
         q: &DeviceBuffer,
@@ -342,11 +376,11 @@ impl LmHeadScreen {
         xs: &DeviceBuffer,
         logit_scale: f32,
         softcap: f32,
-        out_id: &mut DeviceBuffer,
+        out_id: Option<&mut DeviceBuffer>,
     ) -> Result<(), CudaError> {
         const OP: &str = "lm_head_screen_top1_k4";
-        let (xq_ptr, xs_ptr, out_ptr) =
-            self.validate_top1_common(OP, xq, xs, logit_scale, out_id)?;
+        let (xq_ptr, xs_ptr, out_ptr, emit_topk) =
+            self.validate_screen_common(OP, xq, xs, logit_scale, out_id.as_deref())?;
         let super_blocks = blocks_per_row.div_ceil(8);
         q.require_len(self.rows * blocks_per_row * 16, OP)?;
         super_scales.require_len(self.rows * super_blocks, OP)?;
@@ -371,6 +405,7 @@ impl LmHeadScreen {
                 self.cols as i32,
                 logit_scale,
                 softcap,
+                emit_topk,
                 self.cand.u8_ptr(OP)?.cast::<c_void>(),
                 out_ptr,
                 cuda.stream,
@@ -379,10 +414,9 @@ impl LmHeadScreen {
         check(code, OP)
     }
 
-    /// Screens and rescores a raw NQ4 output head, writing the argmax row id
-    /// into `out_id[0]`.
+    /// Screens and rescores a raw NQ4 output head (see [`Self::screen_q8`]).
     #[allow(clippy::too_many_arguments)]
-    pub fn top1_nq4(
+    pub fn screen_nq4(
         &self,
         cuda: &Cuda,
         q: &DeviceBuffer,
@@ -394,11 +428,11 @@ impl LmHeadScreen {
         xs: &DeviceBuffer,
         logit_scale: f32,
         softcap: f32,
-        out_id: &mut DeviceBuffer,
+        out_id: Option<&mut DeviceBuffer>,
     ) -> Result<(), CudaError> {
         const OP: &str = "lm_head_screen_top1_nq4";
-        let (xq_ptr, xs_ptr, out_ptr) =
-            self.validate_top1_common(OP, xq, xs, logit_scale, out_id)?;
+        let (xq_ptr, xs_ptr, out_ptr, emit_topk) =
+            self.validate_screen_common(OP, xq, xs, logit_scale, out_id.as_deref())?;
         let gshift = group_shift(OP, group)?;
         q.require_len(self.rows * blocks_per_row * 16, OP)?;
         scales.require_len(self.rows * groups_per_row, OP)?;
@@ -417,6 +451,7 @@ impl LmHeadScreen {
                 self.cols as i32,
                 logit_scale,
                 softcap,
+                emit_topk,
                 self.cand.u8_ptr(OP)?.cast::<c_void>(),
                 out_ptr,
                 cuda.stream,
@@ -425,10 +460,9 @@ impl LmHeadScreen {
         check(code, OP)
     }
 
-    /// Screens and rescores a dense BF16 output head, writing the argmax row id
-    /// into `out_id[0]`.
+    /// Screens and rescores a dense BF16 output head (see [`Self::screen_q8`]).
     #[allow(clippy::too_many_arguments)]
-    pub fn top1_bf16(
+    pub fn screen_bf16(
         &self,
         cuda: &Cuda,
         weights: &DeviceBuffer,
@@ -438,11 +472,11 @@ impl LmHeadScreen {
         xs: &DeviceBuffer,
         logit_scale: f32,
         softcap: f32,
-        out_id: &mut DeviceBuffer,
+        out_id: Option<&mut DeviceBuffer>,
     ) -> Result<(), CudaError> {
         const OP: &str = "lm_head_screen_top1_bf16";
-        let (xq_ptr, xs_ptr, out_ptr) =
-            self.validate_top1_common(OP, xq, xs, logit_scale, out_id)?;
+        let (xq_ptr, xs_ptr, out_ptr, emit_topk) =
+            self.validate_screen_common(OP, xq, xs, logit_scale, out_id.as_deref())?;
         if stride < self.cols {
             return Err(CudaError::invalid(
                 OP,
@@ -470,6 +504,7 @@ impl LmHeadScreen {
                 self.cols as i32,
                 logit_scale,
                 softcap,
+                emit_topk,
                 self.cand.u8_ptr(OP)?.cast::<c_void>(),
                 out_ptr,
                 cuda.stream,
@@ -616,7 +651,7 @@ mod tests {
             .unwrap();
             argmax_into_n(&cuda, &y_ref, rows, &mut ref_idx).unwrap();
             screen
-                .top1_q8(
+                .screen_q8(
                     &cuda,
                     &q_dev,
                     &s_dev,
@@ -625,7 +660,7 @@ mod tests {
                     &xs,
                     scale,
                     0.0,
-                    &mut scr_idx,
+                    Some(&mut scr_idx),
                 )
                 .unwrap();
 
@@ -643,7 +678,7 @@ mod tests {
             let (_nx, nxq, nxs) = upload_x_quant(&cuda, &neg_x).unwrap();
             let mut wrong_idx = cuda.alloc_i32(1).unwrap();
             screen
-                .top1_q8(
+                .screen_q8(
                     &cuda,
                     &q_dev,
                     &s_dev,
@@ -652,7 +687,7 @@ mod tests {
                     &nxs,
                     scale,
                     0.0,
-                    &mut wrong_idx,
+                    Some(&mut wrong_idx),
                 )
                 .unwrap();
             let mut wrong_id = [0i32; 1];
@@ -669,7 +704,7 @@ mod tests {
             .collect();
         let (_tx, txq, txs) = upload_x_quant(&cuda, &tie_x).unwrap();
         screen
-            .top1_q8(
+            .screen_q8(
                 &cuda,
                 &q_dev,
                 &s_dev,
@@ -678,7 +713,7 @@ mod tests {
                 &txs,
                 1.0,
                 0.0,
-                &mut scr_idx,
+                Some(&mut scr_idx),
             )
             .unwrap();
         let mut tie_id = [0i32; 1];
@@ -713,7 +748,7 @@ mod tests {
         let (_x_dev, xq, xs) = upload_x_quant(&cuda, &x_host).unwrap();
         let mut scr_idx = cuda.alloc_i32(1).unwrap();
         screen
-            .top1_q8(
+            .screen_q8(
                 &cuda,
                 &q_dev,
                 &s_dev,
@@ -722,7 +757,7 @@ mod tests {
                 &xs,
                 1.0,
                 0.0,
-                &mut scr_idx,
+                Some(&mut scr_idx),
             )
             .unwrap();
         let mut got = [0i32; 1];
@@ -775,7 +810,7 @@ mod tests {
         .unwrap();
         argmax_into_n(&cuda, &y_ref, rows, &mut ref_idx).unwrap();
         screen
-            .top1_k4(
+            .screen_k4(
                 &cuda,
                 &q_dev,
                 &sup_dev,
@@ -785,7 +820,7 @@ mod tests {
                 &xs,
                 1.0,
                 0.0,
-                &mut scr_idx,
+                Some(&mut scr_idx),
             )
             .unwrap();
 
@@ -850,7 +885,7 @@ mod tests {
         quant_decode_table_dp4a_multi(&cuda, &mut segs, &xq, &xs, cols, blocks).unwrap();
         argmax_into_n(&cuda, &y_ref, rows, &mut ref_idx).unwrap();
         screen
-            .top1_nq4(
+            .screen_nq4(
                 &cuda,
                 &q_dev,
                 &s_dev,
@@ -861,7 +896,7 @@ mod tests {
                 &xs,
                 1.0,
                 0.0,
-                &mut scr_idx,
+                Some(&mut scr_idx),
             )
             .unwrap();
 
@@ -910,7 +945,7 @@ mod tests {
 
         let mut scr_idx = cuda.alloc_i32(1).unwrap();
         screen
-            .top1_bf16(
+            .screen_bf16(
                 &cuda,
                 &w_dev,
                 cols,
@@ -919,7 +954,7 @@ mod tests {
                 &xs,
                 1.0,
                 0.0,
-                &mut scr_idx,
+                Some(&mut scr_idx),
             )
             .unwrap();
         let mut scr_id = [0i32; 1];
@@ -968,7 +1003,7 @@ mod tests {
         crate::logit_softcap(&cuda, &mut y_ref, 30.0).unwrap();
         argmax_into_n(&cuda, &y_ref, rows, &mut ref_idx).unwrap();
         screen
-            .top1_q8(
+            .screen_q8(
                 &cuda,
                 &q_dev,
                 &s_dev,
@@ -977,7 +1012,7 @@ mod tests {
                 &xs,
                 1.0,
                 30.0,
-                &mut scr_idx,
+                Some(&mut scr_idx),
             )
             .unwrap();
 
@@ -987,5 +1022,68 @@ mod tests {
         scr_idx.download_i32(&cuda, &mut scr_id).unwrap();
         assert_eq!(ref_id[0], 100);
         assert_eq!(scr_id[0], ref_id[0]);
+    }
+
+    #[test]
+    fn screen_topk_q8_matches_dp4a_exact_logits() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let rows: usize = 4111;
+        let cols: usize = 512;
+        let blocks: usize = cols / 32;
+        let mut rng = 0x51a0_0055u64;
+
+        let mut q_host = vec![0i8; rows * cols];
+        let mut s_host = vec![0.0f32; rows * blocks];
+        for v in &mut q_host {
+            *v = ((lcg_next(&mut rng) >> 56) as i8).clamp(-127, 127);
+        }
+        for s in &mut s_host {
+            *s = 0.002 + 0.01 * lcg_f32(&mut rng).abs();
+        }
+        let mut x_host = vec![0.0f32; cols];
+        for v in &mut x_host {
+            *v = lcg_f32(&mut rng);
+        }
+
+        let q_dev = alloc_i8_from(&cuda, &q_host).unwrap();
+        let s_dev = cuda.alloc_from(&s_host).unwrap();
+        let (_x_dev, xq, xs) = upload_x_quant(&cuda, &x_host).unwrap();
+        let screen = LmHeadScreen::pack_q8(&cuda, &q_dev, &s_dev, rows, blocks, cols).unwrap();
+
+        let mut y_ref = cuda.alloc_f32(rows).unwrap();
+        quant_decode_dp4a(
+            &cuda, &q_dev, &s_dev, &xq, &xs, &mut y_ref, rows, blocks, cols,
+        )
+        .unwrap();
+        let mut ref_logits = vec![0.0f32; rows];
+        y_ref.download(&cuda, &mut ref_logits).unwrap();
+
+        screen
+            .screen_q8(&cuda, &q_dev, &s_dev, blocks, &xq, &xs, 1.0, 0.0, None)
+            .unwrap();
+        let cands = screen.download_topk(&cuda).unwrap();
+        assert!(!cands.is_empty() && cands.len() <= LM_HEAD_SCREEN_MAX_CAND);
+
+        // Every returned candidate must carry the bit-exact dp4a logit.
+        for &(id, logit) in &cands {
+            assert_eq!(
+                logit.to_bits(),
+                ref_logits[id].to_bits(),
+                "candidate row {id} logit mismatch: got {logit}, want {}",
+                ref_logits[id]
+            );
+        }
+
+        // True top-16 rows must all appear in the returned candidate set.
+        let mut ranked: Vec<(usize, f32)> = ref_logits.iter().copied().enumerate().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for &(top_id, _) in &ranked[..16] {
+            assert!(
+                cands.iter().any(|&(id, _)| id == top_id),
+                "true top-16 row {top_id} missing from screened candidates"
+            );
+        }
     }
 }

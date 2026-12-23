@@ -161,80 +161,39 @@ impl Sampler {
         self.greedy && self.cfg.repeat_penalty <= 1.0 && self.constraint.is_none()
     }
 
-    /// Apply repetition penalties in place and compute the normalized candidate
-    /// distribution for the current logits.
-    pub fn distribution(
-        &mut self,
-        logits: &mut [f32],
-        recent: &[i32],
-        exclude_penalty: &[i32],
+    /// Whether a sparse set of the top `max_candidates` exact logits suffices
+    /// to reproduce this sampler's distribution without downloading the whole
+    /// vocabulary. Requires no logit constraint, bounded temperature (`<= 1.5`)
+    /// and repetition penalty (`<= 1.3`), and enough candidates to retain all
+    /// `top_k` slots even if every token in `repeat_last_n` is penalised.
+    pub fn can_use_screened_candidates(&self, max_candidates: usize) -> bool {
+        if self.constraint.is_some() || max_candidates == 0 {
+            return false;
+        }
+        if !self.is_greedy() && self.cfg.temperature > 1.5 {
+            return false;
+        }
+        if self.cfg.repeat_penalty > 1.3 {
+            return false;
+        }
+        let need_k = if self.is_greedy() {
+            1
+        } else {
+            self.cfg.top_k as usize
+        };
+        let penalty_margin = if self.cfg.repeat_penalty > 1.0 {
+            self.cfg.repeat_last_n as usize
+        } else {
+            0
+        };
+        need_k.saturating_add(penalty_margin) <= max_candidates
+    }
+
+    fn finalize_top_k_distribution(
+        &self,
+        mut top_idx: Vec<usize>,
+        top_val: Vec<f32>,
     ) -> SampleDist {
-        if self.cfg.repeat_penalty > 1.0 && !recent.is_empty() {
-            let start = recent.len().saturating_sub(self.cfg.repeat_last_n as usize);
-            let window = &recent[start..];
-
-            if self.seen_mark.len() < logits.len() {
-                self.seen_mark = vec![0; logits.len()];
-            }
-            self.seen_epoch = self.seen_epoch.wrapping_add(1);
-            if self.seen_epoch == 0 {
-                self.seen_mark.fill(0);
-                self.seen_epoch = 1;
-            }
-            self.seen_list.clear();
-
-            for &id in window {
-                let Ok(idx) = usize::try_from(id) else {
-                    continue;
-                };
-                if idx < logits.len() && self.seen_mark[idx] != self.seen_epoch {
-                    self.seen_mark[idx] = self.seen_epoch;
-                    self.seen_list.push(id);
-                }
-            }
-
-            for &id in exclude_penalty {
-                if let Ok(idx) = usize::try_from(id)
-                    && idx < logits.len()
-                {
-                    self.seen_mark[idx] = 0;
-                }
-            }
-
-            for &id in &self.seen_list {
-                let Ok(idx) = usize::try_from(id) else {
-                    continue;
-                };
-                if self.seen_mark[idx] != self.seen_epoch {
-                    continue;
-                }
-                if logits[idx] > 0.0 {
-                    logits[idx] /= self.cfg.repeat_penalty;
-                } else {
-                    logits[idx] *= self.cfg.repeat_penalty;
-                }
-            }
-        }
-
-        if let Some(constraint) = self.constraint.as_deref_mut() {
-            constraint.mask_logits(logits);
-        }
-
-        // `top_k == 1` already resolves to argmax in the general path:
-        // penalty is applied above, temperature is a monotone positive
-        // scale so it can't change the argmax, and `top_p` with a single
-        // candidate always keeps it. Handle it directly to skip the top-k
-        // scan and softmax machinery.
-        if self.is_greedy() {
-            return SampleDist {
-                indices: vec![argmax(logits)],
-                probs: vec![1.0],
-            };
-        }
-
-        let inv_temp = 1.0f32 / self.cfg.temperature;
-        let k = (self.cfg.top_k as usize).min(logits.len());
-        let (mut top_idx, top_val) = top_k(logits, k, inv_temp);
         if top_val.is_empty() {
             return SampleDist {
                 indices: vec![0],
@@ -318,6 +277,165 @@ impl Sampler {
             indices: top_idx,
             probs: prob,
         }
+    }
+
+    /// Compute the normalized candidate distribution from a sparse list of
+    /// `(token_id, exact_logit)` candidates (as produced by two-stage LM head
+    /// screening), matching [`Self::distribution`] on the same top-k set.
+    pub fn distribution_candidates(
+        &mut self,
+        candidates: &[(usize, f32)],
+        recent: &[i32],
+        exclude_penalty: &[i32],
+    ) -> SampleDist {
+        if candidates.is_empty() {
+            return SampleDist {
+                indices: vec![0],
+                probs: vec![1.0],
+            };
+        }
+
+        let window = if self.cfg.repeat_penalty > 1.0 && !recent.is_empty() {
+            let start = recent.len().saturating_sub(self.cfg.repeat_last_n as usize);
+            &recent[start..]
+        } else {
+            &[]
+        };
+
+        let mut scored: Vec<(usize, f32)> = Vec::with_capacity(candidates.len());
+        for &(idx, mut logit) in candidates {
+            if !window.is_empty()
+                && let Ok(id_i32) = i32::try_from(idx)
+                && window.contains(&id_i32)
+                && !exclude_penalty.contains(&id_i32)
+            {
+                if logit > 0.0 {
+                    logit /= self.cfg.repeat_penalty;
+                } else {
+                    logit *= self.cfg.repeat_penalty;
+                }
+            }
+            scored.push((idx, logit));
+        }
+
+        if self.is_greedy() {
+            let mut best_idx = scored[0].0;
+            let mut best_val = scored[0].1;
+            for &(idx, val) in &scored[1..] {
+                if val > best_val || (val == best_val && idx < best_idx) {
+                    best_val = val;
+                    best_idx = idx;
+                }
+            }
+            return SampleDist {
+                indices: vec![best_idx],
+                probs: vec![1.0],
+            };
+        }
+
+        let inv_temp = 1.0f32 / self.cfg.temperature;
+        for (_, val) in &mut scored {
+            *val *= inv_temp;
+        }
+        // Largest value first; lower token index breaks ties, matching `top_k`.
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let k = (self.cfg.top_k as usize).min(scored.len());
+        scored.truncate(k);
+        let (top_idx, top_val): (Vec<usize>, Vec<f32>) = scored.into_iter().unzip();
+        self.finalize_top_k_distribution(top_idx, top_val)
+    }
+
+    /// Draw one token index from a sparse `(token_id, exact_logit)` candidate
+    /// list, applying `recent` repetition penalties.
+    pub fn sample_candidates(
+        &mut self,
+        candidates: &[(usize, f32)],
+        recent: &[i32],
+        exclude_penalty: &[i32],
+    ) -> usize {
+        let dist = self.distribution_candidates(candidates, recent, exclude_penalty);
+        let tok = self.draw_from_dist(&dist);
+        if let Some(constraint) = self.constraint.as_deref_mut() {
+            constraint.advance(tok);
+        }
+        tok
+    }
+
+    /// Apply repetition penalties in place and compute the normalized candidate
+    /// distribution for the current logits.
+    pub fn distribution(
+        &mut self,
+        logits: &mut [f32],
+        recent: &[i32],
+        exclude_penalty: &[i32],
+    ) -> SampleDist {
+        if self.cfg.repeat_penalty > 1.0 && !recent.is_empty() {
+            let start = recent.len().saturating_sub(self.cfg.repeat_last_n as usize);
+            let window = &recent[start..];
+
+            if self.seen_mark.len() < logits.len() {
+                self.seen_mark = vec![0; logits.len()];
+            }
+            self.seen_epoch = self.seen_epoch.wrapping_add(1);
+            if self.seen_epoch == 0 {
+                self.seen_mark.fill(0);
+                self.seen_epoch = 1;
+            }
+            self.seen_list.clear();
+
+            for &id in window {
+                let Ok(idx) = usize::try_from(id) else {
+                    continue;
+                };
+                if idx < logits.len() && self.seen_mark[idx] != self.seen_epoch {
+                    self.seen_mark[idx] = self.seen_epoch;
+                    self.seen_list.push(id);
+                }
+            }
+
+            for &id in exclude_penalty {
+                if let Ok(idx) = usize::try_from(id)
+                    && idx < logits.len()
+                {
+                    self.seen_mark[idx] = 0;
+                }
+            }
+
+            for &id in &self.seen_list {
+                let Ok(idx) = usize::try_from(id) else {
+                    continue;
+                };
+                if self.seen_mark[idx] != self.seen_epoch {
+                    continue;
+                }
+                if logits[idx] > 0.0 {
+                    logits[idx] /= self.cfg.repeat_penalty;
+                } else {
+                    logits[idx] *= self.cfg.repeat_penalty;
+                }
+            }
+        }
+
+        if let Some(constraint) = self.constraint.as_deref_mut() {
+            constraint.mask_logits(logits);
+        }
+
+        // `top_k == 1` already resolves to argmax in the general path:
+        // penalty is applied above, temperature is a monotone positive
+        // scale so it can't change the argmax, and `top_p` with a single
+        // candidate always keeps it. Handle it directly to skip the top-k
+        // scan and softmax machinery.
+        if self.is_greedy() {
+            return SampleDist {
+                indices: vec![argmax(logits)],
+                probs: vec![1.0],
+            };
+        }
+
+        let inv_temp = 1.0f32 / self.cfg.temperature;
+        let k = (self.cfg.top_k as usize).min(logits.len());
+        let (top_idx, top_val) = top_k(logits, k, inv_temp);
+        self.finalize_top_k_distribution(top_idx, top_val)
     }
 
     /// Draw a token index from a [`SampleDist`] without consuming RNG when the
@@ -840,5 +958,91 @@ mod tests {
             panic!("expected object");
         };
         assert_eq!(map.get("ok"), Some(&JsonValue::Bool(true)));
+    }
+
+    #[test]
+    fn sample_candidates_matches_full_vocab_distribution_and_rng() {
+        let cfg = SamplerConfig {
+            seed: 42,
+            temperature: 0.7,
+            top_k: 40,
+            top_p: 0.9,
+            min_p: 0.05,
+            repeat_penalty: 1.15,
+            repeat_last_n: 64,
+        };
+        let mut full_sampler = Sampler::new(cfg);
+        let mut cand_sampler = Sampler::new(cfg);
+        assert!(cand_sampler.can_use_screened_candidates(128));
+        assert!(!cand_sampler.can_use_screened_candidates(64));
+
+        let mut full_logits = vec![-20.0f32; 512];
+        for (i, v) in full_logits.iter_mut().enumerate().take(128) {
+            // Mix positive, negative, and tied values across the top 128.
+            *v = if i % 7 == 0 {
+                4.5 - (i as f32) * 0.05
+            } else {
+                12.0 - (i as f32) * 0.1
+            };
+        }
+        full_logits[11] = full_logits[3]; // exact tie
+        full_logits[200] = -1.5; // negative value inside top 128
+
+        let mut ranked: Vec<(usize, f32)> = full_logits.iter().copied().enumerate().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let cands: Vec<(usize, f32)> = ranked[..128].to_vec();
+
+        let recent: Vec<i32> = vec![0, 1, 2, 3, 11, 200, 5];
+        let exclude: Vec<i32> = vec![2];
+
+        let mut logits_copy = full_logits.clone();
+        let d_full = full_sampler.distribution(&mut logits_copy, &recent, &exclude);
+        let d_cand = cand_sampler.distribution_candidates(&cands, &recent, &exclude);
+        assert_eq!(d_cand, d_full);
+
+        for _ in 0..8 {
+            let mut l = full_logits.clone();
+            let t_full = full_sampler.sample(&mut l, &recent, &exclude);
+            let t_cand = cand_sampler.sample_candidates(&cands, &recent, &exclude);
+            assert_eq!(t_cand, t_full);
+        }
+    }
+
+    #[test]
+    fn can_use_screened_candidates_respects_bounds() {
+        let base = SamplerConfig {
+            temperature: 0.7,
+            top_k: 40,
+            repeat_penalty: 1.1,
+            repeat_last_n: 64,
+            ..Default::default()
+        };
+        assert!(Sampler::new(base).can_use_screened_candidates(128));
+        assert!(
+            !Sampler::new(SamplerConfig {
+                temperature: 2.0,
+                ..base
+            })
+            .can_use_screened_candidates(128)
+        );
+        assert!(
+            !Sampler::new(SamplerConfig {
+                repeat_penalty: 1.5,
+                ..base
+            })
+            .can_use_screened_candidates(128)
+        );
+        assert!(
+            !Sampler::new(SamplerConfig { top_k: 80, ..base }).can_use_screened_candidates(128)
+        );
+        // Without repeat penalty, top_k=128 fits in 128 candidates.
+        assert!(
+            Sampler::new(SamplerConfig {
+                top_k: 128,
+                repeat_penalty: 1.0,
+                ..base
+            })
+            .can_use_screened_candidates(128)
+        );
     }
 }
