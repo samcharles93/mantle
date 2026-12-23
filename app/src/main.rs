@@ -1392,9 +1392,21 @@ pub(crate) fn render_conversation_with_tools(
     emit_warning: bool,
 ) -> Result<RenderedPrompt, Box<dyn std::error::Error>> {
     if cli.no_template {
+        let text = last_user_text(messages)?.to_owned();
+        let warning = no_template_bos_warning(
+            &text,
+            &loaded.tokenizer,
+            &loaded.tok_cfg,
+            &loaded.hf_cfg,
+            &loaded.arch,
+            cli.chat_template.as_deref(),
+        );
+        if emit_warning && let Some(warning) = &warning {
+            style::warning(warning);
+        }
         return Ok(RenderedPrompt {
-            text: last_user_text(messages)?.to_owned(),
-            warning: None,
+            text,
+            warning,
             display: Default::default(),
         });
     }
@@ -1979,6 +1991,60 @@ pub(crate) fn render_messages_prompt(
         // From the template, not the architecture name.
         display: resolved.display.clone(),
     })
+}
+
+/// Warns when `--no-template` leaves off a leading BOS token that the model's
+/// template emits because the tokenizer sets `add_bos=false`.
+pub(crate) fn no_template_bos_warning(
+    text: &str,
+    tokenizer: &Tokenizer,
+    tok_cfg: &[u8],
+    hf_cfg: &[u8],
+    arch: &str,
+    template_override: Option<&str>,
+) -> Option<String> {
+    if tokenizer.add_bos() {
+        return None;
+    }
+    let bos = tokenizer.bos_id().map(|id| tokenizer.token_string(id))?;
+    if bos.is_empty() || text.starts_with(bos) {
+        return None;
+    }
+    let resolved = prompt_template(template_override, tok_cfg, hf_cfg, arch);
+    let probe = [Message {
+        role: "user".to_string(),
+        content: Some(Value::String(String::new())),
+        ..Message::default()
+    }];
+    let rendered = mantle_app::template::render(&TemplateOptions {
+        template: &resolved.template,
+        arch,
+        bos_token: bos,
+        eos_token: tokenizer
+            .eos_id()
+            .map(|id| tokenizer.token_string(id))
+            .unwrap_or_default(),
+        add_bos: false,
+        add_generation_prompt: false,
+        disable_thinking: false,
+        messages: &probe,
+        tools: &[],
+        today: None,
+        reasoning_effort: None,
+        engine: if template_override.is_some_and(|s| !s.trim().is_empty()) {
+            TemplateEngine::Jinja
+        } else {
+            TemplateEngine::Auto
+        },
+    })
+    .ok()?;
+    if !rendered.matched || !rendered.output.starts_with(bos) {
+        return None;
+    }
+    Some(format!(
+        "--no-template omits {bos} (tokenizer has add_bos=false, template emits {bos}); \
+         prefix the prompt with {bos} if the model expects a BOS sink"
+    ))
 }
 
 /// A rendered prompt and the tags used to display the reply.
@@ -3352,6 +3418,67 @@ for line in sys.stdin:
         assert_eq!(
             help_all_args(&args(&["mantle", "help", "--all"])).unwrap(),
             args(&["mantle", "help"])
+        );
+    }
+
+    #[test]
+    fn no_template_bos_warning_checks_add_bos_and_template() {
+        let tok_json = br#"{
+            "model": {"type": "BPE", "vocab": {"<bos>": 0, "<eos>": 1, "h": 2, "i": 3}, "merges": []},
+            "added_tokens": [
+                {"id": 0, "content": "<bos>", "special": true},
+                {"id": 1, "content": "<eos>", "special": true}
+            ]
+        }"#;
+        let cfg_no_add_bos =
+            br#"{"bos_token":"<bos>","eos_token":"<eos>","add_bos_token":false}"#;
+        let tok = Tokenizer::from_slices(tok_json, cfg_no_add_bos).unwrap();
+        let gemma_tpl = Some("{{- bos_token }}{%- for m in messages %}<|turn>{{ m.role }}\n{{ m.content }}<turn|>\n{%- endfor %}");
+        let w = no_template_bos_warning(
+            "The capital of France is",
+            &tok,
+            cfg_no_add_bos,
+            b"{}",
+            "gemma4",
+            gemma_tpl,
+        );
+        assert!(w.is_some_and(|s| s.contains("<bos>")));
+        assert!(
+            no_template_bos_warning(
+                "<bos>The capital of France is",
+                &tok,
+                cfg_no_add_bos,
+                b"{}",
+                "gemma4",
+                gemma_tpl,
+            )
+            .is_none()
+        );
+        let no_bos_tpl =
+            Some("{%- for m in messages %}{{ m.role }}: {{ m.content }}\n{%- endfor %}");
+        assert!(
+            no_template_bos_warning(
+                "The capital of France is",
+                &tok,
+                cfg_no_add_bos,
+                b"{}",
+                "qwen3",
+                no_bos_tpl,
+            )
+            .is_none()
+        );
+        let cfg_add_bos = br#"{"bos_token":"<bos>","eos_token":"<eos>","add_bos_token":true}"#;
+        let tok_add = Tokenizer::from_slices(tok_json, cfg_add_bos).unwrap();
+        assert!(
+            no_template_bos_warning(
+                "The capital of France is",
+                &tok_add,
+                cfg_add_bos,
+                b"{}",
+                "gemma4",
+                gemma_tpl,
+            )
+            .is_none()
         );
     }
 }

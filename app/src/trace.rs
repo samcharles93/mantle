@@ -265,6 +265,16 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
         return Err(Exit(format!("error: trace does not support {arch}")).into());
     };
     let prompt_text = if args.no_template {
+        if let Some(warning) = crate::no_template_bos_warning(
+            &prompt,
+            &tokenizer,
+            &tok_cfg,
+            &hf_cfg,
+            &arch,
+            args.chat_template.as_deref(),
+        ) {
+            eprintln!("warning: {warning}");
+        }
         prompt.clone()
     } else {
         render_prompt(
