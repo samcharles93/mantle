@@ -211,6 +211,10 @@ pub struct RopeParams {
     pub truncate: Option<bool>,
     #[serde(default, deserialize_with = "null_or")]
     pub llama_4_scaling_beta: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub mrope_section: Vec<i64>,
+    #[serde(default, deserialize_with = "null_or")]
+    pub mrope_interleaved: bool,
 }
 
 /// Vision encoder half of a multimodal config (`vision_config`).
@@ -234,6 +238,34 @@ pub struct VisionHFConfig {
     pub num_attention_heads: i64,
     #[serde(default, deserialize_with = "null_or")]
     pub num_key_value_heads: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub depth: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub num_heads: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub out_hidden_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub num_position_embeddings: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub hidden_act: String,
+    #[serde(default, deserialize_with = "null_or")]
+    pub hidden_activation: String,
+    #[serde(default, deserialize_with = "null_or")]
+    pub layer_norm_eps: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub rms_norm_eps: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub image_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub num_channels: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub pooling_kernel_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub default_output_length: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub position_embedding_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub head_dim: i64,
     #[serde(default, deserialize_with = "null_or")]
     pub layer_types: Vec<String>,
     #[serde(default, deserialize_with = "null_or")]
@@ -1550,6 +1582,8 @@ fn decode_rope_parameters(raw: &Value) -> Result<DecodedRopeParameters, ModelErr
         "original_max_position_embeddings",
         "rope_theta",
         "partial_rotary_factor",
+        "mrope_section",
+        "mrope_interleaved",
     ];
     // When layer-type sub-objects are present, parse them into `by_type` even
     // if a stray top-level flat key such as `"rope_type": "default"` sits beside

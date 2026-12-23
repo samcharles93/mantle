@@ -667,3 +667,196 @@ fn qwen35_moe_applies_text_config_defaults_and_moe_spec() {
     );
     assert_eq!(spec.moe_router_norm_eps, 0.0);
 }
+
+#[test]
+fn qwen35_vision_and_mrope_config_fields_are_parsed() {
+    let qwen35_4b = br#"{
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "model_type": "qwen3_5",
+        "image_token_id": 248056,
+        "video_token_id": 248057,
+        "vision_start_token_id": 248053,
+        "vision_end_token_id": 248054,
+        "tie_word_embeddings": true,
+        "text_config": {
+            "model_type": "qwen3_5_text",
+            "hidden_size": 2560,
+            "num_hidden_layers": 32,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 4,
+            "head_dim": 256,
+            "intermediate_size": 9216,
+            "rms_norm_eps": 1e-6,
+            "vocab_size": 248320,
+            "rope_parameters": {
+                "mrope_interleaved": true,
+                "mrope_section": [11, 11, 10],
+                "rope_type": "default",
+                "rope_theta": 10000000,
+                "partial_rotary_factor": 0.25
+            }
+        },
+        "vision_config": {
+            "deepstack_visual_indexes": [],
+            "depth": 24,
+            "hidden_act": "gelu_pytorch_tanh",
+            "hidden_size": 1024,
+            "in_channels": 3,
+            "intermediate_size": 4096,
+            "model_type": "qwen3_5",
+            "num_heads": 16,
+            "num_position_embeddings": 2304,
+            "out_hidden_size": 2560,
+            "patch_size": 16,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2
+        }
+    }"#;
+    let cfg = load_hf_config_bytes(qwen35_4b).expect("load qwen3.5-4b");
+    let vision = cfg.vision_config.as_ref().expect("vision_config");
+    assert_eq!(vision.model_type, "qwen3_5");
+    assert_eq!(vision.depth, 24);
+    assert_eq!(vision.num_heads, 16);
+    assert_eq!(vision.hidden_size, 1024);
+    assert_eq!(vision.intermediate_size, 4096);
+    assert_eq!(vision.out_hidden_size, 2560);
+    assert_eq!(vision.num_position_embeddings, 2304);
+    assert_eq!(vision.hidden_act, "gelu_pytorch_tanh");
+    assert_eq!(vision.patch_size, 16);
+    assert_eq!(vision.spatial_merge_size, 2);
+    assert_eq!(vision.temporal_patch_size, 2);
+    let rope = cfg.rope_parameters.as_ref().expect("rope_parameters");
+    assert_eq!(rope.mrope_section, vec![11, 11, 10]);
+    assert!(rope.mrope_interleaved);
+    assert_eq!(rope.partial_rotary_factor, 0.25);
+    assert_eq!(rope.rope_theta, 1e7);
+
+    let qwen35_35b_moe = br#"{
+        "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+        "model_type": "qwen3_5_moe",
+        "image_token_id": 248056,
+        "video_token_id": 248057,
+        "vision_start_token_id": 248053,
+        "vision_end_token_id": 248054,
+        "tie_word_embeddings": false,
+        "text_config": {
+            "model_type": "qwen3_5_moe_text",
+            "hidden_size": 2048,
+            "num_hidden_layers": 40,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "rms_norm_eps": 1e-6,
+            "vocab_size": 248320,
+            "rope_parameters": {
+                "mrope_interleaved": true,
+                "mrope_section": [11, 11, 10],
+                "rope_type": "default",
+                "rope_theta": 10000000,
+                "partial_rotary_factor": 0.25
+            }
+        },
+        "vision_config": {
+            "deepstack_visual_indexes": [],
+            "depth": 27,
+            "hidden_act": "gelu_pytorch_tanh",
+            "hidden_size": 1152,
+            "in_channels": 3,
+            "intermediate_size": 4304,
+            "model_type": "qwen3_5_moe",
+            "num_heads": 16,
+            "num_position_embeddings": 2304,
+            "out_hidden_size": 2048,
+            "patch_size": 16,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2
+        }
+    }"#;
+    let cfg = load_hf_config_bytes(qwen35_35b_moe).expect("load qwen3.5-35b-a3b");
+    let vision = cfg.vision_config.as_ref().expect("vision_config");
+    assert_eq!(vision.model_type, "qwen3_5_moe");
+    assert_eq!(vision.depth, 27);
+    assert_eq!(vision.num_heads, 16);
+    assert_eq!(vision.hidden_size, 1152);
+    assert_eq!(vision.intermediate_size, 4304);
+    assert_eq!(vision.out_hidden_size, 2048);
+    assert_eq!(vision.num_position_embeddings, 2304);
+    assert_eq!(vision.hidden_act, "gelu_pytorch_tanh");
+    assert_eq!(vision.patch_size, 16);
+    assert_eq!(vision.spatial_merge_size, 2);
+    assert_eq!(vision.temporal_patch_size, 2);
+    let rope = cfg.rope_parameters.as_ref().expect("rope_parameters");
+    assert_eq!(rope.mrope_section, vec![11, 11, 10]);
+    assert!(rope.mrope_interleaved);
+    assert_eq!(rope.partial_rotary_factor, 0.25);
+    assert_eq!(rope.rope_theta, 1e7);
+}
+
+#[test]
+fn multi_tower_vision_fields_and_top_level_mrope_preserve_defaults_on_null() {
+    let raw = br#"{
+        "model_type": "gemma4",
+        "rope_parameters": {
+            "mrope_section": [11, 11, 10],
+            "mrope_interleaved": true
+        },
+        "vision_config": {
+            "model_type": "gemma4_vision",
+            "hidden_activation": "gelu_pytorch_tanh",
+            "layer_norm_eps": 1e-6,
+            "rms_norm_eps": 1e-5,
+            "image_size": 896,
+            "num_channels": 3,
+            "pooling_kernel_size": 3,
+            "default_output_length": 280,
+            "position_embedding_size": 10240,
+            "head_dim": 64,
+            "depth": null,
+            "num_heads": null,
+            "out_hidden_size": null,
+            "num_position_embeddings": null,
+            "hidden_act": null
+        }
+    }"#;
+    let cfg = load_hf_config_bytes(raw).expect("load multi-tower vision");
+    let rope = cfg.rope_parameters.as_ref().expect("flat mrope");
+    assert_eq!(rope.mrope_section, vec![11, 11, 10]);
+    assert!(rope.mrope_interleaved);
+    let vision = cfg.vision_config.as_ref().expect("vision_config");
+    assert_eq!(vision.hidden_activation, "gelu_pytorch_tanh");
+    assert_eq!(vision.layer_norm_eps, 1e-6);
+    assert_eq!(vision.rms_norm_eps, 1e-5);
+    assert_eq!(vision.image_size, 896);
+    assert_eq!(vision.num_channels, 3);
+    assert_eq!(vision.pooling_kernel_size, 3);
+    assert_eq!(vision.default_output_length, 280);
+    assert_eq!(vision.position_embedding_size, 10240);
+    assert_eq!(vision.head_dim, 64);
+    assert_eq!(vision.depth, 0);
+    assert_eq!(vision.num_heads, 0);
+    assert_eq!(vision.out_hidden_size, 0);
+    assert_eq!(vision.num_position_embeddings, 0);
+    assert!(vision.hidden_act.is_empty());
+
+    // Keyed `rope_parameters` with stray flat MRoPE keys must still parse cleanly.
+    let keyed = br#"{
+        "rope_parameters": {
+            "full_attention": {
+                "rope_type": "default",
+                "rope_theta": 10000000,
+                "mrope_section": [11, 11, 10],
+                "mrope_interleaved": true
+            },
+            "mrope_section": [11, 11, 10],
+            "mrope_interleaved": true
+        }
+    }"#;
+    let cfg = load_hf_config_bytes(keyed).expect("load keyed with stray mrope");
+    let full = &cfg.rope_parameters_by_type.as_ref().expect("by_type")["full_attention"];
+    assert_eq!(full.mrope_section, vec![11, 11, 10]);
+    assert!(full.mrope_interleaved);
+}

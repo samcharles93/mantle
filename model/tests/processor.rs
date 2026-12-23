@@ -41,6 +41,7 @@ fn parses_the_lfm3vl_image_and_video_processors() {
         Some(ProcessorSize {
             shortest_edge: 65536,
             longest_edge: 16777216,
+            ..ProcessorSize::default()
         })
     );
 
@@ -51,6 +52,7 @@ fn parses_the_lfm3vl_image_and_video_processors() {
         Some(ProcessorSize {
             shortest_edge: 4096,
             longest_edge: 25165824,
+            ..ProcessorSize::default()
         })
     );
 }
@@ -74,14 +76,118 @@ fn an_absent_block_stays_none() {
 
 #[test]
 fn unread_fields_are_tolerated() {
-    // The packed payload's own `auto_map`, `resample` and `do_*` keys are
-    // ignored, and so is anything a newer HF release adds.
+    // The packed payload's own `auto_map` and `do_*` keys (other than
+    // `do_normalize`) are ignored, and so is anything a newer HF release adds.
     let config = load_processor_config_bytes(
         br#"{"image_processor":{"patch_size":8,"some_future_key":{"nested":[1,2]}}}"#,
     )
     .expect("parse")
     .expect("present");
     assert_eq!(config.image_processor.unwrap().patch_size, 8);
+}
+
+#[test]
+fn parses_merged_qwen35_gemma3_and_gemma4_processors() {
+    let qwen35 = br#"{
+        "image_processor": {
+            "size": {"longest_edge": 16777216, "shortest_edge": 65536},
+            "patch_size": 16,
+            "temporal_patch_size": 2,
+            "merge_size": 2,
+            "image_mean": [0.5, 0.5, 0.5],
+            "image_std": [0.5, 0.5, 0.5],
+            "processor_class": "Qwen3VLProcessor",
+            "image_processor_type": "Qwen2VLImageProcessorFast"
+        },
+        "video_processor": {
+            "size": {"longest_edge": 25165824, "shortest_edge": 4096},
+            "patch_size": 16,
+            "temporal_patch_size": 2,
+            "merge_size": 2,
+            "image_mean": [0.5, 0.5, 0.5],
+            "image_std": [0.5, 0.5, 0.5],
+            "processor_class": "Qwen3VLProcessor",
+            "video_processor_type": "Qwen3VLVideoProcessor"
+        }
+    }"#;
+    let parsed = load_processor_config_bytes(qwen35)
+        .expect("parse qwen3.5")
+        .expect("present");
+    let image = parsed.image_processor.expect("image_processor");
+    assert_eq!(image.patch_size, 16);
+    assert_eq!(image.merge_size, 2);
+    assert_eq!(image.temporal_patch_size, 2);
+    assert_eq!(image.image_mean, vec![0.5, 0.5, 0.5]);
+    assert_eq!(image.image_std, vec![0.5, 0.5, 0.5]);
+    assert_eq!(image.do_normalize, None);
+    assert_eq!(image.resample, None);
+    assert_eq!(
+        image.size,
+        Some(ProcessorSize {
+            shortest_edge: 65536,
+            longest_edge: 16777216,
+            height: 0,
+            width: 0,
+        })
+    );
+    let video = parsed.video_processor.expect("video_processor");
+    assert_eq!(
+        video.size,
+        Some(ProcessorSize {
+            shortest_edge: 4096,
+            longest_edge: 25165824,
+            height: 0,
+            width: 0,
+        })
+    );
+
+    let gemma3 = br#"{
+        "image_seq_length": 256,
+        "processor_class": "Gemma3Processor",
+        "image_processor": {
+            "do_normalize": true,
+            "image_mean": [0.5, 0.5, 0.5],
+            "image_std": [0.5, 0.5, 0.5],
+            "resample": 2,
+            "rescale_factor": 0.00392156862745098,
+            "size": {"height": 896, "width": 896}
+        }
+    }"#;
+    let parsed = load_processor_config_bytes(gemma3)
+        .expect("parse gemma3")
+        .expect("present");
+    let image = parsed.image_processor.expect("gemma3 image_processor");
+    assert_eq!(image.do_normalize, Some(true));
+    assert_eq!(image.resample, Some(2));
+    assert_eq!(image.rescale_factor, 1.0 / 255.0);
+    assert_eq!(
+        image.size,
+        Some(ProcessorSize {
+            shortest_edge: 0,
+            longest_edge: 0,
+            height: 896,
+            width: 896,
+        })
+    );
+
+    let gemma4 = br#"{
+        "image_processor": {
+            "do_normalize": false,
+            "max_soft_tokens": 280,
+            "pooling_kernel_size": 3,
+            "patch_size": 16,
+            "resample": null
+        }
+    }"#;
+    let parsed = load_processor_config_bytes(gemma4)
+        .expect("parse gemma4")
+        .expect("present");
+    let image = parsed.image_processor.expect("gemma4 image_processor");
+    assert_eq!(image.do_normalize, Some(false));
+    assert_eq!(image.max_soft_tokens, 280);
+    assert_eq!(image.pooling_kernel_size, 3);
+    assert_eq!(image.patch_size, 16);
+    assert_eq!(image.resample, None);
 }
 
 #[test]

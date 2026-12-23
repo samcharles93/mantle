@@ -148,6 +148,14 @@ fn is_float_read_control(name: &str) -> bool {
         || name.ends_with("rel_logits_proj.proj")
         || name == "mtp.fuse_weight"
         || name.ends_with(".mtp.fuse_weight")
+        || name.ends_with(".pos_embed.weight")
+        || name == "pos_embed.weight"
+        || name.ends_with(".position_embedding.weight")
+        || name.ends_with(".position_embedding")
+        || name.ends_with(".position_embedding_table")
+        || name.ends_with(".position_embedding_table.weight")
+        || name.ends_with(".class_embedding")
+        || name.ends_with(".cls_position_embedding")
 }
 
 fn is_router(spec: &ArchSpec, name: &str, layers: &[i64]) -> bool {
@@ -798,5 +806,62 @@ mod tests {
         assert_eq!(parse_role("CoreMatrix").unwrap(), TensorRole::CoreMatrix);
         assert_eq!(parse_role("core-matrix").unwrap(), TensorRole::CoreMatrix);
         assert!(parse_role("bogus").is_err());
+    }
+
+    #[test]
+    fn vision_position_and_class_tables_are_mandatory_keep() {
+        for (name, shape) in [
+            ("model.visual.pos_embed.weight", &[2304, 1024][..]),
+            ("pos_embed.weight", &[2304, 1024][..]),
+            (
+                "vision_tower.vision_model.embeddings.position_embedding.weight",
+                &[4096, 1152][..],
+            ),
+            (
+                "vision_tower.vision_model.embeddings.position_embedding",
+                &[4096, 1152][..],
+            ),
+            (
+                "model.vision_tower.patch_embedder.position_embedding_table",
+                &[2, 10240, 768][..],
+            ),
+            (
+                "model.vision_tower.patch_embedder.position_embedding_table.weight",
+                &[2, 10240, 768][..],
+            ),
+            ("model.vision_tower.class_embedding", &[1, 1024][..]),
+            ("model.vision_tower.cls_position_embedding", &[1, 1024][..]),
+        ] {
+            let c = classify_tensor_role_shape(None, None, name, shape);
+            assert_eq!(c.default_action, RoleAction::MandatoryKeep, "{name}");
+        }
+
+        let patch_conv = classify_tensor_role_shape(
+            None,
+            None,
+            "model.visual.patch_embed.proj.weight",
+            &[1024, 3, 2, 16, 16],
+        );
+        assert_eq!(patch_conv.role, TensorRole::NonMatrix);
+        assert_eq!(patch_conv.default_action, RoleAction::MandatoryKeep);
+
+        for (name, shape) in [
+            ("model.visual.blocks.0.attn.qkv.weight", &[3072, 1024][..]),
+            ("model.visual.merger.linear_fc1.weight", &[4096, 4096][..]),
+        ] {
+            let c = classify_tensor_role_shape(None, None, name, shape);
+            assert_eq!(c.role, TensorRole::VisionTower, "{name}");
+            assert_eq!(c.default_action, RoleAction::DefaultKeep, "{name}");
+        }
+
+        for (name, shape) in [
+            ("model.layers.0.self_attn.q_proj.weight", &[1024, 1024][..]),
+            ("model.layers.0.my_pos_embed.weight", &[1024, 1024][..]),
+            ("model.embed_positions.weight", &[1024, 1024][..]),
+        ] {
+            let c = classify_tensor_role_shape(None, None, name, shape);
+            assert_eq!(c.role, TensorRole::CoreMatrix, "{name}");
+            assert_eq!(c.default_action, RoleAction::Quantizable, "{name}");
+        }
     }
 }

@@ -2,11 +2,11 @@
 //!
 //! Only the fields the runtime reads are carried: the vision config build takes
 //! `patch_size`, `merge_size`, `temporal_patch_size`, `image_mean`, `image_std`,
-//! `rescale_factor` and `size` from `image_processor`, and `fps` and `size`
-//! from `video_processor`; the audio config build takes the whole
-//! `feature_extractor` block. Everything else in the file (`do_*` switches,
-//! `resample`, `max_frames`, `auto_map`, ...) is never read, so it is not
-//! parsed here.
+//! `rescale_factor`, `do_normalize`, `max_soft_tokens`, `pooling_kernel_size`,
+//! `resample` and `size` from `image_processor`, and `fps` and `size` from
+//! `video_processor`; the audio config build takes the whole `feature_extractor`
+//! block. Everything else in the file (`max_frames`, `auto_map`, ...) is never
+//! read, so it is not parsed here.
 
 use serde::Deserialize;
 
@@ -63,7 +63,8 @@ pub struct ProcessorFeatureExtractor {
     pub padding_value: f64,
 }
 
-/// A processor `size` block: the pixel bounds `smart_resize` scales into.
+/// A processor `size` block: the pixel bounds `smart_resize` scales into or
+/// the fixed `height` and `width` target used by square-resize processors.
 ///
 /// The names are HF's; `shortest_edge` is the minimum pixel count and
 /// `longest_edge` the maximum, not edge lengths.
@@ -73,6 +74,10 @@ pub struct ProcessorSize {
     pub shortest_edge: i64,
     #[serde(default, deserialize_with = "null_or")]
     pub longest_edge: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub height: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub width: i64,
 }
 
 /// The `image_processor` block.
@@ -90,6 +95,14 @@ pub struct ImageProcessorConfig {
     pub merge_size: i64,
     #[serde(default, deserialize_with = "null_or")]
     pub temporal_patch_size: i64,
+    #[serde(default)]
+    pub do_normalize: Option<bool>,
+    #[serde(default, deserialize_with = "null_or")]
+    pub max_soft_tokens: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub pooling_kernel_size: i64,
+    #[serde(default)]
+    pub resample: Option<i64>,
     #[serde(default)]
     pub size: Option<ProcessorSize>,
 }

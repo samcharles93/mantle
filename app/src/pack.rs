@@ -373,10 +373,11 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
             &mut found,
             &mut chat_template_sha256,
         )?;
-        write_optional_file(
+        write_processor_config(
             &mut w,
-            SectionType::PROCESSOR_CONFIG_JSON,
-            &resolve_resource(&res.processor_config_json, "processor_config.json")?,
+            canonical_input.as_deref(),
+            input,
+            res.processor_config_json.as_deref(),
         )?;
         write_audio_tokenizer(&mut w, input, opts.audio_tokenizer_dir.as_deref())?;
     }
@@ -1080,6 +1081,85 @@ fn write_optional_file(
     };
     w.write_section_from_reader(ty, RESOURCE_SECTION_VERSION, &mut file)?;
     Ok(true)
+}
+
+/// Writes section `0x0106` from an explicit override or from `processor_config.json`,
+/// merging `preprocessor_config.json` under `image_processor` and
+/// `video_preprocessor_config.json` under `video_processor` when absent or null.
+fn write_processor_config(
+    w: &mut Writer<fs::File>,
+    canonical_input: Option<&Path>,
+    input: &Path,
+    explicit: Option<&Path>,
+) -> Result<(), PackError> {
+    if let Some(path) = explicit {
+        write_optional_file(w, SectionType::PROCESSOR_CONFIG_JSON, path)?;
+        return Ok(());
+    }
+    let proc_path = resolve_in(canonical_input, input, None, "processor_config.json")?;
+    let img_path = resolve_in(canonical_input, input, None, "preprocessor_config.json")?;
+    let vid_path = resolve_in(
+        canonical_input,
+        input,
+        None,
+        "video_preprocessor_config.json",
+    )?;
+    let proc_bytes = read_if_exists(&proc_path)?;
+    let img_bytes = read_if_exists(&img_path)?;
+    let vid_bytes = read_if_exists(&vid_path)?;
+    if proc_bytes.is_none() && img_bytes.is_none() && vid_bytes.is_none() {
+        return Ok(());
+    }
+    if img_bytes.is_none() && vid_bytes.is_none() {
+        let raw = proc_bytes.unwrap_or_default();
+        w.write_section(
+            SectionType::PROCESSOR_CONFIG_JSON,
+            RESOURCE_SECTION_VERSION,
+            &raw,
+        )?;
+        return Ok(());
+    }
+    let mut map = match &proc_bytes {
+        Some(raw) => match serde_json::from_slice::<serde_json::Value>(raw)
+            .map_err(|e| PackError(format!("mcf: processor_config.json: {e}")))?
+        {
+            serde_json::Value::Object(map) => map,
+            _ => return fail("mcf: processor_config.json: not a JSON object"),
+        },
+        None => serde_json::Map::new(),
+    };
+    let mut changed = proc_bytes.is_none();
+    for (key, filename, bytes) in [
+        ("image_processor", "preprocessor_config.json", img_bytes),
+        (
+            "video_processor",
+            "video_preprocessor_config.json",
+            vid_bytes,
+        ),
+    ] {
+        let Some(raw) = bytes else { continue };
+        if !map.get(key).is_none_or(serde_json::Value::is_null) {
+            continue;
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(&raw).map_err(|e| PackError(format!("mcf: {filename}: {e}")))?;
+        map.insert(key.to_string(), value);
+        changed = true;
+    }
+    let out = if changed {
+        // `serde_json::Map` uses `BTreeMap` without `preserve_order`, so keys
+        // are emitted in deterministic sorted order.
+        serde_json::to_vec(&map)
+            .map_err(|e| PackError(format!("mcf: processor_config.json: {e}")))?
+    } else {
+        proc_bytes.unwrap_or_default()
+    };
+    w.write_section(
+        SectionType::PROCESSOR_CONFIG_JSON,
+        RESOURCE_SECTION_VERSION,
+        &out,
+    )?;
+    Ok(())
 }
 
 /// Subdirectories some checkpoints keep a Hugging Face tokenizer in when their
@@ -2928,5 +3008,260 @@ mod tests {
         }
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    fn processor_test_opts(input_dir: &Path, output: PathBuf) -> PackOptions {
+        PackOptions {
+            input_dir: input_dir.to_path_buf(),
+            model_path: input_dir.join("model.safetensors"),
+            output,
+            dedup: false,
+            align: 64,
+            cast: Cast::Keep,
+            include_resources: true,
+            dequant_experts: false,
+            extra_weights: Vec::new(),
+            progress_every: 50,
+            resources: Resources::default(),
+            audio_tokenizer_dir: None,
+            include_integrity: true,
+            source_repo: None,
+            source_rev: None,
+            model_name: Some("proc-test".to_string()),
+            split_size: None,
+        }
+    }
+
+    fn pack_and_read_processor_section(dir: &Path, opts: &PackOptions) -> Vec<u8> {
+        write_st(
+            &dir.join("model.safetensors"),
+            &[("w", "BF16", vec![2], vec![0, 63, 0, 64])],
+        );
+        pack(opts).expect("pack");
+        let mapped = mcf::File::map(&opts.output).expect("map");
+        let section = mapped
+            .section(SectionType::PROCESSOR_CONFIG_JSON)
+            .expect("ProcessorConfigJSON section");
+        mapped.section_data(section).expect("section data").to_vec()
+    }
+
+    #[test]
+    fn processor_config_merges_qwen35_split_preprocessor_files() {
+        let dir =
+            std::env::temp_dir().join(format!("mantle-pack-proc-qwen35-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), br#"{"model_type":"qwen3_5"}"#).unwrap();
+        fs::write(
+            dir.join("preprocessor_config.json"),
+            br#"{
+                "size": {"longest_edge": 16777216, "shortest_edge": 65536},
+                "patch_size": 16,
+                "temporal_patch_size": 2,
+                "merge_size": 2,
+                "image_mean": [0.5, 0.5, 0.5],
+                "image_std": [0.5, 0.5, 0.5],
+                "processor_class": "Qwen3VLProcessor",
+                "image_processor_type": "Qwen2VLImageProcessorFast"
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("video_preprocessor_config.json"),
+            br#"{
+                "size": {"longest_edge": 25165824, "shortest_edge": 4096},
+                "patch_size": 16,
+                "temporal_patch_size": 2,
+                "merge_size": 2,
+                "image_mean": [0.5, 0.5, 0.5],
+                "image_std": [0.5, 0.5, 0.5],
+                "processor_class": "Qwen3VLProcessor",
+                "video_processor_type": "Qwen3VLVideoProcessor"
+            }"#,
+        )
+        .unwrap();
+
+        let opts = processor_test_opts(&dir, dir.join("out.mcf"));
+        let raw = pack_and_read_processor_section(&dir, &opts);
+        let parsed: serde_json::Value = serde_json::from_slice(&raw).expect("valid merged json");
+        let img = &parsed["image_processor"];
+        assert_eq!(img["patch_size"], 16);
+        assert_eq!(img["merge_size"], 2);
+        assert_eq!(img["temporal_patch_size"], 2);
+        assert_eq!(img["size"]["shortest_edge"], 65536);
+        assert_eq!(img["size"]["longest_edge"], 16777216);
+        let vid = &parsed["video_processor"];
+        assert_eq!(vid["size"]["shortest_edge"], 4096);
+        assert_eq!(vid["size"]["longest_edge"], 25165824);
+        assert_eq!(
+            raw,
+            serde_json::to_vec(&parsed).unwrap(),
+            "merged JSON keys must be sorted deterministically"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn processor_config_merges_gemma3_and_preserves_existing_blocks() {
+        let root =
+            std::env::temp_dir().join(format!("mantle-pack-proc-gemma3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        // Gemma 3 layout: minimal processor_config.json + preprocessor_config.json.
+        let gemma_dir = root.join("gemma3");
+        fs::create_dir_all(&gemma_dir).unwrap();
+        fs::write(gemma_dir.join("config.json"), br#"{"model_type":"gemma3"}"#).unwrap();
+        fs::write(
+            gemma_dir.join("processor_config.json"),
+            br#"{"image_seq_length": 256, "processor_class": "Gemma3Processor"}"#,
+        )
+        .unwrap();
+        fs::write(
+            gemma_dir.join("preprocessor_config.json"),
+            br#"{
+                "do_normalize": true,
+                "resample": 2,
+                "rescale_factor": 0.00392156862745098,
+                "size": {"height": 896, "width": 896}
+            }"#,
+        )
+        .unwrap();
+        let gemma_raw = pack_and_read_processor_section(
+            &gemma_dir,
+            &processor_test_opts(&gemma_dir, root.join("gemma3.mcf")),
+        );
+        let gemma: serde_json::Value = serde_json::from_slice(&gemma_raw).expect("gemma3 json");
+        assert_eq!(gemma["image_seq_length"], 256);
+        assert_eq!(gemma["processor_class"], "Gemma3Processor");
+        assert_eq!(gemma["image_processor"]["size"]["height"], 896);
+        assert_eq!(gemma["image_processor"]["size"]["width"], 896);
+        assert_eq!(gemma["image_processor"]["resample"], 2);
+        assert_eq!(gemma["image_processor"]["do_normalize"], true);
+
+        // Existing image_processor is never overwritten and keeps original bytes verbatim.
+        let keep_dir = root.join("keep");
+        fs::create_dir_all(&keep_dir).unwrap();
+        let original = br#"{ "z_key": 1, "image_processor": { "patch_size": 14, "keep": true } }"#;
+        fs::write(keep_dir.join("processor_config.json"), original).unwrap();
+        fs::write(
+            keep_dir.join("preprocessor_config.json"),
+            br#"{"patch_size": 99}"#,
+        )
+        .unwrap();
+        let kept_raw = pack_and_read_processor_section(
+            &keep_dir,
+            &processor_test_opts(&keep_dir, root.join("keep.mcf")),
+        );
+        assert_eq!(kept_raw, original);
+
+        // Only processor_config.json present: raw bytes are preserved verbatim.
+        let solo_dir = root.join("solo");
+        fs::create_dir_all(&solo_dir).unwrap();
+        let solo_original = br#"{ "b": 2, "a": 1 }"#;
+        fs::write(solo_dir.join("processor_config.json"), solo_original).unwrap();
+        let solo_raw = pack_and_read_processor_section(
+            &solo_dir,
+            &processor_test_opts(&solo_dir, root.join("solo.mcf")),
+        );
+        assert_eq!(solo_raw, solo_original);
+
+        // Explicit --processor-config-json overrides directory merging.
+        let override_dir = root.join("override");
+        fs::create_dir_all(&override_dir).unwrap();
+        let explicit_path = root.join("custom_proc.json");
+        let explicit_bytes = br#"{"explicit": true}"#;
+        fs::write(&explicit_path, explicit_bytes).unwrap();
+        fs::write(
+            override_dir.join("preprocessor_config.json"),
+            br#"{"patch_size": 16}"#,
+        )
+        .unwrap();
+        let mut override_opts = processor_test_opts(&override_dir, root.join("override.mcf"));
+        override_opts.resources.processor_config_json = Some(explicit_path);
+        assert_eq!(
+            pack_and_read_processor_section(&override_dir, &override_opts),
+            explicit_bytes
+        );
+
+        // A null image_processor is filled from preprocessor_config.json.
+        let null_dir = root.join("null_img");
+        fs::create_dir_all(&null_dir).unwrap();
+        fs::write(
+            null_dir.join("processor_config.json"),
+            br#"{"image_processor": null, "keep": 1}"#,
+        )
+        .unwrap();
+        fs::write(
+            null_dir.join("preprocessor_config.json"),
+            br#"{"patch_size": 16}"#,
+        )
+        .unwrap();
+        let null_raw = pack_and_read_processor_section(
+            &null_dir,
+            &processor_test_opts(&null_dir, root.join("null.mcf")),
+        );
+        let null_val: serde_json::Value = serde_json::from_slice(&null_raw).unwrap();
+        assert_eq!(null_val["keep"], 1);
+        assert_eq!(null_val["image_processor"]["patch_size"], 16);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn processor_config_rejects_invalid_object_and_symlink_escape() {
+        let root =
+            std::env::temp_dir().join(format!("mantle-pack-proc-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let bad_dir = root.join("bad");
+        fs::create_dir_all(&bad_dir).unwrap();
+        write_st(
+            &bad_dir.join("model.safetensors"),
+            &[("w", "BF16", vec![2], vec![0, 63, 0, 64])],
+        );
+        fs::write(bad_dir.join("processor_config.json"), br#"[1, 2, 3]"#).unwrap();
+        fs::write(
+            bad_dir.join("preprocessor_config.json"),
+            br#"{"patch_size": 16}"#,
+        )
+        .unwrap();
+        let err = pack(&processor_test_opts(&bad_dir, root.join("bad.mcf"))).unwrap_err();
+        assert!(err.to_string().contains("not a JSON object"), "{err}");
+
+        let bad_json_dir = root.join("bad_json");
+        fs::create_dir_all(&bad_json_dir).unwrap();
+        write_st(
+            &bad_json_dir.join("model.safetensors"),
+            &[("w", "BF16", vec![2], vec![0, 63, 0, 64])],
+        );
+        fs::write(bad_json_dir.join("processor_config.json"), b"{").unwrap();
+        fs::write(
+            bad_json_dir.join("preprocessor_config.json"),
+            br#"{"patch_size": 16}"#,
+        )
+        .unwrap();
+        let err = pack(&processor_test_opts(
+            &bad_json_dir,
+            root.join("bad_json.mcf"),
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("processor_config.json"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let sym_dir = root.join("sym");
+            fs::create_dir_all(&sym_dir).unwrap();
+            let outside = root.join("outside_preprocessor.json");
+            fs::write(&outside, br#"{"patch_size": 16}"#).unwrap();
+            write_st(
+                &sym_dir.join("model.safetensors"),
+                &[("w", "BF16", vec![2], vec![0, 63, 0, 64])],
+            );
+            std::os::unix::fs::symlink(&outside, sym_dir.join("preprocessor_config.json")).unwrap();
+            let err = pack(&processor_test_opts(&sym_dir, root.join("sym.mcf"))).unwrap_err();
+            assert!(err.to_string().contains("symlink"), "{err}");
+        }
+
+        fs::remove_dir_all(&root).ok();
     }
 }
