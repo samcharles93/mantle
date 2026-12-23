@@ -547,9 +547,6 @@ pub(super) fn validate_supported_with(
         ));
     }
     validate_streams(instance)?;
-    if let Some(tower) = &instance.vision {
-        validate_vision(tower)?;
-    }
     if let Some(output_norm) = instance.head_input.norm()
         && output_norm.len() != hidden
     {
@@ -561,42 +558,90 @@ pub(super) fn validate_supported_with(
     Ok(())
 }
 
-fn validate_vision(tower: &mantle_engine::vision::VisionTower) -> Result<(), DeviceError> {
+pub(super) fn perfect_square_side(n: usize) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    let side = (n as f64).sqrt() as usize;
+    (side.checked_mul(side) == Some(n)).then_some(side)
+}
+
+pub(super) fn validate_vision(
+    tower: &mantle_engine::vision::VisionTower,
+) -> Result<(), DeviceError> {
+    use mantle_engine::vision::VisionTowerInner;
     let cfg = tower.config();
     if cfg.head_dim > 128 {
         return Err(unsupported(
             "vision tower head_dim exceeds CUDA kernel limit of 128",
         ));
     }
-    if cfg.conv_kernel_size == 0 || cfg.conv_kernel_size.is_multiple_of(2) {
-        return Err(unsupported(
-            "vision tower conv_kernel_size must be positive and odd",
-        ));
-    }
-    let Some(lfm3) = tower.as_lfm3() else {
-        return Err(unsupported(
-            "CUDA vision tower only supports lfm3_vl_vision so far",
-        ));
-    };
-    require_device_weight(&lfm3.patchifier, "vision_tower.patchifier")?;
-    for (index, layer) in lfm3.layers.iter().enumerate() {
-        if let Some(attn) = &layer.attention {
-            require_device_weight(&attn.q, &format!("vision layer {index} q_proj"))?;
-            require_device_weight(&attn.k, &format!("vision layer {index} k_proj"))?;
-            require_device_weight(&attn.v, &format!("vision layer {index} v_proj"))?;
-            require_device_weight(&attn.o, &format!("vision layer {index} out_proj"))?;
+    match tower.inner() {
+        VisionTowerInner::Lfm3Vl(lfm3) => {
+            if cfg.num_kv_heads == 0 || !cfg.num_heads.is_multiple_of(cfg.num_kv_heads) {
+                return Err(unsupported("vision tower requires integral GQA head ratio"));
+            }
+            if cfg.conv_kernel_size == 0 || cfg.conv_kernel_size.is_multiple_of(2) {
+                return Err(unsupported(
+                    "vision tower conv_kernel_size must be positive and odd",
+                ));
+            }
+            require_device_weight(&lfm3.patchifier, "vision_tower.patchifier")?;
+            for (index, layer) in lfm3.layers.iter().enumerate() {
+                if let Some(attn) = &layer.attention {
+                    require_device_weight(&attn.q, &format!("vision layer {index} q_proj"))?;
+                    require_device_weight(&attn.k, &format!("vision layer {index} k_proj"))?;
+                    require_device_weight(&attn.v, &format!("vision layer {index} v_proj"))?;
+                    require_device_weight(&attn.o, &format!("vision layer {index} out_proj"))?;
+                }
+                if let Some(conv) = &layer.conv {
+                    require_device_weight(&conv.in_proj, &format!("vision layer {index} in_proj"))?;
+                    require_device_weight(
+                        &conv.out_proj,
+                        &format!("vision layer {index} out_proj"),
+                    )?;
+                }
+                require_device_weight(&layer.w1, &format!("vision layer {index} w1"))?;
+                require_device_weight(&layer.w2, &format!("vision layer {index} w2"))?;
+                require_device_weight(&layer.w3, &format!("vision layer {index} w3"))?;
+            }
+            let proj = &lfm3.projector;
+            require_device_weight(&proj.linear1, "multi_modal_projector.linear_1")?;
+            require_device_weight(&proj.linear2, "multi_modal_projector.linear_2")?;
         }
-        if let Some(conv) = &layer.conv {
-            require_device_weight(&conv.in_proj, &format!("vision layer {index} in_proj"))?;
-            require_device_weight(&conv.out_proj, &format!("vision layer {index} out_proj"))?;
+        VisionTowerInner::Qwen35(qwen) => {
+            if cfg.head_dim == 0 || !cfg.head_dim.is_multiple_of(4) {
+                return Err(unsupported(
+                    "Qwen3.5 vision tower head_dim must be a positive multiple of 4",
+                ));
+            }
+            if cfg.num_heads == 0 || cfg.num_heads != cfg.num_kv_heads {
+                return Err(unsupported(
+                    "Qwen3.5 vision tower requires num_heads == num_kv_heads > 0",
+                ));
+            }
+            if perfect_square_side(cfg.num_position_embeddings).is_none() {
+                return Err(unsupported(
+                    "Qwen3.5 vision tower num_position_embeddings must be a positive perfect square",
+                ));
+            }
+            require_device_weight(&qwen.patch_embed, "visual.patch_embed.proj")?;
+            for (index, block) in qwen.blocks.iter().enumerate() {
+                require_device_weight(&block.qkv, &format!("visual.blocks.{index}.attn.qkv"))?;
+                require_device_weight(&block.proj, &format!("visual.blocks.{index}.attn.proj"))?;
+                require_device_weight(
+                    &block.mlp_fc1,
+                    &format!("visual.blocks.{index}.mlp.linear_fc1"),
+                )?;
+                require_device_weight(
+                    &block.mlp_fc2,
+                    &format!("visual.blocks.{index}.mlp.linear_fc2"),
+                )?;
+            }
+            require_device_weight(&qwen.merger.linear1, "visual.merger.linear_fc1")?;
+            require_device_weight(&qwen.merger.linear2, "visual.merger.linear_fc2")?;
         }
-        require_device_weight(&layer.w1, &format!("vision layer {index} w1"))?;
-        require_device_weight(&layer.w2, &format!("vision layer {index} w2"))?;
-        require_device_weight(&layer.w3, &format!("vision layer {index} w3"))?;
     }
-    let proj = &lfm3.projector;
-    require_device_weight(&proj.linear1, "multi_modal_projector.linear_1")?;
-    require_device_weight(&proj.linear2, "multi_modal_projector.linear_2")?;
     Ok(())
 }
 

@@ -119,13 +119,33 @@ pub struct VideoProcessorConfig {
     pub size: Option<ProcessorSize>,
 }
 
-/// Parses a `processor_config.json`.
+/// Parses a `processor_config.json` or flat `preprocessor_config.json`.
 ///
 /// Empty input yields `None`: a text-only model, or a container packed
-/// without the section, has no processor config.
+/// without the section, has no processor config. When no nested
+/// `image_processor` block is present, top-level image processor fields
+/// populate `image_processor` if any of them are set.
 pub fn load_processor_config_bytes(raw: &[u8]) -> Result<Option<ProcessorConfig>, ModelError> {
     if raw.is_empty() {
         return Ok(None);
     }
-    Ok(Some(serde_json::from_slice(raw)?))
+    let mut cfg: ProcessorConfig = serde_json::from_slice(raw)?;
+    if cfg.image_processor.is_none() {
+        let flat: ImageProcessorConfig = serde_json::from_slice(raw)?;
+        let has_any = !flat.image_mean.is_empty()
+            || !flat.image_std.is_empty()
+            || flat.rescale_factor != 0.0
+            || flat.patch_size > 0
+            || flat.merge_size > 0
+            || flat.temporal_patch_size > 0
+            || flat.size.is_some()
+            || flat.do_normalize.is_some()
+            || flat.max_soft_tokens > 0
+            || flat.pooling_kernel_size > 0
+            || flat.resample.is_some();
+        if has_any {
+            cfg.image_processor = Some(flat);
+        }
+    }
+    Ok(Some(cfg))
 }

@@ -4952,7 +4952,7 @@ fn resolve_mrope(
     rope_inv_freq: &[f64],
     layers: &[Layer],
 ) -> Result<Option<mantle_ops::rope::MropeSpec>, LoadError> {
-    let params = cfg
+    let spec = cfg
         .rope_parameters
         .as_ref()
         .filter(|rp| !rp.mrope_section.is_empty())
@@ -4961,12 +4961,19 @@ fn resolve_mrope(
                 .as_ref()
                 .and_then(|by_type| by_type.get("full_attention"))
                 .filter(|rp| !rp.mrope_section.is_empty())
+        })
+        .map(|rp| (rp.mrope_section.as_slice(), rp.mrope_interleaved))
+        .or_else(|| {
+            cfg.rope_scaling
+                .as_ref()
+                .filter(|rs| !rs.mrope_section.is_empty())
+                .map(|rs| (rs.mrope_section.as_slice(), rs.mrope_interleaved))
         });
-    let Some(rp) = params else {
+    let Some((mrope_section, mrope_interleaved)) = spec else {
         return Ok(None);
     };
-    let mut sections = Vec::with_capacity(rp.mrope_section.len());
-    for &entry in &rp.mrope_section {
+    let mut sections = Vec::with_capacity(mrope_section.len());
+    for &entry in mrope_section {
         if entry <= 0 {
             return Err(invalid(
                 "rope_parameters",
@@ -4990,7 +4997,7 @@ fn resolve_mrope(
             ));
         }
     }
-    mantle_ops::rope::MropeSpec::from_sections(&sections, rp.mrope_interleaved, half)
+    mantle_ops::rope::MropeSpec::from_sections(&sections, mrope_interleaved, half)
         .map(Some)
         .map_err(|msg| invalid("rope_parameters", &msg))
 }

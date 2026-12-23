@@ -3366,9 +3366,16 @@ fn dense_ffn_offload_splits_under_tight_vram_and_matches_full_gpu() {
     inst.max_context = 64;
     let no_moe = vec![false; inst.layers.len()];
     let no_dense = vec![false; inst.layers.len()];
-    let base_matrices =
-        planned_weight_bytes_inner(&inst, false, false, &no_moe, &no_moe, Some(&no_dense))
-            .expect("base matrices");
+    let base_matrices = planned_weight_bytes_inner(
+        &inst,
+        false,
+        false,
+        false,
+        &no_moe,
+        &no_moe,
+        Some(&no_dense),
+    )
+    .expect("base matrices");
     let full_matrices = planned_weight_bytes_with(&inst, false, &no_moe, &no_moe).expect("full");
     let all_ffn_bytes = full_matrices.saturating_sub(base_matrices);
     let partial_budget = full_res.total_needed.saturating_sub(all_ffn_bytes / 2);
@@ -3999,7 +4006,7 @@ fn synthetic_vision_fixture(
     mantle_engine::vision::VisionConfig,
     mantle_engine::vision::VisionTower,
 ) {
-    use mantle_engine::vision::{VisionConfig, VisionTowerKind, load_vision_tower};
+    use mantle_engine::vision::{VisionConfig, VisionTowerKind};
     use mantle_ops::vision::PreprocessConfig;
 
     let hidden = 16usize;
@@ -4058,7 +4065,7 @@ fn synthetic_vision_fixture(
         collapse_video_wrapper: false,
     };
 
-    let mut specs: Vec<(&str, Vec<u64>, f32)> = vec![
+    let specs: Vec<(&str, Vec<u64>, f32)> = vec![
         (
             "model.vision_tower.patchifier.weight",
             vec![hidden as u64, patch_dim as u64],
@@ -4202,9 +4209,21 @@ fn synthetic_vision_fixture(
         ),
     ];
 
+    let (cfg, tower) = write_temp_vision_mcf("lfm3", text_hidden_size, cfg, specs);
+    (cfg, tower)
+}
+
+fn write_temp_vision_mcf(
+    tag: &str,
+    size_tag: usize,
+    cfg: mantle_engine::vision::VisionConfig,
+    mut specs: Vec<(&'static str, Vec<u64>, f32)>,
+) -> (
+    mantle_engine::vision::VisionConfig,
+    mantle_engine::vision::VisionTower,
+) {
     let temp_path = std::env::temp_dir().join(format!(
-        "mantle-cuda-vision-fixture-{}-{}.mcf",
-        text_hidden_size,
+        "mantle-cuda-vision-fixture-{tag}-{size_tag}-{}.mcf",
         std::process::id()
     ));
     {
@@ -4257,8 +4276,9 @@ fn synthetic_vision_fixture(
     }
     let model_file = mantle_engine::model::ModelFile::map(&temp_path).expect("map mcf");
     let _ = std::fs::remove_file(&temp_path);
-    let tower = load_vision_tower(&model_file, &cfg, &LoadOptions::default())
-        .expect("load synthetic vision tower");
+    let tower =
+        mantle_engine::vision::load_vision_tower(&model_file, &cfg, &LoadOptions::default())
+            .expect("load synthetic vision tower");
     (cfg, tower)
 }
 
@@ -4371,4 +4391,855 @@ fn device_model_expand_media_prompt_matches_cpu_for_image_and_video() {
         .expand_audio_prompt(&media, &[1])
         .expect_err("no audio tower");
     assert!(audio_err.contains("no audio tower"), "got {audio_err}");
+}
+
+struct EnvScrub {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl EnvScrub {
+    fn clear(keys: &[&'static str]) -> Self {
+        let saved = keys
+            .iter()
+            .map(|&k| {
+                let prev = std::env::var_os(k);
+                unsafe { std::env::remove_var(k) };
+                (k, prev)
+            })
+            .collect();
+        Self { saved }
+    }
+}
+
+impl Drop for EnvScrub {
+    fn drop(&mut self) {
+        for (k, prev) in self.saved.drain(..) {
+            match prev {
+                Some(v) => unsafe { std::env::set_var(k, v) },
+                None => unsafe { std::env::remove_var(k) },
+            }
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Qwen35TinyFixture {
+    image: Qwen35VisionCase,
+    video: Qwen35VisionCase,
+    multimodal: Qwen35MultimodalCase,
+}
+
+#[derive(serde::Deserialize)]
+struct Qwen35VisionCase {
+    grid_thw: Vec<[usize; 3]>,
+    pixel_values: Vec<Vec<f32>>,
+    pooler_output: Vec<Vec<f32>>,
+}
+
+#[derive(serde::Deserialize)]
+struct Qwen35MultimodalCase {
+    prefill_logits: Vec<f32>,
+    greedy_ids: Vec<i32>,
+    decode_logits: Vec<Vec<f32>>,
+}
+
+fn flat_f32(rows: &[Vec<f32>]) -> Vec<f32> {
+    rows.iter().flat_map(|r| r.iter().copied()).collect()
+}
+
+fn flat_3d(images: &[Vec<Vec<f32>>]) -> Vec<f32> {
+    images
+        .iter()
+        .flat_map(|img| img.iter().flat_map(|r| r.iter().copied()))
+        .collect()
+}
+
+fn greedy_argmax(logits: &[f32]) -> i32 {
+    logits
+        .iter()
+        .enumerate()
+        .max_by(|(_, lhs), (_, rhs)| lhs.total_cmp(rhs))
+        .expect("logits non-empty")
+        .0 as i32
+}
+
+fn permute_blocks_to_raster(
+    pixels: &[f32],
+    patch_dim: usize,
+    frames: usize,
+    h: usize,
+    w: usize,
+    merge: usize,
+) -> Vec<f32> {
+    let mut dst = vec![0.0f32; pixels.len()];
+    let frame_patches = h * w;
+    let b_cols = w / merge;
+    let block_area = merge * merge;
+    for t in 0..frames {
+        let base = t * frame_patches;
+        for br in 0..(h / merge) {
+            for bc in 0..b_cols {
+                for ir in 0..merge {
+                    for ic in 0..merge {
+                        let src_p = base + (br * b_cols + bc) * block_area + ir * merge + ic;
+                        let dst_p = base + (br * merge + ir) * w + (bc * merge + ic);
+                        dst[dst_p * patch_dim..(dst_p + 1) * patch_dim]
+                            .copy_from_slice(&pixels[src_p * patch_dim..(src_p + 1) * patch_dim]);
+                    }
+                }
+            }
+        }
+    }
+    dst
+}
+
+#[test]
+fn qwen35_tiny_vision_tower_cuda_matches_cpu_and_oracle() {
+    let _guard = mantle_testkit::gpu_lock();
+    let Ok(cuda) = Cuda::new() else {
+        return;
+    };
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/qwen3_5_vision");
+    let mcf_path = dir.join("tiny-model/tiny.mcf");
+    let fixture: Qwen35TinyFixture =
+        serde_json::from_slice(&std::fs::read(dir.join("tiny.json")).expect("read tiny.json"))
+            .expect("parse tiny.json");
+    let png = std::fs::read(dir.join("test_50x34.png")).expect("read test_50x34.png");
+
+    let instance = loader::load_model(&mcf_path, 0, &LoadOptions::default()).expect("load tiny");
+    let cpu_tower = instance.vision.as_ref().expect("vision tower");
+    let vcfg = cpu_tower.config();
+    let blas = crate::Blas::new(&cuda).expect("blas");
+    let mut cache = std::collections::HashMap::new();
+    let gpu_tower =
+        super::vision::DeviceVisionTower::upload(&cuda, cpu_tower, &mut cache).expect("upload");
+    let gemm = super::prefill::Gemm::new(&cuda, &blas, super::MmaTerms::default());
+
+    let (img_pixels, img_grids) =
+        mantle_ops::vision::process_images(std::slice::from_ref(&png), &vcfg.preprocess)
+            .expect("process test_50x34.png");
+    assert_eq!(img_grids, fixture.image.grid_thw);
+
+    for (label, pixels, grids, want_oracle) in [
+        (
+            "image",
+            &img_pixels,
+            &fixture.image.grid_thw,
+            &fixture.image.pooler_output,
+        ),
+        (
+            "video",
+            &flat_f32(&fixture.video.pixel_values),
+            &fixture.video.grid_thw,
+            &fixture.video.pooler_output,
+        ),
+    ] {
+        let cpu_out = flat_3d(&cpu_tower.encode(pixels, grids).expect("cpu encode"));
+        let gpu_out = flat_3d(&gpu_tower.encode(&gemm, pixels, grids).expect("gpu encode"));
+        let oracle_out = flat_f32(want_oracle);
+        let [t, h, w] = grids[0];
+        let merge = vcfg.preprocess.merge_size.max(1);
+        let patch_dim = vcfg.patch_dim();
+        let wrong_pixels = if w > merge {
+            permute_blocks_to_raster(pixels, patch_dim, t, h, w, merge)
+        } else {
+            // When width equals merge, block-major and raster order coincide, so swap two patches.
+            let mut swapped = pixels.to_vec();
+            let (first, second) = swapped.split_at_mut(patch_dim);
+            first.swap_with_slice(&mut second[..patch_dim]);
+            swapped
+        };
+        let bad_out = flat_3d(
+            &gpu_tower
+                .encode(&gemm, &wrong_pixels, grids)
+                .expect("wrong-order encode"),
+        );
+
+        let cpu_diff = mantle_testkit::max_abs_diff_checked(&gpu_out, &cpu_out, "gpu vs cpu");
+        let oracle_diff =
+            mantle_testkit::max_abs_diff_checked(&gpu_out, &oracle_out, "gpu vs oracle");
+        let disc = mantle_testkit::max_abs_diff_checked(&bad_out, &oracle_out, "wrong vs oracle");
+        eprintln!(
+            "qwen35_tiny_vision {label}: gpu_vs_cpu={cpu_diff:.2e} gpu_vs_oracle={oracle_diff:.2e} wrong_order_disc={disc:.2e}"
+        );
+        assert!(cpu_diff < 1e-5, "{label} gpu vs cpu {cpu_diff:.2e}");
+        assert!(
+            oracle_diff < 1e-5,
+            "{label} gpu vs oracle {oracle_diff:.2e}"
+        );
+        assert!(disc > 1e-2, "{label} wrong-order disc {disc:.2e}");
+    }
+}
+
+#[test]
+fn qwen35_synthetic_head_dim_72_cuda_matches_cpu() {
+    let _guard = mantle_testkit::gpu_lock();
+    let Ok(cuda) = Cuda::new() else {
+        return;
+    };
+    use mantle_engine::vision::{VisionConfig, VisionTowerKind};
+    use mantle_ops::vision::PreprocessConfig;
+
+    let hidden = 288usize;
+    let intermediate = 384usize;
+    let heads = 4usize;
+    let head_dim = 72usize;
+    let patch_size = 8usize;
+    let temporal = 2usize;
+    let merge = 2usize;
+    let num_pos = 16usize;
+    let patch_dim = 3 * temporal * patch_size * patch_size;
+    let proj_hidden = hidden * merge * merge;
+    let text_hidden = 64usize;
+
+    let cfg = VisionConfig {
+        kind: VisionTowerKind::Qwen35,
+        hidden_size: hidden,
+        intermediate_size: intermediate,
+        num_layers: 1,
+        num_heads: heads,
+        num_kv_heads: heads,
+        head_dim,
+        norm_eps: 1e-6,
+        rope_theta: 10000.0,
+        conv_kernel_size: 0,
+        num_position_embeddings: num_pos,
+        layer_types: vec!["full_attention".to_string()],
+        projector_hidden_size: proj_hidden,
+        projector_layer_norm_eps: 1e-6,
+        projector_bias: true,
+        downsample_factor: merge,
+        text_hidden_size: text_hidden,
+        image_token_id: 60,
+        video_token_id: 61,
+        vision_start_token_id: 58,
+        vision_end_token_id: 59,
+        video_fps: 2.0,
+        uses_mrope: true,
+        collapse_video_wrapper: true,
+        preprocess: PreprocessConfig {
+            in_channels: 3,
+            patch_size,
+            merge_size: merge,
+            temporal_patch: temporal,
+            image_mean: vec![0.5; 3],
+            image_std: vec![0.5; 3],
+            rescale_factor: 1.0 / 255.0,
+            min_pixels: 256,
+            max_pixels: 16384,
+            video_min_pixels: 256,
+            video_max_pixels: 16384,
+        },
+    };
+    let specs = vec![
+        (
+            "model.visual.patch_embed.proj.weight",
+            vec![
+                hidden as u64,
+                3,
+                temporal as u64,
+                patch_size as u64,
+                patch_size as u64,
+            ],
+            0.03,
+        ),
+        (
+            "model.visual.patch_embed.proj.bias",
+            vec![hidden as u64],
+            0.01,
+        ),
+        (
+            "model.visual.pos_embed.weight",
+            vec![num_pos as u64, hidden as u64],
+            0.05,
+        ),
+        (
+            "model.visual.blocks.0.norm1.weight",
+            vec![hidden as u64],
+            1.0,
+        ),
+        (
+            "model.visual.blocks.0.norm1.bias",
+            vec![hidden as u64],
+            0.02,
+        ),
+        (
+            "model.visual.blocks.0.attn.qkv.weight",
+            vec![(3 * hidden) as u64, hidden as u64],
+            0.04,
+        ),
+        (
+            "model.visual.blocks.0.attn.qkv.bias",
+            vec![(3 * hidden) as u64],
+            0.01,
+        ),
+        (
+            "model.visual.blocks.0.attn.proj.weight",
+            vec![hidden as u64, hidden as u64],
+            0.05,
+        ),
+        (
+            "model.visual.blocks.0.attn.proj.bias",
+            vec![hidden as u64],
+            -0.01,
+        ),
+        (
+            "model.visual.blocks.0.norm2.weight",
+            vec![hidden as u64],
+            1.0,
+        ),
+        (
+            "model.visual.blocks.0.norm2.bias",
+            vec![hidden as u64],
+            -0.02,
+        ),
+        (
+            "model.visual.blocks.0.mlp.linear_fc1.weight",
+            vec![intermediate as u64, hidden as u64],
+            0.04,
+        ),
+        (
+            "model.visual.blocks.0.mlp.linear_fc1.bias",
+            vec![intermediate as u64],
+            0.02,
+        ),
+        (
+            "model.visual.blocks.0.mlp.linear_fc2.weight",
+            vec![hidden as u64, intermediate as u64],
+            0.04,
+        ),
+        (
+            "model.visual.blocks.0.mlp.linear_fc2.bias",
+            vec![hidden as u64],
+            -0.01,
+        ),
+        ("model.visual.merger.norm.weight", vec![hidden as u64], 1.0),
+        ("model.visual.merger.norm.bias", vec![hidden as u64], 0.01),
+        (
+            "model.visual.merger.linear_fc1.weight",
+            vec![proj_hidden as u64, proj_hidden as u64],
+            0.03,
+        ),
+        (
+            "model.visual.merger.linear_fc1.bias",
+            vec![proj_hidden as u64],
+            0.01,
+        ),
+        (
+            "model.visual.merger.linear_fc2.weight",
+            vec![text_hidden as u64, proj_hidden as u64],
+            0.04,
+        ),
+        (
+            "model.visual.merger.linear_fc2.bias",
+            vec![text_hidden as u64],
+            -0.02,
+        ),
+    ];
+    let (_cfg, cpu_tower) = write_temp_vision_mcf("qwen35-d72", head_dim, cfg, specs);
+    let blas = crate::Blas::new(&cuda).expect("blas");
+    let mut cache = std::collections::HashMap::new();
+    let gpu_tower =
+        super::vision::DeviceVisionTower::upload(&cuda, &cpu_tower, &mut cache).expect("upload");
+    let gemm = super::prefill::Gemm::new(&cuda, &blas, super::MmaTerms::default());
+
+    let grids = [[1, 4, 6]];
+    let patches = 24usize;
+    let pixels: Vec<f32> = (0..patches * patch_dim)
+        .map(|i| ((i as f32) * 0.13).sin() * 0.7)
+        .collect();
+    let raster = permute_blocks_to_raster(&pixels, patch_dim, 1, 4, 6, merge);
+
+    let cpu_out = flat_3d(&cpu_tower.encode(&pixels, &grids).expect("cpu d72"));
+    let gpu_out = flat_3d(&gpu_tower.encode(&gemm, &pixels, &grids).expect("gpu d72"));
+    let bad_out = flat_3d(&gpu_tower.encode(&gemm, &raster, &grids).expect("bad d72"));
+    let diff = mantle_testkit::max_abs_diff_checked(&gpu_out, &cpu_out, "d72 gpu vs cpu");
+    let disc = mantle_testkit::max_abs_diff_checked(&bad_out, &cpu_out, "d72 raster vs cpu");
+    eprintln!("qwen35_head_dim_72: gpu_vs_cpu={diff:.2e} raster_disc={disc:.2e}");
+    assert!(diff < 1e-5, "head_dim=72 residual {diff:.2e}");
+    assert!(disc > 1e-2, "head_dim=72 discrimination {disc:.2e}");
+}
+
+#[test]
+fn qwen35_tiny_multimodal_cuda_matches_cpu_graph_and_eager_f16_and_q8() {
+    let _guard = mantle_testkit::gpu_lock();
+    let _env = EnvScrub::clear(&["MANTLE_CUDA_GRAPHS", "MANTLE_CUDA_HEAD_SCREEN"]);
+    let Ok(_) = Cuda::new() else {
+        return;
+    };
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/qwen3_5_vision");
+    let mcf_path = dir.join("tiny-model/tiny.mcf");
+    let fixture: Qwen35TinyFixture =
+        serde_json::from_slice(&std::fs::read(dir.join("tiny.json")).expect("read tiny.json"))
+            .expect("parse tiny.json");
+    let png = std::fs::read(dir.join("test_50x34.png")).expect("read png");
+    let media = mantle_engine::multimodal::MediaInput {
+        images: vec![png],
+        ..Default::default()
+    };
+    let raw_prompt = [2, 3, 58, 60, 59, 4, 5, 6];
+
+    for kv_type in [DeviceKvType::F16, DeviceKvType::Q8] {
+        let mut eager_prefill = Vec::new();
+        let mut eager_decode: Vec<Vec<f32>> = Vec::new();
+        let tol = match kv_type {
+            DeviceKvType::F16 => 1e-4,
+            DeviceKvType::Q8 => 2e-3,
+            DeviceKvType::Fp4 => unreachable!(),
+        };
+        for graph_replay in [false, true] {
+            let cuda = Cuda::new().expect("cuda");
+            let opts = DeviceOptions {
+                max_context: 128,
+                kv_type,
+                graph_replay,
+                ..DeviceOptions::default()
+            };
+            let mut model = DeviceModel::load(cuda, &mcf_path, &opts).expect("load tiny cuda");
+            assert_eq!(model.residency().vision_on_device, Some(true));
+            let expanded = model
+                .expand_media_prompt(&media, &raw_prompt, &mut |_| Ok(vec![]))
+                .expect("expand_media_prompt");
+            let prefill_logits = model
+                .prefill_multimodal(&expanded)
+                .expect("prefill_multimodal");
+            let prefill_diff = mantle_testkit::max_abs_diff_checked(
+                &prefill_logits,
+                &fixture.multimodal.prefill_logits,
+                "prefill",
+            );
+            let mut tok = greedy_argmax(&prefill_logits);
+            let mut greedy = vec![tok];
+            let mut max_decode_diff = 0.0f32;
+            let mut decode_steps = Vec::with_capacity(fixture.multimodal.decode_logits.len());
+            for step in 0..fixture.multimodal.decode_logits.len() {
+                let logits = model.forward_token(tok as u32).expect("decode step");
+                let d = mantle_testkit::max_abs_diff_checked(
+                    &logits,
+                    &fixture.multimodal.decode_logits[step],
+                    "decode",
+                );
+                max_decode_diff = max_decode_diff.max(d);
+                tok = greedy_argmax(&logits);
+                if step + 1 < fixture.multimodal.greedy_ids.len() {
+                    greedy.push(tok);
+                }
+                decode_steps.push(logits);
+            }
+            // Extra step ensures token graph replay triggers after warmup/capture.
+            let _ = model.forward_token(tok as u32).expect("extra decode step");
+            let launches = model.graph_stats().graph_launches;
+            if graph_replay {
+                assert!(
+                    launches > 0,
+                    "expected CUDA graph replay with rope_delta != 0 (kv={kv_type:?})"
+                );
+                let g_vs_e_prefill = mantle_testkit::max_abs_diff_checked(
+                    &prefill_logits,
+                    &eager_prefill,
+                    "graph vs eager prefill",
+                );
+                let mut g_vs_e_decode = 0.0f32;
+                for (g, e) in decode_steps.iter().zip(&eager_decode) {
+                    g_vs_e_decode = g_vs_e_decode.max(mantle_testkit::max_abs_diff_checked(
+                        g,
+                        e,
+                        "graph vs eager decode",
+                    ));
+                }
+                assert!(
+                    g_vs_e_prefill == 0.0 && g_vs_e_decode == 0.0,
+                    "graph vs eager drift (kv={kv_type:?}): prefill={g_vs_e_prefill:.2e} decode={g_vs_e_decode:.2e}"
+                );
+            } else {
+                assert_eq!(launches, 0, "eager mode must not replay graphs");
+                eager_prefill = prefill_logits;
+                eager_decode = decode_steps;
+            }
+
+            // Discriminate against 1D prefill_embeds and 1D decode (rope_delta = 0).
+            model.reset().expect("reset");
+            assert_eq!(model.rope_delta, 0);
+            let u32_toks: Vec<u32> = expanded.tokens.iter().map(|&t| t as u32).collect();
+            let plain_prefill = model
+                .prefill_rows(&u32_toks, Some(&expanded.embeds))
+                .expect("1d prefill");
+            let plain_decode0 = model
+                .forward_token(fixture.multimodal.greedy_ids[0] as u32)
+                .expect("1d decode 0");
+            let disc_prefill = mantle_testkit::max_abs_diff_checked(
+                &plain_prefill,
+                &fixture.multimodal.prefill_logits,
+                "1d prefill",
+            );
+            let disc_decode = mantle_testkit::max_abs_diff_checked(
+                &plain_decode0,
+                &fixture.multimodal.decode_logits[0],
+                "1d decode",
+            );
+            eprintln!(
+                "qwen35_tiny_mm kv={kv_type:?} graph={graph_replay}: prefill_diff={prefill_diff:.2e} decode_diff={max_decode_diff:.2e} disc_prefill={disc_prefill:.2e} disc_decode={disc_decode:.2e} graph_launches={launches} greedy={greedy:?}"
+            );
+            assert!(
+                prefill_diff < tol,
+                "kv={kv_type:?} prefill diff {prefill_diff:.2e} >= {tol:.2e}"
+            );
+            assert!(
+                max_decode_diff < tol,
+                "kv={kv_type:?} decode diff {max_decode_diff:.2e} >= {tol:.2e}"
+            );
+            assert_eq!(greedy, fixture.multimodal.greedy_ids);
+            assert!(
+                disc_prefill > 1e-2 && disc_prefill > prefill_diff * 20.0,
+                "1D prefill disc {disc_prefill:.2e}"
+            );
+            assert!(
+                disc_decode > 1e-2 && disc_decode > max_decode_diff * 20.0,
+                "1D decode disc {disc_decode:.2e}"
+            );
+        }
+    }
+
+    // Lifecycle checks: rewind refusal inside span, excise_kv refusal, checkpoint replay, reset.
+    let cuda = Cuda::new().expect("cuda lifecycle");
+    let opts = DeviceOptions {
+        max_context: 128,
+        graph_replay: true,
+        ..DeviceOptions::default()
+    };
+    let mut model = DeviceModel::load(cuda, &mcf_path, &opts).expect("load lifecycle");
+    let expanded = model
+        .expand_media_prompt(&media, &raw_prompt, &mut |_| Ok(vec![]))
+        .expect("expand");
+    model.prefill_multimodal(&expanded).expect("prefill");
+    let end = expanded.tokens.len();
+    assert!(!model.rewind(3), "rewind inside multimodal span must fail");
+    let err = model
+        .excise_kv(4, 6)
+        .expect_err("excise_kv must reject active rope_delta");
+    assert!(err.to_string().contains("rope_delta"), "got {err}");
+    model.checkpoint().expect("checkpoint post-prefill");
+    let d0 = model
+        .forward_token(fixture.multimodal.greedy_ids[0] as u32)
+        .expect("d0");
+    assert_eq!(model.rewind_to(end), Some(end), "rewind_to post-prefill");
+    let d0_replay = model
+        .forward_token(fixture.multimodal.greedy_ids[0] as u32)
+        .expect("d0 replay");
+    assert_eq!(
+        mantle_testkit::max_abs_diff_checked(&d0, &d0_replay, "replay"),
+        0.0
+    );
+    model.reset().expect("reset clears rope_delta");
+    assert_eq!(model.rope_delta, 0);
+    assert_eq!(model.multimodal_prefill_end, 0);
+}
+
+#[test]
+fn device_vision_falls_back_to_host_under_tight_vram_budget() {
+    let _guard = mantle_testkit::gpu_lock();
+    let _env = EnvScrub::clear(&["MANTLE_CUDA_GRAPHS", "MANTLE_CUDA_HEAD_SCREEN"]);
+    let Ok(cuda) = Cuda::new() else {
+        return;
+    };
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/qwen3_5_vision");
+    let mcf_path = dir.join("tiny-model/tiny.mcf");
+    let png = std::fs::read(dir.join("test_50x34.png")).expect("read png");
+    let media = mantle_engine::multimodal::MediaInput {
+        images: vec![png],
+        ..Default::default()
+    };
+    let raw_prompt = [2, 3, 58, 60, 59, 4, 5, 6];
+
+    let full_opts = DeviceOptions {
+        max_context: 64,
+        ..DeviceOptions::default()
+    };
+    let full = DeviceModel::load(cuda, &mcf_path, &full_opts).expect("load full");
+    let full_res = *full.residency();
+    assert_eq!(full_res.vision_on_device, Some(true));
+    let gpu_expanded = full
+        .expand_media_prompt(&media, &raw_prompt, &mut |_| Ok(vec![]))
+        .expect("gpu expand");
+    drop(full);
+
+    // Pick a budget strictly below the full GPU total so vision must fall back to host.
+    let tight_budget = full_res.total_needed.saturating_sub(1);
+    let tight_opts = DeviceOptions {
+        max_context: 64,
+        vram_budget: Some(tight_budget),
+        ..DeviceOptions::default()
+    };
+    let tight = DeviceModel::load(Cuda::new().expect("cuda"), &mcf_path, &tight_opts)
+        .expect("load tight budget");
+    assert_eq!(
+        tight.residency().vision_on_device,
+        Some(false),
+        "expected DeviceVision::Host under budget {tight_budget} (full needed {})",
+        full_res.total_needed
+    );
+    let host_expanded = tight
+        .expand_media_prompt(&media, &raw_prompt, &mut |_| Ok(vec![]))
+        .expect("host expand");
+    assert_eq!(host_expanded.tokens, gpu_expanded.tokens);
+    let mut max_diff = 0.0f32;
+    for (h, g) in host_expanded.embeds.iter().zip(&gpu_expanded.embeds) {
+        if let (Some(hv), Some(gv)) = (h, g) {
+            max_diff = max_diff.max(mantle_testkit::max_abs_diff_checked(hv, gv, "host vs gpu"));
+        } else {
+            assert_eq!(h.is_some(), g.is_some());
+        }
+    }
+    eprintln!(
+        "device_vision_fallback: full_needed={} tight_budget={} max_diff={max_diff:.2e}",
+        full_res.total_needed, tight_budget
+    );
+    assert!(max_diff < 1e-5, "host vs gpu vision diff {max_diff:.2e}");
+}
+
+#[cfg(feature = "full-parity")]
+#[test]
+fn qwen35_4b_multimodal_cuda_matches_oracle() {
+    let _guard = mantle_testkit::gpu_lock();
+    let _env = EnvScrub::clear(&["MANTLE_CUDA_GRAPHS", "MANTLE_CUDA_HEAD_SCREEN"]);
+    let mcf_path = std::env::var("MANTLE_QWEN35_4B_MCF")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .or_else(|| {
+            [
+                "/work/models/mcf/Qwen3.5-4B.mcf",
+                "/work/agent-scratch/vision-qwen35/Qwen3.5-4B.mcf",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.exists())
+        });
+    let Some(mcf_path) = mcf_path else {
+        eprintln!("skipping qwen35_4b_multimodal_cuda_matches_oracle: Qwen3.5-4B.mcf not found");
+        return;
+    };
+    let Ok(cuda) = Cuda::new() else {
+        return;
+    };
+    let (free_vram, total_vram) = cuda.mem_info().expect("mem_info");
+    let inst = loader::load_model(&mcf_path, 256, &LoadOptions::default()).expect("load 4B inst");
+    let no_moe = vec![false; inst.layers.len()];
+    let no_dense = vec![false; inst.layers.len()];
+    let non_ffn_no_vision = planned_weight_bytes_inner(
+        &inst,
+        false,
+        false,
+        false,
+        &no_moe,
+        &no_moe,
+        Some(&no_dense),
+    )
+    .expect("non-ffn bytes");
+    let non_ffn_with_vision =
+        planned_weight_bytes_inner(&inst, false, false, true, &no_moe, &no_moe, Some(&no_dense))
+            .expect("non-ffn + vision bytes");
+    let vision_bytes = non_ffn_with_vision.saturating_sub(non_ffn_no_vision);
+    let (aux_b, _) = planned_aux_bytes(&inst, &no_moe, &no_moe, 1).expect("aux bytes");
+    let scratch_b = scratch_bytes(&dims_of(&inst).expect("dims")).expect("scratch");
+    let kv_b = planned_kv_bytes(&inst, DeviceKvType::F16, 256, 1).expect("kv bytes");
+    let min_trunk = non_ffn_no_vision + aux_b + scratch_b + kv_b;
+    eprintln!(
+        "qwen35_4b_cuda budget: free={free_vram} total={total_vram} non_ffn_no_vision={non_ffn_no_vision} vision={vision_bytes} aux={aux_b} scratch={scratch_b} kv256={kv_b} min_trunk={min_trunk}"
+    );
+
+    let testdata = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testdata/vision");
+    let png = std::fs::read(testdata.join("lfm3vl_test_100x70.png")).expect("read png");
+    let want_feats: Vec<f32> = std::fs::read(testdata.join("qwen35_4b_100x70_feats.f32"))
+        .expect("read feats")
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect();
+
+    // Validate the real 24-layer Qwen3.5-4B vision tower on CUDA even when the
+    // full BF16 decoder trunk exceeds a 4 GiB card's VRAM.
+    {
+        let cpu_tower = inst.vision.as_ref().expect("4B vision tower");
+        let blas = crate::Blas::new(&cuda).expect("blas");
+        let mut cache = std::collections::HashMap::new();
+        let gpu_tower = super::vision::DeviceVisionTower::upload(&cuda, cpu_tower, &mut cache)
+            .expect("upload 4B vision tower");
+        let gemm = super::prefill::Gemm::new(&cuda, &blas, super::MmaTerms::default());
+        let (pixels, grids) = mantle_ops::vision::process_images(
+            std::slice::from_ref(&png),
+            &cpu_tower.config().preprocess,
+        )
+        .expect("preprocess 4B image");
+        let gpu_feats = flat_3d(
+            &gpu_tower
+                .encode(&gemm, &pixels, &grids)
+                .expect("gpu 4B vision"),
+        );
+        let gpu_vs_ref =
+            mantle_testkit::max_abs_diff_checked(&gpu_feats, &want_feats, "4B gpu vs f32 ref");
+        let [t, h, w] = grids[0];
+        let merge = cpu_tower.config().preprocess.merge_size.max(1);
+        let raster =
+            permute_blocks_to_raster(&pixels, cpu_tower.config().patch_dim(), t, h, w, merge);
+        let bad_feats = flat_3d(
+            &gpu_tower
+                .encode(&gemm, &raster, &grids)
+                .expect("bad 4B vision"),
+        );
+        let disc = mantle_testkit::max_abs_diff_checked(&bad_feats, &want_feats, "4B raster disc");
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        let mut diffs: Vec<f32> = gpu_feats
+            .iter()
+            .zip(&want_feats)
+            .map(|(&a, &b)| {
+                let (af, bf) = (f64::from(a), f64::from(b));
+                dot += af * bf;
+                na += af * af;
+                nb += bf * bf;
+                (a - b).abs()
+            })
+            .collect();
+        diffs.sort_by(f32::total_cmp);
+        let p50 = diffs[diffs.len() / 2];
+        let p99 = diffs[diffs.len() * 99 / 100];
+        let mean = diffs.iter().sum::<f32>() / diffs.len() as f32;
+        let cos = dot / (na.sqrt() * nb.sqrt());
+        eprintln!(
+            "qwen35_4b_vision_cuda (BF16 act): gpu_vs_ref={gpu_vs_ref:.4} mean={mean:.5} p50={p50:.5} p99={p99:.4} cos={cos:.8} raster_disc={disc:.4}"
+        );
+        assert!(p99 < 0.05, "4B vision BF16 p99 {p99:.4}");
+        assert!(cos > 0.999, "4B vision BF16 cosine {cos:.8}");
+        assert!(disc > 0.5, "4B vision raster disc {disc:.4}");
+
+        // Compare against widened F32 activations on the exact same GPU kernels
+        // to separate BF16 activation rounding from kernel/wiring error.
+        let mut f32_tower = gpu_tower;
+        if let super::vision::DeviceVisionBody::Qwen35(q) = &mut f32_tower.weights {
+            let widen = |r: &mut super::Resident| {
+                if let super::ResidentLayout::DenseBf16 = r.layout {
+                    let n = r.buffers.primary.len;
+                    let mut raw = vec![0u16; n];
+                    r.buffers
+                        .primary
+                        .download_u16(&cuda, &mut raw)
+                        .expect("dl bf16");
+                    let wide: Vec<f32> = raw
+                        .into_iter()
+                        .map(|b| f32::from_bits((b as u32) << 16))
+                        .collect();
+                    r.buffers.primary =
+                        std::rc::Rc::new(cuda.alloc_from(&wide).expect("alloc f32"));
+                    r.layout = super::ResidentLayout::DenseF32;
+                }
+            };
+            widen(&mut q.patch_embed.0);
+            for b in &mut q.blocks {
+                widen(&mut b.qkv.0);
+                widen(&mut b.proj.0);
+                widen(&mut b.fc1.0);
+                widen(&mut b.fc2.0);
+            }
+            widen(&mut q.merger.linear1.0);
+            widen(&mut q.merger.linear2.0);
+        }
+        let f32_feats = flat_3d(
+            &f32_tower
+                .encode(&gemm, &pixels, &grids)
+                .expect("gpu 4B vision f32"),
+        );
+        let f32_vs_ref =
+            mantle_testkit::max_abs_diff_checked(&f32_feats, &want_feats, "4B f32 vs ref");
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&a, &b) in f32_feats.iter().zip(&want_feats) {
+            let (af, bf) = (f64::from(a), f64::from(b));
+            dot += af * bf;
+            na += af * af;
+            nb += bf * bf;
+        }
+        let f32_cos = dot / (na.sqrt() * nb.sqrt());
+        eprintln!("qwen35_4b_vision_cuda (F32 act): gpu_vs_ref={f32_vs_ref:.5} cos={f32_cos:.8}");
+        assert!(f32_vs_ref < 0.05, "4B vision F32 vs ref {f32_vs_ref:.5}");
+        assert!(f32_cos > 0.9999, "4B vision F32 cosine {f32_cos:.8}");
+    }
+    drop(inst);
+
+    if min_trunk > free_vram {
+        eprintln!(
+            "skipping Qwen3.5-4B full BF16 decoder parity: non-FFN trunk ({min_trunk} bytes) exceeds free VRAM ({free_vram} bytes)"
+        );
+        return;
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Real4BRef {
+        prompt_tokens: Vec<i32>,
+        top_ids: Vec<i32>,
+        top_logits: Vec<f32>,
+        greedy: Vec<i32>,
+    }
+
+    let reference: Real4BRef = serde_json::from_slice(
+        &std::fs::read(testdata.join("qwen35_4b_reference.json")).expect("read ref json"),
+    )
+    .expect("parse ref json");
+
+    let opts = DeviceOptions {
+        max_context: 256,
+        graph_replay: true,
+        ..DeviceOptions::default()
+    };
+    let mut model = DeviceModel::load(cuda, &mcf_path, &opts).expect("load Qwen3.5-4B cuda");
+    let vcfg = model
+        .vision
+        .as_ref()
+        .expect("vision tower")
+        .config()
+        .clone();
+    let mut collapsed = Vec::new();
+    let mut in_img = false;
+    for &tok in &reference.prompt_tokens {
+        if tok == vcfg.image_token_id {
+            if !in_img {
+                collapsed.push(tok);
+                in_img = true;
+            }
+        } else {
+            in_img = false;
+            collapsed.push(tok);
+        }
+    }
+    let media = mantle_engine::multimodal::MediaInput {
+        images: vec![png],
+        ..Default::default()
+    };
+    let expanded = model
+        .expand_media_prompt(&media, &collapsed, &mut |_| Ok(vec![]))
+        .expect("expand 4B cuda prompt");
+    assert_eq!(expanded.tokens, reference.prompt_tokens);
+
+    let prefill_logits = model
+        .prefill_multimodal(&expanded)
+        .expect("4B cuda prefill_multimodal");
+    let top_diff = reference
+        .top_ids
+        .iter()
+        .zip(&reference.top_logits)
+        .map(|(&id, &want)| (prefill_logits[id as usize] - want).abs())
+        .fold(0.0f32, f32::max);
+    let mut tok = greedy_argmax(&prefill_logits);
+    let mut greedy = vec![tok];
+    for _ in 1..reference.greedy.len() {
+        let logits = model.forward_token(tok as u32).expect("4B cuda decode");
+        tok = greedy_argmax(&logits);
+        greedy.push(tok);
+    }
+    let launches = model.graph_stats().graph_launches;
+    let res = *model.residency();
+    eprintln!(
+        "qwen35_4b_cuda: vision_on_device={:?} dev_ffn={} host_ffn={} top_diff={top_diff:.4} graph_launches={launches} greedy={greedy:?}",
+        res.vision_on_device, res.device_dense_ffn_layers, res.host_dense_ffn_layers
+    );
+    assert_eq!(greedy, reference.greedy);
 }

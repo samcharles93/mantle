@@ -176,17 +176,18 @@ use crate::{
     convert_f32_to_bf16_n, decode_chunks, decode_head_warps, deltanet_conv_silu_batch,
     deltanet_prefill_batch, embed_gather, embed_gather_dev, gelu_mul_n,
     lm_head_screen_supported_cols, lm_head_screen_total_bytes, lm_head_screen_weight_bytes,
-    logit_softcap, qk_prep_store_kv_q8, qsa_score_blocks_u64_at, qsa_score_blocks_u64_dev,
-    qsa_select_positions, qsa_select_positions_dev, qsa_step_tail_compress, qsa_topk_temp_bytes,
-    quant_decode_dp4a, quant_decode_dp4a_multi, quant_decode_dp4a_multi_split,
-    quant_decode_k4_dp4a, quant_decode_k4_dp4a_multi, quant_decode_quantize_x,
-    quant_decode_quantize_x_rht64, quant_decode_table_dp4a_multi, quant_matvec_int8_blocks,
-    quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4, quant_matvec_table, rmsnorm,
-    rmsnorm_gated_heads_quant, rmsnorm_rows, round_bf16_n, scale_by_sigmoid_rows,
-    scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise, shortconv_depthwise_exact,
-    silu_mul_n, small_bf16_matvec_f32_slice, small_bf16_matvec2_f32, split_fused_q_gate,
-    store_kv_pairs_f16, store_kv_pairs_f16_dev, store_kv_pairs_q8_row_broadcast,
-    store_kv_pairs_q8_row_broadcast_dev, supports_fused_out_gate_quant,
+    logit_softcap, qk_prep_store_kv_q8_with_rope_slot, qsa_score_blocks_u64_at,
+    qsa_score_blocks_u64_dev, qsa_select_positions, qsa_select_positions_dev,
+    qsa_step_tail_compress, qsa_topk_temp_bytes, quant_decode_dp4a, quant_decode_dp4a_multi,
+    quant_decode_dp4a_multi_split, quant_decode_k4_dp4a, quant_decode_k4_dp4a_multi,
+    quant_decode_quantize_x, quant_decode_quantize_x_rht64, quant_decode_table_dp4a_multi,
+    quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4,
+    quant_matvec_table, rmsnorm, rmsnorm_gated_heads_quant, rmsnorm_rows, round_bf16_n,
+    scale_by_sigmoid_rows, scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise,
+    shortconv_depthwise_exact, silu_mul_n, small_bf16_matvec_f32_slice, small_bf16_matvec2_f32,
+    split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_f16_dev,
+    store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev,
+    supports_fused_out_gate_quant,
 };
 
 /// Errors from device loading and decoding.
@@ -565,6 +566,9 @@ pub struct ResidencyReport {
     pub specache_exact_cache_bytes: usize,
     /// Maximum host RAM bytes for Tier-1 paged SpeCache KV at `context` (`0` when disabled).
     pub specache_host_kv_bytes: usize,
+    /// `Some(true)` when a vision tower is resident on GPU, `Some(false)` when
+    /// kept on host RAM, and `None` when the model has no vision tower.
+    pub vision_on_device: Option<bool>,
 }
 
 /// Maximum dimensions across layers of the supported model.
@@ -624,7 +628,9 @@ pub struct DeviceModel {
     blas: Blas,
     cuda: Cuda,
     audio: Option<Box<audio::DeviceAudio>>,
-    vision: Option<Box<vision::DeviceVisionTower>>,
+    vision: Option<vision::DeviceVision>,
+    /// Uploaded once at load (`i32` axis per rotary pair) for 3D MRoPE prefill.
+    mrope_axis_map: Option<DeviceBuffer>,
     layers: Vec<DeviceLayer>,
     /// `None` for short-conv layers and shared-KV consumer layers.
     kv: Vec<Option<DeviceKv>>,
@@ -641,7 +647,8 @@ pub struct DeviceModel {
     /// Ring-KV rows a verify block overwrote, kept on the device so a partial
     /// accept puts them back without a host snapshot. Grows on first use.
     ring_saved: Vec<prefill::RingRows>,
-    /// Two-element device buffer holding `[token_id, pos]` for captured decode graphs.
+    /// Three-element device buffer holding `[token_id, kv_pos, rope_pos]` for
+    /// captured decode graphs.
     step_meta: DeviceBuffer,
     /// The embedding weight, kept for the per-token host row lookup.
     embedding: Weight,
@@ -674,6 +681,8 @@ pub struct DeviceModel {
     /// KV cache storage dtype selected at load.
     kv_type: DeviceKvType,
     pos: usize,
+    rope_delta: isize,
+    multimodal_prefill_end: usize,
     checkpoints: Vec<DeviceCheckpoint>,
     residency: ResidencyReport,
     /// What the last [`DeviceModel::prefill`] call did.
@@ -695,6 +704,36 @@ pub struct DeviceModel {
     /// A failed [`DeviceModel::reset`] from the generator's infallible
     /// `reset`, returned by the next forward instead of being dropped.
     reset_error: Option<DeviceError>,
+}
+
+pub(super) fn effective_rope_pos(kv_pos: usize, rope_delta: isize) -> Result<usize, DeviceError> {
+    if rope_delta == 0 {
+        return Ok(kv_pos);
+    }
+    let pos = (kv_pos as i128) + (rope_delta as i128);
+    usize::try_from(pos).map_err(|_| {
+        shape(
+            "rope_pos",
+            format!("effective rope position {kv_pos} + ({rope_delta}) is out of range"),
+        )
+    })
+}
+
+pub(super) fn upload_step_meta(
+    cuda: &Cuda,
+    step_meta: &DeviceBuffer,
+    token: u32,
+    kv_pos: usize,
+    rope_pos: usize,
+) -> Result<(), DeviceError> {
+    let tok_i32 = i32::try_from(token)
+        .map_err(|_| shape("step_meta", format!("token {token} exceeds i32")))?;
+    let kv_pos_i32 = i32::try_from(kv_pos)
+        .map_err(|_| shape("step_meta", format!("pos {kv_pos} exceeds i32")))?;
+    let rope_pos_i32 = i32::try_from(rope_pos)
+        .map_err(|_| shape("step_meta", format!("rope_pos {rope_pos} exceeds i32")))?;
+    step_meta.upload_i32_async(cuda, &[tok_i32, kv_pos_i32, rope_pos_i32])?;
+    Ok(())
 }
 
 impl DeviceModel {
@@ -941,15 +980,11 @@ impl DeviceModel {
                 max: self.dims.max_context,
             });
         }
+        let rope_pos = effective_rope_pos(pos, self.rope_delta)?;
 
         if taps.is_none() && self.can_graph_whole_token(pos) {
             let include_embed = self.resident_embedding.is_some() && self.per_layer.is_none();
-            let tok_i32 = i32::try_from(token)
-                .map_err(|_| shape("step_meta", format!("token {token} exceeds i32")))?;
-            let pos_i32 = i32::try_from(pos)
-                .map_err(|_| shape("step_meta", format!("pos {pos} exceeds i32")))?;
-            self.step_meta
-                .upload_i32_async(&self.cuda, &[tok_i32, pos_i32])?;
+            upload_step_meta(&self.cuda, &self.step_meta, token, pos, rope_pos)?;
 
             if !include_embed {
                 self.embed_token(token)?;
@@ -1050,6 +1085,7 @@ impl DeviceModel {
                         head_input,
                         token,
                         pos,
+                        rope_pos,
                         0,
                         dims,
                         *rms_epsilon,
@@ -1402,6 +1438,7 @@ impl DeviceModel {
         taps: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<bool, DeviceError> {
         let pos = self.pos;
+        let rope_pos = effective_rope_pos(pos, self.rope_delta)?;
 
         let DeviceModel {
             graphs,
@@ -1449,6 +1486,7 @@ impl DeviceModel {
             head_input,
             token,
             pos,
+            rope_pos,
             first,
             dims,
             *rms_epsilon,

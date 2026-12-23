@@ -68,8 +68,8 @@ use crate::{
     Blas, Cuda, CudaError, DeviceBuffer, Fp4ChunkStaging, GemmShape, Int8Decode, PrefillBias,
     Q8ChunkStaging, QkPrep, QkSide, QsaCompressBatchArgs, QuantActivation, QuantTarget,
     ResidualRmsNorm, SigmaBlockAttnArgs, SigmaPrefixKv, TableFormat, add_bias_rows, add_vectors,
-    add_vectors_n, apply_rope_rows, attention_batch_fp4_biased, attention_inner_f16_cache,
-    attention_inner_f16_cache_batch, attention_inner_mixed_cache,
+    add_vectors_n, apply_mrope_rows, apply_rope_rows, attention_batch_fp4_biased,
+    attention_inner_f16_cache, attention_inner_f16_cache_batch, attention_inner_mixed_cache,
     attention_inner_mixed_cache_batch, attention_prefill_f16, attention_prefill_f16_supported,
     attention_prefill_fp4, attention_prefill_fp4_ring, attention_prefill_q8,
     attention_prefill_q8_ring, attn_gate_scale, convert_f32_to_bf16_n, copy_strided_rows,
@@ -220,10 +220,82 @@ impl DeviceModel {
         self.prefill_rows(tokens, None)
     }
 
+    /// Prefill a pre-expanded multimodal prompt, applying 3D MRoPE positions
+    /// when present and recording `rope_delta` for subsequent 1D decode steps.
+    pub fn prefill_multimodal(
+        &mut self,
+        prompt: &mantle_engine::multimodal::ExpandedPrompt,
+    ) -> Result<Vec<f32>, DeviceError> {
+        if prompt.bidirectional_image_attn {
+            return Err(unsupported(
+                "bidirectional image attention is not supported on CUDA",
+            ));
+        }
+        let n = prompt.tokens.len();
+        if prompt.embeds.len() != n
+            || prompt
+                .embeds
+                .iter()
+                .flatten()
+                .any(|row| row.len() != self.dims.hidden)
+        {
+            return Err(shape(
+                "input embed",
+                format!("expected {n} rows of width {}", self.dims.hidden),
+            ));
+        }
+        if let Some(pos3d) = &prompt.positions_3d {
+            if pos3d.len() != n {
+                return Err(shape(
+                    "prompt positions_3d",
+                    format!("{} position(s) for {n} token(s)", pos3d.len()),
+                ));
+            }
+            if self.mrope_axis_map.is_none() {
+                return Err(unsupported(
+                    "prompt carries 3D MRoPE positions, but the loaded model has no mrope_section",
+                ));
+            }
+            if self.pos != 0 {
+                return Err(unsupported(
+                    "3D MRoPE multimodal prefill must start at position 0",
+                ));
+            }
+        }
+        let tokens = prompt
+            .tokens
+            .iter()
+            .copied()
+            .map(|id| {
+                u32::try_from(id)
+                    .map_err(|_| shape("prefill", format!("token id {id} is negative")))
+            })
+            .collect::<Result<Vec<u32>, DeviceError>>()?;
+        let logits = self.prefill_rows_mrope(
+            &tokens,
+            Some(&prompt.embeds),
+            prompt.positions_3d.as_deref(),
+        )?;
+        if prompt.positions_3d.is_some() || prompt.rope_delta != 0 {
+            self.rope_delta = prompt.rope_delta;
+            self.multimodal_prefill_end = self.pos;
+        }
+        Ok(logits)
+    }
+
     pub(super) fn prefill_rows(
         &mut self,
         tokens: &[u32],
         embeds: Option<&[Option<Vec<f32>>]>,
+    ) -> Result<Vec<f32>, DeviceError> {
+        self.prefill_rows_mrope(tokens, embeds, None)
+    }
+
+    fn prefill_rows_mrope(
+        &mut self,
+        tokens: &[u32],
+        embeds: Option<&[Option<Vec<f32>>]>,
+        positions_3d: Option<&[[usize; 3]]>,
     ) -> Result<Vec<f32>, DeviceError> {
         let n = tokens.len();
         if n == 0 {
@@ -262,6 +334,9 @@ impl DeviceModel {
             flush_pending_d2h_all(&mut self.kv, sc)?;
         }
         if self.looped.is_some() {
+            if positions_3d.is_some() {
+                return Err(unsupported("looped decoder does not support 3D MRoPE"));
+            }
             if mantle_engine::taps::is_active() {
                 return Err(unsupported(
                     "looped activation capture requires --backend cpu",
@@ -269,19 +344,28 @@ impl DeviceModel {
             }
             return self.prefill_looped(tokens);
         }
-        if let Some(reason) = self.prefill_gate(n) {
+        if positions_3d.is_some() {
+            if let Some(reason) = self.prefill_gate(n.max(2)) {
+                return Err(unsupported(format!(
+                    "3D MRoPE prefill requires batched prefill support: {reason}"
+                )));
+            }
+        } else if let Some(reason) = self.prefill_gate(n) {
             return self.prefill_serial(tokens, embeds, reason);
         }
         // Start within the launch and scratch limits, then fall back to the
         // largest chunk that does. The scratch is linear in rows, so halving
         // finds it in a few steps; at the tensor-core GEMM's 16-row minimum a
         // batch has nothing left to win over the token-by-token path.
-        let mut rows = planned_prefill_rows(n, self.prefill_batch_rows_cap);
+        let mut rows = planned_prefill_rows(n, self.prefill_batch_rows_cap).max(1);
         let mut batch = loop {
             match Batch::new(&self.cuda, self, rows, false) {
                 Ok(batch) => break batch,
                 Err(_) if rows > QUANT_MMA_MIN_ROWS => rows = (rows / 2).max(QUANT_MMA_MIN_ROWS),
                 Err(error) => {
+                    if positions_3d.is_some() {
+                        return Err(error.into());
+                    }
                     // Not even the smallest chunk worth running allocates. No KV
                     // has been written yet, and the failed allocation has already
                     // cleared the CUDA error it raised, so the per-token path
@@ -311,8 +395,30 @@ impl DeviceModel {
                 prefetch_ngram_layers_madvise(&mut self.layers, tokens, next_start, next_end);
             }
             let overrides = embeds.map(|input| &input[start..start + chunk.len()]);
-            logits =
-                self.prefill_batched(chunk, overrides, &mut batch, index + 1 == chunk_count)?;
+            let pos_thw_dev = if let Some(pos3d) = positions_3d {
+                let slice = &pos3d[start..start + chunk.len()];
+                let mut flat = Vec::with_capacity(slice.len() * 3);
+                for &[t, h, w] in slice {
+                    for v in [t, h, w] {
+                        flat.push(
+                            i32::try_from(v)
+                                .map_err(|_| shape("positions_3d", "position overflows i32"))?,
+                        );
+                    }
+                }
+                let buf = self.cuda.alloc_i32(flat.len())?;
+                buf.upload_i32(&self.cuda, &flat)?;
+                Some(buf)
+            } else {
+                None
+            };
+            logits = self.prefill_batched(
+                chunk,
+                overrides,
+                pos_thw_dev.as_ref(),
+                &mut batch,
+                index + 1 == chunk_count,
+            )?;
             chunks += 1;
         }
         self.prefill_stats = PrefillStats {
@@ -331,6 +437,7 @@ impl DeviceModel {
         !self.specache_enabled
             && self.owned_layer_end() == self.layers.len()
             && self.looped.is_none()
+            && self.rope_delta == 0
             && self.prefill_gate(2).is_none()
     }
 
@@ -591,6 +698,7 @@ impl DeviceModel {
                 target.reborrow(),
                 false,
                 None,
+                None,
             )?;
             self.decode_head_all(&mut decode_cache.batch, &mut decode_cache.logits)
         })();
@@ -675,6 +783,7 @@ impl DeviceModel {
                 owned_end,
                 CudaBatchTarget::Prefill { start_pos: start },
                 false,
+                None,
                 None,
             )?;
             self.decode_head_all(&mut cache.batch, &mut cache.logits)
@@ -1083,6 +1192,7 @@ impl DeviceModel {
         &mut self,
         tokens: &[u32],
         embeds: Option<&[Option<Vec<f32>>]>,
+        mrope_pos_thw: Option<&DeviceBuffer>,
         batch: &mut Batch,
         last: bool,
     ) -> Result<Vec<f32>, DeviceError> {
@@ -1096,6 +1206,7 @@ impl DeviceModel {
             CudaBatchTarget::Prefill { start_pos },
             true,
             None,
+            mrope_pos_thw,
         )?;
         // Ordinary prefill only projects the last row. Calibration needs the others too.
         let prefix = n - usize::from(last);
@@ -1241,6 +1352,7 @@ impl DeviceModel {
                 CudaBatchTarget::Prefill { start_pos: 0 },
                 false,
                 ranges_dev.as_ref(),
+                None,
             )?;
 
             let hidden = self.dims.hidden;
@@ -1374,6 +1486,7 @@ impl DeviceModel {
             CudaBatchTarget::Prefill { start_pos },
             false,
             None,
+            None,
         )?;
         self.pos += n;
         Ok(())
@@ -1411,6 +1524,7 @@ impl DeviceModel {
             },
             false,
             None,
+            None,
         )
     }
 
@@ -1424,11 +1538,13 @@ impl DeviceModel {
         mut target: CudaBatchTarget<'_, '_>,
         stream_experts: bool,
         ranges: Option<&DeviceBuffer>,
+        mrope_pos_thw: Option<&DeviceBuffer>,
     ) -> Result<(), DeviceError> {
         let n = input.len();
         let DeviceModel {
             blas,
             cuda,
+            mrope_axis_map,
             layers,
             kv,
             specache,
@@ -1442,11 +1558,14 @@ impl DeviceModel {
             residual_scale,
             attn_logit_softcap,
             pos: _,
+            rope_delta,
             untiled_prefill_attention,
             int8_decode,
             mma_terms,
             ..
         } = self;
+        let mrope = mrope_axis_map.as_ref().zip(mrope_pos_thw);
+        let rope_delta = *rope_delta;
         let hidden = dims.hidden;
         let start_pos = match &target {
             CudaBatchTarget::Prefill { start_pos } => *start_pos,
@@ -1733,6 +1852,8 @@ impl DeviceModel {
                         AttentionArgs {
                             layer: index,
                             start_pos,
+                            rope_delta,
+                            mrope,
                             eps,
                             softcap: *attn_logit_softcap,
                             n_head: attention.head_count,
@@ -3955,6 +4076,8 @@ fn run_delta_net_batch(
 struct AttentionArgs<'a> {
     layer: usize,
     start_pos: usize,
+    rope_delta: isize,
+    mrope: Option<(&'a DeviceBuffer, &'a DeviceBuffer)>,
     eps: f32,
     softcap: f32,
     n_head: usize,
@@ -4276,6 +4399,8 @@ fn run_attention_batch(
     let AttentionArgs {
         layer,
         start_pos,
+        rope_delta,
+        mrope,
         eps,
         softcap,
         n_head,
@@ -4405,6 +4530,14 @@ fn run_attention_batch(
                 "L{layer} qk_prep [{n}x{}]",
                 n_head + attention.kv_heads
             );
+            let use_mrope = attention.apply_rope
+                && attention.rope_half > 0
+                && mrope.is_some_and(|(axis_map, _)| axis_map.len() == attention.rope_half);
+            let rope_start_pos = if use_mrope {
+                start_pos
+            } else {
+                super::effective_rope_pos(start_pos, rope_delta)?
+            };
             QkPrep {
                 q: QkSide {
                     input: q,
@@ -4421,17 +4554,43 @@ fn run_attention_batch(
                     heads: attention.kv_heads,
                 }),
                 head_dim: attention.head_dim,
-                rope_half: if attention.apply_rope {
+                rope_half: if attention.apply_rope && !use_mrope {
                     attention.rope_half
                 } else {
                     0
                 },
                 inv_freq: &attention.rope_inv_freq,
-                pos: start_pos,
+                pos: rope_start_pos,
                 rope_scale: attention.rope_scale,
                 eps,
             }
             .run_rows(cuda, n)?;
+            if use_mrope && let Some((axis_map, pos_thw)) = mrope {
+                apply_mrope_rows(
+                    cuda,
+                    q_normed,
+                    &attention.rope_inv_freq,
+                    pos_thw,
+                    axis_map,
+                    attention.rope_scale,
+                    attention.head_dim,
+                    attention.rope_half,
+                    n_head,
+                    n,
+                )?;
+                apply_mrope_rows(
+                    cuda,
+                    k_normed,
+                    &attention.rope_inv_freq,
+                    pos_thw,
+                    axis_map,
+                    attention.rope_scale,
+                    attention.head_dim,
+                    attention.rope_half,
+                    attention.kv_heads,
+                    n,
+                )?;
+            }
             if let Some((beta, original_max)) = attention.llama4_query_scale
                 && (start_pos + n) as i64 > original_max
             {

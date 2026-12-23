@@ -236,6 +236,7 @@ impl DeviceModel {
             &instance,
             false,
             false,
+            false,
             &moe_on_device,
             &shared_on_device,
             Some(&dense_ffn_on_device),
@@ -254,6 +255,7 @@ impl DeviceModel {
             planned_weight_bytes_inner(
                 &instance,
                 true,
+                false,
                 false,
                 &moe_on_device,
                 &shared_on_device,
@@ -310,6 +312,7 @@ impl DeviceModel {
                     &instance,
                     device_embedding,
                     true,
+                    false,
                     &moe_on_device,
                     &shared_on_device,
                     Some(&dense_ffn_on_device),
@@ -328,6 +331,34 @@ impl DeviceModel {
             (
                 planned_weights.saturating_add(markov_w1_extra),
                 fixed.saturating_add(markov_w1_extra),
+            )
+        } else {
+            (planned_weights, fixed)
+        };
+        let matrices_after_markov =
+            matrices_after_embed.saturating_add(if device_markov_w1 { markov_w1_extra } else { 0 });
+        let vision_extra = match &instance.vision {
+            Some(tower) if validate_vision(tower).is_ok() => planned_weight_bytes_inner(
+                &instance,
+                device_embedding,
+                device_markov_w1,
+                true,
+                &moe_on_device,
+                &shared_on_device,
+                Some(&dense_ffn_on_device),
+            )?
+            .saturating_sub(matrices_after_markov),
+            _ => usize::MAX,
+        };
+        let device_vision = vision_extra != usize::MAX
+            && fixed
+                .saturating_add(vision_extra)
+                .saturating_add(embed_kv_reserve)
+                <= budget;
+        let (planned_weights, fixed) = if device_vision {
+            (
+                planned_weights.saturating_add(vision_extra),
+                fixed.saturating_add(vision_extra),
             )
         } else {
             (planned_weights, fixed)
@@ -360,11 +391,30 @@ impl DeviceModel {
             .as_ref()
             .map(|tower| audio::DeviceAudio::upload(&cuda, tower, &mut cache).map(Box::new))
             .transpose()?;
-        let vision = instance
-            .vision
-            .as_ref()
-            .map(|tower| vision::DeviceVisionTower::upload(&cuda, tower, &mut cache).map(Box::new))
-            .transpose()?;
+        let vision = if device_vision {
+            instance
+                .vision
+                .as_ref()
+                .map(|tower| {
+                    vision::DeviceVisionTower::upload(&cuda, tower, &mut cache)
+                        .map(|t| vision::DeviceVision::Gpu(Box::new(t)))
+                })
+                .transpose()?
+        } else {
+            instance
+                .vision
+                .take()
+                .map(|tower| vision::DeviceVision::Host(Box::new(tower)))
+        };
+        let mrope_axis_map = match &instance.mrope {
+            Some(spec) if !spec.axis_map.is_empty() => {
+                let buf = cuda.alloc_i32(spec.axis_map.len())?;
+                let vals: Vec<i32> = spec.axis_map.iter().map(|&a| i32::from(a)).collect();
+                buf.upload_i32(&cuda, &vals)?;
+                Some(buf)
+            }
+            _ => None,
+        };
         let resident_embedding = if device_embedding {
             Some(upload_weight(&cuda, &instance.embeddings, &mut cache)?)
         } else {
@@ -409,7 +459,7 @@ impl DeviceModel {
         }
 
         let scratch = Scratch::new(&cuda, &dims)?;
-        let step_meta = cuda.alloc_i32(2)?;
+        let step_meta = cuda.alloc_i32(3)?;
         let verify_cfg = instance
             .tap_drafter
             .as_deref()
@@ -442,6 +492,7 @@ impl DeviceModel {
         let actual_aux_bytes = actual_aux_bytes(
             &head_input,
             per_layer.as_ref(),
+            mrope_axis_map.as_ref(),
             looped_static
                 .as_ref()
                 .map_or(0, looped::LoopedStatic::aux_byte_len)
@@ -453,7 +504,7 @@ impl DeviceModel {
         let weight_tensors = cache.len()
             + aux_tensors
             + audio.as_ref().map_or(0, |a| a.aux_count)
-            + vision.as_ref().map_or(0, |v| v.aux_count);
+            + vision.as_ref().map_or(0, vision::DeviceVision::aux_count);
         let weight_bytes = cache
             .values()
             .map(|buffers| {
@@ -464,7 +515,7 @@ impl DeviceModel {
             .sum::<usize>()
             + actual_aux_bytes
             + audio.as_ref().map_or(0, |a| a.aux_bytes)
-            + vision.as_ref().map_or(0, |v| v.aux_bytes);
+            + vision.as_ref().map_or(0, vision::DeviceVision::aux_bytes);
         let actual_scratch_bytes = scratch.byte_len()
             + step_meta.byte_len()
             + looped_static
@@ -739,6 +790,7 @@ impl DeviceModel {
                 }
             }
         }
+        let vision_on_device = vision.as_ref().map(vision::DeviceVision::is_gpu);
         Ok(Self {
             // A profile run replays no graphs: a captured FFN is one launch, so
             // its inner phases would be invisible in the table.
@@ -747,6 +799,7 @@ impl DeviceModel {
             cuda,
             audio,
             vision,
+            mrope_axis_map,
             layers,
             kv,
             specache: specache_shared,
@@ -782,6 +835,8 @@ impl DeviceModel {
             int8_decode: options.int8_decode,
             kv_type: options.kv_type,
             pos: 0,
+            rope_delta: 0,
+            multimodal_prefill_end: 0,
             checkpoints: Vec::new(),
             prefill_stats: PrefillStats::default(),
             untiled_prefill_attention: false,
@@ -810,6 +865,7 @@ impl DeviceModel {
                 specache_proxy_bytes,
                 specache_exact_cache_bytes,
                 specache_host_kv_bytes,
+                vision_on_device,
             },
         })
     }

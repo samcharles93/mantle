@@ -176,6 +176,10 @@ pub struct RopeScalingConfig {
     pub truncate: Option<bool>,
     #[serde(default, deserialize_with = "null_or")]
     pub llama_4_scaling_beta: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub mrope_interleaved: bool,
+    #[serde(default, deserialize_with = "null_or")]
+    pub mrope_section: Vec<i64>,
 }
 
 /// One `rope_parameters` profile.

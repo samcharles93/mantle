@@ -811,6 +811,7 @@ pub(super) fn run_attention(
     cache: &mut DeviceKv,
     specache: Option<&mut SpecacheShared>,
     pos: usize,
+    rope_pos: usize,
     dev_meta: Option<&DeviceBuffer>,
     eps: f32,
     softcap: f32,
@@ -1052,7 +1053,7 @@ pub(super) fn run_attention(
             blocks_per_row,
         } = &mut cache.storage
     {
-        qk_prep_store_kv_q8(
+        qk_prep_store_kv_q8_with_rope_slot(
             cuda,
             &scratch.q,
             &scratch.k,
@@ -1070,7 +1071,8 @@ pub(super) fn run_attention(
             attention.v_ones.as_deref(),
             (rope_half > 0).then_some(&*attention.rope_inv_freq),
             dev_meta,
-            pos,
+            dev_meta.is_some().then_some(2),
+            rope_pos,
             cache_pos,
             cache.cache_len,
             kv_stride,
@@ -1104,12 +1106,12 @@ pub(super) fn run_attention(
             head_dim: attention.head_dim,
             rope_half,
             inv_freq: &attention.rope_inv_freq,
-            pos,
+            pos: rope_pos,
             rope_scale: attention.rope_scale,
             eps,
         };
         if let Some(meta) = dev_meta {
-            qk_prep.run_with_dev_pos(cuda, meta)?;
+            qk_prep.run_with_dev_pos_at(cuda, meta, 2)?;
         } else {
             qk_prep.run(cuda)?;
         }

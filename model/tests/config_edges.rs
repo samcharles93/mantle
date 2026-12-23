@@ -859,4 +859,28 @@ fn multi_tower_vision_fields_and_top_level_mrope_preserve_defaults_on_null() {
     let full = &cfg.rope_parameters_by_type.as_ref().expect("by_type")["full_attention"];
     assert_eq!(full.mrope_section, vec![11, 11, 10]);
     assert!(full.mrope_interleaved);
+
+    // Legacy `rope_scaling` also parses MRoPE fields and handles nulls.
+    let legacy = br#"{
+        "rope_scaling": {
+            "rope_type": "default",
+            "mrope_section": [16, 24, 24],
+            "mrope_interleaved": true
+        }
+    }"#;
+    let cfg = load_hf_config_bytes(legacy).expect("load legacy rope_scaling mrope");
+    let rs = cfg.rope_scaling.as_ref().expect("rope_scaling");
+    assert_eq!(rs.mrope_section, vec![16, 24, 24]);
+    assert!(rs.mrope_interleaved);
+
+    let legacy_null = br#"{
+        "rope_scaling": {
+            "mrope_section": null,
+            "mrope_interleaved": null
+        }
+    }"#;
+    let cfg = load_hf_config_bytes(legacy_null).expect("load null rope_scaling mrope");
+    let rs = cfg.rope_scaling.as_ref().expect("rope_scaling");
+    assert!(rs.mrope_section.is_empty());
+    assert!(!rs.mrope_interleaved);
 }

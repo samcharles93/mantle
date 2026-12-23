@@ -7,6 +7,8 @@ pub(super) const MAX_DEVICE_CHECKPOINTS: usize = 2;
 
 pub(super) struct DeviceCheckpoint {
     pub(super) pos: usize,
+    pub(super) rope_delta: isize,
+    pub(super) multimodal_prefill_end: usize,
     pub(super) short_conv: Vec<(usize, Vec<u8>)>,
     pub(super) delta_net: Vec<(usize, Vec<u8>, Vec<u8>)>,
     pub(super) ngram_embed: Vec<(usize, Vec<i64>, Vec<u8>)>,
@@ -827,6 +829,8 @@ impl DeviceModel {
     /// at or before the current one.
     pub fn reset(&mut self) -> Result<(), DeviceError> {
         self.pos = 0;
+        self.rope_delta = 0;
+        self.multimodal_prefill_end = 0;
         self.checkpoints.clear();
         self.verify_block = None;
         for layer in &mut self.layers {
@@ -962,6 +966,8 @@ impl DeviceModel {
 
         Ok(DeviceCheckpoint {
             pos: self.pos,
+            rope_delta: self.rope_delta,
+            multimodal_prefill_end: self.multimodal_prefill_end,
             short_conv,
             delta_net,
             ngram_embed,
@@ -1031,6 +1037,8 @@ impl DeviceModel {
         self.cuda.synchronize()?;
 
         self.pos = ckpt.pos;
+        self.rope_delta = ckpt.rope_delta;
+        self.multimodal_prefill_end = ckpt.multimodal_prefill_end;
         Ok(ckpt.pos)
     }
 
@@ -1047,6 +1055,10 @@ impl DeviceModel {
             return;
         }
         self.pos = pos;
+        if pos == 0 {
+            self.rope_delta = 0;
+            self.multimodal_prefill_end = 0;
+        }
         self.checkpoints.retain(|c| c.pos <= pos);
     }
 
@@ -1058,10 +1070,16 @@ impl DeviceModel {
             return None;
         }
         if !self.has_non_kv_state() && !self.has_wrapped_cache() {
+            if pos > 0 && self.rope_delta != 0 && pos < self.multimodal_prefill_end {
+                return None;
+            }
             self.rewind_kv_only(pos);
             return self.reset_error.is_none().then_some(pos);
         }
-        let idx = self.checkpoints.iter().rposition(|c| c.pos <= pos)?;
+        let idx = self.checkpoints.iter().rposition(|c| {
+            c.pos <= pos
+                && (c.pos == 0 || self.rope_delta == 0 || c.pos >= self.multimodal_prefill_end)
+        })?;
         match self.restore_checkpoint(idx) {
             Ok(restored) => Some(restored),
             Err(err) => {
@@ -1078,6 +1096,9 @@ impl DeviceModel {
         if pos > self.pos {
             return false;
         }
+        if pos > 0 && self.rope_delta != 0 && pos < self.multimodal_prefill_end {
+            return false;
+        }
         if !self.has_non_kv_state() && !self.has_wrapped_cache() {
             self.rewind_kv_only(pos);
             return self.reset_error.is_none();
@@ -1086,7 +1107,13 @@ impl DeviceModel {
             return false;
         };
         match self.restore_checkpoint(idx) {
-            Ok(_) => true,
+            Ok(_) => {
+                if pos == 0 {
+                    self.rope_delta = 0;
+                    self.multimodal_prefill_end = 0;
+                }
+                true
+            }
             Err(err) => {
                 self.reset_error = Some(err);
                 false
@@ -1096,12 +1123,18 @@ impl DeviceModel {
 
     /// True when mid-history KV excision is supported on this device model.
     pub fn can_excise_kv(&self) -> bool {
-        !self.specache_enabled && self.kv_type != DeviceKvType::Fp4 && !self.needs_checkpoint()
+        !self.specache_enabled
+            && self.kv_type != DeviceKvType::Fp4
+            && !self.needs_checkpoint()
+            && self.rope_delta == 0
     }
 
     /// Excise KV rows `[cut_start, cut_end)` across all KV-owning attention
     /// layers on the GPU, rotating surviving tail keys by `R(-(cut_end - cut_start))`.
     pub fn excise_kv(&mut self, cut_start: usize, cut_end: usize) -> Result<usize, DeviceError> {
+        if self.rope_delta != 0 {
+            return Err(unsupported("cannot excise KV with active MRoPE rope_delta"));
+        }
         if !self.can_excise_kv() {
             return Err(unsupported(
                 "excise_kv requires unwrapped full-attention caches without recurrent state",

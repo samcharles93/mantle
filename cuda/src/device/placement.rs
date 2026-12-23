@@ -1106,6 +1106,7 @@ pub(super) fn plan_dense_ffn_residency(
         instance,
         false,
         false,
+        false,
         moe_on_device,
         shared_on_device,
         Some(&all_device),
@@ -1133,6 +1134,7 @@ pub(super) fn plan_dense_ffn_residency(
     let none_device = vec![false; n];
     let base_matrices = planned_weight_bytes_inner(
         instance,
+        false,
         false,
         false,
         moe_on_device,

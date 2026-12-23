@@ -325,7 +325,7 @@ pub(super) fn scratch_bytes(dims: &Dims) -> Result<usize, DeviceError> {
         dims.max_ngram_embed,
     );
     let bf16_elems = dims.max_activation();
-    let i32_elems = 3;
+    let i32_elems = 4;
     let i8_elems = 2 * Scratch::quant_blocks(dims) * 32;
     let qsa_bytes = QsaScratch::planned_bytes(dims)?;
     Ok(f32_elems * 4 + bf16_elems * 2 + i32_elems * 4 + i8_elems + qsa_bytes)

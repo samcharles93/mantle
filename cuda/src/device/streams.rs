@@ -14,7 +14,7 @@ use super::{
     lm_head_quantised_width_for_screen, matvec_selected, matvec_selected_ready,
     qsa_cap_blocks_for_layers, quantised_width, require_device_embedding, require_device_weight,
     run_attention, run_delta_net_graphed, run_ffn, run_lm_head, run_shortconv, shape,
-    try_dp4a_group, unsupported, upload_values, upload_weight,
+    try_dp4a_group, unsupported, upload_step_meta, upload_values, upload_weight,
 };
 use crate::nvtx::{self, nvtx_range};
 use crate::profile::{Cost, Op, span};
@@ -1196,6 +1196,7 @@ fn run_stream_layer_range(
     mut specache: Option<&mut SpecacheShared>,
     scratch: &mut Scratch,
     pos: usize,
+    rope_pos: usize,
     hidden: usize,
     rms_epsilon: f32,
     attn_logit_softcap: f32,
@@ -1326,6 +1327,7 @@ fn run_stream_layer_range(
                 cache,
                 specache.as_deref_mut(),
                 pos,
+                rope_pos,
                 dev_meta,
                 rms_epsilon,
                 attn_logit_softcap,
@@ -1482,6 +1484,7 @@ pub(super) fn run_stream_decoder_layers_inner(
     lm_head_screen: Option<(&crate::LmHeadScreen, bool)>,
     token: u32,
     pos: usize,
+    rope_pos: usize,
     hidden: usize,
     _vocab: usize,
     rms_epsilon: f32,
@@ -1525,11 +1528,7 @@ pub(super) fn run_stream_decoder_layers_inner(
     let defer_tail_wb = !layers.is_empty() && taps.is_none();
     let total_layers = layers.len();
     if use_segments {
-        let tok_i32 = i32::try_from(token)
-            .map_err(|_| shape("step_meta", format!("token {token} exceeds i32")))?;
-        let pos_i32 =
-            i32::try_from(pos).map_err(|_| shape("step_meta", format!("pos {pos} exceeds i32")))?;
-        step_meta.upload_i32_async(cuda, &[tok_i32, pos_i32])?;
+        upload_step_meta(cuda, step_meta, token, pos, rope_pos)?;
 
         let graphs_ref = graphs.expect("checked above");
         let mut idx = 0usize;
@@ -1544,6 +1543,7 @@ pub(super) fn run_stream_decoder_layers_inner(
                     specache.as_deref_mut(),
                     scratch,
                     pos,
+                    rope_pos,
                     hidden,
                     rms_epsilon,
                     attn_logit_softcap,
@@ -1578,6 +1578,7 @@ pub(super) fn run_stream_decoder_layers_inner(
                     None,
                     scratch,
                     pos,
+                    rope_pos,
                     hidden,
                     rms_epsilon,
                     attn_logit_softcap,
@@ -1600,6 +1601,7 @@ pub(super) fn run_stream_decoder_layers_inner(
             specache,
             scratch,
             pos,
+            rope_pos,
             hidden,
             rms_epsilon,
             attn_logit_softcap,

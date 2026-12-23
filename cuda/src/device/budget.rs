@@ -119,6 +119,7 @@ pub(super) fn planned_weight_bytes_with(
         instance,
         resident_embedding,
         false,
+        false,
         moe_on_device,
         shared_on_device,
         None,
@@ -129,6 +130,7 @@ pub(super) fn planned_weight_bytes_inner(
     instance: &Instance,
     resident_embedding: bool,
     resident_markov_w1: bool,
+    resident_vision: bool,
     moe_on_device: &[bool],
     shared_on_device: &[bool],
     dense_ffn_on_device: Option<&[bool]>,
@@ -139,7 +141,7 @@ pub(super) fn planned_weight_bytes_inner(
     if let Some(tower) = &instance.audio {
         audio::account(tower, &mut seen, &mut total)?;
     }
-    if let Some(tower) = &instance.vision {
+    if resident_vision && let Some(tower) = &instance.vision {
         vision::account(tower, &mut seen, &mut total)?;
     }
     if resident_embedding {
@@ -351,6 +353,11 @@ pub(super) fn planned_aux_bytes_with(
     let mut v_ones_sizes: BTreeSet<usize> = BTreeSet::new();
     if let Some(per_layer) = &instance.per_layer_inputs {
         add_typed(&mut bytes, &mut count, per_layer.projection_norm.len(), 4)?;
+    }
+    if let Some(mrope) = &instance.mrope
+        && !mrope.axis_map.is_empty()
+    {
+        add_typed(&mut bytes, &mut count, mrope.axis_map.len(), 4)?;
     }
     let (loop_aux, loop_count) = looped::planned_looped_aux_bytes(instance, loop_passes)?;
     bytes = bytes
@@ -695,6 +702,7 @@ fn planned_kv_rounded(
 pub(super) fn actual_aux_bytes(
     head_input: &DeviceHeadInput,
     per_layer: Option<&DevicePerLayerInputs>,
+    mrope_axis_map: Option<&DeviceBuffer>,
     looped_aux: usize,
     layers: &[DeviceLayer],
     v_ones: &HashMap<usize, Rc<DeviceBuffer>>,
@@ -702,6 +710,9 @@ pub(super) fn actual_aux_bytes(
     let mut total = head_input.aux_byte_len();
     if let Some(per_layer) = per_layer {
         total += per_layer.projection_norm.byte_len();
+    }
+    if let Some(axis_map) = mrope_axis_map {
+        total += axis_map.byte_len();
     }
     total += looped_aux;
     for layer in layers {

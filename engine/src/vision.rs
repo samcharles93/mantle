@@ -18,6 +18,7 @@ use mantle_ops::attention::{EncoderAttentionGeometry, EncoderAttentionInputs, en
 use mantle_ops::conv::{Conv2dGeometry, conv2d_3x3};
 use mantle_ops::elementwise::add;
 use mantle_ops::norm::{layer_norm, rms_norm};
+pub use mantle_ops::vision::{BilinearPosTaps, bilinear_pos_embed_taps};
 use mantle_ops::vision::{PreprocessConfig, apply_bilinear_pos_embed_2d};
 
 use crate::forward::{MatvecScratch, linear};

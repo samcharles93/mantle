@@ -190,6 +190,14 @@ impl Model for DeviceModel {
             .map_err(|e| e.to_string())
     }
 
+    fn prefill_multimodal(
+        &mut self,
+        prompt: &mantle_engine::multimodal::ExpandedPrompt,
+    ) -> Result<Vec<f32>, String> {
+        self.take_reset_error()?;
+        DeviceModel::prefill_multimodal(self, prompt).map_err(|e| e.to_string())
+    }
+
     fn prefill_fallback(&self) -> Option<String> {
         self.last_prefill().fallback_reason.clone()
     }

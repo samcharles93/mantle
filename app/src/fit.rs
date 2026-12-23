@@ -187,6 +187,11 @@ pub(crate) fn cuda_plan(
     } else {
         String::new()
     };
+    let vision_part = match report.vision_on_device {
+        Some(true) => " · vision gpu",
+        Some(false) => " · vision host",
+        None => "",
+    };
     let planned = report.weight_bytes + report.scratch_bytes;
     let drift = if report.actual_resident_bytes.abs_diff(planned) > (16 << 20) {
         format!(
@@ -198,7 +203,7 @@ pub(crate) fn cuda_plan(
         String::new()
     };
     format!(
-        "plan: cuda · weights {} ({} tensors{device_moe}){host} · KV cache {} for {} tokens{fitted}{specache_part} · \
+        "plan: cuda · weights {} ({} tensors{device_moe}){host}{vision_part} · KV cache {} for {} tokens{fitted}{specache_part} · \
          scratch {}{drift} · device {} free of {}",
         bytes(report.weight_bytes),
         report.weight_tensors,
@@ -282,6 +287,7 @@ mod tests {
             specache_proxy_bytes: 0,
             specache_exact_cache_bytes: 0,
             specache_host_kv_bytes: 0,
+            vision_on_device: None,
         };
         assert!(!cuda_plan(&report, None).contains("uploaded"));
         report.actual_resident_bytes = 1124 * mib;
@@ -314,6 +320,7 @@ mod tests {
             specache_proxy_bytes: 0,
             specache_exact_cache_bytes: 0,
             specache_host_kv_bytes: 0,
+            vision_on_device: None,
         };
 
         let all_device = mantle_cuda::ResidencyReport {
@@ -371,6 +378,7 @@ mod tests {
             specache_proxy_bytes: 0,
             specache_exact_cache_bytes: 0,
             specache_host_kv_bytes: 0,
+            vision_on_device: None,
         };
         assert!(!cuda_plan(&base, None).contains("specache"));
 

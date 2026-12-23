@@ -30,6 +30,8 @@ mantle-model = { path = "../model" }
 # The CPU kernels are the reference the device numerics are held to, so the
 # device tests call them directly rather than re-implementing them.
 mantle-ops = { path = "../ops" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 # Standalone crate on purpose: root `Cargo.toml` lists `exclude = ["cuda"]`, so the
 # workspace gates (`cargo test`, clippy with `--features full-parity`) never build

@@ -191,6 +191,55 @@ fn parses_merged_qwen35_gemma3_and_gemma4_processors() {
 }
 
 #[test]
+fn parses_flat_preprocessor_config_into_image_processor() {
+    let raw = br#"{
+        "image_mean": [0.5, 0.5, 0.5],
+        "image_std": [0.5, 0.5, 0.5],
+        "rescale_factor": 0.00392156862745098,
+        "patch_size": 16,
+        "merge_size": 2,
+        "temporal_patch_size": 2,
+        "do_normalize": false,
+        "max_soft_tokens": 256,
+        "pooling_kernel_size": 2,
+        "resample": 3,
+        "size": {"shortest_edge": 65536, "longest_edge": 1048576}
+    }"#;
+    let parsed = load_processor_config_bytes(raw)
+        .expect("parse flat preprocessor_config")
+        .expect("present");
+    let image = parsed.image_processor.expect("populated image_processor");
+    assert_eq!(image.patch_size, 16);
+    assert_eq!(image.merge_size, 2);
+    assert_eq!(image.temporal_patch_size, 2);
+    assert_eq!(image.image_mean, vec![0.5, 0.5, 0.5]);
+    assert_eq!(image.image_std, vec![0.5, 0.5, 0.5]);
+    assert_eq!(image.rescale_factor, 1.0 / 255.0);
+    assert_eq!(image.do_normalize, Some(false));
+    assert_eq!(image.max_soft_tokens, 256);
+    assert_eq!(image.pooling_kernel_size, 2);
+    assert_eq!(image.resample, Some(3));
+    assert_eq!(
+        image.size,
+        Some(ProcessorSize {
+            shortest_edge: 65536,
+            longest_edge: 1048576,
+            ..ProcessorSize::default()
+        })
+    );
+
+    // A nested image_processor block takes precedence over stray flat fields.
+    let nested = br#"{
+        "patch_size": 99,
+        "image_processor": {"patch_size": 14}
+    }"#;
+    let parsed = load_processor_config_bytes(nested)
+        .expect("parse nested precedence")
+        .expect("present");
+    assert_eq!(parsed.image_processor.expect("nested").patch_size, 14);
+}
+
+#[test]
 fn malformed_json_is_an_error() {
     assert!(load_processor_config_bytes(b"{").is_err());
 }
