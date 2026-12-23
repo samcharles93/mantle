@@ -85,7 +85,7 @@ pub struct TraceArgs {
         long = "cache-type",
         value_name = "TYPE",
         default_value = "f32",
-        value_parser = ["f32", "f16", "q8"],
+        value_parser = ["f32", "f16", "q8", "fp4"],
         help_heading = "Model"
     )]
     cache_type: String,
@@ -218,6 +218,7 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
             mtp: false,
             mtp_steps: None,
             specache: None,
+            fp4_kv: args.cache_type == "fp4",
         },
         &load_opts,
     )

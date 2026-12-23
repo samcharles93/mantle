@@ -315,6 +315,8 @@ pub enum DeviceKvType {
     F16,
     /// Per-row absmax-quantized int8 keys and values with f32 block scales.
     Q8,
+    /// Hadamard-rotated FP4 (E2M1) keys and values with per-16 FP8 E4M3 scales (4.5 bits/elem).
+    Fp4,
 }
 
 /// Device memory a fitted context leaves free beyond the plan.

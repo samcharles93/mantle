@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 #include <float.h>
 
+#include "kv_fp4.h"
 #include "pdl.h"
 #include "quant_act.h"
 
@@ -1067,6 +1068,10 @@ extern "C"
     // Sparse QSA graph mode: selection length = sel_len_base + (pos+1) % sel_mod.
     int sel_len_base;
     int sel_mod;
+    const uint8_t *cache_k_fp4;
+    const uint8_t *cache_v_fp4;
+    const uint8_t *cache_k_fp4_scales;
+    const uint8_t *cache_v_fp4_scales;
   };
 
 } // extern "C": the templated decode kernel below cannot carry C linkage
@@ -1207,12 +1212,14 @@ namespace
     const int kv_head = (h * a.kv_heads) / a.n_head;
     const size_t head_off = static_cast<size_t>(kv_head) * a.head_dim;
     const int scale_stride = a.kv_stride >> 5;
-    // The store writes one scale per 32-element block of the whole row, so the
-    // block index is taken from the row-wide element index. Indexing per head
-    // would only agree when the head dimension is a multiple of 32.
+    const size_t fp4_row_bytes = static_cast<size_t>(a.kv_stride) >> 1;
+    const size_t fp4_scale_stride = static_cast<size_t>(a.kv_stride) >> 4;
+    // The store writes one scale per 32-element block (Q8) or 16-element group
+    // (FP4) of the whole row, so the block index is taken from the row-wide
+    // element index.
     const bool use_ring = a.ring != 0;
-    const bool kq8 = a.use_q8_k != 0;
-    const bool vq8 = a.use_q8_v != 0;
+    const int k_mode = a.use_q8_k;
+    const int v_mode = a.use_q8_v;
 
     const size_t q_off = static_cast<size_t>(h) * a.head_dim;
     // The query and the weighted-V accumulator live in registers when the lane
@@ -1264,15 +1271,27 @@ namespace
       const size_t kv_base =
           static_cast<size_t>(cache_pos) * a.kv_stride + head_off;
       const size_t scale_base = static_cast<size_t>(cache_pos) * scale_stride;
+      const size_t fp4_base =
+          static_cast<size_t>(cache_pos) * fp4_row_bytes + (head_off >> 1);
+      const size_t fp4_sbase =
+          static_cast<size_t>(cache_pos) * fp4_scale_stride;
 
       float dot = 0.0f;
       if constexpr (ELEMS > 0)
       {
-        // One 32-element scale block covers a lane's whole window.
-        const size_t scale_index = scale_base + ((head_off + d0) >> 5);
+        // One 32-element (Q8) or 16-element (FP4) scale block covers a lane's whole window.
         float kvals[ELEMS];
-        if (kq8)
+        if (k_mode == KV_MODE_FP4)
         {
+          const uint16_t raw = *reinterpret_cast<const uint16_t *>(
+              a.cache_k_fp4 + fp4_base + (d0 >> 1));
+          const float ks = fp4_e4m3_to_f32(
+              a.cache_k_fp4_scales[fp4_sbase + ((head_off + d0) >> 4)]);
+          fp4_unpack_x4(raw, ks, kvals);
+        }
+        else if (k_mode == KV_MODE_Q8)
+        {
+          const size_t scale_index = scale_base + ((head_off + d0) >> 5);
           load_q8_lane<ELEMS>(a.cache_k_q8 + kv_base + d0,
                               a.cache_k_scales[scale_index], kvals);
         }
@@ -1286,7 +1305,18 @@ namespace
           dot = fmaf(q_r[k], kvals[k], dot);
         }
       }
-      else if (kq8)
+      else if (k_mode == KV_MODE_FP4)
+      {
+        for (int d = sub; d < a.head_dim; d += LANES)
+        {
+          const uint8_t packed = a.cache_k_fp4[fp4_base + (d >> 1)];
+          const uint32_t nib = (packed >> ((d & 1) << 2)) & 0xFu;
+          const float ks =
+              fp4_e4m3_to_f32(a.cache_k_fp4_scales[fp4_sbase + ((head_off + d) >> 4)]) * 0.5f;
+          dot = fmaf(q_s[d], fp4_e2m1_x2_to_f32(nib) * ks, dot);
+        }
+      }
+      else if (k_mode == KV_MODE_Q8)
       {
         for (int d = sub; d < a.head_dim; d += LANES)
         {
@@ -1332,10 +1362,18 @@ namespace
 
       if constexpr (ELEMS > 0)
       {
-        const size_t scale_index = scale_base + ((head_off + d0) >> 5);
         float vvals[ELEMS];
-        if (vq8)
+        if (v_mode == KV_MODE_FP4)
         {
+          const uint16_t raw = *reinterpret_cast<const uint16_t *>(
+              a.cache_v_fp4 + fp4_base + (d0 >> 1));
+          const float vs = fp4_e4m3_to_f32(
+              a.cache_v_fp4_scales[fp4_sbase + ((head_off + d0) >> 4)]);
+          fp4_unpack_x4(raw, vs, vvals);
+        }
+        else if (v_mode == KV_MODE_Q8)
+        {
+          const size_t scale_index = scale_base + ((head_off + d0) >> 5);
           load_q8_lane<ELEMS>(a.cache_v_q8 + kv_base + d0,
                               a.cache_v_scales[scale_index], vvals);
         }
@@ -1349,7 +1387,19 @@ namespace
           acc_r[k] = fmaf(acc_r[k], alpha, beta * vvals[k]);
         }
       }
-      else if (vq8)
+      else if (v_mode == KV_MODE_FP4)
+      {
+        for (int d = sub; d < a.head_dim; d += LANES)
+        {
+          const uint8_t packed = a.cache_v_fp4[fp4_base + (d >> 1)];
+          const uint32_t nib = (packed >> ((d & 1) << 2)) & 0xFu;
+          const float vs =
+              fp4_e4m3_to_f32(a.cache_v_fp4_scales[fp4_sbase + ((head_off + d) >> 4)]) * 0.5f;
+          const float vd = fp4_e2m1_x2_to_f32(nib) * vs;
+          acc_s[d] = fmaf(acc_s[d], alpha, beta * vd);
+        }
+      }
+      else if (v_mode == KV_MODE_Q8)
       {
         for (int d = sub; d < a.head_dim; d += LANES)
         {
@@ -1434,7 +1484,8 @@ namespace
 
   constexpr int DECODE_MODE_F16_FAST = 0;
   constexpr int DECODE_MODE_Q8_FAST = 1;
-  constexpr int DECODE_MODE_GENERAL = 2;
+  constexpr int DECODE_MODE_FP4_FAST = 2;
+  constexpr int DECODE_MODE_GENERAL = 3;
 
   __device__ __forceinline__ void unpack_f16x8(const uint4 raw, float (&dst)[8])
   {
@@ -1476,7 +1527,8 @@ namespace
   // MODE specializes the hot loop:
   //   DECODE_MODE_F16_FAST: f16 K/V, linear cache, no rel_bias, no softcap.
   //   DECODE_MODE_Q8_FAST:  q8  K/V, linear cache, no rel_bias, no softcap.
-  //   DECODE_MODE_GENERAL:  mixed f16/q8, ring wrap, selected_pos, rel_bias,
+  //   DECODE_MODE_FP4_FAST: fp4 K/V, linear cache, no rel_bias, no softcap.
+  //   DECODE_MODE_GENERAL:  mixed f16/q8/fp4, ring wrap, selected_pos, rel_bias,
   //                         or softcap.
   template <int LPP, int NV, int GH, int MODE>
   __launch_bounds__(ATTN_DECODE_WARPS * WARP_SIZE, 4)
@@ -1488,6 +1540,7 @@ namespace
     constexpr int STRIDE_POS = W * SLOTS;
     constexpr bool FAST = (MODE != DECODE_MODE_GENERAL);
     constexpr bool FAST_Q8 = (MODE == DECODE_MODE_Q8_FAST);
+    constexpr bool FAST_FP4 = (MODE == DECODE_MODE_FP4_FAST);
     // Keep up to 4 heads of Q in registers when NV == 1 (all heads for GH <= 4,
     // 3 of 5 for Granite F16 GH == 5 with heads 3..4 in bank-conflict-free
     // shared memory), and all heads for NV * GH <= 4 on F16 fast mode. Q8 and
@@ -1555,19 +1608,27 @@ namespace
 
     const size_t head_off = static_cast<size_t>(kv_head) * a.head_dim;
     const int scale_stride = a.kv_stride >> 5;
+    const size_t fp4_row_bytes = static_cast<size_t>(a.kv_stride) >> 1;
+    const size_t fp4_scale_stride = static_cast<size_t>(a.kv_stride) >> 4;
     const bool use_ring = !FAST && (a.ring != 0);
     const int cache_mask =
         (!FAST && ((a.cache_len & (a.cache_len - 1)) == 0)) ? (a.cache_len - 1) : -1;
-    const bool kq8 = FAST ? FAST_Q8 : (a.use_q8_k != 0);
-    const bool vq8 = FAST ? FAST_Q8 : (a.use_q8_v != 0);
+    const int k_mode = FAST ? (FAST_FP4 ? KV_MODE_FP4 : (FAST_Q8 ? KV_MODE_Q8 : KV_MODE_F16))
+                            : a.use_q8_k;
+    const int v_mode = FAST ? (FAST_FP4 ? KV_MODE_FP4 : (FAST_Q8 ? KV_MODE_Q8 : KV_MODE_F16))
+                            : a.use_q8_v;
 
     int dim0[NV];
 #pragma unroll
     for (int r = 0; r < NV; r++)
       dim0[r] = (r * LPP + sub) * 8;
 
-    const float k_field = kq8 ? 1.0f : F16_FIELD_SCALE;
-    const float v_field = vq8 ? 1.0f : F16_FIELD_SCALE;
+    const float k_field = (k_mode == KV_MODE_F16) ? F16_FIELD_SCALE
+                        : (FAST_FP4)              ? FP4_HALF_FIELD_SCALE
+                                                  : 1.0f;
+    const float v_field = (v_mode == KV_MODE_F16) ? F16_FIELD_SCALE
+                        : (FAST_FP4)              ? FP4_HALF_FIELD_SCALE
+                                                  : 1.0f;
     // Pre-scale Q by scale * k_field * log2(e) whenever there is no softcap or
     // relative bias, so dot products sit directly in base-2 log space and both
     // the linear fast path and ring/mixed general path agree bit-for-bit.
@@ -1680,7 +1741,7 @@ namespace
               ? ((hi - (warp_t0 + SLOTS - 1)) / STRIDE_POS + 1)
               : 0;
 
-      if constexpr (!FAST_Q8)
+      if constexpr (!FAST_Q8 && !FAST_FP4)
       {
         const size_t base_off = static_cast<size_t>(t) * a.kv_stride + head_off +
                                 (NV == 1 ? dim0[0] : 0);
@@ -1872,7 +1933,7 @@ namespace
           }
         }
       }
-      else
+      else if constexpr (FAST_Q8)
       {
         const size_t base_off = static_cast<size_t>(t) * a.kv_stride + head_off +
                                 (NV == 1 ? dim0[0] : 0);
@@ -2082,10 +2143,238 @@ namespace
           }
         }
       }
+      else
+      {
+        const size_t fp4_row_step = static_cast<size_t>(STRIDE_POS) * fp4_row_bytes;
+        const size_t fp4_scale_step = static_cast<size_t>(STRIDE_POS) * fp4_scale_stride;
+        const size_t fp4_base_off =
+            static_cast<size_t>(t) * fp4_row_bytes + (head_off >> 1) +
+            (NV == 1 ? (dim0[0] >> 1) : 0);
+        const size_t fp4_sbase0 = static_cast<size_t>(t) * fp4_scale_stride;
+        const uint8_t *k_ptr = a.cache_k_fp4 + fp4_base_off;
+        const uint8_t *v_ptr = a.cache_v_fp4 + fp4_base_off;
+        const uint8_t *ks_ptr = a.cache_k_fp4_scales + fp4_sbase0;
+        const uint8_t *vs_ptr = a.cache_v_fp4_scales + fp4_sbase0;
+        int s_off[NV];
+#pragma unroll
+        for (int r = 0; r < NV; r++)
+          s_off[r] = static_cast<int>((head_off + dim0[r]) >> 4);
+
+        auto load_fp4 = [&](const uint8_t *ptr, const uint8_t *sptr,
+                            uint32_t (&dst)[NV], uint8_t (&sdst)[NV]) {
+#pragma unroll
+          for (int r = 0; r < NV; r++)
+          {
+            dst[r] = __ldg(reinterpret_cast<const uint32_t *>(
+                ptr + (NV == 1 ? 0 : (dim0[r] >> 1))));
+            sdst[r] = __ldg(sptr + s_off[r]);
+          }
+        };
+
+        if (full_iters > 0)
+        {
+          uint32_t kraw[NV];
+          uint8_t kscale[NV];
+          load_fp4(k_ptr, ks_ptr, kraw, kscale);
+          for (int iter = 0; iter < full_iters; iter++)
+          {
+            uint32_t vraw[NV];
+            uint8_t vscale[NV];
+            load_fp4(v_ptr, vs_ptr, vraw, vscale);
+
+            float kv[NV][8];
+            float khs[NV];
+#pragma unroll
+            for (int r = 0; r < NV; r++)
+            {
+              fp4_unpack_x8_field(kraw[r], kv[r]);
+              khs[r] = fp4_e4m3_to_f32(kscale[r]) * FP4_HALF_FIELD_SCALE;
+            }
+
+            float w_v[GH];
+#pragma unroll
+            for (int g = 0; g < GH; g++)
+            {
+              float dot = 0.0f;
+#pragma unroll
+              for (int r = 0; r < NV; r++)
+              {
+                float d8 = 0.0f;
+                if (g >= Q_REG_HEADS)
+                {
+                  const int sg = g >= Q_REG_HEADS ? (g - Q_REG_HEADS) : 0;
+                  const float4 q0 = s_q[sg][r][0][sub];
+                  const float4 q1 = s_q[sg][r][1][sub];
+                  d8 = fmaf(q0.x, kv[r][0], d8);
+                  d8 = fmaf(q0.y, kv[r][1], d8);
+                  d8 = fmaf(q0.z, kv[r][2], d8);
+                  d8 = fmaf(q0.w, kv[r][3], d8);
+                  d8 = fmaf(q1.x, kv[r][4], d8);
+                  d8 = fmaf(q1.y, kv[r][5], d8);
+                  d8 = fmaf(q1.z, kv[r][6], d8);
+                  d8 = fmaf(q1.w, kv[r][7], d8);
+                }
+                else
+                {
+                  const int rg = g < Q_REG_HEADS ? g : 0;
+#pragma unroll
+                  for (int k = 0; k < 8; k++)
+                    d8 = fmaf(q_reg[rg][r][k], kv[r][k], d8);
+                }
+                dot = fmaf(khs[r], d8, dot);
+              }
+#pragma unroll
+              for (int offset = LPP / 2; offset > 0; offset >>= 1)
+                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, offset, LPP);
+
+              if (dot > m[g])
+              {
+                const float alpha =
+                    (m[g] == -INFINITY) ? 0.0f : fast_exp2f(m[g] - dot);
+                l[g] = fmaf(l[g], alpha, 1.0f);
+                m[g] = dot;
+#pragma unroll
+                for (int r = 0; r < NV; r++)
+                {
+#pragma unroll
+                  for (int k = 0; k < 8; k++)
+                    acc[g][r][k] *= alpha;
+                }
+                w_v[g] = v_field;
+              }
+              else
+              {
+                const float w =
+                    (dot > -INFINITY) ? fast_exp2f(dot - m[g]) : 0.0f;
+                l[g] += w;
+                w_v[g] = w * v_field;
+              }
+            }
+
+            k_ptr += fp4_row_step;
+            v_ptr += fp4_row_step;
+            ks_ptr += fp4_scale_step;
+            vs_ptr += fp4_scale_step;
+            if (iter + 1 < full_iters)
+              load_fp4(k_ptr, ks_ptr, kraw, kscale);
+
+#pragma unroll
+            for (int r = 0; r < NV; r++)
+            {
+              float vv[8];
+              fp4_unpack_x8_field(vraw[r], vv);
+              const float vhs = fp4_e4m3_to_f32(vscale[r]);
+#pragma unroll
+              for (int g = 0; g < GH; g++)
+              {
+                const float wv = w_v[g] * vhs;
+#pragma unroll
+                for (int k = 0; k < 8; k++)
+                  acc[g][r][k] = fmaf(wv, vv[k], acc[g][r][k]);
+              }
+            }
+          }
+          t += full_iters * STRIDE_POS;
+        }
+
+        if (t <= hi)
+        {
+          uint32_t kraw[NV];
+          uint8_t kscale[NV];
+          uint32_t vraw[NV];
+          uint8_t vscale[NV];
+          load_fp4(k_ptr, ks_ptr, kraw, kscale);
+          load_fp4(v_ptr, vs_ptr, vraw, vscale);
+
+          float kv[NV][8];
+          float khs[NV];
+#pragma unroll
+          for (int r = 0; r < NV; r++)
+          {
+            fp4_unpack_x8_field(kraw[r], kv[r]);
+            khs[r] = fp4_e4m3_to_f32(kscale[r]) * FP4_HALF_FIELD_SCALE;
+          }
+
+          float w_v[GH];
+#pragma unroll
+          for (int g = 0; g < GH; g++)
+          {
+            float dot = 0.0f;
+#pragma unroll
+            for (int r = 0; r < NV; r++)
+            {
+              float d8 = 0.0f;
+              if (g >= Q_REG_HEADS)
+              {
+                const int sg = g >= Q_REG_HEADS ? (g - Q_REG_HEADS) : 0;
+                const float4 q0 = s_q[sg][r][0][sub];
+                const float4 q1 = s_q[sg][r][1][sub];
+                d8 = fmaf(q0.x, kv[r][0], d8);
+                d8 = fmaf(q0.y, kv[r][1], d8);
+                d8 = fmaf(q0.z, kv[r][2], d8);
+                d8 = fmaf(q0.w, kv[r][3], d8);
+                d8 = fmaf(q1.x, kv[r][4], d8);
+                d8 = fmaf(q1.y, kv[r][5], d8);
+                d8 = fmaf(q1.z, kv[r][6], d8);
+                d8 = fmaf(q1.w, kv[r][7], d8);
+              }
+              else
+              {
+                const int rg = g < Q_REG_HEADS ? g : 0;
+#pragma unroll
+                for (int k = 0; k < 8; k++)
+                  d8 = fmaf(q_reg[rg][r][k], kv[r][k], d8);
+              }
+              dot = fmaf(khs[r], d8, dot);
+            }
+#pragma unroll
+            for (int offset = LPP / 2; offset > 0; offset >>= 1)
+              dot += __shfl_xor_sync(slot_mask, dot, offset, LPP);
+
+            if (dot > m[g])
+            {
+              const float alpha =
+                  (m[g] == -INFINITY) ? 0.0f : fast_exp2f(m[g] - dot);
+              l[g] = fmaf(l[g], alpha, 1.0f);
+              m[g] = dot;
+#pragma unroll
+              for (int r = 0; r < NV; r++)
+              {
+#pragma unroll
+                for (int k = 0; k < 8; k++)
+                  acc[g][r][k] *= alpha;
+              }
+              w_v[g] = v_field;
+            }
+            else
+            {
+              const float w = (dot > -INFINITY) ? fast_exp2f(dot - m[g]) : 0.0f;
+              l[g] += w;
+              w_v[g] = w * v_field;
+            }
+          }
+
+#pragma unroll
+          for (int r = 0; r < NV; r++)
+          {
+            float vv[8];
+            fp4_unpack_x8_field(vraw[r], vv);
+            const float vhs = fp4_e4m3_to_f32(vscale[r]);
+#pragma unroll
+            for (int g = 0; g < GH; g++)
+            {
+              const float wv = w_v[g] * vhs;
+#pragma unroll
+              for (int k = 0; k < 8; k++)
+                acc[g][r][k] = fmaf(wv, vv[k], acc[g][r][k]);
+            }
+          }
+        }
+      }
     }
     else
     {
-      // General path: mixed f16/q8, ring wrap, selected_pos, rel_bias, softcap.
+      // General path: mixed f16/q8/fp4, ring wrap, selected_pos, rel_bias, softcap.
       // Every lane group of a warp runs the same loop trips so LPP shuffles stay
       // converged even when a tail position only populates part of the warp.
       for (int base = local_warp * SLOTS; base < span; base += STRIDE_POS)
@@ -2102,6 +2391,10 @@ namespace
         const size_t kv_base =
             static_cast<size_t>(cache_pos) * a.kv_stride + head_off;
         const size_t scale_base = static_cast<size_t>(cache_pos) * scale_stride;
+        const size_t fp4_base =
+            static_cast<size_t>(cache_pos) * fp4_row_bytes + (head_off >> 1);
+        const size_t fp4_sbase =
+            static_cast<size_t>(cache_pos) * fp4_scale_stride;
 
         uint4 kraw[NV];
         uint4 vraw[NV];
@@ -2110,9 +2403,17 @@ namespace
 #pragma unroll
         for (int r = 0; r < NV; r++)
         {
-          const size_t scale_index = scale_base + ((head_off + dim0[r]) >> 5);
-          if (kq8)
+          if (k_mode == KV_MODE_FP4)
           {
+            const uint32_t raw = __ldg(reinterpret_cast<const uint32_t *>(
+                a.cache_k_fp4 + fp4_base + (dim0[r] >> 1)));
+            kraw[r] = make_uint4(raw, 0u, 0u, 0u);
+            kscale[r] = fp4_e4m3_to_f32(__ldg(
+                a.cache_k_fp4_scales + fp4_sbase + ((head_off + dim0[r]) >> 4)));
+          }
+          else if (k_mode == KV_MODE_Q8)
+          {
+            const size_t scale_index = scale_base + ((head_off + dim0[r]) >> 5);
             const uint2 raw = __ldg(reinterpret_cast<const uint2 *>(
                 a.cache_k_q8 + kv_base + dim0[r]));
             kraw[r] = make_uint4(raw.x, raw.y, 0u, 0u);
@@ -2124,8 +2425,17 @@ namespace
                 a.cache_k_f16 + kv_base + dim0[r]));
             kscale[r] = 1.0f;
           }
-          if (vq8)
+          if (v_mode == KV_MODE_FP4)
           {
+            const uint32_t raw = __ldg(reinterpret_cast<const uint32_t *>(
+                a.cache_v_fp4 + fp4_base + (dim0[r] >> 1)));
+            vraw[r] = make_uint4(raw, 0u, 0u, 0u);
+            vscale[r] = fp4_e4m3_to_f32(__ldg(
+                a.cache_v_fp4_scales + fp4_sbase + ((head_off + dim0[r]) >> 4)));
+          }
+          else if (v_mode == KV_MODE_Q8)
+          {
+            const size_t scale_index = scale_base + ((head_off + dim0[r]) >> 5);
             const uint2 raw = __ldg(reinterpret_cast<const uint2 *>(
                 a.cache_v_q8 + kv_base + dim0[r]));
             vraw[r] = make_uint4(raw.x, raw.y, 0u, 0u);
@@ -2143,7 +2453,9 @@ namespace
 #pragma unroll
         for (int r = 0; r < NV; r++)
         {
-          if (kq8)
+          if (k_mode == KV_MODE_FP4)
+            fp4_unpack_x8(kraw[r].x, kscale[r], kv[r]);
+          else if (k_mode == KV_MODE_Q8)
             unpack_q8x8(make_uint2(kraw[r].x, kraw[r].y), kscale[r], kv[r]);
           else
             unpack_f16x8(kraw[r], kv[r]);
@@ -2260,7 +2572,9 @@ namespace
         for (int r = 0; r < NV; r++)
         {
           float vv[8];
-          if (vq8)
+          if (v_mode == KV_MODE_FP4)
+            fp4_unpack_x8(vraw[r].x, vscale[r], vv);
+          else if (v_mode == KV_MODE_Q8)
             unpack_q8x8(make_uint2(vraw[r].x, vraw[r].y), vscale[r], vv);
           else
             unpack_f16x8(vraw[r], vv);
@@ -2398,7 +2712,8 @@ namespace
       const size_t part_row = static_cast<size_t>(h) * a.n_chunks + chunk;
       float *dst = single ? a.out + static_cast<size_t>(h) * a.head_dim
                           : a.part_acc + part_row * a.head_dim;
-      const float scale_out = single ? inv_l : 1.0f;
+      const float acc_field = FAST_FP4 ? FP4_HALF_FIELD_SCALE : 1.0f;
+      const float scale_out = (single ? inv_l : 1.0f) * acc_field;
       const float gate_head_scale =
           (single && a.out_gate != nullptr && a.gate_per_head != 0)
               ? (1.0f / (1.0f + __expf(-a.out_gate[h])))
@@ -2855,6 +3170,10 @@ extern "C"
       const int8_t *__restrict__ cache_v_q8,
       const float *__restrict__ cache_k_scales,
       const float *__restrict__ cache_v_scales,
+      const uint8_t *__restrict__ cache_k_fp4,
+      const uint8_t *__restrict__ cache_v_fp4,
+      const uint8_t *__restrict__ cache_k_fp4_scales,
+      const uint8_t *__restrict__ cache_v_fp4_scales,
       const float *__restrict__ sinks,
       const float *__restrict__ rel_states,
       const float *__restrict__ rel_proj,
@@ -2878,8 +3197,8 @@ extern "C"
     const int kv_head = (h * kv_heads) / n_head;
     const float *qh = q + ((size_t)row * n_head + h) * head_dim;
     float *out_h = out + ((size_t)row * n_head + h) * head_dim;
-    const bool use_q8_k_cache = use_q8_k != 0;
-    const bool use_q8_v_cache = use_q8_v != 0;
+    const int k_mode = use_q8_k;
+    const int v_mode = use_q8_v;
     const bool register_out = head_dim <= blockDim.x;
 
     float out_acc = 0.0f;
@@ -2908,8 +3227,10 @@ extern "C"
     __syncthreads();
 
     // Reusable constants for block-wise indexing. One scale per 32-element
-    // block of the whole row, indexed from the row-wide element index.
+    // block (Q8) or 16-element group (FP4) of the whole row.
     const int scale_stride = kv_stride / 32;
+    const size_t fp4_row_bytes = static_cast<size_t>(kv_stride) >> 1;
+    const size_t fp4_scale_stride = static_cast<size_t>(kv_stride) >> 4;
     const size_t head_block = static_cast<size_t>(kv_head) * head_dim;
 
     const bool use_ring = ring != 0;
@@ -2920,10 +3241,24 @@ extern "C"
       const size_t kv_base =
           static_cast<size_t>(cache_pos) * kv_stride + static_cast<size_t>(kv_head) * head_dim;
       const size_t head_scale_base = static_cast<size_t>(cache_pos) * scale_stride;
+      const size_t fp4_base =
+          static_cast<size_t>(cache_pos) * fp4_row_bytes + (head_block >> 1);
+      const size_t fp4_sbase = static_cast<size_t>(cache_pos) * fp4_scale_stride;
 
       // --- 1. Dot Product (Q @ K) ---
       float dot_part = 0.0f;
-      if (use_q8_k_cache)
+      if (k_mode == KV_MODE_FP4)
+      {
+        const uint8_t *k_fp4 = cache_k_fp4 + fp4_base;
+        for (int d = tid; d < head_dim; d += blockDim.x)
+        {
+          const uint32_t nib = (k_fp4[d >> 1] >> ((d & 1) << 2)) & 0xFu;
+          const float ks =
+              fp4_e4m3_to_f32(cache_k_fp4_scales[fp4_sbase + ((head_block + d) >> 4)]) * 0.5f;
+          dot_part += qh[d] * (fp4_e2m1_x2_to_f32(nib) * ks);
+        }
+      }
+      else if (k_mode == KV_MODE_Q8)
       {
         const int8_t *k_q8 = cache_k_q8 + kv_base;
         for (int d = tid; d < head_dim; d += blockDim.x)
@@ -2993,7 +3328,15 @@ extern "C"
         if (tid < head_dim)
         {
           float v_val;
-          if (use_q8_v_cache)
+          if (v_mode == KV_MODE_FP4)
+          {
+            const uint32_t nib =
+                (cache_v_fp4[fp4_base + (tid >> 1)] >> ((tid & 1) << 2)) & 0xFu;
+            const float vs =
+                fp4_e4m3_to_f32(cache_v_fp4_scales[fp4_sbase + ((head_block + tid) >> 4)]) * 0.5f;
+            v_val = fp4_e2m1_x2_to_f32(nib) * vs;
+          }
+          else if (v_mode == KV_MODE_Q8)
           {
             float v_scale = cache_v_scales[head_scale_base + ((head_block + tid) >> 5)];
             v_val = static_cast<float>(cache_v_q8[kv_base + tid]) * v_scale;
@@ -3010,7 +3353,15 @@ extern "C"
         for (int d = tid; d < head_dim; d += blockDim.x)
         {
           float v_val;
-          if (use_q8_v_cache)
+          if (v_mode == KV_MODE_FP4)
+          {
+            const uint32_t nib =
+                (cache_v_fp4[fp4_base + (d >> 1)] >> ((d & 1) << 2)) & 0xFu;
+            const float vs =
+                fp4_e4m3_to_f32(cache_v_fp4_scales[fp4_sbase + ((head_block + d) >> 4)]) * 0.5f;
+            v_val = fp4_e2m1_x2_to_f32(nib) * vs;
+          }
+          else if (v_mode == KV_MODE_Q8)
           {
             float v_scale = cache_v_scales[head_scale_base + ((head_block + d) >> 5)];
             v_val = static_cast<float>(cache_v_q8[kv_base + d]) * v_scale;
@@ -3486,29 +3837,36 @@ extern "C"
       const bool linear_plain = a.ring == 0 && a.selected_pos == nullptr &&
                                 a.rel_states == nullptr && a.softcap <= 0.0f;
       const int mode =
-          (linear_plain && a.use_q8_k == 0 && a.use_q8_v == 0)
+          (linear_plain && a.use_q8_k == KV_MODE_F16 && a.use_q8_v == KV_MODE_F16)
               ? DECODE_MODE_F16_FAST
-          : (linear_plain && a.use_q8_k != 0 && a.use_q8_v != 0)
+          : (linear_plain && a.use_q8_k == KV_MODE_Q8 && a.use_q8_v == KV_MODE_Q8)
               ? DECODE_MODE_Q8_FAST
+          : (linear_plain && a.use_q8_k == KV_MODE_FP4 && a.use_q8_v == KV_MODE_FP4)
+              ? DECODE_MODE_FP4_FAST
               : DECODE_MODE_GENERAL;
-#define MANTLE_SPLIT_DISPATCH(LPP, NV, GH_VAL)                                 \
-  do                                                                           \
-  {                                                                            \
-    if (mode == DECODE_MODE_F16_FAST)                                          \
-      (void)mantle_launch_pdl(                                                 \
-          stream, split_grid, block, 0,                                        \
-          attention_decode_split_kernel<LPP, NV, GH_VAL, DECODE_MODE_F16_FAST>,\
-          split);                                                              \
-    else if (mode == DECODE_MODE_Q8_FAST)                                      \
-      (void)mantle_launch_pdl(                                                 \
-          stream, split_grid, block, 0,                                        \
-          attention_decode_split_kernel<LPP, NV, GH_VAL, DECODE_MODE_Q8_FAST>, \
-          split);                                                              \
-    else                                                                       \
-      (void)mantle_launch_pdl(                                                 \
-          stream, split_grid, block, 0,                                        \
-          attention_decode_split_kernel<LPP, NV, GH_VAL, DECODE_MODE_GENERAL>, \
-          split);                                                              \
+#define MANTLE_SPLIT_DISPATCH(LPP, NV, GH_VAL)                                  \
+  do                                                                            \
+  {                                                                             \
+    if (mode == DECODE_MODE_F16_FAST)                                           \
+      (void)mantle_launch_pdl(                                                  \
+          stream, split_grid, block, 0,                                         \
+          attention_decode_split_kernel<LPP, NV, GH_VAL, DECODE_MODE_F16_FAST>, \
+          split);                                                               \
+    else if (mode == DECODE_MODE_Q8_FAST)                                       \
+      (void)mantle_launch_pdl(                                                  \
+          stream, split_grid, block, 0,                                         \
+          attention_decode_split_kernel<LPP, NV, GH_VAL, DECODE_MODE_Q8_FAST>,  \
+          split);                                                               \
+    else if (mode == DECODE_MODE_FP4_FAST)                                      \
+      (void)mantle_launch_pdl(                                                  \
+          stream, split_grid, block, 0,                                         \
+          attention_decode_split_kernel<LPP, NV, GH_VAL, DECODE_MODE_FP4_FAST>, \
+          split);                                                               \
+    else                                                                        \
+      (void)mantle_launch_pdl(                                                  \
+          stream, split_grid, block, 0,                                         \
+          attention_decode_split_kernel<LPP, NV, GH_VAL, DECODE_MODE_GENERAL>,  \
+          split);                                                               \
   } while (0)
       if (vectors == 8)
       {
@@ -3852,10 +4210,44 @@ extern "C"
       if (a.ring != 0 && a.pos - a.start + 1 > a.cache_len)
         return cudaErrorInvalidValue;
     }
-    if (a.use_q8_k ? (!a.cache_k_q8 || !a.cache_k_scales) : !a.cache_k_f16)
+    if (a.use_q8_k == KV_MODE_FP4)
+    {
+      if (!a.cache_k_fp4 || !a.cache_k_fp4_scales || (a.kv_stride & 15) != 0)
+        return cudaErrorInvalidValue;
+    }
+    else if (a.use_q8_k == KV_MODE_Q8)
+    {
+      if (!a.cache_k_q8 || !a.cache_k_scales)
+        return cudaErrorInvalidValue;
+    }
+    else if (a.use_q8_k == KV_MODE_F16)
+    {
+      if (!a.cache_k_f16)
+        return cudaErrorInvalidValue;
+    }
+    else
+    {
       return cudaErrorInvalidValue;
-    if (a.use_q8_v ? (!a.cache_v_q8 || !a.cache_v_scales) : !a.cache_v_f16)
+    }
+    if (a.use_q8_v == KV_MODE_FP4)
+    {
+      if (!a.cache_v_fp4 || !a.cache_v_fp4_scales || (a.kv_stride & 15) != 0)
+        return cudaErrorInvalidValue;
+    }
+    else if (a.use_q8_v == KV_MODE_Q8)
+    {
+      if (!a.cache_v_q8 || !a.cache_v_scales)
+        return cudaErrorInvalidValue;
+    }
+    else if (a.use_q8_v == KV_MODE_F16)
+    {
+      if (!a.cache_v_f16)
+        return cudaErrorInvalidValue;
+    }
+    else
+    {
       return cudaErrorInvalidValue;
+    }
     AttnDecodeArgs copy = a;
     copy.gqa = 0;
     attention_decode_launch(copy, stream);
@@ -3952,9 +4344,45 @@ extern "C"
     dim3 grid(nTokens, nHead);
     attention_inner_mixed_cache_f32_batch_kernel<<<grid, block, 0, stream>>>(
         q, cacheKF16, cacheVF16, cacheKQ8, cacheVQ8, cacheKScales, cacheVScales,
+        nullptr, nullptr, nullptr, nullptr,
         sinks, relStates, relProj, out, useQ8K, useQ8V, nTokens, startPos,
         kvStride, headDim, nHead, kvHeads, cacheLen, scale, softcap, window,
         ring, dRel, relExtent);
+    return (int)cudaGetLastError();
+  }
+
+  int mantleCudaAttentionBatchFp4BiasedF32(
+      const float *q, const uint8_t *cacheKFp4, const uint8_t *cacheVFp4,
+      const uint8_t *cacheKScales, const uint8_t *cacheVScales,
+      const float *sinks, const float *relStates, const float *relProj,
+      float *out, int nTokens, int startPos, int kvStride, int headDim,
+      int nHead, int kvHeads, int cacheLen, float scale, float softcap,
+      int window, int ring, int dRel, int relExtent, cudaStream_t stream)
+  {
+    if (!q || !cacheKFp4 || !cacheVFp4 || !cacheKScales || !cacheVScales || !out ||
+        nTokens <= 0 || startPos < 0 || kvStride <= 0 || (kvStride & 15) != 0 ||
+        headDim <= 0 || nHead <= 0 || kvHeads <= 0 || cacheLen <= 0)
+    {
+      return cudaErrorInvalidValue;
+    }
+    if ((relStates != nullptr) != (relProj != nullptr) ||
+        (relStates != nullptr && (dRel <= 0 || relExtent <= 0)))
+    {
+      return cudaErrorInvalidValue;
+    }
+    if (!attention_batch_slots_fit(nTokens, startPos, cacheLen, window, ring))
+    {
+      return cudaErrorInvalidValue;
+    }
+    const int threads = 256;
+    dim3 block(threads);
+    dim3 grid(nTokens, nHead);
+    attention_inner_mixed_cache_f32_batch_kernel<<<grid, block, 0, stream>>>(
+        q, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        cacheKFp4, cacheVFp4, cacheKScales, cacheVScales,
+        sinks, relStates, relProj, out, KV_MODE_FP4, KV_MODE_FP4, nTokens,
+        startPos, kvStride, headDim, nHead, kvHeads, cacheLen, scale, softcap,
+        window, ring, dRel, relExtent);
     return (int)cudaGetLastError();
   }
 

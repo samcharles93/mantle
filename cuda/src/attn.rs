@@ -51,6 +51,58 @@ fn require_i8(
     require(operation, buffer, needed, name)
 }
 
+fn require_u8(
+    operation: &'static str,
+    buffer: &DeviceBuffer,
+    needed: usize,
+    name: &'static str,
+) -> Result<(), CudaError> {
+    if buffer.dtype() != crate::DType::U8 {
+        return Err(CudaError::invalid(
+            operation,
+            format!("{name} must be a u8 buffer, got {:?}", buffer.dtype()),
+        ));
+    }
+    require(operation, buffer, needed, name)
+}
+
+fn check_fp4_head_dim(operation: &'static str, head_dim: usize) -> Result<i32, CudaError> {
+    if !matches!(head_dim, 32 | 64 | 128 | 256 | 512) {
+        return Err(CudaError::invalid(
+            operation,
+            format!("FP4 KV requires head_dim in {{32, 64, 128, 256, 512}}, got {head_dim}"),
+        ));
+    }
+    dim(operation, "head_dim", head_dim)
+}
+
+fn store_fp4_layout(
+    operation: &'static str,
+    q_cache: &DeviceBuffer,
+    scales: &DeviceBuffer,
+    cache_pos: usize,
+    kv_stride: usize,
+) -> Result<(), CudaError> {
+    if !kv_stride.is_multiple_of(16) {
+        return Err(CudaError::invalid(
+            operation,
+            format!("FP4 KV requires kv_stride ({kv_stride}) to be a multiple of 16"),
+        ));
+    }
+    let row_bytes = kv_stride / 2;
+    let row_scales = kv_stride / 16;
+    let q_need = cache_pos
+        .checked_add(1)
+        .and_then(|rows| rows.checked_mul(row_bytes))
+        .ok_or_else(|| CudaError::invalid(operation, "FP4 cache offset overflows"))?;
+    let s_need = cache_pos
+        .checked_add(1)
+        .and_then(|rows| rows.checked_mul(row_scales))
+        .ok_or_else(|| CudaError::invalid(operation, "FP4 scale offset overflows"))?;
+    require_u8(operation, q_cache, q_need, "fp4_cache")?;
+    require_u8(operation, scales, s_need, "fp4_scales")
+}
+
 pub(crate) fn require_f32(
     operation: &'static str,
     buffer: &DeviceBuffer,
@@ -739,6 +791,350 @@ pub fn store_kv_q8_rows(
                 kv_stride_cuda,
                 bpr_cuda,
                 modulo_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Applies the orthogonal per-head Hadamard rotation in place (`forward = true`:
+/// `R(x) = H_d(D * x)`, `forward = false`: `R^T(x) = D * H_d(x)`) across
+/// `n_heads_total` contiguous heads of width `head_dim`.
+pub fn hadamard_heads(
+    cuda: &Cuda,
+    x: &mut DeviceBuffer,
+    n_heads_total: usize,
+    head_dim: usize,
+    forward: bool,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaHadamardHeadsF32";
+    let head_dim_c = check_fp4_head_dim(OP, head_dim)?;
+    let heads_c = dim(OP, "n_heads_total", n_heads_total)?;
+    let elems = n_heads_total
+        .checked_mul(head_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "n_heads_total * head_dim overflows"))?;
+    require_f32(OP, x, elems, "x")?;
+    let x_ptr = x.f32_ptr(OP)?;
+    check(
+        unsafe {
+            ffi::mantleCudaHadamardHeadsF32(
+                x_ptr,
+                heads_c,
+                head_dim_c,
+                i32::from(forward),
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Inverse Hadamard rotation on `[n_head, head_dim]` attention output, fused
+/// with optional sigmoid output gate and optional int8 Q8 quantization for `wo`.
+pub fn hadamard_out_epilogue(
+    cuda: &Cuda,
+    attn: &mut DeviceBuffer,
+    n_head: usize,
+    head_dim: usize,
+    epilogue: Option<AttentionOutEpilogue<'_>>,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaHadamardOutEpilogueF32";
+    let head_dim_c = check_fp4_head_dim(OP, head_dim)?;
+    let n_head_c = dim(OP, "n_head", n_head)?;
+    let q_elems = n_head
+        .checked_mul(head_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "n_head * head_dim overflows"))?;
+    require_f32(OP, attn, q_elems, "attn")?;
+    let (gate_ptr, xq_ptr, xs_ptr, gate_per_head) = match epilogue {
+        Some(epi) => {
+            let gate_ptr = match epi.gate {
+                Some(g) => {
+                    let need = if epi.per_head { n_head } else { q_elems };
+                    require_f32(OP, g, need, "gate")?;
+                    g.f32_const(OP)?
+                }
+                None => std::ptr::null(),
+            };
+            let (xq_ptr, xs_ptr) = match (epi.xq, epi.xs) {
+                (Some(xq), Some(xs)) => {
+                    require_i8(OP, xq, q_elems, "xq")?;
+                    require_f32(OP, xs, q_elems / 32, "xs")?;
+                    (xq.i8_ptr(OP)?, xs.f32_ptr(OP)?)
+                }
+                (None, None) => (std::ptr::null_mut(), std::ptr::null_mut()),
+                _ => {
+                    return Err(CudaError::invalid(
+                        OP,
+                        "xq and xs must both be present or both omitted",
+                    ));
+                }
+            };
+            (gate_ptr, xq_ptr, xs_ptr, i32::from(epi.per_head))
+        }
+        None => (
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        ),
+    };
+    let attn_ptr = attn.f32_ptr(OP)?;
+    check(
+        unsafe {
+            ffi::mantleCudaHadamardOutEpilogueF32(
+                attn_ptr,
+                gate_ptr,
+                xq_ptr,
+                xs_ptr,
+                n_head_c,
+                head_dim_c,
+                gate_per_head,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_kv_pairs_fp4_inner(
+    cuda: &Cuda,
+    k_fp4: &mut DeviceBuffer,
+    k_scales: &mut DeviceBuffer,
+    v_fp4: &mut DeviceBuffer,
+    v_scales: &mut DeviceBuffer,
+    k_src: &DeviceBuffer,
+    v_src: &DeviceBuffer,
+    q_inplace: Option<(&mut DeviceBuffer, usize)>,
+    cache_pos: Option<usize>,
+    dev_meta: Option<(&DeviceBuffer, usize)>,
+    kv_heads: usize,
+    head_dim: usize,
+    kv_stride: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaStoreKVPairsFp4";
+    let check_pos = match (cache_pos, dev_meta) {
+        (Some(pos), None) => pos,
+        (None, Some((_, cache_len))) => cache_len
+            .checked_sub(1)
+            .ok_or_else(|| CudaError::invalid(OP, "cache_len must be > 0"))?,
+        _ => return Err(CudaError::invalid(OP, "invalid cache_pos selector")),
+    };
+    let head_dim_c = check_fp4_head_dim(OP, head_dim)?;
+    let kv_heads_c = dim(OP, "kv_heads", kv_heads)?;
+    let kv_stride_c = dim(OP, "kv_stride", kv_stride)?;
+    if kv_stride < kv_heads * head_dim {
+        return Err(CudaError::invalid(
+            OP,
+            "kv_stride must cover kv_heads * head_dim",
+        ));
+    }
+    store_fp4_layout(OP, k_fp4, k_scales, check_pos, kv_stride)?;
+    store_fp4_layout(OP, v_fp4, v_scales, check_pos, kv_stride)?;
+    require_f32(OP, k_src, kv_stride, "k_src")?;
+    require_f32(OP, v_src, kv_stride, "v_src")?;
+    let (q_ptr, n_head_q_c) = match q_inplace {
+        Some((q_buf, n_head_q)) => {
+            let q_elems = n_head_q
+                .checked_mul(head_dim)
+                .ok_or_else(|| CudaError::invalid(OP, "n_head_q * head_dim overflows"))?;
+            require_f32(OP, q_buf, q_elems, "q_inplace")?;
+            (q_buf.f32_ptr(OP)?, dim(OP, "n_head_q", n_head_q)?)
+        }
+        None => (std::ptr::null_mut(), 0),
+    };
+    let k_fp4_ptr = k_fp4.u8_ptr(OP)?;
+    let k_scales_ptr = k_scales.u8_ptr(OP)?;
+    let v_fp4_ptr = v_fp4.u8_ptr(OP)?;
+    let v_scales_ptr = v_scales.u8_ptr(OP)?;
+    let k_src_ptr = k_src.f32_const(OP)?;
+    let v_src_ptr = v_src.f32_const(OP)?;
+    let status = match (cache_pos, dev_meta) {
+        (None, Some((step_meta, cache_len))) => {
+            let pos_ptr = step_meta.i32_const_at(OP, 1)?;
+            let cache_len_c = dim(OP, "cache_len", cache_len)?;
+            unsafe {
+                ffi::mantleCudaStoreKVPairsFp4Dev(
+                    k_fp4_ptr,
+                    k_scales_ptr,
+                    v_fp4_ptr,
+                    v_scales_ptr,
+                    k_src_ptr,
+                    v_src_ptr,
+                    q_ptr,
+                    pos_ptr,
+                    cache_len_c,
+                    kv_heads_c,
+                    n_head_q_c,
+                    head_dim_c,
+                    kv_stride_c,
+                    cuda.stream,
+                )
+            }
+        }
+        (Some(pos), None) => {
+            let cache_pos_c = crate::count(OP, "cache_pos", pos)?;
+            unsafe {
+                ffi::mantleCudaStoreKVPairsFp4(
+                    k_fp4_ptr,
+                    k_scales_ptr,
+                    v_fp4_ptr,
+                    v_scales_ptr,
+                    k_src_ptr,
+                    v_src_ptr,
+                    q_ptr,
+                    cache_pos_c,
+                    kv_heads_c,
+                    n_head_q_c,
+                    head_dim_c,
+                    kv_stride_c,
+                    cuda.stream,
+                )
+            }
+        }
+        _ => unreachable!(),
+    };
+    check(status, OP)
+}
+
+/// Hadamard-rotates and quantizes a single-token K/V pair to FP4 (E2M1 + E4M3
+/// per-16 scales), optionally rotating `q_inplace` in the same launch.
+#[allow(clippy::too_many_arguments)]
+pub fn store_kv_pairs_fp4(
+    cuda: &Cuda,
+    k_fp4: &mut DeviceBuffer,
+    k_scales: &mut DeviceBuffer,
+    v_fp4: &mut DeviceBuffer,
+    v_scales: &mut DeviceBuffer,
+    k_src: &DeviceBuffer,
+    v_src: &DeviceBuffer,
+    q_inplace: Option<(&mut DeviceBuffer, usize)>,
+    cache_pos: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    kv_stride: usize,
+) -> Result<(), CudaError> {
+    store_kv_pairs_fp4_inner(
+        cuda,
+        k_fp4,
+        k_scales,
+        v_fp4,
+        v_scales,
+        k_src,
+        v_src,
+        q_inplace,
+        Some(cache_pos),
+        None,
+        kv_heads,
+        head_dim,
+        kv_stride,
+    )
+}
+
+/// Device-position (`step_meta[1] % cache_len`) variant of [`store_kv_pairs_fp4`]
+/// for whole-token CUDA graph capture.
+#[allow(clippy::too_many_arguments)]
+pub fn store_kv_pairs_fp4_dev(
+    cuda: &Cuda,
+    k_fp4: &mut DeviceBuffer,
+    k_scales: &mut DeviceBuffer,
+    v_fp4: &mut DeviceBuffer,
+    v_scales: &mut DeviceBuffer,
+    k_src: &DeviceBuffer,
+    v_src: &DeviceBuffer,
+    q_inplace: Option<(&mut DeviceBuffer, usize)>,
+    step_meta: &DeviceBuffer,
+    cache_len: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    kv_stride: usize,
+) -> Result<(), CudaError> {
+    store_kv_pairs_fp4_inner(
+        cuda,
+        k_fp4,
+        k_scales,
+        v_fp4,
+        v_scales,
+        k_src,
+        v_src,
+        q_inplace,
+        None,
+        Some((step_meta, cache_len)),
+        kv_heads,
+        head_dim,
+        kv_stride,
+    )
+}
+
+/// Hadamard-rotates and quantizes rows `row0..n_rows` of K and V into an FP4
+/// cache in one launch.
+#[allow(clippy::too_many_arguments)]
+pub fn store_kv_fp4_rows(
+    cuda: &Cuda,
+    k_fp4: &mut DeviceBuffer,
+    k_scales: &mut DeviceBuffer,
+    v_fp4: &mut DeviceBuffer,
+    v_scales: &mut DeviceBuffer,
+    k: &DeviceBuffer,
+    v: &DeviceBuffer,
+    start_pos: usize,
+    row0: usize,
+    n_rows: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    kv_stride: usize,
+    modulo_len: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaStoreKVFp4Rows";
+    if n_rows <= row0 || n_rows - row0 > modulo_len {
+        return Err(CudaError::invalid(
+            OP,
+            format!("invalid rows: row0={row0}, n_rows={n_rows}, modulo_len={modulo_len}"),
+        ));
+    }
+    let head_dim_c = check_fp4_head_dim(OP, head_dim)?;
+    let kv_heads_c = dim(OP, "kv_heads", kv_heads)?;
+    let kv_stride_c = dim(OP, "kv_stride", kv_stride)?;
+    if kv_stride < kv_heads * head_dim {
+        return Err(CudaError::invalid(
+            OP,
+            "kv_stride must cover kv_heads * head_dim",
+        ));
+    }
+    store_fp4_layout(OP, k_fp4, k_scales, modulo_len - 1, kv_stride)?;
+    store_fp4_layout(OP, v_fp4, v_scales, modulo_len - 1, kv_stride)?;
+    let row_elems = n_rows
+        .checked_mul(kv_stride)
+        .ok_or_else(|| CudaError::invalid(OP, "n_rows * kv_stride overflows"))?;
+    require_f32(OP, k, row_elems, "k")?;
+    require_f32(OP, v, row_elems, "v")?;
+    let start_pos_c = crate::count(OP, "start_pos", start_pos)?;
+    let row0_c = crate::count(OP, "row0", row0)?;
+    let n_rows_c = dim(OP, "n_rows", n_rows)?;
+    let modulo_c = dim(OP, "modulo_len", modulo_len)?;
+    let k_fp4_ptr = k_fp4.u8_ptr(OP)?;
+    let k_scales_ptr = k_scales.u8_ptr(OP)?;
+    let v_fp4_ptr = v_fp4.u8_ptr(OP)?;
+    let v_scales_ptr = v_scales.u8_ptr(OP)?;
+    let k_ptr = k.f32_const(OP)?;
+    let v_ptr = v.f32_const(OP)?;
+    check(
+        unsafe {
+            ffi::mantleCudaStoreKVFp4Rows(
+                k_fp4_ptr,
+                k_scales_ptr,
+                v_fp4_ptr,
+                v_scales_ptr,
+                k_ptr,
+                v_ptr,
+                start_pos_c,
+                row0_c,
+                n_rows_c,
+                kv_heads_c,
+                head_dim_c,
+                kv_stride_c,
+                modulo_c,
                 cuda.stream,
             )
         },
@@ -1661,6 +2057,311 @@ fn launch_prefill_q8(
     )
 }
 
+/// Staging for [`attention_prefill_fp4_ring`]: rotated FP4 chunk rows and
+/// their dequantized `f32` expansion in rotated space.
+pub struct Fp4ChunkStaging {
+    k_fp4: DeviceBuffer,
+    k_scales: DeviceBuffer,
+    v_fp4: DeviceBuffer,
+    v_scales: DeviceBuffer,
+    k: DeviceBuffer,
+    v: DeviceBuffer,
+}
+
+impl Fp4ChunkStaging {
+    /// Room for `rows` rows of up to `max_kv_stride` values.
+    pub fn new(cuda: &Cuda, rows: usize, max_kv_stride: usize) -> Result<Self, CudaError> {
+        const OP: &str = "Fp4ChunkStaging::new";
+        let elems = rows
+            .checked_mul(max_kv_stride)
+            .ok_or_else(|| CudaError::invalid(OP, "rows * max_kv_stride overflows"))?;
+        let packed = rows * max_kv_stride.div_ceil(2);
+        let scales = rows * max_kv_stride.div_ceil(16);
+        Ok(Self {
+            k_fp4: cuda.alloc_u8(packed)?,
+            k_scales: cuda.alloc_u8(scales)?,
+            v_fp4: cuda.alloc_u8(packed)?,
+            v_scales: cuda.alloc_u8(scales)?,
+            k: cuda.alloc_f32(elems)?,
+            v: cuda.alloc_f32(elems)?,
+        })
+    }
+}
+
+/// An FP4 cache as the prefill and decode kernels read it.
+pub(crate) struct Fp4CacheView<'a> {
+    pub k: &'a DeviceBuffer,
+    pub v: &'a DeviceBuffer,
+    pub k_scales: &'a DeviceBuffer,
+    pub v_scales: &'a DeviceBuffer,
+    pub cache_len: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_prefill_fp4(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    chunk: Option<(&DeviceBuffer, &DeviceBuffer)>,
+    cache: &Fp4CacheView<'_>,
+    out: &mut DeviceBuffer,
+    n: usize,
+    start_pos: usize,
+    kv_stride: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    scale: f32,
+    softcap: f32,
+    window: usize,
+    bias: PrefillBias<'_>,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaAttentionPrefillFp4";
+    let Fp4CacheView {
+        k: cache_k,
+        v: cache_v,
+        k_scales,
+        v_scales,
+        cache_len,
+    } = *cache;
+    let q_elems = n
+        .checked_mul(n_head)
+        .and_then(|value| value.checked_mul(head_dim))
+        .ok_or_else(|| CudaError::invalid(OP, "query shape overflows"))?;
+    require_f32(OP, q, q_elems, "q")?;
+    require_f32(OP, out, q_elems, "out")?;
+    if cache_len == 0 {
+        return Err(CudaError::invalid(OP, "cache_len must be positive"));
+    }
+    store_fp4_layout(OP, cache_k, k_scales, cache_len - 1, kv_stride)?;
+    store_fp4_layout(OP, cache_v, v_scales, cache_len - 1, kv_stride)?;
+    if kv_stride < kv_heads * head_dim {
+        return Err(CudaError::invalid(
+            OP,
+            "kv_stride must cover kv_heads * head_dim",
+        ));
+    }
+    if !attention_prefill_f16_supported(cuda, head_dim, n_head, kv_heads)? {
+        return Err(CudaError::invalid(
+            OP,
+            "head layout is not supported by the prefill kernel on this device",
+        ));
+    }
+    let (k_new, v_new) = match chunk {
+        Some((k, v)) => {
+            let row_elems = n
+                .checked_mul(kv_stride)
+                .ok_or_else(|| CudaError::invalid(OP, "n * kv_stride overflows"))?;
+            require_f32(OP, k, row_elems, "k_new")?;
+            require_f32(OP, v, row_elems, "v_new")?;
+            (k.f32_const(OP)?, v.f32_const(OP)?)
+        }
+        None => (std::ptr::null(), std::ptr::null()),
+    };
+    let (sinks_ptr, rel_ptr, rel_extent) = bias.pointers(OP, n, n_head)?;
+    let n_cuda = dim(OP, "n", n)?;
+    let start_cuda = crate::count(OP, "start_pos", start_pos)?;
+    let kv_stride_cuda = dim(OP, "kv_stride", kv_stride)?;
+    let head_dim_cuda = check_fp4_head_dim(OP, head_dim)?;
+    let n_head_cuda = dim(OP, "n_head", n_head)?;
+    let kv_heads_cuda = dim(OP, "kv_heads", kv_heads)?;
+    let cache_len_cuda = dim(OP, "cache_len", cache_len)?;
+    let window_cuda = crate::count(OP, "window", window)?;
+    let q_ptr = q.f32_const(OP)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    let cache_k_ptr = cache_k.u8_const(OP)?;
+    let cache_v_ptr = cache_v.u8_const(OP)?;
+    let k_scales_ptr = k_scales.u8_const(OP)?;
+    let v_scales_ptr = v_scales.u8_const(OP)?;
+    check(
+        unsafe {
+            ffi::mantleCudaAttentionPrefillFp4(
+                q_ptr,
+                k_new,
+                v_new,
+                cache_k_ptr,
+                cache_v_ptr,
+                k_scales_ptr,
+                v_scales_ptr,
+                out_ptr,
+                n_cuda,
+                start_cuda,
+                kv_stride_cuda,
+                head_dim_cuda,
+                n_head_cuda,
+                kv_heads_cuda,
+                cache_len_cuda,
+                scale,
+                softcap,
+                window_cuda,
+                sinks_ptr,
+                rel_ptr,
+                rel_extent,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Prefill attention over an FP4 KV cache (rotated query `q` in, rotated `out` out).
+#[allow(clippy::too_many_arguments)]
+pub fn attention_prefill_fp4(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    cache_k: &DeviceBuffer,
+    cache_v: &DeviceBuffer,
+    k_scales: &DeviceBuffer,
+    v_scales: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    n: usize,
+    start_pos: usize,
+    kv_stride: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    cache_len: usize,
+    scale: f32,
+    softcap: f32,
+    window: usize,
+    bias: PrefillBias<'_>,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaAttentionPrefillFp4";
+    if start_pos.saturating_add(n) > cache_len {
+        return Err(CudaError::invalid(
+            OP,
+            format!(
+                "chunk [{start_pos}, {}) does not fit cache_len {cache_len}; use attention_prefill_fp4_ring",
+                start_pos.saturating_add(n)
+            ),
+        ));
+    }
+    let cache = Fp4CacheView {
+        k: cache_k,
+        v: cache_v,
+        k_scales,
+        v_scales,
+        cache_len,
+    };
+    launch_prefill_fp4(
+        cuda, q, None, &cache, out, n, start_pos, kv_stride, head_dim, n_head, kv_heads, scale,
+        softcap, window, bias,
+    )
+}
+
+/// [`attention_prefill_fp4`] for a chunk that wraps a sliding-window ring.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_prefill_fp4_ring(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    k_new: &DeviceBuffer,
+    v_new: &DeviceBuffer,
+    cache_k: &mut DeviceBuffer,
+    cache_v: &mut DeviceBuffer,
+    k_scales: &mut DeviceBuffer,
+    v_scales: &mut DeviceBuffer,
+    staging: &mut Fp4ChunkStaging,
+    out: &mut DeviceBuffer,
+    n: usize,
+    start_pos: usize,
+    kv_stride: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    cache_len: usize,
+    scale: f32,
+    softcap: f32,
+    window: usize,
+    bias: PrefillBias<'_>,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaDequantKVFp4Rows";
+    check_prefill_ring(OP, n, start_pos, cache_len, window)?;
+    let row_elems = n
+        .checked_mul(kv_stride)
+        .ok_or_else(|| CudaError::invalid(OP, "n * kv_stride overflows"))?;
+    require_f32(OP, &staging.k, row_elems, "staging k")?;
+    require_f32(OP, &staging.v, row_elems, "staging v")?;
+    store_kv_fp4_rows(
+        cuda,
+        &mut staging.k_fp4,
+        &mut staging.k_scales,
+        &mut staging.v_fp4,
+        &mut staging.v_scales,
+        k_new,
+        v_new,
+        0,
+        0,
+        n,
+        kv_heads,
+        head_dim,
+        kv_stride,
+        n,
+    )?;
+    let n_cuda = dim(OP, "n", n)?;
+    let kv_stride_cuda = dim(OP, "kv_stride", kv_stride)?;
+    let kf = staging.k_fp4.u8_const(OP)?;
+    let ks = staging.k_scales.u8_const(OP)?;
+    let vf = staging.v_fp4.u8_const(OP)?;
+    let vs = staging.v_scales.u8_const(OP)?;
+    let k_out = staging.k.f32_ptr(OP)?;
+    let v_out = staging.v.f32_ptr(OP)?;
+    check(
+        unsafe {
+            ffi::mantleCudaDequantKVFp4Rows(
+                kf,
+                ks,
+                vf,
+                vs,
+                k_out,
+                v_out,
+                n_cuda,
+                kv_stride_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )?;
+    let cache = Fp4CacheView {
+        k: cache_k,
+        v: cache_v,
+        k_scales,
+        v_scales,
+        cache_len,
+    };
+    launch_prefill_fp4(
+        cuda,
+        q,
+        Some((&staging.k, &staging.v)),
+        &cache,
+        out,
+        n,
+        start_pos,
+        kv_stride,
+        head_dim,
+        n_head,
+        kv_heads,
+        scale,
+        softcap,
+        window,
+        bias,
+    )?;
+    store_kv_fp4_rows(
+        cuda,
+        cache_k,
+        k_scales,
+        cache_v,
+        v_scales,
+        k_new,
+        v_new,
+        start_pos,
+        n.saturating_sub(cache_len),
+        n,
+        kv_heads,
+        head_dim,
+        kv_stride,
+        cache_len,
+    )
+}
+
 /// First position a batched row reads.
 ///
 /// This is the kernel's own `start` expression, not a restatement of it: a row
@@ -2252,6 +2953,130 @@ pub(crate) fn attention_decode_mixed_biased_impl(
     q_offset: usize,
     out_offset: usize,
 ) -> Result<(), CudaError> {
+    attention_decode_dispatch_impl(
+        cuda,
+        q,
+        out,
+        splits,
+        cache_k_f16,
+        cache_v_f16,
+        cache_k_q8,
+        cache_v_q8,
+        cache_k_scales,
+        cache_v_scales,
+        None,
+        use_q8_k,
+        use_q8_v,
+        pos_start,
+        dev_meta,
+        kv_stride,
+        head_dim,
+        n_head,
+        kv_heads,
+        cache_len,
+        blocks_per_row,
+        ring,
+        scale,
+        softcap,
+        extras,
+        epilogue,
+        selected_pos,
+        key_valid,
+        q_offset,
+        out_offset,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attention_decode_fp4_opts(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    q_offset: usize,
+    out: &mut DeviceBuffer,
+    out_offset: usize,
+    splits: &mut AttentionSplits,
+    cache: Fp4CacheView<'_>,
+    pos_start: Option<(usize, usize)>,
+    dev_meta: Option<(&DeviceBuffer, usize, usize)>,
+    kv_stride: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    ring: bool,
+    scale: f32,
+    softcap: f32,
+    extras: AttentionBiasInputs<'_>,
+    selected_pos: Option<SelectedRows<'_>>,
+    key_valid: Option<&DeviceBuffer>,
+) -> Result<(), CudaError> {
+    let cache_len = cache.cache_len;
+    attention_decode_dispatch_impl(
+        cuda,
+        q,
+        out,
+        splits,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(cache),
+        false,
+        false,
+        pos_start,
+        dev_meta,
+        kv_stride,
+        head_dim,
+        n_head,
+        kv_heads,
+        cache_len,
+        0,
+        ring,
+        scale,
+        softcap,
+        extras,
+        None,
+        selected_pos,
+        key_valid,
+        q_offset,
+        out_offset,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attention_decode_dispatch_impl(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    splits: &mut AttentionSplits,
+    cache_k_f16: Option<&DeviceBuffer>,
+    cache_v_f16: Option<&DeviceBuffer>,
+    cache_k_q8: Option<&DeviceBuffer>,
+    cache_v_q8: Option<&DeviceBuffer>,
+    cache_k_scales: Option<&DeviceBuffer>,
+    cache_v_scales: Option<&DeviceBuffer>,
+    fp4: Option<Fp4CacheView<'_>>,
+    use_q8_k: bool,
+    use_q8_v: bool,
+    pos_start: Option<(usize, usize)>,
+    dev_meta: Option<(&DeviceBuffer, usize, usize)>,
+    kv_stride: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    cache_len: usize,
+    blocks_per_row: usize,
+    ring: bool,
+    scale: f32,
+    softcap: f32,
+    extras: AttentionBiasInputs<'_>,
+    epilogue: Option<AttentionOutEpilogue<'_>>,
+    selected_pos: Option<SelectedRows<'_>>,
+    key_valid: Option<&DeviceBuffer>,
+    q_offset: usize,
+    out_offset: usize,
+) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaAttentionDecodeMixedBiasedF32";
     let q_elems = n_head
         .checked_mul(head_dim)
@@ -2405,22 +3230,74 @@ pub(crate) fn attention_decode_mixed_biased_impl(
         None => (0, 0),
     };
     let has_epilogue = !out_gate_ptr.is_null() || !out_xq_ptr.is_null();
-    let use_args_struct =
-        has_epilogue || !selected_pos_ptr.is_null() || q_offset > 0 || out_offset > 0;
-    let sides = CacheSides {
-        cache_k_f16,
-        cache_v_f16,
-        cache_k_q8,
-        cache_v_q8,
-        cache_k_scales,
-        cache_v_scales,
-        use_q8_k,
-        use_q8_v,
-    };
-    check_mixed_sides(OP, &sides, cache_len, kv_stride, blocks_per_row)?;
+    let use_args_struct = fp4.is_some()
+        || has_epilogue
+        || !selected_pos_ptr.is_null()
+        || q_offset > 0
+        || out_offset > 0;
+    let (kf16, vf16, kq8, vq8, ksc, vsc, kfp4, vfp4, kfp4s, vfp4s, k_mode, v_mode) =
+        if let Some(fp4_cache) = fp4 {
+            if cache_len == 0 {
+                return Err(CudaError::invalid(OP, "cache_len must be positive"));
+            }
+            store_fp4_layout(
+                OP,
+                fp4_cache.k,
+                fp4_cache.k_scales,
+                cache_len - 1,
+                kv_stride,
+            )?;
+            store_fp4_layout(
+                OP,
+                fp4_cache.v,
+                fp4_cache.v_scales,
+                cache_len - 1,
+                kv_stride,
+            )?;
+            (
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                fp4_cache.k.u8_const(OP)?,
+                fp4_cache.v.u8_const(OP)?,
+                fp4_cache.k_scales.u8_const(OP)?,
+                fp4_cache.v_scales.u8_const(OP)?,
+                2i32,
+                2i32,
+            )
+        } else {
+            let sides = CacheSides {
+                cache_k_f16,
+                cache_v_f16,
+                cache_k_q8,
+                cache_v_q8,
+                cache_k_scales,
+                cache_v_scales,
+                use_q8_k,
+                use_q8_v,
+            };
+            check_mixed_sides(OP, &sides, cache_len, kv_stride, blocks_per_row)?;
+            let (kf16, vf16, kq8, vq8, ksc, vsc) = mixed_ptrs(OP, &sides)?;
+            (
+                kf16,
+                vf16,
+                kq8,
+                vq8,
+                ksc,
+                vsc,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                i32::from(use_q8_k),
+                i32::from(use_q8_v),
+            )
+        };
     splits.require_room(OP, n_head, head_dim, n_chunks)?;
     let (part_acc, part_m, part_l) = splits.pointers(OP)?;
-    let (kf16, vf16, kq8, vq8, ksc, vsc) = mixed_ptrs(OP, &sides)?;
     let kv_stride_cuda = dim(OP, "kv_stride", kv_stride)?;
     let head_dim_cuda = dim(OP, "head_dim", head_dim)?;
     let n_head_cuda = dim(OP, "n_head", n_head)?;
@@ -2476,8 +3353,8 @@ pub(crate) fn attention_decode_mixed_biased_impl(
             cache_len: cache_len_cuda,
             scale,
             softcap,
-            use_q8_k: i32::from(use_q8_k),
-            use_q8_v: i32::from(use_q8_v),
+            use_q8_k: k_mode,
+            use_q8_v: v_mode,
             n_chunks: n_chunks_cuda,
             gqa: 0,
             ring: i32::from(ring),
@@ -2498,6 +3375,10 @@ pub(crate) fn attention_decode_mixed_biased_impl(
             selected_stride: crate::count(OP, "stride", stride)?,
             sel_len_base: sel_len_base_c,
             sel_mod: sel_mod_c,
+            cache_k_fp4: kfp4,
+            cache_v_fp4: vfp4,
+            cache_k_fp4_scales: kfp4s,
+            cache_v_fp4_scales: vfp4s,
         };
         // SAFETY: all pointers inside `args` cover their validated shapes and the stream is live.
         let status =
@@ -3274,6 +4155,102 @@ pub fn attention_batch_mixed_biased(
     )
 }
 
+/// Batched decode attention over an FP4 KV cache (rotated `q` in, rotated `out` out).
+#[allow(clippy::too_many_arguments)]
+pub fn attention_batch_fp4_biased(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    cache_k_fp4: &DeviceBuffer,
+    cache_v_fp4: &DeviceBuffer,
+    cache_k_scales: &DeviceBuffer,
+    cache_v_scales: &DeviceBuffer,
+    n_tokens: usize,
+    start_pos: usize,
+    kv_stride: usize,
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    cache_len: usize,
+    scale: f32,
+    softcap: f32,
+    window: usize,
+    ring: bool,
+    extras: AttentionBiasInputs<'_>,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaAttentionBatchFp4BiasedF32";
+    let q_elems = n_tokens
+        .checked_mul(n_head)
+        .and_then(|value| value.checked_mul(head_dim))
+        .ok_or_else(|| CudaError::invalid(OP, "query shape overflows"))?;
+    require_f32(OP, q, q_elems, "q")?;
+    require_f32(OP, out, q_elems, "out")?;
+    if kv_stride < kv_heads * head_dim {
+        return Err(CudaError::invalid(
+            OP,
+            "kv_stride must cover kv_heads * head_dim",
+        ));
+    }
+    if cache_len == 0 {
+        return Err(CudaError::invalid(OP, "cache_len must be positive"));
+    }
+    store_fp4_layout(OP, cache_k_fp4, cache_k_scales, cache_len - 1, kv_stride)?;
+    store_fp4_layout(OP, cache_v_fp4, cache_v_scales, cache_len - 1, kv_stride)?;
+    let (sinks_ptr, rel_states_ptr, rel_proj_ptr, d_rel_c, extent_c) =
+        check_bias_inputs(OP, extras, n_tokens, n_head)?;
+    check_ring(
+        OP,
+        ring,
+        window_start(start_pos, window),
+        last_position(OP, start_pos, n_tokens)?,
+        cache_len,
+    )?;
+    let n_tokens_cuda = dim(OP, "n_tokens", n_tokens)?;
+    let start_cuda = crate::count(OP, "start_pos", start_pos)?;
+    let kv_stride_cuda = dim(OP, "kv_stride", kv_stride)?;
+    let head_dim_cuda = check_fp4_head_dim(OP, head_dim)?;
+    let n_head_cuda = dim(OP, "n_head", n_head)?;
+    let kv_heads_cuda = dim(OP, "kv_heads", kv_heads)?;
+    let cache_len_cuda = dim(OP, "cache_len", cache_len)?;
+    let window_cuda = crate::count(OP, "window", window)?;
+    let q_ptr = q.f32_const(OP)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    let kf_ptr = cache_k_fp4.u8_const(OP)?;
+    let vf_ptr = cache_v_fp4.u8_const(OP)?;
+    let ks_ptr = cache_k_scales.u8_const(OP)?;
+    let vs_ptr = cache_v_scales.u8_const(OP)?;
+    check(
+        unsafe {
+            ffi::mantleCudaAttentionBatchFp4BiasedF32(
+                q_ptr,
+                kf_ptr,
+                vf_ptr,
+                ks_ptr,
+                vs_ptr,
+                sinks_ptr,
+                rel_states_ptr,
+                rel_proj_ptr,
+                out_ptr,
+                n_tokens_cuda,
+                start_cuda,
+                kv_stride_cuda,
+                head_dim_cuda,
+                n_head_cuda,
+                kv_heads_cuda,
+                cache_len_cuda,
+                scale,
+                softcap,
+                window_cuda,
+                i32::from(ring),
+                d_rel_c,
+                extent_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Batched decode attention over mixed f16/Q8 caches.
 ///
 /// See [`attention_inner_f16_cache`] for `ring`.
@@ -3983,6 +4960,502 @@ mod tests {
                 "Q8 selected_pos epilogue xs mismatch"
             );
             assert_eq!(got_xq_h, want_xq_h, "Q8 selected_pos epilogue xq mismatch");
+        }
+    }
+
+    #[test]
+    fn hadamard_heads_involution_and_orthogonality() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        for &head_dim in &[32usize, 64, 128, 256, 512] {
+            let n_heads = 5usize;
+            let len = n_heads * head_dim;
+            let q: Vec<f32> = (0..len)
+                .map(|i| (((i * 37 + 11) % 97) as f32 - 48.0) * 0.07)
+                .collect();
+            let k: Vec<f32> = (0..len)
+                .map(|i| (((i * 53 + 29) % 89) as f32 - 44.0) * 0.09)
+                .collect();
+
+            let mut q_dev = cuda.alloc_from(&q).expect("alloc q");
+            let mut k_dev = cuda.alloc_from(&k).expect("alloc k");
+            hadamard_heads(&cuda, &mut q_dev, n_heads, head_dim, true).expect("fwd q");
+            hadamard_heads(&cuda, &mut k_dev, n_heads, head_dim, true).expect("fwd k");
+
+            let mut q_rot = vec![0.0f32; len];
+            let mut k_rot = vec![0.0f32; len];
+            q_dev.download(&cuda, &mut q_rot).expect("dl q_rot");
+            k_dev.download(&cuda, &mut k_rot).expect("dl k_rot");
+
+            // Orthogonality: <R(q), R(k)> == <q, k> per head, and R(q) != q.
+            for h in 0..n_heads {
+                let off = h * head_dim;
+                let dot_orig: f32 = (0..head_dim).map(|d| q[off + d] * k[off + d]).sum();
+                let dot_rot: f32 = (0..head_dim).map(|d| q_rot[off + d] * k_rot[off + d]).sum();
+                assert!(
+                    (dot_orig - dot_rot).abs() < 1e-3,
+                    "head_dim={head_dim} h={h} dot mismatch: orig={dot_orig} rot={dot_rot}"
+                );
+            }
+            assert!(
+                max_diff(&q_rot, &q) > 0.5,
+                "head_dim={head_dim} rotation was unexpectedly near-identity"
+            );
+
+            // Involution: R^T(R(q)) == q.
+            hadamard_heads(&cuda, &mut q_dev, n_heads, head_dim, false).expect("inv q");
+            let mut q_back = vec![0.0f32; len];
+            q_dev.download(&cuda, &mut q_back).expect("dl q_back");
+            let roundtrip = max_diff(&q_back, &q);
+            assert!(
+                roundtrip < 1e-5,
+                "head_dim={head_dim} roundtrip error {roundtrip} >= 1e-5"
+            );
+        }
+    }
+
+    #[test]
+    fn hadamard_out_epilogue_matches_separate_gate_and_quant() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        for &head_dim in &[32usize, 64, 128, 256, 512] {
+            let n_head = 6usize;
+            let q_dim = n_head * head_dim;
+            let blocks = q_dim / 32;
+            let attn_init: Vec<f32> = (0..q_dim)
+                .map(|i| (((i * 29 + 7) % 101) as f32 - 50.0) * 0.05)
+                .collect();
+            for per_head in [false, true] {
+                let gate_len = if per_head { n_head } else { q_dim };
+                let gate: Vec<f32> = (0..gate_len)
+                    .map(|i| (((i * 17 + 3) % 41) as f32 - 20.0) * 0.15)
+                    .collect();
+                let gate_dev = cuda.alloc_from(&gate).expect("gate");
+
+                let mut ref_attn = cuda.alloc_from(&attn_init).expect("ref attn");
+                let mut ref_xq = cuda.alloc_i8(q_dim).expect("ref xq");
+                let mut ref_xs = cuda.alloc_f32(blocks).expect("ref xs");
+                hadamard_heads(&cuda, &mut ref_attn, n_head, head_dim, false).expect("inv");
+                attn_gate_scale_quant(
+                    &cuda,
+                    &mut ref_attn,
+                    &gate_dev,
+                    1,
+                    q_dim,
+                    n_head,
+                    head_dim,
+                    per_head,
+                    Some(QuantTarget {
+                        xq: &mut ref_xq,
+                        xs: &mut ref_xs,
+                        cols: q_dim,
+                    }),
+                )
+                .expect("ref gate quant");
+
+                let mut got_attn = cuda.alloc_from(&attn_init).expect("got attn");
+                let mut got_xq = cuda.alloc_i8(q_dim).expect("got xq");
+                let mut got_xs = cuda.alloc_f32(blocks).expect("got xs");
+                hadamard_out_epilogue(
+                    &cuda,
+                    &mut got_attn,
+                    n_head,
+                    head_dim,
+                    Some(AttentionOutEpilogue {
+                        gate: Some(&gate_dev),
+                        per_head,
+                        xq: Some(&mut got_xq),
+                        xs: Some(&mut got_xs),
+                    }),
+                )
+                .expect("fused epilogue");
+
+                let mut want_a = vec![0.0f32; q_dim];
+                let mut got_a = vec![0.0f32; q_dim];
+                let mut want_xs = vec![0.0f32; blocks];
+                let mut got_xs_h = vec![0.0f32; blocks];
+                let mut want_xq = vec![0i8; q_dim];
+                let mut got_xq_h = vec![0i8; q_dim];
+                ref_attn.download(&cuda, &mut want_a).unwrap();
+                got_attn.download(&cuda, &mut got_a).unwrap();
+                ref_xs.download(&cuda, &mut want_xs).unwrap();
+                got_xs.download(&cuda, &mut got_xs_h).unwrap();
+                ref_xq.download_i8(&cuda, &mut want_xq).unwrap();
+                got_xq.download_i8(&cuda, &mut got_xq_h).unwrap();
+                assert!(
+                    max_diff(&got_a, &want_a) < 1e-5,
+                    "hd={head_dim} per_head={per_head} attn mismatch"
+                );
+                assert!(
+                    max_diff(&got_xs_h, &want_xs) < 1e-5,
+                    "hd={head_dim} per_head={per_head} xs mismatch"
+                );
+                assert_eq!(
+                    got_xq_h, want_xq,
+                    "hd={head_dim} per_head={per_head} xq mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fp4_kv_decode_prefill_ring_and_outlier_parity() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        for &(head_dim, n_head, kv_heads) in &[
+            (32usize, 4usize, 2usize),
+            (64, 8, 2),
+            (128, 6, 2),
+            (256, 4, 2),
+            (512, 4, 2),
+        ] {
+            let n_tokens = 24usize;
+            let cache_len = 32usize;
+            let kv_stride = kv_heads * head_dim;
+            let q_dim = n_head * head_dim;
+            let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+            // Include a 15x outlier spike in channel 3 and a DC offset to exercise
+            // Hadamard outlier spreading.
+            let q_host: Vec<f32> = (0..n_tokens * q_dim)
+                .map(|i| (((i * 31 + 17) % 113) as f32 - 56.0) * 0.03)
+                .collect();
+            let mut k_host: Vec<f32> = (0..n_tokens * kv_stride)
+                .map(|i| (((i * 43 + 13) % 97) as f32 - 48.0) * 0.04 + 0.35)
+                .collect();
+            let mut v_host: Vec<f32> = (0..n_tokens * kv_stride)
+                .map(|i| (((i * 23 + 7) % 83) as f32 - 41.0) * 0.05 - 0.25)
+                .collect();
+            for r in 0..n_tokens {
+                for kh in 0..kv_heads {
+                    k_host[r * kv_stride + kh * head_dim + 3] += 12.0;
+                    v_host[r * kv_stride + kh * head_dim + 5] -= 10.0;
+                }
+            }
+
+            // Reference F16 attention at the last row (`n_tokens - 1`).
+            let q_all = cuda.alloc_from(&q_host).expect("q_all");
+            let k_all = cuda.alloc_from(&k_host).expect("k_all");
+            let v_all = cuda.alloc_from(&v_host).expect("v_all");
+            let mut kf16 = cuda.alloc_f16(cache_len * kv_stride).expect("kf16");
+            let mut vf16 = cuda.alloc_f16(cache_len * kv_stride).expect("vf16");
+            store_kv_f16_rows(
+                &cuda, &mut kf16, &mut vf16, &k_all, &v_all, 0, 0, n_tokens, kv_stride, cache_len,
+            )
+            .expect("store f16");
+            let mut ref_out_all = cuda.alloc_f32(n_tokens * q_dim).expect("ref_out");
+            attention_prefill_f16(
+                &cuda,
+                &q_all,
+                None,
+                None,
+                &kf16,
+                &vf16,
+                &mut ref_out_all,
+                n_tokens,
+                0,
+                kv_stride,
+                head_dim,
+                n_head,
+                kv_heads,
+                cache_len,
+                scale,
+                0.0,
+                0,
+                PrefillBias::default(),
+            )
+            .expect("prefill f16");
+            let mut ref_h = vec![0.0f32; n_tokens * q_dim];
+            ref_out_all.download(&cuda, &mut ref_h).unwrap();
+
+            // 1. FP4 tiled prefill path.
+            let mut k_fp4 = cuda.alloc_u8(cache_len * (kv_stride / 2)).expect("k_fp4");
+            let mut ks_fp4 = cuda.alloc_u8(cache_len * (kv_stride / 16)).expect("ks");
+            let mut v_fp4 = cuda.alloc_u8(cache_len * (kv_stride / 2)).expect("v_fp4");
+            let mut vs_fp4 = cuda.alloc_u8(cache_len * (kv_stride / 16)).expect("vs");
+            store_kv_fp4_rows(
+                &cuda,
+                &mut k_fp4,
+                &mut ks_fp4,
+                &mut v_fp4,
+                &mut vs_fp4,
+                &k_all,
+                &v_all,
+                0,
+                0,
+                n_tokens,
+                kv_heads,
+                head_dim,
+                kv_stride,
+                cache_len,
+            )
+            .expect("store fp4 rows");
+
+            let mut q_rot = cuda.alloc_from(&q_host).expect("q_rot");
+            hadamard_heads(&cuda, &mut q_rot, n_tokens * n_head, head_dim, true).expect("rot q");
+            let mut prefill_out = cuda.alloc_f32(n_tokens * q_dim).expect("prefill out");
+            attention_prefill_fp4(
+                &cuda,
+                &q_rot,
+                &k_fp4,
+                &v_fp4,
+                &ks_fp4,
+                &vs_fp4,
+                &mut prefill_out,
+                n_tokens,
+                0,
+                kv_stride,
+                head_dim,
+                n_head,
+                kv_heads,
+                cache_len,
+                scale,
+                0.0,
+                0,
+                PrefillBias::default(),
+            )
+            .expect("prefill fp4");
+            hadamard_heads(&cuda, &mut prefill_out, n_tokens * n_head, head_dim, false)
+                .expect("unrot prefill");
+            let mut prefill_h = vec![0.0f32; n_tokens * q_dim];
+            prefill_out.download(&cuda, &mut prefill_h).unwrap();
+
+            // 2. FP4 untiled batch path must match tiled prefill closely.
+            let mut batch_out = cuda.alloc_f32(n_tokens * q_dim).expect("batch out");
+            attention_batch_fp4_biased(
+                &cuda,
+                &q_rot,
+                &mut batch_out,
+                &k_fp4,
+                &v_fp4,
+                &ks_fp4,
+                &vs_fp4,
+                n_tokens,
+                0,
+                kv_stride,
+                head_dim,
+                n_head,
+                kv_heads,
+                cache_len,
+                scale,
+                0.0,
+                0,
+                false,
+                AttentionBiasInputs::default(),
+            )
+            .expect("batch fp4");
+            hadamard_heads(&cuda, &mut batch_out, n_tokens * n_head, head_dim, false)
+                .expect("unrot batch");
+            let mut batch_h = vec![0.0f32; n_tokens * q_dim];
+            batch_out.download(&cuda, &mut batch_h).unwrap();
+            let batch_vs_tiled = max_diff(&batch_h, &prefill_h);
+            assert!(
+                batch_vs_tiled < 3e-2,
+                "hd={head_dim} batch vs tiled fp4 diff {batch_vs_tiled}"
+            );
+
+            // 3. Single-token decode path (store_kv_pairs_fp4 + fused R(Q) + decode + inverse).
+            let mut dk_fp4 = cuda.alloc_u8(cache_len * (kv_stride / 2)).expect("dk_fp4");
+            let mut dks_fp4 = cuda.alloc_u8(cache_len * (kv_stride / 16)).expect("dks");
+            let mut dv_fp4 = cuda.alloc_u8(cache_len * (kv_stride / 2)).expect("dv_fp4");
+            let mut dvs_fp4 = cuda.alloc_u8(cache_len * (kv_stride / 16)).expect("dvs");
+            let mut splits = AttentionSplits::new(&cuda, q_dim, n_head).expect("splits");
+            let mut decode_out = cuda.alloc_f32(q_dim).expect("decode out");
+            let mut q_row = cuda.alloc_f32(q_dim).expect("q_row");
+            for r in 0..n_tokens {
+                q_row
+                    .upload(&cuda, &q_host[r * q_dim..(r + 1) * q_dim])
+                    .unwrap();
+                let k_row = k_all.view(r * kv_stride, kv_stride).unwrap();
+                let v_row = v_all.view(r * kv_stride, kv_stride).unwrap();
+                store_kv_pairs_fp4(
+                    &cuda,
+                    &mut dk_fp4,
+                    &mut dks_fp4,
+                    &mut dv_fp4,
+                    &mut dvs_fp4,
+                    &k_row,
+                    &v_row,
+                    Some((&mut q_row, n_head)),
+                    r,
+                    kv_heads,
+                    head_dim,
+                    kv_stride,
+                )
+                .expect("store pair fp4");
+            }
+            attention_decode_fp4_opts(
+                &cuda,
+                &q_row,
+                0,
+                &mut decode_out,
+                0,
+                &mut splits,
+                Fp4CacheView {
+                    k: &dk_fp4,
+                    v: &dv_fp4,
+                    k_scales: &dks_fp4,
+                    v_scales: &dvs_fp4,
+                    cache_len,
+                },
+                Some((n_tokens - 1, 0)),
+                None,
+                kv_stride,
+                head_dim,
+                n_head,
+                kv_heads,
+                false,
+                scale,
+                0.0,
+                AttentionBiasInputs::default(),
+                None,
+                None,
+            )
+            .expect("decode fp4");
+            hadamard_out_epilogue(&cuda, &mut decode_out, n_head, head_dim, None).expect("inv out");
+            let mut decode_h = vec![0.0f32; q_dim];
+            decode_out.download(&cuda, &mut decode_h).unwrap();
+
+            let last_off = (n_tokens - 1) * q_dim;
+            let last_batch = &batch_h[last_off..last_off + q_dim];
+            let last_ref = &ref_h[last_off..last_off + q_dim];
+            let decode_vs_batch = max_diff(&decode_h, last_batch);
+            assert!(
+                decode_vs_batch < 1e-4,
+                "hd={head_dim} decode vs batch fp4 diff {decode_vs_batch}"
+            );
+
+            // Discrimination: rotated FP4 vs F16 reference must be much closer than
+            // feeding unrotated Q into the rotated FP4 cache.
+            let q_unrot_last = cuda
+                .alloc_from(&q_host[last_off..last_off + q_dim])
+                .unwrap();
+            let mut wrong_out = cuda.alloc_f32(q_dim).unwrap();
+            attention_decode_fp4_opts(
+                &cuda,
+                &q_unrot_last,
+                0,
+                &mut wrong_out,
+                0,
+                &mut splits,
+                Fp4CacheView {
+                    k: &dk_fp4,
+                    v: &dv_fp4,
+                    k_scales: &dks_fp4,
+                    v_scales: &dvs_fp4,
+                    cache_len,
+                },
+                Some((n_tokens - 1, 0)),
+                None,
+                kv_stride,
+                head_dim,
+                n_head,
+                kv_heads,
+                false,
+                scale,
+                0.0,
+                AttentionBiasInputs::default(),
+                None,
+                None,
+            )
+            .expect("wrong decode fp4");
+            hadamard_out_epilogue(&cuda, &mut wrong_out, n_head, head_dim, None).unwrap();
+            let mut wrong_h = vec![0.0f32; q_dim];
+            wrong_out.download(&cuda, &mut wrong_h).unwrap();
+
+            let l2 = |a: &[f32], b: &[f32]| -> f32 {
+                let err: f32 = a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum();
+                let norm: f32 = b.iter().map(|y| y * y).sum();
+                (err / norm.max(1e-12)).sqrt()
+            };
+            let rel_err = l2(&decode_h, last_ref);
+            let wrong_err = l2(&wrong_h, last_ref);
+            eprintln!(
+                "fp4_kv hd={head_dim}: rel_l2={rel_err:.4} wrong_q_l2={wrong_err:.4} decode_vs_batch={decode_vs_batch:.2e} batch_vs_tiled={batch_vs_tiled:.2e}"
+            );
+            assert!(
+                rel_err < 0.25 && wrong_err > rel_err * 3.0,
+                "hd={head_dim} fp4 rel_err={rel_err:.4} wrong_err={wrong_err:.4}"
+            );
+
+            // 4. Sliding-window ring wrap (window = 8, cache_len = 8, n_tokens = 24).
+            let win = 8usize;
+            let mut rk_fp4 = cuda.alloc_u8(win * (kv_stride / 2)).expect("rk");
+            let mut rks_fp4 = cuda.alloc_u8(win * (kv_stride / 16)).expect("rks");
+            let mut rv_fp4 = cuda.alloc_u8(win * (kv_stride / 2)).expect("rv");
+            let mut rvs_fp4 = cuda.alloc_u8(win * (kv_stride / 16)).expect("rvs");
+            let mut staging = Fp4ChunkStaging::new(&cuda, n_tokens, kv_stride).expect("staging");
+            let mut ring_out = cuda.alloc_f32(n_tokens * q_dim).expect("ring_out");
+            attention_prefill_fp4_ring(
+                &cuda,
+                &q_rot,
+                &k_all,
+                &v_all,
+                &mut rk_fp4,
+                &mut rv_fp4,
+                &mut rks_fp4,
+                &mut rvs_fp4,
+                &mut staging,
+                &mut ring_out,
+                n_tokens,
+                0,
+                kv_stride,
+                head_dim,
+                n_head,
+                kv_heads,
+                win,
+                scale,
+                0.0,
+                win,
+                PrefillBias::default(),
+            )
+            .expect("ring prefill fp4");
+            hadamard_heads(&cuda, &mut ring_out, n_tokens * n_head, head_dim, false)
+                .expect("unrot ring");
+            let mut ring_h = vec![0.0f32; n_tokens * q_dim];
+            ring_out.download(&cuda, &mut ring_h).unwrap();
+
+            // Compare final row against decode over the wrapped ring cache.
+            let mut ring_dec_out = cuda.alloc_f32(q_dim).unwrap();
+            attention_decode_fp4_opts(
+                &cuda,
+                &q_row,
+                0,
+                &mut ring_dec_out,
+                0,
+                &mut splits,
+                Fp4CacheView {
+                    k: &rk_fp4,
+                    v: &rv_fp4,
+                    k_scales: &rks_fp4,
+                    v_scales: &rvs_fp4,
+                    cache_len: win,
+                },
+                Some((n_tokens - 1, n_tokens - win)),
+                None,
+                kv_stride,
+                head_dim,
+                n_head,
+                kv_heads,
+                true,
+                scale,
+                0.0,
+                AttentionBiasInputs::default(),
+                None,
+                None,
+            )
+            .expect("ring decode fp4");
+            hadamard_out_epilogue(&cuda, &mut ring_dec_out, n_head, head_dim, None).unwrap();
+            let mut ring_dec_h = vec![0.0f32; q_dim];
+            ring_dec_out.download(&cuda, &mut ring_dec_h).unwrap();
+            let ring_diff = max_diff(&ring_dec_h, &ring_h[last_off..last_off + q_dim]);
+            assert!(
+                ring_diff < 3e-2,
+                "hd={head_dim} ring prefill vs decode diff {ring_diff}"
+            );
         }
     }
 }

@@ -480,7 +480,7 @@ struct RunArgs {
     #[arg(
         long = "cache-type",
         default_value = "f32",
-        value_parser = ["f32", "f16", "q8"],
+        value_parser = ["f32", "f16", "q8", "fp4"],
         help_heading = ADVANCED
     )]
     cache_type: String,
@@ -940,6 +940,8 @@ pub(crate) struct BackendRequest<'a> {
     /// Optional SpeCache 1-2 bit key-proxy KV configuration.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) specache: Option<SpecacheCliOpts>,
+    /// True when the caller asked for Hadamard-rotated FP4 KV cache (`--cache-type fp4`).
+    pub(crate) fp4_kv: bool,
 }
 
 /// The loaded model, tokenizer and config sections.
@@ -1613,6 +1615,9 @@ fn load_engine(
     {
         return Err(why.into());
     }
+    if req.fp4_kv && matches!(backend.as_str(), "cpu" | "vulkan") {
+        return Err(format!("--cache-type fp4 is only supported on CUDA, not {backend}").into());
+    }
     let try_cuda = match backend.as_str() {
         "cpu" | "vulkan" => false,
         "cuda" => true,
@@ -1648,6 +1653,9 @@ fn load_engine(
                 }
             }
         }
+    }
+    if req.fp4_kv {
+        return Err("--cache-type fp4 requires CUDA (no CPU fallback)".into());
     }
     let label = req.model.display().to_string();
     let instance = load_model_from_set(container, &label, req.max_context.unwrap_or(0), load_opts)?;
@@ -1728,7 +1736,10 @@ fn kv_dtype(name: &str) -> KvDtype {
 }
 
 #[cfg(feature = "cuda")]
-fn device_kv_type(cache_type: KvDtype) -> mantle_cuda::DeviceKvType {
+fn device_kv_type(cache_type: KvDtype, fp4_kv: bool) -> mantle_cuda::DeviceKvType {
+    if fp4_kv {
+        return mantle_cuda::DeviceKvType::Fp4;
+    }
     match cache_type {
         KvDtype::Q8 => mantle_cuda::DeviceKvType::Q8,
         // CUDA has no f32 KV cache.
@@ -1774,7 +1785,7 @@ fn load_cuda(
             None | Some(0) => usize::MAX,
             Some(context) => context,
         },
-        kv_type: device_kv_type(load_opts.cache_type),
+        kv_type: device_kv_type(load_opts.cache_type, req.fp4_kv),
         disable_swa: load_opts.disable_swa,
         fit_context: req
             .max_context
@@ -2497,6 +2508,7 @@ mod tests {
             mtp: args.mtp,
             mtp_steps: args.mtp_steps,
             specache: args.specache.options(),
+            fp4_kv: args.cache_type == "fp4",
         }
     }
 
@@ -2988,16 +3000,20 @@ for line in sys.stdin:
     #[test]
     fn device_kv_type_maps_cache_types_for_cuda() {
         assert!(matches!(
-            device_kv_type(KvDtype::Q8),
+            device_kv_type(KvDtype::Q8, false),
             mantle_cuda::DeviceKvType::Q8
         ));
         assert!(matches!(
-            device_kv_type(KvDtype::F16),
+            device_kv_type(KvDtype::F16, false),
             mantle_cuda::DeviceKvType::F16
         ));
         assert!(matches!(
-            device_kv_type(KvDtype::F32),
+            device_kv_type(KvDtype::F32, false),
             mantle_cuda::DeviceKvType::F16
+        ));
+        assert!(matches!(
+            device_kv_type(KvDtype::F32, true),
+            mantle_cuda::DeviceKvType::Fp4
         ));
     }
 
@@ -3030,6 +3046,7 @@ for line in sys.stdin:
             mtp: false,
             mtp_steps: None,
             specache: None,
+            fp4_kv: false,
         };
         let container = ContainerSet::map(&model).expect("map");
         let engine = load_engine(&req, &container, &LoadOptions::default())

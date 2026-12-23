@@ -627,6 +627,7 @@ fn collect(
             mtp: false,
             mtp_steps: None,
             specache: None,
+            fp4_kv: false,
         },
         &load_opts,
     )?;

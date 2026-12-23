@@ -632,7 +632,7 @@ fn planned_kv_rounded(
         }
         let cache_len = layer_kv_cache_len(layer, context, is_block, extra_ring);
         let elems = cache_len.checked_mul(stride).ok_or_else(overflow)?;
-        // k and v are separate buffers, each with its own scales under Q8.
+        // k and v are separate buffers, each with its own scales under Q8 and FP4.
         let buffers: [usize; 4] = match kv_type {
             DeviceKvType::F16 => [elems.checked_mul(2).ok_or_else(overflow)?, 0, 0, 0],
             DeviceKvType::Q8 => {
@@ -646,6 +646,16 @@ fn planned_kv_rounded(
                     .and_then(|v| v.checked_mul(4))
                     .ok_or_else(overflow)?;
                 [elems, scales, 0, 0]
+            }
+            DeviceKvType::Fp4 => {
+                if !stride.is_multiple_of(16) {
+                    return Err(unsupported(format!(
+                        "FP4 KV cache requires kv_stride ({stride}) to be a multiple of 16"
+                    )));
+                }
+                let packed = cache_len.checked_mul(stride / 2).ok_or_else(overflow)?;
+                let scales = cache_len.checked_mul(stride / 16).ok_or_else(overflow)?;
+                [packed, scales, 0, 0]
             }
         };
         let per_side = buffers

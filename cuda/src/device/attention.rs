@@ -1,6 +1,7 @@
 //! Decode attention: KV stores, split-chunk attention and QSA sparse selection.
 
 use super::*;
+use crate::{hadamard_heads, hadamard_out_epilogue, store_kv_pairs_fp4, store_kv_pairs_fp4_dev};
 
 pub(super) fn attention_would_overflow_ring(
     layer: &DeviceLayer,
@@ -111,6 +112,47 @@ pub(super) fn attend_kv_storage_mixed_opts(
     softcap: f32,
     epilogue: Option<AttentionOutEpilogue<'_>>,
 ) -> Result<(), DeviceError> {
+    if let DeviceKvStorage::Fp4 {
+        k,
+        k_scales,
+        v,
+        v_scales,
+        ..
+    } = storage
+    {
+        debug_assert!(
+            epilogue.is_none(),
+            "FP4 attention runs inverse Hadamard before gate/quant epilogue"
+        );
+        crate::attention_decode_fp4_opts(
+            cuda,
+            q,
+            q_offset,
+            out,
+            out_offset,
+            splits,
+            crate::Fp4CacheView {
+                k,
+                v,
+                k_scales,
+                v_scales,
+                cache_len,
+            },
+            dev_step.is_none().then_some((pos, start)),
+            dev_step,
+            kv_stride,
+            head_dim,
+            n_head,
+            kv_heads,
+            ring,
+            scale,
+            softcap,
+            crate::AttentionBiasInputs::default(),
+            selected_pos,
+            None,
+        )?;
+        return Ok(());
+    }
     let (kf16, vf16, kq8, vq8, ksc, vsc, use_q8, bpr) = match storage {
         DeviceKvStorage::F16 { k, v } => (Some(k), Some(v), None, None, None, None, false, 0),
         DeviceKvStorage::Q8 {
@@ -129,6 +171,7 @@ pub(super) fn attend_kv_storage_mixed_opts(
             true,
             *blocks_per_row,
         ),
+        DeviceKvStorage::Fp4 { .. } => unreachable!("handled above"),
         DeviceKvStorage::Specache(_) => {
             return Err(unsupported(
                 "dense mixed-cache attention is not used on SpeCache layers",
@@ -263,6 +306,41 @@ pub(super) fn attend_kv_storage(
                     softcap,
                 )?;
             }
+        }
+        DeviceKvStorage::Fp4 {
+            k,
+            k_scales,
+            v,
+            v_scales,
+            ..
+        } => {
+            crate::attention_decode_fp4_opts(
+                cuda,
+                q,
+                0,
+                out,
+                0,
+                splits,
+                crate::Fp4CacheView {
+                    k,
+                    v,
+                    k_scales,
+                    v_scales,
+                    cache_len,
+                },
+                dev_step.is_none().then_some((pos, start)),
+                dev_step,
+                kv_stride,
+                head_dim,
+                n_head,
+                kv_heads,
+                ring,
+                scale,
+                softcap,
+                crate::AttentionBiasInputs::default(),
+                None,
+                None,
+            )?;
         }
         DeviceKvStorage::Specache(_) => {
             return Err(unsupported(
@@ -1090,6 +1168,7 @@ pub(super) fn run_attention(
         (Some(_), Some(normed)) => normed,
         _ => &scratch.v,
     };
+    let is_fp4 = matches!(cache.storage, DeviceKvStorage::Fp4 { .. });
     let has_gate = attention.gate.is_some() || attention.fused_q_gate;
     let wants_o_ready = mode == Int8Decode::Fast && quantised_width(&attention.wo) == Some(q_dim);
     let fused_epilogue = if matches!(cache.storage, DeviceKvStorage::Specache(_)) {
@@ -1183,8 +1262,59 @@ pub(super) fn run_attention(
                         )?;
                     }
                 }
+                DeviceKvStorage::Fp4 {
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                    ..
+                } => {
+                    // Fuse forward Hadamard rotation of `q_normed` into the
+                    // KV store launch so decode pays zero extra Q-rotation launches.
+                    if let Some(meta) = dev_meta {
+                        store_kv_pairs_fp4_dev(
+                            cuda,
+                            k,
+                            k_scales,
+                            v,
+                            v_scales,
+                            &scratch.k_normed,
+                            v_source,
+                            Some((&mut scratch.q_normed, n_head)),
+                            meta,
+                            cache.cache_len,
+                            kv_heads,
+                            attention.head_dim,
+                            kv_stride,
+                        )?;
+                    } else {
+                        store_kv_pairs_fp4(
+                            cuda,
+                            k,
+                            k_scales,
+                            v,
+                            v_scales,
+                            &scratch.k_normed,
+                            v_source,
+                            Some((&mut scratch.q_normed, n_head)),
+                            cache_pos,
+                            kv_heads,
+                            attention.head_dim,
+                            kv_stride,
+                        )?;
+                    }
+                }
                 DeviceKvStorage::Specache(_) => unreachable!("handled above"),
             }
+        } else if is_fp4 {
+            // Shared-KV consumer layer: rotate Q into the source layer's Hadamard basis.
+            hadamard_heads(
+                cuda,
+                &mut scratch.q_normed,
+                n_head,
+                attention.head_dim,
+                true,
+            )?;
         }
         let dev_step = dev_meta.map(|meta| {
             let positions = attention_effective_positions(attention, pos);
@@ -1195,9 +1325,12 @@ pub(super) fn run_attention(
             );
             (meta, attention.window, n_chunks)
         });
-        let can_fuse_epilogue = supports_fused_out_gate_quant(attention.head_dim, kv_stride)
+        // FP4 attention output sits in the Hadamard basis, so inverse rotation
+        // runs first (fused with gate + Q8 quantize in `hadamard_out_epilogue`).
+        let can_fuse_epilogue = !is_fp4
+            && supports_fused_out_gate_quant(attention.head_dim, kv_stride)
             && (has_gate || wants_o_ready);
-        if let Some(qsa) = &attention.qsa_indexer {
+        let fused_inner = if let Some(qsa) = &attention.qsa_indexer {
             let qsa_ready = (mode == Int8Decode::Fast
                 && (ready.is_some() || quantised_width(&attention.wq) == Some(attention.wq.cols))
                 && quantised_width(&qsa.qk_proj) == Some(attention.wq.cols))
@@ -1272,6 +1405,24 @@ pub(super) fn run_attention(
                 softcap,
             )?;
             false
+        };
+        if is_fp4 {
+            let epilogue = (has_gate || wants_o_ready).then(|| AttentionOutEpilogue {
+                gate: has_gate.then_some(&scratch.gate),
+                per_head: attention.gate_per_head,
+                xq: wants_o_ready.then_some(&mut scratch.x_quant),
+                xs: wants_o_ready.then_some(&mut scratch.x_scale),
+            });
+            hadamard_out_epilogue(
+                cuda,
+                &mut scratch.attn_out,
+                n_head,
+                attention.head_dim,
+                epilogue,
+            )?;
+            has_gate || wants_o_ready
+        } else {
+            fused_inner
         }
     };
 

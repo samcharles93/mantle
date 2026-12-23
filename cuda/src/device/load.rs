@@ -14,6 +14,7 @@ fn device_load_options(options: &DeviceOptions) -> Result<LoadOptions, DeviceErr
         cache_type: match options.kv_type {
             DeviceKvType::F16 => KvDtype::F16,
             DeviceKvType::Q8 => KvDtype::Q8,
+            DeviceKvType::Fp4 => KvDtype::Q8,
         },
         disable_swa: options.disable_swa,
         load_mtp: options.mtp,

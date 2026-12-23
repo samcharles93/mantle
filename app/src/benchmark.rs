@@ -69,7 +69,7 @@ pub struct BenchmarkArgs {
         long = "cache-type",
         value_name = "TYPE",
         default_value = "f32",
-        value_parser = ["f32", "f16", "q8"],
+        value_parser = ["f32", "f16", "q8", "fp4"],
         help_heading = "Model"
     )]
     pub cache_type: String,
@@ -543,6 +543,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
             mtp: args.mtp,
             mtp_steps: args.mtp_steps,
             specache,
+            fp4_kv: args.cache_type == "fp4",
         },
         &load_opts,
     )?;

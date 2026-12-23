@@ -3,6 +3,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "kv_fp4.h"
 #include "quant_act.h"
 #include "rope.h"
 
@@ -812,6 +813,445 @@ __host__ int mantleCudaAttentionRangesF32(
   dim3 grid(n_head, n);
   attention_ranges_f32_kernel<<<grid, 32, 0, stream>>>(
       q, k, v, out, ranges, n, n_head, kv_heads, head_dim, scale, softcap);
+  return cudaGetLastError();
+}
+
+} // extern "C"
+
+namespace {
+
+constexpr int FP4_WARPS_PER_BLOCK = 4;
+
+template <int E, bool FORWARD>
+__global__ void hadamard_heads_f32_kernel(
+    float* __restrict__ x,
+    int n_heads_total)
+{
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int head = blockIdx.x * FP4_WARPS_PER_BLOCK + warp;
+  if (head >= n_heads_total) return;
+  float* xh = x + static_cast<size_t>(head) * (32 * E);
+  float v[E];
+  const int base = lane * E;
+#pragma unroll
+  for (int i = 0; i < E; i++) {
+    v[i] = xh[base + i];
+  }
+  fp4_rotate_head_warp<E, FORWARD>(v, lane);
+#pragma unroll
+  for (int i = 0; i < E; i++) {
+    xh[base + i] = v[i];
+  }
+}
+
+template <int E>
+__global__ void hadamard_out_epilogue_f32_kernel(
+    float* __restrict__ attn,
+    const float* __restrict__ gate,
+    int8_t* __restrict__ xq,
+    float* __restrict__ xs,
+    int n_head,
+    int gate_per_head)
+{
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int h = blockIdx.x * FP4_WARPS_PER_BLOCK + warp;
+  if (h >= n_head) return;
+  constexpr int HD = 32 * E;
+  const size_t head_off = static_cast<size_t>(h) * HD;
+  float* ah = attn + head_off;
+  float v[E];
+  const int base = lane * E;
+#pragma unroll
+  for (int i = 0; i < E; i++) {
+    v[i] = ah[base + i];
+  }
+  fp4_rotate_head_warp<E, false>(v, lane);
+  if (gate != nullptr) {
+    if (gate_per_head != 0) {
+      const float gs = 1.0f / (1.0f + __expf(-gate[h]));
+#pragma unroll
+      for (int i = 0; i < E; i++) {
+        v[i] *= gs;
+      }
+    } else {
+      const float* gh = gate + head_off + base;
+#pragma unroll
+      for (int i = 0; i < E; i++) {
+        v[i] *= 1.0f / (1.0f + __expf(-gh[i]));
+      }
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < E; i++) {
+    ah[base + i] = v[i];
+  }
+  if (xq != nullptr) {
+    // One 32-element Q8 block spans `32 / E` consecutive lanes (32, 16, 8, 4, 2).
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < E; i++) {
+      amax = fmaxf(amax, fabsf(v[i]));
+    }
+    constexpr int LANES_PER_Q8 = 32 / E;
+#pragma unroll
+    for (int s = LANES_PER_Q8 / 2; s > 0; s >>= 1) {
+      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, s));
+    }
+    const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+    const float inv_d = d > 0.0f ? (1.0f / d) : 0.0f;
+    int8_t* xqh = xq + head_off + base;
+#pragma unroll
+    for (int i = 0; i < E; i++) {
+      const int q = d > 0.0f ? max(-127, min(127, __float2int_rn(v[i] * inv_d))) : 0;
+      xqh[i] = static_cast<int8_t>(q);
+    }
+    if ((lane & (LANES_PER_Q8 - 1)) == 0) {
+      xs[(head_off + base) >> 5] = d;
+    }
+  }
+}
+
+template <int E>
+__global__ void store_kv_pairs_fp4_kernel(
+    uint8_t* __restrict__ k_cache,
+    uint8_t* __restrict__ k_scales,
+    uint8_t* __restrict__ v_cache,
+    uint8_t* __restrict__ v_scales,
+    const float* __restrict__ k_src,
+    const float* __restrict__ v_src,
+    float* __restrict__ q_inplace,
+    const int* pos_ptr,
+    int cache_len,
+    int cache_pos,
+    int kv_heads,
+    int n_head_q,
+    int kv_stride)
+{
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int idx = blockIdx.x * FP4_WARPS_PER_BLOCK + warp;
+  const int kv_total = 2 * kv_heads;
+  constexpr int HD = 32 * E;
+
+  if (idx < kv_total) {
+    const bool is_v = idx >= kv_heads;
+    const int kh = is_v ? (idx - kv_heads) : idx;
+    const int slot = pos_ptr ? (*pos_ptr % cache_len) : cache_pos;
+    const size_t row_bytes = static_cast<size_t>(kv_stride) >> 1;
+    const size_t row_scales = static_cast<size_t>(kv_stride) >> 4;
+    const float* src = (is_v ? v_src : k_src) + static_cast<size_t>(kh) * HD;
+    uint8_t* qdst = (is_v ? v_cache : k_cache) + static_cast<size_t>(slot) * row_bytes +
+                    static_cast<size_t>(kh) * (HD >> 1);
+    uint8_t* sdst = (is_v ? v_scales : k_scales) + static_cast<size_t>(slot) * row_scales +
+                    static_cast<size_t>(kh) * (HD >> 4);
+    fp4_rotate_quantize_head_warp<E>(src, qdst, sdst, lane);
+    return;
+  }
+
+  if (q_inplace != nullptr) {
+    const int qh = idx - kv_total;
+    if (qh < n_head_q) {
+      float* qp = q_inplace + static_cast<size_t>(qh) * HD;
+      float v[E];
+      const int base = lane * E;
+#pragma unroll
+      for (int i = 0; i < E; i++) {
+        v[i] = qp[base + i];
+      }
+      fp4_rotate_head_warp<E, true>(v, lane);
+#pragma unroll
+      for (int i = 0; i < E; i++) {
+        qp[base + i] = v[i];
+      }
+    }
+  }
+}
+
+template <int E>
+__global__ void store_kv_fp4_rows_kernel(
+    uint8_t* __restrict__ k_cache,
+    uint8_t* __restrict__ k_scales,
+    uint8_t* __restrict__ v_cache,
+    uint8_t* __restrict__ v_scales,
+    const float* __restrict__ k_src,
+    const float* __restrict__ v_src,
+    int start_pos,
+    int row0,
+    int n_store,
+    int kv_heads,
+    int kv_stride,
+    int modulo_len)
+{
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int idx = blockIdx.x * FP4_WARPS_PER_BLOCK + warp;
+  const int per_row = 2 * kv_heads;
+  const int total_warps = n_store * per_row;
+  if (idx >= total_warps) return;
+
+  const int local_row = idx / per_row;
+  const int rem = idx - local_row * per_row;
+  const bool is_v = rem >= kv_heads;
+  const int kh = is_v ? (rem - kv_heads) : rem;
+  const int row = row0 + local_row;
+  const size_t slot = (static_cast<size_t>(start_pos) + static_cast<size_t>(row)) %
+                      static_cast<size_t>(modulo_len);
+  constexpr int HD = 32 * E;
+  const size_t row_bytes = static_cast<size_t>(kv_stride) >> 1;
+  const size_t row_scales = static_cast<size_t>(kv_stride) >> 4;
+  const float* src = (is_v ? v_src : k_src) + static_cast<size_t>(row) * kv_stride +
+                     static_cast<size_t>(kh) * HD;
+  uint8_t* qdst = (is_v ? v_cache : k_cache) + slot * row_bytes +
+                  static_cast<size_t>(kh) * (HD >> 1);
+  uint8_t* sdst = (is_v ? v_scales : k_scales) + slot * row_scales +
+                  static_cast<size_t>(kh) * (HD >> 4);
+  fp4_rotate_quantize_head_warp<E>(src, qdst, sdst, lane);
+}
+
+static bool fp4_head_dim_supported(int head_dim) {
+  return head_dim == 32 || head_dim == 64 || head_dim == 128 || head_dim == 256 || head_dim == 512;
+}
+
+static __host__ int launch_store_kv_pairs_fp4(
+    uint8_t* k_cache,
+    uint8_t* k_scales,
+    uint8_t* v_cache,
+    uint8_t* v_scales,
+    const float* k_src,
+    const float* v_src,
+    float* q_inplace,
+    const int* pos_ptr,
+    int cache_len,
+    int cache_pos,
+    int kv_heads,
+    int n_head_q,
+    int head_dim,
+    int kv_stride,
+    cudaStream_t stream)
+{
+  if (!k_cache || !k_scales || !v_cache || !v_scales || !k_src || !v_src ||
+      kv_heads <= 0 || !fp4_head_dim_supported(head_dim) ||
+      kv_stride < kv_heads * head_dim || (kv_stride & 15) != 0) {
+    return cudaErrorInvalidValue;
+  }
+  if (q_inplace && n_head_q <= 0) {
+    return cudaErrorInvalidValue;
+  }
+  if (pos_ptr) {
+    if (cache_len <= 0) return cudaErrorInvalidValue;
+  } else if (cache_pos < 0) {
+    return cudaErrorInvalidValue;
+  }
+  const int total_warps = 2 * kv_heads + (q_inplace ? n_head_q : 0);
+  const int blocks = (total_warps + FP4_WARPS_PER_BLOCK - 1) / FP4_WARPS_PER_BLOCK;
+  const int threads = FP4_WARPS_PER_BLOCK * 32;
+  switch (head_dim) {
+  case 32:
+    store_kv_pairs_fp4_kernel<1><<<blocks, threads, 0, stream>>>(
+        k_cache, k_scales, v_cache, v_scales, k_src, v_src, q_inplace, pos_ptr,
+        cache_len, cache_pos, kv_heads, n_head_q, kv_stride);
+    break;
+  case 64:
+    store_kv_pairs_fp4_kernel<2><<<blocks, threads, 0, stream>>>(
+        k_cache, k_scales, v_cache, v_scales, k_src, v_src, q_inplace, pos_ptr,
+        cache_len, cache_pos, kv_heads, n_head_q, kv_stride);
+    break;
+  case 128:
+    store_kv_pairs_fp4_kernel<4><<<blocks, threads, 0, stream>>>(
+        k_cache, k_scales, v_cache, v_scales, k_src, v_src, q_inplace, pos_ptr,
+        cache_len, cache_pos, kv_heads, n_head_q, kv_stride);
+    break;
+  case 256:
+    store_kv_pairs_fp4_kernel<8><<<blocks, threads, 0, stream>>>(
+        k_cache, k_scales, v_cache, v_scales, k_src, v_src, q_inplace, pos_ptr,
+        cache_len, cache_pos, kv_heads, n_head_q, kv_stride);
+    break;
+  default:
+    store_kv_pairs_fp4_kernel<16><<<blocks, threads, 0, stream>>>(
+        k_cache, k_scales, v_cache, v_scales, k_src, v_src, q_inplace, pos_ptr,
+        cache_len, cache_pos, kv_heads, n_head_q, kv_stride);
+    break;
+  }
+  return cudaGetLastError();
+}
+
+} // namespace
+
+extern "C" {
+
+__host__ int mantleCudaHadamardHeadsF32(
+    float* x,
+    int n_heads_total,
+    int head_dim,
+    int forward,
+    cudaStream_t stream)
+{
+  if (!x || n_heads_total <= 0 || !fp4_head_dim_supported(head_dim)) {
+    return cudaErrorInvalidValue;
+  }
+  const int blocks = (n_heads_total + FP4_WARPS_PER_BLOCK - 1) / FP4_WARPS_PER_BLOCK;
+  const int threads = FP4_WARPS_PER_BLOCK * 32;
+  if (forward != 0) {
+    switch (head_dim) {
+    case 32:  hadamard_heads_f32_kernel<1, true><<<blocks, threads, 0, stream>>>(x, n_heads_total); break;
+    case 64:  hadamard_heads_f32_kernel<2, true><<<blocks, threads, 0, stream>>>(x, n_heads_total); break;
+    case 128: hadamard_heads_f32_kernel<4, true><<<blocks, threads, 0, stream>>>(x, n_heads_total); break;
+    case 256: hadamard_heads_f32_kernel<8, true><<<blocks, threads, 0, stream>>>(x, n_heads_total); break;
+    default:  hadamard_heads_f32_kernel<16, true><<<blocks, threads, 0, stream>>>(x, n_heads_total); break;
+    }
+  } else {
+    switch (head_dim) {
+    case 32:  hadamard_heads_f32_kernel<1, false><<<blocks, threads, 0, stream>>>(x, n_heads_total); break;
+    case 64:  hadamard_heads_f32_kernel<2, false><<<blocks, threads, 0, stream>>>(x, n_heads_total); break;
+    case 128: hadamard_heads_f32_kernel<4, false><<<blocks, threads, 0, stream>>>(x, n_heads_total); break;
+    case 256: hadamard_heads_f32_kernel<8, false><<<blocks, threads, 0, stream>>>(x, n_heads_total); break;
+    default:  hadamard_heads_f32_kernel<16, false><<<blocks, threads, 0, stream>>>(x, n_heads_total); break;
+    }
+  }
+  return cudaGetLastError();
+}
+
+__host__ int mantleCudaHadamardOutEpilogueF32(
+    float* attn,
+    const float* gate,
+    int8_t* xq,
+    float* xs,
+    int n_head,
+    int head_dim,
+    int gate_per_head,
+    cudaStream_t stream)
+{
+  if (!attn || n_head <= 0 || !fp4_head_dim_supported(head_dim)) {
+    return cudaErrorInvalidValue;
+  }
+  if ((xq != nullptr) != (xs != nullptr)) {
+    return cudaErrorInvalidValue;
+  }
+  const int blocks = (n_head + FP4_WARPS_PER_BLOCK - 1) / FP4_WARPS_PER_BLOCK;
+  const int threads = FP4_WARPS_PER_BLOCK * 32;
+  switch (head_dim) {
+  case 32:
+    hadamard_out_epilogue_f32_kernel<1><<<blocks, threads, 0, stream>>>(
+        attn, gate, xq, xs, n_head, gate_per_head);
+    break;
+  case 64:
+    hadamard_out_epilogue_f32_kernel<2><<<blocks, threads, 0, stream>>>(
+        attn, gate, xq, xs, n_head, gate_per_head);
+    break;
+  case 128:
+    hadamard_out_epilogue_f32_kernel<4><<<blocks, threads, 0, stream>>>(
+        attn, gate, xq, xs, n_head, gate_per_head);
+    break;
+  case 256:
+    hadamard_out_epilogue_f32_kernel<8><<<blocks, threads, 0, stream>>>(
+        attn, gate, xq, xs, n_head, gate_per_head);
+    break;
+  default:
+    hadamard_out_epilogue_f32_kernel<16><<<blocks, threads, 0, stream>>>(
+        attn, gate, xq, xs, n_head, gate_per_head);
+    break;
+  }
+  return cudaGetLastError();
+}
+
+__host__ int mantleCudaStoreKVPairsFp4(
+    uint8_t* k_cache,
+    uint8_t* k_scales,
+    uint8_t* v_cache,
+    uint8_t* v_scales,
+    const float* k_src,
+    const float* v_src,
+    float* q_inplace,
+    int cache_pos,
+    int kv_heads,
+    int n_head_q,
+    int head_dim,
+    int kv_stride,
+    cudaStream_t stream)
+{
+  return launch_store_kv_pairs_fp4(
+      k_cache, k_scales, v_cache, v_scales, k_src, v_src, q_inplace, nullptr,
+      0, cache_pos, kv_heads, n_head_q, head_dim, kv_stride, stream);
+}
+
+__host__ int mantleCudaStoreKVPairsFp4Dev(
+    uint8_t* k_cache,
+    uint8_t* k_scales,
+    uint8_t* v_cache,
+    uint8_t* v_scales,
+    const float* k_src,
+    const float* v_src,
+    float* q_inplace,
+    const int* pos_ptr,
+    int cache_len,
+    int kv_heads,
+    int n_head_q,
+    int head_dim,
+    int kv_stride,
+    cudaStream_t stream)
+{
+  if (!pos_ptr) return cudaErrorInvalidValue;
+  return launch_store_kv_pairs_fp4(
+      k_cache, k_scales, v_cache, v_scales, k_src, v_src, q_inplace, pos_ptr,
+      cache_len, 0, kv_heads, n_head_q, head_dim, kv_stride, stream);
+}
+
+__host__ int mantleCudaStoreKVFp4Rows(
+    uint8_t* k_cache,
+    uint8_t* k_scales,
+    uint8_t* v_cache,
+    uint8_t* v_scales,
+    const float* k_src,
+    const float* v_src,
+    int start_pos,
+    int row0,
+    int n_rows,
+    int kv_heads,
+    int head_dim,
+    int kv_stride,
+    int modulo_len,
+    cudaStream_t stream)
+{
+  if (!k_cache || !k_scales || !v_cache || !v_scales || !k_src || !v_src ||
+      start_pos < 0 || row0 < 0 || n_rows <= row0 || kv_heads <= 0 ||
+      !fp4_head_dim_supported(head_dim) || kv_stride < kv_heads * head_dim ||
+      (kv_stride & 15) != 0 || modulo_len <= 0 || n_rows - row0 > modulo_len) {
+    return cudaErrorInvalidValue;
+  }
+  const int n_store = n_rows - row0;
+  const int64_t total_warps = static_cast<int64_t>(n_store) * 2 * kv_heads;
+  const int64_t blocks = (total_warps + FP4_WARPS_PER_BLOCK - 1) / FP4_WARPS_PER_BLOCK;
+  if (blocks > INT_MAX) return cudaErrorInvalidValue;
+  const int threads = FP4_WARPS_PER_BLOCK * 32;
+  switch (head_dim) {
+  case 32:
+    store_kv_fp4_rows_kernel<1><<<static_cast<unsigned>(blocks), threads, 0, stream>>>(
+        k_cache, k_scales, v_cache, v_scales, k_src, v_src, start_pos, row0,
+        n_store, kv_heads, kv_stride, modulo_len);
+    break;
+  case 64:
+    store_kv_fp4_rows_kernel<2><<<static_cast<unsigned>(blocks), threads, 0, stream>>>(
+        k_cache, k_scales, v_cache, v_scales, k_src, v_src, start_pos, row0,
+        n_store, kv_heads, kv_stride, modulo_len);
+    break;
+  case 128:
+    store_kv_fp4_rows_kernel<4><<<static_cast<unsigned>(blocks), threads, 0, stream>>>(
+        k_cache, k_scales, v_cache, v_scales, k_src, v_src, start_pos, row0,
+        n_store, kv_heads, kv_stride, modulo_len);
+    break;
+  case 256:
+    store_kv_fp4_rows_kernel<8><<<static_cast<unsigned>(blocks), threads, 0, stream>>>(
+        k_cache, k_scales, v_cache, v_scales, k_src, v_src, start_pos, row0,
+        n_store, kv_heads, kv_stride, modulo_len);
+    break;
+  default:
+    store_kv_fp4_rows_kernel<16><<<static_cast<unsigned>(blocks), threads, 0, stream>>>(
+        k_cache, k_scales, v_cache, v_scales, k_src, v_src, start_pos, row0,
+        n_store, kv_heads, kv_stride, modulo_len);
+    break;
+  }
   return cudaGetLastError();
 }
 

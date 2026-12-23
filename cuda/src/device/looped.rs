@@ -34,23 +34,26 @@ use crate::moe::{
 };
 use crate::profile::{Cost, Op, span};
 use crate::{
-    AttentionBiasInputs, AttentionOutEpilogue, Blas, Cuda, CudaError, DeviceBuffer, GemmShape,
-    PrefillBias, Q8ChunkStaging, QuantTarget, ResidualRmsNorm, add_vectors_n, argmax_rows_into,
-    attention_batch_mixed_biased, attention_decode_mixed_biased, attention_decode_mixed_biased_dev,
+    AttentionBiasInputs, AttentionOutEpilogue, Blas, Cuda, CudaError, DeviceBuffer,
+    Fp4ChunkStaging, GemmShape, PrefillBias, Q8ChunkStaging, QuantTarget, ResidualRmsNorm,
+    add_vectors_n, argmax_rows_into, attention_batch_fp4_biased, attention_batch_mixed_biased,
+    attention_decode_mixed_biased, attention_decode_mixed_biased_dev,
     attention_decode_mixed_biased_epilogue, attention_decode_mixed_biased_masked,
-    attention_prefill_f16, attention_prefill_f16_supported, attention_prefill_q8,
-    attention_prefill_q8_ring, block_residual_multi, block_residual_multi_into,
-    block_residual_rmsnorm_quant, causal_short_conv_dynamic_in_place,
-    causal_short_conv_static_in_place, causal_short_conv_static_residual, convert_f32_to_bf16_n,
-    decode_chunks, decode_head_warps, inkling_local_qkvr_prep_store_q8, l2_clip_headwise_in_place,
-    l2_clip_log_scale_headwise_in_place, l2_clip_log_scale_headwise_in_place_dev,
-    log_scale_positions_in_place, logit_softcap, logit_softcap_n, message_gate_down,
-    message_gate_down_batch3, message_gate_up_blend, message_gate_up_blend_batch3, mul_sigmoid,
-    mul_sigmoid_quant, rel_bias_table, rms0_concat_pair, rms0_headwise_in_place, rmsnorm,
-    rmsnorm_rows, scale_f32_in_place, scale_f32_in_place_n, set_u8_at, small_bf16_matvec_f32,
-    store_kv_f16_rows, store_kv_pairs_f16, store_kv_pairs_f16_dev, store_kv_pairs_q8_row_broadcast,
-    store_kv_pairs_q8_row_broadcast_dev, store_kv_q8_rows, supports_fused_out_gate_quant,
-    tanh_gated_blend_in_place,
+    attention_prefill_f16, attention_prefill_f16_supported, attention_prefill_fp4,
+    attention_prefill_fp4_ring, attention_prefill_q8, attention_prefill_q8_ring,
+    block_residual_multi, block_residual_multi_into, block_residual_rmsnorm_quant,
+    causal_short_conv_dynamic_in_place, causal_short_conv_static_in_place,
+    causal_short_conv_static_residual, convert_f32_to_bf16_n, decode_chunks, decode_head_warps,
+    hadamard_heads, hadamard_out_epilogue, inkling_local_qkvr_prep_store_q8,
+    l2_clip_headwise_in_place, l2_clip_log_scale_headwise_in_place,
+    l2_clip_log_scale_headwise_in_place_dev, log_scale_positions_in_place, logit_softcap,
+    logit_softcap_n, message_gate_down, message_gate_down_batch3, message_gate_up_blend,
+    message_gate_up_blend_batch3, mul_sigmoid, mul_sigmoid_quant, rel_bias_table, rms0_concat_pair,
+    rms0_headwise_in_place, rmsnorm, rmsnorm_rows, scale_f32_in_place, scale_f32_in_place_n,
+    set_u8_at, small_bf16_matvec_f32, store_kv_f16_rows, store_kv_fp4_rows, store_kv_pairs_f16,
+    store_kv_pairs_f16_dev, store_kv_pairs_fp4, store_kv_pairs_fp4_dev,
+    store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev, store_kv_q8_rows,
+    supports_fused_out_gate_quant, tanh_gated_blend_in_place,
 };
 
 /// Unweighted RMS epsilon for block-attention residuals.
@@ -1780,7 +1783,7 @@ fn project_group_batch(
 fn store_and_attend_row(
     cuda: &Cuda,
     cache: &mut DeviceKv,
-    q: &DeviceBuffer,
+    q: &mut DeviceBuffer,
     k_row: &DeviceBuffer,
     v_row: &DeviceBuffer,
     attn_out: &mut DeviceBuffer,
@@ -1806,7 +1809,7 @@ fn store_and_attend_row(
 fn store_and_attend_row_epilogue(
     cuda: &Cuda,
     cache: &mut DeviceKv,
-    q: &DeviceBuffer,
+    q: &mut DeviceBuffer,
     k_row: &DeviceBuffer,
     v_row: &DeviceBuffer,
     attn_out: &mut DeviceBuffer,
@@ -1826,6 +1829,80 @@ fn store_and_attend_row_epilogue(
     skip_kv_store: bool,
 ) -> Result<(), DeviceError> {
     let cache_pos = position % cache.cache_len;
+    if let DeviceKvStorage::Fp4 {
+        k,
+        k_scales,
+        v,
+        v_scales,
+        ..
+    } = &mut cache.storage
+    {
+        if !skip_kv_store {
+            if let Some((step_meta, _, _)) = dev_step {
+                store_kv_pairs_fp4_dev(
+                    cuda,
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                    k_row,
+                    v_row,
+                    Some((q, heads)),
+                    step_meta,
+                    cache.cache_len,
+                    kv_heads,
+                    head_dim,
+                    kv_dim,
+                )?;
+            } else {
+                store_kv_pairs_fp4(
+                    cuda,
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                    k_row,
+                    v_row,
+                    Some((q, heads)),
+                    cache_pos,
+                    kv_heads,
+                    head_dim,
+                    kv_dim,
+                )?;
+            }
+        } else {
+            hadamard_heads(cuda, q, heads, head_dim, true)?;
+        }
+        crate::attention_decode_fp4_opts(
+            cuda,
+            q,
+            0,
+            attn_out,
+            0,
+            splits,
+            crate::Fp4CacheView {
+                k,
+                v,
+                k_scales,
+                v_scales,
+                cache_len: cache.cache_len,
+            },
+            dev_step.is_none().then_some((position, start)),
+            dev_step,
+            kv_dim,
+            head_dim,
+            heads,
+            kv_heads,
+            cache.ring,
+            scale,
+            softcap,
+            extras,
+            None,
+            key_valid,
+        )?;
+        hadamard_out_epilogue(cuda, attn_out, heads, head_dim, epilogue)?;
+        return Ok(());
+    }
     if !skip_kv_store {
         match &mut cache.storage {
             DeviceKvStorage::F16 { k, v } => {
@@ -1880,6 +1957,7 @@ fn store_and_attend_row_epilogue(
                     )?;
                 }
             }
+            DeviceKvStorage::Fp4 { .. } => unreachable!("handled above"),
             DeviceKvStorage::Specache(_) => {
                 return Err(unsupported("looped decoder does not support SpeCache"));
             }
@@ -1905,6 +1983,7 @@ fn store_and_attend_row_epilogue(
             true,
             *blocks_per_row,
         ),
+        DeviceKvStorage::Fp4 { .. } => unreachable!("handled above"),
         DeviceKvStorage::Specache(_) => {
             return Err(unsupported("looped decoder does not support SpeCache"));
         }
@@ -4008,7 +4087,7 @@ fn run_looped_layer(
     store_and_attend_row_epilogue(
         cuda,
         &mut visit.kv,
-        &scratch.q,
+        &mut scratch.q,
         &scratch.k,
         &scratch.v,
         &mut scratch.attn_out,
@@ -4395,6 +4474,8 @@ struct LoopedBatch {
     rel_table: Option<DeviceBuffer>,
     /// Staging for a q8 chunk that wraps a sliding-window ring.
     q8_ring: Option<Q8ChunkStaging>,
+    /// Staging for an fp4 chunk that wraps a sliding-window ring.
+    fp4_ring: Option<Fp4ChunkStaging>,
 }
 
 impl LoopedBatch {
@@ -4432,6 +4513,16 @@ impl LoopedBatch {
                 .any(|layer| layer.attention.as_ref().is_some_and(|a| a.window > 0))
         {
             Some(Q8ChunkStaging::new(cuda, cap, max_kv_stride)?)
+        } else {
+            None
+        };
+        let fp4_ring = if model.kv_type() == DeviceKvType::Fp4
+            && model
+                .layers
+                .iter()
+                .any(|layer| layer.attention.as_ref().is_some_and(|a| a.window > 0))
+        {
+            Some(Fp4ChunkStaging::new(cuda, cap, max_kv_stride)?)
         } else {
             None
         };
@@ -4488,6 +4579,7 @@ impl LoopedBatch {
             tiled: !model.untiled_prefill_attention,
             rel_table,
             q8_ring,
+            fp4_ring,
         };
         super::ensure_prefill_headroom(cuda)?;
         Ok(batch)
@@ -5652,6 +5744,11 @@ fn prefill_looped_layer(
     let tiled = batch.tiled
         && (no_wrap || window_ring)
         && attention_prefill_f16_supported(cuda, head_dim, heads, kv_heads)?;
+    let rotate_fp4_batch =
+        matches!(cache.storage, DeviceKvStorage::Fp4 { .. }) && (tiled || fits_batch);
+    if rotate_fp4_batch {
+        hadamard_heads(cuda, &mut batch.q, n * heads, head_dim, true)?;
+    }
 
     if tiled {
         let rel = match (&blk.relative_bias, batch.rel_table.as_mut()) {
@@ -5791,6 +5888,84 @@ fn prefill_looped_layer(
                     bias,
                 )?;
             }
+            DeviceKvStorage::Fp4 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+                ..
+            } if !no_wrap => {
+                let staging = batch.fp4_ring.as_mut().ok_or_else(|| {
+                    unsupported(format!("layer {index}: missing fp4 ring staging"))
+                })?;
+                attention_prefill_fp4_ring(
+                    cuda,
+                    &batch.q,
+                    &batch.k,
+                    &batch.v,
+                    k,
+                    v,
+                    k_scales,
+                    v_scales,
+                    staging,
+                    &mut batch.attn_out,
+                    n,
+                    start_pos,
+                    kv_dim,
+                    head_dim,
+                    heads,
+                    kv_heads,
+                    cache.cache_len,
+                    attn.scale,
+                    attn_logit_softcap,
+                    attn.window,
+                    bias,
+                )?;
+            }
+            DeviceKvStorage::Fp4 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+                ..
+            } => {
+                store_kv_fp4_rows(
+                    cuda,
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                    &batch.k,
+                    &batch.v,
+                    start_pos,
+                    0,
+                    n,
+                    kv_heads,
+                    head_dim,
+                    kv_dim,
+                    cache.cache_len,
+                )?;
+                attention_prefill_fp4(
+                    cuda,
+                    &batch.q,
+                    k,
+                    v,
+                    k_scales,
+                    v_scales,
+                    &mut batch.attn_out,
+                    n,
+                    start_pos,
+                    kv_dim,
+                    head_dim,
+                    heads,
+                    kv_heads,
+                    cache.cache_len,
+                    attn.scale,
+                    attn_logit_softcap,
+                    attn.window,
+                    bias,
+                )?;
+            }
             DeviceKvStorage::Specache(_) => {
                 return Err(unsupported("looped decoder does not support SpeCache"));
             }
@@ -5893,6 +6068,51 @@ fn prefill_looped_layer(
                     extras,
                 )?;
             }
+            DeviceKvStorage::Fp4 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+                ..
+            } => {
+                store_kv_fp4_rows(
+                    cuda,
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                    &batch.k,
+                    &batch.v,
+                    start_pos,
+                    0,
+                    n,
+                    kv_heads,
+                    head_dim,
+                    kv_dim,
+                    cache.cache_len,
+                )?;
+                attention_batch_fp4_biased(
+                    cuda,
+                    &batch.q,
+                    &mut batch.attn_out,
+                    k,
+                    v,
+                    k_scales,
+                    v_scales,
+                    n,
+                    start_pos,
+                    kv_dim,
+                    head_dim,
+                    heads,
+                    kv_heads,
+                    cache.cache_len,
+                    attn.scale,
+                    attn_logit_softcap,
+                    attn.window,
+                    cache.ring,
+                    extras,
+                )?;
+            }
             DeviceKvStorage::Specache(_) => {
                 return Err(unsupported("looped decoder does not support SpeCache"));
             }
@@ -5925,7 +6145,7 @@ fn prefill_looped_layer(
             store_and_attend_row(
                 cuda,
                 cache,
-                &scratch.q,
+                &mut scratch.q,
                 &scratch.k,
                 &scratch.v,
                 &mut scratch.attn_out,
@@ -5950,6 +6170,10 @@ fn prefill_looped_layer(
                 q_dim,
             )?;
         }
+    }
+
+    if rotate_fp4_batch {
+        hadamard_heads(cuda, &mut batch.attn_out, n * heads, head_dim, false)?;
     }
 
     drop(section);

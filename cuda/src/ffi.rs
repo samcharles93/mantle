@@ -72,6 +72,10 @@ pub(crate) struct AttnDecodeArgsC {
     // Sparse QSA graph mode: selection length = sel_len_base + (pos+1) % sel_mod.
     pub(crate) sel_len_base: i32,
     pub(crate) sel_mod: i32,
+    pub(crate) cache_k_fp4: *const u8,
+    pub(crate) cache_v_fp4: *const u8,
+    pub(crate) cache_k_fp4_scales: *const u8,
+    pub(crate) cache_v_fp4_scales: *const u8,
 }
 
 /// FFI layout matching `InklingLocalQkvrArgs` in `cuda/kernels/shortconv.cu`.
@@ -1662,6 +1666,74 @@ unsafe extern "C" {
         modulo_len: i32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn mantleCudaHadamardHeadsF32(
+        x: *mut f32,
+        n_heads_total: i32,
+        head_dim: i32,
+        forward: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaHadamardOutEpilogueF32(
+        attn: *mut f32,
+        gate: *const f32,
+        xq: *mut i8,
+        xs: *mut f32,
+        n_head: i32,
+        head_dim: i32,
+        gate_per_head: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaStoreKVPairsFp4(
+        k_cache: *mut u8,
+        k_scales: *mut u8,
+        v_cache: *mut u8,
+        v_scales: *mut u8,
+        k_src: *const f32,
+        v_src: *const f32,
+        q_inplace: *mut f32,
+        cache_pos: i32,
+        kv_heads: i32,
+        n_head_q: i32,
+        head_dim: i32,
+        kv_stride: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaStoreKVPairsFp4Dev(
+        k_cache: *mut u8,
+        k_scales: *mut u8,
+        v_cache: *mut u8,
+        v_scales: *mut u8,
+        k_src: *const f32,
+        v_src: *const f32,
+        q_inplace: *mut f32,
+        pos_ptr: *const i32,
+        cache_len: i32,
+        kv_heads: i32,
+        n_head_q: i32,
+        head_dim: i32,
+        kv_stride: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaStoreKVFp4Rows(
+        k_cache: *mut u8,
+        k_scales: *mut u8,
+        v_cache: *mut u8,
+        v_scales: *mut u8,
+        k_src: *const f32,
+        v_src: *const f32,
+        start_pos: i32,
+        row0: i32,
+        n_rows: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        kv_stride: i32,
+        modulo_len: i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaSplitFusedQGateF32(
         q: *mut f32,
         gate: *mut f32,
@@ -1815,6 +1887,43 @@ unsafe extern "C" {
         n_rows: i32,
         kv_stride: i32,
         blocks_per_row: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAttentionPrefillFp4(
+        q: *const f32,
+        k_new: *const f32,
+        v_new: *const f32,
+        cache_k: *const u8,
+        cache_v: *const u8,
+        k_scales: *const u8,
+        v_scales: *const u8,
+        out: *mut f32,
+        n: i32,
+        start_pos: i32,
+        kv_stride: i32,
+        head_dim: i32,
+        n_head: i32,
+        kv_heads: i32,
+        cache_len: i32,
+        scale: f32,
+        softcap: f32,
+        window: i32,
+        sinks: *const f32,
+        rel_table: *const f32,
+        rel_extent: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaDequantKVFp4Rows(
+        k_fp4: *const u8,
+        k_scales: *const u8,
+        v_fp4: *const u8,
+        v_scales: *const u8,
+        k_out: *mut f32,
+        v_out: *mut f32,
+        n_rows: i32,
+        kv_stride: i32,
         stream: CudaStream,
     ) -> i32;
 
@@ -1986,6 +2095,32 @@ unsafe extern "C" {
         out: *mut f32,
         use_q8_k: i32,
         use_q8_v: i32,
+        n_tokens: i32,
+        start_pos: i32,
+        kv_stride: i32,
+        head_dim: i32,
+        n_head: i32,
+        kv_heads: i32,
+        cache_len: i32,
+        scale: f32,
+        softcap: f32,
+        window: i32,
+        ring: i32,
+        d_rel: i32,
+        rel_extent: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAttentionBatchFp4BiasedF32(
+        q: *const f32,
+        cache_k_fp4: *const u8,
+        cache_v_fp4: *const u8,
+        cache_k_scales: *const u8,
+        cache_v_scales: *const u8,
+        sinks: *const f32,
+        rel_states: *const f32,
+        rel_proj: *const f32,
+        out: *mut f32,
         n_tokens: i32,
         start_pos: i32,
         kv_stride: i32,

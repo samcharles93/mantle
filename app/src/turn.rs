@@ -757,6 +757,7 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
             mtp: opts.mtp,
             mtp_steps: opts.mtp_steps,
             specache: opts.specache,
+            fp4_kv: opts.cache_type == "fp4",
         },
         &load_opts,
         verify_policy,

@@ -65,26 +65,28 @@
 //! synchronisation is the logits download.
 
 use crate::{
-    Blas, Cuda, CudaError, DeviceBuffer, GemmShape, Int8Decode, PrefillBias, Q8ChunkStaging,
-    QkPrep, QkSide, QsaCompressBatchArgs, QuantActivation, QuantTarget, ResidualRmsNorm,
-    SigmaBlockAttnArgs, SigmaPrefixKv, TableFormat, add_bias_rows, add_vectors, add_vectors_n,
-    apply_rope_rows, attention_inner_f16_cache, attention_inner_f16_cache_batch,
-    attention_inner_mixed_cache, attention_inner_mixed_cache_batch, attention_prefill_f16,
-    attention_prefill_f16_supported, attention_prefill_q8, attention_prefill_q8_ring,
-    attn_gate_scale, convert_f32_to_bf16_n, copy_strided_rows, deltanet_conv_silu_batch,
-    deltanet_conv_silu_decode_batch_ptrs, deltanet_decode_batch_ptrs, deltanet_prefill_batch,
-    deltanet_prefill_chunked, deltanet_step_gated_quant_batch_ptrs, logit_softcap,
-    qsa_compress_blocks_batch, qsa_prep_queries_batch, qsa_update_tail_batch,
-    quant_batch_mma_supported, quant_matvec_cached_batch, quant_matvec_cached_batch_mma_hilo,
-    quant_matvec_k4_batch, quant_matvec_k4_batch_mma_hilo, quant_matvec_k4_gate_up_act_batch_mma,
-    quant_matvec_q4_batch, quant_matvec_q4_batch_mma_hilo, quant_matvec_q4_gate_up_act_batch_mma,
-    quant_matvec_table_batch, quant_matvec_table_batch_mma_hilo,
-    quant_matvec_table_gate_up_act_batch_mma, quant_reuse_next, repeat_streams_rows, rmsnorm,
-    rmsnorm_gated_heads, rmsnorm_gated_heads_quant_opt, rmsnorm_rows, round_bf16_n, scale_add,
-    scale_f32_in_place, scale_f32_in_place_n, scale_rows_llama4, shortconv_depthwise_batch,
-    shortconv_depthwise_decode_batch_ptrs, shortconv_state_rotate, sigma_block_attention,
-    split_fused_q_gate, store_kv_f16_row, store_kv_f16_rows, store_kv_pairs_q8_row_broadcast,
-    store_kv_q8_rows, stream_write_back_rows, upload_device_ptrs,
+    Blas, Cuda, CudaError, DeviceBuffer, Fp4ChunkStaging, GemmShape, Int8Decode, PrefillBias,
+    Q8ChunkStaging, QkPrep, QkSide, QsaCompressBatchArgs, QuantActivation, QuantTarget,
+    ResidualRmsNorm, SigmaBlockAttnArgs, SigmaPrefixKv, TableFormat, add_bias_rows, add_vectors,
+    add_vectors_n, apply_rope_rows, attention_batch_fp4_biased, attention_inner_f16_cache,
+    attention_inner_f16_cache_batch, attention_inner_mixed_cache,
+    attention_inner_mixed_cache_batch, attention_prefill_f16, attention_prefill_f16_supported,
+    attention_prefill_fp4, attention_prefill_fp4_ring, attention_prefill_q8,
+    attention_prefill_q8_ring, attn_gate_scale, convert_f32_to_bf16_n, copy_strided_rows,
+    deltanet_conv_silu_batch, deltanet_conv_silu_decode_batch_ptrs, deltanet_decode_batch_ptrs,
+    deltanet_prefill_batch, deltanet_prefill_chunked, deltanet_step_gated_quant_batch_ptrs,
+    hadamard_heads, logit_softcap, qsa_compress_blocks_batch, qsa_prep_queries_batch,
+    qsa_update_tail_batch, quant_batch_mma_supported, quant_matvec_cached_batch,
+    quant_matvec_cached_batch_mma_hilo, quant_matvec_k4_batch, quant_matvec_k4_batch_mma_hilo,
+    quant_matvec_k4_gate_up_act_batch_mma, quant_matvec_q4_batch, quant_matvec_q4_batch_mma_hilo,
+    quant_matvec_q4_gate_up_act_batch_mma, quant_matvec_table_batch,
+    quant_matvec_table_batch_mma_hilo, quant_matvec_table_gate_up_act_batch_mma, quant_reuse_next,
+    repeat_streams_rows, rmsnorm, rmsnorm_gated_heads, rmsnorm_gated_heads_quant_opt, rmsnorm_rows,
+    round_bf16_n, scale_add, scale_f32_in_place, scale_f32_in_place_n, scale_rows_llama4,
+    shortconv_depthwise_batch, shortconv_depthwise_decode_batch_ptrs, shortconv_state_rotate,
+    sigma_block_attention, split_fused_q_gate, store_kv_f16_row, store_kv_f16_rows,
+    store_kv_fp4_rows, store_kv_pairs_fp4, store_kv_pairs_q8_row_broadcast, store_kv_q8_rows,
+    stream_write_back_rows, upload_device_ptrs,
 };
 
 use super::cost;
@@ -2273,6 +2275,13 @@ fn kv_buffers(storage: &DeviceKvStorage) -> Vec<&DeviceBuffer> {
             v,
             v_scales,
             ..
+        }
+        | DeviceKvStorage::Fp4 {
+            k,
+            k_scales,
+            v,
+            v_scales,
+            ..
         } => vec![k, k_scales, v, v_scales],
         DeviceKvStorage::Specache(_) => Vec::new(),
     }
@@ -2384,6 +2393,9 @@ pub(super) struct Batch {
     /// Present when a q8 cache has a sliding-window layer, whose ring a long
     /// chunk can wrap.
     q8_ring: Option<Q8ChunkStaging>,
+    /// Present when an fp4 cache has a sliding-window layer, whose ring a long
+    /// chunk can wrap.
+    fp4_ring: Option<Fp4ChunkStaging>,
     /// Online-softmax running max `[n * head_count]` for SpeCache tiled prefill.
     specache_row_max: Option<DeviceBuffer>,
     /// Online-softmax running sum `[n * head_count]` for SpeCache tiled prefill.
@@ -2557,6 +2569,16 @@ impl Batch {
         } else {
             None
         };
+        let fp4_ring = if model.kv_type() == DeviceKvType::Fp4
+            && model
+                .layers
+                .iter()
+                .any(|layer| layer.attention.as_ref().is_some_and(|a| a.window > 0))
+        {
+            Some(Fp4ChunkStaging::new(cuda, n, dims.max_kv_stride)?)
+        } else {
+            None
+        };
         let (specache_row_max, specache_row_sum) = if model.specache.is_some() {
             let stats_len = n * dims.head_count;
             (
@@ -2593,6 +2615,7 @@ impl Batch {
             ngram_ptrs,
             qsa,
             q8_ring,
+            fp4_ring,
             specache_row_max,
             specache_row_sum,
             gemm: GemmScratch {
@@ -3978,6 +4001,7 @@ fn choose_attention_path(
 }
 
 /// Stores `n` rows of `(k_normed, v)` into `cache.storage` starting at `start_pos`.
+#[allow(clippy::too_many_arguments)]
 fn store_kv_rows_storage(
     cuda: &Cuda,
     cache: &mut DeviceKv,
@@ -3985,6 +4009,8 @@ fn store_kv_rows_storage(
     v: &DeviceBuffer,
     start_pos: usize,
     n: usize,
+    kv_heads: usize,
+    head_dim: usize,
     kv_stride: usize,
 ) -> Result<(), CudaError> {
     match &mut cache.storage {
@@ -4022,6 +4048,28 @@ fn store_kv_rows_storage(
             n,
             kv_stride,
             *blocks_per_row,
+            cache.cache_len,
+        ),
+        DeviceKvStorage::Fp4 {
+            k: cache_k,
+            k_scales,
+            v: cache_v,
+            v_scales,
+            ..
+        } => store_kv_fp4_rows(
+            cuda,
+            cache_k,
+            k_scales,
+            cache_v,
+            v_scales,
+            k_normed,
+            v,
+            start_pos,
+            0,
+            n,
+            kv_heads,
+            head_dim,
+            kv_stride,
             cache.cache_len,
         ),
         DeviceKvStorage::Specache(_) => Err(CudaError::invalid(
@@ -4098,6 +4146,32 @@ fn attend_dense_rows_from_cache(
             attention.window,
             PrefillBias::default(),
         ),
+        DeviceKvStorage::Fp4 {
+            k: cache_k,
+            v: cache_v,
+            k_scales,
+            v_scales,
+            ..
+        } if tiled => attention_prefill_fp4(
+            cuda,
+            q_normed,
+            cache_k,
+            cache_v,
+            k_scales,
+            v_scales,
+            attn,
+            rows,
+            start_pos,
+            kv_stride,
+            attention.head_dim,
+            n_head,
+            attention.kv_heads,
+            cache.cache_len,
+            attention.scale,
+            softcap,
+            attention.window,
+            PrefillBias::default(),
+        ),
         DeviceKvStorage::F16 {
             k: cache_k,
             v: cache_v,
@@ -4150,6 +4224,33 @@ fn attend_dense_rows_from_cache(
             attention.window,
             false,
         ),
+        DeviceKvStorage::Fp4 {
+            k: cache_k,
+            k_scales,
+            v: cache_v,
+            v_scales,
+            ..
+        } => attention_batch_fp4_biased(
+            cuda,
+            q_normed,
+            attn,
+            cache_k,
+            cache_v,
+            k_scales,
+            v_scales,
+            rows,
+            start_pos,
+            kv_stride,
+            attention.head_dim,
+            n_head,
+            attention.kv_heads,
+            cache.cache_len,
+            attention.scale,
+            softcap,
+            attention.window,
+            false,
+            crate::AttentionBiasInputs::default(),
+        ),
         DeviceKvStorage::Specache(_) => Err(CudaError::invalid(
             "attend_dense_rows_from_cache",
             "dense cache batch attention is not used on SpeCache layers",
@@ -4197,6 +4298,7 @@ fn run_attention_batch(
         v_normed,
         qsa: qsa_batch,
         q8_ring,
+        fp4_ring,
         specache_row_max,
         specache_row_sum,
         gemm: scratch,
@@ -4532,6 +4634,26 @@ fn run_attention_batch(
         let complete_last = (last_pos + 1) / qsa.compress_ratio;
         (complete_last > keep).then_some(qsa)
     });
+    let is_fp4 = match &target {
+        CudaBatchTarget::Decode { seqs } => seqs
+            .first()
+            .and_then(|s| s.kv.get(layer))
+            .and_then(Option::as_ref)
+            .is_some_and(|c| matches!(c.storage, DeviceKvStorage::Fp4 { .. })),
+        _ => matches!(cache.storage, DeviceKvStorage::Fp4 { .. }),
+    };
+    let uses_ranges_only = !matches!(
+        target,
+        CudaBatchTarget::Decode { .. } | CudaBatchTarget::BidirectionalBlock { .. }
+    ) && sparse_qsa.is_none()
+        && ranges.is_some()
+        && attention.window == 0;
+    let rotate_fp4 = is_fp4
+        && !matches!(target, CudaBatchTarget::BidirectionalBlock { .. })
+        && !uses_ranges_only;
+    if rotate_fp4 {
+        hadamard_heads(cuda, q_normed, n * n_head, attention.head_dim, true)?;
+    }
 
     if let CudaBatchTarget::Decode { seqs } = target {
         for (row, seq) in seqs.iter_mut().enumerate() {
@@ -4623,6 +4745,11 @@ fn run_attention_batch(
                     blocks_per_row: *blocks_per_row,
                     cache_len: cache.cache_len,
                 },
+                DeviceKvStorage::Fp4 { .. } => {
+                    return Err(unsupported(
+                        "sigma bidirectional block attention does not support FP4 KV cache",
+                    ));
+                }
                 DeviceKvStorage::Specache(_) => {
                     return Err(unsupported(
                         "sigma bidirectional block attention does not support SpeCache",
@@ -4702,7 +4829,17 @@ fn run_attention_batch(
                 )?;
             }
         } else {
-            store_kv_rows_storage(cuda, cache, k_normed, v, start_pos, n, kv_stride)?;
+            store_kv_rows_storage(
+                cuda,
+                cache,
+                k_normed,
+                v,
+                start_pos,
+                n,
+                attention.kv_heads,
+                attention.head_dim,
+                kv_stride,
+            )?;
             if dense_end > 0 {
                 // The sparse suffix doesn't change causal visibility for earlier queries.
                 let path = choose_attention_path(
@@ -4974,7 +5111,67 @@ fn run_attention_batch(
                     )?;
                 }
                 DeviceKvStorage::Q8 { .. } => {
-                    store_kv_rows_storage(cuda, cache, k_normed, v, start_pos, n, kv_stride)?;
+                    store_kv_rows_storage(
+                        cuda,
+                        cache,
+                        k_normed,
+                        v,
+                        start_pos,
+                        n,
+                        attention.kv_heads,
+                        attention.head_dim,
+                        kv_stride,
+                    )?;
+                    attend_dense_rows_from_cache(
+                        cuda, true, cache, q_normed, attn, start_pos, n, attention, n_head, softcap,
+                    )?;
+                }
+                DeviceKvStorage::Fp4 {
+                    k: cache_k,
+                    k_scales,
+                    v: cache_v,
+                    v_scales,
+                    ..
+                } if start_pos + n > cache.cache_len => {
+                    let staging = fp4_ring
+                        .as_mut()
+                        .ok_or_else(|| shape("prefill attention", "missing fp4 ring staging"))?;
+                    attention_prefill_fp4_ring(
+                        cuda,
+                        q_normed,
+                        k_normed,
+                        v,
+                        cache_k,
+                        cache_v,
+                        k_scales,
+                        v_scales,
+                        staging,
+                        attn,
+                        n,
+                        start_pos,
+                        kv_stride,
+                        attention.head_dim,
+                        n_head,
+                        attention.kv_heads,
+                        cache.cache_len,
+                        attention.scale,
+                        softcap,
+                        attention.window,
+                        PrefillBias::default(),
+                    )?;
+                }
+                DeviceKvStorage::Fp4 { .. } => {
+                    store_kv_rows_storage(
+                        cuda,
+                        cache,
+                        k_normed,
+                        v,
+                        start_pos,
+                        n,
+                        attention.kv_heads,
+                        attention.head_dim,
+                        kv_stride,
+                    )?;
                     attend_dense_rows_from_cache(
                         cuda, true, cache, q_normed, attn, start_pos, n, attention, n_head, softcap,
                     )?;
@@ -4982,7 +5179,17 @@ fn run_attention_batch(
                 DeviceKvStorage::Specache(_) => unreachable!("handled above"),
             },
             AttentionPath::BatchRows => {
-                store_kv_rows_storage(cuda, cache, k_normed, v, start_pos, n, kv_stride)?;
+                store_kv_rows_storage(
+                    cuda,
+                    cache,
+                    k_normed,
+                    v,
+                    start_pos,
+                    n,
+                    attention.kv_heads,
+                    attention.head_dim,
+                    kv_stride,
+                )?;
                 attend_dense_rows_from_cache(
                     cuda, false, cache, q_normed, attn, start_pos, n, attention, n_head, softcap,
                 )?;
@@ -5002,6 +5209,10 @@ fn run_attention_batch(
             }
         }
         drop(attn_range);
+    }
+
+    if rotate_fp4 {
+        hadamard_heads(cuda, attn, n * n_head, attention.head_dim, false)?;
     }
 
     let gated = attention.gate.is_some() || attention.fused_q_gate;
@@ -5244,6 +5455,28 @@ fn store_and_attend_row_split(
                 *blocks_per_row,
             )?;
         }
+        DeviceKvStorage::Fp4 {
+            k: cache_k,
+            k_scales,
+            v: cache_v,
+            v_scales,
+            ..
+        } => {
+            store_kv_pairs_fp4(
+                cuda,
+                cache_k,
+                k_scales,
+                cache_v,
+                v_scales,
+                &k_row,
+                &v_row,
+                None,
+                cache_pos,
+                attention.kv_heads,
+                attention.head_dim,
+                kv_stride,
+            )?;
+        }
         DeviceKvStorage::Specache(_) => {
             return Err(CudaError::invalid(
                 "store_and_attend_row",
@@ -5344,6 +5577,41 @@ fn store_and_attend_row_split(
                 cache.ring,
                 attention.scale,
                 softcap,
+            )?;
+        }
+        DeviceKvStorage::Fp4 {
+            k: cache_k,
+            k_scales,
+            v: cache_v,
+            v_scales,
+            ..
+        } => {
+            crate::attention_decode_fp4_opts(
+                cuda,
+                &q_row,
+                0,
+                &mut out_row,
+                0,
+                splits_row,
+                crate::Fp4CacheView {
+                    k: cache_k,
+                    v: cache_v,
+                    k_scales,
+                    v_scales,
+                    cache_len: cache.cache_len,
+                },
+                Some((pos, start)),
+                None,
+                kv_stride,
+                attention.head_dim,
+                n_head,
+                attention.kv_heads,
+                cache.ring,
+                attention.scale,
+                softcap,
+                crate::AttentionBiasInputs::default(),
+                None,
+                None,
             )?;
         }
         DeviceKvStorage::Specache(_) => {

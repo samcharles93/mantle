@@ -72,6 +72,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/k4_dot.h");
     println!("cargo:rerun-if-changed=kernels/table_dot.h");
     println!("cargo:rerun-if-changed=kernels/rope.h");
+    println!("cargo:rerun-if-changed=kernels/kv_fp4.h");
     println!("cargo:rerun-if-changed=kernels/pdl.h");
     println!("cargo:rerun-if-changed=kernels/mma_utils.h");
     println!("cargo:rerun-if-env-changed=MANTLE_CUDA_ARCH");

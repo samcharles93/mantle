@@ -653,6 +653,7 @@ fn check_device_parity(path: &Path, kv_type: DeviceKvType, label: &str) {
     let (blk_tol, logit_tol, x_tol) = match kv_type {
         DeviceKvType::F16 => (2e-3f32, 5e-3f32, 2e-3f64),
         DeviceKvType::Q8 => (2e-2f32, 3e-2f32, 1e-2f64),
+        DeviceKvType::Fp4 => unreachable!("sigma bidirectional block attention rejects FP4 KV"),
     };
     assert!(cond_err < blk_tol, "{label} block_cond err {cond_err:.2e}");
     assert!(iso_err < 1e-4, "{label} block_isolated err {iso_err:.2e}");

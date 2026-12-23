@@ -68,6 +68,7 @@ fn exact_kv_buf_sizes(kv_type: DeviceKvType, rows: usize, width: usize) -> Optio
             let scales = rows.checked_mul(blocks)?.checked_mul(4)?;
             Some([elems, scales, elems, scales])
         }
+        DeviceKvType::Fp4 => None,
     }
 }
 
@@ -318,6 +319,9 @@ impl ExactKvDev {
                     v_scales: cuda.alloc_f32(scale_elems)?,
                 }
             }
+            DeviceKvType::Fp4 => {
+                return Err(unsupported("SpeCache does not support FP4 KV cache"));
+            }
         })
     }
 
@@ -411,6 +415,9 @@ impl ExactKvPinned {
                     v: cuda.alloc_pinned_bytes(elems)?,
                     v_scales: cuda.alloc_pinned_f32(scale_elems)?,
                 }
+            }
+            DeviceKvType::Fp4 => {
+                return Err(unsupported("SpeCache does not support FP4 KV cache"));
             }
         })
     }
@@ -551,6 +558,7 @@ impl HostKvPage {
                     elems * 2 + scale_elems * 8,
                 )
             }
+            DeviceKvType::Fp4 => unreachable!("SpeCache rejects FP4 in validate_supported_with"),
         }
     }
 }
@@ -586,6 +594,7 @@ impl PagedHostKv {
         match self.kv_type {
             DeviceKvType::F16 => self.max_context * self.kv_stride * 4,
             DeviceKvType::Q8 => self.max_context * (self.kv_stride * 2 + self.blocks_per_row * 8),
+            DeviceKvType::Fp4 => unreachable!("SpeCache rejects FP4 in validate_supported_with"),
         }
     }
 

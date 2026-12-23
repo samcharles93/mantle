@@ -418,7 +418,7 @@ fn load_cuda_sigma(
             None | Some(0) => usize::MAX,
             Some(context) => context,
         },
-        kv_type: crate::device_kv_type(crate::kv_dtype(cache_type)),
+        kv_type: crate::device_kv_type(crate::kv_dtype(cache_type), cache_type == "fp4"),
         disable_swa: no_swa,
         fit_context: max_context
             .is_none()
@@ -480,6 +480,7 @@ fn load_backend(
                 let kv_label = match dev.kv_type() {
                     DeviceKvType::Q8 => "q8",
                     DeviceKvType::F16 => "f16",
+                    DeviceKvType::Fp4 => "fp4",
                 };
                 let profile_report = dev
                     .model()

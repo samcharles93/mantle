@@ -339,12 +339,21 @@ fn q8_kv_requires_32_aligned_head_dim_and_kv_stride() {
         "Q8 rejects head_dim=16 even when kv_stride=32",
     );
 
-    // head_dim = 32, head_kv = 2 -> kv_stride = 64: valid for both F16 and Q8.
+    // head_dim = 32, head_kv = 2 -> kv_stride = 64: valid for F16, Q8 and FP4.
     let aligned = supported_instance_with_heads(4, 2, 32);
     validate_supported(&aligned, DeviceKvType::F16, MoePlacement::DeviceOnly, 1)
         .expect("F16 accepts head_dim=32");
     validate_supported(&aligned, DeviceKvType::Q8, MoePlacement::DeviceOnly, 1)
         .expect("Q8 accepts head_dim=32");
+    validate_supported(&aligned, DeviceKvType::Fp4, MoePlacement::DeviceOnly, 1)
+        .expect("FP4 accepts head_dim=32");
+
+    // Non-power-of-two head_dim (48) is rejected by FP4 even though kv_stride is a multiple of 16.
+    let non_pow2 = supported_instance_with_heads(4, 2, 48);
+    assert_unsupported(
+        validate_supported(&non_pow2, DeviceKvType::Fp4, MoePlacement::DeviceOnly, 1),
+        "FP4 rejects non-power-of-two head_dim",
+    );
 }
 
 #[test]
@@ -359,19 +368,32 @@ fn planned_kv_bytes_q8_matches_formula_and_is_smaller_than_f16() {
         .expect("planned f16 bytes");
     let q8_bytes = planned_kv_bytes(&instance, DeviceKvType::Q8, instance.max_context, 1)
         .expect("planned q8 bytes");
+    let fp4_bytes = planned_kv_bytes(&instance, DeviceKvType::Fp4, instance.max_context, 1)
+        .expect("planned fp4 bytes");
     let expected_f16 = cache_len * kv_stride * 2 * 2;
     let expected_q8 = cache_len * kv_stride * 2 + cache_len * (kv_stride / 32) * 4 * 2;
+    let expected_fp4 = cache_len * (kv_stride / 2) * 2 + cache_len * (kv_stride / 16) * 2;
     assert_eq!(f16_bytes, expected_f16);
     assert_eq!(q8_bytes, expected_q8);
+    assert_eq!(fp4_bytes, expected_fp4);
+    assert_eq!(fp4_bytes * 2, q8_bytes);
     assert!(
         q8_bytes < f16_bytes,
         "Q8 KV bytes ({q8_bytes}) must be strictly smaller than F16 ({f16_bytes})"
+    );
+    assert!(
+        fp4_bytes < q8_bytes,
+        "FP4 KV bytes ({fp4_bytes}) must be strictly smaller than Q8 ({q8_bytes})"
     );
 
     let unaligned = supported_instance_with_heads(4, 2, 4);
     assert_unsupported(
         planned_kv_bytes(&unaligned, DeviceKvType::Q8, unaligned.max_context, 1).map(|_| ()),
         "planned_kv_bytes Q8 rejects unaligned kv_stride",
+    );
+    assert_unsupported(
+        planned_kv_bytes(&unaligned, DeviceKvType::Fp4, unaligned.max_context, 1).map(|_| ()),
+        "planned_kv_bytes FP4 rejects unaligned kv_stride",
     );
 }
 

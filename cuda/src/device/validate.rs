@@ -78,6 +78,9 @@ pub(super) fn validate_supported_with(
     let config = &instance.config;
     let is_block = looped::is_block_residual_model(instance);
     if let Some(sc) = specache {
+        if kv_type == DeviceKvType::Fp4 {
+            return Err(unsupported("SpeCache does not support FP4 KV cache"));
+        }
         if is_block {
             return Err(unsupported(
                 "SpeCache does not support looped or block-residual models",
@@ -387,6 +390,12 @@ pub(super) fn validate_supported_with(
         {
             return Err(what(
                 "Q8 KV cache requires head_dim and kv_stride to be multiples of 32",
+            ));
+        }
+        // Hadamard-rotated FP4 KV requires a warp-WHT power-of-two head_dim.
+        if kv_type == DeviceKvType::Fp4 && !matches!(head_dim, 32 | 64 | 128 | 256 | 512) {
+            return Err(what(
+                "FP4 KV cache requires head_dim in {32, 64, 128, 256, 512}",
             ));
         }
         if layer_uses_specache(layer, specache)

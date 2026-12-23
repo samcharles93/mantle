@@ -1175,6 +1175,7 @@ fn qsa_specache_prefill_decode_reset_rewind_parity() {
         let tol = match kv_type {
             DeviceKvType::F16 => 1e-4,
             DeviceKvType::Q8 => 5e-3,
+            DeviceKvType::Fp4 => unreachable!("SpeCache rejects FP4 KV"),
         };
 
         // 1. Sparse prefill (45 > (32/8 + 1)*8 - 1 = 39) + 20 decode steps.

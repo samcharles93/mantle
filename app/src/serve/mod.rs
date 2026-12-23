@@ -133,7 +133,7 @@ pub(crate) struct ServeArgs {
     #[arg(
         long = "cache-type",
         value_name = "TYPE",
-        value_parser = ["f32", "f16", "q8"],
+        value_parser = ["f32", "f16", "q8", "fp4"],
         help_heading = "Model"
     )]
     pub cache_type: Option<String>,

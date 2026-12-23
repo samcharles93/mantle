@@ -2,6 +2,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "kv_fp4.h"
 #include "mma_utils.h"
 #include "rope.h"
 
@@ -219,6 +220,61 @@ struct Q8CacheReader {
         }
         return make_uint4(packed[0], packed[1], packed[2], packed[3]);
     }
+};
+
+// An FP4 cache row holds packed E2M1 nibbles (kv_stride / 2 bytes) and one
+// positive OCP FP8 E4M3 scale per 16 elements (kv_stride / 16 bytes). Since
+// max E4M3 is 448 and max E2M1 is 6, every dequantised value fits comfortably
+// inside f16 without saturation (|x| <= 2688 <= 65504).
+struct Fp4CacheReader {
+    static constexpr bool kCanCpAsync = false;
+    const uint8_t* k;
+    const uint8_t* v;
+    const uint8_t* kScales;
+    const uint8_t* vScales;
+    int kv_stride;
+
+    __device__ __forceinline__ void load(size_t slot, int col, uint16_t& kOut, uint16_t& vOut) const {
+        const size_t row_bytes = static_cast<size_t>(kv_stride) >> 1;
+        const size_t row_scales = static_cast<size_t>(kv_stride) >> 4;
+        const size_t byte_off = slot * row_bytes + (static_cast<size_t>(col) >> 1);
+        const size_t scale_off = slot * row_scales + (static_cast<size_t>(col) >> 4);
+        const int shift = (col & 1) << 2;
+        const float ks = fp4_e4m3_to_f32(kScales[scale_off]) * 0.5f;
+        const float vs = fp4_e4m3_to_f32(vScales[scale_off]) * 0.5f;
+        const float kv = fp4_e2m1_x2_to_f32((k[byte_off] >> shift) & 0xFu) * ks;
+        const float vv = fp4_e2m1_x2_to_f32((v[byte_off] >> shift) & 0xFu) * vs;
+        kOut = __half_as_ushort(__float2half(kv));
+        vOut = __half_as_ushort(__float2half(vv));
+    }
+
+    // A col that is a multiple of 8 keeps all 8 nibbles in one aligned uint32_t
+    // and inside one 16-element E4M3 scale group.
+    template <bool IS_K>
+    __device__ __forceinline__ uint4 load8_one(size_t slot, int col) const {
+        const size_t row_bytes = static_cast<size_t>(kv_stride) >> 1;
+        const size_t row_scales = static_cast<size_t>(kv_stride) >> 4;
+        const size_t byte_off = slot * row_bytes + (static_cast<size_t>(col) >> 1);
+        const size_t scale_off = slot * row_scales + (static_cast<size_t>(col) >> 4);
+        const uint8_t* ptr = IS_K ? k : v;
+        const uint8_t* sc = IS_K ? kScales : vScales;
+        const uint32_t raw = *reinterpret_cast<const uint32_t*>(ptr + byte_off);
+        const float half_scale = fp4_e4m3_to_f32(sc[scale_off]) * 0.5f;
+        unsigned packed[4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const float lo = fp4_e2m1_x2_to_f32((raw >> (8 * i)) & 0xFu) * half_scale;
+            const float hi = fp4_e2m1_x2_to_f32((raw >> (8 * i + 4)) & 0xFu) * half_scale;
+            const __half2 h = __floats2half2_rn(lo, hi);
+            packed[i] = *reinterpret_cast<const unsigned*>(&h);
+        }
+        return make_uint4(packed[0], packed[1], packed[2], packed[3]);
+    }
+
+#if __CUDA_ARCH__ >= 800
+    template <bool IS_K>
+    __device__ __forceinline__ void cp_async8_one(void*, size_t, int, bool) const {}
+#endif
 };
 
 #define PREFILL_WARPS 4
@@ -1230,6 +1286,97 @@ extern "C" __host__ int mantleCudaDequantKVQ8Rows(
     dim3 grid((unsigned)blocks, 2);
     dequant_kv_q8_rows_kernel<<<grid, threads, 0, stream>>>(kq, kScales, vq, vScales, kOut, vOut, total, kvStride,
                                                             blocksPerRow);
+    return cudaGetLastError();
+}
+
+// mantleCudaAttentionPrefillFp4 is mantleCudaAttentionPrefillQ8 over an
+// FP4 (E2M1 + E4M3 per-16 scale) cache. Query vectors are already rotated into
+// the Hadamard basis by the caller before launch, and the output is un-rotated
+// after launch.
+extern "C" __host__ int mantleCudaAttentionPrefillFp4(
+    const float* q,
+    const float* kNew,
+    const float* vNew,
+    const uint8_t* cacheK,
+    const uint8_t* cacheV,
+    const uint8_t* kScales,
+    const uint8_t* vScales,
+    float* out,
+    int n,
+    int startPos,
+    int kvStride,
+    int headDim,
+    int nHead,
+    int kvHeads,
+    int cacheLen,
+    float scale,
+    float softcap,
+    int window,
+    const float* sinks,
+    const float* relTable,
+    int relExtent,
+    cudaStream_t stream)
+{
+    if ((relTable && relExtent <= 0) || !q || !cacheK || !cacheV || !kScales || !vScales || !out ||
+        ((kNew == nullptr) != (vNew == nullptr)) ||
+        n <= 0 || startPos < 0 || kvStride <= 0 || (kvStride & 15) != 0 || cacheLen <= 0 ||
+        (!kNew && (int64_t)startPos + n > cacheLen) ||
+        startPos > INT32_MAX - n || !mantleCudaAttentionPrefillF16Supported(headDim, nHead, kvHeads)) {
+        return cudaErrorInvalidValue;
+    }
+    const Fp4CacheReader cache{cacheK, cacheV, kScales, vScales, kvStride};
+    const PrefillBias bias{sinks, relTable, relExtent};
+    return dispatchPrefill(q, kNew, vNew, cache, out, n, startPos, kvStride, headDim, nHead, nHead / kvHeads,
+                           cacheLen, scale, softcap, window, bias, stream);
+}
+
+__global__ void dequant_kv_fp4_rows_kernel(
+    const uint8_t* __restrict__ kf,
+    const uint8_t* __restrict__ kScales,
+    const uint8_t* __restrict__ vf,
+    const uint8_t* __restrict__ vScales,
+    float* __restrict__ kOut,
+    float* __restrict__ vOut,
+    size_t total,
+    int kvStride)
+{
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const bool isV = blockIdx.y == 1;
+    const size_t row = i / (size_t)kvStride;
+    const int col = (int)(i % (size_t)kvStride);
+    const size_t row_bytes = (size_t)kvStride >> 1;
+    const size_t row_scales = (size_t)kvStride >> 4;
+    const uint8_t packed = (isV ? vf : kf)[row * row_bytes + (col >> 1)];
+    const uint8_t scale_u8 = (isV ? vScales : kScales)[row * row_scales + (col >> 4)];
+    const float half_s = fp4_e4m3_to_f32(scale_u8) * 0.5f;
+    const uint32_t nib = (packed >> ((col & 1) << 2)) & 0xFu;
+    (isV ? vOut : kOut)[i] = fp4_e2m1_x2_to_f32(nib) * half_s;
+}
+
+extern "C" __host__ int mantleCudaDequantKVFp4Rows(
+    const uint8_t* kf,
+    const uint8_t* kScales,
+    const uint8_t* vf,
+    const uint8_t* vScales,
+    float* kOut,
+    float* vOut,
+    int nRows,
+    int kvStride,
+    cudaStream_t stream)
+{
+    if (!kf || !kScales || !vf || !vScales || !kOut || !vOut || nRows <= 0 || kvStride <= 0 ||
+        (kvStride & 15) != 0) {
+        return cudaErrorInvalidValue;
+    }
+    const size_t total = (size_t)nRows * (size_t)kvStride;
+    const int threads = 256;
+    const size_t blocks = (total + threads - 1) / threads;
+    if (blocks > INT32_MAX) {
+        return cudaErrorInvalidValue;
+    }
+    dim3 grid((unsigned)blocks, 2);
+    dequant_kv_fp4_rows_kernel<<<grid, threads, 0, stream>>>(kf, kScales, vf, vScales, kOut, vOut, total, kvStride);
     return cudaGetLastError();
 }
 

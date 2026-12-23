@@ -500,6 +500,7 @@ pub(crate) fn load_runner_with_paths(
             mtp: false,
             mtp_steps: None,
             specache: None,
+            fp4_kv: false,
         },
         &load_options(),
     )?;
@@ -576,6 +577,7 @@ fn load(
             mtp: false,
             mtp_steps: None,
             specache: None,
+            fp4_kv: false,
         },
         &load_opts,
     )?;

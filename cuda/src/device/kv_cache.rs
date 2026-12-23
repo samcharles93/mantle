@@ -16,6 +16,13 @@ pub(super) enum DeviceKvStorage {
         v_scales: DeviceBuffer,
         blocks_per_row: usize,
     },
+    Fp4 {
+        k: DeviceBuffer,
+        k_scales: DeviceBuffer,
+        v: DeviceBuffer,
+        v_scales: DeviceBuffer,
+        groups_per_row: usize,
+    },
     Specache(Box<SpecacheLayer>),
 }
 
@@ -25,6 +32,12 @@ pub(super) enum DeviceKvSnapshot {
         v: Vec<u8>,
     },
     Q8 {
+        k: Vec<u8>,
+        k_scales: Vec<u8>,
+        v: Vec<u8>,
+        v_scales: Vec<u8>,
+    },
+    Fp4 {
         k: Vec<u8>,
         k_scales: Vec<u8>,
         v: Vec<u8>,
@@ -65,6 +78,12 @@ impl DeviceKvSnapshot {
                 k_scales,
                 v,
                 v_scales,
+            }
+            | Self::Fp4 {
+                k,
+                k_scales,
+                v,
+                v_scales,
             } => k.len() + k_scales.len() + v.len() + v_scales.len(),
         }
     }
@@ -85,6 +104,18 @@ impl DeviceKvSnapshot {
                 v_scales,
                 ..
             } => Self::Q8 {
+                k: k.snapshot_bytes_async(cuda)?,
+                k_scales: k_scales.snapshot_bytes_async(cuda)?,
+                v: v.snapshot_bytes_async(cuda)?,
+                v_scales: v_scales.snapshot_bytes_async(cuda)?,
+            },
+            DeviceKvStorage::Fp4 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+                ..
+            } => Self::Fp4 {
                 k: k.snapshot_bytes_async(cuda)?,
                 k_scales: k_scales.snapshot_bytes_async(cuda)?,
                 v: v.snapshot_bytes_async(cuda)?,
@@ -130,6 +161,26 @@ impl DeviceKvSnapshot {
                     v_scales: snapshot_prefix_bytes_async(v_scales, scale_elems, cuda)?,
                 }
             }
+            DeviceKvStorage::Fp4 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+                groups_per_row,
+            } => {
+                let packed_bytes = rows
+                    .checked_mul(kv_stride / 2)
+                    .ok_or_else(|| shape("kv snapshot", "packed byte count overflows usize"))?;
+                let scale_bytes = rows
+                    .checked_mul(*groups_per_row)
+                    .ok_or_else(|| shape("kv snapshot", "scale byte count overflows usize"))?;
+                Self::Fp4 {
+                    k: snapshot_prefix_bytes_async(k, packed_bytes, cuda)?,
+                    k_scales: snapshot_prefix_bytes_async(k_scales, scale_bytes, cuda)?,
+                    v: snapshot_prefix_bytes_async(v, packed_bytes, cuda)?,
+                    v_scales: snapshot_prefix_bytes_async(v_scales, scale_bytes, cuda)?,
+                }
+            }
             DeviceKvStorage::Specache(_) => {
                 return Err(unsupported(
                     "ring KV snapshot is not applicable to SpeCache layers",
@@ -165,6 +216,21 @@ impl DeviceKvSnapshot {
                     v_scales: svs,
                 },
                 DeviceKvStorage::Q8 {
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                    ..
+                },
+            )
+            | (
+                Self::Fp4 {
+                    k: sk,
+                    k_scales: sks,
+                    v: sv,
+                    v_scales: svs,
+                },
+                DeviceKvStorage::Fp4 {
                     k,
                     k_scales,
                     v,
@@ -223,6 +289,13 @@ pub(super) fn kv_storage_byte_len(storage: &DeviceKvStorage) -> usize {
             v,
             v_scales,
             ..
+        }
+        | DeviceKvStorage::Fp4 {
+            k,
+            k_scales,
+            v,
+            v_scales,
+            ..
         } => k.byte_len() + k_scales.byte_len() + v.byte_len() + v_scales.byte_len(),
         DeviceKvStorage::Specache(sc) => sc.byte_len(),
     }
@@ -258,6 +331,27 @@ pub(super) fn allocate_kv_storage(
                 v: cuda.alloc_i8(elems)?,
                 v_scales: cuda.alloc_f32(scale_elems)?,
                 blocks_per_row,
+            }
+        }
+        DeviceKvType::Fp4 => {
+            if !stride.is_multiple_of(16) {
+                return Err(unsupported(format!(
+                    "FP4 KV cache requires kv_stride ({stride}) to be a multiple of 16"
+                )));
+            }
+            let packed_bytes = rows
+                .checked_mul(stride / 2)
+                .ok_or_else(|| shape("kv cache", "FP4 packed allocation overflows usize"))?;
+            let groups_per_row = stride / 16;
+            let scale_bytes = rows
+                .checked_mul(groups_per_row)
+                .ok_or_else(|| shape("kv cache", "FP4 scale allocation overflows usize"))?;
+            DeviceKvStorage::Fp4 {
+                k: cuda.alloc_u8(packed_bytes)?,
+                k_scales: cuda.alloc_u8(scale_bytes)?,
+                v: cuda.alloc_u8(packed_bytes)?,
+                v_scales: cuda.alloc_u8(scale_bytes)?,
+                groups_per_row,
             }
         }
     })
@@ -463,6 +557,14 @@ mod tests {
             v_scales: vec![0u8; 4],
         };
         assert_eq!(q8.byte_len(), 72);
+
+        let fp4 = DeviceKvSnapshot::Fp4 {
+            k: vec![0u8; 16],
+            k_scales: vec![0u8; 2],
+            v: vec![0u8; 16],
+            v_scales: vec![0u8; 2],
+        };
+        assert_eq!(fp4.byte_len(), 36);
     }
 
     #[test]
@@ -474,7 +576,7 @@ mod tests {
         let stride = 32usize;
         let live_rows = 4usize;
 
-        for kv_type in [DeviceKvType::F16, DeviceKvType::Q8] {
+        for kv_type in [DeviceKvType::F16, DeviceKvType::Q8, DeviceKvType::Fp4] {
             let mut src =
                 allocate_kv_storage(&cuda, kv_type, cache_len, stride).expect("alloc src");
             let full_bytes = kv_storage_byte_len(&src);
@@ -493,6 +595,13 @@ mod tests {
                     v,
                     v_scales,
                     ..
+                }
+                | DeviceKvStorage::Fp4 {
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                    ..
                 } => {
                     let k_data: Vec<u8> = (0..k.byte_len()).map(|i| (i % 241) as u8).collect();
                     let ks_data: Vec<u8> = (0..k_scales.byte_len())
@@ -503,14 +612,14 @@ mod tests {
                     let vs_data: Vec<u8> = (0..v_scales.byte_len())
                         .map(|i| ((i + 29) % 241) as u8)
                         .collect();
-                    k.upload_bytes(&cuda, &k_data).expect("upload q8 k");
+                    k.upload_bytes(&cuda, &k_data).expect("upload kv k");
                     k_scales
                         .upload_bytes(&cuda, &ks_data)
-                        .expect("upload q8 k_scales");
-                    v.upload_bytes(&cuda, &v_data).expect("upload q8 v");
+                        .expect("upload kv k_scales");
+                    v.upload_bytes(&cuda, &v_data).expect("upload kv v");
                     v_scales
                         .upload_bytes(&cuda, &vs_data)
-                        .expect("upload q8 v_scales");
+                        .expect("upload kv v_scales");
                 }
                 DeviceKvStorage::Specache(_) => unreachable!(),
             }
@@ -537,17 +646,24 @@ mod tests {
                     v,
                     v_scales,
                     ..
+                }
+                | DeviceKvStorage::Fp4 {
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                    ..
                 } => {
                     k.upload_bytes(&cuda, &vec![0u8; k.byte_len()])
-                        .expect("zero q8 k");
+                        .expect("zero kv k");
                     k_scales
                         .upload_bytes(&cuda, &vec![0u8; k_scales.byte_len()])
-                        .expect("zero q8 k_scales");
+                        .expect("zero kv k_scales");
                     v.upload_bytes(&cuda, &vec![0u8; v.byte_len()])
-                        .expect("zero q8 v");
+                        .expect("zero kv v");
                     v_scales
                         .upload_bytes(&cuda, &vec![0u8; v_scales.byte_len()])
-                        .expect("zero q8 v_scales");
+                        .expect("zero kv v_scales");
                 }
                 DeviceKvStorage::Specache(_) => unreachable!(),
             }
@@ -586,6 +702,26 @@ mod tests {
                         v_scales: rvs,
                     },
                     DeviceKvSnapshot::Q8 {
+                        k: fk,
+                        k_scales: fks,
+                        v: fv,
+                        v_scales: fvs,
+                    },
+                )
+                | (
+                    DeviceKvSnapshot::Fp4 {
+                        k: sk,
+                        k_scales: sks,
+                        v: sv,
+                        v_scales: svs,
+                    },
+                    DeviceKvSnapshot::Fp4 {
+                        k: rk,
+                        k_scales: rks,
+                        v: rv,
+                        v_scales: rvs,
+                    },
+                    DeviceKvSnapshot::Fp4 {
                         k: fk,
                         k_scales: fks,
                         v: fv,

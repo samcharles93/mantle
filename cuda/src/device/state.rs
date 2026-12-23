@@ -1096,7 +1096,7 @@ impl DeviceModel {
 
     /// True when mid-history KV excision is supported on this device model.
     pub fn can_excise_kv(&self) -> bool {
-        !self.specache_enabled && !self.needs_checkpoint()
+        !self.specache_enabled && self.kv_type != DeviceKvType::Fp4 && !self.needs_checkpoint()
     }
 
     /// Excise KV rows `[cut_start, cut_end)` across all KV-owning attention
@@ -1179,6 +1179,9 @@ impl DeviceModel {
                         half,
                         *blocks_per_row,
                     )?;
+                }
+                DeviceKvStorage::Fp4 { .. } => {
+                    return Err(unsupported("excise_kv does not support FP4 KV cache"));
                 }
                 DeviceKvStorage::Specache(_) => {
                     return Err(unsupported("excise_kv does not support SpeCache"));
@@ -1300,6 +1303,24 @@ impl DeviceModel {
                     push(k, elems)?;
                     push(k_scales, scale_bytes)?;
                     push(v, elems)?;
+                    push(v_scales, scale_bytes)?;
+                }
+                DeviceKvStorage::Fp4 {
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                    groups_per_row,
+                } => {
+                    let packed_bytes = rows
+                        .checked_mul(seq_kv.kv_stride / 2)
+                        .ok_or_else(|| shape("park_sequence", "FP4 KV byte count overflow"))?;
+                    let scale_bytes = rows
+                        .checked_mul(*groups_per_row)
+                        .ok_or_else(|| shape("park_sequence", "FP4 scale byte count overflow"))?;
+                    push(k, packed_bytes)?;
+                    push(k_scales, scale_bytes)?;
+                    push(v, packed_bytes)?;
                     push(v_scales, scale_bytes)?;
                 }
                 DeviceKvStorage::Specache(_) => {
