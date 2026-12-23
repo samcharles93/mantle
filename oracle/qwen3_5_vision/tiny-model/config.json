@@ -1,0 +1,64 @@
+{
+  "architectures": [
+    "Qwen3_5ForConditionalGeneration"
+  ],
+  "model_type": "qwen3_5",
+  "tie_word_embeddings": true,
+  "vision_start_token_id": 58,
+  "vision_end_token_id": 59,
+  "image_token_id": 60,
+  "video_token_id": 61,
+  "text_config": {
+    "model_type": "qwen3_5_text",
+    "vocab_size": 64,
+    "hidden_size": 64,
+    "intermediate_size": 96,
+    "num_hidden_layers": 4,
+    "layer_types": [
+      "linear_attention",
+      "linear_attention",
+      "linear_attention",
+      "full_attention"
+    ],
+    "full_attention_interval": 4,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "head_dim": 32,
+    "linear_num_key_heads": 2,
+    "linear_num_value_heads": 4,
+    "linear_key_head_dim": 16,
+    "linear_value_head_dim": 16,
+    "linear_conv_kernel_dim": 4,
+    "attn_output_gate": true,
+    "hidden_act": "silu",
+    "rms_norm_eps": 1e-05,
+    "max_position_embeddings": 128,
+    "tie_word_embeddings": true,
+    "rope_parameters": {
+      "rope_type": "default",
+      "rope_theta": 250000.0,
+      "partial_rotary_factor": 0.25,
+      "mrope_interleaved": true,
+      "mrope_section": [
+        2,
+        1,
+        1
+      ]
+    },
+    "eos_token_id": 1
+  },
+  "vision_config": {
+    "model_type": "qwen3_5",
+    "depth": 2,
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "num_heads": 4,
+    "hidden_act": "gelu_pytorch_tanh",
+    "in_channels": 3,
+    "patch_size": 8,
+    "spatial_merge_size": 2,
+    "temporal_patch_size": 2,
+    "out_hidden_size": 64,
+    "num_position_embeddings": 16
+  }
+}
