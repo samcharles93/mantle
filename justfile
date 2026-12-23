@@ -34,27 +34,27 @@ build-vulkan:
 [group('build')]
 install: build
     install -Dm755 target/release/mantle "$HOME/.local/bin/mantle"
-    install -d "${XDG_CONFIG_HOME:-$HOME/.config}/fish/completions"
-    target/release/mantle completions fish > "${XDG_CONFIG_HOME:-$HOME/.config}/fish/completions/mantle.fish"
-    @echo "installed $HOME/.local/bin/mantle and fish completions"
+    install -d "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions"
+    target/release/mantle completions bash > "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/mantle"
+    @echo "installed $HOME/.local/bin/mantle and bash completions"
 
 # Build and install CUDA `mantle` to ~/.local/bin
 [group('build')]
 install-cuda:
     cargo build --release -p mantle-app --features cuda
     install -Dm755 target/release/mantle "$HOME/.local/bin/mantle"
-    install -d "${XDG_CONFIG_HOME:-$HOME/.config}/fish/completions"
-    target/release/mantle completions fish > "${XDG_CONFIG_HOME:-$HOME/.config}/fish/completions/mantle.fish"
-    @echo "installed $HOME/.local/bin/mantle (cuda) and fish completions"
+    install -d "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions"
+    target/release/mantle completions bash > "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/mantle"
+    @echo "installed $HOME/.local/bin/mantle (cuda) and bash completions"
 
 # Build and install Vulkan `mantle` to ~/.local/bin
 [group('build')]
 install-vulkan:
     cargo build --release -p mantle-app --features vulkan
     install -Dm755 target/release/mantle "$HOME/.local/bin/mantle"
-    install -d "${XDG_CONFIG_HOME:-$HOME/.config}/fish/completions"
-    target/release/mantle completions fish > "${XDG_CONFIG_HOME:-$HOME/.config}/fish/completions/mantle.fish"
-    @echo "installed $HOME/.local/bin/mantle (vulkan) and fish completions"
+    install -d "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions"
+    target/release/mantle completions bash > "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/mantle"
+    @echo "installed $HOME/.local/bin/mantle (vulkan) and bash completions"
 
 # Run the merge gate (fmt, clippy, static checks, default tests)
 [group('check')]
