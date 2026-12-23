@@ -3389,6 +3389,7 @@ fn dense_ffn_offload_splits_under_tight_vram_and_matches_full_gpu() {
     let split_opts = DeviceOptions {
         max_context: 64,
         vram_budget: Some(partial_budget),
+        graph_replay: true,
         ..DeviceOptions::default()
     };
     let mut split =
@@ -3404,6 +3405,15 @@ fn dense_ffn_offload_splits_under_tight_vram_and_matches_full_gpu() {
     );
     let split_prefill = split.prefill(&prompt).expect("split prefill");
     let split_next = split.forward_token(4).expect("split decode");
+    // Step past token-graph warmup so HostDense layers would fail with CUDA 900/901 if unguarded.
+    for tok in [1u32, 2, 3] {
+        let _ = split.forward_token(tok).expect("split multi-step decode");
+    }
+    assert!(
+        split.graph_stats().fallback_reasons.is_empty(),
+        "HostDense layers must bypass whole-token graph capture: {:?}",
+        split.graph_stats().fallback_reasons
+    );
 
     let rel = |got: &[f32], want: &[f32]| -> f32 {
         let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-30);

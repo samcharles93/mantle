@@ -881,10 +881,13 @@ impl DeviceModel {
         Ok(Some(candidates))
     }
 
-    fn has_host_routed_layers(&self) -> bool {
-        self.layers
-            .iter()
-            .any(|layer| matches!(layer.ffn, DeviceFfn::HostRouted(_)))
+    fn has_host_ffn_layers(&self) -> bool {
+        self.layers.iter().any(|layer| {
+            matches!(
+                layer.ffn,
+                DeviceFfn::HostRouted(_) | DeviceFfn::HostDense(_)
+            )
+        })
     }
 
     fn any_kv_would_overflow_ring(&self, pos: usize) -> bool {
@@ -905,7 +908,7 @@ impl DeviceModel {
                 .is_some_and(looped::DeviceLooped::has_adaptive)
             && self.cuda.profile_handle().is_none()
             && !mantle_engine::profile::enabled()
-            && !self.has_host_routed_layers()
+            && !self.has_host_ffn_layers()
             && !self.any_kv_would_overflow_ring(pos)
     }
 
