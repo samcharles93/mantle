@@ -67,6 +67,18 @@ pub(super) fn matvec(weight: &Resident) -> Cost {
     project(weight, 1, unit)
 }
 
+/// Two-stage 2-bit LM head screening: reads the 2.5-bit/weight proxy once plus
+/// the quantized activation and writes the per-tile candidate scratch.
+pub(super) fn lm_head_screen(screen: &crate::LmHeadScreen) -> Cost {
+    let act = screen.cols() + f32_bytes(screen.cols().div_ceil(32));
+    let scratch = crate::lm_head_screen_scratch_bytes(screen.rows());
+    Cost::work(
+        screen.weight_bytes() + act + scratch * 2,
+        2 * screen.rows() * screen.cols(),
+        Compute::Dp4a,
+    )
+}
+
 /// `rows` vectors of `width` normalised and scaled by a `width` weight.
 pub(super) fn rmsnorm(rows: usize, width: usize) -> Cost {
     Cost::traffic(f32_bytes(2 * rows * width + width))

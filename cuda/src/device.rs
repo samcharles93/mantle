@@ -168,24 +168,25 @@ use crate::moe::{
 };
 use crate::{
     AttentionOutEpilogue, AttentionSplits, Blas, Cuda, CudaError, DECODE_MAX_CHUNKS, DType,
-    DeviceBuffer, EmbeddingFormat, EmbeddingTable, GatedActivation, GemmShape, PinnedBuffer,
-    QkPrep, QkSide, QuantActivation, QuantK4Segment, QuantSegment, QuantTableSegment, QuantTarget,
-    ResidualRmsNorm, StreamEvent, TableFormat, act_mul_quantize, add_vectors, add_vectors_n,
-    argmax_into_n, attention_inner_f16_cache, attention_inner_f16_cache_dev,
+    DeviceBuffer, EmbeddingFormat, EmbeddingTable, GatedActivation, GemmShape, LmHeadScreen,
+    PinnedBuffer, QkPrep, QkSide, QuantActivation, QuantK4Segment, QuantSegment, QuantTableSegment,
+    QuantTarget, ResidualRmsNorm, StreamEvent, TableFormat, act_mul_quantize, add_vectors,
+    add_vectors_n, argmax_into_n, attention_inner_f16_cache, attention_inner_f16_cache_dev,
     attention_inner_mixed_cache, attention_inner_mixed_cache_dev, attn_gate_scale_quant,
     convert_f32_to_bf16_n, decode_chunks, decode_head_warps, deltanet_conv_silu_batch,
-    deltanet_prefill_batch, embed_gather, embed_gather_dev, gelu_mul_n, logit_softcap,
-    qk_prep_store_kv_q8, qsa_score_blocks_u64_at, qsa_score_blocks_u64_dev, qsa_select_positions,
-    qsa_select_positions_dev, qsa_step_tail_compress, qsa_topk_temp_bytes, quant_decode_dp4a,
-    quant_decode_dp4a_multi, quant_decode_dp4a_multi_split, quant_decode_k4_dp4a,
-    quant_decode_k4_dp4a_multi, quant_decode_quantize_x, quant_decode_quantize_x_rht64,
-    quant_decode_table_dp4a_multi, quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi,
-    quant_matvec_k4, quant_matvec_q4, quant_matvec_table, rmsnorm, rmsnorm_gated_heads_quant,
-    rmsnorm_rows, round_bf16_n, scale_by_sigmoid_rows, scale_f32_in_place, scale_f32_in_place_n,
-    shortconv_depthwise, shortconv_depthwise_exact, silu_mul_n, small_bf16_matvec_f32_slice,
-    small_bf16_matvec2_f32, split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_f16_dev,
-    store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev,
-    supports_fused_out_gate_quant,
+    deltanet_prefill_batch, embed_gather, embed_gather_dev, gelu_mul_n,
+    lm_head_screen_supported_cols, lm_head_screen_total_bytes, lm_head_screen_weight_bytes,
+    logit_softcap, qk_prep_store_kv_q8, qsa_score_blocks_u64_at, qsa_score_blocks_u64_dev,
+    qsa_select_positions, qsa_select_positions_dev, qsa_step_tail_compress, qsa_topk_temp_bytes,
+    quant_decode_dp4a, quant_decode_dp4a_multi, quant_decode_dp4a_multi_split,
+    quant_decode_k4_dp4a, quant_decode_k4_dp4a_multi, quant_decode_quantize_x,
+    quant_decode_quantize_x_rht64, quant_decode_table_dp4a_multi, quant_matvec_int8_blocks,
+    quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_q4, quant_matvec_table, rmsnorm,
+    rmsnorm_gated_heads_quant, rmsnorm_rows, round_bf16_n, scale_by_sigmoid_rows,
+    scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise, shortconv_depthwise_exact,
+    silu_mul_n, small_bf16_matvec_f32_slice, small_bf16_matvec2_f32, split_fused_q_gate,
+    store_kv_pairs_f16, store_kv_pairs_f16_dev, store_kv_pairs_q8_row_broadcast,
+    store_kv_pairs_q8_row_broadcast_dev, supports_fused_out_gate_quant,
 };
 
 /// Errors from device loading and decoding.
@@ -649,6 +650,9 @@ pub struct DeviceModel {
     looped: Option<Box<looped::DeviceLooped>>,
     mtp: Option<Box<mtp::DeviceTapDrafter>>,
     output: Resident,
+    /// Optional 2-bit proxy for greedy argmax screening (built when layout,
+    /// shape, and spare VRAM allow).
+    lm_head_screen: Option<LmHeadScreen>,
     head_input: DeviceHeadInput,
     /// Holds the latest host embedding row until its queued copy completes.
     host_token_row: Vec<f32>,
@@ -941,6 +945,7 @@ impl DeviceModel {
                 per_layer,
                 looped,
                 output,
+                lm_head_screen,
                 head_input,
                 dims,
                 rms_epsilon,
@@ -967,7 +972,8 @@ impl DeviceModel {
                         *mu_p_scale,
                     )?;
                 }
-                if let Some(looped) = looped.as_deref_mut() {
+                let screen = include_argmax.then_some(lm_head_screen.as_ref()).flatten();
+                let screened = if let Some(looped) = looped.as_deref_mut() {
                     let output_norm = head_input.norm().ok_or_else(|| {
                         shape("output_norm", "looped model requires a single output norm")
                     })?;
@@ -977,6 +983,7 @@ impl DeviceModel {
                         layers,
                         scratch,
                         output,
+                        screen,
                         output_norm,
                         looped,
                         dims.hidden,
@@ -989,7 +996,7 @@ impl DeviceModel {
                         Some(step_meta),
                         None,
                         None,
-                    )?;
+                    )?
                 } else {
                     run_decoder_layers_inner(
                         cuda,
@@ -1001,6 +1008,7 @@ impl DeviceModel {
                         step_meta,
                         per_layer.as_ref(),
                         output,
+                        screen,
                         head_input,
                         token,
                         pos,
@@ -1016,9 +1024,9 @@ impl DeviceModel {
                         None,
                         is_stream,
                         None,
-                    )?;
-                }
-                if include_argmax {
+                    )?
+                };
+                if include_argmax && !screened {
                     argmax_into_n(
                         cuda,
                         &scratch.logits,
@@ -1036,8 +1044,8 @@ impl DeviceModel {
             return Ok(());
         }
 
-        self.run_core(token, taps)?;
-        if include_argmax {
+        let screened = self.run_core(token, include_argmax, taps)?;
+        if include_argmax && !screened {
             argmax_into_n(
                 &self.cuda,
                 &self.scratch.logits,
@@ -1128,7 +1136,7 @@ impl DeviceModel {
     ) -> Result<(Vec<f32>, Vec<Vec<f32>>), DeviceError> {
         let _stage = StageGuard::new(&self.cuda, Stage::Decode, 1);
         let mut taps = Vec::new();
-        self.run_core(token, Some(&mut taps))?;
+        self.run_core(token, false, Some(&mut taps))?;
         self.scratch
             .logits
             .download(&self.cuda, &mut self.scratch.host_logits)?;
@@ -1273,8 +1281,9 @@ impl DeviceModel {
     fn run_core(
         &mut self,
         token: u32,
+        include_argmax: bool,
         taps: Option<&mut Vec<Vec<f32>>>,
-    ) -> Result<(), DeviceError> {
+    ) -> Result<bool, DeviceError> {
         if token as usize >= self.dims.vocab {
             return Err(DeviceError::TokenOutOfRange {
                 token,
@@ -1291,17 +1300,18 @@ impl DeviceModel {
 
         self.embed_token(token)?;
         if self.looped.is_some() {
-            return self.run_looped_core(taps);
+            return self.run_looped_core(include_argmax, taps);
         }
         self.load_per_layer_inputs(token)?;
-        self.run_decoder_layers(token, 0, taps)
+        self.run_decoder_layers(token, 0, include_argmax, taps)
     }
 
     fn run_embedded_token(&mut self, token: u32, row: &[f32]) -> Result<(), DeviceError> {
         self.scratch.x.upload_f32_at(&self.cuda, 0, row)?;
         self.scale_embedding(branch_scale(self.embedding_multiplier))?;
         self.load_per_layer_inputs(token)?;
-        self.run_decoder_layers(token, 0, None)
+        let _ = self.run_decoder_layers(token, 0, false, None)?;
+        Ok(())
     }
 
     /// Loads `token`'s scaled embedding into the residual stream.
@@ -1350,8 +1360,9 @@ impl DeviceModel {
         &mut self,
         token: u32,
         first: usize,
+        include_argmax: bool,
         taps: Option<&mut Vec<Vec<f32>>>,
-    ) -> Result<(), DeviceError> {
+    ) -> Result<bool, DeviceError> {
         let pos = self.pos;
 
         let DeviceModel {
@@ -1369,6 +1380,7 @@ impl DeviceModel {
             host_token_row: _,
             per_layer,
             output,
+            lm_head_screen,
             dims,
             rms_epsilon,
             residual_scale,
@@ -1380,7 +1392,7 @@ impl DeviceModel {
             ..
         } = self;
 
-        run_decoder_layers_inner(
+        let screened = run_decoder_layers_inner(
             cuda,
             blas,
             layers,
@@ -1390,6 +1402,7 @@ impl DeviceModel {
             step_meta,
             per_layer.as_ref(),
             output,
+            include_argmax.then_some(lm_head_screen.as_ref()).flatten(),
             head_input,
             token,
             pos,
@@ -1407,6 +1420,6 @@ impl DeviceModel {
             taps,
         )?;
         *model_pos += 1;
-        Ok(())
+        Ok(screened)
     }
 }

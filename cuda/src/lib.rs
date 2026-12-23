@@ -29,6 +29,7 @@ mod qsa;
 mod recurrent;
 #[cfg(test)]
 mod residual_timing;
+mod screen;
 mod sigma;
 mod specache;
 mod streams;
@@ -46,6 +47,7 @@ pub use mtp::*;
 pub use profile::{Aggregate, Compute, Cost, Op, ProfileHandle, Stage};
 pub use qsa::*;
 pub use recurrent::*;
+pub use screen::*;
 pub use sigma::*;
 pub use specache::*;
 pub use streams::*;

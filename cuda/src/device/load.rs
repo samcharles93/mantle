@@ -73,6 +73,8 @@ impl DeviceModel {
         };
         let graphs_enabled =
             graphs_env_enabled(std::env::var("MANTLE_CUDA_GRAPHS").ok().as_deref());
+        let head_screen_enabled =
+            graphs_env_enabled(std::env::var("MANTLE_CUDA_HEAD_SCREEN").ok().as_deref());
         let profiling_active = options.profile || mantle_engine::profile::enabled();
         let graph_replay_requested = options.graph_replay && graphs_enabled;
         if let Some(handle) = cuda.profile_handle() {
@@ -499,17 +501,62 @@ impl DeviceModel {
             .ok()
         };
         let mut requested_context = None;
+        let output_vocab_len = if instance.config.unpadded_vocab_size > 0
+            && instance.config.unpadded_vocab_size <= dims.vocab
+        {
+            instance.config.unpadded_vocab_size
+        } else {
+            dims.vocab
+        };
+        let screen_plan_bytes = if head_screen_enabled {
+            planned_lm_head_screen_bytes(
+                &output,
+                output_vocab_len,
+                options.int8_decode,
+                instance.config.lm_head_multiplier,
+            )
+        } else {
+            0
+        };
         let context = if let Some(floor) = options.fit_context {
+            let min_screen_ctx = floor.max(4096).min(requested);
+            let screen_reserve = if screen_plan_bytes > 0 {
+                let by_budget = largest_context_within(
+                    requested,
+                    planned_room
+                        .saturating_sub(FIT_HEADROOM)
+                        .saturating_sub(screen_plan_bytes),
+                    planned_cost,
+                );
+                let by_device = largest_context_within(
+                    requested,
+                    free_now
+                        .saturating_sub(FIT_HEADROOM)
+                        .saturating_sub(screen_plan_bytes),
+                    measured_cost,
+                );
+                let fits = by_budget
+                    .zip(by_device)
+                    .map(|(budgeted, measured)| budgeted.min(measured))
+                    .is_some_and(|ctx| ctx >= min_screen_ctx);
+                if fits { screen_plan_bytes } else { 0 }
+            } else {
+                0
+            };
             // The budget caps the plan; the device is held to the allocator's
             // footprint of what it reports free now.
             let by_budget = largest_context_within(
                 requested,
-                planned_room.saturating_sub(FIT_HEADROOM),
+                planned_room
+                    .saturating_sub(FIT_HEADROOM)
+                    .saturating_sub(screen_reserve),
                 planned_cost,
             );
             let by_device = largest_context_within(
                 requested,
-                free_now.saturating_sub(FIT_HEADROOM),
+                free_now
+                    .saturating_sub(FIT_HEADROOM)
+                    .saturating_sub(screen_reserve),
                 measured_cost,
             );
             let fitted = by_budget
@@ -647,9 +694,20 @@ impl DeviceModel {
         }
         let (free_before_engram, _) = cuda.mem_info()?;
         attach_engram_vram_caches(&cuda, &mut layers, free_before_engram);
-        let (free_after, _) = cuda.mem_info()?;
-
         let config = &instance.config;
+        let lm_head_screen = if screen_plan_bytes > 0 {
+            build_lm_head_screen_if_fits(
+                &cuda,
+                &output,
+                output_vocab_len,
+                options.int8_decode,
+                config.lm_head_multiplier,
+                options.vram_budget.map(|b| b.saturating_sub(total_needed)),
+            )?
+        } else {
+            None
+        };
+        let (free_after, _) = cuda.mem_info()?;
         let embedding = instance.embeddings.clone();
         let host_ple_row = per_layer
             .as_ref()
@@ -703,6 +761,7 @@ impl DeviceModel {
             looped: looped_state,
             mtp: mtp_state,
             output,
+            lm_head_screen,
             head_input,
             host_token_row: vec![0.0; dims.hidden],
             host_ple_row,
@@ -753,6 +812,126 @@ impl DeviceModel {
             },
         })
     }
+}
+
+/// Minimum vocabulary size for building an automatic 2-bit LM head screen.
+const MIN_SCREEN_VOCAB: usize = 4096;
+
+/// Extra free-VRAM cushion kept beyond `PREFILL_WORKSPACE_HEADROOM` when
+/// deciding whether a 2-bit LM head proxy fits beside the KV cache.
+const LM_HEAD_SCREEN_HEADROOM: usize = PREFILL_WORKSPACE_HEADROOM + (64 << 20);
+
+/// Returns the VRAM bytes needed for an automatic 2-bit LM head screen, or `0`
+/// when the output head is ineligible by size, layout, or savings ratio.
+fn planned_lm_head_screen_bytes(
+    output: &Resident,
+    output_vocab_len: usize,
+    mode: Int8Decode,
+    lm_head_multiplier: f32,
+) -> usize {
+    let rows = output_vocab_len.min(output.rows);
+    let cols = output.cols;
+    let scale = branch_scale(lm_head_multiplier);
+    if rows < MIN_SCREEN_VOCAB
+        || !lm_head_screen_supported_cols(cols)
+        || !scale.is_finite()
+        || scale <= 0.0
+    {
+        return 0;
+    }
+    if mode != Int8Decode::Fast && !matches!(output.layout, ResidentLayout::DenseBf16) {
+        return 0;
+    }
+    let supported = matches!(
+        output.layout,
+        ResidentLayout::CachedInt8 { .. }
+            | ResidentLayout::RawK4 { .. }
+            | ResidentLayout::RawTable {
+                format: TableFormat::Nq4 { .. },
+                ..
+            }
+            | ResidentLayout::DenseBf16
+    );
+    if !supported {
+        return 0;
+    }
+    let weight_bytes = lm_head_screen_weight_bytes(rows, cols);
+    if weight_bytes * 4 >= output.resident_bytes() * 3 {
+        return 0;
+    }
+    lm_head_screen_total_bytes(rows, cols)
+}
+
+fn build_lm_head_screen_if_fits(
+    cuda: &Cuda,
+    output: &Resident,
+    output_vocab_len: usize,
+    mode: Int8Decode,
+    lm_head_multiplier: f32,
+    budget_remaining: Option<usize>,
+) -> Result<Option<LmHeadScreen>, DeviceError> {
+    let total_bytes =
+        planned_lm_head_screen_bytes(output, output_vocab_len, mode, lm_head_multiplier);
+    if total_bytes == 0 {
+        return Ok(None);
+    }
+    let rows = output_vocab_len.min(output.rows);
+    let cols = output.cols;
+    if let Some(remaining) = budget_remaining
+        && total_bytes > remaining
+    {
+        return Ok(None);
+    }
+    let (free_vram, _) = cuda.mem_info()?;
+    if free_vram < total_bytes.saturating_add(LM_HEAD_SCREEN_HEADROOM) {
+        return Ok(None);
+    }
+    let screen = match output.layout {
+        ResidentLayout::CachedInt8 { blocks_per_row } => {
+            let (q, scales, _) = output
+                .cached_int8()
+                .ok_or_else(|| shape(&output.name, "missing cached int8 scales"))?;
+            LmHeadScreen::pack_q8(cuda, q, scales, rows, blocks_per_row, cols)?
+        }
+        ResidentLayout::RawK4 { blocks_per_row } => {
+            let (q, super_scales, sub_scales, _) = output
+                .raw_k4()
+                .ok_or_else(|| shape(&output.name, "missing raw k4 scales"))?;
+            LmHeadScreen::pack_k4(
+                cuda,
+                q,
+                super_scales,
+                sub_scales,
+                rows,
+                blocks_per_row,
+                cols,
+            )?
+        }
+        ResidentLayout::RawTable {
+            blocks_per_row,
+            format: TableFormat::Nq4 { group },
+        } => {
+            let (q, scales, _, _) = output
+                .raw_table()
+                .ok_or_else(|| shape(&output.name, "missing raw table scales"))?;
+            let groups_per_row = cols.div_ceil(group);
+            LmHeadScreen::pack_nq4(
+                cuda,
+                q,
+                scales,
+                rows,
+                blocks_per_row,
+                groups_per_row,
+                group,
+                cols,
+            )?
+        }
+        ResidentLayout::DenseBf16 => {
+            LmHeadScreen::pack_bf16(cuda, &output.buffers.primary, rows, output.stride, cols)?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(screen))
 }
 
 pub(super) fn upload_conv_kernel(

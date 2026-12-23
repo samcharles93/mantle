@@ -1043,7 +1043,7 @@ impl DeviceModel {
             if let Some(row) = embeds.and_then(|rows| rows[index].as_deref()) {
                 self.run_embedded_token(token, row)?;
             } else {
-                self.run_core(token, None)?;
+                let _ = self.run_core(token, false, None)?;
             }
             self.inject_mtp_taps_if_active(start_pos, 1)?;
         }
@@ -1149,7 +1149,7 @@ impl DeviceModel {
             hidden,
         )?;
         self.pos += n - 1;
-        self.run_decoder_layers(last_token, owned_end, None)?;
+        let _ = self.run_decoder_layers(last_token, owned_end, false, None)?;
         self.scratch
             .logits
             .download(&self.cuda, &mut self.scratch.host_logits)?;

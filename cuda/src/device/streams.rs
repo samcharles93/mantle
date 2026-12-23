@@ -10,22 +10,22 @@ use super::{
     Blas, Cuda, DeviceBuffer, DeviceError, DeviceFfn, DeviceKv, DeviceKvStorage, DeviceLayer,
     DeviceSequenceState, GraphCache, Int8Decode, PhaseScope, Resident, Scratch, SegmentGraphKey,
     SpecacheShared, WeightCache, attention_chunk_counts, attention_would_overflow_ring,
-    attn_quantised_width, check_weight_shape, ffn_quantised_width, lm_head_quantised_width,
-    matvec_selected, matvec_selected_ready, qsa_cap_blocks_for_layers, quantised_width,
-    require_device_embedding, require_device_weight, run_attention, run_delta_net_graphed, run_ffn,
-    run_shortconv, shape, try_dp4a_group, unsupported, upload_values, upload_weight,
+    attn_quantised_width, check_weight_shape, ffn_quantised_width,
+    lm_head_quantised_width_for_screen, matvec_selected, matvec_selected_ready,
+    qsa_cap_blocks_for_layers, quantised_width, require_device_embedding, require_device_weight,
+    run_attention, run_delta_net_graphed, run_ffn, run_lm_head, run_shortconv, shape,
+    try_dp4a_group, unsupported, upload_values, upload_weight,
 };
 use crate::nvtx::{self, nvtx_range};
 use crate::profile::{Cost, Op, span};
 use crate::{
     CudaError, QuantTarget, causal_conv_dilated_batch, causal_conv_dilated_batch_ptrs,
-    logit_softcap, ngram_gate_value_rows, ngram_residual_silu_add, repeat_streams,
-    rmsnorm_grouped_rows, rmsnorm_grouped_rows_quant, rmsnorm_grouped_rows_quant_inject,
-    scale_f32_in_place, stream_inject_weights_rows, stream_mix_activation_rows,
-    stream_mix_activation_rows_quant, stream_mix_down_batch_k_split,
-    stream_mix_down_batch_mma_prefused, stream_mix_down_inject_batch_mma,
-    stream_mix_down_inject_dp4a, stream_mix_reduce_rows, stream_mix_reduce_rows_quant,
-    stream_mix_up_reduce_batch_mma, stream_mix_up_reduce_quant_dp4a,
+    ngram_gate_value_rows, ngram_residual_silu_add, repeat_streams, rmsnorm_grouped_rows,
+    rmsnorm_grouped_rows_quant, rmsnorm_grouped_rows_quant_inject, scale_f32_in_place,
+    stream_inject_weights_rows, stream_mix_activation_rows, stream_mix_activation_rows_quant,
+    stream_mix_down_batch_k_split, stream_mix_down_batch_mma_prefused,
+    stream_mix_down_inject_batch_mma, stream_mix_down_inject_dp4a, stream_mix_reduce_rows,
+    stream_mix_reduce_rows_quant, stream_mix_up_reduce_batch_mma, stream_mix_up_reduce_quant_dp4a,
     stream_write_back_rmsnorm_grouped_rows_quant,
     stream_write_back_rmsnorm_grouped_rows_quant_inject, stream_write_back_rows,
 };
@@ -1479,10 +1479,11 @@ pub(super) fn run_stream_decoder_layers_inner(
     step_meta: &DeviceBuffer,
     head_mixer: &DeviceStreamMixer,
     output: &Resident,
+    lm_head_screen: Option<&crate::LmHeadScreen>,
     token: u32,
     pos: usize,
     hidden: usize,
-    vocab: usize,
+    _vocab: usize,
     rms_epsilon: f32,
     lm_head_multiplier: f32,
     final_logit_softcap: f32,
@@ -1492,7 +1493,7 @@ pub(super) fn run_stream_decoder_layers_inner(
     graphs: Option<&mut GraphCache>,
     prepared_ngram: bool,
     mut taps: Option<&mut Vec<Vec<f32>>>,
-) -> Result<(), DeviceError> {
+) -> Result<bool, DeviceError> {
     if !prepared_ngram {
         prepare_ngram_rows(cuda, layers, token)?;
     }
@@ -1633,36 +1634,20 @@ pub(super) fn run_stream_decoder_layers_inner(
             &mut scratch.bf16_act,
             &mut scratch.x_quant,
             &mut scratch.x_scale,
-            lm_head_quantised_width(output, int8_decode),
+            lm_head_quantised_width_for_screen(output, int8_decode, lm_head_screen),
             defer_tail_wb.then_some(&scratch.proj),
         )?
     };
 
-    let _p = PhaseScope::new(cuda, super::Phase::LmHead);
-    let _n = span!(
-        cuda,
-        Op::LmHead,
-        super::cost::matvec(output),
-        "lm_head [1x{hidden}->{vocab}]"
-    );
-    matvec_selected_ready(
+    run_lm_head(
         cuda,
         blas,
         int8_decode,
         output,
-        &mut scratch.logits,
-        &scratch.norm,
-        &mut scratch.bf16_act,
-        &mut scratch.x_quant,
-        &mut scratch.x_scale,
+        lm_head_screen,
+        scratch,
         lm_ready,
-    )?;
-    let scale = super::branch_scale(lm_head_multiplier);
-    if scale != 1.0 {
-        scale_f32_in_place(cuda, &mut scratch.logits, scale)?;
-    }
-    if final_logit_softcap > 0.0 {
-        logit_softcap(cuda, &mut scratch.logits, final_logit_softcap)?;
-    }
-    Ok(())
+        lm_head_multiplier,
+        final_logit_softcap,
+    )
 }

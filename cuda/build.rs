@@ -56,6 +56,7 @@ const KERNELS: &[&str] = &[
     "specache",
     "nvtx_shim",
     "memcpy_batch",
+    "lm_head_screen",
 ];
 
 fn main() {
@@ -68,6 +69,8 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/table_format.h");
     println!("cargo:rerun-if-changed=kernels/quant_act.h");
     println!("cargo:rerun-if-changed=kernels/q8_dot.h");
+    println!("cargo:rerun-if-changed=kernels/k4_dot.h");
+    println!("cargo:rerun-if-changed=kernels/table_dot.h");
     println!("cargo:rerun-if-changed=kernels/rope.h");
     println!("cargo:rerun-if-changed=kernels/pdl.h");
     println!("cargo:rerun-if-changed=kernels/mma_utils.h");

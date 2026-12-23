@@ -23,10 +23,9 @@ use super::{
     DeviceAttention, DeviceError, DeviceFfn, DeviceKv, DeviceKvSnapshot, DeviceKvStorage,
     DeviceKvType, DeviceLayer, DeviceModel, GraphCache, Int8Decode, MoeBatchScratch, PhaseScope,
     Resident, ResidentLayout, Scratch, WeightCache, account_weight, allocate_kv, branch_scale,
-    check_weight_shape, ffn_quantised_width, host_embedding_row, layer_head_count,
-    lm_head_quantised_width, matvec_selected, matvec_selected_ready, quantised_width,
-    require_device_weight, routed_activation, run_ffn, shape, try_dp4a_group, unsupported,
-    upload_router_and_bias, upload_values, upload_weight,
+    check_weight_shape, ffn_quantised_width, host_embedding_row, layer_head_count, matvec_selected,
+    matvec_selected_ready, quantised_width, require_device_weight, routed_activation, run_ffn,
+    shape, try_dp4a_group, unsupported, upload_router_and_bias, upload_values, upload_weight,
 };
 use crate::moe::{
     NativeExpertWeights, RoutedActivation, RoutedScratch, TableGateUpLayout, routed_ffn,
@@ -2254,6 +2253,7 @@ pub(super) fn run_looped_core_layers(
     layers: &mut [DeviceLayer],
     scratch: &mut Scratch,
     output: &Resident,
+    lm_head_screen: Option<&crate::LmHeadScreen>,
     output_norm: &DeviceBuffer,
     looped: &mut DeviceLooped,
     hidden: usize,
@@ -2266,7 +2266,7 @@ pub(super) fn run_looped_core_layers(
     dev_meta: Option<&DeviceBuffer>,
     mut graphs: Option<&mut GraphCache>,
     mut taps: Option<&mut Vec<Vec<f32>>>,
-) -> Result<(), DeviceError> {
+) -> Result<bool, DeviceError> {
     if let Some(norm) = &looped.embedding_norm {
         rmsnorm(cuda, &mut scratch.norm, &scratch.x, norm, eps)?;
         copy_d2d(cuda, &scratch.x, 0, &scratch.norm, 0, hidden)?;
@@ -2515,6 +2515,7 @@ pub(super) fn run_looped_core_layers(
         blas,
         scratch,
         output,
+        lm_head_screen,
         output_norm,
         looped,
         hidden,
@@ -2533,6 +2534,7 @@ fn run_looped_head(
     blas: &Blas,
     scratch: &mut Scratch,
     output: &Resident,
+    lm_head_screen: Option<&crate::LmHeadScreen>,
     output_norm: &DeviceBuffer,
     looped: &mut DeviceLooped,
     hidden: usize,
@@ -2542,9 +2544,9 @@ fn run_looped_head(
     mode: Int8Decode,
     block_count: usize,
     exec_visit: usize,
-) -> Result<(), DeviceError> {
+) -> Result<bool, DeviceError> {
     let _p = PhaseScope::new(cuda, Phase::OutputNorm);
-    let lm_ready = lm_head_quantised_width(output, mode);
+    let lm_ready = super::lm_head_quantised_width_for_screen(output, mode, lm_head_screen);
     let section = span!(
         cuda,
         Op::BlockResidual,
@@ -2581,35 +2583,17 @@ fn run_looped_head(
     }
     drop(_p);
 
-    let _p = PhaseScope::new(cuda, Phase::LmHead);
-    let section = span!(
-        cuda,
-        Op::LmHead,
-        cost::matvec(output),
-        "lm_head [1x{hidden}]"
-    );
-    matvec_selected_ready(
+    super::run_lm_head(
         cuda,
         blas,
         mode,
         output,
-        &mut scratch.logits,
-        &scratch.norm,
-        &mut scratch.bf16_act,
-        &mut scratch.x_quant,
-        &mut scratch.x_scale,
+        lm_head_screen,
+        scratch,
         lm_ready,
-    )?;
-    let lm_scale = branch_scale(lm_head_multiplier);
-    if lm_scale != 1.0 {
-        scale_f32_in_place(cuda, &mut scratch.logits, lm_scale)?;
-    }
-    if final_logit_softcap > 0.0 {
-        logit_softcap(cuda, &mut scratch.logits, final_logit_softcap)?;
-    }
-    drop(section);
-    drop(_p);
-    Ok(())
+        lm_head_multiplier,
+        final_logit_softcap,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2857,11 +2841,12 @@ fn run_looped_core_adaptive(
         for index in loop_end..layer_count {
             run_layer(looped, layers, scratch, index, 0, false, &mut block_count)?;
         }
-        run_looped_head(
+        let _ = run_looped_head(
             cuda,
             blas,
             scratch,
             output,
+            None,
             output_norm,
             looped,
             hidden,
@@ -2935,11 +2920,12 @@ fn run_looped_core_adaptive(
         for index in loop_end..layer_count {
             run_layer(looped, layers, scratch, index, 0, false, block_count)?;
         }
-        run_looped_head(
+        let _ = run_looped_head(
             cuda,
             blas,
             scratch,
             output,
+            None,
             output_norm,
             looped,
             hidden,
@@ -2975,11 +2961,12 @@ fn run_looped_core_adaptive(
                             scratch: &mut Scratch,
                             block_count: usize|
      -> Result<(usize, f32), DeviceError> {
-        run_looped_head(
+        let _ = run_looped_head(
             cuda,
             blas,
             scratch,
             output,
+            None,
             output_norm,
             looped,
             hidden,
@@ -3236,11 +3223,12 @@ fn run_looped_core_adaptive(
         for index in loop_end..layer_count {
             run_layer(looped, layers, scratch, index, 0, false, &mut block_count)?;
         }
-        run_looped_head(
+        let _ = run_looped_head(
             cuda,
             blas,
             scratch,
             output,
+            None,
             output_norm,
             looped,
             hidden,
@@ -3260,8 +3248,9 @@ impl DeviceModel {
     /// Executes one token through the block-residual / looped decoder path.
     pub(super) fn run_looped_core(
         &mut self,
+        include_argmax: bool,
         taps: Option<&mut Vec<Vec<f32>>>,
-    ) -> Result<(), DeviceError> {
+    ) -> Result<bool, DeviceError> {
         let DeviceModel {
             graphs,
             blas,
@@ -3269,6 +3258,7 @@ impl DeviceModel {
             layers,
             scratch,
             output,
+            lm_head_screen,
             head_input,
             looped,
             dims,
@@ -3315,14 +3305,15 @@ impl DeviceModel {
             )?;
             looped.adaptive_stats.record(executed);
             *model_pos += 1;
-            return Ok(());
+            return Ok(false);
         }
-        run_looped_core_layers(
+        let screened = run_looped_core_layers(
             cuda,
             blas,
             layers,
             scratch,
             output,
+            include_argmax.then_some(lm_head_screen.as_ref()).flatten(),
             output_norm,
             looped,
             dims.hidden,
@@ -3337,7 +3328,7 @@ impl DeviceModel {
             taps,
         )?;
         *model_pos += 1;
-        Ok(())
+        Ok(screened)
     }
 }
 

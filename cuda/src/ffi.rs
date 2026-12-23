@@ -3126,6 +3126,125 @@ unsafe extern "C" {
         softcap: f32,
         stream: CudaStream,
     ) -> i32;
+
+    // Two-stage 2-bit LM head screening (pack and top-1 exact rescore).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaLmHeadScreenPackQ8(
+        q: *const i8,
+        scales: *const f32,
+        n_rows: i32,
+        blocks_per_row: i32,
+        cols: i32,
+        wq: *mut c_void,
+        sc: *mut c_void,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaLmHeadScreenPackK4(
+        q: *const u8,
+        super_scales: *const u16,
+        sub_scales: *const u8,
+        n_rows: i32,
+        blocks_per_row: i32,
+        cols: i32,
+        wq: *mut c_void,
+        sc: *mut c_void,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaLmHeadScreenPackNq4(
+        q: *const u8,
+        scales: *const u16,
+        n_rows: i32,
+        blocks_per_row: i32,
+        groups_per_row: i32,
+        gshift: i32,
+        cols: i32,
+        wq: *mut c_void,
+        sc: *mut c_void,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaLmHeadScreenPackBf16(
+        weights: *const u16,
+        n_rows: i32,
+        stride: i32,
+        cols: i32,
+        wq: *mut c_void,
+        sc: *mut c_void,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaLmHeadScreenTop1Q8(
+        wq: *const c_void,
+        sc: *const c_void,
+        q: *const i8,
+        scales: *const f32,
+        xq: *const i8,
+        xs: *const f32,
+        n_rows: i32,
+        blocks_per_row: i32,
+        cols: i32,
+        logit_scale: f32,
+        softcap: f32,
+        cand_scratch: *mut c_void,
+        out_id: *mut i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaLmHeadScreenTop1K4(
+        wq: *const c_void,
+        sc: *const c_void,
+        q: *const u8,
+        super_scales: *const u16,
+        sub_scales: *const u8,
+        xq: *const i8,
+        xs: *const f32,
+        n_rows: i32,
+        blocks_per_row: i32,
+        cols: i32,
+        logit_scale: f32,
+        softcap: f32,
+        cand_scratch: *mut c_void,
+        out_id: *mut i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaLmHeadScreenTop1Nq4(
+        wq: *const c_void,
+        sc: *const c_void,
+        q: *const u8,
+        scales: *const u16,
+        xq: *const i8,
+        xs: *const f32,
+        n_rows: i32,
+        blocks_per_row: i32,
+        groups_per_row: i32,
+        gshift: i32,
+        cols: i32,
+        logit_scale: f32,
+        softcap: f32,
+        cand_scratch: *mut c_void,
+        out_id: *mut i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaLmHeadScreenTop1Bf16(
+        wq: *const c_void,
+        sc: *const c_void,
+        weights: *const u16,
+        x: *const f32,
+        xq: *const i8,
+        xs: *const f32,
+        n_rows: i32,
+        stride: i32,
+        cols: i32,
+        logit_scale: f32,
+        softcap: f32,
+        cand_scratch: *mut c_void,
+        out_id: *mut i32,
+        stream: CudaStream,
+    ) -> i32;
 }
 
 /// Copies the runtime's message for `code` into a `String`.

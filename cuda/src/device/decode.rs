@@ -13,6 +13,7 @@ pub(super) fn run_decoder_layers_inner(
     step_meta: &DeviceBuffer,
     per_layer: Option<&DevicePerLayerInputs>,
     output: &Resident,
+    lm_head_screen: Option<&LmHeadScreen>,
     head_input: &DeviceHeadInput,
     token: u32,
     pos: usize,
@@ -28,7 +29,7 @@ pub(super) fn run_decoder_layers_inner(
     mut graphs: Option<&mut GraphCache>,
     prepared_ngram: bool,
     mut taps: Option<&mut Vec<Vec<f32>>>,
-) -> Result<(), DeviceError> {
+) -> Result<bool, DeviceError> {
     if let Some(sc) = specache.as_deref_mut() {
         flush_pending_d2h_all(kv, sc)?;
     }
@@ -43,6 +44,7 @@ pub(super) fn run_decoder_layers_inner(
             step_meta,
             head_mixer,
             output,
+            lm_head_screen,
             token,
             pos,
             dims.hidden,
@@ -296,7 +298,7 @@ pub(super) fn run_decoder_layers_inner(
             if taps.is_none() {
                 ready = match next {
                     Some(next) => attn_quantised_width(next, int8_decode),
-                    None => lm_head_quantised_width(output, int8_decode),
+                    None => lm_head_quantised_width_for_screen(output, int8_decode, lm_head_screen),
                 };
                 let _n = span!(
                     cuda,
@@ -354,7 +356,7 @@ pub(super) fn run_decoder_layers_inner(
         ready.take()
     } else {
         let _p = PhaseScope::new(cuda, Phase::OutputNorm);
-        let lm_ready = lm_head_quantised_width(output, int8_decode);
+        let lm_ready = lm_head_quantised_width_for_screen(output, int8_decode, lm_head_screen);
         let _n = span!(
             cuda,
             Op::RmsNorm,
@@ -383,38 +385,17 @@ pub(super) fn run_decoder_layers_inner(
         lm_ready
     };
 
-    let _p = PhaseScope::new(cuda, Phase::LmHead);
-    let _n = span!(
-        cuda,
-        Op::LmHead,
-        cost::matvec(output),
-        "lm_head [1x{}->{}]",
-        dims.hidden,
-        dims.vocab
-    );
-    matvec_selected_ready(
+    run_lm_head(
         cuda,
         blas,
         int8_decode,
         output,
-        &mut scratch.logits,
-        &scratch.norm,
-        &mut scratch.bf16_act,
-        &mut scratch.x_quant,
-        &mut scratch.x_scale,
+        lm_head_screen,
+        scratch,
         lm_ready,
-    )?;
-    let scale = branch_scale(lm_head_multiplier);
-    if scale != 1.0 {
-        scale_f32_in_place(cuda, &mut scratch.logits, scale)?;
-    }
-    if final_logit_softcap > 0.0 {
-        logit_softcap(cuda, &mut scratch.logits, final_logit_softcap)?;
-    }
-    drop(_n);
-    drop(_p);
-
-    Ok(())
+        lm_head_multiplier,
+        final_logit_softcap,
+    )
 }
 
 /// Fills `row` with the embedding of `token`, widening BF16 and dequantizing
@@ -570,6 +551,166 @@ pub(super) fn lm_head_quantised_width(output: &Resident, mode: Int8Decode) -> Op
     (mode == Int8Decode::Fast)
         .then(|| quantised_width(output))
         .flatten()
+}
+
+/// Width the output norm should quantize when an optional 2-bit LM head screen
+/// may handle the vocabulary projection. Screening always consumes int8
+/// activation blocks (even for a dense BF16 head).
+pub(super) fn lm_head_quantised_width_for_screen(
+    output: &Resident,
+    mode: Int8Decode,
+    screen: Option<&LmHeadScreen>,
+) -> Option<usize> {
+    if screen.is_some() {
+        return Some(output.cols);
+    }
+    lm_head_quantised_width(output, mode)
+}
+
+/// Runs the final vocabulary projection or, when `screen` is active with a
+/// positive logit scale, the two-stage 2-bit screened argmax directly into
+/// `scratch.argmax_idx`. Returns `true` when `argmax_idx` was populated.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_lm_head(
+    cuda: &Cuda,
+    blas: &Blas,
+    mode: Int8Decode,
+    output: &Resident,
+    screen: Option<&LmHeadScreen>,
+    scratch: &mut Scratch,
+    lm_ready: Option<usize>,
+    lm_head_multiplier: f32,
+    final_logit_softcap: f32,
+) -> Result<bool, DeviceError> {
+    let scale = branch_scale(lm_head_multiplier);
+    if let Some(screen) = screen
+        && scale > 0.0
+    {
+        let _p = PhaseScope::new(cuda, Phase::LmHead);
+        let _n = span!(
+            cuda,
+            Op::LmHead,
+            cost::lm_head_screen(screen),
+            "lm_head_screen [1x{}->{}]",
+            output.cols,
+            screen.rows()
+        );
+        quantise_x(
+            cuda,
+            lm_ready,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
+            &scratch.norm,
+            output.cols,
+            output.cols / 32,
+        )?;
+        match output.layout {
+            ResidentLayout::CachedInt8 { blocks_per_row } => {
+                let (q, scales, _) = output
+                    .cached_int8()
+                    .ok_or_else(|| shape(&output.name, "missing cached int8 scales"))?;
+                screen.top1_q8(
+                    cuda,
+                    q,
+                    scales,
+                    blocks_per_row,
+                    &scratch.x_quant,
+                    &scratch.x_scale,
+                    scale,
+                    final_logit_softcap,
+                    &mut scratch.argmax_idx,
+                )?;
+            }
+            ResidentLayout::RawK4 { blocks_per_row } => {
+                let (q, super_scales, sub_scales, _) = output
+                    .raw_k4()
+                    .ok_or_else(|| shape(&output.name, "missing raw k4 scales"))?;
+                screen.top1_k4(
+                    cuda,
+                    q,
+                    super_scales,
+                    sub_scales,
+                    blocks_per_row,
+                    &scratch.x_quant,
+                    &scratch.x_scale,
+                    scale,
+                    final_logit_softcap,
+                    &mut scratch.argmax_idx,
+                )?;
+            }
+            ResidentLayout::RawTable {
+                blocks_per_row,
+                format: TableFormat::Nq4 { group },
+            } => {
+                let (q, scales, _, _) = output
+                    .raw_table()
+                    .ok_or_else(|| shape(&output.name, "missing raw table scales"))?;
+                let groups_per_row = output.cols.div_ceil(group);
+                screen.top1_nq4(
+                    cuda,
+                    q,
+                    scales,
+                    blocks_per_row,
+                    groups_per_row,
+                    group,
+                    &scratch.x_quant,
+                    &scratch.x_scale,
+                    scale,
+                    final_logit_softcap,
+                    &mut scratch.argmax_idx,
+                )?;
+            }
+            ResidentLayout::DenseBf16 => {
+                screen.top1_bf16(
+                    cuda,
+                    &output.buffers.primary,
+                    output.stride,
+                    &scratch.norm,
+                    &scratch.x_quant,
+                    &scratch.x_scale,
+                    scale,
+                    final_logit_softcap,
+                    &mut scratch.argmax_idx,
+                )?;
+            }
+            _ => {
+                return Err(unsupported(format!(
+                    "lm_head screen does not support layout {:?}",
+                    output.layout
+                )));
+            }
+        }
+        return Ok(true);
+    }
+
+    let _p = PhaseScope::new(cuda, Phase::LmHead);
+    let _n = span!(
+        cuda,
+        Op::LmHead,
+        cost::matvec(output),
+        "lm_head [1x{}->{}]",
+        output.cols,
+        output.rows
+    );
+    matvec_selected_ready(
+        cuda,
+        blas,
+        mode,
+        output,
+        &mut scratch.logits,
+        &scratch.norm,
+        &mut scratch.bf16_act,
+        &mut scratch.x_quant,
+        &mut scratch.x_scale,
+        lm_ready,
+    )?;
+    if scale != 1.0 {
+        scale_f32_in_place(cuda, &mut scratch.logits, scale)?;
+    }
+    if final_logit_softcap > 0.0 {
+        logit_softcap(cuda, &mut scratch.logits, final_logit_softcap)?;
+    }
+    Ok(false)
 }
 
 /// Quantizes `x` for a decode matvec, unless `ready` says a fused kernel already
