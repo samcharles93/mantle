@@ -130,6 +130,169 @@ pub fn apply_rope(
     apply_rope_scalar(x, n_head, head_dim, pos, inv_freq, attention_factor);
 }
 
+/// Axis assignment over the `half` rotary pairs for 3D Multimodal RoPE (T=0, H=1, W=2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MropeSpec {
+    pub axis_map: Vec<u8>,
+}
+
+impl MropeSpec {
+    /// Builds the per-pair axis map from HF `mrope_section` (`[t, h, w]`) and `interleaved`.
+    /// Returns `Err` if `sections.len() != 3`, if the section sum != `half`, or if
+    /// interleaved indices for H/W overflow `half`.
+    pub fn from_sections(
+        sections: &[usize],
+        interleaved: bool,
+        half: usize,
+    ) -> Result<Self, String> {
+        if sections.len() != 3 {
+            return Err(format!(
+                "mrope: expected 3 sections [t, h, w], got {}",
+                sections.len()
+            ));
+        }
+        let sum = sections[0]
+            .checked_add(sections[1])
+            .and_then(|s| s.checked_add(sections[2]))
+            .ok_or_else(|| format!("mrope: section sum overflow for {sections:?}"))?;
+        if sum != half {
+            return Err(format!(
+                "mrope: section sum {sum} for {sections:?} does not equal rotary half {half}"
+            ));
+        }
+
+        if interleaved {
+            // Validate interleaved H (1, 4, 7, ...) and W (2, 5, 8, ...) bounds
+            // before allocating `axis_map` so huge overflowing sections fail cleanly.
+            for (dim, offset) in [(1usize, 1usize), (2usize, 2usize)] {
+                if sections[dim] > 0 {
+                    let last = (sections[dim] - 1)
+                        .checked_mul(3)
+                        .and_then(|v| v.checked_add(offset))
+                        .ok_or_else(|| format!("mrope: interleaved span overflow for dim {dim}"))?;
+                    if last >= half {
+                        return Err(format!(
+                            "mrope: interleaved index {last} for dim {dim} overflows rotary half {half}"
+                        ));
+                    }
+                }
+            }
+            let mut axis_map = vec![0u8; half];
+            for (dim, offset) in [(1usize, 1usize), (2usize, 2usize)] {
+                for k in 0..sections[dim] {
+                    axis_map[offset + k * 3] = dim as u8;
+                }
+            }
+            let mut counts = [0usize; 3];
+            for &axis in &axis_map {
+                counts[axis as usize] += 1;
+            }
+            if counts != [sections[0], sections[1], sections[2]] {
+                return Err(format!(
+                    "mrope: interleaved axis counts {counts:?} do not match sections {sections:?}"
+                ));
+            }
+            Ok(Self { axis_map })
+        } else {
+            let mut axis_map = vec![0u8; half];
+            let h_start = sections[0];
+            let w_start = h_start + sections[1];
+            axis_map[h_start..w_start].fill(1);
+            axis_map[w_start..half].fill(2);
+            Ok(Self { axis_map })
+        }
+    }
+}
+
+/// Apply 3D Multimodal RoPE in place using per-pair axis assignments in `axis_map`.
+///
+/// Computes `cos`/`sin` in `f64` from `pos_thw[axis_map[i]] * inv_freq[i]` and
+/// delegates to [`apply_rope_sincos`] so every SIMD backend stays shared.
+///
+/// # Panics
+///
+/// Panics when `head_dim` is odd, `axis_map.len() != inv_freq.len()`, any axis
+/// entry is `>= 3`, `2 * inv_freq.len() > head_dim`, or `x` is shorter than
+/// `n_head * head_dim`.
+pub fn apply_mrope(
+    x: &mut [f32],
+    n_head: usize,
+    head_dim: usize,
+    pos_thw: [usize; 3],
+    inv_freq: &[f64],
+    axis_map: &[u8],
+    attention_factor: f32,
+) {
+    assert!(head_dim.is_multiple_of(2), "headDim must be even for RoPE");
+    let half = inv_freq.len();
+    assert_eq!(
+        axis_map.len(),
+        half,
+        "axis_map and inv_freq length mismatch"
+    );
+    if half == 0 {
+        return;
+    }
+    assert!(half * 2 <= head_dim, "RoPE rotary dim exceeds headDim");
+    assert!(
+        x.len() >= n_head * head_dim,
+        "x shorter than n_head * head_dim"
+    );
+
+    let attention_factor = if attention_factor == 0.0 {
+        1.0
+    } else {
+        attention_factor
+    };
+    let (cosv, sinv) = precompute_mrope(inv_freq, axis_map, pos_thw, attention_factor);
+    apply_rope_sincos(x, n_head, head_dim, &cosv, &sinv);
+}
+
+/// Scalar reference for [`apply_mrope`].
+pub fn apply_mrope_scalar(
+    x: &mut [f32],
+    n_head: usize,
+    head_dim: usize,
+    pos_thw: [usize; 3],
+    inv_freq: &[f64],
+    axis_map: &[u8],
+    attention_factor: f32,
+) {
+    assert_eq!(
+        axis_map.len(),
+        inv_freq.len(),
+        "axis_map and inv_freq length mismatch"
+    );
+    let attention_factor = if attention_factor == 0.0 {
+        1.0
+    } else {
+        attention_factor
+    };
+    let (cosv, sinv) = precompute_mrope(inv_freq, axis_map, pos_thw, attention_factor);
+    apply_rope_sincos_scalar(x, n_head, head_dim, &cosv, &sinv);
+}
+
+fn precompute_mrope(
+    inv_freq: &[f64],
+    axis_map: &[u8],
+    pos_thw: [usize; 3],
+    attention_factor: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut cosv = vec![0.0f32; inv_freq.len()];
+    let mut sinv = vec![0.0f32; inv_freq.len()];
+    for (i, (&freq, &axis)) in inv_freq.iter().zip(axis_map).enumerate() {
+        assert!(
+            axis < 3,
+            "mrope axis {axis} out of range (expected 0, 1, or 2)"
+        );
+        let angle = (pos_thw[axis as usize] as f64) * freq;
+        let (sn, cs) = angle.sin_cos();
+        cosv[i] = (cs as f32) * attention_factor;
+        sinv[i] = (sn as f32) * attention_factor;
+    }
+    (cosv, sinv)
+}
+
 /// Scalar reference for `apply_rope`.
 pub fn apply_rope_scalar(
     x: &mut [f32],
@@ -398,6 +561,145 @@ mod tests {
         for i in 0..head_dim {
             assert_eq!(a[i].to_bits(), b[i].to_bits());
         }
+    }
+
+    #[test]
+    fn mrope_spec_matches_hf_interleaved_and_contiguous_rules() {
+        let interleaved =
+            MropeSpec::from_sections(&[11, 11, 10], true, 32).expect("interleaved spec");
+        let want_interleaved: Vec<u8> = (0..32)
+            .map(|i| match i % 3 {
+                0 => 0,
+                1 => 1,
+                _ => 2,
+            })
+            .collect();
+        assert_eq!(interleaved.axis_map, want_interleaved);
+        assert_eq!(interleaved.axis_map.iter().filter(|&&a| a == 0).count(), 11);
+        assert_eq!(interleaved.axis_map.iter().filter(|&&a| a == 1).count(), 11);
+        assert_eq!(interleaved.axis_map.iter().filter(|&&a| a == 2).count(), 10);
+
+        let contiguous =
+            MropeSpec::from_sections(&[11, 11, 10], false, 32).expect("contiguous spec");
+        let mut want_contiguous = vec![0u8; 11];
+        want_contiguous.extend(vec![1u8; 11]);
+        want_contiguous.extend(vec![2u8; 10]);
+        assert_eq!(contiguous.axis_map, want_contiguous);
+
+        assert!(MropeSpec::from_sections(&[16, 16], true, 32).is_err());
+        assert!(MropeSpec::from_sections(&[11, 11, 11], true, 32).is_err());
+        assert!(MropeSpec::from_sections(&[0, 12, 0], true, 12).is_err());
+        assert!(MropeSpec::from_sections(&[usize::MAX, 1, 0], false, 1).is_err());
+        assert!(MropeSpec::from_sections(&[0, usize::MAX, 0], true, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn mrope_matches_1d_rope_bit_for_bit_when_positions_match() {
+        for (head_dim, half, sections) in
+            [(256usize, 32usize, [11, 11, 10]), (64, 32, [11, 11, 10])]
+        {
+            let spec = MropeSpec::from_sections(&sections, true, half).expect("spec");
+            let inv = inv_freq(head_dim, half);
+            let n_head = 3;
+            for scale in [0.0f32, 1.0, 0.75] {
+                let mut mrope = values(n_head * head_dim);
+                let mut rope = mrope.clone();
+                apply_mrope(
+                    &mut mrope,
+                    n_head,
+                    head_dim,
+                    [13, 13, 13],
+                    &inv,
+                    &spec.axis_map,
+                    scale,
+                );
+                apply_rope(&mut rope, n_head, head_dim, 13, &inv, scale);
+                for i in 0..mrope.len() {
+                    assert_eq!(
+                        mrope[i].to_bits(),
+                        rope[i].to_bits(),
+                        "head_dim={head_dim} scale={scale} i={i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mrope_matches_scalar_preserves_tail_and_discriminates() {
+        let head_dim = 256;
+        let half = 32;
+        let n_head = 2;
+        let spec = MropeSpec::from_sections(&[11, 11, 10], true, half).expect("spec");
+        let inv = inv_freq(head_dim, half);
+        let original = values(n_head * head_dim);
+
+        let mut got = original.clone();
+        let mut scalar = original.clone();
+        let mut rope_1d = original.clone();
+        let mut swapped = original.clone();
+        apply_mrope(
+            &mut got,
+            n_head,
+            head_dim,
+            [5, 17, 29],
+            &inv,
+            &spec.axis_map,
+            1.0,
+        );
+        apply_mrope_scalar(
+            &mut scalar,
+            n_head,
+            head_dim,
+            [5, 17, 29],
+            &inv,
+            &spec.axis_map,
+            1.0,
+        );
+        apply_rope(&mut rope_1d, n_head, head_dim, 5, &inv, 1.0);
+        apply_mrope(
+            &mut swapped,
+            n_head,
+            head_dim,
+            [5, 29, 17],
+            &inv,
+            &spec.axis_map,
+            1.0,
+        );
+
+        let max_scalar_diff = got
+            .iter()
+            .zip(&scalar)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_scalar_diff <= 1e-5,
+            "mrope vs scalar diff {max_scalar_diff:e} exceeds 1e-5"
+        );
+        for h in 0..n_head {
+            let base = h * head_dim;
+            for i in 2 * half..head_dim {
+                assert_eq!(got[base + i].to_bits(), original[base + i].to_bits());
+            }
+        }
+        let diff_1d = got
+            .iter()
+            .zip(&rope_1d)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let diff_swapped = got
+            .iter()
+            .zip(&swapped)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff_1d > 0.1,
+            "mrope [5,17,29] vs 1D rope(5) diff {diff_1d:e} must exceed 0.1"
+        );
+        assert!(
+            diff_swapped > 0.1,
+            "mrope [5,17,29] vs [5,29,17] diff {diff_swapped:e} must exceed 0.1"
+        );
     }
 
     /// The NEON kernel fuses `x0*s + x1*c` and leaves `x0*c - x1*s` unfused,

@@ -103,6 +103,16 @@ pub fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + fast_tanh(inner))
 }
 
+/// Exact `gelu_pytorch_tanh`: `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`
+/// using `std` `f32::tanh` rather than [`fast_tanh`], for vision towers gated
+/// against float32 HF references.
+#[inline]
+pub fn gelu_tanh_exact(x: f32) -> f32 {
+    const SQRT2_OVER_PI: f32 = f32::from_bits(0x3f4c422a);
+    let inner = SQRT2_OVER_PI * (x + 0.044_715 * x * x * x);
+    0.5 * x * (1.0 + inner.tanh())
+}
+
 /// Exact GELU: `0.5 * x * (1 + erf(x / sqrt(2)))`, with `erf` in f64 narrowed
 /// to f32.
 ///
@@ -198,6 +208,54 @@ mod tests {
             assert!(
                 (gelu(x) - gelu_exact(x)).abs() > 1e-4,
                 "gelu({x}) and gelu_exact({x}) must not be interchangeable"
+            );
+        }
+    }
+
+    #[test]
+    fn gelu_tanh_exact_matches_f64_reference_and_beats_fast_and_erf() {
+        let ref_tanh = |x: f32| -> f64 {
+            let x64 = f64::from(x);
+            let k = (2.0 / core::f64::consts::PI).sqrt();
+            0.5 * x64 * (1.0 + (k * (x64 + 0.044_715 * x64 * x64 * x64)).tanh())
+        };
+        assert_eq!(gelu_tanh_exact(0.0), 0.0);
+
+        let mut total_exact_err = 0.0f64;
+        let mut total_fast_err = 0.0f64;
+        // Step across [-6.0, 6.0] in 0.25 increments so 0.0, -1.0, 1.0, -2.5, 2.5 are all included.
+        for step in -24..=24 {
+            let x = step as f32 * 0.25;
+            let want = ref_tanh(x);
+            let exact_err = (f64::from(gelu_tanh_exact(x)) - want).abs();
+            let fast_err = (f64::from(gelu(x)) - want).abs();
+            assert!(
+                exact_err < 1e-6,
+                "gelu_tanh_exact({x}) err {exact_err:e} exceeds 1e-6"
+            );
+            total_exact_err += exact_err;
+            total_fast_err += fast_err;
+        }
+        // Compare cumulative error over the grid: at x=5.0 the true value sits
+        // slightly closer to 5.0 than the nearest lower f32, so fast_tanh
+        // overshooting to 1.0 happens to beat f32::tanh by 0.04 ULP there.
+        assert!(
+            total_exact_err < total_fast_err,
+            "total exact tanh err {total_exact_err:e} must be strictly smaller than fast tanh err {total_fast_err:e}"
+        );
+        for x in [-3.0f32, -2.5, 1.0, 2.5] {
+            assert!(
+                (gelu_tanh_exact(x) - gelu_exact(x)).abs() > 1e-4,
+                "gelu_tanh_exact({x}) and gelu_exact({x}) must remain distinguishable"
+            );
+        }
+        for x in [-3.0f32, -1.0, 1.0] {
+            let want = ref_tanh(x);
+            let exact_err = (f64::from(gelu_tanh_exact(x)) - want).abs();
+            let fast_err = (f64::from(gelu(x)) - want).abs();
+            assert!(
+                exact_err < fast_err,
+                "at x={x}, exact err {exact_err:e} must be strictly smaller than fast err {fast_err:e}"
             );
         }
     }

@@ -70,6 +70,284 @@ impl PreprocessConfig {
     }
 }
 
+/// Strategy used to pick resized image dimensions before patchifying.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ResizeMode {
+    #[default]
+    SmartResize,
+    Fixed {
+        height: usize,
+        width: usize,
+    },
+    PatchBudget {
+        max_patches: usize,
+        pooling_kernel_size: usize,
+    },
+}
+
+/// Computes resized `(height, width)` preserving aspect ratio within a patch
+/// budget, rounding both sides down to multiples of `pooling_kernel_size * patch_size`.
+///
+/// Matches HF `transformers/models/gemma4/image_processing_gemma4.py`.
+pub fn aspect_ratio_preserving_size(
+    height: usize,
+    width: usize,
+    patch_size: usize,
+    max_patches: usize,
+    pooling_kernel_size: usize,
+) -> Result<(usize, usize), String> {
+    if height == 0 || width == 0 {
+        return Err(format!(
+            "vision: aspect_ratio_preserving_size requires positive dimensions, got {height}x{width}"
+        ));
+    }
+    let side_mult = pooling_kernel_size
+        .checked_mul(patch_size)
+        .filter(|&v| v > 0)
+        .ok_or_else(|| {
+            format!(
+                "vision: invalid side multiplier for pooling_kernel_size={pooling_kernel_size}, patch_size={patch_size}"
+            )
+        })?;
+    let total_px = height
+        .checked_mul(width)
+        .ok_or_else(|| format!("vision: pixel count overflow for {height}x{width}"))?;
+    let patch_px = patch_size
+        .checked_mul(patch_size)
+        .ok_or_else(|| format!("vision: patch pixel overflow for patch_size={patch_size}"))?;
+    let target_px = max_patches
+        .checked_mul(patch_px)
+        .ok_or_else(|| format!("vision: target pixel overflow for max_patches={max_patches}"))?;
+    let pool_area = pooling_kernel_size
+        .checked_mul(pooling_kernel_size)
+        .ok_or_else(|| {
+            format!("vision: pooling area overflow for pooling_kernel_size={pooling_kernel_size}")
+        })?;
+
+    let factor = (target_px as f64 / total_px as f64).sqrt();
+    let mut target_h = (factor * height as f64 / side_mult as f64).floor() as usize * side_mult;
+    let mut target_w = (factor * width as f64 / side_mult as f64).floor() as usize * side_mult;
+
+    if target_h == 0 && target_w == 0 {
+        return Err(format!(
+            "vision: cannot fit {height}x{width} into max_patches={max_patches} \
+             (patch_size={patch_size}, pooling_kernel_size={pooling_kernel_size})"
+        ));
+    }
+
+    let max_side = (max_patches / pool_area) * side_mult;
+    if target_h == 0 {
+        target_h = side_mult;
+        target_w = ((width as f64 / height as f64).floor() as usize * side_mult).min(max_side);
+    } else if target_w == 0 {
+        target_w = side_mult;
+        target_h = ((height as f64 / width as f64).floor() as usize * side_mult).min(max_side);
+    }
+
+    if target_h == 0 || target_w == 0 {
+        return Err(format!(
+            "vision: degenerate resized size {target_h}x{target_w} for {height}x{width}"
+        ));
+    }
+    if target_h
+        .checked_mul(target_w)
+        .is_none_or(|px| px > target_px)
+    {
+        return Err(format!(
+            "vision: resized size {target_h}x{target_w} exceeds target_px={target_px}"
+        ));
+    }
+    Ok((target_h, target_w))
+}
+
+/// Computes resized `(height, width)` according to `mode` and `config`.
+pub fn compute_resized_dims(
+    height: usize,
+    width: usize,
+    mode: ResizeMode,
+    config: &PreprocessConfig,
+) -> Result<(usize, usize), String> {
+    match mode {
+        ResizeMode::SmartResize => {
+            if height == 0 || width == 0 {
+                return Err(format!(
+                    "vision: smart_resize requires positive dimensions, got {height}x{width}"
+                ));
+            }
+            if config.patch_size == 0 || config.merge_size == 0 {
+                return Err("vision: invalid patch/merge size".to_string());
+            }
+            let factor = config.patch_size * config.merge_size;
+            Ok(smart_resize(
+                height,
+                width,
+                factor,
+                config.min_pixels,
+                config.max_pixels,
+            ))
+        }
+        ResizeMode::Fixed {
+            height: target_h,
+            width: target_w,
+        } => {
+            if target_h == 0 || target_w == 0 {
+                return Err(format!(
+                    "vision: fixed resize requires positive dimensions, got {target_h}x{target_w}"
+                ));
+            }
+            Ok((target_h, target_w))
+        }
+        ResizeMode::PatchBudget {
+            max_patches,
+            pooling_kernel_size,
+        } => aspect_ratio_preserving_size(
+            height,
+            width,
+            config.patch_size,
+            max_patches,
+            pooling_kernel_size,
+        ),
+    }
+}
+
+fn axis_bilinear_taps(
+    size: usize,
+    side: usize,
+    align_corners: bool,
+) -> Vec<(usize, usize, f32, f32)> {
+    let last = (side - 1) as isize;
+    (0..size)
+        .map(|index| {
+            let src = if align_corners {
+                (index as f32) * ((side - 1) as f32) / (size.saturating_sub(1).max(1) as f32)
+            } else {
+                (index as f32 + 0.5) * (side as f32) / (size as f32) - 0.5
+            };
+            let floor = src.floor();
+            let f_i = floor as isize;
+            let t0 = f_i.clamp(0, last) as usize;
+            let t1 = (f_i + 1).clamp(0, last) as usize;
+            let w0 = (1.0f32 - (src - floor).abs()).max(0.0);
+            let w1 = (1.0f32 - (src - floor - 1.0).abs()).max(0.0);
+            (t0, t1, w0, w1)
+        })
+        .collect()
+}
+
+/// Four-tap bilinear gather indices and weights returned by [`bilinear_pos_embed_taps`].
+pub type BilinearPosTaps = (Vec<[usize; 4]>, Vec<[f32; 4]>);
+
+/// Per-patch 4-tap bilinear gather indices and weights into a `side x side`
+/// learned position embedding table, ordered merge-block-major when `merge > 1`
+/// (or raster order when `merge == 1`), repeated across each frame `t`.
+///
+/// Matches HF `vision_utils.get_vision_interpolation_indices_and_weights(mode="bilinear", padding="border")`.
+pub fn bilinear_pos_embed_taps(
+    grids: &[[usize; 3]],
+    side: usize,
+    merge: usize,
+    align_corners: bool,
+) -> Result<BilinearPosTaps, String> {
+    if side == 0 || merge == 0 {
+        return Err(format!(
+            "vision: bilinear_pos_embed_taps requires side > 0 and merge > 0, got side={side}, merge={merge}"
+        ));
+    }
+    let mut total_patches = 0usize;
+    for &[t, h, w] in grids {
+        if h == 0 || w == 0 || !h.is_multiple_of(merge) || !w.is_multiple_of(merge) {
+            return Err(format!(
+                "vision: invalid grid [{t}, {h}, {w}] for merge={merge}"
+            ));
+        }
+        let grid_patches = t
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(w))
+            .ok_or_else(|| format!("vision: patch count overflow for grid [{t}, {h}, {w}]"))?;
+        total_patches = total_patches
+            .checked_add(grid_patches)
+            .ok_or_else(|| "vision: total patch count overflow".to_string())?;
+    }
+
+    let mut indices = Vec::with_capacity(total_patches);
+    let mut weights = Vec::with_capacity(total_patches);
+    for &[t, h, w] in grids {
+        let row_taps = axis_bilinear_taps(h, side, align_corners);
+        let col_taps = axis_bilinear_taps(w, side, align_corners);
+        for _frame in 0..t {
+            for block_row in 0..(h / merge) {
+                for block_col in 0..(w / merge) {
+                    for in_row in 0..merge {
+                        let (h0, h1, wh0, wh1) = row_taps[block_row * merge + in_row];
+                        for in_col in 0..merge {
+                            let (w0, w1, ww0, ww1) = col_taps[block_col * merge + in_col];
+                            indices.push([
+                                h0 * side + w0,
+                                h0 * side + w1,
+                                h1 * side + w0,
+                                h1 * side + w1,
+                            ]);
+                            weights.push([wh0 * ww0, wh0 * ww1, wh1 * ww0, wh1 * ww1]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((indices, weights))
+}
+
+/// Adds bilinearly interpolated 2D learned position embeddings from a
+/// `side x side x hidden_size` table into `hidden` in place.
+pub fn apply_bilinear_pos_embed_2d(
+    hidden: &mut [f32],
+    pos_table: &[f32],
+    hidden_size: usize,
+    grids: &[[usize; 3]],
+    side: usize,
+    merge: usize,
+    align_corners: bool,
+) -> Result<(), String> {
+    if hidden_size == 0 {
+        return Err("vision: apply_bilinear_pos_embed_2d requires hidden_size > 0".to_string());
+    }
+    let want_table = side
+        .checked_mul(side)
+        .and_then(|n| n.checked_mul(hidden_size))
+        .ok_or_else(|| "vision: pos_table size overflow".to_string())?;
+    if pos_table.len() != want_table {
+        return Err(format!(
+            "vision: pos_table len {} does not match {side}x{side}x{hidden_size} ({want_table})",
+            pos_table.len()
+        ));
+    }
+    let (indices, weights) = bilinear_pos_embed_taps(grids, side, merge, align_corners)?;
+    let want_hidden = indices
+        .len()
+        .checked_mul(hidden_size)
+        .ok_or_else(|| "vision: hidden size overflow".to_string())?;
+    if hidden.len() != want_hidden {
+        return Err(format!(
+            "vision: hidden len {} does not match {} patches x {hidden_size} ({want_hidden})",
+            hidden.len(),
+            indices.len()
+        ));
+    }
+
+    for (patch, (tap_idx, tap_w)) in indices.iter().zip(&weights).enumerate() {
+        let dst = &mut hidden[patch * hidden_size..(patch + 1) * hidden_size];
+        let r0 = &pos_table[tap_idx[0] * hidden_size..(tap_idx[0] + 1) * hidden_size];
+        let r1 = &pos_table[tap_idx[1] * hidden_size..(tap_idx[1] + 1) * hidden_size];
+        let r2 = &pos_table[tap_idx[2] * hidden_size..(tap_idx[2] + 1) * hidden_size];
+        let r3 = &pos_table[tap_idx[3] * hidden_size..(tap_idx[3] + 1) * hidden_size];
+        let [w0, w1, w2, w3] = *tap_w;
+        for c in 0..hidden_size {
+            dst[c] += w0 * r0[c] + w1 * r1[c] + w2 * r2[c] + w3 * r3[c];
+        }
+    }
+    Ok(())
+}
+
 /// A decoded image: channel-first RGB8, `3 * height * width` bytes.
 struct RgbImage {
     pub pixels: Vec<u8>,
@@ -1176,5 +1454,274 @@ mod tests {
         );
         assert!(process_video_frames(&[], &config).is_err(), "no frames");
         println!("mixed frame sizes: {error}");
+    }
+
+    #[test]
+    fn bilinear_pos_embed_48x48_is_exact_merge_block_major_lookup() {
+        let side = 48;
+        let merge = 2;
+        let hidden_size = 4;
+        let pos_table: Vec<f32> = (0..side * side * hidden_size)
+            .map(|i| (i as f32) * 0.01 - 1.5)
+            .collect();
+        let grids = [[1, 48, 48]];
+        let mut hidden = vec![0.0f32; 48 * 48 * hidden_size];
+        apply_bilinear_pos_embed_2d(
+            &mut hidden,
+            &pos_table,
+            hidden_size,
+            &grids,
+            side,
+            merge,
+            true,
+        )
+        .expect("exact 48x48 lookup");
+
+        let mut want = vec![0.0f32; hidden.len()];
+        let mut raster = vec![0.0f32; hidden.len()];
+        let mut patch = 0usize;
+        for block_row in 0..(48 / merge) {
+            for block_col in 0..(48 / merge) {
+                for in_row in 0..merge {
+                    for in_col in 0..merge {
+                        let r = block_row * merge + in_row;
+                        let c = block_col * merge + in_col;
+                        let src = (r * side + c) * hidden_size;
+                        want[patch * hidden_size..(patch + 1) * hidden_size]
+                            .copy_from_slice(&pos_table[src..src + hidden_size]);
+                        patch += 1;
+                    }
+                }
+            }
+        }
+        raster.copy_from_slice(&pos_table);
+
+        let max_err = max_abs_diff_f64(&hidden, &want);
+        assert_eq!(max_err, 0.0, "48x48 identity lookup must be exact");
+        let raster_diff = max_abs_diff_f64(&hidden, &raster);
+        assert!(
+            raster_diff > 0.1,
+            "merge-block-major diff vs raster {raster_diff:e} must exceed 0.1"
+        );
+    }
+
+    #[test]
+    fn bilinear_pos_embed_6x8_matches_analytic_and_discriminates_align_corners() {
+        let side = 4;
+        let merge = 2;
+        let hidden_size = 3;
+        let grids = [[1, 6, 8]];
+        let pos_table: Vec<f32> = (0..side * side * hidden_size)
+            .map(|i| {
+                let p = i / hidden_size;
+                let c = i % hidden_size;
+                let r = p / side;
+                let col = p % side;
+                (r as f32) * 1.7 - (col as f32) * 0.9 + (c as f32) * 0.5 + ((r * col) as f32) * 0.3
+            })
+            .collect();
+
+        let mut aligned = vec![0.25f32; 6 * 8 * hidden_size];
+        let mut unaligned = aligned.clone();
+        apply_bilinear_pos_embed_2d(
+            &mut aligned,
+            &pos_table,
+            hidden_size,
+            &grids,
+            side,
+            merge,
+            true,
+        )
+        .expect("aligned 6x8");
+        apply_bilinear_pos_embed_2d(
+            &mut unaligned,
+            &pos_table,
+            hidden_size,
+            &grids,
+            side,
+            merge,
+            false,
+        )
+        .expect("unaligned 6x8");
+
+        let mut want = vec![0.25f32; 6 * 8 * hidden_size];
+        let mut patch = 0usize;
+        for block_row in 0..(6 / merge) {
+            for block_col in 0..(8 / merge) {
+                for in_row in 0..merge {
+                    let row = block_row * merge + in_row;
+                    let sy = (row as f64) * 3.0 / 5.0;
+                    let y0 = (sy.floor() as usize).min(side - 1);
+                    let y1 = (y0 + 1).min(side - 1);
+                    let fy = sy - y0 as f64;
+                    for in_col in 0..merge {
+                        let col = block_col * merge + in_col;
+                        let sx = (col as f64) * 3.0 / 7.0;
+                        let x0 = (sx.floor() as usize).min(side - 1);
+                        let x1 = (x0 + 1).min(side - 1);
+                        let fx = sx - x0 as f64;
+                        for c in 0..hidden_size {
+                            let at = |r: usize, k: usize| {
+                                f64::from(pos_table[(r * side + k) * hidden_size + c])
+                            };
+                            let top = at(y0, x0) * (1.0 - fx) + at(y0, x1) * fx;
+                            let bot = at(y1, x0) * (1.0 - fx) + at(y1, x1) * fx;
+                            want[patch * hidden_size + c] += (top * (1.0 - fy) + bot * fy) as f32;
+                        }
+                        patch += 1;
+                    }
+                }
+            }
+        }
+
+        let max_err = max_abs_diff_f64(&aligned, &want);
+        assert!(
+            max_err < 1e-6,
+            "6x8 aligned bilinear err {max_err:e} exceeds 1e-6"
+        );
+        let align_diff = max_abs_diff_f64(&aligned, &unaligned);
+        assert!(
+            align_diff > 1e-2,
+            "align_corners=true vs false diff {align_diff:e} must exceed 1e-2"
+        );
+    }
+
+    #[test]
+    fn bilinear_pos_embed_video_repeats_across_frames_and_checks_bounds() {
+        let side = 4;
+        let merge = 2;
+        let hidden_size = 2;
+        let pos_table: Vec<f32> = (0..side * side * hidden_size)
+            .map(|i| (i as f32) * 0.1)
+            .collect();
+        let grids = [[2, 4, 4]];
+        let mut hidden = vec![0.0f32; 2 * 4 * 4 * hidden_size];
+        apply_bilinear_pos_embed_2d(
+            &mut hidden,
+            &pos_table,
+            hidden_size,
+            &grids,
+            side,
+            merge,
+            true,
+        )
+        .expect("video pos embed");
+        let frame_len = 4 * 4 * hidden_size;
+        assert_bit_exact(
+            &hidden[..frame_len],
+            &hidden[frame_len..],
+            "video frame repeat",
+        );
+
+        assert!(bilinear_pos_embed_taps(&[[1, 4, 4]], 0, 2, true).is_err());
+        assert!(bilinear_pos_embed_taps(&[[1, 4, 4]], 4, 0, true).is_err());
+        assert!(bilinear_pos_embed_taps(&[[1, 3, 4]], 4, 2, true).is_err());
+        assert!(
+            apply_bilinear_pos_embed_2d(&mut hidden, &pos_table, 0, &grids, side, merge, true)
+                .is_err()
+        );
+        assert!(
+            apply_bilinear_pos_embed_2d(
+                &mut hidden,
+                &pos_table[..4],
+                hidden_size,
+                &grids,
+                side,
+                merge,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            apply_bilinear_pos_embed_2d(
+                &mut hidden[..4],
+                &pos_table,
+                hidden_size,
+                &grids,
+                side,
+                merge,
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn aspect_ratio_preserving_size_and_compute_resized_dims_cover_all_modes() {
+        // Gemma 4 shape parameters: patch_size=16, max_patches=2520, pooling_kernel_size=3 -> side_mult=48.
+        let (p, max_p, pool) = (16usize, 2520usize, 3usize);
+        let side_mult = p * pool;
+        let target_px = max_p * p * p;
+
+        let sq = aspect_ratio_preserving_size(1024, 1024, p, max_p, pool).expect("square");
+        assert_eq!(sq, (768, 768));
+        assert_eq!(sq.0 % side_mult, 0);
+        assert_eq!(sq.1 % side_mult, 0);
+        assert!(sq.0 * sq.1 <= target_px);
+
+        let land = aspect_ratio_preserving_size(800, 1600, p, max_p, pool).expect("landscape");
+        assert_eq!(land, (528, 1104));
+        assert!(land.0 * land.1 <= target_px);
+
+        let port = aspect_ratio_preserving_size(1600, 800, p, max_p, pool).expect("portrait");
+        assert_eq!(port, (1104, 528));
+
+        let wide = aspect_ratio_preserving_size(10, 10_000, p, max_p, pool).expect("extreme wide");
+        assert_eq!(wide, (48, 13_440));
+        assert!(wide.0 * wide.1 <= target_px);
+
+        let tall = aspect_ratio_preserving_size(10_000, 10, p, max_p, pool).expect("extreme tall");
+        assert_eq!(tall, (13_440, 48));
+        assert!(tall.0 * tall.1 <= target_px);
+
+        assert!(aspect_ratio_preserving_size(0, 100, p, max_p, pool).is_err());
+        assert!(aspect_ratio_preserving_size(100, 100, 0, max_p, pool).is_err());
+        assert!(aspect_ratio_preserving_size(100, 100, p, 4, pool).is_err());
+
+        let mut config = lfm3vl_config();
+        config.patch_size = p;
+        assert_eq!(
+            compute_resized_dims(256, 256, ResizeMode::SmartResize, &config).expect("smart"),
+            (256, 256)
+        );
+        assert_eq!(
+            compute_resized_dims(
+                100,
+                70,
+                ResizeMode::Fixed {
+                    height: 896,
+                    width: 896,
+                },
+                &config
+            )
+            .expect("fixed"),
+            (896, 896)
+        );
+        assert!(
+            compute_resized_dims(
+                100,
+                70,
+                ResizeMode::Fixed {
+                    height: 0,
+                    width: 896,
+                },
+                &config
+            )
+            .is_err()
+        );
+        assert_eq!(
+            compute_resized_dims(
+                800,
+                1600,
+                ResizeMode::PatchBudget {
+                    max_patches: max_p,
+                    pooling_kernel_size: pool,
+                },
+                &config
+            )
+            .expect("budget"),
+            land
+        );
+        assert!(compute_resized_dims(0, 100, ResizeMode::SmartResize, &config).is_err());
     }
 }
