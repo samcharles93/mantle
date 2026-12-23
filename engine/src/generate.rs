@@ -138,6 +138,24 @@ pub trait Model {
         Err("this model driver does not accept input embedding overrides".to_string())
     }
 
+    /// Prefill a pre-expanded multimodal prompt, carrying 3D MRoPE positions,
+    /// `rope_delta`, and image attention metadata when present.
+    fn prefill_multimodal(
+        &mut self,
+        prompt: &crate::multimodal::ExpandedPrompt,
+    ) -> Result<Vec<f32>, String> {
+        if prompt.positions_3d.is_some()
+            || prompt.rope_delta != 0
+            || prompt.bidirectional_image_attn
+        {
+            return Err(
+                "this model driver does not support multimodal MRoPE or bidirectional image attention"
+                    .to_string(),
+            );
+        }
+        self.prefill_embeds(&prompt.tokens, &prompt.embeds)
+    }
+
     /// Run `ids` from the current position and return every position's
     /// logits, in order, keeping what [`Self::commit_block`] needs to keep
     /// any prefix of them. `None` means the driver cannot run this block (the
@@ -979,10 +997,43 @@ impl<M: Model, D: Decoder> Generator<M, D> {
     /// When a processor is attached, generation runs on the per-token path so
     /// the processor sees every step's raw logits and committed token; device
     /// greedy shortcuts are skipped while `processor.is_active()` is true.
+    /// Generate up to `steps` tokens from a pre-expanded multimodal prompt.
+    pub fn run_expanded(
+        &mut self,
+        expanded: &crate::multimodal::ExpandedPrompt,
+        steps: i64,
+        cancel: Option<&AtomicBool>,
+        stream: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<(Vec<i32>, Stats), String> {
+        self.run_inner(
+            &expanded.tokens,
+            Some(&expanded.embeds),
+            Some(expanded),
+            steps,
+            cancel,
+            None,
+            stream,
+        )
+    }
+
     pub fn run_with_processor(
         &mut self,
         all_tokens: &[i32],
         embeds: Option<&[Option<Vec<f32>>]>,
+        steps: i64,
+        cancel: Option<&AtomicBool>,
+        processor: Option<&mut dyn LogitProcessor>,
+        stream: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<(Vec<i32>, Stats), String> {
+        self.run_inner(all_tokens, embeds, None, steps, cancel, processor, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_inner(
+        &mut self,
+        all_tokens: &[i32],
+        embeds: Option<&[Option<Vec<f32>>]>,
+        expanded: Option<&crate::multimodal::ExpandedPrompt>,
         steps: i64,
         cancel: Option<&AtomicBool>,
         processor: Option<&mut dyn LogitProcessor>,
@@ -1005,7 +1056,22 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         }
 
         let prompt_started = std::time::Instant::now();
-        let (logits, prompt_tokens, cancelled) = self.prefill_prefix(all_tokens, embeds, cancel)?;
+        let (logits, prompt_tokens, cancelled) = match expanded {
+            Some(prompt)
+                if prompt.positions_3d.is_some()
+                    || prompt.rope_delta != 0
+                    || prompt.bidirectional_image_attn =>
+            {
+                if !self.context.is_empty() {
+                    self.model.reset();
+                    self.context.clear();
+                }
+                let logits = self.model.prefill_multimodal(prompt)?;
+                self.context.extend_from_slice(&prompt.tokens);
+                (logits, prompt.tokens.len(), false)
+            }
+            _ => self.prefill_prefix(all_tokens, embeds, cancel)?,
+        };
         stats.prompt_tokens = prompt_tokens;
         stats.prompt_duration = prompt_started.elapsed();
         if cancelled || is_cancelled(cancel) {

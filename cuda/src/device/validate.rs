@@ -573,8 +573,13 @@ fn validate_vision(tower: &mantle_engine::vision::VisionTower) -> Result<(), Dev
             "vision tower conv_kernel_size must be positive and odd",
         ));
     }
-    require_device_weight(tower.patchifier(), "vision_tower.patchifier")?;
-    for (index, layer) in tower.layers().iter().enumerate() {
+    let Some(lfm3) = tower.as_lfm3() else {
+        return Err(unsupported(
+            "CUDA vision tower only supports lfm3_vl_vision so far",
+        ));
+    };
+    require_device_weight(&lfm3.patchifier, "vision_tower.patchifier")?;
+    for (index, layer) in lfm3.layers.iter().enumerate() {
         if let Some(attn) = &layer.attention {
             require_device_weight(&attn.q, &format!("vision layer {index} q_proj"))?;
             require_device_weight(&attn.k, &format!("vision layer {index} k_proj"))?;
@@ -589,7 +594,7 @@ fn validate_vision(tower: &mantle_engine::vision::VisionTower) -> Result<(), Dev
         require_device_weight(&layer.w2, &format!("vision layer {index} w2"))?;
         require_device_weight(&layer.w3, &format!("vision layer {index} w3"))?;
     }
-    let proj = tower.projector();
+    let proj = &lfm3.projector;
     require_device_weight(&proj.linear1, "multi_modal_projector.linear_1")?;
     require_device_weight(&proj.linear2, "multi_modal_projector.linear_2")?;
     Ok(())

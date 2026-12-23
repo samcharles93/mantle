@@ -296,6 +296,7 @@ fn synthetic_gqa_instance(
         rope_attn_scale_local: 1.0,
         mu_p_scale: 1.0,
         rope_local_only: false,
+        mrope: None,
         per_layer_inputs: None,
         audio: None,
         vision: None,

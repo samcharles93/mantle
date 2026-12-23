@@ -222,6 +222,7 @@ fn supported_instance_with_heads(head_count: usize, head_kv: usize, head_dim: us
         rope_attn_scale_local: 1.0,
         mu_p_scale: 1.0,
         rope_local_only: false,
+        mrope: None,
         per_layer_inputs: None,
         audio: None,
         vision: None,
@@ -3998,7 +3999,7 @@ fn synthetic_vision_fixture(
     mantle_engine::vision::VisionConfig,
     mantle_engine::vision::VisionTower,
 ) {
-    use mantle_engine::vision::{VisionConfig, load_vision_tower};
+    use mantle_engine::vision::{VisionConfig, VisionTowerKind, load_vision_tower};
     use mantle_ops::vision::PreprocessConfig;
 
     let hidden = 16usize;
@@ -4018,6 +4019,7 @@ fn synthetic_vision_fixture(
     let proj_hidden = 24usize;
 
     let cfg = VisionConfig {
+        kind: VisionTowerKind::Lfm3Vl,
         preprocess: PreprocessConfig {
             in_channels,
             patch_size,
@@ -4038,6 +4040,7 @@ fn synthetic_vision_fixture(
         num_heads: heads,
         num_kv_heads: kv_heads,
         head_dim,
+        num_position_embeddings: 0,
         layer_types: vec!["conv".into(), "full_attention".into()],
         norm_eps: 1e-5,
         rope_theta: 10000.0,
@@ -4051,6 +4054,8 @@ fn synthetic_vision_fixture(
         vision_start_token_id: 12,
         vision_end_token_id: 13,
         video_fps: 2.0,
+        uses_mrope: false,
+        collapse_video_wrapper: false,
     };
 
     let mut specs: Vec<(&str, Vec<u64>, f32)> = vec![

@@ -382,6 +382,65 @@ impl Mat {
         })
     }
 
+    /// Build a zero-copy `[rows, cols]` matrix view over a dense convolution
+    /// kernel whose declared shape equals `expected_shape`, flattening all axes
+    /// past axis 0 into `cols`.
+    pub fn from_model_conv_as_mat(
+        model: &ModelFile,
+        name: &str,
+        expected_shape: &[usize],
+    ) -> Result<Self, ModelError> {
+        if expected_shape.len() < 2 || expected_shape.contains(&0) {
+            return Err(ModelError::Shape(format!(
+                "{name}: expected shape {expected_shape:?} must have rank >= 2 and positive dims"
+            )));
+        }
+        let entry = model
+            .tensor(name)
+            .ok_or(ModelError::Missing("matrix by that name"))?;
+        if entry.shape != expected_shape {
+            return Err(ModelError::Shape(format!(
+                "{name}: shape {:?}, expected {expected_shape:?}",
+                entry.shape
+            )));
+        }
+        let elem = match entry.dtype {
+            DType::F32 | DType::F16 | DType::BF16 => element_size(entry.dtype).ok_or(
+                ModelError::BadDtype(entry.dtype, "conv-as-mat needs a fixed element size"),
+            )?,
+            other => {
+                return Err(ModelError::BadDtype(
+                    other,
+                    "conv-as-mat supports only F32, F16, and BF16",
+                ));
+            }
+        };
+        let rows = expected_shape[0];
+        let cols = expected_shape[1..]
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| ModelError::Shape(format!("{name}: column count overflow")))?;
+        let want = rows
+            .checked_mul(cols)
+            .and_then(|n| n.checked_mul(elem))
+            .ok_or_else(|| ModelError::Shape(format!("{name}: size overflow")))?;
+        let range = model.tensor_range(entry)?;
+        let len = range.len();
+        if len != want {
+            return Err(ModelError::Shape(format!(
+                "{name}: payload {len} bytes, shape {expected_shape:?} needs {want}"
+            )));
+        }
+        Ok(Self {
+            rows,
+            cols,
+            stride: cols,
+            dtype: entry.dtype,
+            backing: MatBacking::Mapped(Arc::clone(model.mapping_for(entry)?)),
+            range,
+        })
+    }
+
     /// A view over rows `start..end`, sharing the same mapping.
     ///
     /// This is how a fused gate+up tensor becomes two matrices without copying

@@ -1480,6 +1480,8 @@ pub struct Instance {
     pub rope_attn_scale_local: f32,
     pub mu_p_scale: f32,
     pub rope_local_only: bool,
+    /// Per-pair 3D MRoPE axis assignment when the config specifies `mrope_section`.
+    pub mrope: Option<mantle_ops::rope::MropeSpec>,
     /// Present only when the config sets `hidden_size_per_layer_input`.
     pub per_layer_inputs: Option<PerLayerInputs>,
 

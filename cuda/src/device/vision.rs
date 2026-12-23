@@ -47,9 +47,14 @@ fn map_vision_weights<M, V>(
     mut matrix: impl FnMut(&Weight) -> Result<M, DeviceError>,
     mut vector: impl FnMut(&[f32]) -> Result<V, DeviceError>,
 ) -> Result<VisionWeights<M, V>, DeviceError> {
-    let p = tower.projector();
-    let mut layers = Vec::with_capacity(tower.layers().len());
-    for layer in tower.layers() {
+    let Some(lfm3) = tower.as_lfm3() else {
+        return Err(unsupported(
+            "CUDA vision tower only supports lfm3_vl_vision so far",
+        ));
+    };
+    let p = &lfm3.projector;
+    let mut layers = Vec::with_capacity(lfm3.layers.len());
+    for layer in &lfm3.layers {
         let operator = match (&layer.attention, &layer.conv) {
             (Some(a), None) => VisionOperator::Attention {
                 q: matrix(&a.q)?,
@@ -76,8 +81,8 @@ fn map_vision_weights<M, V>(
         });
     }
     Ok(VisionWeights {
-        patchifier: matrix(tower.patchifier())?,
-        embedding_norm: vector(tower.embedding_norm())?,
+        patchifier: matrix(&lfm3.patchifier)?,
+        embedding_norm: vector(&lfm3.embedding_norm.values)?,
         layers,
         norm: (
             vector(&p.norm_w.values)?,

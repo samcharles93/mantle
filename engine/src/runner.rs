@@ -198,6 +198,21 @@ impl Model for Runner {
         }
     }
 
+    fn prefill_multimodal(
+        &mut self,
+        prompt: &crate::multimodal::ExpandedPrompt,
+    ) -> Result<Vec<f32>, String> {
+        match self {
+            Self::Dense(model) => model
+                .prefill_multimodal(prompt)
+                .map_err(|err| err.to_string()),
+            Self::Inkling(_) => Err(
+                "inkling2_loop: no media splice; this driver does not accept multimodal prompts"
+                    .to_string(),
+            ),
+        }
+    }
+
     fn forward_block(&mut self, ids: &[i32]) -> Option<Result<Vec<Vec<f32>>, String>> {
         match self {
             Self::Dense(model) => Model::forward_block(model.as_mut(), ids),

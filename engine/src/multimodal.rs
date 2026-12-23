@@ -74,11 +74,30 @@ pub struct ExpandedPrompt {
     /// Parallel to `tokens`: the projected row for a media position, `None`
     /// where the decoder uses the token embedding.
     pub embeds: Vec<Option<Vec<f32>>>,
+    /// Optional per-token `[t, h, w]` position IDs for 3D MRoPE decoders.
+    pub positions_3d: Option<Vec<[usize; 3]>>,
+    /// Signed offset `next_rope_pos - tokens.len()` applied to subsequent 1D
+    /// decode positions after a 3D MRoPE prefill.
+    pub rope_delta: isize,
+    /// Expanded token index spans belonging to each image block.
+    pub image_spans: Vec<std::ops::Range<usize>>,
+    /// Whether image spans require bidirectional intra-span attention.
+    pub bidirectional_image_attn: bool,
 }
 
-fn push(expanded: &mut ExpandedPrompt, id: i32, row: Option<&[f32]>) {
+fn push(
+    expanded: &mut ExpandedPrompt,
+    id: i32,
+    row: Option<&[f32]>,
+    positions_3d: Option<&mut Vec<[usize; 3]>>,
+    st_idx: &mut usize,
+) {
     expanded.tokens.push(id);
     expanded.embeds.push(row.map(<[f32]>::to_vec));
+    if let Some(pos) = positions_3d {
+        pos.push([*st_idx, *st_idx, *st_idx]);
+        *st_idx += 1;
+    }
 }
 
 /// Encodes `media` through the towers and expands `tokens`' placeholders.
@@ -273,17 +292,84 @@ pub fn expand_with_towers(
     let mut expanded = ExpandedPrompt {
         tokens: Vec::with_capacity(tokens.len()),
         embeds: Vec::with_capacity(tokens.len()),
+        positions_3d: None,
+        rope_delta: 0,
+        image_spans: Vec::new(),
+        bidirectional_image_attn: false,
     };
+    let use_mrope = vision_config.is_some_and(|c| c.uses_mrope)
+        && (!media.images.is_empty() || !media.videos.is_empty());
+    let mut positions_3d = use_mrope.then(|| Vec::with_capacity(tokens.len()));
+    let mut st_idx = 0usize;
+
     // The grids are images first, so a video's grid sits past every image's.
     let video_grid_base = media.images.len();
     let (mut image_index, mut video_index, mut audio_index) = (0usize, 0usize, 0usize);
-    for &id in tokens {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let id = tokens[i];
         if let Some(config) = vision_config {
+            if config.collapse_video_wrapper
+                && i + 2 < tokens.len()
+                && id == config.vision_start_token_id
+                && tokens[i + 1] == config.video_token_id
+                && tokens[i + 2] == config.vision_end_token_id
+            {
+                push_video(
+                    &mut expanded,
+                    config,
+                    grids[video_grid_base + video_index],
+                    &vision_rows[video_grid_base + video_index],
+                    positions_3d.as_mut(),
+                    &mut st_idx,
+                    encode_text,
+                )?;
+                video_index += 1;
+                i += 3;
+                continue;
+            }
             if id == config.image_token_id {
-                for row in &vision_rows[image_index] {
-                    push(&mut expanded, id, Some(row));
+                let grid = grids[image_index];
+                let rows = &vision_rows[image_index];
+                let merge = config.preprocess.merge_size.max(1);
+                if let Some(pos) = positions_3d.as_mut() {
+                    if !grid[1].is_multiple_of(merge) || !grid[2].is_multiple_of(merge) {
+                        return Err(media_error(
+                            "image placeholder",
+                            format!(
+                                "grid {:?} spatial dims are not divisible by merge {merge}",
+                                grid
+                            ),
+                        ));
+                    }
+                    let (llm_t, llm_h, llm_w) = (grid[0], grid[1] / merge, grid[2] / merge);
+                    let want = llm_t * llm_h * llm_w;
+                    if rows.len() != want {
+                        return Err(media_error(
+                            "image placeholder",
+                            format!(
+                                "{} projected row(s) for grid {grid:?} (merge {merge}) that needs {want}",
+                                rows.len()
+                            ),
+                        ));
+                    }
+                    for it in 0..llm_t {
+                        for ih in 0..llm_h {
+                            for iw in 0..llm_w {
+                                pos.push([st_idx + it, st_idx + ih, st_idx + iw]);
+                            }
+                        }
+                    }
+                    st_idx += llm_t.max(llm_h).max(llm_w);
                 }
+                let start = expanded.tokens.len();
+                for row in rows {
+                    expanded.tokens.push(id);
+                    expanded.embeds.push(Some(row.clone()));
+                }
+                expanded.image_spans.push(start..expanded.tokens.len());
                 image_index += 1;
+                i += 1;
                 continue;
             }
             if id == config.video_token_id {
@@ -292,31 +378,49 @@ pub fn expand_with_towers(
                     config,
                     grids[video_grid_base + video_index],
                     &vision_rows[video_grid_base + video_index],
+                    positions_3d.as_mut(),
+                    &mut st_idx,
                     encode_text,
                 )?;
                 video_index += 1;
+                i += 1;
                 continue;
             }
         }
         if audio_config.is_some_and(|config| id == config.audio_token_id) {
             for row in &audio_rows[audio_index] {
-                push(&mut expanded, id, Some(row));
+                push(
+                    &mut expanded,
+                    id,
+                    Some(row),
+                    positions_3d.as_mut(),
+                    &mut st_idx,
+                );
             }
             audio_index += 1;
+            i += 1;
             continue;
         }
-        push(&mut expanded, id, None);
+        push(&mut expanded, id, None, positions_3d.as_mut(), &mut st_idx);
+        i += 1;
+    }
+    if let Some(pos) = positions_3d {
+        expanded.rope_delta = (st_idx as isize) - (expanded.tokens.len() as isize);
+        expanded.positions_3d = Some(pos);
     }
     Ok(expanded)
 }
 
 /// Expands one video placeholder into its per-segment blocks: a timestamp, then
 /// the segment's rows between a vision start and a vision end.
+#[allow(clippy::too_many_arguments)]
 fn push_video(
     expanded: &mut ExpandedPrompt,
     config: &VisionConfig,
     grid: [usize; 3],
     rows: &[Vec<f32>],
+    mut positions_3d: Option<&mut Vec<[usize; 3]>>,
+    st_idx: &mut usize,
     encode_text: &mut dyn FnMut(&str) -> Result<Vec<i32>, String>,
 ) -> Result<(), MultimodalError> {
     let segment_rows = config.tokens_per_image([1, grid[1], grid[2]]);
@@ -331,6 +435,18 @@ fn push_video(
             ),
         ));
     }
+    let merge = config.preprocess.merge_size.max(1);
+    if positions_3d.is_some()
+        && (!grid[1].is_multiple_of(merge)
+            || !grid[2].is_multiple_of(merge)
+            || (grid[1] / merge) * (grid[2] / merge) != segment_rows)
+    {
+        return Err(media_error(
+            "video placeholder",
+            format!("grid {grid:?} is incompatible with merge {merge} and {segment_rows} rows"),
+        ));
+    }
+    let (llm_h, llm_w) = (grid[1] / merge, grid[2] / merge);
     // Two frames per second unless the processor declares another rate. A
     // segment's timestamp is the mean of its first and last frame's time.
     let fps = if config.video_fps > 0.0 {
@@ -343,14 +459,35 @@ fn push_video(
         let tokens = encode_text(&format!("<{seconds:.1} seconds>"))
             .map_err(|message| media_error("video timestamp", message))?;
         for id in tokens {
-            push(expanded, id, None);
+            push(expanded, id, None, positions_3d.as_deref_mut(), st_idx);
         }
-        push(expanded, config.vision_start_token_id, None);
+        push(
+            expanded,
+            config.vision_start_token_id,
+            None,
+            positions_3d.as_deref_mut(),
+            st_idx,
+        );
         let base = segment * segment_rows;
         for row in &rows[base..base + segment_rows] {
-            push(expanded, config.video_token_id, Some(row));
+            expanded.tokens.push(config.video_token_id);
+            expanded.embeds.push(Some(row.clone()));
         }
-        push(expanded, config.vision_end_token_id, None);
+        if let Some(pos) = positions_3d.as_deref_mut() {
+            for ih in 0..llm_h {
+                for iw in 0..llm_w {
+                    pos.push([*st_idx, *st_idx + ih, *st_idx + iw]);
+                }
+            }
+            *st_idx += 1usize.max(llm_h).max(llm_w);
+        }
+        push(
+            expanded,
+            config.vision_end_token_id,
+            None,
+            positions_3d.as_deref_mut(),
+            st_idx,
+        );
     }
     Ok(())
 }
@@ -422,4 +559,324 @@ pub(crate) fn tower_mlp_project(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vision::VisionTowerKind;
+    use mantle_ops::vision::PreprocessConfig;
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg() & 0xedb8_8320;
+                crc = (crc >> 1) ^ mask;
+            }
+        }
+        !crc
+    }
+
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + u32::from(byte)) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        (b << 16) | a
+    }
+
+    fn png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(payload);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    fn synthetic_rgb_png(width: usize, height: usize, fill: u8) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(height * (1 + width * 3));
+        for y in 0..height {
+            raw.push(0);
+            for x in 0..width {
+                let v = fill.wrapping_add((x ^ y) as u8);
+                raw.extend_from_slice(&[v, v.wrapping_add(1), v.wrapping_add(2)]);
+            }
+        }
+        let mut zlib = Vec::with_capacity(raw.len() + 32);
+        zlib.extend_from_slice(&[0x78, 0x01]);
+        let mut pos = 0;
+        while pos < raw.len() {
+            let end = (pos + 65_535).min(raw.len());
+            let chunk = &raw[pos..end];
+            let last = u8::from(end == raw.len());
+            zlib.push(last);
+            let len = chunk.len() as u16;
+            zlib.extend_from_slice(&len.to_le_bytes());
+            zlib.extend_from_slice(&(!len).to_le_bytes());
+            zlib.extend_from_slice(chunk);
+            pos = end;
+        }
+        zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&(width as u32).to_be_bytes());
+        ihdr.extend_from_slice(&(height as u32).to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        png_chunk(&mut png, b"IHDR", &ihdr);
+        png_chunk(&mut png, b"IDAT", &zlib);
+        png_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    fn qwen35_cfg(
+        patch_size: usize,
+        min_pixels: usize,
+        max_pixels: usize,
+        video_min_pixels: usize,
+        video_max_pixels: usize,
+        collapse_video_wrapper: bool,
+    ) -> VisionConfig {
+        VisionConfig {
+            kind: VisionTowerKind::Qwen35,
+            preprocess: PreprocessConfig {
+                in_channels: 3,
+                patch_size,
+                merge_size: 2,
+                temporal_patch: 2,
+                image_mean: vec![0.5; 3],
+                image_std: vec![0.5; 3],
+                rescale_factor: 1.0 / 255.0,
+                min_pixels,
+                max_pixels,
+                video_min_pixels,
+                video_max_pixels,
+            },
+            hidden_size: 8,
+            conv_kernel_size: 0,
+            intermediate_size: 16,
+            num_layers: 1,
+            num_heads: 2,
+            num_kv_heads: 2,
+            head_dim: 4,
+            num_position_embeddings: 16,
+            layer_types: vec!["full_attention".to_string()],
+            norm_eps: 1e-6,
+            rope_theta: 10_000.0,
+            downsample_factor: 2,
+            projector_hidden_size: 32,
+            projector_layer_norm_eps: 1e-6,
+            projector_bias: true,
+            text_hidden_size: 4,
+            image_token_id: 60,
+            video_token_id: 61,
+            vision_start_token_id: 58,
+            vision_end_token_id: 59,
+            video_fps: 2.0,
+            uses_mrope: true,
+            collapse_video_wrapper,
+        }
+    }
+
+    fn stub_vision_rows(
+        _pixels: &[f32],
+        grids: &[[usize; 3]],
+    ) -> Result<Vec<Vec<Vec<f32>>>, String> {
+        Ok(grids
+            .iter()
+            .enumerate()
+            .map(|(gi, g)| {
+                let count = g[0] * (g[1] / 2) * (g[2] / 2);
+                (0..count).map(|r| vec![(gi * 100 + r) as f32; 4]).collect()
+            })
+            .collect())
+    }
+
+    #[test]
+    fn mrope_image_grid_1x4x6_matches_hf_positions_and_delta() {
+        let cfg = qwen35_cfg(8, 1024, 4096, 512, 4096, true);
+        let media = MediaInput {
+            images: vec![synthetic_rgb_png(48, 32, 10)],
+            ..Default::default()
+        };
+        let prompt = [2, 3, 58, 60, 59, 4, 5, 6];
+        let expanded = expand_with_towers(
+            Some(&cfg),
+            None,
+            &media,
+            &prompt,
+            &mut |_| Ok(vec![]),
+            stub_vision_rows,
+            |_| Ok(vec![]),
+        )
+        .expect("expand 1x4x6");
+        assert_eq!(
+            expanded.tokens,
+            vec![2, 3, 58, 60, 60, 60, 60, 60, 60, 59, 4, 5, 6]
+        );
+        assert_eq!(expanded.image_spans, vec![3..9]);
+        assert!(!expanded.bidirectional_image_attn);
+        assert_eq!(expanded.rope_delta, -3);
+        assert_eq!(
+            expanded.positions_3d,
+            Some(vec![
+                [0, 0, 0],
+                [1, 1, 1],
+                [2, 2, 2],
+                [3, 3, 3],
+                [3, 3, 4],
+                [3, 3, 5],
+                [3, 4, 3],
+                [3, 4, 4],
+                [3, 4, 5],
+                [6, 6, 6],
+                [7, 7, 7],
+                [8, 8, 8],
+                [9, 9, 9],
+            ])
+        );
+    }
+
+    #[test]
+    fn mrope_image_grid_1x14x20_gives_rope_delta_minus_60() {
+        let cfg = qwen35_cfg(16, 65_536, 16_777_216, 4096, 25_165_824, true);
+        let media = MediaInput {
+            images: vec![synthetic_rgb_png(320, 224, 33)],
+            ..Default::default()
+        };
+        let prompt = [10, 58, 60, 59, 11];
+        let expanded = expand_with_towers(
+            Some(&cfg),
+            None,
+            &media,
+            &prompt,
+            &mut |_| Ok(vec![]),
+            stub_vision_rows,
+            |_| Ok(vec![]),
+        )
+        .expect("expand 1x14x20");
+        assert_eq!(expanded.tokens.len(), 74);
+        assert_eq!(expanded.image_spans, vec![2..72]);
+        assert_eq!(expanded.rope_delta, -60);
+        let pos = expanded.positions_3d.expect("positions_3d");
+        assert_eq!(pos[0], [0, 0, 0]);
+        assert_eq!(pos[1], [1, 1, 1]);
+        assert_eq!(pos[2], [2, 2, 2]);
+        assert_eq!(pos[11], [2, 2, 11]);
+        assert_eq!(pos[12], [2, 3, 2]);
+        assert_eq!(pos[71], [2, 8, 11]);
+        assert_eq!(pos[72], [12, 12, 12]);
+        assert_eq!(pos[73], [13, 13, 13]);
+    }
+
+    #[test]
+    fn video_wrapper_collapse_and_preserve_match_mrope_positions() {
+        let frames = vec![
+            synthetic_rgb_png(16, 32, 1),
+            synthetic_rgb_png(16, 32, 2),
+            synthetic_rgb_png(16, 32, 3),
+            synthetic_rgb_png(16, 32, 4),
+        ];
+        let media = MediaInput {
+            videos: vec![frames],
+            ..Default::default()
+        };
+        let prompt = [2, 58, 61, 59, 4];
+
+        let collapsed_cfg = qwen35_cfg(8, 1024, 4096, 512, 4096, true);
+        let mut call = 0usize;
+        let collapsed = expand_with_towers(
+            Some(&collapsed_cfg),
+            None,
+            &media,
+            &prompt,
+            &mut |_| {
+                call += 1;
+                Ok(if call == 2 { vec![7] } else { vec![] })
+            },
+            stub_vision_rows,
+            |_| Ok(vec![]),
+        )
+        .expect("expand collapsed video");
+        assert_eq!(
+            collapsed.tokens,
+            vec![2, 58, 61, 61, 59, 7, 58, 61, 61, 59, 4]
+        );
+        assert_eq!(collapsed.rope_delta, 0);
+        assert_eq!(
+            collapsed.positions_3d,
+            Some(vec![
+                [0, 0, 0],
+                [1, 1, 1],
+                [2, 2, 2],
+                [2, 3, 2],
+                [4, 4, 4],
+                [5, 5, 5],
+                [6, 6, 6],
+                [7, 7, 7],
+                [7, 8, 7],
+                [9, 9, 9],
+                [10, 10, 10],
+            ])
+        );
+
+        let preserved_cfg = qwen35_cfg(8, 1024, 4096, 512, 4096, false);
+        let mut call = 0usize;
+        let preserved = expand_with_towers(
+            Some(&preserved_cfg),
+            None,
+            &media,
+            &prompt,
+            &mut |_| {
+                call += 1;
+                Ok(if call == 2 { vec![7] } else { vec![] })
+            },
+            stub_vision_rows,
+            |_| Ok(vec![]),
+        )
+        .expect("expand preserved video");
+        assert_eq!(
+            preserved.tokens,
+            vec![2, 58, 58, 61, 61, 59, 7, 58, 61, 61, 59, 59, 4]
+        );
+        assert_eq!(preserved.rope_delta, 0);
+    }
+
+    #[test]
+    fn two_image_prompt_accumulates_st_idx_and_image_spans() {
+        let cfg = qwen35_cfg(8, 1024, 4096, 512, 4096, true);
+        let media = MediaInput {
+            images: vec![synthetic_rgb_png(48, 32, 10), synthetic_rgb_png(32, 32, 20)],
+            ..Default::default()
+        };
+        let prompt = [1, 58, 60, 59, 2, 58, 60, 59, 3];
+        let expanded = expand_with_towers(
+            Some(&cfg),
+            None,
+            &media,
+            &prompt,
+            &mut |_| Ok(vec![]),
+            stub_vision_rows,
+            |_| Ok(vec![]),
+        )
+        .expect("expand two images");
+        assert_eq!(expanded.image_spans, vec![2..8, 11..15]);
+        assert_eq!(expanded.tokens.len(), 17);
+        // Image 1: 6 tokens advance st_idx by max(1, 2, 3) = 3 (-3 delta).
+        // Image 2: 4 tokens advance st_idx by max(1, 2, 2) = 2 (-2 delta).
+        assert_eq!(expanded.rope_delta, -5);
+        let pos = expanded.positions_3d.expect("positions_3d");
+        assert_eq!(pos[2], [2, 2, 2]);
+        assert_eq!(pos[7], [2, 3, 4]);
+        assert_eq!(pos[8], [5, 5, 5]);
+        assert_eq!(pos[11], [8, 8, 8]);
+        assert_eq!(pos[14], [8, 9, 9]);
+        assert_eq!(pos[15], [10, 10, 10]);
+        assert_eq!(pos[16], [11, 11, 11]);
+    }
 }

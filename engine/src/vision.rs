@@ -1,42 +1,55 @@
-//! LFM3-VL vision tower and multimodal projector.
+//! Vision towers and multimodal projectors (`lfm3_vl_vision` and `qwen3_5*`).
 //!
 //! A patch payload becomes the text-embedding rows the decoder splices into the
-//! prompt: a linear patchifier, a stack of gated depthwise-convolution and
-//! bidirectional-attention layers, and a LayerNorm/GELU projector that folds
-//! `downsample_factor^2` patches into one output row. HF's `Lfm3VlVisionModel`
-//! and `Lfm3VlMultiModalProjector` are the reference implementations.
-//!
-//! Preprocessing is not here: `mantle_ops::vision` decodes, resizes, normalises
-//! and patchifies an image, and hands over patches in merge-block-major order.
-//! That order is the tower's index space: positions follow it, the projector
-//! merges consecutive runs of it, and only the convolution reindexes onto the
-//! raster grid, because a 3x3 window needs spatial neighbours.
+//! prompt. `mantle_ops::vision` decodes, resizes, normalises and patchifies an
+//! image, handing over patches in merge-block-major order. That order is every
+//! tower's index space: positions follow it, the projector merges consecutive
+//! runs of it, and only LFM3-VL's 3x3 convolution reindexes onto the raster
+//! grid.
 //!
 //! Weights stay in the container mapping and matvecs go through the engine's
-//! `matvec`, so a quantized tower costs no separate decode path. The only
-//! weights read out as f32 are the convolution taps, which a matvec cannot
-//! express.
+//! `linear`, so quantized towers cost no separate decode path.
 
 use std::fmt;
 
 use mantle_model::{HFConfig, ProcessorConfig};
+use mantle_ops::activations::gelu_tanh_exact;
 use mantle_ops::attention::{EncoderAttentionGeometry, EncoderAttentionInputs, encoder_attention};
 use mantle_ops::conv::{Conv2dGeometry, conv2d_3x3};
+use mantle_ops::elementwise::add;
 use mantle_ops::norm::{layer_norm, rms_norm};
-use mantle_ops::vision::PreprocessConfig;
+use mantle_ops::vision::{PreprocessConfig, apply_bilinear_pos_embed_2d};
 
 use crate::forward::{MatvecScratch, linear};
 use crate::loader::{
-    LoadError, LoadOptions, expect_len, expect_shaped, invalid, load_mat, load_vec, to_usize,
+    LoadError, LoadOptions, expect_len, expect_shaped, invalid, load_conv_as_mat, load_f32_table,
+    load_mat, load_vec, to_usize,
 };
 use crate::model::ModelFile;
 use crate::runtime::{ConvKernel, LoadedVec, Weight};
 
-/// The `model_type` of the vision encoder this build constructs.
+/// Vision encoder family constructed by this build.
 ///
 /// A container whose `vision_config` names another encoder still loads: the
 /// text decoder runs, and a media request is refused by name at request time.
-const CONSTRUCTED_VISION_MODEL_TYPE: &str = "lfm3_vl_vision";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisionTowerKind {
+    Lfm3Vl,
+    Qwen35,
+}
+
+impl VisionTowerKind {
+    /// Maps an HF `vision_config.model_type` string to a supported tower kind.
+    pub fn from_model_type(s: &str) -> Option<Self> {
+        match s {
+            "lfm3_vl_vision" => Some(Self::Lfm3Vl),
+            "qwen3_5" | "qwen3_5_moe" | "qwen3_5_vision" | "qwen3_5_moe_vision" => {
+                Some(Self::Qwen35)
+            }
+            _ => None,
+        }
+    }
+}
 
 /// Why a vision encode stopped.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,12 +81,14 @@ impl From<crate::forward::ForwardError> for VisionError {
 /// image and video blocks.
 #[derive(Clone, Debug)]
 pub struct VisionConfig {
+    /// Which tower architecture this config describes.
+    pub kind: VisionTowerKind,
     /// Patch and merge geometry, the pixel bounds and the normalisation, which
     /// is also the input shape of the patchifier.
     pub preprocess: PreprocessConfig,
     /// Tower width, and the projector's input width.
     pub hidden_size: usize,
-    /// Spatial convolution kernel side.
+    /// Spatial convolution kernel side (0 for towers without conv layers).
     pub conv_kernel_size: usize,
     /// Feed-forward width.
     pub intermediate_size: usize,
@@ -81,6 +96,8 @@ pub struct VisionConfig {
     pub num_heads: usize,
     pub num_kv_heads: usize,
     pub head_dim: usize,
+    /// Learned 2D position table entry count (0 for towers without one).
+    pub num_position_embeddings: usize,
     /// `"full_attention"` or `"conv"` per layer.
     pub layer_types: Vec<String>,
     pub norm_eps: f32,
@@ -101,6 +118,11 @@ pub struct VisionConfig {
     /// Frame sampling rate the processor declares. A video segment's timestamp
     /// text is derived from it.
     pub video_fps: f64,
+    /// Whether multimodal expansion emits 3D MRoPE position IDs and `rope_delta`.
+    pub uses_mrope: bool,
+    /// Whether an outer `<vision_start><video><vision_end>` wrapper collapses
+    /// into the per-segment delimiters emitted by video expansion.
+    pub collapse_video_wrapper: bool,
 }
 
 impl VisionConfig {
@@ -124,6 +146,108 @@ impl VisionConfig {
     }
 }
 
+fn token_id(value: i64, name: &str) -> Result<i32, LoadError> {
+    i32::try_from(value).map_err(|_| {
+        invalid(
+            "vision_config",
+            &format!("{name} {value} is not a token id"),
+        )
+    })
+}
+
+fn perfect_square_side(n: usize) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    let side = (n as f64).sqrt() as usize;
+    if side.checked_mul(side) == Some(n) {
+        Some(side)
+    } else {
+        None
+    }
+}
+
+fn build_preprocess_config(
+    in_channels: usize,
+    patch_size: usize,
+    merge_size: usize,
+    temporal_patch: usize,
+    processor: Option<&ProcessorConfig>,
+) -> Result<(PreprocessConfig, f64), LoadError> {
+    // Canonical defaults: half-and-half normalisation, [65536, 16777216] pixels
+    // for an image and [4096, 25165824] for a video frame. A packed processor
+    // block replaces whichever fields it declares.
+    let mut preprocess = PreprocessConfig {
+        in_channels,
+        patch_size,
+        merge_size,
+        temporal_patch,
+        image_mean: vec![0.5, 0.5, 0.5],
+        image_std: vec![0.5, 0.5, 0.5],
+        rescale_factor: 1.0 / 255.0,
+        min_pixels: 65536,
+        max_pixels: 16777216,
+        video_min_pixels: 4096,
+        video_max_pixels: 25165824,
+    };
+    let mut video_fps = 2.0;
+    if let Some(processor) = processor {
+        if let Some(video) = &processor.video_processor
+            && video.fps > 0.0
+        {
+            video_fps = video.fps;
+        }
+        if let Some(size) = processor
+            .video_processor
+            .as_ref()
+            .and_then(|video| video.size.as_ref())
+        {
+            if size.shortest_edge > 0 {
+                preprocess.video_min_pixels = to_usize(size.shortest_edge, "video shortest_edge")?;
+            }
+            if size.longest_edge > 0 {
+                preprocess.video_max_pixels = to_usize(size.longest_edge, "video longest_edge")?;
+            }
+        }
+        if let Some(image) = &processor.image_processor {
+            if image.image_mean.len() == 3 {
+                preprocess.image_mean = image.image_mean.clone();
+            }
+            if image.image_std.len() == 3 {
+                preprocess.image_std = image.image_std.clone();
+            }
+            if image.rescale_factor != 0.0 {
+                preprocess.rescale_factor = image.rescale_factor;
+            }
+            if let Some(size) = &image.size {
+                if size.shortest_edge > 0 {
+                    preprocess.min_pixels = to_usize(size.shortest_edge, "image shortest_edge")?;
+                }
+                if size.longest_edge > 0 {
+                    preprocess.max_pixels = to_usize(size.longest_edge, "image longest_edge")?;
+                }
+            }
+            if image.patch_size > 0 {
+                preprocess.patch_size = to_usize(image.patch_size, "image patch_size")?;
+            }
+            if image.merge_size > 0 {
+                preprocess.merge_size = to_usize(image.merge_size, "image merge_size")?;
+            }
+            if image.temporal_patch_size > 0 {
+                preprocess.temporal_patch =
+                    to_usize(image.temporal_patch_size, "image temporal_patch_size")?;
+            }
+        }
+    }
+    Ok((preprocess, video_fps))
+}
+
+fn axial_inv_freq(head_dim: usize, rope_theta: f64) -> Vec<f64> {
+    (0..head_dim / 4)
+        .map(|i| 1.0 / rope_theta.powf(2.0 * i as f64 / (head_dim / 2) as f64))
+        .collect()
+}
+
 /// Builds the runtime vision config from the merged HF config plus the packed
 /// `processor_config.json`.
 ///
@@ -137,9 +261,20 @@ pub fn vision_config_from_hf_config(
     let Some(vision) = &cfg.vision_config else {
         return Ok(None);
     };
-    if vision.model_type != CONSTRUCTED_VISION_MODEL_TYPE {
+    let Some(kind) = VisionTowerKind::from_model_type(&vision.model_type) else {
         return Ok(None);
+    };
+    match kind {
+        VisionTowerKind::Lfm3Vl => lfm3vl_vision_config(cfg, vision, processor),
+        VisionTowerKind::Qwen35 => qwen35_vision_config(cfg, vision, processor),
     }
+}
+
+fn lfm3vl_vision_config(
+    cfg: &HFConfig,
+    vision: &mantle_model::VisionHFConfig,
+    processor: Option<&ProcessorConfig>,
+) -> Result<Option<VisionConfig>, LoadError> {
     if vision.hidden_size <= 0 || vision.num_attention_heads <= 0 || vision.num_hidden_layers <= 0 {
         return Err(invalid(
             "vision_config",
@@ -210,85 +345,16 @@ pub fn vision_config_from_hf_config(
             ),
         ));
     }
-
-    let token_id = |value: i64, name: &str| -> Result<i32, LoadError> {
-        i32::try_from(value).map_err(|_| {
-            invalid(
-                "vision_config",
-                &format!("{name} {value} is not a token id"),
-            )
-        })
-    };
-
-    // The tower's own defaults are the canonical LFM3-VL front end: half-and-half
-    // normalisation, [65536, 16777216] pixels for an image and [4096, 25165824]
-    // for a video frame. A packed processor block replaces them whole.
-    let mut preprocess = PreprocessConfig {
-        in_channels: to_usize(vision.in_channels, "vision in_channels")?,
-        patch_size: to_usize(vision.patch_size, "vision patch_size")?,
-        merge_size: merge,
-        temporal_patch: temporal,
-        image_mean: vec![0.5, 0.5, 0.5],
-        image_std: vec![0.5, 0.5, 0.5],
-        rescale_factor: 1.0 / 255.0,
-        min_pixels: 65536,
-        max_pixels: 16777216,
-        video_min_pixels: 4096,
-        video_max_pixels: 25165824,
-    };
-    // Two frames per second, as the processor's own default; a declared rate
-    // replaces it. The timestamps the video expansion writes come from here.
-    let mut video_fps = 2.0;
-    if let Some(processor) = processor {
-        if let Some(video) = &processor.video_processor
-            && video.fps > 0.0
-        {
-            video_fps = video.fps;
-        }
-        if let Some(size) = processor
-            .video_processor
-            .as_ref()
-            .and_then(|video| video.size.as_ref())
-        {
-            if size.shortest_edge > 0 {
-                preprocess.video_min_pixels = to_usize(size.shortest_edge, "video shortest_edge")?;
-            }
-            if size.longest_edge > 0 {
-                preprocess.video_max_pixels = to_usize(size.longest_edge, "video longest_edge")?;
-            }
-        }
-        if let Some(image) = &processor.image_processor {
-            if image.image_mean.len() == 3 {
-                preprocess.image_mean = image.image_mean.clone();
-            }
-            if image.image_std.len() == 3 {
-                preprocess.image_std = image.image_std.clone();
-            }
-            if image.rescale_factor != 0.0 {
-                preprocess.rescale_factor = image.rescale_factor;
-            }
-            if let Some(size) = &image.size {
-                if size.shortest_edge > 0 {
-                    preprocess.min_pixels = to_usize(size.shortest_edge, "image shortest_edge")?;
-                }
-                if size.longest_edge > 0 {
-                    preprocess.max_pixels = to_usize(size.longest_edge, "image longest_edge")?;
-                }
-            }
-            if image.patch_size > 0 {
-                preprocess.patch_size = to_usize(image.patch_size, "image patch_size")?;
-            }
-            if image.merge_size > 0 {
-                preprocess.merge_size = to_usize(image.merge_size, "image merge_size")?;
-            }
-            if image.temporal_patch_size > 0 {
-                preprocess.temporal_patch =
-                    to_usize(image.temporal_patch_size, "image temporal_patch_size")?;
-            }
-        }
-    }
+    let (preprocess, video_fps) = build_preprocess_config(
+        to_usize(vision.in_channels, "vision in_channels")?,
+        to_usize(vision.patch_size, "vision patch_size")?,
+        merge,
+        temporal,
+        processor,
+    )?;
 
     Ok(Some(VisionConfig {
+        kind: VisionTowerKind::Lfm3Vl,
         preprocess,
         hidden_size,
         conv_kernel_size: to_usize(vision.conv_kernel_size, "vision conv_kernel_size")?,
@@ -297,6 +363,7 @@ pub fn vision_config_from_hf_config(
         num_heads,
         num_kv_heads,
         head_dim,
+        num_position_embeddings: 0,
         layer_types,
         norm_eps: vision.norm_eps as f32,
         rope_theta,
@@ -310,6 +377,172 @@ pub fn vision_config_from_hf_config(
         vision_start_token_id: token_id(cfg.vision_start_token_id, "vision_start_token_id")?,
         vision_end_token_id: token_id(cfg.vision_end_token_id, "vision_end_token_id")?,
         video_fps,
+        uses_mrope: false,
+        collapse_video_wrapper: false,
+    }))
+}
+
+fn qwen35_vision_config(
+    cfg: &HFConfig,
+    vision: &mantle_model::VisionHFConfig,
+    processor: Option<&ProcessorConfig>,
+) -> Result<Option<VisionConfig>, LoadError> {
+    let raw_layers = if vision.depth > 0 {
+        vision.depth
+    } else {
+        vision.num_hidden_layers
+    };
+    if raw_layers <= 0 {
+        return Err(invalid(
+            "vision_config",
+            "depth or num_hidden_layers must be positive",
+        ));
+    }
+    let raw_heads = if vision.num_heads > 0 {
+        vision.num_heads
+    } else {
+        vision.num_attention_heads
+    };
+    if raw_heads <= 0 {
+        return Err(invalid(
+            "vision_config",
+            "num_heads or num_attention_heads must be positive",
+        ));
+    }
+    if vision.hidden_size <= 0 || vision.intermediate_size <= 0 || vision.patch_size <= 0 {
+        return Err(invalid(
+            "vision_config",
+            "hidden_size, intermediate_size and patch_size must be positive",
+        ));
+    }
+    let num_layers = to_usize(raw_layers, "vision depth")?;
+    let num_heads = to_usize(raw_heads, "vision num_heads")?;
+    let num_kv_heads = if vision.num_key_value_heads > 0 {
+        to_usize(vision.num_key_value_heads, "vision num_key_value_heads")?
+    } else {
+        num_heads
+    };
+    if !num_heads.is_multiple_of(num_kv_heads) {
+        return Err(invalid(
+            "vision_config",
+            &format!(
+                "num_heads {num_heads} is not a multiple of num_key_value_heads {num_kv_heads}"
+            ),
+        ));
+    }
+    let hidden_size = to_usize(vision.hidden_size, "vision hidden_size")?;
+    if !hidden_size.is_multiple_of(num_heads) {
+        return Err(invalid(
+            "vision_config",
+            &format!("hidden_size {hidden_size} is not divisible by num_heads {num_heads}"),
+        ));
+    }
+    let head_dim = hidden_size / num_heads;
+    if head_dim == 0 || !head_dim.is_multiple_of(4) {
+        return Err(invalid(
+            "vision_config",
+            &format!("head_dim {head_dim} must be positive and divisible by 4"),
+        ));
+    }
+    let intermediate_size = to_usize(vision.intermediate_size, "vision intermediate_size")?;
+    let in_channels = if vision.in_channels > 0 {
+        to_usize(vision.in_channels, "vision in_channels")?
+    } else {
+        3
+    };
+    let patch_size = to_usize(vision.patch_size, "vision patch_size")?;
+    let merge = if vision.spatial_merge_size > 0 {
+        to_usize(vision.spatial_merge_size, "vision spatial_merge_size")?
+    } else {
+        2
+    };
+    let temporal = if vision.temporal_patch_size > 0 {
+        to_usize(vision.temporal_patch_size, "vision temporal_patch_size")?
+    } else {
+        2
+    };
+    if vision.num_position_embeddings <= 0 {
+        return Err(invalid(
+            "vision_config",
+            "num_position_embeddings must be positive",
+        ));
+    }
+    let num_position_embeddings = to_usize(
+        vision.num_position_embeddings,
+        "vision num_position_embeddings",
+    )?;
+    if perfect_square_side(num_position_embeddings).is_none() {
+        return Err(invalid(
+            "vision_config",
+            &format!("num_position_embeddings {num_position_embeddings} must be a perfect square"),
+        ));
+    }
+    // Qwen3.5 vision RoPE defaults to 10000.0 (unlike LFM3-VL's 1e6).
+    let rope_theta = match &vision.rope_parameters {
+        Some(rope) if rope.rope_theta > 0.0 => rope.rope_theta,
+        _ => 10_000.0,
+    };
+    let norm_eps = if vision.layer_norm_eps > 0.0 {
+        vision.layer_norm_eps
+    } else if vision.norm_eps > 0.0 {
+        vision.norm_eps
+    } else {
+        1e-6
+    } as f32;
+    let projector_hidden_size = hidden_size
+        .checked_mul(merge)
+        .and_then(|v| v.checked_mul(merge))
+        .ok_or_else(|| invalid("vision_config", "projector_hidden_size overflow"))?;
+    let raw_text_hidden = if vision.out_hidden_size > 0 {
+        if cfg.hidden_size > 0 && vision.out_hidden_size != cfg.hidden_size {
+            return Err(invalid(
+                "vision_config",
+                &format!(
+                    "out_hidden_size {} disagrees with text hidden_size {}",
+                    vision.out_hidden_size, cfg.hidden_size
+                ),
+            ));
+        }
+        vision.out_hidden_size
+    } else {
+        cfg.hidden_size
+    };
+    if raw_text_hidden <= 0 {
+        return Err(invalid(
+            "vision_config",
+            "out_hidden_size or text hidden_size must be positive",
+        ));
+    }
+    let text_hidden_size = to_usize(raw_text_hidden, "vision out_hidden_size")?;
+    let (preprocess, video_fps) =
+        build_preprocess_config(in_channels, patch_size, merge, temporal, processor)?;
+
+    Ok(Some(VisionConfig {
+        kind: VisionTowerKind::Qwen35,
+        preprocess,
+        hidden_size,
+        conv_kernel_size: 0,
+        intermediate_size,
+        num_layers,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        num_position_embeddings,
+        layer_types: vec!["full_attention".to_string(); num_layers],
+        norm_eps,
+        rope_theta,
+        downsample_factor: merge,
+        projector_hidden_size,
+        projector_layer_norm_eps: norm_eps,
+        projector_bias: true,
+        text_hidden_size,
+        image_token_id: token_id(cfg.image_token_id, "image_token_id")?,
+        video_token_id: token_id(cfg.video_token_id, "video_token_id")?,
+        vision_start_token_id: token_id(cfg.vision_start_token_id, "vision_start_token_id")?,
+        vision_end_token_id: token_id(cfg.vision_end_token_id, "vision_end_token_id")?,
+        video_fps,
+        uses_mrope: true,
+        collapse_video_wrapper: true,
     }))
 }
 
@@ -367,13 +600,49 @@ pub struct Projector {
     pub linear2_bias: Option<LoadedVec>,
 }
 
+/// Loaded LFM3-VL vision tower weights.
+pub struct Lfm3VlTower {
+    pub patchifier: Weight,
+    pub embedding_norm: LoadedVec,
+    pub layers: Vec<TowerLayer>,
+    pub projector: Projector,
+}
+
+/// One Qwen3.5 ViT encoder block with fused QKV projection and tanh-GELU MLP.
+pub struct Qwen35Block {
+    pub norm1_w: LoadedVec,
+    pub norm1_b: LoadedVec,
+    pub qkv: Weight,
+    pub qkv_b: LoadedVec,
+    pub proj: Weight,
+    pub proj_b: LoadedVec,
+    pub norm2_w: LoadedVec,
+    pub norm2_b: LoadedVec,
+    pub mlp_fc1: Weight,
+    pub mlp_fc1_b: LoadedVec,
+    pub mlp_fc2: Weight,
+    pub mlp_fc2_b: LoadedVec,
+}
+
+/// Loaded Qwen3.5 vision tower and merger weights.
+pub struct Qwen35Tower {
+    pub patch_embed: Weight,
+    pub patch_embed_bias: LoadedVec,
+    pub pos_embed: LoadedVec,
+    pub blocks: Vec<Qwen35Block>,
+    pub merger: Projector,
+}
+
+/// Architecture-specific tower weights inside [`VisionTower`].
+pub enum VisionTowerInner {
+    Lfm3Vl(Lfm3VlTower),
+    Qwen35(Qwen35Tower),
+}
+
 /// The vision tower: patchifier, layer stack and projector.
 pub struct VisionTower {
     cfg: VisionConfig,
-    patchifier: Weight,
-    embedding_norm: LoadedVec,
-    layers: Vec<TowerLayer>,
-    projector: Projector,
+    inner: VisionTowerInner,
     /// Axial RoPE inverse frequencies, `head_dim / 4` of them per axis.
     inv_freq: Vec<f64>,
     /// Widest activation any tower matvec consumes, for [`MatvecScratch`].
@@ -387,12 +656,38 @@ fn optional_vec(model: &ModelFile, name: &str) -> Result<Option<LoadedVec>, Load
     load_vec(model, name).map(Some)
 }
 
-/// Reads the vision tower and projector out of the container.
-///
-/// Tensor names are the HF LFM3-VL checkpoint's (`model.vision_tower.*` and
-/// `model.multi_modal_projector.*`); every shape is checked against the config
-/// rather than assumed.
+fn load_required_vec(model: &ModelFile, name: &str, want: usize) -> Result<LoadedVec, LoadError> {
+    let vec = load_vec(model, name)?;
+    expect_len(&vec, want, name)?;
+    Ok(vec)
+}
+
+fn load_required_mat(
+    model: &ModelFile,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    opts: &LoadOptions,
+) -> Result<Weight, LoadError> {
+    let mat = load_mat(model, name, false, opts)?;
+    expect_shaped(&mat, rows, cols, name)?;
+    Ok(mat)
+}
+
+/// Reads the vision tower and projector out of the container, dispatching on
+/// [`VisionConfig::kind`].
 pub fn load_vision_tower(
+    model: &ModelFile,
+    cfg: &VisionConfig,
+    opts: &LoadOptions,
+) -> Result<VisionTower, LoadError> {
+    match cfg.kind {
+        VisionTowerKind::Lfm3Vl => load_lfm3vl_tower(model, cfg, opts),
+        VisionTowerKind::Qwen35 => load_qwen35_tower(model, cfg, opts),
+    }
+}
+
+fn load_lfm3vl_tower(
     model: &ModelFile,
     cfg: &VisionConfig,
     opts: &LoadOptions,
@@ -400,75 +695,85 @@ pub fn load_vision_tower(
     let hidden = cfg.hidden_size;
     let patch_dim = cfg.patch_dim();
 
-    let patchifier = load_mat(model, "model.vision_tower.patchifier.weight", false, opts)?;
-    expect_shaped(&patchifier, hidden, patch_dim, "vision_tower.patchifier")?;
-    let embedding_norm = load_vec(model, "model.vision_tower.embedding_norm.weight")?;
-    expect_len(&embedding_norm, hidden, "vision_tower.embedding_norm")?;
+    let patchifier = load_required_mat(
+        model,
+        "model.vision_tower.patchifier.weight",
+        hidden,
+        patch_dim,
+        opts,
+    )?;
+    let embedding_norm =
+        load_required_vec(model, "model.vision_tower.embedding_norm.weight", hidden)?;
 
     let q_dim = cfg.num_heads * cfg.head_dim;
     let kv_dim = cfg.num_kv_heads * cfg.head_dim;
     let mut layers = Vec::with_capacity(cfg.num_layers);
     for index in 0..cfg.num_layers {
         let prefix = format!("model.vision_tower.layers.{index}");
-        let operator_norm = load_vec(model, &format!("{prefix}.operator_norm.weight"))?;
-        let ffn_norm = load_vec(model, &format!("{prefix}.ffn_norm.weight"))?;
-        expect_len(&operator_norm, hidden, &format!("{prefix}.operator_norm"))?;
-        expect_len(&ffn_norm, hidden, &format!("{prefix}.ffn_norm"))?;
-        let w1 = load_mat(
+        let operator_norm =
+            load_required_vec(model, &format!("{prefix}.operator_norm.weight"), hidden)?;
+        let ffn_norm = load_required_vec(model, &format!("{prefix}.ffn_norm.weight"), hidden)?;
+        let w1 = load_required_mat(
             model,
             &format!("{prefix}.feed_forward.w1.weight"),
-            false,
+            cfg.intermediate_size,
+            hidden,
             opts,
         )?;
-        let w2 = load_mat(
+        let w2 = load_required_mat(
             model,
             &format!("{prefix}.feed_forward.w2.weight"),
-            false,
+            hidden,
+            cfg.intermediate_size,
             opts,
         )?;
-        let w3 = load_mat(
+        let w3 = load_required_mat(
             model,
             &format!("{prefix}.feed_forward.w3.weight"),
-            false,
+            cfg.intermediate_size,
+            hidden,
             opts,
         )?;
-        expect_shaped(&w1, cfg.intermediate_size, hidden, &prefix)?;
-        expect_shaped(&w2, hidden, cfg.intermediate_size, &prefix)?;
-        expect_shaped(&w3, cfg.intermediate_size, hidden, &prefix)?;
 
         let (attention, conv) = if cfg.is_attention(index) {
-            let q = load_mat(
+            let q = load_required_mat(
                 model,
                 &format!("{prefix}.self_attn.q_proj.weight"),
-                false,
+                q_dim,
+                hidden,
                 opts,
             )?;
-            let k = load_mat(
+            let k = load_required_mat(
                 model,
                 &format!("{prefix}.self_attn.k_proj.weight"),
-                false,
+                kv_dim,
+                hidden,
                 opts,
             )?;
-            let v = load_mat(
+            let v = load_required_mat(
                 model,
                 &format!("{prefix}.self_attn.v_proj.weight"),
-                false,
+                kv_dim,
+                hidden,
                 opts,
             )?;
-            let o = load_mat(
+            let o = load_required_mat(
                 model,
                 &format!("{prefix}.self_attn.out_proj.weight"),
-                false,
+                hidden,
+                q_dim,
                 opts,
             )?;
-            expect_shaped(&q, q_dim, hidden, &prefix)?;
-            expect_shaped(&k, kv_dim, hidden, &prefix)?;
-            expect_shaped(&v, kv_dim, hidden, &prefix)?;
-            expect_shaped(&o, hidden, q_dim, &prefix)?;
-            let q_norm = load_vec(model, &format!("{prefix}.self_attn.q_layernorm.weight"))?;
-            let k_norm = load_vec(model, &format!("{prefix}.self_attn.k_layernorm.weight"))?;
-            expect_len(&q_norm, cfg.head_dim, &format!("{prefix}.q_layernorm"))?;
-            expect_len(&k_norm, cfg.head_dim, &format!("{prefix}.k_layernorm"))?;
+            let q_norm = load_required_vec(
+                model,
+                &format!("{prefix}.self_attn.q_layernorm.weight"),
+                cfg.head_dim,
+            )?;
+            let k_norm = load_required_vec(
+                model,
+                &format!("{prefix}.self_attn.k_layernorm.weight"),
+                cfg.head_dim,
+            )?;
             (
                 Some(AttentionBlock {
                     q,
@@ -481,15 +786,20 @@ pub fn load_vision_tower(
                 None,
             )
         } else {
-            let in_proj = load_mat(model, &format!("{prefix}.conv.in_proj.weight"), false, opts)?;
-            let out_proj = load_mat(
+            let in_proj = load_required_mat(
                 model,
-                &format!("{prefix}.conv.out_proj.weight"),
-                false,
+                &format!("{prefix}.conv.in_proj.weight"),
+                3 * hidden,
+                hidden,
                 opts,
             )?;
-            expect_shaped(&in_proj, 3 * hidden, hidden, &prefix)?;
-            expect_shaped(&out_proj, hidden, hidden, &prefix)?;
+            let out_proj = load_required_mat(
+                model,
+                &format!("{prefix}.conv.out_proj.weight"),
+                hidden,
+                hidden,
+                opts,
+            )?;
             let kernel =
                 load_spatial_kernel(model, &format!("{prefix}.conv.spatial_conv.weight"), cfg)?;
             (
@@ -512,20 +822,27 @@ pub fn load_vision_tower(
         });
     }
 
+    let group = cfg.downsample_factor * cfg.downsample_factor;
     let projector = Projector {
-        norm_w: load_vec(model, "model.multi_modal_projector.layer_norm.weight")?,
+        norm_w: load_required_vec(
+            model,
+            "model.multi_modal_projector.layer_norm.weight",
+            hidden,
+        )?,
         norm_b: optional_vec(model, "model.multi_modal_projector.layer_norm.bias")?,
-        linear1: load_mat(
+        linear1: load_required_mat(
             model,
             "model.multi_modal_projector.linear_1.weight",
-            false,
+            cfg.projector_hidden_size,
+            hidden * group,
             opts,
         )?,
         linear1_bias: optional_vec(model, "model.multi_modal_projector.linear_1.bias")?,
-        linear2: load_mat(
+        linear2: load_required_mat(
             model,
             "model.multi_modal_projector.linear_2.weight",
-            false,
+            cfg.text_hidden_size,
+            cfg.projector_hidden_size,
             opts,
         )?,
         linear2_bias: optional_vec(model, "model.multi_modal_projector.linear_2.bias")?,
@@ -550,34 +867,8 @@ pub fn load_vision_tower(
             expect_len(bias, want, &format!("multi_modal_projector.{name}"))?;
         }
     }
-    expect_len(
-        &projector.norm_w,
-        hidden,
-        "multi_modal_projector.layer_norm",
-    )?;
-    expect_shaped(
-        &projector.linear1,
-        cfg.projector_hidden_size,
-        hidden * cfg.downsample_factor * cfg.downsample_factor,
-        "multi_modal_projector.linear_1",
-    )?;
-    expect_shaped(
-        &projector.linear2,
-        cfg.text_hidden_size,
-        cfg.projector_hidden_size,
-        "multi_modal_projector.linear_2",
-    )?;
 
-    // Axial RoPE: one frequency per axis pair, so head_dim / 4 of them.
-    let inv_freq = (0..cfg.head_dim / 4)
-        .map(|i| {
-            1.0 / cfg
-                .rope_theta
-                .powf(2.0 * i as f64 / (cfg.head_dim / 2) as f64)
-        })
-        .collect();
-
-    let group = cfg.downsample_factor * cfg.downsample_factor;
+    let inv_freq = axial_inv_freq(cfg.head_dim, cfg.rope_theta);
     let matvec_columns = patch_dim
         .max(3 * hidden)
         .max(cfg.intermediate_size)
@@ -585,10 +876,139 @@ pub fn load_vision_tower(
         .max(cfg.projector_hidden_size);
     Ok(VisionTower {
         cfg: cfg.clone(),
-        patchifier,
-        embedding_norm,
-        layers,
-        projector,
+        inner: VisionTowerInner::Lfm3Vl(Lfm3VlTower {
+            patchifier,
+            embedding_norm,
+            layers,
+            projector,
+        }),
+        inv_freq,
+        matvec_columns,
+    })
+}
+
+fn load_qwen35_tower(
+    model: &ModelFile,
+    cfg: &VisionConfig,
+    opts: &LoadOptions,
+) -> Result<VisionTower, LoadError> {
+    let hidden = cfg.hidden_size;
+    let intermediate = cfg.intermediate_size;
+    let proj_hidden = cfg.projector_hidden_size;
+    let text_hidden = cfg.text_hidden_size;
+    let patch_dim = cfg.patch_dim();
+    let p = &cfg.preprocess;
+    let conv_shape = [
+        hidden,
+        p.in_channels,
+        p.temporal_patch,
+        p.patch_size,
+        p.patch_size,
+    ];
+    let patch_embed = load_conv_as_mat(
+        model,
+        "model.visual.patch_embed.proj.weight",
+        &conv_shape,
+        opts,
+    )?;
+    let patch_embed_bias = load_required_vec(model, "model.visual.patch_embed.proj.bias", hidden)?;
+    let pos_embed = load_f32_table(
+        model,
+        "model.visual.pos_embed.weight",
+        &[cfg.num_position_embeddings, hidden],
+    )?;
+
+    let mut blocks = Vec::with_capacity(cfg.num_layers);
+    for index in 0..cfg.num_layers {
+        let prefix = format!("model.visual.blocks.{index}");
+        blocks.push(Qwen35Block {
+            norm1_w: load_required_vec(model, &format!("{prefix}.norm1.weight"), hidden)?,
+            norm1_b: load_required_vec(model, &format!("{prefix}.norm1.bias"), hidden)?,
+            qkv: load_required_mat(
+                model,
+                &format!("{prefix}.attn.qkv.weight"),
+                3 * hidden,
+                hidden,
+                opts,
+            )?,
+            qkv_b: load_required_vec(model, &format!("{prefix}.attn.qkv.bias"), 3 * hidden)?,
+            proj: load_required_mat(
+                model,
+                &format!("{prefix}.attn.proj.weight"),
+                hidden,
+                hidden,
+                opts,
+            )?,
+            proj_b: load_required_vec(model, &format!("{prefix}.attn.proj.bias"), hidden)?,
+            norm2_w: load_required_vec(model, &format!("{prefix}.norm2.weight"), hidden)?,
+            norm2_b: load_required_vec(model, &format!("{prefix}.norm2.bias"), hidden)?,
+            mlp_fc1: load_required_mat(
+                model,
+                &format!("{prefix}.mlp.linear_fc1.weight"),
+                intermediate,
+                hidden,
+                opts,
+            )?,
+            mlp_fc1_b: load_required_vec(
+                model,
+                &format!("{prefix}.mlp.linear_fc1.bias"),
+                intermediate,
+            )?,
+            mlp_fc2: load_required_mat(
+                model,
+                &format!("{prefix}.mlp.linear_fc2.weight"),
+                hidden,
+                intermediate,
+                opts,
+            )?,
+            mlp_fc2_b: load_required_vec(model, &format!("{prefix}.mlp.linear_fc2.bias"), hidden)?,
+        });
+    }
+
+    let merger = Projector {
+        norm_w: load_required_vec(model, "model.visual.merger.norm.weight", hidden)?,
+        norm_b: Some(load_required_vec(
+            model,
+            "model.visual.merger.norm.bias",
+            hidden,
+        )?),
+        linear1: load_required_mat(
+            model,
+            "model.visual.merger.linear_fc1.weight",
+            proj_hidden,
+            proj_hidden,
+            opts,
+        )?,
+        linear1_bias: Some(load_required_vec(
+            model,
+            "model.visual.merger.linear_fc1.bias",
+            proj_hidden,
+        )?),
+        linear2: load_required_mat(
+            model,
+            "model.visual.merger.linear_fc2.weight",
+            text_hidden,
+            proj_hidden,
+            opts,
+        )?,
+        linear2_bias: Some(load_required_vec(
+            model,
+            "model.visual.merger.linear_fc2.bias",
+            text_hidden,
+        )?),
+    };
+
+    let inv_freq = axial_inv_freq(cfg.head_dim, cfg.rope_theta);
+    let matvec_columns = patch_dim.max(3 * hidden).max(intermediate).max(proj_hidden);
+    Ok(VisionTower {
+        cfg: cfg.clone(),
+        inner: VisionTowerInner::Qwen35(Qwen35Tower {
+            patch_embed,
+            patch_embed_bias,
+            pos_embed,
+            blocks,
+            merger,
+        }),
         inv_freq,
         matvec_columns,
     })
@@ -637,20 +1057,26 @@ impl VisionTower {
         &self.cfg
     }
 
-    pub fn patchifier(&self) -> &Weight {
-        &self.patchifier
+    pub fn kind(&self) -> VisionTowerKind {
+        self.cfg.kind
     }
 
-    pub fn embedding_norm(&self) -> &[f32] {
-        &self.embedding_norm.values
+    pub fn inner(&self) -> &VisionTowerInner {
+        &self.inner
     }
 
-    pub fn layers(&self) -> &[TowerLayer] {
-        &self.layers
+    pub fn as_lfm3(&self) -> Option<&Lfm3VlTower> {
+        match &self.inner {
+            VisionTowerInner::Lfm3Vl(tower) => Some(tower),
+            VisionTowerInner::Qwen35(_) => None,
+        }
     }
 
-    pub fn projector(&self) -> &Projector {
-        &self.projector
+    pub fn as_qwen35(&self) -> Option<&Qwen35Tower> {
+        match &self.inner {
+            VisionTowerInner::Qwen35(tower) => Some(tower),
+            VisionTowerInner::Lfm3Vl(_) => None,
+        }
     }
 
     pub fn inv_freq(&self) -> &[f64] {
@@ -660,17 +1086,28 @@ impl VisionTower {
     /// Runs the tower and projector over a preprocessed patch payload and
     /// returns, per image, one projected row per image token:
     /// `[image][token][text_hidden_size]`.
-    ///
-    /// `pixel_values` is `mantle_ops::vision::process_images`'s output:
-    /// `num_patches` rows of `patch_dim` floats in merge-block-major order.
-    /// `grids` is one `(t, h, w)` patch grid per image, in the same order.
     pub fn encode(
         &self,
         pixel_values: &[f32],
         grids: &[[usize; 3]],
     ) -> Result<Vec<Vec<Vec<f32>>>, VisionError> {
+        let (patches, group) = self.validate_encode_inputs(pixel_values, grids)?;
+        match &self.inner {
+            VisionTowerInner::Lfm3Vl(tower) => {
+                self.encode_lfm3(tower, pixel_values, grids, patches, group)
+            }
+            VisionTowerInner::Qwen35(tower) => {
+                self.encode_qwen35(tower, pixel_values, grids, patches, group)
+            }
+        }
+    }
+
+    fn validate_encode_inputs(
+        &self,
+        pixel_values: &[f32],
+        grids: &[[usize; 3]],
+    ) -> Result<(usize, usize), VisionError> {
         let cfg = &self.cfg;
-        let hidden = cfg.hidden_size;
         let patch_dim = cfg.patch_dim();
         if patch_dim == 0 || !pixel_values.len().is_multiple_of(patch_dim) {
             return Err(VisionError::Shape(format!(
@@ -703,21 +1140,34 @@ impl VisionTower {
                  {group} patches"
             )));
         }
+        Ok((patches, group))
+    }
 
+    fn encode_lfm3(
+        &self,
+        tower: &Lfm3VlTower,
+        pixel_values: &[f32],
+        grids: &[[usize; 3]],
+        patches: usize,
+        group: usize,
+    ) -> Result<Vec<Vec<Vec<f32>>>, VisionError> {
+        let cfg = &self.cfg;
+        let hidden = cfg.hidden_size;
+        let patch_dim = cfg.patch_dim();
         let mut scratch = MatvecScratch::new(self.matvec_columns);
         let mut h = vec![0.0f32; patches * hidden];
         let mut embedded = vec![0.0f32; hidden];
         for patch in 0..patches {
             linear(
                 &mut embedded,
-                &self.patchifier,
+                &tower.patchifier,
                 &pixel_values[patch * patch_dim..(patch + 1) * patch_dim],
                 &mut scratch,
             )?;
             rms_norm(
                 &mut h[patch * hidden..(patch + 1) * hidden],
                 &embedded,
-                &self.embedding_norm.values,
+                &tower.embedding_norm.values,
                 cfg.norm_eps,
             );
         }
@@ -728,7 +1178,7 @@ impl VisionTower {
         let frames = self.axial_tables(&mut cos, &mut sin, grids);
 
         let mut normed = vec![0.0f32; hidden];
-        for layer in &self.layers {
+        for layer in &tower.layers {
             if let Some(attention) = &layer.attention {
                 self.attend(
                     attention,
@@ -753,9 +1203,147 @@ impl VisionTower {
             self.feed_forward(layer, &mut h, &mut scratch)?;
         }
 
+        self.run_projector_and_split(&tower.projector, &h, patches, group, grids, &mut scratch)
+    }
+
+    fn encode_qwen35(
+        &self,
+        tower: &Qwen35Tower,
+        pixel_values: &[f32],
+        grids: &[[usize; 3]],
+        patches: usize,
+        group: usize,
+    ) -> Result<Vec<Vec<Vec<f32>>>, VisionError> {
+        let cfg = &self.cfg;
+        let hidden = cfg.hidden_size;
+        let intermediate = cfg.intermediate_size;
+        let heads = cfg.num_heads;
+        let head_dim = cfg.head_dim;
+        let patch_dim = cfg.patch_dim();
+        let merge = cfg.preprocess.merge_size.max(1);
+        let side = perfect_square_side(cfg.num_position_embeddings).ok_or_else(|| {
+            VisionError::Shape(format!(
+                "vision: num_position_embeddings {} is not a perfect square",
+                cfg.num_position_embeddings
+            ))
+        })?;
+
+        let mut scratch = MatvecScratch::new(self.matvec_columns);
+        let mut h = vec![0.0f32; patches * hidden];
+        for patch in 0..patches {
+            let dst = &mut h[patch * hidden..(patch + 1) * hidden];
+            linear(
+                dst,
+                &tower.patch_embed,
+                &pixel_values[patch * patch_dim..(patch + 1) * patch_dim],
+                &mut scratch,
+            )?;
+            add(dst, &tower.patch_embed_bias.values);
+        }
+
+        apply_bilinear_pos_embed_2d(
+            &mut h,
+            &tower.pos_embed.values,
+            hidden,
+            grids,
+            side,
+            merge,
+            true,
+        )
+        .map_err(VisionError::Shape)?;
+
+        let mut cos = vec![0.0f32; patches * head_dim];
+        let mut sin = vec![0.0f32; patches * head_dim];
+        let frames = self.axial_tables(&mut cos, &mut sin, grids);
+        let widest = frames
+            .iter()
+            .map(|frame| frame.end - frame.start)
+            .max()
+            .unwrap_or(0);
+        let geometry = EncoderAttentionGeometry {
+            heads,
+            kv_heads: heads,
+            head_dim,
+            scaling: 1.0 / (head_dim as f32).sqrt(),
+        };
+
+        let mut normed = vec![0.0f32; hidden];
+        let mut qkv_row = vec![0.0f32; 3 * hidden];
+        let mut q = vec![0.0f32; patches * hidden];
+        let mut k = vec![0.0f32; patches * hidden];
+        let mut v = vec![0.0f32; patches * hidden];
+        let mut attended = vec![0.0f32; patches * hidden];
+        let mut scores = vec![0.0f32; widest];
+        let mut mid = vec![0.0f32; intermediate];
+        let mut proj_out = vec![0.0f32; hidden];
+
+        for block in &tower.blocks {
+            // Qwen3.5 packs QKV as [seq, 3, num_heads, head_dim] without Q/K norms.
+            for patch in 0..patches {
+                layer_norm(
+                    &h[patch * hidden..(patch + 1) * hidden],
+                    &mut normed,
+                    &block.norm1_w.values,
+                    &block.norm1_b.values,
+                    cfg.norm_eps,
+                );
+                linear(&mut qkv_row, &block.qkv, &normed, &mut scratch)?;
+                add(&mut qkv_row, &block.qkv_b.values);
+                let row = patch * hidden..(patch + 1) * hidden;
+                q[row.clone()].copy_from_slice(&qkv_row[..hidden]);
+                k[row.clone()].copy_from_slice(&qkv_row[hidden..2 * hidden]);
+                v[row].copy_from_slice(&qkv_row[2 * hidden..3 * hidden]);
+            }
+            apply_axial_rope(&mut q, &cos, &sin, patches, heads, head_dim);
+            apply_axial_rope(&mut k, &cos, &sin, patches, heads, head_dim);
+            run_frame_attention(&mut attended, &q, &k, &v, &frames, &mut scores, geometry)?;
+            for patch in 0..patches {
+                linear(
+                    &mut proj_out,
+                    &block.proj,
+                    &attended[patch * hidden..(patch + 1) * hidden],
+                    &mut scratch,
+                )?;
+                add(&mut proj_out, &block.proj_b.values);
+                add(&mut h[patch * hidden..(patch + 1) * hidden], &proj_out);
+            }
+
+            // Block MLP uses exact tanh GELU; the merger MLP uses erf GELU.
+            for patch in 0..patches {
+                layer_norm(
+                    &h[patch * hidden..(patch + 1) * hidden],
+                    &mut normed,
+                    &block.norm2_w.values,
+                    &block.norm2_b.values,
+                    cfg.norm_eps,
+                );
+                linear(&mut mid, &block.mlp_fc1, &normed, &mut scratch)?;
+                add(&mut mid, &block.mlp_fc1_b.values);
+                for value in &mut mid {
+                    *value = gelu_tanh_exact(*value);
+                }
+                linear(&mut proj_out, &block.mlp_fc2, &mid, &mut scratch)?;
+                add(&mut proj_out, &block.mlp_fc2_b.values);
+                add(&mut h[patch * hidden..(patch + 1) * hidden], &proj_out);
+            }
+        }
+
+        self.run_projector_and_split(&tower.merger, &h, patches, group, grids, &mut scratch)
+    }
+
+    fn run_projector_and_split(
+        &self,
+        projector: &Projector,
+        h: &[f32],
+        patches: usize,
+        group: usize,
+        grids: &[[usize; 3]],
+        scratch: &mut MatvecScratch,
+    ) -> Result<Vec<Vec<Vec<f32>>>, VisionError> {
+        let cfg = &self.cfg;
+        let hidden = cfg.hidden_size;
         let mut normed_patches = vec![0.0f32; patches * hidden];
-        let norm_b = self
-            .projector
+        let norm_b = projector
             .norm_b
             .as_ref()
             .map_or(&[][..], |bias| bias.values.as_slice());
@@ -763,7 +1351,7 @@ impl VisionTower {
             layer_norm(
                 &h[patch * hidden..(patch + 1) * hidden],
                 &mut normed_patches[patch * hidden..(patch + 1) * hidden],
-                &self.projector.norm_w.values,
+                &projector.norm_w.values,
                 norm_b,
                 cfg.projector_layer_norm_eps,
             );
@@ -777,7 +1365,7 @@ impl VisionTower {
             block.copy_from_slice(
                 &normed_patches[index * group * hidden..(index + 1) * group * hidden],
             );
-            let row = self.project(&block, &mut scratch)?;
+            let row = self.project_with(projector, &block, scratch)?;
             out[index * out_dim..(index + 1) * out_dim].copy_from_slice(&row);
         }
 
@@ -970,21 +1558,7 @@ impl VisionTower {
         };
         // One segment per frame: a patch attends to its own frame and no other,
         // so the frame bounds are the segment bounds.
-        for frame in frames {
-            let q_rows = frame.start * q_dim..frame.end * q_dim;
-            let kv_rows = frame.start * kv_dim..frame.end * kv_dim;
-            encoder_attention(
-                &mut attended[q_rows.clone()],
-                EncoderAttentionInputs {
-                    query: &q[q_rows],
-                    keys: &k[kv_rows.clone()],
-                    values: &v[kv_rows],
-                },
-                &mut scores,
-                geometry,
-            )
-            .map_err(VisionError::Shape)?;
-        }
+        run_frame_attention(&mut attended, &q, &k, &v, frames, &mut scores, geometry)?;
 
         let mut projected = vec![0.0f32; hidden];
         for patch in 0..patches {
@@ -1124,18 +1698,17 @@ impl VisionTower {
     /// `block` is `downsample_factor^2` layer-normed patch rows concatenated.
     /// The activation is exact GELU whatever `projector_hidden_act` says, which
     /// is what the reference implementation does.
-    fn project(&self, block: &[f32], scratch: &mut MatvecScratch) -> Result<Vec<f32>, VisionError> {
+    fn project_with(
+        &self,
+        projector: &Projector,
+        block: &[f32],
+        scratch: &mut MatvecScratch,
+    ) -> Result<Vec<f32>, VisionError> {
         let out = crate::multimodal::tower_mlp_project(
-            &self.projector.linear1,
-            self.projector
-                .linear1_bias
-                .as_ref()
-                .map(|b| b.values.as_slice()),
-            &self.projector.linear2,
-            self.projector
-                .linear2_bias
-                .as_ref()
-                .map(|b| b.values.as_slice()),
+            &projector.linear1,
+            projector.linear1_bias.as_ref().map(|b| b.values.as_slice()),
+            &projector.linear2,
+            projector.linear2_bias.as_ref().map(|b| b.values.as_slice()),
             self.cfg.projector_hidden_size,
             self.cfg.text_hidden_size,
             block,
@@ -1143,6 +1716,35 @@ impl VisionTower {
         )?;
         Ok(out)
     }
+}
+
+fn run_frame_attention(
+    attended: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    frames: &[Frame],
+    scores: &mut [f32],
+    geometry: EncoderAttentionGeometry,
+) -> Result<(), VisionError> {
+    let q_dim = geometry.heads * geometry.head_dim;
+    let kv_dim = geometry.kv_heads * geometry.head_dim;
+    for frame in frames {
+        let q_rows = frame.start * q_dim..frame.end * q_dim;
+        let kv_rows = frame.start * kv_dim..frame.end * kv_dim;
+        encoder_attention(
+            &mut attended[q_rows.clone()],
+            EncoderAttentionInputs {
+                query: &q[q_rows],
+                keys: &k[kv_rows.clone()],
+                values: &v[kv_rows],
+            },
+            scores,
+            geometry,
+        )
+        .map_err(VisionError::Shape)?;
+    }
+    Ok(())
 }
 
 /// Maps a merge-block-major token index to its `(y, x)` raster position in a
@@ -1354,6 +1956,74 @@ mod tests {
             vision.video_fps, 2.0,
             "a processor without a video block keeps the tower's frame rate"
         );
+    }
+
+    #[test]
+    fn qwen35_config_resolves_defaults_and_head_dim_72_and_refuses_bad_shapes() {
+        assert_eq!(
+            VisionTowerKind::from_model_type("qwen3_5"),
+            Some(VisionTowerKind::Qwen35)
+        );
+        assert_eq!(
+            VisionTowerKind::from_model_type("qwen3_5_moe"),
+            Some(VisionTowerKind::Qwen35)
+        );
+        assert_eq!(
+            VisionTowerKind::from_model_type("qwen3_5_vision"),
+            Some(VisionTowerKind::Qwen35)
+        );
+        assert_eq!(
+            VisionTowerKind::from_model_type("qwen3_5_moe_vision"),
+            Some(VisionTowerKind::Qwen35)
+        );
+        assert_eq!(
+            VisionTowerKind::from_model_type("lfm3_vl_vision"),
+            Some(VisionTowerKind::Lfm3Vl)
+        );
+        assert_eq!(VisionTowerKind::from_model_type("gemma4_vision"), None);
+
+        let json_35b = r#"{
+            "model_type": "qwen3_5_moe",
+            "hidden_size": 2048,
+            "image_token_id": 248056,
+            "video_token_id": 248057,
+            "vision_start_token_id": 248053,
+            "vision_end_token_id": 248054,
+            "vision_config": {
+                "model_type": "qwen3_5_moe",
+                "depth": 27,
+                "hidden_size": 1152,
+                "intermediate_size": 4304,
+                "num_heads": 16,
+                "patch_size": 16,
+                "out_hidden_size": 2048,
+                "num_position_embeddings": 2304
+            }
+        }"#;
+        let cfg = config_from(json_35b)
+            .expect("build 35B config")
+            .expect("vision tower");
+        assert_eq!(cfg.kind, VisionTowerKind::Qwen35);
+        assert_eq!(cfg.num_layers, 27);
+        assert_eq!(cfg.num_heads, 16);
+        assert_eq!(cfg.num_kv_heads, 16);
+        assert_eq!(cfg.head_dim, 72);
+        assert_eq!(cfg.num_position_embeddings, 2304);
+        assert_eq!(cfg.rope_theta, 10_000.0);
+        assert_eq!(cfg.norm_eps, 1e-6);
+        assert_eq!(cfg.projector_layer_norm_eps, 1e-6);
+        assert_eq!(cfg.projector_hidden_size, 1152 * 4);
+        assert!(cfg.projector_bias);
+        assert!(cfg.uses_mrope);
+        assert!(cfg.collapse_video_wrapper);
+        assert_eq!(cfg.text_hidden_size, 2048);
+
+        let non_square = json_35b.replace("2304", "2305");
+        assert!(config_from(&non_square).is_err());
+
+        let mismatch_out =
+            json_35b.replace(r#""out_hidden_size": 2048"#, r#""out_hidden_size": 1024"#);
+        assert!(config_from(&mismatch_out).is_err());
     }
 
     #[test]

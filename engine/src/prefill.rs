@@ -46,9 +46,9 @@ use crate::d1::{DecisionMask, SlotReadout, visible_key_ranges};
 use crate::forward::streams::{MixRows, Sublayer, mix_read_rows};
 use crate::forward::{
     ForwardConfig, ForwardError, Model, STREAMS_REFUSED, Scratch, add_residual,
-    apply_attn_output_gate, apply_rope_checked, build_attn_ctx, bytes_as_f32, embed_row,
-    finish_logits, head_norm, matvec, quant_mat_for_batch, residual_scale, scale_embeddings,
-    shape_error, split_fused_q_gate,
+    apply_attn_output_gate, apply_mrope_checked, apply_rope_checked, build_attn_ctx, bytes_as_f32,
+    effective_rope_pos, embed_row, finish_logits, head_norm, matvec, quant_mat_for_batch,
+    residual_scale, scale_embeddings, shape_error, split_fused_q_gate,
 };
 use crate::kv::AttnCache;
 use crate::model::Mat;
@@ -739,6 +739,30 @@ pub(crate) fn prefill(
     tokens: &[i32],
     embeds: Option<&[Option<Vec<f32>>]>,
 ) -> Result<Vec<f32>, ForwardError> {
+    let rope_delta = model.rope_delta;
+    prefill_inner(model, tokens, embeds, rope_delta, None)
+}
+
+pub(crate) fn prefill_multimodal(
+    model: &mut Model,
+    prompt: &crate::multimodal::ExpandedPrompt,
+) -> Result<Vec<f32>, ForwardError> {
+    prefill_inner(
+        model,
+        &prompt.tokens,
+        Some(&prompt.embeds),
+        prompt.rope_delta,
+        prompt.positions_3d.as_deref(),
+    )
+}
+
+fn prefill_inner(
+    model: &mut Model,
+    tokens: &[i32],
+    embeds: Option<&[Option<Vec<f32>>]>,
+    rope_delta: isize,
+    positions_3d: Option<&[[usize; 3]]>,
+) -> Result<Vec<f32>, ForwardError> {
     if tokens.is_empty() {
         return Err(shape_error("prompt", "no tokens to prefill"));
     }
@@ -786,18 +810,26 @@ pub(crate) fn prefill(
                 );
             }
             let row = embeds.and_then(|embeds| embeds[index].as_deref());
+            let pos_3d = positions_3d.map(|p| p[index]);
             if index + 1 < tokens.len() {
                 // The caller keeps only the final position's logits, so every
                 // earlier position skips the output norm and the vocabulary
                 // projection instead of computing and discarding them — unless
                 // activation capture is tracking the output head's input.
-                model.forward_token_no_logits(tok, row, !window_prefetch)?;
+                model.forward_token_no_logits_with_rope(
+                    tok,
+                    row,
+                    !window_prefetch,
+                    rope_delta,
+                    pos_3d,
+                )?;
                 if crate::taps::is_wanted(model.instance.output.name()) {
                     model.record_output_head_tap()?;
                 }
                 continue;
             }
-            last = model.forward_token_for_prefill(tok, row, !window_prefetch)?;
+            last =
+                model.forward_token_for_prefill(tok, row, !window_prefetch, rope_delta, pos_3d)?;
         }
         return Ok(last);
     }
@@ -827,6 +859,8 @@ pub(crate) fn prefill(
             Input::Tokens { tokens, embeds },
             start_pos,
             0,
+            rope_delta,
+            positions_3d,
             Emit::Last,
             false,
             false,
@@ -892,6 +926,7 @@ pub(crate) fn forward_tokens(
                 batch,
                 config,
                 hidden_taps,
+                rope_delta,
                 ..
             } = model;
             let batch = batch.as_mut().expect("gate accepted without scratch");
@@ -907,6 +942,8 @@ pub(crate) fn forward_tokens(
                 },
                 start_pos,
                 0,
+                *rope_delta,
+                None,
                 Emit::All,
                 false,
                 false,
@@ -1127,6 +1164,8 @@ pub(crate) fn block_non_causal(
             },
             start_pos,
             0,
+            0,
+            None,
             Emit::All,
             true,
             true,
@@ -1254,6 +1293,8 @@ pub(crate) fn encode_clean(model: &mut Model, tokens: &[i32]) -> Result<Vec<f32>
             },
             start_pos,
             0,
+            0,
+            None,
             Emit::None,
             false,
             true,
@@ -1399,6 +1440,8 @@ fn block_rows(
                     BatchTarget::Prefill {
                         start_pos,
                         position_offset,
+                        rope_delta: 0,
+                        positions_3d: None,
                         non_causal: true,
                         isolated: Some(isolated),
                     },
@@ -1419,6 +1462,8 @@ fn block_rows(
                 Input::Rows { data: rows, hidden },
                 start_pos,
                 position_offset,
+                0,
+                None,
                 Emit::None,
                 true,
                 true,
@@ -1533,6 +1578,8 @@ fn run_chunks(
     input: Input<'_>,
     start_pos: usize,
     position_offset: usize,
+    rope_delta: isize,
+    positions_3d: Option<&[[usize; 3]]>,
     emit: Emit,
     non_causal: bool,
     capture_hidden: bool,
@@ -1562,6 +1609,8 @@ fn run_chunks(
             BatchTarget::Prefill {
                 start_pos: start_pos + start,
                 position_offset,
+                rope_delta,
+                positions_3d: positions_3d.map(|p| &p[start..end]),
                 non_causal,
                 isolated: None,
             },
@@ -1602,6 +1651,10 @@ enum BatchTarget<'a, 'b> {
         /// query scale): a prefix-free block stores at cache position 0 while
         /// keeping the absolute positions it stands in for.
         position_offset: usize,
+        /// Signed offset applied to 1D RoPE positions (after a 3D MRoPE prefill).
+        rope_delta: isize,
+        /// Per-row `[t, h, w]` position IDs for this chunk during 3D MRoPE prefill.
+        positions_3d: Option<&'a [[usize; 3]]>,
         non_causal: bool,
         /// One empty cache per layer when the batch is two halves at the same
         /// positions: the first attends the prefix and stores into the layer
@@ -1621,11 +1674,15 @@ impl<'b> BatchTarget<'_, 'b> {
             Self::Prefill {
                 start_pos,
                 position_offset,
+                rope_delta,
+                positions_3d,
                 non_causal,
                 isolated,
             } => BatchTarget::Prefill {
                 start_pos: *start_pos,
                 position_offset: *position_offset,
+                rope_delta: *rope_delta,
+                positions_3d: *positions_3d,
                 non_causal: *non_causal,
                 isolated: isolated.as_deref_mut(),
             },
@@ -2613,6 +2670,8 @@ fn run_slots_layers(
                 let target = BatchTarget::Prefill {
                     start_pos: start,
                     position_offset: 0,
+                    rope_delta: 0,
+                    positions_3d: None,
                     non_causal: false,
                     isolated: None,
                 };
@@ -2664,6 +2723,8 @@ fn run_slots_layers(
                 let target = BatchTarget::Prefill {
                     start_pos: start,
                     position_offset: 0,
+                    rope_delta: 0,
+                    positions_3d: None,
                     non_causal: true,
                     isolated: None,
                 };
@@ -3013,24 +3074,56 @@ fn prepare_attention_qkv(
     if apply {
         let (inv_freq, rope_scale) = layer.rope(instance);
         if !inv_freq.is_empty() {
+            let (positions_3d, rope_delta) = match target {
+                BatchTarget::Prefill {
+                    positions_3d,
+                    rope_delta,
+                    ..
+                } => (*positions_3d, *rope_delta),
+                BatchTarget::Decode { .. } => (None, 0),
+            };
             for r in 0..n {
-                let pos = target.row_pos(r, n);
-                apply_rope_checked(
-                    &mut q[r * q_dim..(r + 1) * q_dim],
-                    n_head,
-                    head_dim,
-                    pos,
-                    inv_freq,
-                    rope_scale,
-                )?;
-                apply_rope_checked(
-                    &mut k[r * kv_stride..(r + 1) * kv_stride],
-                    kv_heads,
-                    head_dim,
-                    pos,
-                    inv_freq,
-                    rope_scale,
-                )?;
+                if let (Some(pos3d), Some(spec)) = (positions_3d, instance.mrope.as_ref())
+                    && inv_freq.len() == spec.axis_map.len()
+                {
+                    let pos_thw = pos3d[r];
+                    apply_mrope_checked(
+                        &mut q[r * q_dim..(r + 1) * q_dim],
+                        n_head,
+                        head_dim,
+                        pos_thw,
+                        inv_freq,
+                        &spec.axis_map,
+                        rope_scale,
+                    )?;
+                    apply_mrope_checked(
+                        &mut k[r * kv_stride..(r + 1) * kv_stride],
+                        kv_heads,
+                        head_dim,
+                        pos_thw,
+                        inv_freq,
+                        &spec.axis_map,
+                        rope_scale,
+                    )?;
+                } else {
+                    let pos = effective_rope_pos(target.row_pos(r, n), rope_delta)?;
+                    apply_rope_checked(
+                        &mut q[r * q_dim..(r + 1) * q_dim],
+                        n_head,
+                        head_dim,
+                        pos,
+                        inv_freq,
+                        rope_scale,
+                    )?;
+                    apply_rope_checked(
+                        &mut k[r * kv_stride..(r + 1) * kv_stride],
+                        kv_heads,
+                        head_dim,
+                        pos,
+                        inv_freq,
+                        rope_scale,
+                    )?;
+                }
             }
         }
     }
@@ -3235,6 +3328,8 @@ fn attention_block(
         BatchTarget::Prefill {
             start_pos,
             position_offset,
+            rope_delta: _,
+            positions_3d: _,
             non_causal,
             isolated,
         } => {
@@ -5227,6 +5322,7 @@ mod tests {
                 rope_attn_scale_local: 1.0,
                 mu_p_scale: 1.0,
                 rope_local_only: false,
+                mrope: None,
                 per_layer_inputs: None,
                 audio: None,
                 vision: None,

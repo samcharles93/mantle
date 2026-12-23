@@ -957,6 +957,7 @@ fn load_model_with_spec(
     let per_layer_inputs = load_per_layer_inputs(model, &cfg, spec, block_count, opts)?;
     let (rope_inv_freq, rope_attn_scale, rope_inv_freq_local, rope_attn_scale_local) =
         instance_rope(&config);
+    let mrope = resolve_mrope(&cfg, &rope_inv_freq, &layers)?;
 
     let (nextn_mtp, tap_drafter) = if opts.load_mtp {
         if spec.prediction.is_some() && (cfg.mtp.is_some() || cfg.num_mtp_layers > 0) {
@@ -1001,6 +1002,7 @@ fn load_model_with_spec(
         rope_attn_scale_local,
         mu_p_scale,
         rope_local_only: spec.rope_local_only,
+        mrope,
         per_layer_inputs,
         audio: None,
         vision: None,
@@ -4744,6 +4746,16 @@ pub(crate) fn load_mat(
     weight_from_mat(name, mat, allow_repack, opts)
 }
 
+pub(crate) fn load_conv_as_mat(
+    model: &ModelFile,
+    name: &str,
+    expected_shape: &[usize],
+    opts: &LoadOptions,
+) -> Result<Weight, LoadError> {
+    let mat = Mat::from_model_conv_as_mat(model, name, expected_shape)?;
+    weight_from_mat(name, mat, false, opts)
+}
+
 /// Wraps a matrix in the [`Weight`] variant the forward reads, building the
 /// int8 cache or the packed 4-bit repack exactly as a load would.
 ///
@@ -4851,15 +4863,52 @@ fn load_mat_candidates(
 }
 
 pub(crate) fn load_vec(model: &ModelFile, name: &str) -> Result<LoadedVec, LoadError> {
+    load_dense_f32_checked(model, name, None)
+}
+
+pub(crate) fn load_f32_table(
+    model: &ModelFile,
+    name: &str,
+    expected_shape: &[usize],
+) -> Result<LoadedVec, LoadError> {
+    load_dense_f32_checked(model, name, Some(expected_shape))
+}
+
+fn load_dense_f32_checked(
+    model: &ModelFile,
+    name: &str,
+    expected_shape: Option<&[usize]>,
+) -> Result<LoadedVec, LoadError> {
     let entry = model.tensor(name).ok_or_else(|| LoadError::MissingTensor {
         name: name.to_string(),
     })?;
-    if entry.shape.len() != 1 {
-        return Err(LoadError::Shape {
-            name: name.to_string(),
-            message: "expected 1D tensor".to_string(),
-        });
-    }
+    let count = match expected_shape {
+        None => {
+            if entry.shape.len() != 1 {
+                return Err(LoadError::Shape {
+                    name: name.to_string(),
+                    message: "expected 1D tensor".to_string(),
+                });
+            }
+            entry.shape[0]
+        }
+        Some(want_shape) => {
+            if entry.shape != want_shape {
+                return Err(LoadError::Shape {
+                    name: name.to_string(),
+                    message: format!("shape {:?}, expected {want_shape:?}", entry.shape),
+                });
+            }
+            entry
+                .shape
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .ok_or_else(|| LoadError::Shape {
+                    name: name.to_string(),
+                    message: "element count overflow".to_string(),
+                })?
+        }
+    };
     let dtype = entry.dtype;
     let elem = match dtype {
         DType::F32 => 4,
@@ -4870,7 +4919,6 @@ pub(crate) fn load_vec(model: &ModelFile, name: &str) -> Result<LoadedVec, LoadE
             )));
         }
     };
-    let count = entry.shape[0];
     let want = count.checked_mul(elem).ok_or_else(|| LoadError::Shape {
         name: name.to_string(),
         message: "size overflow".to_string(),
@@ -4882,7 +4930,7 @@ pub(crate) fn load_vec(model: &ModelFile, name: &str) -> Result<LoadedVec, LoadE
     if payload_len != want {
         return Err(LoadError::Shape {
             name: name.to_string(),
-            message: format!("payload {payload_len} bytes, vector needs {want}"),
+            message: format!("payload {payload_len} bytes, tensor needs {want}"),
         });
     }
     let values = model.read_f32(name)?;
@@ -4897,6 +4945,54 @@ pub(crate) fn load_vec(model: &ModelFile, name: &str) -> Result<LoadedVec, LoadE
         dtype,
         values,
     })
+}
+
+fn resolve_mrope(
+    cfg: &HFConfig,
+    rope_inv_freq: &[f64],
+    layers: &[Layer],
+) -> Result<Option<mantle_ops::rope::MropeSpec>, LoadError> {
+    let params = cfg
+        .rope_parameters
+        .as_ref()
+        .filter(|rp| !rp.mrope_section.is_empty())
+        .or_else(|| {
+            cfg.rope_parameters_by_type
+                .as_ref()
+                .and_then(|by_type| by_type.get("full_attention"))
+                .filter(|rp| !rp.mrope_section.is_empty())
+        });
+    let Some(rp) = params else {
+        return Ok(None);
+    };
+    let mut sections = Vec::with_capacity(rp.mrope_section.len());
+    for &entry in &rp.mrope_section {
+        if entry <= 0 {
+            return Err(invalid(
+                "rope_parameters",
+                &format!("mrope_section entry {entry} must be positive"),
+            ));
+        }
+        sections.push(to_usize(entry, "mrope_section")?);
+    }
+    let half = rope_inv_freq.len();
+    for (idx, layer) in layers.iter().enumerate() {
+        if layer.attn_type == "full_attention"
+            && let Some(freq) = &layer.rope_inv_freq
+            && freq.len() != half
+        {
+            return Err(invalid(
+                "rope_parameters",
+                &format!(
+                    "layer {idx} full_attention rotary half {} does not match model rotary half {half}",
+                    freq.len()
+                ),
+            ));
+        }
+    }
+    mantle_ops::rope::MropeSpec::from_sections(&sections, rp.mrope_interleaved, half)
+        .map(Some)
+        .map_err(|msg| invalid("rope_parameters", &msg))
 }
 
 fn load_vec_candidates(

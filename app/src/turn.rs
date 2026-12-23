@@ -371,10 +371,9 @@ impl<M: Backend> Turns for Live<M> {
         let prompt_len = expanded.tokens.len();
         let (steps, capped) = cap_steps(steps, prompt_len, limit)?;
         self.session.reset();
-        let result = self.session.generate_with_embeds(
+        let result = self.session.generate_with_expanded(
             prompt,
-            &expanded.tokens,
-            &expanded.embeds,
+            &expanded,
             steps,
             Some(cancel),
             Some(stream),

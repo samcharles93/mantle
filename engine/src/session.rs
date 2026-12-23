@@ -178,6 +178,34 @@ impl<M: Model, C: Encoder + Decoder> Session<M, C> {
         self.run_encoded(tokens, Some(embeds), steps, cancel, None, stream)
     }
 
+    /// Run one turn with a pre-expanded multimodal prompt, preserving 3D MRoPE
+    /// positions, `rope_delta`, and image attention metadata.
+    pub fn generate_with_expanded(
+        &mut self,
+        _prompt: &str,
+        expanded: &crate::multimodal::ExpandedPrompt,
+        steps: i64,
+        cancel: Option<&AtomicBool>,
+        mut stream: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<TurnResult, String> {
+        let mut generated_text = String::new();
+        let (all_tokens, stats) = {
+            let mut capture = |chunk: &str| {
+                generated_text.push_str(chunk);
+                if let Some(cb) = stream.as_mut() {
+                    (**cb)(chunk);
+                }
+            };
+            self.generator
+                .run_expanded(expanded, steps, cancel, Some(&mut capture))?
+        };
+        Ok(TurnResult {
+            tokens: all_tokens,
+            generated_text,
+            stats,
+        })
+    }
+
     fn run_encoded(
         &mut self,
         tokens: &[i32],

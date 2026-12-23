@@ -58,7 +58,7 @@ use mantle_ops::cca::{
 use mantle_ops::elementwise::add;
 use mantle_ops::fastmath::{fast_exp, gelu_vec, sigmoid_vec, silu_vec};
 use mantle_ops::norm::rms_norm;
-use mantle_ops::rope::apply_rope;
+use mantle_ops::rope::{apply_mrope, apply_rope};
 use mantle_ops::routing::{select_routed_experts, select_top1_biased_softmax_with_skip};
 use mcf::{DType, E2M1_VALUES, ExpertFormat, e4m3_to_f32, e8m0_to_f32};
 use rayon::prelude::*;
@@ -412,6 +412,8 @@ const MAX_CPU_CHECKPOINTS: usize = 2;
 
 pub(crate) struct CpuCheckpoint {
     pub(crate) pos: usize,
+    pub(crate) rope_delta: isize,
+    pub(crate) multimodal_prefill_end: usize,
     pub(crate) short_conv: Vec<(usize, Vec<f32>)>,
     delta_net: Vec<(usize, Vec<f32>, Vec<f32>)>,
     mamba: Vec<(usize, Vec<f32>, Vec<f32>)>,
@@ -475,6 +477,8 @@ impl CpuCheckpoint {
 
         Self {
             pos: 0,
+            rope_delta: 0,
+            multimodal_prefill_end: 0,
             short_conv,
             delta_net,
             mamba,
@@ -624,6 +628,11 @@ pub struct Model {
     pub(crate) dims: Dims,
     pub(crate) scratch: Scratch,
     pub(crate) pos: usize,
+    /// Signed offset `next_rope_pos - kv_pos` applied to 1D decode RoPE after a
+    /// 3D MRoPE prefill.
+    pub(crate) rope_delta: isize,
+    /// Exclusive KV end position of the most recent multimodal MRoPE prefill.
+    pub(crate) multimodal_prefill_end: usize,
     checkpoints: Vec<CpuCheckpoint>,
     /// `[chunk,width]` buffers for the batched prefill path, sized once from
     /// the chunk capacity. `None` when batched prefill is disabled.
@@ -688,6 +697,8 @@ impl Model {
             dims,
             scratch,
             pos: 0,
+            rope_delta: 0,
+            multimodal_prefill_end: 0,
             checkpoints: Vec::new(),
             batch,
             max_batch,
@@ -800,7 +811,7 @@ impl Model {
 
     /// True when mid-history KV excision is supported on this model's caches.
     pub fn can_excise_kv(&self) -> bool {
-        !self.needs_checkpoint() && self.specache.is_none()
+        !self.needs_checkpoint() && self.specache.is_none() && self.rope_delta == 0
     }
 
     /// Excise KV rows `[cut_start, cut_end)` from every KV-owning attention layer
@@ -813,6 +824,12 @@ impl Model {
     pub fn excise_kv(&mut self, cut_start: usize, cut_end: usize) -> Result<usize, ForwardError> {
         use rayon::prelude::*;
 
+        if self.rope_delta != 0 {
+            return Err(ForwardError::Unsupported {
+                tensor: "excise_kv".to_string(),
+                message: "KV excision is not supported with non-zero MRoPE rope_delta".to_string(),
+            });
+        }
         if !self.can_excise_kv() {
             return Err(shape_error(
                 "excise_kv",
@@ -930,6 +947,8 @@ impl Model {
     /// first token of a new sequence.
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.rope_delta = 0;
+        self.multimodal_prefill_end = 0;
         self.checkpoints.clear();
         self.pending_block = None;
         if let Some(sc) = &mut self.specache {
@@ -1040,6 +1059,8 @@ impl Model {
 
         CpuCheckpoint {
             pos: self.pos,
+            rope_delta: self.rope_delta,
+            multimodal_prefill_end: self.multimodal_prefill_end,
             short_conv,
             delta_net,
             mamba,
@@ -1051,8 +1072,12 @@ impl Model {
     }
 
     fn restore_checkpoint(&mut self, idx: usize) -> usize {
+        let rope_delta = self.checkpoints[idx].rope_delta;
+        let multimodal_prefill_end = self.checkpoints[idx].multimodal_prefill_end;
         let pos = restore_layers(&mut self.instance.layers, &self.checkpoints[idx]);
         self.pos = pos;
+        self.rope_delta = rope_delta;
+        self.multimodal_prefill_end = multimodal_prefill_end;
         self.pending_block = None;
         self.checkpoints.truncate(idx + 1);
         if let Some(sc) = &mut self.specache {
@@ -1068,6 +1093,10 @@ impl Model {
     /// ring KV from that continuation instead of the current one.
     fn rewind_kv_only(&mut self, pos: usize) {
         self.pos = pos;
+        if pos == 0 {
+            self.rope_delta = 0;
+            self.multimodal_prefill_end = 0;
+        }
         self.pending_block = None;
         self.checkpoints.retain(|c| c.pos <= pos);
         if let Some(sc) = &mut self.specache {
@@ -1082,10 +1111,16 @@ impl Model {
             return None;
         }
         if !self.has_non_kv_state() && !self.has_wrapped_cache() {
+            if pos > 0 && self.rope_delta != 0 && pos < self.multimodal_prefill_end {
+                return None;
+            }
             self.rewind_kv_only(pos);
             return Some(pos);
         }
-        let idx = self.checkpoints.iter().rposition(|c| c.pos <= pos)?;
+        let idx = self.checkpoints.iter().rposition(|c| {
+            c.pos <= pos
+                && (c.pos == 0 || self.rope_delta == 0 || c.pos >= self.multimodal_prefill_end)
+        })?;
         Some(self.restore_checkpoint(idx))
     }
 
@@ -1096,12 +1131,19 @@ impl Model {
         if pos > self.pos {
             return false;
         }
+        if pos > 0 && self.rope_delta != 0 && pos < self.multimodal_prefill_end {
+            return false;
+        }
         if !self.has_non_kv_state() && !self.has_wrapped_cache() {
             self.rewind_kv_only(pos);
             return true;
         }
         if let Some(idx) = self.checkpoints.iter().rposition(|c| c.pos == pos) {
             self.restore_checkpoint(idx);
+            if pos == 0 {
+                self.rope_delta = 0;
+                self.multimodal_prefill_end = 0;
+            }
             return true;
         }
         false
@@ -1204,8 +1246,7 @@ impl Model {
         input: Option<&[f32]>,
         prefetch_engram: bool,
     ) -> Result<(), ForwardError> {
-        self.run_token_inner::<dyn TraceSink>(tok, None, input, false, prefetch_engram)?;
-        Ok(())
+        self.forward_token_no_logits_with_rope(tok, input, prefetch_engram, self.rope_delta, None)
     }
 
     /// One autoregressive step with optional pre-prefetched engram lookahead,
@@ -1216,8 +1257,38 @@ impl Model {
         tok: i32,
         input: Option<&[f32]>,
         prefetch_engram: bool,
+        rope_delta: isize,
+        pos_3d: Option<[usize; 3]>,
     ) -> Result<Vec<f32>, ForwardError> {
-        self.run_token_inner::<dyn TraceSink>(tok, None, input, true, prefetch_engram)
+        self.run_token_inner::<dyn TraceSink>(
+            tok,
+            None,
+            input,
+            true,
+            prefetch_engram,
+            rope_delta,
+            pos_3d,
+        )
+    }
+
+    pub(crate) fn forward_token_no_logits_with_rope(
+        &mut self,
+        tok: i32,
+        input: Option<&[f32]>,
+        prefetch_engram: bool,
+        rope_delta: isize,
+        pos_3d: Option<[usize; 3]>,
+    ) -> Result<(), ForwardError> {
+        self.run_token_inner::<dyn TraceSink>(
+            tok,
+            None,
+            input,
+            false,
+            prefetch_engram,
+            rope_delta,
+            pos_3d,
+        )?;
+        Ok(())
     }
 
     /// Advance the model through a prompt and return the logits of the final
@@ -1249,23 +1320,53 @@ impl Model {
         tokens: &[i32],
         embeds: &[Option<Vec<f32>>],
     ) -> Result<Vec<f32>, ForwardError> {
-        if embeds.len() != tokens.len() {
-            return Err(shape_error(
-                "prompt embeds",
-                format!("{} row(s) for {} token(s)", embeds.len(), tokens.len()),
+        validate_prompt_embeds(self.dims.hidden, tokens, embeds)?;
+        crate::prefill::prefill(self, tokens, Some(embeds))
+    }
+
+    /// Prefill a pre-expanded multimodal prompt, applying 3D MRoPE positions
+    /// when present and recording `rope_delta` for subsequent 1D decode steps.
+    pub fn prefill_multimodal(
+        &mut self,
+        prompt: &crate::multimodal::ExpandedPrompt,
+    ) -> Result<Vec<f32>, ForwardError> {
+        validate_prompt_embeds(self.dims.hidden, &prompt.tokens, &prompt.embeds)?;
+        if prompt.bidirectional_image_attn {
+            return Err(unsupported(
+                "prefill_multimodal",
+                "bidirectional image attention is not supported by this decoder",
             ));
         }
-        let hidden = self.dims.hidden;
-        for (index, row) in embeds.iter().enumerate() {
-            let Some(row) = row else { continue };
-            if row.len() != hidden {
+        if let Some(pos3d) = &prompt.positions_3d {
+            if pos3d.len() != prompt.tokens.len() {
                 return Err(shape_error(
-                    "prompt embeds",
-                    format!("row {index} is {} wide, want {hidden}", row.len()),
+                    "prompt positions_3d",
+                    format!(
+                        "{} position(s) for {} token(s)",
+                        pos3d.len(),
+                        prompt.tokens.len()
+                    ),
+                ));
+            }
+            if self.instance.mrope.is_none() {
+                return Err(unsupported(
+                    "prefill_multimodal",
+                    "prompt carries 3D MRoPE positions, but the loaded model has no mrope_section",
+                ));
+            }
+            if self.pos != 0 {
+                return Err(unsupported(
+                    "prefill_multimodal",
+                    "3D MRoPE multimodal prefill must start at position 0",
                 ));
             }
         }
-        crate::prefill::prefill(self, tokens, Some(embeds))
+        let logits = crate::prefill::prefill_multimodal(self, prompt)?;
+        if prompt.positions_3d.is_some() || prompt.rope_delta != 0 {
+            self.rope_delta = prompt.rope_delta;
+            self.multimodal_prefill_end = self.pos;
+        }
+        Ok(logits)
     }
 
     /// Whether a causal batch of `n` tokens would run the batched path.
@@ -1338,12 +1439,13 @@ impl Model {
         trace: Option<&mut T>,
         input: Option<&[f32]>,
     ) -> Result<Vec<f32>, ForwardError> {
-        self.run_token_inner(tok, trace, input, true, true)
+        self.run_token_inner(tok, trace, input, true, true, self.rope_delta, None)
     }
 
     /// The token loop. `trace` is the only capture switch: `None` costs one
     /// test per capture site and no other work. `want_logits` false skips the
     /// output norm and the vocabulary projection and returns an empty vector.
+    #[allow(clippy::too_many_arguments)]
     fn run_token_inner<T: TraceSink + ?Sized>(
         &mut self,
         tok: i32,
@@ -1351,6 +1453,8 @@ impl Model {
         input: Option<&[f32]>,
         want_logits: bool,
         prefetch_engram: bool,
+        rope_delta: isize,
+        pos_3d: Option<[usize; 3]>,
     ) -> Result<Vec<f32>, ForwardError> {
         if tok < 0 || tok as usize >= self.dims.vocab {
             return Err(ForwardError::TokenOutOfRange {
@@ -1391,7 +1495,15 @@ impl Model {
         {
             let _layers = profile::scope(Phase::Layers);
             for index in 0..self.instance.layers.len() {
-                self.decoder_layer(index, tok, pos, eps, trace.as_deref_mut())?;
+                self.decoder_layer(
+                    index,
+                    tok,
+                    pos,
+                    rope_delta,
+                    pos_3d,
+                    eps,
+                    trace.as_deref_mut(),
+                )?;
                 self.store_tap(index as i32);
                 if let Some(trace) = trace.as_deref_mut() {
                     trace.hidden_state(index as i32, self.residual_view());
@@ -1598,11 +1710,14 @@ impl Model {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decoder_layer<T: TraceSink + ?Sized>(
         &mut self,
         index: usize,
         tok: i32,
         pos: usize,
+        rope_delta: isize,
+        pos_3d: Option<[usize; 3]>,
         eps: f32,
         mut trace: Option<&mut T>,
     ) -> Result<(), ForwardError> {
@@ -1655,6 +1770,8 @@ impl Model {
                 self.specache.as_mut(),
                 index,
                 pos,
+                rope_delta,
+                pos_3d,
                 trace.as_deref_mut(),
             )?;
         } else if self.instance.layers[index].delta_net.is_some() {
@@ -1669,6 +1786,8 @@ impl Model {
                 self.specache.as_mut(),
                 index,
                 pos,
+                rope_delta,
+                pos_3d,
                 trace.as_deref_mut(),
             )?;
         }
@@ -2016,6 +2135,13 @@ impl crate::generate::Model for Model {
         embeds: &[Option<Vec<f32>>],
     ) -> Result<Vec<f32>, String> {
         Model::prefill_embeds(self, ids, embeds).map_err(|err| err.to_string())
+    }
+
+    fn prefill_multimodal(
+        &mut self,
+        prompt: &crate::multimodal::ExpandedPrompt,
+    ) -> Result<Vec<f32>, String> {
+        Model::prefill_multimodal(self, prompt).map_err(|err| err.to_string())
     }
 
     fn reset(&mut self) {
@@ -3079,6 +3205,7 @@ fn attn_params(instance: &Instance, index: usize) -> AttnParams {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attention<T: TraceSink + ?Sized>(
     instance: &mut Instance,
     scratch: &mut Scratch,
@@ -3086,6 +3213,8 @@ fn attention<T: TraceSink + ?Sized>(
     specache: Option<&mut crate::specache::SpecacheState>,
     index: usize,
     pos: usize,
+    rope_delta: isize,
+    pos_3d: Option<[usize; 3]>,
     mut trace: Option<&mut T>,
 ) -> Result<(), ForwardError> {
     let n_head = instance.head_count;
@@ -3266,23 +3395,49 @@ fn attention<T: TraceSink + ?Sized>(
         if params.apply_rope {
             let (inv_freq, rope_scale) = layer.rope(instance);
             if !inv_freq.is_empty() {
-                apply_rope_checked(
-                    &mut q[..q_dim],
-                    n_head,
-                    params.head_dim,
-                    pos,
-                    inv_freq,
-                    rope_scale,
-                )?;
-                if params.kv_idx == index {
-                    apply_rope_checked(
-                        &mut k[..kv_stride],
-                        params.kv_heads,
+                if let (Some(pos_thw), Some(spec)) = (pos_3d, instance.mrope.as_ref())
+                    && inv_freq.len() == spec.axis_map.len()
+                {
+                    apply_mrope_checked(
+                        &mut q[..q_dim],
+                        n_head,
                         params.head_dim,
-                        pos,
+                        pos_thw,
+                        inv_freq,
+                        &spec.axis_map,
+                        rope_scale,
+                    )?;
+                    if params.kv_idx == index {
+                        apply_mrope_checked(
+                            &mut k[..kv_stride],
+                            params.kv_heads,
+                            params.head_dim,
+                            pos_thw,
+                            inv_freq,
+                            &spec.axis_map,
+                            rope_scale,
+                        )?;
+                    }
+                } else {
+                    let rope_pos = effective_rope_pos(pos, rope_delta)?;
+                    apply_rope_checked(
+                        &mut q[..q_dim],
+                        n_head,
+                        params.head_dim,
+                        rope_pos,
                         inv_freq,
                         rope_scale,
                     )?;
+                    if params.kv_idx == index {
+                        apply_rope_checked(
+                            &mut k[..kv_stride],
+                            params.kv_heads,
+                            params.head_dim,
+                            rope_pos,
+                            inv_freq,
+                            rope_scale,
+                        )?;
+                    }
                 }
             }
         }
@@ -3686,6 +3841,42 @@ pub(crate) fn head_norm(
     Ok(())
 }
 
+fn validate_prompt_embeds(
+    hidden: usize,
+    tokens: &[i32],
+    embeds: &[Option<Vec<f32>>],
+) -> Result<(), ForwardError> {
+    if embeds.len() != tokens.len() {
+        return Err(shape_error(
+            "prompt embeds",
+            format!("{} row(s) for {} token(s)", embeds.len(), tokens.len()),
+        ));
+    }
+    for (index, row) in embeds.iter().enumerate() {
+        let Some(row) = row else { continue };
+        if row.len() != hidden {
+            return Err(shape_error(
+                "prompt embeds",
+                format!("row {index} is {} wide, want {hidden}", row.len()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn effective_rope_pos(kv_pos: usize, rope_delta: isize) -> Result<usize, ForwardError> {
+    if rope_delta == 0 {
+        return Ok(kv_pos);
+    }
+    let pos = (kv_pos as i128) + (rope_delta as i128);
+    usize::try_from(pos).map_err(|_| {
+        shape_error(
+            "rope",
+            format!("effective rope position {kv_pos} + ({rope_delta}) is out of range"),
+        )
+    })
+}
+
 pub(crate) fn apply_rope_checked(
     x: &mut [f32],
     heads: usize,
@@ -3694,19 +3885,54 @@ pub(crate) fn apply_rope_checked(
     inv_freq: &[f64],
     scale: f32,
 ) -> Result<(), ForwardError> {
+    validate_rope_args(x.len(), heads, head_dim, inv_freq.len())?;
+    apply_rope(x, heads, head_dim, pos, inv_freq, scale);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_mrope_checked(
+    x: &mut [f32],
+    heads: usize,
+    head_dim: usize,
+    pos_thw: [usize; 3],
+    inv_freq: &[f64],
+    axis_map: &[u8],
+    scale: f32,
+) -> Result<(), ForwardError> {
+    validate_rope_args(x.len(), heads, head_dim, inv_freq.len())?;
+    if axis_map.len() != inv_freq.len() {
+        return Err(shape_error(
+            "mrope",
+            format!(
+                "axis_map len {} does not match inv_freq len {}",
+                axis_map.len(),
+                inv_freq.len()
+            ),
+        ));
+    }
+    apply_mrope(x, heads, head_dim, pos_thw, inv_freq, axis_map, scale);
+    Ok(())
+}
+
+fn validate_rope_args(
+    x_len: usize,
+    heads: usize,
+    head_dim: usize,
+    half: usize,
+) -> Result<(), ForwardError> {
     if !head_dim.is_multiple_of(2) {
         return Err(shape_error("rope", format!("head_dim {head_dim} is odd")));
     }
-    if inv_freq.len() * 2 > head_dim {
+    if half * 2 > head_dim {
         return Err(shape_error(
             "rope",
-            format!("rotary half {} exceeds head_dim {head_dim}", inv_freq.len()),
+            format!("rotary half {half} exceeds head_dim {head_dim}"),
         ));
     }
-    if x.len() < heads * head_dim {
+    if x_len < heads * head_dim {
         return Err(shape_error("rope", "vector shorter than heads * head_dim"));
     }
-    apply_rope(x, heads, head_dim, pos, inv_freq, scale);
     Ok(())
 }
 
