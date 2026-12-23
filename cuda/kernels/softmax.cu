@@ -953,6 +953,15 @@ extern "C"
     out[idx] = f32_to_bf16(in[idx]);
   }
 
+  __global__ void convert_bf16_to_f32_kernel(const uint16_t *__restrict__ in,
+                                             float *__restrict__ out, int n)
+  {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= static_cast<size_t>(n))
+      return;
+    out[idx] = __uint_as_float(static_cast<uint32_t>(in[idx]) << 16);
+  }
+
   __global__ void argmax_rows_f32_kernel(const float *__restrict__ x, int n,
                                          int stride, int *__restrict__ out_idx)
   {
@@ -3691,6 +3700,18 @@ extern "C"
     const unsigned blocks =
         static_cast<unsigned>((static_cast<size_t>(n) + threads - 1) / threads);
     convert_f32_to_bf16_kernel<<<blocks, threads, 0, stream>>>(in, out, n);
+    return (int)cudaGetLastError();
+  }
+
+  int mantleCudaConvertBF16ToF32(const uint16_t *in, float *out, int n,
+                                 cudaStream_t stream)
+  {
+    if (!in || !out || n <= 0)
+      return cudaErrorInvalidValue;
+    const int threads = 256;
+    const unsigned blocks =
+        static_cast<unsigned>((static_cast<size_t>(n) + threads - 1) / threads);
+    convert_bf16_to_f32_kernel<<<blocks, threads, 0, stream>>>(in, out, n);
     return (int)cudaGetLastError();
   }
 

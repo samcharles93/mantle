@@ -544,6 +544,12 @@ unsafe extern "C" {
         n: i32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn mantleCudaConvertBF16ToF32(
+        input: *const u16,
+        out: *mut f32,
+        n: i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaSoftmaxRowsF32(
         data: *mut f32,
         rows: i32,

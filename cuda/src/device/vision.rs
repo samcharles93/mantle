@@ -4,9 +4,9 @@ use mantle_engine::vision::{Projector, VisionConfig, VisionTower, VisionTowerInn
 use super::prefill::{Gemm, GemmScratch};
 use super::*;
 use crate::{
-    add_bias_rows, add_vectors_n, gelu_exact_bias, gelu_tanh_bias, layer_norm_rows, rmsnorm_rows,
-    silu_mul_n, vision_add_pos_embed_bilinear, vision_attn_segments, vision_conv2d_gated,
-    vision_rope, vision_split_qkv_bias,
+    GemmShape, add_bias_rows, add_vectors_n, convert_bf16_to_f32_n, gelu_exact_bias,
+    gelu_tanh_bias, layer_norm_rows, rmsnorm_rows, silu_mul_n, vision_add_pos_embed_bilinear,
+    vision_attn_segments, vision_conv2d_gated, vision_rope, vision_split_qkv_bias,
 };
 
 pub(super) struct ProjectorWeights<M, V> {
@@ -322,10 +322,85 @@ fn alloc_gemm_scratch(
     })
 }
 
+struct VisionGemm<'a, 'b> {
+    gemm: &'a Gemm<'b>,
+    scratch: GemmScratch,
+    // Reused temporary F32 staging for DenseBf16 weights so ViT layers keep
+    // full F32 activations without doubling persistent weight VRAM.
+    f32_weight: Option<DeviceBuffer>,
+}
+
+impl<'a, 'b> VisionGemm<'a, 'b> {
+    fn new(
+        gemm: &'a Gemm<'b>,
+        patches: usize,
+        widest: usize,
+        max_bf16_weight_elems: usize,
+    ) -> Result<Self, DeviceError> {
+        let f32_weight = if max_bf16_weight_elems > 0 {
+            Some(gemm.cuda.alloc_f32(max_bf16_weight_elems)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            gemm,
+            scratch: alloc_gemm_scratch(gemm.cuda, patches, widest)?,
+            f32_weight,
+        })
+    }
+
+    fn project(
+        &mut self,
+        op: Op,
+        weight: &Resident,
+        x: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+        n: usize,
+    ) -> Result<(), DeviceError> {
+        if weight.layout == ResidentLayout::DenseBf16 {
+            self.scratch.reuse = Default::default();
+            let elems = weight
+                .rows
+                .checked_mul(weight.stride)
+                .ok_or_else(|| shape(&weight.name, "weight rows * stride overflow"))?;
+            let f32_buf = self.f32_weight.as_mut().ok_or_else(|| {
+                shape(
+                    &weight.name,
+                    "missing F32 staging buffer for DenseBf16 vision weight",
+                )
+            })?;
+            convert_bf16_to_f32_n(self.gemm.cuda, f32_buf, &weight.buffers.primary, elems)?;
+            let gemm_shape = GemmShape {
+                rows: weight.rows,
+                n,
+                cols: weight.cols,
+                stride: weight.stride,
+            };
+            self.gemm.blas.gemm_f32(out, f32_buf, x, gemm_shape)?;
+            return Ok(());
+        }
+        self.gemm.project(op, &mut self.scratch, weight, x, out, n)
+    }
+
+    fn project_again(
+        &mut self,
+        op: Op,
+        weight: &Resident,
+        x: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+        n: usize,
+    ) -> Result<(), DeviceError> {
+        if weight.layout == ResidentLayout::DenseBf16 {
+            return self.project(op, weight, x, out, n);
+        }
+        self.gemm
+            .project_again(op, &mut self.scratch, weight, x, out, n)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_projector_and_download(
-    gemm: &Gemm<'_>,
-    scratch: &mut GemmScratch,
+    vg: &mut VisionGemm<'_, '_>,
     cfg: &VisionConfig,
     projector: &ProjectorWeights<Resident, DeviceBuffer>,
     x: &DeviceBuffer,
@@ -336,7 +411,7 @@ fn run_projector_and_download(
     merged: usize,
     grids: &[[usize; 3]],
 ) -> Result<Vec<Vec<Vec<f32>>>, DeviceError> {
-    let cuda = gemm.cuda;
+    let cuda = vg.gemm.cuda;
     let h = cfg.hidden_size;
     let out_dim = cfg.text_hidden_size;
     let text = audio::extent("vision", merged, out_dim)?;
@@ -350,7 +425,7 @@ fn run_projector_and_download(
         patches,
         h,
     )?;
-    gemm.project(Op::Embed, scratch, &projector.linear1.0, normed, a, merged)?;
+    vg.project(Op::Embed, &projector.linear1.0, normed, a, merged)?;
     gelu_exact_bias(
         cuda,
         a,
@@ -358,7 +433,7 @@ fn run_projector_and_download(
         merged,
         cfg.projector_hidden_size,
     )?;
-    gemm.project(Op::Embed, scratch, &projector.linear2.0, a, b, merged)?;
+    vg.project(Op::Embed, &projector.linear2.0, a, b, merged)?;
     if let Some(bias) = &projector.linear2.1 {
         add_bias_rows(cuda, b, bias, merged, out_dim)?;
     }
@@ -383,6 +458,7 @@ pub(super) struct DeviceVisionTower {
     cfg: VisionConfig,
     pub(super) weights: DeviceVisionBody<Resident, DeviceBuffer>,
     inv_freq: Vec<f64>,
+    max_bf16_weight_elems: usize,
     pub(super) aux_bytes: usize,
     pub(super) aux_count: usize,
 }
@@ -400,9 +476,20 @@ impl DeviceVisionTower {
         super::validate_vision(tower)?;
         let mut aux_bytes = 0usize;
         let mut aux_count = 0usize;
+        let mut max_bf16_weight_elems = 0usize;
         let weights = map_vision_weights(
             tower,
-            |w| upload_weight(cuda, w, cache),
+            |w| {
+                let resident = upload_weight(cuda, w, cache)?;
+                if resident.layout == ResidentLayout::DenseBf16 {
+                    let elems = resident
+                        .rows
+                        .checked_mul(resident.stride)
+                        .ok_or_else(|| shape("vision", "BF16 weight element count overflow"))?;
+                    max_bf16_weight_elems = max_bf16_weight_elems.max(elems);
+                }
+                Ok(resident)
+            },
             |v| {
                 let buffer = cuda.alloc_from(v)?;
                 aux_bytes += buffer.byte_len();
@@ -414,6 +501,7 @@ impl DeviceVisionTower {
             cfg: tower.config().clone(),
             weights,
             inv_freq: tower.inv_freq().to_vec(),
+            max_bf16_weight_elems,
             aux_bytes,
             aux_count,
         })
@@ -512,7 +600,7 @@ impl DeviceVisionTower {
             .max(h * group)
             .max(cfg.projector_hidden_size)
             .max(cfg.text_hidden_size);
-        let mut scratch = alloc_gemm_scratch(cuda, patches, widest)?;
+        let mut vg = VisionGemm::new(gemm, patches, widest, self.max_bf16_weight_elems)?;
 
         let pixels_dev = cuda.alloc_from(pixel_values)?;
         let mut x = cuda.alloc_f32(hidden)?;
@@ -525,14 +613,7 @@ impl DeviceVisionTower {
         let mut key = cuda.alloc_f32(kv_len)?;
         let mut attended = cuda.alloc_f32(q_len)?;
 
-        gemm.project(
-            Op::Embed,
-            &mut scratch,
-            &w.patchifier,
-            &pixels_dev,
-            &mut a,
-            patches,
-        )?;
+        vg.project(Op::Embed, &w.patchifier, &pixels_dev, &mut a, patches)?;
         rmsnorm_rows(
             cuda,
             &mut x,
@@ -564,9 +645,9 @@ impl DeviceVisionTower {
                     q_norm,
                     k_norm,
                 } => {
-                    gemm.project(Op::QkvProj, &mut scratch, q, &normed, &mut a, patches)?;
-                    gemm.project_again(Op::QkvProj, &mut scratch, k, &normed, &mut b, patches)?;
-                    gemm.project_again(Op::QkvProj, &mut scratch, v, &normed, &mut c, patches)?;
+                    vg.project(Op::QkvProj, q, &normed, &mut a, patches)?;
+                    vg.project_again(Op::QkvProj, k, &normed, &mut b, patches)?;
+                    vg.project_again(Op::QkvProj, v, &normed, &mut c, patches)?;
                     rmsnorm_rows(
                         cuda,
                         &mut query,
@@ -618,28 +699,14 @@ impl DeviceVisionTower {
                         d,
                         1.0 / (d as f32).sqrt(),
                     )?;
-                    gemm.project(
-                        Op::OProj,
-                        &mut scratch,
-                        o,
-                        &attended,
-                        &mut projected,
-                        patches,
-                    )?;
+                    vg.project(Op::OProj, o, &attended, &mut projected, patches)?;
                 }
                 VisionOperator::Conv {
                     in_proj,
                     out_proj,
                     kernel,
                 } => {
-                    gemm.project(
-                        Op::RecurrentProj,
-                        &mut scratch,
-                        in_proj,
-                        &normed,
-                        &mut a,
-                        patches,
-                    )?;
+                    vg.project(Op::RecurrentProj, in_proj, &normed, &mut a, patches)?;
                     vision_conv2d_gated(
                         cuda,
                         &a,
@@ -655,14 +722,7 @@ impl DeviceVisionTower {
                         cfg.conv_kernel_size,
                         merge,
                     )?;
-                    gemm.project(
-                        Op::RecurrentProj,
-                        &mut scratch,
-                        out_proj,
-                        &b,
-                        &mut projected,
-                        patches,
-                    )?;
+                    vg.project(Op::RecurrentProj, out_proj, &b, &mut projected, patches)?;
                 }
             }
             add_vectors_n(cuda, &mut x, &projected, hidden)?;
@@ -675,37 +735,15 @@ impl DeviceVisionTower {
                 h,
                 patches,
             )?;
-            gemm.project(
-                Op::GateUp,
-                &mut scratch,
-                &layer.w1,
-                &normed,
-                &mut a,
-                patches,
-            )?;
-            gemm.project_again(
-                Op::GateUp,
-                &mut scratch,
-                &layer.w3,
-                &normed,
-                &mut b,
-                patches,
-            )?;
+            vg.project(Op::GateUp, &layer.w1, &normed, &mut a, patches)?;
+            vg.project_again(Op::GateUp, &layer.w3, &normed, &mut b, patches)?;
             silu_mul_n(cuda, &mut c, &a, &b, ffn)?;
-            gemm.project(
-                Op::Down,
-                &mut scratch,
-                &layer.w2,
-                &c,
-                &mut projected,
-                patches,
-            )?;
+            vg.project(Op::Down, &layer.w2, &c, &mut projected, patches)?;
             add_vectors_n(cuda, &mut x, &projected, hidden)?;
         }
 
         run_projector_and_download(
-            gemm,
-            &mut scratch,
+            &mut vg,
             cfg,
             &w.projector,
             &x,
@@ -754,7 +792,7 @@ impl DeviceVisionTower {
             .max(h * group)
             .max(cfg.projector_hidden_size)
             .max(cfg.text_hidden_size);
-        let mut scratch = alloc_gemm_scratch(cuda, patches, widest)?;
+        let mut vg = VisionGemm::new(gemm, patches, widest, self.max_bf16_weight_elems)?;
 
         let pixels_dev = cuda.alloc_from(pixel_values)?;
         let mut x = cuda.alloc_f32(hidden)?;
@@ -766,14 +804,7 @@ impl DeviceVisionTower {
         let mut attended = cuda.alloc_f32(hidden.max(text))?;
         let mut projected = cuda.alloc_f32(hidden)?;
 
-        gemm.project(
-            Op::Embed,
-            &mut scratch,
-            &w.patch_embed.0,
-            &pixels_dev,
-            &mut x,
-            patches,
-        )?;
+        vg.project(Op::Embed, &w.patch_embed.0, &pixels_dev, &mut x, patches)?;
         add_bias_rows(cuda, &mut x, &w.patch_embed.1, patches, h)?;
 
         let (tap_indices, tap_weights) =
@@ -818,14 +849,7 @@ impl DeviceVisionTower {
                 patches,
                 h,
             )?;
-            gemm.project(
-                Op::QkvProj,
-                &mut scratch,
-                &block.qkv.0,
-                &normed,
-                &mut qkv,
-                patches,
-            )?;
+            vg.project(Op::QkvProj, &block.qkv.0, &normed, &mut qkv, patches)?;
             vision_split_qkv_bias(
                 cuda,
                 &qkv,
@@ -870,14 +894,7 @@ impl DeviceVisionTower {
                 d,
                 scale,
             )?;
-            gemm.project(
-                Op::OProj,
-                &mut scratch,
-                &block.proj.0,
-                &attended,
-                &mut projected,
-                patches,
-            )?;
+            vg.project(Op::OProj, &block.proj.0, &attended, &mut projected, patches)?;
             add_bias_rows(cuda, &mut projected, &block.proj.1, patches, h)?;
             add_vectors_n(cuda, &mut x, &projected, hidden)?;
 
@@ -891,14 +908,7 @@ impl DeviceVisionTower {
                 patches,
                 h,
             )?;
-            gemm.project(
-                Op::GateUp,
-                &mut scratch,
-                &block.fc1.0,
-                &normed,
-                &mut qkv,
-                patches,
-            )?;
+            vg.project(Op::GateUp, &block.fc1.0, &normed, &mut qkv, patches)?;
             gelu_tanh_bias(
                 cuda,
                 &mut qkv,
@@ -906,21 +916,13 @@ impl DeviceVisionTower {
                 patches,
                 cfg.intermediate_size,
             )?;
-            gemm.project(
-                Op::Down,
-                &mut scratch,
-                &block.fc2.0,
-                &qkv,
-                &mut projected,
-                patches,
-            )?;
+            vg.project(Op::Down, &block.fc2.0, &qkv, &mut projected, patches)?;
             add_bias_rows(cuda, &mut projected, &block.fc2.1, patches, h)?;
             add_vectors_n(cuda, &mut x, &projected, hidden)?;
         }
 
         run_projector_and_download(
-            gemm,
-            &mut scratch,
+            &mut vg,
             cfg,
             &w.merger,
             &x,

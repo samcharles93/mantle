@@ -814,6 +814,37 @@ pub fn convert_f32_to_bf16_n(
     )
 }
 
+/// Converts the first `n` `bf16` raw bit elements of `input` to `f32` in `out`.
+pub fn convert_bf16_to_f32_n(
+    cuda: &Cuda,
+    out: &mut DeviceBuffer,
+    input: &DeviceBuffer,
+    n: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaConvertBF16ToF32";
+    if input.dtype() != DType::BF16 || out.dtype() != DType::F32 {
+        return Err(CudaError::invalid(
+            OP,
+            format!(
+                "expected BF16 input and F32 out, got {:?} -> {:?}",
+                input.dtype(),
+                out.dtype()
+            ),
+        ));
+    }
+    input.require_len(n, OP)?;
+    out.require_len(n, OP)?;
+    let n_cuda = dim(OP, "n", n)?;
+    let input_ptr: *const u16 = input.typed_ptr(DType::BF16, OP)?.cast();
+    let out_ptr = out.f32_ptr(OP)?;
+    // SAFETY: `input` holds at least `n` bf16 elements, `out` holds at least
+    // `n` f32 elements, and the stream is live.
+    check(
+        unsafe { ffi::mantleCudaConvertBF16ToF32(input_ptr, out_ptr, n_cuda, cuda.stream) },
+        OP,
+    )
+}
+
 /// Converts `n` `f32` elements to `bf16` raw bits.
 pub fn convert_f32_to_bf16(
     cuda: &Cuda,

@@ -4227,7 +4227,24 @@ fn write_temp_vision_mcf(
     tag: &str,
     size_tag: usize,
     cfg: mantle_engine::vision::VisionConfig,
-    mut specs: Vec<(&'static str, Vec<u64>, f32)>,
+    specs: Vec<(&'static str, Vec<u64>, f32)>,
+) -> (
+    mantle_engine::vision::VisionConfig,
+    mantle_engine::vision::VisionTower,
+) {
+    let owned = specs
+        .into_iter()
+        .map(|(n, s, sc)| (n.to_string(), s, sc))
+        .collect();
+    write_temp_vision_mcf_with_dtype(tag, size_tag, cfg, owned, ModelDType::F32)
+}
+
+fn write_temp_vision_mcf_with_dtype(
+    tag: &str,
+    size_tag: usize,
+    cfg: mantle_engine::vision::VisionConfig,
+    mut specs: Vec<(String, Vec<u64>, f32)>,
+    matrix_dtype: ModelDType,
 ) -> (
     mantle_engine::vision::VisionConfig,
     mantle_engine::vision::VisionTower,
@@ -4257,20 +4274,34 @@ fn write_temp_vision_mcf(
             sw.align(64).expect("align");
             let data_off = sw.current_abs_offset().expect("offset");
             let count: usize = shape.iter().map(|&d| d as usize).product();
-            let mut bytes = Vec::with_capacity(count * 4);
+            let use_bf16 = matrix_dtype == ModelDType::BF16
+                && shape.len() >= 2
+                && name != "model.visual.pos_embed.weight";
+            let dtype = if use_bf16 {
+                ModelDType::BF16
+            } else {
+                ModelDType::F32
+            };
+            let mut bytes = Vec::with_capacity(count * if use_bf16 { 2 } else { 4 });
             for i in 0..count {
                 let v = if shape.len() == 1 && name.ends_with(".weight") {
                     scale + 0.1 * ((i + seed) as f32 * 0.37).sin()
                 } else {
                     scale * ((i + seed) as f32 * 0.43).cos()
                 };
-                bytes.extend_from_slice(&v.to_le_bytes());
+                if use_bf16 {
+                    let bits = v.to_bits();
+                    let rounded = bits.wrapping_add(0x7FFF + ((bits >> 16) & 1));
+                    bytes.extend_from_slice(&((rounded >> 16) as u16).to_le_bytes());
+                } else {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
             }
             seed += count;
             sw.write_all(&bytes).expect("write");
             records.push(mcf::TensorIndexRecord {
-                name: name.to_string(),
-                dtype: ModelDType::F32,
+                name,
+                dtype,
                 shape,
                 shard_index: 0,
                 data_off,
@@ -4768,6 +4799,210 @@ fn qwen35_synthetic_head_dim_72_cuda_matches_cpu() {
     eprintln!("qwen35_head_dim_72: gpu_vs_cpu={diff:.2e} raster_disc={disc:.2e}");
     assert!(diff < 1e-5, "head_dim=72 residual {diff:.2e}");
     assert!(disc > 1e-2, "head_dim=72 discrimination {disc:.2e}");
+}
+
+#[test]
+fn qwen35_bf16_vision_tower_cuda_matches_cpu() {
+    let _guard = mantle_testkit::gpu_lock();
+    let Ok(cuda) = Cuda::new() else {
+        return;
+    };
+    use mantle_engine::vision::{VisionConfig, VisionTowerKind};
+    use mantle_ops::vision::PreprocessConfig;
+
+    let hidden = 64usize;
+    let intermediate = 128usize;
+    let heads = 4usize;
+    let head_dim = 16usize;
+    let depth = 6usize;
+    let patch_size = 4usize;
+    let temporal = 2usize;
+    let merge = 2usize;
+    let num_pos = 16usize;
+    let patch_dim = 3 * temporal * patch_size * patch_size;
+    let proj_hidden = hidden * merge * merge;
+    let text_hidden = 48usize;
+
+    let cfg = VisionConfig {
+        kind: VisionTowerKind::Qwen35,
+        hidden_size: hidden,
+        intermediate_size: intermediate,
+        num_layers: depth,
+        num_heads: heads,
+        num_kv_heads: heads,
+        head_dim,
+        norm_eps: 1e-6,
+        rope_theta: 10000.0,
+        conv_kernel_size: 0,
+        num_position_embeddings: num_pos,
+        layer_types: vec!["full_attention".to_string(); depth],
+        projector_hidden_size: proj_hidden,
+        projector_layer_norm_eps: 1e-6,
+        projector_bias: true,
+        downsample_factor: merge,
+        text_hidden_size: text_hidden,
+        image_token_id: 60,
+        video_token_id: 61,
+        vision_start_token_id: 58,
+        vision_end_token_id: 59,
+        video_fps: 2.0,
+        uses_mrope: true,
+        collapse_video_wrapper: true,
+        preprocess: PreprocessConfig {
+            in_channels: 3,
+            patch_size,
+            merge_size: merge,
+            temporal_patch: temporal,
+            image_mean: vec![0.5; 3],
+            image_std: vec![0.5; 3],
+            rescale_factor: 1.0 / 255.0,
+            min_pixels: 64,
+            max_pixels: 16384,
+            video_min_pixels: 64,
+            video_max_pixels: 16384,
+        },
+    };
+    let mut specs = vec![
+        (
+            "model.visual.patch_embed.proj.weight".to_string(),
+            vec![
+                hidden as u64,
+                3,
+                temporal as u64,
+                patch_size as u64,
+                patch_size as u64,
+            ],
+            0.08,
+        ),
+        (
+            "model.visual.patch_embed.proj.bias".to_string(),
+            vec![hidden as u64],
+            0.02,
+        ),
+        (
+            "model.visual.pos_embed.weight".to_string(),
+            vec![num_pos as u64, hidden as u64],
+            2.0,
+        ),
+    ];
+    for l in 0..depth {
+        let p = format!("model.visual.blocks.{l}");
+        specs.extend([
+            (format!("{p}.norm1.weight"), vec![hidden as u64], 1.0),
+            (format!("{p}.norm1.bias"), vec![hidden as u64], 0.03),
+            (
+                format!("{p}.attn.qkv.weight"),
+                vec![(3 * hidden) as u64, hidden as u64],
+                0.08,
+            ),
+            (
+                format!("{p}.attn.qkv.bias"),
+                vec![(3 * hidden) as u64],
+                0.02,
+            ),
+            (
+                format!("{p}.attn.proj.weight"),
+                vec![hidden as u64, hidden as u64],
+                0.12,
+            ),
+            (format!("{p}.attn.proj.bias"), vec![hidden as u64], -0.02),
+            (format!("{p}.norm2.weight"), vec![hidden as u64], 1.0),
+            (format!("{p}.norm2.bias"), vec![hidden as u64], -0.03),
+            (
+                format!("{p}.mlp.linear_fc1.weight"),
+                vec![intermediate as u64, hidden as u64],
+                0.12,
+            ),
+            (
+                format!("{p}.mlp.linear_fc1.bias"),
+                vec![intermediate as u64],
+                0.04,
+            ),
+            (
+                format!("{p}.mlp.linear_fc2.weight"),
+                vec![hidden as u64, intermediate as u64],
+                0.12,
+            ),
+            (
+                format!("{p}.mlp.linear_fc2.bias"),
+                vec![hidden as u64],
+                -0.02,
+            ),
+        ]);
+    }
+    specs.extend([
+        (
+            "model.visual.merger.norm.weight".to_string(),
+            vec![hidden as u64],
+            1.0,
+        ),
+        (
+            "model.visual.merger.norm.bias".to_string(),
+            vec![hidden as u64],
+            0.02,
+        ),
+        (
+            "model.visual.merger.linear_fc1.weight".to_string(),
+            vec![proj_hidden as u64, proj_hidden as u64],
+            0.5,
+        ),
+        (
+            "model.visual.merger.linear_fc1.bias".to_string(),
+            vec![proj_hidden as u64],
+            0.02,
+        ),
+        (
+            "model.visual.merger.linear_fc2.weight".to_string(),
+            vec![text_hidden as u64, proj_hidden as u64],
+            0.5,
+        ),
+        (
+            "model.visual.merger.linear_fc2.bias".to_string(),
+            vec![text_hidden as u64],
+            -0.02,
+        ),
+    ]);
+
+    let (_cfg, cpu_tower) =
+        write_temp_vision_mcf_with_dtype("qwen35-bf16", depth, cfg, specs, ModelDType::BF16);
+    let blas = crate::Blas::new(&cuda).expect("blas");
+    let mut cache = std::collections::HashMap::new();
+    let gpu_tower =
+        super::vision::DeviceVisionTower::upload(&cuda, &cpu_tower, &mut cache).expect("upload");
+    assert!(
+        matches!(
+            &gpu_tower.weights,
+            super::vision::DeviceVisionBody::Qwen35(q)
+                if matches!(q.patch_embed.0.layout, super::ResidentLayout::DenseBf16)
+        ),
+        "expected DenseBf16 vision weights on device"
+    );
+    let gemm = super::prefill::Gemm::new(&cuda, &blas, super::MmaTerms::default());
+
+    let grids = [[1, 4, 6]];
+    let patches = 24usize;
+    let pixels: Vec<f32> = (0..patches * patch_dim)
+        .map(|i| ((i as f32) * 0.17).sin() * 1.5)
+        .collect();
+    let raster = permute_blocks_to_raster(&pixels, patch_dim, 1, 4, 6, merge);
+
+    let cpu_out = flat_3d(&cpu_tower.encode(&pixels, &grids).expect("cpu bf16"));
+    let gpu_out = flat_3d(&gpu_tower.encode(&gemm, &pixels, &grids).expect("gpu bf16"));
+    let bad_out = flat_3d(&gpu_tower.encode(&gemm, &raster, &grids).expect("bad bf16"));
+    let diff = mantle_testkit::max_abs_diff_checked(&gpu_out, &cpu_out, "bf16 gpu vs cpu");
+    let disc = mantle_testkit::max_abs_diff_checked(&bad_out, &cpu_out, "bf16 raster vs cpu");
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    for (&a, &b) in gpu_out.iter().zip(&cpu_out) {
+        let (af, bf) = (f64::from(a), f64::from(b));
+        dot += af * bf;
+        na += af * af;
+        nb += bf * bf;
+    }
+    let cos = dot / (na.sqrt() * nb.sqrt());
+    eprintln!("qwen35_bf16_vision: gpu_vs_cpu={diff:.2e} cos={cos:.8} raster_disc={disc:.2e}");
+    assert!(diff < 1e-4, "BF16 vision residual {diff:.2e}");
+    assert!(cos > 0.99999, "BF16 vision cosine {cos:.8}");
+    assert!(disc > 1e-2, "BF16 vision discrimination {disc:.2e}");
 }
 
 #[test]
