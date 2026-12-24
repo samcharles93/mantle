@@ -176,14 +176,9 @@ pub fn describe_open(path: &Path, file: &File, hf_bytes: &[u8]) -> (ModelInfo, H
     };
     let mut info = file_info(path, total_size);
     let hf = parse_hf_config(hf_bytes);
-    let raw: serde_json::Value = serde_json::from_slice(hf_bytes).unwrap_or_default();
     info.arch = crate::text::sanitize_terminal(&hf.model_type, false).into_owned();
-    info.vision = raw.get("vision_config").is_some_and(|v| !v.is_null());
-    info.audio = raw
-        .get("audio_encoder_config")
-        .is_some_and(|v| !v.is_null())
-        || raw.get("audio_config").is_some_and(|v| !v.is_null())
-        || file.section(SectionType::AUDIO_TOKENIZER).is_some();
+    info.vision = hf.has_vision;
+    info.audio = hf.has_audio || file.section(SectionType::AUDIO_TOKENIZER).is_some();
     info.max_context = u64::try_from(hf.max_position).unwrap_or(0);
     let head_dim = match hf.head_dim {
         0 if hf.head_count > 0 => hf.hidden_size / hf.head_count,
@@ -548,5 +543,35 @@ mod tests {
             menu.choose(&mut "\n2\n".as_bytes(), &mut Vec::new()),
             Ok(Choice::One(1))
         );
+    }
+
+    #[test]
+    fn describe_open_normalizes_mistral5_params_json() {
+        let dir =
+            std::env::temp_dir().join(format!("mantle-catalog-mistral5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("Mistral-5-Nano.mcf");
+        let raw = include_bytes!("../../testdata/mistral5/params-nano.json");
+        {
+            let out = std::fs::File::create(&path).expect("create");
+            let mut writer = mcf::Writer::new(out).expect("writer");
+            writer
+                .write_section(SectionType::HF_CONFIG_JSON, 1, raw)
+                .expect("config");
+            writer.finalise().expect("finalise");
+        }
+        let file = File::open(&path).expect("open mcf");
+        let (info, hf) = describe_open(&path, &file, raw);
+        assert_eq!(info.arch, "mistral_large5");
+        assert!(info.vision);
+        assert!(!info.audio);
+        assert_eq!(info.max_context, 1_048_576);
+        assert_eq!(info.kv_bytes_per_token, 40 * 256 * 8);
+        assert_eq!(hf.model_type, "mistral_large5");
+        assert_eq!(hf.hidden_size, 3072);
+        assert_eq!(hf.num_layers, 40);
+        assert!(hf.has_vision);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

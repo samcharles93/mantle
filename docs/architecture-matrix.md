@@ -32,3 +32,4 @@
 | `nemotron_labs_sigma_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Dense `encoder.*` backbone + diffusion head (block sampler in `diffusion`) |
 | `zaya_spec` | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | CCA + EDA top-1 skip MoE + self-speculative diffusion (`zaya_diffusion`, CPU token path) |
 | `muse_glimmer_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Sliding + full NoPE + attn gate + `post_norm_eps` + scaleless embed/QK norm |
+| `mistral5_spec` | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | Config/spec/inventory only (wide residual + GDP + DSA + latent shortcut MoE); no forward yet |

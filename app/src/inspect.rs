@@ -450,6 +450,8 @@ pub(crate) struct HfConfigSummary {
     pub(crate) rope_low: f64,
     pub(crate) rope_high: f64,
     pub(crate) rope_attn: f64,
+    pub(crate) has_vision: bool,
+    pub(crate) has_audio: bool,
 }
 
 fn any_string(v: Option<&Value>) -> String {
@@ -469,7 +471,11 @@ pub(crate) fn parse_hf_config(raw: &[u8]) -> HfConfigSummary {
     if raw.is_empty() {
         return HfConfigSummary::default();
     }
-    let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(raw) else {
+    let Ok(mut value) = serde_json::from_slice::<Value>(raw) else {
+        return HfConfigSummary::default();
+    };
+    let _ = mantle_engine::params_to_config(&mut value);
+    let Value::Object(root) = value else {
         return HfConfigSummary::default();
     };
     let text_cfg = root.get("text_config").and_then(Value::as_object);
@@ -505,6 +511,11 @@ pub(crate) fn parse_hf_config(raw: &[u8]) -> HfConfigSummary {
         vocab_size: any_int(get("vocab_size")),
         rms_norm_eps: any_float(get("rms_norm_eps")),
         rope_theta: any_float(get("rope_theta")),
+        has_vision: root.get("vision_config").is_some_and(|v| !v.is_null()),
+        has_audio: root
+            .get("audio_encoder_config")
+            .is_some_and(|v| !v.is_null())
+            || root.get("audio_config").is_some_and(|v| !v.is_null()),
         ..HfConfigSummary::default()
     };
 
@@ -1231,5 +1242,26 @@ mod tests {
             listing_text.contains("(quant info parse error:"),
             "{listing_text}"
         );
+    }
+
+    #[test]
+    fn parse_hf_config_normalizes_mistral5_params_json() {
+        let raw = include_bytes!("../../testdata/mistral5/params-nano.json");
+        let summary = parse_hf_config(raw);
+        assert_eq!(summary.model_type, "mistral_large5");
+        assert_eq!(
+            summary.architectures,
+            vec!["MistralLarge5ForConditionalGeneration"]
+        );
+        assert_eq!(summary.hidden_size, 3072);
+        assert_eq!(summary.intermediate, 12288);
+        assert_eq!(summary.num_layers, 40);
+        assert_eq!(summary.head_count, 16);
+        assert_eq!(summary.kv_heads, 1);
+        assert_eq!(summary.head_dim, 256);
+        assert_eq!(summary.vocab_size, 262144);
+        assert_eq!(summary.max_position, 1_048_576);
+        assert!(summary.has_vision);
+        assert!(!summary.has_audio);
     }
 }

@@ -260,6 +260,7 @@ pub fn load_model_with_config(
 ) -> Result<Instance, LoadError> {
     let mut cfg = load_hf_config_bytes(config_json)?;
     let spec = detect_arch(&mut cfg)?;
+    ensure_supported_arch(&spec)?;
     validate_spec_inventory(model, &cfg, &spec)?;
     load_opened_model(model, cfg, spec, None, max_context, opts)
 }
@@ -316,6 +317,7 @@ fn finish_open_container(
     let config_json = primary.section_data_bounded(section, max_cfg)?;
     let mut cfg = load_hf_config_bytes(config_json)?;
     let spec = detect_arch(&mut cfg)?;
+    ensure_supported_arch(&spec)?;
     validate_spec_inventory(&model, &cfg, &spec)?;
     let layer_configs = if spec.inventory.is_some() {
         resolve_layer_configs(&cfg, &spec)?

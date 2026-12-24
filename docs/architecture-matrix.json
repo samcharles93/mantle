@@ -26,5 +26,6 @@
   {"spec":"afmoe_spec","arch":"afmoe","cpu_prefill":true,"cpu_cb":true,"cpu_lookup":true,"cuda_prefill":true,"cuda_cb":true,"cuda_graphs":true,"mtp":false,"notes":"`fused_q_gate` + MoE"},
   {"spec":"nemotron_labs_sigma_spec","arch":"nemotron_labs_sigma","cpu_prefill":true,"cpu_cb":true,"cpu_lookup":true,"cuda_prefill":true,"cuda_cb":true,"cuda_graphs":true,"mtp":false,"notes":"Dense `encoder.*` backbone + diffusion head (block sampler in `diffusion`)"},
   {"spec":"zaya_spec","arch":"zaya","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":false,"cuda_cb":false,"cuda_graphs":false,"mtp":false,"notes":"CCA + EDA top-1 skip MoE + self-speculative diffusion (`zaya_diffusion`, CPU token path)"},
-  {"spec":"muse_glimmer_spec","arch":"muse_glimmer","cpu_prefill":true,"cpu_cb":true,"cpu_lookup":true,"cuda_prefill":true,"cuda_cb":true,"cuda_graphs":true,"mtp":false,"notes":"Sliding + full NoPE + attn gate + `post_norm_eps` + scaleless embed/QK norm"}
+  {"spec":"muse_glimmer_spec","arch":"muse_glimmer","cpu_prefill":true,"cpu_cb":true,"cpu_lookup":true,"cuda_prefill":true,"cuda_cb":true,"cuda_graphs":true,"mtp":false,"notes":"Sliding + full NoPE + attn gate + `post_norm_eps` + scaleless embed/QK norm"},
+  {"spec":"mistral5_spec","arch":"mistral_large5","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":false,"cuda_cb":false,"cuda_graphs":false,"mtp":false,"notes":"Config/spec/inventory only (wide residual + GDP + DSA + latent shortcut MoE); no forward yet"}
 ]

@@ -6,7 +6,7 @@
 
 use crate::arch::HFConfig;
 
-/// How a source stores NVFP4 expert codes.
+/// How a source stores packed 4-bit expert codes (NVFP4 or MXFP4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TensorWidth {
     /// One element per slot: dense checkpoints, and every MCF container (the
@@ -14,6 +14,9 @@ pub enum TensorWidth {
     Logical,
     /// Two NVFP4 codes per byte, as a safetensors checkpoint stores them.
     Nvfp4Packed,
+    /// Two MXFP4 codes per byte, as NemoChonk's `experts.*.w*.weight` tensors
+    /// store them, with one UE8M0 scale per 32 elements.
+    Mxfp4Packed,
 }
 
 /// One layer's attention widths, as the loader resolved them from the config.
