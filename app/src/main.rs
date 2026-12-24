@@ -2949,7 +2949,7 @@ mod tests {
             "--tools",
             "coding",
             "--decide-url",
-            "http://127.0.0.1:8080/v1/decisions",
+            "http://127.0.0.1:6268/v1/decisions",
             "--decide-threshold",
             "0.65",
             "m.mcf",
@@ -2958,7 +2958,7 @@ mod tests {
         let _cfg = resolve_agent_config(&custom).expect("custom decide config");
         assert_eq!(
             custom.decide_url.as_deref(),
-            Some("http://127.0.0.1:8080/v1/decisions")
+            Some("http://127.0.0.1:6268/v1/decisions")
         );
         assert!((custom.decide_threshold - 0.65).abs() < 1e-6);
 

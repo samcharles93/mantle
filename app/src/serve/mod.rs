@@ -39,6 +39,9 @@ pub(crate) const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum WebSocket message/audio buffer size (`2 MiB`, used by `realtime`).
 pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 
+/// Default listen port (`MANT` on a telephone keypad).
+pub(crate) const DEFAULT_SERVE_PORT: u16 = 6268;
+
 /// Maximum consecutive ports probed above the default port when `--port` is unset.
 const MAX_PORT_SCAN: u16 = 100;
 
@@ -50,7 +53,7 @@ pub(crate) struct ServeArgs {
     pub host: String,
 
     /// Listen port
-    #[arg(long, default_value_t = 8080, help_heading = "Server")]
+    #[arg(long, default_value_t = DEFAULT_SERVE_PORT, help_heading = "Server")]
     pub port: u16,
 
     /// Directory of .mcf models
@@ -2479,6 +2482,18 @@ mod tests {
 
             server.shutdown().await;
         });
+    }
+
+    #[test]
+    fn serve_args_defaults_to_mantle_port() {
+        #[derive(clap::Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            serve: ServeArgs,
+        }
+        let parsed = <Wrap as clap::Parser>::parse_from(["mantle"]);
+        assert_eq!(parsed.serve.host, "127.0.0.1");
+        assert_eq!(parsed.serve.port, 6268);
     }
 
     #[test]
