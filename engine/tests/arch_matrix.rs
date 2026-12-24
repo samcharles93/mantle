@@ -34,6 +34,7 @@ use mcf::DType;
 enum Profile {
     Dense,
     RingKv,
+    RingKvEmbedNorm,
     ShortConv,
     DeltaNet,
     QsaDeltaNet,
@@ -103,7 +104,7 @@ fn entries() -> Vec<Entry> {
             spec_fn: "qwen4_moe_spec",
             spec: qwen4_moe_spec,
             profile: Profile::QsaDeltaNet,
-            notes: "`delta_net` + `qsa_indexer` + `ngram_embed`",
+            notes: "`delta_net` + `qsa_indexer` + `ngram_embed` (CPU & CUDA CB supported)",
         },
         Entry {
             spec_fn: "qwen4_mtp_spec",
@@ -222,8 +223,8 @@ fn entries() -> Vec<Entry> {
         Entry {
             spec_fn: "muse_glimmer_spec",
             spec: muse_glimmer_spec,
-            profile: Profile::RingKv,
-            notes: "Sliding + full NoPE + attn gate + `post_norm_eps` + scaleless embed/QK norm",
+            profile: Profile::RingKvEmbedNorm,
+            notes: "Sliding + full NoPE + attn gate + `post_norm_eps` + scaleless embed/QK norm (CPU only; CUDA rejects `embedding_norm`)",
         },
         Entry {
             spec_fn: "mistral5_spec",
@@ -268,7 +269,7 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
     let ffn = 32usize;
     let vocab = 32usize;
     let max_ctx = 64usize;
-    let window = if matches!(profile, Profile::RingKv) {
+    let window = if matches!(profile, Profile::RingKv | Profile::RingKvEmbedNorm) {
         16
     } else {
         0
@@ -456,6 +457,7 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
         }
         Profile::Dense
         | Profile::RingKv
+        | Profile::RingKvEmbedNorm
         | Profile::FusedQGate
         | Profile::InklingLooped
         | Profile::PredictionBlock
@@ -554,7 +556,8 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
             vec![layer]
         },
         max_context: max_ctx,
-        embedding_norm: None,
+        embedding_norm: matches!(profile, Profile::RingKvEmbedNorm)
+            .then(|| norm_vec("embedding_norm", hidden)),
         input_affine: None,
         attention_residual_output_query: None,
         message_queries: None,
@@ -628,7 +631,10 @@ fn evaluate_all() -> Vec<Row> {
             let cuda_prefill = (is_decoder
                 && !matches!(
                     entry.profile,
-                    Profile::Mamba | Profile::ZayaCca | Profile::Unsupported
+                    Profile::Mamba
+                        | Profile::ZayaCca
+                        | Profile::RingKvEmbedNorm
+                        | Profile::Unsupported
                 ))
                 || matches!(entry.profile, Profile::InklingLooped);
             let cuda_cb = matches!(
@@ -637,12 +643,16 @@ fn evaluate_all() -> Vec<Row> {
                     | Profile::RingKv
                     | Profile::ShortConv
                     | Profile::DeltaNet
+                    | Profile::QsaDeltaNet
                     | Profile::FusedQGate
             );
             let cuda_graphs = (is_decoder
                 && !matches!(
                     entry.profile,
-                    Profile::Mamba | Profile::ZayaCca | Profile::Unsupported
+                    Profile::Mamba
+                        | Profile::ZayaCca
+                        | Profile::RingKvEmbedNorm
+                        | Profile::Unsupported
                 ))
                 || matches!(entry.profile, Profile::InklingLooped);
             let mtp = spec.prediction.is_some()

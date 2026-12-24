@@ -11,7 +11,7 @@
 | `qwen3_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Dense attention-only (retiring) |
 | `qwen35_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | `delta_net` + `fused_q_gate` |
 | `qwen35_moe_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | `delta_net` + `fused_q_gate` + MoE (CPU & CUDA CB supported) |
-| `qwen4_moe_spec` | [x] | [x] | [x] | [x] | [ ] | [x] | [x] | `delta_net` + `qsa_indexer` + `ngram_embed` |
+| `qwen4_moe_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [x] | `delta_net` + `qsa_indexer` + `ngram_embed` (CPU & CUDA CB supported) |
 | `qwen4_mtp_spec` | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [x] | Prediction block (not a standalone decoder) |
 | `falcon_h1_spec` | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | `mamba` + attention |
 | `minicpm5_moe_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Attention + routed MoE |
@@ -31,5 +31,5 @@
 | `afmoe_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | `fused_q_gate` + MoE |
 | `nemotron_labs_sigma_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Dense `encoder.*` backbone + diffusion head (block sampler in `diffusion`) |
 | `zaya_spec` | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | CCA + EDA top-1 skip MoE + self-speculative diffusion (`zaya_diffusion`, CPU token path) |
-| `muse_glimmer_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Sliding + full NoPE + attn gate + `post_norm_eps` + scaleless embed/QK norm |
+| `muse_glimmer_spec` | [x] | [x] | [x] | [ ] | [ ] | [ ] | [ ] | Sliding + full NoPE + attn gate + `post_norm_eps` + scaleless embed/QK norm (CPU only; CUDA rejects `embedding_norm`) |
 | `mistral5_spec` | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | Config/spec/inventory only (wide residual + GDP + DSA + latent shortcut MoE); no forward yet |

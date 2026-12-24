@@ -1566,6 +1566,8 @@ namespace
   constexpr int DECODE_MODE_Q8_FAST = 1;
   constexpr int DECODE_MODE_FP4_FAST = 2;
   constexpr int DECODE_MODE_GENERAL = 3;
+  constexpr int DECODE_MODE_F16_SPARSE = 4;
+  constexpr int DECODE_MODE_Q8_SPARSE = 5;
 
   __device__ __forceinline__ void unpack_f16x8(const uint4 raw, float (&dst)[8])
   {
@@ -1614,12 +1616,16 @@ namespace
   __launch_bounds__(ATTN_DECODE_WARPS * WARP_SIZE, 4)
   __global__ void attention_decode_split_kernel(const AttnDecodeArgs args)
   {
-    const AttnDecodeArgs a = MODE == DECODE_MODE_GENERAL ? selected_row(args) : args;
+    constexpr bool SPARSE =
+        (MODE == DECODE_MODE_F16_SPARSE || MODE == DECODE_MODE_Q8_SPARSE);
+    const AttnDecodeArgs a =
+        (MODE == DECODE_MODE_GENERAL || SPARSE) ? selected_row(args) : args;
     constexpr int W = ATTN_DECODE_WARPS;
     constexpr int SLOTS = WARP_SIZE / LPP;
     constexpr int STRIDE_POS = W * SLOTS;
     constexpr bool FAST = (MODE != DECODE_MODE_GENERAL);
-    constexpr bool FAST_Q8 = (MODE == DECODE_MODE_Q8_FAST);
+    constexpr bool FAST_Q8 =
+        (MODE == DECODE_MODE_Q8_FAST || MODE == DECODE_MODE_Q8_SPARSE);
     constexpr bool FAST_FP4 = (MODE == DECODE_MODE_FP4_FAST);
     // Keep up to 4 heads of Q in registers when NV == 1 (all heads for GH <= 4,
     // 3 of 5 for Granite F16 GH == 5 with heads 3..4 in bank-conflict-free
@@ -1627,7 +1633,7 @@ namespace
     // general modes carry extra scale/address state, so wider groups stage Q in
     // shared memory to guarantee zero register spills across all fast paths.
     constexpr int Q_REG_HEADS =
-        (MODE == DECODE_MODE_F16_FAST)
+        (MODE == DECODE_MODE_F16_FAST || MODE == DECODE_MODE_F16_SPARSE)
             ? ((NV == 1 && GH <= 4) ? GH
                : (NV == 1 && GH == 5) ? 3
                : (GH * NV <= 4) ? GH
@@ -1823,8 +1829,9 @@ namespace
 
       if constexpr (!FAST_Q8 && !FAST_FP4)
       {
-        const size_t base_off = static_cast<size_t>(t) * a.kv_stride + head_off +
-                                (NV == 1 ? dim0[0] : 0);
+        const size_t head_dim_off = head_off + (NV == 1 ? dim0[0] : 0);
+        const size_t base_off =
+            SPARSE ? 0 : (static_cast<size_t>(t) * a.kv_stride + head_dim_off);
         const uint16_t *k_ptr = a.cache_k_f16 + base_off;
         const uint16_t *v_ptr = a.cache_v_f16 + base_off;
 
@@ -1837,6 +1844,14 @@ namespace
 
         if (full_iters > 0)
         {
+          if constexpr (SPARSE)
+          {
+            const size_t off0 =
+                static_cast<size_t>(__ldg(a.selected_pos + t)) * a.kv_stride +
+                head_dim_off;
+            k_ptr = a.cache_k_f16 + off0;
+            v_ptr = a.cache_v_f16 + off0;
+          }
           uint4 kraw[NV];
           load_k_f16(k_ptr, kraw);
           for (int iter = 0; iter < full_iters; iter++)
@@ -1907,10 +1922,26 @@ namespace
               }
             }
 
-            k_ptr += row_step;
-            v_ptr += row_step;
-            if (iter + 1 < full_iters)
-              load_k_f16(k_ptr, kraw);
+            if constexpr (SPARSE)
+            {
+              if (iter + 1 < full_iters)
+              {
+                const int next_cp =
+                    __ldg(a.selected_pos + t + (iter + 1) * STRIDE_POS);
+                const size_t next_off =
+                    static_cast<size_t>(next_cp) * a.kv_stride + head_dim_off;
+                k_ptr = a.cache_k_f16 + next_off;
+                v_ptr = a.cache_v_f16 + next_off;
+                load_k_f16(k_ptr, kraw);
+              }
+            }
+            else
+            {
+              k_ptr += row_step;
+              v_ptr += row_step;
+              if (iter + 1 < full_iters)
+                load_k_f16(k_ptr, kraw);
+            }
 
 #pragma unroll
             for (int r = 0; r < NV; r++)
@@ -1931,6 +1962,14 @@ namespace
 
         if (t <= hi)
         {
+          if constexpr (SPARSE)
+          {
+            const size_t tail_off =
+                static_cast<size_t>(__ldg(a.selected_pos + t)) * a.kv_stride +
+                head_dim_off;
+            k_ptr = a.cache_k_f16 + tail_off;
+            v_ptr = a.cache_v_f16 + tail_off;
+          }
           uint4 kraw[NV];
           uint4 vraw[NV];
           load_k_f16(k_ptr, kraw);
@@ -2015,10 +2054,12 @@ namespace
       }
       else if constexpr (FAST_Q8)
       {
-        const size_t base_off = static_cast<size_t>(t) * a.kv_stride + head_off +
-                                (NV == 1 ? dim0[0] : 0);
+        const size_t head_dim_off = head_off + (NV == 1 ? dim0[0] : 0);
+        const size_t base_off =
+            SPARSE ? 0 : (static_cast<size_t>(t) * a.kv_stride + head_dim_off);
         const size_t scale_step = static_cast<size_t>(STRIDE_POS) * scale_stride;
-        const size_t scale_base0 = static_cast<size_t>(t) * scale_stride;
+        const size_t scale_base0 =
+            SPARSE ? 0 : (static_cast<size_t>(t) * scale_stride);
         const int8_t *k_ptr = a.cache_k_q8 + base_off;
         const int8_t *v_ptr = a.cache_v_q8 + base_off;
         const float *ks_ptr = a.cache_k_scales + scale_base0;
@@ -2041,6 +2082,17 @@ namespace
 
         if (full_iters > 0)
         {
+          if constexpr (SPARSE)
+          {
+            const int cp0 = __ldg(a.selected_pos + t);
+            const size_t off0 =
+                static_cast<size_t>(cp0) * a.kv_stride + head_dim_off;
+            const size_t sb0 = static_cast<size_t>(cp0) * scale_stride;
+            k_ptr = a.cache_k_q8 + off0;
+            v_ptr = a.cache_v_q8 + off0;
+            ks_ptr = a.cache_k_scales + sb0;
+            vs_ptr = a.cache_v_scales + sb0;
+          }
           uint2 kraw[NV];
           float kscale[NV];
           load_q8(k_ptr, ks_ptr, kraw, kscale);
@@ -2113,12 +2165,32 @@ namespace
               }
             }
 
-            k_ptr += row_step;
-            v_ptr += row_step;
-            ks_ptr += scale_step;
-            vs_ptr += scale_step;
-            if (iter + 1 < full_iters)
-              load_q8(k_ptr, ks_ptr, kraw, kscale);
+            if constexpr (SPARSE)
+            {
+              if (iter + 1 < full_iters)
+              {
+                const int next_cp =
+                    __ldg(a.selected_pos + t + (iter + 1) * STRIDE_POS);
+                const size_t next_off =
+                    static_cast<size_t>(next_cp) * a.kv_stride + head_dim_off;
+                const size_t next_sb =
+                    static_cast<size_t>(next_cp) * scale_stride;
+                k_ptr = a.cache_k_q8 + next_off;
+                v_ptr = a.cache_v_q8 + next_off;
+                ks_ptr = a.cache_k_scales + next_sb;
+                vs_ptr = a.cache_v_scales + next_sb;
+                load_q8(k_ptr, ks_ptr, kraw, kscale);
+              }
+            }
+            else
+            {
+              k_ptr += row_step;
+              v_ptr += row_step;
+              ks_ptr += scale_step;
+              vs_ptr += scale_step;
+              if (iter + 1 < full_iters)
+                load_q8(k_ptr, ks_ptr, kraw, kscale);
+            }
 
 #pragma unroll
             for (int r = 0; r < NV; r++)
@@ -2139,6 +2211,17 @@ namespace
 
         if (t <= hi)
         {
+          if constexpr (SPARSE)
+          {
+            const int tail_cp = __ldg(a.selected_pos + t);
+            const size_t tail_off =
+                static_cast<size_t>(tail_cp) * a.kv_stride + head_dim_off;
+            const size_t tail_sb = static_cast<size_t>(tail_cp) * scale_stride;
+            k_ptr = a.cache_k_q8 + tail_off;
+            v_ptr = a.cache_v_q8 + tail_off;
+            ks_ptr = a.cache_k_scales + tail_sb;
+            vs_ptr = a.cache_v_scales + tail_sb;
+          }
           uint2 kraw[NV];
           float kscale[NV];
           uint2 vraw[NV];
@@ -3947,6 +4030,8 @@ extern "C"
                             static_cast<unsigned>(head_groups), grid.z);
       const bool linear_plain = a.ring == 0 && a.selected_pos == nullptr &&
                                 a.rel_states == nullptr && a.softcap <= 0.0f;
+      const bool sparse_plain = a.ring == 0 && a.selected_pos != nullptr &&
+                                a.rel_states == nullptr && a.softcap <= 0.0f;
       const int mode =
           (linear_plain && a.use_q8_k == KV_MODE_F16 && a.use_q8_v == KV_MODE_F16)
               ? DECODE_MODE_F16_FAST
@@ -3954,30 +4039,44 @@ extern "C"
               ? DECODE_MODE_Q8_FAST
           : (linear_plain && a.use_q8_k == KV_MODE_FP4 && a.use_q8_v == KV_MODE_FP4)
               ? DECODE_MODE_FP4_FAST
+          : (sparse_plain && a.use_q8_k == KV_MODE_F16 && a.use_q8_v == KV_MODE_F16)
+              ? DECODE_MODE_F16_SPARSE
+          : (sparse_plain && a.use_q8_k == KV_MODE_Q8 && a.use_q8_v == KV_MODE_Q8)
+              ? DECODE_MODE_Q8_SPARSE
               : DECODE_MODE_GENERAL;
-#define MANTLE_SPLIT_DISPATCH(LPP, NV, GH_VAL)                                  \
-  do                                                                            \
-  {                                                                             \
-    if (mode == DECODE_MODE_F16_FAST)                                           \
-      (void)mantle_launch_pdl(                                                  \
-          stream, split_grid, block, 0,                                         \
-          attention_decode_split_kernel<LPP, NV, GH_VAL, DECODE_MODE_F16_FAST>, \
-          split);                                                               \
-    else if (mode == DECODE_MODE_Q8_FAST)                                       \
-      (void)mantle_launch_pdl(                                                  \
-          stream, split_grid, block, 0,                                         \
-          attention_decode_split_kernel<LPP, NV, GH_VAL, DECODE_MODE_Q8_FAST>,  \
-          split);                                                               \
-    else if (mode == DECODE_MODE_FP4_FAST)                                      \
-      (void)mantle_launch_pdl(                                                  \
-          stream, split_grid, block, 0,                                         \
-          attention_decode_split_kernel<LPP, NV, GH_VAL, DECODE_MODE_FP4_FAST>, \
-          split);                                                               \
-    else                                                                        \
-      (void)mantle_launch_pdl(                                                  \
-          stream, split_grid, block, 0,                                         \
-          attention_decode_split_kernel<LPP, NV, GH_VAL, DECODE_MODE_GENERAL>,  \
-          split);                                                               \
+#define MANTLE_SPLIT_DISPATCH(LPP, NV, GH_VAL)                                    \
+  do                                                                              \
+  {                                                                               \
+    if (mode == DECODE_MODE_F16_FAST)                                             \
+      (void)mantle_launch_pdl(                                                    \
+          stream, split_grid, block, 0,                                           \
+          attention_decode_split_kernel<LPP, NV, GH_VAL, DECODE_MODE_F16_FAST>,   \
+          split);                                                                 \
+    else if (mode == DECODE_MODE_Q8_FAST)                                         \
+      (void)mantle_launch_pdl(                                                    \
+          stream, split_grid, block, 0,                                           \
+          attention_decode_split_kernel<LPP, NV, GH_VAL, DECODE_MODE_Q8_FAST>,    \
+          split);                                                                 \
+    else if (mode == DECODE_MODE_FP4_FAST)                                        \
+      (void)mantle_launch_pdl(                                                    \
+          stream, split_grid, block, 0,                                           \
+          attention_decode_split_kernel<LPP, NV, GH_VAL, DECODE_MODE_FP4_FAST>,   \
+          split);                                                                 \
+    else if (mode == DECODE_MODE_F16_SPARSE)                                      \
+      (void)mantle_launch_pdl(                                                    \
+          stream, split_grid, block, 0,                                           \
+          attention_decode_split_kernel<LPP, NV, GH_VAL, DECODE_MODE_F16_SPARSE>, \
+          split);                                                                 \
+    else if (mode == DECODE_MODE_Q8_SPARSE)                                       \
+      (void)mantle_launch_pdl(                                                    \
+          stream, split_grid, block, 0,                                           \
+          attention_decode_split_kernel<LPP, NV, GH_VAL, DECODE_MODE_Q8_SPARSE>,  \
+          split);                                                                 \
+    else                                                                          \
+      (void)mantle_launch_pdl(                                                    \
+          stream, split_grid, block, 0,                                           \
+          attention_decode_split_kernel<LPP, NV, GH_VAL, DECODE_MODE_GENERAL>,    \
+          split);                                                                 \
   } while (0)
       if (vectors == 8)
       {

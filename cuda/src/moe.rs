@@ -3860,6 +3860,36 @@ fn weighted_reduce_batch(
 /// Token tile width shared with `QD_MOE_TILE_M` and `NE_MOE_TILE_M`.
 const MOE_BATCH_TILE_M: usize = 8;
 
+/// Token tile width shared with `QD_MOE_MMA_BN` for INT8 Tensor Core table MoE.
+const TABLE_MMA_TILE_M: usize = 32;
+
+/// True when `moe_table_grouped_mma_kernel` can execute both `gate_up` and
+/// `down` for `experts_layout` on this device (`sm_80+`, uniform format per
+/// projection, 32-column aligned, and 64-row aligned for split gate/up).
+fn table_grouped_use_mma(
+    cuda: &Cuda,
+    experts_layout: &TableExpertLayout,
+    width: usize,
+    hidden: usize,
+) -> bool {
+    if !crate::quant_batch_mma_supported(cuda)
+        || !hidden.is_multiple_of(32)
+        || !width.is_multiple_of(32)
+    {
+        return false;
+    }
+    match experts_layout {
+        TableExpertLayout::Stacked { gate_up, down, .. } => {
+            gate_up.format_hint() >= 0 && down.format_hint() >= 0
+        }
+        TableExpertLayout::Separate { down, .. } => {
+            width.is_multiple_of(64)
+                && experts_layout.gate_up_format_hint() >= 0
+                && down.format_hint() >= 0
+        }
+    }
+}
+
 /// Token tile width shared with `NE_MMA_BN` for BF16 Tensor Core MMA kernels.
 const NATIVE_MMA_TILE_N: usize = 32;
 
@@ -3921,19 +3951,10 @@ struct GroupedPlan {
 }
 
 /// Groups valid `(token, slot)` assignments by `expert_id` via counting sort
-/// and splits each active expert's range into tiles of up to [`MOE_BATCH_TILE_M`].
+/// and splits each active expert's range into tiles of up to `tile_m`.
 ///
 /// Packs `[tile_expert, tile_offset, tile_len, sorted_tokens, sorted_slots]`
 /// into `host.plan` for one small H2D upload.
-fn build_expert_groups(
-    host: &mut HostGroupScratch,
-    n_tokens: usize,
-    top_k: usize,
-    experts: usize,
-) -> GroupedPlan {
-    build_expert_groups_tiled(host, n_tokens, top_k, experts, MOE_BATCH_TILE_M)
-}
-
 fn build_expert_groups_tiled(
     host: &mut HostGroupScratch,
     n_tokens: usize,
@@ -4339,7 +4360,9 @@ fn launch_table_grouped_gate_up<'a>(
     experts_c: i32,
     hidden_c: i32,
     x_bpr_c: i32,
+    use_mma: bool,
 ) -> Result<(&'a TableExpertMatrix, TableGateUpLayout), CudaError> {
+    let gu_hint = experts_layout.gate_up_format_hint();
     match experts_layout {
         TableExpertLayout::Separate { gate, up, down } => {
             let rows_c = dim(op, "intermediate", width)?;
@@ -4348,28 +4371,54 @@ fn launch_table_grouped_gate_up<'a>(
             // floats on a live stream.
             check(
                 unsafe {
-                    ffi::mantleCudaMoeTableGroupedDp4a(
-                        gate.q.u8_const(op)?,
-                        gate.scales.u16_const(op)?,
-                        gate.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
-                        up.q.u8_const(op)?,
-                        up.scales.u16_const(op)?,
-                        up.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
-                        ptrs.tile_expert,
-                        ptrs.tile_offset,
-                        ptrs.tile_len,
-                        ptrs.sorted_tokens,
-                        std::ptr::null(),
-                        xq,
-                        xs,
-                        gate_out,
-                        rows_c,
-                        num_tiles_c,
-                        experts_c,
-                        hidden_c,
-                        x_bpr_c,
-                        cuda.stream,
-                    )
+                    if use_mma {
+                        ffi::mantleCudaMoeTableGroupedMma(
+                            gate.q.u8_const(op)?,
+                            gate.scales.u16_const(op)?,
+                            gate.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                            up.q.u8_const(op)?,
+                            up.scales.u16_const(op)?,
+                            up.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                            ptrs.tile_expert,
+                            ptrs.tile_offset,
+                            ptrs.tile_len,
+                            ptrs.sorted_tokens,
+                            std::ptr::null(),
+                            xq,
+                            xs,
+                            gate_out,
+                            rows_c,
+                            num_tiles_c,
+                            experts_c,
+                            hidden_c,
+                            x_bpr_c,
+                            gu_hint,
+                            cuda.stream,
+                        )
+                    } else {
+                        ffi::mantleCudaMoeTableGroupedDp4a(
+                            gate.q.u8_const(op)?,
+                            gate.scales.u16_const(op)?,
+                            gate.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                            up.q.u8_const(op)?,
+                            up.scales.u16_const(op)?,
+                            up.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                            ptrs.tile_expert,
+                            ptrs.tile_offset,
+                            ptrs.tile_len,
+                            ptrs.sorted_tokens,
+                            std::ptr::null(),
+                            xq,
+                            xs,
+                            gate_out,
+                            rows_c,
+                            num_tiles_c,
+                            experts_c,
+                            hidden_c,
+                            x_bpr_c,
+                            cuda.stream,
+                        )
+                    }
                 },
                 op,
             )?;
@@ -4386,37 +4435,139 @@ fn launch_table_grouped_gate_up<'a>(
             // floats on a live stream.
             check(
                 unsafe {
-                    ffi::mantleCudaMoeTableGroupedDp4a(
-                        gate_up.q.u8_const(op)?,
-                        gate_up.scales.u16_const(op)?,
-                        gate_up
-                            .desc
-                            .u8_const(op)?
-                            .cast::<ffi::QuantTableExpertDesc>(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        ptrs.tile_expert,
-                        ptrs.tile_offset,
-                        ptrs.tile_len,
-                        ptrs.sorted_tokens,
-                        std::ptr::null(),
-                        xq,
-                        xs,
-                        gate_out,
-                        rows_c,
-                        num_tiles_c,
-                        experts_c,
-                        hidden_c,
-                        x_bpr_c,
-                        cuda.stream,
-                    )
+                    if use_mma {
+                        ffi::mantleCudaMoeTableGroupedMma(
+                            gate_up.q.u8_const(op)?,
+                            gate_up.scales.u16_const(op)?,
+                            gate_up
+                                .desc
+                                .u8_const(op)?
+                                .cast::<ffi::QuantTableExpertDesc>(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            ptrs.tile_expert,
+                            ptrs.tile_offset,
+                            ptrs.tile_len,
+                            ptrs.sorted_tokens,
+                            std::ptr::null(),
+                            xq,
+                            xs,
+                            gate_out,
+                            rows_c,
+                            num_tiles_c,
+                            experts_c,
+                            hidden_c,
+                            x_bpr_c,
+                            gu_hint,
+                            cuda.stream,
+                        )
+                    } else {
+                        ffi::mantleCudaMoeTableGroupedDp4a(
+                            gate_up.q.u8_const(op)?,
+                            gate_up.scales.u16_const(op)?,
+                            gate_up
+                                .desc
+                                .u8_const(op)?
+                                .cast::<ffi::QuantTableExpertDesc>(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            ptrs.tile_expert,
+                            ptrs.tile_offset,
+                            ptrs.tile_len,
+                            ptrs.sorted_tokens,
+                            std::ptr::null(),
+                            xq,
+                            xs,
+                            gate_out,
+                            rows_c,
+                            num_tiles_c,
+                            experts_c,
+                            hidden_c,
+                            x_bpr_c,
+                            cuda.stream,
+                        )
+                    }
                 },
                 op,
             )?;
             Ok((down, *layout))
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_table_grouped_down(
+    cuda: &Cuda,
+    op: &'static str,
+    down: &TableExpertMatrix,
+    ptrs: &PlanPtrs,
+    act_xq: *const i8,
+    act_xs: *const f32,
+    expert_out: *mut f32,
+    hidden_c: i32,
+    num_tiles_c: i32,
+    experts_c: i32,
+    width_c: i32,
+    act_bpr_c: i32,
+    use_mma: bool,
+) -> Result<(), CudaError> {
+    // SAFETY: `down` covers `[experts, hidden, width]`, `act_xq`/`act_xs` hold
+    // contiguous grouped rows, and `expert_out` holds `n * top_k * hidden`.
+    check(
+        unsafe {
+            if use_mma {
+                ffi::mantleCudaMoeTableGroupedMma(
+                    down.q.u8_const(op)?,
+                    down.scales.u16_const(op)?,
+                    down.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    ptrs.tile_expert,
+                    ptrs.tile_offset,
+                    ptrs.tile_len,
+                    std::ptr::null(),
+                    ptrs.sorted_slots,
+                    act_xq,
+                    act_xs,
+                    expert_out,
+                    hidden_c,
+                    num_tiles_c,
+                    experts_c,
+                    width_c,
+                    act_bpr_c,
+                    down.format_hint(),
+                    cuda.stream,
+                )
+            } else {
+                ffi::mantleCudaMoeTableGroupedDp4a(
+                    down.q.u8_const(op)?,
+                    down.scales.u16_const(op)?,
+                    down.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    ptrs.tile_expert,
+                    ptrs.tile_offset,
+                    ptrs.tile_len,
+                    std::ptr::null(),
+                    ptrs.sorted_slots,
+                    act_xq,
+                    act_xs,
+                    expert_out,
+                    hidden_c,
+                    num_tiles_c,
+                    experts_c,
+                    width_c,
+                    act_bpr_c,
+                    cuda.stream,
+                )
+            }
+        },
+        op,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4515,9 +4666,15 @@ fn routed_table_chunk(
         );
     }
 
+    let use_mma = table_grouped_use_mma(cuda, experts_layout, width, hidden);
+    let tile_m = if use_mma {
+        TABLE_MMA_TILE_M
+    } else {
+        MOE_BATCH_TILE_M
+    };
     host.indices.resize(n * top_k, 0);
     bufs.indices.download_i32_prefix(cuda, &mut host.indices)?;
-    let grouped = build_expert_groups(host, n, top_k, experts);
+    let grouped = build_expert_groups_tiled(host, n, top_k, experts, tile_m);
 
     if grouped.num_tiles > 0 {
         bufs.plan.upload_i32_prefix(cuda, &host.plan)?;
@@ -4565,6 +4722,7 @@ fn routed_table_chunk(
             experts_c,
             hidden_c,
             x_bpr_c,
+            use_mma,
         )?;
 
         let width_c = dim(OP, "width", width)?;
@@ -4609,34 +4767,20 @@ fn routed_table_chunk(
             OP,
         )?;
 
-        // SAFETY: `down` covers `[experts, hidden, width]`, `act_xq`/`act_xs`
-        // hold `total_active` contiguous rows, and `expert_out` holds `n * top_k * hidden`.
-        check(
-            unsafe {
-                ffi::mantleCudaMoeTableGroupedDp4a(
-                    down.q.u8_const(OP)?,
-                    down.scales.u16_const(OP)?,
-                    down.desc.u8_const(OP)?.cast::<ffi::QuantTableExpertDesc>(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    ptrs.tile_expert,
-                    ptrs.tile_offset,
-                    ptrs.tile_len,
-                    std::ptr::null(),
-                    ptrs.sorted_slots,
-                    bufs.act_xq.i8_const(OP)?,
-                    bufs.act_xs.f32_const(OP)?,
-                    bufs.expert_out.f32_ptr(OP)?,
-                    hidden_c,
-                    num_tiles_c,
-                    experts_c,
-                    width_c,
-                    act_bpr_c,
-                    cuda.stream,
-                )
-            },
+        launch_table_grouped_down(
+            cuda,
             OP,
+            down,
+            &ptrs,
+            bufs.act_xq.i8_const(OP)?,
+            bufs.act_xs.f32_const(OP)?,
+            bufs.expert_out.f32_ptr(OP)?,
+            hidden_c,
+            num_tiles_c,
+            experts_c,
+            width_c,
+            act_bpr_c,
+            use_mma,
         )?;
     }
 
@@ -5109,7 +5253,13 @@ fn routed_table_pooled_chunk(
         None => None,
     };
     let mut device_part = || -> Result<(), CudaError> {
-        let grouped = build_expert_groups(host, n, top_k, experts);
+        let use_mma = table_grouped_use_mma(cuda, pool.layout(), width, hidden);
+        let tile_m = if use_mma {
+            TABLE_MMA_TILE_M
+        } else {
+            MOE_BATCH_TILE_M
+        };
+        let grouped = build_expert_groups_tiled(host, n, top_k, experts, tile_m);
         if grouped.num_tiles == 0 {
             return weighted_reduce_batch(
                 cuda,
@@ -5145,7 +5295,7 @@ fn routed_table_pooled_chunk(
                 if c > 0 {
                     ids.push(e);
                     rows += c;
-                    tiles += c.div_ceil(MOE_BATCH_TILE_M);
+                    tiles += c.div_ceil(tile_m);
                 }
             }
             let (tile_off, row_off) = (tile0, row0);
@@ -5248,6 +5398,7 @@ fn routed_table_pooled_chunk(
                 experts_c,
                 hidden_c,
                 x_bpr_c,
+                use_mma,
             )?;
             let act_xq = bufs.act_xq.i8_ptr(OP)?;
             let act_xs = bufs.act_xs.f32_ptr(OP)?;
@@ -5288,35 +5439,20 @@ fn routed_table_pooled_chunk(
                 },
                 OP,
             )?;
-            // SAFETY: `down` covers `[experts, hidden, width]`, the quantised
-            // activations sit at `0..chunk.rows`, and `sorted_slots` scatters into
-            // `expert_out` (`n * top_k * hidden`).
-            check(
-                unsafe {
-                    ffi::mantleCudaMoeTableGroupedDp4a(
-                        down.q.u8_const(OP)?,
-                        down.scales.u16_const(OP)?,
-                        down.desc.u8_const(OP)?.cast::<ffi::QuantTableExpertDesc>(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        ptrs.tile_expert,
-                        ptrs.tile_offset,
-                        ptrs.tile_len,
-                        std::ptr::null(),
-                        ptrs.sorted_slots,
-                        act_xq,
-                        act_xs,
-                        bufs.expert_out.f32_ptr(OP)?,
-                        hidden_c,
-                        num_tiles_c,
-                        experts_c,
-                        width_c,
-                        act_bpr_c,
-                        cuda.stream,
-                    )
-                },
+            launch_table_grouped_down(
+                cuda,
                 OP,
+                down,
+                &ptrs,
+                act_xq,
+                act_xs,
+                bufs.expert_out.f32_ptr(OP)?,
+                hidden_c,
+                num_tiles_c,
+                experts_c,
+                width_c,
+                act_bpr_c,
+                use_mma,
             )?;
             if let Some(transfer) = transfer_slot.as_mut() {
                 transfer.record_compute_done(chunk.bank, cuda.stream)?;

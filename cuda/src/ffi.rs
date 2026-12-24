@@ -946,6 +946,30 @@ unsafe extern "C" {
         blocks_per_row: i32,
         stream: CudaStream,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMoeTableGroupedMma(
+        q_gate: *const u8,
+        scales_gate: *const u16,
+        desc_gate: *const QuantTableExpertDesc,
+        q_up: *const u8,
+        scales_up: *const u16,
+        desc_up: *const QuantTableExpertDesc,
+        tile_expert: *const i32,
+        tile_offset: *const i32,
+        tile_len: *const i32,
+        in_indices: *const i32,
+        out_indices: *const i32,
+        xq: *const i8,
+        xs: *const f32,
+        y: *mut f32,
+        rows: i32,
+        num_tiles: i32,
+        num_experts: i32,
+        cols: i32,
+        blocks_per_row: i32,
+        format_hint: i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaQuantMatVecTableBatch(
         q_data: *const u8,
         scales_bf16: *const u16,

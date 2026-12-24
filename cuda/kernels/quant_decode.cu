@@ -2,6 +2,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include "mma_utils.h"
 #include "pdl.h"
 #include "q8_dot.h"
 #include "quant_act.h"
@@ -2246,5 +2247,368 @@ extern "C" int mantleCudaMoeTableGroupedDp4a(
       qGate, scalesGate, descGate, qUp, scalesUp, descUp, tileExpert,
       tileOffset, tileLen, inIndices, outIndices, xq, xs, y, rows, numTiles,
       numExperts, cols, blocksPerRow);
+  return (int)cudaGetLastError();
+}
+
+#define QD_MOE_MMA_BM 64
+#define QD_MOE_MMA_BN 32
+#define QD_MOE_MMA_BK 64
+#define QD_MOE_MMA_KB 2
+#define QD_MOE_MMA_THREADS 128
+#define QD_MOE_MMA_NI (QD_MOE_MMA_BN / 8)
+
+struct MoeMmaRawBlock {
+  uint4 a;
+  uint4 b;
+  uint16_t s;
+};
+
+template <typename Format>
+__device__ __forceinline__ MoeMmaRawBlock
+moe_mma_load_block(const uint8_t *__restrict__ wrow,
+                   const uint16_t *__restrict__ srow, int gb, int gshift) {
+  MoeMmaRawBlock r;
+  r.a = Format::half16(wrow, gb, 0);
+  r.b = Format::half16(wrow, gb, 1);
+  r.s = __ldg(srow + (gb >> gshift));
+  return r;
+}
+
+template <>
+__device__ __forceinline__ MoeMmaRawBlock
+moe_mma_load_block<Nq4Format>(const uint8_t *__restrict__ wrow,
+                              const uint16_t *__restrict__ srow, int gb,
+                              int gshift) {
+  MoeMmaRawBlock r;
+  r.a = __ldg(
+      reinterpret_cast<const uint4 *>(wrow + static_cast<size_t>(gb) * 16));
+  r.b = make_uint4(0, 0, 0, 0);
+  r.s = __ldg(srow + (gb >> gshift));
+  return r;
+}
+
+template <typename Format>
+__device__ __forceinline__ void
+moe_mma_unpack_block(const MoeMmaRawBlock &r, float &scale, uint4 &lo,
+                     uint4 &hi) {
+  scale = Format::scale_f32(r.s);
+  lo = r.a;
+  hi = r.b;
+}
+
+template <>
+__device__ __forceinline__ void
+moe_mma_unpack_block<Nq4Format>(const MoeMmaRawBlock &r, float &scale,
+                                uint4 &lo, uint4 &hi) {
+  scale = table_bf16_to_f32(r.s);
+  nq4_levels8(r.a.x, lo.x, lo.y);
+  nq4_levels8(r.a.y, lo.z, lo.w);
+  nq4_levels8(r.a.z, hi.x, hi.y);
+  nq4_levels8(r.a.w, hi.z, hi.w);
+}
+
+// INT8 Tensor Core (sm_80+ m16n8k32) expert-grouped level-table matmul.
+// Each 4-warp CTA computes a 64-row x up-to-32-token tile for one expert with
+// 2-stage cp.async activation pipelining and register-prefetched weight decode.
+template <typename Format>
+__global__ void __launch_bounds__(QD_MOE_MMA_THREADS)
+    moe_table_grouped_mma_kernel(
+        const uint8_t *__restrict__ qGate,
+        const uint16_t *__restrict__ scalesGate,
+        const QuantTableExpertDesc *__restrict__ descGate,
+        const uint8_t *__restrict__ qUp,
+        const uint16_t *__restrict__ scalesUp,
+        const QuantTableExpertDesc *__restrict__ descUp,
+        const int *__restrict__ tileExpert, const int *__restrict__ tileOffset,
+        const int *__restrict__ tileLen, const int *__restrict__ inIndices,
+        const int *__restrict__ outIndices, const int8_t *__restrict__ xq,
+        const float *__restrict__ xsScale, float *__restrict__ y, int rows,
+        int numTiles, int numExperts, int cols, int blocksPerRow) {
+#if __CUDA_ARCH__ >= 800
+  __shared__ size_t sXqOff[QD_MOE_MMA_BN];
+  __shared__ size_t sXsOff[QD_MOE_MMA_BN];
+  __shared__ int sOutRow[QD_MOE_MMA_BN];
+  __shared__ __align__(16) int8_t ws[2][QD_MOE_MMA_BM][QD_MOE_MMA_BK];
+  __shared__ __align__(16) int8_t xs[2][QD_MOE_MMA_BN][QD_MOE_MMA_BK];
+  __shared__ float wsc[2][QD_MOE_MMA_BM][QD_MOE_MMA_KB];
+  __shared__ float xss[2][QD_MOE_MMA_BN / 2][QD_MOE_MMA_KB][2];
+
+  const int tile = blockIdx.y;
+  if (tile >= numTiles)
+    return;
+  const int eid = tileExpert[tile];
+  const int p0 = tileOffset[tile];
+  const int m = tileLen[tile];
+  if (eid < 0 || eid >= numExperts || m <= 0 || m > QD_MOE_MMA_BN)
+    return;
+
+  const int tid = threadIdx.x;
+  if (tid < m) {
+    const int p = p0 + tid;
+    const size_t ir = static_cast<size_t>(inIndices ? inIndices[p] : p);
+    sXqOff[tid] = ir * static_cast<size_t>(blocksPerRow) * QD_BLOCK;
+    sXsOff[tid] = ir * static_cast<size_t>(blocksPerRow);
+    sOutRow[tid] = outIndices ? outIndices[p] : p;
+  }
+  __syncthreads();
+
+  const int outRows = (qUp != nullptr) ? (2 * rows) : rows;
+  const int mBase = static_cast<int>(blockIdx.x) * QD_MOE_MMA_BM;
+  if (mBase >= outRows)
+    return;
+
+  // Caller guarantees `rows % 64 == 0` when `qUp != nullptr`, so every row in
+  // this CTA comes from the same side (`gate` or `up`).
+  const bool useUp = (qUp != nullptr && mBase >= rows);
+  const uint8_t *qBase = useUp ? qUp : qGate;
+  const uint16_t *scalesBase = useUp ? scalesUp : scalesGate;
+  const QuantTableExpertDesc d = useUp ? descUp[eid] : descGate[eid];
+
+  const int wr = tid >> 1;
+  const int wj = tid & 1;
+  const int globalRow = mBase + wr;
+  const bool rowValid = globalRow < outRows;
+  const int localRow = useUp ? (globalRow - rows) : globalRow;
+  const uint8_t *wrow =
+      rowValid ? (qBase + d.qOff +
+                  static_cast<size_t>(localRow) * Format::row_bytes(blocksPerRow))
+               : nullptr;
+  const uint16_t *srow =
+      rowValid ? (scalesBase + d.scaleOff +
+                  static_cast<size_t>(localRow) * d.groupsPerRow)
+               : nullptr;
+
+  const int xr = tid >> 2;
+  const int xc = (tid & 3) * 16;
+  const int xSwz = qb_swizzle_64(xr, xc);
+  const int wSwzLo = qb_swizzle_64(wr, wj * 32);
+  const int wSwzHi = qb_swizzle_64(wr, wj * 32 + 16);
+
+  auto loadXStage = [&](int stage, int kt) {
+    const int kByte = kt * QD_MOE_MMA_BK;
+    const bool xValid = (xr < m) && (kByte + xc < cols);
+    const int8_t *xSrc = xValid ? (xq + sXqOff[xr] + kByte + xc) : xq;
+    mma_cp_async16(&xs[stage][xr][xSwz], xSrc, xValid);
+    if (tid < QD_MOE_MMA_BN * QD_MOE_MMA_KB) {
+      const int sr = tid >> 1;
+      const int sb = tid & 1;
+      const int gb = kt * QD_MOE_MMA_KB + sb;
+      const bool sValid = (sr < m) && (gb < blocksPerRow);
+      const float *sSrc = sValid ? (xsScale + sXsOff[sr] + gb) : xsScale;
+      mma_cp_async4(&xss[stage][sr >> 1][sb][sr & 1], sSrc, sValid);
+    }
+    asm volatile("cp.async.commit_group;\n" ::);
+  };
+
+  auto fetchW = [&](MoeMmaRawBlock &dst, int kt) {
+    const int gb = kt * QD_MOE_MMA_KB + wj;
+    if (rowValid && gb < blocksPerRow) {
+      dst = moe_mma_load_block<Format>(wrow, srow, gb, d.gshift);
+    } else {
+      dst.a = make_uint4(0, 0, 0, 0);
+      dst.b = make_uint4(0, 0, 0, 0);
+      dst.s = 0;
+    }
+  };
+
+  auto storeW = [&](const MoeMmaRawBlock &src, int stage, int kt) {
+    const int gb = kt * QD_MOE_MMA_KB + wj;
+    float sc = 0.0f;
+    uint4 lo = make_uint4(0, 0, 0, 0);
+    uint4 hi = make_uint4(0, 0, 0, 0);
+    if (rowValid && gb < blocksPerRow) {
+      moe_mma_unpack_block<Format>(src, sc, lo, hi);
+    }
+    wsc[stage][wr][wj] = sc;
+    *reinterpret_cast<uint4 *>(&ws[stage][wr][wSwzLo]) = lo;
+    *reinterpret_cast<uint4 *>(&ws[stage][wr][wSwzHi]) = hi;
+  };
+
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int warpM = warp * 16;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int rowA = warpM + (lane & 15);
+  const int colAOff = lane & 16;
+
+  float acc[QD_MOE_MMA_NI][4];
+#pragma unroll
+  for (int ni = 0; ni < QD_MOE_MMA_NI; ni++) {
+#pragma unroll
+    for (int e = 0; e < 4; e++)
+      acc[ni][e] = 0.0f;
+  }
+
+  const int nTiles = (blocksPerRow + QD_MOE_MMA_KB - 1) / QD_MOE_MMA_KB;
+  MoeMmaRawBlock wpfA, wpfB;
+  loadXStage(0, 0);
+  fetchW(wpfA, 0);
+  storeW(wpfA, 0, 0);
+  if (nTiles > 1)
+    fetchW(wpfA, 1);
+
+  auto step = [&](int kt, MoeMmaRawBlock &held, MoeMmaRawBlock &flying) {
+    const int s = kt & 1;
+    if (kt + 1 < nTiles) {
+      loadXStage(s ^ 1, kt + 1);
+      if (kt + 2 < nTiles)
+        fetchW(flying, kt + 2);
+      asm volatile("cp.async.wait_group 1;\n" ::);
+    } else {
+      asm volatile("cp.async.wait_group 0;\n" ::);
+    }
+    __syncthreads();
+
+    const int kbValid = min(QD_MOE_MMA_KB, blocksPerRow - kt * QD_MOE_MMA_KB);
+    const float2 wsv2_0 = *reinterpret_cast<const float2 *>(&wsc[s][warpM + g][0]);
+    const float2 wsv2_1 =
+        *reinterpret_cast<const float2 *>(&wsc[s][warpM + g + 8][0]);
+
+#pragma unroll
+    for (int j = 0; j < QD_MOE_MMA_KB; j++) {
+      if (j >= kbValid)
+        break;
+      unsigned a[4];
+      qb_ldmatrix_x4(a, &ws[s][rowA][qb_swizzle_64(rowA, j * 32 + colAOff)]);
+      const float wsv0 = (j == 0) ? wsv2_0.x : wsv2_0.y;
+      const float wsv1 = (j == 0) ? wsv2_1.x : wsv2_1.y;
+
+      unsigned b[QD_MOE_MMA_NI][2];
+      float xsv[QD_MOE_MMA_NI][2];
+#pragma unroll
+      for (int ni0 = 0; ni0 < QD_MOE_MMA_NI; ni0 += 2) {
+        if (ni0 * 8 >= m)
+          break;
+        const int nb = ni0 * 8 + ((lane >> 4) << 3) + (lane & 7);
+        const int cb = j * 32 + ((lane & 8) << 1);
+        unsigned tmp[4];
+        qb_ldmatrix_x4(tmp, &xs[s][nb][qb_swizzle_64(nb, cb)]);
+        b[ni0][0] = tmp[0];
+        b[ni0][1] = tmp[1];
+        b[ni0 + 1][0] = tmp[2];
+        b[ni0 + 1][1] = tmp[3];
+      }
+#pragma unroll
+      for (int ni = 0; ni < QD_MOE_MMA_NI; ni++) {
+        if (ni * 8 >= m)
+          break;
+        const float2 xv =
+            *reinterpret_cast<const float2 *>(&xss[s][ni * 4 + t][j][0]);
+        xsv[ni][0] = xv.x;
+        xsv[ni][1] = xv.y;
+      }
+#pragma unroll
+      for (int ni = 0; ni < QD_MOE_MMA_NI; ni++) {
+        if (ni * 8 >= m)
+          break;
+        int c0, c1, c2, c3;
+        asm volatile(
+            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+            : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[ni][0]),
+              "r"(b[ni][1]), "r"(0));
+        acc[ni][0] =
+            fmaf(wsv0 * xsv[ni][0], static_cast<float>(c0), acc[ni][0]);
+        acc[ni][1] =
+            fmaf(wsv0 * xsv[ni][1], static_cast<float>(c1), acc[ni][1]);
+        acc[ni][2] =
+            fmaf(wsv1 * xsv[ni][0], static_cast<float>(c2), acc[ni][2]);
+        acc[ni][3] =
+            fmaf(wsv1 * xsv[ni][1], static_cast<float>(c3), acc[ni][3]);
+      }
+    }
+
+    if (kt + 1 < nTiles)
+      storeW(held, s ^ 1, kt + 1);
+    __syncthreads();
+  };
+
+  for (int kt = 0; kt < nTiles; kt += 2) {
+    step(kt, wpfA, wpfB);
+    if (kt + 1 < nTiles)
+      step(kt + 1, wpfB, wpfA);
+  }
+
+#pragma unroll
+  for (int ni = 0; ni < QD_MOE_MMA_NI; ni++) {
+    if (ni * 8 >= m)
+      break;
+#pragma unroll
+    for (int e = 0; e < 4; e++) {
+      const int row = mBase + warpM + g + (e >> 1) * 8;
+      const int col = ni * 8 + t * 2 + (e & 1);
+      if (row < outRows && col < m) {
+        y[static_cast<size_t>(sOutRow[col]) * outRows + row] = acc[ni][e];
+      }
+    }
+  }
+#else
+  __trap();
+#endif
+}
+
+extern "C" int mantleCudaMoeTableGroupedMma(
+    const uint8_t *qGate, const uint16_t *scalesGate,
+    const QuantTableExpertDesc *descGate, const uint8_t *qUp,
+    const uint16_t *scalesUp, const QuantTableExpertDesc *descUp,
+    const int *tileExpert, const int *tileOffset, const int *tileLen,
+    const int *inIndices, const int *outIndices, const int8_t *xq,
+    const float *xs, float *y, int rows, int numTiles, int numExperts, int cols,
+    int blocksPerRow, int formatHint, cudaStream_t stream) {
+  if (numTiles <= 0)
+    return cudaSuccess;
+  if (!qGate || !scalesGate || !descGate || !tileExpert || !tileOffset ||
+      !tileLen || !xq || !xs || !y || rows <= 0 || numExperts <= 0 ||
+      cols <= 0 || blocksPerRow <= 0 || (cols & 31) != 0 ||
+      numTiles > 65535 || formatHint < 0)
+    return cudaErrorInvalidValue;
+  if (qUp != nullptr && (!scalesUp || !descUp || (rows & 63) != 0))
+    return cudaErrorInvalidValue;
+  if (static_cast<size_t>(blocksPerRow) * QD_BLOCK < static_cast<size_t>(cols))
+    return cudaErrorInvalidValue;
+  const int outRows = (qUp != nullptr) ? (2 * rows) : rows;
+  const dim3 grid(
+      static_cast<unsigned>(
+          (static_cast<size_t>(outRows) + QD_MOE_MMA_BM - 1) / QD_MOE_MMA_BM),
+      static_cast<unsigned>(numTiles));
+  switch (formatHint) {
+    case TABLE_TQ:
+      moe_table_grouped_mma_kernel<TqFormat>
+          <<<grid, QD_MOE_MMA_THREADS, 0, stream>>>(
+              qGate, scalesGate, descGate, qUp, scalesUp, descUp, tileExpert,
+              tileOffset, tileLen, inIndices, outIndices, xq, xs, y, rows,
+              numTiles, numExperts, cols, blocksPerRow);
+      break;
+    case TABLE_TC2:
+      moe_table_grouped_mma_kernel<TcFormat<2>>
+          <<<grid, QD_MOE_MMA_THREADS, 0, stream>>>(
+              qGate, scalesGate, descGate, qUp, scalesUp, descUp, tileExpert,
+              tileOffset, tileLen, inIndices, outIndices, xq, xs, y, rows,
+              numTiles, numExperts, cols, blocksPerRow);
+      break;
+    case TABLE_TC3:
+      moe_table_grouped_mma_kernel<TcFormat<3>>
+          <<<grid, QD_MOE_MMA_THREADS, 0, stream>>>(
+              qGate, scalesGate, descGate, qUp, scalesUp, descUp, tileExpert,
+              tileOffset, tileLen, inIndices, outIndices, xq, xs, y, rows,
+              numTiles, numExperts, cols, blocksPerRow);
+      break;
+    case TABLE_Q8:
+      moe_table_grouped_mma_kernel<Q8Format>
+          <<<grid, QD_MOE_MMA_THREADS, 0, stream>>>(
+              qGate, scalesGate, descGate, qUp, scalesUp, descUp, tileExpert,
+              tileOffset, tileLen, inIndices, outIndices, xq, xs, y, rows,
+              numTiles, numExperts, cols, blocksPerRow);
+      break;
+    default:
+      moe_table_grouped_mma_kernel<Nq4Format>
+          <<<grid, QD_MOE_MMA_THREADS, 0, stream>>>(
+              qGate, scalesGate, descGate, qUp, scalesUp, descUp, tileExpert,
+              tileOffset, tileLen, inIndices, outIndices, xq, xs, y, rows,
+              numTiles, numExperts, cols, blocksPerRow);
+      break;
+  }
   return (int)cudaGetLastError();
 }
