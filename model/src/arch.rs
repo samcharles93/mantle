@@ -796,12 +796,6 @@ pub struct Mistral5HFConfig {
     pub mxfp8_linears: bool,
     #[serde(default)]
     pub dsa: Option<Mistral5DsaConfig>,
-    #[serde(default, deserialize_with = "null_or")]
-    pub dsa_n_heads: i64,
-    #[serde(default, deserialize_with = "null_or")]
-    pub dsa_head_dim: i64,
-    #[serde(default, deserialize_with = "null_or")]
-    pub dsa_topk: i64,
     /// Per decoder block: `F` (full indexer), `S` (shared) or `D` (off).
     #[serde(default, deserialize_with = "null_or")]
     pub index_topk_pattern: Vec<String>,

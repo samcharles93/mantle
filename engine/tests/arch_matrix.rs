@@ -2,7 +2,7 @@
 //!
 //! Evaluates real engine gates (`prefill::can_batch`,
 //! `ContinuousBatcher::supports`, `Runner` lookup support, and `ArchSpec`
-//! metadata) across all 25 `*_spec` architectures in `mantle_model::modelspec`,
+//! metadata) across all `*_spec` architectures in `mantle_model::modelspec`,
 //! plus runtime oracle fixture checks.
 //!
 //! Fails if `docs/architecture-matrix.md` or `docs/architecture-matrix.json`
@@ -609,7 +609,8 @@ fn evaluate_all() -> Vec<Row> {
             let (cpu_prefill, cpu_cb, cpu_lookup) =
                 if matches!(entry.profile, Profile::ZayaCca | Profile::Unsupported) {
                     // ZAYA CCA + EDA-MoE runs on the CPU per-token path and the
-                    // self-speculative `zaya_diffusion` driver, not batched prefill/CB.
+                    // self-speculative `zaya_diffusion` driver; `Unsupported`
+                    // architectures carry config/spec/inventory only with no forward.
                     (false, false, false)
                 } else if is_decoder {
                     match DenseModel::new(synth_instance(&spec.name, entry.profile)) {

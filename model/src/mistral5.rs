@@ -15,6 +15,8 @@
 //! its own `-` sublayer. The helpers below own that mapping so the naming table
 //! and the inventory cannot drift apart.
 
+use std::borrow::Cow;
+
 use serde_json::{Map, Value, json};
 
 use crate::arch::HFConfig;
@@ -23,6 +25,13 @@ use crate::inventory::{LayerGeometry, TensorInventory, TensorWidth};
 
 /// The canonical `model_type` the converted config carries.
 pub const MODEL_TYPE: &str = "mistral_large5";
+
+/// Upper bound on routed experts accepted in config validation and inventory
+/// enumeration, preventing OOM from untrusted configs.
+const MAX_EXPERTS: i64 = 4096;
+
+/// Upper bound on total enumerated expert tensors (`moe_blocks * num_experts * 4`).
+const MAX_EXPERT_TENSORS: u64 = 2_000_000;
 
 /// Which mixer a decoder block runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,7 +136,7 @@ pub fn parse_layer_pattern(pattern: &str, n_layers: i64) -> Result<LayerPattern,
 
 /// True when a raw JSON object is a NemoChonk / Mistral 5 `params.json` (or an
 /// already-converted config that names the architecture).
-pub fn is_mistral5_params(root: &Value) -> bool {
+pub(crate) fn is_mistral5_params(root: &Value) -> bool {
     let Some(object) = root.as_object() else {
         return false;
     };
@@ -220,7 +229,7 @@ fn expand_pattern(values: &[String], target: usize) -> Result<Vec<String>, Model
 
 /// Maps the DSA `sharing` string (one entry per sublayer) to per-block modes:
 /// `"F"` full indexer, `"S"` shared indexer, `"D"` indexer disabled.
-pub fn index_topk_pattern(
+pub(crate) fn index_topk_pattern(
     pattern: &LayerPattern,
     sharing: Option<&str>,
     sublayers: usize,
@@ -341,9 +350,11 @@ pub fn params_to_config(root: &mut Value) -> Result<(), ModelError> {
         .unwrap_or(1);
 
     let dsa = object.get("dsa").and_then(Value::as_object);
-    let dsa_topk = dsa.map(|d| int(d, "topk")).transpose()?.unwrap_or(0);
-    let dsa_n_heads = dsa.map(|d| int(d, "n_heads")).transpose()?.unwrap_or(0);
-    let dsa_head_dim = dsa.map(|d| int(d, "head_dim")).transpose()?.unwrap_or(0);
+    if let Some(d) = dsa {
+        int(d, "topk")?;
+        int(d, "n_heads")?;
+        int(d, "head_dim")?;
+    }
     let dsa_sharing = dsa
         .and_then(|d| d.get("sharing"))
         .and_then(Value::as_str)
@@ -468,7 +479,7 @@ pub fn params_to_config(root: &mut Value) -> Result<(), ModelError> {
     object.insert("num_hidden_layers".to_string(), json!(blocks));
     object.insert("layer_types".to_string(), json!(layer_types));
     object.insert("ffn_layer_types".to_string(), json!(ffn_types));
-    object.insert("n_routed_experts".to_string(), json!(num_experts));
+    object.insert("num_experts".to_string(), json!(num_experts));
     object.insert(
         "num_experts_per_tok".to_string(),
         json!(num_experts_per_tok),
@@ -478,7 +489,7 @@ pub fn params_to_config(root: &mut Value) -> Result<(), ModelError> {
         json!(expert_hidden_dim),
     );
     object.insert("num_shared_experts".to_string(), json!(num_shared_experts));
-    object.insert("routed_scaling_factor".to_string(), json!(routed_scale));
+    object.insert("route_scale".to_string(), json!(routed_scale));
     object.insert("n_group".to_string(), json!(n_group));
     object.insert("topk_group".to_string(), json!(topk_group));
     object.insert(
@@ -510,7 +521,12 @@ pub fn params_to_config(root: &mut Value) -> Result<(), ModelError> {
         {
             object.insert("image_token_id".to_string(), image_token_id);
         }
-        object.insert("downsample_factor".to_string(), json!(2));
+        let downsample_factor = vision
+            .as_ref()
+            .and_then(|v| v.get("spatial_merge_size"))
+            .and_then(Value::as_i64)
+            .unwrap_or(2);
+        object.insert("downsample_factor".to_string(), json!(downsample_factor));
     }
 
     let mut mistral5 = Map::new();
@@ -544,9 +560,6 @@ pub fn params_to_config(root: &mut Value) -> Result<(), ModelError> {
     );
     mistral5.insert("mxfp8_linears".to_string(), json!(mxfp8_linears));
     mistral5.insert("dsa".to_string(), converted_dsa.unwrap_or(Value::Null));
-    mistral5.insert("dsa_n_heads".to_string(), json!(dsa_n_heads));
-    mistral5.insert("dsa_head_dim".to_string(), json!(dsa_head_dim));
-    mistral5.insert("dsa_topk".to_string(), json!(dsa_topk));
     mistral5.insert("index_topk_pattern".to_string(), json!(index_pattern));
     mistral5.insert(
         "vision".to_string(),
@@ -558,32 +571,32 @@ pub fn params_to_config(root: &mut Value) -> Result<(), ModelError> {
 }
 
 /// The per-block sublayer indices the naming table's closures need.
-pub fn sublayer_map(cfg: &HFConfig) -> (Vec<usize>, Vec<Option<usize>>) {
-    match Tower::open(cfg) {
-        Ok(tower) => (
-            tower.pattern.mixer_sublayer.clone(),
-            tower.pattern.ffn_sublayer.clone(),
-        ),
+pub(crate) fn sublayer_map(cfg: &HFConfig) -> (Vec<usize>, Vec<Option<usize>>) {
+    match ParsedTower::open(cfg) {
+        Ok(parsed) => (parsed.pattern.mixer_sublayer, parsed.pattern.ffn_sublayer),
         Err(_) => (Vec::new(), Vec::new()),
     }
 }
 
-/// A view of a NemoChonk text tower: the resolved pattern plus the config.
-pub struct Tower<'a> {
-    pub cfg: &'a HFConfig,
-    pub pattern: LayerPattern,
+/// Precomputed pattern and O(1) sublayer-to-block lookup tables.
+#[derive(Clone, Debug)]
+struct ParsedTower {
+    hybrid_layer_pattern: String,
+    num_hidden_layers: i64,
+    pattern: LayerPattern,
+    mixer_block_by_sublayer: Vec<Option<usize>>,
+    dense_block_by_sublayer: Vec<Option<usize>>,
 }
 
-impl<'a> Tower<'a> {
-    /// Resolves the pattern from the parsed config.
-    pub fn open(cfg: &'a HFConfig) -> Result<Self, String> {
+impl ParsedTower {
+    fn open(cfg: &HFConfig) -> Result<Self, String> {
         let mistral5 = cfg
             .mistral5
             .as_ref()
             .ok_or_else(|| "mistral5: config has no mistral5 block".to_string())?;
         let pattern = parse_layer_pattern(&mistral5.hybrid_layer_pattern, -1)
             .map_err(|err| err.to_string())?;
-        if pattern.blocks() != cfg.num_hidden_layers as usize {
+        if cfg.num_hidden_layers < 0 || pattern.blocks() != cfg.num_hidden_layers as usize {
             return Err(format!(
                 "mistral5: pattern has {} blocks but num_hidden_layers is {}",
                 pattern.blocks(),
@@ -597,24 +610,67 @@ impl<'a> Tower<'a> {
                 pattern.blocks()
             ));
         }
-        Ok(Self { cfg, pattern })
+        let sublayers = mistral5.hybrid_layer_pattern.chars().count();
+        let mut mixer_block_by_sublayer = vec![None; sublayers];
+        for (block, &sublayer) in pattern.mixer_sublayer.iter().enumerate() {
+            mixer_block_by_sublayer[sublayer] = Some(block);
+        }
+        let mut dense_block_by_sublayer = vec![None; sublayers];
+        for (block, sublayer) in pattern.ffn_sublayer.iter().enumerate() {
+            if pattern.ffn[block] == FfnKind::Dense
+                && let Some(sub) = *sublayer
+            {
+                dense_block_by_sublayer[sub] = Some(block);
+            }
+        }
+        Ok(Self {
+            hybrid_layer_pattern: mistral5.hybrid_layer_pattern.clone(),
+            num_hidden_layers: cfg.num_hidden_layers,
+            pattern,
+            mixer_block_by_sublayer,
+            dense_block_by_sublayer,
+        })
     }
 
-    pub fn mistral5(&self) -> &crate::arch::Mistral5HFConfig {
-        // `open` proved the block exists.
+    fn matches(&self, cfg: &HFConfig) -> bool {
+        cfg.mistral5.as_ref().is_some_and(|m| {
+            m.hybrid_layer_pattern == self.hybrid_layer_pattern
+                && cfg.num_hidden_layers == self.num_hidden_layers
+                && cfg.ffn_layer_types.len() == self.pattern.blocks()
+        })
+    }
+}
+
+/// A view of a NemoChonk text tower: the resolved pattern plus the config.
+pub(crate) struct Tower<'a> {
+    pub(crate) cfg: &'a HFConfig,
+    parsed: &'a ParsedTower,
+}
+
+impl<'a> Tower<'a> {
+    fn new(cfg: &'a HFConfig, parsed: &'a ParsedTower) -> Self {
+        Self { cfg, parsed }
+    }
+
+    fn pattern(&self) -> &LayerPattern {
+        &self.parsed.pattern
+    }
+
+    fn mistral5(&self) -> &crate::arch::Mistral5HFConfig {
+        // `ParsedTower::open` / `matches` proved the block exists.
         self.cfg
             .mistral5
             .as_ref()
-            .expect("mistral5 block was checked in Tower::open")
+            .expect("mistral5 block was checked before constructing Tower")
     }
 
     /// Whether the linear weights carry `qscale_weight` companions.
-    pub fn has_qscale(&self) -> bool {
+    fn has_qscale(&self) -> bool {
         self.mistral5().mxfp8_linears
     }
 
     /// Whether the block's DSA layer has an indexer (`F` or `S`).
-    pub fn has_indexer(&self, block: usize) -> bool {
+    fn has_indexer(&self, block: usize) -> bool {
         self.mistral5()
             .index_topk_pattern
             .get(block)
@@ -623,27 +679,30 @@ impl<'a> Tower<'a> {
 
     /// The block whose mixer lives on `sublayer`.
     fn block_for_mixer(&self, sublayer: usize) -> Option<usize> {
-        self.pattern
-            .mixer_sublayer
-            .iter()
-            .position(|&s| s == sublayer)
+        self.parsed
+            .mixer_block_by_sublayer
+            .get(sublayer)
+            .copied()
+            .flatten()
     }
 
     /// The block whose dense FFN lives on `sublayer`.
     fn block_for_dense(&self, sublayer: usize) -> Option<usize> {
-        self.pattern
-            .ffn_sublayer
-            .iter()
-            .enumerate()
-            .find_map(|(block, s)| {
-                (*s == Some(sublayer) && self.pattern.ffn.get(block) == Some(&FfnKind::Dense))
-                    .then_some(block)
-            })
+        self.parsed
+            .dense_block_by_sublayer
+            .get(sublayer)
+            .copied()
+            .flatten()
     }
 }
 
 fn u64_of(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
+}
+
+fn checked_mul(a: u64, b: u64, what: &str) -> Result<u64, String> {
+    a.checked_mul(b)
+        .ok_or_else(|| format!("mistral5: {what} dimension overflow ({a} * {b})"))
 }
 
 fn h(cfg: &HFConfig) -> u64 {
@@ -668,12 +727,12 @@ struct GdpDims {
     v_rows: u64,
     out: u64,
     heads: u64,
-    householder: u64,
+    beta_rows: u64,
     conv: u64,
 }
 
 impl GdpDims {
-    fn of(cfg: &HFConfig) -> Self {
+    fn of(cfg: &HFConfig) -> Result<Self, String> {
         let heads = u64_of(cfg.linear_num_key_heads);
         let qk_dim = u64_of(cfg.linear_key_head_dim);
         let v_dim = u64_of(cfg.linear_value_head_dim);
@@ -684,37 +743,59 @@ impl GdpDims {
             .map(|m| u64_of(m.linear_num_householder))
             .unwrap_or(0);
         let conv = u64_of(cfg.linear_conv_kernel_dim);
-        Self {
-            q_rows: heads * qk_dim,
-            k_rows: heads * qk_dim * householder,
-            v_rows: v_heads * v_dim * householder,
-            out: v_heads * v_dim,
+        let q_rows = checked_mul(heads, qk_dim, "gdp q_rows")?;
+        let k_rows = checked_mul(q_rows, householder, "gdp k_rows")?;
+        let out = checked_mul(v_heads, v_dim, "gdp out")?;
+        let v_rows = checked_mul(out, householder, "gdp v_rows")?;
+        let beta_rows = checked_mul(heads, householder, "gdp w_beta")?;
+        Ok(Self {
+            q_rows,
+            k_rows,
+            v_rows,
+            out,
             heads,
-            householder,
+            beta_rows,
             conv,
-        }
+        })
     }
 }
 
-/// DSA widths derived from the config.
+/// DSA widths derived from the config (or resolved `LayerGeometry` when present).
 struct DsaDims {
     q_rows: u64,
     kv_rows: u64,
     idx_heads: u64,
     idx_dim: u64,
+    idx_q_rows: u64,
 }
 
 impl DsaDims {
-    fn of(cfg: &HFConfig) -> Self {
-        let mistral5 = cfg.mistral5.as_ref();
-        let q_rows = u64_of(cfg.num_attention_heads) * u64_of(cfg.head_dim);
-        let kv_rows = u64_of(cfg.num_key_value_heads.max(1)) * u64_of(cfg.head_dim);
-        Self {
+    fn of(cfg: &HFConfig, layer: Option<&LayerGeometry>) -> Result<Self, String> {
+        let (heads, kv_heads, head_dim) = match layer {
+            Some(g) => (
+                g.heads as u64,
+                (g.kv_heads as u64).max(1),
+                g.head_dim as u64,
+            ),
+            None => (
+                u64_of(cfg.num_attention_heads),
+                u64_of(cfg.num_key_value_heads.max(1)),
+                u64_of(cfg.head_dim),
+            ),
+        };
+        let q_rows = checked_mul(heads, head_dim, "dsa q_rows")?;
+        let kv_rows = checked_mul(kv_heads, head_dim, "dsa kv_rows")?;
+        let dsa = cfg.mistral5.as_ref().and_then(|m| m.dsa.as_ref());
+        let idx_heads = u64_of(dsa.map(|d| d.n_heads).unwrap_or(0));
+        let idx_dim = u64_of(dsa.map(|d| d.head_dim).unwrap_or(0));
+        let idx_q_rows = checked_mul(idx_heads, idx_dim, "dsa indexer wq_b")?;
+        Ok(Self {
             q_rows,
             kv_rows,
-            idx_heads: u64_of(mistral5.map(|m| m.dsa_n_heads).unwrap_or(0)),
-            idx_dim: u64_of(mistral5.map(|m| m.dsa_head_dim).unwrap_or(0)),
-        }
+            idx_heads,
+            idx_dim,
+            idx_q_rows,
+        })
     }
 }
 
@@ -731,24 +812,75 @@ fn latent_size(cfg: &HFConfig) -> u64 {
         .unwrap_or(0)
 }
 
+fn check_expert_bounds(pattern: &LayerPattern, num_experts: i64) -> Result<(), String> {
+    if num_experts <= 0 {
+        return Err("mistral5: config has no routed experts".to_string());
+    }
+    if num_experts > MAX_EXPERTS {
+        return Err(format!(
+            "mistral5: num_experts {num_experts} exceeds maximum {MAX_EXPERTS}"
+        ));
+    }
+    let moe_blocks = pattern
+        .ffn
+        .iter()
+        .filter(|kind| **kind == FfnKind::Moe)
+        .count() as u64;
+    let total = moe_blocks
+        .checked_mul(num_experts as u64)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "mistral5: expert tensor count overflow".to_string())?;
+    if total > MAX_EXPERT_TENSORS {
+        return Err(format!(
+            "mistral5: {total} expert tensors exceeds maximum {MAX_EXPERT_TENSORS}"
+        ));
+    }
+    Ok(())
+}
+
 /// Text-tower tensor inventory for NemoChonk / Mistral 5.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Mistral5Inventory;
+#[derive(Clone, Debug, Default)]
+pub struct Mistral5Inventory {
+    cached: Option<ParsedTower>,
+}
+
+impl Mistral5Inventory {
+    /// Precomputes the parsed pattern and sublayer lookup tables for `cfg`.
+    pub fn from_config(cfg: &HFConfig) -> Self {
+        Self {
+            cached: ParsedTower::open(cfg).ok(),
+        }
+    }
+
+    fn resolve<'a>(&'a self, cfg: &HFConfig) -> Result<Cow<'a, ParsedTower>, String> {
+        if let Some(cached) = &self.cached
+            && cached.matches(cfg)
+        {
+            return Ok(Cow::Borrowed(cached));
+        }
+        ParsedTower::open(cfg).map(Cow::Owned)
+    }
+}
 
 impl TensorInventory for Mistral5Inventory {
     fn tensor_names(&self, cfg: &HFConfig) -> Vec<String> {
-        text_names(cfg).unwrap_or_default()
+        let Ok(parsed) = self.resolve(cfg) else {
+            return Vec::new();
+        };
+        let tower = Tower::new(cfg, &parsed);
+        text_names(&tower).unwrap_or_default()
     }
 
     fn expected_shape(
         &self,
         cfg: &HFConfig,
-        _layers: &[LayerGeometry],
+        layers: &[LayerGeometry],
         name: &str,
         width: TensorWidth,
     ) -> Result<Vec<u64>, String> {
-        let tower = Tower::open(cfg)?;
-        shape_of(&tower, name, width)
+        let parsed = self.resolve(cfg)?;
+        let tower = Tower::new(cfg, &parsed);
+        shape_of(&tower, layers, name, width)
     }
 
     fn validate_config(&self, cfg: &HFConfig) -> Result<(), String> {
@@ -756,9 +888,29 @@ impl TensorInventory for Mistral5Inventory {
             .mistral5
             .as_ref()
             .ok_or_else(|| "mistral5: config has no mistral5 block".to_string())?;
-        let _tower = Tower::open(cfg)?;
-        if cfg.num_experts <= 0 {
-            return Err("mistral5: config has no routed experts".to_string());
+        let parsed = self.resolve(cfg)?;
+        let tower = Tower::new(cfg, &parsed);
+        check_expert_bounds(tower.pattern(), cfg.num_experts)?;
+        if cfg.hidden_size <= 0 {
+            return Err("mistral5: hidden_size must be positive".to_string());
+        }
+        if cfg.vocab_size <= 0 {
+            return Err("mistral5: vocab_size must be positive".to_string());
+        }
+        if cfg.moe_intermediate_size <= 0 {
+            return Err("mistral5: moe_intermediate_size must be positive".to_string());
+        }
+        if cfg.num_attention_heads <= 0 || cfg.num_key_value_heads <= 0 {
+            return Err(
+                "mistral5: num_attention_heads and num_key_value_heads must be positive"
+                    .to_string(),
+            );
+        }
+        if cfg.num_shared_experts < 0 || cfg.num_shared_experts > 1 {
+            return Err(format!(
+                "mistral5: num_shared_experts must be 0 or 1, got {}",
+                cfg.num_shared_experts
+            ));
         }
         if mistral5.num_residual_streams <= 0 {
             return Err("mistral5: num_residual_streams must be positive".to_string());
@@ -766,14 +918,44 @@ impl TensorInventory for Mistral5Inventory {
         if mistral5.moe_latent_size <= 0 {
             return Err("mistral5: moe_latent_size must be positive".to_string());
         }
-        if mistral5.dsa.is_none() {
-            return Err("mistral5: config has no dsa block".to_string());
+        if mistral5.moe_latent_size % 2 != 0 || cfg.moe_intermediate_size % 2 != 0 {
+            return Err(
+                "mistral5: moe_latent_size and moe_intermediate_size must be even for MXFP4"
+                    .to_string(),
+            );
         }
-        if cfg.rope_theta <= 0.0 || cfg.head_dim <= 0 || cfg.intermediate_size.value() <= 0 {
+        if cfg.linear_num_key_heads <= 0
+            || cfg.linear_num_value_heads <= 0
+            || cfg.linear_key_head_dim <= 0
+            || cfg.linear_value_head_dim <= 0
+            || cfg.linear_conv_kernel_dim <= 0
+            || mistral5.linear_num_householder <= 0
+        {
+            return Err("mistral5: GDP dimensions must be positive".to_string());
+        }
+        let dsa = mistral5
+            .dsa
+            .as_ref()
+            .ok_or_else(|| "mistral5: config has no dsa block".to_string())?;
+        if (0..tower.pattern().blocks()).any(|block| tower.has_indexer(block))
+            && (dsa.n_heads <= 0 || dsa.head_dim <= 0)
+        {
+            return Err(
+                "mistral5: DSA indexer n_heads and head_dim must be positive when enabled"
+                    .to_string(),
+            );
+        }
+        if !cfg.rope_theta.is_finite()
+            || cfg.rope_theta <= 0.0
+            || cfg.head_dim <= 0
+            || cfg.intermediate_size.value() <= 0
+        {
             return Err(
                 "mistral5: rope_theta, head_dim and intermediate_size must be set".to_string(),
             );
         }
+        GdpDims::of(cfg)?;
+        DsaDims::of(cfg, None)?;
         Ok(())
     }
 
@@ -791,9 +973,16 @@ impl TensorInventory for Mistral5Inventory {
 }
 
 /// The complete list of text-tower tensor names a checkpoint stores.
-fn text_names(cfg: &HFConfig) -> Result<Vec<String>, String> {
-    let tower = Tower::open(cfg)?;
-    let pattern = &tower.pattern;
+fn text_names(tower: &Tower) -> Result<Vec<String>, String> {
+    let cfg = tower.cfg;
+    let pattern = tower.pattern();
+    check_expert_bounds(pattern, cfg.num_experts)?;
+    if cfg.num_shared_experts < 0 || cfg.num_shared_experts > 1 {
+        return Err(format!(
+            "mistral5: num_shared_experts must be 0 or 1, got {}",
+            cfg.num_shared_experts
+        ));
+    }
     let mut names = vec![
         "norm.weight".to_string(),
         "output.weight".to_string(),
@@ -900,20 +1089,23 @@ fn text_names(cfg: &HFConfig) -> Result<Vec<String>, String> {
                     "routed_expert_norm.weight",
                     "shortcut_moe_pre_norm.weight",
                     "shortcut_moe_reader.read_logit",
-                    "shared_experts.w1.weight",
-                    "shared_experts.w2.weight",
                 ] {
                     names.push(format!("{ffn_base}.{leaf}"));
                 }
-                if tower.has_qscale() {
-                    for leaf in [
-                        "shared_experts.w1.qscale_weight",
-                        "shared_experts.w2.qscale_weight",
-                    ] {
+                if cfg.num_shared_experts == 1 {
+                    for leaf in ["shared_experts.w1.weight", "shared_experts.w2.weight"] {
                         names.push(format!("{ffn_base}.{leaf}"));
                     }
+                    if tower.has_qscale() {
+                        for leaf in [
+                            "shared_experts.w1.qscale_weight",
+                            "shared_experts.w2.qscale_weight",
+                        ] {
+                            names.push(format!("{ffn_base}.{leaf}"));
+                        }
+                    }
                 }
-                for expert in 0..cfg.num_experts.max(0) {
+                for expert in 0..cfg.num_experts {
                     names.push(format!("{ffn_base}.experts.{expert}.w1.weight"));
                     names.push(format!("{ffn_base}.experts.{expert}.w1.weight_scale"));
                     names.push(format!("{ffn_base}.experts.{expert}.w2.weight"));
@@ -929,7 +1121,12 @@ fn text_names(cfg: &HFConfig) -> Result<Vec<String>, String> {
 }
 
 /// Validates and expands one pipeline tensor's shape.
-fn shape_of(tower: &Tower, name: &str, width: TensorWidth) -> Result<Vec<u64>, String> {
+fn shape_of(
+    tower: &Tower,
+    layers: &[LayerGeometry],
+    name: &str,
+    width: TensorWidth,
+) -> Result<Vec<u64>, String> {
     let cfg = tower.cfg;
     let hidden = h(cfg);
     let s = streams(cfg);
@@ -966,18 +1163,16 @@ fn shape_of(tower: &Tower, name: &str, width: TensorWidth) -> Result<Vec<u64>, S
             "attention_connection.reader.read_logit"
             | "attention_connection.writer.write_logit"
             | "attention_connection.writer.discount.retention_logit" => vec![s],
-            _ => match tower.pattern.mixers[block] {
+            _ => match tower.pattern().mixers[block] {
                 MixerKind::LinearAttention => {
-                    let gdp = GdpDims::of(cfg);
+                    let gdp = GdpDims::of(cfg)?;
                     match tail {
                         "attention.wq.weight" => vec![gdp.q_rows, hidden],
                         "attention.wk.weight" => vec![gdp.k_rows, hidden],
                         "attention.wv.weight" => vec![gdp.v_rows, hidden],
                         "attention.wo.weight" => vec![hidden, gdp.out],
                         "attention.wo_gate.weight" => vec![gdp.out, hidden],
-                        "attention.w_beta.weight" => {
-                            vec![gdp.heads * gdp.householder, hidden]
-                        }
+                        "attention.w_beta.weight" => vec![gdp.beta_rows, hidden],
                         "attention.w_decay.weight" => vec![gdp.heads, hidden],
                         "attention.decay.A_log" | "attention.decay.dt_bias" => vec![gdp.heads],
                         "attention.q_conv1d.weight" => vec![gdp.q_rows, gdp.conv],
@@ -990,7 +1185,7 @@ fn shape_of(tower: &Tower, name: &str, width: TensorWidth) -> Result<Vec<u64>, S
                     }
                 }
                 MixerKind::FullAttention => {
-                    let dsa = DsaDims::of(cfg);
+                    let dsa = DsaDims::of(cfg, layers.get(block))?;
                     match tail {
                         "attention.wq.weight" => vec![dsa.q_rows, hidden],
                         "attention.wk.weight" | "attention.wv.weight" => vec![dsa.kv_rows, hidden],
@@ -1000,19 +1195,29 @@ fn shape_of(tower: &Tower, name: &str, width: TensorWidth) -> Result<Vec<u64>, S
                             qscale(dsa.kv_rows, hidden)
                         }
                         "attention.wo.qscale_weight" => qscale(hidden, dsa.q_rows),
-                        "attention.indexer.wq_b.weight" => {
-                            vec![dsa.idx_heads * dsa.idx_dim, hidden]
+                        "attention.indexer.wq_b.weight" if tower.has_indexer(block) => {
+                            vec![dsa.idx_q_rows, hidden]
                         }
-                        "attention.indexer.wq_b.qscale_weight" => {
-                            qscale(dsa.idx_heads * dsa.idx_dim, hidden)
+                        "attention.indexer.wq_b.qscale_weight" if tower.has_indexer(block) => {
+                            qscale(dsa.idx_q_rows, hidden)
                         }
-                        "attention.indexer.wk.weight" => vec![dsa.idx_dim, hidden],
-                        "attention.indexer.k_norm.weight" | "attention.indexer.k_norm.bias" => {
+                        "attention.indexer.wk.weight" if tower.has_indexer(block) => {
+                            vec![dsa.idx_dim, hidden]
+                        }
+                        "attention.indexer.k_norm.weight" | "attention.indexer.k_norm.bias"
+                            if tower.has_indexer(block) =>
+                        {
                             vec![dsa.idx_dim]
                         }
                         "attention.indexer.q_input_norm.weight"
-                        | "attention.indexer.q_input_norm.bias" => vec![hidden],
-                        "attention.indexer.weights_proj.weight" => vec![dsa.idx_heads, hidden],
+                        | "attention.indexer.q_input_norm.bias"
+                            if tower.has_indexer(block) =>
+                        {
+                            vec![hidden]
+                        }
+                        "attention.indexer.weights_proj.weight" if tower.has_indexer(block) => {
+                            vec![dsa.idx_heads, hidden]
+                        }
                         other => {
                             return moe_or_error(tower, block, other, name, width);
                         }
@@ -1050,7 +1255,7 @@ fn moe_or_error(
     full_name: &str,
     width: TensorWidth,
 ) -> Result<Vec<u64>, String> {
-    if tower.pattern.ffn.get(block) != Some(&FfnKind::Moe) {
+    if tower.pattern().ffn.get(block) != Some(&FfnKind::Moe) {
         return Err(format!("mistral5: unknown tensor {full_name}"));
     }
     let cfg = tower.cfg;
@@ -1058,6 +1263,7 @@ fn moe_or_error(
     let s = streams(cfg);
     let (_, expert_hidden) = ffn_widths(cfg);
     let latent = latent_size(cfg);
+    let has_shared = cfg.num_shared_experts == 1;
     let shape = match tail {
         "ffn_norm.weight" => vec![hidden],
         "ffn_connection.reader.read_logit"
@@ -1070,21 +1276,26 @@ fn moe_or_error(
         "routed_expert_norm.weight" => vec![latent],
         "shortcut_moe_pre_norm.weight" => vec![hidden],
         "shortcut_moe_reader.read_logit" => vec![s],
-        "shared_experts.w1.weight" => vec![expert_hidden, hidden],
-        "shared_experts.w1.qscale_weight" => qscale(expert_hidden, hidden),
-        "shared_experts.w2.weight" => vec![hidden, expert_hidden],
-        "shared_experts.w2.qscale_weight" => qscale(hidden, expert_hidden),
+        "shared_experts.w1.weight" if has_shared => vec![expert_hidden, hidden],
+        "shared_experts.w1.qscale_weight" if has_shared => qscale(expert_hidden, hidden),
+        "shared_experts.w2.weight" if has_shared => vec![hidden, expert_hidden],
+        "shared_experts.w2.qscale_weight" if has_shared => qscale(hidden, expert_hidden),
         other => {
             let Some((rows, cols, scale)) = expert_dims(other, cfg) else {
                 return Err(format!("mistral5: unknown tensor {full_name}"));
             };
-            return Ok(if scale {
-                qscale(rows, cols)
+            return if scale {
+                Ok(qscale(rows, cols))
             } else if width == TensorWidth::Mxfp4Packed {
-                vec![rows, cols / 2]
+                if !cols.is_multiple_of(2) {
+                    return Err(format!(
+                        "mistral5: {full_name} MXFP4 width {cols} must be even"
+                    ));
+                }
+                Ok(vec![rows, cols / 2])
             } else {
-                vec![rows, cols]
-            });
+                Ok(vec![rows, cols])
+            };
         }
     };
     Ok(shape)
@@ -1095,7 +1306,9 @@ fn moe_or_error(
 fn expert_dims(tail: &str, cfg: &HFConfig) -> Option<(u64, u64, bool)> {
     let rest = tail.strip_prefix("experts.")?;
     let (expert, leaf) = rest.split_once('.')?;
-    if expert.parse::<u64>().is_err() {
+    let expert_idx = expert.parse::<u64>().ok()?;
+    let num_experts = u64::try_from(cfg.num_experts).ok()?;
+    if expert_idx >= num_experts {
         return None;
     }
     let (_, expert_hidden) = ffn_widths(cfg);

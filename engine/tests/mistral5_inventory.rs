@@ -17,18 +17,19 @@ fn resolved(
 ) -> (
     Vec<mantle_engine::loader::LayerLoadConfig>,
     mantle_model::HFConfig,
+    mantle_model::ArchSpec,
 ) {
     let mut cfg = load_hf_config_bytes(raw.as_bytes()).expect("params");
     let spec = detect_arch(&mut cfg).expect("arch");
     assert_eq!(spec.name, "mistral_large5");
     assert!(spec.use_layer_types);
     let configs = resolve_layer_configs(&cfg, &spec).expect("layer configs");
-    (configs, cfg)
+    (configs, cfg, spec)
 }
 
 #[test]
 fn nano_layers_resolve_to_mixers() {
-    let (configs, cfg) = resolved(NANO);
+    let (configs, cfg, spec) = resolved(NANO);
     assert_eq!(configs.len(), 40);
     let full: Vec<usize> = configs
         .iter()
@@ -47,7 +48,6 @@ fn nano_layers_resolve_to_mixers() {
             assert_eq!(lc.head_kv, 0, "block {index} linear attention");
         }
     }
-    let spec = detect_arch(&mut cfg.clone()).expect("arch");
     spec.inventory
         .as_ref()
         .expect("inventory")
@@ -59,7 +59,7 @@ fn nano_layers_resolve_to_mixers() {
 
 #[test]
 fn flash_layers_resolve_to_mixers() {
-    let (configs, cfg) = resolved(FLASH);
+    let (configs, cfg, spec) = resolved(FLASH);
     assert_eq!(configs.len(), 52);
     assert_eq!(
         configs
@@ -75,7 +75,6 @@ fn flash_layers_resolve_to_mixers() {
             .count(),
         40
     );
-    let spec = detect_arch(&mut cfg.clone()).expect("arch");
     spec.inventory
         .as_ref()
         .expect("inventory")

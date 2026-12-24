@@ -1363,58 +1363,96 @@ fn tokenizer_config_with_template(
     serde_json::to_vec(&map).map_err(|e| PackError(format!("mcf: tokenizer_config.json: {e}")))
 }
 
-/// Reads `<input>/config.json`, ignoring `--config-json`. `None` if it is
-/// missing or not a JSON object.
+fn arch_from_model_type(model_type: &str) -> Arch {
+    let lower = model_type.to_lowercase();
+    if lower.contains("llama") {
+        Arch::LLAMA
+    } else if lower.contains("mistral") {
+        Arch::MISTRAL
+    } else if lower.contains("qwen") {
+        Arch::QWEN
+    } else if lower.contains("gemma") {
+        Arch::GEMMA
+    } else if lower.contains("smollm3") {
+        Arch::SMOLLM3
+    } else {
+        Arch::UNKNOWN
+    }
+}
+
+/// Reads `<input>/config.json` (falling back to `<input>/params.json`),
+/// ignoring `--config-json`. `None` if neither is readable or valid.
 fn model_info_from_hf_config(dir: &Path) -> Option<ModelInfo> {
-    let bytes = fs::read(dir.join("config.json")).ok()?;
-    let serde_json::Value::Object(m) = serde_json::from_slice(&bytes).ok()? else {
-        return None;
-    };
+    if let Ok(bytes) = fs::read(dir.join("config.json")) {
+        let serde_json::Value::Object(m) = serde_json::from_slice(&bytes).ok()? else {
+            return None;
+        };
+        let mut info = ModelInfo {
+            model_name: dir_name(dir).unwrap_or_default(),
+            ..ModelInfo::default()
+        };
+        if let Some(serde_json::Value::String(mt)) = m.get("model_type") {
+            info.arch = arch_from_model_type(mt);
+            info.extras
+                .insert("hf.model_type".into(), ExtrasValue::Str(mt.clone()));
+        }
+        let read_u32 = |key: &str| -> u32 {
+            match m.get(key).and_then(serde_json::Value::as_f64) {
+                Some(t) if (0.0..=f64::from(u32::MAX)).contains(&t) => t as u32,
+                _ => 0,
+            }
+        };
+        info.vocab_size = read_u32("vocab_size");
+        info.hidden_size = read_u32("hidden_size");
+        info.layer_count = read_u32("num_hidden_layers");
+        info.head_count = read_u32("num_attention_heads");
+        info.head_count_kv = read_u32("num_key_value_heads");
+        info.context_length = read_u32("max_position_embeddings");
+        if let Some(serde_json::Value::Object(rope)) = m.get("rope_scaling")
+            && !rope.is_empty()
+        {
+            info.extras
+                .insert("hf.rope_scaling".into(), ExtrasValue::Str("present".into()));
+        }
+        if let Some(theta) = m.get("rope_theta").and_then(serde_json::Value::as_f64)
+            && theta.is_finite()
+            && theta.abs() <= f64::from(f32::MAX)
+        {
+            info.rope_freq_base = theta as f32;
+        }
+        info.extras
+            .insert("hf.config_json_present".into(), ExtrasValue::U32(1));
+        return Some(info);
+    }
+
+    let bytes = fs::read(dir.join("params.json")).ok()?;
+    let cfg = mantle_engine::load_hf_config_bytes(&bytes).ok()?;
     let mut info = ModelInfo {
         model_name: dir_name(dir).unwrap_or_default(),
         ..ModelInfo::default()
     };
-    if let Some(serde_json::Value::String(mt)) = m.get("model_type") {
-        let lower = mt.to_lowercase();
-        info.arch = if lower.contains("llama") {
-            Arch::LLAMA
-        } else if lower.contains("mistral") {
-            Arch::MISTRAL
-        } else if lower.contains("qwen") {
-            Arch::QWEN
-        } else if lower.contains("gemma") {
-            Arch::GEMMA
-        } else if lower.contains("smollm3") {
-            Arch::SMOLLM3
-        } else {
-            Arch::UNKNOWN
-        };
-        info.extras
-            .insert("hf.model_type".into(), ExtrasValue::Str(mt.clone()));
+    if !cfg.model_type.is_empty() {
+        info.arch = arch_from_model_type(&cfg.model_type);
+        info.extras.insert(
+            "hf.model_type".into(),
+            ExtrasValue::Str(cfg.model_type.clone()),
+        );
     }
-    let read_u32 = |key: &str| -> u32 {
-        match m.get(key).and_then(serde_json::Value::as_f64) {
-            Some(t) if (0.0..=f64::from(u32::MAX)).contains(&t) => t as u32,
-            _ => 0,
-        }
-    };
-    info.vocab_size = read_u32("vocab_size");
-    info.hidden_size = read_u32("hidden_size");
-    info.layer_count = read_u32("num_hidden_layers");
-    info.head_count = read_u32("num_attention_heads");
-    info.head_count_kv = read_u32("num_key_value_heads");
-    info.context_length = read_u32("max_position_embeddings");
-    if let Some(serde_json::Value::Object(rope)) = m.get("rope_scaling")
-        && !rope.is_empty()
-    {
+    info.vocab_size = u32::try_from(cfg.vocab_size).unwrap_or(0);
+    info.hidden_size = u32::try_from(cfg.hidden_size).unwrap_or(0);
+    info.layer_count = u32::try_from(cfg.num_hidden_layers).unwrap_or(0);
+    info.head_count = u32::try_from(cfg.num_attention_heads).unwrap_or(0);
+    info.head_count_kv = u32::try_from(cfg.num_key_value_heads).unwrap_or(0);
+    info.context_length = u32::try_from(cfg.max_position_embeddings).unwrap_or(0);
+    if cfg.rope_scaling.is_some() {
         info.extras
             .insert("hf.rope_scaling".into(), ExtrasValue::Str("present".into()));
     }
-    if let Some(theta) = m.get("rope_theta").and_then(serde_json::Value::as_f64)
-        && theta.is_finite()
-        && theta.abs() <= f64::from(f32::MAX)
+    if cfg.rope_theta.is_finite()
+        && cfg.rope_theta > 0.0
+        && cfg.rope_theta.abs() <= f64::from(f32::MAX)
     {
-        info.rope_freq_base = theta as f32;
+        info.rope_freq_base = cfg.rope_theta as f32;
     }
     info.extras
         .insert("hf.config_json_present".into(), ExtrasValue::U32(1));
@@ -3272,5 +3310,65 @@ mod tests {
         }
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn params_json_fallback_populates_hf_config_and_model_info() {
+        let dir =
+            std::env::temp_dir().join(format!("mantle-pack-params-json-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let params_raw = include_str!("../../testdata/mistral5/params-nano.json");
+        fs::write(dir.join("params.json"), params_raw).unwrap();
+        write_st(
+            &dir.join("model.safetensors"),
+            &[("w", "BF16", vec![2], vec![0, 63, 0, 64])],
+        );
+
+        let info = model_info_from_hf_config(&dir).expect("model_info from params.json");
+        assert_eq!(info.arch, Arch::MISTRAL);
+        assert_eq!(info.vocab_size, 262_144);
+        assert_eq!(info.hidden_size, 3072);
+        assert_eq!(info.layer_count, 40);
+        assert_eq!(info.head_count, 16);
+        assert_eq!(info.head_count_kv, 1);
+        assert_eq!(info.context_length, 1_048_576);
+        assert_eq!(info.rope_freq_base, 10_000.0);
+        assert_eq!(
+            info.extras.get("hf.model_type"),
+            Some(&ExtrasValue::Str("mistral_large5".to_string()))
+        );
+        assert_eq!(
+            info.extras.get("hf.config_json_present"),
+            Some(&ExtrasValue::U32(1))
+        );
+
+        let out = dir.join("nano.mcf");
+        let opts = processor_test_opts(&dir, out.clone());
+        pack(&opts).expect("pack with params.json");
+
+        let mapped = mcf::File::map(&out).expect("map packed mcf");
+        let cfg_sec = mapped
+            .section(SectionType::HF_CONFIG_JSON)
+            .expect("HF_CONFIG_JSON section");
+        let cfg_bytes = mapped.section_data(cfg_sec).expect("HF_CONFIG_JSON bytes");
+        let parsed_cfg =
+            mantle_engine::load_hf_config_bytes(cfg_bytes).expect("parse embedded params.json");
+        assert_eq!(parsed_cfg.model_type, "mistral_large5");
+        assert_eq!(parsed_cfg.num_hidden_layers, 40);
+
+        let info_sec = mapped
+            .section(SectionType::MODEL_INFO)
+            .expect("MODEL_INFO section");
+        let info_bytes = mapped.section_data(info_sec).expect("MODEL_INFO bytes");
+        let mut expected_info = info;
+        expected_info.model_name = "proc-test".to_string();
+        assert_eq!(
+            info_bytes,
+            encode_model_info(&expected_info).expect("encode expected model_info")
+        );
+
+        fs::remove_dir_all(&dir).ok();
     }
 }

@@ -26,6 +26,7 @@ pub use arch::{
 };
 pub use error::ModelError;
 pub use inventory::{LayerGeometry, TensorInventory, TensorWidth, is_expert_companion};
+pub use mistral5::is_mistral5_config;
 pub use modelspec::{
     ArchNames, ArchSpec, BlockSource, ExpertFn, InklingNames, Mistral5Names, MixerNames,
     MoEActivationKind, MoEExpertLayout, MtpInputNames, NameFn, NameListFn, NgramEmbedNames,

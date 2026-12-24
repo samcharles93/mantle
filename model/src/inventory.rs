@@ -6,7 +6,7 @@
 
 use crate::arch::HFConfig;
 
-/// How a source stores NVFP4 expert codes.
+/// How a source stores packed 4-bit expert codes (NVFP4 or MXFP4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TensorWidth {
     /// One element per slot: dense checkpoints, and every MCF container (the
