@@ -17,9 +17,9 @@ use crate::modelspec::{
     ArchSpec, afmoe_spec, falcon_h1_spec, gemma_spec, gemma3_conditional_spec, gemma3_spec,
     gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec, granite_spec, inkling2_spec, lfm2_moe_spec,
     lfm2_spec, lfm3_omni_spec, lfm3_spec, lfm3_vl_spec, llama_spec, minicpm5_moe_spec,
-    mistral_spec, mistral3_spec, muse_glimmer_spec, nemotron_labs_sigma_spec, qwen3_spec,
-    qwen4_moe_spec, qwen35_moe_spec, qwen35_moe_spec_prefixed, qwen35_spec, smol_lm3_spec,
-    zaya_spec,
+    mistral_spec, mistral3_spec, mistral5_spec, muse_glimmer_spec, nemotron_labs_sigma_spec,
+    qwen3_spec, qwen4_moe_spec, qwen35_moe_spec, qwen35_moe_spec_prefixed, qwen35_spec,
+    smol_lm3_spec, zaya_spec,
 };
 
 /// Deserializes `T`, turning JSON `null` into `T::default()`.
@@ -346,6 +346,10 @@ pub struct HFConfig {
     pub conv_l_cache: i64,
     #[serde(default, deserialize_with = "null_or")]
     pub layer_types: Vec<String>,
+    /// Per-decoder-block FFN kinds for architectures whose mixer and FFN are
+    /// independent (NemoChonk `mistral_large5`: `none`, `dense` or `moe`).
+    #[serde(default, deserialize_with = "null_or")]
+    pub ffn_layer_types: Vec<String>,
     #[serde(default, deserialize_with = "null_or")]
     pub norm_eps: f64,
     #[serde(default, deserialize_with = "null_or")]
@@ -745,6 +749,145 @@ pub struct HFConfig {
     pub lm_head_bias: bool,
     #[serde(default)]
     pub single_forward: Option<SingleForwardHFConfig>,
+
+    /// NemoChonk / Mistral 5 (`mistral_large5`) params the generic fields do
+    /// not carry: wide residual streams, GDP decoding, the DSA sharing map,
+    /// the latent shortcut MoE widths and the published `params.json` pattern.
+    /// Filled by `crate::mistral5::params_to_config`.
+    #[serde(default)]
+    pub mistral5: Option<Mistral5HFConfig>,
+}
+
+/// NemoChonk / Mistral 5 model-specific configuration.
+#[derive(Clone, Debug, Default, PartialEq, DeriveDeserialize, Serialize)]
+pub struct Mistral5HFConfig {
+    /// `hybrid_layer_pattern`: one character per sublayer (`M`, `*`, `-`, `E`).
+    #[serde(default, deserialize_with = "null_or")]
+    pub hybrid_layer_pattern: String,
+    #[serde(default, deserialize_with = "null_or")]
+    pub num_residual_streams: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub wide_residual_max_forget: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub wide_residual_retention_init: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub linear_num_householder: i64,
+    #[serde(default)]
+    pub linear_decay_lower_bound: Option<f64>,
+    #[serde(default, deserialize_with = "null_or")]
+    pub moe_latent_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub moe_shortcut_pos1: bool,
+    #[serde(default, deserialize_with = "null_or")]
+    pub moe_expert_latent_rms_norm: bool,
+    #[serde(default, deserialize_with = "null_or")]
+    pub moe_router_bias_space: String,
+    #[serde(default, deserialize_with = "null_or")]
+    pub moe_renorm_strategy: String,
+    #[serde(default, deserialize_with = "null_or")]
+    pub activ_tanh_clamp_scale: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub unemb_logits_in_fp32: bool,
+    /// The checkpoint carries per-32-block `qscale_weight` companions for the
+    /// DSA projections, dense FFN and shared experts (the `quantization`
+    /// block of `params.json`). Flash stores those tensors in BF16 without a
+    /// scale; Nano stores both.
+    #[serde(default, deserialize_with = "null_or")]
+    pub mxfp8_linears: bool,
+    #[serde(default)]
+    pub dsa: Option<Mistral5DsaConfig>,
+    #[serde(default, deserialize_with = "null_or")]
+    pub dsa_n_heads: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub dsa_head_dim: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub dsa_topk: i64,
+    /// Per decoder block: `F` (full indexer), `S` (shared) or `D` (off).
+    #[serde(default, deserialize_with = "null_or")]
+    pub index_topk_pattern: Vec<String>,
+    #[serde(default)]
+    pub vision: Option<Mistral5VisionConfig>,
+    #[serde(default)]
+    pub mtp: Option<Mistral5MtpConfig>,
+}
+
+/// The DSA sparse-MQA indexer block of a `mistral_large5` config.
+#[derive(Clone, Debug, Default, PartialEq, DeriveDeserialize, Serialize)]
+pub struct Mistral5DsaConfig {
+    #[serde(default, deserialize_with = "null_or")]
+    pub topk: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub n_heads: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub head_dim: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub rope_head_dim: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub match_nope: bool,
+    #[serde(default, deserialize_with = "null_or")]
+    pub ssmax_scaling: bool,
+    #[serde(default, deserialize_with = "null_or")]
+    pub norm_eps: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub fp8_indexer: bool,
+    #[serde(default, deserialize_with = "null_or")]
+    pub fp8_kv_cache: bool,
+}
+
+/// NemoChonk's Pixtral-style vision tower parameters.
+#[derive(Clone, Debug, Default, PartialEq, DeriveDeserialize, Serialize)]
+pub struct Mistral5VisionConfig {
+    #[serde(default, deserialize_with = "null_or")]
+    pub image_token_id: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub image_break_token_id: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub image_end_token_id: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub hidden_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub intermediate_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub num_hidden_layers: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub num_attention_heads: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub num_channels: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub image_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub max_image_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub patch_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub spatial_merge_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub rope_theta: f64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub add_pre_mm_projector_layer_norm: bool,
+    #[serde(default, deserialize_with = "null_or")]
+    pub adapter_bias: bool,
+    #[serde(default, deserialize_with = "null_or")]
+    pub projector_gelu_tanh_approximate: bool,
+}
+
+/// NemoChonk's built-in multi-token-prediction block.
+#[derive(Clone, Debug, Default, PartialEq, DeriveDeserialize, Serialize)]
+pub struct Mistral5MtpConfig {
+    #[serde(default, deserialize_with = "null_or")]
+    pub n_layers: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub depth: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub target_activation_layers: String,
+    #[serde(default, deserialize_with = "null_or")]
+    pub norm_strategy: String,
+    #[serde(default, deserialize_with = "null_or")]
+    pub is_moe: bool,
+    #[serde(default, deserialize_with = "null_or")]
+    pub shortcut_moe: bool,
+    #[serde(default)]
+    pub dsa: Option<Mistral5DsaConfig>,
 }
 
 /// Self-speculative diffusion decoding metadata (`single_forward` block in
@@ -884,6 +1027,7 @@ fn default_true() -> bool {
 /// synthesis, and field defaulting.
 pub fn load_hf_config_bytes(raw: &[u8]) -> Result<HFConfig, ModelError> {
     let mut root: Value = serde_json::from_slice(raw)?;
+    crate::mistral5::params_to_config(&mut root)?;
     normalize_config_aliases(&mut root);
     let mut cfg: HFConfig = if root.is_null() {
         HFConfig::default()
@@ -1798,6 +1942,7 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
     if has_moe(cfg)
         && !is_qwen4_config(cfg)
         && !is_qwen35_moe_config(cfg)
+        && !crate::mistral5::is_mistral5_config(cfg)
         && !has_arch("afmoe")
         && !has_arch("gemma4")
         && !has_arch("inkling2_loop")
@@ -1850,6 +1995,9 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
     }
     if is_qwen4_config(cfg) {
         return Ok(qwen4_moe_spec());
+    }
+    if crate::mistral5::is_mistral5_config(cfg) {
+        return Ok(mistral5_spec(cfg));
     }
     if is_qwen35_moe_config(cfg) {
         // Check text-only causal-LM variant before generic `qwen3_5`.

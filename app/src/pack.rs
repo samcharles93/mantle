@@ -354,11 +354,20 @@ pub fn pack(opts: &PackOptions) -> Result<(), PackError> {
     let mut chat_template_sha256: Option<String> = None;
     let mut found = FoundResources::default();
     if opts.include_resources {
-        write_optional_file(
+        // Mistral checkpoints ship `params.json` instead of `config.json`.
+        // Embed whichever exists; the loader converts params.json in place.
+        let wrote_config = write_optional_file(
             &mut w,
             SectionType::HF_CONFIG_JSON,
             &resolve_resource(&res.config_json, "config.json")?,
         )?;
+        if !wrote_config && res.config_json.is_none() {
+            write_optional_file(
+                &mut w,
+                SectionType::HF_CONFIG_JSON,
+                &resolve_resource(&res.config_json, "params.json")?,
+            )?;
+        }
         write_optional_file(
             &mut w,
             SectionType::HF_GENERATION_CONFIG_JSON,

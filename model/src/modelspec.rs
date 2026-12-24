@@ -135,6 +135,50 @@ pub struct ArchNames {
     /// ZAYA compressed convolutional attention, residual scaling, EDA router
     /// and optional self-speculative diffusion head names.
     pub zaya: Option<ZayaNames>,
+    /// NemoChonk / Mistral 5 wide-residual, GDP, DSA and latent-MoE names.
+    pub mistral5: Option<Mistral5Names>,
+}
+
+/// NemoChonk / Mistral 5-specific tensor name templates. Every name is keyed
+/// by decoder block index; the closures translate it to the checkpoint's
+/// sublayer namespace.
+#[derive(Clone, Default)]
+pub struct Mistral5Names {
+    pub wide_residual_readout: String,
+    pub attn_conn_read: Option<NameFn>,
+    pub attn_conn_write: Option<NameFn>,
+    pub attn_conn_retention: Option<NameFn>,
+    pub ffn_conn_read: Option<NameFn>,
+    pub ffn_conn_write: Option<NameFn>,
+    pub ffn_conn_retention: Option<NameFn>,
+    pub attn_norm: Option<NameFn>,
+    pub ffn_norm: Option<NameFn>,
+    pub attn_output_gate: Option<NameFn>,
+    pub gdp_w_beta: Option<NameFn>,
+    pub gdp_w_decay: Option<NameFn>,
+    pub gdp_a_log: Option<NameFn>,
+    pub gdp_dt_bias: Option<NameFn>,
+    pub gdp_q_conv: Option<NameFn>,
+    pub gdp_k_conv: Option<NameFn>,
+    pub gdp_v_conv: Option<NameFn>,
+    pub gdp_o_norm: Option<NameFn>,
+    pub dsa_indexer_wq_b: Option<NameFn>,
+    pub dsa_indexer_wk: Option<NameFn>,
+    pub dsa_indexer_k_norm: Option<NameFn>,
+    pub dsa_indexer_k_norm_bias: Option<NameFn>,
+    pub dsa_indexer_q_norm: Option<NameFn>,
+    pub dsa_indexer_q_norm_bias: Option<NameFn>,
+    pub dsa_indexer_weights_proj: Option<NameFn>,
+    pub dense_up: Option<NameFn>,
+    pub dense_down: Option<NameFn>,
+    pub moe_router_bias: Option<NameFn>,
+    pub moe_latent_down: Option<NameFn>,
+    pub moe_latent_up: Option<NameFn>,
+    pub moe_latent_norm: Option<NameFn>,
+    pub moe_shortcut_norm: Option<NameFn>,
+    pub moe_shortcut_read: Option<NameFn>,
+    pub moe_shared_up: Option<NameFn>,
+    pub moe_shared_down: Option<NameFn>,
 }
 
 /// ZAYA-specific tensor name templates (`model_type: "zaya"`).
@@ -745,8 +789,128 @@ fn qwen4_spec(P: &str, with_ple: bool) -> ArchSpec {
     }
 }
 
-// ---- Falcon ----
+// ---- Mistral 5 / NemoChonk ----
 
+/// NemoChonk / Mistral 5 (`mistral_large5`): a wide-residual hybrid of GDP
+/// linear-attention blocks (`M`) and DSA sparse-MQA blocks (`*`), with a dense
+/// clamped-ReLU2 FFN (`-`) or latent shortcut MoE (`E`) attached to each
+/// block. The published checkpoint names tensors by sublayer index; the
+/// closures below map a decoder block back to its sublayer.
+pub fn mistral5_spec(cfg: &HFConfig) -> ArchSpec {
+    let (mixers, ffns) = crate::mistral5::sublayer_map(cfg);
+    let mixer_at = Arc::new(mixers);
+    let ffn_at = Arc::new(ffns);
+    let mixer_name = |leaf: &'static str| -> Option<NameFn> {
+        let map = Arc::clone(&mixer_at);
+        Some(Arc::new(move |layer: i64| {
+            usize::try_from(layer)
+                .ok()
+                .and_then(|block| map.get(block).copied())
+                .map(|sublayer| format!("layers.{sublayer}.{leaf}"))
+                .unwrap_or_default()
+        }))
+    };
+    let ffn_name = |leaf: &'static str| -> Option<NameFn> {
+        let map = Arc::clone(&ffn_at);
+        Some(Arc::new(move |layer: i64| {
+            usize::try_from(layer)
+                .ok()
+                .and_then(|block| map.get(block).copied().flatten())
+                .map(|sublayer| format!("layers.{sublayer}.{leaf}"))
+                .unwrap_or_default()
+        }))
+    };
+    let ffn_expert = |leaf: &'static str| -> Option<ExpertFn> {
+        let map = Arc::clone(&ffn_at);
+        Some(Arc::new(move |layer: i64, expert: i64| {
+            usize::try_from(layer)
+                .ok()
+                .and_then(|block| map.get(block).copied().flatten())
+                .map(|sublayer| format!("layers.{sublayer}.experts.{expert}.{leaf}"))
+                .unwrap_or_default()
+        }))
+    };
+    let names = ArchNames {
+        embedding: "tok_embeddings.weight".to_string(),
+        output_norm: "norm.weight".to_string(),
+        output_candidates: outputs(&["output.weight"]),
+        attn_norm: mixer_name("attention_norm.weight"),
+        attn_norm_candidates: None,
+        ffn_norm_candidates: None,
+        q_norm_candidates: empty_list(),
+        k_norm_candidates: empty_list(),
+        wq: mixer_name("attention.wq.weight"),
+        wk: mixer_name("attention.wk.weight"),
+        wv: mixer_name("attention.wv.weight"),
+        wo: mixer_name("attention.wo.weight"),
+        attn_gate: mixer_name("attention.wo_gate.weight"),
+        moe_router: ffn_name("gate.weight"),
+        moe_expert_bias: ffn_name("router_biases"),
+        moe_shared_up: ffn_name("shared_experts.w1.weight"),
+        moe_shared_gate: None,
+        moe_shared_down: ffn_name("shared_experts.w2.weight"),
+        moe_shared_output_gate: None,
+        moe_expert_up: ffn_expert("w1.weight"),
+        moe_expert_gate: None,
+        moe_expert_down: ffn_expert("w2.weight"),
+        ffn_up: ffn_name("ffn.ffn.w1.weight"),
+        ffn_gate: None,
+        ffn_down: ffn_name("ffn.ffn.w2.weight"),
+        ffn_gate_up: None,
+        mistral5: Some(Mistral5Names {
+            wide_residual_readout: "wide_residual_readout.read_logit".to_string(),
+            attn_conn_read: mixer_name("attention_connection.reader.read_logit"),
+            attn_conn_write: mixer_name("attention_connection.writer.write_logit"),
+            attn_conn_retention: mixer_name("attention_connection.writer.discount.retention_logit"),
+            ffn_conn_read: ffn_name("ffn_connection.reader.read_logit"),
+            ffn_conn_write: ffn_name("ffn_connection.writer.write_logit"),
+            ffn_conn_retention: ffn_name("ffn_connection.writer.discount.retention_logit"),
+            attn_norm: mixer_name("attention_norm.weight"),
+            ffn_norm: ffn_name("ffn_norm.weight"),
+            attn_output_gate: mixer_name("attention.wo_gate.weight"),
+            gdp_w_beta: mixer_name("attention.w_beta.weight"),
+            gdp_w_decay: mixer_name("attention.w_decay.weight"),
+            gdp_a_log: mixer_name("attention.decay.A_log"),
+            gdp_dt_bias: mixer_name("attention.decay.dt_bias"),
+            gdp_q_conv: mixer_name("attention.q_conv1d.weight"),
+            gdp_k_conv: mixer_name("attention.k_conv1d.weight"),
+            gdp_v_conv: mixer_name("attention.v_conv1d.weight"),
+            gdp_o_norm: mixer_name("attention.o_norm.weight"),
+            dsa_indexer_wq_b: mixer_name("attention.indexer.wq_b.weight"),
+            dsa_indexer_wk: mixer_name("attention.indexer.wk.weight"),
+            dsa_indexer_k_norm: mixer_name("attention.indexer.k_norm.weight"),
+            dsa_indexer_k_norm_bias: mixer_name("attention.indexer.k_norm.bias"),
+            dsa_indexer_q_norm: mixer_name("attention.indexer.q_input_norm.weight"),
+            dsa_indexer_q_norm_bias: mixer_name("attention.indexer.q_input_norm.bias"),
+            dsa_indexer_weights_proj: mixer_name("attention.indexer.weights_proj.weight"),
+            dense_up: ffn_name("ffn.ffn.w1.weight"),
+            dense_down: ffn_name("ffn.ffn.w2.weight"),
+            moe_router_bias: ffn_name("router_biases"),
+            moe_latent_down: ffn_name("routed_expert_down_proj.weight"),
+            moe_latent_up: ffn_name("routed_expert_up_proj.weight"),
+            moe_latent_norm: ffn_name("routed_expert_norm.weight"),
+            moe_shortcut_norm: ffn_name("shortcut_moe_pre_norm.weight"),
+            moe_shortcut_read: ffn_name("shortcut_moe_reader.read_logit"),
+            moe_shared_up: ffn_name("shared_experts.w1.weight"),
+            moe_shared_down: ffn_name("shared_experts.w2.weight"),
+        }),
+        ..ArchNames::default()
+    };
+    ArchSpec {
+        name: "mistral_large5".to_string(),
+        use_layer_types: true,
+        moe_expert_layout: MoEExpertLayout::Separate,
+        moe_activation: MoEActivationKind::Silu,
+        moe_router_score: RouterScoreKind::ExactSigmoid,
+        moe_router_norm_eps: 0.0,
+        inventory: Some(Arc::new(crate::mistral5::Mistral5Inventory)),
+        blocks: BlockSource::Decoder,
+        names,
+        ..ArchSpec::default()
+    }
+}
+
+// ---- Falcon ----
 /// Falcon-H1 naming: attention and Mamba tensors per layer.
 pub fn falcon_h1_spec() -> ArchSpec {
     ArchSpec {

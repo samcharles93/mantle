@@ -24,9 +24,9 @@ use mantle_model::modelspec::{
     ArchSpec, BlockSource, afmoe_spec, falcon_h1_spec, gemma_spec, gemma3_conditional_spec,
     gemma3_spec, gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec, granite_spec, inkling2_spec,
     lfm2_moe_spec, lfm2_spec, lfm3_omni_spec, lfm3_spec, lfm3_vl_spec, llama_spec,
-    minicpm5_moe_spec, mistral_spec, mistral3_spec, muse_glimmer_spec, nemotron_labs_sigma_spec,
-    qwen3_spec, qwen4_moe_spec, qwen4_mtp_spec, qwen35_moe_spec, qwen35_spec, smol_lm3_spec,
-    zaya_spec,
+    minicpm5_moe_spec, mistral_spec, mistral3_spec, mistral5_spec, muse_glimmer_spec,
+    nemotron_labs_sigma_spec, qwen3_spec, qwen4_moe_spec, qwen4_mtp_spec, qwen35_moe_spec,
+    qwen35_spec, smol_lm3_spec, zaya_spec,
 };
 use mcf::DType;
 
@@ -44,6 +44,8 @@ enum Profile {
     InklingLooped,
     PredictionBlock,
     ZayaCca,
+    /// Config/spec/inventory only: no forward in this runtime yet.
+    Unsupported,
 }
 
 struct Entry {
@@ -223,7 +225,21 @@ fn entries() -> Vec<Entry> {
             profile: Profile::RingKv,
             notes: "Sliding + full NoPE + attn gate + `post_norm_eps` + scaleless embed/QK norm",
         },
+        Entry {
+            spec_fn: "mistral5_spec",
+            spec: mistral5_fixture_spec,
+            profile: Profile::Unsupported,
+            notes: "Config/spec/inventory only (wide residual + GDP + DSA + latent shortcut MoE); no forward yet",
+        },
     ]
+}
+
+/// `mistral5_spec` takes the parsed config, so the matrix uses the published
+/// Nano `params.json` fixture.
+fn mistral5_fixture_spec() -> ArchSpec {
+    let raw = include_str!("../../testdata/mistral5/params-nano.json");
+    let cfg = mantle_model::load_hf_config_bytes(raw.as_bytes()).expect("mistral5 params fixture");
+    mistral5_spec(&cfg)
 }
 
 fn bf16_weight(name: &str, rows: usize, cols: usize) -> Weight {
@@ -443,7 +459,8 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
         | Profile::FusedQGate
         | Profile::InklingLooped
         | Profile::PredictionBlock
-        | Profile::ZayaCca => {}
+        | Profile::ZayaCca
+        | Profile::Unsupported => {}
     }
 
     Instance {
@@ -589,25 +606,29 @@ fn evaluate_all() -> Vec<Row> {
                     Profile::InklingLooped | Profile::PredictionBlock
                 );
 
-            let (cpu_prefill, cpu_cb, cpu_lookup) = if matches!(entry.profile, Profile::ZayaCca) {
-                // ZAYA CCA + EDA-MoE runs on the CPU per-token path and the
-                // self-speculative `zaya_diffusion` driver, not batched prefill/CB.
-                (false, false, false)
-            } else if is_decoder {
-                match DenseModel::new(synth_instance(&spec.name, entry.profile)) {
-                    Ok(model) => (
-                        model.can_batch(4),
-                        ContinuousBatcher::supports(&model),
-                        true,
-                    ),
-                    Err(_) => (false, false, false),
-                }
-            } else {
-                (false, false, false)
-            };
+            let (cpu_prefill, cpu_cb, cpu_lookup) =
+                if matches!(entry.profile, Profile::ZayaCca | Profile::Unsupported) {
+                    // ZAYA CCA + EDA-MoE runs on the CPU per-token path and the
+                    // self-speculative `zaya_diffusion` driver, not batched prefill/CB.
+                    (false, false, false)
+                } else if is_decoder {
+                    match DenseModel::new(synth_instance(&spec.name, entry.profile)) {
+                        Ok(model) => (
+                            model.can_batch(4),
+                            ContinuousBatcher::supports(&model),
+                            true,
+                        ),
+                        Err(_) => (false, false, false),
+                    }
+                } else {
+                    (false, false, false)
+                };
 
             let cuda_prefill = (is_decoder
-                && !matches!(entry.profile, Profile::Mamba | Profile::ZayaCca))
+                && !matches!(
+                    entry.profile,
+                    Profile::Mamba | Profile::ZayaCca | Profile::Unsupported
+                ))
                 || matches!(entry.profile, Profile::InklingLooped);
             let cuda_cb = matches!(
                 entry.profile,
@@ -618,7 +639,10 @@ fn evaluate_all() -> Vec<Row> {
                     | Profile::FusedQGate
             );
             let cuda_graphs = (is_decoder
-                && !matches!(entry.profile, Profile::Mamba | Profile::ZayaCca))
+                && !matches!(
+                    entry.profile,
+                    Profile::Mamba | Profile::ZayaCca | Profile::Unsupported
+                ))
                 || matches!(entry.profile, Profile::InklingLooped);
             let mtp = spec.prediction.is_some()
                 || spec.name == "inkling2_loop"
