@@ -222,7 +222,7 @@ impl Model for DeviceModel {
     }
 
     fn min_verify_block(&self) -> usize {
-        super::prefill::QUANT_MMA_MIN_ROWS
+        super::prefill::VERIFY_MIN_BLOCK
     }
 
     fn speculative_draft(&mut self) -> Option<&mut dyn SpeculativeDraft> {

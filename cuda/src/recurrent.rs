@@ -2162,68 +2162,80 @@ mod tests {
             Err(err) if err.is_unavailable() => return,
             Err(err) => panic!("CUDA init failed: {err}"),
         };
-        let channels = 256usize;
-        let klen = 4usize;
-        let steps = 4usize;
-        let init_state: Vec<f32> = (0..(klen - 1) * channels)
-            .map(|i| (((i * 13 + 5) % 41) as f32 - 20.0) * 0.05)
-            .collect();
-        let input: Vec<f32> = (0..steps * channels)
-            .map(|i| (((i * 17 + 3) % 53) as f32 - 26.0) * 0.04)
-            .collect();
-        let weight: Vec<f32> = (0..channels * klen)
-            .map(|i| (((i * 19 + 7) % 37) as f32 - 18.0) * 0.03)
-            .collect();
+        for &(channels, klen, steps) in &[
+            (256usize, 4usize, 4usize),
+            (300, 4, 8),
+            (300, 4, 37),
+            (256, 3, 25),
+            (256, 5, 19),
+            (128, 12, 9),
+        ] {
+            let init_state: Vec<f32> = (0..(klen - 1) * channels)
+                .map(|i| (((i * 13 + 5) % 41) as f32 - 20.0) * 0.05)
+                .collect();
+            let input: Vec<f32> = (0..steps * channels)
+                .map(|i| (((i * 17 + 3) % 53) as f32 - 26.0) * 0.04)
+                .collect();
+            let weight: Vec<f32> = (0..channels * klen)
+                .map(|i| (((i * 19 + 7) % 37) as f32 - 18.0) * 0.03)
+                .collect();
 
-        let d_w = cuda.alloc_from(&weight).expect("w");
-        let d_in_all = cuda.alloc_from(&input).expect("in all");
-        let mut d_state_batch = cuda.alloc_from(&init_state).expect("st batch");
-        let mut d_out_batch = cuda.alloc_f32(steps * channels).expect("out batch");
-        deltanet_conv_silu_batch(
-            &cuda,
-            &d_in_all,
-            &d_w,
-            &mut d_state_batch,
-            &mut d_out_batch,
-            steps,
-            channels,
-            klen,
-        )
-        .expect("batch");
-
-        let mut d_state_step = cuda.alloc_from(&init_state).expect("st step");
-        let d_in_one = cuda.alloc_f32(channels).expect("in one");
-        let mut d_out_one = cuda.alloc_f32(channels).expect("out one");
-        let mut step_out = vec![0.0f32; steps * channels];
-        for t in 0..steps {
-            d_in_one
-                .upload(&cuda, &input[t * channels..(t + 1) * channels])
-                .expect("up in one");
+            let d_w = cuda.alloc_from(&weight).expect("w");
+            let d_in_all = cuda.alloc_from(&input).expect("in all");
+            let mut d_state_batch = cuda.alloc_from(&init_state).expect("st batch");
+            let mut d_out_batch = cuda.alloc_f32(steps * channels).expect("out batch");
             deltanet_conv_silu_batch(
                 &cuda,
-                &d_in_one,
+                &d_in_all,
                 &d_w,
-                &mut d_state_step,
-                &mut d_out_one,
-                1,
+                &mut d_state_batch,
+                &mut d_out_batch,
+                steps,
                 channels,
                 klen,
             )
-            .expect("step n=1");
-            d_out_one
-                .download(&cuda, &mut step_out[t * channels..(t + 1) * channels])
-                .expect("dl out one");
+            .expect("batch");
+
+            let mut d_state_step = cuda.alloc_from(&init_state).expect("st step");
+            let d_in_one = cuda.alloc_f32(channels).expect("in one");
+            let mut d_out_one = cuda.alloc_f32(channels).expect("out one");
+            let mut step_out = vec![0.0f32; steps * channels];
+            for t in 0..steps {
+                d_in_one
+                    .upload(&cuda, &input[t * channels..(t + 1) * channels])
+                    .expect("up in one");
+                deltanet_conv_silu_batch(
+                    &cuda,
+                    &d_in_one,
+                    &d_w,
+                    &mut d_state_step,
+                    &mut d_out_one,
+                    1,
+                    channels,
+                    klen,
+                )
+                .expect("step n=1");
+                d_out_one
+                    .download(&cuda, &mut step_out[t * channels..(t + 1) * channels])
+                    .expect("dl out one");
+            }
+            let mut batch_out = vec![0.0f32; steps * channels];
+            d_out_batch
+                .download(&cuda, &mut batch_out)
+                .expect("dl batch");
+            assert!(
+                max_abs_diff(&batch_out, &step_out) < 1e-6,
+                "conv output mismatch for ch={channels} klen={klen} steps={steps}"
+            );
+            let mut s_batch = vec![0.0f32; init_state.len()];
+            let mut s_step = vec![0.0f32; init_state.len()];
+            d_state_batch.download(&cuda, &mut s_batch).expect("dl sb");
+            d_state_step.download(&cuda, &mut s_step).expect("dl ss");
+            assert!(
+                max_abs_diff(&s_batch, &s_step) < 1e-6,
+                "conv state mismatch for ch={channels} klen={klen} steps={steps}"
+            );
         }
-        let mut batch_out = vec![0.0f32; steps * channels];
-        d_out_batch
-            .download(&cuda, &mut batch_out)
-            .expect("dl batch");
-        assert!(max_abs_diff(&batch_out, &step_out) < 1e-6);
-        let mut s_batch = vec![0.0f32; init_state.len()];
-        let mut s_step = vec![0.0f32; init_state.len()];
-        d_state_batch.download(&cuda, &mut s_batch).expect("dl sb");
-        d_state_step.download(&cuda, &mut s_step).expect("dl ss");
-        assert!(max_abs_diff(&s_batch, &s_step) < 1e-6);
     }
 
     #[test]

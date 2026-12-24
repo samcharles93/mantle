@@ -85,8 +85,9 @@ use crate::{
     rmsnorm_gated_heads, rmsnorm_gated_heads_quant_opt, rmsnorm_rows, round_bf16_n, scale_add,
     scale_f32_in_place, scale_f32_in_place_n, scale_rows_llama4, shortconv_depthwise_batch,
     shortconv_depthwise_decode_batch_ptrs, shortconv_state_rotate, sigma_block_attention,
-    split_fused_q_gate, store_kv_f16_row, store_kv_f16_rows, store_kv_fp4_rows, store_kv_pairs_fp4,
-    store_kv_pairs_q8_row_broadcast, store_kv_q8_rows, stream_write_back_rows, upload_device_ptrs,
+    small_bf16_matmul2_f32, small_f32_matmul2_f32, split_fused_q_gate, store_kv_f16_row,
+    store_kv_f16_rows, store_kv_fp4_rows, store_kv_pairs_fp4, store_kv_pairs_q8_row_broadcast,
+    store_kv_q8_rows, stream_write_back_rows, upload_device_ptrs,
 };
 
 use super::cost;
@@ -105,7 +106,7 @@ use super::{
     lm_head_quantised_width, matvec_selected_ready, run_specache_prefill_attention,
     run_specache_prefill_dense_tiles, shape, unsupported,
 };
-use crate::nvtx::nvtx_range;
+use crate::nvtx::{self, nvtx_range};
 use crate::profile::{Compute, Cost, Op, Stage, StageGuard, span};
 
 /// What the last [`DeviceModel::prefill`] call did.
@@ -168,9 +169,16 @@ fn first_ffn_weight(layer: &DeviceLayer) -> Option<&Resident> {
     layer.ffn.dense().map(|f| &f.up)
 }
 
-/// The smallest batch the tensor-core quant GEMM takes; below it the reference
-/// stays on the f32-activation kernel.
-pub(super) const QUANT_MMA_MIN_ROWS: usize = 4;
+/// Smallest batch the tensor-core quant GEMM takes (`quant_matmul_few_kernel`
+/// and `BN=32` MMA handle any `n >= 2` far faster than the f32-activation path).
+pub(super) const QUANT_MMA_MIN_ROWS: usize = 2;
+
+/// Smallest speculative verify block worthwhile over graphed single-token decode.
+pub(super) const VERIFY_MIN_BLOCK: usize = 4;
+
+/// Cutoff below which fused `small_*_matmul2_f32` beats two cuBLAS GEMMs for
+/// narrow DeltaNet `a_proj` + `b_proj` batches.
+const SMALL_AB_MATMUL_MAX_ROWS: usize = 16;
 
 impl DeviceSequenceState {
     /// Move the live single-sequence state out of `model` into a fresh
@@ -724,7 +732,7 @@ impl DeviceModel {
     /// or a shared-KV suffix has no all-rows head.
     pub fn forward_block(&mut self, tokens: &[u32]) -> Option<Result<Vec<Vec<f32>>, DeviceError>> {
         let n = tokens.len();
-        if n < QUANT_MMA_MIN_ROWS
+        if n < VERIFY_MIN_BLOCK
             || self.pos + n > self.dims.max_context
             || self.looped.is_some()
             || self.mtp.as_deref().is_some_and(|m| m.is_enabled())
@@ -2308,12 +2316,14 @@ pub(super) struct GemmScratch {
     pub(super) reuse: QuantReuse,
 }
 
-/// Which input the quantised-activation buffers currently hold, so that the
-/// next projection of the same input can skip quantising it again.
+/// Which input the quantised-activation and BF16 staging buffers currently hold,
+/// so that the next projection of the same input can skip preparing it again.
 #[derive(Default)]
 pub(super) struct QuantReuse {
-    /// Device address, rows, columns, and RHT-64 flag of the input the buffers were filled from.
+    /// Device address, rows, columns, and RHT-64 flag of the input the quantised buffers hold.
     held: Option<(usize, usize, usize, bool)>,
+    /// Staging address, input address, rows, and columns of the input the BF16 buffer holds.
+    held_bf16: Option<(usize, usize, usize, usize)>,
     /// Set by `Gemm::project_again` for the next projection only.
     requested: bool,
 }
@@ -2823,8 +2833,11 @@ impl<'a> Gemm<'a> {
             ResidentLayout::RawTable { format, .. } if format.wants_rht64()
         );
         let key = (x.address(), n, cols, wants_rht64);
-        let skip_quantise = std::mem::take(&mut reuse.requested) && reuse.held == Some(key);
+        let reuse_requested = std::mem::take(&mut reuse.requested);
+        let skip_quantise = reuse_requested && reuse.held == Some(key);
+        let prev_bf16 = reuse.held_bf16;
         reuse.held = None;
+        reuse.held_bf16 = None;
         let unit = cost::gemm_unit(weight, n, QUANT_MMA_MIN_ROWS, self.mma);
         let _range = span!(
             self.cuda,
@@ -2885,7 +2898,11 @@ impl<'a> Gemm<'a> {
                             format!("no BF16 staging buffer of at least {need} elements"),
                         )
                     })?;
-                convert_f32_to_bf16_n(self.cuda, staged, x, need)?;
+                let bf16_key = (staged.address(), x.address(), n, cols);
+                if !(reuse_requested && prev_bf16 == Some(bf16_key)) {
+                    convert_f32_to_bf16_n(self.cuda, staged, x, need)?;
+                }
+                reuse.held_bf16 = Some(bf16_key);
                 self.blas.gemm_bf16(out, primary, staged, gemm_shape)?;
             }
             ResidentLayout::CachedInt8 { blocks_per_row } => {
@@ -3845,22 +3862,84 @@ fn run_delta_net_batch(
         &mut delta.z,
         n,
     )?;
-    gemm.project(
-        Op::RecurrentProj,
-        scratch,
-        &dn.a_proj,
-        normed,
-        &mut delta.a,
-        n,
-    )?;
-    gemm.project(
-        Op::RecurrentProj,
-        scratch,
-        &dn.b_proj,
-        normed,
-        &mut delta.b,
-        n,
-    )?;
+    if n < SMALL_AB_MATMUL_MAX_ROWS
+        && let (Some((wa, ra, ca)), Some((wb, rb, cb))) =
+            (dn.a_proj.bf16_matrix(), dn.b_proj.bf16_matrix())
+        && ca == cb
+    {
+        let _r = span!(
+            cuda,
+            Op::RecurrentProj,
+            cost::project(&dn.a_proj, n, Compute::Fp32).plus(cost::project(
+                &dn.b_proj,
+                n,
+                Compute::Fp32
+            )),
+            "L{} deltanet.ab_proj [{n}x{ca}->{ra}+{rb}]",
+            nvtx::layer()
+        );
+        dn.a_proj.capture_input(cuda, normed, n)?;
+        dn.b_proj.capture_input(cuda, normed, n)?;
+        small_bf16_matmul2_f32(
+            cuda,
+            wa,
+            &mut delta.a,
+            ra,
+            wb,
+            &mut delta.b,
+            rb,
+            normed,
+            n,
+            ca,
+        )?;
+    } else if n < SMALL_AB_MATMUL_MAX_ROWS
+        && let (Some((wa, ra, ca)), Some((wb, rb, cb))) =
+            (dn.a_proj.f32_matrix(), dn.b_proj.f32_matrix())
+        && ca == cb
+    {
+        let _r = span!(
+            cuda,
+            Op::RecurrentProj,
+            cost::project(&dn.a_proj, n, Compute::Fp32).plus(cost::project(
+                &dn.b_proj,
+                n,
+                Compute::Fp32
+            )),
+            "L{} deltanet.ab_proj [{n}x{ca}->{ra}+{rb}]",
+            nvtx::layer()
+        );
+        dn.a_proj.capture_input(cuda, normed, n)?;
+        dn.b_proj.capture_input(cuda, normed, n)?;
+        small_f32_matmul2_f32(
+            cuda,
+            wa,
+            &mut delta.a,
+            ra,
+            wb,
+            &mut delta.b,
+            rb,
+            normed,
+            n,
+            ca,
+        )?;
+    } else {
+        gemm.project_again(
+            Op::RecurrentProj,
+            scratch,
+            &dn.a_proj,
+            normed,
+            &mut delta.a,
+            n,
+        )?;
+        gemm.project_again(
+            Op::RecurrentProj,
+            scratch,
+            &dn.b_proj,
+            normed,
+            &mut delta.b,
+            n,
+        )?;
+    }
 
     let scale = (1.0f64 / (dn.head_key_dim as f64).sqrt()) as f32;
     let group_size = if dn.num_key_heads > 0 && dn.num_value_heads > dn.num_key_heads {

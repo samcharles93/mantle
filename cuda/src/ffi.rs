@@ -3164,6 +3164,31 @@ unsafe extern "C" {
         cols: i32,
         stream: CudaStream,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaSmallF32MatVec2F32(
+        w0: *const f32,
+        y0: *mut f32,
+        rows0: i32,
+        w1: *const f32,
+        y1: *mut f32,
+        rows1: i32,
+        x: *const f32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaSmallF32MatMul2F32(
+        w0: *const f32,
+        y0: *mut f32,
+        rows0: i32,
+        w1: *const f32,
+        y1: *mut f32,
+        rows1: i32,
+        x: *const f32,
+        n: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
 
     // Inkling MTP drafter kernels (`kernels/mtp.cu`).
     #[allow(clippy::too_many_arguments)]

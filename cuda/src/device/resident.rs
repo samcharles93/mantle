@@ -158,6 +158,14 @@ impl Resident {
         ))
     }
 
+    pub(crate) fn f32_matrix(&self) -> Option<(&DeviceBuffer, usize, usize)> {
+        (self.layout == ResidentLayout::DenseF32 && self.stride == self.cols).then_some((
+            &self.buffers.primary,
+            self.rows,
+            self.cols,
+        ))
+    }
+
     /// `out = W * x`. `x` must hold at least `self.cols` elements, `out` at
     /// least `self.rows`, and `bf16` at least `self.cols` (only written for
     /// BF16 weights).

@@ -150,35 +150,20 @@ pub(super) fn run_delta_net(
             x_scale,
             qkv_z_ready,
         )? {
-            if let (Some((wa, ra, ca)), Some((wb, rb, cb))) =
-                (dn.a_proj.bf16_matrix(), dn.b_proj.bf16_matrix())
-                && ca == cb
-            {
-                small_bf16_matvec2_f32(cuda, wa, &mut delta.a, ra, wb, &mut delta.b, rb, norm, ca)?;
-            } else {
-                matvec_selected(
-                    cuda,
-                    blas,
-                    mode,
-                    &dn.a_proj,
-                    &mut delta.a,
-                    norm,
-                    bf16_act,
-                    x_quant,
-                    x_scale,
-                )?;
-                matvec_selected(
-                    cuda,
-                    blas,
-                    mode,
-                    &dn.b_proj,
-                    &mut delta.b,
-                    norm,
-                    bf16_act,
-                    x_quant,
-                    x_scale,
-                )?;
-            }
+            project_deltanet_ab_decode(
+                cuda,
+                blas,
+                mode,
+                &dn.a_proj,
+                &mut delta.a,
+                &dn.b_proj,
+                &mut delta.b,
+                norm,
+                bf16_act,
+                x_quant,
+                x_scale,
+                None,
+            )?;
         } else {
             matvec_selected_ready(
                 cuda,
@@ -199,32 +184,22 @@ pub(super) fn run_delta_net(
                 cuda,
                 blas,
                 mode,
-                &dn.a_proj,
-                &mut delta.a,
-                norm,
-                bf16_act,
-                x_quant,
-                x_scale,
-                qkv_z_ready,
-            )?;
-            matvec_selected_ready(
-                cuda,
-                blas,
-                mode,
-                &dn.b_proj,
-                &mut delta.b,
-                norm,
-                bf16_act,
-                x_quant,
-                x_scale,
-                qkv_z_ready,
-            )?;
-            matvec_selected_ready(
-                cuda,
-                blas,
-                mode,
                 &dn.z_proj,
                 &mut delta.z,
+                norm,
+                bf16_act,
+                x_quant,
+                x_scale,
+                qkv_z_ready,
+            )?;
+            project_deltanet_ab_decode(
+                cuda,
+                blas,
+                mode,
+                &dn.a_proj,
+                &mut delta.a,
+                &dn.b_proj,
+                &mut delta.b,
                 norm,
                 bf16_act,
                 x_quant,
@@ -275,11 +250,10 @@ pub(super) fn run_delta_net(
         group_size,
     )?;
 
-    // Write the normed, gated output into `delta.v` (dead after
-    // `deltanet_recurrent`) so `out` and `y` remain distinct for `__restrict__`.
-    rmsnorm_gated_heads_quant(
+    // Skip writing `delta.v` when `out_proj` consumes the pre-quantized int8 blocks directly.
+    rmsnorm_gated_heads_quant_opt(
         cuda,
-        &mut delta.v,
+        o_ready.is_none().then_some(&mut delta.v),
         &delta.out,
         &delta.z,
         &dn.norm,
@@ -307,6 +281,49 @@ pub(super) fn run_delta_net(
         x_scale,
         o_ready,
     )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_deltanet_ab_decode(
+    cuda: &Cuda,
+    blas: &Blas,
+    mode: Int8Decode,
+    a_proj: &Resident,
+    a_out: &mut DeviceBuffer,
+    b_proj: &Resident,
+    b_out: &mut DeviceBuffer,
+    norm: &DeviceBuffer,
+    bf16_act: &mut DeviceBuffer,
+    x_quant: &mut DeviceBuffer,
+    x_scale: &mut DeviceBuffer,
+    ready: Option<usize>,
+) -> Result<(), DeviceError> {
+    if let (Some((wa, ra, ca)), Some((wb, rb, cb))) = (a_proj.bf16_matrix(), b_proj.bf16_matrix())
+        && ca == cb
+    {
+        small_bf16_matvec2_f32(cuda, wa, a_out, ra, wb, b_out, rb, norm, ca)?;
+    } else if let (Some((wa, ra, ca)), Some((wb, rb, cb))) =
+        (a_proj.f32_matrix(), b_proj.f32_matrix())
+        && ca == cb
+    {
+        small_f32_matvec2_f32(cuda, wa, a_out, ra, wb, b_out, rb, norm, ca)?;
+    } else if !try_dp4a_group(
+        cuda,
+        mode,
+        &mut [(a_proj, a_out), (b_proj, b_out)],
+        norm,
+        x_quant,
+        x_scale,
+        ready,
+    )? {
+        matvec_selected_ready(
+            cuda, blas, mode, a_proj, a_out, norm, bf16_act, x_quant, x_scale, ready,
+        )?;
+        matvec_selected_ready(
+            cuda, blas, mode, b_proj, b_out, norm, bf16_act, x_quant, x_scale, ready,
+        )?;
+    }
     Ok(())
 }
 
