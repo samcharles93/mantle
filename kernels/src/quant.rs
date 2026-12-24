@@ -779,7 +779,7 @@ const NQ4_PLANES_MODE_I8: u8 = 1;
 /// (`128 * sum(x_b)` computed once per activation) and runs at 1 `vpdpbusd`
 /// per block.
 #[cfg(target_arch = "x86_64")]
-const NQ4_LEVELS_U8: [u8; 16] = {
+pub(crate) const NQ4_LEVELS_U8: [u8; 16] = {
     let mut t = [0u8; 16];
     let mut i = 0;
     while i < 16 {

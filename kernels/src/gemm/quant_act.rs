@@ -171,16 +171,23 @@ pub fn quantize_activation_blocks(
     }
 }
 
-/// Quantizes `blocks` blocks of `x` directly into biased pair-order `u8`
-/// (`[even0..15, odd0..15] ^ 0x80`) and `scales[..blocks]`, matching
-/// [`quantize_activation_blocks`]'s `q8_pair` output bit-for-bit.
-pub fn quantize_u8_pair_blocks(x: &[f32], blocks: usize, scales: &mut [f32], u8_pair: &mut [u8]) {
+/// Quantizes `blocks` blocks of `x` directly into signed pair-order `i8`
+/// (`[even0..15, odd0..15]`), `scales[..blocks]`, and `bias_128[b] = 128 * sum(q_b)`,
+/// matching [`quantize_activation_blocks`]'s `q8_pair` and `bias << 4` bit-for-bit.
+pub fn quantize_i8_pair_bias_blocks(
+    x: &[f32],
+    blocks: usize,
+    scales: &mut [f32],
+    q8_pair: &mut [i8],
+    bias_128: &mut [i32],
+) {
     if blocks == 0 {
         return;
     }
     let n = blocks * BLOCK;
     assert!(scales.len() >= blocks, "scale buffer too short");
-    assert!(u8_pair.len() >= n, "u8_pair buffer too short");
+    assert!(q8_pair.len() >= n, "q8_pair buffer too short");
+    assert!(bias_128.len() >= blocks, "bias_128 buffer too short");
     let f = cpu::features();
     let full = if f.avx2 {
         blocks.min(x.len() / BLOCK)
@@ -189,26 +196,30 @@ pub fn quantize_u8_pair_blocks(x: &[f32], blocks: usize, scales: &mut [f32], u8_
     };
     #[cfg(target_arch = "x86_64")]
     if full > 0 && f.avx2 {
-        // SAFETY: avx2 was detected; `x` covers `full * 32` f32s and
-        // `u8_pair` covers `full * 32` bytes.
+        // SAFETY: avx2 was detected; `x` covers `full * 32` f32s, `q8_pair`
+        // covers `full * 32` bytes, and `bias_128` covers `full` i32s.
         unsafe {
-            avx2::quantize_u8_pair_slice(
+            avx2::quantize_i8_pair_bias_slice(
                 &x[..full * BLOCK],
                 &mut scales[..full],
-                &mut u8_pair[..full * BLOCK],
+                &mut q8_pair[..full * BLOCK],
+                &mut bias_128[..full],
             )
         };
     }
     let mut q = [0i8; BLOCK];
-    for (b, scale) in scales.iter_mut().enumerate().take(blocks).skip(full) {
+    for b in full..blocks {
         let lo = (b * BLOCK).min(x.len());
         let hi = (b * BLOCK + BLOCK).min(x.len());
-        *scale = quantize_block_scalar(&x[lo..hi], &mut q);
+        scales[b] = quantize_block_scalar(&x[lo..hi], &mut q);
         let base = b * BLOCK;
+        let mut sum = 0i32;
         for (i, &v) in q.iter().enumerate() {
+            sum += i32::from(v);
             let pi = i / 2 + (i % 2) * 16;
-            u8_pair[base + pi] = (v as u8) ^ 0x80;
+            q8_pair[base + pi] = v;
         }
+        bias_128[b] = sum << 7;
     }
 }
 
@@ -437,22 +448,23 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub unsafe fn quantize_u8_pair_slice(x: &[f32], scales: &mut [f32], u8_pair: &mut [u8]) {
-        // SAFETY: caller verified `scales.len() * 32 == x.len() == u8_pair.len()`.
+    pub unsafe fn quantize_i8_pair_bias_slice(
+        x: &[f32],
+        scales: &mut [f32],
+        q8_pair: &mut [i8],
+        bias_128: &mut [i32],
+    ) {
+        // SAFETY: caller verified `scales.len() == bias_128.len()` and `scales.len() * 32 == x.len() == q8_pair.len()`.
         unsafe {
             let shuf = pair_shuffle_mask();
-            let bias = _mm256_set1_epi8(-128);
-            for (b, s) in scales.iter_mut().enumerate() {
+            for b in 0..scales.len() {
                 let (scale_out, parts) = quant_block_i32(x.as_ptr().add(b * BLOCK));
-                *s = scale_out;
+                *scales.get_unchecked_mut(b) = scale_out;
+                *bias_128.get_unchecked_mut(b) = sum_i32_x32(parts) << 7;
                 let (p01, p23) = pack_i16_halves(parts);
                 let elem = pack_i8_elem(p01, p23);
                 let pair = pack_i8_pair(elem, shuf);
-                let biased = _mm256_xor_si256(pair, bias);
-                _mm256_storeu_si256(
-                    u8_pair.as_mut_ptr().add(b * BLOCK).cast::<__m256i>(),
-                    biased,
-                );
+                _mm256_storeu_si256(q8_pair.as_mut_ptr().add(b * BLOCK).cast::<__m256i>(), pair);
             }
         }
     }
@@ -672,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn u8_pair_matches_quantize_activation_blocks() {
+    fn i8_pair_bias_matches_quantize_activation_blocks() {
         let blocks = 5;
         let mut x = vec![0.0f32; blocks * BLOCK - 7];
         for (i, v) in x.iter_mut().enumerate() {
@@ -680,27 +692,29 @@ mod tests {
         }
         let mut want_scales = vec![0.0f32; blocks];
         let mut want_pair = vec![0i8; blocks * BLOCK];
+        let mut want_bias = vec![0i32; blocks];
         quantize_activation_blocks(
             &x,
             blocks,
             &mut want_scales,
             QuantOutputs {
                 q8_pair: Some(&mut want_pair),
+                bias: Some(&mut want_bias),
                 ..Default::default()
             },
         );
         let mut got_scales = vec![0.0f32; blocks];
-        let mut got_u8 = vec![0u8; blocks * BLOCK];
-        quantize_u8_pair_blocks(&x, blocks, &mut got_scales, &mut got_u8);
+        let mut got_i8 = vec![0i8; blocks * BLOCK];
+        let mut got_bias_128 = vec![0i32; blocks];
+        quantize_i8_pair_bias_blocks(&x, blocks, &mut got_scales, &mut got_i8, &mut got_bias_128);
         for b in 0..blocks {
             assert_eq!(
                 got_scales[b].to_bits(),
                 want_scales[b].to_bits(),
                 "scale {b}"
             );
+            assert_eq!(got_bias_128[b], want_bias[b] << 4, "bias_128 {b}");
         }
-        for i in 0..blocks * BLOCK {
-            assert_eq!(got_u8[i], (want_pair[i] as u8) ^ 0x80, "byte {i}");
-        }
+        assert_eq!(got_i8, want_pair);
     }
 }

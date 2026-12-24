@@ -22,7 +22,9 @@ use crate::gemm::layout::{
     BLOCK, Family, MAX_BLOCKS_PER_ROW, QuantLayout, decode_packed4_row, grouped_regions,
     is_packed4_dtype, packed4_row_scales, quant_layout,
 };
-use crate::gemm::quant_act::{QuantOutputs, quantize_activation_blocks, quantize_u8_pair_blocks};
+use crate::gemm::quant_act::{
+    QuantOutputs, quantize_activation_blocks, quantize_i8_pair_bias_blocks,
+};
 use crate::quant::{
     K6_BLOCK_BYTES, K6Weights, NQ4_BLOCK_BYTES, Nq4Weights, TcWeights, TqWeights, decode_k6_row,
     decode_nq4_row, decode_tc_row_q8, decode_tq_row, rht64_forward_into,
@@ -1163,16 +1165,18 @@ pub fn matmat_quant_serial(dst: &mut [f32], w: &QuantMat<'_>, x: &[f32], n: usiz
     matmat_quant_impl(dst, w, x, n, true)
 }
 
-/// Pre-quantized activation batch for [`matmat_nq4_prequant`], holding biased
-/// pair-order `u8` activations (`[even0..15, odd0..15] ^ 0x80`) and per-block
-/// `f32` scales so a caller can quantize shared inputs once and reuse the
-/// buffers across multiple matrix multiplies without heap churn.
+/// Pre-quantized activation batch for [`matmat_nq4_prequant`], holding signed
+/// pair-order `i8` activations (`[even0..15, odd0..15]`), per-block `f32`
+/// scales, and `bias_128[b] = 128 * sum(q_b)` so a caller can quantize shared
+/// inputs once and reuse the buffers across multiple matrix multiplies without
+/// heap churn.
 #[derive(Clone, Debug, Default)]
 pub struct Nq4ActBatch {
     pub n: usize,
     pub blocks: usize,
-    pub u8_pair: Vec<u8>,
+    pub q8_pair: Vec<i8>,
     pub scales: Vec<f32>,
+    pub bias_128: Vec<i32>,
 }
 
 impl Nq4ActBatch {
@@ -1180,8 +1184,9 @@ impl Nq4ActBatch {
         Self {
             n: 0,
             blocks: 0,
-            u8_pair: Vec::new(),
+            q8_pair: Vec::new(),
             scales: Vec::new(),
+            bias_128: Vec::new(),
         }
     }
 
@@ -1194,35 +1199,43 @@ impl Nq4ActBatch {
         let blocks = cols / BLOCK;
         self.n = n;
         self.blocks = blocks;
-        let need_u8 = n * cols;
+        let need_q = n * cols;
         let need_s = n * blocks;
-        if self.u8_pair.len() < need_u8 {
-            self.u8_pair.resize(need_u8, 0);
+        if self.q8_pair.len() < need_q {
+            self.q8_pair.resize(need_q, 0);
         }
         if self.scales.len() < need_s {
             self.scales.resize(need_s, 0.0);
         }
+        if self.bias_128.len() < need_s {
+            self.bias_128.resize(need_s, 0);
+        }
         if n == 0 || cols == 0 {
             return;
         }
-        assert!(x.len() >= need_u8, "nq4 batch input shorter than n * cols");
-        let xrows = &x[..need_u8];
-        let u8_out = &mut self.u8_pair[..need_u8];
+        assert!(x.len() >= need_q, "nq4 batch input shorter than n * cols");
+        let xrows = &x[..need_q];
+        let q8_out = &mut self.q8_pair[..need_q];
         let s_out = &mut self.scales[..need_s];
+        let b_out = &mut self.bias_128[..need_s];
         if parallel_rows && n >= 4 {
             parallel::init();
             xrows
                 .par_chunks_exact(cols)
-                .zip(u8_out.par_chunks_exact_mut(cols))
+                .zip(q8_out.par_chunks_exact_mut(cols))
                 .zip(s_out.par_chunks_exact_mut(blocks))
-                .for_each(|((xr, ur), sr)| quantize_u8_pair_blocks(xr, blocks, sr, ur));
+                .zip(b_out.par_chunks_exact_mut(blocks))
+                .for_each(|(((xr, qr), sr), br)| {
+                    quantize_i8_pair_bias_blocks(xr, blocks, sr, qr, br)
+                });
         } else {
-            for ((xr, ur), sr) in xrows
+            for (((xr, qr), sr), br) in xrows
                 .chunks_exact(cols)
-                .zip(u8_out.chunks_exact_mut(cols))
+                .zip(q8_out.chunks_exact_mut(cols))
                 .zip(s_out.chunks_exact_mut(blocks))
+                .zip(b_out.chunks_exact_mut(blocks))
             {
-                quantize_u8_pair_blocks(xr, blocks, sr, ur);
+                quantize_i8_pair_bias_blocks(xr, blocks, sr, qr, br);
             }
         }
     }
@@ -1234,22 +1247,27 @@ impl Nq4ActBatch {
         let row_bytes = blocks * BLOCK;
         self.n = n;
         self.blocks = blocks;
-        let need_u8 = n * row_bytes;
+        let need_q = n * row_bytes;
         let need_s = n * blocks;
-        if self.u8_pair.len() < need_u8 {
-            self.u8_pair.resize(need_u8, 0);
+        if self.q8_pair.len() < need_q {
+            self.q8_pair.resize(need_q, 0);
         }
         if self.scales.len() < need_s {
             self.scales.resize(need_s, 0.0);
         }
+        if self.bias_128.len() < need_s {
+            self.bias_128.resize(need_s, 0);
+        }
         for (slot, &(_, pos, _)) in group.iter().enumerate() {
-            let src_u8 = pos * row_bytes;
-            let dst_u8 = slot * row_bytes;
-            self.u8_pair[dst_u8..dst_u8 + row_bytes]
-                .copy_from_slice(&src.u8_pair[src_u8..src_u8 + row_bytes]);
+            let src_q = pos * row_bytes;
+            let dst_q = slot * row_bytes;
+            self.q8_pair[dst_q..dst_q + row_bytes]
+                .copy_from_slice(&src.q8_pair[src_q..src_q + row_bytes]);
             let src_s = pos * blocks;
             let dst_s = slot * blocks;
             self.scales[dst_s..dst_s + blocks].copy_from_slice(&src.scales[src_s..src_s + blocks]);
+            self.bias_128[dst_s..dst_s + blocks]
+                .copy_from_slice(&src.bias_128[src_s..src_s + blocks]);
         }
     }
 }
@@ -1312,8 +1330,9 @@ pub fn matmat_nq4_prequant(
                 row0,
                 row1,
                 act.blocks,
-                &act.u8_pair[..act.n * act.blocks * BLOCK],
+                &act.q8_pair[..act.n * act.blocks * BLOCK],
                 &act.scales[..act.n * act.blocks],
+                &act.bias_128[..act.n * act.blocks],
                 act.n,
             );
         }
@@ -2472,6 +2491,56 @@ fn matmat_quant_impl(dst: &mut [f32], w: &QuantMat<'_>, x: &[f32], n: usize, ser
         "matmat shape mismatch"
     );
 
+    #[cfg(target_arch = "x86_64")]
+    if w.cache.is_none() && can_nq4_prequant(w) {
+        thread_local! {
+            static DENSE_NQ4_ACT: std::cell::RefCell<Nq4ActBatch> =
+                const { std::cell::RefCell::new(Nq4ActBatch::new()) };
+        }
+        let work = n.saturating_mul(w.rows).saturating_mul(w.cols);
+        let par = !serial && work >= (1 << 17);
+        DENSE_NQ4_ACT.with(|cell| {
+            let mut act = cell.borrow_mut();
+            act.quantize_rows(x, n, w.cols, par);
+            if !par {
+                let ok = matmat_nq4_prequant(dst, w, 0, w.rows, &act);
+                debug_assert!(ok);
+                return;
+            }
+            parallel::init();
+            let threads = rayon::current_num_threads().max(1).min(w.rows.max(1));
+            if threads <= 1 {
+                let ok = matmat_nq4_prequant(dst, w, 0, w.rows, &act);
+                debug_assert!(ok);
+                return;
+            }
+            let align = if n == 1 { 8 } else { 4 };
+            let per = w.rows.div_ceil(threads).next_multiple_of(align);
+            let act_ref = &*act;
+            let parts: Vec<Vec<f32>> = (0..w.rows.div_ceil(per))
+                .into_par_iter()
+                .map(|t| {
+                    let i0 = t * per;
+                    let i1 = (i0 + per).min(w.rows);
+                    let width = i1 - i0;
+                    let mut buf = vec![0.0f32; n * width];
+                    let ok = matmat_nq4_prequant(&mut buf, w, i0, width, act_ref);
+                    debug_assert!(ok);
+                    buf
+                })
+                .collect();
+            for (t, buf) in parts.iter().enumerate() {
+                let i0 = t * per;
+                let i1 = (i0 + per).min(w.rows);
+                let width = i1 - i0;
+                for (r, row) in buf.chunks_exact(width).enumerate() {
+                    dst[r * w.rows + i0..r * w.rows + i1].copy_from_slice(row);
+                }
+            }
+        });
+        return;
+    }
+
     let blocks = w.cols / 32;
     let needs = Needs::for_weight(w);
     let work = n.saturating_mul(w.rows).saturating_mul(w.cols);
@@ -3391,9 +3460,35 @@ mod avx2 {
         }
     }
 
-    /// Reduces eight 8-lane block-dot vectors to one vector holding their
-    /// eight totals in order `[a0,a1,a2,a3, a4,a5,a6,a7]`. Integer addition is
-    /// exact, so this order cannot change an output.
+    /// Reduces eight 8-lane block-dot vectors to one integer vector holding
+    /// their eight totals in order `[a0,a1,a2,a3, a4,a5,a6,a7]`. Integer
+    /// addition is exact, so this order cannot change an output.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn reduce_8x8_i32(
+        a0: __m256i,
+        a1: __m256i,
+        a2: __m256i,
+        a3: __m256i,
+        a4: __m256i,
+        a5: __m256i,
+        a6: __m256i,
+        a7: __m256i,
+    ) -> __m256i {
+        // SAFETY: pure register work on 256-bit vectors.
+        unsafe {
+            let p01 = _mm256_hadd_epi32(a0, a1);
+            let p23 = _mm256_hadd_epi32(a2, a3);
+            let p45 = _mm256_hadd_epi32(a4, a5);
+            let p67 = _mm256_hadd_epi32(a6, a7);
+            let q03 = _mm256_hadd_epi32(p01, p23);
+            let q47 = _mm256_hadd_epi32(p45, p67);
+            let t03 = _mm256_add_epi32(q03, _mm256_permute2x128_si256(q03, q03, 0x01));
+            let t47 = _mm256_add_epi32(q47, _mm256_permute2x128_si256(q47, q47, 0x01));
+            _mm256_permute2x128_si256(t03, t47, 0x20)
+        }
+    }
+
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     unsafe fn reduce_8x8(
@@ -3407,18 +3502,7 @@ mod avx2 {
         a7: __m256i,
     ) -> __m256 {
         // SAFETY: pure register work on 256-bit vectors.
-        unsafe {
-            let p01 = _mm256_hadd_epi32(a0, a1);
-            let p23 = _mm256_hadd_epi32(a2, a3);
-            let p45 = _mm256_hadd_epi32(a4, a5);
-            let p67 = _mm256_hadd_epi32(a6, a7);
-            let q03 = _mm256_hadd_epi32(p01, p23);
-            let q47 = _mm256_hadd_epi32(p45, p67);
-            let t03 = _mm256_add_epi32(q03, _mm256_permute2x128_si256(q03, q03, 0x01));
-            let t47 = _mm256_add_epi32(q47, _mm256_permute2x128_si256(q47, q47, 0x01));
-            let r = _mm256_permute2x128_si256(t03, t47, 0x20);
-            _mm256_cvtepi32_ps(r)
-        }
+        unsafe { _mm256_cvtepi32_ps(reduce_8x8_i32(a0, a1, a2, a3, a4, a5, a6, a7)) }
     }
 
     /// `vpmaddubsw` then `vpmaddwd` with ones: eight int32 partial sums of
@@ -4233,13 +4317,29 @@ mod avx2 {
     }
 
     #[inline(always)]
-    unsafe fn unpack_nq4_pair_i8(p: *const u8, mask128: __m128i, table256: __m256i) -> __m256i {
+    unsafe fn unpack_nq4_pair_u8(p: *const u8, mask128: __m128i, table256: __m256i) -> __m256i {
         // SAFETY: caller ensures 16 readable bytes at `p` and AVX2.
         unsafe {
             let v = _mm_loadu_si128(p.cast::<__m128i>());
             let lo = _mm_and_si128(v, mask128);
             let hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask128);
             _mm256_shuffle_epi8(table256, _mm256_set_m128i(hi, lo))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn nq4_dot_row(
+        dp: *const u8,
+        b: usize,
+        mask128: __m128i,
+        table256: __m256i,
+        zero: __m256i,
+        xv: __m256i,
+    ) -> __m256i {
+        // SAFETY: caller ensures `dp` covers block `b` and avx2+avxvnni enabled.
+        unsafe {
+            let w = unpack_nq4_pair_u8(dp.add(b * 16), mask128, table256);
+            dpbusd(zero, w, xv)
         }
     }
 
@@ -4258,14 +4358,22 @@ mod avx2 {
     }
 
     #[inline(always)]
+    unsafe fn bf16_bits(p: *const u8, off: usize) -> i32 {
+        // SAFETY: caller guarantees `p` covers `off..off + 2`.
+        unsafe { (u16::from_le_bytes([*p.add(off), *p.add(off + 1)]) as i32) << 16 }
+    }
+
+    #[inline(always)]
     unsafe fn load_bf16_scales_x4<const BPG: usize>(sp: [*const u8; 4], b: usize) -> __m128 {
         // SAFETY: caller guarantees `sp[j]` covers group `b / BPG`.
         unsafe {
             let off = (b / BPG) * 2;
-            let s = |j: usize| -> i32 {
-                (u16::from_le_bytes([*sp[j].add(off), *sp[j].add(off + 1)]) as i32) << 16
-            };
-            _mm_castsi128_ps(_mm_setr_epi32(s(0), s(1), s(2), s(3)))
+            _mm_castsi128_ps(_mm_setr_epi32(
+                bf16_bits(sp[0], off),
+                bf16_bits(sp[1], off),
+                bf16_bits(sp[2], off),
+                bf16_bits(sp[3], off),
+            ))
         }
     }
 
@@ -4274,18 +4382,15 @@ mod avx2 {
         // SAFETY: caller guarantees `sp[j]` covers group `b / BPG`.
         unsafe {
             let off = (b / BPG) * 2;
-            let s = |j: usize| -> i32 {
-                (u16::from_le_bytes([*sp[j].add(off), *sp[j].add(off + 1)]) as i32) << 16
-            };
             _mm256_castsi256_ps(_mm256_setr_epi32(
-                s(0),
-                s(1),
-                s(2),
-                s(3),
-                s(4),
-                s(5),
-                s(6),
-                s(7),
+                bf16_bits(sp[0], off),
+                bf16_bits(sp[1], off),
+                bf16_bits(sp[2], off),
+                bf16_bits(sp[3], off),
+                bf16_bits(sp[4], off),
+                bf16_bits(sp[5], off),
+                bf16_bits(sp[6], off),
+                bf16_bits(sp[7], off),
             ))
         }
     }
@@ -4295,43 +4400,146 @@ mod avx2 {
     unsafe fn nq4_8x1_bpg<const BPG: usize>(
         dst: &mut [f32],
         nq4: &Nq4Weights<'_>,
-        row0: usize,
-        row1: usize,
+        row_start: usize,
+        row_end: usize,
         blocks: usize,
-        u8_pair: &[u8],
+        q8_pair: &[i8],
         x_scales: &[f32],
+        bias_128: &[i32],
     ) -> usize {
         let data_ptr = nq4.data.as_ptr();
         let scales_ptr = nq4.scales.as_ptr();
         let row_data = blocks * NQ4_BLOCK_BYTES;
         let row_scale = nq4.groups_per_row * 2;
-        let mut i = row0;
+        let mut i = row_start;
         // SAFETY: bounds checked in `matmat_nq4_prequant`; avx2+fma+avxvnni enabled.
         unsafe {
             let mask128 = _mm_set1_epi8(0x0F);
             let table256 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
-                mcf::NQ4_LEVELS.as_ptr() as *const __m128i
+                crate::quant::NQ4_LEVELS_U8.as_ptr() as *const __m128i,
             ));
-            let c80 = _mm256_set1_epi8(-128);
             let zero = _mm256_setzero_si256();
-            while i + 8 <= row1 {
+            while i + 8 <= row_end {
                 let dp: [*const u8; 8] = std::array::from_fn(|j| data_ptr.add((i + j) * row_data));
                 let sp: [*const u8; 8] =
                     std::array::from_fn(|j| scales_ptr.add((i + j) * row_scale));
                 let mut acc = _mm256_setzero_ps();
                 for b in 0..blocks {
-                    let xv = _mm256_loadu_si256(u8_pair.as_ptr().add(b * BLOCK).cast());
-                    let d = |j: usize| -> __m256i {
-                        let w = unpack_nq4_pair_i8(dp[j].add(b * 16), mask128, table256);
-                        _mm256_sub_epi32(dpbusd(zero, xv, w), dpbusd(zero, c80, w))
-                    };
-                    let dots = reduce_8x8(d(0), d(1), d(2), d(3), d(4), d(5), d(6), d(7));
+                    let xv = _mm256_loadu_si256(q8_pair.as_ptr().add(b * BLOCK).cast());
+                    let d0 = nq4_dot_row(dp[0], b, mask128, table256, zero, xv);
+                    let d1 = nq4_dot_row(dp[1], b, mask128, table256, zero, xv);
+                    let d2 = nq4_dot_row(dp[2], b, mask128, table256, zero, xv);
+                    let d3 = nq4_dot_row(dp[3], b, mask128, table256, zero, xv);
+                    let d4 = nq4_dot_row(dp[4], b, mask128, table256, zero, xv);
+                    let d5 = nq4_dot_row(dp[5], b, mask128, table256, zero, xv);
+                    let d6 = nq4_dot_row(dp[6], b, mask128, table256, zero, xv);
+                    let d7 = nq4_dot_row(dp[7], b, mask128, table256, zero, xv);
+                    let raw = reduce_8x8_i32(d0, d1, d2, d3, d4, d5, d6, d7);
+                    let xb = _mm256_set1_epi32(*bias_128.get_unchecked(b));
+                    let dots = _mm256_cvtepi32_ps(_mm256_sub_epi32(raw, xb));
                     let wsb = load_bf16_scales_x8_ptrs::<BPG>(sp, b);
                     let xs = _mm256_set1_ps(*x_scales.get_unchecked(b));
                     acc = _mm256_add_ps(acc, _mm256_mul_ps(dots, _mm256_mul_ps(wsb, xs)));
                 }
-                _mm256_storeu_ps(dst.as_mut_ptr().add(i - row0), acc);
+                _mm256_storeu_ps(dst.as_mut_ptr().add(i - row_start), acc);
                 i += 8;
+            }
+        }
+        i
+    }
+
+    /// 4 weight rows x `2 * PAIRS` activation rows packed into `PAIRS` 256-bit
+    /// accumulators (two 4-row token slices per YMM register), keeping up to 8
+    /// tokens resident in 4 YMM accumulators with 1 `vpdpbusd` per block.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma,avxvnni")]
+    unsafe fn nq4_4x2p_bpg<const PAIRS: usize, const BPG: usize>(
+        dst: &mut [f32],
+        ld: usize,
+        nq4: &Nq4Weights<'_>,
+        row0: usize,
+        row_start: usize,
+        row_end: usize,
+        blocks: usize,
+        q8_pair: &[i8],
+        x_scales: &[f32],
+        bias_128: &[i32],
+        r0: usize,
+    ) -> usize {
+        let data_ptr = nq4.data.as_ptr();
+        let scales_ptr = nq4.scales.as_ptr();
+        let row_data = blocks * NQ4_BLOCK_BYTES;
+        let row_scale = nq4.groups_per_row * 2;
+        let row_len = blocks * BLOCK;
+        let mut i = row_start;
+        // SAFETY: bounds checked in `matmat_nq4_prequant`; avx2+fma+avxvnni enabled.
+        unsafe {
+            let mask128 = _mm_set1_epi8(0x0F);
+            let table256 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                crate::quant::NQ4_LEVELS_U8.as_ptr() as *const __m128i,
+            ));
+            let zero = _mm256_setzero_si256();
+            while i + 4 <= row_end {
+                let dp: [*const u8; 4] = std::array::from_fn(|j| data_ptr.add((i + j) * row_data));
+                let sp: [*const u8; 4] =
+                    std::array::from_fn(|j| scales_ptr.add((i + j) * row_scale));
+                let mut acc = [_mm256_setzero_ps(); PAIRS];
+                for b in 0..blocks {
+                    let w0 = unpack_nq4_pair_u8(dp[0].add(b * 16), mask128, table256);
+                    let w1 = unpack_nq4_pair_u8(dp[1].add(b * 16), mask128, table256);
+                    let w2 = unpack_nq4_pair_u8(dp[2].add(b * 16), mask128, table256);
+                    let w3 = unpack_nq4_pair_u8(dp[3].add(b * 16), mask128, table256);
+                    let ws128 = load_bf16_scales_x4::<BPG>(sp, b);
+                    let ws256 = _mm256_set_m128(ws128, ws128);
+                    for (p, acc_p) in acc.iter_mut().enumerate() {
+                        let ra = r0 + p * 2;
+                        let rb = ra + 1;
+                        let xa = _mm256_loadu_si256(
+                            q8_pair.as_ptr().add(ra * row_len + b * BLOCK).cast(),
+                        );
+                        let raw_a = reduce_4x8(
+                            dpbusd(zero, w0, xa),
+                            dpbusd(zero, w1, xa),
+                            dpbusd(zero, w2, xa),
+                            dpbusd(zero, w3, xa),
+                        );
+                        let xb = _mm256_loadu_si256(
+                            q8_pair.as_ptr().add(rb * row_len + b * BLOCK).cast(),
+                        );
+                        let raw_b = reduce_4x8(
+                            dpbusd(zero, w0, xb),
+                            dpbusd(zero, w1, xb),
+                            dpbusd(zero, w2, xb),
+                            dpbusd(zero, w3, xb),
+                        );
+                        let raw256 = _mm256_set_m128i(raw_b, raw_a);
+                        let bias_a = _mm_set1_epi32(*bias_128.get_unchecked(ra * blocks + b));
+                        let bias_b = _mm_set1_epi32(*bias_128.get_unchecked(rb * blocks + b));
+                        let dots = _mm256_cvtepi32_ps(_mm256_sub_epi32(
+                            raw256,
+                            _mm256_set_m128i(bias_b, bias_a),
+                        ));
+                        let xs_a = _mm_set1_ps(*x_scales.get_unchecked(ra * blocks + b));
+                        let xs_b = _mm_set1_ps(*x_scales.get_unchecked(rb * blocks + b));
+                        let xs256 = _mm256_set_m128(xs_b, xs_a);
+                        *acc_p =
+                            _mm256_add_ps(*acc_p, _mm256_mul_ps(dots, _mm256_mul_ps(ws256, xs256)));
+                    }
+                }
+                let col = i - row0;
+                for (p, &acc_p) in acc.iter().enumerate() {
+                    let ra = r0 + p * 2;
+                    let rb = ra + 1;
+                    _mm_storeu_ps(
+                        dst.as_mut_ptr().add(ra * ld + col),
+                        _mm256_castps256_ps128(acc_p),
+                    );
+                    _mm_storeu_ps(
+                        dst.as_mut_ptr().add(rb * ld + col),
+                        _mm256_extractf128_ps::<1>(acc_p),
+                    );
+                }
+                i += 4;
             }
         }
         i
@@ -4345,10 +4553,11 @@ mod avx2 {
         nq4: &Nq4Weights<'_>,
         row0: usize,
         row_start: usize,
-        row1: usize,
+        row_end: usize,
         blocks: usize,
-        u8_pair: &[u8],
+        q8_pair: &[i8],
         x_scales: &[f32],
+        bias_128: &[i32],
         r0: usize,
     ) -> usize {
         let data_ptr = nq4.data.as_ptr();
@@ -4361,39 +4570,33 @@ mod avx2 {
         unsafe {
             let mask128 = _mm_set1_epi8(0x0F);
             let table256 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
-                mcf::NQ4_LEVELS.as_ptr() as *const __m128i
+                crate::quant::NQ4_LEVELS_U8.as_ptr() as *const __m128i,
             ));
-            let c80 = _mm256_set1_epi8(-128);
             let zero = _mm256_setzero_si256();
-            while i + 4 <= row1 {
+            while i + 4 <= row_end {
                 let dp: [*const u8; 4] = std::array::from_fn(|j| data_ptr.add((i + j) * row_data));
                 let sp: [*const u8; 4] =
                     std::array::from_fn(|j| scales_ptr.add((i + j) * row_scale));
                 let mut acc = [_mm_setzero_ps(); M];
                 for b in 0..blocks {
-                    let w0 = unpack_nq4_pair_i8(dp[0].add(b * 16), mask128, table256);
-                    let w1 = unpack_nq4_pair_i8(dp[1].add(b * 16), mask128, table256);
-                    let w2 = unpack_nq4_pair_i8(dp[2].add(b * 16), mask128, table256);
-                    let w3 = unpack_nq4_pair_i8(dp[3].add(b * 16), mask128, table256);
-                    let wb = reduce_4x8(
-                        dpbusd(zero, c80, w0),
-                        dpbusd(zero, c80, w1),
-                        dpbusd(zero, c80, w2),
-                        dpbusd(zero, c80, w3),
-                    );
+                    let w0 = unpack_nq4_pair_u8(dp[0].add(b * 16), mask128, table256);
+                    let w1 = unpack_nq4_pair_u8(dp[1].add(b * 16), mask128, table256);
+                    let w2 = unpack_nq4_pair_u8(dp[2].add(b * 16), mask128, table256);
+                    let w3 = unpack_nq4_pair_u8(dp[3].add(b * 16), mask128, table256);
                     let ws = load_bf16_scales_x4::<BPG>(sp, b);
                     for (t, acc_t) in acc.iter_mut().enumerate() {
                         let r = r0 + t;
                         let xv = _mm256_loadu_si256(
-                            u8_pair.as_ptr().add(r * row_len + b * BLOCK).cast(),
+                            q8_pair.as_ptr().add(r * row_len + b * BLOCK).cast(),
                         );
                         let raw = reduce_4x8(
-                            dpbusd(zero, xv, w0),
-                            dpbusd(zero, xv, w1),
-                            dpbusd(zero, xv, w2),
-                            dpbusd(zero, xv, w3),
+                            dpbusd(zero, w0, xv),
+                            dpbusd(zero, w1, xv),
+                            dpbusd(zero, w2, xv),
+                            dpbusd(zero, w3, xv),
                         );
-                        let dots = _mm_cvtepi32_ps(_mm_sub_epi32(raw, wb));
+                        let xb = _mm_set1_epi32(*bias_128.get_unchecked(r * blocks + b));
+                        let dots = _mm_cvtepi32_ps(_mm_sub_epi32(raw, xb));
                         let xs = _mm_set1_ps(*x_scales.get_unchecked(r * blocks + b));
                         *acc_t = _mm_add_ps(*acc_t, _mm_mul_ps(dots, _mm_mul_ps(ws, xs)));
                     }
@@ -4416,10 +4619,11 @@ mod avx2 {
         nq4: &Nq4Weights<'_>,
         row0: usize,
         row_start: usize,
-        row1: usize,
+        row_end: usize,
         blocks: usize,
-        u8_pair: &[u8],
+        q8_pair: &[i8],
         x_scales: &[f32],
+        bias_128: &[i32],
         r0: usize,
     ) {
         let data_ptr = nq4.data.as_ptr();
@@ -4431,17 +4635,15 @@ mod avx2 {
         unsafe {
             let mask128 = _mm_set1_epi8(0x0F);
             let table256 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
-                mcf::NQ4_LEVELS.as_ptr() as *const __m128i
+                crate::quant::NQ4_LEVELS_U8.as_ptr() as *const __m128i,
             ));
-            let c80 = _mm256_set1_epi8(-128);
             let zero = _mm256_setzero_si256();
-            for i in row_start..row1 {
+            for i in row_start..row_end {
                 let dp = data_ptr.add(i * row_data);
                 let sp = scales_ptr.add(i * row_scale);
                 let mut acc = [0.0f32; M];
                 for b in 0..blocks {
-                    let w = unpack_nq4_pair_i8(dp.add(b * 16), mask128, table256);
-                    let wb = hsum8_epi32(dpbusd(zero, c80, w));
+                    let w = unpack_nq4_pair_u8(dp.add(b * 16), mask128, table256);
                     let off = (b / BPG) * 2;
                     let ws = f32::from_bits(
                         (u32::from(u16::from_le_bytes([*sp.add(off), *sp.add(off + 1)]))) << 16,
@@ -4449,9 +4651,10 @@ mod avx2 {
                     for (t, acc_t) in acc.iter_mut().enumerate() {
                         let r = r0 + t;
                         let xv = _mm256_loadu_si256(
-                            u8_pair.as_ptr().add(r * row_len + b * BLOCK).cast(),
+                            q8_pair.as_ptr().add(r * row_len + b * BLOCK).cast(),
                         );
-                        let dot = hsum8_epi32(dpbusd(zero, xv, w)) - wb;
+                        let dot = hsum8_epi32(dpbusd(zero, w, xv))
+                            - *bias_128.get_unchecked(r * blocks + b);
                         let xs = *x_scales.get_unchecked(r * blocks + b);
                         *acc_t += (dot as f32) * (ws * xs);
                     }
@@ -4465,70 +4668,186 @@ mod avx2 {
 
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx2,fma,avxvnni")]
+    unsafe fn nq4_prequant_1_row_range<const BPG: usize>(
+        dst: &mut [f32],
+        ld: usize,
+        nq4: &Nq4Weights<'_>,
+        row0: usize,
+        tile_r0: usize,
+        tile_r1: usize,
+        blocks: usize,
+        q8_pair: &[i8],
+        x_scales: &[f32],
+        bias_128: &[i32],
+        r: usize,
+    ) {
+        let row_len = blocks * BLOCK;
+        let col0 = tile_r0 - row0;
+        let col1 = tile_r1 - row0;
+        // SAFETY: forwarded from `nq4_prequant_bpg`.
+        unsafe {
+            let next = nq4_8x1_bpg::<BPG>(
+                &mut dst[r * ld + col0..r * ld + col1],
+                nq4,
+                tile_r0,
+                tile_r1,
+                blocks,
+                &q8_pair[r * row_len..(r + 1) * row_len],
+                &x_scales[r * blocks..(r + 1) * blocks],
+                &bias_128[r * blocks..(r + 1) * blocks],
+            );
+            let tail = nq4_4xm_bpg::<1, BPG>(
+                dst, ld, nq4, row0, next, tile_r1, blocks, q8_pair, x_scales, bias_128, r,
+            );
+            nq4_1xm_bpg::<1, BPG>(
+                dst, ld, nq4, row0, tail, tile_r1, blocks, q8_pair, x_scales, bias_128, r,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma,avxvnni")]
     unsafe fn nq4_prequant_bpg<const BPG: usize>(
         dst: &mut [f32],
         nq4: &Nq4Weights<'_>,
         row0: usize,
         row1: usize,
         blocks: usize,
-        u8_pair: &[u8],
+        q8_pair: &[i8],
         x_scales: &[f32],
+        bias_128: &[i32],
         n: usize,
     ) {
         let ld = row1 - row0;
+        // Block weight rows into L2-resident tiles when `n > 8` so weights are
+        // fetched once from DRAM/L3 and reused across all token tiles.
+        let row_tile = if n <= 8 {
+            ld
+        } else if blocks > 128 {
+            32
+        } else {
+            64
+        };
         // SAFETY: forwarded from caller.
         unsafe {
-            if n == 1 {
-                let next = nq4_8x1_bpg::<BPG>(dst, nq4, row0, row1, blocks, u8_pair, x_scales);
-                let tail = nq4_4xm_bpg::<1, BPG>(
-                    dst, ld, nq4, row0, next, row1, blocks, u8_pair, x_scales, 0,
-                );
-                nq4_1xm_bpg::<1, BPG>(dst, ld, nq4, row0, tail, row1, blocks, u8_pair, x_scales, 0);
-                return;
-            }
-            let mut r = 0usize;
-            while r + 4 <= n {
-                let next = nq4_4xm_bpg::<4, BPG>(
-                    dst, ld, nq4, row0, row0, row1, blocks, u8_pair, x_scales, r,
-                );
-                nq4_1xm_bpg::<4, BPG>(dst, ld, nq4, row0, next, row1, blocks, u8_pair, x_scales, r);
-                r += 4;
-            }
-            match n - r {
-                3 => {
-                    let next = nq4_4xm_bpg::<3, BPG>(
-                        dst, ld, nq4, row0, row0, row1, blocks, u8_pair, x_scales, r,
+            let mut tile_r0 = row0;
+            while tile_r0 < row1 {
+                let tile_r1 = (tile_r0 + row_tile).min(row1);
+                if n == 1 {
+                    nq4_prequant_1_row_range::<BPG>(
+                        dst, ld, nq4, row0, tile_r0, tile_r1, blocks, q8_pair, x_scales, bias_128,
+                        0,
                     );
-                    nq4_1xm_bpg::<3, BPG>(
-                        dst, ld, nq4, row0, next, row1, blocks, u8_pair, x_scales, r,
-                    );
+                    tile_r0 = tile_r1;
+                    continue;
                 }
-                2 => {
-                    let next = nq4_4xm_bpg::<2, BPG>(
-                        dst, ld, nq4, row0, row0, row1, blocks, u8_pair, x_scales, r,
+                let mut r = 0usize;
+                while r + 8 <= n {
+                    let next = nq4_4x2p_bpg::<4, BPG>(
+                        dst, ld, nq4, row0, tile_r0, tile_r1, blocks, q8_pair, x_scales, bias_128,
+                        r,
                     );
-                    nq4_1xm_bpg::<2, BPG>(
-                        dst, ld, nq4, row0, next, row1, blocks, u8_pair, x_scales, r,
+                    nq4_1xm_bpg::<8, BPG>(
+                        dst, ld, nq4, row0, next, tile_r1, blocks, q8_pair, x_scales, bias_128, r,
                     );
+                    r += 8;
                 }
-                1 => {
-                    let next = nq4_8x1_bpg::<BPG>(
-                        &mut dst[r * ld..(r + 1) * ld],
-                        nq4,
-                        row0,
-                        row1,
-                        blocks,
-                        &u8_pair[r * blocks * BLOCK..(r + 1) * blocks * BLOCK],
-                        &x_scales[r * blocks..(r + 1) * blocks],
-                    );
-                    let tail = nq4_4xm_bpg::<1, BPG>(
-                        dst, ld, nq4, row0, next, row1, blocks, u8_pair, x_scales, r,
-                    );
-                    nq4_1xm_bpg::<1, BPG>(
-                        dst, ld, nq4, row0, tail, row1, blocks, u8_pair, x_scales, r,
-                    );
+                match n - r {
+                    7 => {
+                        let next = nq4_4x2p_bpg::<3, BPG>(
+                            dst, ld, nq4, row0, tile_r0, tile_r1, blocks, q8_pair, x_scales,
+                            bias_128, r,
+                        );
+                        nq4_1xm_bpg::<6, BPG>(
+                            dst, ld, nq4, row0, next, tile_r1, blocks, q8_pair, x_scales, bias_128,
+                            r,
+                        );
+                        nq4_prequant_1_row_range::<BPG>(
+                            dst,
+                            ld,
+                            nq4,
+                            row0,
+                            tile_r0,
+                            tile_r1,
+                            blocks,
+                            q8_pair,
+                            x_scales,
+                            bias_128,
+                            r + 6,
+                        );
+                    }
+                    6 => {
+                        let next = nq4_4x2p_bpg::<3, BPG>(
+                            dst, ld, nq4, row0, tile_r0, tile_r1, blocks, q8_pair, x_scales,
+                            bias_128, r,
+                        );
+                        nq4_1xm_bpg::<6, BPG>(
+                            dst, ld, nq4, row0, next, tile_r1, blocks, q8_pair, x_scales, bias_128,
+                            r,
+                        );
+                    }
+                    5 => {
+                        let next = nq4_4x2p_bpg::<2, BPG>(
+                            dst, ld, nq4, row0, tile_r0, tile_r1, blocks, q8_pair, x_scales,
+                            bias_128, r,
+                        );
+                        nq4_1xm_bpg::<4, BPG>(
+                            dst, ld, nq4, row0, next, tile_r1, blocks, q8_pair, x_scales, bias_128,
+                            r,
+                        );
+                        nq4_prequant_1_row_range::<BPG>(
+                            dst,
+                            ld,
+                            nq4,
+                            row0,
+                            tile_r0,
+                            tile_r1,
+                            blocks,
+                            q8_pair,
+                            x_scales,
+                            bias_128,
+                            r + 4,
+                        );
+                    }
+                    4 => {
+                        let next = nq4_4x2p_bpg::<2, BPG>(
+                            dst, ld, nq4, row0, tile_r0, tile_r1, blocks, q8_pair, x_scales,
+                            bias_128, r,
+                        );
+                        nq4_1xm_bpg::<4, BPG>(
+                            dst, ld, nq4, row0, next, tile_r1, blocks, q8_pair, x_scales, bias_128,
+                            r,
+                        );
+                    }
+                    3 => {
+                        let next = nq4_4xm_bpg::<3, BPG>(
+                            dst, ld, nq4, row0, tile_r0, tile_r1, blocks, q8_pair, x_scales,
+                            bias_128, r,
+                        );
+                        nq4_1xm_bpg::<3, BPG>(
+                            dst, ld, nq4, row0, next, tile_r1, blocks, q8_pair, x_scales, bias_128,
+                            r,
+                        );
+                    }
+                    2 => {
+                        let next = nq4_4x2p_bpg::<1, BPG>(
+                            dst, ld, nq4, row0, tile_r0, tile_r1, blocks, q8_pair, x_scales,
+                            bias_128, r,
+                        );
+                        nq4_1xm_bpg::<2, BPG>(
+                            dst, ld, nq4, row0, next, tile_r1, blocks, q8_pair, x_scales, bias_128,
+                            r,
+                        );
+                    }
+                    1 => {
+                        nq4_prequant_1_row_range::<BPG>(
+                            dst, ld, nq4, row0, tile_r0, tile_r1, blocks, q8_pair, x_scales,
+                            bias_128, r,
+                        );
+                    }
+                    _ => {}
                 }
-                _ => {}
+                tile_r0 = tile_r1;
             }
         }
     }
@@ -4541,17 +4860,26 @@ mod avx2 {
         row0: usize,
         row1: usize,
         blocks: usize,
-        u8_pair: &[u8],
+        q8_pair: &[i8],
         x_scales: &[f32],
+        bias_128: &[i32],
         n: usize,
     ) {
         // SAFETY: forwarded from `matmat_nq4_prequant`.
         unsafe {
             match nq4.blocks_per_group {
-                1 => nq4_prequant_bpg::<1>(dst, nq4, row0, row1, blocks, u8_pair, x_scales, n),
-                2 => nq4_prequant_bpg::<2>(dst, nq4, row0, row1, blocks, u8_pair, x_scales, n),
-                4 => nq4_prequant_bpg::<4>(dst, nq4, row0, row1, blocks, u8_pair, x_scales, n),
-                _ => nq4_prequant_bpg::<8>(dst, nq4, row0, row1, blocks, u8_pair, x_scales, n),
+                1 => nq4_prequant_bpg::<1>(
+                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n,
+                ),
+                2 => nq4_prequant_bpg::<2>(
+                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n,
+                ),
+                4 => nq4_prequant_bpg::<4>(
+                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n,
+                ),
+                _ => nq4_prequant_bpg::<8>(
+                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n,
+                ),
             }
         }
     }
@@ -5503,7 +5831,7 @@ mod tests {
                     cache: None,
                     packed4x8: None,
                 };
-                for n in [1usize, 2, 3, 4, 5, 7, 9] {
+                for n in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 11, 14, 15] {
                     let x: Vec<f32> = (0..n * cols)
                         .map(|i| ((i as f32) * 0.137 - 1.2).sin() * 2.5)
                         .collect();
