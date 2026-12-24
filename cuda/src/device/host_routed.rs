@@ -237,6 +237,10 @@ pub(super) struct HostExpertPool {
     /// Rates a streamed batch splits its experts between the CPU and the
     /// pool with.
     pub(super) split_rates: SplitRates,
+    /// Preallocated single-token routing scratch (avoids per-layer heap allocs).
+    gpu_indices: Vec<i32>,
+    gpu_weights: Vec<f32>,
+    routed_hits: Vec<usize>,
 }
 
 impl HostExpertPool {
@@ -291,6 +295,9 @@ impl HostExpertPool {
             gpu_slots: 0,
             cpu_slots: 0,
             split_rates: SplitRates::MEASURED,
+            gpu_indices: vec![0; moe.top_k],
+            gpu_weights: vec![0.0; moe.top_k],
+            routed_hits: Vec::with_capacity(moe.top_k),
         }))
     }
 
@@ -708,6 +715,7 @@ impl HostRoutedFfn {
 
     /// Runs the block on `norm` and writes its output into `proj`, overlapping
     /// the GPU-resident shared expert with CPU routed experts when resident.
+    #[cfg(test)]
     pub(super) fn run_with_shared(
         &mut self,
         cuda: &Cuda,
@@ -716,7 +724,21 @@ impl HostRoutedFfn {
         norm: &DeviceBuffer,
         proj: &mut DeviceBuffer,
     ) -> Result<(), DeviceError> {
-        self.run_inner(cuda, Some((blas, mode)), norm, proj)
+        self.run_inner(cuda, Some((blas, mode)), norm, proj, None)
+    }
+
+    /// Runs the block on `norm`, reusing pre-quantized `int8` blocks from the
+    /// preceding fused norm for the GPU shared expert and pooled GPU experts.
+    pub(super) fn run_with_shared_ready(
+        &mut self,
+        cuda: &Cuda,
+        blas: &Blas,
+        mode: Int8Decode,
+        norm: &DeviceBuffer,
+        proj: &mut DeviceBuffer,
+        pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
+    ) -> Result<(), DeviceError> {
+        self.run_inner(cuda, Some((blas, mode)), norm, proj, pre_quant)
     }
 
     pub(super) fn run_inner(
@@ -725,9 +747,10 @@ impl HostRoutedFfn {
         shared_ctx: Option<(&Blas, Int8Decode)>,
         norm: &DeviceBuffer,
         proj: &mut DeviceBuffer,
+        pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
     ) -> Result<(), DeviceError> {
         if self.pool.is_some() {
-            return self.run_pooled(cuda, shared_ctx, norm, proj);
+            return self.run_pooled(cuda, shared_ctx, norm, proj, pre_quant);
         }
         use mantle_engine::profile::host_moe;
         let d2h_enq = host_moe::scope(host_moe::Phase::D2hEnqueue);
@@ -750,7 +773,7 @@ impl HostRoutedFfn {
                     "GPU shared expert requires cuBLAS context",
                 )
             })?;
-            shared.run(cuda, blas, mode, norm, proj, None)?;
+            shared.run(cuda, blas, mode, norm, proj, pre_quant)?;
             true
         } else {
             false
@@ -855,6 +878,7 @@ impl HostRoutedFfn {
         shared_ctx: Option<(&Blas, Int8Decode)>,
         norm: &DeviceBuffer,
         proj: &mut DeviceBuffer,
+        pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
     ) -> Result<(), DeviceError> {
         use mantle_engine::profile::host_moe;
         let hidden = self.hidden;
@@ -924,12 +948,13 @@ impl HostRoutedFfn {
                     "GPU shared expert requires cuBLAS context",
                 )
             })?;
-            shared.run(cuda, blas, mode, norm, proj, None)?;
+            shared.run(cuda, blas, mode, norm, proj, pre_quant)?;
             true
         } else {
             false
         };
         drop(d2h_enq);
+        mantle_kernels::parallel::prewake_moe_pool();
         {
             let _wait = host_moe::scope(host_moe::Phase::D2hWait);
             d2h_event.synchronize()?;
@@ -937,9 +962,9 @@ impl HostRoutedFfn {
         let _host_total = host_moe::scope(host_moe::Phase::HostTotal);
         let staged = pinned_in.as_slice();
         let run_gpu = pool.table.is_hot();
-        let mut gpu_indices = vec![0i32; top_k];
-        let mut gpu_weights = vec![0.0f32; top_k];
-        let mut routed_hits = Vec::with_capacity(top_k);
+        pool.gpu_indices.fill(0);
+        pool.gpu_weights.fill(0.0);
+        pool.routed_hits.clear();
         let mut any_gpu = false;
         let mut any_cpu = false;
         for slot in 0..top_k {
@@ -948,11 +973,11 @@ impl HostRoutedFfn {
             let valid = raw_idx >= 0 && (raw_idx as usize) < experts && weight != 0.0;
             let expert = usize::try_from(raw_idx).unwrap_or(0);
             if valid {
-                routed_hits.push(expert);
+                pool.routed_hits.push(expert);
             }
             if valid && run_gpu && pool.table.is_resident(expert) {
-                gpu_indices[slot] = expert as i32;
-                gpu_weights[slot] = weight;
+                pool.gpu_indices[slot] = expert as i32;
+                pool.gpu_weights[slot] = weight;
                 indices[slot] = 0;
                 weights[slot] = 0.0;
                 any_gpu = true;
@@ -967,8 +992,11 @@ impl HostRoutedFfn {
             }
         }
         if any_gpu {
-            pool.scratch
-                .upload_routing(cuda, &gpu_indices, &gpu_weights)?;
+            pool.scratch.upload_routing(
+                cuda,
+                &pool.gpu_indices[..top_k],
+                &pool.gpu_weights[..top_k],
+            )?;
             routed_table_ffn_prerouted(
                 cuda,
                 norm,
@@ -978,6 +1006,7 @@ impl HostRoutedFfn {
                 &mut pool.scratch,
                 proj,
                 has_gpu_shared,
+                pre_quant,
             )?;
         }
         let has_gpu_partial = any_gpu || has_gpu_shared;
@@ -1007,24 +1036,26 @@ impl HostRoutedFfn {
                 message: error.to_string(),
             })?;
         }
-        let _h2d = host_moe::scope(host_moe::Phase::H2dEnqueue);
-        if has_gpu_partial && any_cpu {
-            let routed_out = routed_out
-                .as_ref()
-                .ok_or_else(|| shape("host routed FFN", "missing device routed_out buffer"))?;
-            routed_out.upload_f32_from_pinned(cuda, pinned_out, hidden)?;
-            h2d_event.record(cuda)?;
-            *h2d_pending = true;
-            add_vectors_n(cuda, proj, routed_out, hidden)?;
-        } else if !has_gpu_partial {
-            proj.upload_f32_from_pinned(cuda, pinned_out, hidden)?;
-            h2d_event.record(cuda)?;
-            *h2d_pending = true;
+        {
+            let _h2d = host_moe::scope(host_moe::Phase::H2dEnqueue);
+            if has_gpu_partial && any_cpu {
+                let routed_out = routed_out
+                    .as_ref()
+                    .ok_or_else(|| shape("host routed FFN", "missing device routed_out buffer"))?;
+                routed_out.upload_f32_from_pinned(cuda, pinned_out, hidden)?;
+                h2d_event.record(cuda)?;
+                *h2d_pending = true;
+                add_vectors_n(cuda, proj, routed_out, hidden)?;
+            } else if !has_gpu_partial {
+                proj.upload_f32_from_pinned(cuda, pinned_out, hidden)?;
+                h2d_event.record(cuda)?;
+                *h2d_pending = true;
+            }
         }
         let was_hot = pool.table.is_hot();
         pool.tracker
-            .record_decode_step(&routed_hits, &mut pool.counts);
-        if let Some(next_hot) = pool.tracker.plan_migration(&routed_hits, was_hot) {
+            .record_decode_step(&pool.routed_hits, &mut pool.counts);
+        if let Some(next_hot) = pool.tracker.plan_migration(&pool.routed_hits, was_hot) {
             upload_hot_set(cuda, block, hidden, pool, &next_hot, was_hot)?;
         }
         Ok(())

@@ -1363,7 +1363,15 @@ fn run_stream_layer_ffn(
                 Cost::traffic(0),
                 "L{index} routed_ffn [1 row]"
             );
-            routed.run_with_shared(cuda, blas, int8_decode, &scratch.norm, &mut scratch.proj)?;
+            let pre_quant = ffn_ready.map(|_| (&scratch.x_quant, &scratch.x_scale));
+            routed.run_with_shared_ready(
+                cuda,
+                blas,
+                int8_decode,
+                &scratch.norm,
+                &mut scratch.proj,
+                pre_quant,
+            )?;
             ran_routed = true;
         }
         DeviceFfn::DeviceRouted(routed) => {

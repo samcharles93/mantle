@@ -4069,40 +4069,55 @@ fn deltanet_block(
     project(scratch, &mut dn_b[..n * heads], &dl.b_proj, norm_s, n)?;
     project(scratch, &mut dn_z[..n * value_dim], &dl.z_proj, norm_s, n)?;
 
-    for r in 0..n {
-        // A decode row runs against its own sequence's state, swapped into
-        // the layer for the row and back out after it.
-        let mut seq_state = match &mut target {
-            BatchTarget::Decode { seqs } => Some(
-                seqs[r]
-                    .recurrent
-                    .delta_net_state_mut(index)
-                    .ok_or_else(|| shape_error(&label, "missing sequence deltanet state"))?,
-            ),
-            BatchTarget::Prefill { .. } => None,
-        };
-        if let Some((conv, recurrent)) = &mut seq_state {
-            std::mem::swap(&mut dl.conv_state, *conv);
-            std::mem::swap(&mut dl.recurrent_state, *recurrent);
-        }
-        let result = crate::forward::delta_net_mix(
+    if matches!(target, BatchTarget::Prefill { .. }) && n > 1 {
+        crate::forward::delta_net_mix_prefill_batch(
             dl,
             eps,
-            crate::forward::DeltaRow {
-                qkv: &dn_qkv[r * conv_dim..(r + 1) * conv_dim],
-                a: &dn_a[r * heads..(r + 1) * heads],
-                b: &dn_b[r * heads..(r + 1) * heads],
-                z: &dn_z[r * value_dim..(r + 1) * value_dim],
-            },
+            &mut dn_qkv[..n * conv_dim],
+            &dn_a[..n * heads],
+            &dn_b[..n * heads],
+            &dn_z[..n * value_dim],
             &mut scratch.delta_conv,
-            &mut scratch.delta_head,
-            &mut dn_out[r * value_dim..(r + 1) * value_dim],
-        );
-        if let Some((conv, recurrent)) = &mut seq_state {
-            std::mem::swap(&mut dl.conv_state, *conv);
-            std::mem::swap(&mut dl.recurrent_state, *recurrent);
+            &mut dn_out[..n * value_dim],
+            n,
+        )
+        .map_err(|message| shape_error(&label, message))?;
+    } else {
+        for r in 0..n {
+            // A decode row runs against its own sequence's state, swapped into
+            // the layer for the row and back out after it.
+            let mut seq_state = match &mut target {
+                BatchTarget::Decode { seqs } => Some(
+                    seqs[r]
+                        .recurrent
+                        .delta_net_state_mut(index)
+                        .ok_or_else(|| shape_error(&label, "missing sequence deltanet state"))?,
+                ),
+                BatchTarget::Prefill { .. } => None,
+            };
+            if let Some((conv, recurrent)) = &mut seq_state {
+                std::mem::swap(&mut dl.conv_state, *conv);
+                std::mem::swap(&mut dl.recurrent_state, *recurrent);
+            }
+            let result = crate::forward::delta_net_mix(
+                dl,
+                eps,
+                crate::forward::DeltaRow {
+                    qkv: &dn_qkv[r * conv_dim..(r + 1) * conv_dim],
+                    a: &dn_a[r * heads..(r + 1) * heads],
+                    b: &dn_b[r * heads..(r + 1) * heads],
+                    z: &dn_z[r * value_dim..(r + 1) * value_dim],
+                },
+                &mut scratch.delta_conv,
+                &mut scratch.delta_head,
+                &mut dn_out[r * value_dim..(r + 1) * value_dim],
+            );
+            if let Some((conv, recurrent)) = &mut seq_state {
+                std::mem::swap(&mut dl.conv_state, *conv);
+                std::mem::swap(&mut dl.recurrent_state, *recurrent);
+            }
+            result.map_err(|message| shape_error(&label, message))?;
         }
-        result.map_err(|message| shape_error(&label, message))?;
     }
     project(
         scratch,

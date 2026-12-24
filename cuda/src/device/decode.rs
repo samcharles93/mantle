@@ -624,7 +624,18 @@ fn run_single_layer_ffn(
                 Cost::traffic(0),
                 "L{index} routed_ffn [1 row]"
             );
-            routed.run_with_shared(cuda, blas, int8_decode, &scratch.norm, &mut scratch.proj)?;
+            let pre_quant = ffn_ready.map(|cols| {
+                debug_assert_eq!(cols, dims.hidden);
+                (&scratch.x_quant, &scratch.x_scale)
+            });
+            routed.run_with_shared_ready(
+                cuda,
+                blas,
+                int8_decode,
+                &scratch.norm,
+                &mut scratch.proj,
+                pre_quant,
+            )?;
             ran_routed = true;
         }
         DeviceFfn::DeviceRouted(routed) => {
@@ -902,7 +913,25 @@ pub(super) fn ffn_quantised_width(layer: &DeviceLayer, mode: Int8Decode) -> Opti
             }
             DeviceRoutedFfn::Native(_) => None,
         },
-        DeviceFfn::HostRouted(_) | DeviceFfn::HostDense(_) => None,
+        DeviceFfn::HostRouted(host) => {
+            let shared_wants = host.gpu_shared.as_ref().and_then(|shared| {
+                let w = quantised_width(&shared.up)?;
+                let up_rht = shared
+                    .up
+                    .raw_table()
+                    .is_some_and(|(_, _, _, f)| f.wants_rht64());
+                let gate_rht = shared
+                    .gate
+                    .raw_table()
+                    .is_some_and(|(_, _, _, f)| f.wants_rht64());
+                (!up_rht && !gate_rht && quantised_width(&shared.gate) == Some(w)).then_some(w)
+            });
+            let pool_wants = host.pool.as_ref().and_then(|pool| {
+                (!pool.table.layout().gate_up_wants_rht64()).then_some(host.hidden)
+            });
+            shared_wants.or(pool_wants)
+        }
+        DeviceFfn::HostDense(_) => None,
     }
 }
 

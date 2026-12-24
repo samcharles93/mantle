@@ -155,10 +155,40 @@ pub fn matvec_raw_q8(
     cols: usize,
 ) {
     let rows = dst.len();
+    assert!(blocks_per_row > 0, "blocks_per_row must be positive");
+    assert_eq!(
+        cols,
+        blocks_per_row * BLOCK,
+        "fused quant path needs whole 32-element blocks"
+    );
+    assert!(
+        x.q16.len() >= blocks_per_row * BLOCK && x.scales.len() >= blocks_per_row,
+        "quantized activation too short"
+    );
+    assert!(
+        w.q.len() >= rows * blocks_per_row * BLOCK,
+        "q8 weights payload too short"
+    );
     assert!(
         w.scales.len() >= rows * blocks_per_row,
         "q8 scales payload too short"
     );
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f = cpu::features();
+        if f.avx2 && f.fma && f.f16c {
+            // SAFETY: AVX2+FMA+F16C (and AVX-VNNI when selected) detected;
+            // every buffer length was asserted above.
+            unsafe {
+                if f.avxvnni {
+                    vnni::matvec_raw_q8_rows(dst, w, blocks_per_row, x);
+                } else {
+                    avx2::matvec_raw_q8_rows(dst, w, blocks_per_row, x);
+                }
+            }
+            return;
+        }
+    }
     matvec_with(dst, w.q, blocks_per_row, x, cols, |b| {
         fp16_to_f32(w.scales[b])
     });
@@ -564,15 +594,21 @@ pub fn matvec_nq4_prepared(
     );
     #[cfg(target_arch = "x86_64")]
     if let Some(planes) = planes {
-        assert!(
-            planes.0.len() >= blocks_per_row.div_ceil(2) * NQ4_PLANE_PAIR_BYTES,
-            "nq4 activation planes too short"
-        );
+        let total_pairs = blocks_per_row.div_ceil(2);
+        let need = total_pairs * NQ4_PLANE_PAIR_BYTES + NQ4_PLANE_TAG_BYTES;
+        assert!(planes.data.len() >= need, "nq4 activation planes too short");
         if matches!(w.blocks_per_group, 1 | 2 | 4 | 8) && cpu::features().fma {
             // SAFETY: planes exist only when avxvnni was detected (implies
             // avx2); fma detected; bounds checked above.
             unsafe {
-                vnni::matvec_nq4_planes_rows(dst, w, blocks_per_row, x.scales, planes.0);
+                vnni::matvec_nq4_planes_rows(
+                    dst,
+                    w,
+                    blocks_per_row,
+                    x.scales,
+                    planes.data,
+                    planes.is_i8,
+                );
             }
             return;
         }
@@ -584,14 +620,19 @@ pub fn matvec_nq4_prepared(
             |r, start, n, _x_chunk, out_dots| {
                 let base = r * blocks_per_row + start;
                 let data_chunk = &w.data[base * NQ4_BLOCK_BYTES..(base + n) * NQ4_BLOCK_BYTES];
-                // `start` is a multiple of MAX_BLOCKS_PER_ROW, so it is even
-                // and a chunk begins on a plane pair.
-                let pairs = &planes.0[(start / 2) * NQ4_PLANE_PAIR_BYTES..];
-                assert!(pairs.len() >= n.div_ceil(2) * NQ4_PLANE_PAIR_BYTES);
                 // SAFETY: planes exist only when avxvnni was detected (implies
-                // avx2); `data_chunk` holds `n` blocks and `pairs` holds a
-                // plane pair per two blocks.
-                unsafe { vnni::dot_nq4_planes(data_chunk, pairs, out_dots) };
+                // avx2); `data_chunk` holds `n` blocks and `planes` covers
+                // `blocks_per_row` blocks (`start` is even).
+                unsafe {
+                    vnni::dot_nq4_planes(
+                        data_chunk,
+                        planes.data,
+                        planes.blocks,
+                        start,
+                        planes.is_i8,
+                        out_dots,
+                    );
+                }
             },
             |r, start, b| w.block_scale(r, start + b),
         );
@@ -620,19 +661,31 @@ pub fn matvec_nq4_prepared(
 
 /// An activation split into the byte planes the `vpdpbusd` `nq4` kernel reads.
 #[derive(Debug)]
-pub struct Nq4Planes(Vec<u8>);
+pub struct Nq4Planes {
+    data: Vec<u8>,
+    blocks: usize,
+    is_i8: bool,
+}
 
 /// Borrowed view of activation byte planes built by [`nq4_planes`] or
 /// [`fill_nq4_planes`] for the `vpdpbusd` `nq4` kernel.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-pub struct Nq4PlanesRef<'a>(&'a [u8]);
+pub struct Nq4PlanesRef<'a> {
+    data: &'a [u8],
+    blocks: usize,
+    is_i8: bool,
+}
 
 impl Nq4Planes {
     /// Borrows the underlying byte planes.
     #[inline]
     pub fn as_ref_planes(&self) -> Nq4PlanesRef<'_> {
-        Nq4PlanesRef(&self.0)
+        Nq4PlanesRef {
+            data: &self.data,
+            blocks: self.blocks,
+            is_i8: self.is_i8,
+        }
     }
 }
 
@@ -641,7 +694,7 @@ impl Nq4Planes {
 pub fn nq4_planes_bytes(blocks_per_row: usize) -> usize {
     #[cfg(target_arch = "x86_64")]
     if cpu::features().avxvnni {
-        return blocks_per_row.div_ceil(2) * NQ4_PLANE_PAIR_BYTES;
+        return blocks_per_row.div_ceil(2) * NQ4_PLANE_PAIR_BYTES + NQ4_PLANE_TAG_BYTES;
     }
     let _ = blocks_per_row;
     0
@@ -652,9 +705,12 @@ pub fn nq4_planes_bytes(blocks_per_row: usize) -> usize {
 pub fn nq4_planes(x: &QuantVec<'_>, blocks_per_row: usize) -> Option<Nq4Planes> {
     #[cfg(target_arch = "x86_64")]
     if cpu::features().avxvnni {
-        return Some(Nq4Planes(nq4_activation_planes(
-            &x.q16[..blocks_per_row * BLOCK],
-        )));
+        let (data, is_i8) = nq4_activation_planes(&x.q16[..blocks_per_row * BLOCK]);
+        return Some(Nq4Planes {
+            data,
+            blocks: blocks_per_row,
+            is_i8,
+        });
     }
     let _ = (x, blocks_per_row);
     None
@@ -665,8 +721,13 @@ pub fn nq4_planes(x: &QuantVec<'_>, blocks_per_row: usize) -> Option<Nq4Planes> 
 pub(crate) fn nq4_planes_ref<'a>(src: &'a [u8], blocks_per_row: usize) -> Option<Nq4PlanesRef<'a>> {
     #[cfg(target_arch = "x86_64")]
     if cpu::features().avxvnni {
-        let need = blocks_per_row.div_ceil(2) * NQ4_PLANE_PAIR_BYTES;
-        return Some(Nq4PlanesRef(&src[..need]));
+        let need = blocks_per_row.div_ceil(2) * NQ4_PLANE_PAIR_BYTES + NQ4_PLANE_TAG_BYTES;
+        let is_i8 = src[need - 1] == NQ4_PLANES_MODE_I8;
+        return Some(Nq4PlanesRef {
+            data: &src[..need],
+            blocks: blocks_per_row,
+            is_i8,
+        });
     }
     let _ = (src, blocks_per_row);
     None
@@ -682,37 +743,74 @@ pub fn fill_nq4_planes<'a>(
 ) -> Option<Nq4PlanesRef<'a>> {
     #[cfg(target_arch = "x86_64")]
     if cpu::features().avxvnni {
-        let need = blocks_per_row.div_ceil(2) * NQ4_PLANE_PAIR_BYTES;
-        fill_nq4_activation_planes(&mut dst[..need], &x.q16[..blocks_per_row * BLOCK]);
-        return Some(Nq4PlanesRef(&dst[..need]));
+        let need = blocks_per_row.div_ceil(2) * NQ4_PLANE_PAIR_BYTES + NQ4_PLANE_TAG_BYTES;
+        let is_i8 = fill_nq4_activation_planes(&mut dst[..need], &x.q16[..blocks_per_row * BLOCK]);
+        return Some(Nq4PlanesRef {
+            data: &dst[..need],
+            blocks: blocks_per_row,
+            is_i8,
+        });
     }
     let _ = (dst, x, blocks_per_row);
     None
 }
 
-/// Bytes of activation planes per pair of blocks.
+/// Bytes of activation planes per pair of blocks in 16-bit two-plane mode.
 #[cfg(target_arch = "x86_64")]
 const NQ4_PLANE_PAIR_BYTES: usize = 128;
 
+/// Bytes of activation planes per pair of blocks in 8-bit single-plane mode:
+/// `[blk A even:16 | blk B even:16 | blk A odd:16 | blk B odd:16]`.
+#[cfg(target_arch = "x86_64")]
+const NQ4_I8_PAIR_BYTES: usize = 64;
+
+/// Trailing mode tag byte stored at the end of a plane buffer.
+#[cfg(target_arch = "x86_64")]
+const NQ4_PLANE_TAG_BYTES: usize = 1;
+
+#[cfg(target_arch = "x86_64")]
+const NQ4_PLANES_MODE_I16: u8 = 0;
+
+#[cfg(target_arch = "x86_64")]
+const NQ4_PLANES_MODE_I8: u8 = 1;
+
+/// Unsigned-biased `nq4` levels (`NQ4_LEVELS[i] + 128`), derived at compile
+/// time so the 8-bit `vpdpbusd(w_u8, x_i8)` kernel shifts the bias to `x`
+/// (`128 * sum(x_b)` computed once per activation) and runs at 1 `vpdpbusd`
+/// per block.
+#[cfg(target_arch = "x86_64")]
+const NQ4_LEVELS_U8: [u8; 16] = {
+    let mut t = [0u8; 16];
+    let mut i = 0;
+    while i < 16 {
+        t[i] = (mcf::NQ4_LEVELS[i] as i32 + 128) as u8;
+        i += 1;
+    }
+    t
+};
+
 const _: () = assert!(MAX_BLOCKS_PER_ROW.is_multiple_of(2));
 
-/// Splits the activation into the byte planes the `vpdpbusd` kernel reads.
-///
-/// `vpdpbusd` multiplies unsigned bytes by signed bytes, so each i16 `x` is
-/// biased to `x + 32768` and split into its low and high byte. The planes
-/// hold, per pair of blocks, four 32-byte vectors (low byte of even elements,
-/// low byte of odd, high byte of even, high byte of odd), each `[block A: 16 |
-/// block B: 16]`. Even and odd elements are separate because the weight
-/// nibbles decode to that order for free: the low nibble of a byte is the
-/// even element. An odd block count leaves the last pair's second half zero.
+/// Packs `x` into `vpdpbusd` activation planes, choosing the 8-bit single-plane
+/// layout (`[x_i8 pairs | bias_i32 per block]`, 1 `vpdpbusd`/block) whenever
+/// every `x` value lies in `[-128, 127]` (all real model activations from
+/// `quantize_activation_blocks`), and falling back to exact 16-bit two-plane
+/// layout otherwise. Returns `true` when the 8-bit layout was written.
 #[cfg(target_arch = "x86_64")]
-fn fill_nq4_activation_planes(planes: &mut [u8], x: &[i16]) {
+fn fill_nq4_activation_planes(planes: &mut [u8], x: &[i16]) -> bool {
     let blocks = x.len() / BLOCK;
-    let need = blocks.div_ceil(2) * NQ4_PLANE_PAIR_BYTES;
+    let total_pairs = blocks.div_ceil(2);
+    let need = total_pairs * NQ4_PLANE_PAIR_BYTES + NQ4_PLANE_TAG_BYTES;
     assert!(
         planes.len() >= need,
         "nq4 activation plane buffer too short"
     );
+
+    if try_fill_nq4_i8_planes(planes, x, blocks, total_pairs) {
+        planes[need - 1] = NQ4_PLANES_MODE_I8;
+        return true;
+    }
+
     if !blocks.is_multiple_of(2) {
         let last = (blocks / 2) * NQ4_PLANE_PAIR_BYTES;
         planes[last..last + NQ4_PLANE_PAIR_BYTES].fill(0);
@@ -736,14 +834,67 @@ fn fill_nq4_activation_planes(planes: &mut [u8], x: &[i16]) {
             }
         }
     }
+    planes[need - 1] = NQ4_PLANES_MODE_I16;
+    false
+}
+
+/// Single-pass 8-bit activation plane packer: writes `total_pairs * 64` bytes
+/// of pair-order `i8` activations followed by `total_pairs * 2` `i32` block
+/// biases (`128 * sum(x_b)`). Returns `false` if any element falls outside
+/// `[-128, 127]`.
+#[cfg(target_arch = "x86_64")]
+fn try_fill_nq4_i8_planes(planes: &mut [u8], x: &[i16], blocks: usize, total_pairs: usize) -> bool {
+    let bias_off = total_pairs * NQ4_I8_PAIR_BYTES;
+    let start_blk = if cpu::features().avx2 && blocks >= 2 {
+        let pairs = blocks / 2;
+        // SAFETY: avx2 detected; `x` covers `pairs * 64` i16s and `planes`
+        // covers `total_pairs * 64 + total_pairs * 8 <= total_pairs * 128` bytes.
+        let ok = unsafe {
+            avx2::try_fill_nq4_i8_plane_pairs(
+                planes.as_mut_ptr(),
+                planes.as_mut_ptr().add(bias_off) as *mut i32,
+                x.as_ptr(),
+                pairs,
+            )
+        };
+        if !ok {
+            return false;
+        }
+        pairs * 2
+    } else {
+        0
+    };
+    if !blocks.is_multiple_of(2) {
+        let last = (blocks / 2) * NQ4_I8_PAIR_BYTES;
+        planes[last..last + NQ4_I8_PAIR_BYTES].fill(0);
+        let pad_bias = bias_off + blocks * 4;
+        planes[pad_bias..pad_bias + 4].fill(0);
+    }
+    for blk in start_blk..blocks {
+        let base = (blk / 2) * NQ4_I8_PAIR_BYTES + (blk % 2) * 16;
+        let xs = &x[blk * BLOCK..(blk + 1) * BLOCK];
+        let mut sum = 0i32;
+        for (j, pair) in xs.as_chunks::<2>().0.iter().enumerate() {
+            for (parity, &v) in pair.iter().enumerate() {
+                if !(-128..=127).contains(&v) {
+                    return false;
+                }
+                sum += i32::from(v);
+                planes[base + parity * 32 + j] = (v as i8) as u8;
+            }
+        }
+        let b_at = bias_off + blk * 4;
+        planes[b_at..b_at + 4].copy_from_slice(&(sum << 7).to_le_bytes());
+    }
+    true
 }
 
 #[cfg(target_arch = "x86_64")]
-fn nq4_activation_planes(x: &[i16]) -> Vec<u8> {
+fn nq4_activation_planes(x: &[i16]) -> (Vec<u8>, bool) {
     let blocks = x.len() / BLOCK;
-    let mut planes = vec![0u8; blocks.div_ceil(2) * NQ4_PLANE_PAIR_BYTES];
-    fill_nq4_activation_planes(&mut planes, x);
-    planes
+    let mut planes = vec![0u8; blocks.div_ceil(2) * NQ4_PLANE_PAIR_BYTES + NQ4_PLANE_TAG_BYTES];
+    let is_i8 = fill_nq4_activation_planes(&mut planes, x);
+    (planes, is_i8)
 }
 
 /// `out[b] = dot(levels(data[b*16..]), x[b*32..])`, the levels being
@@ -1649,6 +1800,56 @@ mod avx2 {
         }
     }
 
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn try_fill_nq4_i8_plane_pairs(
+        planes: *mut u8,
+        bias_out: *mut i32,
+        x: *const i16,
+        pairs: usize,
+    ) -> bool {
+        // SAFETY: caller ensures `x` has `pairs * 64` i16s, `planes` has
+        // `pairs * 64` bytes, and `bias_out` has `pairs * 2` i32 slots.
+        unsafe {
+            let c128 = _mm256_set1_epi16(128);
+            let hi_mask = _mm256_set1_epi16(-256);
+            let ones_i16 = _mm256_set1_epi16(1);
+            let shuf = _mm256_setr_epi8(
+                0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15, //
+                0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15,
+            );
+            let mut overflow = _mm256_setzero_si256();
+            for p in 0..pairs {
+                let xp = x.add(p * 64);
+                let a0 = _mm256_loadu_si256(xp.cast());
+                let a1 = _mm256_loadu_si256(xp.add(16).cast());
+                let b0 = _mm256_loadu_si256(xp.add(32).cast());
+                let b1 = _mm256_loadu_si256(xp.add(48).cast());
+                let oa = _mm256_or_si256(_mm256_add_epi16(a0, c128), _mm256_add_epi16(a1, c128));
+                let ob = _mm256_or_si256(_mm256_add_epi16(b0, c128), _mm256_add_epi16(b1, c128));
+                overflow =
+                    _mm256_or_si256(overflow, _mm256_and_si256(_mm256_or_si256(oa, ob), hi_mask));
+                let pa = _mm256_permute4x64_epi64(_mm256_packs_epi16(a0, a1), 0xD8);
+                let pb = _mm256_permute4x64_epi64(_mm256_packs_epi16(b0, b1), 0xD8);
+                let pa_pair = _mm256_permute4x64_epi64(_mm256_shuffle_epi8(pa, shuf), 0xD8);
+                let pb_pair = _mm256_permute4x64_epi64(_mm256_shuffle_epi8(pb, shuf), 0xD8);
+                let pp = planes.add(p * super::NQ4_I8_PAIR_BYTES);
+                _mm256_storeu_si256(pp.cast(), _mm256_permute2x128_si256(pa_pair, pb_pair, 0x20));
+                _mm256_storeu_si256(
+                    pp.add(32).cast(),
+                    _mm256_permute2x128_si256(pa_pair, pb_pair, 0x31),
+                );
+                let sa = _mm256_madd_epi16(_mm256_add_epi16(a0, a1), ones_i16);
+                let sb = _mm256_madd_epi16(_mm256_add_epi16(b0, b1), ones_i16);
+                let h = _mm256_hadd_epi32(sa, sb);
+                let s128 =
+                    _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256::<1>(h));
+                let bias_ab = _mm_slli_epi32(_mm_hadd_epi32(s128, s128), 7);
+                _mm_storel_epi64(bias_out.add(p * 2).cast(), bias_ab);
+            }
+            _mm256_testz_si256(overflow, overflow) != 0
+        }
+    }
+
     /// One 16-byte `nq4` block as its 32 int8 levels, elements 0..16 then
     /// 16..32.
     #[target_feature(enable = "avx2")]
@@ -1784,13 +1985,162 @@ mod avx2 {
     }
 
     #[inline(always)]
-    unsafe fn reduce4_blocks(p0: __m256i, p1: __m256i, p2: __m256i, p3: __m256i) -> __m128i {
+    pub(super) unsafe fn reduce4_blocks(
+        p0: __m256i,
+        p1: __m256i,
+        p2: __m256i,
+        p3: __m256i,
+    ) -> __m128i {
         unsafe {
             let h1 = _mm256_hadd_epi32(p0, p1);
             let h2 = _mm256_hadd_epi32(p2, p3);
             let s = _mm256_hadd_epi32(h1, h2);
             _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s))
         }
+    }
+
+    /// 2-row unrolled `q8` raw matvec body shared by AVX2+F16C and
+    /// AVX-VNNI+F16C, differing only in the per-block 32-element dot helper.
+    macro_rules! raw_q8_rows_body {
+        ($dst:expr, $w:expr, $blocks:expr, $x:expr, $block_dot:ident) => {{
+            let q_ptr = $w.q.as_ptr();
+            let s_ptr = $w.scales.as_ptr();
+            let xp = $x.q16.as_ptr();
+            let xs = $x.scales.as_ptr();
+            let row_q = $blocks * super::BLOCK;
+            let rows = $dst.len();
+            let mut r = 0usize;
+            while r + 2 <= rows {
+                let qp0 = q_ptr.add(r * row_q);
+                let qp1 = qp0.add(row_q);
+                let sp0 = s_ptr.add(r * $blocks);
+                let sp1 = sp0.add($blocks);
+                let mut acc0 = _mm256_setzero_ps();
+                let mut acc1 = _mm256_setzero_ps();
+                let mut b = 0usize;
+                while b + 8 <= $blocks {
+                    if b + 16 <= $blocks {
+                        _mm_prefetch(qp0.add((b + 16) * 32) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(qp1.add((b + 16) * 32) as *const i8, _MM_HINT_T0);
+                    }
+                    macro_rules! pair_dots {
+                        ($k:expr) => {{
+                            let kb = b + $k;
+                            let x0 = load_i16x16(xp.add(kb * 32));
+                            let x1 = load_i16x16(xp.add(kb * 32 + 16));
+                            (
+                                $block_dot(qp0.add(kb * 32), x0, x1),
+                                $block_dot(qp1.add(kb * 32), x0, x1),
+                            )
+                        }};
+                    }
+                    let (a0, b0) = pair_dots!(0);
+                    let (a1, b1) = pair_dots!(1);
+                    let (a2, b2) = pair_dots!(2);
+                    let (a3, b3) = pair_dots!(3);
+                    let lo0 = super::avx2::reduce4_blocks(a0, a1, a2, a3);
+                    let lo1 = super::avx2::reduce4_blocks(b0, b1, b2, b3);
+                    let (a4, b4) = pair_dots!(4);
+                    let (a5, b5) = pair_dots!(5);
+                    let (a6, b6) = pair_dots!(6);
+                    let (a7, b7) = pair_dots!(7);
+                    let hi0 = super::avx2::reduce4_blocks(a4, a5, a6, a7);
+                    let hi1 = super::avx2::reduce4_blocks(b4, b5, b6, b7);
+                    let d0 = _mm256_cvtepi32_ps(_mm256_set_m128i(hi0, lo0));
+                    let d1 = _mm256_cvtepi32_ps(_mm256_set_m128i(hi1, lo1));
+                    let ws0 = _mm256_cvtph_ps(_mm_loadu_si128(sp0.add(b) as *const __m128i));
+                    let ws1 = _mm256_cvtph_ps(_mm_loadu_si128(sp1.add(b) as *const __m128i));
+                    let xsv = _mm256_loadu_ps(xs.add(b));
+                    acc0 = _mm256_fmadd_ps(d0, _mm256_mul_ps(ws0, xsv), acc0);
+                    acc1 = _mm256_fmadd_ps(d1, _mm256_mul_ps(ws1, xsv), acc1);
+                    b += 8;
+                }
+                let mut s0 = super::avx2::hsum_ps(acc0);
+                let mut s1 = super::avx2::hsum_ps(acc1);
+                while b < $blocks {
+                    let x0 = load_i16x16(xp.add(b * 32));
+                    let x1 = load_i16x16(xp.add(b * 32 + 16));
+                    let d0 = super::reduce_i32x8($block_dot(qp0.add(b * 32), x0, x1));
+                    let d1 = super::reduce_i32x8($block_dot(qp1.add(b * 32), x0, x1));
+                    let xsb = *xs.add(b);
+                    s0 += d0 as f32 * (super::fp16_to_f32(*sp0.add(b)) * xsb);
+                    s1 += d1 as f32 * (super::fp16_to_f32(*sp1.add(b)) * xsb);
+                    b += 1;
+                }
+                *$dst.get_unchecked_mut(r) = s0;
+                *$dst.get_unchecked_mut(r + 1) = s1;
+                r += 2;
+            }
+            if r < rows {
+                let qp = q_ptr.add(r * row_q);
+                let sp = s_ptr.add(r * $blocks);
+                let mut acc = _mm256_setzero_ps();
+                let mut b = 0usize;
+                while b + 8 <= $blocks {
+                    macro_rules! one_dot {
+                        ($k:expr) => {{
+                            let kb = b + $k;
+                            $block_dot(
+                                qp.add(kb * 32),
+                                load_i16x16(xp.add(kb * 32)),
+                                load_i16x16(xp.add(kb * 32 + 16)),
+                            )
+                        }};
+                    }
+                    let lo = super::avx2::reduce4_blocks(
+                        one_dot!(0),
+                        one_dot!(1),
+                        one_dot!(2),
+                        one_dot!(3),
+                    );
+                    let hi = super::avx2::reduce4_blocks(
+                        one_dot!(4),
+                        one_dot!(5),
+                        one_dot!(6),
+                        one_dot!(7),
+                    );
+                    let d = _mm256_cvtepi32_ps(_mm256_set_m128i(hi, lo));
+                    let ws = _mm256_cvtph_ps(_mm_loadu_si128(sp.add(b) as *const __m128i));
+                    let xsv = _mm256_loadu_ps(xs.add(b));
+                    acc = _mm256_fmadd_ps(d, _mm256_mul_ps(ws, xsv), acc);
+                    b += 8;
+                }
+                let mut s = super::avx2::hsum_ps(acc);
+                while b < $blocks {
+                    let d = super::reduce_i32x8($block_dot(
+                        qp.add(b * 32),
+                        load_i16x16(xp.add(b * 32)),
+                        load_i16x16(xp.add(b * 32 + 16)),
+                    ));
+                    s += d as f32 * (super::fp16_to_f32(*sp.add(b)) * *xs.add(b));
+                    b += 1;
+                }
+                *$dst.get_unchecked_mut(r) = s;
+            }
+        }};
+    }
+    pub(super) use raw_q8_rows_body;
+
+    #[inline(always)]
+    unsafe fn q8_block_dot_avx2(qp: *const i8, x0: __m256i, x1: __m256i) -> __m256i {
+        // SAFETY: caller ensures 32 readable bytes at `qp`.
+        unsafe {
+            _mm256_add_epi32(
+                _mm256_madd_epi16(load_i8x16_as_i16(qp), x0),
+                _mm256_madd_epi16(load_i8x16_as_i16(qp.add(16)), x1),
+            )
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn matvec_raw_q8_rows(
+        dst: &mut [f32],
+        w: &super::Q8Weights<'_>,
+        blocks: usize,
+        x: &super::QuantVec<'_>,
+    ) {
+        // SAFETY: caller verified AVX2+FMA+F16C and buffer bounds.
+        unsafe { raw_q8_rows_body!(dst, w, blocks, x, q8_block_dot_avx2) };
     }
 
     #[inline(always)]
@@ -1806,10 +2156,76 @@ mod avx2 {
         let row_scale_bytes = w.groups_per_row * 2;
         let xp = x.q16.as_ptr();
         let xs = x.scales.as_ptr();
+        let rows = dst.len();
         // SAFETY: caller checked `w` covers `dst.len()` rows of `blocks` blocks
         // and `x` covers `blocks` blocks.
         unsafe {
-            for (r, out) in dst.iter_mut().enumerate() {
+            let mut r = 0usize;
+            while r + 2 <= rows {
+                let dp0 = data_ptr.add(r * row_data_bytes);
+                let dp1 = dp0.add(row_data_bytes);
+                let sp0 = scales_ptr.add(r * row_scale_bytes);
+                let sp1 = sp0.add(row_scale_bytes);
+                let mut acc0 = _mm256_setzero_ps();
+                let mut acc1 = _mm256_setzero_ps();
+                let mut b = 0usize;
+                while b + 8 <= blocks {
+                    if b + 16 <= blocks {
+                        _mm_prefetch(dp0.add((b + 16) * 16) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(dp0.add((b + 16) * 16 + 64) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(dp1.add((b + 16) * 16) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(dp1.add((b + 16) * 16 + 64) as *const i8, _MM_HINT_T0);
+                    }
+                    let lo0 = reduce4_blocks(
+                        nq4_avx2_block_pair(dp0.add(b * 16), xp.add(b * 32)),
+                        nq4_avx2_block_pair(dp0.add((b + 1) * 16), xp.add((b + 1) * 32)),
+                        nq4_avx2_block_pair(dp0.add((b + 2) * 16), xp.add((b + 2) * 32)),
+                        nq4_avx2_block_pair(dp0.add((b + 3) * 16), xp.add((b + 3) * 32)),
+                    );
+                    let lo1 = reduce4_blocks(
+                        nq4_avx2_block_pair(dp1.add(b * 16), xp.add(b * 32)),
+                        nq4_avx2_block_pair(dp1.add((b + 1) * 16), xp.add((b + 1) * 32)),
+                        nq4_avx2_block_pair(dp1.add((b + 2) * 16), xp.add((b + 2) * 32)),
+                        nq4_avx2_block_pair(dp1.add((b + 3) * 16), xp.add((b + 3) * 32)),
+                    );
+                    let hi0 = reduce4_blocks(
+                        nq4_avx2_block_pair(dp0.add((b + 4) * 16), xp.add((b + 4) * 32)),
+                        nq4_avx2_block_pair(dp0.add((b + 5) * 16), xp.add((b + 5) * 32)),
+                        nq4_avx2_block_pair(dp0.add((b + 6) * 16), xp.add((b + 6) * 32)),
+                        nq4_avx2_block_pair(dp0.add((b + 7) * 16), xp.add((b + 7) * 32)),
+                    );
+                    let hi1 = reduce4_blocks(
+                        nq4_avx2_block_pair(dp1.add((b + 4) * 16), xp.add((b + 4) * 32)),
+                        nq4_avx2_block_pair(dp1.add((b + 5) * 16), xp.add((b + 5) * 32)),
+                        nq4_avx2_block_pair(dp1.add((b + 6) * 16), xp.add((b + 6) * 32)),
+                        nq4_avx2_block_pair(dp1.add((b + 7) * 16), xp.add((b + 7) * 32)),
+                    );
+                    let d0 = _mm256_cvtepi32_ps(_mm256_set_m128i(hi0, lo0));
+                    let d1 = _mm256_cvtepi32_ps(_mm256_set_m128i(hi1, lo1));
+                    let ws0 = load_bf16_scales_x8::<BPG>(sp0, b);
+                    let ws1 = load_bf16_scales_x8::<BPG>(sp1, b);
+                    let xsv = _mm256_loadu_ps(xs.add(b));
+                    acc0 = _mm256_fmadd_ps(d0, _mm256_mul_ps(ws0, xsv), acc0);
+                    acc1 = _mm256_fmadd_ps(d1, _mm256_mul_ps(ws1, xsv), acc1);
+                    b += 8;
+                }
+                let mut s0 = hsum_ps(acc0);
+                let mut s1 = hsum_ps(acc1);
+                while b < blocks {
+                    let dot0 =
+                        super::reduce_i32x8(nq4_avx2_block_pair(dp0.add(b * 16), xp.add(b * 32)));
+                    let dot1 =
+                        super::reduce_i32x8(nq4_avx2_block_pair(dp1.add(b * 16), xp.add(b * 32)));
+                    let xsb = *xs.add(b);
+                    s0 += dot0 as f32 * (w.block_scale(r, b) * xsb);
+                    s1 += dot1 as f32 * (w.block_scale(r + 1, b) * xsb);
+                    b += 1;
+                }
+                *dst.get_unchecked_mut(r) = s0;
+                *dst.get_unchecked_mut(r + 1) = s1;
+                r += 2;
+            }
+            if r < rows {
                 let dp = data_ptr.add(r * row_data_bytes);
                 let sp = scales_ptr.add(r * row_scale_bytes);
                 let mut acc = _mm256_setzero_ps();
@@ -1840,7 +2256,7 @@ mod avx2 {
                     sum += dot as f32 * (w.block_scale(r, b) * *xs.add(b));
                     b += 1;
                 }
-                *out = sum;
+                *dst.get_unchecked_mut(r) = sum;
             }
         }
     }
@@ -2567,6 +2983,48 @@ mod vnni {
         }
     }
 
+    #[inline(always)]
+    unsafe fn q8_block_dot_vnni(qp: *const i8, x0: __m256i, x1: __m256i) -> __m256i {
+        // SAFETY: caller verified AVX-VNNI and 32 readable bytes at `qp`.
+        unsafe {
+            let mut acc = _mm256_setzero_si256();
+            acc = dpwssd(acc, load_i8x16_as_i16(qp), x0);
+            dpwssd(acc, load_i8x16_as_i16(qp.add(16)), x1)
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+    pub unsafe fn matvec_raw_q8_rows(
+        dst: &mut [f32],
+        w: &super::Q8Weights<'_>,
+        blocks: usize,
+        x: &super::QuantVec<'_>,
+    ) {
+        // SAFETY: caller verified AVX2+FMA+F16C+AVX-VNNI and buffer bounds.
+        unsafe { super::avx2::raw_q8_rows_body!(dst, w, blocks, x, q8_block_dot_vnni) };
+    }
+
+    /// The dot of two `nq4` blocks (32 data bytes) against signed `i8`
+    /// activations packed as `[blk A even:16 | blk B even:16]` and
+    /// `[blk A odd:16 | blk B odd:16]`. `table_u8` holds `NQ4_LEVELS + 128`, so
+    /// the raw dot equals `dot(w, x) + 128 * sum(x_b)`, leaving one bias
+    /// subtraction per block amortized across 8 blocks.
+    #[inline(always)]
+    unsafe fn nq4_i8_pair_partials_loaded(
+        v: __m256i,
+        xe: __m256i,
+        xo: __m256i,
+        mask: __m256i,
+        table_u8: __m256i,
+    ) -> __m256i {
+        // SAFETY: caller has AVX2+AVX-VNNI; pure register VNNI arithmetic.
+        unsafe {
+            let we = _mm256_shuffle_epi8(table_u8, _mm256_and_si256(v, mask));
+            let wo = _mm256_shuffle_epi8(table_u8, _mm256_and_si256(_mm256_srli_epi16(v, 4), mask));
+            dpbusd(dpbusd(_mm256_setzero_si256(), we, xe), wo, xo)
+        }
+    }
+
     /// The dot of two `nq4` blocks (32 data bytes) with their activation
     /// planes, as per-lane partial sums: lane 0 holds block A's four dwords,
     /// lane 1 block B's.
@@ -2575,8 +3033,7 @@ mod vnni {
     /// `D(lo) + 256 * (D(hi') - 128 * sum(q))`, and `128 * sum(q)` comes from
     /// a dot against a constant. No step saturates, so the result equals the
     /// i16 `vpmaddwd` path bit for bit.
-    #[inline]
-    #[target_feature(enable = "avx2,avxvnni")]
+    #[inline(always)]
     unsafe fn nq4_pair_partials_loaded(
         v: __m256i,
         p: [__m256i; 4],
@@ -2596,50 +3053,145 @@ mod vnni {
         }
     }
 
-    #[inline]
-    #[target_feature(enable = "avx2,avxvnni")]
-    unsafe fn nq4_pair_partials(v: __m256i, planes: *const u8) -> __m256i {
-        // SAFETY: the caller guarantees 128 readable bytes at `planes` and 16
-        // bytes at `NQ4_LEVELS`.
+    #[inline(always)]
+    unsafe fn nq4_pair_partials<const IS_I8: bool>(
+        v: __m256i,
+        planes: *const u8,
+        mask: __m256i,
+        table: __m256i,
+        bias: __m256i,
+    ) -> __m256i {
+        // SAFETY: caller guarantees readable plane bytes at `planes`.
         unsafe {
-            let mask = _mm256_set1_epi8(0x0F);
-            let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(
-                mcf::NQ4_LEVELS.as_ptr() as *const __m128i
-            ));
-            let bias = _mm256_set1_epi8(-128);
-            let load = |i: usize| _mm256_loadu_si256(planes.add(i * 32) as *const __m256i);
-            nq4_pair_partials_loaded(v, [load(0), load(1), load(2), load(3)], mask, table, bias)
+            if IS_I8 {
+                let xe = _mm256_loadu_si256(planes as *const __m256i);
+                let xo = _mm256_loadu_si256(planes.add(32) as *const __m256i);
+                nq4_i8_pair_partials_loaded(v, xe, xo, mask, table)
+            } else {
+                let p = [
+                    _mm256_loadu_si256(planes as *const __m256i),
+                    _mm256_loadu_si256(planes.add(32) as *const __m256i),
+                    _mm256_loadu_si256(planes.add(64) as *const __m256i),
+                    _mm256_loadu_si256(planes.add(96) as *const __m256i),
+                ];
+                nq4_pair_partials_loaded(v, p, mask, table, bias)
+            }
         }
     }
 
     #[inline(always)]
-    unsafe fn nq4_planes_8blocks(dp: *const u8, pp: *const u8, order: __m256i) -> __m256i {
-        const PAIR: usize = super::NQ4_PLANE_PAIR_BYTES;
+    unsafe fn nq4_pair_partials_2row<const IS_I8: bool>(
+        v0: __m256i,
+        v1: __m256i,
+        planes: *const u8,
+        mask: __m256i,
+        table: __m256i,
+        bias: __m256i,
+    ) -> (__m256i, __m256i) {
+        // SAFETY: caller guarantees readable plane bytes at `planes`.
         unsafe {
-            let t = |i: usize| {
-                nq4_pair_partials(
-                    _mm256_loadu_si256(dp.add(i * 32) as *const __m256i),
-                    pp.add(i * PAIR),
+            if IS_I8 {
+                let xe = _mm256_loadu_si256(planes as *const __m256i);
+                let xo = _mm256_loadu_si256(planes.add(32) as *const __m256i);
+                (
+                    nq4_i8_pair_partials_loaded(v0, xe, xo, mask, table),
+                    nq4_i8_pair_partials_loaded(v1, xe, xo, mask, table),
                 )
-            };
-            let h1 = _mm256_hadd_epi32(t(0), t(1));
-            let h2 = _mm256_hadd_epi32(t(2), t(3));
-            _mm256_permutevar8x32_epi32(_mm256_hadd_epi32(h1, h2), order)
+            } else {
+                let p = [
+                    _mm256_loadu_si256(planes as *const __m256i),
+                    _mm256_loadu_si256(planes.add(32) as *const __m256i),
+                    _mm256_loadu_si256(planes.add(64) as *const __m256i),
+                    _mm256_loadu_si256(planes.add(96) as *const __m256i),
+                ];
+                (
+                    nq4_pair_partials_loaded(v0, p, mask, table, bias),
+                    nq4_pair_partials_loaded(v1, p, mask, table, bias),
+                )
+            }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    unsafe fn nq4_tail_blocks(
+    unsafe fn nq4_planes_8blocks<const IS_I8: bool>(
         dp: *const u8,
         pp: *const u8,
+        bias_ptr: *const i32,
+        b_abs: usize,
+        order: __m256i,
+        mask: __m256i,
+        table: __m256i,
+        bias: __m256i,
+    ) -> __m256i {
+        const { assert!(super::NQ4_I8_PAIR_BYTES == 64 && super::NQ4_PLANE_PAIR_BYTES == 128) };
+        let pair_stride = if IS_I8 {
+            super::NQ4_I8_PAIR_BYTES
+        } else {
+            super::NQ4_PLANE_PAIR_BYTES
+        };
+        unsafe {
+            let t0 = nq4_pair_partials::<IS_I8>(
+                _mm256_loadu_si256(dp as *const __m256i),
+                pp,
+                mask,
+                table,
+                bias,
+            );
+            let t1 = nq4_pair_partials::<IS_I8>(
+                _mm256_loadu_si256(dp.add(32) as *const __m256i),
+                pp.add(pair_stride),
+                mask,
+                table,
+                bias,
+            );
+            let t2 = nq4_pair_partials::<IS_I8>(
+                _mm256_loadu_si256(dp.add(64) as *const __m256i),
+                pp.add(2 * pair_stride),
+                mask,
+                table,
+                bias,
+            );
+            let t3 = nq4_pair_partials::<IS_I8>(
+                _mm256_loadu_si256(dp.add(96) as *const __m256i),
+                pp.add(3 * pair_stride),
+                mask,
+                table,
+                bias,
+            );
+            let h1 = _mm256_hadd_epi32(t0, t1);
+            let h2 = _mm256_hadd_epi32(t2, t3);
+            let raw = _mm256_permutevar8x32_epi32(_mm256_hadd_epi32(h1, h2), order);
+            if IS_I8 {
+                let bv = _mm256_loadu_si256(bias_ptr.add(b_abs) as *const __m256i);
+                _mm256_sub_epi32(raw, bv)
+            } else {
+                raw
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn nq4_tail_blocks<const IS_I8: bool>(
+        mut sum: f32,
+        dp: *const u8,
+        pp: *const u8,
+        bias_ptr: *const i32,
         xs: *const f32,
         w: &super::Nq4Weights<'_>,
         r: usize,
         mut b: usize,
         blocks: usize,
+        mask: __m256i,
+        table: __m256i,
+        bias: __m256i,
     ) -> f32 {
-        const PAIR: usize = super::NQ4_PLANE_PAIR_BYTES;
-        let mut sum = 0.0f32;
+        let pair_stride = if IS_I8 {
+            super::NQ4_I8_PAIR_BYTES
+        } else {
+            super::NQ4_PLANE_PAIR_BYTES
+        };
         unsafe {
             while b < blocks {
                 let v = if b + 2 <= blocks {
@@ -2649,12 +3201,19 @@ mod vnni {
                     core::ptr::copy_nonoverlapping(dp.add(b * 16), tail.as_mut_ptr(), 16);
                     _mm256_loadu_si256(tail.as_ptr() as *const __m256i)
                 };
-                let t = nq4_pair_partials(v, pp.add((b / 2) * PAIR));
+                let t =
+                    nq4_pair_partials::<IS_I8>(v, pp.add((b / 2) * pair_stride), mask, table, bias);
                 let red = _mm256_hadd_epi32(_mm256_hadd_epi32(t, t), t);
-                let d0 = _mm256_extract_epi32::<0>(red);
+                let mut d0 = _mm256_extract_epi32::<0>(red);
+                if IS_I8 {
+                    d0 -= core::ptr::read_unaligned(bias_ptr.add(b));
+                }
                 sum += d0 as f32 * (w.block_scale(r, b) * *xs.add(b));
                 if b + 1 < blocks {
-                    let d1 = _mm256_extract_epi32::<4>(red);
+                    let mut d1 = _mm256_extract_epi32::<4>(red);
+                    if IS_I8 {
+                        d1 -= core::ptr::read_unaligned(bias_ptr.add(b + 1));
+                    }
                     sum += d1 as f32 * (w.block_scale(r, b + 1) * *xs.add(b + 1));
                 }
                 b += 2;
@@ -2664,14 +3223,19 @@ mod vnni {
     }
 
     #[inline(always)]
-    unsafe fn matvec_nq4_planes_bpg<const BPG: usize>(
+    unsafe fn matvec_nq4_planes_bpg<const BPG: usize, const IS_I8: bool>(
         dst: &mut [f32],
         w: &super::Nq4Weights<'_>,
         blocks: usize,
         x_scales: &[f32],
         planes: &[u8],
     ) {
-        const PAIR: usize = super::NQ4_PLANE_PAIR_BYTES;
+        let pair_stride = if IS_I8 {
+            super::NQ4_I8_PAIR_BYTES
+        } else {
+            super::NQ4_PLANE_PAIR_BYTES
+        };
+        let total_pairs = blocks.div_ceil(2);
         let data_ptr = w.data.as_ptr();
         let scales_ptr = w.scales.as_ptr();
         let row_data_bytes = blocks * super::NQ4_BLOCK_BYTES;
@@ -2681,11 +3245,14 @@ mod vnni {
         let rows = dst.len();
         // SAFETY: caller checked all slices cover `rows` rows and `blocks` blocks.
         unsafe {
+            let bias_ptr = pp.add(total_pairs * super::NQ4_I8_PAIR_BYTES) as *const i32;
             let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
             let mask = _mm256_set1_epi8(0x0F);
-            let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+            let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(if IS_I8 {
+                super::NQ4_LEVELS_U8.as_ptr() as *const __m128i
+            } else {
                 mcf::NQ4_LEVELS.as_ptr() as *const __m128i
-            ));
+            }));
             let bias = _mm256_set1_epi8(-128);
             let mut r = 0usize;
             while r + 2 <= rows {
@@ -2699,40 +3266,56 @@ mod vnni {
                 while b + 8 <= blocks {
                     if b + 16 <= blocks {
                         _mm_prefetch(dp0.add((b + 16) * 16) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(dp0.add((b + 16) * 16 + 64) as *const i8, _MM_HINT_T0);
                         _mm_prefetch(dp1.add((b + 16) * 16) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(dp1.add((b + 16) * 16 + 64) as *const i8, _MM_HINT_T0);
                     }
-                    let p_b = pp.add((b / 2) * PAIR);
-                    let pair = |k: usize| {
-                        let q = p_b.add(k * PAIR);
-                        let p = [
-                            _mm256_loadu_si256(q as *const __m256i),
-                            _mm256_loadu_si256(q.add(32) as *const __m256i),
-                            _mm256_loadu_si256(q.add(64) as *const __m256i),
-                            _mm256_loadu_si256(q.add(96) as *const __m256i),
-                        ];
-                        let v0 = _mm256_loadu_si256(dp0.add((b + k * 2) * 16) as *const __m256i);
-                        let v1 = _mm256_loadu_si256(dp1.add((b + k * 2) * 16) as *const __m256i);
-                        (
-                            nq4_pair_partials_loaded(v0, p, mask, table, bias),
-                            nq4_pair_partials_loaded(v1, p, mask, table, bias),
-                        )
-                    };
-                    let (a0, b0) = pair(0);
-                    let (a1, b1) = pair(1);
+                    let p_b = pp.add((b / 2) * pair_stride);
+                    let (a0, b0) = nq4_pair_partials_2row::<IS_I8>(
+                        _mm256_loadu_si256(dp0.add(b * 16) as *const __m256i),
+                        _mm256_loadu_si256(dp1.add(b * 16) as *const __m256i),
+                        p_b,
+                        mask,
+                        table,
+                        bias,
+                    );
+                    let (a1, b1) = nq4_pair_partials_2row::<IS_I8>(
+                        _mm256_loadu_si256(dp0.add((b + 2) * 16) as *const __m256i),
+                        _mm256_loadu_si256(dp1.add((b + 2) * 16) as *const __m256i),
+                        p_b.add(pair_stride),
+                        mask,
+                        table,
+                        bias,
+                    );
                     let h1a = _mm256_hadd_epi32(a0, a1);
                     let h1b = _mm256_hadd_epi32(b0, b1);
-                    let (a2, b2) = pair(2);
-                    let (a3, b3) = pair(3);
+                    let (a2, b2) = nq4_pair_partials_2row::<IS_I8>(
+                        _mm256_loadu_si256(dp0.add((b + 4) * 16) as *const __m256i),
+                        _mm256_loadu_si256(dp1.add((b + 4) * 16) as *const __m256i),
+                        p_b.add(2 * pair_stride),
+                        mask,
+                        table,
+                        bias,
+                    );
+                    let (a3, b3) = nq4_pair_partials_2row::<IS_I8>(
+                        _mm256_loadu_si256(dp0.add((b + 6) * 16) as *const __m256i),
+                        _mm256_loadu_si256(dp1.add((b + 6) * 16) as *const __m256i),
+                        p_b.add(3 * pair_stride),
+                        mask,
+                        table,
+                        bias,
+                    );
                     let h2a = _mm256_hadd_epi32(a2, a3);
                     let h2b = _mm256_hadd_epi32(b2, b3);
-                    let d0 = _mm256_cvtepi32_ps(_mm256_permutevar8x32_epi32(
-                        _mm256_hadd_epi32(h1a, h2a),
-                        order,
-                    ));
-                    let d1 = _mm256_cvtepi32_ps(_mm256_permutevar8x32_epi32(
-                        _mm256_hadd_epi32(h1b, h2b),
-                        order,
-                    ));
+                    let mut i0 = _mm256_permutevar8x32_epi32(_mm256_hadd_epi32(h1a, h2a), order);
+                    let mut i1 = _mm256_permutevar8x32_epi32(_mm256_hadd_epi32(h1b, h2b), order);
+                    if IS_I8 {
+                        let bv = _mm256_loadu_si256(bias_ptr.add(b) as *const __m256i);
+                        i0 = _mm256_sub_epi32(i0, bv);
+                        i1 = _mm256_sub_epi32(i1, bv);
+                    }
+                    let d0 = _mm256_cvtepi32_ps(i0);
+                    let d1 = _mm256_cvtepi32_ps(i1);
                     let xsv = _mm256_loadu_ps(xs.add(b));
                     let ws0 = super::avx2::load_bf16_scales_x8::<BPG>(sp0, b);
                     let ws1 = super::avx2::load_bf16_scales_x8::<BPG>(sp1, b);
@@ -2743,8 +3326,23 @@ mod vnni {
                 let mut s0 = super::avx2::hsum_ps(acc0);
                 let mut s1 = super::avx2::hsum_ps(acc1);
                 if b < blocks {
-                    s0 += nq4_tail_blocks(dp0, pp, xs, w, r, b, blocks);
-                    s1 += nq4_tail_blocks(dp1, pp, xs, w, r + 1, b, blocks);
+                    s0 = nq4_tail_blocks::<IS_I8>(
+                        s0, dp0, pp, bias_ptr, xs, w, r, b, blocks, mask, table, bias,
+                    );
+                    s1 = nq4_tail_blocks::<IS_I8>(
+                        s1,
+                        dp1,
+                        pp,
+                        bias_ptr,
+                        xs,
+                        w,
+                        r + 1,
+                        b,
+                        blocks,
+                        mask,
+                        table,
+                        bias,
+                    );
                 }
                 *dst.get_unchecked_mut(r) = s0;
                 *dst.get_unchecked_mut(r + 1) = s1;
@@ -2756,16 +3354,27 @@ mod vnni {
                 let mut acc = _mm256_setzero_ps();
                 let mut b = 0usize;
                 while b + 8 <= blocks {
-                    let p_b = pp.add((b / 2) * PAIR);
+                    let p_b = pp.add((b / 2) * pair_stride);
                     let xsv = _mm256_loadu_ps(xs.add(b));
-                    let d = _mm256_cvtepi32_ps(nq4_planes_8blocks(dp.add(b * 16), p_b, order));
+                    let d = _mm256_cvtepi32_ps(nq4_planes_8blocks::<IS_I8>(
+                        dp.add(b * 16),
+                        p_b,
+                        bias_ptr,
+                        b,
+                        order,
+                        mask,
+                        table,
+                        bias,
+                    ));
                     let ws = super::avx2::load_bf16_scales_x8::<BPG>(sp, b);
                     acc = _mm256_fmadd_ps(d, _mm256_mul_ps(ws, xsv), acc);
                     b += 8;
                 }
                 let mut s = super::avx2::hsum_ps(acc);
                 if b < blocks {
-                    s += nq4_tail_blocks(dp, pp, xs, w, r, b, blocks);
+                    s = nq4_tail_blocks::<IS_I8>(
+                        s, dp, pp, bias_ptr, xs, w, r, b, blocks, mask, table, bias,
+                    );
                 }
                 *dst.get_unchecked_mut(r) = s;
             }
@@ -2779,34 +3388,65 @@ mod vnni {
         blocks: usize,
         x_scales: &[f32],
         planes: &[u8],
+        is_i8: bool,
     ) {
         // SAFETY: forwarded from caller.
         unsafe {
-            match w.blocks_per_group {
-                1 => matvec_nq4_planes_bpg::<1>(dst, w, blocks, x_scales, planes),
-                2 => matvec_nq4_planes_bpg::<2>(dst, w, blocks, x_scales, planes),
-                4 => matvec_nq4_planes_bpg::<4>(dst, w, blocks, x_scales, planes),
-                _ => matvec_nq4_planes_bpg::<8>(dst, w, blocks, x_scales, planes),
+            match (is_i8, w.blocks_per_group) {
+                (true, 1) => matvec_nq4_planes_bpg::<1, true>(dst, w, blocks, x_scales, planes),
+                (true, 2) => matvec_nq4_planes_bpg::<2, true>(dst, w, blocks, x_scales, planes),
+                (true, 4) => matvec_nq4_planes_bpg::<4, true>(dst, w, blocks, x_scales, planes),
+                (true, _) => matvec_nq4_planes_bpg::<8, true>(dst, w, blocks, x_scales, planes),
+                (false, 1) => matvec_nq4_planes_bpg::<1, false>(dst, w, blocks, x_scales, planes),
+                (false, 2) => matvec_nq4_planes_bpg::<2, false>(dst, w, blocks, x_scales, planes),
+                (false, 4) => matvec_nq4_planes_bpg::<4, false>(dst, w, blocks, x_scales, planes),
+                (false, _) => matvec_nq4_planes_bpg::<8, false>(dst, w, blocks, x_scales, planes),
             }
         }
     }
 
-    /// `out[b] = dot(levels(data[b*16..]), x_b)` from the planes of
-    /// `super::nq4_activation_planes`, which start at the pair holding block 0
-    /// of `data`. Eight blocks at a time share one horizontal-add tree.
-    #[target_feature(enable = "avx2,avxvnni")]
-    pub unsafe fn dot_nq4_planes(data: &[u8], planes: &[u8], out: &mut [i32]) {
-        const PAIR: usize = super::NQ4_PLANE_PAIR_BYTES;
+    #[inline(always)]
+    unsafe fn dot_nq4_planes_inner<const IS_I8: bool>(
+        data: &[u8],
+        planes: &[u8],
+        total_blocks: usize,
+        start_block: usize,
+        out: &mut [i32],
+    ) {
+        let pair_stride = if IS_I8 {
+            super::NQ4_I8_PAIR_BYTES
+        } else {
+            super::NQ4_PLANE_PAIR_BYTES
+        };
+        let total_pairs = total_blocks.div_ceil(2);
         let n = out.len();
         // SAFETY: the caller checked `data` holds `n * 16` bytes and `planes`
-        // holds `n.div_ceil(2)` pairs; every read below stays inside them.
+        // covers `total_blocks` blocks with even `start_block`.
         unsafe {
             let dp = data.as_ptr();
-            let pp = planes.as_ptr();
+            let pp_base = planes.as_ptr();
+            let pp = pp_base.add((start_block / 2) * pair_stride);
+            let bias_ptr = pp_base.add(total_pairs * super::NQ4_I8_PAIR_BYTES) as *const i32;
             let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+            let mask = _mm256_set1_epi8(0x0F);
+            let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(if IS_I8 {
+                super::NQ4_LEVELS_U8.as_ptr() as *const __m128i
+            } else {
+                mcf::NQ4_LEVELS.as_ptr() as *const __m128i
+            }));
+            let bias = _mm256_set1_epi8(-128);
             let mut b = 0;
             while b + 8 <= n {
-                let r = nq4_planes_8blocks(dp.add(b * 16), pp.add((b / 2) * PAIR), order);
+                let r = nq4_planes_8blocks::<IS_I8>(
+                    dp.add(b * 16),
+                    pp.add((b / 2) * pair_stride),
+                    bias_ptr,
+                    start_block + b,
+                    order,
+                    mask,
+                    table,
+                    bias,
+                );
                 _mm256_storeu_si256(out.as_mut_ptr().add(b) as *mut __m256i, r);
                 b += 8;
             }
@@ -2818,13 +3458,44 @@ mod vnni {
                     core::ptr::copy_nonoverlapping(dp.add(b * 16), tail.as_mut_ptr(), 16);
                     _mm256_loadu_si256(tail.as_ptr() as *const __m256i)
                 };
-                let t = nq4_pair_partials(v, pp.add((b / 2) * PAIR));
+                let t =
+                    nq4_pair_partials::<IS_I8>(v, pp.add((b / 2) * pair_stride), mask, table, bias);
                 let r = _mm256_hadd_epi32(_mm256_hadd_epi32(t, t), t);
-                out[b] = _mm256_extract_epi32::<0>(r);
+                let mut d0 = _mm256_extract_epi32::<0>(r);
+                if IS_I8 {
+                    d0 -= core::ptr::read_unaligned(bias_ptr.add(start_block + b));
+                }
+                out[b] = d0;
                 if b + 1 < n {
-                    out[b + 1] = _mm256_extract_epi32::<4>(r);
+                    let mut d1 = _mm256_extract_epi32::<4>(r);
+                    if IS_I8 {
+                        d1 -= core::ptr::read_unaligned(bias_ptr.add(start_block + b + 1));
+                    }
+                    out[b + 1] = d1;
                 }
                 b += 2;
+            }
+        }
+    }
+
+    /// `out[b] = dot(levels(data[b*16..]), x_{start_block+b})` from the planes
+    /// of `super::fill_nq4_activation_planes`. Eight blocks at a time share one
+    /// horizontal-add tree.
+    #[target_feature(enable = "avx2,avxvnni")]
+    pub unsafe fn dot_nq4_planes(
+        data: &[u8],
+        planes: &[u8],
+        total_blocks: usize,
+        start_block: usize,
+        is_i8: bool,
+        out: &mut [i32],
+    ) {
+        // SAFETY: forwarded from caller.
+        unsafe {
+            if is_i8 {
+                dot_nq4_planes_inner::<true>(data, planes, total_blocks, start_block, out);
+            } else {
+                dot_nq4_planes_inner::<false>(data, planes, total_blocks, start_block, out);
             }
         }
     }
@@ -3596,22 +4267,222 @@ mod tests {
     fn fill_nq4_planes_matches_allocating_planes_on_dirty_scratch() {
         for bpr in [1usize, 2, 3, 7, 8] {
             let cols = bpr * BLOCK;
-            let x_q16 = pattern_x(cols);
             let x_scales = vec![0.01f32; bpr];
-            let x = QuantVec {
-                q16: &x_q16,
-                scales: &x_scales,
-            };
-            let owned = nq4_planes(&x, bpr);
-            let need = nq4_planes_bytes(bpr);
-            // Seed with non-zero bytes to prove odd block counts still zero
-            // the trailing half of the last pair.
-            let mut scratch = vec![0xAAu8; need];
-            let borrowed = fill_nq4_planes(&mut scratch, &x, bpr);
-            match (owned, borrowed) {
-                (Some(a), Some(b)) => assert_eq!(a.0.as_slice(), b.0, "bpr={bpr}"),
-                (None, None) => assert_eq!(need, 0),
-                other => panic!("plane presence mismatch for bpr={bpr}: {other:?}"),
+            let i8_vals: Vec<i16> = (0..cols)
+                .map(|i| ((i as i32 * 13 % 256) - 128) as i16)
+                .collect();
+            for x_q16 in [pattern_x(cols), i8_vals] {
+                let x = QuantVec {
+                    q16: &x_q16,
+                    scales: &x_scales,
+                };
+                let owned = nq4_planes(&x, bpr);
+                let need = nq4_planes_bytes(bpr);
+                // Seed with non-zero bytes to prove odd block counts still zero
+                // the trailing half of the last pair.
+                let mut scratch = vec![0xAAu8; need];
+                let borrowed = fill_nq4_planes(&mut scratch, &x, bpr);
+                match (owned, borrowed) {
+                    (Some(a), Some(b)) => {
+                        assert_eq!(a.is_i8, b.is_i8, "mode mismatch bpr={bpr}");
+                        assert_eq!(a.blocks, b.blocks, "blocks mismatch bpr={bpr}");
+                        #[cfg(target_arch = "x86_64")]
+                        if a.is_i8 {
+                            let active = bpr.div_ceil(2) * (NQ4_I8_PAIR_BYTES + 8);
+                            assert_eq!(&a.data[..active], &b.data[..active], "i8 bpr={bpr}");
+                            assert_eq!(a.data[need - 1], b.data[need - 1], "tag bpr={bpr}");
+                        } else {
+                            assert_eq!(a.data.as_slice(), b.data, "i16 bpr={bpr}");
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        assert_eq!(a.data.as_slice(), b.data, "bpr={bpr}");
+                    }
+                    (None, None) => assert_eq!(need, 0),
+                    other => panic!("plane presence mismatch for bpr={bpr}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matvec_nq4_i8_planes_match_i16_and_cached() {
+        use crate::gemm::layout::quant_layout;
+        use crate::gemm::quant::{QuantMat, build_quant_cache};
+        let rows = 5usize;
+        for group in [32usize, 64, 128] {
+            for bpr in [1usize, 2, 3, 7, 8, 9, 17, MAX_BLOCKS_PER_ROW + 3] {
+                if !bpr.is_multiple_of(group / BLOCK) {
+                    continue;
+                }
+                let cols = bpr * BLOCK;
+                let src: Vec<f32> = (0..rows * cols)
+                    .map(|i| {
+                        ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as f32 / 8e6 - 1.0
+                    })
+                    .collect();
+                let (dtype, raw) =
+                    mcf::encode_nq_tensor(&src, rows, cols, group as u32).expect("encode nq4");
+                let layout = quant_layout(rows, cols, dtype, raw.len()).expect("layout");
+                let w = Nq4Weights {
+                    data: &raw[layout.data_off..layout.data_off + rows * bpr * NQ4_BLOCK_BYTES],
+                    scales: &raw
+                        [layout.scale_off..layout.scale_off + rows * layout.groups_per_row * 2],
+                    groups_per_row: layout.groups_per_row,
+                    blocks_per_group: layout.group / BLOCK,
+                };
+                let built = build_quant_cache(&QuantMat {
+                    rows,
+                    cols,
+                    dtype,
+                    raw: &raw,
+                    cache: None,
+                    packed4x8: None,
+                })
+                .expect("build cache");
+                let x_scales: Vec<f32> = (0..bpr).map(|i| 0.001 + i as f32 * 1e-5).collect();
+                // Exact i8 boundaries (-128 and +127) exercise the 1-vpdpbusd/block
+                // path; adding a single out-of-range element (+128 or -129) must
+                // fall back to 16-bit two-plane mode.
+                let x_i8: Vec<i16> = (0..cols)
+                    .map(|i| match i % 5 {
+                        0 => -128,
+                        1 => 127,
+                        2 => -127,
+                        3 => 0,
+                        _ => ((i as i32 * 17 % 255) - 127) as i16,
+                    })
+                    .collect();
+                let x = QuantVec {
+                    q16: &x_i8,
+                    scales: &x_scales,
+                };
+                let planes = nq4_planes(&x, bpr);
+                #[cfg(target_arch = "x86_64")]
+                if cpu::features().avxvnni {
+                    assert!(
+                        planes.as_ref().expect("planes").is_i8,
+                        "group={group} bpr={bpr} should select i8 planes"
+                    );
+                }
+                let mut got = vec![0.0f32; rows];
+                let mut unplaned = vec![0.0f32; rows];
+                let mut cached = vec![0.0f32; rows];
+                matvec_nq4_prepared(
+                    &mut got,
+                    &w,
+                    bpr,
+                    &x,
+                    cols,
+                    planes.as_ref().map(Nq4Planes::as_ref_planes),
+                );
+                matvec_nq4_prepared(&mut unplaned, &w, bpr, &x, cols, None);
+                matvec_cached(
+                    &mut cached,
+                    &built.q,
+                    WScales::F32(&built.scales),
+                    bpr,
+                    &x,
+                    cols,
+                );
+                assert_nq4_within_bound(
+                    &format!("i8 group={group} bpr={bpr}"),
+                    &got,
+                    &cached,
+                    &built.q,
+                    &built.scales,
+                    &x_i8,
+                    &x_scales,
+                    bpr,
+                );
+                for r in 0..rows {
+                    assert_eq!(
+                        got[r].to_bits(),
+                        unplaned[r].to_bits(),
+                        "i8 planes vs avx2/scalar row {r} group={group} bpr={bpr}"
+                    );
+                }
+
+                // Force 16-bit fallback with one out-of-range element at the end.
+                let mut x_oob = x_i8;
+                *x_oob.last_mut().unwrap() = 128;
+                let x_fallback = QuantVec {
+                    q16: &x_oob,
+                    scales: &x_scales,
+                };
+                let fb_planes = nq4_planes(&x_fallback, bpr);
+                #[cfg(target_arch = "x86_64")]
+                if cpu::features().avxvnni {
+                    assert!(
+                        !fb_planes.as_ref().expect("planes").is_i8,
+                        "value 128 must select i16 planes"
+                    );
+                }
+                let mut got_fb = vec![0.0f32; rows];
+                let mut cached_fb = vec![0.0f32; rows];
+                matvec_nq4_prepared(
+                    &mut got_fb,
+                    &w,
+                    bpr,
+                    &x_fallback,
+                    cols,
+                    fb_planes.as_ref().map(Nq4Planes::as_ref_planes),
+                );
+                matvec_cached(
+                    &mut cached_fb,
+                    &built.q,
+                    WScales::F32(&built.scales),
+                    bpr,
+                    &x_fallback,
+                    cols,
+                );
+                assert_nq4_within_bound(
+                    &format!("i16-fallback group={group} bpr={bpr}"),
+                    &got_fb,
+                    &cached_fb,
+                    &built.q,
+                    &built.scales,
+                    &x_oob,
+                    &x_scales,
+                    bpr,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn matvec_raw_q8_matches_cached_for_ragged_shapes() {
+        for rows in [1usize, 2, 5] {
+            for bpr in [1usize, 2, 3, 7, 8, 9, 17, MAX_BLOCKS_PER_ROW + 3] {
+                let cols = bpr * BLOCK;
+                let q = pattern_q(rows * cols);
+                let f16_scales: Vec<u16> = (0..rows * bpr)
+                    .map(|i| mcf::float32_to_fp16(((i % 19) as f32 - 9.0) * 0.0625))
+                    .collect();
+                let widened: Vec<f32> = f16_scales.iter().map(|&b| fp16_to_f32(b)).collect();
+                let x_q16 = pattern_x(cols);
+                let x_scales: Vec<f32> = (0..bpr).map(|i| 0.001 + i as f32 * 1e-5).collect();
+                let x = QuantVec {
+                    q16: &x_q16,
+                    scales: &x_scales,
+                };
+                let w = Q8Weights {
+                    q: &q,
+                    scales: &f16_scales,
+                };
+                let mut got = vec![0.0f32; rows];
+                let mut cached = vec![0.0f32; rows];
+                matvec_raw_q8(&mut got, &w, bpr, &x, cols);
+                matvec_cached(&mut cached, &q, WScales::F32(&widened), bpr, &x, cols);
+                assert_nq4_within_bound(
+                    &format!("raw_q8 rows={rows} bpr={bpr}"),
+                    &got,
+                    &cached,
+                    &q,
+                    &widened,
+                    &x_q16,
+                    &x_scales,
+                    bpr,
+                );
             }
         }
     }
@@ -3704,6 +4575,89 @@ mod tests {
             assert!(
                 wrong_rel > 0.5,
                 "tc{bits}-{group} wrong_x discrimination too weak: {wrong_rel:.4e}"
+            );
+        }
+    }
+
+    /// Guards against Rust's 128/256-bit VNNI intrinsics lowering to AVX-512
+    /// EVEX (`0x62`), which raises SIGILL on Alder Lake and other AVX-VNNI-only
+    /// CPUs: checks both source files and (on Linux x86_64 with `objdump`)
+    /// every compiled non-ZMM `vpdpbusd`/`vpdpwssd` instruction in this test
+    /// binary for the 3-byte VEX prefix (`0xc4`).
+    #[test]
+    fn vnni_256_instructions_use_vex_encoding() {
+        let forbidden = [
+            concat!("_mm_dpbusd", "_epi32"),
+            concat!("_mm256_dpbusd", "_epi32"),
+            concat!("_mm_dpwssd", "_epi32"),
+            concat!("_mm256_dpwssd", "_epi32"),
+        ];
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![src_root];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read kernels/src") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    let text = std::fs::read_to_string(&path).expect("read rs file");
+                    for (line_no, line) in text.lines().enumerate() {
+                        let code = line.split("//").next().unwrap_or("");
+                        for pat in forbidden {
+                            assert!(
+                                !code.contains(pat),
+                                "{}:{} uses EVEX-lowering intrinsic `{pat}`; use the `{{vex}}` asm wrapper instead",
+                                path.display(),
+                                line_no + 1,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        {
+            let exe = std::env::current_exe().expect("current_exe");
+            let Ok(raw) = std::process::Command::new("objdump")
+                .arg("-d")
+                .arg(&exe)
+                .output()
+            else {
+                return;
+            };
+            if !raw.status.success() {
+                return;
+            }
+            let text = String::from_utf8_lossy(&raw.stdout);
+            let mut vex_busd = 0usize;
+            let mut vex_wssd = 0usize;
+            for line in text.lines() {
+                let is_busd = line.contains("vpdpbusd");
+                let is_wssd = line.contains("vpdpwssd");
+                if !is_busd && !is_wssd {
+                    continue;
+                }
+                if line.contains("%zmm") {
+                    continue;
+                }
+                let cols: Vec<&str> = line.split('\t').collect();
+                assert!(cols.len() >= 3, "unexpected objdump line: {line}");
+                let first_byte = cols[1].split_whitespace().next().unwrap_or("");
+                assert_eq!(
+                    first_byte, "c4",
+                    "non-ZMM VNNI instruction does not use VEX (0xc4) encoding: {line}"
+                );
+                if is_busd {
+                    vex_busd += 1;
+                }
+                if is_wssd {
+                    vex_wssd += 1;
+                }
+            }
+            assert!(
+                vex_busd > 0 && vex_wssd > 0,
+                "expected VEX vpdpbusd ({vex_busd}) and vpdpwssd ({vex_wssd}) in binary"
             );
         }
     }

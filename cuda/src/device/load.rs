@@ -1204,11 +1204,12 @@ pub(super) fn upload_layer(
                 }))
             } else {
                 DeviceFfn::HostDense(Box::new(HostDenseFfn::new(
+                    cuda,
                     up.clone(),
                     gate.clone(),
                     down.clone(),
                     instance.config.embedding_length,
-                )))
+                )?))
             }
         }
     };

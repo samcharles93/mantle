@@ -2766,20 +2766,32 @@ impl TableExpertPool {
         else {
             return Err(CudaError::invalid(OP, "pool layout is not stacked"));
         };
-        let slot_of = |e: usize| ids.iter().position(|&id| id == e).unwrap_or(0);
-        let gu: Vec<_> = (0..self.experts)
-            .map(|e| pool_expert_desc(gu_geo, slot_of(e)))
-            .collect();
-        let dn: Vec<_> = (0..self.experts)
-            .map(|e| pool_expert_desc(dn_geo, slot_of(e)))
-            .collect();
-        let pairs: Vec<(usize, usize)> =
+        let all_pairs: Vec<(usize, usize)> =
             ids.iter().enumerate().map(|(slot, &e)| (e, slot)).collect();
-        gu_mat.pool_load(cuda, gate_up, gu_geo, &pairs)?;
-        dn_mat.pool_load(cuda, down, dn_geo, &pairs)?;
-        gu_mat.pool_rewrite_descs(cuda, &gu)?;
-        dn_mat.pool_rewrite_descs(cuda, &dn)?;
-        self.record_resident(&pairs);
+        let dirty_pairs: Vec<(usize, usize)> = all_pairs
+            .iter()
+            .copied()
+            .filter(|&(e, slot)| self.resident[slot] != e)
+            .collect();
+        let needs_descs = self.aligned
+            || !dirty_pairs.is_empty()
+            || self.resident[ids.len()..].iter().any(|&e| e != usize::MAX);
+        if !dirty_pairs.is_empty() {
+            gu_mat.pool_load(cuda, gate_up, gu_geo, &dirty_pairs)?;
+            dn_mat.pool_load(cuda, down, dn_geo, &dirty_pairs)?;
+        }
+        if needs_descs {
+            let slot_of = |e: usize| ids.iter().position(|&id| id == e).unwrap_or(0);
+            let gu: Vec<_> = (0..self.experts)
+                .map(|e| pool_expert_desc(gu_geo, slot_of(e)))
+                .collect();
+            let dn: Vec<_> = (0..self.experts)
+                .map(|e| pool_expert_desc(dn_geo, slot_of(e)))
+                .collect();
+            gu_mat.pool_rewrite_descs(cuda, &gu)?;
+            dn_mat.pool_rewrite_descs(cuda, &dn)?;
+        }
+        self.record_resident(&all_pairs);
         self.aligned = false;
         Ok(())
     }
@@ -2860,25 +2872,37 @@ impl TableExpertPool {
         else {
             return Err(CudaError::invalid(OP, "pool layout is not separate"));
         };
-        let slot_and_expert = |e: usize| match ids.iter().position(|&id| id == e) {
-            Some(slot) => (slot, e),
-            None => (0, ids[0]),
-        };
-        let pairs: Vec<(usize, usize)> =
+        let all_pairs: Vec<(usize, usize)> =
             ids.iter().enumerate().map(|(slot, &e)| (e, slot)).collect();
-        g_mat.pool_load_separate(cuda, gates, g_geo, &pairs)?;
-        u_mat.pool_load_separate(cuda, ups, u_geo, &pairs)?;
-        d_mat.pool_load_separate(cuda, downs, d_geo, &pairs)?;
-        for (mat, geo) in [(g_mat, g_geo), (u_mat, u_geo), (d_mat, d_geo)] {
-            let descs: Vec<_> = (0..self.experts)
-                .map(|e| {
-                    let (slot, resident) = slot_and_expert(e);
-                    separate_pool_desc(geo, resident, slot)
-                })
-                .collect();
-            mat.pool_rewrite_descs(cuda, &descs)?;
+        let dirty_pairs: Vec<(usize, usize)> = all_pairs
+            .iter()
+            .copied()
+            .filter(|&(e, slot)| self.resident[slot] != e)
+            .collect();
+        let needs_descs = self.aligned
+            || !dirty_pairs.is_empty()
+            || self.resident[ids.len()..].iter().any(|&e| e != usize::MAX);
+        if !dirty_pairs.is_empty() {
+            g_mat.pool_load_separate(cuda, gates, g_geo, &dirty_pairs)?;
+            u_mat.pool_load_separate(cuda, ups, u_geo, &dirty_pairs)?;
+            d_mat.pool_load_separate(cuda, downs, d_geo, &dirty_pairs)?;
         }
-        self.record_resident(&pairs);
+        if needs_descs {
+            let slot_and_expert = |e: usize| match ids.iter().position(|&id| id == e) {
+                Some(slot) => (slot, e),
+                None => (0, ids[0]),
+            };
+            for (mat, geo) in [(g_mat, g_geo), (u_mat, u_geo), (d_mat, d_geo)] {
+                let descs: Vec<_> = (0..self.experts)
+                    .map(|e| {
+                        let (slot, resident) = slot_and_expert(e);
+                        separate_pool_desc(geo, resident, slot)
+                    })
+                    .collect();
+                mat.pool_rewrite_descs(cuda, &descs)?;
+            }
+        }
+        self.record_resident(&all_pairs);
         self.aligned = false;
         Ok(())
     }
@@ -3278,6 +3302,7 @@ pub(crate) fn routed_table_ffn_inner(
 /// `scratch.indices`/`scratch.weights` (see
 /// [`TableRoutedScratch::upload_routing`]), writing `weight * expert(x)`
 /// summed over the slots into `out`.
+#[allow(clippy::too_many_arguments)]
 pub fn routed_table_ffn_prerouted(
     cuda: &Cuda,
     x: &DeviceBuffer,
@@ -3287,6 +3312,7 @@ pub fn routed_table_ffn_prerouted(
     scratch: &mut TableRoutedScratch,
     out: &mut DeviceBuffer,
     accumulate: bool,
+    pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
 ) -> Result<(), CudaError> {
     const OP: &str = "routed_table_ffn_prerouted";
     let hidden = layout.hidden();
@@ -3297,26 +3323,33 @@ pub fn routed_table_ffn_prerouted(
         ));
     }
     let x_bpr = hidden.div_ceil(32);
-    if layout.gate_up_wants_rht64() {
-        quant_decode_quantize_x_rht64(
-            cuda,
-            &mut scratch.x_xq,
-            &mut scratch.x_xs,
-            x,
-            hidden,
-            x_bpr,
-        )?;
+    let (x_xq_ptr, x_xs_ptr) = if let Some((xq, xs)) = pre_quant
+        && !layout.gate_up_wants_rht64()
+    {
+        (xq.i8_const(OP)?, xs.f32_const(OP)?)
     } else {
-        quant_decode_quantize_x(cuda, &mut scratch.x_xq, &mut scratch.x_xs, x, hidden, x_bpr)?;
-    }
+        if layout.gate_up_wants_rht64() {
+            quant_decode_quantize_x_rht64(
+                cuda,
+                &mut scratch.x_xq,
+                &mut scratch.x_xs,
+                x,
+                hidden,
+                x_bpr,
+            )?;
+        } else {
+            quant_decode_quantize_x(cuda, &mut scratch.x_xq, &mut scratch.x_xs, x, hidden, x_bpr)?;
+        }
+        (scratch.x_xq.i8_const(OP)?, scratch.x_xs.f32_const(OP)?)
+    };
     routed_table_direct_steps(
         cuda,
         OP,
         layout,
         &scratch.indices,
         &scratch.weights,
-        scratch.x_xq.i8_const(OP)?,
-        scratch.x_xs.f32_const(OP)?,
+        x_xq_ptr,
+        x_xs_ptr,
         &mut scratch.gate_up,
         &mut scratch.act_xq,
         &mut scratch.act_xs,

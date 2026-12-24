@@ -248,9 +248,23 @@ pub(super) struct DenseFfn {
 }
 
 struct HostDenseBufs {
+    pinned_in: PinnedBuffer,
+    pinned_out: PinnedBuffer,
+    d2h_event: StreamEvent,
+    h2d_event: StreamEvent,
+    h2d_pending: bool,
     host_in: Vec<f32>,
     host_out: Vec<f32>,
     scratch: mantle_engine::forward::DenseFfnHostScratch,
+}
+
+impl Drop for HostDenseBufs {
+    fn drop(&mut self) {
+        if self.h2d_pending {
+            let _ = self.h2d_event.synchronize();
+            self.h2d_pending = false;
+        }
+    }
 }
 
 /// A dense gated FFN kept in host memory and evaluated on CPU threads.
@@ -263,19 +277,30 @@ pub(super) struct HostDenseFfn {
 }
 
 impl HostDenseFfn {
-    pub(super) fn new(up: Weight, gate: Weight, down: Weight, hidden: usize) -> Self {
+    pub(super) fn new(
+        cuda: &Cuda,
+        up: Weight,
+        gate: Weight,
+        down: Weight,
+        hidden: usize,
+    ) -> Result<Self, DeviceError> {
         let width = up.rows();
-        Self {
+        Ok(Self {
             up,
             gate,
             down,
             hidden,
             bufs: std::cell::RefCell::new(HostDenseBufs {
-                host_in: vec![0.0; hidden],
-                host_out: vec![0.0; hidden],
+                pinned_in: cuda.alloc_pinned_f32(hidden)?,
+                pinned_out: cuda.alloc_pinned_f32(hidden)?,
+                d2h_event: StreamEvent::new(cuda)?,
+                h2d_event: StreamEvent::new(cuda)?,
+                h2d_pending: false,
+                host_in: Vec::new(),
+                host_out: Vec::new(),
                 scratch: mantle_engine::forward::DenseFfnHostScratch::new(hidden, width),
             }),
-        }
+        })
     }
 
     pub(super) fn weight_bytes(&self) -> usize {
@@ -296,30 +321,36 @@ impl HostDenseFfn {
     ) -> Result<(), DeviceError> {
         let hidden = self.hidden;
         let mut bufs = self.bufs.borrow_mut();
-        if bufs.host_in.len() < hidden {
-            bufs.host_in.resize(hidden, 0.0);
-        }
-        if bufs.host_out.len() < hidden {
-            bufs.host_out.resize(hidden, 0.0);
-        }
         let HostDenseBufs {
-            host_in,
-            host_out,
+            pinned_in,
+            pinned_out,
+            d2h_event,
+            h2d_event,
+            h2d_pending,
             scratch,
+            ..
         } = &mut *bufs;
-        x_dev.download_f32_prefix(cuda, &mut host_in[..hidden])?;
+        x_dev.download_f32_into_pinned(cuda, pinned_in, hidden)?;
+        d2h_event.record(cuda)?;
+        d2h_event.synchronize()?;
+        if *h2d_pending {
+            h2d_event.synchronize()?;
+            *h2d_pending = false;
+        }
         mantle_engine::forward::dense_ffn_host(
-            &mut host_out[..hidden],
+            &mut pinned_out.as_mut_slice()[..hidden],
             &self.up,
             &self.gate,
             &self.down,
-            &host_in[..hidden],
+            &pinned_in.as_slice()[..hidden],
             activation == FfnActivation::Gelu,
             round_bf16,
             scratch,
         )
         .map_err(|err| unsupported(format!("host dense FFN: {err}")))?;
-        y_dev.upload_f32_at(cuda, 0, &host_out[..hidden])?;
+        y_dev.upload_f32_from_pinned(cuda, pinned_out, hidden)?;
+        h2d_event.record(cuda)?;
+        *h2d_pending = true;
         Ok(())
     }
 
@@ -350,6 +381,7 @@ impl HostDenseFfn {
             host_in,
             host_out,
             scratch,
+            ..
         } = &mut *bufs;
         x_dev.download_f32_prefix(cuda, &mut host_in[..elems])?;
         mantle_engine::prefill::dense_ffn_host_batch(

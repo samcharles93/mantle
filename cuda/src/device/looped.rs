@@ -4345,7 +4345,15 @@ fn run_looped_layer(
                 Cost::traffic(0),
                 "L{index} routed_ffn [1 row]"
             );
-            host.run_with_shared(cuda, blas, mode, &ls.mlp_normed, &mut scratch.proj)?;
+            let pre_quant = ffn_ready.map(|_| (&scratch.x_quant, &scratch.x_scale));
+            host.run_with_shared_ready(
+                cuda,
+                blas,
+                mode,
+                &ls.mlp_normed,
+                &mut scratch.proj,
+                pre_quant,
+            )?;
             ran_routed = true;
         }
         DeviceFfn::DeviceRouted(routed) => {

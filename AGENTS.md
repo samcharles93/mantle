@@ -95,6 +95,11 @@ design review.
   checks.
 - Benchmarks should measure realistic hot paths and avoid unnecessary
   allocations in the benchmark harness.
+- **x86 AVX-VNNI must use VEX encoding (`{vex}` inline `asm!`), never EVEX intrinsics.**
+  Rust's `_mm256_dpbusd_epi32` / `_mm256_dpwssd_epi32` lower to EVEX (`0x62`),
+  which raises `SIGILL` on CPUs with AVX-VNNI and no AVX-512 (Alder Lake). Keep
+  all 128/256-bit `vpdpbusd` / `vpdpwssd` behind the `{vex}` `asm!` wrappers
+  (verified automatically by `quant::tests::vnni_256_instructions_use_vex_encoding`).
 
 ## Scope
 

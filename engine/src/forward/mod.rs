@@ -4235,54 +4235,186 @@ pub(crate) fn delta_net_mix(
     let a_log = &dl.a_log.values;
     let dt_bias = &dl.dt_bias.values;
     let norm_values = &dl.norm.values;
-
-    for hv in 0..value_heads {
+    let output_gate = dl.output_gate;
+    let run_head = |hv: usize, state: &mut [f32], out_head: &mut [f32], tmp: &mut [f32]| {
         let hk = if group > 1 { hv / group } else { hv };
         let q_head = &q_all[hk * head_key_dim..(hk + 1) * head_key_dim];
         let k_head = &k_all[hk * head_key_dim..(hk + 1) * head_key_dim];
         let v_head = &v_all[hv * head_value_dim..(hv + 1) * head_value_dim];
         let z_head = &row.z[hv * head_value_dim..(hv + 1) * head_value_dim];
-        let out_start = hv * head_value_dim;
-        let state_start = hv * state_per_head;
-        let state = &mut dl.recurrent_state[state_start..state_start + state_per_head];
 
         let g = -fast_exp(a_log[hv]) * softplus(row.a[hv] + dt_bias[hv]);
         let beta = sigmoid(row.b[hv]);
         let decay = fast_exp(g);
-        for value in state.iter_mut() {
-            *value *= decay;
-        }
-
-        let delta = &mut head[..head_value_dim];
-        for v in 0..head_value_dim {
-            let mut kv_mem = 0.0f32;
-            for k in 0..head_key_dim {
-                kv_mem += state[k * head_value_dim + v] * k_head[k];
-            }
-            delta[v] = (v_head[v] - kv_mem) * beta;
-        }
-        for (k, &kk) in k_head.iter().enumerate() {
-            let base = k * head_value_dim;
-            for v in 0..head_value_dim {
-                state[base + v] += kk * delta[v];
-            }
-        }
-        for v in 0..head_value_dim {
-            let mut sum = 0.0f32;
-            for k in 0..head_key_dim {
-                sum += state[k * head_value_dim + v] * (q_head[k] * scale);
-            }
-            out[out_start + v] = sum;
-        }
-
-        norm_and_gate_head(
-            &mut out[out_start..out_start + head_value_dim],
-            &mut head[..head_value_dim],
-            z_head,
-            norm_values,
-            eps,
-            dl.output_gate,
+        mantle_kernels::f32::delta_net_head_step(
+            state,
+            q_head,
+            k_head,
+            v_head,
+            out_head,
+            head_key_dim,
+            head_value_dim,
+            decay,
+            beta,
+            scale,
         );
+        norm_and_gate_head(out_head, tmp, z_head, norm_values, eps, output_gate);
+    };
+
+    if value_heads >= 4 && state_per_head >= 1024 {
+        parallel::init();
+        dl.recurrent_state[..value_heads * state_per_head]
+            .par_chunks_exact_mut(state_per_head)
+            .zip(out[..value_dim].par_chunks_exact_mut(head_value_dim))
+            .enumerate()
+            .for_each(|(hv, (state, out_head))| {
+                let mut stack_tmp = [0.0f32; 256];
+                let mut heap_tmp = Vec::new();
+                let tmp = if head_value_dim <= stack_tmp.len() {
+                    &mut stack_tmp[..head_value_dim]
+                } else {
+                    heap_tmp.resize(head_value_dim, 0.0);
+                    &mut heap_tmp[..]
+                };
+                run_head(hv, state, out_head, tmp);
+            });
+    } else {
+        for hv in 0..value_heads {
+            let out_start = hv * head_value_dim;
+            let state_start = hv * state_per_head;
+            run_head(
+                hv,
+                &mut dl.recurrent_state[state_start..state_start + state_per_head],
+                &mut out[out_start..out_start + head_value_dim],
+                &mut head[..head_value_dim],
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Batched prefill variant of [`delta_net_mix`]: runs causal conv + SiLU + L2
+/// norm across tokens in place on `qkv`, then iterates heads in parallel with
+/// tokens inside each head so every head's `head_key_dim x head_value_dim`
+/// recurrent state stays hot in L2 across the whole batch. Bit-identical to
+/// calling [`delta_net_mix`] for each token `0..n`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn delta_net_mix_prefill_batch(
+    dl: &mut DeltaNetLayer,
+    eps: f32,
+    qkv: &mut [f32],
+    a: &[f32],
+    b: &[f32],
+    z: &[f32],
+    conv_tmp: &mut [f32],
+    out: &mut [f32],
+    n: usize,
+) -> Result<(), &'static str> {
+    let key_heads = dl.num_key_heads;
+    let value_heads = dl.num_value_heads;
+    let head_key_dim = dl.head_key_dim;
+    let head_value_dim = dl.head_value_dim;
+    let key_dim = dl.key_dim;
+    let value_dim = dl.value_dim;
+    if head_key_dim == 0 || head_value_dim == 0 || key_heads == 0 || value_heads == 0 {
+        return Err("zero delta head dimension");
+    }
+    let conv_dim = 2 * key_dim + value_dim;
+    let state_per_head = head_key_dim * head_value_dim;
+    if qkv.len() < n * conv_dim
+        || a.len() < n * value_heads
+        || b.len() < n * value_heads
+        || z.len() < n * value_dim
+        || conv_tmp.len() < conv_dim
+        || out.len() < n * value_dim
+        || dl.recurrent_state.len() < value_heads * state_per_head
+    {
+        return Err("delta scratch shorter than the layer widths");
+    }
+
+    // Sequential conv + SiLU + per-key-head L2 norm over rows, storing the
+    // normalized `[Q | K | V]` back into `qkv` in place.
+    let conv_buf = &mut conv_tmp[..conv_dim];
+    for r in 0..n {
+        let row_qkv = &mut qkv[r * conv_dim..(r + 1) * conv_dim];
+        depthwise_conv(conv_buf, row_qkv, &dl.conv, None, &mut dl.conv_state);
+        for value in conv_buf.iter_mut() {
+            *value = silu(*value);
+        }
+        for head in conv_buf[..2 * key_dim].chunks_exact_mut(head_key_dim) {
+            l2_norm_in_place(head);
+        }
+        row_qkv.copy_from_slice(conv_buf);
+    }
+
+    let group = if value_heads > key_heads {
+        value_heads / key_heads
+    } else {
+        1
+    };
+    let scale = (1.0f64 / (head_key_dim as f64).sqrt()) as f32;
+    let a_log = &dl.a_log.values;
+    let dt_bias = &dl.dt_bias.values;
+    let norm_values = &dl.norm.values;
+    let output_gate = dl.output_gate;
+    let qkv_ro: &[f32] = &qkv[..n * conv_dim];
+
+    // Parallel over value heads, sequential over tokens inside each head so
+    // each head's 64 KiB state stays L2-resident across all `n` tokens.
+    parallel::init();
+    let per_head_stride = n * head_value_dim;
+    let mut head_major = vec![0.0f32; value_heads * per_head_stride];
+    dl.recurrent_state[..value_heads * state_per_head]
+        .par_chunks_exact_mut(state_per_head)
+        .zip(head_major.par_chunks_exact_mut(per_head_stride))
+        .enumerate()
+        .for_each(|(hv, (state, hv_out))| {
+            let hk = if group > 1 { hv / group } else { hv };
+            let mut stack_tmp = [0.0f32; 256];
+            let mut heap_tmp = Vec::new();
+            let tmp = if head_value_dim <= stack_tmp.len() {
+                &mut stack_tmp[..head_value_dim]
+            } else {
+                heap_tmp.resize(head_value_dim, 0.0);
+                &mut heap_tmp[..]
+            };
+            let a_exp = fast_exp(a_log[hv]);
+            let dt = dt_bias[hv];
+            for r in 0..n {
+                let qkv_r = &qkv_ro[r * conv_dim..(r + 1) * conv_dim];
+                let q_head = &qkv_r[hk * head_key_dim..(hk + 1) * head_key_dim];
+                let k_head = &qkv_r[key_dim + hk * head_key_dim..key_dim + (hk + 1) * head_key_dim];
+                let v_head = &qkv_r
+                    [2 * key_dim + hv * head_value_dim..2 * key_dim + (hv + 1) * head_value_dim];
+                let z_head = &z[r * value_dim + hv * head_value_dim
+                    ..r * value_dim + (hv + 1) * head_value_dim];
+                let g = -a_exp * softplus(a[r * value_heads + hv] + dt);
+                let beta = sigmoid(b[r * value_heads + hv]);
+                let decay = fast_exp(g);
+                let out_head = &mut hv_out[r * head_value_dim..(r + 1) * head_value_dim];
+                mantle_kernels::f32::delta_net_head_step(
+                    state,
+                    q_head,
+                    k_head,
+                    v_head,
+                    out_head,
+                    head_key_dim,
+                    head_value_dim,
+                    decay,
+                    beta,
+                    scale,
+                );
+                norm_and_gate_head(out_head, tmp, z_head, norm_values, eps, output_gate);
+            }
+        });
+
+    for r in 0..n {
+        let row_out = &mut out[r * value_dim..(r + 1) * value_dim];
+        for hv in 0..value_heads {
+            let src = &head_major[hv * per_head_stride + r * head_value_dim
+                ..hv * per_head_stride + (r + 1) * head_value_dim];
+            row_out[hv * head_value_dim..(hv + 1) * head_value_dim].copy_from_slice(src);
+        }
     }
     Ok(())
 }

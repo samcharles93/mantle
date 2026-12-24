@@ -7,6 +7,8 @@ use std::sync::OnceLock;
 pub struct Features {
     pub avx2: bool,
     pub fma: bool,
+    /// Hardware binary16-to-f32 conversion (`vcvtph2ps`).
+    pub f16c: bool,
     /// AVX-VNNI (`vpdpwssd`/`vpdpbusd`), present on Alder Lake and later.
     pub avxvnni: bool,
     pub avx512f: bool,
@@ -36,6 +38,7 @@ fn detect() -> Features {
         Features {
             avx2: std::arch::is_x86_feature_detected!("avx2"),
             fma: std::arch::is_x86_feature_detected!("fma"),
+            f16c: std::arch::is_x86_feature_detected!("f16c"),
             avxvnni: std::arch::is_x86_feature_detected!("avxvnni"),
             avx512f: std::arch::is_x86_feature_detected!("avx512f"),
             avx512bw: std::arch::is_x86_feature_detected!("avx512bw"),
