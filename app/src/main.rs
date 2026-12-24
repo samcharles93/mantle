@@ -3430,10 +3430,11 @@ for line in sys.stdin:
                 {"id": 1, "content": "<eos>", "special": true}
             ]
         }"#;
-        let cfg_no_add_bos =
-            br#"{"bos_token":"<bos>","eos_token":"<eos>","add_bos_token":false}"#;
+        let cfg_no_add_bos = br#"{"bos_token":"<bos>","eos_token":"<eos>","add_bos_token":false}"#;
         let tok = Tokenizer::from_slices(tok_json, cfg_no_add_bos).unwrap();
-        let gemma_tpl = Some("{{- bos_token }}{%- for m in messages %}<|turn>{{ m.role }}\n{{ m.content }}<turn|>\n{%- endfor %}");
+        let gemma_tpl = Some(
+            "{{- bos_token }}{%- for m in messages %}<|turn>{{ m.role }}\n{{ m.content }}<turn|>\n{%- endfor %}",
+        );
         let w = no_template_bos_warning(
             "The capital of France is",
             &tok,
