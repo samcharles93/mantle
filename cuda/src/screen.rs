@@ -1208,6 +1208,7 @@ mod tests {
 
     #[test]
     fn screen_k6_matches_full_dp4a_argmax() {
+        let _gpu_guard = mantle_testkit::gpu_lock();
         let Ok(cuda) = Cuda::new() else {
             return;
         };

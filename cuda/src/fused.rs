@@ -2218,6 +2218,7 @@ pub(crate) mod tests {
 
     #[test]
     fn qk_prep_store_kv_f16_matches_unfused() {
+        let _gpu_guard = mantle_testkit::gpu_lock();
         let Ok(cuda) = Cuda::new() else {
             return;
         };

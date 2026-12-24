@@ -4959,6 +4959,7 @@ mod tests {
 
     #[test]
     fn small_f32_matvec2_and_matmul2_match_reference() {
+        let _gpu_guard = mantle_testkit::gpu_lock();
         let Ok(cuda) = Cuda::new() else {
             return;
         };
@@ -5622,6 +5623,7 @@ mod tests {
 
     #[test]
     fn quant_decode_table_and_k_split_q_gate_and_split_k_match_unsplit() {
+        let _gpu_guard = mantle_testkit::gpu_lock();
         let Ok(cuda) = Cuda::new() else {
             return;
         };
