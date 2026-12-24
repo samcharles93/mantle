@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cmath>
 #include "k4_dot.h"
+#include "k6_dot.h"
 #include "pdl.h"
 #include "q8_dot.h"
 #include "table_dot.h"
@@ -130,7 +131,8 @@ struct ScreenQ8Packer {
   }
 };
 
-struct ScreenK4Packer {
+template <int BITS>
+struct ScreenKPacker {
   const uint8_t *q;
   const uint16_t *super_scales;
   const uint8_t *sub_scales;
@@ -144,14 +146,21 @@ struct ScreenK4Packer {
         __ldg(super_scales + static_cast<size_t>(row) * super_blocks_per_row +
               (g >> 3))));
     const float s = sup * static_cast<float>(u6) * (1.0f / 32.0f);
-    const uint8_t *src = q + row_blk * 16;
+    if constexpr (BITS == 6) {
+      const uint8_t *src = q + row_blk * QD_K6_BLOCK_BYTES;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-      const uint8_t packed = __ldg(src + i);
-      const int n0 = packed & 0x0F;
-      const int n1 = packed >> 4;
-      w[2 * i] = s * static_cast<float>((n0 & 8) ? (n0 - 16) : n0);
-      w[2 * i + 1] = s * static_cast<float>((n1 & 8) ? (n1 - 16) : n1);
+      for (int l = 0; l < 32; ++l)
+        w[l] = s * static_cast<float>(qd_k6_weight1(src, l));
+    } else {
+      const uint8_t *src = q + row_blk * 16;
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        const uint8_t packed = __ldg(src + i);
+        const int n0 = packed & 0x0F;
+        const int n1 = packed >> 4;
+        w[2 * i] = s * static_cast<float>((n0 & 8) ? (n0 - 16) : n0);
+        w[2 * i + 1] = s * static_cast<float>((n1 & 8) ? (n1 - 16) : n1);
+      }
     }
   }
 };
@@ -473,7 +482,8 @@ struct ScreenQ8Rescorer {
   }
 };
 
-struct ScreenK4Rescorer {
+template <int BITS>
+struct ScreenKRescorer {
   const uint8_t *q;
   const uint16_t *super_scales;
   const uint8_t *sub_scales;
@@ -486,8 +496,13 @@ struct ScreenK4Rescorer {
   __device__ __forceinline__ float score(int row, int lane) const {
     const int full_blocks = min(blocks_per_row, cols >> 5);
     float sum[1];
-    qd_k4_rows_dot<1>(q, super_scales, sub_scales, xq, xs, row, n_rows,
-                      blocks_per_row, full_blocks, cols, lane, sum);
+    if constexpr (BITS == 6) {
+      qd_k6_rows_dot<1>(q, super_scales, sub_scales, xq, xs, row, n_rows,
+                        blocks_per_row, full_blocks, cols, lane, sum);
+    } else {
+      qd_k4_rows_dot<1>(q, super_scales, sub_scales, xq, xs, row, n_rows,
+                        blocks_per_row, full_blocks, cols, lane, sum);
+    }
     return qd_warp_reduce_sum(sum[0]);
   }
 };
@@ -655,6 +670,36 @@ static inline int launch_screen(const void *wq, const void *sc,
   return static_cast<int>(err);
 }
 
+template <int BITS>
+static inline int launch_pack_k(const uint8_t *q, const uint16_t *super_scales,
+                                const uint8_t *sub_scales, int n_rows,
+                                int blocks_per_row, int cols, void *wq,
+                                void *sc, cudaStream_t stream) {
+  if (!q || !super_scales || !sub_scales || blocks_per_row < (cols >> 5))
+    return static_cast<int>(cudaErrorInvalidValue);
+  const int super_blocks_per_row = (blocks_per_row + 7) >> 3;
+  return launch_pack(ScreenKPacker<BITS>{q, super_scales, sub_scales,
+                                         blocks_per_row, super_blocks_per_row},
+                     n_rows, cols, wq, sc, stream);
+}
+
+template <int BITS>
+static inline int launch_screen_k(
+    const void *wq, const void *sc, const uint8_t *q,
+    const uint16_t *super_scales, const uint8_t *sub_scales, const int8_t *xq,
+    const float *xs, int n_rows, int blocks_per_row, int cols,
+    float logit_scale, float softcap, int emit_topk, void *cand_scratch,
+    int32_t *out_buf, cudaStream_t stream) {
+  if (!q || !super_scales || !sub_scales || blocks_per_row < (cols >> 5))
+    return static_cast<int>(cudaErrorInvalidValue);
+  return launch_screen(
+      wq, sc, xq, xs, n_rows, cols, logit_scale, softcap, emit_topk,
+      cand_scratch,
+      ScreenKRescorer<BITS>{q, super_scales, sub_scales, xq, xs, n_rows,
+                            blocks_per_row, cols},
+      out_buf, stream);
+}
+
 } // namespace
 
 extern "C" {
@@ -675,12 +720,18 @@ __host__ int mantleCudaLmHeadScreenPackK4(const uint8_t *q,
                                           int blocks_per_row, int cols,
                                           void *wq, void *sc,
                                           cudaStream_t stream) {
-  if (!q || !super_scales || !sub_scales || blocks_per_row < (cols >> 5))
-    return static_cast<int>(cudaErrorInvalidValue);
-  const int super_blocks_per_row = (blocks_per_row + 7) >> 3;
-  return launch_pack(ScreenK4Packer{q, super_scales, sub_scales, blocks_per_row,
-                                    super_blocks_per_row},
-                     n_rows, cols, wq, sc, stream);
+  return launch_pack_k<4>(q, super_scales, sub_scales, n_rows, blocks_per_row,
+                          cols, wq, sc, stream);
+}
+
+__host__ int mantleCudaLmHeadScreenPackK6(const uint8_t *q,
+                                          const uint16_t *super_scales,
+                                          const uint8_t *sub_scales, int n_rows,
+                                          int blocks_per_row, int cols,
+                                          void *wq, void *sc,
+                                          cudaStream_t stream) {
+  return launch_pack_k<6>(q, super_scales, sub_scales, n_rows, blocks_per_row,
+                          cols, wq, sc, stream);
 }
 
 __host__ int mantleCudaLmHeadScreenPackNq4(const uint8_t *q,
@@ -728,14 +779,20 @@ __host__ int mantleCudaLmHeadScreenTop1K4(
     const float *xs, int n_rows, int blocks_per_row, int cols,
     float logit_scale, float softcap, int emit_topk, void *cand_scratch,
     int32_t *out_buf, cudaStream_t stream) {
-  if (!q || !super_scales || !sub_scales || blocks_per_row < (cols >> 5))
-    return static_cast<int>(cudaErrorInvalidValue);
-  return launch_screen(
-      wq, sc, xq, xs, n_rows, cols, logit_scale, softcap, emit_topk,
-      cand_scratch,
-      ScreenK4Rescorer{q, super_scales, sub_scales, xq, xs, n_rows,
-                       blocks_per_row, cols},
-      out_buf, stream);
+  return launch_screen_k<4>(wq, sc, q, super_scales, sub_scales, xq, xs, n_rows,
+                            blocks_per_row, cols, logit_scale, softcap,
+                            emit_topk, cand_scratch, out_buf, stream);
+}
+
+__host__ int mantleCudaLmHeadScreenTop1K6(
+    const void *wq, const void *sc, const uint8_t *q,
+    const uint16_t *super_scales, const uint8_t *sub_scales, const int8_t *xq,
+    const float *xs, int n_rows, int blocks_per_row, int cols,
+    float logit_scale, float softcap, int emit_topk, void *cand_scratch,
+    int32_t *out_buf, cudaStream_t stream) {
+  return launch_screen_k<6>(wq, sc, q, super_scales, sub_scales, xq, xs, n_rows,
+                            blocks_per_row, cols, logit_scale, softcap,
+                            emit_topk, cand_scratch, out_buf, stream);
 }
 
 __host__ int mantleCudaLmHeadScreenTop1Nq4(
@@ -746,8 +803,8 @@ __host__ int mantleCudaLmHeadScreenTop1Nq4(
   if (!q || !scales || blocks_per_row < (cols >> 5) || groups_per_row <= 0 ||
       gshift < 0 || gshift > 2)
     return static_cast<int>(cudaErrorInvalidValue);
-  QuantDecodeTableSeg seg{q, scales, nullptr, n_rows, groups_per_row, gshift,
-                          TABLE_NQ4};
+  QuantDecodeTableSeg seg{q, scales, nullptr, nullptr, n_rows, groups_per_row,
+                          gshift, TABLE_NQ4, 0};
   return launch_screen(wq, sc, xq, xs, n_rows, cols, logit_scale, softcap,
                        emit_topk, cand_scratch,
                        ScreenNq4Rescorer{seg, xq, xs, blocks_per_row, cols},

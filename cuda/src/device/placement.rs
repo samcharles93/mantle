@@ -540,7 +540,7 @@ fn host_expert_pool_cost(
 /// Allocator-granule-rounded device VRAM footprint of a host-routed layer's
 /// expert pool at `cap` experts, matching how `cudaMalloc` rounds each
 /// allocation >= [`ALLOC_GRANULE`].
-fn host_expert_pool_footprint(
+pub(super) fn host_expert_pool_footprint(
     moe: &MoELayer,
     hidden: usize,
     shared_on_device: bool,
@@ -663,6 +663,7 @@ fn host_pool_running_base(
 ///
 /// Layers that receive a pool drop their planned device host router, which the
 /// pool's own router replaces.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_host_expert_pools(
     instance: &Instance,
@@ -674,6 +675,41 @@ pub(super) fn plan_host_expert_pools(
     specache: Option<&DeviceSpecacheOptions>,
     budget: usize,
     scratch_bytes: usize,
+    has_fit_context: bool,
+    custom_budget: bool,
+    floor_context: usize,
+    requested: usize,
+) -> Result<Vec<usize>, DeviceError> {
+    plan_host_expert_pools_with_reserve(
+        instance,
+        moe_on_device,
+        shared_on_device,
+        router_on_device,
+        kv_type,
+        loop_passes,
+        specache,
+        budget,
+        scratch_bytes,
+        0,
+        has_fit_context,
+        custom_budget,
+        floor_context,
+        requested,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_host_expert_pools_with_reserve(
+    instance: &Instance,
+    moe_on_device: &[bool],
+    shared_on_device: &[bool],
+    router_on_device: &mut [bool],
+    kv_type: DeviceKvType,
+    loop_passes: usize,
+    specache: Option<&DeviceSpecacheOptions>,
+    budget: usize,
+    scratch_bytes: usize,
+    screen_plan_bytes: usize,
     has_fit_context: bool,
     custom_budget: bool,
     floor_context: usize,
@@ -752,6 +788,7 @@ pub(super) fn plan_host_expert_pools(
     } else {
         64 << 20
     };
+    let running = running.saturating_add(screen_plan_bytes);
     let min_extra = if custom_budget {
         64 << 20
     } else {
@@ -874,6 +911,7 @@ pub(super) fn plan_all_moe_residency(
         None,
         budget,
         scratch_bytes,
+        0,
         has_fit_context,
         custom_budget,
         floor_context,
@@ -890,6 +928,7 @@ pub(super) fn plan_all_moe_residency_with(
     specache: Option<&DeviceSpecacheOptions>,
     budget: usize,
     scratch_bytes: usize,
+    screen_plan_bytes: usize,
     has_fit_context: bool,
     custom_budget: bool,
     floor_context: usize,
@@ -1029,6 +1068,101 @@ pub(super) fn plan_all_moe_residency_with(
                     .reverse()
                     .then_with(|| a_idx.cmp(&b_idx))
             });
+            // Check whether every MoE layer fits on device without host offload.
+            let mut all_moe_running = running;
+            let mut all_moe_supported = true;
+            for (index, layer) in instance.layers.iter().enumerate() {
+                let Some(moe) = &layer.moe else {
+                    continue;
+                };
+                if !supports_device_moe(moe, hidden) {
+                    all_moe_supported = false;
+                    break;
+                }
+                let mut reserved = 0usize;
+                if router_on_device[index] {
+                    reserved =
+                        reserved.saturating_add(DeviceHostRouter::planned_footprint(moe, hidden));
+                }
+                if shared_on_device[index]
+                    && let Some(shared) = &moe.shared
+                {
+                    reserved =
+                        reserved.saturating_add(planned_host_shared_footprint(shared, hidden)?);
+                }
+                let full_fp = planned_device_moe_footprint(moe, hidden)?;
+                all_moe_running = all_moe_running
+                    .saturating_sub(reserved)
+                    .saturating_add(full_fp);
+            }
+            let all_moe_fit = all_moe_supported && all_moe_running <= budget;
+
+            // When partial offload is unavoidable, protect both the 2-bit LM
+            // head screen (saves ~2 ms/tok on every decode step) and minimal
+            // cap=2 streaming expert pools (avoids CPU prefill fallback across
+            // all host-offloaded layers) before spending VRAM on extra full
+            // MoE layers.
+            let kv_built_in_headroom = if custom_budget {
+                0
+            } else if has_fit_context {
+                FIT_HEADROOM
+            } else {
+                64 << 20
+            };
+            // `moe_kv_reserve` already carries `AUTO_MOE_DRIVER_OVERHEAD + 64 MiB`
+            // (208 MiB) or `AUTO_MOE_DRIVER_OVERHEAD + FIT_HEADROOM` (400 MiB),
+            // which already covers `LM_HEAD_SCREEN_HEADROOM` (128 MiB) after
+            // driver context overhead; reserving only `screen_plan_bytes` avoids
+            // double-counting headroom and knocking an eligible full MoE layer
+            // off the device.
+            let min_pool_extra = if custom_budget {
+                64 << 20
+            } else {
+                EXPERT_POOL_MIN_HEADROOM.saturating_sub(kv_built_in_headroom)
+            };
+            let reserve_screen = !all_moe_fit
+                && screen_plan_bytes > 0
+                && running.saturating_add(screen_plan_bytes) <= budget;
+            let effective_screen = if reserve_screen { screen_plan_bytes } else { 0 };
+
+            let mut tier1_pool_net = vec![0usize; n];
+            let mut tier1_remaining = 0usize;
+            if !all_moe_fit {
+                for (index, layer) in instance.layers.iter().enumerate() {
+                    let Some(moe) = &layer.moe else { continue };
+                    if moe.experts.len() < 2
+                        || !supports_expert_pool(moe, hidden, shared_on_device[index])
+                    {
+                        continue;
+                    }
+                    let shared = shared_on_device[index];
+                    let pool_bytes = if custom_budget {
+                        host_expert_pool_cost(moe, hidden, shared, 2)?
+                    } else {
+                        host_expert_pool_footprint(moe, hidden, shared, 2)?
+                    };
+                    let saved_router = if router_on_device[index] {
+                        if custom_budget {
+                            DeviceHostRouter::planned_aux_bytes(moe, hidden).0
+                        } else {
+                            DeviceHostRouter::planned_footprint(moe, hidden)
+                        }
+                    } else {
+                        0
+                    };
+                    let net = pool_bytes.saturating_sub(saved_router);
+                    tier1_pool_net[index] = net;
+                    tier1_remaining = tier1_remaining.saturating_add(net);
+                }
+            }
+            let reserve_tier1 = !all_moe_fit
+                && tier1_remaining > 0
+                && running
+                    .saturating_add(effective_screen)
+                    .saturating_add(tier1_remaining)
+                    .saturating_add(min_pool_extra)
+                    <= budget;
+
             for (index, _, full_fp) in candidates {
                 let moe = instance.layers[index].moe.as_ref().expect("candidate moe");
                 let mut reserved = 0usize;
@@ -1043,14 +1177,27 @@ pub(super) fn plan_all_moe_residency_with(
                         reserved.saturating_add(planned_host_shared_footprint(shared, hidden)?);
                 }
                 let upgraded = running.saturating_sub(reserved).saturating_add(full_fp);
-                if upgraded <= budget {
+                let remaining_tier1 = if reserve_tier1 {
+                    tier1_remaining.saturating_sub(tier1_pool_net[index])
+                } else {
+                    0
+                };
+                let headroom_need = if reserve_tier1 { min_pool_extra } else { 0 };
+                let needed = upgraded
+                    .saturating_add(effective_screen)
+                    .saturating_add(remaining_tier1)
+                    .saturating_add(headroom_need);
+                if needed <= budget {
                     moe_on_device[index] = true;
                     router_on_device[index] = false;
                     shared_on_device[index] = false;
                     running = upgraded;
+                    if reserve_tier1 {
+                        tier1_remaining = remaining_tier1;
+                    }
                 }
             }
-            let pools = plan_host_expert_pools(
+            let pools = plan_host_expert_pools_with_reserve(
                 instance,
                 &moe_on_device,
                 &shared_on_device,
@@ -1060,6 +1207,7 @@ pub(super) fn plan_all_moe_residency_with(
                 specache,
                 budget,
                 scratch_bytes,
+                effective_screen,
                 has_fit_context,
                 custom_budget,
                 floor_context,
@@ -1089,6 +1237,7 @@ pub(super) fn plan_dense_ffn_residency(
     specache: Option<&DeviceSpecacheOptions>,
     budget: usize,
     scratch_bytes: usize,
+    screen_plan_bytes: usize,
     has_fit_context: bool,
     custom_budget: bool,
     floor_context: usize,
@@ -1175,6 +1324,24 @@ pub(super) fn plan_dense_ffn_residency(
         floor_reserve
     };
 
+    let screen_extra = if screen_plan_bytes > 0 && !custom_budget && !has_fit_context {
+        load::LM_HEAD_SCREEN_HEADROOM
+    } else {
+        0
+    };
+    let screen_reserve = if screen_plan_bytes > 0
+        && base_fixed
+            .saturating_add(kv_reserve)
+            .saturating_add(screen_plan_bytes)
+            .saturating_add(screen_extra)
+            <= budget
+    {
+        screen_plan_bytes.saturating_add(screen_extra)
+    } else {
+        0
+    };
+    let total_reserve = kv_reserve.saturating_add(screen_reserve);
+
     let mut dense_on_device = none_device;
     let mut running = base_fixed;
     for (index, layer) in instance.layers.iter().enumerate() {
@@ -1187,7 +1354,11 @@ pub(super) fn plan_dense_ffn_residency(
         account_weight(up, &mut seen, &mut ffn_bytes)?;
         account_weight(gate, &mut seen, &mut ffn_bytes)?;
         account_weight(down, &mut seen, &mut ffn_bytes)?;
-        if running.saturating_add(ffn_bytes).saturating_add(kv_reserve) <= budget {
+        if running
+            .saturating_add(ffn_bytes)
+            .saturating_add(total_reserve)
+            <= budget
+        {
             dense_on_device[index] = true;
             running = running.saturating_add(ffn_bytes);
         }

@@ -116,6 +116,8 @@ pub(super) struct TokenGraphKey {
 pub(super) struct SegmentGraphKey {
     pub(super) start: usize,
     pub(super) end: usize,
+    pub(super) pre_ffn_only: bool,
+    pub(super) pending_wb_in: bool,
     pub(super) mode: Int8Decode,
     pub(super) chunk_counts: Vec<u8>,
     // Per-layer bucketed QSA selection capacity, as in TokenGraphKey.
@@ -123,8 +125,37 @@ pub(super) struct SegmentGraphKey {
 }
 
 pub(super) const TOKEN_GRAPH_CAP: usize = 8;
-pub(super) const SEGMENT_GRAPH_CAP: usize = 64;
+pub(super) const SEGMENT_GRAPH_CAP: usize = 128;
 pub(super) const DELTANET_GRAPH_CAP: usize = 128;
+
+/// True when a layer's GPU pre-FFN half (norms, mixers, DeltaNet/Attention)
+/// can be captured in a segment CUDA graph.
+pub(super) fn layer_pre_ffn_graphable(
+    layer: &DeviceLayer,
+    kv: &[Option<DeviceKv>],
+    pos: usize,
+) -> bool {
+    let uses_specache = layer.attention.as_ref().is_some_and(|attn| {
+        kv.get(attn.kv_source)
+            .and_then(Option::as_ref)
+            .is_some_and(|cache| matches!(cache.storage, DeviceKvStorage::Specache(_)))
+    });
+    !uses_specache && !layer.round_bf16 && !attention_would_overflow_ring(layer, kv, pos)
+}
+
+/// True when the entire layer (pre-FFN and FFN) runs on GPU and can be
+/// captured inside a multi-layer segment CUDA graph.
+pub(super) fn layer_segment_graphable(
+    layer: &DeviceLayer,
+    kv: &[Option<DeviceKv>],
+    pos: usize,
+) -> bool {
+    layer_pre_ffn_graphable(layer, kv, pos)
+        && !matches!(
+            layer.ffn,
+            DeviceFfn::HostRouted(_) | DeviceFfn::HostDense(_)
+        )
+}
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(super) struct DeltaNetGraphKey {
@@ -192,7 +223,7 @@ pub(super) struct GraphCache {
     pub(super) token_warmed: bool,
     pub(super) token_execs: Vec<(TokenGraphKey, CudaGraphExec)>,
     pub(super) segment_enabled: bool,
-    pub(super) segment_warmed: HashSet<(usize, usize)>,
+    pub(super) segment_warmed: HashSet<(usize, usize, bool, bool)>,
     pub(super) segment_execs: BoundedGraphs<SegmentGraphKey>,
     pub(super) deltanet_warmed: HashSet<usize>,
     pub(super) deltanet_execs: BoundedGraphs<DeltaNetGraphKey>,
@@ -300,7 +331,7 @@ impl GraphCache {
     where
         F: FnMut(&Cuda) -> Result<(), DeviceError>,
     {
-        let range = (key.start, key.end);
+        let range = (key.start, key.end, key.pre_ffn_only, key.pending_wb_in);
         let warmed = self.segment_warmed.contains(&range);
         Self::capture_or_launch_stateful(
             &mut self.segment_enabled,

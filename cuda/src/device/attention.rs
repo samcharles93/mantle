@@ -970,29 +970,104 @@ pub(super) fn run_attention(
             x_scale,
             ..
         } = scratch;
-        let q_target = if attention.fused_q_gate {
-            q_fused
-                .as_mut()
-                .ok_or_else(|| unsupported("missing q_fused scratch"))?
+        if mode == Int8Decode::Fast && attention.fused_q_gate {
+            let mut all_pairs: Vec<(&Resident, &mut DeviceBuffer)> = Vec::with_capacity(3);
+            all_pairs.push((&attention.wq, q));
+            if let Some(wk) = &attention.wk {
+                all_pairs.push((wk, k));
+            }
+            if let Some(wv) = &attention.wv {
+                all_pairs.push((wv, v));
+            }
+            if try_dp4a_group_split(
+                cuda,
+                mode,
+                &mut all_pairs,
+                Some((gate, attention.head_dim)),
+                norm,
+                x_quant,
+                x_scale,
+                ready,
+            )? {
+                did_split_q_gate = true;
+            } else {
+                // Mixed layouts (e.g. nq4 wq + q8 wk/wv): run wq with inline Q+gate
+                // split when supported, then fuse the remaining projections (e.g.
+                // wk|wv) sharing the already-quantised activation.
+                let mut cur_ready = ready;
+                if try_dp4a_group_split(
+                    cuda,
+                    mode,
+                    &mut all_pairs[..1],
+                    Some((gate, attention.head_dim)),
+                    norm,
+                    x_quant,
+                    x_scale,
+                    cur_ready,
+                )? {
+                    did_split_q_gate = true;
+                    if quantised_width(&attention.wq) == Some(attention.wq.cols) {
+                        cur_ready = Some(attention.wq.cols);
+                    }
+                } else {
+                    let qf = q_fused
+                        .as_mut()
+                        .ok_or_else(|| unsupported("missing q_fused scratch"))?;
+                    matvec_selected_ready(
+                        cuda,
+                        blas,
+                        mode,
+                        &attention.wq,
+                        qf,
+                        norm,
+                        bf16_act,
+                        x_quant,
+                        x_scale,
+                        cur_ready,
+                    )?;
+                }
+                let rest = &mut all_pairs[1..];
+                if !try_dp4a_group(cuda, mode, rest, norm, x_quant, x_scale, cur_ready)? {
+                    for (weight, out) in rest.iter_mut() {
+                        matvec_selected_ready(
+                            cuda, blas, mode, weight, out, norm, bf16_act, x_quant, x_scale,
+                            cur_ready,
+                        )?;
+                        if quantised_width(weight) == Some(weight.cols) {
+                            cur_ready = Some(weight.cols);
+                        }
+                    }
+                }
+            }
         } else {
-            q
-        };
-        let mut k4_pairs: Vec<(&Resident, &mut DeviceBuffer)> = Vec::with_capacity(4);
-        k4_pairs.push((&attention.wq, q_target));
-        if let Some(attn_gate) = &attention.gate {
-            k4_pairs.push((attn_gate, gate));
-        }
-        if let Some(wk) = &attention.wk {
-            k4_pairs.push((wk, k));
-        }
-        if let Some(wv) = &attention.wv {
-            k4_pairs.push((wv, v));
-        }
-        if !try_dp4a_group(cuda, mode, &mut k4_pairs, norm, x_quant, x_scale, ready)? {
-            for (weight, out) in k4_pairs {
-                matvec_selected_ready(
-                    cuda, blas, mode, weight, out, norm, bf16_act, x_quant, x_scale, ready,
-                )?;
+            let q_target = if attention.fused_q_gate {
+                q_fused
+                    .as_mut()
+                    .ok_or_else(|| unsupported("missing q_fused scratch"))?
+            } else {
+                q
+            };
+            let mut k4_pairs: Vec<(&Resident, &mut DeviceBuffer)> = Vec::with_capacity(4);
+            k4_pairs.push((&attention.wq, q_target));
+            if let Some(attn_gate) = &attention.gate {
+                k4_pairs.push((attn_gate, gate));
+            }
+            if let Some(wk) = &attention.wk {
+                k4_pairs.push((wk, k));
+            }
+            if let Some(wv) = &attention.wv {
+                k4_pairs.push((wv, v));
+            }
+            if !try_dp4a_group(cuda, mode, &mut k4_pairs, norm, x_quant, x_scale, ready)? {
+                let mut cur_ready = ready;
+                for (weight, out) in k4_pairs {
+                    matvec_selected_ready(
+                        cuda, blas, mode, weight, out, norm, bf16_act, x_quant, x_scale, cur_ready,
+                    )?;
+                    if mode == Int8Decode::Fast && quantised_width(weight) == Some(weight.cols) {
+                        cur_ready = Some(weight.cols);
+                    }
+                }
             }
         }
     }
@@ -1026,8 +1101,12 @@ pub(super) fn run_attention(
         && attention.head_dim <= 1024
         && attention.head_dim.is_multiple_of(32)
         && matches!(cache.storage, DeviceKvStorage::Q8 { .. });
+    let fused_f16_store = owns_kv
+        && attention.head_dim <= 1024
+        && matches!(cache.storage, DeviceKvStorage::F16 { .. });
+    let fused_kv_store = fused_q8_store || fused_f16_store;
     if owns_kv
-        && !fused_q8_store
+        && !fused_kv_store
         && let Some(bias) = &attention.v_bias
     {
         add_vectors_n(cuda, &mut scratch.v, bias, kv_stride)?;
@@ -1077,6 +1156,35 @@ pub(super) fn run_attention(
             cache.cache_len,
             kv_stride,
             *blocks_per_row,
+            attention.rope_scale,
+            attention.head_dim,
+            rope_half,
+            n_head,
+            kv_heads,
+            eps,
+        )?;
+    } else if fused_f16_store && let DeviceKvStorage::F16 { k, v } = &mut cache.storage {
+        qk_prep_store_kv_f16_with_rope_slot(
+            cuda,
+            &scratch.q,
+            &scratch.k,
+            &scratch.v,
+            &mut scratch.q_normed,
+            k,
+            v,
+            attention.q_bias.as_ref(),
+            attention.k_bias.as_ref(),
+            attention.v_bias.as_ref(),
+            attention.q_norm.as_ref(),
+            attention.k_norm.as_ref(),
+            attention.v_ones.as_deref(),
+            (rope_half > 0).then_some(&*attention.rope_inv_freq),
+            dev_meta,
+            dev_meta.is_some().then_some(2),
+            rope_pos,
+            cache_pos,
+            cache.cache_len,
+            kv_stride,
             attention.rope_scale,
             attention.head_dim,
             rope_half,
@@ -1202,7 +1310,7 @@ pub(super) fn run_attention(
         }
         false
     } else {
-        if owns_kv && !fused_q8_store {
+        if owns_kv && !fused_kv_store {
             match &mut cache.storage {
                 DeviceKvStorage::F16 { k, v } => {
                     if let Some(meta) = dev_meta {

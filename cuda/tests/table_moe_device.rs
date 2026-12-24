@@ -731,28 +731,48 @@ fn table_moe_graph_replay_matches_direct_across_decoders() {
         );
     }
 
-    // HostRouted layers must never be captured into GraphCache.
+    // HostRouted FFN execution stays outside GraphCache (zero capture fallbacks),
+    // while each host-routed layer's GPU pre-FFN half replays as a segment graph
+    // and matches direct execution bit-for-bit.
     let host_nq = dir.path().join("host_check.mcf");
     quantize_routed_experts_nq4(&oracle_path("minicpm5_moe/tiny-model/tiny.mcf"), &host_nq);
-    let host_opts = DeviceOptions {
+    let host_opts_on = DeviceOptions {
         max_context: 64,
         moe_placement: Some(MoePlacement::HostOnly),
         graph_replay: true,
         ..DeviceOptions::default()
     };
-    let cuda = Cuda::new().expect("cuda");
-    let mut host_dev = DeviceModel::load(cuda, &host_nq, &host_opts).expect("host load");
-    for &tok in &PROMPT[..3] {
-        host_dev.forward_token(tok).expect("host forward");
+    let host_opts_off = DeviceOptions {
+        graph_replay: false,
+        ..host_opts_on
+    };
+    let mut host_on =
+        DeviceModel::load(Cuda::new().expect("cuda"), &host_nq, &host_opts_on).expect("host load");
+    let mut host_off =
+        DeviceModel::load(Cuda::new().expect("cuda"), &host_nq, &host_opts_off).expect("host off");
+    let mut host_max_abs = 0.0f32;
+    for &tok in &PROMPT[..4] {
+        let lo = host_on.forward_token(tok).expect("host forward on");
+        let lf = host_off.forward_token(tok).expect("host forward off");
+        host_max_abs = host_max_abs.max(
+            lo.iter()
+                .zip(&lf)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max),
+        );
     }
-    let host_stats = host_dev.graph_stats();
-    assert_eq!(
-        host_stats.graph_launches, 0,
-        "HostRouted must never capture graphs: {host_stats:?}"
+    let host_stats = host_on.graph_stats();
+    assert!(
+        host_stats.graph_launches > 0,
+        "HostRouted layers should capture GPU pre-FFN segment graphs: {host_stats:?}"
     );
     assert!(
         host_stats.fallback_reasons.is_empty(),
-        "HostRouted unexpected fallback: {host_stats:?}"
+        "HostRouted must not trigger graph capture fallbacks: {host_stats:?}"
+    );
+    assert!(
+        host_max_abs < 1e-5,
+        "HostRouted pre-FFN graph replay mismatch vs direct: {host_max_abs:.2e}"
     );
 }
 

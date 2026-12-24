@@ -5880,3 +5880,77 @@ fn qwen35_4b_multimodal_cuda_matches_oracle() {
     );
     assert_eq!(greedy, reference.greedy);
 }
+
+#[test]
+fn auto_placement_reserves_screen_and_tier1_pools_before_extra_moe() {
+    let instance = load_tiny_inkling_nq4(64);
+    let hidden = instance.config.embedding_length;
+    let loop_passes = 1usize;
+    let n = instance.layers.len();
+    let all_host = vec![false; n];
+    let no_shared = vec![false; n];
+    let (base, scratch) = base_moe_plan_bytes(&instance, loop_passes);
+    let kv_fp =
+        super::planned_kv_footprint_with(&instance, DeviceKvType::F16, 64, loop_passes, None)
+            .expect("kv fp");
+    let overhead = super::FIT_HEADROOM + super::AUTO_MOE_DRIVER_OVERHEAD;
+    let mut base_routers = 0usize;
+    let mut tier1_total = 0usize;
+    let mut moe_fp = 0usize;
+    let mut moe_layers = 0usize;
+    for layer in &instance.layers {
+        let Some(moe) = &layer.moe else { continue };
+        moe_layers += 1;
+        let rfp = super::DeviceHostRouter::planned_footprint(moe, hidden);
+        base_routers += rfp;
+        let p2 = super::host_expert_pool_footprint(moe, hidden, false, 2).expect("pool2");
+        tier1_total += p2.saturating_sub(rfp);
+        moe_fp = planned_device_moe_footprint(moe, hidden).expect("moe fp");
+    }
+    assert!(moe_layers >= 4, "need >= 4 MoE layers, got {moe_layers}");
+    let _ = (&all_host, &no_shared);
+
+    // Budget fits base + overhead + screen + Tier-1 pools + 2 full MoE layers,
+    // which is strictly less than all MoE layers (forcing partial host offload).
+    // Without reserving screen + Tier-1 pools first, greedy placement would
+    // spend the screen/pool bytes on a 3rd full MoE layer and starve pools.
+    let screen_bytes = moe_fp;
+    let running0 = base + kv_fp + overhead + base_routers;
+    let budget = running0 + screen_bytes + tier1_total + moe_fp * 2;
+    assert!(
+        budget < running0 + moe_fp * moe_layers,
+        "budget must force partial offload"
+    );
+    let (on_dev, _, _, pools) = super::plan_all_moe_residency_with(
+        &instance,
+        MoePlacement::Auto,
+        DeviceKvType::F16,
+        loop_passes,
+        None,
+        budget,
+        scratch,
+        screen_bytes,
+        true,
+        false,
+        64,
+        64,
+    )
+    .expect("plan with screen and tier1 reserve");
+    let dev_moe = instance
+        .layers
+        .iter()
+        .enumerate()
+        .filter(|(i, l)| l.moe.is_some() && on_dev[*i])
+        .count();
+    let host_moe = moe_layers - dev_moe;
+    assert!(host_moe > 0, "expected partial host offload");
+    for (i, layer) in instance.layers.iter().enumerate() {
+        if layer.moe.is_some() && !on_dev[i] {
+            assert!(
+                pools[i] >= 2,
+                "host MoE layer {i} starved of Tier-1 streaming pool (cap={})",
+                pools[i]
+            );
+        }
+    }
+}

@@ -209,14 +209,14 @@ __global__ void df_residual_rmsnorm_kernel(
   MANTLE_PDL_TRIGGER();
 }
 
-struct DecodeQkPrepStoreQ8Args {
+struct DecodeQkPrepStoreArgs {
   const float *q_in;
   const float *k_in;
   const float *v_in;
   float *q_out;
-  int8_t *k_q_cache;
+  void *k_cache;
   float *k_scales;
-  int8_t *v_q_cache;
+  void *v_cache;
   float *v_scales;
   const float *q_bias;
   const float *k_bias;
@@ -328,9 +328,10 @@ __global__ void df_qk_prep_kernel(
   }
 }
 
-// Fused Q/K norm+RoPE + V optional bias/norm + Q8 K/V cache quantization/store.
+// Fused Q/K norm+RoPE + V optional bias/norm + Q8 or F16 K/V cache store.
 // Grid: n_heads_q (Q) + n_heads_k (K) + n_heads_k (V).
-__global__ void df_qk_prep_store_kv_q8_kernel(const DecodeQkPrepStoreQ8Args a) {
+template <bool IsQ8>
+__global__ void df_qk_prep_store_kv_kernel(const DecodeQkPrepStoreArgs a) {
   __shared__ float red[256];
   __shared__ float kv_tmp[1024];
   const int head = blockIdx.x;
@@ -341,8 +342,11 @@ __global__ void df_qk_prep_store_kv_q8_kernel(const DecodeQkPrepStoreQ8Args a) {
   if (head < a.n_heads_q) {
     const size_t base = static_cast<size_t>(head) * a.head_dim;
     df_prep_head(a.q_in + base, a.q_bias ? a.q_bias + base : nullptr, a.q_w,
-                 a.inv_freq, a.q_out + base, red, rope_pos_val, a.rope_scale,
+                 a.inv_freq, kv_tmp, red, rope_pos_val, a.rope_scale,
                  a.head_dim, a.half, a.eps);
+    __syncthreads();
+    for (int i = tid; i < a.head_dim; i += blockDim.x)
+      a.q_out[base + i] = kv_tmp[i];
     MANTLE_PDL_TRIGGER();
     return;
   }
@@ -363,17 +367,26 @@ __global__ void df_qk_prep_store_kv_q8_kernel(const DecodeQkPrepStoreQ8Args a) {
   __syncthreads();
 
   const int slot = a.pos_ptr ? (kv_pos_val % a.cache_len) : a.cache_pos;
-  const int blocks_per_head = a.head_dim >> 5;
-  const int warps = blockDim.x >> 5;
-  const int lane = tid & 31;
-  int8_t *qdst = (is_k ? a.k_q_cache : a.v_q_cache) +
-                 static_cast<size_t>(slot) * a.kv_stride +
-                 static_cast<size_t>(h) * a.head_dim;
-  float *sdst = (is_k ? a.k_scales : a.v_scales) +
-                static_cast<size_t>(slot) * a.blocks_per_row +
-                static_cast<size_t>(h) * blocks_per_head;
-  for (int blk = tid >> 5; blk < blocks_per_head; blk += warps) {
-    mantle_quantize_kv_block_q8(qdst, sdst, kv_tmp, blk, a.head_dim, lane);
+  if constexpr (IsQ8) {
+    const int blocks_per_head = a.head_dim >> 5;
+    const int warps = blockDim.x >> 5;
+    const int lane = tid & 31;
+    int8_t *qdst = reinterpret_cast<int8_t *>(is_k ? a.k_cache : a.v_cache) +
+                   static_cast<size_t>(slot) * a.kv_stride +
+                   static_cast<size_t>(h) * a.head_dim;
+    float *sdst = (is_k ? a.k_scales : a.v_scales) +
+                  static_cast<size_t>(slot) * a.blocks_per_row +
+                  static_cast<size_t>(h) * blocks_per_head;
+    for (int blk = tid >> 5; blk < blocks_per_head; blk += warps) {
+      mantle_quantize_kv_block_q8(qdst, sdst, kv_tmp, blk, a.head_dim, lane);
+    }
+  } else {
+    uint16_t *dst = reinterpret_cast<uint16_t *>(is_k ? a.k_cache : a.v_cache) +
+                    static_cast<size_t>(slot) * a.kv_stride +
+                    static_cast<size_t>(h) * a.head_dim;
+    for (int i = tid; i < a.head_dim; i += blockDim.x) {
+      dst[i] = __half_as_ushort(__float2half(kv_tmp[i]));
+    }
   }
   MANTLE_PDL_TRIGGER();
 }
@@ -517,6 +530,33 @@ static int launch_decode_embed_gather(
   return static_cast<int>(cudaGetLastError());
 }
 
+template <bool IsQ8>
+static int launch_decode_qk_prep_store_kv(const DecodeQkPrepStoreArgs *args,
+                                          cudaStream_t stream) {
+  if (!args)
+    return cudaErrorInvalidValue;
+  DecodeQkPrepStoreArgs a = *args;
+  if (!a.q_in || !a.k_in || !a.v_in || !a.q_out || !a.k_cache || !a.v_cache ||
+      a.head_dim <= 0 || a.head_dim > 1024 || a.n_heads_q <= 0 ||
+      a.n_heads_k <= 0 || a.half < 0 || a.half * 2 > a.head_dim ||
+      (a.half > 0 && !a.inv_freq) ||
+      a.kv_stride < a.n_heads_k * a.head_dim ||
+      (a.pos_ptr ? a.cache_len <= 0 : a.cache_pos < 0))
+    return cudaErrorInvalidValue;
+  if constexpr (IsQ8) {
+    if (!a.k_scales || !a.v_scales || (a.head_dim & 31) != 0 ||
+        a.blocks_per_row < (a.n_heads_k * a.head_dim) / 32)
+      return cudaErrorInvalidValue;
+  }
+  if (a.rope_scale == 0.0f)
+    a.rope_scale = 1.0f;
+  const int threads = df_norm_threads(a.head_dim);
+  const unsigned grid_x = static_cast<unsigned>(a.n_heads_q + 2 * a.n_heads_k);
+  return static_cast<int>(mantle_launch_pdl(
+      stream, dim3(grid_x), dim3(threads), 0,
+      df_qk_prep_store_kv_kernel<IsQ8>, a));
+}
+
 extern "C" {
 
 int mantleCudaDecodeResidualRmsNormRows(
@@ -620,27 +660,14 @@ int mantleCudaDecodeQkPrepDev(const float *q_in, const float *k_in,
                                half, n_heads_q, n_heads_k, 1, eps, stream);
 }
 
-int mantleCudaDecodeQkPrepStoreKvQ8(const DecodeQkPrepStoreQ8Args *args,
-                                      cudaStream_t stream) {
-  if (!args)
-    return cudaErrorInvalidValue;
-  DecodeQkPrepStoreQ8Args a = *args;
-  if (!a.q_in || !a.k_in || !a.v_in || !a.q_out || !a.k_q_cache ||
-      !a.k_scales || !a.v_q_cache || !a.v_scales || a.head_dim <= 0 ||
-      a.head_dim > 1024 || (a.head_dim & 31) != 0 || a.n_heads_q <= 0 ||
-      a.n_heads_k <= 0 || a.half < 0 || a.half * 2 > a.head_dim ||
-      (a.half > 0 && !a.inv_freq) ||
-      a.kv_stride < a.n_heads_k * a.head_dim ||
-      a.blocks_per_row < (a.n_heads_k * a.head_dim) / 32 ||
-      (a.pos_ptr ? a.cache_len <= 0 : a.cache_pos < 0))
-    return cudaErrorInvalidValue;
-  if (a.rope_scale == 0.0f)
-    a.rope_scale = 1.0f;
-  const int threads = df_norm_threads(a.head_dim);
-  const unsigned grid_x = static_cast<unsigned>(a.n_heads_q + 2 * a.n_heads_k);
-  return static_cast<int>(mantle_launch_pdl(
-      stream, dim3(grid_x), dim3(threads), 0,
-      df_qk_prep_store_kv_q8_kernel, a));
+int mantleCudaDecodeQkPrepStoreKvQ8(const DecodeQkPrepStoreArgs *args,
+                                    cudaStream_t stream) {
+  return launch_decode_qk_prep_store_kv<true>(args, stream);
+}
+
+int mantleCudaDecodeQkPrepStoreKvF16(const DecodeQkPrepStoreArgs *args,
+                                     cudaStream_t stream) {
+  return launch_decode_qk_prep_store_kv<false>(args, stream);
 }
 
 int mantleCudaDecodeActMulQuant(const float *gate, const float *up, float *out,

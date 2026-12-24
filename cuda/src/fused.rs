@@ -9,14 +9,14 @@ use crate::ffi;
 use crate::{Cuda, CudaError, DeviceBuffer, check, dim};
 
 #[repr(C)]
-struct DecodeQkPrepStoreQ8ArgsC {
+struct DecodeQkPrepStoreArgsC {
     q_in: *const f32,
     k_in: *const f32,
     v_in: *const f32,
     q_out: *mut f32,
-    k_q_cache: *mut i8,
+    k_cache: *mut std::ffi::c_void,
     k_scales: *mut f32,
-    v_q_cache: *mut i8,
+    v_cache: *mut std::ffi::c_void,
     v_scales: *mut f32,
     q_bias: *const f32,
     k_bias: *const f32,
@@ -131,7 +131,11 @@ unsafe extern "C" {
         stream: ffi::CudaStream,
     ) -> i32;
     fn mantleCudaDecodeQkPrepStoreKvQ8(
-        args: *const DecodeQkPrepStoreQ8ArgsC,
+        args: *const DecodeQkPrepStoreArgsC,
+        stream: ffi::CudaStream,
+    ) -> i32;
+    fn mantleCudaDecodeQkPrepStoreKvF16(
+        args: *const DecodeQkPrepStoreArgsC,
         stream: ffi::CudaStream,
     ) -> i32;
     fn mantleCudaDecodeActMulQuant(
@@ -509,6 +513,152 @@ pub fn qk_prep_store_kv_q8(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn qk_prep_store_kv_inner(
+    cuda: &Cuda,
+    op: &'static str,
+    is_q8: bool,
+    q_in: &DeviceBuffer,
+    k_in: &DeviceBuffer,
+    v_in: &DeviceBuffer,
+    q_out: &mut DeviceBuffer,
+    k_cache: &mut DeviceBuffer,
+    k_scales: Option<&mut DeviceBuffer>,
+    v_cache: &mut DeviceBuffer,
+    v_scales: Option<&mut DeviceBuffer>,
+    q_bias: Option<&DeviceBuffer>,
+    k_bias: Option<&DeviceBuffer>,
+    v_bias: Option<&DeviceBuffer>,
+    q_w: Option<&DeviceBuffer>,
+    k_w: Option<&DeviceBuffer>,
+    v_ones: Option<&DeviceBuffer>,
+    inv_freq: Option<&DeviceBuffer>,
+    step_meta: Option<&DeviceBuffer>,
+    rope_pos_slot: Option<usize>,
+    pos: usize,
+    cache_pos: usize,
+    cache_len: usize,
+    kv_stride: usize,
+    blocks_per_row: usize,
+    rope_scale: f32,
+    head_dim: usize,
+    rope_half: usize,
+    n_heads_q: usize,
+    n_heads_k: usize,
+    eps: f32,
+) -> Result<(), CudaError> {
+    if head_dim == 0 || head_dim > 1024 || (is_q8 && !head_dim.is_multiple_of(32)) {
+        return Err(CudaError::invalid(
+            op,
+            if is_q8 {
+                "head_dim must be a positive multiple of 32 <= 1024"
+            } else {
+                "head_dim must be in 1..=1024"
+            },
+        ));
+    }
+    let q_total = n_heads_q * head_dim;
+    let kv_total = n_heads_k * head_dim;
+    if kv_stride < kv_total || (is_q8 && blocks_per_row < kv_total / 32) {
+        return Err(CudaError::invalid(op, "kv_stride/blocks_per_row too small"));
+    }
+    q_in.require_len(q_total, op)?;
+    q_out.require_len(q_total, op)?;
+    k_in.require_len(kv_total, op)?;
+    v_in.require_len(kv_total, op)?;
+    k_cache.require_len(cache_len * kv_stride, op)?;
+    v_cache.require_len(cache_len * kv_stride, op)?;
+    let (k_cache_ptr, v_cache_ptr, k_scales_ptr, v_scales_ptr, bpr_c) = if is_q8 {
+        let ks = k_scales.ok_or_else(|| CudaError::invalid(op, "k_scales is required"))?;
+        let vs = v_scales.ok_or_else(|| CudaError::invalid(op, "v_scales is required"))?;
+        ks.require_len(cache_len * blocks_per_row, op)?;
+        vs.require_len(cache_len * blocks_per_row, op)?;
+        (
+            k_cache.i8_ptr(op)?.cast::<std::ffi::c_void>(),
+            v_cache.i8_ptr(op)?.cast::<std::ffi::c_void>(),
+            ks.f32_ptr(op)?,
+            vs.f32_ptr(op)?,
+            dim(op, "blocks_per_row", blocks_per_row)?,
+        )
+    } else {
+        (
+            k_cache.u16_ptr(op)?.cast::<std::ffi::c_void>(),
+            v_cache.u16_ptr(op)?.cast::<std::ffi::c_void>(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let opt_buf = |b: Option<&DeviceBuffer>, need: usize| match b {
+        Some(buf) => buf.require_len(need, op).and_then(|()| buf.f32_const(op)),
+        None => Ok(std::ptr::null()),
+    };
+    let inv_ptr = if rope_half > 0 {
+        let freq = inv_freq.ok_or_else(|| CudaError::invalid(op, "inv_freq is required"))?;
+        freq.require_len(rope_half, op)?;
+        freq.f64_const(op)?
+    } else {
+        std::ptr::null()
+    };
+    let (pos_ptr, rope_pos_ptr, pos_c, cache_pos_c) = match (step_meta, rope_pos_slot) {
+        (Some(meta), Some(rope_slot)) => (
+            meta.i32_const_at(op, 1)?,
+            meta.i32_const_at(op, rope_slot)?,
+            0,
+            0,
+        ),
+        (Some(meta), None) => (meta.i32_const_at(op, 1)?, std::ptr::null(), 0, 0),
+        (None, Some(_)) => {
+            return Err(CudaError::invalid(op, "rope_pos_slot requires step_meta"));
+        }
+        (None, None) => (
+            std::ptr::null(),
+            std::ptr::null(),
+            crate::count(op, "pos", pos)?,
+            crate::count(op, "cache_pos", cache_pos)?,
+        ),
+    };
+    let args = DecodeQkPrepStoreArgsC {
+        q_in: q_in.f32_const(op)?,
+        k_in: k_in.f32_const(op)?,
+        v_in: v_in.f32_const(op)?,
+        q_out: q_out.f32_ptr(op)?,
+        k_cache: k_cache_ptr,
+        k_scales: k_scales_ptr,
+        v_cache: v_cache_ptr,
+        v_scales: v_scales_ptr,
+        q_bias: opt_buf(q_bias, q_total)?,
+        k_bias: opt_buf(k_bias, kv_total)?,
+        v_bias: opt_buf(v_bias, kv_total)?,
+        q_w: opt_buf(q_w, head_dim)?,
+        k_w: opt_buf(k_w, head_dim)?,
+        v_ones: opt_buf(v_ones, head_dim)?,
+        inv_freq: inv_ptr,
+        pos_ptr,
+        rope_pos_ptr,
+        pos: pos_c,
+        cache_pos: cache_pos_c,
+        cache_len: dim(op, "cache_len", cache_len)?,
+        kv_stride: dim(op, "kv_stride", kv_stride)?,
+        blocks_per_row: bpr_c,
+        rope_scale,
+        head_dim: dim(op, "head_dim", head_dim)?,
+        half: crate::count(op, "rope_half", rope_half)?,
+        n_heads_q: dim(op, "n_heads_q", n_heads_q)?,
+        n_heads_k: dim(op, "n_heads_k", n_heads_k)?,
+        eps,
+    };
+    // SAFETY: all pointers inside `args` cover their validated shapes on a live stream.
+    let code = unsafe {
+        if is_q8 {
+            mantleCudaDecodeQkPrepStoreKvQ8(&args, cuda.stream)
+        } else {
+            mantleCudaDecodeQkPrepStoreKvF16(&args, cuda.stream)
+        }
+    };
+    check(code, op)
+}
+
 /// Fused Q/K norm+RoPE + V optional bias/norm + Q8 KV cache quantize & store,
 /// optionally reading the RoPE position from `step_meta[rope_pos_slot]` while
 /// keeping KV cache slot indexing on `step_meta[1]`.
@@ -544,89 +694,103 @@ pub fn qk_prep_store_kv_q8_with_rope_slot(
     n_heads_k: usize,
     eps: f32,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaDecodeQkPrepStoreKvQ8";
-    if head_dim > 1024 || !head_dim.is_multiple_of(32) {
-        return Err(CudaError::invalid(
-            OP,
-            "head_dim must be a positive multiple of 32 <= 1024",
-        ));
-    }
-    let q_total = n_heads_q * head_dim;
-    let kv_total = n_heads_k * head_dim;
-    if kv_stride < kv_total || blocks_per_row < kv_total / 32 {
-        return Err(CudaError::invalid(OP, "kv_stride/blocks_per_row too small"));
-    }
-    q_in.require_len(q_total, OP)?;
-    q_out.require_len(q_total, OP)?;
-    k_in.require_len(kv_total, OP)?;
-    v_in.require_len(kv_total, OP)?;
-    k_q_cache.require_len(cache_len * kv_stride, OP)?;
-    v_q_cache.require_len(cache_len * kv_stride, OP)?;
-    k_scales.require_len(cache_len * blocks_per_row, OP)?;
-    v_scales.require_len(cache_len * blocks_per_row, OP)?;
-    let opt_buf = |b: Option<&DeviceBuffer>, need: usize| match b {
-        Some(buf) => buf.require_len(need, OP).and_then(|()| buf.f32_const(OP)),
-        None => Ok(std::ptr::null()),
-    };
-    let inv_ptr = if rope_half > 0 {
-        let freq = inv_freq.ok_or_else(|| CudaError::invalid(OP, "inv_freq is required"))?;
-        freq.require_len(rope_half, OP)?;
-        freq.f64_const(OP)?
-    } else {
-        std::ptr::null()
-    };
-    let (pos_ptr, rope_pos_ptr, pos_c, cache_pos_c) = match (step_meta, rope_pos_slot) {
-        (Some(meta), Some(rope_slot)) => (
-            meta.i32_const_at(OP, 1)?,
-            meta.i32_const_at(OP, rope_slot)?,
-            0,
-            0,
-        ),
-        (Some(meta), None) => (meta.i32_const_at(OP, 1)?, std::ptr::null(), 0, 0),
-        (None, Some(_)) => {
-            return Err(CudaError::invalid(OP, "rope_pos_slot requires step_meta"));
-        }
-        (None, None) => (
-            std::ptr::null(),
-            std::ptr::null(),
-            crate::count(OP, "pos", pos)?,
-            crate::count(OP, "cache_pos", cache_pos)?,
-        ),
-    };
-    let args = DecodeQkPrepStoreQ8ArgsC {
-        q_in: q_in.f32_const(OP)?,
-        k_in: k_in.f32_const(OP)?,
-        v_in: v_in.f32_const(OP)?,
-        q_out: q_out.f32_ptr(OP)?,
-        k_q_cache: k_q_cache.i8_ptr(OP)?,
-        k_scales: k_scales.f32_ptr(OP)?,
-        v_q_cache: v_q_cache.i8_ptr(OP)?,
-        v_scales: v_scales.f32_ptr(OP)?,
-        q_bias: opt_buf(q_bias, q_total)?,
-        k_bias: opt_buf(k_bias, kv_total)?,
-        v_bias: opt_buf(v_bias, kv_total)?,
-        q_w: opt_buf(q_w, head_dim)?,
-        k_w: opt_buf(k_w, head_dim)?,
-        v_ones: opt_buf(v_ones, head_dim)?,
-        inv_freq: inv_ptr,
-        pos_ptr,
-        rope_pos_ptr,
-        pos: pos_c,
-        cache_pos: cache_pos_c,
-        cache_len: dim(OP, "cache_len", cache_len)?,
-        kv_stride: dim(OP, "kv_stride", kv_stride)?,
-        blocks_per_row: dim(OP, "blocks_per_row", blocks_per_row)?,
+    qk_prep_store_kv_inner(
+        cuda,
+        "mantleCudaDecodeQkPrepStoreKvQ8",
+        true,
+        q_in,
+        k_in,
+        v_in,
+        q_out,
+        k_q_cache,
+        Some(k_scales),
+        v_q_cache,
+        Some(v_scales),
+        q_bias,
+        k_bias,
+        v_bias,
+        q_w,
+        k_w,
+        v_ones,
+        inv_freq,
+        step_meta,
+        rope_pos_slot,
+        pos,
+        cache_pos,
+        cache_len,
+        kv_stride,
+        blocks_per_row,
         rope_scale,
-        head_dim: dim(OP, "head_dim", head_dim)?,
-        half: crate::count(OP, "rope_half", rope_half)?,
-        n_heads_q: dim(OP, "n_heads_q", n_heads_q)?,
-        n_heads_k: dim(OP, "n_heads_k", n_heads_k)?,
+        head_dim,
+        rope_half,
+        n_heads_q,
+        n_heads_k,
         eps,
-    };
-    // SAFETY: all pointers inside `args` cover their validated shapes on a live stream.
-    check(
-        unsafe { mantleCudaDecodeQkPrepStoreKvQ8(&args, cuda.stream) },
-        OP,
+    )
+}
+
+/// Fused Q/K norm+RoPE + V optional bias/norm + F16 KV cache store.
+#[allow(clippy::too_many_arguments)]
+pub fn qk_prep_store_kv_f16_with_rope_slot(
+    cuda: &Cuda,
+    q_in: &DeviceBuffer,
+    k_in: &DeviceBuffer,
+    v_in: &DeviceBuffer,
+    q_out: &mut DeviceBuffer,
+    k_f16_cache: &mut DeviceBuffer,
+    v_f16_cache: &mut DeviceBuffer,
+    q_bias: Option<&DeviceBuffer>,
+    k_bias: Option<&DeviceBuffer>,
+    v_bias: Option<&DeviceBuffer>,
+    q_w: Option<&DeviceBuffer>,
+    k_w: Option<&DeviceBuffer>,
+    v_ones: Option<&DeviceBuffer>,
+    inv_freq: Option<&DeviceBuffer>,
+    step_meta: Option<&DeviceBuffer>,
+    rope_pos_slot: Option<usize>,
+    pos: usize,
+    cache_pos: usize,
+    cache_len: usize,
+    kv_stride: usize,
+    rope_scale: f32,
+    head_dim: usize,
+    rope_half: usize,
+    n_heads_q: usize,
+    n_heads_k: usize,
+    eps: f32,
+) -> Result<(), CudaError> {
+    qk_prep_store_kv_inner(
+        cuda,
+        "mantleCudaDecodeQkPrepStoreKvF16",
+        false,
+        q_in,
+        k_in,
+        v_in,
+        q_out,
+        k_f16_cache,
+        None,
+        v_f16_cache,
+        None,
+        q_bias,
+        k_bias,
+        v_bias,
+        q_w,
+        k_w,
+        v_ones,
+        inv_freq,
+        step_meta,
+        rope_pos_slot,
+        pos,
+        cache_pos,
+        cache_len,
+        kv_stride,
+        0,
+        rope_scale,
+        head_dim,
+        rope_half,
+        n_heads_q,
+        n_heads_k,
+        eps,
     )
 }
 
@@ -2050,5 +2214,144 @@ pub(crate) mod tests {
             .is_err()
         );
         eprintln!("separate_rope_pos_slot: q_disc={q_disc:.4} store_disc={store_disc:.4}");
+    }
+
+    #[test]
+    fn qk_prep_store_kv_f16_matches_unfused() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let head_dim = 256usize;
+        let half = 64usize;
+        let hq = 8usize;
+        let hk = 2usize;
+        let cache_len = 16usize;
+        let kv_stride = hk * head_dim;
+        let eps = 1e-6f32;
+
+        let q_h: Vec<f32> = (0..hq * head_dim)
+            .map(|i| (((i * 19 + 7) % 101) as f32 - 50.0) * 0.03)
+            .collect();
+        let k_h: Vec<f32> = (0..kv_stride)
+            .map(|i| (((i * 23 + 3) % 89) as f32 - 44.0) * 0.04)
+            .collect();
+        let v_h: Vec<f32> = (0..kv_stride)
+            .map(|i| (((i * 29 + 11) % 79) as f32 - 39.0) * 0.05)
+            .collect();
+        let qw_h: Vec<f32> = (0..head_dim).map(|i| 0.7 + (i % 9) as f32 * 0.07).collect();
+        let kw_h: Vec<f32> = (0..head_dim).map(|i| 0.8 + (i % 7) as f32 * 0.06).collect();
+        let inv_h: Vec<f64> = (0..half)
+            .map(|i| 10000.0f64.powf(-(2.0 * i as f64) / (2.0 * half as f64)))
+            .collect();
+
+        let q_in = cuda.alloc_from(&q_h).unwrap();
+        let k_in = cuda.alloc_from(&k_h).unwrap();
+        let v_in = cuda.alloc_from(&v_h).unwrap();
+        let q_w = cuda.alloc_from(&qw_h).unwrap();
+        let k_w = cuda.alloc_from(&kw_h).unwrap();
+        let inv_dev = cuda.alloc_f64(half).unwrap();
+        inv_dev.upload_f64(&cuda, &inv_h).unwrap();
+
+        let mut q_ref = cuda.alloc_f32(hq * head_dim).unwrap();
+        let mut k_ref = cuda.alloc_f32(kv_stride).unwrap();
+        QkPrep {
+            q: QkSide {
+                input: &q_in,
+                output: &mut q_ref,
+                bias: None,
+                norm_weight: Some(&q_w),
+                heads: hq,
+            },
+            k: Some(QkSide {
+                input: &k_in,
+                output: &mut k_ref,
+                bias: None,
+                norm_weight: Some(&k_w),
+                heads: hk,
+            }),
+            head_dim,
+            rope_half: half,
+            inv_freq: &inv_dev,
+            pos: 5,
+            rope_scale: 1.0,
+            eps,
+        }
+        .run(&cuda)
+        .unwrap();
+
+        let mut kf_ref = cuda.alloc_f16(cache_len * kv_stride).unwrap();
+        let mut vf_ref = cuda.alloc_f16(cache_len * kv_stride).unwrap();
+        crate::store_kv_pairs_f16(
+            &cuda,
+            &mut kf_ref,
+            &mut vf_ref,
+            &k_ref,
+            &v_in,
+            10,
+            kv_stride,
+        )
+        .unwrap();
+
+        let step_meta = cuda.alloc_i32(3).unwrap();
+        step_meta.upload_i32(&cuda, &[0, 26, 5]).unwrap();
+        let mut q_fus = cuda.alloc_f32(hq * head_dim).unwrap();
+        let mut kf_fus = cuda.alloc_f16(cache_len * kv_stride).unwrap();
+        let mut vf_fus = cuda.alloc_f16(cache_len * kv_stride).unwrap();
+        qk_prep_store_kv_f16_with_rope_slot(
+            &cuda,
+            &q_in,
+            &k_in,
+            &v_in,
+            &mut q_fus,
+            &mut kf_fus,
+            &mut vf_fus,
+            None,
+            None,
+            None,
+            Some(&q_w),
+            Some(&k_w),
+            None,
+            Some(&inv_dev),
+            Some(&step_meta),
+            Some(2),
+            0,
+            0,
+            cache_len,
+            kv_stride,
+            1.0,
+            head_dim,
+            half,
+            hq,
+            hk,
+            eps,
+        )
+        .unwrap();
+
+        assert_eq!(
+            read(&cuda, &q_fus)
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            read(&cuda, &q_ref)
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "fused f16 Q output mismatch"
+        );
+        let mut kr = vec![0u16; cache_len * kv_stride];
+        let mut kf = vec![0u16; cache_len * kv_stride];
+        let mut vr = vec![0u16; cache_len * kv_stride];
+        let mut vf = vec![0u16; cache_len * kv_stride];
+        kf_ref.download_u16(&cuda, &mut kr).unwrap();
+        kf_fus.download_u16(&cuda, &mut kf).unwrap();
+        vf_ref.download_u16(&cuda, &mut vr).unwrap();
+        vf_fus.download_u16(&cuda, &mut vf).unwrap();
+        let slot = 10 * kv_stride..(10 + 1) * kv_stride;
+        assert_eq!(
+            &kf[slot.clone()],
+            &kr[slot.clone()],
+            "fused f16 K slot mismatch"
+        );
+        assert_eq!(&vf[slot.clone()], &vr[slot], "fused f16 V slot mismatch");
     }
 }

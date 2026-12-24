@@ -187,7 +187,25 @@ impl DeviceModel {
             }
             None => 0,
         };
-        let scratch_bytes = scratch_bytes(&dims_of(&instance)?)?
+        let dims_pre = dims_of(&instance)?;
+        let output_vocab_len_pre = if instance.config.unpadded_vocab_size > 0
+            && instance.config.unpadded_vocab_size <= dims_pre.vocab
+        {
+            instance.config.unpadded_vocab_size
+        } else {
+            dims_pre.vocab
+        };
+        let screen_plan_bytes_pre = if head_screen_enabled {
+            planned_lm_head_screen_bytes_for_weight(
+                &instance.output,
+                output_vocab_len_pre,
+                options.int8_decode,
+                instance.config.lm_head_multiplier,
+            )?
+        } else {
+            0
+        };
+        let scratch_bytes = scratch_bytes(&dims_pre)?
             .checked_add(if is_looped {
                 looped::LoopedScratch::planned_bytes(&instance)
             } else {
@@ -204,6 +222,7 @@ impl DeviceModel {
                 specache_opts,
                 budget,
                 scratch_bytes,
+                screen_plan_bytes_pre,
                 options.fit_context.is_some(),
                 options.vram_budget.is_some(),
                 floor_context,
@@ -227,6 +246,7 @@ impl DeviceModel {
             specache_opts,
             budget,
             scratch_bytes,
+            screen_plan_bytes_pre,
             options.fit_context.is_some(),
             options.vram_budget.is_some(),
             floor_context,
@@ -289,6 +309,16 @@ impl DeviceModel {
                 loop_passes,
                 specache_opts,
             )?
+            .saturating_add(AUTO_MOE_DRIVER_OVERHEAD)
+        };
+        let vision_screen_reserve = if options.vram_budget.is_none() {
+            screen_plan_bytes_pre.saturating_add(if options.fit_context.is_none() {
+                LM_HEAD_SCREEN_HEADROOM
+            } else {
+                0
+            })
+        } else {
+            0
         };
         let device_embedding = embedding_extra == 0
             || (embedding_extra != usize::MAX
@@ -354,6 +384,7 @@ impl DeviceModel {
             && fixed
                 .saturating_add(vision_extra)
                 .saturating_add(embed_kv_reserve)
+                .saturating_add(vision_screen_reserve)
                 <= budget;
         let (planned_weights, fixed) = if device_vision {
             (
@@ -876,7 +907,95 @@ const MIN_SCREEN_VOCAB: usize = 4096;
 
 /// Extra free-VRAM cushion kept beyond `PREFILL_WORKSPACE_HEADROOM` when
 /// deciding whether a 2-bit LM head proxy fits beside the KV cache.
-const LM_HEAD_SCREEN_HEADROOM: usize = PREFILL_WORKSPACE_HEADROOM + (64 << 20);
+pub(super) const LM_HEAD_SCREEN_HEADROOM: usize = PREFILL_WORKSPACE_HEADROOM + (64 << 20);
+
+fn lm_head_screen_supported_layout(layout: ResidentLayout) -> bool {
+    matches!(
+        layout,
+        ResidentLayout::CachedInt8 { .. }
+            | ResidentLayout::RawK4 { .. }
+            | ResidentLayout::RawK6 { .. }
+            | ResidentLayout::RawTable {
+                format: TableFormat::Nq4 { .. },
+                ..
+            }
+            | ResidentLayout::DenseBf16
+    )
+}
+
+fn lm_head_screen_plan_bytes_inner(
+    layout: ResidentLayout,
+    resident_bytes: usize,
+    output_rows: usize,
+    output_cols: usize,
+    output_vocab_len: usize,
+    mode: Int8Decode,
+    lm_head_multiplier: f32,
+) -> usize {
+    let rows = output_vocab_len.min(output_rows);
+    let cols = output_cols;
+    let scale = branch_scale(lm_head_multiplier);
+    if rows < MIN_SCREEN_VOCAB
+        || !lm_head_screen_supported_cols(cols)
+        || !scale.is_finite()
+        || scale <= 0.0
+    {
+        return 0;
+    }
+    if mode != Int8Decode::Fast && !matches!(layout, ResidentLayout::DenseBf16) {
+        return 0;
+    }
+    if !lm_head_screen_supported_layout(layout) {
+        return 0;
+    }
+    let weight_bytes = lm_head_screen_weight_bytes(rows, cols);
+    if weight_bytes * 4 >= resident_bytes * 3 {
+        return 0;
+    }
+    lm_head_screen_total_bytes(rows, cols)
+}
+
+fn planned_lm_head_screen_bytes_for_weight(
+    weight: &Weight,
+    output_vocab_len: usize,
+    mode: Int8Decode,
+    lm_head_multiplier: f32,
+) -> Result<usize, DeviceError> {
+    let (layout, resident_bytes) = match weight {
+        Weight::Dense { mat, .. } => match mat.dtype {
+            ModelDType::BF16 => (
+                ResidentLayout::DenseBf16,
+                mat.rows.saturating_mul(mat.stride).saturating_mul(2),
+            ),
+            ModelDType::F32 => (
+                ResidentLayout::DenseF32,
+                mat.rows.saturating_mul(mat.stride).saturating_mul(4),
+            ),
+            _ => return Ok(0),
+        },
+        Weight::Quant { cache, .. } => (
+            ResidentLayout::CachedInt8 {
+                blocks_per_row: cache.blocks_per_row,
+            },
+            cache
+                .q
+                .len()
+                .saturating_add(cache.scales.len().saturating_mul(4)),
+        ),
+        Weight::Packed4 { mat, .. } | Weight::QuantRaw { mat, .. } => {
+            raw_quant_residency(weight, mat)?
+        }
+    };
+    Ok(lm_head_screen_plan_bytes_inner(
+        layout,
+        resident_bytes,
+        weight.rows(),
+        weight.cols(),
+        output_vocab_len,
+        mode,
+        lm_head_multiplier,
+    ))
+}
 
 /// Returns the VRAM bytes needed for an automatic 2-bit LM head screen, or `0`
 /// when the output head is ineligible by size, layout, or savings ratio.
@@ -886,37 +1005,15 @@ fn planned_lm_head_screen_bytes(
     mode: Int8Decode,
     lm_head_multiplier: f32,
 ) -> usize {
-    let rows = output_vocab_len.min(output.rows);
-    let cols = output.cols;
-    let scale = branch_scale(lm_head_multiplier);
-    if rows < MIN_SCREEN_VOCAB
-        || !lm_head_screen_supported_cols(cols)
-        || !scale.is_finite()
-        || scale <= 0.0
-    {
-        return 0;
-    }
-    if mode != Int8Decode::Fast && !matches!(output.layout, ResidentLayout::DenseBf16) {
-        return 0;
-    }
-    let supported = matches!(
+    lm_head_screen_plan_bytes_inner(
         output.layout,
-        ResidentLayout::CachedInt8 { .. }
-            | ResidentLayout::RawK4 { .. }
-            | ResidentLayout::RawTable {
-                format: TableFormat::Nq4 { .. },
-                ..
-            }
-            | ResidentLayout::DenseBf16
-    );
-    if !supported {
-        return 0;
-    }
-    let weight_bytes = lm_head_screen_weight_bytes(rows, cols);
-    if weight_bytes * 4 >= output.resident_bytes() * 3 {
-        return 0;
-    }
-    lm_head_screen_total_bytes(rows, cols)
+        output.resident_bytes(),
+        output.rows,
+        output.cols,
+        output_vocab_len,
+        mode,
+        lm_head_multiplier,
+    )
 }
 
 fn build_lm_head_screen_if_fits(
@@ -955,6 +1052,20 @@ fn build_lm_head_screen_if_fits(
                 .raw_k4()
                 .ok_or_else(|| shape(&output.name, "missing raw k4 scales"))?;
             LmHeadScreen::pack_k4(
+                cuda,
+                q,
+                super_scales,
+                sub_scales,
+                rows,
+                blocks_per_row,
+                cols,
+            )?
+        }
+        ResidentLayout::RawK6 { blocks_per_row } => {
+            let (q, super_scales, sub_scales, _) = output
+                .raw_k6()
+                .ok_or_else(|| shape(&output.name, "missing raw k6 scales"))?;
+            LmHeadScreen::pack_k6(
                 cuda,
                 q,
                 super_scales,

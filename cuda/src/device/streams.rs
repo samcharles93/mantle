@@ -7,10 +7,10 @@ use mantle_engine::runtime::{HeadInput, Instance, NgramEmbedding, Residual, Stre
 use super::engram_cache::EngramTier;
 use super::prefill::{Gemm, GemmScratch};
 use super::{
-    Blas, Cuda, DeviceBuffer, DeviceError, DeviceFfn, DeviceKv, DeviceKvStorage, DeviceLayer,
-    DeviceSequenceState, GraphCache, Int8Decode, PhaseScope, Resident, Scratch, SegmentGraphKey,
-    SpecacheShared, WeightCache, attention_chunk_counts, attention_would_overflow_ring,
-    attn_quantised_width, check_weight_shape, ffn_quantised_width,
+    Blas, Cuda, DeviceBuffer, DeviceError, DeviceFfn, DeviceKv, DeviceLayer, DeviceSequenceState,
+    GraphCache, Int8Decode, PhaseScope, Resident, Scratch, SegmentGraphKey, SpecacheShared,
+    WeightCache, attention_chunk_counts, attn_quantised_width, check_weight_shape,
+    ffn_quantised_width, layer_pre_ffn_graphable, layer_segment_graphable,
     lm_head_quantised_width_for_screen, matvec_selected, matvec_selected_ready,
     qsa_cap_blocks_for_layers, quantised_width, require_device_embedding, require_device_weight,
     run_attention, run_delta_net_graphed, run_ffn, run_lm_head, run_shortconv, shape,
@@ -1172,18 +1172,235 @@ pub(super) fn run_ngram_embed_batch_decode(
     finish_ngram_embed(gemm.cuda, ngram, ss, hidden, eps, n, Some(conv_state_ptrs))
 }
 
-fn layer_segment_graphable(layer: &DeviceLayer, kv: &[Option<DeviceKv>], pos: usize) -> bool {
-    let uses_specache = layer.attention.as_ref().is_some_and(|attn| {
-        kv.get(attn.kv_source)
-            .and_then(Option::as_ref)
-            .is_some_and(|cache| matches!(cache.storage, DeviceKvStorage::Specache(_)))
-    });
-    !uses_specache
-        && !matches!(
-            layer.ffn,
-            DeviceFfn::HostRouted(_) | DeviceFfn::HostDense(_)
-        )
-        && !attention_would_overflow_ring(layer, kv, pos)
+#[allow(clippy::too_many_arguments)]
+fn run_stream_layer_pre_ffn(
+    cuda: &Cuda,
+    blas: &Blas,
+    layer: &mut DeviceLayer,
+    index: usize,
+    kv: &mut [Option<DeviceKv>],
+    specache: Option<&mut SpecacheShared>,
+    scratch: &mut Scratch,
+    pos: usize,
+    rope_pos: usize,
+    hidden: usize,
+    streams: usize,
+    rms_epsilon: f32,
+    attn_logit_softcap: f32,
+    int8_decode: Int8Decode,
+    dev_meta: Option<&DeviceBuffer>,
+    graphs: Option<&mut GraphCache>,
+    pending_wb: &mut bool,
+) -> Result<Option<usize>, DeviceError> {
+    nvtx::set_layer(index);
+    let _layer = nvtx_range!("L{index} stream layer [1 row]");
+    let DeviceResidual::Streams {
+        attn: attn_mixer,
+        ffn: ffn_mixer,
+    } = &layer.residual
+    else {
+        return Err(shape("streams", format!("layer {index}: missing streams")));
+    };
+
+    if let Some(ngram) = &mut layer.ngram_embed {
+        let _n = span!(
+            cuda,
+            Op::PerLayerInputs,
+            Cost::traffic(0),
+            "L{index} ngram_embed [1 row]"
+        );
+        let ss = scratch
+            .streams
+            .as_mut()
+            .ok_or_else(|| shape("streams", "missing stream scratch"))?;
+        if std::mem::take(pending_wb) {
+            stream_write_back_rows(
+                cuda,
+                &mut ss.state,
+                &scratch.proj,
+                &ss.inject,
+                hidden,
+                streams,
+                1,
+            )?;
+        }
+        run_ngram_embed(
+            cuda,
+            blas,
+            ngram,
+            ss,
+            hidden,
+            rms_epsilon,
+            int8_decode,
+            &mut scratch.bf16_act,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
+        )?;
+    }
+
+    let attn_ready = {
+        let _m = span!(
+            cuda,
+            Op::StreamMix,
+            super::cost::stream_mix(attn_mixer, hidden, *pending_wb),
+            "L{index} stream_mix_attn"
+        );
+        let ss = scratch
+            .streams
+            .as_mut()
+            .ok_or_else(|| shape("streams", "missing stream scratch"))?;
+        mix_read_maybe_wb(
+            cuda,
+            blas,
+            attn_mixer,
+            ss,
+            &mut scratch.norm,
+            hidden,
+            rms_epsilon,
+            int8_decode,
+            &mut scratch.bf16_act,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
+            attn_quantised_width(layer, int8_decode),
+            std::mem::take(pending_wb).then_some(&scratch.proj),
+        )?
+    };
+
+    if let Some(conv) = &mut layer.short_conv {
+        run_shortconv(cuda, blas, scratch, conv, int8_decode, attn_ready)?;
+    } else if let Some(dn) = &mut layer.delta_net {
+        let _r = span!(
+            cuda,
+            Op::Recurrent,
+            Cost::traffic(0),
+            "L{index} delta_net [1 row]"
+        );
+        run_delta_net_graphed(
+            cuda,
+            blas,
+            scratch,
+            dn,
+            rms_epsilon,
+            int8_decode,
+            attn_ready,
+            graphs,
+        )?;
+    } else {
+        let attention = layer
+            .attention
+            .as_mut()
+            .ok_or_else(|| unsupported(format!("layer {index}: no attention block")))?;
+        let cache = kv[attention.kv_source]
+            .as_mut()
+            .ok_or_else(|| unsupported(format!("layer {index}: no KV cache")))?;
+        run_attention(
+            cuda,
+            blas,
+            scratch,
+            attention,
+            cache,
+            specache,
+            pos,
+            rope_pos,
+            dev_meta,
+            rms_epsilon,
+            attn_logit_softcap,
+            attention.head_count,
+            int8_decode,
+            attn_ready,
+        )?;
+    }
+
+    let ffn_ready = {
+        let _m = span!(
+            cuda,
+            Op::StreamMix,
+            super::cost::stream_mix(ffn_mixer, hidden, true),
+            "L{index} stream_mix_ffn"
+        );
+        let ffn_quant_cols = ffn_quantised_width(layer, int8_decode);
+        let ss = scratch
+            .streams
+            .as_mut()
+            .ok_or_else(|| shape("streams", "missing stream scratch"))?;
+        mix_read_maybe_wb(
+            cuda,
+            blas,
+            ffn_mixer,
+            ss,
+            &mut scratch.norm,
+            hidden,
+            rms_epsilon,
+            int8_decode,
+            &mut scratch.bf16_act,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
+            ffn_quant_cols,
+            Some(&scratch.proj),
+        )?
+    };
+    Ok(ffn_ready)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_stream_layer_ffn(
+    cuda: &Cuda,
+    blas: &Blas,
+    layer: &mut DeviceLayer,
+    index: usize,
+    scratch: &mut Scratch,
+    hidden: usize,
+    int8_decode: Int8Decode,
+    ffn_ready: Option<usize>,
+    mut graphs: Option<&mut GraphCache>,
+) -> Result<(), DeviceError> {
+    let mut ran_routed = false;
+    match &mut layer.ffn {
+        DeviceFfn::HostRouted(routed) => {
+            let _r = span!(
+                cuda,
+                Op::RoutedFfn,
+                Cost::traffic(0),
+                "L{index} routed_ffn [1 row]"
+            );
+            routed.run_with_shared(cuda, blas, int8_decode, &scratch.norm, &mut scratch.proj)?;
+            ran_routed = true;
+        }
+        DeviceFfn::DeviceRouted(routed) => {
+            let _r = span!(
+                cuda,
+                Op::RoutedFfn,
+                Cost::traffic(0),
+                "L{index} routed_ffn [1 row]"
+            );
+            let pre_quant = ffn_ready.map(|_| (&scratch.x_quant, &scratch.x_scale));
+            routed.run_graphed(
+                cuda,
+                blas,
+                int8_decode,
+                index,
+                &scratch.norm,
+                &mut scratch.proj,
+                pre_quant,
+                graphs.as_deref_mut(),
+            )?;
+            ran_routed = true;
+        }
+        DeviceFfn::Dense(_) | DeviceFfn::HostDense(_) => {}
+    }
+    if !ran_routed {
+        run_ffn(
+            cuda,
+            blas,
+            scratch,
+            layer,
+            hidden,
+            int8_decode,
+            ffn_ready,
+            graphs,
+        )?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1204,6 +1421,7 @@ fn run_stream_layer_range(
     dev_meta: Option<&DeviceBuffer>,
     mut graphs: Option<&mut GraphCache>,
     mut taps: Option<&mut Vec<Vec<f32>>>,
+    mut pending_wb: bool,
     defer_tail_wb: bool,
 ) -> Result<(), DeviceError> {
     let streams = scratch
@@ -1214,210 +1432,39 @@ fn run_stream_layer_range(
         .len()
         / hidden;
     let stream_width = streams * hidden;
-    let mut pending_wb = false;
 
     for (offset, layer) in layers.iter_mut().enumerate() {
         let index = start_index + offset;
-        nvtx::set_layer(index);
-        let _layer = nvtx_range!("L{index} stream layer [1 row]");
-        let DeviceResidual::Streams {
-            attn: attn_mixer,
-            ffn: ffn_mixer,
-        } = &layer.residual
-        else {
-            return Err(shape("streams", format!("layer {index}: missing streams")));
-        };
-
-        if let Some(ngram) = &mut layer.ngram_embed {
-            let _n = span!(
-                cuda,
-                Op::PerLayerInputs,
-                Cost::traffic(0),
-                "L{index} ngram_embed [1 row]"
-            );
-            let ss = scratch
-                .streams
-                .as_mut()
-                .ok_or_else(|| shape("streams", "missing stream scratch"))?;
-            if std::mem::take(&mut pending_wb) {
-                stream_write_back_rows(
-                    cuda,
-                    &mut ss.state,
-                    &scratch.proj,
-                    &ss.inject,
-                    hidden,
-                    streams,
-                    1,
-                )?;
-            }
-            run_ngram_embed(
-                cuda,
-                blas,
-                ngram,
-                ss,
-                hidden,
-                rms_epsilon,
-                int8_decode,
-                &mut scratch.bf16_act,
-                &mut scratch.x_quant,
-                &mut scratch.x_scale,
-            )?;
-        }
-
-        let attn_ready = {
-            let _m = span!(
-                cuda,
-                Op::StreamMix,
-                super::cost::stream_mix(attn_mixer, hidden, pending_wb),
-                "L{index} stream_mix_attn"
-            );
-            let ss = scratch
-                .streams
-                .as_mut()
-                .ok_or_else(|| shape("streams", "missing stream scratch"))?;
-            mix_read_maybe_wb(
-                cuda,
-                blas,
-                attn_mixer,
-                ss,
-                &mut scratch.norm,
-                hidden,
-                rms_epsilon,
-                int8_decode,
-                &mut scratch.bf16_act,
-                &mut scratch.x_quant,
-                &mut scratch.x_scale,
-                attn_quantised_width(layer, int8_decode),
-                std::mem::take(&mut pending_wb).then_some(&scratch.proj),
-            )?
-        };
-
-        if let Some(conv) = &mut layer.short_conv {
-            run_shortconv(cuda, blas, scratch, conv, int8_decode, attn_ready)?;
-        } else if let Some(dn) = &mut layer.delta_net {
-            let _r = span!(
-                cuda,
-                Op::Recurrent,
-                Cost::traffic(0),
-                "L{index} delta_net [1 row]"
-            );
-            run_delta_net_graphed(
-                cuda,
-                blas,
-                scratch,
-                dn,
-                rms_epsilon,
-                int8_decode,
-                attn_ready,
-                graphs.as_deref_mut(),
-            )?;
-        } else {
-            let attention = layer
-                .attention
-                .as_mut()
-                .ok_or_else(|| unsupported(format!("layer {index}: no attention block")))?;
-            let cache = kv[attention.kv_source]
-                .as_mut()
-                .ok_or_else(|| unsupported(format!("layer {index}: no KV cache")))?;
-            run_attention(
-                cuda,
-                blas,
-                scratch,
-                attention,
-                cache,
-                specache.as_deref_mut(),
-                pos,
-                rope_pos,
-                dev_meta,
-                rms_epsilon,
-                attn_logit_softcap,
-                attention.head_count,
-                int8_decode,
-                attn_ready,
-            )?;
-        }
-
-        let ffn_ready = {
-            let _m = span!(
-                cuda,
-                Op::StreamMix,
-                super::cost::stream_mix(ffn_mixer, hidden, true),
-                "L{index} stream_mix_ffn"
-            );
-            let ffn_quant_cols = ffn_quantised_width(layer, int8_decode);
-            let ss = scratch
-                .streams
-                .as_mut()
-                .ok_or_else(|| shape("streams", "missing stream scratch"))?;
-            mix_read_maybe_wb(
-                cuda,
-                blas,
-                ffn_mixer,
-                ss,
-                &mut scratch.norm,
-                hidden,
-                rms_epsilon,
-                int8_decode,
-                &mut scratch.bf16_act,
-                &mut scratch.x_quant,
-                &mut scratch.x_scale,
-                ffn_quant_cols,
-                Some(&scratch.proj),
-            )?
-        };
-
-        let mut ran_routed = false;
-        match &mut layer.ffn {
-            DeviceFfn::HostRouted(routed) => {
-                let _r = span!(
-                    cuda,
-                    Op::RoutedFfn,
-                    Cost::traffic(0),
-                    "L{index} routed_ffn [1 row]"
-                );
-                routed.run_with_shared(
-                    cuda,
-                    blas,
-                    int8_decode,
-                    &scratch.norm,
-                    &mut scratch.proj,
-                )?;
-                ran_routed = true;
-            }
-            DeviceFfn::DeviceRouted(routed) => {
-                let _r = span!(
-                    cuda,
-                    Op::RoutedFfn,
-                    Cost::traffic(0),
-                    "L{index} routed_ffn [1 row]"
-                );
-                let pre_quant = ffn_ready.map(|_| (&scratch.x_quant, &scratch.x_scale));
-                routed.run_graphed(
-                    cuda,
-                    blas,
-                    int8_decode,
-                    index,
-                    &scratch.norm,
-                    &mut scratch.proj,
-                    pre_quant,
-                    graphs.as_deref_mut(),
-                )?;
-                ran_routed = true;
-            }
-            DeviceFfn::Dense(_) | DeviceFfn::HostDense(_) => {}
-        }
-        if !ran_routed {
-            run_ffn(
-                cuda,
-                blas,
-                scratch,
-                layer,
-                hidden,
-                int8_decode,
-                ffn_ready,
-                graphs.as_deref_mut(),
-            )?;
-        }
+        let ffn_ready = run_stream_layer_pre_ffn(
+            cuda,
+            blas,
+            layer,
+            index,
+            kv,
+            specache.as_deref_mut(),
+            scratch,
+            pos,
+            rope_pos,
+            hidden,
+            streams,
+            rms_epsilon,
+            attn_logit_softcap,
+            int8_decode,
+            dev_meta,
+            graphs.as_deref_mut(),
+            &mut pending_wb,
+        )?;
+        run_stream_layer_ffn(
+            cuda,
+            blas,
+            layer,
+            index,
+            scratch,
+            hidden,
+            int8_decode,
+            ffn_ready,
+            graphs.as_deref_mut(),
+        )?;
 
         if let Some(taps) = taps.as_deref_mut() {
             let _m = span!(
@@ -1526,14 +1573,118 @@ pub(super) fn run_stream_decoder_layers_inner(
         && graphs.as_deref().is_some_and(GraphCache::segment_enabled);
 
     let defer_tail_wb = !layers.is_empty() && taps.is_none();
-    let total_layers = layers.len();
     if use_segments {
         upload_step_meta(cuda, step_meta, token, pos, rope_pos)?;
 
         let graphs_ref = graphs.expect("checked above");
         let mut idx = 0usize;
+        let mut pending_wb = false;
         while idx < layers.len() {
-            if !layer_segment_graphable(&layers[idx], kv, pos) {
+            if layer_segment_graphable(&layers[idx], kv, pos) {
+                let mut end = idx + 1;
+                while end < layers.len() && layer_segment_graphable(&layers[end], kv, pos) {
+                    end += 1;
+                }
+                let key = SegmentGraphKey {
+                    start: idx,
+                    end,
+                    pre_ffn_only: false,
+                    pending_wb_in: pending_wb,
+                    mode: int8_decode,
+                    chunk_counts: attention_chunk_counts(&layers[idx..end], pos, cuda.sm_count()),
+                    qsa_cap_blocks: qsa_cap_blocks_for_layers(&layers[idx..end], kv, pos),
+                };
+                graphs_ref.run_segment(cuda, key, |cuda| {
+                    run_stream_layer_range(
+                        cuda,
+                        blas,
+                        &mut layers[idx..end],
+                        idx,
+                        kv,
+                        None,
+                        scratch,
+                        pos,
+                        rope_pos,
+                        hidden,
+                        rms_epsilon,
+                        attn_logit_softcap,
+                        int8_decode,
+                        Some(step_meta),
+                        None,
+                        None,
+                        pending_wb,
+                        defer_tail_wb,
+                    )
+                })?;
+                pending_wb = defer_tail_wb;
+                idx = end;
+            } else if layer_pre_ffn_graphable(&layers[idx], kv, pos) {
+                let key = SegmentGraphKey {
+                    start: idx,
+                    end: idx + 1,
+                    pre_ffn_only: true,
+                    pending_wb_in: pending_wb,
+                    mode: int8_decode,
+                    chunk_counts: attention_chunk_counts(
+                        &layers[idx..idx + 1],
+                        pos,
+                        cuda.sm_count(),
+                    ),
+                    qsa_cap_blocks: qsa_cap_blocks_for_layers(&layers[idx..idx + 1], kv, pos),
+                };
+                let ffn_ready = ffn_quantised_width(&layers[idx], int8_decode);
+                graphs_ref.run_segment(cuda, key, |cuda| {
+                    let mut pb = pending_wb;
+                    let _ = run_stream_layer_pre_ffn(
+                        cuda,
+                        blas,
+                        &mut layers[idx],
+                        idx,
+                        kv,
+                        None,
+                        scratch,
+                        pos,
+                        rope_pos,
+                        hidden,
+                        streams,
+                        rms_epsilon,
+                        attn_logit_softcap,
+                        int8_decode,
+                        Some(step_meta),
+                        None,
+                        &mut pb,
+                    )?;
+                    Ok(())
+                })?;
+                run_stream_layer_ffn(
+                    cuda,
+                    blas,
+                    &mut layers[idx],
+                    idx,
+                    scratch,
+                    hidden,
+                    int8_decode,
+                    ffn_ready,
+                    Some(graphs_ref),
+                )?;
+                if !defer_tail_wb {
+                    let ss = scratch
+                        .streams
+                        .as_mut()
+                        .ok_or_else(|| shape("streams", "missing stream scratch"))?;
+                    stream_write_back_rows(
+                        cuda,
+                        &mut ss.state,
+                        &scratch.proj,
+                        &ss.inject,
+                        hidden,
+                        streams,
+                        1,
+                    )?;
+                }
+                pending_wb = defer_tail_wb;
+                idx += 1;
+            } else {
                 run_stream_layer_range(
                     cuda,
                     blas,
@@ -1551,45 +1702,12 @@ pub(super) fn run_stream_decoder_layers_inner(
                     None,
                     Some(graphs_ref),
                     None,
-                    defer_tail_wb && idx + 1 == total_layers,
+                    pending_wb,
+                    defer_tail_wb,
                 )?;
+                pending_wb = defer_tail_wb;
                 idx += 1;
-                continue;
             }
-            let mut end = idx + 1;
-            while end < layers.len() && layer_segment_graphable(&layers[end], kv, pos) {
-                end += 1;
-            }
-            let key = SegmentGraphKey {
-                start: idx,
-                end,
-                mode: int8_decode,
-                chunk_counts: attention_chunk_counts(&layers[idx..end], pos, cuda.sm_count()),
-                qsa_cap_blocks: qsa_cap_blocks_for_layers(&layers[idx..end], kv, pos),
-            };
-            let segment_defer_tail = defer_tail_wb && end == total_layers;
-            graphs_ref.run_segment(cuda, key, |cuda| {
-                run_stream_layer_range(
-                    cuda,
-                    blas,
-                    &mut layers[idx..end],
-                    idx,
-                    kv,
-                    None,
-                    scratch,
-                    pos,
-                    rope_pos,
-                    hidden,
-                    rms_epsilon,
-                    attn_logit_softcap,
-                    int8_decode,
-                    Some(step_meta),
-                    None,
-                    None,
-                    segment_defer_tail,
-                )
-            })?;
-            idx = end;
         }
     } else {
         run_stream_layer_range(
@@ -1609,6 +1727,7 @@ pub(super) fn run_stream_decoder_layers_inner(
             dev_meta,
             graphs,
             taps,
+            false,
             defer_tail_wb,
         )?;
     }

@@ -315,10 +315,12 @@ struct QuantDecodeTableSeg {
   const uint8_t *q;
   const uint16_t *scales;
   float *y;
+  float *y2;
   int rows;
   int groupsPerRow;
   int gshift;
   int format;
+  int splitHeadDim;
 };
 
 struct QuantDecodeTableSegArray {

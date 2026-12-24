@@ -637,6 +637,27 @@ pub fn quant_decode_dp4a_multi(
     quant_decode_dp4a_multi_split(cuda, segments, None, xq, xs, cols, blocks_per_row)
 }
 
+fn prepare_split_q_gate(
+    op: &'static str,
+    rows0: usize,
+    split_q_gate: Option<(&mut DeviceBuffer, usize)>,
+) -> Result<([*mut f32; MAX_DECODE_SEGS], [i32; MAX_DECODE_SEGS]), CudaError> {
+    let mut y2_ptrs = [std::ptr::null_mut(); MAX_DECODE_SEGS];
+    let mut split_dims = [0i32; MAX_DECODE_SEGS];
+    if let Some((gate, head_dim)) = split_q_gate {
+        if head_dim == 0 || !rows0.is_multiple_of(2 * head_dim) {
+            return Err(CudaError::invalid(
+                op,
+                "segment 0 rows must be a non-zero multiple of 2 * head_dim",
+            ));
+        }
+        require(op, gate, rows0 / 2, "split_q_gate.gate")?;
+        y2_ptrs[0] = gate.f32_ptr(op)?;
+        split_dims[0] = dim(op, "split_head_dim", head_dim)?;
+    }
+    Ok((y2_ptrs, split_dims))
+}
+
 /// Multi-segment [`quant_decode_dp4a`] that optionally deinterleaves segment 0's
 /// `[n_head, 2 * head_dim]` rows directly into `(segments[0].y, gate)` without
 /// a separate `split_fused_q_gate` kernel launch.
@@ -669,16 +690,7 @@ pub fn quant_decode_dp4a_multi_split(
         };
         require(OP, segment.y, y_needed, "segment.y")?;
     }
-    if let Some((gate, head_dim)) = split_q_gate.as_ref() {
-        let rows0 = segments[0].rows;
-        if *head_dim == 0 || !rows0.is_multiple_of(2 * *head_dim) {
-            return Err(CudaError::invalid(
-                OP,
-                "segment 0 rows must be a non-zero multiple of 2 * head_dim",
-            ));
-        }
-        require(OP, gate, rows0 / 2, "split_q_gate.gate")?;
-    }
+    let (y2_ptrs, split_dims) = prepare_split_q_gate(OP, segments[0].rows, split_q_gate)?;
     require_dtype(OP, xq, DType::I8, "xq")?;
     require_dtype(OP, xs, DType::F32, "xs")?;
     require(OP, xq, blocks_per_row * 32, "xq")?;
@@ -687,18 +699,12 @@ pub fn quant_decode_dp4a_multi_split(
     let mut q_ptrs = [std::ptr::null(); MAX_DECODE_SEGS];
     let mut s_ptrs = [std::ptr::null(); MAX_DECODE_SEGS];
     let mut y_ptrs = [std::ptr::null_mut(); MAX_DECODE_SEGS];
-    let mut y2_ptrs = [std::ptr::null_mut(); MAX_DECODE_SEGS];
     let mut row_counts = [0i32; MAX_DECODE_SEGS];
-    let mut split_dims = [0i32; MAX_DECODE_SEGS];
     for (index, segment) in segments.iter().enumerate() {
         q_ptrs[index] = segment.q.i8_const(OP)?;
         s_ptrs[index] = segment.scales.f32_const(OP)?;
         y_ptrs[index] = segment.y.f32_ptr(OP)?;
         row_counts[index] = dim(OP, "segment.rows", segment.rows)?;
-    }
-    if let Some((gate, head_dim)) = split_q_gate {
-        y2_ptrs[0] = gate.f32_ptr(OP)?;
-        split_dims[0] = dim(OP, "split_head_dim", head_dim)?;
     }
     // SAFETY: every populated segment covers its declared shape, unused slots
     // are null and excluded by `n_segs`, the pointer arrays outlive the call,
@@ -782,11 +788,13 @@ fn quant_decode_k_dp4a(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn quant_decode_k_dp4a_multi(
     cuda: &Cuda,
     op: &'static str,
     block_bytes: usize,
     segments: &mut [QuantK4Segment<'_>],
+    split_q_gate: Option<(&mut DeviceBuffer, usize)>,
     xq: &DeviceBuffer,
     xs: &DeviceBuffer,
     cols: usize,
@@ -795,7 +803,7 @@ fn quant_decode_k_dp4a_multi(
     if segments.is_empty() || segments.len() > MAX_DECODE_SEGS {
         return Err(CudaError::invalid(op, "segments must hold 1..=6 entries"));
     }
-    for segment in segments.iter() {
+    for (index, segment) in segments.iter().enumerate() {
         check_k_layout(
             op,
             segment.q,
@@ -806,8 +814,14 @@ fn quant_decode_k_dp4a_multi(
             blocks_per_row,
             block_bytes,
         )?;
-        require(op, segment.y, segment.rows, "segment.y")?;
+        let y_needed = if index == 0 && split_q_gate.is_some() {
+            segment.rows / 2
+        } else {
+            segment.rows
+        };
+        require(op, segment.y, y_needed, "segment.y")?;
     }
+    let (y2_ptrs, split_dims) = prepare_split_q_gate(op, segments[0].rows, split_q_gate)?;
     require_dtype(op, xq, DType::I8, "xq")?;
     require_dtype(op, xs, DType::F32, "xs")?;
     require(op, xq, blocks_per_row * 32, "xq")?;
@@ -840,7 +854,9 @@ fn quant_decode_k_dp4a_multi(
                 sup_ptrs.as_ptr(),
                 sub_ptrs.as_ptr(),
                 y_ptrs.as_ptr(),
+                y2_ptrs.as_ptr(),
                 row_counts.as_ptr(),
+                split_dims.as_ptr(),
                 count(op, "n_segs", segments.len())?,
                 xq.i8_const(op)?,
                 xs.f32_const(op)?,
@@ -898,11 +914,26 @@ pub fn quant_decode_k4_dp4a_multi(
     cols: usize,
     blocks_per_row: usize,
 ) -> Result<(), CudaError> {
+    quant_decode_k4_dp4a_multi_split(cuda, segments, None, xq, xs, cols, blocks_per_row)
+}
+
+/// Multi-segment [`quant_decode_k4_dp4a`] with optional inline Q+gate split on
+/// segment 0.
+pub fn quant_decode_k4_dp4a_multi_split(
+    cuda: &Cuda,
+    segments: &mut [QuantK4Segment<'_>],
+    split_q_gate: Option<(&mut DeviceBuffer, usize)>,
+    xq: &DeviceBuffer,
+    xs: &DeviceBuffer,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
     quant_decode_k_dp4a_multi(
         cuda,
         "mantleCudaQuantDecodeK4Dp4aMulti",
         16,
         segments,
+        split_q_gate,
         xq,
         xs,
         cols,
@@ -950,11 +981,26 @@ pub fn quant_decode_k6_dp4a_multi(
     cols: usize,
     blocks_per_row: usize,
 ) -> Result<(), CudaError> {
+    quant_decode_k6_dp4a_multi_split(cuda, segments, None, xq, xs, cols, blocks_per_row)
+}
+
+/// Multi-segment [`quant_decode_k6_dp4a`] with optional inline Q+gate split on
+/// segment 0.
+pub fn quant_decode_k6_dp4a_multi_split(
+    cuda: &Cuda,
+    segments: &mut [QuantK4Segment<'_>],
+    split_q_gate: Option<(&mut DeviceBuffer, usize)>,
+    xq: &DeviceBuffer,
+    xs: &DeviceBuffer,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
     quant_decode_k_dp4a_multi(
         cuda,
         "mantleCudaQuantDecodeK6Dp4aMulti",
         24,
         segments,
+        split_q_gate,
         xq,
         xs,
         cols,
@@ -2690,11 +2736,25 @@ pub fn quant_decode_table_dp4a_multi(
     cols: usize,
     blocks_per_row: usize,
 ) -> Result<(), CudaError> {
+    quant_decode_table_dp4a_multi_split(cuda, segments, None, xq, xs, cols, blocks_per_row)
+}
+
+/// Multi-segment raw level-table decode matvec with optional inline Q+gate
+/// split on segment 0.
+pub fn quant_decode_table_dp4a_multi_split(
+    cuda: &Cuda,
+    segments: &mut [QuantTableSegment<'_>],
+    split_q_gate: Option<(&mut DeviceBuffer, usize)>,
+    xq: &DeviceBuffer,
+    xs: &DeviceBuffer,
+    cols: usize,
+    blocks_per_row: usize,
+) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaQuantDecodeTableDp4a";
     if segments.is_empty() || segments.len() > MAX_DECODE_SEGS {
         return Err(CudaError::invalid(OP, "segments must hold 1..=6 entries"));
     }
-    for segment in segments.iter() {
+    for (index, segment) in segments.iter().enumerate() {
         check_table_layout(
             OP,
             segment.q,
@@ -2704,8 +2764,14 @@ pub fn quant_decode_table_dp4a_multi(
             cols,
             blocks_per_row,
         )?;
-        require(OP, segment.y, segment.rows, "segment.y")?;
+        let y_needed = if index == 0 && split_q_gate.is_some() {
+            segment.rows / 2
+        } else {
+            segment.rows
+        };
+        require(OP, segment.y, y_needed, "segment.y")?;
     }
+    let (y2_ptrs, split_dims) = prepare_split_q_gate(OP, segments[0].rows, split_q_gate)?;
     require_dtype(OP, xq, DType::I8, "xq")?;
     require_dtype(OP, xs, DType::F32, "xs")?;
     require(OP, xq, blocks_per_row * 32, "xq")?;
@@ -2733,7 +2799,9 @@ pub fn quant_decode_table_dp4a_multi(
                 q_ptrs.as_ptr(),
                 s_ptrs.as_ptr(),
                 y_ptrs.as_ptr(),
+                y2_ptrs.as_ptr(),
                 row_counts.as_ptr(),
+                split_dims.as_ptr(),
                 formats.as_ptr(),
                 groups.as_ptr(),
                 count(OP, "n_segs", segments.len())?,
@@ -5549,6 +5617,202 @@ mod tests {
                 non_zero_q > n * rows / 4,
                 "discrimination: too few non-zeros"
             );
+        }
+    }
+
+    #[test]
+    fn quant_decode_table_and_k_split_q_gate_and_split_k_match_unsplit() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        // Cover both small row counts (triggering W=8 and W=2 split-K paths,
+        // where K4/K6 previously fell back to W=1 and W=2 could overflow smem)
+        // and wide row counts (multi-row kernel).
+        for &(heads, head_dim, cols) in
+            &[(2usize, 8usize, 4096usize), (4, 32, 2048), (16, 64, 2560)]
+        {
+            let rows = heads * 2 * head_dim;
+            let bpr = cols / 32;
+            let x: Vec<f32> = (0..cols)
+                .map(|i| (((i * 17 + 3) % 41) as f32 - 20.0) * 0.04)
+                .collect();
+            let d_x = cuda.alloc_from(&x).unwrap();
+            let mut xq = cuda.alloc_i8(bpr * 32).unwrap();
+            let mut xs = cuda.alloc_f32(bpr).unwrap();
+            quant_decode_quantize_x(&cuda, &mut xq, &mut xs, &d_x, cols, bpr).unwrap();
+
+            // 1. Nq4 table inline Q+gate split vs unsplit + manual deinterleave.
+            let group = 64usize;
+            let gpr = cols / group;
+            let nq_q: Vec<u8> = (0..rows * bpr * 16)
+                .map(|i| ((i * 37 + 13) & 0xff) as u8)
+                .collect();
+            let nq_s: Vec<u16> = (0..rows * gpr)
+                .map(|i| ((0.02 + ((i * 11) % 29) as f32 * 0.004).to_bits() >> 16) as u16)
+                .collect();
+            let d_nqq = cuda.alloc_u8(nq_q.len()).unwrap();
+            d_nqq.upload_bytes(&cuda, &nq_q).unwrap();
+            let d_nqs = cuda.alloc_f16(nq_s.len()).unwrap();
+            d_nqs.upload_u16(&cuda, &nq_s).unwrap();
+
+            let mut y_unsplit = cuda.alloc_f32(rows).unwrap();
+            quant_decode_table_dp4a_multi(
+                &cuda,
+                &mut [QuantTableSegment {
+                    q: &d_nqq,
+                    scales: &d_nqs,
+                    format: TableFormat::Nq4 { group },
+                    y: &mut y_unsplit,
+                    rows,
+                }],
+                &xq,
+                &xs,
+                cols,
+                bpr,
+            )
+            .unwrap();
+            let mut y_q = cuda.alloc_f32(rows / 2).unwrap();
+            let mut y_g = cuda.alloc_f32(rows / 2).unwrap();
+            quant_decode_table_dp4a_multi_split(
+                &cuda,
+                &mut [QuantTableSegment {
+                    q: &d_nqq,
+                    scales: &d_nqs,
+                    format: TableFormat::Nq4 { group },
+                    y: &mut y_q,
+                    rows,
+                }],
+                Some((&mut y_g, head_dim)),
+                &xq,
+                &xs,
+                cols,
+                bpr,
+            )
+            .unwrap();
+            let unsplit = download(&cuda, &y_unsplit, rows);
+            let got_q = download(&cuda, &y_q, rows / 2);
+            let got_g = download(&cuda, &y_g, rows / 2);
+            for h in 0..heads {
+                let q_want = &unsplit[h * 2 * head_dim..h * 2 * head_dim + head_dim];
+                let g_want = &unsplit[h * 2 * head_dim + head_dim..(h + 1) * 2 * head_dim];
+                assert_eq!(
+                    &got_q[h * head_dim..(h + 1) * head_dim],
+                    q_want,
+                    "nq4 split Q mismatch ({heads}x{head_dim}, cols={cols})"
+                );
+                assert_eq!(
+                    &got_g[h * head_dim..(h + 1) * head_dim],
+                    g_want,
+                    "nq4 split gate mismatch ({heads}x{head_dim}, cols={cols})"
+                );
+            }
+
+            // 2. K4 and K6 single + multi split vs unsplit (covers W=8 and W=2).
+            let pos_f32_to_f16 = |v: f32| -> u16 {
+                let b = v.to_bits();
+                let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
+                ((exp as u16) << 10) | (((b >> 13) & 0x3ff) as u16)
+            };
+            let super_blocks = bpr.div_ceil(8);
+            let sup: Vec<u16> = (0..rows * super_blocks)
+                .map(|i| pos_f32_to_f16(0.03 + ((i * 7) % 19) as f32 * 0.005))
+                .collect();
+            let sub: Vec<u8> = (0..rows * bpr).map(|i| ((i * 13) % 63 + 1) as u8).collect();
+            let d_sup = cuda.alloc_f16(sup.len()).unwrap();
+            d_sup.upload_u16(&cuda, &sup).unwrap();
+            let d_sub = cuda.alloc_u8(sub.len()).unwrap();
+            d_sub.upload_bytes(&cuda, &sub).unwrap();
+
+            for &(is_k6, bbytes) in &[(false, 16usize), (true, 24usize)] {
+                let kq: Vec<u8> = (0..rows * bpr * bbytes)
+                    .map(|i| ((i * 53 + 7) & 0xff) as u8)
+                    .collect();
+                let d_kq = cuda.alloc_u8(kq.len()).unwrap();
+                d_kq.upload_bytes(&cuda, &kq).unwrap();
+                let mut y_single = cuda.alloc_f32(rows).unwrap();
+                let mut y_q = cuda.alloc_f32(rows / 2).unwrap();
+                let mut y_g = cuda.alloc_f32(rows / 2).unwrap();
+                if is_k6 {
+                    quant_decode_k6_dp4a(
+                        &cuda,
+                        &d_kq,
+                        &d_sup,
+                        &d_sub,
+                        &xq,
+                        &xs,
+                        &mut y_single,
+                        rows,
+                        bpr,
+                        cols,
+                    )
+                    .unwrap();
+                    quant_decode_k6_dp4a_multi_split(
+                        &cuda,
+                        &mut [QuantK4Segment {
+                            q: &d_kq,
+                            super_scales: &d_sup,
+                            sub_scales: &d_sub,
+                            y: &mut y_q,
+                            rows,
+                        }],
+                        Some((&mut y_g, head_dim)),
+                        &xq,
+                        &xs,
+                        cols,
+                        bpr,
+                    )
+                    .unwrap();
+                } else {
+                    quant_decode_k4_dp4a(
+                        &cuda,
+                        &d_kq,
+                        &d_sup,
+                        &d_sub,
+                        &xq,
+                        &xs,
+                        &mut y_single,
+                        rows,
+                        bpr,
+                        cols,
+                    )
+                    .unwrap();
+                    quant_decode_k4_dp4a_multi_split(
+                        &cuda,
+                        &mut [QuantK4Segment {
+                            q: &d_kq,
+                            super_scales: &d_sup,
+                            sub_scales: &d_sub,
+                            y: &mut y_q,
+                            rows,
+                        }],
+                        Some((&mut y_g, head_dim)),
+                        &xq,
+                        &xs,
+                        cols,
+                        bpr,
+                    )
+                    .unwrap();
+                }
+                let unsplit = download(&cuda, &y_single, rows);
+                let got_q = download(&cuda, &y_q, rows / 2);
+                let got_g = download(&cuda, &y_g, rows / 2);
+                for h in 0..heads {
+                    let q_want = &unsplit[h * 2 * head_dim..h * 2 * head_dim + head_dim];
+                    let g_want = &unsplit[h * 2 * head_dim + head_dim..(h + 1) * 2 * head_dim];
+                    assert_eq!(
+                        &got_q[h * head_dim..(h + 1) * head_dim],
+                        q_want,
+                        "k{} split Q mismatch ({heads}x{head_dim}, cols={cols})",
+                        if is_k6 { 6 } else { 4 }
+                    );
+                    assert_eq!(
+                        &got_g[h * head_dim..(h + 1) * head_dim],
+                        g_want,
+                        "k{} split gate mismatch ({heads}x{head_dim}, cols={cols})",
+                        if is_k6 { 6 } else { 4 }
+                    );
+                }
+            }
         }
     }
 }

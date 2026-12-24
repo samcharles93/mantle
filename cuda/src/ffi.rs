@@ -715,7 +715,9 @@ unsafe extern "C" {
         sups: *const *const u16,
         subs: *const *const u8,
         ys: *const *mut f32,
+        y2s: *const *mut f32,
         rows: *const i32,
+        split_head_dims: *const i32,
         n_segs: i32,
         xq: *const i8,
         xs: *const f32,
@@ -744,7 +746,9 @@ unsafe extern "C" {
         sups: *const *const u16,
         subs: *const *const u8,
         ys: *const *mut f32,
+        y2s: *const *mut f32,
         rows: *const i32,
+        split_head_dims: *const i32,
         n_segs: i32,
         xq: *const i8,
         xs: *const f32,
@@ -758,7 +762,9 @@ unsafe extern "C" {
         qs: *const *const u8,
         scales_bf16: *const *const u16,
         ys: *const *mut f32,
+        y2s: *const *mut f32,
         rows: *const i32,
+        split_head_dims: *const i32,
         formats: *const i32,
         groups: *const i32,
         n_segs: i32,
@@ -3460,6 +3466,18 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaLmHeadScreenPackK6(
+        q: *const u8,
+        super_scales: *const u16,
+        sub_scales: *const u8,
+        n_rows: i32,
+        blocks_per_row: i32,
+        cols: i32,
+        wq: *mut c_void,
+        sc: *mut c_void,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaLmHeadScreenPackNq4(
         q: *const u8,
         scales: *const u16,
@@ -3502,6 +3520,25 @@ unsafe extern "C" {
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaLmHeadScreenTop1K4(
+        wq: *const c_void,
+        sc: *const c_void,
+        q: *const u8,
+        super_scales: *const u16,
+        sub_scales: *const u8,
+        xq: *const i8,
+        xs: *const f32,
+        n_rows: i32,
+        blocks_per_row: i32,
+        cols: i32,
+        logit_scale: f32,
+        softcap: f32,
+        emit_topk: i32,
+        cand_scratch: *mut c_void,
+        out_id: *mut i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaLmHeadScreenTop1K6(
         wq: *const c_void,
         sc: *const c_void,
         q: *const u8,

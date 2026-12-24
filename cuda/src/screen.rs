@@ -164,6 +164,60 @@ impl LmHeadScreen {
         Ok(screen)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn pack_k(
+        cuda: &Cuda,
+        op: &'static str,
+        block_bytes: usize,
+        q: &DeviceBuffer,
+        super_scales: &DeviceBuffer,
+        sub_scales: &DeviceBuffer,
+        rows: usize,
+        blocks_per_row: usize,
+        cols: usize,
+    ) -> Result<Self, CudaError> {
+        if blocks_per_row < cols / 32 {
+            return Err(CudaError::invalid(
+                op,
+                format!("blocks_per_row {blocks_per_row} too small for cols {cols}"),
+            ));
+        }
+        let super_blocks = blocks_per_row.div_ceil(8);
+        q.require_len(rows * blocks_per_row * block_bytes, op)?;
+        super_scales.require_len(rows * super_blocks, op)?;
+        sub_scales.require_len(rows * blocks_per_row, op)?;
+        if super_scales.dtype() != DType::F16 {
+            return Err(CudaError::invalid(
+                op,
+                format!("expected F16 super_scales, got {:?}", super_scales.dtype()),
+            ));
+        }
+        let q_ptr = q.u8_const(op)?;
+        let sup_ptr = super_scales.u16_const(op)?;
+        let sub_ptr = sub_scales.u8_const(op)?;
+        let screen = Self::allocate(cuda, rows, cols, op)?;
+        let launch = if block_bytes == 24 {
+            ffi::mantleCudaLmHeadScreenPackK6
+        } else {
+            ffi::mantleCudaLmHeadScreenPackK4
+        };
+        let code = unsafe {
+            launch(
+                q_ptr,
+                sup_ptr,
+                sub_ptr,
+                rows as i32,
+                blocks_per_row as i32,
+                cols as i32,
+                screen.wq.u8_ptr(op)?.cast::<c_void>(),
+                screen.sc.u8_ptr(op)?.cast::<c_void>(),
+                cuda.stream,
+            )
+        };
+        check(code, op)?;
+        Ok(screen)
+    }
+
     /// Packs a 2-bit proxy from a raw K4 output matrix.
     pub fn pack_k4(
         cuda: &Cuda,
@@ -174,42 +228,40 @@ impl LmHeadScreen {
         blocks_per_row: usize,
         cols: usize,
     ) -> Result<Self, CudaError> {
-        const OP: &str = "lm_head_screen_pack_k4";
-        if blocks_per_row < cols / 32 {
-            return Err(CudaError::invalid(
-                OP,
-                format!("blocks_per_row {blocks_per_row} too small for cols {cols}"),
-            ));
-        }
-        let super_blocks = blocks_per_row.div_ceil(8);
-        q.require_len(rows * blocks_per_row * 16, OP)?;
-        super_scales.require_len(rows * super_blocks, OP)?;
-        sub_scales.require_len(rows * blocks_per_row, OP)?;
-        if super_scales.dtype() != DType::F16 {
-            return Err(CudaError::invalid(
-                OP,
-                format!("expected F16 super_scales, got {:?}", super_scales.dtype()),
-            ));
-        }
-        let q_ptr = q.u8_const(OP)?;
-        let sup_ptr = super_scales.u16_const(OP)?;
-        let sub_ptr = sub_scales.u8_const(OP)?;
-        let screen = Self::allocate(cuda, rows, cols, OP)?;
-        let code = unsafe {
-            ffi::mantleCudaLmHeadScreenPackK4(
-                q_ptr,
-                sup_ptr,
-                sub_ptr,
-                rows as i32,
-                blocks_per_row as i32,
-                cols as i32,
-                screen.wq.u8_ptr(OP)?.cast::<c_void>(),
-                screen.sc.u8_ptr(OP)?.cast::<c_void>(),
-                cuda.stream,
-            )
-        };
-        check(code, OP)?;
-        Ok(screen)
+        Self::pack_k(
+            cuda,
+            "lm_head_screen_pack_k4",
+            16,
+            q,
+            super_scales,
+            sub_scales,
+            rows,
+            blocks_per_row,
+            cols,
+        )
+    }
+
+    /// Packs a 2-bit proxy from a raw K6 output matrix.
+    pub fn pack_k6(
+        cuda: &Cuda,
+        q: &DeviceBuffer,
+        super_scales: &DeviceBuffer,
+        sub_scales: &DeviceBuffer,
+        rows: usize,
+        blocks_per_row: usize,
+        cols: usize,
+    ) -> Result<Self, CudaError> {
+        Self::pack_k(
+            cuda,
+            "lm_head_screen_pack_k6",
+            24,
+            q,
+            super_scales,
+            sub_scales,
+            rows,
+            blocks_per_row,
+            cols,
+        )
     }
 
     /// Packs a 2-bit proxy from a raw NQ4 level-table output matrix.
@@ -363,6 +415,62 @@ impl LmHeadScreen {
         check(code, OP)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn screen_k(
+        &self,
+        cuda: &Cuda,
+        op: &'static str,
+        block_bytes: usize,
+        q: &DeviceBuffer,
+        super_scales: &DeviceBuffer,
+        sub_scales: &DeviceBuffer,
+        blocks_per_row: usize,
+        xq: &DeviceBuffer,
+        xs: &DeviceBuffer,
+        logit_scale: f32,
+        softcap: f32,
+        out_id: Option<&mut DeviceBuffer>,
+    ) -> Result<(), CudaError> {
+        let (xq_ptr, xs_ptr, out_ptr, emit_topk) =
+            self.validate_screen_common(op, xq, xs, logit_scale, out_id.as_deref())?;
+        let super_blocks = blocks_per_row.div_ceil(8);
+        q.require_len(self.rows * blocks_per_row * block_bytes, op)?;
+        super_scales.require_len(self.rows * super_blocks, op)?;
+        sub_scales.require_len(self.rows * blocks_per_row, op)?;
+        if super_scales.dtype() != DType::F16 {
+            return Err(CudaError::invalid(
+                op,
+                format!("expected F16 super_scales, got {:?}", super_scales.dtype()),
+            ));
+        }
+        let launch = if block_bytes == 24 {
+            ffi::mantleCudaLmHeadScreenTop1K6
+        } else {
+            ffi::mantleCudaLmHeadScreenTop1K4
+        };
+        let code = unsafe {
+            launch(
+                self.wq.u8_const(op)?.cast::<c_void>(),
+                self.sc.u8_const(op)?.cast::<c_void>(),
+                q.u8_const(op)?,
+                super_scales.u16_const(op)?,
+                sub_scales.u8_const(op)?,
+                xq_ptr,
+                xs_ptr,
+                self.rows as i32,
+                blocks_per_row as i32,
+                self.cols as i32,
+                logit_scale,
+                softcap,
+                emit_topk,
+                self.cand.u8_ptr(op)?.cast::<c_void>(),
+                out_ptr,
+                cuda.stream,
+            )
+        };
+        check(code, op)
+    }
+
     /// Screens and rescores a raw K4 output head (see [`Self::screen_q8`]).
     #[allow(clippy::too_many_arguments)]
     pub fn screen_k4(
@@ -378,40 +486,51 @@ impl LmHeadScreen {
         softcap: f32,
         out_id: Option<&mut DeviceBuffer>,
     ) -> Result<(), CudaError> {
-        const OP: &str = "lm_head_screen_top1_k4";
-        let (xq_ptr, xs_ptr, out_ptr, emit_topk) =
-            self.validate_screen_common(OP, xq, xs, logit_scale, out_id.as_deref())?;
-        let super_blocks = blocks_per_row.div_ceil(8);
-        q.require_len(self.rows * blocks_per_row * 16, OP)?;
-        super_scales.require_len(self.rows * super_blocks, OP)?;
-        sub_scales.require_len(self.rows * blocks_per_row, OP)?;
-        if super_scales.dtype() != DType::F16 {
-            return Err(CudaError::invalid(
-                OP,
-                format!("expected F16 super_scales, got {:?}", super_scales.dtype()),
-            ));
-        }
-        let code = unsafe {
-            ffi::mantleCudaLmHeadScreenTop1K4(
-                self.wq.u8_const(OP)?.cast::<c_void>(),
-                self.sc.u8_const(OP)?.cast::<c_void>(),
-                q.u8_const(OP)?,
-                super_scales.u16_const(OP)?,
-                sub_scales.u8_const(OP)?,
-                xq_ptr,
-                xs_ptr,
-                self.rows as i32,
-                blocks_per_row as i32,
-                self.cols as i32,
-                logit_scale,
-                softcap,
-                emit_topk,
-                self.cand.u8_ptr(OP)?.cast::<c_void>(),
-                out_ptr,
-                cuda.stream,
-            )
-        };
-        check(code, OP)
+        self.screen_k(
+            cuda,
+            "lm_head_screen_top1_k4",
+            16,
+            q,
+            super_scales,
+            sub_scales,
+            blocks_per_row,
+            xq,
+            xs,
+            logit_scale,
+            softcap,
+            out_id,
+        )
+    }
+
+    /// Screens and rescores a raw K6 output head (see [`Self::screen_q8`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn screen_k6(
+        &self,
+        cuda: &Cuda,
+        q: &DeviceBuffer,
+        super_scales: &DeviceBuffer,
+        sub_scales: &DeviceBuffer,
+        blocks_per_row: usize,
+        xq: &DeviceBuffer,
+        xs: &DeviceBuffer,
+        logit_scale: f32,
+        softcap: f32,
+        out_id: Option<&mut DeviceBuffer>,
+    ) -> Result<(), CudaError> {
+        self.screen_k(
+            cuda,
+            "lm_head_screen_top1_k6",
+            24,
+            q,
+            super_scales,
+            sub_scales,
+            blocks_per_row,
+            xq,
+            xs,
+            logit_scale,
+            softcap,
+            out_id,
+        )
     }
 
     /// Screens and rescores a raw NQ4 output head (see [`Self::screen_q8`]).
@@ -1085,5 +1204,79 @@ mod tests {
                 "true top-16 row {top_id} missing from screened candidates"
             );
         }
+    }
+
+    #[test]
+    fn screen_k6_matches_full_dp4a_argmax() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let rows: usize = 1537;
+        let cols: usize = 512;
+        let blocks = cols / 32;
+        let super_blocks = blocks.div_ceil(8);
+        let mut rng = 0x6006_cafeu64;
+
+        let mut q_host = vec![0u8; rows * blocks * 24];
+        for b in &mut q_host {
+            *b = (lcg_next(&mut rng) >> 24) as u8;
+        }
+        let mut sup_host = vec![0u16; rows * super_blocks];
+        for s in &mut sup_host {
+            *s = f32_to_f16_bits(0.02 + 0.08 * lcg_f32(&mut rng).abs());
+        }
+        let mut sub_host = vec![0u8; rows * blocks];
+        for s in &mut sub_host {
+            *s = ((lcg_next(&mut rng) % 63) + 1) as u8;
+        }
+        let mut x_host = vec![0.0f32; cols];
+        for v in &mut x_host {
+            *v = lcg_f32(&mut rng);
+        }
+
+        let q_dev = alloc_u8_from(&cuda, &q_host).unwrap();
+        let sup_dev = alloc_f16_from(&cuda, &sup_host).unwrap();
+        let sub_dev = alloc_u8_from(&cuda, &sub_host).unwrap();
+        let (_x_dev, xq, xs) = upload_x_quant(&cuda, &x_host).unwrap();
+
+        let screen =
+            LmHeadScreen::pack_k6(&cuda, &q_dev, &sup_dev, &sub_dev, rows, blocks, cols).unwrap();
+
+        let mut y_ref = cuda.alloc_f32(rows).unwrap();
+        let mut ref_idx = cuda.alloc_i32(1).unwrap();
+        let mut scr_idx = cuda.alloc_i32(1).unwrap();
+        crate::quant_decode_k6_dp4a(
+            &cuda, &q_dev, &sup_dev, &sub_dev, &xq, &xs, &mut y_ref, rows, blocks, cols,
+        )
+        .unwrap();
+        argmax_into_n(&cuda, &y_ref, rows, &mut ref_idx).unwrap();
+        screen
+            .screen_k6(
+                &cuda,
+                &q_dev,
+                &sup_dev,
+                &sub_dev,
+                blocks,
+                &xq,
+                &xs,
+                1.0,
+                0.0,
+                Some(&mut scr_idx),
+            )
+            .unwrap();
+
+        let mut ref_id = [0i32; 1];
+        let mut scr_id = [0i32; 1];
+        ref_idx.download_i32(&cuda, &mut ref_id).unwrap();
+        scr_idx.download_i32(&cuda, &mut scr_id).unwrap();
+        assert_eq!(scr_id[0], ref_id[0]);
+
+        screen
+            .screen_k6(
+                &cuda, &q_dev, &sup_dev, &sub_dev, blocks, &xq, &xs, 1.0, 0.0, None,
+            )
+            .unwrap();
+        let cands = screen.download_topk(&cuda).unwrap();
+        assert!(cands.iter().any(|&(id, _)| id == ref_id[0] as usize));
     }
 }

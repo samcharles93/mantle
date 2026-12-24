@@ -588,7 +588,13 @@ pub(super) fn planned_qsa_bytes(
         .checked_mul(qsa.head_dim)
         .and_then(|v| v.checked_mul(4))
         .ok_or_else(overflow)?;
-    let round = |b: usize| b.div_ceil(granule).checked_mul(granule);
+    let round = |b: usize| {
+        if b >= granule {
+            b.div_ceil(granule).checked_mul(granule)
+        } else {
+            Some(b)
+        }
+    };
     round(tail_bytes)
         .and_then(|t| t.checked_add(round(blocks_bytes)?))
         .ok_or_else(overflow)
@@ -669,7 +675,12 @@ fn planned_kv_rounded(
             .iter()
             .filter(|&&bytes| bytes > 0)
             .try_fold(0usize, |sum, &bytes| {
-                sum.checked_add(bytes.div_ceil(granule).checked_mul(granule)?)
+                let rounded = if bytes >= granule {
+                    bytes.div_ceil(granule).checked_mul(granule)?
+                } else {
+                    bytes
+                };
+                sum.checked_add(rounded)
             })
             .ok_or_else(overflow)?;
         let mut bytes = per_side.checked_mul(2).ok_or_else(overflow)?;
