@@ -16,12 +16,11 @@ use crate::error::{McfError, Result};
 use crate::fp::{bf16_from_f32, bf16_to_f32};
 use crate::gptq::HessianFactor;
 use crate::le;
-use crate::parallel;
 use crate::quant_encode::check_encode_shape;
 use crate::quant_payload::{
-    QUANT_BLOCK_SIZE, SliceCalibration, align64, checked_add, checked_mul, to_usize,
+    QUANT_BLOCK_SIZE, SliceCalibration, align64, checked_add, checked_mul, encode_stacked_chunks,
+    to_usize,
 };
-use rayon::prelude::*;
 
 const TQ_BASE: u16 = 0x00A0;
 
@@ -356,54 +355,34 @@ where
     let mut payload = vec![0u8; to_usize(layout.total_bytes)?];
     let scale_len = to_usize(layout.scale_bytes)?;
     let data_off = to_usize(layout.data_off)?;
-    let (scales, data) = payload.split_at_mut(data_off);
-    let scales = &mut scales[..scale_len];
     let groups = to_usize(layout.groups_per_row)?;
     let supers = to_usize(layout.supers_per_row)?;
     let group = group as usize;
-    if experts == 1 {
-        let chunk = parallel::chunk_len(rows);
-        scales
-            .par_chunks_mut(chunk * groups * 2)
-            .zip(data.par_chunks_mut(chunk * supers * TQ_SUPER_BYTES))
-            .enumerate()
-            .try_for_each(|(chunk_index, (scale_slice, data_slice))| -> Result<()> {
-                let chunk_rows = scale_slice.len() / (groups * 2);
-                let row0 = chunk_index * chunk;
-                let calibration = slice(0)?;
-                encode_tq_rows(
-                    &src[row0 * cols..(row0 + chunk_rows) * cols],
-                    chunk_rows,
-                    cols,
-                    group,
-                    groups,
-                    supers,
-                    &calibration,
-                    scale_slice,
-                    data_slice,
-                )
-            })?;
-    } else {
-        scales
-            .par_chunks_mut(rows_per_expert * groups * 2)
-            .zip(data.par_chunks_mut(rows_per_expert * supers * TQ_SUPER_BYTES))
-            .enumerate()
-            .try_for_each(|(expert, (scale_slice, data_slice))| -> Result<()> {
-                let calibration = slice(expert)?;
-                let start = expert * rows_per_expert * cols;
-                encode_tq_rows(
-                    &src[start..start + rows_per_expert * cols],
-                    rows_per_expert,
-                    cols,
-                    group,
-                    groups,
-                    supers,
-                    &calibration,
-                    scale_slice,
-                    data_slice,
-                )
-            })?;
-    }
+    encode_stacked_chunks(
+        src,
+        experts,
+        rows_per_expert,
+        cols,
+        groups,
+        supers * TQ_SUPER_BYTES,
+        &mut payload,
+        scale_len,
+        data_off,
+        slice,
+        |src, rows, calibration, scales, data| {
+            encode_tq_rows(
+                src,
+                rows,
+                cols,
+                group,
+                groups,
+                supers,
+                calibration,
+                scales,
+                data,
+            )
+        },
+    )?;
     Ok((dtype, payload))
 }
 

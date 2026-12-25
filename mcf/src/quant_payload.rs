@@ -5,7 +5,9 @@ use std::borrow::Cow;
 use crate::dtype::DType;
 use crate::error::{McfError, Result};
 use crate::gptq::HessianFactor;
+use crate::parallel;
 use crate::quantinfo::QuantDomain;
+use rayon::prelude::*;
 
 /// Whether `dtype` is a quantized dtype accepted for rank-3 stacked expert
 /// weights.
@@ -21,6 +23,66 @@ pub struct SliceCalibration<'a> {
     /// during the slice callback.
     pub own_importance: Option<Vec<f32>>,
     pub factor: Option<Cow<'a, HessianFactor>>,
+}
+
+/// Encodes a rank-3 quantized payload slice by slice, running `encode_rows`
+/// over each expert in parallel, or over row chunks of the single expert
+/// when `experts == 1`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_stacked_chunks<'a, F, E>(
+    src: &[f32],
+    experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    groups: usize,
+    data_bytes_per_row: usize,
+    payload: &mut [u8],
+    scale_bytes: usize,
+    data_off: usize,
+    slice: F,
+    encode_rows: E,
+) -> Result<()>
+where
+    F: Fn(usize) -> Result<SliceCalibration<'a>> + Sync,
+    E: Fn(&[f32], usize, &SliceCalibration<'_>, &mut [u8], &mut [u8]) -> Result<()> + Sync,
+{
+    let (scales, data) = payload.split_at_mut(data_off);
+    let scales = &mut scales[..scale_bytes];
+    if experts == 1 {
+        let chunk = parallel::chunk_len(rows_per_expert);
+        scales
+            .par_chunks_mut(chunk * groups * 2)
+            .zip(data.par_chunks_mut(chunk * data_bytes_per_row))
+            .enumerate()
+            .try_for_each(|(chunk_index, (scale_slice, data_slice))| -> Result<()> {
+                let chunk_rows = scale_slice.len() / (groups * 2);
+                let row0 = chunk_index * chunk;
+                let calibration = slice(0)?;
+                encode_rows(
+                    &src[row0 * cols..(row0 + chunk_rows) * cols],
+                    chunk_rows,
+                    &calibration,
+                    scale_slice,
+                    data_slice,
+                )
+            })
+    } else {
+        scales
+            .par_chunks_mut(rows_per_expert * groups * 2)
+            .zip(data.par_chunks_mut(rows_per_expert * data_bytes_per_row))
+            .enumerate()
+            .try_for_each(|(expert, (scale_slice, data_slice))| -> Result<()> {
+                let calibration = slice(expert)?;
+                let start = expert * rows_per_expert * cols;
+                encode_rows(
+                    &src[start..start + rows_per_expert * cols],
+                    rows_per_expert,
+                    &calibration,
+                    scale_slice,
+                    data_slice,
+                )
+            })
+    }
 }
 
 /// Elements per scale block.
