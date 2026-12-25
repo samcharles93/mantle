@@ -21,6 +21,11 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
+/// Converts a tokenizer id to a backend index, rejecting negative values.
+pub fn token_id(id: i32) -> Result<u32, String> {
+    u32::try_from(id).map_err(|_| format!("token id {id} is negative"))
+}
+
 /// Outcome of one externally driven prompt-lookup step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LookupAdvance {
@@ -1544,6 +1549,17 @@ impl<M: Model, D: Decoder> Generator<M, D> {
 mod tests {
     use super::*;
     use mantle_decoding::sampler::{SamplerConfig, SplitMix64};
+
+    #[test]
+    fn token_ids_are_unsigned_and_negative_ids_are_named() {
+        assert_eq!(token_id(0), Ok(0));
+        assert_eq!(token_id(i32::MAX), Ok(i32::MAX as u32));
+        assert_eq!(token_id(-1), Err("token id -1 is negative".to_string()));
+        assert_eq!(
+            token_id(i32::MIN),
+            Err(format!("token id {} is negative", i32::MIN))
+        );
+    }
 
     struct FakeModel {
         seq: Vec<Vec<f32>>,

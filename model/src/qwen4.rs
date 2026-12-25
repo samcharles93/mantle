@@ -5,7 +5,7 @@
 //! from the config and the per-layer geometry the loader resolved.
 
 use crate::arch::HFConfig;
-use crate::inventory::{LayerGeometry, TensorInventory, TensorWidth};
+use crate::inventory::{LayerGeometry, TensorInventory, TensorWidth, is_mlp_expert_tensor};
 use crate::modelspec::{ArchNames, BlockSource, MixerNames};
 
 fn as_u64(value: i64) -> u64 {
@@ -470,7 +470,7 @@ impl TensorInventory for Qwen4Inventory {
     }
 
     fn is_expert_tensor(&self, _cfg: &HFConfig, name: &str) -> bool {
-        name.contains(".mlp.experts.")
+        is_mlp_expert_tensor(name)
     }
 }
 

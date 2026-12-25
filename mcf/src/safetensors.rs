@@ -13,17 +13,13 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use crate::error::{McfError, Result};
+use crate::error::{Result, import_error as err};
 
 /// The shard index file name in a sharded checkpoint directory.
 pub const SAFETENSORS_INDEX_FILE: &str = "model.safetensors.index.json";
 
 const MAX_HEADER_SIZE: u64 = 256 << 20;
 const MAX_INDEX_JSON_SIZE: u64 = 64 << 20;
-
-fn err(message: impl Into<String>) -> McfError {
-    McfError::Import(message.into())
-}
 
 /// One tensor's header entry, with absolute file offsets.
 #[derive(Clone, Debug, PartialEq, Eq)]

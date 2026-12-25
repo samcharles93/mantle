@@ -528,7 +528,7 @@ impl InklingModel {
     /// Lowers the context limit; never raises it. See
     /// [`crate::forward::Model::limit_context`].
     pub(crate) fn limit_context(&mut self, context: usize) {
-        self.instance.max_context = self.instance.max_context.min(context.max(1));
+        self.instance.limit_context(context);
     }
 
     pub fn checkpoint(&mut self) {

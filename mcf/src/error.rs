@@ -30,6 +30,10 @@ pub enum McfError {
     Io(io::Error),
 }
 
+pub(crate) fn import_error(message: impl Into<String>) -> McfError {
+    McfError::Import(message.into())
+}
+
 impl fmt::Display for McfError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -75,3 +79,15 @@ impl From<std::str::Utf8Error> for McfError {
 
 /// Result alias used throughout the crate.
 pub type Result<T> = std::result::Result<T, McfError>;
+
+#[cfg(test)]
+mod tests {
+    use super::{McfError, import_error};
+
+    #[test]
+    fn import_error_preserves_its_variant_and_message() {
+        let error = import_error(String::from("bad tensor"));
+        assert!(matches!(&error, McfError::Import(message) if message == "bad tensor"));
+        assert_eq!(error.to_string(), "bad tensor");
+    }
+}

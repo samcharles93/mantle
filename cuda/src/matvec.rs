@@ -4,7 +4,7 @@
 
 use crate::ffi;
 use crate::profile::{Cost, Op, span};
-use crate::{Cuda, CudaError, DType, DeviceBuffer, check, count, dim};
+use crate::{Cuda, CudaError, DType, DeviceBuffer, check, count, dim, require};
 
 /// Activation fused into a multi-segment quantized matvec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,22 +51,6 @@ pub struct QuantK4Segment<'a> {
     pub y: &'a mut DeviceBuffer,
     /// Rows in this segment.
     pub rows: usize,
-}
-
-fn require(
-    operation: &'static str,
-    buffer: &DeviceBuffer,
-    needed: usize,
-    name: &'static str,
-) -> Result<(), CudaError> {
-    let got = buffer.len;
-    if got < needed {
-        return Err(CudaError::invalid(
-            operation,
-            format!("{name} holds {got} elements, kernel needs {needed}"),
-        ));
-    }
-    Ok(())
 }
 
 fn require_dtype(

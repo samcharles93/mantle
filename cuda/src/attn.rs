@@ -3,23 +3,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use crate::ffi;
-use crate::{Cuda, CudaError, DType, DeviceBuffer, check, dim};
-
-fn require(
-    operation: &'static str,
-    buffer: &DeviceBuffer,
-    needed: usize,
-    name: &'static str,
-) -> Result<(), CudaError> {
-    let got = buffer.len;
-    if got < needed {
-        return Err(CudaError::invalid(
-            operation,
-            format!("{name} holds {got} elements, kernel needs {needed}"),
-        ));
-    }
-    Ok(())
-}
+use crate::{Cuda, CudaError, DType, DeviceBuffer, check, dim, require, require_typed};
 
 pub(crate) fn require_f16(
     operation: &'static str,
@@ -27,13 +11,7 @@ pub(crate) fn require_f16(
     needed: usize,
     name: &'static str,
 ) -> Result<(), CudaError> {
-    if buffer.dtype() != crate::DType::F16 {
-        return Err(CudaError::invalid(
-            operation,
-            format!("{name} must be an f16 buffer, got {:?}", buffer.dtype()),
-        ));
-    }
-    require(operation, buffer, needed, name)
+    require_typed(operation, buffer, needed, DType::F16, name, "an f16 buffer")
 }
 
 fn require_i8(
@@ -42,13 +20,7 @@ fn require_i8(
     needed: usize,
     name: &'static str,
 ) -> Result<(), CudaError> {
-    if buffer.dtype() != crate::DType::I8 {
-        return Err(CudaError::invalid(
-            operation,
-            format!("{name} must be an i8 buffer, got {:?}", buffer.dtype()),
-        ));
-    }
-    require(operation, buffer, needed, name)
+    require_typed(operation, buffer, needed, DType::I8, name, "an i8 buffer")
 }
 
 fn require_u8(
@@ -57,13 +29,7 @@ fn require_u8(
     needed: usize,
     name: &'static str,
 ) -> Result<(), CudaError> {
-    if buffer.dtype() != crate::DType::U8 {
-        return Err(CudaError::invalid(
-            operation,
-            format!("{name} must be a u8 buffer, got {:?}", buffer.dtype()),
-        ));
-    }
-    require(operation, buffer, needed, name)
+    require_typed(operation, buffer, needed, DType::U8, name, "a u8 buffer")
 }
 
 fn check_fp4_head_dim(operation: &'static str, head_dim: usize) -> Result<i32, CudaError> {
@@ -109,13 +75,7 @@ pub(crate) fn require_f32(
     needed: usize,
     name: &'static str,
 ) -> Result<(), CudaError> {
-    if buffer.dtype() != crate::DType::F32 {
-        return Err(CudaError::invalid(
-            operation,
-            format!("{name} must be an f32 buffer, got {:?}", buffer.dtype()),
-        ));
-    }
-    require(operation, buffer, needed, name)
+    require_typed(operation, buffer, needed, DType::F32, name, "an f32 buffer")
 }
 
 fn check_rope_dims(

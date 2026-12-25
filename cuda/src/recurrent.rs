@@ -4,23 +4,7 @@
 
 use crate::ffi;
 use crate::fused::{QuantTarget, quant_target_ptrs};
-use crate::{Cuda, CudaError, DeviceBuffer, check, count, dim};
-
-fn require(
-    operation: &'static str,
-    buffer: &DeviceBuffer,
-    needed: usize,
-    name: &'static str,
-) -> Result<(), CudaError> {
-    let got = buffer.len;
-    if got < needed {
-        return Err(CudaError::invalid(
-            operation,
-            format!("{name} holds {got} elements, kernel needs {needed}"),
-        ));
-    }
-    Ok(())
-}
+use crate::{Cuda, CudaError, DeviceBuffer, check, count, dim, require, require_typed};
 
 fn require_i32(
     operation: &'static str,
@@ -28,13 +12,14 @@ fn require_i32(
     needed: usize,
     name: &'static str,
 ) -> Result<(), CudaError> {
-    if buffer.dtype() != crate::DType::I32 {
-        return Err(CudaError::invalid(
-            operation,
-            format!("{name} must be an i32 buffer, got {:?}", buffer.dtype()),
-        ));
-    }
-    require(operation, buffer, needed, name)
+    require_typed(
+        operation,
+        buffer,
+        needed,
+        crate::DType::I32,
+        name,
+        "an i32 buffer",
+    )
 }
 
 fn require_u64(
@@ -43,13 +28,14 @@ fn require_u64(
     needed: usize,
     name: &'static str,
 ) -> Result<(), CudaError> {
-    if buffer.dtype() != crate::DType::U64 {
-        return Err(CudaError::invalid(
-            operation,
-            format!("{name} must be a u64 buffer, got {:?}", buffer.dtype()),
-        ));
-    }
-    require(operation, buffer, needed, name)
+    require_typed(
+        operation,
+        buffer,
+        needed,
+        crate::DType::U64,
+        name,
+        "a u64 buffer",
+    )
 }
 
 /// Asynchronously zeroes every byte of a device `f32` buffer on `cuda`'s stream.

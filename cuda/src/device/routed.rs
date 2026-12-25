@@ -493,12 +493,7 @@ impl MoeBatchScratch {
 
 impl Drop for MoeBatchScratch {
     fn drop(&mut self) {
-        if self.host_h2d_pending {
-            if let Some(event) = &self.host_h2d_event {
-                let _ = event.synchronize();
-            }
-            self.host_h2d_pending = false;
-        }
+        drop_pending_h2d(self.host_h2d_event.as_ref(), &mut self.host_h2d_pending);
     }
 }
 

@@ -1627,13 +1627,13 @@ mod avx2 {
     use core::arch::x86_64::*;
 
     #[inline(always)]
-    unsafe fn load_i8x16_as_i16(p: *const i8) -> __m256i {
+    pub(super) unsafe fn load_i8x16_as_i16(p: *const i8) -> __m256i {
         // SAFETY: the caller guarantees 16 readable bytes at `p`.
         unsafe { _mm256_cvtepi8_epi16(_mm_loadu_si128(p as *const __m128i)) }
     }
 
     #[inline(always)]
-    unsafe fn load_i16x16(p: *const i16) -> __m256i {
+    pub(super) unsafe fn load_i16x16(p: *const i16) -> __m256i {
         // SAFETY: the caller guarantees 16 readable i16 at `p`.
         unsafe { _mm256_loadu_si256(p as *const __m256i) }
     }
@@ -2855,6 +2855,8 @@ mod vnni {
     use core::arch::asm;
     use core::arch::x86_64::*;
 
+    use super::avx2::{load_i8x16_as_i16, load_i16x16};
+
     /// Defines a wrapper around one VNNI instruction in its VEX encoding.
     ///
     /// Rust's `_mm256_dpwssd_epi32` and `_mm256_dpbusd_epi32` lower to the EVEX
@@ -2890,18 +2892,6 @@ mod vnni {
     vex_vnni!(dpwssd, "vpdpwssd");
     // Accumulates unsigned-byte by signed-byte products.
     vex_vnni!(dpbusd, "vpdpbusd");
-
-    #[inline(always)]
-    unsafe fn load_i8x16_as_i16(p: *const i8) -> __m256i {
-        // SAFETY: the caller guarantees 16 readable bytes at `p`.
-        unsafe { _mm256_cvtepi8_epi16(_mm_loadu_si128(p as *const __m128i)) }
-    }
-
-    #[inline(always)]
-    unsafe fn load_i16x16(p: *const i16) -> __m256i {
-        // SAFETY: the caller guarantees 16 readable i16 at `p`.
-        unsafe { _mm256_loadu_si256(p as *const __m256i) }
-    }
 
     /// Same per-lane integer result as the AVX2 path: `vpdpwssd` accumulates the
     /// two pairwise products into one i32 lane, exactly what adding the two
@@ -3712,6 +3702,43 @@ mod tests {
                 want += i32::from(q[b * BLOCK + i]) * i32::from(x[b * BLOCK + i]);
             }
             assert_eq!(got[b], want, "block {b}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_and_vnni_block_dots_match_scalar_on_unaligned_inputs() {
+        let features = super::cpu::features();
+        if !features.avx2 {
+            return;
+        }
+        let blocks = 7;
+        let mut q_storage = pattern_q(blocks * BLOCK + 1);
+        let mut x_storage = pattern_x(blocks * BLOCK + 1);
+        q_storage[1] = i8::MIN;
+        q_storage[2] = i8::MAX;
+        x_storage[1] = i16::MIN;
+        x_storage[2] = i16::MAX;
+        let q = &q_storage[1..];
+        let x = &x_storage[1..];
+        let want = (0..blocks)
+            .map(|b| {
+                (0..BLOCK)
+                    .map(|i| i32::from(q[b * BLOCK + i]) * i32::from(x[b * BLOCK + i]))
+                    .sum::<i32>()
+            })
+            .collect::<Vec<_>>();
+
+        let mut avx2_got = vec![0i32; blocks];
+        // SAFETY: AVX2 was detected and both slices cover `blocks * BLOCK` elements.
+        unsafe { super::avx2::dot_blocks(q, x, &mut avx2_got) };
+        assert_eq!(avx2_got, want, "AVX2");
+
+        if features.avxvnni {
+            let mut vnni_got = vec![0i32; blocks];
+            // SAFETY: AVX-VNNI implies AVX2 here, and both slices cover every block.
+            unsafe { super::vnni::dot_blocks(q, x, &mut vnni_got) };
+            assert_eq!(vnni_got, want, "AVX-VNNI");
         }
     }
 

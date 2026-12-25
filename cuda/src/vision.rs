@@ -3,23 +3,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use crate::ffi;
-use crate::{Cuda, CudaError, DType, DeviceBuffer, check, dim};
-
-fn require(
-    operation: &'static str,
-    buffer: &DeviceBuffer,
-    needed: usize,
-    name: &'static str,
-) -> Result<(), CudaError> {
-    let got = buffer.len;
-    if got < needed {
-        return Err(CudaError::invalid(
-            operation,
-            format!("{name} holds {got} elements, kernel needs {needed}"),
-        ));
-    }
-    Ok(())
-}
+use crate::{Cuda, CudaError, DType, DeviceBuffer, check, dim, require, require_typed};
 
 pub(crate) fn require_i32(
     operation: &'static str,
@@ -27,13 +11,7 @@ pub(crate) fn require_i32(
     needed: usize,
     name: &'static str,
 ) -> Result<(), CudaError> {
-    if buffer.dtype() != DType::I32 {
-        return Err(CudaError::invalid(
-            operation,
-            format!("{name} must be an i32 buffer, got {:?}", buffer.dtype()),
-        ));
-    }
-    require(operation, buffer, needed, name)
+    require_typed(operation, buffer, needed, DType::I32, name, "an i32 buffer")
 }
 
 /// Applies axial 2D RoPE: `x` is `[n, heads, head_dim]`, `cos_t`/`sin_t` are

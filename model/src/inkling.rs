@@ -14,7 +14,7 @@
 //! per-attention-type overrides.
 
 use crate::arch::{HFConfig, MtpHFConfig};
-use crate::inventory::{LayerGeometry, TensorInventory, TensorWidth};
+use crate::inventory::{LayerGeometry, TensorInventory, TensorWidth, is_mlp_expert_tensor};
 
 fn as_usize(value: i64) -> usize {
     usize::try_from(value).unwrap_or(0)
@@ -272,7 +272,7 @@ impl TensorInventory for InklingInventory {
     }
 
     fn is_expert_tensor(&self, _cfg: &HFConfig, name: &str) -> bool {
-        name.contains(".mlp.experts.")
+        is_mlp_expert_tensor(name)
     }
 }
 

@@ -194,6 +194,15 @@ use crate::{
     supports_fused_out_gate_quant,
 };
 
+fn drop_pending_h2d(event: Option<&StreamEvent>, pending: &mut bool) {
+    if *pending {
+        if let Some(event) = event {
+            let _ = event.synchronize();
+        }
+        *pending = false;
+    }
+}
+
 /// Errors from device loading and decoding.
 #[derive(Debug)]
 pub enum DeviceError {

@@ -12,6 +12,7 @@
 
 use std::fmt;
 
+use mantle_model::arch::is_full_attention_layer_type;
 use mantle_model::{HFConfig, ProcessorConfig};
 use mantle_ops::activations::gelu_tanh_exact;
 use mantle_ops::attention::{EncoderAttentionGeometry, EncoderAttentionInputs, encoder_attention};
@@ -141,9 +142,7 @@ impl VisionConfig {
     /// Whether layer `index` attends, as opposed to running a gated
     /// depthwise convolution.
     fn is_attention(&self, index: usize) -> bool {
-        self.layer_types
-            .get(index)
-            .is_some_and(|kind| kind == "full_attention")
+        is_full_attention_layer_type(&self.layer_types, index)
     }
 }
 

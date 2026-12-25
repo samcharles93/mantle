@@ -260,10 +260,7 @@ struct HostDenseBufs {
 
 impl Drop for HostDenseBufs {
     fn drop(&mut self) {
-        if self.h2d_pending {
-            let _ = self.h2d_event.synchronize();
-            self.h2d_pending = false;
-        }
+        drop_pending_h2d(Some(&self.h2d_event), &mut self.h2d_pending);
     }
 }
 

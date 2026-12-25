@@ -1916,6 +1916,12 @@ impl Instance {
         Ok(())
     }
 
+    /// Lowers the context limit; never raises it. The caches grow in pages as
+    /// positions arrive, so a lower limit bounds them without reallocating.
+    pub(crate) fn limit_context(&mut self, context: usize) {
+        self.max_context = self.max_context.min(context.max(1));
+    }
+
     /// Build the cos/sin tables for the full context. The loader leaves them
     /// uninitialised, so the caller decides when the memory is worth it.
     pub fn precompute_rope_tables(&self) -> RopeTables {

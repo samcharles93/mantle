@@ -4,6 +4,7 @@
 //! top-level config yields the default config. These tests pin that behaviour
 //! plus the merge/default precedence rules that the corpus does not reach.
 
+use mantle_model::arch::is_full_attention_layer_type;
 use mantle_model::{ModelError, RopeParams, detect_arch, has_moe, load_hf_config_bytes};
 
 #[test]
@@ -883,4 +884,20 @@ fn multi_tower_vision_fields_and_top_level_mrope_preserve_defaults_on_null() {
     let rs = cfg.rope_scaling.as_ref().expect("rope_scaling");
     assert!(rs.mrope_section.is_empty());
     assert!(!rs.mrope_interleaved);
+}
+
+#[test]
+fn full_attention_lookup_uses_the_normalized_layer_type() {
+    let layer_types = vec!["conv".to_string(), "full_attention".to_string()];
+    assert!(!is_full_attention_layer_type(&layer_types, 0));
+    assert!(is_full_attention_layer_type(&layer_types, 1));
+    assert!(!is_full_attention_layer_type(&layer_types, 2));
+
+    let cfg = mantle_model::HFConfig {
+        layer_types,
+        ..mantle_model::HFConfig::default()
+    };
+    assert!(!cfg.is_full_attention_layer(0));
+    assert!(cfg.is_full_attention_layer(1));
+    assert!(!cfg.is_full_attention_layer(2));
 }

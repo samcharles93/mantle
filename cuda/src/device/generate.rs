@@ -3,14 +3,10 @@
 //! they drive the CPU forward.
 
 use mantle_engine::generate::{
-    Model, SpeculateNext, SpeculateOracle, SpeculativeDraft, Speculator, accept_block,
+    Model, SpeculateNext, SpeculateOracle, SpeculativeDraft, Speculator, accept_block, token_id,
 };
 
 use super::{DeviceError, DeviceModel};
-
-fn token_id(id: i32) -> Result<u32, String> {
-    u32::try_from(id).map_err(|_| format!("token id {id} is negative"))
-}
 
 struct DraftSetup {
     pos: usize,

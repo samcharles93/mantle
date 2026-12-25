@@ -70,3 +70,20 @@ fn every_tiny_fixture_refuses_a_prompt_past_its_context_limit() {
         );
     }
 }
+
+#[test]
+fn every_tiny_fixture_lowers_context_without_raising_it() {
+    for (name, path) in fixtures() {
+        let mut runner = load_runner(&path);
+        let max = runner.instance().max_context;
+
+        runner.limit_context(0);
+        assert_eq!(runner.instance().max_context, 1, "{name}: zero clamps");
+        runner.limit_context(max);
+        assert_eq!(
+            runner.instance().max_context,
+            1,
+            "{name}: a later limit cannot raise"
+        );
+    }
+}

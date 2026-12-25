@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 
 use crate::dtype::DType;
-use crate::error::{McfError, Result};
+use crate::error::{Result, import_error as err};
 use crate::fp::{bf16_from_f32, bf16_to_f32, fp16_to_f32};
 use crate::gq::{encode_gq_payload, gq_dtype};
 
@@ -28,10 +28,6 @@ pub const CT_GIDX_SUFFIX: &str = ".weight_g_idx";
 
 const MIN_BITS: usize = 2;
 const MAX_BITS: usize = 8;
-
-fn err(message: impl Into<String>) -> McfError {
-    McfError::Import(message.into())
-}
 
 /// The validated weight scheme of a compressed-tensors checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]

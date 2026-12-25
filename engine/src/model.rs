@@ -124,6 +124,10 @@ impl MatBacking {
             Self::Owned(data) => data,
         }
     }
+
+    fn bytes_in(&self, range: Range<usize>) -> &[u8] {
+        &self.bytes()[range]
+    }
 }
 
 /// A weight matrix backed by the model mapping or an owned payload.
@@ -491,7 +495,7 @@ impl Mat {
     }
 
     pub fn raw(&self) -> &[u8] {
-        &self.backing.bytes()[self.range.clone()]
+        self.backing.bytes_in(self.range.clone())
     }
 
     /// The underlying memory mapping and payload byte range when this matrix is
@@ -786,7 +790,7 @@ impl NativeExpertMat {
     }
 
     pub fn raw(&self) -> &[u8] {
-        &self.backing.bytes()[self.range.clone()]
+        self.backing.bytes_in(self.range.clone())
     }
 
     /// Returns `(codes, scales, factor)` for `expert`, or `None` if `expert`
@@ -1316,6 +1320,16 @@ mod tests {
         let err = ModelFile::map(&path).err().expect("mismatched dense size");
         assert!(err.to_string().contains("size mismatch"), "{err}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn owned_raw_views_read_only_their_payload_range() {
+        let payload = (0..32u8).collect::<Vec<_>>();
+        let mat = Mat::from_owned(2, 4, DType::F32, payload.clone()).expect("owned mat");
+        assert_eq!(mat.raw(), payload.as_slice());
+
+        let second = mat.slice_rows(1, 2).expect("second row");
+        assert_eq!(second.raw(), &payload[16..]);
     }
 
     #[test]

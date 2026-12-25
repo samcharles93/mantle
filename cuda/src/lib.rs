@@ -2341,6 +2341,39 @@ impl SharedEvent {
     }
 }
 
+pub(crate) fn require(
+    operation: &'static str,
+    buffer: &DeviceBuffer,
+    needed: usize,
+    name: &'static str,
+) -> Result<(), CudaError> {
+    let got = buffer.len;
+    if got < needed {
+        return Err(CudaError::invalid(
+            operation,
+            format!("{name} holds {got} elements, kernel needs {needed}"),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn require_typed(
+    operation: &'static str,
+    buffer: &DeviceBuffer,
+    needed: usize,
+    dtype: DType,
+    name: &'static str,
+    expected: &'static str,
+) -> Result<(), CudaError> {
+    if buffer.dtype() != dtype {
+        return Err(CudaError::invalid(
+            operation,
+            format!("{name} must be {expected}, got {:?}", buffer.dtype()),
+        ));
+    }
+    require(operation, buffer, needed, name)
+}
+
 /// Converts a host length to a positive CUDA `int` dimension.
 pub(crate) fn dim(
     operation: &'static str,
@@ -2467,7 +2500,46 @@ pub fn round_bf16(cuda: &Cuda, data: &mut DeviceBuffer) -> Result<(), CudaError>
 
 #[cfg(test)]
 mod tests {
-    use super::{Cuda, PinnedBuffer, StreamEvent};
+    use super::{Cuda, DType, DeviceBuffer, PinnedBuffer, StreamEvent, require, require_typed};
+
+    #[test]
+    fn buffer_validation_preserves_error_messages() {
+        let buffer = DeviceBuffer {
+            pointer: std::ptr::null_mut(),
+            len: 2,
+            dtype: DType::F16,
+        };
+
+        let error = require("validate", &buffer, 3, "weights").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "validate: weights holds 2 elements, kernel needs 3"
+        );
+        let error = require_typed(
+            "validate",
+            &buffer,
+            2,
+            DType::F32,
+            "weights",
+            "an f32 buffer",
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "validate: weights must be an f32 buffer, got F16"
+        );
+        assert!(
+            require_typed(
+                "validate",
+                &buffer,
+                2,
+                DType::F16,
+                "weights",
+                "an f16 buffer",
+            )
+            .is_ok()
+        );
+    }
 
     #[test]
     fn pinned_buffer_alloc_slice_and_async_round_trip() {

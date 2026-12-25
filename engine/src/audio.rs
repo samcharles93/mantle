@@ -21,6 +21,7 @@ use std::fmt;
 
 use mantle_audio::FeatureExtractorConfig;
 pub use mantle_audio::{SAMPLE_RATE, decode_wav};
+use mantle_model::arch::is_full_attention_layer_type;
 use mantle_model::{HFConfig, ProcessorConfig};
 use mantle_ops::activations::exact_silu;
 use mantle_ops::attention::{
@@ -108,9 +109,7 @@ impl AudioConfig {
     /// Whether layer `index` attends, as opposed to running a short
     /// convolution.
     fn is_attention(&self, index: usize) -> bool {
-        self.layer_types
-            .get(index)
-            .is_some_and(|kind| kind == "full_attention")
+        is_full_attention_layer_type(&self.layer_types, index)
     }
 }
 

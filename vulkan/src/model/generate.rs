@@ -1,13 +1,9 @@
 //! `mantle_engine::generate::Model` implementation for `VulkanModel`.
 
-use mantle_engine::generate::Model;
+use mantle_engine::generate::{Model, token_id};
 
 use super::VulkanModel;
 use crate::error::VulkanError;
-
-fn token_id(id: i32) -> Result<u32, String> {
-    u32::try_from(id).map_err(|_| format!("token id {id} is negative"))
-}
 
 impl Model for VulkanModel {
     fn forward_token(&mut self, id: i32) -> Result<Vec<f32>, String> {

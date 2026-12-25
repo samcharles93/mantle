@@ -1379,6 +1379,13 @@ pub fn is_inkling2_loop_config(cfg: &HFConfig) -> bool {
     text(&cfg.model_type) || cfg.architectures.iter().any(|arch| text(arch))
 }
 
+/// True when `layer` names full attention in a normalized layer-type list.
+pub fn is_full_attention_layer_type(layer_types: &[String], layer: usize) -> bool {
+    layer_types
+        .get(layer)
+        .is_some_and(|kind| kind == "full_attention")
+}
+
 impl HFConfig {
     fn as_usize(value: i64) -> usize {
         usize::try_from(value).unwrap_or(0)
@@ -1400,9 +1407,7 @@ impl HFConfig {
     /// types differently are normalised to `full_attention` and
     /// `sliding_attention` at load.
     pub fn is_full_attention_layer(&self, layer: usize) -> bool {
-        self.layer_types
-            .get(layer)
-            .is_some_and(|kind| kind == "full_attention")
+        is_full_attention_layer_type(&self.layer_types, layer)
     }
 }
 

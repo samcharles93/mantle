@@ -1103,7 +1103,7 @@ impl Model {
     /// Lowers the context limit; never raises it. The caches grow in pages as
     /// positions arrive, so a lower limit bounds them without reallocating.
     pub(crate) fn limit_context(&mut self, context: usize) {
-        self.instance.max_context = self.instance.max_context.min(context.max(1));
+        self.instance.limit_context(context);
         if let Some(lp) = &mut self.latent_loop {
             lp.limit_context(&self.instance);
         }

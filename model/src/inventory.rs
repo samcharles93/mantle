@@ -72,6 +72,10 @@ pub trait TensorInventory: Send + Sync {
     }
 }
 
+pub(crate) fn is_mlp_expert_tensor(name: &str) -> bool {
+    name.contains(".mlp.experts.")
+}
+
 /// True for the companion tensors `mantle pack` folds into a native expert
 /// payload. A container that still carries them is malformed for the loader.
 pub fn is_expert_companion(name: &str) -> bool {
@@ -92,4 +96,24 @@ pub(crate) fn checked_dim_mul(arch: &str, a: u64, b: u64, what: &str) -> Result<
 pub(crate) fn checked_dim_add(arch: &str, a: u64, b: u64, what: &str) -> Result<u64, String> {
     a.checked_add(b)
         .ok_or_else(|| format!("{arch}: {what} dimension overflow ({a} + {b})"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_mlp_expert_tensor;
+
+    #[test]
+    fn mlp_expert_names_require_the_namespace_component() {
+        assert!(is_mlp_expert_tensor(
+            "model.llm.layers.0.mlp.experts.w13_weight"
+        ));
+        assert!(is_mlp_expert_tensor(
+            "mtp.layers.0.mlp.experts.gate_up_proj"
+        ));
+        assert!(!is_mlp_expert_tensor("model.llm.layers.0.mlp.experts"));
+        assert!(!is_mlp_expert_tensor(
+            "model.llm.layers.0.mlp.experts_extra.weight"
+        ));
+        assert!(!is_mlp_expert_tensor("layers.0.experts.0.w1.weight"));
+    }
 }
