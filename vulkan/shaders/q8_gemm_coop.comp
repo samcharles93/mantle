@@ -6,7 +6,11 @@
 
 // Cooperative Matrix Q8 GEMM (16x16x16 FP16 tensor cores): C[M, N] = A[M, K] * dequant(B_q8)^T[N, K].
 
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#ifndef SG_SIZE
+#define SG_SIZE 32
+#endif
+
+layout(local_size_x = 4 * SG_SIZE, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Params {
     uint m;
@@ -35,8 +39,8 @@ float read_f16(uint idx_u16) {
     do {                                                                                           \
         coopMatStore((ACC), Cs_w[wid], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);               \
         subgroupBarrier();                                                                         \
-        for (uint e = 0u; e < 8u; e++) {                                                           \
-            uint idx = lane + e * 32u;                                                             \
+        for (uint e = 0u; e < 256u / SG_SIZE; e++) {                                               \
+            uint idx = lane + e * SG_SIZE;                                                         \
             uint gm = (CM) + (idx >> 4u);                                                          \
             uint gn = (CN) + (idx & 15u);                                                          \
             if (gm < params.m && gn < params.n) {                                                  \
@@ -53,8 +57,8 @@ float read_f16(uint idx_u16) {
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    uint wid = tid >> 5u;
-    uint lane = tid & 31u;
+    uint wid = tid / SG_SIZE;
+    uint lane = tid % SG_SIZE;
     uint warp_m = wid >> 1u;
     uint warp_n = wid & 1u;
 
@@ -78,8 +82,8 @@ void main() {
     for (uint k0 = 0u; k0 < params.k; k0 += 32u) {
         uint blk = k0 >> 5u;
         // 8 threads per row, 16 rows per pass * 4 passes = 64 rows; each thread loads 4 elements.
-        for (uint e = 0u; e < 4u; e++) {
-            uint pid = tid + e * 128u;
+        for (uint e = 0u; e < 512u / (4u * SG_SIZE); e++) {
+            uint pid = tid + e * (4u * SG_SIZE);
             uint r = pid >> 3u;
             uint sub = pid & 7u;
             uint kc = sub * 4u;

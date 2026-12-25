@@ -1,4 +1,7 @@
 #version 450
+#ifdef MANTLE_DOT_PRODUCT
+#extension GL_EXT_integer_dot_product : enable
+#endif
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
 // Fused decode (batch == 1) direct on-disk MCF K4 gate + up GEMV + SiLU/GELU.
@@ -70,6 +73,34 @@ int snibble(uint v, uint k) {
     return (n << 28) >> 28;
 }
 
+#ifdef MANTLE_DOT_PRODUCT
+int dot8_i4_i8(uint packed, uint x0, uint x1) {
+    int p = int(packed);
+    int n0 = bitfieldExtract(p, 0, 4);
+    int n1 = bitfieldExtract(p, 4, 4);
+    int n2 = bitfieldExtract(p, 8, 4);
+    int n3 = bitfieldExtract(p, 12, 4);
+    int n4 = bitfieldExtract(p, 16, 4);
+    int n5 = bitfieldExtract(p, 20, 4);
+    int n6 = bitfieldExtract(p, 24, 4);
+    int n7 = bitfieldExtract(p, 28, 4);
+    int w0 = (n0 & 0xFF) | ((n1 & 0xFF) << 8) | ((n2 & 0xFF) << 16) | ((n3 & 0xFF) << 24);
+    int w1 = (n4 & 0xFF) | ((n5 & 0xFF) << 8) | ((n6 & 0xFF) << 16) | ((n7 & 0xFF) << 24);
+    return dotPacked4x8EXT(w0, int(x0)) + dotPacked4x8EXT(w1, int(x1));
+}
+#else
+int dot8_i4_i8(uint packed, uint x0, uint x1) {
+    return snibble(packed, 0u) * sbyte(x0, 0u)
+         + snibble(packed, 1u) * sbyte(x0, 1u)
+         + snibble(packed, 2u) * sbyte(x0, 2u)
+         + snibble(packed, 3u) * sbyte(x0, 3u)
+         + snibble(packed, 4u) * sbyte(x1, 0u)
+         + snibble(packed, 5u) * sbyte(x1, 1u)
+         + snibble(packed, 6u) * sbyte(x1, 2u)
+         + snibble(packed, 7u) * sbyte(x1, 3u);
+}
+#endif
+
 float apply_act(float g, float u, uint act_type) {
     if (act_type == 0u) {
         return (g / (1.0 + exp(-g))) * u;
@@ -105,27 +136,11 @@ void main() {
                 uint x0 = xq[qbase];
                 uint x1 = xq[qbase + 1u];
                 float xsc = xs[b];
-                int xb0 = sbyte(x0, 0u);
-                int xb1 = sbyte(x0, 1u);
-                int xb2 = sbyte(x0, 2u);
-                int xb3 = sbyte(x0, 3u);
-                int xb4 = sbyte(x1, 0u);
-                int xb5 = sbyte(x1, 1u);
-                int xb6 = sbyte(x1, 2u);
-                int xb7 = sbyte(x1, 3u);
-
                 float sup_g = read_f16_g(row_sup_base + (b >> 3u));
                 uint u6_g = read_u8_g(row_sub_base + b) & 0x3Fu;
                 if (sup_g != 0.0 && u6_g != 0u) {
                     uint pg = w_gate[row_data_u32 + b * 4u + lane_word];
-                    int idot_g = snibble(pg, 0u) * xb0
-                               + snibble(pg, 1u) * xb1
-                               + snibble(pg, 2u) * xb2
-                               + snibble(pg, 3u) * xb3
-                               + snibble(pg, 4u) * xb4
-                               + snibble(pg, 5u) * xb5
-                               + snibble(pg, 6u) * xb6
-                               + snibble(pg, 7u) * xb7;
+                    int idot_g = dot8_i4_i8(pg, x0, x1);
                     float ws_g = sup_g * (float(u6_g) / 32.0);
                     sum_g += float(idot_g) * ws_g * xsc;
                 }
@@ -134,14 +149,7 @@ void main() {
                 uint u6_u = read_u8_u(row_sub_base + b) & 0x3Fu;
                 if (sup_u != 0.0 && u6_u != 0u) {
                     uint pu = w_up[row_data_u32 + b * 4u + lane_word];
-                    int idot_u = snibble(pu, 0u) * xb0
-                               + snibble(pu, 1u) * xb1
-                               + snibble(pu, 2u) * xb2
-                               + snibble(pu, 3u) * xb3
-                               + snibble(pu, 4u) * xb4
-                               + snibble(pu, 5u) * xb5
-                               + snibble(pu, 6u) * xb6
-                               + snibble(pu, 7u) * xb7;
+                    int idot_u = dot8_i4_i8(pu, x0, x1);
                     float ws_u = sup_u * (float(u6_u) / 32.0);
                     sum_u += float(idot_u) * ws_u * xsc;
                 }

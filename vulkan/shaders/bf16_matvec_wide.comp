@@ -1,8 +1,9 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
 
-// Wide vectorized 128-bit BF16 GEMV: 1 row per workgroup (4 subgroups = 128 threads).
-// Collaboratively reduces K across 128 threads and combines via s_sg[4] with 1 barrier.
+// Wide vectorized 128-bit BF16 GEMV: 1 row per workgroup (128 threads).
+// Collaboratively reduces K across 128 threads and combines subgroup partials with 1 barrier.
 // Requires cols and stride_elems to be multiples of 8 (stride_u32 multiple of 4).
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -26,7 +27,7 @@ layout(std430, binding = 2) buffer Output {
     float dst[];
 };
 
-shared float s_sg[4];
+shared float s_sg[128];
 
 float dot_bf16_uvec4(uvec4 wu, vec4 x0, vec4 x1) {
     vec4 w0 = vec4(
@@ -51,8 +52,8 @@ void main() {
     }
 
     uint tid = gl_LocalInvocationID.x;
-    uint sg = tid >> 5u;
-    uint lane = tid & 31u;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
 
     uint stride_u4 = params.stride_u32 >> 2u;
     uint n_u4 = params.cols >> 3u;
@@ -84,7 +85,10 @@ void main() {
     barrier();
 
     if (tid == 0u) {
-        float total = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3];
+        float total = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; i++) {
+            total += s_sg[i];
+        }
         if (params.accumulate != 0u) {
             dst[row] += total;
         } else {

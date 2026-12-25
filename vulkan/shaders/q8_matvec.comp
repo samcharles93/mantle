@@ -1,4 +1,7 @@
 #version 450
+#ifdef MANTLE_DOT_PRODUCT
+#extension GL_EXT_integer_dot_product : enable
+#endif
 
 // Portable Vulkan 1.1 MCF Q8 GEMV (4 rows per workgroup, 32 threads per row).
 
@@ -40,20 +43,30 @@ int sbyte(uint v, uint k) {
     return (b << 24) >> 24;
 }
 
+#ifdef MANTLE_DOT_PRODUCT
+int dot4_i8(uint a, uint b) {
+    return dotPacked4x8EXT(int(a), int(b));
+}
+#else
 int dot4_i8(uint a, uint b) {
     return sbyte(a, 0u) * sbyte(b, 0u)
          + sbyte(a, 1u) * sbyte(b, 1u)
          + sbyte(a, 2u) * sbyte(b, 2u)
          + sbyte(a, 3u) * sbyte(b, 3u);
 }
+#endif
 
 void main() {
     uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     uint sg = gl_LocalInvocationID.x >> 5u;
     uint lane = gl_LocalInvocationID.x & 31u;
-    uint row = wg * 4u + sg;
-    if (row >= params.rows) {
+    if (params.rows == 0u) {
         return;
+    }
+    uint row = wg * 4u + sg;
+    bool valid = row < params.rows;
+    if (!valid) {
+        row = params.rows - 1u;
     }
 
     uint bpr = params.blocks_per_row;
@@ -84,7 +97,7 @@ void main() {
         barrier();
     }
 
-    if (lane == 0u) {
+    if (valid && lane == 0u) {
         float total = s_partial[sg][0];
         if (params.accumulate != 0u) {
             dst[row] += total;

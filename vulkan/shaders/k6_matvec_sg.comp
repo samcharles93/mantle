@@ -1,7 +1,11 @@
 #version 450
+#ifdef MANTLE_DOT_PRODUCT
+#extension GL_EXT_integer_dot_product : enable
+#endif
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
 
-// Subgroup-accelerated direct on-disk MCF K6 GEMV.
+// Subgroup-accelerated direct on-disk MCF K6 GEMV: one row per subgroup.
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -46,11 +50,31 @@ int sbyte(uint v, uint k) {
     return (b << 24) >> 24;
 }
 
+#ifdef MANTLE_DOT_PRODUCT
+int dot4_i6_i8(uint word, uint xv) {
+    int q0 = bitfieldExtract(int(word), 0, 6);
+    int q1 = bitfieldExtract(int(word), 6, 6);
+    int q2 = bitfieldExtract(int(word), 12, 6);
+    int q3 = bitfieldExtract(int(word), 18, 6);
+    int packed = (q0 & 0xFF) | ((q1 & 0xFF) << 8) | ((q2 & 0xFF) << 16) | ((q3 & 0xFF) << 24);
+    return dotPacked4x8EXT(packed, int(xv));
+}
+#else
+int dot4_i6_i8(uint word, uint xv) {
+    int q0 = (int(word & 0x3Fu) << 26) >> 26;
+    int q1 = (int((word >> 6u) & 0x3Fu) << 26) >> 26;
+    int q2 = (int((word >> 12u) & 0x3Fu) << 26) >> 26;
+    int q3 = (int((word >> 18u) & 0x3Fu) << 26) >> 26;
+    return q0 * sbyte(xv, 0u) + q1 * sbyte(xv, 1u)
+         + q2 * sbyte(xv, 2u) + q3 * sbyte(xv, 3u);
+}
+#endif
+
 void main() {
     uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-    uint sg = gl_LocalInvocationID.x >> 5u;
-    uint lane = gl_LocalInvocationID.x & 31u;
-    uint row = wg * 4u + sg;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint row = wg * gl_NumSubgroups + sg;
     if (row >= params.rows) {
         return;
     }
@@ -65,7 +89,8 @@ void main() {
     uint lane_t = lane & 7u;
 
     float sum = 0.0;
-    for (uint b0 = 0u; b0 < bpr; b0 += 4u) {
+    uint bstep = gl_SubgroupSize >> 3u;
+    for (uint b0 = 0u; b0 < bpr; b0 += bstep) {
         uint b = b0 + lane_blk;
         if (b < bpr) {
             float sup = read_f16(row_sup_base + (b >> 3u));
@@ -75,15 +100,8 @@ void main() {
                 uint word = read_u8(base)
                           | (read_u8(base + 1u) << 8u)
                           | (read_u8(base + 2u) << 16u);
-                int q0 = (int(word & 0x3Fu) << 26) >> 26;
-                int q1 = (int((word >> 6u) & 0x3Fu) << 26) >> 26;
-                int q2 = (int((word >> 12u) & 0x3Fu) << 26) >> 26;
-                int q3 = (int((word >> 18u) & 0x3Fu) << 26) >> 26;
                 uint xv = xq[b * 8u + lane_t];
-                int idot = q0 * sbyte(xv, 0u)
-                         + q1 * sbyte(xv, 1u)
-                         + q2 * sbyte(xv, 2u)
-                         + q3 * sbyte(xv, 3u);
+                int idot = dot4_i6_i8(word, xv);
                 float ws = sup * (float(u6) / 32.0);
                 sum += float(idot) * ws * xs[b];
             }

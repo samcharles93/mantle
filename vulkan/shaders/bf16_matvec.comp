@@ -31,9 +31,13 @@ void main() {
     uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     uint sg = gl_LocalInvocationID.x >> 5u;
     uint lane = gl_LocalInvocationID.x & 31u;
-    uint row = wg * 4u + sg;
-    if (row >= params.rows) {
+    if (params.rows == 0u) {
         return;
+    }
+    uint row = wg * 4u + sg;
+    bool valid = row < params.rows;
+    if (!valid) {
+        row = params.rows - 1u;
     }
 
     uint base = row * params.stride_u32;
@@ -86,7 +90,7 @@ void main() {
         total = s_partial[sg][0];
     }
 
-    if (lane == 0u) {
+    if (valid && lane == 0u) {
         if (params.accumulate != 0u) {
             dst[row] += total;
         } else {

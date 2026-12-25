@@ -1,7 +1,11 @@
 #version 450
+#ifdef MANTLE_DOT_PRODUCT
+#extension GL_EXT_integer_dot_product : enable
+#endif
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
 
-// Subgroup-accelerated direct on-disk MCF Q8 GEMV: 4 rows per workgroup.
+// Subgroup-accelerated direct on-disk MCF Q8 GEMV: one row per subgroup.
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -34,6 +38,11 @@ float read_f16(uint idx_u16) {
     return unpackHalf2x16(bits).x;
 }
 
+#ifdef MANTLE_DOT_PRODUCT
+int dot4_i8(uint a, uint b) {
+    return dotPacked4x8EXT(int(a), int(b));
+}
+#else
 int dot4_i8(uint a, uint b) {
     int ia = int(a);
     int ib = int(b);
@@ -42,12 +51,13 @@ int dot4_i8(uint a, uint b) {
          + bitfieldExtract(ia, 16, 8) * bitfieldExtract(ib, 16, 8)
          + bitfieldExtract(ia, 24, 8) * bitfieldExtract(ib, 24, 8);
 }
+#endif
 
 void main() {
     uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-    uint sg = gl_LocalInvocationID.x >> 5u;
-    uint lane = gl_LocalInvocationID.x & 31u;
-    uint row = wg * 4u + sg;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint row = wg * gl_NumSubgroups + sg;
     if (row >= params.rows) {
         return;
     }
@@ -60,7 +70,8 @@ void main() {
     uint lane_word = lane & 7u;
 
     float sum = 0.0;
-    for (uint b0 = 0u; b0 < bpr; b0 += 4u) {
+    uint bstep = gl_SubgroupSize >> 3u;
+    for (uint b0 = 0u; b0 < bpr; b0 += bstep) {
         uint b = b0 + lane_blk;
         if (b < bpr) {
             float ws = read_f16(row_scale_base + b);

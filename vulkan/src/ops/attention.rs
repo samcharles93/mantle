@@ -128,7 +128,10 @@ pub fn attn_decode(
     };
     let ks = k_scales.unwrap_or(k_data);
     let vs = v_scales.unwrap_or(v_data);
-    let pipe_name = if dev.caps.subgroup_arithmetic && dev.caps.subgroup_size == 32 {
+    let attn_sg = dev.caps.subgroup_arithmetic
+        && matches!(dev.caps.subgroup_size, 8 | 16 | 32 | 64)
+        && 4 * dev.caps.subgroup_size <= dev.caps.max_workgroup_invocations;
+    let pipe_name = if attn_sg {
         match (is_q8, head_dim) {
             (false, 64) => "attn_decode_f16_d64",
             (false, 128) => "attn_decode_f16_d128",
@@ -141,9 +144,10 @@ pub fn attn_decode(
     } else {
         "attn_decode"
     };
+    let pipe = reg.get(pipe_name).or_else(|_| reg.get("attn_decode"))?;
     cmd.dispatch(
         dev,
-        reg.get(pipe_name)?,
+        pipe,
         &[q, k_data, ks, v_data, vs, dst, partial_ml, partial_acc],
         push_bytes(&p),
         [n_heads, num_splits, 1],

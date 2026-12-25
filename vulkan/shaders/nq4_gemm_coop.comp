@@ -6,7 +6,11 @@
 
 // Cooperative Matrix NQ4 GEMM (16x16x16 FP16 tensor cores): C[M, N] = A[M, K] * dequant(B_nq4)^T[N, K].
 
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#ifndef SG_SIZE
+#define SG_SIZE 32
+#endif
+
+layout(local_size_x = 4 * SG_SIZE, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Params {
     uint m;
@@ -42,8 +46,8 @@ float read_bf16(uint idx_u16) {
     do {                                                                                           \
         coopMatStore((ACC), Cs_w[wid], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);               \
         subgroupBarrier();                                                                         \
-        for (uint e = 0u; e < 8u; e++) {                                                           \
-            uint idx = lane + e * 32u;                                                             \
+        for (uint e = 0u; e < 256u / SG_SIZE; e++) {                                               \
+            uint idx = lane + e * SG_SIZE;                                                         \
             uint gm = (CM) + (idx >> 4u);                                                          \
             uint gn = (CN) + (idx & 15u);                                                          \
             if (gm < params.m && gn < params.n) {                                                  \
@@ -60,8 +64,8 @@ float read_bf16(uint idx_u16) {
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    uint wid = tid >> 5u;
-    uint lane = tid & 31u;
+    uint wid = tid / SG_SIZE;
+    uint lane = tid % SG_SIZE;
     uint warp_m = wid >> 1u;
     uint warp_n = wid & 1u;
 
@@ -85,8 +89,8 @@ void main() {
 
     for (uint k0 = 0u; k0 < params.k; k0 += 32u) {
         uint blk = k0 >> 5u;
-        for (uint e = 0u; e < 8u; e++) {
-            uint pid = tid + e * 128u;
+        for (uint e = 0u; e < 1024u / (4u * SG_SIZE); e++) {
+            uint pid = tid + e * (4u * SG_SIZE);
             uint r = pid >> 4u;
             uint kc = (pid & 15u) * 2u;
             uint gk = k0 + kc;
@@ -98,8 +102,8 @@ void main() {
             As[s_off + 1u] = float16_t(clamp(a1, -65504.0, 65504.0));
         }
 
-        for (uint e = 0u; e < 2u; e++) {
-            uint pid = tid + e * 128u;
+        for (uint e = 0u; e < 256u / (4u * SG_SIZE); e++) {
+            uint pid = tid + e * (4u * SG_SIZE);
             uint r = pid >> 2u;
             uint sub = pid & 3u;
             uint kc = sub * 8u;

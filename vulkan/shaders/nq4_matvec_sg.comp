@@ -1,7 +1,11 @@
 #version 450
+#ifdef MANTLE_DOT_PRODUCT
+#extension GL_EXT_integer_dot_product : enable
+#endif
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
 
-// Subgroup-accelerated direct on-disk MCF NQ4 GEMV: 4 rows per workgroup.
+// Subgroup-accelerated direct on-disk MCF NQ4 GEMV: one row per subgroup.
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -41,6 +45,21 @@ float read_bf16(uint idx_u16) {
     return uintBitsToFloat(bits << 16u);
 }
 
+#ifdef MANTLE_DOT_PRODUCT
+int dot8_nq4_i8(uint packed, uint x0, uint x1) {
+    int l0 = NQ4_LEVELS[packed & 0xFu];
+    int l1 = NQ4_LEVELS[(packed >> 4u) & 0xFu];
+    int l2 = NQ4_LEVELS[(packed >> 8u) & 0xFu];
+    int l3 = NQ4_LEVELS[(packed >> 12u) & 0xFu];
+    int l4 = NQ4_LEVELS[(packed >> 16u) & 0xFu];
+    int l5 = NQ4_LEVELS[(packed >> 20u) & 0xFu];
+    int l6 = NQ4_LEVELS[(packed >> 24u) & 0xFu];
+    int l7 = NQ4_LEVELS[(packed >> 28u) & 0xFu];
+    int w0 = (l0 & 0xFF) | ((l1 & 0xFF) << 8) | ((l2 & 0xFF) << 16) | ((l3 & 0xFF) << 24);
+    int w1 = (l4 & 0xFF) | ((l5 & 0xFF) << 8) | ((l6 & 0xFF) << 16) | ((l7 & 0xFF) << 24);
+    return dotPacked4x8EXT(w0, int(x0)) + dotPacked4x8EXT(w1, int(x1));
+}
+#else
 int dot8_nq4_i8(uint packed, uint x0, uint x1) {
     int ix0 = int(x0);
     int ix1 = int(x1);
@@ -53,12 +72,13 @@ int dot8_nq4_i8(uint packed, uint x0, uint x1) {
          + NQ4_LEVELS[bitfieldExtract(packed, 24, 4)] * bitfieldExtract(ix1, 16, 8)
          + NQ4_LEVELS[bitfieldExtract(packed, 28, 4)] * bitfieldExtract(ix1, 24, 8);
 }
+#endif
 
 void main() {
     uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-    uint sg = gl_LocalInvocationID.x >> 5u;
-    uint lane = gl_LocalInvocationID.x & 31u;
-    uint row = wg * 4u + sg;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint row = wg * gl_NumSubgroups + sg;
     if (row >= params.rows) {
         return;
     }
@@ -71,7 +91,8 @@ void main() {
     uint lane_word = lane & 3u;
 
     float sum = 0.0;
-    for (uint b0 = 0u; b0 < bpr; b0 += 8u) {
+    uint bstep = gl_SubgroupSize >> 2u;
+    for (uint b0 = 0u; b0 < bpr; b0 += bstep) {
         uint b = b0 + lane_blk;
         if (b < bpr) {
             float ws = read_bf16(row_scale_base + (b / params.group_blocks));

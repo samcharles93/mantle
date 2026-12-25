@@ -1,8 +1,12 @@
 #version 450
+#ifdef MANTLE_DOT_PRODUCT
+#extension GL_EXT_integer_dot_product : enable
+#endif
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
 
-// Wide direct on-disk MCF Q8 GEMV: 1 row per workgroup (4 subgroups = 128 threads).
-// 4 subgroups stride blocks_per_row by 16 (8 threads per block) and combine via s_sg[4].
+// Wide direct on-disk MCF Q8 GEMV: 1 row per workgroup (128 threads).
+// Threads stride blocks_per_row by 16 (8 threads per block); subgroup partials combine via s_sg.
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -29,7 +33,7 @@ layout(std430, binding = 3) buffer Output {
     float dst[];
 };
 
-shared float s_sg[4];
+shared float s_sg[128];
 
 float read_f16(uint idx_u16) {
     uint word = w[idx_u16 >> 1u];
@@ -37,6 +41,11 @@ float read_f16(uint idx_u16) {
     return unpackHalf2x16(bits).x;
 }
 
+#ifdef MANTLE_DOT_PRODUCT
+int dot4_i8(uint a, uint b) {
+    return dotPacked4x8EXT(int(a), int(b));
+}
+#else
 int dot4_i8(uint a, uint b) {
     int ia = int(a);
     int ib = int(b);
@@ -45,6 +54,7 @@ int dot4_i8(uint a, uint b) {
          + bitfieldExtract(ia, 16, 8) * bitfieldExtract(ib, 16, 8)
          + bitfieldExtract(ia, 24, 8) * bitfieldExtract(ib, 24, 8);
 }
+#endif
 
 void main() {
     uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
@@ -53,8 +63,8 @@ void main() {
     }
 
     uint tid = gl_LocalInvocationID.x;
-    uint sg = tid >> 5u;
-    uint lane = tid & 31u;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
 
     uint bpr = params.blocks_per_row;
     uint row_scale_base = row * bpr;
@@ -82,7 +92,10 @@ void main() {
     barrier();
 
     if (tid == 0u) {
-        float total = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3];
+        float total = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; i++) {
+            total += s_sg[i];
+        }
         if (params.accumulate != 0u) {
             dst[row] += total;
         } else {

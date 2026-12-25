@@ -1,4 +1,7 @@
 #version 450
+#ifdef MANTLE_DOT_PRODUCT
+#extension GL_EXT_integer_dot_product : enable
+#endif
 
 // Portable Vulkan 1.1 direct on-disk MCF NQ4 GEMV.
 
@@ -47,13 +50,44 @@ int sbyte(uint v, uint k) {
     return (b << 24) >> 24;
 }
 
+#ifdef MANTLE_DOT_PRODUCT
+int dot8_nq4_i8(uint packed, uint x0, uint x1) {
+    int l0 = NQ4_LEVELS[packed & 0xFu];
+    int l1 = NQ4_LEVELS[(packed >> 4u) & 0xFu];
+    int l2 = NQ4_LEVELS[(packed >> 8u) & 0xFu];
+    int l3 = NQ4_LEVELS[(packed >> 12u) & 0xFu];
+    int l4 = NQ4_LEVELS[(packed >> 16u) & 0xFu];
+    int l5 = NQ4_LEVELS[(packed >> 20u) & 0xFu];
+    int l6 = NQ4_LEVELS[(packed >> 24u) & 0xFu];
+    int l7 = NQ4_LEVELS[(packed >> 28u) & 0xFu];
+    int w0 = (l0 & 0xFF) | ((l1 & 0xFF) << 8) | ((l2 & 0xFF) << 16) | ((l3 & 0xFF) << 24);
+    int w1 = (l4 & 0xFF) | ((l5 & 0xFF) << 8) | ((l6 & 0xFF) << 16) | ((l7 & 0xFF) << 24);
+    return dotPacked4x8EXT(w0, int(x0)) + dotPacked4x8EXT(w1, int(x1));
+}
+#else
+int dot8_nq4_i8(uint packed, uint x0, uint x1) {
+    return NQ4_LEVELS[packed & 0xFu] * sbyte(x0, 0u)
+         + NQ4_LEVELS[(packed >> 4u) & 0xFu] * sbyte(x0, 1u)
+         + NQ4_LEVELS[(packed >> 8u) & 0xFu] * sbyte(x0, 2u)
+         + NQ4_LEVELS[(packed >> 12u) & 0xFu] * sbyte(x0, 3u)
+         + NQ4_LEVELS[(packed >> 16u) & 0xFu] * sbyte(x1, 0u)
+         + NQ4_LEVELS[(packed >> 20u) & 0xFu] * sbyte(x1, 1u)
+         + NQ4_LEVELS[(packed >> 24u) & 0xFu] * sbyte(x1, 2u)
+         + NQ4_LEVELS[(packed >> 28u) & 0xFu] * sbyte(x1, 3u);
+}
+#endif
+
 void main() {
     uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     uint sg = gl_LocalInvocationID.x >> 5u;
     uint lane = gl_LocalInvocationID.x & 31u;
-    uint row = wg * 4u + sg;
-    if (row >= params.rows) {
+    if (params.rows == 0u) {
         return;
+    }
+    uint row = wg * 4u + sg;
+    bool valid = row < params.rows;
+    if (!valid) {
+        row = params.rows - 1u;
     }
 
     uint bpr = params.blocks_per_row;
@@ -72,14 +106,7 @@ void main() {
             uint qbase = b * 8u + lane_word * 2u;
             uint x0 = xq[qbase];
             uint x1 = xq[qbase + 1u];
-            int idot = NQ4_LEVELS[packed & 0xFu] * sbyte(x0, 0u)
-                     + NQ4_LEVELS[(packed >> 4u) & 0xFu] * sbyte(x0, 1u)
-                     + NQ4_LEVELS[(packed >> 8u) & 0xFu] * sbyte(x0, 2u)
-                     + NQ4_LEVELS[(packed >> 12u) & 0xFu] * sbyte(x0, 3u)
-                     + NQ4_LEVELS[(packed >> 16u) & 0xFu] * sbyte(x1, 0u)
-                     + NQ4_LEVELS[(packed >> 20u) & 0xFu] * sbyte(x1, 1u)
-                     + NQ4_LEVELS[(packed >> 24u) & 0xFu] * sbyte(x1, 2u)
-                     + NQ4_LEVELS[(packed >> 28u) & 0xFu] * sbyte(x1, 3u);
+            int idot = dot8_nq4_i8(packed, x0, x1);
             sum += float(idot) * ws * xs[b];
         }
     }
@@ -93,7 +120,7 @@ void main() {
         barrier();
     }
 
-    if (lane == 0u) {
+    if (valid && lane == 0u) {
         float total = s_partial[sg][0];
         if (params.accumulate != 0u) {
             dst[row] += total;

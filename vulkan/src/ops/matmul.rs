@@ -232,7 +232,9 @@ pub fn dispatch_gemv(
     accumulate: bool,
     label: Option<&'static str>,
 ) -> Result<(), VulkanError> {
-    let groups = grid_2d(meta.rows.div_ceil(4));
+    let rows_per_wg = crate::ops::subgroup_rows_per_workgroup(dev).unwrap_or(4);
+    let groups = grid_2d(meta.rows.div_ceil(rows_per_wg));
+    let portable_groups = grid_2d(meta.rows.div_ceil(4));
     let wide_groups = grid_2d(meta.rows);
     let use_wide = meta.rows <= 2048 && meta.cols >= 1024;
     let vec4_ok = meta.cols.is_multiple_of(8) && meta.stride_elems.is_multiple_of(8);
@@ -250,7 +252,7 @@ pub fn dispatch_gemv(
                 return Ok((p, groups));
             }
         }
-        Ok((reg.get(base)?, groups))
+        Ok((reg.get(base)?, portable_groups))
     };
 
     let select_quant = |base: &str,
@@ -275,7 +277,7 @@ pub fn dispatch_gemv(
                 reg.get("f32_gemv")?,
                 &[w, x, dst],
                 push_bytes(&p),
-                groups,
+                portable_groups,
                 label,
             )
         }

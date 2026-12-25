@@ -1807,3 +1807,148 @@ fn gate_up_act_matches_unfused_all_dtypes() {
         }
     }
 }
+#[test]
+fn attn_decode_register_templates_match_cpu() {
+    let Some(mut h) = Harness::new() else {
+        return;
+    };
+    let n_heads = 4usize;
+    let n_kv = 2usize;
+    let seq_len = 21usize;
+    let ring_len = 32usize;
+    let softcap = 50.0f32;
+    for head_dim in [64usize, 128, 256] {
+        let kv_stride = n_kv * head_dim;
+        let attn_scale = 1.0 / (head_dim as f32).sqrt();
+        let k_all: Vec<f32> = (0..seq_len * kv_stride)
+            .map(|i| ((i * 31 % 89) as f32 - 44.0) * 0.04)
+            .collect();
+        let v_all: Vec<f32> = (0..seq_len * kv_stride)
+            .map(|i| ((i * 19 % 73) as f32 - 36.0) * 0.04)
+            .collect();
+        let q_last: Vec<f32> = (0..n_heads * head_dim)
+            .map(|i| ((i * 23 % 67) as f32 - 33.0) * 0.04)
+            .collect();
+
+        for is_q8 in [false, true] {
+            let data_bytes = if is_q8 {
+                ring_len * kv_stride
+            } else {
+                ring_len * kv_stride * 2
+            };
+            let scales_bytes = if is_q8 {
+                ring_len * (kv_stride / 32) * 4
+            } else {
+                16
+            };
+            let k_cache = h.alloc(data_bytes);
+            let k_scales = h.alloc(scales_bytes);
+            let v_cache = h.alloc(data_bytes);
+            let v_scales = h.alloc(scales_bytes);
+            let buf_k = h.upload(&k_all);
+            let buf_v = h.upload(&v_all);
+            let buf_q = h.upload(&q_last);
+            h.cmd.begin(&h.dev).unwrap();
+            kv_store(
+                &h.dev,
+                &h.reg,
+                &mut h.cmd,
+                buf_k.as_slice(),
+                k_cache.as_slice(),
+                is_q8.then_some(k_scales.as_slice()),
+                seq_len as u32,
+                kv_stride as u32,
+                0,
+                ring_len as u32,
+                is_q8,
+                None,
+            )
+            .unwrap();
+            kv_store(
+                &h.dev,
+                &h.reg,
+                &mut h.cmd,
+                buf_v.as_slice(),
+                v_cache.as_slice(),
+                is_q8.then_some(v_scales.as_slice()),
+                seq_len as u32,
+                kv_stride as u32,
+                0,
+                ring_len as u32,
+                is_q8,
+                None,
+            )
+            .unwrap();
+            h.cmd.submit_and_wait(&h.dev).unwrap();
+
+            let buf_dec_out = h.alloc(n_heads * head_dim * 4);
+            let buf_ml = h.alloc(n_heads * 4 * 2 * 4);
+            let buf_acc = h.alloc(n_heads * 4 * head_dim * 4);
+            for splits in [1u32, 4u32] {
+                h.cmd.begin(&h.dev).unwrap();
+                attn_decode(
+                    &h.dev,
+                    &h.reg,
+                    &mut h.cmd,
+                    buf_q.as_slice(),
+                    k_cache.as_slice(),
+                    is_q8.then_some(k_scales.as_slice()),
+                    v_cache.as_slice(),
+                    is_q8.then_some(v_scales.as_slice()),
+                    buf_dec_out.as_slice(),
+                    buf_ml.as_slice(),
+                    buf_acc.as_slice(),
+                    n_heads as u32,
+                    n_kv as u32,
+                    head_dim as u32,
+                    seq_len as u32,
+                    0,
+                    ring_len as u32,
+                    splits,
+                    is_q8,
+                    attn_scale,
+                    softcap,
+                    None,
+                )
+                .unwrap();
+                h.cmd.submit_and_wait(&h.dev).unwrap();
+                let mut got = vec![0.0f32; n_heads * head_dim];
+                h.download(&buf_dec_out, &mut got);
+
+                let mut want = vec![0.0f32; n_heads * head_dim];
+                for qh in 0..n_heads {
+                    let kvh = qh / (n_heads / n_kv);
+                    let qv = &q_last[qh * head_dim..(qh + 1) * head_dim];
+                    let mut scores = Vec::with_capacity(seq_len);
+                    let mut max_s = f32::NEG_INFINITY;
+                    for p in 0..seq_len {
+                        let kv = &k_all
+                            [p * kv_stride + kvh * head_dim..p * kv_stride + (kvh + 1) * head_dim];
+                        let dot: f32 = qv.iter().zip(kv).map(|(a, b)| a * b).sum();
+                        let s = ((dot * attn_scale) / softcap).tanh() * softcap;
+                        max_s = max_s.max(s);
+                        scores.push(s);
+                    }
+                    let exps: Vec<f32> = scores.iter().map(|s| (s - max_s).exp()).collect();
+                    let sum_e: f32 = exps.iter().sum();
+                    for p in 0..seq_len {
+                        let w = exps[p] / sum_e;
+                        let vv = &v_all
+                            [p * kv_stride + kvh * head_dim..p * kv_stride + (kvh + 1) * head_dim];
+                        for d in 0..head_dim {
+                            want[qh * head_dim + d] += w * vv[d];
+                        }
+                    }
+                }
+                let tol = if is_q8 { 5e-3 } else { 2e-3 };
+                let diff = max_abs_diff(&got, &want);
+                let negated: Vec<f32> = want.iter().map(|v| -v).collect();
+                let wrong = max_abs_diff(&got, &negated);
+                assert!(
+                    diff < tol && wrong > tol,
+                    "head_dim={head_dim} is_q8={is_q8} splits={splits} diff {diff} (negated {wrong})"
+                );
+            }
+        }
+    }
+}

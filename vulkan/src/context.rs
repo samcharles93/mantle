@@ -194,7 +194,7 @@ impl VulkanDevice {
             && float16
             && storage_16bit;
 
-        let mut enabled_exts: Vec<*const i8> = Vec::new();
+        let mut enabled_exts: Vec<*const std::ffi::c_char> = Vec::new();
         if has_push_desc {
             enabled_exts.push(ash::khr::push_descriptor::NAME.as_ptr());
         }

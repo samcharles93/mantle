@@ -13,8 +13,29 @@ use crate::error::VulkanError;
 use crate::pipeline::PipelineRegistry;
 
 macro_rules! spv {
-    ($name:literal) => {
-        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv"))
+    ($($name:tt)*) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/", $($name)*, ".spv"))
+    };
+}
+
+macro_rules! dp_spv {
+    ($base:literal, $dp4a:expr) => {
+        if $dp4a {
+            &spv!(concat!($base, "_dp4a"))[..]
+        } else {
+            &spv!($base)[..]
+        }
+    };
+}
+
+macro_rules! quant_spv {
+    ($base:literal, $sg:literal, $use_sg:expr, $dp4a:expr) => {
+        match ($use_sg, $dp4a) {
+            (true, true) => &spv!(concat!($sg, "_dp4a"))[..],
+            (true, false) => &spv!($sg)[..],
+            (false, true) => &spv!(concat!($base, "_dp4a"))[..],
+            (false, false) => &spv!($base)[..],
+        }
     };
 }
 
@@ -31,9 +52,18 @@ pub fn grid_2d(total_groups: u32) -> [u32; 3] {
     }
 }
 
+/// True when the device can run subgroup-per-row kernels: the subgroup must
+/// fit evenly inside the fixed 128-thread workgroup and hold at least one
+/// 8-lane block (the block unit of the byte-quantised matvec layouts).
+pub(crate) fn subgroup_rows_per_workgroup(dev: &VulkanDevice) -> Option<u32> {
+    let sg = dev.caps.subgroup_size;
+    (dev.caps.subgroup_arithmetic && (8..=128).contains(&sg) && 128 % sg == 0).then_some(128 / sg)
+}
+
 /// Registers every compute shader pipeline in `registry`.
 pub fn register_all_ops(dev: &VulkanDevice, reg: &mut PipelineRegistry) -> Result<(), VulkanError> {
-    let use_sg = dev.caps.subgroup_arithmetic && dev.caps.subgroup_size == 32;
+    let use_sg = subgroup_rows_per_workgroup(dev).is_some();
+    let dp4a = dev.caps.integer_dot_product;
 
     reg.register(
         dev,
@@ -67,55 +97,35 @@ pub fn register_all_ops(dev: &VulkanDevice, reg: &mut PipelineRegistry) -> Resul
     reg.register(
         dev,
         "q8_matvec",
-        if use_sg {
-            spv!("q8_matvec_sg")
-        } else {
-            spv!("q8_matvec")
-        },
+        quant_spv!("q8_matvec", "q8_matvec_sg", use_sg, dp4a),
         4,
         size_of::<matmul::Q8Q4GemvParams>(),
     )?;
     reg.register(
         dev,
         "q4_matvec",
-        if use_sg {
-            spv!("q4_matvec_sg")
-        } else {
-            spv!("q4_matvec")
-        },
+        quant_spv!("q4_matvec", "q4_matvec_sg", use_sg, dp4a),
         4,
         size_of::<matmul::Q8Q4GemvParams>(),
     )?;
     reg.register(
         dev,
         "k4_matvec_raw",
-        if use_sg {
-            spv!("k4_matvec_raw_sg")
-        } else {
-            spv!("k4_matvec_raw")
-        },
+        quant_spv!("k4_matvec_raw", "k4_matvec_raw_sg", use_sg, dp4a),
         4,
         size_of::<matmul::K4K6GemvParams>(),
     )?;
     reg.register(
         dev,
         "k6_matvec",
-        if use_sg {
-            spv!("k6_matvec_sg")
-        } else {
-            spv!("k6_matvec")
-        },
+        quant_spv!("k6_matvec", "k6_matvec_sg", use_sg, dp4a),
         4,
         size_of::<matmul::K4K6GemvParams>(),
     )?;
     reg.register(
         dev,
         "nq4_matvec",
-        if use_sg {
-            spv!("nq4_matvec_sg")
-        } else {
-            spv!("nq4_matvec")
-        },
+        quant_spv!("nq4_matvec", "nq4_matvec_sg", use_sg, dp4a),
         4,
         size_of::<matmul::Nq4GemvParams>(),
     )?;
@@ -152,28 +162,28 @@ pub fn register_all_ops(dev: &VulkanDevice, reg: &mut PipelineRegistry) -> Resul
         reg.register(
             dev,
             "q8_matvec_wide",
-            spv!("q8_matvec_wide"),
+            dp_spv!("q8_matvec_wide", dp4a),
             4,
             size_of::<matmul::Q8Q4GemvParams>(),
         )?;
         reg.register(
             dev,
             "k4_matvec_wide",
-            spv!("k4_matvec_wide"),
+            dp_spv!("k4_matvec_wide", dp4a),
             4,
             size_of::<matmul::K4K6GemvParams>(),
         )?;
         reg.register(
             dev,
             "q4_matvec_wide",
-            spv!("q4_matvec_wide"),
+            dp_spv!("q4_matvec_wide", dp4a),
             4,
             size_of::<matmul::Q8Q4GemvParams>(),
         )?;
         reg.register(
             dev,
             "nq4_matvec_wide",
-            spv!("nq4_matvec_wide"),
+            dp_spv!("nq4_matvec_wide", dp4a),
             4,
             size_of::<matmul::Nq4GemvParams>(),
         )?;
@@ -236,62 +246,101 @@ pub fn register_all_ops(dev: &VulkanDevice, reg: &mut PipelineRegistry) -> Resul
         size_of::<matmul::Nq4GemmParams>(),
     )?;
 
+    let coop_sg = dev.caps.subgroup_size;
+    let coop_sg_idx = [8u32, 16, 32, 64].iter().position(|&sg| sg == coop_sg);
     if dev.caps.coop_matrix_f16
         == Some(crate::context::CoopMatrixShape {
             m: 16,
             n: 16,
             k: 16,
         })
-        && dev.caps.subgroup_size == 32
+        && coop_sg_idx.is_some()
+        && 4 * coop_sg <= dev.caps.max_workgroup_invocations
         && dev.caps.vulkan_memory_model
         && dev.caps.float16
     {
+        let idx = coop_sg_idx.unwrap_or(0);
         reg.register(
             dev,
             "f16_gemm_coop",
-            spv!("f16_gemm_coop"),
+            [
+                &spv!("f16_gemm_coop_sg8")[..],
+                &spv!("f16_gemm_coop_sg16")[..],
+                &spv!("f16_gemm_coop_sg32")[..],
+                &spv!("f16_gemm_coop_sg64")[..],
+            ][idx],
             3,
             size_of::<matmul::DenseGemmParams>(),
         )?;
         reg.register(
             dev,
             "bf16_gemm_coop",
-            spv!("bf16_gemm_coop"),
+            [
+                &spv!("bf16_gemm_coop_sg8")[..],
+                &spv!("bf16_gemm_coop_sg16")[..],
+                &spv!("bf16_gemm_coop_sg32")[..],
+                &spv!("bf16_gemm_coop_sg64")[..],
+            ][idx],
             3,
             size_of::<matmul::DenseGemmParams>(),
         )?;
         reg.register(
             dev,
             "q8_gemm_coop",
-            spv!("q8_gemm_coop"),
+            [
+                &spv!("q8_gemm_coop_sg8")[..],
+                &spv!("q8_gemm_coop_sg16")[..],
+                &spv!("q8_gemm_coop_sg32")[..],
+                &spv!("q8_gemm_coop_sg64")[..],
+            ][idx],
             3,
             size_of::<matmul::Q8Q4GemmParams>(),
         )?;
         reg.register(
             dev,
             "k4_gemm_coop",
-            spv!("k4_gemm_coop"),
+            [
+                &spv!("k4_gemm_coop_sg8")[..],
+                &spv!("k4_gemm_coop_sg16")[..],
+                &spv!("k4_gemm_coop_sg32")[..],
+                &spv!("k4_gemm_coop_sg64")[..],
+            ][idx],
             3,
             size_of::<matmul::K4K6GemmParams>(),
         )?;
         reg.register(
             dev,
             "q4_gemm_coop",
-            spv!("q4_gemm_coop"),
+            [
+                &spv!("q4_gemm_coop_sg8")[..],
+                &spv!("q4_gemm_coop_sg16")[..],
+                &spv!("q4_gemm_coop_sg32")[..],
+                &spv!("q4_gemm_coop_sg64")[..],
+            ][idx],
             3,
             size_of::<matmul::Q8Q4GemmParams>(),
         )?;
         reg.register(
             dev,
             "k6_gemm_coop",
-            spv!("k6_gemm_coop"),
+            [
+                &spv!("k6_gemm_coop_sg8")[..],
+                &spv!("k6_gemm_coop_sg16")[..],
+                &spv!("k6_gemm_coop_sg32")[..],
+                &spv!("k6_gemm_coop_sg64")[..],
+            ][idx],
             3,
             size_of::<matmul::K4K6GemmParams>(),
         )?;
         reg.register(
             dev,
             "nq4_gemm_coop",
-            spv!("nq4_gemm_coop"),
+            [
+                &spv!("nq4_gemm_coop_sg8")[..],
+                &spv!("nq4_gemm_coop_sg16")[..],
+                &spv!("nq4_gemm_coop_sg32")[..],
+                &spv!("nq4_gemm_coop_sg64")[..],
+            ][idx],
             3,
             size_of::<matmul::Nq4GemmParams>(),
         )?;
@@ -362,30 +411,78 @@ pub fn register_all_ops(dev: &VulkanDevice, reg: &mut PipelineRegistry) -> Resul
         8,
         size_of::<attention::AttnDecodeParams>(),
     )?;
-    for name in [
-        "attn_decode_f16_d64",
-        "attn_decode_f16_d128",
-        "attn_decode_f16_d256",
-        "attn_decode_q8_d64",
-        "attn_decode_q8_d128",
-        "attn_decode_q8_d256",
-    ] {
-        let bytes: &[u8] = match name {
-            "attn_decode_f16_d64" => spv!("attn_decode_f16_d64"),
-            "attn_decode_f16_d128" => spv!("attn_decode_f16_d128"),
-            "attn_decode_f16_d256" => spv!("attn_decode_f16_d256"),
-            "attn_decode_q8_d64" => spv!("attn_decode_q8_d64"),
-            "attn_decode_q8_d128" => spv!("attn_decode_q8_d128"),
-            "attn_decode_q8_d256" => spv!("attn_decode_q8_d256"),
-            _ => unreachable!(),
-        };
-        reg.register(
-            dev,
-            name,
-            bytes,
-            8,
-            size_of::<attention::AttnDecodeParams>(),
-        )?;
+    let attn_sg_idx = [8u32, 16, 32, 64]
+        .iter()
+        .position(|&sg| sg == dev.caps.subgroup_size);
+    if dev.caps.subgroup_arithmetic
+        && let Some(idx) = attn_sg_idx
+        && 4 * dev.caps.subgroup_size <= dev.caps.max_workgroup_invocations
+    {
+        let variants: [(&str, [&'static [u8]; 4]); 6] = [
+            (
+                "attn_decode_f16_d64",
+                [
+                    spv!("attn_decode_reg_f16_d64_sg8"),
+                    spv!("attn_decode_reg_f16_d64_sg16"),
+                    spv!("attn_decode_reg_f16_d64_sg32"),
+                    spv!("attn_decode_reg_f16_d64_sg64"),
+                ],
+            ),
+            (
+                "attn_decode_f16_d128",
+                [
+                    spv!("attn_decode_reg_f16_d128_sg8"),
+                    spv!("attn_decode_reg_f16_d128_sg16"),
+                    spv!("attn_decode_reg_f16_d128_sg32"),
+                    spv!("attn_decode_reg_f16_d128_sg64"),
+                ],
+            ),
+            (
+                "attn_decode_f16_d256",
+                [
+                    spv!("attn_decode_reg_f16_d256_sg8"),
+                    spv!("attn_decode_reg_f16_d256_sg16"),
+                    spv!("attn_decode_reg_f16_d256_sg32"),
+                    spv!("attn_decode_reg_f16_d256_sg64"),
+                ],
+            ),
+            (
+                "attn_decode_q8_d64",
+                [
+                    spv!("attn_decode_reg_q8_d64_sg8"),
+                    spv!("attn_decode_reg_q8_d64_sg16"),
+                    spv!("attn_decode_reg_q8_d64_sg32"),
+                    spv!("attn_decode_reg_q8_d64_sg64"),
+                ],
+            ),
+            (
+                "attn_decode_q8_d128",
+                [
+                    spv!("attn_decode_reg_q8_d128_sg8"),
+                    spv!("attn_decode_reg_q8_d128_sg16"),
+                    spv!("attn_decode_reg_q8_d128_sg32"),
+                    spv!("attn_decode_reg_q8_d128_sg64"),
+                ],
+            ),
+            (
+                "attn_decode_q8_d256",
+                [
+                    spv!("attn_decode_reg_q8_d256_sg8"),
+                    spv!("attn_decode_reg_q8_d256_sg16"),
+                    spv!("attn_decode_reg_q8_d256_sg32"),
+                    spv!("attn_decode_reg_q8_d256_sg64"),
+                ],
+            ),
+        ];
+        for (name, spvs) in variants {
+            reg.register(
+                dev,
+                name,
+                spvs[idx],
+                8,
+                size_of::<attention::AttnDecodeParams>(),
+            )?;
+        }
     }
     reg.register(
         dev,
@@ -462,14 +559,14 @@ pub fn register_all_ops(dev: &VulkanDevice, reg: &mut PipelineRegistry) -> Resul
     reg.register(
         dev,
         "q8_gate_up_act",
-        spv!("q8_gate_up_act"),
+        dp_spv!("q8_gate_up_act", dp4a),
         5,
         size_of::<matmul::Q8GateUpParams>(),
     )?;
     reg.register(
         dev,
         "k4_gate_up_act",
-        spv!("k4_gate_up_act"),
+        dp_spv!("k4_gate_up_act", dp4a),
         5,
         size_of::<matmul::K4GateUpParams>(),
     )?;

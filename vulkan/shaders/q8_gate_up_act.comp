@@ -1,4 +1,7 @@
 #version 450
+#ifdef MANTLE_DOT_PRODUCT
+#extension GL_EXT_integer_dot_product : enable
+#endif
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
 // Fused decode (batch == 1) direct on-disk MCF Q8 gate + up GEMV + SiLU/GELU.
@@ -53,6 +56,19 @@ int sbyte(uint v, uint k) {
     return (b << 24) >> 24;
 }
 
+#ifdef MANTLE_DOT_PRODUCT
+int dot4_i8(uint a, uint b) {
+    return dotPacked4x8EXT(int(a), int(b));
+}
+#else
+int dot4_i8(uint a, uint b) {
+    return sbyte(a, 0u) * sbyte(b, 0u)
+         + sbyte(a, 1u) * sbyte(b, 1u)
+         + sbyte(a, 2u) * sbyte(b, 2u)
+         + sbyte(a, 3u) * sbyte(b, 3u);
+}
+#endif
+
 float apply_act(float g, float u, uint act_type) {
     if (act_type == 0u) {
         return (g / (1.0 + exp(-g))) * u;
@@ -84,25 +100,14 @@ void main() {
             if (b < bpr) {
                 uint xv = xq[b * 8u + lane_word];
                 float xsc = xs[b];
-                int xb0 = sbyte(xv, 0u);
-                int xb1 = sbyte(xv, 1u);
-                int xb2 = sbyte(xv, 2u);
-                int xb3 = sbyte(xv, 3u);
-
                 float wsg = read_f16_g(row_scale_base + b);
                 uint wvg = w_gate[row_data_u32 + b * 8u + lane_word];
-                int idot_g = sbyte(wvg, 0u) * xb0
-                           + sbyte(wvg, 1u) * xb1
-                           + sbyte(wvg, 2u) * xb2
-                           + sbyte(wvg, 3u) * xb3;
+                int idot_g = dot4_i8(wvg, xv);
                 sum_g += float(idot_g) * wsg * xsc;
 
                 float wsu = read_f16_u(row_scale_base + b);
                 uint wvu = w_up[row_data_u32 + b * 8u + lane_word];
-                int idot_u = sbyte(wvu, 0u) * xb0
-                           + sbyte(wvu, 1u) * xb1
-                           + sbyte(wvu, 2u) * xb2
-                           + sbyte(wvu, 3u) * xb3;
+                int idot_u = dot4_i8(wvu, xv);
                 sum_u += float(idot_u) * wsu * xsc;
             }
         }

@@ -1,4 +1,7 @@
 #version 450
+#ifdef MANTLE_DOT_PRODUCT
+#extension GL_EXT_integer_dot_product : enable
+#endif
 
 // Portable Vulkan 1.1 direct on-disk MCF Q4 GEMV.
 
@@ -45,13 +48,45 @@ int snibble(uint v, uint k) {
     return (n << 28) >> 28;
 }
 
+#ifdef MANTLE_DOT_PRODUCT
+int dot8_i4_i8(uint packed, uint x0, uint x1) {
+    int p = int(packed);
+    int n0 = bitfieldExtract(p, 0, 4);
+    int n1 = bitfieldExtract(p, 4, 4);
+    int n2 = bitfieldExtract(p, 8, 4);
+    int n3 = bitfieldExtract(p, 12, 4);
+    int n4 = bitfieldExtract(p, 16, 4);
+    int n5 = bitfieldExtract(p, 20, 4);
+    int n6 = bitfieldExtract(p, 24, 4);
+    int n7 = bitfieldExtract(p, 28, 4);
+    int w0 = (n0 & 0xFF) | ((n1 & 0xFF) << 8) | ((n2 & 0xFF) << 16) | ((n3 & 0xFF) << 24);
+    int w1 = (n4 & 0xFF) | ((n5 & 0xFF) << 8) | ((n6 & 0xFF) << 16) | ((n7 & 0xFF) << 24);
+    return dotPacked4x8EXT(w0, int(x0)) + dotPacked4x8EXT(w1, int(x1));
+}
+#else
+int dot8_i4_i8(uint packed, uint x0, uint x1) {
+    return snibble(packed, 0u) * sbyte(x0, 0u)
+         + snibble(packed, 1u) * sbyte(x0, 1u)
+         + snibble(packed, 2u) * sbyte(x0, 2u)
+         + snibble(packed, 3u) * sbyte(x0, 3u)
+         + snibble(packed, 4u) * sbyte(x1, 0u)
+         + snibble(packed, 5u) * sbyte(x1, 1u)
+         + snibble(packed, 6u) * sbyte(x1, 2u)
+         + snibble(packed, 7u) * sbyte(x1, 3u);
+}
+#endif
+
 void main() {
     uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     uint sg = gl_LocalInvocationID.x >> 5u;
     uint lane = gl_LocalInvocationID.x & 31u;
-    uint row = wg * 4u + sg;
-    if (row >= params.rows) {
+    if (params.rows == 0u) {
         return;
+    }
+    uint row = wg * 4u + sg;
+    bool valid = row < params.rows;
+    if (!valid) {
+        row = params.rows - 1u;
     }
 
     uint bpr = params.blocks_per_row;
@@ -70,14 +105,7 @@ void main() {
             uint qbase = b * 8u + lane_word * 2u;
             uint x0 = xq[qbase];
             uint x1 = xq[qbase + 1u];
-            int idot = snibble(packed, 0u) * sbyte(x0, 0u)
-                     + snibble(packed, 1u) * sbyte(x0, 1u)
-                     + snibble(packed, 2u) * sbyte(x0, 2u)
-                     + snibble(packed, 3u) * sbyte(x0, 3u)
-                     + snibble(packed, 4u) * sbyte(x1, 0u)
-                     + snibble(packed, 5u) * sbyte(x1, 1u)
-                     + snibble(packed, 6u) * sbyte(x1, 2u)
-                     + snibble(packed, 7u) * sbyte(x1, 3u);
+            int idot = dot8_i4_i8(packed, x0, x1);
             sum += float(idot) * ws * xs[b];
         }
     }
@@ -91,7 +119,7 @@ void main() {
         barrier();
     }
 
-    if (lane == 0u) {
+    if (valid && lane == 0u) {
         float total = s_partial[sg][0];
         if (params.accumulate != 0u) {
             dst[row] += total;

@@ -1,8 +1,12 @@
 #version 450
+#ifdef MANTLE_DOT_PRODUCT
+#extension GL_EXT_integer_dot_product : enable
+#endif
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
 
-// Wide direct on-disk MCF Q4 GEMV: 1 row per workgroup (4 subgroups = 128 threads).
-// 4 subgroups stride blocks_per_row by 32 (4 threads per block) and combine via s_sg[4].
+// Wide direct on-disk MCF Q4 GEMV: 1 row per workgroup (128 threads).
+// Threads stride blocks_per_row by 32 (4 threads per block); subgroup partials combine via s_sg.
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -29,7 +33,7 @@ layout(std430, binding = 3) buffer Output {
     float dst[];
 };
 
-shared float s_sg[4];
+shared float s_sg[128];
 
 float read_f16(uint idx_u16) {
     uint word = w[idx_u16 >> 1u];
@@ -37,6 +41,22 @@ float read_f16(uint idx_u16) {
     return unpackHalf2x16(bits).x;
 }
 
+#ifdef MANTLE_DOT_PRODUCT
+int dot8_i4_i8(uint packed, uint x0, uint x1) {
+    int p = int(packed);
+    int n0 = bitfieldExtract(p, 0, 4);
+    int n1 = bitfieldExtract(p, 4, 4);
+    int n2 = bitfieldExtract(p, 8, 4);
+    int n3 = bitfieldExtract(p, 12, 4);
+    int n4 = bitfieldExtract(p, 16, 4);
+    int n5 = bitfieldExtract(p, 20, 4);
+    int n6 = bitfieldExtract(p, 24, 4);
+    int n7 = bitfieldExtract(p, 28, 4);
+    int w0 = (n0 & 0xFF) | ((n1 & 0xFF) << 8) | ((n2 & 0xFF) << 16) | ((n3 & 0xFF) << 24);
+    int w1 = (n4 & 0xFF) | ((n5 & 0xFF) << 8) | ((n6 & 0xFF) << 16) | ((n7 & 0xFF) << 24);
+    return dotPacked4x8EXT(w0, int(x0)) + dotPacked4x8EXT(w1, int(x1));
+}
+#else
 int dot8_i4_i8(uint packed, uint x0, uint x1) {
     int ip = int(packed);
     int ix0 = int(x0);
@@ -50,6 +70,7 @@ int dot8_i4_i8(uint packed, uint x0, uint x1) {
          + bitfieldExtract(ip, 24, 4) * bitfieldExtract(ix1, 16, 8)
          + bitfieldExtract(ip, 28, 4) * bitfieldExtract(ix1, 24, 8);
 }
+#endif
 
 void main() {
     uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
@@ -58,8 +79,8 @@ void main() {
     }
 
     uint tid = gl_LocalInvocationID.x;
-    uint sg = tid >> 5u;
-    uint lane = tid & 31u;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
 
     uint bpr = params.blocks_per_row;
     uint row_scale_base = row * bpr;
@@ -87,7 +108,10 @@ void main() {
     barrier();
 
     if (tid == 0u) {
-        float total = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3];
+        float total = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; i++) {
+            total += s_sg[i];
+        }
         if (params.accumulate != 0u) {
             dst[row] += total;
         } else {
