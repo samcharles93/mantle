@@ -950,432 +950,6 @@ fn softmax_e_row(row: &[f32], e: &[f32], embed_dim: usize, dst: &mut [f64]) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Naive f64 reference: max-subtracted softmax in f64, then `sum p_v E[v]`.
-    fn reference_softmax_e(
-        logits: &[f32],
-        e: &[f32],
-        rows: usize,
-        vocab: usize,
-        embed_dim: usize,
-    ) -> Vec<f64> {
-        let mut out = vec![0.0f64; rows * embed_dim];
-        for r in 0..rows {
-            let row = &logits[r * vocab..(r + 1) * vocab];
-            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let weights: Vec<f64> = row
-                .iter()
-                .map(|&x| (f64::from(x) - f64::from(max)).exp())
-                .collect();
-            let sum: f64 = weights.iter().sum();
-            for (v, &w) in weights.iter().enumerate() {
-                for i in 0..embed_dim {
-                    out[r * embed_dim + i] += w * f64::from(e[v * embed_dim + i]);
-                }
-            }
-            for i in 0..embed_dim {
-                out[r * embed_dim + i] /= sum;
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn softmax_e_matches_the_f64_reference() {
-        let mut state = 12345u64;
-        let mut next = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((state >> 33) as f32 / 2147483648.0) - 0.5
-        };
-        for (vocab, embed_dim, rows) in [(7usize, 16usize, 2usize), (33, 4, 3), (16, 16, 5)] {
-            let logits: Vec<f32> = (0..rows * vocab).map(|_| next() * 20.0).collect();
-            let e: Vec<f32> = (0..vocab * embed_dim).map(|_| next()).collect();
-            let got = softmax_e(&logits, &e, rows, vocab, embed_dim);
-            let want = reference_softmax_e(&logits, &e, rows, vocab, embed_dim);
-            for (index, (g, w)) in got.iter().zip(&want).enumerate() {
-                // The weights are f32 by contract (the reference's softmax
-                // output precision) and only the accumulation is f64, so the
-                // gap to an all-f64 reference is f32 rounding on the weights.
-                assert!(
-                    (g - w).abs() <= 1e-6 * w.abs().max(1.0),
-                    "vocab {vocab} embed {embed_dim} index {index}: {g} vs {w}"
-                );
-            }
-            // Each output row is a convex combination of table rows, so its
-            // magnitude is bounded by the largest row entry.
-            let bound = e.iter().fold(0.0f32, |m, v| m.max(v.abs())) as f64 + 1e-9;
-            for value in &got {
-                assert!(value.abs() <= bound, "convex combination left the hull");
-            }
-        }
-    }
-
-    #[test]
-    fn softmax_e_is_invariant_to_a_logit_offset() {
-        // A shifted logit row cannot change the mixture: the softmax removes it.
-        let vocab = 11;
-        let embed_dim = 16;
-        let rows = 1;
-        let e: Vec<f32> = (0..vocab * embed_dim).map(|i| (i as f32).sin()).collect();
-        let logits: Vec<f32> = (0..vocab).map(|i| (i as f32) * 0.37).collect();
-        let shifted: Vec<f32> = logits.iter().map(|x| x + 10.0).collect();
-        let a = softmax_e(&logits, &e, rows, vocab, embed_dim);
-        let b = softmax_e(&shifted, &e, rows, vocab, embed_dim);
-        for (x, y) in a.iter().zip(&b) {
-            assert!((x - y).abs() < 1e-6, "{x} vs {y}");
-        }
-    }
-
-    #[test]
-    fn prior_term_matches_a_hand_calculation() {
-        // Two rows, three vocab entries, embed_dim 2: the prior is
-        // coef * (z . E[v]) added to each logit.
-        let vocab = 3;
-        let embed_dim = 2;
-        let rows = 2;
-        let e = vec![1.0f32, 0.0, 0.0, 1.0, 0.5, 0.5];
-        let z = vec![2.0f64, -1.0, -3.0, 4.0];
-        let coef = 225.0;
-        let mut logits = vec![0.0f32; rows * vocab];
-        add_prior(&mut logits, &z, rows, vocab, embed_dim, coef, &e);
-        let expected: [f64; 6] = [
-            225.0 * 2.0,
-            -225.0,
-            225.0 * (0.5 * (2.0 - 1.0)),
-            225.0 * -3.0,
-            225.0 * 4.0,
-            225.0 * (0.5 * (-3.0 + 4.0)),
-        ];
-        for (index, (&got, want)) in logits.iter().zip(expected).enumerate() {
-            assert!(
-                (f64::from(got) - want).abs() <= 1e-3 * want.abs(),
-                "index {index}: {got} vs {want}"
-            );
-        }
-    }
-
-    #[test]
-    fn gamma_embed_matches_the_reference_formula() {
-        // Freqs are exp(linspace(-5, 5, 32)); 32 sines then 32 cosines. The
-        // expected values are the reference `_gamma_embed` at gamma = 1.
-        // Torch computes these in fp32, so agreement is at f32 trig accuracy,
-        // not exact.
-        let embed = gamma_embed(1.0);
-        let pairs = [
-            (0usize, 0.006_737_896_f32),
-            (1, 0.009_302_858),
-            (2, 0.012_844_157),
-            (31, -0.687_693_66),
-            (32, 0.999_977_3),
-            (63, -0.726_000_96),
-        ];
-        for (index, want) in pairs {
-            let got = embed[index];
-            assert!(
-                (got - want).abs() <= 1e-5 * want.abs().max(1.0),
-                "index {index}: {got} vs {want}"
-            );
-        }
-        // The second half is the cosine of the same angles.
-        for i in 0..32 {
-            let s = embed[i];
-            let c = embed[i + 32];
-            assert!(
-                (s * s + c * c - 1.0).abs() < 1e-5,
-                "row {i} is not on the circle"
-            );
-        }
-    }
-
-    #[test]
-    fn log_snr_grid_is_linear_in_gamma() {
-        let (gamma_0, gamma_1) = (-5.415_039_062_5, 4.854_888_183_593_75);
-        let grid = TimeSchedule::LogSnr.grid(32, gamma_0, gamma_1, 7.0);
-        assert_eq!(grid.len(), 33);
-        assert!((grid[0] - gamma_1).abs() < 1e-12);
-        assert!((grid[32] - gamma_0).abs() < 1e-12);
-        let step = grid[1] - grid[0];
-        for pair in grid.windows(2) {
-            assert!((pair[1] - pair[0] - step).abs() < 1e-12);
-        }
-        // Noisy first, clean last: gamma decreases along the grid.
-        assert!(step < 0.0);
-    }
-
-    #[test]
-    fn edm_sigma_grid_is_the_karras_warp() {
-        let (gamma_0, gamma_1) = (-5.415_039_062_5, 4.854_888_183_593_75);
-        let grid = TimeSchedule::EdmSigma.grid(8, gamma_0, gamma_1, 7.0);
-        assert_eq!(grid.len(), 9);
-        assert!((grid[0] - gamma_1).abs() < 1e-9, "{}", grid[0]);
-        assert!((grid[8] - gamma_0).abs() < 1e-9, "{}", grid[8]);
-        for pair in grid.windows(2) {
-            assert!(pair[1] < pair[0], "grid must be monotone: {pair:?}");
-        }
-        // The middle point is the rho-warp of sigma, not a linear gamma step.
-        let rho = 7.0f64;
-        let sigma_max = (gamma_1 / 2.0).exp();
-        let sigma_min = (gamma_0 / 2.0).exp();
-        let mid = (sigma_max.powf(1.0 / rho)
-            + 0.5 * (sigma_min.powf(1.0 / rho) - sigma_max.powf(1.0 / rho)))
-        .powf(rho);
-        assert!((grid[4] - 2.0 * mid.ln()).abs() < 1e-9, "{}", grid[4]);
-    }
-
-    /// Independent hand calculation of the DDIM definition.
-    #[test]
-    fn ddim_step_matches_a_hand_calculation() {
-        let (gamma_t, gamma_s) = (-2.0f64, -4.0f64);
-        let z = [0.3f64, -1.2];
-        let x = [0.9f64, 0.1];
-        let alpha_t = sigmoid(-gamma_t).sqrt();
-        let sigma_t = sigmoid(gamma_t).sqrt();
-        let alpha_s = sigmoid(-gamma_s).sqrt();
-        let sigma_s = sigmoid(gamma_s).sqrt();
-        let expect: Vec<f64> = (0..2)
-            .map(|i| {
-                let eps = (z[i] - alpha_t * x[i]) / sigma_t;
-                alpha_s * x[i] + sigma_s * eps
-            })
-            .collect();
-        let mut noise = InjectedNoise::new(Vec::new());
-        let mut got = z.to_vec();
-        transition(
-            Sampler::Ddim,
-            &mut got,
-            &x,
-            gamma_t,
-            gamma_s,
-            1.0,
-            &mut noise,
-        );
-        for (a, b) in got.iter().zip(&expect) {
-            assert!((a - b).abs() < 1e-12, "{a} vs {b}");
-        }
-        // DDIM draws no noise.
-        assert_eq!(noise.remaining(), 0);
-    }
-
-    /// A DDIM step between two identical gammas reconstructs its own state:
-    /// `alpha x_hat + sigma eps` with `eps = (z - alpha x_hat)/sigma` is `z`.
-    #[test]
-    fn ddim_step_across_one_point_is_the_identity() {
-        let gamma = -1.5f64;
-        let z = [0.4f64, -0.7, 2.0];
-        let x = [0.2f64, 0.5, -0.1];
-        let mut got = z;
-        let mut noise = InjectedNoise::new(Vec::new());
-        transition(Sampler::Ddim, &mut got, &x, gamma, gamma, 1.0, &mut noise);
-        for (a, b) in got.iter().zip(&z) {
-            assert!((a - b).abs() < 1e-12, "{a} vs {b}");
-        }
-    }
-
-    /// DDPM against the ancestral update written out by hand, with the noise
-    /// injected so the comparison is exact.
-    #[test]
-    fn ddpm_step_matches_a_hand_calculation() {
-        let (gamma_t, gamma_s) = (-1.0f64, -3.0f64);
-        let z = [0.6f64, -0.2];
-        let x = [-0.4f64, 0.8];
-        let draw = [0.25f64, -1.5];
-        let alpha_sq_t = sigmoid(-gamma_t);
-        let sigma_t = sigmoid(gamma_t).sqrt();
-        let alpha_t = alpha_sq_t.sqrt();
-        let alpha_sq_s = sigmoid(-gamma_s);
-        let alpha_s = alpha_sq_s.sqrt();
-        // c = -expm1(gamma_s - gamma_t) = 1 - exp(gamma_s - gamma_t)
-        let c = -(gamma_s - gamma_t).exp_m1();
-        let expect: Vec<f64> = (0..2)
-            .map(|i| {
-                let eps = (z[i] - alpha_t * x[i]) / sigma_t;
-                let x64 = x[i];
-                (1.0 - c) * (alpha_sq_s / alpha_sq_t).sqrt() * z[i]
-                    + c * alpha_s * x64
-                    + (c * (1.0 - alpha_sq_s)).max(0.0).sqrt() * draw[i]
-                    + 0.0 * eps
-            })
-            .collect();
-        let mut noise = InjectedNoise::new(draw.to_vec());
-        let mut got = z.to_vec();
-        transition(
-            Sampler::Ddpm,
-            &mut got,
-            &x,
-            gamma_t,
-            gamma_s,
-            1.0,
-            &mut noise,
-        );
-        for (a, b) in got.iter().zip(&expect) {
-            assert!((a - b).abs() < 1e-12, "{a} vs {b}");
-        }
-        assert_eq!(noise.remaining(), 0);
-    }
-
-    #[test]
-    fn ddpm_at_one_point_adds_nothing() {
-        let gamma = -2.5f64;
-        let z = [0.3f64, 1.1];
-        let x = [0.7f64, -0.2];
-        let mut got = z;
-        let mut noise = InjectedNoise::new(vec![9.0, 9.0]);
-        transition(Sampler::Ddpm, &mut got, &x, gamma, gamma, 1.0, &mut noise);
-        // c = 0, so the noise term vanishes and the state is untouched.
-        for (a, b) in got.iter().zip(&z) {
-            assert!((a - b).abs() < 1e-12, "{a} vs {b}");
-        }
-    }
-
-    #[test]
-    fn score_temperature_rescales_epsilon() {
-        let (gamma_t, gamma_s) = (-2.0f64, -4.0f64);
-        let z = [0.5f64];
-        let x = [0.8f64];
-        let alpha_t = sigmoid(-gamma_t).sqrt();
-        let sigma_t = sigmoid(gamma_t).sqrt();
-        let alpha_s = sigmoid(-gamma_s).sqrt();
-        let sigma_s = sigmoid(gamma_s).sqrt();
-        let temp = 0.3f64;
-        let eps = (z[0] - alpha_t * x[0]) / sigma_t / temp;
-        let x64 = (z[0] - sigma_t * eps) / alpha_t;
-        let expect = alpha_s * x64 + sigma_s * eps;
-        let mut noise = InjectedNoise::new(Vec::new());
-        let mut got = z;
-        transition(
-            Sampler::Ddim,
-            &mut got,
-            &x,
-            gamma_t,
-            gamma_s,
-            temp,
-            &mut noise,
-        );
-        assert!((got[0] - expect).abs() < 1e-12, "{} vs {expect}", got[0]);
-    }
-
-    #[test]
-    fn fresh_x0_renoises_the_clean_estimate() {
-        let (gamma_s, draw) = (-4.0f64, 0.75f64);
-        let x = [0.2f64];
-        let alpha_s = sigmoid(-gamma_s).sqrt();
-        let sigma_s = sigmoid(gamma_s).sqrt();
-        // gamma_t is only used for epsilon, which fresh_x0 ignores.
-        let mut noise = InjectedNoise::new(vec![draw]);
-        let mut got = [5.0f64];
-        transition(
-            Sampler::FreshX0,
-            &mut got,
-            &x,
-            -1.0,
-            gamma_s,
-            1.0,
-            &mut noise,
-        );
-        let expect = alpha_s * x[0] + sigma_s * draw;
-        assert!((got[0] - expect).abs() < 1e-12, "{} vs {expect}", got[0]);
-    }
-
-    #[test]
-    fn acceptance_takes_the_longest_agreeing_prefix() {
-        // next_ar predicts draft[0]; ar_pred[j] predicts draft[j + 1].
-        let draft = [10, 11, 12, 13];
-        // All four agree.
-        assert_eq!(acceptance(&draft, 10, &[11, 12, 13, 99]), (4, 99));
-        // First mismatch at index 1: draft[0] accepted, ar_pred[0] is the bonus.
-        assert_eq!(acceptance(&draft, 10, &[77, 12, 13, 14]), (1, 77));
-        // Immediate mismatch: nothing accepted, next_ar is the bonus.
-        assert_eq!(acceptance(&draft, 55, &[10, 11, 12, 13]), (0, 55));
-        // A later mismatch keeps only the leading run, not a longer agreeing
-        // tail: draft[2] == ar_pred[1] but draft[1] != ar_pred[0].
-        assert_eq!(acceptance(&draft, 10, &[99, 12, 13, 14]), (1, 99));
-    }
-
-    #[test]
-    fn prior_and_mean_are_exact_on_any_thread_count() {
-        // ADR-011 wants a deterministic reduction order: the same inputs must
-        // give the same bits on one thread or many. The vocab is not a multiple
-        // of the prior's chunk, so chunks straddle rows; both table widths are
-        // covered, the shipped 16 and the generic path.
-        for embed_dim in [16usize, 5] {
-            let (rows, vocab) = (3usize, 2 * PRIOR_CHUNK + 777);
-            let mut state = 0x9e37_79b9_7f4a_7c15u64;
-            let mut next = || {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
-            };
-            let logits: Vec<f32> = (0..rows * vocab).map(|_| (next() * 8.0) as f32).collect();
-            let z: Vec<f64> = (0..rows * embed_dim).map(|_| next()).collect();
-            let e: Vec<f32> = (0..vocab * embed_dim).map(|_| next() as f32).collect();
-            let run = |threads: usize| {
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .build()
-                    .expect("pool")
-                    .install(|| {
-                        let mut l = logits.clone();
-                        add_prior(&mut l, &z, rows, vocab, embed_dim, 37.5, &e);
-                        let x = softmax_e(&l, &e, rows, vocab, embed_dim);
-                        (l, x)
-                    })
-            };
-            let (one_l, one_x) = run(1);
-            let (many_l, many_x) = run(5);
-            assert!(
-                one_l
-                    .iter()
-                    .zip(&many_l)
-                    .all(|(a, b)| a.to_bits() == b.to_bits()),
-                "add_prior differs between 1 and 5 threads at width {embed_dim}"
-            );
-            assert!(
-                one_x
-                    .iter()
-                    .zip(&many_x)
-                    .all(|(a, b)| a.to_bits() == b.to_bits()),
-                "softmax_e differs between 1 and 5 threads at width {embed_dim}"
-            );
-            // Each logit gets its own row's z against its own token's table row,
-            // including where a chunk straddles two rows (the tiny fixture's
-            // vocab fits in one chunk and never reaches that case).
-            for r in 0..rows {
-                for v in 0..vocab {
-                    let mut prior = 0.0f64;
-                    for i in 0..embed_dim {
-                        prior += z[r * embed_dim + i] * f64::from(e[v * embed_dim + i]);
-                    }
-                    let want = logits[r * vocab + v] + (37.5 * prior) as f32;
-                    assert_eq!(
-                        one_l[r * vocab + v].to_bits(),
-                        want.to_bits(),
-                        "prior at row {r}, token {v}, width {embed_dim}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn embedding_table_rows_are_renormalised() {
-        let raw = vec![3.0f32, 4.0, 0.0, 0.0, 0.0, 2.0];
-        let table = normalise_embedding_table(&raw, 2, 3).expect("table");
-        // 3,4,0 has norm 5; 0,0,2 has norm 2.
-        assert!((table[0] - 0.6).abs() < 1e-6);
-        assert!((table[1] - 0.8).abs() < 1e-6);
-        assert!((table[5] - 1.0).abs() < 1e-6);
-        // A zero row stays at zero rather than dividing by 1e-8.
-        let zeros = normalise_embedding_table(&[0.0f32, 0.0], 1, 2).expect("zeros");
-        assert!(zeros.iter().all(|v| *v == 0.0));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Schedules, samplers and the noise stream
 // ---------------------------------------------------------------------------
@@ -2827,5 +2401,431 @@ impl<B: SigmaBackend> SigmaSession<B> {
             on_block,
             hooks,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Naive f64 reference: max-subtracted softmax in f64, then `sum p_v E[v]`.
+    fn reference_softmax_e(
+        logits: &[f32],
+        e: &[f32],
+        rows: usize,
+        vocab: usize,
+        embed_dim: usize,
+    ) -> Vec<f64> {
+        let mut out = vec![0.0f64; rows * embed_dim];
+        for r in 0..rows {
+            let row = &logits[r * vocab..(r + 1) * vocab];
+            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let weights: Vec<f64> = row
+                .iter()
+                .map(|&x| (f64::from(x) - f64::from(max)).exp())
+                .collect();
+            let sum: f64 = weights.iter().sum();
+            for (v, &w) in weights.iter().enumerate() {
+                for i in 0..embed_dim {
+                    out[r * embed_dim + i] += w * f64::from(e[v * embed_dim + i]);
+                }
+            }
+            for i in 0..embed_dim {
+                out[r * embed_dim + i] /= sum;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn softmax_e_matches_the_f64_reference() {
+        let mut state = 12345u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as f32 / 2147483648.0) - 0.5
+        };
+        for (vocab, embed_dim, rows) in [(7usize, 16usize, 2usize), (33, 4, 3), (16, 16, 5)] {
+            let logits: Vec<f32> = (0..rows * vocab).map(|_| next() * 20.0).collect();
+            let e: Vec<f32> = (0..vocab * embed_dim).map(|_| next()).collect();
+            let got = softmax_e(&logits, &e, rows, vocab, embed_dim);
+            let want = reference_softmax_e(&logits, &e, rows, vocab, embed_dim);
+            for (index, (g, w)) in got.iter().zip(&want).enumerate() {
+                // The weights are f32 by contract (the reference's softmax
+                // output precision) and only the accumulation is f64, so the
+                // gap to an all-f64 reference is f32 rounding on the weights.
+                assert!(
+                    (g - w).abs() <= 1e-6 * w.abs().max(1.0),
+                    "vocab {vocab} embed {embed_dim} index {index}: {g} vs {w}"
+                );
+            }
+            // Each output row is a convex combination of table rows, so its
+            // magnitude is bounded by the largest row entry.
+            let bound = e.iter().fold(0.0f32, |m, v| m.max(v.abs())) as f64 + 1e-9;
+            for value in &got {
+                assert!(value.abs() <= bound, "convex combination left the hull");
+            }
+        }
+    }
+
+    #[test]
+    fn softmax_e_is_invariant_to_a_logit_offset() {
+        // A shifted logit row cannot change the mixture: the softmax removes it.
+        let vocab = 11;
+        let embed_dim = 16;
+        let rows = 1;
+        let e: Vec<f32> = (0..vocab * embed_dim).map(|i| (i as f32).sin()).collect();
+        let logits: Vec<f32> = (0..vocab).map(|i| (i as f32) * 0.37).collect();
+        let shifted: Vec<f32> = logits.iter().map(|x| x + 10.0).collect();
+        let a = softmax_e(&logits, &e, rows, vocab, embed_dim);
+        let b = softmax_e(&shifted, &e, rows, vocab, embed_dim);
+        for (x, y) in a.iter().zip(&b) {
+            assert!((x - y).abs() < 1e-6, "{x} vs {y}");
+        }
+    }
+
+    #[test]
+    fn prior_term_matches_a_hand_calculation() {
+        // Two rows, three vocab entries, embed_dim 2: the prior is
+        // coef * (z . E[v]) added to each logit.
+        let vocab = 3;
+        let embed_dim = 2;
+        let rows = 2;
+        let e = vec![1.0f32, 0.0, 0.0, 1.0, 0.5, 0.5];
+        let z = vec![2.0f64, -1.0, -3.0, 4.0];
+        let coef = 225.0;
+        let mut logits = vec![0.0f32; rows * vocab];
+        add_prior(&mut logits, &z, rows, vocab, embed_dim, coef, &e);
+        let expected: [f64; 6] = [
+            225.0 * 2.0,
+            -225.0,
+            225.0 * (0.5 * (2.0 - 1.0)),
+            225.0 * -3.0,
+            225.0 * 4.0,
+            225.0 * (0.5 * (-3.0 + 4.0)),
+        ];
+        for (index, (&got, want)) in logits.iter().zip(expected).enumerate() {
+            assert!(
+                (f64::from(got) - want).abs() <= 1e-3 * want.abs(),
+                "index {index}: {got} vs {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn gamma_embed_matches_the_reference_formula() {
+        // Freqs are exp(linspace(-5, 5, 32)); 32 sines then 32 cosines. The
+        // expected values are the reference `_gamma_embed` at gamma = 1.
+        // Torch computes these in fp32, so agreement is at f32 trig accuracy,
+        // not exact.
+        let embed = gamma_embed(1.0);
+        let pairs = [
+            (0usize, 0.006_737_896_f32),
+            (1, 0.009_302_858),
+            (2, 0.012_844_157),
+            (31, -0.687_693_66),
+            (32, 0.999_977_3),
+            (63, -0.726_000_96),
+        ];
+        for (index, want) in pairs {
+            let got = embed[index];
+            assert!(
+                (got - want).abs() <= 1e-5 * want.abs().max(1.0),
+                "index {index}: {got} vs {want}"
+            );
+        }
+        // The second half is the cosine of the same angles.
+        for i in 0..32 {
+            let s = embed[i];
+            let c = embed[i + 32];
+            assert!(
+                (s * s + c * c - 1.0).abs() < 1e-5,
+                "row {i} is not on the circle"
+            );
+        }
+    }
+
+    #[test]
+    fn log_snr_grid_is_linear_in_gamma() {
+        let (gamma_0, gamma_1) = (-5.415_039_062_5, 4.854_888_183_593_75);
+        let grid = TimeSchedule::LogSnr.grid(32, gamma_0, gamma_1, 7.0);
+        assert_eq!(grid.len(), 33);
+        assert!((grid[0] - gamma_1).abs() < 1e-12);
+        assert!((grid[32] - gamma_0).abs() < 1e-12);
+        let step = grid[1] - grid[0];
+        for pair in grid.windows(2) {
+            assert!((pair[1] - pair[0] - step).abs() < 1e-12);
+        }
+        // Noisy first, clean last: gamma decreases along the grid.
+        assert!(step < 0.0);
+    }
+
+    #[test]
+    fn edm_sigma_grid_is_the_karras_warp() {
+        let (gamma_0, gamma_1) = (-5.415_039_062_5, 4.854_888_183_593_75);
+        let grid = TimeSchedule::EdmSigma.grid(8, gamma_0, gamma_1, 7.0);
+        assert_eq!(grid.len(), 9);
+        assert!((grid[0] - gamma_1).abs() < 1e-9, "{}", grid[0]);
+        assert!((grid[8] - gamma_0).abs() < 1e-9, "{}", grid[8]);
+        for pair in grid.windows(2) {
+            assert!(pair[1] < pair[0], "grid must be monotone: {pair:?}");
+        }
+        // The middle point is the rho-warp of sigma, not a linear gamma step.
+        let rho = 7.0f64;
+        let sigma_max = (gamma_1 / 2.0).exp();
+        let sigma_min = (gamma_0 / 2.0).exp();
+        let mid = (sigma_max.powf(1.0 / rho)
+            + 0.5 * (sigma_min.powf(1.0 / rho) - sigma_max.powf(1.0 / rho)))
+        .powf(rho);
+        assert!((grid[4] - 2.0 * mid.ln()).abs() < 1e-9, "{}", grid[4]);
+    }
+
+    /// Independent hand calculation of the DDIM definition.
+    #[test]
+    fn ddim_step_matches_a_hand_calculation() {
+        let (gamma_t, gamma_s) = (-2.0f64, -4.0f64);
+        let z = [0.3f64, -1.2];
+        let x = [0.9f64, 0.1];
+        let alpha_t = sigmoid(-gamma_t).sqrt();
+        let sigma_t = sigmoid(gamma_t).sqrt();
+        let alpha_s = sigmoid(-gamma_s).sqrt();
+        let sigma_s = sigmoid(gamma_s).sqrt();
+        let expect: Vec<f64> = (0..2)
+            .map(|i| {
+                let eps = (z[i] - alpha_t * x[i]) / sigma_t;
+                alpha_s * x[i] + sigma_s * eps
+            })
+            .collect();
+        let mut noise = InjectedNoise::new(Vec::new());
+        let mut got = z.to_vec();
+        transition(
+            Sampler::Ddim,
+            &mut got,
+            &x,
+            gamma_t,
+            gamma_s,
+            1.0,
+            &mut noise,
+        );
+        for (a, b) in got.iter().zip(&expect) {
+            assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+        }
+        // DDIM draws no noise.
+        assert_eq!(noise.remaining(), 0);
+    }
+
+    /// A DDIM step between two identical gammas reconstructs its own state:
+    /// `alpha x_hat + sigma eps` with `eps = (z - alpha x_hat)/sigma` is `z`.
+    #[test]
+    fn ddim_step_across_one_point_is_the_identity() {
+        let gamma = -1.5f64;
+        let z = [0.4f64, -0.7, 2.0];
+        let x = [0.2f64, 0.5, -0.1];
+        let mut got = z;
+        let mut noise = InjectedNoise::new(Vec::new());
+        transition(Sampler::Ddim, &mut got, &x, gamma, gamma, 1.0, &mut noise);
+        for (a, b) in got.iter().zip(&z) {
+            assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+        }
+    }
+
+    /// DDPM against the ancestral update written out by hand, with the noise
+    /// injected so the comparison is exact.
+    #[test]
+    fn ddpm_step_matches_a_hand_calculation() {
+        let (gamma_t, gamma_s) = (-1.0f64, -3.0f64);
+        let z = [0.6f64, -0.2];
+        let x = [-0.4f64, 0.8];
+        let draw = [0.25f64, -1.5];
+        let alpha_sq_t = sigmoid(-gamma_t);
+        let sigma_t = sigmoid(gamma_t).sqrt();
+        let alpha_t = alpha_sq_t.sqrt();
+        let alpha_sq_s = sigmoid(-gamma_s);
+        let alpha_s = alpha_sq_s.sqrt();
+        // c = -expm1(gamma_s - gamma_t) = 1 - exp(gamma_s - gamma_t)
+        let c = -(gamma_s - gamma_t).exp_m1();
+        let expect: Vec<f64> = (0..2)
+            .map(|i| {
+                let eps = (z[i] - alpha_t * x[i]) / sigma_t;
+                let x64 = x[i];
+                (1.0 - c) * (alpha_sq_s / alpha_sq_t).sqrt() * z[i]
+                    + c * alpha_s * x64
+                    + (c * (1.0 - alpha_sq_s)).max(0.0).sqrt() * draw[i]
+                    + 0.0 * eps
+            })
+            .collect();
+        let mut noise = InjectedNoise::new(draw.to_vec());
+        let mut got = z.to_vec();
+        transition(
+            Sampler::Ddpm,
+            &mut got,
+            &x,
+            gamma_t,
+            gamma_s,
+            1.0,
+            &mut noise,
+        );
+        for (a, b) in got.iter().zip(&expect) {
+            assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+        }
+        assert_eq!(noise.remaining(), 0);
+    }
+
+    #[test]
+    fn ddpm_at_one_point_adds_nothing() {
+        let gamma = -2.5f64;
+        let z = [0.3f64, 1.1];
+        let x = [0.7f64, -0.2];
+        let mut got = z;
+        let mut noise = InjectedNoise::new(vec![9.0, 9.0]);
+        transition(Sampler::Ddpm, &mut got, &x, gamma, gamma, 1.0, &mut noise);
+        // c = 0, so the noise term vanishes and the state is untouched.
+        for (a, b) in got.iter().zip(&z) {
+            assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn score_temperature_rescales_epsilon() {
+        let (gamma_t, gamma_s) = (-2.0f64, -4.0f64);
+        let z = [0.5f64];
+        let x = [0.8f64];
+        let alpha_t = sigmoid(-gamma_t).sqrt();
+        let sigma_t = sigmoid(gamma_t).sqrt();
+        let alpha_s = sigmoid(-gamma_s).sqrt();
+        let sigma_s = sigmoid(gamma_s).sqrt();
+        let temp = 0.3f64;
+        let eps = (z[0] - alpha_t * x[0]) / sigma_t / temp;
+        let x64 = (z[0] - sigma_t * eps) / alpha_t;
+        let expect = alpha_s * x64 + sigma_s * eps;
+        let mut noise = InjectedNoise::new(Vec::new());
+        let mut got = z;
+        transition(
+            Sampler::Ddim,
+            &mut got,
+            &x,
+            gamma_t,
+            gamma_s,
+            temp,
+            &mut noise,
+        );
+        assert!((got[0] - expect).abs() < 1e-12, "{} vs {expect}", got[0]);
+    }
+
+    #[test]
+    fn fresh_x0_renoises_the_clean_estimate() {
+        let (gamma_s, draw) = (-4.0f64, 0.75f64);
+        let x = [0.2f64];
+        let alpha_s = sigmoid(-gamma_s).sqrt();
+        let sigma_s = sigmoid(gamma_s).sqrt();
+        // gamma_t is only used for epsilon, which fresh_x0 ignores.
+        let mut noise = InjectedNoise::new(vec![draw]);
+        let mut got = [5.0f64];
+        transition(
+            Sampler::FreshX0,
+            &mut got,
+            &x,
+            -1.0,
+            gamma_s,
+            1.0,
+            &mut noise,
+        );
+        let expect = alpha_s * x[0] + sigma_s * draw;
+        assert!((got[0] - expect).abs() < 1e-12, "{} vs {expect}", got[0]);
+    }
+
+    #[test]
+    fn acceptance_takes_the_longest_agreeing_prefix() {
+        // next_ar predicts draft[0]; ar_pred[j] predicts draft[j + 1].
+        let draft = [10, 11, 12, 13];
+        // All four agree.
+        assert_eq!(acceptance(&draft, 10, &[11, 12, 13, 99]), (4, 99));
+        // First mismatch at index 1: draft[0] accepted, ar_pred[0] is the bonus.
+        assert_eq!(acceptance(&draft, 10, &[77, 12, 13, 14]), (1, 77));
+        // Immediate mismatch: nothing accepted, next_ar is the bonus.
+        assert_eq!(acceptance(&draft, 55, &[10, 11, 12, 13]), (0, 55));
+        // A later mismatch keeps only the leading run, not a longer agreeing
+        // tail: draft[2] == ar_pred[1] but draft[1] != ar_pred[0].
+        assert_eq!(acceptance(&draft, 10, &[99, 12, 13, 14]), (1, 99));
+    }
+
+    #[test]
+    fn prior_and_mean_are_exact_on_any_thread_count() {
+        // ADR-011 wants a deterministic reduction order: the same inputs must
+        // give the same bits on one thread or many. The vocab is not a multiple
+        // of the prior's chunk, so chunks straddle rows; both table widths are
+        // covered, the shipped 16 and the generic path.
+        for embed_dim in [16usize, 5] {
+            let (rows, vocab) = (3usize, 2 * PRIOR_CHUNK + 777);
+            let mut state = 0x9e37_79b9_7f4a_7c15u64;
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+            };
+            let logits: Vec<f32> = (0..rows * vocab).map(|_| (next() * 8.0) as f32).collect();
+            let z: Vec<f64> = (0..rows * embed_dim).map(|_| next()).collect();
+            let e: Vec<f32> = (0..vocab * embed_dim).map(|_| next() as f32).collect();
+            let run = |threads: usize| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .expect("pool")
+                    .install(|| {
+                        let mut l = logits.clone();
+                        add_prior(&mut l, &z, rows, vocab, embed_dim, 37.5, &e);
+                        let x = softmax_e(&l, &e, rows, vocab, embed_dim);
+                        (l, x)
+                    })
+            };
+            let (one_l, one_x) = run(1);
+            let (many_l, many_x) = run(5);
+            assert!(
+                one_l
+                    .iter()
+                    .zip(&many_l)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "add_prior differs between 1 and 5 threads at width {embed_dim}"
+            );
+            assert!(
+                one_x
+                    .iter()
+                    .zip(&many_x)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "softmax_e differs between 1 and 5 threads at width {embed_dim}"
+            );
+            // Each logit gets its own row's z against its own token's table row,
+            // including where a chunk straddles two rows (the tiny fixture's
+            // vocab fits in one chunk and never reaches that case).
+            for r in 0..rows {
+                for v in 0..vocab {
+                    let mut prior = 0.0f64;
+                    for i in 0..embed_dim {
+                        prior += z[r * embed_dim + i] * f64::from(e[v * embed_dim + i]);
+                    }
+                    let want = logits[r * vocab + v] + (37.5 * prior) as f32;
+                    assert_eq!(
+                        one_l[r * vocab + v].to_bits(),
+                        want.to_bits(),
+                        "prior at row {r}, token {v}, width {embed_dim}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn embedding_table_rows_are_renormalised() {
+        let raw = vec![3.0f32, 4.0, 0.0, 0.0, 0.0, 2.0];
+        let table = normalise_embedding_table(&raw, 2, 3).expect("table");
+        // 3,4,0 has norm 5; 0,0,2 has norm 2.
+        assert!((table[0] - 0.6).abs() < 1e-6);
+        assert!((table[1] - 0.8).abs() < 1e-6);
+        assert!((table[5] - 1.0).abs() < 1e-6);
+        // A zero row stays at zero rather than dividing by 1e-8.
+        let zeros = normalise_embedding_table(&[0.0f32, 0.0], 1, 2).expect("zeros");
+        assert!(zeros.iter().all(|v| *v == 0.0));
     }
 }

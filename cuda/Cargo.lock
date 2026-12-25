@@ -362,7 +362,6 @@ name = "mantle-ops"
 version = "1.4.1"
 dependencies = [
  "jpeg-decoder",
- "mantle-model",
  "png",
 ]
 
