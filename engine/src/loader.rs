@@ -2044,7 +2044,7 @@ fn is_non_attention_layer_type(layer_type: &str) -> bool {
     let normalized = layer_type.trim().to_ascii_lowercase();
     match normalized.as_str() {
         "" | "attention" | "full_attention" | "sliding_attention" => false,
-        "linear_attention" | "conv" => true,
+        "linear_attention" | "conv" | "mlp" => true,
         other => other.contains("linear") || other.contains("conv"),
     }
 }
@@ -5346,6 +5346,7 @@ mod tests {
     fn non_attention_layer_types_are_rejected() {
         assert!(is_non_attention_layer_type("linear_attention"));
         assert!(is_non_attention_layer_type("conv"));
+        assert!(is_non_attention_layer_type("mlp"));
         assert!(!is_non_attention_layer_type("full_attention"));
         assert!(!is_non_attention_layer_type("sliding_attention"));
     }

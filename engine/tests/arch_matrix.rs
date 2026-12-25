@@ -21,10 +21,10 @@ use mantle_engine::runtime::{
     ModelConfig, PerLayerInputLayer, QsaIndexer, Residual, ShortConvLayer, Weight,
 };
 use mantle_model::modelspec::{
-    ArchSpec, BlockSource, afmoe_spec, falcon_h1_spec, gemma_spec, gemma3_conditional_spec,
-    gemma3_spec, gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec, granite_spec, inkling2_spec,
-    lfm2_moe_spec, lfm2_spec, lfm3_omni_spec, lfm3_spec, lfm3_vl_spec, llama_spec,
-    minicpm5_moe_spec, mistral_spec, mistral3_spec, mistral5_spec, muse_glimmer_spec,
+    ArchSpec, BlockSource, afmoe_spec, dory2_spec, falcon_h1_spec, gemma_spec,
+    gemma3_conditional_spec, gemma3_spec, gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec,
+    granite_spec, inkling2_spec, lfm2_moe_spec, lfm2_spec, lfm3_omni_spec, lfm3_spec, lfm3_vl_spec,
+    llama_spec, minicpm5_moe_spec, mistral_spec, mistral3_spec, mistral5_spec, muse_glimmer_spec,
     nemotron_labs_sigma_spec, qwen3_spec, qwen4_moe_spec, qwen4_mtp_spec, qwen35_moe_spec,
     qwen35_spec, smol_lm3_spec, zaya_spec,
 };
@@ -231,6 +231,12 @@ fn entries() -> Vec<Entry> {
             spec: mistral5_fixture_spec,
             profile: Profile::Unsupported,
             notes: "Config/spec/inventory only (wide residual + GDP + DSA + latent shortcut MoE); no forward yet",
+        },
+        Entry {
+            spec_fn: "dory2_spec",
+            spec: dory2_spec,
+            profile: Profile::Unsupported,
+            notes: "Config/spec/inventory only (looped hybrid GDP + attention + ReLU2 MLP + loop conditioning); no forward yet",
         },
     ]
 }

@@ -21,7 +21,7 @@ use serde_json::{Map, Value, json};
 
 use crate::arch::HFConfig;
 use crate::error::ModelError;
-use crate::inventory::{LayerGeometry, TensorInventory, TensorWidth};
+use crate::inventory::{LayerGeometry, TensorInventory, TensorWidth, checked_dim_mul};
 
 /// The canonical `model_type` the converted config carries.
 pub const MODEL_TYPE: &str = "mistral_large5";
@@ -701,8 +701,7 @@ fn u64_of(value: i64) -> u64 {
 }
 
 fn checked_mul(a: u64, b: u64, what: &str) -> Result<u64, String> {
-    a.checked_mul(b)
-        .ok_or_else(|| format!("mistral5: {what} dimension overflow ({a} * {b})"))
+    checked_dim_mul("mistral5", a, b, what)
 }
 
 fn h(cfg: &HFConfig) -> u64 {

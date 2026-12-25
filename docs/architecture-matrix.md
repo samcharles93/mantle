@@ -33,3 +33,4 @@
 | `zaya_spec` | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | CCA + EDA top-1 skip MoE + self-speculative diffusion (`zaya_diffusion`, CPU token path) |
 | `muse_glimmer_spec` | [x] | [x] | [x] | [ ] | [ ] | [ ] | [ ] | Sliding + full NoPE + attn gate + `post_norm_eps` + scaleless embed/QK norm (CPU only; CUDA rejects `embedding_norm`) |
 | `mistral5_spec` | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | Config/spec/inventory only (wide residual + GDP + DSA + latent shortcut MoE); no forward yet |
+| `dory2_spec` | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | Config/spec/inventory only (looped hybrid GDP + attention + ReLU2 MLP + loop conditioning); no forward yet |
