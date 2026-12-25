@@ -602,21 +602,27 @@ mod avx2 {
         }
     }
 
+    /// Shared body of the grouped f16 dots: `load_k(i)` converts the eight
+    /// lanes at `i` to f32. Caller: avx2 and fma detected and `k` covers the
+    /// equal-length query rows.
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn dot_f16_group_with<const G: usize>(
+        qs: &[&[f32]; G],
+        k: &[u16],
+        load_k: impl Fn(usize) -> __m256,
+    ) -> [f32; G] {
+        let n = qs[0].len();
+        // SAFETY: `k` is at least `n` long, so eight lanes at `i + 8 <= n` and
+        // single values below `n` are in range.
+        unsafe { dot_group_fma(qs, n, load_k, |t| f16_to_f32(*k.get_unchecked(t))) }
+    }
+
     /// Grouped `dotF16SIMD`. Caller: features detected and `k` covers the
     /// equal-length query rows.
     #[target_feature(enable = "avx2,fma")]
     pub(super) unsafe fn dot_f16_group<const G: usize>(qs: &[&[f32]; G], k: &[u16]) -> [f32; G] {
-        let n = qs[0].len();
-        // SAFETY: `k` is at least `n` long, so eight lanes at `i + 8 <= n` and
-        // single values below `n` are in range.
-        unsafe {
-            dot_group_fma(
-                qs,
-                n,
-                |i| f16x8_to_f32(k.as_ptr().add(i)),
-                |t| f16_to_f32(*k.get_unchecked(t)),
-            )
-        }
+        // SAFETY: as in `dot_f16_group_with`.
+        unsafe { dot_f16_group_with(qs, k, |i| f16x8_to_f32(k.as_ptr().add(i))) }
     }
 
     /// [`dot_f16_group`] with the F16C conversion. Caller: avx2, fma and f16c
@@ -626,17 +632,8 @@ mod avx2 {
         qs: &[&[f32]; G],
         k: &[u16],
     ) -> [f32; G] {
-        let n = qs[0].len();
-        // SAFETY: `k` is at least `n` long, so eight lanes at `i + 8 <= n` and
-        // single values below `n` are in range.
-        unsafe {
-            dot_group_fma(
-                qs,
-                n,
-                |i| f16x8_to_f32_f16c(k.as_ptr().add(i)),
-                |t| f16_to_f32(*k.get_unchecked(t)),
-            )
-        }
+        // SAFETY: as in `dot_f16_group_with`.
+        unsafe { dot_f16_group_with(qs, k, |i| f16x8_to_f32_f16c(k.as_ptr().add(i))) }
     }
 
     /// Grouped [`super::dot_q8_x8`]. Each block of eight columns is loaded
@@ -726,6 +723,32 @@ mod avx2 {
         }
     }
 
+    /// Shared body of the scaled accumulations: `load_v(d)` loads eight value
+    /// lanes at `d` and `tail(row, i, d)` finishes the scalar columns.
+    ///
+    /// # Safety
+    ///
+    /// avx2 must be available, `out` must be `G * head_dim` long and
+    /// `load_v(d)` must be valid for `d + 8 <= head_dim`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn accumulate_scaled_group<const G: usize>(
+        out: &mut [f32],
+        head_dim: usize,
+        s: &[f32; G],
+        load_v: impl Fn(usize) -> __m256,
+        tail: impl Fn(&mut [f32], usize, usize),
+    ) {
+        let mut sv = [_mm256_setzero_ps(); G];
+        for (dst, &x) in sv.iter_mut().zip(s) {
+            *dst = _mm256_set1_ps(x);
+        }
+        // SAFETY: as guaranteed by the caller.
+        unsafe {
+            accumulate_group::<G>(out, head_dim, load_v, |x, i| _mm256_mul_ps(sv[i], x), tail)
+        }
+    }
+
     /// Caller: avx2 detected, `out` is `G * head_dim`, `v` covers a row.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn accumulate_scaled_f32_group<const G: usize>(
@@ -734,19 +757,15 @@ mod avx2 {
         s: &[f32; G],
         v: &[f32],
     ) {
-        let mut sv = [_mm256_setzero_ps(); G];
-        for (dst, &x) in sv.iter_mut().zip(s) {
-            *dst = _mm256_set1_ps(x);
-        }
         // SAFETY: `v` is at least `head_dim` long; the loads stay below it.
         unsafe {
-            accumulate_group::<G>(
+            accumulate_scaled_group::<G>(
                 out,
                 head_dim,
+                s,
                 |d| _mm256_loadu_ps(v.as_ptr().add(d)),
-                |x, i| _mm256_mul_ps(sv[i], x),
                 |row, i, d| super::accumulate_scaled_f32_scalar(row, s[i], &v[d..]),
-            )
+            );
         }
     }
 
@@ -758,19 +777,15 @@ mod avx2 {
         s: &[f32; G],
         v: &[u16],
     ) {
-        let mut sv = [_mm256_setzero_ps(); G];
-        for (dst, &x) in sv.iter_mut().zip(s) {
-            *dst = _mm256_set1_ps(x);
-        }
         // SAFETY: `v` is at least `head_dim` long; the loads stay below it.
         unsafe {
-            accumulate_group::<G>(
+            accumulate_scaled_group::<G>(
                 out,
                 head_dim,
+                s,
                 |d| f16x8_to_f32(v.as_ptr().add(d)),
-                |x, i| _mm256_mul_ps(sv[i], x),
                 |row, i, d| super::accumulate_scaled_f16_scalar(row, s[i], &v[d..]),
-            )
+            );
         }
     }
 
@@ -783,19 +798,15 @@ mod avx2 {
         s: &[f32; G],
         v: &[u16],
     ) {
-        let mut sv = [_mm256_setzero_ps(); G];
-        for (dst, &x) in sv.iter_mut().zip(s) {
-            *dst = _mm256_set1_ps(x);
-        }
         // SAFETY: `v` is at least `head_dim` long; the loads stay below it.
         unsafe {
-            accumulate_group::<G>(
+            accumulate_scaled_group::<G>(
                 out,
                 head_dim,
+                s,
                 |d| f16x8_to_f32_f16c(v.as_ptr().add(d)),
-                |x, i| _mm256_mul_ps(sv[i], x),
                 |row, i, d| super::accumulate_scaled_f16_scalar(row, s[i], &v[d..]),
-            )
+            );
         }
     }
 

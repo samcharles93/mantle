@@ -241,48 +241,6 @@ fn check_k_layout(
     require(operation, sub_scales, blocks, "sub_scales")
 }
 
-fn check_k4_layout(
-    operation: &'static str,
-    q_data: &DeviceBuffer,
-    super_scales: &DeviceBuffer,
-    sub_scales: &DeviceBuffer,
-    rows: usize,
-    cols: usize,
-    blocks_per_row: usize,
-) -> Result<(), CudaError> {
-    check_k_layout(
-        operation,
-        q_data,
-        super_scales,
-        sub_scales,
-        rows,
-        cols,
-        blocks_per_row,
-        16,
-    )
-}
-
-fn check_k6_layout(
-    operation: &'static str,
-    q_data: &DeviceBuffer,
-    super_scales: &DeviceBuffer,
-    sub_scales: &DeviceBuffer,
-    rows: usize,
-    cols: usize,
-    blocks_per_row: usize,
-) -> Result<(), CudaError> {
-    check_k_layout(
-        operation,
-        q_data,
-        super_scales,
-        sub_scales,
-        rows,
-        cols,
-        blocks_per_row,
-        24,
-    )
-}
-
 /// Layout check shared by the packed 4-bit formats whose scales are one
 /// 16-bit value per entry: `scale_count` of them, named `scales_name`.
 fn check_packed4_layout(
@@ -1312,7 +1270,7 @@ pub fn dequantize_k4_to_f16(
     cols: usize,
 ) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaDequantizeK4ToF16";
-    check_k4_layout(
+    check_k_layout(
         OP,
         q_data,
         super_scales_f16,
@@ -1320,6 +1278,7 @@ pub fn dequantize_k4_to_f16(
         rows,
         cols,
         blocks_per_row,
+        16,
     )?;
     if out_f16.dtype() != DType::F16 {
         return Err(CudaError::invalid(OP, "out_f16 must be F16"));
@@ -1797,7 +1756,7 @@ fn launch_raw(
     let op = engine.name(layout);
     let shape = check_batch_shape(op, rows, n, cols, blocks_per_row)?;
     match layout {
-        "k4" => check_k4_layout(
+        "k4" | "k6" => check_k_layout(
             op,
             q_data,
             super_scales.ok_or_else(|| CudaError::invalid(op, "super_scales is required"))?,
@@ -1805,15 +1764,7 @@ fn launch_raw(
             rows,
             cols,
             blocks_per_row,
-        )?,
-        "k6" => check_k6_layout(
-            op,
-            q_data,
-            super_scales.ok_or_else(|| CudaError::invalid(op, "super_scales is required"))?,
-            sub_scales.ok_or_else(|| CudaError::invalid(op, "sub_scales is required"))?,
-            rows,
-            cols,
-            blocks_per_row,
+            if layout == "k6" { 24 } else { 16 },
         )?,
         _ => check_q4_layout(
             op,
@@ -2940,8 +2891,17 @@ pub fn quant_matvec_k4_gate_up_act_batch_mma(
 ) -> Result<(), CudaError> {
     let op = "mantleCudaQuantMatVecK4GateUpActBatchMMA";
     let shape = check_batch_shape(op, rows, n, cols, blocks_per_row)?;
-    check_k4_layout(op, q_gate, super_gate, sub_gate, rows, cols, blocks_per_row)?;
-    check_k4_layout(op, q_up, super_up, sub_up, rows, cols, blocks_per_row)?;
+    check_k_layout(
+        op,
+        q_gate,
+        super_gate,
+        sub_gate,
+        rows,
+        cols,
+        blocks_per_row,
+        16,
+    )?;
+    check_k_layout(op, q_up, super_up, sub_up, rows, cols, blocks_per_row, 16)?;
     shape.validate(op, x, y, BatchEngine::MmaHilo)?;
     check_scratch(op, &shape, xq, xsc, None, None)?;
     let (out_xq_ptr, out_xsc_ptr) = check_out_quant(op, rows, n, out_quant)?;
