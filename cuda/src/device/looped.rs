@@ -418,6 +418,9 @@ pub(super) fn planned_native_moe_bytes(
 
 /// Whether `instance` uses the block-attention-residual / looped decoder path.
 pub(super) fn is_block_residual_model(instance: &Instance) -> bool {
+    if super::latent_loop::is_latent_loop_model(instance) {
+        return false;
+    }
     instance.config.block_residual_layers > 0
         || instance.attention_residual_output_query.is_some()
         || instance.config.loop_passes_max > 1
@@ -429,6 +432,9 @@ pub(super) fn resolve_loop_passes(
     instance: &Instance,
     requested: Option<usize>,
 ) -> Result<usize, DeviceError> {
+    if super::latent_loop::is_latent_loop_model(instance) {
+        return super::latent_loop::resolve_latent_loop_passes(instance, requested);
+    }
     let config = &instance.config;
     let looped = config.loop_layer_start < config.loop_layer_end;
     if !looped {

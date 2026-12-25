@@ -1,0 +1,781 @@
+#include <cuda_runtime.h>
+#include "quant_act.h"
+
+namespace {
+
+__device__ __forceinline__ float ll_softplus(float x) {
+    if (x > 20.0f) return x;
+    if (x < -20.0f) return expf(x);
+    return log1pf(expf(x));
+}
+
+__device__ __forceinline__ float ll_sigmoid(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float ll_silu(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float ll_block_sum(float val, float* warp_smem) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int warps = (blockDim.x + 31) >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        val += __shfl_down_sync(0xffffffffu, val, off);
+    }
+    if (lane == 0) {
+        warp_smem[warp] = val;
+    }
+    __syncthreads();
+    float total = 0.0f;
+    if (warp == 0) {
+        float wv = (lane < warps) ? warp_smem[lane] : 0.0f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            wv += __shfl_down_sync(0xffffffffu, wv, off);
+        }
+        total = wv;
+    }
+    return total;
+}
+
+__global__ void concat_3_rows_f32_kernel(
+    float* __restrict__ out,
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    const float* __restrict__ c,
+    int n_rows,
+    int a_cols,
+    int b_cols,
+    int c_cols
+) {
+    const int total_cols = a_cols + b_cols + c_cols;
+    const size_t total = (size_t)n_rows * (size_t)total_cols;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const size_t row = idx / (size_t)total_cols;
+    const int col = (int)(idx - row * (size_t)total_cols);
+    if (col < a_cols) {
+        out[idx] = a[row * (size_t)a_cols + (size_t)col];
+    } else if (col < a_cols + b_cols) {
+        out[idx] = b[row * (size_t)b_cols + (size_t)(col - a_cols)];
+    } else {
+        out[idx] = c[row * (size_t)c_cols + (size_t)(col - a_cols - b_cols)];
+    }
+}
+
+// Register-resident Gated DeltaProduct (GDP) recurrence specialized for
+// head_key_dim=64, head_value_dim=32. Two warps (64 threads) per value head
+// hold the full 64x32 state in registers across all timesteps and Householder
+// steps. `qkv_order == 0` expects `[v_0..v_{M-1}, k_0..k_{M-1}, q]` (Vkq);
+// `qkv_order != 0` expects `[q, k_0..k_{M-1}, v_0..v_{M-1}]` (Qkv).
+__global__ void gdp_recurrent_fast_64x32_f32_kernel(
+    float* __restrict__ state,
+    const float* __restrict__ conv_out,
+    const float* __restrict__ a_log,
+    const float* __restrict__ a_in,
+    const float* __restrict__ b_in,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ out,
+    float scale,
+    float l2_eps,
+    int n,
+    int n_value_heads,
+    int n_key_heads,
+    int n_householder,
+    int qkv_order
+) {
+    const int hv = (int)blockIdx.x;
+    if (hv >= n_value_heads || n <= 0) return;
+    const int group_size = n_value_heads / n_key_heads;
+    const int hk = hv / group_size;
+
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int k_start = warp * 32;
+
+    const int key_dim = n_key_heads * 64;
+    const int value_dim = n_value_heads * 32;
+    const int conv_dim = n_householder * value_dim + (n_householder + 1) * key_dim;
+    const size_t v_base = qkv_order ? (size_t)(n_householder + 1) * (size_t)key_dim : 0;
+    const size_t k_base = qkv_order ? (size_t)key_dim : (size_t)n_householder * (size_t)value_dim;
+    const size_t q_base = qkv_order ? 0 : k_base + (size_t)n_householder * (size_t)key_dim;
+
+    float* state_h = state + (size_t)hv * (64 * 32);
+    const float a = a_log[hv];
+    const float dt_b = dt_bias[hv];
+
+    __shared__ float k_sh[64];
+    __shared__ float q_sh[64];
+    __shared__ float red_norm[2];
+    __shared__ float red_vec[2][32];
+    __shared__ float s_scalars[2];
+
+    float s[32];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        s[i] = state_h[(size_t)(k_start + i) * 32 + (size_t)lane];
+    }
+
+    for (int t = 0; t < n; ++t) {
+        const float* row = conv_out + (size_t)t * (size_t)conv_dim;
+        if (tid == 0) {
+            const float da = a_in[(size_t)t * (size_t)n_value_heads + (size_t)hv] + dt_b;
+            s_scalars[0] = expf(-expf(a) * ll_softplus(da));
+        }
+        __syncthreads();
+        const float dec = s_scalars[0];
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            s[i] *= dec;
+        }
+
+        for (int h = 0; h < n_householder; ++h) {
+            const float* k_h = row + k_base + (size_t)h * (size_t)key_dim + (size_t)hk * 64;
+            const float kv = k_h[tid];
+            float k_sq = kv * kv;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                k_sq += __shfl_xor_sync(0xffffffffu, k_sq, off);
+            }
+            if (lane == 0) {
+                red_norm[warp] = k_sq;
+            }
+            if (tid == 0) {
+                const size_t b_idx =
+                    ((size_t)t * (size_t)n_householder + (size_t)h) * (size_t)n_value_heads
+                    + (size_t)hv;
+                s_scalars[1] = ll_sigmoid(b_in[b_idx]);
+            }
+            __syncthreads();
+            const float inv_k = rsqrtf(red_norm[0] + red_norm[1] + l2_eps);
+            k_sh[tid] = kv * inv_k;
+            const float bet = s_scalars[1];
+            __syncthreads();
+
+            float kv_mem = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                kv_mem += s[i] * k_sh[k_start + i];
+            }
+            red_vec[warp][lane] = kv_mem;
+            __syncthreads();
+
+            const float total_kv = red_vec[0][lane] + red_vec[1][lane];
+            const float* v_h = row + v_base + (size_t)h * (size_t)value_dim + (size_t)hv * 32;
+            const float delta = bet * (v_h[lane] - total_kv);
+#pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                s[i] += k_sh[k_start + i] * delta;
+            }
+            __syncthreads();
+        }
+
+        const float* q_t = row + q_base + (size_t)hk * 64;
+        const float qv = q_t[tid];
+        float q_sq = qv * qv;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            q_sq += __shfl_xor_sync(0xffffffffu, q_sq, off);
+        }
+        if (lane == 0) {
+            red_norm[warp] = q_sq;
+        }
+        __syncthreads();
+        const float inv_q = rsqrtf(red_norm[0] + red_norm[1] + l2_eps);
+        q_sh[tid] = qv * inv_q;
+        __syncthreads();
+
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            sum += s[i] * q_sh[k_start + i];
+        }
+        red_vec[warp][lane] = sum;
+        __syncthreads();
+
+        if (warp == 0) {
+            float* out_t = out + (size_t)t * (size_t)value_dim + (size_t)hv * 32;
+            out_t[lane] = (red_vec[0][lane] + red_vec[1][lane]) * scale;
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        state_h[(size_t)(k_start + i) * 32 + (size_t)lane] = s[i];
+    }
+}
+
+__global__ void gdp_recurrent_generic_f32_kernel(
+    float* __restrict__ state,
+    const float* __restrict__ conv_out,
+    const float* __restrict__ a_log,
+    const float* __restrict__ a_in,
+    const float* __restrict__ b_in,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ out,
+    float scale,
+    float l2_eps,
+    int n,
+    int head_key_dim,
+    int head_value_dim,
+    int n_value_heads,
+    int n_key_heads,
+    int n_householder,
+    int qkv_order
+) {
+    const int hv = (int)blockIdx.x;
+    if (hv >= n_value_heads || n <= 0) return;
+    const int group_size = n_value_heads / n_key_heads;
+    const int hk = hv / group_size;
+
+    const int tid = (int)threadIdx.x;
+    const int key_dim = n_key_heads * head_key_dim;
+    const int value_dim = n_value_heads * head_value_dim;
+    const int conv_dim = n_householder * value_dim + (n_householder + 1) * key_dim;
+    const size_t v_base = qkv_order ? (size_t)(n_householder + 1) * (size_t)key_dim : 0;
+    const size_t k_base = qkv_order ? (size_t)key_dim : (size_t)n_householder * (size_t)value_dim;
+    const size_t q_base = qkv_order ? 0 : k_base + (size_t)n_householder * (size_t)key_dim;
+    const size_t kv_size = (size_t)head_key_dim * (size_t)head_value_dim;
+    float* state_h = state + (size_t)hv * kv_size;
+
+    const float a = a_log[hv];
+    const float dt_b = dt_bias[hv];
+
+    extern __shared__ float shmem[];
+    float* qk_sh = shmem;
+    float* delta = qk_sh + head_key_dim;
+    float* red = delta + head_value_dim;
+    float* s_scalars = red + blockDim.x;
+
+    for (int t = 0; t < n; ++t) {
+        const float* row = conv_out + (size_t)t * (size_t)conv_dim;
+        if (tid == 0) {
+            const float da = a_in[(size_t)t * (size_t)n_value_heads + (size_t)hv] + dt_b;
+            s_scalars[0] = expf(-expf(a) * ll_softplus(da));
+        }
+        __syncthreads();
+        const float dec = s_scalars[0];
+        for (size_t idx = (size_t)tid; idx < kv_size; idx += blockDim.x) {
+            state_h[idx] *= dec;
+        }
+        __syncthreads();
+
+        for (int h = 0; h < n_householder; ++h) {
+            const float* k_h =
+                row + k_base + (size_t)h * (size_t)key_dim + (size_t)hk * (size_t)head_key_dim;
+            float sq = 0.0f;
+            for (int i = tid; i < head_key_dim; i += blockDim.x) {
+                const float kv = k_h[i];
+                qk_sh[i] = kv;
+                sq += kv * kv;
+            }
+            red[tid] = sq;
+            __syncthreads();
+            for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+                if (tid < stride) {
+                    red[tid] += red[tid + stride];
+                }
+                __syncthreads();
+            }
+            if (tid == 0) {
+                s_scalars[0] = rsqrtf(red[0] + l2_eps);
+                const size_t b_idx =
+                    ((size_t)t * (size_t)n_householder + (size_t)h) * (size_t)n_value_heads
+                    + (size_t)hv;
+                s_scalars[1] = ll_sigmoid(b_in[b_idx]);
+            }
+            __syncthreads();
+            const float inv_k = s_scalars[0];
+            const float bet = s_scalars[1];
+            for (int i = tid; i < head_key_dim; i += blockDim.x) {
+                qk_sh[i] *= inv_k;
+            }
+            __syncthreads();
+
+            const float* v_h =
+                row + v_base + (size_t)h * (size_t)value_dim + (size_t)hv * (size_t)head_value_dim;
+            for (int v_idx = tid; v_idx < head_value_dim; v_idx += blockDim.x) {
+                float pred = 0.0f;
+                for (int kk = 0; kk < head_key_dim; ++kk) {
+                    pred += state_h[(size_t)kk * (size_t)head_value_dim + (size_t)v_idx] * qk_sh[kk];
+                }
+                delta[v_idx] = (v_h[v_idx] - pred) * bet;
+            }
+            __syncthreads();
+
+            for (size_t idx = (size_t)tid; idx < kv_size; idx += blockDim.x) {
+                const size_t kk = idx / (size_t)head_value_dim;
+                const size_t v_idx = idx - kk * (size_t)head_value_dim;
+                state_h[idx] += qk_sh[kk] * delta[v_idx];
+            }
+            __syncthreads();
+        }
+
+        const float* q_t = row + q_base + (size_t)hk * (size_t)head_key_dim;
+        float q_sq = 0.0f;
+        for (int i = tid; i < head_key_dim; i += blockDim.x) {
+            const float qv = q_t[i];
+            qk_sh[i] = qv;
+            q_sq += qv * qv;
+        }
+        red[tid] = q_sq;
+        __syncthreads();
+        for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                red[tid] += red[tid + stride];
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            s_scalars[0] = rsqrtf(red[0] + l2_eps);
+        }
+        __syncthreads();
+        const float inv_q = s_scalars[0];
+        for (int i = tid; i < head_key_dim; i += blockDim.x) {
+            qk_sh[i] *= inv_q;
+        }
+        __syncthreads();
+
+        float* out_t = out + (size_t)t * (size_t)value_dim + (size_t)hv * (size_t)head_value_dim;
+        for (int v_idx = tid; v_idx < head_value_dim; v_idx += blockDim.x) {
+            float sum = 0.0f;
+            for (int kk = 0; kk < head_key_dim; ++kk) {
+                sum += state_h[(size_t)kk * (size_t)head_value_dim + (size_t)v_idx] * qk_sh[kk];
+            }
+            out_t[v_idx] = sum * scale;
+        }
+        __syncthreads();
+    }
+}
+
+// Group RMSNorm with per-channel weights `[n_groups * group_size]`, SiLU gate,
+// configurable `NormBeforeGate`, and optional fused int8 block quantization
+// when `n_rows == 1 && group_size % 32 == 0`.
+template <bool NormBeforeGate>
+__global__ void group_rmsnorm_gated_f32_kernel(
+    float* __restrict__ out,
+    const float* __restrict__ o,
+    const float* __restrict__ z,
+    const float* __restrict__ weight,
+    int8_t* __restrict__ xq,
+    float* __restrict__ xs,
+    float eps,
+    int group_size,
+    int n_groups
+) {
+    const int g = (int)blockIdx.x;
+    const int r = (int)blockIdx.y;
+    const size_t value_dim = (size_t)n_groups * (size_t)group_size;
+    const size_t group_off = (size_t)g * (size_t)group_size;
+    const size_t base_off = (size_t)r * value_dim + group_off;
+
+    const float* o_g = o + base_off;
+    const float* z_g = z + base_off;
+    const float* w_g = weight + group_off;
+    float* out_g = (out != nullptr) ? (out + base_off) : nullptr;
+
+    __shared__ float warp_smem[32];
+    __shared__ float inv_rms;
+    const int tid = (int)threadIdx.x;
+
+    float sum_sq = 0.0f;
+    for (int i = tid; i < group_size; i += blockDim.x) {
+        const float u = NormBeforeGate ? o_g[i] : (o_g[i] * ll_silu(z_g[i]));
+        sum_sq += u * u;
+    }
+    const float total = ll_block_sum(sum_sq, warp_smem);
+    if (tid == 0) {
+        inv_rms = rsqrtf(total / (float)group_size + eps);
+    }
+    __syncthreads();
+
+    const float sc = inv_rms;
+    for (int base = 0; base < group_size; base += blockDim.x) {
+        const int i = base + tid;
+        const int valid = i < group_size;
+        float val = 0.0f;
+        if (valid) {
+            if constexpr (NormBeforeGate) {
+                val = (o_g[i] * sc * w_g[i]) * ll_silu(z_g[i]);
+            } else {
+                val = (o_g[i] * ll_silu(z_g[i])) * sc * w_g[i];
+            }
+            if (out_g != nullptr) {
+                out_g[i] = val;
+            }
+        }
+        if (xq != nullptr) {
+            const int warp_base = base + (tid & ~31);
+            if (warp_base < group_size) {
+                mantle_quantize_block_32(
+                    val, valid, tid & 31, xq, xs, (int)((group_off + (size_t)warp_base) >> 5));
+            }
+        }
+    }
+}
+
+__global__ void relu2_quant_f32_kernel(
+    float* __restrict__ out,
+    const float* __restrict__ input,
+    int8_t* __restrict__ xq,
+    float* __restrict__ xs,
+    int n_elems
+) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int valid = idx < (size_t)n_elems;
+    float val = 0.0f;
+    if (valid) {
+        const float v = input[idx];
+        val = (v > 0.0f) ? (v * v) : 0.0f;
+        if (out != nullptr) {
+            out[idx] = val;
+        }
+    }
+    if (xq != nullptr) {
+        const size_t blk = idx >> 5;
+        if (blk * 32 < (size_t)n_elems) {
+            mantle_quantize_block_32(val, valid, threadIdx.x & 31, xq, xs, (int)blk);
+        }
+    }
+}
+
+__global__ void rmsnorm_film_f32_kernel(
+    float* __restrict__ out,
+    const float* __restrict__ x,
+    const float* __restrict__ norm_w,
+    const float* __restrict__ scale,
+    const float* __restrict__ shift,
+    const float* __restrict__ input_mix,
+    const float* __restrict__ input_h,
+    float eps,
+    int hidden
+) {
+    const int r = (int)blockIdx.x;
+    const size_t row_off = (size_t)r * (size_t)hidden;
+    const float* x_r = x + row_off;
+    float* out_r = out + row_off;
+    const float* ih_r = (input_h != nullptr) ? (input_h + row_off) : nullptr;
+
+    __shared__ float warp_smem[32];
+    __shared__ float inv_rms;
+    const int tid = (int)threadIdx.x;
+
+    float sum_sq = 0.0f;
+    for (int i = tid; i < hidden; i += blockDim.x) {
+        const float v = x_r[i];
+        sum_sq += v * v;
+    }
+    const float total = ll_block_sum(sum_sq, warp_smem);
+    if (tid == 0) {
+        inv_rms = rsqrtf(total / (float)hidden + eps);
+    }
+    __syncthreads();
+
+    const float sc = inv_rms;
+    for (int i = tid; i < hidden; i += blockDim.x) {
+        float y = x_r[i] * sc * norm_w[i];
+        if (scale != nullptr) {
+            y = scale[i] * y + shift[i];
+        }
+        if (input_mix != nullptr && ih_r != nullptr) {
+            y += input_mix[i] * ih_r[i];
+        }
+        out_r[i] = y;
+    }
+}
+
+__global__ void mul_broadcast_f32_kernel(
+    float* __restrict__ x,
+    const float* __restrict__ vec,
+    int n_rows,
+    int cols
+) {
+    const size_t total = (size_t)n_rows * (size_t)cols;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int c = (int)(idx % (size_t)cols);
+    x[idx] *= vec[c];
+}
+
+__global__ void gated_residual_f32_kernel(
+    float* __restrict__ x,
+    const float* __restrict__ branch,
+    const float* __restrict__ gate,
+    int n_rows,
+    int cols
+) {
+    const size_t total = (size_t)n_rows * (size_t)cols;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int c = (int)(idx % (size_t)cols);
+    x[idx] += gate[c] * branch[idx];
+}
+
+__global__ void add2_f32_kernel(
+    float* __restrict__ out,
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    int n_elems
+) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < (size_t)n_elems) {
+        out[idx] = a[idx] + b[idx];
+    }
+}
+
+__global__ void loop_state_update_exit_f32_kernel(
+    float* __restrict__ state,
+    const float* __restrict__ x,
+    const float* __restrict__ proj_out,
+    const float* __restrict__ proj_bias,
+    const float* __restrict__ base_alpha_sp,
+    const float* __restrict__ exit_gate,
+    int n_rows,
+    int hidden
+) {
+    const size_t total = (size_t)n_rows * (size_t)hidden;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int c = (int)(idx % (size_t)hidden);
+    const float beta_s = ll_sigmoid(proj_out[idx] + proj_bias[c]) * base_alpha_sp[c];
+    const float st = state[idx];
+    const float new_st = st + beta_s * (x[idx] - st);
+    state[idx] = st + exit_gate[c] * (new_st - st);
+}
+
+} // namespace
+
+extern "C" {
+
+int mantleCudaConcat3RowsF32(
+    float* out,
+    const float* a,
+    const float* b,
+    const float* c,
+    int n_rows,
+    int a_cols,
+    int b_cols,
+    int c_cols,
+    cudaStream_t stream
+) {
+    if (!out || !a || !b || !c || n_rows <= 0 || a_cols <= 0 || b_cols <= 0 || c_cols <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    const size_t total = (size_t)n_rows * (size_t)(a_cols + b_cols + c_cols);
+    const int block = 256;
+    const size_t grid = (total + block - 1) / block;
+    concat_3_rows_f32_kernel<<<grid, block, 0, stream>>>(
+        out, a, b, c, n_rows, a_cols, b_cols, c_cols);
+    return cudaGetLastError();
+}
+
+int mantleCudaGdpRecurrentF32(
+    float* state,
+    const float* conv_out,
+    const float* a_log,
+    const float* a_in,
+    const float* b_in,
+    const float* dt_bias,
+    float* out,
+    float scale,
+    float l2_eps,
+    int n,
+    int head_key_dim,
+    int head_value_dim,
+    int n_value_heads,
+    int n_key_heads,
+    int n_householder,
+    int qkv_order,
+    cudaStream_t stream
+) {
+    if (!state || !conv_out || !a_log || !a_in || !b_in || !dt_bias || !out) {
+        return cudaErrorInvalidValue;
+    }
+    if (n <= 0 || head_key_dim <= 0 || head_value_dim <= 0 || n_value_heads <= 0
+        || n_key_heads <= 0 || n_householder <= 0 || (n_value_heads % n_key_heads) != 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (head_key_dim == 64 && head_value_dim == 32) {
+        gdp_recurrent_fast_64x32_f32_kernel<<<n_value_heads, 64, 0, stream>>>(
+            state, conv_out, a_log, a_in, b_in, dt_bias, out, scale, l2_eps, n, n_value_heads,
+            n_key_heads, n_householder, qkv_order);
+        return cudaGetLastError();
+    }
+    int block = 128;
+    if (head_key_dim <= 32 && head_value_dim <= 32) block = 64;
+    const size_t shmem = ((size_t)head_key_dim + (size_t)head_value_dim + (size_t)block + 2)
+        * sizeof(float);
+    gdp_recurrent_generic_f32_kernel<<<n_value_heads, block, shmem, stream>>>(
+        state, conv_out, a_log, a_in, b_in, dt_bias, out, scale, l2_eps, n, head_key_dim,
+        head_value_dim, n_value_heads, n_key_heads, n_householder, qkv_order);
+    return cudaGetLastError();
+}
+
+int mantleCudaGroupRmsNormGatedF32(
+    float* out,
+    const float* o,
+    const float* z,
+    const float* weight,
+    int8_t* xq,
+    float* xs,
+    float eps,
+    int group_size,
+    int n_groups,
+    int n_rows,
+    int norm_before_gate,
+    cudaStream_t stream
+) {
+    if (!o || !z || !weight || group_size <= 0 || n_groups <= 0 || n_rows <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (!out && !xq) {
+        return cudaErrorInvalidValue;
+    }
+    if (xq && (!xs || n_rows != 1 || (group_size % 32) != 0)) {
+        return cudaErrorInvalidValue;
+    }
+    int block = 256;
+    if (group_size < 256) block = 128;
+    if (group_size < 128) block = 64;
+    dim3 grid(n_groups, n_rows);
+    if (norm_before_gate) {
+        group_rmsnorm_gated_f32_kernel<true><<<grid, block, 0, stream>>>(
+            out, o, z, weight, xq, xs, eps, group_size, n_groups);
+    } else {
+        group_rmsnorm_gated_f32_kernel<false><<<grid, block, 0, stream>>>(
+            out, o, z, weight, xq, xs, eps, group_size, n_groups);
+    }
+    return cudaGetLastError();
+}
+
+int mantleCudaRelu2QuantF32(
+    float* out,
+    const float* input,
+    int8_t* xq,
+    float* xs,
+    int n_elems,
+    cudaStream_t stream
+) {
+    if (!input || n_elems <= 0 || (!out && !xq)) {
+        return cudaErrorInvalidValue;
+    }
+    if (xq && (!xs || (n_elems % 32) != 0)) {
+        return cudaErrorInvalidValue;
+    }
+    const int block = 256;
+    const size_t grid = ((size_t)n_elems + block - 1) / block;
+    relu2_quant_f32_kernel<<<grid, block, 0, stream>>>(out, input, xq, xs, n_elems);
+    return cudaGetLastError();
+}
+
+int mantleCudaRmsNormFilmF32(
+    float* out,
+    const float* x,
+    const float* norm_w,
+    const float* scale,
+    const float* shift,
+    const float* input_mix,
+    const float* input_h,
+    float eps,
+    int n_rows,
+    int hidden,
+    cudaStream_t stream
+) {
+    if (!out || !x || !norm_w || n_rows <= 0 || hidden <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    if ((scale == nullptr) != (shift == nullptr)) {
+        return cudaErrorInvalidValue;
+    }
+    if ((input_mix == nullptr) != (input_h == nullptr)) {
+        return cudaErrorInvalidValue;
+    }
+    int block = 256;
+    if (hidden < 256) block = 128;
+    if (hidden < 128) block = 64;
+    rmsnorm_film_f32_kernel<<<n_rows, block, 0, stream>>>(
+        out, x, norm_w, scale, shift, input_mix, input_h, eps, hidden);
+    return cudaGetLastError();
+}
+
+int mantleCudaMulBroadcastF32(
+    float* x,
+    const float* vec,
+    int n_rows,
+    int cols,
+    cudaStream_t stream
+) {
+    if (!x || !vec || n_rows <= 0 || cols <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    const size_t total = (size_t)n_rows * (size_t)cols;
+    const int block = 256;
+    const size_t grid = (total + block - 1) / block;
+    mul_broadcast_f32_kernel<<<grid, block, 0, stream>>>(x, vec, n_rows, cols);
+    return cudaGetLastError();
+}
+
+int mantleCudaGatedResidualF32(
+    float* x,
+    const float* branch,
+    const float* gate,
+    int n_rows,
+    int cols,
+    cudaStream_t stream
+) {
+    if (!x || !branch || !gate || n_rows <= 0 || cols <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    const size_t total = (size_t)n_rows * (size_t)cols;
+    const int block = 256;
+    const size_t grid = (total + block - 1) / block;
+    gated_residual_f32_kernel<<<grid, block, 0, stream>>>(x, branch, gate, n_rows, cols);
+    return cudaGetLastError();
+}
+
+int mantleCudaAdd2F32(
+    float* out,
+    const float* a,
+    const float* b,
+    int n_elems,
+    cudaStream_t stream
+) {
+    if (!out || !a || !b || n_elems <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    const int block = 256;
+    const size_t grid = ((size_t)n_elems + block - 1) / block;
+    add2_f32_kernel<<<grid, block, 0, stream>>>(out, a, b, n_elems);
+    return cudaGetLastError();
+}
+
+int mantleCudaLoopStateUpdateExitF32(
+    float* state,
+    const float* x,
+    const float* proj_out,
+    const float* proj_bias,
+    const float* base_alpha_sp,
+    const float* exit_gate,
+    int n_rows,
+    int hidden,
+    cudaStream_t stream
+) {
+    if (!state || !x || !proj_out || !proj_bias || !base_alpha_sp || !exit_gate
+        || n_rows <= 0 || hidden <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    const size_t total = (size_t)n_rows * (size_t)hidden;
+    const int block = 256;
+    const size_t grid = (total + block - 1) / block;
+    loop_state_update_exit_f32_kernel<<<grid, block, 0, stream>>>(
+        state, x, proj_out, proj_bias, base_alpha_sp, exit_gate, n_rows, hidden);
+    return cudaGetLastError();
+}
+
+} // extern "C"

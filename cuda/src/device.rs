@@ -84,6 +84,7 @@ mod generate;
 mod graphs;
 mod host_routed;
 mod kv_cache;
+mod latent_loop;
 mod layer;
 mod load;
 mod looped;
@@ -660,6 +661,7 @@ pub struct DeviceModel {
     resident_embedding: Option<Resident>,
     per_layer: Option<DevicePerLayerInputs>,
     looped: Option<Box<looped::DeviceLooped>>,
+    latent_loop: Option<Box<latent_loop::DeviceLatentLoop>>,
     mtp: Option<Box<mtp::DeviceTapDrafter>>,
     nextn_mtp: Option<Box<nextn_mtp::DeviceNextnMtp>>,
     output: Resident,
@@ -797,7 +799,11 @@ impl DeviceModel {
 
     /// Decoder layers the model runs.
     pub fn layer_count(&self) -> usize {
-        self.layers.len()
+        if let Some(ll) = self.latent_loop.as_deref() {
+            ll.layer_count()
+        } else {
+            self.layers.len()
+        }
     }
 
     /// A handle to the per-operation table, when the model was loaded with
@@ -886,6 +892,9 @@ impl DeviceModel {
     }
 
     fn has_host_ffn_layers(&self) -> bool {
+        if let Some(ll) = self.latent_loop.as_deref() {
+            return ll.has_host_mlp();
+        }
         self.layers.iter().any(|layer| {
             matches!(
                 layer.ffn,
@@ -964,7 +973,11 @@ impl DeviceModel {
                 .looped
                 .as_deref()
                 .is_some_and(looped::DeviceLooped::has_taps),
-            chunk_counts: attention_chunk_counts(&self.layers, pos, self.cuda.sm_count()),
+            chunk_counts: if let Some(ll) = self.latent_loop.as_deref() {
+                ll.attention_chunk_counts(pos, self.cuda.sm_count())
+            } else {
+                attention_chunk_counts(&self.layers, pos, self.cuda.sm_count())
+            },
             qsa_cap_blocks: qsa_cap_blocks_for_layers(&self.layers, &self.kv, pos),
         }
     }
@@ -1021,6 +1034,7 @@ impl DeviceModel {
                 resident_embedding,
                 per_layer,
                 looped,
+                latent_loop,
                 output,
                 lm_head_screen,
                 head_input,
@@ -1054,7 +1068,29 @@ impl DeviceModel {
                     HeadOutput::Argmax => lm_head_screen.as_ref().map(|s| (s, false)),
                     HeadOutput::ScreenedTopK => lm_head_screen.as_ref().map(|s| (s, true)),
                 };
-                let screened = if let Some(looped) = looped.as_deref_mut() {
+                let screened = if let Some(ll) = latent_loop.as_deref_mut() {
+                    let output_norm = head_input.norm().ok_or_else(|| {
+                        shape(
+                            "output_norm",
+                            "latent-loop model requires a single output norm",
+                        )
+                    })?;
+                    latent_loop::run_latent_loop_core_layers(
+                        cuda,
+                        blas,
+                        scratch,
+                        output,
+                        screen,
+                        output_norm,
+                        ll,
+                        *rms_epsilon,
+                        *lm_head_multiplier,
+                        *final_logit_softcap,
+                        *int8_decode,
+                        pos,
+                        Some(step_meta),
+                    )?
+                } else if let Some(looped) = looped.as_deref_mut() {
                     let output_norm = head_input.norm().ok_or_else(|| {
                         shape("output_norm", "looped model requires a single output norm")
                     })?;
@@ -1391,6 +1427,14 @@ impl DeviceModel {
         }
 
         self.embed_token(token)?;
+        if self.latent_loop.is_some() {
+            if taps.is_some() {
+                return Err(unsupported(
+                    "latent-loop forward_token_with_taps is not supported on CUDA",
+                ));
+            }
+            return self.run_latent_loop_core(head_output);
+        }
         if self.looped.is_some() {
             return self.run_looped_core(head_output, taps);
         }

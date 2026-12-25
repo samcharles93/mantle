@@ -75,6 +75,9 @@ pub(super) fn validate_supported_with(
     loop_passes: usize,
     specache: Option<&DeviceSpecacheOptions>,
 ) -> Result<(), DeviceError> {
+    if latent_loop::is_latent_loop_model(instance) {
+        return latent_loop::validate_latent_loop(instance, kv_type, loop_passes, specache);
+    }
     let config = &instance.config;
     let is_block = looped::is_block_residual_model(instance);
     if let Some(sc) = specache {

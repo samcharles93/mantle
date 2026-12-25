@@ -57,6 +57,7 @@ const KERNELS: &[&str] = &[
     "nvtx_shim",
     "memcpy_batch",
     "lm_head_screen",
+    "latent_loop",
 ];
 
 fn main() {

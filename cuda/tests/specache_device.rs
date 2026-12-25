@@ -144,6 +144,7 @@ fn synthetic_gqa_instance(
         mamba_conv_kernel: 0,
         mtp_config: None,
         single_forward: None,
+        latent_loop: None,
     };
 
     let w_scale = 0.35 / (hidden as f32).sqrt();
@@ -165,6 +166,7 @@ fn synthetic_gqa_instance(
         layers.push(Layer {
             index: idx,
             is_recurrent: false,
+            single_sublayer: false,
             head_count,
             head_kv,
             head_dim,
@@ -240,6 +242,8 @@ fn synthetic_gqa_instance(
             controllers: None,
             short_conv: None,
             delta_net: None,
+            gdp: None,
+            loop_conditioning: None,
             ngram_embed: None,
             qsa_indexer: None,
             mamba: None,
@@ -303,6 +307,7 @@ fn synthetic_gqa_instance(
         declared_towers: Vec::new(),
         tap_drafter: None,
         nextn_mtp: None,
+        latent_loop: None,
     }
 }
 

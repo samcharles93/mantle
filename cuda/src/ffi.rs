@@ -3657,6 +3657,110 @@ unsafe extern "C" {
         out_id: *mut i32,
         stream: CudaStream,
     ) -> i32;
+    // Latent-loop and Gated DeltaProduct (GDP) linear-attention kernels.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaConcat3RowsF32(
+        out: *mut f32,
+        a: *const f32,
+        b: *const f32,
+        c: *const f32,
+        n_rows: i32,
+        a_cols: i32,
+        b_cols: i32,
+        c_cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaGdpRecurrentF32(
+        state: *mut f32,
+        conv_out: *const f32,
+        a_log: *const f32,
+        a_in: *const f32,
+        b_in: *const f32,
+        dt_bias: *const f32,
+        out: *mut f32,
+        scale: f32,
+        l2_eps: f32,
+        n: i32,
+        head_key_dim: i32,
+        head_value_dim: i32,
+        n_value_heads: i32,
+        n_key_heads: i32,
+        n_householder: i32,
+        qkv_order: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaGroupRmsNormGatedF32(
+        out: *mut f32,
+        o: *const f32,
+        z: *const f32,
+        weight: *const f32,
+        xq: *mut i8,
+        xs: *mut f32,
+        eps: f32,
+        group_size: i32,
+        n_groups: i32,
+        n_rows: i32,
+        norm_before_gate: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaRelu2QuantF32(
+        out: *mut f32,
+        input: *const f32,
+        xq: *mut i8,
+        xs: *mut f32,
+        n_elems: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaRmsNormFilmF32(
+        out: *mut f32,
+        x: *const f32,
+        norm_w: *const f32,
+        scale: *const f32,
+        shift: *const f32,
+        input_mix: *const f32,
+        input_h: *const f32,
+        eps: f32,
+        n_rows: i32,
+        hidden: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaMulBroadcastF32(
+        x: *mut f32,
+        vec: *const f32,
+        n_rows: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaGatedResidualF32(
+        x: *mut f32,
+        branch: *const f32,
+        gate: *const f32,
+        n_rows: i32,
+        cols: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaAdd2F32(
+        out: *mut f32,
+        a: *const f32,
+        b: *const f32,
+        n_elems: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaLoopStateUpdateExitF32(
+        state: *mut f32,
+        x: *const f32,
+        proj_out: *const f32,
+        proj_bias: *const f32,
+        base_alpha_sp: *const f32,
+        exit_gate: *const f32,
+        n_rows: i32,
+        hidden: i32,
+        stream: CudaStream,
+    ) -> i32;
 }
 
 /// Copies the runtime's message for `code` into a `String`.

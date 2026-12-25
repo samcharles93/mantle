@@ -15,6 +15,7 @@ pub(super) struct DeviceCheckpoint {
     pub(super) qsa_tail: Vec<(usize, Vec<u8>)>,
     pub(super) ring_kv: Vec<(usize, DeviceKvSnapshot)>,
     pub(super) looped: Option<looped::LoopedCheckpoint>,
+    pub(super) latent_loop: Option<latent_loop::LatentLoopCheckpoint>,
     pub(super) mtp: Option<mtp::MtpCheckpoint>,
     pub(super) nextn_mtp: Option<nextn_mtp::NextnMtpCheckpoint>,
 }
@@ -849,6 +850,9 @@ impl DeviceModel {
         if let Some(looped) = &mut self.looped {
             looped.reset(&self.cuda)?;
         }
+        if let Some(ll) = &mut self.latent_loop {
+            ll.reset(&self.cuda)?;
+        }
         if let Some(mtp) = &mut self.mtp {
             mtp.reset(&self.cuda)?;
         }
@@ -871,6 +875,7 @@ impl DeviceModel {
 
     pub(super) fn has_non_kv_state(&self) -> bool {
         self.looped.is_some()
+            || self.latent_loop.is_some()
             || self.mtp.is_some()
             || self.nextn_mtp.is_some()
             || self.layers.iter().any(|l| {
@@ -962,6 +967,11 @@ impl DeviceModel {
             .as_deref()
             .map(|l| l.checkpoint_async(&self.cuda))
             .transpose()?;
+        let latent_loop = self
+            .latent_loop
+            .as_deref()
+            .map(|ll| ll.checkpoint_async(&self.cuda))
+            .transpose()?;
         let mtp = self
             .mtp
             .as_deref()
@@ -984,6 +994,7 @@ impl DeviceModel {
             qsa_tail,
             ring_kv,
             looped,
+            latent_loop,
             mtp,
             nextn_mtp,
         })
@@ -1038,6 +1049,9 @@ impl DeviceModel {
         }
         if let (Some(looped), Some(saved)) = (&mut self.looped, &ckpt.looped) {
             looped.restore_checkpoint_async(&self.cuda, saved)?;
+        }
+        if let (Some(ll), Some(saved)) = (&mut self.latent_loop, &ckpt.latent_loop) {
+            ll.restore_checkpoint_async(&self.cuda, saved)?;
         }
         if let (Some(mtp), Some(saved)) = (&mut self.mtp, &ckpt.mtp) {
             mtp.restore_checkpoint_async(&self.cuda, saved)?;

@@ -92,6 +92,7 @@ impl DeviceModel {
             specache_opts,
         )?;
         let is_looped = looped::is_block_residual_model(&instance);
+        let is_latent_loop = latent_loop::is_latent_loop_model(&instance);
 
         // MTP is strictly opt-in via `options.mtp`; never infer it from container contents.
         if !options.mtp {
@@ -215,6 +216,8 @@ impl DeviceModel {
         let scratch_bytes = scratch_bytes(&dims_pre)?
             .checked_add(if is_looped {
                 looped::LoopedScratch::planned_bytes(&instance)
+            } else if is_latent_loop {
+                latent_loop::LatentLoopDeviceScratch::planned_bytes(&instance)
             } else {
                 0
             })
@@ -479,21 +482,27 @@ impl DeviceModel {
             None => None,
         };
 
-        let mut layers = Vec::with_capacity(instance.layers.len());
-        for (index, layer) in instance.layers.iter().enumerate() {
-            layers.push(upload_layer(
-                &cuda,
-                &instance,
-                index,
-                layer,
-                moe_on_device[index],
-                router_on_device[index],
-                shared_on_device[index],
-                pool_experts[index],
-                dense_ffn_on_device[index],
-                &mut cache,
-                &mut v_ones_cache,
-            )?);
+        let mut layers = Vec::with_capacity(if is_latent_loop {
+            0
+        } else {
+            instance.layers.len()
+        });
+        if !is_latent_loop {
+            for (index, layer) in instance.layers.iter().enumerate() {
+                layers.push(upload_layer(
+                    &cuda,
+                    &instance,
+                    index,
+                    layer,
+                    moe_on_device[index],
+                    router_on_device[index],
+                    shared_on_device[index],
+                    pool_experts[index],
+                    dense_ffn_on_device[index],
+                    &mut cache,
+                    &mut v_ones_cache,
+                )?);
+            }
         }
 
         let scratch = Scratch::new(&cuda, &dims)?;
@@ -512,6 +521,17 @@ impl DeviceModel {
                 &instance,
                 loop_passes,
                 verify_cfg,
+            )?)
+        } else {
+            None
+        };
+        let latent_loop_static = if is_latent_loop {
+            Some(latent_loop::LatentLoopStatic::build(
+                &cuda,
+                &instance,
+                loop_passes,
+                &dense_ffn_on_device,
+                &mut cache,
             )?)
         } else {
             None
@@ -545,6 +565,9 @@ impl DeviceModel {
             looped_static
                 .as_ref()
                 .map_or(0, looped::LoopedStatic::aux_byte_len)
+                + latent_loop_static
+                    .as_ref()
+                    .map_or(0, latent_loop::LatentLoopStatic::aux_byte_len)
                 + mtp_static.as_ref().map_or(0, mtp::MtpStatic::aux_byte_len)
                 + nextn_static
                     .as_ref()
@@ -573,6 +596,9 @@ impl DeviceModel {
             + looped_static
                 .as_ref()
                 .map_or(0, looped::LoopedStatic::scratch_byte_len)
+            + latent_loop_static
+                .as_ref()
+                .map_or(0, latent_loop::LatentLoopStatic::scratch_byte_len)
             + mtp_static
                 .as_ref()
                 .map_or(0, mtp::MtpStatic::scratch_byte_len)
@@ -703,16 +729,21 @@ impl DeviceModel {
             .ok_or_else(|| shape("residency", "allocation size overflows usize"))?;
 
         let mut specache_layer_id = 0usize;
-        let (kv, looped_state) = match looped_static {
-            Some(state) => {
+        let (kv, looped_state, latent_loop_state) = match (looped_static, latent_loop_static) {
+            (Some(state), _) => {
                 let state =
                     state.with_kv(&cuda, &instance, context, options.kv_type, extra_ring)?;
                 (
                     (0..instance.layers.len()).map(|_| None).collect(),
                     Some(Box::new(state)),
+                    None,
                 )
             }
-            None => {
+            (_, Some(state)) => {
+                let state = state.with_kv(&cuda, context, options.kv_type)?;
+                (Vec::new(), None, Some(Box::new(state)))
+            }
+            (None, None) => {
                 let mut kv = Vec::with_capacity(instance.layers.len());
                 for (index, layer) in instance.layers.iter().enumerate() {
                     if let Some(sc_opts) = specache_opts
@@ -754,7 +785,7 @@ impl DeviceModel {
                         )?);
                     }
                 }
-                (kv, None)
+                (kv, None, None)
             }
         };
         let specache_shared = if let Some(sc_opts) = specache_opts
@@ -789,9 +820,10 @@ impl DeviceModel {
             )?)),
             _ => None,
         };
-        let actual_kv_bytes: usize = match &looped_state {
-            Some(state) => state.kv_byte_len(),
-            None => kv.iter().flatten().map(DeviceKv::byte_len).sum(),
+        let actual_kv_bytes: usize = match (&looped_state, &latent_loop_state) {
+            (Some(state), _) => state.kv_byte_len(),
+            (_, Some(state)) => state.kv_byte_len(),
+            (None, None) => kv.iter().flatten().map(DeviceKv::byte_len).sum(),
         } + specache_shared
             .as_deref()
             .map_or(0, SpecacheShared::byte_len)
@@ -840,24 +872,31 @@ impl DeviceModel {
         let mut device_dense_ffn_layers = 0usize;
         let mut host_dense_ffn_layers = 0usize;
         let mut host_weight_bytes = 0usize;
-        for (index, layer) in instance.layers.iter().enumerate() {
-            if layer.moe.is_some() {
-                match &layers[index].ffn {
-                    DeviceFfn::DeviceRouted(_) => device_expert_layers += 1,
-                    DeviceFfn::HostRouted(host) => {
-                        host_expert_layers += 1;
-                        host_weight_bytes += host.block.weight_bytes();
+        if let Some(ll) = latent_loop_state.as_deref() {
+            let (dev, host, bytes) = ll.mlp_residency_stats();
+            device_dense_ffn_layers = dev;
+            host_dense_ffn_layers = host;
+            host_weight_bytes = bytes;
+        } else {
+            for (index, layer) in instance.layers.iter().enumerate() {
+                if layer.moe.is_some() {
+                    match &layers[index].ffn {
+                        DeviceFfn::DeviceRouted(_) => device_expert_layers += 1,
+                        DeviceFfn::HostRouted(host) => {
+                            host_expert_layers += 1;
+                            host_weight_bytes += host.block.weight_bytes();
+                        }
+                        DeviceFfn::Dense(_) | DeviceFfn::HostDense(_) => {}
                     }
-                    DeviceFfn::Dense(_) | DeviceFfn::HostDense(_) => {}
-                }
-            } else {
-                match &layers[index].ffn {
-                    DeviceFfn::Dense(_) => device_dense_ffn_layers += 1,
-                    DeviceFfn::HostDense(host) => {
-                        host_dense_ffn_layers += 1;
-                        host_weight_bytes += host.weight_bytes();
+                } else {
+                    match &layers[index].ffn {
+                        DeviceFfn::Dense(_) => device_dense_ffn_layers += 1,
+                        DeviceFfn::HostDense(host) => {
+                            host_dense_ffn_layers += 1;
+                            host_weight_bytes += host.weight_bytes();
+                        }
+                        DeviceFfn::DeviceRouted(_) | DeviceFfn::HostRouted(_) => {}
                     }
-                    DeviceFfn::DeviceRouted(_) | DeviceFfn::HostRouted(_) => {}
                 }
             }
         }
@@ -884,6 +923,7 @@ impl DeviceModel {
             resident_embedding,
             per_layer,
             looped: looped_state,
+            latent_loop: latent_loop_state,
             mtp: mtp_state,
             nextn_mtp: nextn_state,
             output,

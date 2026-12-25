@@ -129,11 +129,13 @@ fn supported_instance_with_heads(head_count: usize, head_kv: usize, head_dim: us
         mamba_conv_kernel: 0,
         mtp_config: None,
         single_forward: None,
+        latent_loop: None,
     };
 
     let layer = Layer {
         index: 0,
         is_recurrent: false,
+        single_sublayer: false,
         head_count,
         head_kv,
         head_dim,
@@ -185,6 +187,8 @@ fn supported_instance_with_heads(head_count: usize, head_kv: usize, head_dim: us
         controllers: None,
         short_conv: None,
         delta_net: None,
+        gdp: None,
+        loop_conditioning: None,
         ngram_embed: None,
         qsa_indexer: None,
         mamba: None,
@@ -229,6 +233,7 @@ fn supported_instance_with_heads(head_count: usize, head_kv: usize, head_dim: us
         declared_towers: Vec::new(),
         tap_drafter: None,
         nextn_mtp: None,
+        latent_loop: None,
     }
 }
 

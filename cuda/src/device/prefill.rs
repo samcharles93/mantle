@@ -322,7 +322,9 @@ impl DeviceModel {
                     format!("expected {n} rows of width {}", self.dims.hidden),
                 ));
             }
-            if self.looped.is_some() && rows.iter().any(Option::is_some) {
+            if (self.looped.is_some() || self.latent_loop.is_some())
+                && rows.iter().any(Option::is_some)
+            {
                 return Err(unsupported(
                     "looped decoder does not support input embeddings",
                 ));
@@ -341,6 +343,17 @@ impl DeviceModel {
         let _stage = StageGuard::new(&self.cuda, Stage::Prefill, n);
         if let Some(sc) = self.specache.as_deref_mut() {
             flush_pending_d2h_all(&mut self.kv, sc)?;
+        }
+        if self.latent_loop.is_some() {
+            if positions_3d.is_some() {
+                return Err(unsupported("latent-loop decoder does not support 3D MRoPE"));
+            }
+            if mantle_engine::taps::is_active() {
+                return Err(unsupported(
+                    "latent-loop activation capture requires --backend cpu",
+                ));
+            }
+            return self.prefill_latent_loop(tokens);
         }
         if self.looped.is_some() {
             if positions_3d.is_some() {
@@ -446,6 +459,7 @@ impl DeviceModel {
         !self.specache_enabled
             && self.owned_layer_end() == self.layers.len()
             && self.looped.is_none()
+            && self.latent_loop.is_none()
             && self.nextn_mtp.is_none()
             && self.rope_delta == 0
             && self.prefill_gate(2).is_none()
@@ -1111,9 +1125,9 @@ impl DeviceModel {
         if n < 2 {
             return Some("fewer than two tokens: the reference needs at least two rows".into());
         }
-        // `prefill()` dispatches `self.looped.is_some()` to `self.prefill_looped`
+        // `prefill()` dispatches `self.looped.is_some()` and `self.latent_loop.is_some()`
         // ahead of `prefill_gate`; keep this defensive guard here too.
-        if self.looped.is_some() {
+        if self.looped.is_some() || self.latent_loop.is_some() {
             return Some(format!(
                 "architecture {} runs the exact token-by-token path",
                 self.arch

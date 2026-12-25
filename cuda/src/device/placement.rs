@@ -1245,7 +1245,12 @@ pub(super) fn plan_dense_ffn_residency(
 ) -> Result<Vec<bool>, DeviceError> {
     let n = instance.layers.len();
     let all_device = vec![true; n];
-    let has_dense = instance.layers.iter().any(|l| l.moe.is_none());
+    let is_latent_loop = latent_loop::is_latent_loop_model(instance);
+    let has_dense = if is_latent_loop {
+        instance.layers.iter().any(|l| l.attn_type == "mlp")
+    } else {
+        instance.layers.iter().any(|l| l.moe.is_none())
+    };
     if !has_dense {
         return Ok(all_device);
     }
@@ -1344,6 +1349,20 @@ pub(super) fn plan_dense_ffn_residency(
 
     let mut dense_on_device = none_device;
     let mut running = base_fixed;
+    if is_latent_loop {
+        for index in latent_loop::order_latent_loop_mlp_candidates(instance, loop_passes) {
+            let ffn_bytes = latent_loop::latent_loop_mlp_weight_bytes(&instance.layers[index])?;
+            if running
+                .saturating_add(ffn_bytes)
+                .saturating_add(total_reserve)
+                <= budget
+            {
+                dense_on_device[index] = true;
+                running = running.saturating_add(ffn_bytes);
+            }
+        }
+        return Ok(dense_on_device);
+    }
     for (index, layer) in instance.layers.iter().enumerate() {
         if layer.moe.is_some() {
             continue;

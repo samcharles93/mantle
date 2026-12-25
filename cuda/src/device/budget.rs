@@ -3,6 +3,9 @@
 use super::*;
 
 pub(super) fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
+    if latent_loop::is_latent_loop_model(instance) {
+        return latent_loop::dims_of_latent_loop(instance);
+    }
     let hidden = instance.config.embedding_length;
     let vocab = instance.config.vocab_size;
     let mut n_head = instance.head_count;
@@ -251,6 +254,15 @@ pub(super) fn planned_weight_bytes_inner(
     }
     if resident_embedding {
         account_weight(&instance.embeddings, &mut seen, &mut total)?;
+    }
+    if latent_loop::is_latent_loop_model(instance) {
+        latent_loop::account_latent_loop_weights(
+            instance,
+            dense_ffn_on_device,
+            &mut seen,
+            &mut total,
+        )?;
+        return Ok(total);
     }
     for (index, layer) in instance.layers.iter().enumerate() {
         account_layer_weights(
@@ -545,6 +557,14 @@ pub(super) fn planned_aux_bytes_with(
     if let Some(norm) = instance.head_input.norm() {
         add_typed(&mut bytes, &mut count, norm.len(), 4)?;
     }
+    if latent_loop::is_latent_loop_model(instance) {
+        let (ll_aux, ll_count) = latent_loop::planned_latent_loop_aux_bytes(instance, loop_passes)?;
+        bytes = bytes
+            .checked_add(ll_aux)
+            .ok_or_else(|| shape("residency", "latent-loop auxiliary size overflows usize"))?;
+        count += ll_count;
+        return Ok((bytes, count));
+    }
     let (stream_aux, stream_count) = planned_stream_aux_bytes(instance)?;
     bytes = bytes
         .checked_add(stream_aux)
@@ -784,6 +804,15 @@ fn planned_kv_rounded(
     specache: Option<&DeviceSpecacheOptions>,
     granule: usize,
 ) -> Result<usize, DeviceError> {
+    if latent_loop::is_latent_loop_model(instance) {
+        return latent_loop::planned_latent_loop_kv_rounded(
+            instance,
+            kv_type,
+            context,
+            loop_passes,
+            granule,
+        );
+    }
     let overflow = || shape("kv cache", "allocation size overflows usize");
     let is_block = looped::is_block_residual_model(instance);
     let extra_ring = instance
