@@ -726,6 +726,8 @@ struct ChunkResult {
     rows: Vec<Vec<f32>>,
     /// Every row's final residual before the output norm, when requested.
     hidden: Option<Vec<f32>>,
+    /// Every row's final pre-head-mixer residual streams, when requested.
+    streams: Option<Vec<f32>>,
 }
 
 /// `prefillTokens`: batched chunks when eligible, otherwise the exact
@@ -740,20 +742,32 @@ pub(crate) fn prefill(
     embeds: Option<&[Option<Vec<f32>>]>,
 ) -> Result<Vec<f32>, ForwardError> {
     let rope_delta = model.rope_delta;
-    prefill_inner(model, tokens, embeds, rope_delta, None)
+    let (logits, _) = prefill_inner(model, tokens, embeds, rope_delta, None, false)?;
+    Ok(logits)
+}
+
+pub(crate) fn prefill_capturing_streams(
+    model: &mut Model,
+    tokens: &[i32],
+) -> Result<(Vec<f32>, Vec<f32>), ForwardError> {
+    let rope_delta = model.rope_delta;
+    let (logits, streams) = prefill_inner(model, tokens, None, rope_delta, None, true)?;
+    Ok((logits, streams.unwrap_or_default()))
 }
 
 pub(crate) fn prefill_multimodal(
     model: &mut Model,
     prompt: &crate::multimodal::ExpandedPrompt,
 ) -> Result<Vec<f32>, ForwardError> {
-    prefill_inner(
+    let (logits, _) = prefill_inner(
         model,
         &prompt.tokens,
         Some(&prompt.embeds),
         prompt.rope_delta,
         prompt.positions_3d.as_deref(),
-    )
+        false,
+    )?;
+    Ok(logits)
 }
 
 fn prefill_inner(
@@ -762,7 +776,8 @@ fn prefill_inner(
     embeds: Option<&[Option<Vec<f32>>]>,
     rope_delta: isize,
     positions_3d: Option<&[[usize; 3]]>,
-) -> Result<Vec<f32>, ForwardError> {
+    capture_streams: bool,
+) -> Result<(Vec<f32>, Option<Vec<f32>>), ForwardError> {
     if tokens.is_empty() {
         return Err(shape_error("prompt", "no tokens to prefill"));
     }
@@ -797,6 +812,8 @@ fn prefill_inner(
             fallback_reason: Some(reason),
         };
         let mut last = Vec::new();
+        let mut captured_streams =
+            capture_streams.then(|| Vec::with_capacity(tokens.len() * model.stream_state().len()));
         let lookahead_window = 64usize;
         let window_prefetch =
             model.config.engram_prefetch && model.dims.streams.ngram_embed > 0 && tokens.len() > 1;
@@ -826,12 +843,18 @@ fn prefill_inner(
                 if crate::taps::is_wanted(model.instance.output.name()) {
                     model.record_output_head_tap()?;
                 }
+                if let Some(buf) = &mut captured_streams {
+                    buf.extend_from_slice(model.stream_state());
+                }
                 continue;
             }
             last =
                 model.forward_token_for_prefill(tok, row, !window_prefetch, rope_delta, pos_3d)?;
+            if let Some(buf) = &mut captured_streams {
+                buf.extend_from_slice(model.stream_state());
+            }
         }
-        return Ok(last);
+        return Ok((last, captured_streams));
     }
 
     // Pre-flight every KV slot the prompt will touch. This only allocates
@@ -864,6 +887,7 @@ fn prefill_inner(
             Emit::Last,
             false,
             false,
+            capture_streams,
         )
     };
 
@@ -876,7 +900,10 @@ fn prefill_inner(
                 chunks: tokens.len().div_ceil(model.max_batch),
                 fallback_reason: None,
             };
-            Ok(result.rows.into_iter().next_back().unwrap_or_default())
+            Ok((
+                result.rows.into_iter().next_back().unwrap_or_default(),
+                result.streams,
+            ))
         }
         Err(err) => Err(err),
     }
@@ -907,6 +934,25 @@ pub(crate) fn forward_tokens(
     model: &mut Model,
     tokens: &[i32],
 ) -> Result<Vec<Vec<f32>>, ForwardError> {
+    let (rows, _) = forward_tokens_inner(model, tokens, false)?;
+    Ok(rows)
+}
+
+pub(crate) fn forward_tokens_capturing_streams(
+    model: &mut Model,
+    tokens: &[i32],
+) -> Result<(Vec<Vec<f32>>, Vec<f32>), ForwardError> {
+    let (rows, streams) = forward_tokens_inner(model, tokens, true)?;
+    Ok((rows, streams.unwrap_or_default()))
+}
+
+type ForwardTokensOut = (Vec<Vec<f32>>, Option<Vec<f32>>);
+
+fn forward_tokens_inner(
+    model: &mut Model,
+    tokens: &[i32],
+    capture_streams: bool,
+) -> Result<ForwardTokensOut, ForwardError> {
     if tokens.is_empty() {
         return Err(shape_error("prompt", "no tokens to process"));
     }
@@ -947,16 +993,22 @@ pub(crate) fn forward_tokens(
                 Emit::All,
                 false,
                 false,
+                capture_streams,
             )
         }?;
         model.pos += tokens.len();
-        return Ok(result.rows);
+        return Ok((result.rows, result.streams));
     }
     let mut rows = Vec::with_capacity(tokens.len());
+    let mut captured_streams =
+        capture_streams.then(|| Vec::with_capacity(tokens.len() * model.stream_state().len()));
     for &tok in tokens {
         rows.push(model.forward_token(tok)?);
+        if let Some(buf) = &mut captured_streams {
+            buf.extend_from_slice(model.stream_state());
+        }
     }
-    Ok(rows)
+    Ok((rows, captured_streams))
 }
 
 /// Advance `seqs` by one token each (`tokens[r]` at `seqs[r].pos`) in a single
@@ -1065,6 +1117,7 @@ pub(crate) fn decode_batch(
             target.reborrow(),
             Emit::All,
             None,
+            None,
         )?
     };
     for seq in seqs.iter_mut() {
@@ -1169,6 +1222,7 @@ pub(crate) fn block_non_causal(
             Emit::All,
             true,
             true,
+            false,
         )?
     };
     let hidden = result
@@ -1298,6 +1352,7 @@ pub(crate) fn encode_clean(model: &mut Model, tokens: &[i32]) -> Result<Vec<f32>
             Emit::None,
             false,
             true,
+            false,
         )
     }?;
     model.pos += tokens.len();
@@ -1447,10 +1502,12 @@ fn block_rows(
                     },
                     Emit::None,
                     Some(&mut hidden_rows),
+                    None,
                 )
                 .map(|_| ChunkResult {
                     rows: Vec::new(),
                     hidden: Some(hidden_rows),
+                    streams: None,
                 })
             }
             None => run_chunks(
@@ -1467,6 +1524,7 @@ fn block_rows(
                 Emit::None,
                 true,
                 true,
+                false,
             ),
         }
     };
@@ -1583,12 +1641,15 @@ fn run_chunks(
     emit: Emit,
     non_causal: bool,
     capture_hidden: bool,
+    capture_streams: bool,
 ) -> Result<ChunkResult, ForwardError> {
     let max_batch = batch.max_batch;
     let total = input.len();
     let mut rows = Vec::new();
     let mut all_hidden = Vec::new();
+    let mut all_streams = Vec::new();
     let mut captured = false;
+    let mut captured_streams = false;
     let mut start = 0usize;
     while start < total {
         let end = (start + max_batch).min(total);
@@ -1599,6 +1660,7 @@ fn run_chunks(
             _ => Emit::None,
         };
         let mut hidden_rows = Vec::new();
+        let mut stream_rows = Vec::new();
         let result = chunk_forward(
             instance,
             scratch,
@@ -1620,17 +1682,31 @@ fn run_chunks(
             } else {
                 None
             },
+            if capture_streams {
+                Some(&mut stream_rows)
+            } else {
+                None
+            },
         )?;
         rows.extend(result);
         if capture_hidden {
             all_hidden.extend_from_slice(&hidden_rows);
             captured = true;
         }
+        if capture_streams {
+            all_streams.extend_from_slice(&stream_rows);
+            captured_streams = true;
+        }
         start = end;
     }
     Ok(ChunkResult {
         rows,
         hidden: if captured { Some(all_hidden) } else { None },
+        streams: if captured_streams {
+            Some(all_streams)
+        } else {
+            None
+        },
     })
 }
 
@@ -1733,6 +1809,7 @@ fn chunk_forward(
     mut target: BatchTarget<'_, '_>,
     emit: Emit,
     hidden_out: Option<&mut Vec<f32>>,
+    streams_out: Option<&mut Vec<f32>>,
 ) -> Result<Vec<Vec<f32>>, ForwardError> {
     let _non_causal = target.is_non_causal();
     let n = input.len();
@@ -1945,6 +2022,12 @@ fn chunk_forward(
     if let Some(out) = hidden_out {
         out.clear();
         out.extend_from_slice(&batch.x[..n * hidden]);
+    }
+    if let Some(out) = streams_out {
+        out.clear();
+        if streams > 0 {
+            out.extend_from_slice(&batch.st_state[..n * streams * hidden]);
+        }
     }
 
     let vocab = instance.config.vocab_size;

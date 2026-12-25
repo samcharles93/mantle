@@ -238,7 +238,7 @@ impl StreamScratch {
     }
 }
 
-fn validate_mixer(
+pub(super) fn validate_mixer(
     mixer: &StreamMixer,
     streams: usize,
     hidden: usize,
@@ -390,11 +390,10 @@ pub(super) fn validate_streams(instance: &Instance) -> Result<(), DeviceError> {
 }
 
 pub(super) fn stream_dims(instance: &Instance) -> (usize, usize, usize) {
-    let HeadInput::Streams(head) = &instance.head_input else {
-        return (0, 0, 0);
+    let (head_streams, mut max_rank, mut max_ngram_embed) = match &instance.head_input {
+        HeadInput::Streams(head) => (head.streams, head.down.rows(), 0usize),
+        HeadInput::Norm(_) => return (0, 0, 0),
     };
-    let mut max_rank = head.down.rows();
-    let mut max_ngram_embed = 0usize;
     for layer in &instance.layers {
         if let Residual::Streams { attn, ffn } = &layer.residual {
             max_rank = max_rank.max(attn.down.rows()).max(ffn.down.rows());
@@ -404,7 +403,13 @@ pub(super) fn stream_dims(instance: &Instance) -> (usize, usize, usize) {
             max_ngram_embed = max_ngram_embed.max(heads * block.head_dim);
         }
     }
-    (head.streams, max_rank, max_ngram_embed)
+    if let Some(nextn) = instance.nextn_mtp.as_deref() {
+        max_rank = max_rank.max(nextn.head_mixer.down.rows());
+        if let Residual::Streams { attn, ffn } = &nextn.layer.residual {
+            max_rank = max_rank.max(attn.down.rows()).max(ffn.down.rows());
+        }
+    }
+    (head_streams, max_rank, max_ngram_embed)
 }
 
 pub(super) fn account_mixer_weights(
@@ -447,6 +452,13 @@ pub(super) fn planned_stream_aux_bytes(instance: &Instance) -> Result<(usize, us
     };
     if let HeadInput::Streams(head) = &instance.head_input {
         add(head.norm.len())?;
+    }
+    if let Some(nextn) = instance.nextn_mtp.as_deref() {
+        add(nextn.head_mixer.norm.len())?;
+        if let Residual::Streams { attn, ffn } = &nextn.layer.residual {
+            add(attn.norm.len())?;
+            add(ffn.norm.len())?;
+        }
     }
     for layer in &instance.layers {
         if let Residual::Streams { attn, ffn } = &layer.residual {
@@ -549,7 +561,7 @@ pub(super) fn mix_read(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mix_read_maybe_wb(
+pub(super) fn mix_read_maybe_wb(
     cuda: &Cuda,
     blas: &Blas,
     mixer: &DeviceStreamMixer,
@@ -1412,7 +1424,7 @@ fn run_stream_layer_ffn(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_stream_layer_range(
+pub(super) fn run_stream_layer_range(
     cuda: &Cuda,
     blas: &Blas,
     layers: &mut [DeviceLayer],

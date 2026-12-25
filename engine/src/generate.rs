@@ -316,6 +316,11 @@ pub trait SpeculativeDraft {
     /// How many drafted tokens a verification batch can still hold.
     fn room(&self) -> usize;
     /// Discard committed and drafted positions at and after `pos`; 0 resets.
+    /// Minimum draft count this drafter accepts for a speculative round.
+    fn min_draft_tokens(&self) -> usize {
+        2
+    }
+
     fn truncate(&mut self, pos: usize);
     /// Draft up to `n` tokens after `anchor` and verify them against the target
     /// in one batched forward using `oracle`. Returns the accepted tokens
@@ -1435,10 +1440,15 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             }
 
             // Cascade stage 2: neural speculative drafter.
+            let min_n = self
+                .model
+                .speculative_draft()
+                .as_deref()
+                .map_or(2, SpeculativeDraft::min_draft_tokens);
             let mut n = spec.tokens;
             n = n.min(remaining);
             n = n.min(room);
-            if n < 2 {
+            if n < min_n {
                 // Context edge: commit the anchor plainly and let the plain
                 // loop finish the tail.
                 let next = self

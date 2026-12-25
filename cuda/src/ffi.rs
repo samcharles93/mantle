@@ -1893,6 +1893,18 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaApplyRoPERowsF32Dev(
+        x: *mut f32,
+        inv_freq: *const f64,
+        pos_ptr: *const i32,
+        attn_scale: f32,
+        head_dim: i32,
+        half: i32,
+        n_heads: i32,
+        n_rows: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaApplyMRoPERowsF32(
         x: *mut f32,
         inv_freq: *const f64,
@@ -3249,6 +3261,33 @@ unsafe extern "C" {
         cache_len: i32,
         scale: f32,
         window: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAttentionMtpBlockF16Dev(
+        q: *const f32,
+        k_blk: *const f32,
+        v_blk: *const f32,
+        cache_k: *const u16,
+        cache_v: *const u16,
+        out: *mut f32,
+        block_len: i32,
+        pos_ptr: *const i32,
+        kv_stride: i32,
+        head_dim: i32,
+        n_head: i32,
+        kv_heads: i32,
+        cache_len: i32,
+        scale: f32,
+        window: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaMtpCopyFRnnDev(
+        dst: *mut f32,
+        ring: *const f32,
+        pos_ptr: *const i32,
+        ring_len: i32,
+        hidden: i32,
         stream: CudaStream,
     ) -> i32;
     pub(crate) fn mantleCudaMtpMarkovStepF32(

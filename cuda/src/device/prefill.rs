@@ -446,6 +446,7 @@ impl DeviceModel {
         !self.specache_enabled
             && self.owned_layer_end() == self.layers.len()
             && self.looped.is_none()
+            && self.nextn_mtp.is_none()
             && self.rope_delta == 0
             && self.prefill_gate(2).is_none()
     }
@@ -736,6 +737,7 @@ impl DeviceModel {
             || self.pos + n > self.dims.max_context
             || self.looped.is_some()
             || self.mtp.as_deref().is_some_and(|m| m.is_enabled())
+            || self.nextn_mtp.as_deref().is_some_and(|m| m.is_enabled())
             || self.owned_layer_end() != self.layers.len()
             || self.prefill_gate(n).is_some()
         {
@@ -744,7 +746,37 @@ impl DeviceModel {
         Some(self.run_verify_block(tokens))
     }
 
+    pub(super) fn run_verify_block_capturing_streams(
+        &mut self,
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>, DeviceError> {
+        let mut out = Vec::new();
+        self.run_verify_block_inner(tokens, true, Some(&mut out), None)?;
+        Ok(out)
+    }
+
+    pub(super) fn run_verify_block_capturing_streams_argmax(
+        &mut self,
+        tokens: &[u32],
+    ) -> Result<Vec<i32>, DeviceError> {
+        let mut out = Vec::new();
+        self.run_verify_block_inner(tokens, true, None, Some(&mut out))?;
+        Ok(out)
+    }
+
     fn run_verify_block(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, DeviceError> {
+        let mut out = Vec::new();
+        self.run_verify_block_inner(tokens, false, Some(&mut out), None)?;
+        Ok(out)
+    }
+
+    fn run_verify_block_inner(
+        &mut self,
+        tokens: &[u32],
+        capture_nextn_streams: bool,
+        logits_out: Option<&mut Vec<Vec<f32>>>,
+        argmax_out: Option<&mut Vec<i32>>,
+    ) -> Result<(), DeviceError> {
         let n = tokens.len();
         let vocab = self.embedding.rows();
         if let Some(&token) = tokens.iter().find(|&&token| token as usize >= vocab) {
@@ -763,7 +795,15 @@ impl DeviceModel {
             self.save_ring_rows(self.pos, n)?;
             None
         } else if self.needs_checkpoint() {
-            Some(self.snapshot()?)
+            if capture_nextn_streams {
+                // Keep target-only snapshots so `commit_block` never rewinds `nextn_mtp`.
+                let saved = self.nextn_mtp.take();
+                let snap = self.snapshot();
+                self.nextn_mtp = saved;
+                Some(snap?)
+            } else {
+                Some(self.snapshot()?)
+            }
         } else {
             None
         };
@@ -781,7 +821,7 @@ impl DeviceModel {
             .expect("decode batch cache allocated");
         cache.batch.n = n;
         let start = self.pos;
-        let rows = (|| {
+        let run_res = (|| -> Result<(), DeviceError> {
             let owned_end = self.owned_layer_end();
             self.prefill_owned_layers_target(
                 BatchInput::Tokens {
@@ -795,10 +835,23 @@ impl DeviceModel {
                 None,
                 None,
             )?;
-            self.decode_head_all(&mut cache.batch, &mut cache.logits)
+            if capture_nextn_streams
+                && let Some(nextn) = self.nextn_mtp.as_deref_mut()
+                && let Some(bs) = cache.batch.streams.as_ref()
+            {
+                let copy_elems = n * nextn.stream_width();
+                let dst = nextn.ensure_verify_h_buf(&self.cuda, n)?;
+                super::looped::copy_d2d(&self.cuda, dst, 0, &bs.state, 0, copy_elems)?;
+            }
+            if let Some(out) = logits_out {
+                *out = self.decode_head_all(&mut cache.batch, &mut cache.logits)?;
+            } else if let Some(out) = argmax_out {
+                *out = self.decode_head_all_argmax(&mut cache.batch, &mut cache.logits)?;
+            }
+            Ok(())
         })();
         self.batch_decode = Some(cache);
-        let rows = rows?;
+        run_res?;
         self.pos = start + n;
         self.verify_block = Some(VerifyBlock {
             start,
@@ -806,7 +859,7 @@ impl DeviceModel {
             before,
             device_rollback,
         });
-        Ok(rows)
+        Ok(())
     }
 
     /// Keep the first `keep` tokens of the last [`Self::forward_block`], so
@@ -841,7 +894,11 @@ impl DeviceModel {
             Some(before) => {
                 self.restore_snapshot(before)?;
                 if keep > 0 {
-                    self.prefill(&block.tokens[..keep])?;
+                    // Caller manages `nextn_mtp` state directly from captured verify streams.
+                    let saved = self.nextn_mtp.take();
+                    let res = self.prefill(&block.tokens[..keep]);
+                    self.nextn_mtp = saved;
+                    res?;
                 }
             }
         }
@@ -855,6 +912,7 @@ impl DeviceModel {
     fn device_rollback_covers(&self, n: usize) -> bool {
         self.looped.is_none()
             && self.mtp.is_none()
+            && self.nextn_mtp.is_none()
             && self
                 .kv
                 .iter()
@@ -1217,6 +1275,75 @@ impl DeviceModel {
             None,
             mrope_pos_thw,
         )?;
+        if self.nextn_mtp.is_some()
+            && let Some(bs) = batch.streams.as_ref()
+        {
+            let DeviceModel {
+                blas,
+                cuda,
+                scratch,
+                embedding,
+                resident_embedding,
+                nextn_mtp,
+                output,
+                rms_epsilon,
+                embedding_multiplier,
+                mu_p_scale,
+                lm_head_multiplier,
+                final_logit_softcap,
+                attn_logit_softcap,
+                int8_decode,
+                ..
+            } = self;
+            if let Some(nextn) = nextn_mtp.as_deref_mut() {
+                let width = nextn.stream_width();
+                if nextn.has_last_h() && nextn.position() + 1 == start_pos {
+                    nextn.step_internal(
+                        cuda,
+                        blas,
+                        scratch,
+                        super::nextn_mtp::HiddenSource::SelfPrev,
+                        tokens[0],
+                        embedding,
+                        resident_embedding.as_ref(),
+                        *embedding_multiplier,
+                        *mu_p_scale,
+                        *rms_epsilon,
+                        *attn_logit_softcap,
+                        *int8_decode,
+                        output,
+                        None,
+                        *lm_head_multiplier,
+                        *final_logit_softcap,
+                        false,
+                        None,
+                    )?;
+                }
+                for j in 0..n.saturating_sub(1) {
+                    nextn.step_internal(
+                        cuda,
+                        blas,
+                        scratch,
+                        super::nextn_mtp::HiddenSource::Buf(&bs.state, j * width),
+                        tokens[j + 1],
+                        embedding,
+                        resident_embedding.as_ref(),
+                        *embedding_multiplier,
+                        *mu_p_scale,
+                        *rms_epsilon,
+                        *attn_logit_softcap,
+                        *int8_decode,
+                        output,
+                        None,
+                        *lm_head_multiplier,
+                        *final_logit_softcap,
+                        false,
+                        None,
+                    )?;
+                }
+                nextn.save_h_prev(cuda, &bs.state, (n - 1) * width)?;
+            }
+        }
         // Ordinary prefill only projects the last row. Calibration needs the others too.
         let prefix = n - usize::from(last);
         if prefix > 0 && mantle_engine::taps::is_wanted(&self.output.name) {
@@ -2097,12 +2224,11 @@ impl DeviceModel {
         Ok(())
     }
 
-    /// Output head over all `batch.n` rows for continuous batching.
-    fn decode_head_all(
+    fn decode_head_project_all(
         &mut self,
         batch: &mut Batch,
         logits_buf: &mut DeviceBuffer,
-    ) -> Result<Vec<Vec<f32>>, DeviceError> {
+    ) -> Result<(usize, usize, usize), DeviceError> {
         let n = batch.n;
         let keep_vocab = self.output_vocab_len();
         let vocab_padded = self.output.rows;
@@ -2157,6 +2283,16 @@ impl DeviceModel {
         if self.final_logit_softcap > 0.0 {
             logit_softcap(&self.cuda, logits_buf, self.final_logit_softcap)?;
         }
+        Ok((n, keep_vocab, vocab_padded))
+    }
+
+    /// Output head over all `batch.n` rows for continuous batching.
+    fn decode_head_all(
+        &mut self,
+        batch: &mut Batch,
+        logits_buf: &mut DeviceBuffer,
+    ) -> Result<Vec<Vec<f32>>, DeviceError> {
+        let (n, keep_vocab, vocab_padded) = self.decode_head_project_all(batch, logits_buf)?;
         // The buffer is sized for the scratch capacity; only `n` rows hold
         // this pass.
         let mut host = vec![0.0f32; n * vocab_padded];
@@ -2166,6 +2302,24 @@ impl DeviceModel {
             out.push(host[r * vocab_padded..r * vocab_padded + keep_vocab].to_vec());
         }
         Ok(out)
+    }
+
+    /// Output head argmax over all `batch.n` rows, downloading only `n` token IDs.
+    fn decode_head_all_argmax(
+        &mut self,
+        batch: &mut Batch,
+        logits_buf: &mut DeviceBuffer,
+    ) -> Result<Vec<i32>, DeviceError> {
+        let (n, keep_vocab, vocab_padded) = self.decode_head_project_all(batch, logits_buf)?;
+        let nextn = self
+            .nextn_mtp
+            .as_deref_mut()
+            .ok_or_else(|| shape("nextn_mtp", "argmax batch head requires nextn_mtp"))?;
+        let out_idx = nextn.ensure_verify_argmax_buf(&self.cuda, n)?;
+        crate::argmax_rows_into(&self.cuda, logits_buf, n, keep_vocab, vocab_padded, out_idx)?;
+        let mut host = vec![0i32; n];
+        out_idx.download_i32_prefix(&self.cuda, &mut host)?;
+        Ok(host)
     }
 
     /// Output head over the last row of the batch, then the position advance.

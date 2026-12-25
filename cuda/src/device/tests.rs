@@ -3658,6 +3658,20 @@ fn cuda_sync_free_mtp_matches_plain_greedy_and_runs_stochastic() {
         spec_out, plain_out,
         "CUDA sync-free MTP greedy must match plain CUDA greedy identically"
     );
+    let draft_stats = mtp_gen
+        .model()
+        .mtp
+        .as_deref()
+        .expect("mtp loaded")
+        .draft_graph_stats();
+    assert!(
+        draft_stats.graph_launches > 0,
+        "expected cached draft_block CUDA graph launches, got {draft_stats:?}"
+    );
+    assert!(
+        draft_stats.fallback_reasons.is_empty(),
+        "unexpected draft_block graph fallbacks: {draft_stats:?}"
+    );
 
     mtp_gen.reset();
     mtp_gen.set_sampler(Sampler::new(SamplerConfig {

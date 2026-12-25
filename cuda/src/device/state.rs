@@ -16,6 +16,7 @@ pub(super) struct DeviceCheckpoint {
     pub(super) ring_kv: Vec<(usize, DeviceKvSnapshot)>,
     pub(super) looped: Option<looped::LoopedCheckpoint>,
     pub(super) mtp: Option<mtp::MtpCheckpoint>,
+    pub(super) nextn_mtp: Option<nextn_mtp::NextnMtpCheckpoint>,
 }
 
 use std::cell::RefCell;
@@ -851,6 +852,9 @@ impl DeviceModel {
         if let Some(mtp) = &mut self.mtp {
             mtp.reset(&self.cuda)?;
         }
+        if let Some(nextn) = &mut self.nextn_mtp {
+            nextn.reset(&self.cuda)?;
+        }
         if let Some(sc) = self.specache.as_deref_mut() {
             sc.discard_pending_d2h()?;
         }
@@ -868,6 +872,7 @@ impl DeviceModel {
     pub(super) fn has_non_kv_state(&self) -> bool {
         self.looped.is_some()
             || self.mtp.is_some()
+            || self.nextn_mtp.is_some()
             || self.layers.iter().any(|l| {
                 l.short_conv.is_some()
                     || l.delta_net.is_some()
@@ -962,6 +967,11 @@ impl DeviceModel {
             .as_deref()
             .map(|m| m.checkpoint_async(&self.cuda))
             .transpose()?;
+        let nextn_mtp = self
+            .nextn_mtp
+            .as_deref()
+            .map(|m| m.checkpoint_async(&self.cuda))
+            .transpose()?;
         self.cuda.synchronize()?;
 
         Ok(DeviceCheckpoint {
@@ -975,6 +985,7 @@ impl DeviceModel {
             ring_kv,
             looped,
             mtp,
+            nextn_mtp,
         })
     }
 
@@ -1030,6 +1041,9 @@ impl DeviceModel {
         }
         if let (Some(mtp), Some(saved)) = (&mut self.mtp, &ckpt.mtp) {
             mtp.restore_checkpoint_async(&self.cuda, saved)?;
+        }
+        if let (Some(nextn), Some(saved)) = (&mut self.nextn_mtp, &ckpt.nextn_mtp) {
+            nextn.restore_checkpoint_async(&self.cuda, saved)?;
         }
         if let Some(sc) = self.specache.as_deref_mut() {
             rewind_specache_layers(&self.cuda, &mut self.kv, sc, ckpt.pos)?;

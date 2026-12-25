@@ -35,6 +35,8 @@
 
 use std::sync::OnceLock;
 
+pub(crate) type BlockWithStreams = (Vec<Vec<f32>>, Vec<f32>);
+
 use mantle_kernels::gemm::layout::{Family, grouped_regions, is_packed4_dtype, quant_layout};
 use mantle_kernels::gemm::quant::{
     Nq4ActBatch, Packed4x8Ref, QuantCacheRef, QuantMat, can_batch_quant, can_nq4_prequant,
@@ -928,6 +930,111 @@ impl Model {
 
     pub fn max_context(&self) -> usize {
         self.instance.max_context
+    }
+
+    pub(crate) fn pos(&self) -> usize {
+        self.pos
+    }
+
+    pub(crate) fn forward_config(&self) -> ForwardConfig {
+        self.config
+    }
+
+    pub(crate) fn stream_state(&self) -> &[f32] {
+        let width = self.dims.streams.streams * self.dims.hidden;
+        &self.scratch.streams.state[..width]
+    }
+
+    pub(crate) fn qsa_tail(&self, layer_idx: usize) -> Option<Vec<f32>> {
+        self.instance
+            .layers
+            .get(layer_idx)?
+            .qsa_indexer
+            .as_ref()
+            .map(|q| q.tail.clone())
+    }
+
+    pub(crate) fn truncate_qsa_layer(
+        &mut self,
+        layer_idx: usize,
+        pos: usize,
+        saved_tail: Option<&[f32]>,
+    ) {
+        if let Some(indexer) = self
+            .instance
+            .layers
+            .get_mut(layer_idx)
+            .and_then(|l| l.qsa_indexer.as_deref_mut())
+        {
+            let keep_blocks = pos / indexer.compress_ratio;
+            indexer.blocks.truncate(keep_blocks * indexer.head_dim);
+            if let Some(tail) = saved_tail {
+                indexer.tail.copy_from_slice(tail);
+            }
+            indexer.selection.clear();
+        }
+        self.pos = pos;
+    }
+
+    pub(crate) fn forward_from_streams(
+        &mut self,
+        state: &[f32],
+        pos: usize,
+        want_logits: bool,
+    ) -> Result<Vec<f32>, ForwardError> {
+        let width = self.dims.streams.streams * self.dims.hidden;
+        if state.len() != width {
+            return Err(shape_error(
+                "mtp streams",
+                format!("got {} elements, want {width}", state.len()),
+            ));
+        }
+        if pos >= self.instance.max_context {
+            return Err(ForwardError::ContextExceeded {
+                pos,
+                max: self.instance.max_context,
+            });
+        }
+        self.pos = pos;
+        self.scratch.streams.state[..width].copy_from_slice(state);
+        let eps = self.instance.rms_epsilon;
+        self.decoder_layer::<dyn TraceSink>(0, 0, pos, 0, None, eps, None)?;
+        if !want_logits {
+            self.pos = pos + 1;
+            return Ok(Vec::new());
+        }
+        self.output_head()?;
+        self.pos = pos + 1;
+        Ok(self.scratch.logits.clone())
+    }
+
+    pub(crate) fn prefill_capturing_streams(
+        &mut self,
+        tokens: &[i32],
+    ) -> Result<(Vec<f32>, Vec<f32>), ForwardError> {
+        crate::prefill::prefill_capturing_streams(self, tokens)
+    }
+
+    pub(crate) fn forward_block_capturing_streams(
+        &mut self,
+        tokens: &[i32],
+    ) -> Option<Result<BlockWithStreams, ForwardError>> {
+        if tokens.is_empty() || tokens.len() > self.max_context().saturating_sub(self.pos) {
+            return None;
+        }
+        self.pending_block = None;
+        let before = self.needs_checkpoint().then(|| self.snapshot());
+        let start = self.pos;
+        let (rows, streams) = match crate::prefill::forward_tokens_capturing_streams(self, tokens) {
+            Ok(pair) => pair,
+            Err(err) => return Some(Err(err)),
+        };
+        self.pending_block = Some(PendingBlock {
+            start,
+            tokens: tokens.to_vec(),
+            before,
+        });
+        Some(Ok((rows, streams)))
     }
 
     /// Lowers the context limit; never raises it. The caches grow in pages as

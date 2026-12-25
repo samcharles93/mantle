@@ -26,7 +26,7 @@
 //     stored (store_kv_q8_rows, attn_fused.cu) before the launch and every key
 //     is read from the cache, dequantised to f16 as its tile is staged.
 
-__global__ void apply_rope_f32_rows_kernel(
+__device__ __forceinline__ void apply_rope_f32_rows_body(
     float* __restrict__ x,
     const double* __restrict__ inv_freq,
     int start_pos,
@@ -35,6 +35,7 @@ __global__ void apply_rope_f32_rows_kernel(
     int half,
     int n_heads)
 {
+    if (start_pos < 0) return;
     const int head = blockIdx.y;
     const int row = blockIdx.x;
     float* xh = x + ((size_t)row * n_heads + head) * head_dim;
@@ -48,6 +49,30 @@ __global__ void apply_rope_f32_rows_kernel(
         xh[i] = x0 * c - x1 * s;
         xh[i + half] = x0 * s + x1 * c;
     }
+}
+
+__global__ void apply_rope_f32_rows_kernel(
+    float* __restrict__ x,
+    const double* __restrict__ inv_freq,
+    int start_pos,
+    float attn_scale,
+    int head_dim,
+    int half,
+    int n_heads)
+{
+    apply_rope_f32_rows_body(x, inv_freq, start_pos, attn_scale, head_dim, half, n_heads);
+}
+
+__global__ void apply_rope_f32_rows_dev_kernel(
+    float* __restrict__ x,
+    const double* __restrict__ inv_freq,
+    const int* __restrict__ pos_ptr,
+    float attn_scale,
+    int head_dim,
+    int half,
+    int n_heads)
+{
+    apply_rope_f32_rows_body(x, inv_freq, pos_ptr[0], attn_scale, head_dim, half, n_heads);
 }
 
 static bool valid_rope_rows(
@@ -88,6 +113,27 @@ extern "C" __host__ int mantleCudaApplyRoPERowsF32(
     dim3 grid(n_rows, n_heads);
     apply_rope_f32_rows_kernel<<<grid, rope_rows_block(half), 0, stream>>>(
         x, inv_freq, start_pos, attn_scale, head_dim, half, n_heads);
+    return cudaGetLastError();
+}
+
+extern "C" __host__ int mantleCudaApplyRoPERowsF32Dev(
+    float* x,
+    const double* inv_freq,
+    const int* pos_ptr,
+    float attn_scale,
+    int head_dim,
+    int half,
+    int n_heads,
+    int n_rows,
+    cudaStream_t stream)
+{
+    if (!valid_rope_rows(x, inv_freq, head_dim, half, n_heads, n_rows) || !pos_ptr) {
+        return cudaErrorInvalidValue;
+    }
+    if (attn_scale == 0.0f) attn_scale = 1.0f;
+    dim3 grid(n_rows, n_heads);
+    apply_rope_f32_rows_dev_kernel<<<grid, rope_rows_block(half), 0, stream>>>(
+        x, inv_freq, pos_ptr, attn_scale, head_dim, half, n_heads);
     return cudaGetLastError();
 }
 

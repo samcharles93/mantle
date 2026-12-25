@@ -21,6 +21,7 @@ use mantle_engine::inkling::InklingMtpModel;
 use mantle_engine::loader::LoadOptions;
 use mantle_engine::lookup::PromptLookup;
 use mantle_engine::multimodal::{ExpandedPrompt, MediaInput, expand_prompt};
+use mantle_engine::nextn_mtp::NextnMtpModel;
 use mantle_engine::runner::Runner;
 use mantle_engine::runtime::Instance;
 use mantle_engine::session::{Session, TurnResult};
@@ -90,6 +91,16 @@ impl Backend for DSparkModel {
 }
 
 impl Backend for InklingMtpModel {
+    fn context_limit(&self) -> usize {
+        self.instance().max_context
+    }
+
+    fn media_instance(&self) -> Option<&Instance> {
+        Some(self.instance())
+    }
+}
+
+impl Backend for NextnMtpModel {
     fn context_limit(&self) -> usize {
         self.instance().max_context
     }
@@ -911,18 +922,29 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
                             "--specache is not available with --mtp; decoding without it",
                         );
                     }
-                    let passes = opts
-                        .loops
-                        .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
                     let lowered = budget.and_then(|b| fit::fit_instance(&mut instance, b));
-                    let model = InklingMtpModel::new(*instance, passes, opts.mtp_steps)?;
-                    let context = model.instance().max_context;
-                    let kv_bytes = model.kv_cache_bytes(context).unwrap_or(0);
-                    cpu_notices(context, lowered, kv_bytes, None);
-                    (
-                        boxed(Session::new(model, sampler, codec, stop), &tokenizer),
-                        None,
-                    )
+                    if instance.nextn_mtp.is_some() {
+                        let model = NextnMtpModel::new(*instance, opts.mtp_steps)?;
+                        let context = model.instance().max_context;
+                        let kv_bytes = model.kv_cache_bytes(context).unwrap_or(0);
+                        cpu_notices(context, lowered, kv_bytes, None);
+                        (
+                            boxed(Session::new(model, sampler, codec, stop), &tokenizer),
+                            None,
+                        )
+                    } else {
+                        let passes = opts
+                            .loops
+                            .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
+                        let model = InklingMtpModel::new(*instance, passes, opts.mtp_steps)?;
+                        let context = model.instance().max_context;
+                        let kv_bytes = model.kv_cache_bytes(context).unwrap_or(0);
+                        cpu_notices(context, lowered, kv_bytes, None);
+                        (
+                            boxed(Session::new(model, sampler, codec, stop), &tokenizer),
+                            None,
+                        )
+                    }
                 }
                 None => {
                     let passes = opts

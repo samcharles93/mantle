@@ -98,50 +98,51 @@ impl DeviceModel {
             instance.tap_drafter = None;
             instance.nextn_mtp = None;
         }
-        let mtp_draft_tokens = if options.mtp {
-            let mtp_weights = match (
+        let (mtp_draft_tokens, nextn_draft_tokens) = if options.mtp {
+            match (
                 instance.tap_drafter.as_deref(),
                 instance.nextn_mtp.as_deref(),
             ) {
-                (Some(w), _) => {
+                (Some(mtp_weights), _) => {
                     if !is_looped {
                         return Err(unsupported("this MTP head requires a looped decoder"));
                     }
-                    w
+                    mtp::validate_mtp_weights(mtp_weights)?;
+                    let layers_n = instance.layers.len();
+                    let loop_layers = instance
+                        .config
+                        .loop_layer_end
+                        .min(layers_n)
+                        .saturating_sub(instance.config.loop_layer_start.min(layers_n));
+                    let total_visits = layers_n + loop_layers * loop_passes.saturating_sub(1);
+                    if let Some(&bad) = mtp_weights
+                        .config
+                        .target_layer_ids
+                        .iter()
+                        .find(|&&id| id > total_visits)
+                    {
+                        return Err(unsupported(format!(
+                            "inkling mtp: target_layer_id {bad} exceeds executed visits {total_visits} for passes={loop_passes}"
+                        )));
+                    }
+                    let draft_tokens = mantle_engine::tap_drafter::resolve_mtp_draft_tokens(
+                        mtp_weights.config.block_size,
+                        options.mtp_steps,
+                    )
+                    .map_err(unsupported)?;
+                    (Some(draft_tokens), None)
                 }
-                (None, Some(_)) => {
-                    return Err(unsupported(
-                        "CUDA MTP decoding is not implemented for this model's MTP head",
-                    ));
+                (None, Some(nextn_weights)) => {
+                    nextn_mtp::validate_nextn_mtp_weights(&instance, nextn_weights)?;
+                    let draft_tokens =
+                        mantle_engine::nextn_mtp::resolve_nextn_mtp_draft_tokens(options.mtp_steps)
+                            .map_err(unsupported)?;
+                    (None, Some(draft_tokens))
                 }
                 (None, None) => return Err(unsupported("this model has no MTP head")),
-            };
-            mtp::validate_mtp_weights(mtp_weights)?;
-            let layers_n = instance.layers.len();
-            let loop_layers = instance
-                .config
-                .loop_layer_end
-                .min(layers_n)
-                .saturating_sub(instance.config.loop_layer_start.min(layers_n));
-            let total_visits = layers_n + loop_layers * loop_passes.saturating_sub(1);
-            if let Some(&bad) = mtp_weights
-                .config
-                .target_layer_ids
-                .iter()
-                .find(|&&id| id > total_visits)
-            {
-                return Err(unsupported(format!(
-                    "inkling mtp: target_layer_id {bad} exceeds executed visits {total_visits} for passes={loop_passes}"
-                )));
             }
-            let draft_tokens = mantle_engine::tap_drafter::resolve_mtp_draft_tokens(
-                mtp_weights.config.block_size,
-                options.mtp_steps,
-            )
-            .map_err(unsupported)?;
-            Some(draft_tokens)
         } else {
-            None
+            (None, None)
         };
         let extra_ring = instance
             .tap_drafter
@@ -185,6 +186,12 @@ impl DeviceModel {
                 looped::planned_looped_verify_scratch_bytes(&instance, loop_passes, vcfg)
                     + mtp::planned_mtp_scratch_bytes(&mtp_w.config)
             }
+            None => 0,
+        } + match instance.nextn_mtp.as_deref() {
+            Some(nextn_w) => nextn_mtp::planned_nextn_scratch_bytes(
+                instance.config.embedding_length,
+                nextn_w.head_mixer.streams,
+            ),
             None => 0,
         };
         let dims_pre = dims_of(&instance)?;
@@ -519,6 +526,17 @@ impl DeviceModel {
             )?),
             _ => None,
         };
+        let nextn_static = match (instance.nextn_mtp.as_deref(), nextn_draft_tokens) {
+            (Some(nextn_w), Some(draft_tokens)) => Some(nextn_mtp::NextnMtpStatic::build(
+                &cuda,
+                &instance,
+                nextn_w,
+                draft_tokens,
+                &mut cache,
+                &mut v_ones_cache,
+            )?),
+            _ => None,
+        };
 
         let actual_aux_bytes = actual_aux_bytes(
             &head_input,
@@ -527,7 +545,10 @@ impl DeviceModel {
             looped_static
                 .as_ref()
                 .map_or(0, looped::LoopedStatic::aux_byte_len)
-                + mtp_static.as_ref().map_or(0, mtp::MtpStatic::aux_byte_len),
+                + mtp_static.as_ref().map_or(0, mtp::MtpStatic::aux_byte_len)
+                + nextn_static
+                    .as_ref()
+                    .map_or(0, nextn_mtp::NextnMtpStatic::aux_byte_len),
             &layers,
             &v_ones_cache,
         );
@@ -554,7 +575,10 @@ impl DeviceModel {
                 .map_or(0, looped::LoopedStatic::scratch_byte_len)
             + mtp_static
                 .as_ref()
-                .map_or(0, mtp::MtpStatic::scratch_byte_len);
+                .map_or(0, mtp::MtpStatic::scratch_byte_len)
+            + nextn_static
+                .as_ref()
+                .map_or(0, nextn_mtp::NextnMtpStatic::scratch_byte_len);
         debug_assert_eq!(scratch_bytes, actual_scratch_bytes);
 
         // The measured difference carries what the plan cannot see: the
@@ -749,8 +773,21 @@ impl DeviceModel {
             None
         };
         let mtp_state = match mtp_static {
-            Some(state) => Some(Box::new(state.with_kv(&cuda, context)?)),
+            Some(state) => Some(Box::new(state.with_kv(
+                &cuda,
+                context,
+                graph_replay_requested && !profiling_active,
+            )?)),
             None => None,
+        };
+        let nextn_state = match (nextn_static, instance.nextn_mtp.as_deref()) {
+            (Some(state), Some(nextn_w)) => Some(Box::new(state.with_kv(
+                &cuda,
+                &nextn_w.layer,
+                context,
+                options.kv_type,
+            )?)),
+            _ => None,
         };
         let actual_kv_bytes: usize = match &looped_state {
             Some(state) => state.kv_byte_len(),
@@ -760,7 +797,10 @@ impl DeviceModel {
             .map_or(0, SpecacheShared::byte_len)
             + mtp_state
                 .as_deref()
-                .map_or(0, mtp::DeviceTapDrafter::kv_byte_len);
+                .map_or(0, mtp::DeviceTapDrafter::kv_byte_len)
+            + nextn_state
+                .as_deref()
+                .map_or(0, nextn_mtp::DeviceNextnMtp::kv_byte_len);
         debug_assert_eq!(kv_bytes, actual_kv_bytes);
         debug_assert_eq!(total_needed, weight_bytes + kv_bytes + scratch_bytes);
         let mut specache_proxy_bytes = 0usize;
@@ -845,6 +885,7 @@ impl DeviceModel {
             per_layer,
             looped: looped_state,
             mtp: mtp_state,
+            nextn_mtp: nextn_state,
             output,
             lm_head_screen,
             head_input,
@@ -1176,22 +1217,67 @@ pub(super) fn upload_layer(
     cache: &mut WeightCache,
     v_ones_cache: &mut HashMap<usize, Rc<DeviceBuffer>>,
 ) -> Result<DeviceLayer, DeviceError> {
+    let kv_source = kv_owner(instance, index);
+    let owns_kv = kv_source == index;
+    let kv_heads = layer_kv_heads(instance, index);
+    let layer_heads = layer_head_count(instance, layer);
+    let (inv_freq, rope_scale) = layer.rope(instance);
+    upload_layer_inner(
+        cuda,
+        index,
+        layer,
+        instance.config.embedding_length,
+        owns_kv,
+        kv_source,
+        kv_heads,
+        layer_heads,
+        inv_freq,
+        rope_scale,
+        instance.rope_local_only,
+        moe_on_device,
+        router_on_device,
+        shared_on_device,
+        pool_experts,
+        dense_ffn_on_device,
+        cache,
+        v_ones_cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn upload_layer_inner(
+    cuda: &Cuda,
+    index: usize,
+    layer: &Layer,
+    hidden: usize,
+    owns_kv: bool,
+    kv_source: usize,
+    kv_heads: usize,
+    layer_heads: usize,
+    inv_freq: &[f64],
+    rope_scale: f32,
+    rope_local_only: bool,
+    moe_on_device: bool,
+    router_on_device: bool,
+    shared_on_device: bool,
+    pool_experts: usize,
+    dense_ffn_on_device: bool,
+    cache: &mut WeightCache,
+    v_ones_cache: &mut HashMap<usize, Rc<DeviceBuffer>>,
+) -> Result<DeviceLayer, DeviceError> {
     let llama4_query_scale = layer.llama4_query_scale.map(|s| (s.beta, s.original_max));
     let ffn = match &layer.moe {
         Some(block) if !moe_on_device => DeviceFfn::HostRouted(Box::new(HostRoutedFfn::new(
             cuda,
             block.clone(),
-            instance.config.embedding_length,
+            hidden,
             router_on_device,
             shared_on_device,
             pool_experts,
             cache,
         )?)),
         Some(block) => DeviceFfn::DeviceRouted(Box::new(DeviceRoutedFfn::from_moe(
-            cuda,
-            block,
-            instance.config.embedding_length,
-            cache,
+            cuda, block, hidden, cache,
         )?)),
         None => {
             let (up, gate, down) = dense_ffn_weights(layer, index)?;
@@ -1208,7 +1294,7 @@ pub(super) fn upload_layer(
                     up.clone(),
                     gate.clone(),
                     down.clone(),
-                    instance.config.embedding_length,
+                    hidden,
                 )?))
             }
         }
@@ -1346,8 +1432,6 @@ pub(super) fn upload_layer(
         .ok_or_else(|| unsupported(format!("layer {index}: missing o_proj")))?;
     // A sharing consumer reads the source's cache and never projects K or V,
     // so those weights stay on the host.
-    let kv_source = kv_owner(instance, index);
-    let owns_kv = kv_source == index;
     let upload_kv = |weight: &Weight, cache: &mut WeightCache| -> Result<Resident, DeviceError> {
         upload_weight(cuda, weight, cache)
     };
@@ -1360,7 +1444,6 @@ pub(super) fn upload_layer(
         _ => None,
     };
 
-    let (inv_freq, rope_scale) = layer.rope(instance);
     // The table stays `f64` on the device: RoPE multiplies the position by the
     // inverse frequency, and an `f32` table loses the angle's precision long
     // before the trig does.
@@ -1373,11 +1456,11 @@ pub(super) fn upload_layer(
     };
     let apply_rope = !layer.no_rope
         && !inv_freq.is_empty()
-        && !(instance.rope_local_only && layer.attn_type == "full_attention");
+        && !(rope_local_only && layer.attn_type == "full_attention");
     // The reference's batched gate: `layer.NoRoPE`, or a RoPE-applying layer
     // whose table is empty or longer than half the head dimension.
     let host_applies_rope =
-        !layer.no_rope && !(instance.rope_local_only && layer.attn_type == "full_attention");
+        !layer.no_rope && !(rope_local_only && layer.attn_type == "full_attention");
     let prefill_blocker = if layer.no_rope {
         Some(format!("layer {index}: NoRoPE layer"))
     } else if host_applies_rope && (inv_freq.is_empty() || inv_freq.len() * 2 > layer.head_dim) {
@@ -1389,7 +1472,6 @@ pub(super) fn upload_layer(
     } else {
         None
     };
-    let layer_heads = layer_head_count(instance, layer);
     let gate_per_head = !layer.fused_q_gate
         && layer.attn_gate.as_ref().is_some_and(|gate| {
             gate.rows() == layer_heads && layer_heads * layer.head_dim != gate.rows()
@@ -1453,8 +1535,8 @@ pub(super) fn upload_layer(
             head_count: layer_heads,
             head_dim: layer.head_dim,
             q_dim: layer_heads * layer.head_dim,
-            kv_heads: layer_kv_heads(instance, index),
-            kv_stride: layer_kv_heads(instance, index) * layer.head_dim,
+            kv_heads,
+            kv_stride: kv_heads * layer.head_dim,
             window: layer.attn_window,
             scale: if layer.attn_scale == 0.0 {
                 (1.0 / (layer.head_dim as f64).sqrt()) as f32

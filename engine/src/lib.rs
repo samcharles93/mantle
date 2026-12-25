@@ -29,6 +29,7 @@ pub mod loader;
 pub mod lookup;
 pub mod model;
 pub mod multimodal;
+pub mod nextn_mtp;
 pub mod prefill;
 pub mod profile;
 pub mod runner;

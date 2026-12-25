@@ -6,22 +6,24 @@
 //! taps stay on GPU and are fused directly via [`crate::mtp_mix_taps`] into
 //! the 3 per-layer F16 KV caches without crossing PCIe.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use mantle_engine::runtime::{MtpConfig, TapDrafterLayerWeights, TapDrafterWeights, Weight};
 
+use super::graphs::{GraphCache, GraphStats};
 use super::looped::copy_d2d;
 use super::prefill::{Gemm, GemmScratch};
 use super::{
-    DeviceError, Int8Decode, MmaTerms, Resident, WeightCache, account_weight, branch_scale,
-    host_embedding_row, matvec_selected, require_device_weight, shape, upload_values,
-    upload_weight,
+    CudaGraphExec, DeviceError, Int8Decode, MmaTerms, Resident, WeightCache, account_weight,
+    branch_scale, host_embedding_row, matvec_selected, require_device_weight, shape,
+    upload_step_meta, upload_values, upload_weight,
 };
 use crate::profile::Op;
 use crate::{
-    Blas, Cuda, DeviceBuffer, add_vectors_n, apply_rope_rows, argmax_into_n,
-    attention_mtp_block_f16, logit_softcap, mtp_add_hidden, mtp_markov_step, mtp_mix_taps,
-    rmsnorm_rows, scale_f32_in_place, silu_mul_n, store_kv_f16_rows,
+    Blas, Cuda, DeviceBuffer, add_vectors_n, apply_rope_rows, apply_rope_rows_dev, argmax_into_n,
+    attention_mtp_block_f16, attention_mtp_block_f16_dev, logit_softcap, mtp_add_hidden,
+    mtp_copy_f_rnn_dev, mtp_markov_step, mtp_mix_taps, rmsnorm_rows, scale_f32_in_place,
+    silu_mul_n, store_kv_f16_rows,
 };
 
 pub(super) type DraftSampler<'a> = &'a mut dyn FnMut(&mut [f32]) -> i32;
@@ -520,6 +522,7 @@ impl MtpStatic {
         self,
         cuda: &Cuda,
         max_context: usize,
+        draft_graphs_enabled: bool,
     ) -> Result<DeviceTapDrafter, DeviceError> {
         let kv_dim = self.config.kv_dim();
         let block_size = self.config.block_size;
@@ -555,8 +558,22 @@ impl MtpStatic {
             host_w1_row: vec![0.0f32; rank],
             position: 0,
             enabled: true,
+            draft_graphs_enabled,
+            draft_warmed: HashSet::new(),
+            draft_execs: HashMap::new(),
+            draft_stats: GraphStats::default(),
         })
     }
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct MtpDraftGraphKey {
+    n_draft: usize,
+    resident_embed: bool,
+    has_embed_norm: bool,
+    scale_logits: bool,
+    mode: Int8Decode,
+    target_output_addr: usize,
 }
 
 pub(super) struct MtpCheckpoint {
@@ -581,6 +598,10 @@ pub(super) struct DeviceTapDrafter {
     host_w1_row: Vec<f32>,
     position: usize,
     enabled: bool,
+    draft_graphs_enabled: bool,
+    draft_warmed: HashSet<MtpDraftGraphKey>,
+    draft_execs: HashMap<MtpDraftGraphKey, CudaGraphExec>,
+    draft_stats: GraphStats,
 }
 
 impl DeviceTapDrafter {
@@ -598,6 +619,11 @@ impl DeviceTapDrafter {
 
     pub(super) fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    #[cfg(test)]
+    pub(super) fn draft_graph_stats(&self) -> &GraphStats {
+        &self.draft_stats
     }
 
     pub(super) fn set_enabled(&mut self, enabled: bool) {
@@ -812,6 +838,7 @@ impl DeviceTapDrafter {
         blas: &Blas,
         mma_terms: MmaTerms,
         int8_decode: Int8Decode,
+        step_meta: &DeviceBuffer,
         anchor: u32,
         n_draft: usize,
         target_embedding: &Weight,
@@ -847,21 +874,205 @@ impl DeviceTapDrafter {
 
         let b = n_draft + 1;
         let hidden = self.config.hidden_size;
-        let heads = self.config.num_attention_heads;
-        let kv_heads = self.config.num_key_value_heads;
-        let head_dim = self.config.head_dim;
-        let kv_dim = self.config.kv_dim();
-        let inter = self.config.intermediate_size;
-        let eps = self.config.rms_norm_eps;
-        let scale = 1.0 / (head_dim as f32).sqrt();
-        let gemm = Gemm::new(cuda, blas, mma_terms);
-
-        // 1. Build block input: slot 0 = target embed_norm(embed[anchor]), slots 1..B = mask_embed.
+        let rank = self.config.markov_rank;
+        let ring_len = self.config.block_size + 1;
         let emb_mult = if embedding_multiplier == 0.0 {
             1.0
         } else {
             embedding_multiplier
         };
+        let lm_scale = branch_scale(lm_head_multiplier);
+        let sync_free_greedy =
+            sample_draft.is_none() && !return_logits && self.markov.markov_w1_dev.is_some();
+
+        // When sync-free greedy drafting runs with CUDA graphs enabled, capture
+        // the entire 3-layer block + Markov RNN loop + LM head + argmax pass
+        // once per shape, reading `anchor` and `pos` from `step_meta`.
+        if sync_free_greedy && self.draft_graphs_enabled {
+            upload_step_meta(cuda, step_meta, anchor, pos, pos)?;
+            if target_resident_embedding.is_none() {
+                host_embedding_row(target_embedding, anchor, &mut self.host_anchor_row)?;
+                if emb_mult != 1.0 {
+                    for v in &mut self.host_anchor_row {
+                        *v *= emb_mult;
+                    }
+                }
+                if mu_p_scale != 1.0 {
+                    for v in &mut self.host_anchor_row {
+                        *v *= mu_p_scale;
+                    }
+                }
+                let dst = if target_embed_norm.is_some() {
+                    &mut self.scratch.h_tmp
+                } else {
+                    &mut self.scratch.h
+                };
+                dst.upload_f32_at(cuda, 0, &self.host_anchor_row)?;
+            }
+
+            let scale_logits = lm_scale != 1.0 && lm_scale < 0.0;
+            let key = MtpDraftGraphKey {
+                n_draft,
+                resident_embed: target_resident_embedding.is_some(),
+                has_embed_norm: target_embed_norm.is_some(),
+                scale_logits,
+                mode: int8_decode,
+                target_output_addr: target_output.buffers.primary.address(),
+            };
+            let Self {
+                config,
+                mask_embed,
+                norm,
+                inv_freq,
+                layers,
+                markov,
+                kv,
+                scratch,
+                draft_graphs_enabled,
+                draft_warmed,
+                draft_execs,
+                draft_stats,
+                ..
+            } = self;
+            let w1_dev = markov
+                .markov_w1_dev
+                .as_ref()
+                .expect("sync_free_greedy requires device markov_w1");
+            let gemm = Gemm::new(cuda, blas, mma_terms);
+            let warmed = draft_warmed.contains(&key);
+            GraphCache::capture_or_launch_stateful(
+                draft_graphs_enabled,
+                warmed,
+                || {
+                    draft_warmed.insert(key);
+                },
+                key,
+                draft_execs,
+                |execs, k| execs.get(k),
+                |execs, k, exec| {
+                    execs.insert(k, exec);
+                },
+                draft_stats,
+                cuda,
+                "mtp_draft",
+                |cuda| {
+                    scratch.gemm.reuse = Default::default();
+
+                    if let Some(table) = target_resident_embedding {
+                        if let Some(enorm) = target_embed_norm {
+                            super::gather_embedding_row_dev(
+                                cuda,
+                                table,
+                                step_meta,
+                                &mut scratch.h_tmp,
+                                emb_mult,
+                                mu_p_scale,
+                            )?;
+                            rmsnorm_rows(
+                                cuda,
+                                &mut scratch.h,
+                                &scratch.h_tmp,
+                                enorm,
+                                target_rms_eps,
+                                hidden,
+                                1,
+                            )?;
+                        } else {
+                            super::gather_embedding_row_dev(
+                                cuda,
+                                table,
+                                step_meta,
+                                &mut scratch.h,
+                                emb_mult,
+                                mu_p_scale,
+                            )?;
+                        }
+                    } else if let Some(enorm) = target_embed_norm {
+                        rmsnorm_rows(
+                            cuda,
+                            &mut scratch.h,
+                            &scratch.h_tmp,
+                            enorm,
+                            target_rms_eps,
+                            hidden,
+                            1,
+                        )?;
+                    }
+                    run_mtp_layers(
+                        cuda,
+                        &gemm,
+                        config,
+                        mask_embed,
+                        norm,
+                        inv_freq,
+                        layers,
+                        kv,
+                        scratch,
+                        b,
+                        pos,
+                        Some(step_meta),
+                    )?;
+                    scale_f32_in_place(cuda, &mut scratch.state, 0.0)?;
+                    mtp_copy_f_rnn_dev(
+                        cuda,
+                        &mut scratch.joint_in,
+                        2 * rank + hidden,
+                        &scratch.f_rnn_ring,
+                        step_meta,
+                        1,
+                        ring_len,
+                        hidden,
+                    )?;
+
+                    for i in 1..b {
+                        let slot: &DeviceBuffer = if i == 1 { step_meta } else { &*target_argmax };
+                        super::gather_embedding_row_dev(
+                            cuda,
+                            w1_dev,
+                            slot,
+                            &mut scratch.w1_row,
+                            1.0,
+                            1.0,
+                        )?;
+                        copy_d2d(cuda, &scratch.joint_in, rank, &scratch.w1_row, 0, rank)?;
+                        run_mtp_markov_slot(
+                            cuda,
+                            blas,
+                            int8_decode,
+                            markov,
+                            scratch,
+                            target_output,
+                            target_logits,
+                            i,
+                            rank,
+                            hidden,
+                        )?;
+                        if scale_logits {
+                            scale_f32_in_place(cuda, target_logits, lm_scale)?;
+                        }
+                        argmax_into_n(cuda, target_logits, keep_vocab, target_argmax)?;
+                        scratch.draft_tokens.copy_device_range(
+                            cuda,
+                            &scratch.draft_tokens,
+                            i - 1,
+                            target_argmax,
+                            0,
+                            1,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?;
+            let mut drafted = vec![0i32; n_draft];
+            self.scratch
+                .draft_tokens
+                .download_i32_prefix(cuda, &mut drafted)?;
+            return Ok((drafted, Vec::new()));
+        }
+
+        let gemm = Gemm::new(cuda, blas, mma_terms);
+
+        // 1. Build block input: slot 0 = target embed_norm(embed[anchor]), slots 1..B = mask_embed.
         if let Some(table) = target_resident_embedding {
             if let Some(enorm) = target_embed_norm {
                 super::gather_embedding_row(
@@ -922,185 +1133,22 @@ impl DeviceTapDrafter {
                     .upload_f32_at(cuda, 0, &self.host_anchor_row)?;
             }
         }
-        for s in 1..b {
-            copy_d2d(
-                cuda,
-                &self.scratch.h,
-                s * hidden,
-                &self.mask_embed,
-                0,
-                hidden,
-            )?;
-        }
-
-        // 2. Run 3 MTP transformer layers.
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            rmsnorm_rows(
-                cuda,
-                &mut self.scratch.normed,
-                &self.scratch.h,
-                &layer.input_layernorm,
-                eps,
-                hidden,
-                b,
-            )?;
-            gemm.project(
-                Op::QkvProj,
-                &mut self.scratch.gemm,
-                &layer.q_proj,
-                &self.scratch.normed,
-                &mut self.scratch.q,
-                b,
-            )?;
-            gemm.project(
-                Op::QkvProj,
-                &mut self.scratch.gemm,
-                &layer.k_proj,
-                &self.scratch.normed,
-                &mut self.scratch.k_blk,
-                b,
-            )?;
-            gemm.project(
-                Op::QkvProj,
-                &mut self.scratch.gemm,
-                &layer.v_proj,
-                &self.scratch.normed,
-                &mut self.scratch.v_blk,
-                b,
-            )?;
-            rmsnorm_rows(
-                cuda,
-                &mut self.scratch.q_normed,
-                &self.scratch.q,
-                &layer.q_norm,
-                eps,
-                head_dim,
-                b * heads,
-            )?;
-            rmsnorm_rows(
-                cuda,
-                &mut self.scratch.k_normed,
-                &self.scratch.k_blk,
-                &layer.k_norm,
-                eps,
-                head_dim,
-                b * kv_heads,
-            )?;
-            apply_rope_rows(
-                cuda,
-                &mut self.scratch.q_normed,
-                &self.inv_freq,
-                pos as i32,
-                1.0,
-                head_dim,
-                head_dim / 2,
-                heads,
-                b,
-            )?;
-            apply_rope_rows(
-                cuda,
-                &mut self.scratch.k_normed,
-                &self.inv_freq,
-                pos as i32,
-                1.0,
-                head_dim,
-                head_dim / 2,
-                kv_heads,
-                b,
-            )?;
-
-            let kv = &self.kv[layer_idx];
-            attention_mtp_block_f16(
-                cuda,
-                &self.scratch.q_normed,
-                &self.scratch.k_normed,
-                &self.scratch.v_blk,
-                &kv.k,
-                &kv.v,
-                &mut self.scratch.attn_out,
-                b,
-                pos,
-                kv_dim,
-                head_dim,
-                heads,
-                kv_heads,
-                kv.cache_len,
-                scale,
-                if layer.is_local {
-                    layer.sliding_window
-                } else {
-                    0
-                },
-            )?;
-
-            gemm.project(
-                Op::OProj,
-                &mut self.scratch.gemm,
-                &layer.o_proj,
-                &self.scratch.attn_out,
-                &mut self.scratch.proj,
-                b,
-            )?;
-            add_vectors_n(cuda, &mut self.scratch.h, &self.scratch.proj, b * hidden)?;
-
-            // Dense SwiGLU MLP.
-            rmsnorm_rows(
-                cuda,
-                &mut self.scratch.normed,
-                &self.scratch.h,
-                &layer.post_attention_layernorm,
-                eps,
-                hidden,
-                b,
-            )?;
-            gemm.project(
-                Op::GateUp,
-                &mut self.scratch.gemm,
-                &layer.gate_proj,
-                &self.scratch.normed,
-                &mut self.scratch.gate,
-                b,
-            )?;
-            gemm.project(
-                Op::GateUp,
-                &mut self.scratch.gemm,
-                &layer.up_proj,
-                &self.scratch.normed,
-                &mut self.scratch.up,
-                b,
-            )?;
-            silu_mul_n(
-                cuda,
-                &mut self.scratch.act,
-                &self.scratch.gate,
-                &self.scratch.up,
-                b * inter,
-            )?;
-            gemm.project(
-                Op::Down,
-                &mut self.scratch.gemm,
-                &layer.down_proj,
-                &self.scratch.act,
-                &mut self.scratch.proj,
-                b,
-            )?;
-            add_vectors_n(cuda, &mut self.scratch.h, &self.scratch.proj, b * hidden)?;
-        }
-
-        // 3. Final MTP RMSNorm.
-        rmsnorm_rows(
+        run_mtp_layers(
             cuda,
-            &mut self.scratch.h_out,
-            &self.scratch.h,
+            &gemm,
+            &self.config,
+            &self.mask_embed,
             &self.norm,
-            eps,
-            hidden,
+            &self.inv_freq,
+            &self.layers,
+            &self.kv,
+            &mut self.scratch,
             b,
+            pos,
+            None,
         )?;
 
         // 4. Sequential RNN-hidden Markov head over slots i = 1..B.
-        let rank = self.config.markov_rank;
-        let ring_len = self.config.block_size + 1;
         let f_ctx_slot = (pos - 1) % ring_len;
         scale_f32_in_place(cuda, &mut self.scratch.state, 0.0)?;
         // Copy f_rnn[pos - 1] once into joint_in[2*rank + hidden ..].
@@ -1113,13 +1161,9 @@ impl DeviceTapDrafter {
             hidden,
         )?;
 
-        let lm_scale = branch_scale(lm_head_multiplier);
         let mut prev_tok = anchor;
         let mut drafted = Vec::with_capacity(n_draft);
         let mut all_logits = Vec::with_capacity(if return_logits { n_draft } else { 0 });
-
-        let sync_free_greedy =
-            sample_draft.is_none() && !return_logits && self.markov.markov_w1_dev.is_some();
 
         for i in 1..b {
             match (sync_free_greedy, &self.markov.markov_w1_dev) {
@@ -1177,73 +1221,17 @@ impl DeviceTapDrafter {
                         .upload_f32_at(cuda, rank, &self.host_w1_row)?;
                 }
             }
-            copy_d2d(
-                cuda,
-                &self.scratch.joint_in,
-                0,
-                &self.scratch.state,
-                0,
-                rank,
-            )?;
-            copy_d2d(
-                cuda,
-                &self.scratch.joint_in,
-                2 * rank,
-                &self.scratch.h_out,
-                i * hidden,
-                hidden,
-            )?;
-
-            matvec_selected(
+            run_mtp_markov_slot(
                 cuda,
                 blas,
                 int8_decode,
-                &self.markov.rnn_proj_weight,
-                &mut self.scratch.joint,
-                &self.scratch.joint_in,
-                &mut self.scratch.bf16_act,
-                &mut self.scratch.x_quant,
-                &mut self.scratch.x_scale,
-            )?;
-            mtp_markov_step(
-                cuda,
-                &self.scratch.joint,
-                &self.markov.rnn_proj_bias,
-                &mut self.scratch.state,
-                &mut self.scratch.markov_out,
-                rank,
-            )?;
-            matvec_selected(
-                cuda,
-                blas,
-                int8_decode,
-                &self.markov.hidden_out_weight,
-                &mut self.scratch.delta_h,
-                &self.scratch.markov_out,
-                &mut self.scratch.bf16_act,
-                &mut self.scratch.x_quant,
-                &mut self.scratch.x_scale,
-            )?;
-            mtp_add_hidden(
-                cuda,
-                &mut self.scratch.h_adj,
-                &self.scratch.h_out,
-                i * hidden,
-                &self.scratch.delta_h,
-                &self.markov.hidden_out_bias,
-                hidden,
-            )?;
-
-            matvec_selected(
-                cuda,
-                blas,
-                int8_decode,
+                &self.markov,
+                &mut self.scratch,
                 target_output,
                 target_logits,
-                &self.scratch.h_adj,
-                &mut self.scratch.bf16_act,
-                &mut self.scratch.x_quant,
-                &mut self.scratch.x_scale,
+                i,
+                rank,
+                hidden,
             )?;
             if lm_scale != 1.0 && (!sync_free_greedy || lm_scale < 0.0) {
                 scale_f32_in_place(cuda, target_logits, lm_scale)?;
@@ -1297,4 +1285,318 @@ impl DeviceTapDrafter {
 
         Ok((drafted, all_logits))
     }
+}
+
+/// Copies `mask_embed` into block slots `1..b`, executes the MTP transformer
+/// layers, and applies the final RMSNorm into `scratch.h_out`. When
+/// `step_meta` is `Some`, RoPE and block attention read `pos` from slot 1 on
+/// device so the sequence captures into a position-independent CUDA graph.
+#[allow(clippy::too_many_arguments)]
+fn run_mtp_layers(
+    cuda: &Cuda,
+    gemm: &Gemm<'_>,
+    config: &MtpConfig,
+    mask_embed: &DeviceBuffer,
+    norm: &DeviceBuffer,
+    inv_freq: &DeviceBuffer,
+    layers: &[DeviceMtpLayer],
+    kv: &[MtpLayerKv],
+    scratch: &mut MtpScratch,
+    b: usize,
+    pos: usize,
+    step_meta: Option<&DeviceBuffer>,
+) -> Result<(), DeviceError> {
+    let hidden = config.hidden_size;
+    let heads = config.num_attention_heads;
+    let kv_heads = config.num_key_value_heads;
+    let head_dim = config.head_dim;
+    let kv_dim = config.kv_dim();
+    let inter = config.intermediate_size;
+    let eps = config.rms_norm_eps;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+
+    for s in 1..b {
+        copy_d2d(cuda, &scratch.h, s * hidden, mask_embed, 0, hidden)?;
+    }
+
+    for (layer_idx, layer) in layers.iter().enumerate() {
+        rmsnorm_rows(
+            cuda,
+            &mut scratch.normed,
+            &scratch.h,
+            &layer.input_layernorm,
+            eps,
+            hidden,
+            b,
+        )?;
+        gemm.project(
+            Op::QkvProj,
+            &mut scratch.gemm,
+            &layer.q_proj,
+            &scratch.normed,
+            &mut scratch.q,
+            b,
+        )?;
+        gemm.project(
+            Op::QkvProj,
+            &mut scratch.gemm,
+            &layer.k_proj,
+            &scratch.normed,
+            &mut scratch.k_blk,
+            b,
+        )?;
+        gemm.project(
+            Op::QkvProj,
+            &mut scratch.gemm,
+            &layer.v_proj,
+            &scratch.normed,
+            &mut scratch.v_blk,
+            b,
+        )?;
+        rmsnorm_rows(
+            cuda,
+            &mut scratch.q_normed,
+            &scratch.q,
+            &layer.q_norm,
+            eps,
+            head_dim,
+            b * heads,
+        )?;
+        rmsnorm_rows(
+            cuda,
+            &mut scratch.k_normed,
+            &scratch.k_blk,
+            &layer.k_norm,
+            eps,
+            head_dim,
+            b * kv_heads,
+        )?;
+        if let Some(meta) = step_meta {
+            apply_rope_rows_dev(
+                cuda,
+                &mut scratch.q_normed,
+                inv_freq,
+                meta,
+                1,
+                1.0,
+                head_dim,
+                head_dim / 2,
+                heads,
+                b,
+            )?;
+            apply_rope_rows_dev(
+                cuda,
+                &mut scratch.k_normed,
+                inv_freq,
+                meta,
+                1,
+                1.0,
+                head_dim,
+                head_dim / 2,
+                kv_heads,
+                b,
+            )?;
+        } else {
+            apply_rope_rows(
+                cuda,
+                &mut scratch.q_normed,
+                inv_freq,
+                pos as i32,
+                1.0,
+                head_dim,
+                head_dim / 2,
+                heads,
+                b,
+            )?;
+            apply_rope_rows(
+                cuda,
+                &mut scratch.k_normed,
+                inv_freq,
+                pos as i32,
+                1.0,
+                head_dim,
+                head_dim / 2,
+                kv_heads,
+                b,
+            )?;
+        }
+
+        let layer_kv = &kv[layer_idx];
+        let window = if layer.is_local {
+            layer.sliding_window
+        } else {
+            0
+        };
+        if let Some(meta) = step_meta {
+            attention_mtp_block_f16_dev(
+                cuda,
+                &scratch.q_normed,
+                &scratch.k_normed,
+                &scratch.v_blk,
+                &layer_kv.k,
+                &layer_kv.v,
+                &mut scratch.attn_out,
+                b,
+                meta,
+                1,
+                kv_dim,
+                head_dim,
+                heads,
+                kv_heads,
+                layer_kv.cache_len,
+                scale,
+                window,
+            )?;
+        } else {
+            attention_mtp_block_f16(
+                cuda,
+                &scratch.q_normed,
+                &scratch.k_normed,
+                &scratch.v_blk,
+                &layer_kv.k,
+                &layer_kv.v,
+                &mut scratch.attn_out,
+                b,
+                pos,
+                kv_dim,
+                head_dim,
+                heads,
+                kv_heads,
+                layer_kv.cache_len,
+                scale,
+                window,
+            )?;
+        }
+
+        gemm.project(
+            Op::OProj,
+            &mut scratch.gemm,
+            &layer.o_proj,
+            &scratch.attn_out,
+            &mut scratch.proj,
+            b,
+        )?;
+        add_vectors_n(cuda, &mut scratch.h, &scratch.proj, b * hidden)?;
+
+        rmsnorm_rows(
+            cuda,
+            &mut scratch.normed,
+            &scratch.h,
+            &layer.post_attention_layernorm,
+            eps,
+            hidden,
+            b,
+        )?;
+        gemm.project(
+            Op::GateUp,
+            &mut scratch.gemm,
+            &layer.gate_proj,
+            &scratch.normed,
+            &mut scratch.gate,
+            b,
+        )?;
+        gemm.project(
+            Op::GateUp,
+            &mut scratch.gemm,
+            &layer.up_proj,
+            &scratch.normed,
+            &mut scratch.up,
+            b,
+        )?;
+        silu_mul_n(
+            cuda,
+            &mut scratch.act,
+            &scratch.gate,
+            &scratch.up,
+            b * inter,
+        )?;
+        gemm.project(
+            Op::Down,
+            &mut scratch.gemm,
+            &layer.down_proj,
+            &scratch.act,
+            &mut scratch.proj,
+            b,
+        )?;
+        add_vectors_n(cuda, &mut scratch.h, &scratch.proj, b * hidden)?;
+    }
+
+    rmsnorm_rows(cuda, &mut scratch.h_out, &scratch.h, norm, eps, hidden, b)?;
+    Ok(())
+}
+
+/// Runs one RNN-hidden Markov update + target unembed for draft slot `slot`.
+#[allow(clippy::too_many_arguments)]
+fn run_mtp_markov_slot(
+    cuda: &Cuda,
+    blas: &Blas,
+    int8_decode: Int8Decode,
+    markov: &DeviceMtpMarkov,
+    scratch: &mut MtpScratch,
+    target_output: &Resident,
+    target_logits: &mut DeviceBuffer,
+    slot: usize,
+    rank: usize,
+    hidden: usize,
+) -> Result<(), DeviceError> {
+    copy_d2d(cuda, &scratch.joint_in, 0, &scratch.state, 0, rank)?;
+    copy_d2d(
+        cuda,
+        &scratch.joint_in,
+        2 * rank,
+        &scratch.h_out,
+        slot * hidden,
+        hidden,
+    )?;
+    matvec_selected(
+        cuda,
+        blas,
+        int8_decode,
+        &markov.rnn_proj_weight,
+        &mut scratch.joint,
+        &scratch.joint_in,
+        &mut scratch.bf16_act,
+        &mut scratch.x_quant,
+        &mut scratch.x_scale,
+    )?;
+    mtp_markov_step(
+        cuda,
+        &scratch.joint,
+        &markov.rnn_proj_bias,
+        &mut scratch.state,
+        &mut scratch.markov_out,
+        rank,
+    )?;
+    matvec_selected(
+        cuda,
+        blas,
+        int8_decode,
+        &markov.hidden_out_weight,
+        &mut scratch.delta_h,
+        &scratch.markov_out,
+        &mut scratch.bf16_act,
+        &mut scratch.x_quant,
+        &mut scratch.x_scale,
+    )?;
+    mtp_add_hidden(
+        cuda,
+        &mut scratch.h_adj,
+        &scratch.h_out,
+        slot * hidden,
+        &scratch.delta_h,
+        &markov.hidden_out_bias,
+        hidden,
+    )?;
+    matvec_selected(
+        cuda,
+        blas,
+        int8_decode,
+        target_output,
+        target_logits,
+        &scratch.h_adj,
+        &mut scratch.bf16_act,
+        &mut scratch.x_quant,
+        &mut scratch.x_scale,
+    )?;
+    Ok(())
 }

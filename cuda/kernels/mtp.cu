@@ -35,7 +35,7 @@ __global__ void mtp_mix_taps_f32_kernel(
 //   - all block_len ephemeral block KV rows in F32.
 constexpr int MTP_MAX_DPL = 16; // supports head_dim up to 512
 
-__global__ void attention_mtp_block_f16_kernel(
+__device__ __forceinline__ void attention_mtp_block_f16_body(
     const float* __restrict__ q,
     const float* __restrict__ k_blk,
     const float* __restrict__ v_blk,
@@ -52,6 +52,7 @@ __global__ void attention_mtp_block_f16_kernel(
     float scale,
     int window)
 {
+    if (pos < 0) return;
     const int row = blockIdx.x;
     const int head = blockIdx.y;
     const int lane = threadIdx.x;
@@ -143,6 +144,65 @@ __global__ void attention_mtp_block_f16_kernel(
     }
 }
 
+__global__ void attention_mtp_block_f16_kernel(
+    const float* __restrict__ q,
+    const float* __restrict__ k_blk,
+    const float* __restrict__ v_blk,
+    const uint16_t* __restrict__ cache_k,
+    const uint16_t* __restrict__ cache_v,
+    float* __restrict__ out,
+    int block_len,
+    int pos,
+    int kv_stride,
+    int head_dim,
+    int n_head,
+    int group,
+    int cache_len,
+    float scale,
+    int window)
+{
+    attention_mtp_block_f16_body(
+        q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos, kv_stride, head_dim, n_head,
+        group, cache_len, scale, window);
+}
+
+__global__ void attention_mtp_block_f16_dev_kernel(
+    const float* __restrict__ q,
+    const float* __restrict__ k_blk,
+    const float* __restrict__ v_blk,
+    const uint16_t* __restrict__ cache_k,
+    const uint16_t* __restrict__ cache_v,
+    float* __restrict__ out,
+    int block_len,
+    const int* __restrict__ pos_ptr,
+    int kv_stride,
+    int head_dim,
+    int n_head,
+    int group,
+    int cache_len,
+    float scale,
+    int window)
+{
+    attention_mtp_block_f16_body(
+        q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos_ptr[0], kv_stride, head_dim, n_head,
+        group, cache_len, scale, window);
+}
+
+__global__ void mtp_copy_f_rnn_dev_kernel(
+    float* __restrict__ dst,
+    const float* __restrict__ ring,
+    const int* __restrict__ pos_ptr,
+    int ring_len,
+    int hidden)
+{
+    const int pos = pos_ptr[0];
+    if (pos <= 0) return;
+    const int slot = (pos - 1) % ring_len;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= hidden) return;
+    dst[i] = ring[(size_t)slot * (size_t)hidden + (size_t)i];
+}
+
 __global__ void mtp_markov_step_f32_kernel(
     const float* __restrict__ joint,
     const float* __restrict__ bias,
@@ -225,6 +285,53 @@ __host__ int mantleCudaAttentionMtpBlockF16(
     attention_mtp_block_f16_kernel<<<grid, 32, 0, stream>>>(
         q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos, kv_stride, head_dim, n_head,
         n_head / kv_heads, cache_len, scale, window);
+    return cudaGetLastError();
+}
+
+__host__ int mantleCudaAttentionMtpBlockF16Dev(
+    const float* q,
+    const float* k_blk,
+    const float* v_blk,
+    const uint16_t* cache_k,
+    const uint16_t* cache_v,
+    float* out,
+    int block_len,
+    const int* pos_ptr,
+    int kv_stride,
+    int head_dim,
+    int n_head,
+    int kv_heads,
+    int cache_len,
+    float scale,
+    int window,
+    cudaStream_t stream)
+{
+    if (!q || !k_blk || !v_blk || !cache_k || !cache_v || !out || !pos_ptr || block_len <= 0 ||
+        kv_stride <= 0 || head_dim <= 0 || head_dim > MTP_MAX_DPL * 32 || n_head <= 0 ||
+        kv_heads <= 0 || n_head % kv_heads != 0 || cache_len <= 0 || window < 0) {
+        return cudaErrorInvalidValue;
+    }
+    dim3 grid((unsigned)block_len, (unsigned)n_head);
+    attention_mtp_block_f16_dev_kernel<<<grid, 32, 0, stream>>>(
+        q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos_ptr, kv_stride, head_dim, n_head,
+        n_head / kv_heads, cache_len, scale, window);
+    return cudaGetLastError();
+}
+
+__host__ int mantleCudaMtpCopyFRnnDev(
+    float* dst,
+    const float* ring,
+    const int* pos_ptr,
+    int ring_len,
+    int hidden,
+    cudaStream_t stream)
+{
+    if (!dst || !ring || !pos_ptr || ring_len <= 0 || hidden <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    const int block = 256;
+    const unsigned grid = (unsigned)((hidden + block - 1) / block);
+    mtp_copy_f_rnn_dev_kernel<<<grid, block, 0, stream>>>(dst, ring, pos_ptr, ring_len, hidden);
     return cudaGetLastError();
 }
 

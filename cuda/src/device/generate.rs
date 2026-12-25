@@ -17,6 +17,7 @@ struct DraftSetup {
     n: usize,
     batch_i32: Vec<i32>,
     batch_u32: Vec<u32>,
+    saved_qsa_tail: Option<Vec<u8>>,
 }
 
 impl DeviceModel {
@@ -64,6 +65,7 @@ impl DeviceModel {
             &self.blas,
             self.mma_terms,
             self.int8_decode,
+            &self.step_meta,
             anchor_u32,
             n,
             &self.embedding,
@@ -98,7 +100,107 @@ impl DeviceModel {
             n,
             batch_i32,
             batch_u32,
+            saved_qsa_tail: None,
         })
+    }
+
+    fn run_nextn_draft(
+        &mut self,
+        anchor: i32,
+        mut n: usize,
+        sample_draft: Option<super::nextn_mtp::NextnDraftSampler<'_>>,
+    ) -> Result<DraftSetup, String> {
+        self.take_reset_error()?;
+        let anchor_u32 = token_id(anchor)?;
+        let pos = self.pos;
+        let room = self.room();
+        let Some(mut nextn) = self.nextn_mtp.take() else {
+            return Err("cuda nextn_mtp: no drafter loaded".to_string());
+        };
+        n = n.min(nextn.draft_tokens()).min(room);
+        if n == 0 {
+            self.nextn_mtp = Some(nextn);
+            return Err("cuda nextn_mtp: no room for a speculative round".to_string());
+        }
+        if !nextn.has_last_h() || nextn.position() + 1 != pos {
+            let draft_pos = nextn.position();
+            let has_h = nextn.has_last_h();
+            self.nextn_mtp = Some(nextn);
+            return Err(format!(
+                "cuda nextn_mtp: draft at pos {draft_pos} (has_h={has_h}), target at pos {pos}"
+            ));
+        }
+        let keep_vocab = self.output_vocab_len();
+        let draft_res = nextn.draft_chain(
+            &self.cuda,
+            &self.blas,
+            &mut self.scratch,
+            anchor_u32,
+            n,
+            keep_vocab,
+            &self.embedding,
+            self.resident_embedding.as_ref(),
+            self.embedding_multiplier,
+            self.mu_p_scale,
+            self.rms_epsilon,
+            self.attn_logit_softcap,
+            self.int8_decode,
+            &self.output,
+            self.lm_head_screen.as_ref(),
+            self.lm_head_multiplier,
+            self.final_logit_softcap,
+            sample_draft,
+        );
+        self.nextn_mtp = Some(nextn);
+        let (drafted, saved_qsa_tail) = draft_res.map_err(|e| e.to_string())?;
+        let mut batch_i32 = Vec::with_capacity(n + 1);
+        let mut batch_u32 = Vec::with_capacity(n + 1);
+        batch_i32.push(anchor);
+        batch_u32.push(anchor_u32);
+        for &tok in &drafted {
+            batch_i32.push(tok);
+            batch_u32.push(token_id(tok)?);
+        }
+        Ok(DraftSetup {
+            pos,
+            n,
+            batch_i32,
+            batch_u32,
+            saved_qsa_tail,
+        })
+    }
+
+    fn sync_nextn_after_verify(&mut self, setup: &DraftSetup, k: usize) -> Result<(), String> {
+        let Some(mut nextn) = self.nextn_mtp.take() else {
+            return Ok(());
+        };
+        let res = (|| -> Result<(), DeviceError> {
+            if setup.n > 1 {
+                nextn.truncate(&self.cuda, setup.pos, setup.saved_qsa_tail.as_deref())?;
+            }
+            for j in 0..k {
+                nextn.step_from_verify_row(
+                    &self.cuda,
+                    &self.blas,
+                    &mut self.scratch,
+                    j,
+                    setup.batch_u32[j + 1],
+                    &self.embedding,
+                    self.resident_embedding.as_ref(),
+                    self.embedding_multiplier,
+                    self.mu_p_scale,
+                    self.rms_epsilon,
+                    self.attn_logit_softcap,
+                    self.int8_decode,
+                    &self.output,
+                    self.lm_head_multiplier,
+                    self.final_logit_softcap,
+                )?;
+            }
+            nextn.save_h_prev_from_verify_row(&self.cuda, k)
+        })();
+        self.nextn_mtp = Some(nextn);
+        res.map_err(|e| e.to_string())
     }
 }
 
@@ -226,7 +328,9 @@ impl Model for DeviceModel {
     }
 
     fn speculative_draft(&mut self) -> Option<&mut dyn SpeculativeDraft> {
-        if self.mtp.as_deref().is_some_and(|m| m.is_enabled()) {
+        if self.mtp.as_deref().is_some_and(|m| m.is_enabled())
+            || self.nextn_mtp.as_deref().is_some_and(|m| m.is_enabled())
+        {
             Some(self)
         } else {
             None
@@ -284,11 +388,21 @@ impl SpeculativeDraft for DeviceModel {
         let tokens = self
             .mtp
             .as_deref()
-            .map_or(0, super::mtp::DeviceTapDrafter::draft_tokens);
+            .map(super::mtp::DeviceTapDrafter::draft_tokens)
+            .or_else(|| {
+                self.nextn_mtp
+                    .as_deref()
+                    .map(super::nextn_mtp::DeviceNextnMtp::draft_tokens)
+            })
+            .unwrap_or(0);
         Speculator {
             tokens,
             confidence: 0.0,
         }
+    }
+
+    fn min_draft_tokens(&self) -> usize {
+        if self.nextn_mtp.is_some() { 1 } else { 2 }
     }
 
     fn room(&self) -> usize {
@@ -316,6 +430,9 @@ impl SpeculativeDraft for DeviceModel {
         if let Some(mtp) = self.mtp.as_deref_mut() {
             mtp.truncate(pos);
         }
+        if let Some(nextn) = self.nextn_mtp.as_deref_mut() {
+            let _ = nextn.truncate(&self.cuda, pos.saturating_sub(1), None);
+        }
     }
 
     fn speculate(
@@ -324,6 +441,31 @@ impl SpeculativeDraft for DeviceModel {
         n: usize,
         oracle: &mut dyn SpeculateOracle,
     ) -> Result<(Vec<i32>, SpeculateNext), String> {
+        if self.nextn_mtp.is_some() {
+            let setup = if oracle.needs_draft_logits() {
+                let mut sampler = |logits: &mut [f32]| oracle.sample_draft(logits);
+                self.run_nextn_draft(anchor, n, Some(&mut sampler))?
+            } else {
+                self.run_nextn_draft(anchor, n, None)?
+            };
+            let rows = self
+                .run_verify_block_capturing_streams(&setup.batch_u32)
+                .map_err(|e| e.to_string())?;
+            if rows.len() != setup.n + 1 {
+                return Err(format!(
+                    "cuda nextn_mtp: verify returned {} rows, want {}",
+                    rows.len(),
+                    setup.n + 1
+                ));
+            }
+            let (k, next) = accept_block(&rows, &setup.batch_i32[1..=setup.n], &[], oracle);
+            let accepted_count = k + 1;
+            self.commit_block(accepted_count)
+                .map_err(|e| e.to_string())?;
+            self.sync_nextn_after_verify(&setup, k)?;
+            return Ok((setup.batch_i32[..accepted_count].to_vec(), next));
+        }
+
         let setup = if oracle.needs_draft_logits() {
             let mut sampler = |logits: &mut [f32]| oracle.sample_draft(logits);
             self.run_mtp_draft(anchor, n, Some(&mut sampler))?
@@ -356,6 +498,34 @@ impl SpeculativeDraft for DeviceModel {
         anchor: i32,
         n: usize,
     ) -> Option<Result<(Vec<i32>, i32), String>> {
+        if self.nextn_mtp.is_some() {
+            return Some((|| {
+                let setup = self.run_nextn_draft(anchor, n, None)?;
+                let target_argmax = self
+                    .run_verify_block_capturing_streams_argmax(&setup.batch_u32)
+                    .map_err(|e| e.to_string())?;
+                if target_argmax.len() != setup.n + 1 {
+                    return Err(format!(
+                        "cuda nextn_mtp: verify argmax returned {} ids, want {}",
+                        target_argmax.len(),
+                        setup.n + 1
+                    ));
+                }
+                let mut k = 0usize;
+                while k < setup.n {
+                    if target_argmax[k] != setup.batch_i32[k + 1] {
+                        break;
+                    }
+                    k += 1;
+                }
+                let accepted_count = k + 1;
+                let next_tok = target_argmax[k];
+                self.commit_block(accepted_count)
+                    .map_err(|e| e.to_string())?;
+                self.sync_nextn_after_verify(&setup, k)?;
+                Ok((setup.batch_i32[..accepted_count].to_vec(), next_tok))
+            })());
+        }
         self.mtp.as_ref()?;
         Some((|| {
             let setup = self.run_mtp_draft(anchor, n, None)?;

@@ -431,7 +431,7 @@ impl Model {
     }
 
     /// Whether the residual is held as parallel streams.
-    pub(super) fn has_streams(&self) -> bool {
+    pub(crate) fn has_streams(&self) -> bool {
         self.dims.streams.streams > 0
     }
 

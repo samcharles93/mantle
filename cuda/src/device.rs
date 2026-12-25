@@ -88,6 +88,7 @@ mod layer;
 mod load;
 mod looped;
 mod mtp;
+mod nextn_mtp;
 mod placement;
 mod prefill;
 mod q8_capture;
@@ -660,6 +661,7 @@ pub struct DeviceModel {
     per_layer: Option<DevicePerLayerInputs>,
     looped: Option<Box<looped::DeviceLooped>>,
     mtp: Option<Box<mtp::DeviceTapDrafter>>,
+    nextn_mtp: Option<Box<nextn_mtp::DeviceNextnMtp>>,
     output: Resident,
     /// Optional 2-bit proxy for greedy argmax screening (built when layout,
     /// shape, and spare VRAM allow).
@@ -904,6 +906,7 @@ impl DeviceModel {
     fn can_graph_whole_token(&self, pos: usize) -> bool {
         self.graphs.token_enabled
             && !self.specache_enabled
+            && self.nextn_mtp.is_none()
             && !self
                 .looped
                 .as_deref()
@@ -1166,11 +1169,21 @@ impl DeviceModel {
         if let Some(mtp) = self.mtp.as_deref_mut() {
             mtp.set_enabled(enabled);
         }
+        if let Some(nextn) = self.nextn_mtp.as_deref_mut() {
+            nextn.set_enabled(enabled);
+        }
     }
 
     /// Draft tokens per speculative round when MTP is loaded, or `None`.
     pub fn mtp_draft_tokens(&self) -> Option<usize> {
-        self.mtp.as_deref().map(mtp::DeviceTapDrafter::draft_tokens)
+        self.mtp
+            .as_deref()
+            .map(mtp::DeviceTapDrafter::draft_tokens)
+            .or_else(|| {
+                self.nextn_mtp
+                    .as_deref()
+                    .map(nextn_mtp::DeviceNextnMtp::draft_tokens)
+            })
     }
 
     pub(super) fn inject_mtp_taps_if_active(
@@ -1454,15 +1467,18 @@ impl DeviceModel {
             specache,
             scratch,
             step_meta,
-            embedding: _,
-            resident_embedding: _,
+            embedding,
+            resident_embedding,
             head_input,
             host_token_row: _,
             per_layer,
+            nextn_mtp,
             output,
             lm_head_screen,
             dims,
             rms_epsilon,
+            embedding_multiplier,
+            mu_p_scale,
             residual_scale,
             lm_head_multiplier,
             final_logit_softcap,
@@ -1471,6 +1487,33 @@ impl DeviceModel {
             pos: model_pos,
             ..
         } = self;
+
+        if first == 0
+            && let Some(nextn) = nextn_mtp.as_deref_mut()
+            && nextn.has_last_h()
+            && nextn.position() + 1 == pos
+        {
+            nextn.step_internal(
+                cuda,
+                blas,
+                scratch,
+                nextn_mtp::HiddenSource::SelfPrev,
+                token,
+                embedding,
+                resident_embedding.as_ref(),
+                *embedding_multiplier,
+                *mu_p_scale,
+                *rms_epsilon,
+                *attn_logit_softcap,
+                *int8_decode,
+                output,
+                None,
+                *lm_head_multiplier,
+                *final_logit_softcap,
+                false,
+                None,
+            )?;
+        }
 
         let screen = match head_output {
             HeadOutput::FullLogits => None,
@@ -1505,6 +1548,11 @@ impl DeviceModel {
             false,
             taps,
         )?;
+        if let Some(nextn) = nextn_mtp.as_deref_mut()
+            && let Some(ss) = scratch.streams.as_ref()
+        {
+            nextn.save_h_prev(cuda, &ss.state, 0)?;
+        }
         *model_pos += 1;
         Ok(screened)
     }

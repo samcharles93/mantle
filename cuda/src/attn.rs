@@ -284,6 +284,59 @@ pub fn apply_rope_rows(
     )
 }
 
+/// Applies RoPE to `n_rows` consecutive `[n_heads, head_dim]` rows, reading
+/// `start_pos` from `step_meta[pos_slot]` on device so a CUDA graph captures it.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_rope_rows_dev(
+    cuda: &Cuda,
+    x: &mut DeviceBuffer,
+    inv_freq: &DeviceBuffer,
+    step_meta: &DeviceBuffer,
+    pos_slot: usize,
+    attn_scale: f32,
+    head_dim: usize,
+    half: usize,
+    n_heads: usize,
+    n_rows: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaApplyRoPERowsF32Dev";
+    let (head_dim_cuda, half_cuda, n_heads_cuda) = check_rope_dims(OP, head_dim, half, n_heads)?;
+    let n_rows_cuda = dim(OP, "n_rows", n_rows)?;
+    let total = n_rows
+        .checked_mul(n_heads)
+        .and_then(|value| value.checked_mul(head_dim))
+        .ok_or_else(|| CudaError::invalid(OP, "n_rows * n_heads * head_dim overflows"))?;
+    require(OP, x, total, "x")?;
+    require(OP, inv_freq, half, "inv_freq")?;
+    if step_meta.len() <= pos_slot {
+        return Err(CudaError::invalid(
+            OP,
+            format!("step_meta len {} <= pos_slot {pos_slot}", step_meta.len()),
+        ));
+    }
+    let x_ptr = x.f32_ptr(OP)?;
+    let inv_ptr = inv_freq.f64_const(OP)?;
+    // SAFETY: pos_slot < step_meta.len() checked above; x covers n_rows*n_heads*head_dim.
+    let pos_ptr = unsafe { step_meta.i32_const(OP)?.add(pos_slot) };
+    // SAFETY: buffers validated above and stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaApplyRoPERowsF32Dev(
+                x_ptr,
+                inv_ptr,
+                pos_ptr,
+                attn_scale,
+                head_dim_cuda,
+                half_cuda,
+                n_heads_cuda,
+                n_rows_cuda,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Applies 3D MRoPE to `n_rows` consecutive `[n_heads, head_dim]` rows.
 ///
 /// `inv_freq` is `f64` with length `half`, `pos_thw` is `i32` with length at
