@@ -115,6 +115,30 @@ pub fn relative_position_bias(
     Ok(())
 }
 
+/// Sinusoidal scalar embedding: `freqs[j] = exp(-ln(base) * j / half)`,
+/// `args[j] = value * freqs[j] * base`, `out = [cos(args), sin(args)]`
+/// (cosine half first, sine half second).
+pub fn sinusoidal_scalar_embedding(value: f32, dim: usize, base: f32, out: &mut [f32]) {
+    assert!(
+        dim > 0 && dim.is_multiple_of(2) && out.len() >= dim,
+        "ops: sinusoidal_scalar_embedding requires positive even dim <= out.len()"
+    );
+    let half = dim / 2;
+    let ln_base = base.ln();
+    for j in 0..half {
+        let freq = (-ln_base * (j as f32) / (half as f32)).exp();
+        let arg = value * freq * base;
+        out[j] = arg.cos();
+        out[half + j] = arg.sin();
+    }
+}
+
+/// Conditioning budget ratio `min(passes, max_loops) / max_loops`.
+#[inline]
+pub fn loop_budget(passes: usize, max_loops: usize) -> f32 {
+    (passes.min(max_loops) as f32) / (max_loops as f32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,5 +173,24 @@ mod tests {
         relative_position_bias(&mut out, &states, &proj, geometry, &distances)
             .expect("relative bias");
         assert_eq!(out, [1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn sinusoidal_scalar_embedding_and_loop_budget() {
+        let mut out = [0.0f32; 4];
+        sinusoidal_scalar_embedding(0.0, 4, 100.0, &mut out);
+        assert_eq!(out, [1.0, 1.0, 0.0, 0.0]);
+
+        sinusoidal_scalar_embedding(0.5, 4, 100.0, &mut out);
+        let a0 = 50.0f32;
+        let a1 = 0.5 * (-100.0f32.ln() * 0.5).exp() * 100.0;
+        assert!((out[0] - a0.cos()).abs() < 1e-6);
+        assert!((out[1] - a1.cos()).abs() < 1e-6);
+        assert!((out[2] - a0.sin()).abs() < 1e-6);
+        assert!((out[3] - a1.sin()).abs() < 1e-6);
+
+        assert_eq!(loop_budget(2, 4), 0.5);
+        assert_eq!(loop_budget(4, 4), 1.0);
+        assert_eq!(loop_budget(8, 4), 1.0);
     }
 }

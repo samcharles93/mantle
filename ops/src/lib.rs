@@ -31,8 +31,8 @@ pub mod streams;
 pub mod vision;
 
 pub use activations::{
-    GateActivation, exact_sigmoid, exact_silu, fast_softcap, gelu, gelu_exact, sigmoid, silu,
-    softcap, softcapped_swiglu, softplus,
+    GateActivation, exact_sigmoid, exact_silu, exact_softplus, fast_softcap, gelu, gelu_exact,
+    relu2_in_place, sigmoid, silu, softcap, softcapped_swiglu, softplus,
 };
 pub use attention::{
     AttentionMask, CachedAttentionBatch, CachedAttentionGeometry, CachedAttentionInputs,
@@ -54,9 +54,13 @@ pub use conv::{
 pub use elementwise::{add, add_scalar, add_scaled};
 pub use fastmath::{fast_exp, fast_exp_vec, fast_exp_vec8, gelu_vec, sigmoid_vec, silu_vec};
 pub use norm::{
-    bf16_to_f32, layer_norm, rms_norm, rms_norm_gated, rms_norm_grouped, rms_norm_scalar, rms0,
+    bf16_to_f32, l2_norm_in_place, layer_norm, rms_norm, rms_norm_gated, rms_norm_grouped,
+    rms_norm_grouped_in_place, rms_norm_scalar, rms0,
 };
-pub use position::{RelativeBiasGeometry, log_scale_positions, relative_position_bias};
+pub use position::{
+    RelativeBiasGeometry, log_scale_positions, loop_budget, relative_position_bias,
+    sinusoidal_scalar_embedding,
+};
 #[cfg(target_arch = "x86_64")]
 pub use reduce::hsum_avx2;
 pub use reduce::{dot, dot_scalar};

@@ -651,7 +651,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
         Engine::Cpu(instance) => {
             let passes = args
                 .loops
-                .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
+                .unwrap_or_else(|| instance.config.default_loop_passes());
             let (results, conv_meta, rss_mib, sc_stats) = if let Some(steps) = batch_steps {
                 let Runner::Dense(model) = Runner::load_with_passes(*instance, passes)? else {
                     return Err("benchmark: this CPU model does not support --batch > 1".into());
@@ -688,12 +688,15 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 let mut model = Runner::load_with_passes(*instance, passes)?;
                 if let Some(sc) = specache {
-                    if let Some(dense) = model.dense_mut() {
+                    let arch_name = model.instance().config.arch.clone();
+                    if model.supports_specache()
+                        && let Some(dense) = model.dense_mut()
+                    {
                         dense.enable_specache(sc.to_engine_config());
                     } else {
-                        crate::style::notice(
-                            "--specache is not available for inkling2_loop; benchmarking without it",
-                        );
+                        crate::style::notice(&format!(
+                            "--specache is not available for {arch_name}; benchmarking without it"
+                        ));
                     }
                 }
                 let mut generator = Generator::new(model, sampler, decoder, stop);
@@ -701,10 +704,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
                     bench_execute(&mut generator, &tokens, seed_len, &args, || {})?;
                 let sc_stats = match generator.model() {
                     Runner::Dense(dense) => dense.specache_stats().map(|stats| {
-                        let host_kv = dense
-                            .instance()
-                            .kv_cache_bytes(dense.position())
-                            .unwrap_or(0);
+                        let host_kv = dense.kv_cache_bytes(dense.position()).unwrap_or(0);
                         SpecacheTelemetry::from_cpu(stats, host_kv)
                     }),
                     Runner::Inkling(_) => None,

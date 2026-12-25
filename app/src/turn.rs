@@ -959,28 +959,31 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
                 None => {
                     let passes = opts
                         .loops
-                        .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
+                        .unwrap_or_else(|| instance.config.default_loop_passes());
                     let mut model = Runner::load_with_passes(*instance, passes)?;
-                    let active_specache = match (opts.specache, model.dense_mut()) {
-                        (Some(sc), Some(dense)) => {
-                            dense.enable_specache(sc.to_engine_config());
+                    let arch_name = model.instance().config.arch.clone();
+                    let active_specache = match (opts.specache, model.supports_specache()) {
+                        (Some(sc), true) => {
+                            if let Some(dense) = model.dense_mut() {
+                                dense.enable_specache(sc.to_engine_config());
+                            }
                             Some(sc)
                         }
-                        (Some(_), None) => {
-                            style::notice(
-                                "--specache is not available for inkling2_loop; decoding without it",
-                            );
+                        (Some(_), false) => {
+                            style::notice(&format!(
+                                "--specache is not available for {arch_name}; decoding without it"
+                            ));
                             None
                         }
                         (None, _) => None,
                     };
-                    let lookup = match (opts.lookup, model.dense_mut().is_some()) {
+                    let lookup = match (opts.lookup, model.supports_lookup()) {
                         (0, _) => None,
                         (n, true) => Some(PromptLookup::new(n)),
                         (_, false) => {
-                            style::notice(
-                                "--lookup is not available for inkling2_loop; decoding without it",
-                            );
+                            style::notice(&format!(
+                                "--lookup is not available for {arch_name}; decoding without it"
+                            ));
                             None
                         }
                     };

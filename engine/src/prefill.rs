@@ -589,6 +589,17 @@ pub(crate) fn ineligible_reason(
     if instance.input_affine.is_some() {
         return Some("zaya input affine scaling runs the exact token-by-token path".into());
     }
+    if instance.latent_loop.is_some()
+        || instance
+            .layers
+            .iter()
+            .any(|layer| layer.single_sublayer || layer.gdp.is_some())
+    {
+        return Some(
+            "latent-looped or single-sublayer GDP decoder runs the exact token-by-token path"
+                .into(),
+        );
+    }
     if n < min_rows {
         return Some(format!(
             "a batch of {n} row(s) is below the {min_rows}-row minimum"
@@ -5270,6 +5281,7 @@ mod tests {
         let base_layer = |index: usize| Layer {
             index,
             is_recurrent: false,
+            single_sublayer: false,
             head_count: heads,
             head_kv: kv_heads,
             head_dim,
@@ -5321,6 +5333,8 @@ mod tests {
             controllers: None,
             short_conv: None,
             delta_net: None,
+            gdp: None,
+            loop_conditioning: None,
             ngram_embed: None,
             qsa_indexer: None,
             mamba: None,
@@ -5426,6 +5440,7 @@ mod tests {
                     mamba_conv_kernel: 0,
                     mtp_config: None,
                     single_forward: None,
+                    latent_loop: None,
                 },
                 embeddings: bf16_weight("embed", vocab, hidden, 1),
                 head_input: HeadInput::Norm(norm_vec("output_norm")),
@@ -5457,6 +5472,7 @@ mod tests {
                 declared_towers: Vec::new(),
                 tap_drafter: None,
                 nextn_mtp: None,
+                latent_loop: None,
             }
         };
 

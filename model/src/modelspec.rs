@@ -137,15 +137,15 @@ pub struct ArchNames {
     pub zaya: Option<ZayaNames>,
     /// NemoChonk / Mistral 5 wide-residual, GDP, DSA and latent-MoE names.
     pub mistral5: Option<Mistral5Names>,
-    /// Dory 2.0 (`dory2`) loop-conditioning, loop-seam and state-update names.
-    pub dory2: Option<Dory2Names>,
+    /// Latent-loop conditioner, seam, state-update, and per-layer conditioning names.
+    pub latent_loop: Option<LatentLoopNames>,
 }
 
-/// Dory 2.0 (`dory2`) loop-conditioning, loop-seam and recurrent state-update
+/// Latent-loop conditioner, seam, state-update, and per-layer conditioning
 /// tensor name templates. Standard embedding, norm, attention, MLP and
 /// DeltaNet/GDP mixer tensors live on [`ArchNames`].
 #[derive(Clone, Default)]
-pub struct Dory2Names {
+pub struct LatentLoopNames {
     pub loop_cond_mlp_0_weight: String,
     pub loop_cond_mlp_0_bias: String,
     pub loop_cond_mlp_2_weight: String,
@@ -367,6 +367,25 @@ pub enum RouterScoreKind {
     Softmax,
 }
 
+/// Channel ordering of the concatenated causal `conv1d` input in a Gated
+/// DeltaProduct (GDP) linear-attention layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GdpChannelOrder {
+    /// `[v_0..v_{M-1}, k_0..k_{M-1}, q]`
+    #[default]
+    Vkq,
+    /// `[q, k_0..k_{M-1}, v_0..v_{M-1}]`
+    Qkv,
+}
+
+/// Arithmetic parameters for a Gated DeltaProduct (GDP) linear-attention layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GdpSpec {
+    pub channel_order: GdpChannelOrder,
+    pub norm_before_gate: bool,
+    pub l2_eps: f32,
+}
+
 /// One architecture specification.
 #[derive(Clone, Default)]
 pub struct ArchSpec {
@@ -377,6 +396,13 @@ pub struct ArchSpec {
     /// Weightless per-head RMSNorm on Q and K, with Q scaled by `qk_scale_factor`.
     pub scaleless_qk_norm: bool,
     pub use_layer_types: bool,
+    /// Each decoder layer holds one sublayer (`linear_attention`,
+    /// `full_attention`, or `mlp`) with a single input norm instead of paired
+    /// attention + FFN sublayers.
+    pub single_sublayer: bool,
+    /// Gated DeltaProduct (GDP) linear-attention parameters when the
+    /// architecture uses GDP layers.
+    pub gdp: Option<GdpSpec>,
     pub rope_local_only: bool,
     /// The architecture applies no rotary embedding at all.
     pub no_rope: bool,
@@ -927,6 +953,13 @@ pub fn dory2_spec() -> ArchSpec {
     ArchSpec {
         name: crate::dory2::MODEL_TYPE.to_string(),
         use_layer_types: true,
+        single_sublayer: true,
+        no_rope: true,
+        gdp: Some(GdpSpec {
+            channel_order: GdpChannelOrder::Vkq,
+            norm_before_gate: false,
+            l2_eps: 1e-6,
+        }),
         inventory: Some(Arc::new(crate::dory2::Dory2Inventory)),
         blocks: BlockSource::Decoder,
         names: ArchNames {
@@ -950,7 +983,7 @@ pub fn dory2_spec() -> ArchSpec {
             delta_norm: n("model.layers.%d.mixer.norm.weight"),
             delta_a_log: n("model.layers.%d.mixer.A_log"),
             delta_dt_bias: n("model.layers.%d.mixer.dt_bias"),
-            dory2: Some(Dory2Names {
+            latent_loop: Some(LatentLoopNames {
                 loop_cond_mlp_0_weight: "model.loop_conditioner.mlp.0.weight".to_string(),
                 loop_cond_mlp_0_bias: "model.loop_conditioner.mlp.0.bias".to_string(),
                 loop_cond_mlp_2_weight: "model.loop_conditioner.mlp.2.weight".to_string(),
@@ -1323,6 +1356,8 @@ pub fn inkling2_spec() -> ArchSpec {
         scaleless_embed_norm: false,
         scaleless_qk_norm: false,
         use_layer_types: true,
+        single_sublayer: false,
+        gdp: None,
         rope_local_only: false,
         no_rope: true,
         zero_tail_partial_rope: false,

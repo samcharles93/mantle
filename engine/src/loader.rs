@@ -36,12 +36,13 @@ use crate::audio;
 use crate::kv::{AttnCache, KvDtype};
 use crate::model::{Mat, ModelError, ModelFile, NativeExpertMat, element_size};
 use crate::runtime::{
-    AffineScaleBias, CcaLayer, ConvKernel, EdaRouter, HeadInput, Instance, Layer, LoadedVec,
-    MambaLayer, MoEActivation, MoEExpert, MoEExperts, MoEShared, ModelConfig, MtpConfig,
-    NextnMtpWeights, NgramEmbedding, PerLayerInputLayer, PerLayerInputs, QsaIndexer, Residual,
-    ResidualScaling, ShortConvLayer, StackedExperts, StackedMat, StackedRows, StreamMixer,
-    TapDrafterLayerWeights, TapDrafterMarkovWeights, TapDrafterWeights, Tower, Weight,
-    ZayaMoeLayer,
+    AffineScaleBias, CcaLayer, ConvKernel, EdaRouter, GdpLayer, HeadInput, Instance,
+    LatentLoopConfig, LatentLoopWeights, Layer, LinearBias, LoadedVec, LoopConditionerWeights,
+    LoopConditioning, LoopKvMode, LoopSeamWeights, LoopStateUpdateWeights, MambaLayer,
+    MoEActivation, MoEExpert, MoEExperts, MoEShared, ModelConfig, MtpConfig, NextnMtpWeights,
+    NgramEmbedding, PerLayerInputLayer, PerLayerInputs, QsaIndexer, Residual, ResidualScaling,
+    ShortConvLayer, StackedExperts, StackedMat, StackedRows, StreamMixer, TapDrafterLayerWeights,
+    TapDrafterMarkovWeights, TapDrafterWeights, Tower, Weight, ZayaMoeLayer,
 };
 use crate::vision;
 
@@ -737,6 +738,24 @@ fn load_model_with_spec(
     )?;
     let num_dense_layers = cfg.num_dense_layers.clamp(0, block_count as i64) as usize;
 
+    let latent_loop_cfg = if names.latent_loop.is_some() {
+        Some(parse_latent_loop_config(&cfg)?)
+    } else {
+        None
+    };
+    let (loop_layer_start, loop_layer_end, loop_passes_max) = match &latent_loop_cfg {
+        Some(lp) => (
+            lp.n_input_layers,
+            lp.n_input_layers + lp.n_recurrent_layers,
+            lp.max_loops,
+        ),
+        None => (
+            to_usize(cfg.loop_layer_index_start.max(0), "loop_layer_index_start")?,
+            to_usize(cfg.loop_layer_index_end.max(0), "loop_layer_index_end")?,
+            to_usize(cfg.loop_num_passes.max(0), "loop_num_passes")?,
+        ),
+    };
+
     let mut config = ModelConfig {
         arch: spec.name.clone(),
         block_count,
@@ -762,9 +781,9 @@ fn load_model_with_spec(
             cfg.n_layers_per_attn_res_block.max(0),
             "n_layers_per_attn_res_block",
         )?,
-        loop_layer_start: to_usize(cfg.loop_layer_index_start.max(0), "loop_layer_index_start")?,
-        loop_layer_end: to_usize(cfg.loop_layer_index_end.max(0), "loop_layer_index_end")?,
-        loop_passes_max: to_usize(cfg.loop_num_passes.max(0), "loop_num_passes")?,
+        loop_layer_start,
+        loop_layer_end,
+        loop_passes_max,
         qk_l2_clip_threshold: cfg.qk_l2_clip_threshold as f32,
         rel_l2_clip_threshold: cfg.rel_l2_clip_threshold as f32,
         log_scaling_alpha: cfg.log_scaling_alpha as f32,
@@ -802,6 +821,7 @@ fn load_model_with_spec(
         mamba_conv_kernel: 0,
         mtp_config: cfg.mtp_config.clone(),
         single_forward: cfg.single_forward.clone(),
+        latent_loop: latent_loop_cfg.clone(),
     };
 
     if spec.name == "zaya" && cfg.lm_head_bias {
@@ -981,6 +1001,17 @@ fn load_model_with_spec(
         (None, None)
     };
 
+    let latent_loop = match (&names.latent_loop, &latent_loop_cfg) {
+        (Some(lp_names), Some(lp_cfg)) => Some(Box::new(load_latent_loop_weights(
+            model,
+            lp_names,
+            lp_cfg,
+            hidden_size,
+            opts,
+        )?)),
+        _ => None,
+    };
+
     let mut instance = Instance {
         config,
         embeddings,
@@ -1011,6 +1042,7 @@ fn load_model_with_spec(
         declared_towers: Vec::new(),
         tap_drafter,
         nextn_mtp,
+        latent_loop,
     };
     adjust_gemma_norms(&mut instance, &cfg);
     Ok(instance)
@@ -1604,7 +1636,8 @@ fn ensure_supported_arch(spec: &ArchSpec) -> Result<(), LoadError> {
         | "muse_glimmer"
         | "qwen4_moe"
         | "nemotron_labs_sigma"
-        | "zaya" => Ok(()),
+        | "zaya"
+        | "dory2" => Ok(()),
         other => Err(LoadError::Unsupported(format!(
             "architecture {other} is outside the implemented text slice"
         ))),
@@ -2404,6 +2437,9 @@ fn load_layer(
     opts: &LoadOptions,
 ) -> Result<Layer, LoadError> {
     let names = &spec.names;
+    if spec.single_sublayer {
+        return load_single_sublayer(model, cfg, spec, index, lc, max_context, opts);
+    }
     let i = index as i64;
     let is_moe_layer =
         names.moe_router.is_some() && cfg.num_experts > 0 && index >= num_dense_layers;
@@ -2993,6 +3029,7 @@ fn blank_layer(
     Layer {
         index,
         is_recurrent: false,
+        single_sublayer: false,
         head_count: lc.head_count,
         head_kv: 0,
         head_dim,
@@ -3041,6 +3078,8 @@ fn blank_layer(
         controllers: None,
         short_conv: None,
         delta_net: None,
+        gdp: None,
+        loop_conditioning: None,
         ngram_embed: None,
         qsa_indexer: None,
         mamba: None,
@@ -3680,6 +3719,457 @@ fn load_delta_net_layer(
         recurrent_state: vec![0.0; state_len],
         output_gate: mantle_ops::GateActivation::Silu,
     })
+}
+
+fn parse_latent_loop_config(cfg: &HFConfig) -> Result<LatentLoopConfig, LoadError> {
+    let lp = cfg.latent_loop_params().ok_or_else(|| LoadError::Shape {
+        name: "config".to_string(),
+        message: "latent_loop: missing latent-loop configuration block".to_string(),
+    })?;
+    let kv_mode = match lp.kv_cache_mode.trim() {
+        "" | "per_loop" => LoopKvMode::PerLoop,
+        "last_loop" => LoopKvMode::LastLoop,
+        other => {
+            return Err(LoadError::Unsupported(format!(
+                "latent_loop: unsupported recurrent_kv_cache_mode {other:?}"
+            )));
+        }
+    };
+    Ok(LatentLoopConfig {
+        n_input_layers: to_usize(lp.n_input_layers, "n_input_layers")?,
+        n_recurrent_layers: to_usize(lp.n_recurrent_layers, "n_recurrent_layers")?,
+        n_output_layers: to_usize(lp.n_output_layers, "n_output_layers")?,
+        default_loops: to_usize(lp.default_loops, "n_recurrent_loops")?,
+        max_loops: to_usize(lp.max_loops, "loop_conditioning_max_loops")?,
+        cond_hidden_size: to_usize(lp.cond_hidden_size, "loop_conditioning_hidden_size")?,
+        adapter_rank: to_usize(lp.adapter_rank, "loop_adapter_rank")?,
+        input_mixing: lp.input_mixing,
+        kv_mode,
+    })
+}
+
+fn load_linear_bias(
+    model: &ModelFile,
+    weight_name: &str,
+    bias_name: &str,
+    rows: usize,
+    cols: usize,
+    opts: &LoadOptions,
+) -> Result<LinearBias, LoadError> {
+    let weight = load_mat(model, weight_name, true, opts)?;
+    expect_shaped(&weight, rows, cols, weight_name)?;
+    let bias = load_vec(model, bias_name)?;
+    expect_len(&bias, rows, bias_name)?;
+    Ok(LinearBias { weight, bias })
+}
+
+fn load_latent_loop_weights(
+    model: &ModelFile,
+    names: &mantle_model::LatentLoopNames,
+    cfg: &LatentLoopConfig,
+    hidden: usize,
+    opts: &LoadOptions,
+) -> Result<LatentLoopWeights, LoadError> {
+    let lc = cfg.cond_hidden_size;
+    let cond_in = lc.checked_mul(2).ok_or_else(|| LoadError::Shape {
+        name: "config".to_string(),
+        message: "latent_loop: loop_conditioning_hidden_size * 2 overflow".to_string(),
+    })?;
+    let mlp_0 = load_linear_bias(
+        model,
+        &names.loop_cond_mlp_0_weight,
+        &names.loop_cond_mlp_0_bias,
+        lc,
+        cond_in,
+        opts,
+    )?;
+    let mlp_2 = load_linear_bias(
+        model,
+        &names.loop_cond_mlp_2_weight,
+        &names.loop_cond_mlp_2_bias,
+        lc,
+        lc,
+        opts,
+    )?;
+    let entry_norm = load_vec(model, &names.loop_seam_entry_norm)?;
+    expect_len(&entry_norm, hidden, &names.loop_seam_entry_norm)?;
+    let entry_gamma = load_linear_bias(
+        model,
+        &names.loop_seam_entry_gamma_weight,
+        &names.loop_seam_entry_gamma_bias,
+        hidden,
+        lc,
+        opts,
+    )?;
+    let entry_beta = load_linear_bias(
+        model,
+        &names.loop_seam_entry_beta_weight,
+        &names.loop_seam_entry_beta_bias,
+        hidden,
+        lc,
+        opts,
+    )?;
+    let exit_gate = load_linear_bias(
+        model,
+        &names.loop_seam_exit_gate_weight,
+        &names.loop_seam_exit_gate_bias,
+        hidden,
+        lc,
+        opts,
+    )?;
+    let input_mix = if cfg.input_mixing {
+        Some(load_linear_bias(
+            model,
+            &names.loop_seam_input_mix_weight,
+            &names.loop_seam_input_mix_bias,
+            hidden,
+            lc,
+            opts,
+        )?)
+    } else {
+        None
+    };
+    let base_alpha_raw = load_vec(model, &names.state_update_base_alpha_raw)?;
+    expect_len(&base_alpha_raw, hidden, &names.state_update_base_alpha_raw)?;
+    let proj = load_linear_bias(
+        model,
+        &names.state_update_proj_weight,
+        &names.state_update_proj_bias,
+        hidden,
+        hidden,
+        opts,
+    )?;
+    Ok(LatentLoopWeights {
+        conditioner: LoopConditionerWeights { mlp_0, mlp_2 },
+        seam: LoopSeamWeights {
+            entry_norm,
+            entry_gamma,
+            entry_beta,
+            exit_gate,
+            input_mix,
+        },
+        state_update: LoopStateUpdateWeights {
+            base_alpha_raw,
+            proj,
+        },
+    })
+}
+
+fn load_loop_conditioning(
+    model: &ModelFile,
+    lp_names: &mantle_model::LatentLoopNames,
+    lp_cfg: &LatentLoopConfig,
+    layer: usize,
+    hidden: usize,
+    opts: &LoadOptions,
+) -> Result<LoopConditioning, LoadError> {
+    let i = layer as i64;
+    let lc = lp_cfg.cond_hidden_size;
+    let rank = lp_cfg.adapter_rank;
+    let adapter_gate = load_linear_bias(
+        model,
+        &require_name(
+            &lp_names.layer_loop_adapter_gate_weight,
+            i,
+            "adapter_gate.weight",
+        )?,
+        &require_name(
+            &lp_names.layer_loop_adapter_gate_bias,
+            i,
+            "adapter_gate.bias",
+        )?,
+        rank,
+        lc,
+        opts,
+    )?;
+    let down_name = require_name(
+        &lp_names.layer_loop_down_proj,
+        i,
+        "loop_conditioning.down_proj",
+    )?;
+    let down_proj = load_mat(model, &down_name, true, opts)?;
+    expect_shaped(&down_proj, rank, hidden, &down_name)?;
+    let up_name = require_name(&lp_names.layer_loop_up_proj, i, "loop_conditioning.up_proj")?;
+    let up_proj = load_mat(model, &up_name, true, opts)?;
+    expect_shaped(&up_proj, hidden, rank, &up_name)?;
+    let gamma_head = load_linear_bias(
+        model,
+        &require_name(&lp_names.layer_loop_gamma_weight, i, "gamma_head.weight")?,
+        &require_name(&lp_names.layer_loop_gamma_bias, i, "gamma_head.bias")?,
+        hidden,
+        lc,
+        opts,
+    )?;
+    let beta_head = load_linear_bias(
+        model,
+        &require_name(&lp_names.layer_loop_beta_weight, i, "beta_head.weight")?,
+        &require_name(&lp_names.layer_loop_beta_bias, i, "beta_head.bias")?,
+        hidden,
+        lc,
+        opts,
+    )?;
+    let gate_head = load_linear_bias(
+        model,
+        &require_name(&lp_names.layer_loop_gate_weight, i, "gate_head.weight")?,
+        &require_name(&lp_names.layer_loop_gate_bias, i, "gate_head.bias")?,
+        hidden,
+        lc,
+        opts,
+    )?;
+    Ok(LoopConditioning {
+        adapter_gate,
+        down_proj,
+        up_proj,
+        gamma_head,
+        beta_head,
+        gate_head,
+        rank,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_gdp_layer(
+    model: &ModelFile,
+    cfg: &HFConfig,
+    spec: &ArchSpec,
+    layer: usize,
+    hidden: usize,
+    allocate_state: bool,
+    opts: &LoadOptions,
+) -> Result<GdpLayer, LoadError> {
+    let names = &spec.names;
+    let gdp_spec = spec.gdp.ok_or_else(|| {
+        LoadError::Unsupported(format!(
+            "layer {layer}: arch {} declares no GDP specification",
+            spec.name
+        ))
+    })?;
+    let i = layer as i64;
+    let key_heads = to_usize(cfg.linear_num_key_heads, "linear_num_key_heads")?;
+    let value_heads = to_usize(cfg.linear_num_value_heads, "linear_num_value_heads")?;
+    let head_key_dim = to_usize(cfg.linear_key_head_dim, "linear_key_head_dim")?;
+    let head_value_dim = to_usize(cfg.linear_value_head_dim, "linear_value_head_dim")?;
+    let num_householder = to_usize(cfg.linear_num_householder, "linear_num_householder")?;
+    let conv_kernel = to_usize(cfg.linear_conv_kernel_dim, "linear_conv_kernel_dim")?;
+    if key_heads == 0
+        || value_heads == 0
+        || head_key_dim == 0
+        || head_value_dim == 0
+        || num_householder == 0
+        || conv_kernel == 0
+        || !value_heads.is_multiple_of(key_heads)
+    {
+        return Err(LoadError::Shape {
+            name: format!("layer {layer}"),
+            message: format!(
+                "invalid GDP dimensions (k_heads={key_heads}, v_heads={value_heads}, \
+                 k_dim={head_key_dim}, v_dim={head_value_dim}, H={num_householder}, conv={conv_kernel})"
+            ),
+        });
+    }
+    let q_dim = key_heads * head_key_dim;
+    let k_dim = q_dim * num_householder;
+    let v_dim = value_heads * head_value_dim;
+    let v_proj_dim = v_dim * num_householder;
+    let b_dim = value_heads * num_householder;
+    let conv_dim = q_dim + k_dim + v_proj_dim;
+
+    let q_name = require_name(&names.wq, i, "gdp q_proj")?;
+    let k_name = require_name(&names.wk, i, "gdp k_proj")?;
+    let v_name = require_name(&names.wv, i, "gdp v_proj")?;
+    let a_name = require_name(&names.delta_a_proj, i, "gdp a_proj")?;
+    let b_name = require_name(&names.delta_b_proj, i, "gdp b_proj")?;
+    let z_name = require_name(&names.delta_z_proj, i, "gdp z_proj")?;
+    let out_name = require_name(&names.delta_out_proj, i, "gdp out_proj")?;
+    let conv_name = require_name(&names.delta_conv, i, "gdp conv1d")?;
+    let norm_name = require_name(&names.delta_norm, i, "gdp norm")?;
+    let a_log_name = require_name(&names.delta_a_log, i, "gdp A_log")?;
+    let dt_bias_name = require_name(&names.delta_dt_bias, i, "gdp dt_bias")?;
+
+    let q_proj = load_mat(model, &q_name, true, opts)?;
+    let k_proj = load_mat(model, &k_name, true, opts)?;
+    let v_proj = load_mat(model, &v_name, true, opts)?;
+    let a_proj = load_mat(model, &a_name, true, opts)?;
+    let b_proj = load_mat(model, &b_name, true, opts)?;
+    let z_proj = load_mat(model, &z_name, true, opts)?;
+    let out_proj = load_mat(model, &out_name, true, opts)?;
+    expect_shaped(&q_proj, q_dim, hidden, &q_name)?;
+    expect_shaped(&k_proj, k_dim, hidden, &k_name)?;
+    expect_shaped(&v_proj, v_proj_dim, hidden, &v_name)?;
+    expect_shaped(&a_proj, value_heads, hidden, &a_name)?;
+    expect_shaped(&b_proj, b_dim, hidden, &b_name)?;
+    expect_shaped(&z_proj, v_dim, hidden, &z_name)?;
+    expect_shaped(&out_proj, hidden, v_dim, &out_name)?;
+
+    let conv = load_conv_kernel(model, &conv_name)?;
+    if conv.rows != conv_dim || conv.cols != conv_kernel {
+        return Err(LoadError::Shape {
+            name: conv_name,
+            message: format!(
+                "GDP conv1d shape [{}, 1, {}] incompatible with [{conv_dim}, 1, {conv_kernel}]",
+                conv.rows, conv.cols
+            ),
+        });
+    }
+    let norm = load_vec(model, &norm_name)?;
+    expect_len(&norm, v_dim, &norm_name)?;
+    let a_log = load_vec(model, &a_log_name)?;
+    expect_len(&a_log, value_heads, &a_log_name)?;
+    let dt_bias = load_vec(model, &dt_bias_name)?;
+    expect_len(&dt_bias, value_heads, &dt_bias_name)?;
+
+    let (conv_state, recurrent_state) = if allocate_state {
+        let conv_len = conv.cols.saturating_sub(1) * conv_dim;
+        let ssm_len = value_heads * head_key_dim * head_value_dim;
+        (vec![0.0; conv_len], vec![0.0; ssm_len])
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    Ok(GdpLayer {
+        q_proj,
+        k_proj,
+        v_proj,
+        a_proj,
+        b_proj,
+        z_proj,
+        out_proj,
+        conv,
+        norm,
+        a_log,
+        dt_bias,
+        num_key_heads: key_heads,
+        num_value_heads: value_heads,
+        head_key_dim,
+        head_value_dim,
+        num_householder,
+        channel_order: gdp_spec.channel_order,
+        norm_before_gate: gdp_spec.norm_before_gate,
+        l2_eps: gdp_spec.l2_eps,
+        conv_state,
+        recurrent_state,
+    })
+}
+
+fn load_single_sublayer(
+    model: &ModelFile,
+    cfg: &HFConfig,
+    spec: &ArchSpec,
+    index: usize,
+    lc: &LayerLoadConfig,
+    max_context: usize,
+    opts: &LoadOptions,
+) -> Result<Layer, LoadError> {
+    let names = &spec.names;
+    let i = index as i64;
+    let hidden = to_usize(cfg.hidden_size, "hidden_size")?;
+    let norm_name = require_name(&names.attn_norm, i, "sublayer norm")?;
+    let norm = load_vec(model, &norm_name)?;
+    expect_len(&norm, hidden, &norm_name)?;
+    let residual = Residual::Single {
+        attn_norm: norm,
+        ffn_norm: LoadedVec {
+            name: String::new(),
+            dtype: DType::F32,
+            values: Vec::new(),
+        },
+    };
+    let is_latent_loop = names.latent_loop.is_some();
+    let loop_conditioning = if let Some(lp_names) = &names.latent_loop {
+        let lp_cfg = parse_latent_loop_config(cfg)?;
+        if index >= lp_cfg.n_input_layers {
+            Some(Box::new(load_loop_conditioning(
+                model, lp_names, &lp_cfg, index, hidden, opts,
+            )?))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Latent-looped models own per-visit KV caches in the forward state.
+    let kv_stride = lc.head_kv * lc.head_dim;
+    let attn_cache = if is_latent_loop || lc.attn_type != "full_attention" {
+        AttnCache::new(opts.cache_type, 0, 0)
+    } else {
+        AttnCache::new(opts.cache_type, kv_stride, max_context)
+    };
+
+    let mut layer = blank_layer(
+        index,
+        cfg,
+        lc,
+        lc.head_dim,
+        residual,
+        None,
+        None,
+        attn_cache,
+    );
+    layer.single_sublayer = true;
+    layer.no_rope = spec.no_rope
+        || (cfg.no_rope_layer_interval > 0 && (i + 1) % cfg.no_rope_layer_interval == 0)
+        || cfg.layer_rope_theta.get(index).is_some_and(|&t| t == 0.0);
+    layer.loop_conditioning = loop_conditioning;
+
+    match lc.attn_type.as_str() {
+        "linear_attention" => {
+            layer.is_recurrent = true;
+            layer.head_kv = 0;
+            layer.gdp = Some(Box::new(load_gdp_layer(
+                model,
+                cfg,
+                spec,
+                index,
+                hidden,
+                !is_latent_loop,
+                opts,
+            )?));
+        }
+        "full_attention" => {
+            let head_dim = lc.head_dim;
+            let q_dim = lc.head_count * head_dim;
+            let kv_dim = lc.head_kv * head_dim;
+            let wq_name = require_name(&names.wq, i, "full_attention q_proj")?;
+            let wk_name = require_name(&names.wk, i, "full_attention k_proj")?;
+            let wv_name = require_name(&names.wv, i, "full_attention v_proj")?;
+            let wo_name = require_name(&names.wo, i, "full_attention o_proj")?;
+            let wq = load_mat(model, &wq_name, true, opts)?;
+            let wk = load_mat(model, &wk_name, true, opts)?;
+            let wv = load_mat(model, &wv_name, true, opts)?;
+            let wo = load_mat(model, &wo_name, true, opts)?;
+            expect_shaped(&wq, q_dim, hidden, &wq_name)?;
+            expect_shaped(&wk, kv_dim, hidden, &wk_name)?;
+            expect_shaped(&wv, kv_dim, hidden, &wv_name)?;
+            expect_shaped(&wo, hidden, q_dim, &wo_name)?;
+            layer.head_kv = lc.head_kv;
+            layer.attn_scale = lc.attn_scale;
+            layer.rope_inv_freq = lc.rope_inv_freq.clone();
+            layer.rope_attn_scale = lc.rope_attn_scale;
+            layer.wq = Some(wq);
+            layer.wk = Some(wk);
+            layer.wv = Some(wv);
+            layer.wo = Some(wo);
+        }
+        "mlp" => {
+            let intermediate = to_usize(cfg.intermediate_size.value(), "intermediate_size")?;
+            let up_name = require_name(&names.ffn_up, i, "mlp up_proj")?;
+            let down_name = require_name(&names.ffn_down, i, "mlp down_proj")?;
+            let up = load_mat(model, &up_name, true, opts)?;
+            let down = load_mat(model, &down_name, true, opts)?;
+            expect_shaped(&up, intermediate, hidden, &up_name)?;
+            expect_shaped(&down, hidden, intermediate, &down_name)?;
+            layer.head_kv = 0;
+            layer.ffn_up = Some(up);
+            layer.ffn_down = Some(down);
+        }
+        other => {
+            return Err(LoadError::Unsupported(format!(
+                "layer {index}: unsupported single-sublayer layer_type {other:?}"
+            )));
+        }
+    }
+    Ok(layer)
 }
 
 /// One hyper-connection mixer. The norm is grouped over `hc_count` streams of
@@ -5406,6 +5896,7 @@ mod tests {
             mamba_conv_kernel: 0,
             mtp_config: None,
             single_forward: None,
+            latent_loop: None,
         }
     }
 

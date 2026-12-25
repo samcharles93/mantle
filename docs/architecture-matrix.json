@@ -28,5 +28,5 @@
   {"spec":"zaya_spec","arch":"zaya","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":false,"cuda_cb":false,"cuda_graphs":false,"mtp":false,"notes":"CCA + EDA top-1 skip MoE + self-speculative diffusion (`zaya_diffusion`, CPU token path)"},
   {"spec":"muse_glimmer_spec","arch":"muse_glimmer","cpu_prefill":true,"cpu_cb":true,"cpu_lookup":true,"cuda_prefill":false,"cuda_cb":false,"cuda_graphs":false,"mtp":false,"notes":"Sliding + full NoPE + attn gate + `post_norm_eps` + scaleless embed/QK norm (CPU only; CUDA rejects `embedding_norm`)"},
   {"spec":"mistral5_spec","arch":"mistral_large5","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":false,"cuda_cb":false,"cuda_graphs":false,"mtp":false,"notes":"Config/spec/inventory only (wide residual + GDP + DSA + latent shortcut MoE); no forward yet"},
-  {"spec":"dory2_spec","arch":"dory2","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":false,"cuda_cb":false,"cuda_graphs":false,"mtp":false,"notes":"Config/spec/inventory only (looped hybrid GDP + attention + ReLU2 MLP + loop conditioning); no forward yet"}
+  {"spec":"dory2_spec","arch":"dory2","cpu_prefill":false,"cpu_cb":false,"cpu_lookup":false,"cuda_prefill":false,"cuda_cb":false,"cuda_graphs":false,"mtp":false,"notes":"Latent-looped GDP + NoPE attention + ReLU2 MLP + loop conditioning on shared Model"}
 ]

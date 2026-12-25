@@ -20,20 +20,20 @@ pub mod rope;
 
 pub use arch::{
     AudioEncoderHFConfig, AudioTowerHFConfig, Dory2HFConfig, Dory2PerTensorQuantConfig, FlexInt,
-    HFConfig, Mistral5DsaConfig, Mistral5HFConfig, Mistral5MtpConfig, Mistral5VisionConfig,
-    MtpHFConfig, RopeParams, RopeScalingConfig, SingleForwardHFConfig, SlidingWindowPatternConfig,
-    VisionHFConfig, detect_arch, has_moe, is_inkling2_loop_config, is_qwen4_config, is_zaya_config,
-    load_hf_config_bytes, round_float32_to_bf16,
+    HFConfig, LatentLoopParams, Mistral5DsaConfig, Mistral5HFConfig, Mistral5MtpConfig,
+    Mistral5VisionConfig, MtpHFConfig, RopeParams, RopeScalingConfig, SingleForwardHFConfig,
+    SlidingWindowPatternConfig, VisionHFConfig, detect_arch, has_moe, is_inkling2_loop_config,
+    is_qwen4_config, is_zaya_config, load_hf_config_bytes, round_float32_to_bf16,
 };
 pub use dory2::is_dory2_config;
 pub use error::ModelError;
 pub use inventory::{LayerGeometry, TensorInventory, TensorWidth, is_expert_companion};
 pub use mistral5::is_mistral5_config;
 pub use modelspec::{
-    ArchNames, ArchSpec, BlockSource, Dory2Names, ExpertFn, InklingNames, Mistral5Names,
-    MixerNames, MoEActivationKind, MoEExpertLayout, MtpInputNames, NameFn, NameListFn,
-    NgramEmbedNames, OutputFn, QsaIndexerNames, RouterScoreKind, StreamNames, ZayaNames,
-    dory2_spec, mistral5_spec, muse_glimmer_spec, zaya_spec,
+    ArchNames, ArchSpec, BlockSource, ExpertFn, GdpChannelOrder, GdpSpec, InklingNames,
+    LatentLoopNames, Mistral5Names, MixerNames, MoEActivationKind, MoEExpertLayout, MtpInputNames,
+    NameFn, NameListFn, NgramEmbedNames, OutputFn, QsaIndexerNames, RouterScoreKind, StreamNames,
+    ZayaNames, dory2_spec, mistral5_spec, muse_glimmer_spec, zaya_spec,
 };
 pub use processor::{
     ImageProcessorConfig, ProcessorConfig, ProcessorFeatureExtractor, ProcessorSize,

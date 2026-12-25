@@ -176,6 +176,7 @@ impl NextnMtpModel {
             declared_towers: Vec::new(),
             tap_drafter: None,
             nextn_mtp: None,
+            latent_loop: None,
         };
         let target = DenseModel::new(target_instance).map_err(|e| e.to_string())?;
         if !target.has_streams() {

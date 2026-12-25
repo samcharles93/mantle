@@ -70,9 +70,9 @@ use crate::model::{Mat, NativeExpertMat};
 use crate::prefill::{BatchScratch, PrefillStats};
 use crate::profile::{self, Phase};
 use crate::runtime::{
-    CcaLayer, ConvKernel, DeltaNetLayer, GateActivation, HiddenTaps, Instance, Layer, LoadedVec,
-    MoEActivation, MoEExperts, MoELayer, MoEShared, StackedMat, StackedRows, TraceSink, Weight,
-    ZayaMoeLayer,
+    CcaLayer, ConvKernel, DeltaNetLayer, GateActivation, HiddenTaps, Instance, Layer, LinearBias,
+    LoadedVec, LoopKvMode, MoEActivation, MoEExperts, MoELayer, MoEShared, StackedMat, StackedRows,
+    TraceSink, Weight, ZayaMoeLayer,
 };
 
 /// Logit and residual multipliers passed from the runtime config rather than
@@ -115,6 +115,12 @@ pub struct ForwardConfig {
     /// for the upcoming token or batch across all engram layers before layer 0
     /// runs.
     pub engram_prefetch: bool,
+    /// Optional recurrent-stage pass count for latent-looped decoders (`None`
+    /// uses the model config's default).
+    pub loop_passes: Option<usize>,
+    /// Optional KV-cache mode override for latent-looped decoders (`None` uses
+    /// the mode declared in the model config).
+    pub loop_kv_mode: Option<LoopKvMode>,
 }
 
 impl ForwardConfig {
@@ -148,6 +154,8 @@ impl Default for ForwardConfig {
             prefill_max_batch: 0,
             prefill_kv_split: true,
             engram_prefetch: true,
+            loop_passes: None,
+            loop_kv_mode: None,
         }
     }
 }
@@ -285,6 +293,8 @@ pub(crate) struct Dims {
     pub(crate) streams: StreamDims,
     /// ZAYA CCA and EDA-MoE widths; zero for non-ZAYA models.
     pub(crate) zaya: ZayaDims,
+    /// Gated DeltaProduct (GDP) linear-attention widths; zero without GDP layers.
+    pub(crate) gdp: GdpDims,
 }
 
 pub(crate) struct Scratch {
@@ -343,6 +353,8 @@ pub(crate) struct Scratch {
     pub(crate) mamba_out: Vec<f32>,
     /// ZAYA CCA and cross-layer EDA router scratch.
     pub(crate) zaya: ZayaScratch,
+    /// Gated DeltaProduct (GDP) linear-attention scratch.
+    pub(crate) gdp: GdpScratch,
 }
 
 impl Scratch {
@@ -391,6 +403,7 @@ impl Scratch {
             mamba_y: vec![0.0; d.mamba.inner],
             mamba_out: vec![0.0; d.hidden],
             zaya: ZayaScratch::new(&d.zaya, d.max_q_dim, d.max_kv_stride),
+            gdp: GdpScratch::new(&d.gdp),
         }
     }
 }
@@ -418,6 +431,8 @@ pub(crate) struct CpuCheckpoint {
     pub(crate) multimodal_prefill_end: usize,
     pub(crate) short_conv: Vec<(usize, Vec<f32>)>,
     delta_net: Vec<(usize, Vec<f32>, Vec<f32>)>,
+    gdp: Vec<(usize, Vec<f32>, Vec<f32>)>,
+    latent_loop_gdp: Vec<(usize, usize, Vec<f32>, Vec<f32>)>,
     mamba: Vec<(usize, Vec<f32>, Vec<f32>)>,
     cca: Vec<(usize, Vec<f32>, Vec<f32>)>,
     /// Layer, history, conv state, and the EOS a fresh history is filled
@@ -434,6 +449,7 @@ impl CpuCheckpoint {
     pub(crate) fn zeroed_for(instance: &Instance) -> Self {
         let mut short_conv = Vec::new();
         let mut delta_net = Vec::new();
+        let mut gdp = Vec::new();
         let mut mamba = Vec::new();
         let mut cca = Vec::new();
         let mut ngram_embed = Vec::new();
@@ -448,6 +464,13 @@ impl CpuCheckpoint {
                     i,
                     vec![0.0; delta.conv_state.len()],
                     vec![0.0; delta.recurrent_state.len()],
+                ));
+            }
+            if let Some(g) = &layer.gdp {
+                gdp.push((
+                    i,
+                    vec![0.0; g.conv_state.len()],
+                    vec![0.0; g.recurrent_state.len()],
                 ));
             }
             if let Some(m) = &layer.mamba {
@@ -483,6 +506,8 @@ impl CpuCheckpoint {
             multimodal_prefill_end: 0,
             short_conv,
             delta_net,
+            gdp,
+            latent_loop_gdp: Vec::new(),
             mamba,
             cca,
             ngram_embed,
@@ -497,6 +522,14 @@ impl CpuCheckpoint {
             state.fill(0.0);
         }
         for (_, conv, rec) in &mut self.delta_net {
+            conv.fill(0.0);
+            rec.fill(0.0);
+        }
+        for (_, conv, rec) in &mut self.gdp {
+            conv.fill(0.0);
+            rec.fill(0.0);
+        }
+        for (_, _, conv, rec) in &mut self.latent_loop_gdp {
             conv.fill(0.0);
             rec.fill(0.0);
         }
@@ -523,6 +556,8 @@ impl CpuCheckpoint {
     pub(crate) fn has_recurrent_state(&self) -> bool {
         !(self.short_conv.is_empty()
             && self.delta_net.is_empty()
+            && self.gdp.is_empty()
+            && self.latent_loop_gdp.is_empty()
             && self.mamba.is_empty()
             && self.cca.is_empty()
             && self.ngram_embed.is_empty()
@@ -591,6 +626,12 @@ pub(crate) fn restore_layers(layers: &mut [Layer], ckpt: &CpuCheckpoint) -> usiz
             delta.recurrent_state.copy_from_slice(rec_state);
         }
     }
+    for (i, conv_state, rec_state) in &ckpt.gdp {
+        if let Some(g) = &mut layers[*i].gdp {
+            g.conv_state.copy_from_slice(conv_state);
+            g.recurrent_state.copy_from_slice(rec_state);
+        }
+    }
     for (i, conv_state, ssm_state) in &ckpt.mamba {
         if let Some(m) = &mut layers[*i].mamba {
             m.conv_state.copy_from_slice(conv_state);
@@ -657,6 +698,9 @@ pub struct Model {
     /// blocks (`block_without_prefix`, `block_guided`), avoiding per-step
     /// allocations.
     pub(crate) isolated_caches: Vec<crate::kv::AttnCache>,
+    /// Per-visit runtime state for latent-looped decoders (`None` on flat
+    /// single-pass decoders).
+    pub(crate) latent_loop: Option<LatentLoopState>,
 }
 
 /// What [`Model::commit_block`] needs to keep a prefix of a verify block.
@@ -681,7 +725,20 @@ impl Model {
         mut config: ForwardConfig,
     ) -> Result<Self, ForwardError> {
         let dims = validate(&instance)?;
-        let scratch = Scratch::new(dims);
+        let mut scratch = Scratch::new(dims);
+        let latent_loop = if let Some(lp_cfg) = &instance.config.latent_loop {
+            let passes = config.loop_passes.unwrap_or(lp_cfg.default_loops);
+            let kv_mode = config.loop_kv_mode.unwrap_or(lp_cfg.kv_mode);
+            Some(LatentLoopState::new(
+                &instance,
+                lp_cfg,
+                passes,
+                kv_mode,
+                &mut scratch,
+            )?)
+        } else {
+            None
+        };
         let max_batch = if config.prefill_max_batch > 0 {
             config.prefill_max_batch.clamp(1, 4096)
         } else {
@@ -715,6 +772,7 @@ impl Model {
             pending_block: None,
             specache: None,
             isolated_caches: Vec::new(),
+            latent_loop,
         })
     }
 
@@ -1046,6 +1104,37 @@ impl Model {
     /// positions arrive, so a lower limit bounds them without reallocating.
     pub(crate) fn limit_context(&mut self, context: usize) {
         self.instance.max_context = self.instance.max_context.min(context.max(1));
+        if let Some(lp) = &mut self.latent_loop {
+            lp.limit_context(&self.instance);
+        }
+    }
+
+    /// Bytes of KV cache this model holds at `context` positions.
+    pub fn kv_cache_bytes(&self, context: usize) -> Option<usize> {
+        if let Some(lp) = &self.latent_loop {
+            return lp.kv_cache_bytes(context);
+        }
+        self.instance.kv_cache_bytes(context)
+    }
+
+    /// Whether SpeCache proxy-guided sparse attention is supported on this model.
+    pub fn supports_specache(&self) -> bool {
+        self.latent_loop.is_none()
+    }
+
+    /// Whether prompt-lookup draft-and-verify is supported on this model.
+    pub fn supports_lookup(&self) -> bool {
+        self.latent_loop.is_none()
+    }
+
+    /// Active recurrent-stage pass count (`1` for flat decoders).
+    pub fn loop_passes(&self) -> usize {
+        self.latent_loop.as_ref().map_or(1, LatentLoopState::passes)
+    }
+
+    /// Active recurrent KV-cache mode, or `None` for flat decoders.
+    pub fn loop_kv_mode(&self) -> Option<LoopKvMode> {
+        self.latent_loop.as_ref().map(LatentLoopState::kv_mode)
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -1066,6 +1155,9 @@ impl Model {
         if let Some(sc) = &mut self.specache {
             sc.rewind(0);
         }
+        if let Some(lp) = &mut self.latent_loop {
+            lp.reset();
+        }
         for layer in &mut self.instance.layers {
             if let Some(conv) = &mut layer.short_conv {
                 conv.state.fill(0.0);
@@ -1073,6 +1165,10 @@ impl Model {
             if let Some(delta) = &mut layer.delta_net {
                 delta.conv_state.fill(0.0);
                 delta.recurrent_state.fill(0.0);
+            }
+            if let Some(gdp) = &mut layer.gdp {
+                gdp.conv_state.fill(0.0);
+                gdp.recurrent_state.fill(0.0);
             }
             if let Some(mamba) = &mut layer.mamba {
                 mamba.conv_state.fill(0.0);
@@ -1091,14 +1187,16 @@ impl Model {
     }
 
     fn has_non_kv_state(&self) -> bool {
-        self.instance.layers.iter().any(|l| {
-            l.short_conv.is_some()
-                || l.delta_net.is_some()
-                || l.mamba.is_some()
-                || l.cca.is_some()
-                || l.ngram_embed.is_some()
-                || l.qsa_indexer.is_some()
-        })
+        self.latent_loop.is_some()
+            || self.instance.layers.iter().any(|l| {
+                l.short_conv.is_some()
+                    || l.delta_net.is_some()
+                    || l.gdp.is_some()
+                    || l.mamba.is_some()
+                    || l.cca.is_some()
+                    || l.ngram_embed.is_some()
+                    || l.qsa_indexer.is_some()
+            })
     }
 
     /// True when any layer carries recurrent, QSA, or sliding-window ring state
@@ -1134,6 +1232,7 @@ impl Model {
     pub(crate) fn snapshot(&self) -> CpuCheckpoint {
         let mut short_conv = Vec::new();
         let mut delta_net = Vec::new();
+        let mut gdp = Vec::new();
         let mut mamba = Vec::new();
         let mut cca = Vec::new();
         let mut ngram_embed = Vec::new();
@@ -1146,6 +1245,9 @@ impl Model {
             }
             if let Some(delta) = &layer.delta_net {
                 delta_net.push((i, delta.conv_state.clone(), delta.recurrent_state.clone()));
+            }
+            if let Some(g) = &layer.gdp {
+                gdp.push((i, g.conv_state.clone(), g.recurrent_state.clone()));
             }
             if let Some(m) = &layer.mamba {
                 mamba.push((i, m.conv_state.clone(), m.ssm_state.clone()));
@@ -1169,12 +1271,19 @@ impl Model {
             }
         }
 
+        let latent_loop_gdp = self
+            .latent_loop
+            .as_ref()
+            .map_or_else(Vec::new, LatentLoopState::snapshot_gdp);
+
         CpuCheckpoint {
             pos: self.pos,
             rope_delta: self.rope_delta,
             multimodal_prefill_end: self.multimodal_prefill_end,
             short_conv,
             delta_net,
+            gdp,
+            latent_loop_gdp,
             mamba,
             cca,
             ngram_embed,
@@ -1187,6 +1296,9 @@ impl Model {
         let rope_delta = self.checkpoints[idx].rope_delta;
         let multimodal_prefill_end = self.checkpoints[idx].multimodal_prefill_end;
         let pos = restore_layers(&mut self.instance.layers, &self.checkpoints[idx]);
+        if let Some(lp) = &mut self.latent_loop {
+            lp.restore_gdp(&self.checkpoints[idx].latent_loop_gdp);
+        }
         self.pos = pos;
         self.rope_delta = rope_delta;
         self.multimodal_prefill_end = multimodal_prefill_end;
@@ -1265,7 +1377,10 @@ impl Model {
     /// logits, keeping what [`Self::commit_block`] needs to keep any prefix.
     /// `None` when the block does not fit in the context.
     pub fn forward_block(&mut self, tokens: &[i32]) -> Option<Result<Vec<Vec<f32>>, ForwardError>> {
-        if tokens.is_empty() || tokens.len() > self.max_context().saturating_sub(self.pos) {
+        if self.latent_loop.is_some()
+            || tokens.is_empty()
+            || tokens.len() > self.max_context().saturating_sub(self.pos)
+        {
             return None;
         }
         self.pending_block = None;
@@ -1317,6 +1432,9 @@ impl Model {
             None => self.pos = block.start + keep,
             Some(before) => {
                 self.pos = restore_layers(&mut self.instance.layers, before);
+                if let Some(lp) = &mut self.latent_loop {
+                    lp.restore_gdp(&before.latent_loop_gdp);
+                }
                 if keep > 0 {
                     self.prefill(&block.tokens[..keep])?;
                 }
@@ -1604,7 +1722,10 @@ impl Model {
         }
 
         let eps = self.instance.rms_epsilon;
-        {
+        if let Some(lp) = &mut self.latent_loop {
+            let _layers = profile::scope(Phase::Layers);
+            lp.run_stages(&self.instance, &mut self.scratch, pos, trace.as_deref_mut())?;
+        } else {
             let _layers = profile::scope(Phase::Layers);
             for index in 0..self.instance.layers.len() {
                 self.decoder_layer(
@@ -1888,8 +2009,18 @@ impl Model {
             )?;
         } else if self.instance.layers[index].delta_net.is_some() {
             delta_net(&mut self.instance, &mut self.scratch, index)?;
+        } else if self.instance.layers[index].gdp.is_some() {
+            gdp_layer(&mut self.instance, &mut self.scratch, index, eps)?;
         } else if self.instance.layers[index].is_recurrent {
             short_conv(&mut self.instance, &mut self.scratch, index)?;
+        } else if self.instance.layers[index].single_sublayer
+            && self.instance.layers[index].wq.is_none()
+        {
+            ffn(&self.instance, &mut self.scratch, index)?;
+            let Scratch {
+                norm2, attn_proj, ..
+            } = &mut self.scratch;
+            attn_proj[..hidden].copy_from_slice(&norm2[..hidden]);
         } else {
             attention(
                 &mut self.instance,
@@ -1970,6 +2101,9 @@ impl Model {
             );
         }
         drop(residual_timer);
+        if self.instance.layers[index].single_sublayer {
+            return Ok(());
+        }
 
         if streams {
             let _norm = profile::scope(Phase::FfnNorm);
@@ -2496,10 +2630,92 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
     let mut delta_head = 0usize;
     let mut mamba = MambaDims::default();
     let mut zaya = ZayaDims::default();
+    let mut gdp_dims = GdpDims::default();
+    let has_latent_loop = instance.config.latent_loop.is_some();
 
     if let Some(affine) = &instance.input_affine {
         check_vec(&affine.scale, hidden, "input_hidden_states_scale")?;
         check_vec(&affine.bias, hidden, "input_hidden_states_bias")?;
+    }
+    if let Some(lp_cfg) = &instance.config.latent_loop {
+        let lp = instance
+            .latent_loop
+            .as_ref()
+            .ok_or_else(|| shape_error("latent_loop", "missing model-level latent-loop weights"))?;
+        let lc_dim = lp_cfg.cond_hidden_size;
+        if lc_dim == 0 || !lc_dim.is_multiple_of(2) || lp_cfg.max_loops == 0 {
+            return Err(shape_error(
+                "latent_loop",
+                "invalid latent-loop conditioning dimensions",
+            ));
+        }
+        let split_sum = lp_cfg.n_input_layers + lp_cfg.n_recurrent_layers + lp_cfg.n_output_layers;
+        if split_sum != instance.layers.len() {
+            return Err(shape_error(
+                "latent_loop",
+                format!(
+                    "stage split {split_sum} != layer count {}",
+                    instance.layers.len()
+                ),
+            ));
+        }
+        check_linear_bias(
+            &lp.conditioner.mlp_0,
+            lc_dim,
+            2 * lc_dim,
+            "loop conditioner mlp_0",
+            &mut quant_blocks,
+        )?;
+        check_linear_bias(
+            &lp.conditioner.mlp_2,
+            lc_dim,
+            lc_dim,
+            "loop conditioner mlp_2",
+            &mut quant_blocks,
+        )?;
+        check_vec(&lp.seam.entry_norm, hidden, "loop seam entry_norm")?;
+        check_linear_bias(
+            &lp.seam.entry_gamma,
+            hidden,
+            lc_dim,
+            "loop seam entry_gamma",
+            &mut quant_blocks,
+        )?;
+        check_linear_bias(
+            &lp.seam.entry_beta,
+            hidden,
+            lc_dim,
+            "loop seam entry_beta",
+            &mut quant_blocks,
+        )?;
+        if let Some(mix) = &lp.seam.input_mix {
+            check_linear_bias(
+                mix,
+                hidden,
+                lc_dim,
+                "loop seam input_mix",
+                &mut quant_blocks,
+            )?;
+        }
+        check_linear_bias(
+            &lp.seam.exit_gate,
+            hidden,
+            lc_dim,
+            "loop seam exit_gate",
+            &mut quant_blocks,
+        )?;
+        check_linear_bias(
+            &lp.state_update.proj,
+            hidden,
+            hidden,
+            "loop state_update proj",
+            &mut quant_blocks,
+        )?;
+        check_vec(
+            &lp.state_update.base_alpha_raw,
+            hidden,
+            "loop state_update base_alpha_raw",
+        )?;
     }
 
     for (index, layer) in instance.layers.iter().enumerate() {
@@ -2571,7 +2787,51 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
 
         if let Some((attn_norm, ffn_norm)) = layer.single_norms() {
             check_vec(attn_norm, hidden, &label("attn norm"))?;
-            check_vec(ffn_norm, hidden, &label("ffn norm"))?;
+            if !layer.single_sublayer {
+                check_vec(ffn_norm, hidden, &label("ffn norm"))?;
+            }
+        }
+        if let Some(lc) = &layer.loop_conditioning {
+            let lc_dim = instance
+                .config
+                .latent_loop
+                .as_ref()
+                .map_or(lc.gamma_head.weight.cols(), |c| c.cond_hidden_size);
+            check_linear_bias(
+                &lc.gamma_head,
+                hidden,
+                lc_dim,
+                &label("loop gamma_head"),
+                &mut quant_blocks,
+            )?;
+            check_linear_bias(
+                &lc.beta_head,
+                hidden,
+                lc_dim,
+                &label("loop beta_head"),
+                &mut quant_blocks,
+            )?;
+            check_linear_bias(
+                &lc.gate_head,
+                hidden,
+                lc_dim,
+                &label("loop gate_head"),
+                &mut quant_blocks,
+            )?;
+            if lc.rank > 0 {
+                check_mat(&lc.down_proj, lc.rank, hidden, &label("loop down_proj"))?;
+                check_mat(&lc.up_proj, hidden, lc.rank, &label("loop up_proj"))?;
+                quant_blocks = quant_blocks
+                    .max(quant_blocks_of(&lc.down_proj)?)
+                    .max(quant_blocks_of(&lc.up_proj)?);
+                check_linear_bias(
+                    &lc.adapter_gate,
+                    lc.rank,
+                    lc_dim,
+                    &label("loop adapter_gate"),
+                    &mut quant_blocks,
+                )?;
+            }
         }
         for norm in [&layer.post_attn_norm, &layer.post_ffn_norm]
             .into_iter()
@@ -2598,7 +2858,23 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
                     quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
                 }
             }
-            (None, None, None) if layer.moe.is_some() || layer.zaya_moe.is_some() => {
+            (Some(up), None, Some(down))
+                if layer.ffn_activation.eq_ignore_ascii_case("relu2") || layer.single_sublayer =>
+            {
+                let ffn_len = up.rows();
+                if ffn_len == 0 {
+                    return Err(shape_error(up.name(), "zero FFN width"));
+                }
+                check_mat(up, ffn_len, hidden, &label("ffn_up"))?;
+                check_mat(down, hidden, ffn_len, &label("ffn_down"))?;
+                max_ffn = max_ffn.max(ffn_len);
+                for weight in [up, down] {
+                    quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
+                }
+            }
+            (None, None, None)
+                if layer.moe.is_some() || layer.zaya_moe.is_some() || layer.single_sublayer =>
+            {
                 // A model routed on every layer still sizes the FFN scratch.
                 if let Some(block) = &layer.moe {
                     max_ffn = max_ffn.max(moe_scratch_widths(block).0);
@@ -2613,6 +2889,88 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
                     "dense FFN weights are incomplete",
                 ));
             }
+        }
+
+        if let Some(gdp) = &layer.gdp {
+            let h_k = gdp.num_key_heads;
+            let h_v = gdp.num_value_heads;
+            let d_k = gdp.head_key_dim;
+            let d_v = gdp.head_value_dim;
+            let m = gdp.num_householder;
+            if h_k == 0 || h_v == 0 || d_k == 0 || d_v == 0 || m == 0 || !h_v.is_multiple_of(h_k) {
+                return Err(shape_error(&label("gdp"), "invalid GDP head shape"));
+            }
+            let q_dim = gdp.q_dim();
+            let k_dim = gdp.k_dim();
+            let v_dim = gdp.v_dim();
+            let v_proj_dim = gdp.v_proj_dim();
+            let b_dim = gdp.b_dim();
+            let conv_dim = gdp.conv_dim();
+            check_mat(&gdp.q_proj, q_dim, hidden, &label("gdp q_proj"))?;
+            check_mat(&gdp.k_proj, k_dim, hidden, &label("gdp k_proj"))?;
+            check_mat(&gdp.v_proj, v_proj_dim, hidden, &label("gdp v_proj"))?;
+            check_mat(&gdp.z_proj, v_dim, hidden, &label("gdp z_proj"))?;
+            check_mat(&gdp.a_proj, h_v, hidden, &label("gdp a_proj"))?;
+            check_mat(&gdp.b_proj, b_dim, hidden, &label("gdp b_proj"))?;
+            check_mat(&gdp.out_proj, hidden, v_dim, &label("gdp out_proj"))?;
+            if gdp.conv.rows != conv_dim || gdp.conv.cols == 0 {
+                return Err(shape_error(
+                    &gdp.conv.name,
+                    format!(
+                        "conv is [{} {}], want [{conv_dim}, kernel]",
+                        gdp.conv.rows, gdp.conv.cols
+                    ),
+                ));
+            }
+            check_vec(&gdp.norm, v_dim, &label("gdp norm"))?;
+            check_vec(&gdp.a_log, h_v, &label("gdp a_log"))?;
+            check_vec(&gdp.dt_bias, h_v, &label("gdp dt_bias"))?;
+            if !has_latent_loop {
+                let conv_want = (gdp.conv.cols - 1)
+                    .checked_mul(conv_dim)
+                    .ok_or_else(|| shape_error(&gdp.conv.name, "conv state size overflow"))?;
+                if gdp.conv_state.len() != conv_want {
+                    return Err(shape_error(
+                        &label("gdp"),
+                        format!(
+                            "conv state has {} values, want {conv_want}",
+                            gdp.conv_state.len()
+                        ),
+                    ));
+                }
+                let state_want = h_v
+                    .checked_mul(d_k)
+                    .and_then(|n| n.checked_mul(d_v))
+                    .ok_or_else(|| shape_error(&label("gdp"), "state size overflow"))?;
+                if gdp.recurrent_state.len() != state_want {
+                    return Err(shape_error(
+                        &label("gdp"),
+                        format!(
+                            "recurrent state has {} values, want {state_want}",
+                            gdp.recurrent_state.len()
+                        ),
+                    ));
+                }
+            }
+            for weight in [
+                &gdp.q_proj,
+                &gdp.k_proj,
+                &gdp.v_proj,
+                &gdp.z_proj,
+                &gdp.a_proj,
+                &gdp.b_proj,
+                &gdp.out_proj,
+            ] {
+                quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
+            }
+            gdp_dims.conv_dim = gdp_dims.conv_dim.max(conv_dim);
+            gdp_dims.v_dim = gdp_dims.v_dim.max(v_dim);
+            gdp_dims.v_heads = gdp_dims.v_heads.max(h_v);
+            gdp_dims.b_dim = gdp_dims.b_dim.max(b_dim);
+            continue;
+        }
+        if layer.single_sublayer && layer.wq.is_none() {
+            continue;
         }
 
         if let Some(delta) = &layer.delta_net {
@@ -2791,21 +3149,23 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         let q_dim = instance.head_count * head_dim;
         let kv_stride = layer.head_kv * head_dim;
 
-        if layer.attn_cache.kv_stride() != kv_stride {
-            return Err(shape_error(
-                &label("attention cache"),
-                format!(
-                    "cache stride {} differs from kv heads {} * head_dim {head_dim}",
-                    layer.attn_cache.kv_stride(),
-                    layer.head_kv
-                ),
-            ));
-        }
-        if layer.attn_cache.cache_len() == 0 {
-            return Err(shape_error(
-                &label("attention cache"),
-                "cache length is zero",
-            ));
+        if !has_latent_loop {
+            if layer.attn_cache.kv_stride() != kv_stride {
+                return Err(shape_error(
+                    &label("attention cache"),
+                    format!(
+                        "cache stride {} differs from kv heads {} * head_dim {head_dim}",
+                        layer.attn_cache.kv_stride(),
+                        layer.head_kv
+                    ),
+                ));
+            }
+            if layer.attn_cache.cache_len() == 0 {
+                return Err(shape_error(
+                    &label("attention cache"),
+                    "cache length is zero",
+                ));
+            }
         }
         if let Some(source) = layer.shared_kv_source
             && source >= instance.layers.len()
@@ -3125,7 +3485,10 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         .map(|layer| layer.head_kv * layer.head_dim)
         .max()
         .unwrap_or(0);
-    if max_ffn == 0 || max_q_dim == 0 || max_kv_stride == 0 {
+    if (max_ffn == 0 && gdp_dims.conv_dim == 0)
+        || (max_q_dim == 0 && gdp_dims.conv_dim == 0)
+        || (max_kv_stride == 0 && gdp_dims.conv_dim == 0)
+    {
         return Err(shape_error("config", "zero FFN, query or KV width"));
     }
 
@@ -3150,7 +3513,21 @@ fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         mamba,
         streams,
         zaya,
+        gdp: gdp_dims,
     })
+}
+
+fn check_linear_bias(
+    lb: &LinearBias,
+    rows: usize,
+    cols: usize,
+    what: &str,
+    quant_blocks: &mut usize,
+) -> Result<(), ForwardError> {
+    check_mat(&lb.weight, rows, cols, what)?;
+    check_vec(&lb.bias, rows, what)?;
+    *quant_blocks = (*quant_blocks).max(quant_blocks_of(&lb.weight)?);
+    Ok(())
 }
 
 fn check_vec(vec: &LoadedVec, want: usize, what: &str) -> Result<(), ForwardError> {
@@ -3730,7 +4107,7 @@ impl SoftmaxOp for WeightCaptureSoftmax<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_attention(
+pub(crate) fn run_attention(
     cache: &AttnCache,
     q: &[f32],
     attn_out: &mut [f32],
@@ -4801,8 +5178,8 @@ fn mamba(instance: &mut Instance, scratch: &mut Scratch, index: usize) -> Result
     Ok(())
 }
 
-/// Shared depthwise convolution for Mamba and DeltaNet.
-fn depthwise_conv(
+/// Shared depthwise convolution for Mamba, DeltaNet, and Dory 2.0 GDP.
+pub(crate) fn depthwise_conv(
     out: &mut [f32],
     input: &[f32],
     kernel: &crate::runtime::ConvKernel,
@@ -6789,9 +7166,65 @@ fn ffn_project(
     Ok(())
 }
 
+fn gdp_layer(
+    instance: &mut Instance,
+    scratch: &mut Scratch,
+    index: usize,
+    eps: f32,
+) -> Result<(), ForwardError> {
+    let hidden = instance.config.embedding_length;
+    let gdp = instance.layers[index]
+        .gdp
+        .as_deref_mut()
+        .ok_or_else(|| shape_error(&format!("layer {index} gdp"), "missing GDP block"))?;
+    let mut conv_state = std::mem::take(&mut gdp.conv_state);
+    let mut recurrent_state = std::mem::take(&mut gdp.recurrent_state);
+    let res = gdp_step(
+        gdp,
+        &scratch.norm[..hidden],
+        &mut scratch.attn_proj[..hidden],
+        &mut conv_state,
+        &mut recurrent_state,
+        eps,
+        &mut scratch.gdp,
+        &mut scratch.quant_q16,
+        &mut scratch.quant_scales,
+    );
+    gdp.conv_state = conv_state;
+    gdp.recurrent_state = recurrent_state;
+    res
+}
+
 fn ffn(instance: &Instance, scratch: &mut Scratch, index: usize) -> Result<(), ForwardError> {
     let layer = &instance.layers[index];
     let hidden = instance.config.embedding_length;
+    if layer.ffn_gate.is_none()
+        && (layer.ffn_activation.eq_ignore_ascii_case("relu2") || layer.single_sublayer)
+    {
+        let (Some(up_weight), Some(down_weight)) = (&layer.ffn_up, &layer.ffn_down) else {
+            return Err(shape_error(
+                &format!("layer {index} ffn"),
+                "missing ReLU^2 FFN weights",
+            ));
+        };
+        let Scratch {
+            norm,
+            norm2,
+            ffn_up,
+            quant_q16,
+            quant_scales,
+            ..
+        } = scratch;
+        return relu2_ffn_into(
+            up_weight,
+            down_weight,
+            &norm[..hidden],
+            &mut norm2[..hidden],
+            ffn_up,
+            quant_q16,
+            quant_scales,
+        );
+    }
     let (Some(up_weight), Some(gate_weight), Some(down_weight)) =
         (&layer.ffn_up, &layer.ffn_gate, &layer.ffn_down)
     else {
@@ -9195,6 +9628,7 @@ pub(crate) fn embed_row(weight: &Weight, tok: usize, out: &mut [f32]) -> Result<
     Ok(())
 }
 
+pub(crate) mod latent_loop;
 pub(crate) mod qsa;
 pub(crate) mod streams;
 pub use streams::{
@@ -9203,4 +9637,5 @@ pub use streams::{
 };
 #[cfg(test)]
 mod tests;
+use latent_loop::{GdpDims, GdpScratch, LatentLoopState, gdp_step, relu2_ffn_into};
 use streams::{StreamDims, StreamScratch, Sublayer};

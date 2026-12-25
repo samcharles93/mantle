@@ -19,6 +19,7 @@ use mantle_model::MtpHFConfig;
 use mantle_model::RopeTables;
 use mantle_model::SingleForwardHFConfig;
 use mantle_model::rope::RopeScaling;
+pub use mantle_model::{GdpChannelOrder, GdpSpec};
 pub use mantle_ops::GateActivation;
 use mcf::DType;
 
@@ -238,6 +239,138 @@ pub struct DeltaNetLayer {
     pub recurrent_state: Vec<f32>,
     /// The activation on `z` before it gates the normalised output.
     pub output_gate: GateActivation,
+}
+
+/// A linear projection with an additive bias vector (`W x + b`).
+pub struct LinearBias {
+    pub weight: Weight,
+    pub bias: LoadedVec,
+}
+
+/// KV cache policy for recurrent-stage attention layers in a latent-looped
+/// decoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopKvMode {
+    /// Each loop visit maintains its own independent KV cache.
+    PerLoop,
+    /// All loop visits share one KV cache slot per layer, retaining the final
+    /// loop's keys and values for subsequent positions.
+    LastLoop,
+}
+
+/// Runtime stage split, loop bounds, and conditioning dimensions for a
+/// latent-looped decoder (`input -> recurrent^k -> output`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LatentLoopConfig {
+    pub n_input_layers: usize,
+    pub n_recurrent_layers: usize,
+    pub n_output_layers: usize,
+    pub default_loops: usize,
+    pub max_loops: usize,
+    pub cond_hidden_size: usize,
+    pub adapter_rank: usize,
+    pub input_mixing: bool,
+    pub kv_mode: LoopKvMode,
+}
+
+/// Scalar `(progress, budget)` sinusoidal-to-MLP loop conditioner weights.
+pub struct LoopConditionerWeights {
+    pub mlp_0: LinearBias,
+    pub mlp_2: LinearBias,
+}
+
+/// Entry modulation, optional input mixing, and exit gating at the boundary of
+/// a latent-recurrent stage.
+pub struct LoopSeamWeights {
+    pub entry_norm: LoadedVec,
+    pub entry_gamma: LinearBias,
+    pub entry_beta: LinearBias,
+    pub exit_gate: LinearBias,
+    pub input_mix: Option<LinearBias>,
+}
+
+/// Learned interpolation from a recurrent pass output back into the latent
+/// state, conditioned on `loop_input`.
+pub struct LoopStateUpdateWeights {
+    pub base_alpha_raw: LoadedVec,
+    pub proj: LinearBias,
+}
+
+/// Model-level weights for a latent-looped decoder.
+pub struct LatentLoopWeights {
+    pub conditioner: LoopConditionerWeights,
+    pub seam: LoopSeamWeights,
+    pub state_update: LoopStateUpdateWeights,
+}
+
+/// Gated DeltaProduct (GDP) linear-attention weights (`M`-step Householder
+/// delta rule per token).
+///
+/// For non-looped single-pass models, `conv_state` and `recurrent_state` live
+/// directly on this struct. For latent-looped models, per-visit states live on
+/// the forward execution state and these buffers stay empty.
+pub struct GdpLayer {
+    pub q_proj: Weight,
+    pub k_proj: Weight,
+    pub v_proj: Weight,
+    pub a_proj: Weight,
+    pub b_proj: Weight,
+    pub z_proj: Weight,
+    pub out_proj: Weight,
+    pub conv: ConvKernel,
+    pub norm: LoadedVec,
+    pub a_log: LoadedVec,
+    pub dt_bias: LoadedVec,
+    pub num_key_heads: usize,
+    pub num_value_heads: usize,
+    pub head_key_dim: usize,
+    pub head_value_dim: usize,
+    pub num_householder: usize,
+    pub channel_order: GdpChannelOrder,
+    pub norm_before_gate: bool,
+    pub l2_eps: f32,
+    /// `(kernel_len - 1) * conv_dim` floats for single-pass models.
+    pub conv_state: Vec<f32>,
+    /// `num_value_heads * head_key_dim * head_value_dim` floats for single-pass models.
+    pub recurrent_state: Vec<f32>,
+}
+
+impl GdpLayer {
+    pub fn q_dim(&self) -> usize {
+        self.num_key_heads * self.head_key_dim
+    }
+
+    pub fn k_dim(&self) -> usize {
+        self.q_dim() * self.num_householder
+    }
+
+    pub fn v_dim(&self) -> usize {
+        self.num_value_heads * self.head_value_dim
+    }
+
+    pub fn v_proj_dim(&self) -> usize {
+        self.v_dim() * self.num_householder
+    }
+
+    pub fn b_dim(&self) -> usize {
+        self.num_value_heads * self.num_householder
+    }
+
+    pub fn conv_dim(&self) -> usize {
+        self.q_dim() + self.k_dim() + self.v_proj_dim()
+    }
+}
+
+/// Per-layer FiLM modulation (`scale`, `shift`, `gate`) and optional gated
+/// low-rank adapter (`up_proj(adapter_gate(c) * down_proj(y))`).
+pub struct LoopConditioning {
+    pub adapter_gate: LinearBias,
+    pub down_proj: Weight,
+    pub up_proj: Weight,
+    pub gamma_head: LinearBias,
+    pub beta_head: LinearBias,
+    pub gate_head: LinearBias,
+    pub rank: usize,
 }
 
 /// The Mamba block of one Falcon-H1 hybrid layer (`core.MambaLayer`).
@@ -876,6 +1009,21 @@ pub struct ModelConfig {
     pub mtp_config: Option<MtpHFConfig>,
     /// Optional `single_forward` diffusion config parsed from config.json.
     pub single_forward: Option<SingleForwardHFConfig>,
+    /// Latent-loop stage split, loop bounds, and KV cache policy when the
+    /// architecture runs an `input -> recurrent^k -> output` schedule.
+    pub latent_loop: Option<LatentLoopConfig>,
+}
+
+impl ModelConfig {
+    /// Default number of recurrent loop passes when the caller does not specify
+    /// `--loops`.
+    pub fn default_loop_passes(&self) -> usize {
+        if let Some(loop_cfg) = &self.latent_loop {
+            loop_cfg.default_loops.max(1)
+        } else {
+            self.loop_passes_max.max(1)
+        }
+    }
 }
 
 /// Validated runtime configuration for the tap drafter.
@@ -1281,6 +1429,10 @@ impl HeadInput {
 pub struct Layer {
     pub index: usize,
     pub is_recurrent: bool,
+    /// True when the layer executes a single sublayer (`linear_attention`,
+    /// `full_attention`, or `mlp`) with one pre-norm rather than paired
+    /// attention + FFN sublayers.
+    pub single_sublayer: bool,
     /// Query head count resolved from the config, one source for every layer.
     pub head_count: usize,
     pub head_kv: usize,
@@ -1361,6 +1513,11 @@ pub struct Layer {
     /// The Gated DeltaNet block; set exactly when `is_recurrent` and the layer
     /// is a Qwen3.5 `linear_attention` layer.
     pub delta_net: Option<DeltaNetLayer>,
+    /// Gated DeltaProduct (GDP) linear-attention block.
+    pub gdp: Option<Box<GdpLayer>>,
+    /// Per-layer FiLM and gated low-rank adapter conditioning for a latent-loop
+    /// stage.
+    pub loop_conditioning: Option<Box<LoopConditioning>>,
     /// A hashed n-gram embedding added to the streams before the layer.
     pub ngram_embed: Option<Box<NgramEmbedding>>,
     /// The QSA indexer of an attention layer that selects its keys.
@@ -1502,6 +1659,9 @@ pub struct Instance {
     /// Loaded next-token prediction block, populated ONLY when the caller explicitly
     /// sets [`crate::loader::LoadOptions::load_mtp`].
     pub nextn_mtp: Option<Box<NextnMtpWeights>>,
+    /// Model-level loop conditioner, seam, and state-update weights for a
+    /// latent-looped decoder.
+    pub latent_loop: Option<Box<LatentLoopWeights>>,
 }
 
 /// One weight in a loaded model, for swapping it in place.
@@ -1537,6 +1697,19 @@ impl Instance {
             fixed.extend([&mut ple.embeddings, &mut ple.projection]);
         }
         let mut out: Vec<&mut Weight> = Vec::new();
+        if let Some(lp) = self.latent_loop.as_mut() {
+            out.extend([
+                &mut lp.conditioner.mlp_0.weight,
+                &mut lp.conditioner.mlp_2.weight,
+                &mut lp.seam.entry_gamma.weight,
+                &mut lp.seam.entry_beta.weight,
+                &mut lp.seam.exit_gate.weight,
+                &mut lp.state_update.proj.weight,
+            ]);
+            if let Some(input_mix) = lp.seam.input_mix.as_mut() {
+                out.push(&mut input_mix.weight);
+            }
+        }
         for layer in &mut self.layers {
             out.extend(
                 [
@@ -1589,6 +1762,27 @@ impl Instance {
                     &mut delta.b_proj,
                     &mut delta.z_proj,
                     &mut delta.out_proj,
+                ]);
+            }
+            if let Some(gdp) = layer.gdp.as_mut() {
+                out.extend([
+                    &mut gdp.q_proj,
+                    &mut gdp.k_proj,
+                    &mut gdp.v_proj,
+                    &mut gdp.a_proj,
+                    &mut gdp.b_proj,
+                    &mut gdp.z_proj,
+                    &mut gdp.out_proj,
+                ]);
+            }
+            if let Some(lc) = layer.loop_conditioning.as_mut() {
+                out.extend([
+                    &mut lc.adapter_gate.weight,
+                    &mut lc.down_proj,
+                    &mut lc.up_proj,
+                    &mut lc.gamma_head.weight,
+                    &mut lc.beta_head.weight,
+                    &mut lc.gate_head.weight,
                 ]);
             }
             if let Some(mamba) = layer.mamba.as_mut() {

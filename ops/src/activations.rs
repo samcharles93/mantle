@@ -149,6 +149,20 @@ pub fn softplus(x: f32) -> f32 {
     (fast_exp(x) as f64).ln_1p() as f32
 }
 
+/// Exact f32 softplus matching PyTorch's `F.softplus(x, beta=1.0, threshold=20.0)`.
+#[inline]
+pub fn exact_softplus(x: f32) -> f32 {
+    if x > 20.0 { x } else { x.exp().ln_1p() }
+}
+
+/// Squared ReLU in place: `dst[i] = max(dst[i], 0)^2`.
+pub fn relu2_in_place(dst: &mut [f32]) {
+    for v in dst.iter_mut() {
+        let r = v.max(0.0);
+        *v = r * r;
+    }
+}
+
 /// The activation a gate applies before it multiplies.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GateActivation {
@@ -316,5 +330,16 @@ mod tests {
         assert_eq!(softplus(-100.0), 0.0);
         let v = softplus(0.0);
         assert!((v - core::f32::consts::LN_2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn exact_softplus_and_relu2_match_definitions() {
+        assert_eq!(exact_softplus(25.0), 25.0);
+        assert!((exact_softplus(0.0) - core::f32::consts::LN_2).abs() < 1e-6);
+        assert!(exact_softplus(-30.0) > 0.0 && exact_softplus(-30.0) < 1e-12);
+
+        let mut xs = [-3.0f32, 0.0, 2.5, -0.1, 4.0];
+        relu2_in_place(&mut xs);
+        assert_eq!(xs, [0.0, 0.0, 6.25, 0.0, 16.0]);
     }
 }

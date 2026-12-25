@@ -768,6 +768,38 @@ pub struct HFConfig {
     pub dory2: Option<Dory2HFConfig>,
 }
 
+/// Generic latent-loop parameters extracted from a parsed HF config.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LatentLoopParams {
+    pub n_input_layers: i64,
+    pub n_recurrent_layers: i64,
+    pub n_output_layers: i64,
+    pub default_loops: i64,
+    pub max_loops: i64,
+    pub cond_hidden_size: i64,
+    pub adapter_rank: i64,
+    pub input_mixing: bool,
+    pub kv_cache_mode: String,
+}
+
+impl HFConfig {
+    /// Returns the generic latent-loop stage split and conditioning parameters
+    /// when the checkpoint declares a latent-looped decoder.
+    pub fn latent_loop_params(&self) -> Option<LatentLoopParams> {
+        self.dory2.as_ref().map(|d2| LatentLoopParams {
+            n_input_layers: d2.n_input_layers,
+            n_recurrent_layers: d2.n_recurrent_layers,
+            n_output_layers: d2.n_output_layers,
+            default_loops: d2.n_recurrent_loops,
+            max_loops: d2.loop_conditioning_max_loops,
+            cond_hidden_size: d2.loop_conditioning_hidden_size,
+            adapter_rank: d2.loop_adapter_rank,
+            input_mixing: d2.loop_input_mixing,
+            kv_cache_mode: d2.recurrent_kv_cache_mode.clone(),
+        })
+    }
+}
+
 /// Dory 2.0 (`dory2`) model-specific configuration.
 #[derive(Clone, Debug, Default, PartialEq, DeriveDeserialize, Serialize)]
 pub struct Dory2HFConfig {

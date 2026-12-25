@@ -101,17 +101,17 @@ fn bf16_and_nvfp4_configs_parse_and_detect() {
         spec.names.delta_conv.as_ref().expect("delta_conv")(0),
         "model.layers.0.mixer.conv1d.weight"
     );
-    let d_names = spec.names.dory2.as_ref().expect("dory2 names");
+    let lp_names = spec.names.latent_loop.as_ref().expect("latent_loop names");
     assert_eq!(
-        d_names.loop_cond_mlp_0_weight,
+        lp_names.loop_cond_mlp_0_weight,
         "model.loop_conditioner.mlp.0.weight"
     );
     assert_eq!(
-        d_names.state_update_base_alpha_raw,
+        lp_names.state_update_base_alpha_raw,
         "model.state_update.base_alpha_raw"
     );
     assert_eq!(
-        d_names
+        lp_names
             .layer_loop_down_proj
             .as_ref()
             .expect("layer_loop_down_proj")(14),

@@ -290,6 +290,7 @@ impl ContinuousBatcher {
         if model.batch.is_none()
             || model.instance.per_layer_inputs.is_some()
             || model.instance.input_affine.is_some()
+            || model.instance.latent_loop.is_some()
         {
             return false;
         }
@@ -298,6 +299,8 @@ impl ContinuousBatcher {
             l.mamba.is_some()
                 || l.cca.is_some()
                 || l.zaya_moe.is_some()
+                || l.gdp.is_some()
+                || l.single_sublayer
                 || l.post_attn_residual_scale.is_some()
                 || l.post_mlp_residual_scale.is_some()
                 || l.per_layer_input.is_some()

@@ -43,6 +43,7 @@ enum Profile {
     Gemma3nPle,
     FusedQGate,
     InklingLooped,
+    Dory2Looped,
     PredictionBlock,
     ZayaCca,
     /// Config/spec/inventory only: no forward in this runtime yet.
@@ -235,8 +236,8 @@ fn entries() -> Vec<Entry> {
         Entry {
             spec_fn: "dory2_spec",
             spec: dory2_spec,
-            profile: Profile::Unsupported,
-            notes: "Config/spec/inventory only (looped hybrid GDP + attention + ReLU2 MLP + loop conditioning); no forward yet",
+            profile: Profile::Dory2Looped,
+            notes: "Latent-looped GDP + NoPE attention + ReLU2 MLP + loop conditioning on shared Model",
         },
     ]
 }
@@ -285,6 +286,7 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
     let make_base_layer = |index: usize| Layer {
         index,
         is_recurrent: false,
+        single_sublayer: false,
         head_count: heads,
         head_kv: kv_heads,
         head_dim,
@@ -351,6 +353,8 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
         controllers: None,
         short_conv: None,
         delta_net: None,
+        gdp: None,
+        loop_conditioning: None,
         ngram_embed: None,
         qsa_indexer: None,
         mamba: None,
@@ -466,6 +470,7 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
         | Profile::RingKvEmbedNorm
         | Profile::FusedQGate
         | Profile::InklingLooped
+        | Profile::Dory2Looped
         | Profile::PredictionBlock
         | Profile::ZayaCca
         | Profile::Unsupported => {}
@@ -534,6 +539,7 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
             mamba_conv_kernel: 0,
             mtp_config: None,
             single_forward: None,
+            latent_loop: None,
         },
         embeddings: bf16_weight("embed", vocab, hidden),
         head_input: HeadInput::Norm(norm_vec("output_norm", hidden)),
@@ -588,6 +594,7 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
         declared_towers: Vec::new(),
         tap_drafter: None,
         nextn_mtp: None,
+        latent_loop: None,
     }
 }
 
@@ -612,7 +619,7 @@ fn evaluate_all() -> Vec<Row> {
             let is_decoder = spec.blocks == BlockSource::Decoder
                 && !matches!(
                     entry.profile,
-                    Profile::InklingLooped | Profile::PredictionBlock
+                    Profile::InklingLooped | Profile::Dory2Looped | Profile::PredictionBlock
                 );
 
             let (cpu_prefill, cpu_cb, cpu_lookup) =

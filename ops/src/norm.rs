@@ -201,6 +201,29 @@ pub fn rms_norm_grouped(dst: &mut [f32], src: &[f32], weight: &[f32], group: usi
     }
 }
 
+/// In-place grouped RMSNorm: normalise each contiguous `group`-wide slice of
+/// `dst` independently and scale by the matching slice of `weight`.
+pub fn rms_norm_grouped_in_place(dst: &mut [f32], weight: &[f32], group: usize, eps: f32) {
+    assert!(
+        group > 0 && dst.len().is_multiple_of(group),
+        "grouped RMSNorm: {} values in groups of {group}",
+        dst.len()
+    );
+    assert_eq!(weight.len(), dst.len(), "weight and dst length mismatch");
+    for (slice, w) in dst.chunks_exact_mut(group).zip(weight.chunks_exact(group)) {
+        rms_norm_in_place(slice, w, eps);
+    }
+}
+
+/// In-place L2 normalisation: `dst[i] *= 1 / sqrt(sum_j dst[j]^2 + eps)`.
+pub fn l2_norm_in_place(dst: &mut [f32], eps: f32) {
+    let sum_sq: f32 = dst.iter().map(|&v| v * v).sum();
+    let inv = (sum_sq + eps).sqrt().recip();
+    for v in dst.iter_mut() {
+        *v *= inv;
+    }
+}
+
 /// LayerNorm.
 ///
 /// # Panics
@@ -563,6 +586,16 @@ mod tests {
         rms_norm(&mut want[..4], &src[..4], &weight[..4], 1e-6);
         rms_norm(&mut want[4..], &src[4..], &weight[4..], 1e-6);
         assert_eq!(got, want);
+        let mut in_place = src;
+        rms_norm_grouped_in_place(&mut in_place, &weight, 4, 1e-6);
+        assert_eq!(in_place, want);
+
+        let mut vec = [3.0f32, 4.0];
+        l2_norm_in_place(&mut vec, 1e-6);
+        let inv = (25.0f32 + 1e-6).sqrt().recip();
+        assert!((vec[0] - 3.0 * inv).abs() < 1e-7);
+        assert!((vec[1] - 4.0 * inv).abs() < 1e-7);
+
         let mut whole = [0.0f32; 8];
         rms_norm(&mut whole, &src, &weight, 1e-6);
         assert!(

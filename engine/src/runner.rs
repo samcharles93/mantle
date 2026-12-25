@@ -3,7 +3,7 @@
 //! One construction point chooses the architecture-specific driver; callers
 //! above it use the [`generate::Model`] trait and never branch on the model.
 
-use crate::forward::{ForwardError, Model as DenseModel};
+use crate::forward::{ForwardConfig, ForwardError, Model as DenseModel};
 use crate::generate::{Model, SpeculativeDraft};
 use crate::inkling::InklingModel;
 use crate::kv::KvDtype;
@@ -16,13 +16,20 @@ pub enum Runner {
 }
 
 impl Runner {
-    /// Build the driver for an instance's architecture with one loop pass.
+    /// Build the driver for an instance's architecture using its default loop
+    /// count (the configured latent-loop count when present, or one pass for
+    /// block-residual looped models).
     pub fn load(instance: Instance) -> Result<Self, ForwardError> {
-        Self::load_with_passes(instance, 1)
+        let passes = if instance.config.latent_loop.is_some() {
+            instance.config.default_loop_passes()
+        } else {
+            1
+        };
+        Self::load_with_passes(instance, passes)
     }
 
     /// Build the driver with an explicit loop pass count, validated against
-    /// the checkpoint's maximum for the Inkling architecture.
+    /// the checkpoint's maximum for looped architectures.
     pub fn load_with_passes(instance: Instance, passes: usize) -> Result<Self, ForwardError> {
         if instance.config.arch == "inkling2_loop" {
             let cache = instance.config.cache_type;
@@ -44,7 +51,11 @@ impl Runner {
                     message,
                 })
         } else {
-            DenseModel::new(instance).map(|model| Self::Dense(Box::new(model)))
+            let mut config = ForwardConfig::from_instance(&instance);
+            if instance.config.latent_loop.is_some() {
+                config.loop_passes = Some(passes);
+            }
+            DenseModel::with_config(instance, config).map(|model| Self::Dense(Box::new(model)))
         }
     }
 
@@ -69,7 +80,7 @@ impl Runner {
     /// from whichever caches this architecture's driver owns.
     pub fn kv_cache_bytes(&self, context: usize) -> Option<usize> {
         match self {
-            Self::Dense(model) => model.instance().kv_cache_bytes(context),
+            Self::Dense(model) => model.kv_cache_bytes(context),
             Self::Inkling(model) => model.kv_cache_bytes(context),
         }
     }
@@ -82,11 +93,27 @@ impl Runner {
         }
     }
 
-    /// The dense decoder, for the per-token trace that only it implements.
+    /// The shared forward decoder, for per-token trace and batching.
     pub fn dense_mut(&mut self) -> Option<&mut DenseModel> {
         match self {
             Self::Dense(model) => Some(model.as_mut()),
             Self::Inkling(_) => None,
+        }
+    }
+
+    /// Whether SpeCache proxy-guided sparse attention is supported on this driver.
+    pub fn supports_specache(&self) -> bool {
+        match self {
+            Self::Dense(model) => model.supports_specache(),
+            Self::Inkling(_) => false,
+        }
+    }
+
+    /// Whether prompt-lookup draft-and-verify is supported on this driver.
+    pub fn supports_lookup(&self) -> bool {
+        match self {
+            Self::Dense(model) => model.supports_lookup(),
+            Self::Inkling(_) => false,
         }
     }
 }

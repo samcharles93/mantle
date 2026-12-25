@@ -1,5 +1,7 @@
-//! Dory 2.0 (`dory2`) configs resolve through the shared loader and are
-//! refused cleanly before inventory validation while no forward exists.
+//! Dory 2.0 (`dory2`) configs resolve through the shared loader, validate
+//! against the tensor inventory, and load cleanly when complete.
+
+use std::path::Path;
 
 use mantle_engine::loader::{
     LoadError, LoadOptions, load_model, open_container, resolve_layer_configs,
@@ -71,14 +73,14 @@ fn bf16_and_nvfp4_layers_resolve_through_loader() {
     }
 }
 
-/// Opening or loading a Dory 2.0 container refuses the unsupported
-/// architecture before checking tensor inventory shapes or missing weights.
+/// Opening or loading an incomplete Dory 2.0 container reports the first
+/// missing tensor from `Dory2Inventory`.
 #[test]
-fn loader_refuses_dory2_as_unsupported_before_inventory() {
-    let dir = std::env::temp_dir().join(format!("mantle-dory2-refuse-{}", std::process::id()));
+fn loader_rejects_incomplete_dory2_container_via_inventory() {
+    let dir = std::env::temp_dir().join(format!("mantle-dory2-incomplete-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("mkdir");
-    let path = dir.join("nvfp4.mcf");
+    let path = dir.join("incomplete.mcf");
     {
         let out = std::fs::File::create(&path).expect("create");
         let mut writer = Writer::new(out).expect("writer");
@@ -108,30 +110,50 @@ fn loader_refuses_dory2_as_unsupported_before_inventory() {
     }
 
     let open_err = match open_container(&path) {
-        Ok(_) => panic!("open_container must refuse dory2"),
+        Ok(_) => panic!("open_container must reject incomplete dory2 container"),
         Err(err) => err,
     };
     assert!(
-        matches!(
-            &open_err,
-            LoadError::Unsupported(msg)
-                if msg.contains("architecture dory2 is outside the implemented text slice")
-        ),
+        matches!(&open_err, LoadError::MissingTensor { name } if name == "lm_head.weight"),
         "unexpected open_container error: {open_err}"
     );
 
     let load_err = match load_model(&path, 64, &LoadOptions::default()) {
-        Ok(_) => panic!("load_model must refuse dory2"),
+        Ok(_) => panic!("load_model must reject incomplete dory2 container"),
         Err(err) => err,
     };
     assert!(
-        matches!(
-            &load_err,
-            LoadError::Unsupported(msg)
-                if msg.contains("architecture dory2 is outside the implemented text slice")
-        ),
+        matches!(&load_err, LoadError::MissingTensor { name } if name == "lm_head.weight"),
         "unexpected load_model error: {load_err}"
     );
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn real_bf16_checkpoint_loads_and_exposes_all_2d_weight_slots() {
+    let path = Path::new("/work/models/mcf/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.mcf");
+    if !path.is_file() {
+        return;
+    }
+    let mut instance = load_model(path, 128, &LoadOptions::default()).expect("load dory2 4B BF16");
+    assert_eq!(instance.config.arch, "dory2");
+    assert_eq!(instance.layers.len(), 52);
+    let lp = instance
+        .config
+        .latent_loop
+        .as_ref()
+        .expect("latent_loop runtime config");
+    assert_eq!(lp.n_input_layers, 14);
+    assert_eq!(lp.n_recurrent_layers, 24);
+    assert_eq!(lp.n_output_layers, 14);
+    assert_eq!(lp.default_loops, 4);
+    assert_eq!(lp.max_loops, 4);
+    assert!(instance.latent_loop.is_some());
+
+    // Every 2D weight in the container (2 global embed/head + 7 global loop
+    // matrices + 23*7 GDP + 6*4 full_attn + 23*2 MLP + 38*6 loop_conditioning)
+    // must be reachable through `weight_slots` for `mantle probe` and `quantize`.
+    let slots = instance.weight_slots();
+    assert_eq!(slots.len(), 2 + 7 + 23 * 7 + 6 * 4 + 23 * 2 + 38 * 6);
 }
