@@ -79,3 +79,17 @@ pub fn is_expert_companion(name: &str) -> bool {
         || name.ends_with("_weight_amax")
         || name.ends_with("_outer_scale_denominator")
 }
+
+/// Checked multiplication for tensor shape arithmetic, formatting a uniform
+/// overflow error scoped to `arch`.
+pub(crate) fn checked_dim_mul(arch: &str, a: u64, b: u64, what: &str) -> Result<u64, String> {
+    a.checked_mul(b)
+        .ok_or_else(|| format!("{arch}: {what} dimension overflow ({a} * {b})"))
+}
+
+/// Checked addition for tensor shape arithmetic, formatting a uniform
+/// overflow error scoped to `arch`.
+pub(crate) fn checked_dim_add(arch: &str, a: u64, b: u64, what: &str) -> Result<u64, String> {
+    a.checked_add(b)
+        .ok_or_else(|| format!("{arch}: {what} dimension overflow ({a} + {b})"))
+}

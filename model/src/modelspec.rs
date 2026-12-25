@@ -137,6 +137,44 @@ pub struct ArchNames {
     pub zaya: Option<ZayaNames>,
     /// NemoChonk / Mistral 5 wide-residual, GDP, DSA and latent-MoE names.
     pub mistral5: Option<Mistral5Names>,
+    /// Dory 2.0 (`dory2`) loop-conditioning, loop-seam and state-update names.
+    pub dory2: Option<Dory2Names>,
+}
+
+/// Dory 2.0 (`dory2`) loop-conditioning, loop-seam and recurrent state-update
+/// tensor name templates. Standard embedding, norm, attention, MLP and
+/// DeltaNet/GDP mixer tensors live on [`ArchNames`].
+#[derive(Clone, Default)]
+pub struct Dory2Names {
+    pub loop_cond_mlp_0_weight: String,
+    pub loop_cond_mlp_0_bias: String,
+    pub loop_cond_mlp_2_weight: String,
+    pub loop_cond_mlp_2_bias: String,
+
+    pub loop_seam_entry_norm: String,
+    pub loop_seam_entry_gamma_weight: String,
+    pub loop_seam_entry_gamma_bias: String,
+    pub loop_seam_entry_beta_weight: String,
+    pub loop_seam_entry_beta_bias: String,
+    pub loop_seam_exit_gate_weight: String,
+    pub loop_seam_exit_gate_bias: String,
+    pub loop_seam_input_mix_weight: String,
+    pub loop_seam_input_mix_bias: String,
+
+    pub state_update_base_alpha_raw: String,
+    pub state_update_proj_weight: String,
+    pub state_update_proj_bias: String,
+
+    pub layer_loop_adapter_gate_weight: Option<NameFn>,
+    pub layer_loop_adapter_gate_bias: Option<NameFn>,
+    pub layer_loop_down_proj: Option<NameFn>,
+    pub layer_loop_up_proj: Option<NameFn>,
+    pub layer_loop_gamma_weight: Option<NameFn>,
+    pub layer_loop_gamma_bias: Option<NameFn>,
+    pub layer_loop_beta_weight: Option<NameFn>,
+    pub layer_loop_beta_bias: Option<NameFn>,
+    pub layer_loop_gate_weight: Option<NameFn>,
+    pub layer_loop_gate_bias: Option<NameFn>,
 }
 
 /// NemoChonk / Mistral 5-specific tensor name templates. Every name is keyed
@@ -893,6 +931,75 @@ pub fn mistral5_spec(cfg: &HFConfig) -> ArchSpec {
         ))),
         blocks: BlockSource::Decoder,
         names,
+        ..ArchSpec::default()
+    }
+}
+
+/// NVIDIA Nemotron Labs Dory 2.0 (`dory2`): a looped hybrid of Gated
+/// DeltaProduct (GDP) linear-attention, full GQA attention, and ReLU^2 MLP
+/// sublayers, partitioned into input, shared recurrent, and output stages with
+/// loop conditioning on recurrent and output layers.
+pub fn dory2_spec() -> ArchSpec {
+    ArchSpec {
+        name: crate::dory2::MODEL_TYPE.to_string(),
+        use_layer_types: true,
+        inventory: Some(Arc::new(crate::dory2::Dory2Inventory)),
+        blocks: BlockSource::Decoder,
+        names: ArchNames {
+            embedding: "model.embed_tokens.weight".to_string(),
+            output_norm: "model.norm_f.weight".to_string(),
+            output_candidates: standard_outputs(),
+            attn_norm: n("model.layers.%d.norm.weight"),
+            q_norm_candidates: empty_list(),
+            k_norm_candidates: empty_list(),
+            wq: n("model.layers.%d.mixer.q_proj.weight"),
+            wk: n("model.layers.%d.mixer.k_proj.weight"),
+            wv: n("model.layers.%d.mixer.v_proj.weight"),
+            wo: n("model.layers.%d.mixer.o_proj.weight"),
+            ffn_up: n("model.layers.%d.mixer.up_proj.weight"),
+            ffn_down: n("model.layers.%d.mixer.down_proj.weight"),
+            delta_a_proj: n("model.layers.%d.mixer.a_proj.weight"),
+            delta_b_proj: n("model.layers.%d.mixer.b_proj.weight"),
+            delta_z_proj: n("model.layers.%d.mixer.z_proj.weight"),
+            delta_out_proj: n("model.layers.%d.mixer.out_proj.weight"),
+            delta_conv: n("model.layers.%d.mixer.conv1d.weight"),
+            delta_norm: n("model.layers.%d.mixer.norm.weight"),
+            delta_a_log: n("model.layers.%d.mixer.A_log"),
+            delta_dt_bias: n("model.layers.%d.mixer.dt_bias"),
+            dory2: Some(Dory2Names {
+                loop_cond_mlp_0_weight: "model.loop_conditioner.mlp.0.weight".to_string(),
+                loop_cond_mlp_0_bias: "model.loop_conditioner.mlp.0.bias".to_string(),
+                loop_cond_mlp_2_weight: "model.loop_conditioner.mlp.2.weight".to_string(),
+                loop_cond_mlp_2_bias: "model.loop_conditioner.mlp.2.bias".to_string(),
+                loop_seam_entry_norm: "model.loop_seam.entry_norm.weight".to_string(),
+                loop_seam_entry_gamma_weight: "model.loop_seam.entry_gamma.weight".to_string(),
+                loop_seam_entry_gamma_bias: "model.loop_seam.entry_gamma.bias".to_string(),
+                loop_seam_entry_beta_weight: "model.loop_seam.entry_beta.weight".to_string(),
+                loop_seam_entry_beta_bias: "model.loop_seam.entry_beta.bias".to_string(),
+                loop_seam_exit_gate_weight: "model.loop_seam.exit_gate.weight".to_string(),
+                loop_seam_exit_gate_bias: "model.loop_seam.exit_gate.bias".to_string(),
+                loop_seam_input_mix_weight: "model.loop_seam.input_mix.weight".to_string(),
+                loop_seam_input_mix_bias: "model.loop_seam.input_mix.bias".to_string(),
+                state_update_base_alpha_raw: "model.state_update.base_alpha_raw".to_string(),
+                state_update_proj_weight: "model.state_update.proj.weight".to_string(),
+                state_update_proj_bias: "model.state_update.proj.bias".to_string(),
+                layer_loop_adapter_gate_weight: n(
+                    "model.layers.%d.loop_conditioning.adapter_gate.weight",
+                ),
+                layer_loop_adapter_gate_bias: n(
+                    "model.layers.%d.loop_conditioning.adapter_gate.bias",
+                ),
+                layer_loop_down_proj: n("model.layers.%d.loop_conditioning.down_proj.weight"),
+                layer_loop_up_proj: n("model.layers.%d.loop_conditioning.up_proj.weight"),
+                layer_loop_gamma_weight: n("model.layers.%d.loop_conditioning.gamma_head.weight"),
+                layer_loop_gamma_bias: n("model.layers.%d.loop_conditioning.gamma_head.bias"),
+                layer_loop_beta_weight: n("model.layers.%d.loop_conditioning.beta_head.weight"),
+                layer_loop_beta_bias: n("model.layers.%d.loop_conditioning.beta_head.bias"),
+                layer_loop_gate_weight: n("model.layers.%d.loop_conditioning.gate_head.weight"),
+                layer_loop_gate_bias: n("model.layers.%d.loop_conditioning.gate_head.bias"),
+            }),
+            ..ArchNames::default()
+        },
         ..ArchSpec::default()
     }
 }

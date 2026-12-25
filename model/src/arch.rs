@@ -14,12 +14,12 @@ use serde_json::Value;
 
 use crate::error::ModelError;
 use crate::modelspec::{
-    ArchSpec, afmoe_spec, falcon_h1_spec, gemma_spec, gemma3_conditional_spec, gemma3_spec,
-    gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec, granite_spec, inkling2_spec, lfm2_moe_spec,
-    lfm2_spec, lfm3_omni_spec, lfm3_spec, lfm3_vl_spec, llama_spec, minicpm5_moe_spec,
-    mistral_spec, mistral3_spec, mistral5_spec, muse_glimmer_spec, nemotron_labs_sigma_spec,
-    qwen3_spec, qwen4_moe_spec, qwen35_moe_spec, qwen35_moe_spec_prefixed, qwen35_spec,
-    smol_lm3_spec, zaya_spec,
+    ArchSpec, afmoe_spec, dory2_spec, falcon_h1_spec, gemma_spec, gemma3_conditional_spec,
+    gemma3_spec, gemma3n_spec, gemma4_spec, granite_moe_hybrid_spec, granite_spec, inkling2_spec,
+    lfm2_moe_spec, lfm2_spec, lfm3_omni_spec, lfm3_spec, lfm3_vl_spec, llama_spec,
+    minicpm5_moe_spec, mistral_spec, mistral3_spec, mistral5_spec, muse_glimmer_spec,
+    nemotron_labs_sigma_spec, qwen3_spec, qwen4_moe_spec, qwen35_moe_spec,
+    qwen35_moe_spec_prefixed, qwen35_spec, smol_lm3_spec, zaya_spec,
 };
 
 /// Deserializes `T`, turning JSON `null` into `T::default()`.
@@ -471,6 +471,10 @@ pub struct HFConfig {
     pub linear_num_key_heads: i64,
     #[serde(default, deserialize_with = "null_or")]
     pub linear_num_value_heads: i64,
+    /// Number of Householder reflections per step in Gated DeltaProduct (GDP)
+    /// linear-attention layers (`dory2`).
+    #[serde(default, deserialize_with = "null_or")]
+    pub linear_num_householder: i64,
     #[serde(default, deserialize_with = "null_or")]
     pub rms_norm_eps: f64,
     #[serde(default, deserialize_with = "null_or")]
@@ -756,6 +760,53 @@ pub struct HFConfig {
     /// Filled by `crate::mistral5::params_to_config`.
     #[serde(default)]
     pub mistral5: Option<Mistral5HFConfig>,
+
+    /// NVIDIA Nemotron Labs Dory 2.0 (`dory2`) loop topology, conditioning
+    /// widths and optional per-tensor mixed-quantization metadata. Filled by
+    /// `crate::dory2::finish_dory2_config`.
+    #[serde(default)]
+    pub dory2: Option<Dory2HFConfig>,
+}
+
+/// Dory 2.0 (`dory2`) model-specific configuration.
+#[derive(Clone, Debug, Default, PartialEq, DeriveDeserialize, Serialize)]
+pub struct Dory2HFConfig {
+    #[serde(default, deserialize_with = "null_or")]
+    pub n_input_layers: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub n_recurrent_layers: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub n_output_layers: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub n_recurrent_loops: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub loop_conditioning_hidden_size: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub loop_conditioning_max_loops: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub loop_adapter_rank: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub loop_input_mixing: bool,
+    #[serde(default, deserialize_with = "null_or")]
+    pub recurrent_kv_cache_mode: String,
+    #[serde(default)]
+    pub per_tensor_quantization: Option<Dory2PerTensorQuantConfig>,
+}
+
+/// Per-tensor mixed-precision metadata (`per_tensor_quantization`) on a Dory 2.0
+/// quantized checkpoint.
+#[derive(Clone, Debug, Default, PartialEq, DeriveDeserialize, Serialize)]
+pub struct Dory2PerTensorQuantConfig {
+    #[serde(default, deserialize_with = "null_or")]
+    pub version: i64,
+    #[serde(default, deserialize_with = "null_or")]
+    pub recipe: String,
+    #[serde(default, deserialize_with = "null_or")]
+    pub allocation: String,
+    #[serde(default, deserialize_with = "null_or")]
+    pub activations: String,
+    #[serde(default, deserialize_with = "null_or")]
+    pub execution: String,
 }
 
 /// NemoChonk / Mistral 5 model-specific configuration.
@@ -1050,6 +1101,7 @@ pub fn load_hf_config_bytes(raw: &[u8]) -> Result<HFConfig, ModelError> {
     finish_qwen4_config(&mut cfg)?;
     finish_qwen35_moe_config(&mut cfg)?;
     finish_zaya_config(&mut cfg)?;
+    crate::dory2::finish_dory2_config(&mut cfg, &root)?;
     fold_mlp_layer_types(&mut cfg, &root)?;
     Ok(cfg)
 }
@@ -1992,6 +2044,9 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
     }
     if crate::mistral5::is_mistral5_config(cfg) {
         return Ok(mistral5_spec(cfg));
+    }
+    if crate::dory2::is_dory2_config(cfg) {
+        return Ok(dory2_spec());
     }
     if is_qwen35_moe_config(cfg) {
         // Check text-only causal-LM variant before generic `qwen3_5`.
