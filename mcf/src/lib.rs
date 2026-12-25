@@ -94,7 +94,10 @@ pub use experts::{
     ExpertFormat, ExpertTensor, dequantize_experts_to_bf16, dequantize_experts_to_f32,
 };
 pub use fp::{bf16_from_f32, bf16_to_f32, float32_to_fp16, fp16_to_f32};
-pub use fp8::{E2M1_VALUES, e4m3_to_f32, e8m0_to_f32};
+pub use fp8::{
+    E2M1_VALUES, MXFP8_BLOCK_SIZE, NVFP4_BLOCK_SIZE, dequantize_mxfp8_2d_to_bf16,
+    dequantize_nvfp4_2d_to_bf16, e4m3_to_f32, e8m0_to_f32,
+};
 pub use gptq::{DEFAULT_DAMP, HessianFactor, SECOND_MOMENT_BATCH, SecondMoment};
 pub use gq::{
     GQPayloadLayout, decode_gq_row, encode_gq_payload, encode_gq_tensor, gq_dtype, gq_name,

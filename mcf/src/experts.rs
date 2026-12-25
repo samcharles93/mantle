@@ -15,7 +15,7 @@
 
 use crate::error::{McfError, Result};
 use crate::fp::bf16_from_f32;
-use crate::fp8::{E2M1_VALUES, e4m3_to_f32, e8m0_to_f32};
+use crate::fp8::{MXFP8_BLOCK_SIZE, NVFP4_BLOCK_SIZE, decode_mxfp8_row, decode_nvfp4_row};
 
 /// Which checkpoint expert format a tensor uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,8 +30,8 @@ impl ExpertFormat {
     /// Values per block: the scale divisor.
     pub fn block(self) -> usize {
         match self {
-            Self::NvFp4 => 16,
-            Self::MxFp8 => 32,
+            Self::NvFp4 => NVFP4_BLOCK_SIZE,
+            Self::MxFp8 => MXFP8_BLOCK_SIZE,
         }
     }
 
@@ -180,16 +180,9 @@ fn dequantize_experts_with(t: &ExpertTensor<'_>, mut emit: impl FnMut(f32)) -> R
         for r in 0..rows {
             let prow = &packed[packed_base + r * packed_cols..packed_base + (r + 1) * packed_cols];
             let srow = &scale[scale_base + r * scale_cols..scale_base + (r + 1) * scale_cols];
-            for c in 0..cols {
-                let value = match format {
-                    ExpertFormat::NvFp4 => {
-                        let byte = prow[c / 2];
-                        let code = if c % 2 == 0 { byte & 0x0F } else { byte >> 4 };
-                        E2M1_VALUES[usize::from(code)] * e4m3_to_f32(srow[c / block]) * factor
-                    }
-                    ExpertFormat::MxFp8 => e4m3_to_f32(prow[c]) * e8m0_to_f32(srow[c / block]),
-                };
-                emit(value);
+            match format {
+                ExpertFormat::NvFp4 => decode_nvfp4_row(prow, srow, packed_cols, factor, &mut emit),
+                ExpertFormat::MxFp8 => decode_mxfp8_row(prow, srow, cols, &mut emit),
             }
         }
     }

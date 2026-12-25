@@ -13,9 +13,10 @@ use mcf::{
     AUDIO_TOKENIZER_VERSION, AqForm, Arch, AuxEntryRecord, AuxKind, CALIBRATION_ENTRY_NAME,
     CT_GIDX_SUFFIX, CT_PACKED_SUFFIX, CT_SCALE_SUFFIX, CT_SHAPE_SUFFIX, CT_ZERO_SUFFIX,
     CompressedTensorsScheme, CompressedTensorsTensor, DType, ExpertFormat, ExpertTensor,
-    ExtrasValue, FLAG_TENSOR_DATA_ALIGNED64, ModelInfo, Provenance, QuantDomain, QuantRecord,
-    SafetensorsModel, SectionType, SectionWriter, TensorIndexRecord, Writer, aq_dtype,
-    bf16_from_f32, bf16_to_f32, compressed_tensors_module, dequantize_experts_to_bf16,
+    ExtrasValue, FLAG_TENSOR_DATA_ALIGNED64, MXFP8_BLOCK_SIZE, ModelInfo, NVFP4_BLOCK_SIZE,
+    Provenance, QuantDomain, QuantRecord, SafetensorsModel, SectionType, SectionWriter,
+    TensorIndexRecord, Writer, aq_dtype, bf16_from_f32, bf16_to_f32, compressed_tensors_module,
+    dequantize_experts_to_bf16, dequantize_mxfp8_2d_to_bf16, dequantize_nvfp4_2d_to_bf16,
     encode_audio_tokenizer_section, encode_model_info, encode_native_experts,
     encode_quant_info_section, float32_to_fp16, fp16_to_f32, gq_params, pack_aq_packed,
     pack_q8_packed, parse_compressed_tensors_scheme, sha256_hex, transcode_compressed_tensors,
@@ -531,6 +532,7 @@ fn write_tensors(
     let mut td = w.begin_section(SectionType::TENSOR_DATA, TENSOR_DATA_VERSION)?;
     let (mut dedup_count, mut dedup_bytes) = (0usize, 0u64);
     let mut experts = ExpertCounts::default();
+    let mut block_fp_2d = BlockFp2dCounts::default();
     let mut glimmer_counts = GlimmerQuantCounts::default();
     let mut in_buf = vec![0u8; CHUNK];
     let mut out_buf = vec![0u8; CHUNK];
@@ -692,6 +694,48 @@ fn write_tensors(
             continue;
         }
 
+        // Generic, name-agnostic rank-2 NVFP4 and MXFP8 linear weights
+        // (e.g. ModelOpt checkpoints with `_scale` and optional `_scale_2`).
+        if is_block_fp_2d_companion(st, name) {
+            continue;
+        }
+        if let Some(import) = block_fp_2d_import(st, name) {
+            let spec = validate_block_fp_2d(&import)
+                .map_err(|e| PackError(format!("mcf: pack: {name}: {e}")))?;
+            if tracker.needs_roll(td.current_abs_offset()?, opts.align, spec.total_out_bytes) {
+                td.end()?;
+                w = tracker.advance_shard(w)?;
+                td = w.begin_section(SectionType::TENSOR_DATA, TENSOR_DATA_VERSION)?;
+                if opts.dedup {
+                    dedup = Some(Deduper::new(fs::File::open(tracker.current_path())?));
+                }
+            }
+            if opts.align != 0 {
+                td.align(opts.align)?;
+            }
+            let offset = td.current_abs_offset()?;
+            stream_dequantise_block_fp_2d(&import, &spec, &mut td)
+                .map_err(|e| PackError(format!("mcf: pack: {name}: {e}")))?;
+            tracker.record_tensor(DType::BF16);
+            records.push(TensorIndexRecord {
+                name: name.clone(),
+                dtype: DType::BF16,
+                shape: vec![spec.rows as u64, spec.cols as u64],
+                shard_index: tracker.current_shard(),
+                data_off: offset,
+                data_size: spec.total_out_bytes,
+            });
+            match import.format {
+                ExpertFormat::NvFp4 => block_fp_2d.nvfp4 += 1,
+                ExpertFormat::MxFp8 => block_fp_2d.mxfp8 += 1,
+            }
+            if processed % opts.progress_every == 0 || processed == total {
+                let pct = 100.0 * processed as f64 / total as f64;
+                eprintln!("pack: {processed}/{total} tensors ({pct:.1}%)");
+            }
+            continue;
+        }
+
         let Some(tensor) = st.tensor(name) else {
             return fail(format!("mcf: safetensors tensor disappeared: {name}"));
         };
@@ -807,6 +851,14 @@ fn write_tensors(
         eprintln!(
             "pack: dequantised {} expert tensors to bf16 ({} NVFP4, {} MXFP8)",
             experts.dequantised, experts.nvfp4, experts.mxfp8
+        );
+    }
+    if block_fp_2d.total() > 0 {
+        eprintln!(
+            "pack: dequantised {} 2-D quantized tensors to bf16 ({} NVFP4, {} MXFP8)",
+            block_fp_2d.total(),
+            block_fp_2d.nvfp4,
+            block_fp_2d.mxfp8
         );
     }
     if dedup_count > 0 {
@@ -1619,6 +1671,18 @@ struct ExpertCounts {
 }
 
 #[derive(Default)]
+struct BlockFp2dCounts {
+    nvfp4: usize,
+    mxfp8: usize,
+}
+
+impl BlockFp2dCounts {
+    fn total(&self) -> usize {
+        self.nvfp4 + self.mxfp8
+    }
+}
+
+#[derive(Default)]
 struct GlimmerQuantCounts {
     aq4_offset: usize,
     aq4_min: usize,
@@ -1812,7 +1876,12 @@ fn expert_import<'a>(st: &'a SafetensorsModel, name: &str) -> Option<ExpertImpor
     let denominator = st.tensor(&format!("{name}_outer_scale_denominator"));
     let format = match (amax, denominator) {
         (Some(_), Some(_)) => ExpertFormat::NvFp4,
-        (None, None) if packed.info.dtype.eq_ignore_ascii_case("F8_E4M3") => ExpertFormat::MxFp8,
+        (None, None)
+            if packed.info.shape.len() == 3
+                && packed.info.dtype.eq_ignore_ascii_case("F8_E4M3") =>
+        {
+            ExpertFormat::MxFp8
+        }
         _ => return None,
     };
     Some(ExpertImport {
@@ -1944,6 +2013,220 @@ fn read_f32_tensor(tensor: &mcf::SafetensorsTensorRef) -> Result<Vec<f32>, PackE
         .iter()
         .map(|b| f32::from_le_bytes(*b))
         .collect())
+}
+
+/// A generic rank-2 NVFP4 or MXFP8 weight tensor and its companion scales.
+struct BlockFp2dImport<'a> {
+    format: ExpertFormat,
+    packed: &'a mcf::SafetensorsTensorRef,
+    scale: &'a mcf::SafetensorsTensorRef,
+    scale_2: Option<&'a mcf::SafetensorsTensorRef>,
+}
+
+fn block_fp_2d_import<'a>(st: &'a SafetensorsModel, name: &str) -> Option<BlockFp2dImport<'a>> {
+    let packed = st.tensor(name)?;
+    if packed.info.shape.len() != 2 {
+        return None;
+    }
+    let scale = st.tensor(&format!("{name}_scale"))?;
+    if scale.info.shape.len() != 2 {
+        return None;
+    }
+    if packed.info.dtype.eq_ignore_ascii_case("F8_E4M3")
+        && scale.info.dtype.eq_ignore_ascii_case("U8")
+    {
+        return Some(BlockFp2dImport {
+            format: ExpertFormat::MxFp8,
+            packed,
+            scale,
+            scale_2: None,
+        });
+    }
+    if packed.info.dtype.eq_ignore_ascii_case("U8")
+        && scale.info.dtype.eq_ignore_ascii_case("F8_E4M3")
+    {
+        let scale_2 = st.tensor(&format!("{name}_scale_2"))?;
+        if scale_2.info.dtype.eq_ignore_ascii_case("F32") {
+            return Some(BlockFp2dImport {
+                format: ExpertFormat::NvFp4,
+                packed,
+                scale,
+                scale_2: Some(scale_2),
+            });
+        }
+    }
+    None
+}
+
+fn is_block_fp_2d_companion(st: &SafetensorsModel, name: &str) -> bool {
+    if let Some(base) = name.strip_suffix("_scale") {
+        return block_fp_2d_import(st, base).is_some();
+    }
+    if let Some(base) = name.strip_suffix("_scale_2") {
+        return matches!(
+            block_fp_2d_import(st, base),
+            Some(BlockFp2dImport {
+                format: ExpertFormat::NvFp4,
+                ..
+            })
+        );
+    }
+    false
+}
+
+struct ValidatedBlockFp2d {
+    rows: usize,
+    cols: usize,
+    packed_cols: usize,
+    scale_cols: usize,
+    scale_2: f32,
+    total_out_bytes: u64,
+}
+
+fn validate_block_fp_2d(import: &BlockFp2dImport<'_>) -> Result<ValidatedBlockFp2d, PackError> {
+    let info = &import.packed.info;
+    if info.shape.len() != 2 {
+        return fail(format!(
+            "2-D quantized tensor requires rank 2, got {:?}",
+            info.shape
+        ));
+    }
+    let rows = usize::try_from(info.shape[0])
+        .map_err(|_| PackError("2-D quantized rows overflow".into()))?;
+    let packed_cols = usize::try_from(info.shape[1])
+        .map_err(|_| PackError("2-D quantized cols overflow".into()))?;
+    if rows == 0 || packed_cols == 0 {
+        return fail("2-D quantized tensor has an empty dimension");
+    }
+    let (cols, scale_cols, scale_2) = match import.format {
+        ExpertFormat::MxFp8 => (packed_cols, packed_cols.div_ceil(MXFP8_BLOCK_SIZE), 1.0f32),
+        ExpertFormat::NvFp4 => {
+            let cols = packed_cols
+                .checked_mul(2)
+                .ok_or_else(|| PackError("NVFP4 cols overflow".into()))?;
+            let s2 = import
+                .scale_2
+                .ok_or_else(|| PackError("NVFP4 tensor missing _scale_2 companion".into()))?;
+            if !s2.info.dtype.eq_ignore_ascii_case("F32")
+                || !(s2.info.shape.is_empty() || s2.info.shape == [1])
+                || s2.info.size() != 4
+            {
+                return fail(format!(
+                    "NVFP4 _scale_2 must be scalar F32 ([] or [1]), got {} {:?}",
+                    s2.info.dtype, s2.info.shape
+                ));
+            }
+            let mut raw = [0u8; 4];
+            s2.file.read_at(s2.info.start, &mut raw)?;
+            let val = f32::from_le_bytes(raw);
+            if !val.is_finite() {
+                return fail("NVFP4 _scale_2 is not finite");
+            }
+            (cols, cols.div_ceil(NVFP4_BLOCK_SIZE), val)
+        }
+    };
+    let want_scale_shape = [
+        i64::try_from(rows).map_err(|_| PackError("rows overflow".into()))?,
+        i64::try_from(scale_cols).map_err(|_| PackError("scale cols overflow".into()))?,
+    ];
+    if import.scale.info.shape != want_scale_shape {
+        return fail(format!(
+            "{} scale shape {:?} mismatch for [{rows}, {cols}] (want {want_scale_shape:?})",
+            import.format.name(),
+            import.scale.info.shape
+        ));
+    }
+    let want_packed_bytes = (rows as u64)
+        .checked_mul(packed_cols as u64)
+        .ok_or_else(|| PackError("2-D quantized tensor too large".into()))?;
+    if import.packed.info.size() != want_packed_bytes {
+        return fail(format!(
+            "{} packed size mismatch (want {want_packed_bytes} bytes, have {})",
+            import.format.name(),
+            import.packed.info.size()
+        ));
+    }
+    let want_scale_bytes = (rows as u64)
+        .checked_mul(scale_cols as u64)
+        .ok_or_else(|| PackError("2-D quantized tensor too large".into()))?;
+    if import.scale.info.size() != want_scale_bytes {
+        return fail(format!(
+            "{} scale size mismatch (want {want_scale_bytes} bytes, have {})",
+            import.format.name(),
+            import.scale.info.size()
+        ));
+    }
+    let out_row_bytes = (cols as u64)
+        .checked_mul(2)
+        .ok_or_else(|| PackError("2-D quantized tensor too large".into()))?;
+    let total_out_bytes = (rows as u64)
+        .checked_mul(out_row_bytes)
+        .ok_or_else(|| PackError("2-D quantized tensor too large".into()))?;
+    Ok(ValidatedBlockFp2d {
+        rows,
+        cols,
+        packed_cols,
+        scale_cols,
+        scale_2,
+        total_out_bytes,
+    })
+}
+
+const BLOCK_FP_2D_BATCH_BYTES: usize = 16 << 20;
+
+/// Streams one validated rank-2 NVFP4 or MXFP8 tensor as little-endian bf16
+/// rows into `td`, keeping peak buffer memory bounded for wide heads.
+fn stream_dequantise_block_fp_2d(
+    import: &BlockFp2dImport<'_>,
+    spec: &ValidatedBlockFp2d,
+    td: &mut SectionWriter<'_, fs::File>,
+) -> Result<(), PackError> {
+    let out_row_bytes = spec
+        .cols
+        .checked_mul(2)
+        .ok_or_else(|| PackError("2-D quantized row too large".into()))?;
+    let batch_rows = (BLOCK_FP_2D_BATCH_BYTES / out_row_bytes)
+        .max(1)
+        .min(spec.rows);
+    let mut packed_buf = vec![0u8; batch_rows * spec.packed_cols];
+    let mut scale_buf = vec![0u8; batch_rows * spec.scale_cols];
+    let mut out_buf = vec![0u8; batch_rows * out_row_bytes];
+
+    let mut row_start = 0usize;
+    while row_start < spec.rows {
+        let n = (spec.rows - row_start).min(batch_rows);
+        let p_off = (row_start as u64) * (spec.packed_cols as u64);
+        let s_off = (row_start as u64) * (spec.scale_cols as u64);
+        let p_slice = &mut packed_buf[..n * spec.packed_cols];
+        let s_slice = &mut scale_buf[..n * spec.scale_cols];
+        let o_slice = &mut out_buf[..n * out_row_bytes];
+        import
+            .packed
+            .file
+            .read_at(import.packed.info.start + p_off, p_slice)?;
+        import
+            .scale
+            .file
+            .read_at(import.scale.info.start + s_off, s_slice)?;
+        match import.format {
+            ExpertFormat::MxFp8 => {
+                dequantize_mxfp8_2d_to_bf16(p_slice, s_slice, n, spec.cols, o_slice)?;
+            }
+            ExpertFormat::NvFp4 => {
+                dequantize_nvfp4_2d_to_bf16(
+                    p_slice,
+                    s_slice,
+                    spec.scale_2,
+                    n,
+                    spec.packed_cols,
+                    o_slice,
+                )?;
+            }
+        }
+        td.write_all(o_slice)?;
+        row_start += n;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -3370,6 +3653,375 @@ mod tests {
             info_bytes,
             encode_model_info(&expected_info).expect("encode expected model_info")
         );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn generic_2d_nvfp4_and_mxfp8_pack_to_bf16_and_drop_companions() {
+        let dir = std::env::temp_dir().join(format!("mantle-pack-2d-fp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1) Name-agnostic MXFP8: lm_head.weight [2, 35] (non-multiple of 32).
+        let mx_rows = 2usize;
+        let mx_cols = 35usize;
+        let mx_codes: Vec<u8> = (0..mx_rows * mx_cols)
+            .map(|i| match i % 4 {
+                0 => 0x38, // 1.0
+                1 => 0xBC, // -1.5
+                2 => 0x44, // 3.0
+                _ => 0x28, // 0.25
+            })
+            .collect();
+        let mx_scales = vec![127u8, 128, 126, 129]; // 1.0, 2.0, 0.5, 4.0
+
+        // 2) NVFP4 with rank-0 scale_2 ([]): [2, 10] packed -> [2, 20] unpacked.
+        let nv0_rows = 2usize;
+        let nv0_pcols = 10usize;
+        let nv0_cols = nv0_pcols * 2;
+        let mut nv0_codes = vec![0u8; nv0_rows * nv0_pcols];
+        for (i, slot) in nv0_codes.iter_mut().enumerate().take(8) {
+            *slot = (2 * i) as u8 | (((2 * i + 1) as u8) << 4);
+        }
+        nv0_codes[8] = 2 | (13 << 4); // 1.0, -3.0
+        nv0_codes[9] = 6 | (10 << 4); // 4.0, -1.0
+        for i in 0..nv0_pcols {
+            nv0_codes[nv0_pcols + i] = ((i % 7 + 1) as u8) | (((8 + (i % 7 + 1)) as u8) << 4);
+        }
+        let nv0_scales = vec![0x38u8, 0x40, 0x30, 0x48]; // 1.0, 2.0, 0.5, 4.0
+        let nv0_scale2 = 0.25f32;
+
+        // 3) NVFP4 with rank-1 scale_2 ([1]): [1, 8] packed -> [1, 16] unpacked.
+        let nv1_codes: Vec<u8> = (0..8)
+            .map(|i| (2 * i) as u8 | (((2 * i + 1) as u8) << 4))
+            .collect();
+        let nv1_scales = vec![0x40u8]; // 2.0
+        let nv1_scale2 = 0.5f32;
+
+        // 4) Plain BF16 and plain U8 (without companions) must pass through untouched.
+        let plain_bf16 = [1.5f32, -2.0]
+            .into_iter()
+            .flat_map(|v| bf16_from_f32(v).to_le_bytes())
+            .collect::<Vec<u8>>();
+        let plain_u8 = vec![10u8, 20, 30, 40];
+
+        write_st(
+            &dir.join("model.safetensors"),
+            &[
+                (
+                    "lm_head.weight",
+                    "F8_E4M3",
+                    vec![mx_rows as u64, mx_cols as u64],
+                    mx_codes.clone(),
+                ),
+                (
+                    "lm_head.weight_scale",
+                    "U8",
+                    vec![mx_rows as u64, 2],
+                    mx_scales.clone(),
+                ),
+                (
+                    "model.layers.0.mixer.a_proj.weight",
+                    "U8",
+                    vec![nv0_rows as u64, nv0_pcols as u64],
+                    nv0_codes.clone(),
+                ),
+                (
+                    "model.layers.0.mixer.a_proj.weight_scale",
+                    "F8_E4M3",
+                    vec![nv0_rows as u64, 2],
+                    nv0_scales.clone(),
+                ),
+                (
+                    "model.layers.0.mixer.a_proj.weight_scale_2",
+                    "F32",
+                    vec![],
+                    nv0_scale2.to_le_bytes().to_vec(),
+                ),
+                (
+                    "custom.head.proj.weight",
+                    "U8",
+                    vec![1, 8],
+                    nv1_codes.clone(),
+                ),
+                (
+                    "custom.head.proj.weight_scale",
+                    "F8_E4M3",
+                    vec![1, 1],
+                    nv1_scales.clone(),
+                ),
+                (
+                    "custom.head.proj.weight_scale_2",
+                    "F32",
+                    vec![1],
+                    nv1_scale2.to_le_bytes().to_vec(),
+                ),
+                ("model.norm.weight", "BF16", vec![2], plain_bf16),
+                ("raw.flags", "U8", vec![2, 2], plain_u8.clone()),
+            ],
+        );
+
+        let out = dir.join("out.mcf");
+        pack(&processor_test_opts(&dir, out.clone())).expect("pack 2-D nvfp4/mxfp8");
+
+        let mapped = mcf::File::map(&out).expect("map");
+        let report = mcf::verify_container(&mapped, mcf::VerifyMode::Full).expect("verify");
+        assert_eq!(report.status, mcf::IntegrityStatus::VerifiedFull);
+
+        let mf = mantle_engine::model::ModelFile::map(&out).expect("model file");
+        assert_eq!(mf.tensor_count(), 5);
+        for dropped in [
+            "lm_head.weight_scale",
+            "model.layers.0.mixer.a_proj.weight_scale",
+            "model.layers.0.mixer.a_proj.weight_scale_2",
+            "custom.head.proj.weight_scale",
+            "custom.head.proj.weight_scale_2",
+        ] {
+            assert!(
+                mf.tensor(dropped).is_none(),
+                "companion {dropped} must be skipped"
+            );
+        }
+
+        // Plain U8 stays U8 untouched.
+        assert_eq!(mf.tensor("raw.flags").unwrap().dtype, DType::U8);
+        assert_eq!(mf.bytes("raw.flags").unwrap(), plain_u8.as_slice());
+
+        let read_bf16_vec = |name: &str| -> Vec<f32> {
+            mf.bytes(name)
+                .unwrap()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| bf16_to_f32(u16::from_le_bytes(*b)))
+                .collect()
+        };
+
+        // Check MXFP8 values + wrong-scale discrimination.
+        let lm = mf.tensor("lm_head.weight").unwrap();
+        assert_eq!(lm.dtype, DType::BF16);
+        assert_eq!(lm.shape, vec![mx_rows, mx_cols]);
+        let lm_vals = read_bf16_vec("lm_head.weight");
+        let mut mx_wrong_scale_err = 0.0f32;
+        for r in 0..mx_rows {
+            for c in 0..mx_cols {
+                let q = mcf::e4m3_to_f32(mx_codes[r * mx_cols + c]);
+                let blk = c / MXFP8_BLOCK_SIZE;
+                let want = bf16_to_f32(bf16_from_f32(q * mcf::e8m0_to_f32(mx_scales[r * 2 + blk])));
+                let wrong = q * mcf::e8m0_to_f32(mx_scales[r * 2 + (1 - blk)]);
+                assert_eq!(
+                    lm_vals[r * mx_cols + c].to_bits(),
+                    want.to_bits(),
+                    "mx r{r} c{c}"
+                );
+                mx_wrong_scale_err =
+                    mx_wrong_scale_err.max((lm_vals[r * mx_cols + c] - wrong).abs());
+            }
+        }
+        assert!(mx_wrong_scale_err > 1.0, "MXFP8 scale discrimination");
+
+        // Check NVFP4 (shape []) values + wrong nibble order & wrong scale_2 discrimination.
+        let nv0 = mf.tensor("model.layers.0.mixer.a_proj.weight").unwrap();
+        assert_eq!(nv0.dtype, DType::BF16);
+        assert_eq!(nv0.shape, vec![nv0_rows, nv0_cols]);
+        let nv0_vals = read_bf16_vec("model.layers.0.mixer.a_proj.weight");
+        let mut swapped_nibble_err = 0.0f32;
+        let mut missing_scale2_err = 0.0f32;
+        for r in 0..nv0_rows {
+            for c in 0..nv0_cols {
+                let byte = nv0_codes[r * nv0_pcols + c / 2];
+                let code = if c % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                let swapped = if c % 2 == 0 { byte >> 4 } else { byte & 0x0F };
+                let s = mcf::e4m3_to_f32(nv0_scales[r * 2 + c / NVFP4_BLOCK_SIZE]);
+                let want = bf16_to_f32(bf16_from_f32(
+                    mcf::E2M1_VALUES[usize::from(code)] * s * nv0_scale2,
+                ));
+                let got = nv0_vals[r * nv0_cols + c];
+                assert_eq!(got.to_bits(), want.to_bits(), "nv0 r{r} c{c}");
+                swapped_nibble_err = swapped_nibble_err
+                    .max((got - mcf::E2M1_VALUES[usize::from(swapped)] * s * nv0_scale2).abs());
+                missing_scale2_err =
+                    missing_scale2_err.max((got - mcf::E2M1_VALUES[usize::from(code)] * s).abs());
+            }
+        }
+        assert!(swapped_nibble_err > 1.0, "NVFP4 nibble discrimination");
+        assert!(missing_scale2_err > 1.0, "NVFP4 scale_2 discrimination");
+
+        // Check NVFP4 (shape [1]).
+        let nv1 = mf.tensor("custom.head.proj.weight").unwrap();
+        assert_eq!(nv1.dtype, DType::BF16);
+        assert_eq!(nv1.shape, vec![1, 16]);
+        let nv1_vals = read_bf16_vec("custom.head.proj.weight");
+        for (c, &want_code) in mcf::E2M1_VALUES.iter().enumerate() {
+            // scale = 2.0, scale_2 = 0.5 -> net scale 1.0.
+            let want = bf16_to_f32(bf16_from_f32(want_code * 2.0 * nv1_scale2));
+            assert_eq!(nv1_vals[c].to_bits(), want.to_bits(), "nv1 c{c}");
+        }
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn generic_2d_nvfp4_and_mxfp8_reject_malformed_companions() {
+        let root = std::env::temp_dir().join(format!("mantle-pack-2d-bad-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let run_case = |tag: &str, tensors: &[(&str, &str, Vec<u64>, Vec<u8>)]| -> String {
+            let dir = root.join(tag);
+            fs::create_dir_all(&dir).unwrap();
+            write_st(&dir.join("model.safetensors"), tensors);
+            pack(&processor_test_opts(&dir, dir.join("out.mcf")))
+                .expect_err(&format!("{tag} must fail"))
+                .to_string()
+        };
+
+        // Bad MXFP8 scale shape.
+        let err = run_case(
+            "mx-scale-shape",
+            &[
+                ("w", "F8_E4M3", vec![2, 32], vec![0x38; 64]),
+                ("w_scale", "U8", vec![2, 3], vec![127; 6]),
+            ],
+        );
+        assert!(err.contains("MXFP8 scale shape"), "{err}");
+
+        // Bad NVFP4 scale shape.
+        let err = run_case(
+            "nv-scale-shape",
+            &[
+                ("w", "U8", vec![2, 8], vec![0; 16]),
+                ("w_scale", "F8_E4M3", vec![2, 2], vec![0x38; 4]),
+                ("w_scale_2", "F32", vec![], 1.0f32.to_le_bytes().to_vec()),
+            ],
+        );
+        assert!(err.contains("NVFP4 scale shape"), "{err}");
+
+        // Non-scalar NVFP4 scale_2 ([2]).
+        let err = run_case(
+            "nv-scale2-vec",
+            &[
+                ("w", "U8", vec![1, 8], vec![0; 8]),
+                ("w_scale", "F8_E4M3", vec![1, 1], vec![0x38]),
+                (
+                    "w_scale_2",
+                    "F32",
+                    vec![2],
+                    [1.0f32, 2.0]
+                        .into_iter()
+                        .flat_map(f32::to_le_bytes)
+                        .collect(),
+                ),
+            ],
+        );
+        assert!(err.contains("_scale_2 must be scalar F32"), "{err}");
+
+        // Non-finite NVFP4 scale_2 (NaN).
+        let err = run_case(
+            "nv-scale2-nan",
+            &[
+                ("w", "U8", vec![1, 8], vec![0; 8]),
+                ("w_scale", "F8_E4M3", vec![1, 1], vec![0x38]),
+                ("w_scale_2", "F32", vec![], f32::NAN.to_le_bytes().to_vec()),
+            ],
+        );
+        assert!(err.contains("not finite"), "{err}");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn generic_2d_coexists_with_rank3_inkling_experts() {
+        let dir =
+            std::env::temp_dir().join(format!("mantle-pack-2d-inkling-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let exp_name = "model.layers.0.mlp.experts.w2_weight";
+        let expert_like_2d = "model.layers.1.mlp.experts.0.w2_weight";
+        let dense_nv = "model.layers.2.self_attn.q_proj.weight";
+
+        write_st(
+            &dir.join("model.safetensors"),
+            &[
+                // Rank-3 Inkling NVFP4 stacked expert -> packed natively as mcf::NVFP4 (v1.3).
+                (exp_name, "U8", vec![1, 1, 8], vec![0x22; 8]),
+                (
+                    &format!("{exp_name}_scale"),
+                    "F8_E4M3",
+                    vec![1, 1, 1],
+                    vec![0x38],
+                ),
+                (
+                    &format!("{exp_name}_amax"),
+                    "F32",
+                    vec![1],
+                    2.0f32.to_le_bytes().to_vec(),
+                ),
+                (
+                    &format!("{exp_name}_outer_scale_denominator"),
+                    "F32",
+                    vec![1],
+                    1.0f32.to_le_bytes().to_vec(),
+                ),
+                // Rank-2 MXFP8 even under an `.mlp.experts.*.w2_weight` name -> dequantised to BF16.
+                (expert_like_2d, "F8_E4M3", vec![1, 32], vec![0x38; 32]),
+                (
+                    &format!("{expert_like_2d}_scale"),
+                    "U8",
+                    vec![1, 1],
+                    vec![128],
+                ),
+                // Rank-2 NVFP4 -> dequantised to BF16.
+                (dense_nv, "U8", vec![1, 8], vec![0x22; 8]),
+                (
+                    &format!("{dense_nv}_scale"),
+                    "F8_E4M3",
+                    vec![1, 1],
+                    vec![0x38],
+                ),
+                (
+                    &format!("{dense_nv}_scale_2"),
+                    "F32",
+                    vec![],
+                    3.0f32.to_le_bytes().to_vec(),
+                ),
+            ],
+        );
+
+        let out = dir.join("mixed.mcf");
+        pack(&processor_test_opts(&dir, out.clone())).expect("pack mixed rank-3 and rank-2");
+
+        let mapped = mcf::File::map(&out).expect("map");
+        assert_eq!(mapped.header().minor, 3);
+        let mf = mantle_engine::model::ModelFile::map(&out).expect("model file");
+        assert_eq!(mf.tensor_count(), 3);
+        assert_eq!(mf.tensor(exp_name).unwrap().dtype, mcf::NVFP4);
+        assert_eq!(mf.tensor(exp_name).unwrap().shape, vec![1, 1, 16]);
+        assert_eq!(mf.tensor(expert_like_2d).unwrap().dtype, DType::BF16);
+        assert_eq!(mf.tensor(expert_like_2d).unwrap().shape, vec![1, 32]);
+        assert_eq!(mf.tensor(dense_nv).unwrap().dtype, DType::BF16);
+        assert_eq!(mf.tensor(dense_nv).unwrap().shape, vec![1, 16]);
+
+        let mx_vals: Vec<f32> = mf
+            .bytes(expert_like_2d)
+            .unwrap()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| bf16_to_f32(u16::from_le_bytes(*b)))
+            .collect();
+        assert!(mx_vals.iter().all(|&v| v == 2.0));
+
+        let nv_vals: Vec<f32> = mf
+            .bytes(dense_nv)
+            .unwrap()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| bf16_to_f32(u16::from_le_bytes(*b)))
+            .collect();
+        assert!(nv_vals.iter().all(|&v| v == 3.0));
 
         fs::remove_dir_all(&dir).ok();
     }
