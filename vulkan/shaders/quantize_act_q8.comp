@@ -2,7 +2,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
 // Quantizes [M, cols] f32 activations into per-32-element Q8 blocks:
-//   xq: [M, blocks_per_row, 8] uint (32 x i8 packed little-endian)
+//   xq: [M, blocks_per_row, 8] uint (32 x i8 packed four per uint)
 //   xs: [M, blocks_per_row] float (absmax / 127.0)
 // mode == 0: sequential order
 // mode == 1: pair order (16 even elements in u0..u3, 16 odd in u4..u7)

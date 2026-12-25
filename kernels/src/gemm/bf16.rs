@@ -20,7 +20,7 @@ use rayon::prelude::*;
 /// Largest activation batch `matmat_bf16` accepts.
 pub const SMALL_BATCH_MAX_ROWS: usize = 16;
 
-/// A BF16 weight matrix. `raw` holds little-endian BF16 bit patterns with
+/// A BF16 weight matrix. `raw` holds BF16 bit patterns with
 /// `stride` elements between row starts.
 #[derive(Clone, Copy, Debug)]
 pub struct Bf16Mat<'a> {

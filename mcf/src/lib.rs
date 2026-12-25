@@ -19,7 +19,7 @@
 //!   valid UTF-8. Raw bytes are available through [`TensorIndex::name_bytes`].
 //! - Arithmetic on table offsets, name ranges, and payload geometry is checked
 //!   against overflow.
-//! - `QuantInfo` records are decoded explicitly from little-endian bytes.
+//! - `QuantInfo` records are decoded explicitly from bytes.
 //! - The q*/k*/gq*/uq* encoders split independent rows into contiguous chunks
 //!   across rayon's global pool. Rows write disjoint regions, so the payload is
 //!   byte-identical at any worker count.
@@ -27,6 +27,13 @@
 //!   [`ExtrasValue`] enum; callers range-check values before converting to
 //!   `U32`/`F32`.
 //! - [`File::section_data`] returns `Result` on an out-of-range section.
+
+// Hot paths reinterpret raw payload bytes in place, so a big-endian target is
+// rejected at compile time instead of falling back at every call site.
+const _: () = assert!(
+    cfg!(target_endian = "little"),
+    "Mantle requires a little-endian target"
+);
 
 mod aq;
 mod audio_tokenizer;

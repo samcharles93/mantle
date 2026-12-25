@@ -2,7 +2,7 @@
 //!
 //! `greedy_dump <model.mcf> <out.bin> [ids]` runs a fixed eight-token prompt
 //! (or the comma-separated `ids` when given) and `STEPS` greedy steps, then
-//! writes the prompt ids, the chosen ids and every logit row (f32 little-endian)
+//! writes the prompt ids, the chosen ids and every logit row (f32)
 //! to `<out.bin>`.
 //!
 //! `greedy_dump compare <a.bin> <b.bin>` reports whether the ids match and the

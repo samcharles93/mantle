@@ -38,7 +38,7 @@ fn read_chunks<const N: usize>(path: &Path) -> Vec<[u8; N]> {
     chunks.to_vec()
 }
 
-/// Read little-endian `f32` values.
+/// Read `f32` values.
 pub fn read_f32(path: &Path) -> Vec<f32> {
     read_chunks::<4>(path)
         .into_iter()
@@ -46,7 +46,7 @@ pub fn read_f32(path: &Path) -> Vec<f32> {
         .collect()
 }
 
-/// Read little-endian `f64` values.
+/// Read `f64` values.
 pub fn read_f64(path: &Path) -> Vec<f64> {
     read_chunks::<8>(path)
         .into_iter()
@@ -54,7 +54,7 @@ pub fn read_f64(path: &Path) -> Vec<f64> {
         .collect()
 }
 
-/// Read little-endian `u16` values.
+/// Read `u16` values.
 pub fn read_u16(path: &Path) -> Vec<u16> {
     read_chunks::<2>(path)
         .into_iter()
@@ -62,7 +62,7 @@ pub fn read_u16(path: &Path) -> Vec<u16> {
         .collect()
 }
 
-/// Read little-endian `i32` values.
+/// Read `i32` values.
 pub fn read_i32(path: &Path) -> Vec<i32> {
     read_chunks::<4>(path)
         .into_iter()

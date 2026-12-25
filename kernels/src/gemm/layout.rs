@@ -343,7 +343,7 @@ pub fn packed4_row_scales(layout: &QuantLayout, raw: &[u8], row: usize, out: &mu
 pub struct GroupedRegions<'a> {
     /// `rows * data_bytes_per_row` packed code bytes.
     pub data: &'a [u8],
-    /// `rows * groups_per_row` little-endian bf16 scales.
+    /// `rows * groups_per_row` bf16 scales.
     pub scales: &'a [u8],
     pub groups_per_row: usize,
     /// Blocks sharing one scale; a power of two, so a block's group is a shift.

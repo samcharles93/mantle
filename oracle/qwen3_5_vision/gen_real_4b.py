@@ -11,7 +11,7 @@ Run with:
     /work/models/ref-venv-qwen35/bin/python -I oracle/qwen3_5_vision/gen_real_4b.py
 
 Outputs:
-  - `testdata/vision/qwen35_4b_100x70_feats.f32` (little-endian f32 [70, 2560])
+  - `testdata/vision/qwen35_4b_100x70_feats.f32` (f32 [70, 2560])
   - `testdata/vision/qwen35_4b_reference.json`
 
 Why pure-stdlib PNG decoding and `torch.nn.functional.interpolate`:

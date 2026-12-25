@@ -24,7 +24,7 @@ pub const BLOCK: usize = 32;
 pub struct QuantOutputs<'a> {
     /// Element-order int8 values, `blocks * 32`.
     pub q8: Option<&'a mut [i8]>,
-    /// Element-order int8 values packed four per little-endian int32,
+    /// Element-order int8 values packed four per int32,
     /// `blocks * 8`.
     pub q32: Option<&'a mut [i32]>,
     /// Element-order values widened to int16, `blocks * 32`.
@@ -427,7 +427,7 @@ mod avx2 {
                     _mm256_storeu_si256(out.add(base).cast::<__m256i>(), elem);
                 }
                 if let Some(out) = q32_ptr {
-                    // Little-endian x86_64: four consecutive i8 bytes equal the
+                    // x86_64: four consecutive i8 bytes equal the
                     // packed i32 layout in `write_block`.
                     _mm256_storeu_si256(out.add(b * 8).cast::<__m256i>(), elem);
                 }

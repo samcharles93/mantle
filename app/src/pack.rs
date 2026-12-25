@@ -1833,7 +1833,7 @@ fn is_expert_companion(st: &SafetensorsModel, name: &str) -> bool {
         })
 }
 
-/// Dequantises one stacked expert tensor to little-endian bf16 bytes.
+/// Dequantises one stacked expert tensor to bf16 bytes.
 fn dequantise_expert(import: &ExpertImport<'_>) -> Result<(DType, Vec<u64>, Vec<u8>), PackError> {
     let info = &import.packed.info;
     if info.shape.len() != 3 {

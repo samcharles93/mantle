@@ -15,8 +15,8 @@ pub const fn bf16_to_f32(bits: u16) -> f32 {
 
 /// `dst[r] = dot(raw_row_r, x)` for every row in `dst`.
 ///
-/// `raw` holds BF16 bit patterns packed as `u16` (the caller has already
-/// validated native little-endian), `stride` is the element distance between
+/// `raw` holds BF16 bit patterns packed as `u16`, `stride` is the element
+/// distance between
 /// consecutive row starts, and `cols` is the number of useful elements in each
 /// row.
 ///

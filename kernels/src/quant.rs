@@ -478,7 +478,7 @@ pub fn dot_k6_blocks(data: &[u8], x: &[i16], out: &mut [i32]) {
 pub const NQ4_BLOCK_BYTES: usize = 16;
 
 /// Row `r`'s bf16 group scale for block `b`, widened (exact, and the value
-/// the int8 cache stores), from little-endian scale bytes. Group sizes are
+/// the int8 cache stores), from scale bytes. Group sizes are
 /// powers of two, so the group is a shift of the block index.
 #[inline]
 fn group_scale(
@@ -495,8 +495,8 @@ fn group_scale(
 
 /// On-disk `nq4-*` weight view: `rows * blocks_per_row * 16` index bytes
 /// (the even element in the low nibble) and one bf16 scale per group of
-/// `blocks_per_group` blocks, `groups_per_row` to a row, as little-endian
-/// bytes so the view needs no alignment.
+/// `blocks_per_group` blocks, `groups_per_row` to a row, as bytes so the
+/// view needs no alignment.
 #[derive(Clone, Copy, Debug)]
 pub struct Nq4Weights<'a> {
     pub data: &'a [u8],
@@ -979,8 +979,8 @@ pub fn decode_nq4_row(
 
 /// On-disk `tq-*` weight view: `rows * supers_per_row * 52` bytes of ternary
 /// super-blocks (256 elements in 52 bytes) and one bf16 scale per group of
-/// `blocks_per_group` blocks, `groups_per_row` to a row, as little-endian
-/// bytes so the view needs no alignment.
+/// `blocks_per_group` blocks, `groups_per_row` to a row, as bytes so the
+/// view needs no alignment.
 #[derive(Clone, Copy, Debug)]
 pub struct TqWeights<'a> {
     pub data: &'a [u8],
@@ -1180,7 +1180,7 @@ pub fn decode_tq_row(
 
 /// On-disk `tc2`/`tc3` trellis weight view: `rows * blocks64_per_row *
 /// block64_bytes` cyclic trellis bytes in block-64 RHT coordinates, plus
-/// little-endian bf16 scales per group of `64` or `128` columns.
+/// bf16 scales per group of `64` or `128` columns.
 #[derive(Clone, Copy, Debug)]
 pub struct TcWeights<'a> {
     pub data: &'a [u8],
@@ -1354,9 +1354,9 @@ pub fn matvec_tc(
 #[derive(Clone, Copy, Debug)]
 pub struct Aq4Weights<'a> {
     pub form: mcf::AqForm,
-    /// Little-endian binary16 scales, `groups_per_row` per row.
+    /// Binary16 scales, `groups_per_row` per row.
     pub scales: &'a [u8],
-    /// Little-endian binary16 offsets (`aq4-256`) or minimums (`aq4m-32`).
+    /// Binary16 offsets (`aq4-256`) or minimums (`aq4m-32`).
     pub bias: &'a [u8],
     /// Packed codes, `blocks_per_row * 16` bytes per row.
     pub data: &'a [u8],

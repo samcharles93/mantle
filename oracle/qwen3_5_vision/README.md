@@ -111,7 +111,7 @@ H=70):
 - Resized: `(H=224, W=320)` (`byte-exact` match with `lfm3vl_resized_100x70.u8`)
 - `grid_thw`: `[[1, 14, 20]]` (note `[T, H, W]` order: 14 patch rows, 20 patch
   cols -> `7x10 = 70` merged image tokens)
-- `testdata/vision/qwen35_4b_100x70_feats.f32`: 716,800 B, little-endian f32
+- `testdata/vision/qwen35_4b_100x70_feats.f32`: 716,800 B, f32
   `[70, 2560]`, all finite (`min=-1.3295`, `max=6.8185`, `mean=0.0033`,
   `std=0.1517`)
 - `testdata/vision/qwen35_4b_reference.json`: 10,698 B, `89` prompt tokens,

@@ -56,7 +56,7 @@ impl Header {
         })
     }
 
-    /// Encodes the header to its 40-byte little-endian representation.
+    /// Encodes the header to its 40-byte representation.
     pub fn encode(&self) -> [u8; HEADER_SIZE] {
         let mut out = [0u8; HEADER_SIZE];
         out[0..4].copy_from_slice(&self.magic);

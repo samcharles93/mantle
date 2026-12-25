@@ -762,7 +762,7 @@ fn pack_b_tile_wt(
         "packBTileWT exceeds max tile size"
     );
     #[cfg(target_arch = "x86_64")]
-    if cpu::features().avx2 && cfg!(target_endian = "little") {
+    if cpu::features().avx2 {
         match w {
             WeightRef::F32(m) => {
                 // SAFETY: avx2 detected; bounds checked inside `pack_b_wt_f32`.
@@ -775,7 +775,7 @@ fn pack_b_tile_wt(
                 raw,
                 ..
             } => {
-                // SAFETY: avx2 + little-endian checked; bounds checked inside `pack_b_wt_bf16`.
+                // SAFETY: avx2 detected; bounds checked inside `pack_b_wt_bf16`.
                 unsafe { avx2::pack_b_wt_bf16(dst, raw, *stride, k0, k_inner, j0, width) };
                 return;
             }
@@ -953,7 +953,7 @@ mod avx2 {
         assert!(raw.len() >= need_bytes && dst.len() >= k_inner * width);
         let j8 = width & !7;
         let k8 = k_inner & !7;
-        // SAFETY: `need_bytes` and `dst` lengths checked above; host is little-endian.
+        // SAFETY: `need_bytes` and `dst` lengths checked above.
         unsafe {
             let rp = raw.as_ptr();
             let dp = dst.as_mut_ptr();

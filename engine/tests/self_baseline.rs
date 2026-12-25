@@ -47,7 +47,7 @@ fn baseline_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(BASELINE)
 }
 
-/// FNV-1a over the little-endian bytes of every logit's bits. Order-sensitive
+/// FNV-1a over the bytes of every logit's bits. Order-sensitive
 /// and cheap, which is all a change detector needs.
 fn logits_hash(values: &[f32]) -> String {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;

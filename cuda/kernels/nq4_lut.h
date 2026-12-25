@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-// nq4 level table (mcf::NQ4_LEVELS) packed as four little-endian words of four
+// nq4 level table (mcf::NQ4_LEVELS) packed as four words of four
 // int8 levels each. A device test runs every (code, position) pair against the
 // host table, so a drift between the two fails there.
 #define NQ4_LUT_W0 0xBFAD9881u

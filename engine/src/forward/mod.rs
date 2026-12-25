@@ -8928,11 +8928,11 @@ unsafe fn mxfp8_matmat_rows_avx2(
     }
 }
 
-/// Borrow a little-endian u16 payload: even length and a two-byte-aligned
+/// Borrow a u16 payload: even length and a two-byte-aligned
 /// pointer. MCF aligns tensor payloads, so the byte-wise fallback below is
 /// defensive rather than used.
 fn bytes_as_u16(raw: &[u8]) -> Option<&[u16]> {
-    if cfg!(target_endian = "big") || raw.is_empty() || !raw.len().is_multiple_of(2) {
+    if raw.is_empty() || !raw.len().is_multiple_of(2) {
         return None;
     }
     if !(raw.as_ptr() as usize).is_multiple_of(2) {
@@ -9116,11 +9116,11 @@ pub(crate) fn quant_mat_for_batch(weight: &Weight) -> QuantMat<'_> {
     }
 }
 
-/// Borrow a little-endian f32 payload, mirroring `bytes_as_u16`. MCF aligns
+/// Borrow a f32 payload, mirroring `bytes_as_u16`. MCF aligns
 /// tensor payloads to at least four bytes, so the alignment check is
 /// validation-first rather than an assumption.
 pub(crate) fn bytes_as_f32(raw: &[u8]) -> Option<&[f32]> {
-    if cfg!(target_endian = "big") || raw.is_empty() || !raw.len().is_multiple_of(4) {
+    if raw.is_empty() || !raw.len().is_multiple_of(4) {
         return None;
     }
     if !(raw.as_ptr() as usize).is_multiple_of(4) {

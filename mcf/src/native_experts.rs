@@ -264,7 +264,7 @@ pub(crate) fn expected_len(format: ExpertFormat, shape: &[u64]) -> Result<usize>
     usize::try_from(total).map_err(|_| err("mcf: expert tensor too large"))
 }
 
-/// Dequantises a native payload to little-endian bf16 bytes, exact in f32.
+/// Dequantises a native payload to bf16 bytes, exact in f32.
 pub fn decode_to_bf16(payload: &[u8], layout: &NativeExpertLayout, out: &mut [u8]) -> Result<()> {
     if payload.len() as u64 != layout.total_bytes {
         return Err(err("mcf: native expert payload size mismatch"));

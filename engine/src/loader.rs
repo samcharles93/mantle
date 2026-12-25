@@ -3724,7 +3724,7 @@ fn load_stream_mixer(
     })
 }
 
-/// A little-endian I64 buffer, such as the n-gram hash parameters.
+/// An I64 buffer, such as the n-gram hash parameters.
 fn load_i64s(model: &ModelFile, name: &str, want: usize) -> Result<Vec<i64>, LoadError> {
     let entry = model.tensor(name).ok_or_else(|| LoadError::MissingTensor {
         name: name.to_string(),

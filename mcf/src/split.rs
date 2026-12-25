@@ -64,7 +64,7 @@ impl SplitManifest {
         self.flags & SPLIT_MANIFEST_FLAG_PRIMARY != 0
     }
 
-    /// Parses and validates a `SplitManifest` payload from little-endian bytes.
+    /// Parses and validates a `SplitManifest` payload from bytes.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < SPLIT_MANIFEST_HEADER_SIZE {
             return Err(McfError::Corrupt("split manifest header truncated"));
@@ -220,13 +220,13 @@ impl SplitManifest {
         })
     }
 
-    /// Encodes this manifest into its little-endian `0x0005` section payload.
+    /// Encodes this manifest into its `0x0005` section payload.
     pub fn encode(&self) -> Result<Vec<u8>> {
         encode_split_manifest(self)
     }
 }
 
-/// Encodes a [`SplitManifest`] into its little-endian binary representation.
+/// Encodes a [`SplitManifest`] into its binary representation.
 pub fn encode_split_manifest(manifest: &SplitManifest) -> Result<Vec<u8>> {
     if manifest.version != SPLIT_MANIFEST_VERSION {
         return Err(McfError::InvalidInput(

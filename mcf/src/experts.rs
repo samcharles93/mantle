@@ -68,7 +68,7 @@ pub struct ExpertTensor<'a> {
     pub packed_cols: usize,
 }
 
-/// Dequantises a stacked expert tensor into little-endian bf16 bytes.
+/// Dequantises a stacked expert tensor into bf16 bytes.
 ///
 /// `out` must hold `experts * rows * cols * 2` bytes, `cols` coming from
 /// [`ExpertFormat::columns`].

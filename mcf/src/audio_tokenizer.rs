@@ -3,7 +3,7 @@
 use crate::error::{McfError, Result};
 use crate::le;
 
-/// `"ATK1"` in little-endian byte order.
+/// `"ATK1"` magic.
 pub const AUDIO_TOKENIZER_MAGIC: u32 = 0x314B_5441;
 /// Payload version understood by this crate.
 pub const AUDIO_TOKENIZER_VERSION: u32 = 1;

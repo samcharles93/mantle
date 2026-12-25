@@ -4,8 +4,7 @@
 //! quantized linear layer as three tensors:
 //!
 //! - `<module>.weight_packed`: int32 `[rows, ceil(cols*b/32)]`, codes offset by
-//!   `2^(b-1)` to unsigned and packed densely LSB first along each row, words
-//!   little-endian;
+//!   `2^(b-1)` to unsigned and packed densely LSB first along each row;
 //! - `<module>.weight_scale`: float `[rows, ceil(cols/G)]`;
 //! - `<module>.weight_shape`: int `[2] = (rows, cols)`.
 //!
@@ -170,7 +169,7 @@ pub fn compressed_tensors_module(name: &str) -> Option<(&str, bool)> {
 /// The raw parts of one quantized module.
 #[derive(Clone, Copy, Debug)]
 pub struct CompressedTensorsTensor<'a> {
-    /// Little-endian int32 words.
+    /// Int32 words.
     pub packed: &'a [u8],
     pub packed_cols: usize,
     pub scale: &'a [u8],
@@ -251,7 +250,7 @@ pub fn transcode_compressed_tensors(
         let row = &t.packed[r * row_bytes..(r + 1) * row_bytes];
         for c in 0..t.cols {
             let bit = c * bits;
-            // Words are little-endian, so the row is an LSB-first bit stream.
+            // The row is an LSB-first bit stream.
             let mut u = 0u32;
             for i in 0..bits {
                 let p = bit + i;

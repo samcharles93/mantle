@@ -94,7 +94,7 @@ fn valid_cache<'a>(w: &QuantMat<'a>) -> Option<QuantCacheRef<'a>> {
 enum BlockScales<'a> {
     /// The resident cache's widened scales.
     F32(&'a [f32]),
-    /// Raw `q8` scales as stored on disk (IEEE half, little-endian).
+    /// Raw `q8` scales as stored on disk (IEEE half).
     F16(&'a [u16]),
 }
 
@@ -127,9 +127,9 @@ impl Int8Weights<'_> {
 /// f16 scales, then `rows*blocks*32` int8 at `data_off`, which is the cache's
 /// element order with half-width scales, so no copy is needed. `None` unless
 /// the layout validates, every row is whole blocks, the scale region is
-/// 2-byte aligned and the host is little-endian.
+/// 2-byte aligned.
 fn raw_q8<'a>(w: &QuantMat<'a>) -> Option<Int8Weights<'a>> {
-    if w.dtype != DType::Q8 || cfg!(target_endian = "big") || !w.cols.is_multiple_of(32) {
+    if w.dtype != DType::Q8 || !w.cols.is_multiple_of(32) {
         return None;
     }
     let layout = quant_layout(w.rows, w.cols, w.dtype, w.raw.len()).ok()?;
@@ -152,8 +152,7 @@ fn raw_q8<'a>(w: &QuantMat<'a>) -> Option<Int8Weights<'a>> {
         return None;
     }
     // SAFETY: every byte is a valid i8; the u16 view is whole elements, the
-    // pointer was checked for 2-byte alignment, the host is little-endian (so
-    // the native value is the on-disk value), and both views borrow `w.raw`
+    // pointer was checked for 2-byte alignment, and both views borrow `w.raw`
     // immutably for its lifetime.
     let (q, scales) = unsafe {
         (
@@ -215,7 +214,7 @@ impl<'a> SignedWeights<'a> {
 /// Raw `k6` payload viewed in place: `rows * blocks * 24` packed bytes,
 /// `f16` super-scales (`1` per `8` blocks), and `u6` sub-scales (`1` per block).
 fn raw_k6<'a>(w: &QuantMat<'a>) -> Option<K6Weights<'a>> {
-    if w.dtype != DType::K6 || cfg!(target_endian = "big") || !w.cols.is_multiple_of(32) {
+    if w.dtype != DType::K6 || !w.cols.is_multiple_of(32) {
         return None;
     }
     let layout = quant_layout(w.rows, w.cols, w.dtype, w.raw.len()).ok()?;
@@ -242,8 +241,8 @@ fn raw_k6<'a>(w: &QuantMat<'a>) -> Option<K6Weights<'a>> {
     {
         return None;
     }
-    // SAFETY: `scale_bytes` is 2-byte aligned, little-endian host matches on-disk
-    // u16, and all slices borrow `w.raw` immutably.
+    // SAFETY: `scale_bytes` is 2-byte aligned and all slices borrow `w.raw`
+    // immutably.
     let super_scales = unsafe {
         std::slice::from_raw_parts(scale_bytes.as_ptr().cast::<u16>(), scale_bytes.len() / 2)
     };
