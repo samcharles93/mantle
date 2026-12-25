@@ -251,58 +251,61 @@ impl CommandRecorder {
         Ok(())
     }
 
-    /// Inserts a compute-to-compute memory barrier (SHADER_WRITE -> SHADER_READ).
-    pub fn barrier(&self, dev: &VulkanDevice) {
+    fn pipeline_barrier(
+        &self,
+        dev: &VulkanDevice,
+        src_stage: vk::PipelineStageFlags,
+        dst_stage: vk::PipelineStageFlags,
+        src_access: vk::AccessFlags,
+        dst_access: vk::AccessFlags,
+    ) {
         let barrier = [vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+            .src_access_mask(src_access)
+            .dst_access_mask(dst_access)];
         unsafe {
             dev.device.cmd_pipeline_barrier(
                 self.cb,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
+                src_stage,
+                dst_stage,
                 vk::DependencyFlags::empty(),
                 &barrier,
                 &[],
                 &[],
             );
         }
+    }
+
+    /// Inserts a compute-to-compute memory barrier (SHADER_WRITE -> SHADER_READ).
+    pub fn barrier(&self, dev: &VulkanDevice) {
+        self.pipeline_barrier(
+            dev,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::AccessFlags::SHADER_WRITE,
+            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+        );
     }
 
     /// Inserts a transfer-write to compute-read/write barrier.
     pub fn transfer_to_compute_barrier(&self, dev: &VulkanDevice) {
-        let barrier = [vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
-        unsafe {
-            dev.device.cmd_pipeline_barrier(
-                self.cb,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::DependencyFlags::empty(),
-                &barrier,
-                &[],
-                &[],
-            );
-        }
+        self.pipeline_barrier(
+            dev,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+        );
     }
 
     /// Inserts a compute-write to transfer-read barrier.
     pub fn compute_to_transfer_barrier(&self, dev: &VulkanDevice) {
-        let barrier = [vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
-        unsafe {
-            dev.device.cmd_pipeline_barrier(
-                self.cb,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &barrier,
-                &[],
-                &[],
-            );
-        }
+        self.pipeline_barrier(
+            dev,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::AccessFlags::SHADER_WRITE,
+            vk::AccessFlags::TRANSFER_READ,
+        );
     }
 
     /// Copies `min(src.size, dst.size)` bytes between two buffer slices.

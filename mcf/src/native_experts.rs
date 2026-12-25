@@ -264,8 +264,12 @@ pub(crate) fn expected_len(format: ExpertFormat, shape: &[u64]) -> Result<usize>
     usize::try_from(total).map_err(|_| err("mcf: expert tensor too large"))
 }
 
-/// Dequantises a native payload to little-endian bf16 bytes, exact in f32.
-pub fn decode_to_bf16(payload: &[u8], layout: &NativeExpertLayout, out: &mut [u8]) -> Result<()> {
+fn decode_with<T>(
+    payload: &[u8],
+    layout: &NativeExpertLayout,
+    out: &mut [T],
+    decode: fn(&ExpertTensor<'_>, &mut [T]) -> Result<()>,
+) -> Result<()> {
     if payload.len() as u64 != layout.total_bytes {
         return Err(err("mcf: native expert payload size mismatch"));
     }
@@ -296,41 +300,17 @@ pub fn decode_to_bf16(payload: &[u8], layout: &NativeExpertLayout, out: &mut [u8
             ExpertFormat::MxFp8 => layout.cols,
         },
     };
-    dequantize_experts_to_bf16(&tensor, out)
+    decode(&tensor, out)
+}
+
+/// Dequantises a native payload to little-endian bf16 bytes, exact in f32.
+pub fn decode_to_bf16(payload: &[u8], layout: &NativeExpertLayout, out: &mut [u8]) -> Result<()> {
+    decode_with(payload, layout, out, dequantize_experts_to_bf16)
 }
 
 /// Dequantises a native payload to `f32`, exact in f32.
 pub fn decode_to_f32(payload: &[u8], layout: &NativeExpertLayout, out: &mut [f32]) -> Result<()> {
-    if payload.len() as u64 != layout.total_bytes {
-        return Err(err("mcf: native expert payload size mismatch"));
-    }
-    let s = layout.scales_off as usize;
-    let scales = &payload[s..s + layout.scales_len as usize];
-    let c = layout.codes_off as usize;
-    let codes = &payload[c..c + layout.codes_len as usize];
-    let factors: Option<Vec<f32>> = layout.factors_off.map(|off| {
-        let off = off as usize;
-        payload[off..off + layout.factors_len as usize]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect()
-    });
-    let tensor = ExpertTensor {
-        format: layout.format,
-        packed: codes,
-        scale: scales,
-        amax: factors.as_deref(),
-        denominator: 1.0,
-        experts: layout.experts,
-        rows: layout.rows,
-        packed_cols: match layout.format {
-            ExpertFormat::NvFp4 => layout.cols / 2,
-            ExpertFormat::MxFp8 => layout.cols,
-        },
-    };
-    dequantize_experts_to_f32(&tensor, out)
+    decode_with(payload, layout, out, dequantize_experts_to_f32)
 }
 
 #[cfg(test)]

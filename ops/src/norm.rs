@@ -42,12 +42,16 @@ pub fn rms_norm(dst: &mut [f32], src: &[f32], weight: &[f32], eps: f32) {
         let f = cpu::features();
         if f.avx512f {
             // SAFETY: avx512f was detected; lengths were checked above.
-            unsafe { avx512::rms_norm(dst, src, weight, eps) };
+            unsafe {
+                avx512::rms_norm_core(dst.as_mut_ptr(), src.as_ptr(), weight.as_ptr(), n, eps);
+            }
             return;
         }
         if f.avx2 && f.fma {
             // SAFETY: avx2 and fma were detected; lengths were checked above.
-            unsafe { avx2::rms_norm(dst, src, weight, eps) };
+            unsafe {
+                avx2::rms_norm_core(dst.as_mut_ptr(), src.as_ptr(), weight.as_ptr(), n, eps);
+            }
             return;
         }
     }
@@ -113,13 +117,17 @@ fn rms_norm_in_place(dst: &mut [f32], weight: &[f32], eps: f32) {
     {
         let f = cpu::features();
         if f.avx512f {
-            // SAFETY: avx512f was detected; lengths were checked above.
-            unsafe { avx512::rms_norm_in_place(dst, weight, eps) };
+            // SAFETY: avx512f was detected; lengths were checked above and
+            // the sum is complete before the first store.
+            let ptr = dst.as_mut_ptr();
+            unsafe { avx512::rms_norm_core(ptr, ptr, weight.as_ptr(), n, eps) };
             return;
         }
         if f.avx2 && f.fma {
-            // SAFETY: avx2 and fma were detected; lengths were checked above.
-            unsafe { avx2::rms_norm_in_place(dst, weight, eps) };
+            // SAFETY: avx2 and fma were detected; lengths were checked above
+            // and the sum is complete before the first store.
+            let ptr = dst.as_mut_ptr();
+            unsafe { avx2::rms_norm_core(ptr, ptr, weight.as_ptr(), n, eps) };
             return;
         }
     }
@@ -239,14 +247,20 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2,fma")]
-    pub(crate) unsafe fn rms_norm(dst: &mut [f32], src: &[f32], weight: &[f32], eps: f32) {
-        let n = src.len();
+    pub(super) unsafe fn rms_norm_core(
+        dst: *mut f32,
+        src: *const f32,
+        weight: *const f32,
+        n: usize,
+        eps: f32,
+    ) {
         let mut acc = _mm256_setzero_ps();
         let mut i = 0usize;
-        // SAFETY: lengths are equal and every load is at `i` with `i + 8 <= n`.
+        // SAFETY: every load is at `i` with `i + 8 <= n` and `src` is valid
+        // for `n` reads.
         unsafe {
             while i + 8 <= n {
-                let v = _mm256_loadu_ps(src.as_ptr().add(i));
+                let v = _mm256_loadu_ps(src.add(i));
                 acc = _mm256_fmadd_ps(v, v, acc);
                 i += 8;
             }
@@ -255,7 +269,7 @@ mod avx2 {
         // SAFETY: the tail stays below `n`.
         unsafe {
             while i < n {
-                let v = *src.get_unchecked(i);
+                let v = *src.add(i);
                 sum += v * v;
                 i += 1;
             }
@@ -264,63 +278,18 @@ mod avx2 {
         let scale = super::scale_from_sum(sum, n, eps);
         let vscale = _mm256_set1_ps(scale);
         i = 0;
-        // SAFETY: lengths are equal and every load/store is at `i` with
-        // `i + 8 <= n`.
+        // SAFETY: every load/store is at `i` with `i + 8 <= n`, `weight` is
+        // valid for `n` reads, and `dst` and `src` may overlap.
         unsafe {
             while i + 8 <= n {
-                let vs = _mm256_loadu_ps(src.as_ptr().add(i));
-                let vw = _mm256_loadu_ps(weight.as_ptr().add(i));
+                let vs = _mm256_loadu_ps(src.add(i));
+                let vw = _mm256_loadu_ps(weight.add(i));
                 let v = _mm256_mul_ps(_mm256_mul_ps(vs, vscale), vw);
-                _mm256_storeu_ps(dst.as_mut_ptr().add(i), v);
+                _mm256_storeu_ps(dst.add(i), v);
                 i += 8;
             }
             while i < n {
-                *dst.get_unchecked_mut(i) =
-                    *src.get_unchecked(i) * scale * *weight.get_unchecked(i);
-                i += 1;
-            }
-        }
-    }
-
-    #[target_feature(enable = "avx2,fma")]
-    pub(crate) unsafe fn rms_norm_in_place(dst: &mut [f32], weight: &[f32], eps: f32) {
-        let n = dst.len();
-        let mut acc = _mm256_setzero_ps();
-        let mut i = 0usize;
-        // SAFETY: every load is at `i` with `i + 8 <= n`.
-        unsafe {
-            while i + 8 <= n {
-                let v = _mm256_loadu_ps(dst.as_ptr().add(i));
-                acc = _mm256_fmadd_ps(v, v, acc);
-                i += 8;
-            }
-        }
-        let mut sum = reduce8(acc);
-        // SAFETY: the tail stays below `n`.
-        unsafe {
-            while i < n {
-                let v = *dst.get_unchecked(i);
-                sum += v * v;
-                i += 1;
-            }
-        }
-
-        let scale = super::scale_from_sum(sum, n, eps);
-        let vscale = _mm256_set1_ps(scale);
-        i = 0;
-        // SAFETY: the value at `i` is read before it is overwritten, and the
-        // bounds are the same as the loop above.
-        unsafe {
-            while i + 8 <= n {
-                let vs = _mm256_loadu_ps(dst.as_ptr().add(i));
-                let vw = _mm256_loadu_ps(weight.as_ptr().add(i));
-                let v = _mm256_mul_ps(_mm256_mul_ps(vs, vscale), vw);
-                _mm256_storeu_ps(dst.as_mut_ptr().add(i), v);
-                i += 8;
-            }
-            while i < n {
-                *dst.get_unchecked_mut(i) =
-                    *dst.get_unchecked(i) * scale * *weight.get_unchecked(i);
+                *dst.add(i) = *src.add(i) * scale * *weight.add(i);
                 i += 1;
             }
         }
@@ -354,14 +323,20 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f")]
-    pub(crate) unsafe fn rms_norm(dst: &mut [f32], src: &[f32], weight: &[f32], eps: f32) {
-        let n = src.len();
+    pub(super) unsafe fn rms_norm_core(
+        dst: *mut f32,
+        src: *const f32,
+        weight: *const f32,
+        n: usize,
+        eps: f32,
+    ) {
         let mut acc = _mm512_setzero_ps();
         let mut i = 0usize;
-        // SAFETY: lengths are equal and every load is at `i` with `i + 16 <= n`.
+        // SAFETY: every load is at `i` with `i + 16 <= n` and `src` is valid
+        // for `n` reads.
         unsafe {
             while i + 16 <= n {
-                let v = _mm512_loadu_ps(src.as_ptr().add(i));
+                let v = _mm512_loadu_ps(src.add(i));
                 acc = _mm512_fmadd_ps(v, v, acc);
                 i += 16;
             }
@@ -370,7 +345,7 @@ mod avx512 {
         // SAFETY: the tail stays below `n`.
         unsafe {
             while i < n {
-                let v = *src.get_unchecked(i);
+                let v = *src.add(i);
                 sum += v * v;
                 i += 1;
             }
@@ -379,63 +354,18 @@ mod avx512 {
         let scale = super::scale_from_sum(sum, n, eps);
         let vscale = _mm512_set1_ps(scale);
         i = 0;
-        // SAFETY: lengths are equal and every load/store is at `i` with
-        // `i + 16 <= n`.
+        // SAFETY: every load/store is at `i` with `i + 16 <= n`, `weight` is
+        // valid for `n` reads, and `dst` and `src` may overlap.
         unsafe {
             while i + 16 <= n {
-                let vs = _mm512_loadu_ps(src.as_ptr().add(i));
-                let vw = _mm512_loadu_ps(weight.as_ptr().add(i));
+                let vs = _mm512_loadu_ps(src.add(i));
+                let vw = _mm512_loadu_ps(weight.add(i));
                 let v = _mm512_mul_ps(_mm512_mul_ps(vs, vscale), vw);
-                _mm512_storeu_ps(dst.as_mut_ptr().add(i), v);
+                _mm512_storeu_ps(dst.add(i), v);
                 i += 16;
             }
             while i < n {
-                *dst.get_unchecked_mut(i) =
-                    *src.get_unchecked(i) * scale * *weight.get_unchecked(i);
-                i += 1;
-            }
-        }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    pub(crate) unsafe fn rms_norm_in_place(dst: &mut [f32], weight: &[f32], eps: f32) {
-        let n = dst.len();
-        let mut acc = _mm512_setzero_ps();
-        let mut i = 0usize;
-        // SAFETY: every load is at `i` with `i + 16 <= n`.
-        unsafe {
-            while i + 16 <= n {
-                let v = _mm512_loadu_ps(dst.as_ptr().add(i));
-                acc = _mm512_fmadd_ps(v, v, acc);
-                i += 16;
-            }
-        }
-        let mut sum = reduce16(acc);
-        // SAFETY: the tail stays below `n`.
-        unsafe {
-            while i < n {
-                let v = *dst.get_unchecked(i);
-                sum += v * v;
-                i += 1;
-            }
-        }
-
-        let scale = super::scale_from_sum(sum, n, eps);
-        let vscale = _mm512_set1_ps(scale);
-        i = 0;
-        // SAFETY: the value at `i` is read before it is overwritten, and the
-        // bounds are the same as the loop above.
-        unsafe {
-            while i + 16 <= n {
-                let vs = _mm512_loadu_ps(dst.as_ptr().add(i));
-                let vw = _mm512_loadu_ps(weight.as_ptr().add(i));
-                let v = _mm512_mul_ps(_mm512_mul_ps(vs, vscale), vw);
-                _mm512_storeu_ps(dst.as_mut_ptr().add(i), v);
-                i += 16;
-            }
-            while i < n {
-                *dst.get_unchecked_mut(i) =
-                    *dst.get_unchecked(i) * scale * *weight.get_unchecked(i);
+                *dst.add(i) = *src.add(i) * scale * *weight.add(i);
                 i += 1;
             }
         }

@@ -396,6 +396,34 @@ fn pack_b_tile(dst: &mut [f32], b: &MatRef<'_>, k0: usize, k_max: usize, j0: usi
 }
 
 #[allow(clippy::too_many_arguments)]
+fn block_update_scalar(
+    c: &mut MatMut<'_>,
+    a: &MatRef<'_>,
+    b: &MatRef<'_>,
+    alpha: f32,
+    row_base: usize,
+    i0: usize,
+    i_max: usize,
+    j0: usize,
+    j_max: usize,
+    k0: usize,
+    k_max: usize,
+) {
+    let width = j_max - j0;
+    for i in i0..i_max {
+        let a_row = (row_base + i) * a.stride;
+        let c_off = i * c.stride + j0;
+        for kk in k0..k_max {
+            let aik = a.data[a_row + kk] * alpha;
+            let b_off = kk * b.stride + j0;
+            for j in 0..width {
+                c.data[c_off + j] += aik * b.data[b_off + j];
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn block_update_generic(
     c: &mut MatMut<'_>,
     a: &MatRef<'_>,
@@ -420,18 +448,7 @@ fn block_update_generic(
             return;
         }
     }
-    let width = j_max - j0;
-    for i in i0..i_max {
-        let a_row = (row_base + i) * a.stride;
-        let c_off = i * c.stride + j0;
-        for kk in k0..k_max {
-            let aik = a.data[a_row + kk] * alpha;
-            let b_off = kk * b.stride + j0;
-            for j in 0..width {
-                c.data[c_off + j] += aik * b.data[b_off + j];
-            }
-        }
-    }
+    block_update_scalar(c, a, b, alpha, row_base, i0, i_max, j0, j_max, k0, k_max);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -457,18 +474,7 @@ fn block_update_alpha1(
             return;
         }
     }
-    let width = j_max - j0;
-    for i in i0..i_max {
-        let a_row = (row_base + i) * a.stride;
-        let c_off = i * c.stride + j0;
-        for kk in k0..k_max {
-            let aik = a.data[a_row + kk];
-            let b_off = kk * b.stride + j0;
-            for j in 0..width {
-                c.data[c_off + j] += aik * b.data[b_off + j];
-            }
-        }
-    }
+    block_update_scalar(c, a, b, 1.0, row_base, i0, i_max, j0, j_max, k0, k_max);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1170,10 +1176,9 @@ mod avx2 {
         );
     }
 
-    /// `blockUpdateGenericSIMD`, including the 32-column `j0` omission.
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn update_generic(
+    unsafe fn update_block<const SCALE: bool>(
         c: &mut MatMut<'_>,
         a: &MatRef<'_>,
         b: &MatRef<'_>,
@@ -1200,7 +1205,7 @@ mod avx2 {
         // SAFETY: the three blocks were checked above; the buggy columns
         // `[0, width/32*32)` lie inside `[0, j0 + width)` of the same B rows.
         unsafe {
-            block::<true>(
+            block::<SCALE>(
                 c.data.as_mut_ptr().add(i0 * c.stride + j0),
                 c.stride,
                 a.data.as_ptr().add((row_base + i0) * a.stride + k0),
@@ -1214,6 +1219,28 @@ mod avx2 {
                 kc,
                 kc > 4,
             )
+        }
+    }
+
+    /// `blockUpdateGenericSIMD`, including the 32-column `j0` omission.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn update_generic(
+        c: &mut MatMut<'_>,
+        a: &MatRef<'_>,
+        b: &MatRef<'_>,
+        alpha: f32,
+        row_base: usize,
+        i0: usize,
+        i_max: usize,
+        j0: usize,
+        j_max: usize,
+        k0: usize,
+        k_max: usize,
+    ) {
+        // SAFETY: as in `update_block`.
+        unsafe {
+            update_block::<true>(c, a, b, alpha, row_base, i0, i_max, j0, j_max, k0, k_max);
         }
     }
 
@@ -1233,33 +1260,9 @@ mod avx2 {
         k0: usize,
         k_max: usize,
     ) {
-        let (rows, width, kc) = (i_max - i0, j_max - j0, k_max - k0);
-        check_block(c.data, i0 * c.stride + j0, c.stride, rows, width, "C");
-        check_block(
-            a.data,
-            (row_base + i0) * a.stride + k0,
-            a.stride,
-            rows,
-            kc,
-            "A",
-        );
-        check_block(b.data, k0 * b.stride + j0, b.stride, kc, width, "B");
         // SAFETY: as in `update_generic`.
         unsafe {
-            block::<false>(
-                c.data.as_mut_ptr().add(i0 * c.stride + j0),
-                c.stride,
-                a.data.as_ptr().add((row_base + i0) * a.stride + k0),
-                a.stride,
-                1.0,
-                b.data.as_ptr().add(k0 * b.stride + j0),
-                b.data.as_ptr().add(k0 * b.stride),
-                b.stride,
-                rows,
-                width,
-                kc,
-                kc > 4,
-            )
+            update_block::<false>(c, a, b, 1.0, row_base, i0, i_max, j0, j_max, k0, k_max);
         }
     }
 

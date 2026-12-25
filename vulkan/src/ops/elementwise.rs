@@ -124,6 +124,21 @@ pub fn add_bias(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn dispatch_gated(
+    dev: &VulkanDevice,
+    reg: &PipelineRegistry,
+    cmd: &mut CommandRecorder,
+    gate: BufferSlice,
+    up: BufferSlice,
+    dst: BufferSlice,
+    count: u32,
+    op: u32,
+    label: Option<&'static str>,
+) -> Result<(), VulkanError> {
+    dispatch_ew(dev, reg, cmd, gate, up, dst, count, op, 0, 0.0, label)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn silu_mul(
     dev: &VulkanDevice,
     reg: &PipelineRegistry,
@@ -134,7 +149,7 @@ pub fn silu_mul(
     count: u32,
     label: Option<&'static str>,
 ) -> Result<(), VulkanError> {
-    dispatch_ew(dev, reg, cmd, gate, up, dst, count, 4, 0, 0.0, label)
+    dispatch_gated(dev, reg, cmd, gate, up, dst, count, 4, label)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -148,7 +163,7 @@ pub fn gelu_mul(
     count: u32,
     label: Option<&'static str>,
 ) -> Result<(), VulkanError> {
-    dispatch_ew(dev, reg, cmd, gate, up, dst, count, 5, 0, 0.0, label)
+    dispatch_gated(dev, reg, cmd, gate, up, dst, count, 5, label)
 }
 
 pub fn round_bf16(

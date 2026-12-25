@@ -2,10 +2,6 @@
 # only when every member is listed here, so a half-listed pair still reports.
 # Keep the reason above each entry: a suppression without one is a bug parked.
 
-# Per-architecture config specs.
-model/src/modelspec.rs:mistral_spec
-model/src/modelspec.rs:smol_lm3_spec
-
 # Cross-crate copies kept small instead of adding layering edges.
 model/src/arch.rs:has_moe
 model/src/rope.rs:rotary_dim_for_head_dim
