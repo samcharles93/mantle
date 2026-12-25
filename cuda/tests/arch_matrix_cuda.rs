@@ -45,6 +45,7 @@ fn cuda_capability_matrix_matches_real_device_gates() {
         ("muse_glimmer_spec", "../oracle/muse_glimmer/tiny.mcf"),
         ("inkling2_spec", "../oracle/inkling/tiny-model/tiny.mcf"),
         ("zaya_spec", "../oracle/zaya/tiny-model/tiny.mcf"),
+        ("dory2_spec", "../oracle/dory2/tiny-model/tiny.mcf"),
     ];
 
     let opts = DeviceOptions {

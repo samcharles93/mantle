@@ -649,7 +649,7 @@ fn evaluate_all() -> Vec<Row> {
                         | Profile::RingKvEmbedNorm
                         | Profile::Unsupported
                 ))
-                || matches!(entry.profile, Profile::InklingLooped);
+                || matches!(entry.profile, Profile::InklingLooped | Profile::Dory2Looped);
             let cuda_cb = matches!(
                 entry.profile,
                 Profile::Dense
@@ -667,7 +667,7 @@ fn evaluate_all() -> Vec<Row> {
                         | Profile::RingKvEmbedNorm
                         | Profile::Unsupported
                 ))
-                || matches!(entry.profile, Profile::InklingLooped);
+                || matches!(entry.profile, Profile::InklingLooped | Profile::Dory2Looped);
             let mtp = spec.prediction.is_some()
                 || spec.name == "inkling2_loop"
                 || spec.blocks == BlockSource::Prediction;
