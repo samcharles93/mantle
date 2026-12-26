@@ -20,6 +20,7 @@ mod elementwise;
 mod ffi;
 mod fused;
 mod graph;
+mod host_transfer;
 mod latent_loop;
 mod matvec;
 mod moe;
