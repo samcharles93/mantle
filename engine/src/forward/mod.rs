@@ -42,6 +42,7 @@ mod matvec;
 mod model;
 mod recurrent;
 mod scratch;
+mod token;
 mod validate;
 
 pub(crate) mod latent_loop;
