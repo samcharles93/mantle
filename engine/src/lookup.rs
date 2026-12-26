@@ -291,8 +291,8 @@ impl LookupIndex {
 
         let mut index = Self::with_max_tokens(max_tokens);
         let mut cur_doc = Vec::new();
-        for chunk in bytes[LOOKUP_HEADER_BYTES..].chunks_exact(4) {
-            let tok = i32::from_le_bytes(chunk.try_into().unwrap());
+        for &chunk in bytes[LOOKUP_HEADER_BYTES..].as_chunks::<4>().0 {
+            let tok = i32::from_le_bytes(chunk);
             if tok == DOC_BOUNDARY {
                 if !cur_doc.is_empty() {
                     index.add_tokens(&cur_doc);
