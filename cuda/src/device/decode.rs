@@ -635,6 +635,7 @@ fn run_single_layer_ffn(
                 &scratch.norm,
                 &mut scratch.proj,
                 pre_quant,
+                Some(&mut scratch.cold_stage),
             )?;
             ran_routed = true;
         }

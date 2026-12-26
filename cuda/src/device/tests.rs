@@ -6049,3 +6049,222 @@ fn sparse_non_looped_partial_offload_spreads_pools_across_all_layers() {
         );
     }
 }
+
+#[test]
+fn host_routed_cold_stage_gpu_matches_cpu() {
+    let Ok(cuda) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let blas = super::Blas::new(&cuda).expect("blas");
+    let hidden = 64usize;
+    let width = 32usize;
+    let experts = 8usize;
+    let top_k = 2usize;
+    let pool_cap = 2usize;
+    let mut moe_no_shared = synthetic_stacked_nq4_moe(hidden, width, experts, top_k);
+    let shared_ffn = mantle_engine::runtime::MoEShared {
+        gate: seeded_f32_weight("shared.gate", width, hidden, 911, 0.2),
+        up: seeded_f32_weight("shared.up", width, hidden, 919, 0.2),
+        down: seeded_f32_weight("shared.down", hidden, width, 929, 0.2),
+        intermediate: width,
+        output_gate: None,
+    };
+    let mut moe_with_shared = moe_no_shared.clone();
+    moe_with_shared.shared = Some(shared_ffn);
+
+    for (with_shared, moe) in [(false, &mut moe_no_shared), (true, &mut moe_with_shared)] {
+        let mut cache = std::collections::HashMap::new();
+        let mut pooled_gpu = super::HostRoutedFfn::new(
+            &cuda,
+            moe.clone(),
+            hidden,
+            false,
+            with_shared,
+            pool_cap,
+            &mut cache,
+        )
+        .expect("pooled gpu cold stage");
+        let mut pooled_cpu = super::HostRoutedFfn::new(
+            &cuda,
+            moe.clone(),
+            hidden,
+            false,
+            with_shared,
+            pool_cap,
+            &mut cache,
+        )
+        .expect("pooled cpu cold path");
+        let mut gpu_stage = super::ColdExpertStageSlot::new(true);
+        let mut cpu_stage = super::ColdExpertStageSlot::new(false);
+        let norm_dev = cuda.alloc_f32(hidden).expect("norm_dev");
+        let mut gpu_proj = cuda.alloc_f32(hidden).expect("gpu_proj");
+        let mut cpu_proj = cuda.alloc_f32(hidden).expect("cpu_proj");
+
+        let mut cold_hits_seen = false;
+        for step in 0..4usize {
+            let x: Vec<f32> = (0..hidden)
+                .map(|i| (((step * hidden + i) as f32) * 0.17 - 0.8).sin() * 0.5)
+                .collect();
+            norm_dev.upload(&cuda, &x).expect("upload x");
+            pooled_gpu
+                .run_with_shared_ready(
+                    &cuda,
+                    &blas,
+                    super::Int8Decode::Fast,
+                    &norm_dev,
+                    &mut gpu_proj,
+                    None,
+                    Some(&mut gpu_stage),
+                )
+                .expect("gpu cold step");
+            pooled_cpu
+                .run_with_shared_ready(
+                    &cuda,
+                    &blas,
+                    super::Int8Decode::Fast,
+                    &norm_dev,
+                    &mut cpu_proj,
+                    None,
+                    Some(&mut cpu_stage),
+                )
+                .expect("cpu cold step");
+            let mut got = vec![0.0f32; hidden];
+            let mut want = vec![0.0f32; hidden];
+            gpu_proj.download(&cuda, &mut got).expect("dl gpu");
+            cpu_proj.download(&cuda, &mut want).expect("dl cpu");
+            let diff = mantle_testkit::max_abs_diff_checked(&got, &want, "gpu cold stage");
+            let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            assert!(scale > 1e-3, "scale too small: {scale:.2e}");
+            assert!(
+                diff < 2e-2 * scale,
+                "step {step} (shared={with_shared}): gpu cold stage diff {diff:.2e} vs scale {scale:.2e}"
+            );
+            if gpu_stage.stage.is_some() {
+                cold_hits_seen = true;
+            }
+        }
+        assert!(
+            cold_hits_seen && !gpu_stage.failed,
+            "expected GPU cold-expert staging to execute at least one cold miss (shared={with_shared})"
+        );
+    }
+}
+
+#[test]
+fn resolve_auto_qsa_specache_engages_for_long_context_partial_offload() {
+    let mut instance = load_tiny_inkling_nq4(64);
+    instance.config.loop_layer_start = 0;
+    instance.config.loop_layer_end = 0;
+    instance.max_context = 131_072;
+    let hidden = instance.config.embedding_length;
+    for (idx, layer) in instance.layers.iter_mut().enumerate() {
+        layer.attn_window = 0;
+        layer.is_recurrent = false;
+        layer.shared_kv_source = None;
+        layer.head_kv = 4;
+        layer.head_dim = 128;
+        layer.qsa_indexer = Some(Box::new(mantle_engine::runtime::QsaIndexer {
+            qk_proj: seeded_f32_weight(
+                &format!("blk.{idx}.qsa.qk"),
+                5 * 64,
+                hidden,
+                7 + idx as u64,
+                0.1,
+            ),
+            q_norm: mantle_engine::runtime::LoadedVec {
+                name: format!("blk.{idx}.qsa.q_norm"),
+                dtype: mcf::DType::F32,
+                values: vec![1.0; 64],
+            },
+            k_norm: mantle_engine::runtime::LoadedVec {
+                name: format!("blk.{idx}.qsa.k_norm"),
+                dtype: mcf::DType::F32,
+                values: vec![1.0; 64],
+            },
+            heads: 4,
+            head_dim: 64,
+            compress_ratio: 16,
+            budget: 2048,
+            tail: Vec::new(),
+            blocks: Vec::new(),
+            selected: None,
+            selection: Vec::new(),
+        }));
+    }
+    let opts = DeviceOptions {
+        max_context: 131_072,
+        kv_type: DeviceKvType::Q8,
+        moe_placement: Some(MoePlacement::Auto),
+        ..DeviceOptions::default()
+    };
+    let tight_budget = 64 << 20;
+    let engaged = super::resolve_auto_qsa_specache_with(
+        &instance,
+        &opts,
+        MoePlacement::Auto,
+        1,
+        false,
+        false,
+        tight_budget,
+        true,
+    )
+    .expect("auto qsa specache tight");
+    assert!(
+        engaged.is_some(),
+        "expected exact QSA SpeCache to auto-enable at 131k under tight VRAM"
+    );
+
+    let huge_budget = 64usize << 30;
+    let fits_all = super::resolve_auto_qsa_specache_with(
+        &instance,
+        &opts,
+        MoePlacement::Auto,
+        1,
+        false,
+        false,
+        huge_budget,
+        true,
+    )
+    .expect("auto qsa specache huge");
+    assert!(
+        fits_all.is_none(),
+        "expected dense KV to stay in VRAM when full model + dense KV fit"
+    );
+
+    let fp4_opts = DeviceOptions {
+        kv_type: DeviceKvType::Fp4,
+        ..opts
+    };
+    assert!(
+        super::resolve_auto_qsa_specache_with(
+            &instance,
+            &fp4_opts,
+            MoePlacement::Auto,
+            1,
+            false,
+            false,
+            tight_budget,
+            true,
+        )
+        .expect("fp4")
+        .is_none()
+    );
+
+    instance.max_context = 2048;
+    assert!(
+        super::resolve_auto_qsa_specache_with(
+            &instance,
+            &opts,
+            MoePlacement::Auto,
+            1,
+            false,
+            false,
+            tight_budget,
+            true,
+        )
+        .expect("short ctx")
+        .is_none()
+    );
+}

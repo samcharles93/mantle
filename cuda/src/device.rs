@@ -144,7 +144,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use mantle_engine::forward::{
-    MoeScratch, moe_block, moe_block_prerouted, moe_block_seq, moe_scratch_widths,
+    MoeScratch, moe_block, moe_block_prerouted, moe_block_seq, moe_routed_rows, moe_scratch_widths,
 };
 use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::{self, LoadError, LoadOptions};
@@ -507,6 +507,10 @@ pub struct DeviceOptions {
     pub mtp_steps: Option<usize>,
     /// Optional three-tier CUDA SpeCache configuration (`None` disables SpeCache).
     pub specache: Option<DeviceSpecacheOptions>,
+    /// Execute single-token host-routed cold MoE misses on the GPU via PCIe
+    /// DMA staging (`Some(true)` forces on, `Some(false)` forces CPU, `None`
+    /// reads `MANTLE_COLD_EXPERTS=gpu|cpu`, defaulting to CPU).
+    pub cold_experts_gpu: Option<bool>,
 }
 
 impl DeviceOptions {
@@ -538,6 +542,7 @@ impl Default for DeviceOptions {
             mtp: false,
             mtp_steps: None,
             specache: None,
+            cold_experts_gpu: None,
         }
     }
 }

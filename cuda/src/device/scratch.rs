@@ -102,6 +102,24 @@ impl DeltaScratch {
     }
 }
 
+/// Optional shared GPU staging pool for executing single-token cold MoE
+/// misses over PCIe DMA instead of host CPU matvecs.
+pub(super) struct ColdExpertStageSlot {
+    pub(super) enabled: bool,
+    pub(super) failed: bool,
+    pub(super) stage: Option<crate::moe::TableColdExpertStage>,
+}
+
+impl ColdExpertStageSlot {
+    pub(super) fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            failed: false,
+            stage: None,
+        }
+    }
+}
+
 /// Reusable per-token device buffers. Sized once from the model's maximum
 /// layer width; every layer must fit inside them.
 pub(super) struct Scratch {
@@ -153,6 +171,7 @@ pub(super) struct Scratch {
     pub(super) bf16_act: DeviceBuffer,
     pub(super) argmax_idx: DeviceBuffer,
     pub(super) host_logits: Vec<f32>,
+    pub(super) cold_stage: ColdExpertStageSlot,
 }
 
 impl Scratch {
@@ -234,6 +253,7 @@ impl Scratch {
             bf16_act: cuda.alloc_bf16(dims.max_activation())?,
             argmax_idx: cuda.alloc_i32(1)?,
             host_logits: vec![0.0; dims.vocab],
+            cold_stage: ColdExpertStageSlot::new(false),
         })
     }
 

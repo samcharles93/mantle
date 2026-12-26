@@ -1,11 +1,14 @@
 //! Bounded expert pool and upload paths for level-table weights.
 
 use super::{
-    PoolGeometry, SeparatePoolGeometry, TableExpertLayout, TableExpertMatrix, TableGateUpLayout,
-    pool_expert_desc, separate_pool_desc, separate_pool_geometry, stacked_pool_geometry,
+    PoolGeometry, RoutedActivation, SeparatePoolGeometry, StackedPoolGeometry, TableExpertLayout,
+    TableExpertMatrix, TableGateUpLayout, TableRoutedScratch, pool_expert_desc,
+    routed_table_ffn_prerouted, separate_pool_desc, separate_pool_geometry, stacked_pool_geometry,
 };
 use crate::ffi;
-use crate::host_transfer::{ActiveTransfer, PinnedByteBuffer, StreamTransfer};
+use crate::host_transfer::{
+    ActiveTransfer, AsyncEvent, CopyStream, PinnedByteBuffer, StreamTransfer,
+};
 use crate::{Cuda, CudaError, DeviceBuffer};
 use mantle_engine::model::Mat;
 
@@ -800,4 +803,268 @@ fn assign_preserving_slots(resident: &[usize], ids: &[usize]) -> Vec<(usize, usi
         }
     }
     assigned
+}
+
+/// Shared single-token PCIe DMA staging pool for executing cold MoE misses on
+/// the GPU without evicting the per-layer hot expert pool.
+///
+/// Holds `cap` (typically `top_k`) fixed device slots whose descriptor table
+/// statically maps slot `i` to slot `i`, plus a write-combined pinned host
+/// staging buffer and a dedicated copy stream so cold expert DMA overlaps with
+/// hot-pool and shared-expert compute on `cuda.stream`.
+pub struct TableColdExpertStage {
+    layout: TableExpertLayout,
+    gu_geo: StackedPoolGeometry,
+    dn_geo: StackedPoolGeometry,
+    experts: usize,
+    intermediate: usize,
+    hidden: usize,
+    cap: usize,
+    gate_up_layout: TableGateUpLayout,
+    copy_stream: CopyStream,
+    stage: PinnedByteBuffer,
+    h2d_done: AsyncEvent,
+    compute_done: AsyncEvent,
+    h2d_pending: bool,
+    compute_pending: bool,
+    gu_q_ops: Vec<(usize, usize, usize)>,
+    gu_s_ops: Vec<(usize, usize, usize)>,
+    dn_q_ops: Vec<(usize, usize, usize)>,
+    dn_s_ops: Vec<(usize, usize, usize)>,
+    indices: Vec<i32>,
+    weights: Vec<f32>,
+}
+
+impl Drop for TableColdExpertStage {
+    fn drop(&mut self) {
+        if self.h2d_pending {
+            let _ = self.h2d_done.synchronize();
+        }
+        if self.compute_pending {
+            let _ = self.compute_done.synchronize();
+        }
+    }
+}
+
+impl TableColdExpertStage {
+    /// Allocates a cold-expert staging pool for stacked level-table experts
+    /// with capacity `cap` (must be at least `top_k` and at most `experts`).
+    pub fn new_stacked(
+        cuda: &Cuda,
+        gate_up: &Mat,
+        down: &Mat,
+        experts: usize,
+        intermediate: usize,
+        hidden: usize,
+        gate_up_layout: TableGateUpLayout,
+        cap: usize,
+    ) -> Result<Self, CudaError> {
+        const OP: &str = "TableColdExpertStage::new_stacked";
+        if experts == 0 || intermediate == 0 || hidden == 0 || cap == 0 || cap > experts {
+            return Err(CudaError::invalid(OP, "invalid cold expert stage shape"));
+        }
+        let (gu_mat, gu_geo) =
+            TableExpertMatrix::pool_stacked(cuda, gate_up, experts, 2 * intermediate, cap)?;
+        let (dn_mat, dn_geo) = TableExpertMatrix::pool_stacked(cuda, down, experts, hidden, cap)?;
+        let per_expert_bytes = gu_geo
+            .expert_q_bytes
+            .saturating_add(gu_geo.expert_scale_elems.saturating_mul(2))
+            .saturating_add(dn_geo.expert_q_bytes)
+            .saturating_add(dn_geo.expert_scale_elems.saturating_mul(2));
+        let stage_bytes = cap
+            .checked_mul(per_expert_bytes)
+            .filter(|&b| b > 0)
+            .ok_or_else(|| CudaError::invalid(OP, "cold stage pinned size overflows"))?;
+        Ok(Self {
+            layout: TableExpertLayout::Stacked {
+                gate_up: gu_mat,
+                down: dn_mat,
+                layout: gate_up_layout,
+            },
+            gu_geo,
+            dn_geo,
+            experts,
+            intermediate,
+            hidden,
+            cap,
+            gate_up_layout,
+            copy_stream: CopyStream::new()?,
+            stage: PinnedByteBuffer::alloc(stage_bytes)?,
+            h2d_done: AsyncEvent::new()?,
+            compute_done: AsyncEvent::new()?,
+            h2d_pending: false,
+            compute_pending: false,
+            gu_q_ops: Vec::with_capacity(cap),
+            gu_s_ops: Vec::with_capacity(cap),
+            dn_q_ops: Vec::with_capacity(cap),
+            dn_s_ops: Vec::with_capacity(cap),
+            indices: vec![0; cap],
+            weights: vec![0.0; cap],
+        })
+    }
+
+    /// True when this stage matches the stacked layer's expert geometry and
+    /// can hold at least `need_slots` cold experts.
+    pub fn matches_stacked(
+        &self,
+        gate_up: &Mat,
+        down: &Mat,
+        experts: usize,
+        intermediate: usize,
+        hidden: usize,
+        gate_up_layout: TableGateUpLayout,
+        need_slots: usize,
+    ) -> bool {
+        if self.experts != experts
+            || self.intermediate != intermediate
+            || self.hidden != hidden
+            || self.gate_up_layout != gate_up_layout
+            || need_slots > self.cap
+        {
+            return false;
+        }
+        let Ok(gu) = stacked_pool_geometry(gate_up, experts, 2 * intermediate) else {
+            return false;
+        };
+        let Ok(dn) = stacked_pool_geometry(down, experts, hidden) else {
+            return false;
+        };
+        gu.expert_q_bytes == self.gu_geo.expert_q_bytes
+            && gu.expert_scale_elems == self.gu_geo.expert_scale_elems
+            && gu.format == self.gu_geo.format
+            && dn.expert_q_bytes == self.dn_geo.expert_q_bytes
+            && dn.expert_scale_elems == self.dn_geo.expert_scale_elems
+            && dn.format == self.dn_geo.format
+    }
+
+    /// Streams `cold_experts` over PCIe DMA into slots `0..cold_experts.len()`
+    /// on the copy stream and accumulates their weighted FFN outputs into
+    /// `proj` on `cuda.stream`.
+    pub fn run_cold_stacked(
+        &mut self,
+        cuda: &Cuda,
+        gate_up: &Mat,
+        down: &Mat,
+        cold_experts: &[usize],
+        cold_weights: &[f32],
+        top_k: usize,
+        norm: &DeviceBuffer,
+        activation: RoutedActivation,
+        scratch: &mut TableRoutedScratch,
+        proj: &mut DeviceBuffer,
+        accumulate: bool,
+        pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "TableColdExpertStage::run_cold_stacked";
+        let m = cold_experts.len();
+        if m == 0 {
+            return Ok(());
+        }
+        if m != cold_weights.len() || m > self.cap || top_k > self.cap {
+            return Err(CudaError::invalid(
+                OP,
+                "cold expert count exceeds staging capacity",
+            ));
+        }
+        if self.h2d_pending {
+            self.h2d_done.synchronize()?;
+            self.h2d_pending = false;
+        }
+        let pairs: Vec<(usize, usize)> = cold_experts
+            .iter()
+            .enumerate()
+            .map(|(slot, &expert)| (expert, slot))
+            .collect();
+        let runs = contiguous_runs(&pairs);
+        self.gu_q_ops.clear();
+        self.gu_s_ops.clear();
+        self.dn_q_ops.clear();
+        self.dn_s_ops.clear();
+        let mut cursor = 0usize;
+        {
+            let stage_slice = self.stage.as_mut_slice();
+            TableExpertMatrix::pack_runs_into_stage(
+                gate_up,
+                &self.gu_geo,
+                &runs,
+                stage_slice,
+                &mut cursor,
+                &mut self.gu_q_ops,
+                &mut self.gu_s_ops,
+            )?;
+            TableExpertMatrix::pack_runs_into_stage(
+                down,
+                &self.dn_geo,
+                &runs,
+                stage_slice,
+                &mut cursor,
+                &mut self.dn_q_ops,
+                &mut self.dn_s_ops,
+            )?;
+        }
+        let TableExpertLayout::Stacked {
+            gate_up: gu_mat,
+            down: dn_mat,
+            ..
+        } = &self.layout
+        else {
+            return Err(CudaError::invalid(OP, "cold stage layout is not stacked"));
+        };
+        if self.compute_pending {
+            self.compute_done.wait_on(self.copy_stream.raw)?;
+        }
+        let stage_ptr = self.stage.as_ptr();
+        for &(dst_off, src_off, len) in &self.gu_q_ops {
+            // SAFETY: `src_off + len <= cursor <= stage.len` and `stage` is pinned.
+            let src = unsafe { stage_ptr.add(src_off) };
+            self.copy_stream
+                .upload_u8_at(&gu_mat.q, dst_off, src, len)?;
+        }
+        for &(dst_off, src_off, len) in &self.gu_s_ops {
+            // SAFETY: `src_off + len <= cursor <= stage.len` and `stage` is pinned.
+            let src = unsafe { stage_ptr.add(src_off) };
+            self.copy_stream
+                .upload_u16_at(&gu_mat.scales, dst_off, src, len)?;
+        }
+        for &(dst_off, src_off, len) in &self.dn_q_ops {
+            // SAFETY: `src_off + len <= cursor <= stage.len` and `stage` is pinned.
+            let src = unsafe { stage_ptr.add(src_off) };
+            self.copy_stream
+                .upload_u8_at(&dn_mat.q, dst_off, src, len)?;
+        }
+        for &(dst_off, src_off, len) in &self.dn_s_ops {
+            // SAFETY: `src_off + len <= cursor <= stage.len` and `stage` is pinned.
+            let src = unsafe { stage_ptr.add(src_off) };
+            self.copy_stream
+                .upload_u16_at(&dn_mat.scales, dst_off, src, len)?;
+        }
+        self.h2d_done.record(self.copy_stream.raw)?;
+        self.h2d_pending = true;
+
+        self.h2d_done.wait_on(cuda.stream)?;
+        for slot in 0..top_k {
+            if slot < m {
+                self.indices[slot] = slot as i32;
+                self.weights[slot] = cold_weights[slot];
+            } else {
+                self.indices[slot] = 0;
+                self.weights[slot] = 0.0;
+            }
+        }
+        scratch.upload_routing(cuda, &self.indices[..top_k], &self.weights[..top_k])?;
+        routed_table_ffn_prerouted(
+            cuda,
+            norm,
+            &self.layout,
+            top_k,
+            activation,
+            scratch,
+            proj,
+            accumulate,
+            pre_quant,
+        )?;
+        self.compute_done.record(cuda.stream)?;
+        self.compute_pending = true;
+        Ok(())
+    }
 }

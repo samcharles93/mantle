@@ -76,6 +76,11 @@ impl DeviceModel {
             graphs_env_enabled(std::env::var("MANTLE_CUDA_GRAPHS").ok().as_deref());
         let head_screen_enabled =
             graphs_env_enabled(std::env::var("MANTLE_CUDA_HEAD_SCREEN").ok().as_deref());
+        let cold_experts_gpu = options.cold_experts_gpu.unwrap_or_else(|| {
+            std::env::var("MANTLE_COLD_EXPERTS").ok().is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "gpu" | "1" | "true")
+            })
+        });
         let profiling_active = options.profile || mantle_engine::profile::enabled();
         let graph_replay_requested = options.graph_replay && graphs_enabled;
         if let Some(handle) = cuda.profile_handle() {
@@ -152,6 +157,16 @@ impl DeviceModel {
 
         let (free_before, total_vram) = cuda.mem_info()?;
         let budget = options.vram_budget.unwrap_or(free_before);
+        let resolved_specache = resolve_auto_qsa_specache(
+            &instance,
+            options,
+            placement,
+            loop_passes,
+            is_looped,
+            is_latent_loop,
+            budget,
+        )?;
+        let specache_opts = resolved_specache.as_ref();
         let requested = instance.max_context;
         let requested_kv = planned_kv_bytes_with(
             &instance,
@@ -512,7 +527,8 @@ impl DeviceModel {
             }
         }
 
-        let scratch = Scratch::new(&cuda, &dims)?;
+        let mut scratch = Scratch::new(&cuda, &dims)?;
+        scratch.cold_stage.enabled = cold_experts_gpu;
         let step_meta = cuda.alloc_i32(3)?;
         let verify_cfg = instance
             .tap_drafter
@@ -1290,6 +1306,114 @@ pub(super) fn upload_layer(
         cache,
         v_ones_cache,
     )
+}
+
+/// Minimum VRAM saved by exact QSA host-tiered KV before auto-enabling it
+/// under partial MoE offload, keeping short contexts and tiny test models on
+/// dense VRAM KV.
+const AUTO_QSA_SPECACHE_MIN_SAVINGS: usize = 128 << 20;
+
+/// Auto-enables exact (zero-proxy) QSA SpeCache when a partially offloaded MoE
+/// model requests a long context whose dense KV cache would eat significantly
+/// into GPU MoE expert pools.
+///
+/// On QSA layers every attention step already selects a bounded block window,
+/// so SpeCache stores full history in paged host RAM and keeps only the active
+/// QSA window in VRAM with zero quality approximation.
+pub(super) fn resolve_auto_qsa_specache(
+    instance: &Instance,
+    options: &DeviceOptions,
+    placement: MoePlacement,
+    loop_passes: usize,
+    is_looped: bool,
+    is_latent_loop: bool,
+    budget: usize,
+) -> Result<Option<DeviceSpecacheOptions>, DeviceError> {
+    let auto_enabled =
+        graphs_env_enabled(std::env::var("MANTLE_AUTO_QSA_SPECACHE").ok().as_deref());
+    resolve_auto_qsa_specache_with(
+        instance,
+        options,
+        placement,
+        loop_passes,
+        is_looped,
+        is_latent_loop,
+        budget,
+        auto_enabled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_auto_qsa_specache_with(
+    instance: &Instance,
+    options: &DeviceOptions,
+    placement: MoePlacement,
+    loop_passes: usize,
+    is_looped: bool,
+    is_latent_loop: bool,
+    budget: usize,
+    auto_enabled: bool,
+) -> Result<Option<DeviceSpecacheOptions>, DeviceError> {
+    if options.specache.is_some() {
+        return Ok(options.specache);
+    }
+    if !auto_enabled
+        || options.kv_type == DeviceKvType::Fp4
+        || is_looped
+        || is_latent_loop
+        || placement != MoePlacement::Auto
+    {
+        return Ok(None);
+    }
+    let has_moe = instance.layers.iter().any(|l| l.moe.is_some());
+    if !has_moe {
+        return Ok(None);
+    }
+    let mut full_kv_layers = 0usize;
+    let mut max_qsa_sel = 0usize;
+    for layer in &instance.layers {
+        if layer.is_recurrent
+            || layer.shared_kv_source.is_some()
+            || layer.kv_stride() == 0
+            || layer.attn_window > 0
+        {
+            continue;
+        }
+        full_kv_layers += 1;
+        let Some(qsa) = &layer.qsa_indexer else {
+            return Ok(None);
+        };
+        max_qsa_sel = max_qsa_sel.max(qsa_max_selected(qsa.budget, qsa.compress_ratio));
+    }
+    if full_kv_layers == 0 || instance.max_context <= max_qsa_sel.saturating_mul(2) {
+        return Ok(None);
+    }
+    let candidate = DeviceSpecacheOptions::default();
+    let dense_kv = planned_kv_footprint_with(
+        instance,
+        options.kv_type,
+        instance.max_context,
+        loop_passes,
+        None,
+    )?;
+    let tiered_kv = planned_kv_footprint_with(
+        instance,
+        options.kv_type,
+        instance.max_context,
+        loop_passes,
+        Some(&candidate),
+    )?;
+    if dense_kv.saturating_sub(tiered_kv) < AUTO_QSA_SPECACHE_MIN_SAVINGS {
+        return Ok(None);
+    }
+    // Keep dense KV in VRAM when every MoE layer already fits alongside it.
+    let all_moe: Vec<bool> = instance.layers.iter().map(|l| l.moe.is_some()).collect();
+    let no_shared = vec![false; instance.layers.len()];
+    let full_weights = planned_weight_bytes_with(instance, false, &all_moe, &no_shared)?;
+    if full_weights.saturating_add(dense_kv) <= budget {
+        return Ok(None);
+    }
+    Ok(Some(candidate))
 }
 
 #[allow(clippy::too_many_arguments)]

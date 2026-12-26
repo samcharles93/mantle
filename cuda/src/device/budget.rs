@@ -285,10 +285,19 @@ pub(super) fn planned_weight_bytes_inner(
         mtp::account_mtp_matrices(mtp_w, resident_markov_w1, &mut seen, &mut total)?;
     }
     if let Some(nextn) = instance.nextn_mtp.as_deref() {
+        let (_, nextn_shared, _) = nextn_mtp::nextn_mtp_moe_placement(instance);
         account_weight(&nextn.embedding_proj, &mut seen, &mut total)?;
         account_weight(&nextn.hidden_proj, &mut seen, &mut total)?;
         account_mixer_weights(&nextn.head_mixer, &mut seen, &mut total)?;
-        account_layer_weights(&nextn.layer, 0, false, false, true, &mut seen, &mut total)?;
+        account_layer_weights(
+            &nextn.layer,
+            0,
+            false,
+            nextn_shared,
+            true,
+            &mut seen,
+            &mut total,
+        )?;
     }
     Ok(total)
 }
@@ -593,15 +602,17 @@ pub(super) fn planned_aux_bytes_with(
     }
     let hidden = instance.config.embedding_length;
     if let Some(nextn) = instance.nextn_mtp.as_deref() {
+        let (nextn_router, nextn_shared, nextn_pool_cap) =
+            nextn_mtp::nextn_mtp_moe_placement(instance);
         add_typed(&mut bytes, &mut count, nextn.embedding_norm.len(), 4)?;
         add_typed(&mut bytes, &mut count, nextn.hidden_norm.len(), 4)?;
         planned_single_layer_aux_bytes(
             instance,
             &nextn.layer,
             false,
-            false,
-            false,
-            0,
+            nextn_shared,
+            nextn_router,
+            nextn_pool_cap,
             hidden,
             &mut v_ones_sizes,
             &mut bytes,

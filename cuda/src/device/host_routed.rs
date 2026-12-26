@@ -262,6 +262,7 @@ pub(super) struct HostExpertPool {
     batch_counts: Vec<u64>,
     batch_cpu_indices: Vec<usize>,
     batch_cpu_weights: Vec<f32>,
+    batch_cold_selections: Vec<(usize, usize, f32)>,
     /// Whether the most recent decode step executed any CPU cold experts, used
     /// to avoid pre-waking rayon workers on 100% GPU-hit layers.
     last_had_cpu: bool,
@@ -323,6 +324,7 @@ impl HostExpertPool {
             batch_counts: vec![0; experts],
             batch_cpu_indices: vec![0; SMALL_BATCH_DIRECT_MAX * moe.top_k],
             batch_cpu_weights: vec![0.0; SMALL_BATCH_DIRECT_MAX * moe.top_k],
+            batch_cold_selections: Vec::with_capacity(SMALL_BATCH_DIRECT_MAX * moe.top_k),
             last_had_cpu: true,
         }))
     }
@@ -748,11 +750,12 @@ impl HostRoutedFfn {
         norm: &DeviceBuffer,
         proj: &mut DeviceBuffer,
     ) -> Result<(), DeviceError> {
-        self.run_inner(cuda, Some((blas, mode)), norm, proj, None)
+        self.run_inner(cuda, Some((blas, mode)), norm, proj, None, None)
     }
 
     /// Runs the block on `norm`, reusing pre-quantized `int8` blocks from the
     /// preceding fused norm for the GPU shared expert and pooled GPU experts.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_with_shared_ready(
         &mut self,
         cuda: &Cuda,
@@ -761,8 +764,9 @@ impl HostRoutedFfn {
         norm: &DeviceBuffer,
         proj: &mut DeviceBuffer,
         pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
+        cold_stage: Option<&mut ColdExpertStageSlot>,
     ) -> Result<(), DeviceError> {
-        self.run_inner(cuda, Some((blas, mode)), norm, proj, pre_quant)
+        self.run_inner(cuda, Some((blas, mode)), norm, proj, pre_quant, cold_stage)
     }
 
     pub(super) fn run_inner(
@@ -772,9 +776,10 @@ impl HostRoutedFfn {
         norm: &DeviceBuffer,
         proj: &mut DeviceBuffer,
         pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
+        cold_stage: Option<&mut ColdExpertStageSlot>,
     ) -> Result<(), DeviceError> {
         if self.pool.is_some() {
-            return self.run_pooled(cuda, shared_ctx, norm, proj, pre_quant);
+            return self.run_pooled(cuda, shared_ctx, norm, proj, pre_quant, cold_stage);
         }
         use mantle_engine::profile::host_moe;
         let d2h_enq = host_moe::scope(host_moe::Phase::D2hEnqueue);
@@ -904,6 +909,7 @@ impl HostRoutedFfn {
         norm: &DeviceBuffer,
         proj: &mut DeviceBuffer,
         pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
+        cold_stage: Option<&mut ColdExpertStageSlot>,
     ) -> Result<(), DeviceError> {
         use mantle_engine::profile::host_moe;
         let hidden = self.hidden;
@@ -1030,7 +1036,79 @@ impl HostRoutedFfn {
         }
         pool.last_had_cpu = any_cpu;
         let has_gpu_partial = run_gpu || has_gpu_shared;
-        let run_cpu = !has_gpu_partial || any_cpu;
+        let mut ran_cold_on_gpu = false;
+        if any_cpu
+            && let Some(slot) = cold_stage
+            && slot.enabled
+            && !slot.failed
+            && let Ok(PoolTableMats::Stacked {
+                gate_up: gu_mat,
+                down: dn_mat,
+                experts: stacked_experts,
+                width,
+                layout,
+            }) = pool_table_mats(block, hidden)
+        {
+            let mut cold_ids = [0usize; MAX_ROUTED_TOP_K];
+            let mut cold_ws = [0.0f32; MAX_ROUTED_TOP_K];
+            let mut cold_len = 0usize;
+            for s in 0..top_k {
+                if weights[s] != 0.0 && cold_len < MAX_ROUTED_TOP_K {
+                    cold_ids[cold_len] = indices[s];
+                    cold_ws[cold_len] = weights[s];
+                    cold_len += 1;
+                }
+            }
+            if cold_len > 0 && top_k <= stacked_experts {
+                let need_new = slot.stage.as_ref().is_none_or(|st| {
+                    !st.matches_stacked(
+                        gu_mat,
+                        dn_mat,
+                        stacked_experts,
+                        width,
+                        hidden,
+                        layout,
+                        top_k,
+                    )
+                });
+                if need_new {
+                    match crate::moe::TableColdExpertStage::new_stacked(
+                        cuda,
+                        gu_mat,
+                        dn_mat,
+                        stacked_experts,
+                        width,
+                        hidden,
+                        layout,
+                        top_k,
+                    ) {
+                        Ok(st) => slot.stage = Some(st),
+                        Err(_) => {
+                            slot.failed = true;
+                            slot.stage = None;
+                        }
+                    }
+                }
+                if let Some(st) = slot.stage.as_mut() {
+                    st.run_cold_stacked(
+                        cuda,
+                        gu_mat,
+                        dn_mat,
+                        &cold_ids[..cold_len],
+                        &cold_ws[..cold_len],
+                        top_k,
+                        norm,
+                        routed_activation(block.activation),
+                        &mut pool.scratch,
+                        proj,
+                        has_gpu_partial,
+                        pre_quant,
+                    )?;
+                    ran_cold_on_gpu = true;
+                }
+            }
+        }
+        let run_cpu = !ran_cold_on_gpu && (!has_gpu_partial || any_cpu);
         if run_cpu {
             let mut scratch = MoeScratch {
                 logits,
@@ -1056,7 +1134,7 @@ impl HostRoutedFfn {
                 message: error.to_string(),
             })?;
         }
-        {
+        if !ran_cold_on_gpu {
             let _h2d = host_moe::scope(host_moe::Phase::H2dEnqueue);
             if has_gpu_partial && any_cpu {
                 let routed_out = routed_out
@@ -1323,9 +1401,10 @@ impl HostRoutedFfn {
             .expect("host_batch_xs allocated")
             .as_slice();
         pool.batch_counts.fill(0);
+        pool.batch_cold_selections.clear();
         let mut row_any_cpu = [false; SMALL_BATCH_DIRECT_MAX];
         let mut any_cpu = false;
-        for r in 0..n {
+        for (r, row_cpu) in row_any_cpu.iter_mut().enumerate().take(n) {
             for s in 0..top_k {
                 let idx = r * top_k + s;
                 let raw_idx = staged[indices_offset + idx].to_bits() as i32;
@@ -1343,7 +1422,8 @@ impl HostRoutedFfn {
                     pool.batch_cpu_indices[idx] = if valid { expert } else { 0 };
                     pool.batch_cpu_weights[idx] = if valid { weight } else { 0.0 };
                     if valid {
-                        row_any_cpu[r] = true;
+                        pool.batch_cold_selections.push((expert, r, weight));
+                        *row_cpu = true;
                         any_cpu = true;
                         pool.cpu_slots += 1;
                     }
@@ -1355,36 +1435,57 @@ impl HostRoutedFfn {
             .as_mut()
             .expect("host_batch_ys allocated");
         let ys = &mut ys_buf.as_mut_slice()[..elems];
-        for (r, &has_cpu) in row_any_cpu.iter().enumerate().take(n) {
-            if !has_cpu {
-                continue;
-            }
-            let base = r * top_k;
-            indices[..top_k].copy_from_slice(&pool.batch_cpu_indices[base..base + top_k]);
-            weights[..top_k].copy_from_slice(&pool.batch_cpu_weights[base..base + top_k]);
-            let mut scratch = MoeScratch {
-                logits,
-                indices,
-                weights,
-                out: &mut ys[r * hidden..(r + 1) * hidden],
-                gate_up,
-                act,
-                expert_out,
-                up,
-                gate,
-            };
-            moe_block_prerouted(
+        if any_cpu {
+            // Group cold misses by expert across all rows in the verify batch
+            // so shared cold experts are read from host RAM once instead of
+            // once per token.
+            pool.batch_cold_selections
+                .sort_unstable_by_key(|&(expert, row, _)| (expert, row));
+            ys.fill(0.0);
+            let used_grouped = moe_routed_rows(
                 block,
                 hidden,
-                &staged[r * hidden..(r + 1) * hidden],
-                quant_q16,
-                quant_scales,
-                &mut scratch,
+                &staged[..elems],
+                ys,
+                &pool.batch_cold_selections,
             )
             .map_err(|error| DeviceError::Shape {
                 tensor: "host routed FFN".to_string(),
                 message: error.to_string(),
             })?;
+            if !used_grouped {
+                for (r, &has_cpu) in row_any_cpu.iter().enumerate().take(n) {
+                    if !has_cpu {
+                        continue;
+                    }
+                    let base = r * top_k;
+                    indices[..top_k].copy_from_slice(&pool.batch_cpu_indices[base..base + top_k]);
+                    weights[..top_k].copy_from_slice(&pool.batch_cpu_weights[base..base + top_k]);
+                    let mut scratch = MoeScratch {
+                        logits,
+                        indices,
+                        weights,
+                        out: &mut ys[r * hidden..(r + 1) * hidden],
+                        gate_up,
+                        act,
+                        expert_out,
+                        up,
+                        gate,
+                    };
+                    moe_block_prerouted(
+                        block,
+                        hidden,
+                        &staged[r * hidden..(r + 1) * hidden],
+                        quant_q16,
+                        quant_scales,
+                        &mut scratch,
+                    )
+                    .map_err(|error| DeviceError::Shape {
+                        tensor: "host routed FFN".to_string(),
+                        message: error.to_string(),
+                    })?;
+                }
+            }
         }
         if any_cpu {
             let _h2d = host_moe::scope(host_moe::Phase::H2dEnqueue);

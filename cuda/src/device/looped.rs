@@ -4359,6 +4359,7 @@ fn run_looped_layer(
                 &ls.mlp_normed,
                 &mut scratch.proj,
                 pre_quant,
+                Some(&mut scratch.cold_stage),
             )?;
             ran_routed = true;
         }

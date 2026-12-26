@@ -55,6 +55,34 @@ pub(super) struct NextnMtpCheckpoint {
     pub(super) qsa_tail: Option<Vec<u8>>,
 }
 
+/// Default hot-expert pool cap for a quantized `nextn_mtp` MoE layer.
+const NEXTN_MTP_DEFAULT_POOL_CAP: usize = 16;
+
+/// Placement for `nextn_mtp`'s optional MoE block: `(router_on_device, shared_on_device, pool_cap)`.
+///
+/// Keeps the always-on shared expert and router on the GPU whenever supported,
+/// and gives quantized level-table MTP experts a bounded GPU hot pool so draft
+/// steps do not run every expert on the CPU.
+pub(super) fn nextn_mtp_moe_placement(instance: &Instance) -> (bool, bool, usize) {
+    let Some(nextn) = instance.nextn_mtp.as_deref() else {
+        return (false, false, 0);
+    };
+    let Some(moe) = nextn.layer.moe.as_ref() else {
+        return (false, false, 0);
+    };
+    let hidden = instance.config.embedding_length;
+    let shared = super::placement::supports_device_shared_ffn(moe, hidden);
+    let pool_cap = if moe.experts.len() >= 2
+        && super::host_routed::supports_expert_pool(moe, hidden, shared)
+    {
+        moe.experts.len().min(NEXTN_MTP_DEFAULT_POOL_CAP)
+    } else {
+        0
+    };
+    let router = pool_cap == 0 && super::routed::supports_device_host_router(moe, hidden);
+    (router, shared, pool_cap)
+}
+
 /// Scratch bytes allocated by [`NextnMtpStatic::build`].
 pub(super) fn planned_nextn_scratch_bytes(hidden: usize, streams: usize) -> usize {
     let width = streams.saturating_mul(hidden);
@@ -234,7 +262,10 @@ impl NextnMtpStatic {
         let width = streams * hidden;
         let (inv_freq, rope_scale) = mtp.layer.rope(instance);
         let layer_heads = layer_head_count(instance, &mtp.layer);
-        // Keep routed MoE experts on the host (Qwen4's MTP experts are ~1.5 GiB BF16).
+        // Keep routed MoE experts off-device by default (Qwen4's BF16 MTP
+        // experts are ~1.5 GiB), while placing the always-on shared expert,
+        // router, and (when quantized) a hot-expert pool on the GPU.
+        let (router_on_device, shared_on_device, pool_cap) = nextn_mtp_moe_placement(instance);
         let layer = upload_layer_inner(
             cuda,
             0,
@@ -248,9 +279,9 @@ impl NextnMtpStatic {
             rope_scale,
             false,
             false,
-            false,
-            false,
-            0,
+            router_on_device,
+            shared_on_device,
+            pool_cap,
             true,
             cache,
             v_ones_cache,
