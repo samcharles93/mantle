@@ -25,7 +25,10 @@ use std::time::{Duration, Instant};
 use crate::forward::{ForwardError, Model as ForwardModel, Scratch};
 use crate::loader::{LoadError, LoadOptions, load_mat, load_model_with_config};
 use crate::model::ModelFile;
-use crate::prefill::{block_bidirectional, block_guided, block_without_prefix, project_rows};
+use crate::prefill::{
+    block_bidirectional, block_bidirectional_into, block_guided_into, block_without_prefix,
+    project_rows,
+};
 use crate::runtime::Weight;
 use mantle_model::load_hf_config_bytes;
 use mcf::SectionType;
@@ -134,6 +137,10 @@ pub enum DenoiseNeed {
     /// Discrete greedy readout step: conditional branch only (`nfe = 1`),
     /// populate `argmax` (`[rows]`). Guidance never affects discrete readout.
     Argmax,
+    /// Discrete stochastic readout step (`LastStep::Softmax`, no observer):
+    /// conditional branch only (`nfe = 1`), populate `logits` (`[rows, vocab]`)
+    /// and skip `softmax_e`. Guidance never affects discrete readout.
+    ReadoutLogits,
     /// Full output: populate `logits`, `x_cond`, and `x_guided` (and `h` /
     /// `hidden` when capture is enabled).
     Logits,
@@ -295,6 +302,21 @@ impl<T: SigmaBackend + ?Sized> SigmaBackend for Box<T> {
     }
 }
 
+/// Reusable per-step host buffers for [`Sigma`] denoising and AR readout.
+#[derive(Default)]
+struct SigmaScratch {
+    x_in: Vec<f32>,
+    scaled_sc: Vec<f32>,
+    add_sc: Vec<f32>,
+    time_proj: Vec<f32>,
+    h: Vec<f32>,
+    h_uncond: Vec<f32>,
+    both: Vec<f32>,
+    hidden_rows: Vec<f32>,
+    normed: Vec<f32>,
+    logits: Vec<f32>,
+}
+
 /// A loaded Sigma model: the dense backbone plus the diffusion tensors.
 pub struct Sigma {
     pub model: ForwardModel,
@@ -319,6 +341,9 @@ pub struct Sigma {
     pub capture: bool,
     /// Clean token sequence currently committed in `self.model`'s KV cache.
     cached_tokens: Vec<i32>,
+    /// Reusable per-step buffers so intermediate denoising avoids per-pass
+    /// heap allocations.
+    scratch: SigmaScratch,
 }
 
 impl Sigma {
@@ -435,6 +460,7 @@ impl Sigma {
             hidden,
             capture: false,
             cached_tokens: Vec::new(),
+            scratch: SigmaScratch::default(),
         })
     }
 
@@ -542,117 +568,163 @@ impl Sigma {
         let (_alpha_sq, sigma_sq, alpha, z_var) = vp_params(gamma, ed);
 
         // x_in = z / sqrt(z_var), in f32 from here on.
-        let mut x_in = vec![0.0f32; rows * ed];
+        let x_len = rows * ed;
+        let h_len = rows * hidden;
+        self.scratch.x_in.resize(x_len, 0.0);
         let inv = 1.0 / z_var.sqrt();
-        for (dst, &src) in x_in.iter_mut().zip(z) {
+        for (dst, &src) in self.scratch.x_in[..x_len].iter_mut().zip(z) {
             *dst = (src * inv) as f32;
         }
 
-        let argmax_only = need == DenoiseNeed::Argmax && !self.capture;
-        let use_guidance = guidance != 1.0 && !argmax_only;
+        let readout_only =
+            matches!(need, DenoiseNeed::Argmax | DenoiseNeed::ReadoutLogits) && !self.capture;
+        let use_guidance = guidance != 1.0 && !readout_only;
 
-        let mut h = vec![0.0f32; rows * hidden];
+        self.scratch.h.resize(h_len, 0.0);
         project(
             &mut self.model.scratch,
-            &mut h,
+            &mut self.scratch.h[..h_len],
             &self.input_linear,
-            &x_in,
+            &self.scratch.x_in[..x_len],
             rows,
         )?;
-        let mut h_uncond = if use_guidance { h.clone() } else { Vec::new() };
+        if use_guidance {
+            self.scratch.h_uncond.clear();
+            self.scratch
+                .h_uncond
+                .extend_from_slice(&self.scratch.h[..h_len]);
+        }
         if let Some(x_sc) = x_sc
             && let Some(weight) = &self.selfcond_linear
         {
             // The reference scales the estimate by sqrt(embed_dim) before the
             // projection, in f32.
             let scale = (ed as f64).sqrt();
-            let mut scaled = vec![0.0f32; rows * ed];
-            for (dst, &src) in scaled.iter_mut().zip(x_sc) {
+            self.scratch.scaled_sc.resize(x_len, 0.0);
+            for (dst, &src) in self.scratch.scaled_sc[..x_len].iter_mut().zip(x_sc) {
                 *dst = (src * scale) as f32;
             }
-            let mut add = vec![0.0f32; rows * hidden];
-            project(&mut self.model.scratch, &mut add, weight, &scaled, rows)?;
-            for (value, extra) in h.iter_mut().zip(&add) {
+            self.scratch.add_sc.resize(h_len, 0.0);
+            project(
+                &mut self.model.scratch,
+                &mut self.scratch.add_sc[..h_len],
+                weight,
+                &self.scratch.scaled_sc[..x_len],
+                rows,
+            )?;
+            for (value, extra) in self.scratch.h[..h_len]
+                .iter_mut()
+                .zip(&self.scratch.add_sc[..h_len])
+            {
                 *value += *extra;
             }
         }
         if !self.config.replaid_disable_time_conditioning {
+            // Every row shares the same `gamma`, so project one row and
+            // broadcast-add across the block.
             let embed = gamma_embed(gamma);
-            let time_rows = vec![embed; rows].concat();
-            let mut add = vec![0.0f32; rows * hidden];
+            self.scratch.time_proj.resize(hidden, 0.0);
             project(
                 &mut self.model.scratch,
-                &mut add,
+                &mut self.scratch.time_proj[..hidden],
                 &self.gamma_linear,
-                &time_rows,
-                rows,
+                &embed,
+                1,
             )?;
-            for (value, extra) in h.iter_mut().zip(&add) {
-                *value += *extra;
+            let time_row = &self.scratch.time_proj[..hidden];
+            for dst_row in self.scratch.h[..h_len].chunks_exact_mut(hidden) {
+                for (value, &extra) in dst_row.iter_mut().zip(time_row) {
+                    *value += extra;
+                }
             }
             if use_guidance {
-                for (value, extra) in h_uncond.iter_mut().zip(&add) {
-                    *value += *extra;
+                for dst_row in self.scratch.h_uncond[..h_len].chunks_exact_mut(hidden) {
+                    for (value, &extra) in dst_row.iter_mut().zip(time_row) {
+                        *value += extra;
+                    }
                 }
             }
         }
 
         let mut out = Denoise::default();
         if self.capture {
-            out.h = h.clone();
+            out.h = self.scratch.h[..h_len].to_vec();
         }
-        if argmax_only {
-            let hidden_rows = block_bidirectional(&mut self.model, &h)?;
-            let (_, mut logits) = self.head_logits(&hidden_rows, rows)?;
+        let vocab = self.vocab;
+        if readout_only {
+            block_bidirectional_into(
+                &mut self.model,
+                &self.scratch.h[..h_len],
+                &mut self.scratch.hidden_rows,
+            )?;
+            self.head_logits_into(rows)?;
+            let logits = &mut self.scratch.logits[..rows * vocab];
             if !self.config.replaid_disable_output_prior {
-                add_prior(
-                    &mut logits,
-                    z,
-                    rows,
-                    self.vocab,
-                    ed,
-                    alpha / sigma_sq,
-                    &self.e,
-                );
+                add_prior(logits, z, rows, vocab, ed, alpha / sigma_sq, &self.e);
             }
-            out.argmax = (0..rows)
-                .map(|r| argmax(&logits[r * self.vocab..(r + 1) * self.vocab]))
-                .collect();
+            if need == DenoiseNeed::Argmax {
+                out.argmax = (0..rows)
+                    .map(|r| argmax(&logits[r * vocab..(r + 1) * vocab]))
+                    .collect();
+            } else {
+                out.logits = logits.to_vec();
+            }
             out.nfe = 1;
             return Ok(out);
         }
         let keep_logits = need == DenoiseNeed::Logits || self.capture;
         if !use_guidance {
-            let hidden_rows = block_bidirectional(&mut self.model, &h)?;
-            self.finish_block(
-                &hidden_rows,
-                rows,
-                z,
-                alpha,
-                sigma_sq,
-                keep_logits,
-                &mut out,
+            block_bidirectional_into(
+                &mut self.model,
+                &self.scratch.h[..h_len],
+                &mut self.scratch.hidden_rows,
             )?;
+            self.head_logits_into(rows)?;
+            // The encoder's output is the final norm applied to the residual
+            // stream; the head reads that, not the raw rows.
+            if self.capture {
+                out.hidden = self.scratch.normed[..h_len].to_vec();
+            }
+            let logits = &mut self.scratch.logits[..rows * vocab];
+            if !self.config.replaid_disable_output_prior {
+                add_prior(logits, z, rows, vocab, ed, alpha / sigma_sq, &self.e);
+            }
+            let x_cond = softmax_e(logits, &self.e, rows, vocab, ed);
+            out.x_guided = x_cond.clone();
+            out.x_cond = x_cond;
+            if keep_logits {
+                out.logits = logits.to_vec();
+            }
             out.nfe = 1;
-            out.x_guided = out.x_cond.clone();
             return Ok(out);
         }
 
         // Both branches in one pass: the conditional block over the prefix and
         // the unconditional one with none, at the same positions, so every
         // weight is read once per step instead of twice.
-        let mut both = h;
-        both.extend_from_slice(&h_uncond);
-        let hidden_rows = block_guided(&mut self.model, &both)?;
-        let (normed, logits) = self.head_logits(&hidden_rows, 2 * rows)?;
-        let split = rows * self.vocab;
-        let (logits, logits_u) = logits.split_at(split);
-        let x_uncond = self
-            .mean_estimate(logits_u.to_vec(), rows, z, alpha, sigma_sq)
-            .1;
-        let (logits, x_cond) = self.mean_estimate(logits.to_vec(), rows, z, alpha, sigma_sq);
+        self.scratch.both.clear();
+        self.scratch
+            .both
+            .extend_from_slice(&self.scratch.h[..h_len]);
+        self.scratch
+            .both
+            .extend_from_slice(&self.scratch.h_uncond[..h_len]);
+        block_guided_into(
+            &mut self.model,
+            &self.scratch.both,
+            &mut self.scratch.hidden_rows,
+        )?;
+        self.head_logits_into(2 * rows)?;
+        let split = rows * vocab;
+        let (logits_c, logits_u) = self.scratch.logits[..2 * split].split_at_mut(split);
+        if !self.config.replaid_disable_output_prior {
+            add_prior(logits_u, z, rows, vocab, ed, alpha / sigma_sq, &self.e);
+            add_prior(logits_c, z, rows, vocab, ed, alpha / sigma_sq, &self.e);
+        }
+        let x_uncond = softmax_e(logits_u, &self.e, rows, vocab, ed);
+        let x_cond = softmax_e(logits_c, &self.e, rows, vocab, ed);
         if self.capture {
-            out.hidden = normed[..rows * self.hidden].to_vec();
+            out.hidden = self.scratch.normed[..h_len].to_vec();
         }
         out.nfe = 2;
         out.x_guided = x_uncond
@@ -662,96 +734,51 @@ impl Sigma {
             .collect();
         out.x_cond = x_cond;
         if keep_logits {
-            out.logits = logits;
+            out.logits = logits_c.to_vec();
         }
         Ok(out)
     }
 
-    /// Head and prior on block rows, then `softmax @ E`.
-    #[allow(clippy::too_many_arguments)]
-    fn finish_block(
-        &mut self,
-        hidden_rows: &[f32],
-        rows: usize,
-        z: &[f64],
-        alpha: f64,
-        sigma_sq: f64,
-        keep_logits: bool,
-        out: &mut Denoise,
-    ) -> Result<(), ForwardError> {
-        let (normed, logits) = self.head_logits(hidden_rows, rows)?;
-        // The encoder's output is the final norm applied to the residual stream;
-        // the head reads that, not the raw rows.
-        if self.capture {
-            out.hidden = normed;
-        }
-        let (logits, x_cond) = self.mean_estimate(logits, rows, z, alpha, sigma_sq);
-        out.x_cond = x_cond;
-        if keep_logits {
-            out.logits = logits;
-        }
-        Ok(())
-    }
-
-    /// The final norm and the head over `rows` encoder rows: the normed rows
-    /// and their `[rows, vocab]` logits.
-    fn head_logits(
-        &mut self,
-        hidden_rows: &[f32],
-        rows: usize,
-    ) -> Result<(Vec<f32>, Vec<f32>), ForwardError> {
+    /// The final norm and the head over `rows` encoder rows held in
+    /// `self.scratch.hidden_rows`, writing into `self.scratch.normed` and
+    /// `self.scratch.logits` without per-call heap allocations.
+    fn head_logits_into(&mut self, rows: usize) -> Result<(), ForwardError> {
         let width = self.hidden;
         let vocab = self.vocab;
-        let instance = self.model.instance();
-        let norm = instance
-            .head_input
-            .norm()
-            .ok_or_else(|| unsupported("a stream head has no output norm"))?;
-        let (norm_weight, eps) = (norm.values.clone(), instance.rms_epsilon);
+        let hidden_rows = &self.scratch.hidden_rows;
         if hidden_rows.len() != rows * width {
             return Err(shape_error(format!(
                 "block of {} values is not {rows} rows of {width}",
                 hidden_rows.len()
             )));
         }
-        let mut normed = vec![0.0f32; rows * width];
+        let ForwardModel {
+            instance, scratch, ..
+        } = &mut self.model;
+        let norm = instance
+            .head_input
+            .norm()
+            .ok_or_else(|| unsupported("a stream head has no output norm"))?;
+        let eps = instance.rms_epsilon;
+        self.scratch.normed.resize(rows * width, 0.0);
         for r in 0..rows {
             let row = r * width;
             mantle_ops::norm::rms_norm(
-                &mut normed[row..row + width],
+                &mut self.scratch.normed[row..row + width],
                 &hidden_rows[row..row + width],
-                &norm_weight,
+                &norm.values,
                 eps,
             );
         }
         // The head is a plain [vocab, hidden] projection of the normed rows.
-        let mut logits = vec![0.0f32; rows * vocab];
+        self.scratch.logits.resize(rows * vocab, 0.0);
         project(
-            &mut self.model.scratch,
-            &mut logits,
+            scratch,
+            &mut self.scratch.logits[..rows * vocab],
             &self.head,
-            &normed,
+            &self.scratch.normed[..rows * width],
             rows,
-        )?;
-        Ok((normed, logits))
-    }
-
-    /// The output prior added to one branch's logits, then `softmax @ E`: the
-    /// logits as the readout sees them and the branch's mean estimate.
-    fn mean_estimate(
-        &self,
-        mut logits: Vec<f32>,
-        rows: usize,
-        z: &[f64],
-        alpha: f64,
-        sigma_sq: f64,
-    ) -> (Vec<f32>, Vec<f64>) {
-        let (vocab, ed) = (self.vocab, self.config.embed_dim);
-        if !self.config.replaid_disable_output_prior {
-            add_prior(&mut logits, z, rows, vocab, ed, alpha / sigma_sq, &self.e);
-        }
-        let x = softmax_e(&logits, &self.e, rows, vocab, ed);
-        (logits, x)
+        )
     }
 }
 
@@ -840,6 +867,12 @@ pub fn normalise_embedding_table(
     Ok(out)
 }
 
+/// Logit delta below which `exp(d) as f32` rounds to exact `0.0f32`
+/// (`ln(2^-150) ≈ -103.972`). Skipping entries at or below this threshold
+/// avoids both `exp` and the 16-wide embedding load while keeping finite-table
+/// outputs bit-identical.
+const SOFTMAX_F32_UNDERFLOW: f64 = -104.0;
+
 /// Add the output prior `(alpha / sigma^2) * z @ E^T` to `[rows, vocab]` logits.
 ///
 /// The coefficient reaches 225 at the clean end of the schedule, so this term
@@ -857,25 +890,131 @@ pub fn add_prior(
     debug_assert_eq!(logits.len(), rows * vocab);
     debug_assert_eq!(z.len(), rows * embed_dim);
     debug_assert_eq!(e.len(), vocab * embed_dim);
+    if rows == 0 || vocab == 0 {
+        return;
+    }
     // Every logit is its own dot product, so any split gives the same bits;
     // fixed chunks of the flat `[rows, vocab]` array keep the threads even
-    // whatever the row count.
+    // whatever the row count, while inner spans walk contiguous vocab runs so
+    // the hot loop has no per-element division or modulo.
     logits
         .par_chunks_mut(PRIOR_CHUNK)
         .enumerate()
         .for_each(|(chunk, values)| {
-            let first = chunk * PRIOR_CHUNK;
-            for (offset, value) in values.iter_mut().enumerate() {
-                let (r, v) = ((first + offset) / vocab, (first + offset) % vocab);
-                let zr = &z[r * embed_dim..(r + 1) * embed_dim];
-                let er = &e[v * embed_dim..(v + 1) * embed_dim];
-                let mut prior = 0.0f64;
-                for i in 0..embed_dim {
-                    prior += zr[i] * f64::from(er[i]);
-                }
-                *value += (coef * prior) as f32;
+            let mut idx = chunk * PRIOR_CHUNK;
+            let mut rem = values;
+            while !rem.is_empty() {
+                let r = idx / vocab;
+                let v = idx % vocab;
+                let take = rem.len().min(vocab - v);
+                let (seg, rest) = rem.split_at_mut(take);
+                add_prior_span(
+                    seg,
+                    &z[r * embed_dim..(r + 1) * embed_dim],
+                    &e[v * embed_dim..(v + take) * embed_dim],
+                    embed_dim,
+                    coef,
+                );
+                idx += take;
+                rem = rest;
             }
         });
+}
+
+fn add_prior_span(dst: &mut [f32], zr: &[f64], e_span: &[f32], embed_dim: usize, coef: f64) {
+    if embed_dim == 16 {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 is verified by runtime detection above, and
+            // `add_prior_span_16_avx2` asserts all slice lengths before pointer
+            // arithmetic.
+            unsafe {
+                add_prior_span_16_avx2(dst, zr, e_span, coef);
+            }
+            return;
+        }
+        add_prior_span_16_scalar(dst, zr, e_span, coef);
+        return;
+    }
+    for (value, er) in dst.iter_mut().zip(e_span.chunks_exact(embed_dim)) {
+        let mut prior = 0.0f64;
+        for i in 0..embed_dim {
+            prior += zr[i] * f64::from(er[i]);
+        }
+        *value += (coef * prior) as f32;
+    }
+}
+
+fn add_prior_span_16_scalar(dst: &mut [f32], zr: &[f64], e_span: &[f32], coef: f64) {
+    let zr: [f64; 16] = zr.try_into().expect("zr width 16");
+    let (e_chunks, _) = e_span.as_chunks::<16>();
+    for (value, er) in dst.iter_mut().zip(e_chunks) {
+        let mut prior = 0.0f64;
+        for i in 0..16 {
+            prior += zr[i] * f64::from(er[i]);
+        }
+        *value += (coef * prior) as f32;
+    }
+}
+
+/// Vectorised `add_prior` over 4 consecutive vocab entries at a time for
+/// `embed_dim == 16`. Each lane accumulates `i = 0..16` with `mul` then `add`
+/// (no FMA), so every output logit is bit-identical to `add_prior_span_16_scalar`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_prior_span_16_avx2(dst: &mut [f32], zr: &[f64], e_span: &[f32], coef: f64) {
+    use std::arch::x86_64::*;
+
+    assert_eq!(zr.len(), 16);
+    assert_eq!(e_span.len(), dst.len() * 16);
+
+    let vcoef = _mm256_set1_pd(coef);
+    let n4 = dst.len() & !3;
+    let dst_ptr = dst.as_mut_ptr();
+    let e_ptr = e_span.as_ptr();
+
+    let mut v = 0usize;
+    while v < n4 {
+        let mut acc = _mm256_setzero_pd();
+        let ep = unsafe { e_ptr.add(v * 16) };
+        for g in 0..4 {
+            let col = g * 4;
+            let (r0, r1, r2, r3) = unsafe {
+                (
+                    _mm_loadu_ps(ep.add(col)),
+                    _mm_loadu_ps(ep.add(16 + col)),
+                    _mm_loadu_ps(ep.add(32 + col)),
+                    _mm_loadu_ps(ep.add(48 + col)),
+                )
+            };
+            // Transpose 4x4 f32 block so each column register holds 4 vocab
+            // entries for one `embed_dim` coordinate.
+            let t0 = _mm_unpacklo_ps(r0, r1);
+            let t1 = _mm_unpackhi_ps(r0, r1);
+            let t2 = _mm_unpacklo_ps(r2, r3);
+            let t3 = _mm_unpackhi_ps(r2, r3);
+            let cols = [
+                _mm_movelh_ps(t0, t2),
+                _mm_movehl_ps(t2, t0),
+                _mm_movelh_ps(t1, t3),
+                _mm_movehl_ps(t3, t1),
+            ];
+            for (k, c) in cols.into_iter().enumerate() {
+                let zv = _mm256_set1_pd(zr[col + k]);
+                let ev = _mm256_cvtps_pd(c);
+                acc = _mm256_add_pd(acc, _mm256_mul_pd(zv, ev));
+            }
+        }
+        let delta = _mm256_cvtpd_ps(_mm256_mul_pd(vcoef, acc));
+        unsafe {
+            let cur = _mm_loadu_ps(dst_ptr.add(v));
+            _mm_storeu_ps(dst_ptr.add(v), _mm_add_ps(cur, delta));
+        }
+        v += 4;
+    }
+    if n4 < dst.len() {
+        add_prior_span_16_scalar(&mut dst[n4..], zr, &e_span[n4 * 16..], coef);
+    }
 }
 
 /// Logits per `add_prior` task: large enough that scheduling is noise next to
@@ -909,36 +1048,35 @@ pub fn softmax_e(
 /// `softmax(row) @ E` for one row of logits into `dst`, f64 accumulators in
 /// vocab order.
 fn softmax_e_row(row: &[f32], e: &[f32], embed_dim: usize, dst: &mut [f64]) {
+    if embed_dim == 16 {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 is verified by runtime detection above, and
+            // `softmax_e_row_16_avx2` asserts all slice lengths before pointer
+            // arithmetic.
+            unsafe {
+                softmax_e_row_16_avx2(row, e, dst);
+            }
+            return;
+        }
+        softmax_e_row_16_scalar(row, e, dst);
+        return;
+    }
     let mut max = f32::NEG_INFINITY;
     for &value in row {
         if value > max {
             max = value;
         }
     }
+    let max64 = f64::from(max);
     let mut sum = 0.0f64;
-    if embed_dim == 16 {
-        // The shipped table width: two eight-lane accumulators, so the sum
-        // order is fixed and does not depend on the table layout.
-        let mut acc0 = [0.0f64; 8];
-        let mut acc1 = [0.0f64; 8];
-        for (v, &logit) in row.iter().enumerate() {
-            let w = f64::from((f64::from(logit) - f64::from(max)).exp() as f32);
-            sum += w;
-            let row_e = &e[v * embed_dim..(v + 1) * embed_dim];
-            for i in 0..8 {
-                acc0[i] += w * f64::from(row_e[i]);
-                acc1[i] += w * f64::from(row_e[i + 8]);
-            }
-        }
-        for i in 0..8 {
-            dst[i] = acc0[i] / sum;
-            dst[i + 8] = acc1[i] / sum;
-        }
-        return;
-    }
     let mut acc = vec![0.0f64; embed_dim];
     for (v, &logit) in row.iter().enumerate() {
-        let w = f64::from((f64::from(logit) - f64::from(max)).exp() as f32);
+        let d = f64::from(logit) - max64;
+        if d <= SOFTMAX_F32_UNDERFLOW {
+            continue;
+        }
+        let w = f64::from(d.exp() as f32);
         sum += w;
         let row_e = &e[v * embed_dim..(v + 1) * embed_dim];
         for i in 0..embed_dim {
@@ -947,6 +1085,120 @@ fn softmax_e_row(row: &[f32], e: &[f32], embed_dim: usize, dst: &mut [f64]) {
     }
     for i in 0..embed_dim {
         dst[i] = acc[i] / sum;
+    }
+}
+
+fn softmax_e_row_16_scalar(row: &[f32], e: &[f32], dst: &mut [f64]) {
+    let mut max = f32::NEG_INFINITY;
+    for &value in row {
+        if value > max {
+            max = value;
+        }
+    }
+    let max64 = f64::from(max);
+    let mut sum = 0.0f64;
+    // The shipped table width: two eight-lane accumulators, so the sum order
+    // is fixed and does not depend on the table layout.
+    let mut acc0 = [0.0f64; 8];
+    let mut acc1 = [0.0f64; 8];
+    for (v, &logit) in row.iter().enumerate() {
+        let d = f64::from(logit) - max64;
+        if d <= SOFTMAX_F32_UNDERFLOW {
+            continue;
+        }
+        let w = f64::from(d.exp() as f32);
+        sum += w;
+        let row_e = &e[v * 16..(v + 1) * 16];
+        for i in 0..8 {
+            acc0[i] += w * f64::from(row_e[i]);
+            acc1[i] += w * f64::from(row_e[i + 8]);
+        }
+    }
+    for i in 0..8 {
+        dst[i] = acc0[i] / sum;
+        dst[i + 8] = acc1[i] / sum;
+    }
+}
+
+/// Vectorised `softmax(row) @ E` for `embed_dim == 16`. Each of the 16 output
+/// lanes accumulates in vocab order with `mul` then `add` (no FMA), so every
+/// output is bit-identical to `softmax_e_row_16_scalar`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn softmax_e_row_16_avx2(row: &[f32], e: &[f32], dst: &mut [f64]) {
+    use std::arch::x86_64::*;
+
+    assert_eq!(e.len(), row.len() * 16);
+    assert_eq!(dst.len(), 16);
+
+    let mut vmax = _mm256_set1_ps(f32::NEG_INFINITY);
+    let n8 = row.len() & !7;
+    let row_ptr = row.as_ptr();
+    let mut idx = 0usize;
+    while idx < n8 {
+        let v = unsafe { _mm256_loadu_ps(row_ptr.add(idx)) };
+        // `_mm256_max_ps(v, vmax)` returns the second operand (`vmax`) when
+        // `v` is NaN, matching `if value > max { max = value }`.
+        vmax = _mm256_max_ps(v, vmax);
+        idx += 8;
+    }
+    let mut lanes = [0.0f32; 8];
+    unsafe {
+        _mm256_storeu_ps(lanes.as_mut_ptr(), vmax);
+    }
+    let mut max = f32::NEG_INFINITY;
+    for value in lanes {
+        if value > max {
+            max = value;
+        }
+    }
+    for &value in &row[n8..] {
+        if value > max {
+            max = value;
+        }
+    }
+
+    let max64 = f64::from(max);
+    let mut sum = 0.0f64;
+    let mut a0 = _mm256_setzero_pd();
+    let mut a1 = _mm256_setzero_pd();
+    let mut a2 = _mm256_setzero_pd();
+    let mut a3 = _mm256_setzero_pd();
+    let e_ptr = e.as_ptr();
+
+    for (v, &logit) in row.iter().enumerate() {
+        let d = f64::from(logit) - max64;
+        if d <= SOFTMAX_F32_UNDERFLOW {
+            continue;
+        }
+        let w = f64::from(d.exp() as f32);
+        sum += w;
+        let vw = _mm256_set1_pd(w);
+        let ep = unsafe { e_ptr.add(v * 16) };
+        unsafe {
+            a0 = _mm256_add_pd(a0, _mm256_mul_pd(vw, _mm256_cvtps_pd(_mm_loadu_ps(ep))));
+            a1 = _mm256_add_pd(
+                a1,
+                _mm256_mul_pd(vw, _mm256_cvtps_pd(_mm_loadu_ps(ep.add(4)))),
+            );
+            a2 = _mm256_add_pd(
+                a2,
+                _mm256_mul_pd(vw, _mm256_cvtps_pd(_mm_loadu_ps(ep.add(8)))),
+            );
+            a3 = _mm256_add_pd(
+                a3,
+                _mm256_mul_pd(vw, _mm256_cvtps_pd(_mm_loadu_ps(ep.add(12)))),
+            );
+        }
+    }
+
+    let vsum = _mm256_set1_pd(sum);
+    let dst_ptr = dst.as_mut_ptr();
+    unsafe {
+        _mm256_storeu_pd(dst_ptr, _mm256_div_pd(a0, vsum));
+        _mm256_storeu_pd(dst_ptr.add(4), _mm256_div_pd(a1, vsum));
+        _mm256_storeu_pd(dst_ptr.add(8), _mm256_div_pd(a2, vsum));
+        _mm256_storeu_pd(dst_ptr.add(12), _mm256_div_pd(a3, vsum));
     }
 }
 
@@ -1658,14 +1910,16 @@ fn run_generate<B: SigmaBackend + ?Sized>(
                 break;
             }
             let is_last = i + 1 == total_steps;
-            let need =
-                if observer.needs_logits() || (is_last && config.last_step == LastStep::Softmax) {
-                    DenoiseNeed::Logits
-                } else if is_last {
-                    DenoiseNeed::Argmax
-                } else {
-                    DenoiseNeed::Mean
-                };
+            let need = if observer.needs_logits() {
+                DenoiseNeed::Logits
+            } else if is_last {
+                match config.last_step {
+                    LastStep::Argmax => DenoiseNeed::Argmax,
+                    LastStep::Softmax => DenoiseNeed::ReadoutLogits,
+                }
+            } else {
+                DenoiseNeed::Mean
+            };
             let started = Instant::now();
             let out = backend.denoise_step(&z, block, gamma, x_sc.as_deref(), config.cfg, need)?;
             stats.denoise += started.elapsed();
@@ -2166,37 +2420,36 @@ impl Sigma {
     /// AR head on a checkpoint that ships one.
     fn ar_argmax(&mut self, hidden_rows: &[f32], rows: usize) -> Result<Vec<i32>, ForwardError> {
         let width = self.hidden;
-        let norm_weight = self
-            .model
-            .instance
+        let vocab = self.vocab;
+        let ForwardModel {
+            instance, scratch, ..
+        } = &mut self.model;
+        let norm = instance
             .head_input
             .norm()
-            .ok_or_else(|| unsupported("a stream head has no output norm"))?
-            .values
-            .clone();
-        let eps = self.model.instance.rms_epsilon;
-        let vocab = self.vocab;
-        let mut normed = vec![0.0f32; rows * width];
+            .ok_or_else(|| unsupported("a stream head has no output norm"))?;
+        let eps = instance.rms_epsilon;
+        self.scratch.normed.resize(rows * width, 0.0);
         for r in 0..rows {
             let row = r * width;
             mantle_ops::norm::rms_norm(
-                &mut normed[row..row + width],
+                &mut self.scratch.normed[row..row + width],
                 &hidden_rows[row..row + width],
-                &norm_weight,
+                &norm.values,
                 eps,
             );
         }
-        let mut logits = vec![0.0f32; rows * vocab];
+        self.scratch.logits.resize(rows * vocab, 0.0);
         project_rows(
-            &mut logits,
-            &self.model.instance.output,
-            &normed,
+            &mut self.scratch.logits[..rows * vocab],
+            &instance.output,
+            &self.scratch.normed[..rows * width],
             rows,
-            &mut self.model.scratch.quant_q16,
-            &mut self.model.scratch.quant_scales,
+            &mut scratch.quant_q16,
+            &mut scratch.quant_scales,
         )?;
         Ok((0..rows)
-            .map(|r| argmax(&logits[r * vocab..(r + 1) * vocab]))
+            .map(|r| argmax(&self.scratch.logits[r * vocab..(r + 1) * vocab]))
             .collect())
     }
 }
@@ -2827,5 +3080,204 @@ mod tests {
         // A zero row stays at zero rather than dividing by 1e-8.
         let zeros = normalise_embedding_table(&[0.0f32, 0.0], 1, 2).expect("zeros");
         assert!(zeros.iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn vectorised_prior_and_softmax_e_match_scalar_bit_for_bit() {
+        let mut state = 0xd1b5_4a32_d192_ed03u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+        };
+        // Non-multiples of 4 and 8 exercise both SIMD bodies and scalar tails,
+        // and extreme negative logits exercise the f32-underflow skip path.
+        for vocab in [1usize, 3, 7, 19, 1027] {
+            let mut logits: Vec<f32> = (0..vocab)
+                .map(|i| {
+                    if i % 5 == 0 {
+                        -250.0 + (next() * 10.0) as f32
+                    } else {
+                        (next() * 20.0) as f32
+                    }
+                })
+                .collect();
+            logits[vocab / 2] = 12.5;
+            let z: Vec<f64> = (0..16).map(|_| next() * 2.0).collect();
+            let e: Vec<f32> = (0..vocab * 16).map(|_| next() as f32).collect();
+
+            let mut got_l = logits.clone();
+            add_prior(&mut got_l, &z, 1, vocab, 16, 112.5, &e);
+            let mut want_l = logits.clone();
+            add_prior_span_16_scalar(&mut want_l, &z, &e, 112.5);
+            for (v, (g, w)) in got_l.iter().zip(&want_l).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    w.to_bits(),
+                    "add_prior mismatch at vocab {vocab} index {v}: {g} vs {w}"
+                );
+            }
+
+            let got_x = softmax_e(&got_l, &e, 1, vocab, 16);
+            let mut want_x = vec![0.0f64; 16];
+            softmax_e_row_16_scalar(&got_l, &e, &mut want_x);
+            for (i, (g, w)) in got_x.iter().zip(&want_x).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    w.to_bits(),
+                    "softmax_e mismatch at vocab {vocab} dim {i}: {g} vs {w}"
+                );
+            }
+            // Also verify underflow skip matches a no-skip scalar reference bit-for-bit.
+            let max64 = f64::from(got_l.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+            let mut sum = 0.0f64;
+            let mut acc = [0.0f64; 16];
+            for (v, &logit) in got_l.iter().enumerate() {
+                let w = f64::from((f64::from(logit) - max64).exp() as f32);
+                sum += w;
+                for i in 0..16 {
+                    acc[i] += w * f64::from(e[v * 16 + i]);
+                }
+            }
+            for i in 0..16 {
+                let ref_val = acc[i] / sum;
+                assert_eq!(
+                    got_x[i].to_bits(),
+                    ref_val.to_bits(),
+                    "underflow skip shifted bits at vocab {vocab} dim {i}: {} vs {ref_val}",
+                    got_x[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "empirical microbenchmark on Sigma [32|64, 131072] dimensions"]
+    fn bench_prior_and_softmax_e_sigma_dims() {
+        let vocab = 131_072usize;
+        let embed_dim = 16usize;
+        let iters = 10usize;
+        let mut state = 0x517c_c1b7_2722_0a95u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+        };
+        let e: Vec<f32> = (0..vocab * embed_dim).map(|_| next() as f32).collect();
+
+        for rows in [32usize, 64] {
+            let z: Vec<f64> = (0..rows * embed_dim).map(|_| next()).collect();
+            let base_logits: Vec<f32> = (0..rows * vocab).map(|_| (next() * 20.0) as f32).collect();
+
+            // 1. Old-style parallel scalar add_prior (with per-logit div/mod)
+            let mut l_old = base_logits.clone();
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                l_old.copy_from_slice(&base_logits);
+                l_old
+                    .par_chunks_mut(PRIOR_CHUNK)
+                    .enumerate()
+                    .for_each(|(chunk, values)| {
+                        let first = chunk * PRIOR_CHUNK;
+                        for (offset, value) in values.iter_mut().enumerate() {
+                            let (r, v) = ((first + offset) / vocab, (first + offset) % vocab);
+                            let zr = &z[r * embed_dim..(r + 1) * embed_dim];
+                            let er = &e[v * embed_dim..(v + 1) * embed_dim];
+                            let mut prior = 0.0f64;
+                            for i in 0..embed_dim {
+                                prior += zr[i] * f64::from(er[i]);
+                            }
+                            *value += (37.5 * prior) as f32;
+                        }
+                    });
+            }
+            let old_prior_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+            // 2. New parallel AVX2 add_prior
+            let mut l_new = base_logits.clone();
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                l_new.copy_from_slice(&base_logits);
+                add_prior(&mut l_new, &z, rows, vocab, embed_dim, 37.5, &e);
+            }
+            let new_prior_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            assert!(
+                l_old
+                    .iter()
+                    .zip(&l_new)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "add_prior bench outputs differed"
+            );
+
+            // 3. Old-style parallel scalar softmax_e (no underflow skip, scalar accum)
+            let mut x_old = vec![0.0f64; rows * embed_dim];
+            let t2 = Instant::now();
+            for _ in 0..iters {
+                x_old
+                    .par_chunks_mut(embed_dim)
+                    .zip(l_new.par_chunks(vocab))
+                    .for_each(|(dst, row)| {
+                        let mut max = f32::NEG_INFINITY;
+                        for &value in row {
+                            if value > max {
+                                max = value;
+                            }
+                        }
+                        let mut sum = 0.0f64;
+                        let mut acc0 = [0.0f64; 8];
+                        let mut acc1 = [0.0f64; 8];
+                        for (v, &logit) in row.iter().enumerate() {
+                            let w = f64::from((f64::from(logit) - f64::from(max)).exp() as f32);
+                            sum += w;
+                            let row_e = &e[v * 16..(v + 1) * 16];
+                            for i in 0..8 {
+                                acc0[i] += w * f64::from(row_e[i]);
+                                acc1[i] += w * f64::from(row_e[i + 8]);
+                            }
+                        }
+                        for i in 0..8 {
+                            dst[i] = acc0[i] / sum;
+                            dst[i + 8] = acc1[i] / sum;
+                        }
+                    });
+            }
+            let old_sm_ms = t2.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+            // 4. New parallel AVX2 softmax_e
+            let mut x_new = Vec::new();
+            let t3 = Instant::now();
+            for _ in 0..iters {
+                x_new = softmax_e(&l_new, &e, rows, vocab, embed_dim);
+            }
+            let new_sm_ms = t3.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            assert!(
+                x_old
+                    .iter()
+                    .zip(&x_new)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "softmax_e bench outputs differed"
+            );
+
+            // 5. Logits alloc+zero cost avoided per step (`vec![0.0f32; rows * vocab]`)
+            let t4 = Instant::now();
+            let mut sink = 0.0f32;
+            for _ in 0..iters {
+                let buf = vec![0.0f32; rows * vocab];
+                sink += buf[0];
+                std::hint::black_box(&buf);
+            }
+            let alloc_ms = t4.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            std::hint::black_box(sink);
+
+            println!(
+                "[{rows}, {vocab}] add_prior: {old_prior_ms:.2} ms -> {new_prior_ms:.2} ms ({:.2}x) | \
+                 softmax_e: {old_sm_ms:.2} ms -> {new_sm_ms:.2} ms ({:.2}x) | \
+                 logits alloc: {alloc_ms:.2} ms",
+                old_prior_ms / new_prior_ms,
+                old_sm_ms / new_sm_ms,
+            );
+        }
     }
 }

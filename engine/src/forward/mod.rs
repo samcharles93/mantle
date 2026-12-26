@@ -653,6 +653,10 @@ pub struct Model {
     /// Optional SpeCache 1-bit/2-bit key proxy + sparse exact-KV controller.
     /// `None` on the standard dense path.
     pub(crate) specache: Option<crate::specache::SpecacheState>,
+    /// Reusable per-layer side caches for prefix-free and guided continuous
+    /// blocks (`block_without_prefix`, `block_guided`), avoiding per-step
+    /// allocations.
+    pub(crate) isolated_caches: Vec<crate::kv::AttnCache>,
 }
 
 /// What [`Model::commit_block`] needs to keep a prefix of a verify block.
@@ -710,6 +714,7 @@ impl Model {
             hidden_taps: HiddenTaps::default(),
             pending_block: None,
             specache: None,
+            isolated_caches: Vec::new(),
         })
     }
 
