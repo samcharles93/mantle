@@ -1066,7 +1066,7 @@ mod tests {
         let (_, second) = output.take_thought_block().expect("second thought block");
         let second = second.expect("second formatted line");
         assert!(
-            !second.contains("3.2") && !second.contains("3.3"),
+            second.contains("µs") || second.contains("ms"),
             "second block must not reuse initial turn start: {second:?}"
         );
     }
