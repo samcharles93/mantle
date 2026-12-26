@@ -210,9 +210,7 @@ impl PrefixCache {
             // At least one prompt token must still run, because its logits are
             // the first sample.
             let len = common.min(max_reusable);
-            if len >= PREFIX_CACHE_MIN_TOKENS
-                && best.is_none_or(|(_, best_len)| len >= best_len)
-            {
+            if len >= PREFIX_CACHE_MIN_TOKENS && best.is_none_or(|(_, best_len)| len >= best_len) {
                 best = Some((idx, len));
             }
         }
@@ -241,11 +239,7 @@ impl PrefixCache {
         let positions: Vec<usize> = (0..want).collect();
         let mut out = Vec::with_capacity(caches.len());
         for src in caches {
-            let mut dst = AttnCache::new(
-                src.dtype(),
-                src.kv_stride(),
-                src.cache_len().min(want),
-            );
+            let mut dst = AttnCache::new(src.dtype(), src.kv_stride(), src.cache_len().min(want));
             if src.cache_len() > 0 && src.gather(&positions, &mut dst).is_err() {
                 return None;
             }
@@ -280,7 +274,8 @@ impl PrefixCache {
         if let Some(idx) = upgrade_idx {
             self.entries.remove(idx);
         }
-        while !self.entries.is_empty() && self.cached_tokens() + entry.tokens.len() > self.max_tokens
+        while !self.entries.is_empty()
+            && self.cached_tokens() + entry.tokens.len() > self.max_tokens
         {
             self.entries.remove(0);
         }

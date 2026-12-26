@@ -292,7 +292,10 @@ pub fn dot_q8_blocks_x8_group<const G: usize>(
 ) -> [[f32; 8]; G] {
     const BLOCK: usize = 32;
     let n = check_group(qs, usize::MAX, "dotQ8Blocks");
-    assert!(first_offset < BLOCK, "dotQ8Blocks: first_offset out of range");
+    assert!(
+        first_offset < BLOCK,
+        "dotQ8Blocks: first_offset out of range"
+    );
     let need_blocks = if n == 0 {
         0
     } else {
@@ -1056,11 +1059,11 @@ mod avx2 {
             while k + 8 <= hi {
                 // SAFETY: `v` is at least `head_dim >= hi` long and `k + 8 <= hi`.
                 let x = unsafe { q8x8_to_f32(v.as_ptr().add(k)) };
-                for i in 0..G {
+                for (i, &svi) in sv.iter().enumerate() {
                     // SAFETY: `i * head_dim + k + 8 <= G * head_dim == out.len()`.
                     unsafe {
                         let p = out.as_mut_ptr().add(i * head_dim + k);
-                        let term = _mm256_mul_ps(_mm256_mul_ps(sv[i], x), kv);
+                        let term = _mm256_mul_ps(_mm256_mul_ps(svi, x), kv);
                         _mm256_storeu_ps(p, _mm256_add_ps(_mm256_loadu_ps(p), term));
                     }
                 }
@@ -1528,7 +1531,12 @@ mod tests {
                 let len = (32 - off).min(head_dim - d);
                 let sc = scale_vecs[0][blk];
                 for (i, row) in out_ref.chunks_exact_mut(head_dim).enumerate() {
-                    accumulate_scaled_q8(&mut row[d..d + len], probs[i], sc, &row_vecs[0][d..d + len]);
+                    accumulate_scaled_q8(
+                        &mut row[d..d + len],
+                        probs[i],
+                        sc,
+                        &row_vecs[0][d..d + len],
+                    );
                 }
                 d += len;
                 off = 0;

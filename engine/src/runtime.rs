@@ -17,7 +17,6 @@ use crate::vision::VisionTower;
 use mantle_kernels::cpu;
 use mantle_kernels::gemm::gemm::{DEFAULT_TILE_N, PackedWeightF32};
 use mantle_kernels::gemm::quant::{BuiltPacked4x8, BuiltQuantCache};
-use std::sync::Arc;
 use mantle_model::MtpHFConfig;
 use mantle_model::RopeTables;
 use mantle_model::SingleForwardHFConfig;
@@ -25,6 +24,7 @@ use mantle_model::rope::RopeScaling;
 pub use mantle_model::{GdpChannelOrder, GdpSpec};
 pub use mantle_ops::GateActivation;
 use mcf::DType;
+use std::sync::Arc;
 
 /// One matrix the loader attached, with the tensor name it resolved to.
 ///

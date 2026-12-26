@@ -744,7 +744,8 @@ pub fn gemm_par_wt(
                 stride: width,
                 data: &mut buf,
             };
-            let need_pack = !matches!(w, WeightRef::PackedF32(p) if p.tile_n == tn && cs.is_multiple_of(tn));
+            let need_pack =
+                !matches!(w, WeightRef::PackedF32(p) if p.tile_n == tn && cs.is_multiple_of(tn));
             let mut pack_b = if need_pack {
                 vec![0.0f32; MAX_TILE_K * MAX_TILE_N]
             } else {

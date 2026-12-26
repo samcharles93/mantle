@@ -362,14 +362,13 @@ fn sigma_should_pack_bf16(path: &Path) -> bool {
             return false;
         };
         for line in meminfo.lines() {
-            if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                if let Some(kb) = rest
+            if let Some(rest) = line.strip_prefix("MemAvailable:")
+                && let Some(kb) = rest
                     .split_whitespace()
                     .next()
                     .and_then(|s| s.parse::<u64>().ok())
-                {
-                    return kb.saturating_mul(1024) >= need;
-                }
+            {
+                return kb.saturating_mul(1024) >= need;
             }
         }
         false

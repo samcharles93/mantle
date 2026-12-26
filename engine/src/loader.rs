@@ -6465,21 +6465,21 @@ mod tests {
 
     #[test]
     fn aliased_quant_tensors_share_cache_and_packed4_via_arc() {
-        let dir = std::env::temp_dir().join(format!(
-            "mantle-alias-quant-cache-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("mantle-alias-quant-cache-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("alias.mcf");
 
         let rows = 8usize;
         let cols = 64usize;
-        let q8_len =
-            usize::try_from(mcf::quant_payload_size(&[rows as u64, cols as u64], DType::Q8).unwrap())
-                .unwrap();
-        let k4_len =
-            usize::try_from(mcf::quant_payload_size(&[rows as u64, cols as u64], DType::K4).unwrap())
-                .unwrap();
+        let q8_len = usize::try_from(
+            mcf::quant_payload_size(&[rows as u64, cols as u64], DType::Q8).unwrap(),
+        )
+        .unwrap();
+        let k4_len = usize::try_from(
+            mcf::quant_payload_size(&[rows as u64, cols as u64], DType::K4).unwrap(),
+        )
+        .unwrap();
         let q8_a = vec![0x11u8; q8_len];
         let q8_b = vec![0x22u8; q8_len];
         let k4_a = vec![0x33u8; k4_len];
