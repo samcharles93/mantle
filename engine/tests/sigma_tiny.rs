@@ -605,6 +605,73 @@ fn one_guided_pass_equals_the_two_branch_passes() {
 }
 
 #[test]
+fn fused_commit_and_denoise_matches_separate_passes_bit_for_bit() {
+    use mantle_engine::diffusion::{DenoiseNeed, SigmaBackend};
+
+    let fixture = fixture();
+    let case = &fixture.denoise;
+    let commit_tokens = &case.prefix_ids[case.prefix_ids.len() / 2..];
+    let prefix = &case.prefix_ids[..case.prefix_ids.len() / 2];
+    let z = flatten_f64(&case.z);
+    let rows = case.z.len();
+
+    for &guidance in &[1.0f64, 3.0] {
+        let mut separate = Sigma::load(tiny_path(), 0).expect("load separate");
+        separate.model.reset();
+        let _ = separate.model.prefill(prefix).expect("prefix");
+        separate.encode_clean(commit_tokens).expect("commit");
+        let want = separate
+            .denoise_step(&z, rows, case.gamma, None, guidance, DenoiseNeed::Logits)
+            .expect("separate denoise");
+        let after_want = separate
+            .denoise_step(&z, rows, case.gamma, None, guidance, DenoiseNeed::Logits)
+            .expect("separate follow-up");
+
+        let mut fused = Sigma::load(tiny_path(), 0).expect("load fused");
+        fused.model.reset();
+        let _ = fused.model.prefill(prefix).expect("prefix");
+        let got = fused
+            .denoise_step_with_commit(
+                commit_tokens,
+                &z,
+                rows,
+                case.gamma,
+                None,
+                guidance,
+                DenoiseNeed::Logits,
+            )
+            .expect("fused commit+denoise");
+        let after_got = fused
+            .denoise_step(&z, rows, case.gamma, None, guidance, DenoiseNeed::Logits)
+            .expect("fused follow-up");
+
+        // Control without committing `commit_tokens` must diverge.
+        let mut control = Sigma::load(tiny_path(), 0).expect("load control");
+        control.model.reset();
+        let _ = control.model.prefill(prefix).expect("prefix");
+        let wrong = control
+            .denoise_step(&z, rows, case.gamma, None, guidance, DenoiseNeed::Logits)
+            .expect("control denoise");
+
+        assert_eq!(fused.model.position(), separate.model.position());
+        assert_eq!(
+            max_abs(&got.logits, &want.logits),
+            0.0,
+            "guidance={guidance}: fused logits differ from separate commit + denoise"
+        );
+        assert_eq!(
+            max_abs(&after_got.logits, &after_want.logits),
+            0.0,
+            "guidance={guidance}: follow-up denoise differs (commit KV mismatch)"
+        );
+        assert!(
+            max_abs(&wrong.logits, &want.logits) > 1e-2,
+            "guidance={guidance}: control without commit must diverge"
+        );
+    }
+}
+
+#[test]
 fn the_ddim_run_replays_the_reference_from_its_noise() {
     let fixture = fixture();
     let run = &fixture.ddim;

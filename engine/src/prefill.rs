@@ -697,6 +697,12 @@ pub(crate) enum Input<'a> {
     },
     /// Continuous rows, `[rows, hidden]`, `hidden` being the model width.
     Rows { data: &'a [f32], hidden: usize },
+    /// Clean commit tokens followed by continuous noisy rows in one pass.
+    TokensAndRows {
+        tokens: &'a [i32],
+        rows: &'a [f32],
+        hidden: usize,
+    },
 }
 
 impl Input<'_> {
@@ -704,6 +710,11 @@ impl Input<'_> {
         match self {
             Self::Tokens { tokens, .. } => tokens.len(),
             Self::Rows { data, hidden } => data.len() / (*hidden).max(1),
+            Self::TokensAndRows {
+                tokens,
+                rows,
+                hidden,
+            } => tokens.len() + rows.len() / (*hidden).max(1),
         }
     }
 
@@ -718,6 +729,9 @@ impl Input<'_> {
                 data: &data[offset * hidden..(offset + count) * hidden],
                 hidden: *hidden,
             },
+            Self::TokensAndRows { .. } => {
+                unreachable!("TokensAndRows runs as a single chunk")
+            }
         }
     }
 
@@ -727,7 +741,7 @@ impl Input<'_> {
     fn tokens(&self) -> &[i32] {
         match self {
             Self::Tokens { tokens, .. } => tokens,
-            Self::Rows { .. } => &[],
+            Self::Rows { .. } | Self::TokensAndRows { .. } => &[],
         }
     }
 }
@@ -1324,6 +1338,32 @@ pub(crate) fn block_guided_into(
     block_rows_into(model, rows, BlockPrefix::Guided, out)
 }
 
+/// Fused causal commit of `commit_tokens` plus bidirectional denoise of `rows`
+/// in one forward pass: commit rows attend causally over `0..=start_pos+r`
+/// (advancing `model.pos` by `commit_tokens.len()`), and noisy rows attend
+/// bidirectionally over the prefix, the commit rows, and each other. Writes
+/// only the noisy rows' `[rows, hidden]` residuals into `out`.
+pub(crate) fn block_commit_and_bidirectional_into(
+    model: &mut Model,
+    commit_tokens: &[i32],
+    rows: &[f32],
+    out: &mut Vec<f32>,
+) -> Result<(), ForwardError> {
+    block_commit_rows_into(model, commit_tokens, rows, BlockPrefix::Cached, out)
+}
+
+/// Fused causal commit of `commit_tokens` plus guided denoise of `rows`
+/// (`[cond; uncond]`) in one pass. Writes only the `[2 * rows, hidden]`
+/// denoiser residuals into `out`.
+pub(crate) fn block_commit_and_guided_into(
+    model: &mut Model,
+    commit_tokens: &[i32],
+    rows: &[f32],
+    out: &mut Vec<f32>,
+) -> Result<(), ForwardError> {
+    block_commit_rows_into(model, commit_tokens, rows, BlockPrefix::Guided, out)
+}
+
 /// Causal encode of `tokens` at their own positions: K/V written, `Pos`
 /// advanced, hidden rows returned, no logits. The diffusion commit pass and the
 /// speculative verify pass both need this shape, and so does any caller that
@@ -1559,6 +1599,7 @@ fn block_rows_into(
                 rope_delta: 0,
                 positions_3d: None,
                 non_causal: true,
+                causal_prefix: 0,
                 isolated,
             },
             Emit::None,
@@ -1577,6 +1618,152 @@ fn block_rows_into(
         }
     }
     result?;
+    Ok(())
+}
+
+fn block_commit_rows_into(
+    model: &mut Model,
+    commit_tokens: &[i32],
+    rows: &[f32],
+    prefix: BlockPrefix,
+    out: &mut Vec<f32>,
+) -> Result<(), ForwardError> {
+    if commit_tokens.is_empty() {
+        return block_rows_into(model, rows, prefix, out);
+    }
+    let hidden = model.dims.hidden;
+    if hidden == 0 || !rows.len().is_multiple_of(hidden) {
+        return Err(shape_error(
+            "continuous block",
+            format!("{} values are not whole rows of {hidden}", rows.len()),
+        ));
+    }
+    let c = commit_tokens.len();
+    let noisy_total = rows.len() / hidden;
+    let (n_noisy, min_rows) = match prefix {
+        BlockPrefix::Guided => (noisy_total / 2, 4),
+        BlockPrefix::Cached => (noisy_total, 2),
+        BlockPrefix::Without => {
+            return Err(shape_error(
+                "continuous block",
+                "commit+denoise cannot run without prefix",
+            ));
+        }
+    };
+    let total = c + noisy_total;
+    if !(min_rows..=model.max_batch).contains(&noisy_total)
+        || total > model.max_batch
+        || (prefix == BlockPrefix::Guided && !noisy_total.is_multiple_of(2))
+    {
+        return Err(shape_error(
+            "continuous block",
+            format!(
+                "{c}+{noisy_total} rows outside [{min_rows},{}]",
+                model.max_batch
+            ),
+        ));
+    }
+    let mut check_tokens = Vec::with_capacity(total);
+    check_tokens.extend_from_slice(commit_tokens);
+    check_tokens.resize(total, 0);
+    if let Some(reason) = ineligible_reason(
+        &model.instance,
+        &check_tokens,
+        model.pos,
+        model.max_context(),
+        model.scratch.scores.len(),
+        model.max_batch,
+        2,
+    ) {
+        return Err(ForwardError::Unsupported {
+            tensor: "continuous block".to_string(),
+            message: reason,
+        });
+    }
+    if let Some(reason) = non_causal_ineligible(&model.instance) {
+        return Err(ForwardError::Unsupported {
+            tensor: "continuous block".to_string(),
+            message: reason,
+        });
+    }
+
+    if prefix == BlockPrefix::Guided {
+        ensure_isolated_caches(&model.instance, &mut model.isolated_caches, n_noisy);
+    }
+
+    let main_span = c + n_noisy;
+    for (index, layer) in model.instance.layers.iter().enumerate() {
+        let cache_len = layer.attn_cache.cache_len();
+        if cache_len > 0 && model.pos + main_span > cache_len {
+            return Err(shape_error(
+                "continuous block",
+                format!(
+                    "layer {index} cache of {cache_len} cannot hold positions up to {}",
+                    model.pos + main_span
+                ),
+            ));
+        }
+    }
+
+    let start_pos = model.pos;
+    preflight_caches(&mut model.instance, start_pos, main_span);
+    let mut local;
+    let result = {
+        let Model {
+            instance,
+            scratch,
+            batch,
+            config,
+            hidden_taps,
+            isolated_caches,
+            ..
+        } = model;
+        let batch = match batch.as_mut() {
+            Some(batch) => batch,
+            None => {
+                local = BatchScratch::new(instance, total).ok_or_else(|| {
+                    shape_error("continuous block", "cannot allocate a batch scratch")
+                })?;
+                &mut local
+            }
+        };
+        let isolated = if prefix == BlockPrefix::Guided {
+            Some(isolated_caches.as_mut_slice())
+        } else {
+            None
+        };
+        chunk_forward(
+            instance,
+            scratch,
+            batch,
+            config,
+            hidden_taps,
+            Input::TokensAndRows {
+                tokens: commit_tokens,
+                rows,
+                hidden,
+            },
+            BatchTarget::Prefill {
+                start_pos,
+                position_offset: 0,
+                rope_delta: 0,
+                positions_3d: None,
+                non_causal: true,
+                causal_prefix: c,
+                isolated,
+            },
+            Emit::None,
+            Some(out),
+            None,
+        )
+    };
+    result?;
+    model.pos = start_pos + c;
+    // Strip the commit rows from `out`, leaving only the noisy residuals.
+    let drop_elems = c * hidden;
+    let keep_elems = noisy_total * hidden;
+    out.copy_within(drop_elems..drop_elems + keep_elems, 0);
+    out.truncate(keep_elems);
     Ok(())
 }
 
@@ -1716,6 +1903,7 @@ fn run_chunks(
                 rope_delta,
                 positions_3d: positions_3d.map(|p| &p[start..end]),
                 non_causal,
+                causal_prefix: 0,
                 isolated: None,
             },
             chunk_emit,
@@ -1774,6 +1962,10 @@ enum BatchTarget<'a, 'b> {
         /// Per-row `[t, h, w]` position IDs for this chunk during 3D MRoPE prefill.
         positions_3d: Option<&'a [[usize; 3]]>,
         non_causal: bool,
+        /// Number of leading rows in this chunk that attend causally before
+        /// the trailing `non_causal` (and optional `isolated`) rows. Zero for
+        /// plain causal or plain bidirectional passes.
+        causal_prefix: usize,
         /// One empty cache per layer when the batch is two halves at the same
         /// positions: the first attends the prefix and stores into the layer
         /// caches, the second sees only itself through these. Guidance runs
@@ -1795,6 +1987,7 @@ impl<'b> BatchTarget<'_, 'b> {
                 rope_delta,
                 positions_3d,
                 non_causal,
+                causal_prefix,
                 isolated,
             } => BatchTarget::Prefill {
                 start_pos: *start_pos,
@@ -1802,6 +1995,7 @@ impl<'b> BatchTarget<'_, 'b> {
                 rope_delta: *rope_delta,
                 positions_3d: *positions_3d,
                 non_causal: *non_causal,
+                causal_prefix: *causal_prefix,
                 isolated: isolated.as_deref_mut(),
             },
             Self::Decode { seqs } => BatchTarget::Decode { seqs },
@@ -1809,17 +2003,19 @@ impl<'b> BatchTarget<'_, 'b> {
     }
 
     /// Model position of row `r`, for RoPE and the llama 4 query scale. The
-    /// isolated half repeats the first half's positions.
+    /// isolated half repeats the conditional half's positions.
     fn row_pos(&self, r: usize, n: usize) -> usize {
         match self {
             Self::Prefill {
                 start_pos,
                 position_offset,
+                causal_prefix,
                 isolated,
                 ..
             } => {
+                let c = *causal_prefix;
                 let r = match isolated {
-                    Some(_) if r >= n / 2 => r - n / 2,
+                    Some(_) if r >= c + (n - c) / 2 => r - (n - c) / 2,
                     _ => r,
                 };
                 start_pos + position_offset + r
@@ -1920,6 +2116,26 @@ fn chunk_forward(
                 ));
             }
             batch.x[..n * hidden].copy_from_slice(&data[..n * hidden]);
+        }
+        Input::TokensAndRows { tokens, rows, .. } => {
+            let c = tokens.len();
+            let noisy_elems = (n - c) * hidden;
+            if rows.len() < noisy_elems {
+                return Err(shape_error(
+                    "continuous rows",
+                    format!("{} values for {} rows of {hidden}", rows.len(), n - c),
+                ));
+            }
+            for (r, &tok) in tokens.iter().enumerate() {
+                let row = &mut batch.x[r * hidden..(r + 1) * hidden];
+                embed_row(&instance.embeddings, tok as usize, row)?;
+                if let Some(norm) = &instance.embedding_norm {
+                    rms_norm(&mut batch.norm[..hidden], row, &norm.values, eps);
+                    row.copy_from_slice(&batch.norm[..hidden]);
+                }
+            }
+            scale_embeddings(&mut batch.x[..c * hidden], config, instance.mu_p_scale);
+            batch.x[c * hidden..n * hidden].copy_from_slice(&rows[..noisy_elems]);
         }
     }
     let streams = match &instance.head_input {
@@ -2830,6 +3046,7 @@ fn run_slots_layers(
                     rope_delta: 0,
                     positions_3d: None,
                     non_causal: false,
+                    causal_prefix: 0,
                     isolated: None,
                 };
                 if instance.layers[index].delta_net.is_some() {
@@ -2883,6 +3100,7 @@ fn run_slots_layers(
                     rope_delta: 0,
                     positions_3d: None,
                     non_causal: true,
+                    causal_prefix: 0,
                     isolated: None,
                 };
                 let (_, layer_scale, _) =
@@ -3488,10 +3706,105 @@ fn attention_block(
             rope_delta: _,
             positions_3d: _,
             non_causal,
+            causal_prefix,
             isolated,
         } => {
             let _ = position_offset;
-            if let Some(caches) = isolated {
+            if causal_prefix > 0 {
+                let c = causal_prefix;
+                if !non_causal
+                    || c >= n
+                    || instance.layers[index].qsa_indexer.is_some()
+                    || (isolated.is_some() && !(n - c).is_multiple_of(2))
+                {
+                    return Err(shape_error(
+                        &format!("layer {index}"),
+                        "causal_prefix requires non_causal noisy tail without indexed attention",
+                    ));
+                }
+                // Leading commit rows store their K/V and attend causally,
+                // never seeing the trailing noisy rows.
+                for r in 0..c {
+                    store_row(instance, index, start_pos, r, kv_stride, &k[..], &v[..]);
+                }
+                let last_c = (start_pos + c - 1) % cache_len;
+                instance.layers[index].attn_cache.ensure_pos(last_c);
+                attend_rows(
+                    instance,
+                    softcap,
+                    kv_split,
+                    index,
+                    start_pos,
+                    c,
+                    &q[..c * q_dim],
+                    &mut attn[..c * q_dim],
+                    false,
+                );
+                // Trailing noisy rows attend bidirectionally over prefix +
+                // commit rows + noisy rows (and isolated side cache for CFG).
+                if let Some(caches) = isolated {
+                    let half = (n - c) / 2;
+                    for r in c..c + half {
+                        store_row(instance, index, start_pos, r, kv_stride, &k[..], &v[..]);
+                    }
+                    let last_m = (start_pos + c + half - 1) % cache_len;
+                    instance.layers[index].attn_cache.ensure_pos(last_m);
+                    attend_rows(
+                        instance,
+                        softcap,
+                        kv_split,
+                        index,
+                        start_pos + c,
+                        half,
+                        &q[c * q_dim..(c + half) * q_dim],
+                        &mut attn[c * q_dim..(c + half) * q_dim],
+                        true,
+                    );
+                    std::mem::swap(&mut instance.layers[index].attn_cache, &mut caches[index]);
+                    for r in 0..half {
+                        store_row(
+                            instance,
+                            index,
+                            0,
+                            r,
+                            kv_stride,
+                            &k[(c + half) * kv_stride..],
+                            &v[(c + half) * kv_stride..],
+                        );
+                    }
+                    instance.layers[index].attn_cache.ensure_pos(half - 1);
+                    attend_rows(
+                        instance,
+                        softcap,
+                        kv_split,
+                        index,
+                        0,
+                        half,
+                        &q[(c + half) * q_dim..],
+                        &mut attn[(c + half) * q_dim..],
+                        true,
+                    );
+                    std::mem::swap(&mut instance.layers[index].attn_cache, &mut caches[index]);
+                } else {
+                    let noisy = n - c;
+                    for r in c..n {
+                        store_row(instance, index, start_pos, r, kv_stride, &k[..], &v[..]);
+                    }
+                    let last_m = (start_pos + n - 1) % cache_len;
+                    instance.layers[index].attn_cache.ensure_pos(last_m);
+                    attend_rows(
+                        instance,
+                        softcap,
+                        kv_split,
+                        index,
+                        start_pos + c,
+                        noisy,
+                        &q[c * q_dim..],
+                        &mut attn[c * q_dim..],
+                        true,
+                    );
+                }
+            } else if let Some(caches) = isolated {
                 if !non_causal
                     || instance.layers[index].qsa_indexer.is_some()
                     || !n.is_multiple_of(2)

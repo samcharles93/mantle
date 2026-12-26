@@ -26,7 +26,8 @@ use crate::forward::{ForwardError, Model as ForwardModel, Scratch};
 use crate::loader::{LoadError, LoadOptions, load_mat, load_model_with_config};
 use crate::model::ModelFile;
 use crate::prefill::{
-    block_bidirectional, block_bidirectional_into, block_guided_into, block_without_prefix,
+    block_bidirectional, block_bidirectional_into, block_commit_and_bidirectional_into,
+    block_commit_and_guided_into, block_guided_into, block_without_prefix,
     project_rows,
 };
 use crate::runtime::Weight;
@@ -234,6 +235,27 @@ pub trait SigmaBackend {
         guidance: f64,
         need: DenoiseNeed,
     ) -> Result<Denoise, ForwardError>;
+
+    /// Commit `commit_tokens` causally and run one denoiser step over the
+    /// following `rows` noisy positions. Backends that support mixed
+    /// causal+bidirectional passes fuse both into a single forward pass;
+    /// others fall back to separate `encode_clean` + `denoise_step`.
+    #[allow(clippy::too_many_arguments)]
+    fn denoise_step_with_commit(
+        &mut self,
+        commit_tokens: &[i32],
+        z: &[f64],
+        rows: usize,
+        gamma: f64,
+        x_sc: Option<&[f64]>,
+        guidance: f64,
+        need: DenoiseNeed,
+    ) -> Result<Denoise, ForwardError> {
+        if !commit_tokens.is_empty() {
+            self.encode_clean(commit_tokens)?;
+        }
+        self.denoise_step(z, rows, gamma, x_sc, guidance, need)
+    }
 }
 
 impl<T: SigmaBackend + ?Sized> SigmaBackend for Box<T> {
@@ -299,6 +321,19 @@ impl<T: SigmaBackend + ?Sized> SigmaBackend for Box<T> {
         need: DenoiseNeed,
     ) -> Result<Denoise, ForwardError> {
         (**self).denoise_step(z, rows, gamma, x_sc, guidance, need)
+    }
+
+    fn denoise_step_with_commit(
+        &mut self,
+        commit_tokens: &[i32],
+        z: &[f64],
+        rows: usize,
+        gamma: f64,
+        x_sc: Option<&[f64]>,
+        guidance: f64,
+        need: DenoiseNeed,
+    ) -> Result<Denoise, ForwardError> {
+        (**self).denoise_step_with_commit(commit_tokens, z, rows, gamma, x_sc, guidance, need)
     }
 }
 
@@ -587,6 +622,20 @@ impl Sigma {
         guidance: f64,
         need: DenoiseNeed,
     ) -> Result<Denoise, ForwardError> {
+        self.denoise_with_commit_and_need(&[], z, rows, gamma, x_sc, guidance, need)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn denoise_with_commit_and_need(
+        &mut self,
+        commit_tokens: &[i32],
+        z: &[f64],
+        rows: usize,
+        gamma: f64,
+        x_sc: Option<&[f64]>,
+        guidance: f64,
+        need: DenoiseNeed,
+    ) -> Result<Denoise, ForwardError> {
         let ed = self.config.embed_dim;
         let hidden = self.hidden;
         if rows == 0 || z.len() != rows * ed {
@@ -692,11 +741,20 @@ impl Sigma {
         }
         let vocab = self.vocab;
         if readout_only {
-            block_bidirectional_into(
-                &mut self.model,
-                &self.scratch.h[..h_len],
-                &mut self.scratch.hidden_rows,
-            )?;
+            if commit_tokens.is_empty() {
+                block_bidirectional_into(
+                    &mut self.model,
+                    &self.scratch.h[..h_len],
+                    &mut self.scratch.hidden_rows,
+                )?;
+            } else {
+                block_commit_and_bidirectional_into(
+                    &mut self.model,
+                    commit_tokens,
+                    &self.scratch.h[..h_len],
+                    &mut self.scratch.hidden_rows,
+                )?;
+            }
             self.head_logits_into(rows)?;
             let logits = &mut self.scratch.logits[..rows * vocab];
             if !self.config.replaid_disable_output_prior {
@@ -714,11 +772,20 @@ impl Sigma {
         }
         let keep_logits = need == DenoiseNeed::Logits || self.capture;
         if !use_guidance {
-            block_bidirectional_into(
-                &mut self.model,
-                &self.scratch.h[..h_len],
-                &mut self.scratch.hidden_rows,
-            )?;
+            if commit_tokens.is_empty() {
+                block_bidirectional_into(
+                    &mut self.model,
+                    &self.scratch.h[..h_len],
+                    &mut self.scratch.hidden_rows,
+                )?;
+            } else {
+                block_commit_and_bidirectional_into(
+                    &mut self.model,
+                    commit_tokens,
+                    &self.scratch.h[..h_len],
+                    &mut self.scratch.hidden_rows,
+                )?;
+            }
             self.head_logits_into(rows)?;
             // The encoder's output is the final norm applied to the residual
             // stream; the head reads that, not the raw rows.
@@ -749,11 +816,20 @@ impl Sigma {
         self.scratch
             .both
             .extend_from_slice(&self.scratch.h_uncond[..h_len]);
-        block_guided_into(
-            &mut self.model,
-            &self.scratch.both,
-            &mut self.scratch.hidden_rows,
-        )?;
+        if commit_tokens.is_empty() {
+            block_guided_into(
+                &mut self.model,
+                &self.scratch.both,
+                &mut self.scratch.hidden_rows,
+            )?;
+        } else {
+            block_commit_and_guided_into(
+                &mut self.model,
+                commit_tokens,
+                &self.scratch.both,
+                &mut self.scratch.hidden_rows,
+            )?;
+        }
         self.head_logits_into(2 * rows)?;
         let split = rows * vocab;
         let (logits_c, logits_u) = self.scratch.logits[..2 * split].split_at_mut(split);
@@ -1919,6 +1995,7 @@ fn run_generate<B: SigmaBackend + ?Sized>(
     }
 
     let mut committed: Vec<i32> = Vec::with_capacity(max_new);
+    let mut pending_commit: Vec<i32> = Vec::new();
     let mut z = vec![0.0f64; block * ed];
     let total_steps = grid.len();
     while committed.len() < max_new {
@@ -1961,7 +2038,29 @@ fn run_generate<B: SigmaBackend + ?Sized>(
                 DenoiseNeed::Mean
             };
             let started = Instant::now();
-            let out = backend.denoise_step(&z, block, gamma, x_sc.as_deref(), config.cfg, need)?;
+            let out = if i == 0 && !pending_commit.is_empty() {
+                match backend.denoise_step_with_commit(
+                    &pending_commit,
+                    &z,
+                    block,
+                    gamma,
+                    x_sc.as_deref(),
+                    config.cfg,
+                    need,
+                ) {
+                    Ok(out) => {
+                        cached_tokens.extend_from_slice(&pending_commit);
+                        pending_commit.clear();
+                        out
+                    }
+                    Err(err) => {
+                        cached_tokens.clear();
+                        return Err(err);
+                    }
+                }
+            } else {
+                backend.denoise_step(&z, block, gamma, x_sc.as_deref(), config.cfg, need)?
+            };
             stats.denoise += started.elapsed();
             stats.nfe += out.nfe as usize;
             observer.on_step(block_index, i, gamma, &out, &z);
@@ -2011,15 +2110,9 @@ fn run_generate<B: SigmaBackend + ?Sized>(
             stats.cancelled = true;
             break;
         }
-        // Commit pass: the block's tokens are encoded causally at their own
-        // positions, which is what makes them visible to the next block.
-        let started = Instant::now();
-        if let Err(err) = backend.encode_clean(&block_tokens) {
-            cached_tokens.clear();
-            return Err(err);
-        }
-        stats.commit += started.elapsed();
-        cached_tokens.extend_from_slice(&block_tokens);
+        // Defer committing this block until step 0 of the next block so the
+        // causal commit and first denoiser pass share every weight read.
+        pending_commit = block_tokens;
     }
     Ok((committed, stats))
 }
@@ -2301,6 +2394,33 @@ impl SigmaBackend for Sigma {
         need: DenoiseNeed,
     ) -> Result<Denoise, ForwardError> {
         self.denoise_with_need(z, rows, gamma, x_sc, guidance, need)
+    }
+
+    fn denoise_step_with_commit(
+        &mut self,
+        commit_tokens: &[i32],
+        z: &[f64],
+        rows: usize,
+        gamma: f64,
+        x_sc: Option<&[f64]>,
+        guidance: f64,
+        need: DenoiseNeed,
+    ) -> Result<Denoise, ForwardError> {
+        let readout_only =
+            matches!(need, DenoiseNeed::Argmax | DenoiseNeed::ReadoutLogits) && !self.capture;
+        let pass_rows = if guidance != 1.0 && !readout_only {
+            2 * rows
+        } else {
+            rows
+        };
+        if !commit_tokens.is_empty() && commit_tokens.len() + pass_rows <= self.model.max_batch() {
+            self.denoise_with_commit_and_need(commit_tokens, z, rows, gamma, x_sc, guidance, need)
+        } else {
+            if !commit_tokens.is_empty() {
+                self.encode_clean(commit_tokens)?;
+            }
+            self.denoise_with_need(z, rows, gamma, x_sc, guidance, need)
+        }
     }
 }
 
