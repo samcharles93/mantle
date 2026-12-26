@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use jni::objects::{GlobalRef, JObject, JString, JValue};
 use jni::sys::{jint, jlong, jstring};
 use jni::{JNIEnv, JavaVM};
+use mantle_app::stops::stop_tokens_for_resolved;
 use mantle_app::template::resolve::prompt_template;
 use mantle_app::template::{Engine as TemplateEngine, Message, RenderOptions};
 use mantle_decoding::gen_config::{GenDefaults, parse_hf_generation_defaults};
@@ -23,9 +24,7 @@ use mantle_tokenizer::from_mcf::{TokenizerPaths, TokenizerSource, load_tokenizer
 use mcf::SectionType;
 use serde_json::{Value, json};
 
-use super::{
-    NoThinkingStream, TokenizerCodec, flush_answer, push_answer, sampler_config, stop_tokens_for,
-};
+use super::{NoThinkingStream, TokenizerCodec, flush_answer, push_answer, sampler_config};
 
 pub enum Command {
     GenerateBatch {
@@ -139,7 +138,8 @@ impl BatchEngine {
             return Err("continuous batching is unavailable for this model".to_string());
         }
         let max_batch = available.min(requested_batch.clamp(1, 4));
-        let stop_tokens = stop_tokens_for(&tokenizer, &gen_defaults, &tok_cfg);
+        let stop_tokens =
+            stop_tokens_for_resolved(&tokenizer, &gen_defaults, &tok_cfg, &hf_cfg, &arch, None);
         let prefix_cache = PrefixCache::new(context_limit.min(1024));
         Ok(Self {
             batcher,

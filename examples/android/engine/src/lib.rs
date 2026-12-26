@@ -18,9 +18,10 @@ use jni::JavaVM;
 use jni::objects::{GlobalRef, JObject, JString, JValue};
 use jni::sys::{jfloat, jint, jlong, jstring};
 
+use mantle_app::stops::stop_tokens_for_resolved;
 use mantle_app::template::resolve::prompt_template;
 use mantle_app::template::{Engine as TemplateEngine, Message, RenderOptions};
-use mantle_decoding::gen_config::{GenDefaults, build_stop_tokens, parse_hf_generation_defaults};
+use mantle_decoding::gen_config::{GenDefaults, parse_hf_generation_defaults};
 use mantle_decoding::reasoning::{DeltaKind, Splitter, ThinkTags};
 use mantle_decoding::sampler::{Sampler, SamplerConfig};
 use mantle_decoding::think_budget::{
@@ -222,42 +223,6 @@ fn sampler_config(gen_defaults: &GenDefaults, temperature: Option<f32>) -> Sampl
     }
 }
 
-/// EOS plus any single-token turn-end marker named by the chat template.
-fn stop_tokens_for(tokenizer: &Tokenizer, gen_defaults: &GenDefaults, tok_cfg: &[u8]) -> Vec<i32> {
-    let eos = tokenizer.eos_id().map(|id| id as i32).unwrap_or(-1);
-    let mut stops = build_stop_tokens(eos, &gen_defaults.eos_token_ids);
-    const TURN_END_MARKERS: &[&str] = &[
-        "<|im_end|>",
-        "<|eot_id|>",
-        "<end_of_turn>",
-        "<|turn_end|>",
-        "<|end|>",
-        "<|return|>",
-        "</s>",
-    ];
-    let Some(template) = serde_json::from_slice::<serde_json::Value>(tok_cfg)
-        .ok()
-        .and_then(|v| v.get("chat_template")?.as_str().map(str::to_string))
-    else {
-        return stops;
-    };
-    let specials = tokenizer.special_tokens();
-    for &marker in TURN_END_MARKERS {
-        if !template.contains(marker) || !specials.iter().any(|s| s == marker) {
-            continue;
-        }
-        if let Ok(ids) = tokenizer.encode_raw(marker)
-            && ids.len() == 1
-        {
-            let id = ids[0] as i32;
-            if !stops.contains(&id) {
-                stops.push(id);
-            }
-        }
-    }
-    stops
-}
-
 fn load_engine(path: &str, max_context: usize) -> Result<Engine, String> {
     let label = path.to_string();
     let set = mcf::ContainerSet::map(path).map_err(|err| format!("open {path}: {err}"))?;
@@ -308,7 +273,8 @@ fn load_engine(path: &str, max_context: usize) -> Result<Engine, String> {
     let context_limit = instance.max_context;
     let runner = Runner::load(instance).map_err(|err| format!("load {path}: {err}"))?;
     let tokenizer = Arc::new(tokenizer);
-    let stop_tokens = stop_tokens_for(&tokenizer, &gen_defaults, &tok_cfg);
+    let stop_tokens =
+        stop_tokens_for_resolved(&tokenizer, &gen_defaults, &tok_cfg, &hf_cfg, &arch, None);
     let codec = TokenizerCodec(Arc::clone(&tokenizer));
     let sampler = Sampler::new(sampler_config(&gen_defaults, None));
     let session = Session::new(runner, sampler, codec, stop_tokens);
@@ -679,6 +645,37 @@ mod tests {
         let overridden = sampler_config(&defaults, Some(0.9));
         assert_eq!(overridden.temperature, 0.9);
         assert_eq!(overridden.top_p, 0.5);
+    }
+
+    #[test]
+    fn stop_tokens_derive_custom_template_marker() {
+        let tok_json = br#"{
+            "version": "1.0",
+            "added_tokens": [
+                {"id": 0, "content": "<|endoftext|>", "special": true},
+                {"id": 1, "content": "<|turn_open|>", "special": true},
+                {"id": 2, "content": "<|custom_end|>", "special": true}
+            ],
+            "model": {
+                "type": "BPE",
+                "vocab": {"<|endoftext|>": 0, "<|turn_open|>": 1, "<|custom_end|>": 2},
+                "merges": []
+            }
+        }"#;
+        let tok_cfg = br#"{
+            "eos_token": "<|endoftext|>",
+            "chat_template": "{% for m in messages %}<|turn_open|>{{ m['role'] }}\n{{ m['content'] }}<|custom_end|>\n{% endfor %}"
+        }"#;
+        let tokenizer = Tokenizer::from_slices(tok_json, tok_cfg).expect("tokenizer");
+        let stops = stop_tokens_for_resolved(
+            &tokenizer,
+            &GenDefaults::default(),
+            tok_cfg,
+            b"",
+            "custom",
+            None,
+        );
+        assert_eq!(stops, vec![0, 2]);
     }
 
     #[test]

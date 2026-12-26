@@ -297,9 +297,9 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
     let tokens: Vec<i32> = token_ids.iter().map(|&id| id as i32).collect();
 
     let stop = if args.no_template {
-        crate::turn::stop_tokens(&tokenizer, &gen_defaults)
+        mantle_app::stops::stop_tokens(&tokenizer, &gen_defaults)
     } else {
-        crate::turn::stop_tokens_for_resolved(
+        mantle_app::stops::stop_tokens_for_resolved(
             &tokenizer,
             &gen_defaults,
             &tok_cfg,

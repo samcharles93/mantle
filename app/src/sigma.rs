@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use mantle_app::stops::stop_tokens_for_resolved;
 use mantle_decoding::gen_config::{GenDefaults, parse_hf_generation_defaults};
 use mantle_decoding::sampler::Sampler;
 use mantle_engine::diffusion::{
@@ -27,7 +28,7 @@ use mcf::SectionType;
 
 use crate::paths;
 use crate::style::{self, StopMatcher};
-use crate::turn::{Loaded, ProfileReport, Ran, Turns, cap_steps, stop_tokens_for_resolved};
+use crate::turn::{Loaded, ProfileReport, Ran, Turns, cap_steps};
 use crate::{RunArgs, verify};
 
 /// Which decoder a `nemotron_labs_sigma` checkpoint runs.
