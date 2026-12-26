@@ -694,6 +694,38 @@ impl CudaParkState {
         }
     }
 
+    fn observe(
+        &mut self,
+        dev: &mantle_cuda::DeviceModel,
+        tokens: &[i32],
+        seq: &mut mantle_cuda::DeviceSequenceState,
+        reused: usize,
+    ) {
+        if !self.pool.cache.is_enabled() || tokens.len() < 8 || reused >= tokens.len() {
+            return;
+        }
+        let pinned = self.pinned_pool();
+        let chunk_bytes = pinned.borrow().chunk_bytes();
+        let Ok(footprint) = dev.estimate_parked_footprint(seq, chunk_bytes) else {
+            return;
+        };
+        if footprint.host_bytes > self.pool.max_bytes() {
+            return;
+        }
+        let cache = &mut self.pool.cache;
+        let mut evict = |needed: usize| {
+            while pinned.borrow().free_chunks() < needed {
+                if !cache.evict_oldest() {
+                    break;
+                }
+            }
+        };
+        if let Ok(parked) = dev.snapshot_active_sequence_async(&pinned, seq, &mut evict) {
+            let bytes = parked.host_bytes();
+            self.pool.cache.insert(tokens.to_vec(), bytes, parked);
+        }
+    }
+
     fn try_restore(
         &mut self,
         dev: &mut mantle_cuda::DeviceModel,
@@ -1296,7 +1328,10 @@ impl SlotSession for LoadedSession {
                         };
                         let u32_ids: Vec<u32> = ids[reused..].iter().map(|&t| t as u32).collect();
                         match dev.prefill_sequence(&mut seq, &u32_ids) {
-                            Ok(l) => (BatchSeq::Cuda(Box::new(seq)), l, prompt_len - reused),
+                            Ok(l) => {
+                                cuda_park.observe(dev, &ids, &mut seq, reused);
+                                (BatchSeq::Cuda(Box::new(seq)), l, prompt_len - reused)
+                            }
                             Err(err) => {
                                 return Err((req.tx, ApiError::from_engine_error(err.to_string())));
                             }

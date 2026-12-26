@@ -297,6 +297,63 @@ fn cuda_attention_f16_park_and_restore_is_bit_identical() {
 }
 
 #[test]
+fn cuda_concurrent_snapshot_keeps_active_seq_and_seeds_peer_bit_identical() {
+    let mut model = load_with_kv("minicpm5_moe", true, DeviceKvType::F16);
+    let prefix = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let suffix_a = [20u32, 21, 22];
+    let suffix_b = [30u32, 31, 32];
+
+    // Reference full prefills for both peers.
+    let mut ref_a = DeviceSequenceState::new(&model).expect("ref a");
+    let whole_a: Vec<u32> = [prefix.as_slice(), suffix_a.as_slice()].concat();
+    let want_a = model
+        .prefill_sequence(&mut ref_a, &whole_a)
+        .expect("ref prefill a");
+    let mut ref_b = DeviceSequenceState::new(&model).expect("ref b");
+    let whole_b: Vec<u32> = [prefix.as_slice(), suffix_b.as_slice()].concat();
+    let want_b = model
+        .prefill_sequence(&mut ref_b, &whole_b)
+        .expect("ref prefill b");
+
+    // Live peer A prefills prefix, snapshots while staying active, and continues.
+    let pool = PinnedChunkPool::new(8 * 1024 * 1024, DEFAULT_PINNED_CHUNK_BYTES);
+    let mut seq_a = DeviceSequenceState::new(&model).expect("seq a");
+    model
+        .prefill_sequence(&mut seq_a, &prefix)
+        .expect("prefill prefix");
+    let mut noop_evict = |_: usize| {};
+    let snap = model
+        .snapshot_active_sequence_async(&pool, &mut seq_a, &mut noop_evict)
+        .expect("snapshot active seq a");
+
+    // Peer B restores from the live snapshot while A is still active and decodes.
+    let seq_b_empty = DeviceSequenceState::new(&model).expect("seq b");
+    let pending_b = model
+        .restore_parked_sequence_async(&pool, &snap, seq_b_empty)
+        .expect("restore peer b");
+    let mut seq_b = pending_b.attach_to_primary(&model).expect("attach peer b");
+
+    let got_a = model
+        .prefill_sequence(&mut seq_a, &suffix_a)
+        .expect("continue active a");
+    let got_b = model
+        .prefill_sequence(&mut seq_b, &suffix_b)
+        .expect("continue seeded b");
+
+    assert_eq!(
+        got_a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        want_a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "active sequence diverged after live snapshot"
+    );
+    assert_eq!(
+        got_b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        want_b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "concurrently seeded peer diverged from fresh prefill"
+    );
+    model.drain_copy_streams().expect("drain copy streams");
+}
+
+#[test]
 fn cuda_attention_q8_park_and_restore_is_bit_identical() {
     check_park_and_restore("qwen3_5", false, DeviceKvType::Q8);
 }

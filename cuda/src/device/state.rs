@@ -1638,6 +1638,21 @@ impl DeviceModel {
     }
 
     /// Snapshot seq into pinned host chunks, falling back to pageable staging.
+    /// Snapshot a live `seq` into pinned host RAM without consuming it, so
+    /// concurrently admitted batch requests can restore its prefilled prefix
+    /// while `seq` continues decoding. Orders the primary stream after the
+    /// async D2H event so subsequent decode steps cannot race the snapshot.
+    pub fn snapshot_active_sequence_async(
+        &self,
+        pool: &Rc<RefCell<PinnedChunkPool>>,
+        seq: &mut DeviceSequenceState,
+        evict_for_chunks: &mut dyn FnMut(usize),
+    ) -> Result<ParkedDeviceSequence, DeviceError> {
+        let parked = self.park_sequence_async(pool, seq, evict_for_chunks)?;
+        seq.wait_slot_ready_on(self.cuda.stream)?;
+        Ok(parked)
+    }
+
     pub fn park_sequence_async(
         &self,
         pool: &Rc<RefCell<PinnedChunkPool>>,
