@@ -1406,11 +1406,17 @@ pub(super) fn resolve_auto_qsa_specache_with(
     if dense_kv.saturating_sub(tiered_kv) < AUTO_QSA_SPECACHE_MIN_SAVINGS {
         return Ok(None);
     }
-    // Keep dense KV in VRAM when every MoE layer already fits alongside it.
+    // Keep dense KV in VRAM when every MoE layer (including table-expert aux
+    // buffers) already fits alongside it.
     let all_moe: Vec<bool> = instance.layers.iter().map(|l| l.moe.is_some()).collect();
     let no_shared = vec![false; instance.layers.len()];
     let full_weights = planned_weight_bytes_with(instance, false, &all_moe, &no_shared)?;
-    if full_weights.saturating_add(dense_kv) <= budget {
+    let (full_aux, _) = planned_aux_bytes(instance, &all_moe, &no_shared, loop_passes)?;
+    if full_weights
+        .saturating_add(full_aux)
+        .saturating_add(dense_kv)
+        <= budget
+    {
         return Ok(None);
     }
     Ok(Some(candidate))
