@@ -27,7 +27,7 @@ use mcf::SectionType;
 
 use crate::paths;
 use crate::style::{self, StopMatcher};
-use crate::turn::{Loaded, ProfileReport, Ran, Turns, cap_steps, stop_tokens_for};
+use crate::turn::{Loaded, ProfileReport, Ran, Turns, cap_steps, stop_tokens_for_resolved};
 use crate::{RunArgs, verify};
 
 /// Which decoder a `nemotron_labs_sigma` checkpoint runs.
@@ -548,6 +548,7 @@ pub(crate) fn load_prepared(
     policy: verify::VerifyPolicy,
     verify_key: Option<&str>,
     tokenizer_paths: &TokenizerPaths,
+    chat_template: Option<&str>,
 ) -> Result<Option<PreparedSigma>, Box<dyn std::error::Error>> {
     let container = mcf::ContainerSet::map(path)?;
     verify::verify_for_run(&container, path, policy, verify_key)?;
@@ -625,7 +626,14 @@ pub(crate) fn load_prepared(
         ),
     };
     let gen_defaults = parse_hf_generation_defaults(&gen_bytes);
-    let stop_tokens = stop_tokens_for(&tokenizer, &gen_defaults, &tok_cfg);
+    let stop_tokens = stop_tokens_for_resolved(
+        &tokenizer,
+        &gen_defaults,
+        &tok_cfg,
+        &hf_cfg,
+        &arch,
+        chat_template,
+    );
 
     let (loaded_backend, kv_label, profile_report) = load_backend(
         path,
@@ -671,6 +679,7 @@ pub(crate) fn try_load(
     policy: verify::VerifyPolicy,
     verify_key: Option<&str>,
     tokenizer_paths: &TokenizerPaths,
+    chat_template: Option<&str>,
     seed: i64,
 ) -> Result<Option<Loaded>, Box<dyn std::error::Error>> {
     let Some(prepared) = load_prepared(
@@ -685,6 +694,7 @@ pub(crate) fn try_load(
         policy,
         verify_key,
         tokenizer_paths,
+        chat_template,
     )?
     else {
         return Ok(None);
@@ -1178,6 +1188,7 @@ mod tests {
             verify::VerifyPolicy::default(),
             None,
             &TokenizerPaths::default(),
+            None,
             0,
         )
         .map_err(|err| err.to_string())

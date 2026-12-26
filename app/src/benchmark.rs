@@ -1079,6 +1079,7 @@ fn run_sigma_benchmark(
         crate::verify::VerifyPolicy::Auto,
         None,
         &tokenizer_paths,
+        None,
     )?
     .expect("nemotron_labs_sigma in auto mode uses Sigma loader");
     let load_time = load_start.elapsed();

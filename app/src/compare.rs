@@ -1368,6 +1368,7 @@ fn run_sigma_compare(
         VerifyPolicy::Auto,
         None,
         &tokenizer_paths,
+        None,
     )?
     .ok_or("compare: reference is not a Sigma checkpoint")?;
 
@@ -1400,6 +1401,7 @@ fn run_sigma_compare(
             VerifyPolicy::Auto,
             None,
             &tokenizer_paths,
+            None,
         )?
         .ok_or_else(|| {
             format!(
