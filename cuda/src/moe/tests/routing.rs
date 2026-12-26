@@ -286,25 +286,17 @@ fn bf16_router_matches_f32_for_table_and_native_decode_and_batch() {
         .expect("wrong x");
 
     // Table MoE decode + batch
-    let table_gu = TableExpertMatrix::from_stacked(
+    let table_fixture = stacked_table_fixture(
         &cuda,
-        &make_table_mat(experts * 2 * width, hidden, 71, false),
-        experts,
-        2 * width,
-    )
-    .expect("table gu");
-    let table_dn = TableExpertMatrix::from_stacked(
-        &cuda,
-        &make_table_mat(experts * hidden, width, 73, false),
         experts,
         hidden,
-    )
-    .expect("table dn");
-    let table_layout = TableExpertLayout::Stacked {
-        gate_up: table_gu,
-        down: table_dn,
-        layout: TableGateUpLayout::Interleaved,
-    };
+        width,
+        71,
+        73,
+        false,
+        TableGateUpLayout::Interleaved,
+    );
+    let table_layout = table_fixture.layout;
     let mut t_scratch = TableRoutedScratch::new(&cuda, experts, top_k, width, hidden).unwrap();
     let mut t_f32 = cuda.alloc_f32(hidden).unwrap();
     let mut t_bf16 = cuda.alloc_f32(hidden).unwrap();
@@ -434,36 +426,33 @@ fn bf16_router_matches_f32_for_table_and_native_decode_and_batch() {
         .map(|i| 0x2C + (i % 12) as u8)
         .collect();
     let nv_dn_factors: Vec<f32> = (0..experts).map(|e| 0.8 + 0.03 * e as f32).collect();
-    let gu_payload = mcf::encode_native_experts(
+    let gu_payload = native_expert_payload(
         ExpertFormat::NvFp4,
-        &[experts as u64, (2 * width) as u64, hidden as u64],
+        experts,
+        2 * width,
+        hidden,
         &nv_gu_codes,
         &nv_gu_scales,
         Some(&nv_gu_factors),
-    )
-    .unwrap();
-    let dn_payload = mcf::encode_native_experts(
+    );
+    let dn_payload = native_expert_payload(
         ExpertFormat::NvFp4,
-        &[experts as u64, hidden as u64, width as u64],
+        experts,
+        hidden,
+        width,
         &nv_dn_codes,
         &nv_dn_scales,
         Some(&nv_dn_factors),
-    )
-    .unwrap();
-    let nv_gu = NativeExpertWeights::from_payload(
+    );
+    let (nv_gu, nv_dn) = device_native_pair(
         &cuda,
         ExpertFormat::NvFp4,
-        [experts, 2 * width, hidden],
+        experts,
+        hidden,
+        width,
         &gu_payload,
-    )
-    .unwrap();
-    let nv_dn = NativeExpertWeights::from_payload(
-        &cuda,
-        ExpertFormat::NvFp4,
-        [experts, hidden, width],
         &dn_payload,
-    )
-    .unwrap();
+    );
     let mut n_scratch = RoutedScratch::new(&cuda, experts, top_k, width, hidden).unwrap();
     let mut n_f32 = cuda.alloc_f32(hidden).unwrap();
     let mut n_bf16 = cuda.alloc_f32(hidden).unwrap();

@@ -14,75 +14,51 @@ fn routed_ffn_matches_the_cpu_moe_block() {
         .collect();
     let gu_scales = vec![0x38u8; experts * 2 * width * hidden / 16];
     let gu_factors: Vec<f32> = (0..experts).map(|e| 1.0 - 0.1 * e as f32).collect();
-    let gu_payload = mcf::encode_native_experts(
+    let gu_payload = native_expert_payload(
         ExpertFormat::NvFp4,
-        &[experts as u64, (2 * width) as u64, hidden as u64],
+        experts,
+        2 * width,
+        hidden,
         &gu_codes,
         &gu_scales,
         Some(&gu_factors),
-    )
-    .expect("encode gate_up");
+    );
 
     let dn_codes: Vec<u8> = (0..experts * hidden * width / 2)
         .map(|i| (((i * 7 + 3) & 0x0F) << 4) as u8 | ((i * 11 + 1) & 0x0F) as u8)
         .collect();
     let dn_scales = vec![0x30u8; experts * hidden * width / 16];
     let dn_factors: Vec<f32> = (0..experts).map(|e| 0.75 + 0.05 * e as f32).collect();
-    let dn_payload = mcf::encode_native_experts(
+    let dn_payload = native_expert_payload(
         ExpertFormat::NvFp4,
-        &[experts as u64, hidden as u64, width as u64],
+        experts,
+        hidden,
+        width,
         &dn_codes,
         &dn_scales,
         Some(&dn_factors),
-    )
-    .expect("encode down");
+    );
 
     let router = synthetic_f32(experts, hidden);
-    let router_bytes: Vec<u8> = router
-        .iter()
-        .flat_map(|value| value.to_le_bytes())
-        .collect();
+    let bias = vec![0.0f32; experts];
 
-    let make_cpu_block = |activation: MoEActivation| MoELayer {
-        router: Weight::Dense {
-            name: "router".to_string(),
-            mat: Mat::from_owned(experts, hidden, ModelDType::F32, router_bytes.clone())
-                .expect("router"),
-        },
-        expert_bias: LoadedVec {
-            name: "bias".to_string(),
-            dtype: ModelDType::F32,
-            values: vec![0.0f32; experts],
-        },
-        shared: None,
-        experts: MoEExperts::Stacked(Box::new(StackedExperts {
-            gate_up: StackedMat::Native(
-                NativeExpertMat::from_owned(
-                    ModelDType::NVFP4,
-                    [experts, 2 * width, hidden],
-                    gu_payload.clone(),
-                )
-                .expect("cpu gate_up"),
-            ),
-            down: StackedMat::Native(
-                NativeExpertMat::from_owned(
-                    ModelDType::NVFP4,
-                    [experts, hidden, width],
-                    dn_payload.clone(),
-                )
-                .expect("cpu down"),
-            ),
+    let make_cpu_block = |activation: MoEActivation| {
+        native_cpu_block(NativeCpuBlockSpec {
             experts,
-            intermediate: width,
-            rows: mantle_engine::runtime::StackedRows::Interleaved,
-            gate_up_name: String::new(),
-            down_name: String::new(),
-        })),
-        activation,
-        router_score: RouterScore::ExactSigmoid,
-        top_k,
-        route_scale: 1.0,
-        norm_eps: 0.0,
+            hidden,
+            width,
+            dtype: ModelDType::NVFP4,
+            gate_up_payload: &gu_payload,
+            down_payload: &dn_payload,
+            rows: StackedRows::Interleaved,
+            router: &router,
+            bias: &bias,
+            activation,
+            router_score: RouterScore::ExactSigmoid,
+            top_k,
+            route_scale: 1.0,
+            norm_eps: 0.0,
+        })
     };
 
     let x: Vec<f32> = (0..hidden)
@@ -94,20 +70,15 @@ fn routed_ffn_matches_the_cpu_moe_block() {
     let blas = Blas::new(&cuda).expect("cublas");
     let d_x = cuda.alloc_from(&x).expect("x");
     let d_router = cuda.alloc_from(&router).expect("router");
-    let d_gate_up = NativeExpertWeights::from_payload(
+    let (d_gate_up, d_down) = device_native_pair(
         &cuda,
         ExpertFormat::NvFp4,
-        [experts, 2 * width, hidden],
+        experts,
+        hidden,
+        width,
         &gu_payload,
-    )
-    .expect("device gate_up");
-    let d_down = NativeExpertWeights::from_payload(
-        &cuda,
-        ExpertFormat::NvFp4,
-        [experts, hidden, width],
         &dn_payload,
-    )
-    .expect("device down");
+    );
     let mut device_scratch =
         RoutedScratch::new(&cuda, experts, top_k, width, hidden).expect("scratch");
     let mut d_out = cuda.alloc_f32(hidden).expect("out");
@@ -127,37 +98,7 @@ fn routed_ffn_matches_the_cpu_moe_block() {
     ] {
         // The CPU reference.
         let cpu_block = make_cpu_block(cpu_activation);
-        let mut quant_q16: Vec<i16> = Vec::new();
-        let mut quant_scales: Vec<f32> = Vec::new();
-        let mut logits = vec![0.0f32; experts];
-        let mut indices = vec![0usize; top_k];
-        let mut weights = vec![0.0f32; top_k];
-        let mut cpu_out = vec![0.0f32; hidden];
-        let mut gate_up = vec![0.0f32; 2 * width];
-        let mut act = vec![0.0f32; width];
-        let mut expert_out = vec![0.0f32; hidden];
-        let mut up = vec![0.0f32; width];
-        let mut gate = vec![0.0f32; width];
-        let mut scratch = MoeScratch {
-            logits: &mut logits,
-            indices: &mut indices,
-            weights: &mut weights,
-            out: &mut cpu_out,
-            gate_up: &mut gate_up,
-            act: &mut act,
-            expert_out: &mut expert_out,
-            up: &mut up,
-            gate: &mut gate,
-        };
-        moe_block(
-            &cpu_block,
-            hidden,
-            &x,
-            &mut quant_q16,
-            &mut quant_scales,
-            &mut scratch,
-        )
-        .expect("cpu moe block");
+        let (indices, cpu_out) = run_cpu_moe(&cpu_block, hidden, &x);
 
         routed_ffn(
             &cuda,
@@ -228,14 +169,15 @@ fn nvfp4_all_nibble_codes_and_edge_scales_match_cpu() {
         .map(|i| scale_palette[i % scale_palette.len()])
         .collect();
     let gu_factors = vec![1.25f32, 0.75f32];
-    let gu_payload = mcf::encode_native_experts(
+    let gu_payload = native_expert_payload(
         ExpertFormat::NvFp4,
-        &[experts as u64, (2 * width) as u64, hidden as u64],
+        experts,
+        2 * width,
+        hidden,
         &gu_codes,
         &gu_scales,
         Some(&gu_factors),
-    )
-    .expect("encode gate_up");
+    );
 
     let mut dn_codes = vec![0u8; experts * hidden * width / 2];
     for (idx, byte) in dn_codes.iter_mut().enumerate() {
@@ -247,57 +189,34 @@ fn nvfp4_all_nibble_codes_and_edge_scales_match_cpu() {
         .map(|i| scale_palette[(i + 2) % scale_palette.len()])
         .collect();
     let dn_factors = vec![0.5f32, 1.5f32];
-    let dn_payload = mcf::encode_native_experts(
+    let dn_payload = native_expert_payload(
         ExpertFormat::NvFp4,
-        &[experts as u64, hidden as u64, width as u64],
+        experts,
+        hidden,
+        width,
         &dn_codes,
         &dn_scales,
         Some(&dn_factors),
-    )
-    .expect("encode down");
+    );
 
     let router = vec![1.0f32; experts * hidden];
-    let router_bytes: Vec<u8> = router.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let cpu_block = MoELayer {
-        router: Weight::Dense {
-            name: "router".to_string(),
-            mat: Mat::from_owned(experts, hidden, ModelDType::F32, router_bytes).expect("router"),
-        },
-        expert_bias: LoadedVec {
-            name: "bias".to_string(),
-            dtype: ModelDType::F32,
-            values: vec![0.0f32; experts],
-        },
-        shared: None,
-        experts: MoEExperts::Stacked(Box::new(StackedExperts {
-            gate_up: StackedMat::Native(
-                NativeExpertMat::from_owned(
-                    ModelDType::NVFP4,
-                    [experts, 2 * width, hidden],
-                    gu_payload.clone(),
-                )
-                .expect("cpu gate_up"),
-            ),
-            down: StackedMat::Native(
-                NativeExpertMat::from_owned(
-                    ModelDType::NVFP4,
-                    [experts, hidden, width],
-                    dn_payload.clone(),
-                )
-                .expect("cpu down"),
-            ),
-            experts,
-            intermediate: width,
-            rows: mantle_engine::runtime::StackedRows::Interleaved,
-            gate_up_name: String::new(),
-            down_name: String::new(),
-        })),
+    let bias = vec![0.0f32; experts];
+    let cpu_block = native_cpu_block(NativeCpuBlockSpec {
+        experts,
+        hidden,
+        width,
+        dtype: ModelDType::NVFP4,
+        gate_up_payload: &gu_payload,
+        down_payload: &dn_payload,
+        rows: StackedRows::Interleaved,
+        router: &router,
+        bias: &bias,
         activation: MoEActivation::Silu,
         router_score: RouterScore::ExactSigmoid,
         top_k,
         route_scale: 1.0,
         norm_eps: 0.0,
-    };
+    });
 
     let cuda = Cuda::new().expect("cuda device");
     let _gpu_guard = mantle_testkit::gpu_lock();
@@ -314,17 +233,16 @@ fn nvfp4_all_nibble_codes_and_edge_scales_match_cpu() {
     }
     let unit_scales = vec![0x38u8; 16];
     let unit_factors = vec![1.0f32];
-    let unit_payload = mcf::encode_native_experts(
+    let unit_payload = native_expert_payload(
         ExpertFormat::NvFp4,
-        &[1u64, 16u64, 16u64],
+        1,
+        16,
+        16,
         &unit_codes,
         &unit_scales,
         Some(&unit_factors),
-    )
-    .expect("encode unit nibbles");
-    let d_unit =
-        NativeExpertWeights::from_payload(&cuda, ExpertFormat::NvFp4, [1, 16, 16], &unit_payload)
-            .expect("device unit weights");
+    );
+    let d_unit = device_native_experts(&cuda, ExpertFormat::NvFp4, 1, 16, 16, &unit_payload);
     let mut x_e0 = vec![0.0f32; 16];
     x_e0[0] = 1.0;
     let d_x0 = cuda.alloc_from(&x_e0).expect("x_e0");
@@ -348,56 +266,21 @@ fn nvfp4_all_nibble_codes_and_edge_scales_match_cpu() {
         .collect();
     let wrong_x: Vec<f32> = x.iter().map(|v| -v).collect();
 
-    let mut quant_q16 = Vec::new();
-    let mut quant_scales = Vec::new();
-    let mut logits = vec![0.0f32; experts];
-    let mut indices = vec![0usize; top_k];
-    let mut weights = vec![0.0f32; top_k];
-    let mut cpu_out = vec![0.0f32; hidden];
-    let mut gate_up = vec![0.0f32; 2 * width];
-    let mut act = vec![0.0f32; width];
-    let mut expert_out = vec![0.0f32; hidden];
-    let mut up = vec![0.0f32; width];
-    let mut gate = vec![0.0f32; width];
-    let mut scratch = MoeScratch {
-        logits: &mut logits,
-        indices: &mut indices,
-        weights: &mut weights,
-        out: &mut cpu_out,
-        gate_up: &mut gate_up,
-        act: &mut act,
-        expert_out: &mut expert_out,
-        up: &mut up,
-        gate: &mut gate,
-    };
-    moe_block(
-        &cpu_block,
-        hidden,
-        &x,
-        &mut quant_q16,
-        &mut quant_scales,
-        &mut scratch,
-    )
-    .expect("cpu moe");
+    let (_, cpu_out) = run_cpu_moe(&cpu_block, hidden, &x);
 
     let blas = Blas::new(&cuda).expect("cublas");
     let d_x = cuda.alloc_from(&x).expect("x");
     let d_wrong_x = cuda.alloc_from(&wrong_x).expect("wrong_x");
     let d_router = cuda.alloc_from(&router).expect("router");
-    let d_gate_up = NativeExpertWeights::from_payload(
+    let (d_gate_up, d_down) = device_native_pair(
         &cuda,
         ExpertFormat::NvFp4,
-        [experts, 2 * width, hidden],
+        experts,
+        hidden,
+        width,
         &gu_payload,
-    )
-    .expect("device gate_up");
-    let d_down = NativeExpertWeights::from_payload(
-        &cuda,
-        ExpertFormat::NvFp4,
-        [experts, hidden, width],
         &dn_payload,
-    )
-    .expect("device down");
+    );
     let mut device_scratch =
         RoutedScratch::new(&cuda, experts, top_k, width, hidden).expect("scratch");
     let mut d_out = cuda.alloc_f32(hidden).expect("out");
@@ -496,14 +379,15 @@ fn routed_ffn_mxfp8_matches_the_cpu_moe_block() {
     let gu_scales: Vec<u8> = (0..experts * 2 * width * hidden / 32)
         .map(|i| 124 + (i % 5) as u8)
         .collect();
-    let gu_payload = mcf::encode_native_experts(
+    let gu_payload = native_expert_payload(
         ExpertFormat::MxFp8,
-        &[experts as u64, (2 * width) as u64, hidden as u64],
+        experts,
+        2 * width,
+        hidden,
         &gu_codes,
         &gu_scales,
         None,
-    )
-    .expect("encode mxfp8 gate_up");
+    );
 
     let dn_codes: Vec<u8> = (0..experts * hidden * width)
         .map(|i| {
@@ -515,61 +399,36 @@ fn routed_ffn_mxfp8_matches_the_cpu_moe_block() {
     let dn_scales: Vec<u8> = (0..experts * hidden * width / 32)
         .map(|i| 123 + (i % 4) as u8)
         .collect();
-    let dn_payload = mcf::encode_native_experts(
+    let dn_payload = native_expert_payload(
         ExpertFormat::MxFp8,
-        &[experts as u64, hidden as u64, width as u64],
+        experts,
+        hidden,
+        width,
         &dn_codes,
         &dn_scales,
         None,
-    )
-    .expect("encode mxfp8 down");
+    );
 
     let router = synthetic_f32(experts, hidden);
-    let router_bytes: Vec<u8> = router
-        .iter()
-        .flat_map(|value| value.to_le_bytes())
-        .collect();
+    let bias = vec![0.0f32; experts];
 
-    let make_cpu_block = |activation: MoEActivation| MoELayer {
-        router: Weight::Dense {
-            name: "router".to_string(),
-            mat: Mat::from_owned(experts, hidden, ModelDType::F32, router_bytes.clone())
-                .expect("router"),
-        },
-        expert_bias: LoadedVec {
-            name: "bias".to_string(),
-            dtype: ModelDType::F32,
-            values: vec![0.0f32; experts],
-        },
-        shared: None,
-        experts: MoEExperts::Stacked(Box::new(StackedExperts {
-            gate_up: StackedMat::Native(
-                NativeExpertMat::from_owned(
-                    ModelDType::MXFP8,
-                    [experts, 2 * width, hidden],
-                    gu_payload.clone(),
-                )
-                .expect("cpu mxfp8 gate_up"),
-            ),
-            down: StackedMat::Native(
-                NativeExpertMat::from_owned(
-                    ModelDType::MXFP8,
-                    [experts, hidden, width],
-                    dn_payload.clone(),
-                )
-                .expect("cpu mxfp8 down"),
-            ),
+    let make_cpu_block = |activation: MoEActivation| {
+        native_cpu_block(NativeCpuBlockSpec {
             experts,
-            intermediate: width,
-            rows: mantle_engine::runtime::StackedRows::Interleaved,
-            gate_up_name: String::new(),
-            down_name: String::new(),
-        })),
-        activation,
-        router_score: RouterScore::ExactSigmoid,
-        top_k,
-        route_scale: 1.0,
-        norm_eps: 0.0,
+            hidden,
+            width,
+            dtype: ModelDType::MXFP8,
+            gate_up_payload: &gu_payload,
+            down_payload: &dn_payload,
+            rows: StackedRows::Interleaved,
+            router: &router,
+            bias: &bias,
+            activation,
+            router_score: RouterScore::ExactSigmoid,
+            top_k,
+            route_scale: 1.0,
+            norm_eps: 0.0,
+        })
     };
 
     let x: Vec<f32> = (0..hidden)
@@ -581,20 +440,15 @@ fn routed_ffn_mxfp8_matches_the_cpu_moe_block() {
     let blas = Blas::new(&cuda).expect("cublas");
     let d_x = cuda.alloc_from(&x).expect("x");
     let d_router = cuda.alloc_from(&router).expect("router");
-    let d_gate_up = NativeExpertWeights::from_payload(
+    let (d_gate_up, d_down) = device_native_pair(
         &cuda,
         ExpertFormat::MxFp8,
-        [experts, 2 * width, hidden],
+        experts,
+        hidden,
+        width,
         &gu_payload,
-    )
-    .expect("device mxfp8 gate_up");
-    let d_down = NativeExpertWeights::from_payload(
-        &cuda,
-        ExpertFormat::MxFp8,
-        [experts, hidden, width],
         &dn_payload,
-    )
-    .expect("device mxfp8 down");
+    );
     let mut device_scratch =
         RoutedScratch::new(&cuda, experts, top_k, width, hidden).expect("scratch");
     let mut d_out = cuda.alloc_from(&vec![999.0f32; hidden]).expect("out");
@@ -663,24 +517,19 @@ fn routed_kernels_skip_zero_weight_and_overwrite_out() {
         .collect();
     let scales = vec![0x38u8; experts * rows * cols / 16];
     let factors = vec![0.5f32, 1.25, 2.0];
-    let payload = mcf::encode_native_experts(
+    let payload = native_expert_payload(
         ExpertFormat::NvFp4,
-        &[experts as u64, rows as u64, cols as u64],
+        experts,
+        rows,
+        cols,
         &codes,
         &scales,
         Some(&factors),
-    )
-    .expect("encode nvfp4");
+    );
 
     let cuda = Cuda::new().expect("cuda device");
     let _gpu_guard = mantle_testkit::gpu_lock();
-    let d_w = NativeExpertWeights::from_payload(
-        &cuda,
-        ExpertFormat::NvFp4,
-        [experts, rows, cols],
-        &payload,
-    )
-    .expect("weights");
+    let d_w = device_native_experts(&cuda, ExpertFormat::NvFp4, experts, rows, cols, &payload);
 
     let x: Vec<f32> = (0..cols).map(|i| (i as f32 + 1.0) * 0.1).collect();
     let d_x = cuda.alloc_from(&x).expect("x");
@@ -749,27 +598,23 @@ fn planned_bytes_matches_allocated_byte_len() {
     let nv_codes = vec![0u8; experts * rows * cols / 2];
     let nv_scales = vec![0x38u8; experts * rows * cols / 16];
     let nv_factors = vec![1.0f32; experts];
-    let nv_payload = mcf::encode_native_experts(
+    let nv_payload = native_expert_payload(
         ExpertFormat::NvFp4,
-        &[experts as u64, rows as u64, cols as u64],
+        experts,
+        rows,
+        cols,
         &nv_codes,
         &nv_scales,
         Some(&nv_factors),
-    )
-    .expect("encode nvfp4");
+    );
     let nv_layout = mcf::native_experts_layout(
         ExpertFormat::NvFp4,
         &[experts as u64, rows as u64, cols as u64],
         nv_payload.len(),
     )
     .expect("nvfp4 layout");
-    let nv_weights = NativeExpertWeights::from_payload(
-        &cuda,
-        ExpertFormat::NvFp4,
-        [experts, rows, cols],
-        &nv_payload,
-    )
-    .expect("nvfp4 weights");
+    let nv_weights =
+        device_native_experts(&cuda, ExpertFormat::NvFp4, experts, rows, cols, &nv_payload);
     assert_eq!(
         NativeExpertWeights::planned_bytes(&nv_layout),
         nv_weights.byte_len()
@@ -777,27 +622,23 @@ fn planned_bytes_matches_allocated_byte_len() {
 
     let mx_codes = vec![0u8; experts * rows * cols];
     let mx_scales = vec![127u8; experts * rows * cols / 32];
-    let mx_payload = mcf::encode_native_experts(
+    let mx_payload = native_expert_payload(
         ExpertFormat::MxFp8,
-        &[experts as u64, rows as u64, cols as u64],
+        experts,
+        rows,
+        cols,
         &mx_codes,
         &mx_scales,
         None,
-    )
-    .expect("encode mxfp8");
+    );
     let mx_layout = mcf::native_experts_layout(
         ExpertFormat::MxFp8,
         &[experts as u64, rows as u64, cols as u64],
         mx_payload.len(),
     )
     .expect("mxfp8 layout");
-    let mx_weights = NativeExpertWeights::from_payload(
-        &cuda,
-        ExpertFormat::MxFp8,
-        [experts, rows, cols],
-        &mx_payload,
-    )
-    .expect("mxfp8 weights");
+    let mx_weights =
+        device_native_experts(&cuda, ExpertFormat::MxFp8, experts, rows, cols, &mx_payload);
     assert_eq!(
         NativeExpertWeights::planned_bytes(&mx_layout),
         mx_weights.byte_len()
@@ -825,7 +666,7 @@ fn routed_ffn_multi_row_matches_cpu_for_nvfp4_and_mxfp8() {
     let hidden = 512usize;
     let width = 512usize;
     let router = synthetic_f32(experts, hidden);
-    let router_bytes: Vec<u8> = router.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let bias = vec![0.0f32; experts];
     let x: Vec<f32> = (0..hidden)
         .map(|i| ((i % 23) as f32 * 0.09 - 1.0).sin() * 0.25)
         .collect();
@@ -845,14 +686,15 @@ fn routed_ffn_multi_row_matches_cpu_for_nvfp4_and_mxfp8() {
         .map(|i| 0x24 + ((i * 5) % 8) as u8)
         .collect();
     let nv_gu_factors: Vec<f32> = (0..experts).map(|e| 0.5 - 0.05 * e as f32).collect();
-    let nv_gu_payload = mcf::encode_native_experts(
+    let nv_gu_payload = native_expert_payload(
         ExpertFormat::NvFp4,
-        &[experts as u64, (2 * width) as u64, hidden as u64],
+        experts,
+        2 * width,
+        hidden,
         &nv_gu_codes,
         &nv_gu_scales,
         Some(&nv_gu_factors),
-    )
-    .expect("nv gu");
+    );
 
     let nv_dn_codes: Vec<u8> = (0..experts * hidden * width / 2)
         .map(|i| {
@@ -867,14 +709,15 @@ fn routed_ffn_multi_row_matches_cpu_for_nvfp4_and_mxfp8() {
         .map(|i| 0x24 + ((i * 7) % 8) as u8)
         .collect();
     let nv_dn_factors: Vec<f32> = (0..experts).map(|e| 0.4 + 0.04 * e as f32).collect();
-    let nv_dn_payload = mcf::encode_native_experts(
+    let nv_dn_payload = native_expert_payload(
         ExpertFormat::NvFp4,
-        &[experts as u64, hidden as u64, width as u64],
+        experts,
+        hidden,
+        width,
         &nv_dn_codes,
         &nv_dn_scales,
         Some(&nv_dn_factors),
-    )
-    .expect("nv dn");
+    );
 
     let mx_gu_codes: Vec<u8> = (0..experts * 2 * width * hidden)
         .map(|i| ((((i * 7) & 1) << 7) as u8) | (((i * 13 + 5) % 0x48) as u8))
@@ -882,14 +725,15 @@ fn routed_ffn_multi_row_matches_cpu_for_nvfp4_and_mxfp8() {
     let mx_gu_scales: Vec<u8> = (0..experts * 2 * width * hidden / 32)
         .map(|i| 124 + (i % 5) as u8)
         .collect();
-    let mx_gu_payload = mcf::encode_native_experts(
+    let mx_gu_payload = native_expert_payload(
         ExpertFormat::MxFp8,
-        &[experts as u64, (2 * width) as u64, hidden as u64],
+        experts,
+        2 * width,
+        hidden,
         &mx_gu_codes,
         &mx_gu_scales,
         None,
-    )
-    .expect("mx gu");
+    );
 
     let mx_dn_codes: Vec<u8> = (0..experts * hidden * width)
         .map(|i| ((((i * 11 + 1) & 1) << 7) as u8) | (((i * 17 + 3) % 0x48) as u8))
@@ -897,14 +741,15 @@ fn routed_ffn_multi_row_matches_cpu_for_nvfp4_and_mxfp8() {
     let mx_dn_scales: Vec<u8> = (0..experts * hidden * width / 32)
         .map(|i| 123 + (i % 4) as u8)
         .collect();
-    let mx_dn_payload = mcf::encode_native_experts(
+    let mx_dn_payload = native_expert_payload(
         ExpertFormat::MxFp8,
-        &[experts as u64, hidden as u64, width as u64],
+        experts,
+        hidden,
+        width,
         &mx_dn_codes,
         &mx_dn_scales,
         None,
-    )
-    .expect("mx dn");
+    );
 
     let mut scratch = RoutedScratch::new(&cuda, experts, top_k, width, hidden).expect("scratch");
     for (label, fmt, dt, gu_p, dn_p) in [
@@ -923,33 +768,16 @@ fn routed_ffn_multi_row_matches_cpu_for_nvfp4_and_mxfp8() {
             &mx_dn_payload,
         ),
     ] {
-        let cpu_block = MoELayer {
-            router: Weight::Dense {
-                name: "router".to_string(),
-                mat: Mat::from_owned(experts, hidden, ModelDType::F32, router_bytes.clone())
-                    .expect("router"),
-            },
-            expert_bias: LoadedVec {
-                name: "bias".to_string(),
-                dtype: ModelDType::F32,
-                values: vec![0.0; experts],
-            },
-            shared: None,
-            experts: MoEExperts::Stacked(Box::new(StackedExperts {
-                gate_up: StackedMat::Native(
-                    NativeExpertMat::from_owned(dt, [experts, 2 * width, hidden], gu_p.clone())
-                        .expect("cpu gu"),
-                ),
-                down: StackedMat::Native(
-                    NativeExpertMat::from_owned(dt, [experts, hidden, width], dn_p.clone())
-                        .expect("cpu dn"),
-                ),
-                experts,
-                intermediate: width,
-                rows: mantle_engine::runtime::StackedRows::Interleaved,
-                gate_up_name: String::new(),
-                down_name: String::new(),
-            })),
+        let cpu_block = native_cpu_block(NativeCpuBlockSpec {
+            experts,
+            hidden,
+            width,
+            dtype: dt,
+            gate_up_payload: gu_p,
+            down_payload: dn_p,
+            rows: StackedRows::Interleaved,
+            router: &router,
+            bias: &bias,
             activation: MoEActivation::SoftcappedSwiglu {
                 gate_cap: 12.0,
                 up_cap: 8.0,
@@ -958,13 +786,9 @@ fn routed_ffn_multi_row_matches_cpu_for_nvfp4_and_mxfp8() {
             top_k,
             route_scale: 1.0,
             norm_eps: 0.0,
-        };
+        });
         let (_, cpu_out) = run_cpu_moe(&cpu_block, hidden, &x);
-        let d_gu =
-            NativeExpertWeights::from_payload(&cuda, fmt, [experts, 2 * width, hidden], gu_p)
-                .expect("d gu");
-        let d_dn = NativeExpertWeights::from_payload(&cuda, fmt, [experts, hidden, width], dn_p)
-            .expect("d dn");
+        let (d_gu, d_dn) = device_native_pair(&cuda, fmt, experts, hidden, width, gu_p, dn_p);
         let mut d_out = cuda.alloc_from(&vec![999.0f32; hidden]).expect("out");
         routed_ffn(
             &cuda,
@@ -1022,14 +846,15 @@ fn routed_ffn_multi_row_matches_cpu_for_nvfp4_and_mxfp8() {
                     .map(|i| 0x30 + ((i * 3) % 10) as u8)
                     .collect();
                 let factors = vec![0.8f32; experts];
-                mcf::encode_native_experts(
+                native_expert_payload(
                     fmt,
-                    &[experts as u64, odd_rows as u64, odd_cols as u64],
+                    experts,
+                    odd_rows,
+                    odd_cols,
                     &codes,
                     &scales,
                     Some(&factors),
                 )
-                .expect("nv odd")
             }
             ExpertFormat::MxFp8 => {
                 let codes: Vec<u8> = (0..experts * odd_rows * odd_cols)
@@ -1038,19 +863,10 @@ fn routed_ffn_multi_row_matches_cpu_for_nvfp4_and_mxfp8() {
                 let scales: Vec<u8> = (0..experts * odd_rows * odd_cols / 32)
                     .map(|i| 124 + (i % 5) as u8)
                     .collect();
-                mcf::encode_native_experts(
-                    fmt,
-                    &[experts as u64, odd_rows as u64, odd_cols as u64],
-                    &codes,
-                    &scales,
-                    None,
-                )
-                .expect("mx odd")
+                native_expert_payload(fmt, experts, odd_rows, odd_cols, &codes, &scales, None)
             }
         };
-        let mat =
-            NativeExpertWeights::from_payload(&cuda, fmt, [experts, odd_rows, odd_cols], &payload)
-                .expect("odd mat");
+        let mat = device_native_experts(&cuda, fmt, experts, odd_rows, odd_cols, &payload);
         let mut d_routed = cuda.alloc_f32(2 * odd_rows).expect("routed y");
         mat.routed_matvec(&cuda, &d_indices, &d_weights, 2, &d_x_odd, 0, &mut d_routed)
             .expect("odd routed");
@@ -1089,14 +905,7 @@ fn native_routed_down_accum_matches_matvec_plus_reduce() {
                     .map(|i| 0x30 + ((i * 3) % 10) as u8)
                     .collect();
                 let factors = vec![0.75f32; experts];
-                mcf::encode_native_experts(
-                    fmt,
-                    &[experts as u64, rows as u64, cols as u64],
-                    &codes,
-                    &scales,
-                    Some(&factors),
-                )
-                .expect("nv")
+                native_expert_payload(fmt, experts, rows, cols, &codes, &scales, Some(&factors))
             }
             ExpertFormat::MxFp8 => {
                 let codes: Vec<u8> = (0..experts * rows * cols)
@@ -1105,18 +914,10 @@ fn native_routed_down_accum_matches_matvec_plus_reduce() {
                 let scales: Vec<u8> = (0..experts * rows * cols / 32)
                     .map(|i| 124 + (i % 5) as u8)
                     .collect();
-                mcf::encode_native_experts(
-                    fmt,
-                    &[experts as u64, rows as u64, cols as u64],
-                    &codes,
-                    &scales,
-                    None,
-                )
-                .expect("mx")
+                native_expert_payload(fmt, experts, rows, cols, &codes, &scales, None)
             }
         };
-        let mat = NativeExpertWeights::from_payload(&cuda, fmt, [experts, rows, cols], &payload)
-            .expect("mat");
+        let mat = device_native_experts(&cuda, fmt, experts, rows, cols, &payload);
         for top_k in [2usize, 4, 8] {
             let ids: Vec<i32> = (0..top_k).map(|i| ((i * 3 + 1) % experts) as i32).collect();
             let ws: Vec<f32> = (0..top_k).map(|i| 0.1 + 0.05 * i as f32).collect();
@@ -1204,10 +1005,11 @@ fn routed_ffn_halves_with_accumulate_matches_cpu() {
     let d_xs = cuda.alloc_from(&xs).expect("xs");
     let d_router = cuda.alloc_from(&router).expect("router");
 
-    let router_bytes: Vec<u8> = router.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let nv_gu_raw = mcf::encode_native_experts(
+    let nv_gu_raw = native_expert_payload(
         ExpertFormat::NvFp4,
-        &[experts as u64, (2 * width) as u64, hidden as u64],
+        experts,
+        2 * width,
+        hidden,
         &(0..experts * 2 * width * hidden / 2)
             .map(|i| (i.wrapping_mul(29) ^ 0x5A) as u8)
             .collect::<Vec<_>>(),
@@ -1219,11 +1021,12 @@ fn routed_ffn_halves_with_accumulate_matches_cpu() {
                 .map(|e| 0.8 + 0.05 * e as f32)
                 .collect::<Vec<_>>(),
         ),
-    )
-    .expect("nv gu");
-    let nv_dn_raw = mcf::encode_native_experts(
+    );
+    let nv_dn_raw = native_expert_payload(
         ExpertFormat::NvFp4,
-        &[experts as u64, hidden as u64, width as u64],
+        experts,
+        hidden,
+        width,
         &(0..experts * hidden * width / 2)
             .map(|i| (i.wrapping_mul(43) ^ 0x3C) as u8)
             .collect::<Vec<_>>(),
@@ -1235,11 +1038,12 @@ fn routed_ffn_halves_with_accumulate_matches_cpu() {
                 .map(|e| 0.7 + 0.05 * e as f32)
                 .collect::<Vec<_>>(),
         ),
-    )
-    .expect("nv dn");
-    let mx_gu_raw = mcf::encode_native_experts(
+    );
+    let mx_gu_raw = native_expert_payload(
         ExpertFormat::MxFp8,
-        &[experts as u64, (2 * width) as u64, hidden as u64],
+        experts,
+        2 * width,
+        hidden,
         &(0..experts * 2 * width * hidden)
             .map(|i| ((((i * 5) & 1) << 7) as u8) | (((i * 11 + 3) % 0x48) as u8))
             .collect::<Vec<_>>(),
@@ -1247,11 +1051,12 @@ fn routed_ffn_halves_with_accumulate_matches_cpu() {
             .map(|i| 124 + (i % 5) as u8)
             .collect::<Vec<_>>(),
         None,
-    )
-    .expect("mx gu");
-    let mx_dn_raw = mcf::encode_native_experts(
+    );
+    let mx_dn_raw = native_expert_payload(
         ExpertFormat::MxFp8,
-        &[experts as u64, hidden as u64, width as u64],
+        experts,
+        hidden,
+        width,
         &(0..experts * hidden * width)
             .map(|i| ((((i * 9) & 1) << 7) as u8) | (((i * 17 + 7) % 0x48) as u8))
             .collect::<Vec<_>>(),
@@ -1259,8 +1064,7 @@ fn routed_ffn_halves_with_accumulate_matches_cpu() {
             .map(|i| 124 + (i % 5) as u8)
             .collect::<Vec<_>>(),
         None,
-    )
-    .expect("mx dn");
+    );
 
     let mut single_scratch = RoutedScratch::new(&cuda, experts, top_k, width, hidden).unwrap();
     let mut batch_scratch = NativeRoutedBatchScratch::default();
@@ -1281,38 +1085,23 @@ fn routed_ffn_halves_with_accumulate_matches_cpu() {
             mx_dn_raw,
         ),
     ] {
-        let gu_cpu =
-            NativeExpertMat::from_owned(dt, [experts, 2 * width, hidden], gu_bytes.clone())
-                .unwrap();
-        let dn_cpu =
-            NativeExpertMat::from_owned(dt, [experts, hidden, width], dn_bytes.clone()).unwrap();
-        let block = MoELayer {
-            router: Weight::Dense {
-                name: "router".into(),
-                mat: Mat::from_owned(experts, hidden, ModelDType::F32, router_bytes.clone())
-                    .unwrap(),
-            },
-            expert_bias: LoadedVec {
-                name: String::new(),
-                dtype: ModelDType::F32,
-                values: vec![0.0; experts],
-            },
-            shared: None,
-            experts: MoEExperts::Stacked(Box::new(StackedExperts {
-                gate_up: StackedMat::Native(gu_cpu),
-                down: StackedMat::Native(dn_cpu),
-                experts,
-                intermediate: width,
-                rows: mantle_engine::runtime::StackedRows::Halves,
-                gate_up_name: String::new(),
-                down_name: String::new(),
-            })),
+        let bias = vec![0.0f32; experts];
+        let block = native_cpu_block(NativeCpuBlockSpec {
+            experts,
+            hidden,
+            width,
+            dtype: dt,
+            gate_up_payload: &gu_bytes,
+            down_payload: &dn_bytes,
+            rows: StackedRows::Halves,
+            router: &router,
+            bias: &bias,
             activation: MoEActivation::Silu,
             router_score: RouterScore::Softmax,
             top_k,
             route_scale: 1.0,
             norm_eps: 0.0,
-        };
+        });
         let mut want = vec![0.0f32; n_tokens * hidden];
         mantle_engine::forward::moe_block_seq(&block, hidden, &xs, &mut want).expect("cpu seq");
         let mut wrong = vec![0.0f32; n_tokens * hidden];
@@ -1325,12 +1114,8 @@ fn routed_ffn_halves_with_accumulate_matches_cpu() {
             *dst += pre;
         }
 
-        let d_gu =
-            NativeExpertWeights::from_payload(&cuda, fmt, [experts, 2 * width, hidden], &gu_bytes)
-                .unwrap();
-        let d_dn =
-            NativeExpertWeights::from_payload(&cuda, fmt, [experts, hidden, width], &dn_bytes)
-                .unwrap();
+        let (d_gu, d_dn) =
+            device_native_pair(&cuda, fmt, experts, hidden, width, &gu_bytes, &dn_bytes);
 
         // Single-token decode path (`n = 1`) with `Halves` + `accumulate = true`.
         let d_x0 = cuda.alloc_from(&xs[..hidden]).unwrap();

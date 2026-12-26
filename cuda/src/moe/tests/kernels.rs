@@ -98,21 +98,15 @@ fn moe_table_gate_up_act_quant_matches_unfused() {
                     continue;
                 }
                 let (gate_mat, up_mat, layout_code) = if layout_kind == 0 {
-                    let gates: Vec<Mat> = (0..experts)
-                        .map(|e| {
-                            make_table_mat(width, hidden, e + 5, mode_tq.unwrap_or(e % 2 == 1))
-                        })
-                        .collect();
-                    let ups: Vec<Mat> = (0..experts)
-                        .map(|e| {
-                            make_table_mat(width, hidden, e + 19, mode_tq.unwrap_or(e % 2 == 0))
-                        })
-                        .collect();
-                    let g_refs: Vec<&Mat> = gates.iter().collect();
-                    let u_refs: Vec<&Mat> = ups.iter().collect();
+                    let gates = make_table_mats(width, hidden, experts, 5, |e| {
+                        mode_tq.unwrap_or(e % 2 == 1)
+                    });
+                    let ups = make_table_mats(width, hidden, experts, 19, |e| {
+                        mode_tq.unwrap_or(e % 2 == 0)
+                    });
                     (
-                        TableExpertMatrix::from_separate(&cuda, &g_refs).expect("gate"),
-                        Some(TableExpertMatrix::from_separate(&cuda, &u_refs).expect("up")),
+                        separate_table_matrix(&cuda, &gates),
+                        Some(separate_table_matrix(&cuda, &ups)),
                         TableGateUpLayout::Halves as i32,
                     )
                 } else {

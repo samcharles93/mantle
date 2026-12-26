@@ -79,32 +79,20 @@ fn routed_table_ffn_batch_matches_single_token_with_expert_collisions() {
             .collect();
 
         let layout = if separate {
-            let gates: Vec<Mat> = (0..experts)
-                .map(|e| make_table_mat(width, hidden, e + 1, e % 3 == 0))
-                .collect();
-            let ups: Vec<Mat> = (0..experts)
-                .map(|e| make_table_mat(width, hidden, e + 21, false))
-                .collect();
-            let downs: Vec<Mat> = (0..experts)
-                .map(|e| make_table_mat(hidden, width, e + 41, e % 2 == 1))
-                .collect();
-            let g_refs: Vec<&Mat> = gates.iter().collect();
-            let u_refs: Vec<&Mat> = ups.iter().collect();
-            let d_refs: Vec<&Mat> = downs.iter().collect();
-            TableExpertLayout::Separate {
-                gate: TableExpertMatrix::from_separate(&cuda, &g_refs).expect("gate"),
-                up: TableExpertMatrix::from_separate(&cuda, &u_refs).expect("up"),
-                down: TableExpertMatrix::from_separate(&cuda, &d_refs).expect("down"),
-            }
+            separate_table_fixture(
+                &cuda,
+                experts,
+                hidden,
+                width,
+                1,
+                21,
+                41,
+                |e| e % 3 == 0,
+                |e| e % 2 == 1,
+            )
+            .layout
         } else {
-            let gu_mat = make_table_mat(experts * 2 * width, hidden, 71, tq);
-            let dn_mat = make_table_mat(experts * hidden, width, 91, tq);
-            TableExpertLayout::Stacked {
-                gate_up: TableExpertMatrix::from_stacked(&cuda, &gu_mat, experts, 2 * width)
-                    .expect("gu"),
-                down: TableExpertMatrix::from_stacked(&cuda, &dn_mat, experts, hidden).expect("dn"),
-                layout: rows_order,
-            }
+            stacked_table_fixture(&cuda, experts, hidden, width, 71, 91, tq, rows_order).layout
         };
 
         let d_router = cuda.alloc_from(&router).expect("router");
@@ -141,8 +129,7 @@ fn routed_table_ffn_batch_matches_single_token_with_expert_collisions() {
 
         let mut single_scratch =
             TableRoutedScratch::new(&cuda, experts, top_k, width, hidden).expect("scratch");
-        let mut want_all = vec![0.0f32; n * hidden];
-        for tok in 0..n {
+        let want_all = collect_single_token_rows(n, hidden, |tok, out| {
             let d_x = cuda
                 .alloc_from(&xs[tok * hidden..(tok + 1) * hidden])
                 .expect("row x");
@@ -170,21 +157,10 @@ fn routed_table_ffn_batch_matches_single_token_with_expert_collisions() {
                 accumulate,
             )
             .expect("single table moe");
-            d_out
-                .download(&cuda, &mut want_all[tok * hidden..(tok + 1) * hidden])
-                .expect("dl row");
-        }
+            d_out.download(&cuda, out).expect("dl row");
+        });
 
-        let mut worst = 0.0f32;
-        let mut wrong_row = f32::INFINITY;
-        for tok in 0..n {
-            let got_row = &got_batch[tok * hidden..(tok + 1) * hidden];
-            let want_row = &want_all[tok * hidden..(tok + 1) * hidden];
-            let other_tok = (tok + 1) % n;
-            let other_row = &want_all[other_tok * hidden..(other_tok + 1) * hidden];
-            worst = worst.max(relative(got_row, want_row));
-            wrong_row = wrong_row.min(relative(got_row, other_row));
-        }
+        let (worst, wrong_row) = batch_row_residuals(&got_batch, &want_all, n, hidden);
         println!("table batch [{label}] n={n}: residual {worst:.2e}, wrong row {wrong_row:.2e}");
         assert!(
             worst < 1e-5,
@@ -201,14 +177,17 @@ fn routed_table_ffn_batch_matches_single_token_with_expert_collisions() {
     let hidden = 32usize;
     let width = 32usize;
     let router = synthetic_f32(experts, hidden);
-    let gu_mat = make_table_mat(experts * 2 * width, hidden, 101, false);
-    let dn_mat = make_table_mat(experts * hidden, width, 131, false);
-    let layout = TableExpertLayout::Stacked {
-        gate_up: TableExpertMatrix::from_stacked(&cuda, &gu_mat, experts, 2 * width)
-            .expect("chunk gu"),
-        down: TableExpertMatrix::from_stacked(&cuda, &dn_mat, experts, hidden).expect("chunk dn"),
-        layout: TableGateUpLayout::Interleaved,
-    };
+    let layout = stacked_table_fixture(
+        &cuda,
+        experts,
+        hidden,
+        width,
+        101,
+        131,
+        false,
+        TableGateUpLayout::Interleaved,
+    )
+    .layout;
     let xs: Vec<f32> = (0..chunk_n * hidden)
         .map(|i| (((i * 7 + 3) % 29) as f32 * 0.08 - 1.1).sin() * 0.6)
         .collect();
@@ -242,41 +221,47 @@ fn routed_table_ffn_batch_matches_single_token_with_expert_collisions() {
     d_out.download(&cuda, &mut got).expect("dl chunked");
     let mut single_scratch =
         TableRoutedScratch::new(&cuda, experts, top_k, width, hidden).expect("scratch");
-    for tok in [
-        0usize,
-        MOE_BATCH_MAX_CHUNK - 1,
-        MOE_BATCH_MAX_CHUNK,
-        chunk_n - 1,
-    ] {
-        let d_x = cuda
-            .alloc_from(&xs[tok * hidden..(tok + 1) * hidden])
-            .expect("x");
-        let mut d_row = cuda
-            .alloc_from(&pre[tok * hidden..(tok + 1) * hidden])
-            .expect("pre row");
-        routed_table_ffn(
-            &cuda,
-            &blas,
-            &d_x,
-            &d_router,
-            None,
-            0,
-            &layout,
-            top_k,
-            1.0,
-            0.0,
-            RouterScore::ExactSigmoid,
-            RoutedActivation::Silu,
-            &mut single_scratch,
-            &mut d_row,
-            true,
-        )
-        .expect("single");
-        let mut want = vec![0.0f32; hidden];
-        d_row.download(&cuda, &mut want).expect("dl single");
-        let rel = relative(&got[tok * hidden..(tok + 1) * hidden], &want);
-        assert!(rel < 1e-5, "chunked table tok={tok}: residual {rel:.2e}");
-    }
+    assert_batch_rows_match_single(
+        &got,
+        [
+            0usize,
+            MOE_BATCH_MAX_CHUNK - 1,
+            MOE_BATCH_MAX_CHUNK,
+            chunk_n - 1,
+        ],
+        hidden,
+        1e-5,
+        "chunked table",
+        |tok| {
+            let d_x = cuda
+                .alloc_from(&xs[tok * hidden..(tok + 1) * hidden])
+                .expect("x");
+            let mut d_row = cuda
+                .alloc_from(&pre[tok * hidden..(tok + 1) * hidden])
+                .expect("pre row");
+            routed_table_ffn(
+                &cuda,
+                &blas,
+                &d_x,
+                &d_router,
+                None,
+                0,
+                &layout,
+                top_k,
+                1.0,
+                0.0,
+                RouterScore::ExactSigmoid,
+                RoutedActivation::Silu,
+                &mut single_scratch,
+                &mut d_row,
+                true,
+            )
+            .expect("single");
+            let mut want = vec![0.0f32; hidden];
+            d_row.download(&cuda, &mut want).expect("dl single");
+            want
+        },
+    );
 
     // Exercise sync-free small-batch direct path (n = 1, 4, 8) against single-token.
     for small_n in [1usize, 4, 8] {
@@ -309,42 +294,45 @@ fn routed_table_ffn_batch_matches_single_token_with_expert_collisions() {
             .expect("small table batch");
             let mut got_small = vec![0.0f32; small_n * hidden];
             d_out_small.download(&cuda, &mut got_small).expect("dl");
-            for tok in 0..small_n {
-                let d_x = cuda
-                    .alloc_from(&xs[tok * hidden..(tok + 1) * hidden])
-                    .expect("x");
-                let mut d_row = if accumulate {
-                    cuda.alloc_from(&pre[tok * hidden..(tok + 1) * hidden])
-                        .expect("pre row")
-                } else {
-                    cuda.alloc_f32(hidden).expect("row")
-                };
-                routed_table_ffn(
-                    &cuda,
-                    &blas,
-                    &d_x,
-                    &d_router,
-                    None,
-                    0,
-                    &layout,
-                    top_k,
-                    1.0,
-                    0.0,
-                    RouterScore::ExactSigmoid,
-                    RoutedActivation::Silu,
-                    &mut single_scratch,
-                    &mut d_row,
-                    accumulate,
-                )
-                .expect("single");
-                let mut want = vec![0.0f32; hidden];
-                d_row.download(&cuda, &mut want).expect("dl single");
-                let rel = relative(&got_small[tok * hidden..(tok + 1) * hidden], &want);
-                assert!(
-                    rel < 1e-5,
-                    "small table n={small_n} accum={accumulate} tok={tok}: residual {rel:.2e}"
-                );
-            }
+            assert_batch_rows_match_single(
+                &got_small,
+                0..small_n,
+                hidden,
+                1e-5,
+                &format!("small table n={small_n} accum={accumulate}"),
+                |tok| {
+                    let d_x = cuda
+                        .alloc_from(&xs[tok * hidden..(tok + 1) * hidden])
+                        .expect("x");
+                    let mut d_row = if accumulate {
+                        cuda.alloc_from(&pre[tok * hidden..(tok + 1) * hidden])
+                            .expect("pre row")
+                    } else {
+                        cuda.alloc_f32(hidden).expect("row")
+                    };
+                    routed_table_ffn(
+                        &cuda,
+                        &blas,
+                        &d_x,
+                        &d_router,
+                        None,
+                        0,
+                        &layout,
+                        top_k,
+                        1.0,
+                        0.0,
+                        RouterScore::ExactSigmoid,
+                        RoutedActivation::Silu,
+                        &mut single_scratch,
+                        &mut d_row,
+                        accumulate,
+                    )
+                    .expect("single");
+                    let mut want = vec![0.0f32; hidden];
+                    d_row.download(&cuda, &mut want).expect("dl single");
+                    want
+                },
+            );
         }
     }
 }
@@ -377,56 +365,7 @@ fn routed_ffn_batch_matches_single_token_for_nvfp4_and_mxfp8() {
     let d_bias = cuda.alloc_from(&bias).expect("bias");
     let d_xs = cuda.alloc_from(&xs).expect("xs");
 
-    let nv_gu_codes: Vec<u8> = (0..experts * 2 * width * hidden / 2)
-        .map(|i| {
-            let hi = ((i.wrapping_mul(37) ^ (i >> 3).wrapping_mul(13) ^ 5) & 0x0F) as u8;
-            let lo = ((i.wrapping_mul(29) ^ (i >> 4).wrapping_mul(17) ^ 9) & 0x0F) as u8;
-            (hi << 4) | lo
-        })
-        .collect();
-    let nv_gu_scales: Vec<u8> = (0..experts * 2 * width * hidden / 16)
-        .map(|i| 0x30 + ((i * 7) % 12) as u8)
-        .collect();
-    let nv_gu_factors: Vec<f32> = (0..experts).map(|e| 1.0 - 0.1 * e as f32).collect();
-    let nv_gu = NativeExpertWeights::from_payload(
-        &cuda,
-        ExpertFormat::NvFp4,
-        [experts, 2 * width, hidden],
-        &mcf::encode_native_experts(
-            ExpertFormat::NvFp4,
-            &[experts as u64, (2 * width) as u64, hidden as u64],
-            &nv_gu_codes,
-            &nv_gu_scales,
-            Some(&nv_gu_factors),
-        )
-        .expect("nv gu"),
-    )
-    .expect("d nv gu");
-    let nv_dn_codes: Vec<u8> = (0..experts * hidden * width / 2)
-        .map(|i| {
-            let hi = ((i.wrapping_mul(41) ^ (i >> 3).wrapping_mul(19) ^ 3) & 0x0F) as u8;
-            let lo = ((i.wrapping_mul(31) ^ (i >> 4).wrapping_mul(23) ^ 7) & 0x0F) as u8;
-            (hi << 4) | lo
-        })
-        .collect();
-    let nv_dn_scales: Vec<u8> = (0..experts * hidden * width / 16)
-        .map(|i| 0x2C + ((i * 5) % 12) as u8)
-        .collect();
-    let nv_dn_factors: Vec<f32> = (0..experts).map(|e| 0.75 + 0.05 * e as f32).collect();
-    let nv_dn = NativeExpertWeights::from_payload(
-        &cuda,
-        ExpertFormat::NvFp4,
-        [experts, hidden, width],
-        &mcf::encode_native_experts(
-            ExpertFormat::NvFp4,
-            &[experts as u64, hidden as u64, width as u64],
-            &nv_dn_codes,
-            &nv_dn_scales,
-            Some(&nv_dn_factors),
-        )
-        .expect("nv dn"),
-    )
-    .expect("d nv dn");
+    let (nv_gu, nv_dn) = nvfp4_batch_experts(&cuda, experts, hidden, width);
 
     let mx_gu_codes: Vec<u8> = (0..experts * 2 * width * hidden)
         .map(|i| ((((i * 7) & 1) << 7) as u8) | (((i * 13 + 5) % 0x48) as u8))
@@ -434,40 +373,39 @@ fn routed_ffn_batch_matches_single_token_for_nvfp4_and_mxfp8() {
     let mx_gu_scales: Vec<u8> = (0..experts * 2 * width * hidden / 32)
         .map(|i| 124 + (i % 5) as u8)
         .collect();
-    let mx_gu = NativeExpertWeights::from_payload(
-        &cuda,
+    let mx_gu_payload = native_expert_payload(
         ExpertFormat::MxFp8,
-        [experts, 2 * width, hidden],
-        &mcf::encode_native_experts(
-            ExpertFormat::MxFp8,
-            &[experts as u64, (2 * width) as u64, hidden as u64],
-            &mx_gu_codes,
-            &mx_gu_scales,
-            None,
-        )
-        .expect("mx gu"),
-    )
-    .expect("d mx gu");
+        experts,
+        2 * width,
+        hidden,
+        &mx_gu_codes,
+        &mx_gu_scales,
+        None,
+    );
     let mx_dn_codes: Vec<u8> = (0..experts * hidden * width)
         .map(|i| ((((i * 11 + 1) & 1) << 7) as u8) | (((i * 17 + 3) % 0x48) as u8))
         .collect();
     let mx_dn_scales: Vec<u8> = (0..experts * hidden * width / 32)
         .map(|i| 123 + (i % 4) as u8)
         .collect();
-    let mx_dn = NativeExpertWeights::from_payload(
+    let mx_dn_payload = native_expert_payload(
+        ExpertFormat::MxFp8,
+        experts,
+        hidden,
+        width,
+        &mx_dn_codes,
+        &mx_dn_scales,
+        None,
+    );
+    let (mx_gu, mx_dn) = device_native_pair(
         &cuda,
         ExpertFormat::MxFp8,
-        [experts, hidden, width],
-        &mcf::encode_native_experts(
-            ExpertFormat::MxFp8,
-            &[experts as u64, hidden as u64, width as u64],
-            &mx_dn_codes,
-            &mx_dn_scales,
-            None,
-        )
-        .expect("mx dn"),
-    )
-    .expect("d mx dn");
+        experts,
+        hidden,
+        width,
+        &mx_gu_payload,
+        &mx_dn_payload,
+    );
 
     let mut batch_scratch = NativeRoutedBatchScratch::default();
     let mut single_scratch =
@@ -518,8 +456,7 @@ fn routed_ffn_batch_matches_single_token_for_nvfp4_and_mxfp8() {
         let mut got_batch = vec![0.0f32; n * hidden];
         d_batch_out.download(&cuda, &mut got_batch).expect("dl");
 
-        let mut want_all = vec![0.0f32; n * hidden];
-        for tok in 0..n {
+        let want_all = collect_single_token_rows(n, hidden, |tok, out| {
             let d_x = cuda
                 .alloc_from(&xs[tok * hidden..(tok + 1) * hidden])
                 .expect("row x");
@@ -544,21 +481,10 @@ fn routed_ffn_batch_matches_single_token_for_nvfp4_and_mxfp8() {
                 false,
             )
             .expect("single native moe");
-            d_out
-                .download(&cuda, &mut want_all[tok * hidden..(tok + 1) * hidden])
-                .expect("dl row");
-        }
+            d_out.download(&cuda, out).expect("dl row");
+        });
 
-        let mut worst = 0.0f32;
-        let mut wrong_row = f32::INFINITY;
-        for tok in 0..n {
-            let got_row = &got_batch[tok * hidden..(tok + 1) * hidden];
-            let want_row = &want_all[tok * hidden..(tok + 1) * hidden];
-            let other_tok = (tok + 1) % n;
-            let other_row = &want_all[other_tok * hidden..(other_tok + 1) * hidden];
-            worst = worst.max(relative(got_row, want_row));
-            wrong_row = wrong_row.min(relative(got_row, other_row));
-        }
+        let (worst, wrong_row) = batch_row_residuals(&got_batch, &want_all, n, hidden);
         println!("native batch [{label}] n={n}: residual {worst:.2e}, wrong row {wrong_row:.2e}");
         assert!(
             worst < 1e-5,
@@ -602,41 +528,47 @@ fn routed_ffn_batch_matches_single_token_for_nvfp4_and_mxfp8() {
     .expect("chunked native batch");
     let mut got = vec![0.0f32; chunk_n * hidden];
     d_chunk_out.download(&cuda, &mut got).expect("dl chunked");
-    for tok in [
-        0usize,
-        MOE_BATCH_MAX_CHUNK - 1,
-        MOE_BATCH_MAX_CHUNK,
-        chunk_n - 1,
-    ] {
-        let d_x = cuda
-            .alloc_from(&chunk_xs[tok * hidden..(tok + 1) * hidden])
-            .expect("x");
-        let mut d_row = cuda.alloc_f32(hidden).expect("row");
-        routed_ffn(
-            &cuda,
-            &blas,
-            &d_x,
-            &d_router,
-            Some(&d_bias),
-            bias.len(),
-            &nv_gu,
-            &nv_dn,
-            top_k,
-            1.0,
-            1e-6,
-            RouterScore::ExactSigmoid,
-            TableGateUpLayout::Interleaved,
-            RoutedActivation::Silu,
-            &mut single_scratch,
-            &mut d_row,
-            false,
-        )
-        .expect("single");
-        let mut want = vec![0.0f32; hidden];
-        d_row.download(&cuda, &mut want).expect("dl single");
-        let rel = relative(&got[tok * hidden..(tok + 1) * hidden], &want);
-        assert!(rel < 1e-5, "chunked native tok={tok}: residual {rel:.2e}");
-    }
+    assert_batch_rows_match_single(
+        &got,
+        [
+            0usize,
+            MOE_BATCH_MAX_CHUNK - 1,
+            MOE_BATCH_MAX_CHUNK,
+            chunk_n - 1,
+        ],
+        hidden,
+        1e-5,
+        "chunked native",
+        |tok| {
+            let d_x = cuda
+                .alloc_from(&chunk_xs[tok * hidden..(tok + 1) * hidden])
+                .expect("x");
+            let mut d_row = cuda.alloc_f32(hidden).expect("row");
+            routed_ffn(
+                &cuda,
+                &blas,
+                &d_x,
+                &d_router,
+                Some(&d_bias),
+                bias.len(),
+                &nv_gu,
+                &nv_dn,
+                top_k,
+                1.0,
+                1e-6,
+                RouterScore::ExactSigmoid,
+                TableGateUpLayout::Interleaved,
+                RoutedActivation::Silu,
+                &mut single_scratch,
+                &mut d_row,
+                false,
+            )
+            .expect("single");
+            let mut want = vec![0.0f32; hidden];
+            d_row.download(&cuda, &mut want).expect("dl single");
+            want
+        },
+    );
 
     // Exercise sync-free small-batch direct path (n = 1, 4, 8) for both NVFP4 and MXFP8.
     for (label, gu, dn) in [("nvfp4", &nv_gu, &nv_dn), ("mxfp8", &mx_gu, &mx_dn)] {
@@ -670,42 +602,45 @@ fn routed_ffn_batch_matches_single_token_for_nvfp4_and_mxfp8() {
             .expect("small native batch");
             let mut got_small = vec![0.0f32; small_n * hidden];
             d_out_small.download(&cuda, &mut got_small).expect("dl");
-            for tok in 0..small_n {
-                let d_x = cuda
-                    .alloc_from(&xs[tok * hidden..(tok + 1) * hidden])
-                    .expect("row x");
-                let mut d_row = cuda.alloc_f32(hidden).expect("row out");
-                routed_ffn(
-                    &cuda,
-                    &blas,
-                    &d_x,
-                    &d_router,
-                    Some(&d_bias),
-                    bias.len(),
-                    gu,
-                    dn,
-                    top_k,
-                    1.0,
-                    1e-6,
-                    RouterScore::ExactSigmoid,
-                    TableGateUpLayout::Interleaved,
-                    RoutedActivation::SoftcappedSwiglu {
-                        gate_cap: 12.0,
-                        up_cap: 8.0,
-                    },
-                    &mut single_scratch,
-                    &mut d_row,
-                    false,
-                )
-                .expect("single");
-                let mut want = vec![0.0f32; hidden];
-                d_row.download(&cuda, &mut want).expect("dl row");
-                let rel = relative(&got_small[tok * hidden..(tok + 1) * hidden], &want);
-                assert!(
-                    rel < 1e-5,
-                    "{label} small batch n={small_n} tok={tok}: residual {rel:.2e}"
-                );
-            }
+            assert_batch_rows_match_single(
+                &got_small,
+                0..small_n,
+                hidden,
+                1e-5,
+                &format!("{label} small batch n={small_n}"),
+                |tok| {
+                    let d_x = cuda
+                        .alloc_from(&xs[tok * hidden..(tok + 1) * hidden])
+                        .expect("row x");
+                    let mut d_row = cuda.alloc_f32(hidden).expect("row out");
+                    routed_ffn(
+                        &cuda,
+                        &blas,
+                        &d_x,
+                        &d_router,
+                        Some(&d_bias),
+                        bias.len(),
+                        gu,
+                        dn,
+                        top_k,
+                        1.0,
+                        1e-6,
+                        RouterScore::ExactSigmoid,
+                        TableGateUpLayout::Interleaved,
+                        RoutedActivation::SoftcappedSwiglu {
+                            gate_cap: 12.0,
+                            up_cap: 8.0,
+                        },
+                        &mut single_scratch,
+                        &mut d_row,
+                        false,
+                    )
+                    .expect("single");
+                    let mut want = vec![0.0f32; hidden];
+                    d_row.download(&cuda, &mut want).expect("dl row");
+                    want
+                },
+            );
         }
     }
 }
@@ -742,56 +677,7 @@ fn routed_ffn_batch_mma_bf16_matches_single_token() {
     let d_bias = cuda.alloc_from(&bias).expect("bias");
     let d_xs = cuda.alloc_from(&xs).expect("xs");
 
-    let nv_gu_codes: Vec<u8> = (0..experts * 2 * width * hidden / 2)
-        .map(|i| {
-            let hi = ((i.wrapping_mul(37) ^ (i >> 3).wrapping_mul(13) ^ 5) & 0x0F) as u8;
-            let lo = ((i.wrapping_mul(29) ^ (i >> 4).wrapping_mul(17) ^ 9) & 0x0F) as u8;
-            (hi << 4) | lo
-        })
-        .collect();
-    let nv_gu_scales: Vec<u8> = (0..experts * 2 * width * hidden / 16)
-        .map(|i| 0x30 + ((i * 7) % 12) as u8)
-        .collect();
-    let nv_gu_factors: Vec<f32> = (0..experts).map(|e| 1.0 - 0.1 * e as f32).collect();
-    let nv_gu = NativeExpertWeights::from_payload(
-        &cuda,
-        ExpertFormat::NvFp4,
-        [experts, 2 * width, hidden],
-        &mcf::encode_native_experts(
-            ExpertFormat::NvFp4,
-            &[experts as u64, (2 * width) as u64, hidden as u64],
-            &nv_gu_codes,
-            &nv_gu_scales,
-            Some(&nv_gu_factors),
-        )
-        .expect("nv gu"),
-    )
-    .expect("d nv gu");
-    let nv_dn_codes: Vec<u8> = (0..experts * hidden * width / 2)
-        .map(|i| {
-            let hi = ((i.wrapping_mul(41) ^ (i >> 3).wrapping_mul(19) ^ 3) & 0x0F) as u8;
-            let lo = ((i.wrapping_mul(31) ^ (i >> 4).wrapping_mul(23) ^ 7) & 0x0F) as u8;
-            (hi << 4) | lo
-        })
-        .collect();
-    let nv_dn_scales: Vec<u8> = (0..experts * hidden * width / 16)
-        .map(|i| 0x2C + ((i * 5) % 12) as u8)
-        .collect();
-    let nv_dn_factors: Vec<f32> = (0..experts).map(|e| 0.75 + 0.05 * e as f32).collect();
-    let nv_dn = NativeExpertWeights::from_payload(
-        &cuda,
-        ExpertFormat::NvFp4,
-        [experts, hidden, width],
-        &mcf::encode_native_experts(
-            ExpertFormat::NvFp4,
-            &[experts as u64, hidden as u64, width as u64],
-            &nv_dn_codes,
-            &nv_dn_scales,
-            Some(&nv_dn_factors),
-        )
-        .expect("nv dn"),
-    )
-    .expect("d nv dn");
+    let (nv_gu, nv_dn) = nvfp4_batch_experts(&cuda, experts, hidden, width);
 
     let mx_gu_codes: Vec<u8> = (0..experts * 2 * width * hidden)
         .map(|i| ((((i * 7) & 1) << 7) as u8) | (((i * 13 + 5) % 0x48) as u8))
@@ -799,40 +685,39 @@ fn routed_ffn_batch_mma_bf16_matches_single_token() {
     let mx_gu_scales: Vec<u8> = (0..experts * 2 * width * hidden / 32)
         .map(|i| 124 + (i % 5) as u8)
         .collect();
-    let mx_gu = NativeExpertWeights::from_payload(
-        &cuda,
+    let mx_gu_payload = native_expert_payload(
         ExpertFormat::MxFp8,
-        [experts, 2 * width, hidden],
-        &mcf::encode_native_experts(
-            ExpertFormat::MxFp8,
-            &[experts as u64, (2 * width) as u64, hidden as u64],
-            &mx_gu_codes,
-            &mx_gu_scales,
-            None,
-        )
-        .expect("mx gu"),
-    )
-    .expect("d mx gu");
+        experts,
+        2 * width,
+        hidden,
+        &mx_gu_codes,
+        &mx_gu_scales,
+        None,
+    );
     let mx_dn_codes: Vec<u8> = (0..experts * hidden * width)
         .map(|i| ((((i * 11) & 1) << 7) as u8) | (((i * 17 + 3) % 0x48) as u8))
         .collect();
     let mx_dn_scales: Vec<u8> = (0..experts * hidden * width / 32)
         .map(|i| 123 + (i % 5) as u8)
         .collect();
-    let mx_dn = NativeExpertWeights::from_payload(
+    let mx_dn_payload = native_expert_payload(
+        ExpertFormat::MxFp8,
+        experts,
+        hidden,
+        width,
+        &mx_dn_codes,
+        &mx_dn_scales,
+        None,
+    );
+    let (mx_gu, mx_dn) = device_native_pair(
         &cuda,
         ExpertFormat::MxFp8,
-        [experts, hidden, width],
-        &mcf::encode_native_experts(
-            ExpertFormat::MxFp8,
-            &[experts as u64, hidden as u64, width as u64],
-            &mx_dn_codes,
-            &mx_dn_scales,
-            None,
-        )
-        .expect("mx dn"),
-    )
-    .expect("d mx dn");
+        experts,
+        hidden,
+        width,
+        &mx_gu_payload,
+        &mx_dn_payload,
+    );
 
     let mut single_scratch =
         RoutedScratch::new(&cuda, experts, top_k, width, hidden).expect("single scratch");
@@ -894,8 +779,7 @@ fn routed_ffn_batch_mma_bf16_matches_single_token() {
             },
         ),
     ] {
-        let mut want_all = vec![0.0f32; max_n * hidden];
-        for tok in 0..max_n {
+        let want_all = collect_single_token_rows(max_n, hidden, |tok, out| {
             let x_bf16_f32 = bf16_round_f32(&xs[tok * hidden..(tok + 1) * hidden]);
             let d_x = cuda.alloc_from(&x_bf16_f32).expect("row x");
             let mut d_out = cuda.alloc_f32(hidden).expect("row out");
@@ -919,10 +803,8 @@ fn routed_ffn_batch_mma_bf16_matches_single_token() {
                 false,
             )
             .expect("single");
-            d_out
-                .download(&cuda, &mut want_all[tok * hidden..(tok + 1) * hidden])
-                .expect("dl row");
-        }
+            d_out.download(&cuda, out).expect("dl row");
+        });
 
         for n in [11usize, 33, 72] {
             let mut d_batch_out = cuda.alloc_from(&vec![999.0f32; n * hidden]).expect("dirty");
@@ -949,15 +831,7 @@ fn routed_ffn_batch_mma_bf16_matches_single_token() {
             .expect("mma batch");
             let mut got = vec![0.0f32; n * hidden];
             d_batch_out.download(&cuda, &mut got).expect("dl");
-            let mut worst = 0.0f32;
-            let mut wrong_row = f32::INFINITY;
-            for tok in 0..n {
-                let g = &got[tok * hidden..(tok + 1) * hidden];
-                let w = &want_all[tok * hidden..(tok + 1) * hidden];
-                let other = &want_all[((tok + 1) % n) * hidden..(((tok + 1) % n) + 1) * hidden];
-                worst = worst.max(relative(g, w));
-                wrong_row = wrong_row.min(relative(g, other));
-            }
+            let (worst, wrong_row) = batch_row_residuals(&got, &want_all, n, hidden);
             println!("native mma [{label}] n={n}: residual {worst:.2e}, wrong row {wrong_row:.2e}");
             assert!(
                 worst < 1.5e-2,

@@ -15,7 +15,6 @@ fn routed_table_ffn_matches_cpu_for_separate_and_stacked_experts() {
     let width = 64usize;
 
     let router = synthetic_f32(experts, hidden);
-    let router_bytes: Vec<u8> = router.iter().flat_map(|v| v.to_le_bytes()).collect();
     let bias = [0.2f32, -0.1, 0.35, 0.0, -0.25, 0.15];
     let x: Vec<f32> = (0..hidden)
         .map(|i| ((i % 19) as f32 * 0.11 - 0.9).sin() * 0.8)
@@ -29,59 +28,28 @@ fn routed_table_ffn_matches_cpu_for_separate_and_stacked_experts() {
 
     // 1. Separate experts mixing nq4-32 and tq-64 with ExactSigmoid + norm_eps + Silu,
     //    plus accumulate=true over a pre-populated output buffer.
-    let sep_gates: Vec<Mat> = (0..experts)
-        .map(|e| make_table_mat(width, hidden, e + 1, e % 3 == 0))
-        .collect();
-    let sep_ups: Vec<Mat> = (0..experts)
-        .map(|e| make_table_mat(width, hidden, e + 21, false))
-        .collect();
-    let sep_downs: Vec<Mat> = (0..experts)
-        .map(|e| make_table_mat(hidden, width, e + 41, e % 2 == 1))
-        .collect();
-    let sep_cpu = MoELayer {
-        router: Weight::Dense {
-            name: "router".to_string(),
-            mat: Mat::from_owned(experts, hidden, ModelDType::F32, router_bytes.clone())
-                .expect("router"),
-        },
-        expert_bias: LoadedVec {
-            name: "bias".to_string(),
-            dtype: ModelDType::F32,
-            values: bias.to_vec(),
-        },
-        shared: None,
-        experts: MoEExperts::Separate(
-            (0..experts)
-                .map(|e| mantle_engine::runtime::MoEExpert {
-                    gate: Weight::QuantRaw {
-                        name: format!("g{e}"),
-                        mat: sep_gates[e].clone(),
-                    },
-                    up: Weight::QuantRaw {
-                        name: format!("u{e}"),
-                        mat: sep_ups[e].clone(),
-                    },
-                    down: Weight::QuantRaw {
-                        name: format!("d{e}"),
-                        mat: sep_downs[e].clone(),
-                    },
-                })
-                .collect(),
-        ),
+    let sep = separate_table_fixture(
+        &cuda,
+        experts,
+        hidden,
+        width,
+        1,
+        21,
+        41,
+        |e| e % 3 == 0,
+        |e| e % 2 == 1,
+    );
+    let sep_cpu = cpu_moe_block(CpuMoeBlockSpec {
+        experts: sep.cpu_experts(),
+        hidden,
+        router: &router,
+        bias: &bias,
         activation: MoEActivation::Silu,
         router_score: RouterScore::ExactSigmoid,
         top_k,
         route_scale: 1.5,
         norm_eps: 1e-6,
-    };
-    let gate_refs: Vec<&Mat> = sep_gates.iter().collect();
-    let up_refs: Vec<&Mat> = sep_ups.iter().collect();
-    let down_refs: Vec<&Mat> = sep_downs.iter().collect();
-    let sep_layout = TableExpertLayout::Separate {
-        gate: TableExpertMatrix::from_separate(&cuda, &gate_refs).expect("gpu gate"),
-        up: TableExpertMatrix::from_separate(&cuda, &up_refs).expect("gpu up"),
-        down: TableExpertMatrix::from_separate(&cuda, &down_refs).expect("gpu down"),
-    };
+    });
     let mut scratch =
         TableRoutedScratch::new(&cuda, experts, top_k, width, hidden).expect("scratch");
     assert_eq!(
@@ -98,7 +66,7 @@ fn routed_table_ffn_matches_cpu_for_separate_and_stacked_experts() {
         &d_router,
         Some(&d_bias),
         bias.len(),
-        &sep_layout,
+        &sep.layout,
         top_k,
         1.5,
         1e-6,
@@ -121,7 +89,7 @@ fn routed_table_ffn_matches_cpu_for_separate_and_stacked_experts() {
         &d_router,
         Some(&d_bias),
         bias.len(),
-        &sep_layout,
+        &sep.layout,
         top_k,
         1.5,
         1e-6,
@@ -177,45 +145,27 @@ fn routed_table_ffn_matches_cpu_for_separate_and_stacked_experts() {
             RoutedActivation::Silu,
         ),
     ] {
-        let gu_mat = make_table_mat(experts * 2 * width, hidden, 71, tq);
-        let dn_mat = make_table_mat(experts * hidden, width, 91, tq);
-        let cpu_stacked = MoELayer {
-            router: Weight::Dense {
-                name: "router".to_string(),
-                mat: Mat::from_owned(experts, hidden, ModelDType::F32, router_bytes.clone())
-                    .expect("router"),
-            },
-            expert_bias: LoadedVec {
-                name: "bias".to_string(),
-                dtype: ModelDType::F32,
-                values: bias.to_vec(),
-            },
-            shared: None,
-            experts: MoEExperts::Stacked(Box::new(StackedExperts {
-                gate_up: StackedMat::Quant(gu_mat.clone()),
-                down: StackedMat::Quant(dn_mat.clone()),
-                experts,
-                intermediate: width,
-                rows: rows_order,
-                gate_up_name: String::new(),
-                down_name: String::new(),
-            })),
+        let fixture = stacked_table_fixture(
+            &cuda,
+            experts,
+            hidden,
+            width,
+            71,
+            91,
+            tq,
+            table_gate_up_layout(rows_order),
+        );
+        let cpu_stacked = cpu_moe_block(CpuMoeBlockSpec {
+            experts: fixture.cpu_experts(experts, width, rows_order),
+            hidden,
+            router: &router,
+            bias: &bias,
             activation: act,
             router_score: score,
             top_k,
             route_scale: 1.0,
             norm_eps: 0.0,
-        };
-        let layout = TableExpertLayout::Stacked {
-            gate_up: TableExpertMatrix::from_stacked(&cuda, &gu_mat, experts, 2 * width)
-                .expect("stacked gu"),
-            down: TableExpertMatrix::from_stacked(&cuda, &dn_mat, experts, hidden)
-                .expect("stacked dn"),
-            layout: match rows_order {
-                mantle_engine::runtime::StackedRows::Interleaved => TableGateUpLayout::Interleaved,
-                mantle_engine::runtime::StackedRows::Halves => TableGateUpLayout::Halves,
-            },
-        };
+        });
         let (_, want) = run_cpu_moe(&cpu_stacked, hidden, &x);
         routed_table_ffn(
             &cuda,
@@ -224,7 +174,7 @@ fn routed_table_ffn_matches_cpu_for_separate_and_stacked_experts() {
             &d_router,
             Some(&d_bias),
             bias.len(),
-            &layout,
+            &fixture.layout,
             top_k,
             1.0,
             0.0,
@@ -244,7 +194,7 @@ fn routed_table_ffn_matches_cpu_for_separate_and_stacked_experts() {
             &d_router,
             Some(&d_bias),
             bias.len(),
-            &layout,
+            &fixture.layout,
             top_k,
             1.0,
             0.0,
@@ -308,7 +258,6 @@ fn routed_table_ffn_multi_row_and_halfwarp_paths_match_cpu() {
 
     for (label, hidden, width, top_k, separate, tq, accumulate) in cases {
         let router = synthetic_f32(experts, hidden);
-        let router_bytes: Vec<u8> = router.iter().flat_map(|v| v.to_le_bytes()).collect();
         let bias = [0.25f32, -0.1, 0.3, -0.2];
         let x: Vec<f32> = (0..hidden)
             .map(|i| ((i % 23) as f32 * 0.09 - 1.0).sin() * 0.75)
@@ -316,82 +265,46 @@ fn routed_table_ffn_multi_row_and_halfwarp_paths_match_cpu() {
         let wrong_x: Vec<f32> = x.iter().map(|v| -v * 0.65 + 0.12).collect();
 
         let (cpu_experts, dev_layout) = if separate {
-            let gates: Vec<Mat> = (0..experts)
-                .map(|e| make_table_mat(width, hidden, e + 3, e % 2 == 1))
-                .collect();
-            let ups: Vec<Mat> = (0..experts)
-                .map(|e| make_table_mat(width, hidden, e + 17, false))
-                .collect();
-            let downs: Vec<Mat> = (0..experts)
-                .map(|e| make_table_mat(hidden, width, e + 31, e % 2 == 1))
-                .collect();
-            let g_refs: Vec<&Mat> = gates.iter().collect();
-            let u_refs: Vec<&Mat> = ups.iter().collect();
-            let d_refs: Vec<&Mat> = downs.iter().collect();
-            let dev = TableExpertLayout::Separate {
-                gate: TableExpertMatrix::from_separate(&cuda, &g_refs).expect("gate"),
-                up: TableExpertMatrix::from_separate(&cuda, &u_refs).expect("up"),
-                down: TableExpertMatrix::from_separate(&cuda, &d_refs).expect("down"),
-            };
-            let cpu = MoEExperts::Separate(
-                (0..experts)
-                    .map(|e| mantle_engine::runtime::MoEExpert {
-                        gate: Weight::QuantRaw {
-                            name: format!("g{e}"),
-                            mat: gates[e].clone(),
-                        },
-                        up: Weight::QuantRaw {
-                            name: format!("u{e}"),
-                            mat: ups[e].clone(),
-                        },
-                        down: Weight::QuantRaw {
-                            name: format!("d{e}"),
-                            mat: downs[e].clone(),
-                        },
-                    })
-                    .collect(),
-            );
-            (cpu, dev)
-        } else {
-            let gu_mat = make_table_mat(experts * 2 * width, hidden, 53, tq);
-            let dn_mat = make_table_mat(experts * hidden, width, 79, tq);
-            let dev = TableExpertLayout::Stacked {
-                gate_up: TableExpertMatrix::from_stacked(&cuda, &gu_mat, experts, 2 * width)
-                    .expect("gu"),
-                down: TableExpertMatrix::from_stacked(&cuda, &dn_mat, experts, hidden).expect("dn"),
-                layout: TableGateUpLayout::Interleaved,
-            };
-            let cpu = MoEExperts::Stacked(Box::new(StackedExperts {
-                gate_up: StackedMat::Quant(gu_mat),
-                down: StackedMat::Quant(dn_mat),
+            let fixture = separate_table_fixture(
+                &cuda,
                 experts,
-                intermediate: width,
-                rows: mantle_engine::runtime::StackedRows::Interleaved,
-                gate_up_name: String::new(),
-                down_name: String::new(),
-            }));
-            (cpu, dev)
+                hidden,
+                width,
+                3,
+                17,
+                31,
+                |e| e % 2 == 1,
+                |e| e % 2 == 1,
+            );
+            (fixture.cpu_experts(), fixture.layout)
+        } else {
+            let fixture = stacked_table_fixture(
+                &cuda,
+                experts,
+                hidden,
+                width,
+                53,
+                79,
+                tq,
+                TableGateUpLayout::Interleaved,
+            );
+            (
+                fixture.cpu_experts(experts, width, StackedRows::Interleaved),
+                fixture.layout,
+            )
         };
 
-        let cpu_block = MoELayer {
-            router: Weight::Dense {
-                name: "router".to_string(),
-                mat: Mat::from_owned(experts, hidden, ModelDType::F32, router_bytes)
-                    .expect("router"),
-            },
-            expert_bias: LoadedVec {
-                name: "bias".to_string(),
-                dtype: ModelDType::F32,
-                values: bias.to_vec(),
-            },
-            shared: None,
+        let cpu_block = cpu_moe_block(CpuMoeBlockSpec {
             experts: cpu_experts,
+            hidden,
+            router: &router,
+            bias: &bias,
             activation: MoEActivation::Silu,
             router_score: RouterScore::ExactSigmoid,
             top_k,
             route_scale: 1.25,
             norm_eps: 1e-6,
-        };
+        });
         let (_, cpu_out) = run_cpu_moe(&cpu_block, hidden, &x);
         let pre: Vec<f32> = (0..hidden).map(|i| (i as f32) * 0.004 - 0.5).collect();
         let want: Vec<f32> = if accumulate {
@@ -514,32 +427,30 @@ fn routed_table_ffn_multi_row_and_halfwarp_paths_match_cpu() {
             .collect();
         let pre: Vec<f32> = (0..hidden).map(|i| (i as f32) * 0.004 - 0.5).collect();
         let dev_layout = if separate {
-            let gates: Vec<Mat> = (0..experts)
-                .map(|e| make_table_mat(width, hidden, e + 5, e % 2 == 1))
-                .collect();
-            let ups: Vec<Mat> = (0..experts)
-                .map(|e| make_table_mat(width, hidden, e + 19, false))
-                .collect();
-            let downs: Vec<Mat> = (0..experts)
-                .map(|e| make_table_mat(hidden, width, e + 37, e % 2 == 1))
-                .collect();
-            let g_refs: Vec<&Mat> = gates.iter().collect();
-            let u_refs: Vec<&Mat> = ups.iter().collect();
-            let d_refs: Vec<&Mat> = downs.iter().collect();
-            TableExpertLayout::Separate {
-                gate: TableExpertMatrix::from_separate(&cuda, &g_refs).expect("gate"),
-                up: TableExpertMatrix::from_separate(&cuda, &u_refs).expect("up"),
-                down: TableExpertMatrix::from_separate(&cuda, &d_refs).expect("down"),
-            }
+            separate_table_fixture(
+                &cuda,
+                experts,
+                hidden,
+                width,
+                5,
+                19,
+                37,
+                |e| e % 2 == 1,
+                |e| e % 2 == 1,
+            )
+            .layout
         } else {
-            let gu_mat = make_table_mat(experts * 2 * width, hidden, 61, tq);
-            let dn_mat = make_table_mat(experts * hidden, width, 83, tq);
-            TableExpertLayout::Stacked {
-                gate_up: TableExpertMatrix::from_stacked(&cuda, &gu_mat, experts, 2 * width)
-                    .expect("gu"),
-                down: TableExpertMatrix::from_stacked(&cuda, &dn_mat, experts, hidden).expect("dn"),
-                layout: TableGateUpLayout::Interleaved,
-            }
+            stacked_table_fixture(
+                &cuda,
+                experts,
+                hidden,
+                width,
+                61,
+                83,
+                tq,
+                TableGateUpLayout::Interleaved,
+            )
+            .layout
         };
         let d_router = cuda.alloc_from(&router).expect("router");
         let d_bias = cuda.alloc_from(&bias).expect("bias");
@@ -618,64 +529,33 @@ fn table_down_accum_slot_parallel_matches_cpu() {
     let top_k = 8usize;
     for width in [512usize, 768usize] {
         let router = synthetic_f32(experts, hidden);
-        let router_bytes: Vec<u8> = router.iter().flat_map(|v| v.to_le_bytes()).collect();
         let bias: Vec<f32> = (0..experts).map(|i| (i as f32 - 4.0) * 0.07).collect();
         let x: Vec<f32> = (0..hidden)
             .map(|i| ((i % 23) as f32 * 0.09 - 1.0).sin() * 0.75)
             .collect();
-        let gates: Vec<Mat> = (0..experts)
-            .map(|e| make_table_mat(width, hidden, e + 3, e % 2 == 1))
-            .collect();
-        let ups: Vec<Mat> = (0..experts)
-            .map(|e| make_table_mat(width, hidden, e + 17, false))
-            .collect();
-        let downs: Vec<Mat> = (0..experts)
-            .map(|e| make_table_mat(hidden, width, e + 31, e % 2 == 1))
-            .collect();
-        let g_refs: Vec<&Mat> = gates.iter().collect();
-        let u_refs: Vec<&Mat> = ups.iter().collect();
-        let d_refs: Vec<&Mat> = downs.iter().collect();
-        let dev_layout = TableExpertLayout::Separate {
-            gate: TableExpertMatrix::from_separate(&cuda, &g_refs).expect("gate"),
-            up: TableExpertMatrix::from_separate(&cuda, &u_refs).expect("up"),
-            down: TableExpertMatrix::from_separate(&cuda, &d_refs).expect("down"),
-        };
-        let cpu_experts = MoEExperts::Separate(
-            (0..experts)
-                .map(|e| mantle_engine::runtime::MoEExpert {
-                    gate: Weight::QuantRaw {
-                        name: format!("g{e}"),
-                        mat: gates[e].clone(),
-                    },
-                    up: Weight::QuantRaw {
-                        name: format!("u{e}"),
-                        mat: ups[e].clone(),
-                    },
-                    down: Weight::QuantRaw {
-                        name: format!("d{e}"),
-                        mat: downs[e].clone(),
-                    },
-                })
-                .collect(),
+        let fixture = separate_table_fixture(
+            &cuda,
+            experts,
+            hidden,
+            width,
+            3,
+            17,
+            31,
+            |e| e % 2 == 1,
+            |e| e % 2 == 1,
         );
-        let cpu_block = MoELayer {
-            router: Weight::Dense {
-                name: "router".to_string(),
-                mat: Mat::from_owned(experts, hidden, ModelDType::F32, router_bytes).expect("r"),
-            },
-            expert_bias: LoadedVec {
-                name: "b".to_string(),
-                dtype: ModelDType::F32,
-                values: bias.clone(),
-            },
-            shared: None,
-            experts: cpu_experts,
+        let cpu_block = cpu_moe_block(CpuMoeBlockSpec {
+            experts: fixture.cpu_experts(),
+            hidden,
+            router: &router,
+            bias: &bias,
             activation: MoEActivation::Silu,
             router_score: RouterScore::ExactSigmoid,
             top_k,
             route_scale: 1.0,
             norm_eps: 0.0,
-        };
+        });
+        let dev_layout = fixture.layout;
         let (_, want) = run_cpu_moe(&cpu_block, hidden, &x);
 
         let d_router = cuda.alloc_from(&router).expect("d_router");

@@ -5,7 +5,8 @@ use mantle_engine::RouterScore;
 use mantle_engine::forward::{MoeScratch, moe_block};
 use mantle_engine::model::{Mat, NativeExpertMat};
 use mantle_engine::runtime::{
-    LoadedVec, MoEActivation, MoEExperts, MoELayer, StackedExperts, StackedMat, Weight,
+    LoadedVec, MoEActivation, MoEExpert, MoEExperts, MoELayer, StackedExperts, StackedMat,
+    StackedRows, Weight,
 };
 use mcf::DType as ModelDType;
 use mcf::ExpertFormat;
