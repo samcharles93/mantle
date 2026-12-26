@@ -5991,8 +5991,20 @@ fn sparse_non_looped_partial_offload_spreads_pools_across_all_layers() {
         if let mantle_engine::runtime::MoEExperts::Stacked(stacked) = &mut moe.experts {
             stacked.experts = experts;
         }
-        moe.router =
-            mantle_engine::runtime::Mat::from_f32(vec![0.1f32; experts * hidden], experts, hidden);
+        let router_bytes: Vec<u8> = vec![0.1f32; experts * hidden]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        moe.router = mantle_engine::runtime::Weight::Dense {
+            name: format!("blk.{idx}.ffn_gate_inp.weight"),
+            mat: mantle_engine::model::Mat::from_owned(
+                experts,
+                hidden,
+                mcf::DType::F32,
+                router_bytes,
+            )
+            .expect("router mat"),
+        };
         encode_stacked_moe_nq4(moe, hidden, width);
         moe_indices.push(idx);
     }

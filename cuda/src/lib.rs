@@ -20,6 +20,7 @@ mod elementwise;
 mod ffi;
 mod fused;
 mod graph;
+mod host_transfer;
 mod latent_loop;
 mod matvec;
 mod moe;
@@ -59,6 +60,8 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::fmt;
 use std::rc::Rc;
+
+use crate::host_transfer::PinnedHostAllocation;
 
 const UNAVAILABLE_CODE: i32 = -1;
 const INVALID_CODE: i32 = -2;
@@ -1264,7 +1267,7 @@ impl DeviceBuffer {
         // `cuda.stream` is live.
         let code = unsafe {
             ffi::cudaMemcpyAsync(
-                dst.pointer.add(dst_offset).cast(),
+                dst.pointer().add(dst_offset).cast(),
                 self.pointer.cast_const(),
                 bytes,
                 ffi::CUDA_MEMCPY_DEVICE_TO_HOST,
@@ -1314,7 +1317,7 @@ impl DeviceBuffer {
         let code = unsafe {
             ffi::cudaMemcpyAsync(
                 dst_ptr,
-                src.pointer.cast_const().cast(),
+                src.pointer().cast_const().cast(),
                 bytes,
                 ffi::CUDA_MEMCPY_HOST_TO_DEVICE,
                 cuda.stream,
@@ -1357,7 +1360,7 @@ impl DeviceBuffer {
         let code = unsafe {
             ffi::cudaMemcpyAsync(
                 dst_ptr,
-                src.pointer.add(src_offset).cast_const().cast(),
+                src.pointer().add(src_offset).cast_const().cast(),
                 bytes,
                 ffi::CUDA_MEMCPY_HOST_TO_DEVICE,
                 cuda.stream,
@@ -1448,7 +1451,7 @@ impl DeviceBuffer {
         self.copy_pinned_bytes_at(
             cuda,
             dst_byte_offset,
-            src.pointer.cast(),
+            src.pointer().cast(),
             src.byte_len(),
             src_byte_offset,
             bytes,
@@ -1471,7 +1474,7 @@ impl DeviceBuffer {
         self.copy_pinned_bytes_at(
             cuda,
             src_byte_offset,
-            dst.pointer.cast(),
+            dst.pointer().cast(),
             dst.byte_len(),
             dst_byte_offset,
             bytes,
@@ -1531,7 +1534,7 @@ impl DeviceBuffer {
             &[DType::F16, DType::BF16],
             2,
             dst_offset,
-            src.pointer.cast(),
+            src.pointer().cast(),
             src.byte_len(),
             src_offset,
             len,
@@ -1555,7 +1558,7 @@ impl DeviceBuffer {
             &[DType::F16, DType::BF16],
             2,
             src_offset,
-            dst.pointer.cast(),
+            dst.pointer().cast(),
             dst.byte_len(),
             dst_offset,
             len,
@@ -1579,7 +1582,7 @@ impl DeviceBuffer {
             &[DType::I8],
             1,
             dst_offset,
-            src.pointer.cast(),
+            src.pointer().cast(),
             src.byte_len(),
             src_offset,
             len,
@@ -1603,7 +1606,7 @@ impl DeviceBuffer {
             &[DType::I8],
             1,
             src_offset,
-            dst.pointer.cast(),
+            dst.pointer().cast(),
             dst.byte_len(),
             dst_offset,
             len,
@@ -1627,7 +1630,7 @@ impl DeviceBuffer {
             &[DType::F32],
             4,
             dst_offset,
-            src.pointer.cast(),
+            src.pointer().cast(),
             src.byte_len(),
             src_offset,
             len,
@@ -1651,7 +1654,7 @@ impl DeviceBuffer {
             &[DType::F32],
             4,
             src_offset,
-            dst.pointer.cast(),
+            dst.pointer().cast(),
             dst.byte_len(),
             dst_offset,
             len,
@@ -1958,7 +1961,7 @@ impl Drop for DeviceBuffer {
 /// hidden staging copies in the CUDA driver. Neither `Send` nor `Sync`: the
 /// raw pointer keeps it on the thread whose CUDA context created it.
 pub struct PinnedBuffer {
-    pointer: *mut f32,
+    allocation: PinnedHostAllocation,
     len: usize,
 }
 
@@ -1975,25 +1978,9 @@ impl PinnedBuffer {
         let bytes = len
             .checked_mul(DType::F32.size())
             .ok_or_else(|| CudaError::invalid(OP, "allocation size overflows usize"))?;
-        let mut raw: *mut c_void = std::ptr::null_mut();
-        // SAFETY: `raw` is a valid out-parameter and `bytes` was checked.
-        let code = unsafe { ffi::cudaMallocHost(&mut raw, bytes) };
-        if code != ffi::CUDA_SUCCESS {
-            // Clear the runtime's sticky last-error slot so subsequent kernel
-            // launches do not inherit this allocation failure.
-            // SAFETY: cudaGetLastError takes no arguments and resets the thread's slot.
-            let _ = unsafe { ffi::cudaGetLastError() };
-        }
-        check(code, OP)?;
-        if raw.is_null() {
-            return Err(CudaError::invalid(OP, "runtime returned a null pointer"));
-        }
-        let pointer = raw.cast::<f32>();
+        let allocation = PinnedHostAllocation::alloc_default(bytes, OP)?;
+        let pointer = allocation.ptr().cast::<f32>();
         if !(pointer as usize).is_multiple_of(std::mem::align_of::<f32>()) {
-            // SAFETY: `raw` came from cudaMallocHost and is freed once on misalignment.
-            unsafe {
-                ffi::cudaFreeHost(raw);
-            }
             return Err(CudaError::invalid(
                 OP,
                 "runtime returned a misaligned host pointer",
@@ -2004,7 +1991,11 @@ impl PinnedBuffer {
         unsafe {
             std::ptr::write_bytes(pointer, 0, len);
         }
-        Ok(Self { pointer, len })
+        Ok(Self { allocation, len })
+    }
+
+    fn pointer(&self) -> *mut f32 {
+        self.allocation.ptr().cast::<f32>()
     }
 
     /// Number of `f32` elements in this buffer.
@@ -2024,67 +2015,67 @@ impl PinnedBuffer {
 
     /// Shared view of the pinned host elements.
     pub fn as_slice(&self) -> &[f32] {
-        // SAFETY: `self.pointer` is valid, aligned, initialised, and lives for
+        // SAFETY: `self.pointer()` is valid, aligned, initialised, and lives for
         // `&self`'s borrow.
-        unsafe { std::slice::from_raw_parts(self.pointer, self.len) }
+        unsafe { std::slice::from_raw_parts(self.pointer(), self.len) }
     }
 
     /// Exclusive view of the pinned host elements.
     pub fn as_mut_slice(&mut self) -> &mut [f32] {
-        // SAFETY: `self.pointer` is valid, aligned, initialised, and uniquely
+        // SAFETY: `self.pointer()` is valid, aligned, initialised, and uniquely
         // borrowed via `&mut self`.
-        unsafe { std::slice::from_raw_parts_mut(self.pointer, self.len) }
+        unsafe { std::slice::from_raw_parts_mut(self.pointer(), self.len) }
     }
 
     /// Shared `i32` view of the pinned 4-byte host slots.
     pub fn as_i32_slice(&self) -> &[i32] {
         // SAFETY: `i32` and `f32` have identical size and 4-byte alignment, and
-        // `self.pointer` is valid and initialised for `self.len` 4-byte words.
-        unsafe { std::slice::from_raw_parts(self.pointer.cast::<i32>(), self.len) }
+        // `self.pointer()` is valid and initialised for `self.len` 4-byte words.
+        unsafe { std::slice::from_raw_parts(self.pointer().cast::<i32>(), self.len) }
     }
 
     /// Exclusive `i32` view of the pinned 4-byte host slots.
     pub fn as_i32_mut_slice(&mut self) -> &mut [i32] {
         // SAFETY: `i32` and `f32` have identical size and 4-byte alignment, and
-        // `self.pointer` is valid, initialised, and uniquely borrowed via `&mut self`.
-        unsafe { std::slice::from_raw_parts_mut(self.pointer.cast::<i32>(), self.len) }
+        // `self.pointer()` is valid, initialised, and uniquely borrowed via `&mut self`.
+        unsafe { std::slice::from_raw_parts_mut(self.pointer().cast::<i32>(), self.len) }
     }
 
     /// Shared `u8` byte view of the pinned buffer (`len * 4` bytes).
     pub fn as_u8_slice(&self) -> &[u8] {
-        // SAFETY: `self.pointer` is valid and initialised for `self.byte_len()` bytes.
-        unsafe { std::slice::from_raw_parts(self.pointer.cast::<u8>(), self.byte_len()) }
+        // SAFETY: `self.pointer()` is valid and initialised for `self.byte_len()` bytes.
+        unsafe { std::slice::from_raw_parts(self.pointer().cast::<u8>(), self.byte_len()) }
     }
 
     /// Exclusive `u8` byte view of the pinned buffer (`len * 4` bytes).
     pub fn as_u8_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `self.pointer` is valid, initialised, and uniquely borrowed for `self.byte_len()` bytes.
-        unsafe { std::slice::from_raw_parts_mut(self.pointer.cast::<u8>(), self.byte_len()) }
+        // SAFETY: `self.pointer()` is valid, initialised, and uniquely borrowed for `self.byte_len()` bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.pointer().cast::<u8>(), self.byte_len()) }
     }
 
     /// Shared `u16` view of the pinned buffer (`len * 2` elements).
     pub fn as_u16_slice(&self) -> &[u16] {
-        // SAFETY: `self.pointer` is 4-byte aligned (>= align_of::<u16>()), valid,
+        // SAFETY: `self.pointer()` is 4-byte aligned (>= align_of::<u16>()), valid,
         // and initialised for `self.len * 2` u16 elements.
-        unsafe { std::slice::from_raw_parts(self.pointer.cast::<u16>(), self.len * 2) }
+        unsafe { std::slice::from_raw_parts(self.pointer().cast::<u16>(), self.len * 2) }
     }
 
     /// Exclusive `u16` view of the pinned buffer (`len * 2` elements).
     pub fn as_u16_mut_slice(&mut self) -> &mut [u16] {
-        // SAFETY: `self.pointer` is 4-byte aligned, valid, initialised, and uniquely borrowed.
-        unsafe { std::slice::from_raw_parts_mut(self.pointer.cast::<u16>(), self.len * 2) }
+        // SAFETY: `self.pointer()` is 4-byte aligned, valid, initialised, and uniquely borrowed.
+        unsafe { std::slice::from_raw_parts_mut(self.pointer().cast::<u16>(), self.len * 2) }
     }
 
     /// Shared `i8` view of the pinned buffer (`len * 4` elements).
     pub fn as_i8_slice(&self) -> &[i8] {
-        // SAFETY: `self.pointer` is valid and initialised for `self.byte_len()` i8 elements.
-        unsafe { std::slice::from_raw_parts(self.pointer.cast::<i8>(), self.byte_len()) }
+        // SAFETY: `self.pointer()` is valid and initialised for `self.byte_len()` i8 elements.
+        unsafe { std::slice::from_raw_parts(self.pointer().cast::<i8>(), self.byte_len()) }
     }
 
     /// Exclusive `i8` view of the pinned buffer (`len * 4` elements).
     pub fn as_i8_mut_slice(&mut self) -> &mut [i8] {
-        // SAFETY: `self.pointer` is valid, initialised, and uniquely borrowed.
-        unsafe { std::slice::from_raw_parts_mut(self.pointer.cast::<i8>(), self.byte_len()) }
+        // SAFETY: `self.pointer()` is valid, initialised, and uniquely borrowed.
+        unsafe { std::slice::from_raw_parts_mut(self.pointer().cast::<i8>(), self.byte_len()) }
     }
 }
 
@@ -2092,32 +2083,20 @@ impl fmt::Debug for PinnedBuffer {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("PinnedBuffer")
-            .field("pointer", &self.pointer)
+            .field("pointer", &self.pointer())
             .field("len", &self.len)
             .finish()
     }
 }
 
-impl Drop for PinnedBuffer {
-    fn drop(&mut self) {
-        if !self.pointer.is_null() {
-            // SAFETY: `self.pointer` came from cudaMallocHost and is freed once here.
-            unsafe {
-                ffi::cudaFreeHost(self.pointer.cast());
-            }
-        }
-    }
-}
-
-/// Non-timing CUDA event used to synchronise host reads/writes against specific
-/// transfers on a stream without draining work queued after the event.
-pub(crate) struct StreamEvent {
+/// Owns a non-timing CUDA event handle. `operation` prefixes allocation errors
+/// because callers report the failing runtime call in their own context.
+pub(crate) struct OwnedEvent {
     raw: ffi::CudaEvent,
 }
 
-impl StreamEvent {
-    pub(crate) fn new(_cuda: &Cuda) -> Result<Self, CudaError> {
-        const OP: &str = "cudaEventCreateWithFlags";
+impl OwnedEvent {
+    pub(crate) fn new(operation: &'static str) -> Result<Self, CudaError> {
         let mut raw: ffi::CudaEvent = std::ptr::null_mut();
         // SAFETY: `raw` is a valid out-parameter.
         let code =
@@ -2126,18 +2105,29 @@ impl StreamEvent {
             // SAFETY: clears the thread's last-error slot.
             let _ = unsafe { ffi::cudaGetLastError() };
         }
-        check(code, OP)?;
+        check(code, operation)?;
         if raw.is_null() {
-            return Err(CudaError::invalid(OP, "runtime returned a null event"));
+            return Err(CudaError::invalid(
+                operation,
+                "runtime returned a null event",
+            ));
         }
         Ok(Self { raw })
     }
 
-    pub(crate) fn record(&self, cuda: &Cuda) -> Result<(), CudaError> {
-        // SAFETY: `self.raw` and `cuda.stream` are live handles.
+    pub(crate) fn record(&self, stream: ffi::CudaStream) -> Result<(), CudaError> {
+        // SAFETY: `self.raw` and `stream` are live handles.
         check(
-            unsafe { ffi::cudaEventRecord(self.raw, cuda.stream) },
+            unsafe { ffi::cudaEventRecord(self.raw, stream) },
             "cudaEventRecord",
+        )
+    }
+
+    pub(crate) fn wait_on(&self, stream: ffi::CudaStream) -> Result<(), CudaError> {
+        // SAFETY: `self.raw` and `stream` are live handles.
+        check(
+            unsafe { ffi::cudaStreamWaitEvent(stream, self.raw, 0) },
+            "cudaStreamWaitEvent",
         )
     }
 
@@ -2150,7 +2140,7 @@ impl StreamEvent {
     }
 }
 
-impl Drop for StreamEvent {
+impl Drop for OwnedEvent {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             // SAFETY: `self.raw` came from cudaEventCreateWithFlags and is destroyed once.
@@ -2158,6 +2148,28 @@ impl Drop for StreamEvent {
                 ffi::cudaEventDestroy(self.raw);
             }
         }
+    }
+}
+
+/// Non-timing CUDA event used to synchronise host reads/writes against specific
+/// transfers on a stream without draining work queued after the event.
+pub(crate) struct StreamEvent {
+    event: OwnedEvent,
+}
+
+impl StreamEvent {
+    pub(crate) fn new(_cuda: &Cuda) -> Result<Self, CudaError> {
+        Ok(Self {
+            event: OwnedEvent::new("cudaEventCreateWithFlags")?,
+        })
+    }
+
+    pub(crate) fn record(&self, cuda: &Cuda) -> Result<(), CudaError> {
+        self.event.record(cuda.stream)
+    }
+
+    pub(crate) fn synchronize(&self) -> Result<(), CudaError> {
+        self.event.synchronize()
     }
 }
 

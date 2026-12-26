@@ -359,7 +359,7 @@ impl HostExpertPool {
     /// Updates `HotSetTracker` from a routed batch's per-expert slot counts and
     /// asynchronously pre-stages hot experts when a multi-token batch crosses
     /// the promotion threshold. Returns `true` when an upload is enqueued.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub(super) fn prefetch_for_batch(
         &mut self,
         cuda: &Cuda,

@@ -1,4 +1,13 @@
 use super::*;
+use mantle_kernels::cpu;
+use mantle_ops::activations::silu;
+use mantle_ops::norm::rms_norm;
+use mcf::{DType, ExpertFormat};
+
+use crate::model::{Mat, NativeExpertMat};
+use crate::runtime::{
+    GateActivation, LoadedVec, MoEActivation, MoEExperts, MoELayer, StackedMat, TraceSink, Weight,
+};
 
 /// The routed block's activation is a pure per-unit map, so the threaded
 /// pass over the slots must land on the same bits the serial one does.
