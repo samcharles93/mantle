@@ -438,10 +438,10 @@ fn validate_device_request(backend: &str, cache_type: &str) -> Result<String, pa
             "--backend must be auto, cpu or cuda, not {backend}"
         )));
     }
-    if backend_norm == "cpu" && cache_type != "f32" {
+    if backend_norm == "cpu" && !matches!(cache_type, "f32" | "f16" | "q8") {
         return Err(paths::Usage(format!(
-            "CPU diffusion keeps an f32 KV cache, not {cache_type}; \
-             drop --cache-type, set it to f32, or use --backend cuda"
+            "CPU diffusion supports f32, f16 or q8 KV cache, not {cache_type}; \
+             set --cache-type to f32/f16/q8 or use --backend cuda"
         )));
     }
     Ok(backend_norm)
@@ -1206,22 +1206,22 @@ mod tests {
     }
 
     #[test]
-    fn cpu_backend_refuses_non_f32_kv_and_accepts_f32() {
+    fn cpu_backend_accepts_f32_f16_q8_kv_and_refuses_fp4() {
         for mode in ["auto", "diffusion", "spec"] {
-            for kv in ["f16", "q8"] {
-                let err = load(mode, "cpu", kv)
-                    .err()
-                    .expect("cpu diffusion must refuse non-f32 KV");
-                assert!(
-                    err.contains(&format!("f32 KV cache, not {kv}")),
-                    "{mode}/{kv}: {err}"
-                );
-            }
+            let err = load(mode, "cpu", "fp4")
+                .err()
+                .expect("cpu diffusion must refuse fp4 KV");
+            assert!(
+                err.contains("f32, f16 or q8 KV cache, not fp4"),
+                "{mode}/fp4: {err}"
+            );
         }
-        assert_eq!(
-            validate_device_request("cpu", "f32").map_err(|e| e.0),
-            Ok("cpu".to_string())
-        );
+        for kv in ["f32", "f16", "q8"] {
+            assert_eq!(
+                validate_device_request("cpu", kv).map_err(|e| e.0),
+                Ok("cpu".to_string())
+            );
+        }
         assert_eq!(
             validate_device_request("auto", "q8").map_err(|e| e.0),
             Ok("auto".to_string())
