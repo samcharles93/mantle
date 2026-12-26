@@ -27,8 +27,7 @@ use crate::loader::{LoadError, LoadOptions, load_mat, load_model_with_config};
 use crate::model::ModelFile;
 use crate::prefill::{
     block_bidirectional, block_bidirectional_into, block_commit_and_bidirectional_into,
-    block_commit_and_guided_into, block_guided_into, block_without_prefix,
-    project_rows,
+    block_commit_and_guided_into, block_guided_into, block_without_prefix, project_rows,
 };
 use crate::runtime::Weight;
 use mantle_model::load_hf_config_bytes;

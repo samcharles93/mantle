@@ -12,10 +12,10 @@ use super::{
 use crate::{
     Cuda, DeviceBuffer, PinnedBuffer, SPECACHE_PROXY_BLOCK, SpecacheKvCache, SpecacheKvCacheMut,
     SpecacheProxyBits, StreamEvent, specache_append_kv, specache_append_kv_with_mirror,
-    specache_attend_gathered,
-    specache_calib_stats, specache_prefill_tile_merge, specache_quantize_keys,
-    specache_scatter_misses, specache_score_proxy_topk, specache_score_scratch_bytes,
-    store_kv_f16_rows, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast, store_kv_q8_rows,
+    specache_attend_gathered, specache_calib_stats, specache_prefill_tile_merge,
+    specache_quantize_keys, specache_scatter_misses, specache_score_proxy_topk,
+    specache_score_scratch_bytes, store_kv_f16_rows, store_kv_pairs_f16,
+    store_kv_pairs_q8_row_broadcast, store_kv_q8_rows,
 };
 
 /// Tokens per lazily allocated Tier-1 host RAM KV page.

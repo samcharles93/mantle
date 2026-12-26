@@ -265,9 +265,8 @@ impl LookupIndex {
         if version != LOOKUP_VERSION {
             return Err(format!("lookup snapshot unsupported version {version}"));
         }
-        let read_u64 = |off: usize| -> u64 {
-            u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
-        };
+        let read_u64 =
+            |off: usize| -> u64 { u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()) };
         let max_tokens = usize::try_from(read_u64(8))
             .map_err(|_| "lookup snapshot max_tokens overflow".to_string())?;
         let tokens_len = usize::try_from(read_u64(16))
@@ -908,7 +907,10 @@ mod tests {
 
         let mut d_orig = LookupDrafter::with_index(PromptLookup::new(4), Some(Arc::new(idx)));
         let mut d_rest = LookupDrafter::with_index(PromptLookup::new(4), Some(Arc::new(restored)));
-        assert_eq!(propose_with(&mut d_rest, &[1, 2]), propose_with(&mut d_orig, &[1, 2]));
+        assert_eq!(
+            propose_with(&mut d_rest, &[1, 2]),
+            propose_with(&mut d_orig, &[1, 2])
+        );
         assert_eq!(propose_with(&mut d_rest, &[10, 20]), vec![30, 40]);
 
         assert!(LookupIndex::from_bytes(&raw[..10]).is_err());
