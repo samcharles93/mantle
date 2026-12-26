@@ -108,35 +108,63 @@ fn a_live_solo_prefill_seeds_the_same_prefix() {
 }
 
 #[test]
-fn a_miss_replaces_the_cached_prefix_and_a_hit_keeps_it() {
+fn multi_entry_lru_retains_tenants_evicts_oldest_and_picks_longest_match() {
     let first: Vec<i32> = vec![2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
     let second: Vec<i32> = vec![30, 31, 32, 33, 34, 35, 36, 37, 38, 39];
+    let third: Vec<i32> = vec![50, 51, 52, 53, 54, 55, 56, 57, 58, 59];
     let mut batcher = ContinuousBatcher::new(load("minicpm5_moe")).expect("batcher");
-    let mut cache = PrefixCache::new(64);
 
-    let mut probe = SequenceState::new(batcher.model());
-    batcher
-        .prefill_sequence(&mut probe, &first)
-        .expect("first prefill");
-    cache.observe(batcher.model(), &probe, &first, 0);
+    let mut p1 = SequenceState::new(batcher.model());
+    batcher.prefill_sequence(&mut p1, &first).expect("first");
+    let mut p2 = SequenceState::new(batcher.model());
+    batcher.prefill_sequence(&mut p2, &second).expect("second");
+    let mut p3 = SequenceState::new(batcher.model());
+    batcher.prefill_sequence(&mut p3, &third).expect("third");
+
+    // Budget fits two 10-token entries (20 tokens), not three (30 tokens).
+    let mut cache = PrefixCache::new(22);
+    cache.observe(batcher.model(), &p1, &first, 0);
+    assert_eq!(cache.entry_count(), 1);
     assert_eq!(cache.cached_tokens(), first.len());
 
-    let mut probe2 = SequenceState::new(batcher.model());
-    batcher
-        .prefill_sequence(&mut probe2, &second)
-        .expect("second prefill");
-    // A hit with no miss keeps the existing entry even when its prompt is
-    // longer than the cached prefix.
-    cache.observe(batcher.model(), &probe2, &second, 16);
-    assert_eq!(cache.cached_tokens(), first.len());
+    // A warm hit that does not extend any cached entry skips copying.
+    cache.observe(batcher.model(), &p2, &second, 16);
+    assert_eq!(cache.entry_count(), 1);
     assert!(cache.seed(batcher.model(), &second).is_none());
 
-    // A miss replaces the entry so the next tenant gets cache hits.
-    cache.observe(batcher.model(), &probe2, &second, 0);
-    assert_eq!(cache.cached_tokens(), second.len());
-    assert!(cache.seed(batcher.model(), &first).is_none());
-    let (_, matched) = cache.seed(batcher.model(), &second).expect("second seeds");
-    assert_eq!(matched, second.len() - 1);
+    // A miss adds the second tenant alongside the first.
+    cache.observe(batcher.model(), &p2, &second, 0);
+    assert_eq!(cache.entry_count(), 2);
+    assert_eq!(cache.cached_tokens(), first.len() + second.len());
+
+    // Touch `first` so `second` becomes the LRU entry.
+    let (_, matched1) = cache.seed(batcher.model(), &first).expect("first seeds");
+    assert_eq!(matched1, first.len() - 1);
+
+    // Adding `third` overflows 22 tokens and evicts `second` (LRU), keeping
+    // `first` and `third`.
+    cache.observe(batcher.model(), &p3, &third, 0);
+    assert_eq!(cache.entry_count(), 2);
+    assert!(cache.seed(batcher.model(), &second).is_none());
+    let (_, m1) = cache.seed(batcher.model(), &first).expect("first kept");
+    let (_, m3) = cache.seed(batcher.model(), &third).expect("third kept");
+    assert_eq!(m1, first.len() - 1);
+    assert_eq!(m3, third.len() - 1);
+
+    // Longest-prefix selection: when a longer prefix shares a base with a
+    // shorter one, `seed` picks the longer match.
+    let mut wide = PrefixCache::new(64);
+    let long: Vec<i32> = vec![2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let mut p_long = SequenceState::new(batcher.model());
+    batcher.prefill_sequence(&mut p_long, &long).expect("long");
+    wide.observe(batcher.model(), &p1, &first, 0);
+    wide.observe(batcher.model(), &p_long, &long, first.len());
+    // Upgrading in place replaces `first` with `long` without duplicating.
+    assert_eq!(wide.entry_count(), 1);
+    assert_eq!(wide.cached_tokens(), long.len());
+    let query: Vec<i32> = [long.as_slice(), &[99]].concat();
+    let (_, matched) = wide.seed(batcher.model(), &query).expect("long matches");
+    assert_eq!(matched, long.len());
 }
 
 #[test]

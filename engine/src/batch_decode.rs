@@ -142,9 +142,9 @@ struct PrefixEntry {
     caches: Vec<AttnCache>,
 }
 
-/// Caches the KV state of a recent prompt prefix so concurrent batch
-/// sequences that share a system prompt and tool schema copy rows instead of
-/// prefilling them again.
+/// Caches KV prefixes across recent prompts under an LRU token budget so
+/// concurrent batch sequences sharing any cached system prompt or tool schema
+/// copy rows instead of prefilling them again.
 ///
 /// Only attention-only models without sliding windows are cached: a recurrent
 /// layer's state cannot be cut at an arbitrary prefix, and a wrapped ring cache
@@ -155,15 +155,18 @@ struct PrefixEntry {
 /// snapshots when CUDA batching and hybrid models need shared prefixes.
 pub struct PrefixCache {
     max_tokens: usize,
-    entry: Option<PrefixEntry>,
+    /// Entries ordered from least-recently-used (`entries[0]`) to
+    /// most-recently-used (`entries.last()`).
+    entries: Vec<PrefixEntry>,
 }
 
 impl PrefixCache {
-    /// A cache holding at most `max_tokens` prefix positions. Zero disables it.
+    /// A cache holding at most `max_tokens` prefix positions across all
+    /// entries. Zero disables it.
     pub fn new(max_tokens: usize) -> Self {
         Self {
             max_tokens,
-            entry: None,
+            entries: Vec::new(),
         }
     }
 
@@ -172,31 +175,55 @@ impl PrefixCache {
         !model.needs_checkpoint() && model.instance.layers.iter().all(|l| l.attn_window == 0)
     }
 
-    /// Number of tokens in the cached prefix.
+    /// Total number of tokens stored across all cached prefixes.
     pub fn cached_tokens(&self) -> usize {
-        self.entry.as_ref().map_or(0, |entry| entry.tokens.len())
+        self.entries.iter().map(|entry| entry.tokens.len()).sum()
     }
 
-    /// A fresh sequence seeded with the longest shared prefix of `ids`, and
-    /// the number of tokens that prefix covers. Returns `None` when the model
-    /// cannot share state or the shared prefix is too short to be worth a copy.
-    pub fn seed(&self, model: &DenseModel, ids: &[i32]) -> Option<(SequenceState, usize)> {
+    /// Number of distinct prefix entries currently cached.
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// A fresh sequence seeded with the longest shared prefix of `ids` across
+    /// all cached entries, and the number of tokens that prefix covers.
+    /// Promotes the matched entry to most-recently-used. Returns `None` when
+    /// the model cannot share state or no entry shares enough tokens.
+    pub fn seed(&mut self, model: &DenseModel, ids: &[i32]) -> Option<(SequenceState, usize)> {
         if self.max_tokens == 0 || !Self::shareable(model) {
             return None;
         }
-        let entry = self.entry.as_ref()?;
-        let common = entry
-            .tokens
-            .iter()
-            .zip(ids)
-            .take_while(|(a, b)| a == b)
-            .count();
-        // At least one prompt token must still run, because its logits are the
-        // first sample.
-        let len = common.min(ids.len().saturating_sub(1));
-        if len < PREFIX_CACHE_MIN_TOKENS {
+        let max_reusable = ids.len().saturating_sub(1);
+        if max_reusable < PREFIX_CACHE_MIN_TOKENS {
             return None;
         }
+        // Pick the longest common prefix, breaking ties in favour of the more
+        // recently used entry (higher index).
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let common = entry
+                .tokens
+                .iter()
+                .zip(ids)
+                .take_while(|(a, b)| a == b)
+                .count();
+            // At least one prompt token must still run, because its logits are
+            // the first sample.
+            let len = common.min(max_reusable);
+            if len >= PREFIX_CACHE_MIN_TOKENS
+                && best.is_none_or(|(_, best_len)| len >= best_len)
+            {
+                best = Some((idx, len));
+            }
+        }
+        let (idx, len) = best?;
+        // Promote the matched entry to MRU (back of `entries`).
+        let last = self.entries.len() - 1;
+        if idx != last {
+            let entry = self.entries.remove(idx);
+            self.entries.push(entry);
+        }
+        let entry = self.entries.last()?;
         let mut seq = SequenceState::new(model);
         let positions: Vec<usize> = (0..len).collect();
         for (dst, src) in seq.caches.iter_mut().zip(entry.caches.iter()) {
@@ -210,13 +237,6 @@ impl PrefixCache {
         Some((seq, len))
     }
 
-    fn wants_capture(&self, reused: usize, want: usize) -> bool {
-        match &self.entry {
-            None => true,
-            Some(entry) => reused < PREFIX_CACHE_MIN_TOKENS || want > entry.tokens.len(),
-        }
-    }
-
     fn build_entry(&self, caches: &[&AttnCache], ids: &[i32], want: usize) -> Option<PrefixEntry> {
         let positions: Vec<usize> = (0..want).collect();
         let mut out = Vec::with_capacity(caches.len());
@@ -224,7 +244,7 @@ impl PrefixCache {
             let mut dst = AttnCache::new(
                 src.dtype(),
                 src.kv_stride(),
-                src.cache_len().min(self.max_tokens),
+                src.cache_len().min(want),
             );
             if src.cache_len() > 0 && src.gather(&positions, &mut dst).is_err() {
                 return None;
@@ -237,22 +257,46 @@ impl PrefixCache {
         })
     }
 
+    /// Insert or upgrade a cached prefix while keeping total cached tokens
+    /// within `self.max_tokens` via LRU eviction.
+    fn capture_from(&mut self, caches: &[&AttnCache], ids: &[i32], reused: usize) {
+        let want = ids.len().min(self.max_tokens);
+        if want < PREFIX_CACHE_MIN_TOKENS {
+            return;
+        }
+        // If this request already hit the cache, only upgrade in place when it
+        // strictly extends an existing cached prefix; a warm swarm with
+        // identical prefix length does not pay a copy per request.
+        let upgrade_idx = self
+            .entries
+            .iter()
+            .position(|entry| entry.tokens.len() < want && ids.starts_with(&entry.tokens));
+        if reused >= PREFIX_CACHE_MIN_TOKENS && upgrade_idx.is_none() {
+            return;
+        }
+        let Some(entry) = self.build_entry(caches, ids, want) else {
+            return;
+        };
+        if let Some(idx) = upgrade_idx {
+            self.entries.remove(idx);
+        }
+        while !self.entries.is_empty() && self.cached_tokens() + entry.tokens.len() > self.max_tokens
+        {
+            self.entries.remove(0);
+        }
+        self.entries.push(entry);
+    }
+
     /// Capture this prompt's prefix from a batch sequence, after it has been
-    /// prefilled into `seq`. Keeps the first entry until a request misses the
-    /// cache or brings a longer prefix, so a warm swarm does not pay a copy per
-    /// request.
+    /// prefilled into `seq`. Keeps existing entries up to `max_tokens` total
+    /// tokens (evicting least-recently-used entries on overflow) and skips
+    /// redundant copies on warm hits.
     pub fn observe(&mut self, model: &DenseModel, seq: &SequenceState, ids: &[i32], reused: usize) {
         if self.max_tokens == 0 || !Self::shareable(model) {
             return;
         }
-        let want = ids.len().min(self.max_tokens);
-        if want < PREFIX_CACHE_MIN_TOKENS || !self.wants_capture(reused, want) {
-            return;
-        }
         let caches: Vec<&AttnCache> = seq.caches.iter().collect();
-        if let Some(entry) = self.build_entry(&caches, ids, want) {
-            self.entry = Some(entry);
-        }
+        self.capture_from(&caches, ids, reused);
     }
 
     /// Capture this prompt's prefix from the live model after a solo prefill,
@@ -261,19 +305,13 @@ impl PrefixCache {
         if self.max_tokens == 0 || !Self::shareable(model) {
             return;
         }
-        let want = ids.len().min(self.max_tokens);
-        if want < PREFIX_CACHE_MIN_TOKENS || !self.wants_capture(reused, want) {
-            return;
-        }
         let caches: Vec<&AttnCache> = model
             .instance
             .layers
             .iter()
             .map(|layer| &layer.attn_cache)
             .collect();
-        if let Some(entry) = self.build_entry(&caches, ids, want) {
-            self.entry = Some(entry);
-        }
+        self.capture_from(&caches, ids, reused);
     }
 }
 
