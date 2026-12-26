@@ -1,8 +1,67 @@
 //! Shared batch scratch, grouped plan and chunk helpers.
 
-use super::{RoutedActivation, TableExpertLayout, TableGateUpLayout};
+use super::{
+    RoutedActivation, TableExpertLayout, TableExpertMatrix, TableGateUpLayout, check_router_buffer,
+    project_router_batch, score_mode,
+};
 use crate::ffi;
-use crate::{Cuda, CudaError, DeviceBuffer, check, dim};
+use crate::{
+    Blas, Cuda, CudaError, DType, DeviceBuffer, check, dim, moe_router_batch,
+    quant_decode_quantize_x_batch, quant_decode_quantize_x_rht64_batch,
+};
+use mantle_engine::RouterScore;
+
+/// Rejects empty routed blocks and `top_k` selections wider than the block.
+pub(super) fn validate_routed_shape(
+    op: &'static str,
+    hidden: usize,
+    top_k: usize,
+    experts: usize,
+) -> Result<(), CudaError> {
+    if hidden == 0 || top_k == 0 || top_k > experts {
+        return Err(CudaError::invalid(
+            op,
+            format!("invalid routed shape: hidden {hidden}, top_k {top_k}, experts {experts}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates the `n`-token activations, output, router matrix and bias.
+pub(super) fn validate_routed_batch_io(
+    op: &'static str,
+    x: &DeviceBuffer,
+    out: &DeviceBuffer,
+    router: &DeviceBuffer,
+    bias_len: usize,
+    n: usize,
+    hidden: usize,
+    experts: usize,
+) -> Result<(), CudaError> {
+    let io_need = n
+        .checked_mul(hidden)
+        .ok_or_else(|| CudaError::invalid(op, "n * hidden overflows usize"))?;
+    if x.dtype() != DType::F32 || x.len() < io_need {
+        return Err(CudaError::invalid(
+            op,
+            format!("x must hold at least {io_need} f32 values"),
+        ));
+    }
+    if out.dtype() != DType::F32 || out.len() < io_need {
+        return Err(CudaError::invalid(
+            op,
+            format!("out must hold at least {io_need} f32 values"),
+        ));
+    }
+    check_router_buffer(op, router, experts, hidden)?;
+    if bias_len > experts {
+        return Err(CudaError::invalid(
+            op,
+            format!("bias_len {bias_len} exceeds {experts} experts"),
+        ));
+    }
+    Ok(())
+}
 
 /// Reusable device buffers for one routed block, sized from the block's shape.
 pub struct RoutedScratch {
@@ -120,6 +179,81 @@ pub(super) fn activate(
     )
 }
 
+/// Quantises `x` for grouped level-table kernels, using the rotated Hadamard
+/// layout when the gate/up weights expect it.
+pub(super) fn quantize_x_batch(
+    cuda: &Cuda,
+    rht64: bool,
+    xq: &mut DeviceBuffer,
+    xs: &mut DeviceBuffer,
+    x: &DeviceBuffer,
+    n: usize,
+    hidden: usize,
+    x_bpr: usize,
+) -> Result<(), CudaError> {
+    if rht64 {
+        quant_decode_quantize_x_rht64_batch(cuda, xq, xs, x, n, hidden, x_bpr)
+    } else {
+        quant_decode_quantize_x_batch(cuda, xq, xs, x, n, hidden, x_bpr)
+    }
+}
+
+/// Runs the block activation over grouped `gate_up` rows and quantises the
+/// result for the `down` projection.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn activate_and_quantize(
+    cuda: &Cuda,
+    op: &'static str,
+    down: &TableExpertMatrix,
+    gate_up: *const f32,
+    act_xq: *mut i8,
+    act_xs: *mut f32,
+    width_c: i32,
+    act_bpr_c: i32,
+    rows_c: i32,
+    gu_layout: TableGateUpLayout,
+    activation: RoutedActivation,
+) -> Result<(), CudaError> {
+    let (gate_cap, up_cap) = activation.caps();
+    // SAFETY: callers checked `gate_up` holds `rows_c * 2 * width_c` f32 values,
+    // `act_xq` holds `rows_c * act_bpr_c * 32` i8 values, and `act_xs` holds
+    // `rows_c * act_bpr_c` f32 values, on a live stream.
+    check(
+        unsafe {
+            if down.wants_rht64() {
+                ffi::mantleCudaMoeActQuantizeRht64(
+                    gate_up,
+                    act_xq,
+                    act_xs,
+                    width_c,
+                    act_bpr_c,
+                    rows_c,
+                    gu_layout as i32,
+                    activation.code(),
+                    gate_cap,
+                    up_cap,
+                    cuda.stream,
+                )
+            } else {
+                ffi::mantleCudaMoeActQuantize(
+                    gate_up,
+                    act_xq,
+                    act_xs,
+                    width_c,
+                    act_bpr_c,
+                    rows_c,
+                    gu_layout as i32,
+                    activation.code(),
+                    gate_cap,
+                    up_cap,
+                    cuda.stream,
+                )
+            }
+        },
+        op,
+    )
+}
+
 /// Overwrites `out[i] = Σ_{slot=0..top_k-1} (weights[slot] != 0 ? weights[slot] * expert_out[slot * hidden + i] : 0)`.
 #[cfg(test)]
 pub(super) fn weighted_reduce(
@@ -221,6 +355,45 @@ pub(super) fn weighted_reduce_batch(
     )
 }
 
+/// Projects `x` through `router` and selects the top-k experts and weights for
+/// each of `n` tokens into the batch scratch.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn route_batch(
+    cuda: &Cuda,
+    blas: &Blas,
+    router: &DeviceBuffer,
+    bias: Option<&DeviceBuffer>,
+    bias_len: usize,
+    x: &DeviceBuffer,
+    n: usize,
+    experts: usize,
+    hidden: usize,
+    top_k: usize,
+    route_scale: f32,
+    norm_eps: f32,
+    router_score: RouterScore,
+    logits: &mut DeviceBuffer,
+    x_bf16: &mut Option<DeviceBuffer>,
+    indices: &mut DeviceBuffer,
+    weights: &mut DeviceBuffer,
+) -> Result<(), CudaError> {
+    project_router_batch(cuda, blas, logits, router, x, x_bf16, n, experts, hidden)?;
+    moe_router_batch(
+        cuda,
+        logits,
+        bias,
+        bias_len,
+        top_k,
+        route_scale,
+        norm_eps,
+        score_mode(router_score),
+        experts,
+        n,
+        indices,
+        weights,
+    )
+}
+
 /// Token tile width shared with `QD_MOE_TILE_M` and `NE_MOE_TILE_M`.
 pub(super) const MOE_BATCH_TILE_M: usize = 8;
 
@@ -298,6 +471,50 @@ pub(super) fn choose_pooled_chunk_cap(n: usize, per_token_bytes: usize) -> usize
     (POOLED_MOE_BATCH_BUDGET_BYTES / per_token_bytes.max(1))
         .clamp(1, POOLED_MOE_BATCH_MAX_CHUNK)
         .min(n.max(1))
+}
+
+/// Batch scratch that owns the optional `chunk_in`/`chunk_out` staging pair.
+pub(super) trait BatchChunkIo {
+    fn chunk_in_slot(&mut self) -> &mut Option<DeviceBuffer>;
+    fn chunk_out_slot(&mut self) -> &mut Option<DeviceBuffer>;
+}
+
+/// Iterates `n` tokens in chunks of at most `cap`, staging each chunk through
+/// the scratch's `chunk_in`/`chunk_out` buffers and restoring them on return
+/// or error.
+pub(super) fn run_batch_chunks<T: BatchChunkIo>(
+    cuda: &Cuda,
+    bufs: &mut T,
+    x: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    n: usize,
+    cap: usize,
+    hidden: usize,
+    accumulate: bool,
+    mut run_chunk: impl FnMut(&mut T, &DeviceBuffer, &mut DeviceBuffer, usize) -> Result<(), CudaError>,
+) -> Result<(), CudaError> {
+    let chunk_in = bufs.chunk_in_slot().take().expect("chunk_in allocated");
+    let mut chunk_out = bufs.chunk_out_slot().take().expect("chunk_out allocated");
+    let mut result = Ok(());
+    for start in (0..n).step_by(cap) {
+        let cur = (n - start).min(cap);
+        let elems = cur * hidden;
+        let step = (|| -> Result<(), CudaError> {
+            chunk_in.copy_device_range(cuda, &chunk_in, 0, x, start * hidden, elems)?;
+            if accumulate {
+                chunk_out.copy_device_range(cuda, &chunk_out, 0, out, start * hidden, elems)?;
+            }
+            run_chunk(bufs, &chunk_in, &mut chunk_out, cur)?;
+            out.copy_device_range(cuda, out, start * hidden, &chunk_out, 0, elems)
+        })();
+        if let Err(err) = step {
+            result = Err(err);
+            break;
+        }
+    }
+    *bufs.chunk_in_slot() = Some(chunk_in);
+    *bufs.chunk_out_slot() = Some(chunk_out);
+    result
 }
 
 #[derive(Default)]
@@ -406,55 +623,34 @@ pub(super) struct PlanPtrs {
     pub(super) sorted_slots: *const i32,
 }
 
+/// Plan pointers for the tile range `tile_offset .. tile_offset + tile_count`
+/// and sorted-row range `row_offset .. row_offset + row_count` of a grouped
+/// plan uploaded by `build_expert_groups_tiled`. A pooled chunk passes its
+/// own range with tile offsets rebased to `0..rows`, so intermediate
+/// `gate_up` and `act_xq`/`act_xs` buffers only need one chunk's rows at a
+/// time while `sorted_tokens` and `sorted_slots` advance into the global
+/// sorted-row tables.
 pub(super) fn plan_ptrs(
     plan: &DeviceBuffer,
     grouped: GroupedPlan,
-    op: &'static str,
-) -> Result<PlanPtrs, CudaError> {
-    let need = 3 * grouped.num_tiles + 2 * grouped.total_active;
-    plan.require_len(need, op)?;
-    let base = plan.i32_const(op)?;
-    // SAFETY: `plan` was validated to hold at least `3 * num_tiles + 2 * total_active`
-    // `i32` elements, so every sub-slice stays inside the allocation.
-    unsafe {
-        Ok(PlanPtrs {
-            tile_expert: base,
-            tile_offset: base.add(grouped.num_tiles),
-            tile_len: base.add(2 * grouped.num_tiles),
-            sorted_tokens: base.add(3 * grouped.num_tiles),
-            sorted_slots: base.add(3 * grouped.num_tiles + grouped.total_active),
-        })
-    }
-}
-
-/// Plan pointers for the tile range `tile_offset .. tile_offset + tile_count`
-/// of a full grouped plan uploaded by `build_expert_groups`. Tile offsets are
-/// rebased to `0..rows` per expert chunk so intermediate `gate_up` and
-/// `act_xq`/`act_xs` buffers only need one chunk's rows at a time, while
-/// `sorted_tokens` and `sorted_slots` advance by `row_offset` into the global
-/// sorted-row tables.
-pub(super) fn pooled_plan_ptrs(
-    plan: &DeviceBuffer,
-    num_tiles: usize,
-    total_active: usize,
     tile_offset: usize,
     tile_count: usize,
     row_offset: usize,
     row_count: usize,
     op: &'static str,
 ) -> Result<PlanPtrs, CudaError> {
-    let need = 3 * num_tiles + 2 * total_active;
+    let need = 3 * grouped.num_tiles + 2 * grouped.total_active;
     plan.require_len(need, op)?;
-    let end = tile_offset
+    let tile_end = tile_offset
         .checked_add(tile_count)
         .ok_or_else(|| CudaError::invalid(op, "tile range overflows"))?;
-    if tile_count == 0 || end > num_tiles {
+    if tile_count == 0 || tile_end > grouped.num_tiles {
         return Err(CudaError::invalid(op, "tile range outside the plan"));
     }
     let row_end = row_offset
         .checked_add(row_count)
         .ok_or_else(|| CudaError::invalid(op, "row range overflows"))?;
-    if row_count == 0 || row_end > total_active {
+    if row_count == 0 || row_end > grouped.total_active {
         return Err(CudaError::invalid(op, "row range outside the plan"));
     }
     let base = plan.i32_const(op)?;
@@ -463,10 +659,10 @@ pub(super) fn pooled_plan_ptrs(
     unsafe {
         Ok(PlanPtrs {
             tile_expert: base.add(tile_offset),
-            tile_offset: base.add(num_tiles + tile_offset),
-            tile_len: base.add(2 * num_tiles + tile_offset),
-            sorted_tokens: base.add(3 * num_tiles + row_offset),
-            sorted_slots: base.add(3 * num_tiles + total_active + row_offset),
+            tile_offset: base.add(grouped.num_tiles + tile_offset),
+            tile_len: base.add(2 * grouped.num_tiles + tile_offset),
+            sorted_tokens: base.add(3 * grouped.num_tiles + row_offset),
+            sorted_slots: base.add(3 * grouped.num_tiles + grouped.total_active + row_offset),
         })
     }
 }

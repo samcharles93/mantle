@@ -1,15 +1,14 @@
 //! Native NVFP4 and MXFP8 grouped batch and single-token routed FFN.
 
 use super::{
-    HostGroupScratch, MOE_BATCH_BUDGET_BYTES, MOE_BATCH_MAX_CHUNK, MOE_BATCH_TILE_M, NATIVE_MMA_BK,
-    NATIVE_MMA_BUDGET_BYTES, NATIVE_MMA_MAX_CHUNK, NATIVE_MMA_TILE_N, NativeExpertWeights,
-    RoutedActivation, RoutedScratch, SMALL_BATCH_DIRECT_MAX, TableGateUpLayout, activate,
-    build_expert_groups_tiled, check_router_buffer, native_mma_supported, plan_ptrs,
-    project_router_batch, project_router_row, score_mode, weighted_reduce_batch,
+    BatchChunkIo, HostGroupScratch, MOE_BATCH_BUDGET_BYTES, MOE_BATCH_MAX_CHUNK, MOE_BATCH_TILE_M,
+    NATIVE_MMA_BK, NATIVE_MMA_BUDGET_BYTES, NATIVE_MMA_MAX_CHUNK, NATIVE_MMA_TILE_N,
+    NativeExpertWeights, RoutedActivation, RoutedScratch, SMALL_BATCH_DIRECT_MAX,
+    TableGateUpLayout, activate, build_expert_groups_tiled, check_router_buffer,
+    native_mma_supported, plan_ptrs, project_router_row, route_batch, run_batch_chunks, score_mode,
+    validate_routed_batch_io, validate_routed_shape, weighted_reduce_batch,
 };
-use crate::{
-    Blas, Cuda, CudaError, DType, DeviceBuffer, convert_f32_to_bf16_n, moe_router, moe_router_batch,
-};
+use crate::{Blas, Cuda, CudaError, DType, DeviceBuffer, convert_f32_to_bf16_n, moe_router};
 use mantle_engine::RouterScore;
 
 pub(crate) struct NativeBatchBufs {
@@ -137,6 +136,16 @@ impl NativeBatchBufs {
     }
 }
 
+impl BatchChunkIo for NativeBatchBufs {
+    fn chunk_in_slot(&mut self) -> &mut Option<DeviceBuffer> {
+        &mut self.chunk_in
+    }
+
+    fn chunk_out_slot(&mut self) -> &mut Option<DeviceBuffer> {
+        &mut self.chunk_out
+    }
+}
+
 /// Reusable prefill-scoped scratch for [`routed_ffn_batch`].
 ///
 /// Allocates lazily on first use with a bounded temporary VRAM budget and
@@ -232,28 +241,22 @@ pub(super) fn routed_native_chunk(
     let experts = gate_up.experts();
     let width = down.cols();
 
-    project_router_batch(
+    route_batch(
         cuda,
         blas,
-        &mut bufs.logits,
         router,
+        bias,
+        bias_len,
         x,
-        &mut bufs.x_bf16,
         n,
         experts,
         hidden,
-    )?;
-    moe_router_batch(
-        cuda,
-        &mut bufs.logits,
-        bias,
-        bias_len,
         top_k,
         route_scale,
         norm_eps,
-        score_mode(router_score),
-        experts,
-        n,
+        router_score,
+        &mut bufs.logits,
+        &mut bufs.x_bf16,
         &mut bufs.indices,
         &mut bufs.weights,
     )?;
@@ -304,7 +307,15 @@ pub(super) fn routed_native_chunk(
 
     if grouped.num_tiles > 0 {
         bufs.plan.upload_i32_prefix(cuda, &host.plan)?;
-        let ptrs = plan_ptrs(&bufs.plan, grouped, OP)?;
+        let ptrs = plan_ptrs(
+            &bufs.plan,
+            grouped,
+            0,
+            grouped.num_tiles,
+            0,
+            grouped.total_active,
+            OP,
+        )?;
         if use_mma {
             let need_x_bf16 = n * hidden;
             if router.dtype() != DType::BF16 {
@@ -449,12 +460,7 @@ pub fn routed_ffn_batch(
     let hidden = down.rows();
     let experts = gate_up.experts();
     let width = down.cols();
-    if hidden == 0 || top_k == 0 || top_k > experts {
-        return Err(CudaError::invalid(
-            OP,
-            format!("invalid routed shape: hidden {hidden}, top_k {top_k}, experts {experts}"),
-        ));
-    }
+    validate_routed_shape(OP, hidden, top_k, experts)?;
     if gate_up.rows() != 2 * width || gate_up.cols() != hidden {
         return Err(CudaError::invalid(
             OP,
@@ -472,28 +478,7 @@ pub fn routed_ffn_batch(
             format!("down must have {experts} experts, got {}", down.experts()),
         ));
     }
-    let io_need = n
-        .checked_mul(hidden)
-        .ok_or_else(|| CudaError::invalid(OP, "n * hidden overflows usize"))?;
-    if x.dtype() != DType::F32 || x.len() < io_need {
-        return Err(CudaError::invalid(
-            OP,
-            format!("x must hold at least {io_need} f32 values"),
-        ));
-    }
-    if out.dtype() != DType::F32 || out.len() < io_need {
-        return Err(CudaError::invalid(
-            OP,
-            format!("out must hold at least {io_need} f32 values"),
-        ));
-    }
-    check_router_buffer(OP, router, experts, hidden)?;
-    if bias_len > experts {
-        return Err(CudaError::invalid(
-            OP,
-            format!("bias_len {bias_len} exceeds {experts} experts"),
-        ));
-    }
+    validate_routed_batch_io(OP, x, out, router, bias_len, n, hidden, experts)?;
 
     let cap = scratch
         .ensure(cuda, n, experts, top_k, width, hidden)?
@@ -524,21 +509,20 @@ pub fn routed_ffn_batch(
         );
     }
 
-    let chunk_in = bufs.chunk_in.take().expect("chunk_in allocated");
-    let mut chunk_out = bufs.chunk_out.take().expect("chunk_out allocated");
-    let mut result = Ok(());
-    for start in (0..n).step_by(cap) {
-        let cur = (n - start).min(cap);
-        let elems = cur * hidden;
-        let step = (|| -> Result<(), CudaError> {
-            chunk_in.copy_device_range(cuda, &chunk_in, 0, x, start * hidden, elems)?;
-            if accumulate {
-                chunk_out.copy_device_range(cuda, &chunk_out, 0, out, start * hidden, elems)?;
-            }
+    run_batch_chunks(
+        cuda,
+        bufs,
+        x,
+        out,
+        n,
+        cap,
+        hidden,
+        accumulate,
+        |bufs, chunk_in, chunk_out, cur| {
             routed_native_chunk(
                 cuda,
                 blas,
-                &chunk_in,
+                chunk_in,
                 router,
                 bias,
                 bias_len,
@@ -552,20 +536,12 @@ pub fn routed_ffn_batch(
                 activation,
                 bufs,
                 host,
-                &mut chunk_out,
+                chunk_out,
                 cur,
                 accumulate,
-            )?;
-            out.copy_device_range(cuda, out, start * hidden, &chunk_out, 0, elems)
-        })();
-        if let Err(err) = step {
-            result = Err(err);
-            break;
-        }
-    }
-    bufs.chunk_in = Some(chunk_in);
-    bufs.chunk_out = Some(chunk_out);
-    result
+            )
+        },
+    )
 }
 
 /// Runs one routed block:

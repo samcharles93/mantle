@@ -3,7 +3,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use crate::ffi;
-use crate::{CudaError, DeviceBuffer, check};
+use crate::{CudaError, DeviceBuffer, OwnedEvent, check};
 
 /// `cudaHostAllocWriteCombined`: bypasses CPU cache on H2D-only staging writes,
 /// eliminating read-for-ownership traffic on host RAM during expert streaming.
@@ -13,9 +13,82 @@ unsafe extern "C" {
     fn cudaHostAlloc(ptr: *mut *mut std::ffi::c_void, size: usize, flags: u32) -> i32;
 }
 
+/// Owns page-locked host memory obtained from `cudaMallocHost` or `cudaHostAlloc`
+/// and releases it through `cudaFreeHost` on drop.
+pub(crate) struct PinnedHostAllocation {
+    ptr: *mut u8,
+}
+
+impl PinnedHostAllocation {
+    /// Allocates `bytes` of default page-locked host memory without initialising it.
+    pub(crate) fn alloc_default(bytes: usize, operation: &'static str) -> Result<Self, CudaError> {
+        let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: `raw` is a valid out-parameter and callers pass a non-zero size.
+        let code = unsafe { ffi::cudaMallocHost(&mut raw, bytes) };
+        Self::from_alloc(raw, code, operation)
+    }
+
+    /// Attempts write-combined page-locked host memory without initialising it,
+    /// falling back to default page-locked memory when the hint is rejected.
+    pub(crate) fn alloc_write_combined(
+        bytes: usize,
+        operation: &'static str,
+    ) -> Result<Self, CudaError> {
+        let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: `raw` is a valid out-parameter and callers pass a non-zero size.
+        let mut code = unsafe { cudaHostAlloc(&mut raw, bytes, CUDA_HOST_ALLOC_WRITE_COMBINED) };
+        if code != ffi::CUDA_SUCCESS {
+            // SAFETY: clears sticky thread-local error slot before fallback.
+            let _ = unsafe { ffi::cudaGetLastError() };
+            raw = std::ptr::null_mut();
+            // SAFETY: fallback to default page-locked host allocation.
+            code = unsafe { ffi::cudaMallocHost(&mut raw, bytes) };
+        }
+        Self::from_alloc(raw, code, operation)
+    }
+
+    fn from_alloc(
+        raw: *mut std::ffi::c_void,
+        code: i32,
+        operation: &'static str,
+    ) -> Result<Self, CudaError> {
+        if code != ffi::CUDA_SUCCESS {
+            // SAFETY: clears sticky thread-local error slot so subsequent kernel
+            // launches do not inherit this allocation failure.
+            let _ = unsafe { ffi::cudaGetLastError() };
+        }
+        check(code, operation)?;
+        if raw.is_null() {
+            return Err(CudaError::invalid(
+                operation,
+                "runtime returned a null pointer",
+            ));
+        }
+        Ok(Self {
+            ptr: raw.cast::<u8>(),
+        })
+    }
+
+    pub(crate) fn ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+}
+
+impl Drop for PinnedHostAllocation {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` came from `cudaMallocHost` or `cudaHostAlloc` and
+            // is freed once here.
+            unsafe {
+                ffi::cudaFreeHost(self.ptr.cast());
+            }
+        }
+    }
+}
+
 /// Page-locked write-combined host byte buffer for asynchronous H2D expert transfers.
 pub(crate) struct PinnedByteBuffer {
-    pub(crate) ptr: *mut u8,
+    allocation: PinnedHostAllocation,
     pub(crate) len: usize,
 }
 
@@ -25,49 +98,20 @@ impl PinnedByteBuffer {
         if bytes == 0 {
             return Err(CudaError::invalid(OP, "staging size must be non-zero"));
         }
-        let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
-        // SAFETY: `raw` is a valid out-parameter and `bytes > 0`.
-        let mut code = unsafe { cudaHostAlloc(&mut raw, bytes, CUDA_HOST_ALLOC_WRITE_COMBINED) };
-        if code != ffi::CUDA_SUCCESS {
-            // SAFETY: clears sticky thread-local error slot before fallback.
-            let _ = unsafe { ffi::cudaGetLastError() };
-            raw = std::ptr::null_mut();
-            // SAFETY: fallback to default page-locked host allocation.
-            code = unsafe { ffi::cudaMallocHost(&mut raw, bytes) };
-            if code != ffi::CUDA_SUCCESS {
-                // SAFETY: clears sticky thread-local error slot on failure.
-                let _ = unsafe { ffi::cudaGetLastError() };
-            }
-        }
-        check(code, OP)?;
-        if raw.is_null() {
-            return Err(CudaError::invalid(OP, "runtime returned a null pointer"));
-        }
         Ok(Self {
-            ptr: raw.cast::<u8>(),
+            allocation: PinnedHostAllocation::alloc_write_combined(bytes, OP)?,
             len: bytes,
         })
     }
 
     pub(crate) fn as_ptr(&self) -> *const u8 {
-        self.ptr.cast_const()
+        self.allocation.ptr().cast_const()
     }
 
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `self.ptr` was allocated for `self.len` bytes by `cudaMallocHost`
-        // and is uniquely borrowed via `&mut self`.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
-    }
-}
-
-impl Drop for PinnedByteBuffer {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            // SAFETY: `self.ptr` came from `cudaMallocHost` and is freed once here.
-            unsafe {
-                ffi::cudaFreeHost(self.ptr.cast());
-            }
-        }
+        // SAFETY: `self.allocation` owns `self.len` live bytes and `&mut self`
+        // guarantees exclusive access.
+        unsafe { std::slice::from_raw_parts_mut(self.allocation.ptr(), self.len) }
     }
 }
 
@@ -178,60 +222,26 @@ impl Drop for CopyStream {
 
 /// Non-timing CUDA event coordinating the H2D copy stream and compute stream.
 pub(crate) struct AsyncEvent {
-    pub(crate) raw: ffi::CudaEvent,
+    event: OwnedEvent,
 }
 
 impl AsyncEvent {
     pub(crate) fn new() -> Result<Self, CudaError> {
-        const OP: &str = "cudaEventCreateWithFlags (moe stream)";
-        let mut raw: ffi::CudaEvent = std::ptr::null_mut();
-        // SAFETY: `raw` is a valid out-parameter.
-        let code =
-            unsafe { ffi::cudaEventCreateWithFlags(&mut raw, ffi::CUDA_EVENT_DISABLE_TIMING) };
-        if code != ffi::CUDA_SUCCESS {
-            // SAFETY: clears sticky thread-local error slot.
-            let _ = unsafe { ffi::cudaGetLastError() };
-        }
-        check(code, OP)?;
-        if raw.is_null() {
-            return Err(CudaError::invalid(OP, "runtime returned a null event"));
-        }
-        Ok(Self { raw })
+        Ok(Self {
+            event: OwnedEvent::new("cudaEventCreateWithFlags (moe stream)")?,
+        })
     }
 
     pub(crate) fn record(&self, stream: ffi::CudaStream) -> Result<(), CudaError> {
-        // SAFETY: `self.raw` and `stream` are live CUDA handles.
-        check(
-            unsafe { ffi::cudaEventRecord(self.raw, stream) },
-            "cudaEventRecord",
-        )
+        self.event.record(stream)
     }
 
     pub(crate) fn wait_on(&self, stream: ffi::CudaStream) -> Result<(), CudaError> {
-        // SAFETY: `self.raw` and `stream` are live CUDA handles.
-        check(
-            unsafe { ffi::cudaStreamWaitEvent(stream, self.raw, 0) },
-            "cudaStreamWaitEvent",
-        )
+        self.event.wait_on(stream)
     }
 
     pub(crate) fn synchronize(&self) -> Result<(), CudaError> {
-        // SAFETY: `self.raw` is a live CUDA event handle.
-        check(
-            unsafe { ffi::cudaEventSynchronize(self.raw) },
-            "cudaEventSynchronize",
-        )
-    }
-}
-
-impl Drop for AsyncEvent {
-    fn drop(&mut self) {
-        if !self.raw.is_null() {
-            // SAFETY: `self.raw` came from `cudaEventCreateWithFlags` and is destroyed once.
-            unsafe {
-                ffi::cudaEventDestroy(self.raw);
-            }
-        }
+        self.event.synchronize()
     }
 }
 

@@ -2,16 +2,13 @@
 
 use super::{
     HostGroupScratch, MOE_BATCH_TILE_M, RoutedActivation, TABLE_MMA_TILE_M, TableBatchBufs,
-    TableExpertPool, TableRoutedBatchScratch, build_expert_groups_tiled, check_router_buffer,
-    launch_table_grouped_down, launch_table_grouped_gate_up, pooled_plan_ptrs,
-    project_router_batch, score_mode, table_grouped_use_mma, weighted_reduce_batch,
+    TableExpertPool, TableRoutedBatchScratch, activate_and_quantize, build_expert_groups_tiled,
+    launch_table_grouped_down, launch_table_grouped_gate_up, plan_ptrs, quantize_x_batch,
+    route_batch, run_batch_chunks, table_grouped_use_mma, validate_routed_batch_io,
+    validate_routed_shape, weighted_reduce_batch,
 };
-use crate::ffi;
 use crate::host_transfer::StreamTransfer;
-use crate::{
-    Blas, Cuda, CudaError, DType, DeviceBuffer, check, dim, moe_router_batch,
-    quant_decode_quantize_x_batch, quant_decode_quantize_x_rht64_batch,
-};
+use crate::{Blas, Cuda, CudaError, DeviceBuffer, dim};
 use mantle_engine::RouterScore;
 use mantle_engine::forward::{moe_routed_rows, moe_routed_rows_supported};
 use mantle_engine::runtime::MoELayer;
@@ -240,28 +237,22 @@ pub(super) fn routed_table_pooled_chunk(
     let width = pool.intermediate();
     let x_bpr = hidden.div_ceil(32);
     let act_bpr = width.div_ceil(32);
-    project_router_batch(
+    route_batch(
         cuda,
         blas,
-        &mut bufs.logits,
         router,
+        bias,
+        bias_len,
         x,
-        &mut bufs.x_bf16,
         n,
         experts,
         hidden,
-    )?;
-    moe_router_batch(
-        cuda,
-        &mut bufs.logits,
-        bias,
-        bias_len,
         top_k,
         route_scale,
         norm_eps,
-        score_mode(router_score),
-        experts,
-        n,
+        router_score,
+        &mut bufs.logits,
+        &mut bufs.x_bf16,
         &mut bufs.indices,
         &mut bufs.weights,
     )?;
@@ -364,34 +355,22 @@ pub(super) fn routed_table_pooled_chunk(
         // Prime chunk 0 so its H2D DMA overlaps with `quant_decode_quantize_x_*`.
         let mut chunk_async = enqueue_pooled_chunk(pool, upload, transfer_slot, &chunks[0])?;
 
-        if pool.layout().gate_up_wants_rht64() {
-            quant_decode_quantize_x_rht64_batch(
-                cuda,
-                &mut bufs.x_xq,
-                &mut bufs.x_xs,
-                x,
-                n,
-                hidden,
-                x_bpr,
-            )?;
-        } else {
-            quant_decode_quantize_x_batch(
-                cuda,
-                &mut bufs.x_xq,
-                &mut bufs.x_xs,
-                x,
-                n,
-                hidden,
-                x_bpr,
-            )?;
-        }
+        quantize_x_batch(
+            cuda,
+            pool.layout().gate_up_wants_rht64(),
+            &mut bufs.x_xq,
+            &mut bufs.x_xs,
+            x,
+            n,
+            hidden,
+            x_bpr,
+        )?;
 
         let experts_c = dim(OP, "experts", experts)?;
         let hidden_c = dim(OP, "hidden", hidden)?;
         let width_c = dim(OP, "width", width)?;
         let x_bpr_c = dim(OP, "x_bpr", x_bpr)?;
         let act_bpr_c = dim(OP, "act_bpr", act_bpr)?;
-        let (gate_cap, up_cap) = activation.caps();
         let xq = bufs.x_xq.i8_const(OP)?;
         let xs = bufs.x_xs.f32_const(OP)?;
 
@@ -400,10 +379,9 @@ pub(super) fn routed_table_pooled_chunk(
             if chunk_async && let Some(transfer) = transfer_slot.as_ref() {
                 transfer.wait_h2d_on_compute(chunk.bank, cuda.stream)?;
             }
-            let ptrs = pooled_plan_ptrs(
+            let ptrs = plan_ptrs(
                 &bufs.plan,
-                num_tiles,
-                grouped.total_active,
+                grouped,
                 chunk.tile_off,
                 chunk.tiles,
                 chunk.row_off,
@@ -430,41 +408,9 @@ pub(super) fn routed_table_pooled_chunk(
             let act_xq = bufs.act_xq.i8_ptr(OP)?;
             let act_xs = bufs.act_xs.f32_ptr(OP)?;
             let rows_c = dim(OP, "active_rows", chunk.rows)?;
-            // SAFETY: `gate_out`, `act_xq`, and `act_xs` were ensured to hold at
-            // least `chunk.rows` rows in chunk-local `0..chunk.rows` coordinates.
-            check(
-                unsafe {
-                    if down.wants_rht64() {
-                        ffi::mantleCudaMoeActQuantizeRht64(
-                            gate_out,
-                            act_xq,
-                            act_xs,
-                            width_c,
-                            act_bpr_c,
-                            rows_c,
-                            gu_layout as i32,
-                            activation.code(),
-                            gate_cap,
-                            up_cap,
-                            cuda.stream,
-                        )
-                    } else {
-                        ffi::mantleCudaMoeActQuantize(
-                            gate_out,
-                            act_xq,
-                            act_xs,
-                            width_c,
-                            act_bpr_c,
-                            rows_c,
-                            gu_layout as i32,
-                            activation.code(),
-                            gate_cap,
-                            up_cap,
-                            cuda.stream,
-                        )
-                    }
-                },
-                OP,
+            activate_and_quantize(
+                cuda, OP, down, gate_out, act_xq, act_xs, width_c, act_bpr_c, rows_c, gu_layout,
+                activation,
             )?;
             launch_table_grouped_down(
                 cuda,
@@ -554,34 +500,8 @@ pub fn routed_table_ffn_batch_pooled(
     if n == 0 {
         return Ok(counts);
     }
-    if hidden == 0 || top_k == 0 || top_k > experts {
-        return Err(CudaError::invalid(
-            OP,
-            format!("invalid routed shape: hidden {hidden}, top_k {top_k}, experts {experts}"),
-        ));
-    }
-    let io_need = n
-        .checked_mul(hidden)
-        .ok_or_else(|| CudaError::invalid(OP, "n * hidden overflows usize"))?;
-    if x.dtype() != DType::F32 || x.len() < io_need {
-        return Err(CudaError::invalid(
-            OP,
-            format!("x must hold at least {io_need} f32 values"),
-        ));
-    }
-    if out.dtype() != DType::F32 || out.len() < io_need {
-        return Err(CudaError::invalid(
-            OP,
-            format!("out must hold at least {io_need} f32 values"),
-        ));
-    }
-    check_router_buffer(OP, router, experts, hidden)?;
-    if bias_len > experts {
-        return Err(CudaError::invalid(
-            OP,
-            format!("bias_len {bias_len} exceeds {experts} experts"),
-        ));
-    }
+    validate_routed_shape(OP, hidden, top_k, experts)?;
+    validate_routed_batch_io(OP, x, out, router, bias_len, n, hidden, experts)?;
     let pool_step = if pool.can_double_buffer() {
         pool.cap() / 2
     } else {
@@ -620,21 +540,20 @@ pub fn routed_table_ffn_batch_pooled(
         .map(|()| counts);
     }
 
-    let chunk_in = bufs.chunk_in.take().expect("chunk_in allocated");
-    let mut chunk_out = bufs.chunk_out.take().expect("chunk_out allocated");
-    let mut result = Ok(());
-    for start in (0..n).step_by(cap) {
-        let cur = (n - start).min(cap);
-        let elems = cur * hidden;
-        let step = (|| -> Result<(), CudaError> {
-            chunk_in.copy_device_range(cuda, &chunk_in, 0, x, start * hidden, elems)?;
-            if accumulate {
-                chunk_out.copy_device_range(cuda, &chunk_out, 0, out, start * hidden, elems)?;
-            }
+    run_batch_chunks(
+        cuda,
+        bufs,
+        x,
+        out,
+        n,
+        cap,
+        hidden,
+        accumulate,
+        |bufs, chunk_in, chunk_out, cur| {
             routed_table_pooled_chunk(
                 cuda,
                 blas,
-                &chunk_in,
+                chunk_in,
                 router,
                 bias,
                 bias_len,
@@ -648,20 +567,13 @@ pub fn routed_table_ffn_batch_pooled(
                 bufs,
                 host,
                 transfer,
-                &mut chunk_out,
+                chunk_out,
                 cur,
                 accumulate,
                 &mut counts,
                 host_split,
-            )?;
-            out.copy_device_range(cuda, out, start * hidden, &chunk_out, 0, elems)
-        })();
-        if let Err(err) = step {
-            result = Err(err);
-            break;
-        }
-    }
-    bufs.chunk_in = Some(chunk_in);
-    bufs.chunk_out = Some(chunk_out);
-    result.map(|()| counts)
+            )
+        },
+    )?;
+    Ok(counts)
 }
