@@ -1,8 +1,8 @@
 //! Single-token attention projection, rotary, cache and head dispatch.
 
 use super::{
-    AttnParams, ForwardConfig, ForwardError, Scratch, matvec, matvec_group, qsa, shape_error,
-    zaya_cca_project_into,
+    AttnParams, ForwardConfig, ForwardError, Scratch, ZayaScratch, matvec, matvec_group, qsa,
+    shape_error, zaya_cca_project_into,
 };
 use std::sync::OnceLock;
 
@@ -80,6 +80,128 @@ pub(super) fn attention<T: TraceSink + ?Sized>(
         ..
     } = scratch;
 
+    check_attention_scratch(
+        index, hidden, q_dim, kv_stride, &params, q, k, v, attn_out, attn_proj, head_tmp, gate,
+        gate_sig,
+    )?;
+
+    let used_cca = project_qkv(
+        &instance.layers[index],
+        index,
+        &params,
+        n_head,
+        q_dim,
+        kv_stride,
+        &norm[..hidden],
+        q,
+        k,
+        v,
+        gate,
+        zaya,
+        quant_q16,
+        quant_scales,
+    )?;
+    {
+        let layer = &instance.layers[index];
+        apply_qk_norm_rope(
+            layer, instance, index, &params, n_head, q_dim, kv_stride, eps, pos, rope_delta,
+            pos_3d, used_cca, q, k, v, head_tmp,
+        )?;
+        project_attn_gate(
+            layer,
+            &params,
+            &norm[..hidden],
+            gate,
+            quant_q16,
+            quant_scales,
+        )?;
+    }
+    advance_cca(instance, index, zaya);
+
+    let mut scale = params.scale;
+    if scale == 0.0 {
+        scale = (1.0 / (params.head_dim as f64).sqrt()) as f32;
+    }
+    let start = if params.window > 0 {
+        pos.saturating_sub(params.window - 1)
+    } else {
+        0
+    };
+
+    if params.kv_idx == index {
+        store_kv(
+            &mut instance.layers[index].attn_cache,
+            pos,
+            &k[..kv_stride],
+            &v[..kv_stride],
+        );
+    }
+
+    // An indexer chooses the positions this query reads; while it keeps
+    // them all, attention reads the cache window directly.
+    let selecting = select_qsa(
+        instance,
+        index,
+        &norm[..hidden],
+        pos,
+        eps,
+        quant_q16,
+        quant_scales,
+    )?;
+    report_qsa_selection(&instance.layers[index], index, trace.as_deref_mut());
+    let heads_timer = profile::scope(Phase::AttnHeads);
+    dispatch_attention_heads(
+        instance,
+        index,
+        &params,
+        config.attn_logit_softcap,
+        specache,
+        selecting,
+        pos,
+        start,
+        scale,
+        n_head,
+        &q[..q_dim],
+        &k[..kv_stride],
+        &v[..kv_stride],
+        &mut attn_out[..q_dim],
+        scores,
+        trace,
+    )?;
+    finish_attention_output(
+        &instance.layers[index],
+        index,
+        hidden,
+        q_dim,
+        &params,
+        n_head,
+        gate,
+        gate_sig,
+        attn_out,
+        attn_proj,
+        quant_q16,
+        quant_scales,
+        heads_timer,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_attention_scratch(
+    index: usize,
+    hidden: usize,
+    q_dim: usize,
+    kv_stride: usize,
+    params: &AttnParams,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    attn_out: &[f32],
+    attn_proj: &[f32],
+    head_tmp: &[f32],
+    gate: &[f32],
+    gate_sig: &[f32],
+) -> Result<(), ForwardError> {
     if q_dim > q.len() || q_dim > attn_out.len() {
         return Err(shape_error(
             &format!("layer {index} attention"),
@@ -116,241 +238,311 @@ pub(super) fn attention<T: TraceSink + ?Sized>(
             "fused q+gate scratch shorter than twice the query width",
         ));
     }
+    Ok(())
+}
 
-    {
-        let layer: &Layer = &instance.layers[index];
-        let x = &norm[..hidden];
-        let wq = layer.wq.as_ref().ok_or_else(|| {
-            shape_error(
-                &format!("layer {index} q_proj"),
-                "missing attention weights",
-            )
-        })?;
-        let wk = layer.wk.as_ref().ok_or_else(|| {
-            shape_error(
-                &format!("layer {index} k_proj"),
-                "missing attention weights",
-            )
-        })?;
+#[allow(clippy::too_many_arguments)]
+fn project_qkv(
+    layer: &Layer,
+    index: usize,
+    params: &AttnParams,
+    n_head: usize,
+    q_dim: usize,
+    kv_stride: usize,
+    x: &[f32],
+    q: &mut [f32],
+    k: &mut [f32],
+    v: &mut [f32],
+    gate: &mut [f32],
+    zaya: &mut ZayaScratch,
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<bool, ForwardError> {
+    let wq = layer.wq.as_ref().ok_or_else(|| {
+        shape_error(
+            &format!("layer {index} q_proj"),
+            "missing attention weights",
+        )
+    })?;
+    let wk = layer.wk.as_ref().ok_or_else(|| {
+        shape_error(
+            &format!("layer {index} k_proj"),
+            "missing attention weights",
+        )
+    })?;
 
-        let qkv_timer = profile::scope(Phase::QkvProj);
-        let used_cca = if let Some(cca) = &layer.cca {
-            zaya_cca_project_into(
-                &mut q[..q_dim],
-                &mut k[..kv_stride],
-                &mut v[..kv_stride],
-                wq,
-                wk,
-                cca,
-                x,
-                n_head,
-                params.kv_heads,
-                params.head_dim,
-                &cca.qk_history,
-                &cca.delayed_v_state,
-                zaya,
-                quant_q16,
-                quant_scales,
-            )?;
-            true
-        } else {
-            if params.kv_idx == index && !params.value_from_key {
-                // q (or fused q+gate), k and v share one activation: one
-                // quantisation, one dispatch.
-                let q_dst = if params.fused {
-                    &mut gate[..2 * q_dim]
-                } else {
-                    &mut q[..q_dim]
-                };
-                match &layer.wv {
-                    Some(wv) => matvec_group(
-                        [q_dst, &mut k[..kv_stride], &mut v[..kv_stride]],
-                        [wq, wk, wv],
-                        x,
-                        quant_q16,
-                        quant_scales,
-                    )?,
-                    None => {
-                        matvec(q_dst, wq, x, quant_q16, quant_scales)?;
-                        matvec(&mut k[..kv_stride], wk, x, quant_q16, quant_scales)?;
-                        return Err(shape_error(
-                            &format!("layer {index} v_proj"),
-                            "missing value projection",
-                        ));
-                    }
-                }
-                if params.fused {
-                    split_fused_q_gate(gate, 2 * q_dim, &mut q[..q_dim], params.head_dim)?;
-                }
+    let qkv_timer = profile::scope(Phase::QkvProj);
+    let used_cca = if let Some(cca) = &layer.cca {
+        zaya_cca_project_into(
+            &mut q[..q_dim],
+            &mut k[..kv_stride],
+            &mut v[..kv_stride],
+            wq,
+            wk,
+            cca,
+            x,
+            n_head,
+            params.kv_heads,
+            params.head_dim,
+            &cca.qk_history,
+            &cca.delayed_v_state,
+            zaya,
+            quant_q16,
+            quant_scales,
+        )?;
+        true
+    } else {
+        if params.kv_idx == index && !params.value_from_key {
+            // q (or fused q+gate), k and v share one activation: one
+            // quantisation, one dispatch.
+            let q_dst = if params.fused {
+                &mut gate[..2 * q_dim]
             } else {
-                if params.fused {
-                    matvec(&mut gate[..2 * q_dim], wq, x, quant_q16, quant_scales)?;
-                    split_fused_q_gate(gate, 2 * q_dim, &mut q[..q_dim], params.head_dim)?;
-                } else {
-                    matvec(&mut q[..q_dim], wq, x, quant_q16, quant_scales)?;
-                }
-                if params.kv_idx == index && params.value_from_key {
+                &mut q[..q_dim]
+            };
+            match &layer.wv {
+                Some(wv) => matvec_group(
+                    [q_dst, &mut k[..kv_stride], &mut v[..kv_stride]],
+                    [wq, wk, wv],
+                    x,
+                    quant_q16,
+                    quant_scales,
+                )?,
+                None => {
+                    matvec(q_dst, wq, x, quant_q16, quant_scales)?;
                     matvec(&mut k[..kv_stride], wk, x, quant_q16, quant_scales)?;
-                    v[..kv_stride].copy_from_slice(&k[..kv_stride]);
-                    if let Some(wv) = &layer.wv {
-                        matvec(&mut v[..kv_stride], wv, x, quant_q16, quant_scales)?;
-                    }
+                    return Err(shape_error(
+                        &format!("layer {index} v_proj"),
+                        "missing value projection",
+                    ));
                 }
             }
-
-            if let Some(bias) = &layer.wq_bias {
-                add(&mut q[..q_dim], &bias.values);
+            if params.fused {
+                split_fused_q_gate(gate, 2 * q_dim, &mut q[..q_dim], params.head_dim)?;
             }
-            if params.kv_idx == index {
-                if let Some(bias) = &layer.wk_bias {
-                    add(&mut k[..kv_stride], &bias.values);
-                }
-                if let Some(bias) = &layer.wv_bias {
-                    add(&mut v[..kv_stride], &bias.values);
-                }
+        } else {
+            if params.fused {
+                matvec(&mut gate[..2 * q_dim], wq, x, quant_q16, quant_scales)?;
+                split_fused_q_gate(gate, 2 * q_dim, &mut q[..q_dim], params.head_dim)?;
+            } else {
+                matvec(&mut q[..q_dim], wq, x, quant_q16, quant_scales)?;
             }
-            false
-        };
-
-        drop(qkv_timer);
-        let qk_timer = profile::scope(Phase::QkNormRope);
-        if !used_cca {
-            if let Some(weight) = &layer.attn_q_norm {
-                head_norm(q, weight, params.head_dim, n_head, eps, head_tmp)?;
-            }
-            if params.kv_idx == index {
-                if let Some(weight) = &layer.attn_k_norm {
-                    head_norm(k, weight, params.head_dim, params.kv_heads, eps, head_tmp)?;
-                }
-                if params.apply_v_norm {
-                    for h in 0..params.kv_heads {
-                        let base = h * params.head_dim;
-                        rms_norm_no_weight(&mut v[base..base + params.head_dim], eps);
-                    }
+            if params.kv_idx == index && params.value_from_key {
+                matvec(&mut k[..kv_stride], wk, x, quant_q16, quant_scales)?;
+                v[..kv_stride].copy_from_slice(&k[..kv_stride]);
+                if let Some(wv) = &layer.wv {
+                    matvec(&mut v[..kv_stride], wv, x, quant_q16, quant_scales)?;
                 }
             }
         }
 
-        if params.apply_rope {
-            let (inv_freq, rope_scale) = layer.rope(instance);
-            if !inv_freq.is_empty() {
-                if let (Some(pos_thw), Some(spec)) = (pos_3d, instance.mrope.as_ref())
-                    && inv_freq.len() == spec.axis_map.len()
-                {
+        if let Some(bias) = &layer.wq_bias {
+            add(&mut q[..q_dim], &bias.values);
+        }
+        if params.kv_idx == index {
+            if let Some(bias) = &layer.wk_bias {
+                add(&mut k[..kv_stride], &bias.values);
+            }
+            if let Some(bias) = &layer.wv_bias {
+                add(&mut v[..kv_stride], &bias.values);
+            }
+        }
+        false
+    };
+
+    drop(qkv_timer);
+    Ok(used_cca)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_qk_norm_rope(
+    layer: &Layer,
+    instance: &Instance,
+    index: usize,
+    params: &AttnParams,
+    n_head: usize,
+    q_dim: usize,
+    kv_stride: usize,
+    eps: f32,
+    pos: usize,
+    rope_delta: isize,
+    pos_3d: Option<[usize; 3]>,
+    used_cca: bool,
+    q: &mut [f32],
+    k: &mut [f32],
+    v: &mut [f32],
+    head_tmp: &mut [f32],
+) -> Result<(), ForwardError> {
+    let qk_timer = profile::scope(Phase::QkNormRope);
+    if !used_cca {
+        if let Some(weight) = &layer.attn_q_norm {
+            head_norm(q, weight, params.head_dim, n_head, eps, head_tmp)?;
+        }
+        if params.kv_idx == index {
+            if let Some(weight) = &layer.attn_k_norm {
+                head_norm(k, weight, params.head_dim, params.kv_heads, eps, head_tmp)?;
+            }
+            if params.apply_v_norm {
+                for h in 0..params.kv_heads {
+                    let base = h * params.head_dim;
+                    rms_norm_no_weight(&mut v[base..base + params.head_dim], eps);
+                }
+            }
+        }
+    }
+
+    if params.apply_rope {
+        let (inv_freq, rope_scale) = layer.rope(instance);
+        if !inv_freq.is_empty() {
+            if let (Some(pos_thw), Some(spec)) = (pos_3d, instance.mrope.as_ref())
+                && inv_freq.len() == spec.axis_map.len()
+            {
+                apply_mrope_checked(
+                    &mut q[..q_dim],
+                    n_head,
+                    params.head_dim,
+                    pos_thw,
+                    inv_freq,
+                    &spec.axis_map,
+                    rope_scale,
+                )?;
+                if params.kv_idx == index {
                     apply_mrope_checked(
-                        &mut q[..q_dim],
-                        n_head,
+                        &mut k[..kv_stride],
+                        params.kv_heads,
                         params.head_dim,
                         pos_thw,
                         inv_freq,
                         &spec.axis_map,
                         rope_scale,
                     )?;
-                    if params.kv_idx == index {
-                        apply_mrope_checked(
-                            &mut k[..kv_stride],
-                            params.kv_heads,
-                            params.head_dim,
-                            pos_thw,
-                            inv_freq,
-                            &spec.axis_map,
-                            rope_scale,
-                        )?;
-                    }
-                } else {
-                    let rope_pos = effective_rope_pos(pos, rope_delta)?;
+                }
+            } else {
+                let rope_pos = effective_rope_pos(pos, rope_delta)?;
+                apply_rope_checked(
+                    &mut q[..q_dim],
+                    n_head,
+                    params.head_dim,
+                    rope_pos,
+                    inv_freq,
+                    rope_scale,
+                )?;
+                if params.kv_idx == index {
                     apply_rope_checked(
-                        &mut q[..q_dim],
-                        n_head,
+                        &mut k[..kv_stride],
+                        params.kv_heads,
                         params.head_dim,
                         rope_pos,
                         inv_freq,
                         rope_scale,
                     )?;
-                    if params.kv_idx == index {
-                        apply_rope_checked(
-                            &mut k[..kv_stride],
-                            params.kv_heads,
-                            params.head_dim,
-                            rope_pos,
-                            inv_freq,
-                            rope_scale,
-                        )?;
-                    }
                 }
             }
         }
-        // llama 4's long-context query scale, after RoPE at this position's
-        // own angle, matching the reference. Identity below original_max.
-        if let Some(query_scale) = layer.llama4_query_scale {
-            let factor = query_scale.at(pos);
-            for value in &mut q[..q_dim] {
-                *value *= factor;
-            }
-        }
-
-        drop(qk_timer);
-        if !params.fused
-            && let Some(gate_weight) = &layer.attn_gate
-        {
-            let _gate = profile::scope(Phase::QkvProj);
-            let rows = gate_weight.rows();
-            matvec(&mut gate[..rows], gate_weight, x, quant_q16, quant_scales)?;
+    }
+    // llama 4's long-context query scale, after RoPE at this position's
+    // own angle, matching the reference. Identity below original_max.
+    if let Some(query_scale) = layer.llama4_query_scale {
+        let factor = query_scale.at(pos);
+        for value in &mut q[..q_dim] {
+            *value *= factor;
         }
     }
 
+    drop(qk_timer);
+    Ok(())
+}
+
+fn project_attn_gate(
+    layer: &Layer,
+    params: &AttnParams,
+    x: &[f32],
+    gate: &mut [f32],
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), ForwardError> {
+    if !params.fused
+        && let Some(gate_weight) = &layer.attn_gate
+    {
+        let _gate = profile::scope(Phase::QkvProj);
+        let rows = gate_weight.rows();
+        matvec(&mut gate[..rows], gate_weight, x, quant_q16, quant_scales)?;
+    }
+    Ok(())
+}
+
+fn advance_cca(instance: &mut Instance, index: usize, zaya: &mut ZayaScratch) {
     if let Some(cca) = &mut instance.layers[index].cca {
         cca.advance(&zaya.qk_raw, &zaya.v_delayed);
     }
+}
 
-    let mut scale = params.scale;
-    if scale == 0.0 {
-        scale = (1.0 / (params.head_dim as f64).sqrt()) as f32;
-    }
-    let start = if params.window > 0 {
-        pos.saturating_sub(params.window - 1)
-    } else {
-        0
+fn store_kv(cache: &mut AttnCache, pos: usize, k: &[f32], v: &[f32]) {
+    let _store = profile::scope(Phase::KvStore);
+    let cache_len = cache.cache_len();
+    let cache_pos = pos % cache_len;
+    cache.ensure_pos(cache_pos);
+    cache.store(cache_pos, k, v);
+}
+
+/// Advances the layer's QSA indexer for `pos`, restoring it on every result so
+/// a selection failure cannot detach it from the layer.
+fn select_qsa(
+    instance: &mut Instance,
+    index: usize,
+    x: &[f32],
+    pos: usize,
+    eps: f32,
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<bool, ForwardError> {
+    let Some(mut indexer) = instance.layers[index].qsa_indexer.take() else {
+        return Ok(false);
     };
-
-    if params.kv_idx == index {
-        let _store = profile::scope(Phase::KvStore);
-        let cache = &mut instance.layers[index].attn_cache;
-        let cache_len = cache.cache_len();
-        let cache_pos = pos % cache_len;
-        cache.ensure_pos(cache_pos);
-        cache.store(cache_pos, &k[..kv_stride], &v[..kv_stride]);
-    }
-
-    // An indexer chooses the positions this query reads; while it keeps
-    // them all, attention reads the cache window directly.
-    let selecting = match instance.layers[index].qsa_indexer.take() {
-        Some(mut indexer) => {
-            let layer = &instance.layers[index];
-            let selected = qsa::select(
-                &mut indexer,
-                &layer.attn_cache,
-                &norm[..hidden],
-                pos,
-                eps,
-                layer.rope(instance),
-                quant_q16,
-                quant_scales,
-            );
-            instance.layers[index].qsa_indexer = Some(indexer);
-            selected?
-        }
-        None => false,
-    };
-
     let layer = &instance.layers[index];
-    if let Some(trace) = trace.as_deref_mut()
+    let selected = qsa::select(
+        &mut indexer,
+        &layer.attn_cache,
+        x,
+        pos,
+        eps,
+        layer.rope(instance),
+        quant_q16,
+        quant_scales,
+    );
+    instance.layers[index].qsa_indexer = Some(indexer);
+    selected
+}
+
+fn report_qsa_selection<T: TraceSink + ?Sized>(layer: &Layer, index: usize, trace: Option<&mut T>) {
+    if let Some(trace) = trace
         && let Some(indexer) = &layer.qsa_indexer
         && !indexer.selection.is_empty()
     {
         trace.attention_selection(index, &indexer.selection);
     }
-    let heads_timer = profile::scope(Phase::AttnHeads);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_attention_heads<T: TraceSink + ?Sized>(
+    instance: &Instance,
+    index: usize,
+    params: &AttnParams,
+    softcap: f32,
+    specache: Option<&mut crate::specache::SpecacheState>,
+    selecting: bool,
+    pos: usize,
+    start: usize,
+    scale: f32,
+    n_head: usize,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    attn_out: &mut [f32],
+    scores: &mut [f32],
+    trace: Option<&mut T>,
+) -> Result<(), ForwardError> {
+    let layer = &instance.layers[index];
     let selection = layer
         .qsa_indexer
         .as_ref()
@@ -367,17 +559,17 @@ pub(super) fn attention<T: TraceSink + ?Sized>(
         sc.run_layer(
             index,
             cache,
-            &q[..q_dim],
-            &k[..kv_stride],
-            &v[..kv_stride],
-            &mut attn_out[..q_dim],
+            q,
+            k,
+            v,
+            attn_out,
             last,
             start,
             params.head_dim,
             n_head,
             params.kv_heads,
             scale,
-            config.attn_logit_softcap,
+            softcap,
         );
     } else {
         let mut mean_weights = trace
@@ -386,8 +578,8 @@ pub(super) fn attention<T: TraceSink + ?Sized>(
             .then(Vec::new);
         run_attention(
             cache,
-            &q[..q_dim],
-            &mut attn_out[..q_dim],
+            q,
+            attn_out,
             scores,
             last,
             start,
@@ -395,14 +587,35 @@ pub(super) fn attention<T: TraceSink + ?Sized>(
             n_head,
             params.kv_heads,
             scale,
-            config.attn_logit_softcap,
+            softcap,
             mean_weights.as_mut(),
         )?;
         if let (Some(trace), Some(weights)) = (trace, mean_weights.as_deref()) {
             trace.attention_weights(index, start, weights);
         }
     }
+    Ok(())
+}
 
+/// Applies the attention output gate and projects through `wo`. The gate is
+/// still part of the attention-heads phase, so `heads_timer` is dropped before
+/// the `o_proj` scope starts.
+#[allow(clippy::too_many_arguments)]
+fn finish_attention_output(
+    layer: &Layer,
+    index: usize,
+    hidden: usize,
+    q_dim: usize,
+    params: &AttnParams,
+    n_head: usize,
+    gate: &[f32],
+    gate_sig: &mut [f32],
+    attn_out: &mut [f32],
+    attn_proj: &mut [f32],
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+    heads_timer: Option<profile::Guard>,
+) -> Result<(), ForwardError> {
     if params.gate_rows > 0 {
         let gate_values = if params.fused {
             &gate[q_dim..2 * q_dim]

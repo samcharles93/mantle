@@ -9,61 +9,86 @@ use mantle_kernels::cpu;
 use mantle_kernels::gemm::layout::{is_packed4_dtype, quant_layout};
 use mcf::DType;
 
-use crate::runtime::{Instance, LinearBias, LoadedVec, StackedMat, Weight};
+use crate::runtime::{
+    CcaLayer, DeltaNetLayer, GdpLayer, Instance, Layer, LinearBias, LoadedVec, MambaLayer,
+    StackedMat, Weight, ZayaMoeLayer,
+};
 
-pub(super) fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
-    let cfg = &instance.config;
-    let hidden = cfg.embedding_length;
-    let vocab = cfg.vocab_size;
-    if hidden == 0 || vocab == 0 {
-        return Err(shape_error(
-            "config",
-            "hidden size and vocab size must be positive",
-        ));
-    }
-    if instance.head_count == 0 || instance.head_dim == 0 {
-        return Err(shape_error(
-            "config",
-            "head count and head dim must be positive",
-        ));
-    }
-    if instance.max_context == 0 {
-        return Err(shape_error("config", "max context must be positive"));
-    }
-    if instance.layers.is_empty() {
-        return Err(shape_error("config", "model has no decoder layers"));
+/// Dimensions accumulated while checking every layer, and the quant scratch
+/// the widest projection needs.
+struct Validator<'a> {
+    instance: &'a Instance,
+    hidden: usize,
+    quant_blocks: usize,
+    max_ffn: usize,
+    max_head_dim: usize,
+    delta_conv: usize,
+    delta_value: usize,
+    delta_head: usize,
+    mamba: MambaDims,
+    zaya: ZayaDims,
+    gdp: GdpDims,
+    has_latent_loop: bool,
+}
+
+impl<'a> Validator<'a> {
+    fn new(instance: &'a Instance) -> Self {
+        Self {
+            instance,
+            hidden: instance.config.embedding_length,
+            quant_blocks: 0,
+            max_ffn: 0,
+            max_head_dim: 0,
+            delta_conv: 0,
+            delta_value: 0,
+            delta_head: 0,
+            mamba: MambaDims::default(),
+            zaya: ZayaDims::default(),
+            gdp: GdpDims::default(),
+            has_latent_loop: instance.config.latent_loop.is_some(),
+        }
     }
 
-    check_embedding(&instance.embeddings, vocab, hidden)?;
-    if let Some(output_norm) = instance.head_input.norm()
-        && output_norm.values.len() != hidden
-    {
-        return Err(shape_error(
-            &output_norm.name,
-            format!(
-                "output norm has {} values, hidden is {hidden}",
-                output_norm.values.len()
-            ),
-        ));
+    fn track(&mut self, weight: &Weight) -> Result<(), ForwardError> {
+        self.quant_blocks = self.quant_blocks.max(quant_blocks_of(weight)?);
+        Ok(())
     }
-    check_mat(&instance.output, vocab, hidden, "output projection")?;
 
-    let mut max_ffn = 0usize;
-    let mut max_head_dim = 0usize;
-    let mut quant_blocks = 0usize;
-    let mut delta_conv = 0usize;
-    let mut delta_value = 0usize;
-    let mut delta_head = 0usize;
-    let mut mamba = MambaDims::default();
-    let mut zaya = ZayaDims::default();
-    let mut gdp_dims = GdpDims::default();
-    let has_latent_loop = instance.config.latent_loop.is_some();
-
-    if let Some(affine) = &instance.input_affine {
-        check_vec(&affine.scale, hidden, "input_hidden_states_scale")?;
-        check_vec(&affine.bias, hidden, "input_hidden_states_bias")?;
+    fn track_weights<'w>(
+        &mut self,
+        weights: impl IntoIterator<Item = &'w Weight>,
+    ) -> Result<(), ForwardError> {
+        for weight in weights {
+            self.track(weight)?;
+        }
+        Ok(())
     }
-    if let Some(lp_cfg) = &instance.config.latent_loop {
+
+    fn track_stacked(&mut self, mat: &StackedMat) -> Result<(), ForwardError> {
+        self.quant_blocks = self.quant_blocks.max(stacked_quant_blocks(mat)?);
+        Ok(())
+    }
+
+    fn linear_bias(
+        &mut self,
+        lb: &LinearBias,
+        rows: usize,
+        cols: usize,
+        what: &str,
+    ) -> Result<(), ForwardError> {
+        check_linear_bias(lb, rows, cols, what, &mut self.quant_blocks)
+    }
+
+    fn validate_input_and_latent_loop(&mut self) -> Result<(), ForwardError> {
+        let instance = self.instance;
+        let hidden = self.hidden;
+        if let Some(affine) = &instance.input_affine {
+            check_vec(&affine.scale, hidden, "input_hidden_states_scale")?;
+            check_vec(&affine.bias, hidden, "input_hidden_states_bias")?;
+        }
+        let Some(lp_cfg) = &instance.config.latent_loop else {
+            return Ok(());
+        };
         let lp = instance
             .latent_loop
             .as_ref()
@@ -85,66 +110,46 @@ pub(super) fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
                 ),
             ));
         }
-        check_linear_bias(
+        self.linear_bias(
             &lp.conditioner.mlp_0,
             lc_dim,
             2 * lc_dim,
             "loop conditioner mlp_0",
-            &mut quant_blocks,
         )?;
-        check_linear_bias(
+        self.linear_bias(
             &lp.conditioner.mlp_2,
             lc_dim,
             lc_dim,
             "loop conditioner mlp_2",
-            &mut quant_blocks,
         )?;
         check_vec(&lp.seam.entry_norm, hidden, "loop seam entry_norm")?;
-        check_linear_bias(
+        self.linear_bias(
             &lp.seam.entry_gamma,
             hidden,
             lc_dim,
             "loop seam entry_gamma",
-            &mut quant_blocks,
         )?;
-        check_linear_bias(
-            &lp.seam.entry_beta,
-            hidden,
-            lc_dim,
-            "loop seam entry_beta",
-            &mut quant_blocks,
-        )?;
+        self.linear_bias(&lp.seam.entry_beta, hidden, lc_dim, "loop seam entry_beta")?;
         if let Some(mix) = &lp.seam.input_mix {
-            check_linear_bias(
-                mix,
-                hidden,
-                lc_dim,
-                "loop seam input_mix",
-                &mut quant_blocks,
-            )?;
+            self.linear_bias(mix, hidden, lc_dim, "loop seam input_mix")?;
         }
-        check_linear_bias(
-            &lp.seam.exit_gate,
-            hidden,
-            lc_dim,
-            "loop seam exit_gate",
-            &mut quant_blocks,
-        )?;
-        check_linear_bias(
+        self.linear_bias(&lp.seam.exit_gate, hidden, lc_dim, "loop seam exit_gate")?;
+        self.linear_bias(
             &lp.state_update.proj,
             hidden,
             hidden,
             "loop state_update proj",
-            &mut quant_blocks,
         )?;
         check_vec(
             &lp.state_update.base_alpha_raw,
             hidden,
             "loop state_update base_alpha_raw",
         )?;
+        Ok(())
     }
 
-    for (index, layer) in instance.layers.iter().enumerate() {
+    fn validate_layer(&mut self, index: usize, layer: &Layer) -> Result<(), ForwardError> {
+        let hidden = self.hidden;
         let label = |what: &str| format!("layer {index} {what}");
         if layer.mamba.is_some() && layer.is_recurrent {
             return Err(shape_error(
@@ -162,7 +167,8 @@ pub(super) fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
             return Err(shape_error(&label("layer"), "layer_scale is not finite"));
         }
         if let Some(ple) = &layer.per_layer_input {
-            let hidden_per_layer = instance
+            let hidden_per_layer = self
+                .instance
                 .per_layer_inputs
                 .as_ref()
                 .map_or(0, |model| model.hidden_size);
@@ -185,9 +191,7 @@ pub(super) fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
                 &label("per_layer_projection"),
             )?;
             check_vec(&ple.post_norm, hidden, "post per-layer input norm")?;
-            for weight in [&ple.input_gate, &ple.projection] {
-                quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
-            }
+            self.track_weights([&ple.input_gate, &ple.projection])?;
         }
         let head_dim = layer.head_dim;
         if head_dim == 0 {
@@ -207,9 +211,9 @@ pub(super) fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
                 hidden,
                 &label("qsa indexer"),
             )?;
-            quant_blocks = quant_blocks.max(quant_blocks_of(&indexer.qk_proj)?);
+            self.track(&indexer.qk_proj)?;
         }
-        max_head_dim = max_head_dim.max(head_dim);
+        self.max_head_dim = self.max_head_dim.max(head_dim);
 
         if let Some((attn_norm, ffn_norm)) = layer.single_norms() {
             check_vec(attn_norm, hidden, &label("attn norm"))?;
@@ -218,44 +222,24 @@ pub(super) fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
             }
         }
         if let Some(lc) = &layer.loop_conditioning {
-            let lc_dim = instance
+            let lc_dim = self
+                .instance
                 .config
                 .latent_loop
                 .as_ref()
                 .map_or(lc.gamma_head.weight.cols(), |c| c.cond_hidden_size);
-            check_linear_bias(
-                &lc.gamma_head,
-                hidden,
-                lc_dim,
-                &label("loop gamma_head"),
-                &mut quant_blocks,
-            )?;
-            check_linear_bias(
-                &lc.beta_head,
-                hidden,
-                lc_dim,
-                &label("loop beta_head"),
-                &mut quant_blocks,
-            )?;
-            check_linear_bias(
-                &lc.gate_head,
-                hidden,
-                lc_dim,
-                &label("loop gate_head"),
-                &mut quant_blocks,
-            )?;
+            self.linear_bias(&lc.gamma_head, hidden, lc_dim, &label("loop gamma_head"))?;
+            self.linear_bias(&lc.beta_head, hidden, lc_dim, &label("loop beta_head"))?;
+            self.linear_bias(&lc.gate_head, hidden, lc_dim, &label("loop gate_head"))?;
             if lc.rank > 0 {
                 check_mat(&lc.down_proj, lc.rank, hidden, &label("loop down_proj"))?;
                 check_mat(&lc.up_proj, hidden, lc.rank, &label("loop up_proj"))?;
-                quant_blocks = quant_blocks
-                    .max(quant_blocks_of(&lc.down_proj)?)
-                    .max(quant_blocks_of(&lc.up_proj)?);
-                check_linear_bias(
+                self.track_weights([&lc.down_proj, &lc.up_proj])?;
+                self.linear_bias(
                     &lc.adapter_gate,
                     lc.rank,
                     lc_dim,
                     &label("loop adapter_gate"),
-                    &mut quant_blocks,
                 )?;
             }
         }
@@ -267,8 +251,39 @@ pub(super) fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         }
 
         if let Some(block) = &layer.moe {
-            quant_blocks = quant_blocks.max(moe_quant_scratch(block)?.1);
+            self.quant_blocks = self.quant_blocks.max(moe_quant_scratch(block)?.1);
         }
+        self.validate_ffn(index, layer)?;
+
+        if let Some(gdp) = &layer.gdp {
+            return self.validate_gdp(index, gdp);
+        }
+        if layer.single_sublayer && layer.wq.is_none() {
+            return Ok(());
+        }
+        if let Some(delta) = &layer.delta_net {
+            return self.validate_delta_net(index, layer, delta);
+        }
+        if layer.is_recurrent {
+            return self.validate_short_conv(index, layer);
+        }
+        let (q_dim, kv_stride) = self.validate_attention(index, layer)?;
+        if let Some(ml) = &layer.mamba {
+            self.validate_mamba(index, ml)?;
+        }
+        if let Some(cca) = &layer.cca {
+            self.validate_cca(index, layer, cca, q_dim, kv_stride)?;
+        }
+        self.validate_residual_scales(index, layer)?;
+        if let Some(zmoe) = &layer.zaya_moe {
+            self.validate_zaya_moe(index, zmoe)?;
+        }
+        Ok(())
+    }
+
+    fn validate_ffn(&mut self, index: usize, layer: &Layer) -> Result<(), ForwardError> {
+        let hidden = self.hidden;
+        let label = |what: &str| format!("layer {index} {what}");
         // A layer has a dense SwiGLU FFN, a routed block, or both.
         match (&layer.ffn_up, &layer.ffn_gate, &layer.ffn_down) {
             (Some(up), Some(gate), Some(down)) => {
@@ -279,10 +294,8 @@ pub(super) fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
                 check_mat(up, ffn_len, hidden, &label("ffn_up"))?;
                 check_mat(gate, ffn_len, hidden, &label("ffn_gate"))?;
                 check_mat(down, hidden, ffn_len, &label("ffn_down"))?;
-                max_ffn = max_ffn.max(ffn_len);
-                for weight in [up, gate, down] {
-                    quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
-                }
+                self.max_ffn = self.max_ffn.max(ffn_len);
+                self.track_weights([up, gate, down])?;
             }
             (Some(up), None, Some(down))
                 if layer.ffn_activation.eq_ignore_ascii_case("relu2") || layer.single_sublayer =>
@@ -293,20 +306,18 @@ pub(super) fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
                 }
                 check_mat(up, ffn_len, hidden, &label("ffn_up"))?;
                 check_mat(down, hidden, ffn_len, &label("ffn_down"))?;
-                max_ffn = max_ffn.max(ffn_len);
-                for weight in [up, down] {
-                    quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
-                }
+                self.max_ffn = self.max_ffn.max(ffn_len);
+                self.track_weights([up, down])?;
             }
             (None, None, None)
                 if layer.moe.is_some() || layer.zaya_moe.is_some() || layer.single_sublayer =>
             {
                 // A model routed on every layer still sizes the FFN scratch.
                 if let Some(block) = &layer.moe {
-                    max_ffn = max_ffn.max(moe_scratch_widths(block).0);
+                    self.max_ffn = self.max_ffn.max(moe_scratch_widths(block).0);
                 }
                 if let Some(zmoe) = &layer.zaya_moe {
-                    max_ffn = max_ffn.max(zmoe.experts.intermediate);
+                    self.max_ffn = self.max_ffn.max(zmoe.experts.intermediate);
                 }
             }
             _ => {
@@ -316,250 +327,232 @@ pub(super) fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
                 ));
             }
         }
+        Ok(())
+    }
 
-        if let Some(gdp) = &layer.gdp {
-            let h_k = gdp.num_key_heads;
-            let h_v = gdp.num_value_heads;
-            let d_k = gdp.head_key_dim;
-            let d_v = gdp.head_value_dim;
-            let m = gdp.num_householder;
-            if h_k == 0 || h_v == 0 || d_k == 0 || d_v == 0 || m == 0 || !h_v.is_multiple_of(h_k) {
-                return Err(shape_error(&label("gdp"), "invalid GDP head shape"));
-            }
-            let q_dim = gdp.q_dim();
-            let k_dim = gdp.k_dim();
-            let v_dim = gdp.v_dim();
-            let v_proj_dim = gdp.v_proj_dim();
-            let b_dim = gdp.b_dim();
-            let conv_dim = gdp.conv_dim();
-            check_mat(&gdp.q_proj, q_dim, hidden, &label("gdp q_proj"))?;
-            check_mat(&gdp.k_proj, k_dim, hidden, &label("gdp k_proj"))?;
-            check_mat(&gdp.v_proj, v_proj_dim, hidden, &label("gdp v_proj"))?;
-            check_mat(&gdp.z_proj, v_dim, hidden, &label("gdp z_proj"))?;
-            check_mat(&gdp.a_proj, h_v, hidden, &label("gdp a_proj"))?;
-            check_mat(&gdp.b_proj, b_dim, hidden, &label("gdp b_proj"))?;
-            check_mat(&gdp.out_proj, hidden, v_dim, &label("gdp out_proj"))?;
-            if gdp.conv.rows != conv_dim || gdp.conv.cols == 0 {
-                return Err(shape_error(
-                    &gdp.conv.name,
-                    format!(
-                        "conv is [{} {}], want [{conv_dim}, kernel]",
-                        gdp.conv.rows, gdp.conv.cols
-                    ),
-                ));
-            }
-            check_vec(&gdp.norm, v_dim, &label("gdp norm"))?;
-            check_vec(&gdp.a_log, h_v, &label("gdp a_log"))?;
-            check_vec(&gdp.dt_bias, h_v, &label("gdp dt_bias"))?;
-            if !has_latent_loop {
-                let conv_want = (gdp.conv.cols - 1)
-                    .checked_mul(conv_dim)
-                    .ok_or_else(|| shape_error(&gdp.conv.name, "conv state size overflow"))?;
-                if gdp.conv_state.len() != conv_want {
-                    return Err(shape_error(
-                        &label("gdp"),
-                        format!(
-                            "conv state has {} values, want {conv_want}",
-                            gdp.conv_state.len()
-                        ),
-                    ));
-                }
-                let state_want = h_v
-                    .checked_mul(d_k)
-                    .and_then(|n| n.checked_mul(d_v))
-                    .ok_or_else(|| shape_error(&label("gdp"), "state size overflow"))?;
-                if gdp.recurrent_state.len() != state_want {
-                    return Err(shape_error(
-                        &label("gdp"),
-                        format!(
-                            "recurrent state has {} values, want {state_want}",
-                            gdp.recurrent_state.len()
-                        ),
-                    ));
-                }
-            }
-            for weight in [
-                &gdp.q_proj,
-                &gdp.k_proj,
-                &gdp.v_proj,
-                &gdp.z_proj,
-                &gdp.a_proj,
-                &gdp.b_proj,
-                &gdp.out_proj,
-            ] {
-                quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
-            }
-            gdp_dims.conv_dim = gdp_dims.conv_dim.max(conv_dim);
-            gdp_dims.v_dim = gdp_dims.v_dim.max(v_dim);
-            gdp_dims.v_heads = gdp_dims.v_heads.max(h_v);
-            gdp_dims.b_dim = gdp_dims.b_dim.max(b_dim);
-            continue;
+    fn validate_gdp(&mut self, index: usize, gdp: &GdpLayer) -> Result<(), ForwardError> {
+        let hidden = self.hidden;
+        let label = |what: &str| format!("layer {index} {what}");
+        let h_k = gdp.num_key_heads;
+        let h_v = gdp.num_value_heads;
+        let d_k = gdp.head_key_dim;
+        let d_v = gdp.head_value_dim;
+        let m = gdp.num_householder;
+        if h_k == 0 || h_v == 0 || d_k == 0 || d_v == 0 || m == 0 || !h_v.is_multiple_of(h_k) {
+            return Err(shape_error(&label("gdp"), "invalid GDP head shape"));
         }
-        if layer.single_sublayer && layer.wq.is_none() {
-            continue;
+        let q_dim = gdp.q_dim();
+        let k_dim = gdp.k_dim();
+        let v_dim = gdp.v_dim();
+        let v_proj_dim = gdp.v_proj_dim();
+        let b_dim = gdp.b_dim();
+        let conv_dim = gdp.conv_dim();
+        check_mat(&gdp.q_proj, q_dim, hidden, &label("gdp q_proj"))?;
+        check_mat(&gdp.k_proj, k_dim, hidden, &label("gdp k_proj"))?;
+        check_mat(&gdp.v_proj, v_proj_dim, hidden, &label("gdp v_proj"))?;
+        check_mat(&gdp.z_proj, v_dim, hidden, &label("gdp z_proj"))?;
+        check_mat(&gdp.a_proj, h_v, hidden, &label("gdp a_proj"))?;
+        check_mat(&gdp.b_proj, b_dim, hidden, &label("gdp b_proj"))?;
+        check_mat(&gdp.out_proj, hidden, v_dim, &label("gdp out_proj"))?;
+        if gdp.conv.rows != conv_dim || gdp.conv.cols == 0 {
+            return Err(shape_error(
+                &gdp.conv.name,
+                format!(
+                    "conv is [{} {}], want [{conv_dim}, kernel]",
+                    gdp.conv.rows, gdp.conv.cols
+                ),
+            ));
         }
-
-        if let Some(delta) = &layer.delta_net {
-            if !layer.is_recurrent {
-                return Err(shape_error(
-                    &label("delta"),
-                    "delta block on a non-recurrent layer",
-                ));
-            }
-            if layer.short_conv.is_some() {
-                return Err(shape_error(
-                    &label("delta"),
-                    "delta and short-conv blocks are both present",
-                ));
-            }
-            if layer.head_kv != 0 {
-                return Err(shape_error(
-                    &label("delta"),
-                    format!("head_kv {} on a delta layer", layer.head_kv),
-                ));
-            }
-            let key_heads = delta.num_key_heads;
-            let value_heads = delta.num_value_heads;
-            let head_key = delta.head_key_dim;
-            let head_value = delta.head_value_dim;
-            if key_heads == 0
-                || value_heads == 0
-                || head_key == 0
-                || head_value == 0
-                || !value_heads.is_multiple_of(key_heads)
-            {
-                return Err(shape_error(&label("delta"), "invalid DeltaNet head shape"));
-            }
-            let key_dim = delta.key_dim;
-            let value_dim = delta.value_dim;
-            let conv_dim = 2 * key_dim + value_dim;
-            if key_dim != key_heads * head_key || value_dim != value_heads * head_value {
-                return Err(shape_error(
-                    &label("delta"),
-                    "DeltaNet key/value width does not match its heads",
-                ));
-            }
-            check_mat(&delta.qkv_proj, conv_dim, hidden, &label("delta qkv_proj"))?;
-            check_mat(&delta.a_proj, value_heads, hidden, &label("delta a_proj"))?;
-            check_mat(&delta.b_proj, value_heads, hidden, &label("delta b_proj"))?;
-            check_mat(&delta.z_proj, value_dim, hidden, &label("delta z_proj"))?;
-            check_mat(&delta.out_proj, hidden, value_dim, &label("delta out_proj"))?;
-            if delta.conv.rows != conv_dim || delta.conv.cols == 0 {
-                return Err(shape_error(
-                    &delta.conv.name,
-                    format!(
-                        "conv is [{} {}], want [{conv_dim}, kernel]",
-                        delta.conv.rows, delta.conv.cols
-                    ),
-                ));
-            }
-            check_vec(&delta.norm, head_value, &label("delta norm"))?;
-            check_vec(&delta.a_log, value_heads, &label("delta a_log"))?;
-            check_vec(&delta.dt_bias, value_heads, &label("delta dt_bias"))?;
-            let conv_state_want = (delta.conv.cols - 1)
-                .checked_mul(conv_dim)
-                .ok_or_else(|| shape_error(&delta.conv.name, "conv state size overflow"))?;
-            if delta.conv_state.len() != conv_state_want {
-                return Err(shape_error(
-                    &label("delta"),
-                    format!(
-                        "conv state has {} values, want {conv_state_want}",
-                        delta.conv_state.len()
-                    ),
-                ));
-            }
-            let state_want = value_heads
-                .checked_mul(head_key)
-                .and_then(|n| n.checked_mul(head_value))
-                .ok_or_else(|| shape_error(&label("delta"), "state size overflow"))?;
-            if delta.recurrent_state.len() != state_want {
-                return Err(shape_error(
-                    &label("delta"),
-                    format!(
-                        "recurrent state has {} values, want {state_want}",
-                        delta.recurrent_state.len()
-                    ),
-                ));
-            }
-            for weight in [
-                &delta.qkv_proj,
-                &delta.a_proj,
-                &delta.b_proj,
-                &delta.z_proj,
-                &delta.out_proj,
-            ] {
-                quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
-            }
-            delta_conv = delta_conv.max(conv_dim);
-            delta_value = delta_value.max(value_dim);
-            delta_head = delta_head.max(value_heads).max(head_value);
-            continue;
-        }
-
-        if layer.is_recurrent {
-            if layer.head_kv != 0 {
-                return Err(shape_error(
-                    &label("recurrent"),
-                    format!("head_kv {} on a recurrent layer", layer.head_kv),
-                ));
-            }
-            let Some(short_conv) = &layer.short_conv else {
-                return Err(shape_error(
-                    &label("recurrent"),
-                    "recurrent layer has no short-conv weights",
-                ));
-            };
-            if short_conv.kernel.cols == 0 {
-                return Err(shape_error(
-                    &short_conv.kernel.name,
-                    "short-conv kernel length is zero",
-                ));
-            }
-            if short_conv.kernel.rows != hidden {
-                return Err(shape_error(
-                    &short_conv.kernel.name,
-                    format!(
-                        "short-conv kernel has {} channels, hidden is {hidden}",
-                        short_conv.kernel.rows
-                    ),
-                ));
-            }
-            let state_want = (short_conv.kernel.cols - 1)
-                .checked_mul(hidden)
-                .ok_or_else(|| shape_error(&short_conv.kernel.name, "state size overflow"))?;
-            if short_conv.state.len() != state_want {
-                return Err(shape_error(
-                    &short_conv.kernel.name,
-                    format!(
-                        "short-conv state has {} values, want {state_want}",
-                        short_conv.state.len()
-                    ),
-                ));
-            }
-            let in_rows = hidden
-                .checked_mul(3)
-                .ok_or_else(|| shape_error(&label("shortconv in_proj"), "3 * hidden overflow"))?;
-            check_mat(
-                &short_conv.in_proj,
-                in_rows,
-                hidden,
-                &label("shortconv in_proj"),
+        check_vec(&gdp.norm, v_dim, &label("gdp norm"))?;
+        check_vec(&gdp.a_log, h_v, &label("gdp a_log"))?;
+        check_vec(&gdp.dt_bias, h_v, &label("gdp dt_bias"))?;
+        if !self.has_latent_loop {
+            let conv_want = conv_state_len(gdp.conv.cols, conv_dim)
+                .ok_or_else(|| shape_error(&gdp.conv.name, "conv state size overflow"))?;
+            check_state_len(gdp.conv_state.len(), conv_want, &label("gdp"), "conv state")?;
+            let state_want = state_len(h_v, d_k, d_v)
+                .ok_or_else(|| shape_error(&label("gdp"), "state size overflow"))?;
+            check_state_len(
+                gdp.recurrent_state.len(),
+                state_want,
+                &label("gdp"),
+                "recurrent state",
             )?;
-            check_mat(
-                &short_conv.out_proj,
-                hidden,
-                hidden,
-                &label("shortconv out_proj"),
-            )?;
-            for weight in [Some(&short_conv.in_proj), Some(&short_conv.out_proj)]
-                .into_iter()
-                .flatten()
-            {
-                quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
-            }
-            continue;
         }
+        self.track_weights([
+            &gdp.q_proj,
+            &gdp.k_proj,
+            &gdp.v_proj,
+            &gdp.z_proj,
+            &gdp.a_proj,
+            &gdp.b_proj,
+            &gdp.out_proj,
+        ])?;
+        self.gdp.conv_dim = self.gdp.conv_dim.max(conv_dim);
+        self.gdp.v_dim = self.gdp.v_dim.max(v_dim);
+        self.gdp.v_heads = self.gdp.v_heads.max(h_v);
+        self.gdp.b_dim = self.gdp.b_dim.max(b_dim);
+        Ok(())
+    }
 
+    fn validate_delta_net(
+        &mut self,
+        index: usize,
+        layer: &Layer,
+        delta: &DeltaNetLayer,
+    ) -> Result<(), ForwardError> {
+        let hidden = self.hidden;
+        let label = |what: &str| format!("layer {index} {what}");
+        if !layer.is_recurrent {
+            return Err(shape_error(
+                &label("delta"),
+                "delta block on a non-recurrent layer",
+            ));
+        }
+        if layer.short_conv.is_some() {
+            return Err(shape_error(
+                &label("delta"),
+                "delta and short-conv blocks are both present",
+            ));
+        }
+        if layer.head_kv != 0 {
+            return Err(shape_error(
+                &label("delta"),
+                format!("head_kv {} on a delta layer", layer.head_kv),
+            ));
+        }
+        let key_heads = delta.num_key_heads;
+        let value_heads = delta.num_value_heads;
+        let head_key = delta.head_key_dim;
+        let head_value = delta.head_value_dim;
+        if key_heads == 0
+            || value_heads == 0
+            || head_key == 0
+            || head_value == 0
+            || !value_heads.is_multiple_of(key_heads)
+        {
+            return Err(shape_error(&label("delta"), "invalid DeltaNet head shape"));
+        }
+        let key_dim = delta.key_dim;
+        let value_dim = delta.value_dim;
+        let conv_dim = 2 * key_dim + value_dim;
+        if key_dim != key_heads * head_key || value_dim != value_heads * head_value {
+            return Err(shape_error(
+                &label("delta"),
+                "DeltaNet key/value width does not match its heads",
+            ));
+        }
+        check_mat(&delta.qkv_proj, conv_dim, hidden, &label("delta qkv_proj"))?;
+        check_mat(&delta.a_proj, value_heads, hidden, &label("delta a_proj"))?;
+        check_mat(&delta.b_proj, value_heads, hidden, &label("delta b_proj"))?;
+        check_mat(&delta.z_proj, value_dim, hidden, &label("delta z_proj"))?;
+        check_mat(&delta.out_proj, hidden, value_dim, &label("delta out_proj"))?;
+        if delta.conv.rows != conv_dim || delta.conv.cols == 0 {
+            return Err(shape_error(
+                &delta.conv.name,
+                format!(
+                    "conv is [{} {}], want [{conv_dim}, kernel]",
+                    delta.conv.rows, delta.conv.cols
+                ),
+            ));
+        }
+        check_vec(&delta.norm, head_value, &label("delta norm"))?;
+        check_vec(&delta.a_log, value_heads, &label("delta a_log"))?;
+        check_vec(&delta.dt_bias, value_heads, &label("delta dt_bias"))?;
+        let conv_state_want = conv_state_len(delta.conv.cols, conv_dim)
+            .ok_or_else(|| shape_error(&delta.conv.name, "conv state size overflow"))?;
+        check_state_len(
+            delta.conv_state.len(),
+            conv_state_want,
+            &label("delta"),
+            "conv state",
+        )?;
+        let state_want = state_len(value_heads, head_key, head_value)
+            .ok_or_else(|| shape_error(&label("delta"), "state size overflow"))?;
+        check_state_len(
+            delta.recurrent_state.len(),
+            state_want,
+            &label("delta"),
+            "recurrent state",
+        )?;
+        self.track_weights([
+            &delta.qkv_proj,
+            &delta.a_proj,
+            &delta.b_proj,
+            &delta.z_proj,
+            &delta.out_proj,
+        ])?;
+        self.delta_conv = self.delta_conv.max(conv_dim);
+        self.delta_value = self.delta_value.max(value_dim);
+        self.delta_head = self.delta_head.max(value_heads).max(head_value);
+        Ok(())
+    }
+
+    fn validate_short_conv(&mut self, index: usize, layer: &Layer) -> Result<(), ForwardError> {
+        let hidden = self.hidden;
+        let label = |what: &str| format!("layer {index} {what}");
+        if layer.head_kv != 0 {
+            return Err(shape_error(
+                &label("recurrent"),
+                format!("head_kv {} on a recurrent layer", layer.head_kv),
+            ));
+        }
+        let Some(short_conv) = &layer.short_conv else {
+            return Err(shape_error(
+                &label("recurrent"),
+                "recurrent layer has no short-conv weights",
+            ));
+        };
+        if short_conv.kernel.cols == 0 {
+            return Err(shape_error(
+                &short_conv.kernel.name,
+                "short-conv kernel length is zero",
+            ));
+        }
+        if short_conv.kernel.rows != hidden {
+            return Err(shape_error(
+                &short_conv.kernel.name,
+                format!(
+                    "short-conv kernel has {} channels, hidden is {hidden}",
+                    short_conv.kernel.rows
+                ),
+            ));
+        }
+        let state_want = conv_state_len(short_conv.kernel.cols, hidden)
+            .ok_or_else(|| shape_error(&short_conv.kernel.name, "state size overflow"))?;
+        check_state_len(
+            short_conv.state.len(),
+            state_want,
+            &short_conv.kernel.name,
+            "short-conv state",
+        )?;
+        let in_rows = hidden
+            .checked_mul(3)
+            .ok_or_else(|| shape_error(&label("shortconv in_proj"), "3 * hidden overflow"))?;
+        check_mat(
+            &short_conv.in_proj,
+            in_rows,
+            hidden,
+            &label("shortconv in_proj"),
+        )?;
+        check_mat(
+            &short_conv.out_proj,
+            hidden,
+            hidden,
+            &label("shortconv out_proj"),
+        )?;
+        self.track_weights([&short_conv.in_proj, &short_conv.out_proj])?;
+        Ok(())
+    }
+
+    fn validate_attention(
+        &mut self,
+        index: usize,
+        layer: &Layer,
+    ) -> Result<(usize, usize), ForwardError> {
+        let instance = self.instance;
+        let hidden = self.hidden;
+        let label = |what: &str| format!("layer {index} {what}");
         if layer.short_conv.is_some() {
             return Err(shape_error(
                 &label("layer"),
@@ -572,10 +565,11 @@ pub(super) fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
                 "attention layer has zero KV heads",
             ));
         }
+        let head_dim = layer.head_dim;
         let q_dim = instance.head_count * head_dim;
         let kv_stride = layer.head_kv * head_dim;
 
-        if !has_latent_loop {
+        if !self.has_latent_loop {
             if layer.attn_cache.kv_stride() != kv_stride {
                 return Err(shape_error(
                     &label("attention cache"),
@@ -683,157 +677,158 @@ pub(super) fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
             ));
         }
 
-        for weight in [
-            Some(wq),
-            Some(wk),
-            layer.wv.as_ref(),
-            Some(wo),
-            layer.attn_gate.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
+        self.track_weights(
+            [
+                Some(wq),
+                Some(wk),
+                layer.wv.as_ref(),
+                Some(wo),
+                layer.attn_gate.as_ref(),
+            ]
+            .into_iter()
+            .flatten(),
+        )?;
+        Ok((q_dim, kv_stride))
+    }
+
+    fn validate_mamba(&mut self, index: usize, ml: &MambaLayer) -> Result<(), ForwardError> {
+        let hidden = self.hidden;
+        let mlabel = |what: &str| format!("layer {index} mamba {what}");
+        let inner = ml.inner;
+        let head_count = ml.head_count;
+        let mamba_head_dim = ml.head_dim;
+        let d_state = ml.d_state;
+        let groups = ml.groups;
+        let conv_channels = ml.conv_channels;
+        if inner == 0 || head_count == 0 || mamba_head_dim == 0 || d_state == 0 || groups == 0 {
+            return Err(shape_error(&mlabel("block"), "zero Mamba dimension"));
+        }
+        if inner != head_count * mamba_head_dim {
+            return Err(shape_error(
+                &mlabel("block"),
+                "inner width does not match heads * head_dim",
+            ));
+        }
+        if !head_count.is_multiple_of(groups) || ml.group_size != head_count / groups {
+            return Err(shape_error(
+                &mlabel("block"),
+                "group size does not match heads and groups",
+            ));
+        }
+        let groups_dstate = groups
+            .checked_mul(d_state)
+            .ok_or_else(|| shape_error(&mlabel("block"), "group state size overflow"))?;
+        if conv_channels != inner + 2 * groups_dstate {
+            return Err(shape_error(
+                &ml.conv.name,
+                format!(
+                    "conv channels {conv_channels} do not match inner={inner} groups={groups} d_state={d_state}"
+                ),
+            ));
+        }
+        if ml.conv.rows != conv_channels || ml.conv.cols != ml.conv_kernel || ml.conv_kernel == 0 {
+            return Err(shape_error(
+                &ml.conv.name,
+                format!(
+                    "conv is [{} {}], want [{conv_channels}, {}]",
+                    ml.conv.rows, ml.conv.cols, ml.conv_kernel
+                ),
+            ));
+        }
+        let d_in_proj = inner
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(2 * groups_dstate))
+            .and_then(|v| v.checked_add(head_count))
+            .ok_or_else(|| shape_error(&mlabel("block"), "in-projection size overflow"))?;
+        check_mat(&ml.in_proj, d_in_proj, hidden, &mlabel("in_proj"))?;
+        check_mat(&ml.out_proj, hidden, inner, &mlabel("out_proj"))?;
+        if let Some(bias) = &ml.conv_bias {
+            check_vec(bias, conv_channels, &mlabel("conv bias"))?;
+        }
+        check_vec(&ml.a_log, head_count, &mlabel("a_log"))?;
+        check_vec(&ml.d, head_count, &mlabel("D"))?;
+        check_vec(&ml.dt_bias, head_count, &mlabel("dt_bias"))?;
+        if let Some(norm) = &ml.norm {
+            check_vec(norm, inner, &mlabel("norm"))?;
+        }
+        let want_conv_state = conv_state_len(ml.conv_kernel, conv_channels)
+            .ok_or_else(|| shape_error(&mlabel("block"), "conv state size overflow"))?;
+        check_state_len(
+            ml.conv_state.len(),
+            want_conv_state,
+            &mlabel("block"),
+            "conv state",
+        )?;
+        let want_ssm_state = state_len(head_count, mamba_head_dim, d_state)
+            .ok_or_else(|| shape_error(&mlabel("block"), "ssm state size overflow"))?;
+        check_state_len(
+            ml.ssm_state.len(),
+            want_ssm_state,
+            &mlabel("block"),
+            "ssm state",
+        )?;
+        self.track_weights([&ml.in_proj, &ml.out_proj])?;
+        self.mamba.proj = self.mamba.proj.max(d_in_proj);
+        self.mamba.inner = self.mamba.inner.max(inner);
+        self.mamba.conv_channels = self.mamba.conv_channels.max(conv_channels);
+        self.mamba.groups_dstate = self.mamba.groups_dstate.max(groups_dstate);
+        self.mamba.heads = self.mamba.heads.max(head_count);
+        Ok(())
+    }
+
+    fn validate_cca(
+        &mut self,
+        index: usize,
+        layer: &Layer,
+        cca: &CcaLayer,
+        q_dim: usize,
+        kv_stride: usize,
+    ) -> Result<(), ForwardError> {
+        let hidden = self.hidden;
+        let label = |what: &str| format!("layer {index} {what}");
+        let qk_dim = q_dim + kv_stride;
+        let delayed_v_dim = kv_stride / 2;
+        if cca.qk_dim != qk_dim
+            || cca.delayed_v_dim != delayed_v_dim
+            || !kv_stride.is_multiple_of(2)
+            || cca.cca_time0 == 0
+            || cca.cca_time1 == 0
         {
-            quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
+            return Err(shape_error(&label("cca"), "CCA geometry mismatch"));
         }
+        check_mat(
+            &cca.v_proj_current,
+            delayed_v_dim,
+            hidden,
+            &label("v_proj_current"),
+        )?;
+        check_mat(
+            &cca.v_proj_delayed,
+            delayed_v_dim,
+            hidden,
+            &label("v_proj_delayed"),
+        )?;
+        check_vec(
+            &cca.conv_qk_depthwise_bias,
+            qk_dim,
+            &label("conv_qk_depthwise.bias"),
+        )?;
+        check_vec(
+            &cca.conv_qk_grouped_bias,
+            qk_dim,
+            &label("conv_qk_grouped.bias"),
+        )?;
+        check_vec(&cca.qk_norm_temp, layer.head_kv, &label("qk_norm.temp"))?;
+        self.track_weights([&cca.v_proj_current, &cca.v_proj_delayed])?;
+        self.zaya.qk_dim = self.zaya.qk_dim.max(qk_dim);
+        self.zaya.conv_mid = self.zaya.conv_mid.max(cca.cca_time1 * qk_dim);
+        self.zaya.delayed_v_dim = self.zaya.delayed_v_dim.max(delayed_v_dim);
+        Ok(())
+    }
 
-        if let Some(ml) = &layer.mamba {
-            let mlabel = |what: &str| format!("layer {index} mamba {what}");
-            let inner = ml.inner;
-            let head_count = ml.head_count;
-            let mamba_head_dim = ml.head_dim;
-            let d_state = ml.d_state;
-            let groups = ml.groups;
-            let conv_channels = ml.conv_channels;
-            if inner == 0 || head_count == 0 || mamba_head_dim == 0 || d_state == 0 || groups == 0 {
-                return Err(shape_error(&mlabel("block"), "zero Mamba dimension"));
-            }
-            if inner != head_count * mamba_head_dim {
-                return Err(shape_error(
-                    &mlabel("block"),
-                    "inner width does not match heads * head_dim",
-                ));
-            }
-            if !head_count.is_multiple_of(groups) || ml.group_size != head_count / groups {
-                return Err(shape_error(
-                    &mlabel("block"),
-                    "group size does not match heads and groups",
-                ));
-            }
-            let groups_dstate = groups
-                .checked_mul(d_state)
-                .ok_or_else(|| shape_error(&mlabel("block"), "group state size overflow"))?;
-            if conv_channels != inner + 2 * groups_dstate {
-                return Err(shape_error(
-                    &ml.conv.name,
-                    format!(
-                        "conv channels {conv_channels} do not match inner={inner} groups={groups} d_state={d_state}"
-                    ),
-                ));
-            }
-            if ml.conv.rows != conv_channels
-                || ml.conv.cols != ml.conv_kernel
-                || ml.conv_kernel == 0
-            {
-                return Err(shape_error(
-                    &ml.conv.name,
-                    format!(
-                        "conv is [{} {}], want [{conv_channels}, {}]",
-                        ml.conv.rows, ml.conv.cols, ml.conv_kernel
-                    ),
-                ));
-            }
-            let d_in_proj = inner
-                .checked_mul(2)
-                .and_then(|v| v.checked_add(2 * groups_dstate))
-                .and_then(|v| v.checked_add(head_count))
-                .ok_or_else(|| shape_error(&mlabel("block"), "in-projection size overflow"))?;
-            check_mat(&ml.in_proj, d_in_proj, hidden, &mlabel("in_proj"))?;
-            check_mat(&ml.out_proj, hidden, inner, &mlabel("out_proj"))?;
-            if let Some(bias) = &ml.conv_bias {
-                check_vec(bias, conv_channels, &mlabel("conv bias"))?;
-            }
-            check_vec(&ml.a_log, head_count, &mlabel("a_log"))?;
-            check_vec(&ml.d, head_count, &mlabel("D"))?;
-            check_vec(&ml.dt_bias, head_count, &mlabel("dt_bias"))?;
-            if let Some(norm) = &ml.norm {
-                check_vec(norm, inner, &mlabel("norm"))?;
-            }
-            let want_conv_state = (ml.conv_kernel - 1)
-                .checked_mul(conv_channels)
-                .ok_or_else(|| shape_error(&mlabel("block"), "conv state size overflow"))?;
-            if ml.conv_state.len() != want_conv_state {
-                return Err(shape_error(
-                    &mlabel("block"),
-                    format!(
-                        "conv state has {} values, want {want_conv_state}",
-                        ml.conv_state.len()
-                    ),
-                ));
-            }
-            let want_ssm_state = head_count
-                .checked_mul(mamba_head_dim)
-                .and_then(|n| n.checked_mul(d_state))
-                .ok_or_else(|| shape_error(&mlabel("block"), "ssm state size overflow"))?;
-            if ml.ssm_state.len() != want_ssm_state {
-                return Err(shape_error(
-                    &mlabel("block"),
-                    format!(
-                        "ssm state has {} values, want {want_ssm_state}",
-                        ml.ssm_state.len()
-                    ),
-                ));
-            }
-            for weight in [&ml.in_proj, &ml.out_proj] {
-                quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
-            }
-            mamba.proj = mamba.proj.max(d_in_proj);
-            mamba.inner = mamba.inner.max(inner);
-            mamba.conv_channels = mamba.conv_channels.max(conv_channels);
-            mamba.groups_dstate = mamba.groups_dstate.max(groups_dstate);
-            mamba.heads = mamba.heads.max(head_count);
-        }
-
-        if let Some(cca) = &layer.cca {
-            let qk_dim = q_dim + kv_stride;
-            let delayed_v_dim = kv_stride / 2;
-            if cca.qk_dim != qk_dim
-                || cca.delayed_v_dim != delayed_v_dim
-                || !kv_stride.is_multiple_of(2)
-                || cca.cca_time0 == 0
-                || cca.cca_time1 == 0
-            {
-                return Err(shape_error(&label("cca"), "CCA geometry mismatch"));
-            }
-            check_mat(
-                &cca.v_proj_current,
-                delayed_v_dim,
-                hidden,
-                &label("v_proj_current"),
-            )?;
-            check_mat(
-                &cca.v_proj_delayed,
-                delayed_v_dim,
-                hidden,
-                &label("v_proj_delayed"),
-            )?;
-            check_vec(
-                &cca.conv_qk_depthwise_bias,
-                qk_dim,
-                &label("conv_qk_depthwise.bias"),
-            )?;
-            check_vec(
-                &cca.conv_qk_grouped_bias,
-                qk_dim,
-                &label("conv_qk_grouped.bias"),
-            )?;
-            check_vec(&cca.qk_norm_temp, layer.head_kv, &label("qk_norm.temp"))?;
-            for weight in [&cca.v_proj_current, &cca.v_proj_delayed] {
-                quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
-            }
-            zaya.qk_dim = zaya.qk_dim.max(qk_dim);
-            zaya.conv_mid = zaya.conv_mid.max(cca.cca_time1 * qk_dim);
-            zaya.delayed_v_dim = zaya.delayed_v_dim.max(delayed_v_dim);
-        }
+    fn validate_residual_scales(&self, index: usize, layer: &Layer) -> Result<(), ForwardError> {
+        let hidden = self.hidden;
+        let label = |what: &str| format!("layer {index} {what}");
         for rs in [
             layer.post_attn_residual_scale.as_ref(),
             layer.post_mlp_residual_scale.as_ref(),
@@ -846,64 +841,113 @@ pub(super) fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
             check_vec(&rs.residual.scale, hidden, &label("residual scale"))?;
             check_vec(&rs.residual.bias, hidden, &label("residual bias"))?;
         }
-        if let Some(zmoe) = &layer.zaya_moe {
-            let r = &zmoe.router;
-            let rh = r.router_hidden;
-            let classes = zmoe.experts.experts + 1;
-            check_mat(&r.down_proj, rh, hidden, &label("router.down_proj"))?;
-            check_vec(&r.down_bias, rh, &label("router.down_proj.bias"))?;
-            if let Some(scale) = &r.states_scale {
-                check_vec(scale, rh, &label("router_states_scale"))?;
-            }
-            check_vec(&r.mlp_norm, rh, &label("router_mlp.norm"))?;
-            check_mat(&r.fc1, rh, rh, &label("router_mlp.fc1"))?;
-            check_vec(&r.fc1_bias, rh, &label("router_mlp.fc1.bias"))?;
-            check_mat(&r.fc2, rh, rh, &label("router_mlp.fc2"))?;
-            check_vec(&r.fc2_bias, rh, &label("router_mlp.fc2.bias"))?;
-            check_mat(&r.out_proj, classes, rh, &label("router_mlp.out_proj"))?;
-            check_vec(&r.balancing_biases, classes, &label("balancing_biases"))?;
-            for weight in [&r.down_proj, &r.fc1, &r.fc2, &r.out_proj] {
-                quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
-            }
-            quant_blocks = quant_blocks
-                .max(stacked_quant_blocks(&zmoe.experts.gate_up)?)
-                .max(stacked_quant_blocks(&zmoe.experts.down)?);
-            zaya.router_hidden = zaya.router_hidden.max(rh);
-            zaya.router_classes = zaya.router_classes.max(classes);
-            zaya.expert_gate_up = zaya.expert_gate_up.max(2 * zmoe.experts.intermediate);
-        }
+        Ok(())
     }
-    let per_layer_total = match &instance.per_layer_inputs {
-        Some(model) => {
-            let total = model.total_size();
-            if model.layer_count != instance.layers.len() || model.hidden_size == 0 {
-                return Err(shape_error(
-                    model.embeddings.name(),
-                    "per-layer input model does not cover the decoder layers",
-                ));
-            }
-            check_embedding(&model.embeddings, vocab, total)?;
-            check_mat(
-                &model.projection,
-                total,
-                hidden,
-                "per-layer model projection",
-            )?;
-            check_vec(
-                &model.projection_norm,
-                model.hidden_size,
-                "per-layer projection norm",
-            )?;
-            for weight in [&model.embeddings, &model.projection] {
-                quant_blocks = quant_blocks.max(quant_blocks_of(weight)?);
-            }
-            total
-        }
-        None => 0,
-    };
-    quant_blocks = quant_blocks.max(quant_blocks_of(&instance.output)?);
-    let streams = streams::validate_streams(instance, hidden, &mut quant_blocks)?;
 
+    fn validate_zaya_moe(&mut self, index: usize, zmoe: &ZayaMoeLayer) -> Result<(), ForwardError> {
+        let hidden = self.hidden;
+        let label = |what: &str| format!("layer {index} {what}");
+        let r = &zmoe.router;
+        let rh = r.router_hidden;
+        let classes = zmoe.experts.experts + 1;
+        check_mat(&r.down_proj, rh, hidden, &label("router.down_proj"))?;
+        check_vec(&r.down_bias, rh, &label("router.down_proj.bias"))?;
+        if let Some(scale) = &r.states_scale {
+            check_vec(scale, rh, &label("router_states_scale"))?;
+        }
+        check_vec(&r.mlp_norm, rh, &label("router_mlp.norm"))?;
+        check_mat(&r.fc1, rh, rh, &label("router_mlp.fc1"))?;
+        check_vec(&r.fc1_bias, rh, &label("router_mlp.fc1.bias"))?;
+        check_mat(&r.fc2, rh, rh, &label("router_mlp.fc2"))?;
+        check_vec(&r.fc2_bias, rh, &label("router_mlp.fc2.bias"))?;
+        check_mat(&r.out_proj, classes, rh, &label("router_mlp.out_proj"))?;
+        check_vec(&r.balancing_biases, classes, &label("balancing_biases"))?;
+        self.track_weights([&r.down_proj, &r.fc1, &r.fc2, &r.out_proj])?;
+        self.track_stacked(&zmoe.experts.gate_up)?;
+        self.track_stacked(&zmoe.experts.down)?;
+        self.zaya.router_hidden = self.zaya.router_hidden.max(rh);
+        self.zaya.router_classes = self.zaya.router_classes.max(classes);
+        self.zaya.expert_gate_up = self.zaya.expert_gate_up.max(2 * zmoe.experts.intermediate);
+        Ok(())
+    }
+
+    fn validate_per_layer_inputs(&mut self, vocab: usize) -> Result<usize, ForwardError> {
+        let Some(model) = &self.instance.per_layer_inputs else {
+            return Ok(0);
+        };
+        let hidden = self.hidden;
+        let total = model.total_size();
+        if model.layer_count != self.instance.layers.len() || model.hidden_size == 0 {
+            return Err(shape_error(
+                model.embeddings.name(),
+                "per-layer input model does not cover the decoder layers",
+            ));
+        }
+        check_embedding(&model.embeddings, vocab, total)?;
+        check_mat(
+            &model.projection,
+            total,
+            hidden,
+            "per-layer model projection",
+        )?;
+        check_vec(
+            &model.projection_norm,
+            model.hidden_size,
+            "per-layer projection norm",
+        )?;
+        self.track_weights([&model.embeddings, &model.projection])?;
+        Ok(total)
+    }
+}
+
+pub(super) fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
+    let cfg = &instance.config;
+    let hidden = cfg.embedding_length;
+    let vocab = cfg.vocab_size;
+    if hidden == 0 || vocab == 0 {
+        return Err(shape_error(
+            "config",
+            "hidden size and vocab size must be positive",
+        ));
+    }
+    if instance.head_count == 0 || instance.head_dim == 0 {
+        return Err(shape_error(
+            "config",
+            "head count and head dim must be positive",
+        ));
+    }
+    if instance.max_context == 0 {
+        return Err(shape_error("config", "max context must be positive"));
+    }
+    if instance.layers.is_empty() {
+        return Err(shape_error("config", "model has no decoder layers"));
+    }
+
+    check_embedding(&instance.embeddings, vocab, hidden)?;
+    if let Some(output_norm) = instance.head_input.norm()
+        && output_norm.values.len() != hidden
+    {
+        return Err(shape_error(
+            &output_norm.name,
+            format!(
+                "output norm has {} values, hidden is {hidden}",
+                output_norm.values.len()
+            ),
+        ));
+    }
+    check_mat(&instance.output, vocab, hidden, "output projection")?;
+
+    let mut validator = Validator::new(instance);
+    validator.validate_input_and_latent_loop()?;
+    for (index, layer) in instance.layers.iter().enumerate() {
+        validator.validate_layer(index, layer)?;
+    }
+    let per_layer_total = validator.validate_per_layer_inputs(vocab)?;
+    validator.track(&instance.output)?;
+    let streams = streams::validate_streams(instance, hidden, &mut validator.quant_blocks)?;
+
+    let max_ffn = validator.max_ffn;
+    let max_head_dim = validator.max_head_dim;
     let max_q_dim = instance.head_count * max_head_dim;
     let max_kv_stride = instance
         .layers
@@ -911,9 +955,9 @@ pub(super) fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         .map(|layer| layer.head_kv * layer.head_dim)
         .max()
         .unwrap_or(0);
-    if (max_ffn == 0 && gdp_dims.conv_dim == 0)
-        || (max_q_dim == 0 && gdp_dims.conv_dim == 0)
-        || (max_kv_stride == 0 && gdp_dims.conv_dim == 0)
+    if (max_ffn == 0 && validator.gdp.conv_dim == 0)
+        || (max_q_dim == 0 && validator.gdp.conv_dim == 0)
+        || (max_kv_stride == 0 && validator.gdp.conv_dim == 0)
     {
         return Err(shape_error("config", "zero FFN, query or KV width"));
     }
@@ -931,16 +975,36 @@ pub(super) fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         // for one group would make the split silently impossible above a
         // short window.
         scores: max_q_dim / max_head_dim.max(1) * instance.max_context,
-        quant_blocks,
+        quant_blocks: validator.quant_blocks,
         per_layer_total,
-        delta_conv,
-        delta_value,
-        delta_head,
-        mamba,
+        delta_conv: validator.delta_conv,
+        delta_value: validator.delta_value,
+        delta_head: validator.delta_head,
+        mamba: validator.mamba,
         streams,
-        zaya,
-        gdp: gdp_dims,
+        zaya: validator.zaya,
+        gdp: validator.gdp,
     })
+}
+
+/// Checked `(kernel - 1) * channels` length of a causal convolution's state.
+fn conv_state_len(kernel: usize, channels: usize) -> Option<usize> {
+    kernel.checked_sub(1)?.checked_mul(channels)
+}
+
+/// Checked `heads * inner * state` length of a recurrent state buffer.
+fn state_len(heads: usize, inner: usize, state: usize) -> Option<usize> {
+    heads.checked_mul(inner)?.checked_mul(state)
+}
+
+fn check_state_len(have: usize, want: usize, label: &str, what: &str) -> Result<(), ForwardError> {
+    if have != want {
+        return Err(shape_error(
+            label,
+            format!("{what} has {have} values, want {want}"),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn check_linear_bias(

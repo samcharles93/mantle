@@ -157,6 +157,154 @@ pub(crate) struct DeltaRow<'a> {
     pub(crate) z: &'a [f32],
 }
 
+/// Head geometry and the derived per-head constants shared by the token and
+/// batched DeltaNet mix paths.
+#[derive(Clone, Copy)]
+struct DeltaNetShape {
+    value_heads: usize,
+    head_key_dim: usize,
+    head_value_dim: usize,
+    key_dim: usize,
+    value_dim: usize,
+    conv_dim: usize,
+    state_per_head: usize,
+    group: usize,
+    scale: f32,
+}
+
+impl DeltaNetShape {
+    fn from_layer(dl: &DeltaNetLayer) -> Result<Self, &'static str> {
+        let key_heads = dl.num_key_heads;
+        let value_heads = dl.num_value_heads;
+        let head_key_dim = dl.head_key_dim;
+        let head_value_dim = dl.head_value_dim;
+        let key_dim = dl.key_dim;
+        let value_dim = dl.value_dim;
+        if head_key_dim == 0 || head_value_dim == 0 || key_heads == 0 || value_heads == 0 {
+            return Err("zero delta head dimension");
+        }
+        Ok(Self {
+            value_heads,
+            head_key_dim,
+            head_value_dim,
+            key_dim,
+            value_dim,
+            conv_dim: 2 * key_dim + value_dim,
+            state_per_head: head_key_dim * head_value_dim,
+            group: if value_heads > key_heads {
+                value_heads / key_heads
+            } else {
+                1
+            },
+            scale: (1.0f64 / (head_key_dim as f64).sqrt()) as f32,
+        })
+    }
+
+    /// The key head shared by value head `hv`.
+    fn key_head(self, hv: usize) -> usize {
+        if self.group > 1 { hv / self.group } else { hv }
+    }
+}
+
+/// Shared DeltaNet conv, SiLU and per-key-head L2 norm prelude. Both the token
+/// and batched paths call it so their activated `qkv` rows are bit-identical.
+fn delta_net_conv_prelude(
+    conv: &mut [f32],
+    qkv_row: &[f32],
+    kernel: &ConvKernel,
+    conv_state: &mut [f32],
+    key_dim: usize,
+    head_key_dim: usize,
+) {
+    depthwise_conv(conv, qkv_row, kernel, None, conv_state);
+    for value in conv.iter_mut() {
+        *value = silu(*value);
+    }
+    // Normalised once per key head, before the value heads that share it: the
+    // epsilon makes the normalisation not quite idempotent, so a second pass
+    // moves a short key.
+    for head in conv[..2 * key_dim].chunks_exact_mut(head_key_dim) {
+        l2_norm_in_place(head);
+    }
+}
+
+/// Scratch space for one head's RMSNorm source, kept on the stack when the
+/// value width fits so the per-token path does not allocate.
+const HEAD_TMP_STACK_LEN: usize = 256;
+
+fn head_tmp<'a>(
+    stack: &'a mut [f32; HEAD_TMP_STACK_LEN],
+    heap: &'a mut Vec<f32>,
+    head_value_dim: usize,
+) -> &'a mut [f32] {
+    if head_value_dim <= stack.len() {
+        &mut stack[..head_value_dim]
+    } else {
+        heap.resize(head_value_dim, 0.0);
+        &mut heap[..]
+    }
+}
+
+/// One value head's delta-rule step, read-out and gated norm. Shared so the
+/// token loop and the per-head batch loop evaluate identical arithmetic.
+struct DeltaHeadUpdate<'a> {
+    state: &'a mut [f32],
+    q: &'a [f32],
+    k: &'a [f32],
+    v: &'a [f32],
+    z: &'a [f32],
+    out: &'a mut [f32],
+    tmp: &'a mut [f32],
+    a_value: f32,
+    b_value: f32,
+    a_exp: f32,
+    dt_bias: f32,
+    head_key_dim: usize,
+    head_value_dim: usize,
+    norm: &'a [f32],
+    eps: f32,
+    output_gate: GateActivation,
+    scale: f32,
+}
+
+fn delta_net_head_update(update: DeltaHeadUpdate<'_>) {
+    let DeltaHeadUpdate {
+        state,
+        q,
+        k,
+        v,
+        z,
+        out,
+        tmp,
+        a_value,
+        b_value,
+        a_exp,
+        dt_bias,
+        head_key_dim,
+        head_value_dim,
+        norm,
+        eps,
+        output_gate,
+        scale,
+    } = update;
+    let g = -a_exp * softplus(a_value + dt_bias);
+    let beta = sigmoid(b_value);
+    let decay = fast_exp(g);
+    mantle_kernels::f32::delta_net_head_step(
+        state,
+        q,
+        k,
+        v,
+        out,
+        head_key_dim,
+        head_value_dim,
+        decay,
+        beta,
+        scale,
+    );
+    norm_and_gate_head(out, tmp, z, norm, eps, output_gate);
+}
+
 /// One token's Gated DeltaNet mix after its input projections: the causal
 /// conv and SiLU, then each value head's decayed delta-rule update, read-out,
 /// norm and gate into `out`, advancing the layer's conv and recurrent state.
@@ -171,16 +319,18 @@ pub(crate) fn delta_net_mix(
     head: &mut [f32],
     out: &mut [f32],
 ) -> Result<(), &'static str> {
-    let key_heads = dl.num_key_heads;
-    let value_heads = dl.num_value_heads;
-    let head_key_dim = dl.head_key_dim;
-    let head_value_dim = dl.head_value_dim;
-    let key_dim = dl.key_dim;
-    let value_dim = dl.value_dim;
-    if head_key_dim == 0 || head_value_dim == 0 || key_heads == 0 || value_heads == 0 {
-        return Err("zero delta head dimension");
-    }
-    let conv_dim = 2 * key_dim + value_dim;
+    let shape = DeltaNetShape::from_layer(dl)?;
+    let DeltaNetShape {
+        value_heads,
+        head_key_dim,
+        head_value_dim,
+        key_dim,
+        value_dim,
+        conv_dim,
+        state_per_head,
+        scale,
+        ..
+    } = shape;
     if row.qkv.len() < conv_dim
         || row.a.len() < value_heads
         || row.b.len() < value_heads
@@ -188,66 +338,54 @@ pub(crate) fn delta_net_mix(
         || conv.len() < conv_dim
         || head.len() < head_value_dim
         || out.len() < value_dim
-        || dl.recurrent_state.len() < value_heads * head_key_dim * head_value_dim
+        || dl.recurrent_state.len() < value_heads * state_per_head
     {
         return Err("delta scratch shorter than the layer widths");
     }
 
     let conv = &mut conv[..conv_dim];
-    depthwise_conv(
+    delta_net_conv_prelude(
         conv,
         &row.qkv[..conv_dim],
         &dl.conv,
-        None,
         &mut dl.conv_state,
+        key_dim,
+        head_key_dim,
     );
-    for value in conv.iter_mut() {
-        *value = silu(*value);
-    }
 
-    // Flat contiguous split `[Q_all | K_all | V_all]`. Normalised once per key
-    // head, before the value heads that share it: the epsilon makes the
-    // normalisation not quite idempotent, so a second pass moves a short key.
+    // Flat contiguous split `[Q_all | K_all | V_all]`.
     let (qk, v_all) = conv.split_at_mut(2 * key_dim);
-    for head in qk.chunks_exact_mut(head_key_dim) {
-        l2_norm_in_place(head);
-    }
     let (q_all, k_all) = qk.split_at(key_dim);
 
-    let group = if value_heads > key_heads {
-        value_heads / key_heads
-    } else {
-        1
-    };
-    let scale = (1.0f64 / (head_key_dim as f64).sqrt()) as f32;
-    let state_per_head = head_key_dim * head_value_dim;
     let a_log = &dl.a_log.values;
     let dt_bias = &dl.dt_bias.values;
     let norm_values = &dl.norm.values;
     let output_gate = dl.output_gate;
     let run_head = |hv: usize, state: &mut [f32], out_head: &mut [f32], tmp: &mut [f32]| {
-        let hk = if group > 1 { hv / group } else { hv };
+        let hk = shape.key_head(hv);
         let q_head = &q_all[hk * head_key_dim..(hk + 1) * head_key_dim];
         let k_head = &k_all[hk * head_key_dim..(hk + 1) * head_key_dim];
         let v_head = &v_all[hv * head_value_dim..(hv + 1) * head_value_dim];
         let z_head = &row.z[hv * head_value_dim..(hv + 1) * head_value_dim];
-
-        let g = -fast_exp(a_log[hv]) * softplus(row.a[hv] + dt_bias[hv]);
-        let beta = sigmoid(row.b[hv]);
-        let decay = fast_exp(g);
-        mantle_kernels::f32::delta_net_head_step(
+        delta_net_head_update(DeltaHeadUpdate {
             state,
-            q_head,
-            k_head,
-            v_head,
-            out_head,
+            q: q_head,
+            k: k_head,
+            v: v_head,
+            z: z_head,
+            out: out_head,
+            tmp,
+            a_value: row.a[hv],
+            b_value: row.b[hv],
+            a_exp: fast_exp(a_log[hv]),
+            dt_bias: dt_bias[hv],
             head_key_dim,
             head_value_dim,
-            decay,
-            beta,
+            norm: norm_values,
+            eps,
+            output_gate,
             scale,
-        );
-        norm_and_gate_head(out_head, tmp, z_head, norm_values, eps, output_gate);
+        });
     };
 
     if value_heads >= 4 && state_per_head >= 1024 {
@@ -257,14 +395,9 @@ pub(crate) fn delta_net_mix(
             .zip(out[..value_dim].par_chunks_exact_mut(head_value_dim))
             .enumerate()
             .for_each(|(hv, (state, out_head))| {
-                let mut stack_tmp = [0.0f32; 256];
+                let mut stack_tmp = [0.0f32; HEAD_TMP_STACK_LEN];
                 let mut heap_tmp = Vec::new();
-                let tmp = if head_value_dim <= stack_tmp.len() {
-                    &mut stack_tmp[..head_value_dim]
-                } else {
-                    heap_tmp.resize(head_value_dim, 0.0);
-                    &mut heap_tmp[..]
-                };
+                let tmp = head_tmp(&mut stack_tmp, &mut heap_tmp, head_value_dim);
                 run_head(hv, state, out_head, tmp);
             });
     } else {
@@ -299,17 +432,18 @@ pub(crate) fn delta_net_mix_prefill_batch(
     out: &mut [f32],
     n: usize,
 ) -> Result<(), &'static str> {
-    let key_heads = dl.num_key_heads;
-    let value_heads = dl.num_value_heads;
-    let head_key_dim = dl.head_key_dim;
-    let head_value_dim = dl.head_value_dim;
-    let key_dim = dl.key_dim;
-    let value_dim = dl.value_dim;
-    if head_key_dim == 0 || head_value_dim == 0 || key_heads == 0 || value_heads == 0 {
-        return Err("zero delta head dimension");
-    }
-    let conv_dim = 2 * key_dim + value_dim;
-    let state_per_head = head_key_dim * head_value_dim;
+    let shape = DeltaNetShape::from_layer(dl)?;
+    let DeltaNetShape {
+        value_heads,
+        head_key_dim,
+        head_value_dim,
+        key_dim,
+        value_dim,
+        conv_dim,
+        state_per_head,
+        scale,
+        ..
+    } = shape;
     if qkv.len() < n * conv_dim
         || a.len() < n * value_heads
         || b.len() < n * value_heads
@@ -326,22 +460,17 @@ pub(crate) fn delta_net_mix_prefill_batch(
     let conv_buf = &mut conv_tmp[..conv_dim];
     for r in 0..n {
         let row_qkv = &mut qkv[r * conv_dim..(r + 1) * conv_dim];
-        depthwise_conv(conv_buf, row_qkv, &dl.conv, None, &mut dl.conv_state);
-        for value in conv_buf.iter_mut() {
-            *value = silu(*value);
-        }
-        for head in conv_buf[..2 * key_dim].chunks_exact_mut(head_key_dim) {
-            l2_norm_in_place(head);
-        }
+        delta_net_conv_prelude(
+            conv_buf,
+            row_qkv,
+            &dl.conv,
+            &mut dl.conv_state,
+            key_dim,
+            head_key_dim,
+        );
         row_qkv.copy_from_slice(conv_buf);
     }
 
-    let group = if value_heads > key_heads {
-        value_heads / key_heads
-    } else {
-        1
-    };
-    let scale = (1.0f64 / (head_key_dim as f64).sqrt()) as f32;
     let a_log = &dl.a_log.values;
     let dt_bias = &dl.dt_bias.values;
     let norm_values = &dl.norm.values;
@@ -358,15 +487,10 @@ pub(crate) fn delta_net_mix_prefill_batch(
         .zip(head_major.par_chunks_exact_mut(per_head_stride))
         .enumerate()
         .for_each(|(hv, (state, hv_out))| {
-            let hk = if group > 1 { hv / group } else { hv };
-            let mut stack_tmp = [0.0f32; 256];
+            let hk = shape.key_head(hv);
+            let mut stack_tmp = [0.0f32; HEAD_TMP_STACK_LEN];
             let mut heap_tmp = Vec::new();
-            let tmp = if head_value_dim <= stack_tmp.len() {
-                &mut stack_tmp[..head_value_dim]
-            } else {
-                heap_tmp.resize(head_value_dim, 0.0);
-                &mut heap_tmp[..]
-            };
+            let tmp = head_tmp(&mut stack_tmp, &mut heap_tmp, head_value_dim);
             let a_exp = fast_exp(a_log[hv]);
             let dt = dt_bias[hv];
             for r in 0..n {
@@ -377,23 +501,26 @@ pub(crate) fn delta_net_mix_prefill_batch(
                     [2 * key_dim + hv * head_value_dim..2 * key_dim + (hv + 1) * head_value_dim];
                 let z_head = &z[r * value_dim + hv * head_value_dim
                     ..r * value_dim + (hv + 1) * head_value_dim];
-                let g = -a_exp * softplus(a[r * value_heads + hv] + dt);
-                let beta = sigmoid(b[r * value_heads + hv]);
-                let decay = fast_exp(g);
                 let out_head = &mut hv_out[r * head_value_dim..(r + 1) * head_value_dim];
-                mantle_kernels::f32::delta_net_head_step(
-                    state,
-                    q_head,
-                    k_head,
-                    v_head,
-                    out_head,
+                delta_net_head_update(DeltaHeadUpdate {
+                    state: &mut *state,
+                    q: q_head,
+                    k: k_head,
+                    v: v_head,
+                    z: z_head,
+                    out: out_head,
+                    tmp: &mut *tmp,
+                    a_value: a[r * value_heads + hv],
+                    b_value: b[r * value_heads + hv],
+                    a_exp,
+                    dt_bias: dt,
                     head_key_dim,
                     head_value_dim,
-                    decay,
-                    beta,
+                    norm: norm_values,
+                    eps,
+                    output_gate,
                     scale,
-                );
-                norm_and_gate_head(out_head, tmp, z_head, norm_values, eps, output_gate);
+                });
             }
         });
 

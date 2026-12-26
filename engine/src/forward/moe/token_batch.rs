@@ -37,16 +37,14 @@ thread_local! {
     pub(crate) static NVFP4_X_SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-pub(crate) fn route_moe_token(
+/// Runs the block's router selection over one row of logits, filling `indices`
+/// and `weights`.
+pub(crate) fn select_moe_experts(
     block: &MoELayer,
-    x: &[f32],
     logits: &mut [f32],
     indices: &mut [usize],
     weights: &mut [f32],
-    quant_q16: &mut [i16],
-    quant_scales: &mut [f32],
 ) -> Result<(), ForwardError> {
-    matvec(logits, &block.router, x, quant_q16, quant_scales)?;
     select_routed_experts(
         logits,
         &block.expert_bias.values,
@@ -58,6 +56,19 @@ pub(crate) fn route_moe_token(
         weights,
     )
     .map_err(|message| shape_error("moe router", &message))
+}
+
+pub(crate) fn route_moe_token(
+    block: &MoELayer,
+    x: &[f32],
+    logits: &mut [f32],
+    indices: &mut [usize],
+    weights: &mut [f32],
+    quant_q16: &mut [i16],
+    quant_scales: &mut [f32],
+) -> Result<(), ForwardError> {
+    matvec(logits, &block.router, x, quant_q16, quant_scales)?;
+    select_moe_experts(block, logits, indices, weights)
 }
 
 pub(crate) fn check_native_moe_shapes(
@@ -494,6 +505,22 @@ pub(crate) fn moe_fused_quant_slots(
     })
 }
 
+/// Applies the routed activation to one slot's `act.len()` units, reading each
+/// unit's gate and up from `gate_up` ordered by `rows`.
+#[inline]
+pub(crate) fn activate_gate_up_units(
+    act: &mut [f32],
+    gate_up: &[f32],
+    width: usize,
+    rows: StackedRows,
+    activation: MoEActivation,
+) {
+    for (unit, value) in act.iter_mut().enumerate() {
+        let (gate, up) = rows.gate_up_index(unit, width);
+        *value = activated(gate_up[gate], gate_up[up], activation);
+    }
+}
+
 #[inline]
 pub(crate) fn activate_single_slot(
     act: &mut [f32],
@@ -502,15 +529,7 @@ pub(crate) fn activate_single_slot(
     rows: StackedRows,
     activation: MoEActivation,
 ) {
-    if rows == StackedRows::Halves {
-        for (unit, value) in act.iter_mut().enumerate() {
-            *value = activated(gu[unit], gu[width + unit], activation);
-        }
-    } else {
-        for (unit, value) in act.iter_mut().enumerate() {
-            *value = activated(gu[2 * unit], gu[2 * unit + 1], activation);
-        }
-    }
+    activate_gate_up_units(act, gu, width, rows, activation);
 }
 
 /// Units of interleaved gate/up rows one worker takes in [`activate_slots`].
@@ -537,9 +556,7 @@ pub(crate) fn activate_slots(
 ) {
     if rows == StackedRows::Halves {
         let activate = |(act, gu): (&mut [f32], &[f32])| {
-            for (unit, value) in act.iter_mut().enumerate() {
-                *value = activated(gu[unit], gu[width + unit], activation);
-            }
+            activate_gate_up_units(act, gu, width, rows, activation);
         };
         if act.len() >= ACTIVATION_MIN_PARALLEL {
             parallel::init();
@@ -558,16 +575,12 @@ pub(crate) fn activate_slots(
         act.par_chunks_mut(ACTIVATION_CHUNK)
             .zip(gate_up.par_chunks(2 * ACTIVATION_CHUNK))
             .for_each(|(act, gate_up)| {
-                for (unit, value) in act.iter_mut().enumerate() {
-                    *value = activated(gate_up[2 * unit], gate_up[2 * unit + 1], activation);
-                }
+                activate_gate_up_units(act, gate_up, width, rows, activation);
             });
         return;
     }
     for (slot, act) in act.chunks_mut(width).enumerate() {
         let gu = &gate_up[slot * 2 * width..(slot + 1) * 2 * width];
-        for (unit, value) in act.iter_mut().enumerate() {
-            *value = activated(gu[2 * unit], gu[2 * unit + 1], activation);
-        }
+        activate_gate_up_units(act, gu, width, rows, activation);
     }
 }

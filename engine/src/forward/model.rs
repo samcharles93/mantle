@@ -421,18 +421,25 @@ impl Model {
         crate::prefill::prefill_capturing_streams(self, tokens)
     }
 
-    pub(crate) fn forward_block_capturing_streams(
+    /// Run a speculative block from the current position, snapshotting the
+    /// state that moving the position back cannot undo, and hold the block for
+    /// [`Self::commit_block`]. `None` when the block does not fit the context.
+    fn run_pending_block<T>(
         &mut self,
         tokens: &[i32],
-    ) -> Option<Result<BlockWithStreams, ForwardError>> {
+        run: impl FnOnce(&mut Self, &[i32]) -> Result<T, ForwardError>,
+    ) -> Option<Result<T, ForwardError>> {
         if tokens.is_empty() || tokens.len() > self.max_context().saturating_sub(self.pos) {
             return None;
         }
         self.pending_block = None;
+        // Moving the position back undoes KV writes, because later stores
+        // overwrite them. It cannot undo a recurrent update or a ring row
+        // overwritten inside the window, so those are copied first.
         let before = self.needs_checkpoint().then(|| self.snapshot());
         let start = self.pos;
-        let (rows, streams) = match crate::prefill::forward_tokens_capturing_streams(self, tokens) {
-            Ok(pair) => pair,
+        let outputs = match run(self, tokens) {
+            Ok(outputs) => outputs,
             Err(err) => return Some(Err(err)),
         };
         self.pending_block = Some(PendingBlock {
@@ -440,7 +447,14 @@ impl Model {
             tokens: tokens.to_vec(),
             before,
         });
-        Some(Ok((rows, streams)))
+        Some(Ok(outputs))
+    }
+
+    pub(crate) fn forward_block_capturing_streams(
+        &mut self,
+        tokens: &[i32],
+    ) -> Option<Result<BlockWithStreams, ForwardError>> {
+        self.run_pending_block(tokens, crate::prefill::forward_tokens_capturing_streams)
     }
 
     /// Lowers the context limit; never raises it. The caches grow in pages as
@@ -636,15 +650,15 @@ impl Model {
     }
 
     fn restore_checkpoint(&mut self, idx: usize) -> usize {
-        let rope_delta = self.checkpoints[idx].rope_delta;
-        let multimodal_prefill_end = self.checkpoints[idx].multimodal_prefill_end;
-        let pos = restore_layers(&mut self.instance.layers, &self.checkpoints[idx]);
-        if let Some(lp) = &mut self.latent_loop {
-            lp.restore_gdp(&self.checkpoints[idx].latent_loop_gdp);
-        }
-        self.pos = pos;
-        self.rope_delta = rope_delta;
-        self.multimodal_prefill_end = multimodal_prefill_end;
+        restore_state(
+            &mut self.instance,
+            &mut self.latent_loop,
+            &mut self.pos,
+            &mut self.rope_delta,
+            &mut self.multimodal_prefill_end,
+            &self.checkpoints[idx],
+        );
+        let pos = self.pos;
         self.pending_block = None;
         self.checkpoints.truncate(idx + 1);
         if let Some(sc) = &mut self.specache {
@@ -720,28 +734,10 @@ impl Model {
     /// logits, keeping what [`Self::commit_block`] needs to keep any prefix.
     /// `None` when the block does not fit in the context.
     pub fn forward_block(&mut self, tokens: &[i32]) -> Option<Result<Vec<Vec<f32>>, ForwardError>> {
-        if self.latent_loop.is_some()
-            || tokens.is_empty()
-            || tokens.len() > self.max_context().saturating_sub(self.pos)
-        {
+        if self.latent_loop.is_some() {
             return None;
         }
-        self.pending_block = None;
-        // Moving the position back undoes KV writes, because later stores
-        // overwrite them. It cannot undo a recurrent update or a ring row
-        // overwritten inside the window, so those are copied first.
-        let before = self.needs_checkpoint().then(|| self.snapshot());
-        let start = self.pos;
-        let rows = match self.forward_tokens(tokens) {
-            Ok(rows) => rows,
-            Err(err) => return Some(Err(err)),
-        };
-        self.pending_block = Some(PendingBlock {
-            start,
-            tokens: tokens.to_vec(),
-            before,
-        });
-        Some(Ok(rows))
+        self.run_pending_block(tokens, Self::forward_tokens)
     }
 
     /// Keep the first `keep` tokens of the last [`Self::forward_block`], so
@@ -774,10 +770,14 @@ impl Model {
         match &block.before {
             None => self.pos = block.start + keep,
             Some(before) => {
-                self.pos = restore_layers(&mut self.instance.layers, before);
-                if let Some(lp) = &mut self.latent_loop {
-                    lp.restore_gdp(&before.latent_loop_gdp);
-                }
+                restore_state(
+                    &mut self.instance,
+                    &mut self.latent_loop,
+                    &mut self.pos,
+                    &mut self.rope_delta,
+                    &mut self.multimodal_prefill_end,
+                    before,
+                );
                 if keep > 0 {
                     self.prefill(&block.tokens[..keep])?;
                 }
@@ -785,6 +785,25 @@ impl Model {
         }
         Ok(())
     }
+}
+
+/// Copy `ckpt`'s layer, latent-loop and position state back into the model
+/// fields.
+fn restore_state(
+    instance: &mut Instance,
+    latent_loop: &mut Option<LatentLoopState>,
+    pos: &mut usize,
+    rope_delta: &mut isize,
+    multimodal_prefill_end: &mut usize,
+    ckpt: &CpuCheckpoint,
+) {
+    let restored = restore_layers(&mut instance.layers, ckpt);
+    if let Some(lp) = latent_loop {
+        lp.restore_gdp(&ckpt.latent_loop_gdp);
+    }
+    *pos = restored;
+    *rope_delta = ckpt.rope_delta;
+    *multimodal_prefill_end = ckpt.multimodal_prefill_end;
 }
 
 impl crate::generate::Model for Model {

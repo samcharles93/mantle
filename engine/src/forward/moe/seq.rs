@@ -1,7 +1,8 @@
 //! Chunked and grouped MoE sequence evaluation.
 
 use super::{
-    MoeScratch, check_native_moe_shapes, moe_block, moe_scratch_widths, native_expert_matmat_rows,
+    MoeScratch, activate_gate_up_units, check_native_moe_shapes, moe_block, moe_scratch_widths,
+    native_expert_matmat_rows, select_moe_experts,
 };
 use crate::forward::{ForwardError, activated, quant_blocks_of, shape_error};
 
@@ -10,7 +11,6 @@ use mantle_kernels::gemm::quant::{
     matmat_quant_rows_serial,
 };
 use mantle_kernels::parallel;
-use mantle_ops::routing::select_routed_experts;
 use mcf::DType;
 use rayon::prelude::*;
 
@@ -459,17 +459,12 @@ pub(crate) fn route_moe_seq(
     let mut weights = vec![0.0f32; limit.max(1)];
     let mut selections: Vec<(usize, usize, f32)> = Vec::with_capacity(seq * limit);
     for (position, row_logits) in all_logits.chunks_exact_mut(experts).enumerate() {
-        select_routed_experts(
+        select_moe_experts(
+            block,
             row_logits,
-            &block.expert_bias.values,
-            block.top_k,
-            block.route_scale,
-            block.norm_eps,
-            block.router_score,
             &mut indices[..limit],
             &mut weights[..limit],
-        )
-        .map_err(|message| shape_error("moe router", &message))?;
+        )?;
         for slot in 0..limit {
             let (expert, weight) = (indices[slot], weights[slot]);
             if weight != 0.0 && expert < experts {
@@ -541,12 +536,13 @@ pub(crate) fn activate_stacked_gate_up(
 ) {
     let gu_rows = 2 * width;
     for slot in 0..slots {
-        let gu_row = &gate_up[slot * gu_rows..(slot + 1) * gu_rows];
-        let act_row = &mut act[slot * width..(slot + 1) * width];
-        for (unit, value) in act_row.iter_mut().enumerate() {
-            let (g, u) = rows_order.gate_up_index(unit, width);
-            *value = activated(gu_row[g], gu_row[u], activation);
-        }
+        activate_gate_up_units(
+            &mut act[slot * width..(slot + 1) * width],
+            &gate_up[slot * gu_rows..(slot + 1) * gu_rows],
+            width,
+            rows_order,
+            activation,
+        );
     }
 }
 
