@@ -861,7 +861,7 @@ fn raw_and_cached_weights(
     let cached_weight = Weight::Quant {
         name: tensor_name,
         mat: raw_mat,
-        cache: built.clone(),
+        cache: std::sync::Arc::new(built.clone()),
     };
     (raw_weight, cached_weight, built)
 }

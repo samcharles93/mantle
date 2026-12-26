@@ -45,13 +45,13 @@ pub enum Weight {
     Quant {
         name: String,
         mat: Mat,
-        cache: BuiltQuantCache,
+        cache: Arc<BuiltQuantCache>,
     },
     /// Packed 4-bit payload with the load-time 8-row interleaved repack built.
     Packed4 {
         name: String,
         mat: Mat,
-        packed: BuiltPacked4x8,
+        packed: Arc<BuiltPacked4x8>,
     },
     /// Quantized payload used as-is: no cache and no repack was built (for
     /// example a k4 embedding loaded with `allowRepack == false`).
@@ -130,7 +130,21 @@ impl Weight {
         }
     }
 
+    pub fn quant_cache_arc(&self) -> Option<&Arc<BuiltQuantCache>> {
+        match self {
+            Self::Quant { cache, .. } => Some(cache),
+            _ => None,
+        }
+    }
+
     pub fn packed4(&self) -> Option<&BuiltPacked4x8> {
+        match self {
+            Self::Packed4 { packed, .. } => Some(packed),
+            _ => None,
+        }
+    }
+
+    pub fn packed4_arc(&self) -> Option<&Arc<BuiltPacked4x8>> {
         match self {
             Self::Packed4 { packed, .. } => Some(packed),
             _ => None,

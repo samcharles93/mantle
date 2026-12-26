@@ -34,7 +34,7 @@ use mcf::{DType, SectionType};
 
 use crate::audio;
 use crate::kv::{AttnCache, KvDtype};
-use crate::model::{Mat, ModelError, ModelFile, NativeExpertMat, element_size};
+use crate::model::{Mat, ModelError, ModelFile, NativeExpertMat, QuantCacheKey, element_size};
 use crate::runtime::{
     AffineScaleBias, CcaLayer, ConvKernel, EdaRouter, GdpLayer, HeadInput, Instance,
     LatentLoopConfig, LatentLoopWeights, Layer, LinearBias, LoadedVec, LoopConditionerWeights,
@@ -5235,7 +5235,15 @@ pub(crate) fn load_mat(
     opts: &LoadOptions,
 ) -> Result<Weight, LoadError> {
     let mat = load_validated_mat(model, name)?;
-    weight_from_mat(name, mat, allow_repack, opts)
+    let key = model.tensor(name).map(|entry| QuantCacheKey {
+        shard: entry.shard,
+        offset: entry.offset,
+        len: entry.len,
+        dtype: mat.dtype,
+        rows: mat.rows,
+        cols: mat.cols,
+    });
+    weight_from_mat_with_pool(name, mat, allow_repack, opts, key.map(|k| (model, k)))
 }
 
 pub(crate) fn load_conv_as_mat(
@@ -5260,6 +5268,16 @@ pub fn weight_from_mat(
     allow_repack: bool,
     opts: &LoadOptions,
 ) -> Result<Weight, LoadError> {
+    weight_from_mat_with_pool(name, mat, allow_repack, opts, None)
+}
+
+fn weight_from_mat_with_pool(
+    name: &str,
+    mat: Mat,
+    allow_repack: bool,
+    opts: &LoadOptions,
+    pool: Option<(&ModelFile, QuantCacheKey)>,
+) -> Result<Weight, LoadError> {
     let (rows, cols) = (mat.rows, mat.cols);
     match mat.dtype {
         DType::F32 | DType::BF16 | DType::F16 => Ok(Weight::Dense {
@@ -5281,20 +5299,32 @@ pub fn weight_from_mat(
                         "{name}: UQ codebook quant cache is outside this unit"
                     )));
                 }
-                let cache = build_quant_cache(&quant).map_err(|message| LoadError::Quant {
-                    name: name.to_string(),
-                    message,
-                })?;
+                let build = || {
+                    build_quant_cache(&quant).map_err(|message| LoadError::Quant {
+                        name: name.to_string(),
+                        message,
+                    })
+                };
+                let cache = match pool {
+                    Some((model, key)) => model.shared_quant_cache(key, build)?,
+                    None => Arc::new(build()?),
+                };
                 Ok(Weight::Quant {
                     name: name.to_string(),
                     mat,
                     cache,
                 })
             } else if allow_repack && packed4x8_wanted(other, rows, cols, opts) {
-                let packed = build_packed4x8(&quant).map_err(|message| LoadError::Quant {
-                    name: name.to_string(),
-                    message,
-                })?;
+                let build = || {
+                    build_packed4x8(&quant).map_err(|message| LoadError::Quant {
+                        name: name.to_string(),
+                        message,
+                    })
+                };
+                let packed = match pool {
+                    Some((model, key)) => model.shared_packed4(key, build)?,
+                    None => Arc::new(build()?),
+                };
                 Ok(Weight::Packed4 {
                     name: name.to_string(),
                     mat,
@@ -6429,6 +6459,137 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("no MTP head"), "{msg}");
         assert!(!msg.contains("inkling2_loop"), "{msg}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aliased_quant_tensors_share_cache_and_packed4_via_arc() {
+        let dir = std::env::temp_dir().join(format!(
+            "mantle-alias-quant-cache-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("alias.mcf");
+
+        let rows = 8usize;
+        let cols = 64usize;
+        let q8_len =
+            usize::try_from(mcf::quant_payload_size(&[rows as u64, cols as u64], DType::Q8).unwrap())
+                .unwrap();
+        let k4_len =
+            usize::try_from(mcf::quant_payload_size(&[rows as u64, cols as u64], DType::K4).unwrap())
+                .unwrap();
+        let q8_a = vec![0x11u8; q8_len];
+        let q8_b = vec![0x22u8; q8_len];
+        let k4_a = vec![0x33u8; k4_len];
+        let k4_b = vec![0x44u8; k4_len];
+
+        let mut w = mcf::Writer::new(std::fs::File::create(&path).unwrap()).unwrap();
+        w.add_flags(mcf::FLAG_TENSOR_DATA_ALIGNED64).unwrap();
+        let mut td = w.begin_section(SectionType::TENSOR_DATA, 1).unwrap();
+        td.align(64).unwrap();
+        let q8_a_off = td.current_abs_offset().unwrap();
+        td.write_all(&q8_a).unwrap();
+        td.align(64).unwrap();
+        let q8_b_off = td.current_abs_offset().unwrap();
+        td.write_all(&q8_b).unwrap();
+        td.align(64).unwrap();
+        let k4_a_off = td.current_abs_offset().unwrap();
+        td.write_all(&k4_a).unwrap();
+        td.align(64).unwrap();
+        let k4_b_off = td.current_abs_offset().unwrap();
+        td.write_all(&k4_b).unwrap();
+        td.end().unwrap();
+
+        let idx = mcf::encode_tensor_index_section(&[
+            mcf::TensorIndexRecord {
+                name: "l0.q8".to_string(),
+                dtype: DType::Q8,
+                shape: vec![rows as u64, cols as u64],
+                shard_index: 0,
+                data_off: q8_a_off,
+                data_size: q8_len as u64,
+            },
+            mcf::TensorIndexRecord {
+                name: "l1.q8".to_string(),
+                dtype: DType::Q8,
+                shape: vec![rows as u64, cols as u64],
+                shard_index: 0,
+                data_off: q8_a_off,
+                data_size: q8_len as u64,
+            },
+            mcf::TensorIndexRecord {
+                name: "l2.q8".to_string(),
+                dtype: DType::Q8,
+                shape: vec![rows as u64, cols as u64],
+                shard_index: 0,
+                data_off: q8_b_off,
+                data_size: q8_len as u64,
+            },
+            mcf::TensorIndexRecord {
+                name: "l0.k4".to_string(),
+                dtype: DType::K4,
+                shape: vec![rows as u64, cols as u64],
+                shard_index: 0,
+                data_off: k4_a_off,
+                data_size: k4_len as u64,
+            },
+            mcf::TensorIndexRecord {
+                name: "l1.k4".to_string(),
+                dtype: DType::K4,
+                shape: vec![rows as u64, cols as u64],
+                shard_index: 0,
+                data_off: k4_a_off,
+                data_size: k4_len as u64,
+            },
+            mcf::TensorIndexRecord {
+                name: "l2.k4".to_string(),
+                dtype: DType::K4,
+                shape: vec![rows as u64, cols as u64],
+                shard_index: 0,
+                data_off: k4_b_off,
+                data_size: k4_len as u64,
+            },
+        ])
+        .unwrap();
+        w.write_section(SectionType::TENSOR_INDEX, mcf::TENSOR_INDEX_VERSION, &idx)
+            .unwrap();
+        w.finalise().unwrap();
+
+        let file = mcf::File::map(&path).unwrap();
+        let model = ModelFile::from_mcf(&file).unwrap();
+        let opts = LoadOptions {
+            build_quant_cache: true,
+            cache_q8: true,
+            ..LoadOptions::default()
+        };
+
+        let w0 = load_mat(&model, "l0.q8", true, &opts).unwrap();
+        let w1 = load_mat(&model, "l1.q8", true, &opts).unwrap();
+        let w2 = load_mat(&model, "l2.q8", true, &opts).unwrap();
+        assert!(Arc::ptr_eq(
+            w0.quant_cache_arc().expect("w0 cache"),
+            w1.quant_cache_arc().expect("w1 cache"),
+        ));
+        assert!(!Arc::ptr_eq(
+            w0.quant_cache_arc().expect("w0 cache"),
+            w2.quant_cache_arc().expect("w2 cache"),
+        ));
+
+        if cpu::features().avx2 {
+            let p0 = load_mat(&model, "l0.k4", true, &opts).unwrap();
+            let p1 = load_mat(&model, "l1.k4", true, &opts).unwrap();
+            let p2 = load_mat(&model, "l2.k4", true, &opts).unwrap();
+            assert!(Arc::ptr_eq(
+                p0.packed4_arc().expect("p0 packed4"),
+                p1.packed4_arc().expect("p1 packed4"),
+            ));
+            assert!(!Arc::ptr_eq(
+                p0.packed4_arc().expect("p0 packed4"),
+                p2.packed4_arc().expect("p2 packed4"),
+            ));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

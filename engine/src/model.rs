@@ -8,9 +8,10 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use mantle_kernels::gemm::layout::{Family, quant_layout};
+use mantle_kernels::gemm::quant::{BuiltPacked4x8, BuiltQuantCache};
 use mcf::{
     ContainerSet, DType, File, Section, SectionType, TQ_SUPER_BYTES, TensorIndex, tc_block_bytes,
 };
@@ -94,6 +95,24 @@ pub struct MatRef<'a> {
 }
 
 /// A mapped model container (single-file or split set) and its tensor table.
+/// Key for deduplicating built quant caches across aliased tensor entries that
+/// reference the same payload slice in a container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct QuantCacheKey {
+    pub shard: u32,
+    pub offset: u64,
+    pub len: u64,
+    pub dtype: DType,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+#[derive(Default)]
+struct QuantCachePool {
+    quant: HashMap<QuantCacheKey, Arc<BuiltQuantCache>>,
+    packed4: HashMap<QuantCacheKey, Arc<BuiltPacked4x8>>,
+}
+
 pub struct ModelFile {
     mappings: Vec<Arc<Mmap>>,
     tensors: Vec<TensorEntry>,
@@ -103,6 +122,9 @@ pub struct ModelFile {
     /// The primary shard's section directory, so a caller can read a resource
     /// section (the processor config, for one) without opening the container a second time.
     sections: Vec<Section>,
+    /// Load-time pool sharing built quant caches across aliased tensors with
+    /// identical `(shard, offset, len, dtype, rows, cols)`.
+    quant_pool: Mutex<QuantCachePool>,
 }
 
 /// Where a matrix payload lives.
@@ -905,7 +927,40 @@ impl ModelFile {
             by_name,
             data_sections,
             sections: primary.sections().to_vec(),
+            quant_pool: Mutex::new(QuantCachePool::default()),
         })
+    }
+
+    pub(crate) fn shared_quant_cache<E>(
+        &self,
+        key: QuantCacheKey,
+        build: impl FnOnce() -> Result<BuiltQuantCache, E>,
+    ) -> Result<Arc<BuiltQuantCache>, E> {
+        {
+            let pool = self.quant_pool.lock().expect("quant cache pool poisoned");
+            if let Some(existing) = pool.quant.get(&key) {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        let built = Arc::new(build()?);
+        let mut pool = self.quant_pool.lock().expect("quant cache pool poisoned");
+        Ok(Arc::clone(pool.quant.entry(key).or_insert(built)))
+    }
+
+    pub(crate) fn shared_packed4<E>(
+        &self,
+        key: QuantCacheKey,
+        build: impl FnOnce() -> Result<BuiltPacked4x8, E>,
+    ) -> Result<Arc<BuiltPacked4x8>, E> {
+        {
+            let pool = self.quant_pool.lock().expect("quant cache pool poisoned");
+            if let Some(existing) = pool.packed4.get(&key) {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        let built = Arc::new(build()?);
+        let mut pool = self.quant_pool.lock().expect("quant cache pool poisoned");
+        Ok(Arc::clone(pool.packed4.entry(key).or_insert(built)))
     }
 
     fn mapping_for(&self, entry: &TensorEntry) -> Result<&Arc<Mmap>, ModelError> {
