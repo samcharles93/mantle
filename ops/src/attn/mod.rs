@@ -265,35 +265,20 @@ fn run_group<const G: usize>(
     if let Some(kq8) = ctx.cache_kq8 {
         let k_scales = ctx.cache_kq8s.unwrap_or(&[]);
         let scale_slots = q8_row_scales(kv_stride);
-        // Eight positions per call, one per lane, so every dot keeps DotQ8's
-        // left-to-right order. Each block of the row is a separate dot because
-        // its scale applies before the sum, so a head accumulates one rounded
-        // `block sum * block scale` per block and multiplies by `ctx.scale`
-        // once at the end.
-        //
-        // shortcut: one kernel call per block per eight positions, re-paying the
-        // call overhead `head_dim / 32` times; fold the block scales into the
-        // dot kernel when decode attention is next rewritten.
+        let first_block = (kv_head * head_dim) / KV_Q8_BLOCK;
+        let first_offset = (kv_head * head_dim) % KV_Q8_BLOCK;
         let mut idx = 0usize;
         while idx + 8 <= win_len {
-            let mut acc = [[0.0f32; 8]; G];
-            for blk in q8_head_blocks(kv_head, head_dim) {
-                let rows: [&[i8]; 8] = std::array::from_fn(|j| {
-                    let off = row_of(cache_pos_of(idx + j)) + blk.lo;
-                    &kq8[off..off + (blk.hi - blk.lo)]
-                });
-                let qsub: [&[f32]; G] = std::array::from_fn(|i| &qs[i][blk.lo..blk.hi]);
-                let sums = simd::dot_q8_x8_group(&qsub, &rows);
-                let mut scale_row = [0.0f32; 8];
-                for (j, slot) in scale_row.iter_mut().enumerate() {
-                    *slot = k_scales[cache_pos_of(idx + j) * scale_slots + blk.block];
-                }
-                for (head_acc, lanes) in acc.iter_mut().zip(sums) {
-                    for j in 0..8 {
-                        head_acc[j] += lanes[j] * scale_row[j];
-                    }
-                }
-            }
+            let cache_pos: [usize; 8] = std::array::from_fn(|j| cache_pos_of(idx + j));
+            let rows: [&[i8]; 8] = std::array::from_fn(|j| {
+                let off = row_of(cache_pos[j]);
+                &kq8[off..off + head_dim]
+            });
+            let scales: [&[f32]; 8] = std::array::from_fn(|j| {
+                let base = cache_pos[j] * scale_slots + first_block;
+                &k_scales[base..]
+            });
+            let acc = simd::dot_q8_blocks_x8_group(&qs, &rows, &scales, first_offset);
             for (row, head_acc) in scores.chunks_exact_mut(win_len).zip(acc) {
                 for (slot, sum) in row[idx..idx + 8].iter_mut().zip(head_acc) {
                     *slot = sum * scale;
@@ -359,27 +344,20 @@ fn run_group<const G: usize>(
     if let Some(vq8) = ctx.cache_vq8 {
         let v_scales = ctx.cache_vq8s.unwrap_or(&[]);
         let scale_slots = q8_row_scales(kv_stride);
-        // shortcut: one accumulate call per block per head per position, so the
-        // call overhead is paid `head_dim / 32` times more than before; fold the
-        // block scales into the value accumulation when decode attention is next
-        // rewritten. Each output lane belongs to exactly one block, so its
-        // position order is unchanged.
+        let first_block = (kv_head * head_dim) / KV_Q8_BLOCK;
+        let first_offset = (kv_head * head_dim) % KV_Q8_BLOCK;
         for idx in 0..win_len {
             let cache_pos = cache_pos_of(idx);
             let base = row_of(cache_pos);
-            let p = probs(idx);
-            for blk in q8_head_blocks(kv_head, head_dim) {
-                let block_scale = v_scales[cache_pos * scale_slots + blk.block];
-                let vrow = &vq8[base + blk.lo..base + blk.hi];
-                for (i, head_out) in out.chunks_exact_mut(head_dim).enumerate() {
-                    simd::accumulate_scaled_q8(
-                        &mut head_out[blk.lo..blk.hi],
-                        p[i],
-                        block_scale,
-                        vrow,
-                    );
-                }
-            }
+            let scales = &v_scales[cache_pos * scale_slots + first_block..];
+            simd::accumulate_scaled_q8_blocks_group(
+                out,
+                head_dim,
+                &probs(idx),
+                scales,
+                first_offset,
+                &vq8[base..base + head_dim],
+            );
         }
     } else if let Some(v16) = ctx.cache_v16 {
         for idx in 0..win_len {

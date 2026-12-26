@@ -274,6 +274,63 @@ pub fn dot_q8_x8_group<const G: usize>(qs: &[&[f32]; G], rows: &[&[i8]; 8]) -> [
     qs.map(|q| dot_q8_x8_scalar(q, rows))
 }
 
+/// Whole-head block-scaled Q8 dot across `G` query heads and 8 KV positions,
+/// folding per-32-element block scales inside one kernel call.
+///
+/// `first_offset` is `(kv_head * head_dim) % block_size`, where `block_size` is
+/// `32` (`KV_Q8_BLOCK`). Each `scales[j]` slice starts at the first block
+/// covering the head for position `j` and must hold at least
+/// `(first_offset + head_dim).div_ceil(32)` elements.
+///
+/// Bit-identical to summing `dot_q8_x8_group(&qsub, &rows_sub)[i][j] *
+/// scales[j][blk]` across every 32-element block of the head.
+pub fn dot_q8_blocks_x8_group<const G: usize>(
+    qs: &[&[f32]; G],
+    rows: &[&[i8]; 8],
+    scales: &[&[f32]; 8],
+    first_offset: usize,
+) -> [[f32; 8]; G] {
+    const BLOCK: usize = 32;
+    let n = check_group(qs, usize::MAX, "dotQ8Blocks");
+    assert!(first_offset < BLOCK, "dotQ8Blocks: first_offset out of range");
+    let need_blocks = if n == 0 {
+        0
+    } else {
+        (first_offset + n).div_ceil(BLOCK)
+    };
+    for row in rows {
+        assert!(row.len() >= n, "dotQ8Blocks: row length mismatch");
+    }
+    for s in scales {
+        assert!(s.len() >= need_blocks, "dotQ8Blocks: scales too short");
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if features().avx2 {
+            // SAFETY: avx2 is detected and all row/scale lengths were checked above.
+            return unsafe { avx2::dot_q8_blocks_x8_group(qs, rows, scales, first_offset) };
+        }
+    }
+    let mut acc = [[0.0f32; 8]; G];
+    let mut d = 0usize;
+    let mut off = first_offset;
+    let mut blk = 0usize;
+    while d < n {
+        let len = (BLOCK - off).min(n - d);
+        let rows_sub: [&[i8]; 8] = std::array::from_fn(|j| &rows[j][d..d + len]);
+        for (head_acc, q) in acc.iter_mut().zip(qs) {
+            let lanes = dot_q8_x8_scalar(&q[d..d + len], &rows_sub);
+            for j in 0..8 {
+                head_acc[j] += lanes[j] * scales[j][blk];
+            }
+        }
+        d += len;
+        off = 0;
+        blk += 1;
+    }
+    acc
+}
+
 /// `out[d] += s * v[d]`.
 ///
 /// The result is per-lane identical to the scalar d-outer loop: each `out[d]`
@@ -422,6 +479,60 @@ pub fn accumulate_scaled_q8_group<const G: usize>(
     }
     for (row, &si) in out.chunks_exact_mut(head_dim.max(1)).zip(s) {
         accumulate_scaled_q8_scalar(row, si, scale, v);
+    }
+}
+
+/// Whole-head block-scaled Q8 value accumulation for `G` heads sharing one
+/// value row and its per-32-element `scales`, converting `v` once per 8 lanes
+/// across all `G` heads in a single call.
+///
+/// Bit-identical to calling `accumulate_scaled_q8` per block per head.
+pub fn accumulate_scaled_q8_blocks_group<const G: usize>(
+    out: &mut [f32],
+    head_dim: usize,
+    s: &[f32; G],
+    scales: &[f32],
+    first_offset: usize,
+    v: &[i8],
+) {
+    const BLOCK: usize = 32;
+    check_out_group::<G>(out, head_dim, v.len(), "accumulateScaledQ8Blocks");
+    assert!(
+        first_offset < BLOCK,
+        "accumulateScaledQ8Blocks: first_offset out of range"
+    );
+    let need_blocks = if head_dim == 0 {
+        0
+    } else {
+        (first_offset + head_dim).div_ceil(BLOCK)
+    };
+    assert!(
+        scales.len() >= need_blocks,
+        "accumulateScaledQ8Blocks: scales too short"
+    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        if features().avx2 {
+            // SAFETY: avx2 is detected and all lengths were checked above.
+            unsafe {
+                avx2::accumulate_scaled_q8_blocks_group(out, head_dim, s, scales, first_offset, v);
+            }
+            return;
+        }
+    }
+    let mut d = 0usize;
+    let mut off = first_offset;
+    let mut blk = 0usize;
+    while d < head_dim {
+        let len = (BLOCK - off).min(head_dim - d);
+        let block_scale = scales[blk];
+        let vsub = &v[d..d + len];
+        for (row, &si) in out.chunks_exact_mut(head_dim).zip(s) {
+            accumulate_scaled_q8_scalar(&mut row[d..d + len], si, block_scale, vsub);
+        }
+        d += len;
+        off = 0;
+        blk += 1;
     }
 }
 
@@ -686,6 +797,86 @@ mod avx2 {
         sums
     }
 
+    /// Whole-head block-scaled Q8 dot across `G` heads and 8 positions in one
+    /// AVX2 call. Caller: avx2 detected, lengths checked.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn dot_q8_blocks_x8_group<const G: usize>(
+        qs: &[&[f32]; G],
+        rows: &[&[i8]; 8],
+        scales: &[&[f32]; 8],
+        first_offset: usize,
+    ) -> [[f32; 8]; G] {
+        const BLOCK: usize = 32;
+        let n = qs[0].len();
+        let mut total = [_mm256_setzero_ps(); G];
+        let mut d = 0usize;
+        let mut off = first_offset;
+        let mut blk = 0usize;
+        while d < n {
+            let len = (BLOCK - off).min(n - d);
+            let hi = d + len;
+            let mut acc = [_mm256_setzero_ps(); G];
+            let mut k = d;
+            while k + 8 <= hi {
+                // SAFETY: every row is at least `n >= hi` long and `k + 8 <= hi`.
+                let c = unsafe {
+                    transpose8([
+                        q8x8_to_f32(rows[0].as_ptr().add(k)),
+                        q8x8_to_f32(rows[1].as_ptr().add(k)),
+                        q8x8_to_f32(rows[2].as_ptr().add(k)),
+                        q8x8_to_f32(rows[3].as_ptr().add(k)),
+                        q8x8_to_f32(rows[4].as_ptr().add(k)),
+                        q8x8_to_f32(rows[5].as_ptr().add(k)),
+                        q8x8_to_f32(rows[6].as_ptr().add(k)),
+                        q8x8_to_f32(rows[7].as_ptr().add(k)),
+                    ])
+                };
+                for (a, q) in acc.iter_mut().zip(qs) {
+                    for (&x, &col) in q[k..k + 8].iter().zip(&c) {
+                        *a = _mm256_add_ps(*a, _mm256_mul_ps(_mm256_set1_ps(x), col));
+                    }
+                }
+                k += 8;
+            }
+            if k < hi {
+                let mut lanes = [0.0f32; 8];
+                for (a, q) in acc.iter_mut().zip(qs) {
+                    // SAFETY: `lanes` holds eight f32 values.
+                    unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), *a) };
+                    for (sum, row) in lanes.iter_mut().zip(rows) {
+                        for (&x, &y) in q[k..hi].iter().zip(&row[k..hi]) {
+                            *sum += x * f32::from(y);
+                        }
+                    }
+                    // SAFETY: `lanes` holds eight f32 values.
+                    *a = unsafe { _mm256_loadu_ps(lanes.as_ptr()) };
+                }
+            }
+            let sv = _mm256_set_ps(
+                scales[7][blk],
+                scales[6][blk],
+                scales[5][blk],
+                scales[4][blk],
+                scales[3][blk],
+                scales[2][blk],
+                scales[1][blk],
+                scales[0][blk],
+            );
+            for (tot, block_sum) in total.iter_mut().zip(acc) {
+                *tot = _mm256_add_ps(*tot, _mm256_mul_ps(block_sum, sv));
+            }
+            d = hi;
+            off = 0;
+            blk += 1;
+        }
+        let mut out = [[0.0f32; 8]; G];
+        for (dst, tot) in out.iter_mut().zip(total) {
+            // SAFETY: `dst` holds exactly eight f32 values.
+            unsafe { _mm256_storeu_ps(dst.as_mut_ptr(), tot) };
+        }
+        out
+    }
+
     /// Shared body of the grouped value accumulations: for each eight-wide
     /// block, `term(x, i)` turns the converted value lanes `x` into head `i`'s
     /// product and it is added to that head's row; `tail(row, i, d)` finishes
@@ -834,6 +1025,55 @@ mod avx2 {
                 |x, i| _mm256_mul_ps(_mm256_mul_ps(sv[i], x), kv),
                 |row, i, d| super::accumulate_scaled_q8_scalar(row, s[i], scale, &v[d..]),
             )
+        }
+    }
+
+    /// Whole-head block-scaled Q8 value accumulation across `G` heads in one
+    /// AVX2 call. Caller: avx2 detected, lengths checked.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn accumulate_scaled_q8_blocks_group<const G: usize>(
+        out: &mut [f32],
+        head_dim: usize,
+        s: &[f32; G],
+        scales: &[f32],
+        first_offset: usize,
+        v: &[i8],
+    ) {
+        const BLOCK: usize = 32;
+        let mut sv = [_mm256_setzero_ps(); G];
+        for (dst, &x) in sv.iter_mut().zip(s) {
+            *dst = _mm256_set1_ps(x);
+        }
+        let mut d = 0usize;
+        let mut off = first_offset;
+        let mut blk = 0usize;
+        while d < head_dim {
+            let len = (BLOCK - off).min(head_dim - d);
+            let hi = d + len;
+            let scale = scales[blk];
+            let kv = _mm256_set1_ps(scale);
+            let mut k = d;
+            while k + 8 <= hi {
+                // SAFETY: `v` is at least `head_dim >= hi` long and `k + 8 <= hi`.
+                let x = unsafe { q8x8_to_f32(v.as_ptr().add(k)) };
+                for i in 0..G {
+                    // SAFETY: `i * head_dim + k + 8 <= G * head_dim == out.len()`.
+                    unsafe {
+                        let p = out.as_mut_ptr().add(i * head_dim + k);
+                        let term = _mm256_mul_ps(_mm256_mul_ps(sv[i], x), kv);
+                        _mm256_storeu_ps(p, _mm256_add_ps(_mm256_loadu_ps(p), term));
+                    }
+                }
+                k += 8;
+            }
+            if k < hi {
+                for (i, row) in out.chunks_exact_mut(head_dim).enumerate() {
+                    super::accumulate_scaled_q8_scalar(&mut row[k..hi], s[i], scale, &v[k..hi]);
+                }
+            }
+            d = hi;
+            off = 0;
+            blk += 1;
         }
     }
 }
@@ -1208,5 +1448,97 @@ mod tests {
         check_f16c_kernels::<2>();
         check_f16c_kernels::<3>();
         check_f16c_kernels::<4>();
+    }
+
+    #[test]
+    fn q8_block_folded_kernels_match_per_block_calls_bit_for_bit() {
+        for &(head_dim, first_offset) in &[(128usize, 0usize), (64, 0), (45, 13), (37, 29)] {
+            let qv = queries::<4>(head_dim, 97 + head_dim as u32);
+            let qs: [&[f32]; 4] = std::array::from_fn(|i| qv[i].as_slice());
+            let wrong_qv = queries::<4>(head_dim, 313 + head_dim as u32);
+            let wrong_qs: [&[f32]; 4] = std::array::from_fn(|i| wrong_qv[i].as_slice());
+            let row_vecs: [Vec<i8>; 8] = std::array::from_fn(|j| {
+                (0..head_dim)
+                    .map(|d| (((j * 31 + d * 17) % 241) as i32 - 120) as i8)
+                    .collect()
+            });
+            let rows: [&[i8]; 8] = std::array::from_fn(|j| row_vecs[j].as_slice());
+            let n_blocks = (first_offset + head_dim).div_ceil(32);
+            let scale_vecs: [Vec<f32>; 8] = std::array::from_fn(|j| {
+                (0..n_blocks)
+                    .map(|b| 0.01 * ((j * 7 + b * 3 + 1) as f32))
+                    .collect()
+            });
+            let scales: [&[f32]; 8] = std::array::from_fn(|j| scale_vecs[j].as_slice());
+
+            let got = dot_q8_blocks_x8_group(&qs, &rows, &scales, first_offset);
+            let wrong = dot_q8_blocks_x8_group(&wrong_qs, &rows, &scales, first_offset);
+            let mut expected = [[0.0f32; 8]; 4];
+            let mut d = 0usize;
+            let mut off = first_offset;
+            let mut blk = 0usize;
+            while d < head_dim {
+                let len = (32 - off).min(head_dim - d);
+                let qsub: [&[f32]; 4] = std::array::from_fn(|i| &qs[i][d..d + len]);
+                let rsub: [&[i8]; 8] = std::array::from_fn(|j| &rows[j][d..d + len]);
+                let sums = dot_q8_x8_group(&qsub, &rsub);
+                for (head_acc, lanes) in expected.iter_mut().zip(sums) {
+                    for j in 0..8 {
+                        head_acc[j] += lanes[j] * scales[j][blk];
+                    }
+                }
+                d += len;
+                off = 0;
+                blk += 1;
+            }
+            for i in 0..4 {
+                for j in 0..8 {
+                    assert_eq!(
+                        got[i][j].to_bits(),
+                        expected[i][j].to_bits(),
+                        "dot_q8_blocks mismatch hd={head_dim} off={first_offset} ({i},{j})"
+                    );
+                }
+            }
+            let wrong_diff = got
+                .iter()
+                .flatten()
+                .zip(wrong.iter().flatten())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(wrong_diff > 1e-2, "wrong query must diverge: {wrong_diff}");
+
+            // Value accumulation check.
+            let probs = [0.4f32, 0.25, 0.2, 0.15];
+            let init = wide_f32(4 * head_dim, 55);
+            let mut out_folded = init.clone();
+            let mut out_ref = init;
+            accumulate_scaled_q8_blocks_group(
+                &mut out_folded,
+                head_dim,
+                &probs,
+                &scale_vecs[0],
+                first_offset,
+                &row_vecs[0],
+            );
+            let mut d = 0usize;
+            let mut off = first_offset;
+            let mut blk = 0usize;
+            while d < head_dim {
+                let len = (32 - off).min(head_dim - d);
+                let sc = scale_vecs[0][blk];
+                for (i, row) in out_ref.chunks_exact_mut(head_dim).enumerate() {
+                    accumulate_scaled_q8(&mut row[d..d + len], probs[i], sc, &row_vecs[0][d..d + len]);
+                }
+                d += len;
+                off = 0;
+                blk += 1;
+            }
+            assert_eq!(
+                out_folded.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                out_ref.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "accumulate_scaled_q8_blocks mismatch hd={head_dim} off={first_offset}"
+            );
+        }
     }
 }
