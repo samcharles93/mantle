@@ -406,4 +406,43 @@ int mantleCudaMoERouterF32(
         idxOut, weightsOut, stream);
 }
 
+__global__ void mask_resident_weights_kernel(
+    int* __restrict__ indices,
+    float* __restrict__ weights,
+    const unsigned char* __restrict__ residentMask,
+    int numExperts,
+    int totalSlots
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= totalSlots) {
+        return;
+    }
+    int e = indices[i];
+    if (e >= 0 && e < numExperts && residentMask[e] != 0) {
+        return;
+    }
+    indices[i] = 0;
+    weights[i] = 0.0f;
+}
+
+int mantleCudaMaskResidentWeights(
+    int* indices,
+    float* weights,
+    const unsigned char* residentMask,
+    int numExperts,
+    int totalSlots,
+    cudaStream_t stream
+) {
+    if (totalSlots <= 0) {
+        return cudaSuccess;
+    }
+    if (numExperts <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    int blocks = (totalSlots + 31) / 32;
+    mask_resident_weights_kernel<<<static_cast<unsigned>(blocks), 32, 0, stream>>>(
+        indices, weights, residentMask, numExperts, totalSlots);
+    return cudaGetLastError();
+}
+
 } // extern "C"

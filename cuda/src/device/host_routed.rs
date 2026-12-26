@@ -2,8 +2,9 @@
 
 use super::*;
 use crate::moe::{
-    HostExpertSplit, SplitRates, TableExpertPool, TableGateUpLayout, TableRoutedScratch,
-    route_single_token, routed_table_ffn_batch_pooled, routed_table_ffn_prerouted,
+    HostExpertSplit, SMALL_BATCH_DIRECT_MAX, SplitRates, TableExpertPool, TableGateUpLayout,
+    TableRoutedScratch, route_single_token, route_table_batch_into_pinned,
+    routed_table_ffn_batch_masked, routed_table_ffn_batch_pooled, routed_table_ffn_prerouted,
     table_mat_regions,
 };
 use mantle_engine::runtime::{MoEExperts, StackedMat, StackedRows};
@@ -105,7 +106,26 @@ impl HotSetTracker {
             let hot = self.select_hot();
             return (!hot.is_empty()).then_some(hot);
         }
-        if self.cooldown_remaining > 0 || self.cap == 0 {
+        if self.cap == 0 {
+            return None;
+        }
+        // Empty pool slots need no eviction and cannot thrash: fill them
+        // immediately from newly routed experts without waiting on cooldown.
+        if self.resident_hot.len() < self.cap {
+            let mut next = self.resident_hot.clone();
+            let mut added = false;
+            for &expert in routed_experts {
+                if next.len() >= self.cap {
+                    break;
+                }
+                if expert < self.ema.len() && !next.contains(&expert) {
+                    next.push(expert);
+                    added = true;
+                }
+            }
+            return added.then_some(next);
+        }
+        if self.cooldown_remaining > 0 {
             return None;
         }
         let candidate = routed_experts
@@ -116,11 +136,6 @@ impl HotSetTracker {
         let cand_heat = self.ema[candidate];
         if cand_heat < MIGRATION_MIN_EMA {
             return None;
-        }
-        if self.resident_hot.len() < self.cap {
-            let mut next = self.resident_hot.clone();
-            next.push(candidate);
-            return Some(next);
         }
         let (coldest_slot, &coldest_expert) = self
             .resident_hot
@@ -140,7 +155,11 @@ impl HotSetTracker {
     pub(super) fn mark_uploaded(&mut self, hot: &[usize], is_migration: bool) {
         self.resident_hot.clear();
         self.resident_hot.extend_from_slice(hot);
-        self.cooldown_remaining = MIGRATION_COOLDOWN_STEPS;
+        self.cooldown_remaining = if self.resident_hot.len() >= self.cap {
+            MIGRATION_COOLDOWN_STEPS
+        } else {
+            0
+        };
         if is_migration {
             self.migrations += 1;
         }
@@ -237,10 +256,15 @@ pub(super) struct HostExpertPool {
     /// Rates a streamed batch splits its experts between the CPU and the
     /// pool with.
     pub(super) split_rates: SplitRates,
-    /// Preallocated single-token routing scratch (avoids per-layer heap allocs).
-    gpu_indices: Vec<i32>,
-    gpu_weights: Vec<f32>,
+    /// Preallocated single-token and small-batch routing scratch (avoids
+    /// per-layer heap allocations on the hot path).
     routed_hits: Vec<usize>,
+    batch_counts: Vec<u64>,
+    batch_cpu_indices: Vec<usize>,
+    batch_cpu_weights: Vec<f32>,
+    /// Whether the most recent decode step executed any CPU cold experts, used
+    /// to avoid pre-waking rayon workers on 100% GPU-hit layers.
+    last_had_cpu: bool,
 }
 
 impl HostExpertPool {
@@ -295,9 +319,11 @@ impl HostExpertPool {
             gpu_slots: 0,
             cpu_slots: 0,
             split_rates: SplitRates::MEASURED,
-            gpu_indices: vec![0; moe.top_k],
-            gpu_weights: vec![0.0; moe.top_k],
             routed_hits: Vec::with_capacity(moe.top_k),
+            batch_counts: vec![0; experts],
+            batch_cpu_indices: vec![0; SMALL_BATCH_DIRECT_MAX * moe.top_k],
+            batch_cpu_weights: vec![0.0; SMALL_BATCH_DIRECT_MAX * moe.top_k],
+            last_had_cpu: true,
         }))
     }
 
@@ -333,6 +359,7 @@ impl HostExpertPool {
     /// Updates `HotSetTracker` from a routed batch's per-expert slot counts and
     /// asynchronously pre-stages hot experts when a multi-token batch crosses
     /// the promotion threshold. Returns `true` when an upload is enqueued.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn prefetch_for_batch(
         &mut self,
         cuda: &Cuda,
@@ -866,9 +893,10 @@ impl HostRoutedFfn {
         Ok(())
     }
 
-    /// Runs one token with the expert pool: route on the device, run the
-    /// resident hot experts there, run the rest on the CPU, and add the two
-    /// partial results.
+    /// Runs one token with the expert pool: route on the device, mask cold
+    /// experts on the GPU and launch resident hot experts immediately (before
+    /// CPU sync so GPU work overlaps CPU dispatch), run any cold misses on CPU,
+    /// and add the partial result.
     fn run_pooled(
         &mut self,
         cuda: &Cuda,
@@ -914,6 +942,7 @@ impl HostRoutedFfn {
                 upload_hot_set(cuda, block, hidden, pool, &hot, false)?;
             }
         }
+        let run_gpu = pool.table.is_hot();
         let d2h_enq = host_moe::scope(host_moe::Phase::D2hEnqueue);
         norm.download_f32_into_pinned(cuda, pinned_in, hidden)?;
         let blas_opt = shared_ctx.map(|(blas, _)| blas);
@@ -950,50 +979,10 @@ impl HostRoutedFfn {
         } else {
             false
         };
-        drop(d2h_enq);
-        mantle_kernels::parallel::prewake_moe_pool();
-        {
-            let _wait = host_moe::scope(host_moe::Phase::D2hWait);
-            d2h_event.synchronize()?;
-        }
-        let _host_total = host_moe::scope(host_moe::Phase::HostTotal);
-        let staged = pinned_in.as_slice();
-        let run_gpu = pool.table.is_hot();
-        pool.gpu_indices.fill(0);
-        pool.gpu_weights.fill(0.0);
-        pool.routed_hits.clear();
-        let mut any_gpu = false;
-        let mut any_cpu = false;
-        for slot in 0..top_k {
-            let raw_idx = staged[hidden + top_k + slot].to_bits() as i32;
-            let weight = staged[hidden + slot];
-            let valid = raw_idx >= 0 && (raw_idx as usize) < experts && weight != 0.0;
-            let expert = usize::try_from(raw_idx).unwrap_or(0);
-            if valid {
-                pool.routed_hits.push(expert);
-            }
-            if valid && run_gpu && pool.table.is_resident(expert) {
-                pool.gpu_indices[slot] = expert as i32;
-                pool.gpu_weights[slot] = weight;
-                indices[slot] = 0;
-                weights[slot] = 0.0;
-                any_gpu = true;
-                pool.gpu_slots += 1;
-            } else {
-                indices[slot] = if valid { expert } else { 0 };
-                weights[slot] = if valid { weight } else { 0.0 };
-                any_cpu |= valid;
-                if valid {
-                    pool.cpu_slots += 1;
-                }
-            }
-        }
-        if any_gpu {
-            pool.scratch.upload_routing(
-                cuda,
-                &pool.gpu_indices[..top_k],
-                &pool.gpu_weights[..top_k],
-            )?;
+        if run_gpu {
+            let (_, scratch_indices, scratch_weights) = pool.scratch.routing_buffers();
+            pool.table
+                .mask_resident_routing(cuda, scratch_indices, scratch_weights, top_k)?;
             routed_table_ffn_prerouted(
                 cuda,
                 norm,
@@ -1006,7 +995,41 @@ impl HostRoutedFfn {
                 pre_quant,
             )?;
         }
-        let has_gpu_partial = any_gpu || has_gpu_shared;
+        drop(d2h_enq);
+        if !run_gpu || pool.last_had_cpu {
+            mantle_kernels::parallel::prewake_moe_pool();
+        }
+        {
+            let _wait = host_moe::scope(host_moe::Phase::D2hWait);
+            d2h_event.synchronize()?;
+        }
+        let _host_total = host_moe::scope(host_moe::Phase::HostTotal);
+        let staged = pinned_in.as_slice();
+        pool.routed_hits.clear();
+        let mut any_cpu = false;
+        for slot in 0..top_k {
+            let raw_idx = staged[hidden + top_k + slot].to_bits() as i32;
+            let weight = staged[hidden + slot];
+            let valid = raw_idx >= 0 && (raw_idx as usize) < experts && weight != 0.0;
+            let expert = usize::try_from(raw_idx).unwrap_or(0);
+            if valid {
+                pool.routed_hits.push(expert);
+            }
+            if valid && run_gpu && pool.table.is_resident(expert) {
+                indices[slot] = 0;
+                weights[slot] = 0.0;
+                pool.gpu_slots += 1;
+            } else {
+                indices[slot] = if valid { expert } else { 0 };
+                weights[slot] = if valid { weight } else { 0.0 };
+                any_cpu |= valid;
+                if valid {
+                    pool.cpu_slots += 1;
+                }
+            }
+        }
+        pool.last_had_cpu = any_cpu;
+        let has_gpu_partial = run_gpu || has_gpu_shared;
         let run_cpu = !has_gpu_partial || any_cpu;
         if run_cpu {
             let mut scratch = MoeScratch {
@@ -1059,8 +1082,9 @@ impl HostRoutedFfn {
     }
 
     /// Runs the routed block across `n` rows, streaming experts through the
-    /// device pool when `stream` is set and a pool exists; otherwise the CPU
-    /// path.
+    /// device pool when `stream` is set and a pool exists; on small non-stream
+    /// verify blocks (`--mtp` / `--lookup`) serves hot experts from the device
+    /// pool without evicting it; otherwise falls back to the CPU path.
     pub(super) fn run_batch_streamed(
         &mut self,
         gemm: &prefill::Gemm,
@@ -1070,7 +1094,21 @@ impl HostRoutedFfn {
         n: usize,
         stream: bool,
     ) -> Result<(), DeviceError> {
-        if !stream || self.pool.is_none() || n == 0 {
+        if n == 0 {
+            return Ok(());
+        }
+        if self.pool.is_none() {
+            return self.run_batch_with_shared(gemm, moe_scratch, norm, proj, n);
+        }
+        let is_hot = self.pool.as_ref().is_some_and(|p| p.table.is_hot());
+        // Serve small hot-pool batches (`n <= SMALL_BATCH_DIRECT_MAX`, e.g.
+        // `--mtp` / `--lookup` verify and partial-accept replays) from the
+        // resident pool without evicting it. Larger non-stream batches keep
+        // the batched CPU path (`run_batch_with_shared`).
+        if is_hot && n <= SMALL_BATCH_DIRECT_MAX {
+            return self.run_batch_pooled_hot(gemm, moe_scratch, norm, proj, n);
+        }
+        if !stream {
             return self.run_batch_with_shared(gemm, moe_scratch, norm, proj, n);
         }
         let hidden = self.hidden;
@@ -1135,7 +1173,265 @@ impl HostRoutedFfn {
             }
             counted
         };
-        pool.prefetch_for_batch(cuda, block, hidden, &counted, n)?;
+        // Record batch heat without uploading a hot set between prefill chunks:
+        // keeping `table.aligned = true` lets subsequent prefill chunks reuse
+        // already-resident aligned slots, and the first decode step uploads the
+        // hot set once (preserving any experts already in VRAM).
+        pool.tracker.clear_resident();
+        pool.tracker.record_batch(&counted, n);
+        Ok(())
+    }
+
+    /// Runs a small batch (`n <= SMALL_BATCH_DIRECT_MAX`) against a hot
+    /// resident expert pool without evicting or migrating it. Chunks down to
+    /// the scratch buffer's usable direct capacity, running one batched GPU
+    /// route + async D2H + GPU shared/hot launch overlapped with CPU cold
+    /// misses (one event sync per chunk, zero per-chunk heap allocations).
+    fn run_batch_pooled_hot(
+        &mut self,
+        gemm: &prefill::Gemm,
+        moe_scratch: &mut MoeBatchScratch,
+        norm: &DeviceBuffer,
+        proj: &mut DeviceBuffer,
+        n: usize,
+    ) -> Result<(), DeviceError> {
+        let hidden = self.hidden;
+        let experts = self.block.experts.len();
+        let top_k = self.block.top_k;
+        let width = self
+            .pool
+            .as_ref()
+            .expect("pooled batch requires a pool")
+            .table
+            .layout()
+            .intermediate();
+        let chunk_cap = moe_scratch
+            .table
+            .direct_cap(gemm.cuda, n, experts, top_k, width, hidden)?
+            .max(1);
+        let mut offset = 0usize;
+        while offset < n {
+            let chunk = (n - offset).min(chunk_cap);
+            let norm_c = norm.view(offset * hidden, chunk * hidden)?;
+            let mut proj_c = proj.view(offset * hidden, chunk * hidden)?;
+            self.run_batch_pooled_hot_chunk(gemm, moe_scratch, &norm_c, &mut proj_c, chunk)?;
+            offset += chunk;
+        }
+        Ok(())
+    }
+
+    fn run_batch_pooled_hot_chunk(
+        &mut self,
+        gemm: &prefill::Gemm,
+        moe_scratch: &mut MoeBatchScratch,
+        norm: &DeviceBuffer,
+        proj: &mut DeviceBuffer,
+        n: usize,
+    ) -> Result<(), DeviceError> {
+        use mantle_engine::profile::host_moe;
+        let hidden = self.hidden;
+        let cuda = gemm.cuda;
+        let top_k = self.block.top_k;
+        let elems = n * hidden;
+        let total_slots = n * top_k;
+        let staged_words = elems + 2 * total_slots;
+        if moe_scratch.host_h2d_event.is_none() {
+            moe_scratch.host_h2d_event = Some(StreamEvent::new(cuda)?);
+        }
+        ensure_pinned_batch_buffers(
+            cuda,
+            &mut moe_scratch.host_batch_xs,
+            &mut moe_scratch.host_batch_ys,
+            moe_scratch.host_h2d_event.as_ref(),
+            &mut moe_scratch.host_h2d_pending,
+            staged_words,
+        )?;
+        let Self {
+            block,
+            gpu_shared,
+            pool,
+            d2h_event,
+            routed_out,
+            logits,
+            indices,
+            weights,
+            gate_up,
+            act,
+            expert_out,
+            up,
+            gate,
+            quant_q16,
+            quant_scales,
+            ..
+        } = self;
+        let pool = pool.as_mut().expect("pooled batch requires a pool");
+        let experts = block.experts.len();
+        let weights_offset = elems;
+        let indices_offset = elems + total_slots;
+
+        let d2h_enq = host_moe::scope(host_moe::Phase::D2hEnqueue);
+        let xs_buf = moe_scratch
+            .host_batch_xs
+            .as_mut()
+            .expect("host_batch_xs allocated");
+        norm.download_f32_into_pinned(cuda, xs_buf, elems)?;
+        route_table_batch_into_pinned(
+            cuda,
+            gemm.blas,
+            norm,
+            &pool.router,
+            pool.bias.as_ref(),
+            pool.bias_len,
+            pool.table.layout(),
+            top_k,
+            block.route_scale,
+            block.norm_eps,
+            block.router_score,
+            &mut moe_scratch.table,
+            n,
+            xs_buf,
+            weights_offset,
+            indices_offset,
+        )?;
+        d2h_event.record(cuda)?;
+        let has_gpu_shared = if let Some(shared) = gpu_shared {
+            shared.run_batch(gemm, &mut moe_scratch.shared, norm, proj, n)?;
+            true
+        } else {
+            false
+        };
+        routed_table_ffn_batch_masked(
+            cuda,
+            norm,
+            &pool.table,
+            top_k,
+            routed_activation(block.activation),
+            &mut moe_scratch.table,
+            proj,
+            n,
+            has_gpu_shared,
+        )?;
+        drop(d2h_enq);
+        {
+            let _wait = host_moe::scope(host_moe::Phase::D2hWait);
+            d2h_event.synchronize()?;
+        }
+        let _host_total = host_moe::scope(host_moe::Phase::HostTotal);
+        let staged = moe_scratch
+            .host_batch_xs
+            .as_ref()
+            .expect("host_batch_xs allocated")
+            .as_slice();
+        pool.batch_counts.fill(0);
+        let mut row_any_cpu = [false; SMALL_BATCH_DIRECT_MAX];
+        let mut any_cpu = false;
+        for r in 0..n {
+            for s in 0..top_k {
+                let idx = r * top_k + s;
+                let raw_idx = staged[indices_offset + idx].to_bits() as i32;
+                let weight = staged[weights_offset + idx];
+                let valid = raw_idx >= 0 && (raw_idx as usize) < experts && weight != 0.0;
+                let expert = usize::try_from(raw_idx).unwrap_or(0);
+                if valid {
+                    pool.batch_counts[expert] += 1;
+                }
+                if valid && pool.table.is_resident(expert) {
+                    pool.batch_cpu_indices[idx] = 0;
+                    pool.batch_cpu_weights[idx] = 0.0;
+                    pool.gpu_slots += 1;
+                } else {
+                    pool.batch_cpu_indices[idx] = if valid { expert } else { 0 };
+                    pool.batch_cpu_weights[idx] = if valid { weight } else { 0.0 };
+                    if valid {
+                        row_any_cpu[r] = true;
+                        any_cpu = true;
+                        pool.cpu_slots += 1;
+                    }
+                }
+            }
+        }
+        let ys_buf = moe_scratch
+            .host_batch_ys
+            .as_mut()
+            .expect("host_batch_ys allocated");
+        let ys = &mut ys_buf.as_mut_slice()[..elems];
+        for (r, &has_cpu) in row_any_cpu.iter().enumerate().take(n) {
+            if !has_cpu {
+                continue;
+            }
+            let base = r * top_k;
+            indices[..top_k].copy_from_slice(&pool.batch_cpu_indices[base..base + top_k]);
+            weights[..top_k].copy_from_slice(&pool.batch_cpu_weights[base..base + top_k]);
+            let mut scratch = MoeScratch {
+                logits,
+                indices,
+                weights,
+                out: &mut ys[r * hidden..(r + 1) * hidden],
+                gate_up,
+                act,
+                expert_out,
+                up,
+                gate,
+            };
+            moe_block_prerouted(
+                block,
+                hidden,
+                &staged[r * hidden..(r + 1) * hidden],
+                quant_q16,
+                quant_scales,
+                &mut scratch,
+            )
+            .map_err(|error| DeviceError::Shape {
+                tensor: "host routed FFN".to_string(),
+                message: error.to_string(),
+            })?;
+        }
+        if any_cpu {
+            let _h2d = host_moe::scope(host_moe::Phase::H2dEnqueue);
+            let h2d_event = moe_scratch
+                .host_h2d_event
+                .as_ref()
+                .expect("host_h2d_event allocated");
+            let ys_ref = moe_scratch
+                .host_batch_ys
+                .as_ref()
+                .expect("host_batch_ys allocated");
+            let routed_out = routed_out
+                .as_ref()
+                .ok_or_else(|| shape("host routed FFN", "missing device routed_out buffer"))?;
+            for (r, &has_cpu) in row_any_cpu.iter().enumerate().take(n) {
+                if !has_cpu {
+                    continue;
+                }
+                let mut proj_r = proj.view(r * hidden, hidden)?;
+                routed_out.upload_f32_from_pinned_at(cuda, 0, ys_ref, r * hidden, hidden)?;
+                h2d_event.record(cuda)?;
+                moe_scratch.host_h2d_pending = true;
+                add_vectors_n(cuda, &mut proj_r, routed_out, hidden)?;
+            }
+        }
+        for (total, &served) in pool.counts.iter_mut().zip(&pool.batch_counts) {
+            *total += served;
+        }
+        pool.tracker.record_batch(&pool.batch_counts, n);
+        // Fill empty pool slots only (never evict during a verify block) so
+        // `--mtp` and `--lookup` reach the same hot-pool coverage as decode.
+        if pool.tracker.resident_hot.len() < pool.table.cap() {
+            let mut next = pool.tracker.resident_hot.clone();
+            let mut added = false;
+            for (expert, &hits) in pool.batch_counts.iter().enumerate() {
+                if next.len() >= pool.table.cap() {
+                    break;
+                }
+                if hits > 0 && !next.contains(&expert) {
+                    next.push(expert);
+                    added = true;
+                }
+            }
+            if added {
+                upload_hot_set(cuda, block, hidden, pool, &next, true)?;
+            }
+        }
         Ok(())
     }
 
@@ -1365,5 +1661,35 @@ mod tests {
             .plan_prefetch(&[3, 3, 2], true)
             .expect("promoted prefetch");
         assert_eq!(promoted, vec![2, 3]);
+    }
+
+    #[test]
+    fn empty_slots_fill_immediately_without_cooldown_then_gate_evictions() {
+        let mut counts = vec![0u64; 8];
+        let mut tracker = HotSetTracker::new(8, 4);
+        tracker.record_decode_step(&[0], &mut counts);
+        let first = tracker.plan_migration(&[0], false).expect("initial slot");
+        assert_eq!(first, vec![0]);
+        tracker.mark_uploaded(&first, false);
+        assert_eq!(
+            tracker.cooldown_remaining, 0,
+            "partial pool must not enter cooldown while empty slots remain"
+        );
+
+        // Multiple newly routed experts fill remaining empty slots in one step.
+        tracker.record_decode_step(&[1, 2, 2, 3, 4], &mut counts);
+        let filled = tracker
+            .plan_migration(&[1, 2, 2, 3, 4], true)
+            .expect("bulk empty-slot fill");
+        assert_eq!(filled, vec![0, 1, 2, 3]);
+        tracker.mark_uploaded(&filled, true);
+        assert_eq!(
+            tracker.cooldown_remaining, MIGRATION_COOLDOWN_STEPS,
+            "full pool must engage eviction cooldown"
+        );
+
+        // Once full, cooldown blocks immediate eviction.
+        tracker.record_decode_step(&[5, 6], &mut counts);
+        assert_eq!(tracker.plan_migration(&[5, 6], true), None);
     }
 }

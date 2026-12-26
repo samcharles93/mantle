@@ -2577,6 +2577,14 @@ unsafe extern "C" {
         weights_out: *mut f32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn mantleCudaMaskResidentWeights(
+        indices: *mut i32,
+        weights: *mut f32,
+        resident_mask: *const u8,
+        num_experts: i32,
+        total_slots: i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaMoEAccumulateF32(
         accum: *mut f32,
         src: *const f32,

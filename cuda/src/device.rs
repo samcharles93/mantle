@@ -657,6 +657,7 @@ pub struct DeviceModel {
     /// The last [`DeviceModel::forward_block`], held until
     /// [`DeviceModel::commit_block`] says how much of it to keep.
     verify_block: Option<prefill::VerifyBlock>,
+    verify_device_state: Option<state::VerifyDeviceState>,
     /// Ring-KV rows a verify block overwrote, kept on the device so a partial
     /// accept puts them back without a host snapshot. Grows on first use.
     ring_saved: Vec<prefill::RingRows>,

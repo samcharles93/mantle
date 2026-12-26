@@ -295,6 +295,12 @@ impl DeviceModel {
         } else {
             usize::MAX
         };
+        let has_host_pools = pool_experts.iter().any(|&c| c > 0);
+        let pool_prefill_reserve = if has_host_pools && options.vram_budget.is_none() {
+            placement::host_pool_headroom_for_budget(budget)
+        } else {
+            0
+        };
         let embed_kv_reserve = if options.vram_budget.is_some() {
             if options.fit_context.is_some() {
                 floor_kv.saturating_add(FIT_HEADROOM)
@@ -309,7 +315,7 @@ impl DeviceModel {
                 loop_passes,
                 specache_opts,
             )?
-            .saturating_add(FIT_HEADROOM)
+            .saturating_add(FIT_HEADROOM.max(pool_prefill_reserve))
             .saturating_add(AUTO_MOE_DRIVER_OVERHEAD)
         } else {
             planned_kv_footprint_with(
@@ -319,6 +325,7 @@ impl DeviceModel {
                 loop_passes,
                 specache_opts,
             )?
+            .saturating_add(pool_prefill_reserve)
             .saturating_add(AUTO_MOE_DRIVER_OVERHEAD)
         };
         let vision_screen_reserve = if options.vram_budget.is_none() {
@@ -917,6 +924,7 @@ impl DeviceModel {
             scratch,
             batch_decode: None,
             verify_block: None,
+            verify_device_state: None,
             ring_saved: Vec::new(),
             step_meta,
             embedding,

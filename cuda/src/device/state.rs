@@ -5,6 +5,16 @@ use crate::{excise_kv_f16, excise_kv_q8};
 
 pub(super) const MAX_DEVICE_CHECKPOINTS: usize = 2;
 
+pub(super) struct VerifyDeviceState {
+    pub(super) pos: usize,
+    pub(super) rope_delta: isize,
+    pub(super) multimodal_prefill_end: usize,
+    pub(super) short_conv: Vec<(usize, DeviceBuffer)>,
+    pub(super) delta_net: Vec<(usize, DeviceBuffer, DeviceBuffer)>,
+    pub(super) ngram_embed: Vec<(usize, Vec<i64>, DeviceBuffer)>,
+    pub(super) qsa_tail: Vec<(usize, DeviceBuffer)>,
+}
+
 pub(super) struct DeviceCheckpoint {
     pub(super) pos: usize,
     pub(super) rope_delta: isize,
@@ -835,6 +845,7 @@ impl DeviceModel {
         self.multimodal_prefill_end = 0;
         self.checkpoints.clear();
         self.verify_block = None;
+        self.verify_device_state = None;
         for layer in &mut self.layers {
             if let Some(conv) = &mut layer.short_conv {
                 scale_f32_in_place(&self.cuda, &mut conv.state, 0.0)?;
@@ -921,6 +932,187 @@ impl DeviceModel {
             self.checkpoints.remove(0);
         }
         Ok(())
+    }
+
+    /// Whether the model's recurrent/ngram/QSA-tail verify state can be saved
+    /// and restored via async device-to-device copies without host sync.
+    pub(super) fn can_use_verify_device_state(&self) -> bool {
+        self.looped.is_none()
+            && self.latent_loop.is_none()
+            && self.mtp.is_none()
+            && self.kv.iter().flatten().all(|c| !c.ring)
+    }
+
+    /// Saves recurrent, ngram, and QSA-tail state into reusable device buffers
+    /// via async D2D copies (no host allocation, no PCIe D2H, no stream sync).
+    pub(super) fn save_verify_device_state(&mut self) -> Result<(), DeviceError> {
+        if self.verify_device_state.is_none() {
+            let mut short_conv = Vec::new();
+            let mut delta_net = Vec::new();
+            let mut ngram_embed = Vec::new();
+            for (i, layer) in self.layers.iter().enumerate() {
+                if let Some(conv) = &layer.short_conv {
+                    short_conv.push((
+                        i,
+                        self.cuda
+                            .alloc_typed(conv.state.dtype(), conv.state.len())?,
+                    ));
+                }
+                if let Some(dn) = &layer.delta_net {
+                    delta_net.push((
+                        i,
+                        self.cuda
+                            .alloc_typed(dn.conv_state.dtype(), dn.conv_state.len())?,
+                        self.cuda
+                            .alloc_typed(dn.recurrent_state.dtype(), dn.recurrent_state.len())?,
+                    ));
+                }
+                if let Some(ngram) = &layer.ngram_embed {
+                    ngram_embed.push((
+                        i,
+                        vec![0i64; ngram.inner.history.len()],
+                        self.cuda
+                            .alloc_typed(ngram.conv_state.dtype(), ngram.conv_state.len())?,
+                    ));
+                }
+            }
+            let mut qsa_tail = Vec::new();
+            for (i, cache) in self.kv.iter().enumerate() {
+                if let Some(cache) = cache
+                    && let Some(tail) = &cache.qsa_tail
+                {
+                    qsa_tail.push((i, self.cuda.alloc_typed(tail.dtype(), tail.len())?));
+                }
+            }
+            self.verify_device_state = Some(VerifyDeviceState {
+                pos: self.pos,
+                rope_delta: self.rope_delta,
+                multimodal_prefill_end: self.multimodal_prefill_end,
+                short_conv,
+                delta_net,
+                ngram_embed,
+                qsa_tail,
+            });
+        }
+        let state = self
+            .verify_device_state
+            .as_mut()
+            .expect("verify_device_state initialized");
+        state.pos = self.pos;
+        state.rope_delta = self.rope_delta;
+        state.multimodal_prefill_end = self.multimodal_prefill_end;
+        for (i, dst) in &state.short_conv {
+            if let Some(conv) = &self.layers[*i].short_conv {
+                super::looped::copy_d2d(&self.cuda, dst, 0, &conv.state, 0, conv.state.len())?;
+            }
+        }
+        for (i, dst_conv, dst_rec) in &state.delta_net {
+            if let Some(dn) = &self.layers[*i].delta_net {
+                super::looped::copy_d2d(
+                    &self.cuda,
+                    dst_conv,
+                    0,
+                    &dn.conv_state,
+                    0,
+                    dn.conv_state.len(),
+                )?;
+                super::looped::copy_d2d(
+                    &self.cuda,
+                    dst_rec,
+                    0,
+                    &dn.recurrent_state,
+                    0,
+                    dn.recurrent_state.len(),
+                )?;
+            }
+        }
+        for (i, dst_hist, dst_conv) in &mut state.ngram_embed {
+            if let Some(ngram) = &self.layers[*i].ngram_embed {
+                dst_hist.clear();
+                dst_hist.extend_from_slice(&ngram.inner.history);
+                super::looped::copy_d2d(
+                    &self.cuda,
+                    dst_conv,
+                    0,
+                    &ngram.conv_state,
+                    0,
+                    ngram.conv_state.len(),
+                )?;
+            }
+        }
+        for (i, dst) in &state.qsa_tail {
+            if let Some(cache) = &self.kv[*i]
+                && let Some(tail) = &cache.qsa_tail
+            {
+                super::looped::copy_d2d(&self.cuda, dst, 0, tail, 0, tail.len())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Restores recurrent, ngram, and QSA-tail state from the device-resident
+    /// verify checkpoint via async D2D copies.
+    pub(super) fn restore_verify_device_state(&mut self) -> Result<usize, DeviceError> {
+        let state = self
+            .verify_device_state
+            .take()
+            .ok_or_else(|| shape("restore_verify_device_state", "no saved verify state"))?;
+        let res = (|| -> Result<usize, DeviceError> {
+            for (i, src) in &state.short_conv {
+                if let Some(conv) = &self.layers[*i].short_conv {
+                    super::looped::copy_d2d(&self.cuda, &conv.state, 0, src, 0, src.len())?;
+                }
+            }
+            for (i, src_conv, src_rec) in &state.delta_net {
+                if let Some(dn) = &self.layers[*i].delta_net {
+                    super::looped::copy_d2d(
+                        &self.cuda,
+                        &dn.conv_state,
+                        0,
+                        src_conv,
+                        0,
+                        src_conv.len(),
+                    )?;
+                    super::looped::copy_d2d(
+                        &self.cuda,
+                        &dn.recurrent_state,
+                        0,
+                        src_rec,
+                        0,
+                        src_rec.len(),
+                    )?;
+                }
+            }
+            for (i, src_hist, src_conv) in &state.ngram_embed {
+                if let Some(ngram) = &mut self.layers[*i].ngram_embed {
+                    ngram.inner.history.copy_from_slice(src_hist);
+                    super::looped::copy_d2d(
+                        &self.cuda,
+                        &ngram.conv_state,
+                        0,
+                        src_conv,
+                        0,
+                        src_conv.len(),
+                    )?;
+                }
+            }
+            for (i, src) in &state.qsa_tail {
+                if let Some(cache) = &self.kv[*i]
+                    && let Some(tail) = &cache.qsa_tail
+                {
+                    super::looped::copy_d2d(&self.cuda, tail, 0, src, 0, src.len())?;
+                }
+            }
+            if let Some(sc) = self.specache.as_deref_mut() {
+                rewind_specache_layers(&self.cuda, &mut self.kv, sc, state.pos)?;
+            }
+            self.pos = state.pos;
+            self.rope_delta = state.rope_delta;
+            self.multimodal_prefill_end = state.multimodal_prefill_end;
+            Ok(state.pos)
+        })();
+        self.verify_device_state = Some(state);
+        res
     }
 
     /// Copies the recurrent, QSA-tail, looped, MTP and ring-KV state at the
@@ -1252,6 +1444,7 @@ impl DeviceModel {
         self.pos -= delta;
         self.checkpoints.clear();
         self.verify_block = None;
+        self.verify_device_state = None;
         self.graphs.invalidate_state_graphs();
         Ok(delta)
     }

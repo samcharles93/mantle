@@ -2276,6 +2276,8 @@ pub struct TableExpertPool {
     cap: usize,
     aligned: bool,
     resident: Vec<usize>,
+    resident_mask: DeviceBuffer,
+    resident_mask_host: Vec<u8>,
     active_transfer: Option<ActiveTransfer>,
 }
 
@@ -2303,6 +2305,9 @@ impl TableExpertPool {
         if down_matrix.cols() != intermediate {
             return Err(CudaError::invalid(OP, "down matrix width mismatch"));
         }
+        let resident_mask = cuda.alloc_u8(experts)?;
+        let resident_mask_host = vec![0u8; experts];
+        resident_mask.upload_bytes_at(cuda, 0, &resident_mask_host)?;
         Ok(Self {
             layout: TableExpertLayout::Stacked {
                 gate_up: gate_up_matrix,
@@ -2319,6 +2324,8 @@ impl TableExpertPool {
             cap,
             aligned: true,
             resident: vec![usize::MAX; cap],
+            resident_mask,
+            resident_mask_host,
             active_transfer: None,
         })
     }
@@ -2388,6 +2395,9 @@ impl TableExpertPool {
         }
         let (down_matrix, down_geo) =
             TableExpertMatrix::pool_separate(cuda, downs, hidden, intermediate, cap)?;
+        let resident_mask = cuda.alloc_u8(experts)?;
+        let resident_mask_host = vec![0u8; experts];
+        resident_mask.upload_bytes_at(cuda, 0, &resident_mask_host)?;
         Ok(Self {
             layout: TableExpertLayout::Separate {
                 gate: gate_matrix,
@@ -2405,6 +2415,8 @@ impl TableExpertPool {
             cap,
             aligned: true,
             resident: vec![usize::MAX; cap],
+            resident_mask,
+            resident_mask_host,
             active_transfer: None,
         })
     }
@@ -2491,7 +2503,57 @@ impl TableExpertPool {
     }
 
     pub fn byte_len(&self) -> usize {
-        self.layout.byte_len()
+        self.layout.byte_len() + self.resident_mask.byte_len()
+    }
+
+    /// Masks `indices[0..total_slots]` and `weights[0..total_slots]` in place
+    /// on the GPU so non-resident or out-of-range experts become `(0, 0.0)`.
+    pub fn mask_resident_routing(
+        &self,
+        cuda: &Cuda,
+        indices: &mut DeviceBuffer,
+        weights: &mut DeviceBuffer,
+        total_slots: usize,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "TableExpertPool::mask_resident_routing";
+        if total_slots == 0 {
+            return Ok(());
+        }
+        if indices.len() < total_slots || weights.len() < total_slots {
+            return Err(CudaError::invalid(
+                OP,
+                format!(
+                    "routing buffers too small for {total_slots} slots (indices {}, weights {})",
+                    indices.len(),
+                    weights.len()
+                ),
+            ));
+        }
+        let code = unsafe {
+            ffi::mantleCudaMaskResidentWeights(
+                indices.i32_ptr(OP)?,
+                weights.f32_ptr(OP)?,
+                self.resident_mask.u8_const(OP)?,
+                self.experts as i32,
+                total_slots as i32,
+                cuda.stream,
+            )
+        };
+        if code != ffi::CUDA_SUCCESS {
+            return Err(CudaError::from_code(OP, code));
+        }
+        Ok(())
+    }
+
+    fn upload_resident_mask(&mut self, cuda: &Cuda, ids: &[usize]) -> Result<(), CudaError> {
+        self.resident_mask_host.fill(0);
+        for &e in ids {
+            if e < self.resident_mask_host.len() {
+                self.resident_mask_host[e] = 1;
+            }
+        }
+        self.resident_mask
+            .upload_bytes_at(cuda, 0, &self.resident_mask_host)
     }
 
     /// True when the pool holds an arbitrary resident set (a decode hot set)
@@ -2766,22 +2828,30 @@ impl TableExpertPool {
         else {
             return Err(CudaError::invalid(OP, "pool layout is not stacked"));
         };
-        let all_pairs: Vec<(usize, usize)> =
-            ids.iter().enumerate().map(|(slot, &e)| (e, slot)).collect();
+        let all_pairs = assign_preserving_slots(&self.resident, ids);
         let dirty_pairs: Vec<(usize, usize)> = all_pairs
             .iter()
             .copied()
             .filter(|&(e, slot)| self.resident[slot] != e)
             .collect();
-        let needs_descs = self.aligned
-            || !dirty_pairs.is_empty()
-            || self.resident[ids.len()..].iter().any(|&e| e != usize::MAX);
+        let needs_descs =
+            self.aligned
+                || !dirty_pairs.is_empty()
+                || self.resident.iter().enumerate().any(|(slot, &e)| {
+                    e != usize::MAX && !all_pairs.iter().any(|&(_, s)| s == slot)
+                });
         if !dirty_pairs.is_empty() {
             gu_mat.pool_load(cuda, gate_up, gu_geo, &dirty_pairs)?;
             dn_mat.pool_load(cuda, down, dn_geo, &dirty_pairs)?;
         }
         if needs_descs {
-            let slot_of = |e: usize| ids.iter().position(|&id| id == e).unwrap_or(0);
+            let fallback_slot = all_pairs.first().map_or(0, |&(_, slot)| slot);
+            let slot_of = |e: usize| {
+                all_pairs
+                    .iter()
+                    .find_map(|&(id, slot)| (id == e).then_some(slot))
+                    .unwrap_or(fallback_slot)
+            };
             let gu: Vec<_> = (0..self.experts)
                 .map(|e| pool_expert_desc(gu_geo, slot_of(e)))
                 .collect();
@@ -2790,6 +2860,7 @@ impl TableExpertPool {
                 .collect();
             gu_mat.pool_rewrite_descs(cuda, &gu)?;
             dn_mat.pool_rewrite_descs(cuda, &dn)?;
+            self.upload_resident_mask(cuda, ids)?;
         }
         self.record_resident(&all_pairs);
         self.aligned = false;
@@ -2872,25 +2943,31 @@ impl TableExpertPool {
         else {
             return Err(CudaError::invalid(OP, "pool layout is not separate"));
         };
-        let all_pairs: Vec<(usize, usize)> =
-            ids.iter().enumerate().map(|(slot, &e)| (e, slot)).collect();
+        let all_pairs = assign_preserving_slots(&self.resident, ids);
         let dirty_pairs: Vec<(usize, usize)> = all_pairs
             .iter()
             .copied()
             .filter(|&(e, slot)| self.resident[slot] != e)
             .collect();
-        let needs_descs = self.aligned
-            || !dirty_pairs.is_empty()
-            || self.resident[ids.len()..].iter().any(|&e| e != usize::MAX);
+        let needs_descs =
+            self.aligned
+                || !dirty_pairs.is_empty()
+                || self.resident.iter().enumerate().any(|(slot, &e)| {
+                    e != usize::MAX && !all_pairs.iter().any(|&(_, s)| s == slot)
+                });
         if !dirty_pairs.is_empty() {
             g_mat.pool_load_separate(cuda, gates, g_geo, &dirty_pairs)?;
             u_mat.pool_load_separate(cuda, ups, u_geo, &dirty_pairs)?;
             d_mat.pool_load_separate(cuda, downs, d_geo, &dirty_pairs)?;
         }
         if needs_descs {
-            let slot_and_expert = |e: usize| match ids.iter().position(|&id| id == e) {
-                Some(slot) => (slot, e),
-                None => (0, ids[0]),
+            let (fallback_expert, fallback_slot) =
+                all_pairs.first().copied().unwrap_or((ids[0], 0));
+            let slot_and_expert = |e: usize| {
+                all_pairs
+                    .iter()
+                    .find_map(|&(id, slot)| (id == e).then_some((slot, id)))
+                    .unwrap_or((fallback_slot, fallback_expert))
             };
             for (mat, geo) in [(g_mat, g_geo), (u_mat, u_geo), (d_mat, d_geo)] {
                 let descs: Vec<_> = (0..self.experts)
@@ -2901,11 +2978,46 @@ impl TableExpertPool {
                     .collect();
                 mat.pool_rewrite_descs(cuda, &descs)?;
             }
+            self.upload_resident_mask(cuda, ids)?;
         }
         self.record_resident(&all_pairs);
         self.aligned = false;
         Ok(())
     }
+}
+
+/// Assigns each expert in `ids` to a pool slot, preserving the existing slot
+/// of any expert already resident in `resident` so transitions from streamed
+/// prefill or hot-set migrations avoid redundant PCIe uploads.
+fn assign_preserving_slots(resident: &[usize], ids: &[usize]) -> Vec<(usize, usize)> {
+    let cap = resident.len();
+    let mut slot_taken = vec![false; cap];
+    let mut assigned: Vec<(usize, usize)> = Vec::with_capacity(ids.len());
+    let mut pending: Vec<usize> = Vec::new();
+    for &e in ids {
+        if let Some(slot) = resident
+            .iter()
+            .enumerate()
+            .find_map(|(s, &r)| (r == e && !slot_taken[s]).then_some(s))
+        {
+            slot_taken[slot] = true;
+            assigned.push((e, slot));
+        } else {
+            pending.push(e);
+        }
+    }
+    let mut next_free = 0usize;
+    for e in pending {
+        while next_free < cap && slot_taken[next_free] {
+            next_free += 1;
+        }
+        if next_free < cap {
+            slot_taken[next_free] = true;
+            assigned.push((e, next_free));
+            next_free += 1;
+        }
+    }
+    assigned
 }
 
 /// Reusable device buffers for [`routed_table_ffn`] (zero host copies).
@@ -3355,6 +3467,156 @@ pub fn routed_table_ffn_prerouted(
         &mut scratch.act_xs,
         out,
         1,
+        top_k,
+        activation,
+        accumulate,
+        None,
+    )
+}
+
+/// Routes `n` rows (`n <= SMALL_BATCH_DIRECT_MAX`) on the GPU into `scratch`
+/// and queues async D2H copies of the `n * top_k` weights and indices into
+/// `pinned_dst` with zero host synchronization.
+#[allow(clippy::too_many_arguments)]
+pub fn route_table_batch_into_pinned(
+    cuda: &Cuda,
+    blas: &Blas,
+    x: &DeviceBuffer,
+    router: &DeviceBuffer,
+    bias: Option<&DeviceBuffer>,
+    bias_len: usize,
+    layout: &TableExpertLayout,
+    top_k: usize,
+    route_scale: f32,
+    norm_eps: f32,
+    router_score: RouterScore,
+    scratch: &mut TableRoutedBatchScratch,
+    n: usize,
+    pinned_dst: &mut crate::PinnedBuffer,
+    weights_word_offset: usize,
+    indices_word_offset: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "route_table_batch_into_pinned";
+    if n == 0 || n > SMALL_BATCH_DIRECT_MAX {
+        return Err(CudaError::invalid(
+            OP,
+            format!("n ({n}) must be in 1..={SMALL_BATCH_DIRECT_MAX}"),
+        ));
+    }
+    let hidden = layout.hidden();
+    let experts = layout.experts();
+    let width = layout.intermediate();
+    let bufs = scratch.ensure(cuda, n, experts, top_k, width, hidden)?;
+    let cap = bufs.non_pooled_cap(top_k);
+    if cap < n {
+        return Err(CudaError::invalid(
+            OP,
+            format!("scratch capacity {cap} < n {n}"),
+        ));
+    }
+    project_router_batch(
+        cuda,
+        blas,
+        &mut bufs.logits,
+        router,
+        x,
+        &mut bufs.x_bf16,
+        n,
+        experts,
+        hidden,
+    )?;
+    moe_router_batch(
+        cuda,
+        &mut bufs.logits,
+        bias,
+        bias_len,
+        top_k,
+        route_scale,
+        norm_eps,
+        score_mode(router_score),
+        experts,
+        n,
+        &mut bufs.indices,
+        &mut bufs.weights,
+    )?;
+    let total_slots = n * top_k;
+    bufs.weights.download_words_into_pinned_at(
+        cuda,
+        pinned_dst,
+        weights_word_offset,
+        total_slots,
+    )?;
+    bufs.indices.download_words_into_pinned_at(
+        cuda,
+        pinned_dst,
+        indices_word_offset,
+        total_slots,
+    )?;
+    Ok(())
+}
+
+/// Masks `scratch` routing on the GPU against `pool`'s resident mask and runs
+/// `routed_table_direct_steps` over `n` rows (`n <= SMALL_BATCH_DIRECT_MAX`)
+/// with zero host synchronization or routing H2D upload.
+#[allow(clippy::too_many_arguments)]
+pub fn routed_table_ffn_batch_masked(
+    cuda: &Cuda,
+    x: &DeviceBuffer,
+    pool: &TableExpertPool,
+    top_k: usize,
+    activation: RoutedActivation,
+    scratch: &mut TableRoutedBatchScratch,
+    out: &mut DeviceBuffer,
+    n: usize,
+    accumulate: bool,
+) -> Result<(), CudaError> {
+    const OP: &str = "routed_table_ffn_batch_masked";
+    if n == 0 || n > SMALL_BATCH_DIRECT_MAX {
+        return Err(CudaError::invalid(
+            OP,
+            format!("n ({n}) must be in 1..={SMALL_BATCH_DIRECT_MAX}"),
+        ));
+    }
+    let layout = pool.layout();
+    let hidden = layout.hidden();
+    let experts = layout.experts();
+    let width = layout.intermediate();
+    let x_bpr = hidden.div_ceil(32);
+    let bufs = scratch.ensure(cuda, n, experts, top_k, width, hidden)?;
+    let cap = bufs.non_pooled_cap(top_k);
+    if cap < n {
+        return Err(CudaError::invalid(
+            OP,
+            format!("scratch capacity {cap} < n {n}"),
+        ));
+    }
+    pool.mask_resident_routing(cuda, &mut bufs.indices, &mut bufs.weights, n * top_k)?;
+    if layout.gate_up_wants_rht64() {
+        quant_decode_quantize_x_rht64_batch(
+            cuda,
+            &mut bufs.x_xq,
+            &mut bufs.x_xs,
+            x,
+            n,
+            hidden,
+            x_bpr,
+        )?;
+    } else {
+        quant_decode_quantize_x_batch(cuda, &mut bufs.x_xq, &mut bufs.x_xs, x, n, hidden, x_bpr)?;
+    }
+    routed_table_direct_steps(
+        cuda,
+        OP,
+        layout,
+        &bufs.indices,
+        &bufs.weights,
+        bufs.x_xq.i8_const(OP)?,
+        bufs.x_xs.f32_const(OP)?,
+        &mut bufs.gate_up,
+        &mut bufs.act_xq,
+        &mut bufs.act_xs,
+        out,
+        n,
         top_k,
         activation,
         accumulate,
@@ -3904,7 +4166,8 @@ const NATIVE_MMA_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// Small-batch threshold below which MoE verification/prefill executes
 /// directly with device-indexed slots and zero host synchronization.
-const SMALL_BATCH_DIRECT_MAX: usize = 8;
+/// Maximum rows handled by the direct prerouted batch helpers.
+pub const SMALL_BATCH_DIRECT_MAX: usize = 8;
 
 /// Target cap on temporary MoE prefill batch scratch (bytes).
 const MOE_BATCH_BUDGET_BYTES: usize = 32 * 1024 * 1024;
@@ -4230,6 +4493,20 @@ pub struct TableRoutedBatchScratch {
 }
 
 impl TableRoutedBatchScratch {
+    pub(crate) fn direct_cap(
+        &mut self,
+        cuda: &Cuda,
+        n: usize,
+        experts: usize,
+        top_k: usize,
+        width: usize,
+        hidden: usize,
+    ) -> Result<usize, CudaError> {
+        let target = n.clamp(1, SMALL_BATCH_DIRECT_MAX);
+        let bufs = self.ensure(cuda, target, experts, top_k, width, hidden)?;
+        Ok(bufs.non_pooled_cap(top_k).min(SMALL_BATCH_DIRECT_MAX))
+    }
+
     fn ensure(
         &mut self,
         cuda: &Cuda,
@@ -10649,5 +10926,78 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mask_resident_routing_zeroes_cold_and_invalid_slots_and_rejects_oversized_batch() {
+        let _lock = mantle_testkit::gpu_lock();
+        let Ok(cuda) = Cuda::new(0) else {
+            return;
+        };
+        let experts = 6usize;
+        let hidden = 32usize;
+        let width = 32usize;
+        let (gu_dt, gu_raw) = mcf::encode_nq_tensor(
+            &vec![0.1f32; experts * 2 * width * hidden],
+            experts * 2 * width,
+            hidden,
+            32,
+        )
+        .unwrap();
+        let (dn_dt, dn_raw) = mcf::encode_nq_tensor(
+            &vec![0.1f32; experts * hidden * width],
+            experts * hidden,
+            width,
+            32,
+        )
+        .unwrap();
+        let gu = Mat::from_quant_raw(gu_raw, gu_dt, experts * 2 * width, hidden).unwrap();
+        let dn = Mat::from_quant_raw(dn_raw, dn_dt, experts * hidden, width).unwrap();
+        let mut pool = TableExpertPool::new_stacked(
+            &cuda,
+            &gu,
+            &dn,
+            experts,
+            width,
+            hidden,
+            TableGateUpLayout::Interleaved,
+            2,
+        )
+        .unwrap();
+        pool.upload_set(&cuda, &gu, &dn, &[1, 4]).unwrap();
+
+        let mut d_idx = cuda.alloc_i32(6).unwrap();
+        let mut d_wts = cuda.alloc_f32(6).unwrap();
+        d_idx
+            .upload_i32_prefix(&cuda, &[1, 2, 4, -1, 99, 0])
+            .unwrap();
+        d_wts
+            .upload_f32_at(&cuda, 0, &[0.5, 0.4, 0.3, 0.2, 0.1, 0.6])
+            .unwrap();
+        pool.mask_resident_routing(&cuda, &mut d_idx, &mut d_wts, 6)
+            .unwrap();
+        let mut got_idx = vec![0i32; 6];
+        let mut got_wts = vec![0.0f32; 6];
+        d_idx.download_i32_prefix(&cuda, &mut got_idx).unwrap();
+        d_wts.download(&cuda, &mut got_wts).unwrap();
+        assert_eq!(got_idx, vec![1, 0, 4, 0, 0, 0]);
+        assert_eq!(got_wts, vec![0.5, 0.0, 0.3, 0.0, 0.0, 0.0]);
+
+        let d_x = cuda.alloc_f32(hidden).unwrap();
+        let mut d_out = cuda.alloc_f32(hidden).unwrap();
+        let mut scratch = TableRoutedBatchScratch::default();
+        let err = routed_table_ffn_batch_masked(
+            &cuda,
+            &d_x,
+            &pool,
+            2,
+            RoutedActivation::Silu,
+            &mut scratch,
+            &mut d_out,
+            SMALL_BATCH_DIRECT_MAX + 1,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("must be in 1..="));
     }
 }

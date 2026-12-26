@@ -5973,3 +5973,67 @@ fn auto_placement_reserves_screen_and_tier1_pools_before_extra_moe() {
         }
     }
 }
+
+#[test]
+fn sparse_non_looped_partial_offload_spreads_pools_across_all_layers() {
+    let mut instance = load_tiny_inkling_nq4(64);
+    // Make the synthetic fixture non-looped with 32 experts per MoE layer.
+    instance.config.loop_layer_start = 0;
+    instance.config.loop_layer_end = 0;
+    let hidden = instance.config.embedding_length;
+    let width = 32usize;
+    let experts = 32usize;
+    let mut moe_indices = Vec::new();
+    for (idx, layer) in instance.layers.iter_mut().enumerate() {
+        let Some(moe) = layer.moe.as_mut() else {
+            continue;
+        };
+        if let mantle_engine::runtime::MoEExperts::Stacked(stacked) = &mut moe.experts {
+            stacked.experts = experts;
+        }
+        moe.router =
+            mantle_engine::runtime::Mat::from_f32(vec![0.1f32; experts * hidden], experts, hidden);
+        encode_stacked_moe_nq4(moe, hidden, width);
+        moe_indices.push(idx);
+    }
+    assert!(moe_indices.len() >= 4, "need >= 4 MoE layers");
+
+    let (base, scratch) = base_moe_plan_bytes(&instance, 1);
+    let kv = planned_kv_bytes(&instance, DeviceKvType::F16, 64, 1).expect("kv");
+    let moe_fp = planned_device_moe_footprint(
+        instance.layers[moe_indices[0]].moe.as_ref().unwrap(),
+        hidden,
+    )
+    .expect("moe fp");
+    // Budget fits roughly half of all MoE layers (< 3/4 threshold) plus pool growth room.
+    let half_layers = moe_indices.len() / 2;
+    let budget = base + kv + (64 << 20) + moe_fp * half_layers;
+
+    let (on_dev, _, _, pools) = super::plan_all_moe_residency_with(
+        &instance,
+        MoePlacement::Auto,
+        DeviceKvType::F16,
+        1,
+        None,
+        budget,
+        scratch,
+        0,
+        false,
+        true,
+        64,
+        64,
+    )
+    .expect("plan spread pools");
+
+    for &idx in &moe_indices {
+        assert!(
+            !on_dev[idx],
+            "layer {idx} should use a shared hot-expert pool instead of full pinning"
+        );
+        assert!(
+            pools[idx] >= 4,
+            "layer {idx} should receive a grown expert pool, got cap={}",
+            pools[idx]
+        );
+    }
+}

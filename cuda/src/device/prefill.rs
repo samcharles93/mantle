@@ -804,19 +804,28 @@ impl DeviceModel {
         // overwrite them. It cannot undo a recurrent update or a ring row
         // overwritten inside the window, so those are copied first.
         let device_rollback = self.needs_checkpoint() && self.device_rollback_covers(n);
+        let mut device_state_checkpoint = false;
         let before = if device_rollback {
             self.arm_conv_rollback(n)?;
             self.save_ring_rows(self.pos, n)?;
             None
         } else if self.needs_checkpoint() {
-            if capture_nextn_streams {
-                // Keep target-only snapshots so `commit_block` never rewinds `nextn_mtp`.
-                let saved = self.nextn_mtp.take();
-                let snap = self.snapshot();
-                self.nextn_mtp = saved;
-                Some(snap?)
+            if self.can_use_verify_device_state() && self.save_verify_device_state().is_ok() {
+                device_state_checkpoint = true;
+                None
             } else {
-                Some(self.snapshot()?)
+                // Allocation failed on tight VRAM (or unsupported state):
+                // drop any partial device checkpoint and fall back to host RAM.
+                self.verify_device_state = None;
+                if capture_nextn_streams {
+                    // Keep target-only snapshots so `commit_block` never rewinds `nextn_mtp`.
+                    let saved = self.nextn_mtp.take();
+                    let snap = self.snapshot();
+                    self.nextn_mtp = saved;
+                    Some(snap?)
+                } else {
+                    Some(self.snapshot()?)
+                }
             }
         } else {
             None
@@ -872,6 +881,7 @@ impl DeviceModel {
             tokens: tokens.to_vec(),
             before,
             device_rollback,
+            device_state_checkpoint,
         });
         Ok(())
     }
@@ -903,16 +913,26 @@ impl DeviceModel {
             self.roll_back_short_conv(keep, len)?;
             self.restore_ring_rows(block.start, keep, len)?;
         }
-        match &block.before {
-            None => self.rewind_kv_only(block.start + keep),
-            Some(before) => {
-                self.restore_snapshot(before)?;
-                if keep > 0 {
-                    // Caller manages `nextn_mtp` state directly from captured verify streams.
-                    let saved = self.nextn_mtp.take();
-                    let res = self.prefill(&block.tokens[..keep]);
-                    self.nextn_mtp = saved;
-                    res?;
+        if block.device_state_checkpoint {
+            self.restore_verify_device_state()?;
+            if keep > 0 {
+                let saved = self.nextn_mtp.take();
+                let res = self.prefill(&block.tokens[..keep]);
+                self.nextn_mtp = saved;
+                res?;
+            }
+        } else {
+            match &block.before {
+                None => self.rewind_kv_only(block.start + keep),
+                Some(before) => {
+                    self.restore_snapshot(before)?;
+                    if keep > 0 {
+                        // Caller manages `nextn_mtp` state directly from captured verify streams.
+                        let saved = self.nextn_mtp.take();
+                        let res = self.prefill(&block.tokens[..keep]);
+                        self.nextn_mtp = saved;
+                        res?;
+                    }
                 }
             }
         }
@@ -2554,6 +2574,9 @@ pub(super) struct VerifyBlock {
     /// The short-conv layers recorded the block and the ring rows it
     /// overwrote were saved, all on the device.
     device_rollback: bool,
+    /// Recurrent, ngram, and QSA-tail state was saved via async D2D copies in
+    /// `self.verify_device_state`.
+    device_state_checkpoint: bool,
 }
 
 /// The rows of one ring-KV layer a verify block overwrote, one buffer per

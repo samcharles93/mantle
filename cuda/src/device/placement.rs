@@ -520,6 +520,19 @@ const EXPERT_POOL_MIN_HEADROOM: usize = 64 << 20;
 /// decode hot-expert caches, so multi-hundred-token prefill chunks fit without
 /// splitting and re-streaming.
 const EXPERT_POOL_HEADROOM: usize = 224 << 20;
+/// Larger free-VRAM reserve on >= 8 GiB GPUs so multi-thousand-token prefill
+/// allocates large `Batch` chunks (2-4 passes instead of 16-18 passes of
+/// PCIe expert streaming) while giving up only a few pool slots per layer.
+const EXPERT_POOL_LARGE_VRAM_THRESHOLD: usize = 8 << 30;
+const EXPERT_POOL_LARGE_HEADROOM: usize = 768 << 20;
+
+pub(super) fn host_pool_headroom_for_budget(budget: usize) -> usize {
+    if budget >= EXPERT_POOL_LARGE_VRAM_THRESHOLD {
+        EXPERT_POOL_LARGE_HEADROOM
+    } else {
+        EXPERT_POOL_HEADROOM
+    }
+}
 
 /// Planned device bytes of a host-routed layer's expert pool at `cap`
 /// experts, including the host-routed output buffer it needs to add a CPU
@@ -794,10 +807,15 @@ fn plan_host_expert_pools_with_reserve(
     } else {
         EXPERT_POOL_MIN_HEADROOM.saturating_sub(kv_built_in_headroom)
     };
+    let pool_headroom = if budget >= EXPERT_POOL_LARGE_VRAM_THRESHOLD {
+        EXPERT_POOL_LARGE_HEADROOM
+    } else {
+        EXPERT_POOL_HEADROOM
+    };
     let growth_extra = if custom_budget {
         64 << 20
     } else {
-        EXPERT_POOL_HEADROOM.saturating_sub(kv_built_in_headroom)
+        pool_headroom.saturating_sub(kv_built_in_headroom)
     };
     let usable_min = budget.saturating_sub(running).saturating_sub(min_extra) as i128;
     if usable_min <= 0 {
@@ -1163,37 +1181,99 @@ pub(super) fn plan_all_moe_residency_with(
                     .saturating_add(min_pool_extra)
                     <= budget;
 
-            for (index, _, full_fp) in candidates {
-                let moe = instance.layers[index].moe.as_ref().expect("candidate moe");
-                let mut reserved = 0usize;
-                if router_on_device[index] {
-                    reserved =
-                        reserved.saturating_add(DeviceHostRouter::planned_footprint(moe, hidden));
+            // For non-looped sparse MoE models under partial offload, pinning
+            // whole layers spends VRAM on cold experts while starving the
+            // remaining layers at tiny Tier-1 pools. When every MoE layer is a
+            // poolable sparse layer (>= `SPREAD_POOL_MIN_EXPERTS`) and fewer
+            // than `SPREAD_POOL_FULL_NUM / SPREAD_POOL_FULL_DEN` of all MoE
+            // layers fit whole, skip full-layer pinning so
+            // `plan_host_expert_pools_with_reserve` spreads expert VRAM evenly
+            // across every layer's hot-expert cache.
+            const SPREAD_POOL_MIN_EXPERTS: usize = 32;
+            const SPREAD_POOL_FULL_NUM: usize = 3;
+            const SPREAD_POOL_FULL_DEN: usize = 4;
+            let total_moe_layers = instance.layers.iter().filter(|l| l.moe.is_some()).count();
+            let all_sparse_poolable = !all_moe_fit
+                && !is_looped
+                && total_moe_layers > 0
+                && candidates.len() == total_moe_layers
+                && instance.layers.iter().enumerate().all(|(idx, layer)| {
+                    layer.moe.as_ref().is_none_or(|moe| {
+                        moe.experts.len() >= SPREAD_POOL_MIN_EXPERTS
+                            && supports_expert_pool(moe, hidden, shared_on_device[idx])
+                    })
+                });
+            let mut fit_full_count = 0usize;
+            if all_sparse_poolable {
+                let mut sim_running = running;
+                let mut sim_tier1 = tier1_remaining;
+                for &(index, _, full_fp) in &candidates {
+                    let moe = instance.layers[index].moe.as_ref().expect("candidate moe");
+                    let mut reserved = 0usize;
+                    if router_on_device[index] {
+                        reserved = reserved
+                            .saturating_add(DeviceHostRouter::planned_footprint(moe, hidden));
+                    }
+                    if shared_on_device[index]
+                        && let Some(shared) = &moe.shared
+                    {
+                        reserved =
+                            reserved.saturating_add(planned_host_shared_footprint(shared, hidden)?);
+                    }
+                    let upgraded = sim_running.saturating_sub(reserved).saturating_add(full_fp);
+                    let remaining_tier1 = if reserve_tier1 {
+                        sim_tier1.saturating_sub(tier1_pool_net[index])
+                    } else {
+                        0
+                    };
+                    let headroom_need = if reserve_tier1 { min_pool_extra } else { 0 };
+                    let needed = upgraded
+                        .saturating_add(effective_screen)
+                        .saturating_add(remaining_tier1)
+                        .saturating_add(headroom_need);
+                    if needed <= budget {
+                        sim_running = upgraded;
+                        sim_tier1 = remaining_tier1;
+                        fit_full_count += 1;
+                    }
                 }
-                if shared_on_device[index]
-                    && let Some(shared) = &moe.shared
-                {
-                    reserved =
-                        reserved.saturating_add(planned_host_shared_footprint(shared, hidden)?);
-                }
-                let upgraded = running.saturating_sub(reserved).saturating_add(full_fp);
-                let remaining_tier1 = if reserve_tier1 {
-                    tier1_remaining.saturating_sub(tier1_pool_net[index])
-                } else {
-                    0
-                };
-                let headroom_need = if reserve_tier1 { min_pool_extra } else { 0 };
-                let needed = upgraded
-                    .saturating_add(effective_screen)
-                    .saturating_add(remaining_tier1)
-                    .saturating_add(headroom_need);
-                if needed <= budget {
-                    moe_on_device[index] = true;
-                    router_on_device[index] = false;
-                    shared_on_device[index] = false;
-                    running = upgraded;
-                    if reserve_tier1 {
-                        tier1_remaining = remaining_tier1;
+            }
+            let spread_pools_across_all = all_sparse_poolable
+                && fit_full_count * SPREAD_POOL_FULL_DEN < total_moe_layers * SPREAD_POOL_FULL_NUM;
+
+            if !spread_pools_across_all {
+                for (index, _, full_fp) in candidates {
+                    let moe = instance.layers[index].moe.as_ref().expect("candidate moe");
+                    let mut reserved = 0usize;
+                    if router_on_device[index] {
+                        reserved = reserved
+                            .saturating_add(DeviceHostRouter::planned_footprint(moe, hidden));
+                    }
+                    if shared_on_device[index]
+                        && let Some(shared) = &moe.shared
+                    {
+                        reserved =
+                            reserved.saturating_add(planned_host_shared_footprint(shared, hidden)?);
+                    }
+                    let upgraded = running.saturating_sub(reserved).saturating_add(full_fp);
+                    let remaining_tier1 = if reserve_tier1 {
+                        tier1_remaining.saturating_sub(tier1_pool_net[index])
+                    } else {
+                        0
+                    };
+                    let headroom_need = if reserve_tier1 { min_pool_extra } else { 0 };
+                    let needed = upgraded
+                        .saturating_add(effective_screen)
+                        .saturating_add(remaining_tier1)
+                        .saturating_add(headroom_need);
+                    if needed <= budget {
+                        moe_on_device[index] = true;
+                        router_on_device[index] = false;
+                        shared_on_device[index] = false;
+                        running = upgraded;
+                        if reserve_tier1 {
+                            tier1_remaining = remaining_tier1;
+                        }
                     }
                 }
             }
