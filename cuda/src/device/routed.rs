@@ -480,12 +480,12 @@ impl MoeBatchScratch {
         if let Some((experts, top_k, width, hidden)) = table_shape {
             scratch
                 .table
-                .preallocate(cuda, n, experts, top_k, width, hidden)?;
+                .ensure(cuda, n, experts, top_k, width, hidden)?;
         }
         if let Some((experts, top_k, width, hidden)) = native_shape {
             scratch
                 .native
-                .preallocate(cuda, n, experts, top_k, width, hidden)?;
+                .ensure(cuda, n, experts, top_k, width, hidden)?;
         }
         Ok(scratch)
     }

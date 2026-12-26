@@ -15,7 +15,7 @@ use crate::{
 };
 use mantle_engine::RouterScore;
 
-pub(super) struct TableBatchBufs {
+pub(crate) struct TableBatchBufs {
     pub(super) cap_tokens: usize,
     pub(super) gate_up_rows: usize,
     pub(super) logits: DeviceBuffer,
@@ -189,7 +189,7 @@ pub struct TableRoutedBatchScratch {
 }
 
 impl TableRoutedBatchScratch {
-    pub(super) fn ensure(
+    pub(crate) fn ensure(
         &mut self,
         cuda: &Cuda,
         n: usize,
@@ -286,19 +286,6 @@ impl TableRoutedBatchScratch {
             }
         }
         Ok(self.bufs.as_mut().expect("table batch bufs allocated"))
-    }
-
-    pub(crate) fn preallocate(
-        &mut self,
-        cuda: &Cuda,
-        n: usize,
-        experts: usize,
-        top_k: usize,
-        width: usize,
-        hidden: usize,
-    ) -> Result<(), CudaError> {
-        self.ensure(cuda, n, experts, top_k, width, hidden)
-            .map(|_| ())
     }
 }
 
