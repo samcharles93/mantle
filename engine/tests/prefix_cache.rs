@@ -195,9 +195,20 @@ fn a_mismatched_or_short_prefix_is_refused() {
 }
 
 #[test]
-fn recurrent_and_indexed_models_stay_uncached() {
+fn recurrent_and_indexed_models_reuse_exact_prefix_snapshots_and_refuse_partial() {
+    let prefix: Vec<i32> = vec![2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+    let suffix: Vec<i32> = vec![20, 21, 22, 23];
+    let whole: Vec<i32> = [prefix.as_slice(), suffix.as_slice()].concat();
+    // Shares 10 tokens (< prefix.len()) then diverges: cannot slice recurrent state.
+    let partial: Vec<i32> = [prefix[..10].as_ref(), &[99, 100, 101]].concat();
+
     for name in ["lfm2_moe", "qwen3_5", "qwen3_5_moe", "qwen4_moe"] {
-        let prefix: Vec<i32> = vec![2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+        let mut reference = load(name);
+        let want = reference.prefill(&whole).expect("ref prefill");
+
+        let mut control = load(name);
+        let without_prefix = control.prefill(&suffix).expect("control prefill");
+
         let mut batcher = ContinuousBatcher::new(load(name)).expect("batcher");
         let mut probe = SequenceState::new(batcher.model());
         batcher
@@ -205,32 +216,98 @@ fn recurrent_and_indexed_models_stay_uncached() {
             .expect("prefix prefill");
         let mut cache = PrefixCache::new(64);
         cache.observe(batcher.model(), &probe, &prefix, 0);
-        assert_eq!(cache.cached_tokens(), 0, "{name} must not be cached");
-        assert!(cache.seed(batcher.model(), &prefix).is_none());
+        assert_eq!(cache.cached_tokens(), prefix.len(), "{name} should cache");
+
+        // Partial prefix (shorter than snapshot) and exact-length prompt (no
+        // trailing token left for logits) must both be refused.
+        assert!(
+            cache.seed(batcher.model(), &partial).is_none(),
+            "{name} must refuse partial prefix"
+        );
+        assert!(
+            cache.seed(batcher.model(), &prefix).is_none(),
+            "{name} must refuse prompt equal to snapshot"
+        );
+
+        // Exact prefix continuation reuses the snapshot and matches fresh prefill.
+        let (mut seeded, matched) = cache
+            .seed(batcher.model(), &whole)
+            .expect("exact prefix must hit");
+        assert_eq!(matched, prefix.len());
+        let got = batcher
+            .prefill_sequence(&mut seeded, &whole[matched..])
+            .expect("suffix prefill");
+        let residual = relative(&got, &want);
+        let control_diff = relative(&got, &without_prefix);
+        eprintln!("{name}: recurrent seeded residual {residual:.2e}, control {control_diff:.2e}");
+        assert!(
+            control_diff > 1e-2,
+            "{name} control too close: {control_diff:.2e}"
+        );
+        assert!(
+            residual < 1e-4,
+            "{name} seeded residual too large: {residual:.2e}"
+        );
     }
 }
 
 #[test]
-fn a_sliding_window_model_stays_uncached() {
-    let prefix: Vec<i32> = vec![2, 3, 4, 5, 6, 7];
-    let mut instance =
-        load_model(fixture("minicpm5_moe"), 128, &LoadOptions::default()).expect("load instance");
-    let dtype = instance.config.cache_type;
-    for layer in &mut instance.layers {
-        layer.attn_type = "sliding_attention".to_string();
-        layer.attn_window = 8;
-        layer.attn_cache = AttnCache::new(dtype, layer.kv_stride(), 8);
-    }
-    let model = DenseModel::new(instance).expect("windowed dense");
-    let mut batcher = ContinuousBatcher::new(model).expect("windowed batcher");
+fn a_sliding_window_model_reuses_exact_wrapped_ring_snapshot() {
+    // Prefix of 12 tokens wraps an 8-slot sliding window ring.
+    let prefix: Vec<i32> = vec![2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+    let suffix: Vec<i32> = vec![20, 21, 22];
+    let whole: Vec<i32> = [prefix.as_slice(), suffix.as_slice()].concat();
+
+    let make_windowed = || {
+        let mut instance = load_model(fixture("minicpm5_moe"), 128, &LoadOptions::default())
+            .expect("load instance");
+        let dtype = instance.config.cache_type;
+        for layer in &mut instance.layers {
+            layer.attn_type = "sliding_attention".to_string();
+            layer.attn_window = 8;
+            layer.attn_cache = AttnCache::new(dtype, layer.kv_stride(), 8);
+        }
+        DenseModel::new(instance).expect("windowed dense")
+    };
+
+    let mut reference = make_windowed();
+    let want = reference.prefill(&whole).expect("ref prefill");
+
+    let mut control = make_windowed();
+    let without_prefix = control.prefill(&suffix).expect("control prefill");
+
+    let mut batcher = ContinuousBatcher::new(make_windowed()).expect("windowed batcher");
     let mut probe = SequenceState::new(batcher.model());
     batcher
         .prefill_sequence(&mut probe, &prefix)
         .expect("prefix prefill");
     let mut cache = PrefixCache::new(64);
     cache.observe(batcher.model(), &probe, &prefix, 0);
-    assert_eq!(cache.cached_tokens(), 0);
-    assert!(cache.seed(batcher.model(), &prefix).is_none());
+    assert_eq!(cache.cached_tokens(), prefix.len());
+
+    // Partial prefix before wrap is refused.
+    let partial: Vec<i32> = [prefix[..10].as_ref(), &[99, 100]].concat();
+    assert!(cache.seed(batcher.model(), &partial).is_none());
+
+    // Exact wrapped ring snapshot matches fresh full prefill.
+    let (mut seeded, matched) = cache
+        .seed(batcher.model(), &whole)
+        .expect("wrapped ring snapshot must hit");
+    assert_eq!(matched, prefix.len());
+    let got = batcher
+        .prefill_sequence(&mut seeded, &whole[matched..])
+        .expect("suffix prefill");
+    let residual = relative(&got, &want);
+    let control_diff = relative(&got, &without_prefix);
+    eprintln!("windowed: seeded residual {residual:.2e}, control {control_diff:.2e}");
+    assert!(
+        control_diff > 1e-2,
+        "windowed control too close: {control_diff:.2e}"
+    );
+    assert!(
+        residual < 1e-4,
+        "windowed seeded residual too large: {residual:.2e}"
+    );
 }
 
 #[test]

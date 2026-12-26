@@ -137,22 +137,31 @@ impl SequenceState {
 const PREFIX_CACHE_MIN_TOKENS: usize = 8;
 
 /// One cached KV prefix plus the tokens it covers.
+///
+/// For attention-only models without sliding windows, `exact_only` is `false`
+/// and any shared prefix of `tokens` can be sliced out of `caches`. For
+/// recurrent, QSA-indexed, or sliding-window models, `exact_only` is `true`
+/// and the entry carries the exact `CpuCheckpoint`, QSA blocks, and ring KV
+/// snapshot at `tokens.len()`, reusable by any prompt that starts with
+/// `tokens`.
 struct PrefixEntry {
     tokens: Vec<i32>,
     caches: Vec<AttnCache>,
+    recurrent: Option<CpuCheckpoint>,
+    qsa_blocks: Vec<(usize, Vec<f32>)>,
+    exact_only: bool,
 }
 
-/// Caches KV prefixes across recent prompts under an LRU token budget so
-/// concurrent batch sequences sharing any cached system prompt or tool schema
-/// copy rows instead of prefilling them again.
+/// Caches KV and recurrent/QSA prefix snapshots across recent prompts under an
+/// LRU token budget so concurrent batch sequences sharing a cached system
+/// prompt, tool schema, or prior turn copy state instead of prefilling again.
 ///
-/// Only attention-only models without sliding windows are cached: a recurrent
-/// layer's state cannot be cut at an arbitrary prefix, and a wrapped ring cache
-/// no longer holds the rows an earlier prefix wrote. Everything else falls back
-/// to a full prefill.
+/// Attention-only non-windowed models match any common prefix length;
+/// recurrent, QSA-indexed, and sliding-window models match exact cached
+/// prefix boundaries where their state was snapshotted.
 ///
-/// shortcut: CPU batch path only; add device-side copies and recurrent or ring
-/// snapshots when CUDA batching and hybrid models need shared prefixes.
+/// shortcut: CPU batch path only; CUDA concurrent-admission prefix sharing
+/// lives in the CUDA batch driver.
 pub struct PrefixCache {
     max_tokens: usize,
     /// Entries ordered from least-recently-used (`entries[0]`) to
@@ -170,9 +179,10 @@ impl PrefixCache {
         }
     }
 
-    /// True when this model's attention caches can be cut to a prefix.
-    fn shareable(model: &DenseModel) -> bool {
-        !model.needs_checkpoint() && model.instance.layers.iter().all(|l| l.attn_window == 0)
+    /// True when this model carries recurrent, QSA, or sliding-window state
+    /// that can only be restored at an exact snapshot boundary.
+    fn needs_exact_snapshot(model: &DenseModel) -> bool {
+        model.needs_checkpoint() || model.instance.layers.iter().any(|l| l.attn_window > 0)
     }
 
     /// Total number of tokens stored across all cached prefixes.
@@ -188,28 +198,42 @@ impl PrefixCache {
     /// A fresh sequence seeded with the longest shared prefix of `ids` across
     /// all cached entries, and the number of tokens that prefix covers.
     /// Promotes the matched entry to most-recently-used. Returns `None` when
-    /// the model cannot share state or no entry shares enough tokens.
+    /// no entry shares enough tokens (or, for recurrent/QSA/windowed models,
+    /// no entry matches an exact prefix boundary).
     pub fn seed(&mut self, model: &DenseModel, ids: &[i32]) -> Option<(SequenceState, usize)> {
-        if self.max_tokens == 0 || !Self::shareable(model) {
+        if self.max_tokens == 0 {
             return None;
         }
         let max_reusable = ids.len().saturating_sub(1);
         if max_reusable < PREFIX_CACHE_MIN_TOKENS {
             return None;
         }
-        // Pick the longest common prefix, breaking ties in favour of the more
+        let exact_only = Self::needs_exact_snapshot(model);
+        // Pick the longest reusable match, breaking ties in favour of the more
         // recently used entry (higher index).
         let mut best: Option<(usize, usize)> = None;
         for (idx, entry) in self.entries.iter().enumerate() {
-            let common = entry
-                .tokens
-                .iter()
-                .zip(ids)
-                .take_while(|(a, b)| a == b)
-                .count();
-            // At least one prompt token must still run, because its logits are
-            // the first sample.
-            let len = common.min(max_reusable);
+            if entry.exact_only != exact_only {
+                continue;
+            }
+            let len = if entry.exact_only {
+                let n = entry.tokens.len();
+                if n <= max_reusable && ids.starts_with(&entry.tokens) {
+                    n
+                } else {
+                    0
+                }
+            } else {
+                let common = entry
+                    .tokens
+                    .iter()
+                    .zip(ids)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                // At least one prompt token must still run, because its logits
+                // are the first sample.
+                common.min(max_reusable)
+            };
             if len >= PREFIX_CACHE_MIN_TOKENS && best.is_none_or(|(_, best_len)| len >= best_len) {
                 best = Some((idx, len));
             }
@@ -223,37 +247,94 @@ impl PrefixCache {
         }
         let entry = self.entries.last()?;
         let mut seq = SequenceState::new(model);
-        let positions: Vec<usize> = (0..len).collect();
         for (dst, src) in seq.caches.iter_mut().zip(entry.caches.iter()) {
             if src.cache_len() == 0 {
                 continue;
             }
+            let copy_len = if entry.exact_only {
+                src.cache_len().min(len)
+            } else {
+                len
+            };
+            let positions: Vec<usize> = (0..copy_len).collect();
             src.gather(&positions, dst).ok()?;
+        }
+        if entry.exact_only {
+            if let Some(recurrent) = &entry.recurrent {
+                seq.recurrent = recurrent.clone();
+            }
+            seq.qsa_blocks = entry.qsa_blocks.clone();
         }
         seq.pos = len;
         seq.recurrent.pos = len;
         Some((seq, len))
     }
 
-    fn build_entry(&self, caches: &[&AttnCache], ids: &[i32], want: usize) -> Option<PrefixEntry> {
-        let positions: Vec<usize> = (0..want).collect();
+    fn build_entry(
+        &self,
+        caches: &[&AttnCache],
+        ids: &[i32],
+        want: usize,
+        recurrent: Option<CpuCheckpoint>,
+        qsa_blocks: Vec<(usize, Vec<f32>)>,
+        exact_only: bool,
+    ) -> Option<PrefixEntry> {
         let mut out = Vec::with_capacity(caches.len());
         for src in caches {
-            let mut dst = AttnCache::new(src.dtype(), src.kv_stride(), src.cache_len().min(want));
-            if src.cache_len() > 0 && src.gather(&positions, &mut dst).is_err() {
-                return None;
+            let copy_len = src.cache_len().min(want);
+            let mut dst = AttnCache::new(src.dtype(), src.kv_stride(), copy_len);
+            if copy_len > 0 {
+                let positions: Vec<usize> = (0..copy_len).collect();
+                if src.gather(&positions, &mut dst).is_err() {
+                    return None;
+                }
             }
             out.push(dst);
         }
         Some(PrefixEntry {
             tokens: ids[..want].to_vec(),
             caches: out,
+            recurrent,
+            qsa_blocks,
+            exact_only,
         })
     }
 
     /// Insert or upgrade a cached prefix while keeping total cached tokens
     /// within `self.max_tokens` via LRU eviction.
-    fn capture_from(&mut self, caches: &[&AttnCache], ids: &[i32], reused: usize) {
+    fn capture_from(
+        &mut self,
+        caches: &[&AttnCache],
+        ids: &[i32],
+        reused: usize,
+        recurrent: Option<CpuCheckpoint>,
+        qsa_blocks: Vec<(usize, Vec<f32>)>,
+        exact_only: bool,
+    ) {
+        if exact_only {
+            let want = ids.len();
+            if want < PREFIX_CACHE_MIN_TOKENS || want > self.max_tokens {
+                return;
+            }
+            if self
+                .entries
+                .iter()
+                .any(|entry| entry.exact_only && entry.tokens == ids)
+            {
+                return;
+            }
+            let Some(entry) = self.build_entry(caches, ids, want, recurrent, qsa_blocks, true)
+            else {
+                return;
+            };
+            while !self.entries.is_empty()
+                && self.cached_tokens() + entry.tokens.len() > self.max_tokens
+            {
+                self.entries.remove(0);
+            }
+            self.entries.push(entry);
+            return;
+        }
         let want = ids.len().min(self.max_tokens);
         if want < PREFIX_CACHE_MIN_TOKENS {
             return;
@@ -261,14 +342,13 @@ impl PrefixCache {
         // If this request already hit the cache, only upgrade in place when it
         // strictly extends an existing cached prefix; a warm swarm with
         // identical prefix length does not pay a copy per request.
-        let upgrade_idx = self
-            .entries
-            .iter()
-            .position(|entry| entry.tokens.len() < want && ids.starts_with(&entry.tokens));
+        let upgrade_idx = self.entries.iter().position(|entry| {
+            !entry.exact_only && entry.tokens.len() < want && ids.starts_with(&entry.tokens)
+        });
         if reused >= PREFIX_CACHE_MIN_TOKENS && upgrade_idx.is_none() {
             return;
         }
-        let Some(entry) = self.build_entry(caches, ids, want) else {
+        let Some(entry) = self.build_entry(caches, ids, want, None, Vec::new(), false) else {
             return;
         };
         if let Some(idx) = upgrade_idx {
@@ -287,26 +367,47 @@ impl PrefixCache {
     /// tokens (evicting least-recently-used entries on overflow) and skips
     /// redundant copies on warm hits.
     pub fn observe(&mut self, model: &DenseModel, seq: &SequenceState, ids: &[i32], reused: usize) {
-        if self.max_tokens == 0 || !Self::shareable(model) {
+        if self.max_tokens == 0 {
             return;
         }
+        let exact_only = Self::needs_exact_snapshot(model);
         let caches: Vec<&AttnCache> = seq.caches.iter().collect();
-        self.capture_from(&caches, ids, reused);
+        let (recurrent, qsa_blocks) = if exact_only {
+            (Some(seq.recurrent.clone()), seq.qsa_blocks.clone())
+        } else {
+            (None, Vec::new())
+        };
+        self.capture_from(&caches, ids, reused, recurrent, qsa_blocks, exact_only);
     }
 
     /// Capture this prompt's prefix from the live model after a solo prefill,
     /// so a request that joined mid-generation reuses the same prefix.
     pub fn observe_live(&mut self, model: &DenseModel, ids: &[i32], reused: usize) {
-        if self.max_tokens == 0 || !Self::shareable(model) {
+        if self.max_tokens == 0 {
             return;
         }
+        let exact_only = Self::needs_exact_snapshot(model);
         let caches: Vec<&AttnCache> = model
             .instance
             .layers
             .iter()
             .map(|layer| &layer.attn_cache)
             .collect();
-        self.capture_from(&caches, ids, reused);
+        let (recurrent, qsa_blocks) = if exact_only {
+            let mut snap = model.snapshot();
+            snap.ring_kv.clear();
+            let qsa = model
+                .instance
+                .layers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| l.qsa_indexer.as_ref().map(|idx| (i, idx.blocks.clone())))
+                .collect();
+            (Some(snap), qsa)
+        } else {
+            (None, Vec::new())
+        };
+        self.capture_from(&caches, ids, reused, recurrent, qsa_blocks, exact_only);
     }
 }
 

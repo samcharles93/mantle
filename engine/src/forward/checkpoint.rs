@@ -5,6 +5,7 @@ use crate::runtime::{Instance, Layer};
 
 pub(super) const MAX_CPU_CHECKPOINTS: usize = 2;
 
+#[derive(Clone)]
 pub(crate) struct CpuCheckpoint {
     pub(crate) pos: usize,
     pub(crate) rope_delta: isize,
