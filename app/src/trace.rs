@@ -296,10 +296,18 @@ pub fn run(mut args: TraceArgs, matches: &ArgMatches) -> Result<(), Box<dyn std:
         .map_err(|err| Exit(format!("error: encode prompt: {err}")))?;
     let tokens: Vec<i32> = token_ids.iter().map(|&id| id as i32).collect();
 
-    let stop = mantle_decoding::gen_config::build_stop_tokens(
-        tokenizer.eos_id().map_or(-1, |id| id as i32),
-        &gen_defaults.eos_token_ids,
-    );
+    let stop = if args.no_template {
+        crate::turn::stop_tokens(&tokenizer, &gen_defaults)
+    } else {
+        crate::turn::stop_tokens_for_resolved(
+            &tokenizer,
+            &gen_defaults,
+            &tok_cfg,
+            &hf_cfg,
+            &arch,
+            args.chat_template.as_deref(),
+        )
+    };
     let plan = Collect {
         activations: !args.no_activations,
         generate: args.generate,

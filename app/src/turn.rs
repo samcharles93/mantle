@@ -11,7 +11,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use mantle_app::template::resolve::prompt_template;
-use mantle_app::template::{Message, RenderOptions as TemplateOptions, Value};
+use mantle_app::template::{
+    Engine as TemplateEngine, Message, RenderOptions as TemplateOptions, Value,
+};
 use mantle_decoding::gen_config::{GenDefaults, build_stop_tokens};
 use mantle_decoding::reasoning::{DeltaKind, Splitter, ThinkTags};
 use mantle_decoding::sampler::Sampler;
@@ -618,6 +620,7 @@ struct ModelLoadOpts {
     lookup: usize,
     lookup_index: Option<PathBuf>,
     tokenizer_paths: TokenizerPaths,
+    chat_template: Option<String>,
     verify: String,
     verify_key: Option<String>,
     sampling: SamplerOverrides,
@@ -667,6 +670,7 @@ pub(crate) fn load(
             tokenizer_config: cli.tokenizer_config.clone(),
             tiktoken_model: cli.tiktoken_model.clone(),
         },
+        chat_template: cli.chat_template.clone(),
         verify: cli.verify.clone(),
         verify_key: cli.verify_key.clone(),
         sampling: SamplerOverrides {
@@ -713,6 +717,7 @@ pub(crate) fn load_for_serve(
         lookup: serve.lookup,
         lookup_index: serve.lookup_index.clone(),
         tokenizer_paths: TokenizerPaths::default(),
+        chat_template: None,
         verify: serve.verify.clone(),
         verify_key: serve.verify_key.clone(),
         sampling: SamplerOverrides::default(),
@@ -743,6 +748,7 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
         verify_policy,
         opts.verify_key.as_deref(),
         &opts.tokenizer_paths,
+        opts.chat_template.as_deref(),
         opts.seed,
     )? {
         return Ok(loaded);
@@ -783,7 +789,14 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
         &gen_defaults,
         opts.seed,
     ));
-    let stop = stop_tokens_for_resolved(&tokenizer, &gen_defaults, &tok_cfg, &hf_cfg, &arch);
+    let stop = stop_tokens_for_resolved(
+        &tokenizer,
+        &gen_defaults,
+        &tok_cfg,
+        &hf_cfg,
+        &arch,
+        opts.chat_template.as_deref(),
+    );
     let codec = TokenizerDecoder(Arc::clone(&tokenizer));
     let stop_tokens = stop.clone();
     let d1 = load_d1_config(path, &hf_cfg)?;
@@ -1024,26 +1037,33 @@ pub(crate) fn stop_tokens(tokenizer: &Tokenizer, gen_defaults: &GenDefaults) -> 
 
 /// Extends [`stop_tokens`] with the special token emitted after a synthetic
 /// assistant reply in the checkpoint's embedded chat template.
+#[cfg(test)]
 pub(crate) fn stop_tokens_for(
     tokenizer: &Tokenizer,
     gen_defaults: &GenDefaults,
     tok_cfg: &[u8],
 ) -> Vec<i32> {
-    stop_tokens_for_resolved(tokenizer, gen_defaults, tok_cfg, b"", "")
+    stop_tokens_for_resolved(tokenizer, gen_defaults, tok_cfg, b"", "", None)
 }
 
-/// Extends [`stop_tokens`] using the resolved template, including architecture
-/// defaults.
+/// Extends [`stop_tokens`] using the resolved template, including an explicit
+/// `--chat-template` override and architecture defaults.
 pub(crate) fn stop_tokens_for_resolved(
     tokenizer: &Tokenizer,
     gen_defaults: &GenDefaults,
     tok_cfg: &[u8],
     hf_cfg: &[u8],
     arch: &str,
+    template_override: Option<&str>,
 ) -> Vec<i32> {
     let mut stops = stop_tokens(tokenizer, gen_defaults);
-    let resolved = prompt_template(None, tok_cfg, hf_cfg, arch);
-    let Some(marker) = turn_end_marker(tokenizer, &resolved.template, arch) else {
+    let resolved = prompt_template(template_override, tok_cfg, hf_cfg, arch);
+    let engine = if template_override.is_some_and(|s| !s.trim().is_empty()) {
+        TemplateEngine::Jinja
+    } else {
+        TemplateEngine::Auto
+    };
+    let Some(marker) = turn_end_marker(tokenizer, &resolved.template, arch, engine) else {
         return stops;
     };
     if let Ok(ids) = tokenizer.encode_raw(&marker)
@@ -1068,6 +1088,7 @@ fn render_turn_probe(
     tokenizer: &Tokenizer,
     template: &str,
     arch: &str,
+    engine: TemplateEngine,
 ) -> Option<mantle_app::template::Rendered> {
     let message = Message {
         role: "assistant".to_string(),
@@ -1090,6 +1111,7 @@ fn render_turn_probe(
         eos_token: eos,
         add_bos: tokenizer.add_bos(),
         messages: std::slice::from_ref(&message),
+        engine,
         ..TemplateOptions::default()
     })
     .ok()?;
@@ -1098,8 +1120,13 @@ fn render_turn_probe(
 
 /// Returns a final turn marker only when it occurs once in the probe, so a
 /// reasoning boundary cannot become a stop token.
-fn turn_end_marker(tokenizer: &Tokenizer, template: &str, arch: &str) -> Option<String> {
-    let rendered = render_turn_probe(tokenizer, template, arch)?;
+fn turn_end_marker(
+    tokenizer: &Tokenizer,
+    template: &str,
+    arch: &str,
+    engine: TemplateEngine,
+) -> Option<String> {
+    let rendered = render_turn_probe(tokenizer, template, arch, engine)?;
     let eos = tokenizer
         .eos_id()
         .map(|id| tokenizer.token_string(id))
@@ -1537,7 +1564,8 @@ pub(crate) mod tests {
         );
         let config: serde_json::Value = serde_json::from_slice(tok_cfg).expect("config");
         let template = config["chat_template"].as_str().expect("chat template");
-        let rendered = render_turn_probe(&tokenizer, template, "test").expect("probe renders");
+        let rendered = render_turn_probe(&tokenizer, template, "test", TemplateEngine::Auto)
+            .expect("probe renders");
         assert_eq!(
             rendered.output.matches("<|end_message|>").count(),
             2,
@@ -1557,12 +1585,174 @@ pub(crate) mod tests {
         );
         let defaults = GenDefaults::default();
         assert_eq!(
-            stop_tokens_for_resolved(&tokenizer, &defaults, tok_cfg, b"", "lfm2"),
+            stop_tokens_for_resolved(&tokenizer, &defaults, tok_cfg, b"", "lfm2", None),
             vec![0, 2]
         );
         assert_eq!(
-            stop_tokens_for_resolved(&tokenizer, &defaults, tok_cfg, b"", "unknown"),
+            stop_tokens_for_resolved(&tokenizer, &defaults, tok_cfg, b"", "unknown", None),
             vec![0]
+        );
+    }
+
+    #[test]
+    fn stop_tokens_for_resolved_retargets_explicit_chat_template_override() {
+        let tok_cfg = br#"{
+            "eos_token": "<|endoftext|>",
+            "chat_template": "{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{% endfor %}"
+        }"#;
+        let tokenizer = probe_tokenizer(
+            &[
+                ("<|endoftext|>", 0),
+                ("<|im_start|>", 1),
+                ("<|im_end|>", 2),
+                ("<|eot_id|>", 3),
+                ("<turn|>", 4),
+            ],
+            tok_cfg,
+        );
+        let defaults = GenDefaults::default();
+        // No override and whitespace-only override preserve the embedded template's stop.
+        assert_eq!(
+            stop_tokens_for_resolved(&tokenizer, &defaults, tok_cfg, b"", "qwen3", None),
+            vec![0, 2]
+        );
+        assert_eq!(
+            stop_tokens_for_resolved(&tokenizer, &defaults, tok_cfg, b"", "qwen3", Some("   ")),
+            vec![0, 2]
+        );
+
+        // An inline override retargets stop tokens to the override's turn-end marker.
+        let override_tpl =
+            "{% for m in messages %}{{ m['role'] }}\n{{ m['content'] }}<|eot_id|>\n{% endfor %}";
+        assert_eq!(
+            stop_tokens_for_resolved(
+                &tokenizer,
+                &defaults,
+                tok_cfg,
+                b"",
+                "qwen3",
+                Some(override_tpl),
+            ),
+            vec![0, 3],
+            "explicit override must retarget to <|eot_id|> instead of embedded <|im_end|>"
+        );
+
+        // A file-path override is read from disk and retargets stop tokens as well.
+        let path =
+            std::env::temp_dir().join(format!("mantle_stop_override_{}.jinja", std::process::id()));
+        std::fs::write(
+            &path,
+            "{% for m in messages %}{{ m['role'] }}\n{{ m['content'] }}<turn|>\n{% endfor %}",
+        )
+        .expect("write override template");
+        let stops =
+            stop_tokens_for_resolved(&tokenizer, &defaults, tok_cfg, b"", "qwen3", path.to_str());
+        std::fs::remove_file(&path).ok();
+        assert_eq!(
+            stops,
+            vec![0, 4],
+            "file-path override must retarget to <turn|>"
+        );
+    }
+
+    #[test]
+    fn stop_tokens_for_resolved_does_not_fall_back_to_arch_default_on_bad_override() {
+        let tok_cfg = br#"{"eos_token": "<|endoftext|>"}"#;
+        let tokenizer = probe_tokenizer(
+            &[("<|endoftext|>", 0), ("<|im_start|>", 1), ("<|im_end|>", 2)],
+            tok_cfg,
+        );
+        let defaults = GenDefaults::default();
+        assert_eq!(
+            stop_tokens_for_resolved(&tokenizer, &defaults, tok_cfg, b"", "lfm2", None),
+            vec![0, 2]
+        );
+        assert_eq!(
+            stop_tokens_for_resolved(
+                &tokenizer,
+                &defaults,
+                tok_cfg,
+                b"",
+                "lfm2",
+                Some("{{ raise_exception('bad template') }}"),
+            ),
+            vec![0],
+            "a caller-supplied override must not silently fall back to the lfm2 default"
+        );
+    }
+
+    #[test]
+    fn load_retargets_stop_tokens_for_cli_chat_template_override() {
+        let model =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../oracle/qwen3_5/tiny-model/tiny.mcf");
+        let dir = std::env::temp_dir().join(format!("mantle_load_stop_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let tok_json_path = dir.join("tokenizer.json");
+        let tok_cfg_path = dir.join("tokenizer_config.json");
+        let tok_json = br#"{
+            "version": "1.0",
+            "added_tokens": [
+                {"id": 0, "content": "<|endoftext|>", "special": true},
+                {"id": 1, "content": "<|im_start|>", "special": true},
+                {"id": 2, "content": "<|im_end|>", "special": true},
+                {"id": 3, "content": "<|eot_id|>", "special": true}
+            ],
+            "model": {
+                "type": "BPE",
+                "vocab": {"<|endoftext|>": 0, "<|im_start|>": 1, "<|im_end|>": 2, "<|eot_id|>": 3, "hi": 4},
+                "merges": []
+            }
+        }"#;
+        let tok_cfg = br#"{
+            "eos_token": "<|endoftext|>",
+            "chat_template": "{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{% endfor %}"
+        }"#;
+        std::fs::write(&tok_json_path, tok_json).expect("write tokenizer.json");
+        std::fs::write(&tok_cfg_path, tok_cfg).expect("write tokenizer_config.json");
+
+        let tj = tok_json_path.to_str().expect("utf8 path");
+        let tc = tok_cfg_path.to_str().expect("utf8 path");
+        let cli_default = run_args(&[
+            "--backend",
+            "cpu",
+            "-c",
+            "64",
+            "--tokenizer-json",
+            tj,
+            "--tokenizer-config",
+            tc,
+        ]);
+        let loaded_default =
+            load(&model, &cli_default, &config::Config::default(), 1).expect("load default");
+
+        let override_tpl =
+            "{% for m in messages %}{{ m['role'] }}\n{{ m['content'] }}<|eot_id|>\n{% endfor %}";
+        let cli_override = run_args(&[
+            "--backend",
+            "cpu",
+            "-c",
+            "64",
+            "--tokenizer-json",
+            tj,
+            "--tokenizer-config",
+            tc,
+            "--chat-template",
+            override_tpl,
+        ]);
+        let loaded_override =
+            load(&model, &cli_override, &config::Config::default(), 1).expect("load override");
+
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(
+            loaded_default.stop_tokens.contains(&2) && !loaded_default.stop_tokens.contains(&3),
+            "default load should derive embedded <|im_end|> (2), not <|eot_id|> (3): {:?}",
+            loaded_default.stop_tokens
+        );
+        assert!(
+            loaded_override.stop_tokens.contains(&3) && !loaded_override.stop_tokens.contains(&2),
+            "override load should retarget to <|eot_id|> (3) instead of embedded <|im_end|> (2): {:?}",
+            loaded_override.stop_tokens
         );
     }
 }
