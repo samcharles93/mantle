@@ -29,6 +29,7 @@ struct CacheInner {
 pub(crate) struct LookupIndexCache {
     max_repos: usize,
     allowed_roots: Vec<PathBuf>,
+    disk_cache_dir: Option<PathBuf>,
     inner: Mutex<CacheInner>,
 }
 
@@ -46,8 +47,14 @@ impl LookupIndexCache {
         Self {
             max_repos,
             allowed_roots: canonical_allowed,
+            disk_cache_dir: None,
             inner: Mutex::new(CacheInner::default()),
         }
+    }
+
+    pub(crate) fn with_disk_cache(mut self, dir: Option<PathBuf>) -> Self {
+        self.disk_cache_dir = dir;
+        self
     }
 
     #[cfg(test)]
@@ -123,10 +130,19 @@ impl LookupIndexCache {
             }
         }
 
-        let index =
-            Arc::new(lookup_index::build(canonical_root, tokenizer).map_err(ApiError::internal)?);
+        let (built, from_disk) = lookup_index::load_or_build_cached(
+            canonical_root,
+            model_id,
+            stamp,
+            tokenizer,
+            self.disk_cache_dir.as_deref(),
+            force_refresh,
+        )
+        .map_err(ApiError::internal)?;
+        let index = Arc::new(built);
+        let rebuilt = !from_disk;
         if self.max_repos == 0 {
-            return Ok((index, true));
+            return Ok((index, rebuilt));
         }
 
         let mut guard = self.inner.lock().expect("lookup cache lock poisoned");
@@ -153,7 +169,7 @@ impl LookupIndexCache {
             };
             guard.entries.remove(&evict);
         }
-        Ok((index, true))
+        Ok((index, rebuilt))
     }
 }
 

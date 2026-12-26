@@ -3,19 +3,130 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use mantle_engine::lookup::LookupIndex;
 use mantle_tokenizer::Tokenizer;
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const BINARY_PROBE_BYTES: usize = 8 * 1024;
+const DISK_STAMP_BYTES: usize = 24;
 
 /// Lightweight directory freshness stamp used to detect modified files.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DirStamp {
     pub file_count: usize,
     pub max_mtime: Option<SystemTime>,
+}
+
+impl DirStamp {
+    fn encode(self) -> [u8; DISK_STAMP_BYTES] {
+        let mut buf = [0u8; DISK_STAMP_BYTES];
+        buf[0..8].copy_from_slice(&(self.file_count as u64).to_le_bytes());
+        match self
+            .max_mtime
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        {
+            Some(dur) => {
+                buf[8..16].copy_from_slice(&dur.as_secs().to_le_bytes());
+                buf[16..20].copy_from_slice(&dur.subsec_nanos().to_le_bytes());
+                buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+            }
+            None => {
+                buf[20..24].copy_from_slice(&0u32.to_le_bytes());
+            }
+        }
+        buf
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < DISK_STAMP_BYTES {
+            return None;
+        }
+        let file_count = usize::try_from(u64::from_le_bytes(bytes[0..8].try_into().ok()?)).ok()?;
+        let has_mtime = u32::from_le_bytes(bytes[20..24].try_into().ok()?);
+        let max_mtime = match has_mtime {
+            0 => None,
+            1 => {
+                let secs = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+                let nanos = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+                Some(UNIX_EPOCH + std::time::Duration::new(secs, nanos))
+            }
+            _ => return None,
+        };
+        Some(Self {
+            file_count,
+            max_mtime,
+        })
+    }
+}
+
+/// Default on-disk cache directory for persisted lookup indexes.
+pub(crate) fn default_cache_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("mantle/lookup"));
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".cache/mantle/lookup"))
+}
+
+fn cache_file_path(cache_dir: &Path, canonical_root: &Path, model_id: &str) -> PathBuf {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &b in canonical_root
+        .to_string_lossy()
+        .as_bytes()
+        .iter()
+        .chain(std::iter::once(&0u8))
+        .chain(model_id.as_bytes())
+    {
+        h1 = (h1 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        h2 = (h2.rotate_left(7) ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    cache_dir.join(format!("lookup-{h1:016x}{h2:016x}.mlkx"))
+}
+
+/// Load a persisted [`LookupIndex`] when its on-disk [`DirStamp`] matches
+/// `stamp`, or build a fresh one and persist it atomically. Returns
+/// `(index, loaded_from_disk)`.
+pub(crate) fn load_or_build_cached(
+    canonical_root: &Path,
+    model_id: &str,
+    stamp: DirStamp,
+    tokenizer: &Tokenizer,
+    cache_dir: Option<&Path>,
+    force_refresh: bool,
+) -> Result<(LookupIndex, bool), String> {
+    let cache_path = cache_dir.map(|dir| cache_file_path(dir, canonical_root, model_id));
+    if !force_refresh
+        && let Some(path) = &cache_path
+        && let Ok(bytes) = fs::read(path)
+        && bytes.len() > DISK_STAMP_BYTES
+        && DirStamp::decode(&bytes[..DISK_STAMP_BYTES]) == Some(stamp)
+        && let Ok(index) = LookupIndex::from_bytes(&bytes[DISK_STAMP_BYTES..])
+    {
+        return Ok((index, true));
+    }
+
+    let index = build(canonical_root, tokenizer)?;
+    if let Some(path) = &cache_path
+        && let Some(parent) = path.parent()
+        && fs::create_dir_all(parent).is_ok()
+    {
+        let payload = index.to_bytes();
+        let mut full = Vec::with_capacity(DISK_STAMP_BYTES + payload.len());
+        full.extend_from_slice(&stamp.encode());
+        full.extend_from_slice(&payload);
+        let tmp = path.with_extension(format!("mlkx.tmp.{}", std::process::id()));
+        if fs::write(&tmp, &full).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+    Ok((index, false))
 }
 
 /// Walk `dir` in sorted order and compute its freshness stamp.
@@ -63,9 +174,20 @@ fn build_into(
 ) -> Result<LookupIndex, String> {
     let root = canonical_dir(dir)?;
     let mut visited = HashSet::from([root.clone()]);
+    let mut files: Vec<(Option<SystemTime>, PathBuf)> = Vec::new();
     visit_dir(&root, &root, &mut visited, &mut |path| {
-        add_file(&mut index, path, tokenizer)
+        let mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+        files.push((mtime, path.to_path_buf()));
+        Ok(true)
     })?;
+    // Index oldest files first so recently edited files are inserted last and
+    // win n-gram ties; equal mtimes break deterministically by path.
+    files.sort_by(|(ma, pa), (mb, pb)| ma.cmp(mb).then_with(|| pa.cmp(pb)));
+    for (_, path) in files {
+        if !add_file(&mut index, &path, tokenizer)? {
+            break;
+        }
+    }
     Ok(index)
 }
 
@@ -239,5 +361,67 @@ mod tests {
         assert_eq!(propose(&index, &[0, 1]), vec![2, 3]);
         assert_eq!(propose(&index, &[2, 3]), Vec::<i32>::new());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recently_modified_file_wins_ngram_ties_and_disk_cache_reuses_stamp() {
+        let dir = temp_dir("recency-and-disk");
+        let cache_dir = temp_dir("recency-and-disk-cache");
+
+        // Write `z_old.txt` first, then sleep briefly or set an older mtime so
+        // `a_new.txt` is strictly newer despite sorting earlier alphabetically.
+        let old_path = dir.join("z_old.txt");
+        let new_path = dir.join("a_new.txt");
+        fs::write(&old_path, "abcd").expect("write old");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&new_path, "abef").expect("write new");
+
+        let root = canonical_dir(&dir).expect("canonical");
+        let stamp = dir_stamp(&root).expect("stamp");
+        let (idx1, from_disk1) = load_or_build_cached(
+            &root,
+            "model-a",
+            stamp,
+            &tokenizer(),
+            Some(&cache_dir),
+            false,
+        )
+        .expect("build and save");
+        assert!(!from_disk1, "first load must build from workspace");
+        let idx1 = Arc::new(idx1);
+        // `a_new.txt` (`abef` = [0,1,4,5]) is newer than `z_old.txt` (`abcd` =
+        // [0,1,2,3]), so [0, 1] proposes [4, 5].
+        assert_eq!(propose(&idx1, &[0, 1]), vec![4, 5]);
+
+        let (idx2, from_disk2) = load_or_build_cached(
+            &root,
+            "model-a",
+            stamp,
+            &tokenizer(),
+            Some(&cache_dir),
+            false,
+        )
+        .expect("load from disk");
+        assert!(from_disk2, "second load with matching stamp must hit disk");
+        assert_eq!(propose(&Arc::new(idx2), &[0, 1]), vec![4, 5]);
+
+        // Modifying a file changes the stamp and forces a fresh rebuild.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&old_path, "abcc").expect("touch old");
+        let stamp2 = dir_stamp(&root).expect("stamp2");
+        let (idx3, from_disk3) = load_or_build_cached(
+            &root,
+            "model-a",
+            stamp2,
+            &tokenizer(),
+            Some(&cache_dir),
+            false,
+        )
+        .expect("rebuild after edit");
+        assert!(!from_disk3, "modified file must invalidate disk cache");
+        assert_eq!(propose(&Arc::new(idx3), &[0, 1]), vec![2, 2]);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&cache_dir);
     }
 }

@@ -618,10 +618,10 @@ pub(crate) fn run(
     if let Some(ref static_root) = args.lookup_index {
         allowed_lookup_roots.push(static_root.clone());
     }
-    let lookup_cache = Arc::new(LookupIndexCache::new(
-        args.lookup_index_max_repos,
-        allowed_lookup_roots,
-    ));
+    let lookup_cache = Arc::new(
+        LookupIndexCache::new(args.lookup_index_max_repos, allowed_lookup_roots)
+            .with_disk_cache(crate::lookup_index::default_cache_dir()),
+    );
 
     let catalog = Arc::new(catalog);
     let slots = Arc::new(SlotPool::start(

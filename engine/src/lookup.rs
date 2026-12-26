@@ -160,6 +160,11 @@ impl Default for LookupIndex {
     }
 }
 
+/// Magic and version for persistent [`LookupIndex`] binary snapshots.
+const LOOKUP_MAGIC: &[u8; 4] = b"MLKX";
+const LOOKUP_VERSION: u32 = 1;
+const LOOKUP_HEADER_BYTES: usize = 40;
+
 impl LookupIndex {
     /// An empty index holding up to 2M tokens.
     pub fn new() -> Self {
@@ -227,6 +232,86 @@ impl LookupIndex {
         let arena = self.tokens.capacity() * std::mem::size_of::<i32>();
         let tables: usize = self.tables.iter().map(OffsetTable::memory_bytes).sum();
         arena + tables
+    }
+
+    /// Encode this index into a deterministic little-endian byte snapshot.
+    ///
+    /// Only the token arena and metadata are written; [`Self::from_bytes`]
+    /// rebuilds the in-memory offset tables on load.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(LOOKUP_HEADER_BYTES + self.tokens.len() * 4);
+        out.extend_from_slice(LOOKUP_MAGIC);
+        out.extend_from_slice(&LOOKUP_VERSION.to_le_bytes());
+        out.extend_from_slice(&(self.max_tokens as u64).to_le_bytes());
+        out.extend_from_slice(&(self.tokens_len as u64).to_le_bytes());
+        out.extend_from_slice(&(self.doc_count as u64).to_le_bytes());
+        out.extend_from_slice(&(self.tokens.len() as u64).to_le_bytes());
+        for &tok in &self.tokens {
+            out.extend_from_slice(&tok.to_le_bytes());
+        }
+        out
+    }
+
+    /// Decode a snapshot written by [`Self::to_bytes`] and rebuild its offset
+    /// tables. Bounds-checked and overflow-safe against corrupt inputs.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < LOOKUP_HEADER_BYTES {
+            return Err("lookup snapshot truncated".to_string());
+        }
+        if &bytes[0..4] != LOOKUP_MAGIC {
+            return Err("lookup snapshot bad magic".to_string());
+        }
+        let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        if version != LOOKUP_VERSION {
+            return Err(format!("lookup snapshot unsupported version {version}"));
+        }
+        let read_u64 = |off: usize| -> u64 {
+            u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
+        };
+        let max_tokens = usize::try_from(read_u64(8))
+            .map_err(|_| "lookup snapshot max_tokens overflow".to_string())?;
+        let tokens_len = usize::try_from(read_u64(16))
+            .map_err(|_| "lookup snapshot tokens_len overflow".to_string())?;
+        let doc_count = usize::try_from(read_u64(24))
+            .map_err(|_| "lookup snapshot doc_count overflow".to_string())?;
+        let arena_len = usize::try_from(read_u64(32))
+            .map_err(|_| "lookup snapshot arena_len overflow".to_string())?;
+        if tokens_len > max_tokens {
+            return Err("lookup snapshot tokens_len exceeds max_tokens".to_string());
+        }
+        let want_bytes = arena_len
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(LOOKUP_HEADER_BYTES))
+            .ok_or_else(|| "lookup snapshot byte length overflow".to_string())?;
+        if bytes.len() != want_bytes {
+            return Err(format!(
+                "lookup snapshot length mismatch: got {}, want {want_bytes}",
+                bytes.len()
+            ));
+        }
+
+        let mut index = Self::with_max_tokens(max_tokens);
+        let mut cur_doc = Vec::new();
+        for chunk in bytes[LOOKUP_HEADER_BYTES..].chunks_exact(4) {
+            let tok = i32::from_le_bytes(chunk.try_into().unwrap());
+            if tok == DOC_BOUNDARY {
+                if !cur_doc.is_empty() {
+                    index.add_tokens(&cur_doc);
+                    cur_doc.clear();
+                }
+            } else if tok < 0 {
+                return Err(format!("lookup snapshot invalid negative token {tok}"));
+            } else {
+                cur_doc.push(tok);
+            }
+        }
+        if !cur_doc.is_empty() {
+            index.add_tokens(&cur_doc);
+        }
+        if index.tokens_len != tokens_len || index.doc_count != doc_count {
+            return Err("lookup snapshot header counts disagree with payload".to_string());
+        }
+        Ok(index)
     }
 
     fn match_ngram(&self, suffix: &[i32], max_len: usize, out: &mut Vec<i32>) -> bool {
@@ -807,5 +892,31 @@ mod tests {
         assert_eq!(propose_with(&mut cleared, &[1, 2]), vec![3, 4]);
         cleared.set_index(None);
         assert_eq!(propose_with(&mut cleared, &[1, 2]), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn lookup_index_round_trip_bytes_and_rejects_corrupt() {
+        let mut idx = LookupIndex::with_max_tokens(128);
+        idx.add_tokens(&[1, 2, 3, 4, 5]);
+        idx.add_tokens(&[10, 20, 30, 40]);
+        idx.add_tokens(&[1, 2, 99, 100]);
+
+        let raw = idx.to_bytes();
+        let restored = LookupIndex::from_bytes(&raw).expect("decode snapshot");
+        assert_eq!(restored.tokens_len(), idx.tokens_len());
+        assert_eq!(restored.doc_count(), idx.doc_count());
+
+        let mut d_orig = LookupDrafter::with_index(PromptLookup::new(4), Some(Arc::new(idx)));
+        let mut d_rest = LookupDrafter::with_index(PromptLookup::new(4), Some(Arc::new(restored)));
+        assert_eq!(propose_with(&mut d_rest, &[1, 2]), propose_with(&mut d_orig, &[1, 2]));
+        assert_eq!(propose_with(&mut d_rest, &[10, 20]), vec![30, 40]);
+
+        assert!(LookupIndex::from_bytes(&raw[..10]).is_err());
+        let mut bad_magic = raw.clone();
+        bad_magic[0] = b'X';
+        assert!(LookupIndex::from_bytes(&bad_magic).is_err());
+        let mut truncated = raw.clone();
+        truncated.pop();
+        assert!(LookupIndex::from_bytes(&truncated).is_err());
     }
 }
