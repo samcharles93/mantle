@@ -508,6 +508,36 @@ pub fn specache_append_kv(
     total_slots: usize,
     head_dim: usize,
 ) -> Result<(), CudaError> {
+    specache_append_kv_with_mirror(
+        cuda,
+        k_f32,
+        v_f32,
+        cache,
+        None,
+        head_slots,
+        uniform_slot,
+        kv_heads,
+        total_slots,
+        head_dim,
+    )
+}
+
+/// Fused Tier-1 VRAM append plus optional contiguous row mirror (`[kv_heads * head_dim]`)
+/// for async D2H Tier-3 staging, converting `(k_f32, v_f32)` once in a single
+/// kernel launch.
+#[allow(clippy::too_many_arguments)]
+pub fn specache_append_kv_with_mirror(
+    cuda: &Cuda,
+    k_f32: &DeviceBuffer,
+    v_f32: &DeviceBuffer,
+    cache: SpecacheKvCacheMut<'_>,
+    mirror: Option<SpecacheKvCacheMut<'_>>,
+    head_slots: Option<&DeviceBuffer>,
+    uniform_slot: usize,
+    kv_heads: usize,
+    total_slots: usize,
+    head_dim: usize,
+) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaSpecacheAppendKV";
     let kv_stride = kv_heads
         .checked_mul(head_dim)
@@ -526,6 +556,36 @@ pub fn specache_append_kv(
     k_f32.require_len(kv_stride, OP)?;
     v_f32.require_len(kv_stride, OP)?;
     let dst = validate_kv_mut(cache, cache_elems, cache_scales, OP)?;
+    let (mk_f16, mv_f16, mk_q8, mks, mv_q8, mvs) = match mirror {
+        Some(m) => {
+            let mirror_scales = kv_heads
+                .checked_mul(head_blocks)
+                .ok_or_else(|| CudaError::invalid(OP, "mirror scale count overflows"))?;
+            let md = validate_kv_mut(m, kv_stride, mirror_scales, OP)?;
+            if md.use_q8 != dst.use_q8 {
+                return Err(CudaError::invalid(
+                    OP,
+                    "mirror dtype must match exact cache dtype",
+                ));
+            }
+            (
+                md.k_f16,
+                md.v_f16,
+                md.k_q8,
+                md.k_scales,
+                md.v_q8,
+                md.v_scales,
+            )
+        }
+        None => (
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ),
+    };
     let head_slots_ptr = match head_slots {
         Some(slots) => {
             slots.require_len(kv_heads, OP)?;
@@ -549,8 +609,8 @@ pub fn specache_append_kv(
     let total_slots_c = dim(OP, "total_slots", total_slots)?;
     let head_dim_c = dim(OP, "head_dim", head_dim)?;
 
-    // SAFETY: input K/V rows, optional slot array, and head-major cache buffers
-    // were bounds- and dtype-checked above.
+    // SAFETY: input K/V rows, optional slot array, head-major cache buffers,
+    // and optional contiguous mirror row were bounds- and dtype-checked above.
     check(
         unsafe {
             ffi::mantleCudaSpecacheAppendKV(
@@ -562,6 +622,12 @@ pub fn specache_append_kv(
                 dst.k_scales,
                 dst.v_q8,
                 dst.v_scales,
+                mk_f16,
+                mv_f16,
+                mk_q8,
+                mks,
+                mv_q8,
+                mvs,
                 head_slots_ptr,
                 uniform_slot_c,
                 kv_heads_c,

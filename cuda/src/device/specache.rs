@@ -11,7 +11,8 @@ use super::{
 };
 use crate::{
     Cuda, DeviceBuffer, PinnedBuffer, SPECACHE_PROXY_BLOCK, SpecacheKvCache, SpecacheKvCacheMut,
-    SpecacheProxyBits, StreamEvent, specache_append_kv, specache_attend_gathered,
+    SpecacheProxyBits, StreamEvent, specache_append_kv, specache_append_kv_with_mirror,
+    specache_attend_gathered,
     specache_calib_stats, specache_prefill_tile_merge, specache_quantize_keys,
     specache_scatter_misses, specache_score_proxy_topk, specache_score_scratch_bytes,
     store_kv_f16_rows, store_kv_pairs_f16, store_kv_pairs_q8_row_broadcast, store_kv_q8_rows,
@@ -1704,6 +1705,36 @@ pub(super) fn rewind_specache_layers(
 // ---------------------------------------------------------------------------
 
 impl SpecacheLayer {
+    /// Queues an async D2H copy from `shared.d2h_dev` (already populated by
+    /// the fused `specache_append_kv_with_mirror` kernel) into
+    /// `shared.d2h_pinned` for draining into `host_kv`.
+    pub(super) fn queue_mirror_d2h_async(
+        &self,
+        cuda: &Cuda,
+        shared: &mut SpecacheShared,
+        pos: usize,
+    ) -> Result<(), DeviceError> {
+        let row_off = self.layer_id * shared.max_kv_stride;
+        let scale_off = self.layer_id * shared.max_blocks_per_row;
+        shared.d2h_pinned.download_from_dev_at(
+            cuda,
+            &shared.d2h_dev,
+            row_off,
+            scale_off,
+            row_off,
+            scale_off,
+            self.kv_stride,
+            self.blocks_per_row,
+        )?;
+        shared.d2h_done.record(cuda)?;
+        shared.pending_d2h.push(PendingD2h {
+            kv_index: self.kv_index,
+            layer_id: self.layer_id,
+            pos,
+        });
+        Ok(())
+    }
+
     /// Converts `(k_normed, v_source)` at `pos` into `shared.d2h_dev` and queues
     /// an async D2H copy into `shared.d2h_pinned` for draining into `host_kv`.
     pub(super) fn mirror_decode_kv_async(
@@ -1966,24 +1997,81 @@ pub(super) fn run_specache_decode_attention(
     let head_dim = layer.head_dim;
 
     if attention.owns_kv {
-        // 1. Append current token into VRAM sink or recent-ring slot.
+        // 1 & 2. Append current token into VRAM sink/recent-ring slot AND
+        //    populate `shared.d2h_dev` in a single fused kernel when the Q8
+        //    block layout aligns per head (always true for F16, and for Q8
+        //    whenever `head_dim % 32 == 0`), avoiding double conversion of
+        //    `(k_normed, v_source)`.
         let write_slot = layer.slot_for_pos(pos);
-        specache_append_kv(
-            cuda,
-            k_normed,
-            v_source,
-            layer.exact_cache.as_view_mut(),
-            None,
-            write_slot,
-            kv_heads,
-            layer.total_slots,
-            head_dim,
-        )?;
-
-        // 2. Convert & queue async D2H mirror into this layer's dedicated row of
-        //    `shared.d2h_dev` -> `shared.d2h_pinned`. Drained into `host_kv` before
-        //    the next step or any host KV read.
-        layer.mirror_decode_kv_async(cuda, shared, k_normed, v_source, pos)?;
+        let can_fuse_mirror = matches!(shared.d2h_dev, ExactKvDev::F16 { .. })
+            || (head_dim.is_multiple_of(32) && layer.blocks_per_row == kv_heads * (head_dim / 32));
+        if can_fuse_mirror {
+            let row_off = layer.layer_id * shared.max_kv_stride;
+            let scale_off = layer.layer_id * shared.max_blocks_per_row;
+            match &mut shared.d2h_dev {
+                ExactKvDev::F16 { k, v } => {
+                    let mut k_row = k.view(row_off, layer.kv_stride)?;
+                    let mut v_row = v.view(row_off, layer.kv_stride)?;
+                    specache_append_kv_with_mirror(
+                        cuda,
+                        k_normed,
+                        v_source,
+                        layer.exact_cache.as_view_mut(),
+                        Some(SpecacheKvCacheMut::F16 {
+                            k: &mut k_row,
+                            v: &mut v_row,
+                        }),
+                        None,
+                        write_slot,
+                        kv_heads,
+                        layer.total_slots,
+                        head_dim,
+                    )?;
+                }
+                ExactKvDev::Q8 {
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                } => {
+                    let mut k_row = k.view(row_off, layer.kv_stride)?;
+                    let mut ks_row = k_scales.view(scale_off, layer.blocks_per_row)?;
+                    let mut v_row = v.view(row_off, layer.kv_stride)?;
+                    let mut vs_row = v_scales.view(scale_off, layer.blocks_per_row)?;
+                    specache_append_kv_with_mirror(
+                        cuda,
+                        k_normed,
+                        v_source,
+                        layer.exact_cache.as_view_mut(),
+                        Some(SpecacheKvCacheMut::Q8 {
+                            k_q8: &mut k_row,
+                            k_scales: &mut ks_row,
+                            v_q8: &mut v_row,
+                            v_scales: &mut vs_row,
+                        }),
+                        None,
+                        write_slot,
+                        kv_heads,
+                        layer.total_slots,
+                        head_dim,
+                    )?;
+                }
+            }
+            layer.queue_mirror_d2h_async(cuda, shared, pos)?;
+        } else {
+            specache_append_kv(
+                cuda,
+                k_normed,
+                v_source,
+                layer.exact_cache.as_view_mut(),
+                None,
+                write_slot,
+                kv_heads,
+                layer.total_slots,
+                head_dim,
+            )?;
+            layer.mirror_decode_kv_async(cuda, shared, k_normed, v_source, pos)?;
+        }
 
         // 3. Proxy quantization (with lazy calibration if a tiny prompt crosses
         //    `sinks + recent` during decode).

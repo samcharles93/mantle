@@ -716,6 +716,12 @@ __global__ void specache_append_kv_kernel(
     float* __restrict__ cache_k_scales,
     int8_t* __restrict__ cache_v_q8,
     float* __restrict__ cache_v_scales,
+    uint16_t* __restrict__ mirror_k_f16,
+    uint16_t* __restrict__ mirror_v_f16,
+    int8_t* __restrict__ mirror_k_q8,
+    float* __restrict__ mirror_k_scales,
+    int8_t* __restrict__ mirror_v_q8,
+    float* __restrict__ mirror_v_scales,
     const int* __restrict__ head_slots,
     int uniform_slot,
     int kv_heads,
@@ -736,16 +742,38 @@ __global__ void specache_append_kv_kernel(
 
     if constexpr (!USE_Q8) {
         uint16_t* dst = (is_v ? cache_v_f16 : cache_k_f16) + dst_row * (size_t)head_dim;
+        uint16_t* mirror_base = is_v ? mirror_v_f16 : mirror_k_f16;
+        uint16_t* mdst =
+            (mirror_base != nullptr) ? (mirror_base + (size_t)kv_h * (size_t)head_dim) : nullptr;
         for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-            dst[d] = __half_as_ushort(__float2half(src[d]));
+            const uint16_t h = __half_as_ushort(__float2half(src[d]));
+            dst[d] = h;
+            if (mdst != nullptr) {
+                mdst[d] = h;
+            }
         }
     } else {
         int8_t* qdst = (is_v ? cache_v_q8 : cache_k_q8) + dst_row * (size_t)head_dim;
         float* sdst = (is_v ? cache_v_scales : cache_k_scales) + dst_row * (size_t)head_blocks;
+        int8_t* mq_base = is_v ? mirror_v_q8 : mirror_k_q8;
+        float* ms_base = is_v ? mirror_v_scales : mirror_k_scales;
+        int8_t* mqdst =
+            (mq_base != nullptr) ? (mq_base + (size_t)kv_h * (size_t)head_dim) : nullptr;
+        float* msdst =
+            (ms_base != nullptr) ? (ms_base + (size_t)kv_h * (size_t)head_blocks) : nullptr;
         const int lane = threadIdx.x & 31;
         const int warps = blockDim.x >> 5;
         for (int blk = threadIdx.x >> 5; blk < head_blocks; blk += warps) {
             mantle_quantize_kv_block_q8(qdst, sdst, src, blk, head_dim, lane);
+            if (mqdst != nullptr) {
+                const int elem = blk * 32 + lane;
+                if (elem < head_dim) {
+                    mqdst[elem] = qdst[elem];
+                }
+                if (lane == 0 && msdst != nullptr) {
+                    msdst[blk] = sdst[blk];
+                }
+            }
         }
     }
 }
@@ -1448,6 +1476,12 @@ int mantleCudaSpecacheAppendKV(
     float* cache_k_scales,
     int8_t* cache_v_q8,
     float* cache_v_scales,
+    uint16_t* mirror_k_f16,
+    uint16_t* mirror_v_f16,
+    int8_t* mirror_k_q8,
+    float* mirror_k_scales,
+    int8_t* mirror_v_q8,
+    float* mirror_v_scales,
     const int* head_slots,
     int uniform_slot,
     int kv_heads,
@@ -1470,7 +1504,8 @@ int mantleCudaSpecacheAppendKV(
         int block = min(256, max(32, head_blocks * 32));
         specache_append_kv_kernel<true><<<grid, block, 0, stream>>>(
             k_f32, v_f32, nullptr, nullptr, cache_k_q8, cache_k_scales, cache_v_q8,
-            cache_v_scales, head_slots, uniform_slot, kv_heads, total_slots, head_dim,
+            cache_v_scales, nullptr, nullptr, mirror_k_q8, mirror_k_scales, mirror_v_q8,
+            mirror_v_scales, head_slots, uniform_slot, kv_heads, total_slots, head_dim,
             head_blocks);
     } else {
         if (!cache_k_f16 || !cache_v_f16) {
@@ -1479,7 +1514,8 @@ int mantleCudaSpecacheAppendKV(
         int block = min(256, max(32, ((head_dim + 31) / 32) * 32));
         specache_append_kv_kernel<false><<<grid, block, 0, stream>>>(
             k_f32, v_f32, cache_k_f16, cache_v_f16, nullptr, nullptr, nullptr, nullptr,
-            head_slots, uniform_slot, kv_heads, total_slots, head_dim, head_blocks);
+            mirror_k_f16, mirror_v_f16, nullptr, nullptr, nullptr, nullptr, head_slots,
+            uniform_slot, kv_heads, total_slots, head_dim, head_blocks);
     }
     return cudaGetLastError();
 }
