@@ -346,6 +346,41 @@ pub struct Sigma {
     scratch: SigmaScratch,
 }
 
+/// Pack persistent `f32` GEMM panels for BF16 weights when the host has enough
+/// available memory to hold twice the container size plus 2 GiB of headroom.
+fn sigma_should_pack_bf16(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        let need = meta
+            .len()
+            .saturating_mul(2)
+            .saturating_add(2 * 1024 * 1024 * 1024);
+        let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") else {
+            return false;
+        };
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    return kb.saturating_mul(1024) >= need;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 impl Sigma {
     /// Load a `nemotron_labs_sigma` container.
     pub fn load(path: impl AsRef<Path>, max_context: usize) -> Result<Self, LoadError> {
@@ -357,7 +392,7 @@ impl Sigma {
             .ok_or_else(|| LoadError::Unsupported(format!("{}: no HF config", path.display())))?;
         let config_json = container.section_data(section)?;
         let config = SigmaConfig::from_json(config_json)?;
-        let instance = load_model_with_config(
+        let mut instance = load_model_with_config(
             &model,
             config_json,
             max_context,
@@ -381,7 +416,7 @@ impl Sigma {
         let embed_dim = config.embed_dim;
 
         let opts = LoadOptions::default();
-        let head = load_mat(&model, "diffusion_head.weight", false, &opts)?;
+        let mut head = load_mat(&model, "diffusion_head.weight", false, &opts)?;
         if head.rows() != vocab || head.cols() != hidden {
             return Err(LoadError::Shape {
                 name: "diffusion_head.weight".to_string(),
@@ -391,6 +426,12 @@ impl Sigma {
                     head.cols()
                 ),
             });
+        }
+        if sigma_should_pack_bf16(path) {
+            for layer in &mut instance.layers {
+                layer.pack_bf16_panels();
+            }
+            head.pack_bf16_in_place();
         }
         let input_linear = load_mat(&model, "replaid_input_linear.weight", false, &opts)?;
         let gamma_linear = load_mat(&model, "replaid_gamma_linear.weight", false, &opts)?;

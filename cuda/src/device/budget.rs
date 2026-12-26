@@ -308,7 +308,7 @@ pub(super) fn account_weight(
     total: &mut usize,
 ) -> Result<(), DeviceError> {
     let (key, bytes) = match weight {
-        Weight::Dense { mat, .. } => {
+        Weight::Dense { mat, .. } | Weight::DensePacked { mat, .. } => {
             let layout = match mat.dtype {
                 ModelDType::BF16 => ResidentLayout::DenseBf16,
                 ModelDType::F32 => ResidentLayout::DenseF32,

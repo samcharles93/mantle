@@ -783,7 +783,9 @@ pub(super) fn host_embedding_row(
     row.clear();
     row.resize(embedding.cols(), 0.0);
     match embedding {
-        Weight::Dense { mat, .. } => copy_dense_row(mat, token as usize, row),
+        Weight::Dense { mat, .. } | Weight::DensePacked { mat, .. } => {
+            copy_dense_row(mat, token as usize, row)
+        }
         quantized => {
             let view = quant_view(quantized)?;
             dequantize_row(row, &view, token as usize)

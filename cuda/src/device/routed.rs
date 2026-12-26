@@ -7,7 +7,7 @@ use super::*;
 pub(super) fn router_is_bf16(moe: &MoELayer, experts: usize, hidden: usize) -> bool {
     matches!(
         &moe.router,
-        Weight::Dense { mat, .. }
+        Weight::Dense { mat, .. } | Weight::DensePacked { mat, .. }
             if mat.dtype == ModelDType::BF16
                 && mat.rows >= experts
                 && mat.cols == hidden
@@ -32,7 +32,7 @@ pub(super) fn upload_router_and_bias(
     hidden: usize,
 ) -> Result<(DeviceBuffer, Option<DeviceBuffer>, usize), DeviceError> {
     let router = if router_is_bf16(moe, experts, hidden) {
-        let Weight::Dense { mat, .. } = &moe.router else {
+        let (Weight::Dense { mat, .. } | Weight::DensePacked { mat, .. }) = &moe.router else {
             return Err(unsupported("expected dense bf16 router"));
         };
         let buf = cuda.alloc_bf16(experts * hidden)?;

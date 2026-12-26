@@ -3558,7 +3558,7 @@ fn load_attention_q_and_gate(
 
 fn split_fused_gate_up(fused: Weight) -> Result<(Weight, Weight), LoadError> {
     match fused {
-        Weight::Dense { name, mat } => {
+        Weight::Dense { name, mat } | Weight::DensePacked { name, mat, .. } => {
             let half = mat.rows / 2;
             let gate = mat.slice_rows(0, half)?;
             let up = mat.slice_rows(half, mat.rows)?;

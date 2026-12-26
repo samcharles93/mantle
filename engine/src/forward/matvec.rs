@@ -68,7 +68,9 @@ pub(crate) fn matvec(
     crate::taps::record(name, &x[..cols]);
 
     match weight {
-        Weight::Dense { mat, .. } => dense_matvec(dst, mat, x, name),
+        Weight::Dense { mat, .. } | Weight::DensePacked { mat, .. } => {
+            dense_matvec(dst, mat, x, name)
+        }
         Weight::Quant { cache, .. } => {
             let bpr = cache.blocks_per_row;
             if !cpu::features().avx2 {
@@ -439,7 +441,9 @@ pub(super) fn weight_group_backend(weight: &Weight) -> Option<GroupBackend> {
         }
         Weight::QuantRaw { mat, .. } if mat.dtype == DType::Q8 => Some(GroupBackend::RawQ8),
         Weight::Quant { .. } => Some(GroupBackend::QuantCached),
-        Weight::Dense { mat, .. } if mat.dtype == DType::BF16 => Some(GroupBackend::DenseBf16),
+        Weight::Dense { mat, .. } | Weight::DensePacked { mat, .. } if mat.dtype == DType::BF16 => {
+            Some(GroupBackend::DenseBf16)
+        }
         _ => None,
     }
 }
@@ -947,7 +951,7 @@ pub(crate) fn bytes_as_f32(raw: &[u8]) -> Option<&[f32]> {
 
 pub(crate) fn embed_row(weight: &Weight, tok: usize, out: &mut [f32]) -> Result<(), ForwardError> {
     let mat = weight.mat();
-    if !matches!(weight, Weight::Dense { .. }) {
+    if !matches!(weight, Weight::Dense { .. } | Weight::DensePacked { .. }) {
         return dequantize_row(out, &quant_mat(weight), tok)
             .map_err(|message| shape_error(weight.name(), message));
     }

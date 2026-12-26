@@ -845,7 +845,7 @@ pub(super) fn check_weight_shape(
 /// Validate that a weight family can be made resident.
 pub(super) fn require_device_weight(weight: &Weight, name: &str) -> Result<(), DeviceError> {
     match weight {
-        Weight::Dense { mat, .. } => match mat.dtype {
+        Weight::Dense { mat, .. } | Weight::DensePacked { mat, .. } => match mat.dtype {
             ModelDType::BF16 | ModelDType::F32 => Ok(()),
             other => Err(unsupported(format!(
                 "{name}: dense dtype {other} is not BF16 or F32"
@@ -890,7 +890,7 @@ pub(super) fn require_device_weight(weight: &Weight, name: &str) -> Result<(), D
 /// The embedding may be dense or quantized; it is decoded one row at a time.
 pub(super) fn require_device_embedding(weight: &Weight) -> Result<(), DeviceError> {
     match weight {
-        Weight::Dense { mat, .. } => match mat.dtype {
+        Weight::Dense { mat, .. } | Weight::DensePacked { mat, .. } => match mat.dtype {
             ModelDType::BF16 | ModelDType::F32 => Ok(()),
             other => Err(unsupported(format!(
                 "{}: embedding dtype {other} is not BF16 or F32",

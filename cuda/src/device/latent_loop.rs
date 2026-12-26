@@ -923,7 +923,7 @@ fn host_weight_matmat(
         return Err(shape(weight.name(), "host matmat buffer length mismatch"));
     }
     match weight {
-        Weight::Dense { mat, .. } => match mat.dtype {
+        Weight::Dense { mat, .. } | Weight::DensePacked { mat, .. } => match mat.dtype {
             ModelDType::BF16 => {
                 let bmat = Bf16Mat {
                     rows: mat.rows,

@@ -1530,7 +1530,7 @@ fn embed_tokens_for_block(model: &ForwardModel, tokens: &[i32]) -> Result<Vec<f3
         let dst = &mut rows[r * hidden..(r + 1) * hidden];
         let id = tok as usize;
         match &inst.embeddings {
-            Weight::Dense { mat, .. } => {
+            Weight::Dense { mat, .. } | Weight::DensePacked { mat, .. } => {
                 let raw = mat.raw();
                 let start = id * mat.stride;
                 match mat.dtype {
@@ -1602,7 +1602,7 @@ fn project_hidden_to_logits(
     }
     let mut logits = vec![0.0f32; n_rows * vocab];
     match &inst.output {
-        Weight::Dense { mat, .. } => match mat.dtype {
+        Weight::Dense { mat, .. } | Weight::DensePacked { mat, .. } => match mat.dtype {
             DType::BF16 => {
                 let w = Bf16Mat {
                     rows: mat.rows,

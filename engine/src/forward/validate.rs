@@ -1046,7 +1046,7 @@ pub(super) fn check_embedding(
         ));
     }
     match weight {
-        Weight::Dense { .. } => validate_weight_payload(weight),
+        Weight::Dense { .. } | Weight::DensePacked { .. } => validate_weight_payload(weight),
         _ if mat.dtype.is_uq() => Err(unsupported(
             weight.name(),
             "UQ embedding lookup is not ported",
@@ -1078,7 +1078,7 @@ pub(super) fn check_mat(
 
 pub(super) fn validate_weight_payload(weight: &Weight) -> Result<(), ForwardError> {
     match weight {
-        Weight::Dense { mat, .. } => {
+        Weight::Dense { mat, .. } | Weight::DensePacked { mat, .. } => {
             let elem = match mat.dtype {
                 DType::F32 => 4,
                 DType::BF16 | DType::F16 => 2,

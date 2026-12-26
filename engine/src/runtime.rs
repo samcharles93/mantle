@@ -14,7 +14,10 @@ use crate::kv::{AttnCache, KvDtype};
 use crate::loader::LoadError;
 use crate::model::{Mat, NativeExpertMat};
 use crate::vision::VisionTower;
+use mantle_kernels::cpu;
+use mantle_kernels::gemm::gemm::{DEFAULT_TILE_N, PackedWeightF32};
 use mantle_kernels::gemm::quant::{BuiltPacked4x8, BuiltQuantCache};
+use std::sync::Arc;
 use mantle_model::MtpHFConfig;
 use mantle_model::RopeTables;
 use mantle_model::SingleForwardHFConfig;
@@ -31,6 +34,13 @@ use mcf::DType;
 pub enum Weight {
     /// f32, bf16 or f16 payload read directly from the mapping.
     Dense { name: String, mat: Mat },
+    /// Dense BF16 payload with persistent column-tile-packed `f32` panels for
+    /// repeated GEMM passes (such as CPU diffusion).
+    DensePacked {
+        name: String,
+        mat: Mat,
+        packed: Arc<PackedWeightF32>,
+    },
     /// Quantized payload with the load-time int8 cache built.
     Quant {
         name: String,
@@ -52,6 +62,7 @@ impl Weight {
     pub fn name(&self) -> &str {
         match self {
             Self::Dense { name, .. }
+            | Self::DensePacked { name, .. }
             | Self::Quant { name, .. }
             | Self::Packed4 { name, .. }
             | Self::QuantRaw { name, .. } => name,
@@ -61,10 +72,43 @@ impl Weight {
     pub fn mat(&self) -> &Mat {
         match self {
             Self::Dense { mat, .. }
+            | Self::DensePacked { mat, .. }
             | Self::Quant { mat, .. }
             | Self::Packed4 { mat, .. }
             | Self::QuantRaw { mat, .. } => mat,
         }
+    }
+
+    pub fn packed_f32(&self) -> Option<&PackedWeightF32> {
+        match self {
+            Self::DensePacked { packed, .. } => Some(packed),
+            _ => None,
+        }
+    }
+
+    /// Pre-pack a BF16 dense weight into persistent `f32` column panels for
+    /// `gemm_par_wt`. No-op for non-BF16, already-packed, quantized, or tiny
+    /// weights, or on hosts without AVX2.
+    pub fn pack_bf16_in_place(&mut self) {
+        if !cpu::features().avx2 {
+            return;
+        }
+        let Self::Dense { name, mat } = self else {
+            return;
+        };
+        if mat.dtype != DType::BF16 || mat.rows < 32 || mat.cols < 32 {
+            return;
+        }
+        let packed = Arc::new(PackedWeightF32::from_bf16(
+            mat.rows,
+            mat.cols,
+            mat.stride,
+            mat.raw(),
+            DEFAULT_TILE_N,
+        ));
+        let name = std::mem::take(name);
+        let mat = mat.clone();
+        *self = Self::DensePacked { name, mat, packed };
     }
 
     pub fn rows(&self) -> usize {
@@ -1546,6 +1590,24 @@ pub struct Layer {
 }
 
 impl Layer {
+    /// Pre-pack BF16 attention and FFN projection weights into persistent
+    /// `f32` column panels for repeated GEMM passes.
+    pub fn pack_bf16_panels(&mut self) {
+        for slot in [
+            &mut self.wq,
+            &mut self.wk,
+            &mut self.wv,
+            &mut self.wo,
+            &mut self.ffn_up,
+            &mut self.ffn_gate,
+            &mut self.ffn_down,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            slot.pack_bf16_in_place();
+        }
+    }
     /// The attention and FFN input norms of a single-stream layer; `None` for a
     /// layer whose residual is a set of streams.
     pub fn single_norms(&self) -> Option<(&LoadedVec, &LoadedVec)> {

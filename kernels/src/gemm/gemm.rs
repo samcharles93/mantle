@@ -521,8 +521,87 @@ fn block_update_alpha1_packed(
 
 // --- GEMM with a transposed weight operand (GemmParWT) ----------------------
 
-/// Weight operand for [`gemm_par_wt`]: f32 data, or f16/bf16 raw bytes in the
-/// standard `[out, in]` layout.
+/// Persistent column-tile-packed `f32` weight panels for [`gemm_par_wt`].
+///
+/// Stores a `[rows, cols]` weight matrix pre-widened and transposed into
+/// contiguous `[cols, width]` strips for each `tile_n`-wide column panel:
+/// `data[j0 * cols + k * width + jj] == W[j0 + jj, k]` where
+/// `width = tile_n.min(rows - j0)`. Because each strip is contiguous along `k`,
+/// every `(j0, k0)` tile is a direct subslice for any `tile_k`, bit-identical
+/// to `pack_b_tile_wt` without per-call widening or transpose.
+#[derive(Clone, Debug)]
+pub struct PackedWeightF32 {
+    pub rows: usize,
+    pub cols: usize,
+    pub tile_n: usize,
+    pub data: Vec<f32>,
+}
+
+impl PackedWeightF32 {
+    /// Pack a BF16 `[rows, cols]` row-major weight matrix (row stride `stride`)
+    /// into persistent `f32` column panels for `tile_n`.
+    pub fn from_bf16(rows: usize, cols: usize, stride: usize, raw: &[u8], tile_n: usize) -> Self {
+        assert!(
+            tile_n > 0 && tile_n <= MAX_TILE_N,
+            "gemm: packed tile_n {tile_n} out of range 1..={MAX_TILE_N}"
+        );
+        assert!(stride >= cols, "gemm: packed BF16 stride shorter than cols");
+        if rows == 0 || cols == 0 {
+            return Self {
+                rows,
+                cols,
+                tile_n,
+                data: Vec::new(),
+            };
+        }
+        let need_bytes = ((rows - 1) * stride + cols) * 2;
+        assert!(
+            raw.len() >= need_bytes,
+            "gemm: packed BF16 buffer holds {} bytes, need {need_bytes}",
+            raw.len()
+        );
+        let mut data = vec![0.0f32; rows * cols];
+        let strip_elems = tile_n * cols;
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = cpu::features().avx2;
+        data.par_chunks_mut(strip_elems)
+            .enumerate()
+            .for_each(|(strip_idx, strip)| {
+                let j0 = strip_idx * tile_n;
+                let width = (rows - j0).min(tile_n);
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 {
+                    // SAFETY: avx2 detected; bounds checked above and inside `pack_b_wt_bf16`.
+                    unsafe { avx2::pack_b_wt_bf16(strip, raw, stride, 0, cols, j0, width) };
+                    return;
+                }
+                for jj in 0..width {
+                    let row_base = (j0 + jj) * stride;
+                    for kk in 0..cols {
+                        let off = (row_base + kk) * 2;
+                        let u = u16::from_le_bytes([raw[off], raw[off + 1]]);
+                        strip[kk * width + jj] = bf16_to_f32(u);
+                    }
+                }
+            });
+        Self {
+            rows,
+            cols,
+            tile_n,
+            data,
+        }
+    }
+
+    #[inline]
+    fn elem(&self, row: usize, col: usize) -> f32 {
+        let j0 = (row / self.tile_n) * self.tile_n;
+        let width = (self.rows - j0).min(self.tile_n);
+        self.data[j0 * self.cols + col * width + (row - j0)]
+    }
+}
+
+/// Weight operand for [`gemm_par_wt`]: f32 data, f16/bf16 raw bytes in the
+/// standard `[out, in]` layout, or persistent column-tile-packed `f32` panels.
 #[derive(Clone, Copy, Debug)]
 pub enum WeightRef<'a> {
     F32(MatRef<'a>),
@@ -533,6 +612,7 @@ pub enum WeightRef<'a> {
         dtype: DType,
         raw: &'a [u8],
     },
+    PackedF32(&'a PackedWeightF32),
 }
 
 impl WeightRef<'_> {
@@ -540,12 +620,14 @@ impl WeightRef<'_> {
         match self {
             Self::F32(m) => m.rows,
             Self::Raw { rows, .. } => *rows,
+            Self::PackedF32(p) => p.rows,
         }
     }
     fn cols(&self) -> usize {
         match self {
             Self::F32(m) => m.cols,
             Self::Raw { cols, .. } => *cols,
+            Self::PackedF32(p) => p.cols,
         }
     }
     fn mat_elem(&self, row: usize, col: usize) -> f32 {
@@ -562,13 +644,14 @@ impl WeightRef<'_> {
                     _ => panic!("gemm: GemmParWT supports f32/f16/bf16 weights only"),
                 }
             }
+            Self::PackedF32(p) => p.elem(row, col),
         }
     }
 }
 
 fn supported_weight(w: &WeightRef<'_>) -> bool {
     match w {
-        WeightRef::F32(_) => true,
+        WeightRef::F32(_) | WeightRef::PackedF32(_) => true,
         WeightRef::Raw { dtype, .. } => *dtype == DType::F16 || *dtype == DType::BF16,
     }
 }
@@ -661,7 +744,12 @@ pub fn gemm_par_wt(
                 stride: width,
                 data: &mut buf,
             };
-            let mut pack_b = vec![0.0f32; MAX_TILE_K * MAX_TILE_N];
+            let need_pack = !matches!(w, WeightRef::PackedF32(p) if p.tile_n == tn && cs.is_multiple_of(tn));
+            let mut pack_b = if need_pack {
+                vec![0.0f32; MAX_TILE_K * MAX_TILE_N]
+            } else {
+                Vec::new()
+            };
             gemm_range_cols_wt(&cfg, &mut local_c, a, w, cs, ce, cs, &mut pack_b);
             buf
         })
@@ -697,7 +785,12 @@ pub fn gemm_wt_serial(
         return;
     }
     scale_rows_beta(c, 0, c.rows, beta);
-    let mut pack_b = vec![0.0f32; MAX_TILE_K * MAX_TILE_N];
+    let need_pack = !matches!(w, WeightRef::PackedF32(p) if p.tile_n == cfg.tile_n);
+    let mut pack_b = if need_pack {
+        vec![0.0f32; MAX_TILE_K * MAX_TILE_N]
+    } else {
+        Vec::new()
+    };
     gemm_range_cols_wt(&cfg, c, a, w, 0, c.cols, 0, &mut pack_b);
 }
 
@@ -732,6 +825,28 @@ fn gemm_range_cols_wt(
     let tn = cfg.tile_n;
     let tk = cfg.tile_k;
     let k = a.cols;
+    if let WeightRef::PackedF32(packed) = w
+        && packed.tile_n == tn
+        && cs.is_multiple_of(tn)
+    {
+        for j0 in (cs..ce).step_by(tn) {
+            let j_max = (j0 + tn).min(ce);
+            let width = j_max - j0;
+            let strip_base = j0 * k;
+            for k0 in (0..k).step_by(tk) {
+                let k_max = (k0 + tk).min(k);
+                let k_inner = k_max - k0;
+                let tile = &packed.data[strip_base + k0 * width..strip_base + k_max * width];
+                for i0 in (0..c.rows).step_by(tm) {
+                    let i_max = (i0 + tm).min(c.rows);
+                    block_update_alpha1_packed(
+                        c, a, tile, c_col_base, 0, i0, i_max, j0, width, k0, k_inner,
+                    );
+                }
+            }
+        }
+        return;
+    }
     for j0 in (cs..ce).step_by(tn) {
         let j_max = (j0 + tn).min(ce);
         let width = j_max - j0;
@@ -1736,6 +1851,130 @@ mod tests {
                         "{dtype:?} m={m} beta={beta}: max_diff={max_diff} wrong_diff={wrong_diff}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_f32_bf16_matches_raw_bf16_bit_for_bit() {
+        for &(m, n, k, stride) in &[(32, 64, 96, 96), (64, 77, 211, 224), (17, 31, 45, 48)] {
+            let a_data: Vec<f32> = (0..m * k)
+                .map(|i| ((i % 29) as f32 - 14.0) * 0.07)
+                .collect();
+            let wrong_a: Vec<f32> = a_data
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| if i % 2 == 0 { v + 1.0 } else { v - 1.0 })
+                .collect();
+            let mut raw = vec![0u8; n * stride * 2];
+            for r in 0..n {
+                for c in 0..k {
+                    let f = (((r * 13 + c * 7) % 41) as f32 - 20.0) * 0.05;
+                    let bits = (f.to_bits() >> 16) as u16;
+                    let off = (r * stride + c) * 2;
+                    raw[off..off + 2].copy_from_slice(&bits.to_le_bytes());
+                }
+            }
+            let cfg = select_gemm_config(m, k, n);
+            let packed = PackedWeightF32::from_bf16(n, k, stride, &raw, cfg.tile_n);
+            let av = MatRef {
+                rows: m,
+                cols: k,
+                stride: k,
+                data: &a_data,
+            };
+            let w_raw = WeightRef::Raw {
+                rows: n,
+                cols: k,
+                stride,
+                dtype: DType::BF16,
+                raw: &raw,
+            };
+            let w_packed = WeightRef::PackedF32(&packed);
+            for &beta in &[0.0f32, 1.0] {
+                let init: Vec<f32> = (0..m * n).map(|i| (i % 7) as f32 * 0.25).collect();
+                let mut c_raw = init.clone();
+                let mut c_packed = init.clone();
+                let mut c_ser = init.clone();
+                let mut c_wrong = init;
+                gemm_par_wt(
+                    cfg,
+                    &mut MatMut {
+                        rows: m,
+                        cols: n,
+                        stride: n,
+                        data: &mut c_raw,
+                    },
+                    &av,
+                    &w_raw,
+                    1.0,
+                    beta,
+                    4,
+                );
+                gemm_par_wt(
+                    cfg,
+                    &mut MatMut {
+                        rows: m,
+                        cols: n,
+                        stride: n,
+                        data: &mut c_packed,
+                    },
+                    &av,
+                    &w_packed,
+                    1.0,
+                    beta,
+                    4,
+                );
+                gemm_wt_serial(
+                    cfg,
+                    &mut MatMut {
+                        rows: m,
+                        cols: n,
+                        stride: n,
+                        data: &mut c_ser,
+                    },
+                    &av,
+                    &w_packed,
+                    1.0,
+                    beta,
+                );
+                gemm_par_wt(
+                    cfg,
+                    &mut MatMut {
+                        rows: m,
+                        cols: n,
+                        stride: n,
+                        data: &mut c_wrong,
+                    },
+                    &MatRef {
+                        rows: m,
+                        cols: k,
+                        stride: k,
+                        data: &wrong_a,
+                    },
+                    &w_packed,
+                    1.0,
+                    beta,
+                    4,
+                );
+                for i in 0..c_raw.len() {
+                    assert_eq!(
+                        c_packed[i].to_bits(),
+                        c_raw[i].to_bits(),
+                        "par mismatch at ({m},{n},{k}) beta={beta} idx={i}"
+                    );
+                    assert_eq!(
+                        c_ser[i].to_bits(),
+                        c_raw[i].to_bits(),
+                        "ser mismatch at ({m},{n},{k}) beta={beta} idx={i}"
+                    );
+                }
+                let wrong_diff = c_wrong
+                    .iter()
+                    .zip(&c_raw)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(wrong_diff > 1.0, "wrong input must diverge: {wrong_diff}");
             }
         }
     }

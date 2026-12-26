@@ -1067,7 +1067,7 @@ fn planned_lm_head_screen_bytes_for_weight(
     lm_head_multiplier: f32,
 ) -> Result<usize, DeviceError> {
     let (layout, resident_bytes) = match weight {
-        Weight::Dense { mat, .. } => match mat.dtype {
+        Weight::Dense { mat, .. } | Weight::DensePacked { mat, .. } => match mat.dtype {
             ModelDType::BF16 => (
                 ResidentLayout::DenseBf16,
                 mat.rows.saturating_mul(mat.stride).saturating_mul(2),

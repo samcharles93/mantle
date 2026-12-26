@@ -291,12 +291,13 @@ impl BatchScratch {
 // Support gate
 // ---------------------------------------------------------------------------
 
-/// `supportedGemmWeight`: f32 data, or f16/bf16 raw storage.
+/// `supportedGemmWeight`: f32 data, or f16/bf16 raw storage (or persistent
+/// packed f32 panels).
 fn supported_gemm_weight(weight: &Weight) -> bool {
     matches!(
         weight,
-        Weight::Dense { mat, .. }
-            if matches!(mat.dtype, DType::F32 | DType::F16 | DType::BF16)
+        Weight::DensePacked { .. } | Weight::Dense { .. }
+            if matches!(weight.mat().dtype, DType::F32 | DType::F16 | DType::BF16)
     )
 }
 
@@ -2264,7 +2265,7 @@ fn use_small_batch_bf16(weight: &Weight, n: usize) -> bool {
         && cpu::features().avx2
         && matches!(
             weight,
-            Weight::Dense { mat, .. } if mat.dtype == DType::BF16
+            Weight::Dense { mat, .. } | Weight::DensePacked { mat, .. } if mat.dtype == DType::BF16
         )
         && !weight.raw().is_empty()
 }
@@ -2450,20 +2451,21 @@ fn dense_weight_ref<'a>(
 
 /// The `GemmParWT` weight view for a dense f32/f16/bf16 projection.
 fn weight_ref(weight: &Weight) -> Result<WeightRef<'_>, ForwardError> {
-    let Weight::Dense { mat, .. } = weight else {
-        return Err(shape_error(
+    match weight {
+        Weight::DensePacked { packed, .. } => Ok(WeightRef::PackedF32(packed)),
+        Weight::Dense { mat, .. } => dense_weight_ref(
+            weight.name(),
+            mat.rows,
+            mat.cols,
+            mat.stride,
+            mat.dtype,
+            mat.raw(),
+        ),
+        _ => Err(shape_error(
             weight.name(),
             "tiled GEMM needs a dense weight",
-        ));
-    };
-    dense_weight_ref(
-        weight.name(),
-        mat.rows,
-        mat.cols,
-        mat.stride,
-        mat.dtype,
-        mat.raw(),
-    )
+        )),
+    }
 }
 
 /// Serial row-batched projection over contiguous rows `row0..row0 + row_count`
@@ -2576,6 +2578,37 @@ pub(crate) fn project_weight_rows_serial(
         return Ok(());
     }
     match weight {
+        Weight::DensePacked { mat, packed, .. } => {
+            if n <= SMALL_BATCH_MAX_ROWS && cpu::features().avx2 && cpu::features().fma {
+                project_dense_mat_rows_serial(weight.name(), dst, mat, 0, mat.rows, src, n)
+            } else {
+                if dst.len() < n * rows || src.len() < n * cols {
+                    return Err(shape_error(
+                        weight.name(),
+                        format!(
+                            "serial batched projection needs {n} rows but buffers hold {} x {}",
+                            dst.len(),
+                            src.len()
+                        ),
+                    ));
+                }
+                let cfg = select_gemm_config(n, cols, rows);
+                let mut c = MatMut {
+                    rows: n,
+                    cols: rows,
+                    stride: rows,
+                    data: &mut dst[..n * rows],
+                };
+                let a = MatRef {
+                    rows: n,
+                    cols,
+                    stride: cols,
+                    data: &src[..n * cols],
+                };
+                gemm_wt_serial(cfg, &mut c, &a, &WeightRef::PackedF32(packed), 1.0, 0.0);
+                Ok(())
+            }
+        }
         Weight::Dense { mat, .. } => {
             project_dense_mat_rows_serial(weight.name(), dst, mat, 0, mat.rows, src, n)
         }

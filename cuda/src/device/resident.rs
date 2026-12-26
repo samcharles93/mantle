@@ -420,7 +420,9 @@ pub(super) fn gather_embedding_row_dev(
 /// path.
 pub(super) fn embedding_gatherable(weight: &Weight) -> bool {
     match weight {
-        Weight::Dense { mat, .. } => matches!(mat.dtype, ModelDType::BF16 | ModelDType::F32),
+        Weight::Dense { mat, .. } | Weight::DensePacked { mat, .. } => {
+            matches!(mat.dtype, ModelDType::BF16 | ModelDType::F32)
+        }
         Weight::Quant { .. } => true,
         Weight::Packed4 { mat, .. } | Weight::QuantRaw { mat, .. } => {
             matches!(
@@ -482,7 +484,7 @@ pub(super) fn upload_weight(
     cache: &mut WeightCache,
 ) -> Result<Resident, DeviceError> {
     match weight {
-        Weight::Dense { mat, .. } => {
+        Weight::Dense { mat, .. } | Weight::DensePacked { mat, .. } => {
             let layout = match mat.dtype {
                 ModelDType::BF16 => ResidentLayout::DenseBf16,
                 ModelDType::F32 => ResidentLayout::DenseF32,
