@@ -447,6 +447,14 @@ fn validate_device_request(backend: &str, cache_type: &str) -> Result<String, pa
     Ok(backend_norm)
 }
 
+fn parse_cpu_sigma_kv(cache_type: &str) -> (mantle_engine::kv::KvDtype, &'static str) {
+    match cache_type.trim().to_ascii_lowercase().as_str() {
+        "f16" => (mantle_engine::kv::KvDtype::F16, "f16"),
+        "q8" => (mantle_engine::kv::KvDtype::Q8, "q8"),
+        _ => (mantle_engine::kv::KvDtype::F32, "f32"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_backend(
     path: &Path,
@@ -459,8 +467,9 @@ fn load_backend(
 ) -> Result<(LoadedSigmaBackend, &'static str, Option<ProfileReport>), Box<dyn std::error::Error>> {
     let backend_norm = validate_device_request(backend, cache_type)?;
     if backend_norm == "cpu" {
-        let sigma = Sigma::load(path, max_context.unwrap_or(0))?;
-        return Ok((LoadedSigmaBackend::Cpu(Box::new(sigma)), "f32", None));
+        let (kv_dtype, kv_label) = parse_cpu_sigma_kv(cache_type);
+        let sigma = Sigma::load_with_kv(path, max_context.unwrap_or(0), kv_dtype)?;
+        return Ok((LoadedSigmaBackend::Cpu(Box::new(sigma)), kv_label, None));
     }
 
     #[cfg(feature = "cuda")]
@@ -529,8 +538,9 @@ fn load_backend(
         style::notice("backend auto: this build has no CUDA (just build-cuda); running on the CPU");
     }
 
-    let sigma = Sigma::load(path, max_context.unwrap_or(0))?;
-    Ok((LoadedSigmaBackend::Cpu(Box::new(sigma)), "f32", None))
+    let (kv_dtype, kv_label) = parse_cpu_sigma_kv(cache_type);
+    let sigma = Sigma::load_with_kv(path, max_context.unwrap_or(0), kv_dtype)?;
+    Ok((LoadedSigmaBackend::Cpu(Box::new(sigma)), kv_label, None))
 }
 
 /// Loads a `nemotron_labs_sigma` checkpoint when requested in diffusion or

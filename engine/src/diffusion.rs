@@ -416,8 +416,18 @@ fn sigma_should_pack_bf16(path: &Path) -> bool {
 }
 
 impl Sigma {
-    /// Load a `nemotron_labs_sigma` container.
+    /// Load a `nemotron_labs_sigma` container with an `f32` KV cache.
     pub fn load(path: impl AsRef<Path>, max_context: usize) -> Result<Self, LoadError> {
+        Self::load_with_kv(path, max_context, crate::kv::KvDtype::F32)
+    }
+
+    /// Load a `nemotron_labs_sigma` container with an explicit KV cache dtype
+    /// (`f32`, `f16`, or `q8`).
+    pub fn load_with_kv(
+        path: impl AsRef<Path>,
+        max_context: usize,
+        cache_type: crate::kv::KvDtype,
+    ) -> Result<Self, LoadError> {
         let path = path.as_ref();
         let model = ModelFile::map(path)?;
         let container = mcf::File::map(path)?;
@@ -431,9 +441,9 @@ impl Sigma {
             config_json,
             max_context,
             &LoadOptions {
-                build_quant_cache: false,
+                build_quant_cache: true,
                 cache_q8: false,
-                cache_type: crate::kv::KvDtype::F32,
+                cache_type,
                 disable_swa: false,
                 load_mtp: false,
             },

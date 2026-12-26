@@ -672,6 +672,62 @@ fn fused_commit_and_denoise_matches_separate_passes_bit_for_bit() {
 }
 
 #[test]
+fn sigma_cpu_f16_and_q8_kv_caches_match_f32_committed_tokens() {
+    use mantle_engine::kv::KvDtype;
+
+    let fixture = fixture();
+    let run = &fixture.ddim;
+    let config = SampleConfig {
+        steps: run.steps,
+        block_length: run.block_length,
+        sampler: Sampler::Ddim,
+        time_schedule: TimeSchedule::LogSnr,
+        cfg: run.cfg,
+        score_temp: run.score_temp,
+        gamma_bounds: GammaBounds::Checkpoint,
+        last_step: LastStep::Argmax,
+        self_conditioning: None,
+        ..SampleConfig::default()
+    };
+    let make_noise = || {
+        let mut stream = Vec::new();
+        for block in &run.blocks {
+            stream.extend(flatten_f64(&block.z0));
+        }
+        InjectedNoise::new(stream)
+    };
+    let max_new = run.blocks.len() * run.block_length;
+
+    let mut f32_sigma = Sigma::load_with_kv(tiny_path(), 0, KvDtype::F32).expect("load f32");
+    let (want_tokens, _) = f32_sigma
+        .generate(
+            &run.prompt_ids,
+            max_new,
+            &config,
+            &mut make_noise(),
+            &mut |_| true,
+        )
+        .expect("f32 generate");
+
+    for kv in [KvDtype::F16, KvDtype::Q8] {
+        let mut sigma = Sigma::load_with_kv(tiny_path(), 0, kv).expect("load kv");
+        let (got_tokens, _) = sigma
+            .generate(
+                &run.prompt_ids,
+                max_new,
+                &config,
+                &mut make_noise(),
+                &mut |_| true,
+            )
+            .expect("kv generate");
+        assert_eq!(
+            got_tokens, want_tokens,
+            "Sigma {kv:?} KV committed tokens diverged from f32"
+        );
+    }
+}
+
+#[test]
 fn the_ddim_run_replays_the_reference_from_its_noise() {
     let fixture = fixture();
     let run = &fixture.ddim;
