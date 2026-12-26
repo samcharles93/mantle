@@ -1084,7 +1084,7 @@ impl SigmaBackend for DeviceSigma {
         let device_need = match need {
             DenoiseNeed::Mean => DeviceDenoiseNeed::Mean,
             DenoiseNeed::Argmax => DeviceDenoiseNeed::Argmax,
-            DenoiseNeed::Logits => DeviceDenoiseNeed::Logits,
+            DenoiseNeed::ReadoutLogits | DenoiseNeed::Logits => DeviceDenoiseNeed::Logits,
         };
         let out = DeviceSigma::denoise_step(self, z, rows, gamma, x_sc, guidance, device_need)
             .map_err(device_to_forward_error)?;

@@ -27,8 +27,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mantle_engine::diffusion::{
-    DenoiseProgress, GammaBounds, GenerateHooks, InjectedNoise, LastStep, SampleConfig, Sampler,
-    Sigma, SpecConfig, SplitMix64Noise, StepObserver, TimeSchedule,
+    DenoiseNeed, DenoiseProgress, GammaBounds, GenerateHooks, InjectedNoise, LastStep, NoiseSource,
+    SampleConfig, Sampler, Sigma, SigmaBackend, SpecConfig, SplitMix64Noise, StepObserver,
+    TimeSchedule,
 };
 use mantle_engine::loader::open_container;
 use mantle_ops::norm::rms_norm;
@@ -1314,5 +1315,189 @@ fn self_conditioning_override_disables_self_conditioning() {
     assert_eq!(tok_off, tok_cfg_off);
     for (a, b) in rec_off.seen.iter().zip(&rec_cfg_off.seen) {
         assert_eq!(max_abs(&a.logits, &b.logits), 0.0);
+    }
+}
+
+#[test]
+fn final_step_readout_skips_softmax_e_and_guidance_with_identical_tokens() {
+    let fixture = fixture();
+    let prompt = &fixture.ddim.prompt_ids;
+    let vocab = fixture.config.vocab_size;
+
+    // Direct `DenoiseNeed::ReadoutLogits` check: conditional branch only
+    // (`nfe == 1`), no `x_cond`/`x_guided`, and conditional logits bit-identical
+    // to `DenoiseNeed::Logits` even when CFG is active.
+    let case = &fixture.denoise;
+    let z = flatten_f64(&case.z);
+    let x_sc: Vec<f64> = flatten2(&case.x_selfcond)
+        .into_iter()
+        .map(f64::from)
+        .collect();
+    let mut sigma = Sigma::load(tiny_path(), 0).expect("load sigma");
+    let _ = sigma.model.prefill(&case.prefix_ids).expect("prefix");
+    let full = sigma
+        .denoise_step(
+            &z,
+            case.rows,
+            case.gamma,
+            Some(&x_sc),
+            case.guidance,
+            DenoiseNeed::Logits,
+        )
+        .expect("full denoise");
+    let readout_only = sigma
+        .denoise_step(
+            &z,
+            case.rows,
+            case.gamma,
+            Some(&x_sc),
+            case.guidance,
+            DenoiseNeed::ReadoutLogits,
+        )
+        .expect("readout-only denoise");
+    assert_eq!(full.nfe, 2);
+    assert_eq!(readout_only.nfe, 1);
+    assert!(readout_only.x_cond.is_empty());
+    assert!(readout_only.x_guided.is_empty());
+    assert!(readout_only.argmax.is_empty());
+    assert_eq!(
+        max_abs(&full.logits, &readout_only.logits),
+        0.0,
+        "ReadoutLogits conditional logits differed from full Logits"
+    );
+
+    // End-to-end `LastStep::Softmax` and `LastStep::Argmax` with CFG > 1:
+    // without an observer the final step skips CFG and `softmax_e` (saving 1
+    // NFE per block) while committing the exact same tokens.
+    for last_step in [LastStep::Argmax, LastStep::Softmax] {
+        let cfg = SampleConfig {
+            steps: 3,
+            block_length: 4,
+            sampler: Sampler::Ddim,
+            time_schedule: TimeSchedule::LogSnr,
+            cfg: 2.5,
+            score_temp: 1.0,
+            last_step,
+            gamma_bounds: GammaBounds::Checkpoint,
+            time_rho: 7.0,
+            self_conditioning: None,
+        };
+        let mut s_fast = Sigma::load(tiny_path(), 0).expect("load");
+        let mut n_fast = SplitMix64Noise::new(4242);
+        let (tok_fast, stats_fast) = s_fast
+            .generate(prompt, 8, &cfg, &mut n_fast, &mut |_| true)
+            .expect("fast generate");
+
+        let mut s_obs = Sigma::load(tiny_path(), 0).expect("load");
+        let mut n_obs = SplitMix64Noise::new(4242);
+        let mut rec = Recorder {
+            seen: Vec::new(),
+            vocab,
+        };
+        let (tok_obs, stats_obs) = s_obs
+            .generate_with_observer(prompt, 8, &cfg, &mut n_obs, &mut |_| true, &mut rec)
+            .expect("observed generate");
+
+        assert_eq!(
+            tok_fast, tok_obs,
+            "{last_step:?} readout tokens diverged when skipping final softmax_e"
+        );
+        // 2 blocks * (3 guided steps * 2 NFE + 1 unguided readout step * 1 NFE) = 14
+        // vs 2 blocks * 4 steps * 2 NFE = 16 with observer.
+        assert_eq!(stats_fast.nfe, 14, "{last_step:?} should save 1 NFE/block");
+        assert_eq!(stats_obs.nfe, 16);
+    }
+}
+
+#[test]
+fn reused_scratch_and_side_caches_do_not_leak_across_steps_or_shapes() {
+    let fixture = fixture();
+    let case = &fixture.denoise;
+    let ed = fixture.config.embed_dim;
+    let hidden = fixture.config.hidden_size;
+
+    let mut reused = Sigma::load(tiny_path(), 0).expect("load sigma");
+    let _ = reused.model.prefill(&case.prefix_ids).expect("prefix");
+
+    // Exercise varying row counts (4 -> 2 -> 6 -> 4) across Mean, Logits,
+    // ReadoutLogits, Argmax, and both guided and isolated blocks so any stale
+    // tail in `SigmaScratch` or `Model::isolated_caches` would show up.
+    let mut rng = SplitMix64Noise::new(9001);
+    for &(rows, gamma, guidance, need) in &[
+        (4usize, 2.0, 2.0, DenoiseNeed::Mean),
+        (2, -1.5, 2.5, DenoiseNeed::Logits),
+        (6, 0.5, 1.0, DenoiseNeed::ReadoutLogits),
+        (3, -3.0, 2.0, DenoiseNeed::Argmax),
+        (4, -0.8, 3.0, DenoiseNeed::Logits),
+    ] {
+        let mut z = vec![0.0f64; rows * ed];
+        rng.fill_normal(&mut z);
+        let got = reused
+            .denoise_step(&z, rows, gamma, None, guidance, need)
+            .expect("reused denoise");
+
+        let mut fresh = Sigma::load(tiny_path(), 0).expect("load fresh");
+        let _ = fresh.model.prefill(&case.prefix_ids).expect("fresh prefix");
+        let want = fresh
+            .denoise_step(&z, rows, gamma, None, guidance, need)
+            .expect("fresh denoise");
+
+        assert_eq!(got.nfe, want.nfe);
+        assert_eq!(got.argmax, want.argmax);
+        assert_eq!(got.logits.len(), want.logits.len());
+        assert_eq!(got.x_cond.len(), want.x_cond.len());
+        assert_eq!(got.x_guided.len(), want.x_guided.len());
+        if !got.logits.is_empty() {
+            assert_eq!(max_abs(&got.logits, &want.logits), 0.0);
+        }
+        if !got.x_cond.is_empty() {
+            assert_eq!(max_abs_f64(&got.x_cond, &want.x_cond), 0.0);
+            assert_eq!(max_abs_f64(&got.x_guided, &want.x_guided), 0.0);
+        }
+
+        // Also check `block_without_prefix` directly across changing widths.
+        let h_rows: Vec<f32> = (0..rows * hidden)
+            .map(|i| ((i as f32) * 0.13).sin())
+            .collect();
+        let iso_reused = reused.block_isolated(&h_rows).expect("reused isolated");
+        let iso_fresh = fresh.block_isolated(&h_rows).expect("fresh isolated");
+        assert_eq!(
+            max_abs(&iso_reused, &iso_fresh),
+            0.0,
+            "isolated side cache leaked stale state at rows={rows}"
+        );
+    }
+}
+
+#[test]
+fn broadcast_time_embedding_matches_identical_rows() {
+    // With identical noise rows `z` and no self-conditioning, every row of the
+    // projected input `h` must be bit-identical (confirming the single-row
+    // gamma projection broadcasts cleanly across the whole block).
+    let fixture = fixture();
+    let case = &fixture.denoise;
+    let ed = fixture.config.embed_dim;
+    let hidden = fixture.config.hidden_size;
+    let rows = 5usize;
+    let row_z = &case.z[0];
+    let z: Vec<f64> = (0..rows).flat_map(|_| row_z.iter().copied()).collect();
+    assert_eq!(z.len(), rows * ed);
+
+    let mut sigma = Sigma::load(tiny_path(), 0).expect("load sigma");
+    let _ = sigma.model.prefill(&case.prefix_ids).expect("prefix");
+    sigma.capture = true;
+    let out = sigma
+        .denoise(&z, rows, case.gamma, None, 1.0)
+        .expect("denoise");
+    let first = &out.h[..hidden];
+    for r in 1..rows {
+        let got = &out.h[r * hidden..(r + 1) * hidden];
+        assert!(
+            first
+                .iter()
+                .zip(got)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "broadcast time embedding differed on row {r}"
+        );
     }
 }

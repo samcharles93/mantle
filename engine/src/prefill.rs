@@ -1261,7 +1261,19 @@ pub(crate) fn block_non_causal(
 /// - a non-causal short convolution. [`non_causal_ineligible`] refuses recurrent
 ///   layers rather than running a causal filter over a bidirectional span.
 pub fn block_bidirectional(model: &mut Model, rows: &[f32]) -> Result<Vec<f32>, ForwardError> {
-    block_rows(model, rows, BlockPrefix::Cached)
+    let mut out = Vec::new();
+    block_rows_into(model, rows, BlockPrefix::Cached, &mut out)?;
+    Ok(out)
+}
+
+/// Same as [`block_bidirectional`], writing the `[rows, hidden]` residuals
+/// into a caller-owned buffer to avoid per-step allocation.
+pub(crate) fn block_bidirectional_into(
+    model: &mut Model,
+    rows: &[f32],
+    out: &mut Vec<f32>,
+) -> Result<(), ForwardError> {
+    block_rows_into(model, rows, BlockPrefix::Cached, out)
 }
 
 /// The same bidirectional span with no prefix: the row group sees only itself.
@@ -1274,7 +1286,9 @@ pub fn block_bidirectional(model: &mut Model, rows: &[f32]) -> Result<Vec<f32>, 
 /// does not cancel the way relative RoPE angles do; the fresh caches simply
 /// address the span from slot 0.
 pub fn block_without_prefix(model: &mut Model, rows: &[f32]) -> Result<Vec<f32>, ForwardError> {
-    block_rows(model, rows, BlockPrefix::Without)
+    let mut out = Vec::new();
+    block_rows_into(model, rows, BlockPrefix::Without, &mut out)?;
+    Ok(out)
 }
 
 /// Both guidance branches of a block in one pass. `rows` is the conditional
@@ -1283,7 +1297,19 @@ pub fn block_without_prefix(model: &mut Model, rows: &[f32]) -> Result<Vec<f32>,
 /// second [`block_without_prefix`], with every projection run once over both.
 /// Returns the hidden rows in the same order.
 pub fn block_guided(model: &mut Model, rows: &[f32]) -> Result<Vec<f32>, ForwardError> {
-    block_rows(model, rows, BlockPrefix::Guided)
+    let mut out = Vec::new();
+    block_rows_into(model, rows, BlockPrefix::Guided, &mut out)?;
+    Ok(out)
+}
+
+/// Same as [`block_guided`], writing the `[2 * rows, hidden]` residuals into a
+/// caller-owned buffer to avoid per-step allocation.
+pub(crate) fn block_guided_into(
+    model: &mut Model,
+    rows: &[f32],
+    out: &mut Vec<f32>,
+) -> Result<(), ForwardError> {
+    block_rows_into(model, rows, BlockPrefix::Guided, out)
 }
 
 /// Causal encode of `tokens` at their own positions: K/V written, `Pos`
@@ -1373,11 +1399,38 @@ enum BlockPrefix {
     Guided,
 }
 
-fn block_rows(
+/// Ensure `caches` holds one side cache per layer with matching dtype/stride
+/// and capacity for at least `n` positions, reusing existing allocations when
+/// already large enough.
+fn ensure_isolated_caches(instance: &Instance, caches: &mut Vec<AttnCache>, n: usize) {
+    let reusable = caches.len() == instance.layers.len()
+        && caches
+            .iter()
+            .zip(instance.layers.iter())
+            .all(|(side, layer)| {
+                let main = &layer.attn_cache;
+                side.dtype() == main.dtype()
+                    && side.kv_stride() == main.kv_stride()
+                    && side.cache_len() >= n
+            });
+    if !reusable {
+        *caches = instance
+            .layers
+            .iter()
+            .map(|layer| {
+                let cache = &layer.attn_cache;
+                AttnCache::new(cache.dtype(), cache.kv_stride(), n)
+            })
+            .collect();
+    }
+}
+
+fn block_rows_into(
     model: &mut Model,
     rows: &[f32],
     prefix: BlockPrefix,
-) -> Result<Vec<f32>, ForwardError> {
+    out: &mut Vec<f32>,
+) -> Result<(), ForwardError> {
     let hidden = model.dims.hidden;
     if hidden == 0 || !rows.len().is_multiple_of(hidden) {
         return Err(shape_error(
@@ -1419,26 +1472,23 @@ fn block_rows(
         });
     }
 
-    // Empty caches addressed from slot 0, for a prefix-free span.
-    let fresh = |model: &Model| -> Vec<AttnCache> {
-        model
+    if prefix != BlockPrefix::Cached {
+        ensure_isolated_caches(&model.instance, &mut model.isolated_caches, n);
+    }
+
+    // Cache slots written by this pass, and the model position of the first
+    // row. A prefix-free span swaps the reusable side caches into the layers
+    // for the duration of the call and swaps them back afterwards.
+    let (start_pos, position_offset, swapped) = if prefix == BlockPrefix::Without {
+        for (layer, cache) in model
             .instance
             .layers
-            .iter()
-            .map(|layer| {
-                let cache = &layer.attn_cache;
-                AttnCache::new(cache.dtype(), cache.kv_stride(), n)
-            })
-            .collect()
-    };
-    // Cache slots written by this pass, the model position of the first row,
-    // and the caches swapped in for a prefix-free span.
-    let (start_pos, position_offset, caches) = if prefix == BlockPrefix::Without {
-        let mut saved = fresh(model);
-        for (layer, cache) in model.instance.layers.iter_mut().zip(saved.iter_mut()) {
+            .iter_mut()
+            .zip(model.isolated_caches.iter_mut())
+        {
             std::mem::swap(&mut layer.attn_cache, cache);
         }
-        (0, model.pos, Some(saved))
+        (0, model.pos, true)
     } else {
         // A block stores every row before any row attends, which is only valid
         // while it does not wrap the ring cache.
@@ -1454,11 +1504,7 @@ fn block_rows(
                 ));
             }
         }
-        (model.pos, 0, None)
-    };
-    let mut isolated = match prefix {
-        BlockPrefix::Guided => Some(fresh(model)),
-        _ => None,
+        (model.pos, 0, false)
     };
 
     preflight_caches(&mut model.instance, start_pos, n);
@@ -1470,6 +1516,7 @@ fn block_rows(
             batch,
             config,
             hidden_taps,
+            isolated_caches,
             ..
         } = model;
         let batch = match batch.as_mut() {
@@ -1481,61 +1528,44 @@ fn block_rows(
                 &mut local
             }
         };
-        match isolated.as_deref_mut() {
-            Some(isolated) => {
-                // One chunk: `total` is within `max_batch`, checked above.
-                let mut hidden_rows = Vec::new();
-                chunk_forward(
-                    instance,
-                    scratch,
-                    batch,
-                    config,
-                    hidden_taps,
-                    Input::Rows { data: rows, hidden },
-                    BatchTarget::Prefill {
-                        start_pos,
-                        position_offset,
-                        rope_delta: 0,
-                        positions_3d: None,
-                        non_causal: true,
-                        isolated: Some(isolated),
-                    },
-                    Emit::None,
-                    Some(&mut hidden_rows),
-                    None,
-                )
-                .map(|_| ChunkResult {
-                    rows: Vec::new(),
-                    hidden: Some(hidden_rows),
-                    streams: None,
-                })
-            }
-            None => run_chunks(
-                instance,
-                scratch,
-                batch,
-                config,
-                hidden_taps,
-                Input::Rows { data: rows, hidden },
+        let isolated = if prefix == BlockPrefix::Guided {
+            Some(isolated_caches.as_mut_slice())
+        } else {
+            None
+        };
+        // One chunk: `total` is within `max_batch`, checked above.
+        chunk_forward(
+            instance,
+            scratch,
+            batch,
+            config,
+            hidden_taps,
+            Input::Rows { data: rows, hidden },
+            BatchTarget::Prefill {
                 start_pos,
                 position_offset,
-                0,
-                None,
-                Emit::None,
-                true,
-                true,
-                false,
-            ),
-        }
+                rope_delta: 0,
+                positions_3d: None,
+                non_causal: true,
+                isolated,
+            },
+            Emit::None,
+            Some(out),
+            None,
+        )
     };
-    if let Some(saved) = caches {
-        for (layer, cache) in model.instance.layers.iter_mut().zip(saved) {
-            layer.attn_cache = cache;
+    if swapped {
+        for (layer, cache) in model
+            .instance
+            .layers
+            .iter_mut()
+            .zip(model.isolated_caches.iter_mut())
+        {
+            std::mem::swap(&mut layer.attn_cache, cache);
         }
     }
-    result?
-        .hidden
-        .ok_or_else(|| shape_error("continuous block", "hidden rows were not captured"))
+    result?;
+    Ok(())
 }
 
 /// Why a non-causal block of `n` tokens cannot run. Used at draft load time.
