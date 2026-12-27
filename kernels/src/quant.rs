@@ -3141,6 +3141,104 @@ mod avx2 {
         }
     }
 
+    /// Two rows of a `tq` matvec evaluated together so each block's activations
+    /// `(x0, x1)` and activation scale `xs[b]` are loaded once across both rows,
+    /// matching the bit-exact reduction order of [`tq_row`].
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn tq_rows_2<const BPG: usize, D>(
+        data0: *const u8,
+        data1: *const u8,
+        scales0: *const u8,
+        scales1: *const u8,
+        x: *const i16,
+        xs: *const f32,
+        blocks: usize,
+        dot: D,
+    ) -> (__m256, __m256)
+    where
+        D: Fn(__m256i, __m256i, __m256i, __m256i) -> __m256i,
+    {
+        const { assert!(8 % BPG == 0) };
+        // SAFETY: caller guarantees `data0/1` hold `blocks.div_ceil(8)` super-blocks,
+        // `x/xs` hold `blocks` blocks, and `scales0/1` hold one bf16 per group.
+        unsafe {
+            let group_scale = |scales: *const u8, g: usize| {
+                let bits = (scales.add(2 * g) as *const u16).read_unaligned();
+                _mm256_set1_ps(f32::from_bits(u32::from(u16::from_le(bits)) << 16))
+            };
+            let mut row0 = _mm256_setzero_ps();
+            let mut row1 = _mm256_setzero_ps();
+            let mut group0 = _mm256_setzero_ps();
+            let mut group1 = _mm256_setzero_ps();
+            let supers = blocks.div_ceil(8);
+            for s in 0..supers {
+                let sup0 = data0.add(s * mcf::TQ_SUPER_BYTES);
+                let sup1 = data1.add(s * mcf::TQ_SUPER_BYTES);
+                if s + 2 < supers {
+                    _mm_prefetch(
+                        data0.add((s + 2) * mcf::TQ_SUPER_BYTES) as *const i8,
+                        _MM_HINT_T0,
+                    );
+                    _mm_prefetch(
+                        data1.add((s + 2) * mcf::TQ_SUPER_BYTES) as *const i8,
+                        _MM_HINT_T0,
+                    );
+                }
+                let first = s * 8;
+                macro_rules! block2 {
+                    ($j:literal) => {
+                        if first + $j < blocks {
+                            let b = first + $j;
+                            let xb = x.add(b * super::BLOCK);
+                            let x0 = load_i16x16(xb);
+                            let x1 = load_i16x16(xb.add(16));
+                            let d0 = _mm256_cvtepi32_ps(dot(
+                                unpack_tq_half::<{ 2 * $j }>(sup0),
+                                unpack_tq_half::<{ 2 * $j + 1 }>(sup0),
+                                x0,
+                                x1,
+                            ));
+                            let d1 = _mm256_cvtepi32_ps(dot(
+                                unpack_tq_half::<{ 2 * $j }>(sup1),
+                                unpack_tq_half::<{ 2 * $j + 1 }>(sup1),
+                                x0,
+                                x1,
+                            ));
+                            let xscale = _mm256_broadcast_ss(&*xs.add(b));
+                            if $j % BPG == 0 {
+                                group0 = _mm256_mul_ps(d0, xscale);
+                                group1 = _mm256_mul_ps(d1, xscale);
+                            } else {
+                                group0 = _mm256_fmadd_ps(d0, xscale, group0);
+                                group1 = _mm256_fmadd_ps(d1, xscale, group1);
+                            }
+                            if $j % BPG == BPG - 1 {
+                                let g = b / BPG;
+                                row0 = _mm256_fmadd_ps(group0, group_scale(scales0, g), row0);
+                                row1 = _mm256_fmadd_ps(group1, group_scale(scales1, g), row1);
+                            }
+                        }
+                    };
+                }
+                block2!(0);
+                block2!(1);
+                block2!(2);
+                block2!(3);
+                block2!(4);
+                block2!(5);
+                block2!(6);
+                block2!(7);
+            }
+            if !blocks.is_multiple_of(BPG) {
+                let g = blocks / BPG;
+                row0 = _mm256_fmadd_ps(group0, group_scale(scales0, g), row0);
+                row1 = _mm256_fmadd_ps(group1, group_scale(scales1, g), row1);
+            }
+            (row0, row1)
+        }
+    }
+
     #[inline(always)]
     pub(super) unsafe fn hsum_ps(v: __m256) -> f32 {
         let mut t = [0.0f32; 8];
@@ -3159,27 +3257,46 @@ mod avx2 {
         x: &super::QuantVec<'_>,
         dot: D,
     ) where
-        D: Fn(__m256i, __m256i, *const i16) -> __m256i + Copy,
+        D: Fn(__m256i, __m256i, __m256i, __m256i) -> __m256i + Copy,
     {
+        let row_bytes = w.supers_per_row * mcf::TQ_SUPER_BYTES;
+        let row_scales = w.groups_per_row * 2;
+        let rows = dst.len();
         macro_rules! rows {
-            ($bpg:literal) => {
-                for (r, out) in dst.iter_mut().enumerate() {
-                    // SAFETY: the caller checked every region covers `dst.len()`
-                    // rows of `blocks` blocks.
-                    *out = unsafe {
-                        hsum_ps(tq_row::<$bpg, _>(
-                            w.data
-                                .as_ptr()
-                                .add(r * w.supers_per_row * mcf::TQ_SUPER_BYTES),
-                            w.scales.as_ptr().add(r * w.groups_per_row * 2),
+            ($bpg:literal) => {{
+                let mut r = 0usize;
+                while r + 2 <= rows {
+                    // SAFETY: the caller checked every region covers `rows` rows of `blocks` blocks.
+                    let (a0, a1) = unsafe {
+                        tq_rows_2::<$bpg, _>(
+                            w.data.as_ptr().add(r * row_bytes),
+                            w.data.as_ptr().add((r + 1) * row_bytes),
+                            w.scales.as_ptr().add(r * row_scales),
+                            w.scales.as_ptr().add((r + 1) * row_scales),
                             x.q16.as_ptr(),
                             x.scales.as_ptr(),
                             blocks,
                             dot,
+                        )
+                    };
+                    dst[r] = unsafe { hsum_ps(a0) };
+                    dst[r + 1] = unsafe { hsum_ps(a1) };
+                    r += 2;
+                }
+                if r < rows {
+                    // SAFETY: `r < rows` and bounds checked by caller.
+                    dst[r] = unsafe {
+                        hsum_ps(tq_row::<$bpg, _>(
+                            w.data.as_ptr().add(r * row_bytes),
+                            w.scales.as_ptr().add(r * row_scales),
+                            x.q16.as_ptr(),
+                            x.scales.as_ptr(),
+                            blocks,
+                            |q0, q1, xp| dot(q0, q1, load_i16x16(xp), load_i16x16(xp.add(16))),
                         ))
                     };
                 }
-            };
+            }};
         }
         match w.blocks_per_group {
             2 => rows!(2),
@@ -3200,11 +3317,8 @@ mod avx2 {
     ) {
         // SAFETY: forwarded from the caller.
         unsafe {
-            matvec_tq_with(dst, w, blocks, x, |q0, q1, x| {
-                _mm256_add_epi32(
-                    _mm256_madd_epi16(q0, load_i16x16(x)),
-                    _mm256_madd_epi16(q1, load_i16x16(x.add(16))),
-                )
+            matvec_tq_with(dst, w, blocks, x, |q0, q1, x0, x1| {
+                _mm256_add_epi32(_mm256_madd_epi16(q0, x0), _mm256_madd_epi16(q1, x1))
             })
         }
     }
@@ -4400,12 +4514,8 @@ mod vnni {
     ) {
         // SAFETY: forwarded from the caller.
         unsafe {
-            super::avx2::matvec_tq_with(dst, w, blocks, x, |q0, q1, x| {
-                dpwssd(
-                    dpwssd(_mm256_setzero_si256(), q0, load_i16x16(x)),
-                    q1,
-                    load_i16x16(x.add(16)),
-                )
+            super::avx2::matvec_tq_with(dst, w, blocks, x, |q0, q1, x0, x1| {
+                dpwssd(dpwssd(_mm256_setzero_si256(), q0, x0), q1, x1)
             })
         }
     }
