@@ -1042,7 +1042,7 @@ fn encode_tc_rows(
         .collect();
 
     if let Some(factor) = factor {
-        const TILE: usize = 32;
+        const TILE: usize = 64;
         let mut work = vec![0.0f32; TILE * cols];
         let mut err_block = vec![0.0f32; TILE * group];
         let mut u_buf = [[0u8; 32]; 2];
