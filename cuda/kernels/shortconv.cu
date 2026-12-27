@@ -363,6 +363,69 @@ __global__ void causal_shortconv_f32_kernel(
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
 
+    if constexpr (MAX_K == 4) {
+        // Host dispatches MAX_K=4 strictly for kernel == 4, so every lag is a
+        // compile-time constant and ring/static_taps stay in registers.
+        float ring[4];
+#pragma unroll
+        for (int lag = 1; lag < 4; ++lag) {
+            ring[lag] = state[(size_t)(3 - lag) * channels + c];
+        }
+        int head = DYNAMIC ? (c / head_dim) : 0;
+        float static_taps[4];
+        if constexpr (!DYNAMIC) {
+            const float* w_c = weight + (size_t)c * 4;
+#pragma unroll
+            for (int lag = 0; lag < 4; ++lag) {
+                static_taps[lag] = w_c[3 - lag];
+            }
+        } else {
+#pragma unroll
+            for (int lag = 0; lag < 4; ++lag) {
+                static_taps[lag] = weight[(size_t)lag * channels + c];
+            }
+        }
+        for (int t = 0; t < n_tokens; ++t) {
+            float x_cur = src[(size_t)t * channels + c];
+            ring[0] = x_cur;
+            float sum = 0.0f;
+            if constexpr (DYNAMIC) {
+                const float* dyn = dynamic + ((size_t)t * heads + head) * 4;
+#pragma unroll
+                for (int lag = 0; lag < 4; ++lag) {
+                    sum += (static_taps[lag] + dyn[lag]) * ring[lag];
+                }
+            } else {
+#pragma unroll
+                for (int lag = 0; lag < 4; ++lag) {
+                    sum += static_taps[lag] * ring[lag];
+                }
+            }
+            float conv_val = (sum + x_cur) / scale;
+            if (residual_base != nullptr) {
+                float base_val = residual_base[(size_t)t * channels + c];
+                if (boundary_dst != nullptr) {
+                    if (t == 0) {
+                        boundary_dst[c] = base_val;
+                    }
+                    dst[(size_t)t * channels + c] = conv_val;
+                } else {
+                    dst[(size_t)t * channels + c] = base_val + conv_val;
+                }
+            } else {
+                dst[(size_t)t * channels + c] = conv_val;
+            }
+            ring[3] = ring[2];
+            ring[2] = ring[1];
+            ring[1] = ring[0];
+        }
+#pragma unroll
+        for (int lag = 1; lag < 4; ++lag) {
+            state[(size_t)(3 - lag) * channels + c] = ring[lag];
+        }
+        return;
+    }
+
     float ring[MAX_K];
     for (int lag = 1; lag < kernel; ++lag) {
         ring[lag] = state[(size_t)(kernel - 1 - lag) * channels + c];
@@ -480,20 +543,17 @@ __device__ __forceinline__ float sc_static_step_1tok(
         }
         return (sum + x_cur) * inv_sqrt_k1;
     }
-    float old_h[3];
-    for (int lag = 1; lag < kernel; ++lag) {
-        old_h[lag - 1] = state[(size_t)(kernel - 1 - lag) * channels + c];
+    if (kernel == 3) {
+        const float h0 = state[(size_t)channels + c];
+        const float h1 = state[c];
+        const float sum = w_c[2] * x_cur + w_c[1] * h0 + w_c[0] * h1;
+        state[c] = h0;
+        state[(size_t)channels + c] = x_cur;
+        return (sum + x_cur) * inv_sqrt_k1;
     }
-    float sum = w_c[kernel - 1] * x_cur;
-    for (int lag = 1; lag < kernel; ++lag) {
-        sum += w_c[kernel - 1 - lag] * old_h[lag - 1];
-    }
-    for (int lag = kernel - 1; lag >= 2; --lag) {
-        state[(size_t)(kernel - 1 - lag) * channels + c] = old_h[lag - 2];
-    }
-    if (kernel > 1) {
-        state[(size_t)(kernel - 2) * channels + c] = x_cur;
-    }
+    const float h0 = state[c];
+    const float sum = w_c[1] * x_cur + w_c[0] * h0;
+    state[c] = x_cur;
     return (sum + x_cur) * inv_sqrt_k1;
 }
 
@@ -540,23 +600,29 @@ __global__ void inkling_local_qkvr_prep_store_q8_kernel(const InklingLocalQkvrAr
     const float* src = is_k ? a.k : a.v;
     const float inv_sqrt_k1 = rsqrtf((float)(a.kernel + 1));
 
-    float vals[4];
+    float vals[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float sum_sq = 0.0f;
-    for (int r = 0; tid + r * 128 < a.head_dim; ++r) {
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
         const int i = tid + r * 128;
-        const int c = h * a.head_dim + i;
-        const float v = sc_static_step_1tok(
-            src[c], conv_w + (size_t)c * a.kernel, conv_state, channels, c, a.kernel, inv_sqrt_k1);
-        vals[r] = v;
-        sum_sq += v * v;
+        if (i < a.head_dim) {
+            const int c = h * a.head_dim + i;
+            const float v = sc_static_step_1tok(
+                src[c], conv_w + (size_t)c * a.kernel, conv_state, channels, c, a.kernel, inv_sqrt_k1);
+            vals[r] = v;
+            sum_sq += v * v;
+        }
     }
     const float total = sc_block_sum_128(sum_sq, red);
     const float factor = is_k
         ? fminf(a.qk_threshold / (sqrtf(total) + 1e-6f), 1.0f)
         : rsqrtf(total / (float)a.head_dim + a.eps);
-    for (int r = 0; tid + r * 128 < a.head_dim; ++r) {
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
         const int i = tid + r * 128;
-        smem_kv[i] = vals[r] * factor;
+        if (i < a.head_dim) {
+            smem_kv[i] = vals[r] * factor;
+        }
     }
     __syncthreads();
 

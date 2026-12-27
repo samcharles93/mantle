@@ -155,21 +155,6 @@ __device__ __forceinline__ uint4 tc3_weights16_pair(uint32_t lo, uint32_t hi) {
         tc_pair_u16(hi >> 4) | (tc_pair_u16(hi >> 10) << 16));
 }
 
-__device__ __forceinline__ uint32_t tc2_idx10(const uint32_t w[4], int t) {
-    const uint32_t bp = static_cast<uint32_t>(t) * 4u;
-    const uint32_t wi = bp >> 5;
-    const uint32_t off = bp & 31u;
-    return __funnelshift_r(w[wi], w[(wi + 1u) & 3u], off) & 0x3FFu;
-}
-
-__device__ __forceinline__ uint32_t tc3_idx10(const uint32_t w[6], int t) {
-    const uint32_t bp = static_cast<uint32_t>(t) * 6u;
-    const uint32_t wi = bp >> 5;
-    const uint32_t off = bp & 31u;
-    const uint32_t hi_wi = (wi == 5u) ? 0u : (wi + 1u);
-    return __funnelshift_r(w[wi], w[hi_wi], off) & 0x3FFu;
-}
-
 template <int kBits>
 __device__ __forceinline__ uint4 tc_weights16_words(const uint32_t* w, int q16) {
     if constexpr (kBits == 2) {
@@ -242,20 +227,24 @@ __device__ __forceinline__ uint4 tc3_weights16(const uint8_t* __restrict__ blk24
 }
 
 __device__ __forceinline__ int tc2_weight1(const uint8_t* __restrict__ blk16, int e) {
-    const uint4 raw = __ldg(reinterpret_cast<const uint4*>(blk16));
-    const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
-    const uint32_t pair = tc_pair_u16(tc2_idx10(w, e >> 1));
+    const uint32_t* p32 = reinterpret_cast<const uint32_t*>(blk16);
+    const uint32_t bp = static_cast<uint32_t>(e >> 1) * 4u;
+    const uint32_t wi = bp >> 5;
+    const uint32_t lo = __ldg(p32 + wi);
+    const uint32_t hi = __ldg(p32 + ((wi + 1u) & 3u));
+    const uint32_t pair = tc_pair_u16(__funnelshift_r(lo, hi, bp & 31u) & 0x3FFu);
     return static_cast<int>(static_cast<int8_t>(static_cast<uint8_t>(
         (e & 1) ? (pair >> 8) : pair)));
 }
 
 __device__ __forceinline__ int tc3_weight1(const uint8_t* __restrict__ blk24, int e) {
-    const uint2* p2 = reinterpret_cast<const uint2*>(blk24);
-    const uint2 a = __ldg(p2);
-    const uint2 b = __ldg(p2 + 1);
-    const uint2 c = __ldg(p2 + 2);
-    const uint32_t w[6] = {a.x, a.y, b.x, b.y, c.x, c.y};
-    const uint32_t pair = tc_pair_u16(tc3_idx10(w, e >> 1));
+    const uint32_t* p32 = reinterpret_cast<const uint32_t*>(blk24);
+    const uint32_t bp = static_cast<uint32_t>(e >> 1) * 6u;
+    const uint32_t wi = bp >> 5;
+    const uint32_t hi_wi = (wi == 5u) ? 0u : (wi + 1u);
+    const uint32_t lo = __ldg(p32 + wi);
+    const uint32_t hi = __ldg(p32 + hi_wi);
+    const uint32_t pair = tc_pair_u16(__funnelshift_r(lo, hi, bp & 31u) & 0x3FFu);
     return static_cast<int>(static_cast<int8_t>(static_cast<uint8_t>(
         (e & 1) ? (pair >> 8) : pair)));
 }

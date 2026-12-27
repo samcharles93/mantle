@@ -399,16 +399,22 @@ __device__ __forceinline__ void dot_proxy_gqa_group(
         const float k_val = load_proxy_lane<BITS>(proxy_head, b, lane);
         const int d = b * kProxyBlock + lane;
         const float r_val = (!q_is_prefolded && rms_head != nullptr) ? __ldg(rms_head + d) : 1.0f;
-        for (int gi = 0; gi < g_cnt; ++gi) {
-            float qv = q_src[(size_t)gi * (size_t)head_dim + (size_t)d];
-            if (!q_is_prefolded && rms_head != nullptr) {
-                qv *= r_val;
+#pragma unroll
+        for (int gi = 0; gi < 8; ++gi) {
+            if (gi < g_cnt) {
+                float qv = q_src[(size_t)gi * (size_t)head_dim + (size_t)d];
+                if (!q_is_prefolded && rms_head != nullptr) {
+                    qv *= r_val;
+                }
+                dots_out[gi] = fmaf(qv, k_val, dots_out[gi]);
             }
-            dots_out[gi] = fmaf(qv, k_val, dots_out[gi]);
         }
     }
-    for (int gi = 0; gi < g_cnt; ++gi) {
-        dots_out[gi] = warp_reduce_sum(dots_out[gi]);
+#pragma unroll
+    for (int gi = 0; gi < 8; ++gi) {
+        if (gi < g_cnt) {
+            dots_out[gi] = warp_reduce_sum(dots_out[gi]);
+        }
     }
 }
 
@@ -480,44 +486,50 @@ __global__ void specache_proxy_stats_kernel(
             dot_proxy_gqa_group<BITS>(
                 proxy_head, q_grp, rms_head, q_cached, head_dim, head_blocks, g_cnt, lane, dots);
             if (lane == 0) {
-                for (int gi = 0; gi < g_cnt; ++gi) {
-                    float s = apply_softcap(dots[gi] * inv_sqrt_d, softcap);
-                    if (m_w[gi] == -INFINITY) {
-                        m_w[gi] = s;
-                        l_w[gi] = 1.0f;
-                    } else if (s > m_w[gi]) {
-                        l_w[gi] = l_w[gi] * expf(m_w[gi] - s) + 1.0f;
-                        m_w[gi] = s;
-                    } else {
-                        l_w[gi] += expf(s - m_w[gi]);
+#pragma unroll
+                for (int gi = 0; gi < 8; ++gi) {
+                    if (gi < g_cnt) {
+                        float s = apply_softcap(dots[gi] * inv_sqrt_d, softcap);
+                        if (m_w[gi] == -INFINITY) {
+                            m_w[gi] = s;
+                            l_w[gi] = 1.0f;
+                        } else if (s > m_w[gi]) {
+                            l_w[gi] = l_w[gi] * expf(m_w[gi] - s) + 1.0f;
+                            m_w[gi] = s;
+                        } else {
+                            l_w[gi] += expf(s - m_w[gi]);
+                        }
                     }
                 }
             }
         }
 
-        for (int gi = 0; gi < g_cnt; ++gi) {
-            if (lane == 0) {
-                sm_m[warp_id] = m_w[gi];
-                sm_l[warp_id] = l_w[gi];
-            }
-            __syncthreads();
-            if (tid == 0) {
-                float m_all = -INFINITY;
-                float l_all = 0.0f;
 #pragma unroll
-                for (int w = 0; w < kWarps; ++w) {
-                    merge_online_ml(m_all, l_all, sm_m[w], sm_l[w]);
+        for (int gi = 0; gi < 8; ++gi) {
+            if (gi < g_cnt) {
+                if (lane == 0) {
+                    sm_m[warp_id] = m_w[gi];
+                    sm_l[warp_id] = l_w[gi];
                 }
-                const int h = h0 + g_base + gi;
-                if (n_chunks == 1) {
-                    head_max[h] = m_all;
-                    head_inv_sum[h] = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
-                } else {
-                    part_m[(size_t)chunk_id * (size_t)n_head + (size_t)h] = m_all;
-                    part_l[(size_t)chunk_id * (size_t)n_head + (size_t)h] = l_all;
+                __syncthreads();
+                if (tid == 0) {
+                    float m_all = -INFINITY;
+                    float l_all = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < kWarps; ++w) {
+                        merge_online_ml(m_all, l_all, sm_m[w], sm_l[w]);
+                    }
+                    const int h = h0 + g_base + gi;
+                    if (n_chunks == 1) {
+                        head_max[h] = m_all;
+                        head_inv_sum[h] = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+                    } else {
+                        part_m[(size_t)chunk_id * (size_t)n_head + (size_t)h] = m_all;
+                        part_l[(size_t)chunk_id * (size_t)n_head + (size_t)h] = l_all;
+                    }
                 }
+                __syncthreads();
             }
-            __syncthreads();
         }
     }
 }
@@ -626,10 +638,13 @@ __global__ void specache_proxy_score_chunk_topk_kernel(
                     dot_proxy_gqa_group<BITS>(
                         proxy_head, q_grp, rms_head, q_cached, head_dim, head_blocks, g_cnt, lane, dots);
                     if (lane == 0) {
-                        for (int gi = 0; gi < g_cnt; ++gi) {
-                            const int h = h0 + g_base + gi;
-                            float s = apply_softcap(dots[gi] * inv_sqrt_d, softcap);
-                            mass += expf(s - head_max[h]) * head_inv_sum[h];
+#pragma unroll
+                        for (int gi = 0; gi < 8; ++gi) {
+                            if (gi < g_cnt) {
+                                const int h = h0 + g_base + gi;
+                                float s = apply_softcap(dots[gi] * inv_sqrt_d, softcap);
+                                mass += expf(s - head_max[h]) * head_inv_sum[h];
+                            }
                         }
                     }
                 }
