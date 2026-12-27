@@ -43,9 +43,12 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use mcf::SecondMoment;
+use mcf::{HessianFactor, SecondMoment};
 
 thread_local! {
     /// The recorder for this thread. `None` outside a session.
@@ -320,10 +323,156 @@ impl StackedCaptureState {
     }
 }
 
+/// How a capture session stores dense second moments `E[x x^T]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MomentCapture {
+    /// Do not record dense second moments.
+    None,
+    /// Accumulate full `cols x cols` `SecondMoment` matrices in RAM.
+    InMemory,
+    /// Spool routed activation rows (`f32` LE) into per-input files under the
+    /// given directory so peak capture RAM stays bounded regardless of layer
+    /// count or projection width.
+    Spool(PathBuf),
+}
+
+struct SpoolWriter {
+    path: PathBuf,
+    writer: BufWriter<File>,
+    cols: usize,
+    rows: u64,
+    col_sum_sq: Vec<f64>,
+    last_row: Vec<f32>,
+}
+
+impl SpoolWriter {
+    fn create(dir: &std::path::Path, index: usize, cols: usize) -> std::io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join(format!("tap_spool_{index}.f32"));
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)?;
+        Ok(Self {
+            path,
+            writer: BufWriter::with_capacity(64 * 1024, file),
+            cols,
+            rows: 0,
+            col_sum_sq: vec![0.0; cols],
+            last_row: Vec::with_capacity(cols),
+        })
+    }
+
+    fn write_f32_slice(writer: &mut BufWriter<File>, values: &[f32]) -> std::io::Result<()> {
+        let mut buf = [0u8; 4096 * 4];
+        for chunk in values.chunks(4096) {
+            let nbytes = chunk.len() * 4;
+            for (dst, &v) in buf[..nbytes].as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+                *dst = v.to_le_bytes();
+            }
+            writer.write_all(&buf[..nbytes])?;
+        }
+        Ok(())
+    }
+
+    fn push_rows(&mut self, rows: &[f32]) -> std::io::Result<()> {
+        if rows.is_empty() || self.cols == 0 {
+            return Ok(());
+        }
+        let cols = self.cols;
+        debug_assert!(rows.len().is_multiple_of(cols));
+        Self::write_f32_slice(&mut self.writer, rows)?;
+        for row in rows.chunks_exact(cols) {
+            self.rows += 1;
+            for (slot, &v) in self.col_sum_sq.iter_mut().zip(row) {
+                *slot += f64::from(v) * f64::from(v);
+            }
+        }
+        let tail_start = rows.len() - cols;
+        self.last_row.clear();
+        self.last_row.extend_from_slice(&rows[tail_start..]);
+        Ok(())
+    }
+
+    fn clone_without_tail(
+        &mut self,
+        dir: &std::path::Path,
+        new_index: usize,
+        tail_rows: &[f32],
+    ) -> std::io::Result<Self> {
+        self.writer.flush()?;
+        let cols = self.cols;
+        let tail_count = (tail_rows.len() / cols.max(1)) as u64;
+        let keep_rows = self.rows.saturating_sub(tail_count);
+        let keep_bytes = keep_rows
+            .checked_mul(cols as u64)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| std::io::Error::other("spool prefix byte count overflow"))?;
+        let mut cloned = Self::create(dir, new_index, cols)?;
+        if keep_bytes > 0 {
+            let src = File::open(&self.path)?;
+            let mut limited = src.take(keep_bytes);
+            std::io::copy(&mut limited, &mut cloned.writer)?;
+        }
+        cloned.rows = keep_rows;
+        cloned.col_sum_sq.clone_from(&self.col_sum_sq);
+        for row in tail_rows.chunks_exact(cols) {
+            for (slot, &v) in cloned.col_sum_sq.iter_mut().zip(row) {
+                *slot = (*slot - f64::from(v) * f64::from(v)).max(0.0);
+            }
+        }
+        Ok(cloned)
+    }
+
+    fn finish(mut self) -> std::io::Result<SpooledMoments> {
+        self.writer.flush()?;
+        drop(self.writer);
+        let n = self.rows.max(1) as f64;
+        let col_mean_sq = self
+            .col_sum_sq
+            .into_iter()
+            .map(|s| (s / n) as f32)
+            .collect();
+        Ok(SpooledMoments {
+            path: self.path,
+            cols: self.cols,
+            rows: self.rows,
+            col_mean_sq,
+        })
+    }
+}
+
+enum MomentAcc {
+    InMemory(SecondMoment),
+    Spool(SpoolWriter),
+}
+
+impl MomentAcc {
+    fn last_row(&self) -> &[f32] {
+        match self {
+            Self::InMemory(m) => m.last_row(),
+            Self::Spool(s) => &s.last_row,
+        }
+    }
+
+    fn push_rows(&mut self, rows: &[f32], cols: usize) -> std::io::Result<()> {
+        match self {
+            Self::InMemory(m) => {
+                for row in rows.chunks_exact(cols) {
+                    m.push(row);
+                }
+                Ok(())
+            }
+            Self::Spool(s) => s.push_rows(rows),
+        }
+    }
+}
+
 /// One tensor's moment state.
 enum MomentSlot {
     Unseen,
-    Own(SecondMoment),
+    Own(MomentAcc),
     /// Reads the same input as this tensor.
     Alias(usize),
     /// Was an alias until a row differed; it has no moment.
@@ -343,6 +492,11 @@ struct Recorder {
     capacity: usize,
     /// Per-tensor moments, when the session keeps them.
     moments: Option<Vec<MomentSlot>>,
+    /// Spool directory when dense moments are written to disk instead of held
+    /// as `cols x cols` matrices in RAM.
+    spool_dir: Option<PathBuf>,
+    /// First spool I/O error, if any; surfaced by [`Captured::spool_error`].
+    spool_err: Option<String>,
     /// The tensor the previous routed row was recorded for.
     last: Option<usize>,
     /// The owner tensor and exact activation buffer of the most recent routed
@@ -356,7 +510,12 @@ struct Recorder {
 }
 
 impl Recorder {
-    fn new(names: &[String], capacity: usize, moments: bool, stacked: &[StackedTapSpec]) -> Self {
+    fn new(
+        names: &[String],
+        capacity: usize,
+        moment_mode: MomentCapture,
+        stacked: &[StackedTapSpec],
+    ) -> Self {
         let slot = names
             .iter()
             .enumerate()
@@ -367,6 +526,11 @@ impl Recorder {
             .enumerate()
             .map(|(index, spec)| (spec.name.clone(), index))
             .collect();
+        let (keep_moments, spool_dir) = match moment_mode {
+            MomentCapture::None => (false, None),
+            MomentCapture::InMemory => (true, None),
+            MomentCapture::Spool(dir) => (true, Some(dir)),
+        };
         Self {
             slot,
             cols: vec![0; names.len()],
@@ -374,12 +538,25 @@ impl Recorder {
             off_route: vec![Vec::new(); names.len()],
             in_off_route: false,
             capacity,
-            moments: moments.then(|| names.iter().map(|_| MomentSlot::Unseen).collect()),
+            moments: keep_moments.then(|| names.iter().map(|_| MomentSlot::Unseen).collect()),
+            spool_dir,
+            spool_err: None,
             last: None,
             last_batch_owner: None,
             last_batch_buf: Vec::new(),
             stacked_slot,
             stacked: stacked.iter().map(StackedCaptureState::new).collect(),
+        }
+    }
+
+    fn new_acc(
+        spool_dir: Option<&std::path::Path>,
+        index: usize,
+        cols: usize,
+    ) -> std::io::Result<MomentAcc> {
+        match spool_dir {
+            Some(dir) => Ok(MomentAcc::Spool(SpoolWriter::create(dir, index, cols)?)),
+            None => Ok(MomentAcc::InMemory(SecondMoment::new(cols))),
         }
     }
 
@@ -477,26 +654,54 @@ impl Recorder {
         let Some(slots) = self.moments.as_mut() else {
             return;
         };
+        let spool_dir = self.spool_dir.as_deref();
         let root = |slots: &[MomentSlot], i: usize| match slots[i] {
             MomentSlot::Alias(r) => Some(r),
             MomentSlot::Own(_) => Some(i),
             _ => None,
         };
         match &mut slots[index] {
-            MomentSlot::Own(moment) => moment.push(x),
+            MomentSlot::Own(acc) => {
+                if let Err(err) = acc.push_rows(x, x.len())
+                    && self.spool_err.is_none()
+                {
+                    self.spool_err = Some(err.to_string());
+                }
+            }
             MomentSlot::Broken => {}
             MomentSlot::Alias(r) => {
                 let r = *r;
-                let diverged = match &slots[r] {
-                    MomentSlot::Own(m) => {
-                        if m.last_row() == x {
+                let diverged = match &mut slots[r] {
+                    MomentSlot::Own(acc) => {
+                        if acc.last_row() == x {
                             None
                         } else {
-                            let mut split = m.clone();
-                            let prev = m.last_row().to_vec();
-                            split.unpush_batch(&prev);
-                            split.push(x);
-                            Some(split)
+                            let prev = acc.last_row().to_vec();
+                            let split = match acc {
+                                MomentAcc::InMemory(m) => {
+                                    let mut cloned = m.clone();
+                                    cloned.unpush_batch(&prev);
+                                    cloned.push(x);
+                                    Ok(MomentAcc::InMemory(cloned))
+                                }
+                                MomentAcc::Spool(s) => {
+                                    let dir = spool_dir.expect("spool dir present");
+                                    s.clone_without_tail(dir, index, &prev).and_then(|mut c| {
+                                        c.push_rows(x)?;
+                                        Ok(MomentAcc::Spool(c))
+                                    })
+                                }
+                            };
+                            match split {
+                                Ok(acc) => Some(acc),
+                                Err(err) => {
+                                    if self.spool_err.is_none() {
+                                        self.spool_err = Some(err.to_string());
+                                    }
+                                    slots[index] = MomentSlot::Broken;
+                                    None
+                                }
+                            }
                         }
                     }
                     _ => {
@@ -512,14 +717,25 @@ impl Recorder {
                 let shared = last
                     .filter(|&prev| prev != index)
                     .and_then(|prev| root(slots, prev))
-                    .filter(|&r| matches!(&slots[r], MomentSlot::Own(m) if m.last_row() == x));
+                    .filter(|&r| matches!(&slots[r], MomentSlot::Own(acc) if acc.last_row() == x));
                 slots[index] = match shared {
                     Some(r) => MomentSlot::Alias(r),
-                    None => {
-                        let mut moment = SecondMoment::new(x.len());
-                        moment.push(x);
-                        MomentSlot::Own(moment)
-                    }
+                    None => match Self::new_acc(spool_dir, index, x.len()) {
+                        Ok(mut acc) => {
+                            if let Err(err) = acc.push_rows(x, x.len())
+                                && self.spool_err.is_none()
+                            {
+                                self.spool_err = Some(err.to_string());
+                            }
+                            MomentSlot::Own(acc)
+                        }
+                        Err(err) => {
+                            if self.spool_err.is_none() {
+                                self.spool_err = Some(err.to_string());
+                            }
+                            MomentSlot::Broken
+                        }
+                    },
                 };
             }
         }
@@ -527,6 +743,9 @@ impl Recorder {
 
     /// True when `name` has no routed row and room for more off-route rows.
     fn wants_off_route(&self, name: &str) -> bool {
+        if self.capacity == 0 {
+            return false;
+        }
         let Some(&index) = self.slot.get(name) else {
             return false;
         };
@@ -553,6 +772,9 @@ impl Recorder {
         let batch = &x[..n * cols];
         self.cols[index] = cols;
         if self.in_off_route {
+            if self.capacity == 0 {
+                return;
+            }
             let rows = &mut self.off_route[index];
             for row in batch.chunks_exact(cols) {
                 if rows.len() < self.capacity * cols {
@@ -563,19 +785,24 @@ impl Recorder {
             }
             return;
         }
-        for row in batch.chunks_exact(cols) {
-            self.rows[index].offer(row, self.capacity);
+        if self.capacity > 0 {
+            for row in batch.chunks_exact(cols) {
+                self.rows[index].offer(row, self.capacity);
+            }
         }
         self.last = Some(index);
         let Some(slots) = self.moments.as_mut() else {
             return;
         };
+        let spool_dir = self.spool_dir.as_deref();
         let same_as_last_batch =
             self.last_batch_owner.is_some() && self.last_batch_buf.as_slice() == batch;
         match &mut slots[index] {
-            MomentSlot::Own(moment) => {
-                for row in batch.chunks_exact(cols) {
-                    moment.push(row);
+            MomentSlot::Own(acc) => {
+                if let Err(err) = acc.push_rows(batch, cols)
+                    && self.spool_err.is_none()
+                {
+                    self.spool_err = Some(err.to_string());
                 }
                 self.last_batch_owner = Some(index);
                 self.last_batch_buf.clear();
@@ -586,14 +813,35 @@ impl Recorder {
                 let r = *r;
                 if !(same_as_last_batch && self.last_batch_owner == Some(r)) {
                     let split = if self.last_batch_owner == Some(r)
-                        && let MomentSlot::Own(m) = &slots[r]
+                        && let MomentSlot::Own(acc) = &mut slots[r]
                     {
-                        let mut cloned = m.clone();
-                        cloned.unpush_batch(&self.last_batch_buf);
-                        for row in batch.chunks_exact(cols) {
-                            cloned.push(row);
+                        let res = match acc {
+                            MomentAcc::InMemory(m) => {
+                                let mut cloned = m.clone();
+                                cloned.unpush_batch(&self.last_batch_buf);
+                                for row in batch.chunks_exact(cols) {
+                                    cloned.push(row);
+                                }
+                                Ok(MomentAcc::InMemory(cloned))
+                            }
+                            MomentAcc::Spool(s) => {
+                                let dir = spool_dir.expect("spool dir present");
+                                s.clone_without_tail(dir, index, &self.last_batch_buf)
+                                    .and_then(|mut c| {
+                                        c.push_rows(batch)?;
+                                        Ok(MomentAcc::Spool(c))
+                                    })
+                            }
+                        };
+                        match res {
+                            Ok(m) => Some(m),
+                            Err(err) => {
+                                if self.spool_err.is_none() {
+                                    self.spool_err = Some(err.to_string());
+                                }
+                                None
+                            }
                         }
-                        Some(cloned)
                     } else {
                         None
                     };
@@ -610,14 +858,25 @@ impl Recorder {
                 {
                     slots[index] = MomentSlot::Alias(owner);
                 } else {
-                    let mut moment = SecondMoment::new(cols);
-                    for row in batch.chunks_exact(cols) {
-                        moment.push(row);
+                    match Self::new_acc(spool_dir, index, cols) {
+                        Ok(mut acc) => {
+                            if let Err(err) = acc.push_rows(batch, cols)
+                                && self.spool_err.is_none()
+                            {
+                                self.spool_err = Some(err.to_string());
+                            }
+                            slots[index] = MomentSlot::Own(acc);
+                            self.last_batch_owner = Some(index);
+                            self.last_batch_buf.clear();
+                            self.last_batch_buf.extend_from_slice(batch);
+                        }
+                        Err(err) => {
+                            if self.spool_err.is_none() {
+                                self.spool_err = Some(err.to_string());
+                            }
+                            slots[index] = MomentSlot::Broken;
+                        }
                     }
-                    slots[index] = MomentSlot::Own(moment);
-                    self.last_batch_owner = Some(index);
-                    self.last_batch_buf.clear();
-                    self.last_batch_buf.extend_from_slice(batch);
                 }
             }
         }
@@ -634,8 +893,13 @@ impl Recorder {
         }
         self.cols[index] = x.len();
         if !self.in_off_route {
-            self.rows[index].offer(x, self.capacity);
+            if self.capacity > 0 {
+                self.rows[index].offer(x, self.capacity);
+            }
             self.record_moment(index, x);
+            return;
+        }
+        if self.capacity == 0 {
             return;
         }
         let rows = &mut self.off_route[index];
@@ -659,6 +923,8 @@ impl Session {
             return Captured::default();
         };
         let mut moments = HashMap::new();
+        let mut spooled_moments = HashMap::new();
+        let mut spool_error = recorder.spool_err.take();
         let stacked_states = std::mem::take(&mut recorder.stacked);
         let stacked: HashMap<String, CapturedStacked> = stacked_states
             .into_iter()
@@ -706,27 +972,47 @@ impl Session {
                 recorder.slot.iter().map(|(n, &i)| (n, i)).collect();
             names.sort_unstable_by_key(|&(_, i)| i);
             let mut built: Vec<Option<Arc<CapturedMoments>>> = vec![None; slots.len()];
+            let mut built_spooled: Vec<Option<Arc<SpooledMoments>>> = vec![None; slots.len()];
             let mut slots: Vec<Option<MomentSlot>> = slots.into_iter().map(Some).collect();
             for i in 0..slots.len() {
                 if let Some(MomentSlot::Own(_)) = &slots[i]
-                    && let Some(MomentSlot::Own(moment)) = slots[i].take()
+                    && let Some(MomentSlot::Own(acc)) = slots[i].take()
                 {
-                    let (cols, rows) = (moment.cols(), moment.rows());
-                    built[i] = Some(Arc::new(CapturedMoments {
-                        cols,
-                        rows,
-                        h: moment.mean(),
-                    }));
+                    match acc {
+                        MomentAcc::InMemory(moment) => {
+                            let (cols, rows) = (moment.cols(), moment.rows());
+                            built[i] = Some(Arc::new(CapturedMoments {
+                                cols,
+                                rows,
+                                h: moment.mean(),
+                            }));
+                        }
+                        MomentAcc::Spool(sw) => match sw.finish() {
+                            Ok(spooled) => {
+                                built_spooled[i] = Some(Arc::new(spooled));
+                            }
+                            Err(err) => {
+                                if spool_error.is_none() {
+                                    spool_error = Some(err.to_string());
+                                }
+                            }
+                        },
+                    }
                 }
             }
             for (name, i) in names {
-                let shared = match &slots[i] {
-                    Some(MomentSlot::Alias(r)) => built[*r].clone(),
-                    None => built[i].clone(),
+                let target = match &slots[i] {
+                    Some(MomentSlot::Alias(r)) => Some(*r),
+                    None => Some(i),
                     _ => None,
                 };
-                if let Some(m) = shared {
-                    moments.insert(name.clone(), m);
+                if let Some(idx) = target {
+                    if let Some(m) = built[idx].clone() {
+                        moments.insert(name.clone(), m);
+                    }
+                    if let Some(s) = built_spooled[idx].clone() {
+                        spooled_moments.insert(name.clone(), s);
+                    }
                 }
             }
         }
@@ -757,6 +1043,8 @@ impl Session {
         Captured {
             tensors,
             moments,
+            spooled_moments,
+            spool_error,
             stacked,
         }
     }
@@ -801,12 +1089,32 @@ pub fn begin_with_stacked(
     rows: usize,
     moments: bool,
 ) -> Session {
+    let mode = if moments {
+        MomentCapture::InMemory
+    } else {
+        MomentCapture::None
+    };
+    begin_with_moment_capture(names, stacked, rows.max(1), mode)
+}
+
+/// Starts recording `names` (rank-2 tensors) and `stacked` (rank-3 stacked
+/// expert tensors) using the requested [`MomentCapture`] strategy. Passing
+/// `rows == 0` skips reservoir sampling while still recording moments.
+///
+/// # Panics
+/// As [`begin`].
+pub fn begin_with_moment_capture(
+    names: &[String],
+    stacked: &[StackedTapSpec],
+    rows: usize,
+    moments: MomentCapture,
+) -> Session {
     RECORDER.with(|cell| {
         assert!(
             cell.borrow().is_none(),
             "an activation capture is already open on this thread"
         );
-        *cell.borrow_mut() = Some(Recorder::new(names, rows.max(1), moments, stacked));
+        *cell.borrow_mut() = Some(Recorder::new(names, rows, moments, stacked));
     });
     Session { active: true }
 }
@@ -960,12 +1268,94 @@ pub struct CapturedMoments {
     pub h: Vec<f32>,
 }
 
+/// Disk-spooled routed activations for one input stream.
+///
+/// Rows are stored sequentially as little-endian `f32` values so peak capture
+/// RAM stays O(1) across arbitrarily many layers; callers fold them into one
+/// [`SecondMoment`] or [`HessianFactor`] at a time on demand.
+#[derive(Clone, Debug)]
+pub struct SpooledMoments {
+    /// Temporary file containing `[rows * cols]` little-endian `f32` values.
+    pub path: PathBuf,
+    /// Input width.
+    pub cols: usize,
+    /// Total routed rows spooled.
+    pub rows: u64,
+    /// Per-column mean square `sum(x_c^2) / rows` over all routed rows.
+    pub col_mean_sq: Vec<f32>,
+}
+
+impl SpooledMoments {
+    /// Streams the spooled rows into a [`SecondMoment`]. When `apply_fwht64` is
+    /// true, applies [`mcf::rht64_forward_slice_in_place`] to each row before
+    /// accumulation so `H' = (1/T) (X D H_64)^T (X D H_64)` is built directly
+    /// without transforming a dense `cols x cols` matrix afterward.
+    pub fn to_second_moment(&self, apply_fwht64: bool) -> std::io::Result<SecondMoment> {
+        let mut moment = SecondMoment::new(self.cols);
+        if self.rows == 0 || self.cols == 0 {
+            return Ok(moment);
+        }
+        let file = File::open(&self.path)?;
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
+        let row_bytes = self
+            .cols
+            .checked_mul(4)
+            .ok_or_else(|| std::io::Error::other("spooled row size overflow"))?;
+        let chunk_rows = mcf::SECOND_MOMENT_BATCH.min(self.rows as usize).max(1);
+        let mut raw = vec![0u8; chunk_rows * row_bytes];
+        let mut row_buf = vec![0.0f32; self.cols];
+        let mut remaining = self.rows as usize;
+        while remaining > 0 {
+            let take = remaining.min(chunk_rows);
+            let need = take * row_bytes;
+            reader.read_exact(&mut raw[..need])?;
+            for row_raw in raw[..need].chunks_exact(row_bytes) {
+                for (dst, &src) in row_buf.iter_mut().zip(row_raw.as_chunks::<4>().0) {
+                    *dst = f32::from_le_bytes(src);
+                }
+                if apply_fwht64 {
+                    mcf::rht64_forward_slice_in_place(&mut row_buf);
+                }
+                moment.push(&row_buf);
+            }
+            remaining -= take;
+        }
+        Ok(moment)
+    }
+
+    /// Streams the spooled rows into the dense symmetric `mean(x x^T)` matrix.
+    pub fn to_hessian(&self) -> std::io::Result<Vec<f32>> {
+        Ok(self.to_second_moment(false)?.mean())
+    }
+
+    /// Streams the spooled rows directly into a [`HessianFactor`], reusing the
+    /// `SecondMoment` buffer in place so peak RAM stays `O(cols^2)` for one
+    /// layer at a time.
+    pub fn to_hessian_factor(
+        &self,
+        damp: f64,
+        act_order: bool,
+        apply_fwht64: bool,
+    ) -> Result<HessianFactor, Box<dyn std::error::Error + Send + Sync>> {
+        let moment = self.to_second_moment(apply_fwht64)?;
+        let effective_act_order = if apply_fwht64 { false } else { act_order };
+        Ok(HessianFactor::from_second_moment(
+            moment,
+            damp,
+            effective_act_order,
+        )?)
+    }
+}
+
 /// Everything a finished session recorded.
 #[derive(Clone, Debug, Default)]
 pub struct Captured {
     tensors: HashMap<String, CapturedTensor>,
     /// Per tensor; tensors that read the same input share one value.
     moments: HashMap<String, Arc<CapturedMoments>>,
+    /// Disk-spooled activations when captured with [`MomentCapture::Spool`].
+    spooled_moments: HashMap<String, Arc<SpooledMoments>>,
+    spool_error: Option<String>,
     stacked: HashMap<String, CapturedStacked>,
 }
 
@@ -975,10 +1365,29 @@ impl Captured {
         self.tensors.get(name)
     }
 
-    /// The second moment of `name`'s input, when the session kept moments.
+    /// The second moment of `name`'s input, when the session kept in-memory moments.
     /// Tensors that read the same input return the same `Arc`.
     pub fn moments(&self, name: &str) -> Option<&Arc<CapturedMoments>> {
         self.moments.get(name)
+    }
+
+    /// The disk-spooled activations of `name`'s input, when captured with
+    /// [`MomentCapture::Spool`]. Tensors that read the same input return the
+    /// same `Arc`.
+    pub fn spooled_moments(&self, name: &str) -> Option<&Arc<SpooledMoments>> {
+        self.spooled_moments.get(name)
+    }
+
+    /// Names of all tensors with disk-spooled moments, sorted.
+    pub fn spooled_moment_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.spooled_moments.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// First I/O error encountered while writing activation spools, if any.
+    pub fn spool_error(&self) -> Option<&str> {
+        self.spool_error.as_deref()
     }
 
     /// The stacked expert capture for `name`, if any.
@@ -1398,5 +1807,131 @@ mod tests {
         }
         let packed = down_cap.packed_moment(0).expect("expert 0 packed");
         assert_eq!(packed.expand(), Some(dense));
+    }
+
+    #[test]
+    fn spooled_capture_matches_in_memory_moments_aliases_and_fwht() {
+        let dir = std::env::temp_dir().join(format!(
+            "mantle-taps-spool-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let names = vec![
+            "q".to_string(),
+            "k".to_string(),
+            "v".to_string(),
+            "down".to_string(),
+        ];
+        let cols = 64usize;
+        let batches = [
+            (
+                3usize,
+                (0..3 * cols)
+                    .map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.1)
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                5usize,
+                (0..5 * cols)
+                    .map(|i| ((i * 17 % 31) as f32 - 15.0) * 0.1)
+                    .collect::<Vec<_>>(),
+            ),
+        ];
+        let down_batches = [
+            (
+                3usize,
+                (0..3 * cols)
+                    .map(|i| ((i * 7 % 23) as f32 - 11.0) * 0.1)
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                5usize,
+                (0..5 * cols)
+                    .map(|i| ((i * 19 % 37) as f32 - 18.0) * 0.1)
+                    .collect::<Vec<_>>(),
+            ),
+        ];
+        let v_diverge: Vec<f32> = (0..5 * cols)
+            .map(|i| ((i * 11 % 19) as f32 - 9.0) * 0.1)
+            .collect();
+
+        let run = |mode: MomentCapture, rows: usize| {
+            let session = begin_with_moment_capture(&names, &[], rows, mode);
+            for (bi, ((n, x), (dn, dx))) in batches.iter().zip(&down_batches).enumerate() {
+                record_batch("q", x, *n, cols);
+                record_batch("k", x, *n, cols);
+                if bi == 0 {
+                    record_batch("v", x, *n, cols);
+                } else {
+                    record_batch("v", &v_diverge, *n, cols);
+                }
+                record_batch("down", dx, *dn, cols);
+            }
+            session.finish()
+        };
+
+        let mem = run(MomentCapture::InMemory, 4);
+        let spooled = run(MomentCapture::Spool(dir.clone()), 0);
+        assert!(
+            spooled.spool_error().is_none(),
+            "unexpected spool error: {:?}",
+            spooled.spool_error()
+        );
+        assert!(
+            spooled.get("q").is_none(),
+            "rows=0 should skip reservoir storage"
+        );
+
+        let sq = spooled.spooled_moments("q").expect("q spool");
+        let sk = spooled.spooled_moments("k").expect("k spool");
+        let sv = spooled.spooled_moments("v").expect("v spool");
+        let sd = spooled.spooled_moments("down").expect("down spool");
+        assert!(Arc::ptr_eq(sq, sk), "q and k must share one spool file");
+        assert!(
+            !Arc::ptr_eq(sq, sv),
+            "divergent v must split into its own spool file"
+        );
+        assert!(!Arc::ptr_eq(sq, sd));
+
+        for name in &names {
+            let want = mem.moments(name).expect("mem moment");
+            let sp = spooled.spooled_moments(name).expect("spool moment");
+            assert_eq!(sp.rows, want.rows, "{name} row count");
+            assert_eq!(sp.cols, want.cols, "{name} col count");
+            let got_h = sp.to_hessian().expect("to_hessian");
+            let max_diff = got_h
+                .iter()
+                .zip(&want.h)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-6, "{name} H diverged by {max_diff}");
+            for c in 0..cols {
+                let want_diag = want.h[c * cols + c];
+                let got_diag = sp.col_mean_sq[c];
+                assert!(
+                    (got_diag - want_diag).abs() < 1e-5,
+                    "{name} col_mean_sq[{c}]: {got_diag} vs {want_diag}"
+                );
+            }
+            // Verify direct row-domain FWHT factor matches transforming H.
+            let f_direct = sp
+                .to_hessian_factor(mcf::DEFAULT_DAMP, false, true)
+                .expect("fwht factor");
+            let h_fwht = mcf::transform_hessian_fwht64(&want.h, cols).expect("fwht H");
+            let f_ref = HessianFactor::from_hessian(&h_fwht, cols, mcf::DEFAULT_DAMP, false)
+                .expect("ref factor");
+            let diag_diff = f_direct
+                .diag()
+                .iter()
+                .zip(f_ref.diag())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(diag_diff < 1e-5, "{name} fwht diag diverged by {diag_diff}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -39,6 +39,20 @@ pub struct HessianFactor {
 }
 
 impl HessianFactor {
+    /// Builds the factor from an owned `H` (`cols x cols`, row-major,
+    /// symmetric), dropping `h` before allocating the output factor `U` so peak
+    /// memory stays bounded to `max(H + A, A + U)`.
+    pub fn from_hessian_owned(
+        h: Vec<f32>,
+        cols: usize,
+        damp: f64,
+        act_order: bool,
+    ) -> Result<Self> {
+        let mut input = prepare_damped_cholesky_input(&h, cols, damp, act_order)?;
+        drop(h);
+        finish_cholesky_factor(&mut input.a, cols, input.diag, input.perm)
+    }
+
     /// Builds the factor from `H`, row-major `cols x cols` and symmetric, of
     /// which only the lower triangle is read. `damp` is the share of the mean
     /// diagonal added before factoring, so it means the same at any row count
@@ -50,68 +64,70 @@ impl HessianFactor {
     /// per fixed column range and no permutation, so every group's scale is
     /// then fitted on the unswept row instead of when the sweep reaches it.
     pub fn from_hessian(h: &[f32], cols: usize, damp: f64, act_order: bool) -> Result<Self> {
-        if cols == 0 || h.len() != cols.saturating_mul(cols) {
-            return Err(McfError::InvalidInput("mcf: hessian is not cols x cols"));
-        }
+        let mut input = prepare_damped_cholesky_input(h, cols, damp, act_order)?;
+        finish_cholesky_factor(&mut input.a, cols, input.diag, input.perm)
+    }
+
+    /// Builds the factor directly from a [`SecondMoment`], reusing its f64
+    /// accumulator buffer in place when `act_order` is false so no separate
+    /// `cols x cols` float Hessian is allocated.
+    pub fn from_second_moment(
+        mut moment: SecondMoment,
+        damp: f64,
+        act_order: bool,
+    ) -> Result<Self> {
         if !(damp >= 0.0 && damp.is_finite()) {
             return Err(McfError::InvalidInput("mcf: damp must be finite and >= 0"));
         }
-        let at = |i: usize, j: usize| {
-            let (r, c) = if i >= j { (i, j) } else { (j, i) };
-            f64::from(h[r * cols + c])
-        };
-        if (0..cols).any(|i| (0..=i).any(|j| !at(i, j).is_finite())) {
+        moment.flush();
+        let cols = moment.cols;
+        if cols == 0 || moment.rows == 0 {
+            return Err(McfError::InvalidInput("mcf: activations carry no energy"));
+        }
+        if act_order {
+            let h = moment.mean();
+            return Self::from_hessian_owned(h, cols, damp, true);
+        }
+        let inv_n = 1.0 / moment.rows as f64;
+        if (0..cols).any(|i| (0..=i).any(|j| !moment.sum[i * cols + j].is_finite())) {
             return Err(McfError::InvalidInput(
                 "mcf: hessian has a non-finite entry",
             ));
         }
-        let diag: Vec<f32> = (0..cols).map(|i| at(i, i) as f32).collect();
+        let diag: Vec<f32> = (0..cols)
+            .map(|i| (moment.sum[i * cols + i] * inv_n) as f32)
+            .collect();
         let mean = diag.iter().map(|&d| f64::from(d)).sum::<f64>() / cols as f64;
         if !(mean > 0.0 && mean.is_finite()) {
             return Err(McfError::InvalidInput("mcf: activations carry no energy"));
         }
-        let perm = act_order.then(|| {
-            let mut order: Vec<usize> = (0..cols).collect();
-            // Ties keep column order, so the permutation is deterministic.
-            order.sort_by(|&a, &b| diag[b].total_cmp(&diag[a]).then(a.cmp(&b)));
-            order
-        });
-        let col = |k: usize| perm.as_ref().map_or(k, |p| p[k]);
         let added = damp * mean;
-
-        // A = J P H P^T J, lower triangle, where P puts the sweep order first
-        // and J reverses it: A[i][j] = H[col(n-1-i)][col(n-1-j)].
-        let mut a = vec![0f64; cols * cols];
+        let mut a = moment.sum;
+        // Scale by `1 / rows` and apply the reversal involution
+        // `A[i][j] = H[n-1-j][n-1-i]` in place over the lower triangle `i >= j`.
         for i in 0..cols {
-            let ci = col(cols - 1 - i);
             for j in 0..=i {
-                a[i * cols + j] = at(ci, col(cols - 1 - j));
+                let sum_ij = i + j;
+                if sum_ij < cols - 1 {
+                    let ri = cols - 1 - j;
+                    let rj = cols - 1 - i;
+                    let v1 = a[i * cols + j] * inv_n;
+                    let v2 = a[ri * cols + rj] * inv_n;
+                    a[i * cols + j] = v2;
+                    a[ri * cols + rj] = v1;
+                } else if sum_ij == cols - 1 {
+                    a[i * cols + j] *= inv_n;
+                }
             }
-            // A column the calibration never excited gets unit weight, as in
-            // the reference, so it neither divides by zero nor steers others.
+        }
+        for i in 0..cols {
             let d = &mut a[i * cols + i];
             if *d == 0.0 {
                 *d = 1.0;
             }
             *d += added;
         }
-        cholesky_lower_in_place(&mut a, cols)?;
-        let m = lower_inverse_transposed(&a, cols);
-        drop(a);
-
-        // U[i][j] = Linv[n-1-i][n-1-j] = m[n-1-j][n-1-i] (m is Linv^T).
-        let mut u = vec![0f32; cols * cols];
-        for i in 0..cols {
-            for j in i..cols {
-                u[i * cols + j] = m[(cols - 1 - j) * cols + (cols - 1 - i)] as f32;
-            }
-        }
-        Ok(Self {
-            cols,
-            u,
-            diag,
-            perm,
-        })
+        finish_cholesky_factor(&mut a, cols, diag, None)
     }
 
     /// Input width.
@@ -554,19 +570,119 @@ fn cholesky_lower_in_place(a: &mut [f64], n: usize) -> Result<()> {
     Ok(())
 }
 
-/// The inverse of the lower triangular `l`, returned transposed (row `j` of
-/// the result is column `j` of `L^-1`) so each column is built contiguously
-/// in parallel.
-fn lower_inverse_transposed(l: &[f64], n: usize) -> Vec<f64> {
-    let mut m = vec![0f64; n * n];
-    m.par_chunks_mut(n).enumerate().for_each(|(j, col)| {
-        col[j] = 1.0 / l[j * n + j];
-        for i in j + 1..n {
-            let s = dot(&l[i * n + j..i * n + i], &col[j..i]);
-            col[i] = -s / l[i * n + i];
-        }
+struct CholeskyInput {
+    a: Vec<f64>,
+    diag: Vec<f32>,
+    perm: Option<Vec<usize>>,
+}
+
+fn prepare_damped_cholesky_input(
+    h: &[f32],
+    cols: usize,
+    damp: f64,
+    act_order: bool,
+) -> Result<CholeskyInput> {
+    if cols == 0 || h.len() != cols.saturating_mul(cols) {
+        return Err(McfError::InvalidInput("mcf: hessian is not cols x cols"));
+    }
+    if !(damp >= 0.0 && damp.is_finite()) {
+        return Err(McfError::InvalidInput("mcf: damp must be finite and >= 0"));
+    }
+    let at = |i: usize, j: usize| {
+        let (r, c) = if i >= j { (i, j) } else { (j, i) };
+        f64::from(h[r * cols + c])
+    };
+    if (0..cols).any(|i| (0..=i).any(|j| !at(i, j).is_finite())) {
+        return Err(McfError::InvalidInput(
+            "mcf: hessian has a non-finite entry",
+        ));
+    }
+    let diag: Vec<f32> = (0..cols).map(|i| at(i, i) as f32).collect();
+    let mean = diag.iter().map(|&d| f64::from(d)).sum::<f64>() / cols as f64;
+    if !(mean > 0.0 && mean.is_finite()) {
+        return Err(McfError::InvalidInput("mcf: activations carry no energy"));
+    }
+    let perm = act_order.then(|| {
+        let mut order: Vec<usize> = (0..cols).collect();
+        // Ties keep column order, so the permutation is deterministic.
+        order.sort_by(|&a, &b| diag[b].total_cmp(&diag[a]).then(a.cmp(&b)));
+        order
     });
-    m
+    let col = |k: usize| perm.as_ref().map_or(k, |p| p[k]);
+    let added = damp * mean;
+
+    // A = J P H P^T J, lower triangle, where P puts the sweep order first
+    // and J reverses it: A[i][j] = H[col(n-1-i)][col(n-1-j)].
+    let mut a = vec![0f64; cols * cols];
+    for i in 0..cols {
+        let ci = col(cols - 1 - i);
+        for j in 0..=i {
+            a[i * cols + j] = at(ci, col(cols - 1 - j));
+        }
+        // A column the calibration never excited gets unit weight, as in
+        // the reference, so it neither divides by zero nor steers others.
+        let d = &mut a[i * cols + i];
+        if *d == 0.0 {
+            *d = 1.0;
+        }
+        *d += added;
+    }
+    Ok(CholeskyInput { a, diag, perm })
+}
+
+fn finish_cholesky_factor(
+    a: &mut [f64],
+    cols: usize,
+    diag: Vec<f32>,
+    perm: Option<Vec<usize>>,
+) -> Result<HessianFactor> {
+    cholesky_lower_in_place(a, cols)?;
+    let u = lower_inverse_to_reversed_u(a, cols);
+    Ok(HessianFactor {
+        cols,
+        u,
+        diag,
+        perm,
+    })
+}
+
+/// Computes `U[r][c] = L^{-1}[n-1-r][n-1-c]` (`0 <= r <= c < n`) directly into
+/// the f32 output buffer in bounded column strips, avoiding a second `n x n`
+/// f64 allocation alongside `l`.
+fn lower_inverse_to_reversed_u(l: &[f64], n: usize) -> Vec<f32> {
+    const STRIP: usize = 64;
+    let mut u = vec![0f32; n * n];
+    let mut j0 = 0usize;
+    while j0 < n {
+        let j1 = (j0 + STRIP).min(n);
+        let strip: Vec<Vec<f64>> = (j0..j1)
+            .into_par_iter()
+            .map(|j| {
+                let mut col = vec![0f64; n - j];
+                col[0] = 1.0 / l[j * n + j];
+                for i in (j + 1)..n {
+                    let s = dot(&l[i * n + j..i * n + i], &col[..i - j]);
+                    col[i - j] = -s / l[i * n + i];
+                }
+                col
+            })
+            .collect();
+        let active_rows = n - j0;
+        u[..active_rows * n]
+            .par_chunks_mut(n)
+            .enumerate()
+            .for_each(|(r, u_row)| {
+                let i_m = n - 1 - r;
+                for (k, col) in strip.iter().enumerate() {
+                    let j_m = j0 + k;
+                    if j_m <= i_m {
+                        u_row[n - 1 - j_m] = col[i_m - j_m] as f32;
+                    }
+                }
+            });
+        j0 = j1;
+    }
+    u
 }
 
 /// Trailing blocked GPTQ GEMM update:
@@ -1153,6 +1269,43 @@ mod tests {
             assert!(
                 (e_blk - e_ref).abs() < 1e-4,
                 "blocked vs ref output error diverged (act_order={act_order}): blk={e_blk:.6} vs ref={e_ref:.6}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_second_moment_matches_from_hessian() {
+        let (cols, samples) = (192, 260);
+        let x = activations(samples, cols);
+        let mut sm_ref = SecondMoment::new(cols);
+        for row in x.chunks_exact(cols) {
+            sm_ref.push(row);
+        }
+        let h = sm_ref.mean();
+        for act_order in [false, true] {
+            let mut sm = SecondMoment::new(cols);
+            for row in x.chunks_exact(cols) {
+                sm.push(row);
+            }
+            let f_direct = HessianFactor::from_second_moment(sm, DEFAULT_DAMP, act_order).unwrap();
+            let f_ref = HessianFactor::from_hessian(&h, cols, DEFAULT_DAMP, act_order).unwrap();
+            let f_owned =
+                HessianFactor::from_hessian_owned(h.clone(), cols, DEFAULT_DAMP, act_order)
+                    .unwrap();
+            assert_eq!(f_ref.u, f_owned.u);
+            assert_eq!(f_ref.diag, f_owned.diag);
+            assert_eq!(f_ref.perm, f_owned.perm);
+            assert_eq!(f_direct.diag, f_ref.diag);
+            assert_eq!(f_direct.perm, f_ref.perm);
+            let max_diff = f_direct
+                .u
+                .iter()
+                .zip(&f_ref.u)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "from_second_moment diverged from from_hessian (act_order={act_order}): max_diff={max_diff}"
             );
         }
     }

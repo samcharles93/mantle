@@ -1625,3 +1625,64 @@ fn quantize_stacked_q8_loads_and_runs_forward() {
         "q8 stacked MoE logits drifted: max_diff={max_diff:.4e}, wrong_diff={wrong_diff:.4e}"
     );
 }
+
+#[test]
+fn quantize_calibrate_streams_only_target_tensors_and_cleans_up_spools() {
+    let dir = TempDir::new("mantle-qworkflow-stream-calib");
+    let dir = dir.0.as_path();
+    let src = tokenized_qwen4(dir);
+    let text = sample_text(dir);
+    let out = dir.join("qwen4-stream-calib.mcf");
+
+    let text_arg = text.to_string_lossy().into_owned();
+    let result = run_mantle(
+        &[
+            "quantize",
+            "--method",
+            "nq4-32",
+            "--calibrate",
+            "--keep",
+            "lm_head.weight",
+            "--keep",
+            "*.embed_tokens.weight",
+            "--calib-text",
+            &text_arg,
+            "--calib-tokens",
+            "32",
+            "--calib-chunk",
+            "16",
+            "--backend",
+            "cpu",
+        ],
+        &[&src, &out],
+    );
+    assert!(
+        result.status.success(),
+        "streamed quantize --calibrate failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        tensor_dtype(&out, "lm_head.weight"),
+        tensor_dtype(&src, "lm_head.weight")
+    );
+    assert_eq!(
+        tensor_dtype(
+            &out,
+            "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"
+        ),
+        mcf::nq_dtype(32).expect("nq4-32 dtype")
+    );
+    let leftover_spools: Vec<_> = std::fs::read_dir(dir)
+        .expect("read dir")
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".mantle-calib-spool-")
+        })
+        .collect();
+    assert!(
+        leftover_spools.is_empty(),
+        "expected transient spool dirs to be cleaned up, found {leftover_spools:?}"
+    );
+}

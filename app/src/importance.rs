@@ -17,12 +17,12 @@
 //! its diagonal alone (see [`mcf::HessianFactor`]). Stacked entries are 2-D
 //! `[cols, cols]` or 3-D `[slices, cols, cols]`.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
-use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
+use mantle_engine::taps::{Captured, CapturedMoments, CapturedStacked, SpooledMoments};
 use mcf::{HessianFactor, SafetensorsFile};
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
@@ -218,7 +218,8 @@ const ALIAS: &str = "alias:";
 
 enum CalibData<'a> {
     Slice(&'a [f32]),
-    Stacked(&'a mantle_engine::taps::CapturedStacked),
+    Spooled(&'a SpooledMoments),
+    Stacked(&'a CapturedStacked),
 }
 
 struct CalibEntry<'a> {
@@ -289,6 +290,10 @@ fn write_calibration_entries(
     for entry in entries {
         match &entry.data {
             CalibData::Slice(values) => write_f32_le(&mut out, values)?,
+            CalibData::Spooled(spooled) => {
+                let dense = spooled.to_hessian()?;
+                write_f32_le(&mut out, &dense)?;
+            }
             CalibData::Stacked(capture) => {
                 let cols = capture.cols;
                 let elements = cols
@@ -318,27 +323,29 @@ fn write_calibration_entries(
 /// once, under the first of their names, and the others point at it from the
 /// header's metadata, so a reader that knows nothing of Mantle still sees
 /// plain F32 tensors.
+#[cfg(test)]
 pub(crate) fn write_calibration(
     path: &Path,
     moments: &BTreeMap<String, Arc<mantle_engine::taps::CapturedMoments>>,
 ) -> Result<(), Error> {
-    write_calibration_with_stacked(path, moments, &BTreeMap::new())
+    write_calibration_with_spooled(path, moments, &BTreeMap::new(), &BTreeMap::new())
 }
 
-/// `write_calibration` plus rank-3 stacked capture entries: pooled gate/up
-/// Hessians are written as 2-D `[cols, cols]` matrices and per-expert down
-/// Hessians as 3-D `[experts, cols, cols]` stacks streamed one expert at a
-/// time.
-pub(crate) fn write_calibration_with_stacked<'a>(
+/// `write_calibration` plus optional disk-spooled dense activations and rank-3
+/// stacked capture entries. Spooled dense Hessians are folded and streamed one
+/// tensor at a time so peak RAM stays bounded to a single `cols x cols` matrix.
+pub(crate) fn write_calibration_with_spooled<'a>(
     path: &Path,
-    moments: &'a BTreeMap<String, Arc<mantle_engine::taps::CapturedMoments>>,
-    stacked: &'a BTreeMap<String, &'a mantle_engine::taps::CapturedStacked>,
+    moments: &'a BTreeMap<String, Arc<CapturedMoments>>,
+    spooled: &'a BTreeMap<String, Arc<SpooledMoments>>,
+    stacked: &'a BTreeMap<String, &'a CapturedStacked>,
 ) -> Result<(), Error> {
-    let mut stored: Vec<(&str, &Arc<mantle_engine::taps::CapturedMoments>)> = Vec::new();
+    let mut stored_mem: Vec<(&str, &Arc<CapturedMoments>)> = Vec::new();
+    let mut stored_spool: Vec<(&str, &Arc<SpooledMoments>)> = Vec::new();
     let mut metadata = Map::new();
     let mut entries: Vec<CalibEntry<'a>> = Vec::new();
     for (name, m) in moments {
-        match stored.iter().find(|(_, s)| Arc::ptr_eq(s, m)) {
+        match stored_mem.iter().find(|(_, s)| Arc::ptr_eq(s, m)) {
             Some((source, _)) => {
                 metadata.insert(
                     format!("{ALIAS}{name}"),
@@ -347,11 +354,33 @@ pub(crate) fn write_calibration_with_stacked<'a>(
             }
             None => {
                 metadata.insert(format!("rows:{name}"), Value::String(m.rows.to_string()));
-                stored.push((name.as_str(), m));
+                stored_mem.push((name.as_str(), m));
                 entries.push(CalibEntry {
                     name: name.as_str(),
                     shape: vec![m.cols, m.cols],
                     data: CalibData::Slice(m.h.as_slice()),
+                });
+            }
+        }
+    }
+    for (name, s) in spooled {
+        if moments.contains_key(name) {
+            continue;
+        }
+        match stored_spool.iter().find(|(_, prev)| Arc::ptr_eq(prev, s)) {
+            Some((source, _)) => {
+                metadata.insert(
+                    format!("{ALIAS}{name}"),
+                    Value::String((*source).to_string()),
+                );
+            }
+            None => {
+                metadata.insert(format!("rows:{name}"), Value::String(s.rows.to_string()));
+                stored_spool.push((name.as_str(), s));
+                entries.push(CalibEntry {
+                    name: name.as_str(),
+                    shape: vec![s.cols, s.cols],
+                    data: CalibData::Spooled(s.as_ref()),
                 });
             }
         }
@@ -380,23 +409,107 @@ pub(crate) fn write_calibration_with_stacked<'a>(
     write_calibration_entries(path, &entries, metadata)
 }
 
-type FactorCell = OnceLock<Result<Arc<HessianFactor>, String>>;
+/// Maximum bytes of shared `HessianFactor` matrices retained in [`FactorCache`].
+/// Medium inputs like `gate_proj`/`up_proj` (`cols = 6656`, ~177 MiB) stay hot
+/// across aliases in the same layer, while wide inputs (`cols = 19968`, ~1.6 GiB)
+/// are built on demand and freed immediately when the tensor finishes.
+const FACTOR_CACHE_MAX_BYTES: usize = 512 << 20;
 
-#[derive(Default)]
-struct Factors {
-    original: FactorCell,
-    fwht64: FactorCell,
+/// Width above which `map_by_source` serialises outer groups so parallel Rayon
+/// workers do not hold multiple `cols x cols` Cholesky buffers at once (each
+/// factorisation already uses Rayon internally).
+const PARALLEL_GROUP_MAX_COLS: usize = 2048;
+
+struct CachedFactor {
+    key: (String, bool),
+    factor: Arc<HessianFactor>,
+    bytes: usize,
 }
 
-/// A calibration file from `probe --calibration-out`, with the damping and
-/// column order its factors are built with.
+#[derive(Default)]
+struct FactorCache {
+    entries: Vec<CachedFactor>,
+    used_bytes: usize,
+}
+
+impl FactorCache {
+    fn get(&mut self, source: &str, fwht: bool) -> Option<Arc<HessianFactor>> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|entry| entry.key.1 == fwht && entry.key.0 == source)?;
+        let entry = self.entries.remove(pos);
+        let factor = Arc::clone(&entry.factor);
+        self.entries.push(entry);
+        Some(factor)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.used_bytes = 0;
+    }
+
+    fn evict_source(&mut self, source: &str) {
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].key.0 == source {
+                self.used_bytes = self.used_bytes.saturating_sub(self.entries[i].bytes);
+                self.entries.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn insert(&mut self, source: &str, fwht: bool, factor: Arc<HessianFactor>, bytes: usize) {
+        if bytes > FACTOR_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|entry| entry.key.1 == fwht && entry.key.0 == source)
+        {
+            self.used_bytes = self.used_bytes.saturating_sub(self.entries[pos].bytes);
+            self.entries.remove(pos);
+        }
+        while !self.entries.is_empty()
+            && self.used_bytes.saturating_add(bytes) > FACTOR_CACHE_MAX_BYTES
+        {
+            let evicted = self.entries.remove(0);
+            self.used_bytes = self.used_bytes.saturating_sub(evicted.bytes);
+        }
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        self.entries.push(CachedFactor {
+            key: (source.to_string(), fwht),
+            factor,
+            bytes,
+        });
+    }
+}
+
+enum CalibrationBackend {
+    File {
+        file: SafetensorsFile,
+        path: PathBuf,
+    },
+    Captured {
+        spooled: HashMap<String, Arc<SpooledMoments>>,
+        in_memory: HashMap<String, Arc<CapturedMoments>>,
+        aliases: HashMap<String, String>,
+        stacked: HashMap<String, CapturedStacked>,
+        remaining_uses: Mutex<HashMap<String, usize>>,
+    },
+}
+
+/// Calibration statistics from either `probe --calibration-out` (safetensors)
+/// or an in-flight spooled activation capture, with bounded-memory factor
+/// caching so 30B-70B dense models calibrate inside a small RAM envelope.
 pub(crate) struct Calibration {
-    file: SafetensorsFile,
-    path: std::path::PathBuf,
+    backend: CalibrationBackend,
     damp: f64,
     act_order: bool,
-    // Aliases share one initialization per stored input and basis.
-    factors: HashMap<String, Factors>,
+    cache: Mutex<FactorCache>,
 }
 
 impl Calibration {
@@ -435,43 +548,207 @@ impl Calibration {
                 .into());
             }
         }
-        let factors = file
-            .tensors
-            .keys()
-            .map(|name| (name.clone(), Factors::default()))
-            .collect();
         Ok(Self {
-            file,
-            path: path.to_path_buf(),
+            backend: CalibrationBackend::File {
+                file,
+                path: path.to_path_buf(),
+            },
             damp,
             act_order,
-            factors,
+            cache: Mutex::new(FactorCache::default()),
         })
+    }
+
+    /// Builds a streaming calibration source directly from a finished
+    /// [`Captured`] session without writing an intermediate Hessian file.
+    pub(crate) fn from_captured(captured: &Captured, damp: f64, act_order: bool) -> Self {
+        let mut spooled: HashMap<String, Arc<SpooledMoments>> = HashMap::new();
+        let mut in_memory: HashMap<String, Arc<CapturedMoments>> = HashMap::new();
+        let mut aliases: HashMap<String, String> = HashMap::new();
+        let mut uses: HashMap<String, usize> = HashMap::new();
+
+        let mut stored_spool: Vec<(String, Arc<SpooledMoments>)> = Vec::new();
+        for name in captured.spooled_moment_names() {
+            let Some(entry) = captured.spooled_moments(name) else {
+                continue;
+            };
+            if entry.rows == 0 || entry.cols == 0 {
+                continue;
+            }
+            match stored_spool
+                .iter()
+                .find(|(_, prev)| Arc::ptr_eq(prev, entry))
+            {
+                Some((source, _)) => {
+                    aliases.insert(name.to_string(), source.clone());
+                    *uses.entry(source.clone()).or_insert(0) += 1;
+                }
+                None => {
+                    let key = name.to_string();
+                    stored_spool.push((key.clone(), Arc::clone(entry)));
+                    spooled.insert(key.clone(), Arc::clone(entry));
+                    *uses.entry(key).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut stored_mem: Vec<(String, Arc<CapturedMoments>)> = Vec::new();
+        for name in captured.names() {
+            if spooled.contains_key(name) || aliases.contains_key(name) {
+                continue;
+            }
+            let Some(entry) = captured.moments(name) else {
+                continue;
+            };
+            if entry.rows == 0 || entry.cols == 0 {
+                continue;
+            }
+            match stored_mem.iter().find(|(_, prev)| Arc::ptr_eq(prev, entry)) {
+                Some((source, _)) => {
+                    aliases.insert(name.to_string(), source.clone());
+                }
+                None => {
+                    let key = name.to_string();
+                    stored_mem.push((key.clone(), Arc::clone(entry)));
+                    in_memory.insert(key, Arc::clone(entry));
+                }
+            }
+        }
+
+        let mut stacked: HashMap<String, CapturedStacked> = HashMap::new();
+        for name in captured.stacked_names() {
+            if let Some(stack) = captured.stacked(name)
+                && matches!(
+                    stack.moment_mode,
+                    mantle_engine::taps::StackedMomentMode::PooledHessian
+                        | mantle_engine::taps::StackedMomentMode::PerExpertHessian
+                )
+            {
+                stacked.insert(name.to_string(), stack.clone());
+            }
+        }
+
+        Self {
+            backend: CalibrationBackend::Captured {
+                spooled,
+                in_memory,
+                aliases,
+                stacked,
+                remaining_uses: Mutex::new(uses),
+            },
+            damp,
+            act_order,
+            cache: Mutex::new(FactorCache::default()),
+        }
+    }
+
+    /// Marks `name` finished during sequential quantization so any spooled
+    /// activation file and cached factor exclusively owned by its alias group
+    /// are freed and deleted immediately.
+    pub(crate) fn release_tensor(&self, name: &str) {
+        let CalibrationBackend::Captured {
+            spooled,
+            aliases,
+            remaining_uses,
+            ..
+        } = &self.backend
+        else {
+            return;
+        };
+        let source = aliases.get(name).map_or(name, String::as_str);
+        if !spooled.contains_key(source) {
+            return;
+        }
+        let drop_now = {
+            let mut guard = remaining_uses.lock().expect("remaining_uses lock");
+            match guard.get_mut(source) {
+                Some(count) => {
+                    *count = count.saturating_sub(1);
+                    *count == 0
+                }
+                None => false,
+            }
+        };
+        if drop_now {
+            self.cache
+                .lock()
+                .expect("factor cache lock")
+                .evict_source(source);
+            if let Some(entry) = spooled.get(source) {
+                let _ = std::fs::remove_file(&entry.path);
+            }
+        }
     }
 
     /// The stored tensor holding `name`'s `H`.
     fn source<'a>(&'a self, name: &'a str) -> Option<&'a str> {
-        if self.file.tensors.contains_key(name) {
-            return Some(name);
+        match &self.backend {
+            CalibrationBackend::File { file, .. } => {
+                if file.tensors.contains_key(name) {
+                    return Some(name);
+                }
+                file.metadata
+                    .get(&format!("{ALIAS}{name}"))
+                    .map(String::as_str)
+            }
+            CalibrationBackend::Captured {
+                spooled,
+                in_memory,
+                aliases,
+                stacked,
+                ..
+            } => {
+                if spooled.contains_key(name)
+                    || in_memory.contains_key(name)
+                    || stacked.contains_key(name)
+                {
+                    return Some(name);
+                }
+                aliases.get(name).map(String::as_str)
+            }
         }
-        self.file
-            .metadata
-            .get(&format!("{ALIAS}{name}"))
-            .map(String::as_str)
     }
 
-    fn read_hessian(&self, source: &str) -> Result<(Vec<f32>, usize), Error> {
-        let info = &self.file.tensors[source];
+    fn max_cols(&self) -> usize {
+        match &self.backend {
+            CalibrationBackend::File { file, .. } => file
+                .tensors
+                .values()
+                .filter_map(|info| info.shape.last().copied())
+                .filter_map(|c| usize::try_from(c).ok())
+                .max()
+                .unwrap_or(0),
+            CalibrationBackend::Captured {
+                spooled,
+                in_memory,
+                stacked,
+                ..
+            } => spooled
+                .values()
+                .map(|s| s.cols)
+                .chain(in_memory.values().map(|m| m.cols))
+                .chain(stacked.values().map(|s| s.cols))
+                .max()
+                .unwrap_or(0),
+        }
+    }
+
+    fn read_hessian(
+        file: &SafetensorsFile,
+        path: &Path,
+        source: &str,
+    ) -> Result<(Vec<f32>, usize), Error> {
+        let info = &file.tensors[source];
         if info.shape.len() != 2 {
             return Err(format!(
                 "calibration {}: {source} is a per-slice stack; use factor_slice",
-                self.path.display()
+                path.display()
             )
             .into());
         }
         let cols = usize::try_from(info.shape[0])?;
         let mut bytes = vec![0u8; usize::try_from(info.size())?];
-        self.file.read_at(info.start, &mut bytes)?;
+        file.read_at(info.start, &mut bytes)?;
         let h: Vec<f32> = bytes
             .as_chunks::<4>()
             .0
@@ -482,30 +759,31 @@ impl Calibration {
     }
 
     fn read_hessian_slice(
-        &self,
+        file: &SafetensorsFile,
+        path: &Path,
         source: &str,
         slice: usize,
         cols: usize,
     ) -> Result<Vec<f32>, Error> {
-        let info = &self.file.tensors[source];
+        let info = &file.tensors[source];
         let [slices, rows, width] = info.shape.as_slice() else {
             return Err(format!(
                 "calibration {}: {source} is not a per-slice stack",
-                self.path.display()
+                path.display()
             )
             .into());
         };
         if *rows as usize != cols || *width as usize != cols {
             return Err(format!(
                 "calibration {}: {source} has a {rows}-wide H, the tensor {cols} columns",
-                self.path.display()
+                path.display()
             )
             .into());
         }
         if slice as i64 >= *slices {
             return Err(format!(
                 "calibration {}: {source} has {slices} slices, expert {slice} is out of range",
-                self.path.display()
+                path.display()
             )
             .into());
         }
@@ -529,13 +807,13 @@ impl Calibration {
         if end > info.end {
             return Err(format!(
                 "calibration {}: {source} slice {slice} runs past the stored tensor",
-                self.path.display()
+                path.display()
             )
             .into());
         }
         let len = usize::try_from(slice_bytes).map_err(|_| "calibration slice too large")?;
         let mut bytes = vec![0u8; len];
-        self.file.read_at(start, &mut bytes)?;
+        file.read_at(start, &mut bytes)?;
         Ok(bytes
             .as_chunks::<4>()
             .0
@@ -544,20 +822,52 @@ impl Calibration {
             .collect())
     }
 
-    fn build(&self, source: &str) -> Result<HessianFactor, Error> {
-        let (h, cols) = self.read_hessian(source)?;
-        HessianFactor::from_hessian(&h, cols, self.damp, self.act_order)
-            .map_err(|err| format!("calibration {}: {source}: {err}", self.path.display()).into())
+    fn build_from_owned_h(
+        &self,
+        label: &str,
+        mut h: Vec<f32>,
+        cols: usize,
+        fwht: bool,
+    ) -> Result<HessianFactor, Error> {
+        if fwht {
+            mcf::transform_hessian_fwht64_in_place(&mut h, cols)
+                .map_err(|err| format!("{label}: {err}"))?;
+            // Block-64 RHT cannot permute columns across 64-blocks, so `act_order` is off.
+            HessianFactor::from_hessian_owned(h, cols, self.damp, false)
+                .map_err(|err| format!("{label}: {err}").into())
+        } else {
+            HessianFactor::from_hessian_owned(h, cols, self.damp, self.act_order)
+                .map_err(|err| format!("{label}: {err}").into())
+        }
     }
 
-    fn build_fwht64(&self, source: &str) -> Result<HessianFactor, Error> {
-        let (h, cols) = self.read_hessian(source)?;
-        let h_rht = mcf::transform_hessian_fwht64(&h, cols)
-            .map_err(|err| format!("calibration {}: {source}: {err}", self.path.display()))?;
-        drop(h);
-        // Block-64 RHT cannot permute columns across 64-blocks, so `act_order` is off.
-        HessianFactor::from_hessian(&h_rht, cols, self.damp, false)
-            .map_err(|err| format!("calibration {}: {source}: {err}", self.path.display()).into())
+    fn get_or_build_shared(
+        &self,
+        source: &str,
+        cols: usize,
+        fwht: bool,
+        build: impl FnOnce() -> Result<HessianFactor, Error>,
+    ) -> Result<Arc<HessianFactor>, Error> {
+        let factor_bytes = cols.saturating_mul(cols).saturating_mul(4);
+        if let Some(hit) = self
+            .cache
+            .lock()
+            .expect("factor cache lock")
+            .get(source, fwht)
+        {
+            return Ok(hit);
+        }
+        if factor_bytes > FACTOR_CACHE_MAX_BYTES {
+            self.cache.lock().expect("factor cache lock").clear();
+        }
+        let factor = Arc::new(build()?);
+        self.cache.lock().expect("factor cache lock").insert(
+            source,
+            fwht,
+            Arc::clone(&factor),
+            factor_bytes,
+        );
+        Ok(factor)
     }
 
     fn factor_slice_cached(
@@ -566,78 +876,139 @@ impl Calibration {
         slice: usize,
         cols: usize,
         fwht: bool,
-    ) -> Result<Option<Cow<'_, HessianFactor>>, Error> {
+    ) -> Result<Option<Arc<HessianFactor>>, Error> {
         let Some(source) = self.source(name) else {
             return Ok(None);
         };
-        let info = &self.file.tensors[source];
-        match info.shape.as_slice() {
-            [rows, width] => {
-                if *rows as usize != cols || *width as usize != cols {
-                    return Err(format!(
-                        "calibration {}: {name} has a {width}-wide H, the tensor {cols} columns",
-                        self.path.display()
+        match &self.backend {
+            CalibrationBackend::File { file, path } => {
+                let info = &file.tensors[source];
+                match info.shape.as_slice() {
+                    [rows, width] => {
+                        if *rows as usize != cols || *width as usize != cols {
+                            return Err(format!(
+                                "calibration {}: {name} has a {width}-wide H, the tensor {cols} columns",
+                                path.display()
+                            )
+                            .into());
+                        }
+                        let factor = self.get_or_build_shared(source, cols, fwht, || {
+                            let (h, h_cols) = Self::read_hessian(file, path, source)?;
+                            let label = format!("calibration {}: {source}", path.display());
+                            self.build_from_owned_h(&label, h, h_cols, fwht)
+                        })?;
+                        Ok(Some(factor))
+                    }
+                    [slices, rows, width] => {
+                        if *rows as usize != cols || *width as usize != cols {
+                            return Err(format!(
+                                "calibration {}: {name} has a {width}-wide H, the tensor {cols} columns",
+                                path.display()
+                            )
+                            .into());
+                        }
+                        if slice as i64 >= *slices {
+                            return Err(format!(
+                                "calibration {}: {name} has {slices} slices, expert {slice} is out of range",
+                                path.display()
+                            )
+                            .into());
+                        }
+                        let h = Self::read_hessian_slice(file, path, source, slice, cols)?;
+                        if !(0..cols).any(|i| h[i * cols + i] != 0.0) {
+                            return Ok(None);
+                        }
+                        let label = format!("calibration {}: {source}", path.display());
+                        let factor = self.build_from_owned_h(&label, h, cols, fwht)?;
+                        Ok(Some(Arc::new(factor)))
+                    }
+                    _ => Err(format!(
+                        "calibration {}: {name} has unsupported shape {:?}",
+                        path.display(),
+                        info.shape
                     )
-                    .into());
+                    .into()),
                 }
-                let cell = if fwht {
-                    &self.factors[source].fwht64
-                } else {
-                    &self.factors[source].original
-                };
-                let factor = cell
-                    .get_or_init(|| {
-                        let built = if fwht {
-                            self.build_fwht64(source)
-                        } else {
-                            self.build(source)
-                        };
-                        built.map(Arc::new).map_err(|e| e.to_string())
-                    })
-                    .as_ref()
-                    .map_err(|err| err.clone())?;
-                Ok(Some(Cow::Borrowed(factor.as_ref())))
             }
-            [slices, rows, width] => {
-                if *rows as usize != cols || *width as usize != cols {
-                    return Err(format!(
-                        "calibration {}: {name} has a {width}-wide H, the tensor {cols} columns",
-                        self.path.display()
-                    )
-                    .into());
-                }
-                if slice as i64 >= *slices {
-                    return Err(format!(
-                        "calibration {}: {name} has {slices} slices, expert {slice} is out of range",
-                        self.path.display()
-                    )
-                    .into());
-                }
-                let h = self.read_hessian_slice(source, slice, cols)?;
-                if !(0..cols).any(|i| h[i * cols + i] != 0.0) {
-                    return Ok(None);
-                }
-                let factor = if fwht {
-                    let h_rht = mcf::transform_hessian_fwht64(&h, cols).map_err(|err| {
-                        format!("calibration {}: {source}: {err}", self.path.display())
+            CalibrationBackend::Captured {
+                spooled,
+                in_memory,
+                stacked,
+                ..
+            } => {
+                if let Some(entry) = spooled.get(source) {
+                    if entry.cols != cols {
+                        return Err(format!(
+                            "calibration: {name} has a {}-wide spooled input, the tensor {cols} columns",
+                            entry.cols
+                        )
+                        .into());
+                    }
+                    let factor = self.get_or_build_shared(source, cols, fwht, || {
+                        entry.to_hessian_factor(self.damp, self.act_order, fwht)
                     })?;
-                    HessianFactor::from_hessian(&h_rht, cols, self.damp, false)
-                } else {
-                    HessianFactor::from_hessian(&h, cols, self.damp, self.act_order)
+                    return Ok(Some(factor));
                 }
-                .map_err(|err| format!("calibration {}: {source}: {err}", self.path.display()))?;
-                Ok(Some(Cow::Owned(factor)))
+                if let Some(entry) = in_memory.get(source) {
+                    if entry.cols != cols {
+                        return Err(format!(
+                            "calibration: {name} has a {}-wide H, the tensor {cols} columns",
+                            entry.cols
+                        )
+                        .into());
+                    }
+                    let factor = self.get_or_build_shared(source, cols, fwht, || {
+                        let label = format!("calibration: {source}");
+                        self.build_from_owned_h(&label, entry.h.clone(), entry.cols, fwht)
+                    })?;
+                    return Ok(Some(factor));
+                }
+                if let Some(stack) = stacked.get(source) {
+                    if stack.cols != cols {
+                        return Err(format!(
+                            "calibration: {name} has a {}-wide stacked H, the tensor {cols} columns",
+                            stack.cols
+                        )
+                        .into());
+                    }
+                    match stack.moment_mode {
+                        mantle_engine::taps::StackedMomentMode::PooledHessian => {
+                            let Some(pooled) = stack.pooled_h.as_ref() else {
+                                return Ok(None);
+                            };
+                            let factor = self.get_or_build_shared(source, cols, fwht, || {
+                                let label = format!("calibration: {source}");
+                                self.build_from_owned_h(&label, pooled.clone(), cols, fwht)
+                            })?;
+                            return Ok(Some(factor));
+                        }
+                        mantle_engine::taps::StackedMomentMode::PerExpertHessian => {
+                            if slice >= stack.experts {
+                                return Err(format!(
+                                    "calibration: {source} has {} slices, expert {slice} is out of range",
+                                    stack.experts
+                                )
+                                .into());
+                            }
+                            let Some(h) = stack.per_expert_moment(slice) else {
+                                return Ok(None);
+                            };
+                            if !(0..cols).any(|i| h[i * cols + i] != 0.0) {
+                                return Ok(None);
+                            }
+                            let label = format!("calibration: {source}");
+                            let factor = self.build_from_owned_h(&label, h, cols, fwht)?;
+                            return Ok(Some(Arc::new(factor)));
+                        }
+                        mantle_engine::taps::StackedMomentMode::ImportanceOnly => return Ok(None),
+                    }
+                }
+                Ok(None)
             }
-            _ => Err(format!(
-                "calibration {}: {name} has unsupported shape {:?}",
-                self.path.display(),
-                info.shape
-            )
-            .into()),
         }
     }
 
-    /// Whether the calibration file has any entry for `name`.
+    /// Whether the calibration source has any entry for `name`.
     pub(crate) fn contains(&self, name: &str) -> bool {
         self.source(name).is_some()
     }
@@ -645,8 +1016,24 @@ impl Calibration {
     /// Whether `name`'s calibration entry is a shared 2-D matrix rather than a
     /// per-expert 3-D stack.
     pub(crate) fn has_shared_factor(&self, name: &str) -> bool {
-        self.source(name)
-            .is_some_and(|source| self.file.tensors[source].shape.len() == 2)
+        let Some(source) = self.source(name) else {
+            return false;
+        };
+        match &self.backend {
+            CalibrationBackend::File { file, .. } => file.tensors[source].shape.len() == 2,
+            CalibrationBackend::Captured {
+                spooled,
+                in_memory,
+                stacked,
+                ..
+            } => {
+                spooled.contains_key(source)
+                    || in_memory.contains_key(source)
+                    || stacked.get(source).is_some_and(|s| {
+                        s.moment_mode == mantle_engine::taps::StackedMomentMode::PooledHessian
+                    })
+            }
+        }
     }
 
     /// The factor for slice `slice` of `name`: a 2-D entry is shared across
@@ -656,7 +1043,7 @@ impl Calibration {
         name: &str,
         slice: usize,
         cols: usize,
-    ) -> Result<Option<Cow<'_, HessianFactor>>, Error> {
+    ) -> Result<Option<Arc<HessianFactor>>, Error> {
         self.factor_slice_cached(name, slice, cols, false)
     }
 
@@ -666,7 +1053,7 @@ impl Calibration {
         name: &str,
         slice: usize,
         cols: usize,
-    ) -> Result<Option<Cow<'_, HessianFactor>>, Error> {
+    ) -> Result<Option<Arc<HessianFactor>>, Error> {
         if !cols.is_multiple_of(mcf::TC_BLOCK_SIZE) {
             return Ok(None);
         }
@@ -674,9 +1061,9 @@ impl Calibration {
     }
 }
 
-// Factorization itself uses Rayon. Keep aliases in one outer job so a
-// worker stealing more work during a build cannot wait on its own OnceLock.
-// Different inputs still run concurrently and results stay in tensor order.
+// Factorization itself uses Rayon. Keep aliases in one outer job so sibling
+// workers do not duplicate builds, and serialise outer groups when Hessians
+// are wide so peak RAM stays bounded to one Cholesky buffer at a time.
 pub(crate) fn map_by_source<T: Sync, R: Send>(
     tensors: &[(String, T)],
     calibration: Option<&Calibration>,
@@ -697,11 +1084,19 @@ pub(crate) fn map_by_source<T: Sync, R: Send>(
             .or_default()
             .push((i, name, info, slot));
     }
-    groups.into_par_iter().for_each(|(_, group)| {
-        for (i, name, info, slot) in group {
-            *slot = Some(apply(i, name, info));
+    if cal.max_cols() > PARALLEL_GROUP_MAX_COLS {
+        for (_, group) in groups {
+            for (i, name, info, slot) in group {
+                *slot = Some(apply(i, name, info));
+            }
         }
-    });
+    } else {
+        groups.into_par_iter().for_each(|(_, group)| {
+            for (i, name, info, slot) in group {
+                *slot = Some(apply(i, name, info));
+            }
+        });
+    }
     results.into_iter().map(Option::unwrap).collect()
 }
 
@@ -784,6 +1179,112 @@ mod tests {
             Calibration::open(&mismatch, 0.0, false).is_err(),
             "a calibration tensor whose byte size disagrees with its shape must be refused"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spooled_calibration_streams_matches_file_and_releases_spools() {
+        let dir = std::env::temp_dir().join(format!(
+            "mantle-imp-spool-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let spool_dir = dir.join("spool");
+        let names = vec![
+            "gate.weight".to_string(),
+            "up.weight".to_string(),
+            "down.weight".to_string(),
+        ];
+        let cols = 64usize;
+        let x_gu: Vec<f32> = (0..16 * cols)
+            .map(|i| ((i * 7 % 23) as f32 - 11.0) * 0.1)
+            .collect();
+        let x_down: Vec<f32> = (0..16 * cols)
+            .map(|i| ((i * 11 % 29) as f32 - 14.0) * 0.1)
+            .collect();
+        let session = mantle_engine::taps::begin_with_moment_capture(
+            &names,
+            &[],
+            0,
+            mantle_engine::taps::MomentCapture::Spool(spool_dir.clone()),
+        );
+        mantle_engine::taps::record_batch("gate.weight", &x_gu, 16, cols);
+        mantle_engine::taps::record_batch("up.weight", &x_gu, 16, cols);
+        mantle_engine::taps::record_batch("down.weight", &x_down, 16, cols);
+        let captured = session.finish();
+        assert!(captured.spool_error().is_none());
+
+        let cal_path = dir.join("cal.safetensors");
+        let spooled_map: BTreeMap<String, Arc<SpooledMoments>> = captured
+            .spooled_moment_names()
+            .into_iter()
+            .filter_map(|n| Some((n.to_string(), Arc::clone(captured.spooled_moments(n)?))))
+            .collect();
+        write_calibration_with_spooled(&cal_path, &BTreeMap::new(), &spooled_map, &BTreeMap::new())
+            .expect("stream calibration safetensors");
+
+        let from_file = Calibration::open(&cal_path, mcf::DEFAULT_DAMP, false).expect("open");
+        let from_cap = Calibration::from_captured(&captured, mcf::DEFAULT_DAMP, false);
+
+        for name in &names {
+            for fwht in [false, true] {
+                let f_file = if fwht {
+                    from_file.factor_fwht64_slice(name, 0, cols)
+                } else {
+                    from_file.factor_slice(name, 0, cols)
+                }
+                .expect("file factor")
+                .expect("present");
+                let f_cap = if fwht {
+                    from_cap.factor_fwht64_slice(name, 0, cols)
+                } else {
+                    from_cap.factor_slice(name, 0, cols)
+                }
+                .expect("cap factor")
+                .expect("present");
+                let max_diff = f_file
+                    .diag()
+                    .iter()
+                    .zip(f_cap.diag())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(max_diff < 1e-5, "{name} fwht={fwht} diag diff={max_diff}");
+            }
+        }
+
+        // Releasing one member of an aliased pair must keep the shared spool
+        // until the second member finishes, then remove it immediately.
+        let gu_path = captured
+            .spooled_moments("gate.weight")
+            .unwrap()
+            .path
+            .clone();
+        let down_path = captured
+            .spooled_moments("down.weight")
+            .unwrap()
+            .path
+            .clone();
+        assert!(gu_path.exists());
+        assert!(down_path.exists());
+        from_cap.release_tensor("gate.weight");
+        assert!(
+            gu_path.exists(),
+            "spool must stay alive while up.weight still uses it"
+        );
+        from_cap.release_tensor("up.weight");
+        assert!(
+            !gu_path.exists(),
+            "shared spool should be deleted after last alias finishes"
+        );
+        from_cap.release_tensor("down.weight");
+        assert!(
+            !down_path.exists(),
+            "solo spool should be deleted immediately"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -255,6 +255,48 @@ pub fn rht64_forward_slice_in_place(x: &mut [f32]) {
     }
 }
 
+/// In-place tiled transpose of a row-major `n x n` matrix.
+fn transpose_square_in_place(m: &mut [f32], n: usize) {
+    const TILE: usize = 64;
+    let mut i0 = 0usize;
+    while i0 < n {
+        let i1 = (i0 + TILE).min(n);
+        for i in i0..i1 {
+            for j in (i + 1)..i1 {
+                m.swap(i * n + j, j * n + i);
+            }
+        }
+        let mut j0 = i1;
+        while j0 < n {
+            let j1 = (j0 + TILE).min(n);
+            for i in i0..i1 {
+                for j in j0..j1 {
+                    m.swap(i * n + j, j * n + i);
+                }
+            }
+            j0 = j1;
+        }
+        i0 = i1;
+    }
+}
+
+/// Transforms a `cols x cols` symmetric Hessian `H` in place into the block-64
+/// RHT basis: `H' = diag(H_64 D) * H * diag(D H_64)`. Requires `cols % 64 == 0`.
+pub fn transform_hessian_fwht64_in_place(h: &mut [f32], cols: usize) -> Result<()> {
+    if cols == 0 || !cols.is_multiple_of(TC_BLOCK_SIZE) || h.len() != cols.saturating_mul(cols) {
+        return Err(McfError::InvalidInput(
+            "mcf: tc Hessian transform requires cols x cols with cols % 64 == 0",
+        ));
+    }
+    h.par_chunks_mut(cols)
+        .for_each(rht64_forward_slice_in_place);
+    transpose_square_in_place(h, cols);
+    h.par_chunks_mut(cols)
+        .for_each(rht64_forward_slice_in_place);
+    transpose_square_in_place(h, cols);
+    Ok(())
+}
+
 /// Transforms a `cols x cols` symmetric Hessian `H` into the block-64 RHT
 /// basis: `H' = diag(H_64 D) * H * diag(D H_64)`. Requires `cols % 64 == 0`.
 pub fn transform_hessian_fwht64(h: &[f32], cols: usize) -> Result<Vec<f32>> {
@@ -263,25 +305,8 @@ pub fn transform_hessian_fwht64(h: &[f32], cols: usize) -> Result<Vec<f32>> {
             "mcf: tc Hessian transform requires cols x cols with cols % 64 == 0",
         ));
     }
-    // Transform rows in parallel: tmp = H * diag(D H_64) = (H_64 D H^T)^T.
-    let mut tmp = h.to_vec();
-    tmp.par_chunks_mut(cols).for_each(|row| {
-        rht64_forward_slice_in_place(row);
-    });
-    // Transpose, transform rows again (= left-multiply by diag(H_64 D)), transpose back.
-    let mut t = vec![0.0f32; cols * cols];
-    t.par_chunks_mut(cols).enumerate().for_each(|(i, row)| {
-        for (j, slot) in row.iter_mut().enumerate() {
-            *slot = tmp[j * cols + i];
-        }
-        rht64_forward_slice_in_place(row);
-    });
-    let mut out = vec![0.0f32; cols * cols];
-    out.par_chunks_mut(cols).enumerate().for_each(|(i, row)| {
-        for (j, slot) in row.iter_mut().enumerate() {
-            *slot = t[j * cols + i];
-        }
-    });
+    let mut out = h.to_vec();
+    transform_hessian_fwht64_in_place(&mut out, cols)?;
     Ok(out)
 }
 
@@ -1298,6 +1323,23 @@ mod tests {
         }
         let h = sm.mean();
         let h_fwht = transform_hessian_fwht64(&h, cols).unwrap();
+        // Verify row-domain RHT + SecondMoment matches transforming the full Hessian.
+        let mut sm_rot = crate::SecondMoment::new(cols);
+        let mut x_rot = x.clone();
+        for xr in x_rot.chunks_exact_mut(cols) {
+            rht64_forward_slice_in_place(xr);
+            sm_rot.push(xr);
+        }
+        let h_from_rot = sm_rot.mean();
+        let max_rot_diff = h_fwht
+            .iter()
+            .zip(&h_from_rot)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            max_rot_diff < 1e-5,
+            "row-domain RHT SecondMoment diverged from transform_hessian_fwht64 by {max_rot_diff}"
+        );
         let factor =
             HessianFactor::from_hessian(&h_fwht, cols, crate::DEFAULT_DAMP, false).unwrap();
 

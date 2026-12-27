@@ -243,6 +243,119 @@ pub struct ProbeArgs {
     pub act_order: bool,
 }
 
+/// Dense Hessian memory cap above which `probe --calibration-out` spools
+/// activations to disk and folds one tensor's Hessian at a time.
+const DENSE_HESSIAN_IN_MEMORY_CAP: u64 = 512 << 20;
+
+/// Removes a temporary activation spool directory on drop.
+struct SpoolDirGuard {
+    path: PathBuf,
+}
+
+impl SpoolDirGuard {
+    fn create_near(anchor: Option<&std::path::Path>) -> std::io::Result<Self> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let name = format!(".mantle-calib-spool-{}-{nanos}", std::process::id());
+        let parent = anchor
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty());
+        let path = match parent {
+            Some(dir) => {
+                std::fs::create_dir_all(dir)?;
+                dir.join(&name)
+            }
+            None => std::env::temp_dir().join(&name),
+        };
+        std::fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for SpoolDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Captures activation statistics (spooled dense activations + stacked expert
+/// moments) for `quantize --calibrate` without scoring candidate methods or
+/// materialising every layer's `cols x cols` Hessian in RAM at once.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn capture_calibration_for_quantize(
+    model_path: &std::path::Path,
+    text_files: &[PathBuf],
+    corpus_preset: Option<CorpusPreset>,
+    tokens: usize,
+    chunk: usize,
+    backend: &str,
+    capture_precision: &str,
+    tokenizer_paths: &TokenizerPaths,
+    target_names: &HashSet<String>,
+    spool_dir: &std::path::Path,
+) -> Result<(taps::Captured, usize), Box<dyn std::error::Error>> {
+    let set = ContainerSet::open(model_path)?;
+    let file = set.primary();
+    let index_bytes = file
+        .read_metadata_section(SectionType::TENSOR_INDEX)?
+        .ok_or("probe: missing tensor index section")?;
+    if index_bytes.is_empty() {
+        return Err("probe: empty tensor index section".into());
+    }
+    let index = TensorIndex::parse(&index_bytes)?;
+    let roles = ContainerRoles::from_file(file);
+    let targets: Vec<(String, TensorInfo)> = quantizable_targets(&index, None, &roles)?
+        .into_iter()
+        .filter(|(name, _)| target_names.contains(name))
+        .collect();
+    let args = ProbeArgs {
+        model_pos: Some(model_path.to_path_buf()),
+        text_file_pos: None,
+        out_pos: None,
+        model: None,
+        text_file: text_files.to_vec(),
+        out: None,
+        tokenizer_json: tokenizer_paths.tokenizer_json.clone(),
+        tokenizer_config: tokenizer_paths.tokenizer_config.clone(),
+        tiktoken_model: tokenizer_paths.tiktoken_model.clone(),
+        tokens: tokens.max(2),
+        chunk,
+        rows: 0,
+        methods: None,
+        corpus: None,
+        expert_rows: None,
+        expert_calibration: "auto".to_string(),
+        expert_hessian_max_bytes: None,
+        score: "output".to_string(),
+        per_expert: false,
+        tensors: None,
+        capture_precision: capture_precision.to_string(),
+        backend: backend.to_string(),
+        capture_in: None,
+        capture_out: None,
+        capture_only: true,
+        importance_out: None,
+        calibration_out: None,
+        importance: None,
+        calibration: None,
+        damp: mcf::DEFAULT_DAMP,
+        act_order: false,
+    };
+    collect_with_mode(
+        &args,
+        model_path,
+        file,
+        text_files,
+        corpus_preset,
+        &targets,
+        true,
+        Some(spool_dir),
+        true,
+    )
+}
+
 /// One candidate's measurement for one tensor.
 struct Candidate {
     bytes: u64,
@@ -411,6 +524,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let captured;
+    let mut _spool_guard: Option<SpoolDirGuard> = None;
     let (samples, ran) = if let Some(path) = &args.capture_in {
         let (samples, ran, rows) =
             Samples::read(path, capture::model_id(&set, &model_path)?, &targets)
@@ -418,14 +532,25 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
         args.rows = rows;
         (samples, ran)
     } else {
+        let spool_dir = if let Some(cal_path) = args.calibration_out.as_deref() {
+            let guard = SpoolDirGuard::create_near(Some(cal_path))?;
+            let dir = guard.path.clone();
+            _spool_guard = Some(guard);
+            Some(dir)
+        } else {
+            None
+        };
         let ran;
-        (captured, ran) = collect(
+        (captured, ran) = collect_with_mode(
             &args,
             &model_path,
             file,
             &text_files,
             corpus_preset,
             &targets,
+            args.calibration_out.is_some(),
+            spool_dir.as_deref(),
+            false,
         )?;
         let samples = Samples::collect(&captured, &targets);
         if samples.inputs.is_empty() {
@@ -438,6 +563,7 @@ pub fn run(mut args: ProbeArgs) -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", path.display());
         }
         write_statistics(&args, &captured, &samples)?;
+        _spool_guard = None;
         (samples, ran)
     };
     let Some(out) = out else {
@@ -613,13 +739,17 @@ pub(crate) fn resolve_backend(requested: &str) -> Result<(bool, bool), String> {
     }
 }
 
-fn collect(
+#[allow(clippy::too_many_arguments)]
+fn collect_with_mode(
     args: &ProbeArgs,
     model_path: &std::path::Path,
     file: &File,
     text_files: &[PathBuf],
     corpus_preset: Option<CorpusPreset>,
     targets: &[(String, TensorInfo)],
+    collect_moments: bool,
+    spool_dir: Option<&std::path::Path>,
+    force_spool: bool,
 ) -> Result<(taps::Captured, usize), Box<dyn std::error::Error>> {
     let (try_cuda, allow_fallback) = resolve_backend(&args.backend)?;
     let _ = allow_fallback;
@@ -697,6 +827,7 @@ fn collect(
         }
     }
     let mut wanted: Vec<String> = Vec::new();
+    let mut dense_hessian_estimate: u64 = 0;
     let mut stacked_specs: Vec<StackedTapSpec> = Vec::new();
     let mut hessian_used: u64 = 0;
     let mut capture_used: u64 = 0;
@@ -711,7 +842,7 @@ fn collect(
                 None => args.rows.min((1024usize / (*experts).max(1)).max(4)).max(1),
             };
             let gate_up = stacked_is_gate_up(name, *cols, hidden);
-            if args.calibration_out.is_some() && !gate_up {
+            if collect_moments && !gate_up {
                 pending_down.push((name.clone(), *experts, *cols, rows_per_expert));
                 continue;
             }
@@ -723,7 +854,7 @@ fn collect(
                 &mut capture_used,
                 hessian_cap,
             )?;
-            let moment_mode = if args.calibration_out.is_some() {
+            let moment_mode = if collect_moments {
                 let estimate = pooled_hessian_bytes(*cols).unwrap_or(u64::MAX);
                 if hessian_used
                     .checked_add(estimate)
@@ -745,11 +876,17 @@ fn collect(
                 moment_mode,
             });
         } else if reachable_weights.contains(name) {
+            if let [_, cols] = info.shape.as_slice() {
+                let bytes = (*cols as u64)
+                    .saturating_mul(*cols as u64)
+                    .saturating_mul(8);
+                dense_hessian_estimate = dense_hessian_estimate.saturating_add(bytes);
+            }
             wanted.push(name.clone());
         }
     }
     for (name, experts, cols, rows_per_expert) in pending_down {
-        let mode = if args.calibration_out.is_none() {
+        let mode = if !collect_moments {
             StackedMomentMode::ImportanceOnly
         } else {
             let estimate = packed_hessian_bytes(experts, cols).unwrap_or(u64::MAX);
@@ -857,12 +994,22 @@ fn collect(
     } else {
         (Box::new(Runner::load(instance)?), false)
     };
-    let session = taps::begin_with_stacked(
-        &wanted,
-        &stacked_specs,
-        args.rows,
-        args.calibration_out.is_some(),
-    );
+    let moment_capture = if !collect_moments {
+        taps::MomentCapture::None
+    } else if let Some(dir) = spool_dir
+        && (force_spool || dense_hessian_estimate > DENSE_HESSIAN_IN_MEMORY_CAP)
+    {
+        eprintln!(
+            "probe: streaming dense activations to {} (avoiding {:.2} GiB of simultaneous Hessians in RAM)",
+            dir.display(),
+            dense_hessian_estimate as f64 / 1073741824.0
+        );
+        taps::MomentCapture::Spool(dir.to_path_buf())
+    } else {
+        taps::MomentCapture::InMemory
+    };
+    let session =
+        taps::begin_with_moment_capture(&wanted, &stacked_specs, args.rows, moment_capture);
     let total: usize = windows.iter().map(|w| w.len() - 1).sum();
     let mut ran = 0usize;
     let start = std::time::Instant::now();
@@ -889,7 +1036,13 @@ fn collect(
     }
     let captured = session.finish();
     drop(model);
-    if captured.is_empty() && captured.stacked_names().is_empty() {
+    if let Some(err) = captured.spool_error() {
+        return Err(format!("probe: activation spool failed: {err}").into());
+    }
+    if captured.is_empty()
+        && captured.spooled_moment_names().is_empty()
+        && captured.stacked_names().is_empty()
+    {
         return Err(
             "probe: no activations were captured; the model path is not instrumented".into(),
         );
@@ -913,26 +1066,29 @@ fn write_statistics(
             .keys()
             .filter_map(|name| Some((name.clone(), Arc::clone(captured.moments(name)?))))
             .collect();
+        let spooled: BTreeMap<String, _> = importance_out
+            .keys()
+            .filter_map(|name| Some((name.clone(), Arc::clone(captured.spooled_moments(name)?))))
+            .collect();
         let stacked: BTreeMap<String, &mantle_engine::taps::CapturedStacked> = importance_out
             .keys()
             .filter_map(|name| captured.stacked(name).map(|stack| (name.clone(), stack)))
             .collect();
         let missing = importance_out
             .keys()
-            .filter(|name| !moments.contains_key(*name) && !stacked.contains_key(*name))
+            .filter(|name| {
+                !moments.contains_key(*name)
+                    && !spooled.contains_key(*name)
+                    && !stacked.contains_key(*name)
+            })
             .count();
         if missing > 0 {
             eprintln!(
                 "probe: {missing} tensors have no calibration statistics (their input did not match the tensor they were fused with)"
             );
         }
-        if stacked.is_empty() {
-            crate::importance::write_calibration(path, &moments)
-                .map_err(|err| -> Box<dyn std::error::Error> { err })?;
-        } else {
-            crate::importance::write_calibration_with_stacked(path, &moments, &stacked)
-                .map_err(|err| -> Box<dyn std::error::Error> { err })?;
-        }
+        crate::importance::write_calibration_with_spooled(path, &moments, &spooled, &stacked)
+            .map_err(|err| -> Box<dyn std::error::Error> { err })?;
         println!("{}", path.display());
     }
 

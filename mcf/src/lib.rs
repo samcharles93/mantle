@@ -163,6 +163,7 @@ pub use tc::{
     encode_tc_tensor_stacked, encode_tc_tensor_weighted, fwht64_in_place, is_tc_dtype,
     rht64_forward_in_place, rht64_forward_slice_in_place, rht64_inverse_in_place, tc_block_bytes,
     tc_dtype, tc_name, tc_params, tc_payload_layout_for, transform_hessian_fwht64,
+    transform_hessian_fwht64_in_place,
 };
 pub use tensor_index::{
     MAX_TENSOR_RANK, TENSOR_INDEX_ENTRY_SIZE, TENSOR_INDEX_FLAG_NAMES_UTF8,
