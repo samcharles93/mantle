@@ -164,10 +164,17 @@ __global__ void moe_router_warp_f32_kernel(
         bool valid = (chosen >= 0 && chosen < numExperts);
         int owner = valid ? (chosen & 31) : 0;
         int slot_m = valid ? (chosen >> 5) : 0;
-        float chosen_sig = valid ? __shfl_sync(0xffffffffu, my_sig[slot_m], owner) : 0.0f;
-        if (valid && lane == owner) {
-            my_sel[slot_m] = -FLT_MAX;
+        float owner_sig = 0.0f;
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m == slot_m) {
+                owner_sig = my_sig[m];
+                if (valid && lane == owner) {
+                    my_sel[m] = -FLT_MAX;
+                }
+            }
         }
+        float chosen_sig = valid ? __shfl_sync(0xffffffffu, owner_sig, owner) : 0.0f;
         if (lane == 0 && valid) {
             denom_seq += chosen_sig;
         }

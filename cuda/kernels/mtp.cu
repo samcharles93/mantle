@@ -35,6 +35,7 @@ __global__ void mtp_mix_taps_f32_kernel(
 //   - all block_len ephemeral block KV rows in F32.
 constexpr int MTP_MAX_DPL = 16; // supports head_dim up to 512
 
+template <int DPL>
 __device__ __forceinline__ void attention_mtp_block_f16_body(
     const float* __restrict__ q,
     const float* __restrict__ k_blk,
@@ -58,15 +59,14 @@ __device__ __forceinline__ void attention_mtp_block_f16_body(
     const int lane = threadIdx.x;
     const int kv_head = head / group;
     const int kv_off = kv_head * head_dim;
-    const int dpl = (head_dim + 31) / 32;
 
     const float* q_ptr = q + ((size_t)row * (size_t)n_head + (size_t)head) * (size_t)head_dim;
-    float q_reg[MTP_MAX_DPL];
-    float acc[MTP_MAX_DPL];
+    float q_reg[DPL];
+    float acc[DPL];
 #pragma unroll
-    for (int k = 0; k < MTP_MAX_DPL; ++k) {
+    for (int k = 0; k < DPL; ++k) {
         const int d = lane + k * 32;
-        q_reg[k] = (k < dpl && d < head_dim) ? q_ptr[d] : 0.0f;
+        q_reg[k] = (d < head_dim) ? q_ptr[d] : 0.0f;
         acc[k] = 0.0f;
     }
 
@@ -80,7 +80,8 @@ __device__ __forceinline__ void attention_mtp_block_f16_body(
         const size_t slot = (size_t)t % (size_t)cache_len;
         const size_t base = slot * (size_t)kv_stride + (size_t)kv_off;
         float dot = 0.0f;
-        for (int k = 0; k < dpl; ++k) {
+#pragma unroll
+        for (int k = 0; k < DPL; ++k) {
             const int d = lane + k * 32;
             if (d < head_dim) {
                 const float kv = __half2float(__ushort_as_half(cache_k[base + d]));
@@ -96,7 +97,8 @@ __device__ __forceinline__ void attention_mtp_block_f16_body(
         const float alpha = expf(m - m_new);
         const float p = expf(score - m_new);
         l = l * alpha + p;
-        for (int k = 0; k < dpl; ++k) {
+#pragma unroll
+        for (int k = 0; k < DPL; ++k) {
             const int d = lane + k * 32;
             if (d < head_dim) {
                 const float vv = __half2float(__ushort_as_half(cache_v[base + d]));
@@ -110,7 +112,8 @@ __device__ __forceinline__ void attention_mtp_block_f16_body(
     for (int j = 0; j < block_len; ++j) {
         const size_t base = (size_t)j * (size_t)kv_stride + (size_t)kv_off;
         float dot = 0.0f;
-        for (int k = 0; k < dpl; ++k) {
+#pragma unroll
+        for (int k = 0; k < DPL; ++k) {
             const int d = lane + k * 32;
             if (d < head_dim) {
                 dot += q_reg[k] * k_blk[base + d];
@@ -125,7 +128,8 @@ __device__ __forceinline__ void attention_mtp_block_f16_body(
         const float alpha = expf(m - m_new);
         const float p = expf(score - m_new);
         l = l * alpha + p;
-        for (int k = 0; k < dpl; ++k) {
+#pragma unroll
+        for (int k = 0; k < DPL; ++k) {
             const int d = lane + k * 32;
             if (d < head_dim) {
                 acc[k] = acc[k] * alpha + p * v_blk[base + d];
@@ -136,7 +140,8 @@ __device__ __forceinline__ void attention_mtp_block_f16_body(
 
     const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
     float* out_ptr = out + ((size_t)row * (size_t)n_head + (size_t)head) * (size_t)head_dim;
-    for (int k = 0; k < dpl; ++k) {
+#pragma unroll
+    for (int k = 0; k < DPL; ++k) {
         const int d = lane + k * 32;
         if (d < head_dim) {
             out_ptr[d] = acc[k] * inv_l;
@@ -144,6 +149,7 @@ __device__ __forceinline__ void attention_mtp_block_f16_body(
     }
 }
 
+template <int DPL>
 __global__ void attention_mtp_block_f16_kernel(
     const float* __restrict__ q,
     const float* __restrict__ k_blk,
@@ -161,11 +167,12 @@ __global__ void attention_mtp_block_f16_kernel(
     float scale,
     int window)
 {
-    attention_mtp_block_f16_body(
+    attention_mtp_block_f16_body<DPL>(
         q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos, kv_stride, head_dim, n_head,
         group, cache_len, scale, window);
 }
 
+template <int DPL>
 __global__ void attention_mtp_block_f16_dev_kernel(
     const float* __restrict__ q,
     const float* __restrict__ k_blk,
@@ -183,7 +190,7 @@ __global__ void attention_mtp_block_f16_dev_kernel(
     float scale,
     int window)
 {
-    attention_mtp_block_f16_body(
+    attention_mtp_block_f16_body<DPL>(
         q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos_ptr[0], kv_stride, head_dim, n_head,
         group, cache_len, scale, window);
 }
@@ -282,9 +289,24 @@ __host__ int mantleCudaAttentionMtpBlockF16(
         return cudaErrorInvalidValue;
     }
     dim3 grid((unsigned)block_len, (unsigned)n_head);
-    attention_mtp_block_f16_kernel<<<grid, 32, 0, stream>>>(
-        q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos, kv_stride, head_dim, n_head,
-        n_head / kv_heads, cache_len, scale, window);
+    const int group = n_head / kv_heads;
+    if (head_dim <= 64) {
+        attention_mtp_block_f16_kernel<2><<<grid, 32, 0, stream>>>(
+            q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos, kv_stride, head_dim, n_head,
+            group, cache_len, scale, window);
+    } else if (head_dim <= 128) {
+        attention_mtp_block_f16_kernel<4><<<grid, 32, 0, stream>>>(
+            q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos, kv_stride, head_dim, n_head,
+            group, cache_len, scale, window);
+    } else if (head_dim <= 256) {
+        attention_mtp_block_f16_kernel<8><<<grid, 32, 0, stream>>>(
+            q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos, kv_stride, head_dim, n_head,
+            group, cache_len, scale, window);
+    } else {
+        attention_mtp_block_f16_kernel<MTP_MAX_DPL><<<grid, 32, 0, stream>>>(
+            q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos, kv_stride, head_dim, n_head,
+            group, cache_len, scale, window);
+    }
     return cudaGetLastError();
 }
 
@@ -312,9 +334,24 @@ __host__ int mantleCudaAttentionMtpBlockF16Dev(
         return cudaErrorInvalidValue;
     }
     dim3 grid((unsigned)block_len, (unsigned)n_head);
-    attention_mtp_block_f16_dev_kernel<<<grid, 32, 0, stream>>>(
-        q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos_ptr, kv_stride, head_dim, n_head,
-        n_head / kv_heads, cache_len, scale, window);
+    const int group = n_head / kv_heads;
+    if (head_dim <= 64) {
+        attention_mtp_block_f16_dev_kernel<2><<<grid, 32, 0, stream>>>(
+            q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos_ptr, kv_stride, head_dim, n_head,
+            group, cache_len, scale, window);
+    } else if (head_dim <= 128) {
+        attention_mtp_block_f16_dev_kernel<4><<<grid, 32, 0, stream>>>(
+            q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos_ptr, kv_stride, head_dim, n_head,
+            group, cache_len, scale, window);
+    } else if (head_dim <= 256) {
+        attention_mtp_block_f16_dev_kernel<8><<<grid, 32, 0, stream>>>(
+            q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos_ptr, kv_stride, head_dim, n_head,
+            group, cache_len, scale, window);
+    } else {
+        attention_mtp_block_f16_dev_kernel<MTP_MAX_DPL><<<grid, 32, 0, stream>>>(
+            q, k_blk, v_blk, cache_k, cache_v, out, block_len, pos_ptr, kv_stride, head_dim, n_head,
+            group, cache_len, scale, window);
+    }
     return cudaGetLastError();
 }
 
