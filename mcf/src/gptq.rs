@@ -649,40 +649,151 @@ fn finish_cholesky_factor(
 /// Computes `U[r][c] = L^{-1}[n-1-r][n-1-c]` (`0 <= r <= c < n`) directly into
 /// the f32 output buffer in bounded column strips, avoiding a second `n x n`
 /// f64 allocation alongside `l`.
+///
+/// Each 64-column strip is solved with a blocked row-panel GEMM + triangular
+/// solve so every row of `l` is streamed once per 64 columns instead of once
+/// per column.
 fn lower_inverse_to_reversed_u(l: &[f64], n: usize) -> Vec<f32> {
     const STRIP: usize = 64;
+    const PANEL: usize = 128;
     let mut u = vec![0f32; n * n];
+    if n == 0 {
+        return u;
+    }
     let mut j0 = 0usize;
     while j0 < n {
         let j1 = (j0 + STRIP).min(n);
-        let strip: Vec<Vec<f64>> = (j0..j1)
-            .into_par_iter()
-            .map(|j| {
-                let mut col = vec![0f64; n - j];
-                col[0] = 1.0 / l[j * n + j];
-                for i in (j + 1)..n {
-                    let s = dot(&l[i * n + j..i * n + i], &col[..i - j]);
-                    col[i - j] = -s / l[i * n + i];
+        let w = j1 - j0;
+        let active = n - j0;
+        // Row-major `x[row - j0, col - j0] = L^{-1}[row, col]` for `j0 <= row < n`.
+        let mut x = vec![0f64; active * w];
+
+        // 1. Invert the `w x w` lower-triangular diagonal block `L[j0..j1, j0..j1]`.
+        for r in 0..w {
+            let lrow = &l[(j0 + r) * n..];
+            let (prev_x, cur_rest) = x.split_at_mut(r * w);
+            let cur = &mut cur_rest[..w];
+            for k in 0..r {
+                let lik = lrow[j0 + k];
+                axpy_sub_f64(&mut cur[..=k], lik, &prev_x[k * w..k * w + k + 1]);
+            }
+            let inv = 1.0 / lrow[j0 + r];
+            scale_f64(&mut cur[..r], inv);
+            cur[r] = inv;
+        }
+
+        // 2. Solve trailing row panels `i0..i1` below the diagonal block.
+        let mut i0 = j1;
+        while i0 < n {
+            let i1 = (i0 + PANEL).min(n);
+            let hb = i1 - i0;
+            let k_len = i0 - j0;
+            let (x_above, x_rest) = x.split_at_mut(k_len * w);
+            let x_panel = &mut x_rest[..hb * w];
+
+            // 2a. Blocked GEMM: `x_panel = -L[i0..i1, j0..i0] * x_above`.
+            x_panel
+                .par_chunks_mut(4 * w)
+                .enumerate()
+                .for_each(|(chunk_idx, out_rows)| {
+                    let r_base = chunk_idx * 4;
+                    let mr = out_rows.len() / w;
+                    trsm_panel_neg_mul_f64(out_rows, l, n, i0 + r_base, mr, j0, k_len, x_above, w);
+                });
+
+            // 2b. Solve `L[i0..i1, i0..i1] * x_panel = x_panel` in place.
+            for r in 0..hb {
+                let lrow = &l[(i0 + r) * n..];
+                let (prev_p, cur_rest) = x_panel.split_at_mut(r * w);
+                let cur = &mut cur_rest[..w];
+                for k in 0..r {
+                    let lik = lrow[i0 + k];
+                    axpy_sub_f64(cur, lik, &prev_p[k * w..(k + 1) * w]);
                 }
-                col
-            })
-            .collect();
-        let active_rows = n - j0;
-        u[..active_rows * n]
+                scale_f64(cur, 1.0 / lrow[i0 + r]);
+            }
+            i0 = i1;
+        }
+
+        // 3. Scatter strip into reversed upper-triangular `u` in parallel.
+        u[..active * n]
             .par_chunks_mut(n)
             .enumerate()
             .for_each(|(r, u_row)| {
                 let i_m = n - 1 - r;
-                for (k, col) in strip.iter().enumerate() {
-                    let j_m = j0 + k;
-                    if j_m <= i_m {
-                        u_row[n - 1 - j_m] = col[i_m - j_m] as f32;
-                    }
+                let x_row = &x[(i_m - j0) * w..(i_m - j0 + 1) * w];
+                let cols_here = w.min(i_m - j0 + 1);
+                for (k, &v) in x_row[..cols_here].iter().enumerate() {
+                    u_row[n - 1 - (j0 + k)] = v as f32;
                 }
             });
         j0 = j1;
     }
     u
+}
+
+/// `dst[j] -= a * src[j]` over `dst.len()`.
+#[inline]
+fn axpy_sub_f64(dst: &mut [f64], a: f64, src: &[f64]) {
+    #[cfg(target_arch = "x86_64")]
+    if dst.len() >= 4
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+    {
+        // SAFETY: avx2 + fma detected above; slices checked by caller.
+        unsafe { avx2::axpy_sub_f64(dst, a, src) };
+        return;
+    }
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d -= a * s;
+    }
+}
+
+/// `dst[j] *= a` over `dst.len()`.
+#[inline]
+fn scale_f64(dst: &mut [f64], a: f64) {
+    #[cfg(target_arch = "x86_64")]
+    if dst.len() >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: avx2 detected above.
+        unsafe { avx2::scale_f64(dst, a) };
+        return;
+    }
+    for d in dst {
+        *d *= a;
+    }
+}
+
+/// `out[r, 0..w] = -sum_{k=0..k_len} l[(row0 + r) * n + j0 + k] * x[k * w..]`
+/// for `0 <= r < mr` (where `1 <= mr <= 4`).
+#[allow(clippy::too_many_arguments)]
+fn trsm_panel_neg_mul_f64(
+    out: &mut [f64],
+    l: &[f64],
+    n: usize,
+    row0: usize,
+    mr: usize,
+    j0: usize,
+    k_len: usize,
+    x: &[f64],
+    w: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: avx2 + fma detected above; bounds validated by caller.
+        unsafe { avx2::trsm_panel_neg_mul_f64(out, l, n, row0, mr, j0, k_len, x, w) };
+        return;
+    }
+    out[..mr * w].fill(0.0);
+    for r in 0..mr {
+        let lrow = &l[(row0 + r) * n + j0..(row0 + r) * n + j0 + k_len];
+        let orow = &mut out[r * w..(r + 1) * w];
+        for (k, &lk) in lrow.iter().enumerate() {
+            let xrow = &x[k * w..(k + 1) * w];
+            for (d, &xv) in orow.iter_mut().zip(xrow) {
+                *d -= lk * xv;
+            }
+        }
+    }
 }
 
 /// Trailing blocked GPTQ GEMM update:
@@ -845,6 +956,183 @@ mod avx2 {
                 i += 1;
             }
             out
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn axpy_sub_f64(dst: &mut [f64], a: f64, src: &[f64]) {
+        let n = dst.len().min(src.len());
+        let (dp, sp) = (dst.as_mut_ptr(), src.as_ptr());
+        let mut i = 0usize;
+        // SAFETY: all accesses stay within `n`.
+        unsafe {
+            let va = _mm256_set1_pd(a);
+            while i + 8 <= n {
+                let d0 = _mm256_loadu_pd(dp.add(i));
+                let d1 = _mm256_loadu_pd(dp.add(i + 4));
+                _mm256_storeu_pd(
+                    dp.add(i),
+                    _mm256_fnmadd_pd(va, _mm256_loadu_pd(sp.add(i)), d0),
+                );
+                _mm256_storeu_pd(
+                    dp.add(i + 4),
+                    _mm256_fnmadd_pd(va, _mm256_loadu_pd(sp.add(i + 4)), d1),
+                );
+                i += 8;
+            }
+            if i + 4 <= n {
+                let d0 = _mm256_loadu_pd(dp.add(i));
+                _mm256_storeu_pd(
+                    dp.add(i),
+                    _mm256_fnmadd_pd(va, _mm256_loadu_pd(sp.add(i)), d0),
+                );
+                i += 4;
+            }
+            while i < n {
+                *dp.add(i) -= a * *sp.add(i);
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn scale_f64(dst: &mut [f64], a: f64) {
+        let n = dst.len();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        // SAFETY: all accesses stay within `n`.
+        unsafe {
+            let va = _mm256_set1_pd(a);
+            while i + 8 <= n {
+                _mm256_storeu_pd(dp.add(i), _mm256_mul_pd(_mm256_loadu_pd(dp.add(i)), va));
+                _mm256_storeu_pd(
+                    dp.add(i + 4),
+                    _mm256_mul_pd(_mm256_loadu_pd(dp.add(i + 4)), va),
+                );
+                i += 8;
+            }
+            if i + 4 <= n {
+                _mm256_storeu_pd(dp.add(i), _mm256_mul_pd(_mm256_loadu_pd(dp.add(i)), va));
+                i += 4;
+            }
+            while i < n {
+                *dp.add(i) *= a;
+                i += 1;
+            }
+        }
+    }
+
+    /// 4-row x 8-col register-blocked AVX2 FMA kernel for `out = -L * X`
+    /// with L1-sized `KB = 64` k-tiling so `L` and `X` blocks stay L1-resident.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn trsm_panel_neg_mul_f64(
+        out: &mut [f64],
+        l: &[f64],
+        n: usize,
+        row0: usize,
+        mr: usize,
+        j0: usize,
+        k_len: usize,
+        x: &[f64],
+        w: usize,
+    ) {
+        const KB: usize = 64;
+        out[..mr * w].fill(0.0);
+        let op = out.as_mut_ptr();
+        let lp = l.as_ptr();
+        let xp = x.as_ptr();
+        // SAFETY: caller verified `out` holds `mr * w`, `l` holds `(row0+mr)*n`,
+        // and `x` holds `k_len * w`.
+        unsafe {
+            if mr == 4 {
+                let l0 = lp.add(row0 * n + j0);
+                let l1 = lp.add((row0 + 1) * n + j0);
+                let l2 = lp.add((row0 + 2) * n + j0);
+                let l3 = lp.add((row0 + 3) * n + j0);
+                let (o0, o1, o2, o3) = (op, op.add(w), op.add(2 * w), op.add(3 * w));
+                let mut k0 = 0usize;
+                while k0 < k_len {
+                    let k1 = (k0 + KB).min(k_len);
+                    let mut c = 0usize;
+                    while c + 8 <= w {
+                        let mut a00 = _mm256_loadu_pd(o0.add(c));
+                        let mut a01 = _mm256_loadu_pd(o0.add(c + 4));
+                        let mut a10 = _mm256_loadu_pd(o1.add(c));
+                        let mut a11 = _mm256_loadu_pd(o1.add(c + 4));
+                        let mut a20 = _mm256_loadu_pd(o2.add(c));
+                        let mut a21 = _mm256_loadu_pd(o2.add(c + 4));
+                        let mut a30 = _mm256_loadu_pd(o3.add(c));
+                        let mut a31 = _mm256_loadu_pd(o3.add(c + 4));
+                        for k in k0..k1 {
+                            let xr = xp.add(k * w + c);
+                            let x0 = _mm256_loadu_pd(xr);
+                            let x1 = _mm256_loadu_pd(xr.add(4));
+                            let v0 = _mm256_set1_pd(*l0.add(k));
+                            a00 = _mm256_fnmadd_pd(v0, x0, a00);
+                            a01 = _mm256_fnmadd_pd(v0, x1, a01);
+                            let v1 = _mm256_set1_pd(*l1.add(k));
+                            a10 = _mm256_fnmadd_pd(v1, x0, a10);
+                            a11 = _mm256_fnmadd_pd(v1, x1, a11);
+                            let v2 = _mm256_set1_pd(*l2.add(k));
+                            a20 = _mm256_fnmadd_pd(v2, x0, a20);
+                            a21 = _mm256_fnmadd_pd(v2, x1, a21);
+                            let v3 = _mm256_set1_pd(*l3.add(k));
+                            a30 = _mm256_fnmadd_pd(v3, x0, a30);
+                            a31 = _mm256_fnmadd_pd(v3, x1, a31);
+                        }
+                        _mm256_storeu_pd(o0.add(c), a00);
+                        _mm256_storeu_pd(o0.add(c + 4), a01);
+                        _mm256_storeu_pd(o1.add(c), a10);
+                        _mm256_storeu_pd(o1.add(c + 4), a11);
+                        _mm256_storeu_pd(o2.add(c), a20);
+                        _mm256_storeu_pd(o2.add(c + 4), a21);
+                        _mm256_storeu_pd(o3.add(c), a30);
+                        _mm256_storeu_pd(o3.add(c + 4), a31);
+                        c += 8;
+                    }
+                    while c < w {
+                        let (mut s0, mut s1, mut s2, mut s3) =
+                            (*o0.add(c), *o1.add(c), *o2.add(c), *o3.add(c));
+                        for k in k0..k1 {
+                            let xv = *xp.add(k * w + c);
+                            s0 -= *l0.add(k) * xv;
+                            s1 -= *l1.add(k) * xv;
+                            s2 -= *l2.add(k) * xv;
+                            s3 -= *l3.add(k) * xv;
+                        }
+                        *o0.add(c) = s0;
+                        *o1.add(c) = s1;
+                        *o2.add(c) = s2;
+                        *o3.add(c) = s3;
+                        c += 1;
+                    }
+                    k0 = k1;
+                }
+            } else {
+                for r in 0..mr {
+                    let lr = lp.add((row0 + r) * n + j0);
+                    let orow = op.add(r * w);
+                    let mut c = 0usize;
+                    while c + 4 <= w {
+                        let mut a0 = _mm256_setzero_pd();
+                        for k in 0..k_len {
+                            let v = _mm256_set1_pd(*lr.add(k));
+                            a0 = _mm256_fnmadd_pd(v, _mm256_loadu_pd(xp.add(k * w + c)), a0);
+                        }
+                        _mm256_storeu_pd(orow.add(c), a0);
+                        c += 4;
+                    }
+                    while c < w {
+                        let mut s = 0.0f64;
+                        for k in 0..k_len {
+                            s -= *lr.add(k) * *xp.add(k * w + c);
+                        }
+                        *orow.add(c) = s;
+                        c += 1;
+                    }
+                }
+            }
         }
     }
 
@@ -1306,6 +1594,36 @@ mod tests {
             assert!(
                 max_diff < 1e-5,
                 "from_second_moment diverged from from_hessian (act_order={act_order}): max_diff={max_diff}"
+            );
+        }
+    }
+
+    #[test]
+    fn blocked_lower_inverse_satisfies_identity_across_ragged_sizes() {
+        for n in [1usize, 7, 63, 64, 65, 129, 257] {
+            let mut l = vec![0f64; n * n];
+            for i in 0..n {
+                for j in 0..i {
+                    l[i * n + j] = (((i * 31 + j * 17) % 19) as f64 - 9.0) * 0.02;
+                }
+                l[i * n + i] = 2.0 + (i % 7) as f64 * 0.15;
+            }
+            let u = lower_inverse_to_reversed_u(&l, n);
+            let mut max_err = 0.0f64;
+            for i in 0..n {
+                for j in 0..n {
+                    let mut sum = 0.0f64;
+                    for k in j..=i {
+                        let linv_kj = f64::from(u[(n - 1 - k) * n + (n - 1 - j)]);
+                        sum += l[i * n + k] * linv_kj;
+                    }
+                    let want = if i == j { 1.0 } else { 0.0 };
+                    max_err = max_err.max((sum - want).abs());
+                }
+            }
+            assert!(
+                max_err < 1e-5,
+                "blocked lower_inverse failed L * L^-1 = I for n={n}: max_err={max_err}"
             );
         }
     }
