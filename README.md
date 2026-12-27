@@ -272,6 +272,7 @@ mantle show -m "$MANTLE_MODELS_DIR/Inkling-2-Mini.mcf"
 
 ## Documentation & models
 
+- [Configuration reference (`docs/configuration.md`)](docs/configuration.md) — `config.yaml`, `MANTLE_*` environment variables, and built-in runtime defaults (including `CPU_SPEC_DRAFT_WIDTH`)
 - [Architecture capability matrix](docs/architecture-matrix.md) — supported specs across CPU/CUDA prefill, continuous batching, CUDA graphs, and MTP
 - [Model Container Format (`model-container-file.md`)](model-container-file.md) — binary layout, sections, alignment, and security invariants
 - [Profiling (`docs/profiling.md`)](docs/profiling.md) — `--profile`, `nsys`, `ncu`, and llama.cpp comparisons
