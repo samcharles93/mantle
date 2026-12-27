@@ -58,19 +58,27 @@ pub(super) struct NextnMtpCheckpoint {
 /// Default hot-expert pool cap for a quantized `nextn_mtp` MoE layer.
 const NEXTN_MTP_DEFAULT_POOL_CAP: usize = 16;
 
-/// Placement for `nextn_mtp`'s optional MoE block: `(router_on_device, shared_on_device, pool_cap)`.
+/// Placement for `nextn_mtp`'s optional MoE block:
+/// `(moe_on_device, router_on_device, shared_on_device, pool_cap)`.
 ///
-/// Keeps the always-on shared expert and router on the GPU whenever supported,
-/// and gives quantized level-table MTP experts a bounded GPU hot pool so draft
-/// steps do not run every expert on the CPU.
-pub(super) fn nextn_mtp_moe_placement(instance: &Instance) -> (bool, bool, usize) {
+/// When `prefer_device_moe` is true and the MTP layer's experts are supported
+/// on-device, places the full MoE block on the GPU (`moe_on_device = true`).
+/// Otherwise keeps the always-on shared expert and router on the GPU and gives
+/// quantized level-table MTP experts a bounded GPU hot pool.
+pub(super) fn nextn_mtp_moe_placement_for(
+    instance: &Instance,
+    prefer_device_moe: bool,
+) -> (bool, bool, bool, usize) {
     let Some(nextn) = instance.nextn_mtp.as_deref() else {
-        return (false, false, 0);
+        return (false, false, false, 0);
     };
     let Some(moe) = nextn.layer.moe.as_ref() else {
-        return (false, false, 0);
+        return (false, false, false, 0);
     };
     let hidden = instance.config.embedding_length;
+    if prefer_device_moe && super::placement::supports_device_moe(moe, hidden) {
+        return (true, false, false, 0);
+    }
     let shared = super::placement::supports_device_shared_ffn(moe, hidden);
     let pool_cap = if moe.experts.len() >= 2
         && super::host_routed::supports_expert_pool(moe, hidden, shared)
@@ -80,7 +88,69 @@ pub(super) fn nextn_mtp_moe_placement(instance: &Instance) -> (bool, bool, usize
         0
     };
     let router = pool_cap == 0 && super::routed::supports_device_host_router(moe, hidden);
+    (false, router, shared, pool_cap)
+}
+
+/// Default host-routed placement for `nextn_mtp`'s optional MoE block:
+/// `(router_on_device, shared_on_device, pool_cap)`.
+pub(super) fn nextn_mtp_moe_placement(instance: &Instance) -> (bool, bool, usize) {
+    let (_, router, shared, pool_cap) = nextn_mtp_moe_placement_for(instance, false);
     (router, shared, pool_cap)
+}
+
+/// True when `nextn_mtp`'s MoE experts can sit fully resident on the GPU
+/// alongside an all-on-device trunk within `free_after_plan`.
+pub(super) fn nextn_mtp_can_pin_moe(
+    instance: &Instance,
+    all_trunk_moe_on_device: bool,
+    free_after_plan: usize,
+) -> Result<bool, DeviceError> {
+    if !all_trunk_moe_on_device {
+        return Ok(false);
+    }
+    let Some(nextn) = instance.nextn_mtp.as_deref() else {
+        return Ok(false);
+    };
+    let Some(moe) = nextn.layer.moe.as_ref() else {
+        return Ok(false);
+    };
+    let hidden = instance.config.embedding_length;
+    if !super::placement::supports_device_moe(moe, hidden) {
+        return Ok(false);
+    }
+    let (_, router, shared, pool_cap) = nextn_mtp_moe_placement_for(instance, false);
+    let current_fp = if pool_cap > 0 {
+        super::placement::host_expert_pool_footprint(moe, hidden, shared, pool_cap)?.saturating_add(
+            if shared {
+                super::placement::planned_host_shared_footprint(
+                    moe.shared.as_ref().expect("shared"),
+                    hidden,
+                )?
+            } else {
+                0
+            },
+        )
+    } else {
+        let r_fp = if router {
+            super::routed::DeviceHostRouter::planned_footprint(moe, hidden)
+        } else {
+            0
+        };
+        let s_fp = if shared {
+            super::placement::planned_host_shared_footprint(
+                moe.shared.as_ref().expect("shared"),
+                hidden,
+            )?
+        } else {
+            0
+        };
+        r_fp.saturating_add(s_fp)
+    };
+    let full_fp = super::placement::planned_device_moe_footprint(moe, hidden)?;
+    let extra = full_fp.saturating_sub(current_fp);
+    // Keep `FIT_HEADROOM` (256 MiB) free so verify batch scratch and CUDA
+    // graph executables do not OOM on tight-VRAM cards.
+    Ok(extra.saturating_add(super::FIT_HEADROOM) <= free_after_plan)
 }
 
 /// Scratch bytes allocated by [`NextnMtpStatic::build`].
@@ -249,11 +319,13 @@ pub(super) struct NextnMtpStatic {
 }
 
 impl NextnMtpStatic {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build(
         cuda: &Cuda,
         instance: &Instance,
         mtp: &NextnMtpWeights,
         draft_tokens: usize,
+        nextn_moe_on_device: bool,
         cache: &mut WeightCache,
         v_ones_cache: &mut HashMap<usize, Rc<DeviceBuffer>>,
     ) -> Result<Self, DeviceError> {
@@ -262,10 +334,8 @@ impl NextnMtpStatic {
         let width = streams * hidden;
         let (inv_freq, rope_scale) = mtp.layer.rope(instance);
         let layer_heads = layer_head_count(instance, &mtp.layer);
-        // Keep routed MoE experts off-device by default (Qwen4's BF16 MTP
-        // experts are ~1.5 GiB), while placing the always-on shared expert,
-        // router, and (when quantized) a hot-expert pool on the GPU.
-        let (router_on_device, shared_on_device, pool_cap) = nextn_mtp_moe_placement(instance);
+        let (moe_on_device, router_on_device, shared_on_device, pool_cap) =
+            nextn_mtp_moe_placement_for(instance, nextn_moe_on_device);
         let layer = upload_layer_inner(
             cuda,
             0,
@@ -278,7 +348,7 @@ impl NextnMtpStatic {
             inv_freq,
             rope_scale,
             false,
-            false,
+            moe_on_device,
             router_on_device,
             shared_on_device,
             pool_cap,

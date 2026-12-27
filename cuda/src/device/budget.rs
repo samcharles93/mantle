@@ -545,6 +545,26 @@ pub(super) fn planned_aux_bytes_with(
     pool_experts: &[usize],
     loop_passes: usize,
 ) -> Result<(usize, usize), DeviceError> {
+    planned_aux_bytes_full(
+        instance,
+        moe_on_device,
+        shared_on_device,
+        router_on_device,
+        pool_experts,
+        loop_passes,
+        false,
+    )
+}
+
+pub(super) fn planned_aux_bytes_full(
+    instance: &Instance,
+    moe_on_device: &[bool],
+    shared_on_device: &[bool],
+    router_on_device: &[bool],
+    pool_experts: &[usize],
+    loop_passes: usize,
+    nextn_moe_on_device: bool,
+) -> Result<(usize, usize), DeviceError> {
     let mut bytes = 0usize;
     let mut count = 0usize;
     fn add_typed(
@@ -602,14 +622,14 @@ pub(super) fn planned_aux_bytes_with(
     }
     let hidden = instance.config.embedding_length;
     if let Some(nextn) = instance.nextn_mtp.as_deref() {
-        let (nextn_router, nextn_shared, nextn_pool_cap) =
-            nextn_mtp::nextn_mtp_moe_placement(instance);
+        let (nextn_moe, nextn_router, nextn_shared, nextn_pool_cap) =
+            nextn_mtp::nextn_mtp_moe_placement_for(instance, nextn_moe_on_device);
         add_typed(&mut bytes, &mut count, nextn.embedding_norm.len(), 4)?;
         add_typed(&mut bytes, &mut count, nextn.hidden_norm.len(), 4)?;
         planned_single_layer_aux_bytes(
             instance,
             &nextn.layer,
-            false,
+            nextn_moe,
             nextn_shared,
             nextn_router,
             nextn_pool_cap,

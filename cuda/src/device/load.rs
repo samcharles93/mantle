@@ -253,7 +253,7 @@ impl DeviceModel {
                 floor_context,
                 requested,
             )?;
-        let (aux_bytes, aux_tensors) = planned_aux_bytes_with(
+        let (mut aux_bytes, mut aux_tensors) = planned_aux_bytes_with(
             &instance,
             &moe_on_device,
             &shared_on_device,
@@ -286,12 +286,44 @@ impl DeviceModel {
             &shared_on_device,
             Some(&dense_ffn_on_device),
         )?;
-        let planned_weights = planned_matrices
+        let mut planned_weights = planned_matrices
             .checked_add(aux_bytes)
             .ok_or_else(|| shape("residency", "resident size overflows usize"))?;
-        let fixed = planned_weights
+        let mut fixed = planned_weights
             .checked_add(scratch_bytes)
             .ok_or_else(|| shape("residency", "allocation size overflows usize"))?;
+        let all_trunk_moe_on_device = instance
+            .layers
+            .iter()
+            .enumerate()
+            .all(|(i, l)| l.moe.is_none() || moe_on_device[i]);
+        let nextn_reserve = if options.vram_budget.is_some() {
+            floor_kv
+        } else {
+            requested_footprint.saturating_add(AUTO_MOE_DRIVER_OVERHEAD)
+        };
+        let free_for_nextn = budget.saturating_sub(fixed.saturating_add(nextn_reserve));
+        let nextn_moe_on_device =
+            nextn_mtp::nextn_mtp_can_pin_moe(&instance, all_trunk_moe_on_device, free_for_nextn)?;
+        if nextn_moe_on_device {
+            let (upgraded_aux, upgraded_tensors) = planned_aux_bytes_full(
+                &instance,
+                &moe_on_device,
+                &shared_on_device,
+                &router_on_device,
+                &pool_experts,
+                loop_passes,
+                true,
+            )?;
+            aux_bytes = upgraded_aux;
+            aux_tensors = upgraded_tensors;
+            planned_weights = planned_matrices
+                .checked_add(aux_bytes)
+                .ok_or_else(|| shape("residency", "resident size overflows usize"))?;
+            fixed = planned_weights
+                .checked_add(scratch_bytes)
+                .ok_or_else(|| shape("residency", "allocation size overflows usize"))?;
+        }
         // The embedding table goes on the device when it is free (tied to the
         // output projection) or when it fits beside the smallest
         // context the caller accepts. Otherwise one row per token is decoded on
@@ -575,6 +607,7 @@ impl DeviceModel {
                 &instance,
                 nextn_w,
                 draft_tokens,
+                nextn_moe_on_device,
                 &mut cache,
                 &mut v_ones_cache,
             )?),

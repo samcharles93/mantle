@@ -6347,6 +6347,7 @@ fn prefill_looped_layer(
             routed.run_batch(
                 gemm,
                 mode,
+                index,
                 &mut batch.moe,
                 &batch.mlp_normed,
                 &mut batch.proj,
@@ -6354,6 +6355,7 @@ fn prefill_looped_layer(
                 &mut batch.row_out,
                 hidden,
                 n,
+                None,
             )?;
             ran_routed = true;
         }

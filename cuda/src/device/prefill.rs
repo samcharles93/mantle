@@ -915,7 +915,12 @@ impl DeviceModel {
         }
         if block.device_state_checkpoint {
             self.restore_verify_device_state()?;
-            if keep > 0 {
+            if keep == 1 {
+                let saved = self.nextn_mtp.take();
+                let res = self.forward_token(block.tokens[0]);
+                self.nextn_mtp = saved;
+                res?;
+            } else if keep > 1 {
                 let saved = self.nextn_mtp.take();
                 let res = self.prefill(&block.tokens[..keep]);
                 self.nextn_mtp = saved;
@@ -926,7 +931,12 @@ impl DeviceModel {
                 None => self.rewind_kv_only(block.start + keep),
                 Some(before) => {
                     self.restore_snapshot(before)?;
-                    if keep > 0 {
+                    if keep == 1 {
+                        let saved = self.nextn_mtp.take();
+                        let res = self.forward_token(block.tokens[0]);
+                        self.nextn_mtp = saved;
+                        res?;
+                    } else if keep > 1 {
                         // Caller manages `nextn_mtp` state directly from captured verify streams.
                         let saved = self.nextn_mtp.take();
                         let res = self.prefill(&block.tokens[..keep]);
@@ -1732,6 +1742,7 @@ impl DeviceModel {
             untiled_prefill_attention,
             int8_decode,
             mma_terms,
+            graphs,
             ..
         } = self;
         let mrope = mrope_axis_map.as_ref().zip(mrope_pos_thw);
@@ -2138,6 +2149,11 @@ impl DeviceModel {
                     }
                 }
             }
+            let verify_graphs = if n <= crate::moe::SMALL_BATCH_DIRECT_MAX {
+                Some(&mut *graphs)
+            } else {
+                None
+            };
             run_ffn_batch(
                 &gemm,
                 batch,
@@ -2147,6 +2163,7 @@ impl DeviceModel {
                 hidden,
                 *int8_decode,
                 stream_experts,
+                verify_graphs,
             )?;
             let next_single = if index + 1 < owned_end {
                 match &layers[index + 1].residual {
@@ -2977,6 +2994,18 @@ pub(super) struct Gemm<'a> {
 }
 
 impl<'a> Gemm<'a> {
+    pub(super) fn with_cuda<'b>(&self, cuda: &'b Cuda) -> Gemm<'b>
+    where
+        'a: 'b,
+    {
+        Gemm {
+            cuda,
+            blas: self.blas,
+            mma: self.mma,
+            two_term: self.two_term,
+        }
+    }
+
     pub(super) fn new(cuda: &'a Cuda, blas: &'a Blas, terms: MmaTerms) -> Self {
         Self {
             cuda,
@@ -3588,6 +3617,7 @@ fn run_ffn_batch(
     hidden: usize,
     mode: Int8Decode,
     stream_experts: bool,
+    graphs: Option<&mut super::GraphCache>,
 ) -> Result<(), DeviceError> {
     let n = batch.n;
     let cuda = gemm.cuda;
@@ -3619,6 +3649,7 @@ fn run_ffn_batch(
             return routed.run_batch(
                 gemm,
                 mode,
+                index,
                 &mut batch.moe,
                 &batch.normed,
                 &mut batch.down,
@@ -3626,6 +3657,7 @@ fn run_ffn_batch(
                 &mut row_scratch.proj,
                 hidden,
                 n,
+                graphs,
             );
         }
         DeviceFfn::HostDense(host) => {

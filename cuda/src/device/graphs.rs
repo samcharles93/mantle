@@ -90,6 +90,7 @@ pub(super) struct RoutedFfnGraphKey {
     pub(super) pre_quant_xq: usize,
     pub(super) pre_quant_xs: usize,
     pub(super) mode: Int8Decode,
+    pub(super) batch_n: usize,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]

@@ -766,6 +766,7 @@ impl DeviceRoutedFfn {
         out: &DeviceBuffer,
         pre_quant: Option<(&DeviceBuffer, &DeviceBuffer)>,
         mode: Int8Decode,
+        batch_n: usize,
     ) -> RoutedFfnGraphKey {
         let router = match self {
             Self::Native(native) => native.router_address(),
@@ -781,6 +782,7 @@ impl DeviceRoutedFfn {
             pre_quant_xq,
             pre_quant_xs,
             mode,
+            batch_n,
         }
     }
 
@@ -812,7 +814,7 @@ impl DeviceRoutedFfn {
         graphs: Option<&mut GraphCache>,
     ) -> Result<(), DeviceError> {
         if let Some(graphs) = graphs {
-            let key = self.graph_key(layer_index, input, out, pre_quant, mode);
+            let key = self.graph_key(layer_index, input, out, pre_quant, mode, 1);
             return graphs.run_routed(cuda, key, |cuda| {
                 self.run(cuda, blas, mode, input, out, pre_quant)
             });
@@ -825,6 +827,7 @@ impl DeviceRoutedFfn {
         &mut self,
         gemm: &prefill::Gemm,
         mode: Int8Decode,
+        layer_index: usize,
         moe_scratch: &mut MoeBatchScratch,
         input: &DeviceBuffer,
         out: &mut DeviceBuffer,
@@ -832,6 +835,7 @@ impl DeviceRoutedFfn {
         row_out: &mut DeviceBuffer,
         hidden: usize,
         n: usize,
+        graphs: Option<&mut GraphCache>,
     ) -> Result<(), DeviceError> {
         if n == 0 {
             return Ok(());
@@ -844,7 +848,27 @@ impl DeviceRoutedFfn {
         }
         match self {
             Self::Native(native) => native.run_batch(gemm, moe_scratch, input, out, n),
-            Self::Table(table) => table.run_batch(gemm, moe_scratch, input, out, n),
+            Self::Table(table) => {
+                if n <= crate::moe::SMALL_BATCH_DIRECT_MAX
+                    && let Some(graphs) = graphs
+                {
+                    let key = RoutedFfnGraphKey {
+                        layer_index,
+                        router: table.router.address(),
+                        input: input.address(),
+                        out: out.address(),
+                        pre_quant_xq: 0,
+                        pre_quant_xs: 0,
+                        mode,
+                        batch_n: n,
+                    };
+                    return graphs.run_routed(gemm.cuda, key, |cuda| {
+                        let g = gemm.with_cuda(cuda);
+                        table.run_batch(&g, moe_scratch, input, out, n)
+                    });
+                }
+                table.run_batch(gemm, moe_scratch, input, out, n)
+            }
         }
     }
 }

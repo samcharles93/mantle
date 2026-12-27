@@ -2512,6 +2512,7 @@ fn stacked_q8_moe_device_and_pool_match_cpu() {
         .run_batch(
             &gemm,
             super::Int8Decode::Fast,
+            0,
             &mut scratch,
             &norm,
             &mut dev_out,
@@ -2519,6 +2520,7 @@ fn stacked_q8_moe_device_and_pool_match_cpu() {
             &mut row_out,
             hidden,
             n,
+            None,
         )
         .expect("device prefill");
     let mut got_dev = vec![0.0f32; n * hidden];
