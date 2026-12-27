@@ -31,6 +31,6 @@
 | `afmoe_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | `fused_q_gate` + MoE |
 | `nemotron_labs_sigma_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Dense `encoder.*` backbone + diffusion head (block sampler in `diffusion`) |
 | `zaya_spec` | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | CCA + EDA top-1 skip MoE + self-speculative diffusion (`zaya_diffusion`, CPU token path) |
-| `muse_glimmer_spec` | [x] | [x] | [x] | [ ] | [ ] | [ ] | [ ] | Sliding + full NoPE + attn gate + `post_norm_eps` + scaleless embed/QK norm (CPU only; CUDA rejects `embedding_norm`) |
+| `muse_glimmer_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Sliding + full NoPE + attn gate + `post_norm_eps` + scaleless embed/QK norm + `aq4-256` |
 | `mistral5_spec` | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | Config/spec/inventory only (wide residual + GDP + DSA + latent shortcut MoE); no forward yet |
 | `dory2_spec` | [ ] | [ ] | [ ] | [x] | [ ] | [x] | [ ] | Latent-looped GDP + NoPE attention + ReLU2 MLP + loop conditioning on shared Model |

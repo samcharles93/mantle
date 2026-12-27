@@ -256,6 +256,7 @@ impl TableExpertPool {
         role_bytes(&gate)?
             .checked_add(role_bytes(&up)?)
             .and_then(|v| v.checked_add(role_bytes(&down).ok()?))
+            .and_then(|v| v.checked_add(experts))
             .ok_or_else(|| CudaError::invalid(OP, "separate expert pool size overflows"))
     }
 

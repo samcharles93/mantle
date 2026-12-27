@@ -225,7 +225,7 @@ fn entries() -> Vec<Entry> {
             spec_fn: "muse_glimmer_spec",
             spec: muse_glimmer_spec,
             profile: Profile::RingKvEmbedNorm,
-            notes: "Sliding + full NoPE + attn gate + `post_norm_eps` + scaleless embed/QK norm (CPU only; CUDA rejects `embedding_norm`)",
+            notes: "Sliding + full NoPE + attn gate + `post_norm_eps` + scaleless embed/QK norm + `aq4-256`",
         },
         Entry {
             spec_fn: "mistral5_spec",
@@ -644,16 +644,14 @@ fn evaluate_all() -> Vec<Row> {
             let cuda_prefill = (is_decoder
                 && !matches!(
                     entry.profile,
-                    Profile::Mamba
-                        | Profile::ZayaCca
-                        | Profile::RingKvEmbedNorm
-                        | Profile::Unsupported
+                    Profile::Mamba | Profile::ZayaCca | Profile::Unsupported
                 ))
                 || matches!(entry.profile, Profile::InklingLooped | Profile::Dory2Looped);
             let cuda_cb = matches!(
                 entry.profile,
                 Profile::Dense
                     | Profile::RingKv
+                    | Profile::RingKvEmbedNorm
                     | Profile::ShortConv
                     | Profile::DeltaNet
                     | Profile::QsaDeltaNet
@@ -662,10 +660,7 @@ fn evaluate_all() -> Vec<Row> {
             let cuda_graphs = (is_decoder
                 && !matches!(
                     entry.profile,
-                    Profile::Mamba
-                        | Profile::ZayaCca
-                        | Profile::RingKvEmbedNorm
-                        | Profile::Unsupported
+                    Profile::Mamba | Profile::ZayaCca | Profile::Unsupported
                 ))
                 || matches!(entry.profile, Profile::InklingLooped | Profile::Dory2Looped);
             let mtp = spec.prediction.is_some()

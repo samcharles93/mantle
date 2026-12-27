@@ -2651,8 +2651,8 @@ fn host_routed_expert_pool_matches_cpu_prefill_and_decode() {
                 "prefill must count every route slot"
             );
             assert!(
-                pool.table.is_hot(),
-                "batch prefill pre-stages hot expert set"
+                !pool.table.is_hot(),
+                "batch prefill defers hot-set upload until first decode"
             );
         }
 
@@ -2995,8 +2995,8 @@ fn host_routed_expert_pool_separate_matches_cpu_prefill_and_decode() {
                 "prefill must count every route slot"
             );
             assert!(
-                pool.table.is_hot(),
-                "batch prefill pre-stages hot expert set"
+                !pool.table.is_hot(),
+                "batch prefill defers hot-set upload until first decode"
             );
         }
 
@@ -3089,8 +3089,8 @@ fn host_routed_expert_pool_separate_matches_cpu_prefill_and_decode() {
             "second-turn prefill diff {diff2:.2e} vs scale {scale2:.2e} (shared={with_shared})"
         );
         assert!(
-            pooled.pool.as_ref().expect("pool").table.is_hot(),
-            "second-turn prefill pre-stages hot expert set"
+            !pooled.pool.as_ref().expect("pool").table.is_hot(),
+            "second-turn prefill defers hot-set upload until decode"
         );
         norm_dev
             .upload(&cuda, &xs2[..hidden])
@@ -4343,9 +4343,9 @@ fn host_routed_lookahead_prefetch_and_batch_prestaging_preserve_parity() {
         assert_eq!(pool.cpu_slots, 0);
     }
 
-    // 2. Verify/prefill batch routing to [4, 5] updates HotSetTracker and
-    // pre-stages [4, 5] into the GPU pool with exact numerical parity.
-    let n = 8usize;
+    // 2. Streaming prefill batch (`n > SMALL_BATCH_DIRECT_MAX`) routing to
+    // [4, 5] updates HotSetTracker and defers hot-set upload until first decode.
+    let n = crate::moe::SMALL_BATCH_DIRECT_MAX + 1;
     let mut batch_xs = Vec::with_capacity(n * hidden);
     for _ in 0..n {
         let mut row = vec![0.15f32; hidden];
@@ -4388,11 +4388,14 @@ fn host_routed_lookahead_prefetch_and_batch_prestaging_preserve_parity() {
     );
     {
         let pool = pooled.pool.as_ref().expect("pool");
-        assert!(pool.table.is_hot());
-        assert!(pool.table.is_resident(4) && pool.table.is_resident(5));
+        assert!(
+            !pool.table.is_hot(),
+            "batch prefill defers hot-set upload until first decode"
+        );
     }
 
-    // Subsequent decode on [4, 5] hits the pre-staged GPU pool slots.
+    // Subsequent decode on [4, 5] uploads the deferred hot set from prefill
+    // counts and hits those GPU pool slots immediately.
     let norm_45 = cuda.alloc_from(&batch_xs[..hidden]).expect("norm_45");
     pooled
         .run_with_shared(
@@ -4417,7 +4420,10 @@ fn host_routed_lookahead_prefetch_and_batch_prestaging_preserve_parity() {
     let scale_45 = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     assert!(scale_45 > 1e-3);
     assert!(diff_45 < 2e-2 * scale_45);
-    assert_eq!(pooled.pool.as_ref().expect("pool").gpu_slots, 2 * top_k);
+    let pool = pooled.pool.as_ref().expect("pool");
+    assert!(pool.table.is_hot());
+    assert!(pool.table.is_resident(4) && pool.table.is_resident(5));
+    assert_eq!(pool.gpu_slots, 2 * top_k);
 }
 
 fn synthetic_vision_fixture(
@@ -5979,9 +5985,25 @@ fn sparse_non_looped_partial_offload_spreads_pools_across_all_layers() {
     // Make the synthetic fixture non-looped with 32 experts per MoE layer.
     instance.config.loop_layer_start = 0;
     instance.config.loop_layer_end = 0;
+    instance.config.loop_passes_max = 1;
+    instance.config.block_residual_layers = 0;
+    instance.attention_residual_output_query = None;
+    assert!(!super::looped::is_block_residual_model(&instance));
     let hidden = instance.config.embedding_length;
-    let width = 32usize;
+    // Size each synthetic layer at ~10.6 MiB so 12 layers (~127 MiB) genuinely
+    // exceed the 64 MiB custom-budget pool headroom and exercise partial offload.
+    let width = 3072usize;
     let experts = 32usize;
+    let gu_dt = mcf::nq_dtype(32).expect("nq4-32 dtype");
+    let gu_len = mcf::nq_payload_layout_for(&[(experts * 2 * width) as u64, hidden as u64], gu_dt)
+        .expect("gu layout")
+        .total_bytes;
+    let dn_len = mcf::nq_payload_layout_for(&[(experts * hidden) as u64, width as u64], gu_dt)
+        .expect("dn layout")
+        .total_bytes;
+    let gu_raw = vec![0u8; gu_len as usize];
+    let dn_raw = vec![0u8; dn_len as usize];
+    let dn_dt = gu_dt;
     let mut moe_indices = Vec::new();
     for (idx, layer) in instance.layers.iter_mut().enumerate() {
         let Some(moe) = layer.moe.as_mut() else {
@@ -5989,6 +6011,17 @@ fn sparse_non_looped_partial_offload_spreads_pools_across_all_layers() {
         };
         if let mantle_engine::runtime::MoEExperts::Stacked(stacked) = &mut moe.experts {
             stacked.experts = experts;
+            stacked.intermediate = width;
+            stacked.gate_up = mantle_engine::runtime::StackedMat::Quant(
+                Mat::from_owned_raw(experts * 2 * width, hidden, gu_dt, gu_raw.clone())
+                    .expect("gu"),
+            );
+            stacked.down = mantle_engine::runtime::StackedMat::Quant(
+                Mat::from_owned_raw(experts * hidden, width, dn_dt, dn_raw.clone()).expect("dn"),
+            );
+        }
+        if !moe.expert_bias.is_empty() {
+            moe.expert_bias.values.resize(experts, 0.0);
         }
         let router_bytes: Vec<u8> = vec![0.1f32; experts * hidden]
             .into_iter()
@@ -6004,21 +6037,32 @@ fn sparse_non_looped_partial_offload_spreads_pools_across_all_layers() {
             )
             .expect("router mat"),
         };
-        encode_stacked_moe_nq4(moe, hidden, width);
         moe_indices.push(idx);
     }
     assert!(moe_indices.len() >= 4, "need >= 4 MoE layers");
 
     let (base, scratch) = base_moe_plan_bytes(&instance, 1);
     let kv = planned_kv_bytes(&instance, DeviceKvType::F16, 64, 1).expect("kv");
-    let moe_fp = planned_device_moe_footprint(
-        instance.layers[moe_indices[0]].moe.as_ref().unwrap(),
-        hidden,
-    )
-    .expect("moe fp");
-    // Budget fits roughly half of all MoE layers (< 3/4 threshold) plus pool growth room.
-    let half_layers = moe_indices.len() / 2;
-    let budget = base + kv + (64 << 20) + moe_fp * half_layers;
+    let all_host = vec![false; instance.layers.len()];
+    let all_shared: Vec<bool> = instance
+        .layers
+        .iter()
+        .map(|l| l.moe.as_ref().is_some_and(|m| m.shared.is_some()))
+        .collect();
+    let shared_extra = planned_weight_bytes_with(&instance, false, &all_host, &all_shared)
+        .expect("shared w")
+        .saturating_sub(
+            planned_weight_bytes_with(&instance, false, &all_host, &all_host).expect("host w"),
+        );
+    let moe0 = instance.layers[moe_indices[0]].moe.as_ref().unwrap();
+    let moe_fp = planned_device_moe_footprint(moe0, hidden).expect("moe fp");
+    let shared_per_layer = shared_extra / moe_indices.len();
+    let routed_fp = moe_fp.saturating_sub(shared_per_layer);
+    // Budget fits all shared FFNs plus roughly 1/5 of full routed MoE layers
+    // (< 1/4 spread threshold) and enough pool growth room for `cap >= 4` on
+    // every MoE layer.
+    let spread_budget_extra = (routed_fp * moe_indices.len()) / 5;
+    let budget = base + shared_extra + kv + (64 << 20) + spread_budget_extra;
 
     let (on_dev, _, _, pools) = super::plan_all_moe_residency_with(
         &instance,
