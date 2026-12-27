@@ -4963,6 +4963,148 @@ mod tests {
     }
 
     #[test]
+    fn tc_lut_covers_every_index_through_production_decoders() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        const ROWS: usize = 2048;
+        const COLS: usize = 64;
+
+        for (bits, seed) in [
+            (2u32, 0x7c23_9a11_4455_6677u64),
+            (3u32, 0x7c23_9a11_4455_6678u64),
+        ] {
+            let dtype = mcf::tc_dtype(bits, 64).expect("tc dtype");
+            let layout =
+                mcf::tc_payload_layout_for(&[ROWS as u64, COLS as u64], dtype).expect("tc layout");
+            let block_bytes = layout.block64_bytes as usize;
+            let data_off = layout.data_off as usize;
+            let mut payload = vec![0u8; layout.total_bytes as usize];
+            let mut seen = [false; mcf::TC_LUT_SIZE];
+            let mut rng = seed;
+
+            for row in 0..ROWS {
+                let scale = match row % 17 {
+                    0 => 0x0000u16,
+                    1 => 0x8000u16,
+                    _ => 0x3f80u16,
+                };
+                payload[row * 2..row * 2 + 2].copy_from_slice(&scale.to_le_bytes());
+                let block_start = data_off + row * block_bytes;
+                for byte in &mut payload[block_start..block_start + block_bytes] {
+                    rng = rng
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    *byte = (rng >> 32) as u8;
+                }
+                let mut codes = [0i8; mcf::TC_BLOCK_SIZE];
+                mcf::decode_tc_block_codes(
+                    &mut codes,
+                    &payload[block_start..block_start + block_bytes],
+                    bits,
+                );
+                for pair in codes.as_chunks::<2>().0 {
+                    let index = mcf::TC_LUT_I8
+                        .iter()
+                        .position(|candidate| candidate[0] == pair[0] && candidate[1] == pair[1])
+                        .expect("decoded pair must exist in the LUT");
+                    seen[index] = true;
+                }
+            }
+            let covered = seen.iter().filter(|&&present| present).count();
+            assert_eq!(covered, mcf::TC_LUT_SIZE, "tc{bits} fixture coverage");
+
+            let mut want = vec![0.0f32; ROWS * COLS];
+            for row in 0..ROWS {
+                mcf::decode_tc_row(
+                    &payload,
+                    &layout,
+                    row,
+                    COLS,
+                    &mut want[row * COLS..(row + 1) * COLS],
+                )
+                .expect("host tc decode");
+            }
+
+            let data_bytes = layout.data_bytes as usize;
+            let d_q = upload_u8(&cuda, &payload[data_off..data_off + data_bytes]);
+            let d_scales = cuda.alloc_f16(ROWS).expect("tc scales");
+            d_scales
+                .upload_bytes(&cuda, &payload[..ROWS * 2])
+                .expect("upload tc scales");
+            let format = TableFormat::Tc {
+                bits: bits as u8,
+                group: 64,
+            };
+            let max_error = |got: &[f32], reference: &[f32]| {
+                got.iter()
+                    .zip(reference)
+                    .fold(0.0f32, |worst, (&a, &b)| worst.max((a - b).abs()))
+            };
+
+            // One-hot inputs turn each matvec into a full decoded-weight comparison.
+            let mut got_exact = vec![0.0f32; ROWS * COLS];
+            let mut d_y = cuda.alloc_f32(ROWS).expect("exact tc output");
+            for col in 0..COLS {
+                let mut x = vec![0.0f32; COLS];
+                x[col] = 1.0;
+                let d_x = cuda.alloc_from(&x).expect("exact tc input");
+                quant_matvec_table(
+                    &cuda,
+                    &d_q,
+                    &d_scales,
+                    format,
+                    &d_x,
+                    &mut d_y,
+                    ROWS,
+                    COLS / 32,
+                    COLS,
+                )
+                .expect("exact tc matvec");
+                let mut y = vec![0.0f32; ROWS];
+                d_y.download(&cuda, &mut y)
+                    .expect("download exact tc output");
+                for row in 0..ROWS {
+                    got_exact[row * COLS + col] = y[row];
+                }
+            }
+            let exact_error = max_error(&got_exact, &want);
+            assert!(exact_error < 0.05, "tc{bits} exact max error {exact_error}");
+
+            let mut x = vec![0.0f32; COLS * COLS];
+            for col in 0..COLS {
+                x[col * COLS + col] = 1.0;
+            }
+            let d_x = cuda.alloc_from(&x).expect("batch tc input");
+            let mut d_y = cuda.alloc_f32(COLS * ROWS).expect("batch tc output");
+            quant_matvec_table_batch(
+                &cuda,
+                &d_q,
+                &d_scales,
+                format,
+                &d_x,
+                &mut d_y,
+                ROWS,
+                COLS,
+                COLS,
+                COLS / 32,
+            )
+            .expect("batch tc matvec");
+            let mut batch = vec![0.0f32; COLS * ROWS];
+            d_y.download(&cuda, &mut batch)
+                .expect("download batch tc output");
+            let mut got_batch = vec![0.0f32; ROWS * COLS];
+            for col in 0..COLS {
+                for row in 0..ROWS {
+                    got_batch[row * COLS + col] = batch[col * ROWS + row];
+                }
+            }
+            let batch_error = max_error(&got_batch, &want);
+            assert!(batch_error < 0.05, "tc{bits} batch max error {batch_error}");
+        }
+    }
+
+    #[test]
     fn tc_decode_and_batch_match_spatial_reference_with_discrimination() {
         let Ok(cuda) = Cuda::new() else {
             return;
@@ -4990,7 +5132,7 @@ mod tests {
             num / den.max(1e-12)
         };
 
-        for (rows, cols, n) in [(37usize, 192usize, 19usize), (19, 96, 5)] {
+        for (rows, cols, n) in [(37usize, 192usize, 19usize), (19, 96, 5), (23, 70, 7)] {
             let bpr = cols.div_ceil(32);
             let w_src: Vec<f32> = (0..rows * cols).map(|_| next()).collect();
             let x: Vec<f32> = (0..n * cols).map(|_| next()).collect();
@@ -5123,7 +5265,7 @@ mod tests {
                 assert!(wrong_batch_r > 0.5);
 
                 // 4. Tensor-core MMA batch (1-term and 2-term hi/lo) when supported.
-                if quant_batch_mma_supported(&cuda) {
+                if quant_batch_mma_supported(&cuda) && cols == bpr * 32 {
                     let mut b_xq = cuda.alloc_i8(n * bpr * 32).expect("b_xq");
                     let mut b_xsc = cuda.alloc_f32(n * bpr).expect("b_xsc");
                     let mut b_xq2 = cuda.alloc_i8(n * bpr * 32).expect("b_xq2");

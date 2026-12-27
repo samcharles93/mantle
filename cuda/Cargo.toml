@@ -21,6 +21,9 @@ mantle-engine = { path = "../engine" }
 mantle-kernels = { path = "../kernels" }
 mcf = { path = "../mcf" }
 
+[build-dependencies]
+mcf = { path = "../mcf" }
+
 [dev-dependencies]
 mantle-testkit = { path = "../testkit" }
 mantle-decoding = { path = "../decoding" }

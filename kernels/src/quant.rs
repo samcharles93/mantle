@@ -2697,18 +2697,20 @@ mod avx2 {
                     core::ptr::read_unaligned(src.add(8).cast::<u64>()),
                     core::ptr::read_unaligned(src.add(16).cast::<u64>()),
                 ];
-                for t in 0..32 {
-                    let bp = t * 6;
-                    let wi = bp / 64;
-                    let off = bp % 64;
-                    let idx = if off <= 54 {
-                        ((ws[wi] >> off) & 0x3FF) as usize
-                    } else {
-                        (((ws[wi] >> off) | (ws[(wi + 1) % 3] << (64 - off))) & 0x3FF) as usize
-                    };
-                    let pair = *mcf::TC_LUT_I8.get_unchecked(idx);
-                    *dst.get_unchecked_mut(2 * t) = pair[0];
-                    *dst.get_unchecked_mut(2 * t + 1) = pair[1];
+                for base in (0..32).step_by(4) {
+                    for t in base..base + 4 {
+                        let bp = t * 6;
+                        let wi = bp / 64;
+                        let off = bp % 64;
+                        let idx = if off <= 54 {
+                            ((ws[wi] >> off) & 0x3FF) as usize
+                        } else {
+                            (((ws[wi] >> off) | (ws[(wi + 1) % 3] << (64 - off))) & 0x3FF) as usize
+                        };
+                        let pair = *mcf::TC_LUT_I8.get_unchecked(idx);
+                        *dst.get_unchecked_mut(2 * t) = pair[0];
+                        *dst.get_unchecked_mut(2 * t + 1) = pair[1];
+                    }
                 }
             }
         }

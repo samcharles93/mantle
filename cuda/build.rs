@@ -68,6 +68,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/softmax.h");
     println!("cargo:rerun-if-changed=kernels/nq4_lut.h");
     println!("cargo:rerun-if-changed=kernels/table_format.h");
+    println!("cargo:rerun-if-changed=../mcf/src/tc.rs");
     println!("cargo:rerun-if-changed=kernels/quant_act.h");
     println!("cargo:rerun-if-changed=kernels/q8_dot.h");
     println!("cargo:rerun-if-changed=kernels/k4_dot.h");
@@ -84,6 +85,7 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let kernel_dir = manifest_dir.join("kernels");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    write_tc_lut(&out_dir);
 
     let nvcc = resolve_nvcc();
     let cuda_lib = cuda_lib_dir(&nvcc);
@@ -122,6 +124,7 @@ fn main() {
                         .arg("-fPIC")
                         .args(&host_flags)
                         .args(&arch_flags)
+                        .arg(format!("-I{}", out_dir.display()))
                         .arg(format!("-I{}", kernel_dir.display()))
                         .arg("-c")
                         .arg(&source)
@@ -157,6 +160,33 @@ fn main() {
     // The nvcc host objects carry C++ runtime references.
     println!("cargo:rustc-link-lib=dylib=stdc++");
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", cuda_lib.display());
+}
+
+fn write_tc_lut(out_dir: &Path) {
+    let lut = &mcf::TC_LUT_I8;
+    let mut header = String::from(
+        "#pragma once\n\n#include <cstdint>\n\n// Two signed int8 levels per 10-bit trellis index, packed low byte first.\n",
+    );
+    header.push_str(&format!(
+        "static __device__ __align__(16) const uint16_t TC_PAIR_LUT_I8[{}] = {{\n",
+        lut.len()
+    ));
+    for (index, pair) in lut.iter().enumerate() {
+        if index % 8 == 0 {
+            header.push_str("    ");
+        }
+        let packed = u16::from(pair[0] as u8) | (u16::from(pair[1] as u8) << 8);
+        header.push_str(&format!("0x{packed:04x}u"));
+        if index + 1 == lut.len() {
+            header.push('\n');
+        } else if index % 8 == 7 {
+            header.push_str(",\n");
+        } else {
+            header.push_str(", ");
+        }
+    }
+    header.push_str("};\n");
+    fs::write(out_dir.join("tc_lut.h"), header).expect("write generated tc_lut.h");
 }
 
 fn run(command: &mut Command, what: &str) {

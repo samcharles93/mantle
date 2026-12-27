@@ -213,6 +213,9 @@ constexpr bool kWantsRht64<TcRawWeights<2>> = true;
 template <>
 constexpr bool kWantsRht64<TcRawWeights<3>> = true;
 
+// Tc raw metadata uses bit 17 to keep out-of-range prefetches at zero weight.
+constexpr uint32_t TC_RAW_INVALID_META = 1u << 17;
+
 __device__ __forceinline__ bool qb_fetch_block(const K4RawWeights& W, int row, int gb, int blocksPerRow, float& scale, uint4& lo, uint4& hi) {
     const size_t blk = (size_t)row * blocksPerRow + gb;
     const uint8_t u6 = __ldg(W.subScales + blk) & 0x3Fu;
@@ -269,22 +272,6 @@ __device__ __forceinline__ bool qb_fetch_block(const TqRawWeights& W, int row, i
     const uint8_t* super = W.q + ((size_t)row * W.supersPerRow + (gb >> 3)) * TQ_SUPER_BYTES;
     lo = tq_weights16(super, (gb & 7) << 1);
     hi = tq_weights16(super, ((gb & 7) << 1) | 1);
-    return true;
-}
-
-template <int kBits>
-__device__ __forceinline__ bool qb_fetch_block(const TcRawWeights<kBits>& W, int row, int gb, int, float& scale, uint4& lo, uint4& hi) {
-    constexpr size_t kBlockBytes = (kBits == 2) ? TC2_BLOCK_BYTES : TC3_BLOCK_BYTES;
-    scale = qb_group_scale(W, row, gb);
-    const uint8_t* blk = W.q + ((size_t)row * W.blocks64PerRow + (gb >> 1)) * kBlockBytes;
-    const int q0 = (gb & 1) << 1;
-    if constexpr (kBits == 2) {
-        lo = tc2_weights16(blk, q0);
-        hi = tc2_weights16(blk, q0 | 1);
-    } else {
-        lo = tc3_weights16(blk, q0);
-        hi = tc3_weights16(blk, q0 | 1);
-    }
     return true;
 }
 
@@ -413,24 +400,38 @@ __device__ __forceinline__ QbRawBlock qb_raw_load(const TcRawWeights<kBits>& W, 
     constexpr size_t kBlockBytes = (kBits == 2) ? TC2_BLOCK_BYTES : TC3_BLOCK_BYTES;
     QbRawBlock r;
     const uint8_t* blk = W.q + ((size_t)row * W.blocks64PerRow + (gb >> 1)) * kBlockBytes;
-    const int q0 = (gb & 1) << 1;
     if constexpr (kBits == 2) {
-        r.a = tc2_weights16(blk, q0);
-        r.b = tc2_weights16(blk, q0 | 1);
+        r.a = __ldg(reinterpret_cast<const uint4*>(blk));
+        r.b = make_uint4(0, 0, 0, 0);
     } else {
-        r.a = tc3_weights16(blk, q0);
-        r.b = tc3_weights16(blk, q0 | 1);
+        const uint2* p = reinterpret_cast<const uint2*>(blk);
+        const uint2 a = __ldg(p);
+        const uint2 b = __ldg(p + 1);
+        const uint2 c = __ldg(p + 2);
+        r.a = make_uint4(a.x, a.y, b.x, b.y);
+        r.b = make_uint4(c.x, c.y, 0, 0);
     }
-    r.meta = __float_as_uint(qb_group_scale(W, row, gb));
+    // Bits 0..15 hold the bf16 scale and bit 16 selects the odd 32-column half.
+    r.meta = (uint32_t)__ldg(W.scalesBf16 + (size_t)row * W.groupsPerRow + (gb >> W.groupShift)) |
+             ((uint32_t)(gb & 1) << 16);
     return r;
 }
 
 template <int kBits>
 __device__ __forceinline__ bool qb_raw_finish(const TcRawWeights<kBits>&, const QbRawBlock& r, float& scale, uint4& lo, uint4& hi) {
-    scale = __uint_as_float(r.meta);
-    lo = r.a;
-    hi = r.b;
+    if ((r.meta & TC_RAW_INVALID_META) != 0) return false;
+    scale = table_bf16_to_f32((uint16_t)r.meta);
+    const int q0 = (int)((r.meta >> 16) & 1u) << 1;
+    const uint32_t w[6] = {r.a.x, r.a.y, r.a.z, r.a.w, r.b.x, r.b.y};
+    lo = tc_weights16_words<kBits>(w, q0);
+    hi = tc_weights16_words<kBits>(w, q0 | 1);
     return true;
+}
+
+template <int kBits>
+__device__ __forceinline__ bool qb_fetch_block(const TcRawWeights<kBits>& W, int row, int gb, int blocksPerRow, float& scale, uint4& lo, uint4& hi) {
+    const QbRawBlock r = qb_raw_load(W, row, gb, blocksPerRow);
+    return qb_raw_finish(W, r, scale, lo, hi);
 }
 
 template <typename RawW, typename = std::enable_if_t<kRawPacked<RawW>>>
@@ -1218,7 +1219,7 @@ __global__ void __launch_bounds__(MMA_HL_THREADS, 2) quant_matmul_mma_hilo_kerne
                 } else {
                     wpf[i].a = make_uint4(0, 0, 0, 0);
                     wpf[i].b = make_uint4(0, 0, 0, 0);
-                    wpf[i].meta = 0;
+                    wpf[i].meta = kWantsRht64<WType> ? TC_RAW_INVALID_META : 0;
                 }
             }
         }

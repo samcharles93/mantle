@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 #include "nq4_lut.h"
+#include "tc_lut.h"
 
 // The level-table formats kept packed on the device. The codes match
 // `TableFormat::code` on the Rust side.
@@ -127,32 +128,8 @@ __device__ __forceinline__ void rht64_warp_forward(float& v0, float& v1, int lan
     v1 = b;
 }
 
-// Register-ALU exact replica of `mcf::TC_LUT_I8` (avoids divergent constant
-// cache broadcast replays across warp lanes).
-__device__ __forceinline__ uint32_t tc_perm10(uint32_t x) {
-    x &= 0x3FFu;
-    x ^= x >> 5;
-    x = (x * 0x2D5u) & 0x3FFu;
-    x ^= x >> 4;
-    x = (x * 0x1B3u) & 0x3FFu;
-    x ^= x >> 5;
-    return x;
-}
-
-__device__ __forceinline__ int8_t tc_g32_i8(uint32_t k) {
-    const uint32_t pos = k & 16u;
-    const uint32_t j = pos ? (k & 15u) : (15u - (k & 15u));
-    const uint32_t w = (j & 8u) ? ((j & 4u) ? 0x7F635449u : 0x4038312Bu)
-                                : ((j & 4u) ? 0x251F1A15u : 0x100C0702u);
-    const int mag = static_cast<int>(__byte_perm(w, 0u, j & 3u));
-    return static_cast<int8_t>(pos ? mag : -mag);
-}
-
 __device__ __forceinline__ uint32_t tc_pair_u16(uint32_t idx) {
-    const uint32_t p = tc_perm10(idx);
-    const uint32_t lo = static_cast<uint8_t>(tc_g32_i8(p & 31u));
-    const uint32_t hi = static_cast<uint8_t>(tc_g32_i8((p >> 5) & 31u));
-    return lo | (hi << 8);
+    return __ldg(TC_PAIR_LUT_I8 + (idx & 0x3FFu));
 }
 
 __device__ __forceinline__ uint32_t tc2_idx10(const uint32_t w[4], int t) {
@@ -170,16 +147,30 @@ __device__ __forceinline__ uint32_t tc3_idx10(const uint32_t w[6], int t) {
     return __funnelshift_r(w[wi], w[hi_wi], off) & 0x3FFu;
 }
 
+template <int kBits>
+__device__ __forceinline__ uint32_t tc_idx10(const uint32_t* w, int t) {
+    if constexpr (kBits == 2) {
+        return tc2_idx10(w, t);
+    } else {
+        return tc3_idx10(w, t);
+    }
+}
+
+template <int kBits>
+__device__ __forceinline__ uint4 tc_weights16_words(const uint32_t* w, int q16) {
+    const int t0 = q16 << 3;
+    return make_uint4(
+        tc_pair_u16(tc_idx10<kBits>(w, t0 + 0)) | (tc_pair_u16(tc_idx10<kBits>(w, t0 + 1)) << 16),
+        tc_pair_u16(tc_idx10<kBits>(w, t0 + 2)) | (tc_pair_u16(tc_idx10<kBits>(w, t0 + 3)) << 16),
+        tc_pair_u16(tc_idx10<kBits>(w, t0 + 4)) | (tc_pair_u16(tc_idx10<kBits>(w, t0 + 5)) << 16),
+        tc_pair_u16(tc_idx10<kBits>(w, t0 + 6)) | (tc_pair_u16(tc_idx10<kBits>(w, t0 + 7)) << 16));
+}
+
 // Quarter `q16` (0..3, elements 16*q16..16*q16+15) of a 16-byte `tc2` block.
 __device__ __forceinline__ uint4 tc2_weights16(const uint8_t* __restrict__ blk16, int q16) {
     const uint4 raw = __ldg(reinterpret_cast<const uint4*>(blk16));
     const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
-    const int t0 = q16 << 3;
-    return make_uint4(
-        tc_pair_u16(tc2_idx10(w, t0 + 0)) | (tc_pair_u16(tc2_idx10(w, t0 + 1)) << 16),
-        tc_pair_u16(tc2_idx10(w, t0 + 2)) | (tc_pair_u16(tc2_idx10(w, t0 + 3)) << 16),
-        tc_pair_u16(tc2_idx10(w, t0 + 4)) | (tc_pair_u16(tc2_idx10(w, t0 + 5)) << 16),
-        tc_pair_u16(tc2_idx10(w, t0 + 6)) | (tc_pair_u16(tc2_idx10(w, t0 + 7)) << 16));
+    return tc_weights16_words<2>(w, q16);
 }
 
 // Quarter `q16` (0..3, elements 16*q16..16*q16+15) of a 24-byte `tc3` block.
@@ -189,19 +180,15 @@ __device__ __forceinline__ uint4 tc3_weights16(const uint8_t* __restrict__ blk24
     const uint2 b = __ldg(p + 1);
     const uint2 c = __ldg(p + 2);
     const uint32_t w[6] = {a.x, a.y, b.x, b.y, c.x, c.y};
-    const int t0 = q16 << 3;
-    return make_uint4(
-        tc_pair_u16(tc3_idx10(w, t0 + 0)) | (tc_pair_u16(tc3_idx10(w, t0 + 1)) << 16),
-        tc_pair_u16(tc3_idx10(w, t0 + 2)) | (tc_pair_u16(tc3_idx10(w, t0 + 3)) << 16),
-        tc_pair_u16(tc3_idx10(w, t0 + 4)) | (tc_pair_u16(tc3_idx10(w, t0 + 5)) << 16),
-        tc_pair_u16(tc3_idx10(w, t0 + 6)) | (tc_pair_u16(tc3_idx10(w, t0 + 7)) << 16));
+    return tc_weights16_words<3>(w, q16);
 }
 
 __device__ __forceinline__ int tc2_weight1(const uint8_t* __restrict__ blk16, int e) {
     const uint4 raw = __ldg(reinterpret_cast<const uint4*>(blk16));
     const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
-    const uint32_t p = tc_perm10(tc2_idx10(w, e >> 1));
-    return static_cast<int>(tc_g32_i8((e & 1) ? ((p >> 5) & 31u) : (p & 31u)));
+    const uint32_t pair = tc_pair_u16(tc2_idx10(w, e >> 1));
+    return static_cast<int>(static_cast<int8_t>(static_cast<uint8_t>(
+        (e & 1) ? (pair >> 8) : pair)));
 }
 
 __device__ __forceinline__ int tc3_weight1(const uint8_t* __restrict__ blk24, int e) {
@@ -210,6 +197,7 @@ __device__ __forceinline__ int tc3_weight1(const uint8_t* __restrict__ blk24, in
     const uint2 b = __ldg(p2 + 1);
     const uint2 c = __ldg(p2 + 2);
     const uint32_t w[6] = {a.x, a.y, b.x, b.y, c.x, c.y};
-    const uint32_t p = tc_perm10(tc3_idx10(w, e >> 1));
-    return static_cast<int>(tc_g32_i8((e & 1) ? ((p >> 5) & 31u) : (p & 31u)));
+    const uint32_t pair = tc_pair_u16(tc3_idx10(w, e >> 1));
+    return static_cast<int>(static_cast<int8_t>(static_cast<uint8_t>(
+        (e & 1) ? (pair >> 8) : pair)));
 }

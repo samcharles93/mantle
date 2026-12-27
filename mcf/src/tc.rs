@@ -310,18 +310,20 @@ pub fn decode_tc_block_codes(dst: &mut [i8; TC_BLOCK_SIZE], src: &[u8], bits: u3
             let w1 = u64::from_le_bytes(raw[8..16].try_into().unwrap());
             let w2 = u64::from_le_bytes(raw[16..24].try_into().unwrap());
             let ws = [w0, w1, w2];
-            for t in 0..32 {
-                let bp = t * 6;
-                let wi = bp / 64;
-                let off = bp % 64;
-                let idx = if off <= 54 {
-                    ((ws[wi] >> off) & 0x3FF) as usize
-                } else {
-                    (((ws[wi] >> off) | (ws[(wi + 1) % 3] << (64 - off))) & 0x3FF) as usize
-                };
-                let pair = TC_LUT_I8[idx];
-                dst[2 * t] = pair[0];
-                dst[2 * t + 1] = pair[1];
+            for base in (0..32).step_by(4) {
+                for t in base..base + 4 {
+                    let bp = t * 6;
+                    let wi = bp / 64;
+                    let off = bp % 64;
+                    let idx = if off <= 54 {
+                        ((ws[wi] >> off) & 0x3FF) as usize
+                    } else {
+                        (((ws[wi] >> off) | (ws[(wi + 1) % 3] << (64 - off))) & 0x3FF) as usize
+                    };
+                    let pair = TC_LUT_I8[idx];
+                    dst[2 * t] = pair[0];
+                    dst[2 * t + 1] = pair[1];
+                }
             }
         }
         _ => dst.fill(0),
