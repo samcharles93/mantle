@@ -364,9 +364,6 @@ pub(super) fn plan_host_router_placement(
 ) -> Result<Vec<bool>, DeviceError> {
     let n = instance.layers.len();
     let mut router_on_device = vec![false; n];
-    if looped::is_block_residual_model(instance) {
-        return Ok(router_on_device);
-    }
     let hidden = instance.config.embedding_length;
     let has_candidate = instance.layers.iter().enumerate().any(|(index, layer)| {
         !moe_on_device[index]
@@ -460,11 +457,6 @@ pub(super) fn plan_host_shared_placement_with_routers(
 ) -> Result<Vec<bool>, DeviceError> {
     let n = instance.layers.len();
     let mut shared_on_device = vec![false; n];
-    // Looped block-residual layers dispatch host-routed FFNs without a cuBLAS
-    // handle, so keep any shared expert on the host for looped models.
-    if looped::is_block_residual_model(instance) {
-        return Ok(shared_on_device);
-    }
     let hidden = instance.config.embedding_length;
     let has_candidate = instance.layers.iter().enumerate().any(|(index, layer)| {
         !moe_on_device[index]
@@ -999,24 +991,11 @@ pub(super) fn plan_all_moe_residency_with(
         MoePlacement::Auto => {
             let mut moe_on_device = vec![false; n];
             let no_shared = vec![false; n];
-            let mut router_on_device = plan_host_router_placement(
-                instance,
-                &moe_on_device,
-                &no_shared,
-                kv_type,
-                loop_passes,
-                specache,
-                budget,
-                scratch_bytes,
-                has_fit_context,
-                custom_budget,
-                floor_context,
-                requested,
-            )?;
+            let no_routers = vec![false; n];
             let mut shared_on_device = plan_host_shared_placement_with_routers(
                 instance,
                 &moe_on_device,
-                &router_on_device,
+                &no_routers,
                 kv_type,
                 loop_passes,
                 specache,
@@ -1052,10 +1031,6 @@ pub(super) fn plan_all_moe_residency_with(
                 let Some(moe) = &layer.moe else {
                     continue;
                 };
-                if router_on_device[index] {
-                    running =
-                        running.saturating_add(DeviceHostRouter::planned_footprint(moe, hidden));
-                }
                 if shared_on_device[index]
                     && let Some(shared) = &moe.shared
                 {
@@ -1098,10 +1073,6 @@ pub(super) fn plan_all_moe_residency_with(
                     break;
                 }
                 let mut reserved = 0usize;
-                if router_on_device[index] {
-                    reserved =
-                        reserved.saturating_add(DeviceHostRouter::planned_footprint(moe, hidden));
-                }
                 if shared_on_device[index]
                     && let Some(shared) = &moe.shared
                 {
@@ -1159,18 +1130,8 @@ pub(super) fn plan_all_moe_residency_with(
                     } else {
                         host_expert_pool_footprint(moe, hidden, shared, 2)?
                     };
-                    let saved_router = if router_on_device[index] {
-                        if custom_budget {
-                            DeviceHostRouter::planned_aux_bytes(moe, hidden).0
-                        } else {
-                            DeviceHostRouter::planned_footprint(moe, hidden)
-                        }
-                    } else {
-                        0
-                    };
-                    let net = pool_bytes.saturating_sub(saved_router);
-                    tier1_pool_net[index] = net;
-                    tier1_remaining = tier1_remaining.saturating_add(net);
+                    tier1_pool_net[index] = pool_bytes;
+                    tier1_remaining = tier1_remaining.saturating_add(pool_bytes);
                 }
             }
             let reserve_tier1 = !all_moe_fit
@@ -1214,10 +1175,6 @@ pub(super) fn plan_all_moe_residency_with(
                 for &(index, _, full_fp) in &candidates {
                     let moe = instance.layers[index].moe.as_ref().expect("candidate moe");
                     let mut reserved = 0usize;
-                    if router_on_device[index] {
-                        reserved = reserved
-                            .saturating_add(DeviceHostRouter::planned_footprint(moe, hidden));
-                    }
                     if shared_on_device[index]
                         && let Some(shared) = &moe.shared
                     {
@@ -1249,10 +1206,6 @@ pub(super) fn plan_all_moe_residency_with(
                 for (index, _, full_fp) in candidates {
                     let moe = instance.layers[index].moe.as_ref().expect("candidate moe");
                     let mut reserved = 0usize;
-                    if router_on_device[index] {
-                        reserved = reserved
-                            .saturating_add(DeviceHostRouter::planned_footprint(moe, hidden));
-                    }
                     if shared_on_device[index]
                         && let Some(shared) = &moe.shared
                     {
@@ -1272,7 +1225,6 @@ pub(super) fn plan_all_moe_residency_with(
                         .saturating_add(headroom_need);
                     if needed <= budget {
                         moe_on_device[index] = true;
-                        router_on_device[index] = false;
                         shared_on_device[index] = false;
                         running = upgraded;
                         if reserve_tier1 {
@@ -1281,6 +1233,22 @@ pub(super) fn plan_all_moe_residency_with(
                     }
                 }
             }
+            // Place device-resident routers on remaining host-offloaded layers
+            // after full MoE layers so routers never displace a whole layer.
+            let mut router_on_device = plan_host_router_placement(
+                instance,
+                &moe_on_device,
+                &shared_on_device,
+                kv_type,
+                loop_passes,
+                specache,
+                budget.saturating_sub(effective_screen),
+                scratch_bytes,
+                has_fit_context,
+                custom_budget,
+                floor_context,
+                requested,
+            )?;
             let pools = plan_host_expert_pools_with_reserve(
                 instance,
                 &moe_on_device,

@@ -1,6 +1,6 @@
 //! Per-token MoE expert batching and activation.
 
-use super::native_expert_matvec_batch;
+use super::{mxfp8_matvec_rows, nvfp4_matvec_rows};
 use crate::forward::{
     ForwardError, activated, decodes_in_matvec, decodes_in_stacked_matvec, matvec,
     prepare_quant_vec, prepare_quant_vec_rht64, raw_decoded_weights, shape_error,
@@ -10,7 +10,6 @@ use mantle_kernels::gemm::layout::quant_layout;
 use mantle_kernels::parallel;
 use mantle_kernels::quant::{BLOCK, DecodedWeights, fill_nq4_planes, nq4_planes_bytes};
 use mantle_ops::routing::select_routed_experts;
-use rayon::prelude::*;
 
 use crate::model::{Mat, NativeExpertMat};
 use crate::profile::{self};
@@ -30,11 +29,6 @@ thread_local! {
     #[allow(clippy::missing_const_for_thread_local)]
     pub(crate) static MOE_BATCH_SCRATCH: std::cell::RefCell<MoeBatchScratch> =
         std::cell::RefCell::new(MoeBatchScratch::default());
-    /// `x` split into the even and odd column halves, per thread, so a native
-    /// `NVFP4` matvec deinterleaves the activations once per call rather than
-    /// once per weight row.
-    #[allow(clippy::missing_const_for_thread_local)]
-    pub(crate) static NVFP4_X_SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Runs the block's router selection over one row of logits, filling `indices`
@@ -112,8 +106,42 @@ pub(crate) fn moe_stacked_native_batch(
     activation: MoEActivation,
 ) -> Result<(), ForwardError> {
     let k = active.len();
+    if k == 0 {
+        return Ok(());
+    }
     let gu_rows = 2 * width;
     check_native_moe_shapes(gate_up, down, width, hidden)?;
+    let gu_fmt = gate_up.layout.format;
+    let dn_fmt = down.layout.format;
+    let gu_packed = gate_up.layout.packed_cols();
+    let gu_scales = gate_up.layout.scale_cols();
+    let dn_packed = down.layout.packed_cols();
+    let dn_scales = down.layout.scale_cols();
+
+    let mut gu_slices: [(&[u8], &[u8], f32); mantle_ops::MAX_TOP_K] =
+        [(&[], &[], 0.0); mantle_ops::MAX_TOP_K];
+    let mut dn_slices: [(&[u8], &[u8], f32); mantle_ops::MAX_TOP_K] =
+        [(&[], &[], 0.0); mantle_ops::MAX_TOP_K];
+    for (slot, &(expert, _)) in active.iter().enumerate() {
+        gu_slices[slot] = gate_up.expert_slices(expert).ok_or_else(|| {
+            shape_error(
+                "moe gate/up",
+                format!("expert {expert} out of range ({})", gate_up.layout.experts),
+            )
+        })?;
+        dn_slices[slot] = down.expert_slices(expert).ok_or_else(|| {
+            shape_error(
+                "moe down",
+                format!("expert {expert} out of range ({})", down.layout.experts),
+            )
+        })?;
+    }
+    let gu_slices = &gu_slices[..k];
+    let dn_slices = &dn_slices[..k];
+    let total_macs = k
+        .saturating_mul(gu_rows)
+        .saturating_mul(hidden)
+        .saturating_add(k.saturating_mul(hidden).saturating_mul(width));
 
     MOE_BATCH_SCRATCH.with(|cell| {
         let mut buf = cell.borrow_mut();
@@ -133,31 +161,65 @@ pub(crate) fn moe_stacked_native_batch(
             ..
         } = &mut *buf;
 
-        native_expert_matvec_batch(
-            &mut gu_buf[..k * gu_rows],
-            gate_up,
-            active,
-            |_| x,
-            "moe gate/up",
-        )?;
+        let gu_ptr = parallel::DisjointPtr(gu_buf.as_mut_ptr());
+        let act_ptr = parallel::DisjointPtr(act_buf.as_mut_ptr());
+        let out_ptr = parallel::DisjointPtr(out_buf.as_mut_ptr());
 
-        activate_slots(
-            &mut act_buf[..k * width],
-            &gu_buf[..k * gu_rows],
-            width,
-            rows,
-            activation,
-        );
+        {
+            let _fused = profile::host_moe::scope(profile::host_moe::Phase::FusedDispatch);
+            parallel::moe_fused_schedule(
+                k,
+                gu_rows,
+                hidden,
+                total_macs,
+                |s, r0, len| {
+                    let (codes, scales, factor) = gu_slices[s];
+                    let c_sub = &codes[r0 * gu_packed..(r0 + len) * gu_packed];
+                    let s_sub = &scales[r0 * gu_scales..(r0 + len) * gu_scales];
+                    // SAFETY: `(s, r0..r0+len)` is uniquely claimed by this worker.
+                    let dst = unsafe { gu_ptr.slice_mut(s * gu_rows + r0, len) };
+                    match gu_fmt {
+                        mcf::ExpertFormat::NvFp4 => {
+                            nvfp4_matvec_rows(dst, c_sub, s_sub, factor, hidden, x);
+                        }
+                        mcf::ExpertFormat::MxFp8 => {
+                            mxfp8_matvec_rows(dst, c_sub, s_sub, hidden, x);
+                        }
+                    }
+                },
+                |s| {
+                    // SAFETY: all `gate_up` chunks for slot `s` completed before this call.
+                    unsafe {
+                        let gu_s = gu_ptr.slice_ref(s * gu_rows, gu_rows);
+                        let act_s = act_ptr.slice_mut(s * width, width);
+                        activate_single_slot(act_s, gu_s, width, rows, activation);
+                    }
+                },
+                |s, r0, len| {
+                    let (codes, scales, factor) = dn_slices[s];
+                    let c_sub = &codes[r0 * dn_packed..(r0 + len) * dn_packed];
+                    let s_sub = &scales[r0 * dn_scales..(r0 + len) * dn_scales];
+                    // SAFETY: `finish_slot(s)` populated `act_s` before publish.
+                    unsafe {
+                        let act_s = act_ptr.slice_ref(s * width, width);
+                        let dst = out_ptr.slice_mut(s * hidden + r0, len);
+                        match dn_fmt {
+                            mcf::ExpertFormat::NvFp4 => {
+                                nvfp4_matvec_rows(dst, c_sub, s_sub, factor, width, act_s);
+                            }
+                            mcf::ExpertFormat::MxFp8 => {
+                                mxfp8_matvec_rows(dst, c_sub, s_sub, width, act_s);
+                            }
+                        }
+                    }
+                },
+            );
+        }
 
-        native_expert_matvec_batch(
-            &mut out_buf[..k * hidden],
-            down,
-            active,
-            |slot| &act_buf[slot * width..(slot + 1) * width],
-            "moe down",
-        )?;
-
-        accumulate_weighted_slots(out, &out_buf[..k * hidden], active, hidden);
+        {
+            let _red = profile::host_moe::scope(profile::host_moe::Phase::Reduce);
+            accumulate_weighted_slots(out, &out_buf[..k * hidden], active, hidden);
+        }
         Ok(())
     })
 }
@@ -460,6 +522,7 @@ pub(crate) fn moe_fused_quant_slots(
             down_q16,
             down_scales,
             planes: planes_buf,
+            ..
         } = &mut *buf;
 
         let (gu_planes_buf, dn_planes_buf) = planes_buf[..need_planes].split_at_mut(gu_plane_bytes);
@@ -530,57 +593,4 @@ pub(crate) fn activate_single_slot(
     activation: MoEActivation,
 ) {
     activate_gate_up_units(act, gu, width, rows, activation);
-}
-
-/// Units of interleaved gate/up rows one worker takes in [`activate_slots`].
-pub(crate) const ACTIVATION_CHUNK: usize = 128;
-
-/// Units below which the activation stays on the calling thread. One unit is
-/// two `tanh` calls and a sigmoid, so the dispatch has to be amortised over
-/// several thousand of them to pay for itself.
-pub(crate) const ACTIVATION_MIN_PARALLEL: usize = 4096;
-
-/// Applies the routed block's activation across every active slot at once.
-///
-/// `gate_up` holds `slots` blocks of `2 * width` values, slot `s` at
-/// `s * 2 * width`, ordered within the slot by `rows`. With interleaved rows
-/// the flat array is interleaved unit by unit across the whole block, so a
-/// chunk of `act` and twice as long a chunk of `gate_up` describe the same
-/// units and the work splits on any chunk boundary.
-pub(crate) fn activate_slots(
-    act: &mut [f32],
-    gate_up: &[f32],
-    width: usize,
-    rows: StackedRows,
-    activation: MoEActivation,
-) {
-    if rows == StackedRows::Halves {
-        let activate = |(act, gu): (&mut [f32], &[f32])| {
-            activate_gate_up_units(act, gu, width, rows, activation);
-        };
-        if act.len() >= ACTIVATION_MIN_PARALLEL {
-            parallel::init();
-            act.par_chunks_mut(width)
-                .zip(gate_up.par_chunks(2 * width))
-                .for_each(activate);
-        } else {
-            act.chunks_mut(width)
-                .zip(gate_up.chunks(2 * width))
-                .for_each(activate);
-        }
-        return;
-    }
-    if act.len() >= ACTIVATION_MIN_PARALLEL {
-        parallel::init();
-        act.par_chunks_mut(ACTIVATION_CHUNK)
-            .zip(gate_up.par_chunks(2 * ACTIVATION_CHUNK))
-            .for_each(|(act, gate_up)| {
-                activate_gate_up_units(act, gate_up, width, rows, activation);
-            });
-        return;
-    }
-    for (slot, act) in act.chunks_mut(width).enumerate() {
-        let gu = &gate_up[slot * 2 * width..(slot + 1) * 2 * width];
-        activate_gate_up_units(act, gu, width, rows, activation);
-    }
 }

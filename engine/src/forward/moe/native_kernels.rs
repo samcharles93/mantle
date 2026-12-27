@@ -1,7 +1,5 @@
 //! Scalar and AVX2 kernels for native NVFP4 and MXFP8 expert rows.
 
-use super::NVFP4_X_SCRATCH;
-
 use mantle_kernels::cpu;
 use mcf::{E2M1_VALUES, e4m3_to_f32, e8m0_to_f32};
 
@@ -125,10 +123,10 @@ pub(crate) unsafe fn hsum_avx2(v: std::arch::x86_64::__m256) -> f32 {
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
 pub(crate) struct Nvfp4ConstsAvx2 {
-    mag: std::arch::x86_64::__m256,
-    mask_lo: std::arch::x86_64::__m256i,
-    mask_low3: std::arch::x86_64::__m256i,
-    mask_sign: std::arch::x86_64::__m256i,
+    /// Exact `2 * E2M1_VALUES[0..16]` signed integers so `pshufb` decodes all 16
+    /// nibbles in natural element order and callers fold `0.5` into `factor`.
+    lut_x2: std::arch::x86_64::__m128i,
+    mask_0f: std::arch::x86_64::__m128i,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -138,40 +136,34 @@ impl Nvfp4ConstsAvx2 {
     unsafe fn new() -> Self {
         use std::arch::x86_64::*;
         Self {
-            mag: _mm256_setr_ps(0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0),
-            mask_lo: _mm256_set1_epi32(0x0F),
-            mask_low3: _mm256_set1_epi32(0x07),
-            mask_sign: _mm256_set1_epi32(0x08),
+            lut_x2: _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12),
+            mask_0f: _mm_set1_epi8(0x0F),
         }
     }
 
+    /// Decodes 8 packed NVFP4 bytes into 16 contiguous `2 * w` floats `(w[0..8], w[8..16])`.
     #[inline]
     #[target_feature(enable = "avx2,fma")]
-    unsafe fn decode_16(
+    unsafe fn decode_16_x2(
         &self,
         p_ptr: *const u8,
     ) -> (std::arch::x86_64::__m256, std::arch::x86_64::__m256) {
         use std::arch::x86_64::*;
         // SAFETY: caller guarantees `p_ptr` reads 8 valid bytes under AVX2+FMA.
         unsafe {
-            let bytes = _mm256_cvtepu8_epi32(_mm_loadl_epi64(p_ptr.cast::<__m128i>()));
-            let lo_codes = _mm256_and_si256(bytes, self.mask_lo);
-            let hi_codes = _mm256_srli_epi32(bytes, 4);
-
-            let lo_mag =
-                _mm256_permutevar8x32_ps(self.mag, _mm256_and_si256(lo_codes, self.mask_low3));
-            let lo_sgn = _mm256_slli_epi32(_mm256_and_si256(lo_codes, self.mask_sign), 28);
-            let w_lo = _mm256_xor_ps(lo_mag, _mm256_castsi256_ps(lo_sgn));
-
-            let hi_mag =
-                _mm256_permutevar8x32_ps(self.mag, _mm256_and_si256(hi_codes, self.mask_low3));
-            let hi_sgn = _mm256_slli_epi32(_mm256_and_si256(hi_codes, self.mask_sign), 28);
-            let w_hi = _mm256_xor_ps(hi_mag, _mm256_castsi256_ps(hi_sgn));
-            (w_lo, w_hi)
+            let raw = _mm_loadl_epi64(p_ptr.cast::<__m128i>());
+            let hi = _mm_srli_epi16(raw, 4);
+            let nibbles = _mm_and_si128(_mm_unpacklo_epi8(raw, hi), self.mask_0f);
+            let vals_i8 = _mm_shuffle_epi8(self.lut_x2, nibbles);
+            let w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vals_i8));
+            let w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(vals_i8)));
+            (w0, w1)
         }
     }
 }
 
+/// 4-row register-blocked AVX2 FMA kernel for NVFP4 matvec reading `x`
+/// contiguously in natural order via `pshufb(2 * E2M1)` with `0.5 * factor`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 pub(crate) unsafe fn nvfp4_matvec_rows_avx2(
@@ -183,45 +175,102 @@ pub(crate) unsafe fn nvfp4_matvec_rows_avx2(
     x: &[f32],
 ) {
     use std::arch::x86_64::*;
+    let rows = dst.len();
     let packed_cols = cols / 2;
     let scale_cols = cols / 16;
+    assert!(cols.is_multiple_of(16), "nvfp4 requires cols % 16 == 0");
+    assert!(codes.len() >= rows * packed_cols);
+    assert!(scales.len() >= rows * scale_cols);
+    assert!(x.len() >= cols);
     // SAFETY: AVX2+FMA are active on this function.
     let c = unsafe { Nvfp4ConstsAvx2::new() };
-    let half = cols / 2;
+    let half_factor = 0.5 * factor;
+    let cp = codes.as_ptr();
+    let sp = scales.as_ptr();
+    let xp = x.as_ptr();
 
-    // `x` is read once per weight row, and NVFP4 interleaves the even and odd
-    // columns into one accumulator pair, so the deinterleave is hoisted out of
-    // the row loop: four shuffles per row become four per call.
-    NVFP4_X_SCRATCH.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        if buf.len() < cols {
-            buf.resize(cols, 0.0);
-        }
-        let (x_even, x_odd) = buf.split_at_mut(half);
-        // SAFETY: AVX2 and FMA are active on this function, and
-        // `deinterleave_x` reads `cols` and writes `half` values into each half.
-        unsafe { deinterleave_x(&x[..cols], x_even, x_odd) };
+    let mut r = 0usize;
+    while r + 4 <= rows {
+        // SAFETY: `r + 4 <= rows`, `b * 8 + 8 <= packed_cols`, `b * 16 + 16 <= cols`.
+        unsafe {
+            let p0 = cp.add(r * packed_cols);
+            let p1 = cp.add((r + 1) * packed_cols);
+            let p2 = cp.add((r + 2) * packed_cols);
+            let p3 = cp.add((r + 3) * packed_cols);
+            let s0 = sp.add(r * scale_cols);
+            let s1 = sp.add((r + 1) * scale_cols);
+            let s2 = sp.add((r + 2) * scale_cols);
+            let s3 = sp.add((r + 3) * scale_cols);
+            let mut acc0 = _mm256_setzero_ps();
+            let mut acc1 = _mm256_setzero_ps();
+            let mut acc2 = _mm256_setzero_ps();
+            let mut acc3 = _mm256_setzero_ps();
+            for b in 0..scale_cols {
+                let p_off = b * 8;
+                let x_off = b * 16;
+                let x0 = _mm256_loadu_ps(xp.add(x_off));
+                let x1 = _mm256_loadu_ps(xp.add(x_off + 8));
 
-        for (r, out) in dst.iter_mut().enumerate() {
-            let prow = &codes[r * packed_cols..(r + 1) * packed_cols];
-            let srow = &scales[r * scale_cols..(r + 1) * scale_cols];
-            let mut row_acc = _mm256_setzero_ps();
-            for (b, &scale_byte) in srow.iter().enumerate() {
-                let scale = _mm256_set1_ps(e4m3_to_f32(scale_byte) * factor);
-                // SAFETY: `b * 8 + 8 <= packed_cols` and `b * 8 + 8 <= half`.
-                unsafe {
-                    let (w_lo, w_hi) = c.decode_16(prow.as_ptr().add(b * 8));
-                    let ev = _mm256_loadu_ps(x_even.as_ptr().add(b * 8));
-                    let od = _mm256_loadu_ps(x_odd.as_ptr().add(b * 8));
+                let (w0_a, w0_b) = c.decode_16_x2(p0.add(p_off));
+                let sc0 = _mm256_set1_ps(e4m3_to_f32(*s0.add(b)) * half_factor);
+                acc0 = _mm256_fmadd_ps(
+                    sc0,
+                    _mm256_fmadd_ps(w0_a, x0, _mm256_mul_ps(w0_b, x1)),
+                    acc0,
+                );
 
-                    let dot = _mm256_fmadd_ps(w_lo, ev, _mm256_mul_ps(w_hi, od));
-                    row_acc = _mm256_fmadd_ps(scale, dot, row_acc);
-                }
+                let (w1_a, w1_b) = c.decode_16_x2(p1.add(p_off));
+                let sc1 = _mm256_set1_ps(e4m3_to_f32(*s1.add(b)) * half_factor);
+                acc1 = _mm256_fmadd_ps(
+                    sc1,
+                    _mm256_fmadd_ps(w1_a, x0, _mm256_mul_ps(w1_b, x1)),
+                    acc1,
+                );
+
+                let (w2_a, w2_b) = c.decode_16_x2(p2.add(p_off));
+                let sc2 = _mm256_set1_ps(e4m3_to_f32(*s2.add(b)) * half_factor);
+                acc2 = _mm256_fmadd_ps(
+                    sc2,
+                    _mm256_fmadd_ps(w2_a, x0, _mm256_mul_ps(w2_b, x1)),
+                    acc2,
+                );
+
+                let (w3_a, w3_b) = c.decode_16_x2(p3.add(p_off));
+                let sc3 = _mm256_set1_ps(e4m3_to_f32(*s3.add(b)) * half_factor);
+                acc3 = _mm256_fmadd_ps(
+                    sc3,
+                    _mm256_fmadd_ps(w3_a, x0, _mm256_mul_ps(w3_b, x1)),
+                    acc3,
+                );
             }
-            // SAFETY: `hsum_avx2` requires AVX2+FMA, active on this function.
-            *out = unsafe { hsum_avx2(row_acc) };
+            dst[r] = hsum_avx2(acc0);
+            dst[r + 1] = hsum_avx2(acc1);
+            dst[r + 2] = hsum_avx2(acc2);
+            dst[r + 3] = hsum_avx2(acc3);
         }
-    });
+        r += 4;
+    }
+
+    while r < rows {
+        // SAFETY: `r < rows` and bounds checked above.
+        unsafe {
+            let prow = cp.add(r * packed_cols);
+            let srow = sp.add(r * scale_cols);
+            let mut row_acc = _mm256_setzero_ps();
+            for b in 0..scale_cols {
+                let p_off = b * 8;
+                let x_off = b * 16;
+                let sc = _mm256_set1_ps(e4m3_to_f32(*srow.add(b)) * half_factor);
+                let (w_a, w_b) = c.decode_16_x2(prow.add(p_off));
+                let x0 = _mm256_loadu_ps(xp.add(x_off));
+                let x1 = _mm256_loadu_ps(xp.add(x_off + 8));
+                let dot = _mm256_fmadd_ps(w_a, x0, _mm256_mul_ps(w_b, x1));
+                row_acc = _mm256_fmadd_ps(sc, dot, row_acc);
+            }
+            dst[r] = hsum_avx2(row_acc);
+        }
+        r += 1;
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -233,30 +282,29 @@ pub(crate) unsafe fn nvfp4_matmat_tile_avx2<const T: usize>(
     dst: *mut f32,
     codes: *const u8,
     scales: *const u8,
-    factor: f32,
+    half_factor: f32,
     rows_out: usize,
     packed_cols: usize,
     scale_cols: usize,
-    ev_ptrs: [*const f32; T],
-    od_ptrs: [*const f32; T],
+    x_ptrs: [*const f32; T],
 ) {
     use std::arch::x86_64::*;
     for r in 0..rows_out {
-        // SAFETY: caller validated bounds for `rows_out`, `packed_cols`, `scale_cols`, and `ev_ptrs`/`od_ptrs`.
+        // SAFETY: caller validated bounds for `rows_out`, `packed_cols`, `scale_cols`, and `x_ptrs`.
         unsafe {
             let prow = codes.add(r * packed_cols);
             let srow = scales.add(r * scale_cols);
             let mut acc = [_mm256_setzero_ps(); T];
             for b in 0..scale_cols {
-                let scale = _mm256_set1_ps(e4m3_to_f32(*srow.add(b)) * factor);
-                let (w_lo, w_hi) = c.decode_16(prow.add(b * 8));
-                let ws_lo = _mm256_mul_ps(w_lo, scale);
-                let ws_hi = _mm256_mul_ps(w_hi, scale);
-                let off = b * 8;
+                let scale = _mm256_set1_ps(e4m3_to_f32(*srow.add(b)) * half_factor);
+                let (w_a, w_b) = c.decode_16_x2(prow.add(b * 8));
+                let ws_a = _mm256_mul_ps(w_a, scale);
+                let ws_b = _mm256_mul_ps(w_b, scale);
+                let x_off = b * 16;
                 for t in 0..T {
-                    let ev = _mm256_loadu_ps(ev_ptrs[t].add(off));
-                    let od = _mm256_loadu_ps(od_ptrs[t].add(off));
-                    acc[t] = _mm256_fmadd_ps(ws_lo, ev, _mm256_fmadd_ps(ws_hi, od, acc[t]));
+                    let x0 = _mm256_loadu_ps(x_ptrs[t].add(x_off));
+                    let x1 = _mm256_loadu_ps(x_ptrs[t].add(x_off + 8));
+                    acc[t] = _mm256_fmadd_ps(ws_a, x0, _mm256_fmadd_ps(ws_b, x1, acc[t]));
                 }
             }
             for (t, acc_t) in acc.into_iter().enumerate() {
@@ -278,58 +326,38 @@ pub(crate) unsafe fn nvfp4_matmat_rows_avx2(
     cols: usize,
     x: &[f32],
     n_tok: usize,
-    x_even: &mut [f32],
-    x_odd: &mut [f32],
 ) {
     assert!(cols.is_multiple_of(16), "nvfp4 requires cols % 16 == 0");
     let packed_cols = cols / 2;
     let scale_cols = cols / 16;
-    let half = cols / 2;
     assert!(dst.len() >= n_tok * rows_out);
     assert!(codes.len() >= rows_out * packed_cols);
     assert!(scales.len() >= rows_out * scale_cols);
     assert!(x.len() >= n_tok * cols);
-    assert!(x_even.len() >= n_tok * half && x_odd.len() >= n_tok * half);
 
-    for slot in 0..n_tok {
-        // SAFETY: AVX2+FMA active and bounds asserted above.
-        unsafe {
-            deinterleave_x(
-                &x[slot * cols..(slot + 1) * cols],
-                &mut x_even[slot * half..(slot + 1) * half],
-                &mut x_odd[slot * half..(slot + 1) * half],
-            );
-        }
-    }
     // SAFETY: AVX2+FMA active.
     let c = unsafe { Nvfp4ConstsAvx2::new() };
+    let half_factor = 0.5 * factor;
     let mut t0 = 0usize;
     while t0 + 4 <= n_tok {
         // SAFETY: `t0 + 4 <= n_tok` and bounds asserted above.
         unsafe {
-            let ev = [
-                x_even.as_ptr().add(t0 * half),
-                x_even.as_ptr().add((t0 + 1) * half),
-                x_even.as_ptr().add((t0 + 2) * half),
-                x_even.as_ptr().add((t0 + 3) * half),
-            ];
-            let od = [
-                x_odd.as_ptr().add(t0 * half),
-                x_odd.as_ptr().add((t0 + 1) * half),
-                x_odd.as_ptr().add((t0 + 2) * half),
-                x_odd.as_ptr().add((t0 + 3) * half),
+            let x_ptrs = [
+                x.as_ptr().add(t0 * cols),
+                x.as_ptr().add((t0 + 1) * cols),
+                x.as_ptr().add((t0 + 2) * cols),
+                x.as_ptr().add((t0 + 3) * cols),
             ];
             nvfp4_matmat_tile_avx2(
                 &c,
                 dst.as_mut_ptr().add(t0 * rows_out),
                 codes.as_ptr(),
                 scales.as_ptr(),
-                factor,
+                half_factor,
                 rows_out,
                 packed_cols,
                 scale_cols,
-                ev,
-                od,
+                x_ptrs,
             );
         }
         t0 += 4;
@@ -337,25 +365,17 @@ pub(crate) unsafe fn nvfp4_matmat_rows_avx2(
     if t0 + 2 <= n_tok {
         // SAFETY: `t0 + 2 <= n_tok` and bounds asserted above.
         unsafe {
-            let ev = [
-                x_even.as_ptr().add(t0 * half),
-                x_even.as_ptr().add((t0 + 1) * half),
-            ];
-            let od = [
-                x_odd.as_ptr().add(t0 * half),
-                x_odd.as_ptr().add((t0 + 1) * half),
-            ];
+            let x_ptrs = [x.as_ptr().add(t0 * cols), x.as_ptr().add((t0 + 1) * cols)];
             nvfp4_matmat_tile_avx2(
                 &c,
                 dst.as_mut_ptr().add(t0 * rows_out),
                 codes.as_ptr(),
                 scales.as_ptr(),
-                factor,
+                half_factor,
                 rows_out,
                 packed_cols,
                 scale_cols,
-                ev,
-                od,
+                x_ptrs,
             );
         }
         t0 += 2;
@@ -368,52 +388,13 @@ pub(crate) unsafe fn nvfp4_matmat_rows_avx2(
                 dst.as_mut_ptr().add(t0 * rows_out),
                 codes.as_ptr(),
                 scales.as_ptr(),
-                factor,
+                half_factor,
                 rows_out,
                 packed_cols,
                 scale_cols,
-                [x_even.as_ptr().add(t0 * half)],
-                [x_odd.as_ptr().add(t0 * half)],
+                [x.as_ptr().add(t0 * cols)],
             );
         }
-    }
-}
-
-/// Splits `cols` activations into the even and odd column halves the NVFP4
-/// accumulator pair consumes, eight at a time.
-///
-/// # Safety
-///
-/// Requires AVX2. `even` and `odd` must each hold `cols / 2` values and `x` must
-/// hold `cols`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-pub(crate) unsafe fn deinterleave_x(x: &[f32], even: &mut [f32], odd: &mut [f32]) {
-    use std::arch::x86_64::*;
-    let half = even.len();
-    let mut i = 0usize;
-    while i + 8 <= half {
-        // SAFETY: `2 * i + 16 <= 2 * half` and `i + 8 <= half`.
-        unsafe {
-            let x0 = _mm256_loadu_ps(x.as_ptr().add(2 * i));
-            let x1 = _mm256_loadu_ps(x.as_ptr().add(2 * i + 8));
-            let ev = _mm256_castpd_ps(_mm256_permute4x64_pd(
-                _mm256_castps_pd(_mm256_shuffle_ps(x0, x1, 0x88)),
-                0xD8,
-            ));
-            let od = _mm256_castpd_ps(_mm256_permute4x64_pd(
-                _mm256_castps_pd(_mm256_shuffle_ps(x0, x1, 0xDD)),
-                0xD8,
-            ));
-            _mm256_storeu_ps(even.as_mut_ptr().add(i), ev);
-            _mm256_storeu_ps(odd.as_mut_ptr().add(i), od);
-        }
-        i += 8;
-    }
-    while i < half {
-        even[i] = x[2 * i];
-        odd[i] = x[2 * i + 1];
-        i += 1;
     }
 }
 

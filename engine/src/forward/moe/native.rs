@@ -54,64 +54,6 @@ pub(crate) fn decode_native_expert_row(
     }
 }
 
-pub(crate) fn native_expert_matvec_batch<'a>(
-    dst: &mut [f32],
-    mat: &NativeExpertMat,
-    active: &[(usize, f32)],
-    x_for_slot: impl Fn(usize) -> &'a [f32] + Sync,
-    name: &str,
-) -> Result<(), ForwardError> {
-    let k = active.len();
-    let rows = mat.layout.rows;
-    let cols = mat.layout.cols;
-    let format = mat.layout.format;
-    let packed_cols = mat.layout.packed_cols();
-    let scale_cols = mat.layout.scale_cols();
-
-    let mut slices = Vec::with_capacity(k);
-    for &(expert, _) in active {
-        let s = mat.expert_slices(expert).ok_or_else(|| {
-            shape_error(
-                name,
-                format!("expert {expert} out of range ({})", mat.layout.experts),
-            )
-        })?;
-        slices.push(s);
-    }
-
-    const MIN_PARALLEL_WORK: usize = 16_384;
-    if k * rows * cols >= MIN_PARALLEL_WORK && rows >= 1 {
-        parallel::init();
-        let hw = rayon::current_num_threads().max(1);
-        let chunks_per_expert = ((hw * 4) / k).max(1).min(rows);
-        let per = rows.div_ceil(chunks_per_expert);
-        let mut jobs: Vec<(usize, usize, &mut [f32])> = Vec::with_capacity(k * chunks_per_expert);
-        for (slot, slot_dst) in dst.chunks_mut(rows).enumerate() {
-            let mut r0 = 0usize;
-            for chunk in slot_dst.chunks_mut(per) {
-                let len = chunk.len();
-                jobs.push((slot, r0, chunk));
-                r0 += len;
-            }
-        }
-        jobs.into_par_iter().for_each(|(slot, r0, out)| {
-            let r1 = r0 + out.len();
-            let (codes, scales, factor) = slices[slot];
-            let x = x_for_slot(slot);
-            let c_sub = &codes[r0 * packed_cols..r1 * packed_cols];
-            let s_sub = &scales[r0 * scale_cols..r1 * scale_cols];
-            run_native_expert_rows(format, out, c_sub, s_sub, factor, cols, x);
-        });
-    } else {
-        for (slot, slot_dst) in dst.chunks_mut(rows).enumerate() {
-            let (codes, scales, factor) = slices[slot];
-            let x = x_for_slot(slot);
-            run_native_expert_rows(format, slot_dst, codes, scales, factor, cols, x);
-        }
-    }
-    Ok(())
-}
-
 /// Evaluates `dst[r] = dot(W[expert, r, ..], x)` directly from a native
 /// `NVFP4` or `MXFP8` stacked expert payload, decoding each block in `f32`
 /// without materializing a decoded weight buffer.
@@ -193,8 +135,6 @@ pub(crate) fn native_expert_matmat_rows(
     cols: usize,
     x: &[f32],
     n_tok: usize,
-    x_even: &mut [f32],
-    x_odd: &mut [f32],
     decoded: &mut [f32],
 ) {
     if rows_out == 0 || cols == 0 || n_tok == 0 {
@@ -207,9 +147,9 @@ pub(crate) fn native_expert_matmat_rows(
             // SAFETY: runtime check confirmed AVX2 and FMA support.
             unsafe {
                 match format {
-                    ExpertFormat::NvFp4 => nvfp4_matmat_rows_avx2(
-                        dst, codes, scales, factor, rows_out, cols, x, n_tok, x_even, x_odd,
-                    ),
+                    ExpertFormat::NvFp4 => {
+                        nvfp4_matmat_rows_avx2(dst, codes, scales, factor, rows_out, cols, x, n_tok)
+                    }
                     ExpertFormat::MxFp8 => {
                         mxfp8_matmat_rows_avx2(dst, codes, scales, rows_out, cols, x, n_tok);
                     }
@@ -218,7 +158,6 @@ pub(crate) fn native_expert_matmat_rows(
             return;
         }
     }
-    let _ = (x_even, x_odd);
     let (packed_cols, scale_cols) = match format {
         ExpertFormat::NvFp4 => (cols / 2, cols / 16),
         ExpertFormat::MxFp8 => (cols, cols / 32),

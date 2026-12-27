@@ -929,8 +929,6 @@ pub(crate) fn run_moe_native_grouped(
     }
     struct NativeGroupScratch {
         x: Vec<f32>,
-        x_even: Vec<f32>,
-        x_odd: Vec<f32>,
         gate_up: Vec<f32>,
         act: Vec<f32>,
         decoded: Vec<f32>,
@@ -942,8 +940,6 @@ pub(crate) fn run_moe_native_grouped(
     work.into_par_iter().try_for_each_init(
         || NativeGroupScratch {
             x: Vec::new(),
-            x_even: Vec::new(),
-            x_odd: Vec::new(),
             gate_up: Vec::new(),
             act: Vec::new(),
             decoded: vec![0.0f32; hidden.max(width)],
@@ -970,11 +966,6 @@ pub(crate) fn run_moe_native_grouped(
             if buf.act.len() < rows * width {
                 buf.act.resize(rows * width, 0.0);
             }
-            let max_half = (rows * hidden.max(width)) / 2 + 16;
-            if buf.x_even.len() < max_half {
-                buf.x_even.resize(max_half, 0.0);
-                buf.x_odd.resize(max_half, 0.0);
-            }
             native_expert_matmat_rows(
                 gate_up.layout.format,
                 &mut buf.gate_up[..rows * gu_rows],
@@ -985,8 +976,6 @@ pub(crate) fn run_moe_native_grouped(
                 hidden,
                 &buf.x[..rows * hidden],
                 rows,
-                &mut buf.x_even,
-                &mut buf.x_odd,
                 &mut buf.decoded,
             );
             activate_stacked_gate_up(
@@ -1007,8 +996,6 @@ pub(crate) fn run_moe_native_grouped(
                 width,
                 &buf.act[..rows * width],
                 rows,
-                &mut buf.x_even,
-                &mut buf.x_odd,
                 &mut buf.decoded,
             );
             Ok(())

@@ -9,45 +9,34 @@ use crate::runtime::{
     GateActivation, LoadedVec, MoEActivation, MoEExperts, MoELayer, StackedMat, TraceSink, Weight,
 };
 
-/// The routed block's activation is a pure per-unit map, so the threaded
-/// pass over the slots must land on the same bits the serial one does.
-/// `ACTIVATION_MIN_PARALLEL` splits the two paths, so the sizes straddle it.
+/// Each slot's routed activation is a pure per-unit map over the gate and up
+/// halves regardless of row layout.
 #[test]
-fn activate_slots_matches_the_per_unit_formula() {
+fn activate_single_slot_matches_the_per_unit_formula() {
     let activation = MoEActivation::SoftcappedSwiglu {
         gate_cap: 4.0,
         up_cap: 25.0,
     };
-    for units in [
-        1usize,
-        7,
-        ACTIVATION_MIN_PARALLEL - 1,
-        ACTIVATION_MIN_PARALLEL,
-        ACTIVATION_MIN_PARALLEL + 61,
-    ] {
-        for (width, rows) in [1usize, units].into_iter().flat_map(|width| {
-            [
-                crate::runtime::StackedRows::Interleaved,
-                crate::runtime::StackedRows::Halves,
-            ]
-            .map(|rows| (width, rows))
-        }) {
-            let gate_up: Vec<f32> = (0..2 * units)
+    for width in [1usize, 7, 128, 1024] {
+        for rows in [
+            crate::runtime::StackedRows::Interleaved,
+            crate::runtime::StackedRows::Halves,
+        ] {
+            let gate_up: Vec<f32> = (0..2 * width)
                 .map(|index| ((index % 37) as f32 * 0.21 - 3.1).sin() * 6.0)
                 .collect();
-            let want: Vec<f32> = (0..units)
+            let want: Vec<f32> = (0..width)
                 .map(|unit| {
-                    let base = unit / width * 2 * width;
-                    let (gate, up) = rows.gate_up_index(unit % width, width);
-                    activated(gate_up[base + gate], gate_up[base + up], activation)
+                    let (gate, up) = rows.gate_up_index(unit, width);
+                    activated(gate_up[gate], gate_up[up], activation)
                 })
                 .collect();
-            let mut act = vec![0.0f32; units];
-            activate_slots(&mut act, &gate_up, width, rows, activation);
+            let mut act = vec![0.0f32; width];
+            activate_single_slot(&mut act, &gate_up, width, rows, activation);
             assert_eq!(
                 act.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                "{units} units in slots of {width}, {rows:?} rows"
+                "{width} units, {rows:?} rows"
             );
         }
     }
