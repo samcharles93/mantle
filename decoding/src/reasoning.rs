@@ -56,6 +56,7 @@ impl ThinkTags {
         match arch.trim().to_ascii_lowercase().as_str() {
             "inkling2_loop" | "inkling2" => Self::new("<|content_thinking|>", "<|end_message|>"),
             "gemma4" => Self::new("<|channel>thought", "<channel|>"),
+            "muse_glimmer" | "muse_glimmer_text" => Self::new(" to=self<|message|>", "<|eom|>"),
             _ => Self::chatml(),
         }
     }

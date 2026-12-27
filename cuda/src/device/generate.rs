@@ -52,10 +52,11 @@ impl DeviceModel {
         }
 
         let keep_vocab = self.output_vocab_len();
-        let embed_norm = self
-            .looped
-            .as_deref()
-            .and_then(super::looped::DeviceLooped::embedding_norm_buf);
+        let embed_norm = self.embedding_norm.as_ref().or_else(|| {
+            self.looped
+                .as_deref()
+                .and_then(super::looped::DeviceLooped::embedding_norm_buf)
+        });
         let draft_res = mtp.draft_block(
             &self.cuda,
             &self.blas,

@@ -24,6 +24,9 @@ const REASONING_TOKENS: &[&str] = &[
 
 const GEMMA4_THINK_OPEN: &str = "<|channel>thought";
 const GEMMA4_THINK_CLOSE: &str = "<channel|>";
+const GLIMMER_SELF_TAG: &str = "<|start|>assistant to=self<|message|>";
+const GLIMMER_THINK_OPEN: &str = " to=self<|message|>";
+const GLIMMER_THINK_CLOSE: &str = "<|eom|>";
 
 /// Reads the framing tokens and the reasoning block from a template source.
 ///
@@ -31,6 +34,23 @@ const GEMMA4_THINK_CLOSE: &str = "<channel|>";
 pub fn display_tags(template: &str) -> DisplayTags {
     if template.len() > crate::template::jinja::MAX_TEMPLATE_BYTES {
         return DisplayTags::default();
+    }
+    if template.contains(GLIMMER_SELF_TAG) && template.contains(GLIMMER_THINK_CLOSE) {
+        return DisplayTags {
+            thinking_open: Some(GLIMMER_THINK_OPEN.to_string()),
+            thinking_close: Some(GLIMMER_THINK_CLOSE.to_string()),
+            framing: vec![
+                "<|start|>assistant to=user<|message|>".to_string(),
+                "<|start|>assistant to=commentary<|message|>".to_string(),
+                " to=user<|message|>".to_string(),
+                " to=commentary<|message|>".to_string(),
+                "<|start|>assistant".to_string(),
+                "<|eot|>".to_string(),
+                "<|eom|>".to_string(),
+                "<|start|>".to_string(),
+                "<|message|>".to_string(),
+            ],
+        };
     }
     let literals = quoted_angle_tokens(template);
     if literals.is_empty() {
@@ -459,5 +479,42 @@ café — prefix
         let tags = display_tags(template);
         assert!(tags.framing.iter().any(|t| t == "<|im_start|>"), "{tags:?}");
         assert!(tags.framing.iter().any(|t| t == "<|im_end|>"), "{tags:?}");
+    }
+
+    #[test]
+    fn glimmer_self_and_user_channels_split_and_strip_cleanly() {
+        let tpl = concat!(
+            "{%- if reasoning -%}",
+            "{{- '<|start|>assistant to=self<|message|>' ~ reasoning ~ '<|eom|>' -}}",
+            "{%- endif -%}",
+            "{{- '<|start|>assistant to=user<|message|>' ~ body ~ '<|eot|>' -}}",
+            "{%- if add_generation_prompt -%}{{- '<|start|>assistant' -}}{%- endif -%}"
+        );
+        let tags = display_tags(tpl);
+        assert_eq!(tags.thinking_open.as_deref(), Some(" to=self<|message|>"));
+        assert_eq!(tags.thinking_close.as_deref(), Some("<|eom|>"));
+
+        let mut splitter = mantle_decoding::reasoning::Splitter::with_tags(
+            mantle_decoding::reasoning::ThinkTags::new(
+                tags.thinking_open.unwrap(),
+                tags.thinking_close.unwrap(),
+            ),
+        );
+        let stream = " to=self<|message|>plan step 1<|eom|><|start|>assistant to=user<|message|>Hello world!<|eot|>";
+        let mut content = String::new();
+        for delta in splitter.push(stream).into_iter().chain(splitter.flush()) {
+            if delta.kind == mantle_decoding::reasoning::DeltaKind::Content {
+                content.push_str(&delta.text);
+            }
+        }
+        // The CLI strips framing tokens while streaming; the template only has
+        // to name every token that frames the visible answer.
+        let mut framing = tags.framing.clone();
+        framing.sort_by_key(|f| std::cmp::Reverse(f.len()));
+        for token in &framing {
+            content = content.replace(token.as_str(), "");
+        }
+        assert_eq!(splitter.result().reasoning, "plan step 1");
+        assert_eq!(content, "Hello world!");
     }
 }

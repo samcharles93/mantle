@@ -72,6 +72,10 @@ const VISION_PREFIXES: &[&str] = &[
     "visual.",
     "model.vision_tower.",
     "vision_tower.",
+    "model.vision_adapter.",
+    "vision_adapter.",
+    "model.vision_projection.",
+    "vision_projection.",
     "model.vision_model.",
     "vision_model.",
     "model.multi_modal_projector.",
@@ -497,6 +501,14 @@ mod tests {
             &[64, 64],
         );
         assert_eq!(projector.role, TensorRole::VisionTower);
+        for glimmer_vis in [
+            "model.vision_adapter.fc1.weight",
+            "model.vision_projection.weight",
+        ] {
+            let cls = classify_tensor_role_shape(None, None, glimmer_vis, &[64, 64]);
+            assert_eq!(cls.role, TensorRole::VisionTower, "{glimmer_vis}");
+            assert_eq!(cls.default_action, RoleAction::DefaultKeep, "{glimmer_vis}");
+        }
     }
 
     #[test]

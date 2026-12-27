@@ -68,18 +68,19 @@ use crate::{
     Blas, Cuda, CudaError, DeviceBuffer, Fp4ChunkStaging, GemmShape, Int8Decode, PrefillBias,
     Q8ChunkStaging, QkPrep, QkSide, QsaCompressBatchArgs, QuantActivation, QuantTarget,
     ResidualRmsNorm, SigmaBlockAttnArgs, SigmaPrefixKv, TableFormat, add_bias_rows, add_vectors,
-    add_vectors_n, apply_mrope_rows, apply_rope_rows, attention_batch_fp4_biased,
-    attention_inner_f16_cache, attention_inner_f16_cache_batch, attention_inner_mixed_cache,
-    attention_inner_mixed_cache_batch, attention_prefill_f16, attention_prefill_f16_supported,
-    attention_prefill_fp4, attention_prefill_fp4_ring, attention_prefill_q8,
-    attention_prefill_q8_ring, attn_gate_scale, convert_f32_to_bf16_n, copy_strided_rows,
-    deltanet_conv_silu_batch, deltanet_conv_silu_decode_batch_ptrs, deltanet_decode_batch_ptrs,
-    deltanet_prefill_batch, deltanet_prefill_chunked, deltanet_step_gated_quant_batch_ptrs,
-    hadamard_heads, logit_softcap, qsa_compress_blocks_batch, qsa_prep_queries_batch,
-    qsa_update_tail_batch, quant_batch_mma_supported, quant_matvec_cached_batch,
-    quant_matvec_cached_batch_mma_hilo, quant_matvec_k4_batch, quant_matvec_k4_batch_mma_hilo,
-    quant_matvec_k4_gate_up_act_batch_mma, quant_matvec_k6_batch, quant_matvec_k6_batch_mma_hilo,
-    quant_matvec_q4_batch, quant_matvec_q4_batch_mma_hilo, quant_matvec_q4_gate_up_act_batch_mma,
+    add_vectors_n, apply_mrope_rows, apply_rope_rows, aq_matvec_batch_raw,
+    attention_batch_fp4_biased, attention_inner_f16_cache, attention_inner_f16_cache_batch,
+    attention_inner_mixed_cache, attention_inner_mixed_cache_batch, attention_prefill_f16,
+    attention_prefill_f16_supported, attention_prefill_fp4, attention_prefill_fp4_ring,
+    attention_prefill_q8, attention_prefill_q8_ring, attn_gate_scale, convert_f32_to_bf16_n,
+    copy_strided_rows, deltanet_conv_silu_batch, deltanet_conv_silu_decode_batch_ptrs,
+    deltanet_decode_batch_ptrs, deltanet_prefill_batch, deltanet_prefill_chunked,
+    deltanet_step_gated_quant_batch_ptrs, hadamard_heads, logit_softcap, qsa_compress_blocks_batch,
+    qsa_prep_queries_batch, qsa_update_tail_batch, quant_batch_mma_supported,
+    quant_decode_quantize_x_batch, quant_matvec_cached_batch, quant_matvec_cached_batch_mma_hilo,
+    quant_matvec_k4_batch, quant_matvec_k4_batch_mma_hilo, quant_matvec_k4_gate_up_act_batch_mma,
+    quant_matvec_k6_batch, quant_matvec_k6_batch_mma_hilo, quant_matvec_q4_batch,
+    quant_matvec_q4_batch_mma_hilo, quant_matvec_q4_gate_up_act_batch_mma,
     quant_matvec_table_batch, quant_matvec_table_batch_mma_hilo,
     quant_matvec_table_gate_up_act_batch_mma, quant_reuse_next, repeat_streams_rows, rmsnorm,
     rmsnorm_gated_heads, rmsnorm_gated_heads_quant_opt, rmsnorm_rows, round_bf16_n, scale_add,
@@ -148,6 +149,7 @@ fn prefill_quant_ready(
                 | ResidentLayout::RawK4 { .. }
                 | ResidentLayout::RawK6 { .. }
                 | ResidentLayout::RawQ4 { .. }
+                | ResidentLayout::RawAq4 { .. }
                 | ResidentLayout::RawTable {
                     format: TableFormat::Nq4 { .. } | TableFormat::Tq { .. },
                     ..
@@ -1737,9 +1739,11 @@ impl DeviceModel {
             specache,
             scratch,
             embedding,
+            embedding_norm,
             per_layer,
             dims,
             rms_epsilon,
+            post_norm_eps,
             embedding_multiplier,
             mu_p_scale,
             residual_scale,
@@ -1761,12 +1765,22 @@ impl DeviceModel {
             CudaBatchTarget::Decode { .. } => 0,
         };
         let eps = *rms_epsilon;
+        let post_eps = *post_norm_eps;
         let gemm = Gemm::new(cuda, blas, *mma_terms);
 
         let _chunk = nvtx_range!("prefill chunk [{n} tokens at {start_pos}]");
         if let BatchInput::Tokens { tokens, embeds } = input {
-            // Embeddings: gathered and scaled on the host, one upload.
+            // Embeddings: gathered on the host, one upload. An embedding norm
+            // runs on the device after the upload and before the scales, the
+            // order the CPU path applies them in.
             let embed_range = span!(cuda, Op::Embed, Cost::traffic(0), "embed [{n}x{hidden}]");
+            let device_norm = embedding_norm.as_ref();
+            if device_norm.is_some() && embeds.is_some_and(|rows| rows.iter().any(Option::is_some))
+            {
+                return Err(unsupported(
+                    "embedding norm with caller-supplied embedding rows",
+                ));
+            }
             let mut host = vec![0.0f32; n * hidden];
             let mut row = Vec::new();
             for (index, &token) in tokens.iter().enumerate() {
@@ -1774,6 +1788,10 @@ impl DeviceModel {
                     row.clone_from(input_row);
                 } else {
                     host_embedding_row(embedding, token, &mut row)?;
+                }
+                if device_norm.is_some() {
+                    host[index * hidden..(index + 1) * hidden].copy_from_slice(&row);
+                    continue;
                 }
                 if *embedding_multiplier != 0.0 && *embedding_multiplier != 1.0 {
                     for value in &mut row {
@@ -1788,6 +1806,16 @@ impl DeviceModel {
                 host[index * hidden..(index + 1) * hidden].copy_from_slice(&row);
             }
             batch.x.upload_f32_at(cuda, 0, &host)?;
+            if let Some(norm) = device_norm {
+                rmsnorm_rows(cuda, &mut batch.normed, &batch.x, norm, eps, hidden, n)?;
+                copy_d2d(cuda, &batch.x, 0, &batch.normed, 0, n * hidden)?;
+                if *embedding_multiplier != 0.0 && *embedding_multiplier != 1.0 {
+                    scale_f32_in_place_n(cuda, &mut batch.x, *embedding_multiplier, n * hidden)?;
+                }
+                if *mu_p_scale != 1.0 {
+                    scale_f32_in_place_n(cuda, &mut batch.x, *mu_p_scale, n * hidden)?;
+                }
+            }
             drop(embed_range);
         }
         if let CudaBatchTarget::Decode { seqs } = &target {
@@ -2086,7 +2114,7 @@ impl DeviceModel {
                             round_x: layer.round_bf16,
                             round_norm: layer.round_bf16,
                         }
-                        .run_rows(cuda, n)?;
+                        .run_rows_with_post_eps(cuda, n, post_eps)?;
                         if q_ready {
                             batch.gemm.reuse.held =
                                 Some((batch.normed.address(), n, hidden, false));
@@ -2106,7 +2134,7 @@ impl DeviceModel {
                                 &mut batch.branch,
                                 &batch.proj,
                                 post,
-                                eps,
+                                post_eps,
                                 hidden,
                                 n,
                             )?;
@@ -2220,7 +2248,7 @@ impl DeviceModel {
                             round_x: false,
                             round_norm: false,
                         }
-                        .run_rows(cuda, n)?;
+                        .run_rows_with_post_eps(cuda, n, post_eps)?;
                         if q_ready {
                             batch.gemm.reuse.held =
                                 Some((batch.normed.address(), n, hidden, false));
@@ -2242,6 +2270,7 @@ impl DeviceModel {
                                 per_layer.as_ref(),
                                 index,
                                 eps,
+                                post_eps,
                             )?;
                         } else if let Some(post) = &layer.post_ffn_norm {
                             rmsnorm_rows(
@@ -2249,7 +2278,7 @@ impl DeviceModel {
                                 &mut batch.branch,
                                 &batch.down,
                                 post,
-                                eps,
+                                post_eps,
                                 hidden,
                                 n,
                             )?;
@@ -3260,6 +3289,37 @@ impl<'a> Gemm<'a> {
                     )?;
                 }
             }
+            ResidentLayout::RawAq4 {
+                blocks_per_row,
+                group,
+                form,
+            } => {
+                let scales = scales_of(weight)?;
+                let bias = weight
+                    .buffers
+                    .sub_scales
+                    .as_deref()
+                    .ok_or_else(|| shape(&weight.name, "aq4 matrix has no bias"))?;
+                if !skip_quantise {
+                    quant_decode_quantize_x_batch(self.cuda, xq, xsc, x, n, cols, blocks_per_row)?;
+                }
+                reuse.held = Some(key);
+                aq_matvec_batch_raw(
+                    self.cuda,
+                    primary,
+                    scales,
+                    bias,
+                    xq,
+                    xsc,
+                    out,
+                    rows,
+                    n,
+                    blocks_per_row,
+                    cols,
+                    group,
+                    form,
+                )?;
+            }
             ResidentLayout::RawK4 { blocks_per_row } | ResidentLayout::RawK6 { blocks_per_row } => {
                 let is_k6 = matches!(weight.layout, ResidentLayout::RawK6 { .. });
                 let super_scales = scales_of(weight)?;
@@ -3583,7 +3643,8 @@ impl<'a> Gemm<'a> {
             | ResidentLayout::RawQ4 { blocks_per_row }
             | ResidentLayout::RawTable { blocks_per_row, .. }
             | ResidentLayout::RawK4 { blocks_per_row }
-            | ResidentLayout::RawK6 { blocks_per_row } => blocks_per_row,
+            | ResidentLayout::RawK6 { blocks_per_row }
+            | ResidentLayout::RawAq4 { blocks_per_row, .. } => blocks_per_row,
             ResidentLayout::DenseF32 | ResidentLayout::DenseBf16 => return false,
         };
         self.hilo(
@@ -3816,6 +3877,7 @@ fn finish_rounded_layer(
     per_layer: Option<&DevicePerLayerInputs>,
     index: usize,
     eps: f32,
+    post_eps: f32,
 ) -> Result<(), DeviceError> {
     let cuda = gemm.cuda;
     let n = batch.n;
@@ -3835,7 +3897,7 @@ fn finish_rounded_layer(
     let wide = n * hidden;
 
     if let Some(post) = &layer.post_ffn_norm {
-        rmsnorm_rows(cuda, branch, down, post, eps, hidden, n)?;
+        rmsnorm_rows(cuda, branch, down, post, post_eps, hidden, n)?;
         round_bf16_n(cuda, branch, wide)?;
         add_vectors_n(cuda, x, branch, wide)?;
     } else {

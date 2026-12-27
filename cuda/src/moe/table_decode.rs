@@ -389,7 +389,6 @@ pub(crate) fn routed_table_ffn_inner(
         &scratch.weights,
         x_xq_ptr,
         x_xs_ptr,
-        &mut scratch.gate_up,
         &mut scratch.act_xq,
         &mut scratch.act_xs,
         out,
@@ -453,7 +452,6 @@ pub fn routed_table_ffn_prerouted(
         &scratch.weights,
         x_xq_ptr,
         x_xs_ptr,
-        &mut scratch.gate_up,
         &mut scratch.act_xq,
         &mut scratch.act_xs,
         out,
@@ -476,7 +474,6 @@ pub(super) fn routed_table_direct_steps(
     weights: &DeviceBuffer,
     x_xq_ptr: *const i8,
     x_xs_ptr: *const f32,
-    gate_up_buf: &mut DeviceBuffer,
     act_xq: &mut DeviceBuffer,
     act_xs: &mut DeviceBuffer,
     out: &mut DeviceBuffer,
@@ -504,7 +501,7 @@ pub(super) fn routed_table_direct_steps(
     let gu_hint = experts_layout.gate_up_format_hint();
     let down_rht64 = experts_layout.down_wants_rht64();
 
-    let (down, gu_layout) = match experts_layout {
+    let down = match experts_layout {
         TableExpertLayout::Separate { gate, up, down } => {
             if gate.wants_rht64() != up.wants_rht64() {
                 return Err(CudaError::invalid(
@@ -521,68 +518,41 @@ pub(super) fn routed_table_direct_steps(
             {
                 return Err(CudaError::invalid(op, "separate expert shape mismatch"));
             }
-            if down_rht64 {
-                check(
-                    unsafe {
-                        ffi::mantleCudaMoeTableGateUpDp4aBatch(
-                            gate.q.u8_const(op)?,
-                            gate.scales.u16_const(op)?,
-                            gate.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
-                            up.q.u8_const(op)?,
-                            up.scales.u16_const(op)?,
-                            up.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
-                            idx_ptr,
-                            x_xq_ptr,
-                            x_xs_ptr,
-                            gate_up_buf.f32_ptr(op)?,
-                            width_c,
-                            n_tokens_c,
-                            top_k_c,
-                            experts_c,
-                            hidden_c,
-                            x_bpr_c,
-                            gu_hint,
-                            cuda.stream,
-                        )
-                    },
-                    op,
-                )?;
-            } else {
-                // SAFETY: descriptors cover `[experts, width, hidden]` and
-                // `act_xq`/`act_xs` hold `n_tokens * top_k` slots on a live stream.
-                check(
-                    unsafe {
-                        ffi::mantleCudaMoeTableGateUpActQuantDp4a(
-                            gate.q.u8_const(op)?,
-                            gate.scales.u16_const(op)?,
-                            gate.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
-                            up.q.u8_const(op)?,
-                            up.scales.u16_const(op)?,
-                            up.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
-                            idx_ptr,
-                            x_xq_ptr,
-                            x_xs_ptr,
-                            act_xq.i8_ptr(op)?,
-                            act_xs.f32_ptr(op)?,
-                            width_c,
-                            n_tokens_c,
-                            top_k_c,
-                            experts_c,
-                            hidden_c,
-                            x_bpr_c,
-                            act_bpr_c,
-                            TableGateUpLayout::Halves as i32,
-                            activation.code(),
-                            gate_cap,
-                            up_cap,
-                            gu_hint,
-                            cuda.stream,
-                        )
-                    },
-                    op,
-                )?;
-            }
-            (down, TableGateUpLayout::Halves)
+            // SAFETY: descriptors cover `[experts, width, hidden]` and
+            // `act_xq`/`act_xs` hold `n_tokens * top_k` slots on a live stream.
+            check(
+                unsafe {
+                    ffi::mantleCudaMoeTableGateUpActQuantDp4a(
+                        gate.q.u8_const(op)?,
+                        gate.scales.u16_const(op)?,
+                        gate.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                        up.q.u8_const(op)?,
+                        up.scales.u16_const(op)?,
+                        up.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                        idx_ptr,
+                        x_xq_ptr,
+                        x_xs_ptr,
+                        act_xq.i8_ptr(op)?,
+                        act_xs.f32_ptr(op)?,
+                        width_c,
+                        n_tokens_c,
+                        top_k_c,
+                        experts_c,
+                        hidden_c,
+                        x_bpr_c,
+                        act_bpr_c,
+                        TableGateUpLayout::Halves as i32,
+                        activation.code(),
+                        gate_cap,
+                        up_cap,
+                        i32::from(down_rht64),
+                        gu_hint,
+                        cuda.stream,
+                    )
+                },
+                op,
+            )?;
+            down
         }
         TableExpertLayout::Stacked {
             gate_up,
@@ -595,99 +565,46 @@ pub(super) fn routed_table_direct_steps(
             {
                 return Err(CudaError::invalid(op, "stacked gate_up shape mismatch"));
             }
-            if down_rht64 {
-                let gu_rows_c = dim(op, "gate_up_rows", 2 * width)?;
-                check(
-                    unsafe {
-                        ffi::mantleCudaMoeTableGateUpDp4aBatch(
-                            gate_up.q.u8_const(op)?,
-                            gate_up.scales.u16_const(op)?,
-                            gate_up
-                                .desc
-                                .u8_const(op)?
-                                .cast::<ffi::QuantTableExpertDesc>(),
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            idx_ptr,
-                            x_xq_ptr,
-                            x_xs_ptr,
-                            gate_up_buf.f32_ptr(op)?,
-                            gu_rows_c,
-                            n_tokens_c,
-                            top_k_c,
-                            experts_c,
-                            hidden_c,
-                            x_bpr_c,
-                            gu_hint,
-                            cuda.stream,
-                        )
-                    },
-                    op,
-                )?;
-            } else {
-                // SAFETY: descriptors cover `[experts, 2 * width, hidden]` and
-                // `act_xq`/`act_xs` hold `n_tokens * top_k` slots on a live stream.
-                check(
-                    unsafe {
-                        ffi::mantleCudaMoeTableGateUpActQuantDp4a(
-                            gate_up.q.u8_const(op)?,
-                            gate_up.scales.u16_const(op)?,
-                            gate_up
-                                .desc
-                                .u8_const(op)?
-                                .cast::<ffi::QuantTableExpertDesc>(),
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            idx_ptr,
-                            x_xq_ptr,
-                            x_xs_ptr,
-                            act_xq.i8_ptr(op)?,
-                            act_xs.f32_ptr(op)?,
-                            width_c,
-                            n_tokens_c,
-                            top_k_c,
-                            experts_c,
-                            hidden_c,
-                            x_bpr_c,
-                            act_bpr_c,
-                            *layout as i32,
-                            activation.code(),
-                            gate_cap,
-                            up_cap,
-                            gu_hint,
-                            cuda.stream,
-                        )
-                    },
-                    op,
-                )?;
-            }
-            (down, *layout)
+            // SAFETY: descriptors cover `[experts, 2 * width, hidden]` and
+            // `act_xq`/`act_xs` hold `n_tokens * top_k` slots on a live stream.
+            check(
+                unsafe {
+                    ffi::mantleCudaMoeTableGateUpActQuantDp4a(
+                        gate_up.q.u8_const(op)?,
+                        gate_up.scales.u16_const(op)?,
+                        gate_up
+                            .desc
+                            .u8_const(op)?
+                            .cast::<ffi::QuantTableExpertDesc>(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        idx_ptr,
+                        x_xq_ptr,
+                        x_xs_ptr,
+                        act_xq.i8_ptr(op)?,
+                        act_xs.f32_ptr(op)?,
+                        width_c,
+                        n_tokens_c,
+                        top_k_c,
+                        experts_c,
+                        hidden_c,
+                        x_bpr_c,
+                        act_bpr_c,
+                        *layout as i32,
+                        activation.code(),
+                        gate_cap,
+                        up_cap,
+                        i32::from(down_rht64),
+                        gu_hint,
+                        cuda.stream,
+                    )
+                },
+                op,
+            )?;
+            down
         }
     };
-
-    if down_rht64 {
-        let total_slots_c = dim(op, "total_slots", n_tokens * top_k)?;
-        check(
-            unsafe {
-                ffi::mantleCudaMoeActQuantizeRht64(
-                    gate_up_buf.f32_const(op)?,
-                    act_xq.i8_ptr(op)?,
-                    act_xs.f32_ptr(op)?,
-                    width_c,
-                    act_bpr_c,
-                    total_slots_c,
-                    gu_layout as i32,
-                    activation.code(),
-                    gate_cap,
-                    up_cap,
-                    cuda.stream,
-                )
-            },
-            op,
-        )?;
-    }
 
     if let Some(join) = pending_join {
         join.join()?;

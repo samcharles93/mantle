@@ -122,8 +122,17 @@ pub(super) fn validate_supported_with(
             ));
         }
     } else {
-        if instance.embedding_norm.is_some() {
-            return Err(unsupported("embedding norm"));
+        if let Some(norm) = &instance.embedding_norm
+            && norm.len() != config.embedding_length
+        {
+            return Err(shape(
+                &norm.name,
+                format!(
+                    "embedding norm has {} elements, want {}",
+                    norm.len(),
+                    config.embedding_length
+                ),
+            ));
         }
         if instance.attention_residual_output_query.is_some() {
             return Err(unsupported("block-attention output residual query"));
@@ -879,9 +888,9 @@ pub(super) fn require_device_weight(weight: &Weight, name: &str) -> Result<(), D
         }
         | Weight::QuantRaw { name: tensor, mat } => match mat.dtype {
             ModelDType::Q4 | ModelDType::K4 | ModelDType::K6 | ModelDType::Q8 => Ok(()),
-            other if other.is_nq() || other.is_tq() || other.is_tc() => Ok(()),
+            other if other.is_nq() || other.is_tq() || other.is_tc() || other.is_aq() => Ok(()),
             other => Err(unsupported(format!(
-                "{tensor}: raw quantized dtype {other} is not q4, k4, k6, q8, nq4, tq or tc"
+                "{tensor}: raw quantized dtype {other} is not q4, k4, k6, q8, nq4, tq, tc or aq"
             ))),
         },
     }

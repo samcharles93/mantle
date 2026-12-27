@@ -427,9 +427,6 @@ fn missing_dense_ffn_weights_return_unsupported() {
 fn unsupported_instance_and_config_fields_are_rejected() {
     type Case = (&'static str, fn(&mut Instance));
     let cases: &[Case] = &[
-        ("embedding_norm", |i| {
-            i.embedding_norm = Some(ones_vec("embedding_norm", 16))
-        }),
         (
             "attention_residual_output_query without layer block_residual",
             |i| i.attention_residual_output_query = Some(ones_vec("attn_res_out", 16)),

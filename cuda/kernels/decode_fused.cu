@@ -116,8 +116,8 @@ __global__ void df_residual_rmsnorm_kernel(
     float *__restrict__ x, const float *__restrict__ branch,
     const float *__restrict__ post_w, const float *__restrict__ norm_w,
     float *__restrict__ out, int8_t *__restrict__ xq, float *__restrict__ xs,
-    int n, int quant_cols, float eps, float res_scale, int round_x,
-    int round_norm) {
+    int n, int quant_cols, float eps, float post_eps, float res_scale,
+    int round_x, int round_norm) {
   // The tree sum stages every thread (at most 256 here); the wide sum one
   // slot per warp and the total.
   __shared__ float red_post[Wide ? DF_WARP + 1 : 256];
@@ -150,7 +150,8 @@ __global__ void df_residual_rmsnorm_kernel(
         sum_sq += b[k] * b[k];
       const float total = Wide ? df_block_sum_wide(sum_sq, red_post)
                                : df_block_sum(sum_sq, red_post);
-      const float branch_scale = rsqrtf(total / float(n) + eps);
+      const float branch_eps = post_eps > 0.0f ? post_eps : eps;
+      const float branch_scale = rsqrtf(total / float(n) + branch_eps);
 #pragma unroll
       for (int k = 0; k < K; ++k) {
         const int i = tid + k * blockDim.x;
@@ -562,7 +563,7 @@ extern "C" {
 int mantleCudaDecodeResidualRmsNormRows(
     float *x, const float *branch, const float *post_w, const float *norm_w,
     float *out, int8_t *xq, float *xs, int n, int n_rows, int quant_cols,
-    float eps, float res_scale, int round_x, int round_norm,
+    float eps, float post_eps, float res_scale, int round_x, int round_norm,
     cudaStream_t stream) {
   if (!x || !norm_w || !out || n <= 0 || n_rows <= 0 ||
       (xq && (!xs || quant_cols <= 0 || quant_cols > n)))
@@ -580,16 +581,16 @@ int mantleCudaDecodeResidualRmsNormRows(
     if (wide)                                                                 \
       df_residual_rmsnorm_kernel<(K > 16 ? 16 : K), false, true>              \
           <<<1, threads, 0, stream>>>(x, branch, post_w, norm_w, out, xq, xs, \
-                                      n, quant_cols, eps, res_scale, round_x, \
-                                      round_norm);                            \
+                                      n, quant_cols, eps, post_eps,           \
+                                      res_scale, round_x, round_norm);        \
     else if (n_rows == 1)                                                     \
       df_residual_rmsnorm_kernel<K, false, false><<<1, threads, 0, stream>>>( \
           x, branch, post_w, norm_w, out, xq, xs, n, quant_cols, eps,         \
-          res_scale, round_x, round_norm);                                    \
+          post_eps, res_scale, round_x, round_norm);                          \
     else                                                                      \
       df_residual_rmsnorm_kernel<K, true, false><<<grid, threads, 0, stream>>>( \
           x, branch, post_w, norm_w, out, xq, xs, n, quant_cols, eps,         \
-          res_scale, round_x, round_norm);                                    \
+          post_eps, res_scale, round_x, round_norm);                          \
   } while (0)
   if (per_thread <= 1)
     DF_LAUNCH(1);
@@ -616,8 +617,8 @@ int mantleCudaDecodeResidualRmsNorm(
     float *out, int8_t *xq, float *xs, int n, int quant_cols, float eps,
     float res_scale, int round_x, int round_norm, cudaStream_t stream) {
   return mantleCudaDecodeResidualRmsNormRows(
-      x, branch, post_w, norm_w, out, xq, xs, n, 1, quant_cols, eps, res_scale,
-      round_x, round_norm, stream);
+      x, branch, post_w, norm_w, out, xq, xs, n, 1, quant_cols, eps, 0.0f,
+      res_scale, round_x, round_norm, stream);
 }
 
 int mantleCudaDecodeQkPrepRows(const float *q_in, const float *k_in,

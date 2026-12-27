@@ -21,6 +21,7 @@ pub(super) fn run_decoder_layers_inner(
     first: usize,
     dims: &Dims,
     rms_epsilon: f32,
+    post_norm_eps: f32,
     residual_scale: f32,
     lm_head_multiplier: f32,
     final_logit_softcap: f32,
@@ -127,6 +128,7 @@ pub(super) fn run_decoder_layers_inner(
                         rope_pos,
                         dims,
                         rms_epsilon,
+                        post_norm_eps,
                         residual_scale,
                         attn_logit_softcap,
                         int8_decode,
@@ -172,6 +174,7 @@ pub(super) fn run_decoder_layers_inner(
                         rope_pos,
                         dims,
                         rms_epsilon,
+                        post_norm_eps,
                         residual_scale,
                         attn_logit_softcap,
                         int8_decode,
@@ -218,6 +221,7 @@ pub(super) fn run_decoder_layers_inner(
                     rope_pos,
                     dims,
                     rms_epsilon,
+                    post_norm_eps,
                     residual_scale,
                     attn_logit_softcap,
                     int8_decode,
@@ -238,6 +242,7 @@ pub(super) fn run_decoder_layers_inner(
                         idx,
                         dims,
                         rms_epsilon,
+                        post_norm_eps,
                         int8_decode,
                         ffn_ready,
                         Some(graphs_ref),
@@ -279,6 +284,7 @@ pub(super) fn run_decoder_layers_inner(
                 rope_pos,
                 dims,
                 rms_epsilon,
+                post_norm_eps,
                 residual_scale,
                 attn_logit_softcap,
                 int8_decode,
@@ -303,6 +309,7 @@ pub(super) fn run_decoder_layers_inner(
                     index,
                     dims,
                     rms_epsilon,
+                    post_norm_eps,
                     int8_decode,
                     ffn_ready,
                     graphs.as_deref_mut(),
@@ -362,7 +369,7 @@ pub(super) fn run_decoder_layers_inner(
                         round_x: false,
                         round_norm: false,
                     }
-                    .run(cuda)?;
+                    .run_with_post_eps(cuda, post_norm_eps)?;
                     attn_norm_done = true;
                 } else {
                     let _n = span!(
@@ -373,7 +380,7 @@ pub(super) fn run_decoder_layers_inner(
                         dims.hidden
                     );
                     if let Some(post) = &layer.post_ffn_norm {
-                        rmsnorm(cuda, &mut scratch.norm, &scratch.proj, post, rms_epsilon)?;
+                        rmsnorm(cuda, &mut scratch.norm, &scratch.proj, post, post_norm_eps)?;
                         residual(cuda, &mut scratch.x, &mut scratch.norm, residual_scale)?;
                     } else {
                         residual(cuda, &mut scratch.x, &mut scratch.proj, residual_scale)?;
@@ -433,7 +440,7 @@ pub(super) fn run_decoder_layers_inner(
             round_x: false,
             round_norm: false,
         }
-        .run(cuda)?;
+        .run_with_post_eps(cuda, post_norm_eps)?;
         lm_ready
     };
 
@@ -463,6 +470,7 @@ fn run_single_layer_pre_ffn(
     rope_pos: usize,
     dims: &Dims,
     rms_epsilon: f32,
+    post_norm_eps: f32,
     residual_scale: f32,
     attn_logit_softcap: f32,
     int8_decode: Int8Decode,
@@ -509,7 +517,7 @@ fn run_single_layer_pre_ffn(
             round_x: false,
             round_norm: false,
         }
-        .run(cuda)?;
+        .run_with_post_eps(cuda, post_norm_eps)?;
     }
     let attn_ready = ready.take();
 
@@ -595,7 +603,7 @@ fn run_single_layer_pre_ffn(
         round_x: layer.round_bf16,
         round_norm: layer.round_bf16,
     }
-    .run(cuda)?;
+    .run_with_post_eps(cuda, post_norm_eps)?;
     drop(_n);
     drop(_p);
     Ok(ffn_ready)
@@ -691,6 +699,7 @@ fn run_single_layer_segment(
     rope_pos: usize,
     dims: &Dims,
     rms_epsilon: f32,
+    post_norm_eps: f32,
     residual_scale: f32,
     attn_logit_softcap: f32,
     int8_decode: Int8Decode,
@@ -718,6 +727,7 @@ fn run_single_layer_segment(
             rope_pos,
             dims,
             rms_epsilon,
+            post_norm_eps,
             residual_scale,
             attn_logit_softcap,
             int8_decode,
@@ -762,7 +772,7 @@ fn run_single_layer_segment(
                 round_x: false,
                 round_norm: false,
             }
-            .run(cuda)?;
+            .run_with_post_eps(cuda, post_norm_eps)?;
             attn_norm_done = true;
         }
     }
@@ -875,6 +885,7 @@ pub(super) fn quantised_width(weight: &Resident) -> Option<usize> {
         .map(|(_, _, bpr)| bpr)
         .or_else(|| weight.raw_k4().map(|(_, _, _, bpr)| bpr))
         .or_else(|| weight.raw_k6().map(|(_, _, _, bpr)| bpr))
+        .or_else(|| weight.raw_aq4().map(|(_, _, _, bpr, _, _)| bpr))
         .or_else(|| {
             weight
                 .raw_table()
@@ -882,6 +893,19 @@ pub(super) fn quantised_width(weight: &Resident) -> Option<usize> {
                 .map(|(_, _, bpr, _)| bpr)
         })?;
     (bpr == weight.cols.div_ceil(32)).then_some(weight.cols)
+}
+
+fn shared_ffn_quantised_width(shared: &DeviceSharedFfn) -> Option<usize> {
+    let w = quantised_width(&shared.up)?;
+    let up_rht = shared
+        .up
+        .raw_table()
+        .is_some_and(|(_, _, _, f)| f.wants_rht64());
+    let gate_rht = shared
+        .gate
+        .raw_table()
+        .is_some_and(|(_, _, _, f)| f.wants_rht64());
+    (!up_rht && !gate_rht && quantised_width(&shared.gate) == Some(w)).then_some(w)
 }
 
 /// Width a norm should quantize for the attention block of `layer`, when the
@@ -912,23 +936,19 @@ pub(super) fn ffn_quantised_width(layer: &DeviceLayer, mode: Int8Decode) -> Opti
         DeviceFfn::Dense(dense) => quantised_width(&dense.up),
         DeviceFfn::DeviceRouted(routed) => match routed.as_ref() {
             DeviceRoutedFfn::Table(table) => {
-                (!table.experts.gate_up_wants_rht64()).then(|| table.experts.hidden())
+                if !table.experts.gate_up_wants_rht64() {
+                    Some(table.experts.hidden())
+                } else {
+                    table.shared.as_ref().and_then(shared_ffn_quantised_width)
+                }
             }
             DeviceRoutedFfn::Native(_) => None,
         },
         DeviceFfn::HostRouted(host) => {
-            let shared_wants = host.gpu_shared.as_ref().and_then(|shared| {
-                let w = quantised_width(&shared.up)?;
-                let up_rht = shared
-                    .up
-                    .raw_table()
-                    .is_some_and(|(_, _, _, f)| f.wants_rht64());
-                let gate_rht = shared
-                    .gate
-                    .raw_table()
-                    .is_some_and(|(_, _, _, f)| f.wants_rht64());
-                (!up_rht && !gate_rht && quantised_width(&shared.gate) == Some(w)).then_some(w)
-            });
+            let shared_wants = host
+                .gpu_shared
+                .as_ref()
+                .and_then(shared_ffn_quantised_width);
             let pool_wants = host.pool.as_ref().and_then(|pool| {
                 (!pool.table.layout().gate_up_wants_rht64()).then_some(host.hidden)
             });
@@ -1229,6 +1249,35 @@ pub(super) fn matvec_selected_ready(
             )?;
             return Ok(());
         }
+        if let Some((codes, scales, bias, blocks_per_row, group, form)) = weight.raw_aq4() {
+            quantise_x(
+                cuda,
+                ready,
+                x_quant,
+                x_scale,
+                x,
+                weight.cols,
+                blocks_per_row,
+            )?;
+            aq_matvec_multi_split(
+                cuda,
+                &mut [AqSegment {
+                    codes,
+                    scales,
+                    bias,
+                    y: out,
+                    rows: weight.rows,
+                }],
+                None,
+                x_quant,
+                x_scale,
+                weight.cols,
+                blocks_per_row,
+                group,
+                form,
+            )?;
+            return Ok(());
+        }
         if let Some((q, scales, blocks_per_row, format)) = weight.raw_table() {
             if format.wants_rht64() {
                 quant_decode_quantize_x_rht64(
@@ -1286,10 +1335,19 @@ fn dp4a_group_spec_min(
     let supported = pairs[0].0.cached_int8().is_some()
         || pairs[0].0.raw_k4().is_some()
         || pairs[0].0.raw_k6().is_some()
-        || pairs[0].0.raw_table().is_some();
+        || pairs[0].0.raw_table().is_some()
+        || pairs[0].0.raw_aq4().is_some();
     if !supported
         || !pairs.iter().all(|(w, _)| {
             w.cols == cols && w.layout.tag() == tag && w.layout.blocks_per_row() == Some(bpr)
+        })
+    {
+        return None;
+    }
+    if let Some((_, _, _, _, group0, form0)) = pairs[0].0.raw_aq4()
+        && !pairs.iter().all(|(w, _)| {
+            w.raw_aq4()
+                .is_some_and(|(_, _, _, _, g, f)| g == group0 && f == form0)
         })
     {
         return None;
@@ -1374,6 +1432,29 @@ fn try_dp4a_group_with_split(
             x_scale,
             cols,
             bpr,
+        )?;
+    } else if let Some((_, _, _, _, group, form)) = pairs[0].0.raw_aq4() {
+        let mut segments = Vec::with_capacity(pairs.len());
+        for (w, y) in pairs.iter_mut() {
+            let (codes, scales, bias, _, _, _) = w.raw_aq4().expect("checked above");
+            segments.push(AqSegment {
+                codes,
+                scales,
+                bias,
+                y,
+                rows: w.rows,
+            });
+        }
+        aq_matvec_multi_split(
+            cuda,
+            &mut segments,
+            split_q_gate,
+            x_quant,
+            x_scale,
+            cols,
+            bpr,
+            group,
+            form,
         )?;
     } else {
         let mut segments = Vec::with_capacity(pairs.len());
@@ -1705,6 +1786,7 @@ pub(super) fn run_rounded_ffn_block(
     index: usize,
     dims: &Dims,
     eps: f32,
+    post_eps: f32,
     mode: Int8Decode,
     ready: Option<usize>,
     graphs: Option<&mut GraphCache>,
@@ -1721,7 +1803,7 @@ pub(super) fn run_rounded_ffn_block(
         "L{index} ffn_residual [1x{hidden}]"
     );
     if let Some(post) = &layer.post_ffn_norm {
-        rmsnorm(cuda, &mut scratch.norm, &scratch.proj, post, eps)?;
+        rmsnorm(cuda, &mut scratch.norm, &scratch.proj, post, post_eps)?;
         round_bf16_n(cuda, &mut scratch.norm, hidden)?;
         residual(cuda, &mut scratch.x, &mut scratch.norm, 1.0)?;
     } else {

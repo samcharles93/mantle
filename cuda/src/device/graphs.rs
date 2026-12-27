@@ -39,7 +39,8 @@ impl QuantGraphMatrix {
             | ResidentLayout::RawQ4 { .. }
             | ResidentLayout::RawK4 { .. }
             | ResidentLayout::RawK6 { .. }
-            | ResidentLayout::RawTable { .. } => {}
+            | ResidentLayout::RawTable { .. }
+            | ResidentLayout::RawAq4 { .. } => {}
             ResidentLayout::DenseBf16 | ResidentLayout::DenseF32 => return None,
         }
         let scales = weight.buffers.scales.as_deref()?;

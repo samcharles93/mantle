@@ -1203,7 +1203,7 @@ pub(crate) fn is_quantizable_dtype(dtype: DType) -> bool {
     matches!(
         dtype,
         DType::F32 | DType::F16 | DType::BF16 | DType::NVFP4 | DType::MXFP8
-    )
+    ) || dtype.is_aq()
 }
 
 // ---------------------------------------------------------------------------
@@ -1867,6 +1867,19 @@ pub(crate) fn read_tensor_f32(
                 .map_err(|source| QuantizeError::tensor_mcf(name, source))?;
             Ok(out)
         }
+        other if other.is_aq() => {
+            let shape_u64 = shape_as_u64(&info.shape);
+            let layout = mcf::aq_payload_layout_for(&shape_u64, other)
+                .map_err(|source| QuantizeError::tensor_mcf(name, source))?;
+            let rows = layout.rows as usize;
+            let cols = layout.cols as usize;
+            let mut out = vec![0.0f32; elements];
+            for r in 0..rows {
+                mcf::decode_aq_row(&raw, &layout, r, &mut out[r * cols..(r + 1) * cols])
+                    .map_err(|source| QuantizeError::tensor_mcf(name, source))?;
+            }
+            Ok(out)
+        }
         other => Err(QuantizeError::tensor(
             name,
             format!("tensor {name}: unsupported dtype {}", other.0),
@@ -2197,12 +2210,12 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<PathBuf, QuantizeError> {
         // `keep` copies the payload unchanged, for leave-one-out tests.
         let should_quantize = quantizable && is_quantizable_dtype(info.dtype) && !method.keep;
         // A coded tensor can only be carried over: coding it again would
-        // round the already-rounded values a second time. Native NVFP4 and
-        // MXFP8 experts may be re-quantized, or carried over with any
-        // existing QuantInfo record preserved.
-        let carried = if info.dtype.requires_aligned64()
-            && !matches!(info.dtype, DType::NVFP4 | DType::MXFP8)
-        {
+        // round the already-rounded values a second time. Native NVFP4,
+        // MXFP8, and QAT aq4 weights may be re-quantized, or carried over
+        // with any existing QuantInfo record preserved.
+        let is_native_quant_source =
+            matches!(info.dtype, DType::NVFP4 | DType::MXFP8) || info.dtype.is_aq();
+        let carried = if info.dtype.requires_aligned64() && !is_native_quant_source {
             if !method.keep {
                 return Err(QuantizeError::tensor(
                     name,
@@ -2215,7 +2228,7 @@ fn run_quantize(opts: &QuantizeOptions) -> Result<PathBuf, QuantizeError> {
             Some(prior_quant.get(&source_position).copied().ok_or_else(|| {
                 QuantizeError::tensor(name, "quantized without a QuantInfo record")
             })?)
-        } else if matches!(info.dtype, DType::NVFP4 | DType::MXFP8) && !should_quantize {
+        } else if is_native_quant_source && !should_quantize {
             prior_quant.get(&source_position).copied()
         } else {
             None

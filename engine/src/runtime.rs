@@ -1890,6 +1890,9 @@ impl Instance {
             if let Some(ple) = layer.per_layer_input.as_mut() {
                 fixed.extend([&mut ple.input_gate, &mut ple.projection]);
             }
+            if let Some(ngram) = layer.ngram_embed.as_mut() {
+                out.extend([&mut ngram.key_proj, &mut ngram.value_proj]);
+            }
             if let Some(moe) = layer.parallel_moe.as_mut() {
                 out.push(&mut moe.router_proj);
                 for expert in &mut moe.experts {

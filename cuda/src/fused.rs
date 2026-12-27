@@ -54,6 +54,7 @@ unsafe extern "C" {
         n_rows: i32,
         quant_cols: i32,
         eps: f32,
+        post_eps: f32,
         res_scale: f32,
         round_x: i32,
         round_norm: i32,
@@ -218,12 +219,27 @@ pub struct ResidualRmsNorm<'a> {
 
 impl ResidualRmsNorm<'_> {
     pub fn run(self, cuda: &Cuda) -> Result<(), CudaError> {
-        self.run_rows(cuda, 1)
+        self.run_rows_with_post_eps(cuda, 1, 0.0)
+    }
+
+    pub fn run_with_post_eps(self, cuda: &Cuda, post_eps: f32) -> Result<(), CudaError> {
+        self.run_rows_with_post_eps(cuda, 1, post_eps)
     }
 
     /// Runs the fused residual-add + RMSNorm (+ optional activation quantize)
     /// over `rows` contiguous rows of width `self.n`.
     pub fn run_rows(self, cuda: &Cuda, rows: usize) -> Result<(), CudaError> {
+        self.run_rows_with_post_eps(cuda, rows, 0.0)
+    }
+
+    /// Runs [`Self::run_rows`] using `post_eps` for `post_weight` when positive
+    /// (falling back to `self.eps` when `post_eps <= 0.0`).
+    pub fn run_rows_with_post_eps(
+        self,
+        cuda: &Cuda,
+        rows: usize,
+        post_eps: f32,
+    ) -> Result<(), CudaError> {
         const OP: &str = "mantleCudaDecodeResidualRmsNormRows";
         let n = self.n;
         let n_cuda = dim(OP, "n", n)?;
@@ -266,6 +282,7 @@ impl ResidualRmsNorm<'_> {
                     rows_cuda,
                     quant_cols,
                     self.eps,
+                    post_eps,
                     self.scale,
                     i32::from(self.round_x),
                     i32::from(self.round_norm),

@@ -26,6 +26,13 @@ pub(super) enum ResidentLayout {
         blocks_per_row: usize,
         format: TableFormat,
     },
+    /// A raw asymmetric 4-bit payload (`aq4-256`, `aq4m-32`): f16 group scales,
+    /// f16 group biases (stored in `sub_scales`), and 16-byte packed blocks.
+    RawAq4 {
+        blocks_per_row: usize,
+        group: usize,
+        form: mcf::AqForm,
+    },
 }
 
 impl ResidentLayout {
@@ -39,6 +46,14 @@ impl ResidentLayout {
             Self::RawK6 { .. } => 8,
             Self::RawTable { format, .. } if format.wants_rht64() => 7,
             Self::RawTable { .. } => 6,
+            Self::RawAq4 {
+                form: mcf::AqForm::Offset,
+                ..
+            } => 9,
+            Self::RawAq4 {
+                form: mcf::AqForm::Min,
+                ..
+            } => 10,
         }
     }
 
@@ -48,7 +63,8 @@ impl ResidentLayout {
             | Self::RawQ4 { blocks_per_row }
             | Self::RawK4 { blocks_per_row }
             | Self::RawK6 { blocks_per_row }
-            | Self::RawTable { blocks_per_row, .. } => Some(blocks_per_row),
+            | Self::RawTable { blocks_per_row, .. }
+            | Self::RawAq4 { blocks_per_row, .. } => Some(blocks_per_row),
             _ => None,
         }
     }
@@ -145,6 +161,37 @@ impl Resident {
             } => {
                 let scales = self.buffers.scales.as_deref()?;
                 Some((&self.buffers.primary, scales, blocks_per_row, format))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn raw_aq4(
+        &self,
+    ) -> Option<(
+        &DeviceBuffer,
+        &DeviceBuffer,
+        &DeviceBuffer,
+        usize,
+        usize,
+        mcf::AqForm,
+    )> {
+        match self.layout {
+            ResidentLayout::RawAq4 {
+                blocks_per_row,
+                group,
+                form,
+            } => {
+                let scales = self.buffers.scales.as_deref()?;
+                let bias = self.buffers.sub_scales.as_deref()?;
+                Some((
+                    &self.buffers.primary,
+                    scales,
+                    bias,
+                    blocks_per_row,
+                    group,
+                    form,
+                ))
             }
             _ => None,
         }
@@ -335,6 +382,35 @@ impl Resident {
                     self.cols,
                 )?;
             }
+            ResidentLayout::RawAq4 {
+                blocks_per_row,
+                group,
+                form,
+            } => {
+                let scales = self
+                    .buffers
+                    .scales
+                    .as_ref()
+                    .ok_or_else(|| shape(&self.name, "aq4 matrix has no scales"))?;
+                let bias = self
+                    .buffers
+                    .sub_scales
+                    .as_ref()
+                    .ok_or_else(|| shape(&self.name, "aq4 matrix has no bias"))?;
+                aq_matvec_f32(
+                    cuda,
+                    &self.buffers.primary,
+                    scales,
+                    bias,
+                    x,
+                    out,
+                    self.rows,
+                    blocks_per_row,
+                    self.cols,
+                    group,
+                    form,
+                )?;
+            }
         }
         Ok(())
     }
@@ -351,12 +427,12 @@ pub(super) fn embedding_format(table: &Resident) -> Result<(EmbeddingFormat, usi
         }
         ResidentLayout::RawK4 { blocks_per_row } => Ok((EmbeddingFormat::K4, blocks_per_row)),
         ResidentLayout::RawK6 { blocks_per_row } => Ok((EmbeddingFormat::K6, blocks_per_row)),
-        ResidentLayout::RawQ4 { .. } | ResidentLayout::RawTable { .. } => {
-            Err(unsupported(format!(
-                "{}: no device row decoder for this embedding layout",
-                table.name
-            )))
-        }
+        ResidentLayout::RawQ4 { .. }
+        | ResidentLayout::RawTable { .. }
+        | ResidentLayout::RawAq4 { .. } => Err(unsupported(format!(
+            "{}: no device row decoder for this embedding layout",
+            table.name
+        ))),
     }
 }
 
@@ -571,8 +647,15 @@ pub(super) fn upload_weight(
                 scales.upload_bytes(cuda, regions.scales)?;
                 let sub_scales = match regions.sub {
                     Some(sub) => {
-                        let buffer = cuda.alloc_u8(sub.len())?;
-                        buffer.upload_u8(cuda, sub)?;
+                        let buffer = if matches!(layout, ResidentLayout::RawAq4 { .. }) {
+                            let buf = cuda.alloc_f16(sub.len() / 2)?;
+                            buf.upload_bytes(cuda, sub)?;
+                            buf
+                        } else {
+                            let buf = cuda.alloc_u8(sub.len())?;
+                            buf.upload_u8(cuda, sub)?;
+                            buf
+                        };
                         Some(Rc::new(buffer))
                     }
                     None => None,
@@ -674,6 +757,31 @@ pub(super) fn raw_quant_residency(
                 data_bytes
                     .checked_add(scale_bytes)
                     .ok_or_else(|| quant_error(weight.name(), "table size overflows"))?,
+            ))
+        }
+        dtype if dtype.is_aq() => {
+            let (form, group_u32) = mcf::aq_params(dtype)
+                .ok_or_else(|| quant_error(weight.name(), "dtype has no aq parameters"))?;
+            let group = group_u32 as usize;
+            let scale_bytes = mat
+                .rows
+                .checked_mul(mat.cols.div_ceil(group))
+                .and_then(|groups| groups.checked_mul(2))
+                .ok_or_else(|| quant_error(weight.name(), "aq scale size overflows"))?;
+            let data_bytes = total_blocks
+                .checked_mul(16)
+                .ok_or_else(|| quant_error(weight.name(), "aq data size overflows"))?;
+            let total = scale_bytes
+                .checked_mul(2)
+                .and_then(|v| v.checked_add(data_bytes))
+                .ok_or_else(|| quant_error(weight.name(), "aq size overflows"))?;
+            Ok((
+                ResidentLayout::RawAq4 {
+                    blocks_per_row,
+                    group,
+                    form,
+                },
+                total,
             ))
         }
         ModelDType::Q8 => {
@@ -849,6 +957,37 @@ pub(super) fn raw_quant_regions<'a>(
                     data: &raw[data_off..end],
                     scales: &raw[..super_bytes],
                     sub: Some(&raw[sub_off..sub_end]),
+                },
+            ))
+        }
+        ResidentLayout::RawAq4 { group, .. } => {
+            let scale_bytes = mat
+                .rows
+                .checked_mul(mat.cols.div_ceil(group))
+                .and_then(|groups| groups.checked_mul(2))
+                .ok_or_else(|| quant_error(weight.name(), "aq scale size overflows"))?;
+            let bias_off = align64(scale_bytes)
+                .ok_or_else(|| quant_error(weight.name(), "aq layout overflows"))?;
+            let bias_end = bias_off
+                .checked_add(scale_bytes)
+                .ok_or_else(|| quant_error(weight.name(), "aq layout overflows"))?;
+            let data_off = align64(bias_end)
+                .ok_or_else(|| quant_error(weight.name(), "aq layout overflows"))?;
+            let end = data_off
+                .checked_add(data_bytes)
+                .ok_or_else(|| quant_error(weight.name(), "aq layout overflows"))?;
+            if end > raw.len() || bias_end > raw.len() {
+                return Err(quant_error(
+                    weight.name(),
+                    format!("aq payload {} bytes, layout needs {end}", raw.len()),
+                ));
+            }
+            Ok((
+                layout,
+                RawRegions {
+                    data: &raw[data_off..end],
+                    scales: &raw[..scale_bytes],
+                    sub: Some(&raw[bias_off..bias_end]),
                 },
             ))
         }

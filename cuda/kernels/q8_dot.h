@@ -5,9 +5,41 @@
 
 #define QD_WARP 32
 #define QD_BLOCK 32
+#ifndef QD_MAX_SEGS
+#define QD_MAX_SEGS 6
+#endif
 // Blocks covered by one warp iteration: 16 blocks * 32B = 512B, and each of the
 // 32 lanes loads one aligned 16-byte half of a block.
 #define QD_BLOCKS_PER_STEP 16
+
+// Advances (seg, lrow) until `lrow` lies within segment `seg` (with the last
+// segment absorbing any tail). Shared across multi-segment decode kernels.
+template <typename SegArray>
+__device__ __forceinline__ void qd_seg_advance(const SegArray &sa, int &seg,
+                                               int &lrow) {
+  while (seg < sa.nSegs - 1 && lrow >= sa.seg[seg].rows) {
+    lrow -= sa.seg[seg].rows;
+    seg++;
+  }
+}
+
+// Writes one segment row, optionally deinterleaving `[n_head, 2 * splitHeadDim]`
+// Q+gate heads directly into `(s.y, s.y2)`.
+template <typename Seg>
+__device__ __forceinline__ void qd_store_seg_row(const Seg &s, int lrow,
+                                                 float total) {
+  if (s.y2 != nullptr) {
+    const int d = s.splitHeadDim;
+    const int head = lrow / (2 * d);
+    const int off = lrow - head * (2 * d);
+    if (off < d)
+      s.y[head * d + off] = total;
+    else
+      s.y2[head * d + (off - d)] = total;
+  } else {
+    s.y[lrow] = total;
+  }
+}
 
 __device__ __forceinline__ float qd_warp_reduce_sum(float value) {
 #pragma unroll

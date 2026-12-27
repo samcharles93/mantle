@@ -169,27 +169,27 @@ use crate::moe::{
     dot_sigmoid_scale_f32, routed_table_ffn_batch, table_mat_regions,
 };
 use crate::{
-    AttentionOutEpilogue, AttentionSplits, Blas, Cuda, CudaError, DECODE_MAX_CHUNKS, DType,
-    DeviceBuffer, EmbeddingFormat, EmbeddingTable, GatedActivation, GemmShape, LmHeadScreen,
+    AqSegment, AttentionOutEpilogue, AttentionSplits, Blas, Cuda, CudaError, DECODE_MAX_CHUNKS,
+    DType, DeviceBuffer, EmbeddingFormat, EmbeddingTable, GatedActivation, GemmShape, LmHeadScreen,
     PinnedBuffer, QkPrep, QkSide, QuantActivation, QuantK4Segment, QuantSegment, QuantTableSegment,
     QuantTarget, ResidualRmsNorm, StreamEvent, TableFormat, act_mul_quantize, add_vectors,
-    add_vectors_n, argmax_into_n, attention_inner_f16_cache, attention_inner_f16_cache_dev,
-    attention_inner_mixed_cache, attention_inner_mixed_cache_dev, attn_gate_scale_quant,
-    convert_f32_to_bf16_n, decode_chunks, decode_head_warps, deltanet_conv_silu_batch,
-    deltanet_prefill_batch, embed_gather, embed_gather_dev, gelu_mul_n,
-    lm_head_screen_supported_cols, lm_head_screen_total_bytes, lm_head_screen_weight_bytes,
-    logit_softcap, qk_prep_store_kv_f16_with_rope_slot, qk_prep_store_kv_q8_with_rope_slot,
-    qsa_score_blocks_u64_at, qsa_score_blocks_u64_dev, qsa_select_positions,
-    qsa_select_positions_dev, qsa_step_tail_compress, qsa_topk_temp_bytes, quant_decode_dp4a,
-    quant_decode_dp4a_multi, quant_decode_dp4a_multi_split, quant_decode_k4_dp4a,
-    quant_decode_k4_dp4a_multi_split, quant_decode_k6_dp4a, quant_decode_k6_dp4a_multi_split,
-    quant_decode_quantize_x, quant_decode_quantize_x_rht64, quant_decode_table_dp4a_multi,
-    quant_decode_table_dp4a_multi_split, quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi,
-    quant_matvec_k4, quant_matvec_k6, quant_matvec_q4, quant_matvec_table, rmsnorm,
-    rmsnorm_gated_heads_quant_opt, rmsnorm_rows, round_bf16_n, scale_by_sigmoid_rows,
-    scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise, shortconv_depthwise_exact,
-    silu_mul_n, small_bf16_matvec_f32_slice, small_bf16_matvec2_f32, small_f32_matvec2_f32,
-    split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_f16_dev,
+    add_vectors_n, aq_matvec_f32, aq_matvec_multi_split, argmax_into_n, attention_inner_f16_cache,
+    attention_inner_f16_cache_dev, attention_inner_mixed_cache, attention_inner_mixed_cache_dev,
+    attn_gate_scale_quant, convert_f32_to_bf16_n, decode_chunks, decode_head_warps,
+    deltanet_conv_silu_batch, deltanet_prefill_batch, deltanet_step_gated_quant, embed_gather,
+    embed_gather_dev, gelu_mul_n, lm_head_screen_supported_cols, lm_head_screen_total_bytes,
+    lm_head_screen_weight_bytes, logit_softcap, qk_prep_store_kv_f16_with_rope_slot,
+    qk_prep_store_kv_q8_with_rope_slot, qsa_score_blocks_u64_at, qsa_score_blocks_u64_dev,
+    qsa_select_positions, qsa_select_positions_dev, qsa_step_tail_compress, qsa_topk_temp_bytes,
+    quant_decode_dp4a, quant_decode_dp4a_multi, quant_decode_dp4a_multi_split,
+    quant_decode_k4_dp4a, quant_decode_k4_dp4a_multi_split, quant_decode_k6_dp4a,
+    quant_decode_k6_dp4a_multi_split, quant_decode_quantize_x, quant_decode_quantize_x_rht64,
+    quant_decode_table_dp4a_multi, quant_decode_table_dp4a_multi_split, quant_matvec_int8_blocks,
+    quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_k6, quant_matvec_q4,
+    quant_matvec_table, rmsnorm, rmsnorm_gated_heads_quant_opt, rmsnorm_rows, round_bf16_n,
+    scale_by_sigmoid_rows, scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise,
+    shortconv_depthwise_exact, silu_mul_n, small_bf16_matvec_f32_slice, small_bf16_matvec2_f32,
+    small_f32_matvec2_f32, split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_f16_dev,
     store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev,
     supports_fused_out_gate_quant,
 };
@@ -674,6 +674,9 @@ pub struct DeviceModel {
     /// The table in its stored format when it is resident, so the decode token
     /// is gathered on the device instead of crossing the bus.
     resident_embedding: Option<Resident>,
+    /// Optional RMSNorm applied to token embeddings before scaling on
+    /// non-looped architectures (such as `muse_glimmer`).
+    embedding_norm: Option<DeviceBuffer>,
     per_layer: Option<DevicePerLayerInputs>,
     looped: Option<Box<looped::DeviceLooped>>,
     latent_loop: Option<Box<latent_loop::DeviceLatentLoop>>,
@@ -691,6 +694,7 @@ pub struct DeviceModel {
     dims: Dims,
     unpadded_vocab_size: usize,
     rms_epsilon: f32,
+    post_norm_eps: f32,
     embedding_multiplier: f32,
     mu_p_scale: f32,
     residual_scale: f32,
@@ -1047,6 +1051,7 @@ impl DeviceModel {
                 scratch,
                 step_meta,
                 resident_embedding,
+                embedding_norm,
                 per_layer,
                 looped,
                 latent_loop,
@@ -1055,6 +1060,7 @@ impl DeviceModel {
                 head_input,
                 dims,
                 rms_epsilon,
+                post_norm_eps,
                 residual_scale,
                 lm_head_multiplier,
                 final_logit_softcap,
@@ -1069,14 +1075,32 @@ impl DeviceModel {
                     let table = resident_embedding
                         .as_ref()
                         .expect("include_embed requires resident_embedding");
-                    gather_embedding_row_dev(
-                        cuda,
-                        table,
-                        step_meta,
-                        &mut scratch.x,
-                        embedding_multiplier,
-                        *mu_p_scale,
-                    )?;
+                    if let Some(norm) = embedding_norm.as_ref() {
+                        gather_embedding_row_dev(
+                            cuda,
+                            table,
+                            step_meta,
+                            &mut scratch.norm,
+                            1.0,
+                            1.0,
+                        )?;
+                        rmsnorm(cuda, &mut scratch.x, &scratch.norm, norm, *rms_epsilon)?;
+                        if embedding_multiplier != 1.0 {
+                            scale_f32_in_place(cuda, &mut scratch.x, embedding_multiplier)?;
+                        }
+                        if *mu_p_scale != 1.0 {
+                            scale_f32_in_place(cuda, &mut scratch.x, *mu_p_scale)?;
+                        }
+                    } else {
+                        gather_embedding_row_dev(
+                            cuda,
+                            table,
+                            step_meta,
+                            &mut scratch.x,
+                            embedding_multiplier,
+                            *mu_p_scale,
+                        )?;
+                    }
                 }
                 let screen = match head_output {
                     HeadOutput::FullLogits => None,
@@ -1148,6 +1172,7 @@ impl DeviceModel {
                         0,
                         dims,
                         *rms_epsilon,
+                        *post_norm_eps,
                         *residual_scale,
                         *lm_head_multiplier,
                         *final_logit_softcap,
@@ -1481,6 +1506,25 @@ impl DeviceModel {
                 "embed [1x{}]",
                 self.dims.hidden
             );
+            if let Some(norm) = &self.embedding_norm {
+                gather_embedding_row(
+                    &self.cuda,
+                    table,
+                    token as usize,
+                    &mut self.scratch.norm,
+                    1.0,
+                    1.0,
+                )?;
+                rmsnorm(
+                    &self.cuda,
+                    &mut self.scratch.x,
+                    &self.scratch.norm,
+                    norm,
+                    self.rms_epsilon,
+                )?;
+                drop(_span);
+                return self.scale_embedding(embedding_multiplier);
+            }
             return gather_embedding_row(
                 &self.cuda,
                 table,
@@ -1491,6 +1535,23 @@ impl DeviceModel {
             );
         }
         self.load_embedding_row(token)?;
+        if let Some(norm) = &self.embedding_norm {
+            rmsnorm(
+                &self.cuda,
+                &mut self.scratch.norm,
+                &self.scratch.x,
+                norm,
+                self.rms_epsilon,
+            )?;
+            looped::copy_d2d(
+                &self.cuda,
+                &self.scratch.x,
+                0,
+                &self.scratch.norm,
+                0,
+                self.dims.hidden,
+            )?;
+        }
         self.scale_embedding(embedding_multiplier)
     }
 
@@ -1536,6 +1597,7 @@ impl DeviceModel {
             lm_head_screen,
             dims,
             rms_epsilon,
+            post_norm_eps,
             embedding_multiplier,
             mu_p_scale,
             residual_scale,
@@ -1597,6 +1659,7 @@ impl DeviceModel {
             first,
             dims,
             *rms_epsilon,
+            *post_norm_eps,
             *residual_scale,
             *lm_head_multiplier,
             *final_logit_softcap,

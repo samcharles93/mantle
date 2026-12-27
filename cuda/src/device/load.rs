@@ -521,6 +521,14 @@ impl DeviceModel {
                 DeviceHeadInput::Streams(Box::new(upload_mixer(&cuda, mixer, &mut cache)?))
             }
         };
+        let embedding_norm = if !is_looped && !is_latent_loop {
+            match &instance.embedding_norm {
+                Some(norm) => Some(upload_values(&cuda, norm)?),
+                None => None,
+            }
+        } else {
+            None
+        };
 
         let per_layer = match &instance.per_layer_inputs {
             Some(pl) => Some(DevicePerLayerInputs {
@@ -618,9 +626,10 @@ impl DeviceModel {
             &head_input,
             per_layer.as_ref(),
             mrope_axis_map.as_ref(),
-            looped_static
-                .as_ref()
-                .map_or(0, looped::LoopedStatic::aux_byte_len)
+            embedding_norm.as_ref().map_or(0, DeviceBuffer::byte_len)
+                + looped_static
+                    .as_ref()
+                    .map_or(0, looped::LoopedStatic::aux_byte_len)
                 + latent_loop_static
                     .as_ref()
                     .map_or(0, latent_loop::LatentLoopStatic::aux_byte_len)
@@ -978,6 +987,7 @@ impl DeviceModel {
             step_meta,
             embedding,
             resident_embedding,
+            embedding_norm,
             per_layer,
             looped: looped_state,
             latent_loop: latent_loop_state,
@@ -991,6 +1001,11 @@ impl DeviceModel {
             unpadded_vocab_size: config.unpadded_vocab_size,
             dims,
             rms_epsilon: instance.rms_epsilon,
+            post_norm_eps: if config.post_norm_eps > 0.0 {
+                config.post_norm_eps as f32
+            } else {
+                instance.rms_epsilon
+            },
             embedding_multiplier: config.embedding_multiplier,
             mu_p_scale: instance.mu_p_scale,
             residual_scale: if config.residual_scale == 0.0 {
@@ -1672,17 +1687,16 @@ pub(super) fn upload_layer_inner(
     // whose table is empty or longer than half the head dimension.
     let host_applies_rope =
         !layer.no_rope && !(rope_local_only && layer.attn_type == "full_attention");
-    let prefill_blocker = if layer.no_rope {
-        Some(format!("layer {index}: NoRoPE layer"))
-    } else if host_applies_rope && (inv_freq.is_empty() || inv_freq.len() * 2 > layer.head_dim) {
-        Some(format!(
-            "layer {index}: RoPE table of {} entries does not fit head dimension {}",
-            inv_freq.len(),
-            layer.head_dim
-        ))
-    } else {
-        None
-    };
+    let prefill_blocker =
+        if host_applies_rope && (inv_freq.is_empty() || inv_freq.len() * 2 > layer.head_dim) {
+            Some(format!(
+                "layer {index}: RoPE table of {} entries does not fit head dimension {}",
+                inv_freq.len(),
+                layer.head_dim
+            ))
+        } else {
+            None
+        };
     let gate_per_head = !layer.fused_q_gate
         && layer.attn_gate.as_ref().is_some_and(|gate| {
             gate.rows() == layer_heads && layer_heads * layer.head_dim != gate.rows()
@@ -1850,6 +1864,7 @@ pub(super) fn quant_view(weight: &Weight) -> Result<QuantMat<'_>, DeviceError> {
     ) && !mat.dtype.is_nq()
         && !mat.dtype.is_tq()
         && !mat.dtype.is_tc()
+        && !mat.dtype.is_aq()
     {
         return Err(unsupported(format!(
             "{}: row dequant for dtype {} is outside the device subset",

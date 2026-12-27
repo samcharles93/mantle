@@ -1075,28 +1075,43 @@ fn run_ngram_embed(
     let (Some(ngram_key), Some(ngram_value)) = (&mut ss.ngram_key, &mut ss.ngram_value) else {
         return Err(shape("ngram", "missing n-gram device scratch"));
     };
-    matvec_selected(
+    // Key and value read the same row: one quantise and one launch when their
+    // layouts allow it.
+    if !try_dp4a_group(
         cuda,
-        blas,
         mode,
-        &ngram.key_proj,
-        ngram_key,
+        &mut [
+            (&ngram.key_proj, &mut *ngram_key),
+            (&ngram.value_proj, &mut *ngram_value),
+        ],
         &ngram.device_row,
-        bf16_act,
         x_quant,
         x_scale,
-    )?;
-    matvec_selected(
-        cuda,
-        blas,
-        mode,
-        &ngram.value_proj,
-        ngram_value,
-        &ngram.device_row,
-        bf16_act,
-        x_quant,
-        x_scale,
-    )?;
+        None,
+    )? {
+        matvec_selected(
+            cuda,
+            blas,
+            mode,
+            &ngram.key_proj,
+            ngram_key,
+            &ngram.device_row,
+            bf16_act,
+            x_quant,
+            x_scale,
+        )?;
+        matvec_selected(
+            cuda,
+            blas,
+            mode,
+            &ngram.value_proj,
+            ngram_value,
+            &ngram.device_row,
+            bf16_act,
+            x_quant,
+            x_scale,
+        )?;
+    }
     finish_ngram_embed(cuda, ngram, ss, hidden, eps, 1, None)
 }
 

@@ -808,6 +808,7 @@ unsafe extern "C" {
         format_hint: i32,
         stream: CudaStream,
     ) -> i32;
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaMoeTableGateUpDp4aBatch(
         q_gate: *const u8,
@@ -853,6 +854,7 @@ unsafe extern "C" {
         act_mode: i32,
         gate_cap: f32,
         up_cap: f32,
+        rht64: i32,
         format_hint: i32,
         stream: CudaStream,
     ) -> i32;
@@ -1228,6 +1230,40 @@ unsafe extern "C" {
         dst: *mut f32,
         rows: i32,
         n: i32,
+        blocks_per_row: i32,
+        groups_per_row: i32,
+        cols: i32,
+        group: i32,
+        form: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAqMatVecMultiSplit(
+        codes: *const *const u8,
+        scales: *const *const u16,
+        biases: *const *const u16,
+        ys: *const *mut f32,
+        y2s: *const *mut f32,
+        rows: *const i32,
+        split_head_dims: *const i32,
+        n_segs: i32,
+        xq: *const i8,
+        xs: *const f32,
+        cols: i32,
+        blocks_per_row: i32,
+        groups_per_row: i32,
+        group: i32,
+        form: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAqMatVecF32(
+        codes: *const u8,
+        scales: *const u16,
+        bias: *const u16,
+        x: *const f32,
+        dst: *mut f32,
+        rows: i32,
         blocks_per_row: i32,
         groups_per_row: i32,
         cols: i32,

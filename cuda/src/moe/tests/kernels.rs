@@ -259,6 +259,7 @@ fn moe_table_gate_up_act_quant_matches_unfused() {
                             activation.code(),
                             gate_cap,
                             up_cap,
+                            0,
                             hint,
                             cuda.stream,
                         );
@@ -290,6 +291,7 @@ fn moe_table_gate_up_act_quant_matches_unfused() {
                             activation.code(),
                             gate_cap,
                             up_cap,
+                            0,
                             hint,
                             cuda.stream,
                         );

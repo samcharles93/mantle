@@ -182,6 +182,34 @@ fn effort_kind(template: &str) -> EffortKind {
     if !names.is_empty() {
         return EffortKind::Named(names);
     }
+    // Map-based effort lookup, such as Glimmer's `reasoning_effort_map = {'low': 8, ...}`.
+    for map_name in ["reasoning_effort_map", "reasoning_strength_map"] {
+        if let Some(at) = template.find(map_name) {
+            let tail = &template[at + map_name.len()..];
+            if let Some(open) = tail.find('{')
+                && let Some(close) = tail[open..].find('}')
+            {
+                let body = &tail[open + 1..open + close];
+                for entry in body.split(',') {
+                    let key_part = entry.split(':').next().unwrap_or("").trim();
+                    let unquoted = key_part
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                        .or_else(|| key_part.strip_prefix('"').and_then(|s| s.strip_suffix('"')));
+                    if let Some(name) = unquoted
+                        && !name.is_empty()
+                        && name.len() < 24
+                        && !names.iter().any(|n| n == name)
+                    {
+                        names.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if !names.is_empty() {
+        return EffortKind::Named(names);
+    }
     // A documented range, as in Inkling's error text.
     let range = template
         .find('[')
@@ -1530,5 +1558,27 @@ mod tests {
             err.to_string().contains("size limit"),
             "expected size limit error: {err}"
         );
+    }
+
+    #[test]
+    fn glimmer_effort_map_passes_named_levels_instead_of_float() {
+        let tpl = concat!(
+            "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}",
+            "{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}",
+            "{%- if not (reasoning_effort is string and reasoning_effort in reasoning_effort_map) -%}",
+            "{{- raise_exception('Unsupported reasoning_effort: ' ~ reasoning_effort) -}}",
+            "{%- endif -%}",
+            "{{ reasoning_effort_map[reasoning_effort] }}"
+        );
+        for (level, want) in [
+            ("low", "8"),
+            ("medium", "32"),
+            ("high", "256"),
+            ("xhigh", "512"),
+        ] {
+            let mut options = opts(tpl);
+            options.reasoning_effort = Some(level.to_string());
+            assert_eq!(render(&options).expect(level), want);
+        }
     }
 }

@@ -232,42 +232,75 @@ pub(super) fn run_delta_net(
         && quantised_width(&dn.out_proj) == Some(dn.out_proj.cols))
     .then_some(dn.out_proj.cols);
 
-    deltanet_prefill_batch(
-        cuda,
-        &mut dn.recurrent_state,
-        &delta.conv,
-        &dn.a_log,
-        &delta.a,
-        &delta.b,
-        &dn.dt_bias,
-        &mut delta.out,
-        scale,
-        1,
-        dn.head_key_dim,
-        dn.head_value_dim,
-        dn.num_value_heads,
-        dn.num_key_heads,
-        group_size,
-    )?;
+    let sigmoid_gate = dn.output_gate == GateActivation::Sigmoid;
+    if dn.head_key_dim == 128 && dn.head_value_dim == 128 {
+        // One launch for the recurrence, the per-head gated norm and the
+        // `out_proj` activation quantise, instead of a 512-CTA recurrence
+        // that rereads Q and K per column tile followed by a separate norm.
+        deltanet_step_gated_quant(
+            cuda,
+            &mut dn.recurrent_state,
+            &delta.conv,
+            &dn.a_log,
+            &delta.a,
+            &delta.b,
+            &dn.dt_bias,
+            &delta.z,
+            &dn.norm,
+            o_ready.is_none().then_some(&mut delta.v),
+            o_ready.map(|cols| QuantTarget {
+                xq: x_quant,
+                xs: x_scale,
+                cols,
+            }),
+            scale,
+            eps,
+            dn.head_key_dim,
+            dn.head_value_dim,
+            dn.num_value_heads,
+            dn.num_key_heads,
+            group_size,
+            true,
+            sigmoid_gate,
+        )?;
+    } else {
+        deltanet_prefill_batch(
+            cuda,
+            &mut dn.recurrent_state,
+            &delta.conv,
+            &dn.a_log,
+            &delta.a,
+            &delta.b,
+            &dn.dt_bias,
+            &mut delta.out,
+            scale,
+            1,
+            dn.head_key_dim,
+            dn.head_value_dim,
+            dn.num_value_heads,
+            dn.num_key_heads,
+            group_size,
+        )?;
 
-    // Skip writing `delta.v` when `out_proj` consumes the pre-quantized int8 blocks directly.
-    rmsnorm_gated_heads_quant_opt(
-        cuda,
-        o_ready.is_none().then_some(&mut delta.v),
-        &delta.out,
-        &delta.z,
-        &dn.norm,
-        eps,
-        dn.head_value_dim,
-        dn.num_value_heads,
-        true,
-        dn.output_gate == GateActivation::Sigmoid,
-        o_ready.map(|cols| QuantTarget {
-            xq: x_quant,
-            xs: x_scale,
-            cols,
-        }),
-    )?;
+        // Skip writing `delta.v` when `out_proj` consumes the pre-quantized int8 blocks directly.
+        rmsnorm_gated_heads_quant_opt(
+            cuda,
+            o_ready.is_none().then_some(&mut delta.v),
+            &delta.out,
+            &delta.z,
+            &dn.norm,
+            eps,
+            dn.head_value_dim,
+            dn.num_value_heads,
+            true,
+            sigmoid_gate,
+            o_ready.map(|cols| QuantTarget {
+                xq: x_quant,
+                xs: x_scale,
+                cols,
+            }),
+        )?;
+    }
 
     matvec_selected_ready(
         cuda,

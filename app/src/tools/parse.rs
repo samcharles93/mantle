@@ -23,10 +23,12 @@ pub const TOOL_OPEN_MARKERS: &[&str] = &[
     "<|content_invoke_tool_json|>",
     "[TOOL_CALLS]",
     "<|tool_call_start|>",
+    "<atem:function_calls>",
 ];
 
 const INKLING_MODEL_HEADER: &str = "<|message_model|>";
 const INKLING_INVOKE_MARKER: &str = "<|content_invoke_tool_json|>";
+const ATEM_OPEN_MARKER: &str = "<atem:function_calls>";
 const INKLING_MAX_NAME_BYTES: usize = 64;
 
 /// Result of parsing an assistant reply for tool calls.
@@ -63,6 +65,9 @@ pub fn parse_tool_calls(raw: &str, next_id: &mut usize) -> ParsedResponse {
                 leading = &leading[..idx];
             }
         }
+        if marker == ATEM_OPEN_MARKER {
+            leading = strip_glimmer_tool_header(leading);
+        }
 
         let after_marker = marker_start + marker.len();
         let parsed = match marker {
@@ -72,6 +77,7 @@ pub fn parse_tool_calls(raw: &str, next_id: &mut usize) -> ParsedResponse {
             INKLING_INVOKE_MARKER => parse_inkling_block(raw, after_marker),
             "[TOOL_CALLS]" => parse_mistral_block(raw, after_marker),
             "<|tool_call_start|>" => parse_lfm_block(raw, after_marker),
+            ATEM_OPEN_MARKER => parse_atem_block(raw, after_marker),
             _ => None,
         };
 
@@ -189,6 +195,139 @@ fn is_inkling_name_byte(b: u8) -> bool {
 
 fn is_inkling_tool_header_name(s: &str) -> bool {
     s.len() <= INKLING_MAX_NAME_BYTES && s.bytes().all(is_inkling_name_byte)
+}
+
+fn unescape_atem_attr(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    raw.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// Strips a trailing `<|start|>assistant to=NAME<|message|>` or
+/// ` to=NAME<|message|>` header immediately preceding `<atem:function_calls>`.
+fn strip_glimmer_tool_header(leading: &str) -> &str {
+    const MSG: &str = "<|message|>";
+    let trimmed = leading.trim_end_matches([' ', '\t', '\r', '\n']);
+    let Some(before_msg) = trimmed.strip_suffix(MSG) else {
+        return leading;
+    };
+    for prefix in ["<|start|>assistant to=", " to=", "to="] {
+        if let Some(idx) = before_msg.rfind(prefix) {
+            let name = &before_msg[idx + prefix.len()..];
+            if !name.is_empty() && is_inkling_tool_header_name(name) {
+                return &before_msg[..idx];
+            }
+        }
+    }
+    leading
+}
+
+fn parse_atem_named_open<'a>(s: &'a str, tag: &str) -> Option<(String, &'a str)> {
+    let rest = s.strip_prefix('<')?.strip_prefix(tag)?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix("name")?.trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let quote = rest.as_bytes().first().copied()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let inner = &rest[1..];
+    let q_end = inner.find(quote as char)?;
+    let name = unescape_atem_attr(inner[..q_end].trim());
+    if name.is_empty() {
+        return None;
+    }
+    let after_quote = inner[q_end + 1..].trim_start();
+    let after_gt = after_quote.strip_prefix('>')?;
+    Some((name, after_gt))
+}
+
+fn find_atem_param_close(val_slice: &str) -> Option<usize> {
+    const CLOSE: &str = "</atem:parameter>";
+    let mut search = 0usize;
+    let mut first = None;
+    while let Some(rel) = val_slice[search..].find(CLOSE) {
+        let pos = search + rel;
+        if first.is_none() {
+            first = Some(pos);
+        }
+        let after = val_slice[pos + CLOSE.len()..].trim_start();
+        if after.is_empty()
+            || parse_atem_named_open(after, "atem:parameter").is_some()
+            || after.starts_with("</atem:invoke>")
+            || after.starts_with("</atem:function_calls>")
+        {
+            return Some(pos);
+        }
+        search = pos + CLOSE.len();
+    }
+    first
+}
+
+/// Parses Muse Glimmer `<atem:function_calls><atem:invoke name="...">...` blocks.
+fn parse_atem_block(raw: &str, start: usize) -> Option<(Vec<ToolCallFunction>, usize)> {
+    let mut calls = Vec::new();
+    let mut cursor = start;
+    loop {
+        let probe = skip_ws_from(raw, cursor);
+        let rest = &raw[probe..];
+        if rest.starts_with("</atem:function_calls>") {
+            cursor = probe + "</atem:function_calls>".len();
+            break;
+        }
+        let Some((name, after_open)) = parse_atem_named_open(rest, "atem:invoke") else {
+            break;
+        };
+        let mut pos = raw.len() - after_open.len();
+        let mut args = BTreeMap::new();
+        loop {
+            let p = skip_ws_from(raw, pos);
+            let inner = &raw[p..];
+            if inner.is_empty() {
+                pos = p;
+                break;
+            }
+            if let Some(after_inv) = inner.strip_prefix("</atem:invoke>") {
+                pos = raw.len() - after_inv.len();
+                break;
+            }
+            if inner.starts_with("</atem:function_calls>") {
+                pos = p;
+                break;
+            }
+            let Some((key, after_param)) = parse_atem_named_open(inner, "atem:parameter") else {
+                break;
+            };
+            let val_start = raw.len() - after_param.len();
+            let val_slice = &raw[val_start..];
+            let Some(val_end) = find_atem_param_close(val_slice) else {
+                break;
+            };
+            let val_str = &val_slice[..val_end];
+            args.insert(key.clone(), coerce_xml_param(&key, val_str));
+            pos = val_start + val_end + "</atem:parameter>".len();
+        }
+        calls.push(ToolCallFunction {
+            name,
+            arguments: Some(Value::Object(args)),
+        });
+        cursor = pos;
+    }
+    if calls.is_empty() {
+        return None;
+    }
+    let tail = skip_ws_from(raw, cursor);
+    if raw[tail..].starts_with("</atem:function_calls>") {
+        cursor = tail + "</atem:function_calls>".len();
+    }
+    Some((calls, cursor))
 }
 
 /// Parses the inside of `<tool_call>...</tool_call>`, supporting both JSON
@@ -1961,5 +2100,39 @@ mod tests {
             assert!(filter.suppressed());
             assert_eq!(filter.take_suppressed(), real_call);
         }
+    }
+
+    #[test]
+    fn parses_glimmer_atem_tool_calls_and_strips_recipient_header() {
+        let raw = concat!(
+            "<|start|>assistant to=commentary<|message|>Checking files<|eom|>",
+            "<|start|>assistant to=grep<|message|><atem:function_calls>\n",
+            "<atem:invoke name=\"grep\">\n",
+            "<atem:parameter name=\"pattern\">fn main\nsecond line</atem:parameter>\n",
+            "<atem:parameter name=\"max_results\">25</atem:parameter>\n",
+            "<atem:parameter name=\"case_sensitive\">true</atem:parameter>\n",
+            "</atem:invoke>\n",
+            "</atem:function_calls>"
+        );
+        let mut next_id = 1;
+        let parsed = parse_tool_calls(raw, &mut next_id);
+        assert_eq!(
+            parsed.text,
+            "<|start|>assistant to=commentary<|message|>Checking files<|eom|>"
+        );
+        assert_eq!(parsed.calls.len(), 1);
+        assert_eq!(parsed.calls[0].function.name, "grep");
+        let args = parsed.calls[0]
+            .function
+            .arguments
+            .as_ref()
+            .and_then(Value::as_object)
+            .expect("object args");
+        assert_eq!(
+            args.get("pattern"),
+            Some(&Value::String("fn main\nsecond line".to_string()))
+        );
+        assert_eq!(args.get("max_results"), Some(&Value::Number(25.0)));
+        assert_eq!(args.get("case_sensitive"), Some(&Value::Bool(true)));
     }
 }

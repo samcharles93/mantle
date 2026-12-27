@@ -80,10 +80,7 @@ impl AqWeights {
     }
 
     fn form_code(&self) -> i32 {
-        match self.form {
-            mcf::AqForm::Offset => 0,
-            mcf::AqForm::Min => 1,
-        }
+        aq_form_code(self.form)
     }
 
     /// `y[t] = W * x[t]` for `n` activation rows quantized per 32-column block
@@ -96,44 +93,20 @@ impl AqWeights {
         y: &mut DeviceBuffer,
         n: usize,
     ) -> Result<(), CudaError> {
-        const OP: &str = "mantleCudaAqMatVecBatch";
-        if n == 0 {
-            return Ok(());
-        }
-        let need = |buf: &DeviceBuffer, dtype: DType, len: usize, name: &str| {
-            if buf.dtype() != dtype || buf.len() < len {
-                return Err(CudaError::invalid(
-                    OP,
-                    format!("{name} must be {dtype:?} with at least {len} elements"),
-                ));
-            }
-            Ok(())
-        };
-        need(xq, DType::I8, n * self.blocks_per_row * 32, "xq")?;
-        need(xs, DType::F32, n * self.blocks_per_row, "xs")?;
-        need(y, DType::F32, n * self.rows, "y")?;
-        // SAFETY: every buffer was checked against its kernel extent above and
-        // the stream is live.
-        check(
-            unsafe {
-                ffi::mantleCudaAqMatVecBatch(
-                    self.codes.u8_const(OP)?,
-                    self.scales.u16_const(OP)?,
-                    self.bias.u16_const(OP)?,
-                    xq.i8_const(OP)?,
-                    xs.f32_const(OP)?,
-                    y.f32_ptr(OP)?,
-                    dim(OP, "rows", self.rows)?,
-                    dim(OP, "n", n)?,
-                    dim(OP, "blocks_per_row", self.blocks_per_row)?,
-                    dim(OP, "groups_per_row", self.groups_per_row)?,
-                    dim(OP, "cols", self.cols)?,
-                    dim(OP, "group", self.group)?,
-                    self.form_code(),
-                    cuda.stream,
-                )
-            },
-            OP,
+        aq_matvec_batch_raw(
+            cuda,
+            &self.codes,
+            &self.scales,
+            &self.bias,
+            xq,
+            xs,
+            y,
+            self.rows,
+            n,
+            self.blocks_per_row,
+            self.cols,
+            self.group,
+            self.form,
         )
     }
 
@@ -178,6 +151,277 @@ impl AqWeights {
             OP,
         )
     }
+}
+
+pub(crate) fn aq_form_code(form: mcf::AqForm) -> i32 {
+    match form {
+        mcf::AqForm::Offset => 0,
+        mcf::AqForm::Min => 1,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_aq_buffers(
+    op: &'static str,
+    codes: &DeviceBuffer,
+    scales: &DeviceBuffer,
+    bias: &DeviceBuffer,
+    rows: usize,
+    cols: usize,
+    blocks_per_row: usize,
+    group: usize,
+) -> Result<usize, CudaError> {
+    if rows == 0 || cols == 0 || group == 0 || !group.is_multiple_of(32) {
+        return Err(CudaError::invalid(op, "invalid aq matrix geometry"));
+    }
+    if blocks_per_row != cols.div_ceil(32) {
+        return Err(CudaError::invalid(
+            op,
+            "blocks_per_row disagrees with cols.div_ceil(32)",
+        ));
+    }
+    let groups_per_row = cols.div_ceil(group);
+    let need_codes = rows
+        .checked_mul(blocks_per_row)
+        .and_then(|v| v.checked_mul(16))
+        .ok_or_else(|| CudaError::invalid(op, "aq code length overflows"))?;
+    let need_scales = rows
+        .checked_mul(groups_per_row)
+        .ok_or_else(|| CudaError::invalid(op, "aq scale length overflows"))?;
+    if codes.dtype() != DType::U8 || codes.len() < need_codes {
+        return Err(CudaError::invalid(
+            op,
+            format!("codes must be U8 with at least {need_codes} bytes"),
+        ));
+    }
+    if scales.dtype() != DType::F16 || scales.len() < need_scales {
+        return Err(CudaError::invalid(
+            op,
+            format!("scales must be F16 with at least {need_scales} elements"),
+        ));
+    }
+    if bias.dtype() != DType::F16 || bias.len() < need_scales {
+        return Err(CudaError::invalid(
+            op,
+            format!("bias must be F16 with at least {need_scales} elements"),
+        ));
+    }
+    Ok(groups_per_row)
+}
+
+/// One segment in a fused [`aq_matvec_multi_split`] launch.
+pub struct AqSegment<'a> {
+    pub codes: &'a DeviceBuffer,
+    pub scales: &'a DeviceBuffer,
+    pub bias: &'a DeviceBuffer,
+    pub y: &'a mut DeviceBuffer,
+    pub rows: usize,
+}
+
+/// Batched `y[t] = W * x[t]` over `n` pre-quantized activation rows (`xq`, `xs`).
+#[allow(clippy::too_many_arguments)]
+pub fn aq_matvec_batch_raw(
+    cuda: &Cuda,
+    codes: &DeviceBuffer,
+    scales: &DeviceBuffer,
+    bias: &DeviceBuffer,
+    xq: &DeviceBuffer,
+    xs: &DeviceBuffer,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    n: usize,
+    blocks_per_row: usize,
+    cols: usize,
+    group: usize,
+    form: mcf::AqForm,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaAqMatVecBatch";
+    if n == 0 {
+        return Ok(());
+    }
+    let groups_per_row =
+        check_aq_buffers(OP, codes, scales, bias, rows, cols, blocks_per_row, group)?;
+    if xq.dtype() != DType::I8 || xq.len() < n * blocks_per_row * 32 {
+        return Err(CudaError::invalid(OP, "xq buffer too small or not I8"));
+    }
+    if xs.dtype() != DType::F32 || xs.len() < n * blocks_per_row {
+        return Err(CudaError::invalid(OP, "xs buffer too small or not F32"));
+    }
+    if y.dtype() != DType::F32 || y.len() < n * rows {
+        return Err(CudaError::invalid(OP, "y buffer too small or not F32"));
+    }
+    // SAFETY: every buffer covers its checked extent and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaAqMatVecBatch(
+                codes.u8_const(OP)?,
+                scales.u16_const(OP)?,
+                bias.u16_const(OP)?,
+                xq.i8_const(OP)?,
+                xs.f32_const(OP)?,
+                y.f32_ptr(OP)?,
+                dim(OP, "rows", rows)?,
+                dim(OP, "n", n)?,
+                dim(OP, "blocks_per_row", blocks_per_row)?,
+                dim(OP, "groups_per_row", groups_per_row)?,
+                dim(OP, "cols", cols)?,
+                dim(OP, "group", group)?,
+                aq_form_code(form),
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Exact `y = W * x` for an `aq` matrix with `f32` activations.
+#[allow(clippy::too_many_arguments)]
+pub fn aq_matvec_f32(
+    cuda: &Cuda,
+    codes: &DeviceBuffer,
+    scales: &DeviceBuffer,
+    bias: &DeviceBuffer,
+    x: &DeviceBuffer,
+    y: &mut DeviceBuffer,
+    rows: usize,
+    blocks_per_row: usize,
+    cols: usize,
+    group: usize,
+    form: mcf::AqForm,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaAqMatVecF32";
+    let groups_per_row =
+        check_aq_buffers(OP, codes, scales, bias, rows, cols, blocks_per_row, group)?;
+    if x.dtype() != DType::F32 || x.len() < cols {
+        return Err(CudaError::invalid(OP, "x buffer too small or not F32"));
+    }
+    if y.dtype() != DType::F32 || y.len() < rows {
+        return Err(CudaError::invalid(OP, "y buffer too small or not F32"));
+    }
+    // SAFETY: every buffer covers its checked extent and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaAqMatVecF32(
+                codes.u8_const(OP)?,
+                scales.u16_const(OP)?,
+                bias.u16_const(OP)?,
+                x.f32_const(OP)?,
+                y.f32_ptr(OP)?,
+                dim(OP, "rows", rows)?,
+                dim(OP, "blocks_per_row", blocks_per_row)?,
+                dim(OP, "groups_per_row", groups_per_row)?,
+                dim(OP, "cols", cols)?,
+                dim(OP, "group", group)?,
+                aq_form_code(form),
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Multi-segment `aq` decode matvec sharing one pre-quantized activation
+/// (`xq`, `xs`), with optional inline Q+gate head deinterleave on segment 0.
+#[allow(clippy::too_many_arguments)]
+pub fn aq_matvec_multi_split(
+    cuda: &Cuda,
+    segments: &mut [AqSegment<'_>],
+    split_q_gate: Option<(&mut DeviceBuffer, usize)>,
+    xq: &DeviceBuffer,
+    xs: &DeviceBuffer,
+    cols: usize,
+    blocks_per_row: usize,
+    group: usize,
+    form: mcf::AqForm,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaAqMatVecMultiSplit";
+    const MAX_SEGS: usize = 6;
+    if segments.is_empty() || segments.len() > MAX_SEGS {
+        return Err(CudaError::invalid(OP, "segments must hold 1..=6 entries"));
+    }
+    let mut groups_per_row = 0usize;
+    for (idx, seg) in segments.iter().enumerate() {
+        groups_per_row = check_aq_buffers(
+            OP,
+            seg.codes,
+            seg.scales,
+            seg.bias,
+            seg.rows,
+            cols,
+            blocks_per_row,
+            group,
+        )?;
+        let y_need = if idx == 0 && split_q_gate.is_some() {
+            seg.rows / 2
+        } else {
+            seg.rows
+        };
+        if seg.y.dtype() != DType::F32 || seg.y.len() < y_need {
+            return Err(CudaError::invalid(OP, "segment.y too small or not F32"));
+        }
+    }
+    let mut y2_ptrs = [std::ptr::null_mut(); MAX_SEGS];
+    let mut split_dims = [0i32; MAX_SEGS];
+    if let Some((gate, head_dim)) = split_q_gate {
+        let rows0 = segments[0].rows;
+        if head_dim == 0 || !rows0.is_multiple_of(2 * head_dim) {
+            return Err(CudaError::invalid(
+                OP,
+                "segment 0 rows must be a non-zero multiple of 2 * head_dim",
+            ));
+        }
+        if gate.dtype() != DType::F32 || gate.len() < rows0 / 2 {
+            return Err(CudaError::invalid(
+                OP,
+                "split_q_gate.gate too small or not F32",
+            ));
+        }
+        y2_ptrs[0] = gate.f32_ptr(OP)?;
+        split_dims[0] = dim(OP, "split_head_dim", head_dim)?;
+    }
+    if xq.dtype() != DType::I8 || xq.len() < blocks_per_row * 32 {
+        return Err(CudaError::invalid(OP, "xq buffer too small or not I8"));
+    }
+    if xs.dtype() != DType::F32 || xs.len() < blocks_per_row {
+        return Err(CudaError::invalid(OP, "xs buffer too small or not F32"));
+    }
+    let mut c_ptrs = [std::ptr::null(); MAX_SEGS];
+    let mut s_ptrs = [std::ptr::null(); MAX_SEGS];
+    let mut b_ptrs = [std::ptr::null(); MAX_SEGS];
+    let mut y_ptrs = [std::ptr::null_mut(); MAX_SEGS];
+    let mut row_counts = [0i32; MAX_SEGS];
+    for (idx, seg) in segments.iter_mut().enumerate() {
+        c_ptrs[idx] = seg.codes.u8_const(OP)?;
+        s_ptrs[idx] = seg.scales.u16_const(OP)?;
+        b_ptrs[idx] = seg.bias.u16_const(OP)?;
+        y_ptrs[idx] = seg.y.f32_ptr(OP)?;
+        row_counts[idx] = dim(OP, "segment.rows", seg.rows)?;
+    }
+    // SAFETY: every segment covers its validated layout, pointer arrays outlive
+    // the call, and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaAqMatVecMultiSplit(
+                c_ptrs.as_ptr(),
+                s_ptrs.as_ptr(),
+                b_ptrs.as_ptr(),
+                y_ptrs.as_ptr(),
+                y2_ptrs.as_ptr(),
+                row_counts.as_ptr(),
+                split_dims.as_ptr(),
+                dim(OP, "n_segs", segments.len())?,
+                xq.i8_const(OP)?,
+                xs.f32_const(OP)?,
+                dim(OP, "cols", cols)?,
+                dim(OP, "blocks_per_row", blocks_per_row)?,
+                dim(OP, "groups_per_row", groups_per_row)?,
+                dim(OP, "group", group)?,
+                aq_form_code(form),
+                cuda.stream,
+            )
+        },
+        OP,
+    )
 }
 
 #[cfg(test)]

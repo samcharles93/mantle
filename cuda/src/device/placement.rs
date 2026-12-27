@@ -1188,9 +1188,13 @@ pub(super) fn plan_all_moe_residency_with(
             // than `SPREAD_POOL_FULL_NUM / SPREAD_POOL_FULL_DEN` of all MoE
             // layers fit whole, skip full-layer pinning so
             // `plan_host_expert_pools_with_reserve` spreads expert VRAM evenly
-            // across every layer's hot-expert cache.
+            // across every layer's hot-expert cache. Above that share, whole
+            // layers win: each one drops a host round trip per token and joins
+            // the multi-layer decode graphs. Qwen4 nq4-32 on a 12 GiB card fits
+            // 20 of 40 layers whole and decodes at 36.7 tok/s pinned against
+            // 27.8 tok/s spread.
             const SPREAD_POOL_MIN_EXPERTS: usize = 32;
-            const SPREAD_POOL_FULL_NUM: usize = 3;
+            const SPREAD_POOL_FULL_NUM: usize = 1;
             const SPREAD_POOL_FULL_DEN: usize = 4;
             let total_moe_layers = instance.layers.iter().filter(|l| l.moe.is_some()).count();
             let all_sparse_poolable = !all_moe_fit

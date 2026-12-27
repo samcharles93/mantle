@@ -43,7 +43,7 @@ pub const AQ4_BLOCK_BYTES: usize = 16;
 const AQ_MIN_SCALE: f32 = 1.0 / 16_777_216.0;
 
 /// How a method applies its per-group bias.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AqForm {
     /// `w = (q + offset) * scale` (`aq4-256`).
     Offset,

@@ -37,7 +37,7 @@ mod specache;
 mod streams;
 mod vision;
 
-pub use aq::AqWeights;
+pub use aq::*;
 pub use attn::*;
 pub use blas::*;
 pub use device::*;

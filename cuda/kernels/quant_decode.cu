@@ -155,34 +155,6 @@ struct QuantDecodeSegArray {
   int totalRows;
 };
 
-// Moves (seg, lrow) forward until `lrow` falls inside segment `seg`'s rows (the
-// last segment absorbs any overshoot). Shared by the cached-int8, K4 and level-table
-// multi-segment kernels.
-template <typename SegArray>
-__device__ __forceinline__ void qd_seg_advance(const SegArray &sa, int &seg,
-                                               int &lrow) {
-  while (seg < sa.nSegs - 1 && lrow >= sa.seg[seg].rows) {
-    lrow -= sa.seg[seg].rows;
-    seg++;
-  }
-}
-
-template <typename Seg>
-__device__ __forceinline__ void qd_store_seg_row(const Seg &s, int lrow,
-                                                 float total) {
-  if (s.y2 != nullptr) {
-    const int d = s.splitHeadDim;
-    const int head = lrow / (2 * d);
-    const int off = lrow - head * (2 * d);
-    if (off < d)
-      s.y[head * d + off] = total;
-    else
-      s.y2[head * d + (off - d)] = total;
-  } else {
-    s.y[lrow] = total;
-  }
-}
-
 template <int W>
 __global__ void quant_decode_dp4a_multi_kernel(QuantDecodeSegArray sa,
                                               const int8_t *__restrict__ xq,
@@ -1421,15 +1393,20 @@ __global__ void moe_table_gate_up_act_quant_dp4a_kernel(
     const int *__restrict__ expertIds, const int8_t *__restrict__ xq,
     const float *__restrict__ xs, int8_t *__restrict__ actXq,
     float *__restrict__ actXs, int width, int topK, int numExperts, int cols,
-    int xBpr, int actBpr, int layout, int actMode, float gateCap, float upCap) {
+    int xBpr, int actBpr, int layout, int actMode, float gateCap, float upCap,
+    int rht64) {
   const int lane = threadIdx.x & (QD_WARP - 1);
   const int warp = threadIdx.x / QD_WARP;
+  // Each warp produces 4 activations; an RHT-64 down projection needs the
+  // full 64-column block in one CTA before rotating, so that launch uses
+  // twice the warps.
+  const int colsPerCta = (blockDim.x / QD_WARP) * 4;
   const int blk = blockIdx.x;
   const int slot = blockIdx.y;
   const int tok = blockIdx.z;
   const int flatSlot = tok * topK + slot;
-  const int idx0 = blk * QD_BLOCK + warp * 4;
-  __shared__ float sAct[QD_BLOCK];
+  const int idx0 = blk * colsPerCta + warp * 4;
+  __shared__ float sAct[2 * QD_BLOCK];
   MANTLE_PDL_WAIT();
 
   const int eid = __ldg(expertIds + flatSlot);
@@ -1490,11 +1467,28 @@ __global__ void moe_table_gate_up_act_quant_dp4a_kernel(
   }
   __syncthreads();
   if (warp == 0) {
-    const int col = blk * QD_BLOCK + lane;
-    const int valid = col < width;
-    qd_quantize_block(valid ? sAct[lane] : 0.0f, valid, lane,
-                      actXq + static_cast<size_t>(flatSlot) * actBpr * QD_BLOCK,
-                      actXs + static_cast<size_t>(flatSlot) * actBpr, blk);
+    int8_t *xqSlot = actXq + static_cast<size_t>(flatSlot) * actBpr * QD_BLOCK;
+    float *xsSlot = actXs + static_cast<size_t>(flatSlot) * actBpr;
+    if (rht64) {
+      // Same rotation and block order as `moe_act_quantize_rht64_kernel`.
+      const int b0 = blk * 2;
+      const int b1 = b0 + 1;
+      const int c0 = b0 * QD_BLOCK + lane;
+      const int c1 = b1 * QD_BLOCK + lane;
+      const int valid0 = c0 < width;
+      const int valid1 = c1 < width;
+      float v0 = valid0 ? sAct[lane] : 0.0f;
+      float v1 = valid1 ? sAct[QD_BLOCK + lane] : 0.0f;
+      if (b0 * QD_BLOCK + 64 <= width)
+        rht64_warp_forward(v0, v1, lane);
+      qd_quantize_block(v0, valid0, lane, xqSlot, xsSlot, b0);
+      if (b1 < actBpr)
+        qd_quantize_block(v1, valid1, lane, xqSlot, xsSlot, b1);
+    } else {
+      const int col = blk * QD_BLOCK + lane;
+      const int valid = col < width;
+      qd_quantize_block(valid ? sAct[lane] : 0.0f, valid, lane, xqSlot, xsSlot, blk);
+    }
   }
   MANTLE_PDL_TRIGGER();
 }
@@ -1802,15 +1796,17 @@ static int launch_moe_table_gate_up_act_quant_dp4a_typed(
     const int *expertIds, const int8_t *xq, const float *xs,
     int8_t *actXq, float *actXs, int width, int nTokens, int topK,
     int numExperts, int cols, int xBpr, int actBpr, int layout, int actMode,
-    float gateCap, float upCap, cudaStream_t stream) {
-  const int threads = QD_ROWS_PER_BLOCK * QD_WARP;
-  const dim3 grid(static_cast<unsigned>(actBpr), static_cast<unsigned>(topK),
+    float gateCap, float upCap, int rht64, cudaStream_t stream) {
+  const int threads = (rht64 ? 2 : 1) * QD_ROWS_PER_BLOCK * QD_WARP;
+  const unsigned colBlocks =
+      static_cast<unsigned>(rht64 ? (actBpr + 1) / 2 : actBpr);
+  const dim3 grid(colBlocks, static_cast<unsigned>(topK),
                   static_cast<unsigned>(nTokens));
   return static_cast<int>(mantle_launch_pdl(
       stream, grid, threads, 0, moe_table_gate_up_act_quant_dp4a_kernel<FmtMode>,
       qGate, scalesGate, descGate, qUp, scalesUp, descUp, expertIds, xq, xs,
       actXq, actXs, width, topK, numExperts, cols, xBpr, actBpr, layout,
-      actMode, gateCap, upCap));
+      actMode, gateCap, upCap, rht64));
 }
 
 static int launch_moe_table_gate_up_act_quant_dp4a_dispatch(
@@ -1820,7 +1816,7 @@ static int launch_moe_table_gate_up_act_quant_dp4a_dispatch(
     const int *expertIds, const int8_t *xq, const float *xs,
     int8_t *actXq, float *actXs, int width, int nTokens, int topK,
     int numExperts, int cols, int xBpr, int actBpr, int layout, int actMode,
-    float gateCap, float upCap, int formatHint, cudaStream_t stream) {
+    float gateCap, float upCap, int rht64, int formatHint, cudaStream_t stream) {
   if (!qGate || !scalesGate || !descGate || !expertIds || !xq || !xs ||
       !actXq || !actXs || width <= 0 || nTokens <= 0 || topK <= 0 ||
       numExperts <= 0 || cols <= 0 || xBpr <= 0 || actBpr <= 0)
@@ -1838,7 +1834,7 @@ static int launch_moe_table_gate_up_act_quant_dp4a_dispatch(
                        qGate, scalesGate, descGate, qUp, scalesUp, descUp,
                        expertIds, xq, xs, actXq, actXs, width, nTokens, topK,
                        numExperts, cols, xBpr, actBpr, layout, actMode, gateCap,
-                       upCap, stream);
+                       upCap, rht64, stream);
 }
 
 template <int FmtMode, int kRows, bool kHalfWarp>
@@ -1968,11 +1964,11 @@ int mantleCudaMoeTableGateUpActQuantDp4a(
     const int *expertIds, const int8_t *xq, const float *xs,
     int8_t *actXq, float *actXs, int width, int nTokens, int topK,
     int numExperts, int cols, int xBpr, int actBpr, int layout, int actMode,
-    float gateCap, float upCap, int formatHint, cudaStream_t stream) {
+    float gateCap, float upCap, int rht64, int formatHint, cudaStream_t stream) {
   return launch_moe_table_gate_up_act_quant_dp4a_dispatch(
       qGate, scalesGate, descGate, qUp, scalesUp, descUp, expertIds, xq, xs,
       actXq, actXs, width, nTokens, topK, numExperts, cols, xBpr, actBpr,
-      layout, actMode, gateCap, upCap, formatHint, stream);
+      layout, actMode, gateCap, upCap, rht64, formatHint, stream);
 }
 
 int mantleCudaMoeActQuantize(const float *gateUp, int8_t *actXq, float *actXs,
@@ -2612,3 +2608,4 @@ extern "C" int mantleCudaMoeTableGroupedMma(
   }
   return (int)cudaGetLastError();
 }
+
