@@ -132,31 +132,57 @@ __device__ __forceinline__ uint32_t tc_pair_u16(uint32_t idx) {
     return __ldg(TC_PAIR_LUT_I8 + (idx & 0x3FFu));
 }
 
+struct TcGlobalLut {
+    __device__ __forceinline__ uint32_t operator()(uint32_t idx) const {
+        return tc_pair_u16(idx);
+    }
+};
+
+// Shared-memory 2 KiB pair LUT reader: avoids random L1TEX sector contention
+// across 32 lanes (25.3 sectors/lookup in L1 vs direct LDS.U16 in SMEM).
+struct TcSmemLut {
+    const uint16_t* __restrict__ lut;
+    __device__ __forceinline__ uint32_t operator()(uint32_t idx) const {
+        return static_cast<uint32_t>(lut[idx & 0x3FFu]);
+    }
+};
+
+__device__ __forceinline__ void tc_load_smem_lut(uint16_t (&s_lut)[1024]) {
+    const uint4* src = reinterpret_cast<const uint4*>(TC_PAIR_LUT_I8);
+    uint4* dst = reinterpret_cast<uint4*>(s_lut);
+    for (int i = threadIdx.x; i < 128; i += blockDim.x) {
+        dst[i] = __ldg(src + i);
+    }
+    __syncthreads();
+}
+
 // Unpacks 16 signed int8 weights (8 pairs) for one quarter of a `tc2` block
 // from two consecutive 32-bit words (`lo` holds bits 0..31, `hi` bits 32..37).
 // Every shift is a compile-time constant so `nvcc` keeps `lo`/`hi` in registers.
-__device__ __forceinline__ uint4 tc2_weights16_pair(uint32_t lo, uint32_t hi) {
+template <typename Lut = TcGlobalLut>
+__device__ __forceinline__ uint4 tc2_weights16_pair(uint32_t lo, uint32_t hi, Lut lut = {}) {
     return make_uint4(
-        tc_pair_u16(lo) | (tc_pair_u16(lo >> 4) << 16),
-        tc_pair_u16(lo >> 8) | (tc_pair_u16(lo >> 12) << 16),
-        tc_pair_u16(lo >> 16) | (tc_pair_u16(lo >> 20) << 16),
-        tc_pair_u16(__funnelshift_r(lo, hi, 24)) |
-            (tc_pair_u16(__funnelshift_r(lo, hi, 28)) << 16));
+        lut(lo) | (lut(lo >> 4) << 16),
+        lut(lo >> 8) | (lut(lo >> 12) << 16),
+        lut(lo >> 16) | (lut(lo >> 20) << 16),
+        lut(__funnelshift_r(lo, hi, 24)) |
+            (lut(__funnelshift_r(lo, hi, 28)) << 16));
 }
 
 // Unpacks 16 signed int8 weights (8 pairs) for one quarter of a `tc3` block
 // from two consecutive 32-bit words (`lo` holds bits 0..31, `hi` bits 32..51).
-__device__ __forceinline__ uint4 tc3_weights16_pair(uint32_t lo, uint32_t hi) {
+template <typename Lut = TcGlobalLut>
+__device__ __forceinline__ uint4 tc3_weights16_pair(uint32_t lo, uint32_t hi, Lut lut = {}) {
     return make_uint4(
-        tc_pair_u16(lo) | (tc_pair_u16(lo >> 6) << 16),
-        tc_pair_u16(lo >> 12) | (tc_pair_u16(lo >> 18) << 16),
-        tc_pair_u16(__funnelshift_r(lo, hi, 24)) |
-            (tc_pair_u16(__funnelshift_r(lo, hi, 30)) << 16),
-        tc_pair_u16(hi >> 4) | (tc_pair_u16(hi >> 10) << 16));
+        lut(lo) | (lut(lo >> 6) << 16),
+        lut(lo >> 12) | (lut(lo >> 18) << 16),
+        lut(__funnelshift_r(lo, hi, 24)) |
+            (lut(__funnelshift_r(lo, hi, 30)) << 16),
+        lut(hi >> 4) | (lut(hi >> 10) << 16));
 }
 
-template <int kBits>
-__device__ __forceinline__ uint4 tc_weights16_words(const uint32_t* w, int q16) {
+template <int kBits, typename Lut = TcGlobalLut>
+__device__ __forceinline__ uint4 tc_weights16_words(const uint32_t* w, int q16, Lut lut = {}) {
     if constexpr (kBits == 2) {
         uint32_t lo, hi;
         if (q16 == 0) {
@@ -172,7 +198,7 @@ __device__ __forceinline__ uint4 tc_weights16_words(const uint32_t* w, int q16) 
             lo = w[3];
             hi = w[0];
         }
-        return tc2_weights16_pair(lo, hi);
+        return tc2_weights16_pair(lo, hi, lut);
     } else {
         uint32_t lo, hi;
         if (q16 == 0) {
@@ -188,20 +214,24 @@ __device__ __forceinline__ uint4 tc_weights16_words(const uint32_t* w, int q16) 
             lo = __funnelshift_r(w[4], w[5], 16);
             hi = __funnelshift_r(w[5], w[0], 16);
         }
-        return tc3_weights16_pair(lo, hi);
+        return tc3_weights16_pair(lo, hi, lut);
     }
 }
 
 // Quarter `q16` (0..3, elements 16*q16..16*q16+15) of a 16-byte `tc2` block.
-__device__ __forceinline__ uint4 tc2_weights16(const uint8_t* __restrict__ blk16, int q16) {
+template <typename Lut = TcGlobalLut>
+__device__ __forceinline__ uint4 tc2_weights16(const uint8_t* __restrict__ blk16, int q16,
+                                               Lut lut = {}) {
     const uint32_t* p = reinterpret_cast<const uint32_t*>(blk16);
     const uint32_t lo = __ldg(p + (q16 & 3));
     const uint32_t hi = __ldg(p + ((q16 + 1) & 3));
-    return tc2_weights16_pair(lo, hi);
+    return tc2_weights16_pair(lo, hi, lut);
 }
 
 // Quarter `q16` (0..3, elements 16*q16..16*q16+15) of a 24-byte `tc3` block.
-__device__ __forceinline__ uint4 tc3_weights16(const uint8_t* __restrict__ blk24, int q16) {
+template <typename Lut = TcGlobalLut>
+__device__ __forceinline__ uint4 tc3_weights16(const uint8_t* __restrict__ blk24, int q16,
+                                               Lut lut = {}) {
     const uint32_t* p = reinterpret_cast<const uint32_t*>(blk24);
     uint32_t lo, hi;
     if (q16 == 0) {
@@ -223,7 +253,7 @@ __device__ __forceinline__ uint4 tc3_weights16(const uint8_t* __restrict__ blk24
         lo = __funnelshift_r(w4, w5, 16);
         hi = __funnelshift_r(w5, w0, 16);
     }
-    return tc3_weights16_pair(lo, hi);
+    return tc3_weights16_pair(lo, hi, lut);
 }
 
 __device__ __forceinline__ int tc2_weight1(const uint8_t* __restrict__ blk16, int e) {
