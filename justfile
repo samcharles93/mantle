@@ -34,27 +34,61 @@ build-vulkan:
 [group('build')]
 install: build
     install -Dm755 target/release/mantle "$HOME/.local/bin/mantle"
-    install -d "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions"
-    target/release/mantle completions bash > "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/mantle"
-    @echo "installed $HOME/.local/bin/mantle and bash completions"
+    @just install-completions
+    @echo "installed $HOME/.local/bin/mantle"
 
 # Build and install CUDA `mantle` to ~/.local/bin
 [group('build')]
 install-cuda:
     cargo build --release -p mantle-app --features cuda
     install -Dm755 target/release/mantle "$HOME/.local/bin/mantle"
-    install -d "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions"
-    target/release/mantle completions bash > "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/mantle"
-    @echo "installed $HOME/.local/bin/mantle (cuda) and bash completions"
+    @just install-completions
+    @echo "installed $HOME/.local/bin/mantle (cuda)"
 
 # Build and install Vulkan `mantle` to ~/.local/bin
 [group('build')]
 install-vulkan:
     cargo build --release -p mantle-app --features vulkan
     install -Dm755 target/release/mantle "$HOME/.local/bin/mantle"
-    install -d "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions"
-    target/release/mantle completions bash > "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/mantle"
-    @echo "installed $HOME/.local/bin/mantle (vulkan) and bash completions"
+    @just install-completions
+    @echo "installed $HOME/.local/bin/mantle (vulkan)"
+
+# Install shell completions for the current $SHELL
+[private]
+install-completions:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    shell_name="$(basename "${SHELL:-}")"
+    case "$shell_name" in
+        bash)
+            dir="${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions"
+            dest="$dir/mantle"
+            ;;
+        zsh)
+            dir="${ZDOTDIR:-$HOME}/.zfunc"
+            dest="$dir/_mantle"
+            ;;
+        fish)
+            dir="${XDG_CONFIG_HOME:-$HOME/.config}/fish/completions"
+            dest="$dir/mantle.fish"
+            ;;
+        elvish)
+            dir="${XDG_CONFIG_HOME:-$HOME/.config}/elvish/lib"
+            dest="$dir/mantle.elv"
+            ;;
+        pwsh|powershell)
+            shell_name="powershell"
+            dir="${XDG_CONFIG_HOME:-$HOME/.config}/powershell/completions"
+            dest="$dir/_mantle.ps1"
+            ;;
+        *)
+            echo "skipping completions: unsupported or unset SHELL='${SHELL:-}'"
+            exit 0
+            ;;
+    esac
+    install -d "$dir"
+    target/release/mantle completions "$shell_name" > "$dest"
+    echo "installed $shell_name completions to $dest"
 
 # Run the merge gate (fmt, clippy, static checks, default tests)
 [group('check')]
