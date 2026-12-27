@@ -82,6 +82,40 @@ impl SplitRates {
         host_slot_macs_per_sec: 1.71e11,
         host_fixed_secs: 0.5e-3,
     };
+
+    /// Scales [`Self::MEASURED`] (recorded on a 12-core/16-thread AVX-VNNI
+    /// laptop) to the current host's thread count and SIMD width so weaker
+    /// non-VNNI CPUs don't take too many cold experts during prefill.
+    pub fn for_current_host() -> Self {
+        let threads = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4);
+        let has_avxvnni = {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                std::is_x86_feature_detected!("avxvnni")
+            }
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            {
+                false
+            }
+        };
+        Self::scaled_for_host(threads, has_avxvnni)
+    }
+
+    pub(crate) fn scaled_for_host(threads: usize, has_avxvnni: bool) -> Self {
+        let thread_ratio = (threads.max(1) as f64 / 16.0).clamp(0.25, 1.5);
+        let vnni_factor = if has_avxvnni { 1.0 } else { 0.45 };
+        Self {
+            stream_bytes_per_sec: Self::MEASURED.stream_bytes_per_sec,
+            host_expert_bytes_per_sec: Self::MEASURED.host_expert_bytes_per_sec
+                * thread_ratio.max(0.5),
+            host_slot_macs_per_sec: Self::MEASURED.host_slot_macs_per_sec
+                * thread_ratio
+                * vnni_factor,
+            host_fixed_secs: Self::MEASURED.host_fixed_secs,
+        }
+    }
 }
 
 /// Picks the experts the CPU evaluates while the device streams the rest.

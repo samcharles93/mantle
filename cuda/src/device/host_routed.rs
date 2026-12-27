@@ -319,7 +319,7 @@ impl HostExpertPool {
             tracker: HotSetTracker::new(experts, cap),
             gpu_slots: 0,
             cpu_slots: 0,
-            split_rates: SplitRates::MEASURED,
+            split_rates: SplitRates::for_current_host(),
             routed_hits: Vec::with_capacity(moe.top_k),
             batch_counts: vec![0; experts],
             batch_cpu_indices: vec![0; SMALL_BATCH_DIRECT_MAX * moe.top_k],

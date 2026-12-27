@@ -54,6 +54,30 @@ fn measured_rates_send_sparse_qwen4_batches_to_the_host() {
 }
 
 #[test]
+fn scaled_split_rates_keep_fewer_experts_on_weaker_non_vnni_hosts() {
+    let bytes = 1_769_472;
+    let macs = 3 * 2048 * 512;
+    let counts = vec![8usize; 256];
+    let laptop = SplitRates::scaled_for_host(16, true);
+    let skylake = SplitRates::scaled_for_host(8, false);
+    assert_eq!(laptop, SplitRates::MEASURED);
+    assert!(skylake.host_expert_bytes_per_sec < laptop.host_expert_bytes_per_sec);
+    assert!(skylake.host_slot_macs_per_sec < laptop.host_slot_macs_per_sec);
+    let laptop_taken = choose_host_experts(&counts, bytes, macs, &laptop)
+        .into_iter()
+        .filter(|&h| h)
+        .count();
+    let skylake_taken = choose_host_experts(&counts, bytes, macs, &skylake)
+        .into_iter()
+        .filter(|&h| h)
+        .count();
+    assert!(
+        skylake_taken < laptop_taken,
+        "weaker non-VNNI host should take fewer experts ({skylake_taken} vs {laptop_taken})"
+    );
+}
+
+#[test]
 fn moe_router_supports_softmax_and_norm_eps() {
     let Ok(cuda) = Cuda::new() else {
         eprintln!("skip: no CUDA device");
