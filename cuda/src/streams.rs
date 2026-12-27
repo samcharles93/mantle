@@ -952,10 +952,13 @@ pub fn stream_mix_activation_rows_quant(
         .checked_mul(rank)
         .ok_or_else(|| CudaError::invalid(OP, "n_rows * rank overflows"))?;
     down.require_len(total, OP)?;
-    if quant.is_some() && n_rows != 1 {
-        return Err(CudaError::invalid(OP, "quantization requires n_rows == 1"));
+    if quant.is_some() && n_rows != 1 && !rank.is_multiple_of(32) {
+        return Err(CudaError::invalid(
+            OP,
+            "multi-row quantization requires rank to be a multiple of 32",
+        ));
     }
-    let (xq_ptr, xs_ptr, _) = quant_target_ptrs(OP, quant, Some(rank))?;
+    let (xq_ptr, xs_ptr, _) = quant_target_ptrs(OP, quant, Some(total))?;
     let rank_c = dim(OP, "rank", rank)?;
     let streams_c = dim(OP, "streams", streams)?;
     let rows_c = dim(OP, "n_rows", n_rows)?;
@@ -3405,5 +3408,102 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn stream_mix_activation_rows_quant_multi_row_matches_unfused() {
+        let _guard = mantle_testkit::gpu_lock();
+        let cuda = Cuda::new().expect("cuda");
+        let n_rows = 4usize;
+        let rank = 64usize;
+        let streams = 4usize;
+        let total = n_rows * rank;
+        let blocks = total / 32;
+        let input: Vec<f32> = (0..total)
+            .map(|i| (((i * 29 + 7) % 101) as f32 - 50.0) * 0.12)
+            .collect();
+
+        let mut d_ref = cuda.alloc_f32(total).expect("alloc ref");
+        d_ref.upload(&cuda, &input).expect("upload ref");
+        stream_mix_activation_rows(&cuda, &mut d_ref, rank, streams, n_rows)
+            .expect("unfused activation");
+        let mut ref_xq = cuda.alloc_i8(total).expect("ref_xq");
+        let mut ref_xs = cuda.alloc_f32(blocks).expect("ref_xs");
+        crate::quant_decode_quantize_x_batch(
+            &cuda,
+            &mut ref_xq,
+            &mut ref_xs,
+            &d_ref,
+            n_rows,
+            rank,
+            rank / 32,
+        )
+        .expect("unfused quant");
+
+        let mut d_fus = cuda.alloc_f32(total).expect("alloc fus");
+        d_fus.upload(&cuda, &input).expect("upload fus");
+        let mut fus_xq = cuda.alloc_i8(total).expect("fus_xq");
+        let mut fus_xs = cuda.alloc_f32(blocks).expect("fus_xs");
+        stream_mix_activation_rows_quant(
+            &cuda,
+            &mut d_fus,
+            rank,
+            streams,
+            n_rows,
+            Some(QuantTarget {
+                xq: &mut fus_xq,
+                xs: &mut fus_xs,
+                cols: total,
+            }),
+        )
+        .expect("fused multi-row activation+quant");
+
+        let mut got_down = vec![0.0f32; total];
+        let mut exp_down = vec![0.0f32; total];
+        let mut got_xq = vec![0i8; total];
+        let mut exp_xq = vec![0i8; total];
+        let mut got_xs = vec![0.0f32; blocks];
+        let mut exp_xs = vec![0.0f32; blocks];
+        d_fus.download(&cuda, &mut got_down).expect("dl fus");
+        d_ref.download(&cuda, &mut exp_down).expect("dl ref");
+        fus_xq.download_i8(&cuda, &mut got_xq).expect("dl xq");
+        ref_xq.download_i8(&cuda, &mut exp_xq).expect("dl ref_xq");
+        fus_xs.download(&cuda, &mut got_xs).expect("dl xs");
+        ref_xs.download(&cuda, &mut exp_xs).expect("dl ref_xs");
+
+        assert_eq!(
+            got_down, exp_down,
+            "down f32 outputs must match bit-for-bit"
+        );
+        assert_eq!(
+            got_xq, exp_xq,
+            "quantized int8 blocks must match bit-for-bit"
+        );
+        assert_eq!(
+            got_xs, exp_xs,
+            "quantized block scales must match bit-for-bit"
+        );
+        // Discrimination: row 0 and row 1 must not be identical.
+        assert_ne!(got_xq[..rank], got_xq[rank..2 * rank]);
+
+        // Unaligned rank with n_rows > 1 must still be rejected.
+        let mut d_bad = cuda.alloc_f32(n_rows * 48).expect("bad down");
+        let mut bad_xq = cuda.alloc_i8(n_rows * 48).expect("bad xq");
+        let mut bad_xs = cuda.alloc_f32(n_rows * 2).expect("bad xs");
+        assert!(
+            stream_mix_activation_rows_quant(
+                &cuda,
+                &mut d_bad,
+                48,
+                streams,
+                n_rows,
+                Some(QuantTarget {
+                    xq: &mut bad_xq,
+                    xs: &mut bad_xs,
+                    cols: n_rows * 48,
+                }),
+            )
+            .is_err()
+        );
     }
 }

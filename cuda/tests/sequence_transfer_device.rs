@@ -298,6 +298,7 @@ fn cuda_attention_f16_park_and_restore_is_bit_identical() {
 
 #[test]
 fn cuda_concurrent_snapshot_keeps_active_seq_and_seeds_peer_bit_identical() {
+    let _gpu_guard = mantle_testkit::gpu_lock();
     let mut model = load_with_kv("minicpm5_moe", true, DeviceKvType::F16);
     let prefix = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10];
     let suffix_a = [20u32, 21, 22];

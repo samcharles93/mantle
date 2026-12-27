@@ -2285,7 +2285,7 @@ int mantleCudaStreamMixActivationQuantF32(
     if (!down || rank <= 0 || streams <= 0 || n_rows <= 0) {
         return cudaErrorInvalidValue;
     }
-    if (xq && (!xs || n_rows != 1)) {
+    if (xq && (!xs || (n_rows != 1 && (rank & 31) != 0))) {
         return cudaErrorInvalidValue;
     }
     size_t total = (size_t)n_rows * (size_t)rank;
