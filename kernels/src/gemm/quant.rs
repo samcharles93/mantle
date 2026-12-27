@@ -26,8 +26,8 @@ use crate::gemm::quant_act::{
     QuantOutputs, quantize_activation_blocks, quantize_i8_pair_bias_blocks,
 };
 use crate::quant::{
-    K6_BLOCK_BYTES, K6Weights, NQ4_BLOCK_BYTES, Nq4Weights, TcWeights, TqWeights, decode_k6_row,
-    decode_nq4_row, decode_tc_row_q8, decode_tq_row, rht64_forward_into,
+    Aq4Weights, K6_BLOCK_BYTES, K6Weights, NQ4_BLOCK_BYTES, Nq4Weights, TcWeights, TqWeights,
+    decode_k6_row, decode_nq4_row, decode_tc_row_q8, decode_tq_row, rht64_forward_into,
 };
 use crate::{cpu, parallel};
 use mcf::{DType, TQ_SUPER_BYTES, bf16_to_f32, fp16_to_f32};
@@ -306,6 +306,14 @@ fn raw_tq<'a>(w: &QuantMat<'a>) -> Option<TqWeights<'a>> {
         blocks_per_group: regions.blocks_per_group,
         supers_per_row,
     })
+}
+
+fn raw_aq4<'a>(w: &QuantMat<'a>) -> Option<Aq4Weights<'a>> {
+    if !w.dtype.is_aq() || !w.cols.is_multiple_of(BLOCK) {
+        return None;
+    }
+    let layout = mcf::aq_payload_layout_for(&[w.rows as u64, w.cols as u64], w.dtype).ok()?;
+    Aq4Weights::from_payload(w.raw, &layout)
 }
 
 /// Raw `nq4-*` payload viewed in place: the gq4 layout, bf16 group scales
@@ -711,6 +719,9 @@ pub fn can_batch_quant(w: &QuantMat<'_>) -> bool {
         return false;
     }
     let blocks_per_row = w.cols / 32;
+    if w.cache.is_none() && (can_nq4_prequant(w) || can_aq4_prequant(w)) {
+        return true;
+    }
     if signed_weights(w).is_some() {
         return f.avx2 && blocks_per_row <= MAX_BLOCKS_PER_ROW;
     }
@@ -1277,10 +1288,28 @@ pub fn can_nq4_prequant(w: &QuantMat<'_>) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         let f = cpu::features();
-        if !f.avx2 || !f.avxvnni {
+        if !(f.avx2 && f.fma) {
             return false;
         }
         raw_nq4(w).is_some_and(|nq4| matches!(nq4.blocks_per_group, 1 | 2 | 4 | 8))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = w;
+        false
+    }
+}
+
+/// Returns `true` when `w` is an `aq4` weight supported by [`matmat_aq4_prequant`]
+/// on this host CPU.
+pub fn can_aq4_prequant(w: &QuantMat<'_>) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f = cpu::features();
+        if !(f.avx2 && f.fma && f.f16c) {
+            return false;
+        }
+        raw_aq4(w).is_some_and(|aq| matches!(aq.group / BLOCK, 1 | 2 | 4 | 8))
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -1305,7 +1334,7 @@ pub fn matmat_nq4_prequant(
     #[cfg(target_arch = "x86_64")]
     {
         let f = cpu::features();
-        if !f.avx2 || !f.avxvnni {
+        if !(f.avx2 && f.fma) {
             return false;
         }
         let Some(nq4) = raw_nq4(w) else {
@@ -1321,19 +1350,103 @@ pub fn matmat_nq4_prequant(
             return false;
         }
         assert!(dst.len() >= act.n * row_count, "nq4 prequant dst too short");
-        // SAFETY: avx2 and avxvnni detected; row bounds and buffer sizes verified.
+        // SAFETY: avx2 + fma (and avxvnni when selected) detected; row bounds
+        // and buffer sizes verified.
         unsafe {
-            avx2::matmat_nq4_prequant_vnni(
-                dst,
-                &nq4,
-                row0,
-                row1,
-                act.blocks,
-                &act.q8_pair[..act.n * act.blocks * BLOCK],
-                &act.scales[..act.n * act.blocks],
-                &act.bias_128[..act.n * act.blocks],
-                act.n,
-            );
+            if f.avxvnni {
+                avx2::matmat_nq4_prequant_vnni(
+                    dst,
+                    &nq4,
+                    row0,
+                    row1,
+                    act.blocks,
+                    &act.q8_pair[..act.n * act.blocks * BLOCK],
+                    &act.scales[..act.n * act.blocks],
+                    &act.bias_128[..act.n * act.blocks],
+                    act.n,
+                );
+            } else {
+                avx2::matmat_nq4_prequant_avx2(
+                    dst,
+                    &nq4,
+                    row0,
+                    row1,
+                    act.blocks,
+                    &act.q8_pair[..act.n * act.blocks * BLOCK],
+                    &act.scales[..act.n * act.blocks],
+                    act.n,
+                );
+            }
+        }
+        true
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (dst, w, row0, row_count, act);
+        false
+    }
+}
+
+/// Direct `aq4 x q8` batched matrix multiply reading pre-quantized activation
+/// rows from `act` without intermediate `i8` weight decoding or heap
+/// allocation. Returns `false` if the weight or host CPU is unsupported.
+pub fn matmat_aq4_prequant(
+    dst: &mut [f32],
+    w: &QuantMat<'_>,
+    row0: usize,
+    row_count: usize,
+    act: &Nq4ActBatch,
+) -> bool {
+    if row_count == 0 || act.n == 0 || w.cols == 0 {
+        return true;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f = cpu::features();
+        if !(f.avx2 && f.fma && f.f16c) {
+            return false;
+        }
+        let Some(aq4) = raw_aq4(w) else {
+            return false;
+        };
+        if !matches!(aq4.group / BLOCK, 1 | 2 | 4 | 8) {
+            return false;
+        }
+        let Some(row1) = row0.checked_add(row_count) else {
+            return false;
+        };
+        if row1 > w.rows || w.cols != act.blocks * BLOCK {
+            return false;
+        }
+        assert!(dst.len() >= act.n * row_count, "aq4 prequant dst too short");
+        // SAFETY: avx2 + fma + f16c (and avxvnni when selected) detected; row
+        // bounds and buffer sizes verified.
+        unsafe {
+            if f.avxvnni {
+                avx2::matmat_aq4_prequant_vnni(
+                    dst,
+                    &aq4,
+                    row0,
+                    row1,
+                    act.blocks,
+                    &act.q8_pair[..act.n * act.blocks * BLOCK],
+                    &act.scales[..act.n * act.blocks],
+                    &act.bias_128[..act.n * act.blocks],
+                    act.n,
+                );
+            } else {
+                avx2::matmat_aq4_prequant_avx2(
+                    dst,
+                    &aq4,
+                    row0,
+                    row1,
+                    act.blocks,
+                    &act.q8_pair[..act.n * act.blocks * BLOCK],
+                    &act.scales[..act.n * act.blocks],
+                    &act.bias_128[..act.n * act.blocks],
+                    act.n,
+                );
+            }
         }
         true
     }
@@ -1375,6 +1488,24 @@ pub fn matmat_quant_rows_serial(
         dst.len() >= n * row_count && x.len() >= n * w.cols,
         "matmat shape mismatch"
     );
+    #[cfg(target_arch = "x86_64")]
+    if w.cache.is_none() && (can_nq4_prequant(w) || can_aq4_prequant(w)) {
+        thread_local! {
+            static SERIAL_4BIT_ACT: std::cell::RefCell<Nq4ActBatch> =
+                const { std::cell::RefCell::new(Nq4ActBatch::new()) };
+        }
+        SERIAL_4BIT_ACT.with(|cell| {
+            let mut act = cell.borrow_mut();
+            act.quantize_rows(x, n, w.cols, false);
+            let ok = if can_nq4_prequant(w) {
+                matmat_nq4_prequant(dst, w, row0, row_count, &act)
+            } else {
+                matmat_aq4_prequant(dst, w, row0, row_count, &act)
+            };
+            debug_assert!(ok);
+        });
+        return;
+    }
     let blocks = w.cols / 32;
     let mut needs = Needs::for_weight(w);
     if needs.repacked && (!row0.is_multiple_of(8) || !row_count.is_multiple_of(8)) {
@@ -2491,26 +2622,33 @@ fn matmat_quant_impl(dst: &mut [f32], w: &QuantMat<'_>, x: &[f32], n: usize, ser
     );
 
     #[cfg(target_arch = "x86_64")]
-    if w.cache.is_none() && can_nq4_prequant(w) {
+    if w.cache.is_none() && (can_nq4_prequant(w) || can_aq4_prequant(w)) {
+        let is_nq4 = can_nq4_prequant(w);
         thread_local! {
             static DENSE_NQ4_ACT: std::cell::RefCell<Nq4ActBatch> =
                 const { std::cell::RefCell::new(Nq4ActBatch::new()) };
         }
+        let run_range = |out: &mut [f32], i0: usize, width: usize, act: &Nq4ActBatch| {
+            let ok = if is_nq4 {
+                matmat_nq4_prequant(out, w, i0, width, act)
+            } else {
+                matmat_aq4_prequant(out, w, i0, width, act)
+            };
+            debug_assert!(ok);
+        };
         let work = n.saturating_mul(w.rows).saturating_mul(w.cols);
         let par = !serial && work >= (1 << 17);
         DENSE_NQ4_ACT.with(|cell| {
             let mut act = cell.borrow_mut();
             act.quantize_rows(x, n, w.cols, par);
             if !par {
-                let ok = matmat_nq4_prequant(dst, w, 0, w.rows, &act);
-                debug_assert!(ok);
+                run_range(dst, 0, w.rows, &act);
                 return;
             }
             parallel::init();
             let threads = rayon::current_num_threads().max(1).min(w.rows.max(1));
             if threads <= 1 {
-                let ok = matmat_nq4_prequant(dst, w, 0, w.rows, &act);
-                debug_assert!(ok);
+                run_range(dst, 0, w.rows, &act);
                 return;
             }
             let align = if n == 1 { 8 } else { 4 };
@@ -2523,8 +2661,7 @@ fn matmat_quant_impl(dst: &mut [f32], w: &QuantMat<'_>, x: &[f32], n: usize, ser
                     let i1 = (i0 + per).min(w.rows);
                     let width = i1 - i0;
                     let mut buf = vec![0.0f32; n * width];
-                    let ok = matmat_nq4_prequant(&mut buf, w, i0, width, act_ref);
-                    debug_assert!(ok);
+                    run_range(&mut buf, i0, width, act_ref);
                     buf
                 })
                 .collect();
@@ -3335,7 +3472,7 @@ fn block_dots(w: &[i8], x: &[i8], out: &mut [i32]) {
 mod avx2 {
     use super::BLOCK;
     use super::fp16_to_f32;
-    use crate::quant::{NQ4_BLOCK_BYTES, Nq4Weights};
+    use crate::quant::{Aq4Weights, NQ4_BLOCK_BYTES, Nq4Weights};
     use core::arch::x86_64::*;
 
     /// Fills `out[b*8 + j] = weight_scale[r + j][b]` for a k-family group
@@ -4327,22 +4464,6 @@ mod avx2 {
     }
 
     #[inline(always)]
-    unsafe fn nq4_dot_row(
-        dp: *const u8,
-        b: usize,
-        mask128: __m128i,
-        table256: __m256i,
-        zero: __m256i,
-        xv: __m256i,
-    ) -> __m256i {
-        // SAFETY: caller ensures `dp` covers block `b` and avx2+avxvnni enabled.
-        unsafe {
-            let w = unpack_nq4_pair_u8(dp.add(b * 16), mask128, table256);
-            dpbusd(zero, w, xv)
-        }
-    }
-
-    #[inline(always)]
     unsafe fn reduce_4x8(a0: __m256i, a1: __m256i, a2: __m256i, a3: __m256i) -> __m128i {
         // SAFETY: pure register work on 256-bit vectors.
         unsafe {
@@ -4394,9 +4515,172 @@ mod avx2 {
         }
     }
 
+    #[inline(always)]
+    unsafe fn unpack_aq4_pair_u8(p: *const u8, mask128: __m128i) -> __m256i {
+        // SAFETY: caller ensures 16 readable bytes at `p` and AVX2.
+        unsafe {
+            let v = _mm_loadu_si128(p.cast::<__m128i>());
+            let lo = _mm_and_si128(v, mask128);
+            let hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask128);
+            _mm256_set_m128i(hi, lo)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn load_fp16_x4(sp: [*const u8; 4], off: usize) -> __m128 {
+        // SAFETY: caller verified F16C and `sp[j]` covers `off..off + 2`.
+        unsafe {
+            let u0 = u16::from_le_bytes([*sp[0].add(off), *sp[0].add(off + 1)]);
+            let u1 = u16::from_le_bytes([*sp[1].add(off), *sp[1].add(off + 1)]);
+            let u2 = u16::from_le_bytes([*sp[2].add(off), *sp[2].add(off + 1)]);
+            let u3 = u16::from_le_bytes([*sp[3].add(off), *sp[3].add(off + 1)]);
+            _mm_cvtph_ps(_mm_setr_epi16(
+                u0 as i16, u1 as i16, u2 as i16, u3 as i16, 0, 0, 0, 0,
+            ))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn load_fp16_x8_ptrs(sp: [*const u8; 8], off: usize) -> __m256 {
+        // SAFETY: caller verified F16C and `sp[j]` covers `off..off + 2`.
+        unsafe {
+            let mut raw = [0u16; 8];
+            for (j, slot) in raw.iter_mut().enumerate() {
+                *slot = u16::from_le_bytes([*sp[j].add(off), *sp[j].add(off + 1)]);
+            }
+            _mm256_cvtph_ps(_mm_loadu_si128(raw.as_ptr() as *const __m128i))
+        }
+    }
+
+    /// Pre-quantized 4-bit block dot trait; `#[inline(always)]` methods inline
+    /// into `#[target_feature]` callers (unlike closures, which do not inherit
+    /// target features and outline with `vzeroupper` + per-intrinsic calls).
+    trait Nq4BlockDot {
+        type State: Copy;
+        unsafe fn prep_x(xv: __m256i) -> __m256i;
+        unsafe fn dot(state: Self::State, w: __m256i, xv: __m256i, xp: __m256i) -> __m256i;
+    }
+
+    struct Nq4VnniBlockDot;
+    impl Nq4BlockDot for Nq4VnniBlockDot {
+        type State = __m256i;
+        #[inline(always)]
+        unsafe fn prep_x(xv: __m256i) -> __m256i {
+            xv
+        }
+        #[inline(always)]
+        unsafe fn dot(zero: Self::State, w: __m256i, _xv: __m256i, xp: __m256i) -> __m256i {
+            unsafe { dpbusd(zero, w, xp) }
+        }
+    }
+
+    struct Nq4Avx2BlockDot;
+    impl Nq4BlockDot for Nq4Avx2BlockDot {
+        type State = __m256i;
+        #[inline(always)]
+        unsafe fn prep_x(xv: __m256i) -> __m256i {
+            unsafe { _mm256_abs_epi8(xv) }
+        }
+        #[inline(always)]
+        unsafe fn dot(ones: Self::State, w: __m256i, xv: __m256i, x_abs: __m256i) -> __m256i {
+            unsafe { _mm256_madd_epi16(_mm256_maddubs_epi16(x_abs, _mm256_sign_epi8(w, xv)), ones) }
+        }
+    }
+
+    trait Aq4BlockDot {
+        type State: Copy;
+        unsafe fn dot(state: Self::State, w: __m256i, xv: __m256i) -> __m256i;
+    }
+
+    struct Aq4VnniBlockDot;
+    impl Aq4BlockDot for Aq4VnniBlockDot {
+        type State = __m256i;
+        #[inline(always)]
+        unsafe fn dot(zero: Self::State, w: __m256i, xv: __m256i) -> __m256i {
+            unsafe { dpbusd(zero, w, xv) }
+        }
+    }
+
+    struct Aq4Avx2BlockDot;
+    impl Aq4BlockDot for Aq4Avx2BlockDot {
+        type State = __m256i;
+        #[inline(always)]
+        unsafe fn dot(ones: Self::State, w: __m256i, xv: __m256i) -> __m256i {
+            unsafe { _mm256_madd_epi16(_mm256_maddubs_epi16(w, xv), ones) }
+        }
+    }
+
+    /// Tile runner trait for [`dispatch_prequant_tiles`] so every arm carries
+    /// `#[inline(always)]` instead of closures that drop `#[target_feature]`.
+    trait PrequantTiles {
+        unsafe fn run_1row(&self, dst: &mut [f32], tile_r0: usize, tile_r1: usize, r: usize);
+        unsafe fn run_2p<const PAIRS: usize, const M: usize>(
+            &self,
+            dst: &mut [f32],
+            tile_r0: usize,
+            tile_r1: usize,
+            r: usize,
+        );
+        unsafe fn run_3row(&self, dst: &mut [f32], tile_r0: usize, tile_r1: usize, r: usize);
+    }
+
+    /// Shared row-tile and token-batch dispatcher for pre-quantized 4-bit GEMM
+    /// (`nq4` and `aq4`, both AVX2 and AVX-VNNI).
+    #[inline(always)]
+    unsafe fn dispatch_prequant_tiles<T: PrequantTiles>(
+        dst: &mut [f32],
+        row0: usize,
+        row1: usize,
+        blocks: usize,
+        n: usize,
+        tiles: &T,
+    ) {
+        let ld = row1 - row0;
+        let row_tile = if n <= 8 {
+            ld
+        } else if blocks > 128 {
+            32
+        } else {
+            64
+        };
+        unsafe {
+            let mut tile_r0 = row0;
+            while tile_r0 < row1 {
+                let tile_r1 = (tile_r0 + row_tile).min(row1);
+                if n == 1 {
+                    tiles.run_1row(dst, tile_r0, tile_r1, 0);
+                    tile_r0 = tile_r1;
+                    continue;
+                }
+                let mut r = 0usize;
+                while r + 8 <= n {
+                    tiles.run_2p::<4, 8>(dst, tile_r0, tile_r1, r);
+                    r += 8;
+                }
+                match n - r {
+                    7 => {
+                        tiles.run_2p::<3, 6>(dst, tile_r0, tile_r1, r);
+                        tiles.run_1row(dst, tile_r0, tile_r1, r + 6);
+                    }
+                    6 => tiles.run_2p::<3, 6>(dst, tile_r0, tile_r1, r),
+                    5 => {
+                        tiles.run_2p::<2, 4>(dst, tile_r0, tile_r1, r);
+                        tiles.run_1row(dst, tile_r0, tile_r1, r + 4);
+                    }
+                    4 => tiles.run_2p::<2, 4>(dst, tile_r0, tile_r1, r),
+                    3 => tiles.run_3row(dst, tile_r0, tile_r1, r),
+                    2 => tiles.run_2p::<1, 2>(dst, tile_r0, tile_r1, r),
+                    1 => tiles.run_1row(dst, tile_r0, tile_r1, r),
+                    _ => {}
+                }
+                tile_r0 = tile_r1;
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "avx2,fma,avxvnni")]
-    unsafe fn nq4_8x1_bpg<const BPG: usize>(
+    #[inline(always)]
+    unsafe fn nq4_8x1_with<const BPG: usize, const SUB_BIAS: bool, D: Nq4BlockDot>(
         dst: &mut [f32],
         nq4: &Nq4Weights<'_>,
         row_start: usize,
@@ -4404,20 +4688,18 @@ mod avx2 {
         blocks: usize,
         q8_pair: &[i8],
         x_scales: &[f32],
-        bias_128: &[i32],
+        bias_128: *const i32,
+        table256: __m256i,
+        state: D::State,
     ) -> usize {
         let data_ptr = nq4.data.as_ptr();
         let scales_ptr = nq4.scales.as_ptr();
         let row_data = blocks * NQ4_BLOCK_BYTES;
         let row_scale = nq4.groups_per_row * 2;
         let mut i = row_start;
-        // SAFETY: bounds checked in `matmat_nq4_prequant`; avx2+fma+avxvnni enabled.
+        // SAFETY: bounds checked in `matmat_nq4_prequant`; AVX2+FMA enabled.
         unsafe {
             let mask128 = _mm_set1_epi8(0x0F);
-            let table256 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
-                crate::quant::NQ4_LEVELS_U8.as_ptr() as *const __m128i,
-            ));
-            let zero = _mm256_setzero_si256();
             while i + 8 <= row_end {
                 let dp: [*const u8; 8] = std::array::from_fn(|j| data_ptr.add((i + j) * row_data));
                 let sp: [*const u8; 8] =
@@ -4425,17 +4707,60 @@ mod avx2 {
                 let mut acc = _mm256_setzero_ps();
                 for b in 0..blocks {
                     let xv = _mm256_loadu_si256(q8_pair.as_ptr().add(b * BLOCK).cast());
-                    let d0 = nq4_dot_row(dp[0], b, mask128, table256, zero, xv);
-                    let d1 = nq4_dot_row(dp[1], b, mask128, table256, zero, xv);
-                    let d2 = nq4_dot_row(dp[2], b, mask128, table256, zero, xv);
-                    let d3 = nq4_dot_row(dp[3], b, mask128, table256, zero, xv);
-                    let d4 = nq4_dot_row(dp[4], b, mask128, table256, zero, xv);
-                    let d5 = nq4_dot_row(dp[5], b, mask128, table256, zero, xv);
-                    let d6 = nq4_dot_row(dp[6], b, mask128, table256, zero, xv);
-                    let d7 = nq4_dot_row(dp[7], b, mask128, table256, zero, xv);
-                    let raw = reduce_8x8_i32(d0, d1, d2, d3, d4, d5, d6, d7);
-                    let xb = _mm256_set1_epi32(*bias_128.get_unchecked(b));
-                    let dots = _mm256_cvtepi32_ps(_mm256_sub_epi32(raw, xb));
+                    let xp = D::prep_x(xv);
+                    let d0 = D::dot(
+                        state,
+                        unpack_nq4_pair_u8(dp[0].add(b * 16), mask128, table256),
+                        xv,
+                        xp,
+                    );
+                    let d1 = D::dot(
+                        state,
+                        unpack_nq4_pair_u8(dp[1].add(b * 16), mask128, table256),
+                        xv,
+                        xp,
+                    );
+                    let d2 = D::dot(
+                        state,
+                        unpack_nq4_pair_u8(dp[2].add(b * 16), mask128, table256),
+                        xv,
+                        xp,
+                    );
+                    let d3 = D::dot(
+                        state,
+                        unpack_nq4_pair_u8(dp[3].add(b * 16), mask128, table256),
+                        xv,
+                        xp,
+                    );
+                    let d4 = D::dot(
+                        state,
+                        unpack_nq4_pair_u8(dp[4].add(b * 16), mask128, table256),
+                        xv,
+                        xp,
+                    );
+                    let d5 = D::dot(
+                        state,
+                        unpack_nq4_pair_u8(dp[5].add(b * 16), mask128, table256),
+                        xv,
+                        xp,
+                    );
+                    let d6 = D::dot(
+                        state,
+                        unpack_nq4_pair_u8(dp[6].add(b * 16), mask128, table256),
+                        xv,
+                        xp,
+                    );
+                    let d7 = D::dot(
+                        state,
+                        unpack_nq4_pair_u8(dp[7].add(b * 16), mask128, table256),
+                        xv,
+                        xp,
+                    );
+                    let mut raw = reduce_8x8_i32(d0, d1, d2, d3, d4, d5, d6, d7);
+                    if SUB_BIAS {
+                        raw = _mm256_sub_epi32(raw, _mm256_set1_epi32(*bias_128.add(b)));
+                    }
+                    let dots = _mm256_cvtepi32_ps(raw);
                     let wsb = load_bf16_scales_x8_ptrs::<BPG>(sp, b);
                     let xs = _mm256_set1_ps(*x_scales.get_unchecked(b));
                     acc = _mm256_add_ps(acc, _mm256_mul_ps(dots, _mm256_mul_ps(wsb, xs)));
@@ -4447,12 +4772,14 @@ mod avx2 {
         i
     }
 
-    /// 4 weight rows x `2 * PAIRS` activation rows packed into `PAIRS` 256-bit
-    /// accumulators (two 4-row token slices per YMM register), keeping up to 8
-    /// tokens resident in 4 YMM accumulators with 1 `vpdpbusd` per block.
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "avx2,fma,avxvnni")]
-    unsafe fn nq4_4x2p_bpg<const PAIRS: usize, const BPG: usize>(
+    #[inline(always)]
+    unsafe fn nq4_4x2p_with<
+        const PAIRS: usize,
+        const BPG: usize,
+        const SUB_BIAS: bool,
+        D: Nq4BlockDot,
+    >(
         dst: &mut [f32],
         ld: usize,
         nq4: &Nq4Weights<'_>,
@@ -4462,8 +4789,10 @@ mod avx2 {
         blocks: usize,
         q8_pair: &[i8],
         x_scales: &[f32],
-        bias_128: &[i32],
+        bias_128: *const i32,
         r0: usize,
+        table256: __m256i,
+        state: D::State,
     ) -> usize {
         let data_ptr = nq4.data.as_ptr();
         let scales_ptr = nq4.scales.as_ptr();
@@ -4471,13 +4800,9 @@ mod avx2 {
         let row_scale = nq4.groups_per_row * 2;
         let row_len = blocks * BLOCK;
         let mut i = row_start;
-        // SAFETY: bounds checked in `matmat_nq4_prequant`; avx2+fma+avxvnni enabled.
+        // SAFETY: bounds checked in `matmat_nq4_prequant`; AVX2+FMA enabled.
         unsafe {
             let mask128 = _mm_set1_epi8(0x0F);
-            let table256 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
-                crate::quant::NQ4_LEVELS_U8.as_ptr() as *const __m128i,
-            ));
-            let zero = _mm256_setzero_si256();
             while i + 4 <= row_end {
                 let dp: [*const u8; 4] = std::array::from_fn(|j| data_ptr.add((i + j) * row_data));
                 let sp: [*const u8; 4] =
@@ -4496,28 +4821,30 @@ mod avx2 {
                         let xa = _mm256_loadu_si256(
                             q8_pair.as_ptr().add(ra * row_len + b * BLOCK).cast(),
                         );
+                        let xpa = D::prep_x(xa);
                         let raw_a = reduce_4x8(
-                            dpbusd(zero, w0, xa),
-                            dpbusd(zero, w1, xa),
-                            dpbusd(zero, w2, xa),
-                            dpbusd(zero, w3, xa),
+                            D::dot(state, w0, xa, xpa),
+                            D::dot(state, w1, xa, xpa),
+                            D::dot(state, w2, xa, xpa),
+                            D::dot(state, w3, xa, xpa),
                         );
                         let xb = _mm256_loadu_si256(
                             q8_pair.as_ptr().add(rb * row_len + b * BLOCK).cast(),
                         );
+                        let xpb = D::prep_x(xb);
                         let raw_b = reduce_4x8(
-                            dpbusd(zero, w0, xb),
-                            dpbusd(zero, w1, xb),
-                            dpbusd(zero, w2, xb),
-                            dpbusd(zero, w3, xb),
+                            D::dot(state, w0, xb, xpb),
+                            D::dot(state, w1, xb, xpb),
+                            D::dot(state, w2, xb, xpb),
+                            D::dot(state, w3, xb, xpb),
                         );
-                        let raw256 = _mm256_set_m128i(raw_b, raw_a);
-                        let bias_a = _mm_set1_epi32(*bias_128.get_unchecked(ra * blocks + b));
-                        let bias_b = _mm_set1_epi32(*bias_128.get_unchecked(rb * blocks + b));
-                        let dots = _mm256_cvtepi32_ps(_mm256_sub_epi32(
-                            raw256,
-                            _mm256_set_m128i(bias_b, bias_a),
-                        ));
+                        let mut raw256 = _mm256_set_m128i(raw_b, raw_a);
+                        if SUB_BIAS {
+                            let bias_a = _mm_set1_epi32(*bias_128.add(ra * blocks + b));
+                            let bias_b = _mm_set1_epi32(*bias_128.add(rb * blocks + b));
+                            raw256 = _mm256_sub_epi32(raw256, _mm256_set_m128i(bias_b, bias_a));
+                        }
+                        let dots = _mm256_cvtepi32_ps(raw256);
                         let xs_a = _mm_set1_ps(*x_scales.get_unchecked(ra * blocks + b));
                         let xs_b = _mm_set1_ps(*x_scales.get_unchecked(rb * blocks + b));
                         let xs256 = _mm256_set_m128(xs_b, xs_a);
@@ -4545,8 +4872,13 @@ mod avx2 {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "avx2,fma,avxvnni")]
-    unsafe fn nq4_4xm_bpg<const M: usize, const BPG: usize>(
+    #[inline(always)]
+    unsafe fn nq4_4xm_with<
+        const M: usize,
+        const BPG: usize,
+        const SUB_BIAS: bool,
+        D: Nq4BlockDot,
+    >(
         dst: &mut [f32],
         ld: usize,
         nq4: &Nq4Weights<'_>,
@@ -4556,8 +4888,10 @@ mod avx2 {
         blocks: usize,
         q8_pair: &[i8],
         x_scales: &[f32],
-        bias_128: &[i32],
+        bias_128: *const i32,
         r0: usize,
+        table256: __m256i,
+        state: D::State,
     ) -> usize {
         let data_ptr = nq4.data.as_ptr();
         let scales_ptr = nq4.scales.as_ptr();
@@ -4565,13 +4899,9 @@ mod avx2 {
         let row_scale = nq4.groups_per_row * 2;
         let row_len = blocks * BLOCK;
         let mut i = row_start;
-        // SAFETY: bounds checked in `matmat_nq4_prequant`; avx2+fma+avxvnni enabled.
+        // SAFETY: bounds checked in `matmat_nq4_prequant`; AVX2+FMA enabled.
         unsafe {
             let mask128 = _mm_set1_epi8(0x0F);
-            let table256 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
-                crate::quant::NQ4_LEVELS_U8.as_ptr() as *const __m128i,
-            ));
-            let zero = _mm256_setzero_si256();
             while i + 4 <= row_end {
                 let dp: [*const u8; 4] = std::array::from_fn(|j| data_ptr.add((i + j) * row_data));
                 let sp: [*const u8; 4] =
@@ -4588,14 +4918,17 @@ mod avx2 {
                         let xv = _mm256_loadu_si256(
                             q8_pair.as_ptr().add(r * row_len + b * BLOCK).cast(),
                         );
-                        let raw = reduce_4x8(
-                            dpbusd(zero, w0, xv),
-                            dpbusd(zero, w1, xv),
-                            dpbusd(zero, w2, xv),
-                            dpbusd(zero, w3, xv),
+                        let xp = D::prep_x(xv);
+                        let mut raw = reduce_4x8(
+                            D::dot(state, w0, xv, xp),
+                            D::dot(state, w1, xv, xp),
+                            D::dot(state, w2, xv, xp),
+                            D::dot(state, w3, xv, xp),
                         );
-                        let xb = _mm_set1_epi32(*bias_128.get_unchecked(r * blocks + b));
-                        let dots = _mm_cvtepi32_ps(_mm_sub_epi32(raw, xb));
+                        if SUB_BIAS {
+                            raw = _mm_sub_epi32(raw, _mm_set1_epi32(*bias_128.add(r * blocks + b)));
+                        }
+                        let dots = _mm_cvtepi32_ps(raw);
                         let xs = _mm_set1_ps(*x_scales.get_unchecked(r * blocks + b));
                         *acc_t = _mm_add_ps(*acc_t, _mm_mul_ps(dots, _mm_mul_ps(ws, xs)));
                     }
@@ -4611,8 +4944,13 @@ mod avx2 {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "avx2,fma,avxvnni")]
-    unsafe fn nq4_1xm_bpg<const M: usize, const BPG: usize>(
+    #[inline(always)]
+    unsafe fn nq4_1xm_with<
+        const M: usize,
+        const BPG: usize,
+        const SUB_BIAS: bool,
+        D: Nq4BlockDot,
+    >(
         dst: &mut [f32],
         ld: usize,
         nq4: &Nq4Weights<'_>,
@@ -4622,21 +4960,19 @@ mod avx2 {
         blocks: usize,
         q8_pair: &[i8],
         x_scales: &[f32],
-        bias_128: &[i32],
+        bias_128: *const i32,
         r0: usize,
+        table256: __m256i,
+        state: D::State,
     ) {
         let data_ptr = nq4.data.as_ptr();
         let scales_ptr = nq4.scales.as_ptr();
         let row_data = blocks * NQ4_BLOCK_BYTES;
         let row_scale = nq4.groups_per_row * 2;
         let row_len = blocks * BLOCK;
-        // SAFETY: bounds checked in `matmat_nq4_prequant`; avx2+fma+avxvnni enabled.
+        // SAFETY: bounds checked in `matmat_nq4_prequant`; AVX2+FMA enabled.
         unsafe {
             let mask128 = _mm_set1_epi8(0x0F);
-            let table256 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
-                crate::quant::NQ4_LEVELS_U8.as_ptr() as *const __m128i,
-            ));
-            let zero = _mm256_setzero_si256();
             for i in row_start..row_end {
                 let dp = data_ptr.add(i * row_data);
                 let sp = scales_ptr.add(i * row_scale);
@@ -4652,10 +4988,13 @@ mod avx2 {
                         let xv = _mm256_loadu_si256(
                             q8_pair.as_ptr().add(r * row_len + b * BLOCK).cast(),
                         );
-                        let dot = hsum8_epi32(dpbusd(zero, w, xv))
-                            - *bias_128.get_unchecked(r * blocks + b);
+                        let xp = D::prep_x(xv);
+                        let mut d = hsum8_epi32(D::dot(state, w, xv, xp));
+                        if SUB_BIAS {
+                            d -= *bias_128.add(r * blocks + b);
+                        }
                         let xs = *x_scales.get_unchecked(r * blocks + b);
-                        *acc_t += (dot as f32) * (ws * xs);
+                        *acc_t += (d as f32) * (ws * xs);
                     }
                 }
                 for (t, &v) in acc.iter().enumerate() {
@@ -4665,48 +5004,158 @@ mod avx2 {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "avx2,fma,avxvnni")]
-    unsafe fn nq4_prequant_1_row_range<const BPG: usize>(
-        dst: &mut [f32],
+    struct Nq4TileRunner<'a, const BPG: usize, const SUB_BIAS: bool, D: Nq4BlockDot> {
         ld: usize,
-        nq4: &Nq4Weights<'_>,
+        nq4: &'a Nq4Weights<'a>,
         row0: usize,
-        tile_r0: usize,
-        tile_r1: usize,
         blocks: usize,
-        q8_pair: &[i8],
-        x_scales: &[f32],
-        bias_128: &[i32],
-        r: usize,
-    ) {
-        let row_len = blocks * BLOCK;
-        let col0 = tile_r0 - row0;
-        let col1 = tile_r1 - row0;
-        // SAFETY: forwarded from `nq4_prequant_bpg`.
-        unsafe {
-            let next = nq4_8x1_bpg::<BPG>(
-                &mut dst[r * ld + col0..r * ld + col1],
-                nq4,
-                tile_r0,
-                tile_r1,
-                blocks,
-                &q8_pair[r * row_len..(r + 1) * row_len],
-                &x_scales[r * blocks..(r + 1) * blocks],
-                &bias_128[r * blocks..(r + 1) * blocks],
-            );
-            let tail = nq4_4xm_bpg::<1, BPG>(
-                dst, ld, nq4, row0, next, tile_r1, blocks, q8_pair, x_scales, bias_128, r,
-            );
-            nq4_1xm_bpg::<1, BPG>(
-                dst, ld, nq4, row0, tail, tile_r1, blocks, q8_pair, x_scales, bias_128, r,
-            );
+        q8_pair: &'a [i8],
+        x_scales: &'a [f32],
+        bias_128: *const i32,
+        table256: __m256i,
+        state: D::State,
+    }
+
+    impl<const BPG: usize, const SUB_BIAS: bool, D: Nq4BlockDot> PrequantTiles
+        for Nq4TileRunner<'_, BPG, SUB_BIAS, D>
+    {
+        #[inline(always)]
+        unsafe fn run_1row(&self, dst: &mut [f32], tile_r0: usize, tile_r1: usize, r: usize) {
+            let row_len = self.blocks * BLOCK;
+            let col0 = tile_r0 - self.row0;
+            let col1 = tile_r1 - self.row0;
+            unsafe {
+                let next = nq4_8x1_with::<BPG, SUB_BIAS, D>(
+                    &mut dst[r * self.ld + col0..r * self.ld + col1],
+                    self.nq4,
+                    tile_r0,
+                    tile_r1,
+                    self.blocks,
+                    &self.q8_pair[r * row_len..(r + 1) * row_len],
+                    &self.x_scales[r * self.blocks..(r + 1) * self.blocks],
+                    if SUB_BIAS {
+                        self.bias_128.add(r * self.blocks)
+                    } else {
+                        self.bias_128
+                    },
+                    self.table256,
+                    self.state,
+                );
+                let tail = nq4_4xm_with::<1, BPG, SUB_BIAS, D>(
+                    dst,
+                    self.ld,
+                    self.nq4,
+                    self.row0,
+                    next,
+                    tile_r1,
+                    self.blocks,
+                    self.q8_pair,
+                    self.x_scales,
+                    self.bias_128,
+                    r,
+                    self.table256,
+                    self.state,
+                );
+                nq4_1xm_with::<1, BPG, SUB_BIAS, D>(
+                    dst,
+                    self.ld,
+                    self.nq4,
+                    self.row0,
+                    tail,
+                    tile_r1,
+                    self.blocks,
+                    self.q8_pair,
+                    self.x_scales,
+                    self.bias_128,
+                    r,
+                    self.table256,
+                    self.state,
+                );
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn run_2p<const PAIRS: usize, const M: usize>(
+            &self,
+            dst: &mut [f32],
+            tile_r0: usize,
+            tile_r1: usize,
+            r: usize,
+        ) {
+            unsafe {
+                let next = nq4_4x2p_with::<PAIRS, BPG, SUB_BIAS, D>(
+                    dst,
+                    self.ld,
+                    self.nq4,
+                    self.row0,
+                    tile_r0,
+                    tile_r1,
+                    self.blocks,
+                    self.q8_pair,
+                    self.x_scales,
+                    self.bias_128,
+                    r,
+                    self.table256,
+                    self.state,
+                );
+                nq4_1xm_with::<M, BPG, SUB_BIAS, D>(
+                    dst,
+                    self.ld,
+                    self.nq4,
+                    self.row0,
+                    next,
+                    tile_r1,
+                    self.blocks,
+                    self.q8_pair,
+                    self.x_scales,
+                    self.bias_128,
+                    r,
+                    self.table256,
+                    self.state,
+                );
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn run_3row(&self, dst: &mut [f32], tile_r0: usize, tile_r1: usize, r: usize) {
+            unsafe {
+                let next = nq4_4xm_with::<3, BPG, SUB_BIAS, D>(
+                    dst,
+                    self.ld,
+                    self.nq4,
+                    self.row0,
+                    tile_r0,
+                    tile_r1,
+                    self.blocks,
+                    self.q8_pair,
+                    self.x_scales,
+                    self.bias_128,
+                    r,
+                    self.table256,
+                    self.state,
+                );
+                nq4_1xm_with::<3, BPG, SUB_BIAS, D>(
+                    dst,
+                    self.ld,
+                    self.nq4,
+                    self.row0,
+                    next,
+                    tile_r1,
+                    self.blocks,
+                    self.q8_pair,
+                    self.x_scales,
+                    self.bias_128,
+                    r,
+                    self.table256,
+                    self.state,
+                );
+            }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "avx2,fma,avxvnni")]
-    unsafe fn nq4_prequant_bpg<const BPG: usize>(
+    #[inline(always)]
+    unsafe fn nq4_prequant_with<const BPG: usize, const SUB_BIAS: bool, D: Nq4BlockDot>(
         dst: &mut [f32],
         nq4: &Nq4Weights<'_>,
         row0: usize,
@@ -4714,141 +5163,23 @@ mod avx2 {
         blocks: usize,
         q8_pair: &[i8],
         x_scales: &[f32],
-        bias_128: &[i32],
+        bias_128: *const i32,
         n: usize,
+        table256: __m256i,
+        state: D::State,
     ) {
-        let ld = row1 - row0;
-        // Block weight rows into L2-resident tiles when `n > 8` so weights are
-        // fetched once from DRAM/L3 and reused across all token tiles.
-        let row_tile = if n <= 8 {
-            ld
-        } else if blocks > 128 {
-            32
-        } else {
-            64
+        let runner = Nq4TileRunner::<BPG, SUB_BIAS, D> {
+            ld: row1 - row0,
+            nq4,
+            row0,
+            blocks,
+            q8_pair,
+            x_scales,
+            bias_128,
+            table256,
+            state,
         };
-        // SAFETY: forwarded from caller.
-        unsafe {
-            let mut tile_r0 = row0;
-            while tile_r0 < row1 {
-                let tile_r1 = (tile_r0 + row_tile).min(row1);
-                if n == 1 {
-                    nq4_prequant_1_row_range::<BPG>(
-                        dst, ld, nq4, row0, tile_r0, tile_r1, blocks, q8_pair, x_scales, bias_128,
-                        0,
-                    );
-                    tile_r0 = tile_r1;
-                    continue;
-                }
-                let mut r = 0usize;
-                while r + 8 <= n {
-                    let next = nq4_4x2p_bpg::<4, BPG>(
-                        dst, ld, nq4, row0, tile_r0, tile_r1, blocks, q8_pair, x_scales, bias_128,
-                        r,
-                    );
-                    nq4_1xm_bpg::<8, BPG>(
-                        dst, ld, nq4, row0, next, tile_r1, blocks, q8_pair, x_scales, bias_128, r,
-                    );
-                    r += 8;
-                }
-                match n - r {
-                    7 => {
-                        let next = nq4_4x2p_bpg::<3, BPG>(
-                            dst, ld, nq4, row0, tile_r0, tile_r1, blocks, q8_pair, x_scales,
-                            bias_128, r,
-                        );
-                        nq4_1xm_bpg::<6, BPG>(
-                            dst, ld, nq4, row0, next, tile_r1, blocks, q8_pair, x_scales, bias_128,
-                            r,
-                        );
-                        nq4_prequant_1_row_range::<BPG>(
-                            dst,
-                            ld,
-                            nq4,
-                            row0,
-                            tile_r0,
-                            tile_r1,
-                            blocks,
-                            q8_pair,
-                            x_scales,
-                            bias_128,
-                            r + 6,
-                        );
-                    }
-                    6 => {
-                        let next = nq4_4x2p_bpg::<3, BPG>(
-                            dst, ld, nq4, row0, tile_r0, tile_r1, blocks, q8_pair, x_scales,
-                            bias_128, r,
-                        );
-                        nq4_1xm_bpg::<6, BPG>(
-                            dst, ld, nq4, row0, next, tile_r1, blocks, q8_pair, x_scales, bias_128,
-                            r,
-                        );
-                    }
-                    5 => {
-                        let next = nq4_4x2p_bpg::<2, BPG>(
-                            dst, ld, nq4, row0, tile_r0, tile_r1, blocks, q8_pair, x_scales,
-                            bias_128, r,
-                        );
-                        nq4_1xm_bpg::<4, BPG>(
-                            dst, ld, nq4, row0, next, tile_r1, blocks, q8_pair, x_scales, bias_128,
-                            r,
-                        );
-                        nq4_prequant_1_row_range::<BPG>(
-                            dst,
-                            ld,
-                            nq4,
-                            row0,
-                            tile_r0,
-                            tile_r1,
-                            blocks,
-                            q8_pair,
-                            x_scales,
-                            bias_128,
-                            r + 4,
-                        );
-                    }
-                    4 => {
-                        let next = nq4_4x2p_bpg::<2, BPG>(
-                            dst, ld, nq4, row0, tile_r0, tile_r1, blocks, q8_pair, x_scales,
-                            bias_128, r,
-                        );
-                        nq4_1xm_bpg::<4, BPG>(
-                            dst, ld, nq4, row0, next, tile_r1, blocks, q8_pair, x_scales, bias_128,
-                            r,
-                        );
-                    }
-                    3 => {
-                        let next = nq4_4xm_bpg::<3, BPG>(
-                            dst, ld, nq4, row0, tile_r0, tile_r1, blocks, q8_pair, x_scales,
-                            bias_128, r,
-                        );
-                        nq4_1xm_bpg::<3, BPG>(
-                            dst, ld, nq4, row0, next, tile_r1, blocks, q8_pair, x_scales, bias_128,
-                            r,
-                        );
-                    }
-                    2 => {
-                        let next = nq4_4x2p_bpg::<1, BPG>(
-                            dst, ld, nq4, row0, tile_r0, tile_r1, blocks, q8_pair, x_scales,
-                            bias_128, r,
-                        );
-                        nq4_1xm_bpg::<2, BPG>(
-                            dst, ld, nq4, row0, next, tile_r1, blocks, q8_pair, x_scales, bias_128,
-                            r,
-                        );
-                    }
-                    1 => {
-                        nq4_prequant_1_row_range::<BPG>(
-                            dst, ld, nq4, row0, tile_r0, tile_r1, blocks, q8_pair, x_scales,
-                            bias_128, r,
-                        );
-                    }
-                    _ => {}
-                }
-                tile_r0 = tile_r1;
-            }
-        }
+        unsafe { dispatch_prequant_tiles(dst, row0, row1, blocks, n, &runner) };
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4866,20 +5197,647 @@ mod avx2 {
     ) {
         // SAFETY: forwarded from `matmat_nq4_prequant`.
         unsafe {
+            let table256 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                crate::quant::NQ4_LEVELS_U8.as_ptr() as *const __m128i,
+            ));
+            let zero = _mm256_setzero_si256();
+            let bp = bias_128.as_ptr();
             match nq4.blocks_per_group {
-                1 => nq4_prequant_bpg::<1>(
-                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n,
+                1 => nq4_prequant_with::<1, true, Nq4VnniBlockDot>(
+                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, zero,
                 ),
-                2 => nq4_prequant_bpg::<2>(
-                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n,
+                2 => nq4_prequant_with::<2, true, Nq4VnniBlockDot>(
+                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, zero,
                 ),
-                4 => nq4_prequant_bpg::<4>(
-                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n,
+                4 => nq4_prequant_with::<4, true, Nq4VnniBlockDot>(
+                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, zero,
                 ),
-                _ => nq4_prequant_bpg::<8>(
-                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n,
+                _ => nq4_prequant_with::<8, true, Nq4VnniBlockDot>(
+                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, zero,
                 ),
             }
+        }
+    }
+
+    /// Non-VNNI AVX2 direct `nq4 x q8` prefill kernel: `|x|` (`0..=128`) is
+    /// computed once per token across 4 weight rows and multiplied by
+    /// `sign(w, x)` (`-127..=127`) with `vpmaddubsw` + `vpmaddwd`, zero
+    /// saturation and zero bias subtraction.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn matmat_nq4_prequant_avx2(
+        dst: &mut [f32],
+        nq4: &Nq4Weights<'_>,
+        row0: usize,
+        row1: usize,
+        blocks: usize,
+        q8_pair: &[i8],
+        x_scales: &[f32],
+        n: usize,
+    ) {
+        // SAFETY: forwarded from `matmat_nq4_prequant`.
+        unsafe {
+            let table256 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                mcf::NQ4_LEVELS.as_ptr() as *const __m128i
+            ));
+            let ones = _mm256_set1_epi16(1);
+            let bp = core::ptr::null();
+            match nq4.blocks_per_group {
+                1 => nq4_prequant_with::<1, false, Nq4Avx2BlockDot>(
+                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, ones,
+                ),
+                2 => nq4_prequant_with::<2, false, Nq4Avx2BlockDot>(
+                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, ones,
+                ),
+                4 => nq4_prequant_with::<4, false, Nq4Avx2BlockDot>(
+                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, ones,
+                ),
+                _ => nq4_prequant_with::<8, false, Nq4Avx2BlockDot>(
+                    dst, nq4, row0, row1, blocks, q8_pair, x_scales, bp, n, table256, ones,
+                ),
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn aq4_8x1_with<const BPG: usize, const IS_OFFSET: bool, D: Aq4BlockDot>(
+        dst: &mut [f32],
+        aq4: &Aq4Weights<'_>,
+        row_start: usize,
+        row_end: usize,
+        blocks: usize,
+        q8_pair: &[i8],
+        x_scales: &[f32],
+        bias_128: &[i32],
+        state: D::State,
+    ) -> usize {
+        let data_ptr = aq4.data.as_ptr();
+        let scales_ptr = aq4.scales.as_ptr();
+        let bias_w_ptr = aq4.bias.as_ptr();
+        let row_data = blocks * mcf::AQ4_BLOCK_BYTES;
+        let row_scale = aq4.groups_per_row * 2;
+        let mut i = row_start;
+        // SAFETY: bounds checked in `matmat_aq4_prequant`; AVX2+FMA+F16C enabled.
+        unsafe {
+            let mask128 = _mm_set1_epi8(0x0F);
+            while i + 8 <= row_end {
+                let dp: [*const u8; 8] = std::array::from_fn(|j| data_ptr.add((i + j) * row_data));
+                let sp: [*const u8; 8] =
+                    std::array::from_fn(|j| scales_ptr.add((i + j) * row_scale));
+                let bp: [*const u8; 8] =
+                    std::array::from_fn(|j| bias_w_ptr.add((i + j) * row_scale));
+                let mut acc = _mm256_setzero_ps();
+                let mut b0 = 0usize;
+                while b0 < blocks {
+                    let off = (b0 / BPG) * 2;
+                    let wa = load_fp16_x8_ptrs(sp, off);
+                    let wb_raw = load_fp16_x8_ptrs(bp, off);
+                    let wb = if IS_OFFSET {
+                        _mm256_mul_ps(wa, wb_raw)
+                    } else {
+                        wb_raw
+                    };
+                    let b_end = (b0 + BPG).min(blocks);
+                    for b in b0..b_end {
+                        let xv = _mm256_loadu_si256(q8_pair.as_ptr().add(b * BLOCK).cast());
+                        let raw = reduce_8x8_i32(
+                            D::dot(state, unpack_aq4_pair_u8(dp[0].add(b * 16), mask128), xv),
+                            D::dot(state, unpack_aq4_pair_u8(dp[1].add(b * 16), mask128), xv),
+                            D::dot(state, unpack_aq4_pair_u8(dp[2].add(b * 16), mask128), xv),
+                            D::dot(state, unpack_aq4_pair_u8(dp[3].add(b * 16), mask128), xv),
+                            D::dot(state, unpack_aq4_pair_u8(dp[4].add(b * 16), mask128), xv),
+                            D::dot(state, unpack_aq4_pair_u8(dp[5].add(b * 16), mask128), xv),
+                            D::dot(state, unpack_aq4_pair_u8(dp[6].add(b * 16), mask128), xv),
+                            D::dot(state, unpack_aq4_pair_u8(dp[7].add(b * 16), mask128), xv),
+                        );
+                        let dots = _mm256_cvtepi32_ps(raw);
+                        let xsum = _mm256_set1_ps((*bias_128.get_unchecked(b) >> 7) as f32);
+                        let xs = _mm256_set1_ps(*x_scales.get_unchecked(b));
+                        let term = _mm256_fmadd_ps(wa, dots, _mm256_mul_ps(wb, xsum));
+                        acc = _mm256_fmadd_ps(term, xs, acc);
+                    }
+                    b0 = b_end;
+                }
+                _mm256_storeu_ps(dst.as_mut_ptr().add(i - row_start), acc);
+                i += 8;
+            }
+        }
+        i
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn aq4_4x2p_with<
+        const PAIRS: usize,
+        const BPG: usize,
+        const IS_OFFSET: bool,
+        D: Aq4BlockDot,
+    >(
+        dst: &mut [f32],
+        ld: usize,
+        aq4: &Aq4Weights<'_>,
+        row0: usize,
+        row_start: usize,
+        row_end: usize,
+        blocks: usize,
+        q8_pair: &[i8],
+        x_scales: &[f32],
+        bias_128: &[i32],
+        r0: usize,
+        state: D::State,
+    ) -> usize {
+        let data_ptr = aq4.data.as_ptr();
+        let scales_ptr = aq4.scales.as_ptr();
+        let bias_w_ptr = aq4.bias.as_ptr();
+        let row_data = blocks * mcf::AQ4_BLOCK_BYTES;
+        let row_scale = aq4.groups_per_row * 2;
+        let row_len = blocks * BLOCK;
+        let mut i = row_start;
+        // SAFETY: bounds checked in `matmat_aq4_prequant`; AVX2+FMA+F16C enabled.
+        unsafe {
+            let mask128 = _mm_set1_epi8(0x0F);
+            while i + 4 <= row_end {
+                let dp: [*const u8; 4] = std::array::from_fn(|j| data_ptr.add((i + j) * row_data));
+                let sp: [*const u8; 4] =
+                    std::array::from_fn(|j| scales_ptr.add((i + j) * row_scale));
+                let bp: [*const u8; 4] =
+                    std::array::from_fn(|j| bias_w_ptr.add((i + j) * row_scale));
+                let mut acc = [_mm256_setzero_ps(); PAIRS];
+                let mut b0 = 0usize;
+                while b0 < blocks {
+                    let off = (b0 / BPG) * 2;
+                    let wa128 = load_fp16_x4(sp, off);
+                    let wb128_raw = load_fp16_x4(bp, off);
+                    let wb128 = if IS_OFFSET {
+                        _mm_mul_ps(wa128, wb128_raw)
+                    } else {
+                        wb128_raw
+                    };
+                    let wa256 = _mm256_set_m128(wa128, wa128);
+                    let wb256 = _mm256_set_m128(wb128, wb128);
+                    let b_end = (b0 + BPG).min(blocks);
+                    for b in b0..b_end {
+                        let w0 = unpack_aq4_pair_u8(dp[0].add(b * 16), mask128);
+                        let w1 = unpack_aq4_pair_u8(dp[1].add(b * 16), mask128);
+                        let w2 = unpack_aq4_pair_u8(dp[2].add(b * 16), mask128);
+                        let w3 = unpack_aq4_pair_u8(dp[3].add(b * 16), mask128);
+                        for (p, acc_p) in acc.iter_mut().enumerate() {
+                            let ra = r0 + p * 2;
+                            let rb = ra + 1;
+                            let xa = _mm256_loadu_si256(
+                                q8_pair.as_ptr().add(ra * row_len + b * BLOCK).cast(),
+                            );
+                            let raw_a = reduce_4x8(
+                                D::dot(state, w0, xa),
+                                D::dot(state, w1, xa),
+                                D::dot(state, w2, xa),
+                                D::dot(state, w3, xa),
+                            );
+                            let xb = _mm256_loadu_si256(
+                                q8_pair.as_ptr().add(rb * row_len + b * BLOCK).cast(),
+                            );
+                            let raw_b = reduce_4x8(
+                                D::dot(state, w0, xb),
+                                D::dot(state, w1, xb),
+                                D::dot(state, w2, xb),
+                                D::dot(state, w3, xb),
+                            );
+                            let dots = _mm256_cvtepi32_ps(_mm256_set_m128i(raw_b, raw_a));
+                            let xsum_a =
+                                _mm_set1_ps((*bias_128.get_unchecked(ra * blocks + b) >> 7) as f32);
+                            let xsum_b =
+                                _mm_set1_ps((*bias_128.get_unchecked(rb * blocks + b) >> 7) as f32);
+                            let xsum256 = _mm256_set_m128(xsum_b, xsum_a);
+                            let xs_a = _mm_set1_ps(*x_scales.get_unchecked(ra * blocks + b));
+                            let xs_b = _mm_set1_ps(*x_scales.get_unchecked(rb * blocks + b));
+                            let xs256 = _mm256_set_m128(xs_b, xs_a);
+                            let term = _mm256_fmadd_ps(wa256, dots, _mm256_mul_ps(wb256, xsum256));
+                            *acc_p = _mm256_fmadd_ps(term, xs256, *acc_p);
+                        }
+                    }
+                    b0 = b_end;
+                }
+                let col = i - row0;
+                for (p, &acc_p) in acc.iter().enumerate() {
+                    let ra = r0 + p * 2;
+                    let rb = ra + 1;
+                    _mm_storeu_ps(
+                        dst.as_mut_ptr().add(ra * ld + col),
+                        _mm256_castps256_ps128(acc_p),
+                    );
+                    _mm_storeu_ps(
+                        dst.as_mut_ptr().add(rb * ld + col),
+                        _mm256_extractf128_ps::<1>(acc_p),
+                    );
+                }
+                i += 4;
+            }
+        }
+        i
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn aq4_4xm_with<
+        const M: usize,
+        const BPG: usize,
+        const IS_OFFSET: bool,
+        D: Aq4BlockDot,
+    >(
+        dst: &mut [f32],
+        ld: usize,
+        aq4: &Aq4Weights<'_>,
+        row0: usize,
+        row_start: usize,
+        row_end: usize,
+        blocks: usize,
+        q8_pair: &[i8],
+        x_scales: &[f32],
+        bias_128: &[i32],
+        r0: usize,
+        state: D::State,
+    ) -> usize {
+        let data_ptr = aq4.data.as_ptr();
+        let scales_ptr = aq4.scales.as_ptr();
+        let bias_w_ptr = aq4.bias.as_ptr();
+        let row_data = blocks * mcf::AQ4_BLOCK_BYTES;
+        let row_scale = aq4.groups_per_row * 2;
+        let row_len = blocks * BLOCK;
+        let mut i = row_start;
+        // SAFETY: bounds checked in `matmat_aq4_prequant`; AVX2+FMA+F16C enabled.
+        unsafe {
+            let mask128 = _mm_set1_epi8(0x0F);
+            while i + 4 <= row_end {
+                let dp: [*const u8; 4] = std::array::from_fn(|j| data_ptr.add((i + j) * row_data));
+                let sp: [*const u8; 4] =
+                    std::array::from_fn(|j| scales_ptr.add((i + j) * row_scale));
+                let bp: [*const u8; 4] =
+                    std::array::from_fn(|j| bias_w_ptr.add((i + j) * row_scale));
+                let mut acc = [_mm_setzero_ps(); M];
+                let mut b0 = 0usize;
+                while b0 < blocks {
+                    let off = (b0 / BPG) * 2;
+                    let wa = load_fp16_x4(sp, off);
+                    let wb_raw = load_fp16_x4(bp, off);
+                    let wb = if IS_OFFSET {
+                        _mm_mul_ps(wa, wb_raw)
+                    } else {
+                        wb_raw
+                    };
+                    let b_end = (b0 + BPG).min(blocks);
+                    for b in b0..b_end {
+                        let w0 = unpack_aq4_pair_u8(dp[0].add(b * 16), mask128);
+                        let w1 = unpack_aq4_pair_u8(dp[1].add(b * 16), mask128);
+                        let w2 = unpack_aq4_pair_u8(dp[2].add(b * 16), mask128);
+                        let w3 = unpack_aq4_pair_u8(dp[3].add(b * 16), mask128);
+                        for (t, acc_t) in acc.iter_mut().enumerate() {
+                            let r = r0 + t;
+                            let xv = _mm256_loadu_si256(
+                                q8_pair.as_ptr().add(r * row_len + b * BLOCK).cast(),
+                            );
+                            let raw = reduce_4x8(
+                                D::dot(state, w0, xv),
+                                D::dot(state, w1, xv),
+                                D::dot(state, w2, xv),
+                                D::dot(state, w3, xv),
+                            );
+                            let dots = _mm_cvtepi32_ps(raw);
+                            let xsum =
+                                _mm_set1_ps((*bias_128.get_unchecked(r * blocks + b) >> 7) as f32);
+                            let xs = _mm_set1_ps(*x_scales.get_unchecked(r * blocks + b));
+                            let term = _mm_fmadd_ps(wa, dots, _mm_mul_ps(wb, xsum));
+                            *acc_t = _mm_fmadd_ps(term, xs, *acc_t);
+                        }
+                    }
+                    b0 = b_end;
+                }
+                for (t, &acc_t) in acc.iter().enumerate() {
+                    let out_ptr = dst.as_mut_ptr().add((r0 + t) * ld + (i - row0));
+                    _mm_storeu_ps(out_ptr, acc_t);
+                }
+                i += 4;
+            }
+        }
+        i
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn aq4_1xm_with<
+        const M: usize,
+        const BPG: usize,
+        const IS_OFFSET: bool,
+        D: Aq4BlockDot,
+    >(
+        dst: &mut [f32],
+        ld: usize,
+        aq4: &Aq4Weights<'_>,
+        row0: usize,
+        row_start: usize,
+        row_end: usize,
+        blocks: usize,
+        q8_pair: &[i8],
+        x_scales: &[f32],
+        bias_128: &[i32],
+        r0: usize,
+        state: D::State,
+    ) {
+        let data_ptr = aq4.data.as_ptr();
+        let scales_ptr = aq4.scales.as_ptr();
+        let bias_w_ptr = aq4.bias.as_ptr();
+        let row_data = blocks * mcf::AQ4_BLOCK_BYTES;
+        let row_scale = aq4.groups_per_row * 2;
+        let row_len = blocks * BLOCK;
+        // SAFETY: bounds checked in `matmat_aq4_prequant`; AVX2+FMA+F16C enabled.
+        unsafe {
+            let mask128 = _mm_set1_epi8(0x0F);
+            for i in row_start..row_end {
+                let dp = data_ptr.add(i * row_data);
+                let sp = scales_ptr.add(i * row_scale);
+                let bp = bias_w_ptr.add(i * row_scale);
+                let mut acc = [0.0f32; M];
+                let mut b0 = 0usize;
+                while b0 < blocks {
+                    let off = (b0 / BPG) * 2;
+                    let wa = fp16_to_f32(u16::from_le_bytes([*sp.add(off), *sp.add(off + 1)]));
+                    let wb_raw = fp16_to_f32(u16::from_le_bytes([*bp.add(off), *bp.add(off + 1)]));
+                    let wb = if IS_OFFSET { wa * wb_raw } else { wb_raw };
+                    let b_end = (b0 + BPG).min(blocks);
+                    for b in b0..b_end {
+                        let w = unpack_aq4_pair_u8(dp.add(b * 16), mask128);
+                        for (t, acc_t) in acc.iter_mut().enumerate() {
+                            let r = r0 + t;
+                            let xv = _mm256_loadu_si256(
+                                q8_pair.as_ptr().add(r * row_len + b * BLOCK).cast(),
+                            );
+                            let d = hsum8_epi32(D::dot(state, w, xv)) as f32;
+                            let xsum = (*bias_128.get_unchecked(r * blocks + b) >> 7) as f32;
+                            let xs = *x_scales.get_unchecked(r * blocks + b);
+                            *acc_t = wa.mul_add(d, wb * xsum).mul_add(xs, *acc_t);
+                        }
+                    }
+                    b0 = b_end;
+                }
+                for (t, &v) in acc.iter().enumerate() {
+                    *dst.get_unchecked_mut((r0 + t) * ld + (i - row0)) = v;
+                }
+            }
+        }
+    }
+
+    struct Aq4TileRunner<'a, const BPG: usize, const IS_OFFSET: bool, D: Aq4BlockDot> {
+        ld: usize,
+        aq4: &'a Aq4Weights<'a>,
+        row0: usize,
+        blocks: usize,
+        q8_pair: &'a [i8],
+        x_scales: &'a [f32],
+        bias_128: &'a [i32],
+        state: D::State,
+    }
+
+    impl<const BPG: usize, const IS_OFFSET: bool, D: Aq4BlockDot> PrequantTiles
+        for Aq4TileRunner<'_, BPG, IS_OFFSET, D>
+    {
+        #[inline(always)]
+        unsafe fn run_1row(&self, dst: &mut [f32], tile_r0: usize, tile_r1: usize, r: usize) {
+            let row_len = self.blocks * BLOCK;
+            let col0 = tile_r0 - self.row0;
+            let col1 = tile_r1 - self.row0;
+            unsafe {
+                let next = aq4_8x1_with::<BPG, IS_OFFSET, D>(
+                    &mut dst[r * self.ld + col0..r * self.ld + col1],
+                    self.aq4,
+                    tile_r0,
+                    tile_r1,
+                    self.blocks,
+                    &self.q8_pair[r * row_len..(r + 1) * row_len],
+                    &self.x_scales[r * self.blocks..(r + 1) * self.blocks],
+                    &self.bias_128[r * self.blocks..(r + 1) * self.blocks],
+                    self.state,
+                );
+                let tail = aq4_4xm_with::<1, BPG, IS_OFFSET, D>(
+                    dst,
+                    self.ld,
+                    self.aq4,
+                    self.row0,
+                    next,
+                    tile_r1,
+                    self.blocks,
+                    self.q8_pair,
+                    self.x_scales,
+                    self.bias_128,
+                    r,
+                    self.state,
+                );
+                aq4_1xm_with::<1, BPG, IS_OFFSET, D>(
+                    dst,
+                    self.ld,
+                    self.aq4,
+                    self.row0,
+                    tail,
+                    tile_r1,
+                    self.blocks,
+                    self.q8_pair,
+                    self.x_scales,
+                    self.bias_128,
+                    r,
+                    self.state,
+                );
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn run_2p<const PAIRS: usize, const M: usize>(
+            &self,
+            dst: &mut [f32],
+            tile_r0: usize,
+            tile_r1: usize,
+            r: usize,
+        ) {
+            unsafe {
+                let next = aq4_4x2p_with::<PAIRS, BPG, IS_OFFSET, D>(
+                    dst,
+                    self.ld,
+                    self.aq4,
+                    self.row0,
+                    tile_r0,
+                    tile_r1,
+                    self.blocks,
+                    self.q8_pair,
+                    self.x_scales,
+                    self.bias_128,
+                    r,
+                    self.state,
+                );
+                aq4_1xm_with::<M, BPG, IS_OFFSET, D>(
+                    dst,
+                    self.ld,
+                    self.aq4,
+                    self.row0,
+                    next,
+                    tile_r1,
+                    self.blocks,
+                    self.q8_pair,
+                    self.x_scales,
+                    self.bias_128,
+                    r,
+                    self.state,
+                );
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn run_3row(&self, dst: &mut [f32], tile_r0: usize, tile_r1: usize, r: usize) {
+            unsafe {
+                let next = aq4_4xm_with::<3, BPG, IS_OFFSET, D>(
+                    dst,
+                    self.ld,
+                    self.aq4,
+                    self.row0,
+                    tile_r0,
+                    tile_r1,
+                    self.blocks,
+                    self.q8_pair,
+                    self.x_scales,
+                    self.bias_128,
+                    r,
+                    self.state,
+                );
+                aq4_1xm_with::<3, BPG, IS_OFFSET, D>(
+                    dst,
+                    self.ld,
+                    self.aq4,
+                    self.row0,
+                    next,
+                    tile_r1,
+                    self.blocks,
+                    self.q8_pair,
+                    self.x_scales,
+                    self.bias_128,
+                    r,
+                    self.state,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn aq4_prequant_with<const BPG: usize, const IS_OFFSET: bool, D: Aq4BlockDot>(
+        dst: &mut [f32],
+        aq4: &Aq4Weights<'_>,
+        row0: usize,
+        row1: usize,
+        blocks: usize,
+        q8_pair: &[i8],
+        x_scales: &[f32],
+        bias_128: &[i32],
+        n: usize,
+        state: D::State,
+    ) {
+        let runner = Aq4TileRunner::<BPG, IS_OFFSET, D> {
+            ld: row1 - row0,
+            aq4,
+            row0,
+            blocks,
+            q8_pair,
+            x_scales,
+            bias_128,
+            state,
+        };
+        unsafe { dispatch_prequant_tiles(dst, row0, row1, blocks, n, &runner) };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn dispatch_aq4_prequant<D: Aq4BlockDot>(
+        dst: &mut [f32],
+        aq4: &Aq4Weights<'_>,
+        row0: usize,
+        row1: usize,
+        blocks: usize,
+        q8_pair: &[i8],
+        x_scales: &[f32],
+        bias_128: &[i32],
+        n: usize,
+        state: D::State,
+    ) {
+        let is_offset = matches!(aq4.form, mcf::AqForm::Offset);
+        // SAFETY: forwarded from caller.
+        unsafe {
+            match (is_offset, aq4.group / BLOCK) {
+                (true, 1) => aq4_prequant_with::<1, true, D>(
+                    dst, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
+                ),
+                (true, 2) => aq4_prequant_with::<2, true, D>(
+                    dst, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
+                ),
+                (true, 4) => aq4_prequant_with::<4, true, D>(
+                    dst, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
+                ),
+                (true, _) => aq4_prequant_with::<8, true, D>(
+                    dst, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
+                ),
+                (false, 1) => aq4_prequant_with::<1, false, D>(
+                    dst, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
+                ),
+                (false, 2) => aq4_prequant_with::<2, false, D>(
+                    dst, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
+                ),
+                (false, 4) => aq4_prequant_with::<4, false, D>(
+                    dst, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
+                ),
+                (false, _) => aq4_prequant_with::<8, false, D>(
+                    dst, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, state,
+                ),
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+    pub unsafe fn matmat_aq4_prequant_vnni(
+        dst: &mut [f32],
+        aq4: &Aq4Weights<'_>,
+        row0: usize,
+        row1: usize,
+        blocks: usize,
+        q8_pair: &[i8],
+        x_scales: &[f32],
+        bias_128: &[i32],
+        n: usize,
+    ) {
+        // SAFETY: forwarded from `matmat_aq4_prequant`.
+        unsafe {
+            let zero = _mm256_setzero_si256();
+            dispatch_aq4_prequant::<Aq4VnniBlockDot>(
+                dst, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, zero,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn matmat_aq4_prequant_avx2(
+        dst: &mut [f32],
+        aq4: &Aq4Weights<'_>,
+        row0: usize,
+        row1: usize,
+        blocks: usize,
+        q8_pair: &[i8],
+        x_scales: &[f32],
+        bias_128: &[i32],
+        n: usize,
+    ) {
+        // SAFETY: forwarded from `matmat_aq4_prequant`; unsigned 4-bit `0..=15`
+        // x signed `i8` has max pair sum `2 * 15 * 128 = 3840 << 32767`.
+        unsafe {
+            let ones = _mm256_set1_epi16(1);
+            dispatch_aq4_prequant::<Aq4Avx2BlockDot>(
+                dst, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, ones,
+            );
         }
     }
 }
@@ -5850,6 +6808,226 @@ mod tests {
                             got[i],
                             want[i]
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn matmat_nq4_prequant_avx2_matches_vnni_and_cached() {
+        let f = cpu::features();
+        if !(f.avx2 && f.fma) {
+            return;
+        }
+        let rows = 19;
+        let row0 = 5;
+        let row_count = 13;
+        for group in [32u32, 64, 128] {
+            let cols = 256usize;
+            let values: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 29 + 7) % 101) as f32 / 50.0 - 1.0) * 0.4)
+                .collect();
+            let (dtype, raw) = mcf::encode_nq_tensor(&values, rows, cols, group).expect("nq4");
+            let w = QuantMat {
+                rows,
+                cols,
+                dtype,
+                raw: &raw,
+                cache: None,
+                packed4x8: None,
+            };
+            let built = build_quant_cache(&w).expect("cache");
+            let cached_w = QuantMat {
+                cache: Some(QuantCacheRef {
+                    q: &built.q,
+                    scales: &built.scales,
+                    blocks_per_row: built.blocks_per_row,
+                }),
+                ..w
+            };
+            let nq4 = raw_nq4(&w).expect("raw nq4");
+            for n in [1usize, 2, 3, 5, 7, 8, 9, 14] {
+                let x: Vec<f32> = (0..n * cols)
+                    .map(|i| ((i as f32) * 0.137 - 1.2).sin() * 2.5)
+                    .collect();
+                let mut act = Nq4ActBatch::default();
+                act.quantize_rows(&x, n, cols, false);
+                let mut got_avx2 = vec![0.0f32; n * row_count];
+                unsafe {
+                    avx2::matmat_nq4_prequant_avx2(
+                        &mut got_avx2,
+                        &nq4,
+                        row0,
+                        row0 + row_count,
+                        act.blocks,
+                        &act.q8_pair[..n * cols],
+                        &act.scales[..n * act.blocks],
+                        n,
+                    );
+                }
+                let mut want_cached = vec![0.0f32; n * row_count];
+                matmat_quant_rows_serial(&mut want_cached, &cached_w, row0, row_count, &x, n);
+                for i in 0..got_avx2.len() {
+                    assert_eq!(
+                        got_avx2[i].to_bits(),
+                        want_cached[i].to_bits(),
+                        "avx2 vs cached bit mismatch group={group} n={n} idx={i}: {} vs {}",
+                        got_avx2[i],
+                        want_cached[i]
+                    );
+                }
+                if f.avxvnni {
+                    let mut got_vnni = vec![0.0f32; n * row_count];
+                    unsafe {
+                        avx2::matmat_nq4_prequant_vnni(
+                            &mut got_vnni,
+                            &nq4,
+                            row0,
+                            row0 + row_count,
+                            act.blocks,
+                            &act.q8_pair[..n * cols],
+                            &act.scales[..n * act.blocks],
+                            &act.bias_128[..n * act.blocks],
+                            n,
+                        );
+                    }
+                    assert_eq!(
+                        got_avx2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        got_vnni.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "avx2 vs vnni bit mismatch group={group} n={n}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn matmat_aq4_prequant_matches_matvec_and_wide_rows() {
+        let f = cpu::features();
+        if !(f.avx2 && f.fma && f.f16c) {
+            return;
+        }
+        for form in [mcf::AqForm::Offset, mcf::AqForm::Min] {
+            let dtype = mcf::aq_dtype(form);
+            // Cover both a partial final group (320 on aq4-256) and a width
+            // above MAX_BLOCKS_PER_ROW (9216 = 288 blocks).
+            for (rows, cols, row0, row_count, ns) in [
+                (
+                    19usize,
+                    320usize,
+                    5usize,
+                    13usize,
+                    &[1usize, 2, 3, 5, 7, 8, 9][..],
+                ),
+                (11usize, 9216usize, 0usize, 11usize, &[1usize, 4][..]),
+            ] {
+                let values: Vec<f32> = (0..rows * cols)
+                    .map(|i| (((i * 31 + 11) % 103) as f32 / 51.0 - 1.0) * 0.8)
+                    .collect();
+                let raw = mcf::encode_aq_tensor(&values, rows, cols, dtype).expect("aq4");
+                let w = QuantMat {
+                    rows,
+                    cols,
+                    dtype,
+                    raw: &raw,
+                    cache: None,
+                    packed4x8: None,
+                };
+                assert!(can_aq4_prequant(&w));
+                assert!(can_batch_quant(&w));
+                let aq4 = raw_aq4(&w).expect("raw aq4");
+                for &n in ns {
+                    let x: Vec<f32> = (0..n * cols)
+                        .map(|i| ((i as f32) * 0.173 - 0.7).cos() * 2.0)
+                        .collect();
+                    let mut act = Nq4ActBatch::default();
+                    act.quantize_rows(&x, n, cols, false);
+
+                    let mut got_avx2 = vec![0.0f32; n * row_count];
+                    unsafe {
+                        avx2::matmat_aq4_prequant_avx2(
+                            &mut got_avx2,
+                            &aq4,
+                            row0,
+                            row0 + row_count,
+                            act.blocks,
+                            &act.q8_pair[..n * cols],
+                            &act.scales[..n * act.blocks],
+                            &act.bias_128[..n * act.blocks],
+                            n,
+                        );
+                    }
+                    if f.avxvnni {
+                        let mut got_vnni = vec![0.0f32; n * row_count];
+                        unsafe {
+                            avx2::matmat_aq4_prequant_vnni(
+                                &mut got_vnni,
+                                &aq4,
+                                row0,
+                                row0 + row_count,
+                                act.blocks,
+                                &act.q8_pair[..n * cols],
+                                &act.scales[..n * act.blocks],
+                                &act.bias_128[..n * act.blocks],
+                                n,
+                            );
+                        }
+                        assert_eq!(
+                            got_avx2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            got_vnni.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            "aq4 prequant avx2 vs vnni mismatch {form:?} cols={cols} n={n}"
+                        );
+                    }
+
+                    // Full-matrix parallel `matmat_quant` and serial slice match reference decode.
+                    if row0 == 0 && row_count == rows {
+                        let mut got_par = vec![0.0f32; n * rows];
+                        matmat_quant(&mut got_par, &w, &x, n);
+                        assert_eq!(
+                            got_par.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            got_avx2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            "aq4 matmat_quant par vs avx2 mismatch {form:?} cols={cols} n={n}"
+                        );
+                    }
+                    let mut got_serial = vec![0.0f32; n * row_count];
+                    matmat_quant_rows_serial(&mut got_serial, &w, row0, row_count, &x, n);
+                    assert_eq!(
+                        got_serial.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        got_avx2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "aq4 serial slice vs avx2 mismatch {form:?} cols={cols} n={n}"
+                    );
+
+                    // Compare against per-row `matvec_aq4` with the same quantized activations.
+                    let mut q16 = vec![0i16; cols];
+                    let mut xsc = vec![0.0f32; act.blocks];
+                    let mut mv = vec![0.0f32; row_count];
+                    let sub_aq4 = aq4.slice_rows(row0, act.blocks);
+                    for r in 0..n {
+                        quantize_activation_blocks(
+                            &x[r * cols..(r + 1) * cols],
+                            act.blocks,
+                            &mut xsc,
+                            QuantOutputs {
+                                q16: Some(&mut q16),
+                                ..Default::default()
+                            },
+                        );
+                        let qv = crate::quant::QuantVec {
+                            q16: &q16,
+                            scales: &xsc,
+                        };
+                        crate::quant::matvec_aq4(&mut mv, &sub_aq4, act.blocks, &qv, cols);
+                        for j in 0..row_count {
+                            let g = got_avx2[r * row_count + j];
+                            let wv = mv[j];
+                            assert!(
+                                (g - wv).abs() <= 1e-4 * wv.abs().max(1.0),
+                                "aq4 prequant vs matvec {form:?} cols={cols} n={n} r={r} j={j}: {g} vs {wv}"
+                            );
+                        }
                     }
                 }
             }
