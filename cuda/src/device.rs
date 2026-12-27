@@ -861,6 +861,12 @@ impl DeviceModel {
         Ok(self.scratch.host_logits[..self.output_vocab_len()].to_vec())
     }
 
+    /// Run one token to advance KV and recurrent state without running the
+    /// output head or downloading logits (used during speculative rollback).
+    pub(super) fn forward_token_state_only(&mut self, token: u32) -> Result<(), DeviceError> {
+        self.run_token_step(token, HeadOutput::None, None)
+    }
+
     /// Run one token and return only the greedy token id, using the device
     /// argmax so the logits vector never crosses the bus.
     pub fn forward_token_argmax(&mut self, token: u32) -> Result<u32, DeviceError> {
@@ -1103,7 +1109,7 @@ impl DeviceModel {
                     }
                 }
                 let screen = match head_output {
-                    HeadOutput::FullLogits => None,
+                    HeadOutput::FullLogits | HeadOutput::None => None,
                     HeadOutput::Argmax => lm_head_screen.as_ref().map(|s| (s, false)),
                     HeadOutput::ScreenedTopK => lm_head_screen.as_ref().map(|s| (s, true)),
                 };
@@ -1182,6 +1188,7 @@ impl DeviceModel {
                         None,
                         is_stream,
                         None,
+                        head_output == HeadOutput::None,
                     )?
                 };
                 if head_output == HeadOutput::Argmax && !screened {
@@ -1637,7 +1644,7 @@ impl DeviceModel {
         }
 
         let screen = match head_output {
-            HeadOutput::FullLogits => None,
+            HeadOutput::FullLogits | HeadOutput::None => None,
             HeadOutput::Argmax => lm_head_screen.as_ref().map(|s| (s, false)),
             HeadOutput::ScreenedTopK => lm_head_screen.as_ref().map(|s| (s, true)),
         };
@@ -1669,6 +1676,7 @@ impl DeviceModel {
             Some(graphs),
             false,
             taps,
+            head_output == HeadOutput::None,
         )?;
         if let Some(nextn) = nextn_mtp.as_deref_mut()
             && let Some(ss) = scratch.streams.as_ref()

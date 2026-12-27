@@ -33,6 +33,7 @@ struct AqMatrix {
   int blocks_per_row;
   int groups_per_row;
   int group;
+  int gshift;
   int form;
 };
 
@@ -54,8 +55,17 @@ struct AqDecodeSegArray {
   int blocksPerRow;
   int groupsPerRow;
   int group;
+  int gshift;
   int form;
 };
+
+static inline int aq_group_shift(int group) {
+  return (group >= QD_BLOCK && (group & (group - 1)) == 0) ? __builtin_ctz(group >> 5) : -1;
+}
+
+__device__ __forceinline__ int aq_group_idx(int blk, int group, int gshift) {
+  return (gshift >= 0) ? (blk >> gshift) : ((blk << 5) / group);
+}
 
 __device__ __forceinline__ float aq_f16(uint16_t raw) {
   return __half2float(__ushort_as_half(raw));
@@ -108,7 +118,7 @@ __device__ float aq_row_dot(const AqMatrix &m, int row, const int8_t *__restrict
     const int dot = qd_dot16(w_lo, x_lo) + qd_dot16(w_hi, x_hi);
     const int x_sum = aq_sum16(x_lo) + aq_sum16(x_hi);
     float a, b;
-    aq_affine(m, row, (blk << 5) / m.group, a, b);
+    aq_affine(m, row, aq_group_idx(blk, m.group, m.gshift), a, b);
     sum = fmaf(__ldg(xs + blk), a * static_cast<float>(dot) + b * static_cast<float>(x_sum), sum);
   }
   // Partial final block: one column per lane.
@@ -176,7 +186,7 @@ __global__ void aq_matvec_tiled_kernel(const AqMatrix m, const int8_t *__restric
     aq_unpack_word(packed.z, w_hi.x, w_hi.y);
     aq_unpack_word(packed.w, w_hi.z, w_hi.w);
     float a, b;
-    aq_affine(m, row, (blk << 5) / m.group, a, b);
+    aq_affine(m, row, aq_group_idx(blk, m.group, m.gshift), a, b);
 #pragma unroll
     for (int t = 0; t < TN; ++t) {
       if (t < nt) {
@@ -258,20 +268,30 @@ __global__ void aq_matvec_multi_kernel(const AqDecodeSegArray sa,
       const uint4 x_hi = *reinterpret_cast<const uint4 *>(xb + 16);
       const int x_sum = aq_sum16(x_lo) + aq_sum16(x_hi);
       const float xs_val = __ldg(xs + blk);
-      const int g = (blk << 5) / sa.group;
+      const int g = aq_group_idx(blk, sa.group, sa.gshift);
+      uint4 packed_v[ROWS];
+      uint16_t sv[ROWS];
+      uint16_t bv[ROWS];
 #pragma unroll
       for (int r = 0; r < ROWS; ++r) {
         const uint8_t *codes = s.codes + static_cast<size_t>(lrow + r) * row_bytes;
-        const uint4 packed =
-            __ldg(reinterpret_cast<const uint4 *>(codes + static_cast<size_t>(blk) * AQ_BLOCK_BYTES));
+        packed_v[r] = __ldg(
+            reinterpret_cast<const uint4 *>(codes + static_cast<size_t>(blk) * AQ_BLOCK_BYTES));
+        const size_t si = static_cast<size_t>(lrow + r) * sa.groupsPerRow + g;
+        sv[r] = __ldg(s.scales + si);
+        bv[r] = __ldg(s.bias + si);
+      }
+#pragma unroll
+      for (int r = 0; r < ROWS; ++r) {
         uint4 w_lo, w_hi;
-        aq_unpack_word(packed.x, w_lo.x, w_lo.y);
-        aq_unpack_word(packed.y, w_lo.z, w_lo.w);
-        aq_unpack_word(packed.z, w_hi.x, w_hi.y);
-        aq_unpack_word(packed.w, w_hi.z, w_hi.w);
+        aq_unpack_word(packed_v[r].x, w_lo.x, w_lo.y);
+        aq_unpack_word(packed_v[r].y, w_lo.z, w_lo.w);
+        aq_unpack_word(packed_v[r].z, w_hi.x, w_hi.y);
+        aq_unpack_word(packed_v[r].w, w_hi.z, w_hi.w);
         const int dot = qd_dot16(w_lo, x_lo) + qd_dot16(w_hi, x_hi);
-        float a, b;
-        aq_affine_raw(s.scales, s.bias, sa.groupsPerRow, sa.form, lrow + r, g, a, b);
+        const float a = aq_f16(sv[r]);
+        const float raw_b = aq_f16(bv[r]);
+        const float b = (sa.form == AQ_FORM_OFFSET) ? raw_b * a : raw_b;
         sum[r] = fmaf(xs_val, a * static_cast<float>(dot) + b * static_cast<float>(x_sum), sum[r]);
       }
     }
@@ -310,7 +330,7 @@ __global__ void aq_matvec_multi_kernel(const AqDecodeSegArray sa,
     const AqDecodeSeg &s = sa.seg[seg];
     const AqMatrix m{s.codes,      s.scales,        s.bias,   s.rows,
                      sa.cols,      sa.blocksPerRow, sa.groupsPerRow,
-                     sa.group,     sa.form};
+                     sa.group,     sa.gshift,       sa.form};
     const float acc = aq_row_dot(m, lrow, xq, xs, lane);
     if (lane == 0) {
       qd_store_seg_row(s, lrow, acc);
@@ -395,7 +415,8 @@ extern "C" int mantleCudaAqMatVecBatch(const uint8_t *codes, const uint16_t *sca
                                        float *dst, int rows, int n, int blocks_per_row,
                                        int groups_per_row, int cols, int group, int form,
                                        cudaStream_t stream) {
-  const AqMatrix m{codes, scales, bias, rows, cols, blocks_per_row, groups_per_row, group, form};
+  const AqMatrix m{codes, scales, bias, rows, cols, blocks_per_row, groups_per_row, group,
+                   aq_group_shift(group), form};
   if (!aq_valid(m) || !xq || !xs || !dst || n <= 0) {
     return static_cast<int>(cudaErrorInvalidValue);
   }
@@ -437,6 +458,7 @@ extern "C" int mantleCudaAqMatVecMultiSplit(
   sa.blocksPerRow = blocks_per_row;
   sa.groupsPerRow = groups_per_row;
   sa.group = group;
+  sa.gshift = aq_group_shift(group);
   sa.form = form;
   size_t total = 0;
   for (int i = 0; i < n_segs; ++i) {
@@ -475,7 +497,8 @@ extern "C" int mantleCudaAqMatVecF32(const uint8_t *codes, const uint16_t *scale
                                      int rows, int blocks_per_row, int groups_per_row,
                                      int cols, int group, int form,
                                      cudaStream_t stream) {
-  const AqMatrix m{codes, scales, bias, rows, cols, blocks_per_row, groups_per_row, group, form};
+  const AqMatrix m{codes, scales, bias, rows, cols, blocks_per_row, groups_per_row, group,
+                   aq_group_shift(group), form};
   if (!aq_valid(m) || !x || !dst) {
     return static_cast<int>(cudaErrorInvalidValue);
   }
@@ -489,7 +512,8 @@ extern "C" int mantleCudaAqDecodeRow(const uint8_t *codes, const uint16_t *scale
                                      const uint16_t *bias, float *dst, int rows, int row,
                                      int blocks_per_row, int groups_per_row, int cols, int group,
                                      int form, cudaStream_t stream) {
-  const AqMatrix m{codes, scales, bias, rows, cols, blocks_per_row, groups_per_row, group, form};
+  const AqMatrix m{codes, scales, bias, rows, cols, blocks_per_row, groups_per_row, group,
+                   aq_group_shift(group), form};
   if (!aq_valid(m) || !dst || row < 0 || row >= rows) {
     return static_cast<int>(cudaErrorInvalidValue);
   }

@@ -921,7 +921,7 @@ impl DeviceModel {
             self.restore_verify_device_state()?;
             if keep == 1 {
                 let saved = self.nextn_mtp.take();
-                let res = self.forward_token(block.tokens[0]);
+                let res = self.forward_token_state_only(block.tokens[0]);
                 self.nextn_mtp = saved;
                 res?;
             } else if keep > 1 {
@@ -937,7 +937,7 @@ impl DeviceModel {
                     self.restore_snapshot(before)?;
                     if keep == 1 {
                         let saved = self.nextn_mtp.take();
-                        let res = self.forward_token(block.tokens[0]);
+                        let res = self.forward_token_state_only(block.tokens[0]);
                         self.nextn_mtp = saved;
                         res?;
                     } else if keep > 1 {
@@ -1324,75 +1324,6 @@ impl DeviceModel {
             None,
             mrope_pos_thw,
         )?;
-        if self.nextn_mtp.is_some()
-            && let Some(bs) = batch.streams.as_ref()
-        {
-            let DeviceModel {
-                blas,
-                cuda,
-                scratch,
-                embedding,
-                resident_embedding,
-                nextn_mtp,
-                output,
-                rms_epsilon,
-                embedding_multiplier,
-                mu_p_scale,
-                lm_head_multiplier,
-                final_logit_softcap,
-                attn_logit_softcap,
-                int8_decode,
-                ..
-            } = self;
-            if let Some(nextn) = nextn_mtp.as_deref_mut() {
-                let width = nextn.stream_width();
-                if nextn.has_last_h() && nextn.position() + 1 == start_pos {
-                    nextn.step_internal(
-                        cuda,
-                        blas,
-                        scratch,
-                        super::nextn_mtp::HiddenSource::SelfPrev,
-                        tokens[0],
-                        embedding,
-                        resident_embedding.as_ref(),
-                        *embedding_multiplier,
-                        *mu_p_scale,
-                        *rms_epsilon,
-                        *attn_logit_softcap,
-                        *int8_decode,
-                        output,
-                        None,
-                        *lm_head_multiplier,
-                        *final_logit_softcap,
-                        false,
-                        None,
-                    )?;
-                }
-                for j in 0..n.saturating_sub(1) {
-                    nextn.step_internal(
-                        cuda,
-                        blas,
-                        scratch,
-                        super::nextn_mtp::HiddenSource::Buf(&bs.state, j * width),
-                        tokens[j + 1],
-                        embedding,
-                        resident_embedding.as_ref(),
-                        *embedding_multiplier,
-                        *mu_p_scale,
-                        *rms_epsilon,
-                        *attn_logit_softcap,
-                        *int8_decode,
-                        output,
-                        None,
-                        *lm_head_multiplier,
-                        *final_logit_softcap,
-                        false,
-                        None,
-                    )?;
-                }
-                nextn.save_h_prev(cuda, &bs.state, (n - 1) * width)?;
-            }
-        }
         // Ordinary prefill only projects the last row. Calibration needs the others too.
         let prefix = n - usize::from(last);
         if prefix > 0 && mantle_engine::taps::is_wanted(&self.output.name) {
@@ -1426,12 +1357,16 @@ impl DeviceModel {
                 .capture_input(&self.cuda, &batch.normed, prefix)?;
         }
         if !last {
+            self.prefill_nextn_mtp_chunk(tokens, start_pos, batch)?;
             self.pos += n;
             return Ok(Vec::new());
         }
         if owned_end == self.layers.len() {
-            return self.prefill_head(batch);
+            let logits = self.prefill_head(batch)?;
+            self.prefill_nextn_mtp_chunk(tokens, start_pos, batch)?;
+            return Ok(logits);
         }
+        self.prefill_nextn_mtp_chunk(tokens, start_pos, batch)?;
         // The shared layers see only the last row, at its own position, with
         // that token's per-layer inputs.
         let hidden = self.dims.hidden;
@@ -1453,6 +1388,324 @@ impl DeviceModel {
             .logits
             .download(&self.cuda, &mut self.scratch.host_logits)?;
         Ok(self.scratch.host_logits[..self.output_vocab_len()].to_vec())
+    }
+
+    /// Advances `nextn_mtp` across a prefilled chunk of `tokens` starting at
+    /// `start_pos`, reusing `batch` (after `taps` and `prefill_head` have read
+    /// the trunk's `bs.state`). Runs attention-only batched prefill when `m >= 2`
+    /// and the chunk fits `batch`, skipping the discarded MTP FFN completely.
+    fn prefill_nextn_mtp_chunk(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        batch: &mut Batch,
+    ) -> Result<(), DeviceError> {
+        if self.nextn_mtp.is_none() || batch.streams.is_none() {
+            return Ok(());
+        }
+        let n = tokens.len();
+        let DeviceModel {
+            blas,
+            cuda,
+            mma_terms,
+            scratch,
+            embedding,
+            resident_embedding,
+            nextn_mtp,
+            output,
+            rms_epsilon,
+            embedding_multiplier,
+            mu_p_scale,
+            lm_head_multiplier,
+            final_logit_softcap,
+            attn_logit_softcap,
+            int8_decode,
+            ..
+        } = self;
+        let Some(nextn) = nextn_mtp.as_deref_mut() else {
+            return Ok(());
+        };
+        let hidden = nextn.hidden;
+        let streams = nextn.streams;
+        let width = nextn.width;
+        let has_prev = nextn.has_last_h() && nextn.position() + 1 == start_pos;
+        let m = usize::from(has_prev) + n.saturating_sub(1);
+
+        let can_batch = m >= 2
+            && batch.x.len() >= m * hidden
+            && batch.normed.len() >= m * hidden
+            && batch.proj.len() >= m * hidden
+            && batch.streams.as_ref().is_some_and(|bs| {
+                bs.state.len() >= n * width
+                    && bs.normed.len() >= m * width
+                    && bs.inject.len() >= m * streams
+                    && matches!(
+                        &nextn.layer.residual,
+                        DeviceResidual::Streams { attn, .. } if bs.low.len() >= m * attn.rank
+                    )
+            })
+            && nextn.kv.first().and_then(Option::as_ref).is_some()
+            && nextn.layer.attention.as_ref().is_some_and(|attn| {
+                let q_dim = attn.head_count * attn.head_dim;
+                attn.wk.is_some()
+                    && attn.window == 0
+                    && (attn.v_ones.is_none() || batch.v_normed.is_some())
+                    && batch.q.len() >= m * q_dim
+                    && batch.q_normed.len() >= m * q_dim
+                    && batch.attn.len() >= m * q_dim
+                    && batch.gate.len() >= m * q_dim
+                    && (!attn.fused_q_gate
+                        || batch
+                            .q_fused
+                            .as_ref()
+                            .is_some_and(|b| b.len() >= m * 2 * q_dim))
+                    && batch.k.len() >= m * attn.kv_stride
+                    && batch.k_normed.len() >= m * attn.kv_stride
+                    && batch.v.len() >= m * attn.kv_stride
+                    && attn.qsa_indexer.as_ref().is_none_or(|qsa| {
+                        batch.qsa.as_ref().is_some_and(|qb| {
+                            qb.qk.len() >= m * (qsa.heads + 1) * qsa.head_dim
+                                && qb.q_normed.len() >= m * qsa.heads * qsa.head_dim
+                        })
+                    })
+            });
+
+        if !can_batch {
+            let bs = batch
+                .streams
+                .as_ref()
+                .ok_or_else(|| shape("streams", "missing batch stream scratch"))?;
+            if has_prev {
+                nextn.step_internal(
+                    cuda,
+                    blas,
+                    scratch,
+                    super::nextn_mtp::HiddenSource::SelfPrev,
+                    tokens[0],
+                    embedding,
+                    resident_embedding.as_ref(),
+                    *embedding_multiplier,
+                    *mu_p_scale,
+                    *rms_epsilon,
+                    *attn_logit_softcap,
+                    *int8_decode,
+                    output,
+                    None,
+                    *lm_head_multiplier,
+                    *final_logit_softcap,
+                    false,
+                    None,
+                )?;
+            }
+            for j in 0..n.saturating_sub(1) {
+                nextn.step_internal(
+                    cuda,
+                    blas,
+                    scratch,
+                    super::nextn_mtp::HiddenSource::Buf(&bs.state, j * width),
+                    tokens[j + 1],
+                    embedding,
+                    resident_embedding.as_ref(),
+                    *embedding_multiplier,
+                    *mu_p_scale,
+                    *rms_epsilon,
+                    *attn_logit_softcap,
+                    *int8_decode,
+                    output,
+                    None,
+                    *lm_head_multiplier,
+                    *final_logit_softcap,
+                    false,
+                    None,
+                )?;
+            }
+            nextn.save_h_prev(cuda, &bs.state, (n - 1) * width)?;
+            return Ok(());
+        }
+
+        let gemm = Gemm::new(cuda, blas, *mma_terms);
+        let mtp_tokens = if has_prev {
+            &tokens[..n]
+        } else {
+            &tokens[1..n]
+        };
+        let emb_scale = super::branch_scale(*embedding_multiplier);
+        let mut host_emb = vec![0.0f32; m * hidden];
+        let mut emb_row = Vec::new();
+        for (idx, &tok) in mtp_tokens.iter().enumerate() {
+            host_embedding_row(embedding, tok, &mut emb_row)?;
+            if emb_scale != 1.0 {
+                for v in &mut emb_row {
+                    *v *= emb_scale;
+                }
+            }
+            if *mu_p_scale != 1.0 {
+                for v in &mut emb_row {
+                    *v *= *mu_p_scale;
+                }
+            }
+            host_emb[idx * hidden..(idx + 1) * hidden].copy_from_slice(&emb_row);
+        }
+        batch.x.upload_f32_at(cuda, 0, &host_emb)?;
+        rmsnorm_rows(
+            cuda,
+            &mut batch.normed,
+            &batch.x,
+            &nextn.embedding_norm,
+            *rms_epsilon,
+            hidden,
+            m,
+        )?;
+        gemm.project(
+            Op::StreamMix,
+            &mut batch.gemm,
+            &nextn.embedding_proj,
+            &batch.normed,
+            &mut batch.proj,
+            m,
+        )?;
+
+        {
+            let bs = batch
+                .streams
+                .as_mut()
+                .ok_or_else(|| shape("streams", "missing batch stream scratch"))?;
+            if has_prev {
+                let mut dst0 = bs.normed.view(0, width)?;
+                rmsnorm_rows(
+                    cuda,
+                    &mut dst0,
+                    &nextn.h_prev,
+                    &nextn.hidden_norm,
+                    *rms_epsilon,
+                    width,
+                    1,
+                )?;
+                if m > 1 {
+                    let mut dst_rest = bs.normed.view(width, (m - 1) * width)?;
+                    let src_rest = bs.state.view(0, (m - 1) * width)?;
+                    rmsnorm_rows(
+                        cuda,
+                        &mut dst_rest,
+                        &src_rest,
+                        &nextn.hidden_norm,
+                        *rms_epsilon,
+                        width,
+                        m - 1,
+                    )?;
+                }
+            } else {
+                let mut dst = bs.normed.view(0, m * width)?;
+                let src = bs.state.view(0, m * width)?;
+                rmsnorm_rows(
+                    cuda,
+                    &mut dst,
+                    &src,
+                    &nextn.hidden_norm,
+                    *rms_epsilon,
+                    width,
+                    m,
+                )?;
+            }
+            // Save the trunk's last row as the next chunk/decode anchor before
+            // overwriting `bs.state` with the fused MTP residual streams.
+            nextn.save_h_prev(cuda, &bs.state, (n - 1) * width)?;
+
+            let total_h_rows = m * streams;
+            let blocks_h = hidden.div_ceil(32);
+            let max_bf16_rows = batch
+                .gemm
+                .bf16
+                .iter()
+                .map(|b| b.len() / hidden)
+                .max()
+                .unwrap_or(1);
+            let max_proj_rows = (batch.gemm.xsc.len() / blocks_h)
+                .min(batch.gemm.xq.len() / (blocks_h * 32))
+                .min(max_bf16_rows)
+                .max(1);
+            let mut done = 0usize;
+            while done < total_h_rows {
+                let take = (total_h_rows - done).min(max_proj_rows);
+                let src = bs.normed.view(done * hidden, take * hidden)?;
+                let mut dst = bs.state.view(done * hidden, take * hidden)?;
+                gemm.project(
+                    Op::StreamMix,
+                    &mut batch.gemm,
+                    &nextn.hidden_proj,
+                    &src,
+                    &mut dst,
+                    take,
+                )?;
+                done += take;
+            }
+
+            let ones = vec![1.0f32; m * streams];
+            bs.inject.upload_f32_at(cuda, 0, &ones)?;
+            stream_write_back_rows(
+                cuda,
+                &mut bs.state,
+                &batch.proj,
+                &bs.inject,
+                hidden,
+                streams,
+                m,
+            )?;
+
+            let DeviceResidual::Streams { attn, .. } = &nextn.layer.residual else {
+                return Err(shape("nextn_mtp", "missing stream mixer"));
+            };
+            mix_read_batch_maybe_wb(
+                &gemm,
+                &mut batch.gemm,
+                attn,
+                bs,
+                &mut batch.normed,
+                hidden,
+                *rms_epsilon,
+                m,
+                None,
+            )?;
+        }
+
+        let attention = nextn
+            .layer
+            .attention
+            .as_ref()
+            .ok_or_else(|| shape("nextn_mtp", "missing attention block"))?;
+        let cache = nextn
+            .kv
+            .first_mut()
+            .and_then(Option::as_mut)
+            .ok_or_else(|| shape("nextn_mtp", "missing KV cache"))?;
+        let saved_n = batch.n;
+        batch.n = m;
+        let attn_res = run_attention_batch(
+            &gemm,
+            batch,
+            scratch,
+            attention,
+            cache,
+            None,
+            CudaBatchTarget::Prefill {
+                start_pos: nextn.pos,
+            },
+            AttentionArgs {
+                layer: 0,
+                start_pos: nextn.pos,
+                rope_delta: 0,
+                mrope: None,
+                eps: *rms_epsilon,
+                softcap: *attn_logit_softcap,
+                n_head: attention.head_count,
+                untiled: false,
+                ranges: None,
+            },
+        );
+        batch.n = saved_n;
+        attn_res?;
+        nextn.pos += m;
+        Ok(())
     }
 
     /// Single-pass masked decision forward (`d1_attention`) on device,
@@ -2311,10 +2564,9 @@ impl DeviceModel {
         Ok(())
     }
 
-    fn decode_head_project_all(
+    fn decode_head_prepare_all(
         &mut self,
         batch: &mut Batch,
-        logits_buf: &mut DeviceBuffer,
     ) -> Result<(usize, usize, usize), DeviceError> {
         let n = batch.n;
         let keep_vocab = self.output_vocab_len();
@@ -2355,6 +2607,16 @@ impl DeviceModel {
                 )?;
             }
         }
+        Ok((n, keep_vocab, vocab_padded))
+    }
+
+    fn decode_head_project_all(
+        &mut self,
+        batch: &mut Batch,
+        logits_buf: &mut DeviceBuffer,
+    ) -> Result<(usize, usize, usize), DeviceError> {
+        let (n, keep_vocab, vocab_padded) = self.decode_head_prepare_all(batch)?;
+        let gemm = Gemm::new(&self.cuda, &self.blas, self.mma_terms);
         gemm.project(
             Op::LmHead,
             &mut batch.gemm,
@@ -2397,6 +2659,53 @@ impl DeviceModel {
         batch: &mut Batch,
         logits_buf: &mut DeviceBuffer,
     ) -> Result<Vec<i32>, DeviceError> {
+        if batch.n <= 4 && self.int8_decode == Int8Decode::Fast && self.lm_head_screen.is_some() {
+            let (n, keep_vocab, _) = self.decode_head_prepare_all(batch)?;
+            let hidden = self.dims.hidden;
+            let DeviceModel {
+                cuda,
+                blas,
+                scratch,
+                output,
+                lm_head_screen,
+                lm_head_multiplier,
+                final_logit_softcap,
+                int8_decode,
+                nextn_mtp,
+                ..
+            } = self;
+            let screen = lm_head_screen.as_ref().expect("checked above");
+            let nextn = nextn_mtp
+                .as_deref_mut()
+                .ok_or_else(|| shape("nextn_mtp", "argmax batch head requires nextn_mtp"))?;
+            let out_idx = nextn.ensure_verify_argmax_buf(cuda, n)?;
+            for r in 0..n {
+                super::looped::copy_d2d(cuda, &scratch.norm, 0, &batch.normed, r * hidden, hidden)?;
+                let screened = super::run_lm_head(
+                    cuda,
+                    blas,
+                    *int8_decode,
+                    output,
+                    Some((screen, false)),
+                    scratch,
+                    None,
+                    *lm_head_multiplier,
+                    *final_logit_softcap,
+                )?;
+                if !screened {
+                    crate::argmax_into_n(
+                        cuda,
+                        &scratch.logits,
+                        keep_vocab,
+                        &mut scratch.argmax_idx,
+                    )?;
+                }
+                super::looped::copy_d2d(cuda, out_idx, r, &scratch.argmax_idx, 0, 1)?;
+            }
+            let mut host = vec![0i32; n];
+            out_idx.download_i32_prefix(cuda, &mut host)?;
+            return Ok(host);
+        }
         let (n, keep_vocab, vocab_padded) = self.decode_head_project_all(batch, logits_buf)?;
         let nextn = self
             .nextn_mtp
@@ -2562,7 +2871,7 @@ pub(super) struct GemmScratch {
 #[derive(Default)]
 pub(super) struct QuantReuse {
     /// Device address, rows, columns, and RHT-64 flag of the input the quantised buffers hold.
-    held: Option<(usize, usize, usize, bool)>,
+    pub(super) held: Option<(usize, usize, usize, bool)>,
     /// Staging address, input address, rows, and columns of the input the BF16 buffer holds.
     held_bf16: Option<(usize, usize, usize, usize)>,
     /// Set by `Gemm::project_again` for the next projection only.
@@ -3634,7 +3943,12 @@ impl<'a> Gemm<'a> {
                 == 0
     }
 
-    fn can_reuse_single_term(&self, weight: &Resident, scratch: &GemmScratch, n: usize) -> bool {
+    pub(super) fn can_reuse_single_term(
+        &self,
+        weight: &Resident,
+        scratch: &GemmScratch,
+        n: usize,
+    ) -> bool {
         if self.two_term || n < QUANT_MMA_MIN_ROWS || !self.mma {
             return false;
         }

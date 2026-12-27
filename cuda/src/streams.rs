@@ -2,7 +2,7 @@
 
 use crate::ffi;
 use crate::fused::{QuantTarget, quant_target_ptrs};
-use crate::{Cuda, CudaError, DeviceBuffer, check, dim};
+use crate::{Cuda, CudaError, DeviceBuffer, TableFormat, check, dim};
 
 pub fn repeat_streams(
     cuda: &Cuda,
@@ -272,6 +272,237 @@ pub fn stream_write_back_rmsnorm_grouped_rows_quant_inject(
                 hidden_c,
                 streams_c,
                 rows_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Grouped RMSNorm (with optional residual write-back) fused with block-64
+/// RHT rotation and int8 activation quantization for `tc2`/`tc3` mixers.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_rmsnorm_grouped_rows_quant_rht64(
+    cuda: &Cuda,
+    out: &mut DeviceBuffer,
+    x: &mut DeviceBuffer,
+    wb: Option<(&DeviceBuffer, &DeviceBuffer)>,
+    weight: &DeviceBuffer,
+    eps: f32,
+    hidden: usize,
+    streams: usize,
+    n_rows: usize,
+    quant: QuantTarget<'_>,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaStreamRmsNormGroupedQuantRht64F32";
+    if !hidden.is_multiple_of(64) || hidden > 4096 {
+        return Err(CudaError::invalid(
+            OP,
+            format!("rht64 grouped rmsnorm requires 64 | hidden <= 4096, got {hidden}"),
+        ));
+    }
+    let (hidden_c, streams_c, rows_c, xq_ptr, xs_ptr) =
+        check_rmsnorm_grouped_args(OP, out, x, weight, hidden, streams, n_rows, Some(quant))?;
+    let (wb_out_ptr, wb_inj_ptr, write_back) = if let Some((wb_out, wb_inj)) = wb {
+        wb_out.require_len(
+            n_rows
+                .checked_mul(hidden)
+                .ok_or_else(|| CudaError::invalid(OP, "n_rows * hidden overflows"))?,
+            OP,
+        )?;
+        wb_inj.require_len(
+            n_rows
+                .checked_mul(streams)
+                .ok_or_else(|| CudaError::invalid(OP, "n_rows * streams overflows"))?,
+            OP,
+        )?;
+        (wb_out.f32_const(OP)?, wb_inj.f32_const(OP)?, 1)
+    } else {
+        (std::ptr::null(), std::ptr::null(), 0)
+    };
+    let out_ptr = out.f32_ptr(OP)?;
+    let x_ptr = x.f32_ptr(OP)?;
+    let weight_ptr = weight.f32_const(OP)?;
+    // SAFETY: buffers are validated for `n_rows * streams * hidden` and optional write-back.
+    check(
+        unsafe {
+            ffi::mantleCudaStreamRmsNormGroupedQuantRht64F32(
+                out_ptr,
+                x_ptr,
+                wb_out_ptr,
+                wb_inj_ptr,
+                weight_ptr,
+                xq_ptr,
+                xs_ptr,
+                eps,
+                hidden_c,
+                streams_c,
+                rows_c,
+                write_back,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Fused decode step for a `RawTable` `mixer.down` (`silu(v/streams)`) and
+/// optional same-format `mixer.inject` (`2 * sigmoid(v/streams)`).
+#[allow(clippy::too_many_arguments)]
+pub fn stream_mix_down_inject_table_dp4a(
+    cuda: &Cuda,
+    down_out: &mut DeviceBuffer,
+    inject: Option<(&DeviceBuffer, &DeviceBuffer, &mut DeviceBuffer)>,
+    down_q: &DeviceBuffer,
+    down_scales: &DeviceBuffer,
+    format: TableFormat,
+    normed_xq: &DeviceBuffer,
+    normed_xs: &DeviceBuffer,
+    rank: usize,
+    hidden: usize,
+    streams: usize,
+    down_bpr: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaStreamMixDownInjectTableDp4aF32";
+    if !format.group_valid() {
+        return Err(CudaError::invalid(OP, "invalid table format group"));
+    }
+    let width = hidden
+        .checked_mul(streams)
+        .ok_or_else(|| CudaError::invalid(OP, "hidden * streams overflows"))?;
+    let groups_per_row = width.div_ceil(format.group());
+    let down_q_bytes = format
+        .data_bytes(rank, down_bpr)
+        .ok_or_else(|| CudaError::invalid(OP, "down_q size overflows"))?;
+    let down_scale_elems = rank
+        .checked_mul(groups_per_row)
+        .ok_or_else(|| CudaError::invalid(OP, "rank * groups_per_row overflows"))?;
+    let act_q_elems = down_bpr
+        .checked_mul(32)
+        .ok_or_else(|| CudaError::invalid(OP, "down_bpr * 32 overflows"))?;
+    down_out.require_len(rank, OP)?;
+    down_q.require_len(down_q_bytes, OP)?;
+    down_scales.require_len(down_scale_elems, OP)?;
+    normed_xq.require_len(act_q_elems, OP)?;
+    normed_xs.require_len(down_bpr, OP)?;
+    let (inj_q_ptr, inj_s_ptr, inj_out_ptr) = if let Some((inj_q, inj_s, inj_out)) = inject {
+        let inj_q_bytes = format
+            .data_bytes(streams, down_bpr)
+            .ok_or_else(|| CudaError::invalid(OP, "inj_q size overflows"))?;
+        let inj_scale_elems = streams
+            .checked_mul(groups_per_row)
+            .ok_or_else(|| CudaError::invalid(OP, "streams * groups_per_row overflows"))?;
+        inj_q.require_len(inj_q_bytes, OP)?;
+        inj_s.require_len(inj_scale_elems, OP)?;
+        inj_out.require_len(streams, OP)?;
+        (
+            inj_q.u8_const(OP)?,
+            inj_s.u16_const(OP)?,
+            inj_out.f32_ptr(OP)?,
+        )
+    } else {
+        (std::ptr::null(), std::ptr::null(), std::ptr::null_mut())
+    };
+    let group_c = dim(OP, "group", format.group())?;
+    let rank_c = dim(OP, "rank", rank)?;
+    let width_c = dim(OP, "width", width)?;
+    let down_bpr_c = dim(OP, "down_bpr", down_bpr)?;
+    let streams_c = dim(OP, "streams", streams)?;
+    // SAFETY: all weight, scale, activation, and output buffers were bounds-checked above.
+    check(
+        unsafe {
+            ffi::mantleCudaStreamMixDownInjectTableDp4aF32(
+                down_out.f32_ptr(OP)?,
+                inj_out_ptr,
+                down_q.u8_const(OP)?,
+                down_scales.u16_const(OP)?,
+                inj_q_ptr,
+                inj_s_ptr,
+                normed_xq.i8_const(OP)?,
+                normed_xs.f32_const(OP)?,
+                format.code(),
+                group_c,
+                rank_c,
+                width_c,
+                down_bpr_c,
+                streams_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Fused decode step for a `RawTable` `mixer.up`: SMEM-quantize (and RHT-64
+/// rotate for `tc2`/`tc3`) `low`, compute `up` DP4A across all streams, reduce
+/// `mean_s(sigmoid(up_s) * normed_s) -> mixed`, and optionally quantize `mixed`.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_mix_up_reduce_quant_table_dp4a(
+    cuda: &Cuda,
+    mixed: &mut DeviceBuffer,
+    low: &DeviceBuffer,
+    normed: &DeviceBuffer,
+    up_q: &DeviceBuffer,
+    up_scales: &DeviceBuffer,
+    format: TableFormat,
+    hidden: usize,
+    rank: usize,
+    up_bpr: usize,
+    streams: usize,
+    quant: Option<QuantTarget<'_>>,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaStreamMixUpReduceQuantTableDp4aF32";
+    if !format.group_valid()
+        || !hidden.is_multiple_of(32)
+        || rank == 0
+        || rank > 512
+        || !rank.is_multiple_of(32)
+        || (format.wants_rht64() && !rank.is_multiple_of(64))
+        || streams > 8
+    {
+        return Err(CudaError::invalid(
+            OP,
+            format!("unsupported table up mix hidden={hidden} rank={rank} streams={streams}"),
+        ));
+    }
+    let width = hidden
+        .checked_mul(streams)
+        .ok_or_else(|| CudaError::invalid(OP, "hidden * streams overflows"))?;
+    let groups_per_row = rank.div_ceil(format.group());
+    let up_q_bytes = format
+        .data_bytes(width, up_bpr)
+        .ok_or_else(|| CudaError::invalid(OP, "up_q size overflows"))?;
+    let up_scale_elems = width
+        .checked_mul(groups_per_row)
+        .ok_or_else(|| CudaError::invalid(OP, "width * groups_per_row overflows"))?;
+    mixed.require_len(hidden, OP)?;
+    low.require_len(rank, OP)?;
+    normed.require_len(width, OP)?;
+    up_q.require_len(up_q_bytes, OP)?;
+    up_scales.require_len(up_scale_elems, OP)?;
+    let (xq_ptr, xs_ptr, _) = quant_target_ptrs(OP, quant, Some(hidden))?;
+    let group_c = dim(OP, "group", format.group())?;
+    let hidden_c = dim(OP, "hidden", hidden)?;
+    let rank_c = dim(OP, "rank", rank)?;
+    let up_bpr_c = dim(OP, "up_bpr", up_bpr)?;
+    let streams_c = dim(OP, "streams", streams)?;
+    // SAFETY: buffers match the checked `hidden`, `rank`, `up_bpr`, `format`, and `streams` bounds.
+    check(
+        unsafe {
+            ffi::mantleCudaStreamMixUpReduceQuantTableDp4aF32(
+                mixed.f32_ptr(OP)?,
+                xq_ptr,
+                xs_ptr,
+                low.f32_const(OP)?,
+                normed.f32_const(OP)?,
+                up_q.u8_const(OP)?,
+                up_scales.u16_const(OP)?,
+                format.code(),
+                group_c,
+                hidden_c,
+                rank_c,
+                up_bpr_c,
+                streams_c,
                 cuda.stream,
             )
         },
@@ -2832,6 +3063,347 @@ mod tests {
                 max_diff(&got_hit, &host_cache[head_dim..2 * head_dim]) > 100.0,
                 "cache slots did not discriminate"
             );
+        }
+    }
+
+    #[test]
+    fn fused_table_stream_mix_dp4a_matches_unfused_reference() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let hidden = 128usize;
+        let streams = 4usize;
+        let width = hidden * streams;
+        let down_bpr = width / 32;
+        let eps = 1e-6f32;
+
+        let mut rng = 0x57ea_1101u64;
+        fn next_u64(state: &mut u64) -> u64 {
+            *state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *state
+        }
+        fn next_f32(state: &mut u64) -> f32 {
+            ((next_u64(state) >> 40) as f32 / ((1u64 << 24) as f32)) * 2.0 - 1.0
+        }
+        let f32_to_bf16 = |v: f32| -> u16 {
+            let bits = v.to_bits();
+            let round = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+            (round >> 16) as u16
+        };
+
+        let x_init: Vec<f32> = (0..width).map(|_| next_f32(&mut rng)).collect();
+        let wb_out: Vec<f32> = (0..hidden).map(|_| next_f32(&mut rng) * 0.3).collect();
+        let wb_inj: Vec<f32> = (0..streams).map(|i| 0.5 + 0.25 * i as f32).collect();
+        let norm_w: Vec<f32> = (0..width)
+            .map(|_| 0.8 + 0.4 * next_f32(&mut rng).abs())
+            .collect();
+
+        let d_wb_out = cuda.alloc_from(&wb_out).expect("wb_out");
+        let d_wb_inj = cuda.alloc_from(&wb_inj).expect("wb_inj");
+        let d_norm_w = cuda.alloc_from(&norm_w).expect("norm_w");
+
+        let formats = [
+            TableFormat::Q8,
+            TableFormat::Nq4 { group: 32 },
+            TableFormat::Tc { bits: 2, group: 64 },
+            TableFormat::Tc { bits: 3, group: 64 },
+        ];
+
+        for rank in [128usize, 256usize] {
+            let up_bpr = rank / 32;
+            for fmt in formats {
+                let down_groups = width.div_ceil(fmt.group());
+                let up_groups = rank.div_ceil(fmt.group());
+                let down_q_len = fmt.data_bytes(rank, down_bpr).expect("down_q_len");
+                let inj_q_len = fmt.data_bytes(streams, down_bpr).expect("inj_q_len");
+                let up_q_len = fmt.data_bytes(width, up_bpr).expect("up_q_len");
+
+                let down_q: Vec<u8> = (0..down_q_len)
+                    .map(|_| (next_u64(&mut rng) >> 56) as u8)
+                    .collect();
+                let inj_q: Vec<u8> = (0..inj_q_len)
+                    .map(|_| (next_u64(&mut rng) >> 56) as u8)
+                    .collect();
+                let up_q: Vec<u8> = (0..up_q_len)
+                    .map(|_| (next_u64(&mut rng) >> 56) as u8)
+                    .collect();
+                let encode_scale = |v: f32| -> u16 {
+                    if matches!(fmt, TableFormat::Q8) {
+                        let bits = v.to_bits();
+                        let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+                        let mant = bits & 0x007f_ffff;
+                        ((exp.clamp(1, 30) as u16) << 10) | ((mant >> 13) as u16)
+                    } else {
+                        f32_to_bf16(v)
+                    }
+                };
+                let down_s: Vec<u16> = (0..rank * down_groups)
+                    .map(|_| encode_scale(0.02 + 0.05 * next_f32(&mut rng).abs()))
+                    .collect();
+                let inj_s: Vec<u16> = (0..streams * down_groups)
+                    .map(|_| encode_scale(0.02 + 0.05 * next_f32(&mut rng).abs()))
+                    .collect();
+                let up_s: Vec<u16> = (0..width * up_groups)
+                    .map(|_| encode_scale(0.02 + 0.05 * next_f32(&mut rng).abs()))
+                    .collect();
+
+                let d_down_q = cuda.alloc_u8(down_q.len()).expect("down_q");
+                d_down_q.upload_u8(&cuda, &down_q).expect("up");
+                let d_inj_q = cuda.alloc_u8(inj_q.len()).expect("inj_q");
+                d_inj_q.upload_u8(&cuda, &inj_q).expect("up");
+                let d_up_q = cuda.alloc_u8(up_q.len()).expect("up_q");
+                d_up_q.upload_u8(&cuda, &up_q).expect("up");
+                let alloc_scales = |vals: &[u16]| {
+                    let buf = cuda.alloc_f16(vals.len()).expect("scales");
+                    buf.upload_u16(&cuda, vals).expect("up scales");
+                    buf
+                };
+                let d_down_s = alloc_scales(&down_s);
+                let d_inj_s = alloc_scales(&inj_s);
+                let d_up_s = alloc_scales(&up_s);
+
+                // --- Unfused reference ---
+                let mut d_ref_state = cuda.alloc_from(&x_init).expect("ref_state");
+                stream_write_back(
+                    &cuda,
+                    &mut d_ref_state,
+                    &d_wb_out,
+                    &d_wb_inj,
+                    hidden,
+                    streams,
+                )
+                .expect("ref wb");
+                let mut d_ref_normed = cuda.alloc_f32(width).expect("ref_normed");
+                rmsnorm_grouped_rows(
+                    &cuda,
+                    &mut d_ref_normed,
+                    &d_ref_state,
+                    &d_norm_w,
+                    eps,
+                    hidden,
+                    streams,
+                    1,
+                )
+                .expect("ref norm");
+                let mut d_ref_nxq = cuda.alloc_i8(width).expect("ref_nxq");
+                let mut d_ref_nxs = cuda.alloc_f32(down_bpr).expect("ref_nxs");
+                if fmt.wants_rht64() {
+                    crate::quant_decode_quantize_x_rht64(
+                        &cuda,
+                        &mut d_ref_nxq,
+                        &mut d_ref_nxs,
+                        &d_ref_normed,
+                        width,
+                        down_bpr,
+                    )
+                    .expect("ref rht64");
+                } else {
+                    crate::quant_decode_quantize_x(
+                        &cuda,
+                        &mut d_ref_nxq,
+                        &mut d_ref_nxs,
+                        &d_ref_normed,
+                        width,
+                        down_bpr,
+                    )
+                    .expect("ref qx");
+                }
+                let mut d_ref_low_raw = cuda.alloc_f32(rank).expect("ref_low_raw");
+                let mut d_ref_inj_raw = cuda.alloc_f32(streams).expect("ref_inj_raw");
+                {
+                    let mut segs = [
+                        crate::QuantTableSegment {
+                            q: &d_down_q,
+                            scales: &d_down_s,
+                            y: &mut d_ref_low_raw,
+                            rows: rank,
+                            format: fmt,
+                        },
+                        crate::QuantTableSegment {
+                            q: &d_inj_q,
+                            scales: &d_inj_s,
+                            y: &mut d_ref_inj_raw,
+                            rows: streams,
+                            format: fmt,
+                        },
+                    ];
+                    crate::quant_decode_table_dp4a_multi(
+                        &cuda, &mut segs, &d_ref_nxq, &d_ref_nxs, width, down_bpr,
+                    )
+                    .expect("ref down+inj");
+                }
+                let mut ref_low = vec![0.0f32; rank];
+                let mut ref_inj = vec![0.0f32; streams];
+                d_ref_low_raw.download(&cuda, &mut ref_low).expect("dl");
+                d_ref_inj_raw.download(&cuda, &mut ref_inj).expect("dl");
+                let inv_s = 1.0f32 / streams as f32;
+                for v in &mut ref_low {
+                    let s = *v * inv_s;
+                    *v = s / (1.0 + (-s).exp());
+                }
+                for v in &mut ref_inj {
+                    let s = *v * inv_s;
+                    *v = 2.0 / (1.0 + (-s).exp());
+                }
+                let d_ref_low = cuda.alloc_from(&ref_low).expect("d_ref_low");
+                let mut d_ref_lxq = cuda.alloc_i8(rank).expect("ref_lxq");
+                let mut d_ref_lxs = cuda.alloc_f32(up_bpr).expect("ref_lxs");
+                if fmt.wants_rht64() {
+                    crate::quant_decode_quantize_x_rht64(
+                        &cuda,
+                        &mut d_ref_lxq,
+                        &mut d_ref_lxs,
+                        &d_ref_low,
+                        rank,
+                        up_bpr,
+                    )
+                    .expect("ref low rht64");
+                } else {
+                    crate::quant_decode_quantize_x(
+                        &cuda,
+                        &mut d_ref_lxq,
+                        &mut d_ref_lxs,
+                        &d_ref_low,
+                        rank,
+                        up_bpr,
+                    )
+                    .expect("ref low qx");
+                }
+                let mut d_ref_up = cuda.alloc_f32(width).expect("ref_up");
+                {
+                    let mut segs = [crate::QuantTableSegment {
+                        q: &d_up_q,
+                        scales: &d_up_s,
+                        y: &mut d_ref_up,
+                        rows: width,
+                        format: fmt,
+                    }];
+                    crate::quant_decode_table_dp4a_multi(
+                        &cuda, &mut segs, &d_ref_lxq, &d_ref_lxs, rank, up_bpr,
+                    )
+                    .expect("ref up");
+                }
+                let mut d_ref_mixed = cuda.alloc_f32(hidden).expect("ref_mixed");
+                stream_mix_reduce_rows(
+                    &cuda,
+                    &mut d_ref_mixed,
+                    &d_ref_up,
+                    &d_ref_normed,
+                    hidden,
+                    streams,
+                    1,
+                )
+                .expect("ref reduce");
+                let mut ref_mixed = vec![0.0f32; hidden];
+                d_ref_mixed.download(&cuda, &mut ref_mixed).expect("dl");
+
+                // --- Fused path ---
+                let mut d_fus_state = cuda.alloc_from(&x_init).expect("fus_state");
+                let mut d_fus_normed = cuda.alloc_f32(width).expect("fus_normed");
+                let mut d_fus_nxq = cuda.alloc_i8(width).expect("fus_nxq");
+                let mut d_fus_nxs = cuda.alloc_f32(down_bpr).expect("fus_nxs");
+                if fmt.wants_rht64() {
+                    stream_rmsnorm_grouped_rows_quant_rht64(
+                        &cuda,
+                        &mut d_fus_normed,
+                        &mut d_fus_state,
+                        Some((&d_wb_out, &d_wb_inj)),
+                        &d_norm_w,
+                        eps,
+                        hidden,
+                        streams,
+                        1,
+                        QuantTarget {
+                            xq: &mut d_fus_nxq,
+                            xs: &mut d_fus_nxs,
+                            cols: width,
+                        },
+                    )
+                    .expect("fus rht64 norm");
+                } else {
+                    stream_write_back_rmsnorm_grouped_rows_quant(
+                        &cuda,
+                        &mut d_fus_normed,
+                        &mut d_fus_state,
+                        &d_wb_out,
+                        &d_wb_inj,
+                        &d_norm_w,
+                        eps,
+                        hidden,
+                        streams,
+                        1,
+                        Some(QuantTarget {
+                            xq: &mut d_fus_nxq,
+                            xs: &mut d_fus_nxs,
+                            cols: width,
+                        }),
+                    )
+                    .expect("fus norm");
+                }
+                let mut d_fus_low = cuda.alloc_f32(rank).expect("fus_low");
+                let mut d_fus_inj = cuda.alloc_f32(streams).expect("fus_inj");
+                stream_mix_down_inject_table_dp4a(
+                    &cuda,
+                    &mut d_fus_low,
+                    Some((&d_inj_q, &d_inj_s, &mut d_fus_inj)),
+                    &d_down_q,
+                    &d_down_s,
+                    fmt,
+                    &d_fus_nxq,
+                    &d_fus_nxs,
+                    rank,
+                    hidden,
+                    streams,
+                    down_bpr,
+                )
+                .expect("fus down+inj");
+                let mut d_fus_mixed = cuda.alloc_f32(hidden).expect("fus_mixed");
+                let mut d_fus_mxq = cuda.alloc_i8(hidden).expect("fus_mxq");
+                let mut d_fus_mxs = cuda.alloc_f32(hidden / 32).expect("fus_mxs");
+                stream_mix_up_reduce_quant_table_dp4a(
+                    &cuda,
+                    &mut d_fus_mixed,
+                    &d_fus_low,
+                    &d_fus_normed,
+                    &d_up_q,
+                    &d_up_s,
+                    fmt,
+                    hidden,
+                    rank,
+                    up_bpr,
+                    streams,
+                    Some(QuantTarget {
+                        xq: &mut d_fus_mxq,
+                        xs: &mut d_fus_mxs,
+                        cols: hidden,
+                    }),
+                )
+                .expect("fus up+reduce+quant");
+
+                let mut got_low = vec![0.0f32; rank];
+                let mut got_inj = vec![0.0f32; streams];
+                let mut got_mixed = vec![0.0f32; hidden];
+                d_fus_low.download(&cuda, &mut got_low).expect("dl");
+                d_fus_inj.download(&cuda, &mut got_inj).expect("dl");
+                d_fus_mixed.download(&cuda, &mut got_mixed).expect("dl");
+
+                let low_err = max_diff(&got_low, &ref_low);
+                let inj_err = max_diff(&got_inj, &ref_inj);
+                let mix_err = max_diff(&got_mixed, &ref_mixed);
+                // Wrong-input discrimination: negated mixed output must differ materially.
+                let neg_ref: Vec<f32> = ref_mixed.iter().map(|v| -v).collect();
+                let wrong_err = max_diff(&got_mixed, &neg_ref);
+                assert!(
+                    low_err < 2e-3 && inj_err < 2e-3 && mix_err < 2e-3,
+                    "fused table stream mix {fmt:?}: low={low_err} inj={inj_err} mix={mix_err} (wrong={wrong_err})"
+                );
+                assert!(
+                    wrong_err > 0.1,
+                    "fused table stream mix {fmt:?} (rank={rank}) failed discrimination: wrong={wrong_err}"
+                );
+            }
         }
     }
 }

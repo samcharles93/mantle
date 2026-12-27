@@ -552,7 +552,7 @@ pub(super) fn planned_aux_bytes_with(
         router_on_device,
         pool_experts,
         loop_passes,
-        false,
+        nextn_mtp::NextnMoePlan::default(),
     )
 }
 
@@ -563,7 +563,7 @@ pub(super) fn planned_aux_bytes_full(
     router_on_device: &[bool],
     pool_experts: &[usize],
     loop_passes: usize,
-    nextn_moe_on_device: bool,
+    nextn_moe: nextn_mtp::NextnMoePlan,
 ) -> Result<(usize, usize), DeviceError> {
     let mut bytes = 0usize;
     let mut count = 0usize;
@@ -623,7 +623,7 @@ pub(super) fn planned_aux_bytes_full(
     let hidden = instance.config.embedding_length;
     if let Some(nextn) = instance.nextn_mtp.as_deref() {
         let (nextn_moe, nextn_router, nextn_shared, nextn_pool_cap) =
-            nextn_mtp::nextn_mtp_moe_placement_for(instance, nextn_moe_on_device);
+            nextn_mtp::nextn_mtp_moe_placement_for(instance, nextn_moe);
         add_typed(&mut bytes, &mut count, nextn.embedding_norm.len(), 4)?;
         add_typed(&mut bytes, &mut count, nextn.hidden_norm.len(), 4)?;
         planned_single_layer_aux_bytes(

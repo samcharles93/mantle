@@ -326,6 +326,57 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaStreamRmsNormGroupedQuantRht64F32(
+        out: *mut f32,
+        x: *mut f32,
+        wb_out: *const f32,
+        wb_inject: *const f32,
+        weight: *const f32,
+        xq: *mut i8,
+        xs: *mut f32,
+        eps: f32,
+        hidden: i32,
+        streams: i32,
+        n_rows: i32,
+        write_back: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaStreamMixDownInjectTableDp4aF32(
+        down_out: *mut f32,
+        inject_out: *mut f32,
+        down_q: *const u8,
+        down_s: *const u16,
+        inj_q: *const u8,
+        inj_s: *const u16,
+        normed_xq: *const i8,
+        normed_xs: *const f32,
+        format: i32,
+        group: i32,
+        rank: i32,
+        width: i32,
+        down_bpr: i32,
+        streams: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaStreamMixUpReduceQuantTableDp4aF32(
+        mixed: *mut f32,
+        out_xq: *mut i8,
+        out_xs: *mut f32,
+        low: *const f32,
+        normed: *const f32,
+        up_q: *const u8,
+        up_s: *const u16,
+        format: i32,
+        group: i32,
+        hidden: i32,
+        rank: i32,
+        up_bpr: i32,
+        streams: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaStreamMixDownInjectDp4aF32(
         down_out: *mut f32,
         inject_out: *mut f32,
@@ -3604,6 +3655,21 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaLmHeadScreenPackAq4(
+        codes: *const u8,
+        scales: *const u16,
+        bias: *const u16,
+        n_rows: i32,
+        blocks_per_row: i32,
+        groups_per_row: i32,
+        group: i32,
+        form: i32,
+        cols: i32,
+        wq: *mut c_void,
+        sc: *mut c_void,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaLmHeadScreenPackBf16(
         weights: *const u16,
         n_rows: i32,
@@ -3681,6 +3747,28 @@ unsafe extern "C" {
         blocks_per_row: i32,
         groups_per_row: i32,
         gshift: i32,
+        cols: i32,
+        logit_scale: f32,
+        softcap: f32,
+        emit_topk: i32,
+        cand_scratch: *mut c_void,
+        out_id: *mut i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaLmHeadScreenTop1Aq4(
+        wq: *const c_void,
+        sc: *const c_void,
+        codes: *const u8,
+        scales: *const u16,
+        bias: *const u16,
+        xq: *const i8,
+        xs: *const f32,
+        n_rows: i32,
+        blocks_per_row: i32,
+        groups_per_row: i32,
+        group: i32,
+        form: i32,
         cols: i32,
         logit_scale: f32,
         softcap: f32,

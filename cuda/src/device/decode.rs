@@ -31,6 +31,7 @@ pub(super) fn run_decoder_layers_inner(
     mut graphs: Option<&mut GraphCache>,
     prepared_ngram: bool,
     mut taps: Option<&mut Vec<Vec<f32>>>,
+    skip_head: bool,
 ) -> Result<bool, DeviceError> {
     if let Some(sc) = specache.as_deref_mut() {
         flush_pending_d2h_all(kv, sc)?;
@@ -61,6 +62,7 @@ pub(super) fn run_decoder_layers_inner(
             graphs,
             prepared_ngram,
             taps,
+            skip_head,
         );
     }
     let output_norm = head_input
@@ -338,7 +340,7 @@ pub(super) fn run_decoder_layers_inner(
                     Some(next) => (next.single_norms()?.0, "attn_norm"),
                     None => (output_norm, "output_norm"),
                 };
-                if taps.is_none() {
+                if taps.is_none() && (next.is_some() || !skip_head) {
                     ready = match next {
                         Some(next) => attn_quantised_width(next, int8_decode),
                         None => {
@@ -395,6 +397,18 @@ pub(super) fn run_decoder_layers_inner(
                 taps.push(row);
             }
         }
+    }
+
+    if skip_head {
+        if pending_residual {
+            if let Some(post) = layers.last().and_then(|l| l.post_ffn_norm.as_ref()) {
+                rmsnorm(cuda, &mut scratch.norm, &scratch.proj, post, post_norm_eps)?;
+                residual(cuda, &mut scratch.x, &mut scratch.norm, residual_scale)?;
+            } else {
+                residual(cuda, &mut scratch.x, &mut scratch.proj, residual_scale)?;
+            }
+        }
+        return Ok(false);
     }
 
     // After a fused last layer the output norm is already in `norm`.
@@ -1084,6 +1098,31 @@ pub(super) fn run_lm_head(
                     blocks_per_row,
                     groups_per_row,
                     group,
+                    &scratch.x_quant,
+                    &scratch.x_scale,
+                    scale,
+                    final_logit_softcap,
+                    out_id,
+                )?;
+            }
+            ResidentLayout::RawAq4 {
+                blocks_per_row,
+                group,
+                form,
+            } => {
+                let (codes, scales, bias, _, _, _) = output
+                    .raw_aq4()
+                    .ok_or_else(|| shape(&output.name, "missing raw aq4 scales/bias"))?;
+                let groups_per_row = output.cols.div_ceil(group);
+                screen.screen_aq4(
+                    cuda,
+                    codes,
+                    scales,
+                    bias,
+                    blocks_per_row,
+                    groups_per_row,
+                    group,
+                    form,
                     &scratch.x_quant,
                     &scratch.x_scale,
                     scale,

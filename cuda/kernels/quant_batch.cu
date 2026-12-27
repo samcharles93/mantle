@@ -216,6 +216,17 @@ constexpr bool kWantsRht64<TcRawWeights<3>> = true;
 // Tc raw metadata uses bit 17 to keep out-of-range prefetches at zero weight.
 constexpr uint32_t TC_RAW_INVALID_META = 1u << 17;
 
+__device__ __forceinline__ bool qb_fetch_block(const CachedInt8Weights& W, int row, int gb, int blocksPerRow, float& scale, uint4& lo, uint4& hi) {
+    const size_t blk = (size_t)row * blocksPerRow + gb;
+    const float sc = __ldg(W.scales + blk);
+    if (sc == 0.0f) return false;
+    scale = sc;
+    const uint4* p = reinterpret_cast<const uint4*>(W.q + blk * 32);
+    lo = __ldg(p);
+    hi = __ldg(p + 1);
+    return true;
+}
+
 __device__ __forceinline__ bool qb_fetch_block(const K4RawWeights& W, int row, int gb, int blocksPerRow, float& scale, uint4& lo, uint4& hi) {
     const size_t blk = (size_t)row * blocksPerRow + gb;
     const uint8_t u6 = __ldg(W.subScales + blk) & 0x3Fu;
@@ -421,10 +432,26 @@ template <int kBits>
 __device__ __forceinline__ bool qb_raw_finish(const TcRawWeights<kBits>&, const QbRawBlock& r, float& scale, uint4& lo, uint4& hi) {
     if ((r.meta & TC_RAW_INVALID_META) != 0) return false;
     scale = table_bf16_to_f32((uint16_t)r.meta);
-    const int q0 = (int)((r.meta >> 16) & 1u) << 1;
-    const uint32_t w[6] = {r.a.x, r.a.y, r.a.z, r.a.w, r.b.x, r.b.y};
-    lo = tc_weights16_words<kBits>(w, q0);
-    hi = tc_weights16_words<kBits>(w, q0 | 1);
+    const bool odd = ((r.meta >> 16) & 1u) != 0;
+    if constexpr (kBits == 2) {
+        if (odd) {
+            lo = tc2_weights16_pair(r.a.z, r.a.w);
+            hi = tc2_weights16_pair(r.a.w, r.a.x);
+        } else {
+            lo = tc2_weights16_pair(r.a.x, r.a.y);
+            hi = tc2_weights16_pair(r.a.y, r.a.z);
+        }
+    } else {
+        if (odd) {
+            lo = tc3_weights16_pair(r.a.w, r.b.x);
+            hi = tc3_weights16_pair(__funnelshift_r(r.b.x, r.b.y, 16),
+                                    __funnelshift_r(r.b.y, r.a.x, 16));
+        } else {
+            lo = tc3_weights16_pair(r.a.x, r.a.y);
+            hi = tc3_weights16_pair(__funnelshift_r(r.a.y, r.a.z, 16),
+                                    __funnelshift_r(r.a.z, r.a.w, 16));
+        }
+    }
     return true;
 }
 
@@ -2472,6 +2499,101 @@ static int launchBatchQuantizeX(const float* x, int8_t* xq, float* xsc, int8_t* 
     return cudaGetLastError();
 }
 
+__device__ __forceinline__ int qb_dot16(uint4 a, uint4 b) {
+    int d = __dp4a(static_cast<int>(a.x), static_cast<int>(b.x), 0);
+    d = __dp4a(static_cast<int>(a.y), static_cast<int>(b.y), d);
+    d = __dp4a(static_cast<int>(a.z), static_cast<int>(b.z), d);
+    return __dp4a(static_cast<int>(a.w), static_cast<int>(b.w), d);
+}
+
+// Register-tiled small-batch dp4a kernel for `n <= 8` (speculative verify and
+// small continuous-batching steps): 1 warp per output row loads each weight
+// block once and evaluates up to `TN` tokens in registers without padding `n`
+// to a 32-column MMA tile or staging weights through shared memory.
+template <typename WType, int TN>
+__global__ void quant_matvec_small_batch_dp4a_kernel(
+    WType W,
+    const int8_t* __restrict__ xq,
+    const float* __restrict__ xsc,
+    float* __restrict__ y,
+    int rows,
+    int n,
+    int blocksPerRow
+) {
+    const int lane = threadIdx.x;
+    const int row = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.y) + threadIdx.y;
+    if (row >= rows) return;
+    const int tok0 = static_cast<int>(blockIdx.y) * TN;
+    const int nt = min(TN, n - tok0);
+    if (nt <= 0) return;
+
+    const size_t xStride = static_cast<size_t>(blocksPerRow) * 32;
+    float acc[TN];
+#pragma unroll
+    for (int t = 0; t < TN; ++t) acc[t] = 0.0f;
+
+    for (int gb = lane; gb < blocksPerRow; gb += 32) {
+        float wsc = 0.0f;
+        uint4 wlo, whi;
+        if (!qb_fetch_block(W, row, gb, blocksPerRow, wsc, wlo, whi)) continue;
+#pragma unroll
+        for (int t = 0; t < TN; ++t) {
+            if (t < nt) {
+                const size_t tok = static_cast<size_t>(tok0 + t);
+                const int8_t* xb = xq + tok * xStride + static_cast<size_t>(gb) * 32;
+                const uint4 xlo = *reinterpret_cast<const uint4*>(xb);
+                const uint4 xhi = *reinterpret_cast<const uint4*>(xb + 16);
+                const float xsVal = __ldg(xsc + tok * blocksPerRow + gb);
+                const int d = qb_dot16(wlo, xlo) + qb_dot16(whi, xhi);
+                acc[t] = fmaf(wsc * xsVal, static_cast<float>(d), acc[t]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < TN; ++t) {
+        if (t < nt) {
+            float s = acc[t];
+            s += __shfl_xor_sync(0xffffffffu, s, 16);
+            s += __shfl_xor_sync(0xffffffffu, s, 8);
+            s += __shfl_xor_sync(0xffffffffu, s, 4);
+            s += __shfl_xor_sync(0xffffffffu, s, 2);
+            s += __shfl_xor_sync(0xffffffffu, s, 1);
+            if (lane == 0) {
+                y[static_cast<size_t>(tok0 + t) * rows + row] = s;
+            }
+        }
+    }
+}
+
+template <typename WType>
+static int launchBatchSmallDp4a(
+    WType W,
+    const int8_t* xq,
+    const float* xsc,
+    float* y,
+    int rows,
+    int n,
+    int blocksPerRow,
+    cudaStream_t stream
+) {
+    constexpr int kWarps = 4;
+    const dim3 block(32, kWarps);
+    const unsigned rowBlocks = static_cast<unsigned>((rows + kWarps - 1) / kWarps);
+    if (n <= 2) {
+        quant_matvec_small_batch_dp4a_kernel<WType, 2>
+            <<<dim3(rowBlocks, 1u), block, 0, stream>>>(W, xq, xsc, y, rows, n, blocksPerRow);
+    } else if (n <= 4) {
+        quant_matvec_small_batch_dp4a_kernel<WType, 4>
+            <<<dim3(rowBlocks, 1u), block, 0, stream>>>(W, xq, xsc, y, rows, n, blocksPerRow);
+    } else {
+        const unsigned tokBlocks = static_cast<unsigned>((n + 7) / 8);
+        quant_matvec_small_batch_dp4a_kernel<WType, 8>
+            <<<dim3(rowBlocks, tokBlocks), block, 0, stream>>>(W, xq, xsc, y, rows, n, blocksPerRow);
+    }
+    return cudaGetLastError();
+}
+
 template <typename WType>
 static int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, int8_t* xq, float* xsc, int8_t* xq2, float* xsc2, float* y, int rows, int n, int cols, int blocksPerRow, cudaStream_t stream) {
     const bool reuse = g_reuseQuantised != 0;
@@ -2488,6 +2610,9 @@ static int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, int8_t*
     recordProfileSplit(stream);
 
     if (!lo) {
+        if (n <= 4 || (!FewFormat<WType>::kOk && n <= 8)) {
+            return launchBatchSmallDp4a(W, xq, xsc, y, rows, n, blocksPerRow, stream);
+        }
         if constexpr (FewFormat<WType>::kOk) {
             int fe = cudaErrorNotSupported;
             if (n <= 32) {

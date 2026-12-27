@@ -2481,7 +2481,7 @@ impl DeviceModel {
             .as_deref_mut()
             .ok_or_else(|| unsupported("missing latent-loop device state"))?;
         let screen = match head_output {
-            HeadOutput::FullLogits => None,
+            HeadOutput::FullLogits | HeadOutput::None => None,
             HeadOutput::Argmax => self.lm_head_screen.as_ref().map(|s| (s, false)),
             HeadOutput::ScreenedTopK => self.lm_head_screen.as_ref().map(|s| (s, true)),
         };

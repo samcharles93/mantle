@@ -307,6 +307,57 @@ impl LmHeadScreen {
         Ok(screen)
     }
 
+    /// Packs a 2-bit proxy from a raw asymmetric 4-bit (`aq4`) output matrix.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pack_aq4(
+        cuda: &Cuda,
+        codes: &DeviceBuffer,
+        scales: &DeviceBuffer,
+        bias: &DeviceBuffer,
+        rows: usize,
+        blocks_per_row: usize,
+        groups_per_row: usize,
+        group: usize,
+        form: mcf::AqForm,
+        cols: usize,
+    ) -> Result<Self, CudaError> {
+        const OP: &str = "lm_head_screen_pack_aq4";
+        if blocks_per_row < cols / 32 || group == 0 || !group.is_multiple_of(32) {
+            return Err(CudaError::invalid(
+                OP,
+                format!(
+                    "invalid aq4 shape blocks_per_row={blocks_per_row} group={group} cols={cols}"
+                ),
+            ));
+        }
+        codes.require_len(rows * blocks_per_row * 16, OP)?;
+        scales.require_len(rows * groups_per_row, OP)?;
+        bias.require_len(rows * groups_per_row, OP)?;
+        let form_code = match form {
+            mcf::AqForm::Offset => 0,
+            mcf::AqForm::Min => 1,
+        };
+        let screen = Self::allocate(cuda, rows, cols, OP)?;
+        let code = unsafe {
+            ffi::mantleCudaLmHeadScreenPackAq4(
+                codes.u8_const(OP)?,
+                scales.u16_const(OP)?,
+                bias.u16_const(OP)?,
+                rows as i32,
+                blocks_per_row as i32,
+                groups_per_row as i32,
+                group as i32,
+                form_code,
+                cols as i32,
+                screen.wq.u8_ptr(OP)?.cast::<c_void>(),
+                screen.sc.u8_ptr(OP)?.cast::<c_void>(),
+                cuda.stream,
+            )
+        };
+        check(code, OP)?;
+        Ok(screen)
+    }
+
     /// Packs a 2-bit proxy from a dense BF16 output matrix.
     pub fn pack_bf16(
         cuda: &Cuda,
@@ -567,6 +618,60 @@ impl LmHeadScreen {
                 blocks_per_row as i32,
                 groups_per_row as i32,
                 gshift,
+                self.cols as i32,
+                logit_scale,
+                softcap,
+                emit_topk,
+                self.cand.u8_ptr(OP)?.cast::<c_void>(),
+                out_ptr,
+                cuda.stream,
+            )
+        };
+        check(code, OP)
+    }
+
+    /// Screens and rescores a raw asymmetric 4-bit (`aq4`) output head.
+    #[allow(clippy::too_many_arguments)]
+    pub fn screen_aq4(
+        &self,
+        cuda: &Cuda,
+        codes: &DeviceBuffer,
+        scales: &DeviceBuffer,
+        bias: &DeviceBuffer,
+        blocks_per_row: usize,
+        groups_per_row: usize,
+        group: usize,
+        form: mcf::AqForm,
+        xq: &DeviceBuffer,
+        xs: &DeviceBuffer,
+        logit_scale: f32,
+        softcap: f32,
+        out_id: Option<&mut DeviceBuffer>,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "lm_head_screen_top1_aq4";
+        let (xq_ptr, xs_ptr, out_ptr, emit_topk) =
+            self.validate_screen_common(OP, xq, xs, logit_scale, out_id.as_deref())?;
+        codes.require_len(self.rows * blocks_per_row * 16, OP)?;
+        scales.require_len(self.rows * groups_per_row, OP)?;
+        bias.require_len(self.rows * groups_per_row, OP)?;
+        let form_code = match form {
+            mcf::AqForm::Offset => 0,
+            mcf::AqForm::Min => 1,
+        };
+        let code = unsafe {
+            ffi::mantleCudaLmHeadScreenTop1Aq4(
+                self.wq.u8_const(OP)?.cast::<c_void>(),
+                self.sc.u8_const(OP)?.cast::<c_void>(),
+                codes.u8_const(OP)?,
+                scales.u16_const(OP)?,
+                bias.u16_const(OP)?,
+                xq_ptr,
+                xs_ptr,
+                self.rows as i32,
+                blocks_per_row as i32,
+                groups_per_row as i32,
+                group as i32,
+                form_code,
                 self.cols as i32,
                 logit_scale,
                 softcap,
@@ -1279,5 +1384,152 @@ mod tests {
             .unwrap();
         let cands = screen.download_topk(&cuda).unwrap();
         assert!(cands.iter().any(|&(id, _)| id == ref_id[0] as usize));
+    }
+
+    #[test]
+    fn screen_aq4_matches_dp4a_argmax() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let rows: usize = 2051;
+        let cols: usize = 512;
+        let blocks: usize = cols / 32;
+
+        for (case_idx, (group, form)) in
+            [(256usize, mcf::AqForm::Offset), (64usize, mcf::AqForm::Min)]
+                .into_iter()
+                .enumerate()
+        {
+            let groups_per_row = cols / group;
+            let mut rng = 0xa404_0001u64 ^ ((case_idx as u64) << 16);
+
+            let mut q_host = vec![0u8; rows * blocks * 16];
+            let mut s_host = vec![0u16; rows * groups_per_row];
+            let mut b_host = vec![0u16; rows * groups_per_row];
+            for byte in &mut q_host {
+                *byte = (lcg_next(&mut rng) >> 56) as u8;
+            }
+            for s in &mut s_host {
+                *s = f32_to_f16_bits(0.01 + 0.04 * lcg_f32(&mut rng).abs());
+            }
+            for b in &mut b_host {
+                let v = match form {
+                    mcf::AqForm::Offset => 7.0 + 2.0 * lcg_f32(&mut rng),
+                    mcf::AqForm::Min => -0.3 + 0.2 * lcg_f32(&mut rng),
+                };
+                *b = f32_to_f16_bits(v);
+            }
+
+            let q_dev = alloc_u8_from(&cuda, &q_host).unwrap();
+            let s_dev = alloc_f16_from(&cuda, &s_host).unwrap();
+            let b_dev = alloc_f16_from(&cuda, &b_host).unwrap();
+            let screen = LmHeadScreen::pack_aq4(
+                &cuda,
+                &q_dev,
+                &s_dev,
+                &b_dev,
+                rows,
+                blocks,
+                groups_per_row,
+                group,
+                form,
+                cols,
+            )
+            .unwrap();
+
+            let mut x_host = vec![0.0f32; cols];
+            for v in &mut x_host {
+                *v = lcg_f32(&mut rng);
+            }
+            let (_x_dev, xq, xs) = upload_x_quant(&cuda, &x_host).unwrap();
+
+            let mut y_ref = cuda.alloc_f32(rows).unwrap();
+            let mut ref_idx = cuda.alloc_i32(1).unwrap();
+            let mut scr_idx = cuda.alloc_i32(1).unwrap();
+            crate::aq::aq_matvec_batch_raw(
+                &cuda, &q_dev, &s_dev, &b_dev, &xq, &xs, &mut y_ref, rows, 1, blocks, cols, group,
+                form,
+            )
+            .unwrap();
+            argmax_into_n(&cuda, &y_ref, rows, &mut ref_idx).unwrap();
+            screen
+                .screen_aq4(
+                    &cuda,
+                    &q_dev,
+                    &s_dev,
+                    &b_dev,
+                    blocks,
+                    groups_per_row,
+                    group,
+                    form,
+                    &xq,
+                    &xs,
+                    1.0,
+                    0.0,
+                    Some(&mut scr_idx),
+                )
+                .unwrap();
+
+            let mut ref_id = [0i32; 1];
+            let mut scr_id = [0i32; 1];
+            ref_idx.download_i32(&cuda, &mut ref_id).unwrap();
+            scr_idx.download_i32(&cuda, &mut scr_id).unwrap();
+            assert_eq!(
+                scr_id[0], ref_id[0],
+                "aq4 screen argmax mismatch for group={group} form={form:?}"
+            );
+
+            screen
+                .screen_aq4(
+                    &cuda,
+                    &q_dev,
+                    &s_dev,
+                    &b_dev,
+                    blocks,
+                    groups_per_row,
+                    group,
+                    form,
+                    &xq,
+                    &xs,
+                    1.0,
+                    0.0,
+                    None,
+                )
+                .unwrap();
+            let cands = screen.download_topk(&cuda).unwrap();
+            assert!(
+                cands.iter().any(|&(id, _)| id == ref_id[0] as usize),
+                "aq4 screen topk missed argmax {} for group={group} form={form:?}",
+                ref_id[0]
+            );
+
+            // Discrimination: negated activation must select a different argmax.
+            let neg_x: Vec<f32> = x_host.iter().map(|v| -v).collect();
+            let (_nx, nxq, nxs) = upload_x_quant(&cuda, &neg_x).unwrap();
+            let mut neg_idx = cuda.alloc_i32(1).unwrap();
+            screen
+                .screen_aq4(
+                    &cuda,
+                    &q_dev,
+                    &s_dev,
+                    &b_dev,
+                    blocks,
+                    groups_per_row,
+                    group,
+                    form,
+                    &nxq,
+                    &nxs,
+                    1.0,
+                    0.0,
+                    Some(&mut neg_idx),
+                )
+                .unwrap();
+            let mut neg_id = [0i32; 1];
+            neg_idx.download_i32(&cuda, &mut neg_id).unwrap();
+            assert_ne!(
+                neg_id[0], ref_id[0],
+                "aq4 screen failed wrong-input discrimination for group={group} form={form:?}"
+            );
+        }
     }
 }

@@ -24,8 +24,10 @@ use crate::{
     rmsnorm_grouped_rows_quant, rmsnorm_grouped_rows_quant_inject, scale_f32_in_place,
     stream_inject_weights_rows, stream_mix_activation_rows, stream_mix_activation_rows_quant,
     stream_mix_down_batch_k_split, stream_mix_down_batch_mma_prefused,
-    stream_mix_down_inject_batch_mma, stream_mix_down_inject_dp4a, stream_mix_reduce_rows,
-    stream_mix_reduce_rows_quant, stream_mix_up_reduce_batch_mma, stream_mix_up_reduce_quant_dp4a,
+    stream_mix_down_inject_batch_mma, stream_mix_down_inject_dp4a,
+    stream_mix_down_inject_table_dp4a, stream_mix_reduce_rows, stream_mix_reduce_rows_quant,
+    stream_mix_up_reduce_batch_mma, stream_mix_up_reduce_quant_dp4a,
+    stream_mix_up_reduce_quant_table_dp4a, stream_rmsnorm_grouped_rows_quant_rht64,
     stream_write_back_rmsnorm_grouped_rows_quant,
     stream_write_back_rmsnorm_grouped_rows_quant_inject, stream_write_back_rows,
 };
@@ -578,6 +580,106 @@ pub(super) fn mix_read_maybe_wb(
 ) -> Result<Option<usize>, DeviceError> {
     let streams = mixer.streams;
     let normed_width = streams * hidden;
+
+    if mode == Int8Decode::Fast
+        && hidden.is_multiple_of(32)
+        && mixer.rank <= 512
+        && mixer.rank.is_multiple_of(32)
+        && streams <= 8
+        && let Some((down_q, down_s, down_bpr, down_fmt)) = mixer.down.raw_table()
+        && let Some((up_q, up_s, up_bpr, up_fmt)) = mixer.up.raw_table()
+        && (!down_fmt.wants_rht64() || (hidden.is_multiple_of(64) && hidden <= 4096))
+        && (!up_fmt.wants_rht64() || mixer.rank.is_multiple_of(64))
+        && let Some(inj_table) = match &mixer.inject {
+            None => Some(None),
+            Some(inj) => inj
+                .raw_table()
+                .filter(|&(_, _, bpr, fmt)| bpr == down_bpr && fmt == down_fmt)
+                .map(|(q, s, _, _)| Some((q, s))),
+        }
+    {
+        let normed_quant = QuantTarget {
+            xq: x_quant,
+            xs: x_scale,
+            cols: normed_width,
+        };
+        if down_fmt.wants_rht64() {
+            stream_rmsnorm_grouped_rows_quant_rht64(
+                cuda,
+                &mut ss.normed,
+                &mut ss.state,
+                wb_out.map(|wb| (wb, &ss.inject)),
+                &mixer.norm,
+                eps,
+                hidden,
+                streams,
+                1,
+                normed_quant,
+            )?;
+        } else if let Some(wb) = wb_out {
+            stream_write_back_rmsnorm_grouped_rows_quant(
+                cuda,
+                &mut ss.normed,
+                &mut ss.state,
+                wb,
+                &ss.inject,
+                &mixer.norm,
+                eps,
+                hidden,
+                streams,
+                1,
+                Some(normed_quant),
+            )?;
+        } else {
+            rmsnorm_grouped_rows_quant(
+                cuda,
+                &mut ss.normed,
+                &ss.state,
+                &mixer.norm,
+                eps,
+                hidden,
+                streams,
+                1,
+                Some(normed_quant),
+            )?;
+        }
+        stream_mix_down_inject_table_dp4a(
+            cuda,
+            &mut ss.low,
+            inj_table.map(|(iq, is)| (iq, is, &mut ss.inject)),
+            down_q,
+            down_s,
+            down_fmt,
+            x_quant,
+            x_scale,
+            mixer.rank,
+            hidden,
+            streams,
+            down_bpr,
+        )?;
+        let out_ready =
+            (mode == Int8Decode::Fast && out_quant_cols == Some(hidden)).then_some(hidden);
+        stream_mix_up_reduce_quant_table_dp4a(
+            cuda,
+            out,
+            &ss.low,
+            &ss.normed,
+            up_q,
+            up_s,
+            up_fmt,
+            hidden,
+            mixer.rank,
+            up_bpr,
+            streams,
+            out_ready.map(|cols| QuantTarget {
+                xq: x_quant,
+                xs: x_scale,
+                cols,
+            }),
+        )?;
+        return Ok(out_ready);
+    }
+
     let normed_ready = (mode == Int8Decode::Fast
         && (streams == 1 || hidden.is_multiple_of(32))
         && (quantised_width(&mixer.down) == Some(normed_width)
@@ -798,7 +900,16 @@ pub(super) fn mix_read_batch_maybe_wb(
         None
     };
 
-    let normed_quant = fused_mma_weights.is_some().then_some(QuantTarget {
+    let down_rht64 = matches!(
+        mixer.down.layout,
+        super::ResidentLayout::RawTable { format, .. } if format.wants_rht64()
+    );
+    let can_fuse_norm_quant = fused_mma_weights.is_some()
+        || (gemm.can_reuse_single_term(&mixer.down, gemm_scratch, n)
+            && hidden.is_multiple_of(32)
+            && (!down_rht64 || (hidden.is_multiple_of(64) && hidden <= 4096)));
+
+    let normed_quant = can_fuse_norm_quant.then_some(QuantTarget {
         xq: &mut gemm_scratch.xq,
         xs: &mut gemm_scratch.xsc,
         cols: n * width,
@@ -810,7 +921,20 @@ pub(super) fn mix_read_batch_maybe_wb(
         })
     });
     let has_prefused_inj = prefused_inj.is_some();
-    if let Some(wb) = wb_out {
+    if down_rht64 && let Some(nq) = normed_quant {
+        stream_rmsnorm_grouped_rows_quant_rht64(
+            cuda,
+            &mut ss.normed,
+            &mut ss.state,
+            wb_out.map(|wb| (wb, &ss.inject)),
+            &mixer.norm,
+            eps,
+            hidden,
+            streams,
+            n,
+            nq,
+        )?;
+    } else if let Some(wb) = wb_out {
         stream_write_back_rmsnorm_grouped_rows_quant_inject(
             cuda,
             &mut ss.normed,
@@ -897,14 +1021,26 @@ pub(super) fn mix_read_batch_maybe_wb(
         return Ok(());
     }
 
-    gemm.project(
-        Op::RmsNorm,
-        gemm_scratch,
-        &mixer.down,
-        &ss.normed,
-        &mut ss.low,
-        n,
-    )?;
+    if can_fuse_norm_quant {
+        gemm_scratch.reuse.held = Some((ss.normed.address(), n, width, down_rht64));
+        gemm.project_again(
+            Op::RmsNorm,
+            gemm_scratch,
+            &mixer.down,
+            &ss.normed,
+            &mut ss.low,
+            n,
+        )?;
+    } else {
+        gemm.project(
+            Op::RmsNorm,
+            gemm_scratch,
+            &mixer.down,
+            &ss.normed,
+            &mut ss.low,
+            n,
+        )?;
+    }
     if let Some(inject_w) = &mixer.inject {
         gemm.project_again(
             Op::RmsNorm,
@@ -916,8 +1052,32 @@ pub(super) fn mix_read_batch_maybe_wb(
         )?;
         stream_inject_weights_rows(cuda, &mut ss.inject, streams, n)?;
     }
-    stream_mix_activation_rows(cuda, &mut ss.low, mixer.rank, streams, n)?;
-    gemm.project(Op::RmsNorm, gemm_scratch, &mixer.up, &ss.low, &mut ss.up, n)?;
+    let up_rht64 = matches!(
+        mixer.up.layout,
+        super::ResidentLayout::RawTable { format, .. } if format.wants_rht64()
+    );
+    let can_fuse_low_quant = !up_rht64
+        && mixer.rank.is_multiple_of(32)
+        && gemm.can_reuse_single_term(&mixer.up, gemm_scratch, n);
+    if can_fuse_low_quant {
+        stream_mix_activation_rows_quant(
+            cuda,
+            &mut ss.low,
+            mixer.rank,
+            streams,
+            n,
+            Some(QuantTarget {
+                xq: &mut gemm_scratch.xq,
+                xs: &mut gemm_scratch.xsc,
+                cols: n * mixer.rank,
+            }),
+        )?;
+        gemm_scratch.reuse.held = Some((ss.low.address(), n, mixer.rank, false));
+        gemm.project_again(Op::RmsNorm, gemm_scratch, &mixer.up, &ss.low, &mut ss.up, n)?;
+    } else {
+        stream_mix_activation_rows(cuda, &mut ss.low, mixer.rank, streams, n)?;
+        gemm.project(Op::RmsNorm, gemm_scratch, &mixer.up, &ss.low, &mut ss.up, n)?;
+    }
     stream_mix_reduce_rows(cuda, out, &ss.up, &ss.normed, hidden, streams, n)?;
     Ok(())
 }
@@ -1200,7 +1360,7 @@ pub(super) fn run_ngram_embed_batch_decode(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_stream_layer_pre_ffn(
+pub(super) fn run_stream_layer_pre_ffn(
     cuda: &Cuda,
     blas: &Blas,
     layer: &mut DeviceLayer,
@@ -1218,6 +1378,7 @@ fn run_stream_layer_pre_ffn(
     dev_meta: Option<&DeviceBuffer>,
     graphs: Option<&mut GraphCache>,
     pending_wb: &mut bool,
+    run_ffn_mix: bool,
 ) -> Result<Option<usize>, DeviceError> {
     nvtx::set_layer(index);
     let _layer = nvtx_range!("L{index} stream layer [1 row]");
@@ -1336,6 +1497,10 @@ fn run_stream_layer_pre_ffn(
             int8_decode,
             attn_ready,
         )?;
+    }
+
+    if !run_ffn_mix {
+        return Ok(None);
     }
 
     let ffn_ready = {
@@ -1489,6 +1654,7 @@ pub(super) fn run_stream_layer_range(
             dev_meta,
             graphs.as_deref_mut(),
             &mut pending_wb,
+            true,
         )?;
         run_stream_layer_ffn(
             cuda,
@@ -1579,6 +1745,7 @@ pub(super) fn run_stream_decoder_layers_inner(
     graphs: Option<&mut GraphCache>,
     prepared_ngram: bool,
     mut taps: Option<&mut Vec<Vec<f32>>>,
+    skip_head: bool,
 ) -> Result<bool, DeviceError> {
     if !prepared_ngram {
         prepare_ngram_rows(cuda, layers, token)?;
@@ -1608,7 +1775,7 @@ pub(super) fn run_stream_decoder_layers_inner(
         && !mantle_engine::profile::enabled()
         && graphs.as_deref().is_some_and(GraphCache::segment_enabled);
 
-    let defer_tail_wb = !layers.is_empty() && taps.is_none();
+    let defer_tail_wb = !layers.is_empty() && taps.is_none() && !skip_head;
     if use_segments {
         upload_step_meta(cuda, step_meta, token, pos, rope_pos)?;
 
@@ -1689,6 +1856,7 @@ pub(super) fn run_stream_decoder_layers_inner(
                         Some(step_meta),
                         None,
                         &mut pb,
+                        true,
                     )?;
                     Ok(())
                 })?;
@@ -1766,6 +1934,10 @@ pub(super) fn run_stream_decoder_layers_inner(
             false,
             defer_tail_wb,
         )?;
+    }
+
+    if skip_head {
+        return Ok(false);
     }
 
     let lm_ready = {

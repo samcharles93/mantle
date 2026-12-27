@@ -132,6 +132,29 @@ __device__ __forceinline__ uint32_t tc_pair_u16(uint32_t idx) {
     return __ldg(TC_PAIR_LUT_I8 + (idx & 0x3FFu));
 }
 
+// Unpacks 16 signed int8 weights (8 pairs) for one quarter of a `tc2` block
+// from two consecutive 32-bit words (`lo` holds bits 0..31, `hi` bits 32..37).
+// Every shift is a compile-time constant so `nvcc` keeps `lo`/`hi` in registers.
+__device__ __forceinline__ uint4 tc2_weights16_pair(uint32_t lo, uint32_t hi) {
+    return make_uint4(
+        tc_pair_u16(lo) | (tc_pair_u16(lo >> 4) << 16),
+        tc_pair_u16(lo >> 8) | (tc_pair_u16(lo >> 12) << 16),
+        tc_pair_u16(lo >> 16) | (tc_pair_u16(lo >> 20) << 16),
+        tc_pair_u16(__funnelshift_r(lo, hi, 24)) |
+            (tc_pair_u16(__funnelshift_r(lo, hi, 28)) << 16));
+}
+
+// Unpacks 16 signed int8 weights (8 pairs) for one quarter of a `tc3` block
+// from two consecutive 32-bit words (`lo` holds bits 0..31, `hi` bits 32..51).
+__device__ __forceinline__ uint4 tc3_weights16_pair(uint32_t lo, uint32_t hi) {
+    return make_uint4(
+        tc_pair_u16(lo) | (tc_pair_u16(lo >> 6) << 16),
+        tc_pair_u16(lo >> 12) | (tc_pair_u16(lo >> 18) << 16),
+        tc_pair_u16(__funnelshift_r(lo, hi, 24)) |
+            (tc_pair_u16(__funnelshift_r(lo, hi, 30)) << 16),
+        tc_pair_u16(hi >> 4) | (tc_pair_u16(hi >> 10) << 16));
+}
+
 __device__ __forceinline__ uint32_t tc2_idx10(const uint32_t w[4], int t) {
     const uint32_t bp = static_cast<uint32_t>(t) * 4u;
     const uint32_t wi = bp >> 5;
@@ -148,39 +171,74 @@ __device__ __forceinline__ uint32_t tc3_idx10(const uint32_t w[6], int t) {
 }
 
 template <int kBits>
-__device__ __forceinline__ uint32_t tc_idx10(const uint32_t* w, int t) {
-    if constexpr (kBits == 2) {
-        return tc2_idx10(w, t);
-    } else {
-        return tc3_idx10(w, t);
-    }
-}
-
-template <int kBits>
 __device__ __forceinline__ uint4 tc_weights16_words(const uint32_t* w, int q16) {
-    const int t0 = q16 << 3;
-    return make_uint4(
-        tc_pair_u16(tc_idx10<kBits>(w, t0 + 0)) | (tc_pair_u16(tc_idx10<kBits>(w, t0 + 1)) << 16),
-        tc_pair_u16(tc_idx10<kBits>(w, t0 + 2)) | (tc_pair_u16(tc_idx10<kBits>(w, t0 + 3)) << 16),
-        tc_pair_u16(tc_idx10<kBits>(w, t0 + 4)) | (tc_pair_u16(tc_idx10<kBits>(w, t0 + 5)) << 16),
-        tc_pair_u16(tc_idx10<kBits>(w, t0 + 6)) | (tc_pair_u16(tc_idx10<kBits>(w, t0 + 7)) << 16));
+    if constexpr (kBits == 2) {
+        uint32_t lo, hi;
+        if (q16 == 0) {
+            lo = w[0];
+            hi = w[1];
+        } else if (q16 == 1) {
+            lo = w[1];
+            hi = w[2];
+        } else if (q16 == 2) {
+            lo = w[2];
+            hi = w[3];
+        } else {
+            lo = w[3];
+            hi = w[0];
+        }
+        return tc2_weights16_pair(lo, hi);
+    } else {
+        uint32_t lo, hi;
+        if (q16 == 0) {
+            lo = w[0];
+            hi = w[1];
+        } else if (q16 == 1) {
+            lo = __funnelshift_r(w[1], w[2], 16);
+            hi = __funnelshift_r(w[2], w[3], 16);
+        } else if (q16 == 2) {
+            lo = w[3];
+            hi = w[4];
+        } else {
+            lo = __funnelshift_r(w[4], w[5], 16);
+            hi = __funnelshift_r(w[5], w[0], 16);
+        }
+        return tc3_weights16_pair(lo, hi);
+    }
 }
 
 // Quarter `q16` (0..3, elements 16*q16..16*q16+15) of a 16-byte `tc2` block.
 __device__ __forceinline__ uint4 tc2_weights16(const uint8_t* __restrict__ blk16, int q16) {
-    const uint4 raw = __ldg(reinterpret_cast<const uint4*>(blk16));
-    const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
-    return tc_weights16_words<2>(w, q16);
+    const uint32_t* p = reinterpret_cast<const uint32_t*>(blk16);
+    const uint32_t lo = __ldg(p + (q16 & 3));
+    const uint32_t hi = __ldg(p + ((q16 + 1) & 3));
+    return tc2_weights16_pair(lo, hi);
 }
 
 // Quarter `q16` (0..3, elements 16*q16..16*q16+15) of a 24-byte `tc3` block.
 __device__ __forceinline__ uint4 tc3_weights16(const uint8_t* __restrict__ blk24, int q16) {
-    const uint2* p = reinterpret_cast<const uint2*>(blk24);
-    const uint2 a = __ldg(p);
-    const uint2 b = __ldg(p + 1);
-    const uint2 c = __ldg(p + 2);
-    const uint32_t w[6] = {a.x, a.y, b.x, b.y, c.x, c.y};
-    return tc_weights16_words<3>(w, q16);
+    const uint32_t* p = reinterpret_cast<const uint32_t*>(blk24);
+    uint32_t lo, hi;
+    if (q16 == 0) {
+        lo = __ldg(p);
+        hi = __ldg(p + 1);
+    } else if (q16 == 1) {
+        const uint32_t w1 = __ldg(p + 1);
+        const uint32_t w2 = __ldg(p + 2);
+        const uint32_t w3 = __ldg(p + 3);
+        lo = __funnelshift_r(w1, w2, 16);
+        hi = __funnelshift_r(w2, w3, 16);
+    } else if (q16 == 2) {
+        lo = __ldg(p + 3);
+        hi = __ldg(p + 4);
+    } else {
+        const uint32_t w4 = __ldg(p + 4);
+        const uint32_t w5 = __ldg(p + 5);
+        const uint32_t w0 = __ldg(p);
+        lo = __funnelshift_r(w4, w5, 16);
+        hi = __funnelshift_r(w5, w0, 16);
+    }
+    return tc3_weights16_pair(lo, hi);
 }
 
 __device__ __forceinline__ int tc2_weight1(const uint8_t* __restrict__ blk16, int e) {

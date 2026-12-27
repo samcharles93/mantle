@@ -101,6 +101,7 @@ pub(super) enum HeadOutput {
     FullLogits,
     Argmax,
     ScreenedTopK,
+    None,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]

@@ -21,6 +21,7 @@
 struct Nq4Format {
   static constexpr bool kIsNq4 = true;
   static constexpr bool kWantsRht64 = false;
+  static constexpr bool kIsTc2 = false;
   static __device__ __forceinline__ float scale_f32(uint16_t raw) {
     return table_bf16_to_f32(raw);
   }
@@ -65,6 +66,17 @@ struct Nq4Format {
     }
   }
   template <int kRows>
+  static __device__ __forceinline__ void accum_rows_half16_warp(
+      const uint8_t *__restrict__ wbase, size_t row_bytes,
+      const uint16_t *__restrict__ sbase, int groups_per_row, int row0,
+      int rows, int b, int lane, int blk, int half, int gidx, const uint4 x,
+      float xs_val, float acc[kRows]) {
+    (void)b;
+    (void)lane;
+    accum_rows_half16<kRows>(wbase, row_bytes, sbase, groups_per_row, row0,
+                             rows, blk, half, gidx, x, xs_val, acc);
+  }
+  template <int kRows>
   static __device__ __forceinline__ void accum_rows_full32(
       const uint8_t *__restrict__ wbase, size_t row_bytes,
       const uint16_t *__restrict__ sbase, int groups_per_row, int row0,
@@ -102,6 +114,7 @@ struct Nq4Format {
 struct TqFormat {
   static constexpr bool kIsNq4 = false;
   static constexpr bool kWantsRht64 = false;
+  static constexpr bool kIsTc2 = false;
   static __device__ __forceinline__ float scale_f32(uint16_t raw) {
     return table_bf16_to_f32(raw);
   }
@@ -131,6 +144,17 @@ struct TqFormat {
           xs_val;
       acc[r] = fmaf(sc, static_cast<float>(qd_dot16(w, x)), acc[r]);
     }
+  }
+  template <int kRows>
+  static __device__ __forceinline__ void accum_rows_half16_warp(
+      const uint8_t *__restrict__ wbase, size_t row_bytes,
+      const uint16_t *__restrict__ sbase, int groups_per_row, int row0,
+      int rows, int b, int lane, int blk, int half, int gidx, const uint4 x,
+      float xs_val, float acc[kRows]) {
+    (void)b;
+    (void)lane;
+    accum_rows_half16<kRows>(wbase, row_bytes, sbase, groups_per_row, row0,
+                             rows, blk, half, gidx, x, xs_val, acc);
   }
   template <int kRows>
   static __device__ __forceinline__ void accum_rows_full32(
@@ -166,7 +190,8 @@ struct TqFormat {
 
 template <int kBits> struct TcFormat {
   static constexpr bool kIsNq4 = false;
-  static constexpr bool kWantsRht64 = false ? false : true;
+  static constexpr bool kWantsRht64 = true;
+  static constexpr bool kIsTc2 = (kBits == 2);
   static __device__ __forceinline__ float scale_f32(uint16_t raw) {
     return table_bf16_to_f32(raw);
   }
@@ -203,31 +228,137 @@ template <int kBits> struct TcFormat {
       acc[r] = fmaf(sc, static_cast<float>(qd_dot16(w, x)), acc[r]);
     }
   }
+  // Full-warp coalesced loader for 16 consecutive 32-col blocks (8 x 64-col
+  // trellis blocks, `b` even, all 32 lanes active). Each lane fetches its
+  // contiguous word(s) once and shuffles neighbor words across the warp,
+  // cutting memory transactions by 4x and avoiding runtime `q16` indexing.
+  template <int kRows>
+  static __device__ __forceinline__ void accum_rows_half16_warp(
+      const uint8_t *__restrict__ wbase, size_t row_bytes,
+      const uint16_t *__restrict__ sbase, int groups_per_row, int row0,
+      int rows, int b, int lane, int blk, int half, int gidx, const uint4 x,
+      float xs_val, float acc[kRows]) {
+    (void)blk;
+    (void)half;
+    const size_t blk_off = static_cast<size_t>(b >> 1) * kBlockBytes;
+    if constexpr (kBits == 2) {
+      uint32_t lov[kRows];
+      uint16_t sv[kRows];
+#pragma unroll
+      for (int r = 0; r < kRows; r++) {
+        if (row0 + r < rows) {
+          const uint32_t *p32 = reinterpret_cast<const uint32_t *>(
+              wbase + static_cast<size_t>(r) * row_bytes + blk_off);
+          lov[r] = __ldg(p32 + lane);
+          sv[r] = __ldg(sbase + static_cast<size_t>(r) * groups_per_row + gidx);
+        } else {
+          lov[r] = 0u;
+          sv[r] = 0u;
+        }
+      }
+      const int next_lane = (lane & ~3) | ((lane + 1) & 3);
+#pragma unroll
+      for (int r = 0; r < kRows; r++) {
+        if (row0 + r >= rows)
+          break;
+        const uint32_t hi = __shfl_sync(0xffffffffu, lov[r], next_lane);
+        const uint4 w = tc2_weights16_pair(lov[r], hi);
+        const float sc = table_bf16_to_f32(sv[r]) * xs_val;
+        acc[r] = fmaf(sc, static_cast<float>(qd_dot16(w, x)), acc[r]);
+      }
+    } else {
+      uint32_t w0v[kRows];
+      uint32_t w1v[kRows];
+      uint16_t sv[kRows];
+#pragma unroll
+      for (int r = 0; r < kRows; r++) {
+        if (row0 + r < rows) {
+          const uint32_t *p32 = reinterpret_cast<const uint32_t *>(
+              wbase + static_cast<size_t>(r) * row_bytes + blk_off);
+          w0v[r] = __ldg(p32 + lane);
+          w1v[r] = (lane < 16) ? __ldg(p32 + 32 + lane) : 0u;
+          sv[r] = __ldg(sbase + static_cast<size_t>(r) * groups_per_row + gidx);
+        } else {
+          w0v[r] = 0u;
+          w1v[r] = 0u;
+          sv[r] = 0u;
+        }
+      }
+      const int g = lane >> 2;
+      const int q = lane & 3;
+      const int idx0 = g * 6 + ((q * 3) >> 1);
+      const int idx1 = idx0 + 1;
+      const int idx2 = g * 6 + ((q == 1) ? 3 : 0);
+#pragma unroll
+      for (int r = 0; r < kRows; r++) {
+        if (row0 + r >= rows)
+          break;
+        const uint32_t u0_a = __shfl_sync(0xffffffffu, w0v[r], idx0 & 31);
+        const uint32_t u0_b = __shfl_sync(0xffffffffu, w1v[r], idx0 & 31);
+        const uint32_t u0 = (idx0 < 32) ? u0_a : u0_b;
+        const uint32_t u1_a = __shfl_sync(0xffffffffu, w0v[r], idx1 & 31);
+        const uint32_t u1_b = __shfl_sync(0xffffffffu, w1v[r], idx1 & 31);
+        const uint32_t u1 = (idx1 < 32) ? u1_a : u1_b;
+        const uint32_t u2_a = __shfl_sync(0xffffffffu, w0v[r], idx2 & 31);
+        const uint32_t u2_b = __shfl_sync(0xffffffffu, w1v[r], idx2 & 31);
+        const uint32_t u2 = (idx2 < 32) ? u2_a : u2_b;
+        const uint32_t lo = (q & 1) ? __funnelshift_r(u0, u1, 16) : u0;
+        const uint32_t hi = (q & 1) ? __funnelshift_r(u1, u2, 16) : u1;
+        const uint4 w = tc3_weights16_pair(lo, hi);
+        const float sc = table_bf16_to_f32(sv[r]) * xs_val;
+        acc[r] = fmaf(sc, static_cast<float>(qd_dot16(w, x)), acc[r]);
+      }
+    }
+  }
   template <int kRows>
   static __device__ __forceinline__ void accum_rows_full32(
       const uint8_t *__restrict__ wbase, size_t row_bytes,
       const uint16_t *__restrict__ sbase, int groups_per_row, int row0,
       int rows, int blk, int gidx, const int8_t *__restrict__ xblk, float xs_w,
       float acc[kRows]) {
+    const uint4 x0 = *reinterpret_cast<const uint4 *>(xblk);
+    const uint4 x1 = *reinterpret_cast<const uint4 *>(xblk + 16);
     const size_t blk_off = static_cast<size_t>(blk >> 1) * kBlockBytes;
-    const int q0 = (blk & 1) << 1;
-#pragma unroll 1
-    for (int half = 0; half < 2; half++) {
-      const uint4 x = *reinterpret_cast<const uint4 *>(xblk + half * 16);
+    const bool odd = (blk & 1) != 0;
 #pragma unroll
-      for (int r = 0; r < kRows; r++) {
-        if (row0 + r >= rows)
-          break;
-        const uint8_t *bptr =
-            wbase + static_cast<size_t>(r) * row_bytes + blk_off;
-        const uint4 w = (kBits == 2) ? tc2_weights16(bptr, q0 + half)
-                                     : tc3_weights16(bptr, q0 + half);
-        const float sc =
-            table_bf16_to_f32(
-                __ldg(sbase + static_cast<size_t>(r) * groups_per_row + gidx)) *
-            xs_w;
-        acc[r] = fmaf(sc, static_cast<float>(qd_dot16(w, x)), acc[r]);
+    for (int r = 0; r < kRows; r++) {
+      if (row0 + r >= rows)
+        break;
+      const uint8_t *bptr =
+          wbase + static_cast<size_t>(r) * row_bytes + blk_off;
+      const uint16_t sv =
+          __ldg(sbase + static_cast<size_t>(r) * groups_per_row + gidx);
+      uint4 w0, w1;
+      if constexpr (kBits == 2) {
+        const uint4 raw = __ldg(reinterpret_cast<const uint4 *>(bptr));
+        if (odd) {
+          w0 = tc2_weights16_pair(raw.z, raw.w);
+          w1 = tc2_weights16_pair(raw.w, raw.x);
+        } else {
+          w0 = tc2_weights16_pair(raw.x, raw.y);
+          w1 = tc2_weights16_pair(raw.y, raw.z);
+        }
+      } else {
+        const uint2 *p2 = reinterpret_cast<const uint2 *>(bptr);
+        if (odd) {
+          const uint32_t *p32 = reinterpret_cast<const uint32_t *>(bptr);
+          const uint32_t t0 = __ldg(p32);
+          const uint32_t t3 = __ldg(p32 + 3);
+          const uint2 c = __ldg(p2 + 2);
+          w0 = tc3_weights16_pair(t3, c.x);
+          w1 = tc3_weights16_pair(__funnelshift_r(c.x, c.y, 16),
+                                  __funnelshift_r(c.y, t0, 16));
+        } else {
+          const uint2 a = __ldg(p2);
+          const uint2 b = __ldg(p2 + 1);
+          w0 = tc3_weights16_pair(a.x, a.y);
+          w1 = tc3_weights16_pair(__funnelshift_r(a.y, b.x, 16),
+                                  __funnelshift_r(b.x, b.y, 16));
+        }
       }
+      const int d = qd_dot16(w0, x0) + qd_dot16(w1, x1);
+      const float sc = table_bf16_to_f32(sv) * xs_w;
+      acc[r] = fmaf(sc, static_cast<float>(d), acc[r]);
     }
   }
   static __device__ __forceinline__ int weight1(const uint8_t *__restrict__ wrow,
@@ -244,6 +375,7 @@ template <int kBits> struct TcFormat {
 struct Q8Format {
   static constexpr bool kIsNq4 = false;
   static constexpr bool kWantsRht64 = false;
+  static constexpr bool kIsTc2 = false;
   static __device__ __forceinline__ float scale_f32(uint16_t raw) {
     return __half2float(__ushort_as_half(raw));
   }
@@ -279,6 +411,17 @@ struct Q8Format {
       const float sc = scale_f32(sv[r]) * xs_val;
       acc[r] = fmaf(sc, static_cast<float>(qd_dot16(wv[r], x)), acc[r]);
     }
+  }
+  template <int kRows>
+  static __device__ __forceinline__ void accum_rows_half16_warp(
+      const uint8_t *__restrict__ wbase, size_t row_bytes,
+      const uint16_t *__restrict__ sbase, int groups_per_row, int row0,
+      int rows, int b, int lane, int blk, int half, int gidx, const uint4 x,
+      float xs_val, float acc[kRows]) {
+    (void)b;
+    (void)lane;
+    accum_rows_half16<kRows>(wbase, row_bytes, sbase, groups_per_row, row0,
+                             rows, blk, half, gidx, x, xs_val, acc);
   }
   template <int kRows>
   static __device__ __forceinline__ void accum_rows_full32(
@@ -386,11 +529,13 @@ __device__ __forceinline__ float qd_table_row_dot(
   for (; b + QD_BLOCKS_PER_STEP <= full_blocks;
        b += warps_per_row * QD_BLOCKS_PER_STEP) {
     const int blk = b + (lane >> 1);
-    const uint4 w = Format::half16(wrow, blk, half);
     const uint4 x = *reinterpret_cast<const uint4 *>(
         xq + static_cast<size_t>(b) * QD_BLOCK + lane * 16);
-    const float sc = Format::scale_f32(__ldg(srow + (blk >> s.gshift))) * __ldg(xs + blk);
-    sum = fmaf(sc, static_cast<float>(qd_dot16(w, x)), sum);
+    float acc1[1] = {sum};
+    Format::template accum_rows_half16_warp<1>(
+        wrow, 0, srow, s.groupsPerRow, 0, 1, b, lane, blk, half, blk >> s.gshift,
+        x, __ldg(xs + blk), acc1);
+    sum = acc1[0];
   }
   if (warp_in_row == 0) {
     const int rem_b = (full_blocks / QD_BLOCKS_PER_STEP) * QD_BLOCKS_PER_STEP;

@@ -303,9 +303,18 @@ impl DeviceModel {
             requested_footprint.saturating_add(AUTO_MOE_DRIVER_OVERHEAD)
         };
         let free_for_nextn = budget.saturating_sub(fixed.saturating_add(nextn_reserve));
-        let nextn_moe_on_device =
-            nextn_mtp::nextn_mtp_can_pin_moe(&instance, all_trunk_moe_on_device, free_for_nextn)?;
-        if nextn_moe_on_device {
+        let nextn_screen_reserve = if screen_plan_bytes_pre > 0 {
+            screen_plan_bytes_pre.saturating_add(LM_HEAD_SCREEN_HEADROOM)
+        } else {
+            0
+        };
+        let nextn_moe = nextn_mtp::nextn_mtp_plan_moe(
+            &instance,
+            all_trunk_moe_on_device,
+            free_for_nextn,
+            nextn_screen_reserve,
+        )?;
+        if nextn_moe.on_device || nextn_moe.pool_cap.is_some() {
             let (upgraded_aux, upgraded_tensors) = planned_aux_bytes_full(
                 &instance,
                 &moe_on_device,
@@ -313,7 +322,7 @@ impl DeviceModel {
                 &router_on_device,
                 &pool_experts,
                 loop_passes,
-                true,
+                nextn_moe,
             )?;
             aux_bytes = upgraded_aux;
             aux_tensors = upgraded_tensors;
@@ -615,7 +624,7 @@ impl DeviceModel {
                 &instance,
                 nextn_w,
                 draft_tokens,
-                nextn_moe_on_device,
+                nextn_moe,
                 &mut cache,
                 &mut v_ones_cache,
             )?),
@@ -1072,6 +1081,7 @@ fn lm_head_screen_supported_layout(layout: ResidentLayout) -> bool {
                 format: TableFormat::Nq4 { .. },
                 ..
             }
+            | ResidentLayout::RawAq4 { .. }
             | ResidentLayout::DenseBf16
     )
 }
@@ -1244,6 +1254,28 @@ fn build_lm_head_screen_if_fits(
                 blocks_per_row,
                 groups_per_row,
                 group,
+                cols,
+            )?
+        }
+        ResidentLayout::RawAq4 {
+            blocks_per_row,
+            group,
+            form,
+        } => {
+            let (codes, scales, bias, _, _, _) = output
+                .raw_aq4()
+                .ok_or_else(|| shape(&output.name, "missing raw aq4 scales/bias"))?;
+            let groups_per_row = cols.div_ceil(group);
+            LmHeadScreen::pack_aq4(
+                cuda,
+                codes,
+                scales,
+                bias,
+                rows,
+                blocks_per_row,
+                groups_per_row,
+                group,
+                form,
                 cols,
             )?
         }

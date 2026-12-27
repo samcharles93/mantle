@@ -442,9 +442,9 @@ __device__ __forceinline__ void qd_table_rows_dot_core(
     const float xs_val =
         kScaleByWeight ? (__ldg(xs + blk) * weight) : __ldg(xs + blk);
     const int gidx = blk >> gshift;
-    Format::template accum_rows_half16<kRows>(
-        wbase, row_bytes, sbase, groups_per_row, row0, rows, blk, half, gidx, x,
-        xs_val, acc);
+    Format::template accum_rows_half16_warp<kRows>(
+        wbase, row_bytes, sbase, groups_per_row, row0, rows, b, lane, blk, half,
+        gidx, x, xs_val, acc);
   }
   if (b < full_blocks) {
     const int blk = b + lane_blk;

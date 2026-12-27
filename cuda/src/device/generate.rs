@@ -13,7 +13,7 @@ struct DraftSetup {
     n: usize,
     batch_i32: Vec<i32>,
     batch_u32: Vec<u32>,
-    saved_qsa_tail: Option<Vec<u8>>,
+    saved_qsa_tail: bool,
 }
 
 impl DeviceModel {
@@ -97,7 +97,7 @@ impl DeviceModel {
             n,
             batch_i32,
             batch_u32,
-            saved_qsa_tail: None,
+            saved_qsa_tail: false,
         })
     }
 
@@ -173,7 +173,7 @@ impl DeviceModel {
         };
         let res = (|| -> Result<(), DeviceError> {
             if setup.n > 1 {
-                nextn.truncate(&self.cuda, setup.pos, setup.saved_qsa_tail.as_deref())?;
+                nextn.truncate(&self.cuda, setup.pos, setup.saved_qsa_tail)?;
             }
             for j in 0..k {
                 nextn.step_from_verify_row(
@@ -428,7 +428,7 @@ impl SpeculativeDraft for DeviceModel {
             mtp.truncate(pos);
         }
         if let Some(nextn) = self.nextn_mtp.as_deref_mut() {
-            let _ = nextn.truncate(&self.cuda, pos.saturating_sub(1), None);
+            let _ = nextn.truncate(&self.cuda, pos.saturating_sub(1), false);
         }
     }
 

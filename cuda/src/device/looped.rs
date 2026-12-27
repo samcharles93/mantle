@@ -3394,7 +3394,7 @@ impl DeviceModel {
             return Ok(false);
         }
         let screen_req = match head_output {
-            HeadOutput::FullLogits => None,
+            HeadOutput::FullLogits | HeadOutput::None => None,
             HeadOutput::Argmax => lm_head_screen.as_ref().map(|s| (s, false)),
             HeadOutput::ScreenedTopK => lm_head_screen.as_ref().map(|s| (s, true)),
         };

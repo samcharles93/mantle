@@ -186,6 +186,32 @@ struct ScreenNq4Packer {
   }
 };
 
+struct ScreenAq4Packer {
+  const uint8_t *codes;
+  const uint16_t *scales;
+  const uint16_t *bias;
+  int blocks_per_row;
+  int groups_per_row;
+  int group;
+  int form;
+
+  __device__ __forceinline__ void load(int row, int g, float w[32]) const {
+    const int grp = (g << 5) / group;
+    const size_t si = static_cast<size_t>(row) * groups_per_row + grp;
+    const float a = __half2float(__ushort_as_half(__ldg(scales + si)));
+    const float raw_b = __half2float(__ushort_as_half(__ldg(bias + si)));
+    const float b = (form == 0) ? raw_b * a : raw_b;
+    const uint8_t *src =
+        codes + (static_cast<size_t>(row) * blocks_per_row + g) * 16;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const uint8_t packed = __ldg(src + i);
+      w[2 * i] = fmaf(static_cast<float>(packed & 0x0F), a, b);
+      w[2 * i + 1] = fmaf(static_cast<float>(packed >> 4), a, b);
+    }
+  }
+};
+
 struct ScreenBf16Packer {
   const uint16_t *weights;
   int stride;
@@ -549,6 +575,63 @@ struct ScreenBf16Rescorer {
   }
 };
 
+struct ScreenAq4Rescorer {
+  const uint8_t *codes;
+  const uint16_t *scales;
+  const uint16_t *bias;
+  const int8_t *xq;
+  const float *xs;
+  int blocks_per_row;
+  int groups_per_row;
+  int group;
+  int form;
+  int cols;
+
+  __device__ __forceinline__ float score(int row, int lane) const {
+    const int full_blocks = cols >> 5;
+    const uint8_t *row_codes =
+        codes + static_cast<size_t>(row) * blocks_per_row * 16;
+    float sum = 0.0f;
+    for (int blk = lane; blk < full_blocks; blk += 32) {
+      const uint4 packed = __ldg(
+          reinterpret_cast<const uint4 *>(row_codes + static_cast<size_t>(blk) * 16));
+      uint4 w_lo, w_hi;
+      auto unpack = [](uint32_t w, uint32_t &lo, uint32_t &hi) {
+        const uint32_t even = w & 0x0F0F0F0Fu;
+        const uint32_t odd = (w >> 4) & 0x0F0F0F0Fu;
+        lo = __byte_perm(even, odd, 0x5140);
+        hi = __byte_perm(even, odd, 0x7362);
+      };
+      unpack(packed.x, w_lo.x, w_lo.y);
+      unpack(packed.y, w_lo.z, w_lo.w);
+      unpack(packed.z, w_hi.x, w_hi.y);
+      unpack(packed.w, w_hi.z, w_hi.w);
+      const int8_t *xb = xq + static_cast<size_t>(blk) * 32;
+      const uint4 x_lo = *reinterpret_cast<const uint4 *>(xb);
+      const uint4 x_hi = *reinterpret_cast<const uint4 *>(xb + 16);
+      const int dot = qd_dot16(w_lo, x_lo) + qd_dot16(w_hi, x_hi);
+      const int ones = 0x01010101;
+      int xs_i = __dp4a(ones, static_cast<int>(x_lo.x), 0);
+      xs_i = __dp4a(ones, static_cast<int>(x_lo.y), xs_i);
+      xs_i = __dp4a(ones, static_cast<int>(x_lo.z), xs_i);
+      xs_i = __dp4a(ones, static_cast<int>(x_lo.w), xs_i);
+      xs_i = __dp4a(ones, static_cast<int>(x_hi.x), xs_i);
+      xs_i = __dp4a(ones, static_cast<int>(x_hi.y), xs_i);
+      xs_i = __dp4a(ones, static_cast<int>(x_hi.z), xs_i);
+      xs_i = __dp4a(ones, static_cast<int>(x_hi.w), xs_i);
+      const size_t si =
+          static_cast<size_t>(row) * groups_per_row + (blk << 5) / group;
+      const float a = __half2float(__ushort_as_half(__ldg(scales + si)));
+      const float raw_b = __half2float(__ushort_as_half(__ldg(bias + si)));
+      const float b = (form == 0) ? raw_b * a : raw_b;
+      sum = fmaf(__ldg(xs + blk),
+                 a * static_cast<float>(dot) + b * static_cast<float>(xs_i),
+                 sum);
+    }
+    return qd_warp_reduce_sum(sum);
+  }
+};
+
 template <typename Rescorer, bool TOPK>
 __global__ void __launch_bounds__(512)
 lm_head_screen_final_kernel(Rescorer rescorer, int n_tiles,
@@ -748,6 +831,20 @@ __host__ int mantleCudaLmHeadScreenPackNq4(const uint8_t *q,
       n_rows, cols, wq, sc, stream);
 }
 
+__host__ int mantleCudaLmHeadScreenPackAq4(
+    const uint8_t *codes, const uint16_t *scales, const uint16_t *bias,
+    int n_rows, int blocks_per_row, int groups_per_row, int group, int form,
+    int cols, void *wq, void *sc, cudaStream_t stream) {
+  if (!codes || !scales || !bias || blocks_per_row < (cols >> 5) ||
+      groups_per_row <= 0 || group <= 0 || (group % 32) != 0 ||
+      (form != 0 && form != 1))
+    return static_cast<int>(cudaErrorInvalidValue);
+  return launch_pack(
+      ScreenAq4Packer{codes, scales, bias, blocks_per_row, groups_per_row,
+                      group, form},
+      n_rows, cols, wq, sc, stream);
+}
+
 __host__ int mantleCudaLmHeadScreenPackBf16(const uint16_t *weights, int n_rows,
                                             int stride, int cols, void *wq,
                                             void *sc, cudaStream_t stream) {
@@ -809,6 +906,24 @@ __host__ int mantleCudaLmHeadScreenTop1Nq4(
                        emit_topk, cand_scratch,
                        ScreenNq4Rescorer{seg, xq, xs, blocks_per_row, cols},
                        out_buf, stream);
+}
+
+__host__ int mantleCudaLmHeadScreenTop1Aq4(
+    const void *wq, const void *sc, const uint8_t *codes,
+    const uint16_t *scales, const uint16_t *bias, const int8_t *xq,
+    const float *xs, int n_rows, int blocks_per_row, int groups_per_row,
+    int group, int form, int cols, float logit_scale, float softcap,
+    int emit_topk, void *cand_scratch, int32_t *out_buf, cudaStream_t stream) {
+  if (!codes || !scales || !bias || blocks_per_row < (cols >> 5) ||
+      groups_per_row <= 0 || group <= 0 || (group % 32) != 0 ||
+      (form != 0 && form != 1))
+    return static_cast<int>(cudaErrorInvalidValue);
+  return launch_screen(
+      wq, sc, xq, xs, n_rows, cols, logit_scale, softcap, emit_topk,
+      cand_scratch,
+      ScreenAq4Rescorer{codes, scales, bias, xq, xs, blocks_per_row,
+                        groups_per_row, group, form, cols},
+      out_buf, stream);
 }
 
 __host__ int mantleCudaLmHeadScreenTop1Bf16(const void *wq, const void *sc,

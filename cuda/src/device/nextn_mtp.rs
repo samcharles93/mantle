@@ -25,7 +25,8 @@ use mantle_engine::runtime::{HeadInput, Instance, Layer, NextnMtpWeights, Residu
 
 use super::looped::copy_d2d;
 use super::streams::{
-    DeviceStreamMixer, mix_read, run_stream_layer_range, upload_mixer, validate_mixer,
+    DeviceStreamMixer, mix_read, run_stream_layer_pre_ffn, run_stream_layer_range, upload_mixer,
+    validate_mixer,
 };
 use super::{
     Blas, Cuda, DeviceBuffer, DeviceError, DeviceKv, DeviceKvType, DeviceLayer, HeadOutput,
@@ -58,16 +59,19 @@ pub(super) struct NextnMtpCheckpoint {
 /// Default hot-expert pool cap for a quantized `nextn_mtp` MoE layer.
 const NEXTN_MTP_DEFAULT_POOL_CAP: usize = 16;
 
+/// Planned GPU MoE residency for `nextn_mtp`: either all experts pinned on
+/// device, or a hot-expert pool grown to fit remaining free VRAM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct NextnMoePlan {
+    pub(super) on_device: bool,
+    pub(super) pool_cap: Option<usize>,
+}
+
 /// Placement for `nextn_mtp`'s optional MoE block:
 /// `(moe_on_device, router_on_device, shared_on_device, pool_cap)`.
-///
-/// When `prefer_device_moe` is true and the MTP layer's experts are supported
-/// on-device, places the full MoE block on the GPU (`moe_on_device = true`).
-/// Otherwise keeps the always-on shared expert and router on the GPU and gives
-/// quantized level-table MTP experts a bounded GPU hot pool.
 pub(super) fn nextn_mtp_moe_placement_for(
     instance: &Instance,
-    prefer_device_moe: bool,
+    plan: NextnMoePlan,
 ) -> (bool, bool, bool, usize) {
     let Some(nextn) = instance.nextn_mtp.as_deref() else {
         return (false, false, false, 0);
@@ -76,14 +80,15 @@ pub(super) fn nextn_mtp_moe_placement_for(
         return (false, false, false, 0);
     };
     let hidden = instance.config.embedding_length;
-    if prefer_device_moe && super::placement::supports_device_moe(moe, hidden) {
+    if plan.on_device && super::placement::supports_device_moe(moe, hidden) {
         return (true, false, false, 0);
     }
     let shared = super::placement::supports_device_shared_ffn(moe, hidden);
     let pool_cap = if moe.experts.len() >= 2
         && super::host_routed::supports_expert_pool(moe, hidden, shared)
     {
-        moe.experts.len().min(NEXTN_MTP_DEFAULT_POOL_CAP)
+        let target = plan.pool_cap.unwrap_or(NEXTN_MTP_DEFAULT_POOL_CAP);
+        moe.experts.len().min(target)
     } else {
         0
     };
@@ -94,63 +99,85 @@ pub(super) fn nextn_mtp_moe_placement_for(
 /// Default host-routed placement for `nextn_mtp`'s optional MoE block:
 /// `(router_on_device, shared_on_device, pool_cap)`.
 pub(super) fn nextn_mtp_moe_placement(instance: &Instance) -> (bool, bool, usize) {
-    let (_, router, shared, pool_cap) = nextn_mtp_moe_placement_for(instance, false);
+    let (_, router, shared, pool_cap) =
+        nextn_mtp_moe_placement_for(instance, NextnMoePlan::default());
     (router, shared, pool_cap)
 }
 
-/// True when `nextn_mtp`'s MoE experts can sit fully resident on the GPU
-/// alongside an all-on-device trunk within `free_after_plan`.
-pub(super) fn nextn_mtp_can_pin_moe(
+/// Plans `nextn_mtp`'s MoE placement within `free_after_plan`, keeping
+/// `screen_reserve + FIT_HEADROOM` free so the LM head screen, verify scratch,
+/// and CUDA graph executables stay resident. Pins all experts on-device when
+/// the trunk is all on-device and they fit; otherwise grows the MTP hot-expert
+/// pool beyond the default 16-expert cap to fill the remaining headroom.
+pub(super) fn nextn_mtp_plan_moe(
     instance: &Instance,
     all_trunk_moe_on_device: bool,
     free_after_plan: usize,
-) -> Result<bool, DeviceError> {
-    if !all_trunk_moe_on_device {
-        return Ok(false);
-    }
+    screen_reserve: usize,
+) -> Result<NextnMoePlan, DeviceError> {
     let Some(nextn) = instance.nextn_mtp.as_deref() else {
-        return Ok(false);
+        return Ok(NextnMoePlan::default());
     };
     let Some(moe) = nextn.layer.moe.as_ref() else {
-        return Ok(false);
+        return Ok(NextnMoePlan::default());
     };
     let hidden = instance.config.embedding_length;
-    if !super::placement::supports_device_moe(moe, hidden) {
-        return Ok(false);
+    let avail = free_after_plan.saturating_sub(screen_reserve.saturating_add(super::FIT_HEADROOM));
+    if avail == 0 {
+        return Ok(NextnMoePlan::default());
     }
-    let (_, router, shared, pool_cap) = nextn_mtp_moe_placement_for(instance, false);
-    let current_fp = if pool_cap > 0 {
-        super::placement::host_expert_pool_footprint(moe, hidden, shared, pool_cap)?.saturating_add(
-            if shared {
-                super::placement::planned_host_shared_footprint(
-                    moe.shared.as_ref().expect("shared"),
-                    hidden,
-                )?
-            } else {
-                0
-            },
-        )
+    let (_, router, shared, base_pool_cap) =
+        nextn_mtp_moe_placement_for(instance, NextnMoePlan::default());
+    let shared_fp = if shared {
+        super::placement::planned_host_shared_footprint(
+            moe.shared.as_ref().expect("shared"),
+            hidden,
+        )?
+    } else {
+        0
+    };
+    let current_fp = if base_pool_cap > 0 {
+        super::placement::host_expert_pool_footprint(moe, hidden, shared, base_pool_cap)?
+            .saturating_add(shared_fp)
     } else {
         let r_fp = if router {
             super::routed::DeviceHostRouter::planned_footprint(moe, hidden)
         } else {
             0
         };
-        let s_fp = if shared {
-            super::placement::planned_host_shared_footprint(
-                moe.shared.as_ref().expect("shared"),
-                hidden,
-            )?
-        } else {
-            0
-        };
-        r_fp.saturating_add(s_fp)
+        r_fp.saturating_add(shared_fp)
     };
-    let full_fp = super::placement::planned_device_moe_footprint(moe, hidden)?;
-    let extra = full_fp.saturating_sub(current_fp);
-    // Keep `FIT_HEADROOM` (256 MiB) free so verify batch scratch and CUDA
-    // graph executables do not OOM on tight-VRAM cards.
-    Ok(extra.saturating_add(super::FIT_HEADROOM) <= free_after_plan)
+    if all_trunk_moe_on_device && super::placement::supports_device_moe(moe, hidden) {
+        let full_fp = super::placement::planned_device_moe_footprint(moe, hidden)?;
+        if full_fp.saturating_sub(current_fp) <= avail {
+            return Ok(NextnMoePlan {
+                on_device: true,
+                pool_cap: None,
+            });
+        }
+    }
+    if base_pool_cap > 0 && base_pool_cap < moe.experts.len() {
+        let base_pool_fp =
+            super::placement::host_expert_pool_footprint(moe, hidden, shared, base_pool_cap)?;
+        let mut lo = base_pool_cap;
+        let mut hi = moe.experts.len();
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let mid_fp = super::placement::host_expert_pool_footprint(moe, hidden, shared, mid)?;
+            if mid_fp.saturating_sub(base_pool_fp) <= avail {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if lo > base_pool_cap {
+            return Ok(NextnMoePlan {
+                on_device: false,
+                pool_cap: Some(lo),
+            });
+        }
+    }
+    Ok(NextnMoePlan::default())
 }
 
 /// Scratch bytes allocated by [`NextnMtpStatic::build`].
@@ -325,7 +352,7 @@ impl NextnMtpStatic {
         instance: &Instance,
         mtp: &NextnMtpWeights,
         draft_tokens: usize,
-        nextn_moe_on_device: bool,
+        nextn_moe: NextnMoePlan,
         cache: &mut WeightCache,
         v_ones_cache: &mut HashMap<usize, Rc<DeviceBuffer>>,
     ) -> Result<Self, DeviceError> {
@@ -335,7 +362,7 @@ impl NextnMtpStatic {
         let (inv_freq, rope_scale) = mtp.layer.rope(instance);
         let layer_heads = layer_head_count(instance, &mtp.layer);
         let (moe_on_device, router_on_device, shared_on_device, pool_cap) =
-            nextn_mtp_moe_placement_for(instance, nextn_moe_on_device);
+            nextn_mtp_moe_placement_for(instance, nextn_moe);
         let layer = upload_layer_inner(
             cuda,
             0,
@@ -427,6 +454,7 @@ impl NextnMtpStatic {
             host_e_row: vec![0.0; self.hidden],
             verify_h_buf: None,
             verify_argmax_buf: None,
+            saved_qsa_tail_dev: None,
             pos: 0,
             has_last_h: false,
             enabled: true,
@@ -437,28 +465,29 @@ impl NextnMtpStatic {
 /// Active device-side Qwen4 `nextn_mtp` speculative drafter.
 pub(super) struct DeviceNextnMtp {
     draft_tokens: usize,
-    streams: usize,
-    hidden: usize,
-    width: usize,
-    embedding_norm: DeviceBuffer,
-    hidden_norm: DeviceBuffer,
-    embedding_proj: Resident,
-    hidden_proj: Resident,
+    pub(super) streams: usize,
+    pub(super) hidden: usize,
+    pub(super) width: usize,
+    pub(super) embedding_norm: DeviceBuffer,
+    pub(super) hidden_norm: DeviceBuffer,
+    pub(super) embedding_proj: Resident,
+    pub(super) hidden_proj: Resident,
     head_mixer: Box<DeviceStreamMixer>,
-    layer: DeviceLayer,
-    kv: Vec<Option<DeviceKv>>,
+    pub(super) layer: DeviceLayer,
+    pub(super) kv: Vec<Option<DeviceKv>>,
     e_raw: DeviceBuffer,
     e_norm: DeviceBuffer,
     e_proj: DeviceBuffer,
     h_norm: DeviceBuffer,
     h_proj: DeviceBuffer,
-    h_prev: DeviceBuffer,
+    pub(super) h_prev: DeviceBuffer,
     h_mtp: DeviceBuffer,
     res_hc: DeviceBuffer,
     host_e_row: Vec<f32>,
     verify_h_buf: Option<DeviceBuffer>,
     verify_argmax_buf: Option<DeviceBuffer>,
-    pos: usize,
+    saved_qsa_tail_dev: Option<DeviceBuffer>,
+    pub(super) pos: usize,
     has_last_h: bool,
     enabled: bool,
 }
@@ -593,32 +622,49 @@ impl DeviceNextnMtp {
             .expect("verify_argmax_buf allocated"))
     }
 
-    pub(super) fn snapshot_qsa_tail(&self, cuda: &Cuda) -> Result<Option<Vec<u8>>, DeviceError> {
+    /// Snapshots the QSA tail asynchronously on-device so multi-token draft
+    /// truncation avoids host allocation, PCIe D2H/H2D copies, and stream sync.
+    pub(super) fn save_qsa_tail_dev(&mut self, cuda: &Cuda) -> Result<bool, DeviceError> {
         let Some(tail) = self
             .kv
             .first()
             .and_then(Option::as_ref)
             .and_then(|c| c.qsa_tail.as_ref())
         else {
-            return Ok(None);
+            return Ok(false);
         };
-        let bytes = tail.snapshot_bytes_async(cuda)?;
-        cuda.synchronize()?;
-        Ok(Some(bytes))
+        let len = tail.len();
+        let dtype = tail.dtype();
+        if self
+            .saved_qsa_tail_dev
+            .as_ref()
+            .is_none_or(|b| b.len() < len || b.dtype() != dtype)
+        {
+            self.saved_qsa_tail_dev = Some(cuda.alloc_typed(dtype, len)?);
+        }
+        let dst = self
+            .saved_qsa_tail_dev
+            .as_ref()
+            .expect("saved_qsa_tail_dev allocated");
+        copy_d2d(cuda, dst, 0, tail, 0, len)?;
+        Ok(true)
     }
 
     pub(super) fn truncate(
         &mut self,
         cuda: &Cuda,
         pos: usize,
-        saved_qsa_tail: Option<&[u8]>,
+        restore_saved_qsa_tail: bool,
     ) -> Result<(), DeviceError> {
         self.pos = pos;
-        if let (Some(bytes), Some(cache)) =
-            (saved_qsa_tail, self.kv.first_mut().and_then(Option::as_mut))
+        if restore_saved_qsa_tail
+            && let (Some(src), Some(cache)) = (
+                self.saved_qsa_tail_dev.as_ref(),
+                self.kv.first_mut().and_then(Option::as_mut),
+            )
             && let Some(tail) = &mut cache.qsa_tail
         {
-            tail.upload_bytes_at(cuda, 0, bytes)?;
+            copy_d2d(cuda, tail, 0, src, 0, tail.len())?;
         }
         Ok(())
     }
@@ -737,26 +783,53 @@ impl DeviceNextnMtp {
             copy_d2d(cuda, &ss.state, 0, &self.res_hc, 0, width)?;
         }
         let pos = self.pos;
-        run_stream_layer_range(
-            cuda,
-            blas,
-            std::slice::from_mut(&mut self.layer),
-            0,
-            &mut self.kv,
-            None,
-            scratch,
-            pos,
-            pos,
-            hidden,
-            rms_epsilon,
-            attn_logit_softcap,
-            int8_decode,
-            None,
-            None,
-            None,
-            false,
-            false,
-        )?;
+        if !save_h_mtp && head_output.is_none() {
+            // The single MTP layer persists only its KV cache (written by
+            // attention). When neither hidden state nor logits are read back,
+            // skip the FFN mixer and MoE/dense FFN bit-for-bit.
+            let mut pending_wb = false;
+            let _ = run_stream_layer_pre_ffn(
+                cuda,
+                blas,
+                &mut self.layer,
+                0,
+                &mut self.kv,
+                None,
+                scratch,
+                pos,
+                pos,
+                hidden,
+                self.streams,
+                rms_epsilon,
+                attn_logit_softcap,
+                int8_decode,
+                None,
+                None,
+                &mut pending_wb,
+                false,
+            )?;
+        } else {
+            run_stream_layer_range(
+                cuda,
+                blas,
+                std::slice::from_mut(&mut self.layer),
+                0,
+                &mut self.kv,
+                None,
+                scratch,
+                pos,
+                pos,
+                hidden,
+                rms_epsilon,
+                attn_logit_softcap,
+                int8_decode,
+                None,
+                None,
+                None,
+                false,
+                false,
+            )?;
+        }
 
         if save_h_mtp {
             let ss = scratch
@@ -768,7 +841,7 @@ impl DeviceNextnMtp {
         let mut screened = false;
         if let Some(head) = head_output {
             let screen = match head {
-                HeadOutput::FullLogits => None,
+                HeadOutput::FullLogits | HeadOutput::None => None,
                 HeadOutput::Argmax => lm_head_screen,
                 HeadOutput::ScreenedTopK => lm_head_screen,
             };
@@ -880,9 +953,9 @@ impl DeviceNextnMtp {
         lm_head_multiplier: f32,
         final_logit_softcap: f32,
         mut sample_draft: Option<NextnDraftSampler<'_>>,
-    ) -> Result<(Vec<i32>, Option<Vec<u8>>), DeviceError> {
+    ) -> Result<(Vec<i32>, bool), DeviceError> {
         let mut drafted = Vec::with_capacity(n_draft);
-        let mut saved_qsa_tail = None;
+        let mut saved_qsa_tail = false;
         let mut prev_tok = anchor;
         let head = if sample_draft.is_some() {
             HeadOutput::FullLogits
@@ -924,7 +997,7 @@ impl DeviceNextnMtp {
                 Some(head),
             )?;
             if j == 0 && n_draft > 1 {
-                saved_qsa_tail = self.snapshot_qsa_tail(cuda)?;
+                saved_qsa_tail = self.save_qsa_tail_dev(cuda)?;
             }
             let tok = if let Some(sampler) = sample_draft.as_deref_mut() {
                 scratch.logits.download(cuda, &mut scratch.host_logits)?;
