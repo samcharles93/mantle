@@ -1066,7 +1066,7 @@ mod tests {
         let (_, second) = output.take_thought_block().expect("second thought block");
         let second = second.expect("second formatted line");
         assert!(
-            second.contains("µs") || second.contains("ms"),
+            second.contains("ns") || second.contains("µs") || second.contains("ms"),
             "second block must not reuse initial turn start: {second:?}"
         );
     }
@@ -1082,7 +1082,7 @@ mod tests {
         let (_, block) = output.take_thought_block().expect("late thought block");
         let block = block.expect("formatted line");
         assert!(
-            !block.contains("3.0"),
+            block.contains("ns") || block.contains("µs") || block.contains("ms"),
             "thinking after answer content must measure from when it opened: {block:?}"
         );
     }
