@@ -297,6 +297,20 @@ fn default_score_temp(steps: usize) -> f64 {
 
 /// Resolves diffusion and self-speculative configs from CLI flags, checkpoint
 /// `config.json`, and `generation_config.json`.
+/// Default CPU self-speculative draft width. On CPU, verify cost scales with
+/// rows while accepted length stays near 2-3 tokens per round; width 8 runs
+/// ~3x faster than 32 on Sigma-distill-spec-3B. Explicit `--block-length`
+/// always overrides this cap, and CUDA keeps the checkpoint width.
+const CPU_SPEC_DRAFT_WIDTH: usize = 8;
+
+fn backend_spec_draft_width(request: &Request, base_width: usize, is_cpu: bool) -> usize {
+    if is_cpu && request.block_length.is_none() {
+        base_width.min(CPU_SPEC_DRAFT_WIDTH)
+    } else {
+        base_width
+    }
+}
+
 pub(crate) fn resolve_configs(
     request: &Request,
     cfg: &SigmaConfig,
@@ -655,7 +669,12 @@ pub(crate) fn load_prepared(
         profile,
         show_plan,
     )?;
-    let (sample, spec) = resolve_configs(request, &sigma_cfg, &sigma_gen);
+    let (sample, mut spec) = resolve_configs(request, &sigma_cfg, &sigma_gen);
+    spec.draft_width = backend_spec_draft_width(
+        request,
+        spec.draft_width,
+        matches!(loaded_backend, LoadedSigmaBackend::Cpu(_)),
+    );
 
     Ok(Some(PreparedSigma {
         backend: loaded_backend,
@@ -1339,6 +1358,22 @@ mod tests {
         assert_eq!(sample.self_conditioning, Some(false));
         assert_eq!(spec.draft_width, 32);
         assert_eq!(spec.diffusion_calls, 1);
+
+        // CPU spec mode narrows the default draft width to 8 unless the caller
+        // passes `--block-length`; CUDA keeps the checkpoint width.
+        assert_eq!(
+            backend_spec_draft_width(&Request::default(), spec.draft_width, true),
+            CPU_SPEC_DRAFT_WIDTH
+        );
+        assert_eq!(
+            backend_spec_draft_width(&Request::default(), spec.draft_width, false),
+            32
+        );
+        let explicit = Request {
+            block_length: Some(16),
+            ..Request::default()
+        };
+        assert_eq!(backend_spec_draft_width(&explicit, 16, true), 16);
 
         // Boolean self_conditioning and empty/malformed payloads parse cleanly.
         assert_eq!(
