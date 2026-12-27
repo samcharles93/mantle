@@ -783,6 +783,8 @@ impl DeviceRoutedFfn {
             pre_quant_xs,
             mode,
             batch_n,
+            batch_table_bufs: 0,
+            batch_shared_bufs: 0,
         }
     }
 
@@ -849,7 +851,15 @@ impl DeviceRoutedFfn {
         match self {
             Self::Native(native) => native.run_batch(gemm, moe_scratch, input, out, n),
             Self::Table(table) => {
+                let table_bufs = moe_scratch.table.bufs_addr();
+                let shared_bufs = moe_scratch
+                    .shared
+                    .as_ref()
+                    .map_or(0, |s| s.up_out.address());
+                let shared_ready = table.shared.is_none() || shared_bufs != 0;
                 if n <= crate::moe::SMALL_BATCH_DIRECT_MAX
+                    && table_bufs != 0
+                    && shared_ready
                     && let Some(graphs) = graphs
                 {
                     let key = RoutedFfnGraphKey {
@@ -861,6 +871,8 @@ impl DeviceRoutedFfn {
                         pre_quant_xs: 0,
                         mode,
                         batch_n: n,
+                        batch_table_bufs: table_bufs,
+                        batch_shared_bufs: shared_bufs,
                     };
                     return graphs.run_routed(gemm.cuda, key, |cuda| {
                         let g = gemm.with_cuda(cuda);

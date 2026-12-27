@@ -197,6 +197,12 @@ pub struct TableRoutedBatchScratch {
 }
 
 impl TableRoutedBatchScratch {
+    /// Device address of the active `TableBatchBufs` allocation (`0` if unallocated),
+    /// used to key CUDA graphs so a reallocated scratch never replays stale pointers.
+    pub fn bufs_addr(&self) -> usize {
+        self.bufs.as_ref().map_or(0, |b| b.logits.address())
+    }
+
     pub(crate) fn direct_cap(
         &mut self,
         cuda: &Cuda,

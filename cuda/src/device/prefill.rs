@@ -721,6 +721,7 @@ impl DeviceModel {
                 owned_end,
                 target.reborrow(),
                 false,
+                true,
                 None,
                 None,
             )?;
@@ -855,6 +856,7 @@ impl DeviceModel {
                 owned_end,
                 CudaBatchTarget::Prefill { start_pos: start },
                 false,
+                true,
                 None,
                 None,
             )?;
@@ -1316,6 +1318,7 @@ impl DeviceModel {
             owned_end,
             CudaBatchTarget::Prefill { start_pos },
             true,
+            false,
             None,
             mrope_pos_thw,
         )?;
@@ -1531,6 +1534,7 @@ impl DeviceModel {
                 owned_end,
                 CudaBatchTarget::Prefill { start_pos: 0 },
                 false,
+                false,
                 ranges_dev.as_ref(),
                 None,
             )?;
@@ -1665,6 +1669,7 @@ impl DeviceModel {
             owned_end,
             CudaBatchTarget::Prefill { start_pos },
             false,
+            false,
             None,
             None,
         )?;
@@ -1703,6 +1708,7 @@ impl DeviceModel {
                 guided,
             },
             false,
+            false,
             None,
             None,
         )
@@ -1717,6 +1723,7 @@ impl DeviceModel {
         owned_end: usize,
         mut target: CudaBatchTarget<'_, '_>,
         stream_experts: bool,
+        use_batch_graphs: bool,
         ranges: Option<&DeviceBuffer>,
         mrope_pos_thw: Option<&DeviceBuffer>,
     ) -> Result<(), DeviceError> {
@@ -2149,7 +2156,7 @@ impl DeviceModel {
                     }
                 }
             }
-            let verify_graphs = if n <= crate::moe::SMALL_BATCH_DIRECT_MAX {
+            let verify_graphs = if use_batch_graphs && n <= crate::moe::SMALL_BATCH_DIRECT_MAX {
                 Some(&mut *graphs)
             } else {
                 None
