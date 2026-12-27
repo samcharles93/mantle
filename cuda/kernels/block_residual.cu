@@ -509,11 +509,19 @@ __global__ void message_gate_down_kernel(
 
 struct MessageGateBatch3Params {
     float* out_rank;
-    float* inputs[3];
+    float* in0;
+    float* in1;
+    float* in2;
     const float* message;
-    const void* w_down[3];
-    const void* w_forget[3];
-    const void* w_gain[3];
+    const void* wd0;
+    const void* wd1;
+    const void* wd2;
+    const void* wf0;
+    const void* wf1;
+    const void* wf2;
+    const void* wg0;
+    const void* wg1;
+    const void* wg2;
     float eps;
     int hidden;
     int rank;
@@ -522,11 +530,13 @@ struct MessageGateBatch3Params {
 template <bool IsBf16>
 __global__ void message_gate_down_batch3_kernel(MessageGateBatch3Params p) {
     const int s = blockIdx.y;
+    float* in_ptr = (s == 0) ? p.in0 : ((s == 1) ? p.in1 : p.in2);
+    const void* wd_ptr = (s == 0) ? p.wd0 : ((s == 1) ? p.wd1 : p.wd2);
     mg_down_slot<IsBf16>(
         p.out_rank + static_cast<size_t>(s) * p.rank,
-        p.inputs[s],
+        in_ptr,
         p.message + static_cast<size_t>(s) * p.hidden,
-        p.w_down[s],
+        wd_ptr,
         p.eps,
         p.hidden,
         blockIdx.x);
@@ -612,12 +622,15 @@ __global__ void message_gate_up_blend_kernel(
 template <bool IsBf16>
 __global__ void message_gate_up_blend_batch3_kernel(MessageGateBatch3Params p) {
     const int s = blockIdx.y;
+    float* in_ptr = (s == 0) ? p.in0 : ((s == 1) ? p.in1 : p.in2);
+    const void* wf_ptr = (s == 0) ? p.wf0 : ((s == 1) ? p.wf1 : p.wf2);
+    const void* wg_ptr = (s == 0) ? p.wg0 : ((s == 1) ? p.wg1 : p.wg2);
     mg_up_blend_slot<IsBf16>(
-        p.inputs[s],
+        in_ptr,
         p.message + static_cast<size_t>(s) * p.hidden,
         p.out_rank + static_cast<size_t>(s) * p.rank,
-        p.w_forget[s],
-        p.w_gain[s],
+        wf_ptr,
+        wg_ptr,
         p.hidden,
         p.rank);
 }
@@ -1243,13 +1256,13 @@ int mantleCudaMessageGateDownBatch3(
     }
     MessageGateBatch3Params p{};
     p.out_rank = out_rank;
-    p.inputs[0] = in0;
-    p.inputs[1] = in1;
-    p.inputs[2] = in2;
+    p.in0 = in0;
+    p.in1 = in1;
+    p.in2 = in2;
     p.message = message;
-    p.w_down[0] = wd0;
-    p.w_down[1] = wd1;
-    p.w_down[2] = wd2;
+    p.wd0 = wd0;
+    p.wd1 = wd1;
+    p.wd2 = wd2;
     p.eps = eps;
     p.hidden = hidden;
     p.rank = rank;
@@ -1285,16 +1298,16 @@ int mantleCudaMessageGateUpBlendBatch3(
     }
     MessageGateBatch3Params p{};
     p.out_rank = const_cast<float*>(rank_in);
-    p.inputs[0] = in0;
-    p.inputs[1] = in1;
-    p.inputs[2] = in2;
+    p.in0 = in0;
+    p.in1 = in1;
+    p.in2 = in2;
     p.message = message;
-    p.w_forget[0] = wf0;
-    p.w_forget[1] = wf1;
-    p.w_forget[2] = wf2;
-    p.w_gain[0] = wg0;
-    p.w_gain[1] = wg1;
-    p.w_gain[2] = wg2;
+    p.wf0 = wf0;
+    p.wf1 = wf1;
+    p.wf2 = wf2;
+    p.wg0 = wg0;
+    p.wg1 = wg1;
+    p.wg2 = wg2;
     p.hidden = hidden;
     p.rank = rank;
     dim3 grid(static_cast<unsigned>((hidden + 3) / 4), 3);

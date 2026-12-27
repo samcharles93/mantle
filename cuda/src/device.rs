@@ -188,9 +188,9 @@ use crate::{
     quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_k6, quant_matvec_q4,
     quant_matvec_table, rmsnorm, rmsnorm_gated_heads_quant_opt, rmsnorm_rows, round_bf16_n,
     scale_by_sigmoid_rows, scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise,
-    shortconv_depthwise_exact, silu_mul_n, small_bf16_matvec_f32_slice, small_bf16_matvec2_f32,
-    small_f32_matvec2_f32, split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_f16_dev,
-    store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev,
+    shortconv_depthwise_exact, shortconv_depthwise_quant, silu_mul_n, small_bf16_matvec_f32_slice,
+    small_bf16_matvec2_f32, small_f32_matvec2_f32, split_fused_q_gate, store_kv_pairs_f16,
+    store_kv_pairs_f16_dev, store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev,
     supports_fused_out_gate_quant,
 };
 

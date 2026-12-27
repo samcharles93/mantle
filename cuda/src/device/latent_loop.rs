@@ -21,30 +21,31 @@ use mantle_kernels::gemm::bf16::{Bf16Mat, matmat_bf16};
 use mantle_kernels::gemm::quant::matmat_quant;
 use mcf::DType as ModelDType;
 
+use super::cost;
 use super::looped::copy_d2d;
 use super::prefill::{Gemm, GemmScratch, PrefillStats, QuantReuse};
 use super::{
     DeviceError, DeviceKv, DeviceKvStorage, DeviceKvType, DeviceModel, DeviceSpecacheOptions, Dims,
-    HeadOutput, Int8Decode, LmHeadScreen, PhaseScope, Resident, Scratch, WeightCache,
-    account_weight, allocate_kv_storage, attend_kv_storage, check_weight_shape, copy_dense_row,
-    ensure_prefill_headroom, host_embedding_row, lm_head_quantised_width_for_screen,
-    matvec_selected, matvec_selected_ready, quant_view, quantised_width, require_device_embedding,
-    require_device_weight, run_lm_head, shape, try_dp4a_group, unsupported, upload_conv_kernel,
-    upload_values, upload_weight,
+    HeadOutput, Int8Decode, LmHeadScreen, PhaseScope, Resident, ResidentLayout, Scratch,
+    WeightCache, account_weight, allocate_kv_storage, attend_kv_storage, check_weight_shape,
+    copy_dense_row, ensure_prefill_headroom, host_embedding_row,
+    lm_head_quantised_width_for_screen, matvec_selected, matvec_selected_ready, quant_view,
+    quantised_width, require_device_embedding, require_device_weight, run_lm_head, shape,
+    try_dp4a_group, unsupported, upload_conv_kernel, upload_values, upload_weight,
 };
-use crate::profile::Op;
+use crate::profile::{Cost, Op, span};
 use crate::{
     AttentionBiasInputs, Blas, Cuda, CudaError, DeviceBuffer, PinnedBuffer, PrefillBias,
-    QuantTarget, StreamEvent, add_vectors_n, add2, apply_rope_pair, apply_rope_rows,
-    apply_rope_rows_dev, attention_batch_fp4_biased, attention_batch_mixed_biased,
-    attention_prefill_f16, attention_prefill_f16_supported, attention_prefill_fp4,
-    attention_prefill_q8, concat_3_rows, decode_chunks, decode_head_warps,
+    QuantTarget, ResidualRmsNorm, StreamEvent, adapter_up_add_quant_q8_dp4a, add_vectors_n, add2,
+    apply_rope_pair, apply_rope_rows, apply_rope_rows_dev, attention_batch_fp4_biased,
+    attention_batch_mixed_biased, attention_prefill_f16, attention_prefill_f16_supported,
+    attention_prefill_fp4, attention_prefill_q8, concat_3_rows, decode_chunks, decode_head_warps,
     deltanet_conv_silu_batch, gated_residual, gdp_recurrent, group_rmsnorm_gated,
     group_rmsnorm_gated_in_place, hadamard_heads, loop_state_update_exit, mul_broadcast,
-    relu2_in_place, relu2_quant, rmsnorm, rmsnorm_film, rmsnorm_rows, scale_f32_in_place,
-    store_kv_f16_rows, store_kv_fp4_rows, store_kv_pairs_f16, store_kv_pairs_f16_dev,
-    store_kv_pairs_fp4, store_kv_pairs_fp4_dev, store_kv_pairs_q8_row_broadcast,
-    store_kv_pairs_q8_row_broadcast_dev, store_kv_q8_rows,
+    relu2_in_place, relu2_quant, rmsnorm, rmsnorm_film, rmsnorm_film_quant, rmsnorm_rows,
+    scale_f32_in_place, small_bf16_matvec2_f32, store_kv_f16_rows, store_kv_fp4_rows,
+    store_kv_pairs_f16, store_kv_pairs_f16_dev, store_kv_pairs_fp4, store_kv_pairs_fp4_dev,
+    store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev, store_kv_q8_rows,
 };
 
 /// Maximum rows per chunked batched prefill pass for a latent-looped model.
@@ -1753,15 +1754,33 @@ pub(super) fn run_latent_loop_core_layers(
     }
 
     let _p = PhaseScope::new(cuda, Phase::OutputNorm);
-    rmsnorm(
+    let head_ready = lm_head_quantised_width_for_screen(output, mode, screen);
+    let section = span!(
         cuda,
-        &mut scratch.norm,
-        &scratch.x,
-        output_norm,
-        rms_epsilon,
-    )?;
+        Op::RmsNorm,
+        cost::norm(hidden, head_ready),
+        "output_norm [1x{hidden}]"
+    );
+    ResidualRmsNorm {
+        x: &mut scratch.x,
+        branch: None,
+        post_weight: None,
+        scale: 1.0,
+        norm_weight: output_norm,
+        out: &mut scratch.norm,
+        quant: head_ready.map(|cols| QuantTarget {
+            xq: &mut scratch.x_quant,
+            xs: &mut scratch.x_scale,
+            cols,
+        }),
+        eps: rms_epsilon,
+        n: hidden,
+        round_x: false,
+        round_norm: false,
+    }
+    .run(cuda)?;
+    drop(section);
     drop(_p);
-    let _ = lm_head_quantised_width_for_screen(output, mode, screen);
     run_lm_head(
         cuda,
         blas,
@@ -1769,10 +1788,31 @@ pub(super) fn run_latent_loop_core_layers(
         output,
         screen,
         scratch,
-        None,
+        head_ready,
         lm_head_multiplier,
         final_logit_softcap,
     )
+}
+
+fn mixer_wants_quant_input(mixer: &DeviceLatentLoopMixer, mode: Int8Decode, hidden: usize) -> bool {
+    if mode != Int8Decode::Fast || !hidden.is_multiple_of(32) {
+        return false;
+    }
+    match mixer {
+        DeviceLatentLoopMixer::Gdp(gdp) => {
+            quantised_width(&gdp.z_proj) == Some(hidden)
+                || quantised_width(&gdp.v_proj) == Some(hidden)
+                || quantised_width(&gdp.k_proj) == Some(hidden)
+                || quantised_width(&gdp.q_proj) == Some(hidden)
+        }
+        DeviceLatentLoopMixer::FullAttn(attn) => {
+            quantised_width(&attn.wq) == Some(hidden)
+                || quantised_width(&attn.wk) == Some(hidden)
+                || quantised_width(&attn.wv) == Some(hidden)
+        }
+        DeviceLatentLoopMixer::Mlp { up, .. } => quantised_width(up) == Some(hidden),
+        DeviceLatentLoopMixer::HostMlp(_) => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1790,24 +1830,63 @@ fn run_latent_loop_layer_decode(
     scratch: &mut Scratch,
     lls: &mut LatentLoopDeviceScratch,
 ) -> Result<(), DeviceError> {
+    let mixer_quant = mixer_wants_quant_input(&layer.mixer, mode, hidden);
+    let mut y_ready: Option<usize> = None;
+
     if let Some(cond) = &layer.cond {
         let slot = &cond.slots[cond_slot];
-        rmsnorm_film(
+        let has_adapter = cond.rank > 0
+            && cond.down_proj.is_some()
+            && cond.up_proj.is_some()
+            && slot.adapter_gate.is_some();
+        let norm_ready = if has_adapter {
+            cond.down_proj
+                .as_ref()
+                .filter(|down| {
+                    mode == Int8Decode::Fast
+                        && hidden.is_multiple_of(32)
+                        && quantised_width(down) == Some(hidden)
+                })
+                .map(|_| hidden)
+        } else {
+            mixer_quant.then_some(hidden)
+        };
+        let section = span!(
+            cuda,
+            Op::RmsNorm,
+            cost::norm(hidden, norm_ready),
+            "rmsnorm_film [1x{hidden}]"
+        );
+        rmsnorm_film_quant(
             cuda,
             &mut lls.y,
             &scratch.x,
             &layer.norm,
             Some((&slot.scale, &slot.shift)),
             None,
+            norm_ready.map(|cols| QuantTarget {
+                xq: &mut scratch.x_quant,
+                xs: &mut scratch.x_scale,
+                cols,
+            }),
             eps,
             1,
             hidden,
         )?;
+        drop(section);
+
         if cond.rank > 0
             && let (Some(down), Some(up), Some(ag)) =
                 (&cond.down_proj, &cond.up_proj, &slot.adapter_gate)
         {
-            matvec_selected(
+            let _mg = span!(
+                cuda,
+                Op::MessageGate,
+                Cost::traffic(0),
+                "loop_adapter [rank={}]",
+                cond.rank
+            );
+            matvec_selected_ready(
                 cuda,
                 blas,
                 mode,
@@ -1817,36 +1896,98 @@ fn run_latent_loop_layer_decode(
                 &mut scratch.bf16_act,
                 &mut scratch.x_quant,
                 &mut scratch.x_scale,
+                norm_ready,
             )?;
-            mul_broadcast(cuda, &mut lls.adapter_mid, ag, 1, cond.rank)?;
-            matvec_selected(
-                cuda,
-                blas,
-                mode,
-                up,
-                &mut lls.adapter_out,
-                &lls.adapter_mid,
-                &mut scratch.bf16_act,
-                &mut scratch.x_quant,
-                &mut scratch.x_scale,
-            )?;
-            add_vectors_n(cuda, &mut lls.y, &lls.adapter_out, hidden)?;
+            if mode == Int8Decode::Fast
+                && cond.rank <= 256
+                && cond.rank.is_multiple_of(32)
+                && let Some((w_q, w_s, _)) = up.cached_int8()
+            {
+                let out_q = mixer_quant.then_some(hidden);
+                adapter_up_add_quant_q8_dp4a(
+                    cuda,
+                    &mut lls.y,
+                    &lls.adapter_mid,
+                    ag,
+                    w_q,
+                    w_s,
+                    out_q.map(|cols| QuantTarget {
+                        xq: &mut scratch.x_quant,
+                        xs: &mut scratch.x_scale,
+                        cols,
+                    }),
+                    hidden,
+                    cond.rank,
+                )?;
+                y_ready = out_q;
+            } else {
+                mul_broadcast(cuda, &mut lls.adapter_mid, ag, 1, cond.rank)?;
+                matvec_selected(
+                    cuda,
+                    blas,
+                    mode,
+                    up,
+                    &mut lls.adapter_out,
+                    &lls.adapter_mid,
+                    &mut scratch.bf16_act,
+                    &mut scratch.x_quant,
+                    &mut scratch.x_scale,
+                )?;
+                add_vectors_n(cuda, &mut lls.y, &lls.adapter_out, hidden)?;
+            }
+        } else {
+            y_ready = norm_ready;
         }
     } else {
-        rmsnorm(cuda, &mut lls.y, &scratch.x, &layer.norm, eps)?;
+        let norm_ready = mixer_quant.then_some(hidden);
+        let section = span!(
+            cuda,
+            Op::RmsNorm,
+            cost::norm(hidden, norm_ready),
+            "rmsnorm [1x{hidden}]"
+        );
+        ResidualRmsNorm {
+            x: &mut scratch.x,
+            branch: None,
+            post_weight: None,
+            scale: 1.0,
+            norm_weight: &layer.norm,
+            out: &mut lls.y,
+            quant: norm_ready.map(|cols| QuantTarget {
+                xq: &mut scratch.x_quant,
+                xs: &mut scratch.x_scale,
+                cols,
+            }),
+            eps,
+            n: hidden,
+            round_x: false,
+            round_norm: false,
+        }
+        .run(cuda)?;
+        drop(section);
+        y_ready = norm_ready;
     }
 
     match &mut layer.mixer {
         DeviceLatentLoopMixer::Gdp(gdp) => {
-            run_gdp_decode(cuda, blas, gdp, visit_slot, eps, mode, scratch, lls)?;
+            run_gdp_decode(
+                cuda, blas, gdp, visit_slot, eps, mode, y_ready, scratch, lls,
+            )?;
         }
         DeviceLatentLoopMixer::FullAttn(attn) => {
             run_full_attn_decode(
-                cuda, blas, attn, visit_slot, pos, dev_meta, mode, scratch, lls,
+                cuda, blas, attn, visit_slot, pos, dev_meta, mode, y_ready, scratch, lls,
             )?;
         }
         DeviceLatentLoopMixer::Mlp { up, down } => {
-            matvec_selected(
+            let _up = span!(
+                cuda,
+                Op::GateUp,
+                Cost::traffic(0),
+                "mlp_up [{}x{hidden}]",
+                up.rows
+            );
+            matvec_selected_ready(
                 cuda,
                 blas,
                 mode,
@@ -1856,12 +1997,24 @@ fn run_latent_loop_layer_decode(
                 &mut scratch.bf16_act,
                 &mut scratch.x_quant,
                 &mut scratch.x_scale,
+                y_ready,
             )?;
+            drop(_up);
             let width = up.rows;
             let down_ready = (mode == Int8Decode::Fast
                 && width.is_multiple_of(32)
                 && quantised_width(down) == Some(width))
             .then_some(width);
+            let _act = span!(
+                cuda,
+                if down_ready.is_some() {
+                    Op::ActivationQuant
+                } else {
+                    Op::Activation
+                },
+                Cost::traffic(0),
+                "relu2 [{width}]"
+            );
             if let Some(cols) = down_ready {
                 relu2_quant(
                     cuda,
@@ -1877,6 +2030,13 @@ fn run_latent_loop_layer_decode(
             } else {
                 relu2_in_place(cuda, &mut lls.mlp_up, width)?;
             }
+            drop(_act);
+            let _dn = span!(
+                cuda,
+                Op::Down,
+                Cost::traffic(0),
+                "mlp_down [{hidden}x{width}]"
+            );
             matvec_selected_ready(
                 cuda,
                 blas,
@@ -1895,6 +2055,7 @@ fn run_latent_loop_layer_decode(
         }
     }
 
+    let _res = span!(cuda, Op::Residual, Cost::traffic(0), "residual [{hidden}]");
     if let Some(cond) = &layer.cond {
         let gate = &cond.slots[cond_slot].gate;
         gated_residual(cuda, &mut scratch.x, &lls.mixer_out, gate, 1, hidden)?;
@@ -1947,9 +2108,16 @@ fn run_gdp_decode(
     visit_slot: usize,
     eps: f32,
     mode: Int8Decode,
+    y_ready: Option<usize>,
     scratch: &mut Scratch,
     lls: &mut LatentLoopDeviceScratch,
 ) -> Result<(), DeviceError> {
+    let proj_span = span!(cuda, Op::RecurrentProj, Cost::traffic(0), "gdp_in_proj");
+    let mut ready = y_ready;
+    // Group the four main projections (`z, v, k, q`) into one or two fused DP4A
+    // launches by layout tag (e.g. `[z, v, k]` Nq4 + `q` Q8 on early layers, or
+    // `[z, v]` Nq4 + `[k, q]` Q8 on looped layers) so a single quantized `y`
+    // feeds all four without redundant quantize launches.
     if !try_dp4a_group(
         cuda,
         mode,
@@ -1958,23 +2126,92 @@ fn run_gdp_decode(
             (&gdp.v_proj, &mut lls.gdp_v),
             (&gdp.k_proj, &mut lls.gdp_k),
             (&gdp.q_proj, &mut lls.gdp_q),
-            (&gdp.a_proj, &mut lls.gdp_a),
-            (&gdp.b_proj, &mut lls.gdp_b),
         ],
         &lls.y,
         &mut scratch.x_quant,
         &mut scratch.x_scale,
-        None,
+        ready,
     )? {
-        let mut ready = None;
-        for (weight, out) in [
+        let mut zvkq = [
             (&gdp.z_proj, &mut lls.gdp_z),
             (&gdp.v_proj, &mut lls.gdp_v),
             (&gdp.k_proj, &mut lls.gdp_k),
             (&gdp.q_proj, &mut lls.gdp_q),
-            (&gdp.a_proj, &mut lls.gdp_a),
-            (&gdp.b_proj, &mut lls.gdp_b),
-        ] {
+        ];
+        // Split into contiguous same-tag runs (fast path for Nq4.. + Q8..).
+        let mut i = 0usize;
+        while i < zvkq.len() {
+            let tag = zvkq[i].0.layout.tag();
+            let mut j = i + 1;
+            while j < zvkq.len() && zvkq[j].0.layout.tag() == tag {
+                j += 1;
+            }
+            if j - i >= 2
+                && try_dp4a_group(
+                    cuda,
+                    mode,
+                    &mut zvkq[i..j],
+                    &lls.y,
+                    &mut scratch.x_quant,
+                    &mut scratch.x_scale,
+                    ready,
+                )?
+            {
+                if quantised_width(zvkq[i].0) == Some(zvkq[i].0.cols) {
+                    ready = Some(zvkq[i].0.cols);
+                }
+            } else {
+                for (weight, out) in &mut zvkq[i..j] {
+                    matvec_selected_ready(
+                        cuda,
+                        blas,
+                        mode,
+                        weight,
+                        out,
+                        &lls.y,
+                        &mut scratch.bf16_act,
+                        &mut scratch.x_quant,
+                        &mut scratch.x_scale,
+                        ready,
+                    )?;
+                    if mode == Int8Decode::Fast && quantised_width(weight) == Some(weight.cols) {
+                        ready = Some(weight.cols);
+                    }
+                }
+            }
+            i = j;
+        }
+    }
+
+    // Fuse `(a_proj, b_proj)` directly from f32 `lls.y` when both are BF16,
+    // bypassing f32->bf16 staging and cuBLAS split-K overhead.
+    if gdp.a_proj.layout == ResidentLayout::DenseBf16
+        && gdp.b_proj.layout == ResidentLayout::DenseBf16
+        && gdp.a_proj.cols == gdp.b_proj.cols
+        && gdp.a_proj.stride == gdp.a_proj.cols
+        && gdp.b_proj.stride == gdp.b_proj.cols
+    {
+        small_bf16_matvec2_f32(
+            cuda,
+            &gdp.a_proj.buffers.primary,
+            &mut lls.gdp_a,
+            gdp.a_proj.rows,
+            &gdp.b_proj.buffers.primary,
+            &mut lls.gdp_b,
+            gdp.b_proj.rows,
+            &lls.y,
+            gdp.a_proj.cols,
+        )?;
+    } else if !try_dp4a_group(
+        cuda,
+        mode,
+        &mut [(&gdp.a_proj, &mut lls.gdp_a), (&gdp.b_proj, &mut lls.gdp_b)],
+        &lls.y,
+        &mut scratch.x_quant,
+        &mut scratch.x_scale,
+        ready,
+    )? {
+        for (weight, out) in [(&gdp.a_proj, &mut lls.gdp_a), (&gdp.b_proj, &mut lls.gdp_b)] {
             matvec_selected_ready(
                 cuda,
                 blas,
@@ -1987,12 +2224,11 @@ fn run_gdp_decode(
                 &mut scratch.x_scale,
                 ready,
             )?;
-            if mode == Int8Decode::Fast && quantised_width(weight) == Some(weight.cols) {
-                ready = Some(weight.cols);
-            }
         }
     }
+    drop(proj_span);
 
+    let conv_span = span!(cuda, Op::Recurrent, Cost::traffic(0), "gdp_conv_state");
     concat_gdp_channels(
         cuda,
         gdp,
@@ -2036,7 +2272,9 @@ fn run_gdp_decode(
         gdp.num_householder,
         qkv_order,
     )?;
+    drop(conv_span);
 
+    let norm_span = span!(cuda, Op::RmsNorm, Cost::traffic(0), "gdp_norm_gate");
     let group_size = gdp.v_dim / gdp.num_key_heads;
     let out_ready = (mode == Int8Decode::Fast
         && group_size.is_multiple_of(32)
@@ -2073,7 +2311,9 @@ fn run_gdp_decode(
             gdp.norm_before_gate,
         )?;
     }
+    drop(norm_span);
 
+    let _out = span!(cuda, Op::OProj, Cost::traffic(0), "gdp_out_proj");
     matvec_selected_ready(
         cuda,
         blas,
@@ -2098,9 +2338,11 @@ fn run_full_attn_decode(
     pos: usize,
     dev_meta: Option<&DeviceBuffer>,
     mode: Int8Decode,
+    y_ready: Option<usize>,
     scratch: &mut Scratch,
     lls: &mut LatentLoopDeviceScratch,
 ) -> Result<(), DeviceError> {
+    let qkv_span = span!(cuda, Op::QkvProj, Cost::traffic(0), "attn_qkv");
     if !try_dp4a_group(
         cuda,
         mode,
@@ -2112,9 +2354,9 @@ fn run_full_attn_decode(
         &lls.y,
         &mut scratch.x_quant,
         &mut scratch.x_scale,
-        None,
+        y_ready,
     )? {
-        let mut ready = None;
+        let mut ready = y_ready;
         for (weight, out) in [
             (&attn.wq, &mut scratch.q),
             (&attn.wk, &mut scratch.k),
@@ -2137,6 +2379,7 @@ fn run_full_attn_decode(
             }
         }
     }
+    drop(qkv_span);
 
     if let Some(inv_freq) = &attn.rope_inv_freq {
         if let Some(meta) = dev_meta {
@@ -2317,6 +2560,7 @@ fn run_full_attn_decode(
         )?;
     }
 
+    let _out = span!(cuda, Op::OProj, Cost::traffic(0), "attn_o_proj");
     matvec_selected(
         cuda,
         blas,
@@ -2790,7 +3034,7 @@ fn run_latent_loop_layer_batch(
                 &mut batch.gdp_z,
                 n,
             )?;
-            gemm.project(
+            gemm.project_again(
                 Op::RecurrentProj,
                 &mut batch.gemm,
                 &gdp.v_proj,
@@ -2798,7 +3042,7 @@ fn run_latent_loop_layer_batch(
                 &mut batch.gdp_v,
                 n,
             )?;
-            gemm.project(
+            gemm.project_again(
                 Op::RecurrentProj,
                 &mut batch.gemm,
                 &gdp.k_proj,
@@ -2806,7 +3050,7 @@ fn run_latent_loop_layer_batch(
                 &mut batch.gdp_k,
                 n,
             )?;
-            gemm.project(
+            gemm.project_again(
                 Op::RecurrentProj,
                 &mut batch.gemm,
                 &gdp.q_proj,
@@ -2814,7 +3058,7 @@ fn run_latent_loop_layer_batch(
                 &mut batch.gdp_q,
                 n,
             )?;
-            gemm.project(
+            gemm.project_again(
                 Op::RecurrentProj,
                 &mut batch.gemm,
                 &gdp.a_proj,
@@ -2822,7 +3066,7 @@ fn run_latent_loop_layer_batch(
                 &mut batch.gdp_a,
                 n,
             )?;
-            gemm.project(
+            gemm.project_again(
                 Op::RecurrentProj,
                 &mut batch.gemm,
                 &gdp.b_proj,
@@ -2906,7 +3150,7 @@ fn run_latent_loop_layer_batch(
                 &mut batch.q,
                 n,
             )?;
-            gemm.project(
+            gemm.project_again(
                 Op::QkvProj,
                 &mut batch.gemm,
                 &attn.wk,
@@ -2914,7 +3158,7 @@ fn run_latent_loop_layer_batch(
                 &mut batch.k,
                 n,
             )?;
-            gemm.project(
+            gemm.project_again(
                 Op::QkvProj,
                 &mut batch.gemm,
                 &attn.wv,

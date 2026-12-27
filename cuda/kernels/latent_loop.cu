@@ -453,6 +453,8 @@ __global__ void rmsnorm_film_f32_kernel(
     const float* __restrict__ shift,
     const float* __restrict__ input_mix,
     const float* __restrict__ input_h,
+    int8_t* __restrict__ xq,
+    float* __restrict__ xs,
     float eps,
     int hidden
 ) {
@@ -478,15 +480,102 @@ __global__ void rmsnorm_film_f32_kernel(
     __syncthreads();
 
     const float sc = inv_rms;
-    for (int i = tid; i < hidden; i += blockDim.x) {
-        float y = x_r[i] * sc * norm_w[i];
-        if (scale != nullptr) {
-            y = scale[i] * y + shift[i];
+    for (int base = 0; base < hidden; base += blockDim.x) {
+        const int i = base + tid;
+        const int valid = i < hidden;
+        float y = 0.0f;
+        if (valid) {
+            y = x_r[i] * sc * norm_w[i];
+            if (scale != nullptr) {
+                y = scale[i] * y + shift[i];
+            }
+            if (input_mix != nullptr && ih_r != nullptr) {
+                y += input_mix[i] * ih_r[i];
+            }
+            out_r[i] = y;
         }
-        if (input_mix != nullptr && ih_r != nullptr) {
-            y += input_mix[i] * ih_r[i];
+        if (xq != nullptr) {
+            const int warp_base = base + (tid & ~31);
+            if (warp_base < hidden) {
+                mantle_quantize_block_32(y, valid, tid & 31, xq, xs, warp_base >> 5);
+            }
         }
-        out_r[i] = y;
+    }
+}
+
+// Fuses loop-conditioning adapter epilogue for CachedInt8 `up_proj` (`rank <= 256`,
+// `rank % 32 == 0`):
+//   1. `mid[k] = adapter_mid[k] * adapter_gate[k]`, quantized in SMEM into `(s_q, s_s)`.
+//   2. `y[row] += dot_dp4a(up_proj[row], s_q, s_s)` (32 rows per block, 4 threads/row).
+//   3. Optional inline block-32 int8 quantization of updated `y` into `(xq, xs)`.
+__global__ void adapter_up_add_quant_q8_dp4a_kernel(
+    float* __restrict__ y,
+    const float* __restrict__ adapter_mid,
+    const float* __restrict__ adapter_gate,
+    const int8_t* __restrict__ w_q,
+    const float* __restrict__ w_s,
+    int8_t* __restrict__ xq,
+    float* __restrict__ xs,
+    int hidden,
+    int rank
+) {
+    alignas(16) __shared__ int8_t s_q[256];
+    __shared__ float s_s[8];
+    __shared__ float s_out[32];
+
+    const int tid = (int)threadIdx.x;
+    const int bpr = rank >> 5;
+    for (int base = 0; base < rank; base += blockDim.x) {
+        const int k = base + tid;
+        const int valid = k < rank;
+        const float v = valid ? (adapter_mid[k] * adapter_gate[k]) : 0.0f;
+        const int warp_base = base + (tid & ~31);
+        if (warp_base < rank) {
+            mantle_quantize_block_32(v, valid, tid & 31, s_q, s_s, warp_base >> 5);
+        }
+    }
+    __syncthreads();
+
+    const int row_in_blk = tid >> 2;  // 0..31
+    const int sub = tid & 3;          // 0..3
+    const int row = (int)blockIdx.x * 32 + row_in_blk;
+
+    float acc = 0.0f;
+    if (row < hidden) {
+        const int8_t* wrow = w_q + (size_t)row * (size_t)rank;
+        const float* srow = w_s + (size_t)row * (size_t)bpr;
+        for (int blk = sub; blk < bpr; blk += 4) {
+            const int4 w0 = __ldg(reinterpret_cast<const int4*>(wrow + blk * 32));
+            const int4 w1 = __ldg(reinterpret_cast<const int4*>(wrow + blk * 32 + 16));
+            const int4 q0 = *reinterpret_cast<const int4*>(s_q + blk * 32);
+            const int4 q1 = *reinterpret_cast<const int4*>(s_q + blk * 32 + 16);
+            int dot = 0;
+            dot = __dp4a(w0.x, q0.x, dot);
+            dot = __dp4a(w0.y, q0.y, dot);
+            dot = __dp4a(w0.z, q0.z, dot);
+            dot = __dp4a(w0.w, q0.w, dot);
+            dot = __dp4a(w1.x, q1.x, dot);
+            dot = __dp4a(w1.y, q1.y, dot);
+            dot = __dp4a(w1.z, q1.z, dot);
+            dot = __dp4a(w1.w, q1.w, dot);
+            acc = fmaf(__ldg(srow + blk) * s_s[blk], (float)dot, acc);
+        }
+    }
+    acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+
+    if (sub == 0 && row < hidden) {
+        const float out_val = y[row] + acc;
+        y[row] = out_val;
+        s_out[row_in_blk] = out_val;
+    }
+    __syncthreads();
+
+    if (xq != nullptr && tid < 32) {
+        const int out_row = (int)blockIdx.x * 32 + tid;
+        const int valid = out_row < hidden;
+        const float val = valid ? s_out[tid] : 0.0f;
+        mantle_quantize_block_32(val, valid, tid, xq, xs, (int)blockIdx.x);
     }
 }
 
@@ -674,7 +763,7 @@ int mantleCudaRelu2QuantF32(
     return cudaGetLastError();
 }
 
-int mantleCudaRmsNormFilmF32(
+int mantleCudaRmsNormFilmQuantF32(
     float* out,
     const float* x,
     const float* norm_w,
@@ -682,6 +771,8 @@ int mantleCudaRmsNormFilmF32(
     const float* shift,
     const float* input_mix,
     const float* input_h,
+    int8_t* xq,
+    float* xs,
     float eps,
     int n_rows,
     int hidden,
@@ -696,11 +787,57 @@ int mantleCudaRmsNormFilmF32(
     if ((input_mix == nullptr) != (input_h == nullptr)) {
         return cudaErrorInvalidValue;
     }
+    if (xq && (!xs || n_rows != 1 || (hidden & 31) != 0)) {
+        return cudaErrorInvalidValue;
+    }
     int block = 256;
     if (hidden < 256) block = 128;
     if (hidden < 128) block = 64;
     rmsnorm_film_f32_kernel<<<n_rows, block, 0, stream>>>(
-        out, x, norm_w, scale, shift, input_mix, input_h, eps, hidden);
+        out, x, norm_w, scale, shift, input_mix, input_h, xq, xs, eps, hidden);
+    return cudaGetLastError();
+}
+
+int mantleCudaRmsNormFilmF32(
+    float* out,
+    const float* x,
+    const float* norm_w,
+    const float* scale,
+    const float* shift,
+    const float* input_mix,
+    const float* input_h,
+    float eps,
+    int n_rows,
+    int hidden,
+    cudaStream_t stream
+) {
+    return mantleCudaRmsNormFilmQuantF32(
+        out, x, norm_w, scale, shift, input_mix, input_h, nullptr, nullptr, eps, n_rows, hidden,
+        stream);
+}
+
+int mantleCudaAdapterUpAddQuantQ8Dp4aF32(
+    float* y,
+    const float* adapter_mid,
+    const float* adapter_gate,
+    const int8_t* w_q,
+    const float* w_s,
+    int8_t* xq,
+    float* xs,
+    int hidden,
+    int rank,
+    cudaStream_t stream
+) {
+    if (!y || !adapter_mid || !adapter_gate || !w_q || !w_s || hidden <= 0 || rank <= 0
+        || rank > 256 || (rank & 31) != 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (xq && (!xs || (hidden & 31) != 0)) {
+        return cudaErrorInvalidValue;
+    }
+    const unsigned grid = (unsigned)((hidden + 31) / 32);
+    adapter_up_add_quant_q8_dp4a_kernel<<<grid, 128, 0, stream>>>(
+        y, adapter_mid, adapter_gate, w_q, w_s, xq, xs, hidden, rank);
     return cudaGetLastError();
 }
 

@@ -4313,6 +4313,7 @@ fn run_looped_layer(
             &mut scratch.x_quant,
             &mut scratch.x_scale,
         )?;
+        drop(_mg);
         let section = span!(
             cuda,
             Op::RmsNorm,

@@ -2610,7 +2610,7 @@ static int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, int8_t*
     recordProfileSplit(stream);
 
     if (!lo) {
-        if (n <= 4 || (!FewFormat<WType>::kOk && n <= 8)) {
+        if (n <= 4) {
             return launchBatchSmallDp4a(W, xq, xsc, y, rows, n, blocksPerRow, stream);
         }
         if constexpr (FewFormat<WType>::kOk) {

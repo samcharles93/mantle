@@ -26,7 +26,27 @@ pub(super) fn run_shortconv(
     )?;
     let embd = conv.embd;
     let klen = conv.klen;
-    if conv.exact {
+    let out_ready = (mode == Int8Decode::Fast
+        && embd.is_multiple_of(32)
+        && quantised_width(&conv.out_proj) == Some(embd))
+    .then_some(embd);
+    if let Some(cols) = out_ready {
+        shortconv_depthwise_quant(
+            cuda,
+            &scratch.sc_proj,
+            &conv.kernel,
+            &mut conv.state,
+            None,
+            Some(QuantTarget {
+                xq: &mut scratch.x_quant,
+                xs: &mut scratch.x_scale,
+                cols,
+            }),
+            embd,
+            klen,
+            conv.exact,
+        )?;
+    } else if conv.exact {
         shortconv_depthwise_exact(
             cuda,
             &scratch.sc_proj,
@@ -47,7 +67,7 @@ pub(super) fn run_shortconv(
             klen,
         )?;
     }
-    matvec_selected(
+    matvec_selected_ready(
         cuda,
         blas,
         mode,
@@ -57,6 +77,7 @@ pub(super) fn run_shortconv(
         &mut scratch.bf16_act,
         &mut scratch.x_quant,
         &mut scratch.x_scale,
+        out_ready,
     )?;
     Ok(())
 }

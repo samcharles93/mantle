@@ -284,6 +284,7 @@ fn device_load_runs_looped_block_residual_checkpoint() {
         Err(error) if error.is_unavailable() => return,
         Err(error) => panic!("CUDA initialization failed: {error}"),
     };
+    let _gpu_guard = mantle_testkit::gpu_lock();
     let path = tiny_inkling_path();
     let opts = DeviceOptions {
         max_context: 64,

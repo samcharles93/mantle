@@ -345,19 +345,22 @@ pub fn relu2_in_place(cuda: &Cuda, x: &mut DeviceBuffer, n_elems: usize) -> Resu
     )
 }
 
-/// Fused RMSNorm + optional FiLM (`scale * y + shift`) + optional `input_mix * input_h`.
-pub fn rmsnorm_film(
+/// Fused RMSNorm + optional FiLM (`scale * y + shift`) + optional
+/// `input_mix * input_h` + optional inline block-32 int8 quantization when
+/// `n_rows == 1 && hidden % 32 == 0`.
+pub fn rmsnorm_film_quant(
     cuda: &Cuda,
     out: &mut DeviceBuffer,
     x: &DeviceBuffer,
     norm_w: &DeviceBuffer,
     film: Option<(&DeviceBuffer, &DeviceBuffer)>,
     mix: Option<(&DeviceBuffer, &DeviceBuffer)>,
+    quant: Option<QuantTarget<'_>>,
     eps: f32,
     n_rows: usize,
     hidden: usize,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaRmsNormFilmF32";
+    const OP: &str = "mantleCudaRmsNormFilmQuantF32";
     let nr_c = dim(OP, "n_rows", n_rows)?;
     let h_c = dim(OP, "hidden", hidden)?;
     let total = n_rows
@@ -382,13 +385,22 @@ pub fn rmsnorm_film(
         }
         None => (std::ptr::null(), std::ptr::null()),
     };
+    if let Some(ref q) = quant
+        && (n_rows != 1 || !hidden.is_multiple_of(32) || q.cols != hidden)
+    {
+        return Err(CudaError::invalid(
+            OP,
+            "quantized rmsnorm_film requires n_rows == 1, hidden % 32 == 0, and cols == hidden",
+        ));
+    }
+    let (xq_ptr, xs_ptr, _) = quant_target_ptrs(OP, quant, Some(hidden))?;
     let out_ptr = out.f32_ptr(OP)?;
     let x_ptr = x.f32_const(OP)?;
     let nw_ptr = norm_w.f32_const(OP)?;
-    // SAFETY: all pointers are validated F32 buffers covering the checked dimensions.
+    // SAFETY: all pointers are validated buffers covering the checked dimensions.
     check(
         unsafe {
-            ffi::mantleCudaRmsNormFilmF32(
+            ffi::mantleCudaRmsNormFilmQuantF32(
                 out_ptr,
                 x_ptr,
                 nw_ptr,
@@ -396,9 +408,95 @@ pub fn rmsnorm_film(
                 shift_ptr,
                 mix_ptr,
                 ih_ptr,
+                xq_ptr,
+                xs_ptr,
                 eps,
                 nr_c,
                 h_c,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Fused RMSNorm + optional FiLM (`scale * y + shift`) + optional `input_mix * input_h`.
+pub fn rmsnorm_film(
+    cuda: &Cuda,
+    out: &mut DeviceBuffer,
+    x: &DeviceBuffer,
+    norm_w: &DeviceBuffer,
+    film: Option<(&DeviceBuffer, &DeviceBuffer)>,
+    mix: Option<(&DeviceBuffer, &DeviceBuffer)>,
+    eps: f32,
+    n_rows: usize,
+    hidden: usize,
+) -> Result<(), CudaError> {
+    rmsnorm_film_quant(cuda, out, x, norm_w, film, mix, None, eps, n_rows, hidden)
+}
+
+/// Fuses loop-conditioning adapter gate multiply, SMEM int8 quantization,
+/// CachedInt8 `up_proj` DP4A matvec, in-place addition into `y`, and optional
+/// inline block-32 int8 quantization of updated `y` into `(xq, xs)`.
+pub fn adapter_up_add_quant_q8_dp4a(
+    cuda: &Cuda,
+    y: &mut DeviceBuffer,
+    adapter_mid: &DeviceBuffer,
+    adapter_gate: &DeviceBuffer,
+    w_q: &DeviceBuffer,
+    w_s: &DeviceBuffer,
+    quant: Option<QuantTarget<'_>>,
+    hidden: usize,
+    rank: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaAdapterUpAddQuantQ8Dp4aF32";
+    let h_c = dim(OP, "hidden", hidden)?;
+    let r_c = dim(OP, "rank", rank)?;
+    if rank == 0 || rank > 256 || !rank.is_multiple_of(32) {
+        return Err(CudaError::invalid(
+            OP,
+            format!("rank {rank} must be in 32..=256 and a multiple of 32"),
+        ));
+    }
+    let bpr = rank / 32;
+    let w_elems = hidden
+        .checked_mul(rank)
+        .ok_or_else(|| CudaError::invalid(OP, "hidden * rank overflows"))?;
+    let s_elems = hidden
+        .checked_mul(bpr)
+        .ok_or_else(|| CudaError::invalid(OP, "hidden * bpr overflows"))?;
+    require_at_least(OP, y, hidden, "y")?;
+    require_at_least(OP, adapter_mid, rank, "adapter_mid")?;
+    require_at_least(OP, adapter_gate, rank, "adapter_gate")?;
+    require_at_least(OP, w_q, w_elems, "w_q")?;
+    require_at_least(OP, w_s, s_elems, "w_s")?;
+    if let Some(ref q) = quant
+        && (!hidden.is_multiple_of(32) || q.cols != hidden)
+    {
+        return Err(CudaError::invalid(
+            OP,
+            "quantized adapter_up_add requires hidden % 32 == 0 and cols == hidden",
+        ));
+    }
+    let (xq_ptr, xs_ptr, _) = quant_target_ptrs(OP, quant, Some(hidden))?;
+    let y_ptr = y.f32_ptr(OP)?;
+    let mid_ptr = adapter_mid.f32_const(OP)?;
+    let gate_ptr = adapter_gate.f32_const(OP)?;
+    let wq_ptr = w_q.i8_const(OP)?;
+    let ws_ptr = w_s.f32_const(OP)?;
+    // SAFETY: all pointers are validated for dtype and length above.
+    check(
+        unsafe {
+            ffi::mantleCudaAdapterUpAddQuantQ8Dp4aF32(
+                y_ptr,
+                mid_ptr,
+                gate_ptr,
+                wq_ptr,
+                ws_ptr,
+                xq_ptr,
+                xs_ptr,
+                h_c,
+                r_c,
                 cuda.stream,
             )
         },
@@ -955,5 +1053,200 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(su_err < 1e-6, "loop_state_update_exit err={su_err:.2e}");
+    }
+
+    #[test]
+    fn rmsnorm_film_quant_and_adapter_up_add_quant_match_unfused() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let _gpu = mantle_testkit::gpu_lock();
+        let hidden = 128usize;
+        let rank = 64usize;
+        let bpr_h = hidden / 32;
+        let bpr_r = rank / 32;
+        let eps = 1e-5f32;
+
+        let x: Vec<f32> = (0..hidden)
+            .map(|i| ((i as f32) * 0.19 - 2.3).sin())
+            .collect();
+        let norm_w: Vec<f32> = (0..hidden).map(|i| 0.7 + ((i % 9) as f32) * 0.08).collect();
+        let scale: Vec<f32> = (0..hidden).map(|i| 0.9 + ((i % 7) as f32) * 0.05).collect();
+        let shift: Vec<f32> = (0..hidden)
+            .map(|i| ((i as f32) * 0.13).cos() * 0.25)
+            .collect();
+
+        let d_x = cuda.alloc_from(&x).unwrap();
+        let d_nw = cuda.alloc_from(&norm_w).unwrap();
+        let d_sc = cuda.alloc_from(&scale).unwrap();
+        let d_sh = cuda.alloc_from(&shift).unwrap();
+        let mut d_y_ref = cuda.alloc_f32(hidden).unwrap();
+        let mut d_y_fused = cuda.alloc_f32(hidden).unwrap();
+        let mut d_xq_ref = cuda.alloc_i8(hidden).unwrap();
+        let mut d_xs_ref = cuda.alloc_f32(bpr_h).unwrap();
+        let mut d_xq_fused = cuda.alloc_i8(hidden).unwrap();
+        let mut d_xs_fused = cuda.alloc_f32(bpr_h).unwrap();
+
+        rmsnorm_film(
+            &cuda,
+            &mut d_y_ref,
+            &d_x,
+            &d_nw,
+            Some((&d_sc, &d_sh)),
+            None,
+            eps,
+            1,
+            hidden,
+        )
+        .unwrap();
+        crate::quant_decode_quantize_x(
+            &cuda,
+            &mut d_xq_ref,
+            &mut d_xs_ref,
+            &d_y_ref,
+            hidden,
+            bpr_h,
+        )
+        .unwrap();
+
+        rmsnorm_film_quant(
+            &cuda,
+            &mut d_y_fused,
+            &d_x,
+            &d_nw,
+            Some((&d_sc, &d_sh)),
+            None,
+            Some(QuantTarget {
+                xq: &mut d_xq_fused,
+                xs: &mut d_xs_fused,
+                cols: hidden,
+            }),
+            eps,
+            1,
+            hidden,
+        )
+        .unwrap();
+
+        let mut y_ref = vec![0.0f32; hidden];
+        let mut y_fused = vec![0.0f32; hidden];
+        let mut xq_ref = vec![0i8; hidden];
+        let mut xq_fused = vec![0i8; hidden];
+        let mut xs_ref = vec![0.0f32; bpr_h];
+        let mut xs_fused = vec![0.0f32; bpr_h];
+        d_y_ref.download(&cuda, &mut y_ref).unwrap();
+        d_y_fused.download(&cuda, &mut y_fused).unwrap();
+        d_xq_ref.download_i8(&cuda, &mut xq_ref).unwrap();
+        d_xq_fused.download_i8(&cuda, &mut xq_fused).unwrap();
+        d_xs_ref.download(&cuda, &mut xs_ref).unwrap();
+        d_xs_fused.download(&cuda, &mut xs_fused).unwrap();
+        assert_eq!(y_fused, y_ref, "rmsnorm_film_quant y must match unfused");
+        assert_eq!(xq_fused, xq_ref, "rmsnorm_film_quant xq must match unfused");
+        assert_eq!(xs_fused, xs_ref, "rmsnorm_film_quant xs must match unfused");
+
+        // Fused CachedInt8 adapter epilogue vs unfused mul_broadcast + quant + dp4a + add + quant.
+        let mid: Vec<f32> = (0..rank).map(|i| ((i as f32) * 0.27 - 1.4).sin()).collect();
+        let gate: Vec<f32> = (0..rank).map(|i| 0.5 + ((i % 11) as f32) * 0.11).collect();
+        let w_q: Vec<i8> = (0..hidden * rank)
+            .map(|i| (((i * 37 + 13) % 241) as i32 - 120) as i8)
+            .collect();
+        let w_s: Vec<f32> = (0..hidden * bpr_r)
+            .map(|i| 0.005 + ((i * 19) % 23) as f32 * 0.001)
+            .collect();
+
+        let mut d_mid = cuda.alloc_from(&mid).unwrap();
+        let d_gate = cuda.alloc_from(&gate).unwrap();
+        let d_wq = cuda.alloc_i8(w_q.len()).unwrap();
+        d_wq.upload_i8(&cuda, &w_q).unwrap();
+        let d_ws = cuda.alloc_from(&w_s).unwrap();
+        let mut d_mid_q = cuda.alloc_i8(rank).unwrap();
+        let mut d_mid_s = cuda.alloc_f32(bpr_r).unwrap();
+        let mut d_up_out = cuda.alloc_f32(hidden).unwrap();
+
+        let mut d_y_unfused = cuda.alloc_from(&y_ref).unwrap();
+        mul_broadcast(&cuda, &mut d_mid, &d_gate, 1, rank).unwrap();
+        crate::quant_decode_quantize_x(&cuda, &mut d_mid_q, &mut d_mid_s, &d_mid, rank, bpr_r)
+            .unwrap();
+        crate::quant_decode_dp4a(
+            &cuda,
+            &d_wq,
+            &d_ws,
+            &d_mid_q,
+            &d_mid_s,
+            &mut d_up_out,
+            hidden,
+            bpr_r,
+            rank,
+        )
+        .unwrap();
+        crate::add_vectors_n(&cuda, &mut d_y_unfused, &d_up_out, hidden).unwrap();
+        crate::quant_decode_quantize_x(
+            &cuda,
+            &mut d_xq_ref,
+            &mut d_xs_ref,
+            &d_y_unfused,
+            hidden,
+            bpr_h,
+        )
+        .unwrap();
+
+        let d_mid_orig = cuda.alloc_from(&mid).unwrap();
+        let mut d_y_adap = cuda.alloc_from(&y_ref).unwrap();
+        adapter_up_add_quant_q8_dp4a(
+            &cuda,
+            &mut d_y_adap,
+            &d_mid_orig,
+            &d_gate,
+            &d_wq,
+            &d_ws,
+            Some(QuantTarget {
+                xq: &mut d_xq_fused,
+                xs: &mut d_xs_fused,
+                cols: hidden,
+            }),
+            hidden,
+            rank,
+        )
+        .unwrap();
+
+        let mut y_u = vec![0.0f32; hidden];
+        let mut y_f = vec![0.0f32; hidden];
+        d_y_unfused.download(&cuda, &mut y_u).unwrap();
+        d_y_adap.download(&cuda, &mut y_f).unwrap();
+        d_xq_ref.download_i8(&cuda, &mut xq_ref).unwrap();
+        d_xq_fused.download_i8(&cuda, &mut xq_fused).unwrap();
+        d_xs_ref.download(&cuda, &mut xs_ref).unwrap();
+        d_xs_fused.download(&cuda, &mut xs_fused).unwrap();
+
+        let wrong_err = y_ref
+            .iter()
+            .zip(y_u.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_err = y_f
+            .iter()
+            .zip(y_u.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            wrong_err > 1e-1,
+            "adapter fixture too flat: {wrong_err:.2e}"
+        );
+        assert!(
+            max_err < 1e-4,
+            "adapter_up_add_quant_q8_dp4a err={max_err:.2e} (wrong={wrong_err:.2e})"
+        );
+        let q_max_diff = xq_fused
+            .iter()
+            .zip(xq_ref.iter())
+            .map(|(&a, &b)| (i32::from(a) - i32::from(b)).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(q_max_diff <= 1, "adapter xq max diff {q_max_diff}");
+        let s_max_err = xs_fused
+            .iter()
+            .zip(xs_ref.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(s_max_err < 1e-5, "adapter xs err={s_max_err:.2e}");
     }
 }

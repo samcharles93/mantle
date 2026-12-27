@@ -6,9 +6,12 @@ namespace {
 
 template <typename Elem>
 struct SmallMatArgs {
-    const Elem* w[2];
-    float* y[2];
-    int rows[2];
+    const Elem* w0;
+    const Elem* w1;
+    float* y0;
+    float* y1;
+    int rows0;
+    int rows1;
     int n_segs;
     int cols;
 };
@@ -117,18 +120,20 @@ __global__ void small_matvec_multi_f32_kernel(
 
     int seg = 0;
     int local_row = global_row;
-    if (args.n_segs > 1 && local_row >= args.rows[0]) {
+    if (args.n_segs > 1 && local_row >= args.rows0) {
         seg = 1;
-        local_row -= args.rows[0];
+        local_row -= args.rows0;
     }
-    if (local_row >= args.rows[seg]) {
+    const int seg_rows = (seg == 0) ? args.rows0 : args.rows1;
+    if (local_row >= seg_rows) {
         return;
     }
 
     const int cols = args.cols;
+    const typename Policy::Elem* __restrict__ wbase = (seg == 0) ? args.w0 : args.w1;
     const typename Policy::Elem* __restrict__ wrow =
-        args.w[seg] + static_cast<size_t>(local_row) * cols;
-    float* __restrict__ y = args.y[seg];
+        wbase + static_cast<size_t>(local_row) * cols;
+    float* __restrict__ y = (seg == 0) ? args.y0 : args.y1;
 
     const int t_in_row = (W == 1) ? lane : threadIdx.x;
     constexpr int STEP_THREADS = W * 32;
@@ -181,18 +186,16 @@ int launch_small_matvec(
     const float* x,
     cudaStream_t stream
 ) {
-    int total_rows = 0;
-    for (int i = 0; i < args.n_segs; ++i) {
-        if (args.rows[i] > 0) {
-            total_rows += args.rows[i];
-        }
+    int total_rows = (args.rows0 > 0) ? args.rows0 : 0;
+    if (args.n_segs > 1 && args.rows1 > 0) {
+        total_rows += args.rows1;
     }
     if (total_rows <= 0 || args.cols <= 0) {
         return static_cast<int>(cudaSuccess);
     }
 
     cudaError_t err;
-    if (args.cols >= 1024 && total_rows <= 512) {
+    if (args.cols >= 1024 && total_rows <= 64) {
         err = mantle_launch_pdl(
             stream,
             dim3(static_cast<unsigned>(total_rows)),
@@ -201,7 +204,7 @@ int launch_small_matvec(
             small_matvec_multi_f32_kernel<Policy, 8>,
             args,
             x);
-    } else if (args.cols >= 256 && total_rows <= 1024) {
+    } else if (args.cols >= 256 && total_rows <= 128) {
         err = mantle_launch_pdl(
             stream,
             dim3(static_cast<unsigned>(total_rows)),
@@ -258,14 +261,15 @@ __global__ void small_matmul2_f32_kernel(
         const int gr = m0 + warp * ROWS_PER_WARP + i;
         row_valid[i] = gr < total_rows;
         if (row_valid[i]) {
-            if (args.n_segs > 1 && gr >= args.rows[0]) {
+            if (args.n_segs > 1 && gr >= args.rows0) {
                 seg[i] = 1;
-                lrow[i] = gr - args.rows[0];
+                lrow[i] = gr - args.rows0;
             } else {
                 seg[i] = 0;
                 lrow[i] = gr;
             }
-            wptr[i] = args.w[seg[i]] + static_cast<size_t>(lrow[i]) * cols;
+            const typename Policy::Elem* wbase = (seg[i] == 0) ? args.w0 : args.w1;
+            wptr[i] = wbase + static_cast<size_t>(lrow[i]) * cols;
             w_aligned[i] = ((reinterpret_cast<uintptr_t>(wptr[i]) & Policy::VEC4_ALIGN) == 0);
         } else {
             seg[i] = 0;
@@ -351,8 +355,8 @@ __global__ void small_matmul2_f32_kernel(
 #pragma unroll
     for (int i = 0; i < ROWS_PER_WARP; ++i) {
         if (!row_valid[i]) continue;
-        float* const y_seg = args.y[seg[i]];
-        const int r_stride = args.rows[seg[i]];
+        float* const y_seg = (seg[i] == 0) ? args.y0 : args.y1;
+        const int r_stride = (seg[i] == 0) ? args.rows0 : args.rows1;
         const int lr = lrow[i];
 #pragma unroll
         for (int t = 0; t < TILE_N; ++t) {
@@ -373,10 +377,10 @@ int launch_small_matmul2(
     int n,
     cudaStream_t stream
 ) {
-    if (n <= 0 || args.cols <= 0 || (args.rows[0] <= 0 && args.rows[1] <= 0)) {
+    if (n <= 0 || args.cols <= 0 || (args.rows0 <= 0 && args.rows1 <= 0)) {
         return static_cast<int>(cudaSuccess);
     }
-    const int total_rows = args.rows[0] + args.rows[1];
+    const int total_rows = args.rows0 + args.rows1;
     // For prefill batches (n >= 16), cover all small-gate rows in one CTA along M
     // so the wide f32 activation matrix `x` is read from DRAM once while the
     // compact weights stay resident in L2.
@@ -431,9 +435,9 @@ extern "C" int mantleCudaSmallBf16MatVecF32(
         return static_cast<int>(cudaSuccess);
     }
     SmallMatArgs<uint16_t> args{};
-    args.w[0] = w + w_elem_offset;
-    args.y[0] = y;
-    args.rows[0] = rows;
+    args.w0 = w + w_elem_offset;
+    args.y0 = y;
+    args.rows0 = rows;
     args.n_segs = 1;
     args.cols = cols;
     return launch_small_matvec<Bf16WeightPolicy>(args, x, stream);
@@ -454,12 +458,12 @@ extern "C" int mantleCudaSmallBf16MatVec2F32(
         return static_cast<int>(cudaSuccess);
     }
     SmallMatArgs<uint16_t> args{};
-    args.w[0] = w0;
-    args.y[0] = y0;
-    args.rows[0] = rows0;
-    args.w[1] = w1;
-    args.y[1] = y1;
-    args.rows[1] = rows1;
+    args.w0 = w0;
+    args.y0 = y0;
+    args.rows0 = rows0;
+    args.w1 = w1;
+    args.y1 = y1;
+    args.rows1 = rows1;
     args.n_segs = 2;
     args.cols = cols;
     return launch_small_matvec<Bf16WeightPolicy>(args, x, stream);
@@ -478,12 +482,12 @@ extern "C" int mantleCudaSmallBf16MatMul2F32(
     cudaStream_t stream
 ) {
     SmallMatArgs<uint16_t> args{};
-    args.w[0] = w0;
-    args.y[0] = y0;
-    args.rows[0] = rows0;
-    args.w[1] = w1;
-    args.y[1] = y1;
-    args.rows[1] = rows1;
+    args.w0 = w0;
+    args.y0 = y0;
+    args.rows0 = rows0;
+    args.w1 = w1;
+    args.y1 = y1;
+    args.rows1 = rows1;
     args.n_segs = (rows1 > 0) ? 2 : 1;
     args.cols = cols;
     return launch_small_matmul2<Bf16WeightPolicy>(args, x, n, stream);
@@ -504,12 +508,12 @@ extern "C" int mantleCudaSmallF32MatVec2F32(
         return static_cast<int>(cudaSuccess);
     }
     SmallMatArgs<float> args{};
-    args.w[0] = w0;
-    args.y[0] = y0;
-    args.rows[0] = rows0;
-    args.w[1] = w1;
-    args.y[1] = y1;
-    args.rows[1] = rows1;
+    args.w0 = w0;
+    args.y0 = y0;
+    args.rows0 = rows0;
+    args.w1 = w1;
+    args.y1 = y1;
+    args.rows1 = rows1;
     args.n_segs = 2;
     args.cols = cols;
     return launch_small_matvec<F32WeightPolicy>(args, x, stream);
@@ -528,12 +532,12 @@ extern "C" int mantleCudaSmallF32MatMul2F32(
     cudaStream_t stream
 ) {
     SmallMatArgs<float> args{};
-    args.w[0] = w0;
-    args.y[0] = y0;
-    args.rows[0] = rows0;
-    args.w[1] = w1;
-    args.y[1] = y1;
-    args.rows[1] = rows1;
+    args.w0 = w0;
+    args.y0 = y0;
+    args.rows0 = rows0;
+    args.w1 = w1;
+    args.y1 = y1;
+    args.rows1 = rows1;
     args.n_segs = (rows1 > 0) ? 2 : 1;
     args.cols = cols;
     return launch_small_matmul2<F32WeightPolicy>(args, x, n, stream);

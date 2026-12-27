@@ -1491,21 +1491,67 @@ extern "C" __host__ int mantleCudaDequantKVFp4Rows(
 
 // One block per (row, head) pair: table[rh][dist] = states[rh] . proj[dist]
 // over d_rel, for every dist below extent.
+// Tiled SMEM matrix multiply `table[rows, extent] = states[rows, dRel] * proj[extent, dRel]^T`.
+// Coalesces both `states` and `proj` loads along `dRel` and reuses each 32x32
+// `proj` tile across 16 rows (and each 16x32 `states` tile across 32 distances).
 __global__ void rel_bias_table_kernel(
     const float* __restrict__ states,
     const float* __restrict__ proj,
     float* __restrict__ table,
+    int rows,
     int extent,
     int dRel)
 {
-    const size_t rh = blockIdx.x;
-    const float* st = states + rh * (size_t)dRel;
-    float* row = table + rh * (size_t)extent;
-    for (int dist = threadIdx.x; dist < extent; dist += blockDim.x) {
-        const float* p = proj + (size_t)dist * dRel;
-        float b = 0.0f;
-        for (int r = 0; r < dRel; r++) b = fmaf(__ldg(st + r), __ldg(p + r), b);
-        row[dist] = b;
+    const int dist0 = (int)blockIdx.x * 32;
+    const int row0 = (int)blockIdx.y * 16;
+    const int tid = (int)threadIdx.x;
+    const int r_local = tid >> 5;   // 0..7
+    const int d_local = tid & 31;   // 0..31
+
+    __shared__ float s_st[16][33];
+    __shared__ float s_pr[32][33];
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (int k0 = 0; k0 < dRel; k0 += 32) {
+        const int k_len = (dRel - k0 < 32) ? (dRel - k0) : 32;
+        const int gk = k0 + d_local;
+        const bool k_ok = d_local < k_len;
+
+        const int r0 = row0 + r_local;
+        const int r1 = r0 + 8;
+        s_st[r_local][d_local] =
+            (k_ok && r0 < rows) ? __ldg(states + (size_t)r0 * (size_t)dRel + gk) : 0.0f;
+        s_st[r_local + 8][d_local] =
+            (k_ok && r1 < rows) ? __ldg(states + (size_t)r1 * (size_t)dRel + gk) : 0.0f;
+
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int ld = r_local + j * 8;
+            const int gd = dist0 + ld;
+            s_pr[ld][d_local] =
+                (k_ok && gd < extent) ? __ldg(proj + (size_t)gd * (size_t)dRel + gk) : 0.0f;
+        }
+        __syncthreads();
+
+        for (int k = 0; k < k_len; ++k) {
+            const float p = s_pr[d_local][k];
+            acc0 = fmaf(s_st[r_local][k], p, acc0);
+            acc1 = fmaf(s_st[r_local + 8][k], p, acc1);
+        }
+        __syncthreads();
+    }
+
+    const int gd = dist0 + d_local;
+    if (gd < extent) {
+        const int r0 = row0 + r_local;
+        if (r0 < rows) {
+            table[(size_t)r0 * (size_t)extent + (size_t)gd] = acc0;
+        }
+        const int r1 = r0 + 8;
+        if (r1 < rows) {
+            table[(size_t)r1 * (size_t)extent + (size_t)gd] = acc1;
+        }
     }
 }
 
@@ -1524,6 +1570,7 @@ extern "C" __host__ int mantleCudaRelBiasTable(
     if (!states || !proj || !table || rows <= 0 || dRel <= 0 || extent <= 0) {
         return cudaErrorInvalidValue;
     }
-    rel_bias_table_kernel<<<rows, 256, 0, stream>>>(states, proj, table, extent, dRel);
+    dim3 grid((unsigned)((extent + 31) / 32), (unsigned)((rows + 15) / 16));
+    rel_bias_table_kernel<<<grid, 256, 0, stream>>>(states, proj, table, rows, extent, dRel);
     return cudaGetLastError();
 }

@@ -108,27 +108,63 @@ __global__ void shortconv_depthwise_decode_batch_kernel(
     }
 }
 
-extern "C" {
-
-// ShortConv depthwise convolution kernel.
-// Given InProj output (proj = [b|c|xg], each embd elements):
-//   1. bx[i] = b[i] * xg[i]
-//   2. convOut[i] = dot(conv_weights[i*klen..], [state[0..klen-2], bx[i]])
-//   3. state update: shift left, append bx[i]
-//   4. out[i] = c[i] * convOut[i]
-//
-// Each thread handles one channel.
-__global__ void shortconv_depthwise_kernel(
+// Single-step depthwise short-conv with optional inline block-32 int8
+// quantization of the output for a following DP4A `out_proj`.
+template <bool EXACT>
+__global__ void shortconv_depthwise_step_kernel(
     const float* __restrict__ proj,       // [3*embd] InProj output: b|c|xg
     const float* __restrict__ conv_w,     // [embd*klen] conv kernel weights (row-major)
     float*       __restrict__ state,      // [embd*(klen-1)] conv state, updated in-place
-    float*       __restrict__ out,        // [embd] output for OutProj
+    float*       __restrict__ out,        // [embd] optional f32 output for OutProj
+    int8_t*      __restrict__ xq,         // [embd] optional int8 quantized output
+    float*       __restrict__ xs,         // [embd/32] optional per-block scales
     int embd,
     int klen
 ) {
-    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (size_t)embd) return;
-    out[i] = shortconv_step_channel<false>(proj, conv_w, state, i, embd, klen);
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const bool valid = i < (size_t)embd;
+    float y = 0.0f;
+    if (valid) {
+        y = shortconv_step_channel<EXACT>(proj, conv_w, state, i, embd, klen);
+        if (out != nullptr) {
+            out[i] = y;
+        }
+    }
+    if (xq != nullptr) {
+        const int blk = (int)(i >> 5);
+        if (blk < (embd >> 5)) {
+            mantle_quantize_block_32(y, 1, threadIdx.x & 31, xq, xs, blk);
+        }
+    }
+}
+
+extern "C" {
+
+__host__ int mantleCudaShortConvDepthwiseQuant(
+    const float* proj,
+    const float* conv_w,
+    float* state,
+    float* out,
+    int8_t* xq,
+    float* xs,
+    int embd,
+    int klen,
+    int exact,
+    cudaStream_t stream
+) {
+    if (!proj || !conv_w || !state || embd <= 0 || klen <= 0) return cudaErrorInvalidValue;
+    if (!out && !xq) return cudaErrorInvalidValue;
+    if (xq && (!xs || (embd & 31) != 0)) return cudaErrorInvalidValue;
+    const int blockSize = 256;
+    unsigned gridSize = (unsigned)(((size_t)embd + blockSize - 1) / blockSize);
+    if (exact) {
+        shortconv_depthwise_step_kernel<true><<<gridSize, blockSize, 0, stream>>>(
+            proj, conv_w, state, out, xq, xs, embd, klen);
+    } else {
+        shortconv_depthwise_step_kernel<false><<<gridSize, blockSize, 0, stream>>>(
+            proj, conv_w, state, out, xq, xs, embd, klen);
+    }
+    return cudaGetLastError();
 }
 
 __host__ int mantleCudaShortConvDepthwise(
@@ -140,33 +176,8 @@ __host__ int mantleCudaShortConvDepthwise(
     int klen,
     cudaStream_t stream
 ) {
-    if (!proj || !conv_w || !state || !out || embd <= 0 || klen <= 0) return cudaErrorInvalidValue;
-    const int blockSize = 256;
-    unsigned gridSize = (unsigned)(((size_t)embd + blockSize - 1) / blockSize);
-    shortconv_depthwise_kernel<<<gridSize, blockSize, 0, stream>>>(
-        proj, conv_w, state, out, embd, klen);
-    return cudaGetLastError();
-}
-
-
-// Depthwise short-conv with the host's separate multiply and add.
-//
-// The kernel above lets nvcc contract `sum += kw * v` into FFMA. The dense
-// short-conv host fallback (a recurrent layer with a BF16/F32 projection) runs the
-// same arithmetic on the host, where the product and the add are two roundings.
-// This variant pins `__fmul_rn` / `__fadd_rn` so a dense layer can stay on the
-// device and still match the reference bit for bit.
-__global__ void shortconv_depthwise_exact_kernel(
-    const float* __restrict__ proj,       // [3*embd] InProj output: b|c|xg
-    const float* __restrict__ conv_w,     // [embd*klen] conv kernel weights (row-major)
-    float*       __restrict__ state,      // [embd*(klen-1)] conv state, updated in-place
-    float*       __restrict__ out,        // [embd] output for OutProj
-    int embd,
-    int klen
-) {
-    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (size_t)embd) return;
-    out[i] = shortconv_step_channel<true>(proj, conv_w, state, i, embd, klen);
+    return mantleCudaShortConvDepthwiseQuant(
+        proj, conv_w, state, out, nullptr, nullptr, embd, klen, 0, stream);
 }
 
 __host__ int mantleCudaShortConvDepthwiseExact(
@@ -178,12 +189,8 @@ __host__ int mantleCudaShortConvDepthwiseExact(
     int klen,
     cudaStream_t stream
 ) {
-    if (!proj || !conv_w || !state || !out || embd <= 0 || klen <= 0) return cudaErrorInvalidValue;
-    const int blockSize = 256;
-    unsigned gridSize = (unsigned)(((size_t)embd + blockSize - 1) / blockSize);
-    shortconv_depthwise_exact_kernel<<<gridSize, blockSize, 0, stream>>>(
-        proj, conv_w, state, out, embd, klen);
-    return cudaGetLastError();
+    return mantleCudaShortConvDepthwiseQuant(
+        proj, conv_w, state, out, nullptr, nullptr, embd, klen, 1, stream);
 }
 
 // Batched depthwise short-conv for a prefill chunk of N rows.

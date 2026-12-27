@@ -2405,23 +2405,16 @@ unsafe extern "C" {
     ) -> i32;
     // Recurrent and MoE kernels.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn mantleCudaShortConvDepthwise(
+    pub(crate) fn mantleCudaShortConvDepthwiseQuant(
         proj: *const f32,
         conv_w: *const f32,
         state: *mut f32,
         out: *mut f32,
+        xq: *mut i8,
+        xs: *mut f32,
         embd: i32,
         klen: i32,
-        stream: CudaStream,
-    ) -> i32;
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn mantleCudaShortConvDepthwiseExact(
-        proj: *const f32,
-        conv_w: *const f32,
-        state: *mut f32,
-        out: *mut f32,
-        embd: i32,
-        klen: i32,
+        exact: i32,
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
@@ -3852,7 +3845,7 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn mantleCudaRmsNormFilmF32(
+    pub(crate) fn mantleCudaRmsNormFilmQuantF32(
         out: *mut f32,
         x: *const f32,
         norm_w: *const f32,
@@ -3860,9 +3853,24 @@ unsafe extern "C" {
         shift: *const f32,
         input_mix: *const f32,
         input_h: *const f32,
+        xq: *mut i8,
+        xs: *mut f32,
         eps: f32,
         n_rows: i32,
         hidden: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaAdapterUpAddQuantQ8Dp4aF32(
+        y: *mut f32,
+        adapter_mid: *const f32,
+        adapter_gate: *const f32,
+        w_q: *const i8,
+        w_s: *const f32,
+        xq: *mut i8,
+        xs: *mut f32,
+        hidden: i32,
+        rank: i32,
         stream: CudaStream,
     ) -> i32;
     pub(crate) fn mantleCudaMulBroadcastF32(

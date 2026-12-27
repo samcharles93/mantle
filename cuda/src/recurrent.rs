@@ -78,16 +78,24 @@ pub(crate) fn upload_device_ptrs(
 /// `proj` is `[b | c | xg]` (three `embd`-element blocks), `conv_w` is
 /// `[embd, klen]`, `state` is `[embd, klen-1]` and is updated in place, and
 /// `out` is `embd` elements.
-pub fn shortconv_depthwise(
+/// Single-step depthwise short-conv with optional inline block-32 int8
+/// quantization of the output for a following DP4A `out_proj`.
+#[allow(clippy::too_many_arguments)]
+pub fn shortconv_depthwise_quant(
     cuda: &Cuda,
     proj: &DeviceBuffer,
     conv_w: &DeviceBuffer,
     state: &mut DeviceBuffer,
-    out: &mut DeviceBuffer,
+    out: Option<&mut DeviceBuffer>,
+    quant: Option<QuantTarget<'_>>,
     embd: usize,
     klen: usize,
+    exact: bool,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaShortConvDepthwise";
+    const OP: &str = "mantleCudaShortConvDepthwiseQuant";
+    if out.is_none() && quant.is_none() {
+        return Err(CudaError::invalid(OP, "either out or quant must be set"));
+    }
     let proj_elems = embd
         .checked_mul(3)
         .ok_or_else(|| CudaError::invalid(OP, "3 * embd overflows"))?;
@@ -100,27 +108,66 @@ pub fn shortconv_depthwise(
     require(OP, proj, proj_elems, "proj")?;
     require(OP, conv_w, weight_elems, "conv_w")?;
     require(OP, state, state_elems, "state")?;
-    require(OP, out, embd, "out")?;
+    let out_ptr = match out {
+        Some(buf) => {
+            require(OP, buf, embd, "out")?;
+            buf.f32_ptr(OP)?
+        }
+        None => std::ptr::null_mut(),
+    };
+    if let Some(ref q) = quant
+        && (!embd.is_multiple_of(32) || q.cols != embd)
+    {
+        return Err(CudaError::invalid(
+            OP,
+            "quantized shortconv requires embd % 32 == 0 and cols == embd",
+        ));
+    }
+    let (xq_ptr, xs_ptr, _) = quant_target_ptrs(OP, quant, Some(embd))?;
     let embd_cuda = dim(OP, "embd", embd)?;
     let klen_cuda = dim(OP, "klen", klen)?;
     let proj_ptr = proj.f32_const(OP)?;
     let weight_ptr = conv_w.f32_const(OP)?;
     let state_ptr = state.f32_ptr(OP)?;
-    let out_ptr = out.f32_ptr(OP)?;
     // SAFETY: all buffers cover their documented shapes and the stream is live.
     check(
         unsafe {
-            ffi::mantleCudaShortConvDepthwise(
+            ffi::mantleCudaShortConvDepthwiseQuant(
                 proj_ptr,
                 weight_ptr,
                 state_ptr,
                 out_ptr,
+                xq_ptr,
+                xs_ptr,
                 embd_cuda,
                 klen_cuda,
+                i32::from(exact),
                 cuda.stream,
             )
         },
         OP,
+    )
+}
+
+pub fn shortconv_depthwise(
+    cuda: &Cuda,
+    proj: &DeviceBuffer,
+    conv_w: &DeviceBuffer,
+    state: &mut DeviceBuffer,
+    out: &mut DeviceBuffer,
+    embd: usize,
+    klen: usize,
+) -> Result<(), CudaError> {
+    shortconv_depthwise_quant(
+        cuda,
+        proj,
+        conv_w,
+        state,
+        Some(out),
+        None,
+        embd,
+        klen,
+        false,
     )
 }
 
@@ -139,41 +186,7 @@ pub fn shortconv_depthwise_exact(
     embd: usize,
     klen: usize,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaShortConvDepthwiseExact";
-    let proj_elems = embd
-        .checked_mul(3)
-        .ok_or_else(|| CudaError::invalid(OP, "3 * embd overflows"))?;
-    let weight_elems = embd
-        .checked_mul(klen)
-        .ok_or_else(|| CudaError::invalid(OP, "embd * klen overflows"))?;
-    let state_elems = embd
-        .checked_mul(klen.saturating_sub(1))
-        .ok_or_else(|| CudaError::invalid(OP, "embd * (klen-1) overflows"))?;
-    require(OP, proj, proj_elems, "proj")?;
-    require(OP, conv_w, weight_elems, "conv_w")?;
-    require(OP, state, state_elems, "state")?;
-    require(OP, out, embd, "out")?;
-    let embd_cuda = dim(OP, "embd", embd)?;
-    let klen_cuda = dim(OP, "klen", klen)?;
-    let proj_ptr = proj.f32_const(OP)?;
-    let weight_ptr = conv_w.f32_const(OP)?;
-    let state_ptr = state.f32_ptr(OP)?;
-    let out_ptr = out.f32_ptr(OP)?;
-    // SAFETY: all buffers cover their documented shapes and the stream is live.
-    check(
-        unsafe {
-            ffi::mantleCudaShortConvDepthwiseExact(
-                proj_ptr,
-                weight_ptr,
-                state_ptr,
-                out_ptr,
-                embd_cuda,
-                klen_cuda,
-                cuda.stream,
-            )
-        },
-        OP,
-    )
+    shortconv_depthwise_quant(cuda, proj, conv_w, state, Some(out), None, embd, klen, true)
 }
 
 /// Batched ShortConv depthwise over `n` chunk rows.
@@ -3085,6 +3098,109 @@ mod tests {
                     "seq {r} fused state must match bit-for-bit"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn shortconv_depthwise_quant_matches_unfused_and_discriminates() {
+        let cuda = match Cuda::new() {
+            Ok(cuda) => cuda,
+            Err(error) if error.is_unavailable() => return,
+            Err(error) => panic!("CUDA initialization failed: {error}"),
+        };
+        let _gpu = mantle_testkit::gpu_lock();
+        let embd = 128usize;
+        let bpr = embd / 32;
+        for (klen, exact) in [(3usize, false), (4, false), (4, true)] {
+            let state_len = embd * (klen - 1);
+            let proj: Vec<f32> = (0..3 * embd)
+                .map(|i| ((i as f32) * 0.17 - 1.9).sin() * 1.4)
+                .collect();
+            let conv_w: Vec<f32> = (0..embd * klen)
+                .map(|i| ((i as f32) * 0.11 + 0.3).cos() * 0.6)
+                .collect();
+            let init_state: Vec<f32> = (0..state_len)
+                .map(|i| ((i as f32) * 0.23 - 0.7).sin() * 0.8)
+                .collect();
+
+            let d_proj = cuda.alloc_from(&proj).unwrap();
+            let d_w = cuda.alloc_from(&conv_w).unwrap();
+            let mut d_state_ref = cuda.alloc_from(&init_state).unwrap();
+            let mut d_out_ref = cuda.alloc_f32(embd).unwrap();
+            let mut d_xq_ref = cuda.alloc_i8(embd).unwrap();
+            let mut d_xs_ref = cuda.alloc_f32(bpr).unwrap();
+            if exact {
+                shortconv_depthwise_exact(
+                    &cuda,
+                    &d_proj,
+                    &d_w,
+                    &mut d_state_ref,
+                    &mut d_out_ref,
+                    embd,
+                    klen,
+                )
+                .unwrap();
+            } else {
+                shortconv_depthwise(
+                    &cuda,
+                    &d_proj,
+                    &d_w,
+                    &mut d_state_ref,
+                    &mut d_out_ref,
+                    embd,
+                    klen,
+                )
+                .unwrap();
+            }
+            crate::quant_decode_quantize_x(
+                &cuda,
+                &mut d_xq_ref,
+                &mut d_xs_ref,
+                &d_out_ref,
+                embd,
+                bpr,
+            )
+            .unwrap();
+
+            let mut d_state_fused = cuda.alloc_from(&init_state).unwrap();
+            let mut d_xq_fused = cuda.alloc_i8(embd).unwrap();
+            let mut d_xs_fused = cuda.alloc_f32(bpr).unwrap();
+            shortconv_depthwise_quant(
+                &cuda,
+                &d_proj,
+                &d_w,
+                &mut d_state_fused,
+                None,
+                Some(QuantTarget {
+                    xq: &mut d_xq_fused,
+                    xs: &mut d_xs_fused,
+                    cols: embd,
+                }),
+                embd,
+                klen,
+                exact,
+            )
+            .unwrap();
+
+            let mut xq_ref = vec![0i8; embd];
+            let mut xq_fused = vec![0i8; embd];
+            let mut xs_ref = vec![0.0f32; bpr];
+            let mut xs_fused = vec![0.0f32; bpr];
+            let mut st_ref = vec![0.0f32; state_len];
+            let mut st_fused = vec![0.0f32; state_len];
+            d_xq_ref.download_i8(&cuda, &mut xq_ref).unwrap();
+            d_xq_fused.download_i8(&cuda, &mut xq_fused).unwrap();
+            d_xs_ref.download(&cuda, &mut xs_ref).unwrap();
+            d_xs_fused.download(&cuda, &mut xs_fused).unwrap();
+            d_state_ref.download(&cuda, &mut st_ref).unwrap();
+            d_state_fused.download(&cuda, &mut st_fused).unwrap();
+
+            let mut wrong = xq_ref.clone();
+            wrong.reverse();
+            assert_ne!(wrong, xq_ref, "shortconv fixture must not be symmetric");
+            assert_eq!(xq_fused, xq_ref, "klen={klen} exact={exact} xq mismatch");
+            assert_eq!(xs_fused, xs_ref, "klen={klen} exact={exact} xs mismatch");
+            assert_eq!(st_fused, st_ref, "klen={klen} exact={exact} state mismatch");
         }
     }
 }
