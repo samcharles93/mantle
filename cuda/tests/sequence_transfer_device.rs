@@ -378,3 +378,99 @@ fn cuda_qwen4_park_and_restore_is_bit_identical() {
 fn cuda_park_and_restore_pageable_fallback_is_bit_identical() {
     check_park_and_restore_with_budget("minicpm5_moe", true, DeviceKvType::F16, 0);
 }
+
+#[test]
+fn cuda_inkling2_state_transfers_into_batching() {
+    check_transfer("inkling", true);
+}
+
+#[test]
+fn cuda_dory2_state_transfers_into_batching() {
+    check_transfer("dory2", false);
+}
+
+#[test]
+fn cuda_inkling2_park_and_restore_is_bit_identical() {
+    check_park_and_restore("inkling", true, DeviceKvType::F16);
+}
+
+#[test]
+fn cuda_dory2_park_and_restore_is_bit_identical() {
+    check_park_and_restore("dory2", false, DeviceKvType::F16);
+}
+
+fn check_multi_seq_step_batch(name: &str, host_routed_experts: bool, kv_type: DeviceKvType) {
+    if Cuda::new().is_err() {
+        eprintln!("skip: no CUDA device");
+        return;
+    }
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let prompts: [Vec<u32>; 3] = [
+        vec![2, 3, 4],
+        vec![5, 6, 7, 8, 9, 10, 11],
+        vec![12, 13, 14, 15, 16],
+    ];
+    let step_toks: [[u32; 3]; 3] = [[17, 18, 19], [20, 21, 22], [23, 24, 25]];
+
+    let mut ref_model = load_with_kv(name, host_routed_experts, kv_type);
+    let mut want = vec![Vec::new(); prompts.len()];
+    for s in 0..prompts.len() {
+        ref_model.reset().expect("ref reset");
+        ref_model.prefill(&prompts[s]).expect("ref prefill");
+        for step in &step_toks {
+            want[s] = ref_model.forward_token(step[s]).expect("ref forward");
+        }
+    }
+    drop(ref_model);
+
+    let mut batch_model = load_with_kv(name, host_routed_experts, kv_type);
+    assert!(
+        batch_model.supports_continuous_batch(),
+        "{name} ({kv_type:?}): expected supports_continuous_batch() == true"
+    );
+    let mut seqs: Vec<DeviceSequenceState> = (0..prompts.len())
+        .map(|_| DeviceSequenceState::new(&batch_model).expect("seq new"))
+        .collect();
+    for (seq, prompt) in seqs.iter_mut().zip(&prompts) {
+        batch_model
+            .prefill_sequence(seq, prompt)
+            .expect("prefill_sequence");
+    }
+    let mut got = Vec::new();
+    for step in &step_toks {
+        let mut refs: Vec<&mut DeviceSequenceState> = seqs.iter_mut().collect();
+        got = batch_model.step_batch(&mut refs, step).expect("step_batch");
+    }
+    for s in 0..prompts.len() {
+        assert_eq!(
+            seqs[s].position(),
+            prompts[s].len() + step_toks.len(),
+            "{name} ({kv_type:?}): seq {s} position"
+        );
+        let residual = relative(&got[s], &want[s]);
+        let wrong = relative(&got[s], &want[(s + 1) % prompts.len()]);
+        assert!(
+            wrong > 1e-2,
+            "{name} ({kv_type:?}): seq {s} discrimination too small ({wrong:.2e})"
+        );
+        assert!(
+            residual < 5e-3,
+            "{name} ({kv_type:?}): seq {s} batch residual {residual:.2e} (wrong {wrong:.2e})"
+        );
+        assert_eq!(
+            argmax(&got[s]),
+            argmax(&want[s]),
+            "{name} ({kv_type:?}): seq {s} argmax mismatch"
+        );
+    }
+}
+
+#[test]
+fn cuda_inkling2_continuous_batch_matches_serial_decode() {
+    check_multi_seq_step_batch("inkling", true, DeviceKvType::F16);
+}
+
+#[test]
+fn cuda_dory2_continuous_batch_matches_serial_decode() {
+    check_multi_seq_step_batch("dory2", false, DeviceKvType::F16);
+}

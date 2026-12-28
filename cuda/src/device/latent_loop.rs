@@ -25,26 +25,28 @@ use super::cost;
 use super::looped::copy_d2d;
 use super::prefill::{Gemm, GemmScratch, PrefillStats, QuantReuse};
 use super::{
-    DeviceError, DeviceKv, DeviceKvStorage, DeviceKvType, DeviceModel, DeviceSpecacheOptions, Dims,
-    HeadOutput, Int8Decode, LmHeadScreen, PhaseScope, Resident, ResidentLayout, Scratch,
-    WeightCache, account_weight, allocate_kv_storage, attend_kv_storage, check_weight_shape,
-    copy_dense_row, ensure_prefill_headroom, host_embedding_row,
-    lm_head_quantised_width_for_screen, matvec_selected, matvec_selected_ready, quant_view,
-    quantised_width, require_device_embedding, require_device_weight, run_lm_head, shape,
-    try_dp4a_group, unsupported, upload_conv_kernel, upload_values, upload_weight,
+    DeviceError, DeviceKv, DeviceKvStorage, DeviceKvType, DeviceModel, DeviceSequenceState,
+    DeviceSpecacheOptions, Dims, HeadOutput, Int8Decode, LmHeadScreen, PhaseScope, Resident,
+    ResidentLayout, Scratch, WeightCache, account_weight, allocate_kv_storage, attend_kv_storage,
+    branch_scale, check_weight_shape, copy_dense_row, ensure_prefill_headroom, host_embedding_row,
+    lm_head_quantised_width_for_screen, matvec_selected, matvec_selected_ready,
+    push_kv_park_slices, quant_view, quantised_width, require_device_embedding,
+    require_device_weight, run_lm_head, shape, try_dp4a_group, unsupported, upload_conv_kernel,
+    upload_values, upload_weight,
 };
-use crate::profile::{Cost, Op, span};
+use crate::profile::{Cost, Op, Stage, StageGuard, span};
 use crate::{
-    AttentionBiasInputs, Blas, Cuda, CudaError, DeviceBuffer, PinnedBuffer, PrefillBias,
-    QuantTarget, ResidualRmsNorm, StreamEvent, adapter_up_add_quant_q8_dp4a, add_vectors_n, add2,
-    apply_rope_pair, apply_rope_rows, apply_rope_rows_dev, attention_batch_fp4_biased,
-    attention_batch_mixed_biased, attention_prefill_f16, attention_prefill_f16_supported,
-    attention_prefill_fp4, attention_prefill_q8, concat_3_rows, decode_chunks, decode_head_warps,
-    deltanet_conv_silu_batch, gated_residual, gdp_recurrent, group_rmsnorm_gated,
-    group_rmsnorm_gated_in_place, hadamard_heads, loop_state_update_exit, mul_broadcast,
-    relu2_in_place, relu2_quant, rmsnorm, rmsnorm_film, rmsnorm_film_quant, rmsnorm_rows,
-    scale_f32_in_place, small_bf16_matvec2_f32, store_kv_f16_rows, store_kv_fp4_rows,
-    store_kv_pairs_f16, store_kv_pairs_f16_dev, store_kv_pairs_fp4, store_kv_pairs_fp4_dev,
+    AttentionBiasInputs, AttentionSplits, Blas, Cuda, CudaError, DeviceBuffer, PinnedBuffer,
+    PrefillBias, QuantTarget, ResidualRmsNorm, StreamEvent, adapter_up_add_quant_q8_dp4a,
+    add_vectors_n, add2, apply_rope_pair, apply_rope_rows, apply_rope_rows_dev,
+    attention_batch_fp4_biased, attention_batch_mixed_biased, attention_prefill_f16,
+    attention_prefill_f16_supported, attention_prefill_fp4, attention_prefill_q8, concat_3_rows,
+    decode_chunks, decode_head_warps, deltanet_conv_silu_batch, gated_residual, gdp_recurrent,
+    group_rmsnorm_gated, group_rmsnorm_gated_in_place, hadamard_heads, logit_softcap_n,
+    loop_state_update_exit, mul_broadcast, relu2_in_place, relu2_quant, rmsnorm, rmsnorm_film,
+    rmsnorm_film_quant, rmsnorm_rows, scale_f32_in_place, scale_f32_in_place_n,
+    small_bf16_matvec2_f32, store_kv_f16_rows, store_kv_fp4_rows, store_kv_pairs_f16,
+    store_kv_pairs_f16_dev, store_kv_pairs_fp4, store_kv_pairs_fp4_dev,
     store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev, store_kv_q8_rows,
 };
 
@@ -816,7 +818,7 @@ impl DeviceLayerCond {
     }
 }
 
-struct DeviceGdpVisit {
+pub(super) struct DeviceGdpVisit {
     conv_state: DeviceBuffer,
     ssm_state: DeviceBuffer,
 }
@@ -1138,6 +1140,85 @@ pub(super) struct LatentLoopStatic {
     scratch: LatentLoopDeviceScratch,
 }
 
+/// Per-layer mutable state owned by one [`DeviceSequenceState`] for a
+/// latent-looped decoder.
+pub(super) enum DeviceLatentLoopLayerState {
+    Gdp(Vec<DeviceGdpVisit>),
+    FullAttn(Vec<DeviceKv>),
+    Stateless,
+}
+
+/// Complete per-sequence mutable state for a latent-looped decoder.
+pub(super) struct DeviceLatentLoopSeqState {
+    pub(super) layers: Vec<DeviceLatentLoopLayerState>,
+}
+
+impl DeviceLatentLoopSeqState {
+    pub(super) fn has_recurrent(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|l| matches!(l, DeviceLatentLoopLayerState::Gdp(_)))
+    }
+
+    pub(super) fn reset_recurrent(&mut self, cuda: &Cuda) -> Result<(), DeviceError> {
+        for layer in &mut self.layers {
+            if let DeviceLatentLoopLayerState::Gdp(visits) = layer {
+                for visit in visits {
+                    scale_f32_in_place(cuda, &mut visit.conv_state, 0.0)?;
+                    scale_f32_in_place(cuda, &mut visit.ssm_state, 0.0)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_restore_context(&self, pos: usize) -> Result<(), DeviceError> {
+        for layer in &self.layers {
+            if let DeviceLatentLoopLayerState::FullAttn(slots) = layer {
+                for kv in slots {
+                    if !kv.ring && pos > kv.cache_len {
+                        return Err(DeviceError::ContextExceeded {
+                            pos: pos - 1,
+                            max: kv.cache_len,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn walk_park_layout(
+        &self,
+        pos: usize,
+        push: &mut impl FnMut(&DeviceBuffer, usize) -> Result<(), DeviceError>,
+    ) -> Result<(), DeviceError> {
+        for layer in &self.layers {
+            match layer {
+                DeviceLatentLoopLayerState::Gdp(visits) => {
+                    for visit in visits {
+                        push(&visit.conv_state, visit.conv_state.byte_len())?;
+                        push(&visit.ssm_state, visit.ssm_state.byte_len())?;
+                    }
+                }
+                DeviceLatentLoopLayerState::FullAttn(slots) => {
+                    for kv in slots {
+                        push_kv_park_slices(kv, pos, push)?;
+                    }
+                }
+                DeviceLatentLoopLayerState::Stateless => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+struct LatentLoopDecodeCache {
+    cap: usize,
+    batch: LatentLoopBatch,
+    logits: DeviceBuffer,
+}
+
 /// Complete device-resident latent-loop state (including per-visit KV caches).
 pub(super) struct DeviceLatentLoop {
     cfg: LatentLoopConfig,
@@ -1150,6 +1231,7 @@ pub(super) struct DeviceLatentLoop {
     seams: Vec<DeviceSeamSlot>,
     layers: Vec<DeviceLatentLoopLayer>,
     scratch: LatentLoopDeviceScratch,
+    decode_batch: Option<Box<LatentLoopDecodeCache>>,
 }
 
 fn eval_linear_bias_host(lb: &LinearBias, x: &[f32]) -> Result<Vec<f32>, DeviceError> {
@@ -1413,6 +1495,7 @@ impl LatentLoopStatic {
             seams: self.seams,
             layers: self.layers,
             scratch: self.scratch,
+            decode_batch: None,
         })
     }
 }
@@ -1574,6 +1657,142 @@ impl DeviceLatentLoop {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn new_sequence_state(
+        &self,
+        cuda: &Cuda,
+        kv_type: DeviceKvType,
+    ) -> Result<DeviceLatentLoopSeqState, DeviceError> {
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            let state = match &layer.mixer {
+                DeviceLatentLoopMixer::Gdp(gdp) => {
+                    let mut visits = Vec::with_capacity(gdp.visits.len());
+                    for src in &gdp.visits {
+                        let mut conv_state = cuda.alloc_f32(src.conv_state.len())?;
+                        scale_f32_in_place(cuda, &mut conv_state, 0.0)?;
+                        let mut ssm_state = cuda.alloc_f32(src.ssm_state.len())?;
+                        scale_f32_in_place(cuda, &mut ssm_state, 0.0)?;
+                        visits.push(DeviceGdpVisit {
+                            conv_state,
+                            ssm_state,
+                        });
+                    }
+                    DeviceLatentLoopLayerState::Gdp(visits)
+                }
+                DeviceLatentLoopMixer::FullAttn(attn) => {
+                    let mut slots = Vec::with_capacity(attn.kv_slots.len());
+                    for src in &attn.kv_slots {
+                        slots.push(DeviceKv {
+                            storage: allocate_kv_storage(
+                                cuda,
+                                kv_type,
+                                src.cache_len,
+                                src.kv_stride,
+                            )?,
+                            kv_stride: src.kv_stride,
+                            cache_len: src.cache_len,
+                            ring: src.ring,
+                            qsa_tail: None,
+                            qsa_blocks: None,
+                        });
+                    }
+                    DeviceLatentLoopLayerState::FullAttn(slots)
+                }
+                DeviceLatentLoopMixer::Mlp { .. } | DeviceLatentLoopMixer::HostMlp(_) => {
+                    DeviceLatentLoopLayerState::Stateless
+                }
+            };
+            layers.push(state);
+        }
+        Ok(DeviceLatentLoopSeqState { layers })
+    }
+
+    pub(super) fn validate_sequence_state(
+        &self,
+        op: &str,
+        state: &DeviceLatentLoopSeqState,
+    ) -> Result<(), DeviceError> {
+        if state.layers.len() != self.layers.len() {
+            return Err(shape(
+                op,
+                format!(
+                    "expected {} latent-loop layer states, got {}",
+                    self.layers.len(),
+                    state.layers.len()
+                ),
+            ));
+        }
+        for (i, (layer, seq_layer)) in self.layers.iter().zip(&state.layers).enumerate() {
+            match (&layer.mixer, seq_layer) {
+                (DeviceLatentLoopMixer::Gdp(gdp), DeviceLatentLoopLayerState::Gdp(visits)) => {
+                    if visits.len() != gdp.visits.len() {
+                        return Err(shape(
+                            op,
+                            format!("layer {i}: latent-loop GDP visit count mismatch"),
+                        ));
+                    }
+                    for (want, got) in gdp.visits.iter().zip(visits.iter()) {
+                        if got.conv_state.len() != want.conv_state.len()
+                            || got.ssm_state.len() != want.ssm_state.len()
+                        {
+                            return Err(shape(
+                                op,
+                                format!("layer {i}: latent-loop GDP state buffer size mismatch"),
+                            ));
+                        }
+                    }
+                }
+                (
+                    DeviceLatentLoopMixer::FullAttn(attn),
+                    DeviceLatentLoopLayerState::FullAttn(slots),
+                ) => {
+                    if slots.len() != attn.kv_slots.len() {
+                        return Err(shape(
+                            op,
+                            format!("layer {i}: latent-loop KV slot count mismatch"),
+                        ));
+                    }
+                    for (want, got) in attn.kv_slots.iter().zip(slots.iter()) {
+                        if got.kv_stride != want.kv_stride || got.cache_len != want.cache_len {
+                            return Err(shape(
+                                op,
+                                format!("layer {i}: latent-loop KV slot shape mismatch"),
+                            ));
+                        }
+                    }
+                }
+                (
+                    DeviceLatentLoopMixer::Mlp { .. } | DeviceLatentLoopMixer::HostMlp(_),
+                    DeviceLatentLoopLayerState::Stateless,
+                ) => {}
+                _ => {
+                    return Err(shape(
+                        op,
+                        format!("layer {i}: latent-loop sequence state kind mismatch"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn swap_sequence_state(&mut self, state: &mut DeviceLatentLoopSeqState) {
+        for (layer, seq_layer) in self.layers.iter_mut().zip(state.layers.iter_mut()) {
+            match (&mut layer.mixer, seq_layer) {
+                (DeviceLatentLoopMixer::Gdp(gdp), DeviceLatentLoopLayerState::Gdp(visits)) => {
+                    std::mem::swap(&mut gdp.visits, visits);
+                }
+                (
+                    DeviceLatentLoopMixer::FullAttn(attn),
+                    DeviceLatentLoopLayerState::FullAttn(slots),
+                ) => {
+                    std::mem::swap(&mut attn.kv_slots, slots);
+                }
+                _ => {}
+            }
+        }
     }
 
     pub(super) fn checkpoint_async(
@@ -2827,108 +3046,9 @@ impl DeviceModel {
         let n = tokens.len();
         let hidden = self.dims.hidden;
         let start_pos = self.pos;
-
-        let mut host_rows = vec![0.0f32; n * hidden];
-        let mut row_tmp = std::mem::take(&mut self.host_token_row);
-        let embed_mul = if self.embedding_multiplier == 0.0 {
-            1.0
-        } else {
-            self.embedding_multiplier
-        };
-        let total_scale = embed_mul * self.mu_p_scale;
-        let embed_res = (|| -> Result<(), DeviceError> {
-            for (r, &tok) in tokens.iter().enumerate() {
-                host_embedding_row(&self.embedding, tok, &mut row_tmp)?;
-                let dst = &mut host_rows[r * hidden..(r + 1) * hidden];
-                dst.copy_from_slice(&row_tmp[..hidden]);
-                if total_scale != 1.0 {
-                    for v in dst.iter_mut() {
-                        *v *= total_scale;
-                    }
-                }
-            }
-            Ok(())
-        })();
-        self.host_token_row = row_tmp;
-        embed_res?;
-        batch.x.upload_f32_at(&self.cuda, 0, &host_rows)?;
-
-        let gemm = Gemm::new(&self.cuda, &self.blas, self.mma_terms);
-        let ll = self
-            .latent_loop
-            .as_deref_mut()
-            .ok_or_else(|| unsupported("missing latent-loop device state"))?;
-        let n_in = ll.cfg.n_input_layers;
-        let rec_end = n_in + ll.cfg.n_recurrent_layers;
-        let passes = ll.passes;
         let eps = self.rms_epsilon;
-
-        for layer in &mut ll.layers[..n_in] {
-            run_latent_loop_layer_batch(&gemm, layer, 0, 0, start_pos, n, hidden, eps, batch)?;
-        }
-        copy_d2d(&self.cuda, &batch.input_h, 0, &batch.x, 0, n * hidden)?;
-        copy_d2d(&self.cuda, &batch.state, 0, &batch.x, 0, n * hidden)?;
-
-        for t in 0..passes {
-            add2(
-                &self.cuda,
-                &mut batch.loop_input,
-                &batch.state,
-                &batch.input_h,
-                n * hidden,
-            )?;
-            if t == 0 {
-                copy_d2d(&self.cuda, &batch.x, 0, &batch.loop_input, 0, n * hidden)?;
-            } else {
-                let seam = &ll.seams[t];
-                let film = match (&seam.entry_scale, &seam.entry_shift) {
-                    (Some(sc), Some(sh)) => Some((sc, sh)),
-                    _ => None,
-                };
-                let mix = seam.input_mix.as_ref().map(|m| (m, &batch.input_h));
-                rmsnorm_film(
-                    &self.cuda,
-                    &mut batch.x,
-                    &batch.loop_input,
-                    &ll.seam_entry_norm,
-                    film,
-                    mix,
-                    eps,
-                    n,
-                    hidden,
-                )?;
-            }
-
-            for layer in &mut ll.layers[n_in..rec_end] {
-                run_latent_loop_layer_batch(&gemm, layer, t, t, start_pos, n, hidden, eps, batch)?;
-            }
-
-            gemm.project(
-                Op::MessageGate,
-                &mut batch.gemm,
-                &ll.state_proj,
-                &batch.loop_input,
-                &mut batch.state_proj_out,
-                n,
-            )?;
-            loop_state_update_exit(
-                &self.cuda,
-                &mut batch.state,
-                &batch.x,
-                &batch.state_proj_out,
-                &ll.state_proj_bias,
-                &ll.base_alpha_sp,
-                &ll.seams[t].exit_gate,
-                n,
-                hidden,
-            )?;
-        }
-
-        copy_d2d(&self.cuda, &batch.x, 0, &batch.state, 0, n * hidden)?;
-        for layer in &mut ll.layers[rec_end..] {
-            run_latent_loop_layer_batch(&gemm, layer, 0, 0, start_pos, n, hidden, eps, batch)?;
-        }
-
+        self.upload_latent_loop_tokens(tokens, &mut batch.x)?;
+        self.run_latent_loop_layers_batch(batch, LatentLoopBatchTarget::Prefill { start_pos }, n)?;
         self.pos += n;
         if !compute_logits {
             return Ok(Vec::new());
@@ -2969,15 +3089,300 @@ impl DeviceModel {
             .download(&self.cuda, &mut self.scratch.host_logits)?;
         Ok(self.scratch.host_logits[..self.vocab_size()].to_vec())
     }
+
+    pub(super) fn step_batch_latent_loop(
+        &mut self,
+        seqs: &mut [&mut DeviceSequenceState],
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>, DeviceError> {
+        let n = tokens.len();
+        let hidden = self.dims.hidden;
+        let vocab = self.output.rows;
+        let keep_vocab = self.output_vocab_len();
+        let eps = self.rms_epsilon;
+
+        let mut decode_cache = {
+            let need_alloc = self
+                .latent_loop
+                .as_deref()
+                .and_then(|ll| ll.decode_batch.as_deref())
+                .is_none_or(|cache| cache.cap < n);
+            if need_alloc {
+                let cap = n.next_power_of_two().max(4);
+                let ll_ref = self
+                    .latent_loop
+                    .as_deref()
+                    .ok_or_else(|| unsupported("missing latent-loop device state"))?;
+                let batch = LatentLoopBatch::new(&self.cuda, self, ll_ref, cap)?;
+                let logits = self.cuda.alloc_f32(cap * vocab)?;
+                Box::new(LatentLoopDecodeCache { cap, batch, logits })
+            } else {
+                self.latent_loop
+                    .as_deref_mut()
+                    .and_then(|ll| ll.decode_batch.take())
+                    .expect("latent-loop decode batch cache")
+            }
+        };
+
+        let _stage = StageGuard::new(&self.cuda, Stage::Decode, n);
+        let run_res = (|| -> Result<Vec<Vec<f32>>, DeviceError> {
+            self.upload_latent_loop_tokens(tokens, &mut decode_cache.batch.x)?;
+            self.run_latent_loop_layers_batch(
+                &mut decode_cache.batch,
+                LatentLoopBatchTarget::Decode { seqs },
+                n,
+            )?;
+            let output_norm = self
+                .head_input
+                .norm()
+                .ok_or_else(|| shape("output_norm", "latent_loop requires a single output norm"))?;
+            rmsnorm_rows(
+                &self.cuda,
+                &mut decode_cache.batch.y,
+                &decode_cache.batch.x,
+                output_norm,
+                eps,
+                hidden,
+                n,
+            )?;
+            let gemm = Gemm::new(&self.cuda, &self.blas, self.mma_terms);
+            gemm.project(
+                Op::LmHead,
+                &mut decode_cache.batch.gemm,
+                &self.output,
+                &decode_cache.batch.y,
+                &mut decode_cache.logits,
+                n,
+            )?;
+            let total_elems = n * vocab;
+            let lm_scale = branch_scale(self.lm_head_multiplier);
+            if lm_scale != 1.0 {
+                scale_f32_in_place_n(&self.cuda, &mut decode_cache.logits, lm_scale, total_elems)?;
+            }
+            if self.final_logit_softcap > 0.0 {
+                logit_softcap_n(
+                    &self.cuda,
+                    &mut decode_cache.logits,
+                    self.final_logit_softcap,
+                    total_elems,
+                )?;
+            }
+            let mut flat = vec![0.0f32; (n - 1) * vocab + keep_vocab];
+            decode_cache
+                .logits
+                .download_f32_prefix(&self.cuda, &mut flat)?;
+            let mut rows = Vec::with_capacity(n);
+            for r in 0..n {
+                let base = r * vocab;
+                rows.push(flat[base..base + keep_vocab].to_vec());
+            }
+            Ok(rows)
+        })();
+        if let Some(ll) = self.latent_loop.as_deref_mut() {
+            ll.decode_batch = Some(decode_cache);
+        }
+        if run_res.is_err() {
+            let _ = self.cuda.synchronize();
+        }
+        let logits = run_res?;
+        for seq in seqs.iter_mut() {
+            seq.pos += 1;
+        }
+        Ok(logits)
+    }
+
+    fn upload_latent_loop_tokens(
+        &mut self,
+        tokens: &[u32],
+        dst: &mut DeviceBuffer,
+    ) -> Result<(), DeviceError> {
+        let n = tokens.len();
+        let hidden = self.dims.hidden;
+        let mut host_rows = vec![0.0f32; n * hidden];
+        let mut row_tmp = std::mem::take(&mut self.host_token_row);
+        let embed_mul = if self.embedding_multiplier == 0.0 {
+            1.0
+        } else {
+            self.embedding_multiplier
+        };
+        let total_scale = embed_mul * self.mu_p_scale;
+        let embed_res = (|| -> Result<(), DeviceError> {
+            for (r, &tok) in tokens.iter().enumerate() {
+                host_embedding_row(&self.embedding, tok, &mut row_tmp)?;
+                let row = &mut host_rows[r * hidden..(r + 1) * hidden];
+                row.copy_from_slice(&row_tmp[..hidden]);
+                if total_scale != 1.0 {
+                    for v in row.iter_mut() {
+                        *v *= total_scale;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        self.host_token_row = row_tmp;
+        embed_res?;
+        dst.upload_f32_at(&self.cuda, 0, &host_rows)?;
+        Ok(())
+    }
+
+    fn run_latent_loop_layers_batch(
+        &mut self,
+        batch: &mut LatentLoopBatch,
+        mut target: LatentLoopBatchTarget<'_, '_>,
+        n: usize,
+    ) -> Result<(), DeviceError> {
+        let hidden = self.dims.hidden;
+        let eps = self.rms_epsilon;
+        let gemm = Gemm::new(&self.cuda, &self.blas, self.mma_terms);
+        let ll = self
+            .latent_loop
+            .as_deref_mut()
+            .ok_or_else(|| unsupported("missing latent-loop device state"))?;
+        let n_in = ll.cfg.n_input_layers;
+        let rec_end = n_in + ll.cfg.n_recurrent_layers;
+        let passes = ll.passes;
+        let kv_mode = ll.cfg.kv_mode;
+
+        for (layer_idx, layer) in ll.layers[..n_in].iter_mut().enumerate() {
+            run_latent_loop_layer_batch(
+                &gemm,
+                layer,
+                layer_idx,
+                0,
+                0,
+                kv_mode,
+                target.reborrow(),
+                &mut self.scratch.attn_splits,
+                n,
+                hidden,
+                eps,
+                batch,
+            )?;
+        }
+        copy_d2d(&self.cuda, &batch.input_h, 0, &batch.x, 0, n * hidden)?;
+        copy_d2d(&self.cuda, &batch.state, 0, &batch.x, 0, n * hidden)?;
+
+        for t in 0..passes {
+            add2(
+                &self.cuda,
+                &mut batch.loop_input,
+                &batch.state,
+                &batch.input_h,
+                n * hidden,
+            )?;
+            if t == 0 {
+                copy_d2d(&self.cuda, &batch.x, 0, &batch.loop_input, 0, n * hidden)?;
+            } else {
+                let seam = &ll.seams[t];
+                let film = match (&seam.entry_scale, &seam.entry_shift) {
+                    (Some(sc), Some(sh)) => Some((sc, sh)),
+                    _ => None,
+                };
+                let mix = seam.input_mix.as_ref().map(|m| (m, &batch.input_h));
+                rmsnorm_film(
+                    &self.cuda,
+                    &mut batch.x,
+                    &batch.loop_input,
+                    &ll.seam_entry_norm,
+                    film,
+                    mix,
+                    eps,
+                    n,
+                    hidden,
+                )?;
+            }
+
+            for (offset, layer) in ll.layers[n_in..rec_end].iter_mut().enumerate() {
+                let layer_idx = n_in + offset;
+                run_latent_loop_layer_batch(
+                    &gemm,
+                    layer,
+                    layer_idx,
+                    t,
+                    t,
+                    kv_mode,
+                    target.reborrow(),
+                    &mut self.scratch.attn_splits,
+                    n,
+                    hidden,
+                    eps,
+                    batch,
+                )?;
+            }
+
+            gemm.project(
+                Op::MessageGate,
+                &mut batch.gemm,
+                &ll.state_proj,
+                &batch.loop_input,
+                &mut batch.state_proj_out,
+                n,
+            )?;
+            loop_state_update_exit(
+                &self.cuda,
+                &mut batch.state,
+                &batch.x,
+                &batch.state_proj_out,
+                &ll.state_proj_bias,
+                &ll.base_alpha_sp,
+                &ll.seams[t].exit_gate,
+                n,
+                hidden,
+            )?;
+        }
+
+        copy_d2d(&self.cuda, &batch.x, 0, &batch.state, 0, n * hidden)?;
+        for (offset, layer) in ll.layers[rec_end..].iter_mut().enumerate() {
+            let layer_idx = rec_end + offset;
+            run_latent_loop_layer_batch(
+                &gemm,
+                layer,
+                layer_idx,
+                0,
+                0,
+                kv_mode,
+                target.reborrow(),
+                &mut self.scratch.attn_splits,
+                n,
+                hidden,
+                eps,
+                batch,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+enum LatentLoopBatchTarget<'a, 'b> {
+    Prefill {
+        start_pos: usize,
+    },
+    Decode {
+        seqs: &'a mut [&'b mut DeviceSequenceState],
+    },
+}
+
+impl<'b> LatentLoopBatchTarget<'_, 'b> {
+    fn reborrow(&mut self) -> LatentLoopBatchTarget<'_, 'b> {
+        match self {
+            Self::Prefill { start_pos } => LatentLoopBatchTarget::Prefill {
+                start_pos: *start_pos,
+            },
+            Self::Decode { seqs } => LatentLoopBatchTarget::Decode { seqs },
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_latent_loop_layer_batch(
     gemm: &Gemm<'_>,
     layer: &mut DeviceLatentLoopLayer,
+    layer_idx: usize,
     cond_slot: usize,
     visit_slot: usize,
-    start_pos: usize,
+    kv_mode: LoopKvMode,
+    mut target: LatentLoopBatchTarget<'_, '_>,
+    attn_splits: &mut AttentionSplits,
     n: usize,
     hidden: usize,
     eps: f32,
@@ -3085,39 +3490,91 @@ fn run_latent_loop_layer_batch(
                 n,
             )?;
 
-            let visit = &mut gdp.visits[visit_slot];
-            deltanet_conv_silu_batch(
-                cuda,
-                &batch.gdp_mixed,
-                &gdp.conv_kernel,
-                &mut visit.conv_state,
-                &mut batch.gdp_conv,
-                n,
-                gdp.conv_dim,
-                gdp.conv_klen,
-            )?;
-
             let scale = (1.0f64 / (gdp.head_key_dim as f64).sqrt()) as f32;
             let qkv_order = gdp.channel_order == GdpChannelOrder::Qkv;
-            gdp_recurrent(
-                cuda,
-                &mut visit.ssm_state,
-                &batch.gdp_conv,
-                &gdp.a_log,
-                &batch.gdp_a,
-                &batch.gdp_b,
-                &gdp.dt_bias,
-                &mut batch.gdp_out,
-                scale,
-                gdp.l2_eps,
-                n,
-                gdp.head_key_dim,
-                gdp.head_value_dim,
-                gdp.num_value_heads,
-                gdp.num_key_heads,
-                gdp.num_householder,
-                qkv_order,
-            )?;
+            match &mut target {
+                LatentLoopBatchTarget::Prefill { .. } => {
+                    let visit = &mut gdp.visits[visit_slot];
+                    deltanet_conv_silu_batch(
+                        cuda,
+                        &batch.gdp_mixed,
+                        &gdp.conv_kernel,
+                        &mut visit.conv_state,
+                        &mut batch.gdp_conv,
+                        n,
+                        gdp.conv_dim,
+                        gdp.conv_klen,
+                    )?;
+                    gdp_recurrent(
+                        cuda,
+                        &mut visit.ssm_state,
+                        &batch.gdp_conv,
+                        &gdp.a_log,
+                        &batch.gdp_a,
+                        &batch.gdp_b,
+                        &gdp.dt_bias,
+                        &mut batch.gdp_out,
+                        scale,
+                        gdp.l2_eps,
+                        n,
+                        gdp.head_key_dim,
+                        gdp.head_value_dim,
+                        gdp.num_value_heads,
+                        gdp.num_key_heads,
+                        gdp.num_householder,
+                        qkv_order,
+                    )?;
+                }
+                LatentLoopBatchTarget::Decode { seqs } => {
+                    for (row, seq) in seqs.iter_mut().enumerate() {
+                        let seq_ll = seq
+                            .latent_loop
+                            .as_mut()
+                            .ok_or_else(|| shape("step_batch", "missing latent-loop state"))?;
+                        let DeviceLatentLoopLayerState::Gdp(visits) = &mut seq_ll.layers[layer_idx]
+                        else {
+                            return Err(shape("step_batch", "expected latent-loop GDP state"));
+                        };
+                        let visit = &mut visits[visit_slot];
+                        let mixed_row = batch.gdp_mixed.view(row * gdp.conv_dim, gdp.conv_dim)?;
+                        let mut conv_row = batch.gdp_conv.view(row * gdp.conv_dim, gdp.conv_dim)?;
+                        let a_row = batch
+                            .gdp_a
+                            .view(row * gdp.num_value_heads, gdp.num_value_heads)?;
+                        let b_row = batch.gdp_b.view(row * gdp.b_dim, gdp.b_dim)?;
+                        let mut out_row = batch.gdp_out.view(row * gdp.v_dim, gdp.v_dim)?;
+                        deltanet_conv_silu_batch(
+                            cuda,
+                            &mixed_row,
+                            &gdp.conv_kernel,
+                            &mut visit.conv_state,
+                            &mut conv_row,
+                            1,
+                            gdp.conv_dim,
+                            gdp.conv_klen,
+                        )?;
+                        gdp_recurrent(
+                            cuda,
+                            &mut visit.ssm_state,
+                            &conv_row,
+                            &gdp.a_log,
+                            &a_row,
+                            &b_row,
+                            &gdp.dt_bias,
+                            &mut out_row,
+                            scale,
+                            gdp.l2_eps,
+                            1,
+                            gdp.head_key_dim,
+                            gdp.head_value_dim,
+                            gdp.num_value_heads,
+                            gdp.num_key_heads,
+                            gdp.num_householder,
+                            qkv_order,
+                        )?;
+                    }
+                }
+            }
 
             let group_size = gdp.v_dim / gdp.num_key_heads;
             group_rmsnorm_gated_in_place(
@@ -3167,259 +3624,398 @@ fn run_latent_loop_layer_batch(
                 n,
             )?;
 
-            if let Some(inv_freq) = &attn.rope_inv_freq {
-                let start_i32 = i32::try_from(start_pos)
-                    .map_err(|_| shape("rope_pos", format!("start_pos {start_pos} exceeds i32")))?;
-                apply_rope_rows(
-                    cuda,
-                    &mut batch.q,
-                    inv_freq,
-                    start_i32,
-                    attn.rope_scale,
-                    attn.head_dim,
-                    attn.rope_half,
-                    attn.head_count,
-                    n,
-                )?;
-                apply_rope_rows(
-                    cuda,
-                    &mut batch.k,
-                    inv_freq,
-                    start_i32,
-                    attn.rope_scale,
-                    attn.head_dim,
-                    attn.rope_half,
-                    attn.kv_heads,
-                    n,
-                )?;
-            }
+            match &mut target {
+                LatentLoopBatchTarget::Decode { seqs } => {
+                    let kv_slot = match kv_mode {
+                        LoopKvMode::LastLoop => 0,
+                        LoopKvMode::PerLoop => visit_slot,
+                    };
+                    for (row, seq) in seqs.iter_mut().enumerate() {
+                        let pos = seq.pos;
+                        let mut q_row = batch.q.view(row * attn.q_dim, attn.q_dim)?;
+                        let mut k_row = batch.k.view(row * attn.kv_stride, attn.kv_stride)?;
+                        let v_row = batch.v.view(row * attn.kv_stride, attn.kv_stride)?;
+                        let mut out_row = batch.attn_out.view(row * attn.q_dim, attn.q_dim)?;
+                        if let Some(inv_freq) = &attn.rope_inv_freq {
+                            let pos_i32 = i32::try_from(pos)
+                                .map_err(|_| shape("rope_pos", format!("pos {pos} exceeds i32")))?;
+                            apply_rope_pair(
+                                cuda,
+                                &mut q_row,
+                                &mut k_row,
+                                inv_freq,
+                                pos_i32,
+                                attn.rope_scale,
+                                attn.head_dim,
+                                attn.rope_half,
+                                attn.head_count,
+                                attn.kv_heads,
+                            )?;
+                        }
+                        let seq_ll = seq
+                            .latent_loop
+                            .as_mut()
+                            .ok_or_else(|| shape("step_batch", "missing latent-loop state"))?;
+                        let DeviceLatentLoopLayerState::FullAttn(slots) =
+                            &mut seq_ll.layers[layer_idx]
+                        else {
+                            return Err(shape("step_batch", "expected latent-loop FullAttn state"));
+                        };
+                        let cache = &mut slots[kv_slot];
+                        let is_fp4 = matches!(cache.storage, DeviceKvStorage::Fp4 { .. });
+                        match &mut cache.storage {
+                            DeviceKvStorage::F16 { k, v } => {
+                                store_kv_pairs_f16(
+                                    cuda,
+                                    k,
+                                    v,
+                                    &k_row,
+                                    &v_row,
+                                    pos,
+                                    attn.kv_stride,
+                                )?;
+                            }
+                            DeviceKvStorage::Q8 {
+                                k,
+                                k_scales,
+                                v,
+                                v_scales,
+                                blocks_per_row,
+                            } => {
+                                store_kv_pairs_q8_row_broadcast(
+                                    cuda,
+                                    k,
+                                    k_scales,
+                                    v,
+                                    v_scales,
+                                    &k_row,
+                                    &v_row,
+                                    pos,
+                                    attn.kv_stride,
+                                    *blocks_per_row,
+                                )?;
+                            }
+                            DeviceKvStorage::Fp4 {
+                                k,
+                                k_scales,
+                                v,
+                                v_scales,
+                                ..
+                            } => {
+                                store_kv_pairs_fp4(
+                                    cuda,
+                                    k,
+                                    k_scales,
+                                    v,
+                                    v_scales,
+                                    &k_row,
+                                    &v_row,
+                                    Some((&mut q_row, attn.head_count)),
+                                    pos,
+                                    attn.kv_heads,
+                                    attn.head_dim,
+                                    attn.kv_stride,
+                                )?;
+                            }
+                            DeviceKvStorage::Specache(_) => {
+                                return Err(unsupported(
+                                    "latent-looped decoder does not support SpeCache",
+                                ));
+                            }
+                        }
+                        attend_kv_storage(
+                            cuda,
+                            &q_row,
+                            &mut out_row,
+                            attn_splits,
+                            &cache.storage,
+                            pos,
+                            0,
+                            None,
+                            attn.kv_stride,
+                            attn.head_dim,
+                            attn.head_count,
+                            attn.kv_heads,
+                            cache.cache_len,
+                            false,
+                            attn.scale,
+                            0.0,
+                        )?;
+                        if is_fp4 {
+                            hadamard_heads(
+                                cuda,
+                                &mut out_row,
+                                attn.head_count,
+                                attn.head_dim,
+                                false,
+                            )?;
+                        }
+                    }
+                }
+                LatentLoopBatchTarget::Prefill { start_pos } => {
+                    let start_pos = *start_pos;
+                    if let Some(inv_freq) = &attn.rope_inv_freq {
+                        let start_i32 = i32::try_from(start_pos).map_err(|_| {
+                            shape("rope_pos", format!("start_pos {start_pos} exceeds i32"))
+                        })?;
+                        apply_rope_rows(
+                            cuda,
+                            &mut batch.q,
+                            inv_freq,
+                            start_i32,
+                            attn.rope_scale,
+                            attn.head_dim,
+                            attn.rope_half,
+                            attn.head_count,
+                            n,
+                        )?;
+                        apply_rope_rows(
+                            cuda,
+                            &mut batch.k,
+                            inv_freq,
+                            start_i32,
+                            attn.rope_scale,
+                            attn.head_dim,
+                            attn.rope_half,
+                            attn.kv_heads,
+                            n,
+                        )?;
+                    }
 
-            let cache = &mut attn.kv_slots[visit_slot];
-            let tiled = batch.tiled
-                && start_pos + n <= cache.cache_len
-                && attention_prefill_f16_supported(
-                    cuda,
-                    attn.head_dim,
-                    attn.head_count,
-                    attn.kv_heads,
-                )?;
-            match &mut cache.storage {
-                DeviceKvStorage::F16 { k, v } => {
-                    store_kv_f16_rows(
-                        cuda,
-                        k,
-                        v,
-                        &batch.k,
-                        &batch.v,
-                        start_pos,
-                        0,
-                        n,
-                        attn.kv_stride,
-                        cache.cache_len,
-                    )?;
-                    if tiled {
-                        attention_prefill_f16(
+                    let cache = &mut attn.kv_slots[visit_slot];
+                    let tiled = batch.tiled
+                        && start_pos + n <= cache.cache_len
+                        && attention_prefill_f16_supported(
                             cuda,
-                            &batch.q,
-                            Some(&batch.k),
-                            Some(&batch.v),
-                            k,
-                            v,
-                            &mut batch.attn_out,
-                            n,
-                            start_pos,
-                            attn.kv_stride,
                             attn.head_dim,
                             attn.head_count,
                             attn.kv_heads,
-                            cache.cache_len,
-                            attn.scale,
-                            0.0,
-                            0,
-                            PrefillBias::default(),
                         )?;
-                    } else {
-                        attention_batch_mixed_biased(
-                            cuda,
-                            &batch.q,
-                            &mut batch.attn_out,
-                            Some(k),
-                            Some(v),
-                            None,
-                            None,
-                            None,
-                            None,
-                            false,
-                            false,
-                            n,
-                            start_pos,
-                            attn.kv_stride,
-                            attn.head_dim,
-                            attn.head_count,
-                            attn.kv_heads,
-                            cache.cache_len,
-                            0,
-                            attn.scale,
-                            0.0,
-                            0,
-                            false,
-                            AttentionBiasInputs::default(),
-                        )?;
-                    }
-                }
-                DeviceKvStorage::Q8 {
-                    k,
-                    k_scales,
-                    v,
-                    v_scales,
-                    blocks_per_row,
-                } => {
-                    store_kv_q8_rows(
-                        cuda,
-                        k,
-                        k_scales,
-                        v,
-                        v_scales,
-                        &batch.k,
-                        &batch.v,
-                        start_pos,
-                        0,
-                        n,
-                        attn.kv_stride,
-                        *blocks_per_row,
-                        cache.cache_len,
-                    )?;
-                    if tiled {
-                        attention_prefill_q8(
-                            cuda,
-                            &batch.q,
+                    match &mut cache.storage {
+                        DeviceKvStorage::F16 { k, v } => {
+                            store_kv_f16_rows(
+                                cuda,
+                                k,
+                                v,
+                                &batch.k,
+                                &batch.v,
+                                start_pos,
+                                0,
+                                n,
+                                attn.kv_stride,
+                                cache.cache_len,
+                            )?;
+                            if tiled {
+                                attention_prefill_f16(
+                                    cuda,
+                                    &batch.q,
+                                    Some(&batch.k),
+                                    Some(&batch.v),
+                                    k,
+                                    v,
+                                    &mut batch.attn_out,
+                                    n,
+                                    start_pos,
+                                    attn.kv_stride,
+                                    attn.head_dim,
+                                    attn.head_count,
+                                    attn.kv_heads,
+                                    cache.cache_len,
+                                    attn.scale,
+                                    0.0,
+                                    0,
+                                    PrefillBias::default(),
+                                )?;
+                            } else {
+                                attention_batch_mixed_biased(
+                                    cuda,
+                                    &batch.q,
+                                    &mut batch.attn_out,
+                                    Some(k),
+                                    Some(v),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    false,
+                                    false,
+                                    n,
+                                    start_pos,
+                                    attn.kv_stride,
+                                    attn.head_dim,
+                                    attn.head_count,
+                                    attn.kv_heads,
+                                    cache.cache_len,
+                                    0,
+                                    attn.scale,
+                                    0.0,
+                                    0,
+                                    false,
+                                    AttentionBiasInputs::default(),
+                                )?;
+                            }
+                        }
+                        DeviceKvStorage::Q8 {
                             k,
-                            v,
                             k_scales,
-                            v_scales,
-                            &mut batch.attn_out,
-                            n,
-                            start_pos,
-                            attn.kv_stride,
-                            attn.head_dim,
-                            attn.head_count,
-                            attn.kv_heads,
-                            cache.cache_len,
-                            *blocks_per_row,
-                            attn.scale,
-                            0.0,
-                            0,
-                            PrefillBias::default(),
-                        )?;
-                    } else {
-                        attention_batch_mixed_biased(
-                            cuda,
-                            &batch.q,
-                            &mut batch.attn_out,
-                            None,
-                            None,
-                            Some(k),
-                            Some(v),
-                            Some(k_scales),
-                            Some(v_scales),
-                            true,
-                            true,
-                            n,
-                            start_pos,
-                            attn.kv_stride,
-                            attn.head_dim,
-                            attn.head_count,
-                            attn.kv_heads,
-                            cache.cache_len,
-                            *blocks_per_row,
-                            attn.scale,
-                            0.0,
-                            0,
-                            false,
-                            AttentionBiasInputs::default(),
-                        )?;
-                    }
-                }
-                DeviceKvStorage::Fp4 {
-                    k,
-                    k_scales,
-                    v,
-                    v_scales,
-                    ..
-                } => {
-                    hadamard_heads(cuda, &mut batch.q, n * attn.head_count, attn.head_dim, true)?;
-                    store_kv_fp4_rows(
-                        cuda,
-                        k,
-                        k_scales,
-                        v,
-                        v_scales,
-                        &batch.k,
-                        &batch.v,
-                        start_pos,
-                        0,
-                        n,
-                        attn.kv_heads,
-                        attn.head_dim,
-                        attn.kv_stride,
-                        cache.cache_len,
-                    )?;
-                    if tiled {
-                        attention_prefill_fp4(
-                            cuda,
-                            &batch.q,
-                            k,
                             v,
-                            k_scales,
                             v_scales,
-                            &mut batch.attn_out,
-                            n,
-                            start_pos,
-                            attn.kv_stride,
-                            attn.head_dim,
-                            attn.head_count,
-                            attn.kv_heads,
-                            cache.cache_len,
-                            attn.scale,
-                            0.0,
-                            0,
-                            PrefillBias::default(),
-                        )?;
-                    } else {
-                        attention_batch_fp4_biased(
-                            cuda,
-                            &batch.q,
-                            &mut batch.attn_out,
+                            blocks_per_row,
+                        } => {
+                            store_kv_q8_rows(
+                                cuda,
+                                k,
+                                k_scales,
+                                v,
+                                v_scales,
+                                &batch.k,
+                                &batch.v,
+                                start_pos,
+                                0,
+                                n,
+                                attn.kv_stride,
+                                *blocks_per_row,
+                                cache.cache_len,
+                            )?;
+                            if tiled {
+                                attention_prefill_q8(
+                                    cuda,
+                                    &batch.q,
+                                    k,
+                                    v,
+                                    k_scales,
+                                    v_scales,
+                                    &mut batch.attn_out,
+                                    n,
+                                    start_pos,
+                                    attn.kv_stride,
+                                    attn.head_dim,
+                                    attn.head_count,
+                                    attn.kv_heads,
+                                    cache.cache_len,
+                                    *blocks_per_row,
+                                    attn.scale,
+                                    0.0,
+                                    0,
+                                    PrefillBias::default(),
+                                )?;
+                            } else {
+                                attention_batch_mixed_biased(
+                                    cuda,
+                                    &batch.q,
+                                    &mut batch.attn_out,
+                                    None,
+                                    None,
+                                    Some(k),
+                                    Some(v),
+                                    Some(k_scales),
+                                    Some(v_scales),
+                                    true,
+                                    true,
+                                    n,
+                                    start_pos,
+                                    attn.kv_stride,
+                                    attn.head_dim,
+                                    attn.head_count,
+                                    attn.kv_heads,
+                                    cache.cache_len,
+                                    *blocks_per_row,
+                                    attn.scale,
+                                    0.0,
+                                    0,
+                                    false,
+                                    AttentionBiasInputs::default(),
+                                )?;
+                            }
+                        }
+                        DeviceKvStorage::Fp4 {
                             k,
-                            v,
                             k_scales,
+                            v,
                             v_scales,
-                            n,
-                            start_pos,
-                            attn.kv_stride,
-                            attn.head_dim,
-                            attn.head_count,
-                            attn.kv_heads,
-                            cache.cache_len,
-                            attn.scale,
-                            0.0,
-                            0,
-                            false,
-                            AttentionBiasInputs::default(),
-                        )?;
+                            ..
+                        } => {
+                            hadamard_heads(
+                                cuda,
+                                &mut batch.q,
+                                n * attn.head_count,
+                                attn.head_dim,
+                                true,
+                            )?;
+                            store_kv_fp4_rows(
+                                cuda,
+                                k,
+                                k_scales,
+                                v,
+                                v_scales,
+                                &batch.k,
+                                &batch.v,
+                                start_pos,
+                                0,
+                                n,
+                                attn.kv_heads,
+                                attn.head_dim,
+                                attn.kv_stride,
+                                cache.cache_len,
+                            )?;
+                            if tiled {
+                                attention_prefill_fp4(
+                                    cuda,
+                                    &batch.q,
+                                    k,
+                                    v,
+                                    k_scales,
+                                    v_scales,
+                                    &mut batch.attn_out,
+                                    n,
+                                    start_pos,
+                                    attn.kv_stride,
+                                    attn.head_dim,
+                                    attn.head_count,
+                                    attn.kv_heads,
+                                    cache.cache_len,
+                                    attn.scale,
+                                    0.0,
+                                    0,
+                                    PrefillBias::default(),
+                                )?;
+                            } else {
+                                attention_batch_fp4_biased(
+                                    cuda,
+                                    &batch.q,
+                                    &mut batch.attn_out,
+                                    k,
+                                    v,
+                                    k_scales,
+                                    v_scales,
+                                    n,
+                                    start_pos,
+                                    attn.kv_stride,
+                                    attn.head_dim,
+                                    attn.head_count,
+                                    attn.kv_heads,
+                                    cache.cache_len,
+                                    attn.scale,
+                                    0.0,
+                                    0,
+                                    false,
+                                    AttentionBiasInputs::default(),
+                                )?;
+                            }
+                            hadamard_heads(
+                                cuda,
+                                &mut batch.attn_out,
+                                n * attn.head_count,
+                                attn.head_dim,
+                                false,
+                            )?;
+                        }
+                        DeviceKvStorage::Specache(_) => {
+                            return Err(unsupported(
+                                "latent-looped decoder does not support SpeCache",
+                            ));
+                        }
                     }
-                    hadamard_heads(
-                        cuda,
-                        &mut batch.attn_out,
-                        n * attn.head_count,
-                        attn.head_dim,
-                        false,
-                    )?;
-                }
-                DeviceKvStorage::Specache(_) => {
-                    return Err(unsupported(
-                        "latent-looped decoder does not support SpeCache",
-                    ));
                 }
             }
             gemm.project(

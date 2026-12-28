@@ -115,7 +115,7 @@ fn dory2_cuda_matches_oracle_and_cpu_across_all_loop_counts_and_kv_modes() {
         for &graph_replay in &[true, false] {
             let mut gpu = load_cuda_dory2(run.num_loops, kv_mode, graph_replay, None);
             assert_eq!(gpu.layer_count(), 9);
-            assert!(!gpu.supports_continuous_batch());
+            assert!(gpu.supports_continuous_batch());
 
             let mut max_oracle_err = 0.0f32;
             let mut max_cpu_err = 0.0f32;

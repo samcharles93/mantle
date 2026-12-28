@@ -378,6 +378,8 @@ pub struct DeviceSequenceState {
     pub(super) short_conv: Vec<Option<DeviceBuffer>>,
     pub(super) delta_net: Vec<Option<DeviceDeltaNetState>>,
     pub(super) ngram: Vec<Option<DeviceNgramState>>,
+    pub(super) looped: Option<super::looped::DeviceLoopedSeqState>,
+    pub(super) latent_loop: Option<super::latent_loop::DeviceLatentLoopSeqState>,
     /// Set by [`Self::reset`] so GPU recurrent buffers are zeroed before the
     /// next prefill or decode step without requiring `&Cuda` in `reset()`.
     pub(super) recurrent_dirty: bool,
@@ -472,6 +474,16 @@ impl DeviceSequenceState {
             };
             ngram.push(state);
         }
+        let looped = model
+            .looped
+            .as_deref()
+            .map(|l| l.new_sequence_state(&model.cuda, model.kv_type))
+            .transpose()?;
+        let latent_loop = model
+            .latent_loop
+            .as_deref()
+            .map(|ll| ll.new_sequence_state(&model.cuda, model.kv_type))
+            .transpose()?;
         let slot_free_event = Some(model.cuda.acquire_event()?.record_on(model.cuda.stream)?);
         Ok(Self {
             pos: 0,
@@ -479,6 +491,8 @@ impl DeviceSequenceState {
             short_conv,
             delta_net,
             ngram,
+            looped,
+            latent_loop,
             recurrent_dirty: false,
             slot_free_event,
         })
@@ -493,7 +507,12 @@ impl DeviceSequenceState {
         self.recurrent_dirty = self.short_conv.iter().any(Option::is_some)
             || self.delta_net.iter().any(Option::is_some)
             || self.ngram.iter().any(Option::is_some)
-            || self.kv.iter().flatten().any(|kv| kv.qsa_tail.is_some());
+            || self.kv.iter().flatten().any(|kv| kv.qsa_tail.is_some())
+            || self.looped.as_ref().is_some_and(|l| l.has_recurrent())
+            || self
+                .latent_loop
+                .as_ref()
+                .is_some_and(|ll| ll.has_recurrent());
     }
 
     /// Waits for any park that was still reading this recycled slot to finish.
@@ -532,6 +551,12 @@ impl DeviceSequenceState {
         for state in self.ngram.iter_mut().flatten() {
             state.history.fill(state.eos_token);
             zero_f32_async(cuda, &mut state.conv_state)?;
+        }
+        if let Some(looped) = &mut self.looped {
+            looped.reset_recurrent(cuda)?;
+        }
+        if let Some(ll) = &mut self.latent_loop {
+            ll.reset_recurrent(cuda)?;
         }
         self.recurrent_dirty = false;
         Ok(())

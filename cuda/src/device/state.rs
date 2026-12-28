@@ -1495,8 +1495,19 @@ impl DeviceModel {
                 return Err(shape(op, format!("layer {i}: n-gram slot mismatch")));
             }
         }
+        match (self.looped.as_deref(), seq.looped.as_ref()) {
+            (Some(looped), Some(seq_looped)) => looped.validate_sequence_state(op, seq_looped)?,
+            (None, None) => {}
+            _ => return Err(shape(op, "looped sequence state mismatch")),
+        }
+        match (self.latent_loop.as_deref(), seq.latent_loop.as_ref()) {
+            (Some(ll), Some(seq_ll)) => ll.validate_sequence_state(op, seq_ll)?,
+            (None, None) => {}
+            _ => return Err(shape(op, "latent-loop sequence state mismatch")),
+        }
         Ok(())
     }
+
     fn walk_park_layout(
         &self,
         seq: &DeviceSequenceState,
@@ -1526,63 +1537,7 @@ impl DeviceModel {
             let Some(seq_kv) = slot else {
                 continue;
             };
-            let rows = seq_kv.live_rows(seq.pos);
-            match &seq_kv.storage {
-                DeviceKvStorage::F16 { k, v } => {
-                    let elems = rows
-                        .checked_mul(seq_kv.kv_stride)
-                        .ok_or_else(|| shape("park_sequence", "KV row count overflow"))?;
-                    let bytes = elems
-                        .checked_mul(2)
-                        .ok_or_else(|| shape("park_sequence", "KV byte count overflow"))?;
-                    push(k, bytes)?;
-                    push(v, bytes)?;
-                }
-                DeviceKvStorage::Q8 {
-                    k,
-                    k_scales,
-                    v,
-                    v_scales,
-                    blocks_per_row,
-                } => {
-                    let elems = rows
-                        .checked_mul(seq_kv.kv_stride)
-                        .ok_or_else(|| shape("park_sequence", "KV row count overflow"))?;
-                    let scale_elems = rows
-                        .checked_mul(*blocks_per_row)
-                        .ok_or_else(|| shape("park_sequence", "scale count overflow"))?;
-                    let scale_bytes = scale_elems
-                        .checked_mul(4)
-                        .ok_or_else(|| shape("park_sequence", "scale byte count overflow"))?;
-                    push(k, elems)?;
-                    push(k_scales, scale_bytes)?;
-                    push(v, elems)?;
-                    push(v_scales, scale_bytes)?;
-                }
-                DeviceKvStorage::Fp4 {
-                    k,
-                    k_scales,
-                    v,
-                    v_scales,
-                    groups_per_row,
-                } => {
-                    let packed_bytes = rows
-                        .checked_mul(seq_kv.kv_stride / 2)
-                        .ok_or_else(|| shape("park_sequence", "FP4 KV byte count overflow"))?;
-                    let scale_bytes = rows
-                        .checked_mul(*groups_per_row)
-                        .ok_or_else(|| shape("park_sequence", "FP4 scale byte count overflow"))?;
-                    push(k, packed_bytes)?;
-                    push(k_scales, scale_bytes)?;
-                    push(v, packed_bytes)?;
-                    push(v_scales, scale_bytes)?;
-                }
-                DeviceKvStorage::Specache(_) => {
-                    return Err(unsupported(
-                        "sequence parking is not supported when SpeCache is enabled",
-                    ));
-                }
-            }
+            push_kv_park_slices(seq_kv, seq.pos, &mut push)?;
             if let Some(tail) = &seq_kv.qsa_tail {
                 push(tail, tail.byte_len())?;
             }
@@ -1612,6 +1567,12 @@ impl DeviceModel {
                 .checked_add(ng.history.len().saturating_mul(std::mem::size_of::<i64>()))
                 .ok_or_else(|| shape("park_sequence", "n-gram history bytes overflow"))?;
             push(&ng.conv_state, ng.conv_state.byte_len())?;
+        }
+        if let Some(looped) = &seq.looped {
+            looped.walk_park_layout(seq.pos, &mut push)?;
+        }
+        if let Some(ll) = &seq.latent_loop {
+            ll.walk_park_layout(seq.pos, &mut push)?;
         }
         Ok((slices, host_only_bytes))
     }
@@ -1775,6 +1736,12 @@ impl DeviceModel {
                 });
             }
         }
+        if let Some(looped) = &target.looped {
+            looped.check_restore_context(parked.metadata.pos)?;
+        }
+        if let Some(ll) = &target.latent_loop {
+            ll.check_restore_context(parked.metadata.pos)?;
+        }
         target.wait_slot_ready_on(self.cuda.h2d_stream())?;
         target.pos = parked.metadata.pos;
         target.recurrent_dirty = parked.metadata.recurrent_dirty;
@@ -1898,6 +1865,71 @@ impl DeviceModel {
         }
     }
 }
+pub(super) fn push_kv_park_slices(
+    seq_kv: &DeviceKv,
+    pos: usize,
+    push: &mut impl FnMut(&DeviceBuffer, usize) -> Result<(), DeviceError>,
+) -> Result<(), DeviceError> {
+    let rows = seq_kv.live_rows(pos);
+    match &seq_kv.storage {
+        DeviceKvStorage::F16 { k, v } => {
+            let elems = rows
+                .checked_mul(seq_kv.kv_stride)
+                .ok_or_else(|| shape("park_sequence", "KV row count overflow"))?;
+            let bytes = elems
+                .checked_mul(2)
+                .ok_or_else(|| shape("park_sequence", "KV byte count overflow"))?;
+            push(k, bytes)?;
+            push(v, bytes)?;
+        }
+        DeviceKvStorage::Q8 {
+            k,
+            k_scales,
+            v,
+            v_scales,
+            blocks_per_row,
+        } => {
+            let elems = rows
+                .checked_mul(seq_kv.kv_stride)
+                .ok_or_else(|| shape("park_sequence", "KV row count overflow"))?;
+            let scale_elems = rows
+                .checked_mul(*blocks_per_row)
+                .ok_or_else(|| shape("park_sequence", "scale count overflow"))?;
+            let scale_bytes = scale_elems
+                .checked_mul(4)
+                .ok_or_else(|| shape("park_sequence", "scale byte count overflow"))?;
+            push(k, elems)?;
+            push(k_scales, scale_bytes)?;
+            push(v, elems)?;
+            push(v_scales, scale_bytes)?;
+        }
+        DeviceKvStorage::Fp4 {
+            k,
+            k_scales,
+            v,
+            v_scales,
+            groups_per_row,
+        } => {
+            let packed_bytes = rows
+                .checked_mul(seq_kv.kv_stride / 2)
+                .ok_or_else(|| shape("park_sequence", "FP4 KV byte count overflow"))?;
+            let scale_bytes = rows
+                .checked_mul(*groups_per_row)
+                .ok_or_else(|| shape("park_sequence", "FP4 scale byte count overflow"))?;
+            push(k, packed_bytes)?;
+            push(k_scales, scale_bytes)?;
+            push(v, packed_bytes)?;
+            push(v_scales, scale_bytes)?;
+        }
+        DeviceKvStorage::Specache(_) => {
+            return Err(unsupported(
+                "sequence parking is not supported when SpeCache is enabled",
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

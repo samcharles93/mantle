@@ -655,7 +655,11 @@ fn evaluate_all() -> Vec<Row> {
                     | Profile::ShortConv
                     | Profile::DeltaNet
                     | Profile::QsaDeltaNet
+                    | Profile::Gemma4Ple
+                    | Profile::Gemma3nPle
                     | Profile::FusedQGate
+                    | Profile::InklingLooped
+                    | Profile::Dory2Looped
             );
             let cuda_graphs = (is_decoder
                 && !matches!(

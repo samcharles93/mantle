@@ -20,17 +20,17 @@
 | `lfm3_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | `short_conv` + zero-tail RoPE (CPU & CUDA CB supported) |
 | `lfm3_vl_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | `lfm3` text backbone + vision tower |
 | `lfm3_omni_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | `lfm3` text backbone + audio/vision |
-| `inkling2_spec` | [ ] | [ ] | [ ] | [x] | [ ] | [x] | [x] | Looped driver (`inkling2_loop`) + `InklingMtpModel` |
+| `inkling2_spec` | [ ] | [ ] | [ ] | [x] | [x] | [x] | [x] | Looped driver (`inkling2_loop`) + `InklingMtpModel` |
 | `granite_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Dense attention-only |
 | `granite_moe_hybrid_spec` | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | `mamba` + MoE |
 | `gemma_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Dense attention-only |
 | `gemma3_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Sliding-window ring KV + `post_*_norm` |
 | `gemma3_conditional_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | `gemma3` text backbone + vision |
-| `gemma4_spec` | [ ] | [ ] | [ ] | [x] | [ ] | [x] | [ ] | `per_layer_input` + `parallel_moe` |
-| `gemma3n_spec` | [ ] | [ ] | [ ] | [x] | [ ] | [x] | [ ] | `per_layer_input` + `round_activations_bf16` |
+| `gemma4_spec` | [ ] | [ ] | [ ] | [x] | [x] | [x] | [ ] | `per_layer_input` + `parallel_moe` |
+| `gemma3n_spec` | [ ] | [ ] | [ ] | [x] | [x] | [x] | [ ] | `per_layer_input` + `round_activations_bf16` |
 | `afmoe_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | `fused_q_gate` + MoE |
 | `nemotron_labs_sigma_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Dense `encoder.*` backbone + diffusion head (block sampler in `diffusion`) |
 | `zaya_spec` | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | CCA + EDA top-1 skip MoE + self-speculative diffusion (`zaya_diffusion`, CPU token path) |
 | `muse_glimmer_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Sliding + full NoPE + attn gate + `post_norm_eps` + scaleless embed/QK norm + `aq4-256` |
 | `mistral5_spec` | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | Config/spec/inventory only (wide residual + GDP + DSA + latent shortcut MoE); no forward yet |
-| `dory2_spec` | [ ] | [ ] | [ ] | [x] | [ ] | [x] | [ ] | Latent-looped GDP + NoPE attention + ReLU2 MLP + loop conditioning on shared Model |
+| `dory2_spec` | [ ] | [ ] | [ ] | [x] | [x] | [x] | [ ] | Latent-looped GDP + NoPE attention + ReLU2 MLP + loop conditioning on shared Model |

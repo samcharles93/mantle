@@ -4153,6 +4153,197 @@ fn ple_continuous_batching_matches_single_sequence_runs() {
 }
 
 #[test]
+fn shared_kv_ple_continuous_batch_matches_serial_decode() {
+    let _gpu = mantle_testkit::gpu_lock();
+    let Ok(_) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+
+    let det_weight = |name: &str, rows: usize, cols: usize, seed: usize| -> Weight {
+        let mut raw = Vec::with_capacity(rows * cols * 2);
+        for i in 0..rows * cols {
+            let v = (((i * 73 + seed * 131 + 17) % 97) as f32 - 48.0) / 160.0;
+            let bf16 = (v.to_bits() >> 16) as u16;
+            raw.extend_from_slice(&bf16.to_le_bytes());
+        }
+        Weight::Dense {
+            name: name.to_string(),
+            mat: mantle_engine::model::Mat::from_owned_raw(rows, cols, ModelDType::BF16, raw)
+                .expect("bf16 mat"),
+        }
+    };
+    let det_vec = |name: &str, len: usize, seed: usize| -> LoadedVec {
+        let values: Vec<f32> = (0..len)
+            .map(|i| 0.8 + (((i * 29 + seed * 43) % 41) as f32) / 100.0)
+            .collect();
+        LoadedVec {
+            name: name.to_string(),
+            dtype: ModelDType::F32,
+            values,
+        }
+    };
+
+    let build_gemma_shared_kv = || {
+        // 4 layers: L0 sliding ring KV, L1 full KV (value_from_key + v_norm),
+        // L2 shared-KV consumer of L0, L3 shared-KV consumer of L1.
+        let mut inst = supported_instance_with_heads(2, 2, 32);
+        let hidden = inst.config.embedding_length;
+        let vocab = inst.config.vocab_size;
+        let ffn = inst.config.ffn_length;
+        let q_dim = inst.max_q_dim;
+        let kv_stride = inst.max_kv_stride;
+        let ple_hidden = 16usize;
+        let layer_count = 4usize;
+
+        inst.config.block_count = layer_count;
+        inst.config.head_count_kv = vec![2; layer_count];
+        inst.config.layer_types = vec![
+            "sliding_attention".into(),
+            "full_attention".into(),
+            "sliding_attention".into(),
+            "full_attention".into(),
+        ];
+        inst.embeddings = det_weight("embed_tokens", vocab, hidden, 1);
+        inst.output = det_weight("lm_head", vocab, hidden, 2);
+        inst.head_input =
+            mantle_engine::runtime::HeadInput::Norm(det_vec("output_norm", hidden, 3));
+        inst.per_layer_inputs = Some(mantle_engine::runtime::PerLayerInputs {
+            embeddings: det_weight("embed_tokens_per_layer", vocab, ple_hidden * layer_count, 4),
+            projection: det_weight(
+                "per_layer_model_projection",
+                ple_hidden * layer_count,
+                hidden,
+                5,
+            ),
+            projection_norm: det_vec("per_layer_projection_norm", ple_hidden, 6),
+            hidden_size: ple_hidden,
+            layer_count,
+            embedding_scale: 1.25,
+            projection_scale: 0.5,
+            input_scale: std::f32::consts::FRAC_1_SQRT_2,
+        });
+
+        inst.layers.clear();
+        for idx in 0..layer_count {
+            let mut layer = supported_instance_with_heads(2, 2, 32)
+                .layers
+                .pop()
+                .expect("template layer");
+            let base = (idx + 1) * 30;
+            layer.round_activations_bf16 = true;
+            layer.layer_scale = 0.85 + 0.03 * (idx as f32);
+            layer.attn_type = inst.config.layer_types[idx].clone();
+            layer.attn_window = if idx % 2 == 0 { 4 } else { 0 };
+            layer.attn_cache = if idx < 2 {
+                AttnCache::new(
+                    KvDtype::F16,
+                    if idx == 0 { 4 } else { inst.max_context },
+                    kv_stride,
+                )
+            } else {
+                AttnCache::new(KvDtype::F16, 0, 0)
+            };
+            layer.shared_kv_source = if idx >= 2 { Some(idx - 2) } else { None };
+            layer.value_from_key = idx == 1 || idx == 3;
+            layer.apply_v_norm = idx == 1;
+            layer.wq = Some(det_weight(&format!("L{idx}.wq"), q_dim, hidden, base + 1));
+            layer.wk = Some(det_weight(
+                &format!("L{idx}.wk"),
+                kv_stride,
+                hidden,
+                base + 2,
+            ));
+            layer.wv = (!layer.value_from_key)
+                .then(|| det_weight(&format!("L{idx}.wv"), kv_stride, hidden, base + 3));
+            layer.wo = Some(det_weight(&format!("L{idx}.wo"), hidden, q_dim, base + 4));
+            layer.ffn_up = Some(det_weight(&format!("L{idx}.up"), ffn, hidden, base + 5));
+            layer.ffn_gate = Some(det_weight(&format!("L{idx}.gate"), ffn, hidden, base + 6));
+            layer.ffn_down = Some(det_weight(&format!("L{idx}.down"), hidden, ffn, base + 7));
+            layer.post_attn_norm = Some(det_vec(&format!("L{idx}.post_attn"), hidden, base + 8));
+            layer.post_ffn_norm = Some(det_vec(&format!("L{idx}.post_ffn"), hidden, base + 9));
+            layer.per_layer_input = Some(mantle_engine::runtime::PerLayerInputLayer {
+                input_gate: det_weight(&format!("L{idx}.ple.gate"), ple_hidden, hidden, base + 10),
+                projection: det_weight(&format!("L{idx}.ple.proj"), hidden, ple_hidden, base + 11),
+                post_norm: det_vec(&format!("L{idx}.ple.norm"), hidden, base + 12),
+            });
+            inst.layers.push(layer);
+        }
+        inst
+    };
+
+    let prompts: [Vec<u32>; 3] = [
+        vec![1, 2, 3],
+        vec![4, 5, 6, 7, 8, 9], // wraps the window=4 sliding ring
+        vec![10, 11, 12, 13],
+    ];
+    let step_toks: [[u32; 3]; 2] = [[14, 15, 16], [17, 18, 19]];
+
+    for kv_type in [DeviceKvType::F16, DeviceKvType::Q8, DeviceKvType::Fp4] {
+        let opts = DeviceOptions {
+            kv_type,
+            ..DeviceOptions::default()
+        };
+        let mut ref_model =
+            DeviceModel::from_instance(Cuda::new().expect("CUDA"), build_gemma_shared_kv(), &opts)
+                .expect("ref gemma shared-kv");
+        let mut want = vec![Vec::new(); prompts.len()];
+        for s in 0..prompts.len() {
+            ref_model.reset().expect("reset");
+            ref_model.prefill(&prompts[s]).expect("ref prefill");
+            for step in &step_toks {
+                want[s] = ref_model.forward_token(step[s]).expect("ref forward");
+            }
+        }
+        drop(ref_model);
+
+        let mut batch_model =
+            DeviceModel::from_instance(Cuda::new().expect("CUDA"), build_gemma_shared_kv(), &opts)
+                .expect("batch gemma shared-kv");
+        assert!(
+            batch_model.supports_continuous_batch(),
+            "shared-KV PLE model ({kv_type:?}) must support continuous batching"
+        );
+        let mut seqs: Vec<super::DeviceSequenceState> = (0..prompts.len())
+            .map(|_| super::DeviceSequenceState::new(&batch_model).expect("seq"))
+            .collect();
+        for (seq, prompt) in seqs.iter_mut().zip(&prompts) {
+            batch_model
+                .prefill_sequence(seq, prompt)
+                .expect("prefill seq");
+        }
+        let mut got = Vec::new();
+        for step in &step_toks {
+            let mut refs: Vec<&mut super::DeviceSequenceState> = seqs.iter_mut().collect();
+            got = batch_model
+                .step_batch(&mut refs, step)
+                .expect("step_batch shared-KV PLE");
+        }
+        for i in 0..prompts.len() {
+            let scale = want[i]
+                .iter()
+                .fold(0.0f32, |m, v| m.max(v.abs()))
+                .max(1e-30);
+            let rel =
+                mantle_testkit::max_abs_diff_checked(&got[i], &want[i], "shared-kv logits") / scale;
+            let wrong = mantle_testkit::max_abs_diff_checked(
+                &got[i],
+                &want[(i + 1) % prompts.len()],
+                "shared-kv wrong seq",
+            ) / scale;
+            assert!(
+                wrong > 1e-2,
+                "shared-KV PLE ({kv_type:?}) seq {i} discrimination too small ({wrong:.3e})"
+            );
+            assert!(
+                rel < 5e-3,
+                "shared-KV PLE ({kv_type:?}) seq {i} rel diff {rel:.3e} (wrong {wrong:.3e})"
+            );
+        }
+    }
+}
+
+#[test]
 fn host_routed_online_ema_migration_preserves_decode_parity() {
     let _gpu = mantle_testkit::gpu_lock();
     let cuda = match Cuda::new() {
