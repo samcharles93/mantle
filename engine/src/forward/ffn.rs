@@ -234,8 +234,8 @@ pub(super) fn ffn(
             &norm[..hidden],
             &mut norm2[..hidden],
             ffn_up,
-            quant_q16,
-            quant_scales,
+            None,
+            (quant_q16, quant_scales),
         );
     }
     let (Some(up_weight), Some(gate_weight), Some(down_weight)) =
@@ -276,6 +276,13 @@ pub(super) fn ffn(
     drop(gate_timer);
 
     let act_timer = profile::scope(Phase::FfnAct);
+    if let Some(mixer) = &layer.mamba
+        && mixer.controls.mlp_gate != 1.0
+    {
+        for value in &mut ffn_gate[..ffn_len] {
+            *value *= mixer.controls.mlp_gate;
+        }
+    }
     let use_gelu = layer.ffn_activation.to_ascii_lowercase().contains("gelu");
     if use_gelu {
         gelu_vec(&mut ffn_act[..ffn_len], &ffn_gate[..ffn_len]);
@@ -295,5 +302,12 @@ pub(super) fn ffn(
         quant_q16,
         quant_scales,
     )?;
+    if let Some(mixer) = &layer.mamba
+        && mixer.controls.mlp_down != 1.0
+    {
+        for value in &mut norm2[..hidden] {
+            *value *= mixer.controls.mlp_down;
+        }
+    }
     Ok(())
 }

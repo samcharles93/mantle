@@ -17,8 +17,8 @@ use mantle_engine::loader::{LoadOptions, load_model};
 use mantle_engine::model::Mat;
 use mantle_engine::runner::Runner;
 use mantle_engine::runtime::{
-    ConvKernel, DeltaNetLayer, GateActivation, HeadInput, Instance, Layer, LoadedVec, MambaLayer,
-    ModelConfig, PerLayerInputLayer, QsaIndexer, Residual, ShortConvLayer, Weight,
+    ConvKernel, DeltaNetLayer, GateActivation, HeadInput, Instance, Layer, LoadedVec, ModelConfig,
+    PerLayerInputLayer, QsaIndexer, Residual, ShortConvLayer, Weight,
 };
 use mantle_model::modelspec::{
     ArchSpec, BlockSource, afmoe_spec, dory2_spec, falcon_h1_spec, gemma_spec,
@@ -116,7 +116,7 @@ fn entries() -> Vec<Entry> {
             spec_fn: "falcon_h1_spec",
             spec: falcon_h1_spec,
             profile: Profile::Mamba,
-            notes: "`mamba` + attention",
+            notes: "Parallel Mamba-2 + attention (CPU token prefill)",
         },
         Entry {
             spec_fn: "minicpm5_moe_spec",
@@ -170,7 +170,7 @@ fn entries() -> Vec<Entry> {
             spec_fn: "granite_moe_hybrid_spec",
             spec: granite_moe_hybrid_spec,
             profile: Profile::Mamba,
-            notes: "`mamba` + MoE",
+            notes: "Alternating Mamba-2 / attention + shared and routed MoE (CPU token prefill)",
         },
         Entry {
             spec_fn: "gemma_spec",
@@ -372,7 +372,7 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
     let mut layer = make_base_layer(0);
     let is_hybrid = matches!(
         profile,
-        Profile::ShortConv | Profile::DeltaNet | Profile::QsaDeltaNet | Profile::Mamba
+        Profile::ShortConv | Profile::DeltaNet | Profile::QsaDeltaNet
     );
 
     match profile {
@@ -431,38 +431,10 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
             });
         }
         Profile::Mamba => {
-            let head_count = 2usize;
-            let mamba_head_dim = hidden / head_count;
-            let d_state = 4usize;
-            let groups = 1usize;
-            let conv_channels = hidden + 2 * groups * d_state;
-            let d_in_proj = hidden + conv_channels + head_count;
-            layer.mamba = Some(MambaLayer {
-                in_proj: bf16_weight("m_in", d_in_proj, hidden),
-                out_proj: bf16_weight("m_out", hidden, hidden),
-                conv: ConvKernel {
-                    name: "m_c".into(),
-                    dtype: DType::F32,
-                    rows: conv_channels,
-                    cols: 4,
-                    data: vec![0.0; conv_channels * 4],
-                },
-                conv_bias: None,
-                a_log: norm_vec("m_alog", head_count),
-                d: norm_vec("m_d", head_count),
-                dt_bias: norm_vec("m_dt", head_count),
-                norm: None,
-                inner: hidden,
-                head_count,
-                head_dim: mamba_head_dim,
-                d_state,
-                groups,
-                group_size: head_count / groups,
-                conv_kernel: 4,
-                conv_channels,
-                conv_state: vec![0.0; 3 * conv_channels],
-                ssm_state: vec![0.0; head_count * mamba_head_dim * d_state],
-            });
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../oracle/mamba")
+                .join(format!("{arch}.mcf"));
+            return load_model(path, max_ctx, &LoadOptions::default()).expect("load hybrid oracle");
         }
         Profile::Gemma4Ple | Profile::Gemma3nPle => {
             layer.per_layer_input = Some(PerLayerInputLayer {
@@ -642,7 +614,7 @@ fn evaluate_all() -> Vec<Row> {
                     Ok(model) => (
                         model.can_batch(4),
                         ContinuousBatcher::supports(&model),
-                        true,
+                        model.supports_lookup(),
                     ),
                     Err(_) => (false, false, false),
                 }

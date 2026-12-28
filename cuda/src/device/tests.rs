@@ -6630,6 +6630,13 @@ fn synthetic_mamba_hybrid_instance(
         layer.attn_scale = 1.0 / (head_dim as f32).sqrt();
         layer.attn_cache = AttnCache::new(KvDtype::F16, kv_stride, max_context);
         layer.mamba = Some(MambaLayer {
+            controls: mantle_engine::runtime::MixerControls {
+                projection: [1.0, 0.85, 0.9, 1.15, 0.75],
+                norm_groups: if mamba_rms_norm { mamba_groups } else { 1 },
+                key: 0.9,
+                mlp_gate: 1.2,
+                mlp_down: 0.8,
+            },
             in_proj: rng.weight(&format!("l{l}.mamba.in_proj"), d_in_proj, hidden, 0.12),
             out_proj: rng.weight(&format!("l{l}.mamba.out_proj"), hidden, mamba_inner, 0.12),
             conv: ConvKernel {
@@ -6836,6 +6843,72 @@ fn mamba_hybrid_device_matches_cpu_decode_prefill_cb_park_and_rewind() {
     }
 }
 
+#[test]
+fn mamba_oracles_match_cpu_decode_prefill_and_cb() {
+    use mantle_engine::forward::Model as CpuModel;
+    use mantle_engine::loader::{LoadOptions, load_model};
+    use std::path::PathBuf;
+
+    let max_abs = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+
+    for arch in ["falcon_h1", "granitemoehybrid"] {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../oracle/mamba")
+            .join(format!("{arch}.mcf"));
+        let mut cpu =
+            CpuModel::new(load_model(&path, 64, &LoadOptions::default()).expect("cpu load"))
+                .expect("cpu mamba oracle");
+        let opts = DeviceOptions {
+            kv_type: DeviceKvType::F16,
+            max_context: 64,
+            moe_placement: Some(MoePlacement::Auto),
+            ..DeviceOptions::default()
+        };
+        let mut gpu = DeviceModel::from_instance(
+            Cuda::new().expect("cuda"),
+            load_model(&path, 64, &LoadOptions::default()).expect("gpu load"),
+            &opts,
+        )
+        .expect("gpu mamba oracle");
+
+        let prompt = [1u32, 5, 2, 7, 3, 4];
+        let mut cpu_last = Vec::new();
+        for (step, &tok) in prompt.iter().enumerate() {
+            let want = cpu.forward_token(tok as i32).expect("cpu token");
+            let got = gpu.forward_token(tok).expect("gpu token");
+            let diff = max_abs(&got, &want);
+            assert!(diff < 5e-3, "{arch}: decode step {step} max_abs={diff:.3e}");
+            cpu_last = want;
+        }
+
+        gpu.reset().expect("gpu reset");
+        let pf = gpu.prefill(&prompt).expect("gpu prefill");
+        let pf_diff = max_abs(&pf, &cpu_last);
+        assert!(pf_diff < 5e-3, "{arch}: prefill max_abs={pf_diff:.3e}");
+
+        // Checkpoint + rewind replay parity.
+        gpu.reset().expect("gpu reset ckpt");
+        for &tok in &prompt[..3] {
+            gpu.forward_token(tok).expect("gpu prefix");
+        }
+        gpu.checkpoint().expect("gpu ckpt");
+        let l3 = gpu.forward_token(prompt[3]).expect("gpu t3");
+        let l4 = gpu.forward_token(prompt[4]).expect("gpu t4");
+        assert!(gpu.rewind(3), "{arch}: rewind to checkpoint");
+        let l3_rep = gpu.forward_token(prompt[3]).expect("gpu t3 rep");
+        let l4_rep = gpu.forward_token(prompt[4]).expect("gpu t4 rep");
+        assert!(
+            max_abs(&l3, &l3_rep) < 1e-4 && max_abs(&l4, &l4_rep) < 1e-4,
+            "{arch}: rewind replay drift"
+        );
+    }
+}
+
 fn synthetic_mistral5_instance(
     with_moe: bool,
     bias_in_logit_space: bool,
@@ -6953,6 +7026,7 @@ fn synthetic_mistral5_instance(
             head_value_dim: gdp_dv,
             num_householder: gdp_h,
             channel_order: GdpChannelOrder::Qkv,
+            head_major: true,
             norm_before_gate: false,
             l2_eps: 1e-6,
             decay_lower_bound,

@@ -6,9 +6,12 @@
 //!
 //! LFM2/LFM3 layers are recurrent (`conv` layer type, short-conv block) or
 //! attention (`full_attention` / `sliding_attention`, with per-head q/k norms,
-//! an output gate and zero-tail partial RoPE). MoE, DeltaNet and Mamba layers,
-//! and architectures outside the implemented slice, are rejected with
+//! an output gate and zero-tail partial RoPE). Mamba-2 can replace attention
+//! or run alongside it. Architectures outside the implemented slice are rejected with
 //! [`LoadError::Unsupported`] rather than guessed at.
+//!
+//! Gemma 3n support is limited to dense text with per-layer inputs. AltUp,
+//! LAuReL, activation sparsity and a separate PLE vocabulary are not supported.
 //!
 //! A multimodal checkpoint carries its towers beside the decoder: the audio
 //! tower is built here when the config declares `audio_encoder_config`. A tower
@@ -47,6 +50,8 @@ use crate::runtime::{
     TapDrafterMarkovWeights, TapDrafterWeights, Tower, Weight, WideResidualConn, ZayaMoeLayer,
 };
 use crate::vision;
+
+mod split_gdp;
 
 /// Errors from loading a dense model.
 ///
@@ -263,7 +268,7 @@ pub fn load_model_with_config(
 ) -> Result<Instance, LoadError> {
     let mut cfg = load_hf_config_bytes(config_json)?;
     let spec = detect_arch(&mut cfg)?;
-    ensure_supported_arch(&spec)?;
+    ensure_supported_arch(&spec, &cfg)?;
     validate_spec_inventory(model, &cfg, &spec)?;
     load_opened_model(model, cfg, spec, None, max_context, opts)
 }
@@ -320,7 +325,7 @@ fn finish_open_container(
     let config_json = primary.section_data_bounded(section, max_cfg)?;
     let mut cfg = load_hf_config_bytes(config_json)?;
     let spec = detect_arch(&mut cfg)?;
-    ensure_supported_arch(&spec)?;
+    ensure_supported_arch(&spec, &cfg)?;
     validate_spec_inventory(&model, &cfg, &spec)?;
     let layer_configs = if spec.inventory.is_some() {
         resolve_layer_configs(&cfg, &spec)?
@@ -343,7 +348,7 @@ fn load_opened_model(
     max_context: usize,
     opts: &LoadOptions,
 ) -> Result<Instance, LoadError> {
-    ensure_supported_arch(&spec)?;
+    ensure_supported_arch(&spec, &cfg)?;
     let declared_vision = cfg.vision_config.is_some();
     // Both towers read their preprocessing out of the packed processor config,
     // so it is parsed once here.
@@ -374,15 +379,42 @@ fn load_opened_model(
 
 /// Validate a container against the inventory its architecture spec declares.
 ///
-/// A spec without an inventory is skipped, so this is a no-op for every
-/// architecture that predates the inventory hook. A missing name, a wrong
-/// shape, an expert companion, a native expert payload, or an unlisted tensor
-/// in the architecture's own namespace is an error naming the tensor.
+/// Apart from the Gemma 3n exclusion checks, a spec without an inventory is
+/// skipped. A missing name, a wrong shape, an expert companion, a native
+/// expert payload, or an unlisted tensor in the architecture's own namespace
+/// is an error naming the tensor.
 fn validate_spec_inventory(
     model: &ModelFile,
     cfg: &HFConfig,
     spec: &ArchSpec,
 ) -> Result<(), LoadError> {
+    if spec.name == "gemma3n_text" {
+        // An omitted config field must not turn a checkpoint carrying the
+        // extra residual branches into an apparently dense PLE model.
+        let names = &spec.names;
+        let unsupported = [
+            &names.altup_projection,
+            &names.altup_unembed_projection,
+            &names.altup_correct_output_scale,
+            &names.altup_correction_coefs,
+            &names.altup_prediction_coefs,
+            &names.altup_modality_router,
+            &names.altup_router_norm,
+            &names.laurel_left,
+            &names.laurel_right,
+            &names.laurel_post_norm,
+        ];
+        for layer in 0..block_count_for_config(cfg, spec)? {
+            for template in unsupported.into_iter().flatten() {
+                let name = template(layer as i64);
+                if model.tensor(&name).is_some() {
+                    return Err(LoadError::Unsupported(format!(
+                        "gemma3n_text: unsupported residual tensor {name}"
+                    )));
+                }
+            }
+        }
+    }
     let Some(inventory) = &spec.inventory else {
         return Ok(());
     };
@@ -1435,7 +1467,7 @@ fn load_per_layer_inputs(
     let norm_name = &names.per_layer_projection_norm;
     if embedding_name.is_empty() || projection_name.is_empty() || norm_name.is_empty() {
         return Err(LoadError::Unsupported(
-            "gemma4 per-layer input tensor names are not defined".to_string(),
+            "per-layer input tensor names are not defined".to_string(),
         ));
     }
     let hidden_per_layer = to_usize(
@@ -1451,9 +1483,19 @@ fn load_per_layer_inputs(
         })?;
 
     let embeddings = load_mat(model, embedding_name, false, opts)?;
-    let projection = load_mat(model, projection_name, false, opts)?;
-    let projection_norm = load_vec(model, norm_name)?;
-    if embeddings.cols() != total {
+    if spec.name == "gemma3n_text" {
+        if cfg.vocab_size_per_layer_input != 0 && cfg.vocab_size_per_layer_input != cfg.vocab_size {
+            return Err(LoadError::Unsupported(
+                "gemma3n_text: separate per-layer input vocabulary".into(),
+            ));
+        }
+        expect_shaped(
+            &embeddings,
+            to_usize(cfg.vocab_size, "vocab_size")?,
+            total,
+            embedding_name,
+        )?;
+    } else if embeddings.cols() != total {
         return Err(LoadError::Shape {
             name: embeddings.name().to_string(),
             message: format!(
@@ -1462,6 +1504,8 @@ fn load_per_layer_inputs(
             ),
         });
     }
+    let projection = load_mat(model, projection_name, false, opts)?;
+    let projection_norm = load_vec(model, norm_name)?;
     expect_shaped(&projection, total, hidden, projection.name())?;
     expect_len(&projection_norm, hidden_per_layer, &projection_norm.name)?;
 
@@ -1636,8 +1680,55 @@ fn lm_head_multiplier(cfg: &HFConfig) -> f64 {
 
 /// Architectures whose tensor naming this unit implements. A model of any
 /// other family is rejected rather than loaded with guessed names.
-fn ensure_supported_arch(spec: &ArchSpec) -> Result<(), LoadError> {
+fn ensure_supported_arch(spec: &ArchSpec, cfg: &HFConfig) -> Result<(), LoadError> {
     match spec.name.as_str() {
+        "afmoe" => {
+            if cfg.num_experts <= 0
+                || cfg.num_shared_experts <= 0
+                || cfg.num_dense_layers < 0
+                || cfg.num_dense_layers >= cfg.num_hidden_layers
+                || !matches!(cfg.hidden_activation.as_str(), "silu" | "swish")
+            {
+                return Err(LoadError::Unsupported(
+                    "AFMoE requires routed SiLU layers with a shared expert".into(),
+                ));
+            }
+            Ok(())
+        }
+        // Only the dense text slice shares Gemma 4's gated PLE residual.
+        "gemma3n_text" => {
+            if cfg.hidden_size_per_layer_input <= 0 {
+                return Err(LoadError::Unsupported(
+                    "gemma3n_text requires per-layer inputs".into(),
+                ));
+            }
+            if cfg.altup_num_inputs != 0
+                || cfg.altup_active_idx != 0
+                || cfg.altup_correct_scale
+                || cfg.altup_coef_clip != 0.0
+                || cfg.laurel_rank != 0
+                || cfg.activation_sparsity_pattern.iter().any(|&s| s != 0.0)
+            {
+                return Err(LoadError::Unsupported(
+                    "gemma3n_text: AltUp, LAuReL and activation sparsity are unsupported".into(),
+                ));
+            }
+            if cfg.attention_bias
+                || !matches!(
+                    cfg.hidden_activation.as_str(),
+                    "gelu_pytorch_tanh" | "gelu" | "silu"
+                )
+                || cfg
+                    .layer_types
+                    .iter()
+                    .any(|ty| !matches!(ty.as_str(), "full_attention" | "sliding_attention"))
+            {
+                return Err(LoadError::Unsupported(
+                    "gemma3n_text requires dense, bias-free attention and GELU or SiLU".into(),
+                ));
+            }
+            Ok(())
+        }
         "llama"
         | "qwen3"
         | "mistral"
@@ -1973,8 +2064,7 @@ pub fn resolve_layer_configs(
     Ok(configs)
 }
 
-/// `gemma4` and `gemma3n_text` only.
-fn uses_gemma_attention_features(arch: &str) -> bool {
+fn is_gemma3n_or_gemma4(arch: &str) -> bool {
     matches!(arch, "gemma4" | "gemma3n_text")
 }
 
@@ -1986,7 +2076,7 @@ fn apply_gemma_attention_config(
     arch: &str,
     layer: usize,
 ) -> Result<(), LoadError> {
-    if !uses_gemma_attention_features(arch) {
+    if !is_gemma3n_or_gemma4(arch) {
         return Ok(());
     }
     lc.apply_v_norm = true;
@@ -2019,7 +2109,7 @@ fn apply_gemma_shared_kv_config(
     cfg: &HFConfig,
     arch: &str,
 ) -> Result<(), LoadError> {
-    if !uses_gemma_attention_features(arch)
+    if !is_gemma3n_or_gemma4(arch)
         || cfg.num_kv_shared_layers <= 0
         || layer_types.len() != out.len()
     {
@@ -2101,7 +2191,7 @@ fn is_non_attention_layer_type(layer_type: &str) -> bool {
     let normalized = layer_type.trim().to_ascii_lowercase();
     match normalized.as_str() {
         "" | "attention" | "full_attention" | "sliding_attention" => false,
-        "linear_attention" | "conv" | "mlp" => true,
+        "linear_attention" | "mamba" | "conv" | "mlp" => true,
         other => other.contains("linear") || other.contains("conv"),
     }
 }
@@ -2470,12 +2560,6 @@ fn load_layer(
     let i = index as i64;
     let is_moe_layer =
         names.moe_router.is_some() && cfg.num_experts > 0 && index >= num_dense_layers;
-    if spec.name == "afmoe" && is_moe_layer {
-        return Err(LoadError::Unsupported(format!(
-            "layer {index}: mixture-of-experts is outside the dense slice"
-        )));
-    }
-
     let residual = match &names.streams {
         Some(streams) => Residual::Streams {
             attn: Box::new(load_stream_mixer(model, cfg, &streams.attn, i, opts)?),
@@ -2533,7 +2617,16 @@ fn load_layer(
         None => None,
     };
 
-    let dense_ffn = if is_moe_layer && !has_dense_ffn(model, names, i) {
+    let head_dim = lc.head_dim;
+    let hidden = to_usize(cfg.hidden_size, "hidden_size")?;
+    let mut moe = if is_moe_layer {
+        Some(load_moe_layer(model, cfg, spec, index, opts)?)
+    } else {
+        None
+    };
+    let shared_fused = names.ffn_gate_up.is_some() && names.moe_router.is_some();
+    let replaces_ffn = is_moe_layer && !shared_fused;
+    let dense_ffn = if replaces_ffn && !has_dense_ffn(model, names, i) {
         // A routed layer replaces the dense FFN, so the checkpoint omits it.
         (None, None, None)
     } else if names.ffn_gate_up.is_some() || names.ffn_gate.is_some() {
@@ -2575,30 +2668,32 @@ fn load_layer(
             )?;
             (gate, up, down)
         };
-        (Some(gate), Some(up), Some(down))
+        if shared_fused {
+            let width = to_usize(shared_expert_width(cfg)?, "shared expert width")?;
+            expect_shaped(&gate, width, hidden, gate.name())?;
+            expect_shaped(&up, width, hidden, up.name())?;
+            expect_shaped(&down, hidden, width, down.name())?;
+        }
+        // The fused shared MLP runs even when the layer has routed experts.
+        if shared_fused && let Some(block) = &mut moe {
+            block.shared = Some(MoEShared {
+                intermediate: gate.rows(),
+                gate,
+                up,
+                down,
+                output_gate: None,
+            });
+            (None, None, None)
+        } else {
+            (Some(gate), Some(up), Some(down))
+        }
     } else {
         (None, None, None)
     };
     let (ffn_gate, ffn_up, ffn_down) = dense_ffn;
 
-    // Mixture-of-experts layers replace the dense FFN from `num_dense_layers`
-    // onward, on either kind of mixing layer. The loader and runtime implement
-    // the block so a checkpoint that routes is not silently run as dense.
-    let moe = if is_moe_layer {
-        Some(load_moe_layer(model, cfg, spec, index, opts)?)
-    } else {
-        None
-    };
-
-    let head_dim = lc.head_dim;
-    let hidden = to_usize(cfg.hidden_size, "hidden_size")?;
-
     if lc.head_kv == 0 {
-        if names.delta_qkv_proj.is_some() {
-            // Qwen3.5 `linear_attention` layer: a Gated DeltaNet block instead of
-            // a short-conv or attention block.
-            let mut delta = load_delta_net_layer(model, cfg, names, index, opts)?;
-            delta.output_gate = delta_output_gate(cfg)?;
+        if names.delta_qkv_proj.is_some() || lc.attn_type == "mamba" {
             let mut layer = blank_layer(
                 index,
                 cfg,
@@ -2613,7 +2708,16 @@ fn load_layer(
             layer.head_kv = 0;
             layer.no_rope =
                 cfg.no_rope_layer_interval > 0 && (i + 1) % cfg.no_rope_layer_interval == 0;
-            layer.delta_net = Some(delta);
+            if lc.attn_type == "mamba" {
+                layer.mamba = load_mamba_layer(model, cfg, names, index, opts)?;
+                if layer.mamba.is_none() {
+                    return Err(invalid("mamba", "missing mixer tensor names"));
+                }
+            } else {
+                let mut delta = load_delta_net_layer(model, cfg, names, index, opts)?;
+                delta.output_gate = delta_output_gate(cfg)?;
+                layer.delta_net = Some(delta);
+            }
             layer.moe = moe;
             layer.ffn_up = ffn_up;
             layer.ffn_gate = ffn_gate;
@@ -2876,14 +2980,18 @@ fn load_layer(
             ),
         });
     }
-    let mamba = load_mamba_layer(model, cfg, names, index, opts)?;
+    let mamba = if spec.use_layer_types {
+        None
+    } else {
+        load_mamba_layer(model, cfg, names, index, opts)?
+    };
 
     let mut round_activations_bf16 = false;
     let mut layer_scale = 1.0f32;
     let mut layer_scalar = None;
     let mut per_layer_input = None;
     let parallel_moe = None;
-    if spec.name == "gemma4" {
+    if is_gemma3n_or_gemma4(&spec.name) {
         round_activations_bf16 = true;
         if let Some(name_fn) = &names.layer_scalar {
             let scalar = load_vec(model, &name_fn(i))?;
@@ -3977,7 +4085,11 @@ fn load_gdp_layer(
     let value_heads = to_usize(cfg.linear_num_value_heads, "linear_num_value_heads")?;
     let head_key_dim = to_usize(cfg.linear_key_head_dim, "linear_key_head_dim")?;
     let head_value_dim = to_usize(cfg.linear_value_head_dim, "linear_value_head_dim")?;
-    let num_householder = to_usize(cfg.linear_num_householder, "linear_num_householder")?;
+    let rank = match (&names.mistral5, &cfg.mistral5) {
+        (Some(_), Some(m)) => m.linear_num_householder,
+        _ => cfg.linear_num_householder,
+    };
+    let num_householder = to_usize(rank, "linear_num_householder")?;
     let conv_kernel = to_usize(cfg.linear_conv_kernel_dim, "linear_conv_kernel_dim")?;
     if key_heads == 0
         || value_heads == 0
@@ -3995,12 +4107,20 @@ fn load_gdp_layer(
             ),
         });
     }
-    let q_dim = key_heads * head_key_dim;
-    let k_dim = q_dim * num_householder;
-    let v_dim = value_heads * head_value_dim;
-    let v_proj_dim = v_dim * num_householder;
-    let b_dim = value_heads * num_householder;
-    let conv_dim = q_dim + k_dim + v_proj_dim;
+    let overflow = || invalid("gdp", "projection or state size overflow");
+    let q_dim = key_heads.checked_mul(head_key_dim).ok_or_else(overflow)?;
+    let k_dim = q_dim.checked_mul(num_householder).ok_or_else(overflow)?;
+    let v_dim = value_heads
+        .checked_mul(head_value_dim)
+        .ok_or_else(overflow)?;
+    let v_proj_dim = v_dim.checked_mul(num_householder).ok_or_else(overflow)?;
+    let b_dim = value_heads
+        .checked_mul(num_householder)
+        .ok_or_else(overflow)?;
+    let conv_dim = q_dim
+        .checked_add(k_dim)
+        .and_then(|qk| qk.checked_add(v_proj_dim))
+        .ok_or_else(overflow)?;
 
     let q_name = require_name(&names.wq, i, "gdp q_proj")?;
     let k_name = require_name(&names.wk, i, "gdp k_proj")?;
@@ -4009,7 +4129,6 @@ fn load_gdp_layer(
     let b_name = require_name(&names.delta_b_proj, i, "gdp b_proj")?;
     let z_name = require_name(&names.delta_z_proj, i, "gdp z_proj")?;
     let out_name = require_name(&names.delta_out_proj, i, "gdp out_proj")?;
-    let conv_name = require_name(&names.delta_conv, i, "gdp conv1d")?;
     let norm_name = require_name(&names.delta_norm, i, "gdp norm")?;
     let a_log_name = require_name(&names.delta_a_log, i, "gdp A_log")?;
     let dt_bias_name = require_name(&names.delta_dt_bias, i, "gdp dt_bias")?;
@@ -4029,10 +4148,14 @@ fn load_gdp_layer(
     expect_shaped(&z_proj, v_dim, hidden, &z_name)?;
     expect_shaped(&out_proj, hidden, v_dim, &out_name)?;
 
-    let conv = load_conv_kernel(model, &conv_name)?;
+    let conv = if let Some(m) = &names.mistral5 {
+        split_gdp::load_qkv_conv(model, m, i, [q_dim, k_dim, v_proj_dim], conv_kernel)?
+    } else {
+        load_conv_kernel(model, &require_name(&names.delta_conv, i, "gdp conv1d")?)?
+    };
     if conv.rows != conv_dim || conv.cols != conv_kernel {
         return Err(LoadError::Shape {
-            name: conv_name,
+            name: conv.name,
             message: format!(
                 "GDP conv1d shape [{}, 1, {}] incompatible with [{conv_dim}, 1, {conv_kernel}]",
                 conv.rows, conv.cols
@@ -4047,8 +4170,8 @@ fn load_gdp_layer(
     expect_len(&dt_bias, value_heads, &dt_bias_name)?;
 
     let (conv_state, recurrent_state) = if allocate_state {
-        let conv_len = conv.cols.saturating_sub(1) * conv_dim;
-        let ssm_len = value_heads * head_key_dim * head_value_dim;
+        let conv_len = (conv.cols - 1).checked_mul(conv_dim).ok_or_else(overflow)?;
+        let ssm_len = v_dim.checked_mul(head_key_dim).ok_or_else(overflow)?;
         (vec![0.0; conv_len], vec![0.0; ssm_len])
     } else {
         (Vec::new(), Vec::new())
@@ -4072,9 +4195,10 @@ fn load_gdp_layer(
         head_value_dim,
         num_householder,
         channel_order: gdp_spec.channel_order,
+        head_major: gdp_spec.head_major,
+        decay_lower_bound: gdp_spec.decay_lower_bound,
         norm_before_gate: gdp_spec.norm_before_gate,
         l2_eps: gdp_spec.l2_eps,
-        decay_lower_bound: None,
         conv_state,
         recurrent_state,
     })
@@ -4310,6 +4434,7 @@ fn load_mistral5_gdp(
         head_value_dim,
         num_householder,
         channel_order: gdp_spec.channel_order,
+        head_major: gdp_spec.head_major,
         norm_before_gate: gdp_spec.norm_before_gate,
         l2_eps: gdp_spec.l2_eps,
         decay_lower_bound: m5.linear_decay_lower_bound.map(|v| v as f32),
@@ -5157,7 +5282,7 @@ fn mamba_geometry(layers: &[Layer]) -> Result<MambaGeometry, LoadError> {
     Ok(found.unwrap_or_default())
 }
 
-/// Load the Falcon-H1 Mamba block.
+/// Load the Mamba-2 mixer.
 ///
 /// Derives the head count from `A_log`, the inner width from `out_proj`, and
 /// `d_state` from the conv channels when the config leaves it unset.
@@ -5201,44 +5326,25 @@ fn load_mamba_layer(
     let in_proj = load_mat(model, &in_proj_name, true, opts)?;
     let out_proj = load_mat(model, &out_proj_name, true, opts)?;
     let conv = load_conv_kernel(model, &conv_name)?;
-    let conv_bias = match &names.mamba_conv_bias {
-        Some(name_fn) => match load_vec(model, &name_fn(i)) {
-            Ok(vector) => Some(vector),
-            Err(LoadError::MissingTensor { .. }) => None,
-            Err(err) => return Err(err),
-        },
-        None => None,
+    let conv_bias = if cfg.mamba_conv_bias {
+        let bias = load_vec(
+            model,
+            &require_name(&names.mamba_conv_bias, i, "mamba conv bias")?,
+        )?;
+        expect_len(&bias, conv.rows, &bias.name)?;
+        Some(bias)
+    } else {
+        None
     };
-    let conv_bias_empty = conv_bias.as_ref().is_none_or(|bias| bias.is_empty());
-    if cfg.mamba_conv_bias && conv_bias_empty {
-        return Err(shape_err(
-            &conv_name,
-            "mamba conv bias expected but missing".to_string(),
-        ));
-    }
-    if let Some(bias) = &conv_bias
-        && !bias.is_empty()
-        && bias.len() != conv.rows
-    {
-        return Err(shape_err(
-            &bias.name,
-            format!(
-                "mamba conv bias length {} incompatible with channels={}",
-                bias.len(),
-                conv.rows
-            ),
-        ));
-    }
     let a_log = load_vec(model, &a_log_name)?;
     let d = load_vec(model, &d_name)?;
     let dt_bias = load_vec(model, &dt_bias_name)?;
-    let norm = match &names.mamba_norm {
-        Some(name_fn) => match load_vec(model, &name_fn(i)) {
-            Ok(vector) => Some(vector),
-            Err(LoadError::MissingTensor { .. }) => None,
-            Err(err) => return Err(err),
-        },
-        None => None,
+    let norm = if cfg.mamba_rms_norm {
+        let weight = load_vec(model, &require_name(&names.mamba_norm, i, "mamba norm")?)?;
+        expect_len(&weight, out_proj.cols(), &weight.name)?;
+        Some(weight)
+    } else {
+        None
     };
 
     let hidden = to_usize(cfg.hidden_size, "hidden_size")?;
@@ -5314,7 +5420,7 @@ fn load_mamba_layer(
                 format!("mamba conv channels {conv_channels} incompatible with inner={inner}"),
             )
         })?;
-        if remaining == 0 || !remaining.is_multiple_of(2) {
+        if remaining == 0 || !remaining.is_multiple_of(2 * groups) {
             return Err(shape_err(
                 &conv_name,
                 format!("mamba conv channels {conv_channels} incompatible with inner={inner}"),
@@ -5388,10 +5494,24 @@ fn load_mamba_layer(
             ),
         ));
     }
-    if cfg.mamba_rms_norm && norm.is_none() {
+    let expected_inner = if cfg.mamba_d_ssm > 0 {
+        cfg.mamba_d_ssm
+    } else {
+        (cfg.hidden_size as f64 * cfg.mamba_expand) as i64
+    };
+    if expected_inner > 0 && expected_inner != inner as i64 {
+        return Err(shape_err(
+            &out_proj_name,
+            format!("inner={inner} does not match {expected_inner}"),
+        ));
+    }
+    if cfg.mamba_d_conv > 0 && cfg.mamba_d_conv != conv.cols as i64 {
         return Err(shape_err(
             &conv_name,
-            "mamba rms norm enabled but missing norm weights".to_string(),
+            format!(
+                "kernel {} does not match mamba_d_conv {}",
+                conv.cols, cfg.mamba_d_conv
+            ),
         ));
     }
 
@@ -5411,6 +5531,7 @@ fn load_mamba_layer(
         .ok_or_else(|| shape_err(&out_proj_name, "mamba ssm state too large".to_string()))?;
 
     Ok(Some(MambaLayer {
+        controls: cfg.mamba_controls,
         in_proj,
         out_proj,
         conv,
@@ -5697,6 +5818,11 @@ pub(crate) fn load_moe_layer(
     };
 
     let activation = match spec.moe_activation {
+        MoEActivationKind::ClampedRelu2 => {
+            return Err(LoadError::Unsupported(format!(
+                "layer {layer}: ungated ReLU² experts cannot use the gated MoE path"
+            )));
+        }
         MoEActivationKind::Silu => MoEActivation::Silu,
         MoEActivationKind::SoftcappedSwiglu => {
             let gate_cap = cfg.mlp_gate_softcap as f32;
@@ -6514,14 +6640,14 @@ mod tests {
             ..ArchSpec::default()
         };
         assert!(matches!(
-            ensure_supported_arch(&spec),
+            ensure_supported_arch(&spec, &HFConfig::default()),
             Err(LoadError::Unsupported(_))
         ));
         let ok = ArchSpec {
             name: "llama".to_string(),
             ..ArchSpec::default()
         };
-        assert!(ensure_supported_arch(&ok).is_ok());
+        assert!(ensure_supported_arch(&ok, &HFConfig::default()).is_ok());
     }
 
     #[test]

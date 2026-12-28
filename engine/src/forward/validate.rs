@@ -151,10 +151,20 @@ impl<'a> Validator<'a> {
     fn validate_layer(&mut self, index: usize, layer: &Layer) -> Result<(), ForwardError> {
         let hidden = self.hidden;
         let label = |what: &str| format!("layer {index} {what}");
-        if layer.mamba.is_some() && layer.is_recurrent {
+        if layer.mamba.is_some()
+            && (layer.short_conv.is_some()
+                || layer.delta_net.is_some()
+                || layer.gdp.is_some()
+                || (layer.is_recurrent
+                    && (layer.head_kv != 0
+                        || layer.wq.is_some()
+                        || layer.wk.is_some()
+                        || layer.wv.is_some()
+                        || layer.wo.is_some())))
+        {
             return Err(shape_error(
                 &label("mamba"),
-                "Mamba block on a recurrent layer",
+                "incompatible additional mixer on a Mamba layer",
             ));
         }
         if layer.parallel_moe.is_some() {
@@ -264,13 +274,16 @@ impl<'a> Validator<'a> {
         if let Some(delta) = &layer.delta_net {
             return self.validate_delta_net(index, layer, delta);
         }
+        if let Some(ml) = &layer.mamba {
+            self.validate_mamba(index, ml)?;
+            if layer.is_recurrent {
+                return Ok(());
+            }
+        }
         if layer.is_recurrent {
             return self.validate_short_conv(index, layer);
         }
         let (q_dim, kv_stride) = self.validate_attention(index, layer)?;
-        if let Some(ml) = &layer.mamba {
-            self.validate_mamba(index, ml)?;
-        }
         if let Some(cca) = &layer.cca {
             self.validate_cca(index, layer, cca, q_dim, kv_stride)?;
         }
@@ -703,7 +716,7 @@ impl<'a> Validator<'a> {
         if inner == 0 || head_count == 0 || mamba_head_dim == 0 || d_state == 0 || groups == 0 {
             return Err(shape_error(&mlabel("block"), "zero Mamba dimension"));
         }
-        if inner != head_count * mamba_head_dim {
+        if head_count.checked_mul(mamba_head_dim) != Some(inner) {
             return Err(shape_error(
                 &mlabel("block"),
                 "inner width does not match heads * head_dim",
@@ -718,7 +731,11 @@ impl<'a> Validator<'a> {
         let groups_dstate = groups
             .checked_mul(d_state)
             .ok_or_else(|| shape_error(&mlabel("block"), "group state size overflow"))?;
-        if conv_channels != inner + 2 * groups_dstate {
+        if groups_dstate
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(inner))
+            != Some(conv_channels)
+        {
             return Err(shape_error(
                 &ml.conv.name,
                 format!(
@@ -748,6 +765,12 @@ impl<'a> Validator<'a> {
         check_vec(&ml.a_log, head_count, &mlabel("a_log"))?;
         check_vec(&ml.d, head_count, &mlabel("D"))?;
         check_vec(&ml.dt_bias, head_count, &mlabel("dt_bias"))?;
+        if self.instance.config.mamba_rms_norm && ml.norm.is_none() {
+            return Err(shape_error(&mlabel("norm"), "missing gated RMS norm"));
+        }
+        if ml.controls.norm_groups == 0 || !inner.is_multiple_of(ml.controls.norm_groups) {
+            return Err(shape_error(&mlabel("norm"), "invalid RMS norm groups"));
+        }
         if let Some(norm) = &ml.norm {
             check_vec(norm, inner, &mlabel("norm"))?;
         }
@@ -969,7 +992,7 @@ pub(super) fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         .unwrap_or(0);
     if (max_ffn == 0 && validator.gdp.conv_dim == 0 && mistral5.streams == 0)
         || (max_q_dim == 0 && validator.gdp.conv_dim == 0)
-        || (max_kv_stride == 0 && validator.gdp.conv_dim == 0)
+        || (max_kv_stride == 0 && validator.gdp.conv_dim == 0 && validator.mamba.inner == 0)
     {
         return Err(shape_error("config", "zero FFN, query or KV width"));
     }

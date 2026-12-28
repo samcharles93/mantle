@@ -544,6 +544,7 @@ fn run_single_layer_pre_ffn(
     let _p = PhaseScope::new(cuda, Phase::Attention);
     let _n = nvtx_range!("L{index} attn_block [1x{}]", dims.hidden);
     let has_mamba = layer.mamba.is_some();
+    let mamba_only = has_mamba && layer.attention.is_none();
     if let Some(m) = &mut layer.mamba {
         let _r = span!(
             cuda,
@@ -569,7 +570,7 @@ fn run_single_layer_pre_ffn(
         // Mamba's out_proj overwrites scratch.x_quant / scratch.x_scale.
         attn_ready = None;
     }
-    if mamba_cfg.has_attn_in_scale() {
+    if mamba_cfg.has_attn_in_scale() && !mamba_only {
         scale_f32_in_place_n(
             cuda,
             &mut scratch.norm,
@@ -578,7 +579,14 @@ fn run_single_layer_pre_ffn(
         )?;
         attn_ready = None;
     }
-    if let Some(conv) = &mut layer.short_conv {
+    if mamba_only {
+        let mamba_out = &scratch
+            .mamba
+            .as_ref()
+            .ok_or_else(|| unsupported("missing Mamba scratch buffers"))?
+            .out;
+        super::looped::copy_d2d(cuda, &scratch.proj, 0, mamba_out, 0, dims.hidden)?;
+    } else if let Some(conv) = &mut layer.short_conv {
         let _r = span!(
             cuda,
             Op::Recurrent,
@@ -628,7 +636,7 @@ fn run_single_layer_pre_ffn(
             attn_ready,
         )?;
     }
-    if mamba_cfg.has_attn_out_scale() {
+    if mamba_cfg.has_attn_out_scale() && !mamba_only {
         scale_f32_in_place_n(
             cuda,
             &mut scratch.proj,
@@ -636,7 +644,7 @@ fn run_single_layer_pre_ffn(
             dims.hidden,
         )?;
     }
-    if has_mamba {
+    if has_mamba && !mamba_only {
         let mamba_out = &scratch
             .mamba
             .as_ref()
@@ -1785,6 +1793,11 @@ pub(super) fn run_ffn(
         round_bf16_n(cuda, &mut scratch.ffn_up, width)?;
         round_bf16_n(cuda, &mut scratch.ffn_gate, width)?;
     }
+    if let Some(m) = &layer.mamba
+        && m.controls.mlp_gate != 1.0
+    {
+        scale_f32_in_place_n(cuda, &mut scratch.ffn_gate, m.controls.mlp_gate, width)?;
+    }
     drop(_n);
     drop(_p);
 
@@ -1866,6 +1879,11 @@ pub(super) fn run_ffn(
     )?;
     if layer.round_bf16 {
         round_bf16_n(cuda, &mut scratch.proj, hidden)?;
+    }
+    if let Some(m) = &layer.mamba
+        && m.controls.mlp_down != 1.0
+    {
+        scale_f32_in_place_n(cuda, &mut scratch.proj, m.controls.mlp_down, hidden)?;
     }
     drop(_n);
     drop(_p);

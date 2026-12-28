@@ -87,7 +87,8 @@ __global__ void gdp_recurrent_fast_64x32_f32_kernel(
     int n_value_heads,
     int n_key_heads,
     int n_householder,
-    int qkv_order
+    int qkv_order,
+    int head_major
 ) {
     const int hv = (int)blockIdx.x;
     if (hv >= n_value_heads || n <= 0) return;
@@ -137,7 +138,9 @@ __global__ void gdp_recurrent_fast_64x32_f32_kernel(
         }
 
         for (int h = 0; h < n_householder; ++h) {
-            const float* k_h = row + k_base + (size_t)h * (size_t)key_dim + (size_t)hk * 64;
+            const int ki = head_major ? (hk * n_householder + h) : (h * n_key_heads + hk);
+            const int vi = head_major ? (hv * n_householder + h) : (h * n_value_heads + hv);
+            const float* k_h = row + k_base + (size_t)ki * 64;
             const float kv = k_h[tid];
             float k_sq = kv * kv;
 #pragma unroll
@@ -149,8 +152,7 @@ __global__ void gdp_recurrent_fast_64x32_f32_kernel(
             }
             if (tid == 0) {
                 const size_t b_idx =
-                    ((size_t)t * (size_t)n_householder + (size_t)h) * (size_t)n_value_heads
-                    + (size_t)hv;
+                    (size_t)t * (size_t)n_householder * (size_t)n_value_heads + (size_t)vi;
                 s_scalars[1] = ll_sigmoid(b_in[b_idx]);
             }
             __syncthreads();
@@ -168,7 +170,7 @@ __global__ void gdp_recurrent_fast_64x32_f32_kernel(
             __syncthreads();
 
             const float total_kv = red_vec[0][lane] + red_vec[1][lane];
-            const float* v_h = row + v_base + (size_t)h * (size_t)value_dim + (size_t)hv * 32;
+            const float* v_h = row + v_base + (size_t)vi * 32;
             const float delta = bet * (v_h[lane] - total_kv);
 #pragma unroll
             for (int i = 0; i < 32; ++i) {
@@ -230,7 +232,8 @@ __global__ void gdp_recurrent_generic_f32_kernel(
     int n_value_heads,
     int n_key_heads,
     int n_householder,
-    int qkv_order
+    int qkv_order,
+    int head_major
 ) {
     const int hv = (int)blockIdx.x;
     if (hv >= n_value_heads || n <= 0) return;
@@ -271,8 +274,9 @@ __global__ void gdp_recurrent_generic_f32_kernel(
         __syncthreads();
 
         for (int h = 0; h < n_householder; ++h) {
-            const float* k_h =
-                row + k_base + (size_t)h * (size_t)key_dim + (size_t)hk * (size_t)head_key_dim;
+            const int ki = head_major ? (hk * n_householder + h) : (h * n_key_heads + hk);
+            const int vi = head_major ? (hv * n_householder + h) : (h * n_value_heads + hv);
+            const float* k_h = row + k_base + (size_t)ki * (size_t)head_key_dim;
             float sq = 0.0f;
             for (int i = tid; i < head_key_dim; i += blockDim.x) {
                 const float kv = k_h[i];
@@ -290,8 +294,7 @@ __global__ void gdp_recurrent_generic_f32_kernel(
             if (tid == 0) {
                 s_scalars[0] = rsqrtf(red[0] + l2_eps);
                 const size_t b_idx =
-                    ((size_t)t * (size_t)n_householder + (size_t)h) * (size_t)n_value_heads
-                    + (size_t)hv;
+                    (size_t)t * (size_t)n_householder * (size_t)n_value_heads + (size_t)vi;
                 s_scalars[1] = ll_sigmoid(b_in[b_idx]);
             }
             __syncthreads();
@@ -302,8 +305,7 @@ __global__ void gdp_recurrent_generic_f32_kernel(
             }
             __syncthreads();
 
-            const float* v_h =
-                row + v_base + (size_t)h * (size_t)value_dim + (size_t)hv * (size_t)head_value_dim;
+            const float* v_h = row + v_base + (size_t)vi * (size_t)head_value_dim;
             for (int v_idx = tid; v_idx < head_value_dim; v_idx += blockDim.x) {
                 float pred = 0.0f;
                 for (int kk = 0; kk < head_key_dim; ++kk) {
@@ -686,6 +688,7 @@ int mantleCudaGdpRecurrentF32(
     int n_key_heads,
     int n_householder,
     int qkv_order,
+    int head_major,
     cudaStream_t stream
 ) {
     if (!state || !conv_out || !a_log || !a_in || !b_in || !dt_bias || !out) {
@@ -698,7 +701,7 @@ int mantleCudaGdpRecurrentF32(
     if (head_key_dim == 64 && head_value_dim == 32) {
         gdp_recurrent_fast_64x32_f32_kernel<<<n_value_heads, 64, 0, stream>>>(
             state, conv_out, a_log, a_in, b_in, dt_bias, out, scale, l2_eps, decay_lower_bound, n,
-            n_value_heads, n_key_heads, n_householder, qkv_order);
+            n_value_heads, n_key_heads, n_householder, qkv_order, head_major);
         return cudaGetLastError();
     }
     int block = 128;
@@ -707,7 +710,8 @@ int mantleCudaGdpRecurrentF32(
         * sizeof(float);
     gdp_recurrent_generic_f32_kernel<<<n_value_heads, block, shmem, stream>>>(
         state, conv_out, a_log, a_in, b_in, dt_bias, out, scale, l2_eps, decay_lower_bound, n,
-        head_key_dim, head_value_dim, n_value_heads, n_key_heads, n_householder, qkv_order);
+        head_key_dim, head_value_dim, n_value_heads, n_key_heads, n_householder, qkv_order,
+        head_major);
     return cudaGetLastError();
 }
 

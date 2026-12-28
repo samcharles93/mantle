@@ -4,9 +4,8 @@
 //! Falcon-H1 execute on. The graph executor is a separate fast path for
 //! llama and qwen3; this crate is the general one.
 
-/// Re-exported so a routed block's configuration can be named without
-/// depending on `mantle-ops` directly.
-pub use mantle_ops::RouterScore;
+/// The shared routing contract for backends that compute logits on device.
+pub use mantle_ops::{MAX_TOP_K, RouterScore, select_routed_experts};
 
 /// Architecture config and derived tensor roles, re-exported so the app crate
 /// can classify tensors without depending on `mantle-model`.

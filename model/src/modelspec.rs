@@ -353,6 +353,8 @@ pub enum MoEActivationKind {
     Silu,
     /// `softcap(gate) * sigmoid(gate) * softcap(up)`.
     SoftcappedSwiglu,
+    /// `relu(softcap(up))²`, with no gate projection.
+    ClampedRelu2,
 }
 
 /// How the router scores its logits.
@@ -382,6 +384,10 @@ pub enum GdpChannelOrder {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GdpSpec {
     pub channel_order: GdpChannelOrder,
+    /// K, V and beta are `[head, step, ...]` instead of `[step, head, ...]`.
+    pub head_major: bool,
+    /// Minimum log retention, applied once per token before exponentiation.
+    pub decay_lower_bound: Option<f32>,
     pub norm_before_gate: bool,
     pub l2_eps: f32,
 }
@@ -870,7 +876,7 @@ pub fn mistral5_spec(cfg: &HFConfig) -> ArchSpec {
                 .unwrap_or_default()
         }))
     };
-    let names = ArchNames {
+    let mut names = ArchNames {
         embedding: "tok_embeddings.weight".to_string(),
         output_norm: "norm.weight".to_string(),
         output_candidates: outputs(&["output.weight"]),
@@ -929,17 +935,28 @@ pub fn mistral5_spec(cfg: &HFConfig) -> ArchSpec {
         }),
         ..ArchNames::default()
     };
+    if let Some(m) = &names.mistral5 {
+        names.delta_a_proj = m.gdp_w_decay.clone();
+        names.delta_b_proj = m.gdp_w_beta.clone();
+        names.delta_z_proj = names.attn_gate.clone();
+        names.delta_out_proj = names.wo.clone();
+        names.delta_norm = m.gdp_o_norm.clone();
+        names.delta_a_log = m.gdp_a_log.clone();
+        names.delta_dt_bias = m.gdp_dt_bias.clone();
+    }
     ArchSpec {
         name: "mistral_large5".to_string(),
         use_layer_types: true,
         no_rope: true,
-        gdp: Some(GdpSpec {
+        gdp: cfg.mistral5.as_ref().map(|m| GdpSpec {
             channel_order: GdpChannelOrder::Qkv,
+            head_major: true,
+            decay_lower_bound: m.linear_decay_lower_bound.map(|v| v as f32),
             norm_before_gate: false,
             l2_eps: 1e-6,
         }),
         moe_expert_layout: MoEExpertLayout::Separate,
-        moe_activation: MoEActivationKind::Silu,
+        moe_activation: MoEActivationKind::ClampedRelu2,
         moe_router_score: RouterScoreKind::ExactSigmoid,
         moe_router_norm_eps: 0.0,
         inventory: Some(Arc::new(crate::mistral5::Mistral5Inventory::from_config(
@@ -963,6 +980,8 @@ pub fn dory2_spec() -> ArchSpec {
         no_rope: true,
         gdp: Some(GdpSpec {
             channel_order: GdpChannelOrder::Vkq,
+            head_major: false,
+            decay_lower_bound: None,
             norm_before_gate: false,
             l2_eps: 1e-6,
         }),
@@ -1028,32 +1047,30 @@ pub fn dory2_spec() -> ArchSpec {
 }
 
 // ---- Falcon ----
+fn mamba_names(names: &mut ArchNames) {
+    names.mamba_in_proj = n("model.layers.%d.mamba.in_proj.weight");
+    names.mamba_out_proj = n("model.layers.%d.mamba.out_proj.weight");
+    names.mamba_conv = n("model.layers.%d.mamba.conv1d.weight");
+    names.mamba_conv_bias = n("model.layers.%d.mamba.conv1d.bias");
+    names.mamba_a_log = n("model.layers.%d.mamba.A_log");
+    names.mamba_d = n("model.layers.%d.mamba.D");
+    names.mamba_dt_bias = n("model.layers.%d.mamba.dt_bias");
+    names.mamba_norm = n("model.layers.%d.mamba.norm.weight");
+}
+
 /// Falcon-H1 naming: attention and Mamba tensors per layer.
 pub fn falcon_h1_spec() -> ArchSpec {
+    let mut names = decoder_names("model.");
+    names.output_norm = "model.final_layernorm.weight".to_string();
+    names.output_candidates = standard_outputs();
+    names.ffn_norm = n("model.layers.%d.pre_ff_layernorm.weight");
+    names.ffn_up = n("model.layers.%d.feed_forward.up_proj.weight");
+    names.ffn_gate = n("model.layers.%d.feed_forward.gate_proj.weight");
+    names.ffn_down = n("model.layers.%d.feed_forward.down_proj.weight");
+    mamba_names(&mut names);
     ArchSpec {
         name: "falcon_h1".to_string(),
-        names: ArchNames {
-            embedding: "model.embed_tokens.weight".to_string(),
-            output_norm: "model.final_layernorm.weight".to_string(),
-            output_candidates: outputs(&["model.embed_tokens.weight"]),
-            attn_norm_candidates: nl("model.layers.%d.input_layernorm.weight"),
-            ffn_norm_candidates: nl("model.layers.%d.pre_ff_layernorm.weight"),
-            wq: n("model.layers.%d.self_attn.q_proj.weight"),
-            wk: n("model.layers.%d.self_attn.k_proj.weight"),
-            wv: n("model.layers.%d.self_attn.v_proj.weight"),
-            wo: n("model.layers.%d.self_attn.o_proj.weight"),
-            ffn_up: n("model.layers.%d.feed_forward.up_proj.weight"),
-            ffn_gate: n("model.layers.%d.feed_forward.gate_proj.weight"),
-            ffn_down: n("model.layers.%d.feed_forward.down_proj.weight"),
-            mamba_in_proj: n("model.layers.%d.mamba.in_proj.weight"),
-            mamba_out_proj: n("model.layers.%d.mamba.out_proj.weight"),
-            mamba_conv: n("model.layers.%d.mamba.conv1d.weight"),
-            mamba_conv_bias: n("model.layers.%d.mamba.conv1d.bias"),
-            mamba_a_log: n("model.layers.%d.mamba.A_log"),
-            mamba_d: n("model.layers.%d.mamba.D"),
-            mamba_dt_bias: n("model.layers.%d.mamba.dt_bias"),
-            ..ArchNames::default()
-        },
+        names,
         ..ArchSpec::default()
     }
 }
@@ -1447,7 +1464,8 @@ pub fn nemotron_labs_sigma_spec() -> ArchSpec {
 
 // ---- Granite ----
 
-/// GraniteMoeHybrid: attention layers with a shared fused gate+up MLP.
+/// GraniteMoeHybrid: alternating Mamba and attention, each with a fused
+/// shared MLP and, when configured, stacked routed experts.
 pub fn granite_moe_hybrid_spec() -> ArchSpec {
     let mut names = decoder_names("model.");
     names.output_candidates = standard_outputs();
@@ -1455,8 +1473,16 @@ pub fn granite_moe_hybrid_spec() -> ArchSpec {
     names.ffn_gate = None;
     names.ffn_gate_up = n("model.layers.%d.shared_mlp.input_linear.weight");
     names.ffn_down = n("model.layers.%d.shared_mlp.output_linear.weight");
+    names.moe_router = n("model.layers.%d.block_sparse_moe.router.layer.weight");
+    names.moe_experts_gate_up = n("model.layers.%d.block_sparse_moe.input_linear.weight");
+    names.moe_experts_down = n("model.layers.%d.block_sparse_moe.output_linear.weight");
+    mamba_names(&mut names);
     ArchSpec {
         name: "granitemoehybrid".to_string(),
+        use_layer_types: true,
+        no_rope: true,
+        moe_expert_layout: MoEExpertLayout::StackedHalves,
+        moe_router_score: RouterScoreKind::Softmax,
         names,
         ..ArchSpec::default()
     }

@@ -626,6 +626,7 @@ struct DeviceMistral5Gdp {
     l2_eps: f32,
     decay_lower_bound: Option<f32>,
     channel_order: GdpChannelOrder,
+    head_major: bool,
     norm_before_gate: bool,
     conv_state: DeviceBuffer,
     ssm_state: DeviceBuffer,
@@ -1089,6 +1090,7 @@ impl Mistral5Static {
                     l2_eps: gdp.l2_eps,
                     decay_lower_bound: gdp.decay_lower_bound,
                     channel_order: gdp.channel_order,
+                    head_major: gdp.head_major,
                     norm_before_gate: gdp.norm_before_gate,
                     conv_state,
                     ssm_state,
@@ -1960,6 +1962,7 @@ fn run_gdp_decode(
         gdp.num_key_heads,
         gdp.num_householder,
         gdp.channel_order == GdpChannelOrder::Qkv,
+        gdp.head_major,
     )?;
 
     let group_size = gdp.v_dim / gdp.num_key_heads;
@@ -3376,6 +3379,7 @@ fn run_mistral5_layer_batch(
                         gdp.num_key_heads,
                         gdp.num_householder,
                         qkv_order,
+                        gdp.head_major,
                     )?;
                 }
                 Mistral5BatchTarget::Decode { seqs } => {
@@ -3428,6 +3432,7 @@ fn run_mistral5_layer_batch(
                             gdp.num_key_heads,
                             gdp.num_householder,
                             qkv_order,
+                            gdp.head_major,
                         )?;
                     }
                 }

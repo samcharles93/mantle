@@ -385,10 +385,11 @@ pub struct GdpLayer {
     pub head_value_dim: usize,
     pub num_householder: usize,
     pub channel_order: GdpChannelOrder,
-    pub norm_before_gate: bool,
-    pub l2_eps: f32,
+    pub head_major: bool,
     /// Optional lower clamp on the log-decay exponent `g` (e.g. `-20.0` on Mistral 5 Flash).
     pub decay_lower_bound: Option<f32>,
+    pub norm_before_gate: bool,
+    pub l2_eps: f32,
     /// `(kernel_len - 1) * conv_dim` floats for single-pass models.
     pub conv_state: Vec<f32>,
     /// `num_value_heads * head_key_dim * head_value_dim` floats for single-pass models.
@@ -433,13 +434,16 @@ pub struct LoopConditioning {
     pub rank: usize,
 }
 
-/// The Mamba block of one Falcon-H1 hybrid layer (`core.MambaLayer`).
+pub use mantle_model::mamba::MixerControls;
+
+/// The Mamba-2 block of one hybrid layer.
 ///
-/// The block runs beside the attention block, not instead of it: Falcon-H1 adds
-/// the two branch outputs before the residual. `conv_state` and `ssm_state` are
+/// Falcon-H1 adds the block to attention; Granite uses it instead of attention
+/// on recurrent layers. `conv_state` and `ssm_state` are
 /// allocated at load time (`(kernel - 1) * conv_channels` and
 /// `heads * head_dim * d_state`).
 pub struct MambaLayer {
+    pub controls: mantle_model::mamba::MixerControls,
     pub in_proj: Weight,
     pub out_proj: Weight,
     pub conv: ConvKernel,
@@ -1698,8 +1702,7 @@ pub struct Layer {
     /// The QSA indexer of an attention layer that selects its keys.
     pub qsa_indexer: Option<Box<QsaIndexer>>,
 
-    /// The Mamba block of a Falcon-H1 hybrid layer. It runs alongside the
-    /// attention block and its output is added to the attention output.
+    /// Replaces attention on recurrent layers, runs alongside it otherwise.
     pub mamba: Option<MambaLayer>,
 
     /// Compressed Convolutional Attention projection block (ZAYA).

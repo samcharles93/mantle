@@ -11,6 +11,7 @@ pub mod dory2;
 pub mod error;
 pub mod inkling;
 pub mod inventory;
+pub mod mamba;
 pub mod mistral5;
 pub mod modelspec;
 pub mod processor;

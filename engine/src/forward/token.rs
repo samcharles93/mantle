@@ -571,32 +571,24 @@ impl Model {
         let scale_in = attn_in_scale != 0.0 && attn_in_scale != 1.0;
         let scale_out = attn_out_scale != 0.0 && attn_out_scale != 1.0;
         let has_mamba = self.instance.layers[index].mamba.is_some();
+        let mamba_only = has_mamba && self.instance.layers[index].is_recurrent;
         let attn_timer = profile::scope(Phase::Attention);
         if has_mamba {
-            // For a Falcon-H1 layer, the Mamba block reads the unscaled normed
-            // state, while the attention block reads it through
-            // `attention_in_multiplier`. The two outputs are scaled by
-            // `attention_out_multiplier`, added, and the sum becomes the
-            // residual branch.
+            // Both mixers read the same normalized input before their own scaling.
             mamba(&mut self.instance, &mut self.scratch, index)?;
         }
-        if scale_in {
+        if scale_in && !mamba_only {
             for value in &mut self.scratch.norm[..hidden] {
                 *value *= attn_in_scale;
             }
         }
-        if has_mamba {
-            attention(
-                &mut self.instance,
-                &mut self.scratch,
-                &self.config,
-                self.specache.as_mut(),
-                index,
-                pos,
-                rope_delta,
-                pos_3d,
-                trace.as_deref_mut(),
-            )?;
+        if mamba_only {
+            let Scratch {
+                attn_proj,
+                mamba_out,
+                ..
+            } = &mut self.scratch;
+            attn_proj[..hidden].copy_from_slice(&mamba_out[..hidden]);
         } else if self.instance.layers[index].delta_net.is_some() {
             delta_net(&mut self.instance, &mut self.scratch, index)?;
         } else if self.instance.layers[index].gdp.is_some() {
@@ -624,12 +616,12 @@ impl Model {
                 trace.as_deref_mut(),
             )?;
         }
-        if scale_out {
+        if scale_out && !mamba_only {
             for value in &mut self.scratch.attn_proj[..hidden] {
                 *value *= attn_out_scale;
             }
         }
-        if has_mamba {
+        if has_mamba && !mamba_only {
             let Scratch {
                 attn_proj,
                 mamba_out,

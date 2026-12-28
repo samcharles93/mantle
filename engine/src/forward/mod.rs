@@ -36,6 +36,7 @@
 mod attention;
 mod checkpoint;
 mod config;
+pub mod dsa;
 mod ffn;
 mod math;
 mod matvec;

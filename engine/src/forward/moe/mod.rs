@@ -444,12 +444,14 @@ pub(crate) fn moe<T: TraceSink + ?Sized>(
     Ok(())
 }
 
+mod latent;
 mod native;
 mod native_kernels;
 mod seq;
 mod token_batch;
 mod zaya;
 
+pub use self::latent::*;
 pub(crate) use self::native::*;
 pub(crate) use self::native_kernels::*;
 pub use self::seq::*;

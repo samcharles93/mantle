@@ -103,6 +103,13 @@ pub(super) fn attention<T: TraceSink + ?Sized>(
     )?;
     {
         let layer = &instance.layers[index];
+        if let Some(mixer) = &layer.mamba
+            && mixer.controls.key != 1.0
+        {
+            for value in &mut k[..kv_stride] {
+                *value *= mixer.controls.key;
+            }
+        }
         apply_qk_norm_rope(
             layer, instance, index, &params, n_head, q_dim, kv_stride, eps, pos, rope_delta,
             pos_3d, used_cca, q, k, v, head_tmp,

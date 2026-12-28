@@ -9,7 +9,7 @@
 //! modulation/gating, and per-layer FiLM + low-rank adapter conditioning.
 
 use mantle_kernels::parallel;
-use mantle_ops::activations::{exact_sigmoid, exact_softplus, relu2_in_place};
+use mantle_ops::activations::{exact_sigmoid, exact_softplus, relu2_in_place, softcap_vec};
 use mantle_ops::norm::{l2_norm_in_place, rms_norm, rms_norm_grouped_in_place};
 use mantle_ops::position::{loop_budget, sinusoidal_scalar_embedding};
 use mantle_ops::rope::apply_rope;
@@ -221,19 +221,24 @@ pub(crate) fn gdp_step(
     let a_in = &gdp_scratch.a[..h_v];
     let b_in = &gdp_scratch.b[..b_dim];
 
-    let decay_lower_bound = gdp.decay_lower_bound;
     let run_head = |hv: usize, head_state: &mut [f32], out_head: &mut [f32]| {
         let g = hv / group_ratio;
         let q_head = &q_vec[g * d_k..(g + 1) * d_k];
-        let mut log_decay = -a_log[hv].exp() * exact_softplus(a_in[hv] + dt_bias[hv]);
-        if let Some(lb) = decay_lower_bound {
-            log_decay = log_decay.max(lb);
+        let log_decay = -a_log[hv].exp() * exact_softplus(a_in[hv] + dt_bias[hv]);
+        let decay = match gdp.decay_lower_bound {
+            Some(min) => log_decay.max(min),
+            None => log_decay,
         }
-        let decay = log_decay.exp();
+        .exp();
         for s in 0..m {
-            let k_head = &k_steps[(s * h_k + g) * d_k..(s * h_k + g + 1) * d_k];
-            let v_head = &v_steps[(s * h_v + hv) * d_v..(s * h_v + hv + 1) * d_v];
-            let beta = exact_sigmoid(b_in[s * h_v + hv]);
+            let (ki, vi) = if gdp.head_major {
+                (g * m + s, hv * m + s)
+            } else {
+                (s * h_k + g, s * h_v + hv)
+            };
+            let k_head = &k_steps[ki * d_k..(ki + 1) * d_k];
+            let v_head = &v_steps[vi * d_v..(vi + 1) * d_v];
+            let beta = exact_sigmoid(b_in[vi]);
             let step_decay = if s == 0 { decay } else { 1.0 };
             let step_scale = if s + 1 == m { q_scale } else { 0.0 };
             mantle_kernels::f32::delta_net_head_step(
@@ -1107,11 +1112,19 @@ pub(crate) fn relu2_ffn_into(
     y: &[f32],
     out: &mut [f32],
     ffn_up: &mut [f32],
-    quant_q16: &mut [i16],
-    quant_scales: &mut [f32],
+    clamp_scale: Option<f32>,
+    (quant_q16, quant_scales): (&mut [i16], &mut [f32]),
 ) -> Result<(), ForwardError> {
     let hidden = y.len();
     let inter = up.rows();
+    if inter == 0
+        || up.cols() != hidden
+        || down.cols() != inter
+        || down.rows() != hidden
+        || out.len() < hidden
+    {
+        return Err(shape_error(up.name(), "incompatible ReLU² projections"));
+    }
     if inter > ffn_up.len() {
         return Err(shape_error(
             up.name(),
@@ -1119,6 +1132,15 @@ pub(crate) fn relu2_ffn_into(
         ));
     }
     matvec(&mut ffn_up[..inter], up, y, quant_q16, quant_scales)?;
+    if let Some(scale) = clamp_scale {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(shape_error(
+                up.name(),
+                "ReLU² clamp must be positive and finite",
+            ));
+        }
+        softcap_vec(&mut ffn_up[..inter], scale);
+    }
     relu2_in_place(&mut ffn_up[..inter]);
     matvec(
         &mut out[..hidden],
@@ -1147,8 +1169,8 @@ pub(crate) fn run_relu2_mlp(
         y,
         &mut scratch.attn_proj,
         &mut scratch.ffn_up,
-        &mut scratch.quant_q16,
-        &mut scratch.quant_scales,
+        None,
+        (&mut scratch.quant_q16, &mut scratch.quant_scales),
     )
 }
 
@@ -1223,9 +1245,10 @@ mod tests {
             head_value_dim: d_v,
             num_householder: m,
             channel_order,
+            head_major: false,
+            decay_lower_bound: None,
             norm_before_gate,
             l2_eps: 1e-6,
-            decay_lower_bound: None,
             conv_state: Vec::new(),
             recurrent_state: Vec::new(),
         }

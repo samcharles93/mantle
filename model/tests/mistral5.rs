@@ -90,6 +90,7 @@ fn nano_params_convert_to_blocks_and_fields() {
     let m = cfg.mistral5.as_ref().expect("mistral5 block");
     assert_eq!(m.num_residual_streams, 3);
     assert_eq!(m.linear_num_householder, 3);
+    assert_eq!(cfg.linear_num_householder, m.linear_num_householder);
     assert_eq!(m.moe_latent_size, 768);
     let dsa = m.dsa.as_ref().expect("dsa block");
     assert_eq!(dsa.n_heads, 4);
@@ -171,6 +172,14 @@ fn detect_arch_names_mistral_large5() {
     assert!(is_mistral5_config(&cfg));
     let spec = detect_arch(&mut cfg).expect("detect");
     assert_eq!(spec.name, "mistral_large5");
+    assert!(spec.no_rope);
+    assert_eq!(
+        spec.moe_activation,
+        mantle_model::MoEActivationKind::ClampedRelu2
+    );
+    assert_eq!(spec.gdp.unwrap().decay_lower_bound, None);
+    let flash = detect_arch(&mut parse(FLASH)).unwrap();
+    assert_eq!(flash.gdp.unwrap().decay_lower_bound, Some(-20.0));
     assert!(spec.use_layer_types);
     assert!(spec.inventory.is_some());
     let names = spec.names.mistral5.as_ref().expect("mistral5 names");
@@ -660,6 +669,12 @@ fn validate_config_rejects_huge_experts_overflow_and_bad_dims() {
         )
         .expect_err("dsa shape overflow");
     assert!(err.contains("overflow"), "{err}");
+
+    for bound in [1.0, f64::NEG_INFINITY, f64::NAN, -f64::MAX] {
+        let mut cfg = base.clone();
+        cfg.mistral5.as_mut().unwrap().linear_decay_lower_bound = Some(bound);
+        assert!(inventory.validate_config(&cfg).is_err(), "bound {bound}");
+    }
 
     // Non-positive required dimensions rejected by validate_config.
     type Mutator = fn(&mut mantle_model::HFConfig);

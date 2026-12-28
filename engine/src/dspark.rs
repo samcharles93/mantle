@@ -1761,6 +1761,7 @@ mod tests {
         let head_dim = 8;
         let d_state = 4;
         MambaLayer {
+            controls: Default::default(),
             in_proj: dense_weight("mamba_in", 2 * hidden, hidden),
             out_proj: dense_weight("mamba_out", hidden, hidden),
             conv: ConvKernel {

@@ -1081,6 +1081,14 @@ pub(super) fn run_attention(
             .ok_or_else(|| unsupported("missing q_fused scratch"))?;
         split_fused_q_gate(cuda, q, gate, q_fused, n_head, attention.head_dim)?;
     }
+    if attention.owns_kv && attention.key_scale != 1.0 {
+        scale_f32_in_place_n(
+            cuda,
+            &mut scratch.k,
+            attention.key_scale,
+            attention.kv_stride,
+        )?;
+    }
 
     // `value_from_key`: the value stream starts as the key projection, before
     // its own projection or either head norm, exactly as the reference copies

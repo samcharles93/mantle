@@ -2532,6 +2532,19 @@ unsafe extern "C" {
         t_floor: f32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn mantleCudaMambaScaleProjRowsF32(
+        proj: *mut f32,
+        n_rows: i32,
+        d_in_proj: i32,
+        inner: i32,
+        groups_dstate: i32,
+        s0: f32,
+        s1: f32,
+        s2: f32,
+        s3: f32,
+        s4: f32,
+        stream: CudaStream,
+    ) -> i32;
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaMambaConvSiluDtPrefill(
         proj: *const f32,
@@ -3960,6 +3973,7 @@ unsafe extern "C" {
         n_key_heads: i32,
         n_householder: i32,
         qkv_order: i32,
+        head_major: i32,
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]

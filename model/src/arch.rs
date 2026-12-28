@@ -522,6 +522,14 @@ pub struct HFConfig {
     #[serde(default, deserialize_with = "null_or")]
     pub ssm_multipliers: Vec<f64>,
     #[serde(default, deserialize_with = "null_or")]
+    pub mlp_multipliers: Vec<f64>,
+    #[serde(default, deserialize_with = "null_or")]
+    pub key_multiplier: Option<f64>,
+    #[serde(default, deserialize_with = "null_or")]
+    pub position_embedding_type: String,
+    #[serde(skip)]
+    pub mamba_controls: crate::mamba::MixerControls,
+    #[serde(default, deserialize_with = "null_or")]
     pub mamba_chunk_size: i64,
     #[serde(default, deserialize_with = "null_or")]
     pub mamba_conv_bias: bool,
@@ -1133,6 +1141,7 @@ pub fn load_hf_config_bytes(raw: &[u8]) -> Result<HFConfig, ModelError> {
     finish_qwen4_config(&mut cfg)?;
     finish_qwen35_moe_config(&mut cfg)?;
     finish_zaya_config(&mut cfg)?;
+    crate::mamba::finish_config(&mut cfg, &root)?;
     crate::dory2::finish_dory2_config(&mut cfg, &root)?;
     fold_mlp_layer_types(&mut cfg, &root)?;
     Ok(cfg)
@@ -1411,14 +1420,13 @@ impl HFConfig {
     }
 }
 
-/// True when a raw `config.json` names the Inkling-2 looped architecture,
-/// checking the root and the nested `text_config`.
-fn json_mentions_inkling2_loop(root: &Value) -> bool {
+/// Check architecture aliases in both the root and nested `text_config`.
+fn json_mentions_arch(root: &Value, needle: &str) -> bool {
     let mentions = |object: &serde_json::Map<String, Value>| {
         let names = |value: &Value| {
             value
                 .as_str()
-                .is_some_and(|text| text.to_ascii_lowercase().contains("inkling2_loop"))
+                .is_some_and(|text| text.to_ascii_lowercase().contains(needle))
         };
         object.get("model_type").is_some_and(names)
             || object
@@ -1475,12 +1483,25 @@ fn fold_loop_config(object: &mut serde_json::Map<String, Value>) {
 /// that architecture, so no other model's `intermediate_size` or
 /// `model_max_length` is reinterpreted.
 fn normalize_config_aliases(root: &mut Value) {
-    let inkling = json_mentions_inkling2_loop(root);
+    let inkling = json_mentions_arch(root, "inkling2_loop");
+    let granite = json_mentions_arch(root, "granitemoehybrid");
+    let afmoe = json_mentions_arch(root, "afmoe");
     let Some(top) = root.as_object_mut() else {
         return;
     };
     let mut text = top.get("text_config").and_then(Value::as_object).cloned();
     for object in std::iter::once(&mut *top).chain(text.as_mut()) {
+        if object.get("mamba_d_head").and_then(Value::as_str) == Some("auto") {
+            object.remove("mamba_d_head");
+        }
+        if granite {
+            json_alias(object, "layers_block_type", "layer_types");
+            json_alias(
+                object,
+                "shared_intermediate_size",
+                "shared_expert_intermediate_size",
+            );
+        }
         json_alias(object, "routed_scaling_factor", "route_scale");
         json_alias(object, "n_routed_experts", "num_experts");
         json_alias(object, "n_shared_experts", "num_shared_experts");
@@ -1492,6 +1513,9 @@ fn normalize_config_aliases(root: &mut Value) {
             "full_attention_interval",
             "global_attn_every_n_layers",
         );
+        if afmoe || inkling {
+            json_alias(object, "hidden_act", "hidden_activation");
+        }
         if !inkling {
             continue;
         }
@@ -1499,7 +1523,6 @@ fn normalize_config_aliases(root: &mut Value) {
         json_alias(object, "sconv_kernel_size", "conv_kernel_size");
         json_alias(object, "intermediate_size", "moe_intermediate_size");
         json_alias(object, "sliding_window_size", "sliding_window");
-        json_alias(object, "hidden_act", "hidden_activation");
         fold_loop_config(object);
     }
     if let Some(text) = text {
@@ -1649,6 +1672,36 @@ fn merge_text_config_missing(cfg: &mut HFConfig, root: &Value) -> Result<(), Mod
     fill_positive_float!(post_norm_eps);
     fill_positive_float!(qk_scale_factor);
     fill_positive_float!(output_multiplier);
+    if crate::mamba::is_hybrid(cfg) {
+        fill_positive_float!(embedding_multiplier);
+        fill_positive_float!(lm_head_multiplier);
+        fill_positive_float!(logits_scaling);
+        fill_positive_float!(residual_multiplier);
+        fill_positive_float!(attention_multiplier);
+        fill_positive_float!(attention_in_multiplier);
+        fill_positive_float!(attention_out_multiplier);
+        fill_positive_float!(ssm_in_multiplier);
+        fill_positive_float!(ssm_out_multiplier);
+        fill_vec!(ssm_multipliers);
+        fill_vec!(mlp_multipliers);
+        cfg.key_multiplier = cfg.key_multiplier.or(text.key_multiplier);
+        if cfg.position_embedding_type.is_empty() {
+            cfg.position_embedding_type
+                .clone_from(&text.position_embedding_type);
+        }
+        fill_positive_float!(mamba_expand);
+        fill_int!(mamba_n_groups);
+        fill_int!(mamba_n_heads);
+        fill_int!(mamba_d_head);
+        fill_int!(mamba_d_state);
+        fill_int!(mamba_d_ssm);
+        fill_int!(mamba_d_conv);
+        fill_true!(mamba_conv_bias);
+        fill_true!(mamba_proj_bias);
+        fill_true!(mamba_norm_before_gate);
+        fill_true!(mamba_rms_norm);
+        fill_true!(mamba_use_mlp);
+    }
     if cfg.layer_rope_theta.is_empty() && !text.layer_rope_theta.is_empty() {
         cfg.layer_rope_theta = text.layer_rope_theta.clone();
     }
@@ -2028,6 +2081,7 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
         && !crate::mistral5::is_mistral5_config(cfg)
         && !has_arch("afmoe")
         && !has_arch("gemma4")
+        && !has_arch("granitemoehybrid")
         && !has_arch("inkling2_loop")
         && !has_arch("lfm2_moe")
         && !has_arch("lfm2moe")
@@ -2052,7 +2106,7 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
         // rejects the architecture because this build has no forward for it.
         return Ok(inkling2_spec());
     }
-    if has_arch("falcon_h1") {
+    if has_arch("falcon_h1") || has_arch("falconh1") {
         return Ok(falcon_h1_spec());
     }
     if has_arch("lfm3_omni") || has_arch("lfm3omni") {
@@ -2144,7 +2198,9 @@ pub fn detect_arch(cfg: &mut HFConfig) -> Result<ArchSpec, ModelError> {
         return Ok(gemma_spec());
     }
     if has_arch("granitemoehybrid") {
-        return Ok(granite_moe_hybrid_spec());
+        let mut spec = granite_moe_hybrid_spec();
+        spec.no_rope = cfg.position_embedding_type != "rope";
+        return Ok(spec);
     }
     if has_arch("granite") {
         return Ok(granite_spec());

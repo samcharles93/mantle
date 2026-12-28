@@ -18,6 +18,7 @@ pub mod cca;
 pub mod clip;
 pub mod conv;
 pub mod cpu;
+pub mod dsa;
 pub mod elementwise;
 pub mod fastmath;
 pub mod norm;
@@ -29,6 +30,7 @@ pub mod softmax;
 mod special;
 pub mod streams;
 pub mod vision;
+pub mod wide_residual;
 
 pub use activations::{
     GateActivation, exact_sigmoid, exact_silu, exact_softplus, fast_softcap, gelu, gelu_exact,

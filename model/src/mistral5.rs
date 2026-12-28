@@ -508,6 +508,7 @@ pub fn params_to_config(root: &mut Value) -> Result<(), ModelError> {
     object.insert("linear_num_value_heads".to_string(), json!(n_v_heads));
     object.insert("linear_key_head_dim".to_string(), json!(qk_head_dim));
     object.insert("linear_value_head_dim".to_string(), json!(v_head_dim));
+    object.insert("linear_num_householder".to_string(), json!(num_householder));
     object.insert(
         "linear_conv_kernel_dim".to_string(),
         json!(conv_kernel_size),
@@ -913,6 +914,14 @@ impl TensorInventory for Mistral5Inventory {
         }
         if mistral5.num_residual_streams <= 0 {
             return Err("mistral5: num_residual_streams must be positive".to_string());
+        }
+        if mistral5
+            .linear_decay_lower_bound
+            .is_some_and(|v| !((v as f32).is_finite() && v <= 0.0))
+        {
+            return Err(
+                "mistral5: GDP log decay lower bound must be finite and non-positive".to_string(),
+            );
         }
         if mistral5.moe_latent_size <= 0 {
             return Err("mistral5: moe_latent_size must be positive".to_string());

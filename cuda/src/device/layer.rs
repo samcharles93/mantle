@@ -82,6 +82,8 @@ pub(super) struct DeviceAttention {
     pub(super) qsa_indexer: Option<Box<DeviceQsaIndexer>>,
     /// Llama 4 long-context query scale `(beta, original_max)`, when configured.
     pub(super) llama4_query_scale: Option<(f64, i64)>,
+    /// Key multiplier (Falcon-H1 MuP `key_multiplier`, 1.0 otherwise).
+    pub(super) key_scale: f32,
 }
 
 /// Llama 4 position-dependent query scale factor:
@@ -203,9 +205,6 @@ pub(super) struct MambaRuntimeConfig {
     pub(super) ssm_out_scale: f32,
     pub(super) rms_norm: bool,
     pub(super) norm_before_gate: bool,
-    pub(super) ts_min: f32,
-    pub(super) ts_max: f32,
-    pub(super) ts_floor: f32,
 }
 
 impl MambaRuntimeConfig {
@@ -217,9 +216,6 @@ impl MambaRuntimeConfig {
             ssm_out_scale: config.ssm_out_multiplier,
             rms_norm: config.mamba_rms_norm,
             norm_before_gate: config.mamba_norm_before_gate,
-            ts_min: config.time_step_min as f32,
-            ts_max: config.time_step_max as f32,
-            ts_floor: config.time_step_floor as f32,
         }
     }
 
@@ -261,6 +257,7 @@ pub(super) struct DeviceMamba {
     pub(super) conv_channels: usize,
     pub(super) conv_klen: usize,
     pub(super) d_in_proj: usize,
+    pub(super) controls: mantle_engine::runtime::MixerControls,
 }
 
 /// Per-layer resident parameters.

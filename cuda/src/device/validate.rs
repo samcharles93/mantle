@@ -202,9 +202,6 @@ pub(super) fn validate_supported_with(
             return Err(what("mixture-of-experts FFN"));
         }
         if let Some(ml) = &layer.mamba {
-            if layer.is_recurrent {
-                return Err(what("Mamba block on a recurrent layer"));
-            }
             validate_mamba(index, ml, hidden, config.mamba_rms_norm)?;
         }
         if layer.cca.is_some()
@@ -287,10 +284,11 @@ pub(super) fn validate_supported_with(
         }
 
         if layer.is_recurrent {
-            if layer.short_conv.is_some() && layer.delta_net.is_some() {
-                return Err(what(
-                    "recurrent layer carries both short-conv and DeltaNet weights",
-                ));
+            let mixers = usize::from(layer.short_conv.is_some())
+                + usize::from(layer.delta_net.is_some())
+                + usize::from(layer.mamba.is_some());
+            if mixers > 1 {
+                return Err(what("recurrent layer carries multiple recurrent mixers"));
             }
             if layer.wq.is_some()
                 || layer.wk.is_some()
@@ -311,9 +309,11 @@ pub(super) fn validate_supported_with(
                 )?;
             } else if let Some(dn) = &layer.delta_net {
                 validate_delta_net(dn, hidden, index, &what)?;
+            } else if layer.mamba.is_some() {
+                // Already validated above via `validate_mamba`.
             } else {
                 return Err(what(
-                    "recurrent layer has no short-conv or DeltaNet weights",
+                    "recurrent layer has no short-conv, DeltaNet, or Mamba weights",
                 ));
             }
             continue;
@@ -924,6 +924,15 @@ fn validate_mamba(
             format!(
                 "inner ({}) != head_count ({}) * head_dim ({})",
                 ml.inner, ml.head_count, ml.head_dim
+            ),
+        ));
+    }
+    if ml.controls.norm_groups == 0 || !ml.inner.is_multiple_of(ml.controls.norm_groups) {
+        return Err(shape(
+            &label("norm_groups"),
+            format!(
+                "inner ({}) not divisible by norm_groups ({})",
+                ml.inner, ml.controls.norm_groups
             ),
         ));
     }

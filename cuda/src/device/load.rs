@@ -1665,6 +1665,24 @@ pub(super) fn upload_layer_inner(
                 block: None,
             });
         }
+        if let Some(ml) = &layer.mamba {
+            return Ok(DeviceLayer {
+                residual,
+                post_attn_norm,
+                post_ffn_norm,
+                attention: None,
+                short_conv: None,
+                delta_net: None,
+                mamba: Some(upload_mamba(cuda, ml, cache)?),
+                ngram_embed,
+                ffn,
+                ffn_activation,
+                round_bf16,
+                layer_scale: layer.layer_scale,
+                ple,
+                block: None,
+            });
+        }
         let dn = layer.delta_net.as_ref().ok_or_else(|| {
             unsupported(format!("layer {index}: missing recurrent layer weights"))
         })?;
@@ -1781,42 +1799,10 @@ pub(super) fn upload_layer_inner(
     };
 
     let mamba = match &layer.mamba {
-        Some(ml) => {
-            let conv_state = if ml.conv_state.is_empty() {
-                cuda.alloc_from(&[0.0])?
-            } else {
-                cuda.alloc_from(&ml.conv_state)?
-            };
-            Some(DeviceMamba {
-                in_proj: upload_weight(cuda, &ml.in_proj, cache)?,
-                out_proj: upload_weight(cuda, &ml.out_proj, cache)?,
-                conv_kernel: upload_conv_kernel(cuda, &ml.conv)?,
-                conv_bias: match &ml.conv_bias {
-                    Some(bias) => Some(upload_values(cuda, bias)?),
-                    None => None,
-                },
-                a_log: upload_values(cuda, &ml.a_log)?,
-                d: upload_values(cuda, &ml.d)?,
-                dt_bias: upload_values(cuda, &ml.dt_bias)?,
-                norm: match &ml.norm {
-                    Some(norm) => Some(upload_values(cuda, norm)?),
-                    None => None,
-                },
-                conv_state,
-                ssm_state: cuda.alloc_from(&ml.ssm_state)?,
-                inner: ml.inner,
-                head_count: ml.head_count,
-                head_dim: ml.head_dim,
-                d_state: ml.d_state,
-                groups: ml.groups,
-                group_size: ml.group_size,
-                conv_channels: ml.conv_channels,
-                conv_klen: ml.conv.cols,
-                d_in_proj: ml.inner + ml.conv_channels + ml.head_count,
-            })
-        }
+        Some(ml) => Some(upload_mamba(cuda, ml, cache)?),
         None => None,
     };
+    let key_scale = mamba.as_ref().map_or(1.0, |m| m.controls.key);
 
     Ok(DeviceLayer {
         residual,
@@ -1887,6 +1873,7 @@ pub(super) fn upload_layer_inner(
                 None => None,
             },
             llama4_query_scale,
+            key_scale,
         }),
         short_conv: None,
         delta_net: None,
@@ -1898,6 +1885,46 @@ pub(super) fn upload_layer_inner(
         layer_scale: layer.layer_scale,
         ple,
         block,
+    })
+}
+
+fn upload_mamba(
+    cuda: &Cuda,
+    ml: &mantle_engine::runtime::MambaLayer,
+    cache: &mut WeightCache,
+) -> Result<DeviceMamba, DeviceError> {
+    let conv_state = if ml.conv_state.is_empty() {
+        cuda.alloc_from(&[0.0])?
+    } else {
+        cuda.alloc_from(&ml.conv_state)?
+    };
+    Ok(DeviceMamba {
+        in_proj: upload_weight(cuda, &ml.in_proj, cache)?,
+        out_proj: upload_weight(cuda, &ml.out_proj, cache)?,
+        conv_kernel: upload_conv_kernel(cuda, &ml.conv)?,
+        conv_bias: match &ml.conv_bias {
+            Some(bias) => Some(upload_values(cuda, bias)?),
+            None => None,
+        },
+        a_log: upload_values(cuda, &ml.a_log)?,
+        d: upload_values(cuda, &ml.d)?,
+        dt_bias: upload_values(cuda, &ml.dt_bias)?,
+        norm: match &ml.norm {
+            Some(norm) => Some(upload_values(cuda, norm)?),
+            None => None,
+        },
+        conv_state,
+        ssm_state: cuda.alloc_from(&ml.ssm_state)?,
+        inner: ml.inner,
+        head_count: ml.head_count,
+        head_dim: ml.head_dim,
+        d_state: ml.d_state,
+        groups: ml.groups,
+        group_size: ml.group_size,
+        conv_channels: ml.conv_channels,
+        conv_klen: ml.conv.cols,
+        d_in_proj: ml.inner + ml.conv_channels + ml.head_count,
+        controls: ml.controls,
     })
 }
 

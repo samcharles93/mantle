@@ -54,6 +54,14 @@ impl Scorer {
 /// it, so a wider router fails at load rather than routing to nothing.
 pub const MAX_TOP_K: usize = 16;
 
+/// Ranking space of a load-balancing bias. Mixture weights always use
+/// unbiased scores, even when the ranking operates on logits.
+#[derive(Clone, Copy)]
+pub enum SelectionBias<'a> {
+    Score(&'a [f32]),
+    Logit(&'a [f32]),
+}
+
 /// Selects up to `top_k` experts for one token.
 ///
 /// The slot order is the reference runtime's insertion sort: descending by
@@ -75,6 +83,34 @@ pub fn select_routed_experts(
     indices: &mut [usize],
     weights: &mut [f32],
 ) -> Result<(), String> {
+    select_with_bias(
+        logits,
+        SelectionBias::Score(bias),
+        top_k,
+        route_scale,
+        norm_eps,
+        score,
+        indices,
+        weights,
+    )
+}
+
+/// [`select_routed_experts`] with an explicit bias space for the ranking.
+#[allow(clippy::too_many_arguments)]
+pub fn select_with_bias(
+    logits: &[f32],
+    selection: SelectionBias<'_>,
+    top_k: usize,
+    route_scale: f32,
+    norm_eps: f32,
+    score: RouterScore,
+    indices: &mut [usize],
+    weights: &mut [f32],
+) -> Result<(), String> {
+    let (bias, on_logits) = match selection {
+        SelectionBias::Score(bias) => (bias, false),
+        SelectionBias::Logit(bias) => (bias, true),
+    };
     let experts = logits.len();
     if experts == 0
         || bias.len() != experts
@@ -100,7 +136,12 @@ pub fn select_routed_experts(
     let mut best_idx = [usize::MAX; MAX_TOP_K];
     let mut best_score = [-f32::MAX; MAX_TOP_K];
     for (i, &logit) in logits.iter().enumerate() {
-        let candidate = scorer.score(logit) + bias[i];
+        let rank = if on_logits {
+            logit
+        } else {
+            scorer.score(logit)
+        };
+        let candidate = rank + bias[i];
         let mut pos = top_k;
         for (j, &best) in best_score.iter().enumerate().take(top_k) {
             if candidate > best {
@@ -185,6 +226,40 @@ mod tests {
 
     fn score(logit: f32) -> f32 {
         exact_sigmoid(logit)
+    }
+
+    #[test]
+    fn sigmoid_bias_space_changes_ids_but_never_seeds_the_weights() {
+        let logits = [3.0f32.ln(), 0.0, -3.0f32.ln()];
+        let bias = [0.0, 0.0, 0.4];
+        let run = |space| {
+            let mut ids = [0; 2];
+            let mut weights = [0.0; 2];
+            select_with_bias(
+                &logits,
+                space,
+                2,
+                2.0,
+                0.0,
+                RouterScore::ExactSigmoid,
+                &mut ids,
+                &mut weights,
+            )
+            .unwrap();
+            (ids, weights)
+        };
+        let (score_ids, score_weights) = run(SelectionBias::Score(&bias));
+        let (logit_ids, logit_weights) = run(SelectionBias::Logit(&bias));
+        assert_eq!(score_ids, [0, 2]);
+        assert_eq!(logit_ids, [0, 1]);
+        let error = (score_weights[0] - 1.5)
+            .abs()
+            .max((score_weights[1] - 0.5).abs())
+            .max((logit_weights[0] - 1.2).abs())
+            .max((logit_weights[1] - 0.8).abs());
+        let wrong = (logit_weights[1] - 0.5).abs();
+        eprintln!("sigmoid top-k: max error {error:e}, swapped bias space {wrong:e}");
+        assert!(error < 1e-6 && wrong > 0.2);
     }
 
     #[test]

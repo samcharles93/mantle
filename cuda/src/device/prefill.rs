@@ -2390,6 +2390,7 @@ impl DeviceModel {
             {
                 let layer = &mut layers[index];
                 let has_mamba = layer.mamba.is_some();
+                let mamba_only = has_mamba && layer.attention.is_none();
                 if let Some(m) = &mut layer.mamba {
                     let _range = span!(
                         cuda,
@@ -2410,7 +2411,7 @@ impl DeviceModel {
                     batch.gemm.reuse.held = None;
                     batch.gemm.reuse.requested = false;
                 }
-                if mamba_cfg.has_attn_in_scale() {
+                if mamba_cfg.has_attn_in_scale() && !mamba_only {
                     scale_f32_in_place_n(
                         cuda,
                         &mut batch.normed,
@@ -2420,7 +2421,14 @@ impl DeviceModel {
                     batch.gemm.reuse.held = None;
                     batch.gemm.reuse.requested = false;
                 }
-                if let Some(conv) = &mut layer.short_conv {
+                if mamba_only {
+                    let mamba_out = &batch
+                        .mamba
+                        .as_ref()
+                        .ok_or_else(|| shape("prefill", "Mamba layer without Mamba scratch"))?
+                        .out;
+                    copy_d2d(cuda, &batch.proj, 0, mamba_out, 0, n * hidden)?;
+                } else if let Some(conv) = &mut layer.short_conv {
                     let _range = span!(
                         cuda,
                         Op::Recurrent,
@@ -2471,7 +2479,7 @@ impl DeviceModel {
                         },
                     )?;
                 }
-                if mamba_cfg.has_attn_out_scale() {
+                if mamba_cfg.has_attn_out_scale() && !mamba_only {
                     scale_f32_in_place_n(
                         cuda,
                         &mut batch.proj,
@@ -2479,7 +2487,7 @@ impl DeviceModel {
                         n * hidden,
                     )?;
                 }
-                if has_mamba {
+                if has_mamba && !mamba_only {
                     let mamba_out = &batch
                         .mamba
                         .as_ref()
@@ -4404,9 +4412,12 @@ fn run_ffn_batch(
         gemm: scratch,
         ..
     } = batch;
+    let mlp_gate_scale = layer.mamba.as_ref().map_or(1.0, |m| m.controls.mlp_gate);
+    let mlp_down_scale = layer.mamba.as_ref().map_or(1.0, |m| m.controls.mlp_down);
     let wide = n * ffn.width;
     let quant_down = prefill_quant_ready(gemm, &ffn.down, scratch, n, ffn.width);
     let fused = !layer.round_bf16
+        && mlp_gate_scale == 1.0
         && gemm.try_project_gate_up_act(
             scratch,
             &ffn.gate,
@@ -4431,6 +4442,9 @@ fn run_ffn_batch(
             round_bf16_n(cuda, up, wide)?;
             round_bf16_n(cuda, ffn_gate, wide)?;
         }
+        if mlp_gate_scale != 1.0 {
+            scale_f32_in_place_n(cuda, ffn_gate, mlp_gate_scale, wide)?;
+        }
         apply_activation_mul(cuda, layer.ffn_activation, act, ffn_gate, up, wide)?;
         if layer.round_bf16 {
             round_bf16_n(cuda, act, wide)?;
@@ -4440,6 +4454,9 @@ fn run_ffn_batch(
     gemm.project(Op::Down, scratch, &ffn.down, act, down, n)?;
     if layer.round_bf16 {
         round_bf16_n(cuda, down, n * ffn.down.rows)?;
+    }
+    if mlp_down_scale != 1.0 {
+        scale_f32_in_place_n(cuda, down, mlp_down_scale, n * ffn.down.rows)?;
     }
     Ok(())
 }
@@ -5144,6 +5161,15 @@ fn run_mamba_batch(
         &mut mb.proj,
         n,
     )?;
+    crate::mamba_scale_proj_rows(
+        cuda,
+        &mut mb.proj,
+        n,
+        m.d_in_proj,
+        m.inner,
+        m.groups * m.d_state,
+        m.controls.projection,
+    )?;
 
     if let CudaBatchTarget::Decode { .. } = target {
         let conv_ptrs_buf = mb
@@ -5175,9 +5201,9 @@ fn run_mamba_batch(
                 m.conv_channels,
                 m.head_count,
                 m.conv_klen,
-                cfg.ts_min,
-                cfg.ts_max,
-                cfg.ts_floor,
+                0.0,
+                f32::INFINITY,
+                0.0,
             )?;
         }
         // SAFETY: `ssm_ptrs_view` holds `n` distinct, validated device f32
@@ -5215,9 +5241,9 @@ fn run_mamba_batch(
             m.conv_channels,
             m.head_count,
             m.conv_klen,
-            cfg.ts_min,
-            cfg.ts_max,
-            cfg.ts_floor,
+            0.0,
+            f32::INFINITY,
+            0.0,
         )?;
         mamba_ssm_scan_prefill(
             cuda,
@@ -5238,17 +5264,19 @@ fn run_mamba_batch(
     if cfg.rms_norm
         && let Some(weight) = &m.norm
     {
-        rmsnorm_gated_heads(
+        let group_size = m.inner / m.controls.norm_groups;
+        crate::group_rmsnorm_gated(
             cuda,
-            &mut mb.y_gated,
+            Some(&mut mb.y_gated),
             &mb.y,
             &mb.z,
             weight,
             eps,
-            m.inner,
+            group_size,
+            m.controls.norm_groups,
             n,
             cfg.norm_before_gate,
-            false,
+            None,
         )?;
     } else {
         silu_mul_n(cuda, &mut mb.y_gated, &mb.z, &mb.y, n * m.inner)?;
@@ -5650,6 +5678,9 @@ fn run_attention_batch(
             ));
         };
         gemm.project_again(Op::QkvProj, scratch, wk, normed, k, n)?;
+        if attention.key_scale != 1.0 {
+            scale_f32_in_place_n(cuda, k, attention.key_scale, n * kv_stride)?;
+        }
         match &attention.wv {
             Some(wv) => gemm.project_again(Op::QkvProj, scratch, wv, normed, v, n)?,
             None if attention.value_from_key => {

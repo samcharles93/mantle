@@ -554,6 +554,57 @@ pub fn mamba_dt_softplus_clamp(
     )
 }
 
+/// Applies per-segment MuP multipliers `[z, x, B, C, dt]` to `n_rows` rows of
+/// Mamba `in_proj` outputs (`[n_rows, d_in_proj]`) in place.
+#[allow(clippy::too_many_arguments)]
+pub fn mamba_scale_proj_rows(
+    cuda: &Cuda,
+    proj: &mut DeviceBuffer,
+    n_rows: usize,
+    d_in_proj: usize,
+    inner: usize,
+    groups_dstate: usize,
+    scales: [f32; 5],
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaMambaScaleProjRowsF32";
+    if scales == [1.0; 5] || n_rows == 0 {
+        return Ok(());
+    }
+    let nr = dim(OP, "n_rows", n_rows)?;
+    let dp = dim(OP, "d_in_proj", d_in_proj)?;
+    let inn = dim(OP, "inner", inner)?;
+    let gd = dim(OP, "groups_dstate", groups_dstate)?;
+    let need = n_rows
+        .checked_mul(d_in_proj)
+        .ok_or_else(|| CudaError::invalid(OP, "proj size overflows"))?;
+    if proj.len < need {
+        return Err(CudaError::invalid(
+            OP,
+            format!("proj holds {} elements, need at least {need}", proj.len),
+        ));
+    }
+    let ptr = proj.f32_ptr(OP)?;
+    // SAFETY: `proj` holds at least `n_rows * d_in_proj` f32 elements on a live stream.
+    check(
+        unsafe {
+            ffi::mantleCudaMambaScaleProjRowsF32(
+                ptr,
+                nr,
+                dp,
+                inn,
+                gd,
+                scales[0],
+                scales[1],
+                scales[2],
+                scales[3],
+                scales[4],
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Batched Mamba depthwise conv + SiLU + `z` extraction + `dt` softplus/clamp
 /// over `n_rows` sequential prefill timesteps of one sequence, updating
 /// `conv_state` in place.

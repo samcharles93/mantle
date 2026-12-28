@@ -5,7 +5,7 @@ use super::{
 };
 
 use mantle_kernels::parallel;
-use mantle_ops::activations::{sigmoid, silu, softplus};
+use mantle_ops::activations::{exact_silu, exact_softplus, sigmoid, silu, softplus};
 use mantle_ops::fastmath::{fast_exp, silu_vec};
 use mantle_ops::norm::rms_norm;
 use rayon::prelude::*;
@@ -535,21 +535,6 @@ pub(crate) fn delta_net_mix_prefill_batch(
     Ok(())
 }
 
-/// Clamp the Mamba time step using f64 bounds cast to f32 per comparison.
-pub(super) fn clamp_time_step(value: f32, min: f64, max: f64, floor: f64) -> f32 {
-    let mut value = value;
-    if floor > 0.0 && value < floor as f32 {
-        value = floor as f32;
-    }
-    if min > 0.0 && value < min as f32 {
-        value = min as f32;
-    }
-    if max > 0.0 && value > max as f32 {
-        value = max as f32;
-    }
-    value
-}
-
 /// Gated RMSNorm for the `mamba_rms_norm` variant. Reads `dst` through `tmp`
 /// because the norm's reduction runs before the scale is applied.
 pub(super) fn rms_norm_gated(
@@ -565,11 +550,11 @@ pub(super) fn rms_norm_gated(
         tmp[..n].copy_from_slice(&dst[..n]);
         rms_norm(&mut dst[..n], &tmp[..n], weight, eps);
         for i in 0..n {
-            dst[i] *= silu(gate[i]);
+            dst[i] *= exact_silu(gate[i]);
         }
     } else {
         for i in 0..n {
-            tmp[i] = dst[i] * silu(gate[i]);
+            tmp[i] = dst[i] * exact_silu(gate[i]);
         }
         rms_norm(&mut dst[..n], &tmp[..n], weight, eps);
     }
@@ -593,10 +578,9 @@ pub(super) fn norm_and_gate_head(
     }
 }
 
-/// Falcon-H1 Mamba block for one token step.
+/// Mamba-2 block for one token step.
 ///
-/// The block runs beside attention, not instead of it: input projection,
-/// depthwise conv with state, SiLU, the SSM scan, the gate multiply (or gated
+/// Input projection, depthwise conv with state, SiLU, the SSM scan, the gate multiply (or gated
 /// RMS norm), and the output projection. The scan's per-head, per-channel order
 /// and its state layout are load-bearing for bit parity.
 pub(super) fn mamba(
@@ -608,9 +592,6 @@ pub(super) fn mamba(
     let eps = instance.rms_epsilon;
     let ssm_in = instance.config.ssm_in_multiplier;
     let ssm_out = instance.config.ssm_out_multiplier;
-    let ts_min = instance.config.time_step_min;
-    let ts_max = instance.config.time_step_max;
-    let ts_floor = instance.config.time_step_floor;
     let rms_norm_enabled = instance.config.mamba_rms_norm;
     let norm_before_gate = instance.config.mamba_norm_before_gate;
     let label = format!("layer {index} mamba");
@@ -727,6 +708,19 @@ pub(super) fn mamba(
         quant_scales,
     )?;
 
+    // MuP scales the raw projections, not the activated convolution result.
+    let mut start = 0;
+    for (width, scale) in [inner, inner, groups_dstate, groups_dstate, head_count]
+        .into_iter()
+        .zip(ml.controls.projection)
+    {
+        if scale != 1.0 {
+            for value in &mut mamba_proj[start..start + width] {
+                *value *= scale;
+            }
+        }
+        start += width;
+    }
     // `[z | conv_input | dt]`.
     mamba_z[..inner].copy_from_slice(&mamba_proj[..inner]);
     mamba_x[..conv_channels].copy_from_slice(&mamba_proj[inner..inner + conv_channels]);
@@ -750,17 +744,18 @@ pub(super) fn mamba(
         .copy_from_slice(&mamba_x[inner + groups_dstate..inner + 2 * groups_dstate]);
 
     for h in 0..head_count {
-        let value = softplus(mamba_dt[h] + dt_bias[h]);
-        mamba_dt[h] = clamp_time_step(value, ts_min, ts_max, ts_floor);
+        // Both hybrids have an unbounded inference time step. The min/max
+        // used to initialize dt_bias are not runtime clipping limits.
+        mamba_dt[h] = exact_softplus(mamba_dt[h] + dt_bias[h]);
     }
 
     // `mambaScan`: the state layout is `(head * head_dim + channel) * d_state`.
     let x_inner = &mamba_x[..inner];
     for h in 0..head_count {
         let group = h / group_size;
-        let a = -fast_exp(a_log[h]);
+        let a = -a_log[h].exp();
         let dt_h = mamba_dt[h];
-        let d_a = fast_exp(a * dt_h);
+        let d_a = (a * dt_h).exp();
         let b_group = &mamba_b[group * d_state..(group + 1) * d_state];
         let c_group = &mamba_c[group * d_state..(group + 1) * d_state];
         for p in 0..head_dim {
@@ -778,14 +773,18 @@ pub(super) fn mamba(
     }
 
     if rms_norm_enabled && let Some(weight) = norm_values {
-        rms_norm_gated(
-            &mut mamba_y[..inner],
-            &mamba_z[..inner],
-            weight,
-            eps,
-            norm_before_gate,
-            &mut mamba_x[..inner],
-        );
+        let width = inner / ml.controls.norm_groups;
+        for start in (0..inner).step_by(width) {
+            let range = start..start + width;
+            rms_norm_gated(
+                &mut mamba_y[range.clone()],
+                &mamba_z[range.clone()],
+                &weight[range],
+                eps,
+                norm_before_gate,
+                &mut mamba_x[..width],
+            );
+        }
     } else {
         // `y[i] *= silu(z[i])`, vectorised in 8-lane chunks.
         silu_vec(&mut mamba_x[..inner], &mamba_z[..inner]);

@@ -119,11 +119,12 @@ pub fn gdp_recurrent(
         n_key_heads,
         n_householder,
         qkv_order,
+        false,
     )
 }
 
 /// Gated DeltaProduct (GDP) recurrent update with an optional lower bound on
-/// the log-decay exponent `g`.
+/// the log-decay exponent `g` and configurable head-major K/V/beta layout.
 #[allow(clippy::too_many_arguments)]
 pub fn gdp_recurrent_clamped(
     cuda: &Cuda,
@@ -144,6 +145,7 @@ pub fn gdp_recurrent_clamped(
     n_key_heads: usize,
     n_householder: usize,
     qkv_order: bool,
+    head_major: bool,
 ) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaGdpRecurrentF32";
     let n_c = dim(OP, "n", n)?;
@@ -202,6 +204,7 @@ pub fn gdp_recurrent_clamped(
                 nkh_c,
                 nh_c,
                 i32::from(qkv_order),
+                i32::from(head_major),
                 cuda.stream,
             )
         },

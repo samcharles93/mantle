@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::{
-    mamba_depthwise_conv, mamba_dt_softplus_clamp, mamba_ssm_scan, rmsnorm_gated_heads,
-    silu_f32_in_place_n,
+    group_rmsnorm_gated, mamba_depthwise_conv, mamba_dt_softplus_clamp, mamba_scale_proj_rows,
+    mamba_ssm_scan, silu_f32_in_place_n,
 };
 
 /// The short-conv block: `out_proj(c * conv(b * xg))`, with the conv state
@@ -450,6 +450,16 @@ pub(super) fn run_mamba(
         in_ready,
     )?;
 
+    mamba_scale_proj_rows(
+        cuda,
+        &mut ms.proj,
+        1,
+        m.d_in_proj,
+        inner,
+        groups_dstate,
+        m.controls.projection,
+    )?;
+
     // `[z (inner) | conv_in (conv_channels) | dt (head_count)]`.
     let conv_in = ms.proj.view(inner, conv_channels)?;
     mamba_depthwise_conv(
@@ -465,14 +475,8 @@ pub(super) fn run_mamba(
     silu_f32_in_place_n(cuda, &mut ms.conv_out, conv_channels)?;
 
     let mut dt_view = ms.proj.view(inner + conv_channels, head_count)?;
-    mamba_dt_softplus_clamp(
-        cuda,
-        &mut dt_view,
-        &m.dt_bias,
-        cfg.ts_min,
-        cfg.ts_max,
-        cfg.ts_floor,
-    )?;
+    // Both hybrids have an unbounded inference time step (`softplus(dt + dt_bias)`).
+    mamba_dt_softplus_clamp(cuda, &mut dt_view, &m.dt_bias, 0.0, f32::INFINITY, 0.0)?;
 
     let x_view = ms.conv_out.view(0, inner)?;
     let b_view = ms.conv_out.view(inner, groups_dstate)?;
@@ -497,17 +501,19 @@ pub(super) fn run_mamba(
     if cfg.rms_norm
         && let Some(weight) = &m.norm
     {
-        rmsnorm_gated_heads(
+        let group_size = inner / m.controls.norm_groups;
+        group_rmsnorm_gated(
             cuda,
-            &mut ms.y_gated,
+            Some(&mut ms.y_gated),
             &ms.y,
             &z_view,
             weight,
             eps,
-            inner,
+            group_size,
+            m.controls.norm_groups,
             1,
             cfg.norm_before_gate,
-            false,
+            None,
         )?;
     } else {
         silu_mul_n(cuda, &mut ms.y_gated, &z_view, &ms.y, inner)?;
