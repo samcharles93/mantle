@@ -2812,7 +2812,7 @@ for line in sys.stdin:
 "#;
         let cfg = McpServerConfig::new(
             "demo",
-            "python3",
+            if cfg!(windows) { "python" } else { "python3" },
             vec!["-u".to_string(), "-c".to_string(), script.to_string()],
         );
         let registry = Arc::new(McpRegistry::connect_all(&[cfg]).expect("connect"));

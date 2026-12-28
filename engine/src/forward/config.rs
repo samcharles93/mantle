@@ -40,7 +40,7 @@ pub struct ForwardConfig {
     /// [`Model`] advises `MADV_RANDOM` on the table shards to disable
     /// sequential readahead and issues page-coalesced `madvise(MADV_WILLNEED)`
     /// for the upcoming token or batch across all engram layers before layer 0
-    /// runs.
+    /// runs. Windows batches the same ranges through `PrefetchVirtualMemory`.
     pub engram_prefetch: bool,
     /// Optional recurrent-stage pass count for latent-looped decoders (`None`
     /// uses the model config's default).

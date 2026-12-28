@@ -762,7 +762,7 @@ pub(crate) struct EngramPrefetchStats {
     pub rows: usize,
     /// Raw page-aligned byte ranges before coalescing.
     pub raw_ranges: usize,
-    /// Coalesced page-aligned ranges advised via `madvise(MADV_WILLNEED)`.
+    /// Coalesced page-aligned ranges submitted for prefetch.
     pub merged_ranges: usize,
     /// Total page-aligned bytes advised.
     pub advised_bytes: usize,
@@ -867,6 +867,7 @@ impl<'a> MappingSet<'a> {
         }
     }
 
+    #[cfg(any(unix, windows))]
     fn get(&self, idx: usize) -> &'a Arc<Mmap> {
         if idx < self.inline.len() {
             self.inline[idx].expect("valid inline mapping index")
@@ -965,7 +966,33 @@ fn issue_willneed(mappings: &MappingSet<'_>, ranges: &[(usize, usize, usize)]) -
         }
         bytes
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let mut entries = [WIN32_MEMORY_RANGE_ENTRY::default(); 64];
+        let mut advised = 0;
+        for batch in ranges.chunks(entries.len()) {
+            let mut bytes = 0;
+            for (entry, &(map_idx, start, end)) in entries.iter_mut().zip(batch) {
+                let pages = &mappings.get(map_idx)[start..end];
+                entry.VirtualAddress = pages.as_ptr().cast_mut().cast();
+                entry.NumberOfBytes = pages.len();
+                bytes += pages.len();
+            }
+            // SAFETY: the mappings outlive the call. Windows takes address
+            // hints only; it does not write to the read-only mapped pages.
+            let ok = unsafe {
+                PrefetchVirtualMemory(GetCurrentProcess(), batch.len(), entries.as_ptr(), 0)
+            };
+            if ok != 0 {
+                advised += bytes;
+            }
+        }
+        advised
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (mappings, ranges);
         0
@@ -1010,7 +1037,7 @@ where
     }
 }
 
-/// Issue page-coalesced `madvise(MADV_WILLNEED)` for an explicit slice of table
+/// Issue page-coalesced prefetch hints for an explicit slice of table
 /// row indices of one [`NgramEmbedding`] block, reusing `ranges_buf` to avoid
 /// per-step allocations. Returns the total page-aligned bytes advised.
 pub fn prefetch_engram_block_rows(
@@ -1030,7 +1057,7 @@ pub fn prefetch_engram_block_rows(
 }
 
 /// Compute every [`NgramEmbedding`] table row that `tokens` will read across
-/// all layers of `instance` and issue page-coalesced `madvise(MADV_WILLNEED)`
+/// all layers of `instance` and issue page-coalesced prefetch hints
 /// ahead of layer 0 so SSD page reads overlap with earlier-layer compute.
 pub(crate) fn prefetch_engram_rows_with_buf(
     instance: &Instance,
@@ -1204,7 +1231,7 @@ mod tests {
         assert!(stats.layers > 0);
         assert!(stats.rows > 0);
         assert!(stats.raw_ranges >= stats.merged_ranges && stats.merged_ranges > 0);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         assert!(stats.advised_bytes > 0);
 
         let mut cfg_on = crate::forward::ForwardConfig::from_instance(&inst_on);

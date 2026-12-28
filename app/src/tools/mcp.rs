@@ -874,7 +874,7 @@ mod tests {
     fn mock_server_config(name: &str, script: &str, timeout: Duration) -> McpServerConfig {
         let mut cfg = McpServerConfig::new(
             name,
-            "python3",
+            if cfg!(windows) { "python" } else { "python3" },
             vec!["-u".to_string(), "-c".to_string(), script.to_string()],
         );
         cfg.timeout = timeout;
@@ -1110,15 +1110,37 @@ time.sleep(30)
 
         let cfg = mock_server_config("sleeper", &script, Duration::from_secs(5));
         let registry = McpRegistry::connect_all(&[cfg]).expect("connect sleeper");
-        let pid: i32 = fs::read_to_string(&pid_file)
+        let pid: u32 = fs::read_to_string(&pid_file)
             .expect("pid file")
             .trim()
             .parse()
             .expect("pid int");
+        assert_ne!(pid, 0);
+        #[cfg(windows)]
+        let process = {
+            use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+            // Keep a handle across Drop so PID reuse cannot affect the check.
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            assert!(!handle.is_null(), "{}", std::io::Error::last_os_error());
+            handle
+        };
         drop(registry);
 
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            // SAFETY: OpenProcess returned a valid handle with SYNCHRONIZE access.
+            let result = unsafe { WaitForSingleObject(process, 200) };
+            unsafe { CloseHandle(process) };
+            assert_eq!(
+                result, WAIT_OBJECT_0,
+                "child {pid} still running after Drop"
+            );
+        }
         #[cfg(unix)]
         {
+            let pid = i32::try_from(pid).expect("Unix pid");
             // Give the OS a brief moment to reap the terminated child.
             let mut alive = true;
             for _ in 0..20 {

@@ -2991,7 +2991,7 @@ for line in sys.stdin:
         let json_cfg = serde_json::json!({
             "mcpServers": {
                 "fromcfg": {
-                    "command": "python3",
+                    "command": if cfg!(windows) { "python" } else { "python3" },
                     "args": ["-u", "-c", py_script],
                     "env": {"TEST_ENV": "1"}
                 }

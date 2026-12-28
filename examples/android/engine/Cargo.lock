@@ -246,6 +246,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
+]
+
+[[package]]
 name = "clap_derive"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -802,12 +811,13 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mantle-app"
-version = "1.4.0"
+version = "1.6.0"
 dependencies = [
  "arrayvec",
  "axum",
  "base64",
  "clap",
+ "clap_complete",
  "ctrlc",
  "futures-core",
  "human-repr",
@@ -829,11 +839,11 @@ dependencies = [
 
 [[package]]
 name = "mantle-audio"
-version = "1.4.0"
+version = "1.6.0"
 
 [[package]]
 name = "mantle-decoding"
-version = "1.4.0"
+version = "1.6.0"
 dependencies = [
  "mantle-ops",
  "serde",
@@ -842,7 +852,7 @@ dependencies = [
 
 [[package]]
 name = "mantle-engine"
-version = "1.4.0"
+version = "1.6.0"
 dependencies = [
  "mantle-audio",
  "mantle-decoding",
@@ -854,6 +864,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -871,7 +882,7 @@ dependencies = [
 
 [[package]]
 name = "mantle-kernels"
-version = "1.4.0"
+version = "1.6.0"
 dependencies = [
  "mcf",
  "rayon",
@@ -879,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "mantle-model"
-version = "1.4.0"
+version = "1.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -887,16 +898,15 @@ dependencies = [
 
 [[package]]
 name = "mantle-ops"
-version = "1.4.0"
+version = "1.6.0"
 dependencies = [
  "jpeg-decoder",
- "mantle-model",
  "png",
 ]
 
 [[package]]
 name = "mantle-tokenizer"
-version = "1.4.0"
+version = "1.6.0"
 dependencies = [
  "mcf",
  "regex",
@@ -913,7 +923,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "mcf"
-version = "1.4.0"
+version = "1.6.0"
 dependencies = [
  "blake3",
  "ed25519-dalek",

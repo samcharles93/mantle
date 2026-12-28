@@ -754,12 +754,14 @@ fn generated_arch_matrix_matches_docs_and_oracle_fixtures() {
     } else {
         let disk_md = std::fs::read_to_string(&md_path).expect("read architecture-matrix.md");
         assert_eq!(
-            disk_md, md,
+            disk_md.replace("\r\n", "\n"),
+            md,
             "docs/architecture-matrix.md is out of date; run `MANTLE_UPDATE_ARCH_MATRIX=1 cargo test -p mantle-engine --test arch_matrix`"
         );
         let disk_json = std::fs::read_to_string(&json_path).expect("read architecture-matrix.json");
         assert_eq!(
-            disk_json, json,
+            disk_json.replace("\r\n", "\n"),
+            json,
             "docs/architecture-matrix.json is out of date; run `MANTLE_UPDATE_ARCH_MATRIX=1 cargo test -p mantle-engine --test arch_matrix`"
         );
     }

@@ -339,6 +339,8 @@ fn container_set_reads_verifies_signs_and_rejects_tampering() {
     let set_map = ContainerSet::map(&p0).unwrap();
     assert_eq!(set_map.tensor_data(&index, 0).unwrap(), t0_bytes.as_slice());
     assert_eq!(set_map.tensor_data(&index, 1).unwrap(), t1_bytes.as_slice());
+    // Windows will not truncate a shard while a mapped view is live.
+    drop(set_map);
 
     // 3. In-memory from_files mode
     let b0 = fs::read(&p0).unwrap();

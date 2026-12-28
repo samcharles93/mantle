@@ -123,7 +123,7 @@ To reproduce the cold-SSD numbers cleanly without rebooting, evict the model fil
 
 - **Still 16 random page reads per token on cold misses:** all 8 heads of each n-gram order (`n = 2` and `n = 3`) share the same 64-bit hash `mixed`, differing only by prime modulus and offset. Re-laying out the shard in MCF so heads of the same order sit closer on disk could cut random page reads further, though it requires an explicit format conversion step.
 - **Decode speedup is modest on warm cache:** once hot rows sit in RAM or the 8 MiB VRAM cache, MoE weight streaming dominates decode (`~27 tok/s` on 4 GiB), so the engram pipeline's biggest visible win is cold TTFT (`1:50 -> 20s`) and eliminating stutter when new n-grams touch cold regions of the `11.52 GiB` table.
-- **POSIX `madvise` path:** lookahead prefetching uses `#[cfg(unix)]` `madvise`; non-Unix builds fall back cleanly to direct reads without breaking random-access I/O.
+- **Lookahead prefetching:** Unix uses `madvise`; Windows batches the same coalesced ranges through `PrefetchVirtualMemory`. Other platforms read on demand. These are hints only; set `MANTLE_ENGRAM_PREFETCH=0` to disable them.
 
 ---
 

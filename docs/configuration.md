@@ -51,6 +51,7 @@ and `mantle config set`:
 | `MANTLE_CPU_MAX_BATCH` | `256` | Prompt chunk size for CPU batched prefill, clamped to `[1, 4096]`. |
 | `MANTLE_PREFILL_TILE` | `MAX_TILE_ROWS` | Rows per CPU prefill attention tile (clamped to `[1, MAX_TILE_ROWS]`). |
 | `MANTLE_PREFILL_KV_SPLIT` | `1` (enabled) | Set to `0`/`false`/`off`/`no` to disable KV-head splitting during CPU prefill attention. |
+| `MANTLE_ENGRAM_PREFETCH` | `1` (enabled) | Prefetch mapped n-gram rows for CPU and CUDA host gathers using `madvise` on Unix or `PrefetchVirtualMemory` on Windows. Set to `0`, `false`, `off`, `no`, `f`, or `n` to read on demand. |
 | `MANTLE_ATTN_MIN_WINDOW` | `32` | Minimum context window before CPU decode attention splits heads across the thread pool. |
 | `MANTLE_TILE_M` | `32` | Dense f32/BF16 GEMM M tile override (`[1, 64]`). |
 | `MANTLE_TILE_N` | `32` | Dense f32/BF16 GEMM N tile override (`[1, 64]`). |
