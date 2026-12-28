@@ -6,6 +6,9 @@ pub(super) fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
     if latent_loop::is_latent_loop_model(instance) {
         return latent_loop::dims_of_latent_loop(instance);
     }
+    if mistral5::is_mistral5_model(instance) {
+        return mistral5::dims_of_mistral5(instance);
+    }
     let hidden = instance.config.embedding_length;
     let vocab = instance.config.vocab_size;
     let mut n_head = instance.head_count;
@@ -281,6 +284,10 @@ pub(super) fn planned_weight_bytes_inner(
             &mut seen,
             &mut total,
         )?;
+        return Ok(total);
+    }
+    if mistral5::is_mistral5_model(instance) {
+        mistral5::account_mistral5_weights(instance, &mut seen, &mut total)?;
         return Ok(total);
     }
     for (index, layer) in instance.layers.iter().enumerate() {
@@ -628,6 +635,14 @@ pub(super) fn planned_aux_bytes_full(
         count += ll_count;
         return Ok((bytes, count));
     }
+    if mistral5::is_mistral5_model(instance) {
+        let (m5_aux, m5_count) = mistral5::planned_mistral5_aux_bytes(instance)?;
+        bytes = bytes
+            .checked_add(m5_aux)
+            .ok_or_else(|| shape("residency", "mistral5 auxiliary size overflows usize"))?;
+        count += m5_count;
+        return Ok((bytes, count));
+    }
     let (stream_aux, stream_count) = planned_stream_aux_bytes(instance)?;
     bytes = bytes
         .checked_add(stream_aux)
@@ -877,6 +892,9 @@ fn planned_kv_rounded(
             loop_passes,
             granule,
         );
+    }
+    if mistral5::is_mistral5_model(instance) {
+        return mistral5::planned_mistral5_kv_rounded(instance, kv_type, context, granule);
     }
     let overflow = || shape("kv cache", "allocation size overflows usize");
     let is_block = looped::is_block_residual_model(instance);

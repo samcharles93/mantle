@@ -387,6 +387,7 @@ pub struct DeviceSequenceState {
     pub(super) ngram: Vec<Option<DeviceNgramState>>,
     pub(super) looped: Option<super::looped::DeviceLoopedSeqState>,
     pub(super) latent_loop: Option<super::latent_loop::DeviceLatentLoopSeqState>,
+    pub(super) mistral5: Option<super::mistral5::DeviceMistral5SeqState>,
     /// Set by [`Self::reset`] so GPU recurrent buffers are zeroed before the
     /// next prefill or decode step without requiring `&Cuda` in `reset()`.
     pub(super) recurrent_dirty: bool,
@@ -506,6 +507,11 @@ impl DeviceSequenceState {
             .as_deref()
             .map(|ll| ll.new_sequence_state(&model.cuda, model.kv_type))
             .transpose()?;
+        let mistral5 = model
+            .mistral5
+            .as_deref()
+            .map(|m5| m5.new_sequence_state(&model.cuda, model.kv_type))
+            .transpose()?;
         let slot_free_event = Some(model.cuda.acquire_event()?.record_on(model.cuda.stream)?);
         Ok(Self {
             pos: 0,
@@ -516,6 +522,7 @@ impl DeviceSequenceState {
             ngram,
             looped,
             latent_loop,
+            mistral5,
             recurrent_dirty: false,
             slot_free_event,
         })
@@ -536,7 +543,8 @@ impl DeviceSequenceState {
             || self
                 .latent_loop
                 .as_ref()
-                .is_some_and(|ll| ll.has_recurrent());
+                .is_some_and(|ll| ll.has_recurrent())
+            || self.mistral5.as_ref().is_some_and(|m5| m5.has_recurrent());
     }
 
     /// Waits for any park that was still reading this recycled slot to finish.
@@ -585,6 +593,9 @@ impl DeviceSequenceState {
         }
         if let Some(ll) = &mut self.latent_loop {
             ll.reset_recurrent(cuda)?;
+        }
+        if let Some(m5) = &mut self.mistral5 {
+            m5.reset_recurrent(cuda)?;
         }
         self.recurrent_dirty = false;
         Ok(())

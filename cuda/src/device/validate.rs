@@ -78,6 +78,9 @@ pub(super) fn validate_supported_with(
     if latent_loop::is_latent_loop_model(instance) {
         return latent_loop::validate_latent_loop(instance, kv_type, loop_passes, specache);
     }
+    if mistral5::is_mistral5_model(instance) {
+        return mistral5::validate_mistral5(instance, kv_type, specache);
+    }
     let config = &instance.config;
     let is_block = looped::is_block_residual_model(instance);
     if let Some(sc) = specache {

@@ -3952,6 +3952,7 @@ unsafe extern "C" {
         out: *mut f32,
         scale: f32,
         l2_eps: f32,
+        decay_lower_bound: f32,
         n: i32,
         head_key_dim: i32,
         head_value_dim: i32,
@@ -4045,6 +4046,82 @@ unsafe extern "C" {
         exit_gate: *const f32,
         n_rows: i32,
         hidden: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaWideResidualReadF32(
+        out: *mut f32,
+        streams: *const f32,
+        read_logit: *const f32,
+        n_rows: i32,
+        n_streams: i32,
+        hidden: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaWideResidualWriteF32(
+        streams: *mut f32,
+        update: *const f32,
+        write_logit: *const f32,
+        retention_logit: *const f32,
+        max_forget: f32,
+        n_rows: i32,
+        n_streams: i32,
+        hidden: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaClampedRelu2F32(
+        data: *mut f32,
+        n: i32,
+        clamp_scale: f32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaDsaScoreSelectF32(
+        packed_keys: *mut u64,
+        out_indices: *mut i32,
+        q: *const f32,
+        k_cache: *const f32,
+        weights: *const f32,
+        n_rows: i32,
+        start_pos: i32,
+        heads: i32,
+        head_dim: i32,
+        topk: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaGatherKvFp4(
+        dst_k: *mut u8,
+        dst_k_scales: *mut u8,
+        dst_v: *mut u8,
+        dst_v_scales: *mut u8,
+        src_k: *const u8,
+        src_k_scales: *const u8,
+        src_v: *const u8,
+        src_v_scales: *const u8,
+        indices: *const i32,
+        count: i32,
+        kv_stride: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaMistral5RouteTopkF32(
+        out_indices: *mut i32,
+        out_weights: *mut f32,
+        logits: *const f32,
+        biases: *const f32,
+        n_rows: i32,
+        num_experts: i32,
+        top_k: i32,
+        routed_scale: f32,
+        bias_in_logit_space: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn mantleCudaWeightedAccumF32(
+        dst: *mut f32,
+        src: *const f32,
+        weight: f32,
+        n: i32,
         stream: CudaStream,
     ) -> i32;
 }

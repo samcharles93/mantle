@@ -387,6 +387,8 @@ pub struct GdpLayer {
     pub channel_order: GdpChannelOrder,
     pub norm_before_gate: bool,
     pub l2_eps: f32,
+    /// Optional lower clamp on the log-decay exponent `g` (e.g. `-20.0` on Mistral 5 Flash).
+    pub decay_lower_bound: Option<f32>,
     /// `(kernel_len - 1) * conv_dim` floats for single-pass models.
     pub conv_state: Vec<f32>,
     /// `num_value_heads * head_key_dim * head_value_dim` floats for single-pass models.
@@ -1070,6 +1072,121 @@ pub struct ModelConfig {
     /// Latent-loop stage split, loop bounds, and KV cache policy when the
     /// architecture runs an `input -> recurrent^k -> output` schedule.
     pub latent_loop: Option<LatentLoopConfig>,
+    /// NemoChonk / Mistral 5 wide-residual, DSA, and latent-shortcut MoE config.
+    pub mistral5: Option<Mistral5Config>,
+}
+
+/// Validated runtime configuration for NemoChonk / Mistral 5 (`mistral_large5`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mistral5Config {
+    pub num_residual_streams: usize,
+    pub wide_residual_max_forget: f32,
+    pub activ_tanh_clamp_scale: f32,
+    pub moe_latent_size: usize,
+    pub moe_shortcut_pos1: bool,
+    pub moe_expert_latent_rms_norm: bool,
+    /// True when `router_bias_space == "logit"`, false for `"score"`.
+    pub moe_router_bias_in_logit_space: bool,
+    pub dsa_topk: usize,
+    pub dsa_norm_eps: f32,
+}
+
+/// Static logit parameters for one Mistral 5 wide-residual connection.
+pub struct WideResidualConn {
+    pub read_logit: LoadedVec,
+    pub write_logit: LoadedVec,
+    pub retention_logit: LoadedVec,
+}
+
+/// Mistral 5 DeepSeek-style Sparse Attention (DSA) per-token indexer.
+pub struct DsaIndexer {
+    pub wq_b: Weight,
+    pub wk: Weight,
+    pub q_norm: LoadedVec,
+    pub q_norm_bias: LoadedVec,
+    pub k_norm: LoadedVec,
+    pub k_norm_bias: LoadedVec,
+    pub weights_proj: Weight,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub topk: usize,
+    pub norm_eps: f32,
+    /// Cached LayerNormed indexer keys, `[max_context * head_dim]`.
+    pub key_cache: Vec<f32>,
+    /// Gathered top-k KV rows when `pos + 1 > topk`.
+    pub selected: Option<crate::kv::AttnCache>,
+    /// Ascending selected causal positions for the current step (empty when dense).
+    pub selection: Vec<usize>,
+}
+
+impl DsaIndexer {
+    pub fn reset(&mut self) {
+        self.key_cache.fill(0.0);
+        self.selection.clear();
+    }
+}
+
+/// How a Mistral 5 full-attention block computes sparse key indices.
+pub enum DsaIndexerMode {
+    None,
+    Full(Box<DsaIndexer>),
+    Shared { source_block: usize },
+}
+
+/// One routed expert operating in Mistral 5's compressed latent space.
+pub struct LatentShortcutMoeExpert {
+    pub w1: Weight,
+    pub w2: Weight,
+}
+
+/// Optional dense shared expert running beside the routed latent experts.
+pub struct LatentShortcutSharedExpert {
+    pub w1: Weight,
+    pub w2: Weight,
+}
+
+/// Mistral 5 latent shortcut MoE block (`E` sublayer).
+pub struct LatentShortcutMoeLayer {
+    pub shortcut_read_logit: LoadedVec,
+    pub shortcut_pre_norm: LoadedVec,
+    pub down_proj: Weight,
+    pub latent_norm: Option<LoadedVec>,
+    pub up_proj: Weight,
+    pub router: Weight,
+    pub router_biases: Option<LoadedVec>,
+    pub top_k: usize,
+    pub routed_scale: f32,
+    pub router_bias_in_logit_space: bool,
+    pub experts: Vec<LatentShortcutMoeExpert>,
+    pub shared: Option<LatentShortcutSharedExpert>,
+}
+
+/// Feed-forward sublayer attached to a Mistral 5 decoder block.
+pub enum Mistral5Ffn {
+    None,
+    Dense {
+        ffn_conn: WideResidualConn,
+        ffn_norm: LoadedVec,
+        w1: Weight,
+        w2: Weight,
+    },
+    Moe {
+        ffn_conn: WideResidualConn,
+        ffn_norm: Option<LoadedVec>,
+        moe: Box<LatentShortcutMoeLayer>,
+    },
+}
+
+/// Per-block Mistral 5 wide-residual, DSA indexer, and FFN state.
+pub struct Mistral5Layer {
+    pub attn_conn: WideResidualConn,
+    pub dsa_indexer: DsaIndexerMode,
+    pub ffn: Mistral5Ffn,
+}
+
+/// Model-level Mistral 5 weights.
+pub struct Mistral5Globals {
+    pub wide_residual_readout: LoadedVec,
 }
 
 impl ModelConfig {
@@ -1595,6 +1712,8 @@ pub struct Layer {
     pub moe: Option<MoELayer>,
     /// ZAYA top-1 EDA-routed MoE block with a skip expert.
     pub zaya_moe: Option<Box<ZayaMoeLayer>>,
+    /// NemoChonk / Mistral 5 wide-residual, DSA, and latent-shortcut MoE block.
+    pub mistral5: Option<Box<Mistral5Layer>>,
 
     pub ffn_up: Option<Weight>,
     pub ffn_gate: Option<Weight>,
@@ -1738,6 +1857,8 @@ pub struct Instance {
     /// Model-level loop conditioner, seam, and state-update weights for a
     /// latent-looped decoder.
     pub latent_loop: Option<Box<LatentLoopWeights>>,
+    /// Model-level NemoChonk / Mistral 5 wide-residual readout weights.
+    pub mistral5: Option<Box<Mistral5Globals>>,
 }
 
 /// One weight in a loaded model, for swapping it in place.
@@ -1897,6 +2018,24 @@ impl Instance {
                 out.push(&mut moe.router_proj);
                 for expert in &mut moe.experts {
                     out.extend([&mut expert.gate_up, &mut expert.down]);
+                }
+            }
+            if let Some(m5) = layer.mistral5.as_mut() {
+                if let DsaIndexerMode::Full(idx) = &mut m5.dsa_indexer {
+                    out.extend([&mut idx.wq_b, &mut idx.wk, &mut idx.weights_proj]);
+                }
+                match &mut m5.ffn {
+                    Mistral5Ffn::None => {}
+                    Mistral5Ffn::Dense { w1, w2, .. } => out.extend([w1, w2]),
+                    Mistral5Ffn::Moe { moe, .. } => {
+                        out.extend([&mut moe.down_proj, &mut moe.up_proj, &mut moe.router]);
+                        if let Some(shared) = moe.shared.as_mut() {
+                            out.extend([&mut shared.w1, &mut shared.w2]);
+                        }
+                        for expert in &mut moe.experts {
+                            out.extend([&mut expert.w1, &mut expert.w2]);
+                        }
+                    }
                 }
             }
         }

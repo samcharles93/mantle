@@ -1298,6 +1298,9 @@ pub(super) fn plan_dense_ffn_residency(
     let n = instance.layers.len();
     let all_device = vec![true; n];
     let is_latent_loop = latent_loop::is_latent_loop_model(instance);
+    if mistral5::is_mistral5_model(instance) {
+        return Ok(all_device);
+    }
     let has_dense = if is_latent_loop {
         instance.layers.iter().any(|l| l.attn_type == "mlp")
     } else {

@@ -1,6 +1,6 @@
 //! Scratch buffer layouts and attention parameter snapshots.
 
-use super::{GdpDims, GdpScratch, StreamDims, StreamScratch};
+use super::{GdpDims, GdpScratch, Mistral5Dims, Mistral5Scratch, StreamDims, StreamScratch};
 
 pub(crate) type BlockWithStreams = (Vec<Vec<f32>>, Vec<f32>);
 
@@ -90,6 +90,8 @@ pub(crate) struct Dims {
     pub(crate) zaya: ZayaDims,
     /// Gated DeltaProduct (GDP) linear-attention widths; zero without GDP layers.
     pub(crate) gdp: GdpDims,
+    /// NemoChonk / Mistral 5 wide-residual, DSA, and latent-shortcut MoE widths.
+    pub(crate) mistral5: Mistral5Dims,
 }
 
 pub(crate) struct Scratch {
@@ -150,6 +152,8 @@ pub(crate) struct Scratch {
     pub(crate) zaya: ZayaScratch,
     /// Gated DeltaProduct (GDP) linear-attention scratch.
     pub(crate) gdp: GdpScratch,
+    /// NemoChonk / Mistral 5 wide-residual, DSA, and latent-shortcut MoE scratch.
+    pub(crate) mistral5: Mistral5Scratch,
 }
 
 impl Scratch {
@@ -199,6 +203,7 @@ impl Scratch {
             mamba_out: vec![0.0; d.hidden],
             zaya: ZayaScratch::new(&d.zaya, d.max_q_dim, d.max_kv_stride),
             gdp: GdpScratch::new(&d.gdp),
+            mistral5: Mistral5Scratch::new(&d.mistral5, d.hidden),
         }
     }
 }

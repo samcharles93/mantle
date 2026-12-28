@@ -591,6 +591,7 @@ pub(crate) fn ineligible_reason(
         return Some("zaya input affine scaling runs the exact token-by-token path".into());
     }
     if instance.latent_loop.is_some()
+        || instance.mistral5.is_some()
         || instance
             .layers
             .iter()
@@ -5680,6 +5681,7 @@ mod tests {
             post_mlp_residual_scale: None,
             moe: None,
             zaya_moe: None,
+            mistral5: None,
             ffn_up: None,
             ffn_gate: None,
             ffn_down: None,
@@ -5778,6 +5780,7 @@ mod tests {
                     mtp_config: None,
                     single_forward: None,
                     latent_loop: None,
+                    mistral5: None,
                 },
                 embeddings: bf16_weight("embed", vocab, hidden, 1),
                 head_input: HeadInput::Norm(norm_vec("output_norm")),
@@ -5810,6 +5813,7 @@ mod tests {
                 tap_drafter: None,
                 nextn_mtp: None,
                 latent_loop: None,
+                mistral5: None,
             }
         };
 

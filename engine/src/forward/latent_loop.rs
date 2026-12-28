@@ -221,10 +221,15 @@ pub(crate) fn gdp_step(
     let a_in = &gdp_scratch.a[..h_v];
     let b_in = &gdp_scratch.b[..b_dim];
 
+    let decay_lower_bound = gdp.decay_lower_bound;
     let run_head = |hv: usize, head_state: &mut [f32], out_head: &mut [f32]| {
         let g = hv / group_ratio;
         let q_head = &q_vec[g * d_k..(g + 1) * d_k];
-        let decay = (-a_log[hv].exp() * exact_softplus(a_in[hv] + dt_bias[hv])).exp();
+        let mut log_decay = -a_log[hv].exp() * exact_softplus(a_in[hv] + dt_bias[hv]);
+        if let Some(lb) = decay_lower_bound {
+            log_decay = log_decay.max(lb);
+        }
+        let decay = log_decay.exp();
         for s in 0..m {
             let k_head = &k_steps[(s * h_k + g) * d_k..(s * h_k + g + 1) * d_k];
             let v_head = &v_steps[(s * h_v + hv) * d_v..(s * h_v + hv + 1) * d_v];
@@ -1220,6 +1225,7 @@ mod tests {
             channel_order,
             norm_before_gate,
             l2_eps: 1e-6,
+            decay_lower_bound: None,
             conv_state: Vec::new(),
             recurrent_state: Vec::new(),
         }

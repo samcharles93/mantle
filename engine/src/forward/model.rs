@@ -476,7 +476,7 @@ impl Model {
 
     /// Whether SpeCache proxy-guided sparse attention is supported on this model.
     pub fn supports_specache(&self) -> bool {
-        self.latent_loop.is_none()
+        self.latent_loop.is_none() && self.instance.mistral5.is_none()
     }
 
     /// Whether prompt-lookup draft-and-verify is supported on this model.
@@ -539,6 +539,11 @@ impl Model {
             }
             if let Some(indexer) = &mut layer.qsa_indexer {
                 indexer.reset();
+            }
+            if let Some(m5) = &mut layer.mistral5
+                && let crate::runtime::DsaIndexerMode::Full(idx) = &mut m5.dsa_indexer
+            {
+                idx.reset();
             }
         }
     }

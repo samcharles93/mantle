@@ -145,6 +145,7 @@ fn synthetic_gqa_instance(
         mtp_config: None,
         single_forward: None,
         latent_loop: None,
+        mistral5: None,
     };
 
     let w_scale = 0.35 / (hidden as f32).sqrt();
@@ -252,6 +253,7 @@ fn synthetic_gqa_instance(
             post_mlp_residual_scale: None,
             moe: None,
             zaya_moe: None,
+            mistral5: None,
             ffn_up: Some(pseudo_weight(
                 &format!("layers.{idx}.ffn_up"),
                 ffn,
@@ -308,6 +310,7 @@ fn synthetic_gqa_instance(
         tap_drafter: None,
         nextn_mtp: None,
         latent_loop: None,
+        mistral5: None,
     }
 }
 

@@ -44,10 +44,9 @@ enum Profile {
     FusedQGate,
     InklingLooped,
     Dory2Looped,
+    Mistral5,
     PredictionBlock,
     ZayaCca,
-    /// Config/spec/inventory only: no forward in this runtime yet.
-    Unsupported,
 }
 
 struct Entry {
@@ -230,8 +229,8 @@ fn entries() -> Vec<Entry> {
         Entry {
             spec_fn: "mistral5_spec",
             spec: mistral5_fixture_spec,
-            profile: Profile::Unsupported,
-            notes: "Config/spec/inventory only (wide residual + GDP + DSA + latent shortcut MoE); no forward yet",
+            profile: Profile::Mistral5,
+            notes: "Wide residual + GDP + DSA sparse MQA + clamped ReLU2 + latent shortcut MoE (CPU + CUDA)",
         },
         Entry {
             spec_fn: "dory2_spec",
@@ -363,6 +362,7 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
         post_mlp_residual_scale: None,
         moe: None,
         zaya_moe: None,
+        mistral5: None,
         ffn_up: Some(bf16_weight("up", ffn, hidden)),
         ffn_gate: Some(bf16_weight("gate", ffn, hidden)),
         ffn_down: Some(bf16_weight("down", hidden, ffn)),
@@ -477,9 +477,9 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
         | Profile::FusedQGate
         | Profile::InklingLooped
         | Profile::Dory2Looped
+        | Profile::Mistral5
         | Profile::PredictionBlock
-        | Profile::ZayaCca
-        | Profile::Unsupported => {}
+        | Profile::ZayaCca => {}
     }
 
     Instance {
@@ -546,6 +546,7 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
             mtp_config: None,
             single_forward: None,
             latent_loop: None,
+            mistral5: None,
         },
         embeddings: bf16_weight("embed", vocab, hidden),
         head_input: HeadInput::Norm(norm_vec("output_norm", hidden)),
@@ -601,6 +602,7 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
         tap_drafter: None,
         nextn_mtp: None,
         latent_loop: None,
+        mistral5: None,
     }
 }
 
@@ -625,31 +627,34 @@ fn evaluate_all() -> Vec<Row> {
             let is_decoder = spec.blocks == BlockSource::Decoder
                 && !matches!(
                     entry.profile,
-                    Profile::InklingLooped | Profile::Dory2Looped | Profile::PredictionBlock
+                    Profile::InklingLooped
+                        | Profile::Dory2Looped
+                        | Profile::Mistral5
+                        | Profile::PredictionBlock
                 );
 
-            let (cpu_prefill, cpu_cb, cpu_lookup) =
-                if matches!(entry.profile, Profile::ZayaCca | Profile::Unsupported) {
-                    // ZAYA CCA + EDA-MoE runs on the CPU per-token path and the
-                    // self-speculative `zaya_diffusion` driver; `Unsupported`
-                    // architectures carry config/spec/inventory only with no forward.
-                    (false, false, false)
-                } else if is_decoder {
-                    match DenseModel::new(synth_instance(&spec.name, entry.profile)) {
-                        Ok(model) => (
-                            model.can_batch(4),
-                            ContinuousBatcher::supports(&model),
-                            true,
-                        ),
-                        Err(_) => (false, false, false),
-                    }
-                } else {
-                    (false, false, false)
-                };
+            let (cpu_prefill, cpu_cb, cpu_lookup) = if matches!(entry.profile, Profile::ZayaCca) {
+                // ZAYA CCA + EDA-MoE runs on the CPU per-token path and the
+                // self-speculative `zaya_diffusion` driver.
+                (false, false, false)
+            } else if is_decoder {
+                match DenseModel::new(synth_instance(&spec.name, entry.profile)) {
+                    Ok(model) => (
+                        model.can_batch(4),
+                        ContinuousBatcher::supports(&model),
+                        true,
+                    ),
+                    Err(_) => (false, false, false),
+                }
+            } else {
+                (false, false, false)
+            };
 
-            let cuda_prefill = (is_decoder
-                && !matches!(entry.profile, Profile::ZayaCca | Profile::Unsupported))
-                || matches!(entry.profile, Profile::InklingLooped | Profile::Dory2Looped);
+            let cuda_prefill = (is_decoder && !matches!(entry.profile, Profile::ZayaCca))
+                || matches!(
+                    entry.profile,
+                    Profile::InklingLooped | Profile::Dory2Looped | Profile::Mistral5
+                );
             let cuda_cb = matches!(
                 entry.profile,
                 Profile::Dense
@@ -664,10 +669,13 @@ fn evaluate_all() -> Vec<Row> {
                     | Profile::FusedQGate
                     | Profile::InklingLooped
                     | Profile::Dory2Looped
+                    | Profile::Mistral5
             );
-            let cuda_graphs = (is_decoder
-                && !matches!(entry.profile, Profile::ZayaCca | Profile::Unsupported))
-                || matches!(entry.profile, Profile::InklingLooped | Profile::Dory2Looped);
+            let cuda_graphs = (is_decoder && !matches!(entry.profile, Profile::ZayaCca))
+                || matches!(
+                    entry.profile,
+                    Profile::InklingLooped | Profile::Dory2Looped | Profile::Mistral5
+                );
             let mtp = spec.prediction.is_some()
                 || spec.name == "inkling2_loop"
                 || spec.blocks == BlockSource::Prediction;

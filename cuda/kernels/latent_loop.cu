@@ -82,6 +82,7 @@ __global__ void gdp_recurrent_fast_64x32_f32_kernel(
     float* __restrict__ out,
     float scale,
     float l2_eps,
+    float decay_lower_bound,
     int n,
     int n_value_heads,
     int n_key_heads,
@@ -125,7 +126,8 @@ __global__ void gdp_recurrent_fast_64x32_f32_kernel(
         const float* row = conv_out + (size_t)t * (size_t)conv_dim;
         if (tid == 0) {
             const float da = a_in[(size_t)t * (size_t)n_value_heads + (size_t)hv] + dt_b;
-            s_scalars[0] = expf(-expf(a) * ll_softplus(da));
+            const float log_dec = fmaxf(-expf(a) * ll_softplus(da), decay_lower_bound);
+            s_scalars[0] = expf(log_dec);
         }
         __syncthreads();
         const float dec = s_scalars[0];
@@ -221,6 +223,7 @@ __global__ void gdp_recurrent_generic_f32_kernel(
     float* __restrict__ out,
     float scale,
     float l2_eps,
+    float decay_lower_bound,
     int n,
     int head_key_dim,
     int head_value_dim,
@@ -257,7 +260,8 @@ __global__ void gdp_recurrent_generic_f32_kernel(
         const float* row = conv_out + (size_t)t * (size_t)conv_dim;
         if (tid == 0) {
             const float da = a_in[(size_t)t * (size_t)n_value_heads + (size_t)hv] + dt_b;
-            s_scalars[0] = expf(-expf(a) * ll_softplus(da));
+            const float log_dec = fmaxf(-expf(a) * ll_softplus(da), decay_lower_bound);
+            s_scalars[0] = expf(log_dec);
         }
         __syncthreads();
         const float dec = s_scalars[0];
@@ -674,6 +678,7 @@ int mantleCudaGdpRecurrentF32(
     float* out,
     float scale,
     float l2_eps,
+    float decay_lower_bound,
     int n,
     int head_key_dim,
     int head_value_dim,
@@ -692,8 +697,8 @@ int mantleCudaGdpRecurrentF32(
     }
     if (head_key_dim == 64 && head_value_dim == 32) {
         gdp_recurrent_fast_64x32_f32_kernel<<<n_value_heads, 64, 0, stream>>>(
-            state, conv_out, a_log, a_in, b_in, dt_bias, out, scale, l2_eps, n, n_value_heads,
-            n_key_heads, n_householder, qkv_order);
+            state, conv_out, a_log, a_in, b_in, dt_bias, out, scale, l2_eps, decay_lower_bound, n,
+            n_value_heads, n_key_heads, n_householder, qkv_order);
         return cudaGetLastError();
     }
     int block = 128;
@@ -701,8 +706,8 @@ int mantleCudaGdpRecurrentF32(
     const size_t shmem = ((size_t)head_key_dim + (size_t)head_value_dim + (size_t)block + 2)
         * sizeof(float);
     gdp_recurrent_generic_f32_kernel<<<n_value_heads, block, shmem, stream>>>(
-        state, conv_out, a_log, a_in, b_in, dt_bias, out, scale, l2_eps, n, head_key_dim,
-        head_value_dim, n_value_heads, n_key_heads, n_householder, qkv_order);
+        state, conv_out, a_log, a_in, b_in, dt_bias, out, scale, l2_eps, decay_lower_bound, n,
+        head_key_dim, head_value_dim, n_value_heads, n_key_heads, n_householder, qkv_order);
     return cudaGetLastError();
 }
 

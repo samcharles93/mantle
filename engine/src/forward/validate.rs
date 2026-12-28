@@ -939,15 +939,27 @@ pub(super) fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
 
     let mut validator = Validator::new(instance);
     validator.validate_input_and_latent_loop()?;
-    for (index, layer) in instance.layers.iter().enumerate() {
-        validator.validate_layer(index, layer)?;
-    }
+    let mistral5 = if super::mistral5::is_mistral5_instance(instance) {
+        super::mistral5::validate_mistral5(
+            instance,
+            hidden,
+            &mut validator.quant_blocks,
+            &mut validator.max_ffn,
+            &mut validator.max_head_dim,
+            &mut validator.gdp,
+        )?
+    } else {
+        for (index, layer) in instance.layers.iter().enumerate() {
+            validator.validate_layer(index, layer)?;
+        }
+        super::Mistral5Dims::default()
+    };
     let per_layer_total = validator.validate_per_layer_inputs(vocab)?;
     validator.track(&instance.output)?;
     let streams = streams::validate_streams(instance, hidden, &mut validator.quant_blocks)?;
 
     let max_ffn = validator.max_ffn;
-    let max_head_dim = validator.max_head_dim;
+    let max_head_dim = validator.max_head_dim.max(instance.head_dim);
     let max_q_dim = instance.head_count * max_head_dim;
     let max_kv_stride = instance
         .layers
@@ -955,7 +967,7 @@ pub(super) fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         .map(|layer| layer.head_kv * layer.head_dim)
         .max()
         .unwrap_or(0);
-    if (max_ffn == 0 && validator.gdp.conv_dim == 0)
+    if (max_ffn == 0 && validator.gdp.conv_dim == 0 && mistral5.streams == 0)
         || (max_q_dim == 0 && validator.gdp.conv_dim == 0)
         || (max_kv_stride == 0 && validator.gdp.conv_dim == 0)
     {
@@ -984,6 +996,7 @@ pub(super) fn validate(instance: &Instance) -> Result<Dims, ForwardError> {
         streams,
         zaya: validator.zaya,
         gdp: validator.gdp,
+        mistral5,
     })
 }
 

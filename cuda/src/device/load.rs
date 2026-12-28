@@ -98,6 +98,7 @@ impl DeviceModel {
         )?;
         let is_looped = looped::is_block_residual_model(&instance);
         let is_latent_loop = latent_loop::is_latent_loop_model(&instance);
+        let is_mistral5 = mistral5::is_mistral5_model(&instance);
 
         // MTP is strictly opt-in via `options.mtp`; never infer it from container contents.
         if !options.mtp {
@@ -233,6 +234,8 @@ impl DeviceModel {
                 looped::LoopedScratch::planned_bytes(&instance)
             } else if is_latent_loop {
                 latent_loop::LatentLoopDeviceScratch::planned_bytes(&instance)
+            } else if is_mistral5 {
+                mistral5::Mistral5DeviceScratch::planned_bytes(&instance)
             } else {
                 0
             })
@@ -530,7 +533,7 @@ impl DeviceModel {
                 DeviceHeadInput::Streams(Box::new(upload_mixer(&cuda, mixer, &mut cache)?))
             }
         };
-        let embedding_norm = if !is_looped && !is_latent_loop {
+        let embedding_norm = if !is_looped && !is_latent_loop && !is_mistral5 {
             match &instance.embedding_norm {
                 Some(norm) => Some(upload_values(&cuda, norm)?),
                 None => None,
@@ -553,12 +556,12 @@ impl DeviceModel {
             None => None,
         };
 
-        let mut layers = Vec::with_capacity(if is_latent_loop {
+        let mut layers = Vec::with_capacity(if is_latent_loop || is_mistral5 {
             0
         } else {
             instance.layers.len()
         });
-        if !is_latent_loop {
+        if !is_latent_loop && !is_mistral5 {
             for (index, layer) in instance.layers.iter().enumerate() {
                 layers.push(upload_layer(
                     &cuda,
@@ -608,6 +611,13 @@ impl DeviceModel {
         } else {
             None
         };
+        let mistral5_static = if is_mistral5 {
+            Some(mistral5::Mistral5Static::build(
+                &cuda, &instance, &mut cache,
+            )?)
+        } else {
+            None
+        };
         let mtp_static = match (instance.tap_drafter.as_deref(), mtp_draft_tokens) {
             (Some(mtp_w), Some(draft_tokens)) => Some(mtp::MtpStatic::build(
                 &cuda,
@@ -642,6 +652,9 @@ impl DeviceModel {
                 + latent_loop_static
                     .as_ref()
                     .map_or(0, latent_loop::LatentLoopStatic::aux_byte_len)
+                + mistral5_static
+                    .as_ref()
+                    .map_or(0, mistral5::Mistral5Static::aux_byte_len)
                 + mtp_static.as_ref().map_or(0, mtp::MtpStatic::aux_byte_len)
                 + nextn_static
                     .as_ref()
@@ -673,6 +686,9 @@ impl DeviceModel {
             + latent_loop_static
                 .as_ref()
                 .map_or(0, latent_loop::LatentLoopStatic::scratch_byte_len)
+            + mistral5_static
+                .as_ref()
+                .map_or(0, mistral5::Mistral5Static::scratch_byte_len)
             + mtp_static
                 .as_ref()
                 .map_or(0, mtp::MtpStatic::scratch_byte_len)
@@ -803,65 +819,72 @@ impl DeviceModel {
             .ok_or_else(|| shape("residency", "allocation size overflows usize"))?;
 
         let mut specache_layer_id = 0usize;
-        let (kv, looped_state, latent_loop_state) = match (looped_static, latent_loop_static) {
-            (Some(state), _) => {
-                let state =
-                    state.with_kv(&cuda, &instance, context, options.kv_type, extra_ring)?;
-                (
-                    (0..instance.layers.len()).map(|_| None).collect(),
-                    Some(Box::new(state)),
-                    None,
-                )
-            }
-            (_, Some(state)) => {
-                let state = state.with_kv(&cuda, context, options.kv_type)?;
-                (Vec::new(), None, Some(Box::new(state)))
-            }
-            (None, None) => {
-                let mut kv = Vec::with_capacity(instance.layers.len());
-                for (index, layer) in instance.layers.iter().enumerate() {
-                    if let Some(sc_opts) = specache_opts
-                        && layer_uses_specache(layer, specache_opts)
-                    {
-                        let qsa_sel = layer
-                            .qsa_indexer
-                            .as_ref()
-                            .map(|qsa| qsa_max_selected(qsa.budget, qsa.compress_ratio));
-                        let sc = SpecacheLayer::new(
-                            &cuda,
-                            options.kv_type,
-                            layer.head_kv,
-                            layer.head_dim,
-                            context,
-                            sc_opts,
-                            qsa_sel,
-                            specache_layer_id,
-                            index,
-                        )?;
-                        let (qsa_tail, qsa_blocks) = allocate_qsa_buffers(&cuda, layer, context)?;
-                        specache_layer_id += 1;
-                        kv.push(Some(DeviceKv {
-                            storage: DeviceKvStorage::Specache(Box::new(sc)),
-                            kv_stride: layer.kv_stride(),
-                            cache_len: context,
-                            ring: false,
-                            qsa_tail,
-                            qsa_blocks,
-                        }));
-                    } else {
-                        kv.push(allocate_kv(
-                            &cuda,
-                            layer,
-                            context,
-                            options.kv_type,
-                            false,
-                            0,
-                        )?);
-                    }
+        let (kv, looped_state, latent_loop_state, mistral5_state) =
+            match (looped_static, latent_loop_static, mistral5_static) {
+                (Some(state), _, _) => {
+                    let state =
+                        state.with_kv(&cuda, &instance, context, options.kv_type, extra_ring)?;
+                    (
+                        (0..instance.layers.len()).map(|_| None).collect(),
+                        Some(Box::new(state)),
+                        None,
+                        None,
+                    )
                 }
-                (kv, None, None)
-            }
-        };
+                (_, Some(state), _) => {
+                    let state = state.with_kv(&cuda, context, options.kv_type)?;
+                    (Vec::new(), None, Some(Box::new(state)), None)
+                }
+                (_, _, Some(state)) => {
+                    let state = state.with_kv(&cuda, context, options.kv_type)?;
+                    (Vec::new(), None, None, Some(Box::new(state)))
+                }
+                (None, None, None) => {
+                    let mut kv = Vec::with_capacity(instance.layers.len());
+                    for (index, layer) in instance.layers.iter().enumerate() {
+                        if let Some(sc_opts) = specache_opts
+                            && layer_uses_specache(layer, specache_opts)
+                        {
+                            let qsa_sel = layer
+                                .qsa_indexer
+                                .as_ref()
+                                .map(|qsa| qsa_max_selected(qsa.budget, qsa.compress_ratio));
+                            let sc = SpecacheLayer::new(
+                                &cuda,
+                                options.kv_type,
+                                layer.head_kv,
+                                layer.head_dim,
+                                context,
+                                sc_opts,
+                                qsa_sel,
+                                specache_layer_id,
+                                index,
+                            )?;
+                            let (qsa_tail, qsa_blocks) =
+                                allocate_qsa_buffers(&cuda, layer, context)?;
+                            specache_layer_id += 1;
+                            kv.push(Some(DeviceKv {
+                                storage: DeviceKvStorage::Specache(Box::new(sc)),
+                                kv_stride: layer.kv_stride(),
+                                cache_len: context,
+                                ring: false,
+                                qsa_tail,
+                                qsa_blocks,
+                            }));
+                        } else {
+                            kv.push(allocate_kv(
+                                &cuda,
+                                layer,
+                                context,
+                                options.kv_type,
+                                false,
+                                0,
+                            )?);
+                        }
+                    }
+                    (kv, None, None, None)
+                }
+            };
         let specache_shared = if let Some(sc_opts) = specache_opts
             && specache_layer_id > 0
         {
@@ -951,6 +974,10 @@ impl DeviceModel {
             device_dense_ffn_layers = dev;
             host_dense_ffn_layers = host;
             host_weight_bytes = bytes;
+        } else if let Some(m5) = mistral5_state.as_deref() {
+            let (dense, moe) = m5.ffn_residency_stats();
+            device_dense_ffn_layers = dense;
+            device_expert_layers = moe;
         } else {
             for (index, layer) in instance.layers.iter().enumerate() {
                 if layer.moe.is_some() {
@@ -1000,6 +1027,7 @@ impl DeviceModel {
             per_layer,
             looped: looped_state,
             latent_loop: latent_loop_state,
+            mistral5: mistral5_state,
             mtp: mtp_state,
             nextn_mtp: nextn_state,
             output,

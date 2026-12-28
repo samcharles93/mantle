@@ -329,7 +329,7 @@ impl DeviceModel {
                     format!("expected {n} rows of width {}", self.dims.hidden),
                 ));
             }
-            if (self.looped.is_some() || self.latent_loop.is_some())
+            if (self.looped.is_some() || self.latent_loop.is_some() || self.mistral5.is_some())
                 && rows.iter().any(Option::is_some)
             {
                 return Err(unsupported(
@@ -361,6 +361,17 @@ impl DeviceModel {
                 ));
             }
             return self.prefill_latent_loop(tokens);
+        }
+        if self.mistral5.is_some() {
+            if positions_3d.is_some() {
+                return Err(unsupported("mistral5 decoder does not support 3D MRoPE"));
+            }
+            if mantle_engine::taps::is_active() {
+                return Err(unsupported(
+                    "mistral5 activation capture requires --backend cpu",
+                ));
+            }
+            return self.prefill_mistral5(tokens);
         }
         if self.looped.is_some() {
             if positions_3d.is_some() {
@@ -470,7 +481,7 @@ impl DeviceModel {
         if let Some(looped) = self.looped.as_deref() {
             return !looped.has_adaptive();
         }
-        if self.latent_loop.is_some() {
+        if self.latent_loop.is_some() || self.mistral5.is_some() {
             return true;
         }
         self.prefill_gate(2).is_none()
@@ -614,6 +625,11 @@ impl DeviceModel {
             (None, None) => {}
             _ => return Err(shape(op, "latent-loop sequence state mismatch")),
         }
+        match (self.mistral5.as_deref(), seq.mistral5.as_ref()) {
+            (Some(m5), Some(seq_m5)) => m5.validate_sequence_state(op, seq_m5)?,
+            (None, None) => {}
+            _ => return Err(shape(op, "mistral5 sequence state mismatch")),
+        }
         Ok(())
     }
 
@@ -650,6 +666,9 @@ impl DeviceModel {
             (self.latent_loop.as_deref_mut(), seq.latent_loop.as_mut())
         {
             ll.swap_sequence_state(seq_ll);
+        }
+        if let (Some(m5), Some(seq_m5)) = (self.mistral5.as_deref_mut(), seq.mistral5.as_mut()) {
+            m5.swap_sequence_state(seq_m5);
         }
     }
 
@@ -750,6 +769,9 @@ impl DeviceModel {
         }
         if self.latent_loop.is_some() {
             return self.step_batch_latent_loop(seqs, tokens);
+        }
+        if self.mistral5.is_some() {
+            return self.step_batch_mistral5(seqs, tokens);
         }
 
         let mut decode_cache = self.take_decode_batch(n)?;
@@ -1212,7 +1234,7 @@ impl DeviceModel {
         }
         // `prefill()` dispatches `self.looped.is_some()` and `self.latent_loop.is_some()`
         // ahead of `prefill_gate`; keep this defensive guard here too.
-        if self.looped.is_some() || self.latent_loop.is_some() {
+        if self.looped.is_some() || self.latent_loop.is_some() || self.mistral5.is_some() {
             return Some(format!(
                 "architecture {} runs the exact token-by-token path",
                 self.arch

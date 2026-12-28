@@ -24,8 +24,8 @@ use mantle_kernels::cpu;
 use mantle_kernels::gemm::layout::{MAX_BLOCKS_PER_ROW, is_packed4_dtype};
 use mantle_kernels::gemm::quant::{QuantMat, build_packed4x8, build_quant_cache};
 use mantle_model::{
-    ArchNames, ArchSpec, BlockSource, HFConfig, LayerGeometry, MoEActivationKind, MoEExpertLayout,
-    RouterScoreKind, TensorWidth, ZayaNames, detect_arch, is_expert_companion,
+    ArchNames, ArchSpec, BlockSource, HFConfig, LayerGeometry, Mistral5Names, MoEActivationKind,
+    MoEExpertLayout, RouterScoreKind, TensorWidth, ZayaNames, detect_arch, is_expert_companion,
     layer_rope_for_config, layer_zero_tail_rope_for_config, load_hf_config_bytes,
     rope_scaling_for_config, rotary_dim_for_config, round_float32_to_bf16,
 };
@@ -36,13 +36,15 @@ use crate::audio;
 use crate::kv::{AttnCache, KvDtype};
 use crate::model::{Mat, ModelError, ModelFile, NativeExpertMat, QuantCacheKey, element_size};
 use crate::runtime::{
-    AffineScaleBias, CcaLayer, ConvKernel, EdaRouter, GdpLayer, HeadInput, Instance,
-    LatentLoopConfig, LatentLoopWeights, Layer, LinearBias, LoadedVec, LoopConditionerWeights,
-    LoopConditioning, LoopKvMode, LoopSeamWeights, LoopStateUpdateWeights, MambaLayer,
-    MoEActivation, MoEExpert, MoEExperts, MoEShared, ModelConfig, MtpConfig, NextnMtpWeights,
-    NgramEmbedding, PerLayerInputLayer, PerLayerInputs, QsaIndexer, Residual, ResidualScaling,
-    ShortConvLayer, StackedExperts, StackedMat, StackedRows, StreamMixer, TapDrafterLayerWeights,
-    TapDrafterMarkovWeights, TapDrafterWeights, Tower, Weight, ZayaMoeLayer,
+    AffineScaleBias, CcaLayer, ConvKernel, DsaIndexer, DsaIndexerMode, EdaRouter, GdpLayer,
+    HeadInput, Instance, LatentLoopConfig, LatentLoopWeights, LatentShortcutMoeExpert,
+    LatentShortcutMoeLayer, LatentShortcutSharedExpert, Layer, LinearBias, LoadedVec,
+    LoopConditionerWeights, LoopConditioning, LoopKvMode, LoopSeamWeights, LoopStateUpdateWeights,
+    MambaLayer, Mistral5Config, Mistral5Ffn, Mistral5Globals, Mistral5Layer, MoEActivation,
+    MoEExpert, MoEExperts, MoEShared, ModelConfig, MtpConfig, NextnMtpWeights, NgramEmbedding,
+    PerLayerInputLayer, PerLayerInputs, QsaIndexer, Residual, ResidualScaling, ShortConvLayer,
+    StackedExperts, StackedMat, StackedRows, StreamMixer, TapDrafterLayerWeights,
+    TapDrafterMarkovWeights, TapDrafterWeights, Tower, Weight, WideResidualConn, ZayaMoeLayer,
 };
 use crate::vision;
 
@@ -743,6 +745,11 @@ fn load_model_with_spec(
     } else {
         None
     };
+    let mistral5_cfg = if names.mistral5.is_some() {
+        Some(parse_mistral5_config(&cfg)?)
+    } else {
+        None
+    };
     let (loop_layer_start, loop_layer_end, loop_passes_max) = match &latent_loop_cfg {
         Some(lp) => (
             lp.n_input_layers,
@@ -822,6 +829,7 @@ fn load_model_with_spec(
         mtp_config: cfg.mtp_config.clone(),
         single_forward: cfg.single_forward.clone(),
         latent_loop: latent_loop_cfg.clone(),
+        mistral5: mistral5_cfg.clone(),
     };
 
     if spec.name == "zaya" && cfg.lm_head_bias {
@@ -1011,6 +1019,20 @@ fn load_model_with_spec(
         )?)),
         _ => None,
     };
+    let mistral5 = match (&names.mistral5, &mistral5_cfg) {
+        (Some(m5_names), Some(m5_cfg)) => {
+            let readout = load_vec(model, &m5_names.wide_residual_readout)?;
+            expect_len(
+                &readout,
+                m5_cfg.num_residual_streams,
+                &m5_names.wide_residual_readout,
+            )?;
+            Some(Box::new(Mistral5Globals {
+                wide_residual_readout: readout,
+            }))
+        }
+        _ => None,
+    };
 
     let mut instance = Instance {
         config,
@@ -1043,6 +1065,7 @@ fn load_model_with_spec(
         tap_drafter,
         nextn_mtp,
         latent_loop,
+        mistral5,
     };
     adjust_gemma_norms(&mut instance, &cfg);
     Ok(instance)
@@ -1637,7 +1660,8 @@ fn ensure_supported_arch(spec: &ArchSpec) -> Result<(), LoadError> {
         | "qwen4_moe"
         | "nemotron_labs_sigma"
         | "zaya"
-        | "dory2" => Ok(()),
+        | "dory2"
+        | "mistral_large5" => Ok(()),
         other => Err(LoadError::Unsupported(format!(
             "architecture {other} is outside the implemented text slice"
         ))),
@@ -2440,6 +2464,9 @@ fn load_layer(
     if spec.single_sublayer {
         return load_single_sublayer(model, cfg, spec, index, lc, max_context, opts);
     }
+    if let Some(m5_names) = &names.mistral5 {
+        return load_mistral5_layer(model, cfg, spec, m5_names, index, lc, max_context, opts);
+    }
     let i = index as i64;
     let is_moe_layer =
         names.moe_router.is_some() && cfg.num_experts > 0 && index >= num_dense_layers;
@@ -3088,6 +3115,7 @@ fn blank_layer(
         post_mlp_residual_scale: None,
         moe: None,
         zaya_moe: None,
+        mistral5: None,
         ffn_up: None,
         ffn_gate: None,
         ffn_down: None,
@@ -4046,9 +4074,643 @@ fn load_gdp_layer(
         channel_order: gdp_spec.channel_order,
         norm_before_gate: gdp_spec.norm_before_gate,
         l2_eps: gdp_spec.l2_eps,
+        decay_lower_bound: None,
         conv_state,
         recurrent_state,
     })
+}
+
+fn parse_mistral5_config(cfg: &HFConfig) -> Result<Mistral5Config, LoadError> {
+    let m5 = cfg.mistral5.as_ref().ok_or_else(|| LoadError::Shape {
+        name: "config".to_string(),
+        message: "mistral5: missing mistral5 config block".to_string(),
+    })?;
+    let num_residual_streams = to_usize(m5.num_residual_streams, "num_residual_streams")?;
+    if num_residual_streams == 0 {
+        return Err(LoadError::Shape {
+            name: "config".to_string(),
+            message: "mistral5: num_residual_streams must be positive".to_string(),
+        });
+    }
+    let moe_latent_size = to_usize(m5.moe_latent_size.max(0), "moe_latent_size")?;
+    let (dsa_topk, dsa_norm_eps) = match &m5.dsa {
+        Some(dsa) => (
+            to_usize(dsa.topk, "dsa.topk")?,
+            if dsa.norm_eps > 0.0 {
+                dsa.norm_eps as f32
+            } else {
+                1e-6
+            },
+        ),
+        None => (0, 1e-6),
+    };
+    let router_bias_in_logit_space = match m5.moe_router_bias_space.trim() {
+        "" | "score" => false,
+        "logit" => true,
+        other => {
+            return Err(LoadError::Unsupported(format!(
+                "mistral5: unsupported moe_router_bias_space {other:?}"
+            )));
+        }
+    };
+    Ok(Mistral5Config {
+        num_residual_streams,
+        wide_residual_max_forget: m5.wide_residual_max_forget as f32,
+        activ_tanh_clamp_scale: m5.activ_tanh_clamp_scale as f32,
+        moe_latent_size,
+        moe_shortcut_pos1: m5.moe_shortcut_pos1,
+        moe_expert_latent_rms_norm: m5.moe_expert_latent_rms_norm,
+        moe_router_bias_in_logit_space: router_bias_in_logit_space,
+        dsa_topk,
+        dsa_norm_eps,
+    })
+}
+
+fn load_mistral5_wide_conn(
+    model: &ModelFile,
+    read_fn: &Option<mantle_model::NameFn>,
+    write_fn: &Option<mantle_model::NameFn>,
+    retention_fn: &Option<mantle_model::NameFn>,
+    i: i64,
+    streams: usize,
+    label: &str,
+) -> Result<WideResidualConn, LoadError> {
+    let read_name = require_name(read_fn, i, &format!("{label} read_logit"))?;
+    let write_name = require_name(write_fn, i, &format!("{label} write_logit"))?;
+    let ret_name = require_name(retention_fn, i, &format!("{label} retention_logit"))?;
+    let read_logit = load_vec(model, &read_name)?;
+    let write_logit = load_vec(model, &write_name)?;
+    let retention_logit = load_vec(model, &ret_name)?;
+    expect_len(&read_logit, streams, &read_name)?;
+    expect_len(&write_logit, streams, &write_name)?;
+    expect_len(&retention_logit, streams, &ret_name)?;
+    Ok(WideResidualConn {
+        read_logit,
+        write_logit,
+        retention_logit,
+    })
+}
+
+fn load_conv_kernel_2d_or_3d(model: &ModelFile, name: &str) -> Result<ConvKernel, LoadError> {
+    let entry = model.tensor(name).ok_or_else(|| LoadError::MissingTensor {
+        name: name.to_string(),
+    })?;
+    let (channels, kernel_len) = match entry.shape.as_slice() {
+        [c, k] => (*c, *k),
+        [c, 1, k] => (*c, *k),
+        other => {
+            return Err(LoadError::Shape {
+                name: name.to_string(),
+                message: format!(
+                    "expected [channels, kernel] or [channels, 1, kernel], got {other:?}"
+                ),
+            });
+        }
+    };
+    let data = model.read_f32(name)?;
+    Ok(ConvKernel {
+        name: name.to_string(),
+        dtype: entry.dtype,
+        rows: channels,
+        cols: kernel_len,
+        data,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_mistral5_gdp(
+    model: &ModelFile,
+    cfg: &HFConfig,
+    spec: &ArchSpec,
+    m5_names: &Mistral5Names,
+    layer: usize,
+    hidden: usize,
+    opts: &LoadOptions,
+) -> Result<GdpLayer, LoadError> {
+    let names = &spec.names;
+    let m5 = cfg.mistral5.as_ref().ok_or_else(|| LoadError::Shape {
+        name: "config".to_string(),
+        message: "mistral5: missing mistral5 config block".to_string(),
+    })?;
+    let gdp_spec = spec.gdp.ok_or_else(|| {
+        LoadError::Unsupported(format!(
+            "layer {layer}: mistral5 spec missing GDP specification"
+        ))
+    })?;
+    let i = layer as i64;
+    let key_heads = to_usize(cfg.linear_num_key_heads, "linear_num_key_heads")?;
+    let value_heads = to_usize(cfg.linear_num_value_heads, "linear_num_value_heads")?;
+    let head_key_dim = to_usize(cfg.linear_key_head_dim, "linear_key_head_dim")?;
+    let head_value_dim = to_usize(cfg.linear_value_head_dim, "linear_value_head_dim")?;
+    let num_householder = to_usize(m5.linear_num_householder, "linear_num_householder")?;
+    let conv_kernel = to_usize(cfg.linear_conv_kernel_dim, "linear_conv_kernel_dim")?;
+    if key_heads == 0
+        || value_heads == 0
+        || head_key_dim == 0
+        || head_value_dim == 0
+        || num_householder == 0
+        || conv_kernel == 0
+        || key_heads != value_heads
+    {
+        return Err(LoadError::Shape {
+            name: format!("layer {layer}"),
+            message: "invalid mistral5 GDP dimensions".to_string(),
+        });
+    }
+    let q_dim = key_heads * head_key_dim;
+    let k_dim = q_dim * num_householder;
+    let v_dim = value_heads * head_value_dim;
+    let v_proj_dim = v_dim * num_householder;
+    let b_dim = value_heads * num_householder;
+    let conv_dim = q_dim + k_dim + v_proj_dim;
+
+    let q_name = require_name(&names.wq, i, "mistral5 gdp wq")?;
+    let k_name = require_name(&names.wk, i, "mistral5 gdp wk")?;
+    let v_name = require_name(&names.wv, i, "mistral5 gdp wv")?;
+    let a_name = require_name(&m5_names.gdp_w_decay, i, "mistral5 gdp w_decay")?;
+    let b_name = require_name(&m5_names.gdp_w_beta, i, "mistral5 gdp w_beta")?;
+    let z_name = require_name(&names.attn_gate, i, "mistral5 gdp wo_gate")?;
+    let out_name = require_name(&names.wo, i, "mistral5 gdp wo")?;
+    let q_conv_name = require_name(&m5_names.gdp_q_conv, i, "mistral5 gdp q_conv1d")?;
+    let k_conv_name = require_name(&m5_names.gdp_k_conv, i, "mistral5 gdp k_conv1d")?;
+    let v_conv_name = require_name(&m5_names.gdp_v_conv, i, "mistral5 gdp v_conv1d")?;
+    let norm_name = require_name(&m5_names.gdp_o_norm, i, "mistral5 gdp o_norm")?;
+    let a_log_name = require_name(&m5_names.gdp_a_log, i, "mistral5 gdp A_log")?;
+    let dt_bias_name = require_name(&m5_names.gdp_dt_bias, i, "mistral5 gdp dt_bias")?;
+
+    let q_proj = load_mat(model, &q_name, true, opts)?;
+    let k_proj = load_mat(model, &k_name, true, opts)?;
+    let v_proj = load_mat(model, &v_name, true, opts)?;
+    let a_proj = load_mat(model, &a_name, true, opts)?;
+    let b_proj = load_mat(model, &b_name, true, opts)?;
+    let z_proj = load_mat(model, &z_name, true, opts)?;
+    let out_proj = load_mat(model, &out_name, true, opts)?;
+    expect_shaped(&q_proj, q_dim, hidden, &q_name)?;
+    expect_shaped(&k_proj, k_dim, hidden, &k_name)?;
+    expect_shaped(&v_proj, v_proj_dim, hidden, &v_name)?;
+    expect_shaped(&a_proj, value_heads, hidden, &a_name)?;
+    expect_shaped(&b_proj, b_dim, hidden, &b_name)?;
+    expect_shaped(&z_proj, v_dim, hidden, &z_name)?;
+    expect_shaped(&out_proj, hidden, v_dim, &out_name)?;
+
+    let q_conv = load_conv_kernel_2d_or_3d(model, &q_conv_name)?;
+    let k_conv = load_conv_kernel_2d_or_3d(model, &k_conv_name)?;
+    let v_conv = load_conv_kernel_2d_or_3d(model, &v_conv_name)?;
+    for (c, want_rows, cname) in [
+        (&q_conv, q_dim, &q_conv_name),
+        (&k_conv, k_dim, &k_conv_name),
+        (&v_conv, v_proj_dim, &v_conv_name),
+    ] {
+        if c.rows != want_rows || c.cols != conv_kernel {
+            return Err(LoadError::Shape {
+                name: cname.clone(),
+                message: format!(
+                    "mistral5 GDP conv1d shape [{}, 1, {}] incompatible with [{want_rows}, 1, {conv_kernel}]",
+                    c.rows, c.cols
+                ),
+            });
+        }
+    }
+    let mut conv_data = Vec::with_capacity(conv_dim * conv_kernel);
+    conv_data.extend_from_slice(&q_conv.data);
+    conv_data.extend_from_slice(&k_conv.data);
+    conv_data.extend_from_slice(&v_conv.data);
+    let conv = ConvKernel {
+        name: q_conv_name,
+        dtype: q_conv.dtype,
+        rows: conv_dim,
+        cols: conv_kernel,
+        data: conv_data,
+    };
+
+    let norm = load_vec(model, &norm_name)?;
+    expect_len(&norm, v_dim, &norm_name)?;
+    let a_log = load_vec(model, &a_log_name)?;
+    expect_len(&a_log, value_heads, &a_log_name)?;
+    let dt_bias = load_vec(model, &dt_bias_name)?;
+    expect_len(&dt_bias, value_heads, &dt_bias_name)?;
+
+    let conv_state = vec![0.0; conv_kernel.saturating_sub(1) * conv_dim];
+    let recurrent_state = vec![0.0; value_heads * head_key_dim * head_value_dim];
+    Ok(GdpLayer {
+        q_proj,
+        k_proj,
+        v_proj,
+        a_proj,
+        b_proj,
+        z_proj,
+        out_proj,
+        conv,
+        norm,
+        a_log,
+        dt_bias,
+        num_key_heads: key_heads,
+        num_value_heads: value_heads,
+        head_key_dim,
+        head_value_dim,
+        num_householder,
+        channel_order: gdp_spec.channel_order,
+        norm_before_gate: gdp_spec.norm_before_gate,
+        l2_eps: gdp_spec.l2_eps,
+        decay_lower_bound: m5.linear_decay_lower_bound.map(|v| v as f32),
+        conv_state,
+        recurrent_state,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_mistral5_dsa_indexer(
+    model: &ModelFile,
+    cfg: &HFConfig,
+    m5_names: &Mistral5Names,
+    layer: usize,
+    hidden: usize,
+    max_context: usize,
+    opts: &LoadOptions,
+) -> Result<DsaIndexer, LoadError> {
+    let dsa = cfg
+        .mistral5
+        .as_ref()
+        .and_then(|m| m.dsa.as_ref())
+        .ok_or_else(|| LoadError::Shape {
+            name: "config".to_string(),
+            message: format!("layer {layer}: mistral5 DSA indexer enabled without dsa config"),
+        })?;
+    let heads = to_usize(dsa.n_heads, "dsa.n_heads")?;
+    let head_dim = to_usize(dsa.head_dim, "dsa.head_dim")?;
+    let topk = to_usize(dsa.topk, "dsa.topk")?;
+    let norm_eps = if dsa.norm_eps > 0.0 {
+        dsa.norm_eps as f32
+    } else {
+        1e-6
+    };
+    if heads == 0 || head_dim == 0 || topk == 0 {
+        return Err(LoadError::Shape {
+            name: format!("layer {layer} dsa"),
+            message: "mistral5 DSA heads, head_dim, and topk must be positive".to_string(),
+        });
+    }
+    let i = layer as i64;
+    let wq_b_name = require_name(&m5_names.dsa_indexer_wq_b, i, "dsa wq_b")?;
+    let wk_name = require_name(&m5_names.dsa_indexer_wk, i, "dsa wk")?;
+    let q_norm_name = require_name(&m5_names.dsa_indexer_q_norm, i, "dsa q_input_norm")?;
+    let q_norm_bias_name = require_name(
+        &m5_names.dsa_indexer_q_norm_bias,
+        i,
+        "dsa q_input_norm.bias",
+    )?;
+    let k_norm_name = require_name(&m5_names.dsa_indexer_k_norm, i, "dsa k_norm")?;
+    let k_norm_bias_name = require_name(&m5_names.dsa_indexer_k_norm_bias, i, "dsa k_norm.bias")?;
+    let weights_proj_name =
+        require_name(&m5_names.dsa_indexer_weights_proj, i, "dsa weights_proj")?;
+
+    let wq_b = load_mat(model, &wq_b_name, true, opts)?;
+    let wk = load_mat(model, &wk_name, true, opts)?;
+    let weights_proj = load_mat(model, &weights_proj_name, true, opts)?;
+    expect_shaped(&wq_b, heads * head_dim, hidden, &wq_b_name)?;
+    expect_shaped(&wk, head_dim, hidden, &wk_name)?;
+    expect_shaped(&weights_proj, heads, hidden, &weights_proj_name)?;
+
+    let q_norm = load_vec(model, &q_norm_name)?;
+    let q_norm_bias = load_vec(model, &q_norm_bias_name)?;
+    let k_norm = load_vec(model, &k_norm_name)?;
+    let k_norm_bias = load_vec(model, &k_norm_bias_name)?;
+    expect_len(&q_norm, hidden, &q_norm_name)?;
+    expect_len(&q_norm_bias, hidden, &q_norm_bias_name)?;
+    expect_len(&k_norm, head_dim, &k_norm_name)?;
+    expect_len(&k_norm_bias, head_dim, &k_norm_bias_name)?;
+
+    Ok(DsaIndexer {
+        wq_b,
+        wk,
+        q_norm,
+        q_norm_bias,
+        k_norm,
+        k_norm_bias,
+        weights_proj,
+        heads,
+        head_dim,
+        topk,
+        norm_eps,
+        key_cache: vec![0.0; max_context * head_dim],
+        selected: None,
+        selection: Vec::new(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_mistral5_moe(
+    model: &ModelFile,
+    cfg: &HFConfig,
+    spec: &ArchSpec,
+    m5_names: &Mistral5Names,
+    m5_cfg: &Mistral5Config,
+    layer: usize,
+    hidden: usize,
+    opts: &LoadOptions,
+) -> Result<(Option<LoadedVec>, Box<LatentShortcutMoeLayer>), LoadError> {
+    let names = &spec.names;
+    let i = layer as i64;
+    let streams = m5_cfg.num_residual_streams;
+    let latent = m5_cfg.moe_latent_size;
+    let num_experts = to_usize(cfg.num_experts, "num_experts")?;
+    let top_k = to_usize(cfg.num_experts_per_tok, "num_experts_per_tok")?;
+    let expert_hidden = to_usize(cfg.moe_intermediate_size, "moe_intermediate_size")?;
+    let num_shared = to_usize(cfg.num_shared_experts.max(0), "num_shared_experts")?;
+    if latent == 0 || num_experts == 0 || top_k == 0 || top_k > num_experts || expert_hidden == 0 {
+        return Err(LoadError::Shape {
+            name: format!("layer {layer} moe"),
+            message: "invalid mistral5 latent shortcut MoE dimensions".to_string(),
+        });
+    }
+    let routed_scale = if cfg.route_scale != 0.0 {
+        cfg.route_scale as f32
+    } else {
+        1.0
+    };
+
+    let sc_read_name = require_name(&m5_names.moe_shortcut_read, i, "shortcut_moe_reader")?;
+    let sc_norm_name = require_name(&m5_names.moe_shortcut_norm, i, "shortcut_moe_pre_norm")?;
+    let down_name = require_name(&m5_names.moe_latent_down, i, "routed_expert_down_proj")?;
+    let up_name = require_name(&m5_names.moe_latent_up, i, "routed_expert_up_proj")?;
+    let router_name = require_name(&names.moe_router, i, "moe router")?;
+
+    let shortcut_read_logit = load_vec(model, &sc_read_name)?;
+    let shortcut_pre_norm = load_vec(model, &sc_norm_name)?;
+    expect_len(&shortcut_read_logit, streams, &sc_read_name)?;
+    expect_len(&shortcut_pre_norm, hidden, &sc_norm_name)?;
+
+    let down_proj = load_mat(model, &down_name, true, opts)?;
+    let up_proj = load_mat(model, &up_name, true, opts)?;
+    let router = load_mat(model, &router_name, true, opts)?;
+    expect_shaped(&down_proj, latent, hidden, &down_name)?;
+    expect_shaped(&up_proj, hidden, latent, &up_name)?;
+    expect_shaped(&router, num_experts, hidden, &router_name)?;
+
+    let latent_norm = if m5_cfg.moe_expert_latent_rms_norm {
+        let norm_name = require_name(&m5_names.moe_latent_norm, i, "routed_expert_norm")?;
+        let norm = load_vec(model, &norm_name)?;
+        expect_len(&norm, latent, &norm_name)?;
+        Some(norm)
+    } else {
+        None
+    };
+
+    let router_biases = if cfg.use_expert_bias {
+        let bias_name = require_name(&names.moe_expert_bias, i, "router_biases")?;
+        let bias = load_vec(model, &bias_name)?;
+        expect_len(&bias, num_experts, &bias_name)?;
+        Some(bias)
+    } else {
+        None
+    };
+
+    let w1_fn = names
+        .moe_expert_up
+        .as_ref()
+        .ok_or_else(|| LoadError::Unsupported("mistral5 missing moe_expert_up".to_string()))?;
+    let w2_fn = names
+        .moe_expert_down
+        .as_ref()
+        .ok_or_else(|| LoadError::Unsupported("mistral5 missing moe_expert_down".to_string()))?;
+    let mut experts = Vec::with_capacity(num_experts);
+    for e in 0..num_experts {
+        let e1_name = w1_fn(i, e as i64);
+        let e2_name = w2_fn(i, e as i64);
+        let w1 = load_mat(model, &e1_name, true, opts)?;
+        let w2 = load_mat(model, &e2_name, true, opts)?;
+        expect_shaped(&w1, expert_hidden, latent, &e1_name)?;
+        expect_shaped(&w2, latent, expert_hidden, &e2_name)?;
+        experts.push(LatentShortcutMoeExpert { w1, w2 });
+    }
+
+    let (ffn_norm, shared) = if num_shared > 0 {
+        let ffn_norm_name = require_name(&names.ffn_norm, i, "mistral5 shared ffn_norm")?;
+        let ffn_norm = load_vec(model, &ffn_norm_name)?;
+        expect_len(&ffn_norm, hidden, &ffn_norm_name)?;
+        let shared_dim = expert_hidden;
+        let sw1_name = require_name(&names.moe_shared_up, i, "shared_experts.w1")?;
+        let sw2_name = require_name(&names.moe_shared_down, i, "shared_experts.w2")?;
+        let sw1 = load_mat(model, &sw1_name, true, opts)?;
+        let sw2 = load_mat(model, &sw2_name, true, opts)?;
+        expect_shaped(&sw1, shared_dim, hidden, &sw1_name)?;
+        expect_shaped(&sw2, hidden, shared_dim, &sw2_name)?;
+        (
+            Some(ffn_norm),
+            Some(LatentShortcutSharedExpert { w1: sw1, w2: sw2 }),
+        )
+    } else {
+        (None, None)
+    };
+
+    Ok((
+        ffn_norm,
+        Box::new(LatentShortcutMoeLayer {
+            shortcut_read_logit,
+            shortcut_pre_norm,
+            down_proj,
+            latent_norm,
+            up_proj,
+            router,
+            router_biases,
+            top_k,
+            routed_scale,
+            router_bias_in_logit_space: m5_cfg.moe_router_bias_in_logit_space,
+            experts,
+            shared,
+        }),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_mistral5_layer(
+    model: &ModelFile,
+    cfg: &HFConfig,
+    spec: &ArchSpec,
+    m5_names: &Mistral5Names,
+    index: usize,
+    lc: &LayerLoadConfig,
+    max_context: usize,
+    opts: &LoadOptions,
+) -> Result<Layer, LoadError> {
+    let names = &spec.names;
+    let m5_cfg = parse_mistral5_config(cfg)?;
+    let streams = m5_cfg.num_residual_streams;
+    let hidden = to_usize(cfg.hidden_size, "hidden_size")?;
+    let i = index as i64;
+
+    let attn_norm_name = require_name(&names.attn_norm, i, "mistral5 attention_norm")?;
+    let attn_norm = load_vec(model, &attn_norm_name)?;
+    expect_len(&attn_norm, hidden, &attn_norm_name)?;
+    let residual = Residual::Single {
+        attn_norm,
+        ffn_norm: LoadedVec {
+            name: String::new(),
+            dtype: DType::F32,
+            values: Vec::new(),
+        },
+    };
+    let attn_conn = load_mistral5_wide_conn(
+        model,
+        &m5_names.attn_conn_read,
+        &m5_names.attn_conn_write,
+        &m5_names.attn_conn_retention,
+        i,
+        streams,
+        "attention_connection",
+    )?;
+
+    let kv_stride = lc.head_kv * lc.head_dim;
+    let attn_cache = if lc.attn_type == "full_attention" {
+        AttnCache::new(opts.cache_type, kv_stride, max_context)
+    } else {
+        AttnCache::new(opts.cache_type, 0, 0)
+    };
+    let mut layer = blank_layer(
+        index,
+        cfg,
+        lc,
+        lc.head_dim,
+        residual,
+        None,
+        None,
+        attn_cache,
+    );
+    layer.no_rope = true;
+
+    let dsa_indexer = match lc.attn_type.as_str() {
+        "linear_attention" => {
+            layer.is_recurrent = true;
+            layer.head_kv = 0;
+            layer.gdp = Some(Box::new(load_mistral5_gdp(
+                model, cfg, spec, m5_names, index, hidden, opts,
+            )?));
+            DsaIndexerMode::None
+        }
+        "full_attention" => {
+            let head_dim = lc.head_dim;
+            let q_dim = lc.head_count * head_dim;
+            let kv_dim = lc.head_kv * head_dim;
+            let wq_name = require_name(&names.wq, i, "mistral5 full_attention wq")?;
+            let wk_name = require_name(&names.wk, i, "mistral5 full_attention wk")?;
+            let wv_name = require_name(&names.wv, i, "mistral5 full_attention wv")?;
+            let wo_name = require_name(&names.wo, i, "mistral5 full_attention wo")?;
+            let wq = load_mat(model, &wq_name, true, opts)?;
+            let wk = load_mat(model, &wk_name, true, opts)?;
+            let wv = load_mat(model, &wv_name, true, opts)?;
+            let wo = load_mat(model, &wo_name, true, opts)?;
+            expect_shaped(&wq, q_dim, hidden, &wq_name)?;
+            expect_shaped(&wk, kv_dim, hidden, &wk_name)?;
+            expect_shaped(&wv, kv_dim, hidden, &wv_name)?;
+            expect_shaped(&wo, hidden, q_dim, &wo_name)?;
+            layer.head_kv = lc.head_kv;
+            layer.attn_scale = lc.attn_scale;
+            layer.wq = Some(wq);
+            layer.wk = Some(wk);
+            layer.wv = Some(wv);
+            layer.wo = Some(wo);
+
+            let pattern = cfg
+                .mistral5
+                .as_ref()
+                .map(|m| m.index_topk_pattern.as_slice())
+                .unwrap_or(&[]);
+            match pattern.get(index).map(String::as_str).unwrap_or("D") {
+                "F" => DsaIndexerMode::Full(Box::new(load_mistral5_dsa_indexer(
+                    model,
+                    cfg,
+                    m5_names,
+                    index,
+                    hidden,
+                    max_context,
+                    opts,
+                )?)),
+                "S" => {
+                    let source_block = pattern[..index]
+                        .iter()
+                        .rposition(|mode| mode == "F")
+                        .ok_or_else(|| LoadError::Shape {
+                            name: format!("layer {index} dsa"),
+                            message: "mistral5 shared DSA indexer has no preceding full indexer"
+                                .to_string(),
+                        })?;
+                    DsaIndexerMode::Shared { source_block }
+                }
+                _ => DsaIndexerMode::None,
+            }
+        }
+        other => {
+            return Err(LoadError::Unsupported(format!(
+                "layer {index}: unsupported mistral5 mixer {other:?}"
+            )));
+        }
+    };
+
+    let ffn_kind = cfg
+        .ffn_layer_types
+        .get(index)
+        .map(String::as_str)
+        .unwrap_or("none");
+    let ffn = match ffn_kind {
+        "none" => Mistral5Ffn::None,
+        "dense" => {
+            let ffn_conn = load_mistral5_wide_conn(
+                model,
+                &m5_names.ffn_conn_read,
+                &m5_names.ffn_conn_write,
+                &m5_names.ffn_conn_retention,
+                i,
+                streams,
+                "ffn_connection",
+            )?;
+            let ffn_norm_name = require_name(&names.ffn_norm, i, "mistral5 ffn_norm")?;
+            let ffn_norm = load_vec(model, &ffn_norm_name)?;
+            expect_len(&ffn_norm, hidden, &ffn_norm_name)?;
+            let intermediate = to_usize(cfg.intermediate_size.value(), "intermediate_size")?;
+            let w1_name = require_name(&names.ffn_up, i, "mistral5 dense ffn w1")?;
+            let w2_name = require_name(&names.ffn_down, i, "mistral5 dense ffn w2")?;
+            let w1 = load_mat(model, &w1_name, true, opts)?;
+            let w2 = load_mat(model, &w2_name, true, opts)?;
+            expect_shaped(&w1, intermediate, hidden, &w1_name)?;
+            expect_shaped(&w2, hidden, intermediate, &w2_name)?;
+            Mistral5Ffn::Dense {
+                ffn_conn,
+                ffn_norm,
+                w1,
+                w2,
+            }
+        }
+        "moe" => {
+            let ffn_conn = load_mistral5_wide_conn(
+                model,
+                &m5_names.ffn_conn_read,
+                &m5_names.ffn_conn_write,
+                &m5_names.ffn_conn_retention,
+                i,
+                streams,
+                "ffn_connection",
+            )?;
+            let (ffn_norm, moe) =
+                load_mistral5_moe(model, cfg, spec, m5_names, &m5_cfg, index, hidden, opts)?;
+            Mistral5Ffn::Moe {
+                ffn_conn,
+                ffn_norm,
+                moe,
+            }
+        }
+        other => {
+            return Err(LoadError::Unsupported(format!(
+                "layer {index}: unsupported mistral5 ffn_layer_types {other:?}"
+            )));
+        }
+    };
+
+    layer.mistral5 = Some(Box::new(Mistral5Layer {
+        attn_conn,
+        dsa_indexer,
+        ffn,
+    }));
+    Ok(layer)
 }
 
 fn load_single_sublayer(
@@ -5927,6 +6589,7 @@ mod tests {
             mtp_config: None,
             single_forward: None,
             latent_loop: None,
+            mistral5: None,
         }
     }
 

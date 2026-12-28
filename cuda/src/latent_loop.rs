@@ -78,6 +78,9 @@ pub fn concat_3_rows(
 /// Gated DeltaProduct (GDP) rank-`n_householder` recurrent update over `n`
 /// timesteps. When `qkv_order` is `false`, `conv_out` holds `[v, k, q]` (`Vkq`);
 /// when `true`, it holds `[q, k, v]` (`Qkv`). Updates `state` in place.
+/// Gated DeltaProduct (GDP) recurrent update over `n` sequential tokens with
+/// Householder rank `n_householder`.
+#[allow(clippy::too_many_arguments)]
 pub fn gdp_recurrent(
     cuda: &Cuda,
     state: &mut DeviceBuffer,
@@ -89,6 +92,51 @@ pub fn gdp_recurrent(
     out: &mut DeviceBuffer,
     scale: f32,
     l2_eps: f32,
+    n: usize,
+    head_key_dim: usize,
+    head_value_dim: usize,
+    n_value_heads: usize,
+    n_key_heads: usize,
+    n_householder: usize,
+    qkv_order: bool,
+) -> Result<(), CudaError> {
+    gdp_recurrent_clamped(
+        cuda,
+        state,
+        conv_out,
+        a_log,
+        a_in,
+        b_in,
+        dt_bias,
+        out,
+        scale,
+        l2_eps,
+        None,
+        n,
+        head_key_dim,
+        head_value_dim,
+        n_value_heads,
+        n_key_heads,
+        n_householder,
+        qkv_order,
+    )
+}
+
+/// Gated DeltaProduct (GDP) recurrent update with an optional lower bound on
+/// the log-decay exponent `g`.
+#[allow(clippy::too_many_arguments)]
+pub fn gdp_recurrent_clamped(
+    cuda: &Cuda,
+    state: &mut DeviceBuffer,
+    conv_out: &DeviceBuffer,
+    a_log: &DeviceBuffer,
+    a_in: &DeviceBuffer,
+    b_in: &DeviceBuffer,
+    dt_bias: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    scale: f32,
+    l2_eps: f32,
+    decay_lower_bound: Option<f32>,
     n: usize,
     head_key_dim: usize,
     head_value_dim: usize,
@@ -132,6 +180,7 @@ pub fn gdp_recurrent(
     let b_in_ptr = b_in.f32_const(OP)?;
     let dt_ptr = dt_bias.f32_const(OP)?;
     let out_ptr = out.f32_ptr(OP)?;
+    let lb = decay_lower_bound.unwrap_or(f32::NEG_INFINITY);
     // SAFETY: all device pointers are validated F32 allocations covering the checked dimensions.
     check(
         unsafe {
@@ -145,6 +194,7 @@ pub fn gdp_recurrent(
                 out_ptr,
                 scale,
                 l2_eps,
+                lb,
                 n_c,
                 hkd_c,
                 hvd_c,

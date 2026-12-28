@@ -177,6 +177,7 @@ impl NextnMtpModel {
             tap_drafter: None,
             nextn_mtp: None,
             latent_loop: None,
+            mistral5: None,
         };
         let target = DenseModel::new(target_instance).map_err(|e| e.to_string())?;
         if !target.has_streams() {

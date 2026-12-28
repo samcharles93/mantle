@@ -130,6 +130,7 @@ fn supported_instance_with_heads(head_count: usize, head_kv: usize, head_dim: us
         mtp_config: None,
         single_forward: None,
         latent_loop: None,
+        mistral5: None,
     };
 
     let layer = Layer {
@@ -197,6 +198,7 @@ fn supported_instance_with_heads(head_count: usize, head_kv: usize, head_dim: us
         post_mlp_residual_scale: None,
         moe: None,
         zaya_moe: None,
+        mistral5: None,
         ffn_up: Some(zero_weight("layers.0.ffn_up", ffn, hidden)),
         ffn_gate: Some(zero_weight("layers.0.ffn_gate", ffn, hidden)),
         ffn_down: Some(zero_weight("layers.0.ffn_down", hidden, ffn)),
@@ -234,6 +236,7 @@ fn supported_instance_with_heads(head_count: usize, head_kv: usize, head_dim: us
         tap_drafter: None,
         nextn_mtp: None,
         latent_loop: None,
+        mistral5: None,
     }
 }
 
@@ -6828,6 +6831,634 @@ fn mamba_hybrid_device_matches_cpu_decode_prefill_cb_park_and_rewind() {
             assert!(
                 diff_a < 5e-3 && diff_b < 5e-3,
                 "{label}: step_batch step {step} diffs a={diff_a:.3e} b={diff_b:.3e}"
+            );
+        }
+    }
+}
+
+fn synthetic_mistral5_instance(
+    with_moe: bool,
+    bias_in_logit_space: bool,
+    decay_lower_bound: Option<f32>,
+) -> Instance {
+    use mantle_engine::runtime::{
+        ConvKernel, DsaIndexer, DsaIndexerMode, GdpChannelOrder, GdpLayer, HeadInput,
+        LatentShortcutMoeExpert, LatentShortcutMoeLayer, LatentShortcutSharedExpert,
+        Mistral5Config, Mistral5Ffn, Mistral5Globals, Mistral5Layer, Residual, WideResidualConn,
+    };
+    use mcf::DType;
+
+    let hidden = 32usize;
+    let intermediate = 48usize;
+    let vocab = 64usize;
+    let max_ctx = 64usize;
+    let streams = 3usize;
+    let heads = 4usize;
+    let kv_heads = 1usize;
+    let head_dim = 32usize;
+    let q_dim = heads * head_dim;
+    let kv_stride = kv_heads * head_dim;
+    let gdp_heads = 2usize;
+    let gdp_dk = 16usize;
+    let gdp_dv = 16usize;
+    let gdp_h = 2usize;
+    let conv_k = 3usize;
+    let dsa_heads = 2usize;
+    let dsa_dim = 16usize;
+    let dsa_topk = 3usize;
+    let num_experts = 4usize;
+    let top_k = 2usize;
+    let expert_hidden = 24usize;
+    let latent = 16usize;
+
+    struct M5Gen {
+        seed: u64,
+        streams: usize,
+    }
+    impl M5Gen {
+        fn mat(&mut self, name: &str, rows: usize, cols: usize, scale: f32) -> Weight {
+            self.seed += 1;
+            let mut s = self.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut bytes = Vec::with_capacity(rows * cols * 4);
+            for _ in 0..rows * cols {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                let u = ((s >> 40) as f32) / ((1u64 << 24) as f32);
+                let v = (u * 2.0 - 1.0) * scale;
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Weight::Dense {
+                name: name.to_string(),
+                mat: Mat::from_owned_raw(rows, cols, DType::F32, bytes).expect("f32 mat"),
+            }
+        }
+        fn vec(&mut self, name: &str, len: usize, scale: f32, bias: f32) -> LoadedVec {
+            self.seed += 1;
+            let mut s = self.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let values = (0..len)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    let u = ((s >> 40) as f32) / ((1u64 << 24) as f32);
+                    (u * 2.0 - 1.0) * scale + bias
+                })
+                .collect();
+            LoadedVec {
+                name: name.to_string(),
+                dtype: DType::F32,
+                values,
+            }
+        }
+        fn conn(&mut self, label: &str) -> WideResidualConn {
+            let s = self.streams;
+            WideResidualConn {
+                read_logit: self.vec(&format!("{label}.read"), s, 0.25, 0.0),
+                write_logit: self.vec(&format!("{label}.write"), s, 0.25, -0.4),
+                retention_logit: self.vec(&format!("{label}.ret"), s, 0.25, 2.0),
+            }
+        }
+    }
+    let mut g = M5Gen { seed: 100, streams };
+
+    let make_gdp_layer = |g: &mut M5Gen, index: usize, ffn: Mistral5Ffn| -> Layer {
+        let q_d = gdp_heads * gdp_dk;
+        let k_d = q_d * gdp_h;
+        let v_d = gdp_heads * gdp_dv;
+        let v_proj_d = v_d * gdp_h;
+        let conv_dim = q_d + k_d + v_proj_d;
+        let conv_vec = g.vec(&format!("l{index}.conv"), conv_dim * conv_k, 0.15, 0.0);
+        let gdp = GdpLayer {
+            q_proj: g.mat(&format!("l{index}.wq"), q_d, hidden, 0.18),
+            k_proj: g.mat(&format!("l{index}.wk"), k_d, hidden, 0.18),
+            v_proj: g.mat(&format!("l{index}.wv"), v_proj_d, hidden, 0.18),
+            a_proj: g.mat(&format!("l{index}.wa"), gdp_heads, hidden, 0.18),
+            b_proj: g.mat(&format!("l{index}.wb"), gdp_heads * gdp_h, hidden, 0.18),
+            z_proj: g.mat(&format!("l{index}.wz"), v_d, hidden, 0.18),
+            out_proj: g.mat(&format!("l{index}.wo"), hidden, v_d, 0.18),
+            conv: ConvKernel {
+                name: format!("l{index}.conv"),
+                dtype: DType::F32,
+                rows: conv_dim,
+                cols: conv_k,
+                data: conv_vec.values,
+            },
+            norm: g.vec(&format!("l{index}.onorm"), v_d, 0.05, 1.0),
+            a_log: g.vec(&format!("l{index}.alog"), gdp_heads, 0.2, -0.5),
+            dt_bias: g.vec(&format!("l{index}.dt"), gdp_heads, 0.2, 0.0),
+            num_key_heads: gdp_heads,
+            num_value_heads: gdp_heads,
+            head_key_dim: gdp_dk,
+            head_value_dim: gdp_dv,
+            num_householder: gdp_h,
+            channel_order: GdpChannelOrder::Qkv,
+            norm_before_gate: false,
+            l2_eps: 1e-6,
+            decay_lower_bound,
+            conv_state: vec![0.0; (conv_k - 1) * conv_dim],
+            recurrent_state: vec![0.0; gdp_heads * gdp_dk * gdp_dv],
+        };
+        Layer {
+            index,
+            is_recurrent: true,
+            single_sublayer: false,
+            head_count: heads,
+            head_kv: 0,
+            head_dim,
+            kv_head_dim: head_dim,
+            attn_type: "linear_attention".to_string(),
+            attn_window: 0,
+            attn_scale: 0.0,
+            no_rope: true,
+            fused_q_gate: false,
+            value_from_key: false,
+            apply_v_norm: false,
+            shared_kv_source: None,
+            store_full_kv: false,
+            rope_inv_freq: None,
+            rope_attn_scale: 1.0,
+            llama4_query_scale: None,
+            layer_scale: 1.0,
+            layer_scalar: None,
+            ffn_activation: "clamped_relu2".to_string(),
+            round_activations_bf16: false,
+            per_layer_input: None,
+            parallel_moe: None,
+            residual: Residual::Single {
+                attn_norm: g.vec(&format!("l{index}.anorm"), hidden, 0.05, 1.0),
+                ffn_norm: LoadedVec {
+                    name: String::new(),
+                    dtype: DType::F32,
+                    values: Vec::new(),
+                },
+            },
+            post_attn_norm: None,
+            post_ffn_norm: None,
+            attn_q_norm: None,
+            attn_k_norm: None,
+            wq: None,
+            wk: None,
+            wv: None,
+            wo: None,
+            wq_bias: None,
+            wk_bias: None,
+            wv_bias: None,
+            attn_gate: None,
+            block_residual: None,
+            relative_bias: None,
+            attn_sink: None,
+            q_l2_clip: None,
+            key_input_norm: None,
+            value_input_norm: None,
+            key_conv: None,
+            value_conv: None,
+            post_attn_conv: None,
+            post_ffn_conv: None,
+            controllers: None,
+            short_conv: None,
+            delta_net: None,
+            gdp: Some(Box::new(gdp)),
+            loop_conditioning: None,
+            ngram_embed: None,
+            qsa_indexer: None,
+            mamba: None,
+            cca: None,
+            post_attn_residual_scale: None,
+            post_mlp_residual_scale: None,
+            moe: None,
+            zaya_moe: None,
+            mistral5: Some(Box::new(Mistral5Layer {
+                attn_conn: g.conn(&format!("l{index}.aconn")),
+                dsa_indexer: DsaIndexerMode::None,
+                ffn,
+            })),
+            ffn_up: None,
+            ffn_gate: None,
+            ffn_down: None,
+            attn_cache: AttnCache::new(KvDtype::F32, 0, 0),
+        }
+    };
+
+    let make_dsa_layer =
+        |g: &mut M5Gen, index: usize, dsa_mode: DsaIndexerMode, ffn: Mistral5Ffn| -> Layer {
+            Layer {
+                index,
+                is_recurrent: false,
+                single_sublayer: false,
+                head_count: heads,
+                head_kv: kv_heads,
+                head_dim,
+                kv_head_dim: head_dim,
+                attn_type: "full_attention".to_string(),
+                attn_window: 0,
+                attn_scale: 1.0 / (head_dim as f32).sqrt(),
+                no_rope: true,
+                fused_q_gate: false,
+                value_from_key: false,
+                apply_v_norm: false,
+                shared_kv_source: None,
+                store_full_kv: false,
+                rope_inv_freq: None,
+                rope_attn_scale: 1.0,
+                llama4_query_scale: None,
+                layer_scale: 1.0,
+                layer_scalar: None,
+                ffn_activation: "clamped_relu2".to_string(),
+                round_activations_bf16: false,
+                per_layer_input: None,
+                parallel_moe: None,
+                residual: Residual::Single {
+                    attn_norm: g.vec(&format!("l{index}.anorm"), hidden, 0.05, 1.0),
+                    ffn_norm: LoadedVec {
+                        name: String::new(),
+                        dtype: DType::F32,
+                        values: Vec::new(),
+                    },
+                },
+                post_attn_norm: None,
+                post_ffn_norm: None,
+                attn_q_norm: None,
+                attn_k_norm: None,
+                wq: Some(g.mat(&format!("l{index}.wq"), q_dim, hidden, 0.18)),
+                wk: Some(g.mat(&format!("l{index}.wk"), kv_stride, hidden, 0.18)),
+                wv: Some(g.mat(&format!("l{index}.wv"), kv_stride, hidden, 0.18)),
+                wo: Some(g.mat(&format!("l{index}.wo"), hidden, q_dim, 0.18)),
+                wq_bias: None,
+                wk_bias: None,
+                wv_bias: None,
+                attn_gate: None,
+                block_residual: None,
+                relative_bias: None,
+                attn_sink: None,
+                q_l2_clip: None,
+                key_input_norm: None,
+                value_input_norm: None,
+                key_conv: None,
+                value_conv: None,
+                post_attn_conv: None,
+                post_ffn_conv: None,
+                controllers: None,
+                short_conv: None,
+                delta_net: None,
+                gdp: None,
+                loop_conditioning: None,
+                ngram_embed: None,
+                qsa_indexer: None,
+                mamba: None,
+                cca: None,
+                post_attn_residual_scale: None,
+                post_mlp_residual_scale: None,
+                moe: None,
+                zaya_moe: None,
+                mistral5: Some(Box::new(Mistral5Layer {
+                    attn_conn: g.conn(&format!("l{index}.aconn")),
+                    dsa_indexer: dsa_mode,
+                    ffn,
+                })),
+                ffn_up: None,
+                ffn_gate: None,
+                ffn_down: None,
+                attn_cache: AttnCache::new(KvDtype::F32, kv_stride, max_ctx),
+            }
+        };
+
+    let dense_ffn = |g: &mut M5Gen, label: &str| -> Mistral5Ffn {
+        Mistral5Ffn::Dense {
+            ffn_conn: g.conn(label),
+            ffn_norm: g.vec(&format!("{label}.norm"), hidden, 0.05, 1.0),
+            w1: g.mat(&format!("{label}.w1"), intermediate, hidden, 0.18),
+            w2: g.mat(&format!("{label}.w2"), hidden, intermediate, 0.18),
+        }
+    };
+
+    let moe_ffn = |g: &mut M5Gen, label: &str| -> Mistral5Ffn {
+        let experts = (0..num_experts)
+            .map(|e| LatentShortcutMoeExpert {
+                w1: g.mat(&format!("{label}.e{e}.w1"), expert_hidden, latent, 0.18),
+                w2: g.mat(&format!("{label}.e{e}.w2"), latent, expert_hidden, 0.18),
+            })
+            .collect();
+        Mistral5Ffn::Moe {
+            ffn_conn: g.conn(label),
+            ffn_norm: Some(g.vec(&format!("{label}.sh_norm"), hidden, 0.05, 1.0)),
+            moe: Box::new(LatentShortcutMoeLayer {
+                shortcut_read_logit: g.vec(&format!("{label}.sc_read"), streams, 0.25, 0.0),
+                shortcut_pre_norm: g.vec(&format!("{label}.sc_norm"), hidden, 0.05, 1.0),
+                down_proj: g.mat(&format!("{label}.down"), latent, hidden, 0.18),
+                latent_norm: Some(g.vec(&format!("{label}.lnorm"), latent, 0.05, 1.0)),
+                up_proj: g.mat(&format!("{label}.up"), hidden, latent, 0.18),
+                router: g.mat(&format!("{label}.router"), num_experts, hidden, 0.25),
+                router_biases: Some(g.vec(&format!("{label}.rbias"), num_experts, 0.1, 0.0)),
+                top_k,
+                routed_scale: 2.5,
+                router_bias_in_logit_space: bias_in_logit_space,
+                experts,
+                shared: Some(LatentShortcutSharedExpert {
+                    w1: g.mat(&format!("{label}.sw1"), expert_hidden, hidden, 0.18),
+                    w2: g.mat(&format!("{label}.sw2"), hidden, expert_hidden, 0.18),
+                }),
+            }),
+        }
+    };
+
+    let ffn0 = dense_ffn(&mut g, "l0.ffn");
+    let ffn2 = if with_moe {
+        moe_ffn(&mut g, "l2.ffn")
+    } else {
+        dense_ffn(&mut g, "l2.ffn")
+    };
+    let ffn3 = if with_moe {
+        moe_ffn(&mut g, "l3.ffn")
+    } else {
+        Mistral5Ffn::None
+    };
+
+    let dsa2 = if with_moe {
+        DsaIndexerMode::Full(Box::new(DsaIndexer {
+            wq_b: g.mat("l2.dsa.wq_b", dsa_heads * dsa_dim, hidden, 0.18),
+            wk: g.mat("l2.dsa.wk", dsa_dim, hidden, 0.18),
+            q_norm: g.vec("l2.dsa.qn", hidden, 0.05, 1.0),
+            q_norm_bias: g.vec("l2.dsa.qb", hidden, 0.05, 0.0),
+            k_norm: g.vec("l2.dsa.kn", dsa_dim, 0.05, 1.0),
+            k_norm_bias: g.vec("l2.dsa.kb", dsa_dim, 0.05, 0.0),
+            weights_proj: g.mat("l2.dsa.wp", dsa_heads, hidden, 0.2),
+            heads: dsa_heads,
+            head_dim: dsa_dim,
+            topk: dsa_topk,
+            norm_eps: 1e-6,
+            key_cache: vec![0.0; max_ctx * dsa_dim],
+            selected: None,
+            selection: Vec::new(),
+        }))
+    } else {
+        DsaIndexerMode::None
+    };
+    let dsa3 = if with_moe {
+        DsaIndexerMode::Shared { source_block: 2 }
+    } else {
+        DsaIndexerMode::None
+    };
+
+    let l0 = make_gdp_layer(&mut g, 0, ffn0);
+    let l1 = make_gdp_layer(&mut g, 1, Mistral5Ffn::None);
+    let l2 = make_dsa_layer(&mut g, 2, dsa2, ffn2);
+    let l3 = make_dsa_layer(&mut g, 3, dsa3, ffn3);
+
+    Instance {
+        config: ModelConfig {
+            arch: "mistral_large5".to_string(),
+            block_count: 4,
+            embedding_length: hidden,
+            ffn_length: intermediate,
+            head_count: heads,
+            head_dim,
+            rotary_dim: 0,
+            head_count_kv: vec![0, 0, kv_heads, kv_heads],
+            rms_epsilon: 1e-5,
+            post_norm_eps: 0.0,
+            rope_freq_base: 10_000.0,
+            rope_freq_base_local: 0.0,
+            rope_scaling: None,
+            context_length: max_ctx,
+            vocab_size: vocab,
+            sliding_window: 0,
+            block_residual_layers: 0,
+            loop_layer_start: 0,
+            loop_layer_end: 0,
+            loop_passes_max: 0,
+            qk_l2_clip_threshold: 0.0,
+            rel_l2_clip_threshold: 0.0,
+            log_scaling_alpha: 0.0,
+            log_scaling_n_floor: 0,
+            d_rel: 0,
+            unpadded_vocab_size: 0,
+            layer_types: vec![
+                "linear_attention".into(),
+                "linear_attention".into(),
+                "full_attention".into(),
+                "full_attention".into(),
+            ],
+            attention_bias: false,
+            hidden_act: "clamped_relu2".to_string(),
+            cache_type: KvDtype::F32,
+            embedding_multiplier: 0.0,
+            lm_head_multiplier: 0.0,
+            final_logit_softcap: 0.0,
+            attn_logit_softcap: 0.0,
+            residual_scale: 1.0,
+            attention_in_multiplier: 0.0,
+            attention_out_multiplier: 0.0,
+            ssm_in_multiplier: 0.0,
+            ssm_out_multiplier: 0.0,
+            mamba_rms_norm: false,
+            mamba_norm_before_gate: false,
+            time_step_min: 0.0,
+            time_step_max: 0.0,
+            time_step_floor: 0.0,
+            mamba_inner: 0,
+            mamba_head_count: 0,
+            mamba_head_dim: 0,
+            mamba_d_state: 0,
+            mamba_groups: 0,
+            mamba_conv_channels: 0,
+            mamba_conv_kernel: 0,
+            mtp_config: None,
+            single_forward: None,
+            latent_loop: None,
+            mistral5: Some(Mistral5Config {
+                num_residual_streams: streams,
+                wide_residual_max_forget: 0.1,
+                activ_tanh_clamp_scale: 16.0,
+                moe_latent_size: latent,
+                moe_shortcut_pos1: true,
+                moe_expert_latent_rms_norm: true,
+                moe_router_bias_in_logit_space: bias_in_logit_space,
+                dsa_topk,
+                dsa_norm_eps: 1e-6,
+            }),
+        },
+        embeddings: g.mat("tok_embeddings", vocab, hidden, 0.4),
+        head_input: HeadInput::Norm(g.vec("norm.weight", hidden, 0.05, 1.0)),
+        output: g.mat("output.weight", vocab, hidden, 0.25),
+        layers: vec![l0, l1, l2, l3],
+        max_context: max_ctx,
+        embedding_norm: None,
+        input_affine: None,
+        attention_residual_output_query: None,
+        message_queries: None,
+        rms_epsilon: 1e-5,
+        head_dim,
+        head_count: heads,
+        max_head_kv: kv_heads,
+        max_q_dim: q_dim,
+        max_kv_stride: kv_stride,
+        rope_inv_freq: Vec::new(),
+        rope_attn_scale: 1.0,
+        rope_inv_freq_local: None,
+        rope_attn_scale_local: 1.0,
+        mu_p_scale: 1.0,
+        rope_local_only: false,
+        mrope: None,
+        per_layer_inputs: None,
+        audio: None,
+        vision: None,
+        declared_towers: Vec::new(),
+        tap_drafter: None,
+        nextn_mtp: None,
+        latent_loop: None,
+        mistral5: Some(Box::new(Mistral5Globals {
+            wide_residual_readout: g.vec("wide_residual_readout", streams, 0.25, 0.0),
+        })),
+    }
+}
+
+#[test]
+fn mistral5_device_matches_cpu_decode_prefill_cb_park_and_rewind() {
+    use mantle_engine::forward::Model as CpuModel;
+    let max_abs = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+
+    let cases = [
+        ("full_score_f16", true, false, None, DeviceKvType::F16, 5e-3),
+        (
+            "full_logit_lb_q8",
+            true,
+            true,
+            Some(-20.0),
+            DeviceKvType::Q8,
+            2e-2,
+        ),
+        ("full_score_fp4", true, false, None, DeviceKvType::Fp4, 4e-1),
+        (
+            "dense_graphed_f16",
+            false,
+            false,
+            None,
+            DeviceKvType::F16,
+            5e-3,
+        ),
+    ];
+
+    for (label, with_moe, bias_logit, decay_lb, kv_type, tol) in cases {
+        let mut cpu = CpuModel::new(synthetic_mistral5_instance(with_moe, bias_logit, decay_lb))
+            .expect("cpu mistral5");
+        let opts = DeviceOptions {
+            kv_type,
+            max_context: 64,
+            ..DeviceOptions::default()
+        };
+        let mut gpu = DeviceModel::from_instance(
+            Cuda::new().expect("cuda"),
+            synthetic_mistral5_instance(with_moe, bias_logit, decay_lb),
+            &opts,
+        )
+        .expect("gpu mistral5");
+
+        // 1. Single-token decode across `dsa_topk = 3` (pos 0..2 dense, pos 3..5 sparse full+shared).
+        let prompt = [3u32, 11, 7, 19, 2, 29];
+        let mut cpu_last = Vec::new();
+        let mut gpu_last = Vec::new();
+        for (step, &tok) in prompt.iter().enumerate() {
+            let want = cpu.forward_token(tok as i32).expect("cpu token");
+            let got = gpu.forward_token(tok).expect("gpu token");
+            let diff = max_abs(&got, &want);
+            assert!(
+                diff < tol,
+                "{label}: decode step {step} max_abs={diff:.3e} (tol={tol:.1e})"
+            );
+            cpu_last = want;
+            gpu_last = got;
+        }
+        if !with_moe {
+            assert!(
+                gpu.graph_stats().graph_launches > 0,
+                "{label}: expected CUDA graph replays on dense mistral5"
+            );
+        }
+
+        // 2. Batched prefill matches both CPU and GPU single-token decode.
+        gpu.reset().expect("gpu reset");
+        let pf_logits = gpu.prefill(&prompt).expect("gpu prefill");
+        assert!(
+            gpu.last_prefill().batched,
+            "{label}: expected batched prefill"
+        );
+        let pf_diff = max_abs(&pf_logits, &cpu_last);
+        let pf_self = max_abs(&pf_logits, &gpu_last);
+        assert!(
+            pf_diff < tol && pf_self < 5e-3,
+            "{label}: prefill cpu={pf_diff:.3e} (tol={tol:.1e}) self={pf_self:.3e}"
+        );
+
+        // 3. Checkpoint + rewind replay parity.
+        gpu.reset().expect("gpu reset for ckpt");
+        for &tok in &prompt[..4] {
+            gpu.forward_token(tok).expect("gpu prefix");
+        }
+        gpu.checkpoint().expect("gpu checkpoint");
+        let l4 = gpu.forward_token(prompt[4]).expect("gpu t4");
+        let l5 = gpu.forward_token(prompt[5]).expect("gpu t5");
+        assert!(gpu.rewind(4), "{label}: rewind to checkpoint");
+        let l4_rep = gpu.forward_token(prompt[4]).expect("gpu t4 replay");
+        let l5_rep = gpu.forward_token(prompt[5]).expect("gpu t5 replay");
+        assert!(
+            max_abs(&l4, &l4_rep) < 1e-4 && max_abs(&l5, &l5_rep) < 1e-4,
+            "{label}: rewind replay drift"
+        );
+
+        // 4. Continuous batching + take_from + park/restore across staggered lengths crossing dsa_topk.
+        gpu.reset().expect("gpu reset for cb");
+        let prompt_a = [4u32, 10, 20, 30, 42];
+        let prompt_b = [9u32, 13];
+        let _ = gpu.prefill(&prompt_a).expect("prefill_a");
+        let mut seq_a = super::DeviceSequenceState::take_from(&mut gpu).expect("take_from a");
+        let _ = gpu.prefill(&prompt_b).expect("prefill_b");
+        let mut seq_b = super::DeviceSequenceState::take_from(&mut gpu).expect("take_from b");
+
+        let mut cpu_a = CpuModel::new(synthetic_mistral5_instance(with_moe, bias_logit, decay_lb))
+            .expect("cpu_a");
+        let mut cpu_b = CpuModel::new(synthetic_mistral5_instance(with_moe, bias_logit, decay_lb))
+            .expect("cpu_b");
+        for &t in &prompt_a {
+            let _ = cpu_a.forward_token(t as i32).expect("cpu_a pf");
+        }
+        for &t in &prompt_b {
+            let _ = cpu_b.forward_token(t as i32).expect("cpu_b pf");
+        }
+
+        let pool = super::PinnedChunkPool::new(4 * 1024 * 1024, 1024 * 1024);
+        let parked_a = gpu
+            .park_sequence_async(&pool, &mut seq_a, &mut |_| {})
+            .expect("park mistral5 seq_a");
+        let fresh_a = super::DeviceSequenceState::new(&gpu).expect("fresh_a");
+        let pending_a = gpu
+            .restore_parked_sequence_async(&pool, &parked_a, fresh_a)
+            .expect("restore mistral5 seq_a");
+        let mut seq_a = pending_a
+            .attach_to_primary(&gpu)
+            .expect("attach restored seq_a");
+
+        for (step, (&ta, &tb)) in [7u32, 16, 28, 35]
+            .iter()
+            .zip([2u32, 19, 31, 44].iter())
+            .enumerate()
+        {
+            let want_a = cpu_a.forward_token(ta as i32).expect("cpu_a step");
+            let want_b = cpu_b.forward_token(tb as i32).expect("cpu_b step");
+            let mut seqs = [&mut seq_a, &mut seq_b];
+            let got = gpu
+                .step_batch(&mut seqs, &[ta, tb])
+                .expect("mistral5 step_batch");
+            let diff_a = max_abs(&got[0], &want_a);
+            let diff_b = max_abs(&got[1], &want_b);
+            assert!(
+                diff_a < tol && diff_b < tol,
+                "{label}: step_batch step {step} diffs a={diff_a:.3e} b={diff_b:.3e} (tol={tol:.1e})"
             );
         }
     }

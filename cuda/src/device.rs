@@ -88,6 +88,7 @@ mod latent_loop;
 mod layer;
 mod load;
 mod looped;
+mod mistral5;
 mod mtp;
 mod nextn_mtp;
 mod placement;
@@ -685,6 +686,7 @@ pub struct DeviceModel {
     per_layer: Option<DevicePerLayerInputs>,
     looped: Option<Box<looped::DeviceLooped>>,
     latent_loop: Option<Box<latent_loop::DeviceLatentLoop>>,
+    mistral5: Option<Box<mistral5::DeviceMistral5>>,
     mtp: Option<Box<mtp::DeviceTapDrafter>>,
     nextn_mtp: Option<Box<nextn_mtp::DeviceNextnMtp>>,
     output: Resident,
@@ -826,6 +828,8 @@ impl DeviceModel {
     pub fn layer_count(&self) -> usize {
         if let Some(ll) = self.latent_loop.as_deref() {
             ll.layer_count()
+        } else if let Some(m5) = self.mistral5.as_deref() {
+            m5.layer_count()
         } else {
             self.layers.len()
         }
@@ -960,6 +964,10 @@ impl DeviceModel {
                 .looped
                 .as_deref()
                 .is_some_and(looped::DeviceLooped::has_adaptive)
+            && self
+                .mistral5
+                .as_deref()
+                .is_none_or(|m5| m5.can_graph_token(pos))
             && self.cuda.profile_handle().is_none()
             && !mantle_engine::profile::enabled()
             && !self.has_host_ffn_layers()
@@ -1015,6 +1023,8 @@ impl DeviceModel {
                 .is_some_and(looped::DeviceLooped::has_taps),
             chunk_counts: if let Some(ll) = self.latent_loop.as_deref() {
                 ll.attention_chunk_counts(pos, self.cuda.sm_count())
+            } else if let Some(m5) = self.mistral5.as_deref() {
+                m5.attention_chunk_counts(pos, self.cuda.sm_count())
             } else {
                 attention_chunk_counts(&self.layers, pos, self.cuda.sm_count())
             },
@@ -1076,6 +1086,7 @@ impl DeviceModel {
                 per_layer,
                 looped,
                 latent_loop,
+                mistral5,
                 output,
                 lm_head_screen,
                 head_input,
@@ -1150,6 +1161,29 @@ impl DeviceModel {
                         *int8_decode,
                         pos,
                         Some(step_meta),
+                    )?
+                } else if let Some(m5) = mistral5.as_deref_mut() {
+                    let output_norm = head_input.norm().ok_or_else(|| {
+                        shape(
+                            "output_norm",
+                            "mistral5 model requires a single output norm",
+                        )
+                    })?;
+                    mistral5::run_mistral5_core_layers(
+                        cuda,
+                        blas,
+                        scratch,
+                        output,
+                        screen,
+                        output_norm,
+                        m5,
+                        *rms_epsilon,
+                        *lm_head_multiplier,
+                        *final_logit_softcap,
+                        *int8_decode,
+                        pos,
+                        Some(step_meta),
+                        head_output,
                     )?
                 } else if let Some(looped) = looped.as_deref_mut() {
                     let output_norm = head_input.norm().ok_or_else(|| {
@@ -1498,6 +1532,14 @@ impl DeviceModel {
                 ));
             }
             return self.run_latent_loop_core(head_output);
+        }
+        if self.mistral5.is_some() {
+            if taps.is_some() {
+                return Err(unsupported(
+                    "mistral5 forward_token_with_taps is not supported on CUDA",
+                ));
+            }
+            return self.run_mistral5_core(head_output);
         }
         if self.looped.is_some() {
             return self.run_looped_core(head_output, taps);

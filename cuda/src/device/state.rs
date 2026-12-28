@@ -28,6 +28,7 @@ pub(super) struct DeviceCheckpoint {
     pub(super) ring_kv: Vec<(usize, DeviceKvSnapshot)>,
     pub(super) looped: Option<looped::LoopedCheckpoint>,
     pub(super) latent_loop: Option<latent_loop::LatentLoopCheckpoint>,
+    pub(super) mistral5: Option<mistral5::Mistral5Checkpoint>,
     pub(super) mtp: Option<mtp::MtpCheckpoint>,
     pub(super) nextn_mtp: Option<nextn_mtp::NextnMtpCheckpoint>,
 }
@@ -870,6 +871,9 @@ impl DeviceModel {
         if let Some(ll) = &mut self.latent_loop {
             ll.reset(&self.cuda)?;
         }
+        if let Some(m5) = &mut self.mistral5 {
+            m5.reset(&self.cuda)?;
+        }
         if let Some(mtp) = &mut self.mtp {
             mtp.reset(&self.cuda)?;
         }
@@ -893,6 +897,7 @@ impl DeviceModel {
     pub(super) fn has_non_kv_state(&self) -> bool {
         self.looped.is_some()
             || self.latent_loop.is_some()
+            || self.mistral5.is_some()
             || self.mtp.is_some()
             || self.nextn_mtp.is_some()
             || self.layers.iter().any(|l| {
@@ -946,6 +951,7 @@ impl DeviceModel {
     pub(super) fn can_use_verify_device_state(&self) -> bool {
         self.looped.is_none()
             && self.latent_loop.is_none()
+            && self.mistral5.is_none()
             && self.mtp.is_none()
             && self.kv.iter().flatten().all(|c| !c.ring)
     }
@@ -1230,6 +1236,11 @@ impl DeviceModel {
             .as_deref()
             .map(|ll| ll.checkpoint_async(&self.cuda))
             .transpose()?;
+        let mistral5 = self
+            .mistral5
+            .as_deref()
+            .map(|m5| m5.checkpoint_async(&self.cuda))
+            .transpose()?;
         let mtp = self
             .mtp
             .as_deref()
@@ -1254,6 +1265,7 @@ impl DeviceModel {
             ring_kv,
             looped,
             latent_loop,
+            mistral5,
             mtp,
             nextn_mtp,
         })
@@ -1317,6 +1329,9 @@ impl DeviceModel {
         }
         if let (Some(ll), Some(saved)) = (&mut self.latent_loop, &ckpt.latent_loop) {
             ll.restore_checkpoint_async(&self.cuda, saved)?;
+        }
+        if let (Some(m5), Some(saved)) = (&mut self.mistral5, &ckpt.mistral5) {
+            m5.restore_checkpoint_async(&self.cuda, saved)?;
         }
         if let (Some(mtp), Some(saved)) = (&mut self.mtp, &ckpt.mtp) {
             mtp.restore_checkpoint_async(&self.cuda, saved)?;
@@ -1583,6 +1598,11 @@ impl DeviceModel {
             (None, None) => {}
             _ => return Err(shape(op, "latent-loop sequence state mismatch")),
         }
+        match (self.mistral5.as_deref(), seq.mistral5.as_ref()) {
+            (Some(m5), Some(seq_m5)) => m5.validate_sequence_state(op, seq_m5)?,
+            (None, None) => {}
+            _ => return Err(shape(op, "mistral5 sequence state mismatch")),
+        }
         Ok(())
     }
 
@@ -1655,6 +1675,9 @@ impl DeviceModel {
         }
         if let Some(ll) = &seq.latent_loop {
             ll.walk_park_layout(seq.pos, &mut push)?;
+        }
+        if let Some(m5) = &seq.mistral5 {
+            m5.walk_park_layout(seq.pos, &mut push)?;
         }
         Ok((slices, host_only_bytes))
     }
@@ -1823,6 +1846,9 @@ impl DeviceModel {
         }
         if let Some(ll) = &target.latent_loop {
             ll.check_restore_context(parked.metadata.pos)?;
+        }
+        if let Some(m5) = &target.mistral5 {
+            m5.check_restore_context(parked.metadata.pos)?;
         }
         target.wait_slot_ready_on(self.cuda.h2d_stream())?;
         target.pos = parked.metadata.pos;

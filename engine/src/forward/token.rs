@@ -313,6 +313,14 @@ impl Model {
         if let Some(lp) = &mut self.latent_loop {
             let _layers = profile::scope(Phase::Layers);
             lp.run_stages(&self.instance, &mut self.scratch, pos, trace.as_deref_mut())?;
+        } else if super::mistral5::is_mistral5_instance(&self.instance) {
+            let _layers = profile::scope(Phase::Layers);
+            super::mistral5::run_mistral5_layers(
+                &mut self.instance,
+                &mut self.scratch,
+                pos,
+                trace.as_deref_mut(),
+            )?;
         } else {
             let _layers = profile::scope(Phase::Layers);
             for index in 0..self.instance.layers.len() {

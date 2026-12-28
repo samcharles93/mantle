@@ -46,6 +46,7 @@ mod token;
 mod validate;
 
 pub(crate) mod latent_loop;
+pub(crate) mod mistral5;
 pub(crate) mod moe;
 pub(crate) mod qsa;
 pub(crate) mod streams;
@@ -69,4 +70,5 @@ pub use streams::{
 mod tests;
 
 use self::latent_loop::{GdpDims, GdpScratch, LatentLoopState, gdp_step, relu2_ffn_into};
+use self::mistral5::{Mistral5Dims, Mistral5Scratch};
 use self::streams::{StreamDims, StreamScratch, Sublayer};

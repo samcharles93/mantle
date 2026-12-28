@@ -932,6 +932,12 @@ pub fn mistral5_spec(cfg: &HFConfig) -> ArchSpec {
     ArchSpec {
         name: "mistral_large5".to_string(),
         use_layer_types: true,
+        no_rope: true,
+        gdp: Some(GdpSpec {
+            channel_order: GdpChannelOrder::Qkv,
+            norm_before_gate: false,
+            l2_eps: 1e-6,
+        }),
         moe_expert_layout: MoEExpertLayout::Separate,
         moe_activation: MoEActivationKind::Silu,
         moe_router_score: RouterScoreKind::ExactSigmoid,

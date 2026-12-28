@@ -425,6 +425,7 @@ impl ContinuousBatcher {
             || model.instance.per_layer_inputs.is_some()
             || model.instance.input_affine.is_some()
             || model.instance.latent_loop.is_some()
+            || model.instance.mistral5.is_some()
         {
             return false;
         }

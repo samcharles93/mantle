@@ -58,6 +58,7 @@ const KERNELS: &[&str] = &[
     "memcpy_batch",
     "lm_head_screen",
     "latent_loop",
+    "mistral5",
 ];
 
 fn main() {
