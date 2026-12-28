@@ -14,6 +14,7 @@ pub struct Features {
     pub avx512f: bool,
     pub avx512bw: bool,
     pub avx512vnni: bool,
+    pub avx512vl: bool,
     /// ARMv8/v9 NEON (baseline on AArch64).
     pub neon: bool,
     /// ARMv8.2-A `dotprod` (`sdot`/`udot`).
@@ -26,23 +27,47 @@ pub struct Features {
     pub bf16: bool,
 }
 
+impl Features {
+    /// Everything the 512-bit integer-dot kernels enable: EVEX VNNI on zmm
+    /// registers plus the AVX2/FMA/F16C scale fold they share with the
+    /// 256-bit kernels.
+    pub fn zmm_vnni(&self) -> bool {
+        self.avx2
+            && self.fma
+            && self.f16c
+            && self.avx512f
+            && self.avx512bw
+            && self.avx512vl
+            && self.avx512vnni
+    }
+}
+
 static FEATURES: OnceLock<Features> = OnceLock::new();
 
 pub fn features() -> Features {
     *FEATURES.get_or_init(detect)
 }
 
+/// `MANTLE_NO_AVX512=1` hides AVX-512 so one binary can A/B the 256-bit paths
+/// against the 512-bit ones on the same machine.
+#[cfg(target_arch = "x86_64")]
+fn avx512_allowed() -> bool {
+    std::env::var_os("MANTLE_NO_AVX512").is_none_or(|v| v.is_empty() || v == "0")
+}
+
 fn detect() -> Features {
     #[cfg(target_arch = "x86_64")]
     {
+        let wide = avx512_allowed();
         Features {
             avx2: std::arch::is_x86_feature_detected!("avx2"),
             fma: std::arch::is_x86_feature_detected!("fma"),
             f16c: std::arch::is_x86_feature_detected!("f16c"),
             avxvnni: std::arch::is_x86_feature_detected!("avxvnni"),
-            avx512f: std::arch::is_x86_feature_detected!("avx512f"),
-            avx512bw: std::arch::is_x86_feature_detected!("avx512bw"),
-            avx512vnni: std::arch::is_x86_feature_detected!("avx512vnni"),
+            avx512f: wide && std::arch::is_x86_feature_detected!("avx512f"),
+            avx512bw: wide && std::arch::is_x86_feature_detected!("avx512bw"),
+            avx512vnni: wide && std::arch::is_x86_feature_detected!("avx512vnni"),
+            avx512vl: wide && std::arch::is_x86_feature_detected!("avx512vl"),
             ..Features::default()
         }
     }

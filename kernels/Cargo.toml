@@ -15,3 +15,7 @@ mantle-testkit = { path = "../testkit" }
 [[bench]]
 name = "decoded_matvec"
 harness = false
+
+[[bench]]
+name = "isa_paths"
+harness = false

@@ -1282,6 +1282,11 @@ impl Nq4ActBatch {
     }
 }
 
+/// Smallest token batch for which the lane-per-row 512-bit kernels beat the
+/// row-major ones: below it the per-block weight transpose is not amortized.
+#[cfg(target_arch = "x86_64")]
+const ZMM_MIN_TOKENS: usize = 4;
+
 /// Returns `true` when `w` is an `nq4` weight supported by [`matmat_nq4_prequant`]
 /// on this host CPU.
 pub fn can_nq4_prequant(w: &QuantMat<'_>) -> bool {
@@ -1353,7 +1358,19 @@ pub fn matmat_nq4_prequant(
         // SAFETY: avx2 + fma (and avxvnni when selected) detected; row bounds
         // and buffer sizes verified.
         unsafe {
-            if f.avxvnni {
+            if f.zmm_vnni() && act.n >= ZMM_MIN_TOKENS {
+                avx512::matmat_nq4_prequant(
+                    dst,
+                    &nq4,
+                    row0,
+                    row1,
+                    act.blocks,
+                    &act.q8_pair[..act.n * act.blocks * BLOCK],
+                    &act.scales[..act.n * act.blocks],
+                    &act.bias_128[..act.n * act.blocks],
+                    act.n,
+                );
+            } else if f.avxvnni {
                 avx2::matmat_nq4_prequant_vnni(
                     dst,
                     &nq4,
@@ -1422,7 +1439,19 @@ pub fn matmat_aq4_prequant(
         // SAFETY: avx2 + fma + f16c (and avxvnni when selected) detected; row
         // bounds and buffer sizes verified.
         unsafe {
-            if f.avxvnni {
+            if f.zmm_vnni() && act.n >= ZMM_MIN_TOKENS {
+                avx512::matmat_aq4_prequant(
+                    dst,
+                    &aq4,
+                    row0,
+                    row1,
+                    act.blocks,
+                    &act.q8_pair[..act.n * act.blocks * BLOCK],
+                    &act.scales[..act.n * act.blocks],
+                    &act.bias_128[..act.n * act.blocks],
+                    act.n,
+                );
+            } else if f.avxvnni {
                 avx2::matmat_aq4_prequant_vnni(
                     dst,
                     &aq4,
@@ -2781,6 +2810,94 @@ fn matmat_quant_range(
     unreachable!("packed quant kernels require AVX2 or NEON");
 }
 
+/// [`cached_range`] on zmm lanes: sixteen weight rows per tile, every
+/// activation row against them. Same per-output block-order fold, so the
+/// result equals the 256-bit shapes bit for bit.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+fn cached_range_zmm(
+    dst: &mut [f32],
+    ld: usize,
+    rows: &QuantRows,
+    weights: SignedWeights<'_>,
+    n: usize,
+    blocks: usize,
+    i0: usize,
+    i1: usize,
+) {
+    #[derive(Default)]
+    struct ZmmScratch {
+        qbuf: Vec<i8>,
+        sbuf: Vec<f32>,
+        tmp: Vec<f32>,
+        x_bias: Vec<i32>,
+    }
+    thread_local! {
+        static ZMM_SCRATCH: std::cell::RefCell<ZmmScratch> =
+            std::cell::RefCell::new(ZmmScratch::default());
+    }
+    let row_len = blocks * BLOCK;
+    ZMM_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let ZmmScratch {
+            qbuf,
+            sbuf,
+            tmp,
+            x_bias,
+        } = &mut *guard;
+        if !matches!(weights, SignedWeights::Int8(_)) && qbuf.len() < 16 * row_len {
+            qbuf.resize(16 * row_len, 0);
+        }
+        sbuf.resize(16 * blocks, 0.0);
+        tmp.resize(blocks, 0.0);
+        x_bias.resize(n * blocks, 0);
+        for (bias, block) in x_bias.iter_mut().zip(rows.q8.as_chunks::<BLOCK>().0) {
+            *bias = 128 * block.iter().map(|&v| i32::from(v)).sum::<i32>();
+        }
+        let mut i = i0;
+        while i < i1 {
+            let valid = (i1 - i).min(16);
+            let mut ptrs = [std::ptr::null::<i8>(); 16];
+            for l in 0..valid {
+                let slot = &mut sbuf[l * blocks..(l + 1) * blocks];
+                ptrs[l] = match weights {
+                    SignedWeights::Int8(w) => {
+                        slot.copy_from_slice(w.scale_row(i + l, blocks, tmp));
+                        w.q[(i + l) * row_len..(i + l + 1) * row_len].as_ptr()
+                    }
+                    decoded => {
+                        let q = &mut qbuf[l * row_len..(l + 1) * row_len];
+                        decoded.decode_row(i + l, blocks, q, slot);
+                        q.as_ptr()
+                    }
+                };
+            }
+            for l in valid..16 {
+                ptrs[l] = ptrs[valid - 1];
+            }
+            // SAFETY: zmm VNNI was detected by the caller; each pointer covers
+            // a `blocks * 32` row, `sbuf` holds 16 rows of scales and the
+            // activation tables cover `n` rows.
+            unsafe {
+                avx512::int8_tile(
+                    dst,
+                    ld,
+                    i - i0,
+                    valid,
+                    &ptrs,
+                    sbuf,
+                    &rows.q8,
+                    &rows.scales,
+                    x_bias,
+                    n,
+                    blocks,
+                );
+            }
+            i += 16;
+        }
+    });
+}
+
 /// Cached int8 path over the element-order int8 cache.
 ///
 /// Every output is `sum += f32(dot_b) * (w_scale_b * x_scale_b)` folded in
@@ -2804,6 +2921,11 @@ fn cached_range(
     i0: usize,
     i1: usize,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if cpu::features().zmm_vnni() && n >= ZMM_MIN_TOKENS {
+        cached_range_zmm(dst, ld, rows, weights, n, blocks, i0, i1);
+        return;
+    }
     #[derive(Default)]
     struct CachedRangeScratch {
         sbuf0: Vec<f32>,
@@ -3133,6 +3255,7 @@ unsafe fn packed_avx2_range(
     let row_bytes = blocks * 16;
     let grouped = valid_packed4x8(w);
     let vnni = cpu::features().avxvnni;
+    let zmm = cpu::features().zmm_vnni() && n >= ZMM_MIN_TOKENS;
     let mut i = i0;
 
     if let Some(p4) = grouped
@@ -3140,12 +3263,50 @@ unsafe fn packed_avx2_range(
         && p4.groups > 0
     {
         let mut w_scales = vec![0.0f32; blocks * 8];
+        let mut w_scales_next = vec![0.0f32; blocks * 8];
         let mut scale_tmp = vec![0.0f32; blocks];
+        let mut quads_done = false;
         while i + 7 < i1 && i / 8 < p4.groups {
             packed4_group_weight_scales(layout, w.raw, i, &mut w_scales, &mut scale_tmp);
             let g = i / 8;
             let w_data = &p4.data[g * blocks * 128..(g + 1) * blocks * 128];
             let mut r = 0;
+            if std::mem::take(&mut quads_done) {
+                r = n / 4 * 4;
+            } else if zmm && i + 15 < i1 && g + 1 < p4.groups {
+                // Two groups per zmm pass; the next iteration only finishes
+                // the `n % 4` tail tokens of its own group.
+                packed4_group_weight_scales(
+                    layout,
+                    w.raw,
+                    i + 8,
+                    &mut w_scales_next,
+                    &mut scale_tmp,
+                );
+                let w_next = &p4.data[(g + 1) * blocks * 128..(g + 2) * blocks * 128];
+                while r + 3 < n {
+                    let mut out = [0.0f32; 64];
+                    // SAFETY: zmm VNNI was detected; both groups hold
+                    // blocks*128 bytes and blocks*8 scales, and the quad
+                    // tables hold blocks*32 int32 and blocks*8 u32.
+                    unsafe {
+                        avx512::repacked_16x4(
+                            w_data,
+                            w_next,
+                            &w_scales,
+                            &w_scales_next,
+                            &t.quad_act[(r / 4) * blocks * 32..],
+                            &t.quad_meta[(r / 4) * blocks * 8..],
+                            &mut out,
+                        );
+                    }
+                    for m in 0..4 {
+                        dst[(r + m) * ld + (i - i0)..][..16].copy_from_slice(&out[m * 16..][..16]);
+                    }
+                    r += 4;
+                }
+                quads_done = true;
+            }
             while r + 3 < n {
                 let mut out = [0.0f32; 32];
                 // SAFETY: the group data holds blocks*128 bytes, the quad
@@ -5574,7 +5735,16 @@ mod avx2 {
                             let d = hsum8_epi32(D::dot(state, w, xv)) as f32;
                             let xsum = (*bias_128.get_unchecked(r * blocks + b) >> 7) as f32;
                             let xs = *x_scales.get_unchecked(r * blocks + b);
-                            *acc_t = wa.mul_add(d, wb * xsum).mul_add(xs, *acc_t);
+                            // Hardware FMA through the intrinsic: `f32::mul_add`
+                            // can fall back to a libm `fmaf` that double-rounds.
+                            let fma = |a: f32, b: f32, c: f32| {
+                                _mm_cvtss_f32(_mm_fmadd_ss(
+                                    _mm_set_ss(a),
+                                    _mm_set_ss(b),
+                                    _mm_set_ss(c),
+                                ))
+                            };
+                            *acc_t = fma(fma(wa, d, wb * xsum), xs, *acc_t);
                         }
                     }
                     b0 = b_end;
@@ -5838,6 +6008,533 @@ mod avx2 {
             dispatch_aq4_prequant::<Aq4Avx2BlockDot>(
                 dst, aq4, row0, row1, blocks, q8_pair, x_scales, bias_128, n, ones,
             );
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx512 {
+    use super::BLOCK;
+    use crate::quant::{Aq4Weights, NQ4_BLOCK_BYTES, Nq4Weights};
+    use core::arch::x86_64::*;
+
+    /// Tokens whose float accumulators stay live across a row tile's blocks.
+    const TOKEN_CHUNK: usize = 32;
+
+    /// Transposes sixteen rows of sixteen dwords: lane `l` of `out[c]` is
+    /// dword `c` of `r[l]`.
+    #[inline(always)]
+    unsafe fn transpose16(r: [__m512i; 16]) -> [__m512i; 16] {
+        // SAFETY: pure register shuffles under the caller's AVX-512F.
+        unsafe {
+            let mut t = [_mm512_setzero_si512(); 16];
+            for i in 0..8 {
+                t[2 * i] = _mm512_unpacklo_epi32(r[2 * i], r[2 * i + 1]);
+                t[2 * i + 1] = _mm512_unpackhi_epi32(r[2 * i], r[2 * i + 1]);
+            }
+            // u[g][k] lane L holds column 4L + k of rows 4g..4g+3.
+            let mut u = [[_mm512_setzero_si512(); 4]; 4];
+            for g in 0..4 {
+                let (a, b, c, d) = (t[4 * g], t[4 * g + 1], t[4 * g + 2], t[4 * g + 3]);
+                u[g][0] = _mm512_unpacklo_epi64(a, c);
+                u[g][1] = _mm512_unpackhi_epi64(a, c);
+                u[g][2] = _mm512_unpacklo_epi64(b, d);
+                u[g][3] = _mm512_unpackhi_epi64(b, d);
+            }
+            let mut out = [_mm512_setzero_si512(); 16];
+            for k in 0..4 {
+                let x0 = _mm512_shuffle_i32x4::<0x88>(u[0][k], u[1][k]);
+                let x1 = _mm512_shuffle_i32x4::<0xDD>(u[0][k], u[1][k]);
+                let y0 = _mm512_shuffle_i32x4::<0x88>(u[2][k], u[3][k]);
+                let y1 = _mm512_shuffle_i32x4::<0xDD>(u[2][k], u[3][k]);
+                out[k] = _mm512_shuffle_i32x4::<0x88>(x0, y0);
+                out[8 + k] = _mm512_shuffle_i32x4::<0xDD>(x0, y0);
+                out[4 + k] = _mm512_shuffle_i32x4::<0x88>(x1, y1);
+                out[12 + k] = _mm512_shuffle_i32x4::<0xDD>(x1, y1);
+            }
+            out
+        }
+    }
+
+    /// A 4-bit format the lane-per-row kernel can fold: how a block's nibble
+    /// dwords become `u8` weights, which per-group scale vectors a row tile
+    /// needs, and how one token's dot joins the float accumulator.
+    trait Kind4 {
+        /// Scale vectors of one group, one lane per row.
+        type Group: Copy;
+        /// Reads group scales at byte offset `off` of each lane's scale row.
+        unsafe fn group(
+            &self,
+            sp: &[*const u8; 16],
+            bp: &[*const u8; 16],
+            off: usize,
+        ) -> Self::Group;
+        /// `u8` weights for the low and high nibbles of the dword `nj`.
+        unsafe fn weights(&self, nj: __m512i) -> (__m512i, __m512i);
+        /// Adds one block of one token to `facc`; `bias` is the activation's
+        /// `bias_128` entry for the block.
+        unsafe fn fold(
+            &self,
+            g: Self::Group,
+            dot: __m512i,
+            facc: __m512,
+            xs: f32,
+            bias: i32,
+        ) -> __m512;
+    }
+
+    struct Nq4Kind {
+        table: __m512i,
+        nibble: __m512i,
+    }
+
+    impl Kind4 for Nq4Kind {
+        type Group = __m512;
+        #[inline(always)]
+        unsafe fn group(&self, sp: &[*const u8; 16], _bp: &[*const u8; 16], off: usize) -> __m512 {
+            // SAFETY: each lane's scale row covers `off..off + 2`.
+            unsafe {
+                let bits: [u32; 16] = std::array::from_fn(|l| {
+                    u32::from(u16::from_le_bytes([*sp[l].add(off), *sp[l].add(off + 1)])) << 16
+                });
+                _mm512_loadu_ps(bits.as_ptr().cast())
+            }
+        }
+        #[inline(always)]
+        unsafe fn weights(&self, nj: __m512i) -> (__m512i, __m512i) {
+            // SAFETY: pure register arithmetic under the caller's features.
+            unsafe {
+                (
+                    _mm512_shuffle_epi8(self.table, _mm512_and_si512(nj, self.nibble)),
+                    _mm512_shuffle_epi8(
+                        self.table,
+                        _mm512_and_si512(_mm512_srli_epi16::<4>(nj), self.nibble),
+                    ),
+                )
+            }
+        }
+        #[inline(always)]
+        unsafe fn fold(
+            &self,
+            ws: __m512,
+            dot: __m512i,
+            facc: __m512,
+            xs: f32,
+            bias: i32,
+        ) -> __m512 {
+            // SAFETY: pure register arithmetic under the caller's features.
+            unsafe {
+                let dots = _mm512_cvtepi32_ps(_mm512_sub_epi32(dot, _mm512_set1_epi32(bias)));
+                _mm512_add_ps(
+                    facc,
+                    _mm512_mul_ps(dots, _mm512_mul_ps(ws, _mm512_set1_ps(xs))),
+                )
+            }
+        }
+    }
+
+    struct Aq4Kind<const IS_OFFSET: bool> {
+        nibble: __m512i,
+    }
+
+    impl<const IS_OFFSET: bool> Kind4 for Aq4Kind<IS_OFFSET> {
+        /// Scale and offset-or-minimum, as the 256-bit fold forms them.
+        type Group = (__m512, __m512);
+        #[inline(always)]
+        unsafe fn group(
+            &self,
+            sp: &[*const u8; 16],
+            bp: &[*const u8; 16],
+            off: usize,
+        ) -> (__m512, __m512) {
+            // SAFETY: each lane's scale and bias rows cover `off..off + 2`.
+            unsafe {
+                let load = |p: &[*const u8; 16]| {
+                    let raw: [u16; 16] = std::array::from_fn(|l| {
+                        u16::from_le_bytes([*p[l].add(off), *p[l].add(off + 1)])
+                    });
+                    _mm512_cvtph_ps(_mm256_loadu_si256(raw.as_ptr() as *const __m256i))
+                };
+                let wa = load(sp);
+                let wb_raw = load(bp);
+                (
+                    wa,
+                    if IS_OFFSET {
+                        _mm512_mul_ps(wa, wb_raw)
+                    } else {
+                        wb_raw
+                    },
+                )
+            }
+        }
+        #[inline(always)]
+        unsafe fn weights(&self, nj: __m512i) -> (__m512i, __m512i) {
+            // SAFETY: pure register arithmetic under the caller's features.
+            unsafe {
+                (
+                    _mm512_and_si512(nj, self.nibble),
+                    _mm512_and_si512(_mm512_srli_epi16::<4>(nj), self.nibble),
+                )
+            }
+        }
+        #[inline(always)]
+        unsafe fn fold(
+            &self,
+            (wa, wb): (__m512, __m512),
+            dot: __m512i,
+            facc: __m512,
+            xs: f32,
+            bias: i32,
+        ) -> __m512 {
+            // SAFETY: pure register arithmetic under the caller's features.
+            unsafe {
+                let xsum = _mm512_set1_ps((bias >> 7) as f32);
+                let term = _mm512_fmadd_ps(wa, _mm512_cvtepi32_ps(dot), _mm512_mul_ps(wb, xsum));
+                _mm512_fmadd_ps(term, _mm512_set1_ps(xs), facc)
+            }
+        }
+    }
+
+    /// Shape of a 4-bit weight matrix and its activation batch.
+    struct Tiles<'a> {
+        data: *const u8,
+        scales: *const u8,
+        bias_w: *const u8,
+        row_scale: usize,
+        row0: usize,
+        row1: usize,
+        blocks: usize,
+        q8_pair: &'a [i8],
+        x_scales: &'a [f32],
+        bias_128: &'a [i32],
+        n: usize,
+    }
+
+    /// One lane per weight row: sixteen rows' 4-bit blocks are transposed so
+    /// each `vpdpbusd` yields sixteen finished block dots and the per-block
+    /// horizontal reduction of the row-major kernels disappears. The weight
+    /// transpose and nibble decode run once per block and serve every token
+    /// of the chunk. Per output the float fold is the 256-bit kernels' in
+    /// block order, so results match them bit for bit.
+    #[inline(always)]
+    unsafe fn prequant_tiles<K: Kind4, const BPG: usize>(dst: &mut [f32], kind: &K, t: &Tiles<'_>) {
+        let Tiles {
+            data,
+            scales,
+            bias_w,
+            row_scale,
+            row0,
+            row1,
+            blocks,
+            q8_pair,
+            x_scales,
+            bias_128,
+            n,
+        } = *t;
+        let ld = row1 - row0;
+        let row_data = blocks * NQ4_BLOCK_BYTES;
+        let row_len = blocks * BLOCK;
+        // SAFETY: the caller verified the features, `row1 <= rows`, and that
+        // `q8_pair`, `x_scales`, `bias_128` and `dst` cover `n` tokens.
+        unsafe {
+            let mut tile = row0;
+            while tile < row1 {
+                let valid = (row1 - tile).min(16);
+                let lane_mask = ((1u32 << valid) - 1) as __mmask16;
+                // Lanes past the last row re-read the final valid row and are
+                // never stored.
+                let row_of = |l: usize| tile + l.min(valid - 1);
+                let dp: [*const u8; 16] = std::array::from_fn(|l| data.add(row_of(l) * row_data));
+                let sp: [*const u8; 16] =
+                    std::array::from_fn(|l| scales.add(row_of(l) * row_scale));
+                let bp: [*const u8; 16] =
+                    std::array::from_fn(|l| bias_w.add(row_of(l) * row_scale));
+                let mut tok0 = 0usize;
+                while tok0 < n {
+                    let tcnt = (n - tok0).min(TOKEN_CHUNK);
+                    let mut facc = [_mm512_setzero_ps(); TOKEN_CHUNK];
+                    let mut grp = kind.group(&sp, &bp, 0);
+                    let mut b4 = 0usize;
+                    while b4 < blocks {
+                        let nb = (blocks - b4).min(4);
+                        let byte_mask = u64::MAX >> (64 - nb * NQ4_BLOCK_BYTES);
+                        let rows16: [__m512i; 16] = std::array::from_fn(|l| {
+                            _mm512_maskz_loadu_epi8(byte_mask, dp[l].add(b4 * 16) as *const i8)
+                        });
+                        let cols = transpose16(rows16);
+                        for kb in 0..nb {
+                            let b = b4 + kb;
+                            let mut w = [_mm512_setzero_si512(); 8];
+                            for j in 0..4 {
+                                (w[j], w[4 + j]) = kind.weights(cols[4 * kb + j]);
+                            }
+                            if b.is_multiple_of(BPG) {
+                                grp = kind.group(&sp, &bp, (b / BPG) * 2);
+                            }
+                            for (tt, facc_t) in facc[..tcnt].iter_mut().enumerate() {
+                                let tok = tok0 + tt;
+                                let xp = q8_pair
+                                    .as_ptr()
+                                    .add(tok * row_len + b * BLOCK)
+                                    .cast::<i32>();
+                                let mut acc = _mm512_setzero_si512();
+                                for (j, wj) in w.iter().enumerate() {
+                                    let xd = core::ptr::read_unaligned(xp.add(j));
+                                    acc = _mm512_dpbusd_epi32(acc, *wj, _mm512_set1_epi32(xd));
+                                }
+                                *facc_t = kind.fold(
+                                    grp,
+                                    acc,
+                                    *facc_t,
+                                    *x_scales.get_unchecked(tok * blocks + b),
+                                    *bias_128.get_unchecked(tok * blocks + b),
+                                );
+                            }
+                        }
+                        b4 += 4;
+                    }
+                    for (tt, &facc_t) in facc[..tcnt].iter().enumerate() {
+                        _mm512_mask_storeu_ps(
+                            dst.as_mut_ptr().add((tok0 + tt) * ld + (tile - row0)),
+                            lane_mask,
+                            facc_t,
+                        );
+                    }
+                    tok0 += tcnt;
+                }
+                tile += 16;
+            }
+        }
+    }
+
+    /// Batched `nq4 x q8` over weight rows `row0..row1`, `dst` laid out
+    /// `[n, row1 - row0]`.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
+    pub unsafe fn matmat_nq4_prequant(
+        dst: &mut [f32],
+        nq4: &Nq4Weights<'_>,
+        row0: usize,
+        row1: usize,
+        blocks: usize,
+        q8_pair: &[i8],
+        x_scales: &[f32],
+        bias_128: &[i32],
+        n: usize,
+    ) {
+        // SAFETY: forwarded from `matmat_nq4_prequant`.
+        unsafe {
+            let kind = Nq4Kind {
+                table: _mm512_broadcast_i32x4(_mm_loadu_si128(
+                    crate::quant::NQ4_LEVELS_U8.as_ptr() as *const __m128i,
+                )),
+                nibble: _mm512_set1_epi8(0x0F),
+            };
+            let t = Tiles {
+                data: nq4.data.as_ptr(),
+                scales: nq4.scales.as_ptr(),
+                bias_w: nq4.scales.as_ptr(),
+                row_scale: nq4.groups_per_row * 2,
+                row0,
+                row1,
+                blocks,
+                q8_pair,
+                x_scales,
+                bias_128,
+                n,
+            };
+            match nq4.blocks_per_group {
+                1 => prequant_tiles::<_, 1>(dst, &kind, &t),
+                2 => prequant_tiles::<_, 2>(dst, &kind, &t),
+                4 => prequant_tiles::<_, 4>(dst, &kind, &t),
+                _ => prequant_tiles::<_, 8>(dst, &kind, &t),
+            }
+        }
+    }
+
+    /// Batched `aq4 x q8` over weight rows `row0..row1`, `dst` laid out
+    /// `[n, row1 - row0]`.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
+    pub unsafe fn matmat_aq4_prequant(
+        dst: &mut [f32],
+        aq4: &Aq4Weights<'_>,
+        row0: usize,
+        row1: usize,
+        blocks: usize,
+        q8_pair: &[i8],
+        x_scales: &[f32],
+        bias_128: &[i32],
+        n: usize,
+    ) {
+        // SAFETY: forwarded from `matmat_aq4_prequant`.
+        unsafe {
+            let nibble = _mm512_set1_epi8(0x0F);
+            let t = Tiles {
+                data: aq4.data.as_ptr(),
+                scales: aq4.scales.as_ptr(),
+                bias_w: aq4.bias.as_ptr(),
+                row_scale: aq4.groups_per_row * 2,
+                row0,
+                row1,
+                blocks,
+                q8_pair,
+                x_scales,
+                bias_128,
+                n,
+            };
+            let offset = matches!(aq4.form, mcf::AqForm::Offset);
+            match (offset, aq4.group / BLOCK) {
+                (true, 1) => prequant_tiles::<_, 1>(dst, &Aq4Kind::<true> { nibble }, &t),
+                (true, 2) => prequant_tiles::<_, 2>(dst, &Aq4Kind::<true> { nibble }, &t),
+                (true, 4) => prequant_tiles::<_, 4>(dst, &Aq4Kind::<true> { nibble }, &t),
+                (true, _) => prequant_tiles::<_, 8>(dst, &Aq4Kind::<true> { nibble }, &t),
+                (false, 1) => prequant_tiles::<_, 1>(dst, &Aq4Kind::<false> { nibble }, &t),
+                (false, 2) => prequant_tiles::<_, 2>(dst, &Aq4Kind::<false> { nibble }, &t),
+                (false, 4) => prequant_tiles::<_, 4>(dst, &Aq4Kind::<false> { nibble }, &t),
+                (false, _) => prequant_tiles::<_, 8>(dst, &Aq4Kind::<false> { nibble }, &t),
+            }
+        }
+    }
+
+    /// One tile of up to sixteen signed-int8 weight rows against `n`
+    /// activation rows (`q8` in element order), one zmm lane per weight row:
+    /// the sixteen rows' blocks are transposed once and serve every token. The
+    /// weights are biased to unsigned (`w ^ 0x80 = w + 128`) for `vpdpbusd`,
+    /// and `x_bias = 128 * sum(x_block)` removes the bias, so each block dot is
+    /// exact. The float fold is the 256-bit kernels'
+    /// `acc += f32(dot) * (w_scale * x_scale)` in block order.
+    ///
+    /// `rows` are the row base pointers (lanes `valid..16` repeat a valid row
+    /// and are never stored) and `w_scales` holds `[16][blocks]` scales.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
+    pub unsafe fn int8_tile(
+        dst: &mut [f32],
+        ld: usize,
+        col: usize,
+        valid: usize,
+        rows: &[*const i8; 16],
+        w_scales: &[f32],
+        q8: &[i8],
+        x_scales: &[f32],
+        x_bias: &[i32],
+        n: usize,
+        blocks: usize,
+    ) {
+        let row_len = blocks * BLOCK;
+        // SAFETY: each row pointer covers `blocks * 32` bytes (loads past the
+        // end are masked), `w_scales` holds `16 * blocks` floats, and `q8`,
+        // `x_scales`, `x_bias` and `dst` cover `n` tokens.
+        unsafe {
+            let flip = _mm512_set1_epi8(i8::MIN);
+            let lane_mask = ((1u32 << valid) - 1) as __mmask16;
+            let mut tok0 = 0usize;
+            while tok0 < n {
+                let tcnt = (n - tok0).min(TOKEN_CHUNK);
+                let mut facc = [_mm512_setzero_ps(); TOKEN_CHUNK];
+                let mut b2 = 0usize;
+                while b2 < blocks {
+                    let nb = (blocks - b2).min(2);
+                    let byte_mask = u64::MAX >> (64 - nb * BLOCK);
+                    let rows16: [__m512i; 16] = std::array::from_fn(|l| {
+                        _mm512_maskz_loadu_epi8(byte_mask, rows[l].add(b2 * BLOCK))
+                    });
+                    let cols = transpose16(rows16);
+                    for kb in 0..nb {
+                        let b = b2 + kb;
+                        let w: [__m512i; 8] =
+                            std::array::from_fn(|j| _mm512_xor_si512(cols[8 * kb + j], flip));
+                        let ws_lanes: [f32; 16] = std::array::from_fn(|l| w_scales[l * blocks + b]);
+                        let ws = _mm512_loadu_ps(ws_lanes.as_ptr());
+                        for (tt, facc_t) in facc[..tcnt].iter_mut().enumerate() {
+                            let tok = tok0 + tt;
+                            let xp = q8.as_ptr().add(tok * row_len + b * BLOCK).cast::<i32>();
+                            let mut acc = _mm512_setzero_si512();
+                            for (j, wj) in w.iter().enumerate() {
+                                let xd = core::ptr::read_unaligned(xp.add(j));
+                                acc = _mm512_dpbusd_epi32(acc, *wj, _mm512_set1_epi32(xd));
+                            }
+                            acc = _mm512_sub_epi32(
+                                acc,
+                                _mm512_set1_epi32(*x_bias.get_unchecked(tok * blocks + b)),
+                            );
+                            let xs = _mm512_set1_ps(*x_scales.get_unchecked(tok * blocks + b));
+                            *facc_t = _mm512_add_ps(
+                                *facc_t,
+                                _mm512_mul_ps(_mm512_cvtepi32_ps(acc), _mm512_mul_ps(ws, xs)),
+                            );
+                        }
+                    }
+                    b2 += 2;
+                }
+                for (tt, &facc_t) in facc[..tcnt].iter().enumerate() {
+                    _mm512_mask_storeu_ps(
+                        dst.as_mut_ptr().add((tok0 + tt) * ld + col),
+                        lane_mask,
+                        facc_t,
+                    );
+                }
+                tok0 += tcnt;
+            }
+        }
+    }
+
+    /// [`super::avx2::repacked_8x4_vnni`] over two adjacent 8-row groups at
+    /// once: one zmm lane per row, rows `0..8` from `w0` and `8..16` from
+    /// `w1`. The integer dots and the float fold are the 256-bit kernel's per
+    /// row, so `out[m * 16 + j]` equals what it yields for token `m`, row `j`.
+    #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
+    pub unsafe fn repacked_16x4(
+        w0: &[u8],
+        w1: &[u8],
+        s0: &[f32],
+        s1: &[f32],
+        x_quad: &[i32],
+        x_meta: &[u32],
+        out: &mut [f32; 64],
+    ) {
+        let bpr = s0.len() / 8;
+        // SAFETY: each group holds `bpr * 128` bytes and `bpr * 8` scales,
+        // `x_quad` `bpr * 32` i32 and `x_meta` `bpr * 8` u32.
+        unsafe {
+            let mask = _mm512_set1_epi8(0x0F);
+            let mut sum = [_mm512_setzero_ps(); 4];
+            for b in 0..bpr {
+                let mut acc = [_mm512_setzero_si512(); 4];
+                for s in 0..4 {
+                    let raw = _mm512_inserti64x4::<1>(
+                        _mm512_castsi256_si512(_mm256_loadu_si256(
+                            w0.as_ptr().add(b * 128 + s * 32).cast(),
+                        )),
+                        _mm256_loadu_si256(w1.as_ptr().add(b * 128 + s * 32).cast()),
+                    );
+                    let w_lo = _mm512_and_si512(raw, mask);
+                    let w_hi = _mm512_and_si512(_mm512_srli_epi16::<4>(raw), mask);
+                    for (m, acc_m) in acc.iter_mut().enumerate() {
+                        let lo = *x_quad.get_unchecked(b * 32 + 4 * (2 * s) + m);
+                        let hi = *x_quad.get_unchecked(b * 32 + 4 * (2 * s + 1) + m);
+                        *acc_m = _mm512_dpbusd_epi32(*acc_m, w_lo, _mm512_set1_epi32(lo));
+                        *acc_m = _mm512_dpbusd_epi32(*acc_m, w_hi, _mm512_set1_epi32(hi));
+                    }
+                }
+                let ws = _mm512_castsi512_ps(_mm512_inserti64x4::<1>(
+                    _mm512_castsi256_si512(_mm256_loadu_si256(s0.as_ptr().add(b * 8).cast())),
+                    _mm256_loadu_si256(s1.as_ptr().add(b * 8).cast()),
+                ));
+                let meta = x_meta.as_ptr().add(b * 8);
+                for (m, (acc_m, sum_m)) in acc.iter().zip(sum.iter_mut()).enumerate() {
+                    let d = _mm512_cvtepi32_ps(_mm512_sub_epi32(
+                        *acc_m,
+                        _mm512_set1_epi32(*meta.add(4 + m) as i32),
+                    ));
+                    let xs = _mm512_set1_ps(f32::from_bits(*meta.add(m)));
+                    *sum_m = _mm512_add_ps(*sum_m, _mm512_mul_ps(d, _mm512_mul_ps(ws, xs)));
+                }
+            }
+            for (m, sum_m) in sum.iter().enumerate() {
+                _mm512_storeu_ps(out.as_mut_ptr().add(m * 16), *sum_m);
+            }
         }
     }
 }
@@ -6270,6 +6967,78 @@ mod tests {
     /// Every cached-path shape (pairs over groups of four, eight-row passes
     /// over the `n % 4` tail, single-row leftovers) must fold each output
     /// exactly as `sum += f32(dot_b) * (w_scale_b * x_scale_b)` in block order.
+    /// The lane-per-row int8 kernel against the integer definition, across
+    /// block counts with odd tails (two blocks per transpose), row counts that
+    /// leave partial 16-row tiles, chunked token counts and offset ranges.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn cached_range_zmm_matches_the_scalar_definition_for_wide_shapes() {
+        if !cpu::features().zmm_vnni() {
+            return;
+        }
+        let scale = |i: usize| 0.0011 + (i % 37) as f32 * 0.00071;
+        for blocks in [1usize, 2, 3, 5, 8, 9, 17] {
+            let row_len = blocks * BLOCK;
+            for wrows in [1usize, 15, 16, 17, 33, 40] {
+                let mut q = pattern_i8(wrows * row_len, 5 + wrows as i32);
+                q[0] = i8::MIN;
+                q[row_len - 1] = i8::MAX;
+                let ws: Vec<f32> = (0..wrows * blocks).map(|i| scale(i * 7)).collect();
+                let cache = Int8Weights {
+                    q: &q,
+                    scales: BlockScales::F32(&ws),
+                };
+                for n in [4usize, 5, 31, 32, 33, 70] {
+                    let mut xq = pattern_i8(n * row_len, 11 + n as i32);
+                    for v in xq.iter_mut() {
+                        *v = (*v).max(-127);
+                    }
+                    let xs: Vec<f32> = (0..n * blocks).map(|i| scale(i * 3 + 1)).collect();
+                    let rows = QuantRows {
+                        n,
+                        blocks,
+                        q8: xq,
+                        scales: xs,
+                    };
+                    let (i0, i1) = (wrows / 3, wrows);
+                    let ld = i1 - i0;
+                    let mut got = vec![f32::NAN; n * ld];
+                    cached_range(
+                        &mut got,
+                        ld,
+                        &rows,
+                        SignedWeights::Int8(cache),
+                        n,
+                        blocks,
+                        i0,
+                        i1,
+                    );
+                    for r in 0..n {
+                        for i in i0..i1 {
+                            let mut want = 0.0f32;
+                            for b in 0..blocks {
+                                let dot: i32 = (0..BLOCK)
+                                    .map(|k| {
+                                        i32::from(q[i * row_len + b * BLOCK + k])
+                                            * i32::from(rows.q8[r * row_len + b * BLOCK + k])
+                                    })
+                                    .sum();
+                                want += (dot as f32)
+                                    * (ws[i * blocks + b] * rows.scales[r * blocks + b]);
+                            }
+                            let g = got[r * ld + (i - i0)];
+                            assert_eq!(
+                                g.to_bits(),
+                                want.to_bits(),
+                                "blocks={blocks} wrows={wrows} n={n} r={r} i={i}: {g} vs {want}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn cached_range_matches_block_order_fold() {
         let blocks = 5;
@@ -6898,6 +7667,307 @@ mod tests {
                         got_vnni.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                         "avx2 vs vnni bit mismatch group={group} n={n}"
                     );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn k4_repacked_zmm_pairs_match_one_token_at_a_time_bit_for_bit() {
+        let f = cpu::features();
+        if !(f.zmm_vnni() && f.avxvnni) {
+            return;
+        }
+        let cols = 9 * BLOCK;
+        for rows in [8usize, 16, 17, 24, 31, 40, 45] {
+            let size = mcf::quant_payload_size(&[rows as u64, cols as u64], DType::K4)
+                .expect("size") as usize;
+            let layout = quant_layout(rows, cols, DType::K4, size).expect("layout");
+            let mut raw = vec![0u8; size];
+            for sb in 0..layout.scale_count {
+                let off = layout.scale_off + sb * 2;
+                raw[off..off + 2].copy_from_slice(&(0x3800u16 + (sb as u16 % 0x400)).to_le_bytes());
+            }
+            for b in 0..layout.sub_scale_count {
+                raw[layout.sub_scale_off + b] = 1 + (b * 29 % 63) as u8;
+            }
+            for (i, byte) in raw[layout.data_off..].iter_mut().enumerate() {
+                *byte = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes()[3];
+            }
+            let mut w = QuantMat {
+                rows,
+                cols,
+                dtype: DType::K4,
+                raw: &raw,
+                cache: None,
+                packed4x8: None,
+            };
+            let built = build_packed4x8(&w).expect("repack");
+            w.packed4x8 = Some(Packed4x8Ref {
+                data: &built.data,
+                groups: built.groups,
+                blocks_per_row: built.blocks_per_row,
+            });
+            for n in [4usize, 5, 6, 7, 8, 9, 11, 32] {
+                let x: Vec<f32> = (0..n * cols)
+                    .map(|i| ((i * 7919) % 2003) as f32 / 1001.0 - 1.0)
+                    .collect();
+                let mut want = vec![0.0f32; n * rows];
+                for t in 0..n {
+                    matmat_quant_serial(
+                        &mut want[t * rows..(t + 1) * rows],
+                        &w,
+                        &x[t * cols..(t + 1) * cols],
+                        1,
+                    );
+                }
+                let mut got = vec![f32::NAN; n * rows];
+                matmat_quant_serial(&mut got, &w, &x, n);
+                for (i, (g, v)) in got.iter().zip(&want).enumerate() {
+                    if i % rows < rows / 8 * 8 {
+                        assert_eq!(g.to_bits(), v.to_bits(), "rows={rows} n={n} index {i}");
+                    } else {
+                        assert!(
+                            (g - v).abs() <= 1e-4 * v.abs().max(1.0),
+                            "tail rows={rows} n={n} index {i}: {g} vs {v}"
+                        );
+                    }
+                }
+                assert!(got.iter().any(|v| *v != 0.0));
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn repacked_16x4_zmm_matches_two_8x4_vnni_bit_for_bit() {
+        let f = cpu::features();
+        if !(f.zmm_vnni() && f.avxvnni) {
+            return;
+        }
+        for bpr in [1usize, 2, 3, 5, 8, 9, 17] {
+            let w0 = pattern_bytes(bpr * 128, 11);
+            let w1 = pattern_bytes(bpr * 128, 29);
+            let s0: Vec<f32> = (0..bpr * 8).map(|i| 0.01 + i as f32 * 0.003).collect();
+            let s1: Vec<f32> = (0..bpr * 8).map(|i| 0.5 - i as f32 * 0.002).collect();
+            let quad_bytes = pattern_bytes(bpr * 32 * 4, 47);
+            let x_quad: Vec<i32> = quad_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| i32::from_le_bytes(*c))
+                .collect();
+            let x_meta: Vec<u32> = (0..bpr * 8)
+                .map(|k| {
+                    if k % 8 < 4 {
+                        (0.001 * (k + 1) as f32).to_bits()
+                    } else {
+                        ((k * 37) % 4001) as u32
+                    }
+                })
+                .collect();
+            let (mut o0, mut o1) = ([0.0f32; 32], [0.0f32; 32]);
+            let mut oz = [f32::NAN; 64];
+            unsafe {
+                avx2::repacked_8x4_vnni(&w0, &s0, &x_quad, &x_meta, &mut o0);
+                avx2::repacked_8x4_vnni(&w1, &s1, &x_quad, &x_meta, &mut o1);
+                avx512::repacked_16x4(&w0, &w1, &s0, &s1, &x_quad, &x_meta, &mut oz);
+            }
+            for m in 0..4 {
+                for j in 0..8 {
+                    assert_eq!(
+                        oz[m * 16 + j].to_bits(),
+                        o0[m * 8 + j].to_bits(),
+                        "g0 bpr={bpr} m={m} j={j}"
+                    );
+                    assert_eq!(
+                        oz[m * 16 + 8 + j].to_bits(),
+                        o1[m * 8 + j].to_bits(),
+                        "g1 bpr={bpr} m={m} j={j}"
+                    );
+                }
+            }
+            assert!(oz.iter().any(|v| *v != 0.0));
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn matmat_nq4_prequant_zmm_matches_vnni_and_cached_bit_for_bit() {
+        let f = cpu::features();
+        if !(f.zmm_vnni() && f.avxvnni) {
+            return;
+        }
+        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        for (rows, row0, row_count) in [
+            (1usize, 0usize, 1usize),
+            (19, 5, 13),
+            (17, 0, 17),
+            (33, 1, 32),
+            (40, 0, 40),
+        ] {
+            for blocks in [1usize, 2, 3, 4, 5, 8, 9, 13, 17] {
+                let cols = blocks * BLOCK;
+                for group in [32u32, 64, 128] {
+                    if !blocks.is_multiple_of(group as usize / BLOCK) {
+                        continue;
+                    }
+                    let values: Vec<f32> = (0..rows * cols)
+                        .map(|i| (((i * 29 + 7) % 101) as f32 / 50.0 - 1.0) * 0.4)
+                        .collect();
+                    let (dtype, raw) =
+                        mcf::encode_nq_tensor(&values, rows, cols, group).expect("nq4");
+                    let w = QuantMat {
+                        rows,
+                        cols,
+                        dtype,
+                        raw: &raw,
+                        cache: None,
+                        packed4x8: None,
+                    };
+                    let built = build_quant_cache(&w).expect("cache");
+                    let cached_w = QuantMat {
+                        cache: Some(QuantCacheRef {
+                            q: &built.q,
+                            scales: &built.scales,
+                            blocks_per_row: built.blocks_per_row,
+                        }),
+                        ..w
+                    };
+                    let nq4 = raw_nq4(&w).expect("raw nq4");
+                    for n in [4usize, 5, 7, 8, 9, 31, 32, 33, 70] {
+                        let x: Vec<f32> = (0..n * cols)
+                            .map(|i| ((i as f32) * 0.137 - 1.2).sin() * 2.5)
+                            .collect();
+                        let mut act = Nq4ActBatch::default();
+                        act.quantize_rows(&x, n, cols, false);
+                        let args = (
+                            &nq4,
+                            row0,
+                            row0 + row_count,
+                            act.blocks,
+                            &act.q8_pair[..n * cols],
+                            &act.scales[..n * act.blocks],
+                            &act.bias_128[..n * act.blocks],
+                            n,
+                        );
+                        let mut vnni = vec![0.0f32; n * row_count];
+                        let mut zmm = vec![f32::NAN; n * row_count];
+                        unsafe {
+                            avx2::matmat_nq4_prequant_vnni(
+                                &mut vnni, args.0, args.1, args.2, args.3, args.4, args.5, args.6,
+                                args.7,
+                            );
+                            avx512::matmat_nq4_prequant(
+                                &mut zmm, args.0, args.1, args.2, args.3, args.4, args.5, args.6,
+                                args.7,
+                            );
+                        }
+                        let ctx = format!(
+                            "rows={rows} row0={row0} count={row_count} blocks={blocks} group={group} n={n}"
+                        );
+                        assert_eq!(bits(&zmm), bits(&vnni), "zmm vs vnni {ctx}");
+                        let mut want = vec![0.0f32; n * row_count];
+                        matmat_quant_rows_serial(&mut want, &cached_w, row0, row_count, &x, n);
+                        assert_eq!(bits(&zmm), bits(&want), "zmm vs cached {ctx}");
+                        assert!(zmm.iter().any(|v| *v != 0.0), "all-zero output {ctx}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn matmat_aq4_prequant_zmm_matches_vnni_and_avx2_bit_for_bit() {
+        let f = cpu::features();
+        if !(f.zmm_vnni() && f.avxvnni) {
+            return;
+        }
+        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        for form in [mcf::AqForm::Offset, mcf::AqForm::Min] {
+            let dtype = mcf::aq_dtype(form);
+            for (rows, row0, row_count) in [
+                (1usize, 0usize, 1usize),
+                (19, 5, 13),
+                (33, 1, 32),
+                (40, 0, 40),
+            ] {
+                for blocks in [1usize, 2, 3, 4, 5, 8, 9, 13, 17, 33] {
+                    let cols = blocks * BLOCK;
+                    let values: Vec<f32> = (0..rows * cols)
+                        .map(|i| (((i * 31 + 11) % 103) as f32 / 51.0 - 1.0) * 0.8)
+                        .collect();
+                    let raw = mcf::encode_aq_tensor(&values, rows, cols, dtype).expect("aq4");
+                    let w = QuantMat {
+                        rows,
+                        cols,
+                        dtype,
+                        raw: &raw,
+                        cache: None,
+                        packed4x8: None,
+                    };
+                    let aq4 = raw_aq4(&w).expect("raw aq4");
+                    if !matches!(aq4.group / BLOCK, 1 | 2 | 4 | 8) {
+                        continue;
+                    }
+                    for n in [4usize, 5, 7, 8, 9, 31, 32, 33, 70] {
+                        let x: Vec<f32> = (0..n * cols)
+                            .map(|i| ((i as f32) * 0.173 - 0.7).cos() * 2.0)
+                            .collect();
+                        let mut act = Nq4ActBatch::default();
+                        act.quantize_rows(&x, n, cols, false);
+                        let q8 = &act.q8_pair[..n * cols];
+                        let sc = &act.scales[..n * act.blocks];
+                        let bi = &act.bias_128[..n * act.blocks];
+                        let (mut vnni, mut avx2_out, mut zmm) = (
+                            vec![0.0f32; n * row_count],
+                            vec![0.0f32; n * row_count],
+                            vec![f32::NAN; n * row_count],
+                        );
+                        unsafe {
+                            avx2::matmat_aq4_prequant_vnni(
+                                &mut vnni,
+                                &aq4,
+                                row0,
+                                row0 + row_count,
+                                act.blocks,
+                                q8,
+                                sc,
+                                bi,
+                                n,
+                            );
+                            avx2::matmat_aq4_prequant_avx2(
+                                &mut avx2_out,
+                                &aq4,
+                                row0,
+                                row0 + row_count,
+                                act.blocks,
+                                q8,
+                                sc,
+                                bi,
+                                n,
+                            );
+                            avx512::matmat_aq4_prequant(
+                                &mut zmm,
+                                &aq4,
+                                row0,
+                                row0 + row_count,
+                                act.blocks,
+                                q8,
+                                sc,
+                                bi,
+                                n,
+                            );
+                        }
+                        let ctx = format!(
+                            "{form:?} rows={rows} row0={row0} count={row_count} blocks={blocks} n={n}"
+                        );
+                        assert_eq!(bits(&zmm), bits(&vnni), "zmm vs vnni {ctx}");
+                        assert_eq!(bits(&zmm), bits(&avx2_out), "zmm vs avx2 {ctx}");
+                        assert!(zmm.iter().any(|v| *v != 0.0), "all-zero output {ctx}");
+                    }
                 }
             }
         }
