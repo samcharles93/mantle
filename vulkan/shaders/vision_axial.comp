@@ -1,0 +1,19 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Params { uint pairs; uint heads; uint dim; } p;
+layout(std430, binding = 0) buffer Data { float x[]; };
+layout(std430, binding = 1) readonly buffer Cos { float c[]; };
+layout(std430, binding = 2) readonly buffer Sin { float s[]; };
+
+void main() {
+    uint i = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 128u + gl_LocalInvocationID.x;
+    if (i >= p.pairs) return;
+    uint width = p.dim / 2u;
+    uint head = i / width;
+    uint pos = (head / p.heads) * p.dim + i % width;
+    uint base = head * p.dim + i % width;
+    float a = x[base], b = x[base + width];
+    x[base] = a*c[pos] - b*s[pos];
+    x[base + width] = b*c[pos] + a*s[pos];
+}

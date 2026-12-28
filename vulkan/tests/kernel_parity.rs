@@ -362,6 +362,41 @@ fn dense_gemv_and_2d_large_vocab_match_cpu() {
         assert!(max_abs_diff(&got, &want2) < 2e-4, "{dtype} accum");
     }
 
+    // An odd stride takes the GEMM fallback; exercise the portable GEMV too.
+    let stride = cols + 1;
+    let mut padded = vec![bf16_from_f32(123.0); rows * stride];
+    for (dst, src) in padded
+        .chunks_exact_mut(stride)
+        .zip(w_bf16.chunks_exact(cols))
+    {
+        dst[..cols].copy_from_slice(src);
+    }
+    let buf_w = h.upload(&padded);
+    let meta = WeightMeta::dense(DType::BF16, rows, cols, stride);
+    h.cmd.begin(&h.dev).unwrap();
+    dispatch_gemv(
+        &h.dev,
+        &h.reg,
+        &mut h.cmd,
+        buf_w.as_slice(),
+        &meta,
+        buf_x.as_slice(),
+        buf_q.as_slice(),
+        buf_s.as_slice(),
+        buf_dst.as_slice(),
+        false,
+        None,
+    )
+    .unwrap();
+    h.cmd.submit_and_wait(&h.dev).unwrap();
+    let mut got = vec![0.0; rows];
+    h.download(&buf_dst, &mut got);
+    let want: Vec<f32> = w_bf16
+        .chunks_exact(cols)
+        .map(|r| r.iter().zip(&x).map(|(&w, &v)| bf16_to_f32(w) * v).sum())
+        .collect();
+    assert!(max_abs_diff(&got, &want) < 1e-4);
+
     // Large vocab (262144 > 65535 workgroups) 2D dispatch test
     let big_rows = 262_144usize;
     let small_cols = 16usize;
@@ -540,7 +575,7 @@ fn native_tc_aq_tq_embed_gemv_and_gemm_match_mcf() {
         // Three tokens run untiled; seven fill a tile and three lanes of the next.
         // 1120 columns span two full 512-column steps plus a transformed TC
         // block and a spatial tail sharing the last 128-wide group.
-        for (rows, cols, batch) in [(1, 256, 1), (5, 352, 3), (3, 1120, 7)] {
+        for (rows, cols, batch) in [(1, 256, 1), (5, 352, 3), (3, 1120, 7), (33, 96, 35)] {
             let (raw, decoded) = raw_quant_fixture(dtype, rows, cols);
             let layout = quant_layout(rows, cols, dtype, raw.len()).unwrap();
             let meta = WeightMeta::quant(dtype, rows, cols, &layout);
@@ -1230,9 +1265,14 @@ fn kv_store_attn_decode_and_prefill_match_cpu() {
     let Some(mut h) = Harness::new() else {
         return;
     };
+    for head_dim in [32, 64] {
+        kv_attention_case(&mut h, head_dim);
+    }
+}
+
+fn kv_attention_case(h: &mut Harness, head_dim: usize) {
     let n_heads = 4usize;
     let n_kv = 2usize;
-    let head_dim = 64usize;
     let kv_stride = n_kv * head_dim;
     let seq_len = 19usize;
     let ring_len = 32usize;
@@ -1372,6 +1412,7 @@ fn kv_store_attn_decode_and_prefill_match_cpu() {
             h.download(&buf_dec_out, &mut got_dec);
 
             let prefill_last = &got_prefill[(seq_len - 1) * n_heads * head_dim..];
+            assert!(got_prefill.iter().chain(&got_dec).all(|x| x.is_finite()));
             let diff = max_abs_diff(&got_dec, prefill_last);
             assert!(
                 diff < 1e-5,
@@ -1410,6 +1451,22 @@ fn kv_store_attn_decode_and_prefill_match_cpu() {
                 "is_q8={is_q8} splits={splits} vs cpu diff {}",
                 max_abs_diff(&got_dec, &want)
             );
+        }
+        for mut buf in [
+            k_cache,
+            k_scales,
+            v_cache,
+            v_scales,
+            buf_k,
+            buf_v,
+            buf_q,
+            buf_prefill_out,
+            buf_ql,
+            buf_dec_out,
+            buf_ml,
+            buf_acc,
+        ] {
+            buf.destroy(&h.dev);
         }
     }
 }
@@ -1875,7 +1932,7 @@ fn gate_up_act_matches_unfused_all_dtypes() {
         *b ^= 0x3C;
     }
 
-    let cases: Vec<(DeviceBuffer, WeightMeta, DeviceBuffer, WeightMeta)> = vec![
+    let mut cases: Vec<(DeviceBuffer, WeightMeta, DeviceBuffer, WeightMeta)> = vec![
         (
             h.upload(&wg_bf16),
             WeightMeta::dense(DType::BF16, rows, cols, cols),
@@ -1891,6 +1948,30 @@ fn gate_up_act_matches_unfused_all_dtypes() {
         (h.upload(&q8_g), q8_meta, h.upload(&q8_u), q8_meta),
         (h.upload(&k4_g), k4_meta, h.upload(&k4_u), k4_meta),
     ];
+
+    for dtype in [
+        nq_dtype(32).unwrap(),
+        mcf::aq_dtype(mcf::AqForm::Offset),
+        mcf::aq_dtype(mcf::AqForm::Min),
+        mcf::tq_dtype(128).unwrap(),
+        mcf::tc_dtype(2, 64).unwrap(),
+        mcf::tc_dtype(3, 128).unwrap(),
+    ] {
+        let (gate, meta) = if dtype.is_nq() {
+            build_quant_fixture(rows, cols, dtype)
+        } else {
+            let (raw, _) = raw_quant_fixture(dtype, rows, cols);
+            let layout = quant_layout(rows, cols, dtype, raw.len()).unwrap();
+            (raw, WeightMeta::quant(dtype, rows, cols, &layout))
+        };
+        let mut up = gate.clone();
+        let data = &mut up[meta.data_off_u8 as usize..];
+        data.rotate_left(data.len() / rows);
+        let mut mismatch = meta;
+        mismatch.data_off_u8 += 4;
+        assert!(!can_fuse_gate_up_act(&meta, &mismatch));
+        cases.push((h.upload(&gate), meta, h.upload(&up), meta));
+    }
 
     assert!(!can_fuse_gate_up_act(&cases[0].1, &cases[1].3));
 
@@ -2002,23 +2083,76 @@ fn gate_up_act_matches_unfused_all_dtypes() {
 }
 #[test]
 fn attn_decode_register_templates_match_cpu() {
+    use mantle_testkit::max_abs_diff_checked;
+    use mantle_vulkan::ops::register_hd32_decode;
+
     let Some(mut h) = Harness::new() else {
         return;
     };
-    let n_heads = 4usize;
-    let n_kv = 2usize;
-    let seq_len = 21usize;
-    let ring_len = 32usize;
-    let softcap = 50.0f32;
-    for head_dim in [64usize, 128, 256] {
+    let caps = h.dev.caps();
+    let native = caps.subgroup_size;
+    let mut variants = vec![
+        (32usize, None),
+        (64, None),
+        (96, None),
+        (128, None),
+        (256, None),
+    ];
+    if caps.subgroup_arithmetic && matches!(native, 8 | 16 | 32 | 64) {
+        h.reg.get("attn_decode_f16_d32").unwrap();
+        h.reg.get("attn_decode_q8_d32").unwrap();
+        // A non-power-of-two request must not reach pipeline creation.
+        assert_eq!(
+            register_hd32_decode(&h.dev, &mut h.reg, Some(48)).unwrap(),
+            Some(native)
+        );
+        for sg in [32, 64] {
+            if sg != native
+                && caps
+                    .subgroup_size_control
+                    .is_some_and(|c| c.supports(sg, 128))
+            {
+                variants.push((32, Some(sg)));
+            }
+        }
+    }
+    for (head_dim, preferred) in variants {
+        if preferred.is_some() {
+            assert_eq!(
+                register_hd32_decode(&h.dev, &mut h.reg, preferred).unwrap(),
+                preferred
+            );
+        }
+        let (n_heads, n_kv, seq_len, ring_len, pos_start) = if head_dim == 32 {
+            (9usize, 3usize, 259usize, 263usize, 251usize)
+        } else {
+            (4, 2, 21, 32, 0)
+        };
         let kv_stride = n_kv * head_dim;
         let attn_scale = 1.0 / (head_dim as f32).sqrt();
-        let k_all: Vec<f32> = (0..seq_len * kv_stride)
+        let mut k_all: Vec<f32> = (0..seq_len * kv_stride)
             .map(|i| ((i * 31 % 89) as f32 - 44.0) * 0.04)
             .collect();
-        let v_all: Vec<f32> = (0..seq_len * kv_stride)
+        let mut v_all: Vec<f32> = (0..seq_len * kv_stride)
             .map(|i| ((i * 19 % 73) as f32 - 36.0) * 0.04)
             .collect();
+        if head_dim == 32 {
+            // Distinct, exactly representable scales keep even one-token windows
+            // sensitive to a wrong head or scale rather than cache quantisation.
+            for (i, block) in k_all
+                .as_chunks_mut::<32>()
+                .0
+                .iter_mut()
+                .chain(v_all.as_chunks_mut::<32>().0)
+                .enumerate()
+            {
+                let scale = (1 + i % 5) as f32 / 256.0;
+                for x in block.iter_mut() {
+                    *x = (*x * 64.0).round() * scale;
+                }
+                block[i % 32] = 127.0 * scale;
+            }
+        }
         let q_last: Vec<f32> = (0..n_heads * head_dim)
             .map(|i| ((i * 23 % 67) as f32 - 33.0) * 0.04)
             .collect();
@@ -2051,7 +2185,7 @@ fn attn_decode_register_templates_match_cpu() {
                 is_q8.then_some(k_scales.as_slice()),
                 seq_len as u32,
                 kv_stride as u32,
-                0,
+                pos_start as u32,
                 ring_len as u32,
                 is_q8,
                 None,
@@ -2066,7 +2200,7 @@ fn attn_decode_register_templates_match_cpu() {
                 is_q8.then_some(v_scales.as_slice()),
                 seq_len as u32,
                 kv_stride as u32,
-                0,
+                pos_start as u32,
                 ring_len as u32,
                 is_q8,
                 None,
@@ -2077,7 +2211,13 @@ fn attn_decode_register_templates_match_cpu() {
             let buf_dec_out = h.alloc(n_heads * head_dim * 4);
             let buf_ml = h.alloc(n_heads * 4 * 2 * 4);
             let buf_acc = h.alloc(n_heads * 4 * head_dim * 4);
-            for splits in [1u32, 4u32] {
+            let cases: &[(u32, usize, f32)] = if head_dim == 32 {
+                &[(1, 259, 0.0), (2, 257, 1.5), (4, 3, 1.5), (1, 1, 0.0)]
+            } else {
+                &[(1, 21, 50.0), (4, 21, 50.0)]
+            };
+            for &(splits, window, softcap) in cases {
+                let start = seq_len - window;
                 h.cmd.begin(&h.dev).unwrap();
                 attn_decode(
                     &h.dev,
@@ -2094,8 +2234,8 @@ fn attn_decode_register_templates_match_cpu() {
                     n_heads as u32,
                     n_kv as u32,
                     head_dim as u32,
-                    seq_len as u32,
-                    0,
+                    (pos_start + seq_len) as u32,
+                    (pos_start + start) as u32,
                     ring_len as u32,
                     splits,
                     is_q8,
@@ -2112,20 +2252,23 @@ fn attn_decode_register_templates_match_cpu() {
                 for qh in 0..n_heads {
                     let kvh = qh / (n_heads / n_kv);
                     let qv = &q_last[qh * head_dim..(qh + 1) * head_dim];
-                    let mut scores = Vec::with_capacity(seq_len);
+                    let mut scores = Vec::with_capacity(window);
                     let mut max_s = f32::NEG_INFINITY;
-                    for p in 0..seq_len {
+                    for p in start..seq_len {
                         let kv = &k_all
                             [p * kv_stride + kvh * head_dim..p * kv_stride + (kvh + 1) * head_dim];
                         let dot: f32 = qv.iter().zip(kv).map(|(a, b)| a * b).sum();
-                        let s = ((dot * attn_scale) / softcap).tanh() * softcap;
+                        let mut s = dot * attn_scale;
+                        if softcap > 0.0 {
+                            s = (s / softcap).tanh() * softcap;
+                        }
                         max_s = max_s.max(s);
                         scores.push(s);
                     }
                     let exps: Vec<f32> = scores.iter().map(|s| (s - max_s).exp()).collect();
                     let sum_e: f32 = exps.iter().sum();
-                    for p in 0..seq_len {
-                        let w = exps[p] / sum_e;
+                    for p in start..seq_len {
+                        let w = exps[p - start] / sum_e;
                         let vv = &v_all
                             [p * kv_stride + kvh * head_dim..p * kv_stride + (kvh + 1) * head_dim];
                         for d in 0..head_dim {
@@ -2133,14 +2276,36 @@ fn attn_decode_register_templates_match_cpu() {
                         }
                     }
                 }
-                let tol = if is_q8 { 5e-3 } else { 2e-3 };
-                let diff = max_abs_diff(&got, &want);
+                let tol = if head_dim == 32 {
+                    1e-5
+                } else if is_q8 {
+                    5e-3
+                } else {
+                    2e-3
+                };
+                assert!(got.iter().all(|v| v.is_finite()));
+                let diff = max_abs_diff_checked(&got, &want, "decode");
                 let negated: Vec<f32> = want.iter().map(|v| -v).collect();
-                let wrong = max_abs_diff(&got, &negated);
-                assert!(
-                    diff < tol && wrong > tol,
-                    "head_dim={head_dim} is_q8={is_q8} splits={splits} diff {diff} (negated {wrong})"
+                let wrong = max_abs_diff_checked(&got, &negated, "negated");
+                let sg = preferred.unwrap_or(native);
+                eprintln!(
+                    "hd={head_dim} sg={sg} q8={is_q8} window={window} splits={splits} diff={diff} negated={wrong}"
                 );
+                assert!(diff < tol && wrong > tol);
+            }
+            for mut buf in [
+                k_cache,
+                k_scales,
+                v_cache,
+                v_scales,
+                buf_k,
+                buf_v,
+                buf_q,
+                buf_dec_out,
+                buf_ml,
+                buf_acc,
+            ] {
+                buf.destroy(&h.dev);
             }
         }
     }

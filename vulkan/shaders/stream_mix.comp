@@ -1,0 +1,39 @@
+#version 450
+
+// One token. Each invocation owns one output feature, or one low-rank unit.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Params {
+    uint op; // 0: expand, 1: SiLU, 2: reduce, 3: write back
+    uint count;
+    uint hidden;
+    uint streams;
+} p;
+layout(std430, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, binding = 1) readonly buffer Gates { float gate[]; };
+layout(std430, binding = 2) buffer Output { float dst[]; };
+
+float sigmoid(float v) {
+    return 1.0 / (1.0 + exp(-v));
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) return;
+    float n = float(p.streams);
+    if (p.op == 0u) {
+        dst[i] = x[i % p.hidden];
+    } else if (p.op == 1u) {
+        float v = x[i] / n;
+        dst[i] = v * sigmoid(v);
+    } else if (p.op == 2u) {
+        float sum = 0.0;
+        for (uint s = 0u; s < p.streams; ++s) {
+            uint j = s * p.hidden + i;
+            sum += sigmoid(gate[j]) * x[j];
+        }
+        dst[i] = sum / n;
+    } else {
+        float inject = 2.0 * sigmoid(gate[i / p.hidden] / n);
+        dst[i] += inject * x[i % p.hidden];
+    }
+}

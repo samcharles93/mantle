@@ -1,0 +1,30 @@
+#version 450
+
+// Mel bins are the height, time is the width. Only stage one broadcasts
+// a single input channel; subsequent stages are depthwise.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Params { uint count; uint height; uint width; uint channels; uint first; } p;
+layout(std430, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, binding = 1) readonly buffer Kernel { float w[]; };
+layout(std430, binding = 2) readonly buffer Bias { float bias[]; };
+layout(std430, binding = 3) writeonly buffer Output { float y[]; };
+
+void main() {
+    uint i = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 128u + gl_LocalInvocationID.x;
+    if (i >= p.count) return;
+    uint pixel = i / p.channels, c = i % p.channels;
+    uint width = (p.width + 1u)/2u;
+    float acc = bias[c];
+    for (uint dy = 0u; dy < 3u; ++dy) {
+        uint r = (pixel/width)*2u + dy - 1u;
+        if (r >= p.height) continue;
+        for (uint dx = 0u; dx < 3u; ++dx) {
+            uint s = (pixel%width)*2u + dx - 1u;
+            if (s >= p.width) continue;
+            uint offset = r*p.width + s;
+            if (p.first == 0u) offset = offset*p.channels + c;
+            acc += x[offset] * w[c*9u + dy*3u + dx];
+        }
+    }
+    y[i] = acc;
+}

@@ -1,0 +1,21 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Params { uint count; uint mode; } p;
+layout(std430, binding = 0) buffer Data { float x[]; };
+
+// Abramowitz-Stegun 7.1.26: absolute erf error below 1.5e-7.
+float erf_approx(float z) {
+    float t = 1.0 / (1.0 + 0.3275911 * abs(z));
+    float poly = ((((1.061405429*t - 1.453152027)*t + 1.421413741)*t - 0.284496736)*t + 0.254829592)*t;
+    return sign(z) * (1.0 - poly * exp(-z*z));
+}
+
+void main() {
+    uint i = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 128u + gl_LocalInvocationID.x;
+    if (i >= p.count) return;
+    float v = x[i];
+    if (p.mode == 0u) x[i] = v / (1.0 + exp(-v));
+    else if (p.mode == 1u) x[i] = 0.5*v * (1.0 + tanh(clamp(0.797884561 * (v + 0.044715*v*v*v), -20.0, 20.0)));
+    else x[i] = 0.5*v * (1.0 + erf_approx(v * 0.707106781));
+}

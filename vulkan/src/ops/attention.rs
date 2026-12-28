@@ -128,21 +128,18 @@ pub fn attn_decode(
     };
     let ks = k_scales.unwrap_or(k_data);
     let vs = v_scales.unwrap_or(v_data);
-    let attn_sg = dev.caps.subgroup_arithmetic
-        && matches!(dev.caps.subgroup_size, 8 | 16 | 32 | 64)
-        && 4 * dev.caps.subgroup_size <= dev.caps.max_workgroup_invocations;
-    let pipe_name = if attn_sg {
-        match (is_q8, head_dim) {
-            (false, 64) => "attn_decode_f16_d64",
-            (false, 128) => "attn_decode_f16_d128",
-            (false, 256) => "attn_decode_f16_d256",
-            (true, 64) => "attn_decode_q8_d64",
-            (true, 128) => "attn_decode_q8_d128",
-            (true, 256) => "attn_decode_q8_d256",
-            _ => "attn_decode",
-        }
-    } else {
-        "attn_decode"
+    // Registration checks device limits and ties the shader to the actual
+    // pipeline subgroup width, which may differ from the device default.
+    let pipe_name = match (is_q8, head_dim) {
+        (false, 32) => "attn_decode_f16_d32",
+        (false, 64) => "attn_decode_f16_d64",
+        (false, 128) => "attn_decode_f16_d128",
+        (false, 256) => "attn_decode_f16_d256",
+        (true, 32) => "attn_decode_q8_d32",
+        (true, 64) => "attn_decode_q8_d64",
+        (true, 128) => "attn_decode_q8_d128",
+        (true, 256) => "attn_decode_q8_d256",
+        _ => "attn_decode",
     };
     let pipe = reg.get(pipe_name).or_else(|_| reg.get("attn_decode"))?;
     cmd.dispatch(

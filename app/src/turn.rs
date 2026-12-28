@@ -134,6 +134,15 @@ impl Backend for mantle_vulkan::VulkanModel {
     fn context_limit(&self) -> usize {
         mantle_vulkan::VulkanModel::max_context(self)
     }
+
+    fn expand_media(
+        &self,
+        media: &MediaInput,
+        tokens: &[i32],
+        encode: &mut dyn FnMut(&str) -> Result<Vec<i32>, String>,
+    ) -> Result<ExpandedPrompt, String> {
+        mantle_vulkan::VulkanModel::expand_media_prompt(self, media, tokens, encode)
+    }
 }
 
 /// Why a reply ended.

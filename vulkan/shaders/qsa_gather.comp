@@ -1,0 +1,27 @@
+#version 450
+
+// Gather packed cache rows, including Q8 scales, without requantisation.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Params {
+    uint rows;
+    uint ratio;
+    uint words;
+    uint scales;
+} p;
+layout(std430, binding = 0) readonly buffer Selected { uint selected[]; };
+layout(std430, binding = 1) readonly buffer Data { uint data[]; };
+layout(std430, binding = 2) readonly buffer Scales { uint scales[]; };
+layout(std430, binding = 3) writeonly buffer OutData { uint out_data[]; };
+layout(std430, binding = 4) writeonly buffer OutScales { uint out_scales[]; };
+
+void main() {
+    uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (row >= p.rows) return;
+    uint src = selected[row / p.ratio] * p.ratio + row % p.ratio;
+    for (uint i = gl_LocalInvocationID.x; i < p.words; i += 128u) {
+        out_data[row * p.words + i] = data[src * p.words + i];
+    }
+    for (uint i = gl_LocalInvocationID.x; i < p.scales; i += 128u) {
+        out_scales[row * p.scales + i] = scales[src * p.scales + i];
+    }
+}

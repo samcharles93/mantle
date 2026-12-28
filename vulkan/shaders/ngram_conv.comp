@@ -1,0 +1,33 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Params {
+    uint width;
+    uint taps;
+    uint dilation;
+    uint pos;
+} p;
+layout(std430, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, binding = 1) readonly buffer Gated { float gated[]; };
+layout(std430, binding = 2) readonly buffer Weights { float w[]; };
+layout(std430, binding = 3) buffer History { float history[]; };
+layout(std430, binding = 4) buffer Streams { float state[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.width) return;
+    uint span = (p.taps - 1u) * p.dilation;
+    float sum = 0.0;
+    // Each lane owns a channel's ring. A reset to position zero invalidates
+    // all old entries, even when the ring has not yet wrapped.
+    for (uint t = 0u; t + 1u < p.taps; ++t) {
+        uint back = span - t * p.dilation;
+        if (p.pos >= back) {
+            uint slot = (p.pos - back) % span;
+            sum += history[slot * p.width + i] * w[i * p.taps + t];
+        }
+    }
+    sum += x[i] * w[(i + 1u) * p.taps - 1u];
+    if (span > 0u) history[(p.pos % span) * p.width + i] = x[i];
+    state[i] += gated[i] + sum / (1.0 + exp(-sum));
+}

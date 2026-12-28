@@ -26,3 +26,4 @@ mantle-decoding = { path = "../decoding" }
 mantle-model = { path = "../model" }
 mantle-ops = { path = "../ops" }
 mantle-testkit = { path = "../testkit" }
+serde_json = "1"

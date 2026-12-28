@@ -30,7 +30,11 @@ mantle ls            # the models, grouped by family
 
 CPU support is always built in. `--backend auto` tries available GPU backends before falling back to CPU. Select `--backend vulkan` to request Vulkan explicitly. Building it requires the Shaderc `glslc` compiler (included in the Vulkan SDK); running it requires a Vulkan driver.
 
-Vulkan runs supported dense and hybrid recurrent text decoders. TC2, TC3, TQ, AQ4 and AQ4M weights stay packed on device, including embedding tables and output heads. These paths use f32 activations, so logits can differ from CPU kernels that quantise activations. MoE, multimodal towers and continuous batching are not supported by the Vulkan backend.
+On Windows you can use an unpacked Vulkan SDK without installing it. Set `$env:VULKAN_SDK` to the SDK folder containing `Bin\glslc.exe` in the PowerShell session used for the build.
+
+Vulkan runs supported dense, hybrid recurrent and routed MoE text decoders. TC2, TC3, TQ, AQ4 and AQ4M weights stay packed on device, including embedding tables and output heads. These paths use f32 activations, so logits can differ from CPU kernels that quantise activations. Router projections and expert matrices run on device. Host top-k selection requires a synchronization per routed layer. Native NVFP4/MXFP8 expert blocks, parallel MoE, ZAYA EDA routing and continuous batching are not supported.
+
+On supported decoders, Vulkan runs the LFM3-VL and Qwen3.5 image/video towers and the LFM3-Omni audio tower. Preprocessing and prompt expansion run on the host; the learned encoders, projectors and decoder run on device. Video frames are encoded independently and audio clips start with fresh state. Qwen3.5 uses three-axis positions during prefill and the resulting RoPE offset during decode. Media requiring other towers (including Muse-Glimmer and Gemma3 vision) or bidirectional decoder image attention is rejected rather than silently answered as text.
 
 ## Run a model
 

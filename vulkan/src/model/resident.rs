@@ -8,7 +8,7 @@ use crate::as_bytes;
 use crate::cmd::CommandRecorder;
 use crate::context::VulkanDevice;
 use crate::error::VulkanError;
-use crate::memory::{BufferSlice, DeviceArena, StagingBuffer};
+use crate::memory::{BufferSlice, DeviceArena, ModelTransfers};
 use crate::ops::matmul::WeightMeta;
 
 #[derive(Clone, Debug)]
@@ -24,7 +24,7 @@ pub fn planned_weight_bytes(w: &Weight) -> usize {
 pub fn upload_weight(
     dev: &VulkanDevice,
     arena: &mut DeviceArena,
-    staging: &StagingBuffer,
+    staging: &ModelTransfers,
     cmd: &mut CommandRecorder,
     w: &Weight,
 ) -> Result<DeviceWeight, VulkanError> {
@@ -45,22 +45,16 @@ pub fn upload_weight(
         }
     };
 
-    let slice = arena.alloc(dev, raw.len() as u64)?;
-    staging.upload_bytes(dev, cmd, slice, raw)?;
+    let slice = arena.upload(dev, staging, cmd, raw)?;
     Ok(DeviceWeight { slice, meta })
 }
 
 pub fn upload_f32_slice(
     dev: &VulkanDevice,
     arena: &mut DeviceArena,
-    staging: &StagingBuffer,
+    staging: &ModelTransfers,
     cmd: &mut CommandRecorder,
     data: &[f32],
 ) -> Result<BufferSlice, VulkanError> {
-    let bytes = as_bytes(data);
-    let slice = arena.alloc(dev, bytes.len().max(4) as u64)?;
-    if !bytes.is_empty() {
-        staging.upload_bytes(dev, cmd, slice, bytes)?;
-    }
-    Ok(slice)
+    arena.upload(dev, staging, cmd, as_bytes(data))
 }

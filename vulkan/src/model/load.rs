@@ -17,11 +17,12 @@ use super::{
     DECODE_MAX_SPLITS, DeviceAttention, DeviceDeltaNet, DeviceLayer, DeviceShortConv, FfnAct,
     LayerMixer, MAX_VERIFY_BLOCK, PREFILL_CHUNK, ScratchBuffers, VulkanModel,
 };
+use super::{ple, qwen4};
 use crate::cmd::CommandRecorder;
 use crate::context::VulkanDevice;
 use crate::error::VulkanError;
 use crate::memory::{
-    DEFAULT_STAGING_BYTES, DeviceArena, DeviceBuffer, StagingBuffer, query_vram_info,
+    DEFAULT_STAGING_BYTES, DeviceArena, DeviceBuffer, ModelTransfers, query_vram_info,
 };
 use crate::ops::elementwise::ARGMAX_STAGE1_GROUPS;
 use crate::ops::register_all_ops;
@@ -52,7 +53,11 @@ fn ffn_activation(name: &str) -> FfnAct {
     }
 }
 
-fn planned_scratch_bytes(instance: &Instance, tc_workspace_bytes: usize) -> usize {
+fn planned_scratch_bytes(
+    instance: &Instance,
+    tc_workspace_bytes: usize,
+    plan: &qwen4::Plan,
+) -> usize {
     let chunk = PREFILL_CHUNK;
     let hidden = instance.config.embedding_length;
     let max_q = instance
@@ -73,9 +78,28 @@ fn planned_scratch_bytes(instance: &Instance, tc_workspace_bytes: usize) -> usiz
         .filter_map(|l| l.ffn_up.as_ref().map(|w| w.rows()))
         .max()
         .unwrap_or(hidden);
-    let max_cols = hidden.max(max_q).max(max_ffn);
+    let (max_gate, max_up) = ple::scratch_widths(instance, max_ffn);
+    let max_cols = hidden
+        .max(max_q)
+        .max(max_gate)
+        .max(plan.max_cols)
+        .max(instance.config.mamba_inner)
+        .next_multiple_of(32);
+    let mixer_scratch = instance
+        .layers
+        .iter()
+        .filter_map(|layer| layer.mamba.as_ref())
+        .map(|m| m.in_proj.rows() + m.conv_channels + 2 * m.inner.max(hidden))
+        .max()
+        .unwrap_or(0);
     let vocab = instance.config.vocab_size;
-    let tc_scratch = if tc_workspace_bytes > 0 || instance.embeddings.mat().dtype.is_tc() {
+    let tc_scratch = if tc_workspace_bytes > 0
+        || instance.embeddings.mat().dtype.is_tc()
+        || instance
+            .per_layer_inputs
+            .as_ref()
+            .is_some_and(|p| p.embeddings.mat().dtype.is_tc())
+    {
         tc_workspace_bytes + std::mem::size_of_val(&mcf::TC_LUT_I8)
     } else {
         0
@@ -87,14 +111,18 @@ fn planned_scratch_bytes(instance: &Instance, tc_workspace_bytes: usize) -> usiz
         + f32_bytes(chunk * max_q) * 4 // q_buf, attn_out, attn_gate, q_gate_tmp(2x max_q -> covered)
         + f32_bytes(chunk * max_q) // extra half for q_gate_tmp
         + f32_bytes(chunk * max_kv) * 2 // k_buf, v_buf
-        + f32_bytes(chunk * max_ffn) * 2 // ffn_gate, ffn_up
+        + f32_bytes(chunk * (max_gate + max_up))
+        + ple::scratch_bytes(instance)
+        + f32_bytes(mixer_scratch)
         + max_cols // act_q
         + (max_cols.div_ceil(32) * 4) // act_s
         + tc_scratch
+        + plan.scratch
         + f32_bytes(instance.head_count.max(1) * DECODE_MAX_SPLITS * 2)
         + f32_bytes(instance.head_count.max(1) * DECODE_MAX_SPLITS * 512)
         + f32_bytes(MAX_VERIFY_BLOCK * vocab) // logits
         + (ARGMAX_STAGE1_GROUPS as usize * 8 + 16)
+        + crate::moe::planned_scratch_bytes(instance)
 }
 
 impl VulkanModel {
@@ -126,16 +154,36 @@ impl VulkanModel {
                 "max_context must be greater than zero".into(),
             ));
         }
-        validate_supported(&instance)?;
+        let plan = validate_supported(&instance, options.kv_type)?;
+        if options.kv_type == VulkanKvType::Q8
+            && instance
+                .layers
+                .iter()
+                .any(|l| l.apply_v_norm && !l.head_dim.is_multiple_of(32))
+        {
+            return Err(VulkanError::Unsupported(
+                "Q8 value normalization needs complete 32-element head blocks".into(),
+            ));
+        }
+        let media = super::media::Plan::new(&instance)?;
 
         let dev = VulkanDevice::new()?;
         let mut reg = PipelineRegistry::new();
-        if let Err(e) = register_all_ops(&dev, &mut reg) {
+        if let Err(e) = register_all_ops(&dev, &mut reg).and_then(|()| {
+            if instance.config.mamba_inner > 0 {
+                super::mamba::register(&dev, &mut reg)?;
+            }
+            Ok(())
+        }) {
+            reg.destroy(&dev);
+            return Err(e);
+        }
+        if let Err(e) = media.register(&dev, &mut reg) {
             reg.destroy(&dev);
             return Err(e);
         }
         let arena = DeviceArena::new(&dev);
-        let mut staging = match StagingBuffer::new(&dev, DEFAULT_STAGING_BYTES) {
+        let mut staging = match ModelTransfers::new(&dev, DEFAULT_STAGING_BYTES) {
             Ok(s) => s,
             Err(e) => {
                 reg.destroy(&dev);
@@ -151,17 +199,28 @@ impl VulkanModel {
             }
         };
 
-        Self::build_on_device(dev, reg, arena, staging, cmd, &instance, options)
+        Self::build_on_device(
+            dev,
+            reg,
+            arena,
+            staging,
+            cmd,
+            (&instance, media),
+            options,
+            plan,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_on_device(
         dev: VulkanDevice,
         mut reg: PipelineRegistry,
         mut arena: DeviceArena,
-        mut staging: StagingBuffer,
+        mut staging: ModelTransfers,
         mut cmd: CommandRecorder,
-        instance: &Instance,
+        (instance, media): (&Instance, super::media::Plan<'_>),
         options: &VulkanDeviceOptions,
+        plan: qwen4::Plan,
     ) -> Result<Self, VulkanError> {
         let vram = query_vram_info(&dev, 0);
         let budget = options
@@ -181,7 +240,15 @@ impl VulkanModel {
             // Gathering an embedding does not transform an activation matrix.
             weights_bytes += planned_weight_bytes(&instance.embeddings);
         }
-        let mut max_tc_cols = 0;
+        weights_bytes += plan.weights;
+        let mut max_tc_cols = plan.tc_cols;
+        if let Some(p) = &instance.per_layer_inputs {
+            // Only the model projection, gates, norms and compact row indices
+            // are resident. Token rows are staged from the original mapping.
+            weights_bytes += PREFILL_CHUNK * size_of::<u32>()
+                + (p.hidden_size + p.layer_count * instance.config.embedding_length)
+                    * size_of::<f32>();
+        }
         let mut account_weight = |w: &Weight| {
             weights_bytes += planned_weight_bytes(w);
             if w.mat().dtype.is_tc() {
@@ -189,7 +256,14 @@ impl VulkanModel {
             }
         };
         account_weight(&instance.output);
+        if let Some(p) = &instance.per_layer_inputs {
+            account_weight(&p.projection);
+        }
         for l in &instance.layers {
+            if let Some(block) = &l.per_layer_input {
+                account_weight(&block.input_gate);
+                account_weight(&block.projection);
+            }
             for w in [
                 l.wq.as_ref(),
                 l.wk.as_ref(),
@@ -205,9 +279,18 @@ impl VulkanModel {
             {
                 account_weight(w);
             }
+            if let Some(m) = &l.moe {
+                for w in crate::moe::plain_weights(m) {
+                    account_weight(w);
+                }
+            }
             if let Some(ref sc) = l.short_conv {
                 account_weight(&sc.in_proj);
                 account_weight(&sc.out_proj);
+            }
+            if let Some(ref m) = l.mamba {
+                account_weight(&m.in_proj);
+                account_weight(&m.out_proj);
             }
             if let Some(ref dn) = l.delta_net {
                 account_weight(&dn.qkv_proj);
@@ -217,10 +300,22 @@ impl VulkanModel {
                 account_weight(&dn.out_proj);
             }
         }
+        weights_bytes += media.bytes();
+        weights_bytes += instance
+            .layers
+            .iter()
+            .filter_map(|l| l.mamba.as_ref())
+            .map(super::mamba::auxiliary_bytes)
+            .sum::<usize>();
+        for m in instance.layers.iter().filter_map(|l| l.moe.as_ref()) {
+            let (bytes, tc_cols) = crate::moe::stacked_planned(m);
+            weights_bytes += bytes;
+            max_tc_cols = max_tc_cols.max(tc_cols);
+        }
         let tc_workspace_bytes = max_tc_cols
             .checked_mul(PREFILL_CHUNK.min(instance.max_context) * size_of::<f32>())
             .ok_or_else(|| VulkanError::Unsupported("trellis workspace size overflow".into()))?;
-        let scratch_bytes = planned_scratch_bytes(instance, tc_workspace_bytes);
+        let scratch_bytes = planned_scratch_bytes(instance, tc_workspace_bytes, &plan);
         let requested = instance.max_context;
         let floor = options.fit_context.map_or(requested, |f| f.min(requested));
         let headroom = 64 * 1024 * 1024usize;
@@ -257,6 +352,8 @@ impl VulkanModel {
             cmd.reserve_workspace(&dev, tc_workspace_bytes as u64)?;
         }
 
+        let media = media.upload(&dev, &mut arena, &staging, &mut cmd)?;
+
         // Upload embeddings & output head
         let embedding = upload_weight(&dev, &mut arena, &staging, &mut cmd, &instance.embeddings)?;
         let embedding_norm = instance
@@ -269,11 +366,13 @@ impl VulkanModel {
         } else {
             upload_weight(&dev, &mut arena, &staging, &mut cmd, &instance.output)?
         };
-        let HeadInput::Norm(ref out_norm_vec) = instance.head_input else {
-            unreachable!("validated in validate_supported");
+        let out_norm_vec = match &instance.head_input {
+            HeadInput::Norm(norm) => norm,
+            HeadInput::Streams(head) => &head.norm,
         };
         let output_norm =
             upload_f32_slice(&dev, &mut arena, &staging, &mut cmd, &out_norm_vec.values)?;
+        let ple = ple::DevicePle::upload(&dev, &mut arena, &staging, &mut cmd, instance)?;
 
         // Upload layers
         let mut layers = Vec::with_capacity(instance.layers.len());
@@ -285,12 +384,12 @@ impl VulkanModel {
         let mut max_dn_val = 1usize;
 
         for (i, l) in instance.layers.iter().enumerate() {
-            let Residual::Single {
-                ref attn_norm,
-                ref ffn_norm,
-            } = l.residual
-            else {
-                unreachable!();
+            let (attn_norm, ffn_norm) = match &l.residual {
+                Residual::Single {
+                    attn_norm,
+                    ffn_norm,
+                } => (attn_norm, ffn_norm),
+                Residual::Streams { attn, ffn } => (&attn.norm, &ffn.norm),
             };
             let attn_norm_buf =
                 upload_f32_slice(&dev, &mut arena, &staging, &mut cmd, &attn_norm.values)?;
@@ -307,7 +406,26 @@ impl VulkanModel {
                 .map(|v| upload_f32_slice(&dev, &mut arena, &staging, &mut cmd, &v.values))
                 .transpose()?;
 
-            let mixer = if let Some(ref sc) = l.short_conv {
+            let mamba = if let Some(m) = &l.mamba {
+                has_recurrent = true;
+                max_rec_proj = max_rec_proj.max(m.in_proj.rows());
+                max_rec_out = max_rec_out.max(m.conv_channels);
+                max_dn_val = max_dn_val.max(m.inner).max(m.in_proj.cols());
+                Some(super::mamba::DeviceMamba::upload(
+                    &dev,
+                    &mut arena,
+                    &staging,
+                    &mut cmd,
+                    m,
+                    &instance.config,
+                )?)
+            } else {
+                None
+            };
+            let mixer = if mamba.is_some() && l.is_recurrent {
+                kv_caches.push(None);
+                LayerMixer::MambaOnly
+            } else if let Some(ref sc) = l.short_conv {
                 has_recurrent = true;
                 let embd = sc.kernel.rows;
                 let klen = sc.kernel.cols;
@@ -480,6 +598,7 @@ impl VulkanModel {
                         || (instance.rope_local_only && l.attn_type == "full_attention"),
                     fused_q_gate: l.fused_q_gate,
                     value_from_key: l.value_from_key,
+                    apply_v_norm: l.apply_v_norm,
                     shared_kv_source: l.shared_kv_source,
                     rope_inv_freq,
                     rope_half,
@@ -491,27 +610,20 @@ impl VulkanModel {
                 })
             };
 
-            let ffn_up = upload_weight(
-                &dev,
-                &mut arena,
-                &staging,
-                &mut cmd,
-                l.ffn_up.as_ref().unwrap(),
-            )?;
-            let ffn_gate = upload_weight(
-                &dev,
-                &mut arena,
-                &staging,
-                &mut cmd,
-                l.ffn_gate.as_ref().unwrap(),
-            )?;
-            let ffn_down = upload_weight(
-                &dev,
-                &mut arena,
-                &staging,
-                &mut cmd,
-                l.ffn_down.as_ref().unwrap(),
-            )?;
+            let moe = l
+                .moe
+                .as_ref()
+                .map(|m| crate::moe::upload_moe(&dev, &mut arena, &staging, &mut cmd, m))
+                .transpose()?;
+            let mut dense = |w: &Option<Weight>| {
+                w.as_ref()
+                    .filter(|_| moe.is_none())
+                    .map(|w| upload_weight(&dev, &mut arena, &staging, &mut cmd, w))
+                    .transpose()
+            };
+            let ffn_up = dense(&l.ffn_up)?;
+            let ffn_gate = dense(&l.ffn_gate)?;
+            let ffn_down = dense(&l.ffn_down)?;
 
             let act_name = if l.ffn_activation.is_empty() {
                 instance.config.hidden_act.as_str()
@@ -525,14 +637,26 @@ impl VulkanModel {
                 post_attn_norm,
                 post_ffn_norm,
                 mixer,
+                mamba,
                 ffn_up,
                 ffn_gate,
                 ffn_down,
+                moe,
                 layer_scale: l.layer_scale,
                 ffn_activation: ffn_activation(act_name),
                 round_activations_bf16: l.round_activations_bf16,
             });
         }
+
+        let mut loader = qwen4::Loader {
+            dev: &dev,
+            arena: &mut arena,
+            staging: &staging,
+            cmd: &mut cmd,
+            state_bytes: 0,
+        };
+        let extras = qwen4::Extras::load(&mut loader, instance, &plan, context, options.kv_type)?;
+        let state_bytes = loader.state_bytes;
 
         // Allocate scratch buffers
         let hidden = instance.config.embedding_length;
@@ -554,7 +678,7 @@ impl VulkanModel {
             .unwrap_or(hidden);
         let max_ffn = layers
             .iter()
-            .map(|l| l.ffn_up.meta.rows as usize)
+            .filter_map(|l| l.ffn_up.as_ref().map(|w| w.meta.rows as usize))
             .max()
             .unwrap_or(hidden);
         let max_heads = layers
@@ -573,12 +697,22 @@ impl VulkanModel {
             })
             .max()
             .unwrap_or(64);
-        let max_cols = hidden.max(max_q).max(max_ffn).max(max_dn_val);
+        let (max_gate, max_up) = ple::scratch_widths(instance, max_ffn);
+        let max_cols = hidden
+            .max(max_q)
+            .max(max_gate)
+            .max(max_dn_val)
+            .max(plan.max_cols)
+            .next_multiple_of(32);
         let vocab = instance.config.vocab_size;
 
-        let rec_chunk = if has_recurrent { PREFILL_CHUNK } else { 1 };
+        let rec_chunk = if has_recurrent && instance.config.mamba_inner == 0 {
+            PREFILL_CHUNK
+        } else {
+            1
+        };
         let scratch = ScratchBuffers {
-            tokens: DeviceBuffer::new_device_local(&dev, (PREFILL_CHUNK * 4) as u64)?,
+            tokens: staging.alloc_io(&dev, (PREFILL_CHUNK * 4) as u64)?,
             hidden: DeviceBuffer::new_device_local(&dev, (PREFILL_CHUNK * hidden * 4) as u64)?,
             norm_buf: DeviceBuffer::new_device_local(&dev, (PREFILL_CHUNK * hidden * 4) as u64)?,
             q_buf: DeviceBuffer::new_device_local(&dev, (PREFILL_CHUNK * max_q * 4) as u64)?,
@@ -587,8 +721,8 @@ impl VulkanModel {
             attn_out: DeviceBuffer::new_device_local(&dev, (PREFILL_CHUNK * max_q * 4) as u64)?,
             attn_gate: DeviceBuffer::new_device_local(&dev, (PREFILL_CHUNK * max_q * 4) as u64)?,
             q_gate_tmp: DeviceBuffer::new_device_local(&dev, (PREFILL_CHUNK * max_q * 8) as u64)?,
-            ffn_gate: DeviceBuffer::new_device_local(&dev, (PREFILL_CHUNK * max_ffn * 4) as u64)?,
-            ffn_up: DeviceBuffer::new_device_local(&dev, (PREFILL_CHUNK * max_ffn * 4) as u64)?,
+            ffn_gate: DeviceBuffer::new_device_local(&dev, (PREFILL_CHUNK * max_gate * 4) as u64)?,
+            ffn_up: DeviceBuffer::new_device_local(&dev, (PREFILL_CHUNK * max_up * 4) as u64)?,
             ffn_down: DeviceBuffer::new_device_local(&dev, (PREFILL_CHUNK * hidden * 4) as u64)?,
             act_q: DeviceBuffer::new_device_local(&dev, max_cols.max(32) as u64)?,
             act_s: DeviceBuffer::new_device_local(
@@ -609,11 +743,13 @@ impl VulkanModel {
             rec_b: DeviceBuffer::new_device_local(&dev, (rec_chunk * max_dn_heads * 4) as u64)?,
             rec_z: DeviceBuffer::new_device_local(&dev, (rec_chunk * max_dn_val * 4) as u64)?,
             rec_y: DeviceBuffer::new_device_local(&dev, (rec_chunk * max_dn_val * 4) as u64)?,
-            logits: DeviceBuffer::new_device_local(&dev, (MAX_VERIFY_BLOCK * vocab * 4) as u64)?,
+            logits: staging.alloc_io(&dev, (MAX_VERIFY_BLOCK * vocab * 4) as u64)?,
             argmax_vals: DeviceBuffer::new_device_local(&dev, (ARGMAX_STAGE1_GROUPS * 4) as u64)?,
             argmax_idx: DeviceBuffer::new_device_local(&dev, (ARGMAX_STAGE1_GROUPS * 4) as u64)?,
-            argmax_out: DeviceBuffer::new_device_local(&dev, 16)?,
+            argmax_out: staging.alloc_io(&dev, 16)?,
         };
+
+        let moe_scratch = crate::moe::MoeScratch::new(&dev, &staging, instance)?;
 
         let emb_mult = if instance.config.embedding_multiplier == 0.0 {
             1.0
@@ -645,7 +781,7 @@ impl VulkanModel {
             device_name: dev.info().name.clone(),
             context,
             requested_context,
-            weights_bytes: arena.used_bytes() as usize,
+            weights_bytes: arena.used_bytes() as usize - state_bytes,
             kv_bytes,
             scratch_bytes,
             total_vram_bytes: vram.total as usize,
@@ -675,12 +811,16 @@ impl VulkanModel {
             final_logit_softcap: instance.config.final_logit_softcap,
             embedding,
             embedding_norm,
+            ple,
+            media,
             output_norm,
             output_head,
             layers,
             kv_caches,
             scratch,
-            has_recurrent,
+            has_recurrent: has_recurrent || extras.token_only(),
+            extras,
+            moe_scratch,
             pos: 0,
             kv_high_water: 0,
             block_start: None,

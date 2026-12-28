@@ -32,6 +32,29 @@ impl Model for VulkanModel {
         VulkanModel::prefill(self, &tokens).map_err(|e: VulkanError| e.to_string())
     }
 
+    fn prefill_embeds(
+        &mut self,
+        ids: &[i32],
+        rows: &[Option<Vec<f32>>],
+    ) -> Result<Vec<f32>, String> {
+        self.prefill_media(ids, rows, None, 0)
+    }
+
+    fn prefill_multimodal(
+        &mut self,
+        prompt: &mantle_engine::multimodal::ExpandedPrompt,
+    ) -> Result<Vec<f32>, String> {
+        if prompt.bidirectional_image_attn {
+            return Err("Vulkan does not support bidirectional decoder image attention".into());
+        }
+        self.prefill_media(
+            &prompt.tokens,
+            &prompt.embeds,
+            prompt.positions_3d.as_deref(),
+            prompt.rope_delta,
+        )
+    }
+
     fn forward_block(&mut self, ids: &[i32]) -> Option<Result<Vec<Vec<f32>>, String>> {
         let mut tokens = Vec::with_capacity(ids.len());
         for &id in ids {

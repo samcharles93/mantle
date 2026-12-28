@@ -1,7 +1,7 @@
 #version 450
-
-// One workgroup per (token tile, output row), directly on the MCF payload.
-layout(local_size_x = 64) in;
+#extension GL_GOOGLE_include_directive : require
+#define UP_BINDING 3
+#include "packed_inputs.glsl"
 
 layout(push_constant) uniform Params {
     uint rows;
@@ -12,139 +12,52 @@ layout(push_constant) uniform Params {
     uint data_off;
     uint bias_off;
     uint dtype;          // 8=AQ4-256, 9=AQ4M-32, 10=TQ
+#ifdef MANTLE_GATE_UP
+    uint act_type;
+#else
     uint accumulate;
+#endif
 } params;
 
-layout(std430, binding = 0) readonly buffer Weights { uint w[]; };
-layout(std430, binding = 1) readonly buffer Input { float x[]; };
-// Same binding: use wide loads except for unaligned batches and partial vectors.
-layout(std430, binding = 1) readonly buffer Input4 { vec4 x4[]; };
-layout(std430, binding = 2) buffer Output { float dst[]; };
+void init_codebook() {}
 
-#ifdef MANTLE_BATCH4
-#define TileSum vec4
-#define TileBase uvec4
-const uint TILE_SIZE = 4u;
-#else
-#define TileSum float
-#define TileBase uint
-const uint TILE_SIZE = 1u;
-#endif
-
-shared TileSum partial[64];
-
-vec4 read_x(uint base, uint col) {
-    uint idx = base + col;
-    if ((idx & 3u) == 0u && col + 4u <= params.cols) {
-        return x4[idx >> 2u];
-    }
-    vec4 v = vec4(0.0);
-    for (uint i = 0u; i < 4u && col + i < params.cols; ++i) {
-        v[i] = x[idx + i];
-    }
-    return v;
+uint read_u8(uint idx, bool second) {
+    return bitfieldExtract(load_word(idx >> 2u, second), int(8u * (idx & 3u)), 8);
 }
 
-TileSum tile_dot(vec4 weights, TileBase base, uint col) {
-#ifdef MANTLE_BATCH4
-    return vec4(dot(weights, read_x(base.x, col)),
-                dot(weights, read_x(base.y, col)),
-                dot(weights, read_x(base.z, col)),
-                dot(weights, read_x(base.w, col)));
-#else
-    return dot(weights, read_x(base, col));
-#endif
-}
-
-TileSum aq_dot(uint row, TileBase base, uint group_shift) {
-    // Each lane takes a whole word of eight adjacent unsigned nibbles.
-    uint words_per_row = ((params.cols + 31u) >> 5u) * 4u;
-    uint data = (params.data_off >> 2u) + row * words_per_row;
-    uint groups = row * params.groups_per_row;
-    TileSum sum = TileSum(0.0);
-    for (uint col = gl_LocalInvocationID.x * 8u; col < params.cols; col += 512u) {
-        uint g = groups + (col >> group_shift);
-        float scale = unpackHalf2x16(w[g >> 1u])[g & 1u];
-        float bias = unpackHalf2x16(w[(params.bias_off >> 2u) + (g >> 1u)])[g & 1u];
-        uint word = w[data + (col >> 3u)];
-        vec4 q0 = vec4((uvec4(word) >> uvec4(0, 4, 8, 12)) & 15u);
-        vec4 q1 = vec4((uvec4(word) >> uvec4(16, 20, 24, 28)) & 15u);
-        if (params.dtype == 8u) {
-            q0 = (q0 + bias) * scale;
-            q1 = (q1 + bias) * scale;
-        } else {
-            q0 = q0 * scale + bias;
-            q1 = q1 * scale + bias;
-        }
-        sum += tile_dot(q0, base, col) + tile_dot(q1, base, col + 4u);
-    }
-    return sum;
-}
-
-uint read_u8(uint idx) {
-    return (w[idx >> 2u] >> (8u * (idx & 3u))) & 255u;
-}
-
-TileSum tq_dot(uint row, TileBase base, uint group_shift) {
-    // Four columns per lane never cross a scale boundary. The corresponding
-    // four trits span at most two bytes, even at the end of a 52-byte super.
-    const uint POW3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
-    uint elem = gl_LocalInvocationID.x * 4u;
-    uint supers = (params.cols + 255u) >> 8u;
-    uint data = params.data_off + row * supers * 52u + elem / 5u;
-    uint divisor = POW3[elem % 5u];
-    uint groups = row * params.groups_per_row;
-    TileSum sum = TileSum(0.0);
-    for (uint col = elem; col < params.cols; col += 256u, data += 52u) {
-        uint g = groups + (col >> group_shift);
-        uint bits = w[g >> 1u] >> (16u * (g & 1u));
-        float scale = uintBitsToFloat(bits << 16u);
-        // Drop any sixth trit before adjoining the next byte's five digits.
-        uint pair = read_u8(data) % 243u + 243u * read_u8(data + 1u);
-        uvec4 digits = uvec4(pair / divisor) / uvec4(1, 3, 9, 27);
-        vec4 t = vec4(digits % 3u) - 1.0;
-        sum += scale * tile_dot(t, base, col);
-    }
-    return sum;
-}
-
-void store_result(uint idx, float total) {
-    dst[idx] = params.accumulate != 0u ? dst[idx] + total : total;
-}
-
-void main() {
-    uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-    uint b = gl_WorkGroupID.z * TILE_SIZE;
-    if (row >= params.rows || b >= params.batch) {
+void decode8(uint row, uint col, bool second, out vec4 lo, out vec4 hi) {
+    uint g = row * params.groups_per_row + (col >> uint(findMSB(params.group_size)));
+    uint scales = load_word(g >> 1u, second);
+    if (params.dtype == 10u) {
+        // Eight trits fit in three bytes, including the final 248..255 slice
+        // of a 52-byte superblock. Discard each byte's unused sixth digit.
+        const uint POW3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+        uint supers = (params.cols + 255u) >> 8u;
+        uint elem = col & 255u;
+        uint data = params.data_off + (row * supers + (col >> 8u)) * 52u + elem / 5u;
+        uint trits = read_u8(data, second) % 243u
+            + 243u * (read_u8(data + 1u, second) % 243u)
+            + 59049u * read_u8(data + 2u, second);
+        trits /= POW3[elem % 5u];
+        float scale = uintBitsToFloat((scales >> (16u * (g & 1u))) << 16u);
+        lo = (vec4((uvec4(trits) / uvec4(1, 3, 9, 27)) % 3u) - 1.0) * scale;
+        hi = (vec4((uvec4(trits) / uvec4(81, 243, 729, 2187)) % 3u) - 1.0) * scale;
         return;
     }
-
-#ifdef MANTLE_BATCH4
-    // Clamp unused inputs once, outside the dot loop; only valid tokens store.
-    uvec4 base = min(b + uvec4(0, 1, 2, 3), params.batch - 1u) * params.cols;
-#else
-    uint base = b * params.cols;
-#endif
-    uint group_shift = uint(findMSB(params.group_size));
-    uint lane = gl_LocalInvocationID.x;
-    partial[lane] = params.dtype == 10u ? tq_dot(row, base, group_shift)
-                                        : aq_dot(row, base, group_shift);
-    barrier();
-    for (uint s = 32u; s > 1u; s >>= 1u) {
-        if (lane < s) {
-            partial[lane] += partial[lane + s];
-        }
-        barrier();
-    }
-    if (lane == 0u) {
-        uint idx = b * params.rows + row;
-        TileSum total = partial[0] + partial[1];
-#ifdef MANTLE_BATCH4
-        for (uint i = 0u; i < TILE_SIZE && b + i < params.batch; ++i) {
-            store_result(idx + i * params.rows, total[i]);
-        }
-#else
-        store_result(idx, total);
-#endif
+    uint words_per_row = ((params.cols + 31u) >> 5u) * 4u;
+    uint data = (params.data_off >> 2u) + row * words_per_row;
+    uint word = load_word(data + (col >> 3u), second);
+    float scale = unpackHalf2x16(scales)[g & 1u];
+    float bias = unpackHalf2x16(load_word((params.bias_off >> 2u) + (g >> 1u), second))[g & 1u];
+    lo = vec4((uvec4(word) >> uvec4(0, 4, 8, 12)) & 15u);
+    hi = vec4((uvec4(word) >> uvec4(16, 20, 24, 28)) & 15u);
+    if (params.dtype == 8u) {
+        lo = (lo + bias) * scale;
+        hi = (hi + bias) * scale;
+    } else {
+        lo = lo * scale + bias;
+        hi = hi * scale + bias;
     }
 }
+
+#include "packed_matmul.glsl"

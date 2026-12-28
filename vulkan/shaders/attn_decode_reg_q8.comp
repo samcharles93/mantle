@@ -1,10 +1,9 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_GOOGLE_include_directive : require
 
 // Register-resident Flash-Decoding Q8 attention for head_dim == HEAD_DIM.
-// Compiled per (HEAD_DIM, SG_SIZE): four token-parallel subgroups of SG_SIZE
-// lanes share a workgroup, and each lane holds HEAD_DIM / SG_SIZE elements.
 
 #ifndef HEAD_DIM
 #define HEAD_DIM 128
@@ -12,9 +11,7 @@
 #ifndef SG_SIZE
 #define SG_SIZE 32
 #endif
-#define LANE_ELEMS (HEAD_DIM / SG_SIZE)
-
-layout(local_size_x = SG_SIZE, local_size_y = 4, local_size_z = 1) in;
+#include "attn_decode_lanes.glsl"
 
 layout(push_constant) uniform Params {
     uint n_heads;
@@ -322,8 +319,8 @@ void main() {
         return;
     }
 
-    uint lane = gl_SubgroupInvocationID;
-    uint wid = gl_LocalInvocationID.y;
+    uint lane = gl_SubgroupInvocationID % HEAD_DIM;
+    uint wid = (gl_SubgroupID * SG_SIZE + gl_SubgroupInvocationID) / HEAD_DIM;
     uint kv_h = qh / (params.n_heads / params.n_kv_heads);
     uint kv_stride = params.n_kv_heads * HEAD_DIM;
     uint kv_head_off = kv_h * HEAD_DIM;
@@ -350,7 +347,7 @@ void main() {
         int kb = int((k_word >> ((kv_u8 & 3u) * 8u)) & 0xFFu);
         kb = (kb << 24) >> 24;
         float kv = float(kb) * k_scales[blk_idx];
-        float dot_val = subgroupAdd(q_reg * kv);
+        float dot_val = scalar_dot(q_reg * kv);
 
         float score = dot_val * params.attn_scale;
         if (params.softcap > 0.0) {

@@ -227,6 +227,35 @@ impl WeightMeta {
         }
     }
 
+    fn affine_params(
+        &self,
+        batch: u32,
+        accumulate: bool,
+    ) -> Result<AffineTernaryParams, VulkanError> {
+        Ok(AffineTernaryParams {
+            rows: self.rows,
+            cols: self.cols,
+            batch,
+            groups_per_row: self.groups_per_row,
+            group_size: self.group_blocks * 32,
+            data_off: self.data_off_u8,
+            bias_off: self.sub_off_u8,
+            dtype: self.embed_dtype_code()?,
+            accumulate: u32::from(accumulate),
+        })
+    }
+
+    fn nq_params(&self, accumulate: bool) -> Nq4GemvParams {
+        Nq4GemvParams {
+            rows: self.rows,
+            blocks_per_row: self.blocks_per_row,
+            groups_per_row: self.groups_per_row,
+            group_blocks: self.group_blocks,
+            data_off_u32: self.data_off_u8 / 4,
+            accumulate: u32::from(accumulate),
+        }
+    }
+
     pub fn embed_dtype_code(&self) -> Result<u32, VulkanError> {
         match self.dtype {
             DType::F32 => Ok(0),
@@ -458,14 +487,7 @@ pub fn dispatch_gemv(
             )
         }
         d if d.is_nq() => {
-            let p = Nq4GemvParams {
-                rows: meta.rows,
-                blocks_per_row: meta.blocks_per_row,
-                groups_per_row: meta.groups_per_row,
-                group_blocks: meta.group_blocks,
-                data_off_u32: meta.data_off_u8 / 4,
-                accumulate: acc,
-            };
+            let p = meta.nq_params(accumulate);
             let (pipe, dispatch_groups) = select_quant("nq4_matvec", "nq4_matvec_wide")?;
             cmd.dispatch(
                 dev,
@@ -511,6 +533,23 @@ pub(crate) fn tc_rht(
     Ok(transformed)
 }
 
+fn packed_dispatch(
+    dev: &VulkanDevice,
+    rows: u32,
+    batch: u32,
+    [decode, batch4, tile]: [&'static str; 3],
+) -> (&'static str, [u32; 3]) {
+    if batch >= 16 && rows.div_ceil(32) <= 65535 {
+        return (tile, [rows.div_ceil(32), batch.div_ceil(32), 1]);
+    }
+    if batch >= 4 {
+        let [x, y, _] = grid_2d(rows);
+        return (batch4, [x, y, batch.div_ceil(4)]);
+    }
+    let [x, y, _] = grid_2d(rows.div_ceil(super::packed_rows(dev)));
+    (decode, [x, y, batch])
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_tc_matmul(
     dev: &VulkanDevice,
@@ -526,16 +565,18 @@ pub(crate) fn dispatch_tc_matmul(
 ) -> Result<(), VulkanError> {
     let p = meta.tc_params(m, accumulate, 1.0);
     let lut = cmd.tc_lut(dev)?;
+    let (name, grid) = packed_dispatch(
+        dev,
+        meta.rows,
+        m,
+        ["tc_matmul", "tc_matmul_batch4", "tc_matmul_tile"],
+    );
     cmd.dispatch(
         dev,
-        reg.get(if m >= 4 {
-            "tc_matmul_batch4"
-        } else {
-            "tc_matmul"
-        })?,
+        reg.get(name)?,
         &[w, transformed, c, lut],
         push_bytes(&p),
-        crate::ops::packed_grid(meta.rows, m),
+        grid,
         label,
     )
 }
@@ -715,29 +756,14 @@ pub fn dispatch_gemm(
             )
         }
         d if d.is_aq() || d.is_tq() => {
-            let p = AffineTernaryParams {
-                rows: meta.rows,
-                cols: meta.cols,
-                batch: m,
-                groups_per_row: meta.groups_per_row,
-                group_size: meta.group_blocks * 32,
-                data_off: meta.data_off_u8,
-                bias_off: meta.sub_off_u8,
-                dtype: meta.embed_dtype_code()?,
-                accumulate: acc,
-            };
-            cmd.dispatch(
+            let p = meta.affine_params(m, accumulate)?;
+            let (name, grid) = packed_dispatch(
                 dev,
-                reg.get(if m >= 4 {
-                    "aq_tq_matmul_batch4"
-                } else {
-                    "aq_tq_matmul"
-                })?,
-                &[w, a, c],
-                push_bytes(&p),
-                crate::ops::packed_grid(meta.rows, m),
-                label,
-            )
+                meta.rows,
+                m,
+                ["aq_tq_matmul", "aq_tq_matmul_batch4", "aq_tq_matmul_tile"],
+            );
+            cmd.dispatch(dev, reg.get(name)?, &[w, a, c], push_bytes(&p), grid, label)
         }
         d if d.is_tc() => {
             let transformed = tc_rht(dev, reg, cmd, a, meta.cols, m)?;
@@ -791,6 +817,13 @@ pub fn can_fuse_gate_up_act(gate: &WeightMeta, up: &WeightMeta) -> bool {
         DType::K4 => {
             gate.blocks_per_row == up.blocks_per_row
                 && gate.super_blocks_per_row == up.super_blocks_per_row
+                && gate.sub_off_u8 == up.sub_off_u8
+                && gate.data_off_u8 == up.data_off_u8
+        }
+        d if d.is_nq() || d.is_tc() || d.is_aq() || d.is_tq() => {
+            gate.blocks_per_row == up.blocks_per_row
+                && gate.groups_per_row == up.groups_per_row
+                && gate.group_blocks == up.group_blocks
                 && gate.sub_off_u8 == up.sub_off_u8
                 && gate.data_off_u8 == up.data_off_u8
         }
@@ -890,6 +923,44 @@ pub fn dispatch_gate_up_act(
                 groups,
                 label,
             )
+        }
+        // The fused variants use the accumulate slot for the activation selector.
+        d if d.is_nq() => {
+            let p = gate_meta.nq_params(is_gelu);
+            cmd.dispatch(
+                dev,
+                reg.get("nq4_gate_up_act")?,
+                &[w_gate, act_q, act_s, dst, w_up],
+                push_bytes(&p),
+                groups,
+                label,
+            )
+        }
+        d if d.is_tc() || d.is_aq() || d.is_tq() => {
+            let grid = grid_2d(gate_meta.rows.div_ceil(super::packed_rows(dev)));
+            if d.is_tc() {
+                let transformed = tc_rht(dev, reg, cmd, x, gate_meta.cols, 1)?;
+                let lut = cmd.tc_lut(dev)?;
+                let p = gate_meta.tc_params(1, is_gelu, 1.0);
+                cmd.dispatch(
+                    dev,
+                    reg.get("tc_matmul_gate")?,
+                    &[w_gate, transformed, dst, lut, w_up],
+                    push_bytes(&p),
+                    grid,
+                    label,
+                )
+            } else {
+                let p = gate_meta.affine_params(1, is_gelu)?;
+                cmd.dispatch(
+                    dev,
+                    reg.get("aq_tq_matmul_gate")?,
+                    &[w_gate, x, dst, w_up],
+                    push_bytes(&p),
+                    grid,
+                    label,
+                )
+            }
         }
         other => Err(VulkanError::Unsupported(format!(
             "fused gate_up_act dtype {other}"

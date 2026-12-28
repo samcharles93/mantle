@@ -1,0 +1,15 @@
+#version 450
+
+// The staging rows carry a destination token index followed by its projection.
+// They bypass the text embedding norm, but not the embedding multiplier.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Params { uint start; uint hidden; float scale; } p;
+layout(std430, binding = 0) readonly buffer Rows { uint rows[]; };
+layout(std430, binding = 1) buffer Hidden { float x[]; };
+
+void main() {
+    uint base = p.start + gl_WorkGroupID.x * (1u + p.hidden);
+    uint dest = rows[base] * p.hidden;
+    for (uint i = gl_LocalInvocationID.x; i < p.hidden; i += 128u)
+        x[dest + i] = uintBitsToFloat(rows[base + 1u + i]) * p.scale;
+}

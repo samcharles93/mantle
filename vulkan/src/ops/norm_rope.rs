@@ -39,6 +39,7 @@ pub struct ResidualRmsNormParams {
     pub cols: u32,
     pub eps: f32,
     pub res_scale: f32,
+    pub round_bf16: u32,
 }
 
 #[repr(C)]
@@ -157,11 +158,33 @@ pub fn residual_add_rmsnorm(
     res_scale: f32,
     label: Option<&'static str>,
 ) -> Result<(), VulkanError> {
+    residual_add_rmsnorm_with_rounding(
+        dev, reg, cmd, residual, delta, weight, dst, rows, cols, eps, res_scale, false, label,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn residual_add_rmsnorm_with_rounding(
+    dev: &VulkanDevice,
+    reg: &PipelineRegistry,
+    cmd: &mut CommandRecorder,
+    residual: BufferSlice,
+    delta: BufferSlice,
+    weight: BufferSlice,
+    dst: BufferSlice,
+    rows: u32,
+    cols: u32,
+    eps: f32,
+    res_scale: f32,
+    round_bf16: bool,
+    label: Option<&'static str>,
+) -> Result<(), VulkanError> {
     let p = ResidualRmsNormParams {
         rows,
         cols,
         eps,
         res_scale,
+        round_bf16: u32::from(round_bf16),
     };
     cmd.dispatch(
         dev,

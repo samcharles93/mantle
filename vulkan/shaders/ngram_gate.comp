@@ -1,0 +1,31 @@
+#version 450
+
+// Each stream has a separate key and query, but all read the same value.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Params { uint hidden; } p;
+layout(std430, binding = 0) readonly buffer Keys { float k[]; };
+layout(std430, binding = 1) readonly buffer Queries { float q[]; };
+layout(std430, binding = 2) readonly buffer Values { float v[]; };
+layout(std430, binding = 3) writeonly buffer Output { float gated[]; };
+shared float sums[128];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint base = gl_WorkGroupID.x * p.hidden;
+    float sum = 0.0;
+    for (uint i = lane; i < p.hidden; i += 128u) {
+        sum += k[base + i] * q[base + i];
+    }
+    sums[lane] = sum;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (lane < s) sums[lane] += sums[lane + s];
+        barrier();
+    }
+    float dot_scaled = sums[0] / sqrt(float(p.hidden));
+    float gate = sign(dot_scaled) * sqrt(max(abs(dot_scaled), 1e-6));
+    float weight = 1.0 / (1.0 + exp(-gate));
+    for (uint i = lane; i < p.hidden; i += 128u) {
+        gated[base + i] = weight * v[i];
+    }
+}

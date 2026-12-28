@@ -53,7 +53,8 @@ void main() {
     for (uint i = tid; i < params.cols; i += 256u) {
         float v = x[base + i] * scale;
         if (params.has_weight != 0u) {
-            v *= w[i];
+            // A grouped norm has distinct weights for each stream.
+            v *= w[params.has_weight == 2u ? base + i : i];
         }
         dst[base + i] = v;
     }

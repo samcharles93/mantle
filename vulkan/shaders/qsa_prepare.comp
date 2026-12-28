@@ -1,0 +1,71 @@
+#version 450
+
+// Group zero keeps the raw key tail. Other groups prepare query heads
+// only when the budget no longer covers the complete prefix.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Params {
+    uint heads;
+    uint dim;
+    uint ratio;
+    uint pos;
+    uint rotary_half;
+    float eps;
+    float rope_scale;
+} p;
+layout(std430, binding = 0) buffer Projection { float qk[]; };
+layout(std430, binding = 1) readonly buffer QNorm { float q_norm[]; };
+layout(std430, binding = 2) readonly buffer KNorm { float k_norm[]; };
+layout(std430, binding = 3) readonly buffer Freq { float inv_freq[]; };
+layout(std430, binding = 4) buffer Tail { float tail[]; };
+layout(std430, binding = 5) writeonly buffer Blocks { float keys[]; };
+shared float row[512];
+shared float sums[128];
+
+void main() {
+    uint group = gl_WorkGroupID.x;
+    bool key = group == 0u;
+    uint lane = gl_LocalInvocationID.x;
+    uint base = (key ? p.heads : group - 1u) * p.dim;
+    uint slot = p.pos % p.ratio;
+    if (key && slot + 1u < p.ratio) {
+        for (uint i = lane; i < p.dim; i += 128u) {
+            tail[slot * p.dim + i] = qk[base + i];
+        }
+        return;
+    }
+    float sum = 0.0;
+    for (uint i = lane; i < p.dim; i += 128u) {
+        float x = qk[base + i];
+        if (key) {
+            float acc = 0.0;
+            for (uint j = 0u; j < slot; ++j) acc += tail[j * p.dim + i];
+            x = (acc + x) / float(p.ratio);
+        }
+        row[i] = x;
+        sum += x * x;
+    }
+    sums[lane] = sum;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (lane < s) sums[lane] += sums[lane + s];
+        barrier();
+    }
+    float rms = inversesqrt(sums[0] / float(p.dim) + p.eps);
+    for (uint i = lane; i < p.dim; i += 128u) {
+        row[i] *= rms * (key ? k_norm[i] : q_norm[i]);
+    }
+    barrier();
+    uint pos = key ? p.pos - slot : p.pos;
+    for (uint i = lane; i < p.dim; i += 128u) {
+        float x = row[i];
+        if (i < 2u * p.rotary_half) {
+            bool first = i < p.rotary_half;
+            uint j = first ? i : i - p.rotary_half;
+            float other = first ? -row[j + p.rotary_half] : row[j];
+            float angle = float(pos) * inv_freq[j];
+            x = (x * cos(angle) + other * sin(angle)) * p.rope_scale;
+        }
+        if (key) keys[(p.pos / p.ratio) * p.dim + i] = x;
+        else qk[base + i] = x;
+    }
+}

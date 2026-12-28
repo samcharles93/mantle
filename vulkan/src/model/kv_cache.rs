@@ -77,6 +77,9 @@ pub fn planned_kv_bytes(instance: &Instance, kv_type: VulkanKvType, context: usi
         }
         let ring = layer_ring_len(instance, i, context);
         let stride = layer.head_kv * layer.head_dim;
+        if let Some(indexer) = &layer.qsa_indexer {
+            total += super::qwen4::cache_bytes(indexer, stride, context, kv_type);
+        }
         let per_side = match kv_type {
             VulkanKvType::F16 => ring * stride * 2,
             VulkanKvType::Q8 => ring * stride + ring * (stride / 32) * 4,

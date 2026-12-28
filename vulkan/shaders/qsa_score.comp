@@ -1,0 +1,31 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Params { uint heads; uint dim; uint complete; } p;
+layout(std430, binding = 0) readonly buffer Query { float q[]; };
+layout(std430, binding = 1) readonly buffer Blocks { float keys[]; };
+layout(std430, binding = 2) writeonly buffer Scores { float scores[]; };
+shared float partial[64];
+
+void main() {
+    uint block = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (block >= p.complete) return;
+    uint lane = gl_LocalInvocationID.x;
+    float sum = 0.0;
+    // Partition the features across lanes, not the heads: each dot must
+    // be rectified before it contributes to the block score.
+    for (uint h = 0u; h < p.heads; ++h) {
+        float acc = 0.0;
+        for (uint i = lane; i < p.dim; i += 64u) {
+            acc += q[h * p.dim + i] * keys[block * p.dim + i];
+        }
+        partial[lane] = acc;
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (lane < s) partial[lane] += partial[lane + s];
+            barrier();
+        }
+        if (lane == 0u) sum += max(0.0, partial[0]);
+    }
+    if (lane == 0u) scores[block] = sum / sqrt(float(p.dim));
+}

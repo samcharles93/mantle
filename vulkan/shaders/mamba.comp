@@ -1,0 +1,97 @@
+#version 450
+
+// Three ordered dispatches per token: depthwise convolution, selective scan,
+// then optional group RMS normalization. No cross-workgroup ordering is assumed.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Params {
+    uint stage;
+    uint inner_dim;
+    uint nheads;
+    uint groups;
+    uint state_dim;
+    uint kernel;
+    uint norm_groups;
+    uint norm_first;
+    float eps;
+    float scale_z;
+    float scale_x;
+    float scale_b;
+    float scale_c;
+    float scale_dt;
+} p;
+
+layout(std430, binding = 0) readonly buffer Projected { float proj[]; };
+// [convolution weights, convolution bias, A_log, D, dt_bias, norm weights]
+layout(std430, binding = 1) readonly buffer Controls { float w[]; };
+layout(std430, binding = 2) buffer ConvState { float history[]; };
+layout(std430, binding = 3) buffer SsmState { float state[]; };
+layout(std430, binding = 4) buffer Conv { float xbc[]; };
+layout(std430, binding = 5) buffer Output { float y[]; };
+
+shared float sums[128];
+
+float silu(float x) {
+    return x / (1.0 + exp(-x));
+}
+
+void main() {
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint i = group * 128u + lane;
+    uint width_bc = p.groups * p.state_dim;
+    uint channels = p.inner_dim + 2u * width_bc;
+    uint bias = channels * p.kernel;
+    uint a_log = bias + channels;
+    if (p.stage == 0u) {
+        if (i >= channels) return;
+        float scale = i < p.inner_dim ? p.scale_x :
+            (i < p.inner_dim + width_bc ? p.scale_b : p.scale_c);
+        float x = proj[p.inner_dim + i] * scale;
+        float value = w[bias + i];
+        for (uint k = 0u; k + 1u < p.kernel; ++k) {
+            uint offset = k * channels + i;
+            value += history[offset] * w[i * p.kernel + k];
+            history[offset] = (k + 2u == p.kernel) ? x : history[offset + channels];
+        }
+        xbc[i] = silu(value + x * w[(i + 1u) * p.kernel - 1u]);
+    } else if (p.stage == 1u) {
+        if (i >= p.inner_dim) return;
+        uint h = i / (p.inner_dim / p.nheads);
+        uint b = p.inner_dim + (h / (p.nheads / p.groups)) * p.state_dim;
+        float dt = proj[p.inner_dim + channels + h] * p.scale_dt + w[a_log + 2u * p.nheads + h];
+        // Avoid cancellation at small time steps, and overflow at large ones.
+        dt = dt > 20.0 ? dt : (dt < -10.0 ? exp(dt) : log(1.0 + exp(dt)));
+        float decay = exp(-dt * exp(w[a_log + h]));
+        float dot_c = 0.0;
+        for (uint n = 0u; n < p.state_dim; ++n) {
+            uint j = i * p.state_dim + n;
+            float v = state[j] * decay + dt * xbc[b + n] * xbc[i];
+            state[j] = v;
+            dot_c += xbc[b + width_bc + n] * v;
+        }
+        float value = dot_c + w[a_log + p.nheads + h] * xbc[i];
+        y[i] = p.norm_first == 0u ? value * silu(proj[i] * p.scale_z) : value;
+    } else {
+        if (group >= p.norm_groups) return;
+        uint width = p.inner_dim / p.norm_groups;
+        uint base = group * width;
+        float sum = 0.0;
+        for (uint j = lane; j < width; j += 128u) {
+            float value = y[base + j];
+            sum += value * value;
+        }
+        sums[lane] = sum;
+        barrier();
+        for (uint k = 64u; k > 0u; k >>= 1u) {
+            if (lane < k) sums[lane] += sums[lane + k];
+            barrier();
+        }
+        float inv = inversesqrt(sums[0] / float(width) + p.eps);
+        uint norm = a_log + 3u * p.nheads;
+        for (uint j = lane; j < width; j += 128u) {
+            uint c = base + j;
+            float value = y[c] * inv * w[norm + c];
+            y[c] = p.norm_first != 0u ? value * silu(proj[c] * p.scale_z) : value;
+        }
+    }
+}

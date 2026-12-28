@@ -1,0 +1,59 @@
+#version 450
+
+// A workgroup owns one query head. Each lane computes one score per tile
+// and accumulates one output channel; no sequence-squared scratch. Vision
+// submits one frame at a time. Audio uses a causal window within each clip.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Params { uint dim; uint kv_heads; uint window; float scale; } p;
+layout(std430, binding = 0) readonly buffer Query { float q[]; };
+layout(std430, binding = 1) readonly buffer Key { float k[]; };
+layout(std430, binding = 2) readonly buffer Value { float v[]; };
+layout(std430, binding = 3) writeonly buffer Output { float y[]; };
+shared float scores[128];
+shared float partial[128];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y, head = gl_WorkGroupID.x;
+    uint qbase = (row * gl_NumWorkGroups.x + head) * p.dim;
+    uint kv_head = head / (gl_NumWorkGroups.x / p.kv_heads);
+    uint stride = p.kv_heads * p.dim;
+    uint end = p.window == 0u ? gl_NumWorkGroups.y : row + 1u;
+    uint start = p.window == 0u ? 0u : end - min(end, p.window);
+    float m = -3.402823e38, denom = 0.0, acc = 0.0;
+    for (uint tile = start; tile < end; tile += 128u) {
+        uint width = min(end - tile, 128u);
+        uint base = tile * stride + kv_head * p.dim;
+        float score = 0.0;
+        if (lane < width) {
+            for (uint i = 0u; i < p.dim; ++i)
+                score += q[qbase + i] * k[base + lane * stride + i];
+        }
+        score *= p.scale;
+        partial[lane] = lane < width ? score : -3.402823e38;
+        barrier();
+        for (uint s = 64u; s != 0u; s >>= 1u) {
+            if (lane < s) partial[lane] = max(partial[lane], partial[lane+s]);
+            barrier();
+        }
+        float next = max(m, partial[0]);
+        float adjust = exp(m - next);
+        scores[lane] = lane < width ? exp(score - next) : 0.0;
+        barrier();
+        partial[lane] = scores[lane];
+        barrier();
+        for (uint s = 64u; s != 0u; s >>= 1u) {
+            if (lane < s) partial[lane] += partial[lane+s];
+            barrier();
+        }
+        denom = denom * adjust + partial[0];
+        acc *= adjust;
+        if (lane < p.dim) {
+            for (uint i = 0u; i < width; ++i)
+                acc += scores[i] * v[base + i * stride + lane];
+        }
+        m = next;
+        barrier();
+    }
+    if (lane < p.dim) y[qbase + lane] = acc / denom;
+}

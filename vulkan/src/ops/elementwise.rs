@@ -15,6 +15,8 @@ pub struct ElementwiseParams {
     pub op: u32,
     pub param_u: u32,
     pub param_f: f32,
+    pub stride: u32,
+    pub offset: u32,
 }
 
 #[repr(C)]
@@ -37,21 +39,34 @@ fn dispatch_ew(
     param_f: f32,
     label: Option<&'static str>,
 ) -> Result<(), VulkanError> {
-    if count == 0 {
-        return Ok(());
-    }
     let p = ElementwiseParams {
         count,
         op,
         param_u,
         param_f,
+        stride: 0,
+        offset: 0,
     };
+    dispatch(dev, reg, cmd, [a, b, dst], p, label)
+}
+
+fn dispatch(
+    dev: &VulkanDevice,
+    reg: &PipelineRegistry,
+    cmd: &mut CommandRecorder,
+    buffers: [BufferSlice; 3],
+    p: ElementwiseParams,
+    label: Option<&'static str>,
+) -> Result<(), VulkanError> {
+    if p.count == 0 {
+        return Ok(());
+    }
     cmd.dispatch(
         dev,
         reg.get("elementwise")?,
-        &[a, b, dst],
+        &buffers,
         push_bytes(&p),
-        grid_2d(count.div_ceil(256)),
+        grid_2d(p.count.div_ceil(256)),
         label,
     )
 }
@@ -174,7 +189,66 @@ pub fn round_bf16(
     count: u32,
     label: Option<&'static str>,
 ) -> Result<(), VulkanError> {
-    dispatch_ew(dev, reg, cmd, dst, dst, dst, count, 6, 0, 0.0, label)
+    round_bf16_into(dev, reg, cmd, dst, dst, count, label)
+}
+
+pub(crate) fn round_bf16_into(
+    dev: &VulkanDevice,
+    reg: &PipelineRegistry,
+    cmd: &mut CommandRecorder,
+    src: BufferSlice,
+    dst: BufferSlice,
+    count: u32,
+    label: Option<&'static str>,
+) -> Result<(), VulkanError> {
+    dispatch_ew(dev, reg, cmd, src, src, dst, count, 6, 0, 0.0, label)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rounded_gate(
+    dev: &VulkanDevice,
+    reg: &PipelineRegistry,
+    cmd: &mut CommandRecorder,
+    gate: BufferSlice,
+    up: BufferSlice,
+    count: u32,
+    is_gelu: bool,
+    segment: Option<(u32, u32, u32)>,
+) -> Result<(), VulkanError> {
+    let (width, stride, offset) = segment.unwrap_or_default();
+    let p = ElementwiseParams {
+        count,
+        op: 10 + u32::from(is_gelu),
+        param_u: width,
+        param_f: 0.0,
+        stride,
+        offset,
+    };
+    dispatch(dev, reg, cmd, [gate, up, gate], p, Some("rounded_gate"))
+}
+
+pub(crate) fn rounded_add(
+    dev: &VulkanDevice,
+    reg: &PipelineRegistry,
+    cmd: &mut CommandRecorder,
+    x: BufferSlice,
+    delta: BufferSlice,
+    count: u32,
+    scale: f32,
+) -> Result<(), VulkanError> {
+    dispatch_ew(
+        dev,
+        reg,
+        cmd,
+        x,
+        delta,
+        x,
+        count,
+        12,
+        0,
+        scale,
+        Some("rounded_add"),
+    )
 }
 
 pub fn logit_softcap(

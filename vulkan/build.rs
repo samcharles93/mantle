@@ -9,7 +9,7 @@ use std::thread;
 /// Subgroup sizes for which subgroup-dependent shader variants are compiled.
 const SG_VARIANTS: &[u32] = &[8, 16, 32, 64];
 /// Head dimensions with register-resident decode attention variants.
-const ATTN_HEAD_DIMS: &[u32] = &[64, 128, 256];
+const ATTN_HEAD_DIMS: &[u32] = &[32, 64, 128, 256];
 
 fn needs_vulkan12(source: &str, dp4a: bool) -> bool {
     (dp4a && source.contains("MANTLE_DOT_PRODUCT"))
@@ -32,6 +32,15 @@ struct Job {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=VULKAN_SDK");
+    let compiler = env::var_os("VULKAN_SDK")
+        .map(PathBuf::from)
+        .map(|sdk| {
+            sdk.join(if cfg!(windows) { "Bin" } else { "bin" })
+                .join(format!("glslc{}", env::consts::EXE_SUFFIX))
+        })
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("glslc"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let shader_dir = PathBuf::from("shaders");
     println!("cargo:rerun-if-changed={}", shader_dir.display());
@@ -88,11 +97,40 @@ fn main() {
         }
 
         add(stem.clone(), Vec::new(), target_env);
-        if source.contains("MANTLE_BATCH4") {
+        if matches!(stem.as_str(), "tc_matmul" | "aq_tq_matmul") {
             add(
                 format!("{stem}_batch4"),
                 vec!["MANTLE_BATCH4=1".into()],
                 target_env,
+            );
+            add(
+                format!("{stem}_tile"),
+                vec!["MANTLE_TILE=1".into()],
+                target_env,
+            );
+            for (suffix, mut defines) in [("", vec![]), ("_gate", vec!["MANTLE_GATE_UP=1".into()])]
+            {
+                if !defines.is_empty() {
+                    add(format!("{stem}{suffix}"), defines.clone(), target_env);
+                }
+                defines.push("MANTLE_SG=1".into());
+                add(
+                    format!("{stem}{suffix}_sg"),
+                    defines,
+                    "--target-env=vulkan1.2",
+                );
+            }
+        }
+        if stem == "nq4_matvec" {
+            add(
+                "nq4_gate_up_act".into(),
+                vec!["MANTLE_GATE_UP=1".into()],
+                target_env,
+            );
+            add(
+                "nq4_gate_up_act_dp4a".into(),
+                vec!["MANTLE_GATE_UP=1".into(), "MANTLE_DOT_PRODUCT=1".into()],
+                shader_target(&source, true),
             );
         }
         if source.contains("MANTLE_DOT_PRODUCT") {
@@ -127,7 +165,7 @@ fn main() {
                     let Some((job, result)) = pending.lock().unwrap().next() else {
                         break;
                     };
-                    *result = Some(compile(job));
+                    *result = Some(compile(job, &compiler));
                 }
             });
         }
@@ -160,8 +198,8 @@ fn shader_target(source: &str, dp4a: bool) -> &'static str {
     }
 }
 
-fn compile(job: &Job) -> std::io::Result<Output> {
-    let mut cmd = Command::new("glslc");
+fn compile(job: &Job, compiler: &std::path::Path) -> std::io::Result<Output> {
+    let mut cmd = Command::new(compiler);
     cmd.arg(job.target_env).arg("-O");
     for define in &job.defines {
         cmd.arg(format!("-D{define}"));

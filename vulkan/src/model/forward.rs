@@ -1,21 +1,23 @@
 //! Single-submit decode and chunked batched prefill forward pass for `VulkanModel`.
 
+use super::media::Chunk;
 use super::resident::DeviceWeight;
 use super::{DECODE_MAX_SPLITS, FfnAct, LayerMixer, MAX_VERIFY_BLOCK, PREFILL_CHUNK, VulkanModel};
-use crate::as_bytes;
-use crate::as_bytes_mut;
 use crate::error::VulkanError;
 use crate::memory::BufferSlice;
+use crate::moe::{MoeCtx, run_moe};
 use crate::ops::attention::{attn_decode, attn_prefill, kv_store, qk_prep_decode};
 use crate::ops::elementwise::{
     add_bias, add_scaled, argmax, attn_gate_mul, ffn_act_quant_q8, gelu_mul, logit_softcap,
-    round_bf16, scale_inplace, silu_mul, split_q_gate,
+    round_bf16, rounded_add, rounded_gate, scale_inplace, silu_mul, split_q_gate,
 };
 use crate::ops::matmul::{
     can_fuse_gate_up_act, dispatch_gate_up_act, dispatch_gemm, dispatch_gemv, dispatch_tc_matmul,
     quantize_act_q8, tc_rht,
 };
-use crate::ops::norm_rope::{embed_gather, residual_add_rmsnorm, rmsnorm, rope};
+use crate::ops::norm_rope::{
+    embed_gather, residual_add_rmsnorm, residual_add_rmsnorm_with_rounding, rmsnorm, rope,
+};
 use crate::ops::recurrent::{deltanet_conv, deltanet_norm, deltanet_step, shortconv};
 
 enum LogitsMode<'a> {
@@ -43,12 +45,17 @@ impl ChunkOutput {
 impl VulkanModel {
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.media.rope_delta = 0;
+        self.media.prompt_end = 0;
         self.kv_high_water = 0;
         self.block_start = None;
         if self.has_recurrent && self.cmd.begin(&self.dev).is_ok() {
             for l in &self.layers {
+                if let Some(mixer) = &l.mamba {
+                    mixer.reset(&self.dev, &self.cmd);
+                }
                 match &l.mixer {
-                    LayerMixer::Attention(_) => {}
+                    LayerMixer::Attention(_) | LayerMixer::MambaOnly => {}
                     LayerMixer::ShortConv(sc) => {
                         self.cmd.fill_buffer(&self.dev, sc.state.as_slice(), 0);
                     }
@@ -69,6 +76,9 @@ impl VulkanModel {
         if pos == 0 {
             self.reset();
             return true;
+        }
+        if pos < self.media.prompt_end {
+            return false;
         }
         for (idx, layer) in self.layers.iter().enumerate() {
             let LayerMixer::Attention(a) = &layer.mixer else {
@@ -115,6 +125,14 @@ impl VulkanModel {
     }
 
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VulkanError> {
+        self.prefill_rows(tokens, Chunk::default())
+    }
+
+    pub(super) fn prefill_rows(
+        &mut self,
+        tokens: &[u32],
+        rows: Chunk<'_>,
+    ) -> Result<Vec<f32>, VulkanError> {
         self.block_start = None;
         if tokens.is_empty() {
             return Err(VulkanError::Vulkan(
@@ -128,14 +146,20 @@ impl VulkanModel {
 
         let mut logits = Vec::new();
         let mut offset = 0usize;
+        // Stream write-backs, QSA and Mamba update state one position at a time.
+        let chunk = if self.extras.token_only() || self.layers.iter().any(|l| l.mamba.is_some()) {
+            1
+        } else {
+            PREFILL_CHUNK
+        };
         while offset < tokens.len() {
-            let end = (offset + PREFILL_CHUNK).min(tokens.len());
+            let end = (offset + chunk).min(tokens.len());
             let mode = if end == tokens.len() {
                 LogitsMode::LastRow(&mut logits)
             } else {
                 LogitsMode::None
             };
-            self.forward_chunk(&tokens[offset..end], mode)?;
+            self.forward_rows(&tokens[offset..end], mode, rows.slice(offset..end))?;
             offset = end;
         }
         Ok(logits)
@@ -206,20 +230,23 @@ impl VulkanModel {
         tokens: &[u32],
         logits_mode: LogitsMode<'_>,
     ) -> Result<ChunkOutput, VulkanError> {
+        self.forward_rows(tokens, logits_mode, Chunk::default())
+    }
+
+    fn forward_rows(
+        &mut self,
+        tokens: &[u32],
+        logits_mode: LogitsMode<'_>,
+        rows: Chunk<'_>,
+    ) -> Result<ChunkOutput, VulkanError> {
         let batch = tokens.len();
         let batch_u32 = batch as u32;
         let hidden_u32 = self.hidden as u32;
         let pos_start = self.pos as u32;
 
-        self.staging.write(0, as_bytes(tokens))?;
-        self.cmd.begin(&self.dev)?;
-        let tok_bytes = (batch * 4) as u64;
-        self.cmd.copy_buffer(
-            &self.dev,
-            self.staging.as_slice().subslice(0, tok_bytes)?,
-            self.scratch.tokens.as_slice().subslice(0, tok_bytes)?,
-        );
-        self.cmd.transfer_to_compute_barrier(&self.dev);
+        let media = rows.stage(self, batch)?;
+        self.staging
+            .begin_tokens(&self.dev, &mut self.cmd, &self.scratch.tokens, tokens)?;
 
         // With an embedding norm the multiplier belongs after RMSNorm.
         let (embed_dst, gather_scale) = if self.embedding_norm.is_some() {
@@ -268,12 +295,30 @@ impl VulkanModel {
             }
         }
 
+        media.splice(self)?;
+        self.prepare_ple(tokens)?;
+        macro_rules! step {
+            () => {
+                super::qwen4::Step {
+                    dev: &self.dev,
+                    reg: &self.reg,
+                    scratch: &self.scratch,
+                    eps: self.rms_epsilon,
+                }
+            };
+        }
+        if let Some(streams) = &mut self.extras.streams {
+            streams.begin(&step!(), &mut self.cmd, tokens[0], pos_start)?;
+        }
         let mut norm_precomputed = false;
         for idx in 0..self.layers.len() {
+            let step = step!();
             let l = &self.layers[idx];
-            let ffn_dim = l.ffn_up.meta.rows as usize;
+            let ffn_dim = l.ffn_up.as_ref().map_or(0, |w| w.meta.rows as usize);
 
-            if !norm_precomputed {
+            if let Some(streams) = &self.extras.streams {
+                streams.attention(&step, &mut self.cmd, idx, l.attn_norm, pos_start)?;
+            } else if !norm_precomputed {
                 rmsnorm(
                     &self.dev,
                     &self.reg,
@@ -290,7 +335,17 @@ impl VulkanModel {
             }
             norm_precomputed = false;
 
+            if let Some(m) = &l.mamba {
+                m.run(
+                    &self.dev,
+                    &self.reg,
+                    &mut self.cmd,
+                    &self.scratch,
+                    matches!(l.mixer, LayerMixer::Attention(_)),
+                )?;
+            }
             match &l.mixer {
+                LayerMixer::MambaOnly => {}
                 LayerMixer::ShortConv(sc) => {
                     if batch == 1 && sc.in_proj.meta.needs_q8() {
                         quantize_act_q8(
@@ -520,8 +575,7 @@ impl VulkanModel {
                             attn.attn_gate.as_ref(),
                         )
                     };
-                    let wv =
-                        (!attn.value_from_key).then(|| attn.wv.as_ref().expect("validated wv"));
+                    let owner = attn.shared_kv_source.is_none();
                     project_norm_group(
                         &self.dev,
                         &self.reg,
@@ -531,8 +585,16 @@ impl VulkanModel {
                         &[
                             (Some(&attn.wq), q_dst, q_label),
                             (gate, self.scratch.attn_gate.as_slice(), "attn_gate_proj"),
-                            (Some(&attn.wk), self.scratch.k_buf.as_slice(), "k_proj"),
-                            (wv, self.scratch.v_buf.as_slice(), "v_proj"),
+                            (
+                                owner.then_some(&attn.wk),
+                                self.scratch.k_buf.as_slice(),
+                                "k_proj",
+                            ),
+                            (
+                                attn.wv.as_ref().filter(|_| owner),
+                                self.scratch.v_buf.as_slice(),
+                                "v_proj",
+                            ),
                         ],
                     )?;
                     if attn.fused_q_gate {
@@ -551,6 +613,18 @@ impl VulkanModel {
                     }
                     self.cmd.barrier(&self.dev);
 
+                    // An explicit value projection takes precedence. Otherwise
+                    // V starts from raw K, before either bias, K-norm or RoPE.
+                    if owner && attn.value_from_key && attn.wv.is_none() {
+                        let bytes = (batch * kv_dim * size_of::<f32>()) as u64;
+                        self.cmd.compute_to_transfer_barrier(&self.dev);
+                        self.cmd.copy_buffer(
+                            &self.dev,
+                            self.scratch.k_buf.as_slice().subslice(0, bytes)?,
+                            self.scratch.v_buf.as_slice().subslice(0, bytes)?,
+                        );
+                        self.cmd.transfer_to_compute_barrier(&self.dev);
+                    }
                     if let Some(bias) = attn.wq_bias {
                         add_bias(
                             &self.dev,
@@ -563,7 +637,7 @@ impl VulkanModel {
                             Some("bias"),
                         )?;
                     }
-                    if let Some(bias) = attn.wk_bias {
+                    if owner && let Some(bias) = attn.wk_bias {
                         add_bias(
                             &self.dev,
                             &self.reg,
@@ -575,7 +649,7 @@ impl VulkanModel {
                             Some("bias"),
                         )?;
                     }
-                    if let Some(bias) = attn.wv_bias {
+                    if owner && let Some(bias) = attn.wv_bias {
                         add_bias(
                             &self.dev,
                             &self.reg,
@@ -590,13 +664,44 @@ impl VulkanModel {
                     if attn.wq_bias.is_some() || attn.wk_bias.is_some() || attn.wv_bias.is_some() {
                         self.cmd.barrier(&self.dev);
                     }
+                    if owner && attn.apply_v_norm {
+                        rmsnorm(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.v_buf.as_slice(),
+                            None,
+                            self.scratch.v_buf.as_slice(),
+                            (batch * attn.head_kv) as u32,
+                            attn.head_dim as u32,
+                            self.rms_epsilon,
+                            Some("v_norm"),
+                        )?;
+                        self.cmd.barrier(&self.dev);
+                    }
 
+                    if let Some(m) = &l.mamba
+                        && m.key != 1.0
+                    {
+                        scale_inplace(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.k_buf.as_slice(),
+                            kv_dim as u32,
+                            m.key,
+                            Some("mamba_key"),
+                        )?;
+                        self.cmd.barrier(&self.dev);
+                    }
                     let kv_owner = attn.shared_kv_source.unwrap_or(idx);
                     let kv = self.kv_caches[kv_owner]
                         .as_ref()
                         .expect("kv owner has cache");
 
                     let can_fuse_qk_prep = batch == 1
+                        && !media.mrope
+                        && self.media.rope_delta == 0
                         && attn.shared_kv_source.is_none()
                         && !attn.value_from_key
                         && attn.head_dim <= 512
@@ -650,7 +755,7 @@ impl VulkanModel {
                                 Some("qk_norm"),
                             )?;
                         }
-                        if let Some(k_norm) = attn.attn_k_norm {
+                        if owner && let Some(k_norm) = attn.attn_k_norm {
                             rmsnorm(
                                 &self.dev,
                                 &self.reg,
@@ -668,7 +773,15 @@ impl VulkanModel {
                             self.cmd.barrier(&self.dev);
                         }
 
-                        if !attn.no_rope && attn.rope_half > 0 {
+                        if !attn.no_rope && attn.rope_half > 0 && media.mrope {
+                            media.rotate(
+                                &self.dev,
+                                &self.reg,
+                                &mut self.cmd,
+                                &self.scratch,
+                                attn,
+                            )?;
+                        } else if !attn.no_rope && attn.rope_half > 0 {
                             rope(
                                 &self.dev,
                                 &self.reg,
@@ -679,34 +792,30 @@ impl VulkanModel {
                                 attn.head_count as u32,
                                 attn.head_dim as u32,
                                 attn.rope_half as u32,
-                                pos_start,
+                                media.rope_start,
                                 attn.rope_attn_scale,
                                 Some("rope"),
                             )?;
-                            rope(
-                                &self.dev,
-                                &self.reg,
-                                &mut self.cmd,
-                                self.scratch.k_buf.as_slice(),
-                                attn.rope_inv_freq,
-                                batch_u32,
-                                attn.head_kv as u32,
-                                attn.head_dim as u32,
-                                attn.rope_half as u32,
-                                pos_start,
-                                attn.rope_attn_scale,
-                                Some("rope"),
-                            )?;
+                            if owner {
+                                rope(
+                                    &self.dev,
+                                    &self.reg,
+                                    &mut self.cmd,
+                                    self.scratch.k_buf.as_slice(),
+                                    attn.rope_inv_freq,
+                                    batch_u32,
+                                    attn.head_kv as u32,
+                                    attn.head_dim as u32,
+                                    attn.rope_half as u32,
+                                    media.rope_start,
+                                    attn.rope_attn_scale,
+                                    Some("rope"),
+                                )?;
+                            }
                             self.cmd.barrier(&self.dev);
                         }
 
-                        let v_src = if attn.value_from_key {
-                            self.scratch.k_buf.as_slice()
-                        } else {
-                            self.scratch.v_buf.as_slice()
-                        };
-
-                        if attn.shared_kv_source.is_none() {
+                        if owner {
                             kv_store(
                                 &self.dev,
                                 &self.reg,
@@ -725,7 +834,7 @@ impl VulkanModel {
                                 &self.dev,
                                 &self.reg,
                                 &mut self.cmd,
-                                v_src,
+                                self.scratch.v_buf.as_slice(),
                                 kv.v_data.as_slice(),
                                 kv.v_scales.as_ref().map(|b| b.as_slice()),
                                 batch_u32,
@@ -740,7 +849,11 @@ impl VulkanModel {
                     }
 
                     if batch == 1 {
-                        let seq_len = self.pos + 1;
+                        let (kv, seq_len) = if let Some(indexer) = self.extras.indexer(idx) {
+                            indexer.select(&step, &mut self.cmd, attn, kv, pos_start)?
+                        } else {
+                            (kv, self.pos + 1)
+                        };
                         let start_pos = if attn.attn_window > 0 && seq_len > attn.attn_window {
                             seq_len - attn.attn_window
                         } else {
@@ -851,6 +964,9 @@ impl VulkanModel {
                         batch_u32,
                         Some("o_proj"),
                     )?;
+                    if let Some(m) = &l.mamba {
+                        m.merge(&self.dev, &self.reg, &mut self.cmd, &self.scratch)?;
+                    }
                 }
             }
             self.cmd.barrier(&self.dev);
@@ -871,148 +987,96 @@ impl VulkanModel {
                 self.cmd.barrier(&self.dev);
             }
 
-            residual_add_rmsnorm(
-                &self.dev,
-                &self.reg,
-                &mut self.cmd,
-                self.scratch.hidden.as_slice(),
-                self.scratch.ffn_down.as_slice(),
-                l.ffn_norm,
-                self.scratch.norm_buf.as_slice(),
-                batch_u32,
-                hidden_u32,
-                self.rms_epsilon,
-                self.residual_scale,
-                Some("res_rmsnorm"),
-            )?;
-            self.cmd.barrier(&self.dev);
-
-            let is_gelu = l.ffn_activation == FfnAct::Gelu;
-            let fuse_gate_up = batch == 1
-                && !l.round_activations_bf16
-                && can_fuse_gate_up_act(&l.ffn_gate.meta, &l.ffn_up.meta);
-            let fuse_act_quant =
-                batch == 1 && !l.round_activations_bf16 && l.ffn_down.meta.needs_q8();
-
-            if batch == 1 && (l.ffn_gate.meta.needs_q8() || l.ffn_up.meta.needs_q8()) {
-                quantize_act_q8(
+            if let Some(streams) = &self.extras.streams {
+                streams.ffn(&step, &mut self.cmd, idx, l.ffn_norm)?;
+            } else {
+                residual_add_rmsnorm_with_rounding(
                     &self.dev,
                     &self.reg,
                     &mut self.cmd,
+                    self.scratch.hidden.as_slice(),
+                    self.scratch.ffn_down.as_slice(),
+                    l.ffn_norm,
                     self.scratch.norm_buf.as_slice(),
-                    self.scratch.act_q.as_slice(),
-                    self.scratch.act_s.as_slice(),
-                    1,
+                    batch_u32,
                     hidden_u32,
-                    0,
-                    Some("quantize_act"),
+                    self.rms_epsilon,
+                    self.residual_scale,
+                    l.round_activations_bf16,
+                    Some("res_rmsnorm"),
                 )?;
                 self.cmd.barrier(&self.dev);
             }
 
-            if fuse_gate_up {
-                dispatch_gate_up_act(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    l.ffn_gate.slice,
-                    &l.ffn_gate.meta,
-                    l.ffn_up.slice,
-                    &l.ffn_up.meta,
+            if let Some(moe) = &l.moe {
+                let mut ctx = MoeCtx {
+                    dev: &self.dev,
+                    reg: &self.reg,
+                    cmd: &mut self.cmd,
+                    staging: &self.staging,
+                    scratch: self
+                        .moe_scratch
+                        .as_ref()
+                        .expect("routed layer without scratch"),
+                };
+                run_moe(
+                    &mut ctx,
+                    moe,
                     self.scratch.norm_buf.as_slice(),
-                    self.scratch.act_q.as_slice(),
-                    self.scratch.act_s.as_slice(),
-                    self.scratch.ffn_gate.as_slice(),
-                    is_gelu,
-                    Some("ffn_gate_up_act"),
+                    self.scratch.ffn_down.as_slice(),
+                    batch,
+                    self.hidden,
                 )?;
                 self.cmd.barrier(&self.dev);
+            } else {
+                let (Some(ffn_up), Some(ffn_gate), Some(ffn_down)) =
+                    (&l.ffn_up, &l.ffn_gate, &l.ffn_down)
+                else {
+                    unreachable!("validated dense FFN");
+                };
+                let is_gelu = l.ffn_activation == FfnAct::Gelu;
+                let fuse_gate_up = batch == 1
+                    && !l.round_activations_bf16
+                    && l.mamba.as_ref().is_none_or(|m| m.mlp_gate == 1.0)
+                    && can_fuse_gate_up_act(&ffn_gate.meta, &ffn_up.meta);
+                let fuse_act_quant =
+                    batch == 1 && !l.round_activations_bf16 && ffn_down.meta.needs_q8();
 
-                if l.ffn_down.meta.needs_q8() {
+                if batch == 1 && (ffn_gate.meta.needs_q8() || ffn_up.meta.needs_q8()) {
                     quantize_act_q8(
                         &self.dev,
                         &self.reg,
                         &mut self.cmd,
-                        self.scratch.ffn_gate.as_slice(),
+                        self.scratch.norm_buf.as_slice(),
                         self.scratch.act_q.as_slice(),
                         self.scratch.act_s.as_slice(),
                         1,
-                        ffn_dim as u32,
+                        hidden_u32,
                         0,
                         Some("quantize_act"),
                     )?;
                     self.cmd.barrier(&self.dev);
                 }
-            } else {
-                project_norm_group(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    &self.scratch,
-                    batch_u32,
-                    &[
-                        (
-                            Some(&l.ffn_gate),
-                            self.scratch.ffn_gate.as_slice(),
-                            "ffn_gate",
-                        ),
-                        (Some(&l.ffn_up), self.scratch.ffn_up.as_slice(), "ffn_up"),
-                    ],
-                )?;
-                self.cmd.barrier(&self.dev);
 
-                if fuse_act_quant {
-                    ffn_act_quant_q8(
+                if fuse_gate_up {
+                    dispatch_gate_up_act(
                         &self.dev,
                         &self.reg,
                         &mut self.cmd,
-                        self.scratch.ffn_gate.as_slice(),
-                        self.scratch.ffn_up.as_slice(),
+                        ffn_gate.slice,
+                        &ffn_gate.meta,
+                        ffn_up.slice,
+                        &ffn_up.meta,
+                        self.scratch.norm_buf.as_slice(),
                         self.scratch.act_q.as_slice(),
                         self.scratch.act_s.as_slice(),
-                        ffn_dim as u32,
+                        self.scratch.ffn_gate.as_slice(),
                         is_gelu,
-                        Some("ffn_act_quant"),
+                        Some("ffn_gate_up_act"),
                     )?;
                     self.cmd.barrier(&self.dev);
-                } else {
-                    let ffn_elems = (batch * ffn_dim) as u32;
-                    match l.ffn_activation {
-                        FfnAct::Silu => silu_mul(
-                            &self.dev,
-                            &self.reg,
-                            &mut self.cmd,
-                            self.scratch.ffn_gate.as_slice(),
-                            self.scratch.ffn_up.as_slice(),
-                            self.scratch.ffn_gate.as_slice(),
-                            ffn_elems,
-                            Some("ffn_act"),
-                        )?,
-                        FfnAct::Gelu => gelu_mul(
-                            &self.dev,
-                            &self.reg,
-                            &mut self.cmd,
-                            self.scratch.ffn_gate.as_slice(),
-                            self.scratch.ffn_up.as_slice(),
-                            self.scratch.ffn_gate.as_slice(),
-                            ffn_elems,
-                            Some("ffn_act"),
-                        )?,
-                    }
-                    if l.round_activations_bf16 {
-                        self.cmd.barrier(&self.dev);
-                        round_bf16(
-                            &self.dev,
-                            &self.reg,
-                            &mut self.cmd,
-                            self.scratch.ffn_gate.as_slice(),
-                            ffn_elems,
-                            Some("round_bf16"),
-                        )?;
-                    }
-                    self.cmd.barrier(&self.dev);
 
-                    if batch == 1 && l.ffn_down.meta.needs_q8() {
+                    if ffn_down.meta.needs_q8() {
                         quantize_act_q8(
                             &self.dev,
                             &self.reg,
@@ -1027,25 +1091,131 @@ impl VulkanModel {
                         )?;
                         self.cmd.barrier(&self.dev);
                     }
-                }
-            }
-            project_linear(
-                &self.dev,
-                &self.reg,
-                &mut self.cmd,
-                &l.ffn_down,
-                self.scratch.ffn_gate.as_slice(),
-                self.scratch.act_q.as_slice(),
-                self.scratch.act_s.as_slice(),
-                self.scratch.ffn_down.as_slice(),
-                batch_u32,
-                Some("ffn_down"),
-            )?;
-            self.cmd.barrier(&self.dev);
+                } else {
+                    project_norm_group(
+                        &self.dev,
+                        &self.reg,
+                        &mut self.cmd,
+                        &self.scratch,
+                        batch_u32,
+                        &[
+                            (Some(ffn_gate), self.scratch.ffn_gate.as_slice(), "ffn_gate"),
+                            (Some(ffn_up), self.scratch.ffn_up.as_slice(), "ffn_up"),
+                        ],
+                    )?;
+                    self.cmd.barrier(&self.dev);
 
-            let can_fuse_res =
-                l.post_ffn_norm.is_none() && (l.layer_scale == 0.0 || l.layer_scale == 1.0);
-            if can_fuse_res && idx + 1 < self.layers.len() {
+                    if let Some(m) = &l.mamba
+                        && m.mlp_gate != 1.0
+                    {
+                        scale_inplace(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.ffn_gate.as_slice(),
+                            ffn_dim as u32,
+                            m.mlp_gate,
+                            Some("mamba_mlp_gate"),
+                        )?;
+                        self.cmd.barrier(&self.dev);
+                    }
+                    if fuse_act_quant {
+                        ffn_act_quant_q8(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.ffn_gate.as_slice(),
+                            self.scratch.ffn_up.as_slice(),
+                            self.scratch.act_q.as_slice(),
+                            self.scratch.act_s.as_slice(),
+                            ffn_dim as u32,
+                            is_gelu,
+                            Some("ffn_act_quant"),
+                        )?;
+                        self.cmd.barrier(&self.dev);
+                    } else {
+                        let ffn_elems = (batch * ffn_dim) as u32;
+                        if l.round_activations_bf16 {
+                            rounded_gate(
+                                &self.dev,
+                                &self.reg,
+                                &mut self.cmd,
+                                self.scratch.ffn_gate.as_slice(),
+                                self.scratch.ffn_up.as_slice(),
+                                ffn_elems,
+                                is_gelu,
+                                None,
+                            )?;
+                        } else {
+                            let activate = if is_gelu { gelu_mul } else { silu_mul };
+                            activate(
+                                &self.dev,
+                                &self.reg,
+                                &mut self.cmd,
+                                self.scratch.ffn_gate.as_slice(),
+                                self.scratch.ffn_up.as_slice(),
+                                self.scratch.ffn_gate.as_slice(),
+                                ffn_elems,
+                                Some("ffn_act"),
+                            )?;
+                        }
+                        self.cmd.barrier(&self.dev);
+
+                        if batch == 1 && ffn_down.meta.needs_q8() {
+                            quantize_act_q8(
+                                &self.dev,
+                                &self.reg,
+                                &mut self.cmd,
+                                self.scratch.ffn_gate.as_slice(),
+                                self.scratch.act_q.as_slice(),
+                                self.scratch.act_s.as_slice(),
+                                1,
+                                ffn_dim as u32,
+                                0,
+                                Some("quantize_act"),
+                            )?;
+                            self.cmd.barrier(&self.dev);
+                        }
+                    }
+                }
+                project_linear(
+                    &self.dev,
+                    &self.reg,
+                    &mut self.cmd,
+                    ffn_down,
+                    self.scratch.ffn_gate.as_slice(),
+                    self.scratch.act_q.as_slice(),
+                    self.scratch.act_s.as_slice(),
+                    self.scratch.ffn_down.as_slice(),
+                    batch_u32,
+                    Some("ffn_down"),
+                )?;
+                self.cmd.barrier(&self.dev);
+            }
+
+            if let Some(m) = &l.mamba
+                && m.mlp_down != 1.0
+            {
+                scale_inplace(
+                    &self.dev,
+                    &self.reg,
+                    &mut self.cmd,
+                    self.scratch.ffn_down.as_slice(),
+                    hidden_u32,
+                    m.mlp_down,
+                    Some("mamba_mlp_down"),
+                )?;
+                self.cmd.barrier(&self.dev);
+            }
+            let round = l.round_activations_bf16;
+            let layer_scale = l.layer_scale;
+            let can_fuse_res = !round
+                && self.ple.is_none()
+                && l.post_ffn_norm.is_none()
+                && (layer_scale == 0.0 || layer_scale == 1.0);
+            if let Some(streams) = &self.extras.streams {
+                streams.write_back(&step, &mut self.cmd)?;
+            } else if can_fuse_res && idx + 1 < self.layers.len() {
                 let next_attn_norm = self.layers[idx + 1].attn_norm;
                 residual_add_rmsnorm(
                     &self.dev,
@@ -1086,6 +1256,17 @@ impl VulkanModel {
                 norm_precomputed = true;
             } else {
                 if let Some(post_ffn) = l.post_ffn_norm {
+                    if round {
+                        round_bf16(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.ffn_down.as_slice(),
+                            (batch * self.hidden) as u32,
+                            Some("round_down"),
+                        )?;
+                        self.cmd.barrier(&self.dev);
+                    }
                     rmsnorm(
                         &self.dev,
                         &self.reg,
@@ -1101,30 +1282,55 @@ impl VulkanModel {
                     self.cmd.barrier(&self.dev);
                 }
 
-                add_scaled(
-                    &self.dev,
-                    &self.reg,
-                    &mut self.cmd,
-                    self.scratch.hidden.as_slice(),
-                    self.scratch.ffn_down.as_slice(),
-                    self.scratch.hidden.as_slice(),
-                    (batch * self.hidden) as u32,
-                    self.residual_scale,
-                    Some("res_add"),
-                )?;
-                if l.layer_scale != 0.0 && l.layer_scale != 1.0 {
-                    self.cmd.barrier(&self.dev);
+                let hidden_elems = (batch * self.hidden) as u32;
+                if round {
+                    rounded_add(
+                        &self.dev,
+                        &self.reg,
+                        &mut self.cmd,
+                        self.scratch.hidden.as_slice(),
+                        self.scratch.ffn_down.as_slice(),
+                        hidden_elems,
+                        self.residual_scale,
+                    )?;
+                } else {
+                    add_scaled(
+                        &self.dev,
+                        &self.reg,
+                        &mut self.cmd,
+                        self.scratch.hidden.as_slice(),
+                        self.scratch.ffn_down.as_slice(),
+                        self.scratch.hidden.as_slice(),
+                        (batch * self.hidden) as u32,
+                        self.residual_scale,
+                        Some("res_add"),
+                    )?;
+                }
+                self.cmd.barrier(&self.dev);
+                self.ple_residual(idx, batch_u32)?;
+                if layer_scale != 0.0 && layer_scale != 1.0 {
                     scale_inplace(
                         &self.dev,
                         &self.reg,
                         &mut self.cmd,
                         self.scratch.hidden.as_slice(),
                         (batch * self.hidden) as u32,
-                        l.layer_scale,
+                        layer_scale,
                         Some("layer_scale"),
                     )?;
+                    self.cmd.barrier(&self.dev);
+                    if round {
+                        round_bf16(
+                            &self.dev,
+                            &self.reg,
+                            &mut self.cmd,
+                            self.scratch.hidden.as_slice(),
+                            hidden_elems,
+                            Some("round_layer_scale"),
+                        )?;
+                        self.cmd.barrier(&self.dev);
+                    }
                 }
-                self.cmd.barrier(&self.dev);
             }
         }
 
@@ -1136,7 +1342,9 @@ impl VulkanModel {
             LogitsMode::LastRow(_) | LogitsMode::AllRows | LogitsMode::GreedyArgmax => {
                 let all_rows = matches!(logits_mode, LogitsMode::AllRows);
                 let out_rows = if all_rows { batch } else { 1 };
-                if !norm_precomputed {
+                if let Some(streams) = &self.extras.streams {
+                    streams.head(&step!(), &mut self.cmd, self.output_norm)?;
+                } else if !norm_precomputed {
                     let hidden_slice = if all_rows {
                         self.scratch
                             .hidden
@@ -1232,16 +1440,11 @@ impl VulkanModel {
                         keep_vocab as u32,
                         Some("argmax"),
                     )?;
-                    self.cmd.compute_to_transfer_barrier(&self.dev);
-                    self.cmd.copy_buffer(
+                    ChunkOutput::Greedy(self.staging.readback_argmax(
                         &self.dev,
-                        self.scratch.argmax_out.as_slice().subslice(0, 4)?,
-                        self.staging.as_slice().subslice(0, 4)?,
-                    );
-                    self.cmd.submit_and_wait(&self.dev)?;
-                    let mut idx = [0u32; 1];
-                    self.staging.read(0, as_bytes_mut(&mut idx))?;
-                    ChunkOutput::Greedy(idx[0])
+                        &mut self.cmd,
+                        &self.scratch.argmax_out,
+                    )?)
                 } else if let LogitsMode::LastRow(row) = logits_mode {
                     row.resize(keep_vocab, 0.0);
                     self.read_logits(std::slice::from_mut(row))?;
@@ -1267,10 +1470,10 @@ impl VulkanModel {
     }
 
     fn read_logits(&mut self, rows: &mut [Vec<f32>]) -> Result<(), VulkanError> {
-        self.staging.readback_rows(
+        self.staging.readback_logits(
             &self.dev,
             &mut self.cmd,
-            self.scratch.logits.as_slice(),
+            &self.scratch.logits,
             self.vocab_size,
             rows,
         )
@@ -1332,7 +1535,7 @@ fn project_norm_group(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn project_linear(
+pub(super) fn project_linear(
     dev: &crate::context::VulkanDevice,
     reg: &crate::pipeline::PipelineRegistry,
     cmd: &mut crate::cmd::CommandRecorder,

@@ -7,10 +7,12 @@
 //   op 3: add_bias         dst[i] += b[i % param_u]
 //   op 4: silu_mul         dst[i] = (a[i] / (1.0 + exp(-a[i]))) * b[i]
 //   op 5: gelu_mul         dst[i] = gelu(a[i]) * b[i]
-//   op 6: round_bf16       dst[i] = bf16_round_even(dst[i])
+//   op 6: round_bf16       dst[i] = bf16_round_even(a[i])
 //   op 7: logit_softcap    dst[i] = tanh(dst[i] / param_f) * param_f
 //   op 8: split_q_gate     a[h * 2 * d + j] -> dst[h * d + j], b[h * d + j]
 //   op 9: attn_gate_mul    dst[i] *= 1.0 / (1.0 + exp(-a[i]))
+//   op 10/11: rounded SiLU/GELU gate, with a dense up projection or a PLE segment
+//   op 12: rounded_add     dst[i] = bf16(a[i] + bf16(b[i]) * param_f)
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -19,6 +21,8 @@ layout(push_constant) uniform Params {
     uint op;
     uint param_u;
     float param_f;
+    uint stride;
+    uint offset;
 } params;
 
 layout(std430, binding = 0) readonly buffer BufA {
@@ -69,7 +73,7 @@ void main() {
         float inner = 0.7978845608028654 * (g + 0.044715 * g * g * g);
         dst[i] = 0.5 * g * (1.0 + safe_tanh(inner)) * b[i];
     } else if (op == 6u) {
-        dst[i] = round_bf16(dst[i]);
+        dst[i] = round_bf16(a[i]);
     } else if (op == 7u) {
         float cap = params.param_f;
         dst[i] = safe_tanh(dst[i] / cap) * cap;
@@ -84,5 +88,25 @@ void main() {
         uint g_idx = (params.param_u > 1u) ? (i / params.param_u) : i;
         float g = a[g_idx];
         dst[i] *= 1.0 / (1.0 + exp(-g));
+    } else if (op == 10u || op == 11u) {
+        float g = round_bf16(a[i]);
+        float act;
+        if (op == 11u) {
+            float inner = 0.7978845608028654 * (g + 0.044715 * g * g * g);
+            act = 0.5 * g * (1.0 + safe_tanh(inner));
+        } else {
+            act = g / (1.0 + exp(-g));
+        }
+        // PLE values are already normalized and mixed, not BF16 up projections.
+        float up;
+        if (params.stride == 0u) {
+            up = round_bf16(b[i]);
+        } else {
+            uint width = params.param_u;
+            up = b[(i / width) * params.stride + params.offset + i % width];
+        }
+        dst[i] = round_bf16(round_bf16(act) * up);
+    } else if (op == 12u) {
+        dst[i] = round_bf16(a[i] + round_bf16(b[i]) * params.param_f);
     }
 }

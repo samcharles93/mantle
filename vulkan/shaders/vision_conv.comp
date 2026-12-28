@@ -1,0 +1,32 @@
+#version 450
+
+// The payload is ordered by merge blocks, not raster rows. Convert both the
+// centre and its neighbours before applying the gated depthwise convolution.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Params { uint count; uint cols; uint height; uint width; uint merge; uint kernel; } p;
+layout(std430, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, binding = 1) readonly buffer Kernel { float w[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+
+void main() {
+    uint i = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 128u + gl_LocalInvocationID.x;
+    if (i >= p.count) return;
+    uint patch_id = i / p.cols, c = i % p.cols;
+    uint m = p.merge, span = m*m, across = p.width / m;
+    uint block_id = patch_id / span;
+    uint row = (block_id / across) * m + (patch_id % span) / m;
+    uint col = (block_id % across) * m + patch_id % m;
+    float sum = 0.0;
+    for (uint dy = 0u; dy < p.kernel; ++dy) {
+        uint r = row + dy - p.kernel/2u;
+        if (r >= p.height) continue;
+        for (uint dx = 0u; dx < p.kernel; ++dx) {
+            uint s = col + dx - p.kernel/2u;
+            if (s >= p.width) continue;
+            uint j = ((r/m)*across + s/m)*span + (r%m)*m + s%m;
+            uint base = j*3u*p.cols + c;
+            sum += w[(c*p.kernel + dy)*p.kernel + dx] * (x[base] * x[base + 2u*p.cols]);
+        }
+    }
+    y[i] = x[(patch_id*3u + 1u)*p.cols + c] * sum;
+}

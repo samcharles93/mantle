@@ -10,7 +10,7 @@ use std::mem::size_of;
 
 use crate::context::VulkanDevice;
 use crate::error::VulkanError;
-use crate::pipeline::PipelineRegistry;
+use crate::pipeline::{PipelineRegistry, RequiredSubgroupSize};
 
 macro_rules! spv {
     ($($name:tt)*) => {
@@ -52,9 +52,11 @@ pub fn grid_2d(total_groups: u32) -> [u32; 3] {
     }
 }
 
-pub(super) fn packed_grid(rows: u32, batch: u32) -> [u32; 3] {
-    let [gx, gy, _] = grid_2d(rows);
-    [gx, gy, if batch >= 4 { batch.div_ceil(4) } else { batch }]
+fn packed_rows(dev: &VulkanDevice) -> u32 {
+    match dev.caps.subgroup_size {
+        32 | 64 if dev.caps.subgroup_arithmetic => 128 / dev.caps.subgroup_size,
+        _ => 1,
+    }
 }
 
 /// True when the device can run subgroup-per-row kernels: the subgroup must
@@ -65,47 +67,147 @@ pub(crate) fn subgroup_rows_per_workgroup(dev: &VulkanDevice) -> Option<u32> {
     (dev.caps.subgroup_arithmetic && (8..=128).contains(&sg) && 128 % sg == 0).then_some(128 / sg)
 }
 
+/// Register the HD32 decode pair, returning the selected width or `None` for
+/// generic decode. Only callers with a measured preference need to request a
+/// width. Unsupported requests leave selection at the native subgroup size.
+pub fn register_hd32_decode(
+    dev: &VulkanDevice,
+    reg: &mut PipelineRegistry,
+    preferred_size: Option<u32>,
+) -> Result<Option<u32>, VulkanError> {
+    let caps = dev.caps();
+    if !caps.subgroup_arithmetic {
+        return Ok(None);
+    }
+    let required = preferred_size
+        .filter(|&sg| matches!(sg, 32 | 64))
+        .and_then(|sg| RequiredSubgroupSize::new(dev, sg, 128));
+    let sg = required.map_or(caps.subgroup_size, RequiredSubgroupSize::get);
+    if 4 * sg.min(32) > caps.max_workgroup_invocations {
+        return Ok(None);
+    }
+    let (f16, q8): (&[u8], &[u8]) = match sg {
+        8 => (
+            spv!("attn_decode_reg_f16_d32_sg8"),
+            spv!("attn_decode_reg_q8_d32_sg8"),
+        ),
+        16 => (
+            spv!("attn_decode_reg_f16_d32_sg16"),
+            spv!("attn_decode_reg_q8_d32_sg16"),
+        ),
+        32 => (
+            spv!("attn_decode_reg_f16_d32_sg32"),
+            spv!("attn_decode_reg_q8_d32_sg32"),
+        ),
+        64 => (
+            spv!("attn_decode_reg_f16_d32_sg64"),
+            spv!("attn_decode_reg_q8_d32_sg64"),
+        ),
+        _ => return Ok(None),
+    };
+    for (name, spv) in [("attn_decode_f16_d32", f16), ("attn_decode_q8_d32", q8)] {
+        reg.register_with_subgroup(
+            dev,
+            name,
+            spv,
+            8,
+            size_of::<attention::AttnDecodeParams>(),
+            required,
+        )?;
+    }
+    Ok(Some(sg))
+}
+
 /// Registers every compute shader pipeline in `registry`.
 pub fn register_all_ops(dev: &VulkanDevice, reg: &mut PipelineRegistry) -> Result<(), VulkanError> {
     let use_sg = subgroup_rows_per_workgroup(dev).is_some();
     let dp4a = dev.caps.integer_dot_product;
 
+    reg.register(
+        dev,
+        "stream_mix",
+        spv!("stream_mix"),
+        3,
+        size_of::<[u32; 4]>(),
+    )?;
+    reg.register(dev, "ngram_gate", spv!("ngram_gate"), 4, size_of::<u32>())?;
+    reg.register(
+        dev,
+        "ngram_conv",
+        spv!("ngram_conv"),
+        5,
+        size_of::<[u32; 4]>(),
+    )?;
+    reg.register(
+        dev,
+        "qsa_prepare",
+        spv!("qsa_prepare"),
+        6,
+        size_of::<[u32; 7]>(),
+    )?;
+    reg.register(
+        dev,
+        "qsa_score",
+        spv!("qsa_score"),
+        3,
+        size_of::<[u32; 3]>(),
+    )?;
+    reg.register(
+        dev,
+        "qsa_select",
+        spv!("qsa_select"),
+        2,
+        size_of::<[u32; 2]>(),
+    )?;
+    reg.register(
+        dev,
+        "qsa_gather",
+        spv!("qsa_gather"),
+        5,
+        size_of::<[u32; 4]>(),
+    )?;
+
     reg.register(dev, "tc_rht", spv!("tc_rht"), 2, size_of::<[u32; 3]>())?;
-    reg.register(
-        dev,
-        "tc_matmul",
-        spv!("tc_matmul"),
-        4,
-        size_of::<matmul::TcParams>(),
-    )?;
-    reg.register(
-        dev,
-        "tc_matmul_batch4",
-        spv!("tc_matmul_batch4"),
-        4,
-        size_of::<matmul::TcParams>(),
-    )?;
+    macro_rules! packed {
+        ($name:literal, $bindings:literal, $params:ty) => {{
+            let size = size_of::<$params>();
+            let sg = packed_rows(dev) > 1;
+            let decode: &[u8] = if sg {
+                spv!(concat!($name, "_sg"))
+            } else {
+                spv!($name)
+            };
+            let gate: &[u8] = if sg {
+                spv!(concat!($name, "_gate_sg"))
+            } else {
+                spv!(concat!($name, "_gate"))
+            };
+            reg.register(dev, $name, decode, $bindings, size)?;
+            reg.register(dev, concat!($name, "_gate"), gate, $bindings + 1, size)?;
+            reg.register(
+                dev,
+                concat!($name, "_batch4"),
+                spv!(concat!($name, "_batch4")),
+                $bindings,
+                size,
+            )?;
+            reg.register(
+                dev,
+                concat!($name, "_tile"),
+                spv!(concat!($name, "_tile")),
+                $bindings,
+                size,
+            )?;
+        }};
+    }
+    packed!("tc_matmul", 4, matmul::TcParams);
+    packed!("aq_tq_matmul", 3, matmul::AffineTernaryParams);
     reg.register(
         dev,
         "tc_embed",
         spv!("tc_embed"),
         4,
         size_of::<matmul::TcParams>(),
-    )?;
-    reg.register(
-        dev,
-        "aq_tq_matmul",
-        spv!("aq_tq_matmul"),
-        3,
-        size_of::<matmul::AffineTernaryParams>(),
-    )?;
-
-    reg.register(
-        dev,
-        "aq_tq_matmul_batch4",
-        spv!("aq_tq_matmul_batch4"),
-        3,
-        size_of::<matmul::AffineTernaryParams>(),
     )?;
     reg.register(
         dev,
@@ -453,6 +555,7 @@ pub fn register_all_ops(dev: &VulkanDevice, reg: &mut PipelineRegistry) -> Resul
         8,
         size_of::<attention::AttnDecodeParams>(),
     )?;
+    register_hd32_decode(dev, reg, None)?;
     let attn_sg_idx = [8u32, 16, 32, 64]
         .iter()
         .position(|&sg| sg == dev.caps.subgroup_size);
@@ -612,6 +715,13 @@ pub fn register_all_ops(dev: &VulkanDevice, reg: &mut PipelineRegistry) -> Resul
         5,
         size_of::<matmul::K4GateUpParams>(),
     )?;
+    reg.register(
+        dev,
+        "nq4_gate_up_act",
+        dp_spv!("nq4_gate_up_act", dp4a),
+        5,
+        size_of::<matmul::Nq4GemvParams>(),
+    )?;
 
-    Ok(())
+    crate::moe::register(dev, reg)
 }

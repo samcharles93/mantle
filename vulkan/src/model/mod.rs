@@ -1,12 +1,23 @@
 //! Device-resident Vulkan model runtime (`VulkanModel`).
+//!
+//! Parallel residual streams and sparse QSA use sequential device prefill
+//! and cannot rewind by moving the cursor alone. For Engram the engine's
+//! token hash addresses mapped F32/BF16/F16 table shards on the host; only
+//! the selected raw rows cross to Vulkan. The table is not part of the VRAM
+//! weight budget. Projections, gates, convolution, stream mixing and QSA
+//! selection run on device. The FFN backend is validated independently.
 
 mod forward;
 mod generate;
 mod kv_cache;
 mod kv_window;
 mod load;
+mod mamba;
+mod media;
 pub mod options;
-mod resident;
+mod ple;
+mod qwen4;
+pub(crate) mod resident;
 mod validate;
 
 pub use options::{VulkanDeviceOptions, VulkanKvType, VulkanResidencyReport};
@@ -21,10 +32,11 @@ pub(crate) enum FfnAct {
 
 use crate::cmd::CommandRecorder;
 use crate::context::VulkanDevice;
-use crate::memory::{BufferSlice, DeviceArena, DeviceBuffer, StagingBuffer};
+use crate::memory::{BufferSlice, DeviceArena, DeviceBuffer, ModelTransfers};
 use crate::pipeline::PipelineRegistry;
 use kv_cache::KvCacheLayer;
-use kv_window::{MAX_VERIFY_BLOCK, PREFILL_CHUNK};
+use kv_window::MAX_VERIFY_BLOCK;
+pub(crate) use kv_window::PREFILL_CHUNK;
 use resident::DeviceWeight;
 
 /// Maximum Flash-Decoding split-KV partitions.
@@ -109,6 +121,7 @@ pub(crate) struct DeviceAttention {
     pub no_rope: bool,
     pub fused_q_gate: bool,
     pub value_from_key: bool,
+    pub apply_v_norm: bool,
     pub shared_kv_source: Option<usize>,
     pub rope_inv_freq: BufferSlice,
     pub rope_half: usize,
@@ -148,6 +161,7 @@ pub(crate) struct DeviceDeltaNet {
 
 pub(crate) enum LayerMixer {
     Attention(DeviceAttention),
+    MambaOnly,
     ShortConv(DeviceShortConv),
     DeltaNet(DeviceDeltaNet),
 }
@@ -159,10 +173,13 @@ pub(crate) struct DeviceLayer {
     pub post_ffn_norm: Option<BufferSlice>,
 
     pub mixer: LayerMixer,
+    pub mamba: Option<mamba::DeviceMamba>,
 
-    pub ffn_up: DeviceWeight,
-    pub ffn_gate: DeviceWeight,
-    pub ffn_down: DeviceWeight,
+    /// Dense FFN weights; absent on routed layers, which use `moe`.
+    pub ffn_up: Option<DeviceWeight>,
+    pub ffn_gate: Option<DeviceWeight>,
+    pub ffn_down: Option<DeviceWeight>,
+    pub moe: Option<crate::moe::DeviceMoe>,
 
     pub layer_scale: f32,
     pub ffn_activation: FfnAct,
@@ -174,7 +191,7 @@ pub struct VulkanModel {
     pub(crate) dev: VulkanDevice,
     pub(crate) reg: PipelineRegistry,
     pub(crate) arena: DeviceArena,
-    pub(crate) staging: StagingBuffer,
+    pub(crate) staging: ModelTransfers,
     pub(crate) cmd: CommandRecorder,
 
     pub(crate) arch: String,
@@ -192,11 +209,15 @@ pub struct VulkanModel {
 
     pub(crate) embedding: DeviceWeight,
     pub(crate) embedding_norm: Option<BufferSlice>,
+    pub(crate) ple: Option<ple::DevicePle>,
+    media: media::Media,
     pub(crate) output_norm: BufferSlice,
     pub(crate) output_head: DeviceWeight,
     pub(crate) layers: Vec<DeviceLayer>,
     pub(crate) kv_caches: Vec<Option<KvCacheLayer>>,
     pub(crate) scratch: ScratchBuffers,
+    extras: qwen4::Extras,
+    pub(crate) moe_scratch: Option<crate::moe::MoeScratch>,
     pub(crate) has_recurrent: bool,
 
     pub(crate) pos: usize,
@@ -247,13 +268,20 @@ impl VulkanModel {
 impl Drop for VulkanModel {
     fn drop(&mut self) {
         self.cmd.destroy(&self.dev);
+        self.extras.destroy(&self.dev);
         self.scratch.destroy(&self.dev);
+        if let Some(ple) = &mut self.ple {
+            ple.destroy(&self.dev);
+        }
+        if let Some(m) = &mut self.moe_scratch {
+            m.destroy(&self.dev);
+        }
         for kv in self.kv_caches.iter_mut().flatten() {
             kv.destroy(&self.dev);
         }
         for l in &mut self.layers {
             match &mut l.mixer {
-                LayerMixer::Attention(_) => {}
+                LayerMixer::Attention(_) | LayerMixer::MambaOnly => {}
                 LayerMixer::ShortConv(sc) => sc.state.destroy(&self.dev),
                 LayerMixer::DeltaNet(dn) => {
                     dn.conv_state.destroy(&self.dev);

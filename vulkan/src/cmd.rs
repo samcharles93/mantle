@@ -334,6 +334,38 @@ impl CommandRecorder {
         );
     }
 
+    /// Queue submission publishes flushed host writes. Also order transfer
+    /// writes (including recurrent state resets) even when tokens are mapped.
+    pub(crate) fn inputs_to_compute_barrier(&self, dev: &VulkanDevice) {
+        self.pipeline_barrier(
+            dev,
+            vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::AccessFlags::HOST_WRITE | vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+        );
+    }
+
+    pub(crate) fn compute_to_host_barrier(&self, dev: &VulkanDevice) {
+        self.pipeline_barrier(
+            dev,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::HOST,
+            vk::AccessFlags::SHADER_WRITE,
+            vk::AccessFlags::HOST_READ,
+        );
+    }
+
+    pub(crate) fn transfer_to_host_barrier(&self, dev: &VulkanDevice) {
+        self.pipeline_barrier(
+            dev,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::HOST,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::HOST_READ,
+        );
+    }
+
     /// Inserts a compute-write to transfer-read barrier.
     pub fn compute_to_transfer_barrier(&self, dev: &VulkanDevice) {
         self.pipeline_barrier(
@@ -388,9 +420,14 @@ impl CommandRecorder {
             dev.device
                 .queue_submit(dev.queue, &submits, self.fence)
                 .map_err(|e| VulkanError::Vulkan(format!("queue_submit: {e}")))?;
-            dev.device
-                .wait_for_fences(&[self.fence], true, u64::MAX)
-                .map_err(|e| VulkanError::Vulkan(format!("wait_for_fences: {e}")))?;
+            if let Err(e) = dev.device.wait_for_fences(&[self.fence], true, u64::MAX) {
+                // A failed wait doesn't cancel the submission. Drain it before
+                // the caller can unmap, overwrite or free a referenced buffer.
+                dev.device.queue_wait_idle(dev.queue).map_err(|idle| {
+                    VulkanError::Vulkan(format!("wait_for_fences: {e}; queue_wait_idle: {idle}"))
+                })?;
+                return Err(VulkanError::Vulkan(format!("wait_for_fences: {e}")));
+            }
         }
         for mut old in self
             .workspace

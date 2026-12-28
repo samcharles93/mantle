@@ -1,7 +1,5 @@
 #version 450
-#extension GL_KHR_shader_subgroup_arithmetic : enable
-
-// Subgroup-collaborative BF16 GEMV: 4 rows per workgroup (128 threads).
+// Portable BF16 GEMV: four logical 32-lane rows, independent of subgroup layout.
 // Packed BF16 weights: 2 BF16 values per uint (low 16 bits = even col, high 16 bits = odd col).
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -75,22 +73,17 @@ void main() {
         sum += w0 * x[params.cols - 1u];
     }
 
-    float total = sum;
-    if (gl_SubgroupSize == 32u) {
-        total = subgroupAdd(sum);
-    } else {
-        s_partial[sg][lane] = sum;
-        barrier();
-        for (uint s = 16u; s > 0u; s >>= 1u) {
-            if (lane < s) {
-                s_partial[sg][lane] += s_partial[sg][lane + s];
-            }
-            barrier();
+    s_partial[sg][lane] = sum;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+            s_partial[sg][lane] += s_partial[sg][lane + s];
         }
-        total = s_partial[sg][0];
+        barrier();
     }
 
     if (valid && lane == 0u) {
+        float total = s_partial[sg][0];
         if (params.accumulate != 0u) {
             dst[row] += total;
         } else {

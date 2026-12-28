@@ -386,6 +386,7 @@ dependencies = [
  "mantle-ops",
  "mantle-testkit",
  "mcf",
+ "serde_json",
 ]
 
 [[package]]

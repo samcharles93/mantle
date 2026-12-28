@@ -25,11 +25,29 @@ pub struct CoopMatrixShape {
     pub k: u32,
 }
 
+/// Limits for requiring a specific subgroup size in a compute shader stage.
+#[derive(Clone, Copy, Debug)]
+pub struct ComputeSubgroupSizes {
+    pub min: u32,
+    pub max: u32,
+    pub max_workgroup_subgroups: u32,
+}
+
+impl ComputeSubgroupSizes {
+    pub fn supports(self, size: u32, invocations: u32) -> bool {
+        size.is_power_of_two()
+            && invocations > 0
+            && (self.min..=self.max).contains(&size)
+            && invocations.div_ceil(size) <= self.max_workgroup_subgroups
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DeviceCaps {
     pub api_version: (u32, u32, u32),
     pub subgroup_size: u32,
     pub subgroup_arithmetic: bool,
+    pub subgroup_size_control: Option<ComputeSubgroupSizes>,
     pub integer_dot_product: bool,
     pub storage_16bit: bool,
     pub storage_8bit: bool,
@@ -43,6 +61,7 @@ pub struct DeviceCaps {
     pub coop_matrix_f16: Option<CoopMatrixShape>,
     pub min_storage_buffer_offset_alignment: u64,
     pub max_workgroup_count: [u32; 3],
+    pub max_storage_buffer_range: u32,
     pub max_workgroup_invocations: u32,
     pub timestamp_period_ns: f32,
     pub timestamp_valid_bits: u32,
@@ -144,10 +163,16 @@ impl VulkanDevice {
         let has_8bit_storage = has_ext(vk::KHR_8BIT_STORAGE_NAME);
         let has_f16_i8 = has_ext(vk::KHR_SHADER_FLOAT16_INT8_NAME);
         let has_coop_mat = has_ext(ash::khr::cooperative_matrix::NAME);
+        let has_size_control =
+            device_api >= vk::API_VERSION_1_3 || has_ext(vk::EXT_SUBGROUP_SIZE_CONTROL_NAME);
 
         // Query subgroup properties and features via PhysicalDeviceProperties2 / Features2.
         let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut size_props = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup_props);
+        if has_size_control {
+            props2 = props2.push_next(&mut size_props);
+        }
         unsafe { instance.get_physical_device_properties2(physical_device, &mut props2) };
 
         let mut f_int_dot = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
@@ -156,8 +181,12 @@ impl VulkanDevice {
         let mut f_f16_i8 = vk::PhysicalDeviceShaderFloat16Int8Features::default();
         let mut f_coop = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
         let mut f_mem_model = vk::PhysicalDeviceVulkanMemoryModelFeatures::default();
+        let mut f_size = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
 
         let mut features2 = vk::PhysicalDeviceFeatures2::default();
+        if has_size_control {
+            features2 = features2.push_next(&mut f_size);
+        }
         if has_int_dot {
             features2 = features2.push_next(&mut f_int_dot);
         }
@@ -193,8 +222,21 @@ impl VulkanDevice {
             && vulkan_memory_model
             && float16
             && storage_16bit;
+        let subgroup_size_control = (has_size_control
+            && f_size.subgroup_size_control == vk::TRUE
+            && size_props
+                .required_subgroup_size_stages
+                .contains(vk::ShaderStageFlags::COMPUTE))
+        .then_some(ComputeSubgroupSizes {
+            min: size_props.min_subgroup_size,
+            max: size_props.max_subgroup_size,
+            max_workgroup_subgroups: size_props.max_compute_workgroup_subgroups,
+        });
 
         let mut enabled_exts: Vec<*const std::ffi::c_char> = Vec::new();
+        if subgroup_size_control.is_some() && device_api < vk::API_VERSION_1_3 {
+            enabled_exts.push(vk::EXT_SUBGROUP_SIZE_CONTROL_NAME.as_ptr());
+        }
         if has_push_desc {
             enabled_exts.push(ash::khr::push_descriptor::NAME.as_ptr());
         }
@@ -250,6 +292,11 @@ impl VulkanDevice {
             .enabled_extension_names(&enabled_exts)
             .enabled_features(&en_features);
 
+        let mut en_size =
+            vk::PhysicalDeviceSubgroupSizeControlFeatures::default().subgroup_size_control(true);
+        if subgroup_size_control.is_some() {
+            device_info = device_info.push_next(&mut en_size);
+        }
         if integer_dot_product {
             device_info = device_info.push_next(&mut en_int_dot);
         }
@@ -320,6 +367,7 @@ impl VulkanDevice {
             api_version,
             subgroup_size: subgroup_props.subgroup_size,
             subgroup_arithmetic,
+            subgroup_size_control,
             integer_dot_product,
             storage_16bit,
             storage_8bit,
@@ -336,6 +384,7 @@ impl VulkanDevice {
                 .min_storage_buffer_offset_alignment
                 .max(16),
             max_workgroup_count: props.limits.max_compute_work_group_count,
+            max_storage_buffer_range: props.limits.max_storage_buffer_range,
             max_workgroup_invocations: props.limits.max_compute_work_group_invocations,
             timestamp_period_ns: props.limits.timestamp_period,
             timestamp_valid_bits: qfam_props.timestamp_valid_bits,
@@ -495,4 +544,24 @@ fn probe_coop_matrix(
         }
     }
     (best_bf16, best_f16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ComputeSubgroupSizes;
+
+    #[test]
+    fn required_compute_subgroup_checks_range_and_workgroup_capacity() {
+        let sizes = ComputeSubgroupSizes {
+            min: 32,
+            max: 64,
+            max_workgroup_subgroups: 4,
+        };
+        for size in [0, 16, 48, 128] {
+            assert!(!sizes.supports(size, 64));
+        }
+        assert!(sizes.supports(32, 128));
+        assert!(!sizes.supports(32, 129));
+        assert!(sizes.supports(64, 129));
+    }
 }

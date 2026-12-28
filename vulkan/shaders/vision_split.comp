@@ -1,0 +1,17 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Params { uint count; uint cols; } p;
+layout(std430, binding = 0) readonly buffer Qkv { float x[]; };
+layout(std430, binding = 1) writeonly buffer Query { float q[]; };
+layout(std430, binding = 2) writeonly buffer Key { float k[]; };
+layout(std430, binding = 3) writeonly buffer Value { float v[]; };
+
+void main() {
+    uint i = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 128u + gl_LocalInvocationID.x;
+    if (i >= p.count) return;
+    uint base = (i / p.cols) * 3u * p.cols + i % p.cols;
+    q[i] = x[base];
+    k[i] = x[base + p.cols];
+    v[i] = x[base + 2u*p.cols];
+}

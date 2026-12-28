@@ -9,6 +9,7 @@ pub mod context;
 pub mod error;
 pub mod memory;
 pub mod model;
+mod moe;
 pub mod ops;
 pub mod pipeline;
 pub mod profile;
@@ -418,7 +419,8 @@ mod tests {
         let Ok(dev) = VulkanDevice::new() else {
             return;
         };
-        let mut staging = StagingBuffer::new(&dev, 64 * 1024).expect("small staging");
+        let mut transfers = memory::ModelTransfers::new(&dev, 64 * 1024).expect("transfers");
+        let staging = transfers.staging(&dev).expect("small staging");
         let mut cmd = CommandRecorder::new(&dev, false).expect("cmd");
         let total = 180 * 1024;
         let payload: Vec<u8> = (0..total).map(|i| ((i * 131 + 17) & 0xFF) as u8).collect();
@@ -436,10 +438,10 @@ mod tests {
 
         // Cross staging boundaries both between rows and within one row.
         for (stride, width, count) in [(4097, 4091, 11), (20_000, 18_000, 2)] {
-            let mut rows = vec![vec![0.0; width]; count];
+            let mut rows = vec![vec![0.0f32; width]; count];
             cmd.begin(&dev).unwrap();
-            staging
-                .readback_rows(&dev, &mut cmd, dst_buf.as_slice(), stride, &mut rows)
+            transfers
+                .readback_logits(&dev, &mut cmd, &dst_buf, stride, &mut rows)
                 .expect("strided readback");
             for (i, row) in rows.iter().enumerate() {
                 let start = i * stride * size_of::<f32>();
@@ -452,7 +454,7 @@ mod tests {
 
         dst_buf.destroy(&dev);
         cmd.destroy(&dev);
-        staging.destroy(&dev);
+        transfers.destroy(&dev);
     }
 
     #[test]

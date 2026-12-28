@@ -8,6 +8,24 @@ use ash::vk;
 use crate::context::VulkanDevice;
 use crate::error::VulkanError;
 
+/// A non-native size that the enabled compute stage can require for this workgroup.
+#[derive(Clone, Copy)]
+pub(crate) struct RequiredSubgroupSize(u32);
+
+impl RequiredSubgroupSize {
+    pub(crate) fn new(dev: &VulkanDevice, size: u32, invocations: u32) -> Option<Self> {
+        let caps = dev.caps();
+        (size != caps.subgroup_size
+            && invocations <= caps.max_workgroup_invocations
+            && caps.subgroup_size_control?.supports(size, invocations))
+        .then_some(Self(size))
+    }
+
+    pub(crate) fn get(self) -> u32 {
+        self.0
+    }
+}
+
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -63,6 +81,16 @@ impl ComputePipeline {
         spv: &[u8],
         bindings: usize,
         push_size: usize,
+    ) -> Result<Self, VulkanError> {
+        Self::build_with_subgroup(dev, spv, bindings, push_size, None)
+    }
+
+    fn build_with_subgroup(
+        dev: &VulkanDevice,
+        spv: &[u8],
+        bindings: usize,
+        push_size: usize,
+        required_subgroup: Option<RequiredSubgroupSize>,
     ) -> Result<Self, VulkanError> {
         let binding_defs: Vec<vk::DescriptorSetLayoutBinding<'_>> = (0..bindings)
             .map(|i| {
@@ -121,10 +149,15 @@ impl ComputePipeline {
             }
         };
 
-        let stage = vk::PipelineShaderStageCreateInfo::default()
+        let mut stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(shader_module)
             .name(c"main");
+        let mut subgroup = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default();
+        if let Some(size) = required_subgroup {
+            subgroup.required_subgroup_size = size.get();
+            stage = stage.push_next(&mut subgroup);
+        }
         let cp_info = [vk::ComputePipelineCreateInfo::default()
             .stage(stage)
             .layout(layout)];
@@ -188,7 +221,20 @@ impl PipelineRegistry {
         bindings: usize,
         push_size: usize,
     ) -> Result<(), VulkanError> {
-        let pipe = ComputePipeline::build(dev, spv, bindings, push_size)?;
+        self.register_with_subgroup(dev, name, spv, bindings, push_size, None)
+    }
+
+    pub(crate) fn register_with_subgroup(
+        &mut self,
+        dev: &VulkanDevice,
+        name: &'static str,
+        spv: &[u8],
+        bindings: usize,
+        push_size: usize,
+        required_subgroup: Option<RequiredSubgroupSize>,
+    ) -> Result<(), VulkanError> {
+        let pipe =
+            ComputePipeline::build_with_subgroup(dev, spv, bindings, push_size, required_subgroup)?;
         if let Some(old) = self.pipelines.insert(name, pipe) {
             old.destroy(dev);
         }

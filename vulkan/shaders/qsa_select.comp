@@ -1,0 +1,47 @@
+#version 450
+
+// One group finds the kth score by radix search over nonnegative f32s.
+// Equal scores retain the earliest blocks; output is chronological.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Params { uint complete; uint keep; } p;
+layout(std430, binding = 0) readonly buffer Scores { uint scores[]; };
+layout(std430, binding = 1) writeonly buffer Selected { uint selected[]; };
+shared uint counts[128];
+
+uint at_least(uint cutoff) {
+    uint lane = gl_LocalInvocationID.x;
+    uint n = 0u;
+    for (uint i = lane; i < p.complete; i += 128u) {
+        n += uint(scores[i] >= cutoff);
+    }
+    counts[lane] = n;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (lane < s) counts[lane] += counts[lane + s];
+        barrier();
+    }
+    n = counts[0];
+    barrier();
+    return n;
+}
+
+void main() {
+    uint cutoff = 0u;
+    for (uint bit = 1u << 30u; bit != 0u; bit >>= 1u) {
+        uint candidate = cutoff | bit;
+        if (at_least(candidate) >= p.keep) cutoff = candidate;
+    }
+    uint ties = p.keep - at_least(cutoff + 1u);
+    if (gl_LocalInvocationID.x == 0u) {
+        uint dst = 0u;
+        for (uint i = 0u; i < p.complete && dst < p.keep; ++i) {
+            uint score = scores[i];
+            if (score > cutoff || (score == cutoff && ties != 0u)) {
+                selected[dst++] = i;
+                if (score == cutoff) --ties;
+            }
+        }
+        // If the query is in an incomplete block its tail is always kept.
+        selected[p.keep] = p.complete;
+    }
+}

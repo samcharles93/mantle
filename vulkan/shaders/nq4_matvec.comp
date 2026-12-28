@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 #ifdef MANTLE_DOT_PRODUCT
 #extension GL_EXT_integer_dot_product : enable
 #endif
@@ -13,7 +14,11 @@ layout(push_constant) uniform Params {
     uint groups_per_row;
     uint group_blocks;
     uint data_off_u32;
+#ifdef MANTLE_GATE_UP
+    uint act_type;
+#else
     uint accumulate;
+#endif
 } params;
 
 layout(std430, binding = 0) readonly buffer Weights {
@@ -32,7 +37,14 @@ layout(std430, binding = 3) buffer Output {
     float dst[];
 };
 
-shared float s_partial[4][32];
+#ifdef MANTLE_GATE_UP
+#include "gate_act.glsl"
+layout(std430, binding = 4) readonly buffer Up { uint up[]; };
+#define Sum vec2
+#else
+#define Sum float
+#endif
+shared Sum s_partial[4][32];
 
 const int NQ4_LEVELS[16] = int[16](
     -127, -104, -83, -65, -49, -35, -22, -10,
@@ -97,7 +109,7 @@ void main() {
     uint lane_blk = lane >> 2u;
     uint lane_word = lane & 3u;
 
-    float sum = 0.0;
+    Sum sum = Sum(0.0);
     for (uint b0 = 0u; b0 < bpr; b0 += 8u) {
         uint b = b0 + lane_blk;
         if (b < bpr) {
@@ -107,7 +119,14 @@ void main() {
             uint x0 = xq[qbase];
             uint x1 = xq[qbase + 1u];
             int idot = dot8_nq4_i8(packed, x0, x1);
+#ifdef MANTLE_GATE_UP
+            uint g = row_scale_base + b / params.group_blocks;
+            float us = uintBitsToFloat((up[g >> 1u] >> ((g & 1u) * 16u)) << 16u);
+            int udot = dot8_nq4_i8(up[row_data_u32 + b * 4u + lane_word], x0, x1);
+            sum += vec2(idot, udot) * vec2(ws, us) * xs[b];
+#else
             sum += float(idot) * ws * xs[b];
+#endif
         }
     }
 
@@ -121,11 +140,15 @@ void main() {
     }
 
     if (valid && lane == 0u) {
-        float total = s_partial[sg][0];
+        Sum total = s_partial[sg][0];
+#ifdef MANTLE_GATE_UP
+        dst[row] = gate_act(total.x, total.y, params.act_type);
+#else
         if (params.accumulate != 0u) {
             dst[row] += total;
         } else {
             dst[row] = total;
         }
+#endif
     }
 }

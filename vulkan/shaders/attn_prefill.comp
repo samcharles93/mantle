@@ -1,8 +1,9 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
 
 // Batched causal GQA online-softmax prefill attention over KV cache.
-// One 32-thread subgroup per (batch_row, q_head). Supports head_dim <= 512.
+// One 32-thread workgroup per (batch_row, q_head). Supports head_dim <= 512.
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
@@ -88,6 +89,32 @@ void main() {
         : 0u;
 
     uint q_base = (b * params.n_heads + qh) * hd;
+
+    // A single (possibly partial) subgroup covers all 32 columns. Only active
+    // invocations participate in the reduction, including on native Wave64.
+    if (hd == 32u && gl_NumSubgroups == 1u) {
+        uint col = kv_head_off + tid;
+        float query = q[q_base + tid];
+        float acc = 0.0;
+        float m = -3.402823466e+38;
+        float l = 0.0;
+        for (uint p = start_pos; p < end_pos; p++) {
+            uint slot = p % params.ring_len;
+            float key = read_kv(true, slot, kv_stride, col);
+            float score = subgroupAdd(query * key) * params.attn_scale;
+            if (params.softcap > 0.0) {
+                score = tanh(clamp(score / params.softcap, -20.0, 20.0)) * params.softcap;
+            }
+            float new_m = max(m, score);
+            float alpha = (l > 0.0) ? exp(m - new_m) : 0.0;
+            float beta = exp(score - new_m);
+            l = l * alpha + beta;
+            m = new_m;
+            acc = acc * alpha + beta * read_kv(false, slot, kv_stride, col);
+        }
+        dst[q_base + tid] = acc * ((l > 0.0) ? (1.0 / l) : 0.0);
+        return;
+    }
 
     if (params.is_q8 == 0u && hd == 128u && gl_SubgroupSize == 32u) {
         uint d = tid * 4u;

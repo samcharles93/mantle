@@ -11,6 +11,7 @@ layout(push_constant) uniform Params {
     uint cols;
     float eps;
     float res_scale;
+    uint round_bf16;
 } params;
 
 layout(std430, binding = 0) buffer Residual {
@@ -31,6 +32,14 @@ layout(std430, binding = 3) writeonly buffer Output {
 
 shared float s_sum[256];
 
+float activation(float x) {
+    if (params.round_bf16 == 0u) {
+        return x;
+    }
+    uint bits = floatBitsToUint(x);
+    return uintBitsToFloat((bits + 0x7FFFu + ((bits >> 16u) & 1u)) & 0xFFFF0000u);
+}
+
 void main() {
     uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     if (row >= params.rows) {
@@ -41,7 +50,7 @@ void main() {
 
     float sum_sq = 0.0;
     for (uint i = tid; i < params.cols; i += 256u) {
-        float v = residual[base + i] + delta[base + i] * params.res_scale;
+        float v = activation(residual[base + i] + delta[base + i] * params.res_scale);
         residual[base + i] = v;
         sum_sq += v * v;
     }
@@ -57,6 +66,6 @@ void main() {
 
     float scale = inversesqrt(s_sum[0] / float(params.cols) + params.eps);
     for (uint i = tid; i < params.cols; i += 256u) {
-        dst[base + i] = residual[base + i] * scale * w[i];
+        dst[base + i] = activation(residual[base + i] * scale * w[i]);
     }
 }

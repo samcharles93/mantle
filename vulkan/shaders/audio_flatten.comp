@@ -1,0 +1,13 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Params { uint count; uint height; uint width; uint channels; } p;
+layout(std430, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, binding = 1) writeonly buffer Output { float y[]; };
+
+void main() {
+    uint i = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 128u + gl_LocalInvocationID.x;
+    if (i >= p.count) return;
+    uint pixel = i / p.channels;
+    y[((pixel % p.width) * p.channels + i % p.channels) * p.height + pixel / p.width] = x[i];
+}

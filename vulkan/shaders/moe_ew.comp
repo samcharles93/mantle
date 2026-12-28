@@ -1,0 +1,85 @@
+#version 450
+
+// Routed-expert elementwise stages.
+//   op 0: gated activation. `layout_` 0 reads an interleaved [rows, 2*width]
+//         gate/up block from `a`, 1 a halves block, 2 reads gate from `a` and
+//         up from the table binding. `kind` 0 is silu(gate) * up, 1 is the
+//         softcapped SwiGLU.
+//   op 1: gather rows `a[table[j]]` into dst row j.
+//   op 2: scatter-add dst[table[j]] += weight[j] * a[j], with the weights
+//         stored as f32 bits after the `n_rows` token ids.
+// The table holds u32 words so token ids and weights share one binding.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint count;
+    uint op;
+    uint width;
+    uint table_off;
+    uint n_rows;
+    uint layout_;
+    uint kind;
+    float gate_cap;
+    float up_cap;
+} params;
+
+layout(std430, binding = 0) readonly buffer BufA {
+    float a[];
+};
+
+layout(std430, binding = 1) readonly buffer BufTable {
+    uint table[];
+};
+
+layout(std430, binding = 2) buffer BufDst {
+    float dst[];
+};
+
+float safe_tanh(float x) {
+    return tanh(clamp(x, -20.0, 20.0));
+}
+
+float sigmoid(float x) {
+    return 1.0 / (1.0 + exp(-x));
+}
+
+void main() {
+    uint i = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u + gl_LocalInvocationID.x;
+    if (i >= params.count) {
+        return;
+    }
+    uint w = params.width;
+    uint row = i / w;
+    uint col = i % w;
+
+    if (params.op == 0u) {
+        float g;
+        float u;
+        if (params.layout_ == 0u) {
+            uint base = row * 2u * w + 2u * col;
+            g = a[base];
+            u = a[base + 1u];
+        } else if (params.layout_ == 1u) {
+            uint base = row * 2u * w + col;
+            g = a[base];
+            u = a[base + w];
+        } else {
+            g = a[i];
+            u = uintBitsToFloat(table[params.table_off + i]);
+        }
+        if (params.kind == 0u) {
+            dst[i] = (g / (1.0 + exp(-g))) * u;
+        } else {
+            float cg = params.gate_cap * safe_tanh(g / params.gate_cap);
+            float cu = params.up_cap * safe_tanh(u / params.up_cap);
+            dst[i] = cg * sigmoid(g) * cu;
+        }
+    } else if (params.op == 1u) {
+        dst[i] = a[table[params.table_off + row] * w + col];
+    } else if (params.op == 2u) {
+        uint tok = table[params.table_off + row];
+        float weight = uintBitsToFloat(table[params.table_off + params.n_rows + row]);
+        dst[tok * w + col] += weight * a[i];
+    }
+}
