@@ -2911,6 +2911,7 @@ pub(crate) mod tests {
             verify_key: None,
             mtp: false,
             mtp_steps: None,
+            draft_verify_rollback: crate::DraftVerifyRollbackArg::Auto,
             draft_model: None,
             draft_tokens: 0,
             draft_confidence: 0.0,

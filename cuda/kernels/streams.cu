@@ -1573,6 +1573,53 @@ static int launch_stream_mix_up_reduce_quant_table(
         streams));
 }
 
+template <bool WRITE_SNAPS = false>
+__global__ void causal_conv_dilated_f32_kernel(
+    const float* __restrict__ in,
+    const float* __restrict__ weight,
+    float* __restrict__ state,
+    float* __restrict__ out,
+    float* __restrict__ state_snaps,
+    int channels,
+    int klen,
+    int dilation,
+    int n_rows) {
+    size_t c = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= (size_t)channels) return;
+
+    const int history = (klen - 1) * dilation;
+    const float* taps = weight + c * (size_t)klen;
+    for (int t = 0; t < n_rows; ++t) {
+        float sum = 0.0f;
+        for (int j = 0; j < klen; ++j) {
+            int back = (klen - 1 - j) * dilation;
+            int s = t - back;
+            float sample = (s >= 0)
+                ? in[(size_t)s * (size_t)channels + c]
+                : state[(size_t)(history + s) * (size_t)channels + c];
+            sum += taps[j] * sample;
+        }
+        out[(size_t)t * (size_t)channels + c] = sum;
+        if constexpr (WRITE_SNAPS) {
+            if (history > 0) {
+                float* snap_t = state_snaps + (size_t)t * (size_t)history * (size_t)channels;
+                for (int row = 0; row < history; ++row) {
+                    int s = (t + 1) + row - history;
+                    snap_t[(size_t)row * (size_t)channels + c] = (s < 0)
+                        ? state[(size_t)(row + (t + 1)) * (size_t)channels + c]
+                        : in[(size_t)s * (size_t)channels + c];
+                }
+            }
+        }
+    }
+    for (int row = 0; row < history; ++row) {
+        int s = n_rows + row - history;
+        state[(size_t)row * (size_t)channels + c] = (s < 0)
+            ? state[(size_t)(row + n_rows) * (size_t)channels + c]
+            : in[(size_t)s * (size_t)channels + c];
+    }
+}
+
 extern "C" {
 
 __global__ void repeat_streams_f32_kernel(
@@ -1716,40 +1763,6 @@ __global__ void ngram_gate_value_f32_kernel(
     __syncthreads();
     for (int i = tid; i < hidden; i += blockDim.x) {
         gs[i] = gate_weight * vs[i];
-    }
-}
-
-__global__ void causal_conv_dilated_f32_kernel(
-    const float* __restrict__ in,
-    const float* __restrict__ weight,
-    float* __restrict__ state,
-    float* __restrict__ out,
-    int channels,
-    int klen,
-    int dilation,
-    int n_rows) {
-    size_t c = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= (size_t)channels) return;
-
-    const int history = (klen - 1) * dilation;
-    const float* taps = weight + c * (size_t)klen;
-    for (int t = 0; t < n_rows; ++t) {
-        float sum = 0.0f;
-        for (int j = 0; j < klen; ++j) {
-            int back = (klen - 1 - j) * dilation;
-            int s = t - back;
-            float sample = (s >= 0)
-                ? in[(size_t)s * (size_t)channels + c]
-                : state[(size_t)(history + s) * (size_t)channels + c];
-            sum += taps[j] * sample;
-        }
-        out[(size_t)t * (size_t)channels + c] = sum;
-    }
-    for (int row = 0; row < history; ++row) {
-        int s = n_rows + row - history;
-        state[(size_t)row * (size_t)channels + c] = (s < 0)
-            ? state[(size_t)(row + n_rows) * (size_t)channels + c]
-            : in[(size_t)s * (size_t)channels + c];
     }
 }
 
@@ -2414,8 +2427,30 @@ int mantleCudaCausalConvDilatedStepF32(
     }
     int block = 256;
     int grid = (channels + block - 1) / block;
-    causal_conv_dilated_f32_kernel<<<grid, block, 0, stream>>>(
-        in, weight, state, out, channels, klen, dilation, n_rows);
+    causal_conv_dilated_f32_kernel<false><<<grid, block, 0, stream>>>(
+        in, weight, state, out, nullptr, channels, klen, dilation, n_rows);
+    return cudaGetLastError();
+}
+
+int mantleCudaCausalConvDilatedStepSnapsF32(
+    const float* in,
+    const float* weight,
+    float* state,
+    float* out,
+    float* state_snaps,
+    int channels,
+    int klen,
+    int dilation,
+    int n_rows,
+    cudaStream_t stream) {
+    if (!in || !weight || !state || !out || (klen > 1 && !state_snaps)
+        || channels <= 0 || klen <= 0 || dilation <= 0 || n_rows <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    int block = 256;
+    int grid = (channels + block - 1) / block;
+    causal_conv_dilated_f32_kernel<true><<<grid, block, 0, stream>>>(
+        in, weight, state, out, state_snaps, channels, klen, dilation, n_rows);
     return cudaGetLastError();
 }
 

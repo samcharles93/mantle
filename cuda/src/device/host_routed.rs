@@ -399,6 +399,25 @@ impl HostExpertPool {
     }
 }
 
+fn seed_hot_set_if_needed(
+    cuda: &Cuda,
+    block: &MoELayer,
+    hidden: usize,
+    pool: &mut HostExpertPool,
+) -> Result<bool, DeviceError> {
+    if !pool.table.is_hot() {
+        pool.tracker.clear_resident();
+        if !pool.tracker.ema_seeded {
+            pool.tracker.seed_from_counts(&pool.counts);
+        }
+        let hot = pool.tracker.select_hot();
+        if !hot.is_empty() {
+            upload_hot_set(cuda, block, hidden, pool, &hot, false)?;
+        }
+    }
+    Ok(pool.table.is_hot())
+}
+
 fn upload_hot_set(
     cuda: &Cuda,
     block: &MoELayer,
@@ -938,17 +957,7 @@ impl HostRoutedFfn {
         let pool = pool.as_mut().expect("pooled run requires a pool");
         let top_k = block.top_k;
         let experts = block.experts.len();
-        if !pool.table.is_hot() {
-            pool.tracker.clear_resident();
-            if !pool.tracker.ema_seeded {
-                pool.tracker.seed_from_counts(&pool.counts);
-            }
-            let hot = pool.tracker.select_hot();
-            if !hot.is_empty() {
-                upload_hot_set(cuda, block, hidden, pool, &hot, false)?;
-            }
-        }
-        let run_gpu = pool.table.is_hot();
+        let run_gpu = seed_hot_set_if_needed(cuda, block, hidden, pool)?;
         let d2h_enq = host_moe::scope(host_moe::Phase::D2hEnqueue);
         norm.download_f32_into_pinned(cuda, pinned_in, hidden)?;
         let blas_opt = shared_ctx.map(|(blas, _)| blas);
@@ -1178,7 +1187,15 @@ impl HostRoutedFfn {
         if self.pool.is_none() {
             return self.run_batch_with_shared(gemm, moe_scratch, norm, proj, n);
         }
-        let is_hot = self.pool.as_ref().is_some_and(|p| p.table.is_hot());
+        let mut is_hot = self.pool.as_ref().is_some_and(|p| p.table.is_hot());
+        // Seed the hot expert pool before the first small non-stream batch
+        // (such as `--mtp` or `--lookup` verification after a multi-token
+        // prefill), because speculative rollback no longer routes `keep == 1`
+        // through single-token `HostRoutedFfn::run`.
+        if !stream && !is_hot && n <= SMALL_BATCH_DIRECT_MAX {
+            let pool = self.pool.as_mut().expect("pool checked");
+            is_hot = seed_hot_set_if_needed(gemm.cuda, &self.block, self.hidden, pool)?;
+        }
         // Serve small hot-pool batches (`n <= SMALL_BATCH_DIRECT_MAX`, e.g.
         // `--mtp` / `--lookup` verify and partial-accept replays) from the
         // resident pool without evicting it. Larger non-stream batches keep

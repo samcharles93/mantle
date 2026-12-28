@@ -870,7 +870,6 @@ impl DeviceModel {
                                 ring: false,
                                 qsa_tail,
                                 qsa_blocks,
-                                qsa_replay: None,
                             }));
                         } else {
                             kv.push(allocate_kv(
@@ -1020,6 +1019,9 @@ impl DeviceModel {
             batch_decode: None,
             verify_block: None,
             verify_device_state: None,
+            hybrid_rollback: None,
+            verify_rollback_policy: options.draft_verify_rollback,
+            last_verify_rollback_mode: VerifyRollbackMode::None,
             ring_saved: Vec::new(),
             step_meta,
             embedding,
@@ -1374,7 +1376,6 @@ pub(super) fn allocate_kv(
         ring: cache_len < max_context,
         qsa_tail,
         qsa_blocks,
-        qsa_replay: None,
     }))
 }
 
@@ -1719,7 +1720,6 @@ pub(super) fn upload_layer_inner(
                 conv_dim: 2 * dn.key_dim + dn.value_dim,
                 conv_klen: dn.conv.cols,
                 output_gate: dn.output_gate,
-                replay: None,
             }),
             mamba: None,
             ngram_embed,

@@ -849,7 +849,8 @@ impl DeviceModel {
         self.checkpoints.clear();
         self.verify_block = None;
         self.verify_device_state = None;
-        self.disarm_hybrid_replay();
+        self.disarm_hybrid_rollback();
+        self.last_verify_rollback_mode = VerifyRollbackMode::None;
         for layer in &mut self.layers {
             if let Some(conv) = &mut layer.short_conv {
                 scale_f32_in_place(&self.cuda, &mut conv.state, 0.0)?;
@@ -957,10 +958,51 @@ impl DeviceModel {
             && self.kv.iter().flatten().all(|c| !c.ring)
     }
 
+    /// Device bytes required to allocate `VerifyDeviceState` across all layers.
+    pub(super) fn verify_device_state_bytes(&self) -> usize {
+        let mut bytes = 0usize;
+        for layer in &self.layers {
+            if let Some(conv) = &layer.short_conv {
+                bytes = bytes.saturating_add(conv.state.byte_len());
+            }
+            if let Some(dn) = &layer.delta_net {
+                bytes = bytes
+                    .saturating_add(dn.conv_state.byte_len())
+                    .saturating_add(dn.recurrent_state.byte_len());
+            }
+            if let Some(m) = &layer.mamba {
+                bytes = bytes
+                    .saturating_add(m.conv_state.byte_len())
+                    .saturating_add(m.ssm_state.byte_len());
+            }
+            if let Some(ngram) = &layer.ngram_embed {
+                bytes = bytes.saturating_add(ngram.conv_state.byte_len());
+            }
+        }
+        for cache in self.kv.iter().flatten() {
+            if let Some(tail) = &cache.qsa_tail {
+                bytes = bytes.saturating_add(tail.byte_len());
+            }
+        }
+        bytes
+    }
+
     /// Saves recurrent, ngram, and QSA-tail state into reusable device buffers
     /// via async D2D copies (no host allocation, no PCIe D2H, no stream sync).
     pub(super) fn save_verify_device_state(&mut self) -> Result<(), DeviceError> {
         if self.verify_device_state.is_none() {
+            let needed = self.verify_device_state_bytes();
+            let (free, _) = self.cuda.mem_info()?;
+            if free < needed.saturating_add(PREFILL_WORKSPACE_HEADROOM) {
+                return Err(CudaError::invalid(
+                    "verify_device_state",
+                    format!(
+                        "insufficient free VRAM for verify checkpoint ({free} B < {} B)",
+                        needed.saturating_add(PREFILL_WORKSPACE_HEADROOM)
+                    ),
+                )
+                .into());
+            }
             let mut short_conv = Vec::new();
             let mut delta_net = Vec::new();
             let mut mamba = Vec::new();
@@ -1018,6 +1060,10 @@ impl DeviceModel {
                 ngram_embed,
                 qsa_tail,
             });
+            if let Err(err) = super::ensure_prefill_headroom(&self.cuda) {
+                self.verify_device_state = None;
+                return Err(err.into());
+            }
         }
         let state = self
             .verify_device_state
@@ -1097,7 +1143,14 @@ impl DeviceModel {
 
     /// Restores recurrent, ngram, and QSA-tail state from the device-resident
     /// verify checkpoint via async D2D copies.
-    pub(super) fn restore_verify_device_state(&mut self) -> Result<usize, DeviceError> {
+    ///
+    /// When `specache_rewind_pos` is `Some(pos)`, SpeCache layers rewind to
+    /// `pos` instead of `state.pos` so accepted verify rows stay intact when
+    /// hybrid replay or snapshot rollback skips attention replay.
+    pub(super) fn restore_verify_device_state(
+        &mut self,
+        specache_rewind_pos: Option<usize>,
+    ) -> Result<usize, DeviceError> {
         let state = self
             .verify_device_state
             .take()
@@ -1169,7 +1222,8 @@ impl DeviceModel {
                 }
             }
             if let Some(sc) = self.specache.as_deref_mut() {
-                rewind_specache_layers(&self.cuda, &mut self.kv, sc, state.pos)?;
+                let target = specache_rewind_pos.unwrap_or(state.pos);
+                rewind_specache_layers(&self.cuda, &mut self.kv, sc, target)?;
             }
             self.pos = state.pos;
             self.rope_delta = state.rope_delta;
@@ -1287,6 +1341,8 @@ impl DeviceModel {
         &mut self,
         ckpt: &DeviceCheckpoint,
     ) -> Result<usize, DeviceError> {
+        self.verify_block = None;
+        self.disarm_hybrid_rollback();
         for (i, state) in &ckpt.short_conv {
             if let Some(conv) = &mut self.layers[*i].short_conv {
                 conv.state.upload_bytes_at(&self.cuda, 0, state)?;
@@ -1357,6 +1413,8 @@ impl DeviceModel {
     /// them would let a later rewind, once a ring cache has wrapped, restore
     /// ring KV from that continuation instead of the current one.
     pub(super) fn rewind_kv_only(&mut self, pos: usize) {
+        self.verify_block = None;
+        self.disarm_hybrid_rollback();
         if let Some(sc) = self.specache.as_deref_mut()
             && let Err(err) = rewind_specache_layers(&self.cuda, &mut self.kv, sc, pos)
         {
@@ -1534,7 +1592,7 @@ impl DeviceModel {
         self.checkpoints.clear();
         self.verify_block = None;
         self.verify_device_state = None;
-        self.disarm_hybrid_replay();
+        self.disarm_hybrid_rollback();
         self.graphs.invalidate_state_graphs();
         Ok(delta)
     }

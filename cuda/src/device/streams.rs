@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use mantle_engine::runtime::{HeadInput, Instance, NgramEmbedding, Residual, StreamMixer};
 
 use super::engram_cache::EngramTier;
-use super::prefill::{Gemm, GemmScratch};
+use super::prefill::{Gemm, GemmScratch, NgramBufs, NgramRollback};
 use super::{
     Blas, Cuda, DeviceBuffer, DeviceError, DeviceFfn, DeviceKv, DeviceLayer, DeviceSequenceState,
     GraphCache, Int8Decode, PhaseScope, Resident, Scratch, SegmentGraphKey, SpecacheShared,
@@ -20,13 +20,13 @@ use crate::nvtx::{self, nvtx_range};
 use crate::profile::{Cost, Op, span};
 use crate::{
     CudaError, QuantTarget, causal_conv_dilated_batch, causal_conv_dilated_batch_ptrs,
-    ngram_gate_value_rows, ngram_residual_silu_add, repeat_streams, rmsnorm_grouped_rows,
-    rmsnorm_grouped_rows_quant, rmsnorm_grouped_rows_quant_inject, scale_f32_in_place,
-    stream_inject_weights_rows, stream_mix_activation_rows, stream_mix_activation_rows_quant,
-    stream_mix_down_batch_k_split, stream_mix_down_batch_mma_prefused,
-    stream_mix_down_inject_batch_mma, stream_mix_down_inject_dp4a,
-    stream_mix_down_inject_table_dp4a, stream_mix_reduce_rows, stream_mix_reduce_rows_quant,
-    stream_mix_up_reduce_batch_mma, stream_mix_up_reduce_quant_dp4a,
+    causal_conv_dilated_batch_snaps, ngram_gate_value_rows, ngram_residual_silu_add,
+    repeat_streams, rmsnorm_grouped_rows, rmsnorm_grouped_rows_quant,
+    rmsnorm_grouped_rows_quant_inject, scale_f32_in_place, stream_inject_weights_rows,
+    stream_mix_activation_rows, stream_mix_activation_rows_quant, stream_mix_down_batch_k_split,
+    stream_mix_down_batch_mma_prefused, stream_mix_down_inject_batch_mma,
+    stream_mix_down_inject_dp4a, stream_mix_down_inject_table_dp4a, stream_mix_reduce_rows,
+    stream_mix_reduce_rows_quant, stream_mix_up_reduce_batch_mma, stream_mix_up_reduce_quant_dp4a,
     stream_mix_up_reduce_quant_table_dp4a, stream_rmsnorm_grouped_rows_quant_rht64,
     stream_write_back_rmsnorm_grouped_rows_quant,
     stream_write_back_rmsnorm_grouped_rows_quant_inject, stream_write_back_rows,
@@ -89,14 +89,6 @@ impl DeviceHeadInput {
     }
 }
 
-/// Saved pre-conv inputs for one n-gram PLE layer across a verify block.
-pub(super) struct NgramReplay {
-    pub(super) normed: DeviceBuffer,
-    pub(super) cap: usize,
-    pub(super) rows: usize,
-    pub(super) armed: bool,
-}
-
 /// Device-side n-gram PLE block. The sharded embedding table stays mapped on
 /// storage/host; per-token row hashes, lookahead prefetching, pinned staging,
 /// and the optional VRAM hot-row cache are managed by [`EngramTier`], while the
@@ -115,7 +107,6 @@ pub(super) struct DeviceNgramEmbedding {
     pub(super) conv_klen: usize,
     pub(super) conv_dilation: usize,
     pub(super) streams: usize,
-    pub(super) replay: Option<NgramReplay>,
 }
 
 impl DeviceNgramEmbedding {
@@ -536,7 +527,6 @@ pub(super) fn upload_ngram(
         conv_dilation: block.conv_dilation,
         streams,
         inner: block.clone(),
-        replay: None,
     })
 }
 
@@ -1092,6 +1082,7 @@ pub(super) fn mix_read_batch_maybe_wb(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_ngram_embed(
     cuda: &Cuda,
     ngram: &mut DeviceNgramEmbedding,
@@ -1100,6 +1091,7 @@ fn finish_ngram_embed(
     eps: f32,
     n: usize,
     decode_state_ptrs: Option<&DeviceBuffer>,
+    ngram_rb: Option<&mut NgramRollback>,
 ) -> Result<(), DeviceError> {
     let DeviceNgramEmbedding {
         norm_key,
@@ -1110,7 +1102,6 @@ fn finish_ngram_embed(
         conv_klen,
         conv_dilation,
         streams,
-        replay,
         ..
     } = ngram;
     let streams = *streams;
@@ -1192,28 +1183,58 @@ fn finish_ngram_embed(
             }
         }
         None => {
-            if let Some(rb) = replay.as_mut().filter(|rb| rb.armed) {
+            if let Some(rb) = ngram_rb.filter(|rb| rb.armed) {
                 if n > rb.cap {
                     return Err(shape(
                         "prefill",
-                        format!("{n}-row block over a {}-row ngram replay buffer", rb.cap),
+                        format!("{n}-row block over a {}-row ngram rollback buffer", rb.cap),
                     ));
                 }
-                super::looped::copy_d2d(cuda, &rb.normed, 0, ngram_normed, 0, n * width)?;
+                match &mut rb.bufs {
+                    NgramBufs::Replay { normed } => {
+                        super::looped::copy_d2d(cuda, normed, 0, ngram_normed, 0, n * width)?;
+                        causal_conv_dilated_batch(
+                            cuda,
+                            ngram_normed,
+                            conv_kernel,
+                            conv_state,
+                            ngram_conv,
+                            width,
+                            *conv_klen,
+                            *conv_dilation,
+                            n,
+                        )?;
+                    }
+                    NgramBufs::Snapshot { conv_snaps } => {
+                        causal_conv_dilated_batch_snaps(
+                            cuda,
+                            ngram_normed,
+                            conv_kernel,
+                            conv_state,
+                            ngram_conv,
+                            conv_snaps,
+                            width,
+                            *conv_klen,
+                            *conv_dilation,
+                            n,
+                        )?;
+                    }
+                }
                 rb.rows = n;
                 rb.armed = false;
+            } else {
+                causal_conv_dilated_batch(
+                    cuda,
+                    ngram_normed,
+                    conv_kernel,
+                    conv_state,
+                    ngram_conv,
+                    width,
+                    *conv_klen,
+                    *conv_dilation,
+                    n,
+                )?;
             }
-            causal_conv_dilated_batch(
-                cuda,
-                ngram_normed,
-                conv_kernel,
-                conv_state,
-                ngram_conv,
-                width,
-                *conv_klen,
-                *conv_dilation,
-                n,
-            )?
         }
     }
     ngram_residual_silu_add(cuda, &mut ss.state, ngram_gated, ngram_conv, n * width)?;
@@ -1296,9 +1317,10 @@ fn run_ngram_embed(
             x_scale,
         )?;
     }
-    finish_ngram_embed(cuda, ngram, ss, hidden, eps, 1, None)
+    finish_ngram_embed(cuda, ngram, ss, hidden, eps, 1, None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_ngram_embed_batch(
     gemm: &Gemm,
     gemm_scratch: &mut GemmScratch,
@@ -1307,6 +1329,7 @@ pub(super) fn run_ngram_embed_batch(
     tokens: &[u32],
     hidden: usize,
     eps: f32,
+    ngram_rb: Option<&mut NgramRollback>,
 ) -> Result<(), DeviceError> {
     let n = tokens.len();
     let (Some(ngram_rows), Some(ngram_key), Some(ngram_value)) =
@@ -1333,7 +1356,7 @@ pub(super) fn run_ngram_embed_batch(
         ngram_value,
         n,
     )?;
-    finish_ngram_embed(gemm.cuda, ngram, ss, hidden, eps, n, None)
+    finish_ngram_embed(gemm.cuda, ngram, ss, hidden, eps, n, None, ngram_rb)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1380,7 +1403,16 @@ pub(super) fn run_ngram_embed_batch_decode(
         ngram_value,
         n,
     )?;
-    finish_ngram_embed(gemm.cuda, ngram, ss, hidden, eps, n, Some(conv_state_ptrs))
+    finish_ngram_embed(
+        gemm.cuda,
+        ngram,
+        ss,
+        hidden,
+        eps,
+        n,
+        Some(conv_state_ptrs),
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

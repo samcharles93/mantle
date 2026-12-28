@@ -1232,6 +1232,53 @@ pub fn causal_conv_dilated_batch(
     dilation: usize,
     n_rows: usize,
 ) -> Result<(), CudaError> {
+    causal_conv_dilated_batch_impl(
+        cuda, input, weight, state, out, None, channels, klen, dilation, n_rows,
+    )
+}
+
+/// Same as [`causal_conv_dilated_batch`] while writing each step's post-update
+/// conv window to `state_snaps` (`[n_rows, (klen - 1) * dilation, channels]` f32).
+#[allow(clippy::too_many_arguments)]
+pub fn causal_conv_dilated_batch_snaps(
+    cuda: &Cuda,
+    input: &DeviceBuffer,
+    weight: &DeviceBuffer,
+    state: &mut DeviceBuffer,
+    out: &mut DeviceBuffer,
+    state_snaps: &mut DeviceBuffer,
+    channels: usize,
+    klen: usize,
+    dilation: usize,
+    n_rows: usize,
+) -> Result<(), CudaError> {
+    causal_conv_dilated_batch_impl(
+        cuda,
+        input,
+        weight,
+        state,
+        out,
+        Some(state_snaps),
+        channels,
+        klen,
+        dilation,
+        n_rows,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn causal_conv_dilated_batch_impl(
+    cuda: &Cuda,
+    input: &DeviceBuffer,
+    weight: &DeviceBuffer,
+    state: &mut DeviceBuffer,
+    out: &mut DeviceBuffer,
+    state_snaps: Option<&mut DeviceBuffer>,
+    channels: usize,
+    klen: usize,
+    dilation: usize,
+    n_rows: usize,
+) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaCausalConvDilatedStepF32";
     let io_elems = n_rows
         .checked_mul(channels)
@@ -1258,23 +1305,51 @@ pub fn causal_conv_dilated_batch(
     let w_ptr = weight.f32_const(OP)?;
     let state_ptr = state.f32_ptr(OP)?;
     let out_ptr = out.f32_ptr(OP)?;
-    // SAFETY: buffer sizes verified above on a live stream.
-    check(
-        unsafe {
-            ffi::mantleCudaCausalConvDilatedStepF32(
-                in_ptr,
-                w_ptr,
-                state_ptr,
-                out_ptr,
-                channels_c,
-                klen_c,
-                dilation_c,
-                rows_c,
-                cuda.stream,
-            )
-        },
-        OP,
-    )
+    if let Some(snaps) = state_snaps {
+        let snap_elems = n_rows
+            .checked_mul(state_elems)
+            .ok_or_else(|| CudaError::invalid(OP, "n_rows * state_elems overflows"))?;
+        if snap_elems > 0 {
+            snaps.require_len(snap_elems, OP)?;
+        }
+        let snaps_ptr = snaps.f32_ptr(OP)?;
+        // SAFETY: buffer sizes verified above on a live stream.
+        check(
+            unsafe {
+                ffi::mantleCudaCausalConvDilatedStepSnapsF32(
+                    in_ptr,
+                    w_ptr,
+                    state_ptr,
+                    out_ptr,
+                    snaps_ptr,
+                    channels_c,
+                    klen_c,
+                    dilation_c,
+                    rows_c,
+                    cuda.stream,
+                )
+            },
+            "mantleCudaCausalConvDilatedStepSnapsF32",
+        )
+    } else {
+        // SAFETY: buffer sizes verified above on a live stream.
+        check(
+            unsafe {
+                ffi::mantleCudaCausalConvDilatedStepF32(
+                    in_ptr,
+                    w_ptr,
+                    state_ptr,
+                    out_ptr,
+                    channels_c,
+                    klen_c,
+                    dilation_c,
+                    rows_c,
+                    cuda.stream,
+                )
+            },
+            OP,
+        )
+    }
 }
 
 /// Causal dilated convolution for one token per sequence, each row updating

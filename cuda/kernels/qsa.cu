@@ -434,6 +434,45 @@ __global__ void qsa_compress_blocks_batch_f32_kernel(
     }
 }
 
+__global__ void qsa_snapshot_tail_batch_f32_kernel(
+    float* __restrict__ tail_snaps,
+    const float* __restrict__ tail,
+    const float* __restrict__ qk_batch,
+    int start_pos,
+    int n_rows,
+    int heads,
+    int head_dim,
+    int ratio) {
+    const int t = blockIdx.x;
+    if (t >= n_rows) {
+        return;
+    }
+    const int last = start_pos + t;
+    const size_t qk_stride = (size_t)(heads + 1) * (size_t)head_dim;
+    const size_t key_off = (size_t)heads * (size_t)head_dim;
+    float* snap_t = tail_snaps + (size_t)t * (size_t)ratio * (size_t)head_dim;
+    for (int r = 0; r < ratio; ++r) {
+        const int delta = (last % ratio + ratio - r) % ratio;
+        const int p = last - delta;
+        float* dst = snap_t + (size_t)r * (size_t)head_dim;
+        if (p >= start_pos) {
+            const float* src = qk_batch + (size_t)(p - start_pos) * qk_stride + key_off;
+            for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+                dst[d] = src[d];
+            }
+        } else if (p >= 0) {
+            const float* src = tail + (size_t)r * (size_t)head_dim;
+            for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+                dst[d] = src[d];
+            }
+        } else {
+            for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+                dst[d] = 0.0f;
+            }
+        }
+    }
+}
+
 __global__ void qsa_update_tail_batch_f32_kernel(
     float* __restrict__ tail,
     const float* __restrict__ qk_batch,
@@ -1110,6 +1149,31 @@ int mantleCudaQsaCompressBlocksBatchF32(
     qsa_compress_blocks_batch_f32_kernel<<<new_blocks, block, 0, stream>>>(
         blocks_out, qk_batch, tail, k_norm, inv_freq, start_pos, first_block,
         heads, head_dim, ratio, rope_half, rope_scale, eps, max_blocks);
+    return cudaGetLastError();
+}
+
+int mantleCudaQsaSnapshotTailBatchF32(
+    float* tail_snaps,
+    const float* tail,
+    const float* qk_batch,
+    int start_pos,
+    int n_rows,
+    int heads,
+    int head_dim,
+    int ratio,
+    cudaStream_t stream) {
+    if (!tail_snaps || !tail || !qk_batch || start_pos < 0 || n_rows < 0 ||
+        heads <= 0 || head_dim <= 0 || ratio <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (n_rows == 0) {
+        return cudaSuccess;
+    }
+    int block = 256;
+    if (head_dim < 256) block = 128;
+    if (head_dim < 128) block = 64;
+    qsa_snapshot_tail_batch_f32_kernel<<<n_rows, block, 0, stream>>>(
+        tail_snaps, tail, qk_batch, start_pos, n_rows, heads, head_dim, ratio);
     return cudaGetLastError();
 }
 

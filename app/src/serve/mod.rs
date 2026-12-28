@@ -238,6 +238,15 @@ pub(crate) struct ServeArgs {
     )]
     pub mtp_steps: Option<usize>,
 
+    /// Hybrid verify-block rollback mode: auto, snapshot, or replay
+    #[arg(
+        long = "draft-verify-rollback",
+        value_enum,
+        default_value_t = crate::DraftVerifyRollbackArg::Auto,
+        help_heading = "Performance"
+    )]
+    pub draft_verify_rollback: crate::DraftVerifyRollbackArg,
+
     /// Draft up to N tokens by copying from earlier context (0 disables)
     ///
     /// Faster when replies repeat earlier context, such as code edits.
@@ -579,6 +588,7 @@ pub(crate) fn run(
         verify_key: args.verify_key.clone(),
         mtp: args.mtp,
         mtp_steps: args.mtp_steps,
+        draft_verify_rollback: args.draft_verify_rollback,
         draft_model: args.draft_model.clone(),
         draft_tokens: args.draft_tokens,
         draft_confidence: args.draft_confidence,
@@ -598,6 +608,7 @@ pub(crate) fn run(
         // Decide replies are a few tokens; speculative drafting has nothing to copy.
         mtp: false,
         mtp_steps: None,
+        draft_verify_rollback: crate::DraftVerifyRollbackArg::Auto,
         draft_model: None,
         draft_tokens: 0,
         draft_confidence: 0.0,
@@ -830,6 +841,7 @@ mod tests {
                 verify_key: None,
                 mtp: false,
                 mtp_steps: None,
+                draft_verify_rollback: crate::DraftVerifyRollbackArg::Auto,
                 draft_model: None,
                 draft_tokens: 0,
                 draft_confidence: 0.0,

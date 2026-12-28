@@ -460,6 +460,41 @@ pub struct DeviceSpecacheStats {
     pub host_kv_bytes_allocated: usize,
 }
 
+/// Strategy for rolling back recurrent/hybrid state when a speculative verify
+/// block partially accepts (`0 < keep < len`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VerifyRollbackPolicy {
+    /// Use per-row snapshot buffers when free VRAM comfortably fits them;
+    /// otherwise fall back to compact replay, device checkpoint, then host
+    /// snapshot.
+    #[default]
+    Auto,
+    /// Prefer per-row `[0..B]` state snapshotting for O(1) slot `keep - 1`
+    /// restore (falling back cleanly if unsupported or VRAM headroom fails).
+    Snapshot,
+    /// Force compact pre-conv input replay (skipping per-row state snapshots).
+    Replay,
+}
+
+/// Rollback mechanism chosen for the most recent verify block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VerifyRollbackMode {
+    #[default]
+    None,
+    /// Stateless KV rewind (no recurrent, ring-KV, or QSA state).
+    KvOnly,
+    /// Short-conv device rollback plus ring-KV saved rows.
+    DeviceRollback,
+    /// Device-resident pre-block checkpoint plus full token/batch replay.
+    DeviceCheckpoint,
+    /// Host RAM snapshot plus full token/batch replay.
+    HostSnapshot,
+    /// Device pre-block checkpoint plus compact DeltaNet/n-gram/QSA replay.
+    HybridReplay,
+    /// Per-row `[0..B]` DeltaNet/n-gram/QSA state snapshots plus O(1) restore.
+    HybridSnapshot,
+}
+
 /// Load-time options for the device model.
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceOptions {
@@ -512,6 +547,8 @@ pub struct DeviceOptions {
     /// DMA staging (`Some(true)` forces on, `Some(false)` forces CPU, `None`
     /// reads `MANTLE_COLD_EXPERTS=gpu|cpu`, defaulting to CPU).
     pub cold_experts_gpu: Option<bool>,
+    /// Rollback strategy for speculative verify blocks on hybrid models.
+    pub draft_verify_rollback: VerifyRollbackPolicy,
 }
 
 impl DeviceOptions {
@@ -544,6 +581,7 @@ impl Default for DeviceOptions {
             mtp_steps: None,
             specache: None,
             cold_experts_gpu: None,
+            draft_verify_rollback: VerifyRollbackPolicy::Auto,
         }
     }
 }
@@ -669,6 +707,9 @@ pub struct DeviceModel {
     /// [`DeviceModel::commit_block`] says how much of it to keep.
     verify_block: Option<prefill::VerifyBlock>,
     verify_device_state: Option<state::VerifyDeviceState>,
+    hybrid_rollback: Option<prefill::HybridRollbackState>,
+    verify_rollback_policy: VerifyRollbackPolicy,
+    last_verify_rollback_mode: VerifyRollbackMode,
     /// Ring-KV rows a verify block overwrote, kept on the device so a partial
     /// accept puts them back without a host snapshot. Grows on first use.
     ring_saved: Vec<prefill::RingRows>,
@@ -817,6 +858,16 @@ impl DeviceModel {
     /// KV cache storage dtype selected at load.
     pub fn kv_type(&self) -> DeviceKvType {
         self.kv_type
+    }
+
+    /// Rollback mechanism used by the most recent verify block.
+    pub fn last_verify_rollback_mode(&self) -> VerifyRollbackMode {
+        self.last_verify_rollback_mode
+    }
+
+    /// Override the rollback policy for subsequent verify blocks.
+    pub fn set_verify_rollback_policy(&mut self, policy: VerifyRollbackPolicy) {
+        self.verify_rollback_policy = policy;
     }
 
     /// Direct launches, graph launches and replay fallback reasons so far.
@@ -1052,6 +1103,8 @@ impl DeviceModel {
             });
         }
         let rope_pos = effective_rope_pos(pos, self.rope_delta)?;
+        self.verify_block = None;
+        self.disarm_hybrid_rollback();
 
         if taps.is_none() && self.can_graph_whole_token(pos) {
             let include_embed = self.resident_embedding.is_some() && self.per_layer.is_none();
@@ -1643,6 +1696,8 @@ impl DeviceModel {
     ) -> Result<bool, DeviceError> {
         let pos = self.pos;
         let rope_pos = effective_rope_pos(pos, self.rope_delta)?;
+        self.verify_block = None;
+        self.disarm_hybrid_rollback();
 
         let DeviceModel {
             graphs,

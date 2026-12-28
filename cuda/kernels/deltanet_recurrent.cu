@@ -186,11 +186,13 @@ __global__ void deltanet_conv_silu_step1_kernel(
     out[c] = deltanet_conv_silu_step_1_channel(in[c], conv_w, state, c, (size_t)channels, klen);
 }
 
+template <bool WRITE_SNAPS = false>
 __global__ void deltanet_conv_silu_small_k4_kernel(
     const float* __restrict__ in,
     const float* __restrict__ conv_w,
     float* __restrict__ state,
     float* __restrict__ out,
+    float* __restrict__ state_snaps,
     int n,
     int channels
 ) {
@@ -217,10 +219,60 @@ __global__ void deltanet_conv_silu_small_k4_kernel(
         h1 = h2;
         h2 = xt;
         out[(size_t)t * ch + c] = sum / (1.0f + __expf(-sum));
+        if constexpr (WRITE_SNAPS) {
+            float* snap_t = state_snaps + (size_t)t * (3 * ch);
+            snap_t[c] = h0;
+            snap_t[ch + c] = h1;
+            snap_t[2 * ch + c] = h2;
+        }
     }
     state[c] = h0;
     state[ch + c] = h1;
     state[2 * ch + c] = h2;
+}
+
+__global__ void deltanet_conv_silu_snap_gen_kernel(
+    const float* __restrict__ in,
+    const float* __restrict__ conv_w,
+    float* __restrict__ state,
+    float* __restrict__ out,
+    float* __restrict__ state_snaps,
+    int n,
+    int channels,
+    int klen
+) {
+    const size_t c = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= (size_t)channels) return;
+    const size_t ch = (size_t)channels;
+    const int hist = klen - 1;
+    const float* kw = conv_w + c * (size_t)klen;
+
+    for (int t = 0; t < n; ++t) {
+        float sum = 0.0f;
+        for (int j = 0; j < klen; ++j) {
+            const int s = t - (hist - j);
+            const float sample = (s >= 0)
+                ? in[(size_t)s * ch + c]
+                : state[(size_t)(hist + s) * ch + c];
+            sum += kw[j] * sample;
+        }
+        out[(size_t)t * ch + c] = sum / (1.0f + __expf(-sum));
+        if (hist > 0) {
+            float* snap_t = state_snaps + (size_t)t * (size_t)hist * ch;
+            for (int row = 0; row < hist; ++row) {
+                const int s = (t + 1) + row - hist;
+                snap_t[(size_t)row * ch + c] = (s < 0)
+                    ? state[(size_t)(row + (t + 1)) * ch + c]
+                    : in[(size_t)s * ch + c];
+            }
+        }
+    }
+    for (int row = 0; row < hist; ++row) {
+        const int s = n + row - hist;
+        state[(size_t)row * ch + c] = (s < 0)
+            ? state[(size_t)(row + n) * ch + c]
+            : in[(size_t)s * ch + c];
+    }
 }
 
 // 2D-parallel causal depthwise conv1d + SiLU for prefill (klen == 4).
@@ -417,6 +469,7 @@ __device__ __forceinline__ void deltanet_l2norm_and_step_device(
         head_value_dim);
 }
 
+template <bool WRITE_SNAPS = false>
 __global__ void deltanet_prefill_f32_kernel(
     float* __restrict__ state,
     const float* __restrict__ conv_out,
@@ -425,6 +478,7 @@ __global__ void deltanet_prefill_f32_kernel(
     const float* __restrict__ delta_b,
     const float* __restrict__ dt_bias,
     float* __restrict__ out,
+    float* __restrict__ state_snaps,
     float scale,
     int n,
     int head_key_dim,
@@ -479,6 +533,13 @@ __global__ void deltanet_prefill_f32_kernel(
             head_key_dim,
             head_value_dim);
         __syncthreads();
+        if constexpr (WRITE_SNAPS) {
+            float* snap_h = state_snaps + ((size_t)t * (size_t)n_value_heads + (size_t)hv) * kvSize;
+            for (size_t idx = (size_t)threadIdx.x; idx < kvSize; idx += (size_t)blockDim.x) {
+                snap_h[idx] = state_h[idx];
+            }
+            __syncthreads();
+        }
     }
 }
 
@@ -650,7 +711,7 @@ __global__ void deltanet_recurrent_col_kernel(
     }
 }
 
-template <int HKD, int WARPS, int COL_SLICE = 32>
+template <int HKD, int WARPS, int COL_SLICE = 32, bool WRITE_SNAPS = false>
 __global__ void deltanet_prefill_col_kernel(
     float* __restrict__ state,
     const float* __restrict__ conv_out,
@@ -659,6 +720,7 @@ __global__ void deltanet_prefill_col_kernel(
     const float* __restrict__ delta_b,
     const float* __restrict__ dt_bias,
     float* __restrict__ out,
+    float* __restrict__ state_snaps,
     float scale,
     int n,
     int head_value_dim,
@@ -813,6 +875,16 @@ __global__ void deltanet_prefill_col_kernel(
             }
         } else if (valid_v) {
             out_t[v_idx] = sum * scale;
+        }
+        if constexpr (WRITE_SNAPS) {
+            if (valid_v) {
+                float* snap_h = state_snaps
+                    + ((size_t)t * (size_t)n_value_heads + (size_t)hv) * kvSize;
+                #pragma unroll
+                for (int i = 0; i < K_PER_THREAD; ++i) {
+                    snap_h[base_off + (size_t)i * stride] = s[i];
+                }
+            }
         }
     }
 
@@ -1127,6 +1199,59 @@ __global__ void deltanet_step_gated_quant_128_batch_kernel(
         norm_before_gate, sigmoid_gate);
 }
 
+template <bool WRITE_SNAPS>
+static int launch_deltanet_prefill_f32(
+    float* state,
+    const float* conv_out,
+    const float* a_log,
+    const float* delta_a,
+    const float* delta_b,
+    const float* dt_bias,
+    float* out,
+    float* state_snaps,
+    float scale,
+    int n,
+    int head_key_dim,
+    int head_value_dim,
+    int n_value_heads,
+    int n_key_heads,
+    int group_size,
+    cudaStream_t stream
+) {
+    if (head_key_dim == 16 || head_key_dim == 64 || head_key_dim == 128) {
+        if (head_key_dim == 128 && n == 1 && (head_value_dim & 7) == 0) {
+            dim3 grid((unsigned)n_value_heads, (unsigned)(head_value_dim / 8));
+            deltanet_prefill_col_kernel<128, 4, 8, WRITE_SNAPS><<<grid, 128, 0, stream>>>(
+                state, conv_out, a_log, delta_a, delta_b, dt_bias, out, state_snaps, scale,
+                n, head_value_dim, n_value_heads, n_key_heads, group_size);
+            return cudaGetLastError();
+        }
+        dim3 grid((unsigned)n_value_heads, (unsigned)((head_value_dim + 31) / 32));
+        if (head_key_dim == 16) {
+            deltanet_prefill_col_kernel<16, 1, 32, WRITE_SNAPS><<<grid, 32, 0, stream>>>(
+                state, conv_out, a_log, delta_a, delta_b, dt_bias, out, state_snaps, scale,
+                n, head_value_dim, n_value_heads, n_key_heads, group_size);
+        } else if (head_key_dim == 64) {
+            deltanet_prefill_col_kernel<64, 4, 32, WRITE_SNAPS><<<grid, 128, 0, stream>>>(
+                state, conv_out, a_log, delta_a, delta_b, dt_bias, out, state_snaps, scale,
+                n, head_value_dim, n_value_heads, n_key_heads, group_size);
+        } else {
+            deltanet_prefill_col_kernel<128, 4, 32, WRITE_SNAPS><<<grid, 128, 0, stream>>>(
+                state, conv_out, a_log, delta_a, delta_b, dt_bias, out, state_snaps, scale,
+                n, head_value_dim, n_value_heads, n_key_heads, group_size);
+        }
+        return cudaGetLastError();
+    }
+    int blockSize = 128;
+    if (head_value_dim >= 256 || head_key_dim >= 256) blockSize = 256;
+    size_t shmemBytes =
+        (size_t)(2 * head_key_dim + head_value_dim + 2 * blockSize + 4) * sizeof(float);
+    deltanet_prefill_f32_kernel<WRITE_SNAPS><<<n_value_heads, blockSize, shmemBytes, stream>>>(
+        state, conv_out, a_log, delta_a, delta_b, dt_bias, out, state_snaps, scale,
+        n, head_key_dim, head_value_dim, n_value_heads, n_key_heads, group_size);
+    return cudaGetLastError();
+}
+
 extern "C" {
 
 int mantleCudaDeltaNetRecurrentF32(
@@ -1196,8 +1321,8 @@ int mantleCudaDeltaNetConvSiLUBatchF32(
     if (n <= 8 && klen == 4) {
         const int blockSize = 256;
         unsigned gridSize = (unsigned)(((size_t)channels + blockSize - 1) / blockSize);
-        deltanet_conv_silu_small_k4_kernel<<<gridSize, blockSize, 0, stream>>>(
-            in, conv_w, state, out, n, channels);
+        deltanet_conv_silu_small_k4_kernel<false><<<gridSize, blockSize, 0, stream>>>(
+            in, conv_w, state, out, nullptr, n, channels);
         return cudaGetLastError();
     }
     constexpr int TILE_T = 8;
@@ -1224,6 +1349,33 @@ int mantleCudaDeltaNetConvSiLUBatchF32(
     return cudaSuccess;
 }
 
+int mantleCudaDeltaNetConvSiLUBatchSnapsF32(
+    const float* in,
+    const float* conv_w,
+    float* state,
+    float* out,
+    float* state_snaps,
+    int n,
+    int channels,
+    int klen,
+    cudaStream_t stream
+) {
+    if (!in || !conv_w || !state || !out || (klen > 1 && !state_snaps)
+        || n <= 0 || channels <= 0 || klen <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    const int blockSize = 256;
+    unsigned gridSize = (unsigned)(((size_t)channels + blockSize - 1) / blockSize);
+    if (klen == 4) {
+        deltanet_conv_silu_small_k4_kernel<true><<<gridSize, blockSize, 0, stream>>>(
+            in, conv_w, state, out, state_snaps, n, channels);
+    } else {
+        deltanet_conv_silu_snap_gen_kernel<<<gridSize, blockSize, 0, stream>>>(
+            in, conv_w, state, out, state_snaps, n, channels, klen);
+    }
+    return cudaGetLastError();
+}
+
 int mantleCudaDeltaNetPrefillF32(
     float* state,
     const float* conv_out,
@@ -1241,38 +1393,33 @@ int mantleCudaDeltaNetPrefillF32(
     int group_size,
     cudaStream_t stream
 ) {
-    if (head_key_dim == 16 || head_key_dim == 64 || head_key_dim == 128) {
-        if (head_key_dim == 128 && n == 1 && (head_value_dim & 7) == 0) {
-            dim3 grid((unsigned)n_value_heads, (unsigned)(head_value_dim / 8));
-            deltanet_prefill_col_kernel<128, 4, 8><<<grid, 128, 0, stream>>>(
-                state, conv_out, a_log, delta_a, delta_b, dt_bias, out, scale,
-                n, head_value_dim, n_value_heads, n_key_heads, group_size);
-            return cudaGetLastError();
-        }
-        dim3 grid((unsigned)n_value_heads, (unsigned)((head_value_dim + 31) / 32));
-        if (head_key_dim == 16) {
-            deltanet_prefill_col_kernel<16, 1><<<grid, 32, 0, stream>>>(
-                state, conv_out, a_log, delta_a, delta_b, dt_bias, out, scale,
-                n, head_value_dim, n_value_heads, n_key_heads, group_size);
-        } else if (head_key_dim == 64) {
-            deltanet_prefill_col_kernel<64, 4><<<grid, 128, 0, stream>>>(
-                state, conv_out, a_log, delta_a, delta_b, dt_bias, out, scale,
-                n, head_value_dim, n_value_heads, n_key_heads, group_size);
-        } else {
-            deltanet_prefill_col_kernel<128, 4><<<grid, 128, 0, stream>>>(
-                state, conv_out, a_log, delta_a, delta_b, dt_bias, out, scale,
-                n, head_value_dim, n_value_heads, n_key_heads, group_size);
-        }
-        return cudaGetLastError();
-    }
-    int blockSize = 128;
-    if (head_value_dim >= 256 || head_key_dim >= 256) blockSize = 256;
-    size_t shmemBytes =
-        (size_t)(2 * head_key_dim + head_value_dim + 2 * blockSize + 4) * sizeof(float);
-    deltanet_prefill_f32_kernel<<<n_value_heads, blockSize, shmemBytes, stream>>>(
-        state, conv_out, a_log, delta_a, delta_b, dt_bias, out, scale,
-        n, head_key_dim, head_value_dim, n_value_heads, n_key_heads, group_size);
-    return cudaGetLastError();
+    return launch_deltanet_prefill_f32<false>(
+        state, conv_out, a_log, delta_a, delta_b, dt_bias, out, nullptr, scale,
+        n, head_key_dim, head_value_dim, n_value_heads, n_key_heads, group_size, stream);
+}
+
+int mantleCudaDeltaNetPrefillSnapsF32(
+    float* state,
+    const float* conv_out,
+    const float* a_log,
+    const float* delta_a,
+    const float* delta_b,
+    const float* dt_bias,
+    float* out,
+    float* state_snaps,
+    float scale,
+    int n,
+    int head_key_dim,
+    int head_value_dim,
+    int n_value_heads,
+    int n_key_heads,
+    int group_size,
+    cudaStream_t stream
+) {
+    if (!state_snaps) return cudaErrorInvalidValue;
+    return launch_deltanet_prefill_f32<true>(
+        state, conv_out, a_log, delta_a, delta_b, dt_bias, out, state_snaps, scale,
+        n, head_key_dim, head_value_dim, n_value_heads, n_key_heads, group_size, stream);
 }
 
 int mantleCudaDeltaNetStepGatedQuantF32(

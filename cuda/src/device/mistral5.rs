@@ -1264,7 +1264,6 @@ impl Mistral5Static {
                         ring: false,
                         qsa_tail: None,
                         qsa_blocks: None,
-                        qsa_replay: None,
                     };
                     let dsa = match attn.dsa {
                         DeviceDsaModeStatic::None => DeviceDsaMode::None,
@@ -1566,7 +1565,6 @@ impl DeviceMistral5 {
                         ring: false,
                         qsa_tail: None,
                         qsa_blocks: None,
-                        qsa_replay: None,
                     };
                     let dsa_key_cache = match &attn.dsa {
                         DeviceDsaMode::Full(idx) => {

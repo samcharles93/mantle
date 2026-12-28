@@ -7537,3 +7537,88 @@ fn mistral5_device_matches_cpu_decode_prefill_cb_park_and_rewind() {
         }
     }
 }
+
+#[test]
+fn host_routed_small_nonstream_batch_seeds_hot_pool() {
+    let Ok(cuda) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let blas = super::Blas::new(&cuda).expect("blas");
+    let hidden = 64usize;
+    let width = 32usize;
+    let experts = 8usize;
+    let top_k = 2usize;
+    let pool_cap = 2usize;
+    let moe = synthetic_stacked_nq4_moe(hidden, width, experts, top_k);
+    let mut cache = std::collections::HashMap::new();
+    let mut pooled = super::HostRoutedFfn::new(
+        &cuda,
+        moe.clone(),
+        hidden,
+        false,
+        false,
+        pool_cap,
+        &mut cache,
+    )
+    .expect("pooled HostRoutedFfn");
+    let mut cpu = super::HostRoutedFfn::new(&cuda, moe, hidden, false, false, 0, &mut cache)
+        .expect("cpu HostRoutedFfn");
+    let gemm = super::prefill::Gemm::new(&cuda, &blas, super::MmaTerms::One);
+    let mut pooled_scratch = super::MoeBatchScratch::default();
+    let mut cpu_scratch = super::MoeBatchScratch::default();
+
+    // Prompt prefill (`stream = true`) records routing counts without uploading hot slots.
+    let prefill_n = 10usize;
+    let pf_xs: Vec<f32> = (0..prefill_n * hidden)
+        .map(|i| ((i as f32) * 0.041 - 0.7).sin() * 0.5)
+        .collect();
+    let pf_dev = cuda.alloc_from(&pf_xs).expect("pf_dev");
+    let mut pf_out = cuda.alloc_f32(prefill_n * hidden).expect("pf_out");
+    pooled
+        .run_batch_streamed(
+            &gemm,
+            &mut pooled_scratch,
+            &pf_dev,
+            &mut pf_out,
+            prefill_n,
+            true,
+        )
+        .expect("stream prefill");
+    assert!(
+        !pooled.pool.as_ref().expect("pool").table.is_hot(),
+        "stream prefill must leave hot pool unseeded"
+    );
+
+    // Small non-stream verify block (`stream = false`) must lazily seed the hot pool.
+    let verify_n = 4usize;
+    let v_xs: Vec<f32> = (0..verify_n * hidden)
+        .map(|i| ((i as f32) * 0.073 + 0.3).cos() * 0.5)
+        .collect();
+    let v_dev = cuda.alloc_from(&v_xs).expect("v_dev");
+    let mut got_dev = cuda.alloc_f32(verify_n * hidden).expect("got_dev");
+    let mut want_dev = cuda.alloc_f32(verify_n * hidden).expect("want_dev");
+    pooled
+        .run_batch_streamed(
+            &gemm,
+            &mut pooled_scratch,
+            &v_dev,
+            &mut got_dev,
+            verify_n,
+            false,
+        )
+        .expect("verify block");
+    assert!(
+        pooled.pool.as_ref().expect("pool").table.is_hot(),
+        "small non-stream verify batch must seed and activate the VRAM hot pool"
+    );
+    cpu.run_batch_with_shared(&gemm, &mut cpu_scratch, &v_dev, &mut want_dev, verify_n)
+        .expect("cpu ref");
+    let mut got = vec![0.0f32; verify_n * hidden];
+    let mut want = vec![0.0f32; verify_n * hidden];
+    got_dev.download(&cuda, &mut got).expect("dl got");
+    want_dev.download(&cuda, &mut want).expect("dl want");
+    let diff = mantle_testkit::max_abs_diff_checked(&got, &want, "seeded verify batch");
+    assert!(diff < 2e-2, "seeded verify batch diverged: diff={diff:.3e}");
+}
