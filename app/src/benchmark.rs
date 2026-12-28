@@ -537,6 +537,7 @@ pub fn run(mut args: BenchmarkArgs) -> Result<(), Box<dyn std::error::Error>> {
             backend: &args.backend,
             max_context: Some(effective_max_context),
             loops: args.loops,
+            loops_optional: false,
             loop_exit,
             cpu_only: None,
             profile: args.profile,

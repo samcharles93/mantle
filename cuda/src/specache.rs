@@ -780,6 +780,100 @@ pub fn specache_append_kv_with_mirror(
     )
 }
 
+/// Appends `n_rows` consecutive prefill KV rows (`[n_rows, kv_heads, head_dim]`)
+/// into the head-major VRAM exact cache starting at `start_slot`.
+#[allow(clippy::too_many_arguments)]
+pub fn specache_append_kv_rows(
+    cuda: &Cuda,
+    k_f32: &DeviceBuffer,
+    v_f32: &DeviceBuffer,
+    cache: SpecacheKvCacheMut<'_>,
+    start_slot: usize,
+    n_rows: usize,
+    kv_heads: usize,
+    total_slots: usize,
+    head_dim: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaSpecacheAppendKVRows";
+    if n_rows == 0 {
+        return Ok(());
+    }
+    let kv_stride = kv_heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "kv_heads * head_dim overflows"))?;
+    let total_elems = n_rows
+        .checked_mul(kv_stride)
+        .ok_or_else(|| CudaError::invalid(OP, "n_rows * kv_stride overflows"))?;
+    let cache_rows = kv_heads
+        .checked_mul(total_slots)
+        .ok_or_else(|| CudaError::invalid(OP, "kv_heads * total_slots overflows"))?;
+    if start_slot
+        .checked_add(n_rows)
+        .is_none_or(|end| end > total_slots)
+    {
+        return Err(CudaError::invalid(
+            OP,
+            format!("range {start_slot}..+{n_rows} exceeds total_slots ({total_slots})"),
+        ));
+    }
+    k_f32.require_len(total_elems, OP)?;
+    v_f32.require_len(total_elems, OP)?;
+    let dst = validate_kv_mut(cache, cache_rows, head_dim, OP)?;
+    let k_base = k_f32.f32_const(OP)?;
+    let v_base = v_f32.f32_const(OP)?;
+    let kv_heads_c = dim(OP, "kv_heads", kv_heads)?;
+    let total_slots_c = dim(OP, "total_slots", total_slots)?;
+    let head_dim_c = dim(OP, "head_dim", head_dim)?;
+
+    let mut off = 0usize;
+    while off < n_rows {
+        let take = (n_rows - off).min(65_535);
+        let elem_off = off * kv_stride;
+        let slot_c = count(OP, "start_slot", start_slot + off)?;
+        let take_c = dim(OP, "n_rows", take)?;
+        // SAFETY: input K/V slices and cache buffers were bounds-checked above.
+        check(
+            unsafe {
+                ffi::mantleCudaSpecacheAppendKVRows(
+                    k_base.add(elem_off),
+                    v_base.add(elem_off),
+                    dst.k_f16,
+                    dst.v_f16,
+                    dst.k_q8,
+                    dst.k_scales,
+                    dst.v_q8,
+                    dst.v_scales,
+                    dst.k_fp4,
+                    dst.k_fp4_scales,
+                    dst.v_fp4,
+                    dst.v_fp4_scales,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    slot_c,
+                    take_c,
+                    kv_heads_c,
+                    total_slots_c,
+                    head_dim_c,
+                    dst.kv_mode,
+                    cuda.stream,
+                )
+            },
+            OP,
+        )?;
+        off += take;
+    }
+    Ok(())
+}
+
 /// Batch-scatters `n_misses` fetched `(K, V)` head-rows from contiguous staging
 /// buffers (`[n_misses, head_dim]`, F16, Q8, or FP4) into the head-major exact
 /// VRAM cache (`[kv_heads, total_slots, head_dim]`) using `miss_desc`
@@ -859,6 +953,173 @@ pub fn specache_scatter_misses(
     )
 }
 
+/// Slot-table addressing mode for [`specache_attend_gathered_with_mode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpecacheSlotMode {
+    /// Per-KV-head single-row slot table (`[kv_heads, slot_stride]`).
+    PerKvHead = 0,
+    /// Shared slot row across all KV heads (`[n_rows, slot_stride]`).
+    SharedRow = 1,
+    /// Packed QSA rows where element 0 is `len` and elements `1..=len` are slots (`[n_rows, slot_stride]`).
+    PackedQsaRows = 2,
+    /// Identity slots `0..attended_len` directly without reading `slot_table`.
+    IdentityPrefix = 3,
+}
+
+/// Runs exact GQA online-softmax attention over the head-major VRAM exact cache
+/// (`[kv_heads, total_slots, head_dim]`, F16, Q8, or FP4) for `n_rows` queries
+/// using the selected [`SpecacheSlotMode`].
+#[allow(clippy::too_many_arguments)]
+pub fn specache_attend_gathered_with_mode(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    cache: SpecacheKvCache<'_>,
+    slot_table: Option<&DeviceBuffer>,
+    head_lens: Option<&DeviceBuffer>,
+    out: &mut DeviceBuffer,
+    n_rows: usize,
+    n_head: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    total_slots: usize,
+    slot_stride: usize,
+    attended_len: usize,
+    slot_mode: SpecacheSlotMode,
+    scale: f32,
+    softcap: f32,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaSpecacheAttendGatheredBatchF32";
+    if n_rows == 0 || n_rows > 65_535 {
+        return Err(CudaError::invalid(
+            OP,
+            format!("n_rows ({n_rows}) must be in 1..=65535"),
+        ));
+    }
+    if kv_heads == 0 || !n_head.is_multiple_of(kv_heads) {
+        return Err(CudaError::invalid(
+            OP,
+            format!("n_head ({n_head}) must be a positive multiple of kv_heads ({kv_heads})"),
+        ));
+    }
+    if head_dim == 0 || head_dim > 512 {
+        return Err(CudaError::invalid(
+            OP,
+            format!("head_dim ({head_dim}) must be in 1..=512"),
+        ));
+    }
+    match slot_mode {
+        SpecacheSlotMode::PerKvHead | SpecacheSlotMode::SharedRow => {
+            if head_lens.is_none() && attended_len > slot_stride {
+                return Err(CudaError::invalid(
+                    OP,
+                    format!("attended_len ({attended_len}) > slot_stride ({slot_stride})"),
+                ));
+            }
+        }
+        SpecacheSlotMode::IdentityPrefix => {
+            if attended_len > total_slots {
+                return Err(CudaError::invalid(
+                    OP,
+                    format!("attended_len ({attended_len}) > total_slots ({total_slots})"),
+                ));
+            }
+        }
+        SpecacheSlotMode::PackedQsaRows => {}
+    }
+
+    let q_need = n_rows
+        .checked_mul(n_head)
+        .and_then(|v| v.checked_mul(head_dim))
+        .ok_or_else(|| CudaError::invalid(OP, "n_rows * n_head * head_dim overflows"))?;
+    let cache_rows = kv_heads
+        .checked_mul(total_slots)
+        .ok_or_else(|| CudaError::invalid(OP, "kv_heads * total_slots overflows"))?;
+    let slot_need = match slot_mode {
+        SpecacheSlotMode::PerKvHead => kv_heads
+            .checked_mul(slot_stride)
+            .ok_or_else(|| CudaError::invalid(OP, "slot_table size overflows"))?,
+        SpecacheSlotMode::SharedRow | SpecacheSlotMode::PackedQsaRows => n_rows
+            .checked_mul(slot_stride)
+            .ok_or_else(|| CudaError::invalid(OP, "slot_table size overflows"))?,
+        SpecacheSlotMode::IdentityPrefix => 0,
+    };
+
+    q.require_len(q_need, OP)?;
+    out.require_len(q_need, OP)?;
+    let slot_ptr = match (slot_mode, slot_table) {
+        (SpecacheSlotMode::IdentityPrefix, _) => std::ptr::null(),
+        (_, Some(tbl)) => {
+            if slot_need > 0 {
+                tbl.require_len(slot_need, OP)?;
+            }
+            tbl.i32_const(OP)?
+        }
+        (_, None) => {
+            return Err(CudaError::invalid(
+                OP,
+                "slot_table is required for non-identity slot mode",
+            ));
+        }
+    };
+    let cache_ptrs = validate_kv_const(cache, cache_rows, head_dim, OP)?;
+    let head_lens_ptr = match head_lens {
+        Some(lens) => {
+            let need = match slot_mode {
+                SpecacheSlotMode::PerKvHead => kv_heads,
+                _ => n_rows,
+            };
+            lens.require_len(need, OP)?;
+            lens.i32_const(OP)?
+        }
+        None => std::ptr::null(),
+    };
+
+    let q_ptr = q.f32_const(OP)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    let n_head_c = dim(OP, "n_head", n_head)?;
+    let kv_heads_c = dim(OP, "kv_heads", kv_heads)?;
+    let head_dim_c = dim(OP, "head_dim", head_dim)?;
+    let total_slots_c = dim(OP, "total_slots", total_slots)?;
+    let slot_stride_c = count(OP, "slot_stride", slot_stride)?;
+    let attended_len_c = count(OP, "attended_len", attended_len)?;
+    let n_rows_c = dim(OP, "n_rows", n_rows)?;
+
+    // SAFETY: all input, cache, slot table, and output buffers were validated above.
+    check(
+        unsafe {
+            ffi::mantleCudaSpecacheAttendGatheredBatchF32(
+                q_ptr,
+                cache_ptrs.k_f16,
+                cache_ptrs.v_f16,
+                cache_ptrs.k_q8,
+                cache_ptrs.k_scales,
+                cache_ptrs.v_q8,
+                cache_ptrs.v_scales,
+                cache_ptrs.k_fp4,
+                cache_ptrs.k_fp4_scales,
+                cache_ptrs.v_fp4,
+                cache_ptrs.v_fp4_scales,
+                slot_ptr,
+                head_lens_ptr,
+                out_ptr,
+                n_head_c,
+                kv_heads_c,
+                head_dim_c,
+                total_slots_c,
+                slot_stride_c,
+                attended_len_c,
+                n_rows_c,
+                slot_mode as i32,
+                cache_ptrs.kv_mode,
+                scale,
+                softcap,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Runs exact GQA online-softmax attention over the head-major VRAM exact cache
 /// (`[kv_heads, total_slots, head_dim]`, F16, Q8, or FP4) indexed by per-KV-head
 /// `slot_table` (`[kv_heads, slot_stride]` I32).
@@ -882,92 +1143,23 @@ pub fn specache_attend_gathered(
     scale: f32,
     softcap: f32,
 ) -> Result<(), CudaError> {
-    const OP: &str = "mantleCudaSpecacheAttendGatheredF32";
-    if kv_heads == 0 || !n_head.is_multiple_of(kv_heads) {
-        return Err(CudaError::invalid(
-            OP,
-            format!("n_head ({n_head}) must be a positive multiple of kv_heads ({kv_heads})"),
-        ));
-    }
-    if head_dim == 0 || head_dim > 512 {
-        return Err(CudaError::invalid(
-            OP,
-            format!("head_dim ({head_dim}) must be in 1..=512"),
-        ));
-    }
-    if head_lens.is_none() && attended_len > slot_stride {
-        return Err(CudaError::invalid(
-            OP,
-            format!("attended_len ({attended_len}) > slot_stride ({slot_stride})"),
-        ));
-    }
-
-    let q_need = n_head
-        .checked_mul(head_dim)
-        .ok_or_else(|| CudaError::invalid(OP, "n_head * head_dim overflows"))?;
-    let cache_rows = kv_heads
-        .checked_mul(total_slots)
-        .ok_or_else(|| CudaError::invalid(OP, "kv_heads * total_slots overflows"))?;
-    let slot_need = kv_heads
-        .checked_mul(slot_stride)
-        .ok_or_else(|| CudaError::invalid(OP, "slot_table size overflows"))?;
-
-    q.require_len(q_need, OP)?;
-    out.require_len(q_need, OP)?;
-    if slot_need > 0 {
-        slot_table.require_len(slot_need, OP)?;
-    }
-    let cache_ptrs = validate_kv_const(cache, cache_rows, head_dim, OP)?;
-    let head_lens_ptr = match head_lens {
-        Some(lens) => {
-            lens.require_len(kv_heads, OP)?;
-            lens.i32_const(OP)?
-        }
-        None => std::ptr::null(),
-    };
-
-    let q_ptr = q.f32_const(OP)?;
-    let slot_ptr = slot_table.i32_const(OP)?;
-    let out_ptr = out.f32_ptr(OP)?;
-
-    let n_head_c = dim(OP, "n_head", n_head)?;
-    let kv_heads_c = dim(OP, "kv_heads", kv_heads)?;
-    let head_dim_c = dim(OP, "head_dim", head_dim)?;
-    let total_slots_c = dim(OP, "total_slots", total_slots)?;
-    let slot_stride_c = count(OP, "slot_stride", slot_stride)?;
-    let attended_len_c = count(OP, "attended_len", attended_len)?;
-
-    // SAFETY: all input, cache, slot table, and output buffers were validated above.
-    check(
-        unsafe {
-            ffi::mantleCudaSpecacheAttendGatheredF32(
-                q_ptr,
-                cache_ptrs.k_f16,
-                cache_ptrs.v_f16,
-                cache_ptrs.k_q8,
-                cache_ptrs.k_scales,
-                cache_ptrs.v_q8,
-                cache_ptrs.v_scales,
-                cache_ptrs.k_fp4,
-                cache_ptrs.k_fp4_scales,
-                cache_ptrs.v_fp4,
-                cache_ptrs.v_fp4_scales,
-                slot_ptr,
-                head_lens_ptr,
-                out_ptr,
-                n_head_c,
-                kv_heads_c,
-                head_dim_c,
-                total_slots_c,
-                slot_stride_c,
-                attended_len_c,
-                cache_ptrs.kv_mode,
-                scale,
-                softcap,
-                cuda.stream,
-            )
-        },
-        OP,
+    specache_attend_gathered_with_mode(
+        cuda,
+        q,
+        cache,
+        Some(slot_table),
+        head_lens,
+        out,
+        1,
+        n_head,
+        kv_heads,
+        head_dim,
+        total_slots,
+        slot_stride,
+        attended_len,
+        SpecacheSlotMode::PerKvHead,
+        scale,
+        softcap,
     )
 }
 

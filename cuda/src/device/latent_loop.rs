@@ -1782,6 +1782,46 @@ impl DeviceLatentLoop {
         Ok(())
     }
 
+    pub(super) fn check_live_restore_context(&self, pos: usize) -> Result<(), DeviceError> {
+        for layer in &self.layers {
+            if let DeviceLatentLoopMixer::FullAttn(attn) = &layer.mixer {
+                for kv in &attn.kv_slots {
+                    if !kv.ring && pos > kv.cache_len {
+                        return Err(DeviceError::ContextExceeded {
+                            pos: pos - 1,
+                            max: kv.cache_len,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn walk_live_park_layout(
+        &self,
+        pos: usize,
+        push: &mut impl FnMut(&DeviceBuffer, usize) -> Result<(), DeviceError>,
+    ) -> Result<(), DeviceError> {
+        for layer in &self.layers {
+            match &layer.mixer {
+                DeviceLatentLoopMixer::Gdp(gdp) => {
+                    for visit in &gdp.visits {
+                        push(&visit.conv_state, visit.conv_state.byte_len())?;
+                        push(&visit.ssm_state, visit.ssm_state.byte_len())?;
+                    }
+                }
+                DeviceLatentLoopMixer::FullAttn(attn) => {
+                    for kv in &attn.kv_slots {
+                        push_kv_park_slices(kv, pos, push)?;
+                    }
+                }
+                DeviceLatentLoopMixer::Mlp { .. } | DeviceLatentLoopMixer::HostMlp(_) => {}
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn swap_sequence_state(&mut self, state: &mut DeviceLatentLoopSeqState) {
         for (layer, seq_layer) in self.layers.iter_mut().zip(state.layers.iter_mut()) {
             match (&mut layer.mixer, seq_layer) {

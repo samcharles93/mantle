@@ -1122,6 +1122,35 @@ impl DeviceLooped {
         Ok(())
     }
 
+    pub(super) fn check_live_restore_context(&self, pos: usize) -> Result<(), DeviceError> {
+        for visit in self.visits.iter().flatten() {
+            if !visit.kv.ring && pos > visit.kv.cache_len {
+                return Err(DeviceError::ContextExceeded {
+                    pos: pos - 1,
+                    max: visit.kv.cache_len,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn walk_live_park_layout(
+        &self,
+        pos: usize,
+        push: &mut impl FnMut(&DeviceBuffer, usize) -> Result<(), DeviceError>,
+    ) -> Result<(), DeviceError> {
+        for visit in self.visits.iter().flatten() {
+            push_kv_park_slices(&visit.kv, pos, push)?;
+            if let Some(valid) = &visit.kv_valid {
+                push(valid, valid.byte_len())?;
+            }
+            for buf in visit.conv.iter().flatten() {
+                push(buf, buf.byte_len())?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn swap_sequence_state(&mut self, state: &mut DeviceLoopedSeqState) {
         for (model_visits, seq_visits) in self.visits.iter_mut().zip(state.visits.iter_mut()) {
             for (model_v, seq_v) in model_visits.iter_mut().zip(seq_visits.iter_mut()) {

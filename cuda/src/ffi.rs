@@ -3664,6 +3664,39 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaSpecacheAppendKVRows(
+        k_f32: *const f32,
+        v_f32: *const f32,
+        cache_k_f16: *mut u16,
+        cache_v_f16: *mut u16,
+        cache_k_q8: *mut i8,
+        cache_k_scales: *mut f32,
+        cache_v_q8: *mut i8,
+        cache_v_scales: *mut f32,
+        cache_k_fp4: *mut u8,
+        cache_k_fp4_scales: *mut u8,
+        cache_v_fp4: *mut u8,
+        cache_v_fp4_scales: *mut u8,
+        mirror_k_f16: *mut u16,
+        mirror_v_f16: *mut u16,
+        mirror_k_q8: *mut i8,
+        mirror_k_scales: *mut f32,
+        mirror_v_q8: *mut i8,
+        mirror_v_scales: *mut f32,
+        mirror_k_fp4: *mut u8,
+        mirror_k_fp4_scales: *mut u8,
+        mirror_v_fp4: *mut u8,
+        mirror_v_fp4_scales: *mut u8,
+        head_slots: *const i32,
+        uniform_slot: i32,
+        n_rows: i32,
+        kv_heads: i32,
+        total_slots: i32,
+        head_dim: i32,
+        kv_mode: i32,
+        stream: CudaStream,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mantleCudaSpecacheScatterMisses(
         src_k_f16: *const u16,
         src_v_f16: *const u16,
@@ -3694,7 +3727,7 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn mantleCudaSpecacheAttendGatheredF32(
+    pub(crate) fn mantleCudaSpecacheAttendGatheredBatchF32(
         q: *const f32,
         cache_k_f16: *const u16,
         cache_v_f16: *const u16,
@@ -3715,6 +3748,8 @@ unsafe extern "C" {
         total_slots: i32,
         slot_stride: i32,
         attended_len: i32,
+        n_rows: i32,
+        slot_mode: i32,
         kv_mode: i32,
         scale: f32,
         softcap: f32,

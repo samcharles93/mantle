@@ -683,6 +683,13 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         &self.context
     }
 
+    /// Replaces the tracked context token history after an out-of-band driver
+    /// state restore (such as restoring a parked CUDA sequence into the live
+    /// session).
+    pub fn set_context(&mut self, tokens: Vec<i32>) {
+        self.context = tokens;
+    }
+
     /// The wrapped model, for inspection by callers and tests.
     pub fn model(&self) -> &M {
         &self.model

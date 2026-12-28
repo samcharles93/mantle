@@ -920,6 +920,9 @@ pub(crate) struct BackendRequest<'a> {
     /// Optional loop pass override for looped decoders (`None` uses the model maximum).
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) loops: Option<usize>,
+    /// Ignore `loops` on non-looped models and clamp to `1..=max` on looped models.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) loops_optional: bool,
     /// Optional adaptive loop early-exit rule and KV skip policy.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) loop_exit: Option<(
@@ -1809,6 +1812,7 @@ fn load_cuda(
             MoePlacement::Auto
         }),
         loop_passes: req.loops,
+        loop_passes_optional: req.loops_optional,
         mma_terms: MmaTerms::from_env_value(std::env::var("MANTLE_CUDA_MMA_TERMS").ok().as_deref()),
         profile: req.profile,
         mtp: req.mtp,
@@ -2568,6 +2572,7 @@ mod tests {
             backend: &args.backend,
             max_context: args.max_context,
             loops: args.loops,
+            loops_optional: false,
             loop_exit: None,
             cpu_only: cpu_only(args),
             profile: false,
@@ -3106,6 +3111,7 @@ for line in sys.stdin:
             backend: "cuda",
             max_context: Some(64),
             loops: Some(1),
+            loops_optional: false,
             loop_exit: None,
             cpu_only: None,
             profile: false,

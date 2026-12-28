@@ -761,34 +761,27 @@ fn run_qsa_specache_attention(
     let DeviceKvStorage::Specache(sc_layer) = &mut cache.storage else {
         return Err(shape("specache", "expected SpeCache storage"));
     };
-    if attention.owns_kv {
-        sc_layer.mirror_decode_kv_async(cuda, shared, &scratch.k_normed, v_source, pos)?;
-        sc_layer.set_len(pos + 1);
-    }
-    let mut positions = Vec::new();
-    match sel {
-        QsaSelection::DensePrefix => {
-            positions.extend(0..=(pos as i32));
-        }
+    let selected_dev = match sel {
+        QsaSelection::DensePrefix => None,
         QsaSelection::Sparse { host_len } => {
             let len = host_len.ok_or_else(|| shape("qsa", "missing host selected_len"))?;
             let qs = scratch
                 .qsa
                 .as_ref()
                 .ok_or_else(|| shape("qsa", "missing QsaScratch"))?;
-            positions.resize(len, 0);
-            qs.selected_pos.download_i32_prefix(cuda, &mut positions)?;
+            Some((&qs.selected_pos, len))
         }
-    }
-    sc_layer.attend_qsa_selected_positions(
+    };
+    sc_layer.decode_qsa_attention(
         cuda,
         shared,
         &scratch.q_normed,
+        &scratch.k_normed,
+        v_source,
         &mut scratch.attn_out,
-        &positions,
-        attention
-            .owns_kv
-            .then_some((pos, &scratch.k_normed, v_source)),
+        selected_dev,
+        attention.owns_kv,
+        pos,
         n_head,
         attention.scale,
         softcap,

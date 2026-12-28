@@ -278,6 +278,10 @@ pub(crate) trait Turns {
     fn context_tokens(&self) -> &[i32] {
         &[]
     }
+    /// Replaces the tracked context tokens after restoring driver state directly
+    /// into the live session.
+    #[cfg(feature = "cuda")]
+    fn set_context_tokens(&mut self, _tokens: Vec<i32>) {}
     /// Encodes `prompt` with the session's tokenizer without mutating KV state.
     fn encode_prompt(&self, _prompt: &str) -> Result<Vec<i32>, String> {
         Err("session does not expose prompt encoding".into())
@@ -464,6 +468,11 @@ impl<M: Backend> Turns for Live<M> {
         self.session.context()
     }
 
+    #[cfg(feature = "cuda")]
+    fn set_context_tokens(&mut self, tokens: Vec<i32>) {
+        self.session.set_context(tokens);
+    }
+
     fn encode_prompt(&self, prompt: &str) -> Result<Vec<i32>, String> {
         self.session.encode_prompt(prompt)
     }
@@ -587,6 +596,7 @@ pub(crate) struct ServeLoadOpts {
     pub backend: String,
     pub cache_type: String,
     pub max_context: Option<usize>,
+    pub loops: Option<usize>,
     pub verify: String,
     pub verify_key: Option<String>,
     pub mtp: bool,
@@ -609,6 +619,7 @@ struct ModelLoadOpts {
     cache_type: String,
     max_context: Option<usize>,
     loops: Option<usize>,
+    loops_optional: bool,
     loop_exit: Option<(
         mantle_engine::inkling::AdaptiveExitRule,
         mantle_engine::inkling::KvSkipPolicy,
@@ -658,6 +669,7 @@ pub(crate) fn load(
         cache_type: cli.cache_type.clone(),
         max_context: cli.max_context,
         loops: cli.loops,
+        loops_optional: false,
         loop_exit: crate::parse_loop_exit_args(cli.loop_exit.as_deref(), &cli.loop_kv_policy)?,
         no_swa: cli.no_swa,
         profile: cli.profile,
@@ -705,7 +717,8 @@ pub(crate) fn load_for_serve(
         backend: serve.backend.clone(),
         cache_type: serve.cache_type.clone(),
         max_context: serve.max_context,
-        loops: None,
+        loops: serve.loops,
+        loops_optional: true,
         loop_exit: None,
         no_swa: false,
         profile: false,
@@ -773,6 +786,7 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
             backend: &opts.backend,
             max_context: opts.max_context,
             loops: opts.loops,
+            loops_optional: opts.loops_optional,
             loop_exit: opts.loop_exit,
             cpu_only: opts.cpu_only,
             profile: opts.profile,
@@ -952,8 +966,11 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
                             None,
                         )
                     } else {
-                        let passes = opts
-                            .loops
+                        let effective_loops = match (opts.loops, opts.loops_optional) {
+                            (Some(req), true) => instance.config.resolve_optional_loop_passes(req),
+                            (other, _) => other,
+                        };
+                        let passes = effective_loops
                             .unwrap_or_else(|| instance.config.loop_passes_max.max(1));
                         let model = InklingMtpModel::new(*instance, passes, opts.mtp_steps)?;
                         let context = model.instance().max_context;
@@ -966,9 +983,12 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
                     }
                 }
                 None => {
-                    let passes = opts
-                        .loops
-                        .unwrap_or_else(|| instance.config.default_loop_passes());
+                    let effective_loops = match (opts.loops, opts.loops_optional) {
+                        (Some(req), true) => instance.config.resolve_optional_loop_passes(req),
+                        (other, _) => other,
+                    };
+                    let passes =
+                        effective_loops.unwrap_or_else(|| instance.config.default_loop_passes());
                     let mut model = Runner::load_with_passes(*instance, passes)?;
                     let arch_name = model.instance().config.arch.clone();
                     let active_specache = match (opts.specache, model.supports_specache()) {

@@ -87,7 +87,11 @@ impl DeviceModel {
             handle.set_graph_replay_suppressed(graph_replay_requested && profiling_active);
         }
         let placement = options.effective_moe_placement();
-        let loop_passes = looped::resolve_loop_passes(&instance, options.loop_passes)?;
+        let requested_loops = match (options.loop_passes, options.loop_passes_optional) {
+            (Some(requested), true) => instance.config.resolve_optional_loop_passes(requested),
+            (other, _) => other,
+        };
+        let loop_passes = looped::resolve_loop_passes(&instance, requested_loops)?;
         let specache_opts = options.specache.as_ref();
         validate_supported_with(
             &instance,
@@ -1497,7 +1501,7 @@ pub(super) fn resolve_auto_qsa_specache_with(
     if full_kv_layers == 0 || instance.max_context <= max_qsa_sel.saturating_mul(2) {
         return Ok(None);
     }
-    let candidate = DeviceSpecacheOptions::default();
+    let mut candidate = DeviceSpecacheOptions::default();
     let dense_kv = planned_kv_footprint_with(
         instance,
         options.kv_type,
@@ -1521,12 +1525,51 @@ pub(super) fn resolve_auto_qsa_specache_with(
     let no_shared = vec![false; instance.layers.len()];
     let full_weights = planned_weight_bytes_with(instance, false, &all_moe, &no_shared)?;
     let (full_aux, _) = planned_aux_bytes(instance, &all_moe, &no_shared, loop_passes)?;
-    if full_weights
-        .saturating_add(full_aux)
-        .saturating_add(dense_kv)
-        <= budget
-    {
+    let all_moe_fixed = full_weights.saturating_add(full_aux);
+    if all_moe_fixed.saturating_add(dense_kv) <= budget {
         return Ok(None);
+    }
+
+    // Size the QSA hot cache so prompts up to the hot capacity run 100%
+    // identity-mapped in VRAM without thrashing at `qsa_max_selected + 1`,
+    // while preserving headroom for >=128k (or >=64k) context when all MoE
+    // layers fit, and staying lean under partial offload.
+    let overhead = FIT_HEADROOM
+        .saturating_add(AUTO_MOE_DRIVER_OVERHEAD)
+        .saturating_add(64 << 20);
+    if all_moe_fixed.saturating_add(overhead) < budget {
+        let kv_budget = budget.saturating_sub(all_moe_fixed.saturating_add(overhead));
+        let targets = if options.fit_context.is_some() {
+            [
+                instance.max_context.min(131_072),
+                instance.max_context.min(65_536),
+            ]
+        } else {
+            [instance.max_context, instance.max_context]
+        };
+        'choose: for target_ctx in targets {
+            for &slots in &[16_384usize, 12_288, 8_192, 4_096] {
+                let mut probe = candidate;
+                probe.hot_cache_slots = slots.max(max_qsa_sel).min(target_ctx);
+                let kv_fp = planned_kv_footprint_with(
+                    instance,
+                    options.kv_type,
+                    target_ctx,
+                    loop_passes,
+                    Some(&probe),
+                )?;
+                if kv_fp <= kv_budget {
+                    candidate = probe;
+                    break 'choose;
+                }
+            }
+        }
+    } else if budget >= (8 << 30) {
+        // Under partial offload on >= 8 GiB cards, keep 2x the QSA window hot
+        // (~+22 MiB on Qwen4) so decode doesn't thrash at `qsa_max_selected + 1`.
+        candidate.hot_cache_slots = candidate
+            .hot_cache_slots
+            .max(max_qsa_sel.saturating_mul(2).min(4_096));
     }
     Ok(Some(candidate))
 }

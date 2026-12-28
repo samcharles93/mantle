@@ -18,7 +18,7 @@ use std::path::PathBuf;
 
 use mantle_cuda::{
     Cuda, DeviceError, DeviceKvType, DeviceModel, DeviceOptions, DeviceSequenceState,
-    DeviceSpecacheOptions, FIT_HEADROOM, SpecacheProxyBits,
+    DeviceSpecacheOptions, FIT_HEADROOM, PinnedChunkPool, SpecacheProxyBits,
 };
 use mantle_engine::kv::{AttnCache, KvDtype};
 use mantle_engine::model::Mat;
@@ -1250,6 +1250,152 @@ fn qsa_specache_prefill_decode_reset_rewind_parity() {
                 abs < tol,
                 "QSA {kv_type:?} post-reset step {i} parity failed: abs={abs:.3e}, rel={rel:.3e}"
             );
+        }
+    }
+}
+
+#[test]
+fn qsa_specache_live_park_and_restore_parity() {
+    let Some(_) = device_or_skip() else { return };
+    let _gpu = mantle_testkit::gpu_lock();
+
+    let vocab = 64;
+    let max_ctx = 128;
+    let budget = 32;
+    let compress_ratio = 8;
+
+    // Exercise both identity-mapped (len=20 <= total_slots=39) and overflow
+    // (len=50 > total_slots=39) live park/restore across F16 and Q8 KV.
+    for kv_type in [DeviceKvType::F16, DeviceKvType::Q8] {
+        let sc_opts = DeviceOptions {
+            max_context: max_ctx,
+            kv_type,
+            specache: Some(DeviceSpecacheOptions {
+                top_k: 16,
+                sinks: 4,
+                recent: 8,
+                hot_cache_slots: 32,
+                bits: SpecacheProxyBits::TwoBit,
+                calibrate_channels: true,
+            }),
+            ..DeviceOptions::default()
+        };
+        let dense_opts = DeviceOptions {
+            max_context: max_ctx,
+            kv_type,
+            ..DeviceOptions::default()
+        };
+
+        let mut sc = DeviceModel::from_instance(
+            Cuda::new().expect("cuda"),
+            synthetic_qsa_instance(
+                2,
+                64,
+                128,
+                4,
+                2,
+                32,
+                vocab,
+                max_ctx,
+                2,
+                32,
+                budget,
+                compress_ratio,
+            ),
+            &sc_opts,
+        )
+        .expect("QSA SpeCache load");
+        let mut dense = DeviceModel::from_instance(
+            Cuda::new().expect("cuda"),
+            synthetic_qsa_instance(
+                2,
+                64,
+                128,
+                4,
+                2,
+                32,
+                vocab,
+                max_ctx,
+                2,
+                32,
+                budget,
+                compress_ratio,
+            ),
+            &dense_opts,
+        )
+        .expect("QSA dense load");
+
+        let tol = match kv_type {
+            DeviceKvType::F16 => 1e-4,
+            DeviceKvType::Q8 => 5e-3,
+            DeviceKvType::Fp4 => unreachable!(),
+        };
+        let pool = PinnedChunkPool::new(8 * 1024 * 1024, 1024 * 1024);
+
+        for (case, prompt_len) in [("identity", 20usize), ("overflow", 50usize)] {
+            dense.reset().expect("dense reset");
+            sc.reset().expect("sc reset");
+
+            let prompt = make_tokens(21 + prompt_len as u32, prompt_len, vocab);
+            let _ = dense.prefill(&prompt).expect("dense prefill");
+            let _ = sc.prefill(&prompt).expect("sc prefill");
+
+            // Take a pre-thinking checkpoint, generate a few tokens, then park both
+            // the end-of-turn state and the checkpoint before an unrelated side call
+            // overwrites live VRAM.
+            dense.checkpoint().expect("dense ckpt");
+            sc.checkpoint().expect("sc ckpt");
+            assert_eq!(sc.latest_checkpoint_pos(), None);
+
+            let think_toks = make_tokens(300 + prompt_len as u32, 6, vocab);
+            for &tok in &think_toks {
+                let _ = dense.forward_token(tok).expect("dense think");
+                let _ = sc.forward_token(tok).expect("sc think");
+            }
+            assert_eq!(sc.latest_checkpoint_pos(), Some(prompt_len));
+
+            let parked_full = sc
+                .park_live_sequence_async(&pool, &mut |_| {})
+                .expect("park live full");
+            assert_eq!(sc.rewind_to(prompt_len), Some(prompt_len));
+            let parked_ckpt = sc
+                .park_live_sequence_async(&pool, &mut |_| {})
+                .expect("park live ckpt");
+
+            // Side call completely wipes and overwrites live VRAM.
+            sc.reset().expect("side reset");
+            let side_prompt = make_tokens(777, 15, vocab);
+            let _ = sc.prefill(&side_prompt).expect("side prefill");
+
+            // 1. Restore full end-of-turn snapshot and verify append-only continuation.
+            sc.restore_live_sequence(&pool, &parked_full)
+                .expect("restore live full");
+            let cont_toks = make_tokens(900 + prompt_len as u32, 12, vocab);
+            for (i, &tok) in cont_toks.iter().enumerate() {
+                let want = dense.forward_token(tok).expect("dense full cont");
+                let got = sc.forward_token(tok).expect("sc full cont");
+                let (abs, rel) = rel_err(&got, &want);
+                assert!(
+                    abs < tol,
+                    "QSA {kv_type:?} {case} full live restore step {i} failed: abs={abs:.3e}, rel={rel:.3e}"
+                );
+            }
+
+            // 2. Restore pre-thinking checkpoint snapshot and verify thinking-stripped
+            // continuation matches dense after rewind.
+            assert_eq!(dense.rewind_to(prompt_len), Some(prompt_len));
+            sc.restore_live_sequence(&pool, &parked_ckpt)
+                .expect("restore live ckpt");
+            let stripped_toks = make_tokens(1400 + prompt_len as u32, 12, vocab);
+            for (i, &tok) in stripped_toks.iter().enumerate() {
+                let want = dense.forward_token(tok).expect("dense stripped cont");
+                let got = sc.forward_token(tok).expect("sc stripped cont");
+                let (abs, rel) = rel_err(&got, &want);
+                assert!(
+                    abs < tol,
+                    "QSA {kv_type:?} {case} ckpt live restore step {i} failed: abs={abs:.3e}, rel={rel:.3e}"
+                );
+            }
         }
     }
 }

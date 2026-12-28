@@ -11,11 +11,12 @@ use super::{
 };
 use crate::{
     Cuda, DeviceBuffer, PinnedBuffer, SPECACHE_PROXY_BLOCK, SpecacheKvCache, SpecacheKvCacheMut,
-    SpecacheProxyBits, StreamEvent, specache_append_kv, specache_append_kv_with_mirror,
-    specache_attend_gathered, specache_calib_stats, specache_prefill_tile_merge,
-    specache_quantize_keys, specache_scatter_misses, specache_score_proxy_topk,
-    specache_score_scratch_bytes, store_kv_f16_rows, store_kv_fp4_rows, store_kv_pairs_f16,
-    store_kv_pairs_fp4, store_kv_pairs_q8_row_broadcast, store_kv_q8_rows,
+    SpecacheProxyBits, SpecacheSlotMode, StreamEvent, specache_append_kv, specache_append_kv_rows,
+    specache_append_kv_with_mirror, specache_attend_gathered, specache_attend_gathered_with_mode,
+    specache_calib_stats, specache_prefill_tile_merge, specache_quantize_keys,
+    specache_scatter_misses, specache_score_proxy_topk, specache_score_scratch_bytes,
+    store_kv_f16_rows, store_kv_fp4_rows, store_kv_pairs_f16, store_kv_pairs_fp4,
+    store_kv_pairs_q8_row_broadcast, store_kv_q8_rows,
 };
 
 /// Tokens per lazily allocated Tier-1 host RAM KV page.
@@ -23,6 +24,12 @@ const PAGE_TOKENS: usize = 1024;
 
 /// Maximum rows per double-buffered VRAM tile during chunked exact long prefill.
 pub(super) const SPECACHE_PREFILL_TILE_ROWS: usize = 2048;
+
+/// Maximum rows per batched QSA+SpeCache sparse prefill attention launch.
+const QSA_PREFILL_BATCH_SLOTS: usize = 64;
+
+/// Maximum context length using O(1) dense `Vec<u32>` `PosToSlot` tables.
+const DENSE_U32_MAX_CONTEXT: usize = 2_097_152;
 
 /// Minimum initial rows to trigger immediate GPU calibration on chunk 0.
 const CALIB_MIN_ROWS: usize = 16;
@@ -35,6 +42,7 @@ const LAZY_CALIB_MAX_ROWS: usize = 256;
 const LAZY_QUANT_CHUNK_ROWS: usize = 128;
 
 const EMPTY_SLOT_U16: u16 = u16::MAX;
+const EMPTY_SLOT_U32: u32 = u32::MAX;
 const EMPTY_POS: usize = usize::MAX;
 
 /// True when `layer` owns a full-attention KV cache and should use SpeCache.
@@ -290,6 +298,14 @@ pub(super) fn planned_specache_shared_bytes(
         .checked_mul(2)
         .and_then(|v| v.checked_mul(4))
         .ok_or_else(overflow)?;
+    let qsa_batch_slot_bytes = if qsa_cap > 0 {
+        QSA_PREFILL_BATCH_SLOTS
+            .checked_mul(qsa_cap.saturating_add(1))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(overflow)?
+    } else {
+        0
+    };
     let miss_kv_bufs =
         exact_kv_buf_sizes(kv_type, max_miss_rows, dims.max_head_dim).ok_or_else(overflow)?;
     let tile_bufs =
@@ -304,6 +320,7 @@ pub(super) fn planned_specache_shared_bytes(
             slot_table_bytes,
             id_slot_bytes,
             miss_desc_bytes,
+            qsa_batch_slot_bytes,
         ],
         granule,
     )
@@ -711,7 +728,8 @@ impl ExactKvPinned {
 // Tier 1: Lazily paged host KV storage (token-major pages of PAGE_TOKENS rows)
 // ---------------------------------------------------------------------------
 
-enum HostKvPage {
+#[derive(Clone)]
+pub(super) enum HostKvPage {
     F16 {
         k: Vec<u16>,
         v: Vec<u16>,
@@ -731,6 +749,23 @@ enum HostKvPage {
 }
 
 impl HostKvPage {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::F16 { k, v } => (k.len() + v.len()) * 2,
+            Self::Q8 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+            } => k.len() + v.len() + (k_scales.len() + v_scales.len()) * 4,
+            Self::Fp4 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+            } => k.len() + v.len() + k_scales.len() + v_scales.len(),
+        }
+    }
     fn alloc(kv_type: DeviceKvType, kv_stride: usize) -> (Self, usize) {
         let elems = PAGE_TOKENS * kv_stride;
         match kv_type {
@@ -807,6 +842,39 @@ impl PagedHostKv {
             DeviceKvType::Q8 => self.max_context * (self.kv_stride * 2 + self.blocks_per_row * 8),
             DeviceKvType::Fp4 => self.max_context * (self.kv_stride + self.blocks_per_row * 2),
         }
+    }
+
+    fn snapshot_bytes_up_to(&self, pos: usize) -> usize {
+        let live_pages = pos.div_ceil(PAGE_TOKENS).min(self.pages.len());
+        self.pages[..live_pages]
+            .iter()
+            .filter_map(Option::as_ref)
+            .map(HostKvPage::byte_len)
+            .sum()
+    }
+
+    fn snapshot_up_to(&self, pos: usize) -> (Vec<Option<HostKvPage>>, usize) {
+        let live_pages = pos.div_ceil(PAGE_TOKENS).min(self.pages.len());
+        let pages: Vec<Option<HostKvPage>> = self.pages[..live_pages].to_vec();
+        let bytes = pages
+            .iter()
+            .filter_map(Option::as_ref)
+            .map(HostKvPage::byte_len)
+            .sum();
+        (pages, bytes)
+    }
+
+    fn restore_from(&mut self, saved: &[Option<HostKvPage>]) {
+        let mut allocated = 0usize;
+        for (i, dst) in self.pages.iter_mut().enumerate() {
+            if let Some(Some(page)) = saved.get(i) {
+                allocated += page.byte_len();
+                *dst = Some(page.clone());
+            } else {
+                *dst = None;
+            }
+        }
+        self.allocated_bytes = allocated;
     }
 
     fn ensure_page_mut(&mut self, page_idx: usize) -> &mut HostKvPage {
@@ -1195,14 +1263,17 @@ impl PagedHostKv {
 // ---------------------------------------------------------------------------
 
 enum PosToSlot {
-    Dense(Vec<u16>),
+    DenseU16(Vec<u16>),
+    DenseU32(Vec<u32>),
     Sparse(HashMap<usize, u32>),
 }
 
 impl PosToSlot {
     fn new(max_context: usize, capacity: usize) -> Self {
         if max_context <= 65_536 && capacity < EMPTY_SLOT_U16 as usize {
-            Self::Dense(vec![EMPTY_SLOT_U16; max_context])
+            Self::DenseU16(vec![EMPTY_SLOT_U16; max_context])
+        } else if max_context <= DENSE_U32_MAX_CONTEXT && capacity < EMPTY_SLOT_U32 as usize {
+            Self::DenseU32(vec![EMPTY_SLOT_U32; max_context])
         } else {
             Self::Sparse(HashMap::with_capacity(capacity))
         }
@@ -1211,9 +1282,13 @@ impl PosToSlot {
     #[inline]
     fn get(&self, pos: usize) -> Option<usize> {
         match self {
-            Self::Dense(tbl) => {
+            Self::DenseU16(tbl) => {
                 let v = *tbl.get(pos)?;
                 (v != EMPTY_SLOT_U16).then_some(v as usize)
+            }
+            Self::DenseU32(tbl) => {
+                let v = *tbl.get(pos)?;
+                (v != EMPTY_SLOT_U32).then_some(v as usize)
             }
             Self::Sparse(map) => map.get(&pos).map(|&v| v as usize),
         }
@@ -1222,7 +1297,8 @@ impl PosToSlot {
     #[inline]
     fn insert(&mut self, pos: usize, slot: usize) {
         match self {
-            Self::Dense(tbl) => tbl[pos] = slot as u16,
+            Self::DenseU16(tbl) => tbl[pos] = slot as u16,
+            Self::DenseU32(tbl) => tbl[pos] = slot as u32,
             Self::Sparse(map) => {
                 map.insert(pos, slot as u32);
             }
@@ -1232,9 +1308,14 @@ impl PosToSlot {
     #[inline]
     fn remove(&mut self, pos: usize) {
         match self {
-            Self::Dense(tbl) => {
+            Self::DenseU16(tbl) => {
                 if let Some(entry) = tbl.get_mut(pos) {
                     *entry = EMPTY_SLOT_U16;
+                }
+            }
+            Self::DenseU32(tbl) => {
+                if let Some(entry) = tbl.get_mut(pos) {
+                    *entry = EMPTY_SLOT_U32;
                 }
             }
             Self::Sparse(map) => {
@@ -1310,6 +1391,45 @@ impl HeadHotCache {
         Some(slot)
     }
 
+    /// Like [`Self::lookup_and_pin`], also returning whether `slot` was newly
+    /// pinned in the current epoch.
+    #[inline]
+    fn lookup_and_pin_counted(&mut self, pos: usize) -> Option<(usize, bool)> {
+        let slot = self.pos_to_slot.get(pos)?;
+        let newly_pinned = self.slot_epoch[slot] != self.epoch;
+        self.slot_epoch[slot] = self.epoch;
+        self.slot_refbit[slot] = 1;
+        Some((slot, newly_pinned))
+    }
+
+    #[inline]
+    fn is_pinned_pos(&self, pos: usize) -> bool {
+        self.pos_to_slot
+            .get(pos)
+            .is_some_and(|slot| self.slot_epoch[slot] == self.epoch)
+    }
+
+    /// Records identity-mapped positions `[start..end)` (`slot == pos`) without
+    /// running CLOCK scans.
+    fn record_identity_range(&mut self, start: usize, end: usize) {
+        debug_assert!(end <= self.capacity);
+        for p in start..end {
+            let old_pos = self.slot_to_pos[p];
+            if old_pos != EMPTY_POS && old_pos != p {
+                self.pos_to_slot.remove(old_pos);
+            }
+            self.slot_to_pos[p] = p;
+            self.slot_epoch[p] = self.epoch;
+            self.slot_refbit[p] = 1;
+            self.pos_to_slot.insert(p, p);
+        }
+        if end < self.capacity {
+            self.clock_hand = end;
+        } else {
+            self.clock_hand = 0;
+        }
+    }
+
     /// Claims one slot not pinned by the current epoch via CLOCK second-chance.
     fn claim_slot(&mut self, pos: usize) -> Result<usize, DeviceError> {
         let cap = self.capacity;
@@ -1356,6 +1476,16 @@ struct SpecacheLayerStats {
     bytes_fetched_h2d: u64,
 }
 
+/// Host-side snapshot of one [`SpecacheLayer`] for live-sequence parking.
+pub(super) struct SpecacheHostSnapshot {
+    pub(super) kv_index: usize,
+    pub(super) len: usize,
+    pub(super) quantized_len: usize,
+    pub(super) calibrated: bool,
+    pub(super) calib_end: usize,
+    pub(super) pages: Vec<Option<HostKvPage>>,
+}
+
 pub(super) struct SpecacheLayer {
     kv_heads: usize,
     head_dim: usize,
@@ -1368,6 +1498,9 @@ pub(super) struct SpecacheLayer {
     top_k: usize,
     bits: SpecacheProxyBits,
     qsa_indexed: bool,
+    /// True on QSA layers while every stored token `p in 0..len` sits directly
+    /// at `slot == p` in `exact_cache` (zero D2H/H2D/CPU hot-cache overhead).
+    identity_mapped: bool,
     calibrate_channels: bool,
     layer_id: usize,
     kv_index: usize,
@@ -1443,7 +1576,10 @@ impl SpecacheLayer {
         let total_slots = (sinks + recent + hot_slots).max(1);
         let exact_cache = ExactKvDev::alloc(cuda, kv_type, kv_heads * total_slots, head_dim)?;
         let host_kv = PagedHostKv::new(kv_type, kv_heads, head_dim, max_context);
-        let hot_caches = (0..kv_heads)
+        // QSA selects identical token positions across all KV heads, so a single
+        // shared hot-cache table tracks every head's slot assignment.
+        let hot_cache_count = if qsa_indexed { 1 } else { kv_heads };
+        let hot_caches = (0..hot_cache_count)
             .map(|_| HeadHotCache::new(max_context, hot_slots))
             .collect();
 
@@ -1461,6 +1597,7 @@ impl SpecacheLayer {
             top_k: opts.top_k,
             bits: opts.bits,
             qsa_indexed,
+            identity_mapped: qsa_indexed,
             calibrate_channels,
             layer_id,
             kv_index,
@@ -1511,10 +1648,100 @@ impl SpecacheLayer {
         self.calib_end = 0;
         self.quantized_len = 0;
         self.len = 0;
+        self.identity_mapped = self.qsa_indexed;
         for hc in &mut self.hot_caches {
             hc.reset();
         }
         self.stats = SpecacheLayerStats::default();
+    }
+
+    #[inline]
+    pub(super) fn total_slots(&self) -> usize {
+        self.total_slots
+    }
+
+    #[inline]
+    pub(super) fn is_identity_mapped(&self) -> bool {
+        self.identity_mapped
+    }
+
+    #[inline]
+    pub(super) fn clear_identity_mapped(&mut self) {
+        self.identity_mapped = false;
+    }
+
+    pub(super) fn snapshot_host_bytes(&self, pos: usize) -> usize {
+        self.host_kv.snapshot_bytes_up_to(pos)
+    }
+
+    pub(super) fn snapshot_host(&self, pos: usize) -> SpecacheHostSnapshot {
+        let (pages, _host_bytes) = self.host_kv.snapshot_up_to(pos);
+        SpecacheHostSnapshot {
+            kv_index: self.kv_index,
+            len: self.len.min(pos),
+            quantized_len: self.quantized_len.min(pos),
+            calibrated: self.calibrated,
+            calib_end: self.calib_end,
+            pages,
+        }
+    }
+
+    pub(super) fn k_proxy_park_slice(&self, pos: usize) -> Option<(&DeviceBuffer, usize)> {
+        let buf = self.k_proxy.as_ref()?;
+        let bytes = pos
+            .saturating_mul(self.bits.row_bytes(self.kv_stride))
+            .min(buf.byte_len());
+        Some((buf, bytes))
+    }
+
+    pub(super) fn calib_park_slice(&self) -> Option<(&DeviceBuffer, usize)> {
+        let buf = self.calib.as_ref()?;
+        Some((buf, buf.byte_len()))
+    }
+
+    pub(super) fn restore_host_and_seed(
+        &mut self,
+        cuda: &Cuda,
+        shared: &mut SpecacheShared,
+        snap: &SpecacheHostSnapshot,
+    ) -> Result<(), DeviceError> {
+        self.host_kv.restore_from(&snap.pages);
+        self.len = snap.len;
+        self.quantized_len = snap.quantized_len;
+        self.calibrated = snap.calibrated;
+        self.calib_end = snap.calib_end;
+        for hc in &mut self.hot_caches {
+            hc.reset();
+        }
+        self.identity_mapped = self.qsa_indexed && snap.len <= self.total_slots;
+        if snap.len == 0 {
+            return Ok(());
+        }
+        if self.qsa_indexed {
+            if self.identity_mapped {
+                let mut entries = std::mem::take(&mut shared.miss_entries);
+                entries.clear();
+                for pos in 0..snap.len {
+                    for kv_h in 0..self.kv_heads {
+                        entries.push((kv_h, pos, pos));
+                    }
+                }
+                let res = scatter_entries_from_host(cuda, shared, self, &entries);
+                shared.miss_entries = entries;
+                res?;
+                self.hot_caches[0].record_identity_range(0, snap.len);
+            }
+        } else {
+            let sink_hi = snap.len.min(self.sinks);
+            if sink_hi > 0 {
+                seed_vram_window_positions(cuda, shared, self, 0, sink_hi)?;
+            }
+            let recent_lo = snap.len.saturating_sub(self.recent).max(self.sinks);
+            if recent_lo < snap.len {
+                seed_vram_window_positions(cuda, shared, self, recent_lo, snap.len)?;
+            }
+        }
+        Ok(())
     }
 
     #[inline]
@@ -1703,16 +1930,19 @@ pub(super) struct SpecacheShared {
     max_miss_rows: usize,
     max_kv_stride: usize,
     max_blocks_per_row: usize,
+    qsa_batch_slot_stride: usize,
     score_scratch: Option<DeviceBuffer>,
     dev_topk_pos: DeviceBuffer,
     dev_slot_table: DeviceBuffer,
     identity_slot_table: DeviceBuffer,
+    dev_qsa_batch_slots: Option<DeviceBuffer>,
     dev_miss_desc: DeviceBuffer,
     dev_miss_kv: ExactKvDev,
     prefill_tiles: [ExactKvDev; 2],
     d2h_dev: ExactKvDev,
     pinned_topk_pos: PinnedBuffer,
     pinned_slot_table: PinnedBuffer,
+    pinned_qsa_batch_slots: Option<PinnedBuffer>,
     pinned_miss_desc: PinnedBuffer,
     pinned_miss_kv: ExactKvPinned,
     pinned_prefill_tiles: [ExactKvPinned; 2],
@@ -1725,6 +1955,7 @@ pub(super) struct SpecacheShared {
     tile_pinned_in_flight: [bool; 2],
     pending_d2h: Vec<PendingD2h>,
     miss_entries: Vec<(usize, usize, usize)>,
+    qsa_pos_host: Vec<i32>,
 }
 
 impl SpecacheShared {
@@ -1770,6 +2001,14 @@ impl SpecacheShared {
             .checked_mul(window_cap)
             .ok_or_else(overflow)?;
         let miss_desc_len = max_miss_rows.checked_mul(2).ok_or_else(overflow)?;
+        let qsa_batch_slot_stride = if qsa_cap > 0 {
+            qsa_cap.saturating_add(1)
+        } else {
+            0
+        };
+        let qsa_batch_slots_len = QSA_PREFILL_BATCH_SLOTS
+            .checked_mul(qsa_batch_slot_stride)
+            .ok_or_else(overflow)?;
 
         let score_scratch = (score_scratch_len > 0)
             .then(|| cuda.alloc_u8(score_scratch_len))
@@ -1777,6 +2016,9 @@ impl SpecacheShared {
         let dev_topk_pos = cuda.alloc_i32(topk_len)?;
         let dev_slot_table = cuda.alloc_i32(slot_table_len)?;
         let identity_slot_table = cuda.alloc_i32(id_slot_len)?;
+        let dev_qsa_batch_slots = (qsa_batch_slots_len > 0)
+            .then(|| cuda.alloc_i32(qsa_batch_slots_len))
+            .transpose()?;
         let mut id_host = vec![0i32; id_slot_len];
         for kv_h in 0..dims.max_kv_heads {
             let base = kv_h * window_cap;
@@ -1796,6 +2038,9 @@ impl SpecacheShared {
 
         let pinned_topk_pos = PinnedBuffer::new(cuda, topk_len)?;
         let pinned_slot_table = PinnedBuffer::new(cuda, slot_table_len)?;
+        let pinned_qsa_batch_slots = (qsa_batch_slots_len > 0)
+            .then(|| PinnedBuffer::new(cuda, qsa_batch_slots_len))
+            .transpose()?;
         let pinned_miss_desc = PinnedBuffer::new(cuda, miss_desc_len)?;
         let pinned_miss_kv = ExactKvPinned::alloc(cuda, kv_type, max_miss_rows, dims.max_head_dim)?;
         let pinned_prefill_tiles = [
@@ -1811,16 +2056,19 @@ impl SpecacheShared {
             max_miss_rows,
             max_kv_stride: dims.max_kv_stride,
             max_blocks_per_row: scale_blocks_per_elems(kv_type, dims.max_kv_stride),
+            qsa_batch_slot_stride,
             score_scratch,
             dev_topk_pos,
             dev_slot_table,
             identity_slot_table,
+            dev_qsa_batch_slots,
             dev_miss_desc,
             dev_miss_kv,
             prefill_tiles,
             d2h_dev,
             pinned_topk_pos,
             pinned_slot_table,
+            pinned_qsa_batch_slots,
             pinned_miss_desc,
             pinned_miss_kv,
             pinned_prefill_tiles,
@@ -1833,6 +2081,7 @@ impl SpecacheShared {
             tile_pinned_in_flight: [false, false],
             pending_d2h: Vec::with_capacity(dims.layer_count),
             miss_entries: Vec::with_capacity(max_miss_rows),
+            qsa_pos_host: Vec::with_capacity(qsa_cap),
         })
     }
 
@@ -1843,6 +2092,10 @@ impl SpecacheShared {
             + self.dev_topk_pos.byte_len()
             + self.dev_slot_table.byte_len()
             + self.identity_slot_table.byte_len()
+            + self
+                .dev_qsa_batch_slots
+                .as_ref()
+                .map_or(0, DeviceBuffer::byte_len)
             + self.dev_miss_desc.byte_len()
             + self.dev_miss_kv.byte_len()
             + self.prefill_tiles[0].byte_len()
@@ -1850,7 +2103,7 @@ impl SpecacheShared {
             + self.d2h_dev.byte_len()
     }
 
-    fn wait_miss_h2d(&mut self) -> Result<(), DeviceError> {
+    pub(super) fn wait_miss_h2d(&mut self) -> Result<(), DeviceError> {
         if self.miss_h2d_in_flight {
             self.miss_h2d_done.synchronize()?;
             self.miss_h2d_in_flight = false;
@@ -2149,130 +2402,510 @@ impl SpecacheLayer {
         Ok(())
     }
 
-    /// Resolves QSA-selected positions against the Tier-3 VRAM hot cache,
-    /// fetches any misses from `host_kv` (and optionally appends `new_token_kv`
-    /// directly on device), and runs `specache_attend_gathered`.
+    /// Writes `(k_normed, v_source)` at `pos` into `exact_cache[write_slot]`
+    /// and mirrors it asynchronously into `host_kv` using a single fused kernel
+    /// whenever the dtype block layout aligns per head.
+    fn append_and_mirror_decode_slot(
+        &mut self,
+        cuda: &Cuda,
+        shared: &mut SpecacheShared,
+        k_normed: &DeviceBuffer,
+        v_source: &DeviceBuffer,
+        pos: usize,
+        write_slot: usize,
+    ) -> Result<(), DeviceError> {
+        let kv_heads = self.kv_heads;
+        let head_dim = self.head_dim;
+        let can_fuse_mirror = match &shared.d2h_dev {
+            ExactKvDev::F16 { .. } => true,
+            ExactKvDev::Q8 { .. } => {
+                head_dim.is_multiple_of(32) && self.blocks_per_row == kv_heads * (head_dim / 32)
+            }
+            ExactKvDev::Fp4 { .. } => {
+                head_dim.is_multiple_of(16) && self.blocks_per_row == kv_heads * (head_dim / 16)
+            }
+        };
+        if can_fuse_mirror {
+            let row_off = self.layer_id * shared.max_kv_stride;
+            let scale_off = self.layer_id * shared.max_blocks_per_row;
+            match &mut shared.d2h_dev {
+                ExactKvDev::F16 { k, v } => {
+                    let mut k_row = k.view(row_off, self.kv_stride)?;
+                    let mut v_row = v.view(row_off, self.kv_stride)?;
+                    specache_append_kv_with_mirror(
+                        cuda,
+                        k_normed,
+                        v_source,
+                        self.exact_cache.as_view_mut(),
+                        Some(SpecacheKvCacheMut::F16 {
+                            k: &mut k_row,
+                            v: &mut v_row,
+                        }),
+                        None,
+                        write_slot,
+                        kv_heads,
+                        self.total_slots,
+                        head_dim,
+                    )?;
+                }
+                ExactKvDev::Q8 {
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                } => {
+                    let mut k_row = k.view(row_off, self.kv_stride)?;
+                    let mut ks_row = k_scales.view(scale_off, self.blocks_per_row)?;
+                    let mut v_row = v.view(row_off, self.kv_stride)?;
+                    let mut vs_row = v_scales.view(scale_off, self.blocks_per_row)?;
+                    specache_append_kv_with_mirror(
+                        cuda,
+                        k_normed,
+                        v_source,
+                        self.exact_cache.as_view_mut(),
+                        Some(SpecacheKvCacheMut::Q8 {
+                            k_q8: &mut k_row,
+                            k_scales: &mut ks_row,
+                            v_q8: &mut v_row,
+                            v_scales: &mut vs_row,
+                        }),
+                        None,
+                        write_slot,
+                        kv_heads,
+                        self.total_slots,
+                        head_dim,
+                    )?;
+                }
+                ExactKvDev::Fp4 {
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                } => {
+                    let mut k_row = k.view(row_off / 2, self.kv_stride / 2)?;
+                    let mut ks_row = k_scales.view(scale_off, self.blocks_per_row)?;
+                    let mut v_row = v.view(row_off / 2, self.kv_stride / 2)?;
+                    let mut vs_row = v_scales.view(scale_off, self.blocks_per_row)?;
+                    specache_append_kv_with_mirror(
+                        cuda,
+                        k_normed,
+                        v_source,
+                        self.exact_cache.as_view_mut(),
+                        Some(SpecacheKvCacheMut::Fp4 {
+                            k_fp4: &mut k_row,
+                            k_scales: &mut ks_row,
+                            v_fp4: &mut v_row,
+                            v_scales: &mut vs_row,
+                        }),
+                        None,
+                        write_slot,
+                        kv_heads,
+                        self.total_slots,
+                        head_dim,
+                    )?;
+                }
+            }
+            self.queue_mirror_d2h_async(cuda, shared, pos)?;
+        } else {
+            specache_append_kv(
+                cuda,
+                k_normed,
+                v_source,
+                self.exact_cache.as_view_mut(),
+                None,
+                write_slot,
+                kv_heads,
+                self.total_slots,
+                head_dim,
+            )?;
+            self.mirror_decode_kv_async(cuda, shared, k_normed, v_source, pos)?;
+        }
+        Ok(())
+    }
+
+    /// Directly populates `exact_cache` slots `[start_pos..start_pos + n)` on
+    /// GPU and registers them in the identity-mapped QSA hot cache.
+    pub(super) fn seed_qsa_identity_prefill(
+        &mut self,
+        cuda: &Cuda,
+        k_normed: &DeviceBuffer,
+        v: &DeviceBuffer,
+        start_pos: usize,
+        n: usize,
+    ) -> Result<(), DeviceError> {
+        debug_assert!(self.identity_mapped && start_pos + n <= self.total_slots);
+        specache_append_kv_rows(
+            cuda,
+            k_normed,
+            v,
+            self.exact_cache.as_view_mut(),
+            start_pos,
+            n,
+            self.kv_heads,
+            self.total_slots,
+            self.head_dim,
+        )?;
+        self.hot_caches[0].record_identity_range(start_pos, start_pos + n);
+        Ok(())
+    }
+
+    /// Runs QSA decode store + attention on a SpeCache layer.
+    ///
+    /// While `pos < total_slots` and identity-mapped, every token sits directly
+    /// at `slot == pos` in VRAM so decode avoids D2H selection download, CPU
+    /// hot-cache lookup, and H2D slot upload completely. Past `total_slots`,
+    /// resolves through a single shared O(1) `HeadHotCache` and fused KV mirror.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn attend_qsa_selected_positions(
+    pub(super) fn decode_qsa_attention(
         &mut self,
         cuda: &Cuda,
         shared: &mut SpecacheShared,
         q_normed: &DeviceBuffer,
+        k_normed: &DeviceBuffer,
+        v_source: &DeviceBuffer,
         attn_out: &mut DeviceBuffer,
-        selected_positions: &[i32],
-        new_token_kv: Option<(usize, &DeviceBuffer, &DeviceBuffer)>,
+        selected_dev: Option<(&DeviceBuffer, usize)>,
+        owns_kv: bool,
+        pos: usize,
         n_head: usize,
         scale: f32,
         softcap: f32,
     ) -> Result<(), DeviceError> {
-        let attended_len = selected_positions.len();
-        if attended_len == 0 {
-            return Err(shape("qsa", "selected_positions must be non-empty"));
-        }
-        if attended_len > self.total_slots {
-            return Err(shape(
-                "qsa",
-                format!(
-                    "selected_len ({attended_len}) exceeds SpeCache hot slots ({})",
-                    self.total_slots
-                ),
-            ));
-        }
-
-        // Wait for any prior async H2D from `pinned_slot_table` / `pinned_miss_*`.
-        shared.wait_miss_h2d()?;
-
         let kv_heads = self.kv_heads;
         let head_dim = self.head_dim;
-        let slot_stride = shared.max_slot_stride;
 
-        for hc in &mut self.hot_caches {
-            hc.advance_epoch();
+        // Fast zero-sync GPU path when every token `0..=pos` fits identity-mapped in VRAM.
+        if self.identity_mapped && pos < self.total_slots {
+            if owns_kv {
+                self.append_and_mirror_decode_slot(cuda, shared, k_normed, v_source, pos, pos)?;
+                self.hot_caches[0].record_identity_range(pos, pos + 1);
+                self.len = pos + 1;
+            }
+            return match selected_dev {
+                None => specache_attend_gathered_with_mode(
+                    cuda,
+                    q_normed,
+                    self.exact_cache.as_view(),
+                    None,
+                    None,
+                    attn_out,
+                    1,
+                    n_head,
+                    kv_heads,
+                    head_dim,
+                    self.total_slots,
+                    0,
+                    pos + 1,
+                    SpecacheSlotMode::IdentityPrefix,
+                    scale,
+                    softcap,
+                )
+                .map_err(DeviceError::from),
+                Some((dev_pos, len)) => specache_attend_gathered_with_mode(
+                    cuda,
+                    q_normed,
+                    self.exact_cache.as_view(),
+                    Some(dev_pos),
+                    None,
+                    attn_out,
+                    1,
+                    n_head,
+                    kv_heads,
+                    head_dim,
+                    self.total_slots,
+                    len,
+                    len,
+                    SpecacheSlotMode::SharedRow,
+                    scale,
+                    softcap,
+                )
+                .map_err(DeviceError::from),
+            };
         }
-        if let Some((pos, k_normed, v_source)) = new_token_kv {
-            let mut write_slot = None;
-            for hc in &mut self.hot_caches {
-                let slot = hc.claim_slot(pos)?;
-                if let Some(first) = write_slot {
-                    debug_assert_eq!(slot, first);
-                } else {
-                    write_slot = Some(slot);
+
+        // Transition out of identity mode: resolve via shared O(1) CLOCK/LRU cache.
+        self.identity_mapped = false;
+        let mut qsa_pos = std::mem::take(&mut shared.qsa_pos_host);
+        qsa_pos.clear();
+        let res = (|| -> Result<(), DeviceError> {
+            match selected_dev {
+                None => {
+                    qsa_pos.extend(0..=(pos as i32));
+                }
+                Some((dev_pos, len)) => {
+                    qsa_pos.resize(len, 0);
+                    dev_pos.download_i32_prefix(cuda, &mut qsa_pos)?;
                 }
             }
-            if let Some(slot) = write_slot {
-                specache_append_kv(
-                    cuda,
-                    k_normed,
-                    v_source,
-                    self.exact_cache.as_view_mut(),
-                    None,
-                    slot,
-                    kv_heads,
-                    self.total_slots,
-                    head_dim,
-                )?;
+            let attended_len = qsa_pos.len();
+            if attended_len == 0 {
+                return Err(shape("qsa", "selected_positions must be non-empty"));
             }
-        }
+            if attended_len > self.total_slots {
+                return Err(shape(
+                    "qsa",
+                    format!(
+                        "selected_len ({attended_len}) exceeds SpeCache hot slots ({})",
+                        self.total_slots
+                    ),
+                ));
+            }
+            shared.wait_miss_h2d()?;
+            let hc = &mut self.hot_caches[0];
+            hc.advance_epoch();
+            if owns_kv {
+                let write_slot = hc.claim_slot(pos)?;
+                self.append_and_mirror_decode_slot(
+                    cuda, shared, k_normed, v_source, pos, write_slot,
+                )?;
+                self.len = pos + 1;
+            }
 
-        let mut miss_entries = std::mem::take(&mut shared.miss_entries);
-        miss_entries.clear();
-        {
-            let slot_tbl = shared.pinned_slot_table.as_i32_mut_slice();
-            for kv_h in 0..kv_heads {
-                let hc = &mut self.hot_caches[kv_h];
-                let dst_row = &mut slot_tbl[kv_h * slot_stride..kv_h * slot_stride + attended_len];
-                for (j, &pos_i32) in selected_positions.iter().enumerate() {
+            let mut miss_entries = std::mem::take(&mut shared.miss_entries);
+            miss_entries.clear();
+            {
+                let hc = &mut self.hot_caches[0];
+                let slot_tbl = shared.pinned_slot_table.as_i32_mut_slice();
+                let dst_row = &mut slot_tbl[..attended_len];
+                for (j, &pos_i32) in qsa_pos.iter().enumerate() {
                     if pos_i32 >= 0
                         && let Some(slot) = hc.lookup_and_pin(pos_i32 as usize)
                     {
                         dst_row[j] = slot as i32;
-                        self.stats.lru_hits += 1;
+                        self.stats.lru_hits += kv_heads as u64;
                     } else {
                         dst_row[j] = -1;
                     }
                 }
-                for (j, &pos_i32) in selected_positions.iter().enumerate() {
+                for (j, &pos_i32) in qsa_pos.iter().enumerate() {
                     if dst_row[j] >= 0 || pos_i32 < 0 {
                         continue;
                     }
                     let tok_pos = pos_i32 as usize;
                     let slot = hc.claim_slot(tok_pos)?;
                     dst_row[j] = slot as i32;
-                    self.stats.lru_misses += 1;
-                    miss_entries.push((kv_h, slot, tok_pos));
+                    self.stats.lru_misses += kv_heads as u64;
+                    for kv_h in 0..kv_heads {
+                        miss_entries.push((kv_h, slot, tok_pos));
+                    }
                 }
             }
+
+            let scatter_res = scatter_entries_from_host(cuda, shared, self, &miss_entries);
+            shared.miss_entries = miss_entries;
+            scatter_res?;
+
+            shared.dev_slot_table.upload_i32_from_pinned_at(
+                cuda,
+                &shared.pinned_slot_table,
+                0,
+                attended_len,
+            )?;
+            shared.miss_h2d_done.record(cuda)?;
+            shared.miss_h2d_in_flight = true;
+
+            specache_attend_gathered_with_mode(
+                cuda,
+                q_normed,
+                self.exact_cache.as_view(),
+                Some(&shared.dev_slot_table),
+                None,
+                attn_out,
+                1,
+                n_head,
+                kv_heads,
+                head_dim,
+                self.total_slots,
+                attended_len,
+                attended_len,
+                SpecacheSlotMode::SharedRow,
+                scale,
+                softcap,
+            )?;
+            Ok(())
+        })();
+        shared.qsa_pos_host = qsa_pos;
+        res
+    }
+
+    /// Runs batched QSA sparse prefill attention for `rows` queries starting at
+    /// `row_offset` inside `(q_normed, attn_out)`.
+    ///
+    /// When `identity_mapped` holds, launches a single GPU kernel reading
+    /// `selected_dev` directly (zero D2H/CPU/H2D). Otherwise downloads
+    /// `selected_dev` once per tile and packs consecutive queries whose union
+    /// fits in `total_slots` into deduplicated miss scatters and batched
+    /// `grid=(n_head, sub_rows)` attention launches.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attend_qsa_selected_batch(
+        &mut self,
+        cuda: &Cuda,
+        shared: &mut SpecacheShared,
+        q_normed: &DeviceBuffer,
+        attn_out: &mut DeviceBuffer,
+        selected_dev: &DeviceBuffer,
+        sel_host: &mut [i32],
+        row_offset: usize,
+        rows: usize,
+        stride: usize,
+        q_dim: usize,
+        n_head: usize,
+        scale: f32,
+        softcap: f32,
+    ) -> Result<(), DeviceError> {
+        let kv_heads = self.kv_heads;
+        let head_dim = self.head_dim;
+
+        // Regime A: all KV positions sit at `slot == pos` in VRAM.
+        if self.identity_mapped {
+            let q_tile = q_normed.view(row_offset * q_dim, rows * q_dim)?;
+            let mut out_tile = attn_out.view(row_offset * q_dim, rows * q_dim)?;
+            return specache_attend_gathered_with_mode(
+                cuda,
+                &q_tile,
+                self.exact_cache.as_view(),
+                Some(selected_dev),
+                None,
+                &mut out_tile,
+                rows,
+                n_head,
+                kv_heads,
+                head_dim,
+                self.total_slots,
+                stride,
+                0,
+                SpecacheSlotMode::PackedQsaRows,
+                scale,
+                softcap,
+            )
+            .map_err(DeviceError::from);
         }
 
-        let scatter_res = scatter_entries_from_host(cuda, shared, self, &miss_entries);
-        shared.miss_entries = miss_entries;
-        scatter_res?;
+        // Regime B: download tile selection once, pack sub-batches into VRAM hot cache.
+        selected_dev.download_i32_prefix(cuda, &mut sel_host[..rows * stride])?;
+        if stride > shared.qsa_batch_slot_stride {
+            return Err(shape(
+                "qsa",
+                format!(
+                    "QSA selection stride ({stride}) exceeds batch slot stride ({})",
+                    shared.qsa_batch_slot_stride
+                ),
+            ));
+        }
+        let max_batch_rows = QSA_PREFILL_BATCH_SLOTS;
+        let mut cursor = 0usize;
+        while cursor < rows {
+            shared.wait_miss_h2d()?;
+            let batch_start = cursor;
+            let mut sub_rows = 0usize;
+            let mut pinned_in_epoch = 0usize;
+            let mut miss_entries = std::mem::take(&mut shared.miss_entries);
+            miss_entries.clear();
 
-        shared.dev_slot_table.upload_i32_from_pinned_at(
-            cuda,
-            &shared.pinned_slot_table,
-            0,
-            kv_heads * slot_stride,
-        )?;
-        shared.miss_h2d_done.record(cuda)?;
-        shared.miss_h2d_in_flight = true;
+            {
+                let hc = &mut self.hot_caches[0];
+                hc.advance_epoch();
+                let batch_tbl = shared
+                    .pinned_qsa_batch_slots
+                    .as_mut()
+                    .ok_or_else(|| shape("qsa", "missing pinned_qsa_batch_slots"))?
+                    .as_i32_mut_slice();
+                while cursor < rows && sub_rows < max_batch_rows {
+                    let row_slice = &sel_host[cursor * stride..(cursor + 1) * stride];
+                    let row_len = row_slice[0] as usize;
+                    if row_len == 0 || row_len > self.total_slots {
+                        shared.miss_entries = miss_entries;
+                        return Err(shape(
+                            "qsa",
+                            format!(
+                                "selected_len ({row_len}) out of range 1..={}",
+                                self.total_slots
+                            ),
+                        ));
+                    }
+                    let positions = &row_slice[1..=row_len];
+                    if sub_rows > 0 {
+                        let mut extra_needed = 0usize;
+                        for &pos_i32 in positions {
+                            if pos_i32 >= 0 && !hc.is_pinned_pos(pos_i32 as usize) {
+                                extra_needed += 1;
+                            }
+                        }
+                        if pinned_in_epoch + extra_needed > self.total_slots {
+                            break;
+                        }
+                    }
 
-        specache_attend_gathered(
-            cuda,
-            q_normed,
-            self.exact_cache.as_view(),
-            &shared.dev_slot_table,
-            None,
-            attn_out,
-            n_head,
-            kv_heads,
-            head_dim,
-            self.total_slots,
-            slot_stride,
-            attended_len,
-            scale,
-            softcap,
-        )?;
+                    let dst_row = &mut batch_tbl[sub_rows * stride..(sub_rows + 1) * stride];
+                    dst_row[0] = row_len as i32;
+                    for (j, &pos_i32) in positions.iter().enumerate() {
+                        if pos_i32 >= 0
+                            && let Some((slot, newly_pinned)) =
+                                hc.lookup_and_pin_counted(pos_i32 as usize)
+                        {
+                            dst_row[1 + j] = slot as i32;
+                            pinned_in_epoch += usize::from(newly_pinned);
+                            self.stats.lru_hits += kv_heads as u64;
+                        } else {
+                            dst_row[1 + j] = -1;
+                        }
+                    }
+                    for (j, &pos_i32) in positions.iter().enumerate() {
+                        if dst_row[1 + j] >= 0 || pos_i32 < 0 {
+                            continue;
+                        }
+                        let tok_pos = pos_i32 as usize;
+                        let slot = hc.claim_slot(tok_pos)?;
+                        dst_row[1 + j] = slot as i32;
+                        pinned_in_epoch += 1;
+                        self.stats.lru_misses += kv_heads as u64;
+                        for kv_h in 0..kv_heads {
+                            miss_entries.push((kv_h, slot, tok_pos));
+                        }
+                    }
+                    sub_rows += 1;
+                    cursor += 1;
+                }
+            }
+
+            let scatter_res = scatter_entries_from_host(cuda, shared, self, &miss_entries);
+            shared.miss_entries = miss_entries;
+            scatter_res?;
+
+            let dev_batch = shared
+                .dev_qsa_batch_slots
+                .as_ref()
+                .ok_or_else(|| shape("qsa", "missing dev_qsa_batch_slots"))?;
+            let pinned_batch = shared
+                .pinned_qsa_batch_slots
+                .as_ref()
+                .ok_or_else(|| shape("qsa", "missing pinned_qsa_batch_slots"))?;
+            dev_batch.upload_i32_from_pinned_at(cuda, pinned_batch, 0, sub_rows * stride)?;
+            shared.miss_h2d_done.record(cuda)?;
+            shared.miss_h2d_in_flight = true;
+
+            let q_batch = q_normed.view((row_offset + batch_start) * q_dim, sub_rows * q_dim)?;
+            let mut out_batch =
+                attn_out.view((row_offset + batch_start) * q_dim, sub_rows * q_dim)?;
+            specache_attend_gathered_with_mode(
+                cuda,
+                &q_batch,
+                self.exact_cache.as_view(),
+                Some(dev_batch),
+                None,
+                &mut out_batch,
+                sub_rows,
+                n_head,
+                kv_heads,
+                head_dim,
+                self.total_slots,
+                stride,
+                0,
+                SpecacheSlotMode::PackedQsaRows,
+                scale,
+                softcap,
+            )?;
+        }
         Ok(())
     }
 
@@ -2349,116 +2982,8 @@ pub(super) fn run_specache_decode_attention(
     let head_dim = layer.head_dim;
 
     if attention.owns_kv {
-        // 1 & 2. Append current token into VRAM sink/recent-ring slot AND
-        //    populate `shared.d2h_dev` in a single fused kernel when the Q8
-        //    block layout aligns per head (always true for F16, and for Q8
-        //    whenever `head_dim % 32 == 0`), avoiding double conversion of
-        //    `(k_normed, v_source)`.
         let write_slot = layer.slot_for_pos(pos);
-        let can_fuse_mirror = match &shared.d2h_dev {
-            ExactKvDev::F16 { .. } => true,
-            ExactKvDev::Q8 { .. } => {
-                head_dim.is_multiple_of(32) && layer.blocks_per_row == kv_heads * (head_dim / 32)
-            }
-            ExactKvDev::Fp4 { .. } => {
-                head_dim.is_multiple_of(16) && layer.blocks_per_row == kv_heads * (head_dim / 16)
-            }
-        };
-        if can_fuse_mirror {
-            let row_off = layer.layer_id * shared.max_kv_stride;
-            let scale_off = layer.layer_id * shared.max_blocks_per_row;
-            match &mut shared.d2h_dev {
-                ExactKvDev::F16 { k, v } => {
-                    let mut k_row = k.view(row_off, layer.kv_stride)?;
-                    let mut v_row = v.view(row_off, layer.kv_stride)?;
-                    specache_append_kv_with_mirror(
-                        cuda,
-                        k_normed,
-                        v_source,
-                        layer.exact_cache.as_view_mut(),
-                        Some(SpecacheKvCacheMut::F16 {
-                            k: &mut k_row,
-                            v: &mut v_row,
-                        }),
-                        None,
-                        write_slot,
-                        kv_heads,
-                        layer.total_slots,
-                        head_dim,
-                    )?;
-                }
-                ExactKvDev::Q8 {
-                    k,
-                    k_scales,
-                    v,
-                    v_scales,
-                } => {
-                    let mut k_row = k.view(row_off, layer.kv_stride)?;
-                    let mut ks_row = k_scales.view(scale_off, layer.blocks_per_row)?;
-                    let mut v_row = v.view(row_off, layer.kv_stride)?;
-                    let mut vs_row = v_scales.view(scale_off, layer.blocks_per_row)?;
-                    specache_append_kv_with_mirror(
-                        cuda,
-                        k_normed,
-                        v_source,
-                        layer.exact_cache.as_view_mut(),
-                        Some(SpecacheKvCacheMut::Q8 {
-                            k_q8: &mut k_row,
-                            k_scales: &mut ks_row,
-                            v_q8: &mut v_row,
-                            v_scales: &mut vs_row,
-                        }),
-                        None,
-                        write_slot,
-                        kv_heads,
-                        layer.total_slots,
-                        head_dim,
-                    )?;
-                }
-                ExactKvDev::Fp4 {
-                    k,
-                    k_scales,
-                    v,
-                    v_scales,
-                } => {
-                    let mut k_row = k.view(row_off / 2, layer.kv_stride / 2)?;
-                    let mut ks_row = k_scales.view(scale_off, layer.blocks_per_row)?;
-                    let mut v_row = v.view(row_off / 2, layer.kv_stride / 2)?;
-                    let mut vs_row = v_scales.view(scale_off, layer.blocks_per_row)?;
-                    specache_append_kv_with_mirror(
-                        cuda,
-                        k_normed,
-                        v_source,
-                        layer.exact_cache.as_view_mut(),
-                        Some(SpecacheKvCacheMut::Fp4 {
-                            k_fp4: &mut k_row,
-                            k_scales: &mut ks_row,
-                            v_fp4: &mut v_row,
-                            v_scales: &mut vs_row,
-                        }),
-                        None,
-                        write_slot,
-                        kv_heads,
-                        layer.total_slots,
-                        head_dim,
-                    )?;
-                }
-            }
-            layer.queue_mirror_d2h_async(cuda, shared, pos)?;
-        } else {
-            specache_append_kv(
-                cuda,
-                k_normed,
-                v_source,
-                layer.exact_cache.as_view_mut(),
-                None,
-                write_slot,
-                kv_heads,
-                layer.total_slots,
-                head_dim,
-            )?;
-            layer.mirror_decode_kv_async(cuda, shared, k_normed, v_source, pos)?;
-        }
+        layer.append_and_mirror_decode_slot(cuda, shared, k_normed, v_source, pos, write_slot)?;
 
         // 3. Proxy quantization (with lazy calibration if a tiny prompt crosses
         //    `sinks + recent` during decode).
@@ -2917,10 +3442,15 @@ pub(super) fn run_specache_prefill_attention(
         layer.lazy_calibrate_and_quantize_prefix(cuda, end_pos)?;
     }
 
-    // 3. Seed newly written sink positions `[start_pos..min(end_pos, S))` and
-    //    recent-ring positions `[max(start_pos, max(S, end_pos-W))..end_pos)`
-    //    so post-prefill decode immediately has exact sinks + recent window in VRAM.
-    if !layer.qsa_indexed {
+    // 3. Seed newly written sink/recent slots for proxy SpeCache, or populate
+    //    identity-mapped VRAM slots directly on GPU for short QSA prefills.
+    if layer.qsa_indexed {
+        if layer.identity_mapped && end_pos <= layer.total_slots {
+            layer.seed_qsa_identity_prefill(cuda, k_normed, v, start_pos, n)?;
+        } else {
+            layer.identity_mapped = false;
+        }
+    } else {
         let sink_lo = start_pos.min(layer.sinks);
         let sink_hi = end_pos.min(layer.sinks);
         if sink_lo < sink_hi {

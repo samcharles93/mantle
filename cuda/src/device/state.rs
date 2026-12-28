@@ -423,6 +423,7 @@ struct ParkMetadata {
     recurrent_dirty: bool,
     slice_lens: Vec<usize>,
     ngram_histories: Vec<(usize, Vec<i64>)>,
+    specache_layers: Vec<SpecacheHostSnapshot>,
 }
 
 /// Host-RAM snapshot of a DeviceSequenceState parked off the GPU.
@@ -613,7 +614,7 @@ fn capture_pageable_via_staging(
     pool: &Rc<RefCell<PinnedChunkPool>>,
     slices: &[DeviceSlice],
     device_bytes: usize,
-    seq: &mut DeviceSequenceState,
+    mut slot_free_event: Option<&mut Option<SharedEvent>>,
 ) -> Result<PageableBacking, DeviceError> {
     let mut data: Vec<u8> = Vec::with_capacity(device_bytes);
     let mut slice_offsets = Vec::with_capacity(slices.len());
@@ -638,29 +639,33 @@ fn capture_pageable_via_staging(
             cursor += slice.bytes;
         }
         if let Err(err) = unsafe { cuda.memcpy_batch_async_on(cuda.d2h_stream(), false, &ops) } {
-            if let Ok(event) = cuda
-                .acquire_event()
-                .and_then(|event| event.record_on(cuda.d2h_stream()))
+            if let Some(slot_ev) = slot_free_event.as_deref_mut()
+                && let Ok(event) = cuda
+                    .acquire_event()
+                    .and_then(|event| event.record_on(cuda.d2h_stream()))
             {
-                seq.slot_free_event = Some(event);
+                *slot_ev = Some(event);
             } else {
                 let _ = sync_stream(cuda.d2h_stream());
             }
             return Err(err.into());
         }
         if let Err(err) = sync_stream(cuda.d2h_stream()) {
-            if let Ok(event) = cuda
-                .acquire_event()
-                .and_then(|event| event.record_on(cuda.d2h_stream()))
+            if let Some(slot_ev) = slot_free_event.as_deref_mut()
+                && let Ok(event) = cuda
+                    .acquire_event()
+                    .and_then(|event| event.record_on(cuda.d2h_stream()))
             {
-                seq.slot_free_event = Some(event);
+                *slot_ev = Some(event);
             } else {
                 let _ = sync_stream(cuda.d2h_stream());
             }
             return Err(err);
         }
         unsafe { data.set_len(device_bytes) };
-        seq.slot_free_event = None;
+        if let Some(slot_ev) = slot_free_event.as_deref_mut() {
+            *slot_ev = None;
+        }
         return Ok(PageableBacking {
             data,
             slice_offsets,
@@ -714,18 +719,21 @@ fn capture_pageable_via_staging(
     })();
 
     if let Err(err) = result {
-        if let Ok(event) = cuda
-            .acquire_event()
-            .and_then(|event| event.record_on(cuda.d2h_stream()))
+        if let Some(slot_ev) = slot_free_event.as_deref_mut()
+            && let Ok(event) = cuda
+                .acquire_event()
+                .and_then(|event| event.record_on(cuda.d2h_stream()))
         {
-            seq.slot_free_event = Some(event);
+            *slot_ev = Some(event);
         } else {
             let _ = sync_stream(cuda.d2h_stream());
         }
         return Err(err);
     }
     debug_assert_eq!(data.len(), device_bytes);
-    seq.slot_free_event = None;
+    if let Some(slot_ev) = slot_free_event {
+        *slot_ev = None;
+    }
     Ok(PageableBacking {
         data,
         slice_offsets,
@@ -1370,6 +1378,49 @@ impl DeviceModel {
         self.checkpoints.retain(|c| c.pos <= pos);
     }
 
+    /// Highest position `<= pos` that [`Self::rewind_to`] can preserve without
+    /// discarding the live session (pure read-only query).
+    pub fn live_rewind_target(&self, pos: usize) -> usize {
+        if pos >= self.pos {
+            return self.pos;
+        }
+        if !self.has_non_kv_state() && !self.has_wrapped_cache() {
+            if pos > 0 && self.rope_delta != 0 && pos < self.multimodal_prefill_end {
+                return 0;
+            }
+            return pos;
+        }
+        self.checkpoints
+            .iter()
+            .rev()
+            .find(|c| {
+                c.pos <= pos
+                    && (c.pos == 0 || self.rope_delta == 0 || c.pos >= self.multimodal_prefill_end)
+            })
+            .map_or(0, |c| c.pos)
+    }
+
+    /// Highest saved checkpoint strictly before the current live position, if
+    /// any. Lets `mantle serve` park a pre-thinking checkpoint alongside the
+    /// live end-of-turn state before a side request resets the session.
+    pub fn latest_checkpoint_pos(&self) -> Option<usize> {
+        self.checkpoints
+            .iter()
+            .rev()
+            .find(|c| {
+                c.pos > 0
+                    && c.pos < self.pos
+                    && (self.rope_delta == 0 || c.pos >= self.multimodal_prefill_end)
+            })
+            .map(|c| c.pos)
+    }
+
+    /// True when the model has no recurrent, looped, or ring-KV state so any
+    /// parked snapshot can be rewound to a shorter common prefix after restore.
+    pub fn can_arbitrary_rewind_any(&self) -> bool {
+        !self.has_non_kv_state() && self.kv.iter().flatten().all(|k| !k.ring)
+    }
+
     /// Rewinds to the highest valid state at or before `pos`, restoring a saved
     /// checkpoint when recurrent, QSA, looped, MTP, or wrapped ring-KV state
     /// prevents arbitrary-position rewind.
@@ -1682,76 +1733,119 @@ impl DeviceModel {
         Ok((slices, host_only_bytes))
     }
 
-    /// Blocks until all compute and copy streams have drained.
-    pub fn drain_copy_streams(&self) -> Result<(), DeviceError> {
-        Ok(self.cuda.drain_all_streams()?)
-    }
-
-    /// Exact host footprint of parking seq into chunks of chunk_bytes.
-    pub fn estimate_parked_footprint(
-        &self,
-        seq: &DeviceSequenceState,
-        chunk_bytes: usize,
-    ) -> Result<ParkedFootprint, DeviceError> {
-        let (slices, host_only_bytes) = self.walk_park_layout(seq)?;
-        let (device_bytes, pinned_chunks, _) = pack_slices_into_chunks(&slices, chunk_bytes);
-        Ok(ParkedFootprint {
-            device_bytes,
-            host_only_bytes,
-            host_bytes: device_bytes + host_only_bytes,
-            pinned_chunks,
-        })
-    }
-
-    /// Snapshot seq into pinned host chunks, falling back to pageable staging.
-    /// Snapshot a live `seq` into pinned host RAM without consuming it, so
-    /// concurrently admitted batch requests can restore its prefilled prefix
-    /// while `seq` continues decoding. Orders the primary stream after the
-    /// async D2H event so subsequent decode steps cannot race the snapshot.
-    pub fn snapshot_active_sequence_async(
-        &self,
-        pool: &Rc<RefCell<PinnedChunkPool>>,
-        seq: &mut DeviceSequenceState,
-        evict_for_chunks: &mut dyn FnMut(usize),
-    ) -> Result<ParkedDeviceSequence, DeviceError> {
-        let parked = self.park_sequence_async(pool, seq, evict_for_chunks)?;
-        seq.wait_slot_ready_on(self.cuda.stream)?;
-        Ok(parked)
-    }
-
-    pub fn park_sequence_async(
-        &self,
-        pool: &Rc<RefCell<PinnedChunkPool>>,
-        seq: &mut DeviceSequenceState,
-        evict_for_chunks: &mut dyn FnMut(usize),
-    ) -> Result<ParkedDeviceSequence, DeviceError> {
-        if self.specache_enabled {
-            return Err(unsupported(
-                "sequence parking is not supported when SpeCache is enabled",
-            ));
+    fn walk_live_park_layout(&self, pos: usize) -> Result<(Vec<DeviceSlice>, usize), DeviceError> {
+        let mut slices = Vec::with_capacity(128);
+        let mut host_only_bytes = 0usize;
+        let mut push = |buf: &DeviceBuffer, bytes: usize| -> Result<(), DeviceError> {
+            if bytes == 0 {
+                return Ok(());
+            }
+            if bytes > buf.byte_len() {
+                return Err(shape(
+                    "park_live_sequence",
+                    format!(
+                        "slice of {bytes} bytes exceeds buffer capacity {}",
+                        buf.byte_len()
+                    ),
+                ));
+            }
+            slices.push(DeviceSlice {
+                dev_ptr: buf.raw_pointer(),
+                bytes,
+            });
+            Ok(())
+        };
+        for (i, slot) in self.kv.iter().enumerate() {
+            let Some(live_kv) = slot else {
+                continue;
+            };
+            match &live_kv.storage {
+                DeviceKvStorage::Specache(sc) => {
+                    host_only_bytes = host_only_bytes
+                        .checked_add(sc.snapshot_host_bytes(pos))
+                        .ok_or_else(|| {
+                            shape("park_live_sequence", "SpeCache host bytes overflow")
+                        })?;
+                    if let Some((buf, bytes)) = sc.k_proxy_park_slice(pos) {
+                        push(buf, bytes)?;
+                    }
+                    if let Some((buf, bytes)) = sc.calib_park_slice() {
+                        push(buf, bytes)?;
+                    }
+                }
+                _ => push_kv_park_slices(live_kv, pos, &mut push)?,
+            }
+            if let Some(tail) = &live_kv.qsa_tail {
+                push(tail, tail.byte_len())?;
+            }
+            if let Some(blocks) = &live_kv.qsa_blocks {
+                let live_elems = self
+                    .layers
+                    .get(i)
+                    .and_then(|layer| layer.attention.as_ref())
+                    .and_then(|attn| attn.qsa_indexer.as_ref())
+                    .map_or(0, |qsa| {
+                        (pos / qsa.compress_ratio)
+                            .saturating_mul(qsa.head_dim)
+                            .min(blocks.len())
+                    });
+                push(blocks, live_elems.saturating_mul(4))?;
+            }
         }
-        self.validate_park_slot("park_sequence", seq)?;
-        let (slices, host_only_bytes) = self.walk_park_layout(seq)?;
-        let chunk_bytes = pool.borrow().chunk_bytes();
-        let (device_bytes, pinned_chunks, segments) = pack_slices_into_chunks(&slices, chunk_bytes);
-        let footprint = ParkedFootprint {
-            device_bytes,
-            host_only_bytes,
-            host_bytes: device_bytes + host_only_bytes,
-            pinned_chunks,
-        };
-        let metadata = ParkMetadata {
-            pos: seq.pos,
-            recurrent_dirty: seq.recurrent_dirty,
-            slice_lens: slices.iter().map(|slice| slice.bytes).collect(),
-            ngram_histories: seq
-                .ngram
-                .iter()
-                .enumerate()
-                .filter_map(|(i, slot)| slot.as_ref().map(|ng| (i, ng.history.clone())))
-                .collect(),
-        };
+        for layer in &self.layers {
+            if let Some(conv) = &layer.short_conv {
+                push(&conv.state, conv.state.byte_len())?;
+            }
+        }
+        for layer in &self.layers {
+            if let Some(dn) = &layer.delta_net {
+                push(&dn.conv_state, dn.conv_state.byte_len())?;
+                push(&dn.recurrent_state, dn.recurrent_state.byte_len())?;
+            }
+        }
+        for layer in &self.layers {
+            if let Some(m) = &layer.mamba {
+                push(&m.conv_state, m.conv_state.byte_len())?;
+                push(&m.ssm_state, m.ssm_state.byte_len())?;
+            }
+        }
+        for layer in &self.layers {
+            if let Some(ng) = &layer.ngram_embed {
+                host_only_bytes = host_only_bytes
+                    .checked_add(
+                        ng.inner
+                            .history
+                            .len()
+                            .saturating_mul(std::mem::size_of::<i64>()),
+                    )
+                    .ok_or_else(|| shape("park_live_sequence", "n-gram history bytes overflow"))?;
+                push(&ng.conv_state, ng.conv_state.byte_len())?;
+            }
+        }
+        if let Some(looped) = self.looped.as_deref() {
+            looped.walk_live_park_layout(pos, &mut push)?;
+        }
+        if let Some(ll) = self.latent_loop.as_deref() {
+            ll.walk_live_park_layout(pos, &mut push)?;
+        }
+        if let Some(m5) = self.mistral5.as_deref() {
+            m5.walk_live_park_layout(pos, &mut push)?;
+        }
+        Ok((slices, host_only_bytes))
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn capture_slices_to_backing(
+        &self,
+        pool: &Rc<RefCell<PinnedChunkPool>>,
+        slices: &[DeviceSlice],
+        device_bytes: usize,
+        pinned_chunks: usize,
+        segments: Vec<PackedSegment>,
+        evict_for_chunks: &mut dyn FnMut(usize),
+        slot_free_event: Option<&mut Option<SharedEvent>>,
+        wait_primary_stream: bool,
+    ) -> Result<SnapshotBacking, DeviceError> {
         let step_done = self.cuda.acquire_event()?.record_on(self.cuda.stream)?;
         step_done.wait_on(self.cuda.d2h_stream())?;
 
@@ -1794,80 +1888,33 @@ impl DeviceModel {
                 .cuda
                 .acquire_event()?
                 .record_on(self.cuda.d2h_stream())?;
-            seq.slot_free_event = Some(d2h_done.clone());
+            if let Some(slot_ev) = slot_free_event {
+                *slot_ev = Some(d2h_done.clone());
+            }
+            if wait_primary_stream {
+                d2h_done.wait_on(self.cuda.stream)?;
+            }
             let chunks = chunk_guard.into_chunks();
-            return Ok(ParkedDeviceSequence {
-                metadata,
-                backing: SnapshotBacking::Pinned(PinnedBacking {
-                    pool: Rc::clone(pool),
-                    chunks,
-                    segments,
-                    park_done: Some(d2h_done),
-                    restore_leases: RefCell::new(Vec::new()),
-                }),
-                host_bytes: footprint.host_bytes,
-                device_bytes: footprint.device_bytes,
-            });
+            return Ok(SnapshotBacking::Pinned(PinnedBacking {
+                pool: Rc::clone(pool),
+                chunks,
+                segments,
+                park_done: Some(d2h_done),
+                restore_leases: RefCell::new(Vec::new()),
+            }));
         }
 
         let pageable =
-            capture_pageable_via_staging(&self.cuda, pool, &slices, footprint.device_bytes, seq)?;
-        Ok(ParkedDeviceSequence {
-            metadata,
-            backing: SnapshotBacking::Pageable(pageable),
-            host_bytes: footprint.host_bytes,
-            device_bytes: footprint.device_bytes,
-        })
+            capture_pageable_via_staging(&self.cuda, pool, slices, device_bytes, slot_free_event)?;
+        Ok(SnapshotBacking::Pageable(pageable))
     }
 
-    /// Restore a parked sequence asynchronously onto the H2D stream.
-    pub fn restore_parked_sequence_async(
+    fn restore_backing_to_slices(
         &self,
         pool: &Rc<RefCell<PinnedChunkPool>>,
         parked: &ParkedDeviceSequence,
-        mut target: DeviceSequenceState,
-    ) -> Result<PendingRestore, DeviceError> {
-        if self.specache_enabled {
-            return Err(unsupported(
-                "sequence parking is not supported when SpeCache is enabled",
-            ));
-        }
-        self.validate_park_slot("restore_parked_sequence", &target)?;
-        for dst_kv in target.kv.iter().flatten() {
-            if !dst_kv.ring && parked.metadata.pos > dst_kv.cache_len {
-                return Err(DeviceError::ContextExceeded {
-                    pos: parked.metadata.pos - 1,
-                    max: dst_kv.cache_len,
-                });
-            }
-        }
-        if let Some(looped) = &target.looped {
-            looped.check_restore_context(parked.metadata.pos)?;
-        }
-        if let Some(ll) = &target.latent_loop {
-            ll.check_restore_context(parked.metadata.pos)?;
-        }
-        if let Some(m5) = &target.mistral5 {
-            m5.check_restore_context(parked.metadata.pos)?;
-        }
-        target.wait_slot_ready_on(self.cuda.h2d_stream())?;
-        target.pos = parked.metadata.pos;
-        target.recurrent_dirty = parked.metadata.recurrent_dirty;
-        for (idx, history) in &parked.metadata.ngram_histories {
-            let ng = target
-                .ngram
-                .get_mut(*idx)
-                .and_then(Option::as_mut)
-                .ok_or_else(|| shape("restore_parked_sequence", "missing n-gram slot"))?;
-            if ng.history.len() != history.len() {
-                return Err(shape(
-                    "restore_parked_sequence",
-                    "n-gram history shape mismatch",
-                ));
-            }
-            ng.history.copy_from_slice(history);
-        }
-        let (dst_slices, _) = self.walk_park_layout(&target)?;
+        dst_slices: &[DeviceSlice],
+    ) -> Result<SharedEvent, DeviceError> {
         if dst_slices.len() != parked.metadata.slice_lens.len() {
             return Err(shape(
                 "restore_parked_sequence",
@@ -1897,7 +1944,6 @@ impl DeviceModel {
                 ),
             ));
         }
-
         match &parked.backing {
             SnapshotBacking::Pinned(pinned) => {
                 if let Some(park_done) = &pinned.park_done
@@ -1949,28 +1995,339 @@ impl DeviceModel {
                     leases.retain(|event| !matches!(event.is_ready(), Ok(true)));
                     leases.push(restore_done.clone());
                 }
-                Ok(PendingRestore {
-                    seq: target,
-                    restore_done,
-                    _pool: Rc::clone(pool),
-                })
+                Ok(restore_done)
             }
             SnapshotBacking::Pageable(pageable) => {
-                let restore_done =
-                    match restore_pageable_via_staging(&self.cuda, pool, pageable, &dst_slices) {
-                        Ok(event) => event,
-                        Err(err) => {
-                            let _ = sync_stream(self.cuda.h2d_stream());
-                            return Err(err);
-                        }
-                    };
-                Ok(PendingRestore {
-                    seq: target,
-                    restore_done,
-                    _pool: Rc::clone(pool),
-                })
+                match restore_pageable_via_staging(&self.cuda, pool, pageable, dst_slices) {
+                    Ok(event) => Ok(event),
+                    Err(err) => {
+                        let _ = sync_stream(self.cuda.h2d_stream());
+                        Err(err)
+                    }
+                }
             }
         }
+    }
+
+    /// Blocks until all compute and copy streams have drained.
+    pub fn drain_copy_streams(&self) -> Result<(), DeviceError> {
+        Ok(self.cuda.drain_all_streams()?)
+    }
+
+    /// Exact host footprint of parking seq into chunks of chunk_bytes.
+    pub fn estimate_parked_footprint(
+        &self,
+        seq: &DeviceSequenceState,
+        chunk_bytes: usize,
+    ) -> Result<ParkedFootprint, DeviceError> {
+        let (slices, host_only_bytes) = self.walk_park_layout(seq)?;
+        let (device_bytes, pinned_chunks, _) = pack_slices_into_chunks(&slices, chunk_bytes);
+        Ok(ParkedFootprint {
+            device_bytes,
+            host_only_bytes,
+            host_bytes: device_bytes + host_only_bytes,
+            pinned_chunks,
+        })
+    }
+
+    /// Exact host footprint of parking the live single-request state without
+    /// allocating a second VRAM sequence slot.
+    pub fn estimate_live_parked_footprint(
+        &self,
+        chunk_bytes: usize,
+    ) -> Result<ParkedFootprint, DeviceError> {
+        if self.rope_delta != 0 || self.mtp.is_some() || self.nextn_mtp.is_some() {
+            return Err(unsupported(
+                "live sequence parking is unsupported with active MRoPE delta or MTP",
+            ));
+        }
+        let (slices, host_only_bytes) = self.walk_live_park_layout(self.pos)?;
+        let (device_bytes, pinned_chunks, _) = pack_slices_into_chunks(&slices, chunk_bytes);
+        Ok(ParkedFootprint {
+            device_bytes,
+            host_only_bytes,
+            host_bytes: device_bytes + host_only_bytes,
+            pinned_chunks,
+        })
+    }
+
+    /// Snapshots the live single-request VRAM (and SpeCache host) state into
+    /// pinned host RAM without allocating any extra VRAM or clearing `self`.
+    /// Orders `self.cuda.stream` after the D2H event so subsequent rewinds or
+    /// resets cannot overwrite live buffers while DMA is reading them.
+    pub fn park_live_sequence_async(
+        &mut self,
+        pool: &Rc<RefCell<PinnedChunkPool>>,
+        evict_for_chunks: &mut dyn FnMut(usize),
+    ) -> Result<ParkedDeviceSequence, DeviceError> {
+        if self.rope_delta != 0 || self.mtp.is_some() || self.nextn_mtp.is_some() {
+            return Err(unsupported(
+                "live sequence parking is unsupported with active MRoPE delta or MTP",
+            ));
+        }
+        if let Some(sc) = self.specache.as_deref_mut() {
+            flush_pending_d2h_all(&mut self.kv, sc)?;
+        }
+        let pos = self.pos;
+        let (slices, host_only_bytes) = self.walk_live_park_layout(pos)?;
+        let chunk_bytes = pool.borrow().chunk_bytes();
+        let (device_bytes, pinned_chunks, segments) = pack_slices_into_chunks(&slices, chunk_bytes);
+        let footprint = ParkedFootprint {
+            device_bytes,
+            host_only_bytes,
+            host_bytes: device_bytes + host_only_bytes,
+            pinned_chunks,
+        };
+        let specache_layers: Vec<SpecacheHostSnapshot> = self
+            .kv
+            .iter()
+            .flatten()
+            .filter_map(|kv| match &kv.storage {
+                DeviceKvStorage::Specache(sc) => Some(sc.snapshot_host(pos)),
+                _ => None,
+            })
+            .collect();
+        let metadata = ParkMetadata {
+            pos,
+            recurrent_dirty: false,
+            slice_lens: slices.iter().map(|slice| slice.bytes).collect(),
+            ngram_histories: self
+                .layers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| {
+                    l.ngram_embed
+                        .as_ref()
+                        .map(|ng| (i, ng.inner.history.clone()))
+                })
+                .collect(),
+            specache_layers,
+        };
+        let backing = self.capture_slices_to_backing(
+            pool,
+            &slices,
+            footprint.device_bytes,
+            pinned_chunks,
+            segments,
+            evict_for_chunks,
+            None,
+            true,
+        )?;
+        Ok(ParkedDeviceSequence {
+            metadata,
+            backing,
+            host_bytes: footprint.host_bytes,
+            device_bytes: footprint.device_bytes,
+        })
+    }
+
+    /// Restores a parked sequence directly into `self`'s live VRAM (and
+    /// SpeCache host) state without allocating a second VRAM slot, keeping the
+    /// fast single-request CUDA-graphed decode path active.
+    pub fn restore_live_sequence(
+        &mut self,
+        pool: &Rc<RefCell<PinnedChunkPool>>,
+        parked: &ParkedDeviceSequence,
+    ) -> Result<(), DeviceError> {
+        if self.rope_delta != 0 || self.mtp.is_some() || self.nextn_mtp.is_some() {
+            return Err(unsupported(
+                "live sequence restore is unsupported with active MRoPE delta or MTP",
+            ));
+        }
+        let has_specache_kv = self
+            .kv
+            .iter()
+            .flatten()
+            .any(|k| matches!(k.storage, DeviceKvStorage::Specache(_)));
+        if has_specache_kv != !parked.metadata.specache_layers.is_empty() {
+            return Err(shape("restore_live_sequence", "SpeCache snapshot mismatch"));
+        }
+        let pos = parked.metadata.pos;
+        for dst_kv in self.kv.iter().flatten() {
+            if !dst_kv.ring && pos > dst_kv.cache_len {
+                return Err(DeviceError::ContextExceeded {
+                    pos: pos - 1,
+                    max: dst_kv.cache_len,
+                });
+            }
+        }
+        if let Some(looped) = self.looped.as_deref() {
+            looped.check_live_restore_context(pos)?;
+        }
+        if let Some(ll) = self.latent_loop.as_deref() {
+            ll.check_live_restore_context(pos)?;
+        }
+        if let Some(m5) = self.mistral5.as_deref() {
+            m5.check_live_restore_context(pos)?;
+        }
+        if let Some(sc) = self.specache.as_deref_mut() {
+            sc.discard_pending_d2h()?;
+        }
+        let stream_done = self.cuda.acquire_event()?.record_on(self.cuda.stream)?;
+        stream_done.wait_on(self.cuda.h2d_stream())?;
+
+        let (dst_slices, _) = self.walk_live_park_layout(pos)?;
+        let restore_done = self.restore_backing_to_slices(pool, parked, &dst_slices)?;
+        if !restore_done.is_ready()? {
+            restore_done.wait_on(self.cuda.stream)?;
+        }
+        for (idx, history) in &parked.metadata.ngram_histories {
+            let ng = self
+                .layers
+                .get_mut(*idx)
+                .and_then(|l| l.ngram_embed.as_mut())
+                .ok_or_else(|| shape("restore_live_sequence", "missing n-gram slot"))?;
+            if ng.inner.history.len() != history.len() {
+                return Err(shape(
+                    "restore_live_sequence",
+                    "n-gram history shape mismatch",
+                ));
+            }
+            ng.inner.history.copy_from_slice(history);
+        }
+        if let Some(shared) = self.specache.as_deref_mut() {
+            for snap in &parked.metadata.specache_layers {
+                let Some(Some(kv_slot)) = self.kv.get_mut(snap.kv_index) else {
+                    return Err(shape("restore_live_sequence", "missing SpeCache KV slot"));
+                };
+                let DeviceKvStorage::Specache(sc_layer) = &mut kv_slot.storage else {
+                    return Err(shape("restore_live_sequence", "expected SpeCache storage"));
+                };
+                sc_layer.restore_host_and_seed(&self.cuda, shared, snap)?;
+            }
+            shared.wait_miss_h2d()?;
+        }
+        self.pos = pos;
+        self.rope_delta = 0;
+        self.multimodal_prefill_end = 0;
+        self.checkpoints.clear();
+        self.verify_block = None;
+        self.verify_device_state = None;
+        self.graphs.invalidate_state_graphs();
+        Ok(())
+    }
+
+    /// Snapshot seq into pinned host chunks, falling back to pageable staging.
+    /// Snapshot a live `seq` into pinned host RAM without consuming it, so
+    /// concurrently admitted batch requests can restore its prefilled prefix
+    /// while `seq` continues decoding. Orders the primary stream after the
+    /// async D2H event so subsequent decode steps cannot race the snapshot.
+    pub fn snapshot_active_sequence_async(
+        &self,
+        pool: &Rc<RefCell<PinnedChunkPool>>,
+        seq: &mut DeviceSequenceState,
+        evict_for_chunks: &mut dyn FnMut(usize),
+    ) -> Result<ParkedDeviceSequence, DeviceError> {
+        let parked = self.park_sequence_async(pool, seq, evict_for_chunks)?;
+        seq.wait_slot_ready_on(self.cuda.stream)?;
+        Ok(parked)
+    }
+
+    pub fn park_sequence_async(
+        &self,
+        pool: &Rc<RefCell<PinnedChunkPool>>,
+        seq: &mut DeviceSequenceState,
+        evict_for_chunks: &mut dyn FnMut(usize),
+    ) -> Result<ParkedDeviceSequence, DeviceError> {
+        if self.specache_enabled {
+            return Err(unsupported(
+                "sequence parking is not supported when SpeCache is enabled",
+            ));
+        }
+        self.validate_park_slot("park_sequence", seq)?;
+        let (slices, host_only_bytes) = self.walk_park_layout(seq)?;
+        let chunk_bytes = pool.borrow().chunk_bytes();
+        let (device_bytes, pinned_chunks, segments) = pack_slices_into_chunks(&slices, chunk_bytes);
+        let footprint = ParkedFootprint {
+            device_bytes,
+            host_only_bytes,
+            host_bytes: device_bytes + host_only_bytes,
+            pinned_chunks,
+        };
+        let metadata = ParkMetadata {
+            pos: seq.pos,
+            recurrent_dirty: seq.recurrent_dirty,
+            slice_lens: slices.iter().map(|slice| slice.bytes).collect(),
+            ngram_histories: seq
+                .ngram
+                .iter()
+                .enumerate()
+                .filter_map(|(i, slot)| slot.as_ref().map(|ng| (i, ng.history.clone())))
+                .collect(),
+            specache_layers: Vec::new(),
+        };
+        let backing = self.capture_slices_to_backing(
+            pool,
+            &slices,
+            footprint.device_bytes,
+            pinned_chunks,
+            segments,
+            evict_for_chunks,
+            Some(&mut seq.slot_free_event),
+            false,
+        )?;
+        Ok(ParkedDeviceSequence {
+            metadata,
+            backing,
+            host_bytes: footprint.host_bytes,
+            device_bytes: footprint.device_bytes,
+        })
+    }
+
+    /// Restore a parked sequence asynchronously onto the H2D stream.
+    pub fn restore_parked_sequence_async(
+        &self,
+        pool: &Rc<RefCell<PinnedChunkPool>>,
+        parked: &ParkedDeviceSequence,
+        mut target: DeviceSequenceState,
+    ) -> Result<PendingRestore, DeviceError> {
+        if self.specache_enabled || !parked.metadata.specache_layers.is_empty() {
+            return Err(unsupported(
+                "sequence parking is not supported when SpeCache is enabled",
+            ));
+        }
+        self.validate_park_slot("restore_parked_sequence", &target)?;
+        for dst_kv in target.kv.iter().flatten() {
+            if !dst_kv.ring && parked.metadata.pos > dst_kv.cache_len {
+                return Err(DeviceError::ContextExceeded {
+                    pos: parked.metadata.pos - 1,
+                    max: dst_kv.cache_len,
+                });
+            }
+        }
+        if let Some(looped) = &target.looped {
+            looped.check_restore_context(parked.metadata.pos)?;
+        }
+        if let Some(ll) = &target.latent_loop {
+            ll.check_restore_context(parked.metadata.pos)?;
+        }
+        if let Some(m5) = &target.mistral5 {
+            m5.check_restore_context(parked.metadata.pos)?;
+        }
+        target.wait_slot_ready_on(self.cuda.h2d_stream())?;
+        target.pos = parked.metadata.pos;
+        target.recurrent_dirty = parked.metadata.recurrent_dirty;
+        for (idx, history) in &parked.metadata.ngram_histories {
+            let ng = target
+                .ngram
+                .get_mut(*idx)
+                .and_then(Option::as_mut)
+                .ok_or_else(|| shape("restore_parked_sequence", "missing n-gram slot"))?;
+            if ng.history.len() != history.len() {
+                return Err(shape(
+                    "restore_parked_sequence",
+                    "n-gram history shape mismatch",
+                ));
+            }
+            ng.history.copy_from_slice(history);
+        }
+        let (dst_slices, _) = self.walk_park_layout(&target)?;
+        let restore_done = self.restore_backing_to_slices(pool, parked, &dst_slices)?;
+        Ok(PendingRestore {
+            seq: target,
+            restore_done,
+            _pool: Rc::clone(pool),
+        })
     }
 }
 pub(super) fn push_kv_park_slices(

@@ -1595,6 +1595,41 @@ impl DeviceMistral5 {
         Ok(())
     }
 
+    pub(super) fn check_live_restore_context(&self, pos: usize) -> Result<(), DeviceError> {
+        if pos > self.context {
+            return Err(DeviceError::ContextExceeded {
+                pos,
+                max: self.context,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn walk_live_park_layout(
+        &self,
+        pos: usize,
+        push: &mut impl FnMut(&DeviceBuffer, usize) -> Result<(), DeviceError>,
+    ) -> Result<(), DeviceError> {
+        for layer in &self.layers {
+            match &layer.mixer {
+                DeviceMixer::Gdp(gdp) => {
+                    push(&gdp.conv_state, gdp.conv_state.byte_len())?;
+                    push(&gdp.ssm_state, gdp.ssm_state.byte_len())?;
+                }
+                DeviceMixer::FullAttn(attn) => {
+                    push_kv_park_slices(&attn.kv, pos, push)?;
+                    if let DeviceDsaMode::Full(idx) = &attn.dsa {
+                        let used = (pos * (idx.key_cache.len() / self.context.max(1))) * 4;
+                        if used > 0 {
+                            push(&idx.key_cache, used)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn swap_sequence_state(&mut self, seq: &mut DeviceMistral5SeqState) {
         for (layer, slot) in self.layers.iter_mut().zip(seq.layers.iter_mut()) {
             match (&mut layer.mixer, slot) {

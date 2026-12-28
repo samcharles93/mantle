@@ -1203,6 +1203,21 @@ impl ModelConfig {
             self.loop_passes_max.max(1)
         }
     }
+
+    /// Resolves an optional server-wide loop-pass preference: returns `None`
+    /// for non-looped models and clamps `requested` into `1..=max_passes` for
+    /// looped models so a multi-model server can switch models safely.
+    pub fn resolve_optional_loop_passes(&self, requested: usize) -> Option<usize> {
+        if let Some(loop_cfg) = &self.latent_loop {
+            let max_loops = loop_cfg.max_loops.max(1);
+            Some(requested.clamp(1, max_loops))
+        } else if self.loop_layer_start < self.loop_layer_end {
+            let max_passes = self.loop_passes_max.max(1);
+            Some(requested.clamp(1, max_passes))
+        } else {
+            None
+        }
+    }
 }
 
 /// Validated runtime configuration for the tap drafter.
@@ -2266,5 +2281,45 @@ mod tests {
         assert_eq!(down_slot.rows_per_expert, hidden);
         assert_eq!(down_slot.cols, intermediate);
         assert!(instance.stacked_slots_named("no.such.tensor").is_empty());
+    }
+
+    #[test]
+    fn resolve_optional_loop_passes_ignores_non_looped_and_clamps_looped() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../oracle/qwen4_moe/tiny-model/tiny.mcf");
+        let mut cfg = crate::loader::load_model(&path, 0, &crate::loader::LoadOptions::default())
+            .expect("load tiny qwen4")
+            .config;
+        cfg.loop_layer_start = 0;
+        cfg.loop_layer_end = 0;
+        cfg.loop_passes_max = 0;
+        cfg.latent_loop = None;
+        assert_eq!(cfg.resolve_optional_loop_passes(2), None);
+
+        // Standard block-residual looped model (e.g. Inkling-2-Mini with max 3 passes).
+        cfg.loop_layer_start = 6;
+        cfg.loop_layer_end = 18;
+        cfg.loop_passes_max = 3;
+        assert_eq!(cfg.resolve_optional_loop_passes(2), Some(2));
+        assert_eq!(cfg.resolve_optional_loop_passes(5), Some(3));
+        assert_eq!(cfg.resolve_optional_loop_passes(0), Some(1));
+
+        // Latent-looped model (e.g. Dory2.0 with default 4, max 4 loops).
+        cfg.loop_layer_start = 0;
+        cfg.loop_layer_end = 0;
+        cfg.loop_passes_max = 0;
+        cfg.latent_loop = Some(super::LatentLoopConfig {
+            n_input_layers: 2,
+            n_recurrent_layers: 12,
+            n_output_layers: 2,
+            default_loops: 4,
+            max_loops: 4,
+            cond_hidden_size: 16,
+            adapter_rank: 0,
+            input_mixing: false,
+            kv_mode: super::LoopKvMode::PerLoop,
+        });
+        assert_eq!(cfg.resolve_optional_loop_passes(2), Some(2));
+        assert_eq!(cfg.resolve_optional_loop_passes(8), Some(4));
     }
 }

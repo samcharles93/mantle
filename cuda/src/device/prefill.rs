@@ -6218,6 +6218,11 @@ fn run_attention_batch(
                 .as_deref_mut()
                 .ok_or_else(|| shape("specache", "missing shared SpeCache runtime state"))?;
             sc_layer.mirror_prefill_kv_to_host(cuda, shared, k_normed, v, start_pos, n)?;
+            if sc_layer.is_identity_mapped() && start_pos + n <= sc_layer.total_slots() {
+                sc_layer.seed_qsa_identity_prefill(cuda, k_normed, v, start_pos, n)?;
+            } else {
+                sc_layer.clear_identity_mapped();
+            }
             if dense_end > 0 {
                 let (Some(row_max), Some(row_sum)) =
                     (specache_row_max.as_mut(), specache_row_sum.as_mut())
@@ -6306,7 +6311,11 @@ fn run_attention_batch(
         if tile == 0 {
             return Err(shape("qsa", "selection scratch can't hold a row"));
         }
-        let mut sel_host = if is_specache {
+        let need_sel_host = match &cache.storage {
+            DeviceKvStorage::Specache(sc_layer) => !sc_layer.is_identity_mapped(),
+            _ => false,
+        };
+        let mut sel_host = if need_sel_host {
             vec![0i32; tile * stride]
         } else {
             Vec::new()
@@ -6334,26 +6343,21 @@ fn run_attention_batch(
                 let shared = specache
                     .as_deref_mut()
                     .ok_or_else(|| shape("specache", "missing shared SpeCache runtime state"))?;
-                selected
-                    .positions
-                    .download_i32_prefix(cuda, &mut sel_host[..rows * stride])?;
-                for i in 0..rows {
-                    let row_slice = &sel_host[i * stride..(i + 1) * stride];
-                    let row_len = row_slice[0] as usize;
-                    let q_row = q_normed.view((r + i) * q_dim, q_dim)?;
-                    let mut out_row = attn.view((r + i) * q_dim, q_dim)?;
-                    sc_layer.attend_qsa_selected_positions(
-                        cuda,
-                        shared,
-                        &q_row,
-                        &mut out_row,
-                        &row_slice[1..=row_len],
-                        None,
-                        n_head,
-                        attention.scale,
-                        softcap,
-                    )?;
-                }
+                sc_layer.attend_qsa_selected_batch(
+                    cuda,
+                    shared,
+                    q_normed,
+                    attn,
+                    selected.positions,
+                    &mut sel_host,
+                    r,
+                    rows,
+                    stride,
+                    q_dim,
+                    n_head,
+                    attention.scale,
+                    softcap,
+                )?;
             } else {
                 super::attention::attend_kv_storage_mixed_opts(
                     cuda,

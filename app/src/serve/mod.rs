@@ -152,6 +152,16 @@ pub(crate) struct ServeArgs {
     )]
     pub max_context: Option<usize>,
 
+    /// Recurrent loop passes for looped models (ignored on non-looped models;
+    /// clamped to each model's maximum)
+    #[arg(
+        long = "loops",
+        value_name = "N",
+        env = "MANTLE_LOOPS",
+        help_heading = "Model"
+    )]
+    pub loops: Option<usize>,
+
     /// Unload Main Slot after N idle seconds (0 disables)
     #[arg(
         long = "idle-unload",
@@ -493,6 +503,9 @@ fn validate_args(args: &ServeArgs) -> Result<(), String> {
     if args.max_body_bytes == 0 {
         return Err("--max-body-bytes must be at least 1".to_string());
     }
+    if args.loops == Some(0) {
+        return Err("--loops must be at least 1".to_string());
+    }
     if args.mtp && args.draft_model.is_some() {
         return Err("--mtp and --draft-model cannot be combined".to_string());
     }
@@ -575,6 +588,7 @@ pub(crate) fn run(
         backend: args.backend,
         cache_type: cache_type.clone(),
         max_context: args.max_context,
+        loops: args.loops,
         verify: args.verify.clone(),
         verify_key: args.verify_key.clone(),
         mtp: args.mtp,
@@ -593,6 +607,7 @@ pub(crate) fn run(
         backend: args.decide_backend,
         cache_type,
         max_context: Some(args.decide_context),
+        loops: None,
         verify: args.verify,
         verify_key: args.verify_key,
         // Decide replies are a few tokens; speculative drafting has nothing to copy.
@@ -826,6 +841,7 @@ mod tests {
                 backend: "cpu".to_string(),
                 cache_type: "f32".to_string(),
                 max_context: Some(2048),
+                loops: None,
                 verify: "off".to_string(),
                 verify_key: None,
                 mtp: false,
@@ -2624,6 +2640,22 @@ mod tests {
         };
         let err = validate_args(&lookup_mtp).expect_err("--lookup and --mtp cannot combine");
         assert!(err.contains("cannot be combined"), "{err}");
+
+        let parsed =
+            crate::Cli::try_parse_from(["mantle", "serve", "--loops", "2"]).expect("parse --loops");
+        let Some(crate::Commands::Serve(loop_args)) = parsed.command else {
+            panic!("expected serve command");
+        };
+        assert_eq!(loop_args.loops, Some(2));
+        validate_args(&loop_args).expect("--loops 2 is valid");
+
+        let parsed = crate::Cli::try_parse_from(["mantle", "serve", "--loops", "0"])
+            .expect("parse --loops 0");
+        let Some(crate::Commands::Serve(zero_loops)) = parsed.command else {
+            panic!("expected serve command");
+        };
+        let err = validate_args(&zero_loops).expect_err("--loops 0 must fail");
+        assert!(err.contains("--loops"), "{err}");
     }
 
     #[test]

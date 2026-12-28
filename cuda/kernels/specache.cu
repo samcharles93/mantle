@@ -781,15 +781,17 @@ __global__ void specache_append_kv_fp4_kernel(
     constexpr int kScaleBytes = D / 16;
     const int kv_h = blockIdx.x;
     const bool is_v = (blockIdx.y != 0);
+    const int row = blockIdx.z;
     if (kv_h >= kv_heads) {
         return;
     }
-    const int slot = (head_slots != nullptr) ? head_slots[kv_h] : uniform_slot;
+    const int slot = (head_slots != nullptr) ? head_slots[kv_h] : (uniform_slot + row);
     if (slot < 0 || slot >= total_slots) {
         return;
     }
     const int lane = threadIdx.x & 31;
-    const float* src = (is_v ? v_f32 : k_f32) + (size_t)kv_h * (size_t)D;
+    const size_t src_head = (size_t)row * (size_t)kv_heads + (size_t)kv_h;
+    const float* src = (is_v ? v_f32 : k_f32) + src_head * (size_t)D;
     const size_t dst_row = (size_t)kv_h * (size_t)total_slots + (size_t)slot;
     uint8_t* qdst = (is_v ? cache_v_fp4 : cache_k_fp4) + dst_row * (size_t)kPackedBytes;
     uint8_t* sdst = (is_v ? cache_v_scales : cache_k_scales) + dst_row * (size_t)kScaleBytes;
@@ -799,12 +801,12 @@ __global__ void specache_append_kv_fp4_kernel(
     uint8_t* ms_base = is_v ? mirror_v_scales : mirror_k_scales;
     if (mq_base != nullptr) {
         __syncwarp();
-        uint8_t* mqdst = mq_base + (size_t)kv_h * (size_t)kPackedBytes;
+        uint8_t* mqdst = mq_base + src_head * (size_t)kPackedBytes;
         for (int b = lane; b < kPackedBytes; b += 32) {
             mqdst[b] = qdst[b];
         }
         if (ms_base != nullptr) {
-            uint8_t* msdst = ms_base + (size_t)kv_h * (size_t)kScaleBytes;
+            uint8_t* msdst = ms_base + src_head * (size_t)kScaleBytes;
             for (int b = lane; b < kScaleBytes; b += 32) {
                 msdst[b] = sdst[b];
             }
@@ -836,21 +838,23 @@ __global__ void specache_append_kv_kernel(
     int head_blocks) {
     const int kv_h = blockIdx.x;
     const bool is_v = (blockIdx.y != 0);
+    const int row = blockIdx.z;
     if (kv_h >= kv_heads) {
         return;
     }
-    const int slot = (head_slots != nullptr) ? head_slots[kv_h] : uniform_slot;
+    const int slot = (head_slots != nullptr) ? head_slots[kv_h] : (uniform_slot + row);
     if (slot < 0 || slot >= total_slots) {
         return;
     }
-    const float* src = (is_v ? v_f32 : k_f32) + (size_t)kv_h * (size_t)head_dim;
+    const size_t src_head = (size_t)row * (size_t)kv_heads + (size_t)kv_h;
+    const float* src = (is_v ? v_f32 : k_f32) + src_head * (size_t)head_dim;
     const size_t dst_row = (size_t)kv_h * (size_t)total_slots + (size_t)slot;
 
     if constexpr (!USE_Q8) {
         uint16_t* dst = (is_v ? cache_v_f16 : cache_k_f16) + dst_row * (size_t)head_dim;
         uint16_t* mirror_base = is_v ? mirror_v_f16 : mirror_k_f16;
         uint16_t* mdst =
-            (mirror_base != nullptr) ? (mirror_base + (size_t)kv_h * (size_t)head_dim) : nullptr;
+            (mirror_base != nullptr) ? (mirror_base + src_head * (size_t)head_dim) : nullptr;
         for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
             const uint16_t h = __half_as_ushort(__float2half(src[d]));
             dst[d] = h;
@@ -864,9 +868,9 @@ __global__ void specache_append_kv_kernel(
         int8_t* mq_base = is_v ? mirror_v_q8 : mirror_k_q8;
         float* ms_base = is_v ? mirror_v_scales : mirror_k_scales;
         int8_t* mqdst =
-            (mq_base != nullptr) ? (mq_base + (size_t)kv_h * (size_t)head_dim) : nullptr;
+            (mq_base != nullptr) ? (mq_base + src_head * (size_t)head_dim) : nullptr;
         float* msdst =
-            (ms_base != nullptr) ? (ms_base + (size_t)kv_h * (size_t)head_blocks) : nullptr;
+            (ms_base != nullptr) ? (ms_base + src_head * (size_t)head_blocks) : nullptr;
         const int lane = threadIdx.x & 31;
         const int warps = blockDim.x >> 5;
         for (int blk = threadIdx.x >> 5; blk < head_blocks; blk += warps) {
@@ -984,12 +988,15 @@ __global__ void specache_attend_gathered_kernel(
     int total_slots,
     int slot_stride,
     int attended_len,
+    int n_rows,
+    int slot_mode,
     float scale,
     float softcap) {
     constexpr int kWarps = 8;
     constexpr int kElems = MAX_D / 32;
     const int h = blockIdx.x;
-    if (h >= n_head) {
+    const int row = blockIdx.y;
+    if (h >= n_head || row >= n_rows) {
         return;
     }
     const int per_kv = n_head / kv_heads;
@@ -998,9 +1005,24 @@ __global__ void specache_attend_gathered_kernel(
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
 
-    const int len = (head_lens != nullptr) ? head_lens[kv_h] : attended_len;
-    const float* qh = q + (size_t)h * (size_t)head_dim;
-    const int* slots = slot_table + (size_t)kv_h * (size_t)slot_stride;
+    int len;
+    const int* slots;
+    if (slot_mode == 3) {
+        len = attended_len;
+        slots = nullptr;
+    } else if (slot_mode == 2) {
+        const int* row_hdr = slot_table + (size_t)row * (size_t)slot_stride;
+        len = __ldg(row_hdr);
+        slots = row_hdr + 1;
+    } else if (slot_mode == 1) {
+        len = (head_lens != nullptr) ? head_lens[row] : attended_len;
+        slots = slot_table + (size_t)row * (size_t)slot_stride;
+    } else {
+        len = (head_lens != nullptr) ? head_lens[kv_h] : attended_len;
+        slots = slot_table + (size_t)kv_h * (size_t)slot_stride;
+    }
+    const size_t q_head_off = ((size_t)row * (size_t)n_head + (size_t)h) * (size_t)head_dim;
+    const float* qh = q + q_head_off;
     const size_t head_slot_base = (size_t)kv_h * (size_t)total_slots;
 
     float q_r[kElems];
@@ -1016,7 +1038,7 @@ __global__ void specache_attend_gathered_kernel(
     float l_w = 0.0f;
 
     for (int i = warp_id; i < len; i += kWarps) {
-        const int slot = __ldg(slots + i);
+        const int slot = (slots != nullptr) ? __ldg(slots + i) : i;
         if (slot < 0 || slot >= total_slots) {
             continue;
         }
@@ -1080,7 +1102,7 @@ __global__ void specache_attend_gathered_kernel(
     }
     __syncthreads();
 
-    float* oh = out + (size_t)h * (size_t)head_dim;
+    float* oh = out + q_head_off;
     for (int d = tid; d < head_dim; d += blockDim.x) {
         float m_all = -INFINITY;
 #pragma unroll
@@ -1116,6 +1138,8 @@ __global__ void specache_attend_gathered_fp4_kernel(
     int total_slots,
     int slot_stride,
     int attended_len,
+    int n_rows,
+    int slot_mode,
     float scale,
     float softcap) {
     constexpr int kWarps = 8;
@@ -1123,7 +1147,8 @@ __global__ void specache_attend_gathered_fp4_kernel(
     constexpr int kPackedBytes = D / 2;
     constexpr int kScaleBytes = D / 16;
     const int h = blockIdx.x;
-    if (h >= n_head) {
+    const int row = blockIdx.y;
+    if (h >= n_head || row >= n_rows) {
         return;
     }
     const int per_kv = n_head / kv_heads;
@@ -1132,9 +1157,24 @@ __global__ void specache_attend_gathered_fp4_kernel(
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
 
-    const int len = (head_lens != nullptr) ? head_lens[kv_h] : attended_len;
-    const float* qh = q + (size_t)h * (size_t)D;
-    const int* slots = slot_table + (size_t)kv_h * (size_t)slot_stride;
+    int len;
+    const int* slots;
+    if (slot_mode == 3) {
+        len = attended_len;
+        slots = nullptr;
+    } else if (slot_mode == 2) {
+        const int* row_hdr = slot_table + (size_t)row * (size_t)slot_stride;
+        len = __ldg(row_hdr);
+        slots = row_hdr + 1;
+    } else if (slot_mode == 1) {
+        len = (head_lens != nullptr) ? head_lens[row] : attended_len;
+        slots = slot_table + (size_t)row * (size_t)slot_stride;
+    } else {
+        len = (head_lens != nullptr) ? head_lens[kv_h] : attended_len;
+        slots = slot_table + (size_t)kv_h * (size_t)slot_stride;
+    }
+    const size_t q_head_off = ((size_t)row * (size_t)n_head + (size_t)h) * (size_t)D;
+    const float* qh = q + q_head_off;
     const size_t head_slot_base = (size_t)kv_h * (size_t)total_slots;
 
     float q_r[E];
@@ -1151,7 +1191,7 @@ __global__ void specache_attend_gathered_fp4_kernel(
     float l_w = 0.0f;
 
     for (int i = warp_id; i < len; i += kWarps) {
-        const int slot = __ldg(slots + i);
+        const int slot = (slots != nullptr) ? __ldg(slots + i) : i;
         if (slot < 0 || slot >= total_slots) {
             continue;
         }
@@ -1225,7 +1265,7 @@ __global__ void specache_attend_gathered_fp4_kernel(
             o_r[e] *= inv_l;
         }
         fp4_rotate_head_warp<E, false>(o_r, lane);
-        float* oh = out + (size_t)h * (size_t)D;
+        float* oh = out + q_head_off;
 #pragma unroll
         for (int e = 0; e < E; ++e) {
             oh[base + e] = o_r[e];
@@ -1696,30 +1736,33 @@ static int dispatch_attend_gathered(
     int total_slots,
     int slot_stride,
     int attended_len,
+    int n_rows,
+    int slot_mode,
     float scale,
     float softcap,
     cudaStream_t stream) {
     const size_t smem = 8u * (size_t)head_dim * sizeof(float);
+    dim3 grid(n_head, n_rows);
     if (head_dim <= 64) {
-        specache_attend_gathered_kernel<64, USE_Q8><<<n_head, 256, smem, stream>>>(
+        specache_attend_gathered_kernel<64, USE_Q8><<<grid, 256, smem, stream>>>(
             q, cache_k_f16, cache_v_f16, cache_k_q8, cache_k_scales, cache_v_q8, cache_v_scales,
             slot_table, head_lens, out, n_head, kv_heads, head_dim, head_blocks, total_slots,
-            slot_stride, attended_len, scale, softcap);
+            slot_stride, attended_len, n_rows, slot_mode, scale, softcap);
     } else if (head_dim <= 128) {
-        specache_attend_gathered_kernel<128, USE_Q8><<<n_head, 256, smem, stream>>>(
+        specache_attend_gathered_kernel<128, USE_Q8><<<grid, 256, smem, stream>>>(
             q, cache_k_f16, cache_v_f16, cache_k_q8, cache_k_scales, cache_v_q8, cache_v_scales,
             slot_table, head_lens, out, n_head, kv_heads, head_dim, head_blocks, total_slots,
-            slot_stride, attended_len, scale, softcap);
+            slot_stride, attended_len, n_rows, slot_mode, scale, softcap);
     } else if (head_dim <= 256) {
-        specache_attend_gathered_kernel<256, USE_Q8><<<n_head, 256, smem, stream>>>(
+        specache_attend_gathered_kernel<256, USE_Q8><<<grid, 256, smem, stream>>>(
             q, cache_k_f16, cache_v_f16, cache_k_q8, cache_k_scales, cache_v_q8, cache_v_scales,
             slot_table, head_lens, out, n_head, kv_heads, head_dim, head_blocks, total_slots,
-            slot_stride, attended_len, scale, softcap);
+            slot_stride, attended_len, n_rows, slot_mode, scale, softcap);
     } else if (head_dim <= 512) {
-        specache_attend_gathered_kernel<512, USE_Q8><<<n_head, 256, smem, stream>>>(
+        specache_attend_gathered_kernel<512, USE_Q8><<<grid, 256, smem, stream>>>(
             q, cache_k_f16, cache_v_f16, cache_k_q8, cache_k_scales, cache_v_q8, cache_v_scales,
             slot_table, head_lens, out, n_head, kv_heads, head_dim, head_blocks, total_slots,
-            slot_stride, attended_len, scale, softcap);
+            slot_stride, attended_len, n_rows, slot_mode, scale, softcap);
     } else {
         return cudaErrorInvalidValue;
     }
@@ -1797,35 +1840,43 @@ static int dispatch_attend_gathered_fp4(
     int total_slots,
     int slot_stride,
     int attended_len,
+    int n_rows,
+    int slot_mode,
     float scale,
     float softcap,
     cudaStream_t stream) {
     const size_t smem = 8u * (size_t)head_dim * sizeof(float);
+    dim3 grid(n_head, n_rows);
     switch (head_dim) {
     case 32:
-        specache_attend_gathered_fp4_kernel<1><<<n_head, 256, smem, stream>>>(
+        specache_attend_gathered_fp4_kernel<1><<<grid, 256, smem, stream>>>(
             q, cache_k_fp4, cache_k_scales, cache_v_fp4, cache_v_scales, slot_table, head_lens,
-            out, n_head, kv_heads, total_slots, slot_stride, attended_len, scale, softcap);
+            out, n_head, kv_heads, total_slots, slot_stride, attended_len, n_rows, slot_mode, scale,
+            softcap);
         break;
     case 64:
-        specache_attend_gathered_fp4_kernel<2><<<n_head, 256, smem, stream>>>(
+        specache_attend_gathered_fp4_kernel<2><<<grid, 256, smem, stream>>>(
             q, cache_k_fp4, cache_k_scales, cache_v_fp4, cache_v_scales, slot_table, head_lens,
-            out, n_head, kv_heads, total_slots, slot_stride, attended_len, scale, softcap);
+            out, n_head, kv_heads, total_slots, slot_stride, attended_len, n_rows, slot_mode, scale,
+            softcap);
         break;
     case 128:
-        specache_attend_gathered_fp4_kernel<4><<<n_head, 256, smem, stream>>>(
+        specache_attend_gathered_fp4_kernel<4><<<grid, 256, smem, stream>>>(
             q, cache_k_fp4, cache_k_scales, cache_v_fp4, cache_v_scales, slot_table, head_lens,
-            out, n_head, kv_heads, total_slots, slot_stride, attended_len, scale, softcap);
+            out, n_head, kv_heads, total_slots, slot_stride, attended_len, n_rows, slot_mode, scale,
+            softcap);
         break;
     case 256:
-        specache_attend_gathered_fp4_kernel<8><<<n_head, 256, smem, stream>>>(
+        specache_attend_gathered_fp4_kernel<8><<<grid, 256, smem, stream>>>(
             q, cache_k_fp4, cache_k_scales, cache_v_fp4, cache_v_scales, slot_table, head_lens,
-            out, n_head, kv_heads, total_slots, slot_stride, attended_len, scale, softcap);
+            out, n_head, kv_heads, total_slots, slot_stride, attended_len, n_rows, slot_mode, scale,
+            softcap);
         break;
     case 512:
-        specache_attend_gathered_fp4_kernel<16><<<n_head, 256, smem, stream>>>(
+        specache_attend_gathered_fp4_kernel<16><<<grid, 256, smem, stream>>>(
             q, cache_k_fp4, cache_k_scales, cache_v_fp4, cache_v_scales, slot_table, head_lens,
-            out, n_head, kv_heads, total_slots, slot_stride, attended_len, scale, softcap);
+            out, n_head, kv_heads, total_slots, slot_stride, attended_len, n_rows, slot_mode, scale,
+            softcap);
         break;
     default:
         return cudaErrorInvalidValue;
@@ -1995,7 +2046,7 @@ int mantleCudaSpecacheScoreProxyTopK(
         n_head, kv_heads, head_dim, inv_sqrt_d, softcap, stream);
 }
 
-int mantleCudaSpecacheAppendKV(
+int mantleCudaSpecacheAppendKVRows(
     const float* k_f32,
     const float* v_f32,
     uint16_t* cache_k_f16,
@@ -2020,19 +2071,24 @@ int mantleCudaSpecacheAppendKV(
     uint8_t* mirror_v_fp4_scales,
     const int* head_slots,
     int uniform_slot,
+    int n_rows,
     int kv_heads,
     int total_slots,
     int head_dim,
     int kv_mode,
     cudaStream_t stream) {
-    if (!k_f32 || !v_f32 || kv_heads <= 0 || total_slots <= 0 || head_dim <= 0) {
+    if (!k_f32 || !v_f32 || n_rows <= 0 || n_rows > 65535 || kv_heads <= 0 || total_slots <= 0 ||
+        head_dim <= 0) {
         return cudaErrorInvalidValue;
     }
-    if (!head_slots && (uniform_slot < 0 || uniform_slot >= total_slots)) {
+    if (head_slots && n_rows > 1) {
+        return cudaErrorInvalidValue;
+    }
+    if (!head_slots && (uniform_slot < 0 || uniform_slot + n_rows > total_slots)) {
         return cudaErrorInvalidValue;
     }
     const int head_blocks = (head_dim + 31) / 32;
-    dim3 grid(kv_heads, 2);
+    dim3 grid(kv_heads, 2, n_rows);
     if (kv_mode == KV_MODE_FP4) {
         if (!cache_k_fp4 || !cache_k_fp4_scales || !cache_v_fp4 || !cache_v_fp4_scales) {
             return cudaErrorInvalidValue;
@@ -2094,6 +2150,44 @@ int mantleCudaSpecacheAppendKV(
         return cudaErrorInvalidValue;
     }
     return cudaGetLastError();
+}
+
+int mantleCudaSpecacheAppendKV(
+    const float* k_f32,
+    const float* v_f32,
+    uint16_t* cache_k_f16,
+    uint16_t* cache_v_f16,
+    int8_t* cache_k_q8,
+    float* cache_k_scales,
+    int8_t* cache_v_q8,
+    float* cache_v_scales,
+    uint8_t* cache_k_fp4,
+    uint8_t* cache_k_fp4_scales,
+    uint8_t* cache_v_fp4,
+    uint8_t* cache_v_fp4_scales,
+    uint16_t* mirror_k_f16,
+    uint16_t* mirror_v_f16,
+    int8_t* mirror_k_q8,
+    float* mirror_k_scales,
+    int8_t* mirror_v_q8,
+    float* mirror_v_scales,
+    uint8_t* mirror_k_fp4,
+    uint8_t* mirror_k_fp4_scales,
+    uint8_t* mirror_v_fp4,
+    uint8_t* mirror_v_fp4_scales,
+    const int* head_slots,
+    int uniform_slot,
+    int kv_heads,
+    int total_slots,
+    int head_dim,
+    int kv_mode,
+    cudaStream_t stream) {
+    return mantleCudaSpecacheAppendKVRows(
+        k_f32, v_f32, cache_k_f16, cache_v_f16, cache_k_q8, cache_k_scales, cache_v_q8,
+        cache_v_scales, cache_k_fp4, cache_k_fp4_scales, cache_v_fp4, cache_v_fp4_scales,
+        mirror_k_f16, mirror_v_f16, mirror_k_q8, mirror_k_scales, mirror_v_q8, mirror_v_scales,
+        mirror_k_fp4, mirror_k_fp4_scales, mirror_v_fp4, mirror_v_fp4_scales, head_slots,
+        uniform_slot, 1, kv_heads, total_slots, head_dim, kv_mode, stream);
 }
 
 int mantleCudaSpecacheScatterMisses(
@@ -2171,7 +2265,7 @@ int mantleCudaSpecacheScatterMisses(
     return cudaGetLastError();
 }
 
-int mantleCudaSpecacheAttendGatheredF32(
+int mantleCudaSpecacheAttendGatheredBatchF32(
     const float* q,
     const uint16_t* cache_k_f16,
     const uint16_t* cache_v_f16,
@@ -2192,14 +2286,24 @@ int mantleCudaSpecacheAttendGatheredF32(
     int total_slots,
     int slot_stride,
     int attended_len,
+    int n_rows,
+    int slot_mode,
     int kv_mode,
     float scale,
     float softcap,
     cudaStream_t stream) {
-    if (!q || !slot_table || !out || n_head <= 0 || kv_heads <= 0 ||
-        (n_head % kv_heads) != 0 || head_dim <= 0 || head_dim > 512 ||
-        total_slots <= 0 || slot_stride < 0 || attended_len < 0 ||
-        (!head_lens && attended_len > slot_stride)) {
+    if (!q || !out || n_head <= 0 || kv_heads <= 0 || (n_head % kv_heads) != 0 || head_dim <= 0 ||
+        head_dim > 512 || total_slots <= 0 || slot_stride < 0 || attended_len < 0 || n_rows <= 0 ||
+        n_rows > 65535 || slot_mode < 0 || slot_mode > 3) {
+        return cudaErrorInvalidValue;
+    }
+    if (slot_mode != 3 && !slot_table) {
+        return cudaErrorInvalidValue;
+    }
+    if ((slot_mode == 0 || slot_mode == 1) && !head_lens && attended_len > slot_stride) {
+        return cudaErrorInvalidValue;
+    }
+    if (slot_mode == 3 && attended_len > total_slots) {
         return cudaErrorInvalidValue;
     }
     const int head_blocks = (head_dim + 31) / 32;
@@ -2210,7 +2314,7 @@ int mantleCudaSpecacheAttendGatheredF32(
         return dispatch_attend_gathered_fp4(
             q, cache_k_fp4, cache_k_fp4_scales, cache_v_fp4, cache_v_fp4_scales, slot_table,
             head_lens, out, n_head, kv_heads, head_dim, total_slots, slot_stride, attended_len,
-            scale, softcap, stream);
+            n_rows, slot_mode, scale, softcap, stream);
     }
     if (kv_mode == KV_MODE_Q8) {
         if (!cache_k_q8 || !cache_k_scales || !cache_v_q8 || !cache_v_scales) {
@@ -2219,7 +2323,7 @@ int mantleCudaSpecacheAttendGatheredF32(
         return dispatch_attend_gathered<true>(
             q, nullptr, nullptr, cache_k_q8, cache_k_scales, cache_v_q8, cache_v_scales,
             slot_table, head_lens, out, n_head, kv_heads, head_dim, head_blocks, total_slots,
-            slot_stride, attended_len, scale, softcap, stream);
+            slot_stride, attended_len, n_rows, slot_mode, scale, softcap, stream);
     }
     if (kv_mode == KV_MODE_F16) {
         if (!cache_k_f16 || !cache_v_f16) {
@@ -2228,7 +2332,7 @@ int mantleCudaSpecacheAttendGatheredF32(
         return dispatch_attend_gathered<false>(
             q, cache_k_f16, cache_v_f16, nullptr, nullptr, nullptr, nullptr,
             slot_table, head_lens, out, n_head, kv_heads, head_dim, head_blocks, total_slots,
-            slot_stride, attended_len, scale, softcap, stream);
+            slot_stride, attended_len, n_rows, slot_mode, scale, softcap, stream);
     }
     return cudaErrorInvalidValue;
 }

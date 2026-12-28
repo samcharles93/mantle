@@ -6514,6 +6514,32 @@ fn resolve_auto_qsa_specache_engages_for_long_context_partial_offload() {
         .expect("short ctx")
         .is_none()
     );
+
+    // When all MoE layers fit with headroom above the compact floor, auto QSA
+    // SpeCache expands hot_cache_slots so medium contexts stay identity-mapped
+    // in VRAM instead of thrashing at the default 2048-slot floor.
+    instance.max_context = 131_072;
+    let dense_kv_131k =
+        super::planned_kv_footprint_with(&instance, DeviceKvType::Q8, 131_072, 1, None)
+            .expect("dense 131k kv");
+    let headroom_budget = dense_kv_131k / 2;
+    let expanded = super::resolve_auto_qsa_specache_with(
+        &instance,
+        &opts,
+        MoePlacement::Auto,
+        1,
+        false,
+        false,
+        headroom_budget,
+        true,
+    )
+    .expect("auto qsa specache with headroom")
+    .expect("must engage when dense 131k KV does not fit");
+    assert!(
+        expanded.hot_cache_slots >= 4096,
+        "expected expanded hot_cache_slots when all MoE layers fit with headroom, got {}",
+        expanded.hot_cache_slots
+    );
 }
 
 fn synthetic_mamba_hybrid_instance(

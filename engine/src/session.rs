@@ -39,6 +39,12 @@ impl<M: Model, C: Encoder + Decoder> Session<M, C> {
         self.generator.context()
     }
 
+    /// Replaces the tracked context token history after restoring driver state
+    /// directly into the live model.
+    pub fn set_context(&mut self, tokens: Vec<i32>) {
+        self.generator.set_context(tokens);
+    }
+
     pub fn model(&self) -> &M {
         self.generator.model()
     }

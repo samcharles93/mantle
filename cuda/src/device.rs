@@ -493,6 +493,9 @@ pub struct DeviceOptions {
     /// Number of loop passes for a looped decoder (`None` uses the container's
     /// `loop_passes_max`).
     pub loop_passes: Option<usize>,
+    /// When true, `loop_passes` is ignored on non-looped models and clamped to
+    /// `1..=max` on looped models (used by `mantle serve` across mixed models).
+    pub loop_passes_optional: bool,
     /// Activation terms in the tensor-core prefill GEMM. See [`MmaTerms`].
     pub mma_terms: MmaTerms,
     /// Time every operation on the device with CUDA events and keep a table
@@ -538,6 +541,7 @@ impl Default for DeviceOptions {
             host_routed_experts: false,
             moe_placement: None,
             loop_passes: None,
+            loop_passes_optional: false,
             mma_terms: MmaTerms::One,
             profile: false,
             mtp: false,

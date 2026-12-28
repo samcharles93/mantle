@@ -439,6 +439,11 @@ impl SlotLoader for ProductionLoader {
 }
 
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn common_prefix_len(a: &[i32], b: &[i32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 struct ParkedEntry<T> {
     tokens: Vec<i32>,
     bytes: usize,
@@ -502,30 +507,63 @@ impl<T> ParkedSequenceCache<T> {
         }
     }
 
-    pub(crate) fn has_prefix(&self, prompt: &[i32]) -> bool {
-        self.entries.iter().any(|e| {
-            !e.tokens.is_empty() && e.tokens.len() < prompt.len() && prompt.starts_with(&e.tokens)
-        })
+    fn find_best_prefix_idx(&self, prompt: &[i32], allow_partial: bool) -> Option<(usize, usize)> {
+        let max_keep = prompt.len().saturating_sub(1);
+        if max_keep == 0 {
+            return None;
+        }
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let matched = if allow_partial {
+                common_prefix_len(&entry.tokens, prompt).min(max_keep)
+            } else if !entry.tokens.is_empty()
+                && entry.tokens.len() <= max_keep
+                && prompt.starts_with(&entry.tokens)
+            {
+                entry.tokens.len()
+            } else {
+                0
+            };
+            if matched > 0 && best.is_none_or(|(_, best_len)| matched > best_len) {
+                best = Some((idx, matched));
+            }
+        }
+        best
     }
 
-    /// Finds the longest parked entry that is a strict prefix of `prompt`
+    pub(crate) fn has_prefix(&self, prompt: &[i32]) -> bool {
+        self.find_best_prefix_idx(prompt, false).is_some()
+    }
+
+    pub(crate) fn longest_prefix_len(&self, prompt: &[i32], allow_partial: bool) -> usize {
+        self.find_best_prefix_idx(prompt, allow_partial)
+            .map_or(0, |(_, len)| len)
+    }
+
+    /// Finds the longest parked entry matching a strict prefix of `prompt`
     /// (leaving at least one suffix token to prefill for logits) and promotes
     /// it to most-recently-used.
     pub(crate) fn match_longest_prefix(&mut self, prompt: &[i32]) -> Option<(&T, usize)> {
-        let mut best: Option<(usize, usize)> = None;
-        for (idx, entry) in self.entries.iter().enumerate() {
-            let len = entry.tokens.len();
-            if len > 0 && len < prompt.len() && prompt.starts_with(&entry.tokens) {
-                let replace = best.is_none_or(|(_, best_len)| len > best_len);
-                if replace {
-                    best = Some((idx, len));
-                }
-            }
-        }
-        let (idx, len) = best?;
+        let (idx, len) = self.find_best_prefix_idx(prompt, false)?;
         let entry = self.entries.remove(idx)?;
         self.entries.push_back(entry);
         self.entries.back().map(|e| (&e.payload, len))
+    }
+
+    /// Like [`Self::match_longest_prefix`], optionally allowing partial common
+    /// prefix matches when the caller can rewind after restore, and returning
+    /// the matched prefix tokens along with the entry's full stored length.
+    pub(crate) fn match_longest_prefix_with_tokens(
+        &mut self,
+        prompt: &[i32],
+        allow_partial: bool,
+    ) -> Option<(&T, Vec<i32>, usize)> {
+        let (idx, matched) = self.find_best_prefix_idx(prompt, allow_partial)?;
+        let entry = self.entries.remove(idx)?;
+        self.entries.push_back(entry);
+        self.entries
+            .back()
+            .map(|e| (&e.payload, e.tokens[..matched].to_vec(), e.tokens.len()))
     }
 
     pub(crate) fn max_bytes(&self) -> usize {
@@ -639,6 +677,10 @@ impl CudaParkState {
         self.pool.has_prefix(prompt)
     }
 
+    fn longest_prefix_len(&self, prompt: &[i32], allow_partial: bool) -> usize {
+        self.pool.cache.longest_prefix_len(prompt, allow_partial)
+    }
+
     fn release_vram(&mut self) {
         self.pool.release_vram();
     }
@@ -724,6 +766,87 @@ impl CudaParkState {
             let bytes = parked.host_bytes();
             self.pool.cache.insert(tokens.to_vec(), bytes, parked);
         }
+    }
+
+    fn park_live(&mut self, dev: &mut mantle_cuda::DeviceModel, tokens: Vec<i32>) -> bool {
+        if !self.pool.cache.is_enabled() || tokens.is_empty() {
+            return false;
+        }
+        let pinned = self.pinned_pool();
+        let chunk_bytes = pinned.borrow().chunk_bytes();
+        let Ok(footprint) = dev.estimate_live_parked_footprint(chunk_bytes) else {
+            return false;
+        };
+        if footprint.host_bytes > self.pool.max_bytes() {
+            return false;
+        }
+        let cache = &mut self.pool.cache;
+        let mut evict = |needed: usize| {
+            while pinned.borrow().free_chunks() < needed {
+                if !cache.evict_oldest() {
+                    break;
+                }
+            }
+        };
+        match dev.park_live_sequence_async(&pinned, &mut evict) {
+            Ok(parked) => {
+                let bytes = parked.host_bytes();
+                self.pool.cache.insert(tokens, bytes, parked);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Parks the live sequence and, when `dev` holds a saved pre-thinking
+    /// checkpoint above `min_ckpt_pos`, rewinds to that checkpoint and parks
+    /// it too so thinking-stripped continuations hit after a side request.
+    /// Returns the rewound position when `dev` was moved back to a checkpoint.
+    fn park_live_with_checkpoint(
+        &mut self,
+        dev: &mut mantle_cuda::DeviceModel,
+        tokens: Vec<i32>,
+        min_ckpt_pos: usize,
+    ) -> Option<usize> {
+        if tokens.len() >= 8 {
+            let _ = self.park_live(dev, tokens.clone());
+        }
+        if let Some(ckpt_pos) = dev.latest_checkpoint_pos()
+            && ckpt_pos >= 8
+            && ckpt_pos > min_ckpt_pos
+            && ckpt_pos < tokens.len()
+            && dev.rewind_to(ckpt_pos) == Some(ckpt_pos)
+        {
+            let _ = self.park_live(dev, tokens[..ckpt_pos].to_vec());
+            return Some(ckpt_pos);
+        }
+        None
+    }
+
+    fn try_restore_live(
+        &mut self,
+        dev: &mut mantle_cuda::DeviceModel,
+        ids: &[i32],
+    ) -> Result<Option<Vec<i32>>, ApiError> {
+        let allow_partial = dev.can_arbitrary_rewind_any();
+        let pinned = self.pinned_pool();
+        let Some((parked, matched_tokens, entry_len)) = self
+            .pool
+            .cache
+            .match_longest_prefix_with_tokens(ids, allow_partial)
+        else {
+            return Ok(None);
+        };
+        dev.restore_live_sequence(&pinned, parked)
+            .map_err(|err| ApiError::from_engine_error(err.to_string()))?;
+        if matched_tokens.len() < entry_len {
+            let target = matched_tokens.len();
+            if dev.rewind_to(target) != Some(target) {
+                let _ = dev.reset();
+                return Ok(None);
+            }
+        }
+        Ok(Some(matched_tokens))
     }
 
     fn try_restore(
@@ -1118,14 +1241,9 @@ impl SlotSession for LoadedSession {
     fn on_idle_wait(&mut self) {
         #[cfg(feature = "cuda")]
         {
-            let tokens = self.loaded.turns.context_tokens().to_vec();
-            if !tokens.is_empty()
-                && let Some(BatchDriver::Cuda(dev)) = self.loaded.turns.batch_driver_mut()
-                && let Ok(seq) = mantle_cuda::DeviceSequenceState::take_from(dev)
-            {
-                self.cuda_park.park(dev, tokens, Box::new(seq), 0);
-                self.loaded.turns.reset();
-            }
+            // Keep the live single-request KV cache hot in VRAM so follow-up
+            // turns avoid H2D restores and keep CUDA graphs active; side calls
+            // auto-park it on demand before overwriting VRAM.
             if let Some(BatchDriver::Cuda(dev)) = self.loaded.turns.batch_driver_mut() {
                 let _ = dev.drain_copy_streams();
             }
@@ -1269,12 +1387,59 @@ impl SlotSession for LoadedSession {
                 };
 
             #[cfg(feature = "cuda")]
-            if !*isolated
-                && loaded.turns.context_tokens().is_empty()
-                && cuda_park.has_prefix(&ids)
-                && matches!(loaded.turns.batch_driver_mut(), Some(BatchDriver::Cuda(_)))
-            {
-                *isolated = true;
+            if !*isolated {
+                let live_ctx = loaded.turns.context_tokens().to_vec();
+                let live_common =
+                    common_prefix_len(&live_ctx, &ids).min(ids.len().saturating_sub(1));
+                let mut synced_tokens: Option<Vec<i32>> = None;
+                let mut fallback_isolated = false;
+                if let Some(BatchDriver::Cuda(dev)) = loaded.turns.batch_driver_mut() {
+                    let effective_live = if live_common < live_ctx.len() {
+                        dev.live_rewind_target(live_common)
+                    } else {
+                        live_common
+                    };
+                    let allow_partial = dev.can_arbitrary_rewind_any();
+                    let parked_best = cuda_park.longest_prefix_len(&ids, allow_partial);
+                    if parked_best > effective_live {
+                        if live_ctx.len() >= 8 {
+                            let _ = cuda_park.park_live_with_checkpoint(dev, live_ctx.clone(), 0);
+                        }
+                        match cuda_park.try_restore_live(dev, &ids) {
+                            Ok(Some(tokens)) => {
+                                synced_tokens = Some(tokens);
+                            }
+                            Ok(None) => {
+                                fallback_isolated = cuda_park.has_prefix(&ids);
+                            }
+                            Err(_) => {
+                                fallback_isolated =
+                                    live_ctx.is_empty() && cuda_park.has_prefix(&ids);
+                            }
+                        }
+                    } else if live_ctx.len() >= 8
+                        && live_common < live_ctx.len()
+                        && (effective_live < 16
+                            || effective_live.saturating_mul(2) < live_ctx.len())
+                    {
+                        // A side call or unrelated conversation is about to
+                        // discard most of live_ctx; snapshot live_ctx (and any
+                        // pre-thinking checkpoint) into host RAM before
+                        // prefill_logits resets dev.
+                        if let Some(ckpt_pos) = cuda_park.park_live_with_checkpoint(
+                            dev,
+                            live_ctx.clone(),
+                            effective_live,
+                        ) {
+                            synced_tokens = Some(live_ctx[..ckpt_pos].to_vec());
+                        }
+                    }
+                }
+                if let Some(tokens) = synced_tokens {
+                    loaded.turns.set_context_tokens(tokens);
+                } else if fallback_isolated {
+                    *isolated = true;
+                }
             }
 
             let prompt_start = Instant::now();
@@ -1523,13 +1688,11 @@ impl SlotSession for LoadedSession {
                             }
                         }
                         BatchSeq::Session if is_tool_calls => {
-                            if !s.context.is_empty()
+                            if s.context.len() >= 8
                                 && let Some(BatchDriver::Cuda(dev)) =
                                     self.loaded.turns.batch_driver_mut()
-                                && let Ok(seq) = mantle_cuda::DeviceSequenceState::take_from(dev)
                             {
-                                self.cuda_park.park(dev, s.context, Box::new(seq), 0);
-                                self.loaded.turns.reset();
+                                let _ = self.cuda_park.park_live(dev, s.context);
                             }
                         }
                         BatchSeq::Session | BatchSeq::Cpu(_) => {}
@@ -2907,6 +3070,7 @@ pub(crate) mod tests {
             backend: "cpu".to_string(),
             cache_type: "f32".to_string(),
             max_context: Some(2048),
+            loops: None,
             verify: "off".to_string(),
             verify_key: None,
             mtp: false,
@@ -4131,6 +4295,52 @@ pub(crate) mod tests {
         assert!(!disabled.is_enabled());
         disabled.insert(vec![1, 2], 10, MockParked("nope"));
         assert_eq!(disabled.len(), 0);
+    }
+
+    #[test]
+    fn parked_sequence_cache_supports_checkpoint_and_partial_prefix_matching() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct MockParked(&'static str);
+
+        let mut cache = ParkedSequenceCache::new(4, 1000);
+        // Simulate a thinking turn: pre-thinking checkpoint [1..=5] + full turn [1..=5, 90, 91, 92].
+        cache.insert(vec![1, 2, 3, 4, 5, 90, 91, 92], 100, MockParked("full"));
+        cache.insert(vec![1, 2, 3, 4, 5], 80, MockParked("pre_think"));
+
+        // Thinking-stripped follow-up diverges at index 5:
+        let followup = [1, 2, 3, 4, 5, 10, 11, 12];
+        // Recurrent models (allow_partial=false) match the exact pre-thinking checkpoint.
+        assert_eq!(cache.longest_prefix_len(&followup, false), 5);
+        let (hit, matched, stored_len) = cache
+            .match_longest_prefix_with_tokens(&followup, false)
+            .expect("must hit pre-thinking checkpoint");
+        assert_eq!(*hit, MockParked("pre_think"));
+        assert_eq!(matched, vec![1, 2, 3, 4, 5]);
+        assert_eq!(stored_len, 5);
+
+        // Append-only follow-up matches the longer full turn snapshot.
+        let append_followup = [1, 2, 3, 4, 5, 90, 91, 92, 93];
+        assert_eq!(cache.longest_prefix_len(&append_followup, false), 8);
+        let (hit, matched, stored_len) = cache
+            .match_longest_prefix_with_tokens(&append_followup, false)
+            .expect("must hit full turn");
+        assert_eq!(*hit, MockParked("full"));
+        assert_eq!(matched.len(), 8);
+        assert_eq!(stored_len, 8);
+
+        // Pure-attention models (allow_partial=true) can reuse a longer common prefix
+        // from a parked branch without needing a separate checkpoint entry.
+        let mut attn_cache = ParkedSequenceCache::new(4, 1000);
+        attn_cache.insert(vec![1, 2, 3, 4, 5, 6, 7, 99], 100, MockParked("branch_a"));
+        let branch_b = [1, 2, 3, 4, 5, 6, 7, 42, 43];
+        assert_eq!(attn_cache.longest_prefix_len(&branch_b, false), 0);
+        assert_eq!(attn_cache.longest_prefix_len(&branch_b, true), 7);
+        let (hit, matched, stored_len) = attn_cache
+            .match_longest_prefix_with_tokens(&branch_b, true)
+            .expect("must hit partial prefix");
+        assert_eq!(*hit, MockParked("branch_a"));
+        assert_eq!(matched, vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(stored_len, 8);
     }
 
     #[test]
