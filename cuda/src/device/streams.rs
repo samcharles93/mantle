@@ -89,6 +89,14 @@ impl DeviceHeadInput {
     }
 }
 
+/// Saved pre-conv inputs for one n-gram PLE layer across a verify block.
+pub(super) struct NgramReplay {
+    pub(super) normed: DeviceBuffer,
+    pub(super) cap: usize,
+    pub(super) rows: usize,
+    pub(super) armed: bool,
+}
+
 /// Device-side n-gram PLE block. The sharded embedding table stays mapped on
 /// storage/host; per-token row hashes, lookahead prefetching, pinned staging,
 /// and the optional VRAM hot-row cache are managed by [`EngramTier`], while the
@@ -107,6 +115,7 @@ pub(super) struct DeviceNgramEmbedding {
     pub(super) conv_klen: usize,
     pub(super) conv_dilation: usize,
     pub(super) streams: usize,
+    pub(super) replay: Option<NgramReplay>,
 }
 
 impl DeviceNgramEmbedding {
@@ -527,6 +536,7 @@ pub(super) fn upload_ngram(
         conv_dilation: block.conv_dilation,
         streams,
         inner: block.clone(),
+        replay: None,
     })
 }
 
@@ -1100,6 +1110,7 @@ fn finish_ngram_embed(
         conv_klen,
         conv_dilation,
         streams,
+        replay,
         ..
     } = ngram;
     let streams = *streams;
@@ -1180,17 +1191,30 @@ fn finish_ngram_embed(
                 )?
             }
         }
-        None => causal_conv_dilated_batch(
-            cuda,
-            ngram_normed,
-            conv_kernel,
-            conv_state,
-            ngram_conv,
-            width,
-            *conv_klen,
-            *conv_dilation,
-            n,
-        )?,
+        None => {
+            if let Some(rb) = replay.as_mut().filter(|rb| rb.armed) {
+                if n > rb.cap {
+                    return Err(shape(
+                        "prefill",
+                        format!("{n}-row block over a {}-row ngram replay buffer", rb.cap),
+                    ));
+                }
+                super::looped::copy_d2d(cuda, &rb.normed, 0, ngram_normed, 0, n * width)?;
+                rb.rows = n;
+                rb.armed = false;
+            }
+            causal_conv_dilated_batch(
+                cuda,
+                ngram_normed,
+                conv_kernel,
+                conv_state,
+                ngram_conv,
+                width,
+                *conv_klen,
+                *conv_dilation,
+                n,
+            )?
+        }
     }
     ngram_residual_silu_add(cuda, &mut ss.state, ngram_gated, ngram_conv, n * width)?;
     Ok(())

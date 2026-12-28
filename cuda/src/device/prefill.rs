@@ -892,6 +892,7 @@ impl DeviceModel {
         // overwritten inside the window, so those are copied first.
         let device_rollback = self.needs_checkpoint() && self.device_rollback_covers(n);
         let mut device_state_checkpoint = false;
+        let mut hybrid_replay = false;
         let before = if device_rollback {
             self.arm_conv_rollback(n)?;
             self.save_ring_rows(self.pos, n)?;
@@ -899,11 +900,19 @@ impl DeviceModel {
         } else if self.needs_checkpoint() {
             if self.can_use_verify_device_state() && self.save_verify_device_state().is_ok() {
                 device_state_checkpoint = true;
+                if self.can_use_hybrid_replay(n) {
+                    if self.arm_hybrid_replay(n).is_ok() {
+                        hybrid_replay = true;
+                    } else {
+                        self.disarm_hybrid_replay();
+                    }
+                }
                 None
             } else {
                 // Allocation failed on tight VRAM (or unsupported state):
                 // drop any partial device checkpoint and fall back to host RAM.
                 self.verify_device_state = None;
+                self.disarm_hybrid_replay();
                 if capture_nextn_streams {
                     // Keep target-only snapshots so `commit_block` never rewinds `nextn_mtp`.
                     let saved = self.nextn_mtp.take();
@@ -950,6 +959,9 @@ impl DeviceModel {
             Ok(())
         })();
         self.batch_decode = Some(cache);
+        if run_res.is_err() {
+            self.disarm_hybrid_replay();
+        }
         run_res?;
         self.pos = start + n;
         self.verify_block = Some(VerifyBlock {
@@ -958,6 +970,7 @@ impl DeviceModel {
             before,
             device_rollback,
             device_state_checkpoint,
+            hybrid_replay,
         });
         Ok(())
     }
@@ -983,13 +996,31 @@ impl DeviceModel {
             ));
         }
         if keep == len {
+            if block.hybrid_replay {
+                self.disarm_hybrid_replay();
+            }
             return Ok(());
         }
         if block.device_rollback {
             self.roll_back_short_conv(keep, len)?;
             self.restore_ring_rows(block.start, keep, len)?;
         }
-        if block.device_state_checkpoint {
+        if block.hybrid_replay {
+            let check = self.check_hybrid_replay_recorded(len);
+            if let Err(err) = check {
+                self.disarm_hybrid_replay();
+                return Err(err);
+            }
+            let res = (|| -> Result<(), DeviceError> {
+                self.restore_verify_device_state()?;
+                if keep > 0 {
+                    self.replay_hybrid_state(&block.tokens[..keep], block.start, keep)?;
+                }
+                Ok(())
+            })();
+            self.disarm_hybrid_replay();
+            res?;
+        } else if block.device_state_checkpoint {
             self.restore_verify_device_state()?;
             if keep == 1 {
                 let saved = self.nextn_mtp.take();
@@ -1044,6 +1075,255 @@ impl DeviceModel {
                     && l.ngram_embed.is_none()
                     && l.attention.as_ref().is_none_or(|a| a.qsa_indexer.is_none())
             })
+    }
+
+    /// Whether `n`-row verify blocks can record lightweight pre-conv inputs
+    /// for DeltaNet, n-gram PLE, and QSA layers and replay `keep` steps in
+    /// place without re-running attention or MoE on partial accept.
+    ///
+    /// Capped below 16 rows so the verify pass stays on `deltanet_prefill_batch`
+    /// rather than `deltanet_prefill_chunked`, ensuring bit-exact replay.
+    fn can_use_hybrid_replay(&self, n: usize) -> bool {
+        n < 16
+            && self.can_use_verify_device_state()
+            && self
+                .layers
+                .iter()
+                .all(|l| l.short_conv.is_none() && l.mamba.is_none())
+            && self.layers.iter().any(|l| {
+                l.delta_net.is_some()
+                    || l.ngram_embed.is_some()
+                    || l.attention
+                        .as_ref()
+                        .is_some_and(|a| a.owns_kv && a.qsa_indexer.is_some())
+            })
+    }
+
+    fn arm_hybrid_replay(&mut self, n: usize) -> Result<(), DeviceError> {
+        let cap = n.next_power_of_two().max(4);
+        for (index, layer) in self.layers.iter_mut().enumerate() {
+            if let Some(dn) = &mut layer.delta_net {
+                if dn.replay.as_ref().is_none_or(|rb| rb.cap < n) {
+                    dn.replay = Some(super::layer::DeltaNetReplay {
+                        qkv: self.cuda.alloc_f32(cap * dn.conv_dim)?,
+                        a: self.cuda.alloc_f32(cap * dn.num_value_heads)?,
+                        b: self.cuda.alloc_f32(cap * dn.num_value_heads)?,
+                        cap,
+                        rows: 0,
+                        armed: false,
+                    });
+                }
+                let rb = dn.replay.as_mut().expect("delta_net replay allocated");
+                rb.rows = 0;
+                rb.armed = true;
+            }
+            if let Some(ngram) = &mut layer.ngram_embed {
+                let width = ngram.streams * self.dims.hidden;
+                if ngram.replay.as_ref().is_none_or(|rb| rb.cap < n) {
+                    ngram.replay = Some(super::streams::NgramReplay {
+                        normed: self.cuda.alloc_f32(cap * width)?,
+                        cap,
+                        rows: 0,
+                        armed: false,
+                    });
+                }
+                let rb = ngram.replay.as_mut().expect("ngram replay allocated");
+                rb.rows = 0;
+                rb.armed = true;
+            }
+            if let Some(attn) = &layer.attention
+                && attn.owns_kv
+                && let Some(qsa) = &attn.qsa_indexer
+                && let Some(cache) = self.kv.get_mut(index).and_then(Option::as_mut)
+                && cache.qsa_tail.is_some()
+            {
+                let qk_stride = (qsa.heads + 1) * qsa.head_dim;
+                if cache.qsa_replay.as_ref().is_none_or(|rb| rb.cap < n) {
+                    cache.qsa_replay = Some(Box::new(super::kv_cache::QsaReplay {
+                        qk: self.cuda.alloc_f32(cap * qk_stride)?,
+                        cap,
+                        rows: 0,
+                        armed: false,
+                    }));
+                }
+                let rb = cache.qsa_replay.as_mut().expect("qsa replay allocated");
+                rb.rows = 0;
+                rb.armed = true;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn disarm_hybrid_replay(&mut self) {
+        for layer in &mut self.layers {
+            if let Some(dn) = &mut layer.delta_net
+                && let Some(rb) = &mut dn.replay
+            {
+                rb.rows = 0;
+                rb.armed = false;
+            }
+            if let Some(ngram) = &mut layer.ngram_embed
+                && let Some(rb) = &mut ngram.replay
+            {
+                rb.rows = 0;
+                rb.armed = false;
+            }
+        }
+        for cache in self.kv.iter_mut().flatten() {
+            if let Some(rb) = &mut cache.qsa_replay {
+                rb.rows = 0;
+                rb.armed = false;
+            }
+        }
+    }
+
+    fn check_hybrid_replay_recorded(&self, len: usize) -> Result<(), DeviceError> {
+        for (index, layer) in self.layers.iter().enumerate() {
+            if let Some(dn) = &layer.delta_net
+                && dn.replay.as_ref().is_none_or(|rb| rb.rows != len)
+            {
+                return Err(shape(
+                    "commit_block",
+                    format!("layer {index}: DeltaNet replay did not record {len} rows"),
+                ));
+            }
+            if let Some(ngram) = &layer.ngram_embed
+                && ngram.replay.as_ref().is_none_or(|rb| rb.rows != len)
+            {
+                return Err(shape(
+                    "commit_block",
+                    format!("layer {index}: n-gram replay did not record {len} rows"),
+                ));
+            }
+            if let Some(attn) = &layer.attention
+                && attn.owns_kv
+                && attn.qsa_indexer.is_some()
+                && let Some(cache) = self.kv.get(index).and_then(Option::as_ref)
+                && cache.qsa_tail.is_some()
+                && cache.qsa_replay.as_ref().is_none_or(|rb| rb.rows != len)
+            {
+                return Err(shape(
+                    "commit_block",
+                    format!("layer {index}: QSA replay did not record {len} rows"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Replays `keep` verified steps on DeltaNet, n-gram PLE conv/history, and
+    /// QSA tails using the inputs captured during the verify pass, leaving
+    /// attention, MoE, and host-routed experts untouched.
+    fn replay_hybrid_state(
+        &mut self,
+        kept_tokens: &[u32],
+        start: usize,
+        keep: usize,
+    ) -> Result<(), DeviceError> {
+        let mut cache = self.take_decode_batch(keep)?;
+        let cuda = &self.cuda;
+        let hidden = self.dims.hidden;
+        let replay_res = (|| -> Result<(), DeviceError> {
+            for (index, layer) in self.layers.iter_mut().enumerate() {
+                if let Some(ngram) = &mut layer.ngram_embed {
+                    let rb = ngram
+                        .replay
+                        .as_ref()
+                        .ok_or_else(|| shape("commit_block", "missing n-gram replay"))?;
+                    let ss = cache
+                        .batch
+                        .streams
+                        .as_mut()
+                        .ok_or_else(|| shape("commit_block", "missing stream scratch"))?;
+                    let ngram_conv = ss
+                        .ngram_conv
+                        .as_mut()
+                        .ok_or_else(|| shape("commit_block", "missing n-gram conv scratch"))?;
+                    let width = ngram.streams * hidden;
+                    for &tok in kept_tokens {
+                        ngram.inner.advance_history(i64::from(tok));
+                    }
+                    crate::causal_conv_dilated_batch(
+                        cuda,
+                        &rb.normed,
+                        &ngram.conv_kernel,
+                        &mut ngram.conv_state,
+                        ngram_conv,
+                        width,
+                        ngram.conv_klen,
+                        ngram.conv_dilation,
+                        keep,
+                    )?;
+                }
+                if let Some(dn) = &mut layer.delta_net {
+                    let rb = dn
+                        .replay
+                        .as_ref()
+                        .ok_or_else(|| shape("commit_block", "missing DeltaNet replay"))?;
+                    let delta = cache
+                        .batch
+                        .delta
+                        .as_mut()
+                        .ok_or_else(|| shape("commit_block", "missing DeltaNet scratch"))?;
+                    deltanet_conv_silu_batch(
+                        cuda,
+                        &rb.qkv,
+                        &dn.conv_kernel,
+                        &mut dn.conv_state,
+                        &mut delta.conv,
+                        keep,
+                        dn.conv_dim,
+                        dn.conv_klen,
+                    )?;
+                    let scale = (1.0f64 / (dn.head_key_dim as f64).sqrt()) as f32;
+                    let group_size =
+                        if dn.num_key_heads > 0 && dn.num_value_heads > dn.num_key_heads {
+                            dn.num_value_heads / dn.num_key_heads
+                        } else {
+                            1
+                        };
+                    deltanet_prefill_batch(
+                        cuda,
+                        &mut dn.recurrent_state,
+                        &delta.conv,
+                        &dn.a_log,
+                        &rb.a,
+                        &rb.b,
+                        &dn.dt_bias,
+                        &mut delta.out,
+                        scale,
+                        keep,
+                        dn.head_key_dim,
+                        dn.head_value_dim,
+                        dn.num_value_heads,
+                        dn.num_key_heads,
+                        group_size,
+                    )?;
+                }
+                if let Some(attn) = &layer.attention
+                    && attn.owns_kv
+                    && let Some(qsa) = &attn.qsa_indexer
+                    && let Some(kv) = self.kv.get_mut(index).and_then(Option::as_mut)
+                    && let (Some(tail), Some(rb)) = (&mut kv.qsa_tail, &kv.qsa_replay)
+                {
+                    qsa_update_tail_batch(
+                        cuda,
+                        tail,
+                        &rb.qk,
+                        start,
+                        keep,
+                        qsa.heads,
+                        qsa.head_dim,
+                        qsa.compress_ratio,
+                    )?;
+                }
+            }
+            Ok(())
+        })();
+        self.batch_decode = Some(cache);
+        replay_res?;
+        self.pos = start + keep;
+        Ok(())
     }
 
     /// Have every short-conv layer record the next `n`-row batched pass.
@@ -3123,6 +3403,9 @@ pub(super) struct VerifyBlock {
     /// Recurrent, ngram, and QSA-tail state was saved via async D2D copies in
     /// `self.verify_device_state`.
     device_state_checkpoint: bool,
+    /// Pre-conv inputs were captured on device so `commit_block` replays
+    /// `keep` DeltaNet/n-gram/QSA steps without re-running attention or MoE.
+    hybrid_replay: bool,
 }
 
 /// The rows of one ring-KV layer a verify block overwrote, one buffer per
@@ -5029,6 +5312,22 @@ fn run_delta_net_batch(
             )?;
         }
     } else {
+        if let Some(rb) = dn.replay.as_mut().filter(|rb| rb.armed) {
+            if n > rb.cap || n >= 16 {
+                return Err(shape(
+                    "prefill",
+                    format!(
+                        "{n}-row block incompatible with {}-row DeltaNet replay",
+                        rb.cap
+                    ),
+                ));
+            }
+            copy_d2d(cuda, &rb.qkv, 0, &delta.qkv, 0, n * dn.conv_dim)?;
+            copy_d2d(cuda, &rb.a, 0, &delta.a, 0, n * dn.num_value_heads)?;
+            copy_d2d(cuda, &rb.b, 0, &delta.b, 0, n * dn.num_value_heads)?;
+            rb.rows = n;
+            rb.armed = false;
+        }
         deltanet_conv_silu_batch(
             cuda,
             &delta.qkv,
@@ -5732,6 +6031,18 @@ fn run_attention_batch(
                         max_blocks,
                     },
                 )?;
+                if let Some(rb) = cache.qsa_replay.as_mut().filter(|rb| rb.armed) {
+                    let qk_stride = (qsa.heads + 1) * qsa.head_dim;
+                    if n > rb.cap {
+                        return Err(shape(
+                            "prefill",
+                            format!("{n}-row block over a {}-row QSA replay buffer", rb.cap),
+                        ));
+                    }
+                    copy_d2d(cuda, &rb.qk, 0, &qb.qk, 0, n * qk_stride)?;
+                    rb.rows = n;
+                    rb.armed = false;
+                }
                 qsa_update_tail_batch(
                     cuda,
                     tail,

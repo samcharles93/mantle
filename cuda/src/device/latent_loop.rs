@@ -1483,6 +1483,7 @@ impl LatentLoopStatic {
                         ring: false,
                         qsa_tail: None,
                         qsa_blocks: None,
+                        qsa_replay: None,
                     });
                 }
                 attn.kv_slots = kv_slots;
@@ -1700,6 +1701,7 @@ impl DeviceLatentLoop {
                             ring: src.ring,
                             qsa_tail: None,
                             qsa_blocks: None,
+                            qsa_replay: None,
                         });
                     }
                     DeviceLatentLoopLayerState::FullAttn(slots)

@@ -249,6 +249,15 @@ impl DeviceKvSnapshot {
     }
 }
 
+/// Saved raw QSA indexer projections for a verify block so a partial accept
+/// updates `qsa_tail` directly without re-running the layer.
+pub(super) struct QsaReplay {
+    pub(super) qk: DeviceBuffer,
+    pub(super) cap: usize,
+    pub(super) rows: usize,
+    pub(super) armed: bool,
+}
+
 /// One layer's device KV cache, allocated once for the layer's cache length.
 pub(super) struct DeviceKv {
     pub(super) storage: DeviceKvStorage,
@@ -262,6 +271,8 @@ pub(super) struct DeviceKv {
     pub(super) qsa_tail: Option<DeviceBuffer>,
     /// Compressed normalised, first-position-rotated keys, `[blocks, head_dim]` f32.
     pub(super) qsa_blocks: Option<DeviceBuffer>,
+    /// Lazy verify-block replay buffer (not part of planned KV bytes).
+    pub(super) qsa_replay: Option<Box<QsaReplay>>,
 }
 
 impl DeviceKv {
@@ -433,6 +444,7 @@ impl DeviceSequenceState {
                         ring: src.ring,
                         qsa_tail,
                         qsa_blocks,
+                        qsa_replay: None,
                     })
                 }
                 None => None,

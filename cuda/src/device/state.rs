@@ -849,6 +849,7 @@ impl DeviceModel {
         self.checkpoints.clear();
         self.verify_block = None;
         self.verify_device_state = None;
+        self.disarm_hybrid_replay();
         for layer in &mut self.layers {
             if let Some(conv) = &mut layer.short_conv {
                 scale_f32_in_place(&self.cuda, &mut conv.state, 0.0)?;
@@ -1533,6 +1534,7 @@ impl DeviceModel {
         self.checkpoints.clear();
         self.verify_block = None;
         self.verify_device_state = None;
+        self.disarm_hybrid_replay();
         self.graphs.invalidate_state_graphs();
         Ok(delta)
     }

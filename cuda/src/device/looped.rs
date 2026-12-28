@@ -1050,6 +1050,7 @@ impl DeviceLooped {
                     ring: src.kv.ring,
                     qsa_tail: None,
                     qsa_blocks: None,
+                    qsa_replay: None,
                 };
                 let kv_valid = match &src.kv_valid {
                     Some(v) => {

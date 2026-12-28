@@ -197,3 +197,102 @@ fn qwen4_nextn_mtp_cuda_matches_cpu_and_supports_reset_and_checkpoints() {
         "checkpoint rewind left stale nextn_mtp state"
     );
 }
+
+#[test]
+fn qwen4_hybrid_replay_commit_block_matches_fresh_prefill() {
+    let Ok(cuda) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _guard = mantle_testkit::gpu_lock();
+    let path = tiny_qwen4_path();
+    let opts = DeviceOptions {
+        max_context: 64,
+        host_routed_experts: true,
+        ..DeviceOptions::default()
+    };
+    let mut device = DeviceModel::load(cuda, &path, &opts).expect("load qwen4 cuda");
+
+    let prefix = [5u32, 12, 3, 27, 8];
+    let block = [19u32, 4, 15, 22, 7, 11, 2, 29];
+    let probe = 9u32;
+
+    let mut prev_logits: Option<Vec<f32>> = None;
+    for keep in 0..=block.len() {
+        device.reset().expect("reset ref");
+        let mut ref_tokens = prefix.to_vec();
+        ref_tokens.extend_from_slice(&block[..keep]);
+        let _ = device.prefill(&ref_tokens).expect("ref prefill");
+        let want = device.forward_token(probe).expect("ref probe");
+
+        device.reset().expect("reset test");
+        let _ = device.prefill(&prefix).expect("test prefix");
+        let _ = device
+            .forward_block(&block)
+            .expect("forward_block supported on qwen4")
+            .expect("forward_block ok");
+        device.commit_block(keep).expect("commit_block ok");
+        let got = device.forward_token(probe).expect("test probe");
+
+        let max_diff = want
+            .iter()
+            .zip(&got)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let wrong_diff = prev_logits
+            .as_ref()
+            .map(|prev| {
+                want.iter()
+                    .zip(prev)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max)
+            })
+            .unwrap_or(0.0);
+        eprintln!(
+            "qwen4 hybrid_replay keep={keep}/{}: max_diff={max_diff:.3e} wrong_prev_keep_diff={wrong_diff:.3e}",
+            block.len()
+        );
+        assert!(
+            max_diff < 1e-4,
+            "hybrid_replay keep={keep} diverged from fresh prefill: max_diff={max_diff}"
+        );
+        if keep > 0 {
+            assert!(
+                wrong_diff > 1e-2,
+                "discrimination failed for keep={keep}: wrong_prev_keep_diff={wrong_diff}"
+            );
+        }
+        prev_logits = Some(want);
+    }
+
+    // Verify a second consecutive block works cleanly after partial rollback
+    // (no leaked armed flags or stale replay rows).
+    device.reset().expect("reset consecutive");
+    let _ = device.prefill(&prefix).expect("prefix 2");
+    let _ = device
+        .forward_block(&block)
+        .expect("block 1")
+        .expect("block 1 ok");
+    device.commit_block(3).expect("commit 3");
+    let block2 = [22u32, 7, 11, 2, 29, 6];
+    let _ = device
+        .forward_block(&block2)
+        .expect("block 2")
+        .expect("block 2 ok");
+    device.commit_block(2).expect("commit 2");
+    let got2 = device.forward_token(probe).expect("probe 2");
+
+    device.reset().expect("reset ref 2");
+    let mut seq = prefix.to_vec();
+    seq.extend_from_slice(&block[..3]);
+    seq.extend_from_slice(&block2[..2]);
+    let _ = device.prefill(&seq).expect("ref prefill 2");
+    let want2 = device.forward_token(probe).expect("ref probe 2");
+    let diff2 = want2
+        .iter()
+        .zip(&got2)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    eprintln!("qwen4 hybrid_replay consecutive blocks: max_diff={diff2:.3e}");
+    assert!(diff2 < 1e-4, "consecutive hybrid_replay diverged: {diff2}");
+}

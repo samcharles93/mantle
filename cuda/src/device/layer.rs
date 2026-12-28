@@ -172,6 +172,18 @@ pub(super) struct DevicePleLayer {
     pub(super) post_norm: DeviceBuffer,
 }
 
+/// Saved pre-conv verify-block inputs for one DeltaNet layer so a partial
+/// accept replays `keep` steps of conv + recurrence without re-running MoE or
+/// attention.
+pub(super) struct DeltaNetReplay {
+    pub(super) qkv: DeviceBuffer,
+    pub(super) a: DeviceBuffer,
+    pub(super) b: DeviceBuffer,
+    pub(super) cap: usize,
+    pub(super) rows: usize,
+    pub(super) armed: bool,
+}
+
 /// One layer's Gated DeltaNet linear-attention block (Qwen3.5).
 pub(super) struct DeviceDeltaNet {
     pub(super) qkv_proj: Resident,
@@ -193,6 +205,7 @@ pub(super) struct DeviceDeltaNet {
     pub(super) conv_dim: usize,
     pub(super) conv_klen: usize,
     pub(super) output_gate: GateActivation,
+    pub(super) replay: Option<DeltaNetReplay>,
 }
 
 /// Model-level attention/SSM multipliers and Mamba runtime parameters
