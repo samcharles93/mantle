@@ -56,6 +56,18 @@ fn every_tiny_fixture_refuses_decode_past_its_context_limit() {
 }
 
 #[test]
+fn oversized_prefill_reports_the_requested_last_position_without_advancing() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/lfm2_moe/tiny-model/tiny.mcf");
+    let mut runner = load_runner(&path);
+    runner.limit_context(4);
+    runner.forward_token(1).unwrap();
+    let err = runner.prefill(&[1; 5]).unwrap_err();
+    assert_eq!(err, "context length exceeded: 5 >= 4");
+    runner.prefill(&[1; 3]).expect("remaining space is intact");
+}
+
+#[test]
 fn every_tiny_fixture_refuses_a_prompt_past_its_context_limit() {
     for (name, path) in fixtures() {
         let mut runner = load_runner(&path);

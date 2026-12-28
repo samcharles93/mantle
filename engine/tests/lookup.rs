@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use mantle_decoding::sampler::{Sampler, SamplerConfig};
+use mantle_decoding::sampler::{Sampler, SamplerConfig, argmax};
 use mantle_engine::generate::{Decoder, Generator, Model, Stats};
 use mantle_engine::kv::AttnCache;
 use mantle_engine::loader::{LoadOptions, load_model};
@@ -63,6 +63,44 @@ fn tokens(seed: i32, n: i32) -> Vec<i32> {
 fn relative(got: &[f32], want: &[f32]) -> f32 {
     let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-30);
     mantle_testkit::max_abs_diff_checked(got, want, "logits") / scale
+}
+
+#[test]
+fn recycling_masked_sampling_rows_preserves_every_logit() {
+    let make = || Runner::load(load("lfm2_moe")).unwrap();
+    let mut full = make();
+    let mut recycled = make();
+    let mut row = Vec::new();
+    for id in tokens(3, 6) {
+        row.fill(f32::NEG_INFINITY);
+        recycled.forward_token_into(id, &mut row).unwrap();
+        assert_eq!(row, full.forward_token(id).unwrap());
+    }
+    let last = row.clone();
+    assert!(recycled.forward_token_into(-1, &mut row).is_err());
+    assert_eq!(row, last);
+}
+
+#[test]
+fn greedy_steps_match_full_logits_and_leave_the_same_state() {
+    for (label, make) in fixtures() {
+        let mut full = Runner::load(make()).expect("model");
+        let mut fast = Runner::load(make()).expect("model");
+        assert!(fast.forward_token_greedy(-1).unwrap().is_err());
+        for id in tokens(3, 12) {
+            let want = argmax(&full.forward_token(id).unwrap()) as i32;
+            assert_eq!(
+                fast.forward_token_greedy(id).unwrap().unwrap(),
+                want,
+                "{label}"
+            );
+        }
+        assert_eq!(
+            fast.forward_token(7).unwrap(),
+            full.forward_token(7).unwrap(),
+            "{label}"
+        );
+    }
 }
 
 #[test]

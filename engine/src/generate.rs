@@ -51,6 +51,14 @@ struct VerifiedLookup {
 /// would leave it.
 pub trait Model {
     fn forward_token(&mut self, id: i32) -> Result<Vec<f32>, String>;
+
+    /// Replace the previous sampling row. Drivers with reusable output
+    /// storage can exchange buffers instead of copying a vocabulary per step.
+    fn forward_token_into(&mut self, id: i32, logits: &mut Vec<f32>) -> Result<(), String> {
+        *logits = self.forward_token(id)?;
+        Ok(())
+    }
+
     fn reset(&mut self);
 
     /// Keep the first `pos` positions and drop the rest, so the next token
@@ -188,8 +196,8 @@ pub trait Model {
         None
     }
 
-    /// Optional device-side greedy step: runs one token and returns its argmax
-    /// id without downloading the logits vector to the host. `None` (the
+    /// Optional greedy step: runs one token and returns its argmax id without
+    /// copying the logits out of the backend. `None` (the
     /// default) uses [`Self::forward_token`] and host sampling.
     fn forward_token_greedy(&mut self, _id: i32) -> Option<Result<i32, String>> {
         None
@@ -1216,7 +1224,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                     as i32;
                 continue;
             }
-            logits = self.model.forward_token(next)?;
+            self.model.forward_token_into(next, &mut logits)?;
             self.cascade_stats.plain_steps += 1;
             next = self.sample_next(&mut logits, &mut processor);
         }
@@ -1346,7 +1354,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                         ) as i32;
                         continue;
                     }
-                    logits = self.model.forward_token(next)?;
+                    self.model.forward_token_into(next, &mut logits)?;
                     self.cascade_stats.plain_steps += 1;
                     next = self
                         .sampler
@@ -2204,19 +2212,24 @@ mod tests {
 
     #[test]
     fn device_greedy_fast_path_used_when_sampler_allows() {
-        let model = GreedyCapableModel::new(vec![
-            one_hot(4, 1), // prompt token
-            one_hot(4, 3), // greedy step 1
-            one_hot(4, 2), // greedy step 2 (stop)
-        ]);
-        let mut g = Generator::new(model, greedy(), FakeDecoder, vec![2]);
-        let (out, stats) = g.run(&[0], 10, None).unwrap();
-        assert_eq!(out, vec![0, 1, 3]);
-        assert_eq!(stats.tokens_generated, 2);
-        // Only the prompt token used forward_token; every decode step used
-        // forward_token_greedy.
-        assert_eq!(g.model().forward_calls, 1);
-        assert_eq!(g.model().greedy_calls, 2);
+        let top_one = Sampler::new(SamplerConfig {
+            temperature: 0.8,
+            top_k: 1,
+            ..Default::default()
+        });
+        for sampler in [greedy(), top_one] {
+            let model = GreedyCapableModel::new(vec![
+                one_hot(4, 1), // prompt token
+                one_hot(4, 3), // greedy step 1
+                one_hot(4, 2), // greedy step 2 (stop)
+            ]);
+            let mut g = Generator::new(model, sampler, FakeDecoder, vec![2]);
+            let (out, stats) = g.run(&[0], 10, None).unwrap();
+            assert_eq!(out, vec![0, 1, 3]);
+            assert_eq!(stats.tokens_generated, 2);
+            assert_eq!(g.model().forward_calls, 1);
+            assert_eq!(g.model().greedy_calls, 2);
+        }
     }
 
     #[test]

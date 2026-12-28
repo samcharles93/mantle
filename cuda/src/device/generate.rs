@@ -207,6 +207,12 @@ impl Model for DeviceModel {
         DeviceModel::forward_token(self, token_id(id)?).map_err(|e| e.to_string())
     }
 
+    fn forward_token_into(&mut self, id: i32, logits: &mut Vec<f32>) -> Result<(), String> {
+        self.take_reset_error()?;
+        self.decode_logits_into(token_id(id)?, logits)
+            .map_err(|e| e.to_string())
+    }
+
     fn reset(&mut self) {
         self.reset_error = DeviceModel::reset(self).err();
     }

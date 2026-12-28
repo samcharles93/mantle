@@ -322,7 +322,7 @@ impl Model {
         &self.config
     }
 
-    /// Toggle lookahead `madvise` prefetching for mmap'd n-gram tables and
+    /// Toggle lookahead prefetching for mapped n-gram tables and, on Unix,
     /// update the shard `MADV_RANDOM` / `MADV_NORMAL` advice accordingly.
     pub fn set_engram_prefetch(&mut self, enabled: bool) {
         self.config.engram_prefetch = enabled;
@@ -808,8 +808,26 @@ fn restore_state(
 
 impl crate::generate::Model for Model {
     fn forward_token(&mut self, id: i32) -> Result<Vec<f32>, String> {
-        self.run_token::<dyn TraceSink>(id, None, None)
-            .map_err(|err| err.to_string())
+        Model::forward_token(self, id).map_err(|err| err.to_string())
+    }
+
+    fn forward_token_into(&mut self, id: i32, logits: &mut Vec<f32>) -> Result<(), String> {
+        let next = self
+            .run_token_for_sampling(id)
+            .map_err(|err| err.to_string())?;
+        // The next output head overwrites every element, including any
+        // penalties or masks the sampler applied to the previous row.
+        logits.resize(next.len(), 0.0);
+        std::mem::swap(logits, next);
+        Ok(())
+    }
+
+    fn forward_token_greedy(&mut self, id: i32) -> Option<Result<i32, String>> {
+        Some(
+            self.run_token_for_sampling(id)
+                .map(|logits| mantle_decoding::sampler::argmax(logits) as i32)
+                .map_err(|err| err.to_string()),
+        )
     }
 
     fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {

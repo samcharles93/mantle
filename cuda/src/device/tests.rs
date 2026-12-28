@@ -3716,6 +3716,7 @@ fn cuda_sync_free_mtp_matches_plain_greedy_and_runs_stochastic() {
 fn batched_prefill_trims_logits_to_the_unpadded_vocab() {
     // Batched prefill needs a KV row that fills whole 32-element blocks.
     let mut inst = supported_instance_with_heads(4, 2, 16);
+    let mut row = vec![0.0; inst.config.vocab_size];
     let keep = inst.config.vocab_size - 3;
     inst.config.unpadded_vocab_size = keep;
     let Ok(cuda) = Cuda::new() else {
@@ -3733,6 +3734,17 @@ fn batched_prefill_trims_logits_to_the_unpadded_vocab() {
         decoded = device.forward_token(token).expect("decode");
     }
     assert_eq!(decoded.len(), keep, "decode trims to the unpadded vocab");
+
+    device.reset().expect("reset");
+    let storage = row.as_ptr();
+    for &token in &prompt {
+        row.fill(f32::NEG_INFINITY);
+        mantle_engine::generate::Model::forward_token_into(&mut device, token as i32, &mut row)
+            .expect("decode into masked row");
+        assert_eq!(row.as_ptr(), storage, "reuses the sampling row");
+        assert_eq!(row.len(), keep);
+    }
+    assert_eq!(row, decoded);
 
     device.reset().expect("reset");
     let prefilled = device.prefill(&prompt).expect("prefill");

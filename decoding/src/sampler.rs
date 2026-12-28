@@ -158,7 +158,7 @@ impl Sampler {
     }
 
     pub fn can_use_device_greedy(&self) -> bool {
-        self.greedy && self.cfg.repeat_penalty <= 1.0 && self.constraint.is_none()
+        self.is_greedy() && self.cfg.repeat_penalty <= 1.0 && self.constraint.is_none()
     }
 
     /// Whether a sparse set of the top `max_candidates` exact logits suffices
@@ -279,22 +279,12 @@ impl Sampler {
         }
     }
 
-    /// Compute the normalized candidate distribution from a sparse list of
-    /// `(token_id, exact_logit)` candidates (as produced by two-stage LM head
-    /// screening), matching [`Self::distribution`] on the same top-k set.
-    pub fn distribution_candidates(
-        &mut self,
+    fn scored_candidates(
+        &self,
         candidates: &[(usize, f32)],
         recent: &[i32],
         exclude_penalty: &[i32],
-    ) -> SampleDist {
-        if candidates.is_empty() {
-            return SampleDist {
-                indices: vec![0],
-                probs: vec![1.0],
-            };
-        }
-
+    ) -> impl Iterator<Item = (usize, f32)> {
         let window = if self.cfg.repeat_penalty > 1.0 && !recent.is_empty() {
             let start = recent.len().saturating_sub(self.cfg.repeat_last_n as usize);
             &recent[start..]
@@ -302,8 +292,7 @@ impl Sampler {
             &[]
         };
 
-        let mut scored: Vec<(usize, f32)> = Vec::with_capacity(candidates.len());
-        for &(idx, mut logit) in candidates {
+        candidates.iter().map(move |&(idx, mut logit)| {
             if !window.is_empty()
                 && let Ok(id_i32) = i32::try_from(idx)
                 && window.contains(&id_i32)
@@ -315,28 +304,48 @@ impl Sampler {
                     logit *= self.cfg.repeat_penalty;
                 }
             }
-            scored.push((idx, logit));
-        }
+            (idx, logit)
+        })
+    }
 
-        if self.is_greedy() {
-            let mut best_idx = scored[0].0;
-            let mut best_val = scored[0].1;
-            for &(idx, val) in &scored[1..] {
-                if val > best_val || (val == best_val && idx < best_idx) {
-                    best_val = val;
-                    best_idx = idx;
+    fn greedy_candidate(
+        &self,
+        candidates: &[(usize, f32)],
+        recent: &[i32],
+        exclude_penalty: &[i32],
+    ) -> usize {
+        self.scored_candidates(candidates, recent, exclude_penalty)
+            .reduce(|best, next| {
+                if next.1 > best.1 || (next.1 == best.1 && next.0 < best.0) {
+                    next
+                } else {
+                    best
                 }
-            }
+            })
+            .map_or(0, |(idx, _)| idx)
+    }
+
+    /// Compute the normalized candidate distribution from a sparse list of
+    /// `(token_id, exact_logit)` candidates (as produced by two-stage LM head
+    /// screening), matching [`Self::distribution`] on the same top-k set.
+    pub fn distribution_candidates(
+        &mut self,
+        candidates: &[(usize, f32)],
+        recent: &[i32],
+        exclude_penalty: &[i32],
+    ) -> SampleDist {
+        if self.is_greedy() || candidates.is_empty() {
             return SampleDist {
-                indices: vec![best_idx],
+                indices: vec![self.greedy_candidate(candidates, recent, exclude_penalty)],
                 probs: vec![1.0],
             };
         }
 
         let inv_temp = 1.0f32 / self.cfg.temperature;
-        for (_, val) in &mut scored {
-            *val *= inv_temp;
-        }
+        let mut scored: Vec<_> = self
+            .scored_candidates(candidates, recent, exclude_penalty)
+            .map(|(idx, val)| (idx, val * inv_temp))
+            .collect();
         // Largest value first; lower token index breaks ties, matching `top_k`.
         scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let k = (self.cfg.top_k as usize).min(scored.len());
@@ -353,22 +362,19 @@ impl Sampler {
         recent: &[i32],
         exclude_penalty: &[i32],
     ) -> usize {
-        let dist = self.distribution_candidates(candidates, recent, exclude_penalty);
-        let tok = self.draw_from_dist(&dist);
+        let tok = if self.is_greedy() {
+            self.greedy_candidate(candidates, recent, exclude_penalty)
+        } else {
+            let dist = self.distribution_candidates(candidates, recent, exclude_penalty);
+            self.draw_from_dist(&dist)
+        };
         if let Some(constraint) = self.constraint.as_deref_mut() {
             constraint.advance(tok);
         }
         tok
     }
 
-    /// Apply repetition penalties in place and compute the normalized candidate
-    /// distribution for the current logits.
-    pub fn distribution(
-        &mut self,
-        logits: &mut [f32],
-        recent: &[i32],
-        exclude_penalty: &[i32],
-    ) -> SampleDist {
+    fn prepare_logits(&mut self, logits: &mut [f32], recent: &[i32], exclude_penalty: &[i32]) {
         if self.cfg.repeat_penalty > 1.0 && !recent.is_empty() {
             let start = recent.len().saturating_sub(self.cfg.repeat_last_n as usize);
             let window = &recent[start..];
@@ -419,6 +425,17 @@ impl Sampler {
         if let Some(constraint) = self.constraint.as_deref_mut() {
             constraint.mask_logits(logits);
         }
+    }
+
+    /// Apply repetition penalties in place and compute the normalized candidate
+    /// distribution for the current logits.
+    pub fn distribution(
+        &mut self,
+        logits: &mut [f32],
+        recent: &[i32],
+        exclude_penalty: &[i32],
+    ) -> SampleDist {
+        self.prepare_logits(logits, recent, exclude_penalty);
 
         // `top_k == 1` already resolves to argmax in the general path:
         // penalty is applied above, temperature is a monotone positive
@@ -461,8 +478,13 @@ impl Sampler {
     ///
     /// Panics on empty `logits` (via [`argmax`]).
     pub fn sample(&mut self, logits: &mut [f32], recent: &[i32], exclude_penalty: &[i32]) -> usize {
-        let dist = self.distribution(logits, recent, exclude_penalty);
-        let tok = self.draw_from_dist(&dist);
+        let tok = if self.is_greedy() {
+            self.prepare_logits(logits, recent, exclude_penalty);
+            argmax(logits)
+        } else {
+            let dist = self.distribution(logits, recent, exclude_penalty);
+            self.draw_from_dist(&dist)
+        };
         if let Some(constraint) = self.constraint.as_deref_mut() {
             constraint.advance(tok);
         }
@@ -958,6 +980,64 @@ mod tests {
             panic!("expected object");
         };
         assert_eq!(map.get("ok"), Some(&JsonValue::Bool(true)));
+    }
+
+    #[test]
+    fn greedy_candidates_match_dense_without_rng() {
+        let recent = [1, 2, 3, 3];
+        let exclude = [2];
+        for (temperature, top_k) in [(0.0, 40), (0.7, 1)] {
+            let cfg = SamplerConfig {
+                temperature,
+                top_k,
+                repeat_penalty: 1.25,
+                repeat_last_n: 3,
+                ..Default::default()
+            };
+            let mut s = Sampler::with_rng(cfg, Box::new(Seq(Vec::new().into_iter())));
+            // Token 1 has left the window, 2 is exempt, and 3 is penalised only once.
+            for (scores, expected) in [
+                ([4.0, 4.0, 5.0], 1),
+                ([3.0, 4.0, 5.0], 2),
+                ([3.0, 3.5, 5.0], 3),
+                ([-3.0, -2.25, -2.0], 2),
+            ] {
+                let mut logits = [f32::NEG_INFINITY, scores[0], scores[1], scores[2]];
+                let candidates = [
+                    (3, logits[3]),
+                    (2, logits[2]),
+                    (1, logits[1]),
+                    (0, logits[0]),
+                ];
+                let dense = s.distribution(&mut logits, &recent, &exclude);
+                assert_eq!(
+                    s.distribution_candidates(&candidates, &recent, &exclude),
+                    dense
+                );
+                assert_eq!(
+                    s.sample_candidates(&candidates, &recent, &exclude),
+                    expected
+                );
+                assert_eq!(dense.prob(expected), 1.0);
+            }
+            assert_eq!(s.sample_candidates(&[], &recent, &exclude), 0);
+        }
+    }
+
+    #[test]
+    fn greedy_candidates_advance_constraint_once() {
+        use crate::constraint::{JsonConstraint, VocabTable};
+
+        // Repeating the opener would nest another object, leaving the JSON incomplete.
+        let vocab = VocabTable::from_slices(&[b"<eos>".as_slice(), b"{\"a\":", b"true}"], &[0]);
+        let mut s = Sampler::with_rng(
+            SamplerConfig::default(),
+            Box::new(Seq(Vec::new().into_iter())),
+        )
+        .with_constraint(Box::new(JsonConstraint::json_object(vocab)));
+        assert_eq!(s.sample_candidates(&[(1, 2.0)], &[], &[]), 1);
+        assert_eq!(s.sample(&mut [1.0, 2.0, 3.0], &[], &[]), 2);
+        assert!(s.constraint.as_ref().unwrap().is_complete());
     }
 
     #[test]

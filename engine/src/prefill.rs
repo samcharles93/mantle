@@ -796,6 +796,17 @@ pub(crate) fn prefill_multimodal(
     Ok(logits)
 }
 
+fn check_context(model: &Model, count: usize) -> Result<(), ForwardError> {
+    let max = model.max_context();
+    if count > max.saturating_sub(model.pos) {
+        return Err(ForwardError::ContextExceeded {
+            pos: model.pos.saturating_add(count - 1),
+            max,
+        });
+    }
+    Ok(())
+}
+
 fn prefill_inner(
     model: &mut Model,
     tokens: &[i32],
@@ -807,12 +818,7 @@ fn prefill_inner(
     if tokens.is_empty() {
         return Err(shape_error("prompt", "no tokens to prefill"));
     }
-    if tokens.len() > model.max_context().saturating_sub(model.pos) {
-        return Err(ForwardError::ContextExceeded {
-            pos: model.pos,
-            max: model.max_context(),
-        });
-    }
+    check_context(model, tokens.len())?;
 
     let disabled = model.batch.is_none();
     let reason = if disabled {
@@ -982,12 +988,7 @@ fn forward_tokens_inner(
     if tokens.is_empty() {
         return Err(shape_error("prompt", "no tokens to process"));
     }
-    if tokens.len() > model.max_context().saturating_sub(model.pos) {
-        return Err(ForwardError::ContextExceeded {
-            pos: model.pos,
-            max: model.max_context(),
-        });
-    }
+    check_context(model, tokens.len())?;
     if can_batch(model, tokens.len()) {
         let start_pos = model.pos;
         preflight_caches(&mut model.instance, start_pos, tokens.len());
@@ -1168,12 +1169,7 @@ pub(crate) fn block_non_causal(
             format!("{n} tokens outside [2,{}]", model.max_batch),
         ));
     }
-    if tokens.len() > model.max_context().saturating_sub(model.pos) {
-        return Err(ForwardError::ContextExceeded {
-            pos: model.pos,
-            max: model.max_context(),
-        });
-    }
+    check_context(model, tokens.len())?;
     if let Some(reason) = ineligible_reason(
         &model.instance,
         tokens,
@@ -1372,12 +1368,7 @@ pub(crate) fn encode_clean(model: &mut Model, tokens: &[i32]) -> Result<Vec<f32>
     if tokens.is_empty() {
         return Err(shape_error("encode", "no tokens to encode"));
     }
-    if tokens.len() > model.max_context().saturating_sub(model.pos) {
-        return Err(ForwardError::ContextExceeded {
-            pos: model.pos,
-            max: model.max_context(),
-        });
-    }
+    check_context(model, tokens.len())?;
     if let Some(reason) = ineligible_reason(
         &model.instance,
         tokens,

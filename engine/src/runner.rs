@@ -126,6 +126,17 @@ impl Model for Runner {
         }
     }
 
+    fn forward_token_greedy(&mut self, id: i32) -> Option<Result<i32, String>> {
+        self.dense_mut()?.forward_token_greedy(id)
+    }
+
+    fn forward_token_into(&mut self, id: i32, logits: &mut Vec<f32>) -> Result<(), String> {
+        match self {
+            Self::Dense(model) => model.forward_token_into(id, logits),
+            Self::Inkling(model) => model.forward_token_into(id, logits),
+        }
+    }
+
     fn reset(&mut self) {
         match self {
             Self::Dense(model) => model.reset(),

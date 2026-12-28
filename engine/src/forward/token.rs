@@ -18,11 +18,7 @@ use crate::runtime::TraceSink;
 
 /// A loaded dense decoder plus its reusable per-token state.
 impl Model {
-    /// Run one autoregressive step and return the logits.
-    ///
-    /// The vector is an owned copy of the logits buffer; the `generate::Model`
-    /// trait requires ownership, so this is the one allocation the token loop
-    /// cannot avoid.
+    /// Run one autoregressive step and return an owned copy of the logits.
     pub fn forward_token(&mut self, tok: i32) -> Result<Vec<f32>, ForwardError> {
         self.run_token::<dyn TraceSink>(tok, None, None)
     }
@@ -65,6 +61,7 @@ impl Model {
         rope_delta: isize,
         pos_3d: Option<[usize; 3]>,
     ) -> Result<Vec<f32>, ForwardError> {
+        let _token = profile::scope(Phase::Token);
         self.run_token_inner::<dyn TraceSink>(
             tok,
             None,
@@ -73,7 +70,8 @@ impl Model {
             prefetch_engram,
             rope_delta,
             pos_3d,
-        )
+        )?;
+        Ok(self.copy_logits())
     }
 
     pub(crate) fn forward_token_no_logits_with_rope(
@@ -84,6 +82,7 @@ impl Model {
         rope_delta: isize,
         pos_3d: Option<[usize; 3]>,
     ) -> Result<(), ForwardError> {
+        let _token = profile::scope(Phase::Token);
         self.run_token_inner::<dyn TraceSink>(
             tok,
             None,
@@ -92,8 +91,7 @@ impl Model {
             prefetch_engram,
             rope_delta,
             pos_3d,
-        )?;
-        Ok(())
+        )
     }
 
     /// Advance the model through a prompt and return the logits of the final
@@ -236,20 +234,36 @@ impl Model {
         self.run_token(tok, Some(trace), None)
     }
 
+    fn copy_logits(&self) -> Vec<f32> {
+        let _clone = profile::scope(Phase::LogitsClone);
+        self.scratch.logits.clone()
+    }
+
+    pub(super) fn run_token_for_sampling(
+        &mut self,
+        tok: i32,
+    ) -> Result<&mut Vec<f32>, ForwardError> {
+        let _token = profile::scope(Phase::Token);
+        self.run_token_inner::<dyn TraceSink>(tok, None, None, true, true, self.rope_delta, None)?;
+        Ok(&mut self.scratch.logits)
+    }
+
     /// The token loop with the output head. `trace` is `None` for the plain
     /// path and `input` replaces the position's input row when it is `Some`.
-    pub(super) fn run_token<T: TraceSink + ?Sized>(
+    fn run_token<T: TraceSink + ?Sized>(
         &mut self,
         tok: i32,
         trace: Option<&mut T>,
         input: Option<&[f32]>,
     ) -> Result<Vec<f32>, ForwardError> {
-        self.run_token_inner(tok, trace, input, true, true, self.rope_delta, None)
+        let _token = profile::scope(Phase::Token);
+        self.run_token_inner(tok, trace, input, true, true, self.rope_delta, None)?;
+        Ok(self.copy_logits())
     }
 
     /// The token loop. `trace` is the only capture switch: `None` costs one
     /// test per capture site and no other work. `want_logits` false skips the
-    /// output norm and the vocabulary projection and returns an empty vector.
+    /// output norm and the vocabulary projection.
     #[allow(clippy::too_many_arguments)]
     fn run_token_inner<T: TraceSink + ?Sized>(
         &mut self,
@@ -260,7 +274,7 @@ impl Model {
         prefetch_engram: bool,
         rope_delta: isize,
         pos_3d: Option<[usize; 3]>,
-    ) -> Result<Vec<f32>, ForwardError> {
+    ) -> Result<(), ForwardError> {
         if tok < 0 || tok as usize >= self.dims.vocab {
             return Err(ForwardError::TokenOutOfRange {
                 token: tok,
@@ -275,7 +289,6 @@ impl Model {
             });
         }
 
-        let _token = profile::scope(Phase::Token);
         if prefetch_engram && self.config.engram_prefetch && self.dims.streams.ngram_embed > 0 {
             streams::prefetch_engram_rows_with_buf(
                 &self.instance,
@@ -319,17 +332,11 @@ impl Model {
             }
         }
 
-        if !want_logits {
-            self.pos += 1;
-            return Ok(Vec::new());
+        if want_logits {
+            self.output_head()?;
         }
-        self.output_head()?;
         self.pos += 1;
-        let logits = {
-            let _clone = profile::scope(Phase::LogitsClone);
-            self.scratch.logits.clone()
-        };
-        Ok(logits)
+        Ok(())
     }
 
     /// Record the residual stream as row 0 of `layer`'s tap slot. Read-only: it

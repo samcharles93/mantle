@@ -697,19 +697,7 @@ impl DeviceModel {
             seq.ensure_clean(&self.cuda)?;
         }
 
-        let need_alloc = self.batch_decode.as_ref().is_none_or(|cache| cache.cap < n);
-        if need_alloc {
-            let cap = n.next_power_of_two().max(4);
-            let batch = Batch::new(&self.cuda, self, cap, true)?;
-            let logits = self.cuda.alloc_f32(cap * self.output.rows)?;
-            self.batch_decode = Some(DecodeBatchCache { cap, batch, logits });
-        }
-
-        let mut decode_cache = self
-            .batch_decode
-            .take()
-            .expect("decode batch cache allocated");
-        decode_cache.batch.n = n;
+        let mut decode_cache = self.take_decode_batch(n)?;
         let _stage = StageGuard::new(&self.cuda, Stage::Decode, n);
         let run_res = (|| -> Result<Vec<Vec<f32>>, DeviceError> {
             let owned_end = self.owned_layer_end();
@@ -727,7 +715,7 @@ impl DeviceModel {
                 None,
                 None,
             )?;
-            self.decode_head_all(&mut decode_cache.batch, &mut decode_cache.logits)
+            self.decode_head_all(&mut decode_cache)
         })();
         self.batch_decode = Some(decode_cache);
         if run_res.is_err() {
@@ -738,6 +726,25 @@ impl DeviceModel {
             seq.pos += 1;
         }
         Ok(logits_batch)
+    }
+
+    /// Continuous decode and block verification share the same growing scratch.
+    fn take_decode_batch(&mut self, n: usize) -> Result<DecodeBatchCache, DeviceError> {
+        if self.batch_decode.as_ref().is_none_or(|cache| cache.cap < n) {
+            let cap = n.next_power_of_two().max(4);
+            self.batch_decode = Some(DecodeBatchCache {
+                cap,
+                batch: Batch::new(&self.cuda, self, cap, true)?,
+                logits: self.cuda.alloc_f32(cap * self.output.rows)?,
+                host_logits: Vec::new(),
+            });
+        }
+        let mut cache = self
+            .batch_decode
+            .take()
+            .expect("decode batch cache allocated");
+        cache.batch.n = n;
+        Ok(cache)
     }
 
     /// Run `tokens` from the current position as one causal batch and return
@@ -833,19 +840,7 @@ impl DeviceModel {
         } else {
             None
         };
-        // The scratch is shared with `step_batch`, sized for the larger of
-        // the two, so a verify block allocates only when it first grows.
-        if self.batch_decode.as_ref().is_none_or(|cache| cache.cap < n) {
-            let cap = n.next_power_of_two().max(4);
-            let batch = Batch::new(&self.cuda, self, cap, true)?;
-            let logits = self.cuda.alloc_f32(cap * self.output.rows)?;
-            self.batch_decode = Some(DecodeBatchCache { cap, batch, logits });
-        }
-        let mut cache = self
-            .batch_decode
-            .take()
-            .expect("decode batch cache allocated");
-        cache.batch.n = n;
+        let mut cache = self.take_decode_batch(n)?;
         let start = self.pos;
         let run_res = (|| -> Result<(), DeviceError> {
             let owned_end = self.owned_layer_end();
@@ -871,7 +866,7 @@ impl DeviceModel {
                 super::looped::copy_d2d(&self.cuda, dst, 0, &bs.state, 0, copy_elems)?;
             }
             if let Some(out) = logits_out {
-                *out = self.decode_head_all(&mut cache.batch, &mut cache.logits)?;
+                *out = self.decode_head_all(&mut cache)?;
             } else if let Some(out) = argmax_out {
                 *out = self.decode_head_all_argmax(&mut cache.batch, &mut cache.logits)?;
             }
@@ -2635,22 +2630,28 @@ impl DeviceModel {
         Ok((n, keep_vocab, vocab_padded))
     }
 
-    /// Output head over all `batch.n` rows for continuous batching.
+    /// Output head over all active rows for continuous batching and verification.
     fn decode_head_all(
         &mut self,
-        batch: &mut Batch,
-        logits_buf: &mut DeviceBuffer,
+        cache: &mut DecodeBatchCache,
     ) -> Result<Vec<Vec<f32>>, DeviceError> {
-        let (n, keep_vocab, vocab_padded) = self.decode_head_project_all(batch, logits_buf)?;
-        // The buffer is sized for the scratch capacity; only `n` rows hold
-        // this pass.
-        let mut host = vec![0.0f32; n * vocab_padded];
-        logits_buf.download_f32_prefix(&self.cuda, &mut host)?;
-        let mut out = Vec::with_capacity(n);
-        for r in 0..n {
-            out.push(host[r * vocab_padded..r * vocab_padded + keep_vocab].to_vec());
+        let (n, keep_vocab, vocab_padded) =
+            self.decode_head_project_all(&mut cache.batch, &mut cache.logits)?;
+        if n == 0 {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        // Keep the padding between rows for a single download, but skip the
+        // final row's padding and any unused rows in the cached buffers.
+        let len = (n - 1) * vocab_padded + keep_vocab;
+        if cache.host_logits.len() < len {
+            cache.host_logits.resize(len, 0.0);
+        }
+        let host = &mut cache.host_logits[..len];
+        cache.logits.download_f32_prefix(&self.cuda, host)?;
+        Ok(host
+            .chunks(vocab_padded)
+            .map(|row| row[..keep_vocab].to_vec())
+            .collect())
     }
 
     /// Output head argmax over all `batch.n` rows, downloading only `n` token IDs.
@@ -2984,6 +2985,8 @@ pub(super) struct DecodeBatchCache {
     cap: usize,
     batch: Batch,
     logits: DeviceBuffer,
+    /// Grows only when the caller requests logits rather than device argmax.
+    host_logits: Vec<f32>,
 }
 
 enum BatchInput<'a> {

@@ -1251,8 +1251,8 @@ impl DeviceTapDrafter {
                 if final_logit_softcap > 0.0 {
                     logit_softcap(cuda, target_logits, final_logit_softcap)?;
                 }
-                target_logits.download(cuda, target_host_logits)?;
                 let row = &mut target_host_logits[..keep_vocab];
+                target_logits.download_f32_prefix(cuda, row)?;
                 if return_logits {
                     all_logits.push(row.to_vec());
                 }

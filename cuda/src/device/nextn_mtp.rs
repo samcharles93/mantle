@@ -1000,8 +1000,9 @@ impl DeviceNextnMtp {
                 saved_qsa_tail = self.save_qsa_tail_dev(cuda)?;
             }
             let tok = if let Some(sampler) = sample_draft.as_deref_mut() {
-                scratch.logits.download(cuda, &mut scratch.host_logits)?;
-                sampler(&mut scratch.host_logits[..keep_vocab])
+                let row = &mut scratch.host_logits[..keep_vocab];
+                scratch.logits.download_f32_prefix(cuda, row)?;
+                sampler(row)
             } else {
                 if !screened {
                     argmax_into_n(cuda, &scratch.logits, keep_vocab, &mut scratch.argmax_idx)?;

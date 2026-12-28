@@ -848,17 +848,26 @@ impl DeviceModel {
 
     /// Run one token and return its logits.
     pub fn forward_token(&mut self, token: u32) -> Result<Vec<f32>, DeviceError> {
+        let mut logits = Vec::new();
+        self.decode_logits_into(token, &mut logits)?;
+        Ok(logits)
+    }
+
+    fn decode_logits_into(&mut self, token: u32, logits: &mut Vec<f32>) -> Result<(), DeviceError> {
         let _stage = StageGuard::new(&self.cuda, Stage::Decode, 1);
         let start_pos = self.pos;
         self.run_token_step(token, HeadOutput::FullLogits, None)?;
         self.inject_mtp_taps_if_active(start_pos, 1)?;
+        // The blocking download is outside graph capture, so the caller's row
+        // need not have a stable address between steps.
+        logits.resize(self.output_vocab_len(), 0.0);
         self.scratch
             .logits
-            .download(&self.cuda, &mut self.scratch.host_logits)?;
+            .download_f32_prefix(&self.cuda, logits)?;
         if let Some(sc) = self.specache.as_deref_mut() {
             flush_pending_d2h_all(&mut self.kv, sc)?;
         }
-        Ok(self.scratch.host_logits[..self.output_vocab_len()].to_vec())
+        Ok(())
     }
 
     /// Run one token to advance KV and recurrent state without running the

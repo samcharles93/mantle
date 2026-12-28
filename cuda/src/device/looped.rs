@@ -3022,8 +3022,9 @@ fn run_looped_core_adaptive(
             *block_count,
             layer_count,
         )?;
-        scratch.logits.download(cuda, &mut scratch.host_logits)?;
-        let (_, margin) = top1_and_margin(&scratch.host_logits[..keep_vocab]);
+        let row = &mut scratch.host_logits[..keep_vocab];
+        scratch.logits.download_f32_prefix(cuda, row)?;
+        let (_, margin) = top1_and_margin(row);
         if margin >= min_margin {
             return Ok(true);
         }
@@ -3063,8 +3064,9 @@ fn run_looped_core_adaptive(
             block_count,
             layer_count,
         )?;
-        scratch.logits.download(cuda, &mut scratch.host_logits)?;
-        Ok(top1_and_margin(&scratch.host_logits[..keep_vocab]))
+        let row = &mut scratch.host_logits[..keep_vocab];
+        scratch.logits.download_f32_prefix(cuda, row)?;
+        Ok(top1_and_margin(row))
     };
 
     let exit_after_p1 = if max_passes <= 1 {
@@ -5191,7 +5193,8 @@ impl DeviceModel {
                     logit_softcap_n(cuda, verify_logits, *final_logit_softcap, total_elems)?;
                 }
                 drop(section);
-                let mut flat = vec![0.0f32; total_elems];
+                // A single contiguous download can skip only the final row's padding.
+                let mut flat = vec![0.0f32; (n - 1) * vocab + keep_vocab];
                 verify_logits.download_f32_prefix(cuda, &mut flat)?;
                 let mut rows = Vec::with_capacity(n);
                 for r in 0..n {
@@ -5281,8 +5284,9 @@ impl DeviceModel {
             logit_softcap(cuda, &mut scratch.logits, *final_logit_softcap)?;
         }
         drop(section);
-        scratch.logits.download(cuda, &mut scratch.host_logits)?;
-        Ok((vec![scratch.host_logits[..keep_vocab].to_vec()], Vec::new()))
+        let mut row = vec![0.0f32; keep_vocab];
+        scratch.logits.download_f32_prefix(cuda, &mut row)?;
+        Ok((vec![row], Vec::new()))
     }
 }
 
