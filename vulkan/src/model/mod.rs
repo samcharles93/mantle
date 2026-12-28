@@ -3,6 +3,7 @@
 mod forward;
 mod generate;
 mod kv_cache;
+mod kv_window;
 mod load;
 pub mod options;
 mod resident;
@@ -23,12 +24,9 @@ use crate::context::VulkanDevice;
 use crate::memory::{BufferSlice, DeviceArena, DeviceBuffer, StagingBuffer};
 use crate::pipeline::PipelineRegistry;
 use kv_cache::KvCacheLayer;
+use kv_window::{MAX_VERIFY_BLOCK, PREFILL_CHUNK};
 use resident::DeviceWeight;
 
-/// Maximum tokens per batched prefill / verify chunk.
-pub(crate) const PREFILL_CHUNK: usize = 512;
-/// Maximum tokens in a speculative verify block (`forward_block`).
-pub(crate) const MAX_VERIFY_BLOCK: usize = 32;
 /// Maximum Flash-Decoding split-KV partitions.
 pub(crate) const DECODE_MAX_SPLITS: usize = 32;
 
@@ -193,6 +191,7 @@ pub struct VulkanModel {
     pub(crate) final_logit_softcap: f32,
 
     pub(crate) embedding: DeviceWeight,
+    pub(crate) embedding_norm: Option<BufferSlice>,
     pub(crate) output_norm: BufferSlice,
     pub(crate) output_head: DeviceWeight,
     pub(crate) layers: Vec<DeviceLayer>,
@@ -201,6 +200,8 @@ pub struct VulkanModel {
     pub(crate) has_recurrent: bool,
 
     pub(crate) pos: usize,
+    /// Rewinding the cursor does not bring back overwritten ring slots.
+    pub(crate) kv_high_water: usize,
     pub(crate) block_start: Option<usize>,
     pub(crate) residency: VulkanResidencyReport,
     pub(crate) profiler_handle: Option<Arc<std::sync::Mutex<String>>>,

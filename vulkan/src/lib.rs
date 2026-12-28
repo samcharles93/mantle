@@ -345,6 +345,10 @@ pub(crate) fn push_bytes<T>(params: &T) -> &[u8] {
 
 #[cfg(test)]
 fn k4_reference(dst: &mut [f32], w: &BuiltPacked4BlockMajor, xq: &[i8], xscales: &[f32]) {
+    // MinGW's software fmaf can round twice. The fixture's small integer
+    // dots and bounded scales fit the product and sum in f64 before the
+    // single f32 rounding at each shader FMA.
+    let fma = |a: f32, b: f32, c: f32| (f64::from(a) * f64::from(b) + f64::from(c)) as f32;
     let rows = w.rows;
     let blocks = w.blocks_per_row;
     let sbpr = blocks.div_ceil(8);
@@ -366,9 +370,9 @@ fn k4_reference(dst: &mut [f32], w: &BuiltPacked4BlockMajor, xq: &[i8], xscales:
                     dot += lo * i32::from(even[i]) + hi * i32::from(odd[i]);
                 }
                 let u = w.subs[b * rows + row];
-                s = (dot as f32 * u).mul_add(xscales[b], s);
+                s = fma(dot as f32 * u, xscales[b], s);
             }
-            acc = s.mul_add(w.supers[sb * rows + row], acc);
+            acc = fma(s, w.supers[sb * rows + row], acc);
         }
         *out = acc;
     }
@@ -429,6 +433,22 @@ mod tests {
             .download_bytes(&dev, &mut cmd, dst_buf.as_slice(), &mut got)
             .expect("download");
         assert_eq!(got, payload);
+
+        // Cross staging boundaries both between rows and within one row.
+        for (stride, width, count) in [(4097, 4091, 11), (20_000, 18_000, 2)] {
+            let mut rows = vec![vec![0.0; width]; count];
+            cmd.begin(&dev).unwrap();
+            staging
+                .readback_rows(&dev, &mut cmd, dst_buf.as_slice(), stride, &mut rows)
+                .expect("strided readback");
+            for (i, row) in rows.iter().enumerate() {
+                let start = i * stride * size_of::<f32>();
+                assert_eq!(
+                    as_bytes(row),
+                    &payload[start..start + width * size_of::<f32>()]
+                );
+            }
+        }
 
         dst_buf.destroy(&dev);
         cmd.destroy(&dev);

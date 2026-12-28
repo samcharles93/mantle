@@ -1,6 +1,6 @@
 #version 450
 
-// Gathers [batch] token embeddings from F32, BF16, F16, Q8, K4, Q4, K6, or NQ4
+// Gathers [batch] token embeddings from dense or quantised tables
 // into [batch, hidden] f32 with `scale` applied.
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -8,11 +8,12 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(push_constant) uniform Params {
     uint batch;
     uint hidden;
-    uint dtype;               // 0=F32, 1=BF16, 2=F16, 3=Q8, 4=K4, 5=Q4, 6=K6, 7=NQ4
+    uint dtype;               // 0=F32, 1=BF16, 2=F16, 3=Q8, 4=K4, 5=Q4, 6=K6, 7=NQ4,
+                              // 8=AQ4-256, 9=AQ4M-32, 10=TQ
     uint stride_or_bpr;       // dense stride (elements) or quant blocks_per_row
     uint sbpr_or_gpr;         // super_blocks_per_row or groups_per_row
-    uint group_blocks;        // nq4 group / 32
-    uint sub_off_u8;          // k4/k6 sub_scale offset in bytes
+    uint group_blocks;        // nq4/aq/tq group / 32
+    uint sub_off_u8;          // k4/k6 sub_scale or aq bias offset in bytes
     uint data_off_u8;         // quant data offset in bytes
     float scale;
 } params;
@@ -118,6 +119,21 @@ void main() {
         uint bv = read_u8(params.data_off_u8 + row * bpr * 16u + (col >> 1u));
         uint nib = ((col & 1u) != 0u) ? (bv >> 4u) : (bv & 0xFu);
         val = float(NQ4_LEVELS[nib]) * ws;
+    } else if (params.dtype == 8u || params.dtype == 9u) {
+        uint g = row * params.sbpr_or_gpr + (col >> 5u) / params.group_blocks;
+        float ws = read_f16(g);
+        float bias = read_f16((params.sub_off_u8 >> 1u) + g);
+        uint bv = read_u8(params.data_off_u8 + row * params.stride_or_bpr * 16u + (col >> 1u));
+        float q = float((bv >> (4u * (col & 1u))) & 15u);
+        val = params.dtype == 8u ? (q + bias) * ws : q * ws + bias;
+    } else if (params.dtype == 10u) {
+        const uint POW3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+        uint g = row * params.sbpr_or_gpr + (col >> 5u) / params.group_blocks;
+        uint supers = (params.stride_or_bpr + 7u) >> 3u;
+        uint elem = col & 255u;
+        uint data = params.data_off_u8 + (row * supers + (col >> 8u)) * 52u;
+        uint digit = (read_u8(data + elem / 5u) / POW3[elem % 5u]) % 3u;
+        val = (float(digit) - 1.0) * read_bf16(g);
     }
 
     dst[b * params.hidden + col] = val * params.scale;

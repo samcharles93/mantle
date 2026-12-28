@@ -1,9 +1,9 @@
 # Mantle
 
-A model execution runtime and container tooling built around the Model Container Format (**MCF**), running on CPU (x86_64 SIMD) and CUDA.
+A model execution runtime and container tooling built around the Model Container Format (**MCF**), running on CPU, CUDA and Vulkan.
 
 There are two halves to this repository:
-- **Mantle**: the execution engine, kernels, tokenizers, and CLI (`app/`, `engine/`, `cuda/`, `kernels/`, `ops/`, `model/`, `decoding/`, `audio/`, `tokenizer/`).
+- **Mantle**: the execution engine, kernels, tokenizers, and CLI (`app/`, `engine/`, `cuda/`, `vulkan/`, `kernels/`, `ops/`, `model/`, `decoding/`, `audio/`, `tokenizer/`).
 - **MCF** (`mcf/`, [model-container-file.md](model-container-file.md)): a single-file, random-access container format for model weights (raw or quantised), configs, and tokenizers.
 
 ## Setup
@@ -15,18 +15,22 @@ To build from source:
 ```sh
 just build          # CPU binary  -> target/release/mantle
 just build-cuda     # + CUDA      -> target/release/mantle (and target/release/mantle-cuda)
+just build-vulkan   # + Vulkan    -> target/release/mantle (and target/release/mantle-vulkan)
 just install        # install CPU binary to ~/.local/bin/mantle
 just install-cuda   # install CUDA binary to ~/.local/bin/mantle
 
 # Without `just`:
 cargo build --release -p mantle-app                  # CPU-only
 cargo build --release -p mantle-app --features cuda  # + CUDA (MANTLE_CUDA_ARCH=all for portable fatbins)
+cargo build --release -p mantle-app --features vulkan  # needs glslc on PATH
 
 mantle config init   # then set models_dir in the file it prints
 mantle ls            # the models, grouped by family
 ```
 
-CPU-only and CUDA builds are selected at compile time (`--features cuda`). Passing `--backend cuda` on a CPU-only build returns an error; `--backend auto` selects CUDA when built in and the model fits, otherwise falls back to CPU with a notice on stderr.
+CPU support is always built in. `--backend auto` tries available GPU backends before falling back to CPU. Select `--backend vulkan` to request Vulkan explicitly. Building it requires the Shaderc `glslc` compiler (included in the Vulkan SDK); running it requires a Vulkan driver.
+
+Vulkan runs supported dense and hybrid recurrent text decoders. TC2, TC3, TQ, AQ4 and AQ4M weights stay packed on device, including embedding tables and output heads. These paths use f32 activations, so logits can differ from CPU kernels that quantise activations. MoE, multimodal towers and continuous batching are not supported by the Vulkan backend.
 
 ## Run a model
 
@@ -286,5 +290,6 @@ mantle show -m "$MANTLE_MODELS_DIR/Inkling-2-Mini.mcf"
 just check            # fmt, clippy, layering, dupcheck, todo check, default workspace tests
 just test-full        # slow model-loading engine tests (needs MANTLE_MCF_DIR)
 just check-cuda       # CUDA crate clippy + kernel tests (needs nvcc + GPU)
+just check-vulkan     # Vulkan crate clippy + kernel and model tests (needs glslc + GPU)
 just test-cuda-full   # CUDA device tests against the model corpus (needs nvcc + GPU)
 ```

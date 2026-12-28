@@ -127,6 +127,8 @@ void main() {
                 barrier();
             }
             dot = s_dot[0];
+            // All subgroups must consume this score before lane 0 reuses the slot.
+            barrier();
         }
 
         float score = dot * params.attn_scale;

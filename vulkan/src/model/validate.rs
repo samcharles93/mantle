@@ -15,6 +15,9 @@ pub fn validate_weight_dtype(w: &Weight) -> Result<(), VulkanError> {
         dtype,
         DType::F32 | DType::BF16 | DType::F16 | DType::Q8 | DType::K4 | DType::Q4 | DType::K6
     ) || dtype.is_nq()
+        || dtype.is_aq()
+        || dtype.is_tc()
+        || dtype.is_tq()
     {
         Ok(())
     } else {
@@ -24,8 +27,17 @@ pub fn validate_weight_dtype(w: &Weight) -> Result<(), VulkanError> {
 
 pub fn validate_supported(instance: &Instance) -> Result<(), VulkanError> {
     let cfg = &instance.config;
-    if instance.embedding_norm.is_some() {
-        return Err(unsupported("embedding norm"));
+    if let Some(norm) = &instance.embedding_norm
+        && norm.values.len() != cfg.embedding_length
+    {
+        return Err(unsupported(format!(
+            "embedding norm length {} != hidden size {}",
+            norm.values.len(),
+            cfg.embedding_length
+        )));
+    }
+    if instance.input_affine.is_some() {
+        return Err(unsupported("embedding affine scale and bias"));
     }
     if instance.attention_residual_output_query.is_some()
         || instance.message_queries.is_some()

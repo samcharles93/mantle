@@ -1,0 +1,137 @@
+#version 450
+
+// One workgroup per row and token tile. Full blocks of x are in the RHT basis.
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint cols;
+    uint batch;
+    uint groups_per_row;
+    uint group_size;
+    uint data_off;
+    uint bits;
+    uint accumulate;
+    uint signs_lo;
+    uint signs_hi;
+    float scale;
+} params;
+
+layout(std430, binding = 0) readonly buffer Weights { uint w[]; };
+layout(std430, binding = 1) readonly buffer Inputs { float x[]; };
+layout(std430, binding = 2) buffer Output { float dst[]; };
+layout(std430, binding = 3) readonly buffer Codebook { uint lut[]; };
+
+#ifdef MANTLE_BATCH4
+shared vec4 partial[64];
+#else
+shared float partial[64];
+#endif
+
+vec2 decode_pair(uint stream) {
+    uint index = stream & 1023u;
+    int word = int(lut[index >> 1u]);
+    int offset = int(index & 1u) * 16;
+    return vec2(bitfieldExtract(word, offset, 8), bitfieldExtract(word, offset + 8, 8));
+}
+
+float dot8(vec4 qlo, vec4 qhi, uint i) {
+    float lo = dot(qlo, vec4(x[i], x[i + 1u], x[i + 2u], x[i + 3u]));
+    float hi = dot(qhi, vec4(x[i + 4u], x[i + 5u], x[i + 6u], x[i + 7u]));
+    return lo + hi;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+#ifdef MANTLE_BATCH4
+    uint b = gl_WorkGroupID.z * 4u;
+    vec4 sum = vec4(0.0);
+#else
+    uint b = gl_WorkGroupID.z;
+    float sum = 0.0;
+#endif
+    if (row >= params.rows || b >= params.batch) {
+        return;
+    }
+
+    // Eight lanes per block. Four consecutive 10-bit windows span just
+    // 22 (TC2) or 28 (TC3) bits, starting on a byte boundary.
+    uint lane = gl_LocalInvocationID.x;
+    uint col_in_block = (lane & 7u) * 8u;
+    uint bit = col_in_block * params.bits;
+    uint shift = bit & 31u;
+    uint word = bit >> 5u;
+    uint step = 2u * params.bits; // Bits per pair, also words per 32-pair block.
+    uint next = word + 1u == step ? 0u : word + 1u;
+    uint blocks = (params.cols + 63u) >> 6u;
+    uint base = (params.data_off >> 2u) + row * blocks * step;
+    uint group_shift = uint(findMSB(params.group_size)) - 6u;
+
+    for (uint block = lane >> 3u; block < blocks; block += 8u) {
+        uint start = base + block * step;
+        // Wrap within this block. Split the left shift to avoid shifting by 32.
+        uint stream = (w[start + word] >> shift) | ((w[start + next] << 8u) << (24u - shift));
+        uint group = row * params.groups_per_row + (block >> group_shift);
+        uint bf = w[group >> 1u] >> ((group & 1u) * 16u);
+        float scale = uintBitsToFloat(bf << 16u);
+
+        uint col = block * 64u + col_in_block;
+        uint i = b * params.cols + col;
+        if (col + 8u <= params.cols) {
+            vec2 q0 = decode_pair(stream);
+            vec2 q1 = decode_pair(stream >> step);
+            vec2 q2 = decode_pair(stream >> (2u * step));
+            vec2 q3 = decode_pair(stream >> (3u * step));
+            vec4 qlo = vec4(q0, q1);
+            vec4 qhi = vec4(q2, q3);
+#ifdef MANTLE_BATCH4
+            vec4 dots = vec4(0.0);
+            dots.x = dot8(qlo, qhi, i);
+            if (b + 1u < params.batch) dots.y = dot8(qlo, qhi, i + params.cols);
+            if (b + 2u < params.batch) dots.z = dot8(qlo, qhi, i + 2u * params.cols);
+            if (b + 3u < params.batch) dots.w = dot8(qlo, qhi, i + 3u * params.cols);
+            sum += dots * scale;
+#else
+            sum += dot8(qlo, qhi, i) * scale;
+#endif
+        } else {
+            for (uint j = 0u; j < 8u && col + j < params.cols; j += 2u) {
+                vec2 pair = decode_pair(stream >> (j * params.bits));
+#ifdef MANTLE_BATCH4
+                for (uint t = 0u; t < min(4u, params.batch - b); ++t) {
+                    uint k = i + j + t * params.cols;
+                    float y = col + j + 1u < params.cols ? x[k + 1u] : 0.0;
+                    sum[t] += dot(pair, vec2(x[k], y)) * scale;
+                }
+#else
+                float y = col + j + 1u < params.cols ? x[i + j + 1u] : 0.0;
+                sum += dot(pair, vec2(x[i + j], y)) * scale;
+#endif
+            }
+        }
+    }
+
+    partial[lane] = sum;
+    barrier();
+    if (lane < 8u) {
+        for (uint j = 8u; j < 64u; j += 8u) {
+            sum += partial[lane + j];
+        }
+        partial[lane] = sum;
+    }
+    barrier();
+    if (lane == 0u) {
+        for (uint j = 1u; j < 8u; ++j) {
+            sum += partial[j];
+        }
+#ifdef MANTLE_BATCH4
+        for (uint t = 0u; t < min(4u, params.batch - b); ++t) {
+            uint out_idx = (b + t) * params.rows + row;
+            dst[out_idx] = params.accumulate != 0u ? dst[out_idx] + sum[t] : sum[t];
+        }
+#else
+        uint out_idx = b * params.rows + row;
+        dst[out_idx] = params.accumulate != 0u ? dst[out_idx] + sum : sum;
+#endif
+    }
+}

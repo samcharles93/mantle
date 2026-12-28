@@ -1,0 +1,48 @@
+#version 450
+
+// Forward RHT (H D) shared by all projected rows of an activation vector.
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform Params {
+    uint cols;
+    uint signs_lo;
+    uint signs_hi;
+} params;
+
+layout(std430, binding = 0) readonly buffer Inputs { float x[]; };
+layout(std430, binding = 1) writeonly buffer Output { float dst[]; };
+
+shared vec2 scratch[2][32];
+
+vec2 fwht64(uint lane, vec2 v) {
+    v = vec2(v.x + v.y, v.x - v.y);
+    // Alternate banks so no lane overwrites a peer's input to this stage.
+    for (uint stage = 0u; stage < 5u; ++stage) {
+        uint stride = 1u << stage;
+        scratch[stage & 1u][lane] = v;
+        barrier();
+        vec2 peer = scratch[stage & 1u][lane ^ stride];
+        v = (lane & stride) == 0u ? v + peer : peer - v;
+    }
+    return v * 0.125;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint first = gl_WorkGroupID.x * 64u;
+    uint col = first + lane * 2u;
+    uint i = gl_WorkGroupID.y * params.cols + col;
+    if (first + 64u > params.cols) {
+        if (col < params.cols) dst[i] = x[i];
+        if (col + 1u < params.cols) dst[i + 1u] = x[i + 1u];
+        return;
+    }
+
+    vec2 pair = vec2(x[i], x[i + 1u]);
+    uint signs = (lane < 16u ? params.signs_lo : params.signs_hi) >> ((lane & 15u) * 2u);
+    if ((signs & 1u) != 0u) pair.x = -pair.x;
+    if ((signs & 2u) != 0u) pair.y = -pair.y;
+    pair = fwht64(lane, pair);
+    dst[i] = pair.x;
+    dst[i + 1u] = pair.y;
+}

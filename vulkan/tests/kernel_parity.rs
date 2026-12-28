@@ -469,6 +469,199 @@ fn quantized_gemv_all_formats_match_cpu() {
     }
 }
 
+fn raw_quant_fixture(dtype: DType, rows: usize, cols: usize) -> (Vec<u8>, Vec<f32>) {
+    // Vary both the range and the centre so adjacent groups cannot share a scale or bias.
+    let src: Vec<f32> = (0..rows * cols)
+        .map(|i| {
+            let block = i / 32;
+            let sample = ((i * 97 + i * i * 13) % 509) as f32 / 254.0 - 1.0;
+            sample * (0.25 + (block % 7) as f32 * 0.1) + (block % 5) as f32 * 0.07 - 0.1
+        })
+        .collect();
+    let shape = [rows as u64, cols as u64];
+    let mut decoded = vec![0.0; rows * cols];
+    let raw = if let Some((bits, group)) = mcf::tc_params(dtype) {
+        let (_, raw) = mcf::encode_tc_tensor(&src, rows, cols, bits, group).unwrap();
+        let layout = mcf::tc_payload_layout_for(&shape, dtype).unwrap();
+        for (r, row) in decoded.chunks_exact_mut(cols).enumerate() {
+            // The MCF decoder inverts the RHT only on full, cyclic 64-element blocks.
+            mcf::decode_tc_row(&raw, &layout, r, cols, row).unwrap();
+        }
+        raw
+    } else if let Some(group) = mcf::tq_group(dtype) {
+        let (_, raw) = mcf::encode_tq_tensor(&src, rows, cols, group).unwrap();
+        let layout = mcf::tq_payload_layout_for(&shape, dtype).unwrap();
+        for (r, row) in decoded.chunks_exact_mut(cols).enumerate() {
+            mcf::decode_tq_row(&raw, &layout, r, cols, row).unwrap();
+        }
+        raw
+    } else {
+        let raw = mcf::encode_aq_tensor(&src, rows, cols, dtype).unwrap();
+        let layout = mcf::aq_payload_layout_for(&shape, dtype).unwrap();
+        for (r, row) in decoded.chunks_exact_mut(cols).enumerate() {
+            mcf::decode_aq_row(&raw, &layout, r, row).unwrap();
+        }
+        raw
+    };
+    (raw, decoded)
+}
+
+fn check_raw_quant(label: &str, got: &[f32], want: &[f32], wrong: &[f32], tol: f32) {
+    assert_eq!(got.len(), want.len());
+    assert_eq!(wrong.len(), want.len());
+    let diff = max_abs_diff(got, want);
+    let wrong_diff = max_abs_diff(got, wrong);
+    println!("{label}: max error {diff:e}, wrong input {wrong_diff:e}");
+    for (i, (&actual, &expected)) in got.iter().zip(want).enumerate() {
+        assert!(
+            (actual - expected).abs() <= tol * expected.abs().max(1.0),
+            "{label} [{i}]: got {actual}, expected {expected}"
+        );
+    }
+    assert!(wrong_diff > 10.0 * tol.max(diff), "{label}: weak control");
+}
+
+#[test]
+fn native_tc_aq_tq_embed_gemv_and_gemm_match_mcf() {
+    let Some(mut h) = Harness::new() else {
+        return;
+    };
+    for dtype in [
+        mcf::tc_dtype(2, 64).unwrap(),
+        mcf::tc_dtype(2, 128).unwrap(),
+        mcf::tc_dtype(3, 64).unwrap(),
+        mcf::tc_dtype(3, 128).unwrap(),
+        mcf::aq_dtype(mcf::AqForm::Offset),
+        mcf::aq_dtype(mcf::AqForm::Min),
+        mcf::tq_dtype(64).unwrap(),
+        mcf::tq_dtype(128).unwrap(),
+        mcf::tq_dtype(256).unwrap(),
+    ] {
+        // Three tokens run untiled; seven fill a tile and three lanes of the next.
+        // 1120 columns span two full 512-column steps plus a transformed TC
+        // block and a spatial tail sharing the last 128-wide group.
+        for (rows, cols, batch) in [(1, 256, 1), (5, 352, 3), (3, 1120, 7)] {
+            let (raw, decoded) = raw_quant_fixture(dtype, rows, cols);
+            let layout = quant_layout(rows, cols, dtype, raw.len()).unwrap();
+            let meta = WeightMeta::quant(dtype, rows, cols, &layout);
+            let mut w = h.upload(&raw);
+            let label = format!("{dtype} {rows}x{cols} batch={batch}");
+            let ids = [(rows - 1) as u32, 0, (rows / 2) as u32, (rows - 1) as u32];
+            let ids = if rows == 1 { &ids[..1] } else { &ids[..] };
+            let mut tokens = h.upload(ids);
+            let mut emb = h.alloc(ids.len() * cols * 4);
+            let scale = 1.625;
+            h.cmd.begin(&h.dev).unwrap();
+            embed_gather(
+                &h.dev,
+                &h.reg,
+                &mut h.cmd,
+                w.as_slice(),
+                &meta,
+                tokens.as_slice(),
+                emb.as_slice(),
+                ids.len() as u32,
+                scale,
+                None,
+            )
+            .unwrap();
+            h.cmd.submit_and_wait(&h.dev).unwrap();
+            let unscaled: Vec<f32> = ids
+                .iter()
+                .flat_map(|&id| {
+                    let start = id as usize * cols;
+                    &decoded[start..start + cols]
+                })
+                .copied()
+                .collect();
+            let scaled: Vec<_> = unscaled.iter().map(|v| v * scale).collect();
+            let mut got = vec![0.0f32; scaled.len()];
+            h.download(&emb, &mut got);
+            check_raw_quant(&format!("{label} embed"), &got, &scaled, &unscaled, 2e-6);
+            emb.destroy(&h.dev);
+            tokens.destroy(&h.dev);
+
+            let x: Vec<f32> = (0..batch * cols)
+                .map(|i| ((i * 73 + 19) % 257) as f32 / 131.0 - 0.93)
+                .collect();
+            let mut input = h.upload(&x);
+            // Guard the first invalid token so an unmasked final store is observable.
+            let initial: Vec<f32> = (0..(batch + 1) * rows)
+                .map(|i| 0.5 + (i % 11) as f32 * 0.13)
+                .collect();
+            for accumulate in [false, true] {
+                let mut gemv = h.upload(&initial[..2 * rows]);
+                let mut gemm = h.upload(&initial);
+                let a = input.as_slice();
+                h.cmd.begin(&h.dev).unwrap();
+                // These raw formats read f32 x directly, not the two q8 scratch bindings.
+                dispatch_gemv(
+                    &h.dev,
+                    &h.reg,
+                    &mut h.cmd,
+                    w.as_slice(),
+                    &meta,
+                    a,
+                    a,
+                    a,
+                    gemv.as_slice(),
+                    accumulate,
+                    None,
+                )
+                .unwrap();
+                dispatch_gemm(
+                    &h.dev,
+                    &h.reg,
+                    &mut h.cmd,
+                    w.as_slice(),
+                    &meta,
+                    a,
+                    gemm.as_slice(),
+                    batch as u32,
+                    accumulate,
+                    None,
+                )
+                .unwrap();
+                h.cmd.submit_and_wait(&h.dev).unwrap();
+                let mut want = Vec::with_capacity(initial.len());
+                let mut truncated = Vec::with_capacity(initial.len());
+                for xr in x.chunks_exact(cols) {
+                    for wr in decoded.chunks_exact(cols) {
+                        let base = if accumulate { initial[want.len()] } else { 0.0 };
+                        let products = xr
+                            .iter()
+                            .zip(wr)
+                            .map(|(&x, &w)| f64::from(x) * f64::from(w));
+                        // Wrong input: zero the final 32 activation lanes.
+                        truncated.push(base + products.clone().take(cols - 32).sum::<f64>() as f32);
+                        want.push(base + products.sum::<f64>() as f32);
+                    }
+                }
+                for (op, buf, len) in [("gemv", &gemv, rows), ("gemm", &gemm, rows * batch)] {
+                    let mut got = vec![0.0f32; len + rows];
+                    h.download(buf, &mut got);
+                    assert_eq!(
+                        &got[len..],
+                        &initial[len..len + rows],
+                        "{label} {op} accumulate={accumulate} wrote past the batch"
+                    );
+                    check_raw_quant(
+                        &format!("{label} {op} accumulate={accumulate}"),
+                        &got[..len],
+                        &want[..len],
+                        &truncated[..len],
+                        3e-5,
+                    );
+                }
+                gemv.destroy(&h.dev);
+                gemm.destroy(&h.dev);
+            }
+            input.destroy(&h.dev);
+            w.destroy(&h.dev);
+        }
+    }
+}
+
 #[test]
 fn wide_and_vectorized_gemv_all_formats_match_cpu() {
     let Some(mut h) = Harness::new() else {

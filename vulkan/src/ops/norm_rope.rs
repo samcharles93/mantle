@@ -65,6 +65,18 @@ pub fn embed_gather(
     scale: f32,
     label: Option<&'static str>,
 ) -> Result<(), VulkanError> {
+    if meta.dtype.is_tc() {
+        let p = meta.tc_params(batch, false, scale);
+        let lut = cmd.tc_lut(dev)?;
+        return cmd.dispatch(
+            dev,
+            reg.get("tc_embed")?,
+            &[table, tokens, dst, lut],
+            push_bytes(&p),
+            [meta.cols.div_ceil(64), batch, 1],
+            label,
+        );
+    }
     let dtype = meta.embed_dtype_code()?;
     let (stride_or_bpr, sbpr_or_gpr) = if meta.is_quant() {
         (

@@ -106,6 +106,37 @@ pub struct Nq4GemmParams {
     pub accumulate: u32,
 }
 
+#[repr(C)]
+pub(super) struct AffineTernaryParams {
+    rows: u32,
+    cols: u32,
+    batch: u32,
+    groups_per_row: u32,
+    group_size: u32,
+    data_off: u32,
+    bias_off: u32,
+    dtype: u32,
+    accumulate: u32,
+}
+
+#[repr(C)]
+pub(super) struct TcParams {
+    rows: u32,
+    cols: u32,
+    batch: u32,
+    groups_per_row: u32,
+    group_size: u32,
+    data_off: u32,
+    bits: u32,
+    accumulate: u32,
+    signs_lo: u32,
+    signs_hi: u32,
+    scale: f32,
+}
+
+const TC_SIGNS_LO: u32 = mcf::TC_RHT_SIGNS as u32;
+const TC_SIGNS_HI: u32 = (mcf::TC_RHT_SIGNS >> 32) as u32;
+
 /// Metadata describing a dense or quantized weight matrix stored in device memory.
 #[derive(Clone, Copy, Debug)]
 pub struct WeightMeta {
@@ -160,13 +191,40 @@ impl WeightMeta {
             } else {
                 0
             },
-            sub_off_u8: layout.sub_scale_off as u32,
+            sub_off_u8: if dtype.is_aq() {
+                layout.bias_off as u32
+            } else {
+                layout.sub_scale_off as u32
+            },
             data_off_u8: layout.data_off as u32,
         }
     }
 
     pub fn is_quant(&self) -> bool {
         !matches!(self.dtype, DType::F32 | DType::BF16 | DType::F16)
+    }
+
+    /// Affine and ternary projections read spatial f32 activations. Trellis
+    /// projections transform the full f32 blocks before the dot product.
+    pub(crate) fn needs_q8(&self) -> bool {
+        matches!(self.dtype, DType::Q8 | DType::K4 | DType::Q4 | DType::K6) || self.dtype.is_nq()
+    }
+
+    pub(super) fn tc_params(&self, batch: u32, accumulate: bool, scale: f32) -> TcParams {
+        let (bits, group_size) = mcf::tc_params(self.dtype).expect("trellis dtype");
+        TcParams {
+            rows: self.rows,
+            cols: self.cols,
+            batch,
+            groups_per_row: self.groups_per_row,
+            group_size,
+            data_off: self.data_off_u8,
+            bits,
+            accumulate: u32::from(accumulate),
+            signs_lo: TC_SIGNS_LO,
+            signs_hi: TC_SIGNS_HI,
+            scale,
+        }
     }
 
     pub fn embed_dtype_code(&self) -> Result<u32, VulkanError> {
@@ -179,6 +237,11 @@ impl WeightMeta {
             DType::Q4 => Ok(5),
             DType::K6 => Ok(6),
             d if d.is_nq() => Ok(7),
+            d if d.is_aq() => match mcf::aq_params(d).expect("affine dtype").0 {
+                mcf::AqForm::Offset => Ok(8),
+                mcf::AqForm::Min => Ok(9),
+            },
+            d if d.is_tq() => Ok(10),
             other => Err(VulkanError::Unsupported(format!("embedding dtype {other}"))),
         }
     }
@@ -217,7 +280,7 @@ pub fn quantize_act_q8(
 }
 
 /// Dispatches M=1 GEMV for dense or quantized weights.
-/// For quantized weights, `act_q` and `act_s` must already be quantized from `x`.
+/// For formats using Q8 activations, `act_q` and `act_s` must already be quantized from `x`.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_gemv(
     dev: &VulkanDevice,
@@ -413,10 +476,68 @@ pub fn dispatch_gemv(
                 label,
             )
         }
+        d if d.is_tc() || d.is_tq() || d.is_aq() => {
+            dispatch_gemm(dev, reg, cmd, w, meta, x, dst, 1, accumulate, label)
+        }
         other => Err(VulkanError::Unsupported(format!(
             "gemv weight dtype {other}"
         ))),
     }
+}
+
+/// The transformed activation is valid only until the next workspace write.
+pub(crate) fn tc_rht(
+    dev: &VulkanDevice,
+    reg: &PipelineRegistry,
+    cmd: &mut CommandRecorder,
+    a: BufferSlice,
+    cols: u32,
+    m: u32,
+) -> Result<BufferSlice, VulkanError> {
+    let bytes = u64::from(cols) * u64::from(m) * 4;
+    let transformed = cmd.reserve_workspace(dev, bytes)?;
+    let rht = [cols, TC_SIGNS_LO, TC_SIGNS_HI];
+    // A previous projection may still be reading the same scratch.
+    cmd.barrier(dev);
+    cmd.dispatch(
+        dev,
+        reg.get("tc_rht")?,
+        &[a, transformed],
+        push_bytes(&rht),
+        [cols.div_ceil(64), m, 1],
+        Some("tc_rht"),
+    )?;
+    cmd.barrier(dev);
+    Ok(transformed)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_tc_matmul(
+    dev: &VulkanDevice,
+    reg: &PipelineRegistry,
+    cmd: &mut CommandRecorder,
+    w: BufferSlice,
+    meta: &WeightMeta,
+    transformed: BufferSlice,
+    c: BufferSlice,
+    m: u32,
+    accumulate: bool,
+    label: Option<&'static str>,
+) -> Result<(), VulkanError> {
+    let p = meta.tc_params(m, accumulate, 1.0);
+    let lut = cmd.tc_lut(dev)?;
+    cmd.dispatch(
+        dev,
+        reg.get(if m >= 4 {
+            "tc_matmul_batch4"
+        } else {
+            "tc_matmul"
+        })?,
+        &[w, transformed, c, lut],
+        push_bytes(&p),
+        crate::ops::packed_grid(meta.rows, m),
+        label,
+    )
 }
 
 /// Dispatches M > 1 tiled GEMM: `C[m, rows] = A[m, cols] * B^T[rows, cols]`.
@@ -592,6 +713,35 @@ pub fn dispatch_gemm(
                 groups,
                 label,
             )
+        }
+        d if d.is_aq() || d.is_tq() => {
+            let p = AffineTernaryParams {
+                rows: meta.rows,
+                cols: meta.cols,
+                batch: m,
+                groups_per_row: meta.groups_per_row,
+                group_size: meta.group_blocks * 32,
+                data_off: meta.data_off_u8,
+                bias_off: meta.sub_off_u8,
+                dtype: meta.embed_dtype_code()?,
+                accumulate: acc,
+            };
+            cmd.dispatch(
+                dev,
+                reg.get(if m >= 4 {
+                    "aq_tq_matmul_batch4"
+                } else {
+                    "aq_tq_matmul"
+                })?,
+                &[w, a, c],
+                push_bytes(&p),
+                crate::ops::packed_grid(meta.rows, m),
+                label,
+            )
+        }
+        d if d.is_tc() => {
+            let transformed = tc_rht(dev, reg, cmd, a, meta.cols, m)?;
+            dispatch_tc_matmul(dev, reg, cmd, w, meta, transformed, c, m, accumulate, label)
         }
         other => Err(VulkanError::Unsupported(format!(
             "gemm weight dtype {other}"

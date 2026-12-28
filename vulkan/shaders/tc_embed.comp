@@ -1,0 +1,82 @@
+#version 450
+
+// Each invocation decodes one pair of a cyclic 64-element trellis block.
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint cols;
+    uint batch;
+    uint groups_per_row;
+    uint group_size;
+    uint data_off;
+    uint bits;
+    uint accumulate;
+    uint signs_lo;
+    uint signs_hi;
+    float scale;
+} params;
+
+layout(std430, binding = 0) readonly buffer Weights { uint w[]; };
+layout(std430, binding = 1) readonly buffer Tokens { uint token_ids[]; };
+layout(std430, binding = 2) writeonly buffer Output { float dst[]; };
+layout(std430, binding = 3) readonly buffer Codebook { uint lut[]; };
+
+shared vec2 scratch[2][32];
+
+vec2 fwht64(uint lane, vec2 v) {
+    v = vec2(v.x + v.y, v.x - v.y);
+    // Alternate banks so no lane overwrites a peer's input to this stage.
+    for (uint stage = 0u; stage < 5u; ++stage) {
+        uint stride = 1u << stage;
+        scratch[stage & 1u][lane] = v;
+        barrier();
+        vec2 peer = scratch[stage & 1u][lane ^ stride];
+        v = (lane & stride) == 0u ? v + peer : peer - v;
+    }
+    return v * 0.125;
+}
+
+void main() {
+    uint block = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    uint first = block * 64u;
+    if (b >= params.batch || first >= params.cols) {
+        return;
+    }
+    uint row = token_ids[b];
+    if (row >= params.rows) {
+        return;
+    }
+
+    uint lane = gl_LocalInvocationID.x;
+    uint words = 2u * params.bits;
+    uint base = (params.data_off >> 2u) + (row * ((params.cols + 63u) >> 6u) + block) * words;
+    uint bit = lane * words;
+    uint word = bit >> 5u;
+    uint shift = bit & 31u;
+    uint stream = w[base + word] >> shift;
+    if (shift > 22u) {
+        uint next = word + 1u == words ? 0u : word + 1u;
+        stream |= w[base + next] << (32u - shift);
+    }
+    uint index = stream & 1023u;
+    int entry = int(lut[index >> 1u]);
+    int offset = int(index & 1u) * 16;
+    vec2 pair = vec2(bitfieldExtract(entry, offset, 8), bitfieldExtract(entry, offset + 8, 8));
+    uint group = row * params.groups_per_row + first / params.group_size;
+    uint bf = w[group >> 1u] >> ((group & 1u) * 16u);
+    pair *= uintBitsToFloat(bf << 16u);
+
+    // The inverse RHT is D H; partial blocks are stored in spatial order.
+    if (first + 64u <= params.cols) {
+        pair = fwht64(lane, pair);
+        uint signs = (lane < 16u ? params.signs_lo : params.signs_hi) >> ((lane & 15u) * 2u);
+        if ((signs & 1u) != 0u) pair.x = -pair.x;
+        if ((signs & 2u) != 0u) pair.y = -pair.y;
+    }
+    uint col = first + lane * 2u;
+    uint i = b * params.cols + col;
+    if (col < params.cols) dst[i] = pair.x * params.scale;
+    if (col + 1u < params.cols) dst[i + 1u] = pair.y * params.scale;
+}

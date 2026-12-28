@@ -10,6 +10,11 @@ impl Model for VulkanModel {
         VulkanModel::forward_token(self, token_id(id)?).map_err(|e: VulkanError| e.to_string())
     }
 
+    fn forward_token_into(&mut self, id: i32, logits: &mut Vec<f32>) -> Result<(), String> {
+        self.decode_logits_into(token_id(id)?, logits)
+            .map_err(|e| e.to_string())
+    }
+
     fn reset(&mut self) {
         VulkanModel::reset(self);
     }

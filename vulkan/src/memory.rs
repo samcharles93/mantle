@@ -400,6 +400,51 @@ impl StagingBuffer {
         Ok(())
     }
 
+    /// Finish the recorded compute batch with a strided readback into the
+    /// final host rows. Only the last row's padding can be omitted per copy.
+    pub(crate) fn readback_rows(
+        &self,
+        dev: &VulkanDevice,
+        cmd: &mut CommandRecorder,
+        src: BufferSlice,
+        stride: usize,
+        rows: &mut [Vec<f32>],
+    ) -> Result<(), VulkanError> {
+        debug_assert!(!rows.is_empty());
+        let width = rows[0].len();
+        debug_assert!(width > 0 && width <= stride && rows.iter().all(|r| r.len() == width));
+        let stride = stride * size_of::<f32>();
+        let row_bytes = width * size_of::<f32>();
+        if row_bytes > self.capacity() {
+            cmd.submit_and_wait(dev)?;
+            for (i, row) in rows.iter_mut().enumerate() {
+                let slice = src.subslice((i * stride) as u64, row_bytes as u64)?;
+                self.download_bytes(dev, cmd, slice, crate::as_bytes_mut(row))?;
+            }
+            return Ok(());
+        }
+
+        let per_copy = 1 + (self.capacity() - row_bytes) / stride;
+        for (batch, chunk) in rows.chunks_mut(per_copy).enumerate() {
+            if batch != 0 {
+                cmd.begin(dev)?;
+            }
+            let offset = batch * per_copy * stride;
+            let bytes = ((chunk.len() - 1) * stride + row_bytes) as u64;
+            cmd.compute_to_transfer_barrier(dev);
+            cmd.copy_buffer(
+                dev,
+                src.subslice(offset as u64, bytes)?,
+                self.as_slice().subslice(0, bytes)?,
+            );
+            cmd.submit_and_wait(dev)?;
+            for (i, row) in chunk.iter_mut().enumerate() {
+                self.read(i * stride, crate::as_bytes_mut(row))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Downloads `dst.len()` bytes from `src` in chunks via `cmd`.
     pub fn download_bytes(
         &self,

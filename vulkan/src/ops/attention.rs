@@ -289,3 +289,174 @@ pub fn qk_prep_decode(
         label,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{attn_decode, attn_prefill};
+    use crate::{VulkanContext, as_bytes, byte_len, memory::DeviceBuffer, ops::register_all_ops};
+    use mantle_testkit::max_abs_diff_checked;
+
+    // Bypass the register templates so non-32 subgroups share each position's dot product.
+    const DIM: usize = 96;
+    const HEADS: usize = 6;
+    const KV_HEADS: usize = 3;
+    const KV_STRIDE: usize = KV_HEADS * DIM;
+    const BATCH: usize = 5;
+    const SEQ: usize = 45;
+    const WINDOW: usize = 37;
+    const Q8_SCALE: f32 = 1.0 / 64.0;
+
+    fn reference(q: &[f32], k: &[i8], v: &[i8]) -> Vec<f32> {
+        let mut out = vec![0.0; q.len()];
+        for (i, (query, dst)) in q
+            .as_chunks::<DIM>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<DIM>().0)
+            .enumerate()
+        {
+            let end = SEQ - BATCH + i / HEADS + 1;
+            let head = i % HEADS / (HEADS / KV_HEADS);
+            let offsets = (end - WINDOW..end).map(|p| p * KV_STRIDE + head * DIM);
+            let mut scores = offsets
+                .clone()
+                .map(|base| {
+                    let dot: f64 = query
+                        .iter()
+                        .zip(&k[base..base + DIM])
+                        .map(|(&x, &y)| f64::from(x) * f64::from(y) * f64::from(Q8_SCALE))
+                        .sum();
+                    dot / (DIM as f64).sqrt()
+                })
+                .collect::<Vec<_>>();
+            let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            for score in &mut scores {
+                *score = (*score - max).exp();
+            }
+            let sum: f64 = scores.iter().sum();
+            for (base, weight) in offsets.zip(scores) {
+                for (out, &value) in dst.iter_mut().zip(&v[base..base + DIM]) {
+                    *out += (weight / sum) as f32 * f32::from(value) * Q8_SCALE;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn generic_q8_attention_preserves_scores_across_positions() {
+        let Ok(mut ctx) = VulkanContext::new() else {
+            return;
+        };
+        let dev = &ctx.device;
+        register_all_ops(dev, &mut ctx.pipelines).unwrap();
+        let q: Vec<f32> = (0..BATCH * HEADS * DIM)
+            .map(|i| ((i * 37 % 127) as f32 - 63.0) * Q8_SCALE)
+            .collect();
+        let mut k: Vec<i8> = (0..SEQ * KV_STRIDE)
+            .map(|i| (i * 37 % 127) as i8 - 63)
+            .collect();
+        let v: Vec<i8> = (0..SEQ * KV_STRIDE)
+            .map(|i| (i * 23 % 113) as i8 - 56)
+            .collect();
+        let scales = vec![Q8_SCALE; k.len() / 32];
+        let q_buf = ctx.upload_device_bytes(as_bytes(&q)).unwrap();
+        let k_buf = ctx.upload_device_bytes(as_bytes(&k)).unwrap();
+        let v_buf = ctx.upload_device_bytes(as_bytes(&v)).unwrap();
+        let scale_buf = ctx.upload_device_bytes(as_bytes(&scales)).unwrap();
+        let scale = Some(scale_buf.as_slice());
+        let row_bytes = byte_len(&q[..HEADS * DIM]);
+        let prefill = DeviceBuffer::new_device_local(dev, byte_len(&q)).unwrap();
+        let decode = DeviceBuffer::new_device_local(dev, byte_len(&q)).unwrap();
+        let ml = DeviceBuffer::new_device_local(dev, byte_len(&q[..HEADS * 2])).unwrap();
+        let acc = DeviceBuffer::new_device_local(dev, row_bytes).unwrap();
+        let attn_scale = (DIM as f32).sqrt().recip();
+
+        let mut cmd = ctx.cmd.borrow_mut();
+        cmd.begin(dev).unwrap();
+        attn_prefill(
+            dev,
+            &ctx.pipelines,
+            &mut cmd,
+            q_buf.as_slice(),
+            k_buf.as_slice(),
+            scale,
+            v_buf.as_slice(),
+            scale,
+            prefill.as_slice(),
+            BATCH as u32,
+            HEADS as u32,
+            KV_HEADS as u32,
+            DIM as u32,
+            (SEQ - BATCH) as u32,
+            WINDOW as u32,
+            SEQ as u32,
+            true,
+            attn_scale,
+            0.0,
+            None,
+        )
+        .unwrap();
+        for b in 0..BATCH {
+            let offset = b as u64 * row_bytes;
+            let end = SEQ - BATCH + b + 1;
+            attn_decode(
+                dev,
+                &ctx.pipelines,
+                &mut cmd,
+                q_buf.as_slice().subslice(offset, row_bytes).unwrap(),
+                k_buf.as_slice(),
+                scale,
+                v_buf.as_slice(),
+                scale,
+                decode.as_slice().subslice(offset, row_bytes).unwrap(),
+                ml.as_slice(),
+                acc.as_slice(),
+                HEADS as u32,
+                KV_HEADS as u32,
+                DIM as u32,
+                end as u32,
+                (end - WINDOW) as u32,
+                SEQ as u32,
+                1,
+                true,
+                attn_scale,
+                0.0,
+                None,
+            )
+            .unwrap();
+        }
+        cmd.submit_and_wait(dev).unwrap();
+        drop(cmd);
+
+        let mut got_prefill = vec![0.0; q.len()];
+        let mut got_decode = vec![0.0; q.len()];
+        ctx.download_f32(prefill.as_slice(), &mut got_prefill)
+            .unwrap();
+        ctx.download_f32(decode.as_slice(), &mut got_decode)
+            .unwrap();
+        for mut buf in [q_buf, k_buf, v_buf, scale_buf, prefill, decode, ml, acc] {
+            buf.destroy(dev);
+        }
+
+        let expected = reference(&q, &k, &v);
+        k.rotate_left(KV_STRIDE);
+        let wrong = reference(&q, &k, &v);
+        for (name, got) in [("prefill", got_prefill), ("decode", got_decode)] {
+            assert!(
+                got.iter().all(|x| x.is_finite()),
+                "{name}: non-finite output"
+            );
+            let diff = max_abs_diff_checked(&got, &expected, name);
+            let shifted = max_abs_diff_checked(&got, &wrong, name);
+            eprintln!(
+                "{name} subgroup={} max error={diff} shifted keys={shifted}",
+                dev.caps.subgroup_size
+            );
+            assert!(
+                diff < 1e-5 && shifted > 1e-2,
+                "{name}: error={diff} shifted keys={shifted}"
+            );
+        }
+    }
+}

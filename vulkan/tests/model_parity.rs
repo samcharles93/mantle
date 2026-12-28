@@ -1,5 +1,84 @@
 //! End-to-end model parity tests comparing `VulkanModel` against the CPU reference.
 
+use mantle_engine::loader::{LoadOptions, load_model};
+use mantle_vulkan::{VulkanDevice, VulkanDeviceOptions, VulkanModel};
+
+fn tiny_instance() -> mantle_engine::runtime::Instance {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../oracle/qwen3_5/tiny-model/tiny.mcf");
+    load_model(path, 64, &LoadOptions::default()).expect("load tiny Qwen3.5")
+}
+
+#[test]
+fn sampled_decode_overwrites_and_reuses_the_previous_row() {
+    use mantle_engine::generate::Model;
+
+    let Ok(dev) = VulkanDevice::new() else { return };
+    drop(dev);
+    let mut instance = tiny_instance();
+    instance.max_context = 2;
+    instance.config.unpadded_vocab_size = instance.config.vocab_size - 3;
+    let mut model = VulkanModel::from_instance(instance, &VulkanDeviceOptions::default()).unwrap();
+    model.prefill(&[1]).unwrap();
+    let expected = model.forward_token(2).unwrap();
+    model.reset();
+    let mut row = model.prefill(&[1]).unwrap();
+    let ptr = row.as_ptr();
+    row.fill(f32::NEG_INFINITY);
+    assert!(model.forward_token_into(i32::MAX, &mut row).is_err());
+    assert_eq!(model.position(), 1);
+    assert!(row.iter().all(|&x| x == f32::NEG_INFINITY));
+    model.forward_token_into(2, &mut row).unwrap();
+    assert_eq!(row.as_ptr(), ptr);
+    assert_eq!(row, expected);
+    assert!(model.forward_token_into(3, &mut row).is_err());
+    assert_eq!(row, expected);
+    assert_eq!(model.position(), 2);
+}
+
+#[test]
+fn recurrent_verify_is_declined_before_state_changes() {
+    let Ok(dev) = VulkanDevice::new() else { return };
+    drop(dev);
+    let mut model = VulkanModel::from_instance(tiny_instance(), &VulkanDeviceOptions::default())
+        .expect("load recurrent model");
+    assert!(model.forward_block(&[1, 2]).is_none());
+    assert_eq!(model.position(), 0);
+    assert!(model.commit_block(1).is_err());
+}
+
+#[test]
+fn sliding_verify_matches_full_storage_across_wrap_and_partial_commit() {
+    let Ok(dev) = VulkanDevice::new() else { return };
+    drop(dev);
+    // Use only the fixture's attention layer so a cursor rollback is valid.
+    let run = |full| {
+        let mut instance = tiny_instance();
+        instance.layers.retain(|l| !l.is_recurrent);
+        assert!(!instance.layers.is_empty());
+        instance.max_context = 576;
+        instance.config.unpadded_vocab_size = instance.config.vocab_size - 3;
+        for l in &mut instance.layers {
+            l.attn_window = 8;
+            l.store_full_kv = full;
+        }
+        let mut model = VulkanModel::from_instance(instance, &VulkanDeviceOptions::default())
+            .expect("load attention model");
+        let prefix: Vec<_> = (0..517).map(|i| i % 47 + 1).collect();
+        model.prefill(&prefix).unwrap();
+        let rows = model.forward_block(&[7, 9, 15, 4, 30]).unwrap().unwrap();
+        assert_eq!(rows.len(), 5);
+        assert!(rows.iter().all(|r| r.len() == model.output_vocab_len()));
+        assert_ne!(rows[0], rows[1]);
+        model.commit_block(2).unwrap();
+        let probe = model.forward_token(11).unwrap();
+        assert!(model.rewind(517));
+        assert_eq!(model.rewind(9), full);
+        (rows, probe)
+    };
+    assert_eq!(run(false), run(true));
+}
+
 #[cfg(feature = "full-parity")]
 mod real_models {
     use std::path::Path;

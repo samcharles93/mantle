@@ -66,11 +66,7 @@ impl KvCacheLayer {
 
 pub fn layer_ring_len(instance: &Instance, layer_idx: usize, context: usize) -> usize {
     let layer = &instance.layers[layer_idx];
-    if layer.attn_window > 0 && !layer.store_full_kv {
-        (layer.attn_window + 1).min(context)
-    } else {
-        context
-    }
+    super::kv_window::ring_len(layer.attn_window, layer.store_full_kv, context)
 }
 
 pub fn planned_kv_bytes(instance: &Instance, kv_type: VulkanKvType, context: usize) -> usize {

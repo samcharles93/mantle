@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::{self, LoadOptions};
 use mantle_engine::runtime::{
-    GateActivation, HeadInput, Instance, Residual, largest_context_within,
+    GateActivation, HeadInput, Instance, Residual, Weight, largest_context_within,
 };
 
 use super::kv_cache::{KvCacheLayer, layer_ring_len, planned_kv_bytes};
@@ -52,7 +52,7 @@ fn ffn_activation(name: &str) -> FfnAct {
     }
 }
 
-fn planned_scratch_bytes(instance: &Instance) -> usize {
+fn planned_scratch_bytes(instance: &Instance, tc_workspace_bytes: usize) -> usize {
     let chunk = PREFILL_CHUNK;
     let hidden = instance.config.embedding_length;
     let max_q = instance
@@ -75,6 +75,11 @@ fn planned_scratch_bytes(instance: &Instance) -> usize {
         .unwrap_or(hidden);
     let max_cols = hidden.max(max_q).max(max_ffn);
     let vocab = instance.config.vocab_size;
+    let tc_scratch = if tc_workspace_bytes > 0 || instance.embeddings.mat().dtype.is_tc() {
+        tc_workspace_bytes + std::mem::size_of_val(&mcf::TC_LUT_I8)
+    } else {
+        0
+    };
 
     let f32_bytes = |n: usize| n * 4;
     chunk * 4 // tokens
@@ -85,6 +90,7 @@ fn planned_scratch_bytes(instance: &Instance) -> usize {
         + f32_bytes(chunk * max_ffn) * 2 // ffn_gate, ffn_up
         + max_cols // act_q
         + (max_cols.div_ceil(32) * 4) // act_s
+        + tc_scratch
         + f32_bytes(instance.head_count.max(1) * DECODE_MAX_SPLITS * 2)
         + f32_bytes(instance.head_count.max(1) * DECODE_MAX_SPLITS * 512)
         + f32_bytes(MAX_VERIFY_BLOCK * vocab) // logits
@@ -167,10 +173,22 @@ impl VulkanModel {
             instance.embeddings.raw().as_ptr(),
             instance.output.raw().as_ptr(),
         );
-        let mut weights_bytes = planned_weight_bytes(&instance.embeddings);
+        let mut weights_bytes = instance
+            .embedding_norm
+            .as_ref()
+            .map_or(0, |norm| std::mem::size_of_val(norm.values.as_slice()));
         if !tied {
-            weights_bytes += planned_weight_bytes(&instance.output);
+            // Gathering an embedding does not transform an activation matrix.
+            weights_bytes += planned_weight_bytes(&instance.embeddings);
         }
+        let mut max_tc_cols = 0;
+        let mut account_weight = |w: &Weight| {
+            weights_bytes += planned_weight_bytes(w);
+            if w.mat().dtype.is_tc() {
+                max_tc_cols = max_tc_cols.max(w.cols());
+            }
+        };
+        account_weight(&instance.output);
         for l in &instance.layers {
             for w in [
                 l.wq.as_ref(),
@@ -185,21 +203,24 @@ impl VulkanModel {
             .into_iter()
             .flatten()
             {
-                weights_bytes += planned_weight_bytes(w);
+                account_weight(w);
             }
             if let Some(ref sc) = l.short_conv {
-                weights_bytes += planned_weight_bytes(&sc.in_proj);
-                weights_bytes += planned_weight_bytes(&sc.out_proj);
+                account_weight(&sc.in_proj);
+                account_weight(&sc.out_proj);
             }
             if let Some(ref dn) = l.delta_net {
-                weights_bytes += planned_weight_bytes(&dn.qkv_proj);
-                weights_bytes += planned_weight_bytes(&dn.a_proj);
-                weights_bytes += planned_weight_bytes(&dn.b_proj);
-                weights_bytes += planned_weight_bytes(&dn.z_proj);
-                weights_bytes += planned_weight_bytes(&dn.out_proj);
+                account_weight(&dn.qkv_proj);
+                account_weight(&dn.a_proj);
+                account_weight(&dn.b_proj);
+                account_weight(&dn.z_proj);
+                account_weight(&dn.out_proj);
             }
         }
-        let scratch_bytes = planned_scratch_bytes(instance);
+        let tc_workspace_bytes = max_tc_cols
+            .checked_mul(PREFILL_CHUNK.min(instance.max_context) * size_of::<f32>())
+            .ok_or_else(|| VulkanError::Unsupported("trellis workspace size overflow".into()))?;
+        let scratch_bytes = planned_scratch_bytes(instance, tc_workspace_bytes);
         let requested = instance.max_context;
         let floor = options.fit_context.map_or(requested, |f| f.min(requested));
         let headroom = 64 * 1024 * 1024usize;
@@ -232,8 +253,17 @@ impl VulkanModel {
 
         let kv_bytes = planned_kv_bytes(instance, options.kv_type, context);
 
+        if tc_workspace_bytes > 0 {
+            cmd.reserve_workspace(&dev, tc_workspace_bytes as u64)?;
+        }
+
         // Upload embeddings & output head
         let embedding = upload_weight(&dev, &mut arena, &staging, &mut cmd, &instance.embeddings)?;
+        let embedding_norm = instance
+            .embedding_norm
+            .as_ref()
+            .map(|v| upload_f32_slice(&dev, &mut arena, &staging, &mut cmd, &v.values))
+            .transpose()?;
         let output_head = if tied {
             embedding.clone()
         } else {
@@ -444,9 +474,10 @@ impl VulkanModel {
                     head_count,
                     head_kv,
                     head_dim: l.head_dim,
-                    attn_window: if l.store_full_kv { 0 } else { l.attn_window },
+                    attn_window: l.attn_window,
                     attn_scale,
-                    no_rope: l.no_rope,
+                    no_rope: l.no_rope
+                        || (instance.rope_local_only && l.attn_type == "full_attention"),
                     fused_q_gate: l.fused_q_gate,
                     value_from_key: l.value_from_key,
                     shared_kv_source: l.shared_kv_source,
@@ -643,6 +674,7 @@ impl VulkanModel {
             attn_logit_softcap: instance.config.attn_logit_softcap,
             final_logit_softcap: instance.config.final_logit_softcap,
             embedding,
+            embedding_norm,
             output_norm,
             output_head,
             layers,
@@ -650,6 +682,7 @@ impl VulkanModel {
             scratch,
             has_recurrent,
             pos: 0,
+            kv_high_water: 0,
             block_start: None,
             residency,
             profiler_handle,

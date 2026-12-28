@@ -4,7 +4,7 @@ use ash::vk;
 
 use crate::context::VulkanDevice;
 use crate::error::VulkanError;
-use crate::memory::BufferSlice;
+use crate::memory::{BufferSlice, DeviceBuffer};
 use crate::pipeline::ComputePipeline;
 use crate::profile::GpuProfiler;
 
@@ -23,6 +23,8 @@ pub struct CommandRecorder {
     // Reusable scratch for descriptor updates to avoid per-dispatch heap allocs.
     buf_infos: Vec<vk::DescriptorBufferInfo>,
     writes: Vec<vk::WriteDescriptorSet<'static>>,
+    workspace: Vec<DeviceBuffer>,
+    tc_lut: Option<DeviceBuffer>,
 }
 
 // SAFETY: `CommandRecorder` is used with `&mut self` across a single device.
@@ -92,7 +94,42 @@ impl CommandRecorder {
             bound_pipeline: vk::Pipeline::null(),
             buf_infos: Vec::with_capacity(16),
             writes: Vec::with_capacity(16),
+            workspace: Vec::new(),
+            tc_lut: None,
         })
+    }
+
+    /// Earlier dispatches in this recording may still reference a smaller
+    /// allocation. Retire it only once the submission fence has signalled.
+    pub(crate) fn reserve_workspace(
+        &mut self,
+        dev: &VulkanDevice,
+        bytes: u64,
+    ) -> Result<BufferSlice, VulkanError> {
+        if self.workspace.last().is_none_or(|b| b.size < bytes) {
+            self.workspace
+                .push(DeviceBuffer::new_device_local(dev, bytes)?);
+        }
+        self.workspace
+            .last()
+            .expect("reserved workspace")
+            .as_slice()
+            .subslice(0, bytes)
+    }
+
+    pub(crate) fn tc_lut(&mut self, dev: &VulkanDevice) -> Result<BufferSlice, VulkanError> {
+        if let Some(lut) = &self.tc_lut {
+            return Ok(lut.as_slice());
+        }
+        let data = crate::as_bytes(mcf::TC_LUT_I8.as_flattened());
+        let mut buf = DeviceBuffer::new_host_visible(dev, data.len() as u64, true)?;
+        if let Err(e) = buf.write_host(0, data) {
+            buf.destroy(dev);
+            return Err(e);
+        }
+        let slice = buf.as_slice();
+        self.tc_lut = Some(buf);
+        Ok(slice)
     }
 
     pub fn profiler(&self) -> &GpuProfiler {
@@ -355,11 +392,23 @@ impl CommandRecorder {
                 .wait_for_fences(&[self.fence], true, u64::MAX)
                 .map_err(|e| VulkanError::Vulkan(format!("wait_for_fences: {e}")))?;
         }
+        for mut old in self
+            .workspace
+            .drain(..self.workspace.len().saturating_sub(1))
+        {
+            old.destroy(dev);
+        }
         self.profiler.collect(dev)?;
         Ok(())
     }
 
     pub fn destroy(&mut self, dev: &VulkanDevice) {
+        for mut buf in self.workspace.drain(..) {
+            buf.destroy(dev);
+        }
+        if let Some(mut lut) = self.tc_lut.take() {
+            lut.destroy(dev);
+        }
         self.profiler.destroy(dev);
         unsafe {
             if self.desc_pool != vk::DescriptorPool::null() {

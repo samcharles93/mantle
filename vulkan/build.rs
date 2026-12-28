@@ -1,7 +1,10 @@
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output};
+use std::sync::Mutex;
+use std::thread;
 
 /// Subgroup sizes for which subgroup-dependent shader variants are compiled.
 const SG_VARIANTS: &[u32] = &[8, 16, 32, 64];
@@ -25,7 +28,7 @@ struct Job {
     src: PathBuf,
     out: PathBuf,
     defines: Vec<String>,
-    dp4a: bool,
+    target_env: &'static str,
 }
 
 fn main() {
@@ -35,7 +38,7 @@ fn main() {
 
     let mut entries: Vec<PathBuf> = fs::read_dir(&shader_dir)
         .expect("failed to read shaders/")
-        .filter_map(|e| e.ok().map(|e| e.path()))
+        .map(|e| e.expect("failed to read shader directory entry").path())
         .filter(|p| p.extension().is_some_and(|ext| ext == "comp"))
         .collect();
     entries.sort();
@@ -49,18 +52,25 @@ fn main() {
             .expect("valid utf8 shader filename")
             .to_string();
         let source = fs::read_to_string(&shader_src).expect("read shader source");
+        let target_env = shader_target(&source, false);
+        let mut add = |name: String, defines, target_env| {
+            jobs.push(Job {
+                out: out_dir.join(format!("{name}.spv")),
+                stem: name,
+                src: shader_src.clone(),
+                defines,
+                target_env,
+            });
+        };
 
         if stem.starts_with("attn_decode_reg_") {
             for &head_dim in ATTN_HEAD_DIMS {
                 for &sg in SG_VARIANTS {
-                    let out_stem = format!("{stem}_d{head_dim}_sg{sg}");
-                    jobs.push(Job {
-                        stem: out_stem.clone(),
-                        src: shader_src.clone(),
-                        out: out_dir.join(format!("{out_stem}.spv")),
-                        defines: vec![format!("HEAD_DIM={head_dim}"), format!("SG_SIZE={sg}")],
-                        dp4a: false,
-                    });
+                    add(
+                        format!("{stem}_d{head_dim}_sg{sg}"),
+                        vec![format!("HEAD_DIM={head_dim}"), format!("SG_SIZE={sg}")],
+                        target_env,
+                    );
                 }
             }
             continue;
@@ -68,66 +78,96 @@ fn main() {
 
         if source.contains("#ifndef SG_SIZE") {
             for &sg in SG_VARIANTS {
-                let out_stem = format!("{stem}_sg{sg}");
-                jobs.push(Job {
-                    stem: out_stem.clone(),
-                    src: shader_src.clone(),
-                    out: out_dir.join(format!("{out_stem}.spv")),
-                    defines: vec![format!("SG_SIZE={sg}")],
-                    dp4a: false,
-                });
+                add(
+                    format!("{stem}_sg{sg}"),
+                    vec![format!("SG_SIZE={sg}")],
+                    target_env,
+                );
             }
             continue;
         }
 
-        jobs.push(Job {
-            stem: stem.clone(),
-            src: shader_src.clone(),
-            out: out_dir.join(format!("{stem}.spv")),
-            defines: Vec::new(),
-            dp4a: false,
-        });
+        add(stem.clone(), Vec::new(), target_env);
+        if source.contains("MANTLE_BATCH4") {
+            add(
+                format!("{stem}_batch4"),
+                vec!["MANTLE_BATCH4=1".into()],
+                target_env,
+            );
+        }
         if source.contains("MANTLE_DOT_PRODUCT") {
-            let out_stem = format!("{stem}_dp4a");
-            jobs.push(Job {
-                stem: out_stem.clone(),
-                src: shader_src.clone(),
-                out: out_dir.join(format!("{out_stem}.spv")),
-                defines: vec!["MANTLE_DOT_PRODUCT=1".into()],
-                dp4a: true,
-            });
+            add(
+                format!("{stem}_dp4a"),
+                vec!["MANTLE_DOT_PRODUCT=1".into()],
+                shader_target(&source, true),
+            );
         }
     }
 
-    for job in jobs {
-        compile(&job);
+    let mut outputs = HashSet::new();
+    for job in &jobs {
+        assert!(
+            outputs.insert(&job.out),
+            "duplicate shader output: {}",
+            job.out.display()
+        );
+    }
+    let workers = env::var("NUM_JOBS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 4);
+    // Pull work dynamically, but replay diagnostics in source and variant order.
+    let mut results: Vec<_> = jobs.iter().map(|_| None).collect();
+    let pending = Mutex::new(jobs.iter().zip(&mut results));
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let Some((job, result)) = pending.lock().unwrap().next() else {
+                        break;
+                    };
+                    *result = Some(compile(job));
+                }
+            });
+        }
+    });
+    for (job, result) in jobs.iter().zip(results) {
+        let output = result.unwrap().unwrap_or_else(|e| {
+            panic!("failed to invoke glslc for {}; install shaderc / glslc to build mantle-vulkan: {e}", job.stem)
+        });
+        eprint!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success(),
+            "shader compiler failed on {} with {}",
+            job.stem,
+            output.status
+        );
     }
 }
 
-fn compile(job: &Job) {
-    let source = fs::read_to_string(&job.src).expect("read shader source");
-    let coop = source.contains("GL_KHR_cooperative_matrix");
-    let target_env = if coop {
+fn shader_target(source: &str, dp4a: bool) -> &'static str {
+    if source.contains("GL_KHR_cooperative_matrix") {
         "--target-env=vulkan1.3"
-    } else if needs_vulkan12(&source, job.dp4a) {
+    } else if needs_vulkan12(source, dp4a) {
         "--target-env=vulkan1.2"
     } else {
         "--target-env=vulkan1.1"
-    };
+    }
+}
+
+fn compile(job: &Job) -> std::io::Result<Output> {
     let mut cmd = Command::new("glslc");
-    cmd.arg(target_env).arg("-O");
+    cmd.arg(job.target_env).arg("-O");
     for define in &job.defines {
         cmd.arg(format!("-D{define}"));
     }
     cmd.arg(&job.src);
     cmd.arg("-o");
     cmd.arg(&job.out);
-    let status = cmd
-        .status()
-        .expect("failed to invoke glslc; install shaderc / glslc to build mantle-vulkan");
-    assert!(
-        status.success(),
-        "shader compiler failed on {} with {status}",
-        job.stem
-    );
+    cmd.output()
 }

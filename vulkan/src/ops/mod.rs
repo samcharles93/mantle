@@ -52,6 +52,11 @@ pub fn grid_2d(total_groups: u32) -> [u32; 3] {
     }
 }
 
+pub(super) fn packed_grid(rows: u32, batch: u32) -> [u32; 3] {
+    let [gx, gy, _] = grid_2d(rows);
+    [gx, gy, if batch >= 4 { batch.div_ceil(4) } else { batch }]
+}
+
 /// True when the device can run subgroup-per-row kernels: the subgroup must
 /// fit evenly inside the fixed 128-thread workgroup and hold at least one
 /// 8-lane block (the block unit of the byte-quantised matvec layouts).
@@ -65,6 +70,43 @@ pub fn register_all_ops(dev: &VulkanDevice, reg: &mut PipelineRegistry) -> Resul
     let use_sg = subgroup_rows_per_workgroup(dev).is_some();
     let dp4a = dev.caps.integer_dot_product;
 
+    reg.register(dev, "tc_rht", spv!("tc_rht"), 2, size_of::<[u32; 3]>())?;
+    reg.register(
+        dev,
+        "tc_matmul",
+        spv!("tc_matmul"),
+        4,
+        size_of::<matmul::TcParams>(),
+    )?;
+    reg.register(
+        dev,
+        "tc_matmul_batch4",
+        spv!("tc_matmul_batch4"),
+        4,
+        size_of::<matmul::TcParams>(),
+    )?;
+    reg.register(
+        dev,
+        "tc_embed",
+        spv!("tc_embed"),
+        4,
+        size_of::<matmul::TcParams>(),
+    )?;
+    reg.register(
+        dev,
+        "aq_tq_matmul",
+        spv!("aq_tq_matmul"),
+        3,
+        size_of::<matmul::AffineTernaryParams>(),
+    )?;
+
+    reg.register(
+        dev,
+        "aq_tq_matmul_batch4",
+        spv!("aq_tq_matmul_batch4"),
+        3,
+        size_of::<matmul::AffineTernaryParams>(),
+    )?;
     reg.register(
         dev,
         "quantize_act_q8",
