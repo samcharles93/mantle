@@ -3060,6 +3060,70 @@ pub(crate) fn attention_decode_mixed_biased_impl(
         key_valid,
         q_offset,
         out_offset,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attention_decode_head_major_mixed(
+    cuda: &Cuda,
+    q: &DeviceBuffer,
+    q_offset: usize,
+    out: &mut DeviceBuffer,
+    out_offset: usize,
+    splits: &mut AttentionSplits,
+    cache_k_f16: Option<&DeviceBuffer>,
+    cache_v_f16: Option<&DeviceBuffer>,
+    cache_k_q8: Option<&DeviceBuffer>,
+    cache_v_q8: Option<&DeviceBuffer>,
+    cache_k_scales: Option<&DeviceBuffer>,
+    cache_v_scales: Option<&DeviceBuffer>,
+    use_q8: bool,
+    pos_start: (usize, usize),
+    head_dim: usize,
+    n_head: usize,
+    kv_heads: usize,
+    total_slots: usize,
+    scale: f32,
+    softcap: f32,
+    epilogue: Option<AttentionOutEpilogue<'_>>,
+    selected_pos: Option<SelectedRows<'_>>,
+) -> Result<(), CudaError> {
+    let kv_head_stride = total_slots.checked_mul(head_dim).ok_or_else(|| {
+        CudaError::invalid("attention_decode_head_major", "kv_head_stride overflows")
+    })?;
+    attention_decode_dispatch_impl(
+        cuda,
+        q,
+        out,
+        splits,
+        cache_k_f16,
+        cache_v_f16,
+        cache_k_q8,
+        cache_v_q8,
+        cache_k_scales,
+        cache_v_scales,
+        None,
+        use_q8,
+        use_q8,
+        Some(pos_start),
+        None,
+        head_dim,
+        head_dim,
+        n_head,
+        kv_heads,
+        total_slots,
+        head_dim / 32,
+        false,
+        scale,
+        softcap,
+        AttentionBiasInputs::default(),
+        epilogue,
+        selected_pos,
+        None,
+        q_offset,
+        out_offset,
+        kv_head_stride,
     )
 }
 
@@ -3117,6 +3181,7 @@ pub(crate) fn attention_decode_fp4_opts(
         key_valid,
         q_offset,
         out_offset,
+        0,
     )
 }
 
@@ -3152,6 +3217,7 @@ fn attention_decode_dispatch_impl(
     key_valid: Option<&DeviceBuffer>,
     q_offset: usize,
     out_offset: usize,
+    kv_head_stride: usize,
 ) -> Result<(), CudaError> {
     const OP: &str = "mantleCudaAttentionDecodeMixedBiasedF32";
     let q_elems = n_head
@@ -3170,7 +3236,17 @@ fn attention_decode_dispatch_impl(
         .ok_or_else(|| CudaError::invalid(OP, "query batch overflows"))?;
     let q_ptr = q.f32_const_at(OP, q_offset, elems)?;
     let out_ptr = out.f32_ptr_at(OP, out_offset, elems)?;
-    if kv_stride < kv_heads * head_dim {
+    if kv_head_stride > 0 {
+        let min_head_stride = cache_len
+            .checked_mul(kv_stride)
+            .ok_or_else(|| CudaError::invalid(OP, "cache_len * kv_stride overflows"))?;
+        if kv_stride < head_dim || kv_head_stride < min_head_stride {
+            return Err(CudaError::invalid(
+                OP,
+                "head-major kv_stride/kv_head_stride too small",
+            ));
+        }
+    } else if kv_stride < kv_heads * head_dim {
         return Err(CudaError::invalid(
             OP,
             "kv_stride must cover kv_heads * head_dim",
@@ -3310,7 +3386,8 @@ fn attention_decode_dispatch_impl(
         || has_epilogue
         || !selected_pos_ptr.is_null()
         || q_offset > 0
-        || out_offset > 0;
+        || out_offset > 0
+        || kv_head_stride > 0;
     let (kf16, vf16, kq8, vq8, ksc, vsc, kfp4, vfp4, kfp4s, vfp4s, k_mode, v_mode) =
         if let Some(fp4_cache) = fp4 {
             if cache_len == 0 {
@@ -3355,7 +3432,12 @@ fn attention_decode_dispatch_impl(
                 use_q8_k,
                 use_q8_v,
             };
-            check_mixed_sides(OP, &sides, cache_len, kv_stride, blocks_per_row)?;
+            let (side_rows, side_stride, side_bpr) = if kv_head_stride > 0 {
+                (kv_heads, kv_head_stride, kv_head_stride / 32)
+            } else {
+                (cache_len, kv_stride, blocks_per_row)
+            };
+            check_mixed_sides(OP, &sides, side_rows, side_stride, side_bpr)?;
             let (kf16, vf16, kq8, vq8, ksc, vsc) = mixed_ptrs(OP, &sides)?;
             (
                 kf16,
@@ -3455,6 +3537,7 @@ fn attention_decode_dispatch_impl(
             cache_v_fp4: vfp4,
             cache_k_fp4_scales: kfp4s,
             cache_v_fp4_scales: vfp4s,
+            kv_head_stride,
         };
         // SAFETY: all pointers inside `args` cover their validated shapes and the stream is live.
         let status =

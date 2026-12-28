@@ -737,7 +737,10 @@ fn run_qsa_specache_attention(
     softcap: f32,
     n_head: usize,
     ready: Option<usize>,
-) -> Result<(), DeviceError> {
+    has_gate: bool,
+    gate_per_head: bool,
+    wants_o_ready: bool,
+) -> Result<bool, DeviceError> {
     let sel = prepare_qsa_selection(
         cuda,
         blas,
@@ -754,9 +757,22 @@ fn run_qsa_specache_attention(
         eps,
         ready,
     )?;
-    let v_source: &DeviceBuffer = match (&attention.v_ones, &scratch.v_normed) {
+    let Scratch {
+        q_normed,
+        k_normed,
+        v,
+        v_normed,
+        attn_out,
+        attn_splits,
+        gate,
+        x_quant,
+        x_scale,
+        qsa: qsa_scratch,
+        ..
+    } = scratch;
+    let v_source: &DeviceBuffer = match (&attention.v_ones, v_normed.as_ref()) {
         (Some(_), Some(normed)) => normed,
-        _ => &scratch.v,
+        _ => v,
     };
     let DeviceKvStorage::Specache(sc_layer) = &mut cache.storage else {
         return Err(shape("specache", "expected SpeCache storage"));
@@ -765,20 +781,29 @@ fn run_qsa_specache_attention(
         QsaSelection::DensePrefix => None,
         QsaSelection::Sparse { host_len } => {
             let len = host_len.ok_or_else(|| shape("qsa", "missing host selected_len"))?;
-            let qs = scratch
-                .qsa
+            let qs = qsa_scratch
                 .as_ref()
                 .ok_or_else(|| shape("qsa", "missing QsaScratch"))?;
             Some((&qs.selected_pos, len))
         }
     };
+    let epilogue = ((has_gate || wants_o_ready) && sc_layer.supports_fast_epilogue()).then(|| {
+        AttentionOutEpilogue {
+            gate: has_gate.then_some(&*gate),
+            per_head: gate_per_head,
+            xq: wants_o_ready.then_some(&mut *x_quant),
+            xs: wants_o_ready.then_some(&mut *x_scale),
+        }
+    });
     sc_layer.decode_qsa_attention(
         cuda,
         shared,
-        &scratch.q_normed,
-        &scratch.k_normed,
+        q_normed,
+        k_normed,
         v_source,
-        &mut scratch.attn_out,
+        attn_out,
+        attn_splits,
+        epilogue,
         selected_dev,
         attention.owns_kv,
         pos,
@@ -1291,25 +1316,41 @@ pub(super) fn run_attention(
                 && quantised_width(&qsa.qk_proj) == Some(attention.wq.cols))
             .then_some(attention.wq.cols);
             run_qsa_specache_attention(
-                cuda, blas, mode, scratch, attention, qsa, cache, shared, pos, eps, softcap,
-                n_head, qsa_ready,
-            )?;
-        } else if let DeviceKvStorage::Specache(sc_layer) = &mut cache.storage {
-            run_specache_decode_attention(
                 cuda,
-                shared,
-                sc_layer,
+                blas,
+                mode,
+                scratch,
                 attention,
-                &scratch.q_normed,
-                &scratch.k_normed,
-                v_source,
-                &mut scratch.attn_out,
+                qsa,
+                cache,
+                shared,
                 pos,
-                n_head,
+                eps,
                 softcap,
-            )?;
+                n_head,
+                qsa_ready,
+                has_gate,
+                attention.gate_per_head,
+                wants_o_ready,
+            )?
+        } else {
+            if let DeviceKvStorage::Specache(sc_layer) = &mut cache.storage {
+                run_specache_decode_attention(
+                    cuda,
+                    shared,
+                    sc_layer,
+                    attention,
+                    &scratch.q_normed,
+                    &scratch.k_normed,
+                    v_source,
+                    &mut scratch.attn_out,
+                    pos,
+                    n_head,
+                    softcap,
+                )?;
+            }
+            false
         }
-        false
     } else {
         if owns_kv && !fused_kv_store {
             match &mut cache.storage {

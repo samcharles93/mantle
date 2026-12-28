@@ -76,6 +76,7 @@ pub(crate) struct AttnDecodeArgsC {
     pub(crate) cache_v_fp4: *const u8,
     pub(crate) cache_k_fp4_scales: *const u8,
     pub(crate) cache_v_fp4_scales: *const u8,
+    pub(crate) kv_head_stride: usize,
 }
 
 /// FFI layout matching `InklingLocalQkvrArgs` in `cuda/kernels/shortconv.cu`.

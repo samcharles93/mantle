@@ -2549,12 +2549,93 @@ impl SpecacheLayer {
         Ok(())
     }
 
+    /// True when the exact cache can execute through the Split-K GQA
+    /// head-major `softmax.cu` kernel (`F16` / `Q8` with 32-aligned `head_dim`).
+    pub(super) fn supports_fast_head_major(&self) -> bool {
+        matches!(
+            self.exact_cache.as_view(),
+            SpecacheKvCache::F16 { .. } | SpecacheKvCache::Q8 { .. }
+        ) && self.head_dim.is_multiple_of(32)
+    }
+
+    /// True when [`Self::decode_qsa_attention`] can also fuse the output gate
+    /// and Q8 activation quantization epilogue directly into the attention
+    /// kernel.
+    pub(super) fn supports_fast_epilogue(&self) -> bool {
+        self.supports_fast_head_major()
+            && crate::supports_fused_out_gate_quant(self.head_dim, self.head_dim)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attend_qsa_fast_head_major(
+        &self,
+        cuda: &Cuda,
+        q: &DeviceBuffer,
+        q_offset: usize,
+        out: &mut DeviceBuffer,
+        out_offset: usize,
+        splits: &mut crate::AttentionSplits,
+        pos_start: (usize, usize),
+        n_head: usize,
+        scale: f32,
+        softcap: f32,
+        epilogue: Option<crate::AttentionOutEpilogue<'_>>,
+        selected_pos: Option<crate::SelectedRows<'_>>,
+    ) -> Result<(), DeviceError> {
+        let (kf16, vf16, kq8, vq8, ksc, vsc, use_q8) = match self.exact_cache.as_view() {
+            SpecacheKvCache::F16 { k, v } => (Some(k), Some(v), None, None, None, None, false),
+            SpecacheKvCache::Q8 {
+                k_q8,
+                k_scales,
+                v_q8,
+                v_scales,
+            } => (
+                None,
+                None,
+                Some(k_q8),
+                Some(v_q8),
+                Some(k_scales),
+                Some(v_scales),
+                true,
+            ),
+            SpecacheKvCache::Fp4 { .. } => {
+                unreachable!("supports_fast_head_major excludes FP4")
+            }
+        };
+        crate::attention_decode_head_major_mixed(
+            cuda,
+            q,
+            q_offset,
+            out,
+            out_offset,
+            splits,
+            kf16,
+            vf16,
+            kq8,
+            vq8,
+            ksc,
+            vsc,
+            use_q8,
+            pos_start,
+            self.head_dim,
+            n_head,
+            self.kv_heads,
+            self.total_slots,
+            scale,
+            softcap,
+            epilogue,
+            selected_pos,
+        )?;
+        Ok(())
+    }
+
     /// Runs QSA decode store + attention on a SpeCache layer.
     ///
     /// While `pos < total_slots` and identity-mapped, every token sits directly
     /// at `slot == pos` in VRAM so decode avoids D2H selection download, CPU
     /// hot-cache lookup, and H2D slot upload completely. Past `total_slots`,
     /// resolves through a single shared O(1) `HeadHotCache` and fused KV mirror.
+    /// Returns `true` when `epilogue` was fused into the attention kernel.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn decode_qsa_attention(
         &mut self,
@@ -2564,15 +2645,20 @@ impl SpecacheLayer {
         k_normed: &DeviceBuffer,
         v_source: &DeviceBuffer,
         attn_out: &mut DeviceBuffer,
+        splits: &mut crate::AttentionSplits,
+        epilogue: Option<crate::AttentionOutEpilogue<'_>>,
         selected_dev: Option<(&DeviceBuffer, usize)>,
         owns_kv: bool,
         pos: usize,
         n_head: usize,
         scale: f32,
         softcap: f32,
-    ) -> Result<(), DeviceError> {
+    ) -> Result<bool, DeviceError> {
         let kv_heads = self.kv_heads;
         let head_dim = self.head_dim;
+        let fast = self.supports_fast_head_major();
+        let fused_epilogue = fast && epilogue.is_some() && self.supports_fast_epilogue();
+        let active_epilogue = if fused_epilogue { epilogue } else { None };
 
         // Fast zero-sync GPU path when every token `0..=pos` fits identity-mapped in VRAM.
         if self.identity_mapped && pos < self.total_slots {
@@ -2581,7 +2667,45 @@ impl SpecacheLayer {
                 self.hot_caches[0].record_identity_range(pos, pos + 1);
                 self.len = pos + 1;
             }
-            return match selected_dev {
+            if fast {
+                match selected_dev {
+                    None => self.attend_qsa_fast_head_major(
+                        cuda,
+                        q_normed,
+                        0,
+                        attn_out,
+                        0,
+                        splits,
+                        (pos, 0),
+                        n_head,
+                        scale,
+                        softcap,
+                        active_epilogue,
+                        None,
+                    )?,
+                    Some((dev_pos, len)) => self.attend_qsa_fast_head_major(
+                        cuda,
+                        q_normed,
+                        0,
+                        attn_out,
+                        0,
+                        splits,
+                        (len - 1, 0),
+                        n_head,
+                        scale,
+                        softcap,
+                        active_epilogue,
+                        Some(crate::SelectedRows {
+                            positions: dev_pos,
+                            rows: 1,
+                            stride: 0,
+                            dev_sel: None,
+                        }),
+                    )?,
+                }
+                return Ok(fused_epilogue);
+            }
+            match selected_dev {
                 None => specache_attend_gathered_with_mode(
                     cuda,
                     q_normed,
@@ -2599,8 +2723,7 @@ impl SpecacheLayer {
                     SpecacheSlotMode::IdentityPrefix,
                     scale,
                     softcap,
-                )
-                .map_err(DeviceError::from),
+                )?,
                 Some((dev_pos, len)) => specache_attend_gathered_with_mode(
                     cuda,
                     q_normed,
@@ -2618,16 +2741,16 @@ impl SpecacheLayer {
                     SpecacheSlotMode::SharedRow,
                     scale,
                     softcap,
-                )
-                .map_err(DeviceError::from),
-            };
+                )?,
+            }
+            return Ok(false);
         }
 
         // Transition out of identity mode: resolve via shared O(1) CLOCK/LRU cache.
         self.identity_mapped = false;
         let mut qsa_pos = std::mem::take(&mut shared.qsa_pos_host);
         qsa_pos.clear();
-        let res = (|| -> Result<(), DeviceError> {
+        let res = (|| -> Result<bool, DeviceError> {
             match selected_dev {
                 None => {
                     qsa_pos.extend(0..=(pos as i32));
@@ -2704,25 +2827,48 @@ impl SpecacheLayer {
             shared.miss_h2d_done.record(cuda)?;
             shared.miss_h2d_in_flight = true;
 
-            specache_attend_gathered_with_mode(
-                cuda,
-                q_normed,
-                self.exact_cache.as_view(),
-                Some(&shared.dev_slot_table),
-                None,
-                attn_out,
-                1,
-                n_head,
-                kv_heads,
-                head_dim,
-                self.total_slots,
-                attended_len,
-                attended_len,
-                SpecacheSlotMode::SharedRow,
-                scale,
-                softcap,
-            )?;
-            Ok(())
+            if fast {
+                self.attend_qsa_fast_head_major(
+                    cuda,
+                    q_normed,
+                    0,
+                    attn_out,
+                    0,
+                    splits,
+                    (attended_len - 1, 0),
+                    n_head,
+                    scale,
+                    softcap,
+                    active_epilogue,
+                    Some(crate::SelectedRows {
+                        positions: &shared.dev_slot_table,
+                        rows: 1,
+                        stride: 0,
+                        dev_sel: None,
+                    }),
+                )?;
+                Ok(fused_epilogue)
+            } else {
+                specache_attend_gathered_with_mode(
+                    cuda,
+                    q_normed,
+                    self.exact_cache.as_view(),
+                    Some(&shared.dev_slot_table),
+                    None,
+                    attn_out,
+                    1,
+                    n_head,
+                    kv_heads,
+                    head_dim,
+                    self.total_slots,
+                    attended_len,
+                    attended_len,
+                    SpecacheSlotMode::SharedRow,
+                    scale,
+                    softcap,
+                )?;
+                Ok(false)
+            }
         })();
         shared.qsa_pos_host = qsa_pos;
         res
@@ -2743,6 +2889,7 @@ impl SpecacheLayer {
         shared: &mut SpecacheShared,
         q_normed: &DeviceBuffer,
         attn_out: &mut DeviceBuffer,
+        splits: &mut crate::AttentionSplits,
         selected_dev: &DeviceBuffer,
         sel_host: &mut [i32],
         row_offset: usize,
@@ -2755,9 +2902,31 @@ impl SpecacheLayer {
     ) -> Result<(), DeviceError> {
         let kv_heads = self.kv_heads;
         let head_dim = self.head_dim;
+        let fast = self.supports_fast_head_major();
 
         // Regime A: all KV positions sit at `slot == pos` in VRAM.
         if self.identity_mapped {
+            if fast {
+                return self.attend_qsa_fast_head_major(
+                    cuda,
+                    q_normed,
+                    row_offset * q_dim,
+                    attn_out,
+                    row_offset * q_dim,
+                    splits,
+                    (0, 0),
+                    n_head,
+                    scale,
+                    softcap,
+                    None,
+                    Some(crate::SelectedRows {
+                        positions: selected_dev,
+                        rows,
+                        stride,
+                        dev_sel: None,
+                    }),
+                );
+            }
             let q_tile = q_normed.view(row_offset * q_dim, rows * q_dim)?;
             let mut out_tile = attn_out.view(row_offset * q_dim, rows * q_dim)?;
             return specache_attend_gathered_with_mode(
@@ -2884,27 +3053,50 @@ impl SpecacheLayer {
             shared.miss_h2d_done.record(cuda)?;
             shared.miss_h2d_in_flight = true;
 
-            let q_batch = q_normed.view((row_offset + batch_start) * q_dim, sub_rows * q_dim)?;
-            let mut out_batch =
-                attn_out.view((row_offset + batch_start) * q_dim, sub_rows * q_dim)?;
-            specache_attend_gathered_with_mode(
-                cuda,
-                &q_batch,
-                self.exact_cache.as_view(),
-                Some(dev_batch),
-                None,
-                &mut out_batch,
-                sub_rows,
-                n_head,
-                kv_heads,
-                head_dim,
-                self.total_slots,
-                stride,
-                0,
-                SpecacheSlotMode::PackedQsaRows,
-                scale,
-                softcap,
-            )?;
+            if fast {
+                self.attend_qsa_fast_head_major(
+                    cuda,
+                    q_normed,
+                    (row_offset + batch_start) * q_dim,
+                    attn_out,
+                    (row_offset + batch_start) * q_dim,
+                    splits,
+                    (0, 0),
+                    n_head,
+                    scale,
+                    softcap,
+                    None,
+                    Some(crate::SelectedRows {
+                        positions: dev_batch,
+                        rows: sub_rows,
+                        stride,
+                        dev_sel: None,
+                    }),
+                )?;
+            } else {
+                let q_batch =
+                    q_normed.view((row_offset + batch_start) * q_dim, sub_rows * q_dim)?;
+                let mut out_batch =
+                    attn_out.view((row_offset + batch_start) * q_dim, sub_rows * q_dim)?;
+                specache_attend_gathered_with_mode(
+                    cuda,
+                    &q_batch,
+                    self.exact_cache.as_view(),
+                    Some(dev_batch),
+                    None,
+                    &mut out_batch,
+                    sub_rows,
+                    n_head,
+                    kv_heads,
+                    head_dim,
+                    self.total_slots,
+                    stride,
+                    0,
+                    SpecacheSlotMode::PackedQsaRows,
+                    scale,
+                    softcap,
+                )?;
+            }
         }
         Ok(())
     }

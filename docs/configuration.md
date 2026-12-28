@@ -33,7 +33,7 @@ and `mantle config set`:
 | `MANTLE_PACK_OUT_DIR` | `-o` / `--output` | `./out` | Default output directory for `mantle pack`. |
 | `MANTLE_BACKEND` | `--backend` | `auto` | Backend selection (`auto`, `cpu`, `cuda`, `vulkan`). |
 | `MANTLE_MAX_CONTEXT` | `-c` / `--max-context` | model max / fit | Context length cap in tokens. |
-| `MANTLE_LOOPS` | `--loops` | model default | Recurrent loop passes for `mantle serve` on looped models (ignored on non-looped models, clamped to each model's max). |
+| `MANTLE_LOOPS` | `--loops` | model default | Recurrent loop passes for `mantle serve` on variable-loop models such as Dory2.0 (ignored on non-looped and fixed-depth models, clamped to each model's max). |
 | `MANTLE_VERIFY` | `--verify` | `off` | Integrity verification mode on load. |
 | `MANTLE_VERIFY_KEY` | `--verify-key` | unset | Public key path for mandatory signature verification. |
 | `MANTLE_DRAFT_MODEL` | `--draft-model` | unset | External DSpark draft `.mcf` for speculative decoding. |

@@ -152,8 +152,8 @@ pub(crate) struct ServeArgs {
     )]
     pub max_context: Option<usize>,
 
-    /// Recurrent loop passes for looped models (ignored on non-looped models;
-    /// clamped to each model's maximum)
+    /// Recurrent loop passes for variable-loop models such as Dory2.0 (ignored
+    /// on non-looped and fixed-depth models; clamped to each model's maximum)
     #[arg(
         long = "loops",
         value_name = "N",

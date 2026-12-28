@@ -1204,19 +1204,15 @@ impl ModelConfig {
         }
     }
 
-    /// Resolves an optional server-wide loop-pass preference: returns `None`
-    /// for non-looped models and clamps `requested` into `1..=max_passes` for
-    /// looped models so a multi-model server can switch models safely.
+    /// Resolves an optional server-wide loop-pass preference: returns `Some`
+    /// clamped into `1..=max_loops` for variable-loop (`latent_loop`) models
+    /// and `None` for non-looped or fixed-depth looped models so a multi-model
+    /// server never degrades fixed-depth checkpoints.
     pub fn resolve_optional_loop_passes(&self, requested: usize) -> Option<usize> {
-        if let Some(loop_cfg) = &self.latent_loop {
+        self.latent_loop.as_ref().map(|loop_cfg| {
             let max_loops = loop_cfg.max_loops.max(1);
-            Some(requested.clamp(1, max_loops))
-        } else if self.loop_layer_start < self.loop_layer_end {
-            let max_passes = self.loop_passes_max.max(1);
-            Some(requested.clamp(1, max_passes))
-        } else {
-            None
-        }
+            requested.clamp(1, max_loops)
+        })
     }
 }
 
@@ -2296,13 +2292,13 @@ mod tests {
         cfg.latent_loop = None;
         assert_eq!(cfg.resolve_optional_loop_passes(2), None);
 
-        // Standard block-residual looped model (e.g. Inkling-2-Mini with max 3 passes).
+        // Fixed-depth block-residual looped model (e.g. Inkling-2-Mini, is_varloop=false)
+        // keeps its trained pass count under a server-wide `--loops` setting.
         cfg.loop_layer_start = 6;
         cfg.loop_layer_end = 18;
         cfg.loop_passes_max = 3;
-        assert_eq!(cfg.resolve_optional_loop_passes(2), Some(2));
-        assert_eq!(cfg.resolve_optional_loop_passes(5), Some(3));
-        assert_eq!(cfg.resolve_optional_loop_passes(0), Some(1));
+        assert_eq!(cfg.resolve_optional_loop_passes(2), None);
+        assert_eq!(cfg.resolve_optional_loop_passes(5), None);
 
         // Latent-looped model (e.g. Dory2.0 with default 4, max 4 loops).
         cfg.loop_layer_start = 0;

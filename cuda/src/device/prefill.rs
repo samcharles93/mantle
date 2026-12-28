@@ -6348,6 +6348,7 @@ fn run_attention_batch(
                     shared,
                     q_normed,
                     attn,
+                    &mut row_scratch.attn_splits,
                     selected.positions,
                     &mut sel_host,
                     r,

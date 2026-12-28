@@ -1286,19 +1286,22 @@ fn qsa_specache_live_park_and_restore_parity() {
             ..DeviceOptions::default()
         };
 
+        // Use head_dim=64 so this test exercises the Split-K GQA head-major
+        // `attention_decode_split_kernel` path (while the sibling test covers
+        // head_dim=32 `attention_decode_partial_kernel`).
         let mut sc = DeviceModel::from_instance(
             Cuda::new().expect("cuda"),
             synthetic_qsa_instance(
                 2,
-                64,
                 128,
+                256,
                 4,
                 2,
-                32,
+                64,
                 vocab,
                 max_ctx,
                 2,
-                32,
+                64,
                 budget,
                 compress_ratio,
             ),
@@ -1309,15 +1312,15 @@ fn qsa_specache_live_park_and_restore_parity() {
             Cuda::new().expect("cuda"),
             synthetic_qsa_instance(
                 2,
-                64,
                 128,
+                256,
                 4,
                 2,
-                32,
+                64,
                 vocab,
                 max_ctx,
                 2,
-                32,
+                64,
                 budget,
                 compress_ratio,
             ),
@@ -1325,8 +1328,10 @@ fn qsa_specache_live_park_and_restore_parity() {
         )
         .expect("QSA dense load");
 
+        // Dense prefill on head_dim=64 uses F16 Tensor Core MMA while SpeCache
+        // dense prefix prefill accumulates in F32 (~5e-4 abs, ~7e-5 rel).
         let tol = match kv_type {
-            DeviceKvType::F16 => 1e-4,
+            DeviceKvType::F16 => 1e-3,
             DeviceKvType::Q8 => 5e-3,
             DeviceKvType::Fp4 => unreachable!(),
         };

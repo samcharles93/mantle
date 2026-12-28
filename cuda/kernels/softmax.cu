@@ -1152,6 +1152,9 @@ extern "C"
     const uint8_t *cache_v_fp4;
     const uint8_t *cache_k_fp4_scales;
     const uint8_t *cache_v_fp4_scales;
+    // Element stride between KV heads; 0 uses row-major `head_dim`, non-zero
+    // indexes head-major `[kv_head, slot, head_dim]` caches directly.
+    size_t kv_head_stride;
   };
 
 } // extern "C": the templated decode kernel below cannot carry C linkage
@@ -1290,7 +1293,10 @@ namespace
     const int hi = min(lo + per - 1, pos);
 
     const int kv_head = (h * a.kv_heads) / a.n_head;
-    const size_t head_off = static_cast<size_t>(kv_head) * a.head_dim;
+    const size_t head_off =
+        static_cast<size_t>(kv_head) *
+        (a.kv_head_stride > 0 ? a.kv_head_stride
+                              : static_cast<size_t>(a.head_dim));
     const int scale_stride = a.kv_stride >> 5;
     const size_t fp4_row_bytes = static_cast<size_t>(a.kv_stride) >> 1;
     const size_t fp4_scale_stride = static_cast<size_t>(a.kv_stride) >> 4;
@@ -1692,7 +1698,10 @@ namespace
     const int hi = min(lo + per - 1, pos);
     const int span = hi - lo + 1;
 
-    const size_t head_off = static_cast<size_t>(kv_head) * a.head_dim;
+    const size_t head_off =
+        static_cast<size_t>(kv_head) *
+        (a.kv_head_stride > 0 ? a.kv_head_stride
+                              : static_cast<size_t>(a.head_dim));
     const int scale_stride = a.kv_stride >> 5;
     const size_t fp4_row_bytes = static_cast<size_t>(a.kv_stride) >> 1;
     const size_t fp4_scale_stride = static_cast<size_t>(a.kv_stride) >> 4;
@@ -2064,10 +2073,10 @@ namespace
         const int8_t *v_ptr = a.cache_v_q8 + base_off;
         const float *ks_ptr = a.cache_k_scales + scale_base0;
         const float *vs_ptr = a.cache_v_scales + scale_base0;
-        int s_off[NV];
+        size_t s_off[NV];
 #pragma unroll
         for (int r = 0; r < NV; r++)
-          s_off[r] = static_cast<int>((head_off + dim0[r]) >> 5);
+          s_off[r] = (head_off + dim0[r]) >> 5;
 
         auto load_q8 = [&](const int8_t *ptr, const float *sptr, uint2 (&dst)[NV],
                            float (&sdst)[NV]) {
@@ -2318,10 +2327,10 @@ namespace
         const uint8_t *v_ptr = a.cache_v_fp4 + fp4_base_off;
         const uint8_t *ks_ptr = a.cache_k_fp4_scales + fp4_sbase0;
         const uint8_t *vs_ptr = a.cache_v_fp4_scales + fp4_sbase0;
-        int s_off[NV];
+        size_t s_off[NV];
 #pragma unroll
         for (int r = 0; r < NV; r++)
-          s_off[r] = static_cast<int>((head_off + dim0[r]) >> 4);
+          s_off[r] = (head_off + dim0[r]) >> 4;
 
         auto load_fp4 = [&](const uint8_t *ptr, const uint8_t *sptr,
                             uint32_t (&dst)[NV], uint8_t (&sdst)[NV]) {

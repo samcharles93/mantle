@@ -873,6 +873,66 @@ impl CudaParkState {
     }
 }
 
+/// Reuses a longer parked CUDA prefix or auto-parks the live session (plus
+/// any pre-thinking checkpoint) before an unrelated request overwrites VRAM.
+/// Returns `true` when the caller should fall back to an isolated batch slot.
+#[cfg(feature = "cuda")]
+fn prepare_live_cuda_prefix(
+    loaded: &mut Loaded,
+    cuda_park: &mut CudaParkState,
+    ids: &[i32],
+    allow_isolated_fallback: bool,
+) -> bool {
+    let live_ctx = loaded.turns.context_tokens().to_vec();
+    let live_common = common_prefix_len(&live_ctx, ids).min(ids.len().saturating_sub(1));
+    let mut synced_tokens: Option<Vec<i32>> = None;
+    let mut fallback_isolated = false;
+    if let Some(BatchDriver::Cuda(dev)) = loaded.turns.batch_driver_mut() {
+        let effective_live = if live_common < live_ctx.len() {
+            dev.live_rewind_target(live_common)
+        } else {
+            live_common
+        };
+        let allow_partial = dev.can_arbitrary_rewind_any();
+        let parked_best = cuda_park.longest_prefix_len(ids, allow_partial);
+        if parked_best > effective_live {
+            if live_ctx.len() >= 8 {
+                let _ = cuda_park.park_live_with_checkpoint(dev, live_ctx.clone(), 0);
+            }
+            match cuda_park.try_restore_live(dev, ids) {
+                Ok(Some(tokens)) => {
+                    synced_tokens = Some(tokens);
+                }
+                Ok(None) => {
+                    fallback_isolated = allow_isolated_fallback && cuda_park.has_prefix(ids);
+                }
+                Err(_) => {
+                    fallback_isolated =
+                        allow_isolated_fallback && live_ctx.is_empty() && cuda_park.has_prefix(ids);
+                }
+            }
+        } else if live_ctx.len() >= 8
+            && live_common < live_ctx.len()
+            && (effective_live < 16 || effective_live.saturating_mul(2) < live_ctx.len())
+        {
+            // A side call or unrelated conversation is about to discard most
+            // of live_ctx; snapshot live_ctx (and any pre-thinking checkpoint)
+            // into host RAM before prefill overwrites live VRAM.
+            if let Some(ckpt_pos) =
+                cuda_park.park_live_with_checkpoint(dev, live_ctx.clone(), effective_live)
+            {
+                synced_tokens = Some(live_ctx[..ckpt_pos].to_vec());
+            }
+        }
+    }
+    if let Some(tokens) = synced_tokens {
+        loaded.turns.set_context_tokens(tokens);
+        false
+    } else {
+        fallback_isolated
+    }
+}
+
 struct LoadedSession {
     model_id: String,
     #[cfg(feature = "cuda")]
@@ -1277,6 +1337,12 @@ impl SlotSession for LoadedSession {
             self.has_dynamic_lookup = false;
         }
         let mut rendered = render_job(&self.loaded, job)?;
+        #[cfg(feature = "cuda")]
+        if job.media.is_empty()
+            && let Ok(ids) = self.loaded.turns.encode_prompt(&rendered.text)
+        {
+            let _ = prepare_live_cuda_prefix(&mut self.loaded, &mut self.cuda_park, &ids, false);
+        }
         let default_seed = crate::random_seed();
         let mut sampler = Sampler::new(build_sampler_config(
             job.sampling,
@@ -1387,59 +1453,8 @@ impl SlotSession for LoadedSession {
                 };
 
             #[cfg(feature = "cuda")]
-            if !*isolated {
-                let live_ctx = loaded.turns.context_tokens().to_vec();
-                let live_common =
-                    common_prefix_len(&live_ctx, &ids).min(ids.len().saturating_sub(1));
-                let mut synced_tokens: Option<Vec<i32>> = None;
-                let mut fallback_isolated = false;
-                if let Some(BatchDriver::Cuda(dev)) = loaded.turns.batch_driver_mut() {
-                    let effective_live = if live_common < live_ctx.len() {
-                        dev.live_rewind_target(live_common)
-                    } else {
-                        live_common
-                    };
-                    let allow_partial = dev.can_arbitrary_rewind_any();
-                    let parked_best = cuda_park.longest_prefix_len(&ids, allow_partial);
-                    if parked_best > effective_live {
-                        if live_ctx.len() >= 8 {
-                            let _ = cuda_park.park_live_with_checkpoint(dev, live_ctx.clone(), 0);
-                        }
-                        match cuda_park.try_restore_live(dev, &ids) {
-                            Ok(Some(tokens)) => {
-                                synced_tokens = Some(tokens);
-                            }
-                            Ok(None) => {
-                                fallback_isolated = cuda_park.has_prefix(&ids);
-                            }
-                            Err(_) => {
-                                fallback_isolated =
-                                    live_ctx.is_empty() && cuda_park.has_prefix(&ids);
-                            }
-                        }
-                    } else if live_ctx.len() >= 8
-                        && live_common < live_ctx.len()
-                        && (effective_live < 16
-                            || effective_live.saturating_mul(2) < live_ctx.len())
-                    {
-                        // A side call or unrelated conversation is about to
-                        // discard most of live_ctx; snapshot live_ctx (and any
-                        // pre-thinking checkpoint) into host RAM before
-                        // prefill_logits resets dev.
-                        if let Some(ckpt_pos) = cuda_park.park_live_with_checkpoint(
-                            dev,
-                            live_ctx.clone(),
-                            effective_live,
-                        ) {
-                            synced_tokens = Some(live_ctx[..ckpt_pos].to_vec());
-                        }
-                    }
-                }
-                if let Some(tokens) = synced_tokens {
-                    loaded.turns.set_context_tokens(tokens);
-                } else if fallback_isolated {
-                    *isolated = true;
-                }
+            if !*isolated && prepare_live_cuda_prefix(loaded, cuda_park, &ids, true) {
+                *isolated = true;
             }
 
             let prompt_start = Instant::now();
