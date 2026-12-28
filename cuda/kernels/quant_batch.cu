@@ -100,6 +100,15 @@ struct TcRawWeights {
     int blocks64PerRow;
 };
 
+struct Aq4RawWeights {
+    const uint8_t* q;
+    const uint16_t* scalesF16;
+    const uint16_t* biasF16;
+    int groupsPerRow;
+    int groupShift; // log2(group / 32): blocks per scale group
+    int form;       // 0 = offset (b = raw * a), 1 = min (b = raw)
+};
+
 __device__ __forceinline__ float qb_f16_to_f32(uint16_t raw) {
     return __half2float(__ushort_as_half(raw));
 }
@@ -116,6 +125,22 @@ __device__ __forceinline__ void qb_unpack_s4x8_to_s8x8(uint32_t w, uint32_t& out
     const uint32_t p1 = __byte_perm(e, o, 0x7362);
     out0 = (p0 + 0x78787878u) ^ 0x80808080u;
     out1 = (p1 + 0x78787878u) ^ 0x80808080u;
+}
+
+// Unpacks 4 packed bytes (8 unsigned 4-bit nibbles, low nibble first) into
+// 8 signed int8 values in [0..15] in two uint32_t words.
+__device__ __forceinline__ void qb_unpack_u4x8_to_s8x8(uint32_t w, uint32_t& out0, uint32_t& out1) {
+    const uint32_t e = w & 0x0F0F0F0Fu;
+    const uint32_t o = (w >> 4) & 0x0F0F0F0Fu;
+    out0 = __byte_perm(e, o, 0x5140);
+    out1 = __byte_perm(e, o, 0x7362);
+}
+
+__device__ __forceinline__ void qb_unpack_u4_levels(const uint4& qv, uint4& lo, uint4& hi) {
+    qb_unpack_u4x8_to_s8x8(qv.x, lo.x, lo.y);
+    qb_unpack_u4x8_to_s8x8(qv.y, lo.z, lo.w);
+    qb_unpack_u4x8_to_s8x8(qv.z, hi.x, hi.y);
+    qb_unpack_u4x8_to_s8x8(qv.w, hi.z, hi.w);
 }
 
 __device__ __forceinline__ void qb_unpack_block4_levels(const uint4& qv, uint4& lo, uint4& hi) {
@@ -205,6 +230,8 @@ template <>
 constexpr bool kRawPacked<TcRawWeights<2>> = true;
 template <>
 constexpr bool kRawPacked<TcRawWeights<3>> = true;
+template <>
+constexpr bool kRawPacked<Aq4RawWeights> = true;
 
 template <typename W>
 constexpr bool kWantsRht64 = false;
@@ -212,6 +239,11 @@ template <>
 constexpr bool kWantsRht64<TcRawWeights<2>> = true;
 template <>
 constexpr bool kWantsRht64<TcRawWeights<3>> = true;
+
+template <typename W>
+constexpr bool kHasAffineBias = false;
+template <>
+constexpr bool kHasAffineBias<Aq4RawWeights> = true;
 
 // Tc raw metadata uses bit 17 to keep out-of-range prefetches at zero weight.
 constexpr uint32_t TC_RAW_INVALID_META = 1u << 17;
@@ -459,6 +491,51 @@ template <int kBits>
 __device__ __forceinline__ bool qb_fetch_block(const TcRawWeights<kBits>& W, int row, int gb, int blocksPerRow, float& scale, uint4& lo, uint4& hi) {
     const QbRawBlock r = qb_raw_load(W, row, gb, blocksPerRow);
     return qb_raw_finish(W, r, scale, lo, hi);
+}
+
+__device__ __forceinline__ QbRawBlock qb_raw_load(const Aq4RawWeights& W, int row, int gb, int blocksPerRow) {
+    QbRawBlock r;
+    r.a = __ldg(reinterpret_cast<const uint4*>(W.q + ((size_t)row * blocksPerRow + gb) * 16));
+    r.b = make_uint4(0, 0, 0, 0);
+    const size_t gi = (size_t)row * W.groupsPerRow + (gb >> W.groupShift);
+    r.meta = static_cast<uint32_t>(__ldg(W.scalesF16 + gi)) |
+             (static_cast<uint32_t>(__ldg(W.biasF16 + gi)) << 16);
+    return r;
+}
+
+__device__ __forceinline__ float qb_raw_bias(const Aq4RawWeights& W, const QbRawBlock& r, float scale) {
+    const float raw = qb_f16_to_f32(static_cast<uint16_t>(r.meta >> 16));
+    return (W.form == 0) ? (raw * scale) : raw;
+}
+
+template <typename WType>
+__device__ __forceinline__ float qb_raw_bias(const WType&, const QbRawBlock&, float) {
+    return 0.0f;
+}
+
+__device__ __forceinline__ bool qb_raw_finish(const Aq4RawWeights&, const QbRawBlock& r, float& scale, uint4& lo, uint4& hi) {
+    scale = qb_f16_to_f32(static_cast<uint16_t>(r.meta & 0xFFFFu));
+    qb_unpack_u4_levels(r.a, lo, hi);
+    return true;
+}
+
+__device__ __forceinline__ bool qb_fetch_block_affine(
+    const Aq4RawWeights& W, int row, int gb, int blocksPerRow,
+    float& scale, float& bias, uint4& lo, uint4& hi
+) {
+    const QbRawBlock r = qb_raw_load(W, row, gb, blocksPerRow);
+    qb_raw_finish(W, r, scale, lo, hi);
+    bias = qb_raw_bias(W, r, scale);
+    return (scale != 0.0f) || (bias != 0.0f);
+}
+
+template <typename WType>
+__device__ __forceinline__ bool qb_fetch_block_affine(
+    const WType& W, int row, int gb, int blocksPerRow,
+    float& scale, float& bias, uint4& lo, uint4& hi
+) {
+    bias = 0.0f;
+    return qb_fetch_block(W, row, gb, blocksPerRow, scale, lo, hi);
 }
 
 template <typename RawW, typename = std::enable_if_t<kRawPacked<RawW>>>
@@ -1084,29 +1161,57 @@ __global__ void __launch_bounds__(MMA_THREADS) quant_matmul_mma_kernel(
 #endif
 }
 
+// Gated activation for fused gate+up MMA epilogues: 1 = SiLU, 2 = GELU (tanh
+// approximation matching gelu_mul_f32_kernel and df_act_mul_quant_kernel).
+template <int FusedAct>
+__device__ __forceinline__ float qb_apply_glu(float g, float u) {
+    if constexpr (FusedAct == 1) {
+        return (g * (1.0f / (1.0f + __expf(-g)))) * u;
+    } else {
+        const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+        const float act = 0.5f * g * (1.0f + static_cast<float>(tanh(static_cast<double>(inner))));
+        return act * u;
+    }
+}
+
 // Lo selects the second (residual) activation term; without it the kernel is
-// the plain Q8 activation product over the same tiling.
+// the plain Q8 activation product over the same tiling. FusedAct = 1 (SiLU) or
+// 2 (GELU) pairs gate (mi=0) and up (mi=1) for 32 output rows per CTA and
+// optionally quantizes the activated epilogue straight into (outXq, outXsc).
 // Two resident CTAs per SM, not the three the register file would allow: the
 // deeper weight prefetch and the wide scale reads need the registers more than
 // a third CTA needs the occupancy.
-template <typename WType, int TILE_BN, bool Lo = true>
+template <typename WType, int TILE_BN, bool Lo = true, int FusedAct = 0>
 __global__ void __launch_bounds__(MMA_HL_THREADS, 2) quant_matmul_mma_hilo_kernel(
     WType W,
+    WType W_up,
     const int8_t* __restrict__ xq,
     const float* __restrict__ xsc,
     const int8_t* __restrict__ xq2,
     const float* __restrict__ xsc2,
     float* __restrict__ y,
+    int8_t* __restrict__ outXq,
+    float* __restrict__ outXsc,
     int rows,
     int n,
     int cols,
     int blocksPerRow
 ) {
 #if __CUDA_ARCH__ >= 800
+    static_assert(FusedAct == 0 || !Lo, "fused gate+up runs on single-term activations");
     constexpr int THREADS = MMA_HL_THREADS;
     constexpr int NI = TILE_BN / 16;
-    __shared__ __align__(16) int8_t ws[2][MMA_HL_BM][MMA_HL_LDS];
-    __shared__ __align__(16) int8_t xs[2][TILE_BN][MMA_HL_LDS];
+    constexpr int OUT_BM = FusedAct ? (MMA_HL_BM / 2) : MMA_HL_BM;
+    constexpr bool HAS_BIAS = kHasAffineBias<WType>;
+    __shared__ __align__(16) union {
+        struct {
+            int8_t ws[2][MMA_HL_BM][MMA_HL_LDS];
+            int8_t xs[2][TILE_BN][MMA_HL_LDS];
+        } tiles;
+        float ep[FusedAct ? TILE_BN : 1][FusedAct ? (MMA_HL_BM / 2 + 1) : 1];
+    } smem;
+    auto& ws = smem.tiles.ws;
+    auto& xs = smem.tiles.xs;
     constexpr int LO_TILE = Lo ? TILE_BN : 1;
     __shared__ __align__(16) int8_t xs2[2][LO_TILE][MMA_HL_LDS];
     static_assert(MMA_HL_KB == 2, "the scale layouts below pair the two blocks of a k-tile");
@@ -1114,6 +1219,7 @@ __global__ void __launch_bounds__(MMA_HL_THREADS, 2) quant_matmul_mma_hilo_kerne
     // a weight row's two block scales sit together, and so do the two block
     // scales of an activation row pair.
     __shared__ __align__(16) float wsc[2][MMA_HL_BM][MMA_HL_KB];
+    __shared__ __align__(16) float wbi[HAS_BIAS ? 2 : 1][HAS_BIAS ? MMA_HL_BM : 1][MMA_HL_KB];
     __shared__ __align__(16) float xss[2][TILE_BN / 2][MMA_HL_KB][2];
     __shared__ __align__(16) float xss2[2][Lo ? TILE_BN / 2 : 1][MMA_HL_KB][2];
 
@@ -1124,7 +1230,7 @@ __global__ void __launch_bounds__(MMA_HL_THREADS, 2) quant_matmul_mma_hilo_kerne
     const int t = lane & 3;
     const int warpM = (warp >> 1) * 32;
     const int warpN = (warp & 1) * (TILE_BN / 2);
-    const int mBase = blockIdx.x * MMA_HL_BM;
+    const int mBase = blockIdx.x * OUT_BM;
     const int nBase = blockIdx.y * TILE_BN;
     const int nTiles = (blocksPerRow + MMA_HL_KB - 1) / MMA_HL_KB;
 
@@ -1239,10 +1345,13 @@ __global__ void __launch_bounds__(MMA_HL_THREADS, 2) quant_matmul_mma_hilo_kerne
 #pragma unroll
             for (int i = 0; i < W_ITEMS; i++) {
                 const int c = tid + i * THREADS;
-                const int gr = mBase + c / MMA_HL_KB;
+                const int r = c / MMA_HL_KB;
+                const bool isUp = (FusedAct != 0) && (((r >> 4) & 1) != 0);
+                const int outRow = (FusedAct != 0) ? (((r >> 5) << 4) | (r & 15)) : r;
+                const int gr = mBase + outRow;
                 const int gb = kt * MMA_HL_KB + c % MMA_HL_KB;
                 if (c < MMA_HL_BM * MMA_HL_KB && gr < rows && gb < blocksPerRow) {
-                    wpf[i] = qb_raw_load(W, gr, gb, blocksPerRow);
+                    wpf[i] = qb_raw_load(isUp ? W_up : W, gr, gb, blocksPerRow);
                 } else {
                     wpf[i].a = make_uint4(0, 0, 0, 0);
                     wpf[i].b = make_uint4(0, 0, 0, 0);
@@ -1264,6 +1373,9 @@ __global__ void __launch_bounds__(MMA_HL_THREADS, 2) quant_matmul_mma_hilo_kerne
                 uint4 hi = make_uint4(0, 0, 0, 0);
                 if (!qb_raw_finish(W, wpf[i], scale, lo, hi)) scale = 0.0f;
                 wsc[stage][r][j] = scale;
+                if constexpr (HAS_BIAS) {
+                    wbi[stage][r][j] = qb_raw_bias(W, wpf[i], scale);
+                }
                 *reinterpret_cast<uint4*>(&ws[stage][r][qb_swizzle_64(r, j * 32)]) = lo;
                 *reinterpret_cast<uint4*>(&ws[stage][r][qb_swizzle_64(r, j * 32 + 16)]) = hi;
             }
@@ -1296,17 +1408,24 @@ __global__ void __launch_bounds__(MMA_HL_THREADS, 2) quant_matmul_mma_hilo_kerne
         const int kbValid = min(MMA_HL_KB, blocksPerRow - kt * MMA_HL_KB);
         // Both blocks' weight scales of the rows this thread owns, in four reads.
         float2 wsv2[2][2];
+        float2 wbv2[HAS_BIAS ? 2 : 1][HAS_BIAS ? 2 : 1];
 #pragma unroll
         for (int mi = 0; mi < 2; mi++) {
             const int r0 = warpM + mi * 16 + g;
             wsv2[mi][0] = *reinterpret_cast<const float2*>(&wsc[s][r0][0]);
             wsv2[mi][1] = *reinterpret_cast<const float2*>(&wsc[s][r0 + 8][0]);
+            if constexpr (HAS_BIAS) {
+                wbv2[mi][0] = *reinterpret_cast<const float2*>(&wbi[s][r0][0]);
+                wbv2[mi][1] = *reinterpret_cast<const float2*>(&wbi[s][r0 + 8][0]);
+            }
         }
 #pragma unroll
         for (int j = 0; j < MMA_HL_KB; j++) {
             if (j >= kbValid) break;
             unsigned a[2][4], b[NI][2];
             float wsv[2][2], xsv[NI][2];
+            float wbv[HAS_BIAS ? 2 : 1][HAS_BIAS ? 2 : 1];
+            float xsum[HAS_BIAS ? NI : 1][HAS_BIAS ? 2 : 1];
 #pragma unroll
             for (int mi = 0; mi < 2; mi++) {
                 const int rowA = warpM + mi * 16 + (lane & 15);
@@ -1314,6 +1433,10 @@ __global__ void __launch_bounds__(MMA_HL_THREADS, 2) quant_matmul_mma_hilo_kerne
                 qb_ldmatrix_x4(a[mi], &ws[s][rowA][qb_swizzle_64(rowA, colA)]);
                 wsv[mi][0] = j == 0 ? wsv2[mi][0].x : wsv2[mi][0].y;
                 wsv[mi][1] = j == 0 ? wsv2[mi][1].x : wsv2[mi][1].y;
+                if constexpr (HAS_BIAS) {
+                    wbv[mi][0] = j == 0 ? wbv2[mi][0].x : wbv2[mi][0].y;
+                    wbv[mi][1] = j == 0 ? wbv2[mi][1].x : wbv2[mi][1].y;
+                }
             }
 
             // Phase 1: high activation term (xs / xss).
@@ -1333,6 +1456,14 @@ __global__ void __launch_bounds__(MMA_HL_THREADS, 2) quant_matmul_mma_hilo_kerne
                 const float2 xv = *reinterpret_cast<const float2*>(&xss[s][(warpN + ni * 8) / 2 + t][j][0]);
                 xsv[ni][0] = xv.x;
                 xsv[ni][1] = xv.y;
+                if constexpr (HAS_BIAS) {
+                    int xsCol = __dp4a(0x01010101, static_cast<int>(b[ni][0]),
+                                       __dp4a(0x01010101, static_cast<int>(b[ni][1]), 0));
+                    xsCol += __shfl_xor_sync(0xffffffffu, xsCol, 1);
+                    xsCol += __shfl_xor_sync(0xffffffffu, xsCol, 2);
+                    xsum[ni][0] = static_cast<float>(__shfl_sync(0xffffffffu, xsCol, 8 * t));
+                    xsum[ni][1] = static_cast<float>(__shfl_sync(0xffffffffu, xsCol, 8 * t + 4));
+                }
             }
 #pragma unroll
             for (int mi = 0; mi < 2; mi++) {
@@ -1345,10 +1476,17 @@ __global__ void __launch_bounds__(MMA_HL_THREADS, 2) quant_matmul_mma_hilo_kerne
                         : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
                         : "r"(a[mi][0]), "r"(a[mi][1]), "r"(a[mi][2]), "r"(a[mi][3]),
                           "r"(b[ni][0]), "r"(b[ni][1]), "r"(0));
-                    acc[mi][ni][0] = fmaf(wsv[mi][0] * xsv[ni][0], (float)c0, acc[mi][ni][0]);
-                    acc[mi][ni][1] = fmaf(wsv[mi][0] * xsv[ni][1], (float)c1, acc[mi][ni][1]);
-                    acc[mi][ni][2] = fmaf(wsv[mi][1] * xsv[ni][0], (float)c2, acc[mi][ni][2]);
-                    acc[mi][ni][3] = fmaf(wsv[mi][1] * xsv[ni][1], (float)c3, acc[mi][ni][3]);
+                    if constexpr (HAS_BIAS) {
+                        acc[mi][ni][0] = fmaf(xsv[ni][0], fmaf(wsv[mi][0], (float)c0, wbv[mi][0] * xsum[ni][0]), acc[mi][ni][0]);
+                        acc[mi][ni][1] = fmaf(xsv[ni][1], fmaf(wsv[mi][0], (float)c1, wbv[mi][0] * xsum[ni][1]), acc[mi][ni][1]);
+                        acc[mi][ni][2] = fmaf(xsv[ni][0], fmaf(wsv[mi][1], (float)c2, wbv[mi][1] * xsum[ni][0]), acc[mi][ni][2]);
+                        acc[mi][ni][3] = fmaf(xsv[ni][1], fmaf(wsv[mi][1], (float)c3, wbv[mi][1] * xsum[ni][1]), acc[mi][ni][3]);
+                    } else {
+                        acc[mi][ni][0] = fmaf(wsv[mi][0] * xsv[ni][0], (float)c0, acc[mi][ni][0]);
+                        acc[mi][ni][1] = fmaf(wsv[mi][0] * xsv[ni][1], (float)c1, acc[mi][ni][1]);
+                        acc[mi][ni][2] = fmaf(wsv[mi][1] * xsv[ni][0], (float)c2, acc[mi][ni][2]);
+                        acc[mi][ni][3] = fmaf(wsv[mi][1] * xsv[ni][1], (float)c3, acc[mi][ni][3]);
+                    }
                 }
             }
 
@@ -1370,6 +1508,14 @@ __global__ void __launch_bounds__(MMA_HL_THREADS, 2) quant_matmul_mma_hilo_kerne
                     const float2 xv = *reinterpret_cast<const float2*>(&xss2[s][(warpN + ni * 8) / 2 + t][j][0]);
                     xsv[ni][0] = xv.x;
                     xsv[ni][1] = xv.y;
+                    if constexpr (HAS_BIAS) {
+                        int xsCol = __dp4a(0x01010101, static_cast<int>(b[ni][0]),
+                                           __dp4a(0x01010101, static_cast<int>(b[ni][1]), 0));
+                        xsCol += __shfl_xor_sync(0xffffffffu, xsCol, 1);
+                        xsCol += __shfl_xor_sync(0xffffffffu, xsCol, 2);
+                        xsum[ni][0] = static_cast<float>(__shfl_sync(0xffffffffu, xsCol, 8 * t));
+                        xsum[ni][1] = static_cast<float>(__shfl_sync(0xffffffffu, xsCol, 8 * t + 4));
+                    }
                 }
 #pragma unroll
                 for (int mi = 0; mi < 2; mi++) {
@@ -1382,10 +1528,17 @@ __global__ void __launch_bounds__(MMA_HL_THREADS, 2) quant_matmul_mma_hilo_kerne
                             : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
                             : "r"(a[mi][0]), "r"(a[mi][1]), "r"(a[mi][2]), "r"(a[mi][3]),
                               "r"(b[ni][0]), "r"(b[ni][1]), "r"(0));
-                        acc[mi][ni][0] = fmaf(wsv[mi][0] * xsv[ni][0], (float)d0, acc[mi][ni][0]);
-                        acc[mi][ni][1] = fmaf(wsv[mi][0] * xsv[ni][1], (float)d1, acc[mi][ni][1]);
-                        acc[mi][ni][2] = fmaf(wsv[mi][1] * xsv[ni][0], (float)d2, acc[mi][ni][2]);
-                        acc[mi][ni][3] = fmaf(wsv[mi][1] * xsv[ni][1], (float)d3, acc[mi][ni][3]);
+                        if constexpr (HAS_BIAS) {
+                            acc[mi][ni][0] = fmaf(xsv[ni][0], fmaf(wsv[mi][0], (float)d0, wbv[mi][0] * xsum[ni][0]), acc[mi][ni][0]);
+                            acc[mi][ni][1] = fmaf(xsv[ni][1], fmaf(wsv[mi][0], (float)d1, wbv[mi][0] * xsum[ni][1]), acc[mi][ni][1]);
+                            acc[mi][ni][2] = fmaf(xsv[ni][0], fmaf(wsv[mi][1], (float)d2, wbv[mi][1] * xsum[ni][0]), acc[mi][ni][2]);
+                            acc[mi][ni][3] = fmaf(xsv[ni][1], fmaf(wsv[mi][1], (float)d3, wbv[mi][1] * xsum[ni][1]), acc[mi][ni][3]);
+                        } else {
+                            acc[mi][ni][0] = fmaf(wsv[mi][0] * xsv[ni][0], (float)d0, acc[mi][ni][0]);
+                            acc[mi][ni][1] = fmaf(wsv[mi][0] * xsv[ni][1], (float)d1, acc[mi][ni][1]);
+                            acc[mi][ni][2] = fmaf(wsv[mi][1] * xsv[ni][0], (float)d2, acc[mi][ni][2]);
+                            acc[mi][ni][3] = fmaf(wsv[mi][1] * xsv[ni][1], (float)d3, acc[mi][ni][3]);
+                        }
                     }
                 }
             }
@@ -1398,16 +1551,58 @@ __global__ void __launch_bounds__(MMA_HL_THREADS, 2) quant_matmul_mma_hilo_kerne
         if (kt + 1 < nTiles) step(kt + 1, wpfB, wpfA);
     }
 
+    if constexpr (FusedAct == 0) {
 #pragma unroll
-    for (int mi = 0; mi < 2; mi++) {
+        for (int mi = 0; mi < 2; mi++) {
 #pragma unroll
-        for (int ni = 0; ni < NI; ni++) {
+            for (int ni = 0; ni < NI; ni++) {
 #pragma unroll
-            for (int e = 0; e < 4; e++) {
-                const int m = mBase + warpM + mi * 16 + g + (e >> 1) * 8;
-                const int nn = nBase + warpN + ni * 8 + t * 2 + (e & 1);
-                if (m < rows && nn < n) {
-                    y[(size_t)nn * rows + m] = acc[mi][ni][e];
+                for (int e = 0; e < 4; e++) {
+                    const int m = mBase + warpM + mi * 16 + g + (e >> 1) * 8;
+                    const int nn = nBase + warpN + ni * 8 + t * 2 + (e & 1);
+                    if (m < rows && nn < n) {
+                        y[(size_t)nn * rows + m] = acc[mi][ni][e];
+                    }
+                }
+            }
+        }
+    } else {
+        if (outXq != nullptr) {
+#pragma unroll
+            for (int ni = 0; ni < NI; ni++) {
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    const int localRow = (warpM >> 1) + g + (e >> 1) * 8;
+                    const int localCol = warpN + ni * 8 + t * 2 + (e & 1);
+                    smem.ep[localCol][localRow] =
+                        qb_apply_glu<FusedAct>(acc[0][ni][e], acc[1][ni][e]);
+                }
+            }
+            __syncthreads();
+            const int outBlocksPerRow = rows >> 5;
+            for (int localCol = warp; localCol < TILE_BN; localCol += 4) {
+                const int col = nBase + localCol;
+                if (col >= n || mBase >= rows) continue;
+                const float v = smem.ep[localCol][lane];
+                const float maxAbs = qb_warp_max_abs(fabsf(v));
+                const float scale = maxAbs / 127.0f;
+                const size_t blk = static_cast<size_t>(col) * outBlocksPerRow + (mBase >> 5);
+                if (lane == 0) outXsc[blk] = scale;
+                float qf = (scale > 0.0f) ? (v / scale) : 0.0f;
+                qf = fminf(fmaxf(qf, -127.0f), 127.0f);
+                outXq[blk * 32 + lane] = static_cast<int8_t>(__float2int_rn(qf));
+            }
+        } else {
+#pragma unroll
+            for (int ni = 0; ni < NI; ni++) {
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    const int m = mBase + (warpM >> 1) + g + (e >> 1) * 8;
+                    const int nn = nBase + warpN + ni * 8 + t * 2 + (e & 1);
+                    if (m < rows && nn < n) {
+                        y[(size_t)nn * rows + m] =
+                            qb_apply_glu<FusedAct>(acc[0][ni][e], acc[1][ni][e]);
+                    }
                 }
             }
         }
@@ -1575,19 +1770,6 @@ struct FewFormat<K4RawWeights> {
     __device__ static float scale(uint16_t raw) { return qb_f16_to_f32(raw); }
     __device__ static void decode(uint32_t word, uint32_t& first4, uint32_t& last4) { qb_unpack_s4x8_to_s8x8(word, first4, last4); }
 };
-
-// Gated activation for fused gate+up MMA epilogues: 1 = SiLU, 2 = GELU (tanh
-// approximation matching gelu_mul_f32_kernel and df_act_mul_quant_kernel).
-template <int FusedAct>
-__device__ __forceinline__ float qb_apply_glu(float g, float u) {
-    if constexpr (FusedAct == 1) {
-        return (g * (1.0f / (1.0f + __expf(-g)))) * u;
-    } else {
-        const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
-        const float act = 0.5f * g * (1.0f + static_cast<float>(tanh(static_cast<double>(inner))));
-        return act * u;
-    }
-}
 
 template <typename WType>
 __host__ static bool fewScalePtrsAligned(const WType& W, int rows, int blocksPerRow, int& scaleCount, int& subCount) {
@@ -2506,13 +2688,22 @@ __device__ __forceinline__ int qb_dot16(uint4 a, uint4 b) {
     return __dp4a(static_cast<int>(a.w), static_cast<int>(b.w), d);
 }
 
+__device__ __forceinline__ int qb_sum16(uint4 x) {
+    constexpr int kOnes = 0x01010101;
+    int s = __dp4a(kOnes, static_cast<int>(x.x), 0);
+    s = __dp4a(kOnes, static_cast<int>(x.y), s);
+    s = __dp4a(kOnes, static_cast<int>(x.z), s);
+    return __dp4a(kOnes, static_cast<int>(x.w), s);
+}
+
 // Register-tiled small-batch dp4a kernel for `n <= 8` (speculative verify and
 // small continuous-batching steps): 1 warp per output row loads each weight
 // block once and evaluates up to `TN` tokens in registers without padding `n`
 // to a 32-column MMA tile or staging weights through shared memory.
-template <typename WType, int TN>
+template <typename WType, int TN, int FusedAct = 0>
 __global__ void quant_matvec_small_batch_dp4a_kernel(
     WType W,
+    WType W_up,
     const int8_t* __restrict__ xq,
     const float* __restrict__ xsc,
     float* __restrict__ y,
@@ -2527,15 +2718,27 @@ __global__ void quant_matvec_small_batch_dp4a_kernel(
     const int nt = min(TN, n - tok0);
     if (nt <= 0) return;
 
+    constexpr bool HAS_BIAS = kHasAffineBias<WType>;
     const size_t xStride = static_cast<size_t>(blocksPerRow) * 32;
     float acc[TN];
+    float accUp[FusedAct ? TN : 1];
 #pragma unroll
-    for (int t = 0; t < TN; ++t) acc[t] = 0.0f;
+    for (int t = 0; t < TN; ++t) {
+        acc[t] = 0.0f;
+        if constexpr (FusedAct != 0) accUp[t] = 0.0f;
+    }
 
     for (int gb = lane; gb < blocksPerRow; gb += 32) {
-        float wsc = 0.0f;
+        float wsc = 0.0f, wbi = 0.0f;
         uint4 wlo, whi;
-        if (!qb_fetch_block(W, row, gb, blocksPerRow, wsc, wlo, whi)) continue;
+        const bool hasG = qb_fetch_block_affine(W, row, gb, blocksPerRow, wsc, wbi, wlo, whi);
+        float wscU = 0.0f, wbiU = 0.0f;
+        uint4 wloU, whiU;
+        bool hasU = false;
+        if constexpr (FusedAct != 0) {
+            hasU = qb_fetch_block_affine(W_up, row, gb, blocksPerRow, wscU, wbiU, wloU, whiU);
+        }
+        if (!hasG && !hasU) continue;
 #pragma unroll
         for (int t = 0; t < TN; ++t) {
             if (t < nt) {
@@ -2544,8 +2747,28 @@ __global__ void quant_matvec_small_batch_dp4a_kernel(
                 const uint4 xlo = *reinterpret_cast<const uint4*>(xb);
                 const uint4 xhi = *reinterpret_cast<const uint4*>(xb + 16);
                 const float xsVal = __ldg(xsc + tok * blocksPerRow + gb);
-                const int d = qb_dot16(wlo, xlo) + qb_dot16(whi, xhi);
-                acc[t] = fmaf(wsc * xsVal, static_cast<float>(d), acc[t]);
+                float xSum = 0.0f;
+                if constexpr (HAS_BIAS) {
+                    xSum = static_cast<float>(qb_sum16(xlo) + qb_sum16(xhi));
+                }
+                if (hasG) {
+                    const int d = qb_dot16(wlo, xlo) + qb_dot16(whi, xhi);
+                    if constexpr (HAS_BIAS) {
+                        acc[t] = fmaf(xsVal, fmaf(wsc, static_cast<float>(d), wbi * xSum), acc[t]);
+                    } else {
+                        acc[t] = fmaf(wsc * xsVal, static_cast<float>(d), acc[t]);
+                    }
+                }
+                if constexpr (FusedAct != 0) {
+                    if (hasU) {
+                        const int du = qb_dot16(wloU, xlo) + qb_dot16(whiU, xhi);
+                        if constexpr (HAS_BIAS) {
+                            accUp[t] = fmaf(xsVal, fmaf(wscU, static_cast<float>(du), wbiU * xSum), accUp[t]);
+                        } else {
+                            accUp[t] = fmaf(wscU * xsVal, static_cast<float>(du), accUp[t]);
+                        }
+                    }
+                }
             }
         }
     }
@@ -2559,16 +2782,29 @@ __global__ void quant_matvec_small_batch_dp4a_kernel(
             s += __shfl_xor_sync(0xffffffffu, s, 4);
             s += __shfl_xor_sync(0xffffffffu, s, 2);
             s += __shfl_xor_sync(0xffffffffu, s, 1);
-            if (lane == 0) {
-                y[static_cast<size_t>(tok0 + t) * rows + row] = s;
+            if constexpr (FusedAct != 0) {
+                float su = accUp[t];
+                su += __shfl_xor_sync(0xffffffffu, su, 16);
+                su += __shfl_xor_sync(0xffffffffu, su, 8);
+                su += __shfl_xor_sync(0xffffffffu, su, 4);
+                su += __shfl_xor_sync(0xffffffffu, su, 2);
+                su += __shfl_xor_sync(0xffffffffu, su, 1);
+                if (lane == 0) {
+                    y[static_cast<size_t>(tok0 + t) * rows + row] = qb_apply_glu<FusedAct>(s, su);
+                }
+            } else {
+                if (lane == 0) {
+                    y[static_cast<size_t>(tok0 + t) * rows + row] = s;
+                }
             }
         }
     }
 }
 
-template <typename WType>
+template <typename WType, int FusedAct = 0>
 static int launchBatchSmallDp4a(
     WType W,
+    WType W_up,
     const int8_t* xq,
     const float* xsc,
     float* y,
@@ -2581,15 +2817,15 @@ static int launchBatchSmallDp4a(
     const dim3 block(32, kWarps);
     const unsigned rowBlocks = static_cast<unsigned>((rows + kWarps - 1) / kWarps);
     if (n <= 2) {
-        quant_matvec_small_batch_dp4a_kernel<WType, 2>
-            <<<dim3(rowBlocks, 1u), block, 0, stream>>>(W, xq, xsc, y, rows, n, blocksPerRow);
+        quant_matvec_small_batch_dp4a_kernel<WType, 2, FusedAct>
+            <<<dim3(rowBlocks, 1u), block, 0, stream>>>(W, W_up, xq, xsc, y, rows, n, blocksPerRow);
     } else if (n <= 4) {
-        quant_matvec_small_batch_dp4a_kernel<WType, 4>
-            <<<dim3(rowBlocks, 1u), block, 0, stream>>>(W, xq, xsc, y, rows, n, blocksPerRow);
+        quant_matvec_small_batch_dp4a_kernel<WType, 4, FusedAct>
+            <<<dim3(rowBlocks, 1u), block, 0, stream>>>(W, W_up, xq, xsc, y, rows, n, blocksPerRow);
     } else {
         const unsigned tokBlocks = static_cast<unsigned>((n + 7) / 8);
-        quant_matvec_small_batch_dp4a_kernel<WType, 8>
-            <<<dim3(rowBlocks, tokBlocks), block, 0, stream>>>(W, xq, xsc, y, rows, n, blocksPerRow);
+        quant_matvec_small_batch_dp4a_kernel<WType, 8, FusedAct>
+            <<<dim3(rowBlocks, tokBlocks), block, 0, stream>>>(W, W_up, xq, xsc, y, rows, n, blocksPerRow);
     }
     return cudaGetLastError();
 }
@@ -2611,7 +2847,7 @@ static int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, int8_t*
 
     if (!lo) {
         if (n <= 4) {
-            return launchBatchSmallDp4a(W, xq, xsc, y, rows, n, blocksPerRow, stream);
+            return launchBatchSmallDp4a(W, W, xq, xsc, y, rows, n, blocksPerRow, stream);
         }
         if constexpr (FewFormat<WType>::kOk) {
             int fe = cudaErrorNotSupported;
@@ -2635,15 +2871,15 @@ static int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, int8_t*
             static bool carvedOutSingle = false;
             if (!carvedOutSingle) {
                 (void)cudaFuncSetAttribute(
-                    reinterpret_cast<const void*>(quant_matmul_mma_hilo_kernel<WType, BN, false>),
+                    reinterpret_cast<const void*>(quant_matmul_mma_hilo_kernel<WType, BN, false, 0>),
                     cudaFuncAttributePreferredSharedMemoryCarveout,
                     cudaSharedmemCarveoutMaxShared);
                 carvedOutSingle = true;
             }
             dim3 grid(static_cast<unsigned>((static_cast<size_t>(rows) + MMA_HL_BM - 1) / MMA_HL_BM),
                       static_cast<unsigned>((static_cast<size_t>(n) + BN - 1) / BN));
-            quant_matmul_mma_hilo_kernel<WType, BN, false><<<grid, MMA_HL_THREADS, 0, stream>>>(
-                W, xq, xsc, nullptr, nullptr, y, rows, n, cols, blocksPerRow);
+            quant_matmul_mma_hilo_kernel<WType, BN, false, 0><<<grid, MMA_HL_THREADS, 0, stream>>>(
+                W, W, xq, xsc, nullptr, nullptr, y, nullptr, nullptr, rows, n, cols, blocksPerRow);
         };
         switch (tiledSingleBn(n)) {
             case 32: run(std::integral_constant<int, 32>{}); break;
@@ -2655,23 +2891,102 @@ static int launchBatchMMAHilo(WType W, const void* wPtr, const float* x, int8_t*
     } else if (n <= 32) {
         dim3 grid(static_cast<unsigned>((static_cast<size_t>(rows) + MMA_HL_BM - 1) / MMA_HL_BM),
                   static_cast<unsigned>((static_cast<size_t>(n) + 31) / 32));
-        quant_matmul_mma_hilo_kernel<WType, 32><<<grid, MMA_HL_THREADS, 0, stream>>>(
-            W, xq, xsc, xq2, xsc2, y, rows, n, cols, blocksPerRow);
+        quant_matmul_mma_hilo_kernel<WType, 32, true, 0><<<grid, MMA_HL_THREADS, 0, stream>>>(
+            W, W, xq, xsc, xq2, xsc2, y, nullptr, nullptr, rows, n, cols, blocksPerRow);
     } else {
         static bool carvedOut = false;
         if (!carvedOut) {
             (void)cudaFuncSetAttribute(
-                reinterpret_cast<const void*>(quant_matmul_mma_hilo_kernel<WType, MMA_HL_BN>),
+                reinterpret_cast<const void*>(quant_matmul_mma_hilo_kernel<WType, MMA_HL_BN, true, 0>),
                 cudaFuncAttributePreferredSharedMemoryCarveout,
                 cudaSharedmemCarveoutMaxShared);
             carvedOut = true;
         }
         dim3 grid(static_cast<unsigned>((static_cast<size_t>(rows) + MMA_HL_BM - 1) / MMA_HL_BM),
                   static_cast<unsigned>((static_cast<size_t>(n) + MMA_HL_BN - 1) / MMA_HL_BN));
-        quant_matmul_mma_hilo_kernel<WType, MMA_HL_BN><<<grid, MMA_HL_THREADS, 0, stream>>>(
-            W, xq, xsc, xq2, xsc2, y, rows, n, cols, blocksPerRow);
+        quant_matmul_mma_hilo_kernel<WType, MMA_HL_BN, true, 0><<<grid, MMA_HL_THREADS, 0, stream>>>(
+            W, W, xq, xsc, xq2, xsc2, y, nullptr, nullptr, rows, n, cols, blocksPerRow);
     }
     return cudaGetLastError();
+}
+
+// Single-term fused `y = act(x @ W_gate^T) * (x @ W_up^T)` for any raw-packed
+// weight format supported by `quant_matmul_mma_hilo_kernel` (TC2, TC3, TQ, AQ4).
+// Uses `quant_matvec_small_batch_dp4a_kernel` for `n <= 4` and the 64-row (32
+// output-row) tensor-core tile kernel for `n >= 5`, optionally quantizing the
+// activated epilogue directly into `(outXq, outXsc)`.
+template <typename WType>
+static int launchBatchGateUpActMMAHilo(
+    WType W_gate,
+    WType W_up,
+    const void* wGatePtr,
+    const void* wUpPtr,
+    const float* x,
+    int8_t* xq,
+    float* xsc,
+    float* y,
+    int8_t* outXq,
+    float* outXsc,
+    int rows,
+    int n,
+    int cols,
+    int blocksPerRow,
+    int act,
+    cudaStream_t stream
+) {
+    const bool reuse = g_reuseQuantised != 0;
+    g_reuseQuantised = 0;
+    if ((act != 1 && act != 2) ||
+        (outXq == nullptr) != (outXsc == nullptr) ||
+        (outXq != nullptr && ((rows & 31) != 0 || (reinterpret_cast<uintptr_t>(outXq) & 15) != 0)) ||
+        static_cast<size_t>(cols) != static_cast<size_t>(blocksPerRow) * 32 ||
+        ((reinterpret_cast<uintptr_t>(wGatePtr) | reinterpret_cast<uintptr_t>(wUpPtr) |
+          reinterpret_cast<uintptr_t>(xq)) & 15) != 0 ||
+        !mantleCudaQuantBatchMMASupported()) {
+        return cudaErrorNotSupported;
+    }
+    const int qe = launchBatchQuantizeX<WType>(x, xq, xsc, nullptr, nullptr, n, cols, blocksPerRow, reuse, false, stream);
+    if (qe != cudaSuccess) return qe;
+    recordProfileSplit(stream);
+
+    auto dispatch = [&](auto act_tag) -> int {
+        constexpr int kAct = decltype(act_tag)::value;
+        if (n <= 4) {
+            const int e = launchBatchSmallDp4a<WType, kAct>(
+                W_gate, W_up, xq, xsc, y, rows, n, blocksPerRow, stream);
+            if (e != cudaSuccess || outXq == nullptr) return e;
+            return launchBatchQuantizeX<Q4RawWeights>(
+                y, outXq, outXsc, nullptr, nullptr, n, rows, rows >> 5, false, false, stream);
+        }
+        constexpr int OUT_BM = MMA_HL_BM / 2;
+        auto run = [&](auto bn) -> int {
+            constexpr int BN = decltype(bn)::value;
+            static bool carvedOut = false;
+            if (!carvedOut) {
+                (void)cudaFuncSetAttribute(
+                    reinterpret_cast<const void*>(quant_matmul_mma_hilo_kernel<WType, BN, false, kAct>),
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared);
+                carvedOut = true;
+            }
+            dim3 grid(static_cast<unsigned>((static_cast<size_t>(rows) + OUT_BM - 1) / OUT_BM),
+                      static_cast<unsigned>((static_cast<size_t>(n) + BN - 1) / BN));
+            quant_matmul_mma_hilo_kernel<WType, BN, false, kAct><<<grid, MMA_HL_THREADS, 0, stream>>>(
+                W_gate, W_up, xq, xsc, nullptr, nullptr, y, outXq, outXsc, rows, n, cols, blocksPerRow);
+            return static_cast<int>(cudaGetLastError());
+        };
+        switch (tiledSingleBn(n)) {
+            case 32: return run(std::integral_constant<int, 32>{});
+            case MMA_HL_BN: return run(std::integral_constant<int, MMA_HL_BN>{});
+            case 96: return run(std::integral_constant<int, 96>{});
+            case MMA_Q8_BN: return run(std::integral_constant<int, MMA_Q8_BN>{});
+            default: return run(std::integral_constant<int, MMA_Q8_ONE_TILE_ROWS>{});
+        }
+    };
+    if (act == 1) {
+        return dispatch(std::integral_constant<int, 1>{});
+    }
+    return dispatch(std::integral_constant<int, 2>{});
 }
 
 // Single-term fused `y = act(x @ W_gate^T) * (x @ W_up^T)` over packed 4-bit
@@ -3248,9 +3563,6 @@ __host__ int mantleCudaQuantMatVecTableGateUpActBatchMMA(
     int act,
     cudaStream_t stream
 ) {
-    if (format != TABLE_NQ4) {
-        return cudaErrorNotSupported;
-    }
     if (!x || !xq || !xsc || !y || (outXq == nullptr) != (outXsc == nullptr) ||
         !tableBatchArgsValid(qGate, scalesGate, format, group, rows, n, cols, blocksPerRow) ||
         !tableBatchArgsValid(qUp, scalesUp, format, group, rows, n, cols, blocksPerRow)) {
@@ -3258,9 +3570,100 @@ __host__ int mantleCudaQuantMatVecTableGateUpActBatchMMA(
     }
     const int groupsPerRow = (cols + group - 1) / group;
     const int groupShift = __builtin_ctz(group >> 5);
-    return launchBatchGateUpActMMA(Nq4RawWeights{qGate, scalesGate, groupsPerRow, groupShift},
-                                   Nq4RawWeights{qUp, scalesUp, groupsPerRow, groupShift},
-                                   qGate, qUp, x, xq, xsc, y, outXq, outXsc, rows, n, cols, blocksPerRow, act, stream);
+    if (format == TABLE_NQ4) {
+        return launchBatchGateUpActMMA(Nq4RawWeights{qGate, scalesGate, groupsPerRow, groupShift},
+                                       Nq4RawWeights{qUp, scalesUp, groupsPerRow, groupShift},
+                                       qGate, qUp, x, xq, xsc, y, outXq, outXsc, rows, n, cols, blocksPerRow, act, stream);
+    }
+    if (format == TABLE_TC2) {
+        const int blocks64 = (blocksPerRow + 1) >> 1;
+        return launchBatchGateUpActMMAHilo(TcRawWeights<2>{qGate, scalesGate, groupsPerRow, groupShift, blocks64},
+                                           TcRawWeights<2>{qUp, scalesUp, groupsPerRow, groupShift, blocks64},
+                                           qGate, qUp, x, xq, xsc, y, outXq, outXsc, rows, n, cols, blocksPerRow, act, stream);
+    }
+    if (format == TABLE_TC3) {
+        const int blocks64 = (blocksPerRow + 1) >> 1;
+        return launchBatchGateUpActMMAHilo(TcRawWeights<3>{qGate, scalesGate, groupsPerRow, groupShift, blocks64},
+                                           TcRawWeights<3>{qUp, scalesUp, groupsPerRow, groupShift, blocks64},
+                                           qGate, qUp, x, xq, xsc, y, outXq, outXsc, rows, n, cols, blocksPerRow, act, stream);
+    }
+    if (format == TABLE_TQ) {
+        const int supers = (blocksPerRow + 7) >> 3;
+        return launchBatchGateUpActMMAHilo(TqRawWeights{qGate, scalesGate, groupsPerRow, groupShift, supers},
+                                           TqRawWeights{qUp, scalesUp, groupsPerRow, groupShift, supers},
+                                           qGate, qUp, x, xq, xsc, y, outXq, outXsc, rows, n, cols, blocksPerRow, act, stream);
+    }
+    return cudaErrorNotSupported;
+}
+
+static bool aq4GroupValid(int group) {
+    return group >= 32 && (group & (group - 1)) == 0;
+}
+
+__host__ int mantleCudaQuantMatVecAq4BatchMMAHilo(
+    const uint8_t* codes,
+    const uint16_t* scalesF16,
+    const uint16_t* biasF16,
+    int group,
+    int form,
+    const float* x,
+    int8_t* xq,
+    float* xsc,
+    int8_t* xq2,
+    float* xsc2,
+    float* y,
+    int rows,
+    int n,
+    int cols,
+    int blocksPerRow,
+    cudaStream_t stream
+) {
+    if (!codes || !scalesF16 || !biasF16 || !x || !xq || !xsc || !y ||
+        (xq2 == nullptr) != (xsc2 == nullptr) ||
+        rows <= 0 || n <= 0 || cols <= 0 || blocksPerRow <= 0 ||
+        !aq4GroupValid(group) || (form != 0 && form != 1)) {
+        return cudaErrorInvalidValue;
+    }
+    const int groupsPerRow = (cols + group - 1) / group;
+    const int groupShift = __builtin_ctz(group >> 5);
+    const Aq4RawWeights W{codes, scalesF16, biasF16, groupsPerRow, groupShift, form};
+    return launchBatchMMAHilo(W, codes, x, xq, xsc, xq2, xsc2, y, rows, n, cols, blocksPerRow, stream);
+}
+
+__host__ int mantleCudaQuantMatVecAq4GateUpActBatchMMA(
+    const uint8_t* codesGate,
+    const uint16_t* scalesGate,
+    const uint16_t* biasGate,
+    const uint8_t* codesUp,
+    const uint16_t* scalesUp,
+    const uint16_t* biasUp,
+    int group,
+    int form,
+    const float* x,
+    int8_t* xq,
+    float* xsc,
+    float* y,
+    int8_t* outXq,
+    float* outXsc,
+    int rows,
+    int n,
+    int cols,
+    int blocksPerRow,
+    int act,
+    cudaStream_t stream
+) {
+    if (!codesGate || !scalesGate || !biasGate || !codesUp || !scalesUp || !biasUp ||
+        !x || !xq || !xsc || !y || (outXq == nullptr) != (outXsc == nullptr) ||
+        rows <= 0 || n <= 0 || cols <= 0 || blocksPerRow <= 0 ||
+        !aq4GroupValid(group) || (form != 0 && form != 1)) {
+        return cudaErrorInvalidValue;
+    }
+    const int groupsPerRow = (cols + group - 1) / group;
+    const int groupShift = __builtin_ctz(group >> 5);
+    const Aq4RawWeights Wg{codesGate, scalesGate, biasGate, groupsPerRow, groupShift, form};
+    const Aq4RawWeights Wu{codesUp, scalesUp, biasUp, groupsPerRow, groupShift, form};
+    return launchBatchGateUpActMMAHilo(
+        Wg, Wu, codesGate, codesUp, x, xq, xsc, y, outXq, outXsc, rows, n, cols, blocksPerRow, act, stream);
 }
 
 } // extern "C"

@@ -77,10 +77,11 @@ use crate::{
     deltanet_decode_batch_ptrs, deltanet_prefill_batch, deltanet_prefill_chunked,
     deltanet_step_gated_quant_batch_ptrs, hadamard_heads, logit_softcap, qsa_compress_blocks_batch,
     qsa_prep_queries_batch, qsa_update_tail_batch, quant_batch_mma_supported,
-    quant_decode_quantize_x_batch, quant_matvec_cached_batch, quant_matvec_cached_batch_mma_hilo,
-    quant_matvec_k4_batch, quant_matvec_k4_batch_mma_hilo, quant_matvec_k4_gate_up_act_batch_mma,
-    quant_matvec_k6_batch, quant_matvec_k6_batch_mma_hilo, quant_matvec_q4_batch,
-    quant_matvec_q4_batch_mma_hilo, quant_matvec_q4_gate_up_act_batch_mma,
+    quant_decode_quantize_x_batch, quant_matvec_aq4_batch_mma_hilo,
+    quant_matvec_aq4_gate_up_act_batch_mma, quant_matvec_cached_batch,
+    quant_matvec_cached_batch_mma_hilo, quant_matvec_k4_batch, quant_matvec_k4_batch_mma_hilo,
+    quant_matvec_k4_gate_up_act_batch_mma, quant_matvec_k6_batch, quant_matvec_k6_batch_mma_hilo,
+    quant_matvec_q4_batch, quant_matvec_q4_batch_mma_hilo, quant_matvec_q4_gate_up_act_batch_mma,
     quant_matvec_table_batch, quant_matvec_table_batch_mma_hilo,
     quant_matvec_table_gate_up_act_batch_mma, quant_reuse_next, repeat_streams_rows, rmsnorm,
     rmsnorm_gated_heads, rmsnorm_gated_heads_quant_opt, rmsnorm_rows, round_bf16_n, scale_add,
@@ -3650,25 +3651,66 @@ impl<'a> Gemm<'a> {
                     .sub_scales
                     .as_deref()
                     .ok_or_else(|| shape(&weight.name, "aq4 matrix has no bias"))?;
-                if !skip_quantise {
-                    quant_decode_quantize_x_batch(self.cuda, xq, xsc, x, n, cols, blocks_per_row)?;
+                if group >= 32
+                    && group.is_power_of_two()
+                    && self.hilo(
+                        weight,
+                        blocks_per_row,
+                        n,
+                        [primary.address(), xq.address(), xq2.address()],
+                    )
+                {
+                    reuse.held = Some(key);
+                    if skip_quantise {
+                        quant_reuse_next();
+                    }
+                    quant_matvec_aq4_batch_mma_hilo(
+                        self.cuda,
+                        primary,
+                        scales,
+                        bias,
+                        group,
+                        form,
+                        x,
+                        xq,
+                        xsc,
+                        self.residual(xq2),
+                        self.residual(xsc2),
+                        out,
+                        rows,
+                        n,
+                        cols,
+                        blocks_per_row,
+                    )?;
+                } else {
+                    if !skip_quantise {
+                        quant_decode_quantize_x_batch(
+                            self.cuda,
+                            xq,
+                            xsc,
+                            x,
+                            n,
+                            cols,
+                            blocks_per_row,
+                        )?;
+                    }
+                    reuse.held = Some(key);
+                    aq_matvec_batch_raw(
+                        self.cuda,
+                        primary,
+                        scales,
+                        bias,
+                        xq,
+                        xsc,
+                        out,
+                        rows,
+                        n,
+                        blocks_per_row,
+                        cols,
+                        group,
+                        form,
+                    )?;
                 }
-                reuse.held = Some(key);
-                aq_matvec_batch_raw(
-                    self.cuda,
-                    primary,
-                    scales,
-                    bias,
-                    xq,
-                    xsc,
-                    out,
-                    rows,
-                    n,
-                    blocks_per_row,
-                    cols,
-                    group,
-                    form,
-                )?;
             }
             ResidentLayout::RawK4 { blocks_per_row } | ResidentLayout::RawK6 { blocks_per_row } => {
                 let is_k6 = matches!(weight.layout, ResidentLayout::RawK6 { .. });
@@ -3793,8 +3835,8 @@ impl<'a> Gemm<'a> {
                 [up.buffers.primary.address(), xq.address(), xq2.address()],
             ) && ptrs.iter().all(|&p| p.is_multiple_of(4))
         };
-        let begin = |reuse: &mut QuantReuse| {
-            let key = (x.address(), n, cols, false);
+        let begin = |reuse: &mut QuantReuse, wants_rht64: bool| {
+            let key = (x.address(), n, cols, wants_rht64);
             let skip_quantise = std::mem::take(&mut reuse.requested) && reuse.held == Some(key);
             reuse.held = Some(key);
             let range = span!(
@@ -3842,7 +3884,7 @@ impl<'a> Gemm<'a> {
                 {
                     return Ok(false);
                 }
-                let _range = begin(reuse);
+                let _range = begin(reuse, false);
                 let out_q = emit_quant.then_some((&mut *xq2, &mut *xsc2));
                 quant_matvec_k4_gate_up_act_batch_mma(
                     self.cuda,
@@ -3878,7 +3920,7 @@ impl<'a> Gemm<'a> {
                 {
                     return Ok(false);
                 }
-                let _range = begin(reuse);
+                let _range = begin(reuse, false);
                 let out_q = emit_quant.then_some((&mut *xq2, &mut *xsc2));
                 quant_matvec_q4_gate_up_act_batch_mma(
                     self.cuda,
@@ -3902,7 +3944,10 @@ impl<'a> Gemm<'a> {
             (
                 ResidentLayout::RawTable {
                     blocks_per_row: bpr_g,
-                    format: fmt_g @ TableFormat::Nq4 { group },
+                    format:
+                        fmt_g @ (TableFormat::Nq4 { group }
+                        | TableFormat::Tq { group }
+                        | TableFormat::Tc { group, .. }),
                 },
                 ResidentLayout::RawTable {
                     blocks_per_row: bpr_u,
@@ -3911,10 +3956,26 @@ impl<'a> Gemm<'a> {
             ) if bpr_g == bpr_u && fmt_g == fmt_u => {
                 let (sc_g, sc_u) = (scales_of(gate)?, scales_of(up)?);
                 let gpr = cols.div_ceil(group);
-                if !aligned(bpr_g, &[sc_g.address(), sc_u.address()]) || (rows * gpr) >= (1 << 30) {
+                let is_nq4 = matches!(fmt_g, TableFormat::Nq4 { .. });
+                let ptrs_ok = if is_nq4 {
+                    aligned(bpr_g, &[sc_g.address(), sc_u.address()]) && (rows * gpr) < (1 << 30)
+                } else {
+                    self.hilo(
+                        gate,
+                        bpr_g,
+                        n,
+                        [gate.buffers.primary.address(), xq.address(), xq2.address()],
+                    ) && self.hilo(
+                        up,
+                        bpr_g,
+                        n,
+                        [up.buffers.primary.address(), xq.address(), xq2.address()],
+                    )
+                };
+                if !ptrs_ok {
                     return Ok(false);
                 }
-                let _range = begin(reuse);
+                let _range = begin(reuse, fmt_g.wants_rht64());
                 let out_q = emit_quant.then_some((&mut *xq2, &mut *xsc2));
                 quant_matvec_table_gate_up_act_batch_mma(
                     self.cuda,
@@ -3923,6 +3984,68 @@ impl<'a> Gemm<'a> {
                     &up.buffers.primary,
                     sc_u,
                     fmt_g,
+                    x,
+                    xq,
+                    xsc,
+                    out,
+                    out_q,
+                    rows,
+                    n,
+                    cols,
+                    bpr_g,
+                    act,
+                )?;
+                true
+            }
+            (
+                ResidentLayout::RawAq4 {
+                    blocks_per_row: bpr_g,
+                    group: grp_g,
+                    form: form_g,
+                },
+                ResidentLayout::RawAq4 {
+                    blocks_per_row: bpr_u,
+                    group: grp_u,
+                    form: form_u,
+                },
+            ) if bpr_g == bpr_u
+                && grp_g == grp_u
+                && form_g == form_u
+                && grp_g >= 32
+                && grp_g.is_power_of_two() =>
+            {
+                let (sc_g, sc_u) = (scales_of(gate)?, scales_of(up)?);
+                let (Some(bi_g), Some(bi_u)) = (
+                    gate.buffers.sub_scales.as_deref(),
+                    up.buffers.sub_scales.as_deref(),
+                ) else {
+                    return Ok(false);
+                };
+                if !self.hilo(
+                    gate,
+                    bpr_g,
+                    n,
+                    [gate.buffers.primary.address(), xq.address(), xq2.address()],
+                ) || !self.hilo(
+                    up,
+                    bpr_g,
+                    n,
+                    [up.buffers.primary.address(), xq.address(), xq2.address()],
+                ) {
+                    return Ok(false);
+                }
+                let _range = begin(reuse, false);
+                let out_q = emit_quant.then_some((&mut *xq2, &mut *xsc2));
+                quant_matvec_aq4_gate_up_act_batch_mma(
+                    self.cuda,
+                    &gate.buffers.primary,
+                    sc_g,
+                    bi_g,
+                    &up.buffers.primary,
+                    sc_u,
+                    bi_u,
+                    grp_g,
+                    form_g,
                     x,
                     xq,
                     xsc,
