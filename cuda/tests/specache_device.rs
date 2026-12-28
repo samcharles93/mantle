@@ -1119,7 +1119,7 @@ fn qsa_specache_prefill_decode_reset_rewind_parity() {
     let budget = 32;
     let compress_ratio = 8;
 
-    for kv_type in [DeviceKvType::F16, DeviceKvType::Q8] {
+    for kv_type in [DeviceKvType::F16, DeviceKvType::Q8, DeviceKvType::Fp4] {
         let sc_opts = DeviceOptions {
             max_context: max_ctx,
             kv_type,
@@ -1181,7 +1181,7 @@ fn qsa_specache_prefill_decode_reset_rewind_parity() {
         let tol = match kv_type {
             DeviceKvType::F16 => 1e-4,
             DeviceKvType::Q8 => 5e-3,
-            DeviceKvType::Fp4 => unreachable!("SpeCache rejects FP4 KV"),
+            DeviceKvType::Fp4 => 5e-3,
         };
 
         // 1. Sparse prefill (45 > (32/8 + 1)*8 - 1 = 39) + 20 decode steps.
@@ -1246,6 +1246,181 @@ fn qsa_specache_prefill_decode_reset_rewind_parity() {
             assert!(
                 abs < tol,
                 "QSA {kv_type:?} post-reset step {i} parity failed: abs={abs:.3e}, rel={rel:.3e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fp4_specache_prefill_decode_beyond_window_and_rewind() {
+    let Ok(_) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+
+    let vocab = 128;
+    let max_ctx = 192;
+
+    // 1. Short prompt -> lazy calibration crossing sinks+recent -> beyond-window decode -> rewind.
+    for (head_dim, bits) in [
+        (32, SpecacheProxyBits::OneBit),
+        (128, SpecacheProxyBits::TwoBit),
+    ] {
+        let hidden = head_dim * 2;
+        let ffn = hidden * 2;
+        let n_head = 4;
+        let kv_heads = 2;
+
+        let sc_opts = DeviceOptions {
+            max_context: max_ctx,
+            kv_type: DeviceKvType::Fp4,
+            specache: Some(DeviceSpecacheOptions {
+                top_k: 24,
+                sinks: 4,
+                recent: 12,
+                hot_cache_slots: 32,
+                bits,
+                calibrate_channels: true,
+            }),
+            ..DeviceOptions::default()
+        };
+        let dense_opts = DeviceOptions {
+            max_context: max_ctx,
+            kv_type: DeviceKvType::Fp4,
+            ..DeviceOptions::default()
+        };
+
+        let mut sc = DeviceModel::from_instance(
+            Cuda::new().expect("cuda"),
+            synthetic_gqa_instance(
+                2, hidden, ffn, n_head, kv_heads, head_dim, vocab, max_ctx, false,
+            ),
+            &sc_opts,
+        )
+        .expect("FP4 SpeCache load");
+        let mut dense = DeviceModel::from_instance(
+            Cuda::new().expect("cuda"),
+            synthetic_gqa_instance(
+                2, hidden, ffn, n_head, kv_heads, head_dim, vocab, max_ctx, false,
+            ),
+            &dense_opts,
+        )
+        .expect("FP4 dense load");
+
+        // Short prompt (< sinks + recent = 16) so initial prefill and early decode
+        // are exact and crossing 16 triggers lazy calibration via HostKvPage::Fp4::dequantize_keys_f32.
+        // Dense FP4 tiled prefill uses Tensor Core F16 MMA for head_dim >= 64,
+        // which can flip a 4-bit FP4 quantization boundary on layer 1 (~2e-2).
+        // Compare against serial dense FP4 decode (exact F32 attention) to verify
+        // tight parity on both short and multi-chunk prefill.
+        let serial_prefill = |m: &mut DeviceModel, toks: &[u32]| {
+            let mut last = Vec::new();
+            for &tok in toks {
+                last = m.forward_token(tok).expect("dense serial token");
+            }
+            last
+        };
+        let short_prompt = make_tokens(17, 10, vocab);
+        let d_pf = serial_prefill(&mut dense, &short_prompt);
+        let s_pf = sc.prefill(&short_prompt).expect("sc fp4 prefill");
+        let (pf_abs, _) = rel_err(&s_pf, &d_pf);
+        assert!(
+            pf_abs < 1e-4,
+            "FP4 head_dim={head_dim} short prefill parity failed: abs={pf_abs:.3e}"
+        );
+
+        // Decode 6 tokens within sinks+recent window (exact match vs dense FP4).
+        let in_win = make_tokens(101, 6, vocab);
+        for (i, &tok) in in_win.iter().enumerate() {
+            let d = dense.forward_token(tok).expect("dense in-window");
+            let s = sc.forward_token(tok).expect("sc in-window");
+            let (abs, _) = rel_err(&s, &d);
+            assert!(
+                abs < 1e-4,
+                "FP4 head_dim={head_dim} in-window step {i} parity failed: abs={abs:.3e}"
+            );
+        }
+
+        // Phase 1: decode 20 tokens past sinks+recent (pos 16..36, middle_len <= top_k=24)
+        // so lazy calibration via HostKvPage::Fp4::dequantize_keys_f32, proxy scoring,
+        // and host miss scatter all run while still attending every token -> exact match!
+        let full_middle = make_tokens(201, 20, vocab);
+        for (i, &tok) in full_middle.iter().enumerate() {
+            let d = dense.forward_token(tok).expect("dense full-middle");
+            let s = sc.forward_token(tok).expect("sc full-middle");
+            let (abs, _) = rel_err(&s, &d);
+            assert!(
+                abs < 1e-4,
+                "FP4 head_dim={head_dim} full-middle step {i} parity failed: abs={abs:.3e}"
+            );
+        }
+
+        // Phase 2: decode 20 more tokens so middle_len > top_k=24 and hot_cache_slots=32,
+        // exercising sparse proxy selection and CLOCK eviction.
+        let sparse_beyond = make_tokens(251, 20, vocab);
+        let mut max_rel_beyond = 0.0f32;
+        for &tok in &sparse_beyond {
+            let d = dense.forward_token(tok).expect("dense beyond");
+            let s = sc.forward_token(tok).expect("sc beyond");
+            let (_, rel) = rel_err(&s, &d);
+            max_rel_beyond = max_rel_beyond.max(rel);
+        }
+        let stats = sc.specache_stats().expect("fp4 specache stats");
+        assert!(
+            stats.proxy_steps > 0,
+            "FP4 head_dim={head_dim}: expected proxy_steps > 0"
+        );
+        assert!(
+            stats.lru_hits > 0 && stats.lru_misses > 0,
+            "FP4 head_dim={head_dim}: expected both LRU hits and misses, got {stats:?}"
+        );
+        assert!(
+            stats.host_kv_bytes_allocated > 0,
+            "FP4 head_dim={head_dim}: expected host KV allocation"
+        );
+        assert!(
+            max_rel_beyond < 0.30,
+            "FP4 head_dim={head_dim} {bits:?} beyond-window rel err too high: {max_rel_beyond:.3e}"
+        );
+
+        // Multi-chunk prefill (2 chunks -> exercises mirror_prefill_kv_to_host +
+        // double-buffered run_specache_prefill_dense_tiles) + rewind parity.
+        dense.reset().expect("dense reset");
+        sc.reset().expect("sc reset");
+        let chunk1 = make_tokens(301, 24, vocab);
+        let chunk2 = make_tokens(401, 24, vocab);
+        let d_c1 = serial_prefill(&mut dense, &chunk1);
+        let s_c1 = sc.prefill(&chunk1).expect("sc c1");
+        let (c1_abs, _) = rel_err(&s_c1, &d_c1);
+        assert!(
+            c1_abs < 1e-4,
+            "FP4 head_dim={head_dim} chunk1 parity failed: abs={c1_abs:.3e}"
+        );
+
+        let d_c2 = serial_prefill(&mut dense, &chunk2);
+        let s_c2 = sc.prefill(&chunk2).expect("sc c2");
+        let (c2_abs, _) = rel_err(&s_c2, &d_c2);
+        assert!(
+            c2_abs < 1e-4,
+            "FP4 head_dim={head_dim} multi-tile chunk2 parity failed: abs={c2_abs:.3e}"
+        );
+
+        sc.checkpoint().expect("sc ckpt");
+        let branch_a = make_tokens(501, 10, vocab);
+        let mut orig_logits = Vec::with_capacity(branch_a.len());
+        for &tok in &branch_a {
+            orig_logits.push(sc.forward_token(tok).expect("sc branch_a"));
+        }
+        assert!(sc.rewind(chunk1.len() + chunk2.len()), "sc rewind");
+
+        // Replaying the same tokens from the checkpoint must reproduce exact logits.
+        for (i, (&tok, want)) in branch_a.iter().zip(&orig_logits).enumerate() {
+            let got = sc.forward_token(tok).expect("sc replay");
+            let (abs, _) = rel_err(&got, want);
+            assert!(
+                abs < 1e-5,
+                "FP4 head_dim={head_dim} post-rewind replay step {i} diff too high: {abs:.3e}"
             );
         }
     }

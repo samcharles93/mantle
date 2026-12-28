@@ -81,9 +81,6 @@ pub(super) fn validate_supported_with(
     let config = &instance.config;
     let is_block = looped::is_block_residual_model(instance);
     if let Some(sc) = specache {
-        if kv_type == DeviceKvType::Fp4 {
-            return Err(unsupported("SpeCache does not support FP4 KV cache"));
-        }
         if is_block {
             return Err(unsupported(
                 "SpeCache does not support looped or block-residual models",

@@ -14,8 +14,8 @@ use crate::{
     SpecacheProxyBits, StreamEvent, specache_append_kv, specache_append_kv_with_mirror,
     specache_attend_gathered, specache_calib_stats, specache_prefill_tile_merge,
     specache_quantize_keys, specache_scatter_misses, specache_score_proxy_topk,
-    specache_score_scratch_bytes, store_kv_f16_rows, store_kv_pairs_f16,
-    store_kv_pairs_q8_row_broadcast, store_kv_q8_rows,
+    specache_score_scratch_bytes, store_kv_f16_rows, store_kv_fp4_rows, store_kv_pairs_f16,
+    store_kv_pairs_fp4, store_kv_pairs_q8_row_broadcast, store_kv_q8_rows,
 };
 
 /// Tokens per lazily allocated Tier-1 host RAM KV page.
@@ -57,6 +57,49 @@ fn round_specache_buf(bytes: usize, granule: usize) -> Option<usize> {
     }
 }
 
+const fn scale_blocks_per_elems(kv_type: DeviceKvType, elems: usize) -> usize {
+    match kv_type {
+        DeviceKvType::Fp4 => elems / 16,
+        DeviceKvType::F16 | DeviceKvType::Q8 => elems / 32,
+    }
+}
+
+fn fp4_e4m3_to_f32(s: u8) -> f32 {
+    f32::from_bits(((s & 0x7F) as u32) << 20) * f32::from_bits(0x7B80_0000)
+}
+
+fn fp4_hadamard_sign(i: usize) -> f32 {
+    let mut x = (i as u32)
+        .wrapping_mul(0x9E37_79B1)
+        .wrapping_add(0x85EB_CA77);
+    x ^= x >> 16;
+    x = x.wrapping_mul(0xC2B2_AE3D);
+    if (x & 1) != 0 { -1.0 } else { 1.0 }
+}
+
+fn fp4_inverse_hadamard_head(head: &mut [f32]) {
+    let d = head.len();
+    debug_assert!(d.is_power_of_two());
+    let mut s = 1usize;
+    while s < d {
+        let mut i = 0usize;
+        while i < d {
+            for j in 0..s {
+                let a = head[i + j];
+                let b = head[i + j + s];
+                head[i + j] = a + b;
+                head[i + j + s] = a - b;
+            }
+            i += s << 1;
+        }
+        s <<= 1;
+    }
+    let inv_sqrt_d = 1.0f32 / (d as f32).sqrt();
+    for (i, v) in head.iter_mut().enumerate() {
+        *v = *v * inv_sqrt_d * fp4_hadamard_sign(i);
+    }
+}
+
 fn exact_kv_buf_sizes(kv_type: DeviceKvType, rows: usize, width: usize) -> Option<[usize; 4]> {
     let elems = rows.checked_mul(width)?;
     match kv_type {
@@ -69,7 +112,11 @@ fn exact_kv_buf_sizes(kv_type: DeviceKvType, rows: usize, width: usize) -> Optio
             let scales = rows.checked_mul(blocks)?.checked_mul(4)?;
             Some([elems, scales, elems, scales])
         }
-        DeviceKvType::Fp4 => None,
+        DeviceKvType::Fp4 => {
+            let packed = rows.checked_mul(width / 2)?;
+            let scales = rows.checked_mul(width / 16)?;
+            Some([packed, scales, packed, scales])
+        }
     }
 }
 
@@ -287,6 +334,12 @@ enum ExactKvDev {
         v: DeviceBuffer,
         v_scales: DeviceBuffer,
     },
+    Fp4 {
+        k: DeviceBuffer,
+        k_scales: DeviceBuffer,
+        v: DeviceBuffer,
+        v_scales: DeviceBuffer,
+    },
 }
 
 impl ExactKvDev {
@@ -321,7 +374,23 @@ impl ExactKvDev {
                 }
             }
             DeviceKvType::Fp4 => {
-                return Err(unsupported("SpeCache does not support FP4 KV cache"));
+                if !width.is_multiple_of(16) {
+                    return Err(unsupported(format!(
+                        "FP4 SpeCache requires width ({width}) to be a multiple of 16"
+                    )));
+                }
+                let packed_bytes = rows
+                    .checked_mul(width / 2)
+                    .ok_or_else(|| shape("specache kv", "FP4 packed size overflows usize"))?;
+                let scale_bytes = rows
+                    .checked_mul(width / 16)
+                    .ok_or_else(|| shape("specache kv", "FP4 scale size overflows usize"))?;
+                Self::Fp4 {
+                    k: cuda.alloc_u8(packed_bytes)?,
+                    k_scales: cuda.alloc_u8(scale_bytes)?,
+                    v: cuda.alloc_u8(packed_bytes)?,
+                    v_scales: cuda.alloc_u8(scale_bytes)?,
+                }
             }
         })
     }
@@ -330,6 +399,12 @@ impl ExactKvDev {
         match self {
             Self::F16 { k, v } => k.byte_len() + v.byte_len(),
             Self::Q8 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+            }
+            | Self::Fp4 {
                 k,
                 k_scales,
                 v,
@@ -352,6 +427,17 @@ impl ExactKvDev {
                 v_q8: v,
                 v_scales,
             },
+            Self::Fp4 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+            } => SpecacheKvCache::Fp4 {
+                k_fp4: k,
+                k_scales,
+                v_fp4: v,
+                v_scales,
+            },
         }
     }
 
@@ -369,6 +455,17 @@ impl ExactKvDev {
                 v_q8: v,
                 v_scales,
             },
+            Self::Fp4 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+            } => SpecacheKvCacheMut::Fp4 {
+                k_fp4: k,
+                k_scales,
+                v_fp4: v,
+                v_scales,
+            },
         }
     }
 }
@@ -379,6 +476,12 @@ enum ExactKvPinned {
         v: PinnedBuffer,
     },
     Q8 {
+        k: PinnedBuffer,
+        k_scales: PinnedBuffer,
+        v: PinnedBuffer,
+        v_scales: PinnedBuffer,
+    },
+    Fp4 {
         k: PinnedBuffer,
         k_scales: PinnedBuffer,
         v: PinnedBuffer,
@@ -418,7 +521,18 @@ impl ExactKvPinned {
                 }
             }
             DeviceKvType::Fp4 => {
-                return Err(unsupported("SpeCache does not support FP4 KV cache"));
+                let packed_bytes = rows
+                    .checked_mul(width / 2)
+                    .ok_or_else(|| shape("specache pinned", "FP4 packed size overflows usize"))?;
+                let scale_bytes = rows
+                    .checked_mul(width / 16)
+                    .ok_or_else(|| shape("specache pinned", "FP4 scale size overflows usize"))?;
+                Self::Fp4 {
+                    k: cuda.alloc_pinned_bytes(packed_bytes)?,
+                    k_scales: cuda.alloc_pinned_bytes(scale_bytes)?,
+                    v: cuda.alloc_pinned_bytes(packed_bytes)?,
+                    v_scales: cuda.alloc_pinned_bytes(scale_bytes)?,
+                }
             }
         })
     }
@@ -458,7 +572,31 @@ impl ExactKvPinned {
                 dvs.upload_f32_from_pinned_at(cuda, 0, pvs, 0, scale_elems)?;
                 Ok(elems * 2 + scale_elems * 8)
             }
-            _ => Err(shape("specache transfer", "F16/Q8 staging dtype mismatch")),
+            (
+                Self::Fp4 {
+                    k: pk,
+                    k_scales: pks,
+                    v: pv,
+                    v_scales: pvs,
+                },
+                ExactKvDev::Fp4 {
+                    k: dk,
+                    k_scales: dks,
+                    v: dv,
+                    v_scales: dvs,
+                },
+            ) => {
+                let packed_bytes = elems / 2;
+                dk.upload_bytes_from_pinned_at(cuda, 0, pk, 0, packed_bytes)?;
+                dks.upload_bytes_from_pinned_at(cuda, 0, pks, 0, scale_elems)?;
+                dv.upload_bytes_from_pinned_at(cuda, 0, pv, 0, packed_bytes)?;
+                dvs.upload_bytes_from_pinned_at(cuda, 0, pvs, 0, scale_elems)?;
+                Ok(packed_bytes * 2 + scale_elems * 2)
+            }
+            _ => Err(shape(
+                "specache transfer",
+                "F16/Q8/FP4 staging dtype mismatch",
+            )),
         }
     }
 
@@ -514,7 +652,57 @@ impl ExactKvPinned {
                 )?;
                 Ok(())
             }
-            _ => Err(shape("specache transfer", "F16/Q8 staging dtype mismatch")),
+            (
+                Self::Fp4 {
+                    k: pk,
+                    k_scales: pks,
+                    v: pv,
+                    v_scales: pvs,
+                },
+                ExactKvDev::Fp4 {
+                    k: dk,
+                    k_scales: dks,
+                    v: dv,
+                    v_scales: dvs,
+                },
+            ) => {
+                let dev_byte_off = dev_elem_off / 2;
+                let pin_byte_off = pin_elem_off / 2;
+                let packed_bytes = elems / 2;
+                dk.download_bytes_into_pinned_at(
+                    cuda,
+                    dev_byte_off,
+                    pk,
+                    pin_byte_off,
+                    packed_bytes,
+                )?;
+                dks.download_bytes_into_pinned_at(
+                    cuda,
+                    dev_scale_off,
+                    pks,
+                    pin_scale_off,
+                    scale_elems,
+                )?;
+                dv.download_bytes_into_pinned_at(
+                    cuda,
+                    dev_byte_off,
+                    pv,
+                    pin_byte_off,
+                    packed_bytes,
+                )?;
+                dvs.download_bytes_into_pinned_at(
+                    cuda,
+                    dev_scale_off,
+                    pvs,
+                    pin_scale_off,
+                    scale_elems,
+                )?;
+                Ok(())
+            }
+            _ => Err(shape(
+                "specache transfer",
+                "F16/Q8/FP4 staging dtype mismatch",
+            )),
         }
     }
 }
@@ -533,6 +721,12 @@ enum HostKvPage {
         k_scales: Vec<f32>,
         v: Vec<i8>,
         v_scales: Vec<f32>,
+    },
+    Fp4 {
+        k: Vec<u8>,
+        k_scales: Vec<u8>,
+        v: Vec<u8>,
+        v_scales: Vec<u8>,
     },
 }
 
@@ -559,13 +753,26 @@ impl HostKvPage {
                     elems * 2 + scale_elems * 8,
                 )
             }
-            DeviceKvType::Fp4 => unreachable!("SpeCache rejects FP4 in validate_supported_with"),
+            DeviceKvType::Fp4 => {
+                let packed_bytes = PAGE_TOKENS * (kv_stride / 2);
+                let scale_bytes = PAGE_TOKENS * (kv_stride / 16);
+                (
+                    Self::Fp4 {
+                        k: vec![0u8; packed_bytes],
+                        k_scales: vec![0u8; scale_bytes],
+                        v: vec![0u8; packed_bytes],
+                        v_scales: vec![0u8; scale_bytes],
+                    },
+                    packed_bytes * 2 + scale_bytes * 2,
+                )
+            }
         }
     }
 }
 
 struct PagedHostKv {
     kv_type: DeviceKvType,
+    kv_heads: usize,
     head_dim: usize,
     kv_stride: usize,
     head_blocks: usize,
@@ -578,13 +785,16 @@ struct PagedHostKv {
 impl PagedHostKv {
     fn new(kv_type: DeviceKvType, kv_heads: usize, head_dim: usize, max_context: usize) -> Self {
         let kv_stride = kv_heads * head_dim;
+        let head_blocks = scale_blocks_per_elems(kv_type, head_dim);
+        let blocks_per_row = kv_heads * head_blocks;
         let num_pages = max_context.div_ceil(PAGE_TOKENS).max(1);
         Self {
             kv_type,
+            kv_heads,
             head_dim,
             kv_stride,
-            head_blocks: head_dim / 32,
-            blocks_per_row: kv_stride / 32,
+            head_blocks,
+            blocks_per_row,
             max_context,
             pages: (0..num_pages).map(|_| None).collect(),
             allocated_bytes: 0,
@@ -595,7 +805,7 @@ impl PagedHostKv {
         match self.kv_type {
             DeviceKvType::F16 => self.max_context * self.kv_stride * 4,
             DeviceKvType::Q8 => self.max_context * (self.kv_stride * 2 + self.blocks_per_row * 8),
-            DeviceKvType::Fp4 => unreachable!("SpeCache rejects FP4 in validate_supported_with"),
+            DeviceKvType::Fp4 => self.max_context * (self.kv_stride + self.blocks_per_row * 2),
         }
     }
 
@@ -660,6 +870,32 @@ impl PagedHostKv {
                         .copy_from_slice(&sv.as_i8_slice()[src_e..src_e + elem_len]);
                     dvs[dst_s..dst_s + scale_len]
                         .copy_from_slice(&svs.as_slice()[src_s..src_s + scale_len]);
+                }
+                (
+                    HostKvPage::Fp4 {
+                        k: dk,
+                        k_scales: dks,
+                        v: dv,
+                        v_scales: dvs,
+                    },
+                    ExactKvPinned::Fp4 {
+                        k: sk,
+                        k_scales: sks,
+                        v: sv,
+                        v_scales: svs,
+                    },
+                ) => {
+                    let dst_b = dst_e / 2;
+                    let src_b = src_e / 2;
+                    let byte_len = elem_len / 2;
+                    dk[dst_b..dst_b + byte_len]
+                        .copy_from_slice(&sk.as_u8_slice()[src_b..src_b + byte_len]);
+                    dks[dst_s..dst_s + scale_len]
+                        .copy_from_slice(&sks.as_u8_slice()[src_s..src_s + scale_len]);
+                    dv[dst_b..dst_b + byte_len]
+                        .copy_from_slice(&sv.as_u8_slice()[src_b..src_b + byte_len]);
+                    dvs[dst_s..dst_s + scale_len]
+                        .copy_from_slice(&svs.as_u8_slice()[src_s..src_s + scale_len]);
                 }
                 _ => {
                     return Err(shape(
@@ -727,6 +963,32 @@ impl PagedHostKv {
                     dv.as_i8_mut_slice()[dst_e..dst_e + elem_len]
                         .copy_from_slice(&sv[src_e..src_e + elem_len]);
                     dvs.as_mut_slice()[dst_s..dst_s + scale_len]
+                        .copy_from_slice(&svs[src_s..src_s + scale_len]);
+                }
+                (
+                    HostKvPage::Fp4 {
+                        k: sk,
+                        k_scales: sks,
+                        v: sv,
+                        v_scales: svs,
+                    },
+                    ExactKvPinned::Fp4 {
+                        k: dk,
+                        k_scales: dks,
+                        v: dv,
+                        v_scales: dvs,
+                    },
+                ) => {
+                    let dst_b = dst_e / 2;
+                    let src_b = src_e / 2;
+                    let byte_len = elem_len / 2;
+                    dk.as_u8_mut_slice()[dst_b..dst_b + byte_len]
+                        .copy_from_slice(&sk[src_b..src_b + byte_len]);
+                    dks.as_u8_mut_slice()[dst_s..dst_s + scale_len]
+                        .copy_from_slice(&sks[src_s..src_s + scale_len]);
+                    dv.as_u8_mut_slice()[dst_b..dst_b + byte_len]
+                        .copy_from_slice(&sv[src_b..src_b + byte_len]);
+                    dvs.as_u8_mut_slice()[dst_s..dst_s + scale_len]
                         .copy_from_slice(&svs[src_s..src_s + scale_len]);
                 }
                 _ => {
@@ -805,6 +1067,43 @@ impl PagedHostKv {
                     dvs_s[dst_s..dst_s + hb].copy_from_slice(&svs[src_s..src_s + hb]);
                 }
             }
+            ExactKvPinned::Fp4 {
+                k: dk,
+                k_scales: dks,
+                v: dv,
+                v_scales: dvs,
+            } => {
+                let dk_s = dk.as_u8_mut_slice();
+                let dks_s = dks.as_u8_mut_slice();
+                let dv_s = dv.as_u8_mut_slice();
+                let dvs_s = dvs.as_u8_mut_slice();
+                let hd_bytes = hd / 2;
+                let row_bytes = self.kv_stride / 2;
+                for (m, &(kv_h, _, pos)) in entries.iter().enumerate() {
+                    let page_idx = pos / PAGE_TOKENS;
+                    let row = pos % PAGE_TOKENS;
+                    let Some(HostKvPage::Fp4 {
+                        k: sk,
+                        k_scales: sks,
+                        v: sv,
+                        v_scales: svs,
+                    }) = self.pages[page_idx].as_ref()
+                    else {
+                        return Err(shape(
+                            "specache host kv",
+                            format!("missing FP4 page {page_idx} for pos {pos}"),
+                        ));
+                    };
+                    let src_b = row * row_bytes + kv_h * hd_bytes;
+                    let src_s = row * self.blocks_per_row + kv_h * hb;
+                    let dst_b = m * hd_bytes;
+                    let dst_s = m * hb;
+                    dk_s[dst_b..dst_b + hd_bytes].copy_from_slice(&sk[src_b..src_b + hd_bytes]);
+                    dks_s[dst_s..dst_s + hb].copy_from_slice(&sks[src_s..src_s + hb]);
+                    dv_s[dst_b..dst_b + hd_bytes].copy_from_slice(&sv[src_b..src_b + hd_bytes]);
+                    dvs_s[dst_s..dst_s + hb].copy_from_slice(&svs[src_s..src_s + hb]);
+                }
+            }
         }
         Ok(())
     }
@@ -859,6 +1158,30 @@ impl PagedHostKv {
                         for j in 0..32 {
                             dst[base + j] = (q_row[base + j] as f32) * scale;
                         }
+                    }
+                }
+                HostKvPage::Fp4 { k, k_scales, .. } => {
+                    const E2M1_LUT: [f32; 16] = [
+                        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0,
+                        -4.0, -6.0,
+                    ];
+                    let row_bytes = stride / 2;
+                    let q_row = &k[row * row_bytes..(row + 1) * row_bytes];
+                    let s_row =
+                        &k_scales[row * self.blocks_per_row..(row + 1) * self.blocks_per_row];
+                    for (blk, &scale_u8) in s_row.iter().enumerate() {
+                        let scale = fp4_e4m3_to_f32(scale_u8);
+                        let elem_base = blk * 16;
+                        let byte_base = blk * 8;
+                        for j in 0..8 {
+                            let b = q_row[byte_base + j];
+                            dst[elem_base + 2 * j] = E2M1_LUT[(b & 0x0F) as usize] * scale;
+                            dst[elem_base + 2 * j + 1] = E2M1_LUT[(b >> 4) as usize] * scale;
+                        }
+                    }
+                    for h in 0..self.kv_heads {
+                        let hd = self.head_dim;
+                        fp4_inverse_hadamard_head(&mut dst[h * hd..(h + 1) * hd]);
                     }
                 }
             }
@@ -1124,12 +1447,14 @@ impl SpecacheLayer {
             .map(|_| HeadHotCache::new(max_context, hot_slots))
             .collect();
 
+        let head_blocks = scale_blocks_per_elems(kv_type, head_dim);
+        let blocks_per_row = kv_heads * head_blocks;
         Ok(Self {
             kv_heads,
             head_dim,
             kv_stride,
-            head_blocks: head_dim / 32,
-            blocks_per_row: kv_stride / 32,
+            head_blocks,
+            blocks_per_row,
             sinks,
             recent,
             total_slots,
@@ -1485,7 +1810,7 @@ impl SpecacheShared {
             max_slot_stride,
             max_miss_rows,
             max_kv_stride: dims.max_kv_stride,
-            max_blocks_per_row: dims.max_kv_stride / 32,
+            max_blocks_per_row: scale_blocks_per_elems(kv_type, dims.max_kv_stride),
             score_scratch,
             dev_topk_pos,
             dev_slot_table,
@@ -1779,6 +2104,31 @@ impl SpecacheLayer {
                     self.blocks_per_row,
                 )?;
             }
+            ExactKvDev::Fp4 {
+                k,
+                k_scales,
+                v,
+                v_scales,
+            } => {
+                let mut k_row = k.view(row_off / 2, kv_stride / 2)?;
+                let mut ks_row = k_scales.view(scale_off, self.blocks_per_row)?;
+                let mut v_row = v.view(row_off / 2, kv_stride / 2)?;
+                let mut vs_row = v_scales.view(scale_off, self.blocks_per_row)?;
+                store_kv_pairs_fp4(
+                    cuda,
+                    &mut k_row,
+                    &mut ks_row,
+                    &mut v_row,
+                    &mut vs_row,
+                    k_normed,
+                    v_source,
+                    None,
+                    0,
+                    self.kv_heads,
+                    self.head_dim,
+                    kv_stride,
+                )?;
+            }
         }
         shared.d2h_pinned.download_from_dev_at(
             cuda,
@@ -1950,6 +2300,8 @@ impl SpecacheLayer {
                 v,
                 off,
                 take,
+                self.kv_heads,
+                self.head_dim,
                 kv_stride,
                 blocks_per_row,
             )?;
@@ -2003,8 +2355,15 @@ pub(super) fn run_specache_decode_attention(
         //    whenever `head_dim % 32 == 0`), avoiding double conversion of
         //    `(k_normed, v_source)`.
         let write_slot = layer.slot_for_pos(pos);
-        let can_fuse_mirror = matches!(shared.d2h_dev, ExactKvDev::F16 { .. })
-            || (head_dim.is_multiple_of(32) && layer.blocks_per_row == kv_heads * (head_dim / 32));
+        let can_fuse_mirror = match &shared.d2h_dev {
+            ExactKvDev::F16 { .. } => true,
+            ExactKvDev::Q8 { .. } => {
+                head_dim.is_multiple_of(32) && layer.blocks_per_row == kv_heads * (head_dim / 32)
+            }
+            ExactKvDev::Fp4 { .. } => {
+                head_dim.is_multiple_of(16) && layer.blocks_per_row == kv_heads * (head_dim / 16)
+            }
+        };
         if can_fuse_mirror {
             let row_off = layer.layer_id * shared.max_kv_stride;
             let scale_off = layer.layer_id * shared.max_blocks_per_row;
@@ -2047,6 +2406,34 @@ pub(super) fn run_specache_decode_attention(
                             k_q8: &mut k_row,
                             k_scales: &mut ks_row,
                             v_q8: &mut v_row,
+                            v_scales: &mut vs_row,
+                        }),
+                        None,
+                        write_slot,
+                        kv_heads,
+                        layer.total_slots,
+                        head_dim,
+                    )?;
+                }
+                ExactKvDev::Fp4 {
+                    k,
+                    k_scales,
+                    v,
+                    v_scales,
+                } => {
+                    let mut k_row = k.view(row_off / 2, layer.kv_stride / 2)?;
+                    let mut ks_row = k_scales.view(scale_off, layer.blocks_per_row)?;
+                    let mut v_row = v.view(row_off / 2, layer.kv_stride / 2)?;
+                    let mut vs_row = v_scales.view(scale_off, layer.blocks_per_row)?;
+                    specache_append_kv_with_mirror(
+                        cuda,
+                        k_normed,
+                        v_source,
+                        layer.exact_cache.as_view_mut(),
+                        Some(SpecacheKvCacheMut::Fp4 {
+                            k_fp4: &mut k_row,
+                            k_scales: &mut ks_row,
+                            v_fp4: &mut v_row,
                             v_scales: &mut vs_row,
                         }),
                         None,
@@ -2247,7 +2634,7 @@ pub(super) fn run_specache_decode_attention(
 // ---------------------------------------------------------------------------
 
 /// Converts `take` rows of `(k_normed, v)` starting at row offset `row_off`
-/// into `tile` (token-major `[take, kv_stride]`, F16 or Q8).
+/// into `tile` (token-major `[take, kv_stride]`, F16, Q8, or FP4).
 #[allow(clippy::too_many_arguments)]
 fn convert_chunk_to_tile(
     cuda: &Cuda,
@@ -2256,6 +2643,8 @@ fn convert_chunk_to_tile(
     v: &DeviceBuffer,
     row_off: usize,
     take: usize,
+    kv_heads: usize,
+    head_dim: usize,
     kv_stride: usize,
     blocks_per_row: usize,
 ) -> Result<(), DeviceError> {
@@ -2285,6 +2674,17 @@ fn convert_chunk_to_tile(
                 kv_stride,
                 blocks_per_row,
                 take,
+            )?;
+        }
+        ExactKvDev::Fp4 {
+            k,
+            k_scales,
+            v: dv,
+            v_scales,
+        } => {
+            store_kv_fp4_rows(
+                cuda, k, k_scales, dv, v_scales, &k_view, &v_view, 0, 0, take, kv_heads, head_dim,
+                kv_stride, take,
             )?;
         }
     }
@@ -2462,6 +2862,8 @@ pub(super) fn run_specache_prefill_attention(
             v,
             0,
             n,
+            kv_heads,
+            head_dim,
             kv_stride,
             blocks_per_row,
         )?;

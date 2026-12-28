@@ -49,8 +49,8 @@ impl SpecacheProxyBits {
     }
 }
 
-/// Read-only view of an exact F16 or Q8 KV buffer pair (head-major cache or
-/// contiguous staging / prefill tile).
+/// Read-only view of an exact F16, Q8, or FP4 KV buffer pair (head-major cache
+/// or contiguous staging / prefill tile).
 pub enum SpecacheKvCache<'a> {
     /// Half-precision K and V buffers (`DType::F16`).
     F16 {
@@ -64,9 +64,17 @@ pub enum SpecacheKvCache<'a> {
         v_q8: &'a DeviceBuffer,
         v_scales: &'a DeviceBuffer,
     },
+    /// Hadamard-rotated FP4 (E2M1) packed nibble buffers (`DType::U8`) plus
+    /// per-16 OCP FP8 E4M3 scale buffers (`DType::U8`).
+    Fp4 {
+        k_fp4: &'a DeviceBuffer,
+        k_scales: &'a DeviceBuffer,
+        v_fp4: &'a DeviceBuffer,
+        v_scales: &'a DeviceBuffer,
+    },
 }
 
-/// Mutable view of a head-major exact F16 or Q8 VRAM KV cache
+/// Mutable view of a head-major exact F16, Q8, or FP4 VRAM KV cache
 /// (`[kv_heads, total_slots, head_dim]`).
 pub enum SpecacheKvCacheMut<'a> {
     /// Half-precision K and V cache buffers (`DType::F16`).
@@ -81,6 +89,14 @@ pub enum SpecacheKvCacheMut<'a> {
         v_q8: &'a mut DeviceBuffer,
         v_scales: &'a mut DeviceBuffer,
     },
+    /// Hadamard-rotated FP4 (E2M1) packed nibble cache buffers (`DType::U8`) plus
+    /// per-16 OCP FP8 E4M3 scale buffers (`DType::U8`).
+    Fp4 {
+        k_fp4: &'a mut DeviceBuffer,
+        k_scales: &'a mut DeviceBuffer,
+        v_fp4: &'a mut DeviceBuffer,
+        v_scales: &'a mut DeviceBuffer,
+    },
 }
 
 struct KvConstPtrs {
@@ -90,7 +106,11 @@ struct KvConstPtrs {
     k_scales: *const f32,
     v_q8: *const i8,
     v_scales: *const f32,
-    use_q8: i32,
+    k_fp4: *const u8,
+    k_fp4_scales: *const u8,
+    v_fp4: *const u8,
+    v_fp4_scales: *const u8,
+    kv_mode: i32,
 }
 
 struct KvMutPtrs {
@@ -100,13 +120,27 @@ struct KvMutPtrs {
     k_scales: *mut f32,
     v_q8: *mut i8,
     v_scales: *mut f32,
-    use_q8: i32,
+    k_fp4: *mut u8,
+    k_fp4_scales: *mut u8,
+    v_fp4: *mut u8,
+    v_fp4_scales: *mut u8,
+    kv_mode: i32,
+}
+
+fn validate_fp4_head_dim(head_dim: usize, op: &'static str) -> Result<(), CudaError> {
+    if !matches!(head_dim, 32 | 64 | 128 | 256 | 512) {
+        return Err(CudaError::invalid(
+            op,
+            format!("FP4 SpeCache requires head_dim in {{32, 64, 128, 256, 512}}, got {head_dim}"),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_kv_const(
     cache: SpecacheKvCache<'_>,
-    elem_need: usize,
-    scale_need: usize,
+    rows: usize,
+    head_dim: usize,
     op: &'static str,
 ) -> Result<KvConstPtrs, CudaError> {
     match cache {
@@ -117,6 +151,9 @@ fn validate_kv_const(
                     "F16 KV buffers must have DType::F16",
                 ));
             }
+            let elem_need = rows
+                .checked_mul(head_dim)
+                .ok_or_else(|| CudaError::invalid(op, "KV element count overflows"))?;
             if elem_need > 0 {
                 k.require_len(elem_need, op)?;
                 v.require_len(elem_need, op)?;
@@ -128,7 +165,11 @@ fn validate_kv_const(
                 k_scales: std::ptr::null(),
                 v_q8: std::ptr::null(),
                 v_scales: std::ptr::null(),
-                use_q8: 0,
+                k_fp4: std::ptr::null(),
+                k_fp4_scales: std::ptr::null(),
+                v_fp4: std::ptr::null(),
+                v_fp4_scales: std::ptr::null(),
+                kv_mode: 0,
             })
         }
         SpecacheKvCache::Q8 {
@@ -137,6 +178,12 @@ fn validate_kv_const(
             v_q8,
             v_scales,
         } => {
+            let elem_need = rows
+                .checked_mul(head_dim)
+                .ok_or_else(|| CudaError::invalid(op, "KV element count overflows"))?;
+            let scale_need = rows
+                .checked_mul(head_dim.div_ceil(SPECACHE_PROXY_BLOCK))
+                .ok_or_else(|| CudaError::invalid(op, "KV scale count overflows"))?;
             if elem_need > 0 {
                 k_q8.require_len(elem_need, op)?;
                 v_q8.require_len(elem_need, op)?;
@@ -150,7 +197,44 @@ fn validate_kv_const(
                 k_scales: k_scales.f32_const(op)?,
                 v_q8: v_q8.i8_const(op)?,
                 v_scales: v_scales.f32_const(op)?,
-                use_q8: 1,
+                k_fp4: std::ptr::null(),
+                k_fp4_scales: std::ptr::null(),
+                v_fp4: std::ptr::null(),
+                v_fp4_scales: std::ptr::null(),
+                kv_mode: 1,
+            })
+        }
+        SpecacheKvCache::Fp4 {
+            k_fp4,
+            k_scales,
+            v_fp4,
+            v_scales,
+        } => {
+            validate_fp4_head_dim(head_dim, op)?;
+            let packed_need = rows
+                .checked_mul(head_dim / 2)
+                .ok_or_else(|| CudaError::invalid(op, "FP4 packed byte count overflows"))?;
+            let scale_need = rows
+                .checked_mul(head_dim / 16)
+                .ok_or_else(|| CudaError::invalid(op, "FP4 scale byte count overflows"))?;
+            if packed_need > 0 {
+                k_fp4.require_len(packed_need, op)?;
+                v_fp4.require_len(packed_need, op)?;
+                k_scales.require_len(scale_need, op)?;
+                v_scales.require_len(scale_need, op)?;
+            }
+            Ok(KvConstPtrs {
+                k_f16: std::ptr::null(),
+                v_f16: std::ptr::null(),
+                k_q8: std::ptr::null(),
+                k_scales: std::ptr::null(),
+                v_q8: std::ptr::null(),
+                v_scales: std::ptr::null(),
+                k_fp4: k_fp4.u8_const(op)?,
+                k_fp4_scales: k_scales.u8_const(op)?,
+                v_fp4: v_fp4.u8_const(op)?,
+                v_fp4_scales: v_scales.u8_const(op)?,
+                kv_mode: 2,
             })
         }
     }
@@ -158,8 +242,8 @@ fn validate_kv_const(
 
 fn validate_kv_mut(
     cache: SpecacheKvCacheMut<'_>,
-    elem_need: usize,
-    scale_need: usize,
+    rows: usize,
+    head_dim: usize,
     op: &'static str,
 ) -> Result<KvMutPtrs, CudaError> {
     match cache {
@@ -170,6 +254,9 @@ fn validate_kv_mut(
                     "F16 KV buffers must have DType::F16",
                 ));
             }
+            let elem_need = rows
+                .checked_mul(head_dim)
+                .ok_or_else(|| CudaError::invalid(op, "KV element count overflows"))?;
             k.require_len(elem_need, op)?;
             v.require_len(elem_need, op)?;
             Ok(KvMutPtrs {
@@ -179,7 +266,11 @@ fn validate_kv_mut(
                 k_scales: std::ptr::null_mut(),
                 v_q8: std::ptr::null_mut(),
                 v_scales: std::ptr::null_mut(),
-                use_q8: 0,
+                k_fp4: std::ptr::null_mut(),
+                k_fp4_scales: std::ptr::null_mut(),
+                v_fp4: std::ptr::null_mut(),
+                v_fp4_scales: std::ptr::null_mut(),
+                kv_mode: 0,
             })
         }
         SpecacheKvCacheMut::Q8 {
@@ -188,6 +279,12 @@ fn validate_kv_mut(
             v_q8,
             v_scales,
         } => {
+            let elem_need = rows
+                .checked_mul(head_dim)
+                .ok_or_else(|| CudaError::invalid(op, "KV element count overflows"))?;
+            let scale_need = rows
+                .checked_mul(head_dim.div_ceil(SPECACHE_PROXY_BLOCK))
+                .ok_or_else(|| CudaError::invalid(op, "KV scale count overflows"))?;
             k_q8.require_len(elem_need, op)?;
             v_q8.require_len(elem_need, op)?;
             k_scales.require_len(scale_need, op)?;
@@ -199,7 +296,42 @@ fn validate_kv_mut(
                 k_scales: k_scales.f32_ptr(op)?,
                 v_q8: v_q8.i8_ptr(op)?,
                 v_scales: v_scales.f32_ptr(op)?,
-                use_q8: 1,
+                k_fp4: std::ptr::null_mut(),
+                k_fp4_scales: std::ptr::null_mut(),
+                v_fp4: std::ptr::null_mut(),
+                v_fp4_scales: std::ptr::null_mut(),
+                kv_mode: 1,
+            })
+        }
+        SpecacheKvCacheMut::Fp4 {
+            k_fp4,
+            k_scales,
+            v_fp4,
+            v_scales,
+        } => {
+            validate_fp4_head_dim(head_dim, op)?;
+            let packed_need = rows
+                .checked_mul(head_dim / 2)
+                .ok_or_else(|| CudaError::invalid(op, "FP4 packed byte count overflows"))?;
+            let scale_need = rows
+                .checked_mul(head_dim / 16)
+                .ok_or_else(|| CudaError::invalid(op, "FP4 scale byte count overflows"))?;
+            k_fp4.require_len(packed_need, op)?;
+            v_fp4.require_len(packed_need, op)?;
+            k_scales.require_len(scale_need, op)?;
+            v_scales.require_len(scale_need, op)?;
+            Ok(KvMutPtrs {
+                k_f16: std::ptr::null_mut(),
+                v_f16: std::ptr::null_mut(),
+                k_q8: std::ptr::null_mut(),
+                k_scales: std::ptr::null_mut(),
+                v_q8: std::ptr::null_mut(),
+                v_scales: std::ptr::null_mut(),
+                k_fp4: k_fp4.u8_ptr(op)?,
+                k_fp4_scales: k_scales.u8_ptr(op)?,
+                v_fp4: v_fp4.u8_ptr(op)?,
+                v_fp4_scales: v_scales.u8_ptr(op)?,
+                kv_mode: 2,
             })
         }
     }
@@ -542,27 +674,18 @@ pub fn specache_append_kv_with_mirror(
     let kv_stride = kv_heads
         .checked_mul(head_dim)
         .ok_or_else(|| CudaError::invalid(OP, "kv_heads * head_dim overflows"))?;
-    let head_blocks = head_dim.div_ceil(SPECACHE_PROXY_BLOCK);
     let cache_rows = kv_heads
         .checked_mul(total_slots)
         .ok_or_else(|| CudaError::invalid(OP, "kv_heads * total_slots overflows"))?;
-    let cache_elems = cache_rows
-        .checked_mul(head_dim)
-        .ok_or_else(|| CudaError::invalid(OP, "cache element count overflows"))?;
-    let cache_scales = cache_rows
-        .checked_mul(head_blocks)
-        .ok_or_else(|| CudaError::invalid(OP, "cache scale count overflows"))?;
 
     k_f32.require_len(kv_stride, OP)?;
     v_f32.require_len(kv_stride, OP)?;
-    let dst = validate_kv_mut(cache, cache_elems, cache_scales, OP)?;
-    let (mk_f16, mv_f16, mk_q8, mks, mv_q8, mvs) = match mirror {
+    let dst = validate_kv_mut(cache, cache_rows, head_dim, OP)?;
+    let (mk_f16, mv_f16, mk_q8, mks, mv_q8, mvs, mk_fp4, mk_fp4_s, mv_fp4, mv_fp4_s) = match mirror
+    {
         Some(m) => {
-            let mirror_scales = kv_heads
-                .checked_mul(head_blocks)
-                .ok_or_else(|| CudaError::invalid(OP, "mirror scale count overflows"))?;
-            let md = validate_kv_mut(m, kv_stride, mirror_scales, OP)?;
-            if md.use_q8 != dst.use_q8 {
+            let md = validate_kv_mut(m, kv_heads, head_dim, OP)?;
+            if md.kv_mode != dst.kv_mode {
                 return Err(CudaError::invalid(
                     OP,
                     "mirror dtype must match exact cache dtype",
@@ -575,9 +698,17 @@ pub fn specache_append_kv_with_mirror(
                 md.k_scales,
                 md.v_q8,
                 md.v_scales,
+                md.k_fp4,
+                md.k_fp4_scales,
+                md.v_fp4,
+                md.v_fp4_scales,
             )
         }
         None => (
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -622,18 +753,26 @@ pub fn specache_append_kv_with_mirror(
                 dst.k_scales,
                 dst.v_q8,
                 dst.v_scales,
+                dst.k_fp4,
+                dst.k_fp4_scales,
+                dst.v_fp4,
+                dst.v_fp4_scales,
                 mk_f16,
                 mv_f16,
                 mk_q8,
                 mks,
                 mv_q8,
                 mvs,
+                mk_fp4,
+                mk_fp4_s,
+                mv_fp4,
+                mv_fp4_s,
                 head_slots_ptr,
                 uniform_slot_c,
                 kv_heads_c,
                 total_slots_c,
                 head_dim_c,
-                dst.use_q8,
+                dst.kv_mode,
                 cuda.stream,
             )
         },
@@ -642,9 +781,9 @@ pub fn specache_append_kv_with_mirror(
 }
 
 /// Batch-scatters `n_misses` fetched `(K, V)` head-rows from contiguous staging
-/// buffers (`[n_misses, head_dim]`, F16 or Q8) into the head-major exact VRAM
-/// cache (`[kv_heads, total_slots, head_dim]`) using `miss_desc` (`[n_misses * 2]`
-/// I32 pairs `(kv_h, slot_idx)`).
+/// buffers (`[n_misses, head_dim]`, F16, Q8, or FP4) into the head-major exact
+/// VRAM cache (`[kv_heads, total_slots, head_dim]`) using `miss_desc`
+/// (`[n_misses * 2]` I32 pairs `(kv_h, slot_idx)`).
 #[allow(clippy::too_many_arguments)]
 pub fn specache_scatter_misses(
     cuda: &Cuda,
@@ -660,32 +799,19 @@ pub fn specache_scatter_misses(
     if n_misses == 0 {
         return Ok(());
     }
-    let head_blocks = head_dim.div_ceil(SPECACHE_PROXY_BLOCK);
-    let src_elems = n_misses
-        .checked_mul(head_dim)
-        .ok_or_else(|| CudaError::invalid(OP, "n_misses * head_dim overflows"))?;
-    let src_scales = n_misses
-        .checked_mul(head_blocks)
-        .ok_or_else(|| CudaError::invalid(OP, "n_misses * head_blocks overflows"))?;
     let cache_rows = kv_heads
         .checked_mul(total_slots)
         .ok_or_else(|| CudaError::invalid(OP, "kv_heads * total_slots overflows"))?;
-    let cache_elems = cache_rows
-        .checked_mul(head_dim)
-        .ok_or_else(|| CudaError::invalid(OP, "cache element count overflows"))?;
-    let cache_scales = cache_rows
-        .checked_mul(head_blocks)
-        .ok_or_else(|| CudaError::invalid(OP, "cache scale count overflows"))?;
     let desc_need = n_misses
         .checked_mul(2)
         .ok_or_else(|| CudaError::invalid(OP, "miss_desc length overflows"))?;
 
-    let src_ptrs = validate_kv_const(src, src_elems, src_scales, OP)?;
-    let dst_ptrs = validate_kv_mut(cache, cache_elems, cache_scales, OP)?;
-    if src_ptrs.use_q8 != dst_ptrs.use_q8 {
+    let src_ptrs = validate_kv_const(src, n_misses, head_dim, OP)?;
+    let dst_ptrs = validate_kv_mut(cache, cache_rows, head_dim, OP)?;
+    if src_ptrs.kv_mode != dst_ptrs.kv_mode {
         return Err(CudaError::invalid(
             OP,
-            "staging and cache KV dtypes must match (both F16 or both Q8)",
+            "staging and cache KV dtypes must match (F16, Q8, or FP4)",
         ));
     }
     miss_desc.require_len(desc_need, OP)?;
@@ -706,18 +832,26 @@ pub fn specache_scatter_misses(
                 src_ptrs.k_scales,
                 src_ptrs.v_q8,
                 src_ptrs.v_scales,
+                src_ptrs.k_fp4,
+                src_ptrs.k_fp4_scales,
+                src_ptrs.v_fp4,
+                src_ptrs.v_fp4_scales,
                 dst_ptrs.k_f16,
                 dst_ptrs.v_f16,
                 dst_ptrs.k_q8,
                 dst_ptrs.k_scales,
                 dst_ptrs.v_q8,
                 dst_ptrs.v_scales,
+                dst_ptrs.k_fp4,
+                dst_ptrs.k_fp4_scales,
+                dst_ptrs.v_fp4,
+                dst_ptrs.v_fp4_scales,
                 desc_ptr,
                 n_misses_c,
                 kv_heads_c,
                 total_slots_c,
                 head_dim_c,
-                dst_ptrs.use_q8,
+                dst_ptrs.kv_mode,
                 cuda.stream,
             )
         },
@@ -726,7 +860,7 @@ pub fn specache_scatter_misses(
 }
 
 /// Runs exact GQA online-softmax attention over the head-major VRAM exact cache
-/// (`[kv_heads, total_slots, head_dim]`, F16 or Q8) indexed by per-KV-head
+/// (`[kv_heads, total_slots, head_dim]`, F16, Q8, or FP4) indexed by per-KV-head
 /// `slot_table` (`[kv_heads, slot_stride]` I32).
 ///
 /// When `head_lens` is `Some`, KV head `kv_h` attends `head_lens[kv_h]` entries
@@ -768,19 +902,12 @@ pub fn specache_attend_gathered(
         ));
     }
 
-    let head_blocks = head_dim.div_ceil(SPECACHE_PROXY_BLOCK);
     let q_need = n_head
         .checked_mul(head_dim)
         .ok_or_else(|| CudaError::invalid(OP, "n_head * head_dim overflows"))?;
     let cache_rows = kv_heads
         .checked_mul(total_slots)
         .ok_or_else(|| CudaError::invalid(OP, "kv_heads * total_slots overflows"))?;
-    let cache_elems = cache_rows
-        .checked_mul(head_dim)
-        .ok_or_else(|| CudaError::invalid(OP, "cache element count overflows"))?;
-    let cache_scales = cache_rows
-        .checked_mul(head_blocks)
-        .ok_or_else(|| CudaError::invalid(OP, "cache scale count overflows"))?;
     let slot_need = kv_heads
         .checked_mul(slot_stride)
         .ok_or_else(|| CudaError::invalid(OP, "slot_table size overflows"))?;
@@ -790,7 +917,7 @@ pub fn specache_attend_gathered(
     if slot_need > 0 {
         slot_table.require_len(slot_need, OP)?;
     }
-    let cache_ptrs = validate_kv_const(cache, cache_elems, cache_scales, OP)?;
+    let cache_ptrs = validate_kv_const(cache, cache_rows, head_dim, OP)?;
     let head_lens_ptr = match head_lens {
         Some(lens) => {
             lens.require_len(kv_heads, OP)?;
@@ -821,6 +948,10 @@ pub fn specache_attend_gathered(
                 cache_ptrs.k_scales,
                 cache_ptrs.v_q8,
                 cache_ptrs.v_scales,
+                cache_ptrs.k_fp4,
+                cache_ptrs.k_fp4_scales,
+                cache_ptrs.v_fp4,
+                cache_ptrs.v_fp4_scales,
                 slot_ptr,
                 head_lens_ptr,
                 out_ptr,
@@ -830,7 +961,7 @@ pub fn specache_attend_gathered(
                 total_slots_c,
                 slot_stride_c,
                 attended_len_c,
-                cache_ptrs.use_q8,
+                cache_ptrs.kv_mode,
                 scale,
                 softcap,
                 cuda.stream,
@@ -846,8 +977,8 @@ pub fn specache_attend_gathered(
 /// Updates running `(acc_out, row_max, row_sum)` for queries `q`
 /// (`[n_rows, n_head, head_dim]` F32) at global positions
 /// `[q_start_pos .. q_start_pos + n_rows)` against a contiguous token-major KV
-/// tile (`[tile_len, kv_heads, head_dim]`, F16 or Q8) covering global positions
-/// `[tile_start .. tile_start + tile_len)`.
+/// tile (`[tile_len, kv_heads, head_dim]`, F16, Q8, or FP4) covering global
+/// positions `[tile_start .. tile_start + tile_len)`.
 ///
 /// Causal masking (`tile_start + j <= q_start_pos + r`) is enforced per row so
 /// past prefix tiles attend all `tile_len` keys and the diagonal tile
@@ -889,27 +1020,21 @@ pub fn specache_prefill_tile_merge(
         ));
     }
 
-    let head_blocks = head_dim.div_ceil(SPECACHE_PROXY_BLOCK);
     let stat_need = n_rows
         .checked_mul(n_head)
         .ok_or_else(|| CudaError::invalid(OP, "n_rows * n_head overflows"))?;
     let q_need = stat_need
         .checked_mul(head_dim)
         .ok_or_else(|| CudaError::invalid(OP, "q size overflows"))?;
-    let tile_elems = tile_len
+    let tile_head_rows = tile_len
         .checked_mul(kv_heads)
-        .and_then(|v| v.checked_mul(head_dim))
-        .ok_or_else(|| CudaError::invalid(OP, "tile element count overflows"))?;
-    let tile_scales = tile_len
-        .checked_mul(kv_heads)
-        .and_then(|v| v.checked_mul(head_blocks))
-        .ok_or_else(|| CudaError::invalid(OP, "tile scale count overflows"))?;
+        .ok_or_else(|| CudaError::invalid(OP, "tile_len * kv_heads overflows"))?;
 
     q.require_len(q_need, OP)?;
     acc_out.require_len(q_need, OP)?;
     row_max.require_len(stat_need, OP)?;
     row_sum.require_len(stat_need, OP)?;
-    let tile_ptrs = validate_kv_const(tile, tile_elems, tile_scales, OP)?;
+    let tile_ptrs = validate_kv_const(tile, tile_head_rows, head_dim, OP)?;
 
     let q_ptr = q.f32_const(OP)?;
     let acc_ptr = acc_out.f32_ptr(OP)?;
@@ -935,6 +1060,10 @@ pub fn specache_prefill_tile_merge(
                 tile_ptrs.k_scales,
                 tile_ptrs.v_q8,
                 tile_ptrs.v_scales,
+                tile_ptrs.k_fp4,
+                tile_ptrs.k_fp4_scales,
+                tile_ptrs.v_fp4,
+                tile_ptrs.v_fp4_scales,
                 acc_ptr,
                 max_ptr,
                 sum_ptr,
@@ -945,7 +1074,7 @@ pub fn specache_prefill_tile_merge(
                 n_head_c,
                 kv_heads_c,
                 head_dim_c,
-                tile_ptrs.use_q8,
+                tile_ptrs.kv_mode,
                 i32::from(is_first_tile),
                 i32::from(is_last_tile),
                 scale,
@@ -2643,5 +2772,389 @@ mod tests {
                 .upload_i8_from_pinned_at(&cuda, 90, &src, 0, 10)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn specache_fp4_append_scatter_attend_and_prefill_tile_merge() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("skip: no CUDA device");
+            return;
+        };
+        let _gpu_guard = mantle_testkit::gpu_lock();
+
+        // Validate every supported FP4 head_dim {32, 64, 128, 256, 512}:
+        // 1. specache_append_kv_with_mirror matches store_kv_fp4_rows bit-for-bit.
+        // 2. specache_scatter_misses + specache_attend_gathered matches dense
+        //    FP4 attention (hadamard_heads + attn_decode_fp4 + inverse hadamard).
+        // 3. multi-tile specache_prefill_tile_merge matches single-tile and
+        //    per-row gathered attention.
+        for head_dim in [32usize, 64, 128, 256, 512] {
+            let n_head = 4usize;
+            let kv_heads = 2usize;
+            let kv_stride = kv_heads * head_dim;
+            let seq_len = 37usize;
+            let total_slots = 40usize;
+            let packed_head = head_dim / 2;
+            let scale_head = head_dim / 16;
+            let scale = 1.0f32 / (head_dim as f32).sqrt();
+            let softcap = if head_dim == 128 { 30.0f32 } else { 0.0f32 };
+
+            let mut state = 0x5EED_F00Du64 ^ (head_dim as u64);
+            let mut next_f32 = || {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let u = ((state >> 33) as u32) as f32 / (u32::MAX as f32);
+                (u - 0.5) * 1.4
+            };
+
+            let q_host: Vec<f32> = (0..seq_len * n_head * head_dim)
+                .map(|_| next_f32())
+                .collect();
+            let k_host: Vec<f32> = (0..seq_len * kv_stride).map(|_| next_f32()).collect();
+            let v_host: Vec<f32> = (0..seq_len * kv_stride).map(|_| next_f32()).collect();
+
+            let q_dev = cuda.alloc_f32(q_host.len()).expect("alloc q");
+            q_dev.upload(&cuda, &q_host).expect("upload q");
+            let k_dev = cuda.alloc_f32(k_host.len()).expect("alloc k");
+            k_dev.upload(&cuda, &k_host).expect("upload k");
+            let v_dev = cuda.alloc_f32(v_host.len()).expect("alloc v");
+            v_dev.upload(&cuda, &v_host).expect("upload v");
+
+            // Reference contiguous FP4 KV via store_kv_fp4_rows.
+            let mut ref_k = cuda.alloc_u8(seq_len * kv_stride / 2).expect("ref k");
+            let mut ref_ks = cuda.alloc_u8(seq_len * kv_stride / 16).expect("ref ks");
+            let mut ref_v = cuda.alloc_u8(seq_len * kv_stride / 2).expect("ref v");
+            let mut ref_vs = cuda.alloc_u8(seq_len * kv_stride / 16).expect("ref vs");
+            crate::store_kv_fp4_rows(
+                &cuda,
+                &mut ref_k,
+                &mut ref_ks,
+                &mut ref_v,
+                &mut ref_vs,
+                &k_dev,
+                &v_dev,
+                0,
+                0,
+                seq_len,
+                kv_heads,
+                head_dim,
+                kv_stride,
+                seq_len,
+            )
+            .expect("store_kv_fp4_rows");
+
+            // Head-major exact cache populated by specache_append_kv_with_mirror for
+            // first 5 positions, and by specache_scatter_misses for the remaining 8.
+            let mut cache_k = cuda
+                .alloc_u8(kv_heads * total_slots * packed_head)
+                .expect("cache k");
+            let mut cache_ks = cuda
+                .alloc_u8(kv_heads * total_slots * scale_head)
+                .expect("cache ks");
+            let mut cache_v = cuda
+                .alloc_u8(kv_heads * total_slots * packed_head)
+                .expect("cache v");
+            let mut cache_vs = cuda
+                .alloc_u8(kv_heads * total_slots * scale_head)
+                .expect("cache vs");
+
+            let mut mirror_k = cuda.alloc_u8(kv_stride / 2).expect("mirror k");
+            let mut mirror_ks = cuda.alloc_u8(kv_stride / 16).expect("mirror ks");
+            let mut mirror_v = cuda.alloc_u8(kv_stride / 2).expect("mirror v");
+            let mut mirror_vs = cuda.alloc_u8(kv_stride / 16).expect("mirror vs");
+
+            let mut ref_k_host = vec![0u8; seq_len * kv_stride / 2];
+            let mut ref_ks_host = vec![0u8; seq_len * kv_stride / 16];
+            let mut ref_v_host = vec![0u8; seq_len * kv_stride / 2];
+            let mut ref_vs_host = vec![0u8; seq_len * kv_stride / 16];
+            cuda.synchronize().expect("sync ref");
+            ref_k.download_u8(&cuda, &mut ref_k_host).expect("dl ref k");
+            ref_ks
+                .download_u8(&cuda, &mut ref_ks_host)
+                .expect("dl ref ks");
+            ref_v.download_u8(&cuda, &mut ref_v_host).expect("dl ref v");
+            ref_vs
+                .download_u8(&cuda, &mut ref_vs_host)
+                .expect("dl ref vs");
+
+            // Permute slot mapping to exercise non-trivial slot_table gather.
+            let slot_of = |pos: usize| (pos * 3 + 5) % total_slots;
+
+            for pos in 0..5 {
+                let k_row = k_dev.view(pos * kv_stride, kv_stride).expect("k view");
+                let v_row = v_dev.view(pos * kv_stride, kv_stride).expect("v view");
+                specache_append_kv_with_mirror(
+                    &cuda,
+                    &k_row,
+                    &v_row,
+                    SpecacheKvCacheMut::Fp4 {
+                        k_fp4: &mut cache_k,
+                        k_scales: &mut cache_ks,
+                        v_fp4: &mut cache_v,
+                        v_scales: &mut cache_vs,
+                    },
+                    Some(SpecacheKvCacheMut::Fp4 {
+                        k_fp4: &mut mirror_k,
+                        k_scales: &mut mirror_ks,
+                        v_fp4: &mut mirror_v,
+                        v_scales: &mut mirror_vs,
+                    }),
+                    None,
+                    slot_of(pos),
+                    kv_heads,
+                    total_slots,
+                    head_dim,
+                )
+                .expect("append fp4 with mirror");
+                cuda.synchronize().expect("sync append");
+                let mut mk = vec![0u8; kv_stride / 2];
+                let mut mks = vec![0u8; kv_stride / 16];
+                let mut mv = vec![0u8; kv_stride / 2];
+                let mut mvs = vec![0u8; kv_stride / 16];
+                mirror_k.download_u8(&cuda, &mut mk).expect("dl mk");
+                mirror_ks.download_u8(&cuda, &mut mks).expect("dl mks");
+                mirror_v.download_u8(&cuda, &mut mv).expect("dl mv");
+                mirror_vs.download_u8(&cuda, &mut mvs).expect("dl mvs");
+                let r_b = pos * (kv_stride / 2);
+                let r_s = pos * (kv_stride / 16);
+                assert_eq!(&mk, &ref_k_host[r_b..r_b + kv_stride / 2]);
+                assert_eq!(&mks, &ref_ks_host[r_s..r_s + kv_stride / 16]);
+                assert_eq!(&mv, &ref_v_host[r_b..r_b + kv_stride / 2]);
+                assert_eq!(&mvs, &ref_vs_host[r_s..r_s + kv_stride / 16]);
+            }
+
+            // Scatter positions 5..seq_len via specache_scatter_misses.
+            let n_misses = (seq_len - 5) * kv_heads;
+            let mut src_k = Vec::with_capacity(n_misses * packed_head);
+            let mut src_ks = Vec::with_capacity(n_misses * scale_head);
+            let mut src_v = Vec::with_capacity(n_misses * packed_head);
+            let mut src_vs = Vec::with_capacity(n_misses * scale_head);
+            let mut desc = Vec::with_capacity(n_misses * 2);
+            for pos in 5..seq_len {
+                for kv_h in 0..kv_heads {
+                    let b_off = pos * (kv_stride / 2) + kv_h * packed_head;
+                    let s_off = pos * (kv_stride / 16) + kv_h * scale_head;
+                    src_k.extend_from_slice(&ref_k_host[b_off..b_off + packed_head]);
+                    src_ks.extend_from_slice(&ref_ks_host[s_off..s_off + scale_head]);
+                    src_v.extend_from_slice(&ref_v_host[b_off..b_off + packed_head]);
+                    src_vs.extend_from_slice(&ref_vs_host[s_off..s_off + scale_head]);
+                    desc.push(kv_h as i32);
+                    desc.push(slot_of(pos) as i32);
+                }
+            }
+            let src_k_dev = cuda.alloc_u8(src_k.len()).expect("src k");
+            let src_ks_dev = cuda.alloc_u8(src_ks.len()).expect("src ks");
+            let src_v_dev = cuda.alloc_u8(src_v.len()).expect("src v");
+            let src_vs_dev = cuda.alloc_u8(src_vs.len()).expect("src vs");
+            let desc_dev = cuda.alloc_i32(desc.len()).expect("desc");
+            src_k_dev.upload_u8(&cuda, &src_k).expect("up src k");
+            src_ks_dev.upload_u8(&cuda, &src_ks).expect("up src ks");
+            src_v_dev.upload_u8(&cuda, &src_v).expect("up src v");
+            src_vs_dev.upload_u8(&cuda, &src_vs).expect("up src vs");
+            desc_dev.upload_i32(&cuda, &desc).expect("up desc");
+
+            specache_scatter_misses(
+                &cuda,
+                SpecacheKvCache::Fp4 {
+                    k_fp4: &src_k_dev,
+                    k_scales: &src_ks_dev,
+                    v_fp4: &src_v_dev,
+                    v_scales: &src_vs_dev,
+                },
+                SpecacheKvCacheMut::Fp4 {
+                    k_fp4: &mut cache_k,
+                    k_scales: &mut cache_ks,
+                    v_fp4: &mut cache_v,
+                    v_scales: &mut cache_vs,
+                },
+                &desc_dev,
+                n_misses,
+                kv_heads,
+                total_slots,
+                head_dim,
+            )
+            .expect("scatter fp4 misses");
+
+            // Attend gathered for the last query row over all `seq_len` positions.
+            let mut slots_host = vec![0i32; kv_heads * seq_len];
+            for kv_h in 0..kv_heads {
+                for pos in 0..seq_len {
+                    slots_host[kv_h * seq_len + pos] = slot_of(pos) as i32;
+                }
+            }
+            let slots_dev = cuda.alloc_i32(slots_host.len()).expect("slots");
+            slots_dev.upload_i32(&cuda, &slots_host).expect("up slots");
+            let q_last = q_dev
+                .view((seq_len - 1) * n_head * head_dim, n_head * head_dim)
+                .expect("q_last view");
+            let mut got_gathered = cuda.alloc_f32(n_head * head_dim).expect("got gathered");
+            specache_attend_gathered(
+                &cuda,
+                &q_last,
+                SpecacheKvCache::Fp4 {
+                    k_fp4: &cache_k,
+                    k_scales: &cache_ks,
+                    v_fp4: &cache_v,
+                    v_scales: &cache_vs,
+                },
+                &slots_dev,
+                None,
+                &mut got_gathered,
+                n_head,
+                kv_heads,
+                head_dim,
+                total_slots,
+                seq_len,
+                seq_len,
+                scale,
+                softcap,
+            )
+            .expect("attend gathered fp4");
+
+            // Two-tile causal prefill merge across tiles [0..19) and [19..37).
+            let mut acc_out = cuda.alloc_f32(q_host.len()).expect("acc out");
+            let mut row_max = cuda.alloc_f32(seq_len * n_head).expect("row max");
+            let mut row_sum = cuda.alloc_f32(seq_len * n_head).expect("row sum");
+            let tile0_len = 19usize;
+            let tile1_len = seq_len - tile0_len;
+            let t0_k = ref_k.view(0, tile0_len * kv_stride / 2).expect("t0 k");
+            let t0_ks = ref_ks.view(0, tile0_len * kv_stride / 16).expect("t0 ks");
+            let t0_v = ref_v.view(0, tile0_len * kv_stride / 2).expect("t0 v");
+            let t0_vs = ref_vs.view(0, tile0_len * kv_stride / 16).expect("t0 vs");
+            specache_prefill_tile_merge(
+                &cuda,
+                &q_dev,
+                SpecacheKvCache::Fp4 {
+                    k_fp4: &t0_k,
+                    k_scales: &t0_ks,
+                    v_fp4: &t0_v,
+                    v_scales: &t0_vs,
+                },
+                &mut acc_out,
+                &mut row_max,
+                &mut row_sum,
+                seq_len,
+                0,
+                0,
+                tile0_len,
+                n_head,
+                kv_heads,
+                head_dim,
+                true,
+                false,
+                scale,
+                softcap,
+            )
+            .expect("prefill tile 0 fp4");
+            let t1_k = ref_k
+                .view(tile0_len * kv_stride / 2, tile1_len * kv_stride / 2)
+                .expect("t1 k");
+            let t1_ks = ref_ks
+                .view(tile0_len * kv_stride / 16, tile1_len * kv_stride / 16)
+                .expect("t1 ks");
+            let t1_v = ref_v
+                .view(tile0_len * kv_stride / 2, tile1_len * kv_stride / 2)
+                .expect("t1 v");
+            let t1_vs = ref_vs
+                .view(tile0_len * kv_stride / 16, tile1_len * kv_stride / 16)
+                .expect("t1 vs");
+            specache_prefill_tile_merge(
+                &cuda,
+                &q_dev,
+                SpecacheKvCache::Fp4 {
+                    k_fp4: &t1_k,
+                    k_scales: &t1_ks,
+                    v_fp4: &t1_v,
+                    v_scales: &t1_vs,
+                },
+                &mut acc_out,
+                &mut row_max,
+                &mut row_sum,
+                seq_len,
+                0,
+                tile0_len,
+                tile1_len,
+                n_head,
+                kv_heads,
+                head_dim,
+                false,
+                true,
+                scale,
+                softcap,
+            )
+            .expect("prefill tile 1 fp4");
+
+            // Dense FP4 reference for the last row via hadamard_heads + attention_decode_fp4_opts + inverse.
+            let mut q_rot = cuda.alloc_f32(n_head * head_dim).expect("q_rot");
+            q_rot
+                .upload(&cuda, &q_host[(seq_len - 1) * n_head * head_dim..])
+                .expect("up q_rot");
+            crate::hadamard_heads(&cuda, &mut q_rot, n_head, head_dim, true)
+                .expect("forward hadamard");
+            let mut ref_out = cuda.alloc_f32(n_head * head_dim).expect("ref_out");
+            let mut splits =
+                crate::AttentionSplits::new(&cuda, n_head * head_dim, n_head).expect("splits");
+            crate::attn::attention_decode_fp4_opts(
+                &cuda,
+                &q_rot,
+                0,
+                &mut ref_out,
+                0,
+                &mut splits,
+                crate::Fp4CacheView {
+                    k: &ref_k,
+                    k_scales: &ref_ks,
+                    v: &ref_v,
+                    v_scales: &ref_vs,
+                    cache_len: seq_len,
+                },
+                Some((seq_len - 1, 0)),
+                None,
+                kv_stride,
+                head_dim,
+                n_head,
+                kv_heads,
+                false,
+                scale,
+                softcap,
+                crate::AttentionBiasInputs::default(),
+                None,
+                None,
+            )
+            .expect("dense attention_decode_fp4_opts");
+            crate::hadamard_heads(&cuda, &mut ref_out, n_head, head_dim, false)
+                .expect("inverse hadamard");
+
+            cuda.synchronize().expect("sync final");
+            let mut gathered_host = vec![0.0f32; n_head * head_dim];
+            let mut prefill_host = vec![0.0f32; q_host.len()];
+            let mut ref_host = vec![0.0f32; n_head * head_dim];
+            got_gathered
+                .download(&cuda, &mut gathered_host)
+                .expect("dl gathered");
+            acc_out
+                .download(&cuda, &mut prefill_host)
+                .expect("dl prefill");
+            ref_out.download(&cuda, &mut ref_host).expect("dl ref");
+
+            let prefill_last = &prefill_host[(seq_len - 1) * n_head * head_dim..];
+            let max_diff_gathered = gathered_host
+                .iter()
+                .zip(&ref_host)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let max_diff_prefill = prefill_last
+                .iter()
+                .zip(&ref_host)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff_gathered < 1e-5,
+                "head_dim={head_dim}: gathered vs dense FP4 diff {max_diff_gathered:.3e}"
+            );
+            assert!(
+                max_diff_prefill < 1e-5,
+                "head_dim={head_dim}: multi-tile prefill vs dense FP4 diff {max_diff_prefill:.3e}"
+            );
+        }
     }
 }

@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stddef.h>
 
+#include "kv_fp4.h"
 #include "quant_act.h"
 
 // SpeCache CUDA kernels:
@@ -14,11 +15,11 @@
 //      scoring + deterministic bitonic Top-K selection in bounded scratch.
 //   4. specache_append_kv / specache_scatter_misses: head-major exact VRAM
 //      cache ([kv_heads, total_slots, head_dim]) append and batch miss scatter
-//      for F16 and Q8 KV caches.
+//      for F16, Q8, and Hadamard-rotated FP4 KV caches.
 //   5. specache_attend_gathered_kernel: exact GQA online-softmax attention
-//      over per-KV-head gathered slot tables (F16 and Q8).
+//      over per-KV-head gathered slot tables (F16, Q8, and FP4).
 //   6. specache_prefill_tile_merge_kernel: exact FlashAttention-style online
-//      softmax tile merge for chunked long prefill (F16 and Q8).
+//      softmax tile merge for chunked long prefill (F16, Q8, and FP4).
 
 namespace {
 
@@ -718,8 +719,98 @@ __global__ void specache_topk_merge_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 4: Head-major exact KV append & miss batch-scatter (F16 / Q8)
+// Kernel 4: Head-major exact KV append & miss batch-scatter (F16 / Q8 / FP4)
 // ---------------------------------------------------------------------------
+
+template <int E>
+__device__ __forceinline__ void fp4_decode_lane(
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ scales,
+    int lane,
+    float (&out)[E]) {
+    const int base = lane * E;
+    const float sc = fp4_e4m3_to_f32(__ldg(scales + (base >> 4)));
+    if constexpr (E == 1) {
+        const uint8_t b = __ldg(packed + (lane >> 1));
+        const uint32_t nib = (lane & 1) ? static_cast<uint32_t>(b >> 4)
+                                        : static_cast<uint32_t>(b & 0xFu);
+        out[0] = (fp4_e2m1_field(nib) * FP4_HALF_FIELD_SCALE) * (sc * FP4_HALF_FIELD_SCALE);
+    } else if constexpr (E == 2) {
+        const uint8_t b = __ldg(packed + lane);
+        const float s1 = sc * FP4_HALF_FIELD_SCALE;
+        out[0] = (fp4_e2m1_field(static_cast<uint32_t>(b & 0xFu)) * FP4_HALF_FIELD_SCALE) * s1;
+        out[1] = (fp4_e2m1_field(static_cast<uint32_t>(b >> 4)) * FP4_HALF_FIELD_SCALE) * s1;
+    } else if constexpr (E == 4) {
+        const uint16_t raw = __ldg(reinterpret_cast<const uint16_t*>(packed) + lane);
+        fp4_unpack_x4(raw, sc, out);
+    } else if constexpr (E == 8) {
+        const uint32_t raw = __ldg(reinterpret_cast<const uint32_t*>(packed) + lane);
+        fp4_unpack_x8(raw, sc, out);
+    } else { // E == 16
+        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(packed) + lane);
+        float lo[8];
+        float hi[8];
+        fp4_unpack_x8(raw.x, sc, lo);
+        fp4_unpack_x8(raw.y, sc, hi);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            out[i] = lo[i];
+            out[i + 8] = hi[i];
+        }
+    }
+}
+
+template <int E>
+__global__ void specache_append_kv_fp4_kernel(
+    const float* __restrict__ k_f32,
+    const float* __restrict__ v_f32,
+    uint8_t* __restrict__ cache_k_fp4,
+    uint8_t* __restrict__ cache_k_scales,
+    uint8_t* __restrict__ cache_v_fp4,
+    uint8_t* __restrict__ cache_v_scales,
+    uint8_t* __restrict__ mirror_k_fp4,
+    uint8_t* __restrict__ mirror_k_scales,
+    uint8_t* __restrict__ mirror_v_fp4,
+    uint8_t* __restrict__ mirror_v_scales,
+    const int* __restrict__ head_slots,
+    int uniform_slot,
+    int kv_heads,
+    int total_slots) {
+    constexpr int D = 32 * E;
+    constexpr int kPackedBytes = D / 2;
+    constexpr int kScaleBytes = D / 16;
+    const int kv_h = blockIdx.x;
+    const bool is_v = (blockIdx.y != 0);
+    if (kv_h >= kv_heads) {
+        return;
+    }
+    const int slot = (head_slots != nullptr) ? head_slots[kv_h] : uniform_slot;
+    if (slot < 0 || slot >= total_slots) {
+        return;
+    }
+    const int lane = threadIdx.x & 31;
+    const float* src = (is_v ? v_f32 : k_f32) + (size_t)kv_h * (size_t)D;
+    const size_t dst_row = (size_t)kv_h * (size_t)total_slots + (size_t)slot;
+    uint8_t* qdst = (is_v ? cache_v_fp4 : cache_k_fp4) + dst_row * (size_t)kPackedBytes;
+    uint8_t* sdst = (is_v ? cache_v_scales : cache_k_scales) + dst_row * (size_t)kScaleBytes;
+    fp4_rotate_quantize_head_warp<E>(src, qdst, sdst, lane);
+
+    uint8_t* mq_base = is_v ? mirror_v_fp4 : mirror_k_fp4;
+    uint8_t* ms_base = is_v ? mirror_v_scales : mirror_k_scales;
+    if (mq_base != nullptr) {
+        __syncwarp();
+        uint8_t* mqdst = mq_base + (size_t)kv_h * (size_t)kPackedBytes;
+        for (int b = lane; b < kPackedBytes; b += 32) {
+            mqdst[b] = qdst[b];
+        }
+        if (ms_base != nullptr) {
+            uint8_t* msdst = ms_base + (size_t)kv_h * (size_t)kScaleBytes;
+            for (int b = lane; b < kScaleBytes; b += 32) {
+                msdst[b] = sdst[b];
+            }
+        }
+    }
+}
 
 template <bool USE_Q8>
 __global__ void specache_append_kv_kernel(
@@ -793,7 +884,7 @@ __global__ void specache_append_kv_kernel(
     }
 }
 
-template <bool USE_Q8>
+template <int KV_MODE>
 __global__ void specache_scatter_misses_kernel(
     const uint16_t* __restrict__ src_k_f16,
     const uint16_t* __restrict__ src_v_f16,
@@ -801,12 +892,20 @@ __global__ void specache_scatter_misses_kernel(
     const float* __restrict__ src_k_scales,
     const int8_t* __restrict__ src_v_q8,
     const float* __restrict__ src_v_scales,
+    const uint8_t* __restrict__ src_k_fp4,
+    const uint8_t* __restrict__ src_k_fp4_scales,
+    const uint8_t* __restrict__ src_v_fp4,
+    const uint8_t* __restrict__ src_v_fp4_scales,
     uint16_t* __restrict__ cache_k_f16,
     uint16_t* __restrict__ cache_v_f16,
     int8_t* __restrict__ cache_k_q8,
     float* __restrict__ cache_k_scales,
     int8_t* __restrict__ cache_v_q8,
     float* __restrict__ cache_v_scales,
+    uint8_t* __restrict__ cache_k_fp4,
+    uint8_t* __restrict__ cache_k_fp4_scales,
+    uint8_t* __restrict__ cache_v_fp4,
+    uint8_t* __restrict__ cache_v_fp4_scales,
     const int* __restrict__ miss_desc,
     int n_misses,
     int kv_heads,
@@ -822,16 +921,18 @@ __global__ void specache_scatter_misses_kernel(
     if (kv_h < 0 || kv_h >= kv_heads || slot < 0 || slot >= total_slots) {
         return;
     }
-    const size_t src_off = (size_t)m * (size_t)head_dim;
     const size_t dst_row = (size_t)kv_h * (size_t)total_slots + (size_t)slot;
-    const size_t dst_off = dst_row * (size_t)head_dim;
 
-    if constexpr (!USE_Q8) {
+    if constexpr (KV_MODE == KV_MODE_F16) {
+        const size_t src_off = (size_t)m * (size_t)head_dim;
+        const size_t dst_off = dst_row * (size_t)head_dim;
         for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
             cache_k_f16[dst_off + (size_t)d] = src_k_f16[src_off + (size_t)d];
             cache_v_f16[dst_off + (size_t)d] = src_v_f16[src_off + (size_t)d];
         }
-    } else {
+    } else if constexpr (KV_MODE == KV_MODE_Q8) {
+        const size_t src_off = (size_t)m * (size_t)head_dim;
+        const size_t dst_off = dst_row * (size_t)head_dim;
         for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
             cache_k_q8[dst_off + (size_t)d] = src_k_q8[src_off + (size_t)d];
             cache_v_q8[dst_off + (size_t)d] = src_v_q8[src_off + (size_t)d];
@@ -841,6 +942,21 @@ __global__ void specache_scatter_misses_kernel(
         for (int b = threadIdx.x; b < head_blocks; b += blockDim.x) {
             cache_k_scales[dst_soff + (size_t)b] = src_k_scales[src_soff + (size_t)b];
             cache_v_scales[dst_soff + (size_t)b] = src_v_scales[src_soff + (size_t)b];
+        }
+    } else {
+        const int packed_bytes = head_dim >> 1;
+        const int scale_bytes = head_dim >> 4;
+        const size_t src_poff = (size_t)m * (size_t)packed_bytes;
+        const size_t dst_poff = dst_row * (size_t)packed_bytes;
+        for (int b = threadIdx.x; b < packed_bytes; b += blockDim.x) {
+            cache_k_fp4[dst_poff + (size_t)b] = src_k_fp4[src_poff + (size_t)b];
+            cache_v_fp4[dst_poff + (size_t)b] = src_v_fp4[src_poff + (size_t)b];
+        }
+        const size_t src_soff = (size_t)m * (size_t)scale_bytes;
+        const size_t dst_soff = dst_row * (size_t)scale_bytes;
+        for (int b = threadIdx.x; b < scale_bytes; b += blockDim.x) {
+            cache_k_fp4_scales[dst_soff + (size_t)b] = src_k_fp4_scales[src_soff + (size_t)b];
+            cache_v_fp4_scales[dst_soff + (size_t)b] = src_v_fp4_scales[src_soff + (size_t)b];
         }
     }
 }
@@ -982,6 +1098,138 @@ __global__ void specache_attend_gathered_kernel(
             }
         }
         oh[d] = (l_all > 0.0f) ? (num / l_all) : 0.0f;
+    }
+}
+
+template <int E>
+__global__ void specache_attend_gathered_fp4_kernel(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ cache_k_fp4,
+    const uint8_t* __restrict__ cache_k_scales,
+    const uint8_t* __restrict__ cache_v_fp4,
+    const uint8_t* __restrict__ cache_v_scales,
+    const int* __restrict__ slot_table,
+    const int* __restrict__ head_lens,
+    float* __restrict__ out,
+    int n_head,
+    int kv_heads,
+    int total_slots,
+    int slot_stride,
+    int attended_len,
+    float scale,
+    float softcap) {
+    constexpr int kWarps = 8;
+    constexpr int D = 32 * E;
+    constexpr int kPackedBytes = D / 2;
+    constexpr int kScaleBytes = D / 16;
+    const int h = blockIdx.x;
+    if (h >= n_head) {
+        return;
+    }
+    const int per_kv = n_head / kv_heads;
+    const int kv_h = h / per_kv;
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    const int len = (head_lens != nullptr) ? head_lens[kv_h] : attended_len;
+    const float* qh = q + (size_t)h * (size_t)D;
+    const int* slots = slot_table + (size_t)kv_h * (size_t)slot_stride;
+    const size_t head_slot_base = (size_t)kv_h * (size_t)total_slots;
+
+    float q_r[E];
+    float acc_r[E];
+    const int base = lane * E;
+#pragma unroll
+    for (int e = 0; e < E; ++e) {
+        q_r[e] = qh[base + e];
+        acc_r[e] = 0.0f;
+    }
+    fp4_rotate_head_warp<E, true>(q_r, lane);
+
+    float m_w = -INFINITY;
+    float l_w = 0.0f;
+
+    for (int i = warp_id; i < len; i += kWarps) {
+        const int slot = __ldg(slots + i);
+        if (slot < 0 || slot >= total_slots) {
+            continue;
+        }
+        const size_t row_idx = head_slot_base + (size_t)slot;
+        const size_t p_off = row_idx * (size_t)kPackedBytes;
+        const size_t s_off = row_idx * (size_t)kScaleBytes;
+
+        float kv[E];
+        fp4_decode_lane<E>(cache_k_fp4 + p_off, cache_k_scales + s_off, lane, kv);
+        float dot = 0.0f;
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            dot = fmaf(q_r[e], kv[e], dot);
+        }
+        dot = warp_reduce_sum(dot);
+        float s = apply_softcap(dot * scale, softcap);
+        float new_m = fmaxf(m_w, s);
+        float alpha = (m_w == -INFINITY) ? 0.0f : expf(m_w - new_m);
+        float beta = expf(s - new_m);
+        l_w = l_w * alpha + beta;
+        m_w = new_m;
+
+        float vv[E];
+        fp4_decode_lane<E>(cache_v_fp4 + p_off, cache_v_scales + s_off, lane, vv);
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            acc_r[e] = fmaf(beta, vv[e], acc_r[e] * alpha);
+        }
+    }
+
+    __shared__ float sm_m[kWarps];
+    __shared__ float sm_l[kWarps];
+    extern __shared__ float sm_acc[];
+
+    if (lane == 0) {
+        sm_m[warp_id] = m_w;
+        sm_l[warp_id] = l_w;
+    }
+#pragma unroll
+    for (int e = 0; e < E; ++e) {
+        sm_acc[(size_t)warp_id * (size_t)D + (size_t)(base + e)] = acc_r[e];
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+        float m_all = -INFINITY;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            m_all = fmaxf(m_all, sm_m[w]);
+        }
+        float l_all = 0.0f;
+        float o_r[E];
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            o_r[e] = 0.0f;
+        }
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            if (sm_m[w] != -INFINITY && sm_l[w] > 0.0f) {
+                float ws = expf(sm_m[w] - m_all);
+                l_all += sm_l[w] * ws;
+#pragma unroll
+                for (int e = 0; e < E; ++e) {
+                    o_r[e] = fmaf(sm_acc[(size_t)w * (size_t)D + (size_t)(base + e)], ws, o_r[e]);
+                }
+            }
+        }
+        const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            o_r[e] *= inv_l;
+        }
+        fp4_rotate_head_warp<E, false>(o_r, lane);
+        float* oh = out + (size_t)h * (size_t)D;
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            oh[base + e] = o_r[e];
+        }
     }
 }
 
@@ -1132,6 +1380,151 @@ __global__ void specache_prefill_tile_merge_kernel(
             if (d < head_dim) {
                 acc_out[q_off + (size_t)d] = acc_r[e] * out_scale;
             }
+        }
+        if (lane == 0) {
+            row_max[stat_off] = m;
+            row_sum[stat_off] = l;
+        }
+    }
+}
+
+template <int E, int BK>
+__global__ void specache_prefill_tile_merge_fp4_kernel(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ tile_k_fp4,
+    const uint8_t* __restrict__ tile_k_scales,
+    const uint8_t* __restrict__ tile_v_fp4,
+    const uint8_t* __restrict__ tile_v_scales,
+    float* __restrict__ acc_out,
+    float* __restrict__ row_max,
+    float* __restrict__ row_sum,
+    int n_rows,
+    int q_start_pos,
+    int tile_start,
+    int tile_len,
+    int n_head,
+    int kv_heads,
+    bool is_first_tile,
+    bool is_last_tile,
+    float scale,
+    float softcap) {
+    constexpr int kWarps = 8;
+    constexpr int D = 32 * E;
+    constexpr int kPackedBytes = D / 2;
+    constexpr int kScaleBytes = D / 16;
+    const int r_base = blockIdx.x * kWarps;
+    const int h = blockIdx.y;
+    if (h >= n_head) {
+        return;
+    }
+    const int per_kv = n_head / kv_heads;
+    const int kv_h = h / per_kv;
+    const int packed_stride = kv_heads * kPackedBytes;
+    const int scale_stride = kv_heads * kScaleBytes;
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int base = lane * E;
+    const int r = r_base + warp_id;
+    const bool row_live = (r < n_rows);
+
+    const int row_valid = row_live
+        ? min(tile_len, max(0, q_start_pos + r - tile_start + 1))
+        : 0;
+    const int r_last = min(n_rows - 1, r_base + kWarps - 1);
+    const int block_max_valid =
+        min(tile_len, max(0, q_start_pos + r_last - tile_start + 1));
+
+    const size_t q_off = ((size_t)r * (size_t)n_head + (size_t)h) * (size_t)D;
+    const size_t stat_off = (size_t)r * (size_t)n_head + (size_t)h;
+
+    float q_r[E];
+    float acc_r[E];
+    float m = -INFINITY;
+    float l = 0.0f;
+
+    if (row_live) {
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            q_r[e] = q[q_off + (size_t)(base + e)];
+            acc_r[e] = !is_first_tile ? acc_out[q_off + (size_t)(base + e)] : 0.0f;
+        }
+        fp4_rotate_head_warp<E, true>(q_r, lane);
+        if (!is_first_tile) {
+            m = row_max[stat_off];
+            l = row_sum[stat_off];
+        }
+    } else {
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            q_r[e] = 0.0f;
+            acc_r[e] = 0.0f;
+        }
+    }
+
+    extern __shared__ float smem_kv[];
+    float* sh_k = smem_kv;
+    float* sh_v = smem_kv + (size_t)BK * (size_t)D;
+
+    for (int k0 = 0; k0 < block_max_valid; k0 += BK) {
+        const int bk = min(BK, block_max_valid - k0);
+        for (int j = warp_id; j < bk; j += kWarps) {
+            const size_t p_row_off =
+                (size_t)(k0 + j) * (size_t)packed_stride + (size_t)kv_h * (size_t)kPackedBytes;
+            const size_t s_row_off =
+                (size_t)(k0 + j) * (size_t)scale_stride + (size_t)kv_h * (size_t)kScaleBytes;
+            float kv[E];
+            float vv[E];
+            fp4_decode_lane<E>(tile_k_fp4 + p_row_off, tile_k_scales + s_row_off, lane, kv);
+            fp4_decode_lane<E>(tile_v_fp4 + p_row_off, tile_v_scales + s_row_off, lane, vv);
+            float* dk = sh_k + (size_t)j * (size_t)D + (size_t)base;
+            float* dv = sh_v + (size_t)j * (size_t)D + (size_t)base;
+#pragma unroll
+            for (int e = 0; e < E; ++e) {
+                dk[e] = kv[e];
+                dv[e] = vv[e];
+            }
+        }
+        __syncthreads();
+
+        if (row_live) {
+            const int j_end = min(bk, max(0, row_valid - k0));
+            for (int j = 0; j < j_end; ++j) {
+                const float* kj = sh_k + (size_t)j * (size_t)D + (size_t)base;
+                const float* vj = sh_v + (size_t)j * (size_t)D + (size_t)base;
+                float dot = 0.0f;
+#pragma unroll
+                for (int e = 0; e < E; ++e) {
+                    dot = fmaf(q_r[e], kj[e], dot);
+                }
+                dot = warp_reduce_sum(dot);
+                float s = apply_softcap(dot * scale, softcap);
+                float new_m = fmaxf(m, s);
+                float alpha = (m == -INFINITY) ? 0.0f : expf(m - new_m);
+                float beta = expf(s - new_m);
+                l = l * alpha + beta;
+                m = new_m;
+#pragma unroll
+                for (int e = 0; e < E; ++e) {
+                    acc_r[e] = fmaf(beta, vj[e], acc_r[e] * alpha);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row_live) {
+        if (is_last_tile) {
+            const float out_scale = (l > 0.0f) ? (1.0f / l) : 0.0f;
+#pragma unroll
+            for (int e = 0; e < E; ++e) {
+                acc_r[e] *= out_scale;
+            }
+            fp4_rotate_head_warp<E, false>(acc_r, lane);
+        }
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            acc_out[q_off + (size_t)(base + e)] = acc_r[e];
         }
         if (lane == 0) {
             row_max[stat_off] = m;
@@ -1389,6 +1782,126 @@ static int dispatch_prefill_tile_merge(
     return cudaGetLastError();
 }
 
+static int dispatch_attend_gathered_fp4(
+    const float* q,
+    const uint8_t* cache_k_fp4,
+    const uint8_t* cache_k_scales,
+    const uint8_t* cache_v_fp4,
+    const uint8_t* cache_v_scales,
+    const int* slot_table,
+    const int* head_lens,
+    float* out,
+    int n_head,
+    int kv_heads,
+    int head_dim,
+    int total_slots,
+    int slot_stride,
+    int attended_len,
+    float scale,
+    float softcap,
+    cudaStream_t stream) {
+    const size_t smem = 8u * (size_t)head_dim * sizeof(float);
+    switch (head_dim) {
+    case 32:
+        specache_attend_gathered_fp4_kernel<1><<<n_head, 256, smem, stream>>>(
+            q, cache_k_fp4, cache_k_scales, cache_v_fp4, cache_v_scales, slot_table, head_lens,
+            out, n_head, kv_heads, total_slots, slot_stride, attended_len, scale, softcap);
+        break;
+    case 64:
+        specache_attend_gathered_fp4_kernel<2><<<n_head, 256, smem, stream>>>(
+            q, cache_k_fp4, cache_k_scales, cache_v_fp4, cache_v_scales, slot_table, head_lens,
+            out, n_head, kv_heads, total_slots, slot_stride, attended_len, scale, softcap);
+        break;
+    case 128:
+        specache_attend_gathered_fp4_kernel<4><<<n_head, 256, smem, stream>>>(
+            q, cache_k_fp4, cache_k_scales, cache_v_fp4, cache_v_scales, slot_table, head_lens,
+            out, n_head, kv_heads, total_slots, slot_stride, attended_len, scale, softcap);
+        break;
+    case 256:
+        specache_attend_gathered_fp4_kernel<8><<<n_head, 256, smem, stream>>>(
+            q, cache_k_fp4, cache_k_scales, cache_v_fp4, cache_v_scales, slot_table, head_lens,
+            out, n_head, kv_heads, total_slots, slot_stride, attended_len, scale, softcap);
+        break;
+    case 512:
+        specache_attend_gathered_fp4_kernel<16><<<n_head, 256, smem, stream>>>(
+            q, cache_k_fp4, cache_k_scales, cache_v_fp4, cache_v_scales, slot_table, head_lens,
+            out, n_head, kv_heads, total_slots, slot_stride, attended_len, scale, softcap);
+        break;
+    default:
+        return cudaErrorInvalidValue;
+    }
+    return cudaGetLastError();
+}
+
+static int dispatch_prefill_tile_merge_fp4(
+    const float* q,
+    const uint8_t* tile_k_fp4,
+    const uint8_t* tile_k_scales,
+    const uint8_t* tile_v_fp4,
+    const uint8_t* tile_v_scales,
+    float* acc_out,
+    float* row_max,
+    float* row_sum,
+    int n_rows,
+    int q_start_pos,
+    int tile_start,
+    int tile_len,
+    int n_head,
+    int kv_heads,
+    int head_dim,
+    bool is_first_tile,
+    bool is_last_tile,
+    float scale,
+    float softcap,
+    cudaStream_t stream) {
+    dim3 grid((n_rows + 7) / 8, n_head);
+    switch (head_dim) {
+    case 32: {
+        const size_t smem = 2u * 32u * 32u * sizeof(float);
+        specache_prefill_tile_merge_fp4_kernel<1, 32><<<grid, 256, smem, stream>>>(
+            q, tile_k_fp4, tile_k_scales, tile_v_fp4, tile_v_scales, acc_out, row_max, row_sum,
+            n_rows, q_start_pos, tile_start, tile_len, n_head, kv_heads, is_first_tile,
+            is_last_tile, scale, softcap);
+        break;
+    }
+    case 64: {
+        const size_t smem = 2u * 32u * 64u * sizeof(float);
+        specache_prefill_tile_merge_fp4_kernel<2, 32><<<grid, 256, smem, stream>>>(
+            q, tile_k_fp4, tile_k_scales, tile_v_fp4, tile_v_scales, acc_out, row_max, row_sum,
+            n_rows, q_start_pos, tile_start, tile_len, n_head, kv_heads, is_first_tile,
+            is_last_tile, scale, softcap);
+        break;
+    }
+    case 128: {
+        const size_t smem = 2u * 16u * 128u * sizeof(float);
+        specache_prefill_tile_merge_fp4_kernel<4, 16><<<grid, 256, smem, stream>>>(
+            q, tile_k_fp4, tile_k_scales, tile_v_fp4, tile_v_scales, acc_out, row_max, row_sum,
+            n_rows, q_start_pos, tile_start, tile_len, n_head, kv_heads, is_first_tile,
+            is_last_tile, scale, softcap);
+        break;
+    }
+    case 256: {
+        const size_t smem = 2u * 8u * 256u * sizeof(float);
+        specache_prefill_tile_merge_fp4_kernel<8, 8><<<grid, 256, smem, stream>>>(
+            q, tile_k_fp4, tile_k_scales, tile_v_fp4, tile_v_scales, acc_out, row_max, row_sum,
+            n_rows, q_start_pos, tile_start, tile_len, n_head, kv_heads, is_first_tile,
+            is_last_tile, scale, softcap);
+        break;
+    }
+    case 512: {
+        const size_t smem = 2u * 4u * 512u * sizeof(float);
+        specache_prefill_tile_merge_fp4_kernel<16, 4><<<grid, 256, smem, stream>>>(
+            q, tile_k_fp4, tile_k_scales, tile_v_fp4, tile_v_scales, acc_out, row_max, row_sum,
+            n_rows, q_start_pos, tile_start, tile_len, n_head, kv_heads, is_first_tile,
+            is_last_tile, scale, softcap);
+        break;
+    }
+    default:
+        return cudaErrorInvalidValue;
+    }
+    return cudaGetLastError();
+}
+
 } // namespace
 
 extern "C" {
@@ -1491,18 +2004,26 @@ int mantleCudaSpecacheAppendKV(
     float* cache_k_scales,
     int8_t* cache_v_q8,
     float* cache_v_scales,
+    uint8_t* cache_k_fp4,
+    uint8_t* cache_k_fp4_scales,
+    uint8_t* cache_v_fp4,
+    uint8_t* cache_v_fp4_scales,
     uint16_t* mirror_k_f16,
     uint16_t* mirror_v_f16,
     int8_t* mirror_k_q8,
     float* mirror_k_scales,
     int8_t* mirror_v_q8,
     float* mirror_v_scales,
+    uint8_t* mirror_k_fp4,
+    uint8_t* mirror_k_fp4_scales,
+    uint8_t* mirror_v_fp4,
+    uint8_t* mirror_v_fp4_scales,
     const int* head_slots,
     int uniform_slot,
     int kv_heads,
     int total_slots,
     int head_dim,
-    int use_q8,
+    int kv_mode,
     cudaStream_t stream) {
     if (!k_f32 || !v_f32 || kv_heads <= 0 || total_slots <= 0 || head_dim <= 0) {
         return cudaErrorInvalidValue;
@@ -1512,7 +2033,45 @@ int mantleCudaSpecacheAppendKV(
     }
     const int head_blocks = (head_dim + 31) / 32;
     dim3 grid(kv_heads, 2);
-    if (use_q8) {
+    if (kv_mode == KV_MODE_FP4) {
+        if (!cache_k_fp4 || !cache_k_fp4_scales || !cache_v_fp4 || !cache_v_fp4_scales) {
+            return cudaErrorInvalidValue;
+        }
+        switch (head_dim) {
+        case 32:
+            specache_append_kv_fp4_kernel<1><<<grid, 32, 0, stream>>>(
+                k_f32, v_f32, cache_k_fp4, cache_k_fp4_scales, cache_v_fp4, cache_v_fp4_scales,
+                mirror_k_fp4, mirror_k_fp4_scales, mirror_v_fp4, mirror_v_fp4_scales, head_slots,
+                uniform_slot, kv_heads, total_slots);
+            break;
+        case 64:
+            specache_append_kv_fp4_kernel<2><<<grid, 32, 0, stream>>>(
+                k_f32, v_f32, cache_k_fp4, cache_k_fp4_scales, cache_v_fp4, cache_v_fp4_scales,
+                mirror_k_fp4, mirror_k_fp4_scales, mirror_v_fp4, mirror_v_fp4_scales, head_slots,
+                uniform_slot, kv_heads, total_slots);
+            break;
+        case 128:
+            specache_append_kv_fp4_kernel<4><<<grid, 32, 0, stream>>>(
+                k_f32, v_f32, cache_k_fp4, cache_k_fp4_scales, cache_v_fp4, cache_v_fp4_scales,
+                mirror_k_fp4, mirror_k_fp4_scales, mirror_v_fp4, mirror_v_fp4_scales, head_slots,
+                uniform_slot, kv_heads, total_slots);
+            break;
+        case 256:
+            specache_append_kv_fp4_kernel<8><<<grid, 32, 0, stream>>>(
+                k_f32, v_f32, cache_k_fp4, cache_k_fp4_scales, cache_v_fp4, cache_v_fp4_scales,
+                mirror_k_fp4, mirror_k_fp4_scales, mirror_v_fp4, mirror_v_fp4_scales, head_slots,
+                uniform_slot, kv_heads, total_slots);
+            break;
+        case 512:
+            specache_append_kv_fp4_kernel<16><<<grid, 32, 0, stream>>>(
+                k_f32, v_f32, cache_k_fp4, cache_k_fp4_scales, cache_v_fp4, cache_v_fp4_scales,
+                mirror_k_fp4, mirror_k_fp4_scales, mirror_v_fp4, mirror_v_fp4_scales, head_slots,
+                uniform_slot, kv_heads, total_slots);
+            break;
+        default:
+            return cudaErrorInvalidValue;
+        }
+    } else if (kv_mode == KV_MODE_Q8) {
         if (!cache_k_q8 || !cache_k_scales || !cache_v_q8 || !cache_v_scales) {
             return cudaErrorInvalidValue;
         }
@@ -1522,7 +2081,7 @@ int mantleCudaSpecacheAppendKV(
             cache_v_scales, nullptr, nullptr, mirror_k_q8, mirror_k_scales, mirror_v_q8,
             mirror_v_scales, head_slots, uniform_slot, kv_heads, total_slots, head_dim,
             head_blocks);
-    } else {
+    } else if (kv_mode == KV_MODE_F16) {
         if (!cache_k_f16 || !cache_v_f16) {
             return cudaErrorInvalidValue;
         }
@@ -1531,6 +2090,8 @@ int mantleCudaSpecacheAppendKV(
             k_f32, v_f32, cache_k_f16, cache_v_f16, nullptr, nullptr, nullptr, nullptr,
             mirror_k_f16, mirror_v_f16, nullptr, nullptr, nullptr, nullptr, head_slots,
             uniform_slot, kv_heads, total_slots, head_dim, head_blocks);
+    } else {
+        return cudaErrorInvalidValue;
     }
     return cudaGetLastError();
 }
@@ -1542,18 +2103,26 @@ int mantleCudaSpecacheScatterMisses(
     const float* src_k_scales,
     const int8_t* src_v_q8,
     const float* src_v_scales,
+    const uint8_t* src_k_fp4,
+    const uint8_t* src_k_fp4_scales,
+    const uint8_t* src_v_fp4,
+    const uint8_t* src_v_fp4_scales,
     uint16_t* cache_k_f16,
     uint16_t* cache_v_f16,
     int8_t* cache_k_q8,
     float* cache_k_scales,
     int8_t* cache_v_q8,
     float* cache_v_scales,
+    uint8_t* cache_k_fp4,
+    uint8_t* cache_k_fp4_scales,
+    uint8_t* cache_v_fp4,
+    uint8_t* cache_v_fp4_scales,
     const int* miss_desc,
     int n_misses,
     int kv_heads,
     int total_slots,
     int head_dim,
-    int use_q8,
+    int kv_mode,
     cudaStream_t stream) {
     if (n_misses < 0 || kv_heads <= 0 || total_slots <= 0 || head_dim <= 0) {
         return cudaErrorInvalidValue;
@@ -1566,23 +2135,38 @@ int mantleCudaSpecacheScatterMisses(
     }
     const int head_blocks = (head_dim + 31) / 32;
     const int block = min(256, max(32, ((head_dim + 31) / 32) * 32));
-    if (use_q8) {
+    if (kv_mode == KV_MODE_FP4) {
+        if ((head_dim & 15) != 0 || !src_k_fp4 || !src_k_fp4_scales || !src_v_fp4 ||
+            !src_v_fp4_scales || !cache_k_fp4 || !cache_k_fp4_scales || !cache_v_fp4 ||
+            !cache_v_fp4_scales) {
+            return cudaErrorInvalidValue;
+        }
+        specache_scatter_misses_kernel<KV_MODE_FP4><<<n_misses, block, 0, stream>>>(
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, src_k_fp4, src_k_fp4_scales,
+            src_v_fp4, src_v_fp4_scales, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            cache_k_fp4, cache_k_fp4_scales, cache_v_fp4, cache_v_fp4_scales, miss_desc, n_misses,
+            kv_heads, total_slots, head_dim, head_blocks);
+    } else if (kv_mode == KV_MODE_Q8) {
         if (!src_k_q8 || !src_k_scales || !src_v_q8 || !src_v_scales ||
             !cache_k_q8 || !cache_k_scales || !cache_v_q8 || !cache_v_scales) {
             return cudaErrorInvalidValue;
         }
-        specache_scatter_misses_kernel<true><<<n_misses, block, 0, stream>>>(
-            nullptr, nullptr, src_k_q8, src_k_scales, src_v_q8, src_v_scales,
-            nullptr, nullptr, cache_k_q8, cache_k_scales, cache_v_q8, cache_v_scales,
-            miss_desc, n_misses, kv_heads, total_slots, head_dim, head_blocks);
-    } else {
+        specache_scatter_misses_kernel<KV_MODE_Q8><<<n_misses, block, 0, stream>>>(
+            nullptr, nullptr, src_k_q8, src_k_scales, src_v_q8, src_v_scales, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, cache_k_q8, cache_k_scales, cache_v_q8,
+            cache_v_scales, nullptr, nullptr, nullptr, nullptr, miss_desc, n_misses, kv_heads,
+            total_slots, head_dim, head_blocks);
+    } else if (kv_mode == KV_MODE_F16) {
         if (!src_k_f16 || !src_v_f16 || !cache_k_f16 || !cache_v_f16) {
             return cudaErrorInvalidValue;
         }
-        specache_scatter_misses_kernel<false><<<n_misses, block, 0, stream>>>(
-            src_k_f16, src_v_f16, nullptr, nullptr, nullptr, nullptr,
-            cache_k_f16, cache_v_f16, nullptr, nullptr, nullptr, nullptr,
-            miss_desc, n_misses, kv_heads, total_slots, head_dim, head_blocks);
+        specache_scatter_misses_kernel<KV_MODE_F16><<<n_misses, block, 0, stream>>>(
+            src_k_f16, src_v_f16, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, cache_k_f16, cache_v_f16, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, miss_desc, n_misses, kv_heads, total_slots, head_dim,
+            head_blocks);
+    } else {
+        return cudaErrorInvalidValue;
     }
     return cudaGetLastError();
 }
@@ -1595,6 +2179,10 @@ int mantleCudaSpecacheAttendGatheredF32(
     const float* cache_k_scales,
     const int8_t* cache_v_q8,
     const float* cache_v_scales,
+    const uint8_t* cache_k_fp4,
+    const uint8_t* cache_k_fp4_scales,
+    const uint8_t* cache_v_fp4,
+    const uint8_t* cache_v_fp4_scales,
     const int* slot_table,
     const int* head_lens,
     float* out,
@@ -1604,7 +2192,7 @@ int mantleCudaSpecacheAttendGatheredF32(
     int total_slots,
     int slot_stride,
     int attended_len,
-    int use_q8,
+    int kv_mode,
     float scale,
     float softcap,
     cudaStream_t stream) {
@@ -1615,7 +2203,16 @@ int mantleCudaSpecacheAttendGatheredF32(
         return cudaErrorInvalidValue;
     }
     const int head_blocks = (head_dim + 31) / 32;
-    if (use_q8) {
+    if (kv_mode == KV_MODE_FP4) {
+        if (!cache_k_fp4 || !cache_k_fp4_scales || !cache_v_fp4 || !cache_v_fp4_scales) {
+            return cudaErrorInvalidValue;
+        }
+        return dispatch_attend_gathered_fp4(
+            q, cache_k_fp4, cache_k_fp4_scales, cache_v_fp4, cache_v_fp4_scales, slot_table,
+            head_lens, out, n_head, kv_heads, head_dim, total_slots, slot_stride, attended_len,
+            scale, softcap, stream);
+    }
+    if (kv_mode == KV_MODE_Q8) {
         if (!cache_k_q8 || !cache_k_scales || !cache_v_q8 || !cache_v_scales) {
             return cudaErrorInvalidValue;
         }
@@ -1624,13 +2221,16 @@ int mantleCudaSpecacheAttendGatheredF32(
             slot_table, head_lens, out, n_head, kv_heads, head_dim, head_blocks, total_slots,
             slot_stride, attended_len, scale, softcap, stream);
     }
-    if (!cache_k_f16 || !cache_v_f16) {
-        return cudaErrorInvalidValue;
+    if (kv_mode == KV_MODE_F16) {
+        if (!cache_k_f16 || !cache_v_f16) {
+            return cudaErrorInvalidValue;
+        }
+        return dispatch_attend_gathered<false>(
+            q, cache_k_f16, cache_v_f16, nullptr, nullptr, nullptr, nullptr,
+            slot_table, head_lens, out, n_head, kv_heads, head_dim, head_blocks, total_slots,
+            slot_stride, attended_len, scale, softcap, stream);
     }
-    return dispatch_attend_gathered<false>(
-        q, cache_k_f16, cache_v_f16, nullptr, nullptr, nullptr, nullptr,
-        slot_table, head_lens, out, n_head, kv_heads, head_dim, head_blocks, total_slots,
-        slot_stride, attended_len, scale, softcap, stream);
+    return cudaErrorInvalidValue;
 }
 
 int mantleCudaSpecachePrefillTileMergeF32(
@@ -1641,6 +2241,10 @@ int mantleCudaSpecachePrefillTileMergeF32(
     const float* tile_k_scales,
     const int8_t* tile_v_q8,
     const float* tile_v_scales,
+    const uint8_t* tile_k_fp4,
+    const uint8_t* tile_k_fp4_scales,
+    const uint8_t* tile_v_fp4,
+    const uint8_t* tile_v_fp4_scales,
     float* acc_out,
     float* row_max,
     float* row_sum,
@@ -1651,7 +2255,7 @@ int mantleCudaSpecachePrefillTileMergeF32(
     int n_head,
     int kv_heads,
     int head_dim,
-    int use_q8,
+    int kv_mode,
     int is_first_tile,
     int is_last_tile,
     float scale,
@@ -1663,7 +2267,17 @@ int mantleCudaSpecachePrefillTileMergeF32(
         return cudaErrorInvalidValue;
     }
     const int head_blocks = (head_dim + 31) / 32;
-    if (use_q8) {
+    if (kv_mode == KV_MODE_FP4) {
+        if (tile_len > 0 &&
+            (!tile_k_fp4 || !tile_k_fp4_scales || !tile_v_fp4 || !tile_v_fp4_scales)) {
+            return cudaErrorInvalidValue;
+        }
+        return dispatch_prefill_tile_merge_fp4(
+            q, tile_k_fp4, tile_k_fp4_scales, tile_v_fp4, tile_v_fp4_scales, acc_out, row_max,
+            row_sum, n_rows, q_start_pos, tile_start, tile_len, n_head, kv_heads, head_dim,
+            is_first_tile != 0, is_last_tile != 0, scale, softcap, stream);
+    }
+    if (kv_mode == KV_MODE_Q8) {
         if (tile_len > 0 && (!tile_k_q8 || !tile_k_scales || !tile_v_q8 || !tile_v_scales)) {
             return cudaErrorInvalidValue;
         }
@@ -1673,14 +2287,17 @@ int mantleCudaSpecachePrefillTileMergeF32(
             kv_heads, head_dim, head_blocks, is_first_tile != 0, is_last_tile != 0, scale,
             softcap, stream);
     }
-    if (tile_len > 0 && (!tile_k_f16 || !tile_v_f16)) {
-        return cudaErrorInvalidValue;
+    if (kv_mode == KV_MODE_F16) {
+        if (tile_len > 0 && (!tile_k_f16 || !tile_v_f16)) {
+            return cudaErrorInvalidValue;
+        }
+        return dispatch_prefill_tile_merge<false>(
+            q, tile_k_f16, tile_v_f16, nullptr, nullptr, nullptr, nullptr,
+            acc_out, row_max, row_sum, n_rows, q_start_pos, tile_start, tile_len, n_head,
+            kv_heads, head_dim, head_blocks, is_first_tile != 0, is_last_tile != 0, scale,
+            softcap, stream);
     }
-    return dispatch_prefill_tile_merge<false>(
-        q, tile_k_f16, tile_v_f16, nullptr, nullptr, nullptr, nullptr,
-        acc_out, row_max, row_sum, n_rows, q_start_pos, tile_start, tile_len, n_head,
-        kv_heads, head_dim, head_blocks, is_first_tile != 0, is_last_tile != 0, scale,
-        softcap, stream);
+    return cudaErrorInvalidValue;
 }
 
 } // extern "C"
