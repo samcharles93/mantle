@@ -26,6 +26,7 @@ pub(super) fn run_decoder_layers_inner(
     lm_head_multiplier: f32,
     final_logit_softcap: f32,
     attn_logit_softcap: f32,
+    mamba_cfg: MambaRuntimeConfig,
     int8_decode: Int8Decode,
     dev_meta: Option<&DeviceBuffer>,
     mut graphs: Option<&mut GraphCache>,
@@ -133,6 +134,7 @@ pub(super) fn run_decoder_layers_inner(
                         post_norm_eps,
                         residual_scale,
                         attn_logit_softcap,
+                        mamba_cfg,
                         int8_decode,
                         Some(step_meta),
                         pending_residual,
@@ -179,6 +181,7 @@ pub(super) fn run_decoder_layers_inner(
                         post_norm_eps,
                         residual_scale,
                         attn_logit_softcap,
+                        mamba_cfg,
                         int8_decode,
                         Some(step_meta),
                         None,
@@ -226,6 +229,7 @@ pub(super) fn run_decoder_layers_inner(
                     post_norm_eps,
                     residual_scale,
                     attn_logit_softcap,
+                    mamba_cfg,
                     int8_decode,
                     None,
                     Some(graphs_ref),
@@ -289,6 +293,7 @@ pub(super) fn run_decoder_layers_inner(
                 post_norm_eps,
                 residual_scale,
                 attn_logit_softcap,
+                mamba_cfg,
                 int8_decode,
                 dev_meta,
                 graphs.as_deref_mut(),
@@ -487,6 +492,7 @@ fn run_single_layer_pre_ffn(
     post_norm_eps: f32,
     residual_scale: f32,
     attn_logit_softcap: f32,
+    mamba_cfg: MambaRuntimeConfig,
     int8_decode: Int8Decode,
     dev_meta: Option<&DeviceBuffer>,
     graphs: Option<&mut GraphCache>,
@@ -533,10 +539,45 @@ fn run_single_layer_pre_ffn(
         }
         .run_with_post_eps(cuda, post_norm_eps)?;
     }
-    let attn_ready = ready.take();
+    let mut attn_ready = ready.take();
 
     let _p = PhaseScope::new(cuda, Phase::Attention);
     let _n = nvtx_range!("L{index} attn_block [1x{}]", dims.hidden);
+    let has_mamba = layer.mamba.is_some();
+    if let Some(m) = &mut layer.mamba {
+        let _r = span!(
+            cuda,
+            Op::Recurrent,
+            Cost::traffic(0),
+            "L{index} mamba [1 row]"
+        );
+        let mamba_ready = if mamba_cfg.has_ssm_in_scale() {
+            None
+        } else {
+            attn_ready
+        };
+        run_mamba(
+            cuda,
+            blas,
+            scratch,
+            m,
+            mamba_cfg,
+            rms_epsilon,
+            int8_decode,
+            mamba_ready,
+        )?;
+        // Mamba's out_proj overwrites scratch.x_quant / scratch.x_scale.
+        attn_ready = None;
+    }
+    if mamba_cfg.has_attn_in_scale() {
+        scale_f32_in_place_n(
+            cuda,
+            &mut scratch.norm,
+            mamba_cfg.attn_in_scale,
+            dims.hidden,
+        )?;
+        attn_ready = None;
+    }
     if let Some(conv) = &mut layer.short_conv {
         let _r = span!(
             cuda,
@@ -586,6 +627,22 @@ fn run_single_layer_pre_ffn(
             int8_decode,
             attn_ready,
         )?;
+    }
+    if mamba_cfg.has_attn_out_scale() {
+        scale_f32_in_place_n(
+            cuda,
+            &mut scratch.proj,
+            mamba_cfg.attn_out_scale,
+            dims.hidden,
+        )?;
+    }
+    if has_mamba {
+        let mamba_out = &scratch
+            .mamba
+            .as_ref()
+            .ok_or_else(|| unsupported("missing Mamba scratch buffers"))?
+            .out;
+        add_vectors_n(cuda, &mut scratch.proj, mamba_out, dims.hidden)?;
     }
     drop(_n);
     drop(_p);
@@ -716,6 +773,7 @@ fn run_single_layer_segment(
     post_norm_eps: f32,
     residual_scale: f32,
     attn_logit_softcap: f32,
+    mamba_cfg: MambaRuntimeConfig,
     int8_decode: Int8Decode,
     dev_meta: Option<&DeviceBuffer>,
     mut pending_residual: bool,
@@ -744,6 +802,7 @@ fn run_single_layer_segment(
             post_norm_eps,
             residual_scale,
             attn_logit_softcap,
+            mamba_cfg,
             int8_decode,
             dev_meta,
             None,
@@ -935,6 +994,9 @@ pub(super) fn attn_quantised_width(layer: &DeviceLayer, mode: Int8Decode) -> Opt
     }
     if let Some(dn) = &layer.delta_net {
         return quantised_width(&dn.qkv_proj);
+    }
+    if let Some(m) = &layer.mamba {
+        return quantised_width(&m.in_proj);
     }
     quantised_width(&layer.attention.as_ref()?.wq)
 }

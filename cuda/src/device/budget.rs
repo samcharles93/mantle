@@ -17,6 +17,10 @@ pub(super) fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
     let mut max_delta_value_dim = 0usize;
     let mut max_delta_conv_dim = 0usize;
     let mut max_delta_value_heads = 0usize;
+    let mut max_mamba_proj = 0usize;
+    let mut max_mamba_inner = 0usize;
+    let mut max_mamba_conv_channels = 0usize;
+    let mut max_mamba_heads = 0usize;
     let mut max_gate_concat = 0usize;
     let mut have_attention = false;
     let mut has_v_norm = false;
@@ -50,6 +54,13 @@ pub(super) fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
             max_delta_value_dim = max_delta_value_dim.max(dn.value_dim);
             max_delta_conv_dim = max_delta_conv_dim.max(2 * dn.key_dim + dn.value_dim);
             max_delta_value_heads = max_delta_value_heads.max(dn.num_value_heads);
+        }
+        if let Some(ml) = &layer.mamba {
+            let d_in_proj = ml.inner + ml.conv_channels + ml.head_count;
+            max_mamba_proj = max_mamba_proj.max(d_in_proj);
+            max_mamba_inner = max_mamba_inner.max(ml.inner);
+            max_mamba_conv_channels = max_mamba_conv_channels.max(ml.conv_channels);
+            max_mamba_heads = max_mamba_heads.max(ml.head_count);
         }
         if let Some(qsa) = &layer.qsa_indexer {
             let keep = qsa.budget / qsa.compress_ratio;
@@ -116,6 +127,10 @@ pub(super) fn dims_of(instance: &Instance) -> Result<Dims, DeviceError> {
         max_delta_value_dim,
         max_delta_conv_dim,
         max_delta_value_heads,
+        max_mamba_proj,
+        max_mamba_inner,
+        max_mamba_conv_channels,
+        max_mamba_heads,
         ple_hidden,
         ple_layer_count,
         max_gate_concat,
@@ -200,6 +215,10 @@ fn account_layer_weights(
         ] {
             account_weight(weight, seen, total)?;
         }
+    }
+    if let Some(ml) = &layer.mamba {
+        account_weight(&ml.in_proj, seen, total)?;
+        account_weight(&ml.out_proj, seen, total)?;
     }
     match &layer.moe {
         None => {
@@ -503,6 +522,21 @@ fn planned_single_layer_aux_bytes(
             .and_then(|v| v.checked_add(dn.dt_bias.len()))
             .and_then(|v| v.checked_add(dn.recurrent_state.len()))
             .ok_or_else(|| shape("residency", "DeltaNet aux size overflows usize"))?;
+        add_typed(bytes, count, total, 4)?;
+    }
+    if let Some(ml) = &layer.mamba {
+        let total = ml
+            .conv
+            .data
+            .len()
+            .checked_add(ml.conv_bias.as_ref().map_or(0, |b| b.len()))
+            .and_then(|v| v.checked_add(ml.a_log.len()))
+            .and_then(|v| v.checked_add(ml.d.len()))
+            .and_then(|v| v.checked_add(ml.dt_bias.len()))
+            .and_then(|v| v.checked_add(ml.norm.as_ref().map_or(0, |n| n.len())))
+            .and_then(|v| v.checked_add(ml.conv_state.len().max(1)))
+            .and_then(|v| v.checked_add(ml.ssm_state.len()))
+            .ok_or_else(|| shape("residency", "Mamba aux size overflows usize"))?;
         add_typed(bytes, count, total, 4)?;
     }
     if let Some(norm) = &layer.attn_q_norm {
@@ -941,6 +975,16 @@ pub(super) fn layer_aux_byte_len(layer: &DeviceLayer) -> usize {
             + dn.a_log.byte_len()
             + dn.dt_bias.byte_len()
             + dn.recurrent_state.byte_len();
+    }
+    if let Some(ml) = &layer.mamba {
+        total += ml.conv_kernel.byte_len()
+            + ml.conv_bias.as_ref().map_or(0, DeviceBuffer::byte_len)
+            + ml.a_log.byte_len()
+            + ml.d.byte_len()
+            + ml.dt_bias.byte_len()
+            + ml.norm.as_ref().map_or(0, DeviceBuffer::byte_len)
+            + ml.conv_state.byte_len()
+            + ml.ssm_state.byte_len();
     }
     if let Some(attention) = &layer.attention {
         total += attention.q_norm.as_ref().map_or(0, DeviceBuffer::byte_len)

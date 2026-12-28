@@ -431,31 +431,37 @@ fn synth_instance(arch: &str, profile: Profile) -> Instance {
             });
         }
         Profile::Mamba => {
+            let head_count = 2usize;
+            let mamba_head_dim = hidden / head_count;
+            let d_state = 4usize;
+            let groups = 1usize;
+            let conv_channels = hidden + 2 * groups * d_state;
+            let d_in_proj = hidden + conv_channels + head_count;
             layer.mamba = Some(MambaLayer {
-                in_proj: bf16_weight("m_in", 2 * hidden, hidden),
+                in_proj: bf16_weight("m_in", d_in_proj, hidden),
                 out_proj: bf16_weight("m_out", hidden, hidden),
                 conv: ConvKernel {
                     name: "m_c".into(),
                     dtype: DType::F32,
-                    rows: hidden,
+                    rows: conv_channels,
                     cols: 4,
-                    data: vec![0.0; hidden * 4],
+                    data: vec![0.0; conv_channels * 4],
                 },
                 conv_bias: None,
-                a_log: norm_vec("m_alog", 2),
-                d: norm_vec("m_d", 2),
-                dt_bias: norm_vec("m_dt", 2),
+                a_log: norm_vec("m_alog", head_count),
+                d: norm_vec("m_d", head_count),
+                dt_bias: norm_vec("m_dt", head_count),
                 norm: None,
                 inner: hidden,
-                head_count: 2,
-                head_dim,
-                d_state: 4,
-                groups: 1,
-                group_size: 1,
+                head_count,
+                head_dim: mamba_head_dim,
+                d_state,
+                groups,
+                group_size: head_count / groups,
                 conv_kernel: 4,
-                conv_channels: hidden,
-                conv_state: vec![0.0; 3 * hidden],
-                ssm_state: vec![0.0; 2 * head_dim * 4],
+                conv_channels,
+                conv_state: vec![0.0; 3 * conv_channels],
+                ssm_state: vec![0.0; head_count * mamba_head_dim * d_state],
             });
         }
         Profile::Gemma4Ple | Profile::Gemma3nPle => {
@@ -642,10 +648,7 @@ fn evaluate_all() -> Vec<Row> {
                 };
 
             let cuda_prefill = (is_decoder
-                && !matches!(
-                    entry.profile,
-                    Profile::Mamba | Profile::ZayaCca | Profile::Unsupported
-                ))
+                && !matches!(entry.profile, Profile::ZayaCca | Profile::Unsupported))
                 || matches!(entry.profile, Profile::InklingLooped | Profile::Dory2Looped);
             let cuda_cb = matches!(
                 entry.profile,
@@ -655,6 +658,7 @@ fn evaluate_all() -> Vec<Row> {
                     | Profile::ShortConv
                     | Profile::DeltaNet
                     | Profile::QsaDeltaNet
+                    | Profile::Mamba
                     | Profile::Gemma4Ple
                     | Profile::Gemma3nPle
                     | Profile::FusedQGate
@@ -662,10 +666,7 @@ fn evaluate_all() -> Vec<Row> {
                     | Profile::Dory2Looped
             );
             let cuda_graphs = (is_decoder
-                && !matches!(
-                    entry.profile,
-                    Profile::Mamba | Profile::ZayaCca | Profile::Unsupported
-                ))
+                && !matches!(entry.profile, Profile::ZayaCca | Profile::Unsupported))
                 || matches!(entry.profile, Profile::InklingLooped | Profile::Dory2Looped);
             let mtp = spec.prediction.is_some()
                 || spec.name == "inkling2_loop"

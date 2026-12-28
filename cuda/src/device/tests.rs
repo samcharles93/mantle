@@ -459,15 +459,12 @@ fn unsupported_instance_and_config_fields_are_rejected() {
         ("unpadded_vocab_size exceeds vocab", |i| {
             i.config.unpadded_vocab_size = i.config.vocab_size + 1
         }),
-        ("attention_in_multiplier", |i| {
-            i.config.attention_in_multiplier = 2.0
+        ("non-finite attention_in_multiplier", |i| {
+            i.config.attention_in_multiplier = f32::NAN
         }),
-        ("attention_out_multiplier", |i| {
-            i.config.attention_out_multiplier = 0.5
+        ("non-finite ssm_out_multiplier", |i| {
+            i.config.ssm_out_multiplier = f32::INFINITY
         }),
-        ("ssm_in_multiplier", |i| i.config.ssm_in_multiplier = 2.0),
-        ("ssm_out_multiplier", |i| i.config.ssm_out_multiplier = 0.5),
-        ("mamba_inner", |i| i.config.mamba_inner = 64),
         ("config hidden_act swish", |i| {
             i.config.hidden_act = "swish".to_string()
         }),
@@ -6514,4 +6511,324 @@ fn resolve_auto_qsa_specache_engages_for_long_context_partial_offload() {
         .expect("short ctx")
         .is_none()
     );
+}
+
+fn synthetic_mamba_hybrid_instance(
+    mamba_rms_norm: bool,
+    mamba_norm_before_gate: bool,
+    with_conv_bias: bool,
+    d_state: usize,
+) -> Instance {
+    use mantle_engine::runtime::MambaLayer;
+
+    let hidden = 64;
+    let ffn = 128;
+    let vocab = 48;
+    let max_context = 64;
+    let head_count = 4;
+    let head_kv = 2;
+    let head_dim = 16;
+    let q_dim = head_count * head_dim;
+    let kv_stride = head_kv * head_dim;
+
+    let mamba_heads = 4;
+    let mamba_head_dim = 16;
+    let mamba_inner = mamba_heads * mamba_head_dim;
+    let mamba_groups = 2;
+    let mamba_group_size = mamba_heads / mamba_groups;
+    let conv_channels = mamba_inner + 2 * mamba_groups * d_state;
+    let conv_kernel = 4;
+    let d_in_proj = mamba_inner + conv_channels + mamba_heads;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next_f32(&mut self, scale: f32) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((self.0 >> 33) as u32) as f32 / (u32::MAX as f32);
+            (u - 0.5) * 2.0 * scale
+        }
+        fn weight(&mut self, name: &str, rows: usize, cols: usize, scale: f32) -> Weight {
+            let mut bytes = Vec::with_capacity(rows * cols * 4);
+            for _ in 0..rows * cols {
+                bytes.extend_from_slice(&self.next_f32(scale).to_le_bytes());
+            }
+            Weight::Dense {
+                name: name.to_string(),
+                mat: Mat::from_owned(rows, cols, ModelDType::F32, bytes).expect("f32 mat"),
+            }
+        }
+        fn vec(&mut self, name: &str, len: usize, base: f32, scale: f32) -> LoadedVec {
+            LoadedVec {
+                name: name.to_string(),
+                dtype: ModelDType::F32,
+                values: (0..len).map(|_| base + self.next_f32(scale)).collect(),
+            }
+        }
+    }
+    let mut rng = Rng(0x4D41_4D42_4131u64
+        ^ ((mamba_rms_norm as u64) << 1)
+        ^ ((mamba_norm_before_gate as u64) << 2)
+        ^ ((with_conv_bias as u64) << 3)
+        ^ ((d_state as u64) << 8));
+
+    let base = supported_instance_with_heads(head_count, head_kv, head_dim);
+    let mut config = base.config.clone();
+    config.arch = "falcon_h1".to_string();
+    config.block_count = 2;
+    config.embedding_length = hidden;
+    config.ffn_length = ffn;
+    config.head_count = head_count;
+    config.head_dim = head_dim;
+    config.rotary_dim = head_dim;
+    config.head_count_kv = vec![head_kv; 2];
+    config.rms_epsilon = 1e-5;
+    config.context_length = max_context;
+    config.vocab_size = vocab;
+    config.attention_in_multiplier = 1.15;
+    config.attention_out_multiplier = 0.85;
+    config.ssm_in_multiplier = 1.25;
+    config.ssm_out_multiplier = 0.75;
+    config.mamba_rms_norm = mamba_rms_norm;
+    config.mamba_norm_before_gate = mamba_norm_before_gate;
+    config.time_step_min = 0.001;
+    config.time_step_max = 0.1;
+    config.time_step_floor = 1e-4;
+    config.mamba_inner = mamba_inner;
+    config.mamba_head_count = mamba_heads;
+    config.mamba_head_dim = mamba_head_dim;
+    config.mamba_d_state = d_state;
+    config.mamba_groups = mamba_groups;
+    config.mamba_conv_channels = conv_channels;
+    config.mamba_conv_kernel = conv_kernel;
+
+    let mut layers = Vec::with_capacity(2);
+    for l in 0..2 {
+        let mut layer = supported_instance_with_heads(head_count, head_kv, head_dim)
+            .layers
+            .pop()
+            .unwrap();
+        layer.residual = mantle_engine::runtime::Residual::Single {
+            attn_norm: rng.vec(&format!("l{l}.attn_norm"), hidden, 1.0, 0.1),
+            ffn_norm: rng.vec(&format!("l{l}.ffn_norm"), hidden, 1.0, 0.1),
+        };
+        layer.wq = Some(rng.weight(&format!("l{l}.wq"), q_dim, hidden, 0.12));
+        layer.wk = Some(rng.weight(&format!("l{l}.wk"), kv_stride, hidden, 0.12));
+        layer.wv = Some(rng.weight(&format!("l{l}.wv"), kv_stride, hidden, 0.12));
+        layer.wo = Some(rng.weight(&format!("l{l}.wo"), hidden, q_dim, 0.12));
+        layer.ffn_up = Some(rng.weight(&format!("l{l}.up"), ffn, hidden, 0.12));
+        layer.ffn_gate = Some(rng.weight(&format!("l{l}.gate"), ffn, hidden, 0.12));
+        layer.ffn_down = Some(rng.weight(&format!("l{l}.down"), hidden, ffn, 0.12));
+        layer.head_count = head_count;
+        layer.head_kv = head_kv;
+        layer.head_dim = head_dim;
+        layer.attn_scale = 1.0 / (head_dim as f32).sqrt();
+        layer.attn_cache = AttnCache::new(KvDtype::F16, kv_stride, max_context);
+        layer.mamba = Some(MambaLayer {
+            in_proj: rng.weight(&format!("l{l}.mamba.in_proj"), d_in_proj, hidden, 0.12),
+            out_proj: rng.weight(&format!("l{l}.mamba.out_proj"), hidden, mamba_inner, 0.12),
+            conv: ConvKernel {
+                name: format!("l{l}.mamba.conv"),
+                dtype: ModelDType::F32,
+                rows: conv_channels,
+                cols: conv_kernel,
+                data: (0..conv_channels * conv_kernel)
+                    .map(|_| rng.next_f32(0.15))
+                    .collect(),
+            },
+            conv_bias: with_conv_bias
+                .then(|| rng.vec(&format!("l{l}.mamba.conv_bias"), conv_channels, 0.0, 0.1)),
+            a_log: rng.vec(&format!("l{l}.mamba.a_log"), mamba_heads, -0.5, 0.2),
+            d: rng.vec(&format!("l{l}.mamba.d"), mamba_heads, 1.0, 0.1),
+            dt_bias: rng.vec(&format!("l{l}.mamba.dt_bias"), mamba_heads, -1.0, 0.3),
+            norm: mamba_rms_norm
+                .then(|| rng.vec(&format!("l{l}.mamba.norm"), mamba_inner, 1.0, 0.1)),
+            inner: mamba_inner,
+            head_count: mamba_heads,
+            head_dim: mamba_head_dim,
+            d_state,
+            groups: mamba_groups,
+            group_size: mamba_group_size,
+            conv_kernel,
+            conv_channels,
+            conv_state: vec![0.0; (conv_kernel - 1) * conv_channels],
+            ssm_state: vec![0.0; mamba_inner * d_state],
+        });
+        layers.push(layer);
+    }
+
+    let mut inst = base;
+    inst.config = config;
+    inst.embeddings = rng.weight("embed", vocab, hidden, 0.2);
+    inst.output = rng.weight("lm_head", vocab, hidden, 0.12);
+    inst.head_input =
+        mantle_engine::runtime::HeadInput::Norm(rng.vec("out_norm", hidden, 1.0, 0.1));
+    inst.layers = layers;
+    inst.head_count = head_count;
+    inst.rms_epsilon = 1e-5;
+    inst.max_context = max_context;
+    inst
+}
+
+#[test]
+fn mamba_hybrid_device_matches_cpu_decode_prefill_cb_park_and_rewind() {
+    use mantle_engine::forward::Model as CpuModel;
+
+    let Ok(_) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+
+    let max_abs = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+
+    for (rms_norm, norm_before_gate, with_conv_bias, d_state) in [
+        (false, false, true, 12usize),
+        (true, true, false, 16usize),
+        (true, false, true, 16usize),
+    ] {
+        let label = format!(
+            "rms_norm={rms_norm}, before_gate={norm_before_gate}, bias={with_conv_bias}, d_state={d_state}"
+        );
+        let cpu_inst =
+            synthetic_mamba_hybrid_instance(rms_norm, norm_before_gate, with_conv_bias, d_state);
+        let gpu_inst =
+            synthetic_mamba_hybrid_instance(rms_norm, norm_before_gate, with_conv_bias, d_state);
+
+        let mut cpu = CpuModel::new(cpu_inst).expect("cpu mamba model");
+        let mut gpu = DeviceModel::from_instance(
+            Cuda::new().expect("cuda"),
+            gpu_inst,
+            &DeviceOptions {
+                max_context: 64,
+                ..DeviceOptions::default()
+            },
+        )
+        .expect("gpu mamba model");
+        assert!(
+            gpu.supports_continuous_batch(),
+            "{label}: Mamba must support CUDA continuous batching"
+        );
+
+        // 1. Single-token decode parity (exercises CUDA graph capture & replay).
+        let tokens = [3u32, 11, 7, 25, 19, 4, 33, 12, 0, 29];
+        for (i, &tok) in tokens.iter().enumerate() {
+            let want = cpu.forward_token(tok as i32).expect("cpu decode");
+            let got = gpu.forward_token(tok).expect("gpu decode");
+            let diff = max_abs(&got, &want);
+            assert!(
+                diff < 5e-3,
+                "{label}: single-token step {i} CPU vs CUDA diff {diff:.3e}"
+            );
+        }
+
+        // 2. Checkpoint + rewind parity.
+        gpu.checkpoint().expect("gpu checkpoint");
+        let branch = [5u32, 14, 22, 9];
+        let mut orig_branch = Vec::new();
+        for &tok in &branch {
+            orig_branch.push(gpu.forward_token(tok).expect("gpu branch"));
+        }
+        assert!(gpu.rewind(tokens.len()), "{label}: rewind to checkpoint");
+        for (i, (&tok, want)) in branch.iter().zip(&orig_branch).enumerate() {
+            let got = gpu.forward_token(tok).expect("gpu replay");
+            let diff = max_abs(&got, want);
+            assert!(diff < 1e-5, "{label}: rewind step {i} diff {diff:.3e}");
+        }
+
+        // 3. Reset + batched prefill + follow-up decode parity vs CPU.
+        cpu.reset();
+        gpu.reset().expect("gpu reset");
+        let prompt = [2u32, 8, 15, 23, 31, 40, 1, 17, 26];
+        let mut cpu_pf = Vec::new();
+        for &tok in &prompt {
+            cpu_pf = cpu.forward_token(tok as i32).expect("cpu prompt");
+        }
+        let gpu_pf = gpu.prefill(&prompt).expect("gpu prefill");
+        assert!(
+            gpu.last_prefill().batched,
+            "{label}: expected batched prefill, fallback={:?}",
+            gpu.last_prefill().fallback_reason
+        );
+        let pf_diff = max_abs(&gpu_pf, &cpu_pf);
+        assert!(pf_diff < 5e-3, "{label}: prefill diff {pf_diff:.3e}");
+        for (i, &tok) in [6u32, 18, 27, 41].iter().enumerate() {
+            let want = cpu.forward_token(tok as i32).expect("cpu post-prefill");
+            let got = gpu.forward_token(tok).expect("gpu post-prefill");
+            let diff = max_abs(&got, &want);
+            assert!(
+                diff < 5e-3,
+                "{label}: post-prefill decode step {i} diff {diff:.3e}"
+            );
+        }
+
+        // 4. Continuous batching + take_from + park/restore parity.
+        gpu.reset().expect("gpu reset for cb");
+        let prompt_a = [4u32, 10, 20, 30, 42];
+        let prompt_b = [9u32, 13, 21];
+        let _ = gpu.prefill(&prompt_a).expect("prefill_a");
+        let mut seq_a = super::DeviceSequenceState::take_from(&mut gpu).expect("take_from a");
+        let _ = gpu.prefill(&prompt_b).expect("prefill_b");
+        let mut seq_b = super::DeviceSequenceState::take_from(&mut gpu).expect("take_from b");
+
+        let mut cpu_a = CpuModel::new(synthetic_mamba_hybrid_instance(
+            rms_norm,
+            norm_before_gate,
+            with_conv_bias,
+            d_state,
+        ))
+        .expect("cpu_a");
+        let mut cpu_b = CpuModel::new(synthetic_mamba_hybrid_instance(
+            rms_norm,
+            norm_before_gate,
+            with_conv_bias,
+            d_state,
+        ))
+        .expect("cpu_b");
+        for &t in &prompt_a {
+            let _ = cpu_a.forward_token(t as i32).expect("cpu_a pf");
+        }
+        for &t in &prompt_b {
+            let _ = cpu_b.forward_token(t as i32).expect("cpu_b pf");
+        }
+
+        // Park and restore seq_a before stepping the batch to prove Mamba state survives park/restore.
+        let pool = super::PinnedChunkPool::new(4 * 1024 * 1024, 1024 * 1024);
+        let parked_a = gpu
+            .park_sequence_async(&pool, &mut seq_a, &mut |_| {})
+            .expect("park mamba seq_a");
+        let fresh_a = super::DeviceSequenceState::new(&gpu).expect("fresh_a");
+        let pending_a = gpu
+            .restore_parked_sequence_async(&pool, &parked_a, fresh_a)
+            .expect("restore mamba seq_a");
+        let mut seq_a = pending_a
+            .attach_to_primary(&gpu)
+            .expect("attach restored seq_a");
+
+        for (step, (&ta, &tb)) in [7u32, 16, 28, 35]
+            .iter()
+            .zip([2u32, 19, 31, 44].iter())
+            .enumerate()
+        {
+            let want_a = cpu_a.forward_token(ta as i32).expect("cpu_a step");
+            let want_b = cpu_b.forward_token(tb as i32).expect("cpu_b step");
+            let mut seqs = [&mut seq_a, &mut seq_b];
+            let got = gpu
+                .step_batch(&mut seqs, &[ta, tb])
+                .expect("mamba step_batch");
+            let diff_a = max_abs(&got[0], &want_a);
+            let diff_b = max_abs(&got[1], &want_b);
+            assert!(
+                diff_a < 5e-3 && diff_b < 5e-3,
+                "{label}: step_batch step {step} diffs a={diff_a:.3e} b={diff_b:.3e}"
+            );
+        }
+    }
 }

@@ -159,28 +159,6 @@ pub(super) fn validate_supported_with(
     if config.unpadded_vocab_size > config.vocab_size {
         return Err(unsupported("unpadded vocabulary exceeds vocab size"));
     }
-    if config.attention_in_multiplier != 0.0 && config.attention_in_multiplier != 1.0 {
-        return Err(unsupported("attention input multiplier"));
-    }
-    if config.attention_out_multiplier != 0.0 && config.attention_out_multiplier != 1.0 {
-        return Err(unsupported("attention output multiplier"));
-    }
-    if config.ssm_in_multiplier != 0.0 && config.ssm_in_multiplier != 1.0 {
-        return Err(unsupported("SSM input multiplier"));
-    }
-    if config.ssm_out_multiplier != 0.0 && config.ssm_out_multiplier != 1.0 {
-        return Err(unsupported("SSM output multiplier"));
-    }
-    if config.mamba_inner > 0
-        || config.mamba_head_count > 0
-        || config.mamba_head_dim > 0
-        || config.mamba_d_state > 0
-        || config.mamba_groups > 0
-        || config.mamba_conv_channels > 0
-        || config.mamba_conv_kernel > 0
-    {
-        return Err(unsupported("Mamba state-space configuration"));
-    }
     parse_ffn_activation(&config.hidden_act)?;
     if !instance.mu_p_scale.is_finite() {
         return Err(unsupported("non-finite mu_p scale"));
@@ -191,6 +169,13 @@ pub(super) fn validate_supported_with(
         || !config.final_logit_softcap.is_finite()
         || !config.attn_logit_softcap.is_finite()
         || !config.residual_scale.is_finite()
+        || !config.attention_in_multiplier.is_finite()
+        || !config.attention_out_multiplier.is_finite()
+        || !config.ssm_in_multiplier.is_finite()
+        || !config.ssm_out_multiplier.is_finite()
+        || !config.time_step_min.is_finite()
+        || !config.time_step_max.is_finite()
+        || !config.time_step_floor.is_finite()
     {
         return Err(unsupported("non-finite model scaling parameter"));
     }
@@ -213,8 +198,11 @@ pub(super) fn validate_supported_with(
         {
             return Err(what("mixture-of-experts FFN"));
         }
-        if layer.mamba.is_some() {
-            return Err(what("Mamba block"));
+        if let Some(ml) = &layer.mamba {
+            if layer.is_recurrent {
+                return Err(what("Mamba block on a recurrent layer"));
+            }
+            validate_mamba(index, ml, hidden, config.mamba_rms_norm)?;
         }
         if layer.cca.is_some()
             || layer.post_attn_residual_scale.is_some()
@@ -908,4 +896,161 @@ pub(super) fn require_device_embedding(weight: &Weight) -> Result<(), DeviceErro
             Ok(())
         }
     }
+}
+
+fn validate_mamba(
+    index: usize,
+    ml: &mantle_engine::runtime::MambaLayer,
+    hidden: usize,
+    mamba_rms_norm: bool,
+) -> Result<(), DeviceError> {
+    let label = |what: &str| format!("layer {index} mamba {what}");
+    if ml.inner == 0 || ml.head_count == 0 || ml.head_dim == 0 || ml.d_state == 0 || ml.groups == 0
+    {
+        return Err(shape(&label("block"), "zero Mamba dimension"));
+    }
+    if ml.d_state > 1024 {
+        return Err(unsupported(format!(
+            "layer {index}: Mamba d_state ({}) exceeds 1024",
+            ml.d_state
+        )));
+    }
+    if ml.inner != ml.head_count.saturating_mul(ml.head_dim) {
+        return Err(shape(
+            &label("inner"),
+            format!(
+                "inner ({}) != head_count ({}) * head_dim ({})",
+                ml.inner, ml.head_count, ml.head_dim
+            ),
+        ));
+    }
+    if !ml.head_count.is_multiple_of(ml.groups) || ml.group_size != ml.head_count / ml.groups {
+        return Err(shape(
+            &label("groups"),
+            format!(
+                "head_count ({}) incompatible with groups ({}) and group_size ({})",
+                ml.head_count, ml.groups, ml.group_size
+            ),
+        ));
+    }
+    let groups_dstate = ml
+        .groups
+        .checked_mul(ml.d_state)
+        .ok_or_else(|| shape(&label("state"), "groups * d_state overflows"))?;
+    let want_conv_channels = ml
+        .inner
+        .checked_add(
+            groups_dstate
+                .checked_mul(2)
+                .ok_or_else(|| shape(&label("conv"), "2 * groups * d_state overflows"))?,
+        )
+        .ok_or_else(|| shape(&label("conv"), "conv_channels overflows"))?;
+    if ml.conv_channels != want_conv_channels {
+        return Err(shape(
+            &label("conv"),
+            format!(
+                "conv_channels ({}) != expected ({want_conv_channels})",
+                ml.conv_channels
+            ),
+        ));
+    }
+    let d_in_proj = ml
+        .inner
+        .checked_add(ml.conv_channels)
+        .and_then(|v| v.checked_add(ml.head_count))
+        .ok_or_else(|| shape(&label("in_proj"), "d_in_proj overflows"))?;
+    if ml.in_proj.rows() != d_in_proj || ml.in_proj.cols() != hidden {
+        return Err(shape(
+            &label("in_proj"),
+            format!(
+                "in_proj is [{}, {}], want [{d_in_proj}, {hidden}]",
+                ml.in_proj.rows(),
+                ml.in_proj.cols()
+            ),
+        ));
+    }
+    if ml.out_proj.rows() != hidden || ml.out_proj.cols() != ml.inner {
+        return Err(shape(
+            &label("out_proj"),
+            format!(
+                "out_proj is [{}, {}], want [{hidden}, {}]",
+                ml.out_proj.rows(),
+                ml.out_proj.cols(),
+                ml.inner
+            ),
+        ));
+    }
+    require_device_weight(&ml.in_proj, &label("in_proj"))?;
+    require_device_weight(&ml.out_proj, &label("out_proj"))?;
+    if ml.conv.rows != ml.conv_channels || ml.conv.cols == 0 {
+        return Err(shape(
+            &label("conv"),
+            format!(
+                "conv kernel is [{}, {}], want [{}, >=1]",
+                ml.conv.rows, ml.conv.cols, ml.conv_channels
+            ),
+        ));
+    }
+    let want_conv_state = ml
+        .conv_channels
+        .checked_mul(ml.conv.cols - 1)
+        .ok_or_else(|| shape(&label("conv_state"), "conv_state overflows"))?;
+    if ml.conv_state.len() != want_conv_state {
+        return Err(shape(
+            &label("conv_state"),
+            format!(
+                "conv_state has {} elements, want {want_conv_state}",
+                ml.conv_state.len()
+            ),
+        ));
+    }
+    let want_ssm_state = ml
+        .inner
+        .checked_mul(ml.d_state)
+        .ok_or_else(|| shape(&label("ssm_state"), "ssm_state overflows"))?;
+    if ml.ssm_state.len() != want_ssm_state {
+        return Err(shape(
+            &label("ssm_state"),
+            format!(
+                "ssm_state has {} elements, want {want_ssm_state}",
+                ml.ssm_state.len()
+            ),
+        ));
+    }
+    if ml.a_log.len() != ml.head_count
+        || ml.d.len() != ml.head_count
+        || ml.dt_bias.len() != ml.head_count
+    {
+        return Err(shape(
+            &label("heads"),
+            "A_log, D, and dt_bias must match head_count",
+        ));
+    }
+    if let Some(bias) = &ml.conv_bias
+        && bias.len() != ml.conv_channels
+    {
+        return Err(shape(
+            &label("conv_bias"),
+            format!(
+                "conv_bias has {} elements, want {}",
+                bias.len(),
+                ml.conv_channels
+            ),
+        ));
+    }
+    if mamba_rms_norm {
+        let Some(norm) = &ml.norm else {
+            return Err(shape(
+                &label("norm"),
+                "mamba_rms_norm enabled but norm weights missing",
+            ));
+        };
+        if norm.len() != ml.inner {
+            return Err(shape(
+                &label("norm"),
+                format!("norm has {} elements, want {}", norm.len(), ml.inner),
+            ));
+        }
+    }
+    Ok(())
 }

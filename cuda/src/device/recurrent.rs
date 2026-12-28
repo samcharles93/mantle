@@ -1,6 +1,10 @@
 //! Short-conv and DeltaNet recurrent blocks.
 
 use super::*;
+use crate::{
+    mamba_depthwise_conv, mamba_dt_softplus_clamp, mamba_ssm_scan, rmsnorm_gated_heads,
+    silu_f32_in_place_n,
+};
 
 /// The short-conv block: `out_proj(c * conv(b * xg))`, with the conv state
 /// carried on the layer. The kernel order matches `engine::forward::short_conv`.
@@ -392,4 +396,137 @@ pub(super) fn shortconv_is_exact(conv: &mantle_engine::runtime::ShortConvLayer) 
         )
     };
     !(quantized(&conv.in_proj) && quantized(&conv.out_proj))
+}
+
+/// Falcon-H1 / Granite-MoE-Hybrid Mamba selective state-space block for one
+/// token step, mirroring `engine::forward::recurrent::mamba`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_mamba(
+    cuda: &Cuda,
+    blas: &Blas,
+    scratch: &mut Scratch,
+    m: &mut DeviceMamba,
+    cfg: MambaRuntimeConfig,
+    eps: f32,
+    mode: Int8Decode,
+    ready: Option<usize>,
+) -> Result<(), DeviceError> {
+    let Scratch {
+        norm,
+        mamba,
+        bf16_act,
+        x_quant,
+        x_scale,
+        ..
+    } = scratch;
+    let ms = mamba
+        .as_mut()
+        .ok_or_else(|| unsupported("missing Mamba scratch buffers"))?;
+
+    let hidden = m.in_proj.cols;
+    let inner = m.inner;
+    let conv_channels = m.conv_channels;
+    let head_count = m.head_count;
+    let groups_dstate = m.groups * m.d_state;
+
+    let (input_buf, in_ready): (&DeviceBuffer, Option<usize>) = if cfg.has_ssm_in_scale() {
+        super::looped::copy_d2d(cuda, &ms.input, 0, norm, 0, hidden)?;
+        scale_f32_in_place_n(cuda, &mut ms.input, cfg.ssm_in_scale, hidden)?;
+        (&ms.input, None)
+    } else {
+        (norm, ready)
+    };
+
+    matvec_selected_ready(
+        cuda,
+        blas,
+        mode,
+        &m.in_proj,
+        &mut ms.proj,
+        input_buf,
+        bf16_act,
+        x_quant,
+        x_scale,
+        in_ready,
+    )?;
+
+    // `[z (inner) | conv_in (conv_channels) | dt (head_count)]`.
+    let conv_in = ms.proj.view(inner, conv_channels)?;
+    mamba_depthwise_conv(
+        cuda,
+        &conv_in,
+        &m.conv_kernel,
+        m.conv_bias.as_ref(),
+        &mut m.conv_state,
+        &mut ms.conv_out,
+        conv_channels,
+        m.conv_klen,
+    )?;
+    silu_f32_in_place_n(cuda, &mut ms.conv_out, conv_channels)?;
+
+    let mut dt_view = ms.proj.view(inner + conv_channels, head_count)?;
+    mamba_dt_softplus_clamp(
+        cuda,
+        &mut dt_view,
+        &m.dt_bias,
+        cfg.ts_min,
+        cfg.ts_max,
+        cfg.ts_floor,
+    )?;
+
+    let x_view = ms.conv_out.view(0, inner)?;
+    let b_view = ms.conv_out.view(inner, groups_dstate)?;
+    let c_view = ms.conv_out.view(inner + groups_dstate, groups_dstate)?;
+    mamba_ssm_scan(
+        cuda,
+        &x_view,
+        &dt_view,
+        &b_view,
+        &c_view,
+        &m.a_log,
+        &m.d,
+        &mut m.ssm_state,
+        &mut ms.y,
+        head_count,
+        m.head_dim,
+        m.d_state,
+        m.group_size,
+    )?;
+
+    let z_view = ms.proj.view(0, inner)?;
+    if cfg.rms_norm
+        && let Some(weight) = &m.norm
+    {
+        rmsnorm_gated_heads(
+            cuda,
+            &mut ms.y_gated,
+            &ms.y,
+            &z_view,
+            weight,
+            eps,
+            inner,
+            1,
+            cfg.norm_before_gate,
+            false,
+        )?;
+    } else {
+        silu_mul_n(cuda, &mut ms.y_gated, &z_view, &ms.y, inner)?;
+    }
+
+    matvec_selected_ready(
+        cuda,
+        blas,
+        mode,
+        &m.out_proj,
+        &mut ms.out,
+        &ms.y_gated,
+        bf16_act,
+        x_quant,
+        x_scale,
+        None,
+    )?;
+    if cfg.has_ssm_out_scale() {
+        scale_f32_in_place_n(cuda, &mut ms.out, cfg.ssm_out_scale, hidden)?;
+    }
+    Ok(())
 }

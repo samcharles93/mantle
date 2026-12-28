@@ -554,6 +554,415 @@ pub fn mamba_dt_softplus_clamp(
     )
 }
 
+/// Batched Mamba depthwise conv + SiLU + `z` extraction + `dt` softplus/clamp
+/// over `n_rows` sequential prefill timesteps of one sequence, updating
+/// `conv_state` in place.
+#[allow(clippy::too_many_arguments)]
+pub fn mamba_conv_silu_dt_prefill(
+    cuda: &Cuda,
+    proj: &DeviceBuffer,
+    conv_w: &DeviceBuffer,
+    conv_bias: Option<&DeviceBuffer>,
+    dt_bias: &DeviceBuffer,
+    conv_state: &mut DeviceBuffer,
+    xbc_out: &mut DeviceBuffer,
+    z_out: &mut DeviceBuffer,
+    dt_out: &mut DeviceBuffer,
+    n_rows: usize,
+    d_in_proj: usize,
+    inner: usize,
+    conv_channels: usize,
+    head_count: usize,
+    klen: usize,
+    t_min: f32,
+    t_max: f32,
+    t_floor: f32,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaMambaConvSiluDtPrefill";
+    let proj_elems = n_rows
+        .checked_mul(d_in_proj)
+        .ok_or_else(|| CudaError::invalid(OP, "n_rows * d_in_proj overflows"))?;
+    let weight_elems = conv_channels
+        .checked_mul(klen)
+        .ok_or_else(|| CudaError::invalid(OP, "conv_channels * klen overflows"))?;
+    let state_elems = conv_channels
+        .checked_mul(klen.saturating_sub(1))
+        .ok_or_else(|| CudaError::invalid(OP, "conv_channels * (klen - 1) overflows"))?;
+    let xbc_elems = n_rows
+        .checked_mul(conv_channels)
+        .ok_or_else(|| CudaError::invalid(OP, "n_rows * conv_channels overflows"))?;
+    let z_elems = n_rows
+        .checked_mul(inner)
+        .ok_or_else(|| CudaError::invalid(OP, "n_rows * inner overflows"))?;
+    let dt_elems = n_rows
+        .checked_mul(head_count)
+        .ok_or_else(|| CudaError::invalid(OP, "n_rows * head_count overflows"))?;
+    require(OP, proj, proj_elems, "proj")?;
+    require(OP, conv_w, weight_elems, "conv_w")?;
+    if let Some(b) = conv_bias {
+        require(OP, b, conv_channels, "conv_bias")?;
+    }
+    require(OP, dt_bias, head_count, "dt_bias")?;
+    require(OP, conv_state, state_elems, "conv_state")?;
+    require(OP, xbc_out, xbc_elems, "xbc_out")?;
+    require(OP, z_out, z_elems, "z_out")?;
+    require(OP, dt_out, dt_elems, "dt_out")?;
+    let proj_ptr = proj.f32_const(OP)?;
+    let conv_w_ptr = conv_w.f32_const(OP)?;
+    let conv_bias_ptr = match conv_bias {
+        Some(b) => b.f32_const(OP)?,
+        None => std::ptr::null(),
+    };
+    let dt_bias_ptr = dt_bias.f32_const(OP)?;
+    let state_ptr = conv_state.f32_ptr(OP)?;
+    let xbc_ptr = xbc_out.f32_ptr(OP)?;
+    let z_ptr = z_out.f32_ptr(OP)?;
+    let dt_ptr = dt_out.f32_ptr(OP)?;
+    // SAFETY: all buffers cover their documented shapes and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaMambaConvSiluDtPrefill(
+                proj_ptr,
+                conv_w_ptr,
+                conv_bias_ptr,
+                dt_bias_ptr,
+                state_ptr,
+                xbc_ptr,
+                z_ptr,
+                dt_ptr,
+                dim(OP, "n_rows", n_rows)?,
+                dim(OP, "d_in_proj", d_in_proj)?,
+                dim(OP, "inner", inner)?,
+                dim(OP, "conv_channels", conv_channels)?,
+                dim(OP, "head_count", head_count)?,
+                dim(OP, "klen", klen)?,
+                i32::from(conv_bias.is_some()),
+                t_min,
+                t_max,
+                t_floor,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Batched Mamba selective-SSM scan over `n_rows` sequential prefill timesteps
+/// of one sequence, updating `state` in place.
+#[allow(clippy::too_many_arguments)]
+pub fn mamba_ssm_scan_prefill(
+    cuda: &Cuda,
+    xbc: &DeviceBuffer,
+    dt: &DeviceBuffer,
+    a_log: &DeviceBuffer,
+    d_vec: &DeviceBuffer,
+    state: &mut DeviceBuffer,
+    out: &mut DeviceBuffer,
+    n_rows: usize,
+    head_count: usize,
+    head_dim: usize,
+    d_state: usize,
+    group_size: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaMambaSSMScanPrefill";
+    if group_size == 0 || !head_count.is_multiple_of(group_size) {
+        return Err(CudaError::invalid(
+            OP,
+            format!("head_count ({head_count}) must be divisible by group_size ({group_size})"),
+        ));
+    }
+    if d_state > 1024 {
+        return Err(CudaError::invalid(
+            OP,
+            "d_state exceeds the 1024-thread block limit",
+        ));
+    }
+    let inner = head_count
+        .checked_mul(head_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "head_count * head_dim overflows"))?;
+    let groups = head_count / group_size;
+    let conv_channels = inner
+        .checked_add(
+            groups
+                .checked_mul(d_state)
+                .and_then(|v| v.checked_mul(2))
+                .ok_or_else(|| CudaError::invalid(OP, "2 * groups * d_state overflows"))?,
+        )
+        .ok_or_else(|| CudaError::invalid(OP, "conv_channels overflows"))?;
+    let state_elems = inner
+        .checked_mul(d_state)
+        .ok_or_else(|| CudaError::invalid(OP, "state shape overflows"))?;
+    require(
+        OP,
+        xbc,
+        n_rows
+            .checked_mul(conv_channels)
+            .ok_or_else(|| CudaError::invalid(OP, "n_rows * conv_channels overflows"))?,
+        "xbc",
+    )?;
+    require(
+        OP,
+        dt,
+        n_rows
+            .checked_mul(head_count)
+            .ok_or_else(|| CudaError::invalid(OP, "n_rows * head_count overflows"))?,
+        "dt",
+    )?;
+    require(OP, a_log, head_count, "a_log")?;
+    require(OP, d_vec, head_count, "d_vec")?;
+    require(OP, state, state_elems, "state")?;
+    require(
+        OP,
+        out,
+        n_rows
+            .checked_mul(inner)
+            .ok_or_else(|| CudaError::invalid(OP, "n_rows * inner overflows"))?,
+        "out",
+    )?;
+    let xbc_ptr = xbc.f32_const(OP)?;
+    let dt_ptr = dt.f32_const(OP)?;
+    let a_ptr = a_log.f32_const(OP)?;
+    let d_ptr = d_vec.f32_const(OP)?;
+    let state_ptr = state.f32_ptr(OP)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    // SAFETY: all buffers cover their documented shapes and the stream is live.
+    check(
+        unsafe {
+            ffi::mantleCudaMambaSSMScanPrefill(
+                xbc_ptr,
+                dt_ptr,
+                a_ptr,
+                d_ptr,
+                state_ptr,
+                out_ptr,
+                dim(OP, "n_rows", n_rows)?,
+                dim(OP, "head_count", head_count)?,
+                dim(OP, "head_dim", head_dim)?,
+                dim(OP, "d_state", d_state)?,
+                dim(OP, "group_size", group_size)?,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Batched Mamba depthwise conv + SiLU + `z` extraction + `dt` softplus/clamp
+/// across `n_seqs` independent sequences for continuous batching.
+///
+/// # Safety
+/// Every entry `conv_state_ptrs[0..n_seqs]` must be a live, non-aliasing device
+/// pointer to at least `conv_channels * (klen - 1)` f32 values.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn mamba_conv_silu_dt_decode_batch_ptrs(
+    cuda: &Cuda,
+    proj: &DeviceBuffer,
+    conv_w: &DeviceBuffer,
+    conv_bias: Option<&DeviceBuffer>,
+    dt_bias: &DeviceBuffer,
+    conv_state_ptrs: &DeviceBuffer,
+    xbc_out: &mut DeviceBuffer,
+    z_out: &mut DeviceBuffer,
+    dt_out: &mut DeviceBuffer,
+    n_seqs: usize,
+    d_in_proj: usize,
+    inner: usize,
+    conv_channels: usize,
+    head_count: usize,
+    klen: usize,
+    t_min: f32,
+    t_max: f32,
+    t_floor: f32,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaMambaConvSiluDtDecodeBatch";
+    require(
+        OP,
+        proj,
+        n_seqs
+            .checked_mul(d_in_proj)
+            .ok_or_else(|| CudaError::invalid(OP, "n_seqs * d_in_proj overflows"))?,
+        "proj",
+    )?;
+    require(
+        OP,
+        conv_w,
+        conv_channels
+            .checked_mul(klen)
+            .ok_or_else(|| CudaError::invalid(OP, "conv_channels * klen overflows"))?,
+        "conv_w",
+    )?;
+    if let Some(b) = conv_bias {
+        require(OP, b, conv_channels, "conv_bias")?;
+    }
+    require(OP, dt_bias, head_count, "dt_bias")?;
+    require_u64(OP, conv_state_ptrs, n_seqs, "conv_state_ptrs")?;
+    require(
+        OP,
+        xbc_out,
+        n_seqs
+            .checked_mul(conv_channels)
+            .ok_or_else(|| CudaError::invalid(OP, "n_seqs * conv_channels overflows"))?,
+        "xbc_out",
+    )?;
+    require(
+        OP,
+        z_out,
+        n_seqs
+            .checked_mul(inner)
+            .ok_or_else(|| CudaError::invalid(OP, "n_seqs * inner overflows"))?,
+        "z_out",
+    )?;
+    require(
+        OP,
+        dt_out,
+        n_seqs
+            .checked_mul(head_count)
+            .ok_or_else(|| CudaError::invalid(OP, "n_seqs * head_count overflows"))?,
+        "dt_out",
+    )?;
+    let proj_ptr = proj.f32_const(OP)?;
+    let conv_w_ptr = conv_w.f32_const(OP)?;
+    let conv_bias_ptr = match conv_bias {
+        Some(b) => b.f32_const(OP)?,
+        None => std::ptr::null(),
+    };
+    let dt_bias_ptr = dt_bias.f32_const(OP)?;
+    let ptrs_ptr = conv_state_ptrs.u64_const(OP)?;
+    let xbc_ptr = xbc_out.f32_ptr(OP)?;
+    let z_ptr = z_out.f32_ptr(OP)?;
+    let dt_ptr = dt_out.f32_ptr(OP)?;
+    // SAFETY: caller guarantees `conv_state_ptrs` entries are live and distinct;
+    // all other buffers were validated above.
+    check(
+        unsafe {
+            ffi::mantleCudaMambaConvSiluDtDecodeBatch(
+                proj_ptr,
+                conv_w_ptr,
+                conv_bias_ptr,
+                dt_bias_ptr,
+                ptrs_ptr,
+                xbc_ptr,
+                z_ptr,
+                dt_ptr,
+                dim(OP, "n_seqs", n_seqs)?,
+                dim(OP, "d_in_proj", d_in_proj)?,
+                dim(OP, "inner", inner)?,
+                dim(OP, "conv_channels", conv_channels)?,
+                dim(OP, "head_count", head_count)?,
+                dim(OP, "klen", klen)?,
+                i32::from(conv_bias.is_some()),
+                t_min,
+                t_max,
+                t_floor,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
+/// Batched Mamba selective-SSM scan across `n_seqs` independent sequences for
+/// continuous batching.
+///
+/// # Safety
+/// Every entry `state_ptrs[0..n_seqs]` must be a live, non-aliasing device
+/// pointer to at least `head_count * head_dim * d_state` f32 values.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn mamba_ssm_scan_decode_batch_ptrs(
+    cuda: &Cuda,
+    xbc: &DeviceBuffer,
+    dt: &DeviceBuffer,
+    a_log: &DeviceBuffer,
+    d_vec: &DeviceBuffer,
+    state_ptrs: &DeviceBuffer,
+    out: &mut DeviceBuffer,
+    n_seqs: usize,
+    head_count: usize,
+    head_dim: usize,
+    d_state: usize,
+    group_size: usize,
+) -> Result<(), CudaError> {
+    const OP: &str = "mantleCudaMambaSSMScanDecodeBatch";
+    if group_size == 0 || !head_count.is_multiple_of(group_size) {
+        return Err(CudaError::invalid(
+            OP,
+            format!("head_count ({head_count}) must be divisible by group_size ({group_size})"),
+        ));
+    }
+    if d_state > 1024 {
+        return Err(CudaError::invalid(
+            OP,
+            "d_state exceeds the 1024-thread block limit",
+        ));
+    }
+    let inner = head_count
+        .checked_mul(head_dim)
+        .ok_or_else(|| CudaError::invalid(OP, "head_count * head_dim overflows"))?;
+    let groups = head_count / group_size;
+    let conv_channels = inner
+        .checked_add(
+            groups
+                .checked_mul(d_state)
+                .and_then(|v| v.checked_mul(2))
+                .ok_or_else(|| CudaError::invalid(OP, "2 * groups * d_state overflows"))?,
+        )
+        .ok_or_else(|| CudaError::invalid(OP, "conv_channels overflows"))?;
+    require(
+        OP,
+        xbc,
+        n_seqs
+            .checked_mul(conv_channels)
+            .ok_or_else(|| CudaError::invalid(OP, "n_seqs * conv_channels overflows"))?,
+        "xbc",
+    )?;
+    require(
+        OP,
+        dt,
+        n_seqs
+            .checked_mul(head_count)
+            .ok_or_else(|| CudaError::invalid(OP, "n_seqs * head_count overflows"))?,
+        "dt",
+    )?;
+    require(OP, a_log, head_count, "a_log")?;
+    require(OP, d_vec, head_count, "d_vec")?;
+    require_u64(OP, state_ptrs, n_seqs, "state_ptrs")?;
+    require(
+        OP,
+        out,
+        n_seqs
+            .checked_mul(inner)
+            .ok_or_else(|| CudaError::invalid(OP, "n_seqs * inner overflows"))?,
+        "out",
+    )?;
+    let xbc_ptr = xbc.f32_const(OP)?;
+    let dt_ptr = dt.f32_const(OP)?;
+    let a_ptr = a_log.f32_const(OP)?;
+    let d_ptr = d_vec.f32_const(OP)?;
+    let ptrs_ptr = state_ptrs.u64_const(OP)?;
+    let out_ptr = out.f32_ptr(OP)?;
+    // SAFETY: caller guarantees `state_ptrs` entries are live and distinct;
+    // all other buffers were validated above.
+    check(
+        unsafe {
+            ffi::mantleCudaMambaSSMScanDecodeBatch(
+                xbc_ptr,
+                dt_ptr,
+                a_ptr,
+                d_ptr,
+                ptrs_ptr,
+                out_ptr,
+                dim(OP, "n_seqs", n_seqs)?,
+                dim(OP, "head_count", head_count)?,
+                dim(OP, "head_dim", head_dim)?,
+                dim(OP, "d_state", d_state)?,
+                dim(OP, "group_size", group_size)?,
+                cuda.stream,
+            )
+        },
+        OP,
+    )
+}
+
 /// Per-head L2 normalisation in place: `x *= rsqrt(sum(x^2) + eps)`.
 pub fn deltanet_l2norm(
     cuda: &Cuda,

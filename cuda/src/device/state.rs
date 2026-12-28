@@ -11,6 +11,7 @@ pub(super) struct VerifyDeviceState {
     pub(super) multimodal_prefill_end: usize,
     pub(super) short_conv: Vec<(usize, DeviceBuffer)>,
     pub(super) delta_net: Vec<(usize, DeviceBuffer, DeviceBuffer)>,
+    pub(super) mamba: Vec<(usize, DeviceBuffer, DeviceBuffer)>,
     pub(super) ngram_embed: Vec<(usize, Vec<i64>, DeviceBuffer)>,
     pub(super) qsa_tail: Vec<(usize, DeviceBuffer)>,
 }
@@ -21,6 +22,7 @@ pub(super) struct DeviceCheckpoint {
     pub(super) multimodal_prefill_end: usize,
     pub(super) short_conv: Vec<(usize, Vec<u8>)>,
     pub(super) delta_net: Vec<(usize, Vec<u8>, Vec<u8>)>,
+    pub(super) mamba: Vec<(usize, Vec<u8>, Vec<u8>)>,
     pub(super) ngram_embed: Vec<(usize, Vec<i64>, Vec<u8>)>,
     pub(super) qsa_tail: Vec<(usize, Vec<u8>)>,
     pub(super) ring_kv: Vec<(usize, DeviceKvSnapshot)>,
@@ -854,6 +856,10 @@ impl DeviceModel {
                 scale_f32_in_place(&self.cuda, &mut dn.conv_state, 0.0)?;
                 scale_f32_in_place(&self.cuda, &mut dn.recurrent_state, 0.0)?;
             }
+            if let Some(m) = &mut layer.mamba {
+                scale_f32_in_place(&self.cuda, &mut m.conv_state, 0.0)?;
+                scale_f32_in_place(&self.cuda, &mut m.ssm_state, 0.0)?;
+            }
             if let Some(ngram) = &mut layer.ngram_embed {
                 ngram.reset(&self.cuda)?;
             }
@@ -892,6 +898,7 @@ impl DeviceModel {
             || self.layers.iter().any(|l| {
                 l.short_conv.is_some()
                     || l.delta_net.is_some()
+                    || l.mamba.is_some()
                     || l.ngram_embed.is_some()
                     || l.attention
                         .as_ref()
@@ -949,6 +956,7 @@ impl DeviceModel {
         if self.verify_device_state.is_none() {
             let mut short_conv = Vec::new();
             let mut delta_net = Vec::new();
+            let mut mamba = Vec::new();
             let mut ngram_embed = Vec::new();
             for (i, layer) in self.layers.iter().enumerate() {
                 if let Some(conv) = &layer.short_conv {
@@ -965,6 +973,15 @@ impl DeviceModel {
                             .alloc_typed(dn.conv_state.dtype(), dn.conv_state.len())?,
                         self.cuda
                             .alloc_typed(dn.recurrent_state.dtype(), dn.recurrent_state.len())?,
+                    ));
+                }
+                if let Some(m) = &layer.mamba {
+                    mamba.push((
+                        i,
+                        self.cuda
+                            .alloc_typed(m.conv_state.dtype(), m.conv_state.len())?,
+                        self.cuda
+                            .alloc_typed(m.ssm_state.dtype(), m.ssm_state.len())?,
                     ));
                 }
                 if let Some(ngram) = &layer.ngram_embed {
@@ -990,6 +1007,7 @@ impl DeviceModel {
                 multimodal_prefill_end: self.multimodal_prefill_end,
                 short_conv,
                 delta_net,
+                mamba,
                 ngram_embed,
                 qsa_tail,
             });
@@ -1023,6 +1041,26 @@ impl DeviceModel {
                     &dn.recurrent_state,
                     0,
                     dn.recurrent_state.len(),
+                )?;
+            }
+        }
+        for (i, dst_conv, dst_ssm) in &state.mamba {
+            if let Some(m) = &self.layers[*i].mamba {
+                super::looped::copy_d2d(
+                    &self.cuda,
+                    dst_conv,
+                    0,
+                    &m.conv_state,
+                    0,
+                    m.conv_state.len(),
+                )?;
+                super::looped::copy_d2d(
+                    &self.cuda,
+                    dst_ssm,
+                    0,
+                    &m.ssm_state,
+                    0,
+                    m.ssm_state.len(),
                 )?;
             }
         }
@@ -1083,6 +1121,26 @@ impl DeviceModel {
                     )?;
                 }
             }
+            for (i, src_conv, src_ssm) in &state.mamba {
+                if let Some(m) = &self.layers[*i].mamba {
+                    super::looped::copy_d2d(
+                        &self.cuda,
+                        &m.conv_state,
+                        0,
+                        src_conv,
+                        0,
+                        src_conv.len(),
+                    )?;
+                    super::looped::copy_d2d(
+                        &self.cuda,
+                        &m.ssm_state,
+                        0,
+                        src_ssm,
+                        0,
+                        src_ssm.len(),
+                    )?;
+                }
+            }
             for (i, src_hist, src_conv) in &state.ngram_embed {
                 if let Some(ngram) = &mut self.layers[*i].ngram_embed {
                     ngram.inner.history.copy_from_slice(src_hist);
@@ -1120,6 +1178,7 @@ impl DeviceModel {
     pub(super) fn snapshot(&self) -> Result<DeviceCheckpoint, DeviceError> {
         let mut short_conv = Vec::new();
         let mut delta_net = Vec::new();
+        let mut mamba = Vec::new();
         let mut ngram_embed = Vec::new();
         for (i, layer) in self.layers.iter().enumerate() {
             if let Some(conv) = &layer.short_conv {
@@ -1130,6 +1189,13 @@ impl DeviceModel {
                     i,
                     dn.conv_state.snapshot_bytes_async(&self.cuda)?,
                     dn.recurrent_state.snapshot_bytes_async(&self.cuda)?,
+                ));
+            }
+            if let Some(m) = &layer.mamba {
+                mamba.push((
+                    i,
+                    m.conv_state.snapshot_bytes_async(&self.cuda)?,
+                    m.ssm_state.snapshot_bytes_async(&self.cuda)?,
                 ));
             }
             if let Some(ngram) = &layer.ngram_embed {
@@ -1182,6 +1248,7 @@ impl DeviceModel {
             multimodal_prefill_end: self.multimodal_prefill_end,
             short_conv,
             delta_net,
+            mamba,
             ngram_embed,
             qsa_tail,
             ring_kv,
@@ -1217,6 +1284,12 @@ impl DeviceModel {
                 dn.conv_state.upload_bytes_at(&self.cuda, 0, conv_state)?;
                 dn.recurrent_state
                     .upload_bytes_at(&self.cuda, 0, rec_state)?;
+            }
+        }
+        for (i, conv_state, ssm_state) in &ckpt.mamba {
+            if let Some(m) = &mut self.layers[*i].mamba {
+                m.conv_state.upload_bytes_at(&self.cuda, 0, conv_state)?;
+                m.ssm_state.upload_bytes_at(&self.cuda, 0, ssm_state)?;
             }
         }
         for (i, history, conv_state) in &ckpt.ngram_embed {
@@ -1458,15 +1531,17 @@ impl DeviceModel {
         }
         if seq.short_conv.len() != self.layers.len()
             || seq.delta_net.len() != self.layers.len()
+            || seq.mamba.len() != self.layers.len()
             || seq.ngram.len() != self.layers.len()
         {
             return Err(shape(
                 op,
                 format!(
-                    "expected {} recurrent slots, got {} short-conv, {} DeltaNet and {} n-gram",
+                    "expected {} recurrent slots, got {} short-conv, {} DeltaNet, {} Mamba and {} n-gram",
                     self.layers.len(),
                     seq.short_conv.len(),
                     seq.delta_net.len(),
+                    seq.mamba.len(),
                     seq.ngram.len()
                 ),
             ));
@@ -1490,6 +1565,9 @@ impl DeviceModel {
             }
             if layer.delta_net.is_some() != seq.delta_net[i].is_some() {
                 return Err(shape(op, format!("layer {i}: DeltaNet slot mismatch")));
+            }
+            if layer.mamba.is_some() != seq.mamba[i].is_some() {
+                return Err(shape(op, format!("layer {i}: Mamba slot mismatch")));
             }
             if layer.ngram_embed.is_some() != seq.ngram[i].is_some() {
                 return Err(shape(op, format!("layer {i}: n-gram slot mismatch")));
@@ -1561,6 +1639,10 @@ impl DeviceModel {
         for dn in seq.delta_net.iter().flatten() {
             push(&dn.conv_state, dn.conv_state.byte_len())?;
             push(&dn.recurrent_state, dn.recurrent_state.byte_len())?;
+        }
+        for m in seq.mamba.iter().flatten() {
+            push(&m.conv_state, m.conv_state.byte_len())?;
+            push(&m.ssm_state, m.ssm_state.byte_len())?;
         }
         for ng in seq.ngram.iter().flatten() {
             host_only_bytes = host_only_bytes

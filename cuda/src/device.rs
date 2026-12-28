@@ -603,6 +603,10 @@ struct Dims {
     max_delta_value_dim: usize,
     max_delta_conv_dim: usize,
     max_delta_value_heads: usize,
+    max_mamba_proj: usize,
+    max_mamba_inner: usize,
+    max_mamba_conv_channels: usize,
+    max_mamba_heads: usize,
     ple_hidden: usize,
     ple_layer_count: usize,
     max_gate_concat: usize,
@@ -631,6 +635,7 @@ impl Dims {
             .max(self.max_ffn)
             .max(self.max_q_dim)
             .max(self.max_delta_value_dim)
+            .max(self.max_mamba_inner)
             .max(self.ple_total())
             .max(self.max_gate_concat)
             .max(self.streams * self.hidden)
@@ -701,6 +706,7 @@ pub struct DeviceModel {
     lm_head_multiplier: f32,
     final_logit_softcap: f32,
     attn_logit_softcap: f32,
+    mamba_cfg: MambaRuntimeConfig,
     /// Cached-int8 decode kernel selected at load.
     int8_decode: Int8Decode,
     /// KV cache storage dtype selected at load.
@@ -1080,6 +1086,7 @@ impl DeviceModel {
                 lm_head_multiplier,
                 final_logit_softcap,
                 attn_logit_softcap,
+                mamba_cfg,
                 int8_decode,
                 mu_p_scale,
                 ..
@@ -1192,6 +1199,7 @@ impl DeviceModel {
                         *lm_head_multiplier,
                         *final_logit_softcap,
                         *attn_logit_softcap,
+                        *mamba_cfg,
                         *int8_decode,
                         Some(step_meta),
                         None,
@@ -1620,6 +1628,7 @@ impl DeviceModel {
             lm_head_multiplier,
             final_logit_softcap,
             attn_logit_softcap,
+            mamba_cfg,
             int8_decode,
             pos: model_pos,
             ..
@@ -1680,6 +1689,7 @@ impl DeviceModel {
             *lm_head_multiplier,
             *final_logit_softcap,
             *attn_logit_softcap,
+            *mamba_cfg,
             *int8_decode,
             None,
             Some(graphs),

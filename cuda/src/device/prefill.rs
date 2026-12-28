@@ -75,7 +75,9 @@ use crate::{
     attention_prefill_q8, attention_prefill_q8_ring, attn_gate_scale, convert_f32_to_bf16_n,
     copy_strided_rows, deltanet_conv_silu_batch, deltanet_conv_silu_decode_batch_ptrs,
     deltanet_decode_batch_ptrs, deltanet_prefill_batch, deltanet_prefill_chunked,
-    deltanet_step_gated_quant_batch_ptrs, hadamard_heads, logit_softcap, qsa_compress_blocks_batch,
+    deltanet_step_gated_quant_batch_ptrs, hadamard_heads, logit_softcap,
+    mamba_conv_silu_dt_decode_batch_ptrs, mamba_conv_silu_dt_prefill,
+    mamba_ssm_scan_decode_batch_ptrs, mamba_ssm_scan_prefill, qsa_compress_blocks_batch,
     qsa_prep_queries_batch, qsa_update_tail_batch, quant_batch_mma_supported,
     quant_decode_quantize_x_batch, quant_matvec_aq4_batch_mma_hilo,
     quant_matvec_aq4_gate_up_act_batch_mma, quant_matvec_cached_batch,
@@ -87,9 +89,9 @@ use crate::{
     rmsnorm_gated_heads, rmsnorm_gated_heads_quant_opt, rmsnorm_rows, round_bf16_n, scale_add,
     scale_f32_in_place, scale_f32_in_place_n, scale_rows_llama4, shortconv_depthwise_batch,
     shortconv_depthwise_decode_batch_ptrs, shortconv_state_rotate, sigma_block_attention,
-    small_bf16_matmul2_f32, small_f32_matmul2_f32, split_fused_q_gate, store_kv_f16_row,
-    store_kv_f16_rows, store_kv_fp4_rows, store_kv_pairs_fp4, store_kv_pairs_q8_row_broadcast,
-    store_kv_q8_rows, stream_write_back_rows, upload_device_ptrs,
+    silu_mul_n, small_bf16_matmul2_f32, small_f32_matmul2_f32, split_fused_q_gate,
+    store_kv_f16_row, store_kv_f16_rows, store_kv_fp4_rows, store_kv_pairs_fp4,
+    store_kv_pairs_q8_row_broadcast, store_kv_q8_rows, stream_write_back_rows, upload_device_ptrs,
 };
 
 use super::cost;
@@ -101,12 +103,12 @@ use super::streams::{
 };
 use super::{
     DeviceAttention, DeviceDeltaNet, DeviceError, DeviceFfn, DeviceHeadInput, DeviceKv,
-    DeviceKvStorage, DeviceKvType, DeviceLayer, DeviceModel, DevicePerLayerInputs,
-    DeviceQsaIndexer, DeviceSequenceState, DeviceShortConv, MmaTerms, MoeBatchScratch, QsaScratch,
-    Resident, ResidentLayout, Scratch, ShortConvRollback, SpecacheShared, apply_activation_mul,
-    branch_scale, flush_pending_d2h_all, host_embedding_row, llama4_scale_at,
-    lm_head_quantised_width, matvec_selected_ready, run_specache_prefill_attention,
-    run_specache_prefill_dense_tiles, shape, unsupported,
+    DeviceKvStorage, DeviceKvType, DeviceLayer, DeviceMamba, DeviceModel, DevicePerLayerInputs,
+    DeviceQsaIndexer, DeviceSequenceState, DeviceShortConv, MambaRuntimeConfig, MmaTerms,
+    MoeBatchScratch, QsaScratch, Resident, ResidentLayout, Scratch, ShortConvRollback,
+    SpecacheShared, apply_activation_mul, branch_scale, flush_pending_d2h_all, host_embedding_row,
+    llama4_scale_at, lm_head_quantised_width, matvec_selected_ready,
+    run_specache_prefill_attention, run_specache_prefill_dense_tiles, shape, unsupported,
 };
 use crate::nvtx::{self, nvtx_range};
 use crate::profile::{Compute, Cost, Op, Stage, StageGuard, span};
@@ -163,6 +165,8 @@ fn first_attn_weight(layer: &DeviceLayer) -> Option<&Resident> {
         Some(&conv.in_proj)
     } else if let Some(dn) = &layer.delta_net {
         Some(&dn.qkv_proj)
+    } else if let Some(m) = &layer.mamba {
+        Some(&m.in_proj)
     } else {
         layer.attention.as_ref().map(|a| &a.wq)
     }
@@ -485,15 +489,17 @@ impl DeviceModel {
         }
         if seq.short_conv.len() != self.layers.len()
             || seq.delta_net.len() != self.layers.len()
+            || seq.mamba.len() != self.layers.len()
             || seq.ngram.len() != self.layers.len()
         {
             return Err(shape(
                 op,
                 format!(
-                    "expected {} recurrent slots, got {} short-conv, {} DeltaNet and {} n-gram",
+                    "expected {} recurrent slots, got {} short-conv, {} DeltaNet, {} Mamba and {} n-gram",
                     self.layers.len(),
                     seq.short_conv.len(),
                     seq.delta_net.len(),
+                    seq.mamba.len(),
                     seq.ngram.len()
                 ),
             ));
@@ -571,6 +577,19 @@ impl DeviceModel {
                     ));
                 }
             }
+            if let Some(m) = &layer.mamba {
+                let state = seq.mamba[i]
+                    .as_ref()
+                    .ok_or_else(|| shape(op, format!("layer {i}: missing Mamba state")))?;
+                if state.conv_state.len() < m.conv_state.len()
+                    || state.ssm_state.len() < m.ssm_state.len()
+                {
+                    return Err(shape(
+                        op,
+                        format!("layer {i}: Mamba sequence state buffer too small"),
+                    ));
+                }
+            }
             if let Some(ngram) = &layer.ngram_embed {
                 let state = seq.ngram[i]
                     .as_ref()
@@ -600,10 +619,11 @@ impl DeviceModel {
 
     fn swap_sequence_state(&mut self, seq: &mut DeviceSequenceState) {
         std::mem::swap(&mut self.kv, &mut seq.kv);
-        for (layer, ((sc_slot, dn_slot), ngram_slot)) in self.layers.iter_mut().zip(
+        for (layer, (((sc_slot, dn_slot), mamba_slot), ngram_slot)) in self.layers.iter_mut().zip(
             seq.short_conv
                 .iter_mut()
                 .zip(seq.delta_net.iter_mut())
+                .zip(seq.mamba.iter_mut())
                 .zip(seq.ngram.iter_mut()),
         ) {
             if let (Some(conv), Some(seq_state)) = (&mut layer.short_conv, sc_slot) {
@@ -612,6 +632,10 @@ impl DeviceModel {
             if let (Some(dn), Some(seq_dn)) = (&mut layer.delta_net, dn_slot) {
                 std::mem::swap(&mut dn.conv_state, &mut seq_dn.conv_state);
                 std::mem::swap(&mut dn.recurrent_state, &mut seq_dn.recurrent_state);
+            }
+            if let (Some(m), Some(seq_m)) = (&mut layer.mamba, mamba_slot) {
+                std::mem::swap(&mut m.conv_state, &mut seq_m.conv_state);
+                std::mem::swap(&mut m.ssm_state, &mut seq_m.ssm_state);
             }
             if let (Some(ngram), Some(seq_ngram)) = (&mut layer.ngram_embed, ngram_slot) {
                 std::mem::swap(&mut ngram.inner.history, &mut seq_ngram.history);
@@ -994,6 +1018,7 @@ impl DeviceModel {
                 .all(|c| c.qsa_tail.is_none() && (!c.ring || n <= c.cache_len))
             && self.layers.iter().all(|l| {
                 l.delta_net.is_none()
+                    && l.mamba.is_none()
                     && l.ngram_embed.is_none()
                     && l.attention.as_ref().is_none_or(|a| a.qsa_indexer.is_none())
             })
@@ -2030,6 +2055,7 @@ impl DeviceModel {
             mu_p_scale,
             residual_scale,
             attn_logit_softcap,
+            mamba_cfg,
             pos: _,
             rope_delta,
             untiled_prefill_attention,
@@ -2147,6 +2173,32 @@ impl DeviceModel {
                 upload_device_ptrs(cuda, conv_ptrs_buf, &conv_addrs)?;
                 upload_device_ptrs(cuda, rec_ptrs_buf, &rec_addrs)?;
             }
+            if let Some(mamba_scratch) = &batch.mamba
+                && let (Some(conv_ptrs_buf), Some(ssm_ptrs_buf)) = (
+                    &mamba_scratch.conv_state_ptrs,
+                    &mamba_scratch.ssm_state_ptrs,
+                )
+            {
+                let mut conv_addrs = Vec::with_capacity(conv_ptrs_buf.len());
+                let mut ssm_addrs = Vec::with_capacity(ssm_ptrs_buf.len());
+                for (layer_idx, layer) in layers.iter().enumerate().take(owned_end) {
+                    if layer.mamba.is_none() {
+                        continue;
+                    }
+                    for seq in seqs.iter() {
+                        let st = seq.mamba[layer_idx].as_ref().ok_or_else(|| {
+                            shape(
+                                "step_batch",
+                                format!("layer {layer_idx}: missing Mamba state"),
+                            )
+                        })?;
+                        conv_addrs.push(st.conv_state.address() as u64);
+                        ssm_addrs.push(st.ssm_state.address() as u64);
+                    }
+                }
+                upload_device_ptrs(cuda, conv_ptrs_buf, &conv_addrs)?;
+                upload_device_ptrs(cuda, ssm_ptrs_buf, &ssm_addrs)?;
+            }
             if let Some(ptrs_buf) = &batch.ngram_ptrs {
                 let mut addrs = Vec::with_capacity(ptrs_buf.len());
                 for (layer_idx, layer) in layers.iter().enumerate().take(owned_end) {
@@ -2185,6 +2237,7 @@ impl DeviceModel {
         let mut attn_norm_done = false;
         let mut sc_slot = 0usize;
         let mut dn_slot = 0usize;
+        let mut mamba_slot = 0usize;
         let mut ngram_slot = 0usize;
         for index in 0..owned_end {
             let _layer = nvtx_range!("L{index} layer [{n} rows]");
@@ -2314,6 +2367,37 @@ impl DeviceModel {
             attn_norm_done = false;
             {
                 let layer = &mut layers[index];
+                let has_mamba = layer.mamba.is_some();
+                if let Some(m) = &mut layer.mamba {
+                    let _range = span!(
+                        cuda,
+                        Op::Recurrent,
+                        Cost::traffic(0),
+                        "L{index} mamba [{n} rows]"
+                    );
+                    run_mamba_batch(
+                        &gemm,
+                        batch,
+                        m,
+                        mamba_slot,
+                        *mamba_cfg,
+                        eps,
+                        target.reborrow(),
+                    )?;
+                    mamba_slot += 1;
+                    batch.gemm.reuse.held = None;
+                    batch.gemm.reuse.requested = false;
+                }
+                if mamba_cfg.has_attn_in_scale() {
+                    scale_f32_in_place_n(
+                        cuda,
+                        &mut batch.normed,
+                        mamba_cfg.attn_in_scale,
+                        n * hidden,
+                    )?;
+                    batch.gemm.reuse.held = None;
+                    batch.gemm.reuse.requested = false;
+                }
                 if let Some(conv) = &mut layer.short_conv {
                     let _range = span!(
                         cuda,
@@ -2364,6 +2448,22 @@ impl DeviceModel {
                             ranges,
                         },
                     )?;
+                }
+                if mamba_cfg.has_attn_out_scale() {
+                    scale_f32_in_place_n(
+                        cuda,
+                        &mut batch.proj,
+                        mamba_cfg.attn_out_scale,
+                        n * hidden,
+                    )?;
+                }
+                if has_mamba {
+                    let mamba_out = &batch
+                        .mamba
+                        .as_ref()
+                        .ok_or_else(|| shape("prefill", "Mamba layer without Mamba scratch"))?
+                        .out;
+                    add_vectors_n(cuda, &mut batch.proj, mamba_out, n * hidden)?;
                 }
             }
 
@@ -2943,6 +3043,20 @@ struct DeltaBatchScratch {
     rec_state_ptrs: Option<DeviceBuffer>,
 }
 
+/// Mamba batched staging, present when the model has a Mamba layer.
+struct MambaBatchScratch {
+    input: DeviceBuffer,
+    proj: DeviceBuffer,
+    xbc: DeviceBuffer,
+    z: DeviceBuffer,
+    dt: DeviceBuffer,
+    y: DeviceBuffer,
+    y_gated: DeviceBuffer,
+    out: DeviceBuffer,
+    conv_state_ptrs: Option<DeviceBuffer>,
+    ssm_state_ptrs: Option<DeviceBuffer>,
+}
+
 /// Gemma 4 per-layer input staging, present when the model has them.
 struct PleBatchScratch {
     /// `[n, layers * width]`: the per-layer inputs, token-major.
@@ -3111,6 +3225,7 @@ pub(super) struct Batch {
     last: DeviceBuffer,
     conv: Option<ConvScratch>,
     delta: Option<DeltaBatchScratch>,
+    mamba: Option<MambaBatchScratch>,
     ple: Option<PleBatchScratch>,
     streams: Option<StreamScratch>,
     /// Per-layer device table of `n` sequence n-gram conv state pointers for
@@ -3230,6 +3345,35 @@ impl Batch {
         } else {
             None
         };
+        let mamba_count = model
+            .layers
+            .iter()
+            .filter(|layer| layer.mamba.is_some())
+            .count();
+        let mamba = if dims.max_mamba_proj > 0 {
+            Some(MambaBatchScratch {
+                input: cuda.alloc_f32(n * hidden)?,
+                proj: cuda.alloc_f32(n * dims.max_mamba_proj)?,
+                xbc: cuda.alloc_f32(n * dims.max_mamba_conv_channels)?,
+                z: cuda.alloc_f32(n * dims.max_mamba_inner)?,
+                dt: cuda.alloc_f32(n * dims.max_mamba_heads)?,
+                y: cuda.alloc_f32(n * dims.max_mamba_inner)?,
+                y_gated: cuda.alloc_f32(n * dims.max_mamba_inner)?,
+                out: cuda.alloc_f32(n * hidden)?,
+                conv_state_ptrs: if for_decode && mamba_count > 0 {
+                    Some(cuda.alloc_u64(n * mamba_count)?)
+                } else {
+                    None
+                },
+                ssm_state_ptrs: if for_decode && mamba_count > 0 {
+                    Some(cuda.alloc_u64(n * mamba_count)?)
+                } else {
+                    None
+                },
+            })
+        } else {
+            None
+        };
         let ple = if model.per_layer.is_some() && dims.ple_total() > 0 {
             let total = dims.ple_total();
             Some(PleBatchScratch {
@@ -3337,6 +3481,7 @@ impl Batch {
             last: cuda.alloc_f32(hidden)?,
             conv,
             delta,
+            mamba,
             ple,
             streams,
             ngram_ptrs,
@@ -4933,6 +5078,172 @@ fn run_delta_net_batch(
         )?;
         gemm.project(Op::RecurrentProj, scratch, &dn.out_proj, &delta.v, proj, n)
     }
+}
+
+/// Falcon-H1 / Granite-MoE-Hybrid Mamba block over a prompt batch or
+/// continuous-decode batch, writing its output into `batch.mamba.out`.
+fn run_mamba_batch(
+    gemm: &Gemm,
+    batch: &mut Batch,
+    m: &mut DeviceMamba,
+    mamba_slot: usize,
+    cfg: MambaRuntimeConfig,
+    eps: f32,
+    target: CudaBatchTarget<'_, '_>,
+) -> Result<(), DeviceError> {
+    let cuda = gemm.cuda;
+    let n = batch.n;
+    let hidden = m.in_proj.cols;
+    let Batch {
+        normed,
+        mamba,
+        gemm: scratch,
+        ..
+    } = batch;
+    let mb = mamba
+        .as_mut()
+        .ok_or_else(|| shape("prefill", "Mamba layer without Mamba scratch"))?;
+
+    let input_buf: &DeviceBuffer = if cfg.has_ssm_in_scale() {
+        copy_d2d(cuda, &mb.input, 0, normed, 0, n * hidden)?;
+        scale_f32_in_place_n(cuda, &mut mb.input, cfg.ssm_in_scale, n * hidden)?;
+        scratch.reuse.held = None;
+        scratch.reuse.requested = false;
+        &mb.input
+    } else {
+        normed
+    };
+
+    gemm.project(
+        Op::RecurrentProj,
+        scratch,
+        &m.in_proj,
+        input_buf,
+        &mut mb.proj,
+        n,
+    )?;
+
+    if let CudaBatchTarget::Decode { .. } = target {
+        let conv_ptrs_buf = mb
+            .conv_state_ptrs
+            .as_ref()
+            .ok_or_else(|| shape("step_batch", "Mamba decode without conv pointer table"))?;
+        let ssm_ptrs_buf = mb
+            .ssm_state_ptrs
+            .as_ref()
+            .ok_or_else(|| shape("step_batch", "Mamba decode without SSM pointer table"))?;
+        let conv_ptrs_view = conv_ptrs_buf.view(mamba_slot * n, n)?;
+        let ssm_ptrs_view = ssm_ptrs_buf.view(mamba_slot * n, n)?;
+        // SAFETY: `conv_ptrs_view` holds `n` distinct, validated device f32
+        // conv state buffers owned by `seqs`, mutably borrowed across this pass.
+        unsafe {
+            mamba_conv_silu_dt_decode_batch_ptrs(
+                cuda,
+                &mb.proj,
+                &m.conv_kernel,
+                m.conv_bias.as_ref(),
+                &m.dt_bias,
+                &conv_ptrs_view,
+                &mut mb.xbc,
+                &mut mb.z,
+                &mut mb.dt,
+                n,
+                m.d_in_proj,
+                m.inner,
+                m.conv_channels,
+                m.head_count,
+                m.conv_klen,
+                cfg.ts_min,
+                cfg.ts_max,
+                cfg.ts_floor,
+            )?;
+        }
+        // SAFETY: `ssm_ptrs_view` holds `n` distinct, validated device f32
+        // SSM state buffers owned by `seqs`.
+        unsafe {
+            mamba_ssm_scan_decode_batch_ptrs(
+                cuda,
+                &mb.xbc,
+                &mb.dt,
+                &m.a_log,
+                &m.d,
+                &ssm_ptrs_view,
+                &mut mb.y,
+                n,
+                m.head_count,
+                m.head_dim,
+                m.d_state,
+                m.group_size,
+            )?;
+        }
+    } else {
+        mamba_conv_silu_dt_prefill(
+            cuda,
+            &mb.proj,
+            &m.conv_kernel,
+            m.conv_bias.as_ref(),
+            &m.dt_bias,
+            &mut m.conv_state,
+            &mut mb.xbc,
+            &mut mb.z,
+            &mut mb.dt,
+            n,
+            m.d_in_proj,
+            m.inner,
+            m.conv_channels,
+            m.head_count,
+            m.conv_klen,
+            cfg.ts_min,
+            cfg.ts_max,
+            cfg.ts_floor,
+        )?;
+        mamba_ssm_scan_prefill(
+            cuda,
+            &mb.xbc,
+            &mb.dt,
+            &m.a_log,
+            &m.d,
+            &mut m.ssm_state,
+            &mut mb.y,
+            n,
+            m.head_count,
+            m.head_dim,
+            m.d_state,
+            m.group_size,
+        )?;
+    }
+
+    if cfg.rms_norm
+        && let Some(weight) = &m.norm
+    {
+        rmsnorm_gated_heads(
+            cuda,
+            &mut mb.y_gated,
+            &mb.y,
+            &mb.z,
+            weight,
+            eps,
+            m.inner,
+            n,
+            cfg.norm_before_gate,
+            false,
+        )?;
+    } else {
+        silu_mul_n(cuda, &mut mb.y_gated, &mb.z, &mb.y, n * m.inner)?;
+    }
+
+    gemm.project(
+        Op::RecurrentProj,
+        scratch,
+        &m.out_proj,
+        &mb.y_gated,
+        &mut mb.out,
+        n,
+    )?;
+    if cfg.has_ssm_out_scale() {
+        scale_f32_in_place_n(cuda, &mut mb.out, cfg.ssm_out_scale, n * hidden)?;
+    }
+    Ok(())
 }
 
 struct AttentionArgs<'a> {

@@ -1025,6 +1025,7 @@ impl DeviceModel {
             lm_head_multiplier: config.lm_head_multiplier,
             final_logit_softcap: config.final_logit_softcap,
             attn_logit_softcap: config.attn_logit_softcap,
+            mamba_cfg: MambaRuntimeConfig::from_config(config),
             int8_decode: options.int8_decode,
             kv_type: options.kv_type,
             pos: 0,
@@ -1626,6 +1627,7 @@ pub(super) fn upload_layer_inner(
                     rollback: None,
                 }),
                 delta_net: None,
+                mamba: None,
                 ngram_embed,
                 ffn,
                 ffn_activation,
@@ -1670,6 +1672,7 @@ pub(super) fn upload_layer_inner(
                 conv_klen: dn.conv.cols,
                 output_gate: dn.output_gate,
             }),
+            mamba: None,
             ngram_embed,
             ffn,
             ffn_activation,
@@ -1749,6 +1752,44 @@ pub(super) fn upload_layer_inner(
         false => None,
     };
 
+    let mamba = match &layer.mamba {
+        Some(ml) => {
+            let conv_state = if ml.conv_state.is_empty() {
+                cuda.alloc_from(&[0.0])?
+            } else {
+                cuda.alloc_from(&ml.conv_state)?
+            };
+            Some(DeviceMamba {
+                in_proj: upload_weight(cuda, &ml.in_proj, cache)?,
+                out_proj: upload_weight(cuda, &ml.out_proj, cache)?,
+                conv_kernel: upload_conv_kernel(cuda, &ml.conv)?,
+                conv_bias: match &ml.conv_bias {
+                    Some(bias) => Some(upload_values(cuda, bias)?),
+                    None => None,
+                },
+                a_log: upload_values(cuda, &ml.a_log)?,
+                d: upload_values(cuda, &ml.d)?,
+                dt_bias: upload_values(cuda, &ml.dt_bias)?,
+                norm: match &ml.norm {
+                    Some(norm) => Some(upload_values(cuda, norm)?),
+                    None => None,
+                },
+                conv_state,
+                ssm_state: cuda.alloc_from(&ml.ssm_state)?,
+                inner: ml.inner,
+                head_count: ml.head_count,
+                head_dim: ml.head_dim,
+                d_state: ml.d_state,
+                groups: ml.groups,
+                group_size: ml.group_size,
+                conv_channels: ml.conv_channels,
+                conv_klen: ml.conv.cols,
+                d_in_proj: ml.inner + ml.conv_channels + ml.head_count,
+            })
+        }
+        None => None,
+    };
+
     Ok(DeviceLayer {
         residual,
         post_attn_norm,
@@ -1821,6 +1862,7 @@ pub(super) fn upload_layer_inner(
         }),
         short_conv: None,
         delta_net: None,
+        mamba,
         ngram_embed,
         ffn,
         ffn_activation,

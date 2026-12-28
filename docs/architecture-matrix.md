@@ -13,7 +13,7 @@
 | `qwen35_moe_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | `delta_net` + `fused_q_gate` + MoE (CPU & CUDA CB supported) |
 | `qwen4_moe_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [x] | `delta_net` + `qsa_indexer` + `ngram_embed` (CPU & CUDA CB supported) |
 | `qwen4_mtp_spec` | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [x] | Prediction block (not a standalone decoder) |
-| `falcon_h1_spec` | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | `mamba` + attention |
+| `falcon_h1_spec` | [ ] | [ ] | [x] | [x] | [x] | [x] | [ ] | `mamba` + attention |
 | `minicpm5_moe_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Attention + routed MoE |
 | `lfm2_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | `short_conv` (CPU & CUDA CB supported) |
 | `lfm2_moe_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | `short_conv` + MoE (CPU & CUDA CB supported) |
@@ -22,7 +22,7 @@
 | `lfm3_omni_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | `lfm3` text backbone + audio/vision |
 | `inkling2_spec` | [ ] | [ ] | [ ] | [x] | [x] | [x] | [x] | Looped driver (`inkling2_loop`) + `InklingMtpModel` |
 | `granite_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Dense attention-only |
-| `granite_moe_hybrid_spec` | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | [ ] | `mamba` + MoE |
+| `granite_moe_hybrid_spec` | [ ] | [ ] | [x] | [x] | [x] | [x] | [ ] | `mamba` + MoE |
 | `gemma_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Dense attention-only |
 | `gemma3_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | Sliding-window ring KV + `post_*_norm` |
 | `gemma3_conditional_spec` | [x] | [x] | [x] | [x] | [x] | [x] | [ ] | `gemma3` text backbone + vision |

@@ -193,6 +193,76 @@ pub(super) struct DeviceDeltaNet {
     pub(super) output_gate: GateActivation,
 }
 
+/// Model-level attention/SSM multipliers and Mamba runtime parameters
+/// (Falcon-H1 / Granite-MoE-Hybrid).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MambaRuntimeConfig {
+    pub(super) attn_in_scale: f32,
+    pub(super) attn_out_scale: f32,
+    pub(super) ssm_in_scale: f32,
+    pub(super) ssm_out_scale: f32,
+    pub(super) rms_norm: bool,
+    pub(super) norm_before_gate: bool,
+    pub(super) ts_min: f32,
+    pub(super) ts_max: f32,
+    pub(super) ts_floor: f32,
+}
+
+impl MambaRuntimeConfig {
+    pub(super) fn from_config(config: &mantle_engine::runtime::ModelConfig) -> Self {
+        Self {
+            attn_in_scale: config.attention_in_multiplier,
+            attn_out_scale: config.attention_out_multiplier,
+            ssm_in_scale: config.ssm_in_multiplier,
+            ssm_out_scale: config.ssm_out_multiplier,
+            rms_norm: config.mamba_rms_norm,
+            norm_before_gate: config.mamba_norm_before_gate,
+            ts_min: config.time_step_min as f32,
+            ts_max: config.time_step_max as f32,
+            ts_floor: config.time_step_floor as f32,
+        }
+    }
+
+    pub(super) fn has_attn_in_scale(self) -> bool {
+        self.attn_in_scale != 0.0 && self.attn_in_scale != 1.0
+    }
+
+    pub(super) fn has_attn_out_scale(self) -> bool {
+        self.attn_out_scale != 0.0 && self.attn_out_scale != 1.0
+    }
+
+    pub(super) fn has_ssm_in_scale(self) -> bool {
+        self.ssm_in_scale != 0.0 && self.ssm_in_scale != 1.0
+    }
+
+    pub(super) fn has_ssm_out_scale(self) -> bool {
+        self.ssm_out_scale != 0.0 && self.ssm_out_scale != 1.0
+    }
+}
+
+/// One layer's Falcon-H1 / Granite-MoE-Hybrid Mamba selective state-space block.
+pub(super) struct DeviceMamba {
+    pub(super) in_proj: Resident,
+    pub(super) out_proj: Resident,
+    pub(super) conv_kernel: DeviceBuffer,
+    pub(super) conv_bias: Option<DeviceBuffer>,
+    pub(super) a_log: DeviceBuffer,
+    pub(super) d: DeviceBuffer,
+    pub(super) dt_bias: DeviceBuffer,
+    pub(super) norm: Option<DeviceBuffer>,
+    pub(super) conv_state: DeviceBuffer,
+    pub(super) ssm_state: DeviceBuffer,
+    pub(super) inner: usize,
+    pub(super) head_count: usize,
+    pub(super) head_dim: usize,
+    pub(super) d_state: usize,
+    pub(super) groups: usize,
+    pub(super) group_size: usize,
+    pub(super) conv_channels: usize,
+    pub(super) conv_klen: usize,
+    pub(super) d_in_proj: usize,
+}
+
 /// Per-layer resident parameters.
 pub(super) struct DeviceLayer {
     pub(super) residual: DeviceResidual,
@@ -201,6 +271,7 @@ pub(super) struct DeviceLayer {
     pub(super) attention: Option<DeviceAttention>,
     pub(super) short_conv: Option<DeviceShortConv>,
     pub(super) delta_net: Option<DeviceDeltaNet>,
+    pub(super) mamba: Option<DeviceMamba>,
     pub(super) ngram_embed: Option<Box<DeviceNgramEmbedding>>,
     pub(super) ffn: DeviceFfn,
     pub(super) ffn_activation: FfnActivation,

@@ -102,6 +102,39 @@ impl DeltaScratch {
     }
 }
 
+/// Per-token Mamba scratch buffers, allocated only when the model has at
+/// least one Mamba layer.
+pub(super) struct MambaScratch {
+    pub(super) input: DeviceBuffer,
+    pub(super) proj: DeviceBuffer,
+    pub(super) conv_out: DeviceBuffer,
+    pub(super) y: DeviceBuffer,
+    pub(super) y_gated: DeviceBuffer,
+    pub(super) out: DeviceBuffer,
+}
+
+impl MambaScratch {
+    pub(super) fn new(cuda: &Cuda, dims: &Dims) -> Result<Self, CudaError> {
+        Ok(Self {
+            input: cuda.alloc_f32(dims.hidden)?,
+            proj: cuda.alloc_f32(dims.max_mamba_proj)?,
+            conv_out: cuda.alloc_f32(dims.max_mamba_conv_channels)?,
+            y: cuda.alloc_f32(dims.max_mamba_inner)?,
+            y_gated: cuda.alloc_f32(dims.max_mamba_inner)?,
+            out: cuda.alloc_f32(dims.hidden)?,
+        })
+    }
+
+    pub(super) fn byte_len(&self) -> usize {
+        self.input.byte_len()
+            + self.proj.byte_len()
+            + self.conv_out.byte_len()
+            + self.y.byte_len()
+            + self.y_gated.byte_len()
+            + self.out.byte_len()
+    }
+}
+
 /// Optional shared GPU staging pool for executing single-token cold MoE
 /// misses over PCIe DMA instead of host CPU matvecs.
 pub(super) struct ColdExpertStageSlot {
@@ -146,6 +179,7 @@ pub(super) struct Scratch {
     pub(super) sc_proj: DeviceBuffer,
     pub(super) sc_conv: DeviceBuffer,
     pub(super) delta: Option<DeltaScratch>,
+    pub(super) mamba: Option<MambaScratch>,
     pub(super) streams: Option<StreamScratch>,
     pub(super) qsa: Option<QsaScratch>,
     /// Gemma 4 per-layer inputs, `[layer_count * ple_hidden]` each.
@@ -194,6 +228,11 @@ impl Scratch {
         } else {
             None
         };
+        let mamba = if dims.max_mamba_proj > 0 {
+            Some(MambaScratch::new(cuda, dims)?)
+        } else {
+            None
+        };
         let q_fused = if dims.max_fused_q_dim > 0 {
             Some(cuda.alloc_f32(dims.max_fused_q_dim)?)
         } else {
@@ -239,6 +278,7 @@ impl Scratch {
             sc_proj: cuda.alloc_f32(3 * dims.hidden)?,
             sc_conv: cuda.alloc_f32(dims.hidden)?,
             delta,
+            mamba,
             streams,
             qsa,
             ple_input,
@@ -303,6 +343,7 @@ impl Scratch {
             total += buffer.byte_len();
         }
         total += self.delta.as_ref().map_or(0, DeltaScratch::byte_len);
+        total += self.mamba.as_ref().map_or(0, MambaScratch::byte_len);
         total += self.streams.as_ref().map_or(0, StreamScratch::byte_len);
         total += self.qsa.as_ref().map_or(0, QsaScratch::byte_len);
         total + self.attn_splits.byte_len()
@@ -330,6 +371,12 @@ pub(super) fn scratch_bytes(dims: &Dims) -> Result<usize, DeviceError> {
             + 2 * dims.max_delta_key_dim
             + 3 * dims.max_delta_value_dim
             + 2 * dims.max_delta_value_heads;
+    }
+    if dims.max_mamba_proj > 0 {
+        f32_elems += 2 * dims.hidden
+            + dims.max_mamba_proj
+            + dims.max_mamba_conv_channels
+            + 2 * dims.max_mamba_inner;
     }
     if dims.has_v_norm {
         f32_elems += dims.max_kv_stride;

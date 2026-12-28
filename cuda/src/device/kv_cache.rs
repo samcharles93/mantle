@@ -363,6 +363,12 @@ pub(super) struct DeviceDeltaNetState {
     pub(super) recurrent_state: DeviceBuffer,
 }
 
+/// Per-layer Mamba recurrent buffers owned by a single [`DeviceSequenceState`].
+pub(super) struct DeviceMambaState {
+    pub(super) conv_state: DeviceBuffer,
+    pub(super) ssm_state: DeviceBuffer,
+}
+
 /// Per-sequence n-gram history and dilated-conv state for one layer.
 pub(super) struct DeviceNgramState {
     pub(super) history: Vec<i64>,
@@ -377,6 +383,7 @@ pub struct DeviceSequenceState {
     pub(super) kv: Vec<Option<DeviceKv>>,
     pub(super) short_conv: Vec<Option<DeviceBuffer>>,
     pub(super) delta_net: Vec<Option<DeviceDeltaNetState>>,
+    pub(super) mamba: Vec<Option<DeviceMambaState>>,
     pub(super) ngram: Vec<Option<DeviceNgramState>>,
     pub(super) looped: Option<super::looped::DeviceLoopedSeqState>,
     pub(super) latent_loop: Option<super::latent_loop::DeviceLatentLoopSeqState>,
@@ -433,6 +440,7 @@ impl DeviceSequenceState {
         }
         let mut short_conv = Vec::with_capacity(model.layers.len());
         let mut delta_net = Vec::with_capacity(model.layers.len());
+        let mut mamba = Vec::with_capacity(model.layers.len());
         for layer in &model.layers {
             let sc = match &layer.short_conv {
                 Some(conv) => {
@@ -457,6 +465,20 @@ impl DeviceSequenceState {
                 None => None,
             };
             delta_net.push(dn);
+            let mb = match &layer.mamba {
+                Some(m) => {
+                    let mut conv_state = model.cuda.alloc_f32(m.conv_state.len())?;
+                    zero_f32_async(&model.cuda, &mut conv_state)?;
+                    let mut ssm_state = model.cuda.alloc_f32(m.ssm_state.len())?;
+                    zero_f32_async(&model.cuda, &mut ssm_state)?;
+                    Some(DeviceMambaState {
+                        conv_state,
+                        ssm_state,
+                    })
+                }
+                None => None,
+            };
+            mamba.push(mb);
         }
         let mut ngram = Vec::with_capacity(model.layers.len());
         for layer in &model.layers {
@@ -490,6 +512,7 @@ impl DeviceSequenceState {
             kv,
             short_conv,
             delta_net,
+            mamba,
             ngram,
             looped,
             latent_loop,
@@ -506,6 +529,7 @@ impl DeviceSequenceState {
         self.pos = 0;
         self.recurrent_dirty = self.short_conv.iter().any(Option::is_some)
             || self.delta_net.iter().any(Option::is_some)
+            || self.mamba.iter().any(Option::is_some)
             || self.ngram.iter().any(Option::is_some)
             || self.kv.iter().flatten().any(|kv| kv.qsa_tail.is_some())
             || self.looped.as_ref().is_some_and(|l| l.has_recurrent())
@@ -542,6 +566,10 @@ impl DeviceSequenceState {
         for dn in self.delta_net.iter_mut().flatten() {
             zero_f32_async(cuda, &mut dn.conv_state)?;
             zero_f32_async(cuda, &mut dn.recurrent_state)?;
+        }
+        for m in self.mamba.iter_mut().flatten() {
+            zero_f32_async(cuda, &mut m.conv_state)?;
+            zero_f32_async(cuda, &mut m.ssm_state)?;
         }
         for kv in self.kv.iter_mut().flatten() {
             if let Some(tail) = &mut kv.qsa_tail {
