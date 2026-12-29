@@ -419,6 +419,20 @@ pub fn resolve_profile_path(
     if let Some(found) = probe_mcf(&expanded) {
         return found;
     }
+    if try_mcf_ext
+        && !trimmed.contains(std::path::is_separator)
+        && let Some(dir) = models_dir
+        && let Ok(files) = crate::paths::discover_mcf_models(dir)
+    {
+        let stem = strip_mcf_ext(trimmed);
+        if let Some(found) = files.into_iter().find(|p| {
+            crate::catalog::model_name(p).eq_ignore_ascii_case(stem)
+                || p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(trimmed))
+        }) {
+            return found;
+        }
+    }
     let fallback = if try_mcf_ext && !has_mcf_ext(&expanded) {
         with_mcf_ext(&expanded)
     } else {
@@ -1250,6 +1264,11 @@ models:
         assert_eq!(
             resolve_profile_path("local", Some(&models_dir), Some(&cfg_dir), true),
             cfg_dir.join("local.mcf")
+        );
+        std::fs::write(models_dir.join("drafters/nested.mcf"), b"n").expect("write");
+        assert_eq!(
+            resolve_profile_path("nested", Some(&models_dir), Some(&cfg_dir), true),
+            models_dir.join("drafters/nested.mcf")
         );
         std::fs::remove_dir_all(&root).ok();
     }
