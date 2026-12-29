@@ -541,18 +541,14 @@ pub(super) fn planned_mistral5_kv_rounded(
             DeviceKvType::Q8 => {
                 let bpr = kv_stride / 32;
                 let data = round(elems)?;
-                let scales = round(context.checked_mul(bpr * 2).ok_or_else(overflow)?)?;
+                let scales = round(context.checked_mul(bpr * 4).ok_or_else(overflow)?)?;
                 data.checked_add(scales)
                     .and_then(|v| v.checked_mul(2))
                     .ok_or_else(overflow)?
             }
             DeviceKvType::Fp4 => {
                 let data = round(context.checked_mul(kv_stride / 2).ok_or_else(overflow)?)?;
-                let scales = round(
-                    context
-                        .checked_mul((kv_stride / 32) * 2)
-                        .ok_or_else(overflow)?,
-                )?;
+                let scales = round(context.checked_mul(kv_stride / 16).ok_or_else(overflow)?)?;
                 data.checked_add(scales)
                     .and_then(|v| v.checked_mul(2))
                     .ok_or_else(overflow)?
@@ -1440,6 +1436,21 @@ impl DeviceMistral5SeqState {
 }
 
 impl DeviceMistral5 {
+    pub(super) fn kv_byte_len(&self) -> usize {
+        let mut total = 0usize;
+        for l in &self.layers {
+            if let DeviceMixer::FullAttn(attn) = &l.mixer {
+                total += attn.kv.byte_len();
+                if let DeviceDsaMode::Full(idx) = &attn.dsa {
+                    total += idx.key_cache.byte_len()
+                        + idx.selected_indices.byte_len()
+                        + idx.packed_keys.byte_len();
+                }
+            }
+        }
+        total
+    }
+
     pub(super) fn layer_count(&self) -> usize {
         self.layers.len()
     }

@@ -1392,8 +1392,9 @@ mod pool_tests {
         }
         let pool = super::moe_pool(threads);
         let _guard = pool.run_lock.lock().expect("moe run lock");
+        let before = pool.prewake_seq.load(Ordering::Acquire);
         pool.prewake();
-        assert_ne!(pool.spin_armed.load(Ordering::Acquire), 0);
+        assert!(pool.prewake_seq.load(Ordering::Acquire) > before);
         let deadline = Instant::now() + Duration::from_millis(250);
         while Instant::now() < deadline {
             if pool.spin_armed.load(Ordering::Acquire) == 0

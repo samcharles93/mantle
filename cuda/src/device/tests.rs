@@ -8188,7 +8188,7 @@ fn host_routed_router_only_arena_prefill_matches_cpu() {
     let shared_ffn = mantle_engine::runtime::MoEShared {
         gate: seeded_f32_weight("shared.gate", width, hidden, 701, 0.2),
         up: seeded_f32_weight("shared.up", width, hidden, 709, 0.2),
-        down: seeded_f32_weight("shared.down", width, hidden, 719, 0.2),
+        down: seeded_f32_weight("shared.down", hidden, width, 719, 0.2),
         intermediate: width,
         output_gate: None,
     };
