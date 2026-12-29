@@ -522,6 +522,7 @@ impl MoeBatchScratch {
                     hidden,
                     max_arena_bank_cap,
                     has_device_table,
+                    n > 2,
                 )?;
             } else {
                 scratch

@@ -81,6 +81,21 @@ impl TableBatchBufs {
         self.cap_tokens.min(self.gate_up_rows / top_k.max(1))
     }
 
+    /// Maximum rows a non-pooled caller can process per chunk without
+    /// exceeding either `gate_up` or the `chunk_in`/`chunk_out` staging pair
+    /// (which may be narrower than `gate_up_rows / top_k` after a pooled host
+    /// layer grows `gate_up_rows` for a skewed chunk).
+    pub(super) fn non_pooled_chunk_cap(&self, n: usize, top_k: usize, hidden: usize) -> usize {
+        let cap = self.non_pooled_cap(top_k);
+        if n <= cap {
+            return cap;
+        }
+        match (&self.chunk_in, &self.chunk_out) {
+            (Some(ci), Some(co)) if hidden > 0 => cap.min(ci.len().min(co.len()) / hidden),
+            _ => 0,
+        }
+    }
+
     pub(super) fn ensure_gate_up_rows(
         &mut self,
         cuda: &Cuda,
@@ -111,22 +126,13 @@ impl TableBatchBufs {
         width: usize,
         hidden: usize,
     ) -> bool {
-        let cap = self.non_pooled_cap(top_k);
+        let cap = self.non_pooled_chunk_cap(n, top_k, hidden);
         if cap == 0 {
             return false;
         }
         let slots = cap * top_k;
         let x_bpr = hidden.div_ceil(32);
         let act_bpr = width.div_ceil(32);
-        let io_ok = n <= cap
-            || (self
-                .chunk_in
-                .as_ref()
-                .is_some_and(|b| b.len() >= cap * hidden)
-                && self
-                    .chunk_out
-                    .as_ref()
-                    .is_some_and(|b| b.len() >= cap * hidden));
         self.logits.len() >= cap * experts
             && self.indices.len() >= slots
             && self.weights.len() >= slots
@@ -137,7 +143,6 @@ impl TableBatchBufs {
             && self.act_xq.len() >= slots * act_bpr * 32
             && self.act_xs.len() >= slots * act_bpr
             && self.expert_out.len() >= slots * hidden
-            && io_ok
     }
 
     pub(super) fn covers_pooled(
@@ -333,14 +338,15 @@ impl TableRoutedBatchScratch {
             experts * 4 + top_k * (28 + 2 * width * 4 + act_bpr * 36 + hidden * 4) + x_bpr * 36;
         let target = choose_chunk_cap(n, per_tok);
         let reuse = self.bufs.as_ref().is_some_and(|b| {
-            b.non_pooled_cap(top_k) >= target && b.covers(n, experts, top_k, width, hidden)
+            b.non_pooled_chunk_cap(n, top_k, hidden) >= target
+                && b.covers(n, experts, top_k, width, hidden)
         });
         // On hybrid device+host MoE models where the shared arena owns a wide
         // pooled `TableBatchBufs`, keep it instead of reallocating downward so
         // device layers run in GPU sub-chunks without thrashing host streaming.
         let pooled_reuse = self.arena.is_some()
             && self.bufs.as_ref().is_some_and(|b| {
-                b.non_pooled_cap(top_k) >= 16.min(target)
+                b.non_pooled_chunk_cap(n, top_k, hidden) >= 16.min(target)
                     && b.covers(n, experts, top_k, width, hidden)
             });
         if !reuse && !pooled_reuse {
@@ -373,6 +379,11 @@ impl TableRoutedBatchScratch {
     /// Allocates or reuses scratch for pooled streaming, decoupling
     /// `gate_up`/`act` rows (only needed for one expert chunk at a time) from
     /// `cap_tokens` so larger prompt batches stream host experts in one pass.
+    ///
+    /// When `require_target` is `true` (used during outer prefill-batch probing),
+    /// returns `Err` instead of silently shrinking `cap_tokens` below `target`
+    /// so the caller steps down the outer chunk width rather than sub-chunking
+    /// every host-MoE layer.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure_pooled(
         &mut self,
@@ -384,6 +395,35 @@ impl TableRoutedBatchScratch {
         hidden: usize,
         pool_step: usize,
         has_device_table: bool,
+        require_target: bool,
+    ) -> Result<&mut TableBatchBufs, CudaError> {
+        self.ensure_pooled_with_headroom(
+            cuda,
+            n,
+            experts,
+            top_k,
+            width,
+            hidden,
+            pool_step,
+            has_device_table,
+            require_target,
+            POOLED_MOE_SCRATCH_HEADROOM,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_pooled_with_headroom(
+        &mut self,
+        cuda: &Cuda,
+        n: usize,
+        experts: usize,
+        top_k: usize,
+        width: usize,
+        hidden: usize,
+        pool_step: usize,
+        has_device_table: bool,
+        require_target: bool,
+        min_free_headroom: usize,
     ) -> Result<&mut TableBatchBufs, CudaError> {
         let x_bpr = hidden.div_ceil(32);
         let per_tok = experts * 4 + top_k * (28 + hidden * 4) + x_bpr * 36;
@@ -401,11 +441,7 @@ impl TableRoutedBatchScratch {
             self.bufs = None;
             let mut cap = target;
             loop {
-                let min_gu_rows = if has_device_table {
-                    top_k * 16.min(cap)
-                } else {
-                    top_k * 8
-                };
+                let min_gu_rows = top_k * if has_device_table { 16 } else { 8 }.min(cap);
                 let est_chunk_rows = (cap * top_k * pool_step.max(1))
                     .div_ceil(experts.max(1))
                     .saturating_mul(2)
@@ -430,19 +466,27 @@ impl TableRoutedBatchScratch {
                     chunk_io_cap,
                 ) {
                     Ok(bufs) => {
-                        let headroom_ok = cap == 1
+                        let headroom_ok = (cap == 1 && !require_target)
                             || cuda
                                 .mem_info()
-                                .is_ok_and(|(free, _)| free >= POOLED_MOE_SCRATCH_HEADROOM);
+                                .is_ok_and(|(free, _)| free >= min_free_headroom);
                         if headroom_ok {
                             self.bufs = Some(bufs);
                             break;
                         }
                         drop(bufs);
+                        if require_target {
+                            return Err(CudaError::invalid(
+                                "TableRoutedBatchScratch::ensure_pooled",
+                                format!(
+                                    "insufficient VRAM headroom for pooled batch cap {cap} (< {min_free_headroom} B free)"
+                                ),
+                            ));
+                        }
                         cap = (cap / 2).max(1);
                     }
-                    Err(_) if cap > 1 => cap = (cap / 2).max(1),
-                    Err(err) => return Err(err),
+                    Err(err) if require_target || cap <= 1 => return Err(err),
+                    Err(_) => cap = (cap / 2).max(1),
                 }
             }
         }
@@ -935,7 +979,7 @@ pub fn routed_table_ffn_batch(
 
     let cap = scratch
         .ensure(cuda, n, experts, top_k, width, hidden)?
-        .non_pooled_cap(top_k);
+        .non_pooled_chunk_cap(n, top_k, hidden);
     let bufs = scratch.bufs.as_mut().expect("table batch bufs allocated");
     let host = &mut scratch.host;
     if n <= cap {
@@ -1521,5 +1565,70 @@ mod tests {
                 "{label}: distinct tokens produced identical rows"
             );
         }
+    }
+
+    #[test]
+    fn ensure_pooled_small_cap_never_panics_and_require_target_rejects_shrink() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("skip: no CUDA device");
+            return;
+        };
+        let _gpu_guard = mantle_testkit::gpu_lock();
+
+        for &has_dev in &[false, true] {
+            for &n in &[1usize, 2, 4, 7, 8, 16] {
+                let mut scratch = TableRoutedBatchScratch::default();
+                let bufs = scratch
+                    .ensure_pooled(&cuda, n, 128, 8, 64, 64, 7, has_dev, true)
+                    .expect("small pooled cap allocation");
+                assert_eq!(
+                    bufs.cap_tokens, n,
+                    "has_dev={has_dev}, n={n}: expected exact target cap"
+                );
+            }
+        }
+
+        // Under tight VRAM (simulated via impossible headroom), fallback mode
+        // (`require_target = false`) shrinks 16 -> 8 -> 4 -> 2 -> 1 without
+        // panicking at `cap < 8`, while probing mode (`require_target = true`)
+        // refuses to shrink so the outer batch steps down cleanly.
+        let mut fallback_scratch = TableRoutedBatchScratch::default();
+        let shrunk = fallback_scratch
+            .ensure_pooled_with_headroom(&cuda, 16, 128, 8, 64, 64, 7, false, false, usize::MAX)
+            .expect("fallback shrink through cap < 8 must not panic");
+        assert_eq!(shrunk.cap_tokens, 1);
+
+        let mut probe_scratch = TableRoutedBatchScratch::default();
+        assert!(
+            probe_scratch
+                .ensure_pooled_with_headroom(&cuda, 16, 128, 8, 64, 64, 7, true, true, usize::MAX)
+                .is_err(),
+            "require_target=true must reject instead of returning cap_tokens < target"
+        );
+        assert!(probe_scratch.bufs.is_none());
+
+        // Growing `gate_up_rows` on a skewed pooled host layer must not cause
+        // the next device layer's `ensure` call to discard the pooled buffers.
+        let mut hybrid = TableRoutedBatchScratch::default();
+        let arena = TablePrefillArena::with_bank_bytes(&cuda, 128, 64 * 1024).expect("arena");
+        hybrid.set_arena_for_test(arena);
+        let initial_addr = {
+            let bufs = hybrid
+                .ensure_pooled(&cuda, 128, 128, 8, 64, 64, 7, true, true)
+                .expect("hybrid pooled");
+            assert_eq!(bufs.cap_tokens, 128);
+            bufs.ensure_gate_up_rows(&cuda, 256, 64)
+                .expect("grow gate_up_rows");
+            bufs.logits.address()
+        };
+        let reused_bufs = hybrid
+            .ensure(&cuda, 128, 128, 8, 64, 64)
+            .expect("device ensure reuses pooled bufs");
+        assert_eq!(
+            reused_bufs.logits.address(),
+            initial_addr,
+            "hybrid ensure must reuse pooled buffers after gate_up_rows growth"
+        );
+        assert_eq!(reused_bufs.cap_tokens, 128);
     }
 }

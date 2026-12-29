@@ -934,7 +934,9 @@ fn run_streamed_batch_driver(
     validate_routed_shape(op, hidden, top_k, experts)?;
     validate_routed_batch_io(op, x, out, router, bias_len, n, hidden, experts)?;
     let cap = scratch
-        .ensure_pooled(cuda, n, experts, top_k, width, hidden, pool_step, false)?
+        .ensure_pooled(
+            cuda, n, experts, top_k, width, hidden, pool_step, false, false,
+        )?
         .cap_tokens;
     let TableRoutedBatchScratch {
         split,
