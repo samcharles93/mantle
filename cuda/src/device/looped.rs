@@ -2020,7 +2020,8 @@ fn project_group_decode(
 }
 
 /// Batched equivalent of [`project_group_decode`]: converts `x` (`[n, cols]`)
-/// to BF16 once per shared input width across all `DenseBf16` targets.
+/// to BF16 once per shared input width across all `DenseBf16` targets and
+/// reuses quantized activations across quantized targets sharing `x` and layout.
 fn project_group_batch(
     op: Op,
     gemm: &Gemm<'_>,
@@ -2030,6 +2031,7 @@ fn project_group_batch(
     n: usize,
 ) -> Result<(), DeviceError> {
     let mut bf16_ready_cols = 0usize;
+    let mut quant_held: Option<(usize, usize, usize, bool)> = None;
     for (weight, out) in targets.iter_mut() {
         if n > 1 && matches!(weight.layout, ResidentLayout::DenseBf16) {
             let need = n * weight.cols;
@@ -2056,7 +2058,25 @@ fn project_group_batch(
             gemm.blas
                 .gemm_bf16(out, &weight.buffers.primary, staged, gemm_shape)?;
         } else {
-            gemm.project(op, gemm_scratch, weight, x, out, n)?;
+            let had_matching_quant = quant_held == Some((x.address(), n, weight.cols, false));
+            let partial_aq4 = !gemm.single_term_mma()
+                && matches!(
+                    weight.layout,
+                    ResidentLayout::RawAq4 { group, .. }
+                        if !(group >= 32 && group.is_power_of_two())
+                );
+            if quant_held.is_some() {
+                gemm_scratch.reuse.held = quant_held;
+                gemm.project_again(op, gemm_scratch, weight, x, out, n)?;
+            } else {
+                gemm.project(op, gemm_scratch, weight, x, out, n)?;
+            }
+            if partial_aq4 && !had_matching_quant {
+                quant_held = None;
+                gemm_scratch.reuse.held = None;
+            } else if let Some(held) = gemm_scratch.reuse.held {
+                quant_held = Some(held);
+            }
         }
     }
     Ok(())
@@ -5264,13 +5284,8 @@ impl DeviceModel {
         let mode = self.int8_decode;
         let keep_vocab = self.output_vocab_len();
 
-        // Gather embeddings on host and upload once.
-        let embed = span!(
-            &self.cuda,
-            Op::Embed,
-            Cost::traffic(0),
-            "embed [{n}x{hidden}]"
-        );
+        // Gather embeddings on host before opening the GPU upload span so
+        // cold mmap page faults are not billed to GPU embed time.
         let mut host = vec![0.0f32; n * hidden];
         let mut row_buf = Vec::with_capacity(hidden);
         for (i, &token) in tokens.iter().enumerate() {
@@ -5287,6 +5302,13 @@ impl DeviceModel {
             }
             host[i * hidden..(i + 1) * hidden].copy_from_slice(&row_buf);
         }
+        let upload_bytes = std::mem::size_of_val(host.as_slice());
+        let embed = span!(
+            &self.cuda,
+            Op::Embed,
+            Cost::traffic(upload_bytes),
+            "embed [{n}x{hidden}]"
+        );
         batch.x.upload_f32_at(&self.cuda, 0, &host)?;
         drop(embed);
 
@@ -6498,8 +6520,19 @@ fn prefill_looped_layer(
                 batch.rel_table.as_mut(),
             ) {
                 (Some(rb), Some(rel_buf), Some(table)) => {
-                    rel_bias_table(cuda, rel_buf, &rb.proj, table, n, heads, d_rel, rb.extent)?;
-                    Some((&*table, rb.extent))
+                    let active_extent =
+                        PrefillBias::active_rel_extent(rb.extent, start_pos, n, attn.window);
+                    rel_bias_table(
+                        cuda,
+                        rel_buf,
+                        &rb.proj,
+                        table,
+                        n,
+                        heads,
+                        d_rel,
+                        active_extent,
+                    )?;
+                    Some((&*table, active_extent))
                 }
                 (Some(_), _, _) => {
                     return Err(unsupported(format!(

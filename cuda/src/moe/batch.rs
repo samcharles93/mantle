@@ -1,7 +1,7 @@
 //! Shared batch scratch, grouped plan and chunk helpers.
 
 use super::{
-    RoutedActivation, TableExpertLayout, TableExpertMatrix, TableGateUpLayout, check_router_buffer,
+    RoutedActivation, TableExpertLayout, TableGateUpLayout, TableLayoutPtrs, check_router_buffer,
     project_router_batch, score_mode,
 };
 use crate::ffi;
@@ -204,7 +204,7 @@ pub(super) fn quantize_x_batch(
 pub(super) fn activate_and_quantize(
     cuda: &Cuda,
     op: &'static str,
-    down: &TableExpertMatrix,
+    down_wants_rht64: bool,
     gate_up: *const f32,
     act_xq: *mut i8,
     act_xs: *mut f32,
@@ -220,7 +220,7 @@ pub(super) fn activate_and_quantize(
     // `rows_c * act_bpr_c` f32 values, on a live stream.
     check(
         unsafe {
-            if down.wants_rht64() {
+            if down_wants_rht64 {
                 ffi::mantleCudaMoeActQuantizeRht64(
                     gate_up,
                     act_xq,
@@ -400,12 +400,11 @@ pub(super) const MOE_BATCH_TILE_M: usize = 8;
 /// Token tile width shared with `QD_MOE_MMA_BN` for INT8 Tensor Core table MoE.
 pub(super) const TABLE_MMA_TILE_M: usize = 32;
 
-/// True when `moe_table_grouped_mma_kernel` can execute both `gate_up` and
-/// `down` for `experts_layout` on this device (`sm_80+`, uniform format per
-/// projection, 32-column aligned, and 64-row aligned for split gate/up).
-pub(super) fn table_grouped_use_mma(
+fn table_grouped_use_mma_hints(
     cuda: &Cuda,
-    experts_layout: &TableExpertLayout,
+    is_separate: bool,
+    gu_hint: i32,
+    down_hint: i32,
     width: usize,
     hidden: usize,
 ) -> bool {
@@ -415,16 +414,79 @@ pub(super) fn table_grouped_use_mma(
     {
         return false;
     }
-    match experts_layout {
-        TableExpertLayout::Stacked { gate_up, down, .. } => {
-            gate_up.format_hint() >= 0 && down.format_hint() >= 0
-        }
-        TableExpertLayout::Separate { down, .. } => {
-            width.is_multiple_of(64)
-                && experts_layout.gate_up_format_hint() >= 0
-                && down.format_hint() >= 0
-        }
+    if is_separate && !width.is_multiple_of(64) {
+        return false;
     }
+    gu_hint >= 0 && down_hint >= 0
+}
+
+/// True when `moe_table_grouped_mma_kernel` can execute both `gate_up` and
+/// `down` for `experts_layout` on this device (`sm_80+`, uniform format per
+/// projection, 32-column aligned, and 64-row aligned for split gate/up).
+pub(super) fn table_grouped_use_mma(
+    cuda: &Cuda,
+    experts_layout: &TableExpertLayout,
+    width: usize,
+    hidden: usize,
+) -> bool {
+    match experts_layout {
+        TableExpertLayout::Stacked { gate_up, down, .. } => table_grouped_use_mma_hints(
+            cuda,
+            false,
+            gate_up.format_hint(),
+            down.format_hint(),
+            width,
+            hidden,
+        ),
+        TableExpertLayout::Separate { down, .. } => table_grouped_use_mma_hints(
+            cuda,
+            true,
+            experts_layout.gate_up_format_hint(),
+            down.format_hint(),
+            width,
+            hidden,
+        ),
+    }
+}
+
+/// True when `moe_table_grouped_mma_kernel` should be used for a batch of `n`
+/// tokens (`n * top_k` total routed slots across `experts`).
+///
+/// The MMA kernel stages 32-token tiles through shared memory with two
+/// barriers per K-tile; when average occupancy per expert is below 4 tokens,
+/// most tile columns are zero-filled and scale-sector overfetch makes the
+/// register-resident DP4A kernel much faster.
+pub(super) fn table_grouped_use_mma_for_batch(
+    cuda: &Cuda,
+    experts_layout: &TableExpertLayout,
+    width: usize,
+    hidden: usize,
+    n: usize,
+    top_k: usize,
+    experts: usize,
+) -> bool {
+    table_grouped_use_mma(cuda, experts_layout, width, hidden)
+        && n.saturating_mul(top_k) >= experts.saturating_mul(4)
+}
+
+/// [`table_grouped_use_mma_for_batch`] over borrowed [`TableLayoutPtrs`].
+pub(super) fn table_grouped_use_mma_for_ptrs(
+    cuda: &Cuda,
+    layout: &TableLayoutPtrs,
+    width: usize,
+    hidden: usize,
+    n: usize,
+    top_k: usize,
+    experts: usize,
+) -> bool {
+    table_grouped_use_mma_hints(
+        cuda,
+        layout.is_separate(),
+        layout.gate_up_format_hint(),
+        layout.down_format_hint(),
+        width,
+        hidden,
+    ) && n.saturating_mul(top_k) >= experts.saturating_mul(4)
 }
 
 /// Token tile width shared with `NE_MMA_BN` for BF16 Tensor Core MMA kernels.
@@ -616,6 +678,86 @@ pub(super) fn build_expert_groups_tiled(
     }
 }
 
+/// Maximum expert count handled by the single-block shared-memory GPU grouping
+/// kernel (`MR_GROUP_MAX_EXPERTS` in `cuda/kernels/moe_router.cu`).
+pub(super) const GPU_EXPERT_GROUP_MAX_EXPERTS: usize = 1024;
+
+/// Tight worst-case upper bound on the number of tiles emitted for
+/// `n_tokens * top_k` routed slots across `experts` with tile width `tile_m`.
+///
+/// For per-expert counts `c_e >= 0` with `sum(c_e) <= S` and `A` active experts
+/// (`A <= min(experts, S)`), `sum ceil(c_e / T) = A + sum floor((c_e - 1) / T)
+/// <= A + floor((S - A) / T)`, which is monotonically non-decreasing in `A`, so
+/// the maximum is attained at `A = min(experts, S)`.
+pub(super) fn max_expert_group_tiles(
+    n_tokens: usize,
+    top_k: usize,
+    experts: usize,
+    tile_m: usize,
+) -> usize {
+    let slots = n_tokens.saturating_mul(top_k);
+    if slots == 0 || experts == 0 || tile_m == 0 {
+        return 0;
+    }
+    let active_cap = experts.min(slots);
+    active_cap + (slots - active_cap) / tile_m
+}
+
+/// Builds the tiled expert-grouping plan directly on the device from `indices`
+/// (`n_tokens * top_k`) into `plan` (`3 * max_tiles + 2 * n_tokens * top_k`)
+/// without any host synchronization. Trailing tiles beyond the active count
+/// carry `tile_expert = -1` and `tile_len = 0` so grouped matmul CTAs exit
+/// immediately.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_expert_groups_tiled_gpu(
+    cuda: &Cuda,
+    indices: &DeviceBuffer,
+    plan: &mut DeviceBuffer,
+    n_tokens: usize,
+    top_k: usize,
+    experts: usize,
+    tile_m: usize,
+    max_tiles: usize,
+    op: &'static str,
+) -> Result<(), CudaError> {
+    if n_tokens == 0 {
+        return Ok(());
+    }
+    let slots = n_tokens
+        .checked_mul(top_k)
+        .ok_or_else(|| CudaError::invalid(op, "slot count overflows usize"))?;
+    let plan_need = max_tiles
+        .checked_mul(3)
+        .and_then(|t| slots.checked_mul(2).and_then(|s| t.checked_add(s)))
+        .ok_or_else(|| CudaError::invalid(op, "plan length overflows usize"))?;
+    indices.require_len(slots, op)?;
+    plan.require_len(plan_need, op)?;
+    let idx_ptr = indices.i32_const(op)?;
+    let plan_ptr = plan.i32_ptr(op)?;
+    let n_c = dim(op, "n_tokens", n_tokens)?;
+    let top_k_c = dim(op, "top_k", top_k)?;
+    let experts_c = dim(op, "experts", experts)?;
+    let tile_m_c = dim(op, "tile_m", tile_m)?;
+    let max_tiles_c = dim(op, "max_tiles", max_tiles)?;
+    // SAFETY: `indices` holds `n_tokens * top_k` i32 values and `plan` holds
+    // `3 * max_tiles + 2 * n_tokens * top_k` i32 values on a live stream.
+    check(
+        unsafe {
+            ffi::mantleCudaBuildExpertGroupsTiled(
+                idx_ptr,
+                n_c,
+                top_k_c,
+                experts_c,
+                tile_m_c,
+                max_tiles_c,
+                plan_ptr,
+                cuda.stream,
+            )
+        },
+        op,
+    )
+}
+
 pub(super) struct PlanPtrs {
     pub(super) tile_expert: *const i32,
     pub(super) tile_offset: *const i32,
@@ -665,5 +807,205 @@ pub(super) fn plan_ptrs(
             sorted_tokens: base.add(3 * grouped.num_tiles + row_offset),
             sorted_slots: base.add(3 * grouped.num_tiles + grouped.total_active + row_offset),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_expert_group_tiles_bound_is_tight_and_never_exceeded() {
+        assert_eq!(max_expert_group_tiles(0, 8, 128, 32), 0);
+        assert_eq!(max_expert_group_tiles(30, 0, 128, 32), 0);
+        assert_eq!(max_expert_group_tiles(30, 8, 0, 32), 0);
+        assert_eq!(max_expert_group_tiles(30, 8, 128, 0), 0);
+        assert_eq!(max_expert_group_tiles(30, 8, 128, 32), 131);
+        assert_eq!(max_expert_group_tiles(30, 8, 8, 32), 15);
+        assert_eq!(max_expert_group_tiles(2, 5, 128, 32), 10);
+        assert_eq!(max_expert_group_tiles(32, 1, 1, 32), 1);
+        assert_eq!(max_expert_group_tiles(33, 1, 1, 32), 2);
+        assert_eq!(max_expert_group_tiles(17, 3, 4, 1), 51);
+
+        let mut host = HostGroupScratch::default();
+        for &(n, top_k, experts, tile_m) in &[
+            (1, 1, 1, 32),
+            (1, 4, 8, 8),
+            (9, 2, 6, 8),
+            (30, 8, 128, 32),
+            (30, 8, 128, 8),
+            (30, 8, 8, 32),
+            (32, 1, 1, 32),
+            (33, 1, 1, 32),
+            (64, 4, 16, 1),
+            (256, 8, 128, 32),
+            (256, 8, 1024, 32),
+        ] {
+            let slots = n * top_k;
+            let bound = max_expert_group_tiles(n, top_k, experts, tile_m);
+            assert!(bound <= slots, "bound {bound} > slots {slots}");
+            assert!(3 * bound + 2 * slots <= 5 * slots);
+
+            // Adversarial worst case: active_cap - 1 experts with 1 slot each,
+            // remaining slots piled onto one expert.
+            let active_cap = experts.min(slots);
+            host.indices.clear();
+            for s in 0..slots {
+                let eid = if s < active_cap - 1 {
+                    s as i32
+                } else {
+                    (active_cap - 1) as i32
+                };
+                host.indices.push(eid);
+            }
+            let worst = build_expert_groups_tiled(&mut host, n, top_k, experts, tile_m);
+            assert_eq!(
+                worst.num_tiles, bound,
+                "bound not tight for n={n}, top_k={top_k}, experts={experts}, tile_m={tile_m}"
+            );
+
+            // All-same, round-robin, skewed, and sparse-with-invalids distributions.
+            for mode in 0..4usize {
+                host.indices.clear();
+                for s in 0..slots {
+                    let eid = match mode {
+                        0 => 0,
+                        1 => (s % experts) as i32,
+                        2 => ((s * 37 + 13) % experts) as i32,
+                        _ => {
+                            if s % 5 == 0 {
+                                -1
+                            } else if s % 7 == 0 {
+                                experts as i32
+                            } else {
+                                ((s * 17) % experts) as i32
+                            }
+                        }
+                    };
+                    host.indices.push(eid);
+                }
+                let got = build_expert_groups_tiled(&mut host, n, top_k, experts, tile_m);
+                assert!(
+                    got.num_tiles <= bound,
+                    "mode {mode} exceeded bound ({} > {bound}) for n={n}, top_k={top_k}, experts={experts}, tile_m={tile_m}",
+                    got.num_tiles
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn build_expert_groups_tiled_gpu_matches_cpu_plan() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("skip: no CUDA device");
+            return;
+        };
+        let _gpu_guard = mantle_testkit::gpu_lock();
+
+        let mut host = HostGroupScratch::default();
+        for &(label, n, top_k, experts, tile_m, invalid_mode) in &[
+            ("small dp4a", 28usize, 2usize, 6usize, 8usize, 0usize),
+            ("inkling mma", 30, 8, 128, 32, 0),
+            ("multi-chunk scan >256", 40, 4, 300, 32, 0),
+            ("max gpu experts", 20, 2, GPU_EXPERT_GROUP_MAX_EXPERTS, 8, 0),
+            ("mixed invalid indices", 25, 4, 64, 8, 1),
+            ("all invalid indices", 12, 4, 32, 32, 2),
+        ] {
+            let slots = n * top_k;
+            let indices: Vec<i32> = (0..slots)
+                .map(|s| match invalid_mode {
+                    2 => -1,
+                    1 if s % 5 == 0 => -1,
+                    1 if s % 11 == 0 => experts as i32,
+                    _ => ((s * 73 + 19) % experts) as i32,
+                })
+                .collect();
+
+            host.indices.clone_from(&indices);
+            let cpu = build_expert_groups_tiled(&mut host, n, top_k, experts, tile_m);
+
+            let max_tiles = max_expert_group_tiles(n, top_k, experts, tile_m);
+            let plan_len = 3 * max_tiles + 2 * slots;
+            let d_indices = cuda.alloc_i32(slots).expect("alloc indices");
+            d_indices
+                .upload_i32(&cuda, &indices)
+                .expect("upload indices");
+            let mut d_plan = cuda.alloc_i32(plan_len).expect("alloc plan");
+            // Poison plan buffer so any unwritten trailing slot fails the check.
+            d_plan
+                .upload_i32(&cuda, &vec![0x5555_5555i32; plan_len])
+                .expect("poison plan");
+
+            build_expert_groups_tiled_gpu(
+                &cuda,
+                &d_indices,
+                &mut d_plan,
+                n,
+                top_k,
+                experts,
+                tile_m,
+                max_tiles,
+                label,
+            )
+            .expect("gpu group");
+
+            let mut gpu_plan = vec![0i32; plan_len];
+            d_plan.download_i32(&cuda, &mut gpu_plan).expect("dl plan");
+
+            let g_expert = &gpu_plan[0..max_tiles];
+            let g_offset = &gpu_plan[max_tiles..2 * max_tiles];
+            let g_len = &gpu_plan[2 * max_tiles..3 * max_tiles];
+            let g_tokens = &gpu_plan[3 * max_tiles..3 * max_tiles + slots];
+            let g_slots = &gpu_plan[3 * max_tiles + slots..3 * max_tiles + 2 * slots];
+
+            // Active tiles match CPU identically.
+            for t in 0..cpu.num_tiles {
+                assert_eq!(g_expert[t], host.plan[t], "{label}: tile_expert[{t}]");
+                assert_eq!(
+                    g_offset[t],
+                    host.plan[cpu.num_tiles + t],
+                    "{label}: tile_offset[{t}]"
+                );
+                assert_eq!(
+                    g_len[t],
+                    host.plan[2 * cpu.num_tiles + t],
+                    "{label}: tile_len[{t}]"
+                );
+            }
+            // Trailing tiles carry sentinels.
+            for t in cpu.num_tiles..max_tiles {
+                assert_eq!(g_expert[t], -1, "{label}: pad tile_expert[{t}]");
+                assert_eq!(g_offset[t], 0, "{label}: pad tile_offset[{t}]");
+                assert_eq!(g_len[t], 0, "{label}: pad tile_len[{t}]");
+            }
+
+            // Per-expert (token, slot) sets match CPU identically (scatter order
+            // within an expert may permute due to atomicAdd).
+            let c_tok_base = 3 * cpu.num_tiles;
+            let c_slot_base = c_tok_base + cpu.total_active;
+            let mut row = 0usize;
+            for (e, &count) in host.counts.iter().enumerate() {
+                if count == 0 {
+                    continue;
+                }
+                let mut cpu_pairs: Vec<(i32, i32)> = (row..row + count)
+                    .map(|p| (host.plan[c_tok_base + p], host.plan[c_slot_base + p]))
+                    .collect();
+                let mut gpu_pairs: Vec<(i32, i32)> = (row..row + count)
+                    .map(|p| {
+                        let tok = g_tokens[p];
+                        let slot = g_slots[p];
+                        assert_eq!(tok, slot / top_k as i32, "{label}: tok != slot/top_k");
+                        assert_eq!(indices[slot as usize], e as i32, "{label}: wrong expert");
+                        (tok, slot)
+                    })
+                    .collect();
+                cpu_pairs.sort_unstable();
+                gpu_pairs.sort_unstable();
+                assert_eq!(gpu_pairs, cpu_pairs, "{label}: expert {e} pairs mismatch");
+                row += count;
+            }
+            assert_eq!(row, cpu.total_active);
+        }
     }
 }

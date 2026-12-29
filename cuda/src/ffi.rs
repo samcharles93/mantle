@@ -2839,6 +2839,17 @@ unsafe extern "C" {
         total_slots: i32,
         stream: CudaStream,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mantleCudaBuildExpertGroupsTiled(
+        indices: *const i32,
+        n_tokens: i32,
+        top_k: i32,
+        num_experts: i32,
+        tile_m: i32,
+        max_tiles: i32,
+        plan: *mut i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn mantleCudaMoEAccumulateF32(
         accum: *mut f32,
         src: *const f32,

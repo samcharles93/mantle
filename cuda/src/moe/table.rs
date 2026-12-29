@@ -299,6 +299,66 @@ impl TableExpertMatrix {
     pub fn byte_len(&self) -> usize {
         self.q.byte_len() + self.scales.byte_len() + self.desc.byte_len()
     }
+
+    pub(super) fn as_ptrs(&self, op: &'static str) -> Result<TableMatrixPtrs, CudaError> {
+        Ok(TableMatrixPtrs {
+            q: self.q.u8_const(op)?,
+            scales: self.scales.u16_const(op)?,
+            desc: self.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+            format_hint: self.format_hint(),
+            wants_rht64: self.wants_rht64(),
+        })
+    }
+}
+
+/// Borrowed raw device pointers and format metadata for one level-table expert
+/// weight role (`gate`, `up`, `gate_up`, or `down`).
+///
+/// Allows grouped launch helpers to operate identically over persistent
+/// [`TableExpertMatrix`] buffers and sub-allocated [`TablePrefillArena`] banks.
+#[derive(Clone, Copy)]
+pub(super) struct TableMatrixPtrs {
+    pub(super) q: *const u8,
+    pub(super) scales: *const u16,
+    pub(super) desc: *const ffi::QuantTableExpertDesc,
+    pub(super) format_hint: i32,
+    pub(super) wants_rht64: bool,
+}
+
+/// Borrowed raw device pointer layout for a routed MoE block's expert matrices.
+#[derive(Clone, Copy)]
+pub(super) enum TableLayoutPtrs {
+    Separate {
+        gate: TableMatrixPtrs,
+        up: TableMatrixPtrs,
+        down: TableMatrixPtrs,
+    },
+    Stacked {
+        gate_up: TableMatrixPtrs,
+        down: TableMatrixPtrs,
+        layout: TableGateUpLayout,
+    },
+}
+
+impl TableLayoutPtrs {
+    pub(super) fn gate_up_format_hint(&self) -> i32 {
+        match self {
+            Self::Separate { gate, up, .. } => {
+                combine_format_hints(gate.format_hint, up.format_hint)
+            }
+            Self::Stacked { gate_up, .. } => gate_up.format_hint,
+        }
+    }
+
+    pub(super) fn down_format_hint(&self) -> i32 {
+        match self {
+            Self::Separate { down, .. } | Self::Stacked { down, .. } => down.format_hint,
+        }
+    }
+
+    pub(super) fn is_separate(&self) -> bool {
+        matches!(self, Self::Separate { .. })
+    }
 }
 
 /// Level-table expert matrices for a routed MoE block.
@@ -316,6 +376,25 @@ pub enum TableExpertLayout {
 }
 
 impl TableExpertLayout {
+    pub(super) fn as_ptrs(&self, op: &'static str) -> Result<TableLayoutPtrs, CudaError> {
+        match self {
+            Self::Separate { gate, up, down } => Ok(TableLayoutPtrs::Separate {
+                gate: gate.as_ptrs(op)?,
+                up: up.as_ptrs(op)?,
+                down: down.as_ptrs(op)?,
+            }),
+            Self::Stacked {
+                gate_up,
+                down,
+                layout,
+            } => Ok(TableLayoutPtrs::Stacked {
+                gate_up: gate_up.as_ptrs(op)?,
+                down: down.as_ptrs(op)?,
+                layout: *layout,
+            }),
+        }
+    }
+
     pub fn experts(&self) -> usize {
         match self {
             Self::Separate { down, .. } | Self::Stacked { down, .. } => down.experts(),

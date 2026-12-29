@@ -1338,6 +1338,11 @@ fn once(
     };
     let mut messages = prompt_messages(cli, prompt, media, history)?;
     let mut loaded = turn::load(model, cli, cfg, seed)?;
+    // One-shot runs without tools never revisit the prompt prefix, so skip the
+    // 2-pass `CHECKPOINT_TAIL_MARGIN` prefill split completely.
+    if agent_cfg.tools.is_empty() && agent_cfg.mcp.is_none() {
+        loaded.turns.set_checkpoint_prefix(false);
+    }
     let outcome = agent::run_turn(
         &mut loaded,
         &mut messages,

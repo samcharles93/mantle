@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cstdint>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1114,16 +1115,60 @@ static size_t prefillMmaSmemBytes(int headDim) {
     return sizeof(uint16_t) * (size_t)rows * (size_t)headDim;
 }
 
+// Cache (sm_major, sm_minor, max_optin_smem) per device so repeated prefill
+// support and dispatch checks do not re-query the CUDA driver every layer.
+static bool prefillDeviceAttrs(int& smOut, int& optinOut) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    constexpr int kMaxCachedDevs = 64;
+    static std::atomic<int> cached_sm[kMaxCachedDevs];
+    static std::atomic<int> cached_smem[kMaxCachedDevs];
+    if (dev >= 0 && dev < kMaxCachedDevs) {
+        const int sm = cached_sm[dev].load(std::memory_order_acquire);
+        if (sm > 0) {
+            smOut = sm;
+            optinOut = cached_smem[dev].load(std::memory_order_relaxed);
+            return true;
+        }
+    }
+    int major = 0, minor = 0, optin = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+    if (cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) return false;
+    if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) return false;
+    const int sm = major * 100 + minor;
+    if (dev >= 0 && dev < kMaxCachedDevs && sm > 0) {
+        cached_smem[dev].store(optin, std::memory_order_relaxed);
+        cached_sm[dev].store(sm, std::memory_order_release);
+    }
+    smOut = sm;
+    optinOut = optin;
+    return true;
+}
+
+static cudaError_t ensurePrefillMaxDynamicSmem(
+    const void* kernel,
+    size_t smem,
+    std::atomic<int>& configured_dev) {
+    constexpr size_t kDefaultMaxDynamicSmem = 48 * 1024;
+    if (smem <= kDefaultMaxDynamicSmem) return cudaSuccess;
+    int dev = 0;
+    cudaError_t e = cudaGetDevice(&dev);
+    if (e != cudaSuccess) return e;
+    if (configured_dev.load(std::memory_order_acquire) == dev) return cudaSuccess;
+    e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+    if (e != cudaSuccess) return e;
+    configured_dev.store(dev, std::memory_order_release);
+    return cudaSuccess;
+}
+
 // The tensor-core kernel takes head_dim 64, 128, 256 and 512 on sm_80+ when
 // its tiles fit the opt-in shared memory.
 static bool prefillMmaUsable(int headDim, int group) {
     if (headDim != 64 && headDim != 128 && headDim != 256 && headDim != 512) return false;
     if (group > prefillMmaBQ(headDim)) return false;
-    int dev = 0, major = 0, optin = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return false;
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
-    if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) return false;
-    return major >= 8 && prefillMmaSmemBytes(headDim) <= (size_t)optin;
+    int sm = 0, optin = 0;
+    if (!prefillDeviceAttrs(sm, optin)) return false;
+    return (sm / 100) >= 8 && prefillMmaSmemBytes(headDim) <= (size_t)optin;
 }
 
 template <int HD, int WARPS, int WARP_ROWS, int BK, int MIN_BLOCKS, bool BIASED, typename Cache>
@@ -1131,9 +1176,11 @@ static int launchPrefillMma(const float* q, const float* kNew, const float* vNew
                             int n, int startPos, int kvStride, int nHead, int group, int cacheLen, float scale,
                             float softcap, int window, const PrefillBias& bias, cudaStream_t stream) {
     const size_t smem = prefillMmaSmemBytes(HD);
-    cudaError_t e = cudaFuncSetAttribute(
-        attention_prefill_mma_kernel<HD, WARPS, WARP_ROWS, BK, MIN_BLOCKS, BIASED, Cache>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+    static std::atomic<int> configured_dev{-1};
+    cudaError_t e = ensurePrefillMaxDynamicSmem(
+        reinterpret_cast<const void*>(
+            attention_prefill_mma_kernel<HD, WARPS, WARP_ROWS, BK, MIN_BLOCKS, BIASED, Cache>),
+        smem, configured_dev);
     if (e != cudaSuccess) return e;
     const int bq = WARP_ROWS * 16;
     const int blocks = (int)(((int64_t)n * group + bq - 1) / bq);
@@ -1151,9 +1198,8 @@ static size_t prefillSmemBytesFor(int headDim, int qpw) {
 }
 
 static int deviceOptinSmem() {
-    int dev = 0, optin = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
-    if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) return 0;
+    int sm = 0, optin = 0;
+    if (!prefillDeviceAttrs(sm, optin)) return 0;
     return optin;
 }
 
@@ -1171,8 +1217,10 @@ static int launchPrefill(const float* q, const float* kNew, const float* vNew, c
                          int n, int startPos, int kvStride, int nHead, int group, int cacheLen, float scale,
                          float softcap, int window, const PrefillBias& bias, cudaStream_t stream) {
     const size_t smem = prefillSmemBytesFor(DPL * 32, QPW);
-    cudaError_t e = cudaFuncSetAttribute(attention_prefill_f16_kernel<DPL, QPW, BIASED, Cache>,
-                                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+    static std::atomic<int> configured_dev{-1};
+    cudaError_t e = ensurePrefillMaxDynamicSmem(
+        reinterpret_cast<const void*>(attention_prefill_f16_kernel<DPL, QPW, BIASED, Cache>),
+        smem, configured_dev);
     if (e != cudaSuccess) return e;
     const int qv = PREFILL_WARPS * QPW;
     const int blocks = (int)(((int64_t)n * group + qv - 1) / qv);

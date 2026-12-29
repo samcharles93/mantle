@@ -8,8 +8,8 @@ use super::{
 };
 use crate::ffi;
 use crate::host_transfer::{
-    ActiveTransfer, AsyncEvent, CopyStream, PinnedByteBuffer, PinnedHostAllocation, StreamTransfer,
-    pin_experts_enabled, release_pinned_host_bytes, try_reserve_pinned_host_bytes,
+    AsyncEvent, CopyStream, PinnedByteBuffer, PinnedHostAllocation, pin_experts_enabled,
+    release_pinned_host_bytes, try_reserve_pinned_host_bytes,
 };
 use crate::{Cuda, CudaError, DeviceBuffer};
 use mantle_engine::model::Mat;
@@ -287,19 +287,16 @@ pub(super) fn contiguous_runs(pairs: &[(usize, usize)]) -> Vec<(usize, usize, us
     runs
 }
 
-/// Bounded device pool over a level-table (`nq4`/`tq`) MoE layer's experts,
-/// supporting both stacked and separate per-expert weight layouts.
+/// Bounded decode hot-expert pool over a level-table (`nq4`/`tq`) MoE layer's
+/// experts, supporting both stacked and separate per-expert weight layouts.
 ///
 /// Holds at most `cap` experts in fixed-stride quantised-data/scale buffers
-/// while the descriptor table still covers every expert id, so the grouped
-/// batch and direct single-token kernels run unchanged over the experts loaded
-/// at the moment:
-///
-/// - chunk streaming maps expert `e` to slot `e % cap` and streams aligned
-///   expert ranges through the pool once per prefill chunk;
-/// - a hot set maps each resident expert to its own slot and remaps every
-///   other descriptor onto slot 0 (a valid weight slice whose route weight is
-///   zeroed by the caller).
+/// while the descriptor table still covers every expert id, so the direct
+/// single-token and small-batch kernels run unchanged over the hot experts
+/// loaded at the moment: each resident expert maps to its own slot, and every
+/// other descriptor aliases slot 0 (a valid weight slice whose route weight is
+/// zeroed by the caller). Multi-token prefill streams through the shared
+/// [`super::TablePrefillArena`] without touching or evicting this pool.
 pub struct TableExpertPool {
     pub(super) layout: TableExpertLayout,
     pub(super) geo: PoolGeometry,
@@ -311,7 +308,6 @@ pub struct TableExpertPool {
     pub(super) resident: Vec<usize>,
     resident_mask: DeviceBuffer,
     resident_mask_host: Vec<u8>,
-    pub(super) active_transfer: Option<ActiveTransfer>,
 }
 
 impl TableExpertPool {
@@ -359,7 +355,6 @@ impl TableExpertPool {
             resident: vec![usize::MAX; cap],
             resident_mask,
             resident_mask_host,
-            active_transfer: None,
         })
     }
 
@@ -450,7 +445,6 @@ impl TableExpertPool {
             resident: vec![usize::MAX; cap],
             resident_mask,
             resident_mask_host,
-            active_transfer: None,
         })
     }
 
@@ -606,75 +600,14 @@ impl TableExpertPool {
             .upload_bytes_at(cuda, 0, &self.resident_mask_host)
     }
 
-    /// True when the pool holds an arbitrary resident set (a decode hot set)
-    /// rather than aligned streaming chunks.
+    /// True when the pool holds a loaded decode hot set rather than its
+    /// unseeded initial state.
     pub fn is_hot(&self) -> bool {
         !self.aligned
     }
 
     pub fn is_resident(&self, expert: usize) -> bool {
         self.resident.contains(&expert)
-    }
-
-    /// True when this pool can split its `cap` VRAM slots into two disjoint
-    /// `cap / 2` banks (`e % cap` maps even half-chunks to `0..cap/2` and odd
-    /// half-chunks to `cap/2..cap`) to overlap H2D DMA with compute.
-    pub(crate) fn can_double_buffer(&self) -> bool {
-        matches!(self.layout, TableExpertLayout::Stacked { .. })
-            && self.cap >= 2
-            && self.cap.is_multiple_of(2)
-            && self.experts > self.cap
-    }
-
-    /// Number of experts streamed per prefill chunk (`cap / 2` when
-    /// double-buffered across two banks, otherwise `cap`).
-    pub(crate) fn prefill_step(&self) -> usize {
-        if self.can_double_buffer() {
-            self.cap / 2
-        } else {
-            self.cap
-        }
-    }
-
-    pub(super) fn attach_transfer(&mut self, transfer: StreamTransfer, bank: usize) {
-        self.active_transfer = Some(ActiveTransfer {
-            transfer,
-            bank,
-            did_async: false,
-        });
-    }
-
-    pub(super) fn detach_transfer(&mut self) -> (StreamTransfer, bool) {
-        let active = self
-            .active_transfer
-            .take()
-            .expect("active transfer attached");
-        (active.transfer, active.did_async)
-    }
-
-    pub(super) fn validate_chunk_ids(
-        &self,
-        op: &'static str,
-        ids: &[usize],
-    ) -> Result<(), CudaError> {
-        let mut used = vec![false; self.cap];
-        for &expert in ids {
-            if expert >= self.experts {
-                return Err(CudaError::invalid(
-                    op,
-                    format!("expert {expert} outside 0..{}", self.experts),
-                ));
-            }
-            let slot = expert % self.cap;
-            if used[slot] {
-                return Err(CudaError::invalid(
-                    op,
-                    "chunk experts collide in one pool slot",
-                ));
-            }
-            used[slot] = true;
-        }
-        Ok(())
     }
 
     pub(super) fn validate_set_ids(
@@ -701,142 +634,6 @@ impl TableExpertPool {
         for &(expert, slot) in pairs {
             self.resident[slot] = expert;
         }
-    }
-
-    /// Streams `ids` into aligned slots `e % cap`. Every id must share the
-    /// same residue range or the slots collide and the call fails.
-    ///
-    /// When invoked from [`routed_table_ffn_batch_pooled`], stages contiguous
-    /// runs through page-locked host memory and issues asynchronous DMA on a
-    /// dedicated copy stream overlapped with compute on the opposite bank.
-    pub fn upload_chunk(
-        &mut self,
-        cuda: &Cuda,
-        gate_up: &Mat,
-        down: &Mat,
-        ids: &[usize],
-    ) -> Result<(), CudaError> {
-        self.upload_chunk_inner(cuda, gate_up, down, None, ids)
-    }
-
-    /// Streams `ids` into aligned slots `e % cap`, issuing direct asynchronous
-    /// DMA from `pinned` without CPU staging copies or host-side H2D waits when
-    /// an active transfer stream is attached.
-    pub(crate) fn upload_chunk_pinned(
-        &mut self,
-        cuda: &Cuda,
-        gate_up: &Mat,
-        down: &Mat,
-        pinned: &PinnedStackedExperts,
-        ids: &[usize],
-    ) -> Result<(), CudaError> {
-        self.upload_chunk_inner(cuda, gate_up, down, Some(pinned), ids)
-    }
-
-    fn upload_chunk_inner(
-        &mut self,
-        cuda: &Cuda,
-        gate_up: &Mat,
-        down: &Mat,
-        pinned: Option<&PinnedStackedExperts>,
-        ids: &[usize],
-    ) -> Result<(), CudaError> {
-        const OP: &str = "TableExpertPool::upload_chunk";
-        if ids.is_empty() {
-            return Ok(());
-        }
-        self.validate_chunk_ids(OP, ids)?;
-        let (
-            TableExpertLayout::Stacked {
-                gate_up: gu_mat,
-                down: dn_mat,
-                ..
-            },
-            PoolGeometry::Stacked {
-                gu: gu_geo,
-                dn: dn_geo,
-            },
-        ) = (&self.layout, &self.geo)
-        else {
-            return Err(CudaError::invalid(OP, "pool layout is not stacked"));
-        };
-        if !self.aligned {
-            let gu: Vec<_> = (0..self.experts)
-                .map(|e| pool_expert_desc(gu_geo, e % self.cap))
-                .collect();
-            let dn: Vec<_> = (0..self.experts)
-                .map(|e| pool_expert_desc(dn_geo, e % self.cap))
-                .collect();
-            gu_mat.pool_rewrite_descs(cuda, &gu)?;
-            dn_mat.pool_rewrite_descs(cuda, &dn)?;
-            self.resident.fill(usize::MAX);
-            self.aligned = true;
-        }
-        // Only copy slots whose resident expert actually changed.
-        let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(ids.len());
-        for &expert in ids {
-            let slot = expert % self.cap;
-            if self.resident[slot] != expert {
-                pairs.push((expert, slot));
-            }
-        }
-        if pairs.is_empty() {
-            return Ok(());
-        }
-        let Self {
-            layout,
-            geo,
-            experts,
-            resident,
-            active_transfer,
-            ..
-        } = self;
-        let experts = *experts;
-        let (
-            TableExpertLayout::Stacked {
-                gate_up: gu_mat,
-                down: dn_mat,
-                ..
-            },
-            PoolGeometry::Stacked {
-                gu: gu_geo,
-                dn: dn_geo,
-            },
-        ) = (&*layout, &*geo)
-        else {
-            return Err(CudaError::invalid(OP, "pool layout is not stacked"));
-        };
-        if let Some(active) = active_transfer.as_mut() {
-            let runs = contiguous_runs(&pairs);
-            let bank = active.bank;
-            let transfer = &mut active.transfer;
-            if let Some(pinned) = pinned {
-                upload_runs_direct_pinned(
-                    transfer, bank, gu_mat, dn_mat, gu_geo, dn_geo, experts, pinned, &runs,
-                )?;
-            } else {
-                upload_runs_staged(
-                    transfer,
-                    bank,
-                    gate_up,
-                    down,
-                    gu_mat,
-                    dn_mat,
-                    gu_geo,
-                    dn_geo,
-                    pairs.len(),
-                    &runs,
-                )?;
-            }
-            active.did_async = true;
-        } else {
-            gu_mat.pool_load(cuda, gate_up, gu_geo, &pairs)?;
-            dn_mat.pool_load(cuda, down, dn_geo, &pairs)?;
-        }
-        for &(expert, slot) in &pairs {
-            resident[slot] = expert;
-        }
-        Ok(())
     }
 
     /// Loads an arbitrary resident set, slot `i` holding `ids[i]`. Every
@@ -901,53 +698,6 @@ impl TableExpertPool {
         }
         self.record_resident(&all_pairs);
         self.aligned = false;
-        Ok(())
-    }
-
-    /// Streams separate per-expert matrices for `ids` into aligned slots
-    /// `e % cap`. Every id must occupy a distinct residue slot.
-    pub fn upload_chunk_separate(
-        &mut self,
-        cuda: &Cuda,
-        gates: &[&Mat],
-        ups: &[&Mat],
-        downs: &[&Mat],
-        ids: &[usize],
-    ) -> Result<(), CudaError> {
-        const OP: &str = "TableExpertPool::upload_chunk_separate";
-        if ids.is_empty() {
-            return Ok(());
-        }
-        self.validate_chunk_ids(OP, ids)?;
-        let (
-            TableExpertLayout::Separate {
-                gate: g_mat,
-                up: u_mat,
-                down: d_mat,
-            },
-            PoolGeometry::Separate {
-                gate: g_geo,
-                up: u_geo,
-                down: d_geo,
-            },
-        ) = (&self.layout, &self.geo)
-        else {
-            return Err(CudaError::invalid(OP, "pool layout is not separate"));
-        };
-        if !self.aligned {
-            for (mat, geo) in [(g_mat, g_geo), (u_mat, u_geo), (d_mat, d_geo)] {
-                let descs: Vec<_> = (0..self.experts)
-                    .map(|e| separate_pool_desc(geo, e, e % self.cap))
-                    .collect();
-                mat.pool_rewrite_descs(cuda, &descs)?;
-            }
-            self.aligned = true;
-        }
-        let pairs: Vec<(usize, usize)> = ids.iter().map(|&e| (e, e % self.cap)).collect();
-        g_mat.pool_load_separate(cuda, gates, g_geo, &pairs)?;
-        u_mat.pool_load_separate(cuda, ups, u_geo, &pairs)?;
-        d_mat.pool_load_separate(cuda, downs, d_geo, &pairs)?;
-        self.record_resident(&pairs);
         Ok(())
     }
 
@@ -1021,197 +771,6 @@ impl TableExpertPool {
         self.aligned = false;
         Ok(())
     }
-}
-
-/// Issues direct asynchronous H2D DMA from immutable page-locked host expert
-/// weights into `bank` slots without CPU staging copies or host-side H2D waits.
-#[allow(clippy::too_many_arguments)]
-fn upload_runs_direct_pinned(
-    transfer: &mut StreamTransfer,
-    bank: usize,
-    gu_mat: &TableExpertMatrix,
-    dn_mat: &TableExpertMatrix,
-    gu_geo: &StackedPoolGeometry,
-    dn_geo: &StackedPoolGeometry,
-    experts: usize,
-    pinned: &PinnedStackedExperts,
-    runs: &[(usize, usize, usize)],
-) -> Result<(), CudaError> {
-    const OP: &str = "TableExpertPool::upload_chunk_pinned";
-    let layout = pinned.layout();
-    let gu_scale_bytes = gu_geo
-        .expert_scale_elems
-        .checked_mul(2)
-        .ok_or_else(|| CudaError::invalid(OP, "gate_up scale size overflows"))?;
-    let dn_scale_bytes = dn_geo
-        .expert_scale_elems
-        .checked_mul(2)
-        .ok_or_else(|| CudaError::invalid(OP, "down scale size overflows"))?;
-    if layout.experts != experts
-        || layout.gu_expert_q_bytes != gu_geo.expert_q_bytes
-        || layout.gu_expert_scale_bytes != gu_scale_bytes
-        || layout.dn_expert_q_bytes != dn_geo.expert_q_bytes
-        || layout.dn_expert_scale_bytes != dn_scale_bytes
-    {
-        return Err(CudaError::invalid(OP, "pinned expert layout mismatch"));
-    }
-    transfer.wait_compute_on_h2d(bank)?;
-    let pinned_ptr = pinned.as_ptr();
-    let enqueue = (|| -> Result<(), CudaError> {
-        for &(e0, s0, count) in runs {
-            let (gu_q_off, gu_q_len) = layout.gu_q_span(e0, count)?;
-            let gu_q_dst = s0
-                .checked_mul(gu_geo.expert_q_bytes)
-                .ok_or_else(|| CudaError::invalid(OP, "gate_up dst offset overflows"))?;
-            // SAFETY: `gu_q_span` bounds-checked `gu_q_off + gu_q_len <= layout.total_bytes`,
-            // and `pinned` outlives the prefill `StreamTransfer` whose `Drop` syncs `h2d_done`.
-            let gu_q_src = unsafe { pinned_ptr.add(gu_q_off) };
-            transfer
-                .stream
-                .upload_u8_at(&gu_mat.q, gu_q_dst, gu_q_src, gu_q_len)?;
-
-            let (gu_s_off, gu_s_len) = layout.gu_s_span(e0, count)?;
-            let gu_s_dst = s0
-                .checked_mul(gu_geo.expert_scale_elems)
-                .ok_or_else(|| CudaError::invalid(OP, "gate_up scale dst offset overflows"))?;
-            // SAFETY: `gu_s_span` bounds-checked `gu_s_off + gu_s_len <= layout.total_bytes`,
-            // and `pinned` outlives the prefill `StreamTransfer` whose `Drop` syncs `h2d_done`.
-            let gu_s_src = unsafe { pinned_ptr.add(gu_s_off) };
-            transfer
-                .stream
-                .upload_u16_at(&gu_mat.scales, gu_s_dst, gu_s_src, gu_s_len)?;
-
-            let (dn_q_off, dn_q_len) = layout.dn_q_span(e0, count)?;
-            let dn_q_dst = s0
-                .checked_mul(dn_geo.expert_q_bytes)
-                .ok_or_else(|| CudaError::invalid(OP, "down dst offset overflows"))?;
-            // SAFETY: `dn_q_span` bounds-checked `dn_q_off + dn_q_len <= layout.total_bytes`,
-            // and `pinned` outlives the prefill `StreamTransfer` whose `Drop` syncs `h2d_done`.
-            let dn_q_src = unsafe { pinned_ptr.add(dn_q_off) };
-            transfer
-                .stream
-                .upload_u8_at(&dn_mat.q, dn_q_dst, dn_q_src, dn_q_len)?;
-
-            let (dn_s_off, dn_s_len) = layout.dn_s_span(e0, count)?;
-            let dn_s_dst = s0
-                .checked_mul(dn_geo.expert_scale_elems)
-                .ok_or_else(|| CudaError::invalid(OP, "down scale dst offset overflows"))?;
-            // SAFETY: `dn_s_span` bounds-checked `dn_s_off + dn_s_len <= layout.total_bytes`,
-            // and `pinned` outlives the prefill `StreamTransfer` whose `Drop` syncs `h2d_done`.
-            let dn_s_src = unsafe { pinned_ptr.add(dn_s_off) };
-            transfer
-                .stream
-                .upload_u16_at(&dn_mat.scales, dn_s_dst, dn_s_src, dn_s_len)?;
-        }
-        Ok(())
-    })();
-    if enqueue.is_err() {
-        let _ = transfer.record_h2d_done(bank);
-        return enqueue;
-    }
-    transfer.record_h2d_done(bank)?;
-    Ok(())
-}
-
-/// Packs unpinned stacked expert runs into `transfer.stages[bank]` and queues
-/// asynchronous H2D DMA on the dedicated copy stream.
-#[allow(clippy::too_many_arguments)]
-fn upload_runs_staged(
-    transfer: &mut StreamTransfer,
-    bank: usize,
-    gate_up: &Mat,
-    down: &Mat,
-    gu_mat: &TableExpertMatrix,
-    dn_mat: &TableExpertMatrix,
-    gu_geo: &StackedPoolGeometry,
-    dn_geo: &StackedPoolGeometry,
-    pair_count: usize,
-    runs: &[(usize, usize, usize)],
-) -> Result<(), CudaError> {
-    const OP: &str = "TableExpertPool::upload_chunk";
-    let gu_expert_bytes = gu_geo.expert_q_bytes + gu_geo.expert_scale_elems * 2;
-    let dn_expert_bytes = dn_geo.expert_q_bytes + dn_geo.expert_scale_elems * 2;
-    let total_bytes = pair_count
-        .checked_mul(gu_expert_bytes + dn_expert_bytes)
-        .ok_or_else(|| CudaError::invalid(OP, "staging size overflows"))?;
-    let mut cursor = 0usize;
-    transfer.gu_q_ops.clear();
-    transfer.gu_s_ops.clear();
-    transfer.dn_q_ops.clear();
-    transfer.dn_s_ops.clear();
-    {
-        if transfer.h2d_pending[bank] {
-            transfer.h2d_done[bank].synchronize()?;
-            transfer.h2d_pending[bank] = false;
-        }
-        let need_alloc = transfer.stages[bank]
-            .as_ref()
-            .is_none_or(|b| b.len < total_bytes);
-        if need_alloc {
-            transfer.stages[bank] = None;
-            transfer.stages[bank] = Some(PinnedByteBuffer::alloc(total_bytes)?);
-        }
-        let stage_slice = transfer.stages[bank]
-            .as_mut()
-            .expect("pinned stage allocated")
-            .as_mut_slice();
-        TableExpertMatrix::pack_runs_into_stage(
-            gate_up,
-            gu_geo,
-            runs,
-            stage_slice,
-            &mut cursor,
-            &mut transfer.gu_q_ops,
-            &mut transfer.gu_s_ops,
-        )?;
-        TableExpertMatrix::pack_runs_into_stage(
-            down,
-            dn_geo,
-            runs,
-            stage_slice,
-            &mut cursor,
-            &mut transfer.dn_q_ops,
-            &mut transfer.dn_s_ops,
-        )?;
-    }
-    let stage_ptr = transfer.stages[bank]
-        .as_ref()
-        .expect("pinned stage allocated")
-        .as_ptr();
-    transfer.wait_compute_on_h2d(bank)?;
-    let enqueue = (|| -> Result<(), CudaError> {
-        for &(dst_off, src_off, len) in &transfer.gu_q_ops {
-            // SAFETY: `src_off + len <= cursor <= stage.len` and `stage` is pinned.
-            let src = unsafe { stage_ptr.add(src_off) };
-            transfer.stream.upload_u8_at(&gu_mat.q, dst_off, src, len)?;
-        }
-        for &(dst_off, src_off, len) in &transfer.gu_s_ops {
-            // SAFETY: `src_off + len <= cursor <= stage.len` and `stage` is pinned.
-            let src = unsafe { stage_ptr.add(src_off) };
-            transfer
-                .stream
-                .upload_u16_at(&gu_mat.scales, dst_off, src, len)?;
-        }
-        for &(dst_off, src_off, len) in &transfer.dn_q_ops {
-            // SAFETY: `src_off + len <= cursor <= stage.len` and `stage` is pinned.
-            let src = unsafe { stage_ptr.add(src_off) };
-            transfer.stream.upload_u8_at(&dn_mat.q, dst_off, src, len)?;
-        }
-        for &(dst_off, src_off, len) in &transfer.dn_s_ops {
-            // SAFETY: `src_off + len <= cursor <= stage.len` and `stage` is pinned.
-            let src = unsafe { stage_ptr.add(src_off) };
-            transfer
-                .stream
-                .upload_u16_at(&dn_mat.scales, dst_off, src, len)?;
-        }
-        Ok(())
-    })();
-    if enqueue.is_err() {
-        let _ = transfer.record_h2d_done(bank);
-        return enqueue;
-    }
-    transfer.record_h2d_done(bank)?;
-    Ok(())
 }
 
 /// Assigns each expert in `ids` to a pool slot, preserving the existing slot

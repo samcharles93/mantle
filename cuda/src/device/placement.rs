@@ -502,29 +502,46 @@ pub(super) fn plan_host_shared_placement_with_routers(
     Ok(shared_on_device)
 }
 
-/// Minimum free VRAM kept beyond the plan (on top of `AUTO_MOE_DRIVER_OVERHEAD`
-/// and granule-rounded resident footprints) so batched prefill scratch still
-/// allocates even after every eligible host MoE layer gets a minimal streaming
-/// pool (`cap = 2` for double-buffered async H2D).
+/// Total VRAM budget for the single shared `2 × 32 MiB` ping-pong prefill
+/// staging arena owned by `TableRoutedBatchScratch`. Any host-routed MoE layer
+/// with a `DeviceHostRouter` streams through this arena during prefill without
+/// holding a dedicated `cap = 2` weight pool.
+pub(super) const PREFILL_ARENA_TOTAL_BYTES: usize = 64 << 20;
+
+/// Minimum free VRAM kept beyond the plan (on top of `AUTO_MOE_DRIVER_OVERHEAD`,
+/// granule-rounded resident footprints, and [`PREFILL_ARENA_TOTAL_BYTES`]) so
+/// batched prefill scratch still allocates cleanly under partial host offload.
 const EXPERT_POOL_MIN_HEADROOM: usize = 64 << 20;
 
 /// Free VRAM target preserved beyond the plan (on top of
 /// `AUTO_MOE_DRIVER_OVERHEAD` and granule-rounded resident footprints) before
-/// growing host expert pools above the minimal streaming capacity into larger
-/// decode hot-expert caches, so multi-hundred-token prefill chunks fit without
-/// splitting and re-streaming.
+/// allocating decode hot-expert caches, so multi-hundred-token prefill chunks
+/// fit alongside the shared prefill arena without splitting and re-streaming.
 const EXPERT_POOL_HEADROOM: usize = 224 << 20;
 /// Larger free-VRAM reserve on >= 8 GiB GPUs so multi-thousand-token prefill
 /// allocates large `Batch` chunks (2-4 passes instead of 16-18 passes of
 /// PCIe expert streaming) while giving up only a few pool slots per layer.
 const EXPERT_POOL_LARGE_VRAM_THRESHOLD: usize = 8 << 30;
 const EXPERT_POOL_LARGE_HEADROOM: usize = 768 << 20;
-/// Below 6 GiB of VRAM, wide-expert MoE layers (`>= 64` experts) stay at their
-/// Tier-1 streaming pool (`cap = 2`) rather than spending hundreds of MiB on
-/// low-coverage Tier-2 cache growth that steals KV context and prefill batch
-/// capacity.
+/// Below 6 GiB of VRAM, wide-expert MoE layers (`>= 64` experts) skip decode
+/// hot-expert caches and rely on `DeviceHostRouter` plus the shared prefill
+/// arena rather than spending hundreds of MiB on low-coverage pools that steal
+/// KV context and prefill batch capacity.
 const EXPERT_POOL_SMALL_VRAM_THRESHOLD: usize = 6 << 30;
 const EXPERT_POOL_WIDE_EXPERT_THRESHOLD: usize = 64;
+
+/// Minimum decode hot-expert pool capacity worth allocating for a host-routed
+/// layer (`>= 6.25%` coverage, rounded up to an even slot count). Prefill
+/// streams through the shared prefill arena, so pools below this floor waste
+/// VRAM on low-hit-rate decode caches.
+pub(super) fn min_decode_pool_cap(experts: usize) -> usize {
+    if experts < 2 {
+        return 0;
+    }
+    let min_cap = experts.div_ceil(16).max(2);
+    let even_cap = min_cap + (min_cap & 1);
+    even_cap.min(experts)
+}
 
 pub(super) fn host_pool_headroom_for_budget(budget: usize) -> usize {
     if budget >= EXPERT_POOL_LARGE_VRAM_THRESHOLD {
@@ -696,17 +713,16 @@ fn host_pool_running_base(
     Ok(running)
 }
 
-/// Gives the leftover VRAM budget to the host-routed layers that can stream
-/// experts through a device pool, sizing in two tiers:
-/// 1. First give each eligible layer a minimal streaming pool (`cap = 2` for
-///    double-buffered async H2D, falling back to `1`) above
-///    [`EXPERT_POOL_MIN_HEADROOM`] so prefill avoids CPU fallback.
-/// 2. Then grow pools in even steps (keeping double-buffered halves aligned and
-///    avoiding odd-granule waste) only from VRAM above [`EXPERT_POOL_HEADROOM`],
-///    so multi-hundred-token prefill scratch still allocates cleanly.
+/// Allocates leftover VRAM above [`host_pool_headroom_for_budget`] to
+/// host-routed layers as decode hot-expert caches:
+/// 1. Admit each eligible layer directly at [`min_decode_pool_cap`] (`>= 6.25%`
+///    coverage) so wide-expert layers never waste VRAM on tiny `cap = 2` pools
+///    now that prefill streams through the shared prefill arena.
+/// 2. Grow admitted pools round-robin in `+2` steps up to `experts`.
 ///
-/// Layers that receive a pool drop their planned device host router, which the
-/// pool's own router replaces.
+/// Layers that receive a pool drop their standalone `DeviceHostRouter` (the
+/// pool's own router replaces it). Layers left at `cap = 0` keep their
+/// `DeviceHostRouter` so prefill still streams through the shared arena.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_host_expert_pools(
@@ -833,26 +849,16 @@ fn plan_host_expert_pools_with_reserve(
         64 << 20
     };
     let running = running.saturating_add(screen_plan_bytes);
-    let min_extra = if custom_budget {
-        64 << 20
-    } else {
-        EXPERT_POOL_MIN_HEADROOM.saturating_sub(kv_built_in_headroom)
-    };
-    let pool_headroom = if budget >= EXPERT_POOL_LARGE_VRAM_THRESHOLD {
-        EXPERT_POOL_LARGE_HEADROOM
-    } else {
-        EXPERT_POOL_HEADROOM
-    };
+    let pool_headroom = host_pool_headroom_for_budget(budget);
     let growth_extra = if custom_budget {
-        64 << 20
+        PREFILL_ARENA_TOTAL_BYTES
     } else {
         pool_headroom.saturating_sub(kv_built_in_headroom)
     };
-    let usable_min = budget.saturating_sub(running).saturating_sub(min_extra) as i128;
-    if usable_min <= 0 {
+    let usable_growth = budget.saturating_sub(running).saturating_sub(growth_extra) as i128;
+    if usable_growth <= 0 {
         return Ok(pools);
     }
-    let usable_growth = budget.saturating_sub(running).saturating_sub(growth_extra) as i128;
 
     let cost_at = |p: &PoolCandidate, cap: usize| -> Result<i128, DeviceError> {
         if cap == 0 {
@@ -870,65 +876,55 @@ fn plan_host_expert_pools_with_reserve(
         Ok(bytes as i128 - p.saved_router as i128)
     };
 
-    // Tier 1: give every layer a minimal streaming pool (cap = 2 for double-
-    // buffered async H2D, falling back to 1 when tight) within `usable_min`.
+    // On sub-6 GiB GPUs, wide-expert MoE layers (>= 64 experts) skip decode
+    // caches so they do not steal KV context and prefill batch capacity; they
+    // keep `DeviceHostRouter` and stream through the shared prefill arena.
+    let skip_wide_pools_on_small_vram = !custom_budget && budget < EXPERT_POOL_SMALL_VRAM_THRESHOLD;
+
+    // Pass 1: jump each eligible layer directly from `0` to
+    // `min_decode_pool_cap(experts)` (>= 6.25% decode coverage). Layers that
+    // cannot afford that floor stay at `cap = 0` (`DeviceHostRouter` only).
     let mut total: i128 = 0;
-    for target in [1usize, 2usize] {
-        for p in plans.iter_mut() {
-            if p.cap >= target || target > p.experts {
-                continue;
-            }
-            let before = cost_at(p, p.cap)?;
-            let after = cost_at(p, target)?;
-            let increase = after - before;
-            if total + increase <= usable_min {
-                p.cap = target;
-                total += increase;
-            }
+    for p in plans.iter_mut() {
+        if skip_wide_pools_on_small_vram && p.experts >= EXPERT_POOL_WIDE_EXPERT_THRESHOLD {
+            continue;
+        }
+        let min_cap = min_decode_pool_cap(p.experts);
+        if min_cap == 0 {
+            continue;
+        }
+        let increase = cost_at(p, min_cap)?;
+        if total + increase <= usable_growth {
+            p.cap = min_cap;
+            total += increase;
         }
     }
 
-    // Tier 2: grow pools in even steps from VRAM beyond `EXPERT_POOL_HEADROOM`.
-    // On sub-6 GiB GPUs with wide-expert MoE layers (>= 64 experts), growing
-    // past `cap = 2` still leaves < 6.5% decode coverage while stealing
-    // hundreds of MiB from KV context and prefill batch chunks.
-    let cap_wide_pools_on_small_vram = !custom_budget && budget < EXPERT_POOL_SMALL_VRAM_THRESHOLD;
-    if usable_growth > total {
-        loop {
-            let mut grew = false;
-            for p in plans.iter_mut() {
-                if p.cap >= p.experts {
-                    continue;
-                }
-                if cap_wide_pools_on_small_vram
-                    && p.cap >= 2
-                    && p.experts >= EXPERT_POOL_WIDE_EXPERT_THRESHOLD
-                {
-                    continue;
-                }
-                let next_cap = if p.cap + 2 <= p.experts {
-                    // Keep `cap` even while below `experts` so double-buffering
-                    // splits slots evenly without odd-granule padding.
-                    if p.cap.is_multiple_of(2) {
-                        p.cap + 2
-                    } else {
-                        p.cap + 1
-                    }
-                } else {
-                    p.experts
-                };
-                let before = cost_at(p, p.cap)?;
-                let after = cost_at(p, next_cap)?;
-                let increase = after - before;
-                if total + increase <= usable_growth {
-                    p.cap = next_cap;
-                    total += increase;
-                    grew = true;
-                }
+    // Pass 2: grow already-admitted pools round-robin in `+2` steps up to
+    // `experts`, keeping capacities even while below `experts` so
+    // double-buffering splits slots evenly without odd-granule padding.
+    loop {
+        let mut grew = false;
+        for p in plans.iter_mut() {
+            if p.cap == 0 || p.cap >= p.experts {
+                continue;
             }
-            if !grew {
-                break;
+            let next_cap = if p.cap + 2 <= p.experts {
+                p.cap + 2
+            } else {
+                p.experts
+            };
+            let before = cost_at(p, p.cap)?;
+            let after = cost_at(p, next_cap)?;
+            let increase = after - before;
+            if total + increase <= usable_growth {
+                p.cap = next_cap;
+                total += increase;
+                grew = true;
             }
+        }
+        if !grew {
+            break;
         }
     }
 
@@ -1138,11 +1134,10 @@ pub(super) fn plan_all_moe_residency_with(
             }
             let all_moe_fit = all_moe_supported && all_moe_running <= budget;
 
-            // When partial offload is unavoidable, protect both the 2-bit LM
-            // head screen (saves ~2 ms/tok on every decode step) and minimal
-            // cap=2 streaming expert pools (avoids CPU prefill fallback across
-            // all host-offloaded layers) before spending VRAM on extra full
-            // MoE layers.
+            // When partial offload is unavoidable, protect the 2-bit LM head
+            // screen (saves ~2 ms/tok on every decode step), per-layer device
+            // host routers, and one shared ping-pong prefill staging arena
+            // before spending VRAM on extra full MoE layers.
             let kv_built_in_headroom = if custom_budget {
                 0
             } else if has_fit_context {
@@ -1156,50 +1151,65 @@ pub(super) fn plan_all_moe_residency_with(
             // driver context overhead; reserving only `screen_plan_bytes` avoids
             // double-counting headroom and knocking an eligible full MoE layer
             // off the device.
-            let min_pool_extra = if custom_budget {
-                64 << 20
-            } else {
-                EXPERT_POOL_MIN_HEADROOM.saturating_sub(kv_built_in_headroom)
-            };
             let reserve_screen = !all_moe_fit
                 && screen_plan_bytes > 0
                 && running.saturating_add(screen_plan_bytes) <= budget;
             let effective_screen = if reserve_screen { screen_plan_bytes } else { 0 };
 
-            let mut tier1_pool_net = vec![0usize; n];
-            let mut tier1_remaining = 0usize;
+            let mut router_reserve_net = vec![0usize; n];
+            let mut router_reserve_remaining = 0usize;
+            let mut max_arena_bank = 0usize;
             if !all_moe_fit {
+                let max_bank = PREFILL_ARENA_TOTAL_BYTES / 2;
                 for (index, layer) in instance.layers.iter().enumerate() {
                     let Some(moe) = &layer.moe else { continue };
-                    if moe.experts.len() < 2
-                        || !supports_expert_pool(moe, hidden, shared_on_device[index])
-                    {
+                    let experts = moe.experts.len();
+                    if experts < 2 || !supports_expert_pool(moe, hidden, shared_on_device[index]) {
                         continue;
                     }
+                    let router_bytes = DeviceHostRouter::planned_footprint(moe, hidden);
+                    router_reserve_net[index] = router_bytes;
+                    router_reserve_remaining =
+                        router_reserve_remaining.saturating_add(router_bytes);
+
                     let shared = shared_on_device[index];
-                    let pool_bytes = if custom_budget {
-                        host_expert_pool_cost(moe, hidden, shared, 2)?
-                    } else {
-                        host_expert_pool_footprint(moe, hidden, shared, 2)?
-                    };
-                    tier1_pool_net[index] = pool_bytes;
-                    tier1_remaining = tier1_remaining.saturating_add(pool_bytes);
+                    let (one, _) = planned_host_pool_bytes(moe, hidden, shared, 1)?;
+                    let (two, _) = planned_host_pool_bytes(moe, hidden, shared, 2)?;
+                    let max_expert_bytes = two.saturating_sub(one);
+                    let bank_bytes = experts
+                        .div_ceil(2)
+                        .saturating_mul(max_expert_bytes)
+                        .saturating_add(6 * 64)
+                        .div_ceil(64)
+                        .saturating_mul(64)
+                        .min(max_bank);
+                    max_arena_bank = max_arena_bank.max(bank_bytes);
                 }
             }
-            let reserve_tier1 = !all_moe_fit
-                && tier1_remaining > 0
+            let arena_reserve_bytes = max_arena_bank
+                .saturating_mul(2)
+                .min(PREFILL_ARENA_TOTAL_BYTES);
+            let min_arena_extra = if custom_budget {
+                PREFILL_ARENA_TOTAL_BYTES
+            } else {
+                arena_reserve_bytes
+                    .saturating_add(EXPERT_POOL_MIN_HEADROOM)
+                    .saturating_sub(kv_built_in_headroom)
+            };
+            let reserve_host_stream = !all_moe_fit
+                && router_reserve_remaining > 0
                 && running
                     .saturating_add(effective_screen)
-                    .saturating_add(tier1_remaining)
-                    .saturating_add(min_pool_extra)
+                    .saturating_add(router_reserve_remaining)
+                    .saturating_add(min_arena_extra)
                     <= budget;
 
             // For non-looped sparse MoE models under partial offload, pinning
             // whole layers spends VRAM on cold experts while starving the
-            // remaining layers at tiny Tier-1 pools. When every MoE layer is a
-            // poolable sparse layer (>= `SPREAD_POOL_MIN_EXPERTS`) and fewer
-            // than `SPREAD_POOL_FULL_NUM / SPREAD_POOL_FULL_DEN` of all MoE
-            // layers fit whole, skip full-layer pinning so
+            // remaining layers of decode hot-expert cache capacity. When every
+            // MoE layer is a poolable sparse layer (>= `SPREAD_POOL_MIN_EXPERTS`)
+            // and fewer than `SPREAD_POOL_FULL_NUM / SPREAD_POOL_FULL_DEN` of
+            // all MoE layers fit whole, skip full-layer pinning so
             // `plan_host_expert_pools_with_reserve` spreads expert VRAM evenly
             // across every layer's hot-expert cache. Above that share, whole
             // layers win: each one drops a host round trip per token and joins
@@ -1223,7 +1233,7 @@ pub(super) fn plan_all_moe_residency_with(
             let mut fit_full_count = 0usize;
             if all_sparse_poolable {
                 let mut sim_running = running;
-                let mut sim_tier1 = tier1_remaining;
+                let mut sim_routers = router_reserve_remaining;
                 for &(index, _, full_fp) in &candidates {
                     let moe = instance.layers[index].moe.as_ref().expect("candidate moe");
                     let mut reserved = 0usize;
@@ -1234,19 +1244,23 @@ pub(super) fn plan_all_moe_residency_with(
                             reserved.saturating_add(planned_host_shared_footprint(shared, hidden)?);
                     }
                     let upgraded = sim_running.saturating_sub(reserved).saturating_add(full_fp);
-                    let remaining_tier1 = if reserve_tier1 {
-                        sim_tier1.saturating_sub(tier1_pool_net[index])
+                    let remaining_routers = if reserve_host_stream {
+                        sim_routers.saturating_sub(router_reserve_net[index])
                     } else {
                         0
                     };
-                    let headroom_need = if reserve_tier1 { min_pool_extra } else { 0 };
+                    let arena_headroom = if reserve_host_stream && remaining_routers > 0 {
+                        min_arena_extra
+                    } else {
+                        0
+                    };
                     let needed = upgraded
                         .saturating_add(effective_screen)
-                        .saturating_add(remaining_tier1)
-                        .saturating_add(headroom_need);
+                        .saturating_add(remaining_routers)
+                        .saturating_add(arena_headroom);
                     if needed <= budget {
                         sim_running = upgraded;
-                        sim_tier1 = remaining_tier1;
+                        sim_routers = remaining_routers;
                         fit_full_count += 1;
                     }
                 }
@@ -1265,22 +1279,26 @@ pub(super) fn plan_all_moe_residency_with(
                             reserved.saturating_add(planned_host_shared_footprint(shared, hidden)?);
                     }
                     let upgraded = running.saturating_sub(reserved).saturating_add(full_fp);
-                    let remaining_tier1 = if reserve_tier1 {
-                        tier1_remaining.saturating_sub(tier1_pool_net[index])
+                    let remaining_routers = if reserve_host_stream {
+                        router_reserve_remaining.saturating_sub(router_reserve_net[index])
                     } else {
                         0
                     };
-                    let headroom_need = if reserve_tier1 { min_pool_extra } else { 0 };
+                    let arena_headroom = if reserve_host_stream && remaining_routers > 0 {
+                        min_arena_extra
+                    } else {
+                        0
+                    };
                     let needed = upgraded
                         .saturating_add(effective_screen)
-                        .saturating_add(remaining_tier1)
-                        .saturating_add(headroom_need);
+                        .saturating_add(remaining_routers)
+                        .saturating_add(arena_headroom);
                     if needed <= budget {
                         moe_on_device[index] = true;
                         shared_on_device[index] = false;
                         running = upgraded;
-                        if reserve_tier1 {
-                            tier1_remaining = remaining_tier1;
+                        if reserve_host_stream {
+                            router_reserve_remaining = remaining_routers;
                         }
                     }
                 }
@@ -1341,7 +1359,7 @@ pub(super) fn plan_dense_ffn_residency(
     specache: Option<&DeviceSpecacheOptions>,
     budget: usize,
     scratch_bytes: usize,
-    screen_plan_bytes: usize,
+    _screen_plan_bytes: usize,
     has_fit_context: bool,
     custom_budget: bool,
     floor_context: usize,
@@ -1460,24 +1478,11 @@ pub(super) fn plan_dense_ffn_residency(
         floor_reserve
     };
 
-    let screen_extra = if screen_plan_bytes > 0 && !custom_budget && !has_fit_context {
-        load::LM_HEAD_SCREEN_HEADROOM
-    } else {
-        0
-    };
-    let screen_reserve = if screen_plan_bytes > 0
-        && base_fixed
-            .saturating_add(kv_reserve)
-            .saturating_add(screen_plan_bytes)
-            .saturating_add(screen_extra)
-            <= budget
-    {
-        screen_plan_bytes.saturating_add(screen_extra)
-    } else {
-        0
-    };
-    let total_reserve = kv_reserve.saturating_add(screen_reserve);
-
+    // Dense FFN residency takes precedence over `lm_head_screen`: spilling a
+    // dense FFN layer to host memory costs far more per token than running the
+    // unscreened output head. `build_lm_head_screen_if_fits` still builds the
+    // screen opportunistically from any VRAM remaining after layer and KV
+    // allocation.
     let mut dense_on_device = none_device;
     let mut running = base_fixed;
     if is_latent_loop {
@@ -1485,11 +1490,7 @@ pub(super) fn plan_dense_ffn_residency(
             let (exact, footprint) =
                 latent_loop::latent_loop_mlp_weight_bytes_and_footprint(&instance.layers[index])?;
             let ffn_bytes = if custom_budget { exact } else { footprint };
-            if running
-                .saturating_add(ffn_bytes)
-                .saturating_add(total_reserve)
-                <= budget
-            {
+            if running.saturating_add(ffn_bytes).saturating_add(kv_reserve) <= budget {
                 dense_on_device[index] = true;
                 running = running.saturating_add(ffn_bytes);
             }
@@ -1511,14 +1512,157 @@ pub(super) fn plan_dense_ffn_residency(
         } else {
             weight_seen_footprint(&seen, ffn_bytes)
         };
-        if running
-            .saturating_add(ffn_cost)
-            .saturating_add(total_reserve)
-            <= budget
-        {
+        if running.saturating_add(ffn_cost).saturating_add(kv_reserve) <= budget {
             dense_on_device[index] = true;
             running = running.saturating_add(ffn_cost);
         }
     }
     Ok(dense_on_device)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn dense_ffn_residency_prioritises_ffn_layers_over_lm_head_screen() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/muse_glimmer/tiny.mcf");
+        let mut instance =
+            loader::load_model(&path, 64, &LoadOptions::default()).expect("load tiny glimmer");
+        instance.max_context = 64;
+        let n = instance.layers.len();
+        assert!(n >= 4, "expected at least 4 dense layers, got {n}");
+        let no_moe = vec![false; n];
+        let all_dense = vec![true; n];
+        let none_dense = vec![false; n];
+        let dims = dims_of(&instance).expect("dims");
+        let scratch = scratch_bytes(&dims).expect("scratch");
+        let (aux_bytes, _) = planned_aux_bytes(&instance, &no_moe, &no_moe, 1).expect("aux");
+
+        let mut ffn_exact = Vec::with_capacity(n);
+        let mut ffn_fp = Vec::with_capacity(n);
+        for (index, layer) in instance.layers.iter().enumerate() {
+            let (up, gate, down) = dense_ffn_weights(layer, index).expect("dense ffn");
+            let mut seen = WeightSeen::new();
+            let mut bytes = 0usize;
+            account_weight(up, &mut seen, &mut bytes).expect("up");
+            account_weight(gate, &mut seen, &mut bytes).expect("gate");
+            account_weight(down, &mut seen, &mut bytes).expect("down");
+            ffn_exact.push(bytes);
+            ffn_fp.push(weight_seen_footprint(&seen, bytes));
+        }
+
+        let keep = n - 1;
+        let mut expected = vec![false; n];
+        expected[..keep].fill(true);
+
+        // Explicit budget fitting `base_fixed + kv_reserve + keep` dense FFNs
+        // with no extra room for `screen_plan_bytes` on top.
+        let base_exact = planned_weight_bytes_inner(
+            &instance,
+            false,
+            false,
+            false,
+            &no_moe,
+            &no_moe,
+            Some(&none_dense),
+        )
+        .expect("base exact");
+        let full_exact = planned_weight_bytes_inner(
+            &instance,
+            false,
+            false,
+            false,
+            &no_moe,
+            &no_moe,
+            Some(&all_dense),
+        )
+        .expect("full exact");
+        let kv_exact =
+            planned_kv_bytes_with(&instance, DeviceKvType::F16, 64, 1, None).expect("kv exact");
+        let keep_ffn_exact: usize = ffn_exact[..keep].iter().sum();
+        let budget_exact = base_exact + aux_bytes + scratch + kv_exact + keep_ffn_exact;
+        assert!(
+            full_exact + aux_bytes + scratch + kv_exact > budget_exact,
+            "exact budget must force partial dense FFN offload"
+        );
+        let screen_exact = ffn_exact[0] + ffn_exact[1];
+        let placed_exact = plan_dense_ffn_residency(
+            &instance,
+            &no_moe,
+            &no_moe,
+            aux_bytes,
+            DeviceKvType::F16,
+            1,
+            None,
+            budget_exact,
+            scratch,
+            screen_exact,
+            false,
+            true,
+            64,
+            64,
+        )
+        .expect("plan dense ffn residency (custom budget)");
+        assert_eq!(
+            placed_exact, expected,
+            "custom budget must not spill dense FFN layers to reserve lm_head_screen"
+        );
+
+        // Auto-VRAM + fit-context mode with the same tight headroom.
+        let base_fp = planned_weight_footprint_inner(
+            &instance,
+            false,
+            false,
+            false,
+            &no_moe,
+            &no_moe,
+            Some(&none_dense),
+        )
+        .expect("base fp");
+        let full_fp = planned_weight_footprint_inner(
+            &instance,
+            false,
+            false,
+            false,
+            &no_moe,
+            &no_moe,
+            Some(&all_dense),
+        )
+        .expect("full fp");
+        let kv_fp =
+            planned_kv_footprint_with(&instance, DeviceKvType::F16, 64, 1, None).expect("kv fp");
+        let reserve_fp = kv_fp + FIT_HEADROOM + AUTO_MOE_DRIVER_OVERHEAD;
+        let keep_ffn_fp: usize = ffn_fp[..keep].iter().sum();
+        let budget_fp = base_fp + aux_bytes + scratch + reserve_fp + keep_ffn_fp;
+        assert!(
+            full_fp + aux_bytes + scratch + reserve_fp > budget_fp,
+            "auto budget must force partial dense FFN offload"
+        );
+        let screen_fp = ffn_fp[0] + ffn_fp[1];
+        let placed_fp = plan_dense_ffn_residency(
+            &instance,
+            &no_moe,
+            &no_moe,
+            aux_bytes,
+            DeviceKvType::F16,
+            1,
+            None,
+            budget_fp,
+            scratch,
+            screen_fp,
+            true,
+            false,
+            64,
+            64,
+        )
+        .expect("plan dense ffn residency (auto fit-context)");
+        assert_eq!(
+            placed_fp, expected,
+            "auto fit-context mode must not spill dense FFN layers to reserve lm_head_screen"
+        );
+    }
 }

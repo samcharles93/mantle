@@ -2,10 +2,11 @@
 
 use super::*;
 use crate::moe::{
-    HostExpertSplit, PinnedStackedExperts, SMALL_BATCH_DIRECT_MAX, SplitRates, TableExpertPool,
-    TableGateUpLayout, TableRoutedScratch, route_single_token, route_table_batch_into_pinned,
-    routed_table_ffn_batch_masked, routed_table_ffn_batch_pooled, routed_table_ffn_prerouted,
-    should_prefer_host_only_batch, table_mat_regions,
+    ArenaSource, DEFAULT_ARENA_BANK_BYTES, HostExpertSplit, PinnedStackedExperts,
+    SMALL_BATCH_DIRECT_MAX, SplitRates, TableExpertPool, TableGateUpLayout, TableRoutedScratch,
+    route_single_token, route_table_batch_into_pinned, routed_table_ffn_batch_arena,
+    routed_table_ffn_batch_masked, routed_table_ffn_prerouted, should_prefer_host_only_batch,
+    table_mat_regions,
 };
 use mantle_engine::forward::moe_routed_rows_supported;
 use mantle_engine::runtime::{MoEExperts, StackedMat, StackedRows};
@@ -244,13 +245,12 @@ impl HotSetTracker {
     }
 }
 
-/// Device-resident expert pool for a host-routed level-table MoE layer: the
-/// router plus a bounded slice of the layer's experts, so prefill streams
-/// expert chunks through the pool and decode serves the hottest experts on the
-/// GPU.
+/// Device-resident decode hot-expert pool for a host-routed level-table MoE
+/// layer: the router plus a bounded slice of the layer's hottest experts so
+/// decode serves them directly on the GPU. Multi-token prefill streams through
+/// the shared ping-pong arena without touching or evicting this pool.
 pub(super) struct HostExpertPool {
     pub(super) table: TableExpertPool,
-    pub(super) pinned_experts: Option<PinnedStackedExperts>,
     pub(super) router: DeviceBuffer,
     pub(super) bias: Option<DeviceBuffer>,
     pub(super) bias_len: usize,
@@ -261,12 +261,6 @@ pub(super) struct HostExpertPool {
     /// Decode route slots served on the device and on the host.
     pub(super) gpu_slots: usize,
     pub(super) cpu_slots: usize,
-    /// Rates a streamed batch splits its experts between the CPU and the
-    /// pool with when experts are unpinned.
-    pub(super) split_rates: SplitRates,
-    /// Rates a streamed batch splits its experts with when direct page-locked
-    /// DMA is active.
-    pub(super) pinned_split_rates: SplitRates,
     /// Preallocated single-token and small-batch routing scratch (avoids
     /// per-layer heap allocations on the hot path).
     routed_hits: Vec<usize>,
@@ -290,7 +284,7 @@ impl HostExpertPool {
         if cap == 0 || !supports_expert_pool(moe, hidden, shared_on_device) {
             return Ok(None);
         }
-        let (table, pinned_experts, experts, width) = match pool_table_mats(moe, hidden)? {
+        let (table, experts, width) = match pool_table_mats(moe, hidden)? {
             PoolTableMats::Stacked {
                 gate_up,
                 down,
@@ -301,7 +295,6 @@ impl HostExpertPool {
                 TableExpertPool::new_stacked(
                     cuda, gate_up, down, experts, width, hidden, layout, cap,
                 )?,
-                PinnedStackedExperts::try_new(gate_up, down, experts, width, hidden),
                 experts,
                 width,
             ),
@@ -314,7 +307,6 @@ impl HostExpertPool {
                 let experts = gates.len();
                 (
                     TableExpertPool::new_separate(cuda, &gates, &ups, &downs, width, hidden, cap)?,
-                    None,
                     experts,
                     width,
                 )
@@ -324,7 +316,6 @@ impl HostExpertPool {
         let scratch = TableRoutedScratch::new(cuda, experts, moe.top_k, width, hidden)?;
         Ok(Some(Self {
             table,
-            pinned_experts,
             router,
             bias,
             bias_len,
@@ -333,8 +324,6 @@ impl HostExpertPool {
             tracker: HotSetTracker::new(experts, cap),
             gpu_slots: 0,
             cpu_slots: 0,
-            split_rates: SplitRates::for_current_host(),
-            pinned_split_rates: SplitRates::for_current_host_pinned(),
             routed_hits: Vec::with_capacity(moe.top_k),
             batch_counts: vec![0; experts],
             batch_cpu_indices: vec![0; SMALL_BATCH_DIRECT_MAX * moe.top_k],
@@ -349,12 +338,6 @@ impl HostExpertPool {
             + self.router.byte_len()
             + self.bias.as_ref().map_or(0, DeviceBuffer::byte_len)
             + self.scratch.byte_len()
-    }
-
-    pub(super) fn pinned_byte_len(&self) -> usize {
-        self.pinned_experts
-            .as_ref()
-            .map_or(0, |p| p.layout().total_bytes)
     }
 
     /// Pre-stages rising missing experts from a lookahead hint list into GPU
@@ -477,6 +460,44 @@ enum PoolTableMats<'a> {
         downs: Vec<&'a Mat>,
         width: usize,
     },
+}
+
+impl PoolTableMats<'_> {
+    fn as_arena_source<'a>(
+        &'a self,
+        hidden: usize,
+        pinned: Option<&'a PinnedStackedExperts>,
+    ) -> ArenaSource<'a> {
+        match self {
+            Self::Stacked {
+                gate_up,
+                down,
+                experts,
+                width,
+                layout,
+            } => ArenaSource::Stacked {
+                gate_up,
+                down,
+                experts: *experts,
+                intermediate: *width,
+                hidden,
+                layout: *layout,
+                pinned,
+            },
+            Self::Separate {
+                gates,
+                ups,
+                downs,
+                width,
+            } => ArenaSource::Separate {
+                gates,
+                ups,
+                downs,
+                intermediate: *width,
+                hidden,
+            },
+        }
+    }
 }
 
 /// Pulls the level-table expert matrices (stacked or separate) out of a host
@@ -669,6 +690,13 @@ pub(super) struct HostRoutedFfn {
     pub(super) gpu_router: Option<DeviceHostRouter>,
     pub(super) gpu_shared: Option<DeviceSharedFfn>,
     pub(super) pool: Option<HostExpertPool>,
+    pub(super) pinned_experts: Option<PinnedStackedExperts>,
+    /// Rates a streamed batch splits its experts between the CPU and the
+    /// shared arena when experts are unpinned.
+    pub(super) split_rates: SplitRates,
+    /// Rates a streamed batch splits its experts when direct page-locked DMA
+    /// is active.
+    pub(super) pinned_split_rates: SplitRates,
     pub(super) q8_capture: Option<q8_capture::Experts>,
     pub(super) routed_out: Option<DeviceBuffer>,
     pub(super) pinned_in: PinnedBuffer,
@@ -712,6 +740,20 @@ impl HostRoutedFfn {
         } else {
             None
         };
+        let pinned_experts = if (pool.is_some() || gpu_router.is_some())
+            && (block.shared.is_none() || shared_on_device)
+            && let Ok(PoolTableMats::Stacked {
+                gate_up,
+                down,
+                experts,
+                width,
+                ..
+            }) = pool_table_mats(&block, hidden)
+        {
+            PinnedStackedExperts::try_new(gate_up, down, experts, width, hidden)
+        } else {
+            None
+        };
         let gpu_shared = if shared_on_device {
             let shared = block.shared.take().ok_or_else(|| {
                 shape(
@@ -744,6 +786,9 @@ impl HostRoutedFfn {
             gpu_router,
             gpu_shared,
             pool,
+            pinned_experts,
+            split_rates: SplitRates::for_current_host(),
+            pinned_split_rates: SplitRates::for_current_host_pinned(),
             q8_capture: None,
             routed_out,
             pinned_in: cuda.alloc_pinned_f32(pinned_in_words)?,
@@ -765,6 +810,40 @@ impl HostRoutedFfn {
             quant_scales: vec![0.0; quant_blocks],
             block,
         })
+    }
+
+    /// True when this host-routed layer can stream its experts through the
+    /// shared ping-pong prefill arena (device router present, no host-only
+    /// shared expert, and level-table expert weights).
+    pub(super) fn can_stream_arena(&self) -> bool {
+        self.q8_capture.is_none()
+            && self.block.shared.is_none()
+            && (self.pool.is_some() || self.gpu_router.is_some())
+            && pool_table_mats(&self.block, self.hidden).is_ok()
+    }
+
+    /// Returns `(experts, top_k, intermediate, hidden, single_expert_bytes)`
+    /// for layers eligible to stream through the shared prefill arena.
+    pub(super) fn arena_stream_info(&self) -> Option<(usize, usize, usize, usize, usize)> {
+        if !self.can_stream_arena() {
+            return None;
+        }
+        let mats = pool_table_mats(&self.block, self.hidden).ok()?;
+        let source = mats.as_arena_source(self.hidden, None);
+        let single_expert_bytes = source.single_expert_bytes().ok()?;
+        Some((
+            source.experts(),
+            self.block.top_k,
+            source.intermediate(),
+            source.hidden(),
+            single_expert_bytes,
+        ))
+    }
+
+    pub(super) fn pinned_byte_len(&self) -> usize {
+        self.pinned_experts
+            .as_ref()
+            .map_or(0, |p| p.layout().total_bytes)
     }
 
     pub(super) fn aux_byte_len(&self) -> usize {
@@ -1190,9 +1269,11 @@ impl HostRoutedFfn {
     }
 
     /// Runs the routed block across `n` rows, streaming experts through the
-    /// device pool when `stream` is set and a pool exists; on small non-stream
-    /// verify blocks (`--mtp` / `--lookup`) serves hot experts from the device
-    /// pool without evicting it; otherwise falls back to the CPU path.
+    /// shared ping-pong prefill arena when `stream` is set and a device router
+    /// is available (both pooled and router-only host-table layers), leaving
+    /// any warm decode hot pool untouched; on small non-stream verify blocks
+    /// (`--mtp` / `--lookup`) serves hot experts from the device pool without
+    /// evicting it; otherwise falls back to the CPU path.
     pub(super) fn run_batch_streamed(
         &mut self,
         gemm: &prefill::Gemm,
@@ -1205,16 +1286,19 @@ impl HostRoutedFfn {
         if n == 0 {
             return Ok(());
         }
-        if self.pool.is_none() {
+        let Some((experts, _, width, _, expert_bytes)) = self.arena_stream_info() else {
             return self.run_batch_with_shared(gemm, moe_scratch, norm, proj, n);
-        }
+        };
         let mut is_hot = self.pool.as_ref().is_some_and(|p| p.table.is_hot());
         // Seed the hot expert pool before the first small non-stream batch
         // (such as `--mtp` or `--lookup` verification after a multi-token
         // prefill), because speculative rollback no longer routes `keep == 1`
         // through single-token `HostRoutedFfn::run`.
-        if !stream && !is_hot && n <= SMALL_BATCH_DIRECT_MAX {
-            let pool = self.pool.as_mut().expect("pool checked");
+        if !stream
+            && !is_hot
+            && n <= SMALL_BATCH_DIRECT_MAX
+            && let Some(pool) = self.pool.as_mut()
+        {
             is_hot = seed_hot_set_if_needed(gemm.cuda, &self.block, self.hidden, pool)?;
         }
         // Serve small hot-pool batches (`n <= SMALL_BATCH_DIRECT_MAX`, e.g.
@@ -1227,31 +1311,31 @@ impl HostRoutedFfn {
         if !stream {
             return self.run_batch_with_shared(gemm, moe_scratch, norm, proj, n);
         }
-        let active_rates = {
-            let pool = self.pool.as_ref().expect("pool checked");
-            if pool.pinned_experts.is_some() {
-                pool.pinned_split_rates
-            } else {
-                pool.split_rates
-            }
+        let active_rates = if self.pinned_experts.is_some() {
+            self.pinned_split_rates
+        } else {
+            self.split_rates
         };
-        {
-            let pool = self.pool.as_ref().expect("pool checked");
-            let experts = pool.table.experts();
-            let width = pool.table.intermediate();
-            let cap = pool.table.cap();
-            let expert_bytes = pool.table.byte_len() / cap.max(1);
-            if moe_routed_rows_supported(&self.block)
-                && should_prefer_host_only_batch(
-                    n,
-                    experts,
-                    self.block.top_k,
-                    expert_bytes,
-                    3 * self.hidden * width,
-                    cap,
-                    &active_rates,
-                )
-            {
+        if moe_routed_rows_supported(&self.block) && n <= 48 {
+            let est_cap = (DEFAULT_ARENA_BANK_BYTES / expert_bytes.max(1)).clamp(1, experts);
+            let check_cap = if est_cap <= 4 {
+                est_cap
+            } else {
+                let bank_bytes =
+                    moe_scratch
+                        .table
+                        .ensure_arena(gemm.cuda, experts, expert_bytes)?;
+                (bank_bytes / expert_bytes.max(1)).clamp(1, experts)
+            };
+            if should_prefer_host_only_batch(
+                n,
+                experts,
+                self.block.top_k,
+                expert_bytes,
+                3 * self.hidden * width,
+                check_cap,
+                &active_rates,
+            ) {
                 return self.run_batch_with_shared(gemm, moe_scratch, norm, proj, n);
             }
         }
@@ -1259,76 +1343,62 @@ impl HostRoutedFfn {
         let cuda = gemm.cuda;
         let Self {
             block,
+            gpu_router,
             gpu_shared,
             pool,
+            pinned_experts,
             ..
         } = self;
-        let pool = pool.as_mut().expect("pool checked");
+        let (router, bias, bias_len) = if let Some(pool) = pool.as_ref() {
+            (&pool.router, pool.bias.as_ref(), pool.bias_len)
+        } else if let Some(gpu_router) = gpu_router.as_ref() {
+            (
+                &gpu_router.router,
+                gpu_router.bias.as_ref(),
+                gpu_router.bias_len,
+            )
+        } else {
+            return Err(shape("host routed FFN", "missing device router for arena"));
+        };
         let accumulate = if let Some(shared) = gpu_shared {
             shared.run_batch(gemm, &mut moe_scratch.shared, norm, proj, n)?;
             true
         } else {
             false
         };
-        let counted = {
-            let mats = pool_table_mats(block, hidden)?;
-            let HostExpertPool {
-                table,
-                pinned_experts,
-                router,
-                bias,
-                bias_len,
-                counts,
-                ..
-            } = pool;
-            let pinned_ref = pinned_experts.as_ref();
-            let mut upload = |table: &mut TableExpertPool, ids: &[usize]| match &mats {
-                PoolTableMats::Stacked { gate_up, down, .. } => {
-                    if let Some(pinned) = pinned_ref {
-                        table.upload_chunk_pinned(cuda, gate_up, down, pinned, ids)
-                    } else {
-                        table.upload_chunk(cuda, gate_up, down, ids)
-                    }
-                }
-                PoolTableMats::Separate {
-                    gates, ups, downs, ..
-                } => table.upload_chunk_separate(cuda, gates, ups, downs, ids),
-            };
-            let host_split = Some(HostExpertSplit {
-                block: &*block,
-                rates: active_rates,
-            });
-            let counted = routed_table_ffn_batch_pooled(
-                cuda,
-                gemm.blas,
-                norm,
-                router,
-                bias.as_ref(),
-                *bias_len,
-                table,
-                &mut upload,
-                block.top_k,
-                block.route_scale,
-                block.norm_eps,
-                block.router_score,
-                routed_activation(block.activation),
-                &mut moe_scratch.table,
-                proj,
-                n,
-                accumulate,
-                host_split,
-            )?;
-            for (total, &served) in counts.iter_mut().zip(&counted) {
+        let mats = pool_table_mats(block, hidden)?;
+        let source = mats.as_arena_source(hidden, pinned_experts.as_ref());
+        let host_split = Some(HostExpertSplit {
+            block: &*block,
+            rates: active_rates,
+        });
+        let counted = routed_table_ffn_batch_arena(
+            cuda,
+            gemm.blas,
+            norm,
+            router,
+            bias,
+            bias_len,
+            &source,
+            block.top_k,
+            block.route_scale,
+            block.norm_eps,
+            block.router_score,
+            routed_activation(block.activation),
+            &mut moe_scratch.table,
+            proj,
+            n,
+            accumulate,
+            host_split,
+        )?;
+        if let Some(pool) = pool.as_mut() {
+            for (total, &served) in pool.counts.iter_mut().zip(&counted) {
                 *total += served;
             }
-            counted
-        };
-        // Record batch heat without uploading a hot set between prefill chunks:
-        // keeping `table.aligned = true` lets subsequent prefill chunks reuse
-        // already-resident aligned slots, and the first decode step uploads the
-        // hot set once (preserving any experts already in VRAM).
-        pool.tracker.clear_resident();
-        pool.tracker.record_batch(&counted, n);
+            // Shared-arena prefill never touches `pool.table`, so any already-warm
+            // decode hot set stays resident while EMA heat tracks the new batch.
+            pool.tracker.record_batch(&counted, n);
+        }
         Ok(())
     }
 

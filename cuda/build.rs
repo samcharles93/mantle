@@ -1,7 +1,7 @@
 //! Compiles the preserved CUDA C kernels with `nvcc` into a static archive and
 //! links the CUDA runtime.
 //!
-//! Uses `-O3 -lineinfo`,
+//! Uses `-O3` (plus `-lineinfo` when `MANTLE_CUDA_LINEINFO` is enabled),
 //! a single `sm_<cap>` gencode for the installed GPU by default (or a
 //! multi-architecture fatbin via `MANTLE_CUDA_ARCH`, such as `all` or
 //! `75,80,86,89,90,100,120+ptx`), and the same host-GCC fallback because nvcc
@@ -81,6 +81,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/mma_utils.h");
     println!("cargo:rerun-if-env-changed=MANTLE_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=MANTLE_CUDA_HOST_COMPILER");
+    println!("cargo:rerun-if-env-changed=MANTLE_CUDA_LINEINFO");
     println!("cargo:rerun-if-env-changed=NVCC");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
@@ -92,6 +93,7 @@ fn main() {
     let cuda_lib = cuda_lib_dir(&nvcc);
     let arch_flags = arch_flags(&nvcc);
     let host_flags = host_flags(&nvcc);
+    let lineinfo = lineinfo_enabled();
 
     let jobs = env::var("NUM_JOBS")
         .ok()
@@ -117,9 +119,11 @@ fn main() {
                     let source = kernel_dir.join(format!("{kernel}.cu"));
                     let object = out_dir.join(format!("{kernel}.o"));
                     let mut command = Command::new(&nvcc);
+                    command.arg("-O3");
+                    if lineinfo {
+                        command.arg("-lineinfo");
+                    }
                     command
-                        .arg("-O3")
-                        .arg("-lineinfo")
                         // Rust links a PIE, and a non-PIC object cannot be linked into one.
                         .arg("-Xcompiler")
                         .arg("-fPIC")
@@ -188,6 +192,15 @@ fn write_tc_lut(out_dir: &Path) {
     }
     header.push_str("};\n");
     fs::write(out_dir.join("tc_lut.h"), header).expect("write generated tc_lut.h");
+}
+
+fn lineinfo_enabled() -> bool {
+    env::var("MANTLE_CUDA_LINEINFO").is_ok_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 fn run(command: &mut Command, what: &str) {

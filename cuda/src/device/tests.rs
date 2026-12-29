@@ -2413,19 +2413,18 @@ fn host_routed_split_prefill_matches_cpu() {
                 &mut cache,
             )
             .expect("pooled HostRoutedFfn");
-            let pool = pooled.pool.as_mut().expect("expert pool");
-            let expert_bytes = pool.table.byte_len() / pool.table.cap();
+            let (_, _, _, _, expert_bytes) = pooled.arena_stream_info().expect("arena stream info");
             // One streamed expert costs a second. Host rows cost nothing
             // ("all host") or 1/100 s, so an expert with about 75 rows costs
             // 0.75 s and the balance falls near half the experts.
             let row_secs = if mode == "all host" { 1e-9 } else { 1e-2 };
-            pool.split_rates = crate::moe::SplitRates {
+            pooled.split_rates = crate::moe::SplitRates {
                 stream_bytes_per_sec: expert_bytes as f64,
                 host_expert_bytes_per_sec: f64::INFINITY,
                 host_slot_macs_per_sec: (3 * hidden * width) as f64 / row_secs,
                 host_fixed_secs: 0.0,
             };
-            pool.pinned_split_rates = pool.split_rates;
+            pooled.pinned_split_rates = pooled.split_rates;
             let norm = cuda.alloc_from(&xs).expect("norm");
             let mut out = cuda.alloc_f32(n * hidden).expect("out");
             let mut scratch = super::MoeBatchScratch::default();
@@ -3122,7 +3121,15 @@ fn host_routed_expert_pool_separate_matches_cpu_prefill_and_decode() {
             );
         }
 
-        // Exercise hot -> aligned -> hot transition (second turn prefill + decode).
+        // Exercise warm decode pool preservation across a second-turn prefill
+        // streaming through the shared arena, followed by decode.
+        let resident_before: Vec<usize> = {
+            let pool = pooled.pool.as_ref().expect("pool");
+            (0..experts)
+                .filter(|&e| pool.table.is_resident(e))
+                .collect()
+        };
+        assert!(!resident_before.is_empty());
         let n2 = 24usize;
         let xs2: Vec<f32> = (0..n2 * hidden)
             .map(|i| ((i as f32) * 0.071 + 0.5).sin() * 0.55)
@@ -3153,10 +3160,20 @@ fn host_routed_expert_pool_separate_matches_cpu_prefill_and_decode() {
             diff2 < 2e-2 * scale2,
             "second-turn prefill diff {diff2:.2e} vs scale {scale2:.2e} (shared={with_shared})"
         );
-        assert!(
-            !pooled.pool.as_ref().expect("pool").table.is_hot(),
-            "second-turn prefill defers hot-set upload until decode"
-        );
+        {
+            let pool = pooled.pool.as_ref().expect("pool");
+            assert!(
+                pool.table.is_hot(),
+                "shared-arena second-turn prefill must keep decode hot pool warm"
+            );
+            let resident_after: Vec<usize> = (0..experts)
+                .filter(|&e| pool.table.is_resident(e))
+                .collect();
+            assert_eq!(
+                resident_after, resident_before,
+                "shared-arena prefill must not evict resident decode hot experts"
+            );
+        }
         norm_dev
             .upload(&cuda, &xs2[..hidden])
             .expect("upload norm2");
@@ -4612,7 +4629,8 @@ fn host_routed_lookahead_prefetch_and_batch_prestaging_preserve_parity() {
     }
 
     // 2. Streaming prefill batch (`n > SMALL_BATCH_DIRECT_MAX`) routing to
-    // [4, 5] updates HotSetTracker and defers hot-set upload until first decode.
+    // [4, 5] streams through the shared arena, updates HotSetTracker, and
+    // leaves the warm [2, 3] decode pool resident and untouched.
     let n = crate::moe::SMALL_BATCH_DIRECT_MAX + 1;
     let mut batch_xs = Vec::with_capacity(n * hidden);
     for _ in 0..n {
@@ -4657,13 +4675,53 @@ fn host_routed_lookahead_prefetch_and_batch_prestaging_preserve_parity() {
     {
         let pool = pooled.pool.as_ref().expect("pool");
         assert!(
-            !pool.table.is_hot(),
-            "batch prefill defers hot-set upload until first decode"
+            pool.table.is_hot(),
+            "shared-arena prefill must preserve warm decode hot pool"
         );
+        assert!(
+            pool.table.is_resident(2) && pool.table.is_resident(3),
+            "prefill must not evict resident [2, 3] hot experts"
+        );
+        assert_eq!(pool.counts[4], n as u64);
+        assert_eq!(pool.counts[5], n as u64);
     }
 
-    // Subsequent decode on [4, 5] uploads the deferred hot set from prefill
-    // counts and hits those GPU pool slots immediately.
+    // Subsequent decode on [2, 3] still hits the preserved GPU hot pool
+    // immediately without re-uploading.
+    pooled
+        .run_with_shared(
+            &cuda,
+            &blas,
+            super::Int8Decode::Fast,
+            &norm_23,
+            &mut pooled_proj,
+        )
+        .expect("pooled decode 23 post-prefill");
+    cpu.run_with_shared(
+        &cuda,
+        &blas,
+        super::Int8Decode::Fast,
+        &norm_23,
+        &mut cpu_proj,
+    )
+    .expect("cpu decode 23 post-prefill");
+    pooled_proj
+        .download(&cuda, &mut got)
+        .expect("dl pooled 23 post");
+    cpu_proj.download(&cuda, &mut want).expect("dl cpu 23 post");
+    let diff_23 = mantle_testkit::max_abs_diff_checked(&got, &want, "post-prefill warm decode");
+    let scale_23 = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(scale_23 > 1e-3);
+    assert!(diff_23 < 2e-2 * scale_23);
+    {
+        let pool = pooled.pool.as_ref().expect("pool");
+        assert!(pool.table.is_hot());
+        assert!(pool.table.is_resident(2) && pool.table.is_resident(3));
+        assert_eq!(pool.gpu_slots, 2 * top_k);
+        assert_eq!(pool.cpu_slots, 0);
+    }
+
+    // Decode on [4, 5] preserves full parity via CPU fallback while cold.
     let norm_45 = cuda.alloc_from(&batch_xs[..hidden]).expect("norm_45");
     pooled
         .run_with_shared(
@@ -4688,10 +4746,6 @@ fn host_routed_lookahead_prefetch_and_batch_prestaging_preserve_parity() {
     let scale_45 = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     assert!(scale_45 > 1e-3);
     assert!(diff_45 < 2e-2 * scale_45);
-    let pool = pooled.pool.as_ref().expect("pool");
-    assert!(pool.table.is_hot());
-    assert!(pool.table.is_resident(4) && pool.table.is_resident(5));
-    assert_eq!(pool.gpu_slots, 2 * top_k);
 }
 
 fn synthetic_vision_fixture(
@@ -6178,42 +6232,34 @@ fn auto_placement_reserves_screen_and_tier1_pools_before_extra_moe() {
     let instance = load_tiny_inkling_nq4(64);
     let hidden = instance.config.embedding_length;
     let loop_passes = 1usize;
-    let n = instance.layers.len();
-    let all_host = vec![false; n];
-    let no_shared = vec![false; n];
     let (base, scratch) = base_moe_plan_bytes(&instance, loop_passes);
     let kv_fp =
         super::planned_kv_footprint_with(&instance, DeviceKvType::F16, 64, loop_passes, None)
             .expect("kv fp");
     let overhead = super::FIT_HEADROOM + super::AUTO_MOE_DRIVER_OVERHEAD;
     let mut base_routers = 0usize;
-    let mut tier1_total = 0usize;
     let mut moe_fp = 0usize;
     let mut moe_layers = 0usize;
     for layer in &instance.layers {
         let Some(moe) = &layer.moe else { continue };
         moe_layers += 1;
-        let rfp = super::DeviceHostRouter::planned_footprint(moe, hidden);
-        base_routers += rfp;
-        let p2 = super::host_expert_pool_footprint(moe, hidden, false, 2).expect("pool2");
-        tier1_total += p2.saturating_sub(rfp);
+        base_routers += super::DeviceHostRouter::planned_footprint(moe, hidden);
         moe_fp = planned_device_moe_footprint(moe, hidden).expect("moe fp");
     }
     assert!(moe_layers >= 4, "need >= 4 MoE layers, got {moe_layers}");
-    let _ = (&all_host, &no_shared);
 
-    // Budget fits base + overhead + screen + Tier-1 pools + 2 full MoE layers,
-    // which is strictly less than all MoE layers (forcing partial host offload).
-    // Without reserving screen + Tier-1 pools first, greedy placement would
-    // spend the screen/pool bytes on a 3rd full MoE layer and starve pools.
+    // Budget fits base + overhead + screen + host routers (for shared-arena
+    // prefill) + 2 full MoE layers, which is strictly less than all MoE layers.
+    // Reserving screen + device routers prevents a 3rd full MoE layer from
+    // starving host-streamable layers of their device router.
     let screen_bytes = moe_fp;
     let running0 = base + kv_fp + overhead + base_routers;
-    let budget = running0 + screen_bytes + tier1_total + moe_fp * 2;
+    let budget = running0 + screen_bytes + moe_fp * 2;
     assert!(
         budget < running0 + moe_fp * moe_layers,
         "budget must force partial offload"
     );
-    let (on_dev, _, _, pools) = super::plan_all_moe_residency_with(
+    let (on_dev, _, router_on_device, pools) = super::plan_all_moe_residency_with(
         &instance,
         MoePlacement::Auto,
         DeviceKvType::F16,
@@ -6227,7 +6273,7 @@ fn auto_placement_reserves_screen_and_tier1_pools_before_extra_moe() {
         64,
         64,
     )
-    .expect("plan with screen and tier1 reserve");
+    .expect("plan with screen and host-stream reserve");
     let dev_moe = instance
         .layers
         .iter()
@@ -6237,10 +6283,22 @@ fn auto_placement_reserves_screen_and_tier1_pools_before_extra_moe() {
     let host_moe = moe_layers - dev_moe;
     assert!(host_moe > 0, "expected partial host offload");
     for (i, layer) in instance.layers.iter().enumerate() {
-        if layer.moe.is_some() && !on_dev[i] {
+        let Some(moe) = &layer.moe else { continue };
+        if !on_dev[i] {
+            let floor = super::min_decode_pool_cap(moe.experts.len());
             assert!(
-                pools[i] >= 2,
-                "host MoE layer {i} starved of Tier-1 streaming pool (cap={})",
+                router_on_device[i] || pools[i] >= floor,
+                "host MoE layer {i} lacks both device router and decode pool (router={}, cap={}, floor={floor})",
+                router_on_device[i],
+                pools[i]
+            );
+            assert!(
+                !(router_on_device[i] && pools[i] > 0),
+                "layer {i} must not hold both standalone router and pool"
+            );
+            assert!(
+                pools[i] == 0 || pools[i] >= floor,
+                "layer {i} got sub-floor pool cap {} < {floor}",
                 pools[i]
             );
         }
@@ -8109,6 +8167,471 @@ fn bench_qwen4_phase0_verify_vs_ar() {
         let s_med = (ar_med * mal) / (b8_med + 6.0);
         eprintln!(
             "  Projected S_b (B=8, T_draft=6ms, MAL={mal:.1}): min-basis={s_min:.2}x | med-basis={s_med:.2}x"
+        );
+    }
+}
+
+#[test]
+fn host_routed_router_only_arena_prefill_matches_cpu() {
+    let Ok(cuda) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let blas = super::Blas::new(&cuda).expect("blas");
+    let hidden = 64usize;
+    let width = 32usize;
+    let experts = 8usize;
+    let top_k = 2usize;
+    let gemm = super::prefill::Gemm::new(&cuda, &blas, super::MmaTerms::One);
+
+    let shared_ffn = mantle_engine::runtime::MoEShared {
+        gate: seeded_f32_weight("shared.gate", width, hidden, 701, 0.2),
+        up: seeded_f32_weight("shared.up", width, hidden, 709, 0.2),
+        down: seeded_f32_weight("shared.down", width, hidden, 719, 0.2),
+        intermediate: width,
+        output_gate: None,
+    };
+
+    let stacked_plain = synthetic_stacked_nq4_moe(hidden, width, experts, top_k);
+    let mut stacked_shared = stacked_plain.clone();
+    stacked_shared.shared = Some(shared_ffn.clone());
+    let separate_plain = synthetic_separate_table_moe(hidden, width, experts, top_k, false);
+    let mut separate_shared = separate_plain.clone();
+    separate_shared.shared = Some(shared_ffn);
+
+    let cases = [
+        ("stacked-plain", stacked_plain, false),
+        ("stacked-shared", stacked_shared, true),
+        ("separate-plain", separate_plain, false),
+        ("separate-shared", separate_shared, true),
+    ];
+
+    for (label, moe, with_shared) in cases {
+        let mut cache = std::collections::HashMap::new();
+        let mut router_only =
+            super::HostRoutedFfn::new(&cuda, moe.clone(), hidden, true, with_shared, 0, &mut cache)
+                .expect("router-only HostRoutedFfn");
+        let mut cpu = super::HostRoutedFfn::new(&cuda, moe, hidden, false, false, 0, &mut cache)
+            .expect("cpu HostRoutedFfn");
+
+        assert!(
+            router_only.pool.is_none(),
+            "{label}: must have no decode pool"
+        );
+        assert!(
+            router_only.gpu_router.is_some(),
+            "{label}: must hold device host router"
+        );
+        assert!(
+            router_only.can_stream_arena(),
+            "{label}: router-only host layer must stream via shared arena"
+        );
+        let (info_e, info_k, info_w, info_h, single_bytes) =
+            router_only.arena_stream_info().expect("arena stream info");
+        assert_eq!(
+            (info_e, info_k, info_w, info_h),
+            (experts, top_k, width, hidden)
+        );
+        assert!(single_bytes > 0);
+        assert_eq!(
+            router_only.pinned_byte_len() > 0,
+            router_only.pinned_experts.is_some()
+        );
+        assert!(!cpu.can_stream_arena());
+        assert_eq!(cpu.pinned_byte_len(), 0);
+
+        let mut arena_scratch = super::MoeBatchScratch::default();
+        let mut cpu_scratch = super::MoeBatchScratch::default();
+
+        for &(n, stream) in &[(40usize, true), (4usize, true), (4usize, false)] {
+            let xs: Vec<f32> = (0..n * hidden)
+                .map(|i| (((i + n * 13) as f32) * 0.047 - 0.9).sin() * 0.65)
+                .collect();
+            let wrong_xs: Vec<f32> = xs.iter().map(|v| -v).collect();
+            let norm = cuda.alloc_from(&xs).expect("norm");
+            let wrong_norm = cuda.alloc_from(&wrong_xs).expect("wrong_norm");
+            let mut got_dev = cuda.alloc_f32(n * hidden).expect("got_dev");
+            let mut want_dev = cuda.alloc_f32(n * hidden).expect("want_dev");
+            let mut wrong_dev = cuda.alloc_f32(n * hidden).expect("wrong_dev");
+
+            router_only
+                .run_batch_streamed(&gemm, &mut arena_scratch, &norm, &mut got_dev, n, stream)
+                .expect("router-only arena batch");
+            cpu.run_batch_with_shared(&gemm, &mut cpu_scratch, &norm, &mut want_dev, n)
+                .expect("cpu batch");
+            cpu.run_batch_with_shared(&gemm, &mut cpu_scratch, &wrong_norm, &mut wrong_dev, n)
+                .expect("wrong cpu batch");
+
+            let mut got = vec![0.0f32; n * hidden];
+            let mut want = vec![0.0f32; n * hidden];
+            let mut wrong = vec![0.0f32; n * hidden];
+            got_dev.download(&cuda, &mut got).expect("dl got");
+            want_dev.download(&cuda, &mut want).expect("dl want");
+            wrong_dev.download(&cuda, &mut wrong).expect("dl wrong");
+            let diff = mantle_testkit::max_abs_diff_checked(&got, &want, label);
+            let wrong_diff = mantle_testkit::max_abs_diff_checked(&got, &wrong, label);
+            let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            assert!(
+                scale > 1e-3,
+                "{label} (n={n}, stream={stream}): near-zero output"
+            );
+            assert!(
+                diff < 2e-2 * scale && diff * 20.0 < wrong_diff,
+                "{label} (n={n}, stream={stream}): diff={diff:.2e} wrong={wrong_diff:.2e} scale={scale:.2e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn host_routed_warm_decode_pool_preserved_across_arena_prefill() {
+    let Ok(cuda) = Cuda::new() else {
+        eprintln!("skip: no CUDA device");
+        return;
+    };
+    let _gpu_guard = mantle_testkit::gpu_lock();
+    let blas = super::Blas::new(&cuda).expect("blas");
+    let hidden = 64usize;
+    let width = 32usize;
+    let experts = 8usize;
+    let top_k = 2usize;
+    let pool_cap = 2usize;
+
+    let mut moe = synthetic_stacked_nq4_moe(hidden, width, experts, top_k);
+    let mut router_bytes = Vec::with_capacity(experts * hidden * 4);
+    for e in 0..experts {
+        for c in 0..hidden {
+            let v = if c == e { 5.0f32 } else { 0.0f32 };
+            router_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    moe.router = Weight::Dense {
+        name: "router".to_string(),
+        mat: Mat::from_owned(experts, hidden, ModelDType::F32, router_bytes).expect("router mat"),
+    };
+
+    let mut cache = std::collections::HashMap::new();
+    let mut pooled = super::HostRoutedFfn::new(
+        &cuda,
+        moe.clone(),
+        hidden,
+        false,
+        false,
+        pool_cap,
+        &mut cache,
+    )
+    .expect("pooled");
+    let mut cpu =
+        super::HostRoutedFfn::new(&cuda, moe, hidden, false, false, 0, &mut cache).expect("cpu");
+
+    // Warm the decode pool with experts [1, 3].
+    {
+        let super::HostRoutedFfn { block, pool, .. } = &mut pooled;
+        let pool = pool.as_mut().expect("pool");
+        assert!(
+            pool.prefetch_experts(&cuda, block, hidden, &[1, 1, 3, 3])
+                .expect("warm prefetch")
+        );
+    }
+    let resident_before: Vec<usize> = {
+        let pool = pooled.pool.as_ref().expect("pool");
+        assert!(pool.table.is_hot());
+        (0..experts)
+            .filter(|&e| pool.table.is_resident(e))
+            .collect()
+    };
+    assert_eq!(resident_before, vec![1, 3]);
+
+    // Prefill a disjoint batch routing strictly to [5, 7].
+    let n = 32usize;
+    let mut prefill_xs = Vec::with_capacity(n * hidden);
+    for r in 0..n {
+        let mut row = vec![0.1f32; hidden];
+        row[5] = 4.5 + (r % 3) as f32 * 0.1;
+        row[7] = 4.0 + (r % 5) as f32 * 0.1;
+        prefill_xs.extend_from_slice(&row);
+    }
+    let gemm = super::prefill::Gemm::new(&cuda, &blas, super::MmaTerms::One);
+    let mut arena_scratch = super::MoeBatchScratch::default();
+    let mut cpu_scratch = super::MoeBatchScratch::default();
+    let norm_pf = cuda.alloc_from(&prefill_xs).expect("norm_pf");
+    let mut got_pf = cuda.alloc_f32(n * hidden).expect("got_pf");
+    let mut want_pf = cuda.alloc_f32(n * hidden).expect("want_pf");
+    pooled
+        .run_batch_streamed(&gemm, &mut arena_scratch, &norm_pf, &mut got_pf, n, true)
+        .expect("arena prefill");
+    cpu.run_batch_with_shared(&gemm, &mut cpu_scratch, &norm_pf, &mut want_pf, n)
+        .expect("cpu prefill");
+
+    let mut got = vec![0.0f32; n * hidden];
+    let mut want = vec![0.0f32; n * hidden];
+    got_pf.download(&cuda, &mut got).expect("dl got_pf");
+    want_pf.download(&cuda, &mut want).expect("dl want_pf");
+    let diff = mantle_testkit::max_abs_diff_checked(&got, &want, "disjoint prefill");
+    let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(scale > 1e-3 && diff < 2e-2 * scale);
+
+    let resident_after: Vec<usize> = {
+        let pool = pooled.pool.as_ref().expect("pool");
+        assert!(pool.table.is_hot(), "warm decode pool must stay hot");
+        (0..experts)
+            .filter(|&e| pool.table.is_resident(e))
+            .collect()
+    };
+    assert_eq!(
+        resident_after, resident_before,
+        "shared-arena prefill must leave decode hot pool resident set untouched"
+    );
+
+    // Decoding [1, 3] immediately after prefill serves 100% from the preserved GPU pool.
+    let mut x_13 = vec![0.1f32; hidden];
+    x_13[1] = 4.5;
+    x_13[3] = 4.0;
+    let norm_13 = cuda.alloc_from(&x_13).expect("norm_13");
+    let mut pooled_proj = cuda.alloc_f32(hidden).expect("pooled_proj");
+    let mut cpu_proj = cuda.alloc_f32(hidden).expect("cpu_proj");
+    pooled
+        .run_with_shared(
+            &cuda,
+            &blas,
+            super::Int8Decode::Fast,
+            &norm_13,
+            &mut pooled_proj,
+        )
+        .expect("post-prefill decode");
+    cpu.run_with_shared(
+        &cuda,
+        &blas,
+        super::Int8Decode::Fast,
+        &norm_13,
+        &mut cpu_proj,
+    )
+    .expect("post-prefill cpu decode");
+    let mut got_d = vec![0.0f32; hidden];
+    let mut want_d = vec![0.0f32; hidden];
+    pooled_proj.download(&cuda, &mut got_d).expect("dl got_d");
+    cpu_proj.download(&cuda, &mut want_d).expect("dl want_d");
+    let diff_d = mantle_testkit::max_abs_diff_checked(&got_d, &want_d, "post-prefill warm hit");
+    let scale_d = want_d.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(scale_d > 1e-3 && diff_d < 2e-2 * scale_d);
+    let pool = pooled.pool.as_ref().expect("pool");
+    assert_eq!(pool.gpu_slots, top_k);
+    assert_eq!(pool.cpu_slots, 0);
+}
+
+#[test]
+fn auto_placement_4gb_and_12gb_wide_moe_avoids_cap2_fragmentation() {
+    assert_eq!(super::min_decode_pool_cap(1), 0);
+    assert_eq!(super::min_decode_pool_cap(8), 2);
+    assert_eq!(super::min_decode_pool_cap(32), 2);
+    assert_eq!(super::min_decode_pool_cap(64), 4);
+    assert_eq!(super::min_decode_pool_cap(128), 8);
+    assert_eq!(super::min_decode_pool_cap(256), 16);
+
+    let mut instance = load_tiny_inkling_nq4(64);
+    instance.config.loop_layer_start = 0;
+    instance.config.loop_layer_end = 0;
+    instance.config.loop_passes_max = 1;
+    instance.config.block_residual_layers = 0;
+    instance.attention_residual_output_query = None;
+    let hidden = instance.config.embedding_length;
+    let experts = 128usize;
+    let width = 4096usize;
+    let layer_count = 48usize;
+
+    let gu_dt = mcf::nq_dtype(32).expect("nq4-32 dtype");
+    let gu_len = mcf::nq_payload_layout_for(&[(experts * 2 * width) as u64, hidden as u64], gu_dt)
+        .expect("gu layout")
+        .total_bytes as usize;
+    let dn_len = mcf::nq_payload_layout_for(&[(experts * hidden) as u64, width as u64], gu_dt)
+        .expect("dn layout")
+        .total_bytes as usize;
+    // Share one Arc-backed Mat pair across all cloned layers to keep test RAM ~57 MiB.
+    let gu_mat =
+        Mat::from_owned_raw(experts * 2 * width, hidden, gu_dt, vec![0u8; gu_len]).expect("gu mat");
+    let dn_mat =
+        Mat::from_owned_raw(experts * hidden, width, gu_dt, vec![0u8; dn_len]).expect("dn mat");
+    let router_bytes: Vec<u8> = vec![0.05f32; experts * hidden]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let router_mat =
+        Mat::from_owned(experts, hidden, mcf::DType::F32, router_bytes).expect("router mat");
+
+    let mut layers = Vec::with_capacity(layer_count);
+    while layers.len() < layer_count {
+        let chunk = load_tiny_inkling_nq4(64);
+        for mut l in chunk.layers {
+            if l.moe.is_none() {
+                continue;
+            }
+            let idx = layers.len();
+            l.shared_kv_source = None;
+            l.attn_window = 0;
+            let moe = l.moe.as_mut().expect("template moe");
+            moe.shared = None;
+            if let mantle_engine::runtime::MoEExperts::Stacked(stacked) = &mut moe.experts {
+                stacked.experts = experts;
+                stacked.intermediate = width;
+                stacked.gate_up = mantle_engine::runtime::StackedMat::Quant(gu_mat.clone());
+                stacked.down = mantle_engine::runtime::StackedMat::Quant(dn_mat.clone());
+            }
+            if !moe.expert_bias.is_empty() {
+                moe.expert_bias.values.resize(experts, 0.0);
+            }
+            moe.router = mantle_engine::runtime::Weight::Dense {
+                name: format!("blk.{idx}.ffn_gate_inp.weight"),
+                mat: router_mat.clone(),
+            };
+            layers.push(l);
+            if layers.len() == layer_count {
+                break;
+            }
+        }
+    }
+    instance.layers = layers;
+    instance.config.block_count = layer_count;
+    if !instance.config.head_count_kv.is_empty() {
+        let kv_h = instance.config.head_count_kv[0];
+        instance.config.head_count_kv = vec![kv_h; layer_count];
+    }
+    if !instance.config.layer_types.is_empty() {
+        let lt = instance.config.layer_types[0].clone();
+        instance.config.layer_types = vec![lt; layer_count];
+    }
+
+    let all_host = vec![false; layer_count];
+    let base_w = super::planned_weight_footprint_with(&instance, false, &all_host, &all_host)
+        .expect("base w fp");
+    let (base_aux, _) =
+        super::planned_aux_bytes(&instance, &all_host, &all_host, 1).expect("base aux");
+    let kv_reserve =
+        super::moe_kv_reserve(&instance, DeviceKvType::F16, 1, None, true, false, 64, 64)
+            .expect("kv reserve");
+    let base_no_scratch = base_w + base_aux + kv_reserve;
+    let moe0 = instance.layers[0].moe.as_ref().expect("moe0");
+    let moe_fp = planned_device_moe_footprint(moe0, hidden).expect("moe fp");
+    let router_fp = super::DeviceHostRouter::planned_footprint(moe0, hidden);
+    let pool8_fp = super::host_expert_pool_footprint(moe0, hidden, false, 8).expect("pool8");
+    let pool2_fp = super::host_expert_pool_footprint(moe0, hidden, false, 2).expect("pool2");
+    let floor = super::min_decode_pool_cap(experts);
+    assert_eq!(floor, 8);
+
+    // 1. 4 GiB GPU (< 6 GiB threshold): wide 128-expert layers skip decode
+    // pools altogether and keep DeviceHostRouter for shared-arena prefill.
+    let budget_4g = 4usize << 30;
+    let leftover_4g = moe_fp * 8;
+    let scratch_4g = budget_4g - base_no_scratch - leftover_4g;
+    let (on_dev_4g, _, routers_4g, pools_4g) = super::plan_all_moe_residency_with(
+        &instance,
+        MoePlacement::Auto,
+        DeviceKvType::F16,
+        1,
+        None,
+        budget_4g,
+        scratch_4g,
+        0,
+        true,
+        false,
+        64,
+        64,
+    )
+    .expect("4 GiB plan");
+    assert!(on_dev_4g.iter().all(|&d| !d));
+    for i in 0..layer_count {
+        assert_eq!(
+            pools_4g[i], 0,
+            "4 GiB wide MoE layer {i} must not fragment into tiny pool"
+        );
+        assert!(
+            routers_4g[i],
+            "4 GiB wide MoE layer {i} must keep DeviceHostRouter for shared-arena prefill"
+        );
+    }
+
+    // 2. 12 GiB GPU with room above the 768 MiB headroom: admitted layers jump
+    // straight to >= 8 slots (dropping standalone router), remaining stay
+    // router-only for shared-arena prefill, with zero cap=2/4/6 pools.
+    let budget_12g = 12usize << 30;
+    let growth_extra_12g =
+        super::host_pool_headroom_for_budget(budget_12g).saturating_sub(super::FIT_HEADROOM);
+    let leftover_12g = growth_extra_12g + router_fp * layer_count + pool8_fp * 6;
+    assert!(
+        leftover_12g < moe_fp * (layer_count / 4),
+        "test budget must stay in partial-offload spread regime"
+    );
+    let scratch_12g = budget_12g - base_no_scratch - leftover_12g;
+    let (on_dev_12g, _, routers_12g, pools_12g) = super::plan_all_moe_residency_with(
+        &instance,
+        MoePlacement::Auto,
+        DeviceKvType::F16,
+        1,
+        None,
+        budget_12g,
+        scratch_12g,
+        0,
+        true,
+        false,
+        64,
+        64,
+    )
+    .expect("12 GiB plan");
+    assert!(on_dev_12g.iter().all(|&d| !d));
+    let mut pooled_count = 0usize;
+    let mut router_only_count = 0usize;
+    for i in 0..layer_count {
+        if pools_12g[i] > 0 {
+            pooled_count += 1;
+            assert!(
+                pools_12g[i] >= floor,
+                "12 GiB layer {i} got sub-floor cap {} < {floor}",
+                pools_12g[i]
+            );
+            assert!(!routers_12g[i], "pooled layer {i} drops standalone router");
+        } else {
+            router_only_count += 1;
+            assert!(routers_12g[i], "unpooled layer {i} keeps DeviceHostRouter");
+        }
+    }
+    assert!(
+        pooled_count >= 6,
+        "expected >= 6 pooled layers on 12 GiB, got {pooled_count}"
+    );
+    assert!(
+        router_only_count > 0,
+        "expected remaining layers to stay router-only"
+    );
+
+    // 3. 12 GiB GPU with only enough leftover for a legacy cap=2 pool (< cap=8):
+    // must refuse sub-floor fragmentation and keep every layer router-only.
+    assert!(pool2_fp < pool8_fp.saturating_sub(router_fp));
+    let leftover_tight = growth_extra_12g + router_fp * layer_count + pool2_fp;
+    let scratch_tight = budget_12g - base_no_scratch - leftover_tight;
+    let (on_dev_tight, _, routers_tight, pools_tight) = super::plan_all_moe_residency_with(
+        &instance,
+        MoePlacement::Auto,
+        DeviceKvType::F16,
+        1,
+        None,
+        budget_12g,
+        scratch_tight,
+        0,
+        true,
+        false,
+        64,
+        64,
+    )
+    .expect("12 GiB tight plan");
+    assert!(on_dev_tight.iter().all(|&d| !d));
+    for i in 0..layer_count {
+        assert_eq!(
+            pools_tight[i], 0,
+            "tight 12 GiB layer {i} must not allocate sub-floor pool"
+        );
+        assert!(
+            routers_tight[i],
+            "tight 12 GiB layer {i} must keep DeviceHostRouter"
         );
     }
 }

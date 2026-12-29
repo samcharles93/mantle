@@ -69,6 +69,30 @@ impl<M: Model, C: Encoder + Decoder> Session<M, C> {
         self.generator.set_sampler(sampler);
     }
 
+    /// Enables or disables automatic turn-boundary prefix checkpointing during
+    /// prefill. One-shot callers can pass `false` to keep every prompt in one
+    /// prefill pass.
+    pub fn set_checkpoint_prefix(&mut self, enabled: bool) {
+        self.generator.set_checkpoint_prefix(enabled);
+    }
+
+    /// Returns whether automatic turn-boundary prefix checkpointing is enabled.
+    pub fn checkpoint_prefix(&self) -> bool {
+        self.generator.checkpoint_prefix()
+    }
+
+    /// Sets the minimum newly prefilled prefix length (before the tail margin)
+    /// required to split prefill into two passes for an automatic checkpoint.
+    pub fn set_min_checkpoint_prefix(&mut self, min_tokens: usize) {
+        self.generator.set_min_checkpoint_prefix(min_tokens);
+    }
+
+    /// Returns the minimum newly prefilled prefix length for automatic
+    /// turn-boundary checkpoints.
+    pub fn min_checkpoint_prefix(&self) -> usize {
+        self.generator.min_checkpoint_prefix()
+    }
+
     /// Clear model KV state and tracked conversation prefix.
     pub fn reset(&mut self) {
         self.generator.reset();
@@ -611,5 +635,71 @@ mod tests {
         assert_eq!(ctrl.stats().think_tokens, 2);
         assert_eq!(ctrl.stats().answer_tokens, 1);
         assert_eq!(ctrl.stats().close_reason, CloseReason::HardCap);
+    }
+
+    struct CheckpointingSessionModel {
+        inner: ScriptedModel,
+        prefill_lens: Vec<usize>,
+        checkpoints: usize,
+    }
+
+    impl Model for CheckpointingSessionModel {
+        fn forward_token(&mut self, id: i32) -> Result<Vec<f32>, String> {
+            self.inner.forward_token(id)
+        }
+
+        fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
+            self.prefill_lens.push(ids.len());
+            let mut logits = Vec::new();
+            for &id in ids {
+                logits = self.inner.forward_token(id)?;
+            }
+            Ok(logits)
+        }
+
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+
+        fn needs_checkpoint(&self) -> bool {
+            true
+        }
+
+        fn checkpoint(&mut self) {
+            self.checkpoints += 1;
+        }
+    }
+
+    #[test]
+    fn session_checkpoint_prefix_knobs_control_prefill_splits() {
+        let mut session = Session::new(
+            CheckpointingSessionModel {
+                inner: ScriptedModel::new(vec![]),
+                prefill_lens: Vec::new(),
+                checkpoints: 0,
+            },
+            greedy(),
+            MockCodec { merge_ab: false },
+            vec![i32::from(b'!')],
+        );
+        let prompt = "a".repeat(38);
+
+        assert!(session.checkpoint_prefix());
+        session.set_checkpoint_prefix(false);
+        assert!(!session.checkpoint_prefix());
+        let t1 = session.generate(&prompt, 0, None, None).unwrap();
+        assert_eq!(t1.stats.prompt_tokens, 38);
+        assert_eq!(session.model().checkpoints, 0);
+        assert_eq!(session.model().prefill_lens, vec![38]);
+
+        session.reset();
+        session.model_mut().prefill_lens.clear();
+        session.set_checkpoint_prefix(true);
+        session.set_min_checkpoint_prefix(64);
+        assert_eq!(session.min_checkpoint_prefix(), 64);
+        let t2 = session.generate(&prompt, 0, None, None).unwrap();
+        assert_eq!(t2.stats.prompt_tokens, 38);
+        assert_eq!(session.model().checkpoints, 0);
+        assert_eq!(session.model().prefill_lens, vec![38]);
     }
 }

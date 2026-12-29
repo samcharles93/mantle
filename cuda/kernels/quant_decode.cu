@@ -2202,9 +2202,11 @@ __global__ void moe_table_grouped_dp4a_kernel(
   if (tile >= numTiles)
     return;
   const int eid = tileExpert[tile];
+  if (eid < 0 || eid >= numExperts)
+    return;
   const int p0 = tileOffset[tile];
   const int m = tileLen[tile];
-  if (eid < 0 || eid >= numExperts || m <= 0 || m > TILE_M)
+  if (m <= 0 || m > TILE_M)
     return;
 
   if (threadIdx.x < m) {
@@ -2388,9 +2390,11 @@ __global__ void __launch_bounds__(QD_MOE_MMA_THREADS)
   if (tile >= numTiles)
     return;
   const int eid = tileExpert[tile];
+  if (eid < 0 || eid >= numExperts)
+    return;
   const int p0 = tileOffset[tile];
   const int m = tileLen[tile];
-  if (eid < 0 || eid >= numExperts || m <= 0 || m > QD_MOE_MMA_BN)
+  if (m <= 0 || m > QD_MOE_MMA_BN)
     return;
 
   const int tid = threadIdx.x;

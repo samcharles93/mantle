@@ -1558,6 +1558,22 @@ pub struct PrefillBias<'a> {
 }
 
 impl PrefillBias<'_> {
+    /// Number of relative-bias distances reachable by a causal prefill chunk
+    /// covering positions `start_pos..start_pos + n` with optional sliding
+    /// `window` (`0` means full causal attention).
+    ///
+    /// Every attended key has distance `0 <= dist < active_rel_extent`, so
+    /// building [`rel_bias_table`] and passing [`PrefillBias::rel`] with this
+    /// trimmed extent is bit-identical to using the full `extent`.
+    #[must_use]
+    pub fn active_rel_extent(extent: usize, start_pos: usize, n: usize, window: usize) -> usize {
+        let mut reach = start_pos.saturating_add(n);
+        if window > 0 {
+            reach = reach.min(window);
+        }
+        extent.min(reach)
+    }
+
     fn pointers(
         &self,
         operation: &'static str,
@@ -1593,8 +1609,10 @@ impl PrefillBias<'_> {
 
 /// Fills `table` (`[n, n_head, extent]` f32) with the relative bias of every
 /// key distance below `extent`: `states[row, head] . proj[dist]` over `d_rel`,
-/// from `states` `[n, n_head, d_rel]` and `proj` `[extent, d_rel]`. The tiled
-/// prefill kernels read it through [`PrefillBias::rel`].
+/// from `states` `[n, n_head, d_rel]` and the first `extent` rows of `proj`
+/// (`[>= extent, d_rel]`). The tiled prefill kernels read it through
+/// [`PrefillBias::rel`]; callers may trim `extent` with
+/// [`PrefillBias::active_rel_extent`] to skip unreachable distances.
 #[allow(clippy::too_many_arguments)]
 pub fn rel_bias_table(
     cuda: &Cuda,

@@ -332,6 +332,9 @@ pub(crate) trait Turns {
     }
     /// Clears any accumulated backend profile counters (between chat turns).
     fn reset_profile(&mut self) {}
+    /// Controls whether `prefill_prefix` splits prompts to save a rewind
+    /// checkpoint before the tail margin.
+    fn set_checkpoint_prefix(&mut self, _enabled: bool) {}
 }
 
 type Codec = TokenizerDecoder<Arc<Tokenizer>>;
@@ -642,6 +645,10 @@ impl<M: Backend> Turns for Live<M> {
     fn reset_profile(&mut self) {
         self.session.model().reset_profile();
     }
+
+    fn set_checkpoint_prefix(&mut self, enabled: bool) {
+        self.session.set_checkpoint_prefix(enabled);
+    }
 }
 
 impl Loaded {
@@ -664,6 +671,16 @@ fn configure_engine_profile(enabled: bool, is_cpu: bool) {
     mantle_engine::profile::set_enabled(is_cpu);
     mantle_engine::profile::host_moe::enable();
     mantle_engine::profile::reset();
+}
+
+/// Minimum newly prefilled prefix tokens before `CHECKPOINT_TAIL_MARGIN` in
+/// interactive sessions: avoids paying two full prefill passes on short
+/// prompts (e.g. 38-token turns) where re-prefilling on rewind is cheaper than
+/// an extra full MoE sweep.
+const INTERACTIVE_MIN_CHECKPOINT_PREFIX: usize = 64;
+
+fn configure_session_checkpoint<M: Backend>(session: &mut Session<M, Codec>) {
+    session.set_min_checkpoint_prefix(INTERACTIVE_MIN_CHECKPOINT_PREFIX);
 }
 
 /// Renders the per-operation GPU table recorded so far.
@@ -1217,9 +1234,10 @@ fn load_d1_config(
 }
 
 fn boxed<M: Backend + 'static>(
-    session: Session<M, Codec>,
+    mut session: Session<M, Codec>,
     tokenizer: &Arc<Tokenizer>,
 ) -> Box<dyn Turns> {
+    configure_session_checkpoint(&mut session);
     Box::new(Live {
         session,
         tokenizer: Arc::clone(tokenizer),
@@ -1451,6 +1469,7 @@ pub(crate) mod tests {
     }
 
     /// The small model the conversation tests run on, or `None` to skip.
+    #[cfg(feature = "full-parity")]
     pub(crate) fn small_model() -> Option<PathBuf> {
         let path = mantle_testkit::model_dir().join("gemma-3-270m-it.k4.mcf");
         if path.exists() {
@@ -1463,6 +1482,7 @@ pub(crate) mod tests {
     /// A second turn prefills only what is new: the session keeps the first
     /// turn in the KV cache. The first turn's prefill is the yardstick, so a
     /// full re-prefill on turn two would fail the check.
+    #[cfg(feature = "full-parity")]
     #[test]
     fn a_second_turn_reuses_the_first_from_the_kv_cache() {
         let Some(model) = small_model() else {

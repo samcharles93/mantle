@@ -515,8 +515,11 @@ impl DeviceModel {
         // Decide optional device placements (untied token embeddings, MTP
         // Markov table, vision tower) against both the plan and live post-core
         // free VRAM so they never starve the working KV cache.
-        let has_host_pools = pool_experts.iter().any(|&c| c > 0);
-        let pool_prefill_reserve = if has_host_pools && options.vram_budget.is_none() {
+        let has_host_stream_layers = pool_experts
+            .iter()
+            .zip(&router_on_device)
+            .any(|(&c, &r)| c > 0 || r);
+        let pool_prefill_reserve = if has_host_stream_layers && options.vram_budget.is_none() {
             placement::host_pool_headroom_for_budget(budget)
         } else {
             0
@@ -1121,15 +1124,15 @@ impl DeviceModel {
                         DeviceFfn::HostRouted(host) => {
                             host_expert_layers += 1;
                             host_weight_bytes += host.block.weight_bytes();
+                            let pinned = host.pinned_byte_len();
+                            if pinned > 0 {
+                                pinned_host_expert_layers += 1;
+                                pinned_host_expert_bytes += pinned;
+                            }
                             if let Some(pool) = host.pool.as_ref() {
                                 host_expert_pool_layers += 1;
                                 host_expert_pool_max_cap =
                                     host_expert_pool_max_cap.max(pool.table.cap());
-                                let pinned = pool.pinned_byte_len();
-                                if pinned > 0 {
-                                    pinned_host_expert_layers += 1;
-                                    pinned_host_expert_bytes += pinned;
-                                }
                             }
                         }
                         DeviceFfn::Dense(_) | DeviceFfn::HostDense(_) => {}

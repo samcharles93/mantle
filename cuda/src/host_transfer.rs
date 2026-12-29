@@ -365,10 +365,6 @@ pub(crate) struct StreamTransfer {
     pub(crate) h2d_pending: [bool; 2],
     pub(crate) compute_done: [AsyncEvent; 2],
     pub(crate) compute_pending: [bool; 2],
-    pub(crate) gu_q_ops: Vec<(usize, usize, usize)>,
-    pub(crate) gu_s_ops: Vec<(usize, usize, usize)>,
-    pub(crate) dn_q_ops: Vec<(usize, usize, usize)>,
-    pub(crate) dn_s_ops: Vec<(usize, usize, usize)>,
 }
 
 impl StreamTransfer {
@@ -380,10 +376,6 @@ impl StreamTransfer {
             h2d_pending: [false, false],
             compute_done: [AsyncEvent::new()?, AsyncEvent::new()?],
             compute_pending: [false, false],
-            gu_q_ops: Vec::new(),
-            gu_s_ops: Vec::new(),
-            dn_q_ops: Vec::new(),
-            dn_s_ops: Vec::new(),
         })
     }
 
@@ -432,12 +424,4 @@ impl Drop for StreamTransfer {
             }
         }
     }
-}
-
-/// Active transfer context temporarily attached to [`TableExpertPool`] during
-/// one `upload` callback in [`routed_table_pooled_chunk`].
-pub(crate) struct ActiveTransfer {
-    pub(crate) transfer: StreamTransfer,
-    pub(crate) bank: usize,
-    pub(crate) did_async: bool,
 }

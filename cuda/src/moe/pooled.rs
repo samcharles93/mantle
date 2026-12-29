@@ -1,11 +1,12 @@
-//! Pooled and host-split routed FFN batch path.
+//! Shared-arena and host-split routed FFN batch paths.
 
 use super::{
-    HostGroupScratch, MOE_BATCH_TILE_M, RoutedActivation, TABLE_MMA_TILE_M, TableBatchBufs,
-    TableExpertPool, TableRoutedBatchScratch, activate_and_quantize, build_expert_groups_tiled,
-    launch_table_grouped_down, launch_table_grouped_gate_up, plan_ptrs, quantize_x_batch,
-    route_batch, run_batch_chunks, table_grouped_use_mma, validate_routed_batch_io,
-    validate_routed_shape, weighted_reduce_batch,
+    ArenaLayerPlan, ArenaSource, GroupedPlan, HostGroupScratch, MOE_BATCH_TILE_M, RoutedActivation,
+    TABLE_MMA_TILE_M, TableBatchBufs, TableLayoutPtrs, TablePrefillArena, TableRoutedBatchScratch,
+    activate_and_quantize, build_expert_groups_tiled, launch_table_grouped_down,
+    launch_table_grouped_gate_up, plan_ptrs, quantize_x_batch, route_batch, run_batch_chunks,
+    table_grouped_use_mma_for_ptrs, validate_routed_batch_io, validate_routed_shape,
+    weighted_reduce_batch,
 };
 use crate::host_transfer::StreamTransfer;
 use crate::profile::{Cost, Op, span};
@@ -21,21 +22,6 @@ pub(super) struct PooledChunkWork {
     pub(super) row_off: usize,
     pub(super) rows: usize,
     pub(super) bank: usize,
-}
-
-pub(super) fn enqueue_pooled_chunk(
-    pool: &mut TableExpertPool,
-    upload: &mut impl FnMut(&mut TableExpertPool, &[usize]) -> Result<(), CudaError>,
-    transfer_slot: &mut Option<StreamTransfer>,
-    chunk: &PooledChunkWork,
-) -> Result<bool, CudaError> {
-    let transfer = transfer_slot.take().expect("stream transfer initialised");
-    pool.attach_transfer(transfer, chunk.bank);
-    let res = upload(pool, &chunk.ids);
-    let (transfer, did_async) = pool.detach_transfer();
-    *transfer_slot = Some(transfer);
-    res?;
-    Ok(did_async)
 }
 
 /// A host-resident routed layer whose experts may be split between the CPU
@@ -238,6 +224,16 @@ impl HostExpertWork<'_> {
     }
 }
 
+/// Layer geometry needed by [`take_host_experts`] to balance CPU and streamed
+/// device work for [`ArenaSource`].
+#[derive(Clone, Copy)]
+pub(super) struct ExpertStreamGeometry {
+    pub(super) experts: usize,
+    pub(super) hidden: usize,
+    pub(super) intermediate: usize,
+    pub(super) expert_bytes: usize,
+}
+
 /// Splits the routed batch whose indices are in `host.indices`: experts the
 /// CPU should take are removed from the device's routing (their slots become
 /// `-1`, which the grouping and the weighted reduce both skip) and returned
@@ -246,15 +242,15 @@ impl HostExpertWork<'_> {
 pub(super) fn take_host_experts<'a>(
     cuda: &Cuda,
     split: HostExpertSplit<'a>,
-    pool: &TableExpertPool,
+    geo: ExpertStreamGeometry,
     x: &DeviceBuffer,
     bufs: &mut TableBatchBufs,
     host: &mut HostGroupScratch,
     n: usize,
     top_k: usize,
 ) -> Result<Option<HostExpertWork<'a>>, CudaError> {
-    let experts = pool.experts();
-    let hidden = pool.hidden();
+    let experts = geo.experts;
+    let hidden = geo.hidden;
     if !moe_routed_rows_supported(split.block) || split.block.experts.len() != experts {
         return Ok(None);
     }
@@ -266,11 +262,10 @@ pub(super) fn take_host_experts<'a>(
             routed[e] += 1;
         }
     }
-    let expert_bytes = pool.byte_len() / pool.cap().max(1);
     let on_host = choose_host_experts(
         &routed,
-        expert_bytes,
-        3 * hidden * pool.intermediate(),
+        geo.expert_bytes,
+        3 * hidden * geo.intermediate,
         &split.rates,
     );
     if !on_host.contains(&true) {
@@ -301,36 +296,37 @@ pub(super) fn take_host_experts<'a>(
     }))
 }
 
+/// Runs routing, optional CPU/GPU host-split partitioning, overlapped execution
+/// of `device_part` beside any CPU host experts, and host-row merge back onto
+/// `out`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn routed_table_pooled_chunk(
+fn run_streamed_chunk_with_host(
     cuda: &Cuda,
     blas: &Blas,
+    op: &'static str,
     x: &DeviceBuffer,
     router: &DeviceBuffer,
     bias: Option<&DeviceBuffer>,
     bias_len: usize,
-    pool: &mut TableExpertPool,
-    upload: &mut impl FnMut(&mut TableExpertPool, &[usize]) -> Result<(), CudaError>,
+    geo: ExpertStreamGeometry,
     top_k: usize,
     route_scale: f32,
     norm_eps: f32,
     router_score: RouterScore,
-    activation: RoutedActivation,
     bufs: &mut TableBatchBufs,
     host: &mut HostGroupScratch,
-    transfer_slot: &mut Option<StreamTransfer>,
     out: &mut DeviceBuffer,
     n: usize,
-    accumulate: bool,
     counts: &mut [u64],
     host_split: Option<HostExpertSplit<'_>>,
+    device_part: impl FnOnce(
+        &mut TableBatchBufs,
+        &mut HostGroupScratch,
+        &mut DeviceBuffer,
+    ) -> Result<(), CudaError>,
 ) -> Result<(), CudaError> {
-    const OP: &str = "routed_table_ffn_batch_pooled";
-    let hidden = pool.hidden();
-    let experts = pool.experts();
-    let width = pool.intermediate();
-    let x_bpr = hidden.div_ceil(32);
-    let act_bpr = width.div_ceil(32);
+    let experts = geo.experts;
+    let hidden = geo.hidden;
     {
         let _span = span!(cuda, Op::MoeRoute, Cost::traffic(0), "moe_route");
         route_batch(
@@ -366,20 +362,351 @@ pub(super) fn routed_table_pooled_chunk(
     let host_work = match host_split {
         Some(split) => {
             let _span = span!(cuda, Op::MoeHostSplit, Cost::traffic(0), "moe_host_split");
-            take_host_experts(cuda, split, pool, x, bufs, host, n, top_k)?
+            take_host_experts(cuda, split, geo, x, bufs, host, n, top_k)?
         }
         None => None,
     };
-    let mut device_part = || -> Result<(), CudaError> {
-        let use_mma = table_grouped_use_mma(cuda, pool.layout(), width, hidden);
-        let tile_m = if use_mma {
-            TABLE_MMA_TILE_M
-        } else {
-            MOE_BATCH_TILE_M
-        };
-        let grouped = build_expert_groups_tiled(host, n, top_k, experts, tile_m);
-        if grouped.num_tiles == 0 {
-            return weighted_reduce_batch(
+    let Some(work) = host_work else {
+        let _span = span!(cuda, Op::MoeStream, Cost::traffic(0), "moe_stream");
+        return device_part(bufs, host, out);
+    };
+    // The host experts run on their own thread while this one drives the
+    // device stream, so the two overlap. Their rows are added after the
+    // device reduce, which has already skipped their masked slots.
+    let host_rows = {
+        let _span = span!(cuda, Op::MoeStream, Cost::traffic(0), "moe_stream");
+        std::thread::scope(|scope| {
+            let host_thread = scope.spawn(|| work.run(hidden));
+            let device = device_part(bufs, host, out);
+            let host_rows = host_thread
+                .join()
+                .unwrap_or_else(|_| Err(CudaError::invalid(op, "host expert thread panicked")));
+            device.and(host_rows)
+        })?
+    };
+    let _span = span!(cuda, Op::MoeHostMerge, Cost::traffic(0), "moe_host_merge");
+    bufs.expert_out.upload_f32_at(cuda, 0, &host_rows)?;
+    crate::add_vectors_n(cuda, out, &bufs.expert_out, n * hidden)
+}
+
+/// Launches gate/up, fused activation+quantisation, and down for one chunk of
+/// grouped tiles using borrowed `layout_ptrs`.
+#[allow(clippy::too_many_arguments)]
+fn launch_grouped_chunk_step(
+    cuda: &Cuda,
+    op: &'static str,
+    layout_ptrs: TableLayoutPtrs,
+    bufs: &TableBatchBufs,
+    grouped: GroupedPlan,
+    chunk: &PooledChunkWork,
+    xq: *const i8,
+    xs: *const f32,
+    width: usize,
+    experts_c: i32,
+    hidden_c: i32,
+    width_c: i32,
+    x_bpr_c: i32,
+    act_bpr_c: i32,
+    use_mma: bool,
+    activation: RoutedActivation,
+) -> Result<(), CudaError> {
+    let ptrs = plan_ptrs(
+        &bufs.plan,
+        grouped,
+        chunk.tile_off,
+        chunk.tiles,
+        chunk.row_off,
+        chunk.rows,
+        op,
+    )?;
+    let num_tiles_c = dim(op, "num_tiles", chunk.tiles)?;
+    let gate_out = bufs.gate_up.f32_ptr(op)?;
+    let (down, gu_layout) = launch_table_grouped_gate_up(
+        cuda,
+        op,
+        layout_ptrs,
+        &ptrs,
+        xq,
+        xs,
+        gate_out,
+        width,
+        num_tiles_c,
+        experts_c,
+        hidden_c,
+        x_bpr_c,
+        use_mma,
+    )?;
+    let act_xq = bufs.act_xq.i8_ptr(op)?;
+    let act_xs = bufs.act_xs.f32_ptr(op)?;
+    let rows_c = dim(op, "active_rows", chunk.rows)?;
+    activate_and_quantize(
+        cuda,
+        op,
+        down.wants_rht64,
+        gate_out,
+        act_xq,
+        act_xs,
+        width_c,
+        act_bpr_c,
+        rows_c,
+        gu_layout,
+        activation,
+    )?;
+    launch_table_grouped_down(
+        cuda,
+        op,
+        down,
+        &ptrs,
+        act_xq,
+        act_xs,
+        bufs.expert_out.f32_ptr(op)?,
+        hidden_c,
+        num_tiles_c,
+        experts_c,
+        width_c,
+        act_bpr_c,
+        use_mma,
+    )
+}
+
+/// Packs only active experts (`host.counts[e] > 0`) into chunks of at most
+/// `bank_cap` experts assigned to strictly alternating banks (`chunks.len() & 1`),
+/// rebasing tile offsets in `host.plan` per chunk and returning
+/// `(chunks, expert_slots, max_chunk_rows)`.
+fn pack_arena_chunks(
+    host: &mut HostGroupScratch,
+    num_tiles: usize,
+    experts: usize,
+    bank_cap: usize,
+    tile_m: usize,
+    op: &'static str,
+) -> Result<(Vec<PooledChunkWork>, Vec<usize>, usize), CudaError> {
+    let mut chunks: Vec<PooledChunkWork> = Vec::new();
+    let mut expert_slots = vec![0usize; experts];
+    let mut cur_ids: Vec<usize> = Vec::with_capacity(bank_cap);
+    let mut cur_tile_off = 0usize;
+    let mut cur_tiles = 0usize;
+    let mut cur_row_off = 0usize;
+    let mut cur_rows = 0usize;
+    let mut tile0 = 0usize;
+    let mut row0 = 0usize;
+    let mut max_chunk_rows = 0usize;
+
+    let mut flush = |cur_ids: &mut Vec<usize>,
+                     cur_tile_off: usize,
+                     cur_tiles: usize,
+                     cur_row_off: usize,
+                     cur_rows: usize,
+                     plan_vec: &mut [i32]|
+     -> Result<(), CudaError> {
+        if cur_tiles == 0 {
+            return Ok(());
+        }
+        let row_off_i32 = i32::try_from(cur_row_off)
+            .map_err(|_| CudaError::invalid(op, "chunk row offset overflows i32"))?;
+        for slot in &mut plan_vec[num_tiles + cur_tile_off..num_tiles + cur_tile_off + cur_tiles] {
+            *slot -= row_off_i32;
+        }
+        max_chunk_rows = max_chunk_rows.max(cur_rows);
+        let bank = chunks.len() & 1;
+        chunks.push(PooledChunkWork {
+            ids: std::mem::take(cur_ids),
+            tile_off: cur_tile_off,
+            tiles: cur_tiles,
+            row_off: cur_row_off,
+            rows: cur_rows,
+            bank,
+        });
+        Ok(())
+    };
+
+    for (e, &c) in host.counts.iter().enumerate().take(experts) {
+        if c == 0 {
+            continue;
+        }
+        if cur_ids.len() == bank_cap {
+            flush(
+                &mut cur_ids,
+                cur_tile_off,
+                cur_tiles,
+                cur_row_off,
+                cur_rows,
+                &mut host.plan,
+            )?;
+            cur_tile_off = tile0;
+            cur_tiles = 0;
+            cur_row_off = row0;
+            cur_rows = 0;
+        }
+        expert_slots[e] = cur_ids.len();
+        cur_ids.push(e);
+        let tiles = c.div_ceil(tile_m);
+        cur_tiles += tiles;
+        cur_rows += c;
+        tile0 += tiles;
+        row0 += c;
+    }
+    flush(
+        &mut cur_ids,
+        cur_tile_off,
+        cur_tiles,
+        cur_row_off,
+        cur_rows,
+        &mut host.plan,
+    )?;
+    Ok((chunks, expert_slots, max_chunk_rows))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn routed_table_arena_chunk(
+    cuda: &Cuda,
+    blas: &Blas,
+    x: &DeviceBuffer,
+    router: &DeviceBuffer,
+    bias: Option<&DeviceBuffer>,
+    bias_len: usize,
+    source: &ArenaSource<'_>,
+    plan: &ArenaLayerPlan,
+    top_k: usize,
+    route_scale: f32,
+    norm_eps: f32,
+    router_score: RouterScore,
+    activation: RoutedActivation,
+    bufs: &mut TableBatchBufs,
+    host: &mut HostGroupScratch,
+    transfer_slot: &mut Option<StreamTransfer>,
+    arena: &mut TablePrefillArena,
+    out: &mut DeviceBuffer,
+    n: usize,
+    accumulate: bool,
+    counts: &mut [u64],
+    host_split: Option<HostExpertSplit<'_>>,
+) -> Result<(), CudaError> {
+    const OP: &str = "routed_table_ffn_batch_arena";
+    let hidden = plan.hidden;
+    let experts = plan.experts;
+    let width = plan.intermediate;
+    let x_bpr = hidden.div_ceil(32);
+    let act_bpr = width.div_ceil(32);
+    let geo = ExpertStreamGeometry {
+        experts,
+        hidden,
+        intermediate: width,
+        expert_bytes: plan.single_expert_bytes,
+    };
+    run_streamed_chunk_with_host(
+        cuda,
+        blas,
+        OP,
+        x,
+        router,
+        bias,
+        bias_len,
+        geo,
+        top_k,
+        route_scale,
+        norm_eps,
+        router_score,
+        bufs,
+        host,
+        out,
+        n,
+        counts,
+        host_split,
+        |bufs, host, out| {
+            let bank_ptrs = [arena.bank_ptrs(0, plan, OP)?, arena.bank_ptrs(1, plan, OP)?];
+            let use_mma = table_grouped_use_mma_for_ptrs(
+                cuda,
+                &bank_ptrs[0],
+                width,
+                hidden,
+                n,
+                top_k,
+                experts,
+            );
+            let tile_m = if use_mma {
+                TABLE_MMA_TILE_M
+            } else {
+                MOE_BATCH_TILE_M
+            };
+            let grouped = build_expert_groups_tiled(host, n, top_k, experts, tile_m);
+            if grouped.num_tiles == 0 {
+                return weighted_reduce_batch(
+                    cuda,
+                    out,
+                    &bufs.expert_out,
+                    Some(&bufs.indices),
+                    &bufs.weights,
+                    n,
+                    top_k,
+                    experts,
+                    hidden,
+                    accumulate,
+                );
+            }
+
+            let (chunks, expert_slots, max_chunk_rows) =
+                pack_arena_chunks(host, grouped.num_tiles, experts, plan.bank_cap, tile_m, OP)?;
+            bufs.ensure_gate_up_rows(cuda, max_chunk_rows, width)?;
+            if transfer_slot.is_none() {
+                *transfer_slot = Some(StreamTransfer::new()?);
+            }
+            let transfer = transfer_slot.as_mut().expect("stream transfer initialised");
+            // Upload the immutable per-layer descriptor table once on `cuda.stream`,
+            // then upload the grouped plan. Do not re-record `compute_done[0/1]` here
+            // so chunk 0/1 H2D waits only on the previous layer's real compute events.
+            arena.upload_layer_descs(cuda, plan, &expert_slots)?;
+            bufs.plan.upload_i32_prefix(cuda, &host.plan)?;
+
+            // Prime chunk 0 DMA into bank 0 so it overlaps with `quantize_x_batch`.
+            arena.upload_chunk_to_bank(transfer, chunks[0].bank, source, plan, &chunks[0].ids)?;
+
+            quantize_x_batch(
+                cuda,
+                plan.gate_up_wants_rht64(),
+                &mut bufs.x_xq,
+                &mut bufs.x_xs,
+                x,
+                n,
+                hidden,
+                x_bpr,
+            )?;
+
+            let experts_c = dim(OP, "experts", experts)?;
+            let hidden_c = dim(OP, "hidden", hidden)?;
+            let width_c = dim(OP, "width", width)?;
+            let x_bpr_c = dim(OP, "x_bpr", x_bpr)?;
+            let act_bpr_c = dim(OP, "act_bpr", act_bpr)?;
+            let xq = bufs.x_xq.i8_const(OP)?;
+            let xs = bufs.x_xs.f32_const(OP)?;
+
+            for (idx, chunk) in chunks.iter().enumerate() {
+                transfer.wait_h2d_on_compute(chunk.bank, cuda.stream)?;
+                launch_grouped_chunk_step(
+                    cuda,
+                    OP,
+                    bank_ptrs[chunk.bank],
+                    bufs,
+                    grouped,
+                    chunk,
+                    xq,
+                    xs,
+                    width,
+                    experts_c,
+                    hidden_c,
+                    width_c,
+                    x_bpr_c,
+                    act_bpr_c,
+                    use_mma,
+                    activation,
+                )?;
+                transfer.record_compute_done(chunk.bank, cuda.stream)?;
+                if idx + 1 < chunks.len() {
+                    let next = &chunks[idx + 1];
+                    arena.upload_chunk_to_bank(transfer, next.bank, source, plan, &next.ids)?;
+                }
+            }
+            weighted_reduce_batch(
                 cuda,
                 out,
                 &bufs.expert_out,
@@ -390,198 +717,96 @@ pub(super) fn routed_table_pooled_chunk(
                 experts,
                 hidden,
                 accumulate,
-            );
-        }
-
-        let num_tiles = grouped.num_tiles;
-        let double_buffer = pool.can_double_buffer();
-        let step = pool.prefill_step();
-        let mut chunks: Vec<PooledChunkWork> = Vec::new();
-        let mut tile0 = 0usize;
-        let mut row0 = 0usize;
-        let mut max_chunk_rows = 0usize;
-        for (chunk_idx, base) in (0..experts).step_by(step).enumerate() {
-            let end = (base + step).min(experts);
-            let mut ids = Vec::with_capacity(end - base);
-            let mut tiles = 0usize;
-            let mut rows = 0usize;
-            for (e, &c) in host.counts.iter().enumerate().take(end).skip(base) {
-                if c > 0 {
-                    ids.push(e);
-                    rows += c;
-                    tiles += c.div_ceil(tile_m);
-                }
-            }
-            let (tile_off, row_off) = (tile0, row0);
-            tile0 += tiles;
-            row0 += rows;
-            if tiles == 0 {
-                continue;
-            }
-            // Rebase this chunk's tile offsets to `0..rows` so `gate_up`, `act_xq`,
-            // and `act_xs` only hold one chunk's rows at a time.
-            let row_off_i32 = i32::try_from(row_off)
-                .map_err(|_| CudaError::invalid(OP, "chunk row offset overflows i32"))?;
-            for t in tile_off..tile_off + tiles {
-                host.plan[num_tiles + t] -= row_off_i32;
-            }
-            max_chunk_rows = max_chunk_rows.max(rows);
-            chunks.push(PooledChunkWork {
-                ids,
-                tile_off,
-                tiles,
-                row_off,
-                rows,
-                bank: if double_buffer { chunk_idx & 1 } else { 0 },
-            });
-        }
-        bufs.ensure_gate_up_rows(cuda, max_chunk_rows, width)?;
-        if transfer_slot.is_none() {
-            *transfer_slot = Some(StreamTransfer::new()?);
-        }
-        // Guard both VRAM banks against any prior work still queued on `cuda.stream`
-        // before launching activation quantisation so chunk 0's H2D overlaps with it.
-        if let Some(transfer) = transfer_slot.as_mut() {
-            transfer.record_compute_done(0, cuda.stream)?;
-            if double_buffer {
-                transfer.record_compute_done(1, cuda.stream)?;
-            }
-        }
-        bufs.plan.upload_i32_prefix(cuda, &host.plan)?;
-        // Prime chunk 0 so its H2D DMA overlaps with `quant_decode_quantize_x_*`.
-        let mut chunk_async = enqueue_pooled_chunk(pool, upload, transfer_slot, &chunks[0])?;
-
-        quantize_x_batch(
-            cuda,
-            pool.layout().gate_up_wants_rht64(),
-            &mut bufs.x_xq,
-            &mut bufs.x_xs,
-            x,
-            n,
-            hidden,
-            x_bpr,
-        )?;
-
-        let experts_c = dim(OP, "experts", experts)?;
-        let hidden_c = dim(OP, "hidden", hidden)?;
-        let width_c = dim(OP, "width", width)?;
-        let x_bpr_c = dim(OP, "x_bpr", x_bpr)?;
-        let act_bpr_c = dim(OP, "act_bpr", act_bpr)?;
-        let xq = bufs.x_xq.i8_const(OP)?;
-        let xs = bufs.x_xs.f32_const(OP)?;
-
-        for idx in 0..chunks.len() {
-            let chunk = &chunks[idx];
-            if chunk_async && let Some(transfer) = transfer_slot.as_ref() {
-                transfer.wait_h2d_on_compute(chunk.bank, cuda.stream)?;
-            }
-            let ptrs = plan_ptrs(
-                &bufs.plan,
-                grouped,
-                chunk.tile_off,
-                chunk.tiles,
-                chunk.row_off,
-                chunk.rows,
-                OP,
-            )?;
-            let num_tiles_c = dim(OP, "num_tiles", chunk.tiles)?;
-            let gate_out = bufs.gate_up.f32_ptr(OP)?;
-            let (down, gu_layout) = launch_table_grouped_gate_up(
-                cuda,
-                OP,
-                pool.layout(),
-                &ptrs,
-                xq,
-                xs,
-                gate_out,
-                width,
-                num_tiles_c,
-                experts_c,
-                hidden_c,
-                x_bpr_c,
-                use_mma,
-            )?;
-            let act_xq = bufs.act_xq.i8_ptr(OP)?;
-            let act_xs = bufs.act_xs.f32_ptr(OP)?;
-            let rows_c = dim(OP, "active_rows", chunk.rows)?;
-            activate_and_quantize(
-                cuda, OP, down, gate_out, act_xq, act_xs, width_c, act_bpr_c, rows_c, gu_layout,
-                activation,
-            )?;
-            launch_table_grouped_down(
-                cuda,
-                OP,
-                down,
-                &ptrs,
-                act_xq,
-                act_xs,
-                bufs.expert_out.f32_ptr(OP)?,
-                hidden_c,
-                num_tiles_c,
-                experts_c,
-                width_c,
-                act_bpr_c,
-                use_mma,
-            )?;
-            if let Some(transfer) = transfer_slot.as_mut() {
-                transfer.record_compute_done(chunk.bank, cuda.stream)?;
-            }
-            // While `cuda.stream` executes `chunk` on `chunk.bank`, stage and DMA
-            // the next chunk into the opposite bank on `h2d_stream`.
-            if idx + 1 < chunks.len() {
-                chunk_async = enqueue_pooled_chunk(pool, upload, transfer_slot, &chunks[idx + 1])?;
-            }
-        }
-        weighted_reduce_batch(
-            cuda,
-            out,
-            &bufs.expert_out,
-            Some(&bufs.indices),
-            &bufs.weights,
-            n,
-            top_k,
-            experts,
-            hidden,
-            accumulate,
-        )
-    };
-    let Some(work) = host_work else {
-        let _span = span!(cuda, Op::MoeStream, Cost::traffic(0), "moe_stream");
-        return device_part();
-    };
-    // The host experts run on their own thread while this one drives the
-    // device stream, so the two overlap. Their rows are added after the
-    // device reduce, which has already skipped their masked slots.
-    let host_rows = {
-        let _span = span!(cuda, Op::MoeStream, Cost::traffic(0), "moe_stream");
-        std::thread::scope(|scope| {
-            let host_thread = scope.spawn(|| work.run(hidden));
-            let device = device_part();
-            let host_rows = host_thread
-                .join()
-                .unwrap_or_else(|_| Err(CudaError::invalid(OP, "host expert thread panicked")));
-            device.and(host_rows)
-        })?
-    };
-    let _span = span!(cuda, Op::MoeHostMerge, Cost::traffic(0), "moe_host_merge");
-    bufs.expert_out.upload_f32_at(cuda, 0, &host_rows)?;
-    crate::add_vectors_n(cuda, out, &bufs.expert_out, n * hidden)
+            )
+        },
+    )
 }
 
-/// Runs `n` tokens through a level-table MoE layer whose experts live
-/// in a bounded device [`TableExpertPool`], streaming each aligned expert
-/// range through the pool once. `upload` loads that range's experts into the
-/// pool; the returned vector holds how many route slots each expert served.
 #[allow(clippy::too_many_arguments)]
-pub fn routed_table_ffn_batch_pooled(
+fn run_streamed_batch_driver(
+    cuda: &Cuda,
+    op: &'static str,
+    x: &DeviceBuffer,
+    router: &DeviceBuffer,
+    bias_len: usize,
+    out: &mut DeviceBuffer,
+    n: usize,
+    experts: usize,
+    top_k: usize,
+    width: usize,
+    hidden: usize,
+    pool_step: usize,
+    accumulate: bool,
+    scratch: &mut TableRoutedBatchScratch,
+    mut run_chunk: impl FnMut(
+        &mut TableBatchBufs,
+        &mut HostGroupScratch,
+        &mut Option<StreamTransfer>,
+        &mut Option<TablePrefillArena>,
+        &DeviceBuffer,
+        &mut DeviceBuffer,
+        usize,
+        &mut [u64],
+    ) -> Result<(), CudaError>,
+) -> Result<Vec<u64>, CudaError> {
+    let mut counts = vec![0u64; experts];
+    if n == 0 {
+        return Ok(counts);
+    }
+    validate_routed_shape(op, hidden, top_k, experts)?;
+    validate_routed_batch_io(op, x, out, router, bias_len, n, hidden, experts)?;
+    let cap = scratch
+        .ensure_pooled(cuda, n, experts, top_k, width, hidden, pool_step)?
+        .cap_tokens;
+    let TableRoutedBatchScratch {
+        bufs,
+        host,
+        transfer,
+        arena,
+    } = scratch;
+    let bufs = bufs.as_mut().expect("table batch bufs allocated");
+    if n <= cap {
+        run_chunk(bufs, host, transfer, arena, x, out, n, &mut counts)?;
+        return Ok(counts);
+    }
+    run_batch_chunks(
+        cuda,
+        bufs,
+        x,
+        out,
+        n,
+        cap,
+        hidden,
+        accumulate,
+        |bufs, chunk_in, chunk_out, cur| {
+            run_chunk(
+                bufs,
+                host,
+                transfer,
+                arena,
+                chunk_in,
+                chunk_out,
+                cur,
+                &mut counts,
+            )
+        },
+    )?;
+    Ok(counts)
+}
+
+/// Runs `n` tokens through a host-resident level-table MoE layer by streaming
+/// active-only expert chunks through the shared two-bank [`TablePrefillArena`]
+/// owned by `scratch`, overlapping H2D DMA with grouped GPU compute and any
+/// optional CPU host split.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn routed_table_ffn_batch_arena(
     cuda: &Cuda,
     blas: &Blas,
     x: &DeviceBuffer,
     router: &DeviceBuffer,
     bias: Option<&DeviceBuffer>,
     bias_len: usize,
-    pool: &mut TableExpertPool,
-    upload: &mut impl FnMut(&mut TableExpertPool, &[usize]) -> Result<(), CudaError>,
+    source: &ArenaSource<'_>,
     top_k: usize,
     route_scale: f32,
     norm_eps: f32,
@@ -593,69 +818,42 @@ pub fn routed_table_ffn_batch_pooled(
     accumulate: bool,
     host_split: Option<HostExpertSplit<'_>>,
 ) -> Result<Vec<u64>, CudaError> {
-    const OP: &str = "routed_table_ffn_batch_pooled";
-    let hidden = pool.hidden();
-    let experts = pool.experts();
-    let width = pool.intermediate();
-    let mut counts = vec![0u64; experts];
+    const OP: &str = "routed_table_ffn_batch_arena";
+    let experts = source.experts();
     if n == 0 {
-        return Ok(counts);
+        return Ok(vec![0u64; experts]);
     }
-    validate_routed_shape(OP, hidden, top_k, experts)?;
-    validate_routed_batch_io(OP, x, out, router, bias_len, n, hidden, experts)?;
-    let pool_step = pool.prefill_step();
-    let cap = scratch
-        .ensure_pooled(cuda, n, experts, top_k, width, hidden, pool_step)?
-        .cap_tokens;
-    let bufs = scratch.bufs.as_mut().expect("table batch bufs allocated");
-    let host = &mut scratch.host;
-    let transfer = &mut scratch.transfer;
-    if n <= cap {
-        return routed_table_pooled_chunk(
-            cuda,
-            blas,
-            x,
-            router,
-            bias,
-            bias_len,
-            pool,
-            upload,
-            top_k,
-            route_scale,
-            norm_eps,
-            router_score,
-            activation,
-            bufs,
-            host,
-            transfer,
-            out,
-            n,
-            accumulate,
-            &mut counts,
-            host_split,
-        )
-        .map(|()| counts);
-    }
-
-    run_batch_chunks(
+    let width = source.intermediate();
+    let hidden = source.hidden();
+    let single_expert_bytes = source.single_expert_bytes()?;
+    let bank_bytes = scratch.ensure_arena(cuda, experts, single_expert_bytes)?;
+    let plan = ArenaLayerPlan::from_source(source, bank_bytes)?;
+    run_streamed_batch_driver(
         cuda,
-        bufs,
+        OP,
         x,
+        router,
+        bias_len,
         out,
         n,
-        cap,
+        experts,
+        top_k,
+        width,
         hidden,
+        plan.bank_cap,
         accumulate,
-        |bufs, chunk_in, chunk_out, cur| {
-            routed_table_pooled_chunk(
+        scratch,
+        |bufs, host, transfer, arena_slot, chunk_in, chunk_out, cur, counts| {
+            let arena = arena_slot.as_mut().expect("prefill arena allocated");
+            routed_table_arena_chunk(
                 cuda,
                 blas,
                 chunk_in,
                 router,
                 bias,
                 bias_len,
-                pool,
-                upload,
+                source,
+                &plan,
                 top_k,
                 route_scale,
                 norm_eps,
@@ -664,15 +862,15 @@ pub fn routed_table_ffn_batch_pooled(
                 bufs,
                 host,
                 transfer,
+                arena,
                 chunk_out,
                 cur,
                 accumulate,
-                &mut counts,
+                counts,
                 host_split,
             )
         },
-    )?;
-    Ok(counts)
+    )
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@
 
 #![allow(clippy::too_many_arguments)]
 
+mod arena;
 mod batch;
 mod common;
 mod native;
@@ -20,6 +21,7 @@ mod table_decode;
 #[cfg(test)]
 mod tests;
 
+pub use self::arena::*;
 pub use self::batch::*;
 pub use self::common::*;
 pub use self::native::*;

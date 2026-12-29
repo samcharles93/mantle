@@ -127,6 +127,17 @@ pub trait Model {
         Ok(logits)
     }
 
+    /// Prefill `ids` without computing or returning final-token logits.
+    ///
+    /// Called for the prefix pass before an automatic turn-boundary checkpoint,
+    /// where the following tail pass produces the sampling logits. Drivers that
+    /// can skip the final `lm_head` projection and host download may override
+    /// this; the default forwards to [`Self::prefill`] and discards the logits.
+    fn prefill_no_logits(&mut self, ids: &[i32]) -> Result<(), String> {
+        let _ = self.prefill(ids)?;
+        Ok(())
+    }
+
     /// Why the last prompt pass did not batch, when the driver records it.
     ///
     /// A pass that refused to batch costs a decode step per prompt token, which
@@ -628,6 +639,13 @@ fn verify_lookup_block<M: Model>(
 /// generation headers (such as `<think>`) that follow-up turns may rewrite.
 const CHECKPOINT_TAIL_MARGIN: usize = 8;
 
+/// Default minimum number of newly prefilled prefix tokens before
+/// `CHECKPOINT_TAIL_MARGIN` required to split prefill into two passes for an
+/// automatic turn-boundary checkpoint. Below this floor (fewer than 24 newly
+/// prefilled tokens in total), a second prefill pass costs more than simply
+/// re-prefilling the short prefix on a later turn.
+pub const DEFAULT_MIN_CHECKPOINT_PREFIX: usize = 16;
+
 /// A generation session over a model and sampler.
 pub struct Generator<M, D> {
     model: M,
@@ -638,6 +656,8 @@ pub struct Generator<M, D> {
     stop: StopSet,
     lookup: Option<LookupDrafter>,
     cascade_stats: CascadeStats,
+    checkpoint_prefix: bool,
+    min_checkpoint_prefix: usize,
 }
 
 impl<M: Model, D: Decoder> Generator<M, D> {
@@ -652,7 +672,33 @@ impl<M: Model, D: Decoder> Generator<M, D> {
             stop,
             lookup: None,
             cascade_stats: CascadeStats::default(),
+            checkpoint_prefix: true,
+            min_checkpoint_prefix: DEFAULT_MIN_CHECKPOINT_PREFIX,
         }
+    }
+
+    /// Enables or disables automatic turn-boundary prefix checkpointing during
+    /// prefill. One-shot runs and cold benchmarks that reset between runs can
+    /// pass `false` so prompts always run in a single prefill pass.
+    pub fn set_checkpoint_prefix(&mut self, enabled: bool) {
+        self.checkpoint_prefix = enabled;
+    }
+
+    /// Returns whether automatic turn-boundary prefix checkpointing is enabled.
+    pub fn checkpoint_prefix(&self) -> bool {
+        self.checkpoint_prefix
+    }
+
+    /// Sets the minimum newly prefilled prefix length (before the tail margin)
+    /// required to split prefill into two passes for an automatic checkpoint.
+    pub fn set_min_checkpoint_prefix(&mut self, min_tokens: usize) {
+        self.min_checkpoint_prefix = min_tokens;
+    }
+
+    /// Returns the minimum newly prefilled prefix length for automatic
+    /// turn-boundary checkpoints.
+    pub fn min_checkpoint_prefix(&self) -> usize {
+        self.min_checkpoint_prefix
     }
 
     /// Per-drafter breakdown from the most recent generation run.
@@ -909,6 +955,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         tokens: &[i32],
         embeds: Option<&[Option<Vec<f32>>]>,
         cancel: Option<&AtomicBool>,
+        need_logits: bool,
     ) -> Result<(Vec<f32>, usize, bool), String> {
         let mut prompt_tokens = 0usize;
         // Prefer the prefill hook for a multi-token prompt and leave the
@@ -918,10 +965,15 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                 let out = self.model.prefill_embeds(tokens, embeds)?;
                 self.context.extend_from_slice(tokens);
                 prompt_tokens = tokens.len();
-                out
+                if need_logits { out } else { Vec::new() }
             }
             _ if tokens.len() > 1 => {
-                let out = self.model.prefill(tokens)?;
+                let out = if need_logits {
+                    self.model.prefill(tokens)?
+                } else {
+                    self.model.prefill_no_logits(tokens)?;
+                    Vec::new()
+                };
                 self.context.extend_from_slice(tokens);
                 prompt_tokens = tokens.len();
                 out
@@ -935,7 +987,7 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                     last = self.advance(id)?;
                     prompt_tokens += 1;
                 }
-                last
+                if need_logits { last } else { Vec::new() }
             }
         };
         Ok((logits, prompt_tokens, false))
@@ -974,18 +1026,20 @@ impl<M: Model, D: Decoder> Generator<M, D> {
         }
 
         let start = self.context.len();
-        let ckpt_pos = if self.model.needs_checkpoint() {
+        let ckpt_pos = if self.checkpoint_prefix && self.model.needs_checkpoint() {
             all_tokens.len().saturating_sub(CHECKPOINT_TAIL_MARGIN)
         } else {
             0
         };
-        if ckpt_pos > start {
+        let min_prefix = self.min_checkpoint_prefix.max(1);
+        if ckpt_pos.saturating_sub(start) >= min_prefix {
             let (_logits, n1, cancelled) = self.prefill_slice(
                 &all_tokens[start..ckpt_pos],
                 embeds.map(|e| &e[start..ckpt_pos]),
                 cancel,
+                false,
             )?;
-            if cancelled {
+            if cancelled || is_cancelled(cancel) {
                 return Ok((Vec::new(), n1, true));
             }
             self.model.checkpoint();
@@ -993,10 +1047,16 @@ impl<M: Model, D: Decoder> Generator<M, D> {
                 &all_tokens[ckpt_pos..],
                 embeds.map(|e| &e[ckpt_pos..]),
                 cancel,
+                true,
             )?;
             return Ok((logits, n1 + n2, cancelled));
         }
-        self.prefill_slice(&all_tokens[start..], embeds.map(|e| &e[start..]), cancel)
+        self.prefill_slice(
+            &all_tokens[start..],
+            embeds.map(|e| &e[start..]),
+            cancel,
+            true,
+        )
     }
 
     /// Generate up to `steps` tokens, checking `cancel` before prefill and
@@ -1787,6 +1847,8 @@ mod tests {
         checkpoints: Vec<usize>,
         rewound_to: Vec<usize>,
         ran: Vec<i32>,
+        prefill_calls: Vec<usize>,
+        prefill_no_logits_calls: Vec<usize>,
     }
 
     impl CheckpointModel {
@@ -1797,7 +1859,15 @@ mod tests {
                 checkpoints: Vec::new(),
                 rewound_to: Vec::new(),
                 ran: Vec::new(),
+                prefill_calls: Vec::new(),
+                prefill_no_logits_calls: Vec::new(),
             }
+        }
+
+        fn clear_turn_trace(&mut self) {
+            self.ran.clear();
+            self.prefill_calls.clear();
+            self.prefill_no_logits_calls.clear();
         }
     }
 
@@ -1806,6 +1876,23 @@ mod tests {
             self.pos += 1;
             self.ran.push(id);
             Ok(vec![1.0, 0.0, 0.0, 0.0])
+        }
+
+        fn prefill(&mut self, ids: &[i32]) -> Result<Vec<f32>, String> {
+            self.prefill_calls.push(ids.len());
+            let mut last = Vec::new();
+            for &id in ids {
+                last = self.forward_token(id)?;
+            }
+            Ok(last)
+        }
+
+        fn prefill_no_logits(&mut self, ids: &[i32]) -> Result<(), String> {
+            self.prefill_no_logits_calls.push(ids.len());
+            for &id in ids {
+                let _ = self.forward_token(id)?;
+            }
+            Ok(())
         }
 
         fn reset(&mut self) {
@@ -1838,32 +1925,118 @@ mod tests {
     #[test]
     fn checkpointing_model_reuses_prefix_across_thinking_strip_rewind() {
         let mut g = Generator::new(CheckpointModel::new(), greedy(), FakeDecoder, vec![]);
-        // Turn 1: 20 tokens; generator takes a tail-margin checkpoint at 20 - 8 = 12.
-        let turn1: Vec<i32> = (0..20).collect();
+        // Turn 1: 24 tokens meets the default threshold; Pass 1 skips logits for
+        // the 16-token prefix, checkpoints at 16, and Pass 2 prefills the 8-token tail.
+        let turn1: Vec<i32> = (0..24).collect();
         let (_, stats1) = g.run(&turn1, 0, None).unwrap();
-        assert_eq!(stats1.prompt_tokens, 20);
-        assert_eq!(g.model().checkpoints, vec![12]);
+        assert_eq!(stats1.prompt_tokens, 24);
+        assert_eq!(g.model().checkpoints, vec![16]);
+        assert_eq!(g.model().prefill_no_logits_calls, vec![16]);
+        assert_eq!(g.model().prefill_calls, vec![8]);
 
         // Turn 2 strips the last 2 tokens of turn 1 (e.g. `<think>\n`) and adds 5 new tokens.
-        // `common == 18`, `rewind(18)` would fail on recurrent models, `rewind_to(18)` hits 12.
-        g.model_mut().ran.clear();
-        let mut turn2: Vec<i32> = (0..18).collect();
+        // `common == 22`, `rewind(22)` would fail on recurrent models, `rewind_to(22)` hits 16.
+        // The 11-token suffix is below the split threshold so it runs in a single pass.
+        g.model_mut().clear_turn_trace();
+        let mut turn2: Vec<i32> = (0..22).collect();
         turn2.extend_from_slice(&[90, 91, 92, 93, 94]);
         let (out2, stats2) = g.run(&turn2, 0, None).unwrap();
         assert_eq!(out2, turn2);
         assert_eq!(g.model().resets, 0, "must not fall back to full reset");
-        assert_eq!(g.model().rewound_to, vec![12]);
-        assert_eq!(g.model().ran, turn2[12..]);
-        assert_eq!(stats2.prompt_tokens, turn2.len() - 12);
+        assert_eq!(g.model().rewound_to, vec![16]);
+        assert_eq!(g.model().ran, turn2[16..]);
+        assert_eq!(stats2.prompt_tokens, turn2.len() - 16);
+        assert!(g.model().prefill_no_logits_calls.is_empty());
+        assert_eq!(g.model().prefill_calls, vec![turn2.len() - 16]);
+    }
+
+    #[test]
+    fn checkpointing_model_short_prompt_uses_single_prefill_pass() {
+        for len in [9usize, 16, 23] {
+            let mut g = Generator::new(CheckpointModel::new(), greedy(), FakeDecoder, vec![]);
+            let prompt: Vec<i32> = (0..len as i32).collect();
+            let (out, stats) = g.run(&prompt, 0, None).unwrap();
+            assert_eq!(out, prompt);
+            assert_eq!(stats.prompt_tokens, len);
+            assert!(
+                g.model().checkpoints.is_empty(),
+                "prompt of length {len} should not split for a checkpoint"
+            );
+            assert!(g.model().prefill_no_logits_calls.is_empty());
+            assert_eq!(g.model().prefill_calls, vec![len]);
+        }
+    }
+
+    #[test]
+    fn checkpointing_model_disabling_prefix_checkpoint_uses_single_prefill_pass() {
+        let mut g = Generator::new(CheckpointModel::new(), greedy(), FakeDecoder, vec![]);
+        assert!(g.checkpoint_prefix());
+        g.set_checkpoint_prefix(false);
+        assert!(!g.checkpoint_prefix());
+
+        let prompt: Vec<i32> = (0..38).collect();
+        let (out, stats) = g.run(&prompt, 0, None).unwrap();
+        assert_eq!(out, prompt);
+        assert_eq!(stats.prompt_tokens, 38);
+        assert!(g.model().checkpoints.is_empty());
+        assert!(g.model().prefill_no_logits_calls.is_empty());
+        assert_eq!(g.model().prefill_calls, vec![38]);
+
+        // Re-enabling restores checkpointing on subsequent prompts.
+        g.reset();
+        g.model_mut().clear_turn_trace();
+        g.set_checkpoint_prefix(true);
+        let (_, stats2) = g.run(&prompt, 0, None).unwrap();
+        assert_eq!(stats2.prompt_tokens, 38);
+        assert_eq!(g.model().checkpoints, vec![30]);
+        assert_eq!(g.model().prefill_no_logits_calls, vec![30]);
+        assert_eq!(g.model().prefill_calls, vec![8]);
+    }
+
+    #[test]
+    fn checkpointing_model_custom_min_prefix_controls_split_threshold() {
+        let mut g = Generator::new(CheckpointModel::new(), greedy(), FakeDecoder, vec![]);
+        assert_eq!(g.min_checkpoint_prefix(), DEFAULT_MIN_CHECKPOINT_PREFIX);
+        g.set_min_checkpoint_prefix(64);
+        assert_eq!(g.min_checkpoint_prefix(), 64);
+
+        // 38 tokens has a 30-token prefix before the tail margin (< 64), so it runs in one pass.
+        let short_prompt: Vec<i32> = (0..38).collect();
+        let (_, short_stats) = g.run(&short_prompt, 0, None).unwrap();
+        assert_eq!(short_stats.prompt_tokens, 38);
+        assert!(g.model().checkpoints.is_empty());
+        assert!(g.model().prefill_no_logits_calls.is_empty());
+        assert_eq!(g.model().prefill_calls, vec![38]);
+
+        // 72 tokens has a 64-token prefix (>= 64), so it checkpoints at 64 and reuses on turn 2.
+        g.reset();
+        g.model_mut().clear_turn_trace();
+        let long_prompt: Vec<i32> = (0..72).collect();
+        let (_, long_stats) = g.run(&long_prompt, 0, None).unwrap();
+        assert_eq!(long_stats.prompt_tokens, 72);
+        assert_eq!(g.model().checkpoints, vec![64]);
+        assert_eq!(g.model().prefill_no_logits_calls, vec![64]);
+        assert_eq!(g.model().prefill_calls, vec![8]);
+
+        g.model_mut().clear_turn_trace();
+        let mut turn2: Vec<i32> = (0..68).collect();
+        turn2.extend_from_slice(&[200, 201, 202, 203]);
+        let (out2, stats2) = g.run(&turn2, 0, None).unwrap();
+        assert_eq!(out2, turn2);
+        assert_eq!(g.model().rewound_to, vec![64]);
+        assert_eq!(stats2.prompt_tokens, turn2.len() - 64);
+        assert!(g.model().prefill_no_logits_calls.is_empty());
+        assert_eq!(g.model().prefill_calls, vec![turn2.len() - 64]);
     }
 
     #[test]
     fn checkpointing_model_append_only_turn_does_not_rewind() {
         let mut g = Generator::new(CheckpointModel::new(), greedy(), FakeDecoder, vec![]);
-        let turn1: Vec<i32> = (0..20).collect();
+        let turn1: Vec<i32> = (0..24).collect();
         g.run(&turn1, 0, None).unwrap();
+        assert_eq!(g.model().checkpoints, vec![16]);
 
-        g.model_mut().ran.clear();
+        g.model_mut().clear_turn_trace();
         let mut turn2 = turn1.clone();
         turn2.extend_from_slice(&[80, 81, 82]);
         let (out2, stats2) = g.run(&turn2, 0, None).unwrap();
@@ -1871,6 +2044,8 @@ mod tests {
         assert!(g.model().rewound_to.is_empty());
         assert_eq!(g.model().ran, vec![80, 81, 82]);
         assert_eq!(stats2.prompt_tokens, 3);
+        assert!(g.model().prefill_no_logits_calls.is_empty());
+        assert_eq!(g.model().prefill_calls, vec![3]);
     }
 
     #[test]

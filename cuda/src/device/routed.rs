@@ -403,7 +403,8 @@ impl MoeBatchScratch {
         let mut table_shape: Option<(usize, usize, usize, usize)> = None;
         let mut native_shape: Option<(usize, usize, usize, usize)> = None;
         let mut has_device_table = false;
-        let mut max_pool_step = 0usize;
+        let mut arena_spec: Option<(usize, usize)> = None;
+        let mut arena_layers: Vec<(usize, usize)> = Vec::new();
 
         let record_shared = |acc: &mut Option<(usize, usize, bool)>, s: &DeviceSharedFfn| {
             let need_gate = s.output_gate.is_some();
@@ -434,17 +435,15 @@ impl MoeBatchScratch {
                         host_routed_hidden =
                             Some(host_routed_hidden.map_or(host.hidden, |h| h.max(host.hidden)));
                     }
-                    if let Some(pool) = &host.pool {
-                        record_moe(
-                            &mut table_shape,
-                            (
-                                pool.table.experts(),
-                                host.block.top_k,
-                                pool.table.intermediate(),
-                                pool.table.hidden(),
-                            ),
-                        );
-                        max_pool_step = max_pool_step.max(pool.table.prefill_step());
+                    if let Some((experts, top_k, width, hidden, single_expert_bytes)) =
+                        host.arena_stream_info()
+                    {
+                        record_moe(&mut table_shape, (experts, top_k, width, hidden));
+                        arena_spec = Some(match arena_spec {
+                            Some((e, b)) => (e.max(experts), b.max(single_expert_bytes)),
+                            None => (experts, single_expert_bytes),
+                        });
+                        arena_layers.push((experts, single_expert_bytes));
                     }
                 }
                 DeviceFfn::DeviceRouted(routed) => match routed.as_ref() {
@@ -481,6 +480,17 @@ impl MoeBatchScratch {
             scratch.host_routed_out = Some(cuda.alloc_f32(n * hidden)?);
             scratch.host_h2d_event = Some(StreamEvent::new(cuda)?);
         }
+        let mut max_arena_bank_cap = 1usize;
+        if let Some((max_experts, max_single_expert_bytes)) = arena_spec {
+            let bank_bytes =
+                scratch
+                    .table
+                    .ensure_arena(cuda, max_experts, max_single_expert_bytes)?;
+            for &(experts, single_expert_bytes) in &arena_layers {
+                let bank_cap = (bank_bytes / single_expert_bytes.max(1)).clamp(1, experts);
+                max_arena_bank_cap = max_arena_bank_cap.max(bank_cap);
+            }
+        }
         if let Some((experts, top_k, width, hidden)) = table_shape {
             if has_device_table {
                 scratch
@@ -494,7 +504,7 @@ impl MoeBatchScratch {
                     top_k,
                     width,
                     hidden,
-                    max_pool_step.max(1),
+                    max_arena_bank_cap,
                 )?;
             }
         }

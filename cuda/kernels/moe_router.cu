@@ -1,3 +1,5 @@
+#include <climits>
+#include <cstdint>
 #include <cuda_runtime.h>
 #include <float.h>
 #include "pdl.h"
@@ -449,6 +451,196 @@ int mantleCudaMaskResidentWeights(
     int blocks = (totalSlots + 31) / 32;
     mask_resident_weights_kernel<<<static_cast<unsigned>(blocks), 32, 0, stream>>>(
         indices, weights, residentMask, numExperts, totalSlots);
+    return cudaGetLastError();
+}
+
+#define MR_GROUP_THREADS 256
+#define MR_GROUP_WARPS (MR_GROUP_THREADS / 32)
+#define MR_GROUP_MAX_EXPERTS 1024
+
+// Builds the tiled expert-grouping plan on the device without host sync:
+//   plan[0 .. maxTiles)                          : tileExpert (-1 for unused trailing tiles)
+//   plan[maxTiles .. 2 * maxTiles)               : tileOffset
+//   plan[2 * maxTiles .. 3 * maxTiles)           : tileLen
+//   plan[3 * maxTiles .. 3 * maxTiles + S)       : sortedTokens (tok = slot / topK)
+//   plan[3 * maxTiles + S .. 3 * maxTiles + 2*S) : sortedSlots  (slot)
+// where S = nTokens * topK.
+__global__ void build_expert_groups_tiled_kernel(
+    const int* __restrict__ indices,
+    int totalSlots,
+    int topK,
+    int numExperts,
+    int tileM,
+    int maxTiles,
+    int* __restrict__ plan
+) {
+    extern __shared__ int groupSmem[];
+    int* counts = groupSmem;
+    int* rowOff = counts + numExperts;
+    int* tileOff = rowOff + numExperts;
+    int* warpRow = tileOff + numExperts;
+    int* warpTile = warpRow + MR_GROUP_WARPS;
+    int* carryRow = warpTile + MR_GROUP_WARPS;
+    int* carryTile = carryRow + 1;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    for (int e = tid; e < numExperts; e += MR_GROUP_THREADS) {
+        counts[e] = 0;
+    }
+    __syncthreads();
+
+    for (int slot = tid; slot < totalSlots; slot += MR_GROUP_THREADS) {
+        const int eid = indices[slot];
+        if (eid >= 0 && eid < numExperts) {
+            atomicAdd(&counts[eid], 1);
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        carryRow[0] = 0;
+        carryTile[0] = 0;
+    }
+    __syncthreads();
+
+    for (int base = 0; base < numExperts; base += MR_GROUP_THREADS) {
+        const int e = base + tid;
+        const int c = (e < numExperts) ? counts[e] : 0;
+        const int t = (c > 0) ? ((c - 1) / tileM + 1) : 0;
+
+        int rInc = c;
+        int tInc = t;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int rPrev = __shfl_up_sync(0xffffffffu, rInc, off);
+            const int tPrev = __shfl_up_sync(0xffffffffu, tInc, off);
+            if (lane >= off) {
+                rInc += rPrev;
+                tInc += tPrev;
+            }
+        }
+
+        if (lane == 31) {
+            warpRow[warp] = rInc;
+            warpTile[warp] = tInc;
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            int wr = (lane < MR_GROUP_WARPS) ? warpRow[lane] : 0;
+            int wt = (lane < MR_GROUP_WARPS) ? warpTile[lane] : 0;
+#pragma unroll
+            for (int off = 1; off < MR_GROUP_WARPS; off <<= 1) {
+                const int wrPrev = __shfl_up_sync(0xffffffffu, wr, off);
+                const int wtPrev = __shfl_up_sync(0xffffffffu, wt, off);
+                if (lane >= off) {
+                    wr += wrPrev;
+                    wt += wtPrev;
+                }
+            }
+            if (lane < MR_GROUP_WARPS) {
+                warpRow[lane] = wr;
+                warpTile[lane] = wt;
+            }
+        }
+        __syncthreads();
+
+        const int blockRBase = carryRow[0];
+        const int blockTBase = carryTile[0];
+        const int warpRExc = (warp > 0) ? warpRow[warp - 1] : 0;
+        const int warpTExc = (warp > 0) ? warpTile[warp - 1] : 0;
+
+        if (e < numExperts) {
+            rowOff[e] = blockRBase + warpRExc + (rInc - c);
+            tileOff[e] = blockTBase + warpTExc + (tInc - t);
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            carryRow[0] = blockRBase + warpRow[MR_GROUP_WARPS - 1];
+            carryTile[0] = blockTBase + warpTile[MR_GROUP_WARPS - 1];
+        }
+        __syncthreads();
+    }
+
+    const int totalTiles = carryTile[0];
+    int* tileExpert = plan;
+    int* tileOffset = plan + maxTiles;
+    int* tileLen = plan + 2 * maxTiles;
+    int* sortedTokens = plan + 3 * maxTiles;
+    int* sortedSlots = sortedTokens + totalSlots;
+
+    for (int e = tid; e < numExperts; e += MR_GROUP_THREADS) {
+        const int c = counts[e];
+        if (c > 0) {
+            const int rBase = rowOff[e];
+            const int tBase = tileOff[e];
+            const int nTilesE = (c - 1) / tileM + 1;
+            for (int k = 0; k < nTilesE; ++k) {
+                const int tIdx = tBase + k;
+                const int off = k * tileM;
+                const int rem = c - off;
+                tileExpert[tIdx] = e;
+                tileOffset[tIdx] = rBase + off;
+                tileLen[tIdx] = (rem < tileM) ? rem : tileM;
+            }
+        }
+    }
+    for (int t = totalTiles + tid; t < maxTiles; t += MR_GROUP_THREADS) {
+        tileExpert[t] = -1;
+        tileOffset[t] = 0;
+        tileLen[t] = 0;
+    }
+    // All threads finish reading `rowOff[e]` before phase 5 increments it via atomicAdd.
+    __syncthreads();
+
+    for (int slot = tid; slot < totalSlots; slot += MR_GROUP_THREADS) {
+        const int eid = indices[slot];
+        if (eid >= 0 && eid < numExperts) {
+            const int pos = atomicAdd(&rowOff[eid], 1);
+            sortedTokens[pos] = slot / topK;
+            sortedSlots[pos] = slot;
+        }
+    }
+}
+
+int mantleCudaBuildExpertGroupsTiled(
+    const int* indices,
+    int nTokens,
+    int topK,
+    int numExperts,
+    int tileM,
+    int maxTiles,
+    int* plan,
+    cudaStream_t stream
+) {
+    if (nTokens == 0) {
+        return cudaSuccess;
+    }
+    if (nTokens < 0 || topK <= 0 || numExperts <= 0 ||
+        numExperts > MR_GROUP_MAX_EXPERTS || tileM <= 0 ||
+        indices == nullptr || plan == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    const int64_t totalSlots64 =
+        static_cast<int64_t>(nTokens) * static_cast<int64_t>(topK);
+    if (totalSlots64 > INT_MAX) {
+        return cudaErrorInvalidValue;
+    }
+    const int totalSlots = static_cast<int>(totalSlots64);
+    const int activeCap = (numExperts < totalSlots) ? numExperts : totalSlots;
+    const int minMaxTiles = activeCap + (totalSlots - activeCap) / tileM;
+    if (maxTiles < minMaxTiles) {
+        return cudaErrorInvalidValue;
+    }
+    const size_t shInts =
+        static_cast<size_t>(numExperts) * 3 + MR_GROUP_WARPS * 2 + 2;
+    const size_t shBytes = shInts * sizeof(int);
+    build_expert_groups_tiled_kernel<<<1, MR_GROUP_THREADS, shBytes, stream>>>(
+        indices, totalSlots, topK, numExperts, tileM, maxTiles, plan);
     return cudaGetLastError();
 }
 

@@ -1,12 +1,14 @@
 //! Level-table grouped batch routed FFN.
 
 use super::{
-    BatchChunkIo, HostGroupScratch, MOE_BATCH_TILE_M, POOLED_MOE_SCRATCH_HEADROOM, PlanPtrs,
-    RoutedActivation, SMALL_BATCH_DIRECT_MAX, TABLE_MMA_TILE_M, TableExpertLayout,
-    TableExpertMatrix, TableExpertPool, TableGateUpLayout, activate_and_quantize,
-    build_expert_groups_tiled, choose_chunk_cap, choose_pooled_chunk_cap, plan_ptrs,
-    quantize_x_batch, route_batch, routed_table_direct_steps, run_batch_chunks,
-    table_grouped_use_mma, validate_routed_batch_io, validate_routed_shape, weighted_reduce_batch,
+    BatchChunkIo, GPU_EXPERT_GROUP_MAX_EXPERTS, GroupedPlan, HostGroupScratch, MOE_BATCH_TILE_M,
+    POOLED_MOE_SCRATCH_HEADROOM, PlanPtrs, RoutedActivation, SMALL_BATCH_DIRECT_MAX,
+    TABLE_MMA_TILE_M, TableExpertLayout, TableExpertPool, TableGateUpLayout, TableLayoutPtrs,
+    TableMatrixPtrs, TablePrefillArena, activate_and_quantize, build_expert_groups_tiled,
+    build_expert_groups_tiled_gpu, choose_chunk_cap, choose_pooled_chunk_cap,
+    max_expert_group_tiles, plan_ptrs, quantize_x_batch, route_batch, routed_table_direct_steps,
+    run_batch_chunks, table_grouped_use_mma_for_batch, validate_routed_batch_io,
+    validate_routed_shape, weighted_reduce_batch,
 };
 use crate::ffi;
 use crate::host_transfer::StreamTransfer;
@@ -184,7 +186,7 @@ impl BatchChunkIo for TableBatchBufs {
 }
 
 /// Reusable prefill-scoped scratch for [`routed_table_ffn_batch`] and
-/// [`routed_table_ffn_batch_pooled`].
+/// [`routed_table_ffn_batch_arena`].
 ///
 /// Allocates lazily on first use with a bounded temporary VRAM budget and
 /// releases all device memory and pinned staging buffers when dropped, leaving
@@ -194,6 +196,9 @@ pub struct TableRoutedBatchScratch {
     pub(super) bufs: Option<TableBatchBufs>,
     pub(super) host: HostGroupScratch,
     pub(super) transfer: Option<StreamTransfer>,
+    // Declared after `transfer` so `StreamTransfer::drop` drains in-flight H2D
+    // DMA before `TablePrefillArena` frees its device banks.
+    pub(super) arena: Option<TablePrefillArena>,
 }
 
 impl TableRoutedBatchScratch {
@@ -201,6 +206,59 @@ impl TableRoutedBatchScratch {
     /// used to key CUDA graphs so a reallocated scratch never replays stale pointers.
     pub fn bufs_addr(&self) -> usize {
         self.bufs.as_ref().map_or(0, |b| b.logits.address())
+    }
+
+    /// Ensures the shared ping-pong prefill staging arena is allocated and
+    /// large enough for `max_experts` descriptors and `max_single_expert_bytes`
+    /// per bank, returning the per-bank byte capacity.
+    pub(crate) fn ensure_arena(
+        &mut self,
+        cuda: &Cuda,
+        max_experts: usize,
+        max_single_expert_bytes: usize,
+    ) -> Result<usize, CudaError> {
+        let need_recreate = match self.arena.as_ref() {
+            Some(arena) => {
+                if arena.covers(max_experts, max_single_expert_bytes)? {
+                    return Ok(arena.bank_bytes());
+                }
+                !arena.bank_fits(max_single_expert_bytes)?
+            }
+            None => true,
+        };
+        if !need_recreate {
+            let arena = self.arena.as_mut().expect("arena allocated");
+            arena.ensure_capacity(cuda, max_experts, max_single_expert_bytes)?;
+            return Ok(arena.bank_bytes());
+        }
+        // Drain any pending copy or compute events referencing the old arena
+        // banks before freeing them for reallocation.
+        if let Some(transfer) = self.transfer.as_mut() {
+            for bank in 0..2 {
+                if transfer.h2d_pending[bank] {
+                    transfer.h2d_done[bank].synchronize()?;
+                    transfer.h2d_pending[bank] = false;
+                }
+                if transfer.compute_pending[bank] {
+                    transfer.compute_done[bank].synchronize()?;
+                    transfer.compute_pending[bank] = false;
+                }
+            }
+        }
+        let target_experts = self
+            .arena
+            .as_ref()
+            .map_or(max_experts, |a| a.desc_cap_experts().max(max_experts));
+        self.arena = None;
+        let arena = TablePrefillArena::new(cuda, target_experts, max_single_expert_bytes)?;
+        let bank_bytes = arena.bank_bytes();
+        self.arena = Some(arena);
+        Ok(bank_bytes)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_arena_for_test(&mut self, arena: TablePrefillArena) {
+        self.arena = Some(arena);
     }
 
     pub(crate) fn direct_cap(
@@ -318,13 +376,13 @@ impl TableRoutedBatchScratch {
 }
 
 /// Launches the expert-grouped gate/up projection for either separate or
-/// stacked level-table layouts, returning the paired `down` matrix and the
+/// stacked level-table layouts, returning the paired `down` pointers and the
 /// row layout written into `gate_out`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn launch_table_grouped_gate_up<'a>(
+pub(super) fn launch_table_grouped_gate_up(
     cuda: &Cuda,
     op: &'static str,
-    experts_layout: &'a TableExpertLayout,
+    experts_layout: TableLayoutPtrs,
     ptrs: &PlanPtrs,
     xq: *const i8,
     xs: *const f32,
@@ -335,10 +393,10 @@ pub(super) fn launch_table_grouped_gate_up<'a>(
     hidden_c: i32,
     x_bpr_c: i32,
     use_mma: bool,
-) -> Result<(&'a TableExpertMatrix, TableGateUpLayout), CudaError> {
+) -> Result<(TableMatrixPtrs, TableGateUpLayout), CudaError> {
     let gu_hint = experts_layout.gate_up_format_hint();
     match experts_layout {
-        TableExpertLayout::Separate { gate, up, down } => {
+        TableLayoutPtrs::Separate { gate, up, down } => {
             let rows_c = dim(op, "intermediate", width)?;
             // SAFETY: descriptors cover `[experts, width, hidden]`, `ptrs`
             // hold validated tiles, and `gate_out` holds `n * top_k * 2 * width`
@@ -347,12 +405,12 @@ pub(super) fn launch_table_grouped_gate_up<'a>(
                 unsafe {
                     if use_mma {
                         ffi::mantleCudaMoeTableGroupedMma(
-                            gate.q.u8_const(op)?,
-                            gate.scales.u16_const(op)?,
-                            gate.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
-                            up.q.u8_const(op)?,
-                            up.scales.u16_const(op)?,
-                            up.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                            gate.q,
+                            gate.scales,
+                            gate.desc,
+                            up.q,
+                            up.scales,
+                            up.desc,
                             ptrs.tile_expert,
                             ptrs.tile_offset,
                             ptrs.tile_len,
@@ -371,12 +429,12 @@ pub(super) fn launch_table_grouped_gate_up<'a>(
                         )
                     } else {
                         ffi::mantleCudaMoeTableGroupedDp4a(
-                            gate.q.u8_const(op)?,
-                            gate.scales.u16_const(op)?,
-                            gate.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
-                            up.q.u8_const(op)?,
-                            up.scales.u16_const(op)?,
-                            up.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                            gate.q,
+                            gate.scales,
+                            gate.desc,
+                            up.q,
+                            up.scales,
+                            up.desc,
                             ptrs.tile_expert,
                             ptrs.tile_offset,
                             ptrs.tile_len,
@@ -398,7 +456,7 @@ pub(super) fn launch_table_grouped_gate_up<'a>(
             )?;
             Ok((down, TableGateUpLayout::Halves))
         }
-        TableExpertLayout::Stacked {
+        TableLayoutPtrs::Stacked {
             gate_up,
             down,
             layout,
@@ -411,12 +469,9 @@ pub(super) fn launch_table_grouped_gate_up<'a>(
                 unsafe {
                     if use_mma {
                         ffi::mantleCudaMoeTableGroupedMma(
-                            gate_up.q.u8_const(op)?,
-                            gate_up.scales.u16_const(op)?,
-                            gate_up
-                                .desc
-                                .u8_const(op)?
-                                .cast::<ffi::QuantTableExpertDesc>(),
+                            gate_up.q,
+                            gate_up.scales,
+                            gate_up.desc,
                             std::ptr::null(),
                             std::ptr::null(),
                             std::ptr::null(),
@@ -438,12 +493,9 @@ pub(super) fn launch_table_grouped_gate_up<'a>(
                         )
                     } else {
                         ffi::mantleCudaMoeTableGroupedDp4a(
-                            gate_up.q.u8_const(op)?,
-                            gate_up.scales.u16_const(op)?,
-                            gate_up
-                                .desc
-                                .u8_const(op)?
-                                .cast::<ffi::QuantTableExpertDesc>(),
+                            gate_up.q,
+                            gate_up.scales,
+                            gate_up.desc,
                             std::ptr::null(),
                             std::ptr::null(),
                             std::ptr::null(),
@@ -466,7 +518,7 @@ pub(super) fn launch_table_grouped_gate_up<'a>(
                 },
                 op,
             )?;
-            Ok((down, *layout))
+            Ok((down, layout))
         }
     }
 }
@@ -475,7 +527,7 @@ pub(super) fn launch_table_grouped_gate_up<'a>(
 pub(super) fn launch_table_grouped_down(
     cuda: &Cuda,
     op: &'static str,
-    down: &TableExpertMatrix,
+    down: TableMatrixPtrs,
     ptrs: &PlanPtrs,
     act_xq: *const i8,
     act_xs: *const f32,
@@ -493,9 +545,9 @@ pub(super) fn launch_table_grouped_down(
         unsafe {
             if use_mma {
                 ffi::mantleCudaMoeTableGroupedMma(
-                    down.q.u8_const(op)?,
-                    down.scales.u16_const(op)?,
-                    down.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                    down.q,
+                    down.scales,
+                    down.desc,
                     std::ptr::null(),
                     std::ptr::null(),
                     std::ptr::null(),
@@ -512,14 +564,14 @@ pub(super) fn launch_table_grouped_down(
                     experts_c,
                     width_c,
                     act_bpr_c,
-                    down.format_hint(),
+                    down.format_hint,
                     cuda.stream,
                 )
             } else {
                 ffi::mantleCudaMoeTableGroupedDp4a(
-                    down.q.u8_const(op)?,
-                    down.scales.u16_const(op)?,
-                    down.desc.u8_const(op)?.cast::<ffi::QuantTableExpertDesc>(),
+                    down.q,
+                    down.scales,
+                    down.desc,
                     std::ptr::null(),
                     std::ptr::null(),
                     std::ptr::null(),
@@ -622,18 +674,42 @@ pub(super) fn routed_table_chunk(
         );
     }
 
-    let use_mma = table_grouped_use_mma(cuda, experts_layout, width, hidden);
+    let use_mma =
+        table_grouped_use_mma_for_batch(cuda, experts_layout, width, hidden, n, top_k, experts);
     let tile_m = if use_mma {
         TABLE_MMA_TILE_M
     } else {
         MOE_BATCH_TILE_M
     };
-    host.indices.resize(n * top_k, 0);
-    bufs.indices.download_i32_prefix(cuda, &mut host.indices)?;
-    let grouped = build_expert_groups_tiled(host, n, top_k, experts, tile_m);
+    let max_tiles = max_expert_group_tiles(n, top_k, experts, tile_m);
+    let grouped = if experts <= GPU_EXPERT_GROUP_MAX_EXPERTS && max_tiles > 0 && max_tiles <= 65535
+    {
+        build_expert_groups_tiled_gpu(
+            cuda,
+            &bufs.indices,
+            &mut bufs.plan,
+            n,
+            top_k,
+            experts,
+            tile_m,
+            max_tiles,
+            OP,
+        )?;
+        GroupedPlan {
+            num_tiles: max_tiles,
+            total_active: n * top_k,
+        }
+    } else {
+        host.indices.resize(n * top_k, 0);
+        bufs.indices.download_i32_prefix(cuda, &mut host.indices)?;
+        let grouped = build_expert_groups_tiled(host, n, top_k, experts, tile_m);
+        if grouped.num_tiles > 0 {
+            bufs.plan.upload_i32_prefix(cuda, &host.plan)?;
+        }
+        grouped
+    };
 
     if grouped.num_tiles > 0 {
-        bufs.plan.upload_i32_prefix(cuda, &host.plan)?;
         quantize_x_batch(
             cuda,
             gu_rht64,
@@ -662,10 +738,11 @@ pub(super) fn routed_table_chunk(
         let x_xs_ptr = bufs.x_xs.f32_const(OP)?;
         let gu_out_ptr = bufs.gate_up.f32_ptr(OP)?;
 
+        let layout_ptrs = experts_layout.as_ptrs(OP)?;
         let (down, gu_layout) = launch_table_grouped_gate_up(
             cuda,
             OP,
-            experts_layout,
+            layout_ptrs,
             &ptrs,
             x_xq_ptr,
             x_xs_ptr,
@@ -685,7 +762,16 @@ pub(super) fn routed_table_chunk(
         let act_xq = bufs.act_xq.i8_ptr(OP)?;
         let act_xs = bufs.act_xs.f32_ptr(OP)?;
         activate_and_quantize(
-            cuda, OP, down, gate_out, act_xq, act_xs, width_c, act_bpr_c, active_c, gu_layout,
+            cuda,
+            OP,
+            down.wants_rht64,
+            gate_out,
+            act_xq,
+            act_xs,
+            width_c,
+            act_bpr_c,
+            active_c,
+            gu_layout,
             activation,
         )?;
 
@@ -968,4 +1054,286 @@ pub fn routed_table_ffn_batch_masked(
         accumulate,
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::TableExpertMatrix;
+    use super::*;
+    use mantle_engine::model::Mat;
+
+    fn make_table_mat(rows: usize, cols: usize, seed: usize, tq: bool) -> Mat {
+        let values: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i + 1) * (seed * 17 + 3)) % 97) as f32 * 0.03 - 1.4)
+            .collect();
+        let (dtype, payload) = if tq {
+            mcf::encode_tq_tensor(&values, rows, cols, 64).expect("encode tq")
+        } else {
+            mcf::encode_nq_tensor(&values, rows, cols, 32).expect("encode nq4")
+        };
+        Mat::from_owned_raw(rows, cols, dtype, payload).expect("table mat")
+    }
+
+    #[test]
+    fn routed_table_ffn_batch_gpu_grouping_bit_exact_with_cpu_plan() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("skip: no CUDA device");
+            return;
+        };
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let blas = Blas::new(&cuda).expect("cublas");
+
+        for &(label, n, experts, top_k, hidden, width, separate, accumulate) in &[
+            (
+                "stacked nq4 inkling-like low-m dp4a",
+                30usize,
+                128usize,
+                8usize,
+                64usize,
+                64usize,
+                false,
+                false,
+            ),
+            ("stacked nq4 dense mma", 32, 8, 4, 64, 64, false, false),
+            ("separate mixed dp4a ragged", 20, 12, 4, 70, 40, true, true),
+        ] {
+            let router: Vec<f32> = (0..experts * hidden)
+                .map(|i| ((i % 29) as f32 * 0.05 - 0.7).sin() * 0.3)
+                .collect();
+            let xs: Vec<f32> = (0..n * hidden)
+                .map(|i| {
+                    let tok = i / hidden;
+                    let col = i % hidden;
+                    (((tok * 7 + col * 3 + 1) % 31) as f32 * 0.09 - 1.35).sin() * 0.75
+                })
+                .collect();
+            let pre: Vec<f32> = (0..n * hidden)
+                .map(|i| ((i % 23) as f32) * 0.02 - 0.2)
+                .collect();
+
+            let layout = if separate {
+                let gates: Vec<Mat> = (0..experts)
+                    .map(|e| make_table_mat(width, hidden, e + 1, e % 3 == 0))
+                    .collect();
+                let ups: Vec<Mat> = (0..experts)
+                    .map(|e| make_table_mat(width, hidden, e + 31, false))
+                    .collect();
+                let downs: Vec<Mat> = (0..experts)
+                    .map(|e| make_table_mat(hidden, width, e + 61, e % 2 == 1))
+                    .collect();
+                let g_refs: Vec<&Mat> = gates.iter().collect();
+                let u_refs: Vec<&Mat> = ups.iter().collect();
+                let d_refs: Vec<&Mat> = downs.iter().collect();
+                TableExpertLayout::Separate {
+                    gate: TableExpertMatrix::from_separate(&cuda, &g_refs).expect("gate"),
+                    up: TableExpertMatrix::from_separate(&cuda, &u_refs).expect("up"),
+                    down: TableExpertMatrix::from_separate(&cuda, &d_refs).expect("down"),
+                }
+            } else {
+                let gate_up = make_table_mat(experts * 2 * width, hidden, 11, false);
+                let down = make_table_mat(experts * hidden, width, 23, false);
+                TableExpertLayout::Stacked {
+                    gate_up: TableExpertMatrix::from_stacked(&cuda, &gate_up, experts, 2 * width)
+                        .expect("stacked gate_up"),
+                    down: TableExpertMatrix::from_stacked(&cuda, &down, experts, hidden)
+                        .expect("stacked down"),
+                    layout: TableGateUpLayout::Interleaved,
+                }
+            };
+
+            let d_router = cuda.alloc_from(&router).expect("router");
+            let d_xs = cuda.alloc_from(&xs).expect("xs");
+            let mut d_gpu_out = if accumulate {
+                cuda.alloc_from(&pre).expect("pre")
+            } else {
+                cuda.alloc_from(&vec![999.0f32; n * hidden]).expect("dirty")
+            };
+            let mut scratch = TableRoutedBatchScratch::default();
+            routed_table_ffn_batch(
+                &cuda,
+                &blas,
+                &d_xs,
+                &d_router,
+                None,
+                0,
+                &layout,
+                top_k,
+                1.0,
+                1e-6,
+                RouterScore::ExactSigmoid,
+                RoutedActivation::Silu,
+                &mut scratch,
+                &mut d_gpu_out,
+                n,
+                accumulate,
+            )
+            .expect("gpu grouped batch");
+            let mut got = vec![0.0f32; n * hidden];
+            d_gpu_out.download(&cuda, &mut got).expect("dl gpu");
+
+            // Reference: run the exact same grouped kernels using a CPU-built plan.
+            let mut d_cpu_out = if accumulate {
+                cuda.alloc_from(&pre).expect("pre cpu")
+            } else {
+                cuda.alloc_from(&vec![-777.0f32; n * hidden])
+                    .expect("dirty cpu")
+            };
+            let mut ref_scratch = TableRoutedBatchScratch::default();
+            ref_scratch
+                .ensure(&cuda, n, experts, top_k, width, hidden)
+                .expect("ensure ref");
+            let bufs = ref_scratch.bufs.as_mut().expect("ref bufs allocated");
+            let host = &mut ref_scratch.host;
+            let x_bpr = hidden.div_ceil(32);
+            let act_bpr = width.div_ceil(32);
+            route_batch(
+                &cuda,
+                &blas,
+                &d_router,
+                None,
+                0,
+                &d_xs,
+                n,
+                experts,
+                hidden,
+                top_k,
+                1.0,
+                1e-6,
+                RouterScore::ExactSigmoid,
+                &mut bufs.logits,
+                &mut bufs.x_bf16,
+                &mut bufs.indices,
+                &mut bufs.weights,
+            )
+            .expect("route ref");
+            let use_mma =
+                table_grouped_use_mma_for_batch(&cuda, &layout, width, hidden, n, top_k, experts);
+            if n * top_k < experts * 4 {
+                assert!(
+                    !use_mma,
+                    "{label}: low-occupancy batch must select DP4A over MMA"
+                );
+            } else if !separate && crate::quant_batch_mma_supported(&cuda) {
+                assert!(
+                    use_mma,
+                    "{label}: high-occupancy aligned batch should select MMA on sm_80+"
+                );
+            }
+            let tile_m = if use_mma {
+                TABLE_MMA_TILE_M
+            } else {
+                MOE_BATCH_TILE_M
+            };
+            host.indices.resize(n * top_k, 0);
+            bufs.indices
+                .download_i32_prefix(&cuda, &mut host.indices)
+                .expect("dl idx ref");
+            let grouped = build_expert_groups_tiled(host, n, top_k, experts, tile_m);
+            bufs.plan
+                .upload_i32_prefix(&cuda, &host.plan)
+                .expect("ul plan ref");
+            quantize_x_batch(
+                &cuda,
+                layout.gate_up_wants_rht64(),
+                &mut bufs.x_xq,
+                &mut bufs.x_xs,
+                &d_xs,
+                n,
+                hidden,
+                x_bpr,
+            )
+            .expect("quant x ref");
+            let ptrs = plan_ptrs(
+                &bufs.plan,
+                grouped,
+                0,
+                grouped.num_tiles,
+                0,
+                grouped.total_active,
+                label,
+            )
+            .expect("plan ptrs ref");
+            let layout_ptrs = layout.as_ptrs(label).expect("layout ptrs");
+            let (down, gu_layout) = launch_table_grouped_gate_up(
+                &cuda,
+                label,
+                layout_ptrs,
+                &ptrs,
+                bufs.x_xq.i8_const(label).expect("xq"),
+                bufs.x_xs.f32_const(label).expect("xs"),
+                bufs.gate_up.f32_ptr(label).expect("gu"),
+                width,
+                grouped.num_tiles as i32,
+                experts as i32,
+                hidden as i32,
+                x_bpr as i32,
+                use_mma,
+            )
+            .expect("gate_up ref");
+            activate_and_quantize(
+                &cuda,
+                label,
+                down.wants_rht64,
+                bufs.gate_up.f32_const(label).expect("gu const"),
+                bufs.act_xq.i8_ptr(label).expect("act_xq"),
+                bufs.act_xs.f32_ptr(label).expect("act_xs"),
+                width as i32,
+                act_bpr as i32,
+                grouped.total_active as i32,
+                gu_layout,
+                RoutedActivation::Silu,
+            )
+            .expect("act ref");
+            launch_table_grouped_down(
+                &cuda,
+                label,
+                down,
+                &ptrs,
+                bufs.act_xq.i8_const(label).expect("act_xq const"),
+                bufs.act_xs.f32_const(label).expect("act_xs const"),
+                bufs.expert_out.f32_ptr(label).expect("expert_out"),
+                hidden as i32,
+                grouped.num_tiles as i32,
+                experts as i32,
+                width as i32,
+                act_bpr as i32,
+                use_mma,
+            )
+            .expect("down ref");
+            weighted_reduce_batch(
+                &cuda,
+                &mut d_cpu_out,
+                &bufs.expert_out,
+                Some(&bufs.indices),
+                &bufs.weights,
+                n,
+                top_k,
+                experts,
+                hidden,
+                accumulate,
+            )
+            .expect("reduce ref");
+            let mut want = vec![0.0f32; n * hidden];
+            d_cpu_out.download(&cuda, &mut want).expect("dl cpu");
+
+            let mut max_abs = 0.0f32;
+            for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                max_abs = max_abs.max(g.abs());
+                assert_eq!(
+                    g.to_bits(),
+                    w.to_bits(),
+                    "{label}: bit mismatch at idx {i}: gpu={g} ({:#010x}) cpu={w} ({:#010x})",
+                    g.to_bits(),
+                    w.to_bits()
+                );
+            }
+            assert!(max_abs > 1e-3, "{label}: output unexpectedly near zero");
+            let row0 = &got[0..hidden];
+            let row1 = &got[hidden..2 * hidden];
+            assert_ne!(
+                row0, row1,
+                "{label}: distinct tokens produced identical rows"
+            );
+        }
+    }
 }
