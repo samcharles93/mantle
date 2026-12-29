@@ -1,0 +1,113 @@
+{
+  "architectures": [
+    "Qwen4DSpine2DraftModel"
+  ],
+  "model_type": "qwen3",
+  "base_model_name_or_path": "tiny-target-qwen4",
+  "hidden_size": 128,
+  "vocab_size": 256,
+  "draft_vocab_size": 256,
+  "max_position_embeddings": 256,
+  "initializer_range": 0.02,
+  "num_hidden_layers": 3,
+  "intermediate_size": 256,
+  "hidden_act": "silu",
+  "rms_norm_eps": 1e-05,
+  "tie_word_embeddings": false,
+  "has_embed_tokens": false,
+  "num_attention_heads": 4,
+  "num_key_value_heads": 1,
+  "head_dim": 64,
+  "rope_theta": 250000.0,
+  "partial_rotary_factor": 0.25,
+  "rope_scaling": {
+    "rope_theta": 250000.0,
+    "partial_rotary_factor": 0.25,
+    "rope_type": "default"
+  },
+  "rope_parameters": {
+    "rope_theta": 250000.0,
+    "partial_rotary_factor": 0.25,
+    "rope_type": "default"
+  },
+  "is_causal": true,
+  "block_size": 8,
+  "num_proposals": 7,
+  "torch_dtype": "bfloat16",
+  "dtype": "bfloat16",
+  "dflash_config": {
+    "block_size": 8,
+    "target_layer_ids": [
+      0,
+      1
+    ],
+    "num_target_layers": 4,
+    "mask_token_id": 255,
+    "mask_token": "<|MASK|>",
+    "attention_mode": "gqa",
+    "conv_kernel_size": 2,
+    "conv_group_size": 16,
+    "zero_draft_kv": true
+  },
+  "dspine2_config": {
+    "version": 2,
+    "block_size": 8,
+    "num_proposals": 7,
+    "target_layer_ids": [
+      0,
+      1
+    ],
+    "qsa_target_layers": [
+      1,
+      2,
+      2
+    ],
+    "qsa_head_dim": 64,
+    "qsa_rotary_dim": 16,
+    "qsa_num_heads": 4,
+    "qsa_num_kv_heads": 1,
+    "qsa_use_qo_adapter": true,
+    "lexval_layers": [],
+    "use_sublayer_conv": true,
+    "conv_kernel_size": 2,
+    "conv_group_size": 16,
+    "aux_fusion_rank": 32,
+    "ctx_slot_rank": 32,
+    "use_per_layer_ctx_inject": true,
+    "enable_clsm_gdn": true,
+    "gdn_layer_map": [
+      null,
+      2,
+      2
+    ],
+    "gdn_modes": [
+      "none",
+      "readonly",
+      "inblock_wy"
+    ],
+    "gdn_use_conv_silu": true,
+    "clsm_gate_mode": "static",
+    "clsm_gate_base_init": 0.15,
+    "enable_qsp_bridge": true,
+    "qsp_core_k": 64,
+    "qsp_top_m": 16,
+    "qsp_inject_pos": "pre_mlp",
+    "qsp_hop_layers": [
+      1,
+      2
+    ],
+    "qsp_translator_rank": 32,
+    "qsp_spine_dim": 128,
+    "qsp_num_heads": 8,
+    "qsp_minimal_spine": true,
+    "tail_mode": "causal_dual",
+    "tail_intermediate_size": 256,
+    "tail_num_heads": 4,
+    "tail_use_self_attn": false,
+    "tail_use_lm_head_emb": false,
+    "k_sel": 6,
+    "w_loc": 4,
+    "pass1_topk_cand": 32,
+    "use_fp8_weights": false
+  }
+}

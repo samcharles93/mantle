@@ -257,6 +257,15 @@ pub(crate) struct ServeArgs {
     )]
     pub draft_verify_rollback: crate::DraftVerifyRollbackArg,
 
+    /// Where DFlash 2 selector codebooks are placed on CUDA (`auto`, `host`, or `device`)
+    #[arg(
+        long = "draft-codebook-placement",
+        value_enum,
+        default_value_t = crate::DraftCodebookPlacementArg::Auto,
+        help_heading = "Performance"
+    )]
+    pub draft_codebook_placement: crate::DraftCodebookPlacementArg,
+
     /// Draft up to N tokens by copying from earlier context (0 disables)
     ///
     /// Faster when replies repeat earlier context, such as code edits.
@@ -527,8 +536,22 @@ fn validate_args(args: &ServeArgs) -> Result<(), String> {
     if args.mtp_steps == Some(0) {
         return Err("--mtp-steps must be at least 1".to_string());
     }
-    if args.draft_model.is_some() && !matches!(args.backend.as_str(), "auto" | "cpu") {
-        return Err("--draft-model runs on the CPU backend only".to_string());
+    if let Some(draft) = &args.draft_model {
+        match crate::inspect_draft_model_kind(draft)? {
+            crate::DraftModelKind::DSpark => {
+                if !matches!(args.backend.as_str(), "auto" | "cpu") {
+                    return Err("--draft-model runs on the CPU backend only".to_string());
+                }
+            }
+            crate::DraftModelKind::Sidecar(_) => {
+                if !matches!(args.backend.as_str(), "auto" | "cuda") {
+                    return Err(format!(
+                        "sidecar --draft-model requires CUDA, not --backend {}",
+                        args.backend
+                    ));
+                }
+            }
+        }
     }
     if let Some(dir) = &args.lookup_index {
         if args.lookup == 0 {
@@ -606,6 +629,7 @@ pub(crate) fn run(
         draft_model: args.draft_model.clone(),
         draft_tokens: args.draft_tokens,
         draft_confidence: args.draft_confidence,
+        draft_codebook_placement: args.draft_codebook_placement,
         lookup: args.lookup,
         lookup_index: args.lookup_index.clone(),
         prefix_cache_tokens: args.prefix_cache_tokens,
@@ -627,6 +651,7 @@ pub(crate) fn run(
         draft_model: None,
         draft_tokens: 0,
         draft_confidence: 0.0,
+        draft_codebook_placement: crate::DraftCodebookPlacementArg::Auto,
         lookup: 0,
         lookup_index: None,
         prefix_cache_tokens: 0,
@@ -861,6 +886,7 @@ mod tests {
                 draft_model: None,
                 draft_tokens: 0,
                 draft_confidence: 0.0,
+                draft_codebook_placement: crate::DraftCodebookPlacementArg::Auto,
                 lookup: 0,
                 lookup_index: None,
                 prefix_cache_tokens: 0,
@@ -2591,11 +2617,25 @@ mod tests {
         assert_eq!(mtp_args.mtp_steps, Some(4));
         validate_args(&mtp_args).expect("--mtp with --mtp-steps is valid");
 
+        let write_stub = |name: &str, hf_json: &[u8]| -> PathBuf {
+            let dir =
+                std::env::temp_dir().join(format!("mantle-serve-draft-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let path = dir.join(name);
+            let mut w = mcf::Writer::new(std::io::Cursor::new(Vec::new())).expect("writer");
+            w.write_section(mcf::SectionType::HF_CONFIG_JSON, 1, hf_json)
+                .expect("cfg");
+            w.finalise().expect("finalise");
+            std::fs::write(&path, w.into_inner().into_inner()).expect("write");
+            path
+        };
+        let dspark = write_stub("dspark.mcf", br#"{"architectures":["Qwen3DSparkModel"]}"#);
+        let dspark_str = dspark.to_str().expect("utf8");
         let parsed = crate::Cli::try_parse_from([
             "mantle",
             "serve",
             "--draft-model",
-            "draft.mcf",
+            dspark_str,
             "--draft-tokens",
             "6",
             "--draft-confidence",
@@ -2605,10 +2645,7 @@ mod tests {
         let Some(crate::Commands::Serve(draft_args)) = parsed.command else {
             panic!("expected serve command");
         };
-        assert_eq!(
-            draft_args.draft_model.as_deref(),
-            Some(Path::new("draft.mcf"))
-        );
+        assert_eq!(draft_args.draft_model.as_deref(), Some(dspark.as_path()));
         assert_eq!(draft_args.draft_tokens, 6);
         assert!((draft_args.draft_confidence - 0.4).abs() < 1e-9);
         validate_args(&draft_args).expect("--draft-model with auto backend is valid");
@@ -2619,14 +2656,30 @@ mod tests {
             "--backend",
             "cuda",
             "--draft-model",
-            "draft.mcf",
+            dspark_str,
         ])
         .expect("parse --backend cuda --draft-model");
         let Some(crate::Commands::Serve(cuda_draft)) = parsed.command else {
             panic!("expected serve command");
         };
-        let err = validate_args(&cuda_draft).expect_err("draft-model on cuda must fail");
+        let err = validate_args(&cuda_draft).expect_err("DSpark draft-model on cuda must fail");
         assert!(err.contains("CPU backend only"), "{err}");
+
+        let dflash = write_stub("dflash2.mcf", br#"{"architectures":["DFlash2DraftModel"]}"#);
+        let dflash_str = dflash.to_str().expect("utf8");
+        let parsed = crate::Cli::try_parse_from([
+            "mantle",
+            "serve",
+            "--backend",
+            "cuda",
+            "--draft-model",
+            dflash_str,
+        ])
+        .expect("parse --backend cuda sidecar --draft-model");
+        let Some(crate::Commands::Serve(cuda_sidecar)) = parsed.command else {
+            panic!("expected serve command");
+        };
+        validate_args(&cuda_sidecar).expect("sidecar --draft-model on cuda must pass validation");
 
         let parsed = crate::Cli::try_parse_from(["mantle", "serve", "--mtp-steps", "3"])
             .expect("parse --mtp-steps alone");

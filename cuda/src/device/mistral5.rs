@@ -527,36 +527,43 @@ pub(super) fn planned_mistral5_kv_rounded(
             .map(|v| (v / granule) * granule)
             .ok_or_else(overflow)
     };
+    let kv_pair_bytes = |rows: usize, stride: usize| -> Result<usize, DeviceError> {
+        let elems = rows.checked_mul(stride).ok_or_else(overflow)?;
+        match kv_type {
+            DeviceKvType::F16 => round(elems.checked_mul(2).ok_or_else(overflow)?)?
+                .checked_mul(2)
+                .ok_or_else(overflow),
+            DeviceKvType::Q8 => {
+                let bpr = stride / 32;
+                let data = round(elems)?;
+                let scales = round(rows.checked_mul(bpr * 4).ok_or_else(overflow)?)?;
+                data.checked_add(scales)
+                    .and_then(|v| v.checked_mul(2))
+                    .ok_or_else(overflow)
+            }
+            DeviceKvType::Fp4 => {
+                let data = round(rows.checked_mul(stride / 2).ok_or_else(overflow)?)?;
+                let scales = round(rows.checked_mul(stride / 16).ok_or_else(overflow)?)?;
+                data.checked_add(scales)
+                    .and_then(|v| v.checked_mul(2))
+                    .ok_or_else(overflow)
+            }
+        }
+    };
     let mut total = 0usize;
+    let mut max_dsa_topk = 0usize;
+    let mut max_kv_stride = 0usize;
     for (index, layer) in instance.layers.iter().enumerate() {
         if layer.gdp.is_some() {
             continue;
         }
         let kv_stride = layer.head_kv * layer.head_dim;
-        let elems = context.checked_mul(kv_stride).ok_or_else(overflow)?;
-        let pair_bytes = match kv_type {
-            DeviceKvType::F16 => round(elems.checked_mul(2).ok_or_else(overflow)?)?
-                .checked_mul(2)
-                .ok_or_else(overflow)?,
-            DeviceKvType::Q8 => {
-                let bpr = kv_stride / 32;
-                let data = round(elems)?;
-                let scales = round(context.checked_mul(bpr * 4).ok_or_else(overflow)?)?;
-                data.checked_add(scales)
-                    .and_then(|v| v.checked_mul(2))
-                    .ok_or_else(overflow)?
-            }
-            DeviceKvType::Fp4 => {
-                let data = round(context.checked_mul(kv_stride / 2).ok_or_else(overflow)?)?;
-                let scales = round(context.checked_mul(kv_stride / 16).ok_or_else(overflow)?)?;
-                data.checked_add(scales)
-                    .and_then(|v| v.checked_mul(2))
-                    .ok_or_else(overflow)?
-            }
-        };
+        max_kv_stride = max_kv_stride.max(kv_stride);
+        let pair_bytes = kv_pair_bytes(context, kv_stride)?;
         total = total.checked_add(pair_bytes).ok_or_else(overflow)?;
         let m5 = mistral5_layer(layer, index)?;
         if let DsaIndexerMode::Full(idx) = &m5.dsa_indexer {
+            max_dsa_topk = max_dsa_topk.max(idx.topk);
             let key_bytes = round(context.checked_mul(idx.head_dim * 4).ok_or_else(overflow)?)?;
             let sel_bytes = round(idx.topk.checked_mul(4).ok_or_else(overflow)?)?;
             let pk_bytes = round(context.checked_mul(8).ok_or_else(overflow)?)?;
@@ -566,6 +573,11 @@ pub(super) fn planned_mistral5_kv_rounded(
                 .and_then(|v| v.checked_add(pk_bytes))
                 .ok_or_else(overflow)?;
         }
+    }
+    if max_dsa_topk > 0 && max_kv_stride > 0 {
+        total = total
+            .checked_add(kv_pair_bytes(max_dsa_topk, max_kv_stride)?)
+            .ok_or_else(overflow)?;
     }
     Ok(total)
 }
@@ -1345,6 +1357,34 @@ pub(super) struct DeviceMistral5 {
     dsa_gathered_kv: Option<DeviceKvStorage>,
 }
 
+impl DeviceMistral5 {
+    pub(super) fn kv_byte_len(&self) -> usize {
+        let layer_bytes: usize = self
+            .layers
+            .iter()
+            .map(|layer| match &layer.mixer {
+                DeviceMixer::Gdp(_) => 0,
+                DeviceMixer::FullAttn(attn) => {
+                    let dsa_bytes = match &attn.dsa {
+                        DeviceDsaMode::Full(idx) => {
+                            idx.key_cache.byte_len()
+                                + idx.selected_indices.byte_len()
+                                + idx.packed_keys.byte_len()
+                        }
+                        DeviceDsaMode::None | DeviceDsaMode::Shared { .. } => 0,
+                    };
+                    attn.kv.byte_len() + dsa_bytes
+                }
+            })
+            .sum();
+        layer_bytes
+            + self
+                .dsa_gathered_kv
+                .as_ref()
+                .map_or(0, super::kv_cache::kv_storage_byte_len)
+    }
+}
+
 /// Per-sequence Mistral 5 KV, DSA key cache, and GDP recurrent state.
 pub(super) struct DeviceMistral5SeqState {
     context: usize,
@@ -1436,21 +1476,6 @@ impl DeviceMistral5SeqState {
 }
 
 impl DeviceMistral5 {
-    pub(super) fn kv_byte_len(&self) -> usize {
-        let mut total = 0usize;
-        for l in &self.layers {
-            if let DeviceMixer::FullAttn(attn) = &l.mixer {
-                total += attn.kv.byte_len();
-                if let DeviceDsaMode::Full(idx) = &attn.dsa {
-                    total += idx.key_cache.byte_len()
-                        + idx.selected_indices.byte_len()
-                        + idx.packed_keys.byte_len();
-                }
-            }
-        }
-        total
-    }
-
     pub(super) fn layer_count(&self) -> usize {
         self.layers.len()
     }

@@ -1,6 +1,7 @@
 //! The single-token decoder layer loop, its FFN paths and the matvec dispatch.
 
 use super::*;
+use crate::{repeat_streams, stream_write_back_rows};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_decoder_layers_inner(
@@ -33,11 +34,40 @@ pub(super) fn run_decoder_layers_inner(
     prepared_ngram: bool,
     mut taps: Option<&mut Vec<Vec<f32>>>,
     skip_head: bool,
+    mut sidecar_capture: Option<&mut SidecarCapture>,
 ) -> Result<bool, DeviceError> {
     if let Some(sc) = specache.as_deref_mut() {
         flush_pending_d2h_all(kv, sc)?;
     }
     if let Some(head_mixer) = head_input.streams() {
+        if let Some(capture) = sidecar_capture {
+            return run_stream_decoder_layers_with_sidecar(
+                cuda,
+                blas,
+                layers,
+                kv,
+                specache,
+                scratch,
+                head_mixer,
+                output,
+                lm_head_screen,
+                token,
+                pos,
+                rope_pos,
+                dims,
+                rms_epsilon,
+                lm_head_multiplier,
+                final_logit_softcap,
+                attn_logit_softcap,
+                int8_decode,
+                dev_meta,
+                graphs,
+                prepared_ngram,
+                taps,
+                skip_head,
+                capture,
+            );
+        }
         return run_stream_decoder_layers_inner(
             cuda,
             blas,
@@ -81,6 +111,7 @@ pub(super) fn run_decoder_layers_inner(
 
     let use_segments = dev_meta.is_none()
         && taps.is_none()
+        && sidecar_capture.is_none()
         && cuda.profile_handle().is_none()
         && !mantle_engine::profile::enabled()
         && graphs.as_deref().is_some_and(GraphCache::segment_enabled)
@@ -244,6 +275,7 @@ pub(super) fn run_decoder_layers_inner(
                         prev_post_ffn,
                         false,
                         None,
+                        None,
                     )?;
                     if layer.round_bf16 {
                         run_rounded_ffn_block(
@@ -310,6 +342,7 @@ pub(super) fn run_decoder_layers_inner(
                     None,
                     attn_norm_done,
                     ready.take(),
+                    sidecar_capture.as_deref_mut(),
                 )?;
                 attn_norm_done = false;
 
@@ -356,7 +389,10 @@ pub(super) fn run_decoder_layers_inner(
                         Some(next) => (next.single_norms()?.0, "attn_norm"),
                         None => (output_norm, "output_norm"),
                     };
-                    if taps.is_none() && (next.is_some() || !skip_head) {
+                    let needs_hidden_tap = sidecar_capture
+                        .as_deref()
+                        .is_some_and(|c| c.tap_spec.hidden_layers.contains(&index));
+                    if taps.is_none() && !needs_hidden_tap && (next.is_some() || !skip_head) {
                         ready = match next {
                             Some(next) => attn_quantised_width(next, int8_decode),
                             None => lm_head_quantised_width_for_screen(
@@ -413,6 +449,11 @@ pub(super) fn run_decoder_layers_inner(
                     let mut row = vec![0.0; dims.hidden];
                     scratch.x.download(cuda, &mut row)?;
                     taps.push(row);
+                }
+                if let Some(cap) = sidecar_capture.as_deref_mut()
+                    && let Some(bufs) = cap.slot_buffers_mut(SidecarCaptureSlot::Decode)
+                {
+                    bufs.record_hidden(cuda, index, &scratch.x, 1, dims.hidden, dims.hidden)?;
                 }
             }
         }
@@ -480,6 +521,236 @@ pub(super) fn run_decoder_layers_inner(
         lm_ready
     };
 
+    if let Some(cap) = sidecar_capture
+        && let Some(bufs) = cap.slot_buffers_mut(SidecarCaptureSlot::Decode)
+    {
+        bufs.record_final_hidden(cuda, &scratch.norm, 1, dims.hidden)?;
+    }
+
+    run_lm_head(
+        cuda,
+        blas,
+        int8_decode,
+        output,
+        lm_head_screen,
+        scratch,
+        lm_ready,
+        lm_head_multiplier,
+        final_logit_softcap,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_stream_decoder_layers_with_sidecar(
+    cuda: &Cuda,
+    blas: &Blas,
+    layers: &mut [DeviceLayer],
+    kv: &mut [Option<DeviceKv>],
+    mut specache: Option<&mut SpecacheShared>,
+    scratch: &mut Scratch,
+    head_mixer: &super::streams::DeviceStreamMixer,
+    output: &Resident,
+    lm_head_screen: Option<(&LmHeadScreen, bool)>,
+    token: u32,
+    pos: usize,
+    rope_pos: usize,
+    dims: &Dims,
+    rms_epsilon: f32,
+    lm_head_multiplier: f32,
+    final_logit_softcap: f32,
+    attn_logit_softcap: f32,
+    int8_decode: Int8Decode,
+    dev_meta: Option<&DeviceBuffer>,
+    mut graphs: Option<&mut GraphCache>,
+    prepared_ngram: bool,
+    mut taps: Option<&mut Vec<Vec<f32>>>,
+    skip_head: bool,
+    sidecar_capture: &mut SidecarCapture,
+) -> Result<bool, DeviceError> {
+    if !prepared_ngram {
+        super::streams::prepare_ngram_rows(cuda, layers, token)?;
+    }
+    let streams = head_mixer.streams;
+    let hidden = dims.hidden;
+    let stream_width = streams * hidden;
+    {
+        let ss = scratch
+            .streams
+            .as_mut()
+            .ok_or_else(|| shape("streams", "missing stream scratch"))?;
+        repeat_streams(cuda, &mut ss.state, &scratch.x, hidden, streams)?;
+        if let Some(taps) = taps.as_deref_mut() {
+            let mut row = vec![0.0; stream_width];
+            ss.state.download(cuda, &mut row)?;
+            taps.push(row);
+        }
+    }
+
+    let _token = PhaseScope::new(cuda, Phase::Token);
+    let _decode = nvtx_range!("decode token");
+    let mut pending_wb = false;
+
+    for (index, layer) in layers.iter_mut().enumerate() {
+        let _ = super::streams::run_stream_layer_pre_ffn(
+            cuda,
+            blas,
+            layer,
+            index,
+            kv,
+            specache.as_deref_mut(),
+            scratch,
+            pos,
+            rope_pos,
+            hidden,
+            streams,
+            rms_epsilon,
+            attn_logit_softcap,
+            int8_decode,
+            dev_meta,
+            graphs.as_deref_mut(),
+            &mut pending_wb,
+            false,
+        )?;
+        sidecar_capture.capture_aux_and_gdn(
+            cuda,
+            SidecarCaptureSlot::Decode,
+            index,
+            &scratch.norm,
+            1,
+            hidden,
+        )?;
+        if let Some(qsa) = layer
+            .attention
+            .as_ref()
+            .and_then(|a| a.qsa_indexer.as_ref())
+            && let Some(qs) = scratch.qsa.as_ref()
+        {
+            sidecar_capture.capture_decode_qsa(cuda, index, pos, qsa, qs)?;
+        }
+
+        let super::streams::DeviceResidual::Streams { ffn: ffn_mixer, .. } = &layer.residual else {
+            return Err(shape("streams", format!("layer {index}: missing streams")));
+        };
+        let ffn_ready = {
+            let _m = span!(
+                cuda,
+                Op::StreamMix,
+                super::cost::stream_mix(ffn_mixer, hidden, true),
+                "L{index} stream_mix_ffn"
+            );
+            let ffn_quant_cols = ffn_quantised_width(layer, int8_decode);
+            let ss = scratch
+                .streams
+                .as_mut()
+                .ok_or_else(|| shape("streams", "missing stream scratch"))?;
+            mix_read_maybe_wb(
+                cuda,
+                blas,
+                ffn_mixer,
+                ss,
+                &mut scratch.norm,
+                hidden,
+                rms_epsilon,
+                int8_decode,
+                &mut scratch.bf16_act,
+                &mut scratch.x_quant,
+                &mut scratch.x_scale,
+                ffn_quant_cols,
+                Some(&scratch.proj),
+            )?
+        };
+        run_single_layer_ffn(
+            cuda,
+            blas,
+            scratch,
+            layer,
+            index,
+            dims,
+            int8_decode,
+            ffn_ready,
+            graphs.as_deref_mut(),
+        )?;
+        pending_wb = true;
+
+        let needs_hidden_tap = sidecar_capture.tap_spec.hidden_layers.contains(&index);
+        if taps.is_some() || needs_hidden_tap {
+            let ss = scratch
+                .streams
+                .as_mut()
+                .ok_or_else(|| shape("streams", "missing stream scratch"))?;
+            stream_write_back_rows(
+                cuda,
+                &mut ss.state,
+                &scratch.proj,
+                &ss.inject,
+                hidden,
+                streams,
+                1,
+            )?;
+            pending_wb = false;
+            if let Some(taps) = taps.as_deref_mut() {
+                let mut row = vec![0.0; stream_width];
+                ss.state.download(cuda, &mut row)?;
+                taps.push(row);
+            }
+            if needs_hidden_tap
+                && let Some(bufs) = sidecar_capture.slot_buffers_mut(SidecarCaptureSlot::Decode)
+            {
+                bufs.record_hidden(cuda, index, &ss.state, 1, hidden, streams * hidden)?;
+            }
+        }
+    }
+
+    if skip_head {
+        if pending_wb {
+            let ss = scratch
+                .streams
+                .as_mut()
+                .ok_or_else(|| shape("streams", "missing stream scratch"))?;
+            stream_write_back_rows(
+                cuda,
+                &mut ss.state,
+                &scratch.proj,
+                &ss.inject,
+                hidden,
+                streams,
+                1,
+            )?;
+        }
+        return Ok(false);
+    }
+
+    let lm_ready = {
+        let _m = span!(
+            cuda,
+            Op::StreamMix,
+            super::cost::stream_mix(head_mixer, hidden, pending_wb),
+            "head_stream_mix"
+        );
+        let ss = scratch
+            .streams
+            .as_mut()
+            .ok_or_else(|| shape("streams", "missing stream scratch"))?;
+        mix_read_maybe_wb(
+            cuda,
+            blas,
+            head_mixer,
+            ss,
+            &mut scratch.norm,
+            hidden,
+            rms_epsilon,
+            int8_decode,
+            &mut scratch.bf16_act,
+            &mut scratch.x_quant,
+            &mut scratch.x_scale,
+            lm_head_quantised_width_for_screen(output, int8_decode, lm_head_screen),
+            pending_wb.then_some(&scratch.proj),
+        )?
+    };
+    if let Some(bufs) = sidecar_capture.slot_buffers_mut(SidecarCaptureSlot::Decode) {
+        bufs.record_final_hidden(cuda, &scratch.norm, 1, hidden)?;
+    }
+
     run_lm_head(
         cuda,
         blas,
@@ -517,6 +788,7 @@ fn run_single_layer_pre_ffn(
     prev_post_ffn: Option<&DeviceBuffer>,
     attn_norm_done: bool,
     mut ready: Option<usize>,
+    mut sidecar_capture: Option<&mut SidecarCapture>,
 ) -> Result<Option<usize>, DeviceError> {
     let (attn_norm, _) = layer.single_norms()?;
     if !attn_norm_done {
@@ -596,6 +868,16 @@ fn run_single_layer_pre_ffn(
         )?;
         attn_ready = None;
     }
+    if let Some(cap) = sidecar_capture.as_deref_mut() {
+        cap.capture_aux_and_gdn(
+            cuda,
+            SidecarCaptureSlot::Decode,
+            index,
+            &scratch.norm,
+            1,
+            dims.hidden,
+        )?;
+    }
     if mamba_only {
         let mamba_out = &scratch
             .mamba
@@ -652,6 +934,12 @@ fn run_single_layer_pre_ffn(
             int8_decode,
             attn_ready,
         )?;
+        if let Some(cap) = sidecar_capture
+            && let Some(qsa) = attention.qsa_indexer.as_ref()
+            && let Some(qs) = scratch.qsa.as_ref()
+        {
+            cap.capture_decode_qsa(cuda, index, pos, qsa, qs)?;
+        }
     }
     if mamba_cfg.has_attn_out_scale() && !mamba_only {
         scale_f32_in_place_n(
@@ -900,6 +1188,7 @@ fn run_single_layer_segment(
             prev_post_ffn,
             attn_norm_done,
             ready.take(),
+            None,
         )?;
         pending_residual = false;
         attn_norm_done = false;

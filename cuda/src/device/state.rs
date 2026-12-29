@@ -32,6 +32,7 @@ pub(super) struct DeviceCheckpoint {
     pub(super) mistral5: Option<mistral5::Mistral5Checkpoint>,
     pub(super) mtp: Option<mtp::MtpCheckpoint>,
     pub(super) nextn_mtp: Option<nextn_mtp::NextnMtpCheckpoint>,
+    pub(super) sidecar_gdn_boundaries: Vec<(usize, [bool; 3], Vec<u8>)>,
 }
 
 use std::cell::RefCell;
@@ -890,6 +891,13 @@ impl DeviceModel {
         if let Some(nextn) = &mut self.nextn_mtp {
             nextn.reset(&self.cuda)?;
         }
+        if let Some(cap) = &mut self.sidecar_capture {
+            cap.reset(&self.cuda)?;
+        }
+        if let Some(sc_drafter) = &mut self.sidecar {
+            sc_drafter.reset(&self.cuda)?;
+        }
+        self.last_sidecar_drafted = None;
         if let Some(sc) = self.specache.as_deref_mut() {
             sc.discard_pending_d2h()?;
         }
@@ -1162,6 +1170,17 @@ impl DeviceModel {
         self.verify_block = None;
         self.disarm_verify_device_state();
         self.disarm_hybrid_rollback();
+        if let Some(looped) = self.looped.as_deref_mut() {
+            looped.clear_verify_state();
+        }
+        if !self.preserve_sidecar_verify {
+            self.last_sidecar_commit = None;
+            if let Some(cap) = self.sidecar_capture.as_mut() {
+                for ring in &mut cap.gdn_boundaries {
+                    ring.verify_rows = 0;
+                }
+            }
+        }
     }
 
     /// Restores recurrent, ngram, and QSA-tail state from the device-resident
@@ -1337,6 +1356,16 @@ impl DeviceModel {
             .as_deref()
             .map(|m| m.checkpoint_async(&self.cuda))
             .transpose()?;
+        let mut sidecar_gdn_boundaries = Vec::new();
+        if let Some(cap) = self.sidecar_capture.as_ref() {
+            for ring in &cap.gdn_boundaries {
+                sidecar_gdn_boundaries.push((
+                    ring.layer,
+                    ring.valid,
+                    ring.buf.snapshot_bytes_async(&self.cuda)?,
+                ));
+            }
+        }
         self.cuda.synchronize()?;
 
         Ok(DeviceCheckpoint {
@@ -1354,6 +1383,7 @@ impl DeviceModel {
             mistral5,
             mtp,
             nextn_mtp,
+            sidecar_gdn_boundaries,
         })
     }
 
@@ -1371,6 +1401,21 @@ impl DeviceModel {
     pub(super) fn restore_snapshot(
         &mut self,
         ckpt: &DeviceCheckpoint,
+    ) -> Result<usize, DeviceError> {
+        self.restore_snapshot_inner(ckpt, false)
+    }
+
+    pub(super) fn restore_snapshot_preserving_sidecar(
+        &mut self,
+        ckpt: &DeviceCheckpoint,
+    ) -> Result<usize, DeviceError> {
+        self.restore_snapshot_inner(ckpt, true)
+    }
+
+    fn restore_snapshot_inner(
+        &mut self,
+        ckpt: &DeviceCheckpoint,
+        preserve_sidecar: bool,
     ) -> Result<usize, DeviceError> {
         self.clear_pending_verify();
         for (i, state) in &ckpt.short_conv {
@@ -1426,6 +1471,17 @@ impl DeviceModel {
         if let (Some(nextn), Some(saved)) = (&mut self.nextn_mtp, &ckpt.nextn_mtp) {
             nextn.restore_checkpoint_async(&self.cuda, saved)?;
         }
+        if let Some(cap) = self.sidecar_capture.as_mut() {
+            for (layer, valid, bytes) in &ckpt.sidecar_gdn_boundaries {
+                if let Some(ring) = cap.gdn_boundaries.iter_mut().find(|r| r.layer == *layer) {
+                    ring.buf.upload_bytes_at(&self.cuda, 0, bytes)?;
+                    ring.valid = *valid;
+                    if !preserve_sidecar {
+                        ring.verify_rows = 0;
+                    }
+                }
+            }
+        }
         if let Some(sc) = self.specache.as_deref_mut() {
             rewind_specache_layers(&self.cuda, &mut self.kv, sc, ckpt.pos)?;
         }
@@ -1434,6 +1490,16 @@ impl DeviceModel {
         self.pos = ckpt.pos;
         self.rope_delta = ckpt.rope_delta;
         self.multimodal_prefill_end = ckpt.multimodal_prefill_end;
+        if !preserve_sidecar {
+            if let Some(sc_drafter) = self.sidecar.as_deref_mut() {
+                if ckpt.pos == 0 {
+                    sc_drafter.reset(&self.cuda)?;
+                } else {
+                    sc_drafter.truncate(&self.cuda, ckpt.pos)?;
+                }
+            }
+            self.last_sidecar_drafted = None;
+        }
         Ok(ckpt.pos)
     }
 
@@ -1443,12 +1509,42 @@ impl DeviceModel {
     /// them would let a later rewind, once a ring cache has wrapped, restore
     /// ring KV from that continuation instead of the current one.
     pub(super) fn rewind_kv_only(&mut self, pos: usize) {
+        self.rewind_kv_only_inner(pos, false);
+    }
+
+    pub(super) fn rewind_kv_only_preserving_sidecar(&mut self, pos: usize) {
+        self.rewind_kv_only_inner(pos, true);
+    }
+
+    fn rewind_kv_only_inner(&mut self, pos: usize, preserve_sidecar: bool) {
         self.clear_pending_verify();
         if let Some(sc) = self.specache.as_deref_mut()
             && let Err(err) = rewind_specache_layers(&self.cuda, &mut self.kv, sc, pos)
         {
             self.reset_error = Some(err);
             return;
+        }
+        if !preserve_sidecar {
+            if pos == 0 {
+                if let Some(cap) = self.sidecar_capture.as_mut()
+                    && let Err(err) = cap.reset(&self.cuda)
+                {
+                    self.reset_error = Some(err);
+                    return;
+                }
+                if let Some(sc_drafter) = self.sidecar.as_deref_mut()
+                    && let Err(err) = sc_drafter.reset(&self.cuda)
+                {
+                    self.reset_error = Some(err);
+                    return;
+                }
+            } else if let Some(sc_drafter) = self.sidecar.as_deref_mut()
+                && let Err(err) = sc_drafter.truncate(&self.cuda, pos)
+            {
+                self.reset_error = Some(err);
+                return;
+            }
+            self.last_sidecar_drafted = None;
         }
         self.pos = pos;
         if pos == 0 {
@@ -1498,7 +1594,7 @@ impl DeviceModel {
     /// True when the model has no recurrent, looped, or ring-KV state so any
     /// parked snapshot can be rewound to a shorter common prefix after restore.
     pub fn can_arbitrary_rewind_any(&self) -> bool {
-        !self.has_non_kv_state() && self.kv.iter().flatten().all(|k| !k.ring)
+        !self.has_non_kv_state() && !self.has_sidecar() && self.kv.iter().flatten().all(|k| !k.ring)
     }
 
     /// Rewinds to the highest valid state at or before `pos`, restoring a saved
@@ -1565,6 +1661,7 @@ impl DeviceModel {
         !self.specache_enabled
             && self.kv_type != DeviceKvType::Fp4
             && !self.needs_checkpoint()
+            && !self.has_sidecar()
             && self.rope_delta == 0
     }
 
@@ -2115,9 +2212,13 @@ impl DeviceModel {
         &self,
         chunk_bytes: usize,
     ) -> Result<ParkedFootprint, DeviceError> {
-        if self.rope_delta != 0 || self.mtp.is_some() || self.nextn_mtp.is_some() {
+        if self.rope_delta != 0
+            || self.mtp.is_some()
+            || self.nextn_mtp.is_some()
+            || self.has_sidecar()
+        {
             return Err(unsupported(
-                "live sequence parking is unsupported with active MRoPE delta or MTP",
+                "live sequence parking is unsupported with active MRoPE delta, MTP, or sidecar",
             ));
         }
         let (slices, host_only_bytes) = self.walk_live_park_layout(self.pos)?;
@@ -2139,9 +2240,13 @@ impl DeviceModel {
         pool: &Rc<RefCell<PinnedChunkPool>>,
         evict_for_chunks: &mut dyn FnMut(usize),
     ) -> Result<ParkedDeviceSequence, DeviceError> {
-        if self.rope_delta != 0 || self.mtp.is_some() || self.nextn_mtp.is_some() {
+        if self.rope_delta != 0
+            || self.mtp.is_some()
+            || self.nextn_mtp.is_some()
+            || self.has_sidecar()
+        {
             return Err(unsupported(
-                "live sequence parking is unsupported with active MRoPE delta or MTP",
+                "live sequence parking is unsupported with active MRoPE delta, MTP, or sidecar",
             ));
         }
         if let Some(sc) = self.specache.as_deref_mut() {
@@ -2208,9 +2313,13 @@ impl DeviceModel {
         pool: &Rc<RefCell<PinnedChunkPool>>,
         parked: &ParkedDeviceSequence,
     ) -> Result<(), DeviceError> {
-        if self.rope_delta != 0 || self.mtp.is_some() || self.nextn_mtp.is_some() {
+        if self.rope_delta != 0
+            || self.mtp.is_some()
+            || self.nextn_mtp.is_some()
+            || self.has_sidecar()
+        {
             return Err(unsupported(
-                "live sequence restore is unsupported with active MRoPE delta or MTP",
+                "live sequence restore is unsupported with active MRoPE delta, MTP, or sidecar",
             ));
         }
         let has_specache_kv = self

@@ -3094,6 +3094,7 @@ pub(crate) mod tests {
             draft_model: None,
             draft_tokens: 0,
             draft_confidence: 0.0,
+            draft_codebook_placement: crate::DraftCodebookPlacementArg::Auto,
             lookup: 0,
             lookup_index: None,
             prefix_cache_tokens: 1024,
@@ -4148,11 +4149,24 @@ pub(crate) mod tests {
 
     #[test]
     fn serve_load_opts_draft_model_rejects_explicit_cuda_backend() {
+        let dir = std::env::temp_dir().join(format!("mantle-slots-draft-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let draft = dir.join("dspark.mcf");
+        let mut w = mcf::Writer::new(std::io::Cursor::new(Vec::new())).expect("writer");
+        w.write_section(
+            mcf::SectionType::HF_CONFIG_JSON,
+            1,
+            br#"{"architectures":["Qwen3DSparkModel"]}"#,
+        )
+        .expect("cfg");
+        w.finalise().expect("finalise");
+        std::fs::write(&draft, w.into_inner().into_inner()).expect("write");
+
         let mut opts = stub_opts();
         opts.backend = "cuda".to_string();
-        opts.draft_model = Some(PathBuf::from("/definitely/missing/draft.mcf"));
+        opts.draft_model = Some(draft);
         let err = match turn::load_for_serve(&tiny_path(), &opts) {
-            Ok(_) => panic!("draft-model with cuda backend must fail"),
+            Ok(_) => panic!("DSpark draft-model with cuda backend must fail"),
             Err(err) => err,
         };
         assert!(err.to_string().contains("CPU backend only"), "{err}");

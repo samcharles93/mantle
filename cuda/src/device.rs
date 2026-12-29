@@ -79,6 +79,8 @@ mod audio;
 mod budget;
 mod cost;
 mod decode;
+mod dflash2;
+mod dspine2;
 mod engram_cache;
 mod generate;
 mod graphs;
@@ -98,6 +100,7 @@ mod recurrent;
 mod resident;
 mod routed;
 mod scratch;
+mod sidecar;
 mod sigma;
 mod specache;
 mod state;
@@ -125,6 +128,7 @@ use recurrent::*;
 use resident::*;
 use routed::*;
 use scratch::*;
+pub use sidecar::DraftCodebookPlacement;
 pub use sigma::{DeviceDenoise, DeviceDenoiseNeed, DeviceSigma};
 use specache::*;
 use state::*;
@@ -134,7 +138,7 @@ pub use state::{
 };
 use streams::{
     DeviceHeadInput, DeviceNgramEmbedding, DeviceResidual, StreamScratch, account_mixer_weights,
-    account_ngram_weights, planned_stream_aux_bytes, prepare_ngram_rows,
+    account_ngram_weights, mix_read_maybe_wb, planned_stream_aux_bytes, prepare_ngram_rows,
     run_stream_decoder_layers_inner, stream_dims, upload_mixer, upload_ngram, validate_streams,
 };
 use validate::*;
@@ -144,12 +148,14 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
 
+use mantle_engine::{HFConfig, SidecarArch, SidecarConfig, parse_sidecar_config};
+
 use mantle_engine::forward::{
     MoeScratch, moe_block, moe_block_prerouted, moe_block_seq, moe_routed_rows, moe_scratch_widths,
 };
 use mantle_engine::kv::KvDtype;
 use mantle_engine::loader::{self, LoadError, LoadOptions};
-use mantle_engine::model::Mat;
+use mantle_engine::model::{Mat, ModelFile};
 use mantle_engine::profile::Phase;
 
 use crate::nvtx::{self, nvtx_range};
@@ -176,22 +182,23 @@ use crate::{
     QuantTarget, ResidualRmsNorm, StreamEvent, TableFormat, act_mul_quantize, add_vectors,
     add_vectors_n, aq_matvec_f32, aq_matvec_multi_split, argmax_into_n, attention_inner_f16_cache,
     attention_inner_f16_cache_dev, attention_inner_mixed_cache, attention_inner_mixed_cache_dev,
-    attn_gate_scale_quant, convert_f32_to_bf16_n, decode_chunks, decode_head_warps,
-    deltanet_conv_silu_batch, deltanet_prefill_batch, deltanet_step_gated_quant, embed_gather,
-    embed_gather_dev, gelu_mul_n, lm_head_screen_supported_cols, lm_head_screen_total_bytes,
-    lm_head_screen_weight_bytes, logit_softcap, qk_prep_store_kv_f16_with_rope_slot,
-    qk_prep_store_kv_q8_with_rope_slot, qsa_score_blocks_u64_at, qsa_score_blocks_u64_dev,
-    qsa_select_positions, qsa_select_positions_dev, qsa_step_tail_compress, qsa_topk_temp_bytes,
-    quant_decode_dp4a, quant_decode_dp4a_multi, quant_decode_dp4a_multi_split,
-    quant_decode_k4_dp4a, quant_decode_k4_dp4a_multi_split, quant_decode_k6_dp4a,
-    quant_decode_k6_dp4a_multi_split, quant_decode_quantize_x, quant_decode_quantize_x_rht64,
-    quant_decode_table_dp4a_multi, quant_decode_table_dp4a_multi_split, quant_matvec_int8_blocks,
-    quant_matvec_int8_blocks_multi, quant_matvec_k4, quant_matvec_k6, quant_matvec_q4,
-    quant_matvec_table, rmsnorm, rmsnorm_gated_heads_quant_opt, rmsnorm_rows, round_bf16_n,
-    scale_by_sigmoid_rows, scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise,
-    shortconv_depthwise_exact, shortconv_depthwise_quant, silu_mul_n, small_bf16_matvec_f32_slice,
-    small_bf16_matvec2_f32, small_f32_matvec2_f32, split_fused_q_gate, store_kv_pairs_f16,
-    store_kv_pairs_f16_dev, store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev,
+    attn_gate_scale_quant, convert_f32_to_bf16_n, copy_strided_rows, decode_chunks,
+    decode_head_warps, deltanet_conv_silu_batch, deltanet_prefill_batch, deltanet_step_gated_quant,
+    embed_gather, embed_gather_dev, gelu_mul_n, lm_head_screen_supported_cols,
+    lm_head_screen_total_bytes, lm_head_screen_weight_bytes, logit_softcap,
+    qk_prep_store_kv_f16_with_rope_slot, qk_prep_store_kv_q8_with_rope_slot,
+    qsa_score_blocks_u64_at, qsa_score_blocks_u64_dev, qsa_select_positions,
+    qsa_select_positions_dev, qsa_step_tail_compress, qsa_topk_temp_bytes, quant_decode_dp4a,
+    quant_decode_dp4a_multi, quant_decode_dp4a_multi_split, quant_decode_k4_dp4a,
+    quant_decode_k4_dp4a_multi_split, quant_decode_k6_dp4a, quant_decode_k6_dp4a_multi_split,
+    quant_decode_quantize_x, quant_decode_quantize_x_rht64, quant_decode_table_dp4a_multi,
+    quant_decode_table_dp4a_multi_split, quant_matvec_int8_blocks, quant_matvec_int8_blocks_multi,
+    quant_matvec_k4, quant_matvec_k6, quant_matvec_q4, quant_matvec_table, rmsnorm,
+    rmsnorm_gated_heads_quant_opt, rmsnorm_rows, round_bf16_n, scale_by_sigmoid_rows,
+    scale_f32_in_place, scale_f32_in_place_n, shortconv_depthwise, shortconv_depthwise_exact,
+    shortconv_depthwise_quant, silu_mul_n, small_bf16_matvec_f32_slice, small_bf16_matvec2_f32,
+    small_f32_matvec2_f32, split_fused_q_gate, store_kv_pairs_f16, store_kv_pairs_f16_dev,
+    store_kv_pairs_q8_row_broadcast, store_kv_pairs_q8_row_broadcast_dev,
     supports_fused_out_gate_quant,
 };
 
@@ -518,6 +525,10 @@ pub struct DeviceOptions {
     /// Optional ceiling on resident bytes. `None` accepts whatever the device
     /// reports as free.
     pub vram_budget: Option<usize>,
+    /// VRAM (bytes) reserved for a post-load sidecar drafter. Subtracted from
+    /// the planning budget and live free-VRAM checks without enabling manual
+    /// `vram_budget` overrides.
+    pub sidecar_vram_reserve: usize,
     /// Cached-int8 decode kernel. See [`Int8Decode`].
     pub int8_decode: Int8Decode,
     /// KV cache storage dtype. See [`DeviceKvType`].
@@ -584,6 +595,7 @@ impl Default for DeviceOptions {
         Self {
             max_context: 4096,
             vram_budget: None,
+            sidecar_vram_reserve: 0,
             int8_decode: Int8Decode::Fast,
             kv_type: DeviceKvType::F16,
             graph_replay: true,
@@ -802,6 +814,12 @@ pub struct DeviceModel {
     mistral5: Option<Box<mistral5::DeviceMistral5>>,
     mtp: Option<Box<mtp::DeviceTapDrafter>>,
     nextn_mtp: Option<Box<nextn_mtp::DeviceNextnMtp>>,
+    sidecar: Option<Box<dyn sidecar::DeviceSidecarDrafter>>,
+    sidecar_capture: Option<SidecarCapture>,
+    sidecar_draft_tokens: Option<usize>,
+    last_sidecar_drafted: Option<usize>,
+    preserve_sidecar_verify: bool,
+    last_sidecar_commit: Option<prefill::SidecarCommitRollback>,
     output: Resident,
     /// Optional 2-bit proxy for greedy argmax screening (built when layout,
     /// shape, and spare VRAM allow).
@@ -1083,6 +1101,7 @@ impl DeviceModel {
         self.graphs.token_enabled
             && !self.specache_enabled
             && self.nextn_mtp.is_none()
+            && self.sidecar.is_none()
             && !self
                 .looped
                 .as_deref()
@@ -1332,6 +1351,7 @@ impl DeviceModel {
                         Some(step_meta),
                         None,
                         None,
+                        None,
                     )?
                 } else {
                     run_decoder_layers_inner(
@@ -1364,6 +1384,7 @@ impl DeviceModel {
                         is_stream,
                         None,
                         head_output == HeadOutput::None,
+                        None,
                     )?
                 };
                 if head_output == HeadOutput::Argmax && !screened {
@@ -1420,6 +1441,42 @@ impl DeviceModel {
 
     pub(super) fn has_engram_layers(&self) -> bool {
         self.layers.iter().any(|layer| layer.ngram_embed.is_some())
+    }
+
+    /// True when a sidecar speculative drafter (`DFlash 2` or `DSpine2`) is attached.
+    pub fn has_sidecar(&self) -> bool {
+        self.sidecar.is_some()
+    }
+
+    /// Resident VRAM footprint in bytes of the attached sidecar drafter and
+    /// its capture/boundary buffers (`0` when none is attached).
+    pub fn sidecar_residency_bytes(&self) -> usize {
+        self.sidecar
+            .as_deref()
+            .map_or(0, sidecar::DeviceSidecarDrafter::vram_bytes)
+            + self
+                .sidecar_capture
+                .as_ref()
+                .map_or(0, SidecarCapture::vram_bytes)
+    }
+
+    /// Overrides the maximum draft tokens proposed per round by an attached
+    /// sidecar drafter (`None` uses the drafter's default `max_draft_tokens`).
+    pub fn set_sidecar_draft_tokens(&mut self, tokens: Option<usize>) -> Result<(), DeviceError> {
+        let Some(sidecar) = self.sidecar.as_deref() else {
+            return Err(unsupported("no sidecar drafter attached"));
+        };
+        let max_tokens = sidecar.max_draft_tokens();
+        self.sidecar_draft_tokens = match tokens {
+            None | Some(0) => None,
+            Some(n) if n <= max_tokens => Some(n),
+            Some(n) => {
+                return Err(unsupported(format!(
+                    "sidecar draft_tokens {n} exceeds drafter max_draft_tokens {max_tokens}"
+                )));
+            }
+        };
+        Ok(())
     }
 
     /// Toggle MTP speculative decoding at runtime (no-op if not loaded with `mtp`).
@@ -1797,6 +1854,7 @@ impl DeviceModel {
             attn_logit_softcap,
             mamba_cfg,
             int8_decode,
+            sidecar_capture,
             pos: model_pos,
             ..
         } = self;
@@ -1827,6 +1885,15 @@ impl DeviceModel {
                 None,
             )?;
         }
+
+        let active_capture = if head_output == HeadOutput::None {
+            None
+        } else {
+            if let Some(cap) = sidecar_capture.as_mut() {
+                cap.prepare_slot(cuda, SidecarCaptureSlot::Decode, 1, dims.hidden)?;
+            }
+            sidecar_capture.as_mut()
+        };
 
         let screen = match head_output {
             HeadOutput::FullLogits | HeadOutput::None => None,
@@ -1863,6 +1930,7 @@ impl DeviceModel {
             false,
             taps,
             head_output == HeadOutput::None,
+            active_capture,
         )?;
         if let Some(nextn) = nextn_mtp.as_deref_mut()
             && let Some(ss) = scratch.streams.as_ref()
@@ -1870,6 +1938,677 @@ impl DeviceModel {
             nextn.save_h_prev(cuda, &ss.state, 0)?;
         }
         *model_pos += 1;
+        if head_output != HeadOutput::None && self.sidecar.is_some() {
+            self.commit_sidecar_taps(pos, 1, SidecarCaptureSlot::Decode, false)?;
+        }
         Ok(screened)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::device) enum SidecarCaptureSlot {
+    Decode,
+    Batch,
+    Verify,
+}
+
+/// Rolling `[3, target_hidden]` F32 pre-mixer input history for one target GDN layer.
+pub(super) struct GdnBoundaryRing {
+    pub(super) layer: usize,
+    pub(super) buf: DeviceBuffer,
+    pub(super) verify_inputs: Option<DeviceBuffer>,
+    pub(super) prev_buf: Option<DeviceBuffer>,
+    pub(super) valid: [bool; 3],
+    pub(super) prev_valid: [bool; 3],
+    pub(super) verify_rows: usize,
+    pub(super) has_prev: bool,
+}
+
+fn push_boundary_rows(
+    cuda: &Cuda,
+    buf: &DeviceBuffer,
+    valid: &mut [bool; 3],
+    src: &DeviceBuffer,
+    src_row_offset: usize,
+    rows: usize,
+    hidden: usize,
+) -> Result<(), DeviceError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if rows >= 3 {
+        let off = (src_row_offset + rows - 3) * hidden;
+        looped::copy_d2d(cuda, buf, 0, src, off, 3 * hidden)?;
+        *valid = [true, true, true];
+    } else if rows == 2 {
+        looped::copy_d2d(cuda, buf, 0, buf, 2 * hidden, hidden)?;
+        looped::copy_d2d(cuda, buf, hidden, src, src_row_offset * hidden, 2 * hidden)?;
+        *valid = [valid[2], true, true];
+    } else {
+        looped::copy_d2d(cuda, buf, 0, buf, hidden, hidden)?;
+        looped::copy_d2d(cuda, buf, hidden, buf, 2 * hidden, hidden)?;
+        looped::copy_d2d(cuda, buf, 2 * hidden, src, src_row_offset * hidden, hidden)?;
+        *valid = [valid[1], valid[2], true];
+    }
+    Ok(())
+}
+
+impl GdnBoundaryRing {
+    pub(super) fn new(cuda: &Cuda, layer: usize, hidden: usize) -> Result<Self, DeviceError> {
+        let mut buf = cuda.alloc_f32(3 * hidden)?;
+        scale_f32_in_place(cuda, &mut buf, 0.0)?;
+        Ok(Self {
+            layer,
+            buf,
+            verify_inputs: None,
+            prev_buf: None,
+            valid: [false; 3],
+            prev_valid: [false; 3],
+            verify_rows: 0,
+            has_prev: false,
+        })
+    }
+
+    pub(super) fn reset(&mut self, cuda: &Cuda) -> Result<(), DeviceError> {
+        scale_f32_in_place(cuda, &mut self.buf, 0.0)?;
+        self.valid = [false; 3];
+        self.prev_valid = [false; 3];
+        self.verify_rows = 0;
+        self.has_prev = false;
+        Ok(())
+    }
+
+    pub(super) fn push_rows(
+        &mut self,
+        cuda: &Cuda,
+        src: &DeviceBuffer,
+        src_row_offset: usize,
+        rows: usize,
+        hidden: usize,
+    ) -> Result<(), DeviceError> {
+        push_boundary_rows(
+            cuda,
+            &self.buf,
+            &mut self.valid,
+            src,
+            src_row_offset,
+            rows,
+            hidden,
+        )
+    }
+
+    pub(super) fn record_verify_inputs(
+        &mut self,
+        cuda: &Cuda,
+        src: &DeviceBuffer,
+        rows: usize,
+        hidden: usize,
+    ) -> Result<(), DeviceError> {
+        let need = rows * hidden;
+        if self.verify_inputs.as_ref().is_none_or(|b| b.len() < need) {
+            self.verify_inputs = Some(cuda.alloc_f32(need.max(16 * hidden))?);
+        }
+        let dst = self
+            .verify_inputs
+            .as_ref()
+            .expect("verify_inputs allocated");
+        looped::copy_d2d(cuda, dst, 0, src, 0, need)?;
+        self.verify_rows = rows;
+        Ok(())
+    }
+
+    pub(super) fn commit_verify(
+        &mut self,
+        cuda: &Cuda,
+        keep: usize,
+        hidden: usize,
+    ) -> Result<(), DeviceError> {
+        let recorded = self.verify_rows;
+        self.verify_rows = 0;
+        if keep == 0 {
+            return Ok(());
+        }
+        if keep > recorded {
+            return Err(shape(
+                "sidecar gdn boundary",
+                format!("keep {keep} exceeds recorded {recorded} verify rows"),
+            ));
+        }
+        let src = self
+            .verify_inputs
+            .as_ref()
+            .ok_or_else(|| shape("sidecar gdn boundary", "missing verify_inputs buffer"))?;
+        push_boundary_rows(cuda, &self.buf, &mut self.valid, src, 0, keep, hidden)
+    }
+
+    pub(super) fn save_prev(&mut self, cuda: &Cuda, hidden: usize) -> Result<(), DeviceError> {
+        let len = 3 * hidden;
+        if self.prev_buf.as_ref().is_none_or(|b| b.len() < len) {
+            self.prev_buf = Some(cuda.alloc_f32(len)?);
+        }
+        let dst = self.prev_buf.as_ref().expect("prev_buf allocated");
+        looped::copy_d2d(cuda, dst, 0, &self.buf, 0, len)?;
+        self.prev_valid = self.valid;
+        self.has_prev = true;
+        Ok(())
+    }
+
+    pub(super) fn restore_prev(&mut self, cuda: &Cuda, hidden: usize) -> Result<(), DeviceError> {
+        if !self.has_prev {
+            return Err(shape(
+                "sidecar gdn boundary",
+                "missing saved pre-verify boundary state",
+            ));
+        }
+        let src = self
+            .prev_buf
+            .as_ref()
+            .ok_or_else(|| shape("sidecar gdn boundary", "missing prev_buf"))?;
+        looped::copy_d2d(cuda, &self.buf, 0, src, 0, 3 * hidden)?;
+        self.valid = self.prev_valid;
+        self.verify_rows = 0;
+        self.has_prev = false;
+        Ok(())
+    }
+
+    pub(super) fn byte_len(&self) -> usize {
+        self.buf.byte_len()
+            + self
+                .verify_inputs
+                .as_ref()
+                .map_or(0, DeviceBuffer::byte_len)
+            + self.prev_buf.as_ref().map_or(0, DeviceBuffer::byte_len)
+    }
+}
+
+pub(in crate::device) struct SidecarTapBuffers {
+    pub(super) rows_cap: usize,
+    pub(super) hidden_taps: Vec<(usize, DeviceBuffer)>,
+    pub(super) aux_prev_taps: Vec<(usize, DeviceBuffer)>,
+    pub(super) final_hidden: Option<DeviceBuffer>,
+    pub(super) qsa_pool: Vec<(usize, DeviceBuffer)>,
+    pub(super) qsa_indices: Vec<(usize, DeviceBuffer, Vec<usize>, usize)>,
+}
+
+impl SidecarTapBuffers {
+    fn new(
+        cuda: &Cuda,
+        spec: &sidecar::SidecarTapSpec,
+        rows: usize,
+        hidden: usize,
+        qsa_max_k: &[(usize, usize)],
+        qsa_rows: usize,
+    ) -> Result<Self, DeviceError> {
+        let mut hidden_taps = Vec::with_capacity(spec.hidden_layers.len());
+        for &layer in &spec.hidden_layers {
+            hidden_taps.push((layer, cuda.alloc_f32(rows * hidden)?));
+        }
+        let mut aux_prev_taps = Vec::with_capacity(spec.aux_prev_layers.len());
+        for &layer in &spec.aux_prev_layers {
+            aux_prev_taps.push((layer, cuda.alloc_f32(rows * hidden)?));
+        }
+        let final_hidden = if spec.needs_final_hidden {
+            Some(cuda.alloc_f32(rows * hidden)?)
+        } else {
+            None
+        };
+        let mut qsa_pool = Vec::with_capacity(qsa_max_k.len());
+        for &(layer, max_k) in qsa_max_k {
+            qsa_pool.push((layer, cuda.alloc_i32((qsa_rows * max_k).max(1))?));
+        }
+        Ok(Self {
+            rows_cap: rows,
+            hidden_taps,
+            aux_prev_taps,
+            final_hidden,
+            qsa_pool,
+            qsa_indices: Vec::with_capacity(qsa_max_k.len()),
+        })
+    }
+
+    pub(super) fn reclaim_qsa_pool(&mut self) {
+        for (layer, buf, _, _) in self.qsa_indices.drain(..) {
+            self.qsa_pool.push((layer, buf));
+        }
+    }
+
+    pub(super) fn take_qsa_buf(&mut self, layer: usize) -> Option<DeviceBuffer> {
+        self.qsa_pool
+            .iter()
+            .position(|(l, _)| *l == layer)
+            .map(|idx| self.qsa_pool.swap_remove(idx).1)
+    }
+
+    pub(super) fn push_qsa_active(
+        &mut self,
+        layer: usize,
+        buf: DeviceBuffer,
+        row_lens: Vec<usize>,
+        row_stride: usize,
+    ) {
+        self.qsa_indices.push((layer, buf, row_lens, row_stride));
+    }
+
+    pub(super) fn record_hidden(
+        &mut self,
+        cuda: &Cuda,
+        layer: usize,
+        src: &DeviceBuffer,
+        rows: usize,
+        hidden: usize,
+        src_stride: usize,
+    ) -> Result<(), DeviceError> {
+        let Some((_, dst)) = self.hidden_taps.iter_mut().find(|(l, _)| *l == layer) else {
+            return Ok(());
+        };
+        if src_stride == hidden {
+            looped::copy_d2d(cuda, dst, 0, src, 0, rows * hidden)
+        } else {
+            copy_strided_rows(cuda, dst, src, rows, hidden, src_stride, 0)?;
+            Ok(())
+        }
+    }
+
+    pub(super) fn record_aux_prev(
+        &mut self,
+        cuda: &Cuda,
+        layer: usize,
+        src: &DeviceBuffer,
+        rows: usize,
+        hidden: usize,
+    ) -> Result<(), DeviceError> {
+        let Some((_, dst)) = self.aux_prev_taps.iter_mut().find(|(l, _)| *l == layer) else {
+            return Ok(());
+        };
+        looped::copy_d2d(cuda, dst, 0, src, 0, rows * hidden)
+    }
+
+    pub(super) fn record_final_hidden(
+        &mut self,
+        cuda: &Cuda,
+        src: &DeviceBuffer,
+        rows: usize,
+        hidden: usize,
+    ) -> Result<(), DeviceError> {
+        let Some(dst) = self.final_hidden.as_ref() else {
+            return Ok(());
+        };
+        looped::copy_d2d(cuda, dst, 0, src, 0, rows * hidden)
+    }
+
+    pub(super) fn byte_len(&self) -> usize {
+        self.hidden_taps
+            .iter()
+            .map(|(_, b)| b.byte_len())
+            .sum::<usize>()
+            + self
+                .aux_prev_taps
+                .iter()
+                .map(|(_, b)| b.byte_len())
+                .sum::<usize>()
+            + self.final_hidden.as_ref().map_or(0, DeviceBuffer::byte_len)
+            + self
+                .qsa_pool
+                .iter()
+                .map(|(_, b)| b.byte_len())
+                .sum::<usize>()
+            + self
+                .qsa_indices
+                .iter()
+                .map(|(_, b, _, _)| b.byte_len())
+                .sum::<usize>()
+    }
+}
+
+pub(in crate::device) struct SidecarCapture {
+    pub(in crate::device) tap_spec: sidecar::SidecarTapSpec,
+    pub(in crate::device) qsa_max_k: Vec<(usize, usize)>,
+    pub(in crate::device) decode_taps: Option<SidecarTapBuffers>,
+    pub(in crate::device) batch_taps: Option<SidecarTapBuffers>,
+    pub(in crate::device) verify_taps: Option<SidecarTapBuffers>,
+    pub(in crate::device) gdn_boundaries: Vec<GdnBoundaryRing>,
+}
+
+impl SidecarCapture {
+    pub(in crate::device) fn new(
+        cuda: &Cuda,
+        tap_spec: sidecar::SidecarTapSpec,
+        layers: &[DeviceLayer],
+        effective_target_layers: usize,
+        hidden: usize,
+    ) -> Result<Self, DeviceError> {
+        let mut qsa_max_k = Vec::with_capacity(tap_spec.qsa_layers.len());
+        for &layer in &tap_spec.qsa_layers {
+            let attn = layers
+                .get(layer)
+                .and_then(|l| l.attention.as_ref())
+                .filter(|a| a.owns_kv)
+                .ok_or_else(|| {
+                    unsupported(format!(
+                        "sidecar tap layer {layer} is not a KV-owning attention layer"
+                    ))
+                })?;
+            let qsa = attn.qsa_indexer.as_ref().ok_or_else(|| {
+                unsupported(format!("sidecar tap layer {layer} has no QSA indexer"))
+            })?;
+            let keep = qsa.budget / qsa.compress_ratio;
+            let max_k = (keep + 1) * qsa.compress_ratio - 1;
+            qsa_max_k.push((layer, max_k));
+        }
+        let mut gdn_boundaries = Vec::with_capacity(tap_spec.gdn_layers.len());
+        for &layer in &tap_spec.gdn_layers {
+            if layers
+                .get(layer)
+                .and_then(|l| l.delta_net.as_ref())
+                .is_none()
+            {
+                return Err(unsupported(format!(
+                    "sidecar GDN tap layer {layer} is not a DeltaNet layer"
+                )));
+            }
+            gdn_boundaries.push(GdnBoundaryRing::new(cuda, layer, hidden)?);
+        }
+        for &layer in &tap_spec.hidden_layers {
+            if layer > effective_target_layers {
+                return Err(unsupported(format!(
+                    "sidecar tap layer {layer} out of range for {effective_target_layers} target layers"
+                )));
+            }
+        }
+        for &layer in &tap_spec.aux_prev_layers {
+            if layer >= layers.len() {
+                return Err(unsupported(format!(
+                    "sidecar aux_prev tap layer {layer} out of range for {} target layers",
+                    layers.len()
+                )));
+            }
+        }
+        let decode_taps = Some(SidecarTapBuffers::new(
+            cuda, &tap_spec, 1, hidden, &qsa_max_k, 1,
+        )?);
+        Ok(Self {
+            tap_spec,
+            qsa_max_k,
+            decode_taps,
+            batch_taps: None,
+            verify_taps: None,
+            gdn_boundaries,
+        })
+    }
+
+    pub(in crate::device) fn slot_buffers(
+        &self,
+        slot: SidecarCaptureSlot,
+    ) -> Option<&SidecarTapBuffers> {
+        match slot {
+            SidecarCaptureSlot::Decode => self.decode_taps.as_ref(),
+            SidecarCaptureSlot::Batch => self.batch_taps.as_ref(),
+            SidecarCaptureSlot::Verify => self.verify_taps.as_ref(),
+        }
+    }
+
+    pub(in crate::device) fn slot_buffers_mut(
+        &mut self,
+        slot: SidecarCaptureSlot,
+    ) -> Option<&mut SidecarTapBuffers> {
+        match slot {
+            SidecarCaptureSlot::Decode => self.decode_taps.as_mut(),
+            SidecarCaptureSlot::Batch => self.batch_taps.as_mut(),
+            SidecarCaptureSlot::Verify => self.verify_taps.as_mut(),
+        }
+    }
+
+    pub(in crate::device) fn prepare_slot(
+        &mut self,
+        cuda: &Cuda,
+        slot: SidecarCaptureSlot,
+        rows: usize,
+        hidden: usize,
+    ) -> Result<&mut SidecarTapBuffers, DeviceError> {
+        let qsa_rows = rows;
+        let target = match slot {
+            SidecarCaptureSlot::Decode => &mut self.decode_taps,
+            SidecarCaptureSlot::Batch => &mut self.batch_taps,
+            SidecarCaptureSlot::Verify => &mut self.verify_taps,
+        };
+        if target.as_ref().is_none_or(|b| b.rows_cap < rows) {
+            *target = Some(SidecarTapBuffers::new(
+                cuda,
+                &self.tap_spec,
+                rows,
+                hidden,
+                &self.qsa_max_k,
+                qsa_rows,
+            )?);
+        }
+        let bufs = target.as_mut().expect("tap slot allocated");
+        bufs.reclaim_qsa_pool();
+        Ok(bufs)
+    }
+
+    pub(in crate::device) fn capture_aux_and_gdn(
+        &mut self,
+        cuda: &Cuda,
+        slot: SidecarCaptureSlot,
+        layer: usize,
+        normed: &DeviceBuffer,
+        rows: usize,
+        hidden: usize,
+    ) -> Result<(), DeviceError> {
+        if let Some(bufs) = self.slot_buffers_mut(slot) {
+            bufs.record_aux_prev(cuda, layer, normed, rows, hidden)?;
+        }
+        if let Some(ring) = self.gdn_boundaries.iter_mut().find(|r| r.layer == layer) {
+            if slot == SidecarCaptureSlot::Verify {
+                ring.record_verify_inputs(cuda, normed, rows, hidden)?;
+            } else {
+                ring.push_rows(cuda, normed, 0, rows, hidden)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::device) fn capture_decode_qsa(
+        &mut self,
+        cuda: &Cuda,
+        layer: usize,
+        pos: usize,
+        qsa: &DeviceQsaIndexer,
+        qs: &QsaScratch,
+    ) -> Result<(), DeviceError> {
+        if !self.tap_spec.qsa_layers.contains(&layer) {
+            return Ok(());
+        }
+        let complete = (pos + 1) / qsa.compress_ratio;
+        let keep = qsa.budget / qsa.compress_ratio;
+        if complete <= keep {
+            return Ok(());
+        }
+        let selected_len = keep * qsa.compress_ratio + ((pos + 1) - complete * qsa.compress_ratio);
+        if let Some(bufs) = self.slot_buffers_mut(SidecarCaptureSlot::Decode)
+            && let Some(dst) = bufs.take_qsa_buf(layer)
+        {
+            looped::copy_d2d(cuda, &dst, 0, &qs.selected_pos, 0, selected_len)?;
+            bufs.push_qsa_active(layer, dst, vec![selected_len], selected_len);
+        }
+        Ok(())
+    }
+
+    pub(super) fn reset(&mut self, cuda: &Cuda) -> Result<(), DeviceError> {
+        if let Some(bufs) = self.decode_taps.as_mut() {
+            bufs.reclaim_qsa_pool();
+        }
+        if let Some(bufs) = self.batch_taps.as_mut() {
+            bufs.reclaim_qsa_pool();
+        }
+        if let Some(bufs) = self.verify_taps.as_mut() {
+            bufs.reclaim_qsa_pool();
+        }
+        for ring in &mut self.gdn_boundaries {
+            ring.reset(cuda)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn evict_verify(&mut self) {
+        self.verify_taps = None;
+        for ring in &mut self.gdn_boundaries {
+            ring.verify_inputs = None;
+            ring.verify_rows = 0;
+            ring.prev_buf = None;
+            ring.prev_valid = [false; 3];
+            ring.has_prev = false;
+        }
+    }
+
+    pub(super) fn vram_bytes(&self) -> usize {
+        self.decode_taps
+            .as_ref()
+            .map_or(0, SidecarTapBuffers::byte_len)
+            + self
+                .batch_taps
+                .as_ref()
+                .map_or(0, SidecarTapBuffers::byte_len)
+            + self
+                .verify_taps
+                .as_ref()
+                .map_or(0, SidecarTapBuffers::byte_len)
+            + self
+                .gdn_boundaries
+                .iter()
+                .map(GdnBoundaryRing::byte_len)
+                .sum::<usize>()
+    }
+}
+
+type SidecarGdnRefs<'a> = (
+    Vec<(usize, &'a DeviceBuffer)>,
+    Vec<(usize, &'a DeviceBuffer, [bool; 3])>,
+    Vec<sidecar::TargetGdnView<'a>>,
+);
+
+impl DeviceModel {
+    pub(in crate::device) fn collect_sidecar_gdn_refs<'a>(
+        layers: &'a [DeviceLayer],
+        capture: &'a SidecarCapture,
+    ) -> SidecarGdnRefs<'a> {
+        let mut gdn_states = Vec::with_capacity(capture.gdn_boundaries.len());
+        let mut gdn_boundaries = Vec::with_capacity(capture.gdn_boundaries.len());
+        let mut gdn_views = Vec::with_capacity(capture.gdn_boundaries.len());
+        for ring in &capture.gdn_boundaries {
+            if let Some(dn) = layers.get(ring.layer).and_then(|l| l.delta_net.as_ref()) {
+                gdn_states.push((ring.layer, &dn.recurrent_state));
+                gdn_boundaries.push((ring.layer, &ring.buf, ring.valid));
+                gdn_views.push(sidecar::TargetGdnView {
+                    layer: ring.layer,
+                    rec_state: &dn.recurrent_state,
+                    boundary_x: &ring.buf,
+                    boundary_valid: ring.valid,
+                });
+            }
+        }
+        (gdn_states, gdn_boundaries, gdn_views)
+    }
+
+    pub(in crate::device) fn make_sidecar_ctx<'a>(
+        &'a self,
+        gdn_states: &'a [(usize, &'a DeviceBuffer)],
+        gdn_boundaries: &'a [(usize, &'a DeviceBuffer, [bool; 3])],
+        target_pos: usize,
+    ) -> sidecar::SidecarTargetCtx<'a> {
+        sidecar::SidecarTargetCtx {
+            cuda: &self.cuda,
+            blas: &self.blas,
+            mma_terms: self.mma_terms,
+            int8_decode: self.int8_decode,
+            embedding: &self.embedding,
+            resident_embedding: self.resident_embedding.as_ref(),
+            embedding_norm: self
+                .embedding_norm
+                .as_ref()
+                .or_else(|| self.looped.as_deref().and_then(|l| l.embedding_norm_buf())),
+            output: &self.output,
+            lm_head_screen: self.lm_head_screen.as_ref(),
+            target_hidden: self.dims.hidden,
+            embedding_multiplier: self.embedding_multiplier,
+            mu_p_scale: self.mu_p_scale,
+            lm_head_multiplier: self.lm_head_multiplier,
+            final_logit_softcap: self.final_logit_softcap,
+            rms_epsilon: self.rms_epsilon,
+            unpadded_vocab_size: self.output_vocab_len(),
+            kv_cache: &self.kv,
+            gdn_states,
+            gdn_boundaries,
+            target_pos,
+        }
+    }
+
+    pub(in crate::device) fn commit_sidecar_taps(
+        &mut self,
+        start_pos: usize,
+        seq_len: usize,
+        slot: SidecarCaptureSlot,
+        is_verify: bool,
+    ) -> Result<(), DeviceError> {
+        let (Some(mut sidecar), Some(mut capture)) =
+            (self.sidecar.take(), self.sidecar_capture.take())
+        else {
+            return Ok(());
+        };
+        let target_pos = if is_verify { start_pos } else { self.pos };
+        let res = (|| -> Result<(), DeviceError> {
+            let (gdn_states, gdn_boundaries, gdn_views) =
+                Self::collect_sidecar_gdn_refs(&self.layers, &capture);
+            let ctx = self.make_sidecar_ctx(&gdn_states, &gdn_boundaries, target_pos);
+            let bufs = capture
+                .slot_buffers(slot)
+                .ok_or_else(|| shape("sidecar", "missing captured tap buffers"))?;
+            let taps = sidecar::SidecarCapturedTaps {
+                start_pos,
+                seq_len,
+                hidden_taps: &bufs.hidden_taps,
+                aux_prev_taps: &bufs.aux_prev_taps,
+                final_hidden: bufs.final_hidden.as_ref(),
+                gdn_views: &gdn_views,
+                qsa_indices: &bufs.qsa_indices,
+            };
+            if is_verify {
+                sidecar.on_verify_taps(&ctx, &taps)
+            } else {
+                sidecar.on_target_commit(&ctx, &taps)
+            }
+        })();
+        if let Some(bufs) = capture.slot_buffers_mut(slot) {
+            bufs.reclaim_qsa_pool();
+        }
+        self.sidecar = Some(sidecar);
+        self.sidecar_capture = Some(capture);
+        res
+    }
+
+    pub(in crate::device) fn commit_sidecar_block(
+        &mut self,
+        keep: usize,
+    ) -> Result<(), DeviceError> {
+        let (Some(mut sidecar), Some(mut capture)) =
+            (self.sidecar.take(), self.sidecar_capture.take())
+        else {
+            return Ok(());
+        };
+        let target_pos = self.pos;
+        let hidden = self.dims.hidden;
+        let res = (|| -> Result<(), DeviceError> {
+            for ring in &mut capture.gdn_boundaries {
+                ring.save_prev(&self.cuda, hidden)?;
+                ring.commit_verify(&self.cuda, keep, hidden)?;
+            }
+            let (gdn_states, gdn_boundaries, _) =
+                Self::collect_sidecar_gdn_refs(&self.layers, &capture);
+            let ctx = self.make_sidecar_ctx(&gdn_states, &gdn_boundaries, target_pos);
+            sidecar.on_commit_block(&ctx, keep)
+        })();
+        self.sidecar = Some(sidecar);
+        self.sidecar_capture = Some(capture);
+        res
     }
 }

@@ -21,11 +21,11 @@ use super::{
     DeviceAttention, DeviceError, DeviceFfn, DeviceKv, DeviceKvSnapshot, DeviceKvStorage,
     DeviceKvType, DeviceLayer, DeviceModel, DeviceSequenceState, GraphCache, HeadOutput,
     Int8Decode, MmaTerms, MoeBatchScratch, PhaseScope, Resident, ResidentLayout, Scratch,
-    WeightCache, WeightSeen, account_weight, allocate_kv, allocate_kv_storage, branch_scale,
-    check_weight_shape, ffn_quantised_width, host_embedding_row, layer_head_count, matvec_selected,
-    matvec_selected_ready, push_kv_park_slices, quantised_width, require_device_weight,
-    routed_activation, run_ffn, shape, try_dp4a_group, unsupported, upload_router_and_bias,
-    upload_values, upload_weight,
+    SidecarCapture, SidecarCaptureSlot, WeightCache, WeightSeen, account_weight, allocate_kv,
+    allocate_kv_storage, branch_scale, check_weight_shape, ffn_quantised_width, host_embedding_row,
+    layer_head_count, matvec_selected, matvec_selected_ready, push_kv_park_slices, quantised_width,
+    require_device_weight, routed_activation, run_ffn, shape, try_dp4a_group, unsupported,
+    upload_router_and_bias, upload_values, upload_weight,
 };
 use crate::moe::{
     NativeExpertWeights, RoutedActivation, RoutedScratch, TableGateUpLayout, routed_ffn,
@@ -891,6 +891,7 @@ pub(super) struct DeviceLooped {
     max_verify_batch: usize,
     verify_start: Option<usize>,
     verify_len: usize,
+    ring_saved: Vec<super::prefill::RingRows>,
     adaptive: Option<(AdaptiveExitRule, KvSkipPolicy)>,
     adaptive_stats: AdaptiveLoopStats,
 }
@@ -1021,6 +1022,7 @@ impl LoopedStatic {
             max_verify_batch: self.max_verify_batch,
             verify_start: None,
             verify_len: 0,
+            ring_saved: Vec::new(),
             adaptive: None,
             adaptive_stats: AdaptiveLoopStats::default(),
         })
@@ -1028,6 +1030,83 @@ impl LoopedStatic {
 }
 
 impl DeviceLooped {
+    pub(super) fn total_visits(&self, layer_count: usize) -> usize {
+        let loop_start = self.loop_start.min(layer_count);
+        let loop_end = self.loop_end.min(layer_count);
+        layer_count + loop_end.saturating_sub(loop_start) * self.passes.saturating_sub(1)
+    }
+
+    pub(super) fn clear_verify_state(&mut self) {
+        self.verify_start = None;
+        self.verify_len = 0;
+        self.ring_saved.clear();
+    }
+
+    pub(super) fn prepare_verify(
+        &mut self,
+        cuda: &Cuda,
+        layers: &[DeviceLayer],
+        max_verify_batch: usize,
+        vocab: usize,
+    ) -> Result<(), DeviceError> {
+        if max_verify_batch == 0 {
+            return Ok(());
+        }
+        for (layer, layer_visits) in layers.iter().zip(&mut self.visits) {
+            let convs = [
+                layer.block.as_ref().and_then(|b| b.key_conv.as_ref()),
+                layer.block.as_ref().and_then(|b| b.value_conv.as_ref()),
+                layer.block.as_ref().and_then(|b| b.post_attn_conv.as_ref()),
+                layer.block.as_ref().and_then(|b| b.post_ffn_conv.as_ref()),
+            ];
+            for visit in layer_visits {
+                for slot in 0..4 {
+                    let Some(st) = &visit.conv[slot] else {
+                        continue;
+                    };
+                    let ch = convs[slot]
+                        .map(|c| match c {
+                            DeviceDepthwiseConv::Static { channels, .. } => *channels,
+                            DeviceDepthwiseConv::Dynamic {
+                                heads, head_dim, ..
+                            } => heads * head_dim,
+                        })
+                        .unwrap_or(visit.conv_channels[slot]);
+                    let need = st.len() + max_verify_batch * ch;
+                    if visit.conv_rollback[slot]
+                        .as_ref()
+                        .is_none_or(|rb| rb.len() < need)
+                    {
+                        visit.conv_rollback[slot] = Some(cuda.alloc_f32(need)?);
+                    }
+                }
+            }
+        }
+        let need_logits = max_verify_batch * vocab;
+        if self
+            .verify_logits
+            .as_ref()
+            .is_none_or(|buf| buf.len() < need_logits)
+        {
+            self.verify_logits = Some(cuda.alloc_f32(need_logits)?);
+        }
+        if self
+            .verify_argmax
+            .as_ref()
+            .is_none_or(|buf| buf.len() < max_verify_batch)
+        {
+            self.verify_argmax = Some(cuda.alloc_i32(max_verify_batch)?);
+        }
+        if self
+            .verify_batch
+            .as_ref()
+            .is_some_and(|b| b.cap < max_verify_batch)
+        {
+            self.verify_batch = None;
+        }
+        self.max_verify_batch = self.max_verify_batch.max(max_verify_batch);
+        Ok(())
+    }
     pub(super) fn new_sequence_state(
         &self,
         cuda: &Cuda,
@@ -1479,6 +1558,7 @@ impl DeviceLooped {
     pub(super) fn reset(&mut self, cuda: &Cuda) -> Result<(), DeviceError> {
         self.verify_start = None;
         self.verify_len = 0;
+        self.ring_saved.clear();
         if let Some(taps) = &mut self.taps {
             taps.rows = 0;
         }
@@ -1538,6 +1618,7 @@ impl DeviceLooped {
     ) -> Result<(), DeviceError> {
         self.verify_start = None;
         self.verify_len = 0;
+        self.ring_saved.clear();
         if let Some(taps) = &mut self.taps {
             taps.rows = 0;
         }
@@ -2628,6 +2709,26 @@ fn run_message_gate(
     Ok(())
 }
 
+fn record_looped_hidden_tap(
+    cuda: &Cuda,
+    taps: &mut Option<DeviceLoopedTaps>,
+    sidecar_capture: Option<(&mut SidecarCapture, SidecarCaptureSlot)>,
+    exec_visit: usize,
+    src: &DeviceBuffer,
+    n: usize,
+    hidden: usize,
+) -> Result<(), DeviceError> {
+    if let Some(dt) = taps {
+        dt.record(cuda, exec_visit, src, n)?;
+    }
+    if let Some((cap, slot)) = sidecar_capture
+        && let Some(bufs) = cap.slot_buffers_mut(slot)
+    {
+        bufs.record_hidden(cuda, exec_visit, src, n, hidden, hidden)?;
+    }
+    Ok(())
+}
+
 /// Executes one token through the block-residual / looped decoder path with
 /// optional device-side `step_meta` for whole-token CUDA graph capture.
 #[allow(clippy::too_many_arguments)]
@@ -2650,6 +2751,7 @@ pub(super) fn run_looped_core_layers(
     dev_meta: Option<&DeviceBuffer>,
     mut graphs: Option<&mut GraphCache>,
     mut taps: Option<&mut Vec<Vec<f32>>>,
+    mut sidecar_capture: Option<&mut SidecarCapture>,
 ) -> Result<bool, DeviceError> {
     if let Some(norm) = &looped.embedding_norm {
         rmsnorm(cuda, &mut scratch.norm, &scratch.x, norm, eps)?;
@@ -2672,6 +2774,7 @@ pub(super) fn run_looped_core_layers(
     let passes = looped.passes;
     looped.verify_start = None;
     looped.verify_len = 0;
+    looped.ring_saved.clear();
     if let Some(dt) = &mut looped.taps {
         dt.rows = 0;
     }
@@ -2679,9 +2782,17 @@ pub(super) fn run_looped_core_layers(
 
     // Pre-loop layers (visit 0, no messages).
     for index in 0..loop_start {
-        if let Some(dt) = &mut looped.taps {
-            dt.record(cuda, exec_visit, &scratch.x, 1)?;
-        }
+        record_looped_hidden_tap(
+            cuda,
+            &mut looped.taps,
+            sidecar_capture
+                .as_deref_mut()
+                .map(|c| (c, SidecarCaptureSlot::Decode)),
+            exec_visit,
+            &scratch.x,
+            1,
+            hidden,
+        )?;
         run_looped_layer(
             cuda,
             blas,
@@ -2721,9 +2832,17 @@ pub(super) fn run_looped_core_layers(
 
         // First loop pass (visit 0, no messages).
         for index in loop_start..loop_end {
-            if let Some(dt) = &mut looped.taps {
-                dt.record(cuda, exec_visit, &scratch.x, 1)?;
-            }
+            record_looped_hidden_tap(
+                cuda,
+                &mut looped.taps,
+                sidecar_capture
+                    .as_deref_mut()
+                    .map(|c| (c, SidecarCaptureSlot::Decode)),
+                exec_visit,
+                &scratch.x,
+                1,
+                hidden,
+            )?;
             run_looped_layer(
                 cuda,
                 blas,
@@ -2775,9 +2894,17 @@ pub(super) fn run_looped_core_layers(
             copy_d2d(cuda, &scratch.x, 0, &looped.scratch.pre_hidden, 0, hidden)?;
             block_count = pre_count;
             for index in loop_start..loop_end {
-                if let Some(dt) = &mut looped.taps {
-                    dt.record(cuda, exec_visit, &scratch.x, 1)?;
-                }
+                record_looped_hidden_tap(
+                    cuda,
+                    &mut looped.taps,
+                    sidecar_capture
+                        .as_deref_mut()
+                        .map(|c| (c, SidecarCaptureSlot::Decode)),
+                    exec_visit,
+                    &scratch.x,
+                    1,
+                    hidden,
+                )?;
                 let loop_idx = index - loop_start;
                 let mq = looped.message_queries.get(loop_idx).ok_or_else(|| {
                     unsupported(format!("loop layer {loop_idx} has no message queries"))
@@ -2858,9 +2985,17 @@ pub(super) fn run_looped_core_layers(
 
     // Post-loop layers (visit 0, no messages).
     for index in loop_end..layer_count {
-        if let Some(dt) = &mut looped.taps {
-            dt.record(cuda, exec_visit, &scratch.x, 1)?;
-        }
+        record_looped_hidden_tap(
+            cuda,
+            &mut looped.taps,
+            sidecar_capture
+                .as_deref_mut()
+                .map(|c| (c, SidecarCaptureSlot::Decode)),
+            exec_visit,
+            &scratch.x,
+            1,
+            hidden,
+        )?;
         run_looped_layer(
             cuda,
             blas,
@@ -2909,6 +3044,7 @@ pub(super) fn run_looped_core_layers(
         mode,
         block_count,
         exec_visit,
+        sidecar_capture,
     )
 }
 
@@ -2928,6 +3064,7 @@ fn run_looped_head(
     mode: Int8Decode,
     block_count: usize,
     exec_visit: usize,
+    mut sidecar_capture: Option<&mut SidecarCapture>,
 ) -> Result<bool, DeviceError> {
     let _p = PhaseScope::new(cuda, Phase::OutputNorm);
     let lm_ready = super::lm_head_quantised_width_for_screen(output, mode, lm_head_screen);
@@ -2962,8 +3099,20 @@ fn run_looped_head(
         }),
     )?;
     drop(section);
-    if let Some(dt) = &mut looped.taps {
-        dt.record(cuda, exec_visit, &scratch.norm, 1)?;
+    record_looped_hidden_tap(
+        cuda,
+        &mut looped.taps,
+        sidecar_capture
+            .as_deref_mut()
+            .map(|c| (c, SidecarCaptureSlot::Decode)),
+        exec_visit,
+        &scratch.norm,
+        1,
+        hidden,
+    )?;
+    if let Some(bufs) = sidecar_capture.and_then(|c| c.slot_buffers_mut(SidecarCaptureSlot::Decode))
+    {
+        bufs.record_final_hidden(cuda, &scratch.norm, 1, hidden)?;
     }
     drop(_p);
 
@@ -3240,6 +3389,7 @@ fn run_looped_core_adaptive(
             mode,
             block_count,
             layer_count,
+            None,
         )?;
         return Ok(1);
     }
@@ -3319,6 +3469,7 @@ fn run_looped_core_adaptive(
             mode,
             *block_count,
             layer_count,
+            None,
         )?;
         let row = &mut scratch.host_logits[..keep_vocab];
         scratch.logits.download_f32_prefix(cuda, row)?;
@@ -3361,6 +3512,7 @@ fn run_looped_core_adaptive(
             mode,
             block_count,
             layer_count,
+            None,
         )?;
         let row = &mut scratch.host_logits[..keep_vocab];
         scratch.logits.download_f32_prefix(cuda, row)?;
@@ -3624,6 +3776,7 @@ fn run_looped_core_adaptive(
             mode,
             block_count,
             layer_count,
+            None,
         )?;
     }
 
@@ -3647,6 +3800,7 @@ impl DeviceModel {
             lm_head_screen,
             head_input,
             looped,
+            sidecar_capture,
             dims,
             unpadded_vocab_size,
             rms_epsilon,
@@ -3665,6 +3819,11 @@ impl DeviceModel {
             .ok_or_else(|| unsupported("missing looped decoder state"))?;
         let position = *model_pos;
         if let Some((rule, policy)) = looped.adaptive {
+            if sidecar_capture.is_some() {
+                return Err(unsupported(
+                    "sidecar drafter is not supported with adaptive looping",
+                ));
+            }
             let keep_vocab = if *unpadded_vocab_size > 0 && *unpadded_vocab_size < dims.vocab {
                 *unpadded_vocab_size
             } else {
@@ -3693,6 +3852,14 @@ impl DeviceModel {
             *model_pos += 1;
             return Ok(false);
         }
+        let active_capture = if head_output == HeadOutput::None {
+            None
+        } else {
+            if let Some(cap) = sidecar_capture.as_mut() {
+                cap.prepare_slot(cuda, SidecarCaptureSlot::Decode, 1, dims.hidden)?;
+            }
+            sidecar_capture.as_mut()
+        };
         let screen_req = match head_output {
             HeadOutput::FullLogits | HeadOutput::None => None,
             HeadOutput::Argmax => lm_head_screen.as_ref().map(|s| (s, false)),
@@ -3717,8 +3884,12 @@ impl DeviceModel {
             None,
             Some(graphs),
             taps,
+            active_capture,
         )?;
         *model_pos += 1;
+        if head_output != HeadOutput::None && self.sidecar.is_some() {
+            self.commit_sidecar_taps(position, 1, SidecarCaptureSlot::Decode, false)?;
+        }
         Ok(screened)
     }
 }
@@ -4970,7 +5141,7 @@ impl LoopedBatch {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LoopedLogitsMode {
+pub(super) enum LoopedLogitsMode {
     None,
     LastRow,
     AllRows,
@@ -4984,12 +5155,18 @@ impl DeviceModel {
     /// across the chunk, batched attention when the KV ring does not wrap, and
     /// expert-grouped MoE (`moe_block_seq`) for host-routed layers. The output
     /// head runs only on the final token of the final chunk.
-    pub(super) fn prefill_looped(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DeviceError> {
+    pub(super) fn prefill_looped(
+        &mut self,
+        tokens: &[u32],
+        suppress_sidecar: bool,
+    ) -> Result<Vec<f32>, DeviceError> {
         let n = tokens.len();
         if n < 2 {
-            return self.prefill_token_by_token(
+            return self.prefill_serial(
                 tokens,
+                None,
                 "fewer than two tokens: batched prefill needs at least two rows".into(),
+                suppress_sidecar,
             );
         }
         let tap_cap_limit = self
@@ -5005,10 +5182,19 @@ impl DeviceModel {
             Some(tcap) => max_cap.min(tcap),
             None => max_cap,
         };
+        let total_visits = self
+            .looped
+            .as_deref()
+            .map_or(0, |l| l.total_visits(self.layers.len()));
+        let sidecar_wants_final = !suppress_sidecar
+            && self.sidecar_capture.as_ref().is_some_and(|c| {
+                c.tap_spec.needs_final_hidden || c.tap_spec.hidden_layers.contains(&total_visits)
+            });
         let need_block_outs = self
             .looped
             .as_deref()
-            .is_some_and(DeviceLooped::wants_final_tap);
+            .is_some_and(DeviceLooped::wants_final_tap)
+            || sidecar_wants_final;
         // Step down by balanced chunk counts (`ceil(n / chunks)`) before
         // halving, so an 840-token prompt tries 420 -> 280 -> 210 rather than
         // dropping straight from 256 to 128 and doubling host-expert passes.
@@ -5029,7 +5215,7 @@ impl DeviceModel {
                 Err(error) => {
                     let reason =
                         format!("looped batch scratch for {n} rows did not allocate: {error}");
-                    return self.prefill_token_by_token(tokens, reason);
+                    return self.prefill_serial(tokens, None, reason, suppress_sidecar);
                 }
             }
         };
@@ -5054,6 +5240,18 @@ impl DeviceModel {
             } else {
                 LoopedLogitsMode::None
             };
+            let sidecar_slot = if !suppress_sidecar && let Some(cap) = self.sidecar_capture.as_mut()
+            {
+                cap.prepare_slot(
+                    &self.cuda,
+                    SidecarCaptureSlot::Batch,
+                    chunk.len(),
+                    self.dims.hidden,
+                )?;
+                Some(SidecarCaptureSlot::Batch)
+            } else {
+                None
+            };
             let (mut rows, _) = self.prefill_looped_chunk(
                 chunk,
                 &mut batch,
@@ -5063,8 +5261,12 @@ impl DeviceModel {
                 mode,
                 None,
                 false,
+                sidecar_slot,
             )?;
             self.inject_mtp_taps_if_active(chunk_start, chunk.len())?;
+            if let Some(slot) = sidecar_slot {
+                self.commit_sidecar_taps(chunk_start, chunk.len(), slot, false)?;
+            }
             if is_last {
                 logits = rows.pop().unwrap_or_default();
             }
@@ -5087,7 +5289,8 @@ impl DeviceModel {
         &mut self,
         tokens: &[u32],
     ) -> Result<Vec<Vec<f32>>, DeviceError> {
-        let (rows, _) = self.verify_tokens_looped_inner(tokens, LoopedLogitsMode::AllRows)?;
+        let (rows, _) =
+            self.verify_tokens_looped_with_sidecar(tokens, LoopedLogitsMode::AllRows, None)?;
         Ok(rows)
     }
 
@@ -5097,14 +5300,16 @@ impl DeviceModel {
         &mut self,
         tokens: &[u32],
     ) -> Result<Vec<i32>, DeviceError> {
-        let (_, ids) = self.verify_tokens_looped_inner(tokens, LoopedLogitsMode::AllRowsArgmax)?;
+        let (_, ids) =
+            self.verify_tokens_looped_with_sidecar(tokens, LoopedLogitsMode::AllRowsArgmax, None)?;
         Ok(ids)
     }
 
-    fn verify_tokens_looped_inner(
+    pub(super) fn verify_tokens_looped_with_sidecar(
         &mut self,
         tokens: &[u32],
         logits_mode: LoopedLogitsMode,
+        sidecar_slot: Option<SidecarCaptureSlot>,
     ) -> Result<(Vec<Vec<f32>>, Vec<i32>), DeviceError> {
         let n = tokens.len();
         if n == 0 {
@@ -5123,6 +5328,38 @@ impl DeviceModel {
                 max: self.dims.max_context,
             });
         }
+        let start = self.pos;
+        if self
+            .looped
+            .as_deref()
+            .is_some_and(DeviceLooped::has_ring_kv)
+        {
+            let mut saved = self
+                .looped
+                .as_deref_mut()
+                .map(|l| std::mem::take(&mut l.ring_saved))
+                .unwrap_or_default();
+            let save_res = (|| -> Result<(), DeviceError> {
+                let looped = self
+                    .looped
+                    .as_deref()
+                    .ok_or_else(|| unsupported("missing looped decoder state"))?;
+                for (layer_idx, layer_visits) in looped.visits.iter().enumerate() {
+                    for (visit_idx, visit) in layer_visits.iter().enumerate() {
+                        if visit.kv.ring {
+                            super::prefill::save_cache_ring_rows(
+                                &self.cuda, &mut saved, layer_idx, visit_idx, &visit.kv, start, n,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Some(looped) = self.looped.as_deref_mut() {
+                looped.ring_saved = saved;
+            }
+            save_res?;
+        }
         let mut batch = match self
             .looped
             .as_deref_mut()
@@ -5132,7 +5369,6 @@ impl DeviceModel {
             None => Box::new(LoopedBatch::new(&self.cuda, self, max_verify, true)?),
         };
         batch.tiled = !self.untiled_prefill_attention;
-        let start = self.pos;
         let result = self.prefill_looped_chunk(
             tokens,
             &mut batch,
@@ -5140,6 +5376,7 @@ impl DeviceModel {
             logits_mode,
             None,
             true,
+            sidecar_slot,
         );
         if let Some(looped) = self.looped.as_deref_mut() {
             looped.verify_batch = Some(batch);
@@ -5190,6 +5427,18 @@ impl DeviceModel {
                         copy_d2d(cuda, st, 0, rb, accepted * ch, st.len())?;
                     }
                 }
+            }
+        }
+        for rows in &looped.ring_saved {
+            if let Some(visit) = looped
+                .visits
+                .get(rows.layer)
+                .and_then(|v| v.get(rows.visit))
+                && visit.kv.ring
+            {
+                super::prefill::restore_cache_ring_rows(
+                    cuda, &visit.kv, rows, start, accepted, total,
+                )?;
             }
         }
         Ok(())
@@ -5253,6 +5502,7 @@ impl DeviceModel {
             LoopedLogitsMode::AllRows,
             Some(&mut decode_cache.logits),
             false,
+            None,
         );
         if let Some(looped) = self.looped.as_deref_mut() {
             looped.decode_batch = Some(decode_cache);
@@ -5267,6 +5517,7 @@ impl DeviceModel {
         Ok(rows)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prefill_looped_chunk(
         &mut self,
         tokens: &[u32],
@@ -5275,6 +5526,7 @@ impl DeviceModel {
         logits_mode: LoopedLogitsMode,
         ext_logits: Option<&mut DeviceBuffer>,
         record_rollback: bool,
+        sidecar_slot: Option<SidecarCaptureSlot>,
     ) -> Result<(Vec<Vec<f32>>, Vec<i32>), DeviceError> {
         let n = tokens.len();
         let hidden = self.dims.hidden;
@@ -5320,6 +5572,7 @@ impl DeviceModel {
             output,
             head_input,
             looped,
+            sidecar_capture,
             lm_head_multiplier,
             final_logit_softcap,
             attn_logit_softcap,
@@ -5355,8 +5608,16 @@ impl DeviceModel {
 
         // Pre-loop layers.
         for index in 0..loop_start {
-            if !is_decode && let Some(dt) = &mut looped.taps {
-                dt.record(cuda, exec_visit, &batch.x, n)?;
+            if !is_decode {
+                record_looped_hidden_tap(
+                    cuda,
+                    &mut looped.taps,
+                    sidecar_capture.as_mut().zip(sidecar_slot),
+                    exec_visit,
+                    &batch.x,
+                    n,
+                    hidden,
+                )?;
             }
             prefill_looped_layer(
                 &gemm,
@@ -5398,8 +5659,16 @@ impl DeviceModel {
             }
 
             for index in loop_start..loop_end {
-                if !is_decode && let Some(dt) = &mut looped.taps {
-                    dt.record(cuda, exec_visit, &batch.x, n)?;
+                if !is_decode {
+                    record_looped_hidden_tap(
+                        cuda,
+                        &mut looped.taps,
+                        sidecar_capture.as_mut().zip(sidecar_slot),
+                        exec_visit,
+                        &batch.x,
+                        n,
+                        hidden,
+                    )?;
                 }
                 prefill_looped_layer(
                     &gemm,
@@ -5458,8 +5727,16 @@ impl DeviceModel {
                 }
                 block_count = pre_count;
                 for index in loop_start..loop_end {
-                    if !is_decode && let Some(dt) = &mut looped.taps {
-                        dt.record(cuda, exec_visit, &batch.x, n)?;
+                    if !is_decode {
+                        record_looped_hidden_tap(
+                            cuda,
+                            &mut looped.taps,
+                            sidecar_capture.as_mut().zip(sidecar_slot),
+                            exec_visit,
+                            &batch.x,
+                            n,
+                            hidden,
+                        )?;
                     }
                     let loop_idx = index - loop_start;
                     let mq = looped.message_queries.get(loop_idx).ok_or_else(|| {
@@ -5541,8 +5818,16 @@ impl DeviceModel {
 
         // Post-loop layers.
         for index in loop_end..layer_count {
-            if !is_decode && let Some(dt) = &mut looped.taps {
-                dt.record(cuda, exec_visit, &batch.x, n)?;
+            if !is_decode {
+                record_looped_hidden_tap(
+                    cuda,
+                    &mut looped.taps,
+                    sidecar_capture.as_mut().zip(sidecar_slot),
+                    exec_visit,
+                    &batch.x,
+                    n,
+                    hidden,
+                )?;
             }
             prefill_looped_layer(
                 &gemm,
@@ -5575,8 +5860,13 @@ impl DeviceModel {
         if !is_decode {
             *model_pos += n;
         }
-        let want_final_tap =
-            !is_decode && looped.taps.as_ref().is_some_and(|dt| dt.wants(exec_visit));
+        let sidecar_wants_final = !is_decode
+            && sidecar_slot.is_some()
+            && sidecar_capture.as_ref().is_some_and(|c| {
+                c.tap_spec.needs_final_hidden || c.tap_spec.hidden_layers.contains(&exec_visit)
+            });
+        let want_final_tap = !is_decode
+            && (looped.taps.as_ref().is_some_and(|dt| dt.wants(exec_visit)) || sidecar_wants_final);
         let compute_logits = logits_mode != LoopedLogitsMode::None;
         let all_logits = matches!(
             logits_mode,
@@ -5629,8 +5919,21 @@ impl DeviceModel {
                 n,
             )?;
             drop(section);
-            if !is_decode && let Some(dt) = &mut looped.taps {
-                dt.record(cuda, exec_visit, &batch.mlp_normed, n)?;
+            if !is_decode {
+                record_looped_hidden_tap(
+                    cuda,
+                    &mut looped.taps,
+                    sidecar_capture.as_mut().zip(sidecar_slot),
+                    exec_visit,
+                    &batch.mlp_normed,
+                    n,
+                    hidden,
+                )?;
+                if let (Some(slot), Some(cap)) = (sidecar_slot, sidecar_capture.as_mut())
+                    && let Some(bufs) = cap.slot_buffers_mut(slot)
+                {
+                    bufs.record_final_hidden(cuda, &batch.mlp_normed, n, hidden)?;
+                }
             }
             if !compute_logits {
                 return Ok((Vec::new(), Vec::new()));

@@ -782,6 +782,7 @@ pub(crate) struct ServeLoadOpts {
     pub draft_model: Option<PathBuf>,
     pub draft_tokens: usize,
     pub draft_confidence: f64,
+    pub draft_codebook_placement: crate::DraftCodebookPlacementArg,
     pub lookup: usize,
     pub lookup_index: Option<PathBuf>,
     pub prefix_cache_tokens: usize,
@@ -813,6 +814,7 @@ struct ModelLoadOpts {
     draft_model: Option<PathBuf>,
     draft_tokens: usize,
     draft_confidence: f64,
+    draft_codebook_placement: crate::DraftCodebookPlacementArg,
     lookup: usize,
     lookup_index: Option<PathBuf>,
     tokenizer_paths: TokenizerPaths,
@@ -824,6 +826,35 @@ struct ModelLoadOpts {
     sigma: crate::sigma::Request,
 }
 
+/// Validates mutually exclusive and dependent speculative decoding CLI flags.
+pub(crate) fn validate_speculative_flags(
+    mtp: bool,
+    mtp_steps: Option<usize>,
+    draft_model: Option<&Path>,
+    lookup: usize,
+    lookup_index: Option<&Path>,
+) -> Result<(), crate::paths::Usage> {
+    use crate::paths::Usage;
+    if mtp && draft_model.is_some() {
+        return Err(Usage("--mtp and --draft-model cannot be combined".into()));
+    }
+    if mtp_steps.is_some() && !mtp {
+        return Err(Usage("--mtp-steps requires --mtp".into()));
+    }
+    if mtp_steps == Some(0) {
+        return Err(Usage("--mtp-steps must be at least 1".into()));
+    }
+    if lookup > 0 && (mtp || draft_model.is_some()) {
+        return Err(Usage(
+            "--lookup cannot be combined with --mtp or --draft-model".into(),
+        ));
+    }
+    if lookup == 0 && lookup_index.is_some() {
+        return Err(Usage("--lookup-index requires --lookup".into()));
+    }
+    Ok(())
+}
+
 /// Loads `path` with the run flags, ready to take turns.
 pub(crate) fn load(
     path: &Path,
@@ -831,15 +862,13 @@ pub(crate) fn load(
     cfg: &config::Config,
     seed: i64,
 ) -> Result<Loaded, Box<dyn std::error::Error>> {
-    if cli.mtp && cli.draft_model.is_some() {
-        return Err("--mtp and --draft-model cannot be combined".into());
-    }
-    if cli.lookup > 0 && (cli.mtp || cli.draft_model.is_some()) {
-        return Err("--lookup cannot be combined with --mtp or --draft-model".into());
-    }
-    if cli.lookup == 0 && cli.lookup_index.is_some() {
-        return Err("--lookup-index requires --lookup".into());
-    }
+    validate_speculative_flags(
+        cli.mtp,
+        cli.mtp_steps,
+        cli.draft_model.as_deref(),
+        cli.lookup,
+        cli.lookup_index.as_deref(),
+    )?;
     let mtp_steps = cli
         .mtp_steps
         .or((cli.draft_tokens > 0).then_some(cli.draft_tokens));
@@ -861,6 +890,7 @@ pub(crate) fn load(
         draft_model: cli.draft_model.clone(),
         draft_tokens: cli.draft_tokens,
         draft_confidence: cli.draft_confidence,
+        draft_codebook_placement: cli.draft_codebook_placement,
         lookup: cli.lookup,
         lookup_index: cli.lookup_index.clone(),
         tokenizer_paths: TokenizerPaths {
@@ -890,9 +920,22 @@ pub(crate) fn load_for_serve(
     path: &Path,
     serve: &ServeLoadOpts,
 ) -> Result<Loaded, Box<dyn std::error::Error>> {
+    validate_speculative_flags(
+        serve.mtp,
+        serve.mtp_steps,
+        serve.draft_model.as_deref(),
+        serve.lookup,
+        serve.lookup_index.as_deref(),
+    )?;
     let mtp_steps = serve
         .mtp_steps
         .or((serve.draft_tokens > 0).then_some(serve.draft_tokens));
+    let cpu_only = serve.draft_model.as_deref().and_then(|draft| {
+        match crate::inspect_draft_model_kind(draft) {
+            Ok(crate::DraftModelKind::DSpark) => Some("--draft-model runs on the CPU backend only"),
+            _ => None,
+        }
+    });
     let opts = ModelLoadOpts {
         backend: serve.backend.clone(),
         cache_type: serve.cache_type.clone(),
@@ -903,10 +946,7 @@ pub(crate) fn load_for_serve(
         no_swa: false,
         profile: false,
         show_plan: false,
-        cpu_only: serve
-            .draft_model
-            .as_ref()
-            .map(|_| "--draft-model runs on the CPU backend only"),
+        cpu_only,
         mtp: serve.mtp,
         mtp_steps,
         draft_verify_rollback: serve.draft_verify_rollback,
@@ -914,6 +954,7 @@ pub(crate) fn load_for_serve(
         draft_model: serve.draft_model.clone(),
         draft_tokens: serve.draft_tokens,
         draft_confidence: serve.draft_confidence,
+        draft_codebook_placement: serve.draft_codebook_placement,
         lookup: serve.lookup,
         lookup_index: serve.lookup_index.clone(),
         tokenizer_paths: TokenizerPaths::default(),
@@ -974,6 +1015,9 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
             mtp: opts.mtp,
             mtp_steps: opts.mtp_steps,
             draft_verify_rollback: opts.draft_verify_rollback,
+            draft_model: opts.draft_model.as_deref(),
+            draft_tokens: opts.draft_tokens,
+            draft_codebook_placement: opts.draft_codebook_placement,
             specache: opts.specache,
             fp4_kv: opts.cache_type == "fp4",
         },
@@ -1111,6 +1155,14 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
                 };
             match &opts.draft_model {
                 Some(draft) => {
+                    if let Ok(crate::DraftModelKind::Sidecar(arch)) =
+                        crate::inspect_draft_model_kind(draft)
+                    {
+                        return Err(format!(
+                            "sidecar draft model ({arch:?}) runs on CUDA only; cannot load on CPU"
+                        )
+                        .into());
+                    }
                     if opts.specache.is_some() {
                         style::notice(
                             "--specache is not available with --draft-model; decoding without it",
@@ -1388,7 +1440,9 @@ pub(crate) mod tests {
 
     #[test]
     fn lookup_index_requires_lookup() {
-        let cli = run_args(&["--lookup-index", "workspace"]);
+        let mut cli = run_args(&["--lookup-index", "workspace"]);
+        cli.mtp = false;
+        cli.mtp_steps = None;
         let err = load(
             Path::new("missing.mcf"),
             &cli,
@@ -1398,6 +1452,34 @@ pub(crate) mod tests {
         .err()
         .expect("must refuse");
         assert!(err.to_string().contains("--lookup"), "{err}");
+    }
+
+    #[test]
+    fn mtp_steps_requires_mtp_and_positive_steps() {
+        let mut cli = run_args(&["--mtp-steps", "3"]);
+        cli.mtp = false;
+        let err = load(
+            Path::new("missing.mcf"),
+            &cli,
+            &config::Config::default(),
+            1,
+        )
+        .err()
+        .expect("must refuse --mtp-steps without --mtp");
+        assert!(err.to_string().contains("--mtp"), "{err}");
+
+        let mut zero_cli = run_args(&["--mtp", "--mtp-steps", "0"]);
+        zero_cli.mtp = true;
+        zero_cli.mtp_steps = Some(0);
+        let err = load(
+            Path::new("missing.mcf"),
+            &zero_cli,
+            &config::Config::default(),
+            1,
+        )
+        .err()
+        .expect("must refuse --mtp-steps 0");
+        assert!(err.to_string().contains("at least 1"), "{err}");
     }
 
     #[test]

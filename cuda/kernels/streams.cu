@@ -905,10 +905,18 @@ __global__ void stream_mix_up_reduce_quant_table_dp4a_kernel(
 }
 
 // Batched prefill MMA kernels for stream_mix (sm_80+).
-// Shared 32x64 MMA step over KB=2 K-blocks of 32 bytes for a 2x2 warp layout (16x32/warp).
+__device__ __forceinline__ void stream_mix_ldmatrix_x2(unsigned dst[2], const void* smemPtr) {
+    unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(smemPtr));
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+        : "=r"(dst[0]), "=r"(dst[1])
+        : "r"(addr));
+}
+
+// Shared 32xBN MMA step over KB=2 K-blocks of 32 bytes for a 2x2 warp layout (16 x BN/2 per warp).
 template <int BN_W>
-__device__ __forceinline__ void stream_mix_mma_step_32x64(
-    float (&acc)[4][4],
+__device__ __forceinline__ void stream_mix_mma_step(
+    float (&acc)[BN_W / 16][4],
     const int8_t (&ws)[32][64],
     const float (&wsc)[32][2],
     const int8_t (&xs)[BN_W][64],
@@ -920,13 +928,15 @@ __device__ __forceinline__ void stream_mix_mma_step_32x64(
     int g,
     int t) {
 #if __CUDA_ARCH__ >= 800
+    constexpr int NI = BN_W / 16;
+    static_assert(BN_W == 16 || BN_W == 32 || BN_W == 64, "BN_W must be 16, 32, or 64");
     const float2 wsv2_0 = *reinterpret_cast<const float2*>(&wsc[warpM + g][0]);
     const float2 wsv2_1 = *reinterpret_cast<const float2*>(&wsc[warpM + g + 8][0]);
 
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
         if (j >= kbValid) break;
-        unsigned a[4], b[4][2];
+        unsigned a[4], b[NI][2];
         const int rowA = warpM + (lane & 15);
         const int colA = j * 32 + (lane & 16);
         qb_ldmatrix_x4(a, &ws[rowA][qb_swizzle_64(rowA & 15, colA)]);
@@ -934,19 +944,24 @@ __device__ __forceinline__ void stream_mix_mma_step_32x64(
         const float wsv1 = j == 0 ? wsv2_1.x : wsv2_1.y;
 
         const int cb = j * 32 + ((lane & 8) << 1);
+        if constexpr (NI == 1) {
+            const int nb = warpN + (lane & 7);
+            stream_mix_ldmatrix_x2(b[0], &xs[nb][qb_swizzle_64(nb, cb)]);
+        } else {
 #pragma unroll
-        for (int blk = 0; blk < 2; ++blk) {
-            const int nb = warpN + blk * 16 + ((lane >> 4) << 3) + (lane & 7);
-            unsigned tmp[4];
-            qb_ldmatrix_x4(tmp, &xs[nb][qb_swizzle_64(nb, cb)]);
-            b[blk * 2 + 0][0] = tmp[0];
-            b[blk * 2 + 0][1] = tmp[1];
-            b[blk * 2 + 1][0] = tmp[2];
-            b[blk * 2 + 1][1] = tmp[3];
+            for (int blk = 0; blk < NI / 2; ++blk) {
+                const int nb = warpN + blk * 16 + ((lane >> 4) << 3) + (lane & 7);
+                unsigned tmp[4];
+                qb_ldmatrix_x4(tmp, &xs[nb][qb_swizzle_64(nb, cb)]);
+                b[blk * 2 + 0][0] = tmp[0];
+                b[blk * 2 + 0][1] = tmp[1];
+                b[blk * 2 + 1][0] = tmp[2];
+                b[blk * 2 + 1][1] = tmp[3];
+            }
         }
 
 #pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
+        for (int ni = 0; ni < NI; ++ni) {
             const float2 xv =
                 *reinterpret_cast<const float2*>(&xss[(warpN + ni * 8) / 2 + t][j][0]);
             int c0, c1, c2, c3;
@@ -968,6 +983,7 @@ __device__ __forceinline__ void stream_mix_mma_step_32x64(
 #endif
 }
 
+template <int BN>
 __global__ void __launch_bounds__(128) stream_mix_down_batch_mma_kernel(
     const int8_t* __restrict__ down_q,
     const float* __restrict__ down_s,
@@ -981,7 +997,7 @@ __global__ void __launch_bounds__(128) stream_mix_down_batch_mma_kernel(
     int k_split) {
 #if __CUDA_ARCH__ >= 800
     constexpr int BM = 32;
-    constexpr int BN = 64;
+    constexpr int NI = BN / 16;
     constexpr int KB = 2;
     constexpr int LDS = 64;
     constexpr int THREADS = 128;
@@ -997,7 +1013,7 @@ __global__ void __launch_bounds__(128) stream_mix_down_batch_mma_kernel(
     const int g = lane >> 2;
     const int t = lane & 3;
     const int warpM = (warp >> 1) * 16;
-    const int warpN = (warp & 1) * 32;
+    const int warpN = (warp & 1) * (BN / 2);
     const int mBase = static_cast<int>(blockIdx.x) * BM;
     const int nBase = static_cast<int>(blockIdx.y) * BN;
 
@@ -1007,13 +1023,14 @@ __global__ void __launch_bounds__(128) stream_mix_down_batch_mma_kernel(
     const int ktEnd = min(totalTiles, ktStart + tilesPerSplit);
     if (ktStart >= ktEnd) return;
 
-    constexpr int X_ITEMS = 2;
+    constexpr int X_CHUNKS = BN * (LDS / 16);
+    constexpr int X_ITEMS = (X_CHUNKS + THREADS - 1) / THREADS;
     const int8_t* xg[X_ITEMS];
     unsigned xDst[X_ITEMS];
 #pragma unroll
     for (int i = 0; i < X_ITEMS; ++i) {
         const int c = tid + i * THREADS;
-        const int r = c >> 2;
+        const int r = min(c >> 2, BN - 1);
         const int off = (c & 3) * 16;
         const int gn = min(nBase + r, n - 1);
         xg[i] = xq + static_cast<size_t>(gn) * width + off;
@@ -1021,9 +1038,10 @@ __global__ void __launch_bounds__(128) stream_mix_down_batch_mma_kernel(
     }
     const int xsRow = tid >> 1;
     const int xsJ = tid & 1;
-    const int xsGn = min(nBase + xsRow, n - 1);
+    const int xsRowClamped = min(xsRow, BN - 1);
+    const int xsGn = min(nBase + xsRowClamped, n - 1);
     const float* xsg = xsc + static_cast<size_t>(xsGn) * down_bpr + xsJ;
-    const unsigned xssDst = (((xsRow >> 1) * KB + xsJ) * 2 + (xsRow & 1)) * 4;
+    const unsigned xssDst = (((xsRowClamped >> 1) * KB + xsJ) * 2 + (xsRowClamped & 1)) * 4;
 
     const int wRow = tid >> 2;
     const int wOff = (tid & 3) * 16;
@@ -1048,10 +1066,15 @@ __global__ void __launch_bounds__(128) stream_mix_down_batch_mma_kernel(
 #pragma unroll
         for (int i = 0; i < X_ITEMS; ++i) {
             const int c = tid + i * THREADS;
-            const bool v = (c & 3) * 16 < kRem;
-            mma_cp_async16_s(xsBase + stage * BN * LDS + xDst[i], xg[i] + kByte, v);
+            if (c < X_CHUNKS) {
+                const bool v = (c & 3) * 16 < kRem;
+                mma_cp_async16_s(xsBase + stage * BN * LDS + xDst[i], xg[i] + kByte, v);
+            }
         }
-        mma_cp_async4_s(xssBase + stage * BN * KB * 4 + xssDst, xsg + kb0, kb0 + xsJ < down_bpr);
+        if (tid < BN * KB) {
+            mma_cp_async4_s(xssBase + stage * BN * KB * 4 + xssDst, xsg + kb0,
+                            kb0 + xsJ < down_bpr);
+        }
         const bool wv = (wOff < kRem) && (mBase + wRow < rank);
         mma_cp_async16_s(wsBase + stage * BM * LDS + wDst, wg + kByte, wv);
         if (tid < 64) {
@@ -1061,9 +1084,9 @@ __global__ void __launch_bounds__(128) stream_mix_down_batch_mma_kernel(
         asm volatile("cp.async.commit_group;\n" ::);
     };
 
-    float acc[4][4];
+    float acc[NI][4];
 #pragma unroll
-    for (int ni = 0; ni < 4; ++ni)
+    for (int ni = 0; ni < NI; ++ni)
 #pragma unroll
         for (int e = 0; e < 4; ++e) acc[ni][e] = 0.0f;
 
@@ -1079,14 +1102,14 @@ __global__ void __launch_bounds__(128) stream_mix_down_batch_mma_kernel(
         __syncthreads();
 
         const int kbValid = min(KB, down_bpr - kt * KB);
-        stream_mix_mma_step_32x64<BN>(
+        stream_mix_mma_step<BN>(
             acc, ws[s], wsc[s], xs[s], xss[s], kbValid, warpM, warpN, lane, g, t);
         __syncthreads();
     }
 
     const size_t split_base = static_cast<size_t>(blockIdx.z) * n * rank;
 #pragma unroll
-    for (int ni = 0; ni < 4; ++ni) {
+    for (int ni = 0; ni < NI; ++ni) {
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
             const int m = mBase + warpM + g + (e >> 1) * 8;
@@ -1258,6 +1281,7 @@ __global__ void __launch_bounds__(256) stream_mix_down_inject_finalize_quant_ker
     }
 }
 
+template <int BN>
 __global__ void __launch_bounds__(128) stream_mix_up_reduce_batch_mma_kernel(
     float* __restrict__ out,
     const int8_t* __restrict__ up_q,
@@ -1272,7 +1296,7 @@ __global__ void __launch_bounds__(128) stream_mix_up_reduce_batch_mma_kernel(
     int streams) {
 #if __CUDA_ARCH__ >= 800
     constexpr int BM = 32;
-    constexpr int BN = 64;
+    constexpr int NI = BN / 16;
     constexpr int KB = 2;
     constexpr int LDS = 64;
     constexpr int SN_PAD = 36;
@@ -1290,16 +1314,18 @@ __global__ void __launch_bounds__(128) stream_mix_up_reduce_batch_mma_kernel(
     const int g = lane >> 2;
     const int t = lane & 3;
     const int warpM = (warp >> 1) * 16;
-    const int warpN = (warp & 1) * 32;
+    const int warpN = (warp & 1) * (BN / 2);
     const int colBase = static_cast<int>(blockIdx.x) * BM;
     const int nBase = static_cast<int>(blockIdx.y) * BN;
     const int nTiles = (up_bpr + KB - 1) / KB;
 
-    constexpr int X_ITEMS = 2;
+    constexpr int X_CHUNKS = BN * (LDS / 16);
+    constexpr int X_ITEMS = (X_CHUNKS + THREADS - 1) / THREADS;
     const int xsRow = tid >> 1;
     const int xsJ = tid & 1;
-    const int xsGn = min(nBase + xsRow, n - 1);
-    const unsigned xssDst = (((xsRow >> 1) * KB + xsJ) * 2 + (xsRow & 1)) * 4;
+    const int xsRowClamped = min(xsRow, BN - 1);
+    const int xsGn = min(nBase + xsRowClamped, n - 1);
+    const unsigned xssDst = (((xsRowClamped >> 1) * KB + xsJ) * 2 + (xsRowClamped & 1)) * 4;
     const unsigned xsBase = static_cast<unsigned>(__cvta_generic_to_shared(&xs[0][0][0]));
     const unsigned xssBase = static_cast<unsigned>(__cvta_generic_to_shared(&xss[0][0][0]));
 
@@ -1310,16 +1336,20 @@ __global__ void __launch_bounds__(128) stream_mix_up_reduce_batch_mma_kernel(
 #pragma unroll
         for (int i = 0; i < X_ITEMS; ++i) {
             const int c = tid + i * THREADS;
-            const int r = c >> 2;
-            const int off = (c & 3) * 16;
-            const int gn = min(nBase + r, n - 1);
-            const bool v = off < kRem;
-            const int8_t* src = low_xq + static_cast<size_t>(gn) * rank + kByte + off;
-            mma_cp_async16_s(xsBase + kt * BN * LDS + r * LDS + qb_swizzle_64(r, off), src, v);
+            if (c < X_CHUNKS) {
+                const int r = c >> 2;
+                const int off = (c & 3) * 16;
+                const int gn = min(nBase + r, n - 1);
+                const bool v = off < kRem;
+                const int8_t* src = low_xq + static_cast<size_t>(gn) * rank + kByte + off;
+                mma_cp_async16_s(xsBase + kt * BN * LDS + r * LDS + qb_swizzle_64(r, off), src, v);
+            }
         }
-        mma_cp_async4_s(
-            xssBase + kt * BN * KB * 4 + xssDst,
-            low_xsc + static_cast<size_t>(xsGn) * up_bpr + kb0 + xsJ, kb0 + xsJ < up_bpr);
+        if (tid < BN * KB) {
+            mma_cp_async4_s(
+                xssBase + kt * BN * KB * 4 + xssDst,
+                low_xsc + static_cast<size_t>(xsGn) * up_bpr + kb0 + xsJ, kb0 + xsJ < up_bpr);
+        }
     }
     asm volatile("cp.async.commit_group;\n" ::);
 
@@ -1339,9 +1369,9 @@ __global__ void __launch_bounds__(128) stream_mix_up_reduce_batch_mma_kernel(
     asm volatile("cp.async.wait_group 0;\n" ::);
     __syncthreads();
 
-    float mixed[4][4];
+    float mixed[NI][4];
 #pragma unroll
-    for (int ni = 0; ni < 4; ++ni)
+    for (int ni = 0; ni < NI; ++ni)
 #pragma unroll
         for (int e = 0; e < 4; ++e) mixed[ni][e] = 0.0f;
 
@@ -1366,9 +1396,9 @@ __global__ void __launch_bounds__(128) stream_mix_up_reduce_batch_mma_kernel(
             asm volatile("cp.async.commit_group;\n" ::);
         };
 
-        float acc[4][4];
+        float acc[NI][4];
 #pragma unroll
-        for (int ni = 0; ni < 4; ++ni)
+        for (int ni = 0; ni < NI; ++ni)
 #pragma unroll
             for (int e = 0; e < 4; ++e) acc[ni][e] = 0.0f;
 
@@ -1385,7 +1415,7 @@ __global__ void __launch_bounds__(128) stream_mix_up_reduce_batch_mma_kernel(
 
             if (kt + 1 == nTiles) {
 #pragma unroll
-                for (int it = 0; it < 4; ++it) {
+                for (int it = 0; it < BN / 16; ++it) {
                     const int r = sn_r0 + it * 16;
                     const int gn = min(nBase + r, n - 1);
                     const bool v = (nBase + r < n) && (colBase + sn_c4 * 4 < hidden);
@@ -1399,7 +1429,7 @@ __global__ void __launch_bounds__(128) stream_mix_up_reduce_batch_mma_kernel(
             }
 
             const int kbValid = min(KB, up_bpr - kt * KB);
-            stream_mix_mma_step_32x64<BN>(
+            stream_mix_mma_step<BN>(
                 acc, ws[st], wsc[st], xs[kt], xss[kt], kbValid, warpM, warpN, lane, g, t);
 
             if (kt + 1 == nTiles) {
@@ -1409,7 +1439,7 @@ __global__ void __launch_bounds__(128) stream_mix_up_reduce_batch_mma_kernel(
         }
 
 #pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
+        for (int ni = 0; ni < NI; ++ni) {
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const int lm = warpM + g + (e >> 1) * 8;
@@ -1425,7 +1455,7 @@ __global__ void __launch_bounds__(128) stream_mix_up_reduce_batch_mma_kernel(
 
     const float inv_s = 1.0f / static_cast<float>(streams);
 #pragma unroll
-    for (int ni = 0; ni < 4; ++ni) {
+    for (int ni = 0; ni < NI; ++ni) {
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
             const int m = colBase + warpM + g + (e >> 1) * 8;
@@ -2220,10 +2250,21 @@ int mantleCudaStreamMixDownInjectBatchMmaF32(
     float* partial_down = scratch;
     float* partial_inj = scratch + static_cast<size_t>(k_split) * n * rank;
 
-    dim3 down_grid(static_cast<unsigned>(m_tiles), static_cast<unsigned>(n_tiles),
-                   static_cast<unsigned>(k_split));
-    stream_mix_down_batch_mma_kernel<<<down_grid, 128, 0, stream>>>(
-        down_q, down_s, normed_xq, normed_xsc, partial_down, rank, n, width, down_bpr, k_split);
+    auto launch_down = [&](auto bn_tag) {
+        constexpr int BN = decltype(bn_tag)::value;
+        dim3 down_grid(static_cast<unsigned>(m_tiles),
+                       static_cast<unsigned>((n + BN - 1) / BN),
+                       static_cast<unsigned>(k_split));
+        stream_mix_down_batch_mma_kernel<BN><<<down_grid, 128, 0, stream>>>(
+            down_q, down_s, normed_xq, normed_xsc, partial_down, rank, n, width, down_bpr, k_split);
+    };
+    if (n <= 16) {
+        launch_down(std::integral_constant<int, 16>{});
+    } else if (n <= 32) {
+        launch_down(std::integral_constant<int, 32>{});
+    } else {
+        launch_down(std::integral_constant<int, 64>{});
+    }
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return err;
 
@@ -2268,9 +2309,20 @@ int mantleCudaStreamMixUpReduceBatchMmaF32(
     if (((reinterpret_cast<uintptr_t>(up_q) | reinterpret_cast<uintptr_t>(low_xq)) & 15u) != 0u) {
         return cudaErrorNotSupported;
     }
-    dim3 grid(static_cast<unsigned>((hidden + 31) / 32), static_cast<unsigned>((n + 63) / 64));
-    stream_mix_up_reduce_batch_mma_kernel<<<grid, 128, 0, stream>>>(
-        out, up_q, up_s, low_xq, low_xsc, normed, hidden, n, rank, up_bpr, streams);
+    auto launch_up = [&](auto bn_tag) {
+        constexpr int BN = decltype(bn_tag)::value;
+        dim3 grid(static_cast<unsigned>((hidden + 31) / 32),
+                  static_cast<unsigned>((n + BN - 1) / BN));
+        stream_mix_up_reduce_batch_mma_kernel<BN><<<grid, 128, 0, stream>>>(
+            out, up_q, up_s, low_xq, low_xsc, normed, hidden, n, rank, up_bpr, streams);
+    };
+    if (n <= 16) {
+        launch_up(std::integral_constant<int, 16>{});
+    } else if (n <= 32) {
+        launch_up(std::integral_constant<int, 32>{});
+    } else {
+        launch_up(std::integral_constant<int, 64>{});
+    }
     return cudaGetLastError();
 }
 

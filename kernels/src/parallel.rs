@@ -748,6 +748,7 @@ fn moe_spin_us() -> u64 {
 struct MoeJobSlot {
     invoke: unsafe fn(*const ()),
     data: *const (),
+    panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
 }
 
 // SAFETY: `invoke` and `data` point to a stack-pinned `F: Fn() + Sync` for the
@@ -800,6 +801,13 @@ fn moe_pool(threads: usize) -> &'static MoeWorkerPool {
         LeakedMoePool(pool)
     })
     .0
+}
+
+/// Initializes the global thread pool and returns the worker count to use for
+/// up to `max_workers` parallel tasks.
+pub fn moe_pool_threads(max_workers: usize) -> usize {
+    init();
+    rayon::current_num_threads().max(1).min(max_workers).max(1)
 }
 
 /// Wakes parked MoE worker threads ahead of an imminent dispatch (e.g. while
@@ -889,9 +897,17 @@ impl MoeWorkerPool {
             if !slot.is_null() {
                 // SAFETY: `slot` points to a live `MoeJobSlot` on the caller's
                 // stack until `self.done` reaches `self.workers`.
-                unsafe {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                     let s = &*slot;
                     (s.invoke)(s.data);
+                }));
+                if let Err(payload) = res {
+                    // SAFETY: `slot` stays alive until `self.done` reaches `self.workers`.
+                    let s = unsafe { &*slot };
+                    let mut guard = s.panic.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.is_none() {
+                        *guard = Some(payload);
+                    }
                 }
             }
             self.done.fetch_add(1, Ordering::Release);
@@ -911,6 +927,7 @@ impl MoeWorkerPool {
         let mut slot = MoeJobSlot {
             invoke: call::<F>,
             data: (f as *const F).cast(),
+            panic: Mutex::new(None),
         };
         self.spin_armed.store(0, Ordering::Release);
         self.done.store(0, Ordering::Release);
@@ -920,11 +937,17 @@ impl MoeWorkerPool {
             let _guard = self.park_lock.lock().expect("moe park lock");
             self.park_cv.notify_all();
         }
-        f();
+        let caller_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
         while self.done.load(Ordering::Acquire) < self.workers {
             std::hint::spin_loop();
         }
         self.job.store(std::ptr::null_mut(), Ordering::Release);
+        if let Err(payload) = caller_res {
+            std::panic::resume_unwind(payload);
+        }
+        if let Some(payload) = slot.panic.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            std::panic::resume_unwind(payload);
+        }
     }
 }
 
@@ -934,10 +957,90 @@ fn run_on_moe_pool<F: Fn() + Sync>(threads: usize, f: F) {
         return;
     }
     if std::env::var_os("MANTLE_MOE_USE_RAYON").is_some() {
+        init();
         (0..threads).into_par_iter().for_each(|_| f());
         return;
     }
-    moe_pool(threads).run(&f);
+    init();
+    let pool_threads = rayon::current_num_threads().max(1);
+    let cap = threads.min(pool_threads);
+    if cap <= 1 {
+        f();
+        return;
+    }
+    if cap == pool_threads {
+        moe_pool(pool_threads).run(&f);
+    } else {
+        // Limit active workers to `cap` while keeping `moe_pool` initialized at
+        // full `pool_threads` width across calls.
+        let claimed = AtomicUsize::new(0);
+        moe_pool(pool_threads).run(&|| {
+            if claimed.fetch_add(1, Ordering::Relaxed) < cap {
+                f();
+            }
+        });
+    }
+}
+
+/// Runs `f(idx)` for each `idx` in `0..task_count` across up to `workers`
+/// persistent MoE pool threads using a lock-free ticket counter.
+///
+/// Falls back to inline execution when `workers <= 1 || task_count <= 1`, and
+/// respects `MANTLE_MOE_USE_RAYON`.
+pub fn moe_pool_for_each<F>(workers: usize, task_count: usize, f: F)
+where
+    F: Fn(usize) + Sync,
+{
+    let _ = moe_pool_try_for_each(workers, task_count, |idx| {
+        f(idx);
+        Ok::<(), std::convert::Infallible>(())
+    });
+}
+
+/// Runs `f(idx)` for each `idx` in `0..task_count` across up to `workers`
+/// persistent MoE pool threads using a lock-free ticket counter, stopping early
+/// on the first error with zero locking on the happy path.
+///
+/// Falls back to inline execution when `workers <= 1 || task_count <= 1`, and
+/// respects `MANTLE_MOE_USE_RAYON`.
+pub fn moe_pool_try_for_each<E, F>(workers: usize, task_count: usize, f: F) -> Result<(), E>
+where
+    E: Send,
+    F: Fn(usize) -> Result<(), E> + Sync,
+{
+    if task_count == 0 {
+        return Ok(());
+    }
+    if workers <= 1 || task_count <= 1 {
+        for idx in 0..task_count {
+            f(idx)?;
+        }
+        return Ok(());
+    }
+    let active = workers.min(task_count);
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let first_err: Mutex<Option<E>> = Mutex::new(None);
+    run_on_moe_pool(active, || {
+        while !stop.load(Ordering::Relaxed) {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            if idx >= task_count {
+                break;
+            }
+            if let Err(err) = f(idx) {
+                stop.store(true, Ordering::Relaxed);
+                let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_none() {
+                    *guard = Some(err);
+                }
+                break;
+            }
+        }
+    });
+    match first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 fn quant_matvec_group_with<const N: usize, J: Send, M, F>(
@@ -1410,5 +1513,80 @@ mod pool_tests {
             pool.parked.load(Ordering::Acquire),
             pool.workers
         );
+    }
+
+    #[test]
+    fn moe_pool_threads_clamps_to_pool_size() {
+        super::init();
+        let hw = rayon::current_num_threads().max(1);
+        assert_eq!(super::moe_pool_threads(0), 1);
+        assert_eq!(super::moe_pool_threads(1), 1);
+        assert_eq!(super::moe_pool_threads(usize::MAX), hw);
+        if hw >= 2 {
+            assert_eq!(super::moe_pool_threads(2), 2);
+        }
+    }
+
+    #[test]
+    fn moe_pool_for_each_covers_all_items_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let max_w = super::moe_pool_threads(64);
+        for &workers in &[1usize, 2, max_w] {
+            for &task_count in &[0usize, 1, 2, 7, 64, 513] {
+                let seen: Vec<AtomicUsize> = (0..task_count).map(|_| AtomicUsize::new(0)).collect();
+                super::moe_pool_for_each(workers, task_count, |idx| {
+                    seen[idx].fetch_add(1, Ordering::Relaxed);
+                });
+                for (idx, count) in seen.iter().enumerate() {
+                    assert_eq!(
+                        count.load(Ordering::Relaxed),
+                        1,
+                        "workers={workers} task_count={task_count} idx={idx}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn moe_pool_try_for_each_propagates_errors_and_happy_path() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Empty and single-item paths.
+        assert_eq!(
+            super::moe_pool_try_for_each(4, 0, |_| Err::<(), usize>(99)),
+            Ok(())
+        );
+        assert_eq!(
+            super::moe_pool_try_for_each(4, 1, |idx| Ok::<(), usize>(()).map(|_| {
+                let _ = idx;
+            })),
+            Ok(())
+        );
+        assert_eq!(super::moe_pool_try_for_each(4, 1, Err::<(), usize>), Err(0));
+
+        // Happy path visits every index exactly once.
+        let task_count = 128usize;
+        let seen: Vec<AtomicUsize> = (0..task_count).map(|_| AtomicUsize::new(0)).collect();
+        let workers = super::moe_pool_threads(task_count);
+        let res: Result<(), usize> = super::moe_pool_try_for_each(workers, task_count, |idx| {
+            seen[idx].fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+        assert_eq!(res, Ok(()));
+        for (idx, count) in seen.iter().enumerate() {
+            assert_eq!(count.load(Ordering::Relaxed), 1, "idx={idx}");
+        }
+
+        // Error path stops and surfaces a failing item's error.
+        let ran = AtomicUsize::new(0);
+        let err = super::moe_pool_try_for_each(workers, 256, |idx| {
+            ran.fetch_add(1, Ordering::Relaxed);
+            if idx >= 11 { Err(idx) } else { Ok(()) }
+        })
+        .expect_err("expected failure");
+        assert!((11..256).contains(&err), "unexpected error index {err}");
+        assert!(ran.load(Ordering::Relaxed) <= 256);
     }
 }

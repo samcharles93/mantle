@@ -106,10 +106,11 @@ use super::{
     DeviceKvStorage, DeviceKvType, DeviceLayer, DeviceMamba, DeviceModel, DevicePerLayerInputs,
     DeviceQsaIndexer, DeviceSequenceState, DeviceShortConv, HostDenseFfn, MambaRuntimeConfig,
     MmaTerms, MoeBatchScratch, QsaScratch, Resident, ResidentLayout, Scratch, ShortConvRollback,
-    SpecacheShared, StagedWeightSlot, StagedWeightSpec, VerifyRollbackMode, VerifyRollbackPolicy,
-    apply_activation_mul, branch_scale, flush_pending_d2h_all, host_embedding_row, llama4_scale_at,
-    lm_head_quantised_width, matvec_selected_ready, run_specache_prefill_attention,
-    run_specache_prefill_dense_tiles, shape, unsupported,
+    SidecarCapture, SidecarCaptureSlot, SpecacheShared, StagedWeightSlot, StagedWeightSpec,
+    VerifyRollbackMode, VerifyRollbackPolicy, apply_activation_mul, branch_scale,
+    flush_pending_d2h_all, host_embedding_row, llama4_scale_at, lm_head_quantised_width,
+    matvec_selected_ready, run_specache_prefill_attention, run_specache_prefill_dense_tiles, shape,
+    unsupported,
 };
 use crate::host_transfer::{AsyncEvent, CopyStream, PinnedByteBuffer};
 use crate::nvtx::{self, nvtx_range};
@@ -480,7 +481,7 @@ impl DeviceSequenceState {
     /// drafter) is refused before any allocation or swap, so `model` is
     /// untouched on error.
     pub fn take_from(model: &mut DeviceModel) -> Result<Self, DeviceError> {
-        if !model.supports_continuous_batch() || model.mtp.is_some() {
+        if !model.supports_continuous_batch() || model.mtp.is_some() || model.has_sidecar() {
             return Err(unsupported(
                 "this model's state cannot move into continuous batching",
             ));
@@ -573,6 +574,7 @@ impl DeviceModel {
             &tokens,
             Some(&prompt.embeds),
             prompt.positions_3d.as_deref(),
+            false,
         )?;
         if prompt.positions_3d.is_some() || prompt.rope_delta != 0 {
             self.rope_delta = prompt.rope_delta;
@@ -586,7 +588,12 @@ impl DeviceModel {
         tokens: &[u32],
         embeds: Option<&[Option<Vec<f32>>]>,
     ) -> Result<Vec<f32>, DeviceError> {
-        self.prefill_rows_mrope(tokens, embeds, None)
+        self.prefill_rows_mrope(tokens, embeds, None, false)
+    }
+
+    pub(super) fn prefill_state_only(&mut self, tokens: &[u32]) -> Result<(), DeviceError> {
+        self.prefill_rows_mrope(tokens, None, None, true)
+            .map(|_| ())
     }
 
     fn prefill_rows_mrope(
@@ -594,6 +601,7 @@ impl DeviceModel {
         tokens: &[u32],
         embeds: Option<&[Option<Vec<f32>>]>,
         positions_3d: Option<&[[usize; 3]]>,
+        suppress_sidecar: bool,
     ) -> Result<Vec<f32>, DeviceError> {
         let n = tokens.len();
         if n == 0 {
@@ -665,7 +673,7 @@ impl DeviceModel {
                     "looped activation capture requires --backend cpu",
                 ));
             }
-            return self.prefill_looped(tokens);
+            return self.prefill_looped(tokens, suppress_sidecar);
         }
         if positions_3d.is_some() {
             if let Some(reason) = self.prefill_gate(n.max(2)) {
@@ -674,7 +682,7 @@ impl DeviceModel {
                 )));
             }
         } else if let Some(reason) = self.prefill_gate(n) {
-            return self.prefill_serial(tokens, embeds, reason);
+            return self.prefill_serial(tokens, embeds, reason, suppress_sidecar);
         }
         // Start within the launch and scratch limits, then fall back to the
         // largest chunk that does. The scratch is linear in rows, so halving
@@ -705,7 +713,7 @@ impl DeviceModel {
                     // cleared the CUDA error it raised, so the per-token path
                     // reports its own failures; `error` is the smallest attempt's.
                     let reason = format!("batch scratch for {n} rows did not allocate: {error}");
-                    return self.prefill_serial(tokens, embeds, reason);
+                    return self.prefill_serial(tokens, embeds, reason, suppress_sidecar);
                 }
             }
         };
@@ -752,6 +760,7 @@ impl DeviceModel {
                 pos_thw_dev.as_ref(),
                 &mut batch,
                 index + 1 == chunk_count,
+                suppress_sidecar,
             )?;
             chunks += 1;
         }
@@ -769,7 +778,11 @@ impl DeviceModel {
     /// (`step_batch` across attention, shared-KV suffix, QSA, n-gram,
     /// short-conv, DeltaNet, looped, and latent-loop layers).
     pub fn supports_continuous_batch(&self) -> bool {
-        if self.specache_enabled || self.nextn_mtp.is_some() || self.rope_delta != 0 {
+        if self.specache_enabled
+            || self.nextn_mtp.is_some()
+            || self.has_sidecar()
+            || self.rope_delta != 0
+        {
             return false;
         }
         if let Some(looped) = self.looped.as_deref() {
@@ -1086,6 +1099,7 @@ impl DeviceModel {
                 true,
                 None,
                 None,
+                None,
             )?;
             self.decode_head_all(&mut decode_cache)
         })();
@@ -1165,9 +1179,21 @@ impl DeviceModel {
         Ok(out)
     }
 
-    fn run_verify_block(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, DeviceError> {
+    pub(super) fn run_verify_block(
+        &mut self,
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>, DeviceError> {
         let mut out = Vec::new();
         self.run_verify_block_inner(tokens, false, Some(&mut out), None)?;
+        Ok(out)
+    }
+
+    pub(super) fn run_verify_block_argmax(
+        &mut self,
+        tokens: &[u32],
+    ) -> Result<Vec<i32>, DeviceError> {
+        let mut out = Vec::new();
+        self.run_verify_block_inner(tokens, false, None, Some(&mut out))?;
         Ok(out)
     }
 
@@ -1178,6 +1204,14 @@ impl DeviceModel {
         logits_out: Option<&mut Vec<Vec<f32>>>,
         argmax_out: Option<&mut Vec<i32>>,
     ) -> Result<(), DeviceError> {
+        if self.looped.is_some() {
+            if capture_nextn_streams {
+                return Err(unsupported(
+                    "nextn stream capture is not supported on looped decoders",
+                ));
+            }
+            return self.run_verify_block_looped(tokens, logits_out, argmax_out);
+        }
         let n = tokens.len();
         let vocab = self.embedding.rows();
         if let Some(&token) = tokens.iter().find(|&&token| token as usize >= vocab) {
@@ -1192,7 +1226,7 @@ impl DeviceModel {
         // cleanly and errors never leave rollback flags armed.
         let mut cache = self.take_decode_batch(n)?;
         let start = self.pos;
-        let run_res = (|| -> Result<VerifyBlock, DeviceError> {
+        let run_res = (|| -> Result<(VerifyBlock, bool), DeviceError> {
             // Moving the position back undoes KV writes, because later stores
             // overwrite them. It cannot undo a recurrent update or a ring row
             // overwritten inside the window, so those are copied first.
@@ -1238,6 +1272,12 @@ impl DeviceModel {
             } else {
                 None
             };
+            let sidecar_slot = if let Some(cap) = self.sidecar_capture.as_mut() {
+                cap.prepare_slot(&self.cuda, SidecarCaptureSlot::Verify, n, self.dims.hidden)?;
+                Some(SidecarCaptureSlot::Verify)
+            } else {
+                None
+            };
             let owned_end = self.owned_layer_end();
             self.prefill_owned_layers_target(
                 BatchInput::Tokens {
@@ -1251,6 +1291,7 @@ impl DeviceModel {
                 true,
                 None,
                 None,
+                sidecar_slot,
             )?;
             if capture_nextn_streams
                 && let Some(nextn) = self.nextn_mtp.as_deref_mut()
@@ -1269,24 +1310,145 @@ impl DeviceModel {
                     &mut cache.argmax,
                 )?;
             }
+            if sidecar_slot.is_some()
+                && let Some(cap) = self.sidecar_capture.as_mut()
+                && let Some(bufs) = cap.slot_buffers_mut(SidecarCaptureSlot::Verify)
+            {
+                bufs.record_final_hidden(&self.cuda, &cache.batch.normed, n, self.dims.hidden)?;
+            }
             self.last_verify_rollback_mode = rollback_mode;
-            Ok(VerifyBlock {
-                start,
-                tokens: tokens.to_vec(),
-                before,
-                device_rollback,
-                device_state_checkpoint,
-                hybrid_mode,
-            })
+            Ok((
+                VerifyBlock {
+                    start,
+                    tokens: tokens.to_vec(),
+                    before,
+                    device_rollback,
+                    device_state_checkpoint,
+                    hybrid_mode,
+                    looped_verify: false,
+                },
+                sidecar_slot.is_some(),
+            ))
         })();
         self.batch_decode = Some(cache);
         if run_res.is_err() {
             self.clear_pending_verify();
         }
-        let block = run_res?;
+        let (block, has_sidecar_taps) = run_res?;
+        if has_sidecar_taps
+            && let Err(err) = self.commit_sidecar_taps(start, n, SidecarCaptureSlot::Verify, true)
+        {
+            self.clear_pending_verify();
+            return Err(err);
+        }
         self.pos = start + n;
         self.verify_block = Some(block);
         Ok(())
+    }
+
+    fn run_verify_block_looped(
+        &mut self,
+        tokens: &[u32],
+        logits_out: Option<&mut Vec<Vec<f32>>>,
+        argmax_out: Option<&mut Vec<i32>>,
+    ) -> Result<(), DeviceError> {
+        let n = tokens.len();
+        let vocab = self.embedding.rows();
+        if let Some(&token) = tokens.iter().find(|&&token| token as usize >= vocab) {
+            return Err(DeviceError::TokenOutOfRange { token, vocab });
+        }
+        self.clear_pending_verify();
+        if n == 0 {
+            if let Some(out) = logits_out {
+                out.clear();
+            }
+            if let Some(out) = argmax_out {
+                out.clear();
+            }
+            return Ok(());
+        }
+        let start = self.pos;
+        let sidecar_slot = if let Some(cap) = self.sidecar_capture.as_mut() {
+            cap.prepare_slot(&self.cuda, SidecarCaptureSlot::Verify, n, self.dims.hidden)?;
+            Some(SidecarCaptureSlot::Verify)
+        } else {
+            None
+        };
+        let logits_mode = if logits_out.is_some() {
+            super::looped::LoopedLogitsMode::AllRows
+        } else if argmax_out.is_some() {
+            super::looped::LoopedLogitsMode::AllRowsArgmax
+        } else {
+            super::looped::LoopedLogitsMode::None
+        };
+        let (rows, ids) =
+            match self.verify_tokens_looped_with_sidecar(tokens, logits_mode, sidecar_slot) {
+                Ok(res) => res,
+                Err(err) => {
+                    self.clear_pending_verify();
+                    return Err(err);
+                }
+            };
+        if let Some(out) = logits_out {
+            *out = rows;
+        }
+        if let Some(out) = argmax_out {
+            *out = ids;
+        }
+        if sidecar_slot.is_some()
+            && let Err(err) = self.commit_sidecar_taps(start, n, SidecarCaptureSlot::Verify, true)
+        {
+            self.clear_pending_verify();
+            return Err(err);
+        }
+        self.verify_block = Some(VerifyBlock {
+            start,
+            tokens: tokens.to_vec(),
+            before: None,
+            device_rollback: false,
+            device_state_checkpoint: false,
+            hybrid_mode: None,
+            looped_verify: true,
+        });
+        Ok(())
+    }
+
+    fn replay_kept_state_only(&mut self, tokens: &[u32]) -> Result<(), DeviceError> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        // Caller manages `nextn_mtp` state directly from captured verify streams.
+        let saved = self.nextn_mtp.take();
+        let res = if tokens.len() == 1 {
+            self.forward_token_state_only(tokens[0])
+        } else {
+            self.prefill_state_only(tokens)
+        };
+        self.nextn_mtp = saved;
+        res
+    }
+
+    fn save_sidecar_commit_rollback(
+        &mut self,
+        start: usize,
+        kept_tokens: Vec<u32>,
+        has_vds: bool,
+        host_ckpt: Option<super::state::DeviceCheckpoint>,
+    ) {
+        if self.has_sidecar()
+            && (self.has_non_kv_state() || self.has_wrapped_cache())
+            && (has_vds || host_ckpt.is_some())
+        {
+            self.last_sidecar_commit = Some(SidecarCommitRollback {
+                start,
+                end: start + kept_tokens.len(),
+                tokens: kept_tokens,
+                has_vds,
+                host_ckpt,
+            });
+        } else {
+            self.last_sidecar_commit = None;
+        }
     }
 
     /// Keep the first `keep` tokens of the last [`Self::forward_block`], so
@@ -1295,7 +1457,7 @@ impl DeviceModel {
     /// With recurrent or ring state the snapshot is restored and the kept
     /// tokens run again, since the state after a prefix was never stored.
     pub fn commit_block(&mut self, keep: usize) -> Result<(), DeviceError> {
-        let block = self
+        let mut block = self
             .verify_block
             .take()
             .ok_or_else(|| shape("commit_block", "no pending verify block"))?;
@@ -1314,72 +1476,78 @@ impl DeviceModel {
             if block.hybrid_mode.is_some() {
                 self.disarm_hybrid_rollback();
             }
+            self.commit_sidecar_block(keep)?;
+            self.save_sidecar_commit_rollback(
+                block.start,
+                block.tokens,
+                block.device_state_checkpoint,
+                block.before,
+            );
             return Ok(());
         }
-        if block.device_rollback {
-            self.roll_back_short_conv(keep, len)?;
-            self.restore_ring_rows(block.start, keep, len)?;
-        }
-        if let Some(kind) = block.hybrid_mode {
-            let check = self.check_hybrid_rollback_recorded(len, kind);
-            if let Err(err) = check {
+        self.preserve_sidecar_verify = true;
+        let rollback_res = (|| -> Result<(), DeviceError> {
+            if block.looped_verify {
+                self.rollback_verify_looped(keep)?;
+                return Ok(());
+            }
+            if block.device_rollback {
+                self.roll_back_short_conv(keep, len)?;
+                self.restore_ring_rows(block.start, keep, len)?;
+            }
+            if let Some(kind) = block.hybrid_mode {
+                let check = self.check_hybrid_rollback_recorded(len, kind);
+                if let Err(err) = check {
+                    self.disarm_verify_device_state();
+                    self.disarm_hybrid_rollback();
+                    return Err(err);
+                }
+                let res = match kind {
+                    HybridRollbackKind::Replay => (|| -> Result<(), DeviceError> {
+                        self.restore_verify_device_state(Some(block.start + keep))?;
+                        if keep > 0 {
+                            self.replay_hybrid_state(&block.tokens[..keep], block.start, keep)?;
+                        }
+                        Ok(())
+                    })(),
+                    HybridRollbackKind::Snapshot => {
+                        if keep == 0 {
+                            self.restore_verify_device_state(Some(block.start))
+                                .map(|_| ())
+                        } else {
+                            self.restore_hybrid_snapshot(&block.tokens[..keep], block.start, keep)
+                        }
+                    }
+                };
                 self.disarm_verify_device_state();
                 self.disarm_hybrid_rollback();
-                return Err(err);
-            }
-            let res = match kind {
-                HybridRollbackKind::Replay => (|| -> Result<(), DeviceError> {
-                    self.restore_verify_device_state(Some(block.start + keep))?;
-                    if keep > 0 {
-                        self.replay_hybrid_state(&block.tokens[..keep], block.start, keep)?;
-                    }
-                    Ok(())
-                })(),
-                HybridRollbackKind::Snapshot => {
-                    if keep == 0 {
-                        self.restore_verify_device_state(Some(block.start))
-                            .map(|_| ())
-                    } else {
-                        self.restore_hybrid_snapshot(&block.tokens[..keep], block.start, keep)
-                    }
-                }
-            };
-            self.disarm_verify_device_state();
-            self.disarm_hybrid_rollback();
-            res?;
-        } else if block.device_state_checkpoint {
-            self.restore_verify_device_state(None)?;
-            if keep == 1 {
-                let saved = self.nextn_mtp.take();
-                let res = self.forward_token_state_only(block.tokens[0]);
-                self.nextn_mtp = saved;
                 res?;
-            } else if keep > 1 {
-                let saved = self.nextn_mtp.take();
-                let res = self.prefill(&block.tokens[..keep]);
-                self.nextn_mtp = saved;
-                res?;
-            }
-        } else {
-            match &block.before {
-                None => self.rewind_kv_only(block.start + keep),
-                Some(before) => {
-                    self.restore_snapshot(before)?;
-                    if keep == 1 {
-                        let saved = self.nextn_mtp.take();
-                        let res = self.forward_token_state_only(block.tokens[0]);
-                        self.nextn_mtp = saved;
-                        res?;
-                    } else if keep > 1 {
-                        // Caller manages `nextn_mtp` state directly from captured verify streams.
-                        let saved = self.nextn_mtp.take();
-                        let res = self.prefill(&block.tokens[..keep]);
-                        self.nextn_mtp = saved;
-                        res?;
+            } else if block.device_state_checkpoint {
+                self.restore_verify_device_state(None)?;
+                self.replay_kept_state_only(&block.tokens[..keep])?;
+            } else {
+                match &block.before {
+                    None => self.rewind_kv_only_preserving_sidecar(block.start + keep),
+                    Some(before) => {
+                        self.restore_snapshot_preserving_sidecar(before)?;
+                        self.replay_kept_state_only(&block.tokens[..keep])?;
                     }
                 }
             }
+            Ok(())
+        })();
+        self.preserve_sidecar_verify = false;
+        if let Err(err) = rollback_res {
+            self.clear_pending_verify();
+            return Err(err);
         }
+        self.commit_sidecar_block(keep)?;
+        self.save_sidecar_commit_rollback(
+            block.start,
+            block.tokens[..keep].to_vec(),
+            block.device_state_checkpoint,
+            block.before.take(),
+        );
         Ok(())
     }
 
@@ -1391,6 +1559,12 @@ impl DeviceModel {
         self.looped.is_none()
             && self.mtp.is_none()
             && self.nextn_mtp.is_none()
+            && (!self.has_sidecar()
+                || self
+                    .kv
+                    .iter()
+                    .flatten()
+                    .all(|c| !c.ring || self.pos + n <= c.cache_len))
             && self
                 .kv
                 .iter()
@@ -1408,10 +1582,10 @@ impl DeviceModel {
     /// DeltaNet, n-gram PLE, and QSA layers so partial accepts skip attention
     /// and MoE replay.
     ///
-    /// Capped below 16 rows so the verify pass stays on `deltanet_prefill_batch`
+    /// Capped at 16 rows so the verify pass stays on `deltanet_prefill_batch`
     /// rather than `deltanet_prefill_chunked`, ensuring bit-exact rollback.
     fn can_use_hybrid_rollback(&self, n: usize) -> bool {
-        n < 16
+        n <= 16
             && self.can_use_verify_device_state()
             && self
                 .layers
@@ -1683,11 +1857,22 @@ impl DeviceModel {
             || self.batch_decode.is_some()
             || self.verify_device_state.is_some()
             || self.hybrid_rollback.is_some()
-            || !self.ring_saved.is_empty();
+            || !self.ring_saved.is_empty()
+            || self
+                .sidecar_capture
+                .as_ref()
+                .is_some_and(|c| c.verify_taps.is_some());
         self.batch_decode = None;
         self.verify_device_state = None;
         self.hybrid_rollback = None;
         self.ring_saved.clear();
+        if let Some(cap) = self.sidecar_capture.as_mut() {
+            if self.preserve_sidecar_verify {
+                cap.verify_taps = None;
+            } else {
+                cap.evict_verify();
+            }
+        }
         had_any
     }
 
@@ -2051,49 +2236,7 @@ impl DeviceModel {
                 let Some(cache) = cache.as_ref().filter(|c| c.ring) else {
                     continue;
                 };
-                let buffers = kv_buffers(&cache.storage);
-                let fits = |rows: &RingRows| {
-                    rows.cap >= n
-                        && rows.saved.iter().zip(&buffers).all(|(s, b)| {
-                            s.dtype() == b.dtype()
-                                && s.len() == b.len() / cache.cache_len * rows.cap
-                        })
-                };
-                let at = match saved.iter().position(|r| r.layer == layer) {
-                    Some(at) if fits(&saved[at]) => at,
-                    found => {
-                        let cap = n.next_power_of_two().max(4).min(cache.cache_len);
-                        let rows = RingRows {
-                            layer,
-                            cap,
-                            saved: buffers
-                                .iter()
-                                .map(|b| {
-                                    self.cuda
-                                        .alloc_typed(b.dtype(), b.len() / cache.cache_len * cap)
-                                })
-                                .collect::<Result<_, _>>()?,
-                        };
-                        match found {
-                            Some(at) => {
-                                saved[at] = rows;
-                                at
-                            }
-                            None => {
-                                saved.push(rows);
-                                saved.len() - 1
-                            }
-                        }
-                    }
-                };
-                for (buf, dst) in buffers.iter().zip(&saved[at].saved) {
-                    let row = buf.len() / cache.cache_len;
-                    for (slot, from, len) in ring_runs(start, n, cache.cache_len) {
-                        if len > 0 {
-                            copy_d2d(&self.cuda, dst, from * row, buf, slot * row, len * row)?;
-                        }
-                    }
-                }
+                save_cache_ring_rows(&self.cuda, &mut saved, layer, 0, cache, start, n)?;
             }
             Ok(())
         })();
@@ -2113,21 +2256,7 @@ impl DeviceModel {
             let Some(cache) = self.kv[rows.layer].as_ref().filter(|c| c.ring) else {
                 continue;
             };
-            for (buf, src) in kv_buffers(&cache.storage).into_iter().zip(&rows.saved) {
-                let row = buf.len() / cache.cache_len;
-                for (slot, from, n) in ring_runs(start + keep, len - keep, cache.cache_len) {
-                    if n > 0 {
-                        copy_d2d(
-                            &self.cuda,
-                            buf,
-                            slot * row,
-                            src,
-                            (keep + from) * row,
-                            n * row,
-                        )?;
-                    }
-                }
-            }
+            restore_cache_ring_rows(&self.cuda, cache, rows, start, keep, len)?;
         }
         Ok(())
     }
@@ -2201,6 +2330,9 @@ impl DeviceModel {
         if owned_end < self.layers.len() && mantle_engine::taps::is_active() {
             return Some("activation capture needs every shared-KV row".into());
         }
+        if owned_end < self.layers.len() && self.sidecar.is_some() {
+            return Some("sidecar activation capture needs every shared-KV row".into());
+        }
         if owned_end < self.layers.len() && self.head_input.streams().is_some() {
             return Some("residual streams with shared-KV suffix run token by token".into());
         }
@@ -2247,19 +2379,12 @@ impl DeviceModel {
         None
     }
 
-    pub(super) fn prefill_token_by_token(
-        &mut self,
-        tokens: &[u32],
-        reason: String,
-    ) -> Result<Vec<f32>, DeviceError> {
-        self.prefill_serial(tokens, None, reason)
-    }
-
-    fn prefill_serial(
+    pub(super) fn prefill_serial(
         &mut self,
         tokens: &[u32],
         embeds: Option<&[Option<Vec<f32>>]>,
         reason: String,
+        suppress_sidecar: bool,
     ) -> Result<Vec<f32>, DeviceError> {
         let (last, head) = tokens
             .split_last()
@@ -2268,6 +2393,11 @@ impl DeviceModel {
         // device-greedy stepping. Each still feeds its taps to an active
         // drafter, which accepts positions only in order.
         let lookahead_window = 64usize;
+        let head_out = if suppress_sidecar {
+            super::HeadOutput::None
+        } else {
+            super::HeadOutput::FullLogits
+        };
         for (index, &token) in head.iter().enumerate() {
             if tokens.len() > 1 && index.is_multiple_of(lookahead_window) {
                 let end = (index + lookahead_window).min(tokens.len());
@@ -2277,7 +2407,7 @@ impl DeviceModel {
             if let Some(row) = embeds.and_then(|rows| rows[index].as_deref()) {
                 self.run_embedded_token(token, row)?;
             } else {
-                let _ = self.run_core(token, super::HeadOutput::FullLogits, None)?;
+                let _ = self.run_core(token, head_out, None)?;
             }
             self.inject_mtp_taps_if_active(start_pos, 1)?;
         }
@@ -2287,6 +2417,9 @@ impl DeviceModel {
                 .logits
                 .download(&self.cuda, &mut self.scratch.host_logits)?;
             self.scratch.host_logits[..self.output_vocab_len()].to_vec()
+        } else if suppress_sidecar {
+            self.forward_token_state_only(*last)?;
+            Vec::new()
         } else {
             self.forward_token(*last)?
         };
@@ -2318,10 +2451,17 @@ impl DeviceModel {
         mrope_pos_thw: Option<&DeviceBuffer>,
         batch: &mut Batch,
         last: bool,
+        suppress_sidecar: bool,
     ) -> Result<Vec<f32>, DeviceError> {
         let n = tokens.len();
         let owned_end = self.owned_layer_end();
         let start_pos = self.pos;
+        let sidecar_slot = if !suppress_sidecar && let Some(cap) = self.sidecar_capture.as_mut() {
+            cap.prepare_slot(&self.cuda, SidecarCaptureSlot::Batch, n, self.dims.hidden)?;
+            Some(SidecarCaptureSlot::Batch)
+        } else {
+            None
+        };
         self.prefill_owned_layers_target(
             BatchInput::Tokens { tokens, embeds },
             batch,
@@ -2331,10 +2471,19 @@ impl DeviceModel {
             false,
             None,
             mrope_pos_thw,
+            sidecar_slot,
         )?;
-        // Ordinary prefill only projects the last row. Calibration needs the others too.
+        // Ordinary prefill only projects the last row. Calibration needs the others too,
+        // and sidecar drafters can request all `n` final normed hidden rows.
         let prefix = n - usize::from(last);
-        if prefix > 0 && mantle_engine::taps::is_wanted(&self.output.name) {
+        let need_output_taps = prefix > 0 && mantle_engine::taps::is_wanted(&self.output.name);
+        let need_sidecar_final = sidecar_slot.is_some()
+            && self
+                .sidecar_capture
+                .as_ref()
+                .is_some_and(|c| c.tap_spec.needs_final_hidden);
+        if need_output_taps || need_sidecar_final {
+            let norm_rows = if need_sidecar_final { n } else { prefix };
             let hidden = self.dims.hidden;
             match &self.head_input {
                 DeviceHeadInput::Norm(norm) => rmsnorm_rows(
@@ -2344,7 +2493,7 @@ impl DeviceModel {
                     norm,
                     self.rms_epsilon,
                     hidden,
-                    prefix,
+                    norm_rows,
                 )?,
                 DeviceHeadInput::Streams(mixer) => mix_read_batch_maybe_wb(
                     &Gemm::new(&self.cuda, &self.blas, self.mma_terms),
@@ -2357,21 +2506,35 @@ impl DeviceModel {
                     &mut batch.normed,
                     hidden,
                     self.rms_epsilon,
-                    prefix,
+                    norm_rows,
                     None,
                 )?,
             }
-            self.output
-                .capture_input(&self.cuda, &batch.normed, prefix)?;
+            if need_output_taps {
+                self.output
+                    .capture_input(&self.cuda, &batch.normed, prefix)?;
+            }
+            if need_sidecar_final
+                && let (Some(slot), Some(cap)) = (sidecar_slot, self.sidecar_capture.as_mut())
+                && let Some(bufs) = cap.slot_buffers_mut(slot)
+            {
+                bufs.record_final_hidden(&self.cuda, &batch.normed, n, hidden)?;
+            }
         }
         if !last {
             self.prefill_nextn_mtp_chunk(tokens, start_pos, batch)?;
             self.pos += n;
+            if let Some(slot) = sidecar_slot {
+                self.commit_sidecar_taps(start_pos, n, slot, false)?;
+            }
             return Ok(Vec::new());
         }
         if owned_end == self.layers.len() {
             let logits = self.prefill_head(batch)?;
             self.prefill_nextn_mtp_chunk(tokens, start_pos, batch)?;
+            if let Some(slot) = sidecar_slot {
+                self.commit_sidecar_taps(start_pos, n, slot, false)?;
+            }
             return Ok(logits);
         }
         self.prefill_nextn_mtp_chunk(tokens, start_pos, batch)?;
@@ -2709,6 +2872,7 @@ impl DeviceModel {
                 untiled: false,
                 ranges: None,
                 qsa_rollback: None,
+                sidecar_taps: None,
             },
         );
         batch.n = saved_n;
@@ -2803,6 +2967,7 @@ impl DeviceModel {
                 false,
                 false,
                 ranges_dev.as_ref(),
+                None,
                 None,
             )?;
 
@@ -2939,6 +3104,7 @@ impl DeviceModel {
             false,
             None,
             None,
+            None,
         )?;
         self.pos += n;
         Ok(())
@@ -2978,6 +3144,7 @@ impl DeviceModel {
             false,
             None,
             None,
+            None,
         )
     }
 
@@ -2993,6 +3160,7 @@ impl DeviceModel {
         use_batch_graphs: bool,
         ranges: Option<&DeviceBuffer>,
         mrope_pos_thw: Option<&DeviceBuffer>,
+        sidecar_slot: Option<SidecarCaptureSlot>,
     ) -> Result<(), DeviceError> {
         let n = input.len();
         let DeviceModel {
@@ -3021,6 +3189,7 @@ impl DeviceModel {
             mma_terms,
             graphs,
             hybrid_rollback,
+            sidecar_capture,
             ..
         } = self;
         let mrope = mrope_axis_map.as_ref().zip(mrope_pos_thw);
@@ -3371,6 +3540,9 @@ impl DeviceModel {
                     batch.gemm.reuse.held = None;
                     batch.gemm.reuse.requested = false;
                 }
+                if let (Some(slot), Some(cap)) = (sidecar_slot, sidecar_capture.as_mut()) {
+                    cap.capture_aux_and_gdn(cuda, slot, index, &batch.normed, n, hidden)?;
+                }
                 if mamba_only {
                     let mamba_out = &batch
                         .mamba
@@ -3434,6 +3606,7 @@ impl DeviceModel {
                                 .as_mut()
                                 .filter(|hr| hr.armed)
                                 .and_then(|hr| hr.qsa.iter_mut().find(|rb| rb.layer == index)),
+                            sidecar_taps: sidecar_capture.as_mut().zip(sidecar_slot),
                         },
                     )?;
                 }
@@ -3585,10 +3758,15 @@ impl DeviceModel {
             } else {
                 None
             };
+            let needs_hidden_tap = sidecar_slot.is_some()
+                && sidecar_capture
+                    .as_ref()
+                    .is_some_and(|c| c.tap_spec.hidden_layers.contains(&index));
             let layer = &layers[index];
             match &layer.residual {
                 DeviceResidual::Single { .. } => {
                     if !layer.round_bf16
+                        && !needs_hidden_tap
                         && hidden <= FUSED_NORM_MAX_WIDTH
                         && let Some((next_attn_norm, next_layer)) = next_single
                     {
@@ -3665,6 +3843,35 @@ impl DeviceModel {
                 }
                 DeviceResidual::Streams { .. } => {
                     pending_wb = true;
+                }
+            }
+            if let (Some(slot), Some(cap)) = (sidecar_slot, sidecar_capture.as_mut())
+                && cap.tap_spec.hidden_layers.contains(&index)
+                && let Some(bufs) = cap.slot_buffers_mut(slot)
+            {
+                if matches!(&layers[index].residual, DeviceResidual::Streams { .. }) {
+                    if std::mem::take(&mut pending_wb) {
+                        let bs = batch
+                            .streams
+                            .as_mut()
+                            .ok_or_else(|| shape("streams", "missing batch stream scratch"))?;
+                        stream_write_back_rows(
+                            cuda,
+                            &mut bs.state,
+                            &batch.down,
+                            &bs.inject,
+                            hidden,
+                            dims.streams,
+                            n,
+                        )?;
+                    }
+                    let bs = batch
+                        .streams
+                        .as_ref()
+                        .ok_or_else(|| shape("streams", "missing batch stream scratch"))?;
+                    bufs.record_hidden(cuda, index, &bs.state, n, hidden, dims.streams * hidden)?;
+                } else {
+                    bufs.record_hidden(cuda, index, &batch.x, n, hidden, hidden)?;
                 }
             }
         }
@@ -4074,15 +4281,108 @@ pub(super) struct VerifyBlock {
     device_state_checkpoint: bool,
     /// Rollback mechanism armed for DeltaNet/n-gram/QSA layers, if any.
     hybrid_mode: Option<HybridRollbackKind>,
+    /// True when verification ran through `DeviceLooped` instead of `Batch`.
+    looped_verify: bool,
+}
+
+/// Metadata retained after [`DeviceModel::commit_block`] so `SpeculativeDraft::truncate`
+/// can rewind a hybrid target to an exact mid-block stop position.
+pub(super) struct SidecarCommitRollback {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) tokens: Vec<u32>,
+    pub(super) has_vds: bool,
+    pub(super) host_ckpt: Option<super::state::DeviceCheckpoint>,
 }
 
 /// The rows of one ring-KV layer a verify block overwrote, one buffer per
 /// storage buffer (K and V, plus their scales for Q8), row `i` holding the
 /// slot block row `i` was written to.
 pub(super) struct RingRows {
+    pub(super) layer: usize,
+    pub(super) visit: usize,
+    pub(super) cap: usize,
+    pub(super) saved: Vec<DeviceBuffer>,
+}
+
+pub(super) fn save_cache_ring_rows(
+    cuda: &Cuda,
+    saved: &mut Vec<RingRows>,
     layer: usize,
-    cap: usize,
-    saved: Vec<DeviceBuffer>,
+    visit: usize,
+    cache: &DeviceKv,
+    start: usize,
+    n: usize,
+) -> Result<(), DeviceError> {
+    if n > cache.cache_len {
+        return Err(unsupported(format!(
+            "layer {layer}: verify block length {n} exceeds ring cache length {}",
+            cache.cache_len
+        )));
+    }
+    let buffers = kv_buffers(&cache.storage);
+    let fits = |rows: &RingRows| {
+        rows.cap >= n
+            && rows.saved.iter().zip(&buffers).all(|(s, b)| {
+                s.dtype() == b.dtype() && s.len() == b.len() / cache.cache_len * rows.cap
+            })
+    };
+    let at = match saved
+        .iter()
+        .position(|r| r.layer == layer && r.visit == visit)
+    {
+        Some(at) if fits(&saved[at]) => at,
+        found => {
+            let cap = n.next_power_of_two().max(4).min(cache.cache_len);
+            let rows = RingRows {
+                layer,
+                visit,
+                cap,
+                saved: buffers
+                    .iter()
+                    .map(|b| cuda.alloc_typed(b.dtype(), b.len() / cache.cache_len * cap))
+                    .collect::<Result<_, _>>()?,
+            };
+            match found {
+                Some(at) => {
+                    saved[at] = rows;
+                    at
+                }
+                None => {
+                    saved.push(rows);
+                    saved.len() - 1
+                }
+            }
+        }
+    };
+    for (buf, dst) in buffers.iter().zip(&saved[at].saved) {
+        let row = buf.len() / cache.cache_len;
+        for (slot, from, len) in ring_runs(start, n, cache.cache_len) {
+            if len > 0 {
+                copy_d2d(cuda, dst, from * row, buf, slot * row, len * row)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn restore_cache_ring_rows(
+    cuda: &Cuda,
+    cache: &DeviceKv,
+    rows: &RingRows,
+    start: usize,
+    keep: usize,
+    len: usize,
+) -> Result<(), DeviceError> {
+    for (buf, src) in kv_buffers(&cache.storage).into_iter().zip(&rows.saved) {
+        let row = buf.len() / cache.cache_len;
+        for (slot, from, n) in ring_runs(start + keep, len - keep, cache.cache_len) {
+            if n > 0 {
+                copy_d2d(cuda, buf, slot * row, src, (keep + from) * row, n * row)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Every device buffer of a KV cache, each `cache_len` rows long.
@@ -6014,7 +6314,7 @@ fn run_delta_net_batch(
         &mut delta.z,
         n,
     )?;
-    if n < SMALL_AB_MATMUL_MAX_ROWS
+    if n <= SMALL_AB_MATMUL_MAX_ROWS
         && let (Some((wa, ra, ca)), Some((wb, rb, cb))) =
             (dn.a_proj.bf16_matrix(), dn.b_proj.bf16_matrix())
         && ca == cb
@@ -6044,7 +6344,7 @@ fn run_delta_net_batch(
             n,
             ca,
         )?;
-    } else if n < SMALL_AB_MATMUL_MAX_ROWS
+    } else if n <= SMALL_AB_MATMUL_MAX_ROWS
         && let (Some((wa, ra, ca)), Some((wb, rb, cb))) =
             (dn.a_proj.f32_matrix(), dn.b_proj.f32_matrix())
         && ca == cb
@@ -6227,7 +6527,7 @@ fn run_delta_net_batch(
             )?;
         }
     } else if let Some(rb) = dn_rb.filter(|rb| rb.armed) {
-        if n > rb.cap || n >= 16 {
+        if n > rb.cap || n > 16 {
             return Err(shape(
                 "prefill",
                 format!(
@@ -6585,6 +6885,7 @@ struct AttentionArgs<'a> {
     untiled: bool,
     ranges: Option<&'a DeviceBuffer>,
     qsa_rollback: Option<&'a mut QsaRollback>,
+    sidecar_taps: Option<(&'a mut SidecarCapture, SidecarCaptureSlot)>,
 }
 
 /// Which attention launch a layer takes, in the reference's order of
@@ -6909,6 +7210,7 @@ fn run_attention_batch(
         untiled,
         ranges,
         qsa_rollback,
+        sidecar_taps,
     } = args;
     let q_dim = n_head * attention.head_dim;
     let kv_stride = attention.kv_stride;
@@ -7629,70 +7931,114 @@ fn run_attention_batch(
         } else {
             Vec::new()
         };
-        for r in (dense_end..n).step_by(tile) {
-            let rows = tile.min(n - r);
-            let selected = crate::qsa_select_rows(
-                cuda,
-                &mut qb.keys,
-                &mut qb.selected,
-                &qb.q_normed,
-                (r - dense_end) * qsa.heads * qsa.head_dim,
-                blocks,
-                rows,
-                start_pos + r,
-                qsa.heads,
-                qsa.head_dim,
-                keep,
-                qsa.compress_ratio,
-            )?;
-            if is_specache {
-                let DeviceKvStorage::Specache(sc_layer) = &mut cache.storage else {
-                    unreachable!("checked above");
-                };
-                let shared = specache
-                    .as_deref_mut()
-                    .ok_or_else(|| shape("specache", "missing shared SpeCache runtime state"))?;
-                sc_layer.attend_qsa_selected_batch(
+        let mut sidecar_taps = sidecar_taps;
+        let mut qsa_cap = if dense_end < n
+            && let Some((cap, slot)) = sidecar_taps.as_mut()
+            && cap.tap_spec.qsa_layers.contains(&layer)
+            && let Some(bufs) = cap.slot_buffers_mut(*slot)
+            && let Some(dst) = bufs.take_qsa_buf(layer)
+        {
+            let max_k = (keep + 1) * qsa.compress_ratio - 1;
+            Some((dst, vec![0usize; n], max_k))
+        } else {
+            None
+        };
+        let loop_res: Result<(), DeviceError> = (|| {
+            for r in (dense_end..n).step_by(tile) {
+                let rows = tile.min(n - r);
+                let selected = crate::qsa_select_rows(
                     cuda,
-                    shared,
-                    q_normed,
-                    attn,
-                    &mut row_scratch.attn_splits,
-                    selected.positions,
-                    &mut sel_host,
-                    r,
+                    &mut qb.keys,
+                    &mut qb.selected,
+                    &qb.q_normed,
+                    (r - dense_end) * qsa.heads * qsa.head_dim,
+                    blocks,
                     rows,
-                    stride,
-                    q_dim,
-                    n_head,
-                    attention.scale,
-                    softcap,
+                    start_pos + r,
+                    qsa.heads,
+                    qsa.head_dim,
+                    keep,
+                    qsa.compress_ratio,
                 )?;
+                if let Some((dst, row_lens, max_k)) = qsa_cap.as_mut() {
+                    for local_r in 0..rows {
+                        let abs_r = r + local_r;
+                        let row_pos = start_pos + abs_r;
+                        let complete = (row_pos + 1) / qsa.compress_ratio;
+                        let row_selected_len = keep * qsa.compress_ratio
+                            + ((row_pos + 1) - complete * qsa.compress_ratio);
+                        copy_d2d(
+                            cuda,
+                            dst,
+                            abs_r * *max_k,
+                            selected.positions,
+                            local_r * stride + 1,
+                            row_selected_len,
+                        )?;
+                        row_lens[abs_r] = row_selected_len;
+                    }
+                }
+                if is_specache {
+                    let DeviceKvStorage::Specache(sc_layer) = &mut cache.storage else {
+                        unreachable!("checked above");
+                    };
+                    let shared = specache.as_deref_mut().ok_or_else(|| {
+                        shape("specache", "missing shared SpeCache runtime state")
+                    })?;
+                    sc_layer.attend_qsa_selected_batch(
+                        cuda,
+                        shared,
+                        q_normed,
+                        attn,
+                        &mut row_scratch.attn_splits,
+                        selected.positions,
+                        &mut sel_host,
+                        r,
+                        rows,
+                        stride,
+                        q_dim,
+                        n_head,
+                        attention.scale,
+                        softcap,
+                    )?;
+                } else {
+                    super::attention::attend_kv_storage_mixed_opts(
+                        cuda,
+                        q_normed,
+                        r * q_dim,
+                        attn,
+                        r * q_dim,
+                        &mut row_scratch.attn_splits,
+                        &cache.storage,
+                        keep * qsa.compress_ratio - 1,
+                        0,
+                        None,
+                        Some(selected),
+                        kv_stride,
+                        attention.head_dim,
+                        n_head,
+                        attention.kv_heads,
+                        cache.cache_len,
+                        false,
+                        attention.scale,
+                        softcap,
+                        None,
+                    )?;
+                }
+            }
+            Ok(())
+        })();
+        if let Some((dst, row_lens, max_k)) = qsa_cap
+            && let Some((cap, slot)) = sidecar_taps.as_mut()
+            && let Some(bufs) = cap.slot_buffers_mut(*slot)
+        {
+            if loop_res.is_ok() {
+                bufs.push_qsa_active(layer, dst, row_lens, max_k);
             } else {
-                super::attention::attend_kv_storage_mixed_opts(
-                    cuda,
-                    q_normed,
-                    r * q_dim,
-                    attn,
-                    r * q_dim,
-                    &mut row_scratch.attn_splits,
-                    &cache.storage,
-                    keep * qsa.compress_ratio - 1,
-                    0,
-                    None,
-                    Some(selected),
-                    kv_stride,
-                    attention.head_dim,
-                    n_head,
-                    attention.kv_heads,
-                    cache.cache_len,
-                    false,
-                    attention.scale,
-                    softcap,
-                    None,
-                )?;
+                bufs.qsa_pool.push((layer, dst));
             }
         }
+        loop_res?;
         if let DeviceKvStorage::Specache(sc_layer) = &mut cache.storage {
             sc_layer.set_len(start_pos + n);
         }

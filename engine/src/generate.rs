@@ -269,6 +269,17 @@ pub trait SpeculateOracle {
     /// Sample one draft token from `logits` and record its filtered distribution.
     fn sample_draft(&mut self, logits: &mut [f32]) -> i32;
 
+    /// Sample one draft token from sparse `(token_id, exact_logit)` candidates
+    /// and record its filtered distribution.
+    fn sample_draft_candidates(&mut self, candidates: &[(usize, f32)]) -> i32 {
+        let max_idx = candidates.iter().map(|&(idx, _)| idx).max().unwrap_or(0);
+        let mut dense = vec![f32::NEG_INFINITY; max_idx + 1];
+        for &(idx, val) in candidates {
+            dense[idx] = val;
+        }
+        self.sample_draft(&mut dense)
+    }
+
     /// Verify `drafted` at slot `slot` against `target_logits`.
     fn verify(
         &mut self,
@@ -297,6 +308,16 @@ impl SpeculateOracle for RoundOracle<'_> {
         let (tok, dist) = self
             .sampler
             .sample_with_dist(logits, &self.draft_toks, self.stop_ids);
+        let tok_i32 = tok as i32;
+        self.draft_toks.push(tok_i32);
+        self.draft_dists.push(dist);
+        tok_i32
+    }
+
+    fn sample_draft_candidates(&mut self, candidates: &[(usize, f32)]) -> i32 {
+        let (tok, dist) =
+            self.sampler
+                .sample_candidates_with_dist(candidates, &self.draft_toks, self.stop_ids);
         let tok_i32 = tok as i32;
         self.draft_toks.push(tok_i32);
         self.draft_dists.push(dist);

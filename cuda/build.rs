@@ -94,6 +94,9 @@ const KERNELS: &[&str] = &[
     "nvtx_shim",
     "memcpy_batch",
     "mistral5",
+    "sidecar_conv",
+    "dspine_ops",
+    "dflash_ops",
 ];
 
 fn main() {

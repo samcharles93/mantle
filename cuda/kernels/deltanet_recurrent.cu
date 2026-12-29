@@ -1226,6 +1226,13 @@ static int launch_deltanet_prefill_f32(
                 n, head_value_dim, n_value_heads, n_key_heads, group_size);
             return cudaGetLastError();
         }
+        if (head_key_dim == 128 && n <= 16 && (head_value_dim & 15) == 0) {
+            dim3 grid((unsigned)n_value_heads, (unsigned)(head_value_dim / 16));
+            deltanet_prefill_col_kernel<128, 4, 16, WRITE_SNAPS><<<grid, 128, 0, stream>>>(
+                state, conv_out, a_log, delta_a, delta_b, dt_bias, out, state_snaps, scale,
+                n, head_value_dim, n_value_heads, n_key_heads, group_size);
+            return cudaGetLastError();
+        }
         dim3 grid((unsigned)n_value_heads, (unsigned)((head_value_dim + 31) / 32));
         if (head_key_dim == 16) {
             deltanet_prefill_col_kernel<16, 1, 32, WRITE_SNAPS><<<grid, 32, 0, stream>>>(

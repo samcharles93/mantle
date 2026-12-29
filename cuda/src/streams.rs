@@ -2366,23 +2366,10 @@ mod tests {
         let rank = 256usize;
         let down_bpr = width / 32;
         let up_bpr = rank / 32;
-        let n = 67usize;
 
-        let x_init: Vec<f32> = (0..n * width)
-            .map(|i| (((i * 19 + 3) % 47) as f32 - 23.0) * 0.04)
-            .collect();
-        let wb_out: Vec<f32> = (0..n * hidden)
-            .map(|i| (((i * 11 + 5) % 31) as f32 - 15.0) * 0.03)
-            .collect();
-        let wb_inj: Vec<f32> = (0..n * streams)
-            .map(|i| 0.3 + ((i * 7) % 11) as f32 * 0.1)
-            .collect();
         let norm_w: Vec<f32> = (0..width)
             .map(|i| 0.5 + (((i * 7 + 2) % 29) as f32) * 0.02)
             .collect();
-
-        let d_wb_out = cuda.alloc_from(&wb_out).expect("wb_out");
-        let d_wb_inj = cuda.alloc_from(&wb_inj).expect("wb_inj");
         let d_norm_w = cuda.alloc_from(&norm_w).expect("norm_w");
 
         let down_f32: Vec<f32> = (0..rank * width)
@@ -2427,276 +2414,294 @@ mod tests {
             .collect();
         let d_inj_bf16 = cuda.alloc_bf16(inj_bf16.len()).expect("inj_bf16");
         d_inj_bf16.upload_u16(&cuda, &inj_bf16).expect("ul inj");
-
-        // Reference unfused batch path
-        let blas = crate::Blas::new(&cuda).expect("blas");
-        let mut d_ref_state = cuda.alloc_from(&x_init).expect("ref_state");
-        stream_write_back_rows(
-            &cuda,
-            &mut d_ref_state,
-            &d_wb_out,
-            &d_wb_inj,
-            hidden,
-            streams,
-            n,
-        )
-        .expect("ref wb");
-        let mut d_ref_normed = cuda.alloc_f32(n * width).expect("ref_normed");
-        rmsnorm_grouped_rows(
-            &cuda,
-            &mut d_ref_normed,
-            &d_ref_state,
-            &d_norm_w,
-            1e-6,
-            hidden,
-            streams,
-            n,
-        )
-        .expect("ref norm");
-        let mut d_ref_low = cuda.alloc_f32(n * rank).expect("ref_low");
-        let mut d_ref_xq = cuda.alloc_i8(n * width).expect("ref_xq");
-        let mut d_ref_xsc = cuda.alloc_f32(n * down_bpr).expect("ref_xsc");
-        crate::matvec::quant_matvec_cached_batch_mma_hilo(
-            &cuda,
-            &d_down_q,
-            &d_down_s,
-            &d_ref_normed,
-            &mut d_ref_xq,
-            &mut d_ref_xsc,
-            None,
-            None,
-            &mut d_ref_low,
-            rank,
-            n,
-            width,
-            down_bpr,
-        )
-        .expect("ref down");
         let inj_f32: Vec<f32> = inj_bf16
             .iter()
             .map(|&bits| f32::from_bits(u32::from(bits) << 16))
             .collect();
         let d_inj_f32 = cuda.alloc_from(&inj_f32).expect("inj_f32");
-        let mut d_ref_inj = cuda.alloc_f32(n * streams).expect("ref_inj");
-        blas.gemm_f32(
-            &mut d_ref_inj,
-            &d_inj_f32,
-            &d_ref_normed,
-            crate::GemmShape {
-                rows: streams,
+
+        let blas = crate::Blas::new(&cuda).expect("blas");
+
+        // Cover BN=16 (partial/full), BN=32, and BN=64 MMA tiles.
+        for n in [5usize, 16, 21, 67] {
+            let x_init: Vec<f32> = (0..n * width)
+                .map(|i| (((i * 19 + 3) % 47) as f32 - 23.0) * 0.04)
+                .collect();
+            let wb_out: Vec<f32> = (0..n * hidden)
+                .map(|i| (((i * 11 + 5) % 31) as f32 - 15.0) * 0.03)
+                .collect();
+            let wb_inj: Vec<f32> = (0..n * streams)
+                .map(|i| 0.3 + ((i * 7) % 11) as f32 * 0.1)
+                .collect();
+
+            let d_wb_out = cuda.alloc_from(&wb_out).expect("wb_out");
+            let d_wb_inj = cuda.alloc_from(&wb_inj).expect("wb_inj");
+
+            // Reference unfused batch path
+            let mut d_ref_state = cuda.alloc_from(&x_init).expect("ref_state");
+            stream_write_back_rows(
+                &cuda,
+                &mut d_ref_state,
+                &d_wb_out,
+                &d_wb_inj,
+                hidden,
+                streams,
                 n,
-                cols: width,
-                stride: width,
-            },
-        )
-        .expect("ref inj gemm");
-        stream_inject_weights_rows(&cuda, &mut d_ref_inj, streams, n).expect("ref inj act");
-        stream_mix_activation_rows(&cuda, &mut d_ref_low, rank, streams, n).expect("ref low act");
-        let mut d_ref_up = cuda.alloc_f32(n * width).expect("ref_up");
-        crate::matvec::quant_matvec_cached_batch_mma_hilo(
-            &cuda,
-            &d_up_q,
-            &d_up_s,
-            &d_ref_low,
-            &mut d_ref_xq,
-            &mut d_ref_xsc,
-            None,
-            None,
-            &mut d_ref_up,
-            width,
-            n,
-            rank,
-            up_bpr,
-        )
-        .expect("ref up");
-        let mut d_ref_out = cuda.alloc_f32(n * hidden).expect("ref_out");
-        stream_mix_reduce_rows(
-            &cuda,
-            &mut d_ref_out,
-            &d_ref_up,
-            &d_ref_normed,
-            hidden,
-            streams,
-            n,
-        )
-        .expect("ref red");
+            )
+            .expect("ref wb");
+            let mut d_ref_normed = cuda.alloc_f32(n * width).expect("ref_normed");
+            rmsnorm_grouped_rows(
+                &cuda,
+                &mut d_ref_normed,
+                &d_ref_state,
+                &d_norm_w,
+                1e-6,
+                hidden,
+                streams,
+                n,
+            )
+            .expect("ref norm");
+            let mut d_ref_low = cuda.alloc_f32(n * rank).expect("ref_low");
+            let mut d_ref_xq = cuda.alloc_i8(n * width).expect("ref_xq");
+            let mut d_ref_xsc = cuda.alloc_f32(n * down_bpr).expect("ref_xsc");
+            crate::matvec::quant_matvec_cached_batch_mma_hilo(
+                &cuda,
+                &d_down_q,
+                &d_down_s,
+                &d_ref_normed,
+                &mut d_ref_xq,
+                &mut d_ref_xsc,
+                None,
+                None,
+                &mut d_ref_low,
+                rank,
+                n,
+                width,
+                down_bpr,
+            )
+            .expect("ref down");
+            let mut d_ref_inj = cuda.alloc_f32(n * streams).expect("ref_inj");
+            blas.gemm_f32(
+                &mut d_ref_inj,
+                &d_inj_f32,
+                &d_ref_normed,
+                crate::GemmShape {
+                    rows: streams,
+                    n,
+                    cols: width,
+                    stride: width,
+                },
+            )
+            .expect("ref inj gemm");
+            stream_inject_weights_rows(&cuda, &mut d_ref_inj, streams, n).expect("ref inj act");
+            stream_mix_activation_rows(&cuda, &mut d_ref_low, rank, streams, n)
+                .expect("ref low act");
+            let mut d_ref_up = cuda.alloc_f32(n * width).expect("ref_up");
+            crate::matvec::quant_matvec_cached_batch_mma_hilo(
+                &cuda,
+                &d_up_q,
+                &d_up_s,
+                &d_ref_low,
+                &mut d_ref_xq,
+                &mut d_ref_xsc,
+                None,
+                None,
+                &mut d_ref_up,
+                width,
+                n,
+                rank,
+                up_bpr,
+            )
+            .expect("ref up");
+            let mut d_ref_out = cuda.alloc_f32(n * hidden).expect("ref_out");
+            stream_mix_reduce_rows(
+                &cuda,
+                &mut d_ref_out,
+                &d_ref_up,
+                &d_ref_normed,
+                hidden,
+                streams,
+                n,
+            )
+            .expect("ref red");
 
-        // Fused batched MMA path
-        let mut d_fus_state = cuda.alloc_from(&x_init).expect("fus_state");
-        let mut d_fus_normed = cuda.alloc_f32(n * width).expect("fus_normed");
-        let mut d_fus_xq = cuda.alloc_i8(n * width).expect("fus_xq");
-        let mut d_fus_xsc = cuda.alloc_f32(n * down_bpr).expect("fus_xsc");
-        stream_write_back_rmsnorm_grouped_rows_quant(
-            &cuda,
-            &mut d_fus_normed,
-            &mut d_fus_state,
-            &d_wb_out,
-            &d_wb_inj,
-            &d_norm_w,
-            1e-6,
-            hidden,
-            streams,
-            n,
-            Some(QuantTarget {
-                xq: &mut d_fus_xq,
-                xs: &mut d_fus_xsc,
-                cols: n * width,
-            }),
-        )
-        .expect("fus wb+norm+quant");
+            // Fused batched MMA path
+            let mut d_fus_state = cuda.alloc_from(&x_init).expect("fus_state");
+            let mut d_fus_normed = cuda.alloc_f32(n * width).expect("fus_normed");
+            let mut d_fus_xq = cuda.alloc_i8(n * width).expect("fus_xq");
+            let mut d_fus_xsc = cuda.alloc_f32(n * down_bpr).expect("fus_xsc");
+            stream_write_back_rmsnorm_grouped_rows_quant(
+                &cuda,
+                &mut d_fus_normed,
+                &mut d_fus_state,
+                &d_wb_out,
+                &d_wb_inj,
+                &d_norm_w,
+                1e-6,
+                hidden,
+                streams,
+                n,
+                Some(QuantTarget {
+                    xq: &mut d_fus_xq,
+                    xs: &mut d_fus_xsc,
+                    cols: n * width,
+                }),
+            )
+            .expect("fus wb+norm+quant");
 
-        let mut d_fus_low = cuda.alloc_f32(n * rank).expect("fus_low");
-        let mut d_fus_lxq = cuda.alloc_i8(n * rank).expect("fus_lxq");
-        let mut d_fus_lxsc = cuda.alloc_f32(n * up_bpr).expect("fus_lxsc");
-        let mut d_fus_inj = cuda.alloc_f32(n * streams).expect("fus_inj");
-        let mut d_scratch = cuda
-            .alloc_f32(8 * n * rank + 8 * n * streams)
-            .expect("scratch");
-        stream_mix_down_inject_batch_mma(
-            &cuda,
-            &mut d_fus_low,
-            &mut d_fus_lxq,
-            &mut d_fus_lxsc,
-            Some((&d_inj_bf16, &mut d_fus_inj)),
-            &mut d_scratch,
-            &d_down_q,
-            &d_down_s,
-            &d_fus_normed,
-            &d_fus_xq,
-            &d_fus_xsc,
-            rank,
-            n,
-            hidden,
-            streams,
-            down_bpr,
-        )
-        .expect("fus down+inj");
-        let mut d_fus_out = cuda.alloc_f32(n * hidden).expect("fus_out");
-        stream_mix_up_reduce_batch_mma(
-            &cuda,
-            &mut d_fus_out,
-            &d_up_q,
-            &d_up_s,
-            &d_fus_lxq,
-            &d_fus_lxsc,
-            &d_fus_normed,
-            hidden,
-            n,
-            rank,
-            up_bpr,
-            streams,
-        )
-        .expect("fus up+red");
+            let mut d_fus_low = cuda.alloc_f32(n * rank).expect("fus_low");
+            let mut d_fus_lxq = cuda.alloc_i8(n * rank).expect("fus_lxq");
+            let mut d_fus_lxsc = cuda.alloc_f32(n * up_bpr).expect("fus_lxsc");
+            let mut d_fus_inj = cuda.alloc_f32(n * streams).expect("fus_inj");
+            let mut d_scratch = cuda
+                .alloc_f32(8 * n * rank + 8 * n * streams)
+                .expect("scratch");
+            stream_mix_down_inject_batch_mma(
+                &cuda,
+                &mut d_fus_low,
+                &mut d_fus_lxq,
+                &mut d_fus_lxsc,
+                Some((&d_inj_bf16, &mut d_fus_inj)),
+                &mut d_scratch,
+                &d_down_q,
+                &d_down_s,
+                &d_fus_normed,
+                &d_fus_xq,
+                &d_fus_xsc,
+                rank,
+                n,
+                hidden,
+                streams,
+                down_bpr,
+            )
+            .expect("fus down+inj");
+            let mut d_fus_out = cuda.alloc_f32(n * hidden).expect("fus_out");
+            stream_mix_up_reduce_batch_mma(
+                &cuda,
+                &mut d_fus_out,
+                &d_up_q,
+                &d_up_s,
+                &d_fus_lxq,
+                &d_fus_lxsc,
+                &d_fus_normed,
+                hidden,
+                n,
+                rank,
+                up_bpr,
+                streams,
+            )
+            .expect("fus up+red");
 
-        let mut got_inj = vec![0.0f32; n * streams];
-        let mut want_inj = vec![0.0f32; n * streams];
-        d_fus_inj.download(&cuda, &mut got_inj).expect("dl inj");
-        d_ref_inj
-            .download(&cuda, &mut want_inj)
-            .expect("dl want_inj");
-        assert!(
-            max_diff(&got_inj, &want_inj) < 1e-3,
-            "batch inj diff {}",
-            max_diff(&got_inj, &want_inj)
-        );
-        let mut got_out = vec![0.0f32; n * hidden];
-        let mut want_out = vec![0.0f32; n * hidden];
-        d_fus_out.download(&cuda, &mut got_out).expect("dl out");
-        d_ref_out
-            .download(&cuda, &mut want_out)
-            .expect("dl want_out");
-        let mut got_low = vec![0.0f32; n * rank];
-        let mut want_low = vec![0.0f32; n * rank];
-        d_fus_low.download(&cuda, &mut got_low).expect("dl low");
-        d_ref_low
-            .download(&cuda, &mut want_low)
-            .expect("dl want_low");
-        eprintln!(
-            "batch low diff = {}, inj diff = {}, out diff = {}",
-            max_diff(&got_low, &want_low),
-            max_diff(&got_inj, &want_inj),
-            max_diff(&got_out, &want_out)
-        );
-        assert!(
-            max_diff(&got_low, &want_low) < 5e-3,
-            "batch low diff {}",
-            max_diff(&got_low, &want_low)
-        );
-        assert!(
-            max_diff(&got_out, &want_out) < 5e-3,
-            "batch out diff {}",
-            max_diff(&got_out, &want_out)
-        );
+            let mut got_inj = vec![0.0f32; n * streams];
+            let mut want_inj = vec![0.0f32; n * streams];
+            d_fus_inj.download(&cuda, &mut got_inj).expect("dl inj");
+            d_ref_inj
+                .download(&cuda, &mut want_inj)
+                .expect("dl want_inj");
+            assert!(
+                max_diff(&got_inj, &want_inj) < 1e-3,
+                "n={n} batch inj diff {}",
+                max_diff(&got_inj, &want_inj)
+            );
+            let mut got_out = vec![0.0f32; n * hidden];
+            let mut want_out = vec![0.0f32; n * hidden];
+            d_fus_out.download(&cuda, &mut got_out).expect("dl out");
+            d_ref_out
+                .download(&cuda, &mut want_out)
+                .expect("dl want_out");
+            let mut got_low = vec![0.0f32; n * rank];
+            let mut want_low = vec![0.0f32; n * rank];
+            d_fus_low.download(&cuda, &mut got_low).expect("dl low");
+            d_ref_low
+                .download(&cuda, &mut want_low)
+                .expect("dl want_low");
+            eprintln!(
+                "n={n} batch low diff = {}, inj diff = {}, out diff = {}",
+                max_diff(&got_low, &want_low),
+                max_diff(&got_inj, &want_inj),
+                max_diff(&got_out, &want_out)
+            );
+            assert!(
+                max_diff(&got_low, &want_low) < 5e-3,
+                "n={n} batch low diff {}",
+                max_diff(&got_low, &want_low)
+            );
+            assert!(
+                max_diff(&got_out, &want_out) < 5e-3,
+                "n={n} batch out diff {}",
+                max_diff(&got_out, &want_out)
+            );
 
-        // Also verify prefused inject inside wb+rmsnorm + down_batch_mma_prefused.
-        let mut d_pf_state = cuda.alloc_from(&x_init).expect("pf_state");
-        let mut d_pf_normed = cuda.alloc_f32(n * width).expect("pf_normed");
-        let mut d_pf_xq = cuda.alloc_i8(n * width).expect("pf_xq");
-        let mut d_pf_xsc = cuda.alloc_f32(n * down_bpr).expect("pf_xsc");
-        let mut d_pf_low = cuda.alloc_f32(n * rank).expect("pf_low");
-        let mut d_pf_lxq = cuda.alloc_i8(n * rank).expect("pf_lxq");
-        let mut d_pf_lxsc = cuda.alloc_f32(n * up_bpr).expect("pf_lxsc");
-        let mut d_pf_inj = cuda.alloc_f32(n * streams).expect("pf_inj");
-        let mut d_pf_scratch = cuda
-            .alloc_f32(8 * n * rank + 8 * n * streams)
-            .expect("pf_scratch");
-        let inj_off = stream_mix_down_batch_k_split(rank, n, down_bpr) * n * rank;
-        stream_write_back_rmsnorm_grouped_rows_quant_inject(
-            &cuda,
-            &mut d_pf_normed,
-            &mut d_pf_state,
-            &d_wb_out,
-            &d_wb_inj,
-            &d_norm_w,
-            1e-6,
-            hidden,
-            streams,
-            n,
-            Some(QuantTarget {
-                xq: &mut d_pf_xq,
-                xs: &mut d_pf_xsc,
-                cols: n * width,
-            }),
-            Some((&d_inj_bf16, &mut d_pf_scratch, inj_off)),
-        )
-        .expect("pf wb+norm+inj");
-        stream_mix_down_batch_mma_prefused(
-            &cuda,
-            &mut d_pf_low,
-            &mut d_pf_lxq,
-            &mut d_pf_lxsc,
-            &mut d_pf_inj,
-            &mut d_pf_scratch,
-            &d_down_q,
-            &d_down_s,
-            &d_pf_normed,
-            &d_pf_xq,
-            &d_pf_xsc,
-            rank,
-            n,
-            hidden,
-            streams,
-            down_bpr,
-        )
-        .expect("pf down");
-        let mut got_pf_inj = vec![0.0f32; n * streams];
-        let mut got_pf_low = vec![0.0f32; n * rank];
-        d_pf_inj
-            .download(&cuda, &mut got_pf_inj)
-            .expect("dl pf_inj");
-        d_pf_low
-            .download(&cuda, &mut got_pf_low)
-            .expect("dl pf_low");
-        assert!(
-            max_diff(&got_pf_inj, &want_inj) < 1e-3,
-            "prefused inj diff {}",
-            max_diff(&got_pf_inj, &want_inj)
-        );
-        assert!(
-            max_diff(&got_pf_low, &want_low) < 5e-3,
-            "prefused low diff {}",
-            max_diff(&got_pf_low, &want_low)
-        );
+            // Also verify prefused inject inside wb+rmsnorm + down_batch_mma_prefused.
+            let mut d_pf_state = cuda.alloc_from(&x_init).expect("pf_state");
+            let mut d_pf_normed = cuda.alloc_f32(n * width).expect("pf_normed");
+            let mut d_pf_xq = cuda.alloc_i8(n * width).expect("pf_xq");
+            let mut d_pf_xsc = cuda.alloc_f32(n * down_bpr).expect("pf_xsc");
+            let mut d_pf_low = cuda.alloc_f32(n * rank).expect("pf_low");
+            let mut d_pf_lxq = cuda.alloc_i8(n * rank).expect("pf_lxq");
+            let mut d_pf_lxsc = cuda.alloc_f32(n * up_bpr).expect("pf_lxsc");
+            let mut d_pf_inj = cuda.alloc_f32(n * streams).expect("pf_inj");
+            let mut d_pf_scratch = cuda
+                .alloc_f32(8 * n * rank + 8 * n * streams)
+                .expect("pf_scratch");
+            let inj_off = stream_mix_down_batch_k_split(rank, n, down_bpr) * n * rank;
+            stream_write_back_rmsnorm_grouped_rows_quant_inject(
+                &cuda,
+                &mut d_pf_normed,
+                &mut d_pf_state,
+                &d_wb_out,
+                &d_wb_inj,
+                &d_norm_w,
+                1e-6,
+                hidden,
+                streams,
+                n,
+                Some(QuantTarget {
+                    xq: &mut d_pf_xq,
+                    xs: &mut d_pf_xsc,
+                    cols: n * width,
+                }),
+                Some((&d_inj_bf16, &mut d_pf_scratch, inj_off)),
+            )
+            .expect("pf wb+norm+inj");
+            stream_mix_down_batch_mma_prefused(
+                &cuda,
+                &mut d_pf_low,
+                &mut d_pf_lxq,
+                &mut d_pf_lxsc,
+                &mut d_pf_inj,
+                &mut d_pf_scratch,
+                &d_down_q,
+                &d_down_s,
+                &d_pf_normed,
+                &d_pf_xq,
+                &d_pf_xsc,
+                rank,
+                n,
+                hidden,
+                streams,
+                down_bpr,
+            )
+            .expect("pf down");
+            let mut got_pf_inj = vec![0.0f32; n * streams];
+            let mut got_pf_low = vec![0.0f32; n * rank];
+            d_pf_inj
+                .download(&cuda, &mut got_pf_inj)
+                .expect("dl pf_inj");
+            d_pf_low
+                .download(&cuda, &mut got_pf_low)
+                .expect("dl pf_low");
+            assert!(
+                max_diff(&got_pf_inj, &want_inj) < 1e-3,
+                "n={n} prefused inj diff {}",
+                max_diff(&got_pf_inj, &want_inj)
+            );
+            assert!(
+                max_diff(&got_pf_low, &want_low) < 5e-3,
+                "n={n} prefused low diff {}",
+                max_diff(&got_pf_low, &want_low)
+            );
+        }
     }
 
     #[test]

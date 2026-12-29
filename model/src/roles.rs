@@ -7,6 +7,7 @@
 
 use crate::arch::HFConfig;
 use crate::modelspec::{ArchNames, ArchSpec, NameFn};
+use crate::sidecar::{DFLASH2_ARCH, DSPINE2_ARCH};
 
 /// What a tensor is in the model, for quantisation policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -306,6 +307,61 @@ fn is_prediction_head(spec: &ArchSpec, name: &str) -> bool {
         || name.contains(".diffusion_markov_head")
 }
 
+fn is_sidecar_arch(cfg: Option<&HFConfig>) -> bool {
+    cfg.is_some_and(|hf| {
+        hf.architectures
+            .iter()
+            .any(|arch| arch == DFLASH2_ARCH || arch == DSPINE2_ARCH)
+    })
+}
+
+fn is_sidecar_norm(stem: &str) -> bool {
+    stem == "norm"
+        || stem.contains(".norm")
+        || stem.contains("_norm")
+        || stem.ends_with("layernorm")
+        || stem.ends_with(".enorm")
+        || stem.ends_with(".hnorm")
+}
+
+fn is_sidecar_control(stem: &str) -> bool {
+    stem.ends_with(".base_kernel")
+        || stem == "base_kernel"
+        || is_sidecar_norm(stem)
+        || stem.ends_with(".q_scale")
+        || stem.ends_with(".sink_logits")
+        || stem.ends_with(".clsm_gate.base_scale")
+        || stem.ends_with(".ctx_inject_gate")
+        || stem == "mtp_slot0.gate"
+        || stem == "layer_fusion_weights"
+        || stem == "slot_init.slot_embed"
+        || stem == "bridge.core_ids"
+        || stem == "bridge.raw_inv_temp"
+        || stem == "bridge.read_res_scales"
+        || stem == "bridge.write_scales"
+        || (stem.contains("gdn_reader.conv_") && stem.ends_with("_weight"))
+        || stem.ends_with("gdn_reader.A_log")
+        || stem.ends_with("gdn_reader.dt_bias")
+        || stem.ends_with("gdn_reader.in_proj_a")
+        || stem.ends_with("gdn_reader.in_proj_b")
+}
+
+fn is_sidecar_codebook(stem: &str) -> bool {
+    stem.starts_with("candidate_selector.") && stem.ends_with("_codebook")
+}
+
+fn classify_sidecar_tensor(name: &str) -> TensorClassification {
+    let sidecar_name = name.strip_prefix("draft.").unwrap_or(name);
+    let stem = sidecar_name.strip_suffix(".weight").unwrap_or(sidecar_name);
+    if is_sidecar_control(stem) {
+        return classification(TensorRole::ControlGate, RoleAction::MandatoryKeep);
+    }
+    if is_sidecar_codebook(stem) {
+        return classification(TensorRole::Embedding, RoleAction::DefaultFloor("q8"));
+    }
+    classification(TensorRole::CoreMatrix, RoleAction::Quantizable)
+}
+
 /// Classifies a tensor from its architecture config/spec and shape.
 pub fn classify_tensor_role_shape(
     cfg: Option<&HFConfig>,
@@ -330,6 +386,9 @@ pub fn classify_tensor_role_shape(
     }
     if AUDIO_PREFIXES.iter().any(|p| name.starts_with(p)) {
         return classification(TensorRole::AudioTower, RoleAction::DefaultKeep);
+    }
+    if is_sidecar_arch(cfg) {
+        return classify_sidecar_tensor(name);
     }
     let spec_ref;
     let spec = match spec {
@@ -872,6 +931,166 @@ mod tests {
             ("model.embed_positions.weight", &[1024, 1024][..]),
         ] {
             let c = classify_tensor_role_shape(None, None, name, shape);
+            assert_eq!(c.role, TensorRole::CoreMatrix, "{name}");
+            assert_eq!(c.default_action, RoleAction::Quantizable, "{name}");
+        }
+    }
+
+    #[test]
+    fn dflash2_roles_protect_controls_codebooks_and_allow_projections() {
+        let raw = r#"{
+            "model_type": "qwen3",
+            "architectures": ["DFlash2DraftModel"],
+            "hidden_size": 2048,
+            "num_hidden_layers": 5,
+            "vocab_size": 248320
+        }"#;
+        let mut cfg = load_hf_config_bytes(raw.as_bytes()).expect("dflash2 config");
+        let spec = detect_arch(&mut cfg).expect("qwen3 base spec");
+
+        for (name, shape) in [
+            ("hidden_norm.weight", &[2048][..]),
+            ("norm.weight", &[2048][..]),
+            ("layers.0.input_layernorm.weight", &[2048][..]),
+            ("layers.0.post_attention_layernorm.weight", &[2048][..]),
+            ("layers.0.self_attn.q_norm.weight", &[128][..]),
+            ("layers.0.self_attn.k_norm.weight", &[128][..]),
+            ("layers.0.attention_conv.base_kernel", &[2, 2, 2048][..]),
+            ("layers.0.mlp_conv.base_kernel", &[2, 2, 2048][..]),
+        ] {
+            let c = classify_tensor_role_shape(Some(&cfg), Some(&spec), name, shape);
+            assert_eq!(c.default_action, RoleAction::MandatoryKeep, "{name}");
+        }
+
+        for name in [
+            "candidate_selector.predecessor_codebook",
+            "candidate_selector.successor_codebook",
+        ] {
+            let c = classify_tensor_role_shape(Some(&cfg), Some(&spec), name, &[248320, 256]);
+            assert_eq!(c.role, TensorRole::Embedding, "{name}");
+            assert_eq!(c.default_action, RoleAction::DefaultFloor("q8"), "{name}");
+        }
+
+        for (name, shape) in [
+            ("fc.weight", &[2048, 10240][..]),
+            (
+                "layers.0.attention_conv.kernel_projection.weight",
+                &[512, 2048][..],
+            ),
+            (
+                "layers.0.mlp_conv.kernel_projection.weight",
+                &[512, 2048][..],
+            ),
+            ("layers.0.self_attn.q_proj.weight", &[2048, 2048][..]),
+            ("layers.0.self_attn.k_proj.weight", &[256, 2048][..]),
+            ("layers.0.mlp.gate_proj.weight", &[6144, 2048][..]),
+            ("layers.0.mlp.down_proj.weight", &[2048, 6144][..]),
+            (
+                "candidate_selector.hidden_projection.weight",
+                &[256, 2048][..],
+            ),
+        ] {
+            let c = classify_tensor_role_shape(Some(&cfg), Some(&spec), name, shape);
+            assert_eq!(c.role, TensorRole::CoreMatrix, "{name}");
+            assert_eq!(c.default_action, RoleAction::Quantizable, "{name}");
+        }
+    }
+
+    #[test]
+    fn dspine2_roles_protect_all_control_tensors_and_allow_projections() {
+        let raw = r#"{
+            "model_type": "qwen3",
+            "architectures": ["Qwen4DSpine2DraftModel"],
+            "hidden_size": 2048,
+            "num_hidden_layers": 5,
+            "vocab_size": 248320
+        }"#;
+        let mut cfg = load_hf_config_bytes(raw.as_bytes()).expect("dspine2 config");
+        let spec = detect_arch(&mut cfg).expect("qwen3 base spec");
+
+        for (name, shape) in [
+            ("layers.0.attn_conv.base_kernel", &[2, 2, 2048][..]),
+            ("layers.0.mlp_conv.base_kernel", &[2, 2, 2048][..]),
+            ("aux_fusion.norms.0", &[2048][..]),
+            ("mtp_slot0.enorm.weight", &[2048][..]),
+            ("mtp_slot0.hnorm.weight", &[2048][..]),
+            ("slot_init.enorm.weight", &[2048][..]),
+            ("slot_init.hnorm.weight", &[2048][..]),
+            ("context_norm.weight", &[2048][..]),
+            ("layers.0.input_layernorm.weight", &[2048][..]),
+            ("layers.0.post_attention_layernorm.weight", &[2048][..]),
+            ("layers.0.qsa_reader.q_norm.weight", &[256][..]),
+            ("layers.0.qsa_reader.k_norm.weight", &[256][..]),
+            ("layers.2.gdn_reader.norm.weight", &[128][..]),
+            ("bridge.emb_norms.0", &[2048][..]),
+            ("bridge.read_norms.0", &[2048][..]),
+            ("bridge.state_norms.0", &[2048][..]),
+            ("tail_corrector.h_norm.weight", &[2048][..]),
+            ("tail_corrector.embed_norm.weight", &[2048][..]),
+            ("norm.weight", &[2048][..]),
+            ("layers.0.qsa_reader.q_scale", &[16, 256][..]),
+            ("layers.0.qsa_reader.sink_logits", &[16][..]),
+            ("layers.2.clsm_gate.base_scale", &[2048][..]),
+            ("layers.0.ctx_inject_gate", &[2048][..]),
+            ("mtp_slot0.gate", &[2048][..]),
+            ("layer_fusion_weights", &[5, 6][..]),
+            ("slot_init.slot_embed", &[6, 2048][..]),
+            ("bridge.core_ids", &[8192][..]),
+            ("bridge.raw_inv_temp", &[2][..]),
+            ("bridge.read_res_scales", &[2][..]),
+            ("bridge.write_scales", &[2][..]),
+            ("layers.2.gdn_reader.conv_q_weight", &[2048, 4][..]),
+            ("layers.3.gdn_reader.conv_kv_weight", &[6144, 4][..]),
+            ("layers.3.gdn_reader.A_log", &[32][..]),
+            ("layers.3.gdn_reader.dt_bias", &[32][..]),
+            ("layers.3.gdn_reader.in_proj_a", &[32, 2048][..]),
+            ("layers.3.gdn_reader.in_proj_b", &[32, 2048][..]),
+        ] {
+            let c = classify_tensor_role_shape(Some(&cfg), Some(&spec), name, shape);
+            assert_eq!(c.default_action, RoleAction::MandatoryKeep, "{name}");
+        }
+
+        for (name, shape) in [
+            ("context_proj.weight", &[2048, 12288][..]),
+            ("aux_fusion.down", &[512, 10240][..]),
+            ("aux_fusion.up", &[2048, 512][..]),
+            ("slot_init.down", &[3072, 4096][..]),
+            ("slot_init.up", &[6, 512, 2048][..]),
+            ("mtp_slot0.eh_proj", &[2048, 4096][..]),
+            ("layers.0.ctx_inject_proj", &[2048, 2048][..]),
+            ("layers.0.qsa_reader.q_proj", &[8192, 2048][..]),
+            ("layers.0.qsa_reader.k_proj", &[512, 2048][..]),
+            ("layers.0.qsa_reader.v_proj", &[512, 2048][..]),
+            ("layers.0.qsa_reader.o_proj", &[2048, 4096][..]),
+            ("layers.0.qsa_reader.o_adapt_down", &[256, 2048][..]),
+            ("layers.0.qsa_reader.o_adapt_up", &[2048, 256][..]),
+            ("layers.2.gdn_reader.q_proj", &[2048, 2048][..]),
+            ("layers.3.gdn_reader.kv_proj", &[6144, 2048][..]),
+            ("layers.3.gdn_reader.in_proj_z", &[4096, 2048][..]),
+            ("layers.3.gdn_reader.out_proj", &[2048, 4096][..]),
+            ("layers.0.mlp.gate_proj", &[6144, 2048][..]),
+            ("layers.0.mlp.up_proj", &[6144, 2048][..]),
+            ("layers.0.mlp.down_proj", &[2048, 6144][..]),
+            (
+                "layers.0.attn_conv.kernel_projection.weight",
+                &[512, 2048][..],
+            ),
+            (
+                "layers.0.mlp_conv.kernel_projection.weight",
+                &[512, 2048][..],
+            ),
+            ("bridge.pfx_q", &[512, 2048][..]),
+            ("bridge.pfx_k", &[512, 2048][..]),
+            ("bridge.pfx_v", &[512, 2048][..]),
+            ("bridge.read_down.0", &[384, 2048][..]),
+            ("bridge.read_gate.0", &[384, 2048][..]),
+            ("bridge.read_up.0", &[2048, 384][..]),
+            ("bridge.write_projs.0", &[2048, 512][..]),
+            ("tail_corrector.gate_proj", &[4096, 4096][..]),
+            ("tail_corrector.up_proj", &[4096, 4096][..]),
+            ("tail_corrector.down_proj", &[2048, 4096][..]),
+        ] {
+            let c = classify_tensor_role_shape(Some(&cfg), Some(&spec), name, shape);
             assert_eq!(c.role, TensorRole::CoreMatrix, "{name}");
             assert_eq!(c.default_action, RoleAction::Quantizable, "{name}");
         }
