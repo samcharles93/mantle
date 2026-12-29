@@ -1051,10 +1051,11 @@ impl DeviceModel {
             )?)),
             _ => None,
         };
-        let actual_kv_bytes: usize = match (&looped_state, &latent_loop_state) {
-            (Some(state), _) => state.kv_byte_len(),
-            (_, Some(state)) => state.kv_byte_len(),
-            (None, None) => kv.iter().flatten().map(DeviceKv::byte_len).sum(),
+        let actual_kv_bytes: usize = match (&looped_state, &latent_loop_state, &mistral5_state) {
+            (Some(state), _, _) => state.kv_byte_len(),
+            (_, Some(state), _) => state.kv_byte_len(),
+            (_, _, Some(state)) => state.kv_byte_len(),
+            (None, None, None) => kv.iter().flatten().map(DeviceKv::byte_len).sum(),
         } + specache_shared
             .as_deref()
             .map_or(0, SpecacheShared::byte_len)

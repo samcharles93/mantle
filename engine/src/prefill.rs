@@ -4841,7 +4841,9 @@ mod tests {
     #[cfg(feature = "full-parity")]
     use crate::kv::AttnCache;
 
-    use super::{DEFAULT_MAX_BATCH, MAX_BATCH_LIMIT, Projection, max_batch_from, projection_for};
+    use super::{DEFAULT_MAX_BATCH, MAX_BATCH_LIMIT, max_batch_from};
+    #[cfg(feature = "full-parity")]
+    use super::{Projection, projection_for};
 
     /// The chunk default and `MANTLE_CPU_MAX_BATCH`: unset gives the default,
     /// a value is clamped, an unparsable value falls back rather than refusing
