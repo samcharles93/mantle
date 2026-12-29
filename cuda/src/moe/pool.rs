@@ -182,6 +182,42 @@ impl PinnedStackedLayout {
     }
 }
 
+/// Copies `src` into `dst` across up to `threads` scoped worker threads using
+/// 4 KiB-aligned stripes when the payload is large enough to amortise thread
+/// launch overhead.
+fn parallel_copy_slice(dst: &mut [u8], src: &[u8], threads: usize) {
+    debug_assert_eq!(dst.len(), src.len());
+    const MIN_PARALLEL_BYTES: usize = 4 << 20;
+    if threads <= 1 || dst.len() < MIN_PARALLEL_BYTES {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let chunk = dst.len().div_ceil(threads).div_ceil(4096) * 4096;
+    std::thread::scope(|scope| {
+        let mut dst_rem = dst;
+        let mut src_rem = src;
+        while !dst_rem.is_empty() {
+            let take = chunk.min(dst_rem.len());
+            let (d_head, d_tail) = dst_rem.split_at_mut(take);
+            let (s_head, s_tail) = src_rem.split_at(take);
+            dst_rem = d_tail;
+            src_rem = s_tail;
+            if dst_rem.is_empty() {
+                d_head.copy_from_slice(s_head);
+            } else {
+                scope.spawn(move || d_head.copy_from_slice(s_head));
+            }
+        }
+    });
+}
+
+fn pin_copy_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(1, 8)
+}
+
 /// Cacheable page-locked host copy of a stacked level-table MoE layer's
 /// `[gu_q, gu_scales, dn_q, dn_scales]` payloads for direct async PCIe DMA.
 pub(crate) struct PinnedStackedExperts {
@@ -237,17 +273,30 @@ impl PinnedStackedExperts {
                 return None;
             }
         };
+        let threads = pin_copy_threads();
         // SAFETY: `allocation` owns `layout.total_bytes` live bytes and all
         // four regions are disjoint and bounded within `0..layout.total_bytes`.
         let dst = unsafe { std::slice::from_raw_parts_mut(allocation.ptr(), layout.total_bytes) };
-        dst[layout.gu_q_off..layout.gu_q_off + layout.gu_q_len]
-            .copy_from_slice(&gu_reg.data[..layout.gu_q_len]);
-        dst[layout.gu_s_off..layout.gu_s_off + layout.gu_s_len]
-            .copy_from_slice(&gu_reg.scales[..layout.gu_s_len]);
-        dst[layout.dn_q_off..layout.dn_q_off + layout.dn_q_len]
-            .copy_from_slice(&dn_reg.data[..layout.dn_q_len]);
-        dst[layout.dn_s_off..layout.dn_s_off + layout.dn_s_len]
-            .copy_from_slice(&dn_reg.scales[..layout.dn_s_len]);
+        parallel_copy_slice(
+            &mut dst[layout.gu_q_off..layout.gu_q_off + layout.gu_q_len],
+            &gu_reg.data[..layout.gu_q_len],
+            threads,
+        );
+        parallel_copy_slice(
+            &mut dst[layout.gu_s_off..layout.gu_s_off + layout.gu_s_len],
+            &gu_reg.scales[..layout.gu_s_len],
+            threads,
+        );
+        parallel_copy_slice(
+            &mut dst[layout.dn_q_off..layout.dn_q_off + layout.dn_q_len],
+            &dn_reg.data[..layout.dn_q_len],
+            threads,
+        );
+        parallel_copy_slice(
+            &mut dst[layout.dn_s_off..layout.dn_s_off + layout.dn_s_len],
+            &dn_reg.scales[..layout.dn_s_len],
+            threads,
+        );
         Some(Self { allocation, layout })
     }
 
@@ -1068,5 +1117,24 @@ impl TableColdExpertStage {
         self.compute_done.record(cuda.stream)?;
         self.compute_pending = true;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_copy_slice_matches_across_sizes_and_thread_counts() {
+        for &len in &[0usize, 17, 4096, (4 << 20) + 123, (9 << 20) + 7] {
+            let src: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8)
+                .collect();
+            for &threads in &[1usize, 2, 4, 8] {
+                let mut dst = vec![0xA5u8; len];
+                parallel_copy_slice(&mut dst, &src, threads);
+                assert_eq!(dst, src, "mismatch for len={len}, threads={threads}");
+            }
+        }
     }
 }

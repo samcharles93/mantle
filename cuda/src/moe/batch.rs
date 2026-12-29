@@ -5,8 +5,9 @@ use super::{
     project_router_batch, score_mode,
 };
 use crate::ffi;
+use crate::host_transfer::AsyncEvent;
 use crate::{
-    Blas, Cuda, CudaError, DType, DeviceBuffer, check, dim, moe_router_batch,
+    Blas, Cuda, CudaError, DType, DeviceBuffer, PinnedBuffer, check, dim, moe_router_batch,
     quant_decode_quantize_x_batch, quant_decode_quantize_x_rht64_batch,
 };
 use mantle_engine::RouterScore;
@@ -586,6 +587,104 @@ pub(super) struct HostGroupScratch {
     pub(super) counts: Vec<usize>,
     pub(super) offsets: Vec<usize>,
     pub(super) plan: Vec<i32>,
+}
+
+/// Reusable page-locked staging and host scratch for CPU/GPU split execution
+/// inside streamed MoE prefill batches, avoiding per-layer heap allocations
+/// and pageable bounce copies.
+#[derive(Default)]
+pub(super) struct HostSplitScratch {
+    /// `[indices (slots) | weights (slots) | xs (n * hidden)]` downloaded in one sync.
+    pub(super) pinned_in: Option<PinnedBuffer>,
+    /// `[n * hidden]` host expert output uploaded via async pinned H2D.
+    pub(super) pinned_out: Option<PinnedBuffer>,
+    /// `[masked indices (slots) | grouped plan (<= 5 * slots)]` uploaded via async pinned H2D.
+    pub(super) pinned_meta: Option<PinnedBuffer>,
+    pub(super) d2h_done: Option<AsyncEvent>,
+    pub(super) out_h2d_done: Option<AsyncEvent>,
+    pub(super) out_h2d_pending: bool,
+    pub(super) meta_h2d_done: Option<AsyncEvent>,
+    pub(super) meta_h2d_pending: bool,
+    pub(super) routed_counts: Vec<usize>,
+    pub(super) expert_order: Vec<usize>,
+    pub(super) on_host: Vec<bool>,
+    pub(super) selections: Vec<(usize, usize, f32)>,
+}
+
+impl HostSplitScratch {
+    pub(super) fn sync_pending_h2d(&mut self) -> Result<(), CudaError> {
+        if self.out_h2d_pending {
+            if let Some(ev) = self.out_h2d_done.as_ref() {
+                ev.synchronize()?;
+            }
+            self.out_h2d_pending = false;
+        }
+        if self.meta_h2d_pending {
+            if let Some(ev) = self.meta_h2d_done.as_ref() {
+                ev.synchronize()?;
+            }
+            self.meta_h2d_pending = false;
+        }
+        Ok(())
+    }
+
+    /// Marks earlier async H2D uploads on the compute stream as finished after
+    /// synchronizing a later event on the same FIFO stream.
+    pub(super) fn mark_stream_synced(&mut self) {
+        self.out_h2d_pending = false;
+        self.meta_h2d_pending = false;
+    }
+
+    pub(super) fn ensure_in(&mut self, cuda: &Cuda, words: usize) -> Result<(), CudaError> {
+        let words = words.max(1);
+        if self.pinned_in.as_ref().is_none_or(|b| b.len() < words) {
+            self.pinned_in = Some(cuda.alloc_pinned_f32(words)?);
+        }
+        if self.d2h_done.is_none() {
+            self.d2h_done = Some(AsyncEvent::new()?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn ensure_out(&mut self, cuda: &Cuda, words: usize) -> Result<(), CudaError> {
+        let words = words.max(1);
+        if self.pinned_out.as_ref().is_none_or(|b| b.len() < words) {
+            if self.out_h2d_pending {
+                if let Some(ev) = self.out_h2d_done.as_ref() {
+                    ev.synchronize()?;
+                }
+                self.out_h2d_pending = false;
+            }
+            self.pinned_out = Some(cuda.alloc_pinned_f32(words)?);
+        }
+        if self.out_h2d_done.is_none() {
+            self.out_h2d_done = Some(AsyncEvent::new()?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn ensure_meta(&mut self, cuda: &Cuda, words: usize) -> Result<(), CudaError> {
+        let words = words.max(1);
+        if self.pinned_meta.as_ref().is_none_or(|b| b.len() < words) {
+            if self.meta_h2d_pending {
+                if let Some(ev) = self.meta_h2d_done.as_ref() {
+                    ev.synchronize()?;
+                }
+                self.meta_h2d_pending = false;
+            }
+            self.pinned_meta = Some(cuda.alloc_pinned_f32(words)?);
+        }
+        if self.meta_h2d_done.is_none() {
+            self.meta_h2d_done = Some(AsyncEvent::new()?);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for HostSplitScratch {
+    fn drop(&mut self) {
+        let _ = self.sync_pending_h2d();
+    }
 }
 
 #[derive(Clone, Copy)]

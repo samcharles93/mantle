@@ -393,10 +393,15 @@ impl MoeBatchScratch {
     /// Pre-allocates worst-case MoE batch scratch across `model.layers` for `n`
     /// rows so VRAM budgeting happens during batch-size probing instead of
     /// failing lazily inside `prefill_batched` / `prefill_looped`.
+    ///
+    /// When `allow_stream` is `false` (verify or decode batches that never
+    /// stream host experts through the ping-pong arena), the 64 MiB
+    /// `TablePrefillArena` is skipped completely.
     pub(super) fn preallocate(
         cuda: &Cuda,
         model: &DeviceModel,
         n: usize,
+        allow_stream: bool,
     ) -> Result<Self, CudaError> {
         let mut shared_shape: Option<(usize, usize, bool)> = None;
         let mut host_routed_hidden: Option<usize> = None;
@@ -435,15 +440,30 @@ impl MoeBatchScratch {
                         host_routed_hidden =
                             Some(host_routed_hidden.map_or(host.hidden, |h| h.max(host.hidden)));
                     }
-                    if let Some((experts, top_k, width, hidden, single_expert_bytes)) =
-                        host.arena_stream_info()
-                    {
-                        record_moe(&mut table_shape, (experts, top_k, width, hidden));
-                        arena_spec = Some(match arena_spec {
-                            Some((e, b)) => (e.max(experts), b.max(single_expert_bytes)),
-                            None => (experts, single_expert_bytes),
-                        });
-                        arena_layers.push((experts, single_expert_bytes));
+                    if allow_stream {
+                        if let Some((experts, top_k, width, hidden, single_expert_bytes)) =
+                            host.arena_stream_info()
+                            && !host
+                                .prefers_host_only_batch(n, crate::moe::DEFAULT_ARENA_BANK_BYTES)
+                        {
+                            record_moe(&mut table_shape, (experts, top_k, width, hidden));
+                            arena_spec = Some(match arena_spec {
+                                Some((e, b)) => (e.max(experts), b.max(single_expert_bytes)),
+                                None => (experts, single_expert_bytes),
+                            });
+                            arena_layers.push((experts, single_expert_bytes));
+                        }
+                    } else if let Some(pool) = host.pool.as_ref() {
+                        let layout = pool.table.layout();
+                        record_moe(
+                            &mut table_shape,
+                            (
+                                layout.experts(),
+                                host.block.top_k,
+                                layout.intermediate(),
+                                layout.hidden(),
+                            ),
+                        );
                     }
                 }
                 DeviceFfn::DeviceRouted(routed) => match routed.as_ref() {
@@ -492,11 +512,7 @@ impl MoeBatchScratch {
             }
         }
         if let Some((experts, top_k, width, hidden)) = table_shape {
-            if has_device_table {
-                scratch
-                    .table
-                    .ensure(cuda, n, experts, top_k, width, hidden)?;
-            } else {
+            if arena_spec.is_some() {
                 scratch.table.ensure_pooled(
                     cuda,
                     n,
@@ -505,7 +521,12 @@ impl MoeBatchScratch {
                     width,
                     hidden,
                     max_arena_bank_cap,
+                    has_device_table,
                 )?;
+            } else {
+                scratch
+                    .table
+                    .ensure(cuda, n, experts, top_k, width, hidden)?;
             }
         }
         if let Some((experts, top_k, width, hidden)) = native_shape {

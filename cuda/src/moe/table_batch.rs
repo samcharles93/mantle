@@ -1,14 +1,14 @@
 //! Level-table grouped batch routed FFN.
 
 use super::{
-    BatchChunkIo, GPU_EXPERT_GROUP_MAX_EXPERTS, GroupedPlan, HostGroupScratch, MOE_BATCH_TILE_M,
-    POOLED_MOE_SCRATCH_HEADROOM, PlanPtrs, RoutedActivation, SMALL_BATCH_DIRECT_MAX,
-    TABLE_MMA_TILE_M, TableExpertLayout, TableExpertPool, TableGateUpLayout, TableLayoutPtrs,
-    TableMatrixPtrs, TablePrefillArena, activate_and_quantize, build_expert_groups_tiled,
-    build_expert_groups_tiled_gpu, choose_chunk_cap, choose_pooled_chunk_cap,
-    max_expert_group_tiles, plan_ptrs, quantize_x_batch, route_batch, routed_table_direct_steps,
-    run_batch_chunks, table_grouped_use_mma_for_batch, validate_routed_batch_io,
-    validate_routed_shape, weighted_reduce_batch,
+    BatchChunkIo, GPU_EXPERT_GROUP_MAX_EXPERTS, GroupedPlan, HostGroupScratch, HostSplitScratch,
+    MOE_BATCH_TILE_M, POOLED_MOE_SCRATCH_HEADROOM, PlanPtrs, RoutedActivation,
+    SMALL_BATCH_DIRECT_MAX, TABLE_MMA_TILE_M, TableExpertLayout, TableExpertPool,
+    TableGateUpLayout, TableLayoutPtrs, TableMatrixPtrs, TablePrefillArena, activate_and_quantize,
+    build_expert_groups_tiled, build_expert_groups_tiled_gpu, choose_chunk_cap,
+    choose_pooled_chunk_cap, max_expert_group_tiles, plan_ptrs, quantize_x_batch, route_batch,
+    routed_table_direct_steps, run_batch_chunks, table_grouped_use_mma_for_batch,
+    validate_routed_batch_io, validate_routed_shape, weighted_reduce_batch,
 };
 use crate::ffi;
 use crate::host_transfer::StreamTransfer;
@@ -42,19 +42,19 @@ impl TableBatchBufs {
         top_k: usize,
         width: usize,
         hidden: usize,
-        need_chunk_io: bool,
+        chunk_io_cap: usize,
     ) -> Result<Self, CudaError> {
         let slots = cap_tokens * top_k;
         let gu_rows = gate_up_rows.max(1);
         let x_bpr = hidden.div_ceil(32);
         let act_bpr = width.div_ceil(32);
-        let chunk_in = if need_chunk_io {
-            Some(cuda.alloc_f32(cap_tokens * hidden)?)
+        let chunk_in = if chunk_io_cap > 0 {
+            Some(cuda.alloc_f32(chunk_io_cap * hidden)?)
         } else {
             None
         };
-        let chunk_out = if need_chunk_io {
-            Some(cuda.alloc_f32(cap_tokens * hidden)?)
+        let chunk_out = if chunk_io_cap > 0 {
+            Some(cuda.alloc_f32(chunk_io_cap * hidden)?)
         } else {
             None
         };
@@ -185,6 +185,34 @@ impl BatchChunkIo for TableBatchBufs {
     }
 }
 
+/// Lightweight GPU routing-only buffers for host-only batches when full
+/// [`TableBatchBufs`] are not allocated.
+pub(super) struct RouteOnlyBufs {
+    pub(super) logits: DeviceBuffer,
+    pub(super) x_bf16: Option<DeviceBuffer>,
+    pub(super) indices: DeviceBuffer,
+    pub(super) weights: DeviceBuffer,
+}
+
+impl RouteOnlyBufs {
+    fn covers(&self, n: usize, experts: usize, top_k: usize) -> bool {
+        let slots = n * top_k;
+        self.logits.len() >= n * experts
+            && self.indices.len() >= slots
+            && self.weights.len() >= slots
+    }
+
+    fn alloc(cuda: &Cuda, n: usize, experts: usize, top_k: usize) -> Result<Self, CudaError> {
+        let slots = n * top_k;
+        Ok(Self {
+            logits: cuda.alloc_f32(n * experts)?,
+            x_bf16: None,
+            indices: cuda.alloc_i32(slots)?,
+            weights: cuda.alloc_f32(slots)?,
+        })
+    }
+}
+
 /// Reusable prefill-scoped scratch for [`routed_table_ffn_batch`] and
 /// [`routed_table_ffn_batch_arena`].
 ///
@@ -193,7 +221,11 @@ impl BatchChunkIo for TableBatchBufs {
 /// load-time residency budgets untouched.
 #[derive(Default)]
 pub struct TableRoutedBatchScratch {
+    // Declared before `bufs` so `HostSplitScratch::drop` drains in-flight
+    // pinned H2D transfers targeting `bufs` before `bufs` is freed.
+    pub(super) split: HostSplitScratch,
     pub(super) bufs: Option<TableBatchBufs>,
+    pub(super) route_only: Option<RouteOnlyBufs>,
     pub(super) host: HostGroupScratch,
     pub(super) transfer: Option<StreamTransfer>,
     // Declared after `transfer` so `StreamTransfer::drop` drains in-flight H2D
@@ -206,6 +238,17 @@ impl TableRoutedBatchScratch {
     /// used to key CUDA graphs so a reallocated scratch never replays stale pointers.
     pub fn bufs_addr(&self) -> usize {
         self.bufs.as_ref().map_or(0, |b| b.logits.address())
+    }
+
+    /// Active per-bank byte capacity of the shared prefill arena, or `None`
+    /// when no arena has been allocated on this scratch.
+    pub(crate) fn arena_bank_bytes(&self) -> Option<usize> {
+        self.arena.as_ref().map(TablePrefillArena::bank_bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_arena(&self) -> bool {
+        self.arena.is_some()
     }
 
     /// Ensures the shared ping-pong prefill staging arena is allocated and
@@ -292,7 +335,16 @@ impl TableRoutedBatchScratch {
         let reuse = self.bufs.as_ref().is_some_and(|b| {
             b.non_pooled_cap(top_k) >= target && b.covers(n, experts, top_k, width, hidden)
         });
-        if !reuse {
+        // On hybrid device+host MoE models where the shared arena owns a wide
+        // pooled `TableBatchBufs`, keep it instead of reallocating downward so
+        // device layers run in GPU sub-chunks without thrashing host streaming.
+        let pooled_reuse = self.arena.is_some()
+            && self.bufs.as_ref().is_some_and(|b| {
+                b.non_pooled_cap(top_k) >= 16.min(target)
+                    && b.covers(n, experts, top_k, width, hidden)
+            });
+        if !reuse && !pooled_reuse {
+            self.split.sync_pending_h2d()?;
             self.bufs = None;
             let mut cap = target;
             loop {
@@ -304,7 +356,7 @@ impl TableRoutedBatchScratch {
                     top_k,
                     width,
                     hidden,
-                    n > cap,
+                    if n > cap { cap } else { 0 },
                 ) {
                     Ok(bufs) => {
                         self.bufs = Some(bufs);
@@ -321,6 +373,7 @@ impl TableRoutedBatchScratch {
     /// Allocates or reuses scratch for pooled streaming, decoupling
     /// `gate_up`/`act` rows (only needed for one expert chunk at a time) from
     /// `cap_tokens` so larger prompt batches stream host experts in one pass.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure_pooled(
         &mut self,
         cuda: &Cuda,
@@ -330,6 +383,7 @@ impl TableRoutedBatchScratch {
         width: usize,
         hidden: usize,
         pool_step: usize,
+        has_device_table: bool,
     ) -> Result<&mut TableBatchBufs, CudaError> {
         let x_bpr = hidden.div_ceil(32);
         let per_tok = experts * 4 + top_k * (28 + hidden * 4) + x_bpr * 36;
@@ -341,18 +395,39 @@ impl TableRoutedBatchScratch {
             // Preserve existing `gate_up_rows` when non-pooled device layers
             // share this scratch so they do not reallocate on the next pass.
             let preserve_gu = self.bufs.as_ref().map_or(0, |b| b.gate_up_rows);
-            let need_non_pooled_io = preserve_gu > 0 && n > (preserve_gu / top_k.max(1));
+            let need_non_pooled_io =
+                has_device_table || (preserve_gu > 0 && n > (preserve_gu / top_k.max(1)));
+            self.split.sync_pending_h2d()?;
             self.bufs = None;
             let mut cap = target;
             loop {
+                let min_gu_rows = if has_device_table {
+                    top_k * 16.min(cap)
+                } else {
+                    top_k * 8
+                };
                 let est_chunk_rows = (cap * top_k * pool_step.max(1))
                     .div_ceil(experts.max(1))
                     .saturating_mul(2)
-                    .clamp(top_k * 8, cap * top_k);
+                    .clamp(min_gu_rows, cap * top_k);
                 let gu_rows = est_chunk_rows.max(preserve_gu).min(cap * top_k);
-                let need_io = n > cap || need_non_pooled_io;
+                let non_pooled_cap = gu_rows / top_k.max(1);
+                let chunk_io_cap = if n > cap {
+                    cap
+                } else if need_non_pooled_io && n > non_pooled_cap {
+                    non_pooled_cap
+                } else {
+                    0
+                };
                 match TableBatchBufs::alloc(
-                    cuda, cap, gu_rows, experts, top_k, width, hidden, need_io,
+                    cuda,
+                    cap,
+                    gu_rows,
+                    experts,
+                    top_k,
+                    width,
+                    hidden,
+                    chunk_io_cap,
                 ) {
                     Ok(bufs) => {
                         let headroom_ok = cap == 1
@@ -918,6 +993,128 @@ pub fn routed_table_ffn_batch(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn route_and_stage_into_pinned(
+    cuda: &Cuda,
+    blas: &Blas,
+    x: &DeviceBuffer,
+    router: &DeviceBuffer,
+    bias: Option<&DeviceBuffer>,
+    bias_len: usize,
+    experts: usize,
+    hidden: usize,
+    top_k: usize,
+    route_scale: f32,
+    norm_eps: f32,
+    router_score: RouterScore,
+    logits: &mut DeviceBuffer,
+    x_bf16: &mut Option<DeviceBuffer>,
+    indices: &mut DeviceBuffer,
+    weights: &mut DeviceBuffer,
+    n: usize,
+    pinned_dst: &mut PinnedBuffer,
+    weights_word_offset: usize,
+    indices_word_offset: usize,
+) -> Result<(), CudaError> {
+    route_batch(
+        cuda,
+        blas,
+        router,
+        bias,
+        bias_len,
+        x,
+        n,
+        experts,
+        hidden,
+        top_k,
+        route_scale,
+        norm_eps,
+        router_score,
+        logits,
+        x_bf16,
+        indices,
+        weights,
+    )?;
+    let total_slots = n * top_k;
+    weights.download_words_into_pinned_at(cuda, pinned_dst, weights_word_offset, total_slots)?;
+    indices.download_words_into_pinned_at(cuda, pinned_dst, indices_word_offset, total_slots)?;
+    Ok(())
+}
+
+/// Routes `n` rows on the GPU using existing `TableBatchBufs` when large
+/// enough or lightweight routing-only buffers otherwise, and queues async D2H
+/// copies of the `n * top_k` weights and indices into `pinned_dst` with zero
+/// host synchronization.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn route_host_batch_into_pinned(
+    cuda: &Cuda,
+    blas: &Blas,
+    x: &DeviceBuffer,
+    router: &DeviceBuffer,
+    bias: Option<&DeviceBuffer>,
+    bias_len: usize,
+    experts: usize,
+    hidden: usize,
+    top_k: usize,
+    route_scale: f32,
+    norm_eps: f32,
+    router_score: RouterScore,
+    scratch: &mut TableRoutedBatchScratch,
+    n: usize,
+    pinned_dst: &mut PinnedBuffer,
+    weights_word_offset: usize,
+    indices_word_offset: usize,
+) -> Result<(), CudaError> {
+    if n == 0 {
+        return Ok(());
+    }
+    let total_slots = n * top_k;
+    let use_bufs = scratch.bufs.as_ref().is_some_and(|b| {
+        b.logits.len() >= n * experts
+            && b.indices.len() >= total_slots
+            && b.weights.len() >= total_slots
+    });
+    let (logits, x_bf16, indices, weights) = if use_bufs {
+        let b = scratch.bufs.as_mut().expect("table batch bufs allocated");
+        (&mut b.logits, &mut b.x_bf16, &mut b.indices, &mut b.weights)
+    } else {
+        if scratch
+            .route_only
+            .as_ref()
+            .is_none_or(|r| !r.covers(n, experts, top_k))
+        {
+            scratch.route_only = Some(RouteOnlyBufs::alloc(cuda, n, experts, top_k)?);
+        }
+        let r = scratch
+            .route_only
+            .as_mut()
+            .expect("route-only bufs allocated");
+        (&mut r.logits, &mut r.x_bf16, &mut r.indices, &mut r.weights)
+    };
+    route_and_stage_into_pinned(
+        cuda,
+        blas,
+        x,
+        router,
+        bias,
+        bias_len,
+        experts,
+        hidden,
+        top_k,
+        route_scale,
+        norm_eps,
+        router_score,
+        logits,
+        x_bf16,
+        indices,
+        weights,
+        n,
+        pinned_dst,
+        weights_word_offset,
+        indices_word_offset,
+    )
+}
+
 /// Routes `n` rows (`n <= SMALL_BATCH_DIRECT_MAX`) on the GPU into `scratch`
 /// and queues async D2H copies of the `n * top_k` weights and indices into
 /// `pinned_dst` with zero host synchronization.
@@ -957,14 +1154,13 @@ pub fn route_table_batch_into_pinned(
             format!("scratch capacity {cap} < n {n}"),
         ));
     }
-    route_batch(
+    route_and_stage_into_pinned(
         cuda,
         blas,
+        x,
         router,
         bias,
         bias_len,
-        x,
-        n,
         experts,
         hidden,
         top_k,
@@ -975,21 +1171,11 @@ pub fn route_table_batch_into_pinned(
         &mut bufs.x_bf16,
         &mut bufs.indices,
         &mut bufs.weights,
-    )?;
-    let total_slots = n * top_k;
-    bufs.weights.download_words_into_pinned_at(
-        cuda,
+        n,
         pinned_dst,
         weights_word_offset,
-        total_slots,
-    )?;
-    bufs.indices.download_words_into_pinned_at(
-        cuda,
-        pinned_dst,
         indices_word_offset,
-        total_slots,
-    )?;
-    Ok(())
+    )
 }
 
 /// Masks `scratch` routing on the GPU against `pool`'s resident mask and runs

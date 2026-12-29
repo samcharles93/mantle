@@ -2342,6 +2342,9 @@ impl DeviceModel {
         }
         self.sidecar = Some(drafter);
         self.sidecar_capture = Some(capture);
+        if let Ok((free_after, _)) = self.cuda.mem_info() {
+            self.residency.free_after = free_after;
+        }
         Ok(arch)
     }
 }

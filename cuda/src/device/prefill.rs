@@ -575,6 +575,7 @@ impl DeviceModel {
             Some(&prompt.embeds),
             prompt.positions_3d.as_deref(),
             false,
+            true,
         )?;
         if prompt.positions_3d.is_some() || prompt.rope_delta != 0 {
             self.rope_delta = prompt.rope_delta;
@@ -588,11 +589,19 @@ impl DeviceModel {
         tokens: &[u32],
         embeds: Option<&[Option<Vec<f32>>]>,
     ) -> Result<Vec<f32>, DeviceError> {
-        self.prefill_rows_mrope(tokens, embeds, None, false)
+        self.prefill_rows_mrope(tokens, embeds, None, false, true)
+    }
+
+    /// Prefill `tokens` without computing or returning final-token logits,
+    /// while still capturing and committing active sidecar and MTP taps.
+    #[allow(dead_code)]
+    pub(super) fn prefill_no_logits_impl(&mut self, tokens: &[u32]) -> Result<(), DeviceError> {
+        self.prefill_rows_mrope(tokens, None, None, false, false)
+            .map(|_| ())
     }
 
     pub(super) fn prefill_state_only(&mut self, tokens: &[u32]) -> Result<(), DeviceError> {
-        self.prefill_rows_mrope(tokens, None, None, true)
+        self.prefill_rows_mrope(tokens, None, None, true, false)
             .map(|_| ())
     }
 
@@ -602,6 +611,7 @@ impl DeviceModel {
         embeds: Option<&[Option<Vec<f32>>]>,
         positions_3d: Option<&[[usize; 3]]>,
         suppress_sidecar: bool,
+        compute_logits: bool,
     ) -> Result<Vec<f32>, DeviceError> {
         let n = tokens.len();
         if n == 0 {
@@ -673,7 +683,7 @@ impl DeviceModel {
                     "looped activation capture requires --backend cpu",
                 ));
             }
-            return self.prefill_looped(tokens, suppress_sidecar);
+            return self.prefill_looped(tokens, suppress_sidecar, compute_logits);
         }
         if positions_3d.is_some() {
             if let Some(reason) = self.prefill_gate(n.max(2)) {
@@ -682,7 +692,7 @@ impl DeviceModel {
                 )));
             }
         } else if let Some(reason) = self.prefill_gate(n) {
-            return self.prefill_serial(tokens, embeds, reason, suppress_sidecar);
+            return self.prefill_serial(tokens, embeds, reason, suppress_sidecar, compute_logits);
         }
         // Start within the launch and scratch limits, then fall back to the
         // largest chunk that does. The scratch is linear in rows, so halving
@@ -713,7 +723,13 @@ impl DeviceModel {
                     // cleared the CUDA error it raised, so the per-token path
                     // reports its own failures; `error` is the smallest attempt's.
                     let reason = format!("batch scratch for {n} rows did not allocate: {error}");
-                    return self.prefill_serial(tokens, embeds, reason, suppress_sidecar);
+                    return self.prefill_serial(
+                        tokens,
+                        embeds,
+                        reason,
+                        suppress_sidecar,
+                        compute_logits,
+                    );
                 }
             }
         };
@@ -761,6 +777,7 @@ impl DeviceModel {
                 &mut batch,
                 index + 1 == chunk_count,
                 suppress_sidecar,
+                compute_logits,
             )?;
             chunks += 1;
         }
@@ -1849,11 +1866,17 @@ impl DeviceModel {
     }
 
     /// Frees cached decode and verify scratch (`batch_decode`,
-    /// `verify_device_state`, `hybrid_rollback`, and `ring_saved`) when a
-    /// batched prompt prefill needs their VRAM headroom.
+    /// `verify_device_state`, `hybrid_rollback`, `ring_saved`, and looped
+    /// verify/decode batches) when a batched prompt prefill needs their VRAM
+    /// headroom.
     pub(super) fn evict_idle_verify_buffers(&mut self) -> bool {
         let freed_host_dense = self.scratch.host_dense_decode.release_device_slot();
+        let freed_looped = self
+            .looped
+            .as_deref_mut()
+            .is_some_and(super::looped::DeviceLooped::evict_idle_batches);
         let had_any = freed_host_dense
+            || freed_looped
             || self.batch_decode.is_some()
             || self.verify_device_state.is_some()
             || self.hybrid_rollback.is_some()
@@ -2385,6 +2408,7 @@ impl DeviceModel {
         embeds: Option<&[Option<Vec<f32>>]>,
         reason: String,
         suppress_sidecar: bool,
+        compute_logits: bool,
     ) -> Result<Vec<f32>, DeviceError> {
         let (last, head) = tokens
             .split_last()
@@ -2393,7 +2417,7 @@ impl DeviceModel {
         // device-greedy stepping. Each still feeds its taps to an active
         // drafter, which accepts positions only in order.
         let lookahead_window = 64usize;
-        let head_out = if suppress_sidecar {
+        let head_out = if suppress_sidecar || !self.has_sidecar() {
             super::HeadOutput::None
         } else {
             super::HeadOutput::FullLogits
@@ -2413,12 +2437,23 @@ impl DeviceModel {
         }
         let logits = if let Some(row) = embeds.and_then(|rows| rows[head.len()].as_deref()) {
             self.run_embedded_token(*last, row)?;
-            self.scratch
-                .logits
-                .download(&self.cuda, &mut self.scratch.host_logits)?;
-            self.scratch.host_logits[..self.output_vocab_len()].to_vec()
+            if compute_logits {
+                self.scratch
+                    .logits
+                    .download(&self.cuda, &mut self.scratch.host_logits)?;
+                self.scratch.host_logits[..self.output_vocab_len()].to_vec()
+            } else {
+                Vec::new()
+            }
         } else if suppress_sidecar {
             self.forward_token_state_only(*last)?;
+            Vec::new()
+        } else if !compute_logits {
+            if self.has_sidecar() || self.mtp.is_some() || self.nextn_mtp.is_some() {
+                let _ = self.forward_token(*last)?;
+            } else {
+                self.forward_token_state_only(*last)?;
+            }
             Vec::new()
         } else {
             self.forward_token(*last)?
@@ -2444,6 +2479,7 @@ impl DeviceModel {
 
     /// One chunk. Only the last chunk of a prompt produces logits; the earlier
     /// ones exist to fill the caches and carried state.
+    #[allow(clippy::too_many_arguments)]
     fn prefill_batched(
         &mut self,
         tokens: &[u32],
@@ -2452,6 +2488,7 @@ impl DeviceModel {
         batch: &mut Batch,
         last: bool,
         suppress_sidecar: bool,
+        compute_logits: bool,
     ) -> Result<Vec<f32>, DeviceError> {
         let n = tokens.len();
         let owned_end = self.owned_layer_end();
@@ -2475,7 +2512,8 @@ impl DeviceModel {
         )?;
         // Ordinary prefill only projects the last row. Calibration needs the others too,
         // and sidecar drafters can request all `n` final normed hidden rows.
-        let prefix = n - usize::from(last);
+        let need_logits = last && compute_logits;
+        let prefix = n - usize::from(need_logits);
         let need_output_taps = prefix > 0 && mantle_engine::taps::is_wanted(&self.output.name);
         let need_sidecar_final = sidecar_slot.is_some()
             && self
@@ -2521,7 +2559,7 @@ impl DeviceModel {
                 bufs.record_final_hidden(&self.cuda, &batch.normed, n, hidden)?;
             }
         }
-        if !last {
+        if !last || (!compute_logits && owned_end == self.layers.len()) {
             self.prefill_nextn_mtp_chunk(tokens, start_pos, batch)?;
             self.pos += n;
             if let Some(slot) = sidecar_slot {
@@ -4792,7 +4830,7 @@ impl Batch {
                 xsc2: cuda.alloc_f32(n * blocks)?,
                 reuse: QuantReuse::default(),
             },
-            moe: MoeBatchScratch::preallocate(cuda, model, n)?,
+            moe: MoeBatchScratch::preallocate(cuda, model, n, !for_decode)?,
             host_dense_stream: HostDenseStreamState::Uninitialized,
         };
         super::ensure_prefill_headroom(cuda)?;

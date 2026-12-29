@@ -1,16 +1,16 @@
 //! Shared-arena and host-split routed FFN batch paths.
 
 use super::{
-    ArenaLayerPlan, ArenaSource, GroupedPlan, HostGroupScratch, MOE_BATCH_TILE_M, RoutedActivation,
-    TABLE_MMA_TILE_M, TableBatchBufs, TableLayoutPtrs, TablePrefillArena, TableRoutedBatchScratch,
-    activate_and_quantize, build_expert_groups_tiled, launch_table_grouped_down,
-    launch_table_grouped_gate_up, plan_ptrs, quantize_x_batch, route_batch, run_batch_chunks,
-    table_grouped_use_mma_for_ptrs, validate_routed_batch_io, validate_routed_shape,
-    weighted_reduce_batch,
+    ArenaLayerPlan, ArenaSource, GroupedPlan, HostGroupScratch, HostSplitScratch, MOE_BATCH_TILE_M,
+    RoutedActivation, TABLE_MMA_TILE_M, TableBatchBufs, TableLayoutPtrs, TablePrefillArena,
+    TableRoutedBatchScratch, activate_and_quantize, build_expert_groups_tiled,
+    launch_table_grouped_down, launch_table_grouped_gate_up, plan_ptrs, quantize_x_batch,
+    route_batch, run_batch_chunks, table_grouped_use_mma_for_ptrs, validate_routed_batch_io,
+    validate_routed_shape, weighted_reduce_batch,
 };
-use crate::host_transfer::StreamTransfer;
+use crate::host_transfer::{AsyncEvent, StreamTransfer};
 use crate::profile::{Cost, Op, span};
-use crate::{Blas, Cuda, CudaError, DeviceBuffer, dim};
+use crate::{Blas, Cuda, CudaError, DeviceBuffer, PinnedBuffer, dim};
 use mantle_engine::RouterScore;
 use mantle_engine::forward::{moe_routed_rows, moe_routed_rows_supported};
 use mantle_engine::runtime::MoELayer;
@@ -139,9 +139,18 @@ impl SplitRates {
     }
 }
 
-/// Returns `true` when a short prompt (`n <= 48`) on a tiny streaming pool
-/// (`pool_cap <= 4`, not full-layer resident) is faster evaluated purely on the
-/// CPU than streamed over PCIe, avoiding per-expert syncs and pool eviction.
+/// Maximum batch rows for which shared-arena streaming (`pool_cap > 4`)
+/// prefers CPU-only evaluation when the host cost model beats PCIe streaming.
+pub(crate) const HOST_ONLY_ARENA_MAX_N: usize = 24;
+
+/// Returns `true` when a short batch on a non-resident streaming pool or
+/// shared arena is faster evaluated purely on the CPU than streamed over PCIe.
+///
+/// Legacy tiny pools (`pool_cap <= 4`) prefer CPU up to 48 tokens; larger
+/// shared arenas (`4 < pool_cap < experts / 4`, e.g. `bank_cap = 7` on 128
+/// experts) still take the host-only fast path for short batches
+/// (`n <= HOST_ONLY_ARENA_MAX_N`) where low per-expert occupancy makes PCIe
+/// streaming slower than `moe_block_seq` / `moe_routed_rows`.
 pub(crate) fn should_prefer_host_only_batch(
     n: usize,
     experts: usize,
@@ -151,7 +160,17 @@ pub(crate) fn should_prefer_host_only_batch(
     pool_cap: usize,
     rates: &SplitRates,
 ) -> bool {
-    if n == 0 || experts == 0 || top_k == 0 || pool_cap >= experts || n > 48 || pool_cap > 4 {
+    if n == 0 || experts == 0 || top_k == 0 || pool_cap >= experts {
+        return false;
+    }
+    let max_n = if pool_cap <= 4 {
+        48
+    } else if pool_cap.saturating_mul(4) < experts {
+        HOST_ONLY_ARENA_MAX_N
+    } else {
+        return false;
+    };
+    if n > max_n {
         return false;
     }
     let total_slots = n.saturating_mul(top_k);
@@ -164,6 +183,42 @@ pub(crate) fn should_prefer_host_only_batch(
     pure_cpu * 1.15 < gpu_stream
 }
 
+/// Picks the experts the CPU evaluates while the device streams the rest,
+/// writing boolean flags into `on_host` and reusing `order` to avoid per-layer
+/// allocations.
+fn choose_host_experts_into(
+    counts: &[usize],
+    expert_bytes: usize,
+    slot_macs: usize,
+    rates: &SplitRates,
+    order: &mut Vec<usize>,
+    on_host: &mut Vec<bool>,
+) -> bool {
+    let stream = expert_bytes as f64 / rates.stream_bytes_per_sec;
+    let read = expert_bytes as f64 / rates.host_expert_bytes_per_sec;
+    let per_row = slot_macs as f64 / rates.host_slot_macs_per_sec;
+    order.clear();
+    order.extend((0..counts.len()).filter(|&e| counts[e] > 0));
+    order.sort_unstable_by_key(|&e| (counts[e], e));
+    on_host.clear();
+    on_host.resize(counts.len(), false);
+    let mut device = stream * order.len() as f64;
+    let mut host = rates.host_fixed_secs;
+    let mut any = false;
+    for &e in order.iter() {
+        let next_host = host + read + per_row * counts[e] as f64;
+        let next_device = device - stream;
+        if next_host.max(next_device) >= host.max(device) {
+            break;
+        }
+        on_host[e] = true;
+        any = true;
+        host = next_host;
+        device = next_device;
+    }
+    any
+}
+
 /// Picks the experts the CPU evaluates while the device streams the rest.
 ///
 /// A streamed expert costs its transfer whatever its row count; a host expert
@@ -172,60 +227,28 @@ pub(crate) fn should_prefer_host_only_batch(
 /// shortens the slower of the two sides, since both run at once. The result
 /// depends only on its arguments, so the same routing always splits the same
 /// way.
+#[cfg(test)]
 pub(super) fn choose_host_experts(
     counts: &[usize],
     expert_bytes: usize,
     slot_macs: usize,
     rates: &SplitRates,
 ) -> Vec<bool> {
-    let stream = expert_bytes as f64 / rates.stream_bytes_per_sec;
-    let read = expert_bytes as f64 / rates.host_expert_bytes_per_sec;
-    let per_row = slot_macs as f64 / rates.host_slot_macs_per_sec;
-    let mut order: Vec<usize> = (0..counts.len()).filter(|&e| counts[e] > 0).collect();
-    order.sort_unstable_by_key(|&e| (counts[e], e));
-    let mut on_host = vec![false; counts.len()];
-    let mut device = stream * order.len() as f64;
-    let mut host = rates.host_fixed_secs;
-    for e in order {
-        let next_host = host + read + per_row * counts[e] as f64;
-        let next_device = device - stream;
-        if next_host.max(next_device) >= host.max(device) {
-            break;
-        }
-        on_host[e] = true;
-        host = next_host;
-        device = next_device;
-    }
+    let mut order = Vec::new();
+    let mut on_host = Vec::new();
+    choose_host_experts_into(
+        counts,
+        expert_bytes,
+        slot_macs,
+        rates,
+        &mut order,
+        &mut on_host,
+    );
     on_host
 }
 
-/// The host share of a split batch: the batch's activations and the
-/// `(expert, row, weight)` selections the CPU evaluates.
-pub(super) struct HostExpertWork<'a> {
-    pub(super) block: &'a MoELayer,
-    pub(super) xs: Vec<f32>,
-    pub(super) selections: Vec<(usize, usize, f32)>,
-}
-
-impl HostExpertWork<'_> {
-    /// The selected experts' weighted rows, `xs.len()` values, zero where no
-    /// host expert was routed.
-    pub(super) fn run(&self, hidden: usize) -> Result<Vec<f32>, CudaError> {
-        const OP: &str = "host expert split";
-        let mut rows = vec![0.0f32; self.xs.len()];
-        match moe_routed_rows(self.block, hidden, &self.xs, &mut rows, &self.selections) {
-            Ok(true) => Ok(rows),
-            Ok(false) => Err(CudaError::invalid(
-                OP,
-                "expert layout lost its grouped kernel mid-batch",
-            )),
-            Err(error) => Err(CudaError::invalid(OP, error.to_string())),
-        }
-    }
-}
-
-/// Layer geometry needed by [`take_host_experts`] to balance CPU and streamed
-/// device work for [`ArenaSource`].
+/// Layer geometry needed by [`partition_host_experts`] to balance CPU and
+/// streamed device work for [`ArenaSource`].
 #[derive(Clone, Copy)]
 pub(super) struct ExpertStreamGeometry {
     pub(super) experts: usize,
@@ -234,71 +257,129 @@ pub(super) struct ExpertStreamGeometry {
     pub(super) expert_bytes: usize,
 }
 
-/// Splits the routed batch whose indices are in `host.indices`: experts the
-/// CPU should take are removed from the device's routing (their slots become
-/// `-1`, which the grouping and the weighted reduce both skip) and returned
-/// as host work. `None` leaves every expert on the device.
+/// Evaluates `selections` on the host into `ys` using the grouped CPU MoE path.
+fn run_host_expert_selections(
+    block: &MoELayer,
+    hidden: usize,
+    xs: &[f32],
+    ys: &mut [f32],
+    selections: &[(usize, usize, f32)],
+) -> Result<(), CudaError> {
+    const OP: &str = "host expert split";
+    ys.fill(0.0);
+    match moe_routed_rows(block, hidden, xs, ys, selections) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(CudaError::invalid(
+            OP,
+            "expert layout lost its grouped kernel mid-batch",
+        )),
+        Err(error) => Err(CudaError::invalid(OP, error.to_string())),
+    }
+}
+
+/// Splits the routed batch whose indices are in `host.indices` and whose
+/// weights were staged into `split_scratch.pinned_in[slots..2 * slots]`:
+/// experts the CPU should take are masked to `-1` in `host.indices` (and
+/// uploaded asynchronously via `split_scratch.pinned_meta`), and their sorted
+/// `(expert, row, weight)` tuples land in `split_scratch.selections`.
+/// Returns `Ok(true)` when at least one expert was assigned to the host.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn take_host_experts<'a>(
+fn partition_host_experts(
     cuda: &Cuda,
-    split: HostExpertSplit<'a>,
+    split: HostExpertSplit<'_>,
     geo: ExpertStreamGeometry,
-    x: &DeviceBuffer,
     bufs: &mut TableBatchBufs,
     host: &mut HostGroupScratch,
+    split_scratch: &mut HostSplitScratch,
     n: usize,
     top_k: usize,
-) -> Result<Option<HostExpertWork<'a>>, CudaError> {
+) -> Result<bool, CudaError> {
     let experts = geo.experts;
     let hidden = geo.hidden;
-    if !moe_routed_rows_supported(split.block) || split.block.experts.len() != experts {
-        return Ok(None);
-    }
-    let mut routed = vec![0usize; experts];
+    let slots = n * top_k;
+    split_scratch.routed_counts.clear();
+    split_scratch.routed_counts.resize(experts, 0);
     for &eid in &host.indices {
         if let Ok(e) = usize::try_from(eid)
             && e < experts
         {
-            routed[e] += 1;
+            split_scratch.routed_counts[e] += 1;
         }
     }
-    let on_host = choose_host_experts(
-        &routed,
+    let any_host = choose_host_experts_into(
+        &split_scratch.routed_counts,
         geo.expert_bytes,
         3 * hidden * geo.intermediate,
         &split.rates,
+        &mut split_scratch.expert_order,
+        &mut split_scratch.on_host,
     );
-    if !on_host.contains(&true) {
-        return Ok(None);
+    if !any_host {
+        return Ok(false);
     }
-    let mut weights = vec![0.0f32; n * top_k];
-    bufs.weights.download_f32_prefix(cuda, &mut weights)?;
-    let mut xs = vec![0.0f32; n * hidden];
-    x.download_f32_prefix(cuda, &mut xs)?;
-    let mut selections = Vec::new();
+    let weights = &split_scratch
+        .pinned_in
+        .as_ref()
+        .expect("pinned_in allocated")
+        .as_slice()[slots..2 * slots];
+    split_scratch.selections.clear();
     for (slot, eid) in host.indices.iter_mut().enumerate() {
         let Ok(e) = usize::try_from(*eid) else {
             continue;
         };
-        if e < experts && on_host[e] {
+        if e < experts && split_scratch.on_host[e] {
             if weights[slot] != 0.0 {
-                selections.push((e, slot / top_k, weights[slot]));
+                split_scratch
+                    .selections
+                    .push((e, slot / top_k, weights[slot]));
             }
             *eid = -1;
         }
     }
-    selections.sort_unstable_by_key(|&(expert, row, _)| (expert, row));
-    bufs.indices.upload_i32_prefix(cuda, &host.indices)?;
-    Ok(Some(HostExpertWork {
-        block: split.block,
-        xs,
-        selections,
-    }))
+    split_scratch
+        .selections
+        .sort_unstable_by_key(|&(expert, row, _)| (expert, row));
+    let pinned_meta = split_scratch
+        .pinned_meta
+        .as_mut()
+        .expect("pinned_meta allocated");
+    pinned_meta.as_i32_mut_slice()[..slots].copy_from_slice(&host.indices);
+    bufs.indices
+        .upload_i32_from_pinned_at(cuda, pinned_meta, 0, slots)?;
+    split_scratch
+        .meta_h2d_done
+        .as_ref()
+        .expect("meta_h2d_done allocated")
+        .record(cuda.stream)?;
+    split_scratch.meta_h2d_pending = true;
+    Ok(true)
+}
+
+/// Uploads `host.plan` into `bufs.plan` via the disjoint tail region
+/// `pinned_meta[plan_offset..]` using async pinned H2D.
+fn upload_plan_pinned(
+    cuda: &Cuda,
+    plan_dev: &mut DeviceBuffer,
+    plan_host: &[i32],
+    pinned_meta: &mut PinnedBuffer,
+    meta_h2d_done: &AsyncEvent,
+    meta_h2d_pending: &mut bool,
+    plan_offset: usize,
+) -> Result<(), CudaError> {
+    if plan_host.is_empty() {
+        return Ok(());
+    }
+    let dst = &mut pinned_meta.as_i32_mut_slice()[plan_offset..plan_offset + plan_host.len()];
+    dst.copy_from_slice(plan_host);
+    plan_dev.upload_i32_from_pinned_at(cuda, pinned_meta, plan_offset, plan_host.len())?;
+    meta_h2d_done.record(cuda.stream)?;
+    *meta_h2d_pending = true;
+    Ok(())
 }
 
 /// Runs routing, optional CPU/GPU host-split partitioning, overlapped execution
 /// of `device_part` beside any CPU host experts, and host-row merge back onto
-/// `out`.
+/// `out`, keeping all D2H/H2D transfers page-locked and allocation-free.
 #[allow(clippy::too_many_arguments)]
 fn run_streamed_chunk_with_host(
     cuda: &Cuda,
@@ -315,6 +396,7 @@ fn run_streamed_chunk_with_host(
     router_score: RouterScore,
     bufs: &mut TableBatchBufs,
     host: &mut HostGroupScratch,
+    split_scratch: &mut HostSplitScratch,
     out: &mut DeviceBuffer,
     n: usize,
     counts: &mut [u64],
@@ -322,11 +404,27 @@ fn run_streamed_chunk_with_host(
     device_part: impl FnOnce(
         &mut TableBatchBufs,
         &mut HostGroupScratch,
+        &mut PinnedBuffer,
+        &AsyncEvent,
+        &mut bool,
+        usize,
         &mut DeviceBuffer,
     ) -> Result<(), CudaError>,
 ) -> Result<(), CudaError> {
     let experts = geo.experts;
     let hidden = geo.hidden;
+    let slots = n * top_k;
+    let elems = n * hidden;
+    let can_split = host_split
+        .is_some_and(|s| moe_routed_rows_supported(s.block) && s.block.experts.len() == experts);
+    let in_words = if can_split { 2 * slots + elems } else { slots };
+    split_scratch.ensure_in(cuda, in_words)?;
+    // Reserve `[0..slots]` for masked indices and `[slots..6 * slots]` for `host.plan`.
+    split_scratch.ensure_meta(cuda, 6 * slots)?;
+    if can_split {
+        split_scratch.ensure_out(cuda, elems)?;
+    }
+
     {
         let _span = span!(cuda, Op::MoeRoute, Cost::traffic(0), "moe_route");
         route_batch(
@@ -349,8 +447,27 @@ fn run_streamed_chunk_with_host(
             &mut bufs.weights,
         )?;
 
-        host.indices.resize(n * top_k, 0);
-        bufs.indices.download_i32_prefix(cuda, &mut host.indices)?;
+        let pinned_in = split_scratch
+            .pinned_in
+            .as_mut()
+            .expect("pinned_in allocated");
+        bufs.indices
+            .download_words_into_pinned_at(cuda, pinned_in, 0, slots)?;
+        if can_split {
+            bufs.weights
+                .download_words_into_pinned_at(cuda, pinned_in, slots, slots)?;
+            x.download_f32_into_pinned_at(cuda, 0, pinned_in, 2 * slots, elems)?;
+        }
+        let d2h_done = split_scratch.d2h_done.as_ref().expect("d2h_done allocated");
+        d2h_done.record(cuda.stream)?;
+        d2h_done.synchronize()?;
+
+        host.indices.resize(slots, 0);
+        host.indices
+            .copy_from_slice(&pinned_in.as_i32_slice()[..slots]);
+        // Synchronizing on the FIFO compute stream guarantees any earlier H2D
+        // from `pinned_out` / `pinned_meta` on this stream has finished.
+        split_scratch.mark_stream_synced();
     }
     for &eid in &host.indices {
         if let Ok(e) = usize::try_from(eid)
@@ -359,34 +476,83 @@ fn run_streamed_chunk_with_host(
             counts[e] += 1;
         }
     }
-    let host_work = match host_split {
+    let has_host_work = match host_split.filter(|_| can_split) {
         Some(split) => {
             let _span = span!(cuda, Op::MoeHostSplit, Cost::traffic(0), "moe_host_split");
-            take_host_experts(cuda, split, geo, x, bufs, host, n, top_k)?
+            partition_host_experts(cuda, split, geo, bufs, host, split_scratch, n, top_k)?
         }
-        None => None,
+        None => false,
     };
-    let Some(work) = host_work else {
+    if !has_host_work {
         let _span = span!(cuda, Op::MoeStream, Cost::traffic(0), "moe_stream");
-        return device_part(bufs, host, out);
-    };
+        let pinned_meta = split_scratch
+            .pinned_meta
+            .as_mut()
+            .expect("pinned_meta allocated");
+        let meta_done = split_scratch
+            .meta_h2d_done
+            .as_ref()
+            .expect("meta_h2d_done allocated");
+        return device_part(
+            bufs,
+            host,
+            pinned_meta,
+            meta_done,
+            &mut split_scratch.meta_h2d_pending,
+            slots,
+            out,
+        );
+    }
+    let block = host_split.expect("host_split present").block;
     // The host experts run on their own thread while this one drives the
     // device stream, so the two overlap. Their rows are added after the
     // device reduce, which has already skipped their masked slots.
-    let host_rows = {
+    {
         let _span = span!(cuda, Op::MoeStream, Cost::traffic(0), "moe_stream");
+        let xs = &split_scratch
+            .pinned_in
+            .as_ref()
+            .expect("pinned_in allocated")
+            .as_slice()[2 * slots..2 * slots + elems];
+        let ys = &mut split_scratch
+            .pinned_out
+            .as_mut()
+            .expect("pinned_out allocated")
+            .as_mut_slice()[..elems];
+        let selections = &split_scratch.selections;
+        let pinned_meta = split_scratch
+            .pinned_meta
+            .as_mut()
+            .expect("pinned_meta allocated");
+        let meta_done = split_scratch
+            .meta_h2d_done
+            .as_ref()
+            .expect("meta_h2d_done allocated");
+        let meta_pending = &mut split_scratch.meta_h2d_pending;
         std::thread::scope(|scope| {
-            let host_thread = scope.spawn(|| work.run(hidden));
-            let device = device_part(bufs, host, out);
-            let host_rows = host_thread
+            let host_thread =
+                scope.spawn(|| run_host_expert_selections(block, hidden, xs, ys, selections));
+            let device = device_part(bufs, host, pinned_meta, meta_done, meta_pending, slots, out);
+            let host_res = host_thread
                 .join()
                 .unwrap_or_else(|_| Err(CudaError::invalid(op, "host expert thread panicked")));
-            device.and(host_rows)
-        })?
-    };
+            device.and(host_res)
+        })?;
+    }
     let _span = span!(cuda, Op::MoeHostMerge, Cost::traffic(0), "moe_host_merge");
-    bufs.expert_out.upload_f32_at(cuda, 0, &host_rows)?;
-    crate::add_vectors_n(cuda, out, &bufs.expert_out, n * hidden)
+    let pinned_out = split_scratch
+        .pinned_out
+        .as_ref()
+        .expect("pinned_out allocated");
+    bufs.expert_out
+        .upload_f32_from_pinned(cuda, pinned_out, elems)?;
+    split_scratch
+        .out_h2d_done
+        .as_ref()
+        .expect("out_h2d_done allocated")
+        .record(cuda.stream)?;
+    split_scratch.out_h2d_pending = true;
+    crate::add_vectors_n(cuda, out, &bufs.expert_out, elems)
 }
 
 /// Launches gate/up, fused activation+quantisation, and down for one chunk of
@@ -574,6 +740,7 @@ fn routed_table_arena_chunk(
     activation: RoutedActivation,
     bufs: &mut TableBatchBufs,
     host: &mut HostGroupScratch,
+    split_scratch: &mut HostSplitScratch,
     transfer_slot: &mut Option<StreamTransfer>,
     arena: &mut TablePrefillArena,
     out: &mut DeviceBuffer,
@@ -609,11 +776,12 @@ fn routed_table_arena_chunk(
         router_score,
         bufs,
         host,
+        split_scratch,
         out,
         n,
         counts,
         host_split,
-        |bufs, host, out| {
+        |bufs, host, pinned_meta, meta_done, meta_pending, plan_off, out| {
             let bank_ptrs = [arena.bank_ptrs(0, plan, OP)?, arena.bank_ptrs(1, plan, OP)?];
             let use_mma = table_grouped_use_mma_for_ptrs(
                 cuda,
@@ -653,10 +821,19 @@ fn routed_table_arena_chunk(
             }
             let transfer = transfer_slot.as_mut().expect("stream transfer initialised");
             // Upload the immutable per-layer descriptor table once on `cuda.stream`,
-            // then upload the grouped plan. Do not re-record `compute_done[0/1]` here
-            // so chunk 0/1 H2D waits only on the previous layer's real compute events.
+            // then upload the grouped plan via pinned H2D. Do not re-record
+            // `compute_done[0/1]` here so chunk 0/1 H2D waits only on the
+            // previous layer's real compute events.
             arena.upload_layer_descs(cuda, plan, &expert_slots)?;
-            bufs.plan.upload_i32_prefix(cuda, &host.plan)?;
+            upload_plan_pinned(
+                cuda,
+                &mut bufs.plan,
+                &host.plan,
+                pinned_meta,
+                meta_done,
+                meta_pending,
+                plan_off,
+            )?;
 
             // Prime chunk 0 DMA into bank 0 so it overlaps with `quantize_x_batch`.
             arena.upload_chunk_to_bank(transfer, chunks[0].bank, source, plan, &chunks[0].ids)?;
@@ -741,6 +918,7 @@ fn run_streamed_batch_driver(
     mut run_chunk: impl FnMut(
         &mut TableBatchBufs,
         &mut HostGroupScratch,
+        &mut HostSplitScratch,
         &mut Option<StreamTransfer>,
         &mut Option<TablePrefillArena>,
         &DeviceBuffer,
@@ -756,17 +934,19 @@ fn run_streamed_batch_driver(
     validate_routed_shape(op, hidden, top_k, experts)?;
     validate_routed_batch_io(op, x, out, router, bias_len, n, hidden, experts)?;
     let cap = scratch
-        .ensure_pooled(cuda, n, experts, top_k, width, hidden, pool_step)?
+        .ensure_pooled(cuda, n, experts, top_k, width, hidden, pool_step, false)?
         .cap_tokens;
     let TableRoutedBatchScratch {
+        split,
         bufs,
         host,
         transfer,
         arena,
+        ..
     } = scratch;
     let bufs = bufs.as_mut().expect("table batch bufs allocated");
     if n <= cap {
-        run_chunk(bufs, host, transfer, arena, x, out, n, &mut counts)?;
+        run_chunk(bufs, host, split, transfer, arena, x, out, n, &mut counts)?;
         return Ok(counts);
     }
     run_batch_chunks(
@@ -782,6 +962,7 @@ fn run_streamed_batch_driver(
             run_chunk(
                 bufs,
                 host,
+                split,
                 transfer,
                 arena,
                 chunk_in,
@@ -843,7 +1024,7 @@ pub(crate) fn routed_table_ffn_batch_arena(
         plan.bank_cap,
         accumulate,
         scratch,
-        |bufs, host, transfer, arena_slot, chunk_in, chunk_out, cur, counts| {
+        |bufs, host, split, transfer, arena_slot, chunk_in, chunk_out, cur, counts| {
             let arena = arena_slot.as_mut().expect("prefill arena allocated");
             routed_table_arena_chunk(
                 cuda,
@@ -861,6 +1042,7 @@ pub(crate) fn routed_table_ffn_batch_arena(
                 activation,
                 bufs,
                 host,
+                split,
                 transfer,
                 arena,
                 chunk_out,
@@ -1081,7 +1263,71 @@ Buffers:         1024000 kB\n";
             2,
             &rates,
         ));
-        // Larger pools or fully resident layers never take the CPU-only path.
+        // Shared-arena streaming (`pool_cap = 7` for Inkling's 32 MiB bank):
+        // short prompts and tail chunks (`n <= HOST_ONLY_ARENA_MAX_N`) take
+        // the CPU-only path, while larger batches use GPU DMA + host split.
+        assert!(should_prefer_host_only_batch(
+            8,
+            experts,
+            top_k,
+            expert_bytes,
+            slot_macs,
+            7,
+            &rates,
+        ));
+        assert!(should_prefer_host_only_batch(
+            17,
+            experts,
+            top_k,
+            expert_bytes,
+            slot_macs,
+            7,
+            &rates,
+        ));
+        assert!(should_prefer_host_only_batch(
+            HOST_ONLY_ARENA_MAX_N,
+            experts,
+            top_k,
+            expert_bytes,
+            slot_macs,
+            7,
+            &rates,
+        ));
+        assert!(!should_prefer_host_only_batch(
+            HOST_ONLY_ARENA_MAX_N + 1,
+            experts,
+            top_k,
+            expert_bytes,
+            slot_macs,
+            7,
+            &rates,
+        ));
+        // Weak non-VNNI host stays on GPU streaming even at n=17 when CPU is slower.
+        let slow_cpu = SplitRates::scaled_for_host_with_stream(
+            8,
+            false,
+            SplitRates::MEASURED_PINNED.stream_bytes_per_sec,
+        );
+        assert!(!should_prefer_host_only_batch(
+            17,
+            experts,
+            top_k,
+            expert_bytes,
+            slot_macs,
+            7,
+            &slow_cpu,
+        ));
+        // Wide pools covering >= 25% of experts or fully resident layers stay on GPU.
+        assert!(!should_prefer_host_only_batch(
+            8,
+            experts,
+            top_k,
+            expert_bytes,
+            slot_macs,
+            32,
+            &rates,
+        ));
+        // Larger batches on larger pools or fully resident layers never take the CPU-only path.
         assert!(!should_prefer_host_only_batch(
             36,
             experts,

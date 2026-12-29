@@ -4,9 +4,9 @@ use super::*;
 use crate::moe::{
     ArenaSource, DEFAULT_ARENA_BANK_BYTES, HostExpertSplit, PinnedStackedExperts,
     SMALL_BATCH_DIRECT_MAX, SplitRates, TableExpertPool, TableGateUpLayout, TableRoutedScratch,
-    route_single_token, route_table_batch_into_pinned, routed_table_ffn_batch_arena,
-    routed_table_ffn_batch_masked, routed_table_ffn_prerouted, should_prefer_host_only_batch,
-    table_mat_regions,
+    route_host_batch_into_pinned, route_single_token, route_table_batch_into_pinned,
+    routed_table_ffn_batch_arena, routed_table_ffn_batch_masked, routed_table_ffn_prerouted,
+    should_prefer_host_only_batch, table_mat_regions,
 };
 use mantle_engine::forward::moe_routed_rows_supported;
 use mantle_engine::runtime::{MoEExperts, StackedMat, StackedRows};
@@ -716,6 +716,8 @@ pub(super) struct HostRoutedFfn {
     pub(super) gate: Vec<f32>,
     pub(super) quant_q16: Vec<i16>,
     pub(super) quant_scales: Vec<f32>,
+    /// Reusable `(expert, row, weight)` buffer for GPU-prerouted host batches.
+    batch_selections: Vec<(usize, usize, f32)>,
 }
 
 impl Drop for HostRoutedFfn {
@@ -808,6 +810,7 @@ impl HostRoutedFfn {
             gate: vec![0.0; intermediate],
             quant_q16: vec![0; quant_blocks * 32],
             quant_scales: vec![0.0; quant_blocks],
+            batch_selections: Vec::new(),
             block,
         })
     }
@@ -838,6 +841,42 @@ impl HostRoutedFfn {
             source.hidden(),
             single_expert_bytes,
         ))
+    }
+
+    /// True when a batch of `n` rows should skip shared-arena PCIe streaming
+    /// and run purely on the host (using the resident GPU router when present).
+    pub(super) fn prefers_host_only_batch(&self, n: usize, bank_bytes: usize) -> bool {
+        let Some(info) = self.arena_stream_info() else {
+            return false;
+        };
+        self.prefers_host_only_for_info(n, bank_bytes, info)
+    }
+
+    fn prefers_host_only_for_info(
+        &self,
+        n: usize,
+        bank_bytes: usize,
+        info: (usize, usize, usize, usize, usize),
+    ) -> bool {
+        if !moe_routed_rows_supported(&self.block) {
+            return false;
+        }
+        let (experts, top_k, width, hidden, expert_bytes) = info;
+        let active_rates = if self.pinned_experts.is_some() {
+            self.pinned_split_rates
+        } else {
+            self.split_rates
+        };
+        let check_cap = (bank_bytes / expert_bytes.max(1)).clamp(1, experts);
+        should_prefer_host_only_batch(
+            n,
+            experts,
+            top_k,
+            expert_bytes,
+            3 * hidden * width,
+            check_cap,
+            &active_rates,
+        )
     }
 
     pub(super) fn pinned_byte_len(&self) -> usize {
@@ -1286,7 +1325,7 @@ impl HostRoutedFfn {
         if n == 0 {
             return Ok(());
         }
-        let Some((experts, _, width, _, expert_bytes)) = self.arena_stream_info() else {
+        let Some(info) = self.arena_stream_info() else {
             return self.run_batch_with_shared(gemm, moe_scratch, norm, proj, n);
         };
         let mut is_hot = self.pool.as_ref().is_some_and(|p| p.table.is_hot());
@@ -1316,28 +1355,12 @@ impl HostRoutedFfn {
         } else {
             self.split_rates
         };
-        if moe_routed_rows_supported(&self.block) && n <= 48 {
-            let est_cap = (DEFAULT_ARENA_BANK_BYTES / expert_bytes.max(1)).clamp(1, experts);
-            let check_cap = if est_cap <= 4 {
-                est_cap
-            } else {
-                let bank_bytes =
-                    moe_scratch
-                        .table
-                        .ensure_arena(gemm.cuda, experts, expert_bytes)?;
-                (bank_bytes / expert_bytes.max(1)).clamp(1, experts)
-            };
-            if should_prefer_host_only_batch(
-                n,
-                experts,
-                self.block.top_k,
-                expert_bytes,
-                3 * self.hidden * width,
-                check_cap,
-                &active_rates,
-            ) {
-                return self.run_batch_with_shared(gemm, moe_scratch, norm, proj, n);
-            }
+        let bank_bytes = moe_scratch
+            .table
+            .arena_bank_bytes()
+            .unwrap_or(DEFAULT_ARENA_BANK_BYTES);
+        if self.prefers_host_only_for_info(n, bank_bytes, info) {
+            return self.run_batch_with_shared(gemm, moe_scratch, norm, proj, n);
         }
         let hidden = self.hidden;
         let cuda = gemm.cuda;
@@ -1711,61 +1734,114 @@ impl HostRoutedFfn {
         if n == 0 {
             return Ok(());
         }
-        let elems = n * self.hidden;
+        use mantle_engine::profile::host_moe;
+        let hidden = self.hidden;
+        let elems = n * hidden;
+        let top_k = self.block.top_k;
+        let experts = self.block.experts.len();
+        let total_slots = n * top_k;
         if self.gpu_shared.is_some() && shared_ctx.is_none() {
             return Err(shape(
                 "host routed FFN",
                 "GPU shared expert batch requires GEMM context",
             ));
         }
-        let (batch_xs, batch_ys, h2d_event, h2d_pending, shared_runner) = match &mut shared_ctx {
-            Some((gemm, moe_scratch)) => {
-                if moe_scratch.host_h2d_event.is_none() {
-                    moe_scratch.host_h2d_event = Some(StreamEvent::new(cuda)?);
-                }
-                if self.gpu_shared.is_some()
-                    && moe_scratch
-                        .host_routed_out
-                        .as_ref()
-                        .is_none_or(|b| b.len() < elems)
-                {
-                    if moe_scratch.host_h2d_pending {
-                        if let Some(event) = &moe_scratch.host_h2d_event {
-                            event.synchronize()?;
-                        }
-                        moe_scratch.host_h2d_pending = false;
-                    }
-                    moe_scratch.host_routed_out = Some(cuda.alloc_f32(elems)?);
-                }
-                (
-                    &mut moe_scratch.host_batch_xs,
-                    &mut moe_scratch.host_batch_ys,
-                    moe_scratch
-                        .host_h2d_event
-                        .as_ref()
-                        .expect("host_h2d_event allocated"),
-                    &mut moe_scratch.host_h2d_pending,
-                    Some((*gemm, &mut moe_scratch.shared, &moe_scratch.host_routed_out)),
-                )
-            }
-            None => (
-                &mut self.batch_xs,
-                &mut self.batch_ys,
-                &self.h2d_event,
-                &mut self.h2d_pending,
-                None,
-            ),
+        let can_gpu_route = self.q8_capture.is_none()
+            && self.block.shared.is_none()
+            && moe_routed_rows_supported(&self.block)
+            && shared_ctx.is_some()
+            && (self.pool.is_some() || self.gpu_router.is_some());
+        let staged_words = if can_gpu_route {
+            elems + 2 * total_slots
+        } else {
+            elems
         };
+        let (batch_xs, batch_ys, h2d_event, h2d_pending, shared_runner, table_scratch) =
+            match &mut shared_ctx {
+                Some((gemm, moe_scratch)) => {
+                    if moe_scratch.host_h2d_event.is_none() {
+                        moe_scratch.host_h2d_event = Some(StreamEvent::new(cuda)?);
+                    }
+                    if self.gpu_shared.is_some()
+                        && moe_scratch
+                            .host_routed_out
+                            .as_ref()
+                            .is_none_or(|b| b.len() < elems)
+                    {
+                        if moe_scratch.host_h2d_pending {
+                            if let Some(event) = &moe_scratch.host_h2d_event {
+                                event.synchronize()?;
+                            }
+                            moe_scratch.host_h2d_pending = false;
+                        }
+                        moe_scratch.host_routed_out = Some(cuda.alloc_f32(elems)?);
+                    }
+                    (
+                        &mut moe_scratch.host_batch_xs,
+                        &mut moe_scratch.host_batch_ys,
+                        moe_scratch
+                            .host_h2d_event
+                            .as_ref()
+                            .expect("host_h2d_event allocated"),
+                        &mut moe_scratch.host_h2d_pending,
+                        Some((*gemm, &mut moe_scratch.shared, &moe_scratch.host_routed_out)),
+                        Some((*gemm, &mut moe_scratch.table)),
+                    )
+                }
+                None => (
+                    &mut self.batch_xs,
+                    &mut self.batch_ys,
+                    &self.h2d_event,
+                    &mut self.h2d_pending,
+                    None,
+                    None,
+                ),
+            };
         ensure_pinned_batch_buffers(
             cuda,
             batch_xs,
             batch_ys,
             Some(h2d_event),
             h2d_pending,
-            elems,
+            staged_words,
         )?;
+
+        let d2h_enq = host_moe::scope(host_moe::Phase::D2hEnqueue);
         let xs_buf = batch_xs.as_mut().expect("batch_xs allocated");
         norm.download_f32_into_pinned(cuda, xs_buf, elems)?;
+        let routed_on_gpu = if can_gpu_route && let Some((gemm, table)) = table_scratch {
+            let (router, bias, bias_len) = if let Some(pool) = self.pool.as_ref() {
+                (&pool.router, pool.bias.as_ref(), pool.bias_len)
+            } else {
+                let r = self
+                    .gpu_router
+                    .as_ref()
+                    .expect("gpu_router present when can_gpu_route");
+                (&r.router, r.bias.as_ref(), r.bias_len)
+            };
+            route_host_batch_into_pinned(
+                cuda,
+                gemm.blas,
+                norm,
+                router,
+                bias,
+                bias_len,
+                experts,
+                hidden,
+                top_k,
+                self.block.route_scale,
+                self.block.norm_eps,
+                self.block.router_score,
+                table,
+                n,
+                xs_buf,
+                elems,
+                elems + total_slots,
+            )?;
+            true
+        } else {
+            false
+        };
         self.d2h_event.record(cuda)?;
         let mut routed_out_dev: Option<&DeviceBuffer> = None;
         if let (Some(shared), Some((gemm, shared_scratch, host_routed_out))) =
@@ -1774,10 +1850,22 @@ impl HostRoutedFfn {
             shared.run_batch(gemm, shared_scratch, norm, proj, n)?;
             routed_out_dev = host_routed_out.as_ref();
         }
-        // Wait only for the D2H copy of `norm`; GPU shared expert continues
-        // concurrently on the stream while CPU computes routed experts.
-        self.d2h_event.synchronize()?;
-        let xs = &batch_xs.as_ref().expect("batch_xs allocated").as_slice()[..elems];
+        drop(d2h_enq);
+        mantle_kernels::parallel::prewake_moe_pool();
+        // Wait only for the D2H copies (`norm` + optional GPU routing); GPU
+        // shared expert continues concurrently on the stream while CPU computes
+        // routed experts.
+        {
+            let _wait = host_moe::scope(host_moe::Phase::D2hWait);
+            self.d2h_event.synchronize()?;
+        }
+        // Synchronizing on the FIFO compute stream confirms any prior layer's
+        // async H2D from `batch_ys` on the same stream has already finished.
+        *h2d_pending = false;
+
+        let _host_total = host_moe::scope(host_moe::Phase::HostTotal);
+        let staged = batch_xs.as_ref().expect("batch_xs allocated").as_slice();
+        let xs = &staged[..elems];
         let ys = &mut batch_ys
             .as_mut()
             .expect("batch_ys allocated")
@@ -1787,17 +1875,51 @@ impl HostRoutedFfn {
             .as_ref()
             .and_then(|s| s.output_gate.as_ref())
         {
-            mantle_engine::taps::record_batch(name, xs, n, self.hidden);
+            mantle_engine::taps::record_batch(name, xs, n, hidden);
         }
         if let Some(q8) = &self.q8_capture {
             q8.run(cuda, &self.block, xs, ys)
+        } else if routed_on_gpu {
+            self.batch_selections.clear();
+            if let Some(pool) = self.pool.as_mut() {
+                pool.batch_counts.fill(0);
+            }
+            for r in 0..n {
+                for s in 0..top_k {
+                    let slot = r * top_k + s;
+                    let raw_idx = staged[elems + total_slots + slot].to_bits() as i32;
+                    let weight = staged[elems + slot];
+                    if raw_idx >= 0 && (raw_idx as usize) < experts && weight != 0.0 {
+                        let expert = raw_idx as usize;
+                        self.batch_selections.push((expert, r, weight));
+                        if let Some(pool) = self.pool.as_mut() {
+                            pool.batch_counts[expert] += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(pool) = self.pool.as_mut() {
+                for (total, &served) in pool.counts.iter_mut().zip(&pool.batch_counts) {
+                    *total += served;
+                }
+                pool.tracker.record_batch(&pool.batch_counts, n);
+            }
+            self.batch_selections
+                .sort_unstable_by_key(|&(expert, row, _)| (expert, row));
+            ys.fill(0.0);
+            match moe_routed_rows(&self.block, hidden, xs, ys, &self.batch_selections) {
+                Ok(true) => Ok(()),
+                Ok(false) => moe_block_seq(&self.block, hidden, xs, ys),
+                Err(error) => Err(error),
+            }
         } else {
-            moe_block_seq(&self.block, self.hidden, xs, ys)
+            moe_block_seq(&self.block, hidden, xs, ys)
         }
         .map_err(|error| DeviceError::Shape {
             tensor: "host routed FFN".to_string(),
             message: error.to_string(),
         })?;
+        let _h2d = host_moe::scope(host_moe::Phase::H2dEnqueue);
         let ys_buf = batch_ys.as_ref().expect("batch_ys allocated");
         if let Some(routed_out) = routed_out_dev {
             routed_out.upload_f32_from_pinned(cuda, ys_buf, elems)?;
@@ -1971,5 +2093,176 @@ mod tests {
         assert_eq!(tracker.cooldown_remaining, 0);
         assert!(tracker.ema[42] > MIGRATION_HEAT_RATIO * tracker.ema[5]);
         assert_eq!(tracker.plan_migration(&[42], true), None);
+    }
+
+    fn make_synthetic_stacked_moe(
+        experts: usize,
+        top_k: usize,
+        hidden: usize,
+        intermediate: usize,
+    ) -> MoELayer {
+        let router_vals: Vec<f32> = (0..experts * hidden)
+            .map(|i| (((i * 19 + 7) % 53) as f32 * 0.04 - 1.0).sin() * 0.5)
+            .collect();
+        let router_bytes: Vec<u8> = router_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let router = Weight::Dense {
+            name: "test.router".to_string(),
+            mat: Mat::from_owned(experts, hidden, ModelDType::F32, router_bytes).expect("router"),
+        };
+        let gu_vals: Vec<f32> = (0..experts * 2 * intermediate * hidden)
+            .map(|i| (((i * 13 + 5) % 41) as f32 * 0.05 - 1.0) * 0.25)
+            .collect();
+        let (gu_dtype, gu_payload) =
+            mcf::encode_nq_tensor(&gu_vals, experts * 2 * intermediate, hidden, 32).expect("gu");
+        let dn_vals: Vec<f32> = (0..experts * hidden * intermediate)
+            .map(|i| (((i * 23 + 11) % 47) as f32 * 0.04 - 0.9) * 0.25)
+            .collect();
+        let (dn_dtype, dn_payload) =
+            mcf::encode_nq_tensor(&dn_vals, experts * hidden, intermediate, 32).expect("dn");
+        let stacked = mantle_engine::runtime::StackedExperts {
+            gate_up_name: "test.gate_up".to_string(),
+            down_name: "test.down".to_string(),
+            experts,
+            intermediate,
+            rows: StackedRows::Interleaved,
+            gate_up: StackedMat::Quant(
+                Mat::from_owned_raw(experts * 2 * intermediate, hidden, gu_dtype, gu_payload)
+                    .expect("gu mat"),
+            ),
+            down: StackedMat::Quant(
+                Mat::from_owned_raw(experts * hidden, intermediate, dn_dtype, dn_payload)
+                    .expect("dn mat"),
+            ),
+        };
+        MoELayer {
+            router,
+            expert_bias: LoadedVec {
+                name: String::new(),
+                dtype: ModelDType::F32,
+                values: vec![0.0; experts],
+            },
+            experts: MoEExperts::Stacked(Box::new(stacked)),
+            shared: None,
+            top_k,
+            route_scale: 1.0,
+            norm_eps: 1e-6,
+            router_score: mantle_engine::RouterScore::ExactSigmoid,
+            activation: MoEActivation::Silu,
+        }
+    }
+
+    #[test]
+    fn run_batch_inner_gpu_router_matches_cpu_and_skips_arena() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let blas = Blas::new(&cuda).expect("cublas");
+        let (experts, top_k, hidden, inter) = (8, 2, 64, 32);
+        let moe = make_synthetic_stacked_moe(experts, top_k, hidden, inter);
+        let mut cache = WeightCache::new();
+        let mut gpu_routed =
+            HostRoutedFfn::new(&cuda, moe.clone(), hidden, true, false, 0, &mut cache)
+                .expect("gpu router host ffn");
+        let mut cpu_routed =
+            HostRoutedFfn::new(&cuda, moe, hidden, false, false, 0, &mut cache).expect("cpu ffn");
+        let gemm = prefill::Gemm::new(&cuda, &blas, MmaTerms::One);
+
+        for &n in &[8usize, 16usize] {
+            let xs: Vec<f32> = (0..n * hidden)
+                .map(|i| (((i * 17 + 3) % 37) as f32 * 0.08 - 1.4).sin())
+                .collect();
+            let d_in = cuda.alloc_from(&xs).expect("d_in");
+            let mut d_gpu_out = cuda.alloc_f32(n * hidden).expect("d_gpu_out");
+            let mut d_cpu_out = cuda.alloc_f32(n * hidden).expect("d_cpu_out");
+            let mut scratch = MoeBatchScratch::default();
+
+            gpu_routed
+                .run_batch_with_shared(&gemm, &mut scratch, &d_in, &mut d_gpu_out, n)
+                .expect("gpu routed host batch");
+            assert!(
+                !scratch.table.has_arena(),
+                "host-only verify batch must not allocate TablePrefillArena"
+            );
+            cpu_routed
+                .run_batch_with_shared(
+                    &gemm,
+                    &mut MoeBatchScratch::default(),
+                    &d_in,
+                    &mut d_cpu_out,
+                    n,
+                )
+                .expect("cpu routed host batch");
+
+            let mut got = vec![0.0f32; n * hidden];
+            let mut want = vec![0.0f32; n * hidden];
+            d_gpu_out.download(&cuda, &mut got).expect("dl got");
+            d_cpu_out.download(&cuda, &mut want).expect("dl want");
+            let max_diff = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-3,
+                "n={n}: gpu-routed run_batch_inner diverged from cpu reference: max_diff={max_diff}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_batch_streamed_pinned_split_and_merge_matches_cpu() {
+        let Ok(cuda) = Cuda::new() else {
+            return;
+        };
+        let _gpu_guard = mantle_testkit::gpu_lock();
+        let blas = Blas::new(&cuda).expect("cublas");
+        let (experts, top_k, hidden, inter) = (8, 2, 64, 32);
+        let moe = make_synthetic_stacked_moe(experts, top_k, hidden, inter);
+        let mut cache = WeightCache::new();
+        let mut streamed =
+            HostRoutedFfn::new(&cuda, moe.clone(), hidden, true, false, 0, &mut cache)
+                .expect("streamed host ffn");
+        // Force an active CPU/GPU split so pinned D2H split + pinned H2D merge
+        // run alongside the GPU arena path.
+        let force_split = SplitRates {
+            stream_bytes_per_sec: 1.0e7,
+            host_expert_bytes_per_sec: 1.0e9,
+            host_slot_macs_per_sec: 1.0e11,
+            host_fixed_secs: 0.0,
+        };
+        streamed.split_rates = force_split;
+        streamed.pinned_split_rates = force_split;
+        let gemm = prefill::Gemm::new(&cuda, &blas, MmaTerms::One);
+
+        let n = 32usize;
+        let xs: Vec<f32> = (0..n * hidden)
+            .map(|i| (((i * 29 + 5) % 43) as f32 * 0.07 - 1.5).sin())
+            .collect();
+        let d_in = cuda.alloc_from(&xs).expect("d_in");
+        let mut d_out = cuda.alloc_f32(n * hidden).expect("d_out");
+        let mut scratch = MoeBatchScratch::default();
+
+        // Run twice back-to-back to exercise pinned buffer reuse across layers.
+        for _ in 0..2 {
+            streamed
+                .run_batch_streamed(&gemm, &mut scratch, &d_in, &mut d_out, n, true)
+                .expect("streamed split batch");
+        }
+        let mut got = vec![0.0f32; n * hidden];
+        d_out.download(&cuda, &mut got).expect("dl streamed");
+
+        let mut want = vec![0.0f32; n * hidden];
+        moe_block_seq(&moe, hidden, &xs, &mut want).expect("cpu ref");
+
+        let max_diff = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 5e-2,
+            "pinned split+merge streamed batch diverged from cpu reference: max_diff={max_diff}"
+        );
     }
 }
