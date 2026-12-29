@@ -10,7 +10,7 @@
 //! cannot change a numeric result, the same contract as the hidden taps.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 /// One slot per phase. Keep `NAMES` in the same order.
@@ -76,15 +76,39 @@ const NAMES: [&str; PHASES] = [
     "    matvec groups (count)",
 ];
 
+static PROGRAMMATIC: AtomicBool = AtomicBool::new(false);
 static ENABLED: OnceLock<bool> = OnceLock::new();
 static NANOS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
 static CALLS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
 
+/// Turns on phase timing for this process (equivalent to `MANTLE_PROFILE=1`).
+pub fn enable() {
+    PROGRAMMATIC.store(true, Ordering::Relaxed);
+}
+
+/// Sets the programmatic phase-timing override. `MANTLE_PROFILE=1` still keeps
+/// timing enabled regardless of this flag.
+pub fn set_enabled(on: bool) {
+    PROGRAMMATIC.store(on, Ordering::Relaxed);
+}
+
 /// Whether timing is on for this process.
 pub fn enabled() -> bool {
-    *ENABLED.get_or_init(|| {
-        std::env::var("MANTLE_PROFILE").is_ok_and(|value| value != "0" && !value.is_empty())
-    })
+    PROGRAMMATIC.load(Ordering::Relaxed)
+        || *ENABLED.get_or_init(|| {
+            std::env::var("MANTLE_PROFILE").is_ok_and(|value| value != "0" && !value.is_empty())
+        })
+}
+
+/// Whether any main CPU phase counter has recorded time or calls since the last reset.
+pub fn has_phase_samples() -> bool {
+    (0..PHASES)
+        .any(|i| NANOS[i].load(Ordering::Relaxed) != 0 || CALLS[i].load(Ordering::Relaxed) != 0)
+}
+
+/// Whether any phase or host-MoE counter has recorded time or calls since the last reset.
+pub fn has_samples() -> bool {
+    has_phase_samples() || host_moe::has_samples()
 }
 
 /// A running phase. Does nothing and costs one branch when timing is off.
@@ -120,39 +144,54 @@ pub fn scope(phase: Phase) -> Option<Guard> {
     enabled().then(|| Guard::new(&NANOS, &CALLS, phase as usize))
 }
 
-/// Zero every counter, so a run can measure only the tokens it cares about.
+/// Zero every counter in both the main phase table and the host-MoE breakdown,
+/// so a run or chat turn measures only its own work.
 pub fn reset() {
     for i in 0..PHASES {
         NANOS[i].store(0, Ordering::Relaxed);
         CALLS[i].store(0, Ordering::Relaxed);
     }
+    host_moe::reset();
 }
 
 /// Print the accumulated table, per token where a token count is given.
 pub fn dump(tokens: u64) {
-    if !enabled() {
+    if !enabled() && !host_moe::enabled() {
         println!("profile off: set MANTLE_PROFILE=1");
         return;
     }
-    let token_nanos = NANOS[Phase::Token as usize].load(Ordering::Relaxed) as f64;
-    println!(
-        "{:<24} {:>10} {:>10} {:>9} {:>8}",
-        "phase", "total ms", "per token", "calls/tok", "of step"
-    );
-    for (i, name) in NAMES.iter().enumerate() {
-        let nanos = NANOS[i].load(Ordering::Relaxed) as f64;
-        let calls = CALLS[i].load(Ordering::Relaxed) as f64;
-        if nanos == 0.0 && calls == 0.0 {
-            continue;
-        }
+    let has_phases = has_phase_samples();
+    let has_host = host_moe::has_samples();
+    if has_phases || (!has_host && enabled()) {
+        let token_nanos = NANOS[Phase::Token as usize].load(Ordering::Relaxed) as f64;
+        let denom_tokens = tokens.max(1) as f64;
         println!(
-            "{:<24} {:>10.2} {:>10.3} {:>9.1} {:>7.1}%",
-            name,
-            nanos / 1e6,
-            nanos / 1e6 / tokens as f64,
-            calls / tokens as f64,
-            100.0 * nanos / token_nanos,
+            "{:<24} {:>10} {:>10} {:>9} {:>8}",
+            "phase", "total ms", "per token", "calls/tok", "of step"
         );
+        for (i, name) in NAMES.iter().enumerate() {
+            let nanos = NANOS[i].load(Ordering::Relaxed) as f64;
+            let calls = CALLS[i].load(Ordering::Relaxed) as f64;
+            if nanos == 0.0 && calls == 0.0 {
+                continue;
+            }
+            let pct = if token_nanos > 0.0 {
+                100.0 * nanos / token_nanos
+            } else {
+                0.0
+            };
+            println!(
+                "{:<24} {:>10.2} {:>10.3} {:>9.1} {:>7.1}%",
+                name,
+                nanos / 1e6,
+                nanos / 1e6 / denom_tokens,
+                calls / denom_tokens,
+                pct,
+            );
+        }
+    }
+    if has_host {
+        host_moe::dump();
     }
 }
 
@@ -162,7 +201,7 @@ pub fn dump(tokens: u64) {
 /// and no device stream syncs are injected into the decode loop.
 pub mod host_moe {
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     #[derive(Clone, Copy, Debug)]
     #[repr(usize)]
@@ -202,20 +241,36 @@ pub mod host_moe {
         "  h2d enqueue",
     ];
 
+    pub(super) static PROGRAMMATIC: AtomicBool = AtomicBool::new(false);
     static ENABLED: OnceLock<bool> = OnceLock::new();
     static NANOS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
     static CALLS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
 
+    /// Turns on host-MoE per-layer timing for this process (equivalent to
+    /// `MANTLE_HOST_MOE_PROFILE=1`).
+    pub fn enable() {
+        if !PROGRAMMATIC.swap(true, Ordering::Relaxed) {
+            mantle_kernels::parallel::set_batch_worker_timing(true);
+        }
+    }
+
     #[inline]
     pub fn enabled() -> bool {
-        *ENABLED.get_or_init(|| {
-            let on = std::env::var("MANTLE_HOST_MOE_PROFILE")
-                .is_ok_and(|value| value != "0" && !value.is_empty());
-            if on {
-                mantle_kernels::parallel::set_batch_worker_timing(true);
-            }
-            on
-        })
+        PROGRAMMATIC.load(Ordering::Relaxed)
+            || *ENABLED.get_or_init(|| {
+                let on = std::env::var("MANTLE_HOST_MOE_PROFILE")
+                    .is_ok_and(|value| value != "0" && !value.is_empty());
+                if on {
+                    mantle_kernels::parallel::set_batch_worker_timing(true);
+                }
+                on
+            })
+    }
+
+    /// Whether any host-MoE counter has recorded time or calls since the last reset.
+    pub fn has_samples() -> bool {
+        (0..PHASES)
+            .any(|i| NANOS[i].load(Ordering::Relaxed) != 0 || CALLS[i].load(Ordering::Relaxed) != 0)
     }
 
     #[inline]
@@ -239,7 +294,15 @@ pub mod host_moe {
         let base_calls = if host_calls > 0 {
             host_calls
         } else {
-            CALLS[Phase::OutZero as usize].load(Ordering::Relaxed)
+            let out_zero = CALLS[Phase::OutZero as usize].load(Ordering::Relaxed);
+            if out_zero > 0 {
+                out_zero
+            } else {
+                (0..PHASES)
+                    .map(|i| CALLS[i].load(Ordering::Relaxed))
+                    .max()
+                    .unwrap_or(0)
+            }
         };
         if base_calls == 0 {
             return;
@@ -280,5 +343,54 @@ pub mod host_moe {
                 100.0 * per_thread_ns / host_nanos
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enable_has_samples_and_reset_track_phase_and_host_moe_counters() {
+        let prev_main = PROGRAMMATIC.load(Ordering::Relaxed);
+        let prev_host = host_moe::PROGRAMMATIC.load(Ordering::Relaxed);
+
+        reset();
+        assert!(!has_samples());
+        assert!(!has_phase_samples());
+        assert!(!host_moe::has_samples());
+
+        enable();
+        assert!(enabled());
+
+        {
+            let _guard = scope(Phase::Token).expect("scope enabled after enable()");
+            mark(Phase::Matvec);
+        }
+        assert!(has_phase_samples());
+        assert!(has_samples());
+        assert!(!host_moe::has_samples());
+
+        reset();
+        assert!(!has_phase_samples());
+        assert!(!has_samples());
+
+        host_moe::enable();
+        assert!(host_moe::enabled());
+        {
+            let _guard = host_moe::scope(host_moe::Phase::Router)
+                .expect("host_moe scope enabled after host_moe::enable()");
+        }
+        assert!(!has_phase_samples());
+        assert!(host_moe::has_samples());
+        assert!(has_samples());
+
+        // Top-level reset clears both main phases and host_moe counters.
+        reset();
+        assert!(!host_moe::has_samples());
+        assert!(!has_samples());
+
+        PROGRAMMATIC.store(prev_main, Ordering::Relaxed);
+        host_moe::PROGRAMMATIC.store(prev_host, Ordering::Relaxed);
     }
 }

@@ -8,6 +8,7 @@ use super::{
     validate_routed_shape, weighted_reduce_batch,
 };
 use crate::host_transfer::StreamTransfer;
+use crate::profile::{Cost, Op, span};
 use crate::{Blas, Cuda, CudaError, DeviceBuffer, dim};
 use mantle_engine::RouterScore;
 use mantle_engine::forward::{moe_routed_rows, moe_routed_rows_supported};
@@ -35,18 +36,6 @@ pub(super) fn enqueue_pooled_chunk(
     *transfer_slot = Some(transfer);
     res?;
     Ok(did_async)
-}
-
-/// Minimum batch length at which direct pinned PCIe DMA + GPU MMA skips
-/// `HostExpertSplit` to avoid host-RAM bandwidth contention and extra syncs.
-pub(crate) const PINNED_DMA_SKIP_HOST_SPLIT_MIN_N: usize = 32;
-
-/// Returns `true` when pooled prefill should split cold experts onto the CPU.
-/// Direct pinned DMA saturates PCIe without CPU staging copies, so large
-/// batched prefills (`n >= 32`) stay purely on the GPU to avoid extra D2H/H2D
-/// syncs, thread spawns, and host-RAM contention.
-pub(crate) fn should_use_host_expert_split(direct_pinned_dma: bool, n: usize) -> bool {
-    !(direct_pinned_dma && n >= PINNED_DMA_SKIP_HOST_SPLIT_MIN_N)
 }
 
 /// A host-resident routed layer whose experts may be split between the CPU
@@ -95,10 +84,17 @@ impl SplitRates {
         host_fixed_secs: 0.5e-3,
     };
 
-    /// Scales [`Self::MEASURED`] (recorded on a 12-core/16-thread AVX-VNNI
-    /// laptop) to the current host's thread count and SIMD width so weaker
-    /// non-VNNI CPUs don't take too many cold experts during prefill.
-    pub fn for_current_host() -> Self {
+    /// Measured throughput when experts live in page-locked host memory and
+    /// stream via direct PCIe DMA without CPU staging `memcpy`, so concurrent
+    /// host rayon threads do not throttle transfers down to [`Self::MEASURED`].
+    pub const MEASURED_PINNED: Self = Self {
+        stream_bytes_per_sec: 8.5e9,
+        host_expert_bytes_per_sec: 30e9,
+        host_slot_macs_per_sec: 1.71e11,
+        host_fixed_secs: 0.5e-3,
+    };
+
+    fn current_host_caps() -> (usize, bool) {
         let threads = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(4);
@@ -112,14 +108,41 @@ impl SplitRates {
                 false
             }
         };
+        (threads, has_avxvnni)
+    }
+
+    /// Scales [`Self::MEASURED`] (recorded on a 12-core/16-thread AVX-VNNI
+    /// laptop) to the current host's thread count and SIMD width so weaker
+    /// non-VNNI CPUs don't take too many cold experts during prefill.
+    pub fn for_current_host() -> Self {
+        let (threads, has_avxvnni) = Self::current_host_caps();
         Self::scaled_for_host(threads, has_avxvnni)
     }
 
+    /// Scales [`Self::MEASURED_PINNED`] to the current host's thread count and
+    /// SIMD width for pools backed by direct page-locked DMA.
+    pub fn for_current_host_pinned() -> Self {
+        let (threads, has_avxvnni) = Self::current_host_caps();
+        Self::scaled_for_host_with_stream(
+            threads,
+            has_avxvnni,
+            Self::MEASURED_PINNED.stream_bytes_per_sec,
+        )
+    }
+
     pub(crate) fn scaled_for_host(threads: usize, has_avxvnni: bool) -> Self {
+        Self::scaled_for_host_with_stream(threads, has_avxvnni, Self::MEASURED.stream_bytes_per_sec)
+    }
+
+    pub(crate) fn scaled_for_host_with_stream(
+        threads: usize,
+        has_avxvnni: bool,
+        stream_bytes_per_sec: f64,
+    ) -> Self {
         let thread_ratio = (threads.max(1) as f64 / 16.0).clamp(0.25, 1.5);
         let vnni_factor = if has_avxvnni { 1.0 } else { 0.45 };
         Self {
-            stream_bytes_per_sec: Self::MEASURED.stream_bytes_per_sec,
+            stream_bytes_per_sec,
             host_expert_bytes_per_sec: Self::MEASURED.host_expert_bytes_per_sec
                 * thread_ratio.max(0.5),
             host_slot_macs_per_sec: Self::MEASURED.host_slot_macs_per_sec
@@ -128,6 +151,31 @@ impl SplitRates {
             host_fixed_secs: Self::MEASURED.host_fixed_secs,
         }
     }
+}
+
+/// Returns `true` when a short prompt (`n <= 48`) on a tiny streaming pool
+/// (`pool_cap <= 4`, not full-layer resident) is faster evaluated purely on the
+/// CPU than streamed over PCIe, avoiding per-expert syncs and pool eviction.
+pub(crate) fn should_prefer_host_only_batch(
+    n: usize,
+    experts: usize,
+    top_k: usize,
+    expert_bytes: usize,
+    slot_macs: usize,
+    pool_cap: usize,
+    rates: &SplitRates,
+) -> bool {
+    if n == 0 || experts == 0 || top_k == 0 || pool_cap >= experts || n > 48 || pool_cap > 4 {
+        return false;
+    }
+    let total_slots = n.saturating_mul(top_k);
+    let active = (experts as f64)
+        * (1.0 - (1.0 - 1.0 / experts as f64).powi(total_slots.min(i32::MAX as usize) as i32));
+    let pure_cpu = rates.host_fixed_secs
+        + active * (expert_bytes as f64 / rates.host_expert_bytes_per_sec)
+        + (total_slots as f64) * (slot_macs as f64 / rates.host_slot_macs_per_sec);
+    let gpu_stream = active * (expert_bytes as f64 / rates.stream_bytes_per_sec);
+    pure_cpu * 1.15 < gpu_stream
 }
 
 /// Picks the experts the CPU evaluates while the device streams the rest.
@@ -283,28 +331,31 @@ pub(super) fn routed_table_pooled_chunk(
     let width = pool.intermediate();
     let x_bpr = hidden.div_ceil(32);
     let act_bpr = width.div_ceil(32);
-    route_batch(
-        cuda,
-        blas,
-        router,
-        bias,
-        bias_len,
-        x,
-        n,
-        experts,
-        hidden,
-        top_k,
-        route_scale,
-        norm_eps,
-        router_score,
-        &mut bufs.logits,
-        &mut bufs.x_bf16,
-        &mut bufs.indices,
-        &mut bufs.weights,
-    )?;
+    {
+        let _span = span!(cuda, Op::MoeRoute, Cost::traffic(0), "moe_route");
+        route_batch(
+            cuda,
+            blas,
+            router,
+            bias,
+            bias_len,
+            x,
+            n,
+            experts,
+            hidden,
+            top_k,
+            route_scale,
+            norm_eps,
+            router_score,
+            &mut bufs.logits,
+            &mut bufs.x_bf16,
+            &mut bufs.indices,
+            &mut bufs.weights,
+        )?;
 
-    host.indices.resize(n * top_k, 0);
-    bufs.indices.download_i32_prefix(cuda, &mut host.indices)?;
+        host.indices.resize(n * top_k, 0);
+        bufs.indices.download_i32_prefix(cuda, &mut host.indices)?;
+    }
     for &eid in &host.indices {
         if let Ok(e) = usize::try_from(eid)
             && e < experts
@@ -313,7 +364,10 @@ pub(super) fn routed_table_pooled_chunk(
         }
     }
     let host_work = match host_split {
-        Some(split) => take_host_experts(cuda, split, pool, x, bufs, host, n, top_k)?,
+        Some(split) => {
+            let _span = span!(cuda, Op::MoeHostSplit, Cost::traffic(0), "moe_host_split");
+            take_host_experts(cuda, split, pool, x, bufs, host, n, top_k)?
+        }
         None => None,
     };
     let mut device_part = || -> Result<(), CudaError> {
@@ -492,19 +546,24 @@ pub(super) fn routed_table_pooled_chunk(
         )
     };
     let Some(work) = host_work else {
+        let _span = span!(cuda, Op::MoeStream, Cost::traffic(0), "moe_stream");
         return device_part();
     };
     // The host experts run on their own thread while this one drives the
     // device stream, so the two overlap. Their rows are added after the
     // device reduce, which has already skipped their masked slots.
-    let host_rows = std::thread::scope(|scope| {
-        let host_thread = scope.spawn(|| work.run(hidden));
-        let device = device_part();
-        let host_rows = host_thread
-            .join()
-            .unwrap_or_else(|_| Err(CudaError::invalid(OP, "host expert thread panicked")));
-        device.and(host_rows)
-    })?;
+    let host_rows = {
+        let _span = span!(cuda, Op::MoeStream, Cost::traffic(0), "moe_stream");
+        std::thread::scope(|scope| {
+            let host_thread = scope.spawn(|| work.run(hidden));
+            let device = device_part();
+            let host_rows = host_thread
+                .join()
+                .unwrap_or_else(|_| Err(CudaError::invalid(OP, "host expert thread panicked")));
+            device.and(host_rows)
+        })?
+    };
+    let _span = span!(cuda, Op::MoeHostMerge, Cost::traffic(0), "moe_host_merge");
     bufs.expert_out.upload_f32_at(cuda, 0, &host_rows)?;
     crate::add_vectors_n(cuda, out, &bufs.expert_out, n * hidden)
 }
@@ -743,15 +802,184 @@ Buffers:         1024000 kB\n";
     }
 
     #[test]
-    fn host_expert_split_policy_skips_large_pinned_batches_only() {
-        assert!(should_use_host_expert_split(false, 1));
-        assert!(should_use_host_expert_split(false, 31));
-        assert!(should_use_host_expert_split(false, 32));
-        assert!(should_use_host_expert_split(false, 512));
+    fn split_rates_measured_pinned_and_host_scaling() {
+        assert_eq!(SplitRates::MEASURED_PINNED.stream_bytes_per_sec, 8.5e9);
+        assert_eq!(
+            SplitRates::MEASURED_PINNED.host_expert_bytes_per_sec,
+            SplitRates::MEASURED.host_expert_bytes_per_sec
+        );
+        assert_eq!(
+            SplitRates::MEASURED_PINNED.host_slot_macs_per_sec,
+            SplitRates::MEASURED.host_slot_macs_per_sec
+        );
+        assert_eq!(
+            SplitRates::MEASURED_PINNED.host_fixed_secs,
+            SplitRates::MEASURED.host_fixed_secs
+        );
 
-        assert!(should_use_host_expert_split(true, 1));
-        assert!(should_use_host_expert_split(true, 31));
-        assert!(!should_use_host_expert_split(true, 32));
-        assert!(!should_use_host_expert_split(true, 512));
+        assert_eq!(
+            SplitRates::scaled_for_host_with_stream(
+                16,
+                true,
+                SplitRates::MEASURED_PINNED.stream_bytes_per_sec
+            ),
+            SplitRates::MEASURED_PINNED
+        );
+
+        let host = SplitRates::for_current_host();
+        let pinned = SplitRates::for_current_host_pinned();
+        assert_eq!(pinned.stream_bytes_per_sec, 8.5e9);
+        assert_eq!(
+            pinned.host_expert_bytes_per_sec,
+            host.host_expert_bytes_per_sec
+        );
+        assert_eq!(pinned.host_slot_macs_per_sec, host.host_slot_macs_per_sec);
+        assert_eq!(pinned.host_fixed_secs, host.host_fixed_secs);
+    }
+
+    #[test]
+    fn should_prefer_host_only_batch_guards_short_prompts_on_tiny_pools() {
+        // Inkling-2-Mini geometry: 128 experts, top_k=8, ~4.48 MiB/expert.
+        let experts = 128usize;
+        let top_k = 8usize;
+        let expert_bytes = 4_700_000usize;
+        let slot_macs = 3 * 2048 * 1536;
+        let rates = SplitRates::MEASURED_PINNED;
+
+        assert!(should_prefer_host_only_batch(
+            36,
+            experts,
+            top_k,
+            expert_bytes,
+            slot_macs,
+            2,
+            &rates,
+        ));
+        assert!(should_prefer_host_only_batch(
+            48,
+            experts,
+            top_k,
+            expert_bytes,
+            slot_macs,
+            4,
+            &rates,
+        ));
+        // Larger prompts use GPU pinned DMA + host split.
+        assert!(!should_prefer_host_only_batch(
+            49,
+            experts,
+            top_k,
+            expert_bytes,
+            slot_macs,
+            2,
+            &rates,
+        ));
+        assert!(!should_prefer_host_only_batch(
+            128,
+            experts,
+            top_k,
+            expert_bytes,
+            slot_macs,
+            2,
+            &rates,
+        ));
+        // Larger pools or fully resident layers never take the CPU-only path.
+        assert!(!should_prefer_host_only_batch(
+            36,
+            experts,
+            top_k,
+            expert_bytes,
+            slot_macs,
+            8,
+            &rates,
+        ));
+        assert!(!should_prefer_host_only_batch(
+            36,
+            experts,
+            top_k,
+            expert_bytes,
+            slot_macs,
+            128,
+            &rates,
+        ));
+        // Degenerate zero inputs return false.
+        assert!(!should_prefer_host_only_batch(
+            0,
+            experts,
+            top_k,
+            expert_bytes,
+            slot_macs,
+            2,
+            &rates,
+        ));
+        assert!(!should_prefer_host_only_batch(
+            36,
+            0,
+            top_k,
+            expert_bytes,
+            slot_macs,
+            2,
+            &rates,
+        ));
+        assert!(!should_prefer_host_only_batch(
+            36,
+            experts,
+            0,
+            expert_bytes,
+            slot_macs,
+            2,
+            &rates,
+        ));
+        // Tiny synthetic experts stay on the streaming path because fixed host
+        // sync overhead exceeds microsecond DMA time.
+        assert!(!should_prefer_host_only_batch(
+            24,
+            8,
+            2,
+            7_000,
+            3 * 64 * 64,
+            2,
+            &rates,
+        ));
+    }
+
+    #[test]
+    fn choose_host_experts_with_pinned_rates_scales_smoothly_across_batch_sizes() {
+        let experts = 128usize;
+        let expert_bytes = 4_700_000usize;
+        let slot_macs = 3 * 2048 * 1536;
+        let pinned = SplitRates::MEASURED_PINNED;
+
+        let mut counts_36 = vec![2usize; experts];
+        for c in counts_36.iter_mut().take(32) {
+            *c = 3;
+        }
+        let counts_128 = vec![8usize; experts];
+        let counts_512 = vec![32usize; experts];
+
+        let taken = |counts: &[usize], rates: &SplitRates| {
+            choose_host_experts(counts, expert_bytes, slot_macs, rates)
+                .into_iter()
+                .filter(|&h| h)
+                .count()
+        };
+
+        let host_36 = taken(&counts_36, &pinned);
+        let host_128 = taken(&counts_128, &pinned);
+        let host_512 = taken(&counts_512, &pinned);
+        let host_128_unpinned = taken(&counts_128, &SplitRates::MEASURED);
+
+        assert!(
+            host_36 > host_128 && host_128 > host_512 && host_512 > 0,
+            "host share should decline smoothly as tokens/expert grows: n36={host_36}, n128={host_128}, n512={host_512}"
+        );
+        assert!(
+            host_36 < experts,
+            "split still leaves work on the GPU at n=36 ({host_36}/{experts})"
+        );
+        assert!(
+            host_128 < host_128_unpinned,
+            "faster pinned DMA should keep more experts on GPU ({host_128} vs {host_128_unpinned})"
+        );
     }
 }

@@ -2425,6 +2425,7 @@ fn host_routed_split_prefill_matches_cpu() {
                 host_slot_macs_per_sec: (3 * hidden * width) as f64 / row_secs,
                 host_fixed_secs: 0.0,
             };
+            pool.pinned_split_rates = pool.split_rates;
             let norm = cuda.alloc_from(&xs).expect("norm");
             let mut out = cuda.alloc_f32(n * hidden).expect("out");
             let mut scratch = super::MoeBatchScratch::default();

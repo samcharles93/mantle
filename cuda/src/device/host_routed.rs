@@ -5,8 +5,9 @@ use crate::moe::{
     HostExpertSplit, PinnedStackedExperts, SMALL_BATCH_DIRECT_MAX, SplitRates, TableExpertPool,
     TableGateUpLayout, TableRoutedScratch, route_single_token, route_table_batch_into_pinned,
     routed_table_ffn_batch_masked, routed_table_ffn_batch_pooled, routed_table_ffn_prerouted,
-    should_use_host_expert_split, table_mat_regions,
+    should_prefer_host_only_batch, table_mat_regions,
 };
+use mantle_engine::forward::moe_routed_rows_supported;
 use mantle_engine::runtime::{MoEExperts, StackedMat, StackedRows};
 
 const EMA_ALPHA: f32 = 0.9;
@@ -124,6 +125,12 @@ impl HotSetTracker {
                 }
             }
             return added.then_some(next);
+        }
+        // Tiny pools covering <6.25% of experts (e.g. cap=2 on 128 experts)
+        // cannot hold a stable decode working set; once the initial slots are
+        // filled, skip eviction migrations to avoid stalling the stream over PCIe.
+        if self.cap.saturating_mul(16) < self.ema.len() {
+            return None;
         }
         if self.cooldown_remaining > 0 {
             return None;
@@ -255,8 +262,11 @@ pub(super) struct HostExpertPool {
     pub(super) gpu_slots: usize,
     pub(super) cpu_slots: usize,
     /// Rates a streamed batch splits its experts between the CPU and the
-    /// pool with.
+    /// pool with when experts are unpinned.
     pub(super) split_rates: SplitRates,
+    /// Rates a streamed batch splits its experts with when direct page-locked
+    /// DMA is active.
+    pub(super) pinned_split_rates: SplitRates,
     /// Preallocated single-token and small-batch routing scratch (avoids
     /// per-layer heap allocations on the hot path).
     routed_hits: Vec<usize>,
@@ -324,6 +334,7 @@ impl HostExpertPool {
             gpu_slots: 0,
             cpu_slots: 0,
             split_rates: SplitRates::for_current_host(),
+            pinned_split_rates: SplitRates::for_current_host_pinned(),
             routed_hits: Vec::with_capacity(moe.top_k),
             batch_counts: vec![0; experts],
             batch_cpu_indices: vec![0; SMALL_BATCH_DIRECT_MAX * moe.top_k],
@@ -338,6 +349,12 @@ impl HostExpertPool {
             + self.router.byte_len()
             + self.bias.as_ref().map_or(0, DeviceBuffer::byte_len)
             + self.scratch.byte_len()
+    }
+
+    pub(super) fn pinned_byte_len(&self) -> usize {
+        self.pinned_experts
+            .as_ref()
+            .map_or(0, |p| p.layout().total_bytes)
     }
 
     /// Pre-stages rising missing experts from a lookahead hint list into GPU
@@ -1210,6 +1227,34 @@ impl HostRoutedFfn {
         if !stream {
             return self.run_batch_with_shared(gemm, moe_scratch, norm, proj, n);
         }
+        let active_rates = {
+            let pool = self.pool.as_ref().expect("pool checked");
+            if pool.pinned_experts.is_some() {
+                pool.pinned_split_rates
+            } else {
+                pool.split_rates
+            }
+        };
+        {
+            let pool = self.pool.as_ref().expect("pool checked");
+            let experts = pool.table.experts();
+            let width = pool.table.intermediate();
+            let cap = pool.table.cap();
+            let expert_bytes = pool.table.byte_len() / cap.max(1);
+            if moe_routed_rows_supported(&self.block)
+                && should_prefer_host_only_batch(
+                    n,
+                    experts,
+                    self.block.top_k,
+                    expert_bytes,
+                    3 * self.hidden * width,
+                    cap,
+                    &active_rates,
+                )
+            {
+                return self.run_batch_with_shared(gemm, moe_scratch, norm, proj, n);
+            }
+        }
         let hidden = self.hidden;
         let cuda = gemm.cuda;
         let Self {
@@ -1234,7 +1279,6 @@ impl HostRoutedFfn {
                 bias,
                 bias_len,
                 counts,
-                split_rates,
                 ..
             } = pool;
             let pinned_ref = pinned_experts.as_ref();
@@ -1250,11 +1294,10 @@ impl HostRoutedFfn {
                     gates, ups, downs, ..
                 } => table.upload_chunk_separate(cuda, gates, ups, downs, ids),
             };
-            let host_split =
-                should_use_host_expert_split(pinned_ref.is_some(), n).then_some(HostExpertSplit {
-                    block: &*block,
-                    rates: *split_rates,
-                });
+            let host_split = Some(HostExpertSplit {
+                block: &*block,
+                rates: active_rates,
+            });
             let counted = routed_table_ffn_batch_pooled(
                 cuda,
                 gemm.blas,
@@ -1575,6 +1618,15 @@ impl HostRoutedFfn {
         proj: &mut DeviceBuffer,
         n: usize,
     ) -> Result<(), DeviceError> {
+        if n == 0 {
+            return Ok(());
+        }
+        let _span = span!(
+            gemm.cuda,
+            Op::MoeHostSplit,
+            Cost::traffic(0),
+            "moe_host_only_batch"
+        );
         self.run_batch_inner(gemm.cuda, Some((gemm, moe_scratch)), norm, proj, n)
     }
 
@@ -1821,5 +1873,33 @@ mod tests {
         // Once full, cooldown blocks immediate eviction.
         tracker.record_decode_step(&[5, 6], &mut counts);
         assert_eq!(tracker.plan_migration(&[5, 6], true), None);
+    }
+
+    #[test]
+    fn tiny_pool_fills_empty_slots_then_skips_decode_migrations() {
+        let mut counts = vec![0u64; 128];
+        let mut tracker = HotSetTracker::new(128, 2);
+
+        // Initial seed and empty-slot fills still populate the cap=2 pool.
+        tracker.record_decode_step(&[5], &mut counts);
+        let first = tracker.plan_migration(&[5], false).expect("initial slot");
+        assert_eq!(first, vec![5]);
+        tracker.mark_uploaded(&first, false);
+
+        tracker.record_decode_step(&[17], &mut counts);
+        let filled = tracker.plan_migration(&[17], true).expect("fill slot 2");
+        assert_eq!(filled, vec![5, 17]);
+        tracker.mark_uploaded(&filled, true);
+        assert_eq!(tracker.resident_hot.len(), 2);
+
+        // Even after cooldown expires and a new expert becomes much hotter than
+        // resident slots, a tiny pool (cap * 16 < experts) skips eviction churn.
+        for _ in 0..(MIGRATION_COOLDOWN_STEPS + 5) {
+            tracker.record_decode_step(&[42], &mut counts);
+            assert_eq!(tracker.plan_migration(&[42], true), None);
+        }
+        assert_eq!(tracker.cooldown_remaining, 0);
+        assert!(tracker.ema[42] > MIGRATION_HEAT_RATIO * tracker.ema[5]);
+        assert_eq!(tracker.plan_migration(&[42], true), None);
     }
 }

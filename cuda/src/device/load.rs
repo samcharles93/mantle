@@ -1097,6 +1097,10 @@ impl DeviceModel {
             .map_or_else(Vec::new, |pl| vec![0.0; pl.total_size()]);
         let mut device_expert_layers = 0usize;
         let mut host_expert_layers = 0usize;
+        let mut host_expert_pool_layers = 0usize;
+        let mut host_expert_pool_max_cap = 0usize;
+        let mut pinned_host_expert_layers = 0usize;
+        let mut pinned_host_expert_bytes = 0usize;
         let mut device_dense_ffn_layers = 0usize;
         let mut host_dense_ffn_layers = 0usize;
         let mut host_weight_bytes = 0usize;
@@ -1117,6 +1121,16 @@ impl DeviceModel {
                         DeviceFfn::HostRouted(host) => {
                             host_expert_layers += 1;
                             host_weight_bytes += host.block.weight_bytes();
+                            if let Some(pool) = host.pool.as_ref() {
+                                host_expert_pool_layers += 1;
+                                host_expert_pool_max_cap =
+                                    host_expert_pool_max_cap.max(pool.table.cap());
+                                let pinned = pool.pinned_byte_len();
+                                if pinned > 0 {
+                                    pinned_host_expert_layers += 1;
+                                    pinned_host_expert_bytes += pinned;
+                                }
+                            }
                         }
                         DeviceFfn::Dense(_) | DeviceFfn::HostDense(_) => {}
                     }
@@ -1211,6 +1225,10 @@ impl DeviceModel {
                 host_weight_bytes,
                 device_expert_layers,
                 host_expert_layers,
+                host_expert_pool_layers,
+                host_expert_pool_max_cap,
+                pinned_host_expert_layers,
+                pinned_host_expert_bytes,
                 device_dense_ffn_layers,
                 host_dense_ffn_layers,
                 total_needed,

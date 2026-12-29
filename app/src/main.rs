@@ -489,7 +489,7 @@ struct RunArgs {
     #[arg(long = "show-plan", help_heading = ADVANCED)]
     show_plan: bool,
 
-    /// After the answer, print a table of where the GPU time went, by operation
+    /// After each answer, print a table of where inference time went, by operation
     #[arg(long = "profile", help_heading = ADVANCED)]
     profile: bool,
 
@@ -1172,10 +1172,9 @@ fn run(mut cli: RunArgs, matches: &ArgMatches) -> Result<(), Box<dyn std::error:
         .into());
     }
     let agent_cfg = resolve_agent_config(&cli)?;
-    if cli.profile && !(matches!(mode, Mode::Once(_)) && models.len() == 1) {
+    if cli.profile && models.len() != 1 {
         return Err(paths::Usage(
-            "--profile reports one prompt on one model; give a prompt and name one model"
-                .to_string(),
+            "--profile reports one model at a time; name one model".to_string(),
         )
         .into());
     }
@@ -1353,11 +1352,10 @@ fn once(
     {
         style::warning(&format!("prompt ran one token at a time: {reason}"));
     }
-    if mantle_engine::profile::enabled() {
-        mantle_engine::profile::dump(outcome.summary.gen_tokens as u64);
-    }
     if cli.profile {
-        print_profile(loaded.profile.as_deref());
+        print_profile(loaded.profile.as_deref(), outcome.summary.gen_tokens);
+    } else if mantle_engine::profile::enabled() || mantle_engine::profile::host_moe::enabled() {
+        mantle_engine::profile::dump(outcome.summary.gen_tokens as u64);
     }
     if let Some(path) = path
         && outcome.stop_reason != turn::Stop::Cancelled.label()
@@ -1388,11 +1386,26 @@ fn prompt_messages(
     Ok(messages)
 }
 
-/// Prints the `--profile` table, or says why there is none.
-pub(crate) fn print_profile(report: Option<&dyn Fn() -> String>) {
-    match report {
-        Some(report) => eprintln!("\n{}", report()),
-        None => style::notice("--profile has a table only on the CUDA backend"),
+/// Prints the `--profile` report for a completed turn: GPU table (if present)
+/// plus CPU / host-MoE phase timings when any samples were recorded.
+pub(crate) fn print_profile(report: Option<&dyn Fn() -> String>, gen_tokens: usize) {
+    let mut printed = false;
+    if let Some(report) = report {
+        let text = report();
+        if !text.is_empty() {
+            eprintln!("\n{text}");
+            printed = true;
+        }
+    }
+    if mantle_engine::profile::has_samples() {
+        if mantle_engine::profile::has_phase_samples() {
+            println!();
+        }
+        mantle_engine::profile::dump(gen_tokens as u64);
+        printed = true;
+    }
+    if !printed {
+        style::notice("--profile recorded no samples for this turn");
     }
 }
 

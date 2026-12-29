@@ -63,6 +63,8 @@ pub(crate) trait Backend: GenModel {
     fn batch_driver_mut(&mut self) -> Option<BatchDriver<'_>> {
         None
     }
+    /// Clears any accumulated backend profile counters (between chat turns).
+    fn reset_profile(&self) {}
 }
 
 impl Backend for Runner {
@@ -127,6 +129,12 @@ impl Backend for mantle_cuda::DeviceModel {
     fn batch_driver_mut(&mut self) -> Option<BatchDriver<'_>> {
         Some(BatchDriver::Cuda(self))
     }
+
+    fn reset_profile(&self) {
+        if let Some(handle) = self.profile_handle() {
+            handle.reset();
+        }
+    }
 }
 
 #[cfg(feature = "vulkan")]
@@ -142,6 +150,14 @@ impl Backend for mantle_vulkan::VulkanModel {
         encode: &mut dyn FnMut(&str) -> Result<Vec<i32>, String>,
     ) -> Result<ExpandedPrompt, String> {
         mantle_vulkan::VulkanModel::expand_media_prompt(self, media, tokens, encode)
+    }
+
+    fn reset_profile(&self) {
+        if let Some(handle) = self.profiler_handle()
+            && let Ok(mut guard) = handle.lock()
+        {
+            guard.clear();
+        }
     }
 }
 
@@ -314,6 +330,8 @@ pub(crate) trait Turns {
     fn batch_driver_mut(&mut self) -> Option<BatchDriver<'_>> {
         None
     }
+    /// Clears any accumulated backend profile counters (between chat turns).
+    fn reset_profile(&mut self) {}
 }
 
 type Codec = TokenizerDecoder<Arc<Tokenizer>>;
@@ -620,6 +638,32 @@ impl<M: Backend> Turns for Live<M> {
     fn batch_driver_mut(&mut self) -> Option<BatchDriver<'_>> {
         self.session.model_mut().batch_driver_mut()
     }
+
+    fn reset_profile(&mut self) {
+        self.session.model().reset_profile();
+    }
+}
+
+impl Loaded {
+    /// Clears both backend GPU profile counters and CPU/host-MoE profile
+    /// counters in one place so every turn starts clean.
+    pub(crate) fn reset_profile(&mut self) {
+        self.turns.reset_profile();
+        mantle_engine::profile::reset();
+    }
+}
+
+/// Configures process-wide CPU / host-MoE profiling in one place when
+/// `--profile` is active: CPU runs enable full phase timers, while GPU runs
+/// enable only `host_moe` counters so `PhaseScope` does not inject synchronous
+/// GPU stalls per op.
+fn configure_engine_profile(enabled: bool, is_cpu: bool) {
+    if !enabled {
+        return;
+    }
+    mantle_engine::profile::set_enabled(is_cpu);
+    mantle_engine::profile::host_moe::enable();
+    mantle_engine::profile::reset();
 }
 
 /// Renders the per-operation GPU table recorded so far.
@@ -628,7 +672,7 @@ pub(crate) type ProfileReport = Box<dyn Fn() -> String>;
 /// A model ready to take turns, with what rendering a prompt needs.
 pub(crate) struct Loaded {
     pub turns: Box<dyn Turns>,
-    /// Present on the CUDA backend when `--profile` was given.
+    /// Present on GPU backends when `--profile` was given.
     pub profile: Option<ProfileReport>,
     pub tokenizer: Arc<Tokenizer>,
     pub gen_defaults: GenDefaults,
@@ -979,9 +1023,12 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
             } else if let Some(sc) = active_specache {
                 style::notice(&sc.banner_label());
             }
-            let profile = device
-                .profile_handle()
-                .map(|handle| Box::new(move || handle.report()) as ProfileReport);
+            configure_engine_profile(opts.profile, false);
+            let profile = device.profile_handle().map(|handle| {
+                let residency_header = report.summary();
+                Box::new(move || format!("{residency_header}\n{}", handle.report()))
+                    as ProfileReport
+            });
             let mut session = Session::new(*device, sampler, codec, stop);
             session.set_lookup((opts.lookup > 0).then(|| PromptLookup::new(opts.lookup)));
             session.set_lookup_index(lookup_index);
@@ -1014,6 +1061,7 @@ fn load_model(path: &Path, opts: &ModelLoadOpts) -> Result<Loaded, Box<dyn std::
             return Ok(live(boxed(session, &tokenizer), profile, "vulkan", None));
         }
         Engine::Cpu(mut instance) => {
+            configure_engine_profile(opts.profile, true);
             let model_bytes = std::fs::metadata(path).map_or(0, |meta| meta.len());
             let available = crate::catalog::available_memory();
             // Unknown memory gives no budget, which keeps the fitting floor.

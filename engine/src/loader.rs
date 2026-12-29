@@ -24,7 +24,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use mantle_kernels::cpu;
-use mantle_kernels::gemm::layout::{MAX_BLOCKS_PER_ROW, is_packed4_dtype};
+use mantle_kernels::gemm::layout::is_packed4_dtype;
 use mantle_kernels::gemm::quant::{QuantMat, build_packed4x8, build_quant_cache};
 use mantle_model::{
     ArchNames, ArchSpec, BlockSource, HFConfig, LayerGeometry, Mistral5Names, MoEActivationKind,
@@ -6146,7 +6146,7 @@ fn quant_cache_wanted(dtype: DType, opts: &LoadOptions) -> bool {
 }
 
 /// Whether packed 4x8 repack is wanted for this weight, including the AVX2
-/// host check and the fused-row block limit.
+/// host check.
 fn packed4x8_wanted(dtype: DType, rows: usize, cols: usize, opts: &LoadOptions) -> bool {
     cpu::features().avx2
         && opts.build_quant_cache
@@ -6154,7 +6154,6 @@ fn packed4x8_wanted(dtype: DType, rows: usize, cols: usize, opts: &LoadOptions) 
         && rows >= 8
         && cols > 0
         && cols.is_multiple_of(32)
-        && cols / 32 <= MAX_BLOCKS_PER_ROW
 }
 
 fn load_mat_candidates(

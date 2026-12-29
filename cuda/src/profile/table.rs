@@ -74,6 +74,14 @@ pub enum Op {
     Down,
     /// Routed (mixture-of-experts) FFN.
     RoutedFfn,
+    /// MoE router logits and top-k expert selection.
+    MoeRoute,
+    /// Splitting MoE tokens between device-resident and host-offloaded experts.
+    MoeHostSplit,
+    /// Streaming and computing pooled/offloaded MoE experts.
+    MoeStream,
+    /// Merging host-computed MoE outputs back into the device activation buffer.
+    MoeHostMerge,
     /// Output projection to the vocabulary, with logit scaling.
     LmHead,
 }
@@ -102,6 +110,10 @@ impl Op {
             Op::ActivationQuant => "activation + quantise",
             Op::Down => "down proj",
             Op::RoutedFfn => "routed ffn",
+            Op::MoeRoute => "moe route",
+            Op::MoeHostSplit => "moe host split",
+            Op::MoeStream => "moe stream/compute",
+            Op::MoeHostMerge => "moe host merge",
             Op::LmHead => "lm_head",
         }
     }
@@ -360,6 +372,13 @@ impl Aggregate {
     /// Whether CUDA graph replay was requested but suppressed by profiling.
     pub fn graph_replay_suppressed(&self) -> bool {
         self.graph_replay_suppressed
+    }
+
+    /// Clears accumulated stage totals and per-operation entries while preserving
+    /// device limits and the graph-replay suppression flag.
+    pub fn reset(&mut self) {
+        self.stages = [StageTotals::default(); 2];
+        self.entries.clear();
     }
 
     /// Adds one call of `op` that took `seconds` of device time, excluding any
@@ -810,5 +829,37 @@ mod tests {
             !agg.render().contains("CUDA graph replay"),
             "banner must clear when flag is false"
         );
+    }
+
+    #[test]
+    fn moe_substep_ops_have_expected_labels() {
+        assert_eq!(Op::MoeRoute.label(), "moe route");
+        assert_eq!(Op::MoeHostSplit.label(), "moe host split");
+        assert_eq!(Op::MoeStream.label(), "moe stream/compute");
+        assert_eq!(Op::MoeHostMerge.label(), "moe host merge");
+    }
+
+    #[test]
+    fn aggregate_reset_clears_samples_and_preserves_limits_and_graph_flag() {
+        let mut agg = Aggregate::new(limits());
+        agg.set_graph_replay_suppressed(true);
+        agg.record(Stage::Prefill, Op::MoeRoute, 1e-3, Cost::traffic(4096));
+        agg.finish_stage(Stage::Prefill, 1.5e-3, 16);
+        agg.record(Stage::Decode, Op::MoeStream, 2e-3, Cost::traffic(8192));
+        agg.finish_stage(Stage::Decode, 2.5e-3, 1);
+
+        assert!(!agg.is_empty());
+        assert_eq!(agg.calls(Stage::Prefill, Op::MoeRoute), 1);
+        assert_eq!(agg.calls(Stage::Decode, Op::MoeStream), 1);
+
+        agg.reset();
+
+        assert!(agg.is_empty());
+        assert_eq!(agg.calls(Stage::Prefill, Op::MoeRoute), 0);
+        assert_eq!(agg.calls(Stage::Decode, Op::MoeStream), 0);
+        assert_eq!(agg.wall_seconds(Stage::Prefill), 0.0);
+        assert_eq!(agg.wall_seconds(Stage::Decode), 0.0);
+        assert_eq!(*agg.limits(), limits());
+        assert!(agg.graph_replay_suppressed());
     }
 }

@@ -4828,7 +4828,6 @@ mod tests {
         use std::path::Path;
 
         use mantle_kernels::cpu;
-        use mantle_kernels::gemm::layout::MAX_BLOCKS_PER_ROW;
         use mantle_kernels::gemm::quant::can_batch_quant;
 
         use crate::forward::quant_mat_for_batch;
@@ -4868,11 +4867,6 @@ mod tests {
             "{}: the kernels refuse a {}-block row",
             wide.name(),
             blocks
-        );
-        assert!(
-            blocks <= MAX_BLOCKS_PER_ROW,
-            "{}: {blocks} blocks is past the cap the kernels accept",
-            wide.name()
         );
         assert_eq!(
             projection_for(wide, 64),

@@ -19,8 +19,8 @@
 //! instead of decoding nibbles per row.
 
 use crate::gemm::layout::{
-    BLOCK, Family, MAX_BLOCKS_PER_ROW, QuantLayout, decode_packed4_row, grouped_regions,
-    is_packed4_dtype, packed4_row_scales, quant_layout,
+    BLOCK, Family, QuantLayout, decode_packed4_row, grouped_regions, is_packed4_dtype,
+    packed4_row_scales, quant_layout,
 };
 use crate::gemm::quant_act::{
     QuantOutputs, quantize_activation_blocks, quantize_i8_pair_bias_blocks,
@@ -706,8 +706,8 @@ fn valid_packed4x8<'a>(w: &QuantMat<'a>) -> Option<Packed4x8Ref<'a>> {
 }
 
 /// `canBatchQuant`: the host ISA and the weight layout the batched kernel
-/// needs. Also guarantees `w.cols % 32 == 0` and blocks per row at most
-/// [`MAX_BLOCKS_PER_ROW`].
+/// needs. Also guarantees `w.cols % 32 == 0`; wide projections chunk token rows
+/// inside [`matmat_quant_impl`] to keep activation-table scratch bounded.
 pub fn can_batch_quant(w: &QuantMat<'_>) -> bool {
     let f = cpu::features();
     if !(f.avx2 || f.neon)
@@ -718,14 +718,27 @@ pub fn can_batch_quant(w: &QuantMat<'_>) -> bool {
     {
         return false;
     }
-    let blocks_per_row = w.cols / 32;
     if w.cache.is_none() && (can_nq4_prequant(w) || can_aq4_prequant(w)) {
         return true;
     }
     if signed_weights(w).is_some() {
-        return f.avx2 && blocks_per_row <= MAX_BLOCKS_PER_ROW;
+        return f.avx2;
     }
-    is_packed4_dtype(w.dtype) && blocks_per_row <= MAX_BLOCKS_PER_ROW
+    is_packed4_dtype(w.dtype)
+}
+
+/// Transient byte ceiling for the per-call activation tables built by
+/// [`matmat_quant_impl`] and [`matmat_quant_rows_serial`]. Worst-case repacked
+/// tables take 80 bytes per `(row, block)`: `q32` 32, `quad_act` 32,
+/// `quad_meta` 8, `bias` 4 and `scales` 4.
+const ACTIVATION_TABLE_BUDGET_BYTES: usize = 32 << 20;
+const WORST_CASE_TABLE_BYTES_PER_BLOCK: usize = 80;
+
+fn activation_table_chunk_rows(blocks: usize) -> usize {
+    let per_row = blocks
+        .saturating_mul(WORST_CASE_TABLE_BYTES_PER_BLOCK)
+        .max(1);
+    (ACTIVATION_TABLE_BUDGET_BYTES / per_row).max(1)
 }
 
 /// Quantized activation rows in element order: `q8` is `[n, blocks*32]` and
@@ -1540,8 +1553,16 @@ pub fn matmat_quant_rows_serial(
     if needs.repacked && (!row0.is_multiple_of(8) || !row_count.is_multiple_of(8)) {
         needs.packed = true;
     }
-    let tables = ActivationTables::build(x, n, blocks, needs, false);
-    matmat_quant_range(dst, row_count, w, &tables, n, row0, row1);
+    let chunk_n = activation_table_chunk_rows(blocks);
+    let mut tok0 = 0usize;
+    while tok0 < n {
+        let cur = (n - tok0).min(chunk_n);
+        let x_slice = &x[tok0 * w.cols..(tok0 + cur) * w.cols];
+        let dst_slice = &mut dst[tok0 * row_count..(tok0 + cur) * row_count];
+        let tables = ActivationTables::build(x_slice, cur, blocks, needs, false);
+        matmat_quant_range(dst_slice, row_count, w, &tables, cur, row0, row1);
+        tok0 += cur;
+    }
 }
 
 /// Computes a packed Q4, K4 or GQ4 decode matvec. The optional 8-row repack
@@ -2708,6 +2729,22 @@ fn matmat_quant_impl(dst: &mut [f32], w: &QuantMat<'_>, x: &[f32], n: usize, ser
 
     let blocks = w.cols / 32;
     let needs = Needs::for_weight(w);
+    let chunk_n = activation_table_chunk_rows(blocks);
+    if n > chunk_n {
+        let mut tok0 = 0usize;
+        while tok0 < n {
+            let cur = (n - tok0).min(chunk_n);
+            matmat_quant_impl(
+                &mut dst[tok0 * w.rows..(tok0 + cur) * w.rows],
+                w,
+                &x[tok0 * w.cols..(tok0 + cur) * w.cols],
+                cur,
+                serial,
+            );
+            tok0 += cur;
+        }
+        return;
+    }
     let work = n.saturating_mul(w.rows).saturating_mul(w.cols);
     if serial || work < (1 << 17) {
         let tables = ActivationTables::build(x, n, blocks, needs, false);
@@ -3205,10 +3242,7 @@ fn packed4_group_weight_scales(
     tmp: &mut [f32],
 ) {
     let bpr = layout.blocks_per_row;
-    if layout.family == crate::gemm::layout::Family::K
-        && bpr.is_multiple_of(8)
-        && bpr <= MAX_BLOCKS_PER_ROW
-    {
+    if layout.family == crate::gemm::layout::Family::K && bpr.is_multiple_of(8) {
         let scale_end = layout.scale_off + layout.scale_count * 2;
         let sub_end = layout.sub_scale_off + layout.sub_scale_count;
         if let (Some(scales_raw), Some(sub_raw)) = (
@@ -8282,6 +8316,52 @@ mod block_major_tests {
                 dequantize_row(&mut got, &w, r).expect("dequantize");
                 mcf::decode_aq_row(&payload, &aq_layout, r, &mut want).expect("mcf decode");
                 assert_eq!(got, want, "{dtype} row {r}");
+            }
+        }
+    }
+
+    #[test]
+    fn wide_projection_above_1024_blocks_batches_and_chunks_scratch() {
+        if !cpu::features().avx2 {
+            return;
+        }
+        // 1056 blocks = 33,792 columns (above the old 1024-block hard cap).
+        let rows = 4usize;
+        let cols = 1056 * BLOCK;
+        let n = 3usize;
+        let src: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.01)
+            .collect();
+        let (dtype, raw) = mcf::encode_tq_tensor(&src, rows, cols, 64).expect("encode tq64");
+        let w = QuantMat {
+            raw: &raw,
+            dtype,
+            rows,
+            cols,
+            cache: None,
+            packed4x8: None,
+        };
+        assert!(can_batch_quant(&w), "wide tq64 must stay batch-eligible");
+        assert!(activation_table_chunk_rows(cols / BLOCK) >= 1);
+        let x: Vec<f32> = (0..n * cols)
+            .map(|i| (((i * 19) % 73) as f32 - 36.0) * 0.02)
+            .collect();
+        let mut got = vec![0.0f32; n * rows];
+        matmat_quant(&mut got, &w, &x, n);
+        let mut deq = vec![0.0f32; cols];
+        for r in 0..rows {
+            dequantize_row(&mut deq, &w, r).expect("dequantize");
+            for t in 0..n {
+                let want: f32 = deq
+                    .iter()
+                    .zip(&x[t * cols..(t + 1) * cols])
+                    .map(|(a, b)| a * b)
+                    .sum();
+                let actual = got[t * rows + r];
+                assert!(
+                    (actual - want).abs() <= 5e-2 * want.abs().max(1.0),
+                    "wide batched tq64 row {r} tok {t}: got {actual}, want {want}"
+                );
             }
         }
     }

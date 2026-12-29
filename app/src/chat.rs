@@ -669,6 +669,9 @@ fn converse_loaded(
                     file = new_chat_path(&current(&loaded));
                     if let Some(loaded) = loaded.as_mut() {
                         loaded.turns.reset();
+                        if cli.profile {
+                            loaded.reset_profile();
+                        }
                     }
                     style::notice("new conversation");
                     last = None;
@@ -817,6 +820,10 @@ fn converse_loaded(
                         .last()
                         .is_some_and(|m| m.role.eq_ignore_ascii_case("assistant"))
                 {
+                    if cli.profile {
+                        crate::print_profile(active.profile.as_deref(), outcome.summary.gen_tokens);
+                        active.reset_profile();
+                    }
                     if retry.is_none() {
                         first_media = false;
                     }
@@ -839,6 +846,9 @@ fn converse_loaded(
         }
         // A failed, cancelled or unanswered turn must not break alternation.
         active.turns.reset();
+        if cli.profile {
+            active.reset_profile();
+        }
         messages.truncate(checkpoint);
         messages.extend(displaced);
     }

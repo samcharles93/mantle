@@ -519,6 +519,12 @@ const EXPERT_POOL_HEADROOM: usize = 224 << 20;
 /// PCIe expert streaming) while giving up only a few pool slots per layer.
 const EXPERT_POOL_LARGE_VRAM_THRESHOLD: usize = 8 << 30;
 const EXPERT_POOL_LARGE_HEADROOM: usize = 768 << 20;
+/// Below 6 GiB of VRAM, wide-expert MoE layers (`>= 64` experts) stay at their
+/// Tier-1 streaming pool (`cap = 2`) rather than spending hundreds of MiB on
+/// low-coverage Tier-2 cache growth that steals KV context and prefill batch
+/// capacity.
+const EXPERT_POOL_SMALL_VRAM_THRESHOLD: usize = 6 << 30;
+const EXPERT_POOL_WIDE_EXPERT_THRESHOLD: usize = 64;
 
 pub(super) fn host_pool_headroom_for_budget(budget: usize) -> usize {
     if budget >= EXPERT_POOL_LARGE_VRAM_THRESHOLD {
@@ -883,11 +889,21 @@ fn plan_host_expert_pools_with_reserve(
     }
 
     // Tier 2: grow pools in even steps from VRAM beyond `EXPERT_POOL_HEADROOM`.
+    // On sub-6 GiB GPUs with wide-expert MoE layers (>= 64 experts), growing
+    // past `cap = 2` still leaves < 6.5% decode coverage while stealing
+    // hundreds of MiB from KV context and prefill batch chunks.
+    let cap_wide_pools_on_small_vram = !custom_budget && budget < EXPERT_POOL_SMALL_VRAM_THRESHOLD;
     if usable_growth > total {
         loop {
             let mut grew = false;
             for p in plans.iter_mut() {
                 if p.cap >= p.experts {
+                    continue;
+                }
+                if cap_wide_pools_on_small_vram
+                    && p.cap >= 2
+                    && p.experts >= EXPERT_POOL_WIDE_EXPERT_THRESHOLD
+                {
                     continue;
                 }
                 let next_cap = if p.cap + 2 <= p.experts {

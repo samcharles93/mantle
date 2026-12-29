@@ -622,6 +622,14 @@ pub struct ResidencyReport {
     pub device_expert_layers: usize,
     /// Routed MoE layers whose experts remain in host memory.
     pub host_expert_layers: usize,
+    /// Host-routed MoE layers equipped with a device-resident expert pool.
+    pub host_expert_pool_layers: usize,
+    /// Maximum expert capacity across device-resident host-routed expert pools (`0` when none).
+    pub host_expert_pool_max_cap: usize,
+    /// Pooled host-routed MoE layers backed by pinned host memory.
+    pub pinned_host_expert_layers: usize,
+    /// Total host RAM bytes pinned across pooled host-routed MoE layers.
+    pub pinned_host_expert_bytes: usize,
     /// Dense FFN layers whose weights are resident on the device.
     pub device_dense_ffn_layers: usize,
     /// Dense FFN layers whose weights remain in host memory.
@@ -644,6 +652,52 @@ pub struct ResidencyReport {
     /// `Some(true)` when a vision tower is resident on GPU, `Some(false)` when
     /// kept on host RAM, and `None` when the model has no vision tower.
     pub vision_on_device: Option<bool>,
+}
+
+impl ResidencyReport {
+    /// Formats a single-line summary of context, FFN/MoE placement, pooling,
+    /// pinned host experts, and VRAM footprint.
+    pub fn summary(&self) -> String {
+        let bytes = |n: usize| u64::try_from(n).unwrap_or(u64::MAX).human_count_bytes();
+        let weights = bytes(self.weight_bytes);
+        let kv = bytes(self.kv_bytes);
+        let free = bytes(self.free_after);
+        if self.device_expert_layers + self.host_expert_layers > 0 {
+            if self.host_expert_layers == 0 {
+                format!(
+                    "residency: ctx {}, moe {} dev / 0 host, weights {weights}, kv {kv}, free {free}",
+                    self.context, self.device_expert_layers
+                )
+            } else {
+                let pool_detail =
+                    match (self.host_expert_pool_layers, self.pinned_host_expert_layers) {
+                        (0, 0) => "0 pooled".to_string(),
+                        (0, pinned) => format!(
+                            "0 pooled, {pinned} pinned {}",
+                            bytes(self.pinned_host_expert_bytes)
+                        ),
+                        (pooled, 0) => format!(
+                            "{pooled} pooled cap<={}, 0 pinned",
+                            self.host_expert_pool_max_cap
+                        ),
+                        (pooled, pinned) => format!(
+                            "{pooled} pooled cap<={}, {pinned} pinned {}",
+                            self.host_expert_pool_max_cap,
+                            bytes(self.pinned_host_expert_bytes)
+                        ),
+                    };
+                format!(
+                    "residency: ctx {}, moe {} dev / {} host ({pool_detail}), weights {weights}, kv {kv}, free {free}",
+                    self.context, self.device_expert_layers, self.host_expert_layers
+                )
+            }
+        } else {
+            format!(
+                "residency: ctx {}, dense {} dev / {} host, weights {weights}, kv {kv}, free {free}",
+                self.context, self.device_dense_ffn_layers, self.host_dense_ffn_layers
+            )
+        }
+    }
 }
 
 /// Maximum dimensions across layers of the supported model.

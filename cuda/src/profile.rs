@@ -208,6 +208,34 @@ impl Recorder {
             state.free.extend(record.split);
         }
     }
+
+    /// Clears accumulated samples when no stage is open, recycling any pending
+    /// events back to the free pool while preserving device limits and flags.
+    pub(crate) fn reset(&self) {
+        let mut state = self.state.borrow_mut();
+        if state.depth > 0 {
+            return;
+        }
+        if !state.records.is_empty() {
+            // SAFETY: stream is live; ensure pending events finish before reuse.
+            unsafe { ffi::cudaStreamSynchronize(self.stream) };
+            let records = std::mem::take(&mut state.records);
+            for record in records {
+                if record.armed {
+                    // SAFETY: pairs the arm in `arm_split`.
+                    unsafe { ffi::mantleCudaProfileDisarmSplit() };
+                }
+                state.free.push(record.begin);
+                state.free.extend(record.end);
+                state.free.extend(record.split);
+            }
+        }
+        state.stack.clear();
+        state.stage = None;
+        state.started = None;
+        state.tokens = 0;
+        self.aggregate.borrow_mut().reset();
+    }
 }
 
 impl Drop for Recorder {
@@ -263,12 +291,9 @@ impl ProfileHandle {
         self.0.aggregate.borrow().clone()
     }
 
-    /// Drops what was recorded, so a warm-up does not count.
+    /// Drops what was recorded, so a warm-up or earlier chat turn does not count.
     pub fn reset(&self) {
-        let mut aggregate = self.0.aggregate.borrow_mut();
-        let suppressed = aggregate.graph_replay_suppressed();
-        *aggregate = Aggregate::new(*aggregate.limits());
-        aggregate.set_graph_replay_suppressed(suppressed);
+        self.0.reset();
     }
 
     /// Records whether CUDA graph replay was requested but suppressed by profiling.
