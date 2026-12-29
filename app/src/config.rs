@@ -1,13 +1,86 @@
 //! `mantle config` and the config file `run` reads.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, Subcommand};
 use serde::{Deserialize, Serialize};
 
-use crate::RunArgs;
 use crate::inspect::Exit;
+use crate::{DraftVerifyRollbackArg, RunArgs, SamplerOverrides, SpecacheCliOpts};
+
+/// SpeCache setting inside a per-model YAML profile: either `true`/`false`
+/// or a structured parameter map.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SpecacheProfile {
+    Enabled(bool),
+    Options(SpecacheProfileOptions),
+}
+
+/// Optional detailed SpeCache parameters under `models.<name>.specache`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpecacheProfileOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hot_cache_slots: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bits: Option<u8>,
+}
+
+/// Per-model load and sampling profile under `models.<name>` in `config.yaml`.
+///
+/// An entry may configure a discovered `.mcf` stem directly or define a
+/// named alias by pointing `model` at a target `.mcf` file.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelProfile {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_context: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loops: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtp: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtp_steps: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_confidence: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_verify_rollback: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lookup: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lookup_index: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub specache: Option<SpecacheProfile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeat_penalty: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+}
 
 /// The keys of `config.yaml`, in print order.
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -26,6 +99,8 @@ pub struct Config {
     pub steps: Option<i64>,
     pub seed: Option<i64>,
     pub backend: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, ModelProfile>,
 }
 
 /// Valid configuration keys in print order.
@@ -248,6 +323,556 @@ pub fn config_path() -> Option<PathBuf> {
     let home = crate::paths::home_dir();
     user_config_dir(xdg.as_deref(), home.as_deref())
         .map(|dir| dir.join("mantle").join("config.yaml"))
+}
+
+/// Loads the config file, returning an explicit error when a caller-provided
+/// path cannot be read or parsed, or when the default `config.yaml` exists but
+/// contains invalid YAML. Returns `(Config::default(), None)` when no config
+/// file exists.
+pub fn load_config_optional(explicit: Option<&Path>) -> Result<(Config, Option<PathBuf>), String> {
+    let path = match explicit {
+        Some(p) => {
+            if !p.exists() {
+                return Err(format!("config file not found: {}", p.display()));
+            }
+            p.to_path_buf()
+        }
+        None => {
+            let Some(p) = config_path() else {
+                return Ok((Config::default(), None));
+            };
+            if !p.exists() {
+                return Ok((Config::default(), None));
+            }
+            p
+        }
+    };
+    let data = std::fs::read(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
+    let cfg: Config = serde_yaml_ng::from_slice(&data)
+        .map_err(|err| format!("parse {}: {err}", path.display()))?;
+    let dir = path.parent().map(Path::to_path_buf);
+    Ok((cfg, dir))
+}
+
+fn strip_mcf_ext(raw: &str) -> &str {
+    match raw.trim().rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("mcf") => stem,
+        _ => raw.trim(),
+    }
+}
+
+fn has_mcf_ext(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mcf"))
+}
+
+fn with_mcf_ext(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".mcf");
+    PathBuf::from(os)
+}
+
+/// Parses `--draft-verify-rollback` values (`auto`, `snapshot`, `replay`).
+pub(crate) fn parse_draft_verify_rollback(raw: &str) -> Result<DraftVerifyRollbackArg, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(DraftVerifyRollbackArg::Auto),
+        "snapshot" => Ok(DraftVerifyRollbackArg::Snapshot),
+        "replay" => Ok(DraftVerifyRollbackArg::Replay),
+        _ => Err(format!(
+            "draft_verify_rollback: must be auto, snapshot, or replay (got {raw:?})"
+        )),
+    }
+}
+
+/// Resolves a path from a model profile, expanding `~/` and checking
+/// `models_dir` then `config_dir` for relative entries. When `try_mcf_ext`
+/// is true, `<entry>.mcf` is also probed if `<entry>` has no `.mcf` suffix.
+pub fn resolve_profile_path(
+    raw: &str,
+    models_dir: Option<&Path>,
+    config_dir: Option<&Path>,
+    try_mcf_ext: bool,
+) -> PathBuf {
+    let trimmed = raw.trim();
+    let expanded = crate::paths::expand_home(trimmed, crate::paths::home_dir().as_deref());
+    let probe_mcf = |candidate: &Path| -> Option<PathBuf> {
+        if candidate.exists() {
+            return Some(candidate.to_path_buf());
+        }
+        if try_mcf_ext && !has_mcf_ext(candidate) {
+            let with_ext = with_mcf_ext(candidate);
+            if with_ext.exists() {
+                return Some(with_ext);
+            }
+        }
+        None
+    };
+
+    if expanded.is_absolute() {
+        return probe_mcf(&expanded).unwrap_or(expanded);
+    }
+    for base in [models_dir, config_dir].into_iter().flatten() {
+        if let Some(found) = probe_mcf(&base.join(&expanded)) {
+            return found;
+        }
+    }
+    if let Some(found) = probe_mcf(&expanded) {
+        return found;
+    }
+    let fallback = if try_mcf_ext && !has_mcf_ext(&expanded) {
+        with_mcf_ext(&expanded)
+    } else {
+        expanded
+    };
+    models_dir
+        .or(config_dir)
+        .map_or_else(|| fallback.clone(), |base| base.join(&fallback))
+}
+
+impl Config {
+    /// Looks up a profile under `models:` case-insensitively, tolerating a
+    /// trailing `.mcf` suffix on `name`.
+    pub fn find_model_profile(&self, name: &str) -> Option<(&str, &ModelProfile)> {
+        let needle = strip_mcf_ext(name);
+        if needle.is_empty() {
+            return None;
+        }
+        self.models
+            .iter()
+            .find(|(k, _)| strip_mcf_ext(k).eq_ignore_ascii_case(needle))
+            .map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// Global sampling overrides parsed from the top-level `config.yaml` keys.
+    pub(crate) fn global_sampler_overrides(&self) -> SamplerOverrides {
+        SamplerOverrides {
+            temperature: self.temperature.map(|v| v as f32),
+            top_k: self.top_k.and_then(|v| i32::try_from(v).ok()),
+            top_p: self.top_p.map(|v| v as f32),
+            min_p: self.min_p.map(|v| v as f32),
+            repeat_penalty: self.repeat_penalty.map(|v| v as f32),
+            seed: self.seed,
+        }
+    }
+}
+
+fn validate_specache_profile(name: &str, specache: &SpecacheProfile) -> Result<(), String> {
+    let SpecacheProfile::Options(opts) = specache else {
+        return Ok(());
+    };
+    if let Some(bits) = opts.bits
+        && bits != 1
+        && bits != 2
+    {
+        return Err(format!("models.{name}.specache.bits: must be 1 or 2"));
+    }
+    if opts.top_k == Some(0) {
+        return Err(format!("models.{name}.specache.top_k: must be >= 1"));
+    }
+    if opts.hot_cache_slots == Some(0) {
+        return Err(format!(
+            "models.{name}.specache.hot_cache_slots: must be >= 1"
+        ));
+    }
+    Ok(())
+}
+
+impl ModelProfile {
+    /// Validates every configured value and checks intra-profile speculative
+    /// flag consistency.
+    pub fn validate(&self, name: &str) -> Result<(), String> {
+        if let Some(target) = &self.model
+            && target.trim().is_empty()
+        {
+            return Err(format!("models.{name}.model: must not be empty"));
+        }
+        if let Some(backend) = &self.backend {
+            let norm = backend.trim().to_ascii_lowercase();
+            if !matches!(norm.as_str(), "auto" | "cpu" | "cuda" | "vulkan") {
+                return Err(format!(
+                    "models.{name}.backend: must be auto, cpu, cuda, or vulkan (got {backend:?})"
+                ));
+            }
+        }
+        if let Some(ct) = &self.cache_type {
+            let norm = ct.trim().to_ascii_lowercase();
+            if !matches!(norm.as_str(), "f32" | "f16" | "q8" | "fp4") {
+                return Err(format!(
+                    "models.{name}.cache_type: must be f32, f16, q8, or fp4 (got {ct:?})"
+                ));
+            }
+        }
+        if self.loops == Some(0) {
+            return Err(format!("models.{name}.loops: must be >= 1"));
+        }
+        if self.mtp_steps == Some(0) {
+            return Err(format!("models.{name}.mtp_steps: must be >= 1"));
+        }
+        if let Some(rb) = &self.draft_verify_rollback {
+            parse_draft_verify_rollback(rb).map_err(|e| format!("models.{name}.{e}"))?;
+        }
+        if let Some(conf) = self.draft_confidence
+            && (!conf.is_finite() || !(0.0..=1.0).contains(&conf))
+        {
+            return Err(format!(
+                "models.{name}.draft_confidence: must be finite and in [0, 1]"
+            ));
+        }
+        if let Some(sc) = &self.specache {
+            validate_specache_profile(name, sc)?;
+        }
+        self.validate_speculative(name)?;
+        self.validate_sampling(name)
+    }
+
+    fn validate_speculative(&self, name: &str) -> Result<(), String> {
+        let has_draft = self
+            .draft_model
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let mtp_on = self.mtp == Some(true);
+        let lookup_on = self.lookup.is_some_and(|n| n > 0);
+
+        if mtp_on && has_draft {
+            return Err(format!(
+                "models.{name}: mtp and draft_model cannot be combined"
+            ));
+        }
+        if lookup_on && (mtp_on || has_draft) {
+            return Err(format!(
+                "models.{name}: lookup cannot be combined with mtp or draft_model"
+            ));
+        }
+        if self.mtp == Some(false) && self.mtp_steps.is_some() {
+            return Err(format!("models.{name}: mtp_steps requires mtp: true"));
+        }
+        if self.lookup == Some(0)
+            && self
+                .lookup_index
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(format!("models.{name}: lookup_index requires lookup > 0"));
+        }
+        Ok(())
+    }
+
+    fn validate_sampling(&self, name: &str) -> Result<(), String> {
+        if let Some(t) = self.temperature
+            && (!t.is_finite() || t < 0.0)
+        {
+            return Err(format!("models.{name}.temperature: must be >= 0"));
+        }
+        if let Some(k) = self.top_k
+            && (k < 0 || i32::try_from(k).is_err())
+        {
+            return Err(format!(
+                "models.{name}.top_k: must be between 0 and {}",
+                i32::MAX
+            ));
+        }
+        if let Some(p) = self.top_p
+            && (!p.is_finite() || p <= 0.0 || p > 1.0)
+        {
+            return Err(format!("models.{name}.top_p: must be in (0, 1]"));
+        }
+        if let Some(p) = self.min_p
+            && (!p.is_finite() || !(0.0..=1.0).contains(&p))
+        {
+            return Err(format!("models.{name}.min_p: must be in [0, 1]"));
+        }
+        if let Some(rp) = self.repeat_penalty
+            && (!rp.is_finite() || rp <= 0.0)
+        {
+            return Err(format!("models.{name}.repeat_penalty: must be > 0"));
+        }
+        Ok(())
+    }
+
+    /// Layers this profile's sampling defaults on top of global `config.yaml` defaults.
+    pub(crate) fn sampler_overrides(&self, global: &Config) -> SamplerOverrides {
+        let base = global.global_sampler_overrides();
+        SamplerOverrides {
+            temperature: self.temperature.map(|v| v as f32).or(base.temperature),
+            top_k: self
+                .top_k
+                .and_then(|v| i32::try_from(v).ok())
+                .or(base.top_k),
+            top_p: self.top_p.map(|v| v as f32).or(base.top_p),
+            min_p: self.min_p.map(|v| v as f32).or(base.min_p),
+            repeat_penalty: self
+                .repeat_penalty
+                .map(|v| v as f32)
+                .or(base.repeat_penalty),
+            seed: self.seed.or(base.seed),
+        }
+    }
+
+    fn resolve_specache(&self, base: Option<SpecacheCliOpts>) -> Option<SpecacheCliOpts> {
+        let Some(spec) = &self.specache else {
+            return base;
+        };
+        match spec {
+            SpecacheProfile::Enabled(false) => None,
+            SpecacheProfile::Enabled(true) => Some(base.unwrap_or(SpecacheCliOpts {
+                top_k: SpecacheCliOpts::DEFAULT_TOP_K,
+                hot_cache_slots: SpecacheCliOpts::DEFAULT_HOT_CACHE_SLOTS,
+                bits: SpecacheCliOpts::DEFAULT_BITS,
+            })),
+            SpecacheProfile::Options(opts) => {
+                if opts.enabled == Some(false) {
+                    return None;
+                }
+                Some(SpecacheCliOpts {
+                    top_k: opts
+                        .top_k
+                        .or(base.map(|b| b.top_k))
+                        .unwrap_or(SpecacheCliOpts::DEFAULT_TOP_K),
+                    hot_cache_slots: opts
+                        .hot_cache_slots
+                        .or(base.map(|b| b.hot_cache_slots))
+                        .unwrap_or(SpecacheCliOpts::DEFAULT_HOT_CACHE_SLOTS),
+                    bits: opts
+                        .bits
+                        .or(base.map(|b| b.bits))
+                        .unwrap_or(SpecacheCliOpts::DEFAULT_BITS),
+                })
+            }
+        }
+    }
+}
+
+/// Resolves effective [`crate::turn::ServeLoadOpts`] by layering `profile`
+/// over the server-wide `base` options.
+pub(crate) fn resolve_serve_load_opts(
+    base: &crate::turn::ServeLoadOpts,
+    profile: &ModelProfile,
+    models_dir: Option<&Path>,
+    config_dir: Option<&Path>,
+) -> Result<crate::turn::ServeLoadOpts, String> {
+    let mut out = base.clone();
+    if let Some(backend) = &profile.backend {
+        out.backend = backend.trim().to_ascii_lowercase();
+    }
+    if let Some(ct) = &profile.cache_type {
+        out.cache_type = ct.trim().to_ascii_lowercase();
+    }
+    if profile.max_context.is_some() {
+        out.max_context = profile.max_context;
+    }
+    if profile.loops.is_some() {
+        out.loops = profile.loops;
+    }
+    if let Some(rb) = &profile.draft_verify_rollback {
+        out.draft_verify_rollback = parse_draft_verify_rollback(rb)?;
+    }
+    if let Some(tokens) = profile.draft_tokens {
+        out.draft_tokens = tokens;
+    }
+    if let Some(conf) = profile.draft_confidence {
+        out.draft_confidence = conf;
+    }
+    out.specache = profile.resolve_specache(out.specache);
+
+    // Handle speculative decoding strategy selection and clearing inherited defaults.
+    if let Some(raw_draft) = &profile.draft_model {
+        let trimmed = raw_draft.trim();
+        if trimmed.is_empty() {
+            out.draft_model = None;
+        } else {
+            out.draft_model = Some(resolve_profile_path(trimmed, models_dir, config_dir, true));
+            out.mtp = false;
+            out.mtp_steps = None;
+            out.lookup = 0;
+            out.lookup_index = None;
+        }
+    }
+    if let Some(mtp) = profile.mtp {
+        out.mtp = mtp;
+        if mtp {
+            out.draft_model = None;
+            out.draft_tokens = 0;
+            out.draft_confidence = 0.0;
+            out.lookup = 0;
+            out.lookup_index = None;
+        } else {
+            out.mtp_steps = None;
+        }
+    }
+    if let Some(steps) = profile.mtp_steps {
+        out.mtp_steps = Some(steps);
+    }
+    if let Some(lookup) = profile.lookup {
+        out.lookup = lookup;
+        if lookup > 0 {
+            out.mtp = false;
+            out.mtp_steps = None;
+            out.draft_model = None;
+            out.draft_tokens = 0;
+            out.draft_confidence = 0.0;
+        } else {
+            out.lookup_index = None;
+        }
+    }
+    if let Some(idx) = &profile.lookup_index {
+        let trimmed = idx.trim();
+        out.lookup_index = if trimmed.is_empty() {
+            None
+        } else {
+            Some(resolve_profile_path(trimmed, models_dir, config_dir, false))
+        };
+    }
+    Ok(out)
+}
+
+/// Applies per-model profile overrides to `RunArgs` for any flags not set on the
+/// CLI or environment.
+pub(crate) fn apply_model_profile_to_run(
+    cli: &mut RunArgs,
+    profile: &ModelProfile,
+    models_dir: Option<&Path>,
+    config_dir: Option<&Path>,
+    is_set: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    if let Some(backend) = &profile.backend
+        && !is_set("backend")
+    {
+        cli.backend = backend.trim().to_ascii_lowercase();
+    }
+    if let Some(ct) = &profile.cache_type
+        && !is_set("cache_type")
+    {
+        cli.cache_type = ct.trim().to_ascii_lowercase();
+    }
+    if profile.max_context.is_some() && !is_set("max_context") {
+        cli.max_context = profile.max_context;
+    }
+    if profile.loops.is_some() && !is_set("loops") {
+        cli.loops = profile.loops;
+    }
+    if let Some(rb) = &profile.draft_verify_rollback
+        && !is_set("draft_verify_rollback")
+    {
+        cli.draft_verify_rollback = parse_draft_verify_rollback(rb)?;
+    }
+    if let Some(tokens) = profile.draft_tokens
+        && !is_set("draft_tokens")
+    {
+        cli.draft_tokens = tokens;
+    }
+    if let Some(conf) = profile.draft_confidence
+        && !is_set("draft_confidence")
+    {
+        cli.draft_confidence = conf;
+    }
+    if let Some(raw_draft) = &profile.draft_model
+        && !is_set("draft_model")
+    {
+        let trimmed = raw_draft.trim();
+        if trimmed.is_empty() {
+            cli.draft_model = None;
+        } else {
+            cli.draft_model = Some(resolve_profile_path(trimmed, models_dir, config_dir, true));
+            if !is_set("mtp") {
+                cli.mtp = false;
+            }
+            if !is_set("mtp_steps") {
+                cli.mtp_steps = None;
+            }
+            if !is_set("lookup") {
+                cli.lookup = 0;
+            }
+            if !is_set("lookup_index") {
+                cli.lookup_index = None;
+            }
+        }
+    }
+    if let Some(mtp) = profile.mtp
+        && !is_set("mtp")
+    {
+        cli.mtp = mtp;
+        if mtp {
+            if !is_set("draft_model") {
+                cli.draft_model = None;
+            }
+            if !is_set("lookup") {
+                cli.lookup = 0;
+            }
+        } else if !is_set("mtp_steps") {
+            cli.mtp_steps = None;
+        }
+    }
+    if profile.mtp_steps.is_some() && !is_set("mtp_steps") {
+        cli.mtp_steps = profile.mtp_steps;
+    }
+    if let Some(lookup) = profile.lookup
+        && !is_set("lookup")
+    {
+        cli.lookup = lookup;
+        if lookup > 0 {
+            if !is_set("mtp") {
+                cli.mtp = false;
+            }
+            if !is_set("draft_model") {
+                cli.draft_model = None;
+            }
+        } else if !is_set("lookup_index") {
+            cli.lookup_index = None;
+        }
+    }
+    if let Some(idx) = &profile.lookup_index
+        && !is_set("lookup_index")
+    {
+        let trimmed = idx.trim();
+        cli.lookup_index = if trimmed.is_empty() {
+            None
+        } else {
+            Some(resolve_profile_path(trimmed, models_dir, config_dir, false))
+        };
+    }
+    if let Some(resolved) = profile.resolve_specache(cli.specache.options()) {
+        if !is_set("specache") {
+            cli.specache.specache = true;
+        }
+        if !is_set("specache_k") {
+            cli.specache.specache_k = resolved.top_k;
+        }
+        if !is_set("specache_cache") {
+            cli.specache.specache_cache = resolved.hot_cache_slots;
+        }
+        if !is_set("specache_bits") {
+            cli.specache.specache_bits = resolved.bits;
+        }
+    } else if profile.specache.is_some() && !is_set("specache") {
+        cli.specache.specache = false;
+    }
+
+    if let Some(t) = profile.temperature
+        && !is_set("temperature")
+    {
+        cli.temperature = Some(t as f32);
+    }
+    if let Some(k) = profile.top_k
+        && !is_set("top_k")
+    {
+        cli.top_k = i32::try_from(k).ok();
+    }
+    if let Some(p) = profile.top_p
+        && !is_set("top_p")
+    {
+        cli.top_p = Some(p as f32);
+    }
+    if let Some(rp) = profile.repeat_penalty
+        && !is_set("repeat_penalty")
+    {
+        cli.repeat_penalty = Some(rp as f32);
+    }
+    if let Some(seed) = profile.seed
+        && !is_set("seed")
+    {
+        cli.seed = Some(seed);
+    }
+    Ok(())
 }
 
 /// Loads the config file, or the empty config if it is missing or invalid.
@@ -529,5 +1154,183 @@ mod tests {
             Some(ValueSource::DefaultValue),
             Some(ValueSource::CommandLine | ValueSource::EnvVariable)
         ));
+    }
+
+    #[test]
+    fn model_profiles_yaml_round_trip_and_unknown_field_rejection() {
+        let yaml = r#"
+models_dir: /mnt/fast_models
+backend: cuda
+temperature: 0.8
+models:
+  Qwen4-35B-A3B.nq4-32-q8-plenq4:
+    draft_model: drafters/Qwen4-35B-A3B-DSpine2-b8.nq4-32.mcf
+    draft_verify_rollback: replay
+    cache_type: q8
+    max_context: 16384
+    temperature: 0.6
+    top_k: 20
+    top_p: 0.95
+    min_p: 0.05
+    repeat_penalty: 1.05
+    seed: 42
+    specache:
+      top_k: 256
+      hot_cache_slots: 2048
+      bits: 1
+  qwen4-plain:
+    model: Qwen4-35B-A3B.nq4-32-q8-plenq4
+    mtp: true
+    mtp_steps: 3
+    specache: true
+"#;
+        let parsed: Config = serde_yaml_ng::from_str(yaml).expect("parse models yaml");
+        assert_eq!(parsed.models.len(), 2);
+        let serialized = to_yaml(&parsed).expect("serialize");
+        let reparsed: Config = serde_yaml_ng::from_str(&serialized).expect("reparse");
+        assert_eq!(reparsed, parsed);
+
+        // Typos inside models.<name> must be rejected loudly via deny_unknown_fields.
+        let bad = "models:\n  m:\n    draf_model: foo.mcf\n";
+        assert!(serde_yaml_ng::from_str::<Config>(bad).is_err());
+    }
+
+    #[test]
+    fn model_profile_validation_catches_invalid_and_conflicting_fields() {
+        let mut p = ModelProfile {
+            mtp: Some(true),
+            draft_model: Some("draft.mcf".into()),
+            ..Default::default()
+        };
+        assert!(p.validate("m").unwrap_err().contains("cannot be combined"));
+
+        p = ModelProfile {
+            cache_type: Some("fp8".into()),
+            ..Default::default()
+        };
+        assert!(p.validate("m").unwrap_err().contains("cache_type"));
+
+        p = ModelProfile {
+            draft_confidence: Some(1.5),
+            ..Default::default()
+        };
+        assert!(p.validate("m").unwrap_err().contains("draft_confidence"));
+
+        p = ModelProfile {
+            top_p: Some(0.0),
+            ..Default::default()
+        };
+        assert!(p.validate("m").unwrap_err().contains("top_p"));
+
+        p = ModelProfile {
+            specache: Some(SpecacheProfile::Options(SpecacheProfileOptions {
+                bits: Some(4),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert!(p.validate("m").unwrap_err().contains("bits"));
+    }
+
+    #[test]
+    fn resolve_profile_path_checks_models_dir_then_config_dir_with_mcf_fallback() {
+        let root = std::env::temp_dir().join(format!("mantle-cfg-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let models_dir = root.join("models");
+        let cfg_dir = root.join("cfg");
+        std::fs::create_dir_all(models_dir.join("drafters")).expect("mkdir models");
+        std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+        std::fs::write(models_dir.join("drafters/d.mcf"), b"m").expect("write");
+        std::fs::write(cfg_dir.join("local.mcf"), b"c").expect("write");
+
+        assert_eq!(
+            resolve_profile_path("drafters/d", Some(&models_dir), Some(&cfg_dir), true),
+            models_dir.join("drafters/d.mcf")
+        );
+        assert_eq!(
+            resolve_profile_path("local", Some(&models_dir), Some(&cfg_dir), true),
+            cfg_dir.join("local.mcf")
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn resolve_serve_load_opts_switches_speculative_modes_and_specache() {
+        let base = crate::turn::ServeLoadOpts {
+            backend: "cuda".into(),
+            cache_type: "f32".into(),
+            max_context: Some(2048),
+            loops: Some(2),
+            verify: "off".into(),
+            verify_key: None,
+            mtp: true,
+            mtp_steps: Some(4),
+            draft_verify_rollback: DraftVerifyRollbackArg::Auto,
+            draft_model: None,
+            draft_tokens: 0,
+            draft_confidence: 0.0,
+            lookup: 0,
+            lookup_index: None,
+            prefix_cache_tokens: 1024,
+            max_parked_sequences: 16,
+            specache: Some(SpecacheCliOpts {
+                top_k: 128,
+                hot_cache_slots: 1024,
+                bits: 2,
+            }),
+            sigma: crate::sigma::Request::default(),
+        };
+        let dir = Path::new("/models");
+        // Setting draft_model clears inherited mtp/mtp_steps and respects specache overrides.
+        let p_draft = ModelProfile {
+            draft_model: Some("draft.mcf".into()),
+            draft_verify_rollback: Some("snapshot".into()),
+            cache_type: Some("q8".into()),
+            specache: Some(SpecacheProfile::Enabled(false)),
+            ..Default::default()
+        };
+        let resolved = resolve_serve_load_opts(&base, &p_draft, Some(dir), None).expect("resolve");
+        assert_eq!(resolved.draft_model, Some(dir.join("draft.mcf")));
+        assert!(!resolved.mtp);
+        assert_eq!(resolved.mtp_steps, None);
+        assert_eq!(
+            resolved.draft_verify_rollback,
+            DraftVerifyRollbackArg::Snapshot
+        );
+        assert_eq!(resolved.cache_type, "q8");
+        assert_eq!(resolved.specache, None);
+
+        // Specache `true` activates default SpecacheCliOpts when base had None.
+        let mut base_no_sc = base.clone();
+        base_no_sc.specache = None;
+        let p_sc = ModelProfile {
+            specache: Some(SpecacheProfile::Enabled(true)),
+            ..Default::default()
+        };
+        let resolved_sc =
+            resolve_serve_load_opts(&base_no_sc, &p_sc, Some(dir), None).expect("resolve sc");
+        assert_eq!(
+            resolved_sc.specache,
+            Some(SpecacheCliOpts {
+                top_k: SpecacheCliOpts::DEFAULT_TOP_K,
+                hot_cache_slots: SpecacheCliOpts::DEFAULT_HOT_CACHE_SLOTS,
+                bits: SpecacheCliOpts::DEFAULT_BITS,
+            })
+        );
+    }
+
+    #[test]
+    fn find_model_profile_is_case_insensitive_and_strips_mcf() {
+        let mut cfg = Config::default();
+        cfg.models.insert(
+            "Qwen4-35B-A3B.nq4-32".into(),
+            ModelProfile {
+                loops: Some(2),
+                ..Default::default()
+            },
+        );
+        assert!(cfg.find_model_profile("qwen4-35b-a3b.nq4-32.mcf").is_some());
+        assert!(cfg.find_model_profile("QWEN4-35B-A3B.NQ4-32").is_some());
+        assert!(cfg.find_model_profile("other").is_none());
     }
 }

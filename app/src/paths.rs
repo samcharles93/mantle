@@ -47,7 +47,7 @@ pub fn models_dir(flag: Option<&str>, config: &str) -> Option<PathBuf> {
     Some(expand_home(&dir, home_dir().as_deref()))
 }
 
-fn expand_home(path: &str, home: Option<&Path>) -> PathBuf {
+pub(crate) fn expand_home(path: &str, home: Option<&Path>) -> PathBuf {
     match (Path::new(path).strip_prefix("~"), home) {
         (Ok(rest), Some(home)) => home.join(rest),
         _ => PathBuf::from(path),

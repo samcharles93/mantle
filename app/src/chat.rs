@@ -864,16 +864,42 @@ pub fn side_by_side(
     prompt: &str,
     media: &MediaInput,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if cli.continue_chat {
+    let targets: Vec<(PathBuf, RunArgs, config::Config)> = models
+        .iter()
+        .map(|model| {
+            (
+                model.clone(),
+                cli.clone(),
+                config::Config {
+                    min_p: cfg.min_p,
+                    models_dir: cfg.models_dir.clone(),
+                    backend: cfg.backend.clone(),
+                    ..config::Config::default()
+                },
+            )
+        })
+        .collect();
+    side_by_side_with(&targets, cli, seed, prompt, media)
+}
+
+/// One prompt to each per-model configured target in turn, same seed, then a table.
+pub fn side_by_side_with(
+    targets: &[(PathBuf, RunArgs, config::Config)],
+    base_cli: &RunArgs,
+    seed: i64,
+    prompt: &str,
+    media: &MediaInput,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if base_cli.continue_chat {
         return Err(paths::Usage("--continue takes one model at a time".into()).into());
     }
-    let messages = crate::prompt_messages(cli, prompt, media, None)?;
-    let mut table = (cli.stats != "json" && !cli.quiet).then(|| {
+    let messages = crate::prompt_messages(base_cli, prompt, media, None)?;
+    let mut table = (base_cli.stats != "json" && !base_cli.quiet).then(|| {
         paths::Table::new(&[
             "MODEL", "SIZE", "GENERATE", "PREFILL", "TOKENS", "THOUGHT", "TIME", "STOP",
         ])
     });
-    for model in models {
+    for (model, cli, cfg) in targets {
         let name = crate::catalog::model_name(model);
         println!("=== {name} ===");
         let size = || crate::human::bytes(std::fs::metadata(model).map(|m| m.len()).unwrap_or(0));

@@ -25,6 +25,7 @@ pub struct ModelInfo {
     pub thinks: bool,
     pub vision: bool,
     pub audio: bool,
+    pub is_drafter: bool,
     /// The model's own context limit, 0 when the config does not say.
     pub max_context: u64,
     /// KV cache bytes per token at f32, an upper bound for hybrid models
@@ -165,6 +166,32 @@ pub fn describe(path: &Path) -> ModelInfo {
     info
 }
 
+/// True when the HF metadata identifies a speculative draft checkpoint
+/// (`DSpark`, `DFlash`, or `DSpine`), which must be paired with a target
+/// model via `--draft-model` or a profile rather than served standalone.
+pub fn is_drafter_hf_config(hf: &HfConfigSummary) -> bool {
+    let has_marker = |raw: &str| {
+        let lower = raw.to_ascii_lowercase();
+        lower.contains("dspark") || lower.contains("dflash") || lower.contains("dspine")
+    };
+    has_marker(&hf.model_type)
+        || has_marker(&hf.text_model_type)
+        || hf.architectures.iter().any(|arch| has_marker(arch))
+}
+
+/// True when `path` opens as an `.mcf` container whose HF config marks it as
+/// a speculative draft model. Returns `false` if the file cannot be inspected.
+pub fn is_drafter_file(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let hf_bytes = read_section(&file, SectionType::HF_CONFIG_JSON);
+    if hf_bytes.is_empty() {
+        return false;
+    }
+    is_drafter_hf_config(&parse_hf_config(&hf_bytes))
+}
+
 pub fn describe_open(path: &Path, file: &File, hf_bytes: &[u8]) -> (ModelInfo, HfConfigSummary) {
     let total_size = match mcf::read_split_manifest(file) {
         Ok(Some(manifest)) if manifest.is_primary() => manifest
@@ -179,6 +206,7 @@ pub fn describe_open(path: &Path, file: &File, hf_bytes: &[u8]) -> (ModelInfo, H
     info.arch = crate::text::sanitize_terminal(&hf.model_type, false).into_owned();
     info.vision = hf.has_vision;
     info.audio = hf.has_audio || file.section(SectionType::AUDIO_TOKENIZER).is_some();
+    info.is_drafter = is_drafter_hf_config(&hf);
     info.max_context = u64::try_from(hf.max_position).unwrap_or(0);
     let head_dim = match hf.head_dim {
         0 if hf.head_count > 0 => hf.hidden_size / hf.head_count,
@@ -572,6 +600,27 @@ mod tests {
         assert_eq!(hf.hidden_size, 3072);
         assert_eq!(hf.num_layers, 40);
         assert!(hf.has_vision);
+        assert!(!info.is_drafter);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn drafter_detection_matches_dflash_dspine_and_dspark_only() {
+        for raw in [
+            br#"{"architectures":["DFlash2DraftModel"],"model_type":"dflash2"}"#.as_slice(),
+            br#"{"architectures":["Qwen4DSpine2DraftModel"],"model_type":"qwen4_dspine2"}"#,
+            br#"{"architectures":["Qwen3DSparkModel"],"model_type":"dspark"}"#,
+            br#"{"text_config":{"model_type":"qwen3_dflash"}}"#,
+        ] {
+            let hf = parse_hf_config(raw);
+            assert!(
+                is_drafter_hf_config(&hf),
+                "{}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+        let regular =
+            parse_hf_config(br#"{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3_moe"}"#);
+        assert!(!is_drafter_hf_config(&regular));
     }
 }
